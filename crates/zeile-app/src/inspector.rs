@@ -90,6 +90,7 @@ impl Doc {
         UiDocument {
             roots: self.roots,
             nodes: self.nodes,
+            ..UiDocument::default()
         }
     }
 }
@@ -211,6 +212,7 @@ impl Controller {
 
     /// Shows the inspector, optionally on `tab`.
     pub(crate) fn open_inspector(&mut self, tab: Option<InspectorTab>) {
+        self.leave_zen_for_panel();
         if let Some(tab) = tab {
             self.inspector.tab = tab;
         }
@@ -758,6 +760,8 @@ mod tests {
     fn plugin_names_humanize_and_fuel_uses_a_sqrt_scale() {
         assert_eq!(humanize("git_status"), "Git Status");
         assert_eq!(humanize("outline"), "Outline");
+        assert_eq!(humanize("org_mode"), "Org Mode");
+        assert_eq!(humanize("vault_graph"), "Vault Graph");
         assert_eq!(sqrt_meter(0, 2_000_000), 0);
         assert_eq!(sqrt_meter(5, 0), 0);
         // 7.6k of 2.0M is 0.38%: about 6% of the track on a sqrt scale.

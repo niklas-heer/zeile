@@ -21,6 +21,7 @@ use zeile_ui_rune::{SidebarPanel, VmTelemetry};
 use crate::controller::Controller;
 use crate::convert;
 use crate::inspector::INSPECTOR;
+use crate::notes::VAULT_PLUGIN;
 
 /// Work items (`work` runs) one user action may cause in total, across `work` →
 /// `WorkDone` → `work` chains, so a plugin can never fan out without bound.
@@ -122,13 +123,18 @@ impl Controller {
         {
             snap = HostSnapshot::new(Arc::new(doc.text().clone()));
             snap.buffer_id = i64::try_from(id.0).unwrap_or(i64::MAX);
-            snap.buffer_kind = if doc.language() == LanguageId::Markdown {
-                "markdown"
-            } else {
-                "code"
+            snap.buffer_kind = match doc.language() {
+                LanguageId::Markdown => "markdown",
+                LanguageId::Org => "org",
+                _ => "code",
             }
             .to_owned();
-            snap.buffer_path = doc.path().map(|p| self.rel_path(p)).unwrap_or_default();
+            // Pathless notes are known to the vault and agenda by their display name.
+            snap.buffer_path = match doc.path() {
+                Some(p) => self.rel_path(p),
+                None if doc.language().is_rich_prose() => doc.title(),
+                None => String::new(),
+            };
             snap.cursor_line = i64::try_from(self.cursor_line(id)).unwrap_or(0);
             if let Some(symbols) = self.symbols.get(&id) {
                 snap.symbols_json = json_payload(symbols).unwrap_or_else(|_| "[]".into());
@@ -153,6 +159,9 @@ impl Controller {
         snap.diagnostics_json = json_payload(&diagnostics).unwrap_or_else(|_| "[]".into());
         snap.git_status_json = json_payload(&self.git_status).unwrap_or_else(|_| "[]".into());
         snap.git_diffs = self.diff_payloads();
+        let knowledge = self.knowledge();
+        snap.vault_graph_json.clone_from(&knowledge.graph_json);
+        snap.org_agenda_json.clone_from(&knowledge.agenda_json);
         snap
     }
 
@@ -208,7 +217,8 @@ impl Controller {
 
     /// The plugin's buffer is shown in a pane or its panel in the sidebar.
     pub(crate) fn plugin_visible(&self, name: &str) -> bool {
-        self.sidebar_plugin.as_deref() == Some(name)
+        (name == VAULT_PLUGIN && self.graph_pane().is_some())
+            || self.sidebar_plugin.as_deref() == Some(name)
             || self
                 .plugin_buffer(name)
                 .is_some_and(|id| self.ws.panes().any(|p| p.buffer_id == id))
@@ -224,6 +234,7 @@ impl Controller {
         self.inputs_rev.hash(&mut h);
         self.ws.active_buffer_id().0.hash(&mut h);
         self.sidebar_plugin.hash(&mut h);
+        self.knowledge_key().hash(&mut h);
         h.finish()
     }
 
@@ -241,6 +252,10 @@ impl Controller {
                     failures: 0,
                     retry_at: None,
                 };
+                if name == VAULT_PLUGIN {
+                    self.note_vault_view(&view.panel);
+                    self.bump();
+                }
                 Some(view)
             }
             Err(e) => {
@@ -301,6 +316,9 @@ impl Controller {
     pub(crate) fn refresh_open_plugins(&mut self) {
         let mut names: Vec<String> = self.plugin_buffers.keys().cloned().collect();
         names.extend(self.sidebar_plugin.clone());
+        if self.graph_pane().is_some() {
+            names.push(VAULT_PLUGIN.to_owned());
+        }
         names.sort();
         names.dedup();
         for name in names {
@@ -310,9 +328,13 @@ impl Controller {
 
     fn set_sidebar_panel(&mut self, name: &str, view: &PluginView) {
         // Without a pane showing the plugin's buffer, its lines go into the sidebar too.
-        let with_lines = !self
-            .plugin_buffer(name)
-            .is_some_and(|id| self.ws.panes().any(|p| p.buffer_id == id));
+        // The note plugins' panels already list the same entries, so they skip them.
+        let rich_panel = matches!(name, crate::notes::ORG_PLUGIN | crate::notes::VAULT_PLUGIN)
+            && !view.panel.nodes.is_empty();
+        let with_lines = !rich_panel
+            && !self
+                .plugin_buffer(name)
+                .is_some_and(|id| self.ws.panes().any(|p| p.buffer_id == id));
         self.sidebar = vec![SidebarPanel {
             plugin: name.to_owned(),
             title: view.title.clone(),
@@ -323,6 +345,7 @@ impl Controller {
 
     /// Shows a plugin's panel in the sidebar.
     pub(crate) fn show_sidebar(&mut self, name: &str) {
+        self.leave_zen_for_panel();
         if name == INSPECTOR {
             self.open_inspector(None);
             return;
@@ -339,6 +362,7 @@ impl Controller {
 
     /// Opens (or focuses) a plugin's generated buffer in a split and shows its panel.
     pub fn open_plugin_buffer(&mut self, name: &str) {
+        self.leave_zen_for_panel();
         if self.plugins.plugin(name).is_none() {
             self.status(Severity::Error, format!("no plugin named `{name}`"));
             return;
@@ -554,7 +578,7 @@ impl Controller {
             self.apply_edit_batches(plugin, batches, snap_rev);
         }
         for write in rest {
-            self.apply_write(write, queue);
+            self.apply_write(plugin, write, queue);
         }
         result.view_dirty
     }
@@ -596,35 +620,42 @@ impl Controller {
         self.sync();
     }
 
-    fn apply_write(&mut self, write: QueuedWrite, queue: &mut VecDeque<WorkRequest>) {
+    fn apply_write(&mut self, plugin: &str, write: QueuedWrite, queue: &mut VecDeque<WorkRequest>) {
         match write {
             // Batched into one transaction per buffer by `apply_result`.
             QueuedWrite::ProposeEdit { .. } => {}
+            // Paths name files or open (possibly unsaved, pathless) buffers; vault notes
+            // also resolve by title or stem, and a missing note opens as a new one.
             QueuedWrite::JumpTo { path, line } => {
-                if !path.is_empty() {
-                    let target = self.resolve(&path);
-                    if let Err(e) = self.open_path(&target) {
-                        self.status(Severity::Error, e);
-                        return;
-                    }
-                } else {
+                if path.is_empty() {
                     self.focus_text_pane();
+                } else if !self.open_target(&path, true, false) {
+                    return;
                 }
                 self.goto(line, 0);
+                self.note_focus();
             }
+            // Only the vault (or a note path) may resolve by title or open a new note:
+            // another plugin naming a missing file gets a status message, not a fake note.
             QueuedWrite::OpenFile { path } => {
-                let target = self.resolve(&path);
-                if let Err(e) = self.open_path(&target) {
-                    self.status(Severity::Error, e);
+                let note = plugin == crate::notes::VAULT_PLUGIN || is_note_target(&path);
+                if self.open_target(&path, note, note) {
+                    self.note_focus();
                 }
             }
             QueuedWrite::SwitchProjection { kind } => {
+                let Some(src) = self.source else {
+                    return;
+                };
                 let projection = match kind.as_str() {
-                    "markdown" => ProjectionKind::MarkdownRich,
+                    "markdown" => match self.rich_projection(src) {
+                        ProjectionKind::Code => ProjectionKind::MarkdownRich,
+                        rich => rich,
+                    },
                     "raw" => ProjectionKind::RawSource,
                     _ => ProjectionKind::Code,
                 };
-                if let Some(pane) = self.source.and_then(|s| self.pane_showing(s))
+                if let Some(pane) = self.pane_showing(src)
                     && let Some(p) = self.ws.pane_mut(pane)
                 {
                     p.projection = projection;
@@ -649,4 +680,12 @@ impl Controller {
             }
         }
     }
+}
+
+/// Whether a path names a Markdown or Org note.
+fn is_note_target(path: &str) -> bool {
+    Path::new(path.trim()).extension().is_some_and(|e| {
+        let e = e.to_string_lossy().to_ascii_lowercase();
+        matches!(e.as_str(), "md" | "markdown" | "org")
+    })
 }

@@ -8,10 +8,11 @@ use zeile_core::{BufferKind, ByteOffset, LanguageId, LineIdx, Mode, PaneId, Proj
 use zeile_display::{IslandKind, RowKind, RowSpec, floor_char_boundary};
 
 use crate::compose::{CaretStyle, ComposedMap, ComposedText, compose_row};
+use crate::graph::{GRAPH_PLUGIN, graph_pane};
 use crate::host::UiCommand;
 use crate::metrics::{
-    CHAR_W, CODE_FONT, CODE_TEXT_X, GUTTER_W, LINE_H, MARK_W, MD_FONT, MD_LINE_H, MD_PAD_X,
-    MERMAID_MAX_W, MERMAID_MIN_W, TEXT_GAP,
+    CHAR_W, CODE_FONT, GUTTER_W, LINE_H, MARK_W, MD_FONT, MD_LINE_H, MD_PAD_X, MERMAID_MAX_W,
+    MERMAID_MIN_W, TEXT_GAP,
 };
 use crate::panel::render_document;
 use crate::state::UiState;
@@ -41,19 +42,7 @@ pub(crate) fn styled_text(c: ComposedText, font: TextStyle, color: Color) -> El 
 }
 
 fn language_name(lang: LanguageId) -> &'static str {
-    match lang {
-        LanguageId::Rust => "Rust",
-        LanguageId::Markdown => "Markdown",
-        LanguageId::Morrow => "Morrow",
-        LanguageId::Json => "JSON",
-        LanguageId::Toml => "TOML",
-        LanguageId::Python => "Python",
-        LanguageId::JavaScript => "JavaScript",
-        LanguageId::Bash => "Bash",
-        LanguageId::C => "C",
-        LanguageId::Go => "Go",
-        LanguageId::Plain => "Plain text",
-    }
+    lang.display_name()
 }
 
 fn segment(t: &Theme, key: String, label: &str, on: bool, cmd: UiCommand) -> El {
@@ -113,6 +102,29 @@ fn pane_header(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
                         projection: ProjectionKind::Code,
                     },
                 ));
+            if doc.language() == LanguageId::Org {
+                seg = seg
+                    .child(segment(
+                        t,
+                        format!("proj-org-{}", pane_id.0),
+                        "Rich Org",
+                        pane.projection == ProjectionKind::OrgRich,
+                        UiCommand::SetProjection {
+                            pane: pane_id,
+                            projection: ProjectionKind::OrgRich,
+                        },
+                    ))
+                    .child(segment(
+                        t,
+                        format!("proj-raw-{}", pane_id.0),
+                        "Raw",
+                        pane.projection == ProjectionKind::RawSource,
+                        UiCommand::SetProjection {
+                            pane: pane_id,
+                            projection: ProjectionKind::RawSource,
+                        },
+                    ));
+            }
             if doc.language() == LanguageId::Markdown {
                 seg = seg
                     .child(segment(
@@ -194,7 +206,35 @@ pub(crate) fn render_pane(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
         return el();
     };
     let focused = pane_id == ws.active_pane_id();
+    let mut graph = false;
     let body = match ws.buffer(pane.buffer_id) {
+        Some(BufferKind::Panel(p))
+            if p.plugin_id == GRAPH_PLUGIN
+                && s.host
+                    .panel_document(pane.buffer_id)
+                    .is_some_and(zeile_protocol::UiDocument::has_graph) =>
+        {
+            let doc = s
+                .host
+                .panel_document(pane.buffer_id)
+                .cloned()
+                .unwrap_or_default();
+            graph = true;
+            col()
+                .key(body_key(pane_id))
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .fill(t.bg)
+                .child(graph_pane(
+                    s,
+                    t,
+                    &doc,
+                    s.pane_body(pane_id),
+                    focused,
+                    move |s: &mut UiState| s.host.command(UiCommand::FocusPane(pane_id)),
+                ))
+        }
         Some(BufferKind::Panel(p)) => {
             let doc = s.host.panel_document(pane.buffer_id);
             let plugin = p.plugin_id.clone();
@@ -219,7 +259,18 @@ pub(crate) fn render_pane(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
         Some(_) => row_surface(s, t, pane_id),
         None => el().grow(1.0),
     };
-    col()
+    if s.zen.get() {
+        // Zen: no header, border, or card; just the text on the canvas.
+        return col()
+            .key(format!("pane-{}", pane_id.0))
+            .w_full()
+            .h_full()
+            .min_w(0.0)
+            .min_h(0.0)
+            .fill(t.bg)
+            .child(body);
+    }
+    let card = col()
         .key(format!("pane-{}", pane_id.0))
         .w_full()
         .h_full()
@@ -232,8 +283,12 @@ pub(crate) fn render_pane(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
         )
         .clip_rounded(8.0)
         .fill(t.bg)
-        .motion(motion::SNAPPY)
-        .child(pane_header(s, t, pane_id))
+        .motion(motion::SNAPPY);
+    // The graph draws its own richer header; a second generic one would repeat it.
+    if graph {
+        return card.child(body);
+    }
+    card.child(pane_header(s, t, pane_id))
         .child(el().w_full().h(1.0).fill(t.border))
         .child(body)
 }
@@ -388,7 +443,7 @@ fn render_row(s: &UiState, pane_id: PaneId, row_idx: usize) -> El {
     let Some(pane) = ws.pane(pane_id) else {
         return el().w_full().h(LINE_H);
     };
-    let fixed = !matches!(pane.projection, ProjectionKind::MarkdownRich)
+    let fixed = !pane.projection.is_rich()
         || matches!(ws.buffer(pane.buffer_id), Some(BufferKind::Generated(_)));
     match &spec.kind {
         RowKind::Island(kind) => render_island(s, &t, pane_id, &spec, kind, fixed),
@@ -455,18 +510,18 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
     } else {
         t.bg
     };
-    let mut r = row()
-        .w_full()
-        .h(LINE_H)
-        .center_y()
-        .fill(bg)
-        .clip_x()
-        .child(el().w(4.0))
-        .child(el().w(3.0).h(LINE_H - 6.0).radius(1.5).fill(mark_color))
-        .child(el().w(MARK_W - 7.0))
-        .child(row().w(GUTTER_W).justify_end().child(number))
-        .child(el().w(TEXT_GAP))
-        .child(hscrolled(body, sx));
+    let text_x = s.code_text_x();
+    let mut r = row().w_full().h(LINE_H).center_y().fill(bg).clip_x();
+    r = if s.zen.get() {
+        r.child(el().w(text_x).shrink_by(0.0))
+    } else {
+        r.child(el().w(4.0))
+            .child(el().w(3.0).h(LINE_H - 6.0).radius(1.5).fill(mark_color))
+            .child(el().w(MARK_W - 7.0))
+            .child(row().w(GUTTER_W).justify_end().child(number))
+            .child(el().w(TEXT_GAP))
+    };
+    r = r.child(hscrolled(body, sx));
     if let Some(d) = diag {
         r = r.child(
             row()
@@ -489,11 +544,11 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
         && focused
         && let Some(col) = caret_column(&spec)
     {
-        let x = CODE_TEXT_X + col as f32 * CHAR_W - sx;
+        let x = text_x + col as f32 * CHAR_W - sx;
         r = r.child(ime_marker(x, 3.0, LINE_H - 6.0));
     }
     let origin = TextOrigin {
-        x: CODE_TEXT_X - sx,
+        x: text_x - sx,
         advance: CHAR_W,
     };
     r.on_press(click_to_caret(pane_id, key, spec, map, origin))
@@ -867,11 +922,19 @@ fn render_island(
                     });
                 })
                 .child(
-                    text(format!("⋯ {hidden_lines} hidden lines"))
-                        .font(TextStyle::new(11.0, 600.0))
-                        .color(t.accent),
+                    text(if fixed {
+                        format!("⋯ {hidden_lines} hidden lines")
+                    } else {
+                        format!("… ({hidden_lines} lines)")
+                    })
+                    .font(TextStyle::new(11.0, 600.0))
+                    .color(t.accent),
                 );
-            let left = if fixed { CODE_TEXT_X + 4.0 } else { MD_PAD_X };
+            let left = if fixed {
+                s.code_text_x() + 4.0
+            } else {
+                MD_PAD_X
+            };
             row()
                 .w_full()
                 .h(LINE_H)

@@ -26,6 +26,9 @@ pub const SCENES: &[&str] = &[
     "stress",
     "themes",
     "inspector",
+    "org",
+    "graph",
+    "zen",
 ];
 
 pub const SAMPLE_RUST: &str = r#"//! A tiny line-oriented config parser.
@@ -161,6 +164,9 @@ pub fn apply(c: &mut Controller, name: &str) {
         "stress" => stress(c),
         "themes" => themes(c),
         "inspector" => inspector(c),
+        "org" => org(c),
+        "graph" => graph(c),
+        "zen" => zen(c),
         other => c.ws.set_status(
             zeile_core::Severity::Error,
             format!(
@@ -187,6 +193,14 @@ fn reset(c: &mut Controller) {
     c.prompt = None;
     c.source = None;
     c.inspector = crate::inspector::InspectorState::default();
+    c.zen_mode = false;
+    c.sidebar_before_zen = None;
+    c.graph_buffer = None;
+    c.graph_doc = zeile_protocol::UiDocument::default();
+    c.fold_cycle.clear();
+    c.vault_disk = zeile_services::VaultGraph::default();
+    c.agenda_disk.clear();
+    c.knowledge_rev += 1;
     c.plugins.set_record_all_runs(false);
     // Fresh plugin state, so a scene looks the same however often it is applied.
     for (name, _) in zeile_protocol::BUILTIN_PLUGINS {
@@ -532,4 +546,166 @@ fn inspector(c: &mut Controller) {
         c.verify_replay(id);
     }
     c.open_inspector(Some(crate::inspector::InspectorTab::Plugins));
+}
+
+/// The Org roadmap: scaled headings, TODO pills, priorities, tags, dates, a progress cookie,
+/// one folded subtree, and a table and Mermaid block under their own heading.
+pub const SAMPLE_ORG: &str = r#"#+TITLE: Zeile Q4 Release Plan
+* IN-PROGRESS [#A] Ship the v0.3 notes release :core:morrow:
+  SCHEDULED: <2026-12-09 Wed> DEADLINE: <2026-12-18 Fri>
+** DONE Rich Org projection :display:
+** IN-PROGRESS [#A] Org commands in Morrow [1/2] :morrow:
+   - [X] Cycle TODO states in one undo step
+   - [ ] Agenda filters by tag, see [[architecture]]
+** TODO [#B] Knowledge graph pane :ui:
+   DEADLINE: <2026-12-15 Tue>
+   Fruchterman-Reingold, seeded on a golden-angle spiral.
+   Click a node to open its note.
+** Release metrics & flow
+| Family      | Variants | Contrast |
+|-------------+----------+----------|
+| Catppuccin  |        4 | AA       |
+#+BEGIN_SRC mermaid
+flowchart LR
+  Plan --> Build --> Review --> Ship
+#+END_SRC
+* TODO [#B] Theme polish :themes:
+  SCHEDULED: <2026-12-12 Sat>
+* DONE [#C] v0.2 retrospective :process:
+"#;
+
+fn org(c: &mut Controller) {
+    let lines = SAMPLE_ORG.lines().count() + 1;
+    open_highlighted(
+        c,
+        SceneBuffer::File("roadmap.org"),
+        SAMPLE_ORG,
+        LanguageId::Org,
+        0..lines,
+    );
+    c.ws.active_pane_mut().projection = ProjectionKind::OrgRich;
+    // Fold the graph task's notes (its planning line and two body lines) with the real
+    // `tab` command, leaving the metrics heading, table, and diagram in view.
+    caret_on_line(c, "** TODO [#B] Knowledge graph", 0);
+    c.toggle_fold_at_cursor();
+    // Caret on the planning line of the first task, so markup stays concealed elsewhere.
+    caret_on_line(c, "  SCHEDULED: <2026-12-09", 2);
+    c.note_focus();
+    c.show_sidebar(crate::notes::ORG_PLUGIN);
+    c.ws.clear_status();
+}
+
+/// The notes of the graph scene: `(path, text)`.
+pub const VAULT_NOTES: &[(&str, &str)] = &[
+    (
+        "index.md",
+        "# Zeile Vault\n\nWelcome to the **Zeile** vault. Start with the [[architecture|System Architecture]], then read [[morrow-plugins]] and [[rune-rendering]].\n\n#architecture #editor\n\n## Map of content\n\n- [[org-mode]] plans work with `TODO` states\n- [[themes]] and [[keymaps]] tune the feel\n- [[roadmap.org|Q4 roadmap]] tracks the release\n- [[ideas]] and the dream of a [[mobile-port]]\n\n> Every note is plain text; the graph is only links.\n",
+    ),
+    (
+        "architecture.md",
+        "# System Architecture\n\nCrates: core, display, services, protocol, plugin host, and the Rune UI.\nRendering lives in [[rune-rendering]]; extensions in [[morrow-plugins]].\nBack to [[index|Zeile Vault]].\n\n#architecture #core\n",
+    ),
+    (
+        "morrow-plugins.md",
+        "# Morrow Plugins\n\nSandboxed plugins with explicit capabilities. The [[org-mode]] and vault plugins are built in.\nSee [[architecture]].\n\n#morrow #plugins\n",
+    ),
+    (
+        "rune-rendering.md",
+        "# Rune Rendering\n\nGPU text, Mermaid cards, and this graph. Colors come from [[themes]].\n\n#rune #ui\n",
+    ),
+    (
+        "org-mode.md",
+        "# Org Mode\n\nTODO cycling, checkboxes, and the agenda. Plans live in [[roadmap.org]].\nWritten as [[morrow-plugins]]. Part of [[index|Zeile Vault]].\n\n- [ ] Agenda filters\n- [x] Promote and demote\n\n#org #morrow\n",
+    ),
+    (
+        "themes.md",
+        "# Themes\n\nForty-two built-in themes with contrast floors. Pair them with [[keymaps]].\n\n#ui #themes\n",
+    ),
+    (
+        "keymaps.md",
+        "# Keymaps\n\nHelix, Neovim, Emacs, and Doom homes. See [[architecture]].\n\n#editor\n",
+    ),
+    (
+        "roadmap.org",
+        "#+TITLE: Q4 Roadmap\n\n* TODO [#A] Ship notes :core:\n  Links: [[index]] and [[ideas]]\n* TODO Graph polish :ui:\n* DONE Org projection\n",
+    ),
+    (
+        "ideas.md",
+        "# Ideas\n\n- [ ] A [[mobile-port]]\n- [ ] Plugin marketplace\n- [ ] Shared vaults\n\n#ideas\n",
+    ),
+];
+
+fn graph(c: &mut Controller) {
+    let mut index = None;
+    for (path, text) in VAULT_NOTES {
+        let language = LanguageId::from_path(Path::new(path));
+        let lines = text.lines().count() + 1;
+        let id = open_highlighted(c, SceneBuffer::File(path), text, language, 0..lines);
+        if *path == "index.md" {
+            index = Some(id);
+        }
+    }
+    if let Some(id) = index {
+        c.show_text_buffer(id);
+        c.ws.active_pane_mut().projection = ProjectionKind::MarkdownRich;
+    }
+    caret_on_line(c, "- [[org-mode]]", 4);
+    c.note_focus();
+    c.toggle_vault_graph();
+    c.ws.clear_status();
+}
+
+/// The note written in zen mode.
+pub const SAMPLE_ZEN: &str = r#"# The Quiet Page
+
+Writing is thinking made *visible*. Zen mode clears the toolbar, the sidebar, and the gutters so only the words remain, centered at a calm measure.
+
+## Morning pages
+
+Open a note, press `space z`, and write. Links such as [[daily-notes]] stay live, and `inline code` keeps its quiet pill.
+
+- [x] Hide every panel
+- [x] Center the text column
+- [ ] Write three pages
+
+> The page is quiet. The work is loud.
+
+```mermaid
+flowchart LR
+  Idea --> Draft --> Edit --> Publish
+```
+"#;
+
+fn zen(c: &mut Controller) {
+    let lines = SAMPLE_ZEN.lines().count() + 1;
+    open_highlighted(
+        c,
+        SceneBuffer::Scratch("zen.md"),
+        SAMPLE_ZEN,
+        LanguageId::Markdown,
+        0..lines,
+    );
+    c.ws.active_pane_mut().projection = ProjectionKind::MarkdownRich;
+    caret_on_line(c, "- [ ] Write three pages", 6);
+    c.note_focus();
+    c.show_sidebar("outline");
+    c.zen_width = 760;
+    c.toggle_zen();
+    c.ws.clear_status();
+}
+
+/// Puts the caret `col` bytes into the first line starting with `prefix`.
+fn caret_on_line(c: &mut Controller, prefix: &str, col: usize) {
+    let Some(text) = c.ws.active_document().map(|d| d.text().clone()) else {
+        return;
+    };
+    let src = text.to_string();
+    let Some(line) = src.lines().position(|l| l.starts_with(prefix)) else {
+        return;
+    };
+    let start = text.line_start_byte(LineIdx(line)).0;
+    let end = text.line_end_byte(LineIdx(line)).0;
+    c.ws.set_selections(SelectionSet::from_range(
+        SelectionRange::point(ByteOffset((start + col).min(end))).min_width_1(&text),
+    ));
 }

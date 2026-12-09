@@ -1414,3 +1414,337 @@ fn picked_theme_and_keymap_survive_a_restart_until_config_reloads() {
     let after = restored.capture_session();
     assert_eq!((after.theme, after.keymap), (None, None));
 }
+
+// ----- Notes, Org, graph, and zen (v0.3 wave 3B) ----------------------------------------
+
+const PLAN_ORG: &str = "#+TITLE: Plan\n* TODO [#A] Ship org mode\n* Groceries [1/3]\n- [X] milk\n- [ ] eggs\n- [ ] flour\n** Nested\n   body\n";
+
+/// Runs a command the core hands to the host, as if its key had been pressed.
+fn host(c: &mut Controller, command: CommandId) {
+    let pane = c.ws.active_pane();
+    let req = zeile_core::HostRequest {
+        command,
+        pane_id: pane.id,
+        buffer_id: pane.buffer_id,
+        revision: Revision(0),
+        cursor: None,
+    };
+    c.handle_host(&req);
+}
+
+/// A vault with an Org plan and three linked notes, with the plan open.
+fn notes_workspace(name: &str) -> (Controller, PathBuf, zeile_core::BufferId) {
+    let dir = test_dir(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("plan.org"), PLAN_ORG).unwrap();
+    std::fs::write(
+        dir.join("index.md"),
+        "# Index\n\nSee [[ideas]] and [[todo|the list]].\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("ideas.md"), "# Ideas\n\nBack to [[index]].\n").unwrap();
+    std::fs::write(dir.join("todo.md"), "# Todo\n").unwrap();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    let id = c.open_path(&dir.join("plan.org")).unwrap();
+    (c, dir, id)
+}
+
+#[test]
+fn org_todo_cycles_through_the_plugin_in_one_undo_step() {
+    let (mut c, _dir, id) = notes_workspace("org-cycle");
+    c.caret_at("Ship org");
+    host(&mut c, CommandId::OrgCycleTodo);
+    assert!(
+        text_of(&c, id).contains("* IN-PROGRESS [#A] Ship org mode"),
+        "{}\n{:?}",
+        text_of(&c, id),
+        c.ws.status()
+    );
+    keys(&mut c, "u");
+    assert_eq!(text_of(&c, id), PLAN_ORG, "one undo step reverts the cycle");
+}
+
+#[test]
+fn org_checkbox_toggle_updates_the_cookie_and_headings_promote_and_demote() {
+    let (mut c, _dir, id) = notes_workspace("org-check");
+    c.caret_at("eggs");
+    host(&mut c, CommandId::OrgToggleCheckbox);
+    let text = text_of(&c, id);
+    assert!(text.contains("- [X] eggs"), "{text}");
+    assert!(text.contains("* Groceries [2/3]"), "{text}");
+
+    c.caret_at("Nested");
+    host(&mut c, CommandId::OrgDemote);
+    assert!(
+        text_of(&c, id).contains("\n*** Nested"),
+        "{}",
+        text_of(&c, id)
+    );
+    c.caret_at("Nested");
+    host(&mut c, CommandId::OrgPromote);
+    host(&mut c, CommandId::OrgPromote);
+    assert!(
+        text_of(&c, id).contains("\n* Nested"),
+        "{}",
+        text_of(&c, id)
+    );
+}
+
+#[test]
+fn tab_folds_a_subtree_and_shift_tab_cycles_global_visibility() {
+    let (mut c, _dir, _id) = notes_workspace("org-fold");
+    c.caret_at("Groceries");
+    keys(&mut c, "\u{1b}");
+    c.handle_key(KeyInput::new(LogicalKey::Tab));
+    let folds = c.ws.active_pane().folds.clone();
+    assert!(
+        matches!(folds.as_slice(), [(2, end)] if *end >= 7),
+        "the Groceries subtree folds: {folds:?}"
+    );
+    c.handle_key(KeyInput::new(LogicalKey::Tab));
+    assert!(c.ws.active_pane().folds.is_empty(), "tab again unfolds");
+
+    // Overview, then contents, then everything again.
+    host(&mut c, CommandId::CycleGlobalFolds);
+    let overview = c.ws.active_pane().folds.clone();
+    assert!(
+        overview.iter().any(|&(start, _)| start == 2),
+        "{overview:?}"
+    );
+    host(&mut c, CommandId::CycleGlobalFolds);
+    let contents = c.ws.active_pane().folds.clone();
+    assert_ne!(contents, overview);
+    host(&mut c, CommandId::CycleGlobalFolds);
+    assert!(c.ws.active_pane().folds.is_empty());
+}
+
+#[test]
+fn follow_link_opens_the_wikilink_target_note() {
+    let (mut c, dir, _id) = notes_workspace("wikilink");
+    let index = c.open_path(&dir.join("index.md")).unwrap();
+    assert_eq!(c.ws.active_buffer_id(), index);
+    c.caret_at("ideas]]");
+    host(&mut c, CommandId::FollowLink);
+    let ideas = c
+        .buffer_for_path(&dir.join("ideas.md"))
+        .expect("ideas.md opened");
+    assert_eq!(c.ws.active_buffer_id(), ideas);
+
+    // An aliased link resolves by its target, not its label.
+    c.show_text_buffer(index);
+    c.caret_at("todo|");
+    host(&mut c, CommandId::FollowLink);
+    let todo = c
+        .buffer_for_path(&dir.join("todo.md"))
+        .expect("todo.md opened");
+    assert_eq!(c.ws.active_buffer_id(), todo);
+}
+
+#[test]
+fn follow_link_never_leaves_the_workspace() {
+    let (mut c, dir, _id) = notes_workspace("link-escape");
+    let outside = test_dir("link-escape-outside");
+    std::fs::write(outside.join("secret.md"), "# Secret\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.join("secret.md"), dir.join("leak.md")).unwrap();
+    std::fs::write(
+        dir.join("escape.md"),
+        "# Escape\n\n[[/etc/passwd]]\n[[../../etc/passwd]]\n[[leak]]\n[x](..%2F..%2Fetc%2Fpasswd)\n",
+    )
+    .unwrap();
+    let escape = c.open_path(&dir.join("escape.md")).unwrap();
+    let buffers = c.ws.buffers().count();
+    let mut needles = vec!["/etc/passwd]]", "../../etc/passwd]]", "..%2F"];
+    if cfg!(unix) {
+        needles.push("leak]]");
+    }
+    for needle in needles {
+        c.show_text_buffer(escape);
+        c.caret_at(needle);
+        host(&mut c, CommandId::FollowLink);
+        assert_eq!(c.ws.active_buffer_id(), escape, "{needle} stays put");
+        assert_eq!(c.ws.buffers().count(), buffers, "{needle} opened nothing");
+        assert!(
+            status_text(&c).contains("leaves the workspace"),
+            "{needle}: {:?}",
+            c.ws.status()
+        );
+    }
+    assert!(c.buffer_for_path(Path::new("/etc/passwd")).is_none());
+}
+
+#[test]
+fn follow_link_resolves_relative_to_the_source_note_and_jumps_to_headings() {
+    let (mut c, dir, _id) = notes_workspace("link-relative");
+    std::fs::create_dir_all(dir.join("notes/sub dir")).unwrap();
+    std::fs::write(dir.join("b.md"), "# Root B\n").unwrap();
+    std::fs::write(
+        dir.join("notes/b.md"),
+        "# Notes B\n\nintro\n\n## Deep Dive\n\nbody\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("notes/sub dir/c.md"), "# C\n").unwrap();
+    std::fs::write(
+        dir.join("notes/a.md"),
+        "# A\n\n[B](./b.md)\n[up](../index.md)\n[C](sub%20dir/c.md)\n[[b#Deep Dive]]\n[dive](b.md#deep-dive)\n",
+    )
+    .unwrap();
+    let a = c.open_path(&dir.join("notes/a.md")).unwrap();
+    let follow = |c: &mut Controller, needle: &str| {
+        c.show_text_buffer(a);
+        c.caret_at(needle);
+        host(c, CommandId::FollowLink);
+    };
+
+    follow(&mut c, "[B]");
+    let notes_b = c
+        .buffer_for_path(&dir.join("notes/b.md"))
+        .expect("notes/b.md");
+    assert_eq!(c.ws.active_buffer_id(), notes_b, "{:?}", c.ws.status());
+    assert!(
+        c.buffer_for_path(&dir.join("b.md")).is_none(),
+        "not the root b.md"
+    );
+
+    follow(&mut c, "[up]");
+    let index = c.buffer_for_path(&dir.join("index.md")).expect("index.md");
+    assert_eq!(c.ws.active_buffer_id(), index);
+
+    follow(&mut c, "[C]");
+    let sub = c
+        .buffer_for_path(&dir.join("notes/sub dir/c.md"))
+        .expect("percent-decoded path");
+    assert_eq!(c.ws.active_buffer_id(), sub);
+
+    for needle in ["[[b#", "[dive]"] {
+        follow(&mut c, needle);
+        assert_eq!(c.ws.active_buffer_id(), notes_b, "{needle}");
+        assert_eq!(c.cursor_line(notes_b), 4, "{needle} lands on the heading");
+    }
+}
+
+#[test]
+fn a_plugin_opening_a_missing_source_file_does_not_invent_a_note() {
+    let (dir, file) = workspace();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    let main = c.open_path(&file).unwrap();
+    let buffers = c.ws.buffers().count();
+    let mut visit = Action::new("visit");
+    visit.text_arg = "src/foo.rs".to_owned();
+    c.plugin_action("git_status", visit);
+    assert_eq!(c.ws.buffers().count(), buffers, "no `# foo` scratch buffer");
+    assert_eq!(c.ws.active_buffer_id(), main);
+    assert_eq!(status_text(&c), "File not found: src/foo.rs");
+
+    // A note path from another plugin still opens as a new note.
+    let mut visit = Action::new("visit");
+    visit.text_arg = "drafts.md".to_owned();
+    c.plugin_action("git_status", visit);
+    assert_eq!(c.ws.buffers().count(), buffers + 1, "{:?}", c.ws.status());
+}
+
+#[test]
+fn the_graph_pane_opens_and_a_node_click_opens_its_note() {
+    let (mut c, dir, _id) = notes_workspace("graph");
+    let index = c.open_path(&dir.join("index.md")).unwrap();
+    wait_for(&mut c, "the vault scan", |c| {
+        c.knowledge()
+            .graph
+            .nodes
+            .iter()
+            .any(|n| n.rel_path == "ideas.md")
+    });
+    host(&mut c, CommandId::OpenVaultGraph);
+    let graph = c.graph_buffer().expect("graph buffer");
+    assert!(c.graph_pane().is_some(), "the graph shows in a pane");
+    assert_eq!(
+        c.ws.active_buffer_id(),
+        index,
+        "the text pane keeps the focus"
+    );
+    let doc = c.panel_document(graph).expect("graph document");
+    assert!(
+        doc.graph_nodes.iter().any(|n| n.id == "ideas.md"),
+        "{:?}",
+        doc.graph_nodes
+    );
+
+    // Clicking a node is a plugin action the vault plugin turns into an open.
+    c.plugin_action("vault_graph", Action::new("vault:open:ideas.md"));
+    let ideas = c
+        .buffer_for_path(&dir.join("ideas.md"))
+        .expect("ideas.md opened");
+    assert_eq!(c.ws.active_buffer_id(), ideas, "{:?}", c.ws.status());
+
+    // The toggle closes the pane again.
+    host(&mut c, CommandId::OpenVaultGraph);
+    assert!(c.graph_pane().is_none());
+}
+
+#[test]
+fn zen_hides_the_chrome_and_restores_the_sidebar() {
+    let (mut c, _dir, _id) = notes_workspace("zen");
+    c.show_sidebar("outline");
+    host(&mut c, CommandId::ToggleZenMode);
+    assert!(c.chrome().zen_mode);
+    assert!(c.sidebar().is_empty(), "zen hides the sidebar");
+    host(&mut c, CommandId::ToggleZenMode);
+    assert!(!c.chrome().zen_mode);
+    assert!(c.sidebar().iter().any(|p| p.plugin == "outline"));
+
+    host(&mut c, CommandId::ToggleMinimalMode);
+    assert!(c.chrome().minimal_mode);
+}
+
+#[test]
+fn zen_stays_quiet_names_its_keys_and_yields_to_panels() {
+    let (mut c, _dir, _id) = notes_workspace("zen-quiet");
+    host(&mut c, CommandId::ToggleZenMode);
+    assert!(c.chrome().zen_mode);
+    assert!(
+        c.ws.status().is_none(),
+        "no sticky status pill on the quiet page"
+    );
+    assert_eq!(c.chrome().zen_hint, "space z");
+
+    // Opening the graph or a sidebar panel leaves zen so it is visible.
+    host(&mut c, CommandId::OpenVaultGraph);
+    assert!(!c.chrome().zen_mode, "the graph leaves zen");
+    assert!(c.graph_pane().is_some());
+    host(&mut c, CommandId::OpenVaultGraph);
+    for open in [
+        |c: &mut Controller| c.show_sidebar("outline"),
+        |c: &mut Controller| c.open_inspector(None),
+        |c: &mut Controller| c.open_org_agenda(),
+    ] {
+        host(&mut c, CommandId::ToggleZenMode);
+        assert!(c.chrome().zen_mode);
+        open(&mut c);
+        assert!(!c.chrome().zen_mode, "{:?}", c.sidebar_plugin);
+        assert!(c.sidebar_plugin.is_some());
+    }
+
+    c.switch_keymap(KeymapPreset::Emacs);
+    assert_eq!(c.chrome().zen_hint, "C-c z");
+}
+
+#[test]
+fn note_commands_run_from_the_command_line() {
+    let (mut c, _dir, _id) = notes_workspace("note-cmdline");
+    for name in ["zen", "minimal", "graph", "agenda"] {
+        assert!(
+            matches!(
+                c.ws.execute_command_line(name),
+                zeile_core::CommandOutcome::Host(_)
+            ),
+            "{name} reaches the host"
+        );
+    }
+    keys(&mut c, ":zen\n");
+    assert!(c.chrome().zen_mode, "{:?}", c.ws.status());
+    keys(&mut c, ":zen\n");
+    keys(&mut c, ":graph\n");
+    assert!(c.graph_pane().is_some(), "{:?}", c.ws.status());
+    keys(&mut c, ":agenda\n");
+    assert!(c.plugin_buffer("org_mode").is_some(), "{:?}", c.ws.status());
+}

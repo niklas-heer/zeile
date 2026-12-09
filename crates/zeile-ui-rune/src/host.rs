@@ -144,6 +144,14 @@ pub enum UiCommand {
     OpenKeymapPicker,
     /// Toggle the plugin, extension, and config inspector in the sidebar.
     OpenInspector,
+    /// Toggle the Knowledge Graph pane (and the vault backlinks sidebar).
+    OpenVaultGraph,
+    /// Open the Org agenda buffer and its sidebar.
+    OpenOrgAgenda,
+    /// Toggle distraction-free zen mode.
+    ToggleZen,
+    /// Toggle minimal chrome (no top toolbar).
+    ToggleMinimal,
     ReloadPlugins,
     ReloadConfig,
     /// A plugin panel button or item.
@@ -183,6 +191,16 @@ pub struct ChromeInfo {
     pub open_plugins: Vec<String>,
     /// Display name of the active theme, e.g. `Catppuccin Mocha`.
     pub theme_name: String,
+    /// Distraction-free mode: no toolbar, sidebar, pane headers, gutters, or status bar;
+    /// the active pane is centered at [`Self::zen_width`].
+    pub zen_mode: bool,
+    /// Minimal chrome: no top toolbar, panes and the status bar stay.
+    pub minimal_mode: bool,
+    /// Width of the centered zen text column in points (clamped to 560..=1100 when drawn).
+    pub zen_width: f32,
+    /// The key sequence that toggles zen mode in the active keymap, e.g. `space z` or
+    /// `C-c z`; empty when it has none.
+    pub zen_hint: String,
 }
 
 /// Cost of the last Morrow plugin run.

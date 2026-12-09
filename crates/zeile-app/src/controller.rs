@@ -4,9 +4,11 @@
 //! Every background reply is tagged with `(buffer_id, revision)` or a request id; replies
 //! that no longer match the buffer or the open request are dropped.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -23,8 +25,8 @@ use zeile_plugin_host::{
 };
 use zeile_protocol::{GitStatusEntry, SymbolInfo, UiDocument};
 use zeile_services::{
-    LspDiagnosticItem, LspEvent, LspRequestId, LspTextEdit, RequestId, ServiceHub,
-    ServiceHubConfig, ServiceReply, WatchEventKind,
+    LspDiagnosticItem, LspEvent, LspRequestId, LspTextEdit, OrgAgendaItem, RequestId, ServiceHub,
+    ServiceHubConfig, ServiceReply, VaultGraph, WatchEventKind,
 };
 use zeile_ui_rune::{
     CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, HoverCard, QuitConfirm, SidebarPanel,
@@ -33,6 +35,7 @@ use zeile_ui_rune::{
 
 use crate::convert;
 use crate::inspector::{INSPECTOR, InspectorState, InspectorTab};
+use crate::notes::{FoldCycle, Knowledge};
 use crate::overlay::OverlayState;
 use crate::plugins::ViewGate;
 use crate::session::{self, Session};
@@ -287,6 +290,28 @@ pub struct Controller {
     outline_cursor: Option<(BufferId, usize)>,
     /// Scenes freeze the content: background replies for buffers are ignored.
     pub(crate) offline: bool,
+    /// Distraction-free zen mode.
+    pub(crate) zen_mode: bool,
+    /// Minimal chrome: no top toolbar.
+    pub(crate) minimal_mode: bool,
+    /// Width of the zen text column (from `config.mr`, scenes may override it).
+    pub(crate) zen_width: u32,
+    /// The sidebar plugin shown before zen mode (restored on the way out).
+    pub(crate) sidebar_before_zen: Option<Option<String>>,
+    /// The workspace vault graph and Org agenda as last scanned from disk.
+    pub(crate) vault_disk: VaultGraph,
+    pub(crate) agenda_disk: Vec<OrgAgendaItem>,
+    pub(crate) vault_request: Option<RequestId>,
+    pub(crate) agenda_request: Option<RequestId>,
+    /// Bumped whenever a disk scan arrives.
+    pub(crate) knowledge_rev: u64,
+    /// The disk scans overlaid with open note buffers, keyed by their inputs.
+    pub(crate) knowledge_cache: RefCell<Option<Rc<Knowledge>>>,
+    /// Global fold visibility per pane (`S-tab`).
+    pub(crate) fold_cycle: HashMap<PaneId, FoldCycle>,
+    /// The Knowledge Graph panel buffer, and the vault panel it draws.
+    pub(crate) graph_buffer: Option<BufferId>,
+    pub(crate) graph_doc: UiDocument,
 }
 
 impl Controller {
@@ -371,6 +396,19 @@ impl Controller {
             chosen_keymap: None,
             outline_cursor: None,
             offline: false,
+            zen_mode: false,
+            minimal_mode: false,
+            zen_width: 780,
+            sidebar_before_zen: None,
+            vault_disk: VaultGraph::default(),
+            agenda_disk: Vec::new(),
+            vault_request: None,
+            agenda_request: None,
+            knowledge_rev: 0,
+            knowledge_cache: RefCell::new(None),
+            fold_cycle: HashMap::new(),
+            graph_buffer: None,
+            graph_doc: UiDocument::default(),
         };
         for (name, _) in zeile_protocol::BUILTIN_PLUGINS {
             if let Err(e) = c.plugins.load_builtin(name) {
@@ -381,6 +419,7 @@ impl Controller {
         c.load_user_plugins();
         c.remember_mtimes();
         c.refresh_git_status();
+        c.request_knowledge();
         c
     }
 
@@ -480,14 +519,11 @@ impl Controller {
 
     // ----- opening buffers -----------------------------------------------------------
 
-    /// Opens a file in the active pane (reusing its buffer when already open).
+    /// Opens a file in the active pane (reusing its buffer when already open, even an
+    /// unsaved in-memory one that has no file on disk yet).
     pub fn open_path(&mut self, path: &Path) -> Result<BufferId, String> {
-        if let Some(id) = self.buffer_for_path(path)
-            && let Some(pane) = self.pane_showing(id)
-        {
-            self.ws.focus_pane(pane);
-            self.source = Some(id);
-            self.bump();
+        if let Some(id) = self.buffer_for_path(path) {
+            self.show_text_buffer(id);
             return Ok(id);
         }
         self.focus_text_pane();
@@ -556,6 +592,8 @@ impl Controller {
             KeymapPreset::Helix
         });
         self.set_keymap_preset(preset);
+        self.minimal_mode = cfg.minimal_chrome;
+        self.zen_width = cfg.zen_width;
         self.bump();
     }
 
@@ -930,6 +968,9 @@ impl Controller {
             }
             if saved {
                 self.refresh_git_status();
+                if language.is_rich_prose() {
+                    self.request_knowledge();
+                }
             }
         }
         self.synced.insert(
@@ -1094,7 +1135,18 @@ impl Controller {
                         .set_status(Severity::Error, format!("git {op:?}: {e}"));
                 }
             }
-            ServiceReply::FileChanged(event) => self.on_file_changed(&event.path, event.kind),
+            ServiceReply::VaultGraph { request_id, graph } => {
+                self.on_vault_graph(request_id, graph);
+            }
+            ServiceReply::OrgAgenda { request_id, items } => {
+                self.on_org_agenda(request_id, items);
+            }
+            ServiceReply::FileChanged(event) => {
+                if Self::is_note_path(&event.path) {
+                    self.request_knowledge();
+                }
+                self.on_file_changed(&event.path, event.kind);
+            }
             ServiceReply::Lsp {
                 language,
                 server_gen,
@@ -1203,6 +1255,8 @@ impl Controller {
                 if let Some(p) = self.pane_showing(id).and_then(|p| self.ws.pane_mut(p)) {
                     p.selections = applied.selection;
                 }
+                // Line-indexed folds no longer describe the reloaded text.
+                self.ws.clear_folds(id);
                 self.ws
                     .set_status(Severity::Info, format!("reloaded {name} from disk"));
             }
@@ -1745,6 +1799,17 @@ impl Controller {
                 }
             }
             CommandId::Quit => self.save_session(),
+            CommandId::ToggleZenMode => self.toggle_zen(),
+            CommandId::ToggleMinimalMode => self.toggle_minimal(),
+            CommandId::FollowLink => self.follow_link(),
+            CommandId::ToggleFoldAtCursor => self.toggle_fold_at_cursor(),
+            CommandId::CycleGlobalFolds => self.cycle_global_folds(),
+            CommandId::OrgCycleTodo => self.org_edit("org:cycle_todo"),
+            CommandId::OrgToggleCheckbox => self.org_edit("org:toggle_checkbox"),
+            CommandId::OrgPromote => self.org_edit("org:promote"),
+            CommandId::OrgDemote => self.org_edit("org:demote"),
+            CommandId::OpenVaultGraph => self.toggle_vault_graph(),
+            CommandId::OpenOrgAgenda => self.open_org_agenda(),
             other => {
                 self.status(
                     Severity::Warning,
@@ -1872,11 +1937,13 @@ impl Controller {
         let Some(buffer) = self.ws.pane(pane).map(|p| p.buffer_id) else {
             return;
         };
-        let is_markdown = self
-            .text_doc(buffer)
-            .is_some_and(|d| d.language() == LanguageId::Markdown);
-        if projection == ProjectionKind::MarkdownRich && !is_markdown {
+        let language = self.text_doc(buffer).map(TextDocument::language);
+        if projection == ProjectionKind::MarkdownRich && language != Some(LanguageId::Markdown) {
             self.status(Severity::Warning, "rich Markdown needs a Markdown buffer");
+            return;
+        }
+        if projection == ProjectionKind::OrgRich && language != Some(LanguageId::Org) {
+            self.status(Severity::Warning, "rich Org needs an Org buffer");
             return;
         }
         if let Some(p) = self.ws.pane_mut(pane) {
@@ -1887,9 +1954,14 @@ impl Controller {
 
     fn toggle_projection(&mut self) {
         let pane = self.ws.active_pane_id();
-        let next = match self.ws.active_pane().projection {
-            ProjectionKind::MarkdownRich => ProjectionKind::RawSource,
-            _ => ProjectionKind::MarkdownRich,
+        let rich = match self.rich_projection(self.ws.active_buffer_id()) {
+            ProjectionKind::Code => ProjectionKind::MarkdownRich,
+            rich => rich,
+        };
+        let next = if self.ws.active_pane().projection.is_rich() {
+            ProjectionKind::RawSource
+        } else {
+            rich
         };
         self.set_projection(pane, next);
     }
@@ -2267,6 +2339,10 @@ impl EditorHost for Controller {
                 .chain(self.sidebar_plugin.iter().cloned())
                 .collect(),
             theme_name: self.theme_name(),
+            zen_mode: self.zen_mode,
+            minimal_mode: self.minimal_mode && !self.zen_mode,
+            zen_width: self.zen_width as f32,
+            zen_hint: self.zen_hint(),
         }
     }
 
@@ -2278,8 +2354,8 @@ impl EditorHost for Controller {
         &self.sidebar
     }
 
-    fn panel_document(&self, _buffer: BufferId) -> Option<&UiDocument> {
-        None
+    fn panel_document(&self, buffer: BufferId) -> Option<&UiDocument> {
+        (self.graph_buffer == Some(buffer)).then_some(&self.graph_doc)
     }
 
     fn capability_prompt(&self) -> Option<&CapabilityPrompt> {
@@ -2443,6 +2519,10 @@ impl EditorHost for Controller {
             UiCommand::OpenThemePicker => self.open_theme_picker(),
             UiCommand::OpenKeymapPicker => self.open_keymap_picker(),
             UiCommand::OpenInspector => self.toggle_inspector(),
+            UiCommand::OpenVaultGraph => self.toggle_vault_graph(),
+            UiCommand::OpenOrgAgenda => self.open_org_agenda(),
+            UiCommand::ToggleZen => self.toggle_zen(),
+            UiCommand::ToggleMinimal => self.toggle_minimal(),
             UiCommand::ReloadPlugins => self.reload_plugins(),
             UiCommand::ReloadConfig => self.reload_config(),
             UiCommand::PluginAction { plugin, action } => self.plugin_action(&plugin, action),

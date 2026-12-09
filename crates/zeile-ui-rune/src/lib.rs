@@ -8,6 +8,7 @@
 //! can drive it with `App::headless_runtime`.
 
 mod compose;
+mod graph;
 mod host;
 mod keys;
 mod metrics;

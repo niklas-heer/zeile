@@ -103,6 +103,7 @@ pub const fn lsp_language_id(language: LanguageId) -> &'static str {
     match language {
         LanguageId::Rust => "rust",
         LanguageId::Markdown => "markdown",
+        LanguageId::Org => "org",
         LanguageId::Morrow => "morrow",
         LanguageId::Json => "json",
         LanguageId::Toml => "toml",

@@ -8,8 +8,9 @@ use zeile_core::{
 };
 use zeile_display::{DiagSeverity, GutterMark};
 
-use crate::host::{UiCommand, UiOverlay};
-use crate::metrics::SIDEBAR_W;
+use crate::graph::{GRAPH_PLUGIN, mini_graph_card};
+use crate::host::{ChromeInfo, UiCommand, UiOverlay};
+use crate::metrics::{SIDEBAR_W, ZEN_MAX_W, ZEN_MIN_W};
 use crate::overlay::{capability_modal, pending_infobox, quit_modal, render_overlay};
 use crate::pane::{body_key, render_pane, scroll_key};
 use crate::panel::render_document;
@@ -20,43 +21,72 @@ use crate::theme::Theme;
 pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     s.prune();
     let t = s.theme();
+    let chrome = s.host.chrome();
+    s.zen.set(chrome.zen_mode);
     let ws = s.host.workspace();
     // Row surfaces size their content (horizontal scroll, Mermaid width) from the last layout.
     for pane in ws.panes() {
         if let Some([w, _]) = cx.layout_size(&scroll_key(pane.id)) {
             s.set_pane_width(pane.id, w);
         }
-        if let Some([_, h]) = cx.layout_size(&body_key(pane.id)) {
+        if let Some([w, h]) = cx.layout_size(&body_key(pane.id)) {
             s.set_pane_height(pane.id, h);
+            s.set_pane_body(pane.id, [w, h]);
         }
     }
-    let panes = row()
-        .key("panes")
-        .grow(1.0)
-        .min_w(0.0)
-        .h_full()
-        .child(split(s, &t, ws.layout().root()));
-    let mut body = row()
-        .key("body")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .padding(8.0)
-        .gap(8.0)
-        .child(panes);
-    if !s.host.sidebar().is_empty() {
-        body = body.child(sidebar(s, &t));
+    // Before the first layout (and in one-frame headless snapshots), estimate each pane's
+    // body from the window size and the split ratios.
+    if ws.panes().any(|p| s.pane_body(p.id).is_none()) {
+        let (win_w, win_h) = cx.window_size();
+        let sidebar = !chrome.zen_mode && !s.host.sidebar().is_empty();
+        let top = if chrome.zen_mode || chrome.minimal_mode {
+            0.0
+        } else {
+            43.0
+        };
+        let status = if chrome.zen_mode { 64.0 } else { 33.0 };
+        let w = win_w - 16.0 - if sidebar { SIDEBAR_W + 8.0 } else { 0.0 };
+        let h = win_h - top - status - 16.0 - if chrome.zen_mode { 0.0 } else { 33.0 };
+        let mut sizes = Vec::new();
+        estimate_panes(ws.layout().root(), w, h, &mut sizes);
+        for (pane, size) in sizes {
+            if s.pane_body(pane).is_none() {
+                s.set_pane_body(pane, size);
+                if s.pane_width(pane).is_none() {
+                    s.set_pane_width(pane, size[0]);
+                }
+            }
+        }
     }
-    let mut root = col()
-        .key("root")
-        .w_full()
-        .h_full()
-        .fill(t.bg)
-        .child(top_bar(s, &t));
-    if let Some(c) = s.host.conflict() {
-        root = root.child(conflict_banner(&t, &c.path));
+    let mut root = col().key("root").w_full().h_full().fill(t.bg);
+    if chrome.zen_mode {
+        root = root.child(zen_body(s, &t, &chrome));
+    } else {
+        let panes = row()
+            .key("panes")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .child(split(s, &t, ws.layout().root()));
+        let mut body = row()
+            .key("body")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .padding(8.0)
+            .gap(8.0)
+            .child(panes);
+        if !s.host.sidebar().is_empty() {
+            body = body.child(sidebar(s, &t));
+        }
+        if !chrome.minimal_mode {
+            root = root.child(top_bar(s, &t, &chrome));
+        }
+        if let Some(c) = s.host.conflict() {
+            root = root.child(conflict_banner(&t, &c.path));
+        }
+        root = root.child(body).child(status_bar(s, &t));
     }
-    root = root.child(body).child(status_bar(s, &t));
     let overlay = s.host.overlay();
     if let Some(o) = overlay {
         root = root.child(render_overlay(&t, o));
@@ -73,6 +103,144 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         root = root.child(quit_modal(&t, q));
     }
     root
+}
+
+/// Zen mode: only the active pane, centered in a quiet column, with a whisper of chrome.
+fn zen_body(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
+    let ws = s.host.workspace();
+    let width = if chrome.zen_width.is_finite() && chrome.zen_width > 0.0 {
+        chrome.zen_width
+    } else {
+        780.0
+    }
+    .clamp(ZEN_MIN_W, ZEN_MAX_W);
+    let mut body = col().key("zen").w_full().grow(1.0).min_h(0.0);
+    // A dirty buffer changed on disk: never hide that decision behind the quiet page.
+    if let Some(c) = s.host.conflict() {
+        body = body.child(conflict_banner(t, &c.path));
+    }
+    body = body.child(
+        row()
+            .key("zen-row")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .justify_center()
+            .pt(32.0)
+            .pb(32.0)
+            .child(
+                col()
+                    .key("zen-column")
+                    .w_full()
+                    .max_w(width)
+                    .h_full()
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .child(render_pane(s, t, ws.active_pane_id())),
+            ),
+    );
+    // A floating pill only when there is something to say: the `:` line, or a status toast.
+    let message: Option<El> = if let Some(cl) = ws.command_line() {
+        let prefix = match cl.kind {
+            PromptKind::Command => ":",
+            PromptKind::Search => "/",
+        };
+        Some(
+            row()
+                .gap(2.0)
+                .center_y()
+                .child(
+                    text(prefix)
+                        .font(TextStyle::new(12.5, 800.0).mono())
+                        .color(t.accent),
+                )
+                .child(
+                    text(format!("{}▏", cl.input))
+                        .font(TextStyle::new(12.5, 500.0).mono())
+                        .color(t.text)
+                        .nowrap(),
+                ),
+        )
+    } else {
+        ws.status().map(|msg| {
+            let color = match msg.severity {
+                Severity::Info => t.muted,
+                Severity::Warning => t.warning,
+                Severity::Error => t.error,
+            };
+            text(msg.text.clone())
+                .font(TextStyle::new(11.5, 500.0))
+                .color(color)
+                .nowrap()
+        })
+    };
+    if let Some(m) = message {
+        body = body.child(
+            row()
+                .pin(Some(0.0), None, Some(0.0), Some(14.0))
+                .justify_center()
+                .child(
+                    row()
+                        .key("zen-pill")
+                        .px(14.0)
+                        .py(6.0)
+                        .gap(8.0)
+                        .radius(14.0)
+                        .center_y()
+                        .fill(t.surface.alpha(0.94))
+                        .border(1.0, t.border)
+                        .transition(Transition::opacity())
+                        .child(mode_pill(t, ws.mode()))
+                        .child(m),
+                ),
+        );
+    }
+    let mode = match ws.mode() {
+        Mode::Normal => "NORMAL",
+        Mode::Insert => "INSERT",
+        Mode::Select => "SELECT",
+        Mode::CommandLine => "COMMAND",
+    };
+    let hint = if chrome.zen_hint.is_empty() {
+        format!("{mode} · Zen")
+    } else {
+        format!("{mode} · Zen · {}", chrome.zen_hint)
+    };
+    body.child(
+        text(hint)
+            .key("zen-hint")
+            .pin(None, None, Some(16.0), Some(10.0))
+            .font(TextStyle::new(10.5, 500.0))
+            .color(t.dim.alpha(0.55))
+            .nowrap(),
+    )
+}
+
+/// Body sizes of the panes under `node` laid out in `w` × `h`, as `split` lays them out.
+fn estimate_panes(node: &SplitNode, w: f32, h: f32, out: &mut Vec<(zeile_core::PaneId, [f32; 2])>) {
+    match node {
+        SplitNode::Leaf(pane) => out.push((*pane, [w.max(1.0), h.max(1.0)])),
+        SplitNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } => {
+            let r = ratio.clamp(0.1, 0.9);
+            match axis {
+                SplitAxis::Vertical => {
+                    let inner = (w - 8.0).max(2.0);
+                    estimate_panes(first, inner * r, h, out);
+                    estimate_panes(second, inner * (1.0 - r), h, out);
+                }
+                SplitAxis::Horizontal => {
+                    let inner = (h - 8.0).max(2.0);
+                    estimate_panes(first, w, inner * r, out);
+                    estimate_panes(second, w, inner * (1.0 - r), out);
+                }
+            }
+        }
+    }
 }
 
 fn split(s: &UiState, t: &Theme, node: &SplitNode) -> El {
@@ -156,11 +324,17 @@ fn bar_button(t: &Theme, key: &str, label: &str, active: bool, cmd: UiCommand) -
         )
 }
 
-fn top_bar(s: &UiState, t: &Theme) -> El {
+fn top_bar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
     let ws = s.host.workspace();
-    let chrome = s.host.chrome();
     let open = |name: &str| chrome.open_plugins.iter().any(|p| p == name);
-    let rich = ws.active_pane().projection != zeile_core::ProjectionKind::Code;
+    let projection = ws.active_pane().projection;
+    let rich = projection != zeile_core::ProjectionKind::Code;
+    let org = ws
+        .active_document()
+        .is_some_and(|d| d.language() == LanguageId::Org);
+    let graph_open = ws.panes().any(|p| {
+        matches!(ws.buffer(p.buffer_id), Some(BufferKind::Panel(panel)) if panel.plugin_id == GRAPH_PLUGIN)
+    });
     let left = row()
         .center_y()
         .gap(10.0)
@@ -196,7 +370,11 @@ fn top_bar(s: &UiState, t: &Theme) -> El {
         .child(bar_button(
             t,
             "btn-projection",
-            if rich { "Rich MD" } else { "Code" },
+            match (rich, org) {
+                (false, _) => "Code",
+                (true, true) => "Rich Org",
+                (true, false) => "Rich MD",
+            },
             rich,
             UiCommand::ToggleProjection,
         ))
@@ -222,6 +400,29 @@ fn top_bar(s: &UiState, t: &Theme) -> El {
             open("git_status"),
             UiCommand::OpenPluginBuffer("git_status".into()),
         ))
+        .child(el().w(1.0).h(16.0).mx(3.0).fill(t.border))
+        .child(bar_button(
+            t,
+            "btn-agenda",
+            "Agenda",
+            open("org_mode"),
+            UiCommand::OpenOrgAgenda,
+        ))
+        .child(bar_button(
+            t,
+            "btn-graph",
+            "Graph",
+            graph_open,
+            UiCommand::OpenVaultGraph,
+        ))
+        .child(bar_button(
+            t,
+            "btn-zen",
+            "Zen",
+            chrome.zen_mode,
+            UiCommand::ToggleZen,
+        ))
+        .child(el().w(1.0).h(16.0).mx(3.0).fill(t.border))
         .child(bar_button(
             t,
             "btn-inspect",
@@ -229,7 +430,6 @@ fn top_bar(s: &UiState, t: &Theme) -> El {
             open("inspector"),
             UiCommand::OpenInspector,
         ))
-        .child(el().w(1.0).h(16.0).mx(3.0).fill(t.border))
         .child(bar_button(
             t,
             "btn-themes",
@@ -314,15 +514,17 @@ fn conflict_banner(t: &Theme, path: &str) -> El {
 }
 
 fn sidebar(s: &UiState, t: &Theme) -> El {
+    let ws = s.host.workspace();
+    let graph_open = ws.panes().any(|p| {
+        matches!(ws.buffer(p.buffer_id), Some(BufferKind::Panel(panel)) if panel.plugin_id == GRAPH_PLUGIN)
+    });
     let mut panels = col().w_full().gap(18.0);
     for p in s.host.sidebar() {
-        panels = panels.child(
-            col()
-                .key(format!("sidebar-{}", p.plugin))
-                .w_full()
-                .gap(8.0)
-                .child(render_document(t, &p.plugin, &p.document)),
-        );
+        let mut panel = col().key(format!("sidebar-{}", p.plugin)).w_full().gap(8.0);
+        if p.plugin == GRAPH_PLUGIN && p.document.has_graph() && !graph_open {
+            panel = panel.child(mini_graph_card(s, t, &p.document, SIDEBAR_W - 28.0));
+        }
+        panels = panels.child(panel.child(render_document(t, &p.plugin, &p.document)));
     }
     col()
         .key("sidebar")
@@ -362,19 +564,7 @@ fn pill_text(t: &Theme, label: impl Into<String>, color: rune::Color) -> El {
 
 /// The display name of a language for the status bar.
 fn language_name(lang: LanguageId) -> &'static str {
-    match lang {
-        LanguageId::Rust => "Rust",
-        LanguageId::Markdown => "Markdown",
-        LanguageId::Morrow => "Morrow",
-        LanguageId::Json => "JSON",
-        LanguageId::Toml => "TOML",
-        LanguageId::Python => "Python",
-        LanguageId::JavaScript => "JavaScript",
-        LanguageId::Bash => "Bash",
-        LanguageId::C => "C",
-        LanguageId::Go => "Go",
-        LanguageId::Plain => "Plain Text",
-    }
+    lang.display_name()
 }
 
 /// Git gutter totals of a buffer: added, modified, deleted lines.

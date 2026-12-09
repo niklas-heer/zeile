@@ -174,7 +174,7 @@ fn node(
         NodeKind::Metric => col()
             .grow(1.0)
             .min_w(0.0)
-            .px(9.0)
+            .px(8.0)
             .py(7.0)
             .gap(2.0)
             .radius(7.0)
@@ -195,7 +195,7 @@ fn node(
         NodeKind::Button => row()
             .w_full()
             .min_w(0.0)
-            .px(8.0)
+            .px(7.0)
             .py(6.0)
             .gap(6.0)
             .radius(7.0)
@@ -315,6 +315,7 @@ mod tests {
         let doc = UiDocument {
             roots: vec![0, 3],
             nodes: vec![header],
+            ..UiDocument::default()
         };
         let _ = render_document(&t, "outline", &doc);
     }
@@ -340,6 +341,7 @@ mod tests {
                 UiNode::badge("b", "Running", zeile_protocol::Face::Success),
                 UiNode::divider("d"),
             ],
+            ..UiDocument::default()
         };
         let _ = render_document(&t, "inspector", &doc);
     }

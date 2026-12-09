@@ -4,9 +4,10 @@ use std::path::PathBuf;
 
 use rune::{Env, Ime, Key, KeyEvent, Mods, Runtime};
 use zeile_core::{
-    DocumentText, GeneratedBuffer, GeneratedLine, Mode, ProjectionKind, TextDocument, Workspace,
+    DocumentText, GeneratedBuffer, GeneratedLine, Mode, PanelBuffer, ProjectionKind, TextDocument,
+    Workspace,
 };
-use zeile_protocol::{Action, Face, NodeKind, UiDocument, UiNode};
+use zeile_protocol::{Action, Face, GraphEdge, GraphNode, NodeKind, UiDocument, UiNode};
 use zeile_ui_rune::{
     EditorHost, KeymapPickerOverlay, KeymapRow, LaunchSpec, PickerKind, PickerOverlay, PickerRow,
     SidebarPanel, SimpleHost, ThemePalette, ThemePickerOverlay, ThemeRow, UiCommand, UiOverlay,
@@ -194,6 +195,7 @@ fn outline_button_reaches_host() {
                 ..UiNode::new("sym-main", NodeKind::Button)
             },
         ],
+        ..UiDocument::default()
     };
     let mut host = SimpleHost::new(Workspace::with_text(RUST));
     host.set_sidebar(vec![SidebarPanel {
@@ -353,6 +355,7 @@ fn inspector_nodes_render_meters_badges_and_dividers() {
             ),
             UiNode::meter("over", "Overfull", 50, 10, "", Face::Error),
         ],
+        ..UiDocument::default()
     };
     for palette in [themed("catppuccin-mocha"), themed("catppuccin-latte")] {
         let mut host = SimpleHost::new(Workspace::with_text(RUST));
@@ -508,4 +511,102 @@ fn keymap_picker_and_palette_pills_render() {
     let mut rt = runtime(host);
     rt.frame(2.0 / 60.0);
     assert!(rt.find("picker-row-0").is_some());
+}
+
+const ORG: &str = "#+TITLE: Plan\n* TODO [#A] Ship org mode :core:\n  SCHEDULED: <2026-12-09 Wed>\n* Groceries [1/3]\n- [X] milk\n- [ ] eggs\n** DONE Nested\n";
+
+#[test]
+fn org_buffers_render_rich_rows() {
+    let mut ws = Workspace::new();
+    ws.open_document(doc_with_path(ORG, "plan.org"));
+    assert_eq!(ws.active_pane().projection, ProjectionKind::OrgRich);
+    let mut rt = runtime(SimpleHost::new(ws));
+    assert!(
+        rt.find("p1r1").is_some(),
+        "the TODO heading row is laid out"
+    );
+    assert!(
+        rt.find("proj-org-1").is_some(),
+        "the Rich Org segment shows"
+    );
+    rt.frame(1.0 / 60.0);
+}
+
+fn graph_node(id: &str, active: bool, broken: bool) -> GraphNode {
+    GraphNode {
+        id: id.into(),
+        label: id.trim_end_matches(".md").into(),
+        group: if broken { "broken" } else { "markdown" }.into(),
+        degree: 2,
+        active,
+        broken,
+        todo_open: 0,
+    }
+}
+
+#[test]
+fn the_graph_panel_renders_clickable_nodes() {
+    let mut ws = Workspace::with_text("# Index\n");
+    let panel = ws.open_panel(PanelBuffer {
+        plugin_id: "vault_graph".into(),
+        title: "Knowledge Graph".into(),
+        json_view: String::new(),
+    });
+    let edge = |from: &str, to: &str, broken| GraphEdge {
+        from: from.into(),
+        to: to.into(),
+        broken,
+    };
+    let doc = UiDocument {
+        graph_nodes: vec![
+            graph_node("index.md", true, false),
+            graph_node("ideas.md", false, false),
+            graph_node("broken:mobile", false, true),
+        ],
+        graph_edges: vec![
+            edge("index.md", "ideas.md", false),
+            edge("ideas.md", "broken:mobile", true),
+        ],
+        ..UiDocument::default()
+    };
+    let mut host = SimpleHost::new(ws);
+    host.set_panel_document(panel, doc);
+    let mut rt = runtime(host);
+    assert!(rt.find("graph-header").is_some());
+    assert!(rt.find("graph-close").is_some());
+    for i in 0..3 {
+        assert!(rt.find(&format!("graph-n{i}-dot")).is_some(), "node {i}");
+        assert!(rt.find(&format!("graph-n{i}-label")).is_some(), "label {i}");
+    }
+    rt.click("graph-n1-dot");
+    rt.frame(1.0 / 60.0);
+    let opened = self::host(&rt).commands().iter().any(|c| {
+        matches!(c, UiCommand::PluginAction { plugin, action }
+            if plugin == "vault_graph" && action.name == "vault:open:ideas.md")
+    });
+    assert!(opened, "commands: {:?}", self::host(&rt).commands());
+}
+
+#[test]
+fn zen_mode_hides_the_chrome() {
+    let mut ws = Workspace::new();
+    ws.open_document(doc_with_path(MARKDOWN, "notes.md"));
+    let mut host = SimpleHost::new(ws);
+    host.set_chrome_modes(true, false);
+    let rt = runtime(host);
+    assert!(rt.find("top-bar").is_none());
+    assert!(rt.find("status-bar").is_none());
+    assert!(rt.find("zen-hint").is_some());
+    assert!(rt.find("p1r0").is_some(), "the text still renders");
+
+    let mut ws = Workspace::new();
+    ws.open_document(doc_with_path(MARKDOWN, "notes.md"));
+    let mut host = SimpleHost::new(ws);
+    host.set_chrome_modes(false, true);
+    let rt = runtime(host);
+    assert!(rt.find("top-bar").is_none(), "minimal hides the toolbar");
+    assert!(
+        rt.find("status-bar").is_some(),
+        "minimal keeps the status bar"
+    );
 }

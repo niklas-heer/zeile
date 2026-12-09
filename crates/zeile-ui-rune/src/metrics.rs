@@ -28,3 +28,8 @@ pub(crate) const SCROLLOFF_ROWS: usize = 3;
 pub(crate) const MERMAID_MIN_W: f32 = 320.0;
 /// Mermaid diagrams never get wider than this.
 pub(crate) const MERMAID_MAX_W: f32 = 740.0;
+/// Left edge of code text in zen mode, where the gutter is hidden.
+pub(crate) const ZEN_TEXT_X: f32 = 28.0;
+/// Narrowest and widest zen text column.
+pub(crate) const ZEN_MIN_W: f32 = 560.0;
+pub(crate) const ZEN_MAX_W: f32 = 1100.0;

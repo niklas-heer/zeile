@@ -10,14 +10,14 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use zeile_core::{BufferId, BufferKind, Mode, PaneId, ProjectionKind, Revision};
+use zeile_core::{BufferId, BufferKind, LanguageId, Mode, PaneId, ProjectionKind, Revision};
 use zeile_display::{
-    BufferDecorations, ParsedMarkdown, Projection, ProjectionOptions, RowSpec,
-    parse_markdown_document,
+    BufferDecorations, ParsedMarkdown, ParsedOrg, Projection, ProjectionOptions, RowSpec,
+    parse_markdown_document, parse_org_document,
 };
 
 use crate::host::EditorHost;
-use crate::metrics::{CHAR_W, CODE_TEXT_X, LINE_H, MD_LINE_H};
+use crate::metrics::{CHAR_W, CODE_TEXT_X, LINE_H, MD_LINE_H, ZEN_TEXT_X};
 use crate::theme::{Theme, ThemePalette};
 
 /// Columns of room kept between the caret and the right or left edge of a code pane.
@@ -29,6 +29,9 @@ pub(crate) type FollowKey = (PaneId, BufferId, usize, usize);
 /// Rows projected around a cache miss.
 const WINDOW_BEFORE: usize = 24;
 const WINDOW_AFTER: usize = 72;
+
+/// Knowledge graph node positions by node id.
+pub(crate) type GraphPositions = HashMap<String, [f32; 2]>;
 
 /// What the view needs to know about a pane before building rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +59,8 @@ pub struct UiState {
     pub(crate) followed: Cell<Option<FollowKey>>,
     /// Parsed Markdown per buffer revision, so caret moves never re-parse the document.
     parsed: RefCell<HashMap<BufferId, (Revision, Rc<ParsedMarkdown>)>>,
+    /// Parsed Org per buffer revision, alongside [`Self::parsed`].
+    parsed_org: RefCell<HashMap<BufferId, (Revision, Rc<ParsedOrg>)>>,
     /// Width of each pane's row surface in the last frame.
     pane_widths: RefCell<HashMap<PaneId, f32>>,
     /// Horizontal scroll of monospace rows, per pane.
@@ -65,6 +70,12 @@ pub struct UiState {
     visible: RefCell<HashMap<PaneId, (usize, usize)>>,
     /// Height of each pane's body (below its header) in the last frame.
     pane_heights: RefCell<HashMap<PaneId, f32>>,
+    /// Zen mode as of the frame being built (rows drop their gutter).
+    pub(crate) zen: Cell<bool>,
+    /// Size of each pane's body in the last frame (the graph pane lays out to it).
+    pane_bodies: RefCell<HashMap<PaneId, [f32; 2]>>,
+    /// Knowledge graph node positions by id, per canvas, with the key they were laid out for.
+    graph_layouts: RefCell<HashMap<String, (u64, Rc<GraphPositions>)>>,
 }
 
 impl UiState {
@@ -78,12 +89,36 @@ impl UiState {
             empty: BufferDecorations::default(),
             followed: Cell::new(None),
             parsed: RefCell::new(HashMap::new()),
+            parsed_org: RefCell::new(HashMap::new()),
             pane_widths: RefCell::new(HashMap::new()),
             hscroll: RefCell::new(HashMap::new()),
             theme: Cell::new(None),
             visible: RefCell::new(HashMap::new()),
             pane_heights: RefCell::new(HashMap::new()),
+            zen: Cell::new(false),
+            pane_bodies: RefCell::new(HashMap::new()),
+            graph_layouts: RefCell::new(HashMap::new()),
         }
+    }
+
+    /// The node positions of graph canvas `slot` laid out for `key`, computed by `layout`
+    /// only when the key changed since the last frame.
+    pub(crate) fn graph_positions(
+        &self,
+        slot: &str,
+        key: u64,
+        layout: impl FnOnce() -> GraphPositions,
+    ) -> Rc<GraphPositions> {
+        if let Some((k, pos)) = self.graph_layouts.borrow().get(slot)
+            && *k == key
+        {
+            return Rc::clone(pos);
+        }
+        let pos = Rc::new(layout());
+        self.graph_layouts
+            .borrow_mut()
+            .insert(slot.to_owned(), (key, Rc::clone(&pos)));
+        pos
     }
 
     /// Resolved colors for the host's current palette.
@@ -160,24 +195,39 @@ impl UiState {
             char_width_px: CHAR_W,
             markdown: None,
         };
-        let parsed = match (buffer, pane.projection) {
-            (BufferKind::Text(_), ProjectionKind::MarkdownRich | ProjectionKind::RawSource) => {
-                self.parsed_markdown(pane.buffer_id, buffer)
+        let is_org = buffer
+            .as_text_document()
+            .is_some_and(|d| d.language() == LanguageId::Org);
+        let projection = match (buffer, pane.projection) {
+            (BufferKind::Text(_), ProjectionKind::OrgRich | ProjectionKind::RawSource)
+                if is_org =>
+            {
+                let parsed = self.parsed_org(pane.buffer_id, buffer)?;
+                Projection::with_parsed_org(
+                    buffer,
+                    pane.projection,
+                    &pane.selections,
+                    &pane.folds,
+                    decorations,
+                    ime,
+                    options,
+                    &parsed,
+                )
             }
-            _ => None,
-        };
-        let projection = match parsed {
-            Some(parsed) => Projection::with_parsed_markdown(
-                buffer,
-                pane.projection,
-                &pane.selections,
-                &pane.folds,
-                decorations,
-                ime,
-                options,
-                &parsed,
-            ),
-            None => Projection::with_options(
+            (BufferKind::Text(_), ProjectionKind::MarkdownRich | ProjectionKind::RawSource) => {
+                let parsed = self.parsed_markdown(pane.buffer_id, buffer)?;
+                Projection::with_parsed_markdown(
+                    buffer,
+                    pane.projection,
+                    &pane.selections,
+                    &pane.folds,
+                    decorations,
+                    ime,
+                    options,
+                    &parsed,
+                )
+            }
+            _ => Projection::with_options(
                 buffer,
                 pane.projection,
                 &pane.selections,
@@ -206,6 +256,22 @@ impl UiState {
         Some(parsed)
     }
 
+    /// The parsed Org of `buffer` at its current revision, parsing only on a miss.
+    fn parsed_org(&self, id: BufferId, buffer: &BufferKind) -> Option<Rc<ParsedOrg>> {
+        let text = buffer.text()?;
+        let revision = buffer.revision();
+        if let Some((rev, parsed)) = self.parsed_org.borrow().get(&id)
+            && *rev == revision
+        {
+            return Some(Rc::clone(parsed));
+        }
+        let parsed = Rc::new(parse_org_document(text));
+        self.parsed_org
+            .borrow_mut()
+            .insert(id, (revision, Rc::clone(&parsed)));
+        Some(parsed)
+    }
+
     /// Records the width of a pane's row surface from the last layout.
     pub(crate) fn set_pane_width(&self, pane: PaneId, width: f32) {
         if width.is_finite() && width > 0.0 {
@@ -218,6 +284,27 @@ impl UiState {
         if height.is_finite() && height > 0.0 {
             self.pane_heights.borrow_mut().insert(pane, height);
         }
+    }
+
+    /// Left edge of code text: after the gutter, or a plain margin in zen mode.
+    pub(crate) fn code_text_x(&self) -> f32 {
+        if self.zen.get() {
+            ZEN_TEXT_X
+        } else {
+            CODE_TEXT_X
+        }
+    }
+
+    /// Records the size of a pane's body from the last layout.
+    pub(crate) fn set_pane_body(&self, pane: PaneId, size: [f32; 2]) {
+        if size.iter().all(|v| v.is_finite() && *v > 0.0) {
+            self.pane_bodies.borrow_mut().insert(pane, size);
+        }
+    }
+
+    /// The size of a pane's body, when laid out.
+    pub(crate) fn pane_body(&self, pane: PaneId) -> Option<[f32; 2]> {
+        self.pane_bodies.borrow().get(&pane).copied()
     }
 
     /// The height of a pane's body, when laid out.
@@ -259,7 +346,7 @@ impl UiState {
         let Some(col) = caret else {
             return;
         };
-        let view_w = (width - CODE_TEXT_X - 8.0).max(CHAR_W * 4.0);
+        let view_w = (width - self.code_text_x() - 8.0).max(CHAR_W * 4.0);
         let margin = (HSCROLL_MARGIN_COLS * CHAR_W).min(view_w / 3.0);
         let caret_x = col as f32 * CHAR_W;
         let mut sx = self.hscroll(pane);
@@ -384,7 +471,13 @@ impl UiState {
         self.pane_heights
             .borrow_mut()
             .retain(|pane, _| ws.pane(*pane).is_some());
+        self.pane_bodies
+            .borrow_mut()
+            .retain(|pane, _| ws.pane(*pane).is_some());
         self.parsed
+            .borrow_mut()
+            .retain(|id, _| ws.buffer(*id).is_some());
+        self.parsed_org
             .borrow_mut()
             .retain(|id, _| ws.buffer(*id).is_some());
     }

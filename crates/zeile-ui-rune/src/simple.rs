@@ -32,6 +32,8 @@ pub struct SimpleHost {
     version: u64,
     theme: ThemePalette,
     theme_name: String,
+    zen: bool,
+    minimal: bool,
 }
 
 impl SimpleHost {
@@ -78,6 +80,13 @@ impl SimpleHost {
     pub fn set_theme(&mut self, palette: ThemePalette, name: impl Into<String>) {
         self.theme = palette;
         self.theme_name = name.into();
+        self.version += 1;
+    }
+
+    /// Turns zen mode and minimal chrome on or off.
+    pub fn set_chrome_modes(&mut self, zen: bool, minimal: bool) {
+        self.zen = zen;
+        self.minimal = minimal;
         self.version += 1;
     }
 
@@ -144,6 +153,9 @@ impl EditorHost for SimpleHost {
             } else {
                 self.theme_name.clone()
             },
+            zen_mode: self.zen,
+            minimal_mode: self.minimal,
+            zen_width: 760.0,
             ..ChromeInfo::default()
         }
     }
@@ -229,6 +241,8 @@ impl EditorHost for SimpleHost {
                         .retain(|&(s, _)| s + 1 != start_line && s != start_line);
                 }
             }
+            UiCommand::ToggleZen => self.zen = !self.zen,
+            UiCommand::ToggleMinimal => self.minimal = !self.minimal,
             UiCommand::OverlayClose | UiCommand::OverlayPick(_) => self.overlay = None,
             UiCommand::CapabilityDecision { .. } => self.capability = None,
             UiCommand::ConflictDecision { .. } => self.conflict = None,

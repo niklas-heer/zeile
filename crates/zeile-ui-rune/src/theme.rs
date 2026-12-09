@@ -250,6 +250,18 @@ impl ThemePalette {
     }
 }
 
+/// Paint-only padding of note pills (tags, TODO keywords).
+const PILL_PAD: f32 = 2.5;
+/// Tag pills pad less, so the space between adjacent tags (`#architecture #editor`) shows
+/// as a clear gap between two pills instead of their washes touching.
+const TAG_PAD: f32 = 1.0;
+
+/// A pill's text size: a fraction of the line's size, so pills on large headings stay
+/// compact, but never smaller than readable body text allows.
+fn pill_size(base_size: f32, scale: f32) -> f32 {
+    (base_size * scale).max(11.0).min(base_size)
+}
+
 /// Minimum WCAG contrast of syntax and status colors on the editor canvas.
 pub(crate) const SYNTAX_FLOOR: f32 = 3.8;
 /// Minimum contrast of the accent (canvas and panels) and the caret (canvas).
@@ -392,6 +404,89 @@ pub(crate) struct Theme {
     pub on_warning: Color,
     /// Text drawn on a `keyword` fill.
     pub on_keyword: Color,
+    /// Notes and Org faces (wikilinks, tags, TODO pills, dates).
+    pub notes: NoteTones<Color>,
+}
+
+/// Wash strength of note pills (tags, TODO keywords) over the canvas.
+const PILL_WASH_DARK: f32 = 0.2;
+const PILL_WASH_LIGHT: f32 = 0.16;
+/// Minimum contrast of pill text on its own wash.
+pub(crate) const PILL_FLOOR: f32 = 4.0;
+
+/// The tones of the notes and Org faces: pill text with its wash, and plain tints.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct NoteTones<C> {
+    pub heading4: C,
+    pub wiki: C,
+    pub wiki_line: C,
+    pub tag: C,
+    pub tag_bg: C,
+    pub todo: C,
+    pub todo_bg: C,
+    pub progress: C,
+    pub progress_bg: C,
+    pub done: C,
+    pub done_bg: C,
+    pub priority: C,
+    pub date: C,
+}
+
+impl NoteTones<u32> {
+    /// Derives the note tones from a palette in sRGB, so every pill keeps its text legible
+    /// on its own wash and plain tints stay legible on the canvas.
+    pub(crate) fn from_palette(p: &ThemePalette) -> Self {
+        let wash_t = if p.dark {
+            PILL_WASH_DARK
+        } else {
+            PILL_WASH_LIGHT
+        };
+        let pill = |c: u32| {
+            let bg = mix(p.bg, c, wash_t);
+            (ensure_contrast_srgb(c, bg, PILL_FLOOR), bg)
+        };
+        let (tag, tag_bg) = pill(p.keyword);
+        let (todo, todo_bg) = pill(p.error);
+        let (progress, progress_bg) = pill(p.warning);
+        // Finished work recedes: a muted green on a fainter wash.
+        let done_tone = mix(p.success, p.muted, 0.35);
+        let done_bg = mix(p.bg, done_tone, wash_t * 0.75);
+        let done = ensure_contrast_srgb(done_tone, done_bg, PILL_FLOOR);
+        let wiki = ensure_contrast_srgb(p.accent, p.bg, 4.5);
+        Self {
+            heading4: ensure_contrast_srgb(mix(p.heading, p.accent, 0.25), p.bg, 4.5),
+            wiki,
+            wiki_line: mix(p.bg, wiki, 0.55),
+            tag,
+            tag_bg,
+            todo,
+            todo_bg,
+            progress,
+            progress_bg,
+            done,
+            done_bg,
+            priority: ensure_contrast_srgb(p.number, p.bg, SYNTAX_FLOOR),
+            date: ensure_contrast_srgb(p.info, p.bg, SYNTAX_FLOOR),
+        }
+    }
+
+    fn lin(&self) -> NoteTones<Color> {
+        NoteTones {
+            heading4: lin(self.heading4),
+            wiki: lin(self.wiki),
+            wiki_line: lin(self.wiki_line),
+            tag: lin(self.tag),
+            tag_bg: lin(self.tag_bg),
+            todo: lin(self.todo),
+            todo_bg: lin(self.todo_bg),
+            progress: lin(self.progress),
+            progress_bg: lin(self.progress_bg),
+            done: lin(self.done),
+            done_bg: lin(self.done_bg),
+            priority: lin(self.priority),
+            date: lin(self.date),
+        }
+    }
 }
 
 /// Whichever of `bg` or `text` reads better on `fill`.
@@ -447,6 +542,7 @@ impl Theme {
             on_success: on_fill(p, p.success),
             on_warning: on_fill(p, p.warning),
             on_keyword: on_fill(p, p.keyword),
+            notes: NoteTones::from_palette(p).lin(),
         }
     }
 
@@ -493,6 +589,33 @@ impl Theme {
             DisplayFace::Warning => span.color(self.warning),
             DisplayFace::Info => span.color(self.info),
             DisplayFace::Hint => span.color(self.muted),
+            DisplayFace::Heading4 => span.color(self.notes.heading4).weight(680.0),
+            DisplayFace::WikiLink => span
+                .color(self.notes.wiki)
+                .weight(560.0)
+                .underline(self.notes.wiki_line),
+            DisplayFace::Tag => span
+                .color(self.notes.tag)
+                .weight(560.0)
+                .size(pill_size(base_size, 0.66))
+                .bg(self.notes.tag_bg, TAG_PAD),
+            DisplayFace::OrgTodo => span
+                .color(self.notes.todo)
+                .weight(760.0)
+                .size(pill_size(base_size, 0.72))
+                .bg(self.notes.todo_bg, PILL_PAD),
+            DisplayFace::OrgInProgress => span
+                .color(self.notes.progress)
+                .weight(760.0)
+                .size(pill_size(base_size, 0.72))
+                .bg(self.notes.progress_bg, PILL_PAD),
+            DisplayFace::OrgDone => span
+                .color(self.notes.done)
+                .weight(600.0)
+                .size(pill_size(base_size, 0.72))
+                .bg(self.notes.done_bg, PILL_PAD),
+            DisplayFace::OrgPriority => span.color(self.notes.priority).weight(760.0),
+            DisplayFace::OrgDate => span.color(self.notes.date).weight(500.0),
         };
         Some(span)
     }
@@ -642,6 +765,20 @@ mod tests {
                 check(name, c, t.bg, SYNTAX_FLOOR);
             }
             check("selection", t.selection, t.bg, SELECTION_FLOOR);
+            let n = NoteTones::from_palette(&t);
+            for (name, fg, bg) in [
+                ("tag pill", n.tag, n.tag_bg),
+                ("todo pill", n.todo, n.todo_bg),
+                ("progress pill", n.progress, n.progress_bg),
+                ("done pill", n.done, n.done_bg),
+            ] {
+                check(name, fg, bg, PILL_FLOOR);
+                assert_ne!(bg, t.bg, "{id}: {name} wash is visible");
+            }
+            check("heading4", n.heading4, t.bg, 4.5);
+            check("wikilink", n.wiki, t.bg, 4.5);
+            check("priority", n.priority, t.bg, SYNTAX_FLOOR);
+            check("date", n.date, t.bg, SYNTAX_FLOOR);
             // Text stays readable on top of the selection.
             check("fg/selection", t.text, t.selection, 3.0);
         }

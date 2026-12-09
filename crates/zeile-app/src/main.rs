@@ -3,12 +3,13 @@
 //!
 //! With no arguments Zeile restores the last session for the current directory, or opens a
 //! welcome workspace. `--snap PATH --scene NAME` renders a scene headlessly (Rune's own
-//! flags); scenes are `code`, `markdown`, `git`, `palette`, `stress`, `themes`, and
-//! `inspector`.
+//! flags); scenes are `code`, `markdown`, `git`, `palette`, `stress`, `themes`,
+//! `inspector`, `org`, `graph`, and `zen`.
 
 mod controller;
 mod convert;
 mod inspector;
+mod notes;
 mod overlay;
 mod plugins;
 mod scenes;
@@ -39,6 +40,9 @@ Options:
                            stress     a 100,000-line buffer
                            themes     the live theme picker previewing Catppuccin Mocha
                            inspector  the plugin, config, and key inspector
+                           org        a rich Org roadmap with the Morrow agenda
+                           graph      a 9-note vault with the native knowledge graph
+                           zen        distraction-free zen mode on a Markdown note
 ";
 
 fn main() {
