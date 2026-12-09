@@ -679,7 +679,8 @@ pub enum SplitNode {
     Leaf(PaneId),
     Split {
         axis: SplitAxis,
-        /// Share of the area given to `first`, in `0.1..=0.9`.
+        /// Share of the area given to `first`, in
+        /// [`SPLIT_RATIO_MIN`]`..=`[`SPLIT_RATIO_MAX`].
         ratio: f32,
         first: Box<SplitNode>,
         second: Box<SplitNode>,
@@ -692,8 +693,17 @@ pub struct SplitTree {
     root: SplitNode,
 }
 
-const MIN_RATIO: f32 = 0.1;
-const MAX_RATIO: f32 = 0.9;
+/// The smallest share a resized split gives either side.
+pub const SPLIT_RATIO_MIN: f32 = 0.15;
+/// The largest share a resized split gives either side.
+pub const SPLIT_RATIO_MAX: f32 = 0.85;
+/// The share a new split gives each side.
+pub const SPLIT_RATIO_DEFAULT: f32 = 0.5;
+/// How much [`CommandId::GrowSplit`](crate::CommandId::GrowSplit) and
+/// [`CommandId::ShrinkSplit`](crate::CommandId::ShrinkSplit) move a split.
+pub const SPLIT_RESIZE_STEP: f32 = 0.05;
+const MIN_RATIO: f32 = SPLIT_RATIO_MIN;
+const MAX_RATIO: f32 = SPLIT_RATIO_MAX;
 const EPS: f32 = 1e-4;
 
 impl SplitTree {
@@ -739,7 +749,7 @@ impl SplitTree {
                 SplitNode::Leaf(p) if *p == target => {
                     *n = SplitNode::Split {
                         axis,
-                        ratio: 0.5,
+                        ratio: SPLIT_RATIO_DEFAULT,
                         first: Box::new(SplitNode::Leaf(target)),
                         second: Box::new(SplitNode::Leaf(new_pane)),
                     };
@@ -934,6 +944,93 @@ impl SplitTree {
         }
         go(&mut self.root, pane, axis, delta)
     }
+
+    /// Grows `pane` by `delta` (a share of its parent split) by adjusting the
+    /// innermost split that contains it, whatever its axis. The ratio stays
+    /// in [`SPLIT_RATIO_MIN`]`..=`[`SPLIT_RATIO_MAX`]. Returns false when
+    /// `pane` is the only pane or is missing.
+    pub fn resize_nearest(&mut self, pane: PaneId, delta: f32) -> bool {
+        fn go(n: &mut SplitNode, pane: PaneId, delta: f32) -> bool {
+            let SplitNode::Split {
+                ratio,
+                first,
+                second,
+                ..
+            } = n
+            else {
+                return false;
+            };
+            let first_leaf = matches!(**first, SplitNode::Leaf(p) if p == pane);
+            let second_leaf = matches!(**second, SplitNode::Leaf(p) if p == pane);
+            if first_leaf || second_leaf {
+                let signed = if first_leaf { delta } else { -delta };
+                *ratio = (*ratio + signed).clamp(MIN_RATIO, MAX_RATIO);
+                return true;
+            }
+            go(first, pane, delta) || go(second, pane, delta)
+        }
+        go(&mut self.root, pane, delta)
+    }
+
+    /// The ratio of the innermost split that contains `pane`, from `pane`'s
+    /// side: the share of that split's area `pane`'s side receives.
+    #[must_use]
+    pub fn ratio_for(&self, pane: PaneId) -> Option<f32> {
+        fn go(n: &SplitNode, pane: PaneId) -> Option<f32> {
+            let SplitNode::Split {
+                ratio,
+                first,
+                second,
+                ..
+            } = n
+            else {
+                return None;
+            };
+            if matches!(**first, SplitNode::Leaf(p) if p == pane) {
+                return Some(*ratio);
+            }
+            if matches!(**second, SplitNode::Leaf(p) if p == pane) {
+                return Some(1.0 - *ratio);
+            }
+            go(first, pane).or_else(|| go(second, pane))
+        }
+        go(&self.root, pane)
+    }
+
+    /// Gives every pane in a run of same-axis splits an equal share, so
+    /// three side-by-side panes each get a third. Ratios stay in
+    /// [`SPLIT_RATIO_MIN`]`..=`[`SPLIT_RATIO_MAX`].
+    pub fn equalize(&mut self) {
+        /// Panes side by side along `axis` (nested splits on another axis
+        /// count as one slot).
+        fn slots(n: &SplitNode, axis: SplitAxis) -> usize {
+            match n {
+                SplitNode::Split {
+                    axis: a,
+                    first,
+                    second,
+                    ..
+                } if *a == axis => slots(first, axis) + slots(second, axis),
+                _ => 1,
+            }
+        }
+        fn go(n: &mut SplitNode) {
+            if let SplitNode::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } = n
+            {
+                let a = slots(first, *axis) as f32;
+                let b = slots(second, *axis) as f32;
+                *ratio = (a / (a + b)).clamp(MIN_RATIO, MAX_RATIO);
+                go(first);
+                go(second);
+            }
+        }
+        go(&mut self.root);
+    }
 }
 
 // ----- workspace ----------------------------------------------------------------
@@ -1000,6 +1097,10 @@ pub struct Workspace {
     pub(crate) viewport_lines: usize,
     pub(crate) indent_unit: String,
     pub(crate) quit_requested: bool,
+    /// Buffers from most to least recently shown in the active pane.
+    pub(crate) mru: Vec<BufferId>,
+    /// The pane shown alone while the others are hidden, if any.
+    pub(crate) maximized_pane: Option<PaneId>,
     next_buffer_id: u64,
     next_pane_id: u64,
 }
@@ -1038,6 +1139,8 @@ impl Workspace {
             viewport_lines: 40,
             indent_unit: "    ".to_owned(),
             quit_requested: false,
+            mru: vec![buffer_id],
+            maximized_pane: None,
             next_buffer_id: 2,
             next_pane_id: 2,
         }
@@ -1164,6 +1267,7 @@ impl Workspace {
                 ..Pane::new(pane.id, id, projection)
             };
         }
+        self.touch_mru(id);
         true
     }
 
@@ -1179,12 +1283,20 @@ impl Workspace {
     /// Removes a buffer unconditionally, discarding unsaved changes. Panes
     /// showing it switch to another buffer (or a new scratch buffer). The
     /// `:bc` command checks [`Workspace::is_buffer_modified`] first.
+    /// Panes fall back to the most recently used remaining buffer.
     pub fn close_buffer(&mut self, id: BufferId) -> bool {
         if self.buffers.remove(&id).is_none() {
             return false;
         }
-        let fallback = match self.buffers.keys().next() {
-            Some(b) => *b,
+        self.mru.retain(|b| *b != id);
+        let fallback = match self
+            .mru
+            .iter()
+            .copied()
+            .find(|b| self.buffers.contains_key(b))
+            .or_else(|| self.buffers.keys().next().copied())
+        {
+            Some(b) => b,
             None => self.add_buffer(BufferKind::Text(TextDocument::default())),
         };
         let active = self.active_pane;
@@ -1194,12 +1306,76 @@ impl Workspace {
             .filter(|p| p.buffer_id == id)
             .map(|p| p.id)
             .collect();
+        // Showing the fallback in a background pane must not reorder history.
+        let history = self.mru.clone();
+        let active_affected = affected.contains(&active);
         for p in affected {
             self.active_pane = p;
             self.show_buffer(fallback);
         }
         self.active_pane = active;
+        self.mru = history;
+        if active_affected {
+            self.touch_mru(fallback);
+        }
         true
+    }
+
+    // ----- buffer history -----
+
+    /// Moves `id` to the front of the most-recently-used history.
+    pub(crate) fn touch_mru(&mut self, id: BufferId) {
+        if !self.buffers.contains_key(&id) {
+            return;
+        }
+        if self.mru.first() == Some(&id) {
+            return;
+        }
+        self.mru.retain(|b| *b != id);
+        self.mru.insert(0, id);
+    }
+
+    /// Buffers from most to least recently shown in the active pane. The
+    /// buffer the active pane shows is first once it has been shown; buffers
+    /// that were added but never shown are absent.
+    #[must_use]
+    pub fn mru_buffers(&self) -> &[BufferId] {
+        &self.mru
+    }
+
+    /// Every buffer in switcher order: the previously used buffer first,
+    /// then older history, then never-shown buffers in id order, and the
+    /// active buffer last. Choosing the first entry toggles between the two
+    /// most recent buffers.
+    #[must_use]
+    pub fn recent_buffers(&self) -> Vec<BufferId> {
+        let active = self.active_buffer_id();
+        let mut out: Vec<BufferId> = self
+            .mru
+            .iter()
+            .copied()
+            .filter(|b| *b != active && self.buffers.contains_key(b))
+            .collect();
+        out.extend(
+            self.buffers
+                .keys()
+                .copied()
+                .filter(|b| *b != active && !self.mru.contains(b)),
+        );
+        if self.buffers.contains_key(&active) {
+            out.push(active);
+        }
+        out
+    }
+
+    /// The buffer shown before the active one, if any.
+    #[must_use]
+    pub fn previous_buffer(&self) -> Option<BufferId> {
+        let active = self.active_buffer_id();
+        self.mru
+            .iter()
+            .copied()
+            .find(|b| *b != active && self.buffers.contains_key(b))
     }
 
     #[must_use]
@@ -1237,10 +1413,14 @@ impl Workspace {
 
     /// Focuses `id`. Returns false when it does not exist.
     pub fn focus_pane(&mut self, id: PaneId) -> bool {
-        if !self.panes.contains_key(&id) {
+        let Some(buffer) = self.panes.get(&id).map(|p| p.buffer_id) else {
             return false;
-        }
+        };
         self.active_pane = id;
+        if self.maximized_pane.is_some_and(|m| m != id) {
+            self.maximized_pane = None;
+        }
+        self.touch_mru(buffer);
         true
     }
 
@@ -1311,6 +1491,59 @@ impl Workspace {
 
     pub fn layout_mut(&mut self) -> &mut SplitTree {
         &mut self.layout
+    }
+
+    // ----- split ergonomics -----
+
+    /// Grows the active pane by `delta` (negative shrinks) within its
+    /// innermost split. Ratios stay in
+    /// [`SPLIT_RATIO_MIN`]`..=`[`SPLIT_RATIO_MAX`]. Returns false when the
+    /// active pane is not split.
+    pub fn resize_split(&mut self, delta: f32) -> bool {
+        if !delta.is_finite() {
+            return false;
+        }
+        self.layout.resize_nearest(self.active_pane, delta)
+    }
+
+    /// Gives every pane in each run of same-axis splits an equal share.
+    pub fn equalize_splits(&mut self) {
+        self.layout.equalize();
+    }
+
+    /// The share of its innermost split the active pane receives, or `None`
+    /// when it is the only pane.
+    #[must_use]
+    pub fn active_split_ratio(&self) -> Option<f32> {
+        self.layout.ratio_for(self.active_pane)
+    }
+
+    /// Shows the active pane alone, or restores the split layout when it is
+    /// already maximized. Returns the new maximized state. A single pane
+    /// cannot be maximized.
+    pub fn toggle_maximize_pane(&mut self) -> bool {
+        if self.maximized_pane.is_some() {
+            self.maximized_pane = None;
+        } else if self.layout.panes().len() > 1 {
+            self.maximized_pane = Some(self.active_pane);
+        }
+        self.maximized_pane.is_some()
+    }
+
+    /// The pane shown alone, if one is maximized.
+    #[must_use]
+    pub fn maximized_pane(&self) -> Option<PaneId> {
+        self.maximized_pane
+    }
+
+    /// The panes to draw in `area`: the split layout, or only the maximized
+    /// pane filling `area`.
+    #[must_use]
+    pub fn visible_layout(&self, area: Rect) -> Vec<(PaneId, Rect)> {
+        match self.maximized_pane {
+            Some(p) if self.layout.contains(p) => vec![(p, area)],
+            _ => self.layout.layout(area),
+        }
     }
 
     // ----- modal state & registers -----

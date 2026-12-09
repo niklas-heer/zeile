@@ -17,6 +17,7 @@ use std::time::Duration;
 use zeile_core::{BufferId, DocumentText, LanguageId, Revision, TreeSitterEdit, Utf16Pos};
 
 use crate::Waker;
+use crate::files::{DirEntryInfo, FilePreviewReply, FilePreviewWorker, list_workspace_dir};
 use crate::git::{
     GitDiffOutput, GitStatusItem, GutterChange, compute_gutter_diff, git_commit, git_diff_file,
     git_head_file, git_repo_root, git_stage, git_status, git_unstage,
@@ -611,6 +612,8 @@ pub struct ServiceHub {
     git: Option<Sender<GitJob>>,
     knowledge: Option<Sender<KnowledgeJob>>,
     watcher: Option<WorkspaceWatcher>,
+    /// Started on the first preview request.
+    preview: Option<FilePreviewWorker>,
     lsp: HashMap<LanguageId, LspEntry>,
     next_lsp_gen: u64,
     threads: Vec<JoinHandle<()>>,
@@ -696,6 +699,7 @@ impl ServiceHub {
             git,
             knowledge,
             watcher,
+            preview: None,
             lsp: HashMap::new(),
             next_lsp_gen: 1,
             threads,
@@ -1092,6 +1096,37 @@ impl ServiceHub {
         self.send_knowledge(KnowledgeJob::OrgAgenda)
     }
 
+    // --- files ---
+
+    /// Lists one workspace directory (see [`list_workspace_dir`]). Fast
+    /// enough to call from the UI thread for a single directory.
+    ///
+    /// # Errors
+    ///
+    /// When `rel_dir` leaves the workspace or is not a directory.
+    pub fn list_dir(&self, rel_dir: &str) -> Result<Vec<DirEntryInfo>, String> {
+        list_workspace_dir(&self.root, rel_dir)
+    }
+
+    /// Loads a syntax-highlighted preview of `rel_path` on a background
+    /// thread, superseding earlier preview requests. Collect it with
+    /// [`ServiceHub::poll_file_preview`]; the hub's waker runs when it is
+    /// ready.
+    pub fn request_file_preview(&mut self, rel_path: &str, max_lines: usize) -> RequestId {
+        let root = &self.root;
+        let waker = &self.sink.waker;
+        self.preview
+            .get_or_insert_with(|| FilePreviewWorker::new(root.clone(), waker.clone()))
+            .request(rel_path, max_lines)
+    }
+
+    /// The preview for the newest [`ServiceHub::request_file_preview`] once
+    /// it is ready; replies to superseded requests are dropped.
+    #[must_use]
+    pub fn poll_file_preview(&self) -> Option<FilePreviewReply> {
+        self.preview.as_ref().and_then(FilePreviewWorker::poll)
+    }
+
     // --- replies ---
 
     /// Every reply available now, without blocking: worker results, watcher
@@ -1132,6 +1167,9 @@ impl ServiceHub {
         self.git = None;
         self.knowledge = None;
         self.watcher = None;
+        if let Some(mut preview) = self.preview.take() {
+            preview.shutdown();
+        }
         // Shut language servers down in parallel so quitting stays quick.
         let mut clients: Vec<LspClient> = self.lsp.drain().map(|(_, e)| e.client).collect();
         thread::scope(|scope| {

@@ -5,6 +5,14 @@
 //! row's authored [`RowSpec::text`]. The renderer hides [`RowSpec::conceal`]
 //! ranges; it never receives rewritten text.
 
+use std::ops::Range;
+
+/// The most indent guides a row reports.
+pub const MAX_INDENT_LEVELS: u8 = 12;
+
+/// The height of a [`RowSpec::compact_blank`] row relative to a body line.
+pub const COMPACT_BLANK_SCALE: f32 = 0.25;
+
 /// A semantic text face. The UI maps each face to theme colors and font
 /// weights; this crate never sees concrete colors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -366,19 +374,53 @@ impl IslandKind {
 }
 
 /// What a row shows.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum RowKind {
+    #[default]
     CodeLine,
     MarkdownParagraph,
     MarkdownHeading(u8),
     MarkdownBullet,
-    MarkdownTask { checked: bool },
-    MarkdownQuote { depth: u8 },
+    MarkdownTask {
+        checked: bool,
+    },
+    MarkdownQuote {
+        depth: u8,
+    },
     MarkdownCodeFence,
     MarkdownCodeLine,
     MarkdownTableRow,
-    GeneratedLine { depth: u16 },
+    GeneratedLine {
+        depth: u16,
+    },
     Island(IslandKind),
+}
+
+/// How a [`RowBadge`] presents its source range.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum BadgeKind {
+    /// An Org timestamp shown as a relative date (`Today`, `in 3 days`,
+    /// `2 days overdue`), with the time of day when the timestamp has one.
+    RelativeDate {
+        label: String,
+        relative: crate::org::RelativeDay,
+        /// Active `<…>` timestamps schedule; inactive `[…]` ones only log.
+        active: bool,
+    },
+    /// One Org heading or `#+FILETAGS:` tag, shown as a quiet pill without
+    /// its colons.
+    Tag { name: String },
+}
+
+/// Source text the UI may draw as a pill instead of the raw characters.
+/// Badges appear only on rows no caret or selection touches; the row then
+/// still lists the raw text in [`RowSpec::text`] and does not conceal it, so
+/// a renderer without badge support shows the source unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RowBadge {
+    /// Row-local byte range the badge replaces.
+    pub range: Range<usize>,
+    pub kind: BadgeKind,
 }
 
 /// Everything the UI needs to draw one display row.
@@ -407,6 +449,53 @@ pub struct RowSpec {
     pub is_active: bool,
     /// Row-local byte offset and text of an IME composition.
     pub ime_preedit: Option<(usize, String)>,
+    /// Indent guides to draw: the number of indent stops in the row's
+    /// leading whitespace, capped at [`MAX_INDENT_LEVELS`]. Blank lines take
+    /// the smaller level of their nearest non-blank neighbours so guides run
+    /// through them. Zero outside Code and raw projections.
+    pub indent_levels: u8,
+    /// The guide (0-based, `< indent_levels`) of the block that contains the
+    /// primary caret, drawn as `guide_active`. `None` on rows outside that
+    /// block.
+    pub active_indent_level: Option<u8>,
+    /// Row-local byte ranges of the bracket pair the primary caret sits on
+    /// or right after. Never inside a conceal range.
+    pub bracket_marks: Vec<Range<usize>>,
+    /// A blank line that follows another blank line in a rich Markdown or
+    /// Org projection. The renderer may draw it at
+    /// [`COMPACT_BLANK_SCALE`] height; it still maps to its source line, and
+    /// rows with a caret or selection are never compact.
+    pub compact_blank: bool,
+    /// Pills for Org timestamps and tags on rows no caret touches.
+    pub badges: Vec<RowBadge>,
+}
+
+impl Default for RowSpec {
+    fn default() -> Self {
+        Self {
+            row_idx: 0,
+            source_line: 0,
+            source_byte_start: 0,
+            source_byte_end: 0,
+            kind: RowKind::CodeLine,
+            text: String::new(),
+            runs: Vec::new(),
+            conceal: Vec::new(),
+            hanging_indent_px: 0.0,
+            font_scale: 1.0,
+            gutter: GutterMark::None,
+            diagnostics: Vec::new(),
+            carets: Vec::new(),
+            selections: Vec::new(),
+            is_active: false,
+            ime_preedit: None,
+            indent_levels: 0,
+            active_indent_level: None,
+            bracket_marks: Vec::new(),
+            compact_blank: false,
+            badges: Vec::new(),
+        }
+    }
 }
 
 impl RowSpec {

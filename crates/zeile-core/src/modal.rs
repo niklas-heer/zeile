@@ -498,6 +498,28 @@ pub enum CommandId {
     OpenWrapped,
     /// Opens the plugin manager.
     OpenPluginManager,
+    // Panes, navigation, and discovery (v0.5).
+    /// Grows the active pane by [`SPLIT_RESIZE_STEP`](crate::SPLIT_RESIZE_STEP)
+    /// within its innermost split.
+    GrowSplit,
+    /// Shrinks the active pane by [`SPLIT_RESIZE_STEP`](crate::SPLIT_RESIZE_STEP)
+    /// within its innermost split.
+    ShrinkSplit,
+    /// Gives every pane in each run of same-axis splits an equal share.
+    EqualizeSplits,
+    /// Shows the active pane alone, or restores the split layout.
+    ToggleMaximizePane,
+    /// Opens the start page (host-handled).
+    OpenStartPage,
+    /// Shows or hides the workspace file tree (host-handled).
+    ToggleFileTree,
+    /// Switches Zeile Wrapped between its panel and the full canvas
+    /// (host-handled).
+    ToggleWrappedCanvas,
+    /// Exports the Zeile Wrapped canvas as a PNG (host-handled).
+    ExportWrappedPng,
+    /// Opens the key binding cheatsheet for the active keymap (host-handled).
+    OpenCheatsheet,
 }
 
 static COMMANDS: &[(&str, CommandId, &str)] = &[
@@ -801,6 +823,39 @@ static COMMANDS: &[(&str, CommandId, &str)] = &[
         CommandId::OpenPluginManager,
         "Plugin manager",
     ),
+    ("grow_split", CommandId::GrowSplit, "Grow window"),
+    ("shrink_split", CommandId::ShrinkSplit, "Shrink window"),
+    (
+        "equalize_splits",
+        CommandId::EqualizeSplits,
+        "Equalize window sizes",
+    ),
+    (
+        "toggle_maximize_pane",
+        CommandId::ToggleMaximizePane,
+        "Maximize or restore window",
+    ),
+    ("open_start_page", CommandId::OpenStartPage, "Start page"),
+    (
+        "toggle_file_tree",
+        CommandId::ToggleFileTree,
+        "Toggle file tree",
+    ),
+    (
+        "toggle_wrapped_canvas",
+        CommandId::ToggleWrappedCanvas,
+        "Toggle Wrapped canvas",
+    ),
+    (
+        "export_wrapped_png",
+        CommandId::ExportWrappedPng,
+        "Export Wrapped as PNG",
+    ),
+    (
+        "open_cheatsheet",
+        CommandId::OpenCheatsheet,
+        "Key binding cheatsheet",
+    ),
 ];
 
 /// Helix command names accepted as aliases.
@@ -864,11 +919,29 @@ static ALIASES: &[(&str, &str)] = &[
     ("stats", "open_wrapped"),
     ("plugins", "open_plugin_manager"),
     ("plugin_manager", "open_plugin_manager"),
+    ("grow", "grow_split"),
+    ("shrink", "shrink_split"),
+    ("equalize", "equalize_splits"),
+    ("balance_windows", "equalize_splits"),
+    ("maximize", "toggle_maximize_pane"),
+    ("zoom", "toggle_maximize_pane"),
+    ("start", "open_start_page"),
+    ("start_page", "open_start_page"),
+    ("dashboard", "open_start_page"),
+    ("file_tree", "toggle_file_tree"),
+    ("tree", "toggle_file_tree"),
+    ("explorer", "toggle_file_tree"),
+    ("wrapped_canvas", "toggle_wrapped_canvas"),
+    ("export_wrapped", "export_wrapped_png"),
+    ("cheatsheet", "open_cheatsheet"),
+    ("keys", "open_cheatsheet"),
+    ("describe_bindings", "open_cheatsheet"),
 ];
 
 /// User-facing commands for the command palette, grouped by category.
 static PALETTE_COMMANDS: &[CommandId] = &[
     // File
+    CommandId::OpenStartPage,
     CommandId::OpenFilePicker,
     CommandId::OpenBufferPicker,
     CommandId::Save,
@@ -884,6 +957,7 @@ static PALETTE_COMMANDS: &[CommandId] = &[
     CommandId::SearchNext,
     CommandId::SearchPrev,
     // View
+    CommandId::ToggleFileTree,
     CommandId::ToggleSidebar,
     CommandId::ToggleMarkdownProjection,
     CommandId::ToggleZenMode,
@@ -894,6 +968,9 @@ static PALETTE_COMMANDS: &[CommandId] = &[
     CommandId::OpenOrgAgenda,
     CommandId::ToggleTerminal,
     CommandId::OpenWrapped,
+    CommandId::ToggleWrappedCanvas,
+    CommandId::ExportWrappedPng,
+    CommandId::OpenCheatsheet,
     CommandId::CommandMode,
     // Window
     CommandId::SplitVertical,
@@ -905,6 +982,10 @@ static PALETTE_COMMANDS: &[CommandId] = &[
     CommandId::FocusRight,
     CommandId::FocusUp,
     CommandId::FocusDown,
+    CommandId::ToggleMaximizePane,
+    CommandId::EqualizeSplits,
+    CommandId::GrowSplit,
+    CommandId::ShrinkSplit,
     // LSP
     CommandId::GotoDefinition,
     CommandId::Hover,
@@ -1120,7 +1201,11 @@ impl CommandId {
             | Self::OpenVaultGraph
             | Self::OpenOrgAgenda
             | Self::ToggleTerminal
-            | Self::OpenWrapped => "View",
+            | Self::OpenWrapped
+            | Self::ToggleFileTree
+            | Self::ToggleWrappedCanvas
+            | Self::ExportWrappedPng
+            | Self::OpenCheatsheet => "View",
             Self::ClosePane
             | Self::SplitHorizontal
             | Self::SplitVertical
@@ -1129,7 +1214,11 @@ impl CommandId {
             | Self::FocusUp
             | Self::FocusDown
             | Self::FocusNextPane
-            | Self::FocusPrevPane => "Window",
+            | Self::FocusPrevPane
+            | Self::GrowSplit
+            | Self::ShrinkSplit
+            | Self::EqualizeSplits
+            | Self::ToggleMaximizePane => "Window",
             Self::GotoDefinition
             | Self::Hover
             | Self::TriggerCompletion
@@ -1159,7 +1248,8 @@ impl CommandId {
             | Self::OpenFilePicker
             | Self::OpenBufferPicker
             | Self::CycleNextBuffer
-            | Self::CyclePrevBuffer => "File",
+            | Self::CyclePrevBuffer
+            | Self::OpenStartPage => "File",
         }
     }
 
@@ -1221,6 +1311,11 @@ impl CommandId {
                 | Self::ToggleAgentFollow
                 | Self::OpenWrapped
                 | Self::OpenPluginManager
+                | Self::OpenStartPage
+                | Self::ToggleFileTree
+                | Self::ToggleWrappedCanvas
+                | Self::ExportWrappedPng
+                | Self::OpenCheatsheet
         )
     }
 }
@@ -1471,6 +1566,21 @@ impl fmt::Display for KeymapError {
 
 impl std::error::Error for KeymapError {}
 
+/// One binding of a keymap, ready for a which-key sheet or a cheatsheet.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct KeyBindingEntry {
+    /// The key sequence in the keymap's notation (`space f f`, `C-x C-f`).
+    pub chord: String,
+    /// The parsed key sequence, for matching against pending keys.
+    pub keys: Vec<KeyInput>,
+    /// The label of the innermost labelled prefix (`Window`, `Find`), or the
+    /// command's palette category for bindings outside any group.
+    pub group: String,
+    /// The command's human description.
+    pub description: String,
+    pub command: CommandId,
+}
+
 /// Per-mode keymap tries plus the pending-key state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Keymap {
@@ -1546,6 +1656,8 @@ fn workbench_leader_bindings() -> Vec<(&'static str, KeyAction)> {
         ("space F", cmd(C::ToggleAgentFollow)),
         ("space W", cmd(C::OpenWrapped)),
         ("space h p", cmd(C::OpenPluginManager)),
+        ("space ?", cmd(C::OpenCheatsheet)),
+        ("space h s", cmd(C::OpenStartPage)),
     ]
 }
 
@@ -1692,7 +1804,8 @@ impl Keymap {
             ("space d", plugin_buffer("diagnostics")),
             ("space k", cmd(C::Hover)),
             ("space r", cmd(C::RenameSymbol)),
-            ("space e", cmd(C::ToggleSidebar)),
+            ("space e", cmd(C::ToggleFileTree)),
+            ("space E", cmd(C::ToggleSidebar)),
             ("space t t", cmd(C::OpenThemePicker)),
             ("space t k", cmd(C::OpenKeymapPicker)),
             ("space t m", cmd(C::ToggleMarkdownProjection)),
@@ -1712,6 +1825,10 @@ impl Keymap {
             ("k", C::FocusUp),
             ("l", C::FocusRight),
             ("q", C::ClosePane),
+            ("=", C::EqualizeSplits),
+            ("m", C::ToggleMaximizePane),
+            ("+", C::GrowSplit),
+            ("minus", C::ShrinkSplit),
         ];
         km.bind_table(NORMAL_SELECT, &normal);
         for mode in [Mode::Normal, Mode::Select] {
@@ -1835,6 +1952,10 @@ impl Keymap {
             ("C-w w", cmd(C::FocusNextPane)),
             ("C-w C-w", cmd(C::FocusNextPane)),
             ("C-w q", cmd(C::ClosePane)),
+            ("C-w =", cmd(C::EqualizeSplits)),
+            ("C-w m", cmd(C::ToggleMaximizePane)),
+            ("C-w +", cmd(C::GrowSplit)),
+            ("C-w minus", cmd(C::ShrinkSplit)),
         ];
         km.bind_table(&[Mode::Normal], &normal);
         km.label_table(
@@ -1906,7 +2027,8 @@ impl Keymap {
             ("space g g", plugin_buffer("git_status")),
             ("space o", plugin_panel("outline")),
             ("space d", plugin_panel("diagnostics")),
-            ("space e", cmd(C::ToggleSidebar)),
+            ("space e", cmd(C::ToggleFileTree)),
+            ("space E", cmd(C::ToggleSidebar)),
             ("space r n", cmd(C::RenameSymbol)),
             ("space c f", cmd(C::FormatBuffer)),
             ("space t t", cmd(C::OpenThemePicker)),
@@ -1961,7 +2083,8 @@ impl Keymap {
             ("space s s", cmd(C::SearchPrompt)),
             ("space o o", plugin_panel("outline")),
             ("space o d", plugin_panel("diagnostics")),
-            ("space o p", cmd(C::ToggleSidebar)),
+            ("space o p", cmd(C::ToggleFileTree)),
+            ("space o s", cmd(C::ToggleSidebar)),
             ("space c r", cmd(C::RenameSymbol)),
             ("space c f", cmd(C::FormatBuffer)),
             ("space c d", cmd(C::GotoDefinition)),
@@ -1976,6 +2099,10 @@ impl Keymap {
             ("space w w", cmd(C::FocusNextPane)),
             ("space w q", cmd(C::ClosePane)),
             ("space w d", cmd(C::ClosePane)),
+            ("space w =", cmd(C::EqualizeSplits)),
+            ("space w m m", cmd(C::ToggleMaximizePane)),
+            ("space w +", cmd(C::GrowSplit)),
+            ("space w minus", cmd(C::ShrinkSplit)),
             ("space t t", cmd(C::OpenThemePicker)),
             ("space t k", cmd(C::OpenKeymapPicker)),
             ("space t m", cmd(C::ToggleMarkdownProjection)),
@@ -2004,6 +2131,7 @@ impl Keymap {
                 ("space o", "open"),
                 ("space c", "code"),
                 ("space w", "window"),
+                ("space w m", "maximize"),
                 ("space t", "toggle"),
                 ("space h", "help"),
                 ("space n", "notes"),
@@ -2074,6 +2202,11 @@ impl Keymap {
             ("C-x 3", cmd(C::SplitVertical)),
             ("C-x 0", cmd(C::ClosePane)),
             ("C-x o", cmd(C::FocusNextPane)),
+            ("C-x 1", cmd(C::ToggleMaximizePane)),
+            ("C-x +", cmd(C::EqualizeSplits)),
+            ("C-x ^", cmd(C::GrowSplit)),
+            ("C-x minus", cmd(C::ShrinkSplit)),
+            ("C-x d", cmd(C::ToggleFileTree)),
             ("C-x g", plugin_buffer("git_status")),
             ("C-x h", cmd(C::SelectAll)),
             ("C-x u", cmd(C::Undo)),
@@ -2085,6 +2218,9 @@ impl Keymap {
             ("C-h r", cmd(C::ReloadConfig)),
             ("C-h o", plugin_panel("outline")),
             ("C-h e", plugin_panel("diagnostics")),
+            ("C-h b", cmd(C::OpenCheatsheet)),
+            ("C-h ?", cmd(C::OpenCheatsheet)),
+            ("C-h s", cmd(C::OpenStartPage)),
             // C-c: notes, Org, vault, and focus
             ("C-c z", cmd(C::ToggleZenMode)),
             ("C-c Z", cmd(C::ToggleMinimalMode)),
@@ -2321,6 +2457,56 @@ impl Keymap {
         let mut out = Vec::new();
         if let Some(root) = self.modes.get(&mode) {
             walk(root, &mut Vec::new(), &mut out);
+        }
+        out
+    }
+
+    /// Every command binding of the home's resting mode (Normal, or Insert
+    /// for Emacs), for the which-key sheet and the cheatsheet. Reflects
+    /// overrides. Character-awaiting keys (`f`, `t`) are left out because
+    /// they bind no single command.
+    #[must_use]
+    pub fn bindings_summary(&self) -> Vec<KeyBindingEntry> {
+        self.bindings_summary_for(self.preset.default_mode())
+    }
+
+    /// Like [`Keymap::bindings_summary`], for `mode`. Entries are in key
+    /// order.
+    #[must_use]
+    pub fn bindings_summary_for(&self, mode: Mode) -> Vec<KeyBindingEntry> {
+        fn walk(
+            km: &Keymap,
+            node: &KeyTrieNode,
+            group: Option<&str>,
+            path: &mut Vec<KeyInput>,
+            out: &mut Vec<KeyBindingEntry>,
+        ) {
+            for (key, child) in &node.children {
+                path.push(*key);
+                match child {
+                    KeyTrie::Leaf(KeyAction::Command(c)) => out.push(KeyBindingEntry {
+                        chord: km.preset.format_keys(path),
+                        keys: path.clone(),
+                        group: group.map_or_else(|| c.category().to_owned(), str::to_owned),
+                        description: c.description(),
+                        command: c.clone(),
+                    }),
+                    KeyTrie::Leaf(KeyAction::AwaitChar { .. }) => {}
+                    KeyTrie::Node(n) => {
+                        let label = if n.label.is_empty() {
+                            group
+                        } else {
+                            Some(n.label.as_str())
+                        };
+                        walk(km, n, label, path, out);
+                    }
+                }
+                path.pop();
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(root) = self.modes.get(&mode) {
+            walk(self, root, None, &mut Vec::new(), &mut out);
         }
         out
     }
@@ -2769,6 +2955,18 @@ fn find_char(
 }
 
 fn match_bracket(text: &DocumentText, pos: ByteOffset) -> Option<ByteOffset> {
+    matching_bracket(text, pos, usize::MAX)
+}
+
+/// The offset of the bracket that matches the `()`, `[]`, or `{}` bracket at
+/// `pos`, looking at most `max_scan` bytes away. `None` when `pos` is not on
+/// a bracket or the match is missing or too far.
+#[must_use]
+pub fn matching_bracket(
+    text: &DocumentText,
+    pos: ByteOffset,
+    max_scan: usize,
+) -> Option<ByteOffset> {
     let c = text.char_at(pos)?;
     let (open, close, forward) = match c {
         '(' => ('(', ')', true),
@@ -2785,6 +2983,9 @@ fn match_bracket(text: &DocumentText, pos: ByteOffset) -> Option<ByteOffset> {
     if forward {
         let mut b = pos.0;
         for ch in rope.chars_at(ci) {
+            if b - pos.0 > max_scan {
+                return None;
+            }
             if ch == open {
                 depth += 1;
             } else if ch == close {
@@ -2800,6 +3001,9 @@ fn match_bracket(text: &DocumentText, pos: ByteOffset) -> Option<ByteOffset> {
         let mut b = pos.0 + c.len_utf8();
         while let Some(ch) = chars.prev() {
             b -= ch.len_utf8();
+            if pos.0 - b > max_scan {
+                return None;
+            }
             if ch == close {
                 depth += 1;
             } else if ch == open {
@@ -2811,6 +3015,19 @@ fn match_bracket(text: &DocumentText, pos: ByteOffset) -> Option<ByteOffset> {
         }
     }
     None
+}
+
+/// The matched bracket pair a caret at `pos` touches, as `(open, close)`
+/// offsets: the bracket at `pos` wins, then the one just before `pos` (a bar
+/// caret after a closing bracket). Looks at most `max_scan` bytes away.
+#[must_use]
+pub fn bracket_pair_at(
+    text: &DocumentText,
+    pos: ByteOffset,
+    max_scan: usize,
+) -> Option<(ByteOffset, ByteOffset)> {
+    let pair = |p: ByteOffset| matching_bracket(text, p, max_scan).map(|m| (p.min(m), p.max(m)));
+    pair(pos).or_else(|| (pos.0 > 0).then(|| text.prev_char(pos)).and_then(pair))
 }
 
 /// Copies each selection to the lines below (or above) it.
@@ -3190,6 +3407,128 @@ impl Workspace {
             };
         }
         None
+    }
+
+    // ----- mouse selection -----
+
+    /// The offset of `(line, col)` in the active text, where `col` is a
+    /// UTF-8 byte column. The column clamps to the line's content and snaps
+    /// back to a grapheme boundary; lines past the end clamp to the last.
+    #[must_use]
+    pub fn offset_at(&self, line: usize, col: usize) -> Option<ByteOffset> {
+        let text = self.active_text()?;
+        let li = LineIdx(line.min(text.last_line().0));
+        let start = text.line_start_byte(li);
+        let end = text.line_end_byte(li);
+        let p = text.snap(ByteOffset((start.0 + col).min(end.0)));
+        Some(if p >= end {
+            end
+        } else {
+            text.prev_grapheme(text.next_grapheme(p)).max(start)
+        })
+    }
+
+    /// Double-click: selects the word (or run of punctuation or spaces)
+    /// under `(line, col)` and enters Select mode. Past the end of a line it
+    /// takes the line's last run; an empty line selects its line break.
+    /// Returns false when the active buffer has no text.
+    pub fn select_word_at(&mut self, line: usize, col: usize) -> bool {
+        self.offset_at(line, col)
+            .is_some_and(|p| self.select_word_at_offset(p))
+    }
+
+    /// Like [`Workspace::select_word_at`], at an absolute offset.
+    pub fn select_word_at_offset(&mut self, offset: ByteOffset) -> bool {
+        let Some(text) = self.active_text() else {
+            return false;
+        };
+        let pos = text.snap(offset);
+        let li = text.byte_to_line(pos);
+        let (ls, le) = (text.line_start_byte(li), text.line_end_byte(li));
+        let range = if ls == le {
+            SelectionRange::point(ls).min_width_1(text)
+        } else {
+            let p = if pos >= le {
+                text.prev_grapheme(le)
+            } else {
+                pos
+            };
+            let cls = class(text.char_at(p));
+            let mut start = p;
+            while start > ls && class(text.char_before(start)) == cls {
+                start = text.prev_grapheme(start);
+            }
+            let mut end = text.next_grapheme(p);
+            while end < le && class(text.char_at(end)) == cls {
+                end = text.next_grapheme(end);
+            }
+            SelectionRange::new(start, end.min(le))
+        };
+        self.mouse_select(range);
+        true
+    }
+
+    /// Triple-click: selects `line` with its line break and enters Select
+    /// mode. Lines past the end select the last line. Returns false when the
+    /// active buffer has no text.
+    pub fn select_line_at(&mut self, line: usize) -> bool {
+        let Some(text) = self.active_text() else {
+            return false;
+        };
+        let li = LineIdx(line.min(last_navigable_line(text).0));
+        let range = SelectionRange::new(
+            text.line_start_byte(li),
+            text.line_end_byte_with_newline(li),
+        )
+        .min_width_1(text);
+        self.mouse_select(range);
+        true
+    }
+
+    /// Drag or Shift+click: keeps the primary selection's anchor, moves its
+    /// head to `(line, col)`, drops other selections, and enters Select
+    /// mode. Selection-first and Vim homes include the grapheme under the
+    /// pointer; the Emacs region ends exactly at the pointer.
+    pub fn extend_selection_to(&mut self, line: usize, col: usize) -> bool {
+        self.offset_at(line, col)
+            .is_some_and(|p| self.extend_selection_to_offset(p))
+    }
+
+    /// Like [`Workspace::extend_selection_to`], at an absolute offset.
+    pub fn extend_selection_to_offset(&mut self, offset: ByteOffset) -> bool {
+        let region_home = self.resting_mode() == Mode::Insert;
+        let Some(text) = self.active_text() else {
+            return false;
+        };
+        let pos = text.snap(offset);
+        let r = self.selections().primary();
+        let range = if region_home {
+            SelectionRange::new(r.anchor, pos)
+        } else {
+            r.put_cursor(text, clamp_cursor(text, pos), true)
+        };
+        self.mouse_select(range);
+        true
+    }
+
+    /// Replaces the selections with `range` and enters Select mode, closing
+    /// an Insert-mode undo group or an open prompt first.
+    fn mouse_select(&mut self, range: SelectionRange) {
+        match self.mode {
+            Mode::Insert if self.resting_mode() != Mode::Insert => {
+                if let Some(d) = self.active_document_mut() {
+                    d.end_undo_group();
+                }
+            }
+            Mode::CommandLine => self.command_line = None,
+            _ => {}
+        }
+        self.keymap.reset_pending();
+        self.mode = Mode::Select;
+        self.active_pane_mut().preferred_col = None;
+        self.set_selections(SelectionSet::from_range(range));
+        let buffer = self.active_buffer_id();
+        self.touch_mru(buffer);
     }
 
     /// Runs one command against the active pane.
@@ -3855,7 +4194,15 @@ impl Workspace {
         }
     }
 
+    fn resize_active_split(&mut self, delta: f32) -> CommandOutcome {
+        if !self.resize_split(delta) {
+            self.set_status(Severity::Info, "only one window");
+        }
+        CommandOutcome::Handled
+    }
+
     fn split(&mut self, axis: SplitAxis) -> CommandOutcome {
+        self.maximized_pane = None;
         let new_id = self.alloc_pane_id();
         let mut pane = self.active_pane().clone();
         pane.id = new_id;
@@ -4108,6 +4455,16 @@ impl Workspace {
     /// and scrolls the primary cursor into view. An Emacs region keeps its
     /// exclusive endpoints and may be empty.
     fn finish_command(&mut self) {
+        // The active pane's buffer is the most recently used one, however the
+        // command got there (focus moves, splits, closes).
+        let active_buffer = self.active_buffer_id();
+        self.touch_mru(active_buffer);
+        if self
+            .maximized_pane
+            .is_some_and(|m| m != self.active_pane || !self.layout.contains(m))
+        {
+            self.maximized_pane = None;
+        }
         // Wherever the command put the cursor (search, goto, jump), keep it
         // on a visible line.
         self.reveal_folds_for_selections();
@@ -4481,6 +4838,20 @@ impl Workspace {
             C::CycleNextBuffer => self.cycle_buffer(true),
             C::CyclePrevBuffer => self.cycle_buffer(false),
             C::ToggleMarkdownProjection => self.toggle_markdown(),
+            C::GrowSplit => self.resize_active_split(crate::SPLIT_RESIZE_STEP),
+            C::ShrinkSplit => self.resize_active_split(-crate::SPLIT_RESIZE_STEP),
+            C::EqualizeSplits => {
+                self.equalize_splits();
+                CommandOutcome::Handled
+            }
+            C::ToggleMaximizePane => {
+                if self.layout.panes().len() < 2 {
+                    self.set_status(Severity::Info, "only one window");
+                } else {
+                    self.toggle_maximize_pane();
+                }
+                CommandOutcome::Handled
+            }
             host @ (C::OpenFilePicker
             | C::OpenGlobalSearch
             | C::OpenCommandPalette
@@ -4521,7 +4892,12 @@ impl Workspace {
             | C::ToggleAgentMode
             | C::ToggleAgentFollow
             | C::OpenWrapped
-            | C::OpenPluginManager) => self.host(host),
+            | C::OpenPluginManager
+            | C::OpenStartPage
+            | C::ToggleFileTree
+            | C::ToggleWrappedCanvas
+            | C::ExportWrappedPng
+            | C::OpenCheatsheet) => self.host(host),
         }
     }
 }

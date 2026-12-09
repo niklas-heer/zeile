@@ -3,6 +3,8 @@
 //! - [`syntax`]: incremental Tree-sitter parsing, viewport highlighting, symbols.
 //! - [`search`]: workspace file index with `nucleo` fuzzy matching, regex grep.
 //! - [`git`]: gutter diffs and `git` subprocess helpers.
+//! - [`files`]: workspace-confined directory listings and latest-wins,
+//!   syntax-highlighted file previews.
 //! - [`watcher`]: debounced recursive file watching.
 //! - [`lsp`]: a stdio Language Server Protocol client.
 //! - [`vault`]: an Obsidian-style knowledge graph over Markdown and Org notes.
@@ -20,6 +22,7 @@
 use std::sync::Arc;
 
 pub mod agent;
+pub mod files;
 pub mod git;
 pub mod hub;
 pub mod lsp;
@@ -43,6 +46,10 @@ pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 pub use agent::{
     AgentActivitySnapshot, AgentEdit, AgentTask, MAX_LOG_LINES, MAX_RECENT_EDITS, diff_line_summary,
+};
+pub use files::{
+    DirEntryInfo, FilePreview, FilePreviewReply, FilePreviewWorker, MAX_DIR_ENTRIES,
+    MAX_PREVIEW_BYTES, apply_git_status, list_workspace_dir, load_file_preview,
 };
 pub use git::{
     GitDiffOutput, GitStatusItem, GutterChange, compute_gutter_diff, git_commit, git_diff_file,

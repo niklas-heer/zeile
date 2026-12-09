@@ -960,6 +960,253 @@ pub fn heading_fold_ranges(
         .collect()
 }
 
+// ----- relative dates and tag pills ------------------------------------------
+
+/// A proleptic Gregorian calendar date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CalendarDate {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+}
+
+impl CalendarDate {
+    /// A date, or `None` when `month` or `day` is out of range.
+    #[must_use]
+    pub fn new(year: i32, month: u8, day: u8) -> Option<Self> {
+        let date = Self { year, month, day };
+        (Self::from_days(date.to_days()) == date).then_some(date)
+    }
+
+    /// Days since 1970-01-01 (negative before it).
+    #[must_use]
+    pub fn to_days(self) -> i64 {
+        // Howard Hinnant's `days_from_civil`.
+        let y = i64::from(self.year) - i64::from(self.month <= 2);
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let m = i64::from(self.month);
+        let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(self.day) - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468
+    }
+
+    /// The date `days` after 1970-01-01.
+    #[must_use]
+    pub fn from_days(days: i64) -> Self {
+        // Howard Hinnant's `civil_from_days`.
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + i64::from(month <= 2);
+        Self {
+            year: i32::try_from(year).unwrap_or(i32::MAX),
+            month: u8::try_from(month).unwrap_or(1),
+            day: u8::try_from(day).unwrap_or(1),
+        }
+    }
+
+    /// Today in UTC from the system clock. Hosts that know the local time
+    /// zone should pass their own date to [`Projection::with_today`](crate::Projection::with_today).
+    #[must_use]
+    pub fn today_utc() -> Self {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        Self::from_days(i64::try_from(secs / 86_400).unwrap_or(0))
+    }
+
+    /// Parses the `YYYY-MM-DD` at the start of `s`.
+    #[must_use]
+    pub fn parse_iso(s: &str) -> Option<Self> {
+        let b = s.as_bytes();
+        if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+            return None;
+        }
+        let year = s.get(0..4)?.parse().ok()?;
+        let month = s.get(5..7)?.parse().ok()?;
+        let day = s.get(8..10)?.parse().ok()?;
+        Self::new(year, month, day)
+    }
+}
+
+/// Where a date falls relative to today.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RelativeDay {
+    Today,
+    Tomorrow,
+    /// Two or more days ahead.
+    InDays(u32),
+    /// Yesterday or earlier, for an active (scheduling) timestamp.
+    Overdue(u32),
+    /// Yesterday or earlier, for an inactive (logging) timestamp.
+    DaysAgo(u32),
+}
+
+impl RelativeDay {
+    /// Classifies `date` against `today`. Past dates are [`Overdue`] when
+    /// `active` and [`DaysAgo`] otherwise.
+    ///
+    /// [`Overdue`]: RelativeDay::Overdue
+    /// [`DaysAgo`]: RelativeDay::DaysAgo
+    #[must_use]
+    pub fn between(today: CalendarDate, date: CalendarDate, active: bool) -> Self {
+        let delta = date.to_days() - today.to_days();
+        let n = u32::try_from(delta.unsigned_abs()).unwrap_or(u32::MAX);
+        match delta {
+            0 => Self::Today,
+            1 => Self::Tomorrow,
+            d if d > 1 => Self::InDays(n),
+            _ if active => Self::Overdue(n),
+            _ => Self::DaysAgo(n),
+        }
+    }
+
+    /// `Today`, `Tomorrow`, `in 3 days`, `1 day overdue`, `Yesterday`, or
+    /// `5 days ago`.
+    #[must_use]
+    pub fn label(self) -> String {
+        let days = |n: u32| {
+            if n == 1 {
+                "1 day".to_owned()
+            } else {
+                format!("{n} days")
+            }
+        };
+        match self {
+            Self::Today => "Today".to_owned(),
+            Self::Tomorrow => "Tomorrow".to_owned(),
+            Self::InDays(n) => format!("in {}", days(n)),
+            Self::Overdue(n) => format!("{} overdue", days(n)),
+            Self::DaysAgo(1) => "Yesterday".to_owned(),
+            Self::DaysAgo(n) => format!("{} ago", days(n)),
+        }
+    }
+
+    /// True for past active dates.
+    #[must_use]
+    pub const fn is_overdue(self) -> bool {
+        matches!(self, Self::Overdue(_))
+    }
+}
+
+/// An Org timestamp in a line, with its line-local byte range.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OrgTimestamp {
+    pub range: std::ops::Range<usize>,
+    pub date: CalendarDate,
+    /// `HH:MM` (or `HH:MM-HH:MM`) when the timestamp has a time.
+    pub time: Option<String>,
+    /// `<…>` rather than `[…]`.
+    pub active: bool,
+}
+
+/// Every valid `<YYYY-MM-DD …>` and `[YYYY-MM-DD …]` timestamp in `line`.
+#[must_use]
+pub fn org_timestamps_in_line(line: &str) -> Vec<OrgTimestamp> {
+    timestamp_ranges(line, 0)
+        .into_iter()
+        .filter_map(|(s, e)| {
+            let inner = &line[s + 1..e - 1];
+            let date = CalendarDate::parse_iso(inner)?;
+            let time = inner
+                .split_whitespace()
+                .find(|w| w.as_bytes().get(2) == Some(&b':') && w.as_bytes()[0].is_ascii_digit())
+                .map(str::to_owned);
+            Some(OrgTimestamp {
+                range: s..e,
+                date,
+                time,
+                active: line.as_bytes()[s] == b'<',
+            })
+        })
+        .collect()
+}
+
+/// One Org tag in a line: `range` covers the tag name with its leading colon
+/// (and the closing colon for the last tag), so the ranges of a tag group
+/// tile it exactly.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OrgTag {
+    pub range: std::ops::Range<usize>,
+    pub name: String,
+}
+
+/// The trailing `:a:b:` tags of an Org heading line, or the tags of a
+/// `#+FILETAGS:` line. Empty for other lines.
+#[must_use]
+pub fn org_tags_in_line(line: &str) -> Vec<OrgTag> {
+    let stars = line.bytes().take_while(|&b| b == b'*').count();
+    let start = if stars > 0 && matches!(line.as_bytes().get(stars), Some(b' ' | b'\t')) {
+        heading_tags(line, stars + 1).map(|(start, _)| start)
+    } else {
+        let indent = leading_ws(line);
+        strip_prefix_ci(&line[indent..], "#+filetags:").and_then(|rest| {
+            let value = rest.trim();
+            (value.starts_with(':') && value.ends_with(':') && value.len() >= 3)
+                .then(|| line.len() - rest.len() + (rest.len() - rest.trim_start().len()))
+        })
+    };
+    let Some(start) = start else {
+        return Vec::new();
+    };
+    let end = line.trim_end().len();
+    let group = &line[start..end];
+    let mut out = Vec::new();
+    let mut at = start;
+    for name in group.split(':').skip(1) {
+        if name.is_empty() {
+            break;
+        }
+        let range_end = at + 1 + name.len();
+        out.push(OrgTag {
+            range: at..range_end,
+            name: name.to_owned(),
+        });
+        at = range_end;
+    }
+    if let Some(last) = out.last_mut() {
+        last.range.end = end;
+    }
+    out
+}
+
+/// Badges for an Org line: relative-date pills for its timestamps and tag
+/// pills for heading and `#+FILETAGS:` tags, sorted by position.
+#[must_use]
+pub fn org_line_badges(line: &str, today: CalendarDate) -> Vec<crate::scene::RowBadge> {
+    use crate::scene::{BadgeKind, RowBadge};
+    let mut out: Vec<RowBadge> = org_timestamps_in_line(line)
+        .into_iter()
+        .map(|ts| {
+            let relative = RelativeDay::between(today, ts.date, ts.active);
+            let label = match &ts.time {
+                Some(t) => format!("{} {t}", relative.label()),
+                None => relative.label(),
+            };
+            RowBadge {
+                range: ts.range,
+                kind: BadgeKind::RelativeDate {
+                    label,
+                    relative,
+                    active: ts.active,
+                },
+            }
+        })
+        .collect();
+    out.extend(org_tags_in_line(line).into_iter().map(|t| RowBadge {
+        range: t.range,
+        kind: BadgeKind::Tag { name: t.name },
+    }));
+    out.sort_by_key(|b| b.range.start);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1204,5 +1451,78 @@ end\n";
         }
         let a = analyze("中文 *粗体* end\nx", &[Touch::point(20)]);
         assert_eq!(visible("中文 *粗体* end", &a, 0), "中文 粗体 end");
+    }
+
+    #[test]
+    fn calendar_dates_round_trip_and_reject_invalid_days() {
+        use super::CalendarDate;
+        for days in [-800_000_i64, -1, 0, 1, 19_000, 20_431, 2_000_000] {
+            assert_eq!(CalendarDate::from_days(days).to_days(), days);
+        }
+        let epoch = CalendarDate::new(1970, 1, 1).expect("epoch");
+        assert_eq!(epoch.to_days(), 0);
+        let leap = CalendarDate::new(2028, 2, 29).expect("leap day");
+        assert_eq!(
+            CalendarDate::from_days(leap.to_days() + 1),
+            CalendarDate::new(2028, 3, 1).expect("date")
+        );
+        assert_eq!(CalendarDate::new(2026, 2, 29), None);
+        assert_eq!(CalendarDate::new(2026, 13, 1), None);
+        assert_eq!(CalendarDate::new(2026, 4, 0), None);
+        assert_eq!(
+            CalendarDate::parse_iso("2026-12-09 Wed"),
+            CalendarDate::new(2026, 12, 9)
+        );
+        assert_eq!(CalendarDate::parse_iso("2026-1-09"), None);
+    }
+
+    #[test]
+    fn relative_days_label_future_today_and_past() {
+        use super::{CalendarDate, RelativeDay};
+        let today = CalendarDate::new(2026, 12, 30).expect("date");
+        let at = |days: i64| CalendarDate::from_days(today.to_days() + days);
+        let label = |days: i64, active: bool| RelativeDay::between(today, at(days), active).label();
+        assert_eq!(label(0, true), "Today");
+        assert_eq!(label(1, true), "Tomorrow");
+        assert_eq!(label(5, true), "in 5 days", "across the year end");
+        assert_eq!(label(-1, true), "1 day overdue");
+        assert_eq!(label(-9, true), "9 days overdue");
+        assert_eq!(label(-1, false), "Yesterday");
+        assert_eq!(label(-4, false), "4 days ago");
+        assert!(RelativeDay::between(today, at(-2), true).is_overdue());
+        assert!(!RelativeDay::between(today, at(-2), false).is_overdue());
+    }
+
+    #[test]
+    fn timestamps_and_tags_are_found_with_exact_ranges() {
+        use super::{org_tags_in_line, org_timestamps_in_line};
+        let ts = org_timestamps_in_line("x <2026-12-09 Wed 09:30-10:00 +1w> [2026-01-02] <nope>");
+        assert_eq!(ts.len(), 2);
+        assert_eq!(ts[0].range, 2..34);
+        assert_eq!(ts[0].time.as_deref(), Some("09:30-10:00"));
+        assert!(ts[0].active);
+        assert_eq!(ts[1].range, 35..47);
+        assert!(!ts[1].active && ts[1].time.is_none());
+        assert!(
+            org_timestamps_in_line("<2026-02-30 Mon>").is_empty(),
+            "invalid day"
+        );
+
+        let tags = org_tags_in_line("** DONE Ship it :a:b_2:  ");
+        let names: Vec<&str> = tags.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["a", "b_2"]);
+        assert_eq!(tags[0].range, 16..18);
+        assert_eq!(
+            tags[1].range,
+            18..23,
+            "the last tag takes the closing colon"
+        );
+        let file = org_tags_in_line("#+FILETAGS: :x:yz:");
+        assert_eq!(
+            file.iter().map(|t| t.range.clone()).collect::<Vec<_>>(),
+            [12..14, 14..18]
+        );
+        assert!(org_tags_in_line("plain :not:tags:").is_empty());
+        assert!(org_tags_in_line("* Title only").is_empty());
     }
 }

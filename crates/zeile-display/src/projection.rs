@@ -9,12 +9,13 @@
 //! Rich Markdown and rich Org share one row pipeline: both analyses produce a
 //! [`MarkdownAnalysis`] with the same row kinds, conceal ranges, and islands.
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
 use zeile_core::{
     BufferKind, ByteOffset, DocumentText, GeneratedBuffer, ImePreedit, LanguageId, LineIdx,
-    ProjectionKind, SelectionSet,
+    ProjectionKind, SelectionSet, bracket_pair_at,
 };
 
 use crate::diff::{WordDiffChange, WordDiffKind};
@@ -24,12 +25,23 @@ use crate::markdown::{
     MarkdownAnalysis, MarkdownOptions, ParsedMarkdown, Touch, analyze_markdown,
     analyze_parsed_markdown, island_height, leading_ws,
 };
-use crate::org::{ParsedOrg, analyze_org, analyze_parsed_org};
+use crate::org::{CalendarDate, ParsedOrg, analyze_org, analyze_parsed_org, org_line_badges};
 use crate::runs::{Layer, TIER_INLINE, TIER_OVERLAY, TIER_SYNTAX, flatten};
 use crate::scene::{
-    BgKind, ConcealRange, DisplayFace, GutterMark, InlineDiagnostic, IslandKind, RowCaret, RowKind,
-    RowSelection, RowSpec, StyledRun,
+    BgKind, COMPACT_BLANK_SCALE, ConcealRange, DisplayFace, GutterMark, InlineDiagnostic,
+    IslandKind, MAX_INDENT_LEVELS, RowCaret, RowKind, RowSelection, RowSpec, StyledRun,
 };
+
+/// The indent width assumed when a buffer gives no clear signal.
+pub const DEFAULT_INDENT_WIDTH: usize = 4;
+/// How far a blank line looks for non-blank neighbours to inherit guides.
+const BLANK_SCAN_LINES: usize = 128;
+/// How far the active indent scope extends from the caret.
+const SCOPE_SCAN_LINES: usize = 1024;
+/// How far bracket matching looks from the caret.
+const BRACKET_SCAN_BYTES: usize = 64 * 1024;
+/// How many leading lines indent-width detection samples.
+const INDENT_SAMPLE_LINES: usize = 1000;
 
 /// Decorations computed outside the display crate (Tree-sitter, VCS, LSP).
 /// All byte offsets are line-local.
@@ -136,6 +148,18 @@ pub struct Projection<'a> {
     primary_line: Option<usize>,
     ime: Option<&'a ImePreedit>,
     options: ProjectionOptions,
+    /// Code and raw projections draw indent guides.
+    indent_guides: bool,
+    /// Detected on first use, so construction stays cheap.
+    indent_width: OnceCell<usize>,
+    /// `(first_line, last_line, guide)` of the block holding the caret,
+    /// computed on first use.
+    active_scope: OnceCell<Option<(usize, usize, u8)>>,
+    /// Absolute `(open, close)` offsets of the bracket pair at the caret.
+    bracket_pair: Option<(usize, usize)>,
+    /// Per source line, for rich prose: a blank line after a blank line.
+    compact_lines: Vec<bool>,
+    today: CalendarDate,
 }
 
 impl<'a> Projection<'a> {
@@ -385,6 +409,21 @@ impl<'a> Projection<'a> {
             row += line_count - line;
         }
 
+        let indent_guides = matches!(
+            mode,
+            Mode::Code | Mode::Markdown { rich: false } | Mode::Org { rich: false }
+        );
+        let text = source.text().filter(|_| !matches!(mode, Mode::Generated));
+        let bracket_pair = text.zip(primary_caret).and_then(|(t, p)| {
+            bracket_pair_at(t, ByteOffset(p), BRACKET_SCAN_BYTES).map(|(a, b)| (a.0, b.0))
+        });
+        let compact_lines = match (mode, text, &markdown) {
+            (Mode::Markdown { rich: true } | Mode::Org { rich: true }, Some(t), Some(md)) => {
+                compact_blank_lines(t, md, &carets, &sels)
+            }
+            _ => Vec::new(),
+        };
+
         let mut word_diff: BTreeMap<usize, Vec<(usize, usize, WordDiffKind)>> = BTreeMap::new();
         for c in &decorations.word_diff_changes {
             word_diff
@@ -409,7 +448,53 @@ impl<'a> Projection<'a> {
             primary_line,
             ime: ime_preedit,
             options,
+            indent_guides,
+            indent_width: OnceCell::new(),
+            active_scope: OnceCell::new(),
+            bracket_pair,
+            compact_lines,
+            today: CalendarDate::today_utc(),
         }
+    }
+
+    /// Uses `width` columns per indent stop (a tab counts as one stop)
+    /// instead of the width detected from the buffer.
+    #[must_use]
+    pub fn with_indent_width(mut self, width: usize) -> Self {
+        self.indent_width = OnceCell::from(width.max(1));
+        self.active_scope = OnceCell::new();
+        self
+    }
+
+    /// Uses `today` for relative Org dates instead of today's UTC date.
+    #[must_use]
+    pub const fn with_today(mut self, today: CalendarDate) -> Self {
+        self.today = today;
+        self
+    }
+
+    /// The columns per indent stop used for indent guides: set with
+    /// [`Projection::with_indent_width`] or detected from the buffer's
+    /// first lines ([`DEFAULT_INDENT_WIDTH`] without a clear signal).
+    #[must_use]
+    pub fn indent_width(&self) -> usize {
+        *self.indent_width.get_or_init(|| match self.source.text() {
+            Some(t) if self.indent_guides => detect_indent_width(t),
+            _ => DEFAULT_INDENT_WIDTH,
+        })
+    }
+
+    /// `(first_line, last_line, guide)` of the indent block holding the
+    /// primary caret, for Code and raw projections.
+    #[must_use]
+    pub fn active_indent_scope(&self) -> Option<(usize, usize, u8)> {
+        *self.active_scope.get_or_init(|| {
+            let width = self.indent_width();
+            match (self.source.text(), self.primary_line) {
+                (Some(t), Some(line)) if self.indent_guides => active_scope(t, line, width),
+                _ => None,
+            }
+        })
     }
 
     /// Number of display rows.
@@ -655,6 +740,39 @@ impl<'a> Projection<'a> {
         let hanging_indent_px =
             indent_columns(&line_text, &conceal, content_start) as f32 * self.options.char_width_px;
 
+        let indent_levels = if self.indent_guides {
+            resolved_level(text, line, self.indent_width())
+        } else {
+            0
+        };
+        let active_indent_level = self
+            .active_indent_scope()
+            .filter(|&(s, e, g)| (s..=e).contains(&line) && indent_levels > g)
+            .map(|(_, _, g)| g);
+        let bracket_marks = match self.bracket_pair {
+            Some((open, close)) if !matches!(self.mode, Mode::Generated) => {
+                let map = LineDisplayMap::new(line_text.len(), &conceal);
+                [open, close]
+                    .into_iter()
+                    .filter(|&p| (ls..le).contains(&p))
+                    .map(|p| p - ls)
+                    .filter(|&p| !map.is_hidden(p))
+                    .map(|p| p..p + 1)
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let compact_blank = self.compact_lines.get(line).copied().unwrap_or(false);
+        let badges = if matches!(self.mode, Mode::Org { rich: true })
+            && carets.is_empty()
+            && selections.is_empty()
+            && !matches!(kind, RowKind::MarkdownCodeLine | RowKind::MarkdownCodeFence)
+        {
+            org_line_badges(&line_text, self.today)
+        } else {
+            Vec::new()
+        };
+
         RowSpec {
             row_idx: row,
             source_line: line,
@@ -672,6 +790,11 @@ impl<'a> Projection<'a> {
             selections,
             is_active,
             ime_preedit,
+            indent_levels,
+            active_indent_level,
+            bracket_marks,
+            compact_blank,
+            badges,
         }
     }
 
@@ -695,17 +818,8 @@ impl<'a> Projection<'a> {
             source_byte_start: start,
             source_byte_end: end,
             kind: RowKind::Island(self.islands[island].clone()),
-            text: String::new(),
-            runs: Vec::new(),
-            conceal: Vec::new(),
-            hanging_indent_px: 0.0,
-            font_scale: 1.0,
             gutter,
-            diagnostics: Vec::new(),
-            carets: Vec::new(),
-            selections: Vec::new(),
-            is_active: false,
-            ime_preedit: None,
+            ..RowSpec::default()
         }
     }
 
@@ -718,6 +832,9 @@ impl<'a> Projection<'a> {
         match seg.body {
             Body::Lines => {
                 let line = seg.first_line + (row - seg.first_row);
+                if self.compact_lines.get(line).copied().unwrap_or(false) {
+                    return line_height_px * COMPACT_BLANK_SCALE;
+                }
                 let scale = self
                     .markdown
                     .as_ref()
@@ -757,22 +874,162 @@ impl<'a> Projection<'a> {
 fn blank_row(row: usize) -> RowSpec {
     RowSpec {
         row_idx: row,
-        source_line: 0,
-        source_byte_start: 0,
-        source_byte_end: 0,
-        kind: RowKind::CodeLine,
-        text: String::new(),
-        runs: Vec::new(),
-        conceal: Vec::new(),
-        hanging_indent_px: 0.0,
-        font_scale: 1.0,
-        gutter: GutterMark::None,
-        diagnostics: Vec::new(),
-        carets: Vec::new(),
-        selections: Vec::new(),
-        is_active: false,
-        ime_preedit: None,
+        ..RowSpec::default()
     }
+}
+
+// ----- indent guides --------------------------------------------------------
+
+/// Leading-whitespace columns of `line` (a tab advances to the next stop),
+/// or `None` for a blank line.
+fn indent_cols(line: &str, width: usize) -> Option<usize> {
+    let mut cols = 0;
+    for c in line.chars() {
+        match c {
+            ' ' => cols += 1,
+            '\t' => cols = (cols / width + 1) * width,
+            c if c.is_whitespace() => {}
+            _ => return Some(cols),
+        }
+    }
+    None
+}
+
+fn line_level(text: &DocumentText, line: usize, width: usize) -> Option<u8> {
+    let cols = indent_cols(&text.line_text_without_newline(LineIdx(line)), width)?;
+    Some(u8::try_from(cols / width).map_or(MAX_INDENT_LEVELS, |l| l.min(MAX_INDENT_LEVELS)))
+}
+
+/// A line's guide count; blank lines take the smaller level of their
+/// nearest non-blank neighbours (0 when one side has none nearby).
+fn resolved_level(text: &DocumentText, line: usize, width: usize) -> u8 {
+    if let Some(level) = line_level(text, line, width) {
+        return level;
+    }
+    let count = text.line_count();
+    let up = (line.saturating_sub(BLANK_SCAN_LINES)..line)
+        .rev()
+        .find_map(|l| line_level(text, l, width));
+    let down =
+        (line + 1..count.min(line + 1 + BLANK_SCAN_LINES)).find_map(|l| line_level(text, l, width));
+    up.zip(down).map_or(0, |(a, b)| a.min(b))
+}
+
+/// The most common positive indent step between consecutive non-blank,
+/// space-indented lines among the first lines of `text`.
+fn detect_indent_width(text: &DocumentText) -> usize {
+    let mut counts = [0usize; 9];
+    let mut prev: Option<usize> = None;
+    for line in 0..text.line_count().min(INDENT_SAMPLE_LINES) {
+        let s = text.line_text_without_newline(LineIdx(line));
+        let lead = &s[..s.len() - s.trim_start().len()];
+        if s.trim().is_empty() {
+            continue;
+        }
+        if lead.contains('\t') {
+            prev = None;
+            continue;
+        }
+        let n = lead.len();
+        if let Some(p) = prev
+            && n > p
+            && n - p >= 2
+            && n - p <= 8
+        {
+            counts[n - p] += 1;
+        }
+        prev = Some(n);
+    }
+    counts
+        .iter()
+        .enumerate()
+        .filter(|&(_, &c)| c > 0)
+        .max_by_key(|&(w, &c)| (c, std::cmp::Reverse(w)))
+        .map_or(DEFAULT_INDENT_WIDTH, |(w, _)| w)
+}
+
+/// The block that contains `caret_line`: `(first, last, guide)`. A caret on
+/// a line that opens a deeper block (`fn main() {`) selects that block's
+/// body; otherwise the caret's own block, one guide left of its text.
+fn active_scope(
+    text: &DocumentText,
+    caret_line: usize,
+    width: usize,
+) -> Option<(usize, usize, u8)> {
+    let count = text.line_count();
+    let caret_level = resolved_level(text, caret_line, width);
+    let caret_blank = line_level(text, caret_line, width).is_none();
+    let next_level = (caret_line + 1..count.min(caret_line + 1 + SCOPE_SCAN_LINES))
+        .find_map(|l| line_level(text, l, width));
+    let (guide, seed) = match next_level {
+        Some(n) if !caret_blank && n > caret_level && caret_line + 1 < count => {
+            (caret_level, caret_line + 1)
+        }
+        _ if caret_level > 0 => (caret_level - 1, caret_line),
+        _ => return None,
+    };
+    let inside = |l: usize| line_level(text, l, width).is_none_or(|lv| lv > guide);
+    let lo = seed.saturating_sub(SCOPE_SCAN_LINES);
+    let hi = count.saturating_sub(1).min(seed + SCOPE_SCAN_LINES);
+    let mut start = seed;
+    while start > lo && inside(start - 1) {
+        start -= 1;
+    }
+    let mut end = seed;
+    while end < hi && inside(end + 1) {
+        end += 1;
+    }
+    while start < end && line_level(text, start, width).is_none() {
+        start += 1;
+    }
+    while end > start && line_level(text, end, width).is_none() {
+        end -= 1;
+    }
+    Some((start, end, guide.min(MAX_INDENT_LEVELS - 1)))
+}
+
+// ----- rich prose rhythm ----------------------------------------------------
+
+/// True when `line` holds only whitespace.
+fn is_blank_line(text: &DocumentText, line: usize) -> bool {
+    let li = LineIdx(line);
+    let (s, e) = (text.line_start_byte(li).0, text.line_end_byte(li).0);
+    s == e || (e - s <= 256 && text.line_text_without_newline(li).trim().is_empty())
+}
+
+/// Marks blank prose lines that directly follow another blank prose line,
+/// except lines a caret or selection touches.
+fn compact_blank_lines(
+    text: &DocumentText,
+    md: &MarkdownAnalysis,
+    carets: &[(usize, bool)],
+    selections: &[(usize, usize, bool)],
+) -> Vec<bool> {
+    let count = text.line_count();
+    let mut out = vec![false; count];
+    let mut prev_blank = false;
+    for (line, slot) in out.iter_mut().enumerate() {
+        let prose = md
+            .lines
+            .get(line)
+            .is_none_or(|m| m.kind == RowKind::MarkdownParagraph);
+        let blank = prose && is_blank_line(text, line);
+        *slot = blank && prev_blank;
+        prev_blank = blank;
+    }
+    for &(p, _) in carets {
+        if let Some(slot) = out.get_mut(text.byte_to_line(ByteOffset(p)).0) {
+            *slot = false;
+        }
+    }
+    for &(s, e, _) in selections {
+        let first = text.byte_to_line(ByteOffset(s)).0;
+        let last = text.byte_to_line(ByteOffset(e)).0;
+        for slot in out.iter_mut().take(last + 1).skip(first) {
+            *slot = false;
+        }
+    }
+    out
 }
 
 /// Visible columns before `content_start` (tabs count as four).
@@ -1365,5 +1622,292 @@ mod tests {
         assert!(tail < limit, "1000 tail row specs took {tail:?}");
         assert_eq!(p.row_spec(99_999).text, "let value_99999 = compute(99999);");
         assert_eq!(p.row_spec(99_999).runs[0].face, DisplayFace::Keyword);
+    }
+
+    fn org_buffer(src: &str) -> BufferKind {
+        let mut doc = TextDocument::new(DocumentText::from(src));
+        doc.set_language(LanguageId::Org);
+        BufferKind::Text(doc)
+    }
+
+    fn markdown_buffer(src: &str) -> BufferKind {
+        let mut doc = TextDocument::new(DocumentText::from(src));
+        doc.set_language(LanguageId::Markdown);
+        BufferKind::Text(doc)
+    }
+
+    #[test]
+    fn indent_guides_follow_blocks_and_the_caret_scope() {
+        let src = "fn main() {\n    if x {\n        a();\n\n        b();\n    }\n    c();\n}\n";
+        let buf = text_buffer(src);
+        let deco = BufferDecorations::default();
+        let levels = |p: &Projection<'_>| -> Vec<u8> {
+            (0..p.row_count())
+                .map(|r| p.row_spec(r).indent_levels)
+                .collect()
+        };
+        let active = |p: &Projection<'_>| -> Vec<Option<u8>> {
+            (0..p.row_count())
+                .map(|r| p.row_spec(r).active_indent_level)
+                .collect()
+        };
+
+        let on_a = caret(line_start(src, 2) + 8);
+        let p = Projection::new(&buf, ProjectionKind::Code, &on_a, &[], &deco, None);
+        assert_eq!(p.indent_width(), 4);
+        assert_eq!(
+            levels(&p),
+            vec![0, 1, 2, 2, 2, 1, 1, 0, 0],
+            "blank line inherits"
+        );
+        assert_eq!(p.active_indent_scope(), Some((2, 4, 1)));
+        assert_eq!(
+            active(&p),
+            vec![
+                None,
+                None,
+                Some(1),
+                Some(1),
+                Some(1),
+                None,
+                None,
+                None,
+                None
+            ]
+        );
+
+        // On a line that opens a block, the block's body is active.
+        let on_if = caret(line_start(src, 1) + 4);
+        let p = Projection::new(&buf, ProjectionKind::Code, &on_if, &[], &deco, None);
+        assert_eq!(p.active_indent_scope(), Some((2, 4, 1)));
+        let on_fn = caret(0);
+        let p = Projection::new(&buf, ProjectionKind::Code, &on_fn, &[], &deco, None);
+        assert_eq!(p.active_indent_scope(), Some((1, 6, 0)));
+        assert_eq!(p.row_spec(6).active_indent_level, Some(0));
+        assert_eq!(p.row_spec(7).active_indent_level, None);
+
+        // Rich prose has no guides.
+        let md = markdown_buffer("- a\n    - b\n");
+        let p = Projection::new(
+            &md,
+            ProjectionKind::MarkdownRich,
+            &caret(0),
+            &[],
+            &deco,
+            None,
+        );
+        assert_eq!(p.row_spec(1).indent_levels, 0);
+    }
+
+    #[test]
+    fn indent_width_detects_two_spaces_and_counts_tabs_as_stops() {
+        let deco = BufferDecorations::default();
+        let two = text_buffer("a:\n  b:\n    c\n  d\n");
+        let p = Projection::new(&two, ProjectionKind::Code, &caret(0), &[], &deco, None);
+        assert_eq!(p.indent_width(), 2);
+        let levels: Vec<u8> = p.rows(0..4).map(|r| r.indent_levels).collect();
+        assert_eq!(levels, vec![0, 1, 2, 1]);
+
+        let tabs = text_buffer("x\n\ty\n\t\tz\n");
+        let p = Projection::new(&tabs, ProjectionKind::Code, &caret(0), &[], &deco, None);
+        let levels: Vec<u8> = p.rows(0..3).map(|r| r.indent_levels).collect();
+        assert_eq!(levels, vec![0, 1, 2]);
+
+        let deep = text_buffer(&format!("{}x\n", " ".repeat(200)));
+        let p = Projection::new(&deep, ProjectionKind::Code, &caret(0), &[], &deco, None)
+            .with_indent_width(4);
+        assert_eq!(p.row_spec(0).indent_levels, MAX_INDENT_LEVELS);
+    }
+
+    #[test]
+    fn bracket_marks_cover_the_pair_at_the_caret() {
+        let deco = BufferDecorations::default();
+        let src = "call(a, [b])\nx\n";
+        let buf = text_buffer(src);
+        let marks = |sel: &SelectionSet| {
+            Projection::new(&buf, ProjectionKind::Code, sel, &[], &deco, None)
+                .row_spec(0)
+                .bracket_marks
+        };
+        assert_eq!(marks(&caret(4)), vec![4..5, 11..12]);
+        assert_eq!(marks(&caret(8)), vec![8..9, 10..11], "nested pair");
+        assert!(marks(&caret(1)).is_empty());
+
+        // A pair across lines marks each row; an unmatched bracket marks none.
+        let multi = "f {\n  x\n}";
+        let buf = text_buffer(multi);
+        let p = Projection::new(&buf, ProjectionKind::Code, &caret(2), &[], &deco, None);
+        assert_eq!(p.row_spec(0).bracket_marks, vec![2..3]);
+        assert!(p.row_spec(1).bracket_marks.is_empty());
+        assert_eq!(p.row_spec(2).bracket_marks, vec![0..1]);
+        let open = text_buffer("f (\n");
+        let p = Projection::new(&open, ProjectionKind::Code, &caret(2), &[], &deco, None);
+        assert!(p.row_spec(0).bracket_marks.is_empty());
+
+        // Insert mode: a bar caret right after the closing bracket.
+        let buf = text_buffer(src);
+        let opts = ProjectionOptions {
+            insert_mode: true,
+            ..ProjectionOptions::default()
+        };
+        let p = Projection::with_options(
+            &buf,
+            ProjectionKind::Code,
+            &caret(12),
+            &[],
+            &deco,
+            None,
+            opts,
+        );
+        assert_eq!(p.row_spec(0).bracket_marks, vec![4..5, 11..12]);
+    }
+
+    #[test]
+    fn rich_prose_compacts_blank_runs_but_keeps_mapping_and_the_caret_row() {
+        let src = "# T\n\n\n\npara\n\n\nend";
+        let buf = markdown_buffer(src);
+        let deco = BufferDecorations::default();
+        let p = Projection::new(
+            &buf,
+            ProjectionKind::MarkdownRich,
+            &caret(src.len()),
+            &[],
+            &deco,
+            None,
+        );
+        assert_eq!(p.row_count(), 8, "no row disappears");
+        let compact: Vec<bool> = p.rows(0..8).map(|r| r.compact_blank).collect();
+        assert_eq!(
+            compact,
+            vec![false, false, true, true, false, false, true, false]
+        );
+        for row in 0..8 {
+            assert_eq!(p.row_to_source_line(row), row);
+            assert_eq!(p.source_line_to_row(row), row);
+        }
+        let h = p.estimated_row_height(2, 20.0);
+        assert!((h - 20.0 * COMPACT_BLANK_SCALE).abs() < 1e-4, "{h}");
+        assert!((p.estimated_row_height(1, 20.0) - 20.0).abs() < 1e-4);
+
+        // A caret on a compact line keeps that row full height.
+        let on_blank = caret(line_start(src, 3));
+        let p = Projection::new(
+            &buf,
+            ProjectionKind::MarkdownRich,
+            &on_blank,
+            &[],
+            &deco,
+            None,
+        );
+        assert!(p.row_spec(2).compact_blank);
+        let r3 = p.row_spec(3);
+        assert!(!r3.compact_blank && r3.is_active);
+        assert_eq!(r3.carets.len(), 1);
+
+        // Raw source and code never compact; code fences keep their blanks.
+        let p = Projection::new(&buf, ProjectionKind::RawSource, &caret(0), &[], &deco, None);
+        assert!(p.rows(0..8).all(|r| !r.compact_blank));
+        let fence = "```\na\n\n\nb\n```\n";
+        let buf = markdown_buffer(fence);
+        let p = Projection::new(
+            &buf,
+            ProjectionKind::MarkdownRich,
+            &caret(0),
+            &[],
+            &deco,
+            None,
+        );
+        assert!(p.rows(0..p.row_count()).all(|r| !r.compact_blank));
+
+        // Org rich follows the same rhythm.
+        let org = "* A\n\n\n\nbody\n";
+        let buf = org_buffer(org);
+        let p = Projection::new(&buf, ProjectionKind::OrgRich, &caret(0), &[], &deco, None);
+        let compact: Vec<bool> = p.rows(0..5).map(|r| r.compact_blank).collect();
+        assert_eq!(compact, vec![false, false, true, true, false]);
+    }
+
+    #[test]
+    fn org_rows_badge_dates_and_tags_unless_the_caret_is_on_them() {
+        use crate::org::{CalendarDate, RelativeDay};
+        use crate::scene::{BadgeKind, RowBadge};
+        let src = "* TODO Ship :work:home:\nSCHEDULED: <2026-12-09 Wed 10:00>\nDEADLINE: <2026-12-07 Mon>\nCLOSED: [2026-12-08 Tue]\nnext <2026-12-12 Sat>\ntomorrow <2026-12-10 Thu>\n";
+        let buf = org_buffer(src);
+        let deco = BufferDecorations::default();
+        let today = CalendarDate::new(2026, 12, 9).expect("date");
+        let p = Projection::new(
+            &buf,
+            ProjectionKind::OrgRich,
+            &caret(src.len()),
+            &[],
+            &deco,
+            None,
+        )
+        .with_today(today);
+        let date = |row: usize| match &p.row_spec(row).badges[..] {
+            [
+                RowBadge {
+                    kind: BadgeKind::RelativeDate { label, .. },
+                    range,
+                },
+            ] => (label.clone(), range.clone()),
+            other => panic!("row {row}: {other:?}"),
+        };
+        let heading = p.row_spec(0);
+        assert_eq!(
+            heading.badges,
+            vec![
+                RowBadge {
+                    range: 12..17,
+                    kind: BadgeKind::Tag {
+                        name: "work".into()
+                    }
+                },
+                RowBadge {
+                    range: 17..23,
+                    kind: BadgeKind::Tag {
+                        name: "home".into()
+                    }
+                },
+            ]
+        );
+        assert!(heading.conceal.iter().all(|c| c.end <= 12), "raw tags stay");
+        assert_eq!(date(1), ("Today 10:00".to_owned(), 11..33));
+        assert_eq!(date(2).0, "2 days overdue");
+        assert_eq!(date(3).0, "Yesterday");
+        assert_eq!(date(4).0, "in 3 days");
+        assert_eq!(date(5).0, "Tomorrow");
+        assert!(matches!(
+            p.row_spec(2).badges[0].kind,
+            BadgeKind::RelativeDate {
+                relative: RelativeDay::Overdue(2),
+                active: true,
+                ..
+            }
+        ));
+
+        // The caret's line shows raw source.
+        let on_scheduled = caret(line_start(src, 1) + 2);
+        let p = Projection::new(
+            &buf,
+            ProjectionKind::OrgRich,
+            &on_scheduled,
+            &[],
+            &deco,
+            None,
+        )
+        .with_today(today);
+        assert!(p.row_spec(1).badges.is_empty());
+        assert_eq!(p.row_spec(2).badges.len(), 1);
+        // Raw Org source never badges.
+        let p = Projection::new(
+            &buf,
+            ProjectionKind::RawSource,
+            &caret(src.len()),
+            &[],
+            &deco,
+            None,
+        );
+        assert!(p.row_spec(1).badges.is_empty());
     }
 }
