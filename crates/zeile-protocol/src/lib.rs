@@ -20,27 +20,30 @@ pub mod sources;
 pub mod validate;
 
 pub use abi::{
-    Action, DiagnosticInfo, DiagnosticSeverity, EditorConfig, Face, GenLine, GitDiff,
-    GitFileStatus, GitStatusEntry, GraphEdge, GraphNode, KEYMAP_PRESETS, NodeKind, OrgTaskInfo,
-    PluginEvent, PluginView, ProtoSpan, StateEnvelope, SymbolInfo, ThemeDef, UiDocument, UiNode,
-    VaultGraphInfo, VaultLinkInfo, VaultNoteInfo, WorkReply, WorkRequest, json_payload, type_names,
+    Action, AgentActivity, AgentEdit, AgentTask, DiagnosticInfo, DiagnosticSeverity, EditorConfig,
+    Face, GenLine, GitDiff, GitFileStatus, GitStatusEntry, GraphEdge, GraphNode, KEYMAP_PRESETS,
+    NodeKind, OrgTaskInfo, PluginEvent, PluginRegistryEntry, PluginView, ProjectInfo, ProtoSpan,
+    STATS_PERIODS, StatAmount, StateEnvelope, StatsInfo, SymbolInfo, TerminalError, TerminalLine,
+    TerminalSnapshot, ThemeDef, UiDocument, UiNode, VaultGraphInfo, VaultLinkInfo, VaultNoteInfo,
+    WorkReply, WorkRequest, json_payload, type_names,
 };
 pub use capability::{
     CapabilityKind, CapabilitySummary, EDITOR_EXTERNS, ExternCapability, capability_of,
 };
 pub use codec::{DecodeError, HostCodec, from_host_value, to_host_value};
 pub use sources::{
-    ABI_VERSION, BUILTIN_KEYMAP_PRESETS, BUILTIN_PLUGINS, CONFIG_EXPORT, CompiledModule,
-    DEFAULT_CONFIG_MR, DIAGNOSTICS_MR, EDITOR_INTERFACE_MR, EXAMPLE_THEME_SOURCE, GIT_STATUS_MR,
-    INTERFACE_MODULE, KEYMAP_DOOM_MR, KEYMAP_EMACS_MR, KEYMAP_EXPORT, KEYMAP_HELIX_MR,
-    KEYMAP_NEOVIM_MR, ORG_MODE_MR, OUTLINE_MR, PLUGIN_EXPORTS, PLUGIN_MAX_SLICES,
-    PLUGIN_SLICE_FUEL, PLUGIN_TOTAL_FUEL, ProtocolError, REQUIRED_PLUGIN_EXPORTS, ROOT_MODULE,
-    THEME_EXPORT, VAULT_GRAPH_MR, builtin_keymap_preset_source, builtin_plugin_source,
-    builtin_plugins_dir, compile_builtin_plugin, compile_module, compile_plugin, decode_view,
-    eval_config, eval_keymap_preset, eval_pure_export, eval_theme, is_valid_plugin_name,
-    read_plugin_source, source_set, validate_config,
+    ABI_VERSION, AGENT_STUDIO_MR, BUILTIN_KEYMAP_PRESETS, BUILTIN_PLUGINS, CONFIG_EXPORT,
+    CompiledModule, DEFAULT_CONFIG_MR, DIAGNOSTICS_MR, EDITOR_INTERFACE_MR, EXAMPLE_THEME_SOURCE,
+    GIT_STATUS_MR, INTERFACE_MODULE, KEYMAP_DOOM_MR, KEYMAP_EMACS_MR, KEYMAP_EXPORT,
+    KEYMAP_HELIX_MR, KEYMAP_NEOVIM_MR, ORG_MODE_MR, OUTLINE_MR, PLUGIN_EXPORTS, PLUGIN_MANAGER_MR,
+    PLUGIN_MAX_SLICES, PLUGIN_SLICE_FUEL, PLUGIN_TOTAL_FUEL, PROJECTS_MR, ProtocolError,
+    REQUIRED_PLUGIN_EXPORTS, ROOT_MODULE, TERMINAL_PANEL_MR, THEME_EXPORT, VAULT_GRAPH_MR,
+    WRAPPED_MR, builtin_keymap_preset_source, builtin_plugin_source, builtin_plugins_dir,
+    compile_builtin_plugin, compile_module, compile_plugin, decode_view, eval_config,
+    eval_keymap_preset, eval_pure_export, eval_theme, is_valid_plugin_name, read_plugin_source,
+    source_set, validate_config,
 };
 pub use validate::{
-    GenLineError, MAX_GEN_LINES, MAX_GRAPH_EDGES, MAX_GRAPH_NODES, MAX_LINE_DEPTH, MAX_UI_DEPTH,
-    MAX_UI_NODES, ThemeError, UiDocumentError, ViewError,
+    GenLineError, MAX_GEN_LINES, MAX_GRAPH_EDGES, MAX_GRAPH_NODES, MAX_LINE_DEPTH,
+    MAX_SPARKLINE_VALUES, MAX_UI_DEPTH, MAX_UI_NODES, ThemeError, UiDocumentError, ViewError,
 };

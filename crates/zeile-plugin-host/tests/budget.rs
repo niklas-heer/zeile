@@ -9,9 +9,10 @@ use zeile_plugin_host::{
     TranscriptCapture, WriteAccess, run_export, run_export_with,
 };
 use zeile_protocol::{
-    Action, DiagnosticInfo, DiagnosticSeverity, GitFileStatus, GitStatusEntry, HostCodec,
-    OrgTaskInfo, PluginEvent, StateEnvelope, VaultGraphInfo, VaultLinkInfo, VaultNoteInfo,
-    compile_builtin_plugin, json_payload,
+    Action, AgentActivity, AgentEdit, AgentTask, DiagnosticInfo, DiagnosticSeverity, GitFileStatus,
+    GitStatusEntry, HostCodec, OrgTaskInfo, PluginEvent, PluginRegistryEntry, ProjectInfo,
+    StatAmount, StateEnvelope, StatsInfo, TerminalError, TerminalLine, TerminalSnapshot,
+    VaultGraphInfo, VaultLinkInfo, VaultNoteInfo, compile_builtin_plugin, json_payload,
 };
 
 /// A 2,500-line Rust-like buffer with symbols and TODOs and no host symbol index.
@@ -390,4 +391,215 @@ fn vault_graph_renders_120_notes_well_under_budget() {
             assert!(tagged, "{:?}", panel.graph_nodes);
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Workbench plugins stay under a fifth of the default budget on heavy inputs.
+// ---------------------------------------------------------------------------------------
+
+fn assert_under_fifth(name: &str, telemetry: RunTelemetry, limits: &PluginLimits) {
+    assert!(
+        telemetry.fuel_used < limits.total_limits.fuel / 5,
+        "{name} used {} of {} fuel",
+        telemetry.fuel_used,
+        limits.total_limits.fuel
+    );
+}
+
+/// The payload bounds `editor.mr` asks hosts to keep, filled with long Unicode strings:
+/// 50 agent tasks over 8 projects with 20 edits and 40 log lines each, 500 terminal lines
+/// with 100 detected errors, 200 projects, a year of stats, and 150 registry entries.
+fn heavy_workbench() -> HostSnapshot {
+    let long = "ünïcödé ✓ ".repeat(12);
+    let tasks = (0..50)
+        .map(|i| AgentTask {
+            id: format!("task-{i}"),
+            project: format!("project-{}", i % 8),
+            project_path: format!("/work/project-{}", i % 8),
+            title: format!("Task {i}: {long}"),
+            agent: "claude".to_owned(),
+            status: ["running", "waiting", "done", "failed", "queued"][i % 5].to_owned(),
+            active_file: format!("src/module_{i}.rs"),
+            active_line: i,
+            recent_edits: (0..20)
+                .map(|k| AgentEdit {
+                    path: format!("src/module_{i}/file_{k}.rs"),
+                    line: k * 10,
+                    added: k,
+                    removed: 1,
+                    summary: format!("edit {k} {long}"),
+                })
+                .collect(),
+            log: (0..40).map(|k| format!("step {k}\t{long}\r")).collect(),
+        })
+        .collect();
+    let terminal = TerminalSnapshot {
+        cwd: "/work/repo".to_owned(),
+        shell: "zsh".to_owned(),
+        running: true,
+        exit_code: None,
+        lines: (0..500)
+            .map(|i| TerminalLine {
+                text: format!("line {i} {long}"),
+            })
+            .collect(),
+        detected_errors: (0..100)
+            .map(|i| TerminalError {
+                path: format!("src/file_{i}.rs"),
+                line: i,
+                col: 4,
+                text: format!("error[E{i:04}]: {long}"),
+            })
+            .collect(),
+    };
+    let projects: Vec<ProjectInfo> = (0..200)
+        .map(|i| ProjectInfo {
+            name: format!("project-{i}-{long}"),
+            path: format!("/work/projects/project-{i}"),
+            branch: format!("feature/branch-{i}"),
+            dirty: i % 3 == 0,
+            active: i == 42,
+            source: if i % 2 == 0 { "repot" } else { "recent" }.to_owned(),
+        })
+        .collect();
+    let stats = StatsInfo {
+        period: "year".to_owned(),
+        minutes: 52_000,
+        lines: 1_250_000,
+        saves: 40_000,
+        streak_days: 88,
+        daily_minutes: (0..90).map(|d| (d * 37) % 400).collect(),
+        languages: (0..40)
+            .map(|i| StatAmount {
+                name: format!("lang-{i}"),
+                minutes: 5_000 - i * 100,
+            })
+            .collect(),
+        projects: (0..40)
+            .map(|i| StatAmount {
+                name: format!("project-{i}"),
+                minutes: 4_000 - i * 90,
+            })
+            .collect(),
+        peak_hour: 22,
+        favorite_theme: "dark".to_owned(),
+        favorite_keymap: "helix".to_owned(),
+        plugin_runs: 99_999,
+    };
+    let registry: Vec<PluginRegistryEntry> = (0..150)
+        .map(|i| PluginRegistryEntry {
+            name: format!("plugin_{i:03}"),
+            kind: ["plugin", "theme", "keymap"][i % 3].to_owned(),
+            version: format!("1.{i}.0"),
+            description: format!("Plugin number {i}: {long}"),
+            author: format!("author-{i}"),
+            source: format!("github:author-{i}/plugin_{i}"),
+            path: format!("/cfg/plugins/plugin_{i:03}.mr"),
+            builtin: i % 10 == 0,
+            enabled: i % 4 != 0,
+        })
+        .collect();
+    HostSnapshot {
+        agent_activity_json: json_payload(&AgentActivity {
+            follow_enabled: true,
+            active_task_id: "task-7".to_owned(),
+            tasks,
+        })
+        .unwrap(),
+        terminal_snapshot_json: json_payload(&terminal).unwrap(),
+        projects_json: json_payload(&projects).unwrap(),
+        stats: ["week", "month", "quarter", "year", "all"]
+            .map(|p| {
+                let mut s = stats.clone();
+                p.clone_into(&mut s.period);
+                (p.to_owned(), json_payload(&s).unwrap())
+            })
+            .into_iter()
+            .collect(),
+        plugins_registry_json: json_payload(&registry).unwrap(),
+        ..HostSnapshot::default()
+    }
+}
+
+#[test]
+fn workbench_plugins_render_heavy_inputs_under_a_fifth_of_the_budget() {
+    let mut sup = builtin_supervisor();
+    let snap = heavy_workbench();
+    let cases: [(&str, &[&str]); 5] = [
+        (
+            "agent_studio",
+            &[
+                "agent:tab:live",
+                "agent:tab:tasks",
+                "agent:tab:edits",
+                "agent:tab:log",
+            ],
+        ),
+        (
+            "projects",
+            &["proj:tab:all", "proj:tab:dirty", "proj:tab:repot"],
+        ),
+        (
+            "terminal_panel",
+            &["term:toggle_output", "term:toggle_output"],
+        ),
+        (
+            "wrapped",
+            &[
+                "wrap:period:week",
+                "wrap:period:month",
+                "wrap:period:quarter",
+                "wrap:period:year",
+                "wrap:period:all",
+            ],
+        ),
+        (
+            "plugin_manager",
+            &["pm:tab:installed", "pm:tab:builtin", "pm:tab:themes"],
+        ),
+    ];
+    for (name, actions) in cases {
+        sup.load_builtin(name).unwrap();
+        for action in actions {
+            let result = sup.dispatch_event(name, PluginEvent::Action(Action::new(*action)), &snap);
+            assert_eq!(result.error, None, "{name}/{action}");
+            let telemetry = result.telemetry.expect("telemetry");
+            assert_under_fifth(&format!("{name}/{action} update"), telemetry, sup.limits());
+
+            let view = sup
+                .refresh_view(name, &snap)
+                .unwrap_or_else(|e| panic!("{name}/{action}: {e}"))
+                .clone();
+            let telemetry = sup.plugin(name).unwrap().telemetry;
+            assert_under_fifth(&format!("{name}/{action} view"), telemetry, sup.limits());
+            assert_eq!(view.validate(), Ok(()), "{name}/{action}");
+            assert!(view.panel.nodes.len() < 1_000, "{name}/{action}");
+            assert!(
+                view.lines.len() <= 200,
+                "{name}/{action}: {}",
+                view.lines.len()
+            );
+            assert!(
+                view.lines.iter().all(|l| l.text.chars().count() <= 200),
+                "{name}/{action}"
+            );
+        }
+    }
+
+    // Heavy writes stay cheap too: focusing a task scans all 50 of them.
+    let result = sup.dispatch_event(
+        "agent_studio",
+        PluginEvent::Action(Action::new("agent:focus").with_text("task-49")),
+        &snap,
+    );
+    assert_eq!(result.error, None);
+    assert_under_fifth(
+        "agent_studio/focus",
+        result.telemetry.unwrap(),
+        sup.limits(),
+    );
+    assert!(matches!(
+        result.writes.first(),
+        Some(QueuedWrite::AgentControl { task_id, .. }) if task_id == "task-49"
+    ));
 }

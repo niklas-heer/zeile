@@ -63,6 +63,11 @@ fn every_builtin_plugin_passes_its_morrow_tests() {
         ("git_status", 10),
         ("org_mode", 8),
         ("vault_graph", 8),
+        ("agent_studio", 8),
+        ("projects", 6),
+        ("terminal_panel", 6),
+        ("wrapped", 6),
+        ("plugin_manager", 6),
     ];
     for (name, minimum) in expected_minimum {
         let module = compile_builtin_plugin(name, true).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -121,11 +126,21 @@ fn default_config_is_pure_and_evaluates_to_editor_config() {
             "diagnostics",
             "git_status",
             "org_mode",
-            "vault_graph"
+            "vault_graph",
+            "agent_studio",
+            "projects",
+            "terminal_panel",
+            "wrapped",
+            "plugin_manager",
         ]
+    );
+    assert_eq!(
+        config.keybindings.get("space i a").map(String::as_str),
+        Some("plugin.agent_studio")
     );
     assert!(!config.minimal_chrome);
     assert_eq!(config.zen_width, 780);
+    assert!(config.agent_command.is_empty());
     assert_eq!(
         config.keybindings.get("space g").map(String::as_str),
         Some("plugin.git_status")
@@ -140,6 +155,18 @@ fn rust_defaults_match_morrow_record_defaults() {
         eval_config(source).expect("evaluates"),
         EditorConfig::default()
     );
+}
+
+#[test]
+fn agent_command_decodes_as_separate_argv_entries() {
+    let source = r#"
+import editor
+pub fn config() -> editor.EditorConfig {
+    editor.EditorConfig(agent_command: ["claude", "-p"])
+}
+"#;
+    let config = eval_config(source).expect("evaluates");
+    assert_eq!(config.agent_command, ["claude", "-p"]);
 }
 
 #[test]
@@ -261,7 +288,7 @@ fn capability_table_covers_every_interface_extern() {
         .collect();
     let described: BTreeSet<String> = EDITOR_EXTERNS.iter().map(|c| c.name.to_owned()).collect();
     assert_eq!(declared, described);
-    assert_eq!(declared.len(), 22);
+    assert_eq!(declared.len(), 32);
 }
 
 #[test]
@@ -524,4 +551,102 @@ fn vault_graph_only_reads_and_navigates() {
             CapabilityKind::Navigate,
         ])
     );
+}
+
+#[test]
+fn workbench_plugins_reach_exactly_their_public_externs() {
+    let expected: [(&str, &[&str]); 5] = [
+        (
+            "agent_studio",
+            &[
+                "editor.agent_activity_json",
+                "editor.agent_control",
+                "editor.jump_to",
+                "editor.set_status",
+                "editor.switch_project",
+            ],
+        ),
+        (
+            "projects",
+            &[
+                "editor.projects_json",
+                "editor.set_status",
+                "editor.switch_project",
+            ],
+        ),
+        (
+            "terminal_panel",
+            &[
+                "editor.jump_to",
+                "editor.set_status",
+                "editor.terminal_open",
+                "editor.terminal_send",
+                "editor.terminal_snapshot_json",
+            ],
+        ),
+        ("wrapped", &["editor.stats_json"]),
+        (
+            "plugin_manager",
+            &[
+                "editor.plugin_manage",
+                "editor.plugins_registry_json",
+                "editor.set_status",
+            ],
+        ),
+    ];
+    for (name, externs) in expected {
+        let all = summary(name);
+        let want: BTreeSet<String> = externs.iter().map(|e| (*e).to_owned()).collect();
+        assert_eq!(all.externs, want, "{name}");
+        assert!(all.unknown.is_empty(), "{name}");
+        // Built-ins use nothing a third-party plugin cannot: every extern is in the table.
+        assert!(
+            all.externs
+                .iter()
+                .all(|e| EDITOR_EXTERNS.iter().any(|c| c.name == e)),
+            "{name}"
+        );
+    }
+
+    // Wrapped only reads, even from `update`.
+    assert!(!summary("wrapped").kinds.iter().any(|k| k.is_write()));
+    let terminal = summary("terminal_panel");
+    assert!(terminal.has(CapabilityKind::ReadTerminal) && terminal.has(CapabilityKind::Terminal));
+    let prompt = terminal.describe().join("\n");
+    assert!(
+        prompt.contains(
+            "Run terminal commands: can open terminals and run commands, type into the terminal"
+        ),
+        "{prompt}"
+    );
+    let manager = summary("plugin_manager").describe().join("\n");
+    assert!(manager.contains("Manage plugins: can install"), "{manager}");
+    assert!(summary("agent_studio").has(CapabilityKind::Agent));
+    assert!(summary("projects").has(CapabilityKind::Projects));
+}
+
+#[test]
+fn every_capability_kind_has_an_extern_and_new_kinds_split_reads_from_writes() {
+    for kind in CapabilityKind::ALL {
+        assert!(
+            EDITOR_EXTERNS.iter().any(|c| c.kind == kind),
+            "{kind:?} has no extern"
+        );
+        assert!(!kind.title().is_empty() && kind.plain_english().ends_with('.'));
+    }
+    for read in [
+        CapabilityKind::ReadTerminal,
+        CapabilityKind::ReadAgent,
+        CapabilityKind::ReadStats,
+    ] {
+        assert!(!read.is_write(), "{read:?}");
+    }
+    for write in [
+        CapabilityKind::Terminal,
+        CapabilityKind::Projects,
+        CapabilityKind::Agent,
+        CapabilityKind::ManagePlugins,
+    ] {
+        assert!(write.is_write(), "{write:?}");
+    }
 }

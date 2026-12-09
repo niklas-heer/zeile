@@ -1,0 +1,501 @@
+import editor
+import std.text as stdtext
+
+/// Wrapped: a private, local summary of your coding for the week, month, quarter, year, or
+/// all time. Every number comes from the host's on-device usage database through
+/// `editor.stats_json(period)`; nothing leaves the machine.
+///
+/// Actions (`update`): `wrap:period:week`, `wrap:period:month`, `wrap:period:quarter`,
+/// `wrap:period:year`, and `wrap:period:all` pick the period.
+///
+/// Built only on public externs and node kinds: any plugin can read `editor.stats_json` and
+/// draw the same `HeroCard`, `Sparkline`, and `Meter` nodes.
+///
+/// Capabilities: reads local usage statistics. It never writes.
+
+/// Days in the activity sparkline.
+const SPARK_DAYS = 14
+
+/// Rows in each ranking.
+const MAX_RANKED = 5
+
+const MAX_NAME = 24
+
+record WrapState {
+    period: String,
+}
+
+// --- State ------------------------------------------------------------------------------
+
+fn is_period(p: String) -> Bool {
+    p == "week" || p == "month" || p == "quarter" || p == "year" || p == "all"
+}
+
+fn default_state() -> WrapState {
+    WrapState(period: "week")
+}
+
+fn encode(st: WrapState) -> editor.StateEnvelope {
+    editor.StateEnvelope(version: 1, json: st.to_json())
+}
+
+fn decode(env: editor.StateEnvelope) -> WrapState {
+    let parsed: Result<WrapState, String> = env.json.parse_json()
+    match parsed {
+        Ok(st) => if is_period(st.period) { st } else { default_state() },
+        Err(_) => default_state(),
+    }
+}
+
+pub fn init() -> editor.StateEnvelope {
+    encode(default_state())
+}
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    let st = decode(state)
+    match ev {
+        editor.Event::Action(a) => {
+            if let Some(p) = a.name.strip_prefix("wrap:period:") {
+                if is_period(p) {
+                    return encode(WrapState(period: p))
+                }
+            }
+            encode(st)
+        },
+        _ => encode(st),
+    }
+}
+
+// --- Data -------------------------------------------------------------------------------
+
+fn empty_stats(period: String) -> editor.StatsInfo {
+    editor.StatsInfo(
+        period: period,
+        minutes: 0,
+        lines: 0,
+        saves: 0,
+        streak_days: 0,
+        daily_minutes: [],
+        languages: [],
+        projects: [],
+        peak_hour: -1,
+        favorite_theme: "",
+        favorite_keymap: "",
+        plugin_runs: 0,
+    )
+}
+
+fn host_stats(period: String) -> editor.StatsInfo {
+    let raw = editor.stats_json(period)
+    if raw.trim().is_empty() {
+        return empty_stats(period)
+    }
+    let parsed: Result<editor.StatsInfo, String> = raw.parse_json()
+    parsed.unwrap_or(empty_stats(period))
+}
+
+// --- Formatting -------------------------------------------------------------------------
+
+/// `135` -> `"2h 15m"`, `40` -> `"40m"`.
+fn duration(minutes: Int) -> String {
+    let m = minutes.max(0)
+    if m < 60 {
+        return m.to_string() + "m"
+    }
+    (m / 60).to_string() + "h " + (m % 60).to_string() + "m"
+}
+
+/// Whole hours for a metric tile: `25560` -> `"426h"`, `45` -> `"45m"`. Tiles are narrow,
+/// so the minutes past the hour are dropped; the hero card and rankings keep full detail.
+fn hours_tile(minutes: Int) -> String {
+    let m = minutes.max(0)
+    if m < 60 { m.to_string() + "m" } else { (m / 60).to_string() + "h" }
+}
+
+/// `950` -> `"950"`, `18400` -> `"18.4k"`, `2500000` -> `"2.5M"`.
+fn compact(n: Int) -> String {
+    let v = n.max(0)
+    if v < 1000 {
+        v.to_string()
+    } else if v < 1000000 {
+        tenths(v, 1000) + "k"
+    } else {
+        tenths(v, 1000000) + "M"
+    }
+}
+
+fn tenths(v: Int, unit: Int) -> String {
+    let t = v * 10 / unit
+    let whole = (t / 10).to_string()
+    if t % 10 == 0 { whole } else { whole + "." + (t % 10).to_string() }
+}
+
+fn plural(n: Int, one: String, many: String) -> String {
+    n.to_string() + " " + if n == 1 { one } else { many }
+}
+
+/// Short labels so all five period tabs fit a narrow panel without truncation.
+fn tab_label(p: String) -> String {
+    match p {
+        "month" => "Month",
+        "quarter" => "Qtr",
+        "year" => "Year",
+        "all" => "All",
+        _ => "Week",
+    }
+}
+
+fn period_label(p: String) -> String {
+    match p {
+        "month" => "Month",
+        "quarter" => "Quarter",
+        "year" => "Year",
+        "all" => "All",
+        _ => "Week",
+    }
+}
+
+fn period_phrase(p: String) -> String {
+    match p {
+        "month" => "this month",
+        "quarter" => "this quarter",
+        "year" => "this year",
+        "all" => "all time",
+        _ => "this week",
+    }
+}
+
+fn hour_label(h: Int) -> String {
+    let hh = if h < 10 { "0" + h.to_string() } else { h.to_string() }
+    hh + ":00"
+}
+
+fn short(s: String) -> String {
+    stdtext.truncate(s, MAX_NAME, "…")
+}
+
+/// The headline stats line, such as `"42h 15m · 18.4k lines · 12-day streak"`.
+fn summary(s: editor.StatsInfo) -> String {
+    duration(s.minutes) + " · " + compact(s.lines) + " lines · " + s.streak_days.to_string() + "-day streak"
+}
+
+fn has_peak(s: editor.StatsInfo) -> Bool {
+    s.peak_hour >= 0 && s.peak_hour <= 23
+}
+
+/// The hero card subline: highlights the metric tiles below do not already show, such as
+/// `"Top language: Rust · Peak coding at 09:00"`.
+fn highlights(s: editor.StatsInfo, period: String) -> String {
+    let mut parts: List<String> = []
+    if let Some(lang) = s.languages.first() {
+        parts.push("Top language: " + short(lang.name))
+    } else if let Some(project) = s.projects.first() {
+        parts.push("Top project: " + short(project.name))
+    }
+    if has_peak(s) {
+        parts.push("Peak coding at " + hour_label(s.peak_hour))
+    } else if !s.favorite_theme.is_empty() {
+        parts.push("Favorite theme: " + short(s.favorite_theme))
+    }
+    if parts.is_empty() {
+        return "Your coding " + period_phrase(period)
+    }
+    parts.join(" · ")
+}
+
+// --- Rendering --------------------------------------------------------------------------
+
+fn tab_button(p: String, active: String) -> editor.UiNode {
+    editor.UiNode(
+        id: "wrap.period." + p,
+        kind: editor.NodeKind::Button,
+        text: tab_label(p),
+        active: p == active,
+        face: if p == active { editor.Face::Accent } else { editor.Face::Default },
+        action: Some(editor.Action(name: "wrap:period:" + p)),
+    )
+}
+
+fn metric(id: String, label: String, value: String, face: editor.Face) -> editor.UiNode {
+    editor.UiNode(id: id, kind: editor.NodeKind::Metric, text: label, detail: value, face: face)
+}
+
+fn badge(id: String, text: String, face: editor.Face) -> editor.UiNode {
+    editor.UiNode(id: id, kind: editor.NodeKind::Badge, text: text, face: face)
+}
+
+fn last_days(values: List<Int>) -> List<Int> {
+    values.slice((values.len() - SPARK_DAYS).max(0), values.len()).map(|v| v.max(0))
+}
+
+/// A titled section of `Meter` rows for a ranking. Each bar shows the item's honest share of
+/// the period (`value` percent of `max: 100`), so a 49% language fills half the bar.
+fn ranking(prefix: String, title: String, items: List<editor.StatAmount>, face: editor.Face, nodes: List<editor.UiNode>) -> List<editor.UiNode> {
+    let mut out = nodes
+    let top = items.slice(0, MAX_RANKED)
+    let total = items.fold(0, |acc, i| acc + i.minutes.max(0))
+    let sec = out.len()
+    out.push(editor.UiNode(id: prefix, kind: editor.NodeKind::Section, text: title))
+    let mut kids: List<Int> = []
+    for i, item in top {
+        let pct = if total > 0 { item.minutes.max(0) * 100 / total } else { 0 }
+        kids.push(out.len())
+        out.push(editor.UiNode(
+            id: prefix + "." + i.to_string(),
+            kind: editor.NodeKind::Meter,
+            text: short(item.name),
+            detail: duration(item.minutes) + " · " + pct.to_string() + "%",
+            face: face,
+            value: pct,
+            max: 100,
+        ))
+    }
+    if top.is_empty() {
+        kids.push(out.len())
+        out.push(editor.UiNode(id: prefix + ".empty", kind: editor.NodeKind::Text, text: "No data yet", face: editor.Face::Muted))
+    }
+    out[sec] = editor.UiNode(..out[sec], children: kids)
+    out
+}
+
+fn styled(text: String, face: editor.Face) -> editor.GenLine {
+    editor.GenLine(text: text, spans: [editor.Span(start: 0, end: text.byte_len(), face: face)])
+}
+
+fn ranking_lines(title: String, items: List<editor.StatAmount>) -> List<editor.GenLine> {
+    let mut out = [editor.GenLine(..styled(title, editor.Face::Heading), section: title)]
+    for item in items.slice(0, MAX_RANKED) {
+        out.push(editor.GenLine(text: "  " + short(item.name) + "  " + duration(item.minutes), depth: 1, section: title))
+    }
+    out
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    let st = decode(state)
+    let s = host_stats(st.period)
+    let has_data = s.minutes > 0 || s.lines > 0 || s.saves > 0
+    let days = last_days(s.daily_minutes)
+    let day_total = days.fold(0, |acc, d| acc + d)
+    let avg = if days.is_empty() { 0 } else { day_total / days.len() }
+
+    let headline = if has_data { "Your " + period_label(st.period) + " Wrapped" } else { "Nothing to wrap yet" }
+    let empty_hint = "Write some code " + period_phrase(st.period) + " and come back"
+    let subtitle = if has_data { highlights(s, st.period) } else { empty_hint }
+    let peak_in_hero = has_data && has_peak(s)
+
+    let mut nodes = [
+        editor.UiNode(id: "wrap.header", kind: editor.NodeKind::Header, text: "Wrapped", detail: period_phrase(st.period), face: editor.Face::Accent),
+        editor.UiNode(id: "wrap.periods", kind: editor.NodeKind::Row, children: [2, 3, 4, 5, 6]),
+        tab_button("week", st.period),
+        tab_button("month", st.period),
+        tab_button("quarter", st.period),
+        tab_button("year", st.period),
+        tab_button("all", st.period),
+        editor.UiNode(
+            id: "wrap.hero",
+            kind: editor.NodeKind::HeroCard,
+            text: headline,
+            detail: subtitle,
+            face: if has_data { editor.Face::Accent } else { editor.Face::Muted },
+        ),
+        editor.UiNode(id: "wrap.metrics", kind: editor.NodeKind::Row, children: [9, 10, 11, 12]),
+        metric("wrap.metric.hours", "Hours", hours_tile(s.minutes), editor.Face::Accent),
+        metric("wrap.metric.lines", "Lines", compact(s.lines), editor.Face::Success),
+        metric("wrap.metric.saves", "Saves", compact(s.saves), editor.Face::Default),
+        metric("wrap.metric.streak", "Streak", s.streak_days.to_string() + "d", if s.streak_days >= 7 { editor.Face::Warning } else { editor.Face::Default }),
+        editor.UiNode(
+            id: "wrap.activity",
+            kind: editor.NodeKind::Sparkline,
+            text: "Last 14 days",
+            detail: "avg " + duration(avg) + "/day",
+            face: editor.Face::Accent,
+            values: days,
+        ),
+    ]
+    let mut roots = [0, 1, 7, 8, 13]
+    roots.push(nodes.len())
+    nodes = ranking("wrap.languages", "Top languages", s.languages, editor.Face::Accent, nodes)
+    roots.push(nodes.len())
+    nodes = ranking("wrap.projects", "Top projects", s.projects, editor.Face::Success, nodes)
+
+    let footer = nodes.len()
+    roots.push(footer)
+    nodes.push(editor.UiNode(id: "wrap.footer", kind: editor.NodeKind::Row))
+    let mut kids: List<Int> = []
+    if has_peak(s) && !peak_in_hero {
+        kids.push(nodes.len())
+        nodes.push(badge("wrap.peak", "Peak hour " + hour_label(s.peak_hour), editor.Face::Keyword))
+    }
+    if !s.favorite_theme.is_empty() {
+        kids.push(nodes.len())
+        nodes.push(badge("wrap.theme", "Theme " + short(s.favorite_theme), editor.Face::Accent))
+    }
+    if !s.favorite_keymap.is_empty() {
+        kids.push(nodes.len())
+        nodes.push(badge("wrap.keymap", "Keymap " + short(s.favorite_keymap), editor.Face::Accent))
+    }
+    kids.push(nodes.len())
+    nodes.push(badge("wrap.plugins", plural(s.plugin_runs, "plugin run", "plugin runs"), editor.Face::Muted))
+    nodes[footer] = editor.UiNode(..nodes[footer], children: kids)
+
+    let mut lines = [styled(headline, editor.Face::Heading), styled(if has_data { summary(s) } else { empty_hint }, editor.Face::Accent)]
+    if has_data {
+        lines.push(editor.GenLine(text: subtitle))
+    }
+    lines.push(editor.GenLine(text: ""))
+    lines.push(editor.GenLine(text: "Saves: " + compact(s.saves) + "   Plugin runs: " + compact(s.plugin_runs)))
+    lines.push(editor.GenLine(text: ""))
+    lines = lines.concat(ranking_lines("Top languages", s.languages))
+    lines = lines.concat(ranking_lines("Top projects", s.projects))
+
+    editor.PluginView(
+        title: "Wrapped",
+        mode_name: "wrapped",
+        lines: lines,
+        panel: editor.UiDocument(roots: roots, nodes: nodes),
+        keys: [
+            "1": editor.Action(name: "wrap:period:week"),
+            "2": editor.Action(name: "wrap:period:month"),
+            "3": editor.Action(name: "wrap:period:quarter"),
+            "4": editor.Action(name: "wrap:period:year"),
+            "5": editor.Action(name: "wrap:period:all"),
+        ],
+    )
+}
+
+// --- Tests ------------------------------------------------------------------------------
+
+const STATS = r#"{
+    "period": "month",
+    "minutes": 2535,
+    "lines": 18400,
+    "saves": 1234,
+    "streak_days": 12,
+    "daily_minutes": [5, 0, 30, 60, 90, 120, 45, 0, 10, 20, 30, 40, 50, 60, 70, 80],
+    "languages": [
+        {"name": "Rust", "minutes": 1500},
+        {"name": "Morrow", "minutes": 600},
+        {"name": "Markdown", "minutes": 300},
+        {"name": "TOML", "minutes": 100},
+        {"name": "Shell", "minutes": 25},
+        {"name": "Nix", "minutes": 10}
+    ],
+    "projects": [{"name": "zeile", "minutes": 2000}, {"name": "hub", "minutes": 535}],
+    "peak_hour": 9,
+    "favorite_theme": "tokyo-night",
+    "favorite_keymap": "helix",
+    "plugin_runs": 321
+}"#
+
+fn pick(name: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name: name))
+}
+
+fn node(v: editor.PluginView, id: String) -> editor.UiNode {
+    v.panel.nodes.filter(|n| n.id == id)[0]
+}
+
+test "period tabs switch the period and ignore unknown ones" {
+    assert_eq(decode(init()).period, "week")
+    let month = update(init(), pick("wrap:period:month"))
+    assert_eq(decode(month).period, "month")
+    assert_eq(decode(update(month, pick("wrap:period:decade"))).period, "month")
+    assert_eq(decode(update(month, pick("wrap:period:all"))).period, "all")
+    assert_eq(decode(update(month, editor.Event::Key("x"))).period, "month")
+}
+
+test "view asks the host for the selected period" {
+    mock editor.stats_json = |period| {
+        assert_eq(period, "quarter")
+        "{}"
+    }
+    let v = view(encode(WrapState(period: "quarter")))
+    assert_eq(node(v, "wrap.period.quarter").active, true)
+    assert_eq(node(v, "wrap.period.quarter").text, "Qtr")
+    assert_eq(node(v, "wrap.header").detail, "this quarter")
+}
+
+test "formatting helpers read like a wrap" {
+    assert_eq(duration(2535), "42h 15m")
+    assert_eq(duration(40), "40m")
+    assert_eq(duration(-5), "0m")
+    assert_eq(compact(950), "950")
+    assert_eq(compact(18400), "18.4k")
+    assert_eq(compact(18000), "18k")
+    assert_eq(compact(2500000), "2.5M")
+    assert_eq(compact(999999), "999.9k")
+    assert_eq(hour_label(9), "09:00")
+    assert_eq(hours_tile(25560), "426h")
+    assert_eq(hours_tile(2535), "42h")
+    assert_eq(hours_tile(60), "1h")
+    assert_eq(hours_tile(45), "45m")
+    assert_eq(hours_tile(-3), "0m")
+}
+
+test "period tabs use short labels that fit a narrow panel" {
+    mock editor.stats_json = |period| STATS
+    let v = view(init())
+    let tabs = v.panel.nodes.filter(|n| n.id.starts_with("wrap.period.")).map(|n| n.text)
+    assert_eq(tabs, ["Week", "Month", "Qtr", "Year", "All"])
+    assert(tabs.all(|t| t.char_len() <= 5))
+}
+
+test "populated stats render a hero card, metrics, a sparkline, and rankings" {
+    mock editor.stats_json = |period| STATS
+    let v = view(encode(WrapState(period: "month")))
+    let hero = node(v, "wrap.hero")
+    assert_eq(hero.kind, editor.NodeKind::HeroCard)
+    assert_eq(hero.text, "Your Month Wrapped")
+    assert_eq(hero.detail, "Top language: Rust · Peak coding at 09:00")
+    let metrics = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Metric)
+    assert_eq(metrics.map(|n| n.text), ["Hours", "Lines", "Saves", "Streak"])
+    assert_eq(metrics.map(|n| n.detail), ["42h", "18.4k", "1.2k", "12d"])
+    // The hero subline never repeats a metric tile.
+    assert(metrics.all(|n| !hero.detail.contains(n.detail)))
+    let spark = node(v, "wrap.activity")
+    assert_eq(spark.kind, editor.NodeKind::Sparkline)
+    assert_eq(spark.values, [30, 60, 90, 120, 45, 0, 10, 20, 30, 40, 50, 60, 70, 80])
+    assert_eq(spark.detail, "avg 50m/day")
+    let langs = v.panel.nodes.filter(|n| n.id.starts_with("wrap.languages."))
+    assert_eq(langs.map(|n| n.text), ["Rust", "Morrow", "Markdown", "TOML", "Shell"])
+    assert_eq(langs[0].detail, "25h 0m · 59%")
+    // Bars show each language's real share, not a share rescaled to the top entry.
+    assert(langs.all(|n| n.kind == editor.NodeKind::Meter && n.max == 100))
+    assert_eq(langs.map(|n| n.value), [59, 23, 11, 3, 0])
+    let projects = v.panel.nodes.filter(|n| n.id.starts_with("wrap.projects."))
+    assert_eq(projects.map(|n| n.value), [78, 21])
+    // The peak hour moved into the hero card, so the footer does not repeat it.
+    let footer = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Badge).map(|n| n.text)
+    assert_eq(footer, ["Theme tokyo-night", "Keymap helix", "321 plugin runs"])
+    assert_eq(v.lines[1].text, "42h 15m · 18.4k lines · 12-day streak")
+    assert_eq(v.lines[2].text, "Top language: Rust · Peak coding at 09:00")
+}
+
+test "highlights fall back when languages or the peak hour are missing" {
+    let bare = editor.StatsInfo(..empty_stats("week"), minutes: 30, favorite_theme: "dark")
+    assert_eq(highlights(bare, "week"), "Favorite theme: dark")
+    let projects = editor.StatsInfo(..bare, projects: [editor.StatAmount(name: "hub", minutes: 30)], peak_hour: 23)
+    assert_eq(highlights(projects, "week"), "Top project: hub · Peak coding at 23:00")
+    assert_eq(highlights(empty_stats("year"), "year"), "Your coding this year")
+}
+
+test "empty or broken stats render an inviting empty state" {
+    mock editor.stats_json = |period| "garbage"
+    let v = view(init())
+    let hero = node(v, "wrap.hero")
+    assert_eq(hero.text, "Nothing to wrap yet")
+    assert_eq(hero.detail, "Write some code this week and come back")
+    assert_eq(hero.face, editor.Face::Muted)
+    assert_eq(node(v, "wrap.activity").values, [])
+    assert_eq(node(v, "wrap.languages.empty").text, "No data yet")
+    let footer = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Badge).map(|n| n.text)
+    assert_eq(footer, ["0 plugin runs"])
+}
+
+test "init is pure and the panel tree is well formed" {
+    mock editor.stats_json = |period| STATS
+    let v = view(init())
+    let reached = v.panel.roots.concat(v.panel.nodes.flat_map(|n| n.children))
+    assert_eq(reached.len(), v.panel.nodes.len())
+    assert_eq(reached.unique().len(), v.panel.nodes.len())
+}

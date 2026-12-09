@@ -259,13 +259,20 @@ pub enum NodeKind {
     /// Labeled progress bar: `text` label, `value` of `max`, `detail` on the right,
     /// tinted by `face`. Use [`UiNode::meter_fraction`] to render it.
     Meter,
+    /// Compact bar chart of [`UiNode::values`] (oldest first, at most
+    /// [`crate::MAX_SPARKLINE_VALUES`]) with a `text` label and a `detail` summary, tinted
+    /// by `face`. Use [`UiNode::sparkline_fractions`] to render it.
+    Sparkline,
+    /// Prominent summary card: `text` headline, `detail` subtitle, tinted by `face`, drawn
+    /// with subtle depth; pressable when `action` is set.
+    HeroCard,
 }
 
 unit_enum!(
     NodeKind,
     type_names::NODE_KIND,
     [
-        Header, Section, Row, Col, Text, Metric, Button, Badge, Divider, Meter
+        Header, Section, Row, Col, Text, Metric, Button, Badge, Divider, Meter, Sparkline, HeroCard
     ]
 );
 
@@ -290,8 +297,11 @@ pub struct UiNode {
     pub action: Option<Action>,
     /// Current amount of a [`NodeKind::Meter`]; ignored by other kinds.
     pub value: i64,
-    /// Full-scale amount of a [`NodeKind::Meter`]; ignored by other kinds.
+    /// Full-scale amount of a [`NodeKind::Meter`], or the fixed scale of a
+    /// [`NodeKind::Sparkline`] when positive; ignored by other kinds.
     pub max: i64,
+    /// Bars of a [`NodeKind::Sparkline`], oldest first; ignored by other kinds.
+    pub values: Vec<i64>,
 }
 
 record_codec!(
@@ -308,6 +318,7 @@ record_codec!(
         7 => action,
         8 => value,
         9 => max,
+        10 => values,
     ]
 );
 
@@ -325,7 +336,71 @@ impl UiNode {
             action: None,
             value: 0,
             max: 0,
+            values: Vec::new(),
         }
+    }
+
+    /// Set the action dispatched when the node is pressed (`Button`, `HeroCard`).
+    #[must_use]
+    pub fn with_action(mut self, action: Action) -> Self {
+        self.action = Some(action);
+        self
+    }
+
+    /// A [`NodeKind::Sparkline`]: `label` above bars of `values` (oldest first), a
+    /// right-aligned `detail`, tinted by `tone`. Bars scale to the largest value.
+    pub fn sparkline(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        values: Vec<i64>,
+        detail: impl Into<String>,
+        tone: Face,
+    ) -> Self {
+        Self {
+            text: label.into(),
+            detail: detail.into(),
+            face: tone,
+            values,
+            ..Self::new(id, NodeKind::Sparkline)
+        }
+    }
+
+    /// A [`NodeKind::HeroCard`]: a `headline` with a `subtitle` below, tinted by `tone`.
+    /// Add a click target with [`Self::with_action`].
+    pub fn hero_card(
+        id: impl Into<String>,
+        headline: impl Into<String>,
+        subtitle: impl Into<String>,
+        tone: Face,
+    ) -> Self {
+        Self {
+            text: headline.into(),
+            detail: subtitle.into(),
+            face: tone,
+            ..Self::new(id, NodeKind::HeroCard)
+        }
+    }
+
+    /// Bar heights of a sparkline in `0.0..=1.0`, one per value: negative values are `0.0`,
+    /// and values scale to `max` when it is positive (clamped at `1.0`), otherwise to the
+    /// largest value. All zeros when nothing is positive. Safe for any plugin numbers.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn sparkline_fractions(&self) -> Vec<f32> {
+        let scale = if self.max > 0 {
+            self.max
+        } else {
+            self.values.iter().copied().max().unwrap_or(0)
+        };
+        self.values
+            .iter()
+            .map(|&v| {
+                if scale <= 0 || v <= 0 {
+                    0.0
+                } else {
+                    (v.min(scale) as f64 / scale as f64) as f32
+                }
+            })
+            .collect()
     }
 
     /// A [`NodeKind::Divider`].
@@ -552,6 +627,11 @@ pub struct EditorConfig {
     pub minimal_chrome: bool,
     /// Centered text column width in logical pixels for zen layouts.
     pub zen_width: u32,
+    /// Coding agent program and leading arguments (`["claude", "-p"]`). The host appends
+    /// the prompt as one final argument and spawns the program directly, never via a
+    /// shell. Empty disables running agents.
+    #[serde(default)]
+    pub agent_command: Vec<String>,
 }
 
 /// Keymap preset names `EditorConfig.keymap` accepts.
@@ -580,6 +660,7 @@ record_codec!(
         9 => custom_themes,
         10 => minimal_chrome,
         11 => zen_width,
+        12 => agent_command,
     ]
 );
 
@@ -599,11 +680,17 @@ impl Default for EditorConfig {
                 "git_status".to_owned(),
                 "org_mode".to_owned(),
                 "vault_graph".to_owned(),
+                "agent_studio".to_owned(),
+                "projects".to_owned(),
+                "terminal_panel".to_owned(),
+                "wrapped".to_owned(),
+                "plugin_manager".to_owned(),
             ],
             keymap: "helix".to_owned(),
             custom_themes: Vec::new(),
             minimal_chrome: false,
             zen_width: 780,
+            agent_command: Vec::new(),
         }
     }
 }
@@ -852,4 +939,179 @@ pub struct VaultGraphInfo {
 /// `editor.symbols_json` or a [`GitDiff`] for `editor.git_diff_json`.
 pub fn json_payload<T: Serialize + ?Sized>(value: &T) -> Result<String, serde_json::Error> {
     serde_json::to_string(value)
+}
+
+/// Line of terminal output (`editor.TerminalLine`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalLine {
+    pub text: String,
+}
+
+/// Error location found in terminal output (`editor.TerminalError`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalError {
+    /// Path as printed (workspace-relative or absolute).
+    pub path: String,
+    /// Zero-based line.
+    pub line: usize,
+    /// Zero-based column.
+    pub col: usize,
+    /// The output text that matched.
+    pub text: String,
+}
+
+/// Result of `editor.terminal_snapshot_json()` (`editor.TerminalSnapshot`).
+/// [`Default`] is the "no terminal open" answer.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalSnapshot {
+    /// Working directory, `""` when no terminal is open.
+    pub cwd: String,
+    pub shell: String,
+    /// A command is running.
+    pub running: bool,
+    /// Exit code of the last command; `None` while running or before the first command.
+    pub exit_code: Option<i64>,
+    /// Most recent output lines, oldest first.
+    pub lines: Vec<TerminalLine>,
+    pub detected_errors: Vec<TerminalError>,
+}
+
+/// Element of `editor.projects_json()` (`editor.ProjectInfo`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectInfo {
+    pub name: String,
+    /// Absolute path of the checkout.
+    pub path: String,
+    /// Current git branch, or `""`.
+    pub branch: String,
+    /// Uncommitted changes.
+    pub dirty: bool,
+    /// The open project.
+    pub active: bool,
+    /// Where the project was found: `"repot"`, `"recent"`, ...
+    pub source: String,
+}
+
+/// Recent edit of an agent task (`editor.AgentEdit`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentEdit {
+    pub path: String,
+    /// Zero-based line.
+    pub line: usize,
+    pub added: usize,
+    pub removed: usize,
+    pub summary: String,
+}
+
+/// Coding-agent task (`editor.AgentTask`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentTask {
+    pub id: String,
+    /// Project display name.
+    pub project: String,
+    /// Absolute project path.
+    pub project_path: String,
+    pub title: String,
+    /// Agent name, such as `"claude"`.
+    pub agent: String,
+    /// `"running"`, `"waiting"`, `"done"`, `"failed"`, or `"queued"`.
+    pub status: String,
+    /// File the agent works in now, `""` when idle.
+    pub active_file: String,
+    /// Zero-based line in `active_file`.
+    pub active_line: usize,
+    pub recent_edits: Vec<AgentEdit>,
+    /// Recent log lines, oldest first.
+    pub log: Vec<String>,
+}
+
+/// Result of `editor.agent_activity_json()` (`editor.AgentActivity`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentActivity {
+    /// The editor follows the active agent's cursor.
+    pub follow_enabled: bool,
+    /// Focused task id, or `""`.
+    pub active_task_id: String,
+    pub tasks: Vec<AgentTask>,
+}
+
+/// Named amount in [`StatsInfo`] rankings (`editor.StatAmount`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StatAmount {
+    pub name: String,
+    pub minutes: u64,
+}
+
+/// Stats periods `editor.stats_json(period)` accepts.
+pub const STATS_PERIODS: &[&str] = &["week", "month", "quarter", "year", "all"];
+
+/// Result of `editor.stats_json(period)` (`editor.StatsInfo`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StatsInfo {
+    /// One of [`STATS_PERIODS`].
+    pub period: String,
+    /// Active coding minutes.
+    pub minutes: u64,
+    /// Lines written.
+    pub lines: u64,
+    pub saves: u64,
+    /// Consecutive days with activity, ending today.
+    pub streak_days: u64,
+    /// Minutes per day for the last 14 days, oldest first.
+    pub daily_minutes: Vec<u64>,
+    /// Sorted by minutes, largest first.
+    pub languages: Vec<StatAmount>,
+    /// Sorted by minutes, largest first.
+    pub projects: Vec<StatAmount>,
+    /// Busiest hour `0..=23`, or `-1` without data.
+    pub peak_hour: i64,
+    pub favorite_theme: String,
+    pub favorite_keymap: String,
+    pub plugin_runs: u64,
+}
+
+impl Default for StatsInfo {
+    fn default() -> Self {
+        Self {
+            period: "week".to_owned(),
+            minutes: 0,
+            lines: 0,
+            saves: 0,
+            streak_days: 0,
+            daily_minutes: Vec::new(),
+            languages: Vec::new(),
+            projects: Vec::new(),
+            peak_hour: -1,
+            favorite_theme: String::new(),
+            favorite_keymap: String::new(),
+            plugin_runs: 0,
+        }
+    }
+}
+
+/// Element of `editor.plugins_registry_json()` (`editor.PluginRegistryEntry`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginRegistryEntry {
+    pub name: String,
+    /// `"plugin"`, `"theme"`, or `"keymap"`.
+    pub kind: String,
+    pub version: String,
+    pub description: String,
+    pub author: String,
+    /// `"builtin"`, a GitHub spec such as `"github:owner/repo"`, or a local path.
+    pub source: String,
+    /// File of the installed source.
+    pub path: String,
+    pub builtin: bool,
+    pub enabled: bool,
 }

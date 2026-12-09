@@ -1,0 +1,582 @@
+import editor
+import std.text as stdtext
+
+/// Terminal companion: the focused terminal's status, one-click commands, clickable error
+/// locations found in its output, and a preview of recent output.
+///
+/// Actions (`update`):
+/// - `term:run:<command>` runs `<command>`; `term:run` runs `text_arg`. With no terminal
+///   open, a new one starts in the project root; otherwise the command is typed into the
+///   focused terminal. `term:run` with `int_arg: 1` and no text (the "Run…" button) asks the
+///   host to prompt for a command and send it back as `term:run` with `text_arg`.
+/// - `term:open` opens a shell in the terminal's working directory (the project root when
+///   none is open).
+/// - `term:clear` clears the screen; `term:interrupt` sends Ctrl-C.
+/// - `term:jump` moves to `text_arg` (a path) at zero-based line `int_arg`.
+/// - `term:toggle_output` shows more or less output.
+///
+/// Built only on public externs: any plugin can read `editor.terminal_snapshot_json` and
+/// call `editor.terminal_open` and `editor.terminal_send` the same way.
+///
+/// Capabilities: reads the terminal; writes through `editor.terminal_open`,
+/// `editor.terminal_send`, `editor.jump_to`, and `editor.set_status`.
+
+/// Output lines shown in the panel, collapsed and expanded.
+const PANEL_LINES = 8
+const PANEL_LINES_EXPANDED = 24
+
+/// Output lines shown in the generated buffer.
+const BUFFER_LINES = 60
+
+/// Upper bound for detected error rows.
+const MAX_ERRORS = 20
+
+/// Output lines are pre-cut to about this many bytes, then truncated to `MAX_LINE` chars.
+const LINE_PRECUT = 400
+const MAX_LINE = 120
+const MAX_CWD = 40
+/// The working-directory badge shares a row with the status badge, so it stays compact.
+const MAX_CWD_BADGE = 24
+const MAX_ERROR_TEXT = 72
+
+record TermState {
+    expanded: Bool,
+}
+
+// --- State ------------------------------------------------------------------------------
+
+fn default_state() -> TermState {
+    TermState(expanded: false)
+}
+
+fn encode(st: TermState) -> editor.StateEnvelope {
+    editor.StateEnvelope(version: 1, json: st.to_json())
+}
+
+fn decode(env: editor.StateEnvelope) -> TermState {
+    let parsed: Result<TermState, String> = env.json.parse_json()
+    parsed.unwrap_or(default_state())
+}
+
+pub fn init() -> editor.StateEnvelope {
+    encode(default_state())
+}
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    let st = decode(state)
+    match ev {
+        editor.Event::Action(a) => apply_action(st, a),
+        _ => encode(st),
+    }
+}
+
+fn status(msg: String) {
+    let _ = editor.set_status(msg)
+}
+
+fn apply_action(st: TermState, a: editor.Action) -> editor.StateEnvelope {
+    if let Some(command) = a.name.strip_prefix("term:run:") {
+        run(command)
+        return encode(st)
+    }
+    match a.name {
+        "term:run" => run(a.text_arg),
+        "term:open" => {
+            let term = host_terminal()
+            if !editor.terminal_open(term.cwd, "") {
+                status("Could not open a terminal")
+            }
+        },
+        "term:clear" => send_control("clear\n", "clear the terminal"),
+        "term:interrupt" => send_control("\u{3}", "interrupt the command"),
+        "term:jump" => {
+            if a.text_arg.is_empty() {
+                status("Move the cursor to an error to jump to it")
+            } else {
+                let _ = editor.jump_to(a.text_arg, a.int_arg)
+            }
+        },
+        "term:toggle_output" => {
+            return encode(TermState(expanded: !st.expanded))
+        },
+        _ => {},
+    }
+    encode(st)
+}
+
+/// Run `command`: type it into the open terminal, or start a terminal that runs it.
+fn run(command: String) {
+    let cmd = command.trim()
+    if cmd.is_empty() {
+        status("Enter a command to run")
+        return
+    }
+    let term = host_terminal()
+    let ok = if term.cwd.is_empty() { editor.terminal_open("", cmd) } else { editor.terminal_send(cmd + "\n") }
+    status(if ok { "Running `" + short(cmd, 48) + "`…" } else { "Could not run `" + short(cmd, 48) + "`" })
+}
+
+fn send_control(input: String, what: String) {
+    if host_terminal().cwd.is_empty() {
+        status("No terminal is open")
+    } else if !editor.terminal_send(input) {
+        status("Could not " + what)
+    }
+}
+
+// --- Data -------------------------------------------------------------------------------
+
+fn no_terminal() -> editor.TerminalSnapshot {
+    editor.TerminalSnapshot(cwd: "", shell: "", running: false, exit_code: None, lines: [], detected_errors: [])
+}
+
+fn host_terminal() -> editor.TerminalSnapshot {
+    let raw = editor.terminal_snapshot_json()
+    if raw.trim().is_empty() {
+        return no_terminal()
+    }
+    let parsed: Result<editor.TerminalSnapshot, String> = raw.parse_json()
+    parsed.unwrap_or(no_terminal())
+}
+
+// --- Rendering --------------------------------------------------------------------------
+
+/// A UTF-8-safe byte prefix of `s` of at most `max` bytes.
+fn byte_prefix(s: String, max: Int) -> String {
+    if s.byte_len() <= max {
+        return s
+    }
+    let mut end = max
+    while end > max - 4 {
+        if let Some(head) = s.slice(0, end) {
+            return head
+        }
+        end = end - 1
+    }
+    ""
+}
+
+fn short(s: String, max: Int) -> String {
+    stdtext.truncate(byte_prefix(s, max * 4), max, "…")
+}
+
+/// A path that fits in `max` chars. A longer one keeps only its last two components, which
+/// name the project (`/home/me/Projects/github.com/me/zeile` -> `…/me/zeile`), instead of
+/// a leading `/home/...` prefix that says nothing.
+fn short_path(p: String, max: Int) -> String {
+    if p.char_len() <= max {
+        return p
+    }
+    let parts = p.split("/").filter(|c| !c.is_empty())
+    if parts.len() <= 2 {
+        return short(p, max)
+    }
+    let tail = parts.slice(parts.len() - 2, parts.len()).join("/")
+    let lead = if p.starts_with("~/") && parts.len() == 3 { "~/" } else { "…/" }
+    short(lead + tail, max)
+}
+
+/// The message part of a detected error, without its `path:line:col` location. Locations
+/// on their own line (rustc's `--> src/main.rs:12:5`) take the message from the output
+/// line just above them, so each error row shows its location exactly once.
+fn error_message(e: editor.TerminalError, lines: List<editor.TerminalLine>) -> String {
+    let own = strip_location(e.text, e)
+    if !own.is_empty() {
+        return own
+    }
+    let mut prev = ""
+    for l in lines {
+        let text = l.text.trim()
+        if text == e.text.trim() {
+            return strip_location(prev, e)
+        }
+        if !text.is_empty() {
+            prev = text
+        }
+    }
+    ""
+}
+
+fn strip_location(text: String, e: editor.TerminalError) -> String {
+    let line = e.path + ":" + (e.line + 1).to_string()
+    let rest = text.replace(location(e), "").replace(line, "").trim()
+    let no_arrow = match rest.strip_prefix("-->") {
+        Some(r) => r.trim(),
+        None => rest,
+    }
+    let bare = match no_arrow.strip_prefix(":") {
+        Some(r) => r.trim(),
+        None => no_arrow,
+    }
+    if bare == "at" { "" } else { bare }
+}
+
+/// One printable output line: bounded, without carriage returns or tabs.
+fn clean(line: String) -> String {
+    let cut = byte_prefix(line, LINE_PRECUT).replace("\r", "").replace("\n", " ").replace("\t", "    ")
+    stdtext.truncate(cut, MAX_LINE, "…")
+}
+
+fn badge(text: String, face: editor.Face) -> editor.UiNode {
+    editor.UiNode(id: "term.status", kind: editor.NodeKind::Badge, text: text, face: face)
+}
+
+fn status_badge(t: editor.TerminalSnapshot) -> editor.UiNode {
+    if t.cwd.is_empty() {
+        return badge("No terminal", editor.Face::Muted)
+    }
+    if t.running {
+        return badge("Running", editor.Face::Accent)
+    }
+    match t.exit_code {
+        Some(code) => if code == 0 { badge("Exit 0", editor.Face::Success) } else { badge("Exit " + code.to_string(), editor.Face::Error) },
+        None => badge("Idle", editor.Face::Muted),
+    }
+}
+
+fn button(id: String, text: String, detail: String, action: editor.Action) -> editor.UiNode {
+    editor.UiNode(id: id, kind: editor.NodeKind::Button, text: text, detail: detail, action: Some(action))
+}
+
+fn act(name: String) -> editor.Action {
+    editor.Action(name: name)
+}
+
+fn location(e: editor.TerminalError) -> String {
+    e.path + ":" + (e.line + 1).to_string() + ":" + (e.col + 1).to_string()
+}
+
+fn jump(e: editor.TerminalError) -> editor.Action {
+    editor.Action(name: "term:jump", int_arg: e.line, text_arg: e.path)
+}
+
+fn styled(text: String, face: editor.Face) -> editor.GenLine {
+    editor.GenLine(text: text, spans: [editor.Span(start: 0, end: text.byte_len(), face: face)])
+}
+
+fn tail(lines: List<editor.TerminalLine>, n: Int) -> List<editor.TerminalLine> {
+    lines.slice((lines.len() - n).max(0), lines.len())
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    let st = decode(state)
+    let t = host_terminal()
+    let open = !t.cwd.is_empty()
+    let errors = t.detected_errors.slice(0, MAX_ERRORS)
+
+    // Generated buffer: status, errors (Enter jumps), then recent output.
+    let head = if open { "Terminal: " + short_path(t.cwd, MAX_CWD) } else { "Terminal: not open" }
+    let mut lines = [styled(head, editor.Face::Heading)]
+    if !errors.is_empty() {
+        lines.push(editor.GenLine(..styled("Errors (" + t.detected_errors.len().to_string() + ")", editor.Face::Heading), section: "errors"))
+        for e in errors {
+            let loc = location(e)
+            let message = error_message(e, t.lines)
+            let text = if message.is_empty() { "  " + loc } else { "  " + loc + "  " + short(message, MAX_ERROR_TEXT) }
+            lines.push(editor.GenLine(
+                text: text,
+                spans: [editor.Span(start: 2, end: 2 + loc.byte_len(), face: editor.Face::Error)],
+                depth: 1,
+                section: "errors",
+                action: Some(jump(e)),
+            ))
+        }
+    }
+    let output = tail(t.lines, BUFFER_LINES)
+    if !output.is_empty() {
+        lines.push(editor.GenLine(..styled("Output", editor.Face::Heading), section: "output"))
+        for l in output {
+            lines.push(editor.GenLine(..styled(clean(l.text), editor.Face::Code), depth: 1, section: "output"))
+        }
+    }
+
+    // Panel.
+    let mut nodes = [
+        editor.UiNode(
+            id: "term.header",
+            kind: editor.NodeKind::Header,
+            text: "Terminal",
+            detail: if t.shell.is_empty() { "" } else { short(t.shell, 16) },
+            face: editor.Face::Accent,
+        ),
+        editor.UiNode(id: "term.badges", kind: editor.NodeKind::Row, children: [2, 3]),
+        status_badge(t),
+        editor.UiNode(
+            id: "term.cwd",
+            kind: editor.NodeKind::Badge,
+            text: if open { short_path(t.cwd, MAX_CWD_BADGE) } else { "project root" },
+            face: editor.Face::Muted,
+        ),
+        // Two rows of three short labels: nothing truncates in a narrow side panel.
+        editor.UiNode(id: "term.quick", kind: editor.NodeKind::Section, text: "Quick commands", children: [5, 9]),
+        editor.UiNode(id: "term.quick.row1", kind: editor.NodeKind::Row, children: [6, 7, 8]),
+        button("term.run.test", "cargo test", "", act("term:run:cargo test")),
+        button("term.run.status", "git status", "", act("term:run:git status")),
+        button("term.run.prompt", "Run…", "", editor.Action(name: "term:run", int_arg: 1)),
+        editor.UiNode(id: "term.quick.row2", kind: editor.NodeKind::Row, children: [10, 11, 12]),
+        button("term.open", "Open", "", act("term:open")),
+        button("term.clear", "Clear", "", act("term:clear")),
+        button("term.interrupt", "Stop", "", act("term:interrupt")),
+    ]
+    let mut roots = [0, 1, 4]
+    if !errors.is_empty() {
+        let sec = nodes.len()
+        roots.push(sec)
+        nodes.push(editor.UiNode(
+            id: "term.errors",
+            kind: editor.NodeKind::Section,
+            text: "Errors",
+            detail: t.detected_errors.len().to_string(),
+            face: editor.Face::Error,
+        ))
+        let mut kids: List<Int> = []
+        for i, e in errors {
+            kids.push(nodes.len())
+            nodes.push(editor.UiNode(
+                id: "term.error." + i.to_string(),
+                kind: editor.NodeKind::Button,
+                text: short(location(e), 56),
+                detail: short(error_message(e, t.lines), MAX_ERROR_TEXT),
+                face: editor.Face::Error,
+                action: Some(jump(e)),
+            ))
+        }
+        nodes[sec] = editor.UiNode(..nodes[sec], children: kids)
+    }
+    let preview = tail(t.lines, if st.expanded { PANEL_LINES_EXPANDED } else { PANEL_LINES })
+    let sec = nodes.len()
+    roots.push(sec)
+    nodes.push(editor.UiNode(
+        id: "term.output",
+        kind: editor.NodeKind::Section,
+        text: "Output",
+        detail: t.lines.len().to_string() + " lines",
+    ))
+    let mut kids: List<Int> = []
+    for i, l in preview {
+        kids.push(nodes.len())
+        nodes.push(editor.UiNode(id: "term.line." + i.to_string(), kind: editor.NodeKind::Text, text: clean(l.text), face: editor.Face::Code))
+    }
+    if preview.is_empty() {
+        kids.push(nodes.len())
+        let empty = if open { "No output yet" } else { "Open a terminal or run a command" }
+        nodes.push(editor.UiNode(id: "term.empty", kind: editor.NodeKind::Text, text: empty, face: editor.Face::Muted))
+    }
+    if t.lines.len() > PANEL_LINES {
+        kids.push(nodes.len())
+        nodes.push(button("term.more", if st.expanded { "Show less" } else { "Show more" }, "", act("term:toggle_output")))
+    }
+    nodes[sec] = editor.UiNode(..nodes[sec], children: kids)
+
+    editor.PluginView(
+        title: "Terminal",
+        mode_name: "terminal",
+        lines: lines,
+        panel: editor.UiDocument(roots: roots, nodes: nodes),
+        keys: [
+            "Enter": act("term:jump"),
+            "o": act("term:open"),
+            "x": editor.Action(name: "term:run", int_arg: 1),
+            "C-c": editor.Action(name: "term:interrupt", int_arg: 1),
+            "m": editor.Action(name: "term:toggle_output", int_arg: 1),
+        ],
+    )
+}
+
+// --- Tests ------------------------------------------------------------------------------
+
+const SNAPSHOT = r#"{
+    "cwd": "/src/zeile",
+    "shell": "bash",
+    "running": false,
+    "exit_code": 101,
+    "lines": [
+        {"text": "   Compiling zeile v0.4.0"},
+        {"text": "error[E0308]: mismatched types\r"},
+        {"text": "  --> src/main.rs:12:5"},
+        {"text": "\ttest result: FAILED"}
+    ],
+    "detected_errors": [
+        {"path": "src/main.rs", "line": 11, "col": 4, "text": "error[E0308]: mismatched types"}
+    ]
+}"#
+
+const CLOSED = r#"{"cwd":"","shell":"","running":false,"exit_code":null,"lines":[],"detected_errors":[]}"#
+
+fn ev(name: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name: name))
+}
+
+test "quick commands type into the open terminal" {
+    mock editor.terminal_snapshot_json = || SNAPSHOT
+    mock editor.terminal_send = |input| {
+        assert_eq(input, "cargo test\n")
+        true
+    }
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "Running `cargo test`…")
+        true
+    }
+    assert_eq(update(init(), ev("term:run:cargo test")), init())
+    let prompted = editor.Event::Action(editor.Action(name: "term:run", text_arg: "  cargo test "))
+    assert_eq(update(init(), prompted), init())
+}
+
+test "with no terminal open, a command starts one in the project root" {
+    mock editor.terminal_snapshot_json = || CLOSED
+    mock editor.terminal_open = |cwd, command| {
+        assert_eq(cwd, "")
+        assert_eq(command, "git status")
+        true
+    }
+    mock editor.set_status = |msg| true
+    assert_eq(update(init(), ev("term:run:git status")), init())
+}
+
+test "an empty command asks for one and never touches the terminal" {
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "Enter a command to run")
+        true
+    }
+    assert_eq(update(init(), editor.Event::Action(editor.Action(name: "term:run", int_arg: 1))), init())
+    assert_eq(update(init(), ev("term:run:   ")), init())
+}
+
+test "open, clear, and interrupt use the public terminal externs" {
+    mock editor.terminal_snapshot_json = || SNAPSHOT
+    mock editor.terminal_open = |cwd, command| {
+        assert_eq(cwd, "/src/zeile")
+        assert_eq(command, "")
+        true
+    }
+    mock editor.terminal_send = |input| {
+        assert(input == "clear\n" || input == "\u{3}")
+        true
+    }
+    assert_eq(update(init(), ev("term:open")), init())
+    assert_eq(update(init(), ev("term:clear")), init())
+    assert_eq(update(init(), ev("term:interrupt")), init())
+}
+
+test "clear without a terminal reports it" {
+    mock editor.terminal_snapshot_json = || CLOSED
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "No terminal is open")
+        true
+    }
+    assert_eq(update(init(), ev("term:clear")), init())
+}
+
+test "error links jump to the reported location" {
+    mock editor.set_status = |msg| true
+    mock editor.jump_to = |path, line| {
+        assert_eq(path, "src/main.rs")
+        assert_eq(line, 11)
+        true
+    }
+    let hit = editor.Event::Action(editor.Action(name: "term:jump", int_arg: 11, text_arg: "src/main.rs"))
+    assert_eq(update(init(), hit), init())
+    assert_eq(update(init(), ev("term:jump")), init())
+}
+
+test "view shows status, errors, and cleaned output" {
+    mock editor.terminal_snapshot_json = || SNAPSHOT
+    let v = view(init())
+    assert_eq(v.title, "Terminal")
+    assert_eq(v.lines[0].text, "Terminal: /src/zeile")
+    let errors = v.lines.filter(|l| l.section == "errors" && l.action.is_some())
+    assert_eq(errors[0].text, "  src/main.rs:12:5  error[E0308]: mismatched types")
+    assert_eq(errors[0].action, Some(editor.Action(name: "term:jump", int_arg: 11, text_arg: "src/main.rs")))
+    let output = v.lines.filter(|l| l.section == "output" && l.depth == 1).map(|l| l.text)
+    assert_eq(output[1], "error[E0308]: mismatched types")
+    assert_eq(output[3], "    test result: FAILED")
+    let badge = v.panel.nodes.filter(|n| n.id == "term.status")[0]
+    assert_eq(badge.text, "Exit 101")
+    assert_eq(badge.face, editor.Face::Error)
+    let quick = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Button && n.id.starts_with("term.run."))
+    assert_eq(quick.map(|n| n.action.unwrap_or(act("")).name), ["term:run:cargo test", "term:run:git status", "term:run"])
+}
+
+test "quick actions sit in short rows with labels that never truncate" {
+    mock editor.terminal_snapshot_json = || SNAPSHOT
+    let v = view(init())
+    let rows = v.panel.nodes.filter(|n| n.id.starts_with("term.quick.row"))
+    assert(rows.all(|r| r.children.len() <= 3))
+    let labels = rows.flat_map(|r| r.children.map(|i| v.panel.nodes[i].text))
+    assert_eq(labels, ["cargo test", "git status", "Run…", "Open", "Clear", "Stop"])
+    let stop = v.panel.nodes.filter(|n| n.id == "term.interrupt")[0]
+    assert_eq(stop.detail, "")
+}
+
+test "long working directories keep their last two path components" {
+    mock editor.terminal_snapshot_json = || r#"{"cwd":"/home/nheer/Projects/github.com/niklas-heer/zeile","shell":"zsh","running":true,"exit_code":null,"lines":[],"detected_errors":[]}"#
+    assert_eq(short_path("/src/zeile", MAX_CWD_BADGE), "/src/zeile")
+    assert_eq(short_path("/home/nheer/Projects/github.com/niklas-heer/zeile", MAX_CWD_BADGE), "…/niklas-heer/zeile")
+    assert_eq(short_path("/home/nheer/Projects/github.com/niklas-heer/zeile/", MAX_CWD_BADGE), "…/niklas-heer/zeile")
+    let home = short_path("~/Projects/zeile-with-a-long-name", MAX_CWD_BADGE)
+    assert(home.starts_with("~/Projects/") && home.char_len() <= MAX_CWD_BADGE)
+    let v = view(init())
+    assert_eq(v.panel.nodes.filter(|n| n.id == "term.cwd")[0].text, "…/niklas-heer/zeile")
+    assert_eq(v.lines[0].text, "Terminal: …/niklas-heer/zeile")
+}
+
+fn arrow_snapshot() -> String {
+    let lines = [
+        editor.TerminalLine(text: "error[E0425]: cannot find value `x`"),
+        editor.TerminalLine(text: "  --> src/config.rs:49:9"),
+    ]
+    let arrow = editor.TerminalError(path: "src/config.rs", line: 48, col: 8, text: "--> src/config.rs:49:9")
+    editor.TerminalSnapshot(cwd: "/w", shell: "zsh", running: false, exit_code: Some(1), lines: lines, detected_errors: [arrow]).to_json()
+}
+
+test "error rows show the location once and the message beside it" {
+    mock editor.terminal_snapshot_json = || arrow_snapshot()
+    let lines = [
+        editor.TerminalLine(text: "error[E0425]: cannot find value `x`"),
+        editor.TerminalLine(text: "  --> src/config.rs:49:9"),
+        editor.TerminalLine(text: "src/lib.rs:3: warning: unused import"),
+    ]
+    let arrow = editor.TerminalError(path: "src/config.rs", line: 48, col: 8, text: "--> src/config.rs:49:9")
+    assert_eq(error_message(arrow, lines), "error[E0425]: cannot find value `x`")
+    let inline = editor.TerminalError(path: "src/lib.rs", line: 2, col: 0, text: "src/lib.rs:3: warning: unused import")
+    assert_eq(error_message(inline, lines), "warning: unused import")
+    let lone = editor.TerminalError(path: "a.rs", line: 0, col: 0, text: "a.rs:1:1")
+    assert_eq(error_message(lone, []), "")
+    let v = view(init())
+    let row = v.panel.nodes.filter(|n| n.id == "term.error.0")[0]
+    assert_eq(row.text, "src/config.rs:49:9")
+    assert_eq(row.detail, "error[E0425]: cannot find value `x`")
+    assert(!row.detail.contains("config.rs"))
+}
+
+test "a closed terminal renders an empty state" {
+    mock editor.terminal_snapshot_json = || CLOSED
+    let v = view(init())
+    assert_eq(v.lines.len(), 1)
+    assert_eq(v.lines[0].text, "Terminal: not open")
+    assert_eq(v.panel.nodes.filter(|n| n.id == "term.status")[0].text, "No terminal")
+    assert_eq(v.panel.nodes.filter(|n| n.id == "term.empty")[0].text, "Open a terminal or run a command")
+}
+
+fn noisy(n: Int) -> String {
+    let mut lines: List<editor.TerminalLine> = []
+    let mut errors: List<editor.TerminalError> = []
+    for i in 0..n {
+        lines.push(editor.TerminalLine(text: "line " + i.to_string() + " " + stdtext.repeat("ü", 140)))
+        errors.push(editor.TerminalError(path: "src/f" + i.to_string() + ".rs", line: i, col: 0, text: "boom"))
+    }
+    editor.TerminalSnapshot(cwd: "/w", shell: "zsh", running: true, exit_code: None, lines: lines, detected_errors: errors).to_json()
+}
+
+test "huge output is capped and toggling expands the preview" {
+    mock editor.terminal_snapshot_json = || noisy(90)
+    let v = view(init())
+    assert_eq(v.lines.filter(|l| l.section == "errors" && l.action.is_some()).len(), MAX_ERRORS)
+    assert_eq(v.lines.filter(|l| l.section == "output" && l.depth == 1).len(), BUFFER_LINES)
+    assert(v.lines.all(|l| l.text.char_len() <= MAX_LINE + 24))
+    assert_eq(v.panel.nodes.filter(|n| n.id.starts_with("term.line.")).len(), PANEL_LINES)
+    assert_eq(v.panel.nodes.filter(|n| n.id == "term.status")[0].text, "Running")
+    let wide = view(update(init(), ev("term:toggle_output")))
+    assert_eq(wide.panel.nodes.filter(|n| n.id.starts_with("term.line.")).len(), PANEL_LINES_EXPANDED)
+    assert_eq(wide.panel.nodes.filter(|n| n.id == "term.more")[0].text, "Show less")
+}

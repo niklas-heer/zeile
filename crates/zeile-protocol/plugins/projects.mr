@@ -1,0 +1,397 @@
+import editor
+import std.text as stdtext
+
+/// Projects: switch between local checkouts (found through `repot` and recent sessions)
+/// without leaving the editor.
+///
+/// Actions (`update`):
+/// - `proj:tab:all`, `proj:tab:dirty`, `proj:tab:repot` filter the list.
+/// - `proj:switch` makes the project at `text_arg` (an absolute path) the active one.
+///
+/// Built only on public externs: any plugin can read `editor.projects_json` and call
+/// `editor.switch_project` the same way.
+///
+/// Capabilities: reads the project list; writes through `editor.switch_project` and
+/// `editor.set_status`.
+
+/// Upper bound for project rows in the panel and the generated buffer.
+const MAX_ROWS = 60
+
+/// Longest project name or path before truncation, in characters.
+const MAX_NAME = 32
+const MAX_PATH = 48
+const MAX_BRANCH = 20
+
+record ProjectsState {
+    tab: String,
+}
+
+// --- State ------------------------------------------------------------------------------
+
+fn is_tab(t: String) -> Bool {
+    t == "all" || t == "dirty" || t == "repot"
+}
+
+fn default_state() -> ProjectsState {
+    ProjectsState(tab: "all")
+}
+
+fn encode(st: ProjectsState) -> editor.StateEnvelope {
+    editor.StateEnvelope(version: 1, json: st.to_json())
+}
+
+fn decode(env: editor.StateEnvelope) -> ProjectsState {
+    let parsed: Result<ProjectsState, String> = env.json.parse_json()
+    match parsed {
+        Ok(st) => if is_tab(st.tab) { st } else { default_state() },
+        Err(_) => default_state(),
+    }
+}
+
+pub fn init() -> editor.StateEnvelope {
+    encode(default_state())
+}
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    let st = decode(state)
+    match ev {
+        editor.Event::Action(a) => apply_action(st, a),
+        _ => encode(st),
+    }
+}
+
+fn apply_action(st: ProjectsState, a: editor.Action) -> editor.StateEnvelope {
+    if let Some(tab) = a.name.strip_prefix("proj:tab:") {
+        return if is_tab(tab) { encode(ProjectsState(tab: tab)) } else { encode(st) }
+    }
+    if a.name == "proj:switch" {
+        switch_to(a.text_arg)
+    }
+    encode(st)
+}
+
+fn switch_to(path: String) {
+    if path.trim().is_empty() {
+        let _ = editor.set_status("Move the cursor to a project to switch to it")
+        return
+    }
+    let msg = if editor.switch_project(path) {
+        "Switching to " + short(path, MAX_PATH) + "…"
+    } else {
+        "Could not switch to " + short(path, MAX_PATH)
+    }
+    let _ = editor.set_status(msg)
+}
+
+// --- Data -------------------------------------------------------------------------------
+
+fn host_projects() -> List<editor.ProjectInfo> {
+    let raw = editor.projects_json()
+    if raw.trim().is_empty() {
+        return []
+    }
+    let parsed: Result<List<editor.ProjectInfo>, String> = raw.parse_json()
+    parsed.unwrap_or([])
+}
+
+fn on_tab(p: editor.ProjectInfo, tab: String) -> Bool {
+    match tab {
+        "dirty" => p.dirty,
+        "repot" => p.source == "repot",
+        _ => true,
+    }
+}
+
+/// Active project first, then dirty ones, then by name.
+fn sort_key(p: editor.ProjectInfo) -> String {
+    let rank = if p.active { "0" } else if p.dirty { "1" } else { "2" }
+    rank + p.name.to_ascii_lower()
+}
+
+// --- Rendering --------------------------------------------------------------------------
+
+fn short(s: String, max: Int) -> String {
+    stdtext.truncate(s, max, "…")
+}
+
+fn display_name(p: editor.ProjectInfo) -> String {
+    let name = if p.name.trim().is_empty() { p.path } else { p.name }
+    short(name, MAX_NAME)
+}
+
+fn switch_action(p: editor.ProjectInfo) -> editor.Action {
+    editor.Action(name: "proj:switch", text_arg: p.path)
+}
+
+fn tab_label(tab: String) -> String {
+    match tab {
+        "dirty" => "Dirty",
+        "repot" => "Repot",
+        _ => "All",
+    }
+}
+
+fn tab_button(tab: String, active: String, count: Int) -> editor.UiNode {
+    editor.UiNode(
+        id: "proj.tab." + tab,
+        kind: editor.NodeKind::Button,
+        text: tab_label(tab),
+        detail: count.to_string(),
+        active: tab == active,
+        face: if tab == active { editor.Face::Accent } else { editor.Face::Default },
+        action: Some(editor.Action(name: "proj:tab:" + tab)),
+    )
+}
+
+fn metric(id: String, label: String, n: Int, face: editor.Face) -> editor.UiNode {
+    editor.UiNode(
+        id: id,
+        kind: editor.NodeKind::Metric,
+        text: label,
+        detail: n.to_string(),
+        face: if n > 0 { face } else { editor.Face::Muted },
+    )
+}
+
+fn badge(id: String, text: String, face: editor.Face) -> editor.UiNode {
+    editor.UiNode(id: id, kind: editor.NodeKind::Badge, text: text, face: face)
+}
+
+/// Panel row for one project: a switch button, a branch badge, and a dirty dot.
+fn project_row(p: editor.ProjectInfo, n: Int, nodes: List<editor.UiNode>) -> List<editor.UiNode> {
+    let mut out = nodes
+    let key = n.to_string()
+    let row = out.len()
+    out.push(editor.UiNode(id: "proj.row." + key, kind: editor.NodeKind::Row))
+    let mut kids = [out.len()]
+    out.push(editor.UiNode(
+        id: "proj.item." + key,
+        kind: editor.NodeKind::Button,
+        text: display_name(p),
+        detail: short(p.path, MAX_PATH),
+        active: p.active,
+        face: if p.active { editor.Face::Accent } else { editor.Face::Default },
+        action: Some(switch_action(p)),
+    ))
+    if !p.branch.is_empty() {
+        kids.push(out.len())
+        out.push(badge("proj.branch." + key, short(p.branch, MAX_BRANCH), editor.Face::Keyword))
+    }
+    if p.dirty {
+        kids.push(out.len())
+        out.push(badge("proj.dirty." + key, "●", editor.Face::Warning))
+    }
+    out[row] = editor.UiNode(..out[row], children: kids)
+    out
+}
+
+fn project_line(p: editor.ProjectInfo) -> editor.GenLine {
+    let mark = if p.active { "▸ " } else { "  " }
+    let name = display_name(p)
+    let mut text = mark + name
+    let mut spans = [editor.Span(
+        start: mark.byte_len(),
+        end: text.byte_len(),
+        face: if p.active { editor.Face::Accent } else { editor.Face::Default },
+    )]
+    if !p.branch.is_empty() {
+        let at = text.byte_len() + 2
+        text = text + "  " + short(p.branch, MAX_BRANCH)
+        spans.push(editor.Span(start: at, end: text.byte_len(), face: editor.Face::Keyword))
+    }
+    if p.dirty {
+        let at = text.byte_len() + 1
+        text = text + " ●"
+        spans.push(editor.Span(start: at, end: text.byte_len(), face: editor.Face::Warning))
+    }
+    let at = text.byte_len() + 2
+    text = text + "  " + short(p.path, MAX_PATH)
+    spans.push(editor.Span(start: at, end: text.byte_len(), face: editor.Face::Muted))
+    editor.GenLine(text: text, spans: spans, depth: 1, section: "projects", action: Some(switch_action(p)))
+}
+
+fn styled(text: String, face: editor.Face) -> editor.GenLine {
+    editor.GenLine(text: text, spans: [editor.Span(start: 0, end: text.byte_len(), face: face)])
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    let st = decode(state)
+    let all = host_projects()
+    let dirty = all.filter(|p| p.dirty).len()
+    let active = all.filter(|p| p.active).len()
+    let repot = all.filter(|p| p.source == "repot").len()
+    let shown = all.filter(|p| on_tab(p, st.tab)).sort_by_key(|p| sort_key(p))
+    let visible = shown.slice(0, MAX_ROWS)
+    let hidden = shown.len() - visible.len()
+
+    let mut lines = [styled("Projects: " + tab_label(st.tab), editor.Face::Heading)]
+    for p in visible {
+        lines.push(project_line(p))
+    }
+
+    let mut nodes = [
+        editor.UiNode(
+            id: "proj.header",
+            kind: editor.NodeKind::Header,
+            text: "Projects",
+            detail: all.len().to_string() + " local",
+            face: editor.Face::Accent,
+        ),
+        editor.UiNode(id: "proj.tabs", kind: editor.NodeKind::Row, children: [2, 3, 4]),
+        tab_button("all", st.tab, all.len()),
+        tab_button("dirty", st.tab, dirty),
+        tab_button("repot", st.tab, repot),
+        editor.UiNode(id: "proj.metrics", kind: editor.NodeKind::Row, children: [6, 7, 8]),
+        metric("proj.metric.projects", "Projects", all.len(), editor.Face::Default),
+        metric("proj.metric.dirty", "Dirty", dirty, editor.Face::Warning),
+        metric("proj.metric.active", "Active", active, editor.Face::Accent),
+    ]
+    let mut roots = [0, 1, 5]
+    let list = nodes.len()
+    roots.push(list)
+    nodes.push(editor.UiNode(id: "proj.list", kind: editor.NodeKind::Col))
+    let mut kids: List<Int> = []
+    for i, p in visible {
+        kids.push(nodes.len())
+        nodes = project_row(p, i, nodes)
+    }
+    if hidden > 0 {
+        let more = "… " + hidden.to_string() + " more projects"
+        kids.push(nodes.len())
+        nodes.push(editor.UiNode(id: "proj.more", kind: editor.NodeKind::Text, text: more, face: editor.Face::Muted))
+        lines.push(styled("  " + more, editor.Face::Muted))
+    }
+    if shown.is_empty() {
+        let empty = if all.is_empty() { "No projects found. Run `repot list` to check." } else { "No projects on this tab" }
+        kids.push(nodes.len())
+        nodes.push(editor.UiNode(id: "proj.empty", kind: editor.NodeKind::Text, text: empty, face: editor.Face::Muted))
+        lines.push(styled("  " + empty, editor.Face::Muted))
+    }
+    nodes[list] = editor.UiNode(..nodes[list], children: kids)
+
+    editor.PluginView(
+        title: "Projects",
+        mode_name: "projects",
+        lines: lines,
+        panel: editor.UiDocument(roots: roots, nodes: nodes),
+        keys: [
+            "Enter": editor.Action(name: "proj:switch"),
+            "1": editor.Action(name: "proj:tab:all"),
+            "2": editor.Action(name: "proj:tab:dirty"),
+            "3": editor.Action(name: "proj:tab:repot"),
+        ],
+    )
+}
+
+// --- Tests ------------------------------------------------------------------------------
+
+const SAMPLE = r#"[
+    {"name":"zeile","path":"/src/zeile","branch":"main","dirty":true,"active":true,"source":"repot"},
+    {"name":"hub","path":"/src/hub","branch":"main","dirty":false,"active":false,"source":"repot"},
+    {"name":"morrow","path":"/src/morrow","branch":"feat/json","dirty":true,"active":false,"source":"recent"},
+    {"name":"notes","path":"/home/me/notes","branch":"","dirty":false,"active":false,"source":"recent"}
+]"#
+
+fn act(name: String, arg: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name: name, text_arg: arg))
+}
+
+fn tab_of(env: editor.StateEnvelope) -> String {
+    decode(env).tab
+}
+
+test "tabs switch the filter and unknown tabs are ignored" {
+    assert_eq(tab_of(init()), "all")
+    let dirty = update(init(), act("proj:tab:dirty", ""))
+    assert_eq(tab_of(dirty), "dirty")
+    assert_eq(tab_of(update(dirty, act("proj:tab:nope", ""))), "dirty")
+    assert_eq(tab_of(update(dirty, act("proj:tab:repot", ""))), "repot")
+    assert_eq(tab_of(decode_fallback()), "all")
+}
+
+fn decode_fallback() -> editor.StateEnvelope {
+    encode(decode(editor.StateEnvelope(version: 1, json: r#"{"tab":"bogus"}"#)))
+}
+
+test "switching calls editor.switch_project and reports progress" {
+    mock editor.switch_project = |path| {
+        assert_eq(path, "/src/hub")
+        true
+    }
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "Switching to /src/hub…")
+        true
+    }
+    assert_eq(update(init(), act("proj:switch", "/src/hub")), init())
+}
+
+test "a refused switch is reported and an empty target never switches" {
+    mock editor.switch_project = |path| false
+    mock editor.set_status = |msg| {
+        assert(msg.starts_with("Could not switch") || msg.starts_with("Move the cursor"))
+        true
+    }
+    assert_eq(update(init(), act("proj:switch", "/gone")), init())
+    assert_eq(update(init(), act("proj:switch", "  ")), init())
+}
+
+test "view lists the active project first with branch badges and dirty dots" {
+    mock editor.projects_json = || SAMPLE
+    let v = view(init())
+    assert_eq(v.title, "Projects")
+    let rows = v.lines.filter(|l| l.action.is_some())
+    assert_eq(rows.map(|l| l.action.unwrap_or(editor.Action(name: "")).text_arg), ["/src/zeile", "/src/morrow", "/src/hub", "/home/me/notes"])
+    assert_eq(rows[0].text, "▸ zeile  main ●  /src/zeile")
+    assert_eq(rows[3].text, "  notes  /home/me/notes")
+    let metrics = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Metric)
+    assert_eq(metrics.map(|n| n.text), ["Projects", "Dirty", "Active"])
+    assert_eq(metrics.map(|n| n.detail), ["4", "2", "1"])
+    let badges = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Badge)
+    assert_eq(badges.map(|n| n.text), ["main", "●", "feat/json", "●", "main"])
+    let active = v.panel.nodes.filter(|n| n.id == "proj.item.0")
+    assert(active[0].active)
+    assert_eq(active[0].action, Some(editor.Action(name: "proj:switch", text_arg: "/src/zeile")))
+}
+
+test "dirty and repot tabs filter the list" {
+    mock editor.projects_json = || SAMPLE
+    let dirty = view(encode(ProjectsState(tab: "dirty")))
+    assert_eq(dirty.lines.filter(|l| l.action.is_some()).len(), 2)
+    let repot = view(encode(ProjectsState(tab: "repot")))
+    let names = repot.panel.nodes.filter(|n| n.id.starts_with("proj.item.")).map(|n| n.text)
+    assert_eq(names, ["zeile", "hub"])
+    let tabs = repot.panel.nodes.filter(|n| n.id.starts_with("proj.tab."))
+    assert_eq(tabs.map(|n| n.active), [false, false, true])
+    assert_eq(tabs.map(|n| n.detail), ["4", "2", "2"])
+}
+
+test "no projects and broken JSON render a helpful empty state" {
+    mock editor.projects_json = || "not json"
+    let v = view(init())
+    assert_eq(v.lines[1].text, "  No projects found. Run `repot list` to check.")
+    assert(v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Metric).all(|n| n.face == editor.Face::Muted))
+}
+
+fn many_projects(n: Int) -> String {
+    let mut out: List<editor.ProjectInfo> = []
+    for i in 0..n {
+        out.push(editor.ProjectInfo(
+            name: "project-" + i.to_string() + "-with-a-rather-long-descriptive-name",
+            path: "/very/long/path/to/the/projects/folder/project-" + i.to_string(),
+            branch: "feature/some-long-branch-name-" + i.to_string(),
+            dirty: i % 3 == 0,
+            active: i == 7,
+            source: "repot",
+        ))
+    }
+    out.to_json()
+}
+
+test "large project lists are capped and long strings truncated" {
+    mock editor.projects_json = || many_projects(150)
+    let v = view(init())
+    assert_eq(v.lines.filter(|l| l.action.is_some()).len(), MAX_ROWS)
+    assert_eq(v.lines[v.lines.len() - 1].text, "  … 90 more projects")
+    assert(v.panel.nodes.all(|n| n.text.char_len() <= MAX_PATH))
+    assert_eq(v.panel.nodes.filter(|n| n.id == "proj.item.0")[0].text, "project-7-with-a-rather-long-de…")
+}

@@ -37,6 +37,11 @@ pub const DIAGNOSTICS_MR: &str = include_str!("../plugins/diagnostics.mr");
 pub const GIT_STATUS_MR: &str = include_str!("../plugins/git_status.mr");
 pub const ORG_MODE_MR: &str = include_str!("../plugins/org_mode.mr");
 pub const VAULT_GRAPH_MR: &str = include_str!("../plugins/vault_graph.mr");
+pub const AGENT_STUDIO_MR: &str = include_str!("../plugins/agent_studio.mr");
+pub const PROJECTS_MR: &str = include_str!("../plugins/projects.mr");
+pub const TERMINAL_PANEL_MR: &str = include_str!("../plugins/terminal_panel.mr");
+pub const WRAPPED_MR: &str = include_str!("../plugins/wrapped.mr");
+pub const PLUGIN_MANAGER_MR: &str = include_str!("../plugins/plugin_manager.mr");
 
 /// Pure keymap preset modules. Each exports `pub fn keybindings() -> Map<String, String>`
 /// in `config.mr` keybinding syntax (`"C-s": "save"`, `"insert:C-a": "line_start"`),
@@ -71,6 +76,11 @@ pub const BUILTIN_PLUGINS: &[(&str, &str)] = &[
     ("git_status", GIT_STATUS_MR),
     ("org_mode", ORG_MODE_MR),
     ("vault_graph", VAULT_GRAPH_MR),
+    ("agent_studio", AGENT_STUDIO_MR),
+    ("projects", PROJECTS_MR),
+    ("terminal_panel", TERMINAL_PANEL_MR),
+    ("wrapped", WRAPPED_MR),
+    ("plugin_manager", PLUGIN_MANAGER_MR),
 ];
 
 /// Exports a plugin may define. `init`, `update`, and `view` are required; `work` and

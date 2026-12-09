@@ -18,7 +18,7 @@ use std::sync::Arc;
 use morrow::{HostError, HostValue};
 use serde::{Deserialize, Serialize};
 use zeile_core::{DocumentText, LineIdx};
-use zeile_protocol::{HostCodec, WorkRequest};
+use zeile_protocol::{HostCodec, STATS_PERIODS, StatsInfo, WorkRequest};
 
 // ---------------------------------------------------------------------------------------
 // Read side
@@ -95,7 +95,7 @@ impl BufferReadView for DocumentText {
     }
 }
 
-/// Everything the thirteen read externs can observe. Implementations must be a consistent,
+/// Everything the eighteen read externs can observe. Implementations must be a consistent,
 /// pinned view for the duration of one plugin run.
 pub trait HostDataProvider {
     fn buffer_id(&self) -> i64;
@@ -122,10 +122,59 @@ pub trait HostDataProvider {
     fn org_agenda_json(&self) -> Cow<'_, str> {
         Cow::Borrowed("[]")
     }
+    /// JSON `TerminalSnapshot` of the focused terminal. Defaults to
+    /// [`EMPTY_TERMINAL_SNAPSHOT_JSON`] (no terminal open).
+    fn terminal_snapshot_json(&self) -> Cow<'_, str> {
+        Cow::Borrowed(EMPTY_TERMINAL_SNAPSHOT_JSON)
+    }
+    /// JSON `List<ProjectInfo>`. Defaults to `"[]"`.
+    fn projects_json(&self) -> Cow<'_, str> {
+        Cow::Borrowed("[]")
+    }
+    /// JSON `AgentActivity`. Defaults to [`EMPTY_AGENT_ACTIVITY_JSON`].
+    fn agent_activity_json(&self) -> Cow<'_, str> {
+        Cow::Borrowed(EMPTY_AGENT_ACTIVITY_JSON)
+    }
+    /// JSON `StatsInfo` for `period`, always one of [`STATS_PERIODS`] (the broker maps
+    /// unknown periods to `"week"`). Defaults to [`empty_stats_json`].
+    fn stats_json(&self, period: &str) -> Cow<'_, str> {
+        Cow::Owned(empty_stats_json(period))
+    }
+    /// JSON `List<PluginRegistryEntry>`. Defaults to `"[]"`.
+    fn plugins_registry_json(&self) -> Cow<'_, str> {
+        Cow::Borrowed("[]")
+    }
 }
 
 /// `editor.vault_graph_json()` answer when no note index is available.
 pub const EMPTY_VAULT_GRAPH_JSON: &str = r#"{"nodes":[],"edges":[]}"#;
+
+/// `editor.terminal_snapshot_json()` answer when no terminal is open.
+pub const EMPTY_TERMINAL_SNAPSHOT_JSON: &str =
+    r#"{"cwd":"","shell":"","running":false,"exit_code":null,"lines":[],"detected_errors":[]}"#;
+
+/// `editor.agent_activity_json()` answer when no agent has run.
+pub const EMPTY_AGENT_ACTIVITY_JSON: &str =
+    r#"{"follow_enabled":false,"active_task_id":"","tasks":[]}"#;
+
+/// The period `editor.stats_json(period)` answers for: `period` itself when it is one of
+/// [`STATS_PERIODS`], otherwise `"week"`.
+pub fn stats_period(period: &str) -> &'static str {
+    STATS_PERIODS
+        .iter()
+        .find(|p| **p == period)
+        .copied()
+        .unwrap_or("week")
+}
+
+/// `editor.stats_json(period)` answer without any recorded usage.
+pub fn empty_stats_json(period: &str) -> String {
+    let stats = StatsInfo {
+        period: stats_period(period).to_owned(),
+        ..StatsInfo::default()
+    };
+    serde_json::to_string(&stats).unwrap_or_default()
+}
 
 /// Immutable editor state pinned for one or more plugin runs.
 #[derive(Clone)]
@@ -146,6 +195,17 @@ pub struct HostSnapshot {
     pub vault_graph_json: String,
     /// JSON `List<OrgTaskInfo>` for `editor.org_agenda_json`.
     pub org_agenda_json: String,
+    /// JSON `TerminalSnapshot` for `editor.terminal_snapshot_json`.
+    pub terminal_snapshot_json: String,
+    /// JSON `List<ProjectInfo>` for `editor.projects_json`.
+    pub projects_json: String,
+    /// JSON `AgentActivity` for `editor.agent_activity_json`.
+    pub agent_activity_json: String,
+    /// `period -> JSON StatsInfo` for `editor.stats_json`; a missing period answers
+    /// [`empty_stats_json`].
+    pub stats: BTreeMap<String, String>,
+    /// JSON `List<PluginRegistryEntry>` for `editor.plugins_registry_json`.
+    pub plugins_registry_json: String,
 }
 
 impl HostSnapshot {
@@ -163,6 +223,11 @@ impl HostSnapshot {
             git_diffs: BTreeMap::new(),
             vault_graph_json: EMPTY_VAULT_GRAPH_JSON.to_owned(),
             org_agenda_json: "[]".to_owned(),
+            terminal_snapshot_json: EMPTY_TERMINAL_SNAPSHOT_JSON.to_owned(),
+            projects_json: "[]".to_owned(),
+            agent_activity_json: EMPTY_AGENT_ACTIVITY_JSON.to_owned(),
+            stats: BTreeMap::new(),
+            plugins_registry_json: "[]".to_owned(),
         }
     }
 
@@ -194,6 +259,11 @@ impl fmt::Debug for HostSnapshot {
             .field("git_diffs", &self.git_diffs.keys().collect::<Vec<_>>())
             .field("vault_graph_bytes", &self.vault_graph_json.len())
             .field("org_agenda_bytes", &self.org_agenda_json.len())
+            .field("terminal_bytes", &self.terminal_snapshot_json.len())
+            .field("projects_bytes", &self.projects_json.len())
+            .field("agent_activity_bytes", &self.agent_activity_json.len())
+            .field("stats_periods", &self.stats.keys().collect::<Vec<_>>())
+            .field("plugins_registry_bytes", &self.plugins_registry_json.len())
             .finish_non_exhaustive()
     }
 }
@@ -242,6 +312,29 @@ impl HostDataProvider for HostSnapshot {
     fn org_agenda_json(&self) -> Cow<'_, str> {
         Cow::Borrowed(&self.org_agenda_json)
     }
+
+    fn terminal_snapshot_json(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.terminal_snapshot_json)
+    }
+
+    fn projects_json(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.projects_json)
+    }
+
+    fn agent_activity_json(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.agent_activity_json)
+    }
+
+    fn stats_json(&self, period: &str) -> Cow<'_, str> {
+        self.stats.get(period).map_or_else(
+            || Cow::Owned(empty_stats_json(period)),
+            |s| Cow::Borrowed(s.as_str()),
+        )
+    }
+
+    fn plugins_registry_json(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.plugins_registry_json)
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -281,7 +374,39 @@ pub enum QueuedWrite {
     GitCommit {
         message: String,
     },
+    /// Open a terminal in `cwd` (`""`: the project root) running `command` (`""`: a shell).
+    TerminalOpen {
+        cwd: String,
+        command: String,
+    },
+    /// Type `input` into the focused terminal.
+    TerminalSend {
+        input: String,
+    },
+    /// Make the project at absolute `path` the active workspace.
+    SwitchProject {
+        path: String,
+    },
+    /// One of [`AGENT_CONTROL_ACTIONS`] on task `task_id` with `payload`.
+    AgentControl {
+        action: String,
+        task_id: String,
+        payload: String,
+    },
+    /// One of [`PLUGIN_MANAGE_ACTIONS`] on `spec`.
+    PluginManage {
+        action: String,
+        spec: String,
+    },
 }
+
+/// Actions `editor.agent_control` accepts.
+pub const AGENT_CONTROL_ACTIONS: &[&str] = &[
+    "focus", "follow", "new_task", "stop", "approve", "reject", "retry",
+];
+
+/// Actions `editor.plugin_manage` accepts.
+pub const PLUGIN_MANAGE_ACTIONS: &[&str] = &["install", "update", "remove", "enable", "disable"];
 
 impl QueuedWrite {
     /// The qualified extern that produced this write.
@@ -296,6 +421,11 @@ impl QueuedWrite {
             Self::GitStage { .. } => "editor.git_stage",
             Self::GitUnstage { .. } => "editor.git_unstage",
             Self::GitCommit { .. } => "editor.git_commit",
+            Self::TerminalOpen { .. } => "editor.terminal_open",
+            Self::TerminalSend { .. } => "editor.terminal_send",
+            Self::SwitchProject { .. } => "editor.switch_project",
+            Self::AgentControl { .. } => "editor.agent_control",
+            Self::PluginManage { .. } => "editor.plugin_manage",
         }
     }
 }
@@ -341,6 +471,30 @@ pub enum PolicyViolation {
     },
     UnknownProjection(String),
     NegativeLine(i64),
+    /// A string argument contains a NUL byte.
+    ContainsNul {
+        extern_name: String,
+    },
+    /// A string argument is longer than the policy allows.
+    ArgumentTooLong {
+        extern_name: String,
+        bytes: usize,
+        limit: usize,
+    },
+    /// The `action` argument is not one the extern accepts.
+    UnknownAction {
+        extern_name: String,
+        action: String,
+    },
+    /// A path argument that must be absolute is relative or contains `..`.
+    NotAbsolute {
+        extern_name: String,
+        path: String,
+    },
+    /// An identifier argument contains whitespace or control characters.
+    InvalidCharacters {
+        extern_name: String,
+    },
 }
 
 impl fmt::Display for PolicyViolation {
@@ -370,6 +524,30 @@ impl fmt::Display for PolicyViolation {
             Self::EmptyArgument { extern_name } => write!(f, "{extern_name}: empty argument"),
             Self::UnknownProjection(kind) => write!(f, "unknown projection `{kind}`"),
             Self::NegativeLine(line) => write!(f, "negative line {line}"),
+            Self::ContainsNul { extern_name } => {
+                write!(f, "{extern_name}: argument contains a NUL byte")
+            }
+            Self::ArgumentTooLong {
+                extern_name,
+                bytes,
+                limit,
+            } => write!(
+                f,
+                "{extern_name}: argument is {bytes} bytes, limit is {limit}"
+            ),
+            Self::UnknownAction {
+                extern_name,
+                action,
+            } => write!(f, "{extern_name}: unknown action `{action}`"),
+            Self::NotAbsolute { extern_name, path } => {
+                write!(f, "{extern_name}: `{path}` is not a plain absolute path")
+            }
+            Self::InvalidCharacters { extern_name } => {
+                write!(
+                    f,
+                    "{extern_name}: argument contains whitespace or control characters"
+                )
+            }
         }
     }
 }
@@ -435,6 +613,12 @@ pub struct PluginBrokerPolicy {
     pub max_writes_per_call: usize,
     /// Maximum bytes of a status message, commit message, or work payload.
     pub max_message_bytes: usize,
+    /// Maximum bytes of `terminal_send` input or a `terminal_open` command.
+    pub max_terminal_input_bytes: usize,
+    /// Maximum bytes of a `terminal_open` cwd or a `switch_project` path.
+    pub max_path_bytes: usize,
+    /// Maximum bytes of a `plugin_manage` spec or an `agent_control` task id.
+    pub max_spec_bytes: usize,
 }
 
 impl Default for PluginBrokerPolicy {
@@ -445,6 +629,9 @@ impl Default for PluginBrokerPolicy {
             max_edit_bytes: 64 * 1024,
             max_writes_per_call: 256,
             max_message_bytes: 16 * 1024,
+            max_terminal_input_bytes: 4 * 1024,
+            max_path_bytes: 4 * 1024,
+            max_spec_bytes: 512,
         }
     }
 }
@@ -549,6 +736,82 @@ impl PluginBrokerPolicy {
         Ok(())
     }
 
+    fn check_text(
+        &self,
+        extern_name: &str,
+        text: &str,
+        limit: usize,
+    ) -> Result<(), PolicyViolation> {
+        if text.contains('\0') {
+            return Err(PolicyViolation::ContainsNul {
+                extern_name: extern_name.to_owned(),
+            });
+        }
+        if text.len() > limit {
+            return Err(PolicyViolation::ArgumentTooLong {
+                extern_name: extern_name.to_owned(),
+                bytes: text.len(),
+                limit,
+            });
+        }
+        Ok(())
+    }
+
+    fn check_non_empty(extern_name: &str, text: &str) -> Result<(), PolicyViolation> {
+        if text.trim().is_empty() {
+            return Err(PolicyViolation::EmptyArgument {
+                extern_name: extern_name.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn check_action(
+        extern_name: &str,
+        action: &str,
+        allowed: &[&str],
+    ) -> Result<(), PolicyViolation> {
+        if allowed.contains(&action) {
+            Ok(())
+        } else {
+            Err(PolicyViolation::UnknownAction {
+                extern_name: extern_name.to_owned(),
+                action: action.to_owned(),
+            })
+        }
+    }
+
+    /// A bounded identifier or spec: non-empty, no whitespace or control characters.
+    fn check_token(&self, extern_name: &str, token: &str) -> Result<(), PolicyViolation> {
+        self.check_text(extern_name, token, self.max_spec_bytes)?;
+        Self::check_non_empty(extern_name, token)?;
+        if token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(PolicyViolation::InvalidCharacters {
+                extern_name: extern_name.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// An absolute path with no `..` components, no NUL, and at most
+    /// [`Self::max_path_bytes`]. Projects and terminals may live outside the workspace, so
+    /// it is not resolved against the workspace root.
+    fn check_absolute(&self, extern_name: &str, path: &str) -> Result<(), PolicyViolation> {
+        self.check_text(extern_name, path, self.max_path_bytes)?;
+        Self::check_non_empty(extern_name, path)?;
+        let p = Path::new(path);
+        let plain = p.is_absolute()
+            && p.components()
+                .all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
+        if !plain {
+            return Err(PolicyViolation::NotAbsolute {
+                extern_name: extern_name.to_owned(),
+                path: path.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     /// Check `write` against the policy, given the writes already queued in this run.
     pub fn check(
         &self,
@@ -633,6 +896,50 @@ impl PluginBrokerPolicy {
                     });
                 }
                 self.check_message(name, &req.payload_json)?;
+            }
+            QueuedWrite::TerminalOpen { cwd, command } => {
+                // `""` means the project root; anything else must be a plain absolute path.
+                if !cwd.is_empty() {
+                    self.check_absolute(name, cwd)?;
+                }
+                self.check_text(name, command, self.max_terminal_input_bytes)?;
+            }
+            QueuedWrite::TerminalSend { input } => {
+                self.check_text(name, input, self.max_terminal_input_bytes)?;
+                if input.is_empty() {
+                    return Err(PolicyViolation::EmptyArgument {
+                        extern_name: name.to_owned(),
+                    });
+                }
+            }
+            QueuedWrite::SwitchProject { path } => self.check_absolute(name, path)?,
+            QueuedWrite::AgentControl {
+                action,
+                task_id,
+                payload,
+            } => {
+                Self::check_action(name, action, AGENT_CONTROL_ACTIONS)?;
+                if !task_id.is_empty() {
+                    self.check_token(name, task_id)?;
+                }
+                self.check_text(name, payload, self.max_message_bytes)?;
+                match action.as_str() {
+                    "follow" if payload != "on" && payload != "off" => {
+                        return Err(PolicyViolation::UnknownAction {
+                            extern_name: name.to_owned(),
+                            action: format!("follow {payload}"),
+                        });
+                    }
+                    "new_task" => Self::check_non_empty(name, payload)?,
+                    "focus" | "stop" | "approve" | "reject" | "retry" => {
+                        Self::check_non_empty(name, task_id)?;
+                    }
+                    _ => {}
+                }
+            }
+            QueuedWrite::PluginManage { action, spec } => {
+                Self::check_action(name, action, PLUGIN_MANAGE_ACTIONS)?;
+                self.check_token(name, spec)?;
             }
         }
         Ok(write)
@@ -729,6 +1036,14 @@ impl<'a> Broker<'a> {
             }
             "editor.vault_graph_json" => text(s.vault_graph_json()),
             "editor.org_agenda_json" => text(s.org_agenda_json()),
+            "editor.terminal_snapshot_json" => text(s.terminal_snapshot_json()),
+            "editor.projects_json" => text(s.projects_json()),
+            "editor.agent_activity_json" => text(s.agent_activity_json()),
+            "editor.stats_json" => {
+                let period: String = arg(name, args, 0)?;
+                text(s.stats_json(stats_period(&period)))
+            }
+            "editor.plugins_registry_json" => text(s.plugins_registry_json()),
             _ => return self.write(name, args).map(HostValue::Bool),
         };
         Ok(value)
@@ -800,6 +1115,21 @@ fn decode_write(
         "editor.git_unstage" => QueuedWrite::GitUnstage { path: string(0)? },
         "editor.git_commit" => QueuedWrite::GitCommit {
             message: string(0)?,
+        },
+        "editor.terminal_open" => QueuedWrite::TerminalOpen {
+            cwd: string(0)?,
+            command: string(1)?,
+        },
+        "editor.terminal_send" => QueuedWrite::TerminalSend { input: string(0)? },
+        "editor.switch_project" => QueuedWrite::SwitchProject { path: string(0)? },
+        "editor.agent_control" => QueuedWrite::AgentControl {
+            action: string(0)?,
+            task_id: string(1)?,
+            payload: string(2)?,
+        },
+        "editor.plugin_manage" => QueuedWrite::PluginManage {
+            action: string(0)?,
+            spec: string(1)?,
         },
         other => return Err(HostError::new(format!("unknown host call `{other}`"))),
     };
@@ -1059,6 +1389,177 @@ mod tests {
         let minimal = Minimal(Vec::new());
         assert_eq!(minimal.vault_graph_json(), EMPTY_VAULT_GRAPH_JSON);
         assert_eq!(minimal.org_agenda_json(), "[]");
+    }
+
+    #[test]
+    fn workbench_externs_answer_from_the_snapshot_with_safe_defaults() {
+        let policy = policy();
+        let text = |s: &str| HostValue::String(s.to_owned());
+        let answer = |snap: &HostSnapshot, name: &str, args: &[HostValue]| {
+            Broker::new(snap, &policy, WriteAccess::Denied)
+                .answer(name, args)
+                .unwrap()
+        };
+        let mut snap = HostSnapshot::default();
+        assert_eq!(
+            answer(&snap, "editor.terminal_snapshot_json", &[]),
+            text(EMPTY_TERMINAL_SNAPSHOT_JSON)
+        );
+        assert_eq!(answer(&snap, "editor.projects_json", &[]), text("[]"));
+        assert_eq!(
+            answer(&snap, "editor.agent_activity_json", &[]),
+            text(EMPTY_AGENT_ACTIVITY_JSON)
+        );
+        assert_eq!(
+            answer(&snap, "editor.plugins_registry_json", &[]),
+            text("[]")
+        );
+        let empty_month = answer(&snap, "editor.stats_json", &[text("month")]);
+        assert_eq!(empty_month, text(&empty_stats_json("month")));
+        let decoded: StatsInfo = serde_json::from_str(&empty_stats_json("month")).unwrap();
+        assert_eq!(decoded.period, "month");
+        assert_eq!(decoded.peak_hour, -1);
+
+        snap.stats
+            .insert("week".to_owned(), r#"{"period":"week"}"#.to_owned());
+        snap.projects_json = r#"[{"name":"a"}]"#.to_owned();
+        assert_eq!(
+            answer(&snap, "editor.stats_json", &[text("week")]),
+            text(r#"{"period":"week"}"#)
+        );
+        // Unknown periods answer like "week".
+        assert_eq!(
+            answer(&snap, "editor.stats_json", &[text("decade")]),
+            text(r#"{"period":"week"}"#)
+        );
+        assert_eq!(stats_period("quarter"), "quarter");
+        assert_eq!(stats_period(""), "week");
+        assert_eq!(
+            answer(&snap, "editor.projects_json", &[]),
+            text(&snap.projects_json)
+        );
+        // A malformed call traps instead of guessing.
+        assert!(
+            Broker::new(&snap, &policy, WriteAccess::Denied)
+                .answer("editor.stats_json", &[HostValue::Int(1)])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn workbench_writes_are_bounded_and_validated() {
+        let p = policy();
+        let snap = HostSnapshot::default();
+        let check = |w: QueuedWrite| p.check(&w, &[], &snap);
+        let s = |v: &str| v.to_owned();
+
+        assert_eq!(
+            check(QueuedWrite::TerminalOpen {
+                cwd: s(""),
+                command: s("")
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            check(QueuedWrite::TerminalOpen {
+                cwd: s("/src/zeile"),
+                command: s("cargo test")
+            }),
+            Ok(())
+        );
+        for cwd in ["src", "./src", "/src/../etc", "/a\0b"] {
+            assert!(
+                check(QueuedWrite::TerminalOpen {
+                    cwd: cwd.to_owned(),
+                    command: s("")
+                })
+                .is_err(),
+                "{cwd}"
+            );
+        }
+        assert_eq!(
+            check(QueuedWrite::TerminalSend {
+                input: s("clear\n")
+            }),
+            Ok(())
+        );
+        assert!(matches!(
+            check(QueuedWrite::TerminalSend { input: s("") }),
+            Err(PolicyViolation::EmptyArgument { .. })
+        ));
+        assert!(matches!(
+            check(QueuedWrite::TerminalSend { input: s("a\0b") }),
+            Err(PolicyViolation::ContainsNul { .. })
+        ));
+        assert!(matches!(
+            check(QueuedWrite::TerminalSend {
+                input: "x".repeat(4 * 1024 + 1)
+            }),
+            Err(PolicyViolation::ArgumentTooLong { limit: 4096, .. })
+        ));
+        assert_eq!(
+            check(QueuedWrite::TerminalSend {
+                input: "x".repeat(4 * 1024)
+            }),
+            Ok(())
+        );
+
+        assert_eq!(
+            check(QueuedWrite::SwitchProject {
+                path: s("/home/me/src/hub")
+            }),
+            Ok(())
+        );
+        for bad in ["", "hub", "../hub", "/a/../b", "/a/b\0"] {
+            assert!(
+                check(QueuedWrite::SwitchProject {
+                    path: bad.to_owned()
+                })
+                .is_err(),
+                "{bad}"
+            );
+        }
+
+        let agent = |action: &str, task: &str, payload: &str| {
+            check(QueuedWrite::AgentControl {
+                action: s(action),
+                task_id: s(task),
+                payload: s(payload),
+            })
+        };
+        assert_eq!(agent("focus", "t1", "/src/hub"), Ok(()));
+        assert_eq!(agent("follow", "", "on"), Ok(()));
+        assert_eq!(agent("new_task", "", "Write docs"), Ok(()));
+        assert!(matches!(
+            agent("delete_everything", "t1", ""),
+            Err(PolicyViolation::UnknownAction { .. })
+        ));
+        assert!(agent("follow", "", "maybe").is_err());
+        assert!(agent("new_task", "", "  ").is_err());
+        assert!(agent("stop", "", "").is_err());
+        assert!(matches!(
+            agent("stop", "t 1", ""),
+            Err(PolicyViolation::InvalidCharacters { .. })
+        ));
+
+        let manage = |action: &str, spec: &str| {
+            check(QueuedWrite::PluginManage {
+                action: s(action),
+                spec: s(spec),
+            })
+        };
+        assert_eq!(manage("install", "github:ada/todo_board"), Ok(()));
+        assert_eq!(manage("remove", "todo_board"), Ok(()));
+        assert!(matches!(
+            manage("publish", "x"),
+            Err(PolicyViolation::UnknownAction { .. })
+        ));
+        assert!(manage("install", "").is_err());
+        assert!(manage("install", "ada/x; rm -rf /").is_err());
+        assert!(matches!(
+            manage("install", &"a".repeat(513)),
+            Err(PolicyViolation::ArgumentTooLong { limit: 512, .. })
+        ));
     }
 
     #[test]

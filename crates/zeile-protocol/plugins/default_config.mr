@@ -9,11 +9,17 @@ import editor
 ///
 /// - `keymap` picks your base key bindings: `"helix"` (the default), `"neovim"`,
 ///   `"emacs"`, or `"doom"`. Entries in `keybindings` are applied on top of it.
+/// - `space i` opens the workbench panels: `a` Agent Studio, `p` Projects, `t` Terminal,
+///   `w` Wrapped, `m` Plugin Manager.
 /// - `theme` names one of the 40+ built-in themes (`"dark"`, `"light"`, ...) or a custom one.
 /// - `custom_themes` defines themes inline, for example
 ///   `custom_themes: [editor.ThemeDef(name: "midnight", bg: "#0b0d12", accent: "#ff9e64")]`
 ///   with `theme: "midnight"`. Unset colors keep the default palette. Standalone theme
 ///   files in `~/.config/zeile/themes/<name>.mr` export `pub fn theme() -> editor.ThemeDef`.
+/// - `agent_command` names the coding agent Agent Studio runs, as a program plus leading
+///   arguments, for example `agent_command: ["claude", "-p"]` or `["codex", "exec"]`. The
+///   host appends your prompt as one final argument and starts the program directly, never
+///   through `sh -c`, so no shell quoting applies. Empty (the default) disables agent runs.
 
 pub fn config() -> editor.EditorConfig {
     editor.EditorConfig(
@@ -25,6 +31,11 @@ pub fn config() -> editor.EditorConfig {
             "space g": "plugin.git_status",
             "space a": "plugin.org_mode",
             "space v b": "plugin.vault_graph",
+            "space i a": "plugin.agent_studio",
+            "space i p": "plugin.projects",
+            "space i t": "plugin.terminal_panel",
+            "space i w": "plugin.wrapped",
+            "space i m": "plugin.plugin_manager",
             "space p": "command_palette",
         ],
     )
@@ -38,11 +49,15 @@ test "defaults match the documented editor settings" {
     assert_eq(c.tab_width, 4)
     assert(c.show_line_numbers)
     assert(c.markdown_live_conceal)
-    assert_eq(c.plugins, ["outline", "diagnostics", "git_status", "org_mode", "vault_graph"])
+    assert_eq(c.plugins, [
+        "outline", "diagnostics", "git_status", "org_mode", "vault_graph",
+        "agent_studio", "projects", "terminal_panel", "wrapped", "plugin_manager",
+    ])
     assert_eq(c.keymap, "helix")
     assert(c.custom_themes.is_empty())
     assert(!c.minimal_chrome)
     assert_eq(c.zen_width, 780)
+    assert(c.agent_command.is_empty())
 }
 
 test "plugin bindings never clobber a built-in leader group" {
@@ -51,6 +66,11 @@ test "plugin bindings never clobber a built-in leader group" {
     assert(!c.keybindings.contains_key("space n"))
     assert(!c.keybindings.contains_key("space v"))
     assert_eq(c.keybindings.get("space v b"), Some("plugin.vault_graph"))
+    // `space i` groups the workbench panels; the core workbench keys stay untouched.
+    assert(!c.keybindings.contains_key("space i"))
+    for key in ["space T", "space P", "space A", "space F", "space W", "space h p"] {
+        assert(!c.keybindings.contains_key(key))
+    }
 }
 
 test "every built-in plugin has a leader binding" {

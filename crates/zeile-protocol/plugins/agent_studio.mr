@@ -1,0 +1,798 @@
+import editor
+import std.text as stdtext
+
+/// Agent Studio: watch coding agents work across projects, follow the active one live,
+/// jump to their edits, and start new tasks.
+///
+/// Actions (`update`):
+/// - `agent:tab:live`, `agent:tab:tasks`, `agent:tab:edits`, `agent:tab:log` switch views.
+/// - `agent:toggle_follow` turns Follow Agent on or off (the editor then tracks the active
+///   agent's file and line).
+/// - `agent:focus` focuses the task whose id is `text_arg` and switches to its project.
+/// - `agent:jump` moves to `text_arg` (a path) at zero-based line `int_arg`.
+/// - `agent:new_task` starts a task from the prompt in `text_arg`. With `int_arg: 1` and no
+///   text (the "+ Run Task" button) the host prompts and sends the text back.
+/// - `agent:stop` stops the task whose id is `text_arg`.
+///
+/// Built only on public externs and node kinds: any plugin can read
+/// `editor.agent_activity_json` and call `editor.agent_control` and `editor.switch_project`
+/// the same way.
+///
+/// Capabilities: reads coding-agent activity; writes through `editor.agent_control`,
+/// `editor.switch_project`, `editor.jump_to`, and `editor.set_status`.
+
+/// Upper bounds for rendered tasks, edits, and log lines.
+const MAX_TASKS = 40
+const MAX_EDITS = 40
+const MAX_LIVE_EDITS = 6
+const MAX_LOG = 40
+
+const MAX_TITLE = 56
+const MAX_PATH = 48
+const MAX_SUMMARY = 64
+/// Edit rows in the side panel: the summary is cut short so the file name keeps its room.
+const MAX_ROW_SUMMARY = 20
+const MAX_LOG_LINE = 120
+
+record StudioState {
+    tab: String,
+}
+
+// --- State ------------------------------------------------------------------------------
+
+fn is_tab(t: String) -> Bool {
+    t == "live" || t == "tasks" || t == "edits" || t == "log"
+}
+
+fn default_state() -> StudioState {
+    StudioState(tab: "live")
+}
+
+fn encode(st: StudioState) -> editor.StateEnvelope {
+    editor.StateEnvelope(version: 1, json: st.to_json())
+}
+
+fn decode(env: editor.StateEnvelope) -> StudioState {
+    let parsed: Result<StudioState, String> = env.json.parse_json()
+    match parsed {
+        Ok(st) => if is_tab(st.tab) { st } else { default_state() },
+        Err(_) => default_state(),
+    }
+}
+
+pub fn init() -> editor.StateEnvelope {
+    encode(default_state())
+}
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    let st = decode(state)
+    match ev {
+        editor.Event::Action(a) => apply_action(st, a),
+        _ => encode(st),
+    }
+}
+
+fn status(msg: String) {
+    let _ = editor.set_status(msg)
+}
+
+fn apply_action(st: StudioState, a: editor.Action) -> editor.StateEnvelope {
+    if let Some(tab) = a.name.strip_prefix("agent:tab:") {
+        return if is_tab(tab) { encode(StudioState(tab: tab)) } else { encode(st) }
+    }
+    match a.name {
+        "agent:toggle_follow" => toggle_follow(),
+        "agent:focus" => focus(a.text_arg),
+        "agent:jump" => {
+            if a.text_arg.is_empty() {
+                status("Move the cursor to an edit to jump to it")
+            } else {
+                let _ = editor.jump_to(a.text_arg, a.int_arg)
+            }
+        },
+        "agent:new_task" => new_task(a.text_arg),
+        "agent:stop" => stop(a.text_arg),
+        _ => {},
+    }
+    encode(st)
+}
+
+fn toggle_follow() {
+    let on = !host_activity().follow_enabled
+    let ok = editor.agent_control("follow", "", if on { "on" } else { "off" })
+    if !ok {
+        status("Could not change Follow Agent")
+    } else if on {
+        status("Following the active agent")
+    } else {
+        status("Stopped following the agent")
+    }
+}
+
+fn find_task(id: String) -> Option<editor.AgentTask> {
+    if id.is_empty() {
+        return None
+    }
+    host_activity().tasks.find(|t| t.id == id)
+}
+
+fn focus(id: String) {
+    let Some(task) = find_task(id) else {
+        status("Move the cursor to a task to focus it")
+        return
+    }
+    if !editor.agent_control("focus", task.id, task.project_path) {
+        status("Could not focus " + short(task.title, MAX_TITLE))
+        return
+    }
+    if !task.project_path.is_empty() {
+        let _ = editor.switch_project(task.project_path)
+    }
+    status("Focused " + short(task.title, MAX_TITLE) + " in " + project_name(task))
+}
+
+fn new_task(prompt: String) {
+    let text = prompt.trim()
+    if text.is_empty() {
+        status("Describe the task for the agent")
+        return
+    }
+    let ok = editor.agent_control("new_task", "", text)
+    status(if ok { "Starting agent task: " + short(text, MAX_TITLE) } else { "Could not start the agent task" })
+}
+
+fn stop(id: String) {
+    let Some(task) = find_task(id) else {
+        status("Move the cursor to a task to stop it")
+        return
+    }
+    let ok = editor.agent_control("stop", task.id, "")
+    status(if ok { "Stopping " + short(task.title, MAX_TITLE) + "…" } else { "Could not stop " + short(task.title, MAX_TITLE) })
+}
+
+// --- Data -------------------------------------------------------------------------------
+
+fn no_activity() -> editor.AgentActivity {
+    editor.AgentActivity(follow_enabled: false, active_task_id: "", tasks: [])
+}
+
+fn host_activity() -> editor.AgentActivity {
+    let raw = editor.agent_activity_json()
+    if raw.trim().is_empty() {
+        return no_activity()
+    }
+    let parsed: Result<editor.AgentActivity, String> = raw.parse_json()
+    parsed.unwrap_or(no_activity())
+}
+
+/// The focused task, else the first running one, else none.
+fn active_task(a: editor.AgentActivity) -> Option<editor.AgentTask> {
+    match a.tasks.find(|t| t.id == a.active_task_id && !t.id.is_empty()) {
+        Some(t) => Some(t),
+        None => a.tasks.find(|t| t.status == "running"),
+    }
+}
+
+fn added(t: editor.AgentTask) -> Int {
+    t.recent_edits.fold(0, |acc, e| acc + e.added.max(0))
+}
+
+fn removed(t: editor.AgentTask) -> Int {
+    t.recent_edits.fold(0, |acc, e| acc + e.removed.max(0))
+}
+
+/// Running first, then waiting, queued, failed, done; stable by project and title.
+fn status_rank(s: String) -> String {
+    match s {
+        "running" => "0",
+        "waiting" => "1",
+        "queued" => "2",
+        "failed" => "3",
+        _ => "4",
+    }
+}
+
+// --- Rendering --------------------------------------------------------------------------
+
+/// A UTF-8-safe byte prefix of `s` of at most `max` bytes.
+fn byte_prefix(s: String, max: Int) -> String {
+    if s.byte_len() <= max {
+        return s
+    }
+    let mut end = max
+    while end > max - 4 {
+        if let Some(head) = s.slice(0, end) {
+            return head
+        }
+        end = end - 1
+    }
+    ""
+}
+
+fn short(s: String, max: Int) -> String {
+    stdtext.truncate(byte_prefix(s, max * 4), max, "…")
+}
+
+fn one_line(s: String, max: Int) -> String {
+    short(byte_prefix(s, max * 4).replace("\r", "").replace("\n", " ").replace("\t", "  "), max)
+}
+
+fn project_name(t: editor.AgentTask) -> String {
+    short(if t.project.is_empty() { t.project_path } else { t.project }, 24)
+}
+
+fn title_of(t: editor.AgentTask) -> String {
+    one_line(if t.title.trim().is_empty() { "(untitled task)" } else { t.title }, MAX_TITLE)
+}
+
+fn status_face(s: String) -> editor.Face {
+    match s {
+        "running" => editor.Face::Accent,
+        "waiting" => editor.Face::Warning,
+        "done" => editor.Face::Success,
+        "failed" => editor.Face::Error,
+        _ => editor.Face::Muted,
+    }
+}
+
+fn diffstat(a: Int, r: Int) -> String {
+    "+" + a.to_string() + " −" + r.to_string()
+}
+
+fn location(path: String, line: Int) -> String {
+    short(path, MAX_PATH) + ":" + (line + 1).to_string()
+}
+
+/// The file name of `path` (`src/config.rs` -> `config.rs`).
+fn file_name(path: String) -> String {
+    match path.split("/").filter(|c| !c.is_empty()).last() {
+        Some(name) => name,
+        None => path,
+    }
+}
+
+/// A compact `file.rs:42` location for narrow panel rows.
+fn short_location(path: String, line: Int) -> String {
+    short(file_name(path), 32) + ":" + (line + 1).to_string()
+}
+
+fn focus_action(t: editor.AgentTask) -> editor.Action {
+    editor.Action(name: "agent:focus", text_arg: t.id)
+}
+
+fn jump_action(path: String, line: Int) -> editor.Action {
+    editor.Action(name: "agent:jump", int_arg: line, text_arg: path)
+}
+
+fn tab_label(tab: String) -> String {
+    match tab {
+        "tasks" => "Tasks",
+        "edits" => "Edits",
+        "log" => "Log",
+        _ => "Live",
+    }
+}
+
+fn tab_button(tab: String, active: String) -> editor.UiNode {
+    editor.UiNode(
+        id: "agent.tab." + tab,
+        kind: editor.NodeKind::Button,
+        text: tab_label(tab),
+        active: tab == active,
+        face: if tab == active { editor.Face::Accent } else { editor.Face::Default },
+        action: Some(editor.Action(name: "agent:tab:" + tab)),
+    )
+}
+
+fn badge(id: String, text: String, face: editor.Face) -> editor.UiNode {
+    editor.UiNode(id: id, kind: editor.NodeKind::Badge, text: text, face: face)
+}
+
+fn muted(id: String, text: String) -> editor.UiNode {
+    editor.UiNode(id: id, kind: editor.NodeKind::Text, text: text, face: editor.Face::Muted)
+}
+
+fn metric(id: String, label: String, n: Int, face: editor.Face) -> editor.UiNode {
+    editor.UiNode(id: id, kind: editor.NodeKind::Metric, text: label, detail: n.to_string(), face: if n > 0 { face } else { editor.Face::Muted })
+}
+
+/// An edit row: the file name and line on the left (never squeezed to `src/…`), the diff
+/// stat and a short summary on the right.
+fn edit_button(id: String, e: editor.AgentEdit) -> editor.UiNode {
+    let summary = one_line(e.summary, MAX_ROW_SUMMARY)
+    editor.UiNode(
+        id: id,
+        kind: editor.NodeKind::Button,
+        text: short_location(e.path, e.line),
+        detail: if summary.is_empty() { diffstat(e.added, e.removed) } else { diffstat(e.added, e.removed) + " · " + summary },
+        action: Some(jump_action(e.path, e.line)),
+    )
+}
+
+fn styled(text: String, face: editor.Face) -> editor.GenLine {
+    editor.GenLine(text: text, spans: [editor.Span(start: 0, end: text.byte_len(), face: face)])
+}
+
+/// Nodes and generated lines under construction.
+record Out {
+    nodes: List<editor.UiNode>,
+    roots: List<Int>,
+    lines: List<editor.GenLine>,
+}
+
+fn push_root(o: Out, node: editor.UiNode) -> Out {
+    let mut out = o
+    out.roots.push(out.nodes.len())
+    out.nodes.push(node)
+    out
+}
+
+/// A section root whose children are `kids` (already built after it).
+fn close_section(o: Out, sec: Int, kids: List<Int>) -> Out {
+    let mut out = o
+    out.nodes[sec] = editor.UiNode(..out.nodes[sec], children: kids)
+    out
+}
+
+fn live(o: Out, a: editor.AgentActivity) -> Out {
+    let mut out = o
+    let Some(t) = active_task(a) else {
+        out = push_root(out, muted("agent.live.empty", "No agent is working right now"))
+        out.lines.push(styled("  No agent is working right now", editor.Face::Muted))
+        return out
+    }
+    let here = if t.active_file.is_empty() { "idle" } else { location(t.active_file, t.active_line) }
+    // The hero names where the agent is; project, status, diff, and agent live in the
+    // badge row right below it, so neither repeats the other.
+    out = push_root(out, editor.UiNode(
+        id: "agent.hero",
+        kind: editor.NodeKind::HeroCard,
+        text: title_of(t),
+        detail: if t.active_file.is_empty() { "No active file" } else { "Active: " + here },
+        face: status_face(t.status),
+        action: Some(focus_action(t)),
+    ))
+    let row = out.nodes.len()
+    out = push_root(out, editor.UiNode(id: "agent.live.badges", kind: editor.NodeKind::Row, children: [row + 1, row + 2, row + 3, row + 4]))
+    out.nodes.push(badge("agent.live.project", project_name(t), editor.Face::Keyword))
+    out.nodes.push(badge("agent.live.status", t.status, status_face(t.status)))
+    out.nodes.push(badge("agent.live.diff", diffstat(added(t), removed(t)), editor.Face::DiffAdd))
+    out.nodes.push(badge("agent.live.agent", short(t.agent, 16), editor.Face::Muted))
+    out.lines.push(editor.GenLine(..styled("▸ " + title_of(t), status_face(t.status)), section: "live", action: Some(focus_action(t))))
+    out.lines.push(editor.GenLine(text: "  " + project_name(t) + " · " + t.status + " · " + here, depth: 1, section: "live"))
+    if !t.active_file.is_empty() {
+        out.lines.push(editor.GenLine(
+            ..styled("  Following: " + here, editor.Face::Accent),
+            depth: 1,
+            section: "live",
+            action: Some(jump_action(t.active_file, t.active_line)),
+        ))
+    }
+
+    let edits = t.recent_edits.slice(0, MAX_LIVE_EDITS)
+    if !edits.is_empty() {
+        let sec = out.nodes.len()
+        out = push_root(out, editor.UiNode(id: "agent.live.edits", kind: editor.NodeKind::Section, text: "Recent edits", detail: t.recent_edits.len().to_string()))
+        let mut kids: List<Int> = []
+        for i, e in edits {
+            kids.push(out.nodes.len())
+            out.nodes.push(edit_button("agent.live.edit." + i.to_string(), e))
+            out.lines.push(editor.GenLine(text: "  " + location(e.path, e.line) + "  " + diffstat(e.added, e.removed), depth: 1, section: "live", action: Some(jump_action(e.path, e.line))))
+        }
+        out = close_section(out, sec, kids)
+    }
+    out
+}
+
+fn tasks(o: Out, a: editor.AgentActivity, active_id: String) -> Out {
+    let mut out = o
+    let sorted = a.tasks.sort_by_key(|t| project_name(t) + "\u{0}" + status_rank(t.status) + t.title)
+    let names = sorted.map(|t| project_name(t))
+    let shown = sorted.slice(0, MAX_TASKS)
+    let mut current = ""
+    let mut sec = -1
+    let mut kids: List<Int> = []
+    for i, t in shown {
+        let project = names[i]
+        if sec < 0 || project != current {
+            if sec >= 0 {
+                out = close_section(out, sec, kids)
+            }
+            current = project
+            kids = []
+            sec = out.nodes.len()
+            let count = names.filter(|n| n == project).len()
+            out = push_root(out, editor.UiNode(id: "agent.project." + i.to_string(), kind: editor.NodeKind::Section, text: project, detail: count.to_string()))
+            out.lines.push(editor.GenLine(..styled(project, editor.Face::Heading), section: "tasks"))
+        }
+        let key = i.to_string()
+        let row = out.nodes.len()
+        kids.push(row)
+        out.nodes.push(editor.UiNode(id: "agent.task.row." + key, kind: editor.NodeKind::Row, children: [row + 1, row + 2]))
+        out.nodes.push(badge("agent.task.status." + key, t.status, status_face(t.status)))
+        out.nodes.push(editor.UiNode(
+            id: "agent.task." + key,
+            kind: editor.NodeKind::Button,
+            text: title_of(t),
+            detail: short(t.agent, 16) + " · " + diffstat(added(t), removed(t)),
+            active: t.id == active_id,
+            face: if t.id == active_id { editor.Face::Accent } else { editor.Face::Default },
+            action: Some(focus_action(t)),
+        ))
+        let status_text = "[" + t.status + "]"
+        let text = "  " + status_text + " " + title_of(t)
+        out.lines.push(editor.GenLine(
+            text: text,
+            spans: [editor.Span(start: 2, end: 2 + status_text.byte_len(), face: status_face(t.status))],
+            depth: 1,
+            section: "tasks",
+            action: Some(focus_action(t)),
+        ))
+    }
+    if sec >= 0 {
+        out = close_section(out, sec, kids)
+    }
+    let hidden = sorted.len() - shown.len()
+    if hidden > 0 {
+        out = push_root(out, muted("agent.tasks.more", "… " + hidden.to_string() + " more tasks"))
+        out.lines.push(styled("  … " + hidden.to_string() + " more tasks", editor.Face::Muted))
+    }
+    out
+}
+
+fn edits(o: Out, a: editor.AgentActivity) -> Out {
+    let mut out = o
+    let mut n = 0
+    let mut total = 0
+    let sec = out.nodes.len()
+    out = push_root(out, editor.UiNode(id: "agent.edits", kind: editor.NodeKind::Section, text: "Recent edits"))
+    let mut kids: List<Int> = []
+    for t in a.tasks {
+        total = total + t.recent_edits.len()
+        for e in t.recent_edits {
+            if n >= MAX_EDITS {
+                break
+            }
+            kids.push(out.nodes.len())
+            out.nodes.push(edit_button("agent.edit." + n.to_string(), e))
+            let loc = location(e.path, e.line)
+            out.lines.push(editor.GenLine(
+                text: "  " + loc + "  " + diffstat(e.added, e.removed) + "  " + project_name(t),
+                spans: [editor.Span(start: 2, end: 2 + loc.byte_len(), face: editor.Face::Accent)],
+                depth: 1,
+                section: "edits",
+                action: Some(jump_action(e.path, e.line)),
+            ))
+            n = n + 1
+        }
+    }
+    if total > n {
+        kids.push(out.nodes.len())
+        out.nodes.push(muted("agent.edits.more", "… " + (total - n).to_string() + " more edits"))
+    }
+    if total == 0 {
+        kids.push(out.nodes.len())
+        out.nodes.push(muted("agent.edits.empty", "No edits yet"))
+        out.lines.push(styled("  No edits yet", editor.Face::Muted))
+    }
+    let mut closed = close_section(out, sec, kids)
+    closed.nodes[sec] = editor.UiNode(..closed.nodes[sec], detail: total.to_string())
+    closed
+}
+
+fn log(o: Out, a: editor.AgentActivity) -> Out {
+    let mut out = o
+    let Some(t) = active_task(a) else {
+        out = push_root(out, muted("agent.log.empty", "No active task"))
+        out.lines.push(styled("  No active task", editor.Face::Muted))
+        return out
+    }
+    let entries = t.log.slice((t.log.len() - MAX_LOG).max(0), t.log.len())
+    let sec = out.nodes.len()
+    out = push_root(out, editor.UiNode(id: "agent.log", kind: editor.NodeKind::Section, text: title_of(t), detail: t.log.len().to_string() + " lines"))
+    let mut kids: List<Int> = []
+    for i, line in entries {
+        let text = one_line(line, MAX_LOG_LINE)
+        kids.push(out.nodes.len())
+        out.nodes.push(editor.UiNode(id: "agent.log." + i.to_string(), kind: editor.NodeKind::Text, text: text, face: editor.Face::Code))
+        out.lines.push(editor.GenLine(..styled(text, editor.Face::Code), depth: 1, section: "log"))
+    }
+    if entries.is_empty() {
+        kids.push(out.nodes.len())
+        out.nodes.push(muted("agent.log.none", "No log output yet"))
+    }
+    close_section(out, sec, kids)
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    let st = decode(state)
+    let a = host_activity()
+    let running = a.tasks.filter(|t| t.status == "running").len()
+    let waiting = a.tasks.filter(|t| t.status == "waiting").len()
+    let done = a.tasks.filter(|t| t.status == "done").len()
+    let active_id = match active_task(a) {
+        Some(t) => t.id,
+        None => "",
+    }
+    let follow = if a.follow_enabled { "ON" } else { "OFF" }
+
+    let nodes = [
+        editor.UiNode(id: "agent.header", kind: editor.NodeKind::Header, text: "Agent Studio", detail: running.to_string() + " running", face: editor.Face::Accent),
+        editor.UiNode(id: "agent.tabs", kind: editor.NodeKind::Row, children: [2, 3, 4, 5]),
+        tab_button("live", st.tab),
+        tab_button("tasks", st.tab),
+        tab_button("edits", st.tab),
+        tab_button("log", st.tab),
+        editor.UiNode(id: "agent.controls", kind: editor.NodeKind::Row, children: [7, 8]),
+        editor.UiNode(
+            id: "agent.follow",
+            kind: editor.NodeKind::Button,
+            text: "Follow Agent: " + follow,
+            detail: "f",
+            active: a.follow_enabled,
+            face: if a.follow_enabled { editor.Face::Success } else { editor.Face::Default },
+            action: Some(editor.Action(name: "agent:toggle_follow", int_arg: 1)),
+        ),
+        editor.UiNode(
+            id: "agent.new",
+            kind: editor.NodeKind::Button,
+            text: "+ Run Task",
+            detail: "n",
+            face: editor.Face::Accent,
+            action: Some(editor.Action(name: "agent:new_task", int_arg: 1)),
+        ),
+        editor.UiNode(id: "agent.metrics", kind: editor.NodeKind::Row, children: [10, 11, 12]),
+        metric("agent.metric.running", "Running", running, editor.Face::Accent),
+        metric("agent.metric.waiting", "Waiting", waiting, editor.Face::Warning),
+        metric("agent.metric.done", "Done", done, editor.Face::Success),
+    ]
+    let head = "Agent Studio: " + tab_label(st.tab) + "    Follow " + follow
+    let mut out = Out(nodes: nodes, roots: [0, 1, 6, 9], lines: [styled(head, editor.Face::Heading)])
+    if a.tasks.is_empty() {
+        out = push_root(out, muted("agent.empty", "No agent tasks yet. Start one with + Run Task."))
+        out.lines.push(styled("  No agent tasks yet. Press n to run one.", editor.Face::Muted))
+    } else {
+        out = match st.tab {
+            "tasks" => tasks(out, a, active_id),
+            "edits" => edits(out, a),
+            "log" => log(out, a),
+            _ => live(out, a),
+        }
+    }
+
+    editor.PluginView(
+        title: "Agent Studio",
+        mode_name: "agent-studio",
+        lines: out.lines,
+        panel: editor.UiDocument(roots: out.roots, nodes: out.nodes),
+        keys: [
+            "f": editor.Action(name: "agent:toggle_follow", int_arg: 1),
+            "n": editor.Action(name: "agent:new_task", int_arg: 1),
+            "s": editor.Action(name: "agent:stop"),
+            "1": editor.Action(name: "agent:tab:live"),
+            "2": editor.Action(name: "agent:tab:tasks"),
+            "3": editor.Action(name: "agent:tab:edits"),
+            "4": editor.Action(name: "agent:tab:log"),
+        ],
+    )
+}
+
+// --- Tests ------------------------------------------------------------------------------
+
+const ACTIVITY = r#"{
+    "follow_enabled": false,
+    "active_task_id": "t2",
+    "tasks": [
+        {
+            "id": "t1", "project": "hub", "project_path": "/src/hub", "title": "Sync repos",
+            "agent": "codex", "status": "done", "active_file": "", "active_line": 0,
+            "recent_edits": [{"path": "docs/sync.md", "line": 3, "added": 4, "removed": 1, "summary": "Document sync"}],
+            "log": ["done"]
+        },
+        {
+            "id": "t2", "project": "zeile", "project_path": "/src/zeile", "title": "Add wrapped stats",
+            "agent": "claude", "status": "running", "active_file": "src/stats.rs", "active_line": 41,
+            "recent_edits": [
+                {"path": "src/stats.rs", "line": 41, "added": 30, "removed": 2, "summary": "Add the stats store"},
+                {"path": "src/lib.rs", "line": 9, "added": 1, "removed": 0, "summary": ""}
+            ],
+            "log": ["reading src/lib.rs", "editing\tsrc/stats.rs\r", "running cargo test"]
+        },
+        {
+            "id": "t3", "project": "zeile", "project_path": "/src/zeile", "title": "Fix flaky test",
+            "agent": "claude", "status": "waiting", "active_file": "", "active_line": 0,
+            "recent_edits": [], "log": []
+        }
+    ]
+}"#
+
+fn ev(name: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name: name))
+}
+
+fn ev_text(name: String, text: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name: name, text_arg: text))
+}
+
+fn node(v: editor.PluginView, id: String) -> editor.UiNode {
+    v.panel.nodes.filter(|n| n.id == id)[0]
+}
+
+test "tabs switch views and unknown tabs are ignored" {
+    assert_eq(decode(init()).tab, "live")
+    let t = update(init(), ev("agent:tab:tasks"))
+    assert_eq(decode(t).tab, "tasks")
+    assert_eq(decode(update(t, ev("agent:tab:nope"))).tab, "tasks")
+    assert_eq(decode(update(t, ev("agent:tab:log"))).tab, "log")
+}
+
+test "follow toggles through editor.agent_control" {
+    mock editor.agent_activity_json = || ACTIVITY
+    mock editor.agent_control = |action, task_id, payload| {
+        assert_eq(action, "follow")
+        assert_eq(task_id, "")
+        assert_eq(payload, "on")
+        true
+    }
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "Following the active agent")
+        true
+    }
+    assert_eq(update(init(), ev("agent:toggle_follow")), init())
+}
+
+test "focusing a task focuses it and switches to its project" {
+    mock editor.agent_activity_json = || ACTIVITY
+    mock editor.agent_control = |action, task_id, payload| {
+        assert_eq(action, "focus")
+        assert_eq(task_id, "t1")
+        assert_eq(payload, "/src/hub")
+        true
+    }
+    mock editor.switch_project = |path| {
+        assert_eq(path, "/src/hub")
+        true
+    }
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "Focused Sync repos in hub")
+        true
+    }
+    assert_eq(update(init(), ev_text("agent:focus", "t1")), init())
+}
+
+test "focusing an unknown task never calls agent_control" {
+    mock editor.agent_activity_json = || ACTIVITY
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "Move the cursor to a task to focus it")
+        true
+    }
+    assert_eq(update(init(), ev_text("agent:focus", "ghost")), init())
+    assert_eq(update(init(), ev("agent:focus")), init())
+}
+
+test "edits jump to their file and line" {
+    mock editor.jump_to = |path, line| {
+        assert_eq(path, "src/stats.rs")
+        assert_eq(line, 41)
+        true
+    }
+    let hit = editor.Event::Action(editor.Action(name: "agent:jump", int_arg: 41, text_arg: "src/stats.rs"))
+    assert_eq(update(init(), hit), init())
+}
+
+test "new tasks need a prompt and stop needs a known task" {
+    mock editor.agent_activity_json = || ACTIVITY
+    mock editor.agent_control = |action, task_id, payload| {
+        assert((action == "new_task" && task_id == "" && payload == "Write docs") || (action == "stop" && task_id == "t2"))
+        true
+    }
+    mock editor.set_status = |msg| true
+    assert_eq(update(init(), ev_text("agent:new_task", "  Write docs ")), init())
+    assert_eq(update(init(), editor.Event::Action(editor.Action(name: "agent:new_task", int_arg: 1))), init())
+    assert_eq(update(init(), ev_text("agent:stop", "t2")), init())
+    assert_eq(update(init(), ev_text("agent:stop", "src/stats.rs")), init())
+}
+
+test "the live tab shows a hero card for the active task" {
+    mock editor.agent_activity_json = || ACTIVITY
+    let v = view(init())
+    let hero = node(v, "agent.hero")
+    assert_eq(hero.kind, editor.NodeKind::HeroCard)
+    assert_eq(hero.text, "Add wrapped stats")
+    assert_eq(hero.detail, "Active: src/stats.rs:42")
+    let badges = v.panel.nodes.filter(|n| n.id.starts_with("agent.live.") && n.kind == editor.NodeKind::Badge).map(|n| n.text)
+    assert_eq(badges, ["zeile", "running", "+31 −2", "claude"])
+    assert(badges.all(|b| !hero.detail.contains(b)))
+    assert_eq(hero.face, editor.Face::Accent)
+    assert_eq(hero.action, Some(editor.Action(name: "agent:focus", text_arg: "t2")))
+    assert_eq(node(v, "agent.follow").text, "Follow Agent: OFF")
+    assert_eq(node(v, "agent.new").action, Some(editor.Action(name: "agent:new_task", int_arg: 1)))
+    let edits = v.panel.nodes.filter(|n| n.id.starts_with("agent.live.edit."))
+    assert_eq(edits.map(|n| n.text), ["stats.rs:42", "lib.rs:10"])
+    assert_eq(edits[0].detail, "+30 −2 · Add the stats store")
+    assert_eq(edits[1].action, Some(editor.Action(name: "agent:jump", int_arg: 9, text_arg: "src/lib.rs")))
+    let metrics = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Metric).map(|n| n.detail)
+    assert_eq(metrics, ["1", "1", "1"])
+}
+
+test "edit rows keep the file name and cut the summary instead" {
+    let e = editor.AgentEdit(path: "crates/zeile-protocol/src/config.rs", line: 31, added: 15, removed: 3, summary: "Skip comments when parsing the config header")
+    let row = edit_button("x", e)
+    assert_eq(row.text, "config.rs:32")
+    assert(row.detail.starts_with("+15 −3 · Skip comments"))
+    assert(row.detail.char_len() <= "+15 −3 · ".char_len() + MAX_ROW_SUMMARY)
+    assert_eq(row.action, Some(editor.Action(name: "agent:jump", int_arg: 31, text_arg: "crates/zeile-protocol/src/config.rs")))
+    assert_eq(file_name("README.md"), "README.md")
+    assert_eq(file_name("docs/"), "docs")
+}
+
+test "an active task without a file says so in the hero card" {
+    mock editor.agent_activity_json = || r#"{"follow_enabled":false,"active_task_id":"t3","tasks":[{"id":"t3","project":"zeile","project_path":"/src/zeile","title":"Fix flaky test","agent":"claude","status":"waiting","active_file":"","active_line":0,"recent_edits":[],"log":[]}]}"#
+    assert_eq(node(view(init()), "agent.hero").detail, "No active file")
+}
+
+test "the tasks tab groups tasks by project, running first" {
+    mock editor.agent_activity_json = || ACTIVITY
+    let v = view(encode(StudioState(tab: "tasks")))
+    let sections = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Section).map(|n| n.text)
+    assert_eq(sections, ["hub", "zeile"])
+    let tasks = v.panel.nodes.filter(|n| n.id.starts_with("agent.task.") && n.kind == editor.NodeKind::Button)
+    assert_eq(tasks.map(|n| n.text), ["Sync repos", "Add wrapped stats", "Fix flaky test"])
+    assert_eq(tasks.map(|n| n.active), [false, true, false])
+    let lines = v.lines.filter(|l| l.action.is_some()).map(|l| l.text)
+    assert_eq(lines, ["  [done] Sync repos", "  [running] Add wrapped stats", "  [waiting] Fix flaky test"])
+}
+
+test "edits and log tabs list edits across tasks and the active log" {
+    mock editor.agent_activity_json = || ACTIVITY
+    let e = view(encode(StudioState(tab: "edits")))
+    assert_eq(node(e, "agent.edits").detail, "3")
+    assert_eq(e.lines.filter(|l| l.section == "edits").map(|l| l.text), [
+        "  docs/sync.md:4  +4 −1  hub",
+        "  src/stats.rs:42  +30 −2  zeile",
+        "  src/lib.rs:10  +1 −0  zeile",
+    ])
+    let l = view(encode(StudioState(tab: "log")))
+    assert_eq(l.lines.filter(|x| x.section == "log").map(|x| x.text), ["reading src/lib.rs", "editing  src/stats.rs", "running cargo test"])
+}
+
+test "no tasks renders an empty state and follow ON when enabled" {
+    mock editor.agent_activity_json = || r#"{"follow_enabled":true,"active_task_id":"","tasks":[]}"#
+    let v = view(init())
+    assert_eq(node(v, "agent.empty").text, "No agent tasks yet. Start one with + Run Task.")
+    assert_eq(node(v, "agent.follow").text, "Follow Agent: ON")
+    assert(node(v, "agent.follow").active)
+}
+
+fn busy(n: Int) -> String {
+    let mut tasks: List<editor.AgentTask> = []
+    for i in 0..n {
+        let mut edits: List<editor.AgentEdit> = []
+        for k in 0..4 {
+            edits.push(editor.AgentEdit(path: "src/m" + k.to_string() + ".rs", line: k, added: k, removed: 1, summary: "edit"))
+        }
+        tasks.push(editor.AgentTask(
+            id: "t" + i.to_string(),
+            project: "p" + (i % 5).to_string(),
+            project_path: "/p/" + (i % 5).to_string(),
+            title: "Task " + i.to_string(),
+            agent: "claude",
+            status: if i % 2 == 0 { "running" } else { "done" },
+            active_file: "src/a.rs",
+            active_line: i,
+            recent_edits: edits,
+            log: ["a", "b"],
+        ))
+    }
+    editor.AgentActivity(follow_enabled: true, active_task_id: "t3", tasks: tasks).to_json()
+}
+
+test "large task boards are capped" {
+    mock editor.agent_activity_json = || busy(60)
+    let t = view(encode(StudioState(tab: "tasks")))
+    assert_eq(t.panel.nodes.filter(|n| n.id.starts_with("agent.task.") && n.kind == editor.NodeKind::Button).len(), MAX_TASKS)
+    assert_eq(node(t, "agent.tasks.more").text, "… 20 more tasks")
+    let e = view(encode(StudioState(tab: "edits")))
+    assert_eq(e.lines.filter(|l| l.section == "edits").len(), MAX_EDITS)
+    assert_eq(node(e, "agent.edits.more").text, "… 200 more edits")
+}

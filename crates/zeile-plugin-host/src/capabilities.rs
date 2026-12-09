@@ -198,9 +198,11 @@ impl CapabilityLockfile {
         self.plugins.remove(name)
     }
 
-    /// First-run seeding: approve each embedded first-party plugin (`outline`,
-    /// `diagnostics`, `git_status`, `org_mode`, `vault_graph`) that has no lockfile entry yet, with exactly the externs
-    /// its current source reaches. Returns the names that were seeded.
+    /// First-run seeding: approve each embedded first-party plugin
+    /// ([`zeile_protocol::BUILTIN_PLUGINS`]: `outline`, `diagnostics`, `git_status`,
+    /// `org_mode`, `vault_graph`, `agent_studio`, `projects`, `terminal_panel`, `wrapped`,
+    /// `plugin_manager`) that has no lockfile entry yet, with exactly the externs its current
+    /// source reaches. Returns the names that were seeded.
     ///
     /// Existing entries are left alone ([`Self::approve_if_missing`]): when an upgrade makes
     /// a built-in reach more externs than its entry approved, the supervisor asks the user

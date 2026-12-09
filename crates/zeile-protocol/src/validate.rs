@@ -17,6 +17,8 @@ pub const MAX_LINE_DEPTH: usize = 32;
 pub const MAX_GRAPH_NODES: usize = 256;
 /// Most knowledge-graph edges a [`UiDocument`] may carry.
 pub const MAX_GRAPH_EDGES: usize = 1024;
+/// Most [`crate::UiNode::values`] a node may carry (a [`NodeKind::Sparkline`] of 90 days).
+pub const MAX_SPARKLINE_VALUES: usize = 90;
 
 /// Why a [`UiDocument`] was rejected. Indices refer to [`UiDocument::nodes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,11 +60,17 @@ pub enum UiDocumentError {
         depth: usize,
         max: usize,
     },
-    /// A leaf kind (`Text`, `Metric`, `Button`, `Badge`, `Divider`, `Meter`) lists
-    /// children; only `Header`, `Section`, `Row`, and `Col` may have them.
+    /// A leaf kind (`Text`, `Metric`, `Button`, `Badge`, `Divider`, `Meter`, `Sparkline`,
+    /// `HeroCard`) lists children; only `Header`, `Section`, `Row`, and `Col` may have them.
     LeafWithChildren {
         index: usize,
         kind: NodeKind,
+    },
+    /// A node carries more than [`MAX_SPARKLINE_VALUES`] `values`.
+    TooManyValues {
+        index: usize,
+        count: usize,
+        max: usize,
     },
     TooManyGraphNodes {
         count: usize,
@@ -119,6 +127,9 @@ impl fmt::Display for UiDocumentError {
                 "node {index} is a {} and cannot have children",
                 kind.name()
             ),
+            Self::TooManyValues { index, count, max } => {
+                write!(f, "node {index} has {count} values; the limit is {max}")
+            }
             Self::TooManyGraphNodes { count, max } => {
                 write!(f, "graph has {count} nodes; the limit is {max}")
             }
@@ -144,7 +155,8 @@ impl std::error::Error for UiDocumentError {}
 impl UiDocument {
     /// Check that the arena forms a bounded forest: unique non-empty ids, valid indices,
     /// no cycles, every node reachable from exactly one parent or root, depth at most
-    /// [`MAX_UI_DEPTH`], and at most [`MAX_UI_NODES`] nodes. The knowledge graph is checked
+    /// [`MAX_UI_DEPTH`], at most [`MAX_UI_NODES`] nodes, children only on container kinds,
+    /// and at most [`MAX_SPARKLINE_VALUES`] values per node. The knowledge graph is checked
     /// by [`Self::validate_graph`].
     pub fn validate(&self) -> Result<(), UiDocumentError> {
         self.validate_graph()?;
@@ -231,6 +243,13 @@ impl UiDocument {
                 return Err(UiDocumentError::LeafWithChildren {
                     index: parent,
                     kind: node.kind,
+                });
+            }
+            if node.values.len() > MAX_SPARKLINE_VALUES {
+                return Err(UiDocumentError::TooManyValues {
+                    index: parent,
+                    count: node.values.len(),
+                    max: MAX_SPARKLINE_VALUES,
                 });
             }
         }
@@ -611,6 +630,58 @@ mod tests {
                 kind: NodeKind::Meter
             })
         );
+    }
+
+    #[test]
+    fn sparklines_and_hero_cards_are_bounded_leaves() {
+        let spark = UiNode::sparkline("s", "Activity", vec![1, 2, 3], "6 min", Face::Accent);
+        let hero = UiNode::hero_card("h", "42h", "12-day streak", Face::Accent)
+            .with_action(crate::abi::Action::new("open"));
+        assert!(!NodeKind::Sparkline.is_container() && !NodeKind::HeroCard.is_container());
+        assert_eq!(hero.action.as_ref().map(|a| a.name.as_str()), Some("open"));
+        let mut d = doc(&[0], vec![node("col", &[1, 2]), spark, hero]);
+        assert_eq!(d.validate(), Ok(()));
+
+        d.nodes[1].values = vec![5; MAX_SPARKLINE_VALUES];
+        assert_eq!(d.validate(), Ok(()));
+        d.nodes[1].values.push(5);
+        assert_eq!(
+            d.validate(),
+            Err(UiDocumentError::TooManyValues {
+                index: 1,
+                count: MAX_SPARKLINE_VALUES + 1,
+                max: MAX_SPARKLINE_VALUES
+            })
+        );
+        d.nodes[1].values.clear();
+
+        d.nodes[0].children = vec![2];
+        d.nodes[2].children = vec![1];
+        assert_eq!(
+            d.validate(),
+            Err(UiDocumentError::LeafWithChildren {
+                index: 2,
+                kind: NodeKind::HeroCard
+            })
+        );
+    }
+
+    #[test]
+    fn sparkline_fractions_clamp_any_plugin_numbers() {
+        let s = |values: Vec<i64>, max| UiNode {
+            max,
+            ..UiNode::sparkline("s", "", values, "", Face::Default)
+        };
+        assert_eq!(s(vec![0, 5, 10], 0).sparkline_fractions(), [0.0, 0.5, 1.0]);
+        assert_eq!(
+            s(vec![-4, 20, 5], 10).sparkline_fractions(),
+            [0.0, 1.0, 0.5]
+        );
+        assert_eq!(s(vec![0, -1], 0).sparkline_fractions(), [0.0, 0.0]);
+        assert!(s(Vec::new(), 0).sparkline_fractions().is_empty());
+        let huge = s(vec![i64::MAX, i64::MIN, 1], 0).sparkline_fractions();
+        assert!((huge[0] - 1.0).abs() < f32::EPSILON);
+        assert!(huge[1].abs() < f32::EPSILON);
     }
 
     #[test]

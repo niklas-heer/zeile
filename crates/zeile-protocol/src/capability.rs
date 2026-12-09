@@ -25,23 +25,51 @@ pub enum CapabilityKind {
     GitMutate,
     /// Queue slow background work.
     AsyncWork,
+    /// Read terminal output, its working directory, and detected errors.
+    ReadTerminal,
+    /// Read coding-agent tasks, their edits, and their logs.
+    ReadAgent,
+    /// Read local usage statistics.
+    ReadStats,
+    /// Open terminals and type commands into them.
+    Terminal,
+    /// Switch the active project.
+    Projects,
+    /// Start, focus, follow, and steer coding agents.
+    Agent,
+    /// Install, update, remove, enable, or disable plugins and themes.
+    ManagePlugins,
 }
 
 impl CapabilityKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 13] = [
         Self::ReadBuffer,
         Self::ReadWorkspaceMetadata,
+        Self::ReadTerminal,
+        Self::ReadAgent,
+        Self::ReadStats,
         Self::Navigate,
         Self::EditBuffer,
         Self::GitMutate,
         Self::AsyncWork,
+        Self::Terminal,
+        Self::Projects,
+        Self::Agent,
+        Self::ManagePlugins,
     ];
 
-    /// Whether this capability changes editor or repository state.
+    /// Whether this capability changes editor, repository, or machine state.
     pub const fn is_write(self) -> bool {
         matches!(
             self,
-            Self::Navigate | Self::EditBuffer | Self::GitMutate | Self::AsyncWork
+            Self::Navigate
+                | Self::EditBuffer
+                | Self::GitMutate
+                | Self::AsyncWork
+                | Self::Terminal
+                | Self::Projects
+                | Self::Agent
+                | Self::ManagePlugins
         )
     }
 
@@ -54,6 +82,13 @@ impl CapabilityKind {
             Self::EditBuffer => "Edit files",
             Self::GitMutate => "Change git",
             Self::AsyncWork => "Run background work",
+            Self::ReadTerminal => "Read the terminal",
+            Self::ReadAgent => "Read coding-agent activity",
+            Self::ReadStats => "Read your usage statistics",
+            Self::Terminal => "Run terminal commands",
+            Self::Projects => "Switch projects",
+            Self::Agent => "Control coding agents",
+            Self::ManagePlugins => "Manage plugins",
         }
     }
 
@@ -64,7 +99,7 @@ impl CapabilityKind {
                 "Can read the text, path, and cursor position of the file you are editing."
             }
             Self::ReadWorkspaceMetadata => {
-                "Can read symbols, diagnostics, git status, diffs, note links, and Org tasks that Zeile has already computed."
+                "Can read symbols, diagnostics, git status, diffs, note links, Org tasks, your project list, and installed plugins that Zeile has already computed."
             }
             Self::Navigate => {
                 "Can move your cursor, open files, switch views, and show status messages."
@@ -73,6 +108,23 @@ impl CapabilityKind {
             Self::GitMutate => "Can stage, unstage, and commit changes in your git repository.",
             Self::AsyncWork => {
                 "Can ask Zeile to run slow work, such as refreshing git status, in the background."
+            }
+            Self::ReadTerminal => {
+                "Can read recent terminal output, which may include anything a command printed."
+            }
+            Self::ReadAgent => {
+                "Can read coding-agent tasks, the files they edit, and their logs, across projects."
+            }
+            Self::ReadStats => {
+                "Can read the coding statistics Zeile keeps on this machine, such as hours and languages."
+            }
+            Self::Terminal => {
+                "Can open terminals and run commands in them, with your user's permissions."
+            }
+            Self::Projects => "Can switch Zeile to another project on this machine.",
+            Self::Agent => "Can start, focus, follow, stop, and approve coding-agent tasks.",
+            Self::ManagePlugins => {
+                "Can install, update, remove, enable, and disable plugins and themes."
             }
         }
     }
@@ -174,6 +226,31 @@ pub const EDITOR_EXTERNS: &[ExternCapability] = &[
         "read Org-mode headings, TODO states, and schedule dates across the workspace",
     ),
     ext(
+        "editor.terminal_snapshot_json",
+        CapabilityKind::ReadTerminal,
+        "read terminal output and detected errors",
+    ),
+    ext(
+        "editor.projects_json",
+        CapabilityKind::ReadWorkspaceMetadata,
+        "list your local projects with their branches and changes",
+    ),
+    ext(
+        "editor.agent_activity_json",
+        CapabilityKind::ReadAgent,
+        "read coding-agent tasks, edits, and logs",
+    ),
+    ext(
+        "editor.stats_json",
+        CapabilityKind::ReadStats,
+        "read local coding statistics",
+    ),
+    ext(
+        "editor.plugins_registry_json",
+        CapabilityKind::ReadWorkspaceMetadata,
+        "list installed plugins and themes",
+    ),
+    ext(
         "editor.propose_edit",
         CapabilityKind::EditBuffer,
         "change the text of open files",
@@ -213,6 +290,31 @@ pub const EDITOR_EXTERNS: &[ExternCapability] = &[
         "editor.git_commit",
         CapabilityKind::GitMutate,
         "create git commits",
+    ),
+    ext(
+        "editor.terminal_open",
+        CapabilityKind::Terminal,
+        "open terminals and run commands",
+    ),
+    ext(
+        "editor.terminal_send",
+        CapabilityKind::Terminal,
+        "type into the terminal",
+    ),
+    ext(
+        "editor.switch_project",
+        CapabilityKind::Projects,
+        "switch the active project",
+    ),
+    ext(
+        "editor.agent_control",
+        CapabilityKind::Agent,
+        "start, focus, follow, and steer coding agents",
+    ),
+    ext(
+        "editor.plugin_manage",
+        CapabilityKind::ManagePlugins,
+        "install, update, and remove plugins and themes",
     ),
 ];
 

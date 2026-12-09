@@ -485,6 +485,19 @@ pub enum CommandId {
     OpenVaultGraph,
     /// Opens the Org agenda.
     OpenOrgAgenda,
+    // Terminal, projects, agents, stats, and plugins (v0.4); all host-handled.
+    /// Shows or hides the integrated terminal.
+    ToggleTerminal,
+    /// Opens the multi-project switcher (`repot` checkouts).
+    OpenProjects,
+    /// Shows or hides the agent studio.
+    ToggleAgentMode,
+    /// Toggles live follow of the agent's edits.
+    ToggleAgentFollow,
+    /// Opens Zeile Wrapped, the editing stats view.
+    OpenWrapped,
+    /// Opens the plugin manager.
+    OpenPluginManager,
 }
 
 static COMMANDS: &[(&str, CommandId, &str)] = &[
@@ -762,6 +775,32 @@ static COMMANDS: &[(&str, CommandId, &str)] = &[
     ("org_demote", CommandId::OrgDemote, "Demote heading"),
     ("open_vault_graph", CommandId::OpenVaultGraph, "Vault graph"),
     ("open_org_agenda", CommandId::OpenOrgAgenda, "Org agenda"),
+    (
+        "toggle_terminal",
+        CommandId::ToggleTerminal,
+        "Toggle terminal",
+    ),
+    ("open_projects", CommandId::OpenProjects, "Switch project"),
+    (
+        "toggle_agent_mode",
+        CommandId::ToggleAgentMode,
+        "Toggle agent studio",
+    ),
+    (
+        "toggle_agent_follow",
+        CommandId::ToggleAgentFollow,
+        "Toggle live follow of agent edits",
+    ),
+    (
+        "open_wrapped",
+        CommandId::OpenWrapped,
+        "Zeile Wrapped stats",
+    ),
+    (
+        "open_plugin_manager",
+        CommandId::OpenPluginManager,
+        "Plugin manager",
+    ),
 ];
 
 /// Helix command names accepted as aliases.
@@ -815,6 +854,16 @@ static ALIASES: &[(&str, &str)] = &[
     ("vault_graph", "open_vault_graph"),
     ("agenda", "open_org_agenda"),
     ("org_agenda", "open_org_agenda"),
+    ("terminal", "toggle_terminal"),
+    ("projects", "open_projects"),
+    ("agent", "toggle_agent_mode"),
+    ("agent_studio", "toggle_agent_mode"),
+    ("agent_follow", "toggle_agent_follow"),
+    ("follow_agent", "toggle_agent_follow"),
+    ("wrapped", "open_wrapped"),
+    ("stats", "open_wrapped"),
+    ("plugins", "open_plugin_manager"),
+    ("plugin_manager", "open_plugin_manager"),
 ];
 
 /// User-facing commands for the command palette, grouped by category.
@@ -843,6 +892,8 @@ static PALETTE_COMMANDS: &[CommandId] = &[
     CommandId::CycleGlobalFolds,
     CommandId::OpenVaultGraph,
     CommandId::OpenOrgAgenda,
+    CommandId::ToggleTerminal,
+    CommandId::OpenWrapped,
     CommandId::CommandMode,
     // Window
     CommandId::SplitVertical,
@@ -874,7 +925,10 @@ static PALETTE_COMMANDS: &[CommandId] = &[
     CommandId::OpenInspector,
     CommandId::ReloadConfig,
     // Plugin
+    CommandId::OpenPluginManager,
     CommandId::ReloadPlugins,
+    CommandId::ToggleAgentMode,
+    CommandId::ToggleAgentFollow,
     // Editing
     CommandId::Undo,
     CommandId::Redo,
@@ -895,6 +949,7 @@ static PALETTE_COMMANDS: &[CommandId] = &[
     CommandId::OrgPromote,
     CommandId::OrgDemote,
     // Navigation
+    CommandId::OpenProjects,
     CommandId::DocStart,
     CommandId::DocEnd,
     CommandId::FollowLink,
@@ -1023,7 +1078,8 @@ impl CommandId {
             | Self::FlipSelection
             | Self::NormalMode
             | Self::SelectMode
-            | Self::FollowLink => "Navigation",
+            | Self::FollowLink
+            | Self::OpenProjects => "Navigation",
             Self::InsertBefore
             | Self::InsertAfter
             | Self::InsertLineStart
@@ -1062,7 +1118,9 @@ impl CommandId {
             | Self::ToggleFoldAtCursor
             | Self::CycleGlobalFolds
             | Self::OpenVaultGraph
-            | Self::OpenOrgAgenda => "View",
+            | Self::OpenOrgAgenda
+            | Self::ToggleTerminal
+            | Self::OpenWrapped => "View",
             Self::ClosePane
             | Self::SplitHorizontal
             | Self::SplitVertical
@@ -1088,7 +1146,10 @@ impl CommandId {
             Self::OpenPluginBuffer(_)
             | Self::OpenPluginPanel(_)
             | Self::ReloadPlugins
-            | Self::PluginKeyAction(_) => "Plugin",
+            | Self::PluginKeyAction(_)
+            | Self::ToggleAgentMode
+            | Self::ToggleAgentFollow
+            | Self::OpenPluginManager => "Plugin",
             Self::OpenInspector | Self::ReloadConfig => "Debug",
             Self::Save
             | Self::SaveAll
@@ -1154,6 +1215,12 @@ impl CommandId {
                 | Self::OrgDemote
                 | Self::OpenVaultGraph
                 | Self::OpenOrgAgenda
+                | Self::ToggleTerminal
+                | Self::OpenProjects
+                | Self::ToggleAgentMode
+                | Self::ToggleAgentFollow
+                | Self::OpenWrapped
+                | Self::OpenPluginManager
         )
     }
 }
@@ -1467,6 +1534,26 @@ fn notes_leader_bindings() -> Vec<(&'static str, KeyAction)> {
     ]
 }
 
+/// Terminal, project, agent, stats, and plugin bindings shared by the
+/// Space-leader homes (Helix, Neovim, Doom), bound in Normal mode.
+fn workbench_leader_bindings() -> Vec<(&'static str, KeyAction)> {
+    use CommandId as C;
+    vec![
+        ("C-`", cmd(C::ToggleTerminal)),
+        ("space T", cmd(C::ToggleTerminal)),
+        ("space P", cmd(C::OpenProjects)),
+        ("space A", cmd(C::ToggleAgentMode)),
+        ("space F", cmd(C::ToggleAgentFollow)),
+        ("space W", cmd(C::OpenWrapped)),
+        ("space h p", cmd(C::OpenPluginManager)),
+    ]
+}
+
+/// The terminal toggle that also works while typing, in every home.
+fn terminal_insert_bindings() -> Vec<(&'static str, KeyAction)> {
+    vec![("C-`", cmd(CommandId::ToggleTerminal))]
+}
+
 const NORMAL_SELECT: &[Mode] = &[Mode::Normal, Mode::Select];
 const EMACS_MODES: &[Mode] = &[Mode::Normal, Mode::Insert, Mode::Select];
 
@@ -1612,8 +1699,11 @@ impl Keymap {
             ("space h d", cmd(C::OpenInspector)),
             ("space h r", cmd(C::ReloadConfig)),
         ];
-        let normal: Vec<(&str, KeyAction)> =
-            normal.into_iter().chain(notes_leader_bindings()).collect();
+        let normal: Vec<(&str, KeyAction)> = normal
+            .into_iter()
+            .chain(notes_leader_bindings())
+            .chain(workbench_leader_bindings())
+            .collect();
         let window: Vec<(&str, CommandId)> = vec![
             ("v", C::SplitVertical),
             ("s", C::SplitHorizontal),
@@ -1667,6 +1757,7 @@ impl Keymap {
             ("C-S-p", cmd(C::OpenCommandPalette)),
         ];
         km.bind_table(&[Mode::Insert], &insert);
+        km.bind_table(&[Mode::Insert], &terminal_insert_bindings());
         km
     }
 
@@ -1791,6 +1882,7 @@ impl Keymap {
             ("C-S-p", cmd(C::OpenCommandPalette)),
         ];
         km.bind_table(&[Mode::Insert], &insert);
+        km.bind_table(&[Mode::Insert], &terminal_insert_bindings());
         km.label_table(&[Mode::Insert], &[("C-x", "Completion")]);
         km
     }
@@ -1825,6 +1917,7 @@ impl Keymap {
         ];
         km.bind_table(&[Mode::Normal], &leader);
         km.bind_table(&[Mode::Normal], &notes_leader_bindings());
+        km.bind_table(&[Mode::Normal], &workbench_leader_bindings());
         km.label_table(
             &[Mode::Normal],
             &[
@@ -1890,9 +1983,12 @@ impl Keymap {
             ("space h r", cmd(C::ReloadConfig)),
             ("space h t", cmd(C::OpenThemePicker)),
             ("space q q", cmd(C::Quit)),
+            // Doom's projectile prefix.
+            ("space p p", cmd(C::OpenProjects)),
         ];
         km.bind_table(&[Mode::Normal], &leader);
         km.bind_table(&[Mode::Normal], &notes_leader_bindings());
+        km.bind_table(&[Mode::Normal], &workbench_leader_bindings());
         km.bind_table(
             &[Mode::Select, Mode::Insert],
             &[("A-x", cmd(C::OpenCommandPalette))],
@@ -1913,6 +2009,7 @@ impl Keymap {
                 ("space n", "notes"),
                 ("space v", "vault"),
                 ("space q", "quit"),
+                ("space p", "project"),
             ],
         );
         km
@@ -2001,6 +2098,14 @@ impl Keymap {
             ("C-c b", plugin_panel("vault_graph")),
             ("C-c f", cmd(C::ToggleFoldAtCursor)),
             ("S-tab", cmd(C::CycleGlobalFolds)),
+            // Terminal, projects, agents, stats, and plugins
+            ("C-`", cmd(C::ToggleTerminal)),
+            ("C-c T", cmd(C::ToggleTerminal)),
+            ("C-x p", cmd(C::OpenProjects)),
+            ("C-c A", cmd(C::ToggleAgentMode)),
+            ("C-c F", cmd(C::ToggleAgentFollow)),
+            ("C-c W", cmd(C::OpenWrapped)),
+            ("C-h p", cmd(C::OpenPluginManager)),
         ];
         km.bind_table(EMACS_MODES, &chords);
         km.label_table(
@@ -2008,7 +2113,7 @@ impl Keymap {
             &[
                 ("C-x", "File / Window"),
                 ("C-h", "Help / Debug"),
-                ("C-c", "Notes / Org"),
+                ("C-c", "Notes / Tools"),
             ],
         );
 
@@ -4410,7 +4515,13 @@ impl Workspace {
             | C::OrgPromote
             | C::OrgDemote
             | C::OpenVaultGraph
-            | C::OpenOrgAgenda) => self.host(host),
+            | C::OpenOrgAgenda
+            | C::ToggleTerminal
+            | C::OpenProjects
+            | C::ToggleAgentMode
+            | C::ToggleAgentFollow
+            | C::OpenWrapped
+            | C::OpenPluginManager) => self.host(host),
         }
     }
 }

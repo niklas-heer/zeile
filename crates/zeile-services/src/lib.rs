@@ -9,16 +9,28 @@
 //! - [`org`]: an Org-mode agenda scanner.
 //! - [`hub`]: [`ServiceHub`], which runs everything on background threads and
 //!   tags buffer-bound replies with `(BufferId, Revision)`.
+//! - [`stats`]: a local, privacy-first SQLite activity store and the Wrapped report.
+//! - [`omarchy`]: the live Omarchy system theme.
+//! - [`projects`]: multi-project discovery through `repot` and Git.
+//! - [`terminal`]: an interactive PTY terminal with ANSI parsing and error links.
+//! - [`agent`]: agent activity across projects and the follow model.
+//! - [`plugin_manager`]: Git-repository plugin and theme installs and scaffolding.
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
 
+pub mod agent;
 pub mod git;
 pub mod hub;
 pub mod lsp;
+pub mod omarchy;
 pub mod org;
+pub mod plugin_manager;
+pub mod projects;
 pub mod search;
+pub mod stats;
 pub mod syntax;
+pub mod terminal;
 pub mod vault;
 pub mod watcher;
 
@@ -29,6 +41,9 @@ mod test_support;
 /// e.g. to wake the UI event loop.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
+pub use agent::{
+    AgentActivitySnapshot, AgentEdit, AgentTask, MAX_LOG_LINES, MAX_RECENT_EDITS, diff_line_summary,
+};
 pub use git::{
     GitDiffOutput, GitStatusItem, GutterChange, compute_gutter_diff, git_commit, git_diff_file,
     git_head_file, git_repo_root, git_stage, git_status, git_unstage,
@@ -40,17 +55,41 @@ pub use lsp::{
     default_server_for_language, path_to_file_uri, path_to_uri, read_rpc_message, uri_to_path,
     write_rpc_message,
 };
+pub use omarchy::{
+    OmarchyTheme, load_omarchy_theme, load_omarchy_theme_from, normalize_hex, omarchy_state_dir,
+    omarchy_theme_generation, parse_omarchy_colors_toml,
+};
 pub use org::{
     MAX_ORG_FILE_BYTES, MAX_ORG_FILES, ORG_CLOSED_STATES, ORG_OPEN_STATES, OrgAgendaItem,
     org_agenda_to_json, scan_org_agenda, scan_org_text,
+};
+pub use plugin_manager::{
+    InstalledExtension, MANIFEST_FILE, PLUGIN_TEMPLATE, PluginManifest, RESERVED_BUILTIN_NAMES,
+    THEME_TEMPLATE, install_extension_from_git, installed_plugin_entry, is_reserved_builtin_name,
+    list_installed_extensions, normalize_repo_spec, parse_plugin_manifest, remove_extension,
+    scaffold_plugin_project, scaffold_theme_project, update_extension_from_git, validate_name,
+};
+pub use projects::{
+    MAX_PROJECTS, ProjectInfo, discover_projects, discover_projects_with, find_git_dir,
+    parse_repot_json, projects_to_json, read_branch, repot_paths,
 };
 pub use search::{
     FileIndex, MIN_QUALITY_WORD_CHARS, MIN_SCORE_PER_CHAR, PickerCandidate, SearchHit,
     fuzzy_match_with_indices, workspace_grep,
 };
+pub use stats::{
+    ActivityEvent, DAILY_ACTIVITY_DAYS, DailyActivity, StatBucket, StatsPeriod, StatsStore,
+    TOP_BUCKETS, WrappedReport, civil_day, default_stats_path,
+};
 pub use syntax::{
     ExtractedSymbol, SyntaxEngine, SyntaxSpan, SyntaxTokenKind, lex_markdown_line, lex_morrow_line,
     lex_org_line, org_outline, org_symbols,
+};
+pub use terminal::{
+    AnsiSpan, KILL_HUP_GRACE, KILL_TERM_GRACE, MAX_TERM_COLS, MAX_TERM_LINE_CHARS,
+    MAX_TERM_RETAINED_CELLS, MAX_TERM_ROWS, MIN_TERM_COLS, SCROLLBACK_LINES, TerminalBuffer,
+    TerminalErrorLink, TerminalLine, TerminalSession, TerminalSnapshot, default_shell,
+    detect_error_links, interactive_shell_args, strip_ansi,
 };
 pub use vault::{
     BacklinkHit, MAX_NOTE_BYTES, MAX_SNIPPET_CHARS, MAX_VAULT_NOTES, VaultEdge, VaultGraph,

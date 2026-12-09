@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use zeile_plugin_host::{CapabilityLockfile, HostSnapshot, PluginBrokerPolicy, PluginSupervisor};
 use zeile_protocol::{
-    DiagnosticInfo, DiagnosticSeverity, GitDiff, GitFileStatus, GitStatusEntry, SymbolInfo,
-    json_payload,
+    AgentActivity, AgentEdit, AgentTask, DiagnosticInfo, DiagnosticSeverity, GitDiff,
+    GitFileStatus, GitStatusEntry, PluginRegistryEntry, ProjectInfo, StatAmount, StatsInfo,
+    SymbolInfo, TerminalError, TerminalLine, TerminalSnapshot, json_payload,
 };
 
 pub const BUFFER: &[&str] = &[
@@ -77,6 +78,134 @@ pub fn snapshot() -> HostSnapshot {
         })
         .unwrap(),
     )]);
+    snap
+}
+
+/// [`snapshot`] plus workbench data for the terminal, projects, agent, stats, and plugin
+/// manager externs, serialized from the Rust ABI mirrors.
+pub fn workbench_snapshot() -> HostSnapshot {
+    let mut snap = snapshot();
+    snap.terminal_snapshot_json = json_payload(&TerminalSnapshot {
+        cwd: "/work/repo".to_owned(),
+        shell: "zsh".to_owned(),
+        running: false,
+        exit_code: Some(101),
+        lines: [
+            "   Compiling parser",
+            "error[E0599]: no method `parse`",
+            "  --> src/parser.rs:5:9",
+        ]
+        .map(|text| TerminalLine {
+            text: text.to_owned(),
+        })
+        .to_vec(),
+        detected_errors: vec![TerminalError {
+            path: "src/parser.rs".to_owned(),
+            line: 4,
+            col: 8,
+            text: "error[E0599]: no method `parse`".to_owned(),
+        }],
+    })
+    .unwrap();
+    snap.projects_json = json_payload(&[
+        ProjectInfo {
+            name: "repo".to_owned(),
+            path: "/work/repo".to_owned(),
+            branch: "main".to_owned(),
+            dirty: true,
+            active: true,
+            source: "repot".to_owned(),
+        },
+        ProjectInfo {
+            name: "hub".to_owned(),
+            path: "/work/hub".to_owned(),
+            branch: "main".to_owned(),
+            dirty: false,
+            active: false,
+            source: "repot".to_owned(),
+        },
+    ])
+    .unwrap();
+    snap.agent_activity_json = json_payload(&AgentActivity {
+        follow_enabled: false,
+        active_task_id: "t-parse".to_owned(),
+        tasks: vec![
+            AgentTask {
+                id: "t-parse".to_owned(),
+                project: "repo".to_owned(),
+                project_path: "/work/repo".to_owned(),
+                title: "Teach the parser spans".to_owned(),
+                agent: "claude".to_owned(),
+                status: "running".to_owned(),
+                active_file: "src/parser.rs".to_owned(),
+                active_line: 4,
+                recent_edits: vec![AgentEdit {
+                    path: "src/parser.rs".to_owned(),
+                    line: 1,
+                    added: 12,
+                    removed: 3,
+                    summary: "Track spans".to_owned(),
+                }],
+                log: vec!["reading src/parser.rs".to_owned()],
+            },
+            AgentTask {
+                id: "t-docs".to_owned(),
+                project: "hub".to_owned(),
+                project_path: "/work/hub".to_owned(),
+                title: "Document sync".to_owned(),
+                agent: "codex".to_owned(),
+                status: "done".to_owned(),
+                ..AgentTask::default()
+            },
+        ],
+    })
+    .unwrap();
+    snap.stats = BTreeMap::from([(
+        "week".to_owned(),
+        json_payload(&StatsInfo {
+            period: "week".to_owned(),
+            minutes: 2535,
+            lines: 18_400,
+            saves: 310,
+            streak_days: 12,
+            daily_minutes: (0..14).map(|d| d * 10).collect(),
+            languages: vec![StatAmount {
+                name: "Rust".to_owned(),
+                minutes: 2000,
+            }],
+            projects: vec![StatAmount {
+                name: "repo".to_owned(),
+                minutes: 2535,
+            }],
+            peak_hour: 10,
+            favorite_theme: "dark".to_owned(),
+            favorite_keymap: "helix".to_owned(),
+            plugin_runs: 42,
+        })
+        .unwrap(),
+    )]);
+    snap.plugins_registry_json = json_payload(&[
+        PluginRegistryEntry {
+            name: "outline".to_owned(),
+            kind: "plugin".to_owned(),
+            version: "0.4.0".to_owned(),
+            source: "builtin".to_owned(),
+            builtin: true,
+            enabled: true,
+            ..PluginRegistryEntry::default()
+        },
+        PluginRegistryEntry {
+            name: "todo_board".to_owned(),
+            kind: "plugin".to_owned(),
+            version: "1.0.0".to_owned(),
+            author: "ada".to_owned(),
+            source: "github:ada/todo_board".to_owned(),
+            builtin: false,
+            enabled: true,
+            ..PluginRegistryEntry::default()
+        },
+    ])
+    .unwrap();
     snap
 }
 

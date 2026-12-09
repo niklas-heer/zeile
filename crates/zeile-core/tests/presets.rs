@@ -1088,3 +1088,123 @@ fn projection_toggle_cycles_org_between_rich_and_code() {
     ws.execute_command(CommandId::ToggleMarkdownProjection);
     assert_eq!(ws.active_pane().projection, ProjectionKind::RawSource);
 }
+
+#[test]
+fn workbench_commands_have_names_aliases_and_route_to_the_host() {
+    use CommandId as C;
+    let all = [
+        (C::ToggleTerminal, "toggle_terminal", "View"),
+        (C::OpenProjects, "open_projects", "Navigation"),
+        (C::ToggleAgentMode, "toggle_agent_mode", "Plugin"),
+        (C::ToggleAgentFollow, "toggle_agent_follow", "Plugin"),
+        (C::OpenWrapped, "open_wrapped", "View"),
+        (C::OpenPluginManager, "open_plugin_manager", "Plugin"),
+    ];
+    let palette = CommandId::all_palette_commands();
+    for (cmd, name, category) in all {
+        assert_eq!(cmd.name(), name);
+        assert_eq!(CommandId::from_name(name), Some(cmd.clone()));
+        assert_eq!(cmd.category(), category, "{name}");
+        assert!(!cmd.description().is_empty(), "{name}");
+        assert!(cmd.is_host_command(), "{name}");
+        assert!(palette.contains(&cmd), "{name} in palette");
+        let mut ws = Workspace::with_text("x");
+        let out = ws.execute_command(cmd.clone());
+        assert_eq!(host_command(&out), Some(&cmd), "{name}");
+    }
+    for (alias, cmd) in [
+        ("terminal", C::ToggleTerminal),
+        ("projects", C::OpenProjects),
+        ("agent", C::ToggleAgentMode),
+        ("agent_studio", C::ToggleAgentMode),
+        ("agent_follow", C::ToggleAgentFollow),
+        ("follow_agent", C::ToggleAgentFollow),
+        ("wrapped", C::OpenWrapped),
+        ("stats", C::OpenWrapped),
+        ("plugins", C::OpenPluginManager),
+        ("plugin_manager", C::OpenPluginManager),
+    ] {
+        assert_eq!(CommandId::from_name(alias), Some(cmd), "{alias}");
+    }
+}
+
+#[test]
+fn workbench_bindings_exist_in_every_home() {
+    use CommandId as C;
+    let leader = [
+        ("C-`", C::ToggleTerminal),
+        ("space T", C::ToggleTerminal),
+        ("space P", C::OpenProjects),
+        ("space A", C::ToggleAgentMode),
+        ("space F", C::ToggleAgentFollow),
+        ("space W", C::OpenWrapped),
+        ("space h p", C::OpenPluginManager),
+    ];
+    for km in [Keymap::helix(), Keymap::neovim(), Keymap::doom()] {
+        assert_table(&km, Mode::Normal, &leader);
+        assert_table(&km, Mode::Insert, &[("C-`", C::ToggleTerminal)]);
+    }
+    // Doom keeps its projectile prefix.
+    assert_table(
+        &Keymap::doom(),
+        Mode::Normal,
+        &[("space p p", C::OpenProjects)],
+    );
+    // The existing leaf bindings next to the new ones are untouched.
+    for km in [Keymap::helix(), Keymap::neovim()] {
+        assert_table(&km, Mode::Normal, &[("space p", C::OpenCommandPalette)]);
+    }
+    for km in [Keymap::helix(), Keymap::neovim(), Keymap::doom()] {
+        assert_table(
+            &km,
+            Mode::Normal,
+            &[
+                ("space a", C::OpenOrgAgenda),
+                ("space h d", C::OpenInspector),
+                ("space h r", C::ReloadConfig),
+            ],
+        );
+    }
+
+    let emacs = Keymap::emacs();
+    for mode in [Mode::Insert, Mode::Normal] {
+        assert_table(
+            &emacs,
+            mode,
+            &[
+                ("C-`", C::ToggleTerminal),
+                ("C-c T", C::ToggleTerminal),
+                ("C-x p", C::OpenProjects),
+                ("C-c A", C::ToggleAgentMode),
+                ("C-c F", C::ToggleAgentFollow),
+                ("C-c W", C::OpenWrapped),
+                ("C-h p", C::OpenPluginManager),
+                // Lowercase neighbours keep their Org meaning.
+                ("C-c a", C::OpenOrgAgenda),
+                ("C-c f", C::ToggleFoldAtCursor),
+                ("C-c t", C::OrgCycleTodo),
+            ],
+        );
+    }
+}
+
+#[test]
+fn ctrl_backtick_toggles_the_terminal_while_typing() {
+    let toggle = KeyInput::parse("C-`").expect("valid");
+    for preset in KeymapPreset::all() {
+        let mut ws = with_preset("abc", *preset);
+        if ws.mode() != Mode::Insert {
+            ws.handle_key(KeyInput::char('i'));
+        }
+        assert_eq!(ws.mode(), Mode::Insert, "{}", preset.id());
+        let out = ws.handle_key(toggle);
+        assert_eq!(
+            host_command(&out),
+            Some(&CommandId::ToggleTerminal),
+            "{}",
+            preset.id()
+        );
+        assert_eq!(ws.mode(), Mode::Insert, "{}", preset.id());
+        assert_eq!(text(&ws), "abc", "{}", preset.id());
+    }
+}

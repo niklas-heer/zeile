@@ -1,29 +1,23 @@
-//! The five first-party plugins run end to end through the supervisor.
+//! The ten first-party plugins run end to end through the supervisor.
 
 mod common;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use common::{builtin_supervisor, snapshot};
+use common::{builtin_supervisor, snapshot, workbench_snapshot};
 use zeile_core::DocumentText;
-use zeile_plugin_host::{HostSnapshot, PluginStatus, QueuedWrite};
+use zeile_plugin_host::{HostSnapshot, PluginStatus, PolicyViolation, QueuedWrite};
 use zeile_protocol::{
-    Action, Face, OrgTaskInfo, PluginEvent, VaultGraphInfo, VaultLinkInfo, VaultNoteInfo,
-    WorkRequest, json_payload,
+    Action, BUILTIN_PLUGINS, Face, NodeKind, OrgTaskInfo, PluginEvent, VaultGraphInfo,
+    VaultLinkInfo, VaultNoteInfo, WorkRequest, json_payload,
 };
 
 #[test]
 fn builtins_load_active_and_render_views() {
     let mut sup = builtin_supervisor();
-    let snap = snapshot();
-    for name in [
-        "outline",
-        "diagnostics",
-        "git_status",
-        "org_mode",
-        "vault_graph",
-    ] {
+    let snap = workbench_snapshot();
+    for (name, _) in BUILTIN_PLUGINS {
         assert_eq!(sup.load_builtin(name), Ok(PluginStatus::Active), "{name}");
         let view = sup.refresh_view(name, &snap).unwrap().clone();
         assert!(!view.lines.is_empty(), "{name} renders lines");
@@ -37,11 +31,16 @@ fn builtins_load_active_and_render_views() {
     assert_eq!(
         names,
         [
+            "agent_studio",
             "diagnostics",
             "git_status",
             "org_mode",
             "outline",
-            "vault_graph"
+            "plugin_manager",
+            "projects",
+            "terminal_panel",
+            "vault_graph",
+            "wrapped",
         ]
     );
 
@@ -665,4 +664,277 @@ fn vault_graph_filters_by_tag_and_opens_notes() {
     let result = sup.dispatch_event("vault_graph", action("vault:open:notes/../../etc"), &snap);
     assert!(result.writes.is_empty());
     assert_eq!(result.rejected.len(), 1);
+}
+
+// ---------------------------------------------------------------------------------------
+// Workbench plugins: agent_studio, projects, terminal_panel, wrapped, plugin_manager
+// ---------------------------------------------------------------------------------------
+
+fn act(name: &str) -> PluginEvent {
+    PluginEvent::Action(Action::new(name))
+}
+
+fn act_text(name: &str, text: &str) -> PluginEvent {
+    PluginEvent::Action(Action::new(name).with_text(text))
+}
+
+fn status(message: &str) -> QueuedWrite {
+    QueuedWrite::SetStatus {
+        message: message.to_owned(),
+    }
+}
+
+#[test]
+fn agent_studio_focuses_tasks_follows_and_jumps_through_public_externs() {
+    let mut sup = builtin_supervisor();
+    let snap = workbench_snapshot();
+    sup.load_builtin("agent_studio").unwrap();
+    let view = sup.refresh_view("agent_studio", &snap).unwrap().clone();
+    assert_eq!(view.panel.validate(), Ok(()));
+    let hero = view.panel.node_by_id("agent.hero").unwrap().1;
+    assert_eq!(hero.kind, NodeKind::HeroCard);
+    assert_eq!(hero.text, "Teach the parser spans");
+    assert_eq!(hero.detail, "Active: src/parser.rs:5");
+    let edit = view.panel.node_by_id("agent.live.edit.0").unwrap().1;
+    assert_eq!(edit.text, "parser.rs:2");
+    assert_eq!(edit.detail, "+12 −3 · Track spans");
+
+    let result = sup.dispatch_event("agent_studio", act_text("agent:focus", "t-docs"), &snap);
+    assert_eq!(result.error, None);
+    assert_eq!(
+        result.writes,
+        [
+            QueuedWrite::AgentControl {
+                action: "focus".to_owned(),
+                task_id: "t-docs".to_owned(),
+                payload: "/work/hub".to_owned(),
+            },
+            QueuedWrite::SwitchProject {
+                path: "/work/hub".to_owned()
+            },
+            status("Focused Document sync in hub"),
+        ]
+    );
+
+    let result = sup.dispatch_event("agent_studio", act("agent:toggle_follow"), &snap);
+    assert_eq!(
+        result.writes,
+        [
+            QueuedWrite::AgentControl {
+                action: "follow".to_owned(),
+                task_id: String::new(),
+                payload: "on".to_owned(),
+            },
+            status("Following the active agent"),
+        ]
+    );
+
+    // `Enter` is unbound, so it activates the edit line's own jump action.
+    let line = view
+        .lines
+        .iter()
+        .position(|l| l.text.starts_with("  src/parser.rs:2"))
+        .expect("edit line");
+    let result = sup.dispatch_key("agent_studio", "Enter", line, &snap);
+    assert_eq!(
+        result.writes,
+        [QueuedWrite::JumpTo {
+            path: "src/parser.rs".to_owned(),
+            line: 1
+        }]
+    );
+
+    // The host prompt answers the "+ Run Task" button with the task text.
+    let result = sup.dispatch_event(
+        "agent_studio",
+        act_text("agent:new_task", "Add tests"),
+        &snap,
+    );
+    assert_eq!(
+        result.writes[0],
+        QueuedWrite::AgentControl {
+            action: "new_task".to_owned(),
+            task_id: String::new(),
+            payload: "Add tests".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn projects_switches_only_to_absolute_paths() {
+    let mut sup = builtin_supervisor();
+    let snap = workbench_snapshot();
+    sup.load_builtin("projects").unwrap();
+    let view = sup.refresh_view("projects", &snap).unwrap().clone();
+    assert_eq!(view.panel.validate(), Ok(()));
+    assert_eq!(view.lines[1].text, "▸ repo  main ●  /work/repo");
+
+    let result = sup.dispatch_key("projects", "Enter", 2, &snap);
+    assert_eq!(result.error, None);
+    assert_eq!(
+        result.writes,
+        [
+            QueuedWrite::SwitchProject {
+                path: "/work/hub".to_owned()
+            },
+            status("Switching to /work/hub…"),
+        ]
+    );
+
+    let result = sup.dispatch_event("projects", act_text("proj:switch", "../escape"), &snap);
+    assert_eq!(result.writes, [status("Could not switch to ../escape")]);
+    assert!(matches!(
+        result.rejected.as_slice(),
+        [PolicyViolation::NotAbsolute { .. }]
+    ));
+}
+
+#[test]
+fn terminal_panel_runs_commands_and_jumps_to_detected_errors() {
+    let mut sup = builtin_supervisor();
+    let snap = workbench_snapshot();
+    sup.load_builtin("terminal_panel").unwrap();
+    let view = sup.refresh_view("terminal_panel", &snap).unwrap().clone();
+    assert_eq!(view.panel.validate(), Ok(()));
+    let badge = view.panel.node_by_id("term.status").unwrap().1;
+    assert_eq!((badge.text.as_str(), badge.face), ("Exit 101", Face::Error));
+
+    let result = sup.dispatch_event("terminal_panel", act("term:run:cargo test"), &snap);
+    assert_eq!(
+        result.writes,
+        [
+            QueuedWrite::TerminalSend {
+                input: "cargo test\n".to_owned()
+            },
+            status("Running `cargo test`…"),
+        ]
+    );
+
+    let result = sup.dispatch_event("terminal_panel", act("term:open"), &snap);
+    assert_eq!(
+        result.writes,
+        [QueuedWrite::TerminalOpen {
+            cwd: "/work/repo".to_owned(),
+            command: String::new(),
+        }]
+    );
+
+    let line = view
+        .lines
+        .iter()
+        .position(|l| l.section == "errors" && l.action.is_some())
+        .expect("error line");
+    let result = sup.dispatch_key("terminal_panel", "Enter", line, &snap);
+    assert_eq!(
+        result.writes,
+        [QueuedWrite::JumpTo {
+            path: "src/parser.rs".to_owned(),
+            line: 4
+        }]
+    );
+
+    // Over-long input never reaches the terminal; the plugin reports the refusal.
+    let long = format!("term:run:{}", "x".repeat(5_000));
+    let result = sup.dispatch_event("terminal_panel", act(&long), &snap);
+    assert!(
+        result
+            .writes
+            .iter()
+            .all(|w| !matches!(w, QueuedWrite::TerminalSend { .. }))
+    );
+    assert!(matches!(
+        result.rejected.as_slice(),
+        [PolicyViolation::ArgumentTooLong { .. }]
+    ));
+}
+
+#[test]
+fn wrapped_renders_a_hero_card_and_sparkline_per_period_without_writes() {
+    let mut sup = builtin_supervisor();
+    let snap = workbench_snapshot();
+    sup.load_builtin("wrapped").unwrap();
+    let view = sup.refresh_view("wrapped", &snap).unwrap().clone();
+    assert_eq!(view.panel.validate(), Ok(()));
+    let hero = view.panel.node_by_id("wrap.hero").unwrap().1;
+    assert_eq!(hero.kind, NodeKind::HeroCard);
+    assert_eq!(hero.detail, "Top language: Rust · Peak coding at 10:00");
+    let hours = view.panel.node_by_id("wrap.metric.hours").unwrap().1;
+    assert_eq!(hours.detail, "42h");
+    let tabs: Vec<&str> = ["week", "month", "quarter", "year", "all"]
+        .map(|p| {
+            view.panel
+                .node_by_id(&format!("wrap.period.{p}"))
+                .unwrap()
+                .1
+                .text
+                .as_str()
+        })
+        .to_vec();
+    assert_eq!(tabs, ["Week", "Month", "Qtr", "Year", "All"]);
+    // Bars carry the item's percentage share on a fixed 0..=100 scale. Rust is the
+    // only language in the fixture, so its honest share is the whole bar.
+    let rust = view.panel.node_by_id("wrap.languages.0").unwrap().1;
+    assert_eq!((rust.value, rust.max), (100, 100));
+    let spark = view.panel.node_by_id("wrap.activity").unwrap().1;
+    assert_eq!(spark.kind, NodeKind::Sparkline);
+    assert_eq!(spark.values, (0..14).map(|d| d * 10).collect::<Vec<i64>>());
+    assert!((spark.sparkline_fractions()[13] - 1.0).abs() < f32::EPSILON);
+
+    let result = sup.dispatch_event("wrapped", act("wrap:period:year"), &snap);
+    assert!(result.writes.is_empty() && result.view_dirty);
+    // No stats for the year: the host default answers an empty wrap.
+    let view = sup.refresh_view("wrapped", &snap).unwrap();
+    let hero = view.panel.node_by_id("wrap.hero").unwrap().1;
+    assert_eq!(hero.text, "Nothing to wrap yet");
+}
+
+#[test]
+fn plugin_manager_installs_updates_and_protects_builtins() {
+    let mut sup = builtin_supervisor();
+    let snap = workbench_snapshot();
+    sup.load_builtin("plugin_manager").unwrap();
+    let view = sup.refresh_view("plugin_manager", &snap).unwrap().clone();
+    assert_eq!(view.panel.validate(), Ok(()));
+    assert!(view.panel.node_by_id("pm.update.0").is_some());
+
+    let result = sup.dispatch_event("plugin_manager", act_text("pm:install", "ada/notes"), &snap);
+    assert_eq!(
+        result.writes,
+        [
+            QueuedWrite::PluginManage {
+                action: "install".to_owned(),
+                spec: "github:ada/notes".to_owned(),
+            },
+            status("Installing github:ada/notes…"),
+        ]
+    );
+
+    // `u` on the line under the cursor updates that plugin.
+    let line = view
+        .lines
+        .iter()
+        .position(|l| l.text.starts_with("  todo_board"))
+        .expect("plugin line");
+    let result = sup.dispatch_key("plugin_manager", "u", line, &snap);
+    assert_eq!(
+        result.writes[0],
+        QueuedWrite::PluginManage {
+            action: "update".to_owned(),
+            spec: "todo_board".to_owned(),
+        }
+    );
+
+    let result = sup.dispatch_event("plugin_manager", act("pm:remove:outline"), &snap);
+    assert_eq!(
+        result.writes,
+        [status(
+            "outline is built in: it updates with Zeile and can only be disabled"
+        )]
+    );
+
+    let result = sup.dispatch_event("plugin_manager", act("pm:install:ada/x;rm -rf ~"), &snap);
+    assert!(matches!(
+        result.rejected.as_slice(),
+        [PolicyViolation::InvalidCharacters { .. }]
+    ));
 }

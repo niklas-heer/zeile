@@ -1,0 +1,475 @@
+import editor
+import std.text as stdtext
+
+/// Plugin manager: browse installed plugins, themes, and keymaps; install from GitHub;
+/// update, remove, enable, or disable them.
+///
+/// Actions (`update`):
+/// - `pm:tab:installed`, `pm:tab:builtin`, `pm:tab:themes` filter the list.
+/// - `pm:install_prompt` (the "+ Install from GitHub" button, `int_arg: 1`) asks the host to
+///   prompt for a source; the host sends it back as `pm:install` with `text_arg` or as
+///   `pm:install:<source>`. `owner/repo` is shorthand for `github:owner/repo`.
+/// - `pm:update:<name>`, `pm:remove:<name>`, `pm:enable:<name>`, `pm:disable:<name>`, and
+///   `pm:toggle:<name>` manage one entry. Each verb also works as `pm:<verb>` with the name
+///   in `text_arg`, so the `u`, `x`, and `e` keys act on the line under the cursor.
+///   Built-ins cannot be removed or updated; disable them instead.
+///
+/// Built only on public externs: any plugin can read `editor.plugins_registry_json` and call
+/// `editor.plugin_manage` the same way.
+///
+/// Capabilities: lists installed plugins; writes through `editor.plugin_manage` and
+/// `editor.set_status`.
+
+/// Upper bound for plugin cards in the panel and lines in the generated buffer.
+const MAX_CARDS = 40
+
+const MAX_NAME = 32
+const MAX_DESCRIPTION = 96
+const MAX_SPEC = 200
+
+record ManagerState {
+    tab: String,
+}
+
+// --- State ------------------------------------------------------------------------------
+
+fn is_tab(t: String) -> Bool {
+    t == "installed" || t == "builtin" || t == "themes"
+}
+
+fn default_state() -> ManagerState {
+    ManagerState(tab: "installed")
+}
+
+fn encode(st: ManagerState) -> editor.StateEnvelope {
+    editor.StateEnvelope(version: 1, json: st.to_json())
+}
+
+fn decode(env: editor.StateEnvelope) -> ManagerState {
+    let parsed: Result<ManagerState, String> = env.json.parse_json()
+    match parsed {
+        Ok(st) => if is_tab(st.tab) { st } else { default_state() },
+        Err(_) => default_state(),
+    }
+}
+
+pub fn init() -> editor.StateEnvelope {
+    encode(default_state())
+}
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    let st = decode(state)
+    match ev {
+        editor.Event::Action(a) => apply_action(st, a),
+        _ => encode(st),
+    }
+}
+
+fn status(msg: String) {
+    let _ = editor.set_status(msg)
+}
+
+/// `(verb, target)` of a `pm:<verb>:<target>` action, or of `pm:<verb>` with `text_arg`.
+record Command {
+    verb: String,
+    target: String,
+}
+
+fn command_of(a: editor.Action) -> Option<Command> {
+    let rest = a.name.strip_prefix("pm:")?
+    match rest.find(":") {
+        Some(at) => Some(Command(verb: rest.slice(0, at).unwrap_or(""), target: rest.slice(at + 1, rest.byte_len()).unwrap_or(""))),
+        None => Some(Command(verb: rest, target: a.text_arg)),
+    }
+}
+
+fn apply_action(st: ManagerState, a: editor.Action) -> editor.StateEnvelope {
+    let Some(cmd) = command_of(a) else {
+        return encode(st)
+    }
+    match cmd.verb {
+        "tab" => {
+            return if is_tab(cmd.target) { encode(ManagerState(tab: cmd.target)) } else { encode(st) }
+        },
+        "install_prompt" => status("Enter a GitHub repository to install, such as owner/repo"),
+        "install" => install(cmd.target),
+        "update" => manage_entry("update", cmd.target),
+        "remove" => manage_entry("remove", cmd.target),
+        "enable" => manage_entry("enable", cmd.target),
+        "disable" => manage_entry("disable", cmd.target),
+        "toggle" => toggle(cmd.target),
+        _ => {},
+    }
+    encode(st)
+}
+
+/// `owner/repo` becomes `github:owner/repo`; other sources pass through trimmed.
+fn normalize_source(spec: String) -> String {
+    let s = spec.trim()
+    if s.contains(":") || !s.contains("/") || s.starts_with("/") || s.starts_with(".") {
+        s
+    } else {
+        "github:" + s
+    }
+}
+
+fn install(spec: String) {
+    let source = normalize_source(spec)
+    if source.is_empty() {
+        status("Enter a GitHub repository to install, such as owner/repo")
+        return
+    }
+    if source.byte_len() > MAX_SPEC {
+        status("That source is too long to install")
+        return
+    }
+    status(if editor.plugin_manage("install", source) { "Installing " + source + "…" } else { "Could not install " + source })
+}
+
+fn find_entry(name: String) -> Option<editor.PluginRegistryEntry> {
+    host_registry().find(|e| e.name == name)
+}
+
+fn manage_entry(verb: String, name: String) {
+    if name.trim().is_empty() {
+        status("Move the cursor to a plugin first")
+        return
+    }
+    let Some(entry) = find_entry(name) else {
+        status("No installed plugin named " + short(name, MAX_NAME))
+        return
+    }
+    if entry.builtin && (verb == "remove" || verb == "update") {
+        status(entry.name + " is built in: it updates with Zeile and can only be disabled")
+        return
+    }
+    let label = match verb {
+        "update" => "Updating",
+        "remove" => "Removing",
+        "enable" => "Enabling",
+        _ => "Disabling",
+    }
+    status(if editor.plugin_manage(verb, entry.name) { label + " " + entry.name + "…" } else { "Could not " + verb + " " + entry.name })
+}
+
+fn toggle(name: String) {
+    match find_entry(name) {
+        Some(e) => manage_entry(if e.enabled { "disable" } else { "enable" }, name),
+        None => manage_entry("enable", name),
+    }
+}
+
+// --- Data -------------------------------------------------------------------------------
+
+fn host_registry() -> List<editor.PluginRegistryEntry> {
+    let raw = editor.plugins_registry_json()
+    if raw.trim().is_empty() {
+        return []
+    }
+    let parsed: Result<List<editor.PluginRegistryEntry>, String> = raw.parse_json()
+    parsed.unwrap_or([])
+}
+
+fn on_tab(e: editor.PluginRegistryEntry, tab: String) -> Bool {
+    match tab {
+        "builtin" => e.builtin,
+        "themes" => e.kind == "theme",
+        _ => !e.builtin,
+    }
+}
+
+// --- Rendering --------------------------------------------------------------------------
+
+fn short(s: String, max: Int) -> String {
+    stdtext.truncate(s, max, "…")
+}
+
+fn tab_label(tab: String) -> String {
+    match tab {
+        "builtin" => "Built-in",
+        "themes" => "Themes",
+        _ => "Installed",
+    }
+}
+
+fn tab_button(tab: String, active: String, count: Int) -> editor.UiNode {
+    editor.UiNode(
+        id: "pm.tab." + tab,
+        kind: editor.NodeKind::Button,
+        text: tab_label(tab),
+        detail: count.to_string(),
+        active: tab == active,
+        face: if tab == active { editor.Face::Accent } else { editor.Face::Default },
+        action: Some(editor.Action(name: "pm:tab:" + tab)),
+    )
+}
+
+fn badge(id: String, text: String, face: editor.Face) -> editor.UiNode {
+    editor.UiNode(id: id, kind: editor.NodeKind::Badge, text: text, face: face)
+}
+
+fn button(id: String, text: String, action: String, face: editor.Face) -> editor.UiNode {
+    editor.UiNode(id: id, kind: editor.NodeKind::Button, text: text, face: face, action: Some(editor.Action(name: action)))
+}
+
+fn kind_face(kind: String) -> editor.Face {
+    match kind {
+        "theme" => editor.Face::Keyword,
+        "keymap" => editor.Face::Warning,
+        _ => editor.Face::Accent,
+    }
+}
+
+fn version_label(e: editor.PluginRegistryEntry) -> String {
+    if e.version.is_empty() { "unversioned" } else { "v" + short(e.version, 16) }
+}
+
+/// One card: a section titled with the name, its description, badges, and buttons.
+fn card(e: editor.PluginRegistryEntry, n: Int, nodes: List<editor.UiNode>) -> List<editor.UiNode> {
+    let mut out = nodes
+    let key = n.to_string()
+    let sec = out.len()
+    out.push(editor.UiNode(
+        id: "pm.card." + key,
+        kind: editor.NodeKind::Section,
+        text: short(e.name, MAX_NAME),
+        detail: if e.enabled { "" } else { "disabled" },
+        face: if e.enabled { editor.Face::Default } else { editor.Face::Muted },
+    ))
+    let mut kids: List<Int> = []
+    if !e.description.is_empty() {
+        kids.push(out.len())
+        out.push(editor.UiNode(id: "pm.desc." + key, kind: editor.NodeKind::Text, text: short(e.description, MAX_DESCRIPTION), face: editor.Face::Muted))
+    }
+    let badges = out.len()
+    kids.push(badges)
+    out.push(editor.UiNode(id: "pm.badges." + key, kind: editor.NodeKind::Row))
+    let mut badge_kids = [out.len(), out.len() + 1]
+    out.push(badge("pm.version." + key, version_label(e), editor.Face::Default))
+    out.push(badge("pm.kind." + key, e.kind, kind_face(e.kind)))
+    if e.builtin {
+        badge_kids.push(out.len())
+        out.push(badge("pm.builtin." + key, "built-in", editor.Face::Success))
+    } else if !e.author.is_empty() {
+        badge_kids.push(out.len())
+        out.push(badge("pm.author." + key, "by " + short(e.author, 24), editor.Face::Muted))
+    }
+    out[badges] = editor.UiNode(..out[badges], children: badge_kids)
+
+    let actions = out.len()
+    kids.push(actions)
+    out.push(editor.UiNode(id: "pm.actions." + key, kind: editor.NodeKind::Row))
+    let mut action_kids: List<Int> = []
+    if !e.builtin {
+        action_kids.push(out.len())
+        out.push(button("pm.update." + key, "Update", "pm:update:" + e.name, editor.Face::Accent))
+        action_kids.push(out.len())
+        out.push(button("pm.remove." + key, "Remove", "pm:remove:" + e.name, editor.Face::Error))
+    }
+    action_kids.push(out.len())
+    let toggle = if e.enabled { "Disable" } else { "Enable" }
+    out.push(button("pm.toggle." + key, toggle, "pm:toggle:" + e.name, editor.Face::Default))
+    out[actions] = editor.UiNode(..out[actions], children: action_kids)
+    out[sec] = editor.UiNode(..out[sec], children: kids)
+    out
+}
+
+fn entry_line(e: editor.PluginRegistryEntry) -> editor.GenLine {
+    let name = short(e.name, MAX_NAME)
+    let mut text = "  " + name
+    let mut spans = [editor.Span(start: 2, end: text.byte_len(), face: if e.enabled { editor.Face::Default } else { editor.Face::Muted })]
+    let meta = "  " + version_label(e) + "  " + e.kind + if e.builtin { "  built-in" } else { "" } + if e.enabled { "" } else { "  disabled" }
+    let at = text.byte_len()
+    text = text + meta
+    spans.push(editor.Span(start: at, end: text.byte_len(), face: editor.Face::Muted))
+    editor.GenLine(text: text, spans: spans, depth: 1, section: "plugins", action: Some(editor.Action(name: "pm:select", text_arg: e.name)))
+}
+
+fn styled(text: String, face: editor.Face) -> editor.GenLine {
+    editor.GenLine(text: text, spans: [editor.Span(start: 0, end: text.byte_len(), face: face)])
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    let st = decode(state)
+    let all = host_registry()
+    let shown = all.filter(|e| on_tab(e, st.tab)).sort_by_key(|e| e.name)
+    let visible = shown.slice(0, MAX_CARDS)
+    let hidden = shown.len() - visible.len()
+
+    let mut lines = [styled("Plugins: " + tab_label(st.tab), editor.Face::Heading)]
+    for e in visible {
+        lines.push(entry_line(e))
+    }
+
+    let mut nodes = [
+        editor.UiNode(id: "pm.header", kind: editor.NodeKind::Header, text: "Plugins", detail: all.len().to_string() + " installed", face: editor.Face::Accent),
+        editor.UiNode(id: "pm.tabs", kind: editor.NodeKind::Row, children: [2, 3, 4]),
+        tab_button("installed", st.tab, all.filter(|e| on_tab(e, "installed")).len()),
+        tab_button("builtin", st.tab, all.filter(|e| e.builtin).len()),
+        tab_button("themes", st.tab, all.filter(|e| e.kind == "theme").len()),
+        editor.UiNode(
+            id: "pm.install",
+            kind: editor.NodeKind::Button,
+            text: "+ Install from GitHub",
+            detail: "i",
+            face: editor.Face::Accent,
+            action: Some(editor.Action(name: "pm:install_prompt", int_arg: 1)),
+        ),
+    ]
+    let mut roots = [0, 1, 5]
+    for i, e in visible {
+        roots.push(nodes.len())
+        nodes = card(e, i, nodes)
+    }
+    if hidden > 0 {
+        let more = "… " + hidden.to_string() + " more"
+        roots.push(nodes.len())
+        nodes.push(editor.UiNode(id: "pm.more", kind: editor.NodeKind::Text, text: more, face: editor.Face::Muted))
+        lines.push(styled("  " + more, editor.Face::Muted))
+    }
+    if shown.is_empty() {
+        let empty = match st.tab {
+            "themes" => "No themes installed",
+            "builtin" => "No built-in plugins",
+            _ => "Nothing installed yet. Install a plugin from GitHub.",
+        }
+        roots.push(nodes.len())
+        nodes.push(editor.UiNode(id: "pm.empty", kind: editor.NodeKind::Text, text: empty, face: editor.Face::Muted))
+        lines.push(styled("  " + empty, editor.Face::Muted))
+    }
+
+    editor.PluginView(
+        title: "Plugins",
+        mode_name: "plugin-manager",
+        lines: lines,
+        panel: editor.UiDocument(roots: roots, nodes: nodes),
+        keys: [
+            "i": editor.Action(name: "pm:install_prompt", int_arg: 1),
+            "u": editor.Action(name: "pm:update"),
+            "x": editor.Action(name: "pm:remove"),
+            "e": editor.Action(name: "pm:toggle"),
+            "1": editor.Action(name: "pm:tab:installed"),
+            "2": editor.Action(name: "pm:tab:builtin"),
+            "3": editor.Action(name: "pm:tab:themes"),
+        ],
+    )
+}
+
+// --- Tests ------------------------------------------------------------------------------
+
+const REGISTRY = r#"[
+    {"name":"outline","kind":"plugin","version":"0.4.0","description":"Symbols and TODOs","author":"Zeile","source":"builtin","path":"","builtin":true,"enabled":true},
+    {"name":"wrapped","kind":"plugin","version":"0.4.0","description":"Your coding, wrapped","author":"Zeile","source":"builtin","path":"","builtin":true,"enabled":false},
+    {"name":"todo_board","kind":"plugin","version":"1.2.0","description":"Kanban for TODO comments","author":"ada","source":"github:ada/todo_board","path":"/cfg/plugins/todo_board.mr","builtin":false,"enabled":true},
+    {"name":"amber","kind":"theme","version":"","description":"","author":"","source":"/cfg/themes/amber.mr","path":"/cfg/themes/amber.mr","builtin":false,"enabled":true}
+]"#
+
+fn ev(name: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name: name))
+}
+
+fn with_text(name: String, text: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name: name, text_arg: text))
+}
+
+test "tabs switch and unknown tabs are ignored" {
+    assert_eq(decode(init()).tab, "installed")
+    let themes = update(init(), ev("pm:tab:themes"))
+    assert_eq(decode(themes).tab, "themes")
+    assert_eq(decode(update(themes, ev("pm:tab:nope"))).tab, "themes")
+    assert_eq(update(init(), ev("other:thing")), init())
+}
+
+test "install normalizes owner/repo and calls editor.plugin_manage" {
+    mock editor.plugin_manage = |action, spec| {
+        assert_eq(action, "install")
+        assert_eq(spec, "github:ada/todo_board")
+        true
+    }
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "Installing github:ada/todo_board…")
+        true
+    }
+    assert_eq(update(init(), ev("pm:install: ada/todo_board ")), init())
+    assert_eq(update(init(), with_text("pm:install", "github:ada/todo_board")), init())
+}
+
+test "the install prompt and an empty source never install" {
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "Enter a GitHub repository to install, such as owner/repo")
+        true
+    }
+    assert_eq(update(init(), editor.Event::Action(editor.Action(name: "pm:install_prompt", int_arg: 1))), init())
+    assert_eq(update(init(), ev("pm:install:   ")), init())
+}
+
+test "update and remove manage third-party plugins by name" {
+    mock editor.plugins_registry_json = || REGISTRY
+    mock editor.plugin_manage = |action, spec| {
+        assert(action == "update" || action == "remove")
+        assert_eq(spec, "todo_board")
+        true
+    }
+    mock editor.set_status = |msg| {
+        assert(msg == "Updating todo_board…" || msg == "Removing todo_board…")
+        true
+    }
+    assert_eq(update(init(), ev("pm:update:todo_board")), init())
+    assert_eq(update(init(), with_text("pm:remove", "todo_board")), init())
+}
+
+test "built-ins can be toggled but never removed or updated" {
+    mock editor.plugins_registry_json = || REGISTRY
+    mock editor.plugin_manage = |action, spec| {
+        assert(action == "enable" || action == "disable")
+        true
+    }
+    mock editor.set_status = |msg| true
+    assert_eq(update(init(), ev("pm:remove:outline")), init())
+    assert_eq(update(init(), ev("pm:update:outline")), init())
+    assert_eq(update(init(), ev("pm:toggle:wrapped")), init())
+    assert_eq(update(init(), ev("pm:toggle:outline")), init())
+}
+
+test "unknown names and empty targets are reported, not managed" {
+    mock editor.plugins_registry_json = || REGISTRY
+    mock editor.set_status = |msg| {
+        assert(msg == "No installed plugin named ghost" || msg == "Move the cursor to a plugin first")
+        true
+    }
+    assert_eq(update(init(), ev("pm:remove:ghost")), init())
+    assert_eq(update(init(), ev("pm:update")), init())
+}
+
+test "the installed tab shows third-party cards with update and remove buttons" {
+    mock editor.plugins_registry_json = || REGISTRY
+    let v = view(init())
+    let cards = v.panel.nodes.filter(|n| n.id.starts_with("pm.card."))
+    assert_eq(cards.map(|n| n.text), ["amber", "todo_board"])
+    let buttons = v.panel.nodes.filter(|n| n.id.starts_with("pm.update.") || n.id.starts_with("pm.remove."))
+    assert_eq(buttons.map(|n| n.action.unwrap_or(editor.Action(name: "")).name), ["pm:update:amber", "pm:remove:amber", "pm:update:todo_board", "pm:remove:todo_board"])
+    let badges = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Badge).map(|n| n.text)
+    assert_eq(badges, ["unversioned", "theme", "v1.2.0", "plugin", "by ada"])
+    let tabs = v.panel.nodes.filter(|n| n.id.starts_with("pm.tab."))
+    assert_eq(tabs.map(|n| n.detail), ["2", "2", "1"])
+    assert_eq(v.lines[2].text, "  todo_board  v1.2.0  plugin")
+    assert_eq(v.lines[2].action, Some(editor.Action(name: "pm:select", text_arg: "todo_board")))
+    let install = v.panel.nodes.filter(|n| n.id == "pm.install")[0]
+    assert_eq(install.action, Some(editor.Action(name: "pm:install_prompt", int_arg: 1)))
+}
+
+test "the built-in tab offers only enable and disable" {
+    mock editor.plugins_registry_json = || REGISTRY
+    let v = view(encode(ManagerState(tab: "builtin")))
+    assert(v.panel.nodes.filter(|n| n.id.starts_with("pm.remove.")).is_empty())
+    let toggles = v.panel.nodes.filter(|n| n.id.starts_with("pm.toggle.")).map(|n| n.text)
+    assert_eq(toggles, ["Disable", "Enable"])
+    assert_eq(v.lines[2].text, "  wrapped  v0.4.0  plugin  built-in  disabled")
+}
+
+test "an empty registry invites an install" {
+    mock editor.plugins_registry_json = || "[]"
+    let v = view(init())
+    assert_eq(v.lines[1].text, "  Nothing installed yet. Install a plugin from GitHub.")
+    assert_eq(v.panel.nodes.filter(|n| n.id == "pm.empty").len(), 1)
+}

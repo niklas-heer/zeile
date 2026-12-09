@@ -49,7 +49,7 @@ pub fn every_kind() -> List<editor.NodeKind> {
         editor.NodeKind::Header, editor.NodeKind::Section, editor.NodeKind::Row,
         editor.NodeKind::Col, editor.NodeKind::Text, editor.NodeKind::Metric,
         editor.NodeKind::Button, editor.NodeKind::Badge, editor.NodeKind::Divider,
-        editor.NodeKind::Meter,
+        editor.NodeKind::Meter, editor.NodeKind::Sparkline, editor.NodeKind::HeroCard,
     ]
 }
 
@@ -70,9 +70,18 @@ fn sample_view() -> PluginView {
     let header = UiNode {
         text: "Git".to_owned(),
         face: Face::Accent,
-        children: vec![1, 2, 3, 4],
+        children: vec![1, 2, 3, 4, 5, 6],
         ..UiNode::new("hdr", NodeKind::Header)
     };
+    let spark = UiNode::sparkline(
+        "activity",
+        "Last 14 days",
+        vec![0, 3, -1, 40, i64::MAX],
+        "avg 3m/day",
+        Face::Accent,
+    );
+    let hero = UiNode::hero_card("hero", "42h 15m", "12-day streak", Face::Success)
+        .with_action(Action::new("open").with_text("wrap"));
     let rule = UiNode::divider("rule");
     let badge = UiNode::badge("dirty", "3 dirty", Face::Warning);
     let meter = UiNode::meter(
@@ -114,7 +123,7 @@ fn sample_view() -> PluginView {
         ],
         panel: UiDocument {
             roots: vec![0],
-            nodes: vec![header, button, rule, badge, meter],
+            nodes: vec![header, button, rule, badge, meter, spark, hero],
             graph_nodes: vec![
                 GraphNode {
                     group: "rust".to_owned(),
@@ -185,6 +194,7 @@ fn views_configs_and_state_round_trip_through_the_vm() {
             bg: "#0b0d12".to_owned(),
             ..ThemeDef::default()
         }],
+        agent_command: vec!["codex".to_owned(), "exec".to_owned()],
         ..EditorConfig::default()
     };
     config

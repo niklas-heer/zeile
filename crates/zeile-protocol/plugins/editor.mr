@@ -73,7 +73,8 @@ pub record GenLine {
 }
 
 /// Panel node kinds. Container kinds (`Header`, `Section`, `Row`, `Col`) lay out their
-/// `children`; the others are leaves and must not have children.
+/// `children`; the others are leaves and must not have children. Every kind is available
+/// to every plugin: first-party panels use no node the public interface lacks.
 pub enum NodeKind {
     /// Panel title (`text`) with a right-aligned `detail`, followed by a rule.
     Header,
@@ -97,12 +98,21 @@ pub enum NodeKind {
     /// `detail` is shown on the right (for example "1.2M / 2M fuel"), tinted by `face`.
     /// Hosts clamp `value` into `0..=max`; `max <= 0` renders an empty bar.
     Meter,
+    /// Compact bar chart of `values` (oldest first, at most 90) with a `text` label above
+    /// and a `detail` summary on the right, tinted by `face`. Bars scale to `max` when it is
+    /// positive, otherwise to the largest value; hosts draw negative values as empty bars.
+    Sparkline,
+    /// Prominent summary card: `text` headline, `detail` subtitle or stats line, tinted by
+    /// `face`. Hosts draw it with subtle depth (perspective tilt and shadow); `action`, when
+    /// set, makes the whole card pressable.
+    HeroCard,
 }
 
 /// Node of a flat-arena panel. `children` are indices into `UiDocument.nodes`.
 ///
-/// `face` doubles as the tone of `Badge` and `Meter` nodes (`Success`, `Warning`,
-/// `Error`, `Accent`, `Muted`). `value` and `max` are only read by `Meter`.
+/// `face` doubles as the tone of `Badge`, `Meter`, `Sparkline`, and `HeroCard` nodes
+/// (`Success`, `Warning`, `Error`, `Accent`, `Muted`). `value` is only read by `Meter`,
+/// `max` by `Meter` and `Sparkline`, and `values` only by `Sparkline`.
 pub record UiNode {
     id: String,
     kind: NodeKind,
@@ -114,6 +124,7 @@ pub record UiNode {
     action: Option<Action> = None,
     value: Int = 0,
     max: Int = 0,
+    values: List<Int> = [],
 }
 
 /// Node of a knowledge graph a panel asks the host to draw natively. `id` is unique and
@@ -140,7 +151,7 @@ pub record GraphEdge {
 
 /// Structured panel: a forest over a flat node arena, plus an optional knowledge graph.
 /// Hosts reject documents with duplicate ids, invalid indices, cycles, shared or orphaned
-/// nodes, depth above 32, or more than 4096 nodes; and graphs with more than 256 nodes or
+/// nodes, depth above 32, more than 4096 nodes, or more than 90 `values` on a node; and graphs with more than 256 nodes or
 /// 1024 edges, empty or duplicate node ids, or edges whose endpoints name no node.
 pub record UiDocument {
     roots: List<Int> = [],
@@ -267,6 +278,121 @@ pub record VaultGraphInfo {
     edges: List<VaultLinkInfo>,
 }
 
+/// Line of terminal output in `TerminalSnapshot.lines`, without its line ending.
+pub record TerminalLine {
+    text: String,
+}
+
+/// Error location the host recognized in terminal output (`path:line:col`), zero-based
+/// `line` and `col`, with the matching output `text`.
+pub record TerminalError {
+    path: String,
+    line: Int,
+    col: Int,
+    text: String,
+}
+
+/// Result of `terminal_snapshot_json()`: the focused terminal's working directory, shell,
+/// whether a command is running, the last exit code (`None` while running or before the
+/// first command), the most recent output lines (oldest first), and detected errors.
+/// Hosts send at most the last 500 lines and 100 errors.
+pub record TerminalSnapshot {
+    cwd: String,
+    shell: String,
+    running: Bool,
+    exit_code: Option<Int>,
+    lines: List<TerminalLine>,
+    detected_errors: List<TerminalError>,
+}
+
+/// Element of `projects_json()`: a local checkout. `path` is absolute, `branch` is the
+/// current git branch (or `""`), `dirty` means uncommitted changes, `active` marks the
+/// open project, and `source` says where it was found (`"repot"`, `"recent"`, ...).
+pub record ProjectInfo {
+    name: String,
+    path: String,
+    branch: String,
+    dirty: Bool,
+    active: Bool,
+    source: String,
+}
+
+/// Recent edit of an agent task: zero-based `line` of `path`, lines `added` and `removed`,
+/// and a one-line `summary`.
+pub record AgentEdit {
+    path: String,
+    line: Int,
+    added: Int,
+    removed: Int,
+    summary: String,
+}
+
+/// Coding-agent task. `status` is `"running"`, `"waiting"`, `"done"`, `"failed"`, or
+/// `"queued"`; `project_path` is absolute; `active_file` and zero-based `active_line` are
+/// where the agent works now (`""` when idle); `log` holds recent log lines, oldest first.
+pub record AgentTask {
+    id: String,
+    project: String,
+    project_path: String,
+    title: String,
+    agent: String,
+    status: String,
+    active_file: String,
+    active_line: Int,
+    recent_edits: List<AgentEdit>,
+    log: List<String>,
+}
+
+/// Result of `agent_activity_json()`: whether the editor follows the active agent's
+/// cursor, the focused task id (or `""`), and the known tasks across projects. Hosts send
+/// at most 50 tasks (most recent first), each with at most 20 recent edits and the last 40
+/// log lines, so every plugin can decode the payload well inside its fuel budget.
+pub record AgentActivity {
+    follow_enabled: Bool,
+    active_task_id: String,
+    tasks: List<AgentTask>,
+}
+
+/// Named amount in `StatsInfo` rankings, such as a language or project and its minutes.
+pub record StatAmount {
+    name: String,
+    minutes: Int,
+}
+
+/// Result of `stats_json(period)`: local, privacy-first usage totals for `period`
+/// (`"week"`, `"month"`, `"quarter"`, `"year"`, or `"all"`). `daily_minutes` covers the
+/// last 14 days, oldest first; `peak_hour` is `0..=23`, or `-1` without data. Rankings are
+/// sorted by minutes, largest first.
+pub record StatsInfo {
+    period: String,
+    minutes: Int,
+    lines: Int,
+    saves: Int,
+    streak_days: Int,
+    daily_minutes: List<Int>,
+    languages: List<StatAmount>,
+    projects: List<StatAmount>,
+    peak_hour: Int,
+    favorite_theme: String,
+    favorite_keymap: String,
+    plugin_runs: Int,
+}
+
+/// Element of `plugins_registry_json()`: an installed plugin, theme, or keymap. `kind` is
+/// `"plugin"`, `"theme"`, or `"keymap"`; `source` is where it came from (`"builtin"`, a
+/// GitHub spec such as `"github:owner/repo"`, or a local path); `path` is its file.
+pub record PluginRegistryEntry {
+    name: String,
+    kind: String,
+    version: String,
+    description: String,
+    author: String,
+    source: String,
+    path: String,
+    builtin: Bool,
+    enabled: Bool,
+}
+
 // ---------------------------------------------------------------------------------------
 // User configuration (`config.mr` must stay pure: zero reachable externs)
 // ---------------------------------------------------------------------------------------
@@ -305,6 +431,10 @@ pub record ThemeDef {
 /// - `theme` names a built-in theme or one of `custom_themes`.
 /// - `minimal_chrome` hides tab bars and status chrome; `zen_width` is the centered text
 ///   column width in logical pixels.
+/// - `agent_command` is the coding agent Agent Studio runs, as a program and its leading
+///   arguments, for example `["claude", "-p"]` or `["codex", "exec"]`. The host appends the
+///   prompt as one final argument and runs the program directly, never through a shell.
+///   Empty (the default) disables running agents.
 pub record EditorConfig {
     theme: String = "dark",
     font_size: Int = 14,
@@ -313,15 +443,20 @@ pub record EditorConfig {
     show_line_numbers: Bool = true,
     markdown_live_conceal: Bool = true,
     keybindings: Map<String, String> = [:],
-    plugins: List<String> = ["outline", "diagnostics", "git_status", "org_mode", "vault_graph"],
+    plugins: List<String> = [
+        "outline", "diagnostics", "git_status", "org_mode", "vault_graph",
+        "agent_studio", "projects", "terminal_panel", "wrapped", "plugin_manager",
+    ],
     keymap: String = "helix",
     custom_themes: List<ThemeDef> = [],
     minimal_chrome: Bool = false,
     zen_width: Int = 780,
+    agent_command: List<String> = [],
 }
 
 // ---------------------------------------------------------------------------------------
-// Read externs (capabilities: ReadBuffer, ReadWorkspaceMetadata)
+// Read externs (capabilities: ReadBuffer, ReadWorkspaceMetadata, ReadTerminal, ReadAgent,
+// ReadStats)
 // ---------------------------------------------------------------------------------------
 
 /// Id of the active text buffer.
@@ -367,8 +502,27 @@ pub extern fn vault_graph_json() -> String
 /// JSON `List<OrgTaskInfo>`: Org-mode headings across the workspace, or `"[]"`.
 pub extern fn org_agenda_json() -> String
 
+/// JSON `TerminalSnapshot` of the focused terminal, or a snapshot with an empty `cwd` and
+/// no lines when no terminal is open.
+pub extern fn terminal_snapshot_json() -> String
+
+/// JSON `List<ProjectInfo>`: local checkouts the host knows (for example through `repot`),
+/// or `"[]"`.
+pub extern fn projects_json() -> String
+
+/// JSON `AgentActivity`: coding-agent tasks across projects, their recent edits and logs.
+pub extern fn agent_activity_json() -> String
+
+/// JSON `StatsInfo` for `period` (`"week"`, `"month"`, `"quarter"`, `"year"`, `"all"`)
+/// from the local usage database. Unknown periods answer like `"week"`.
+pub extern fn stats_json(period: String) -> String
+
+/// JSON `List<PluginRegistryEntry>`: installed plugins, themes, and keymaps.
+pub extern fn plugins_registry_json() -> String
+
 // ---------------------------------------------------------------------------------------
-// Transactional write externs (capabilities: EditBuffer, Navigate, GitMutate, AsyncWork)
+// Transactional write externs (capabilities: EditBuffer, Navigate, GitMutate, AsyncWork,
+// Terminal, Projects, Agent, ManagePlugins). Each returns `false` when the host refuses.
 // ---------------------------------------------------------------------------------------
 
 /// Propose replacing bytes `[start_byte, end_byte)` of buffer `buffer_id` with `insert`.
@@ -399,6 +553,27 @@ pub extern fn git_unstage(path: String) -> Bool
 
 /// Commit the staged changes with `message`.
 pub extern fn git_commit(message: String) -> Bool
+
+/// Open a terminal in `cwd` (`""` means the project root) and run `command` in it (`""`
+/// just starts the shell).
+pub extern fn terminal_open(cwd: String, command: String) -> Bool
+
+/// Type `input` into the focused terminal, as if pasted; end it with `"\n"` to run it.
+pub extern fn terminal_send(input: String) -> Bool
+
+/// Make the project at absolute `path` the active workspace.
+pub extern fn switch_project(path: String) -> Bool
+
+/// Control coding agents: `action` is `"focus"`, `"follow"`, `"new_task"`, `"stop"`,
+/// `"approve"`, `"reject"`, or `"retry"`; `task_id` names the task (`""` when the action
+/// needs none) and `payload` carries the argument (the project path for `"focus"`, `"on"` or
+/// `"off"` for `"follow"`, the prompt for `"new_task"`).
+pub extern fn agent_control(action: String, task_id: String, payload: String) -> Bool
+
+/// Manage installed plugins and themes: `action` is `"install"`, `"update"`, `"remove"`,
+/// `"enable"`, or `"disable"`; `spec` is a source such as `"github:owner/repo"` for
+/// `"install"` and an installed name otherwise.
+pub extern fn plugin_manage(action: String, spec: String) -> Bool
 
 // ---------------------------------------------------------------------------------------
 // Plugin contract (checked by `morrow bindgen`; emits no code)
