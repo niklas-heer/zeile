@@ -7,19 +7,28 @@
 
 use std::ops::Range;
 
-use rune::{Color, Span, SpanBox};
+use rune::{Color, Span};
 use zeile_display::{DisplayFace, RowSpec, ceil_char_boundary, floor_char_boundary};
 
 use crate::theme::Theme;
 
-/// A hair space, drawn with a padded accent box as the Insert-mode bar caret.
+/// A hair space painted (not padded) in the accent color as the Insert-mode bar caret, so
+/// the bar shifts the text after it by no more than the hair space's own sliver.
 pub(crate) const BAR_CARET: &str = "\u{200A}";
+
+/// Paint-only padding of the Insert-mode bar caret.
+const BAR_PAD: f32 = 0.9;
+/// Paint-only padding of a block caret on a proportional (rich Markdown) row, so narrow
+/// glyphs such as an italic `l` still get a legible block. Monospace rows keep exact cells.
+const PROPORTIONAL_CARET_PAD: f32 = 1.5;
 
 /// How carets in this row are drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CaretStyle {
     /// The row belongs to the focused pane.
     pub focused: bool,
+    /// The row uses a proportional font.
+    pub proportional: bool,
 }
 
 /// Everything one row's text element needs.
@@ -28,8 +37,37 @@ pub(crate) struct ComposedText {
     pub text: String,
     pub spans: Vec<Span>,
     pub conceal: Vec<Range<usize>>,
-    pub boxes: Vec<(Range<usize>, SpanBox)>,
     pub strikes: Vec<(usize, usize)>,
+    /// How composed offsets map back to row offsets.
+    pub map: ComposedMap,
+}
+
+/// Maps a byte offset of the composed text (with carets and preedit inserted) back to the
+/// row's authored text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ComposedMap {
+    /// Composed range of each insertion with the row offset it was inserted at, sorted.
+    inserts: Vec<(Range<usize>, usize)>,
+    row_len: usize,
+}
+
+impl ComposedMap {
+    /// The row offset of composed offset `composed`; offsets inside an insertion map to the
+    /// offset it was inserted at.
+    #[must_use]
+    pub(crate) fn row_offset(&self, composed: usize) -> usize {
+        let mut shift = 0;
+        for (range, at) in &self.inserts {
+            if composed <= range.start {
+                break;
+            }
+            if composed < range.end {
+                return *at;
+            }
+            shift += range.len();
+        }
+        composed.saturating_sub(shift).min(self.row_len)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -165,6 +203,14 @@ pub(crate) fn compose_row(
         placed.push((start..out.len(), ins.kind));
     }
     out.push_str(&text[cursor..]);
+    let back = ComposedMap {
+        inserts: placed
+            .iter()
+            .zip(&inserts)
+            .map(|((range, _), ins)| (range.clone(), ins.at))
+            .collect(),
+        row_len: len,
+    };
     let map = OffsetMap {
         inserts: inserts.iter().map(|i| (i.at, i.text.len())).collect(),
     };
@@ -235,13 +281,16 @@ pub(crate) fn compose_row(
             let (s, e) = map.range(at, end);
             let mut sp = span(s, e).color(theme.bg);
             sp.bg = Some(caret_colors(caret.is_primary));
-            sp.bg_pad = 0.0;
+            sp.bg_pad = if style.proportional {
+                PROPORTIONAL_CARET_PAD
+            } else {
+                0.0
+            };
             spans.push(sp);
         }
     }
 
     // 5. Inserted text: pad cell, preedit, bar carets.
-    let mut boxes = Vec::new();
     for (range, kind) in &placed {
         match kind {
             InsertKind::Pad => {
@@ -259,11 +308,10 @@ pub(crate) fn compose_row(
                 );
             }
             InsertKind::Bar { primary } => {
-                let color = caret_colors(*primary);
-                boxes.push((
-                    range.clone(),
-                    SpanBox::new().bg(color).pad_x(1.0, 1.0).radius(1.0),
-                ));
+                let mut sp = span(range.start, range.end).color(caret_colors(*primary));
+                sp.bg = Some(caret_colors(*primary));
+                sp.bg_pad = BAR_PAD;
+                spans.push(sp);
             }
         }
     }
@@ -283,8 +331,8 @@ pub(crate) fn compose_row(
         text: out,
         spans,
         conceal,
-        boxes,
         strikes,
+        map: back,
     }
 }
 
@@ -330,7 +378,10 @@ mod tests {
         Theme::from_palette(&ThemePalette::dark())
     }
 
-    const FOCUSED: CaretStyle = CaretStyle { focused: true };
+    const FOCUSED: CaretStyle = CaretStyle {
+        focused: true,
+        proportional: false,
+    };
 
     #[test]
     fn block_caret_paints_the_cursor_grapheme() {
@@ -377,7 +428,20 @@ mod tests {
         let c = compose_row(&r, &theme(), 15.0, FOCUSED);
         let bar = BAR_CARET.len();
         assert_eq!(c.text, format!("a{BAR_CARET} **b** c"));
-        assert_eq!(c.boxes[0].0, 1..1 + bar);
+        let caret = c
+            .spans
+            .iter()
+            .find(|s| s.bg == Some(theme().caret))
+            .unwrap();
+        assert_eq!((caret.start as usize, caret.end as usize), (1, 1 + bar));
+        assert!(caret.bg_pad > 0.0, "the bar is painted, not laid out");
+        // Composed offsets map back across the bar.
+        assert_eq!(c.map.row_offset(0), 0);
+        assert_eq!(c.map.row_offset(1), 1);
+        assert_eq!(c.map.row_offset(2), 1);
+        assert_eq!(c.map.row_offset(1 + bar), 1);
+        assert_eq!(c.map.row_offset(4 + bar), 4);
+        assert_eq!(c.map.row_offset(100), r.text.len());
         let bold = c.spans.iter().find(|s| s.weight == Some(700.0)).unwrap();
         assert_eq!((bold.start as usize, bold.end as usize), (4 + bar, 5 + bar));
         assert_eq!(c.conceal, vec![2 + bar..4 + bar, 5 + bar..7 + bar]);
@@ -396,6 +460,31 @@ mod tests {
         assert_eq!(c.text, format!("aか{BAR_CARET}b"));
         let pre = c.spans.iter().find(|s| s.underline.is_some()).unwrap();
         assert_eq!((pre.start, pre.end), (1, 4));
+        // A click inside the composition lands on its insertion point; after it, on `b`.
+        assert_eq!(c.map.row_offset(2), 1);
+        assert_eq!(c.map.row_offset(4 + BAR_CARET.len()), 1);
+        assert_eq!(c.map.row_offset(5 + BAR_CARET.len()), 2);
+    }
+
+    #[test]
+    fn proportional_block_caret_gets_paint_padding() {
+        let mut r = row("a *live* line");
+        r.carets.push(RowCaret {
+            byte_offset: 3,
+            is_primary: true,
+            is_insert: false,
+        });
+        let style = CaretStyle {
+            focused: true,
+            proportional: true,
+        };
+        let c = compose_row(&r, &theme(), 15.5, style);
+        assert_eq!(c.text, "a *live* line", "no text is inserted");
+        let caret = c.spans.last().unwrap();
+        assert_eq!((caret.start, caret.end), (3, 4));
+        assert!((caret.bg_pad - PROPORTIONAL_CARET_PAD).abs() < f32::EPSILON);
+        let mono = compose_row(&r, &theme(), 13.0, FOCUSED);
+        assert!(mono.spans.last().unwrap().bg_pad.abs() < f32::EPSILON);
     }
 
     #[test]

@@ -37,7 +37,7 @@ fn main() {
         println!("zeile {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    if raw.iter().any(|a| a == "-h") {
+    if raw.iter().any(|a| a == "-h" || a == "--help") {
         print!("{USAGE}");
         return;
     }

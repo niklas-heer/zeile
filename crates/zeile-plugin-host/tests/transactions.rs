@@ -98,11 +98,34 @@ fn a_trap_discards_every_queued_write_and_keeps_state() {
 #[test]
 fn a_runaway_plugin_is_cancelled_after_its_slice_budget() {
     let mut sup = flaky();
+    // Slices that grant less than the total fuel make the slice count the binding limit.
+    sup.set_limits(PluginLimits {
+        slice_fuel: 1_000,
+        max_slices: 200,
+        ..PluginLimits::default()
+    });
     let result = sup.dispatch_event("flaky", key("spin"), &snapshot());
     assert!(result.writes.is_empty());
     let error = result.error.unwrap();
     assert!(error.contains("cancelled after 200 fuel slices"), "{error}");
     assert_eq!(result.telemetry.unwrap().slices, 200);
+    assert_eq!(sup.plugin("flaky").unwrap().state.version, 1);
+}
+
+#[test]
+fn default_limits_stop_runaways_by_total_fuel_not_slice_count() {
+    let limits = PluginLimits::default();
+    assert!(limits.slices_cover_total_fuel(), "{limits:?}");
+    assert_eq!(limits.slice_fuel, 20_000);
+    assert_eq!(limits.max_slices, 100);
+    assert_eq!(limits.total_limits.fuel, 2_000_000);
+
+    let mut sup = flaky();
+    let result = sup.dispatch_event("flaky", key("spin"), &snapshot());
+    assert!(result.writes.is_empty());
+    let error = result.error.unwrap();
+    assert!(error.to_lowercase().contains("fuel"), "{error}");
+    assert!(!error.contains("cancelled after"), "{error}");
     assert_eq!(sup.plugin("flaky").unwrap().state.version, 1);
 }
 
@@ -188,14 +211,15 @@ fn the_broker_refuses_paths_outside_the_workspace() {
         PluginEvent::Action(Action::new("go").with_text("/work/repo/src/main.rs")),
         &snap,
     );
+    // Accepted paths are queued in verified, workspace-relative form.
     assert_eq!(
         result.writes[..2],
         [
             QueuedWrite::OpenFile {
-                path: "/work/repo/src/main.rs".to_owned()
+                path: "src/main.rs".to_owned()
             },
             QueuedWrite::GitStage {
-                path: "/work/repo/src/main.rs".to_owned()
+                path: "src/main.rs".to_owned()
             },
         ]
     );

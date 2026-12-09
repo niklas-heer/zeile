@@ -46,6 +46,11 @@ pub trait EditorHost: std::any::Any {
     /// A file changed on disk while its buffer had unsaved edits.
     fn conflict(&self) -> Option<&ConflictBanner>;
 
+    /// The unsaved-changes confirmation shown after a vetoed window close, if any.
+    fn quit_confirm(&self) -> Option<&QuitConfirm> {
+        None
+    }
+
     /// Colors for the current theme.
     fn theme(&self) -> ThemePalette {
         ThemePalette::dark()
@@ -66,6 +71,11 @@ pub trait EditorHost: std::any::Any {
     /// Text the input method composed, to insert at the carets.
     fn ime_commit(&mut self, text: &str);
 
+    /// The input method turned off: drop any composition still shown.
+    fn on_ime_cancel(&mut self) {
+        self.ime_preedit("", None);
+    }
+
     /// A button, row, or overlay item the user activated with the pointer.
     fn command(&mut self, command: UiCommand);
 
@@ -82,6 +92,17 @@ pub trait EditorHost: std::any::Any {
     fn quit_requested(&self) -> bool {
         self.workspace().quit_requested()
     }
+
+    /// The user asked to close the window (close button, Cmd-Q, logout). Returns true to let
+    /// the window close, false to keep it open (for example to confirm unsaved changes first).
+    fn on_close_request(&mut self) -> bool {
+        true
+    }
+
+    /// The app is about to exit: flush state and stop background work. Rune may end the
+    /// process without running destructors, so this is the last reliable hook. Must be
+    /// idempotent.
+    fn shutdown(&mut self) {}
 }
 
 /// Pointer-driven actions the UI reports to the host.
@@ -136,6 +157,10 @@ pub enum UiCommand {
     ConflictDecision {
         reload_from_disk: bool,
     },
+    /// Answer the unsaved-changes confirmation: discard and quit, or keep editing.
+    QuitDecision {
+        discard: bool,
+    },
 }
 
 /// Information for the top and bottom bars.
@@ -178,6 +203,19 @@ pub enum UiOverlay {
     Hover(HoverCard),
     /// LSP completion list.
     Completion(CompletionOverlay),
+    /// A one-line text prompt (rename symbol, commit message).
+    Prompt(PromptOverlay),
+}
+
+/// A one-line text prompt.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PromptOverlay {
+    pub title: String,
+    /// Short label in front of the input, such as `Name` or `Message`.
+    pub label: String,
+    pub input: String,
+    /// Key help shown under the input.
+    pub hint: String,
 }
 
 /// What a picker lists.
@@ -256,6 +294,24 @@ pub struct CapabilityPrompt {
     pub lines: Vec<String>,
     /// True when an already approved plugin asks for more.
     pub expanded: bool,
+}
+
+/// Unsaved buffers block closing the window until the user decides.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuitConfirm {
+    /// Number of text buffers with unsaved changes.
+    pub dirty: usize,
+}
+
+impl QuitConfirm {
+    /// The banner text.
+    #[must_use]
+    pub fn message(&self) -> String {
+        format!(
+            "Unsaved changes in {} buffer(s). Press [q] to discard & quit, [Esc] to cancel, or save with :w",
+            self.dirty
+        )
+    }
 }
 
 /// An external change that conflicts with unsaved edits.

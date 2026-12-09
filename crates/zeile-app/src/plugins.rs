@@ -1,26 +1,74 @@
 //! Plugin glue: host snapshots, generated buffers, sidebar panels, and applying the writes
 //! a plugin run queued.
 
+use std::collections::{BTreeMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use zeile_core::{
-    BufferId, BufferKind, ByteOffset, ChangeSet, CommandId, Edit, GeneratedBuffer, LanguageId,
-    ProjectionKind, Severity, Transaction,
+    BufferId, BufferKind, ByteOffset, ChangeSet, CommandId, DocumentText, Edit, GeneratedBuffer,
+    LanguageId, ProjectionKind, Revision, Severity, Transaction,
 };
 use zeile_plugin_host::{DispatchResult, HostSnapshot, QueuedWrite};
 use zeile_protocol::{
-    Action, MAX_UI_NODES, NodeKind, PluginEvent, PluginView, UiDocument, UiNode, json_payload,
+    Action, GitDiff, MAX_UI_NODES, NodeKind, PluginEvent, PluginView, UiDocument, UiNode,
+    WorkRequest, json_payload,
 };
 use zeile_ui_rune::{SidebarPanel, VmTelemetry};
 
 use crate::controller::Controller;
 use crate::convert;
 
-/// Bounds `work` → `WorkDone` → `work` chains.
-const MAX_WORK_DEPTH: usize = 4;
+/// Work items (`work` runs) one user action may cause in total, across `work` →
+/// `WorkDone` → `work` chains, so a plugin can never fan out without bound.
+pub(crate) const MAX_WORK_ITEMS_PER_CHAIN: usize = 32;
 /// Plugin lines listed in the sidebar.
 const MAX_SIDEBAR_LINES: usize = 300;
+/// First retry delay after a plugin view failed; doubles per failure.
+const VIEW_RETRY_BASE: Duration = Duration::from_millis(250);
+/// Longest retry delay after repeated view failures.
+const VIEW_RETRY_MAX: Duration = Duration::from_secs(10);
+
+/// When a plugin view last rendered, and its failure backoff.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ViewGate {
+    /// Fingerprint of the inputs of the last successful render.
+    inputs: Option<u64>,
+    failures: u32,
+    retry_at: Option<Instant>,
+}
+
+/// The `git:commit` action without a message: the host asks for one.
+fn wants_commit_message(action: &Action) -> bool {
+    action.name == "git:commit" && action.text_arg.trim().is_empty()
+}
+
+/// Validates one plugin run's edits to a buffer as a single change set: in bounds, on char
+/// boundaries, and non-overlapping, so they apply together against the snapshot.
+fn edit_batch(text: &DocumentText, mut edits: Vec<Edit>) -> Result<ChangeSet, String> {
+    let len = text.len_bytes();
+    for e in &edits {
+        if e.start > e.end || e.end.0 > len {
+            return Err(format!(
+                "range {}..{} is outside the buffer",
+                e.start.0, e.end.0
+            ));
+        }
+        if text.snap(e.start) != e.start || text.snap(e.end) != e.end {
+            return Err(format!(
+                "range {}..{} splits a character",
+                e.start.0, e.end.0
+            ));
+        }
+    }
+    edits.sort_by_key(|e| (e.start, e.end));
+    if edits.windows(2).any(|w| w[0].end > w[1].start) {
+        return Err("overlapping edits".to_owned());
+    }
+    ChangeSet::new(edits).map_err(|e| format!("{e:?}"))
+}
 
 /// The plugin's panel, followed by its view lines (actionable lines as buttons) when
 /// `with_lines` is set. Skips the first line, which plugins use as a title.
@@ -103,8 +151,40 @@ impl Controller {
             .collect();
         snap.diagnostics_json = json_payload(&diagnostics).unwrap_or_else(|_| "[]".into());
         snap.git_status_json = json_payload(&self.git_status).unwrap_or_else(|_| "[]".into());
-        snap.git_diffs = self.git_diffs.clone();
+        snap.git_diffs = self.diff_payloads();
         snap
+    }
+
+    /// The cached diffs as plugin payloads by path: the staged side first, then the
+    /// unstaged side, so a partially staged file shows both.
+    fn diff_payloads(&self) -> BTreeMap<String, String> {
+        let mut by_path: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for staged in [true, false] {
+            for ((path, side), lines) in &self.git_diffs {
+                if *side == staged {
+                    by_path
+                        .entry(path.as_str())
+                        .or_default()
+                        .extend(lines.iter().cloned());
+                }
+            }
+        }
+        by_path
+            .into_iter()
+            .filter_map(|(path, lines)| {
+                let diff = GitDiff {
+                    path: path.to_owned(),
+                    lines,
+                };
+                Some((path.to_owned(), json_payload(&diff).ok()?))
+            })
+            .collect()
+    }
+
+    /// The source buffer and its revision, as a plugin snapshot sees it.
+    pub(crate) fn source_revision(&self) -> Option<(BufferId, Revision)> {
+        let id = self.source?;
+        Some((id, self.text_doc(id)?.revision()))
     }
 
     fn note_telemetry(&mut self, plugin: &str) {
@@ -133,22 +213,65 @@ impl Controller {
                 .is_some_and(|id| self.ws.panes().any(|p| p.buffer_id == id))
     }
 
-    /// Renders the plugin's view and returns it.
+    /// A fingerprint of everything a plugin view reads: the source buffer and revision, its
+    /// cursor line, diagnostics/git/symbol updates, and focus.
+    fn view_inputs(&self) -> u64 {
+        let mut h = std::hash::DefaultHasher::new();
+        let source = self.source_revision();
+        source.map(|(id, rev)| (id.0, rev.0)).hash(&mut h);
+        source.map(|(id, _)| self.cursor_line(id)).hash(&mut h);
+        self.inputs_rev.hash(&mut h);
+        self.ws.active_buffer_id().0.hash(&mut h);
+        self.sidebar_plugin.hash(&mut h);
+        h.finish()
+    }
+
+    /// Renders the plugin's view and returns it, tracking failures for backoff.
     fn render_view(&mut self, name: &str) -> Option<PluginView> {
+        let inputs = self.view_inputs();
         let snap = self.snapshot();
         let result = self.plugins.refresh_view(name, &snap).cloned();
         self.note_telemetry(name);
+        let gate = self.view_gates.entry(name.to_owned()).or_default();
         match result {
-            Ok(view) => Some(view),
+            Ok(view) => {
+                *gate = ViewGate {
+                    inputs: Some(inputs),
+                    failures: 0,
+                    retry_at: None,
+                };
+                Some(view)
+            }
             Err(e) => {
+                gate.failures = gate.failures.saturating_add(1);
+                gate.inputs = None;
+                let backoff = VIEW_RETRY_BASE
+                    .saturating_mul(1 << gate.failures.min(6).saturating_sub(1))
+                    .min(VIEW_RETRY_MAX);
+                gate.retry_at = Some(Instant::now() + backoff);
                 self.status(Severity::Error, format!("plugin {name}: {e}"));
                 None
             }
         }
     }
 
-    /// Re-renders a visible plugin into its buffer and sidebar panel.
+    /// Re-renders a visible plugin when something it reads changed (and it is not backing
+    /// off after a failure).
     pub(crate) fn refresh_plugin(&mut self, name: &str) {
+        if let Some(gate) = self.view_gates.get(name) {
+            if gate.inputs == Some(self.view_inputs()) {
+                return;
+            }
+            if gate.retry_at.is_some_and(|t| Instant::now() < t) {
+                return;
+            }
+        }
+        self.refresh_plugin_now(name);
+    }
+
+    /// Re-renders a visible plugin into its buffer and sidebar panel unconditionally (its
+    /// own state changed, or it was just approved).
+    pub(crate) fn refresh_plugin_now(&mut self, name: &str) {
         if !self.plugin_visible(name) && self.plugin_buffer(name).is_none() {
             return;
         }
@@ -165,7 +288,7 @@ impl Controller {
         self.bump();
     }
 
-    /// Re-renders every visible plugin.
+    /// Re-renders every visible plugin whose inputs changed.
     pub(crate) fn refresh_open_plugins(&mut self) {
         let mut names: Vec<String> = self.plugin_buffers.keys().cloned().collect();
         names.extend(self.sidebar_plugin.clone());
@@ -279,24 +402,107 @@ impl Controller {
         self.bump();
     }
 
+    /// What a key on `line` of the plugin's buffer would dispatch, resolved like the
+    /// supervisor resolves it.
+    fn resolved_key_action(&self, plugin: &str, key: &str, line: usize) -> Option<Action> {
+        let view = self.plugins.view(plugin)?;
+        let line_action = view.lines.get(line).and_then(|l| l.action.as_ref());
+        match (view.keys.get(key), line_action) {
+            (Some(binding), _) => Some(Action::resolve_key_binding(binding, line_action)),
+            (None, Some(action)) if key == "Enter" => Some(action.clone()),
+            _ => None,
+        }
+    }
+
     /// A key pressed in a plugin's generated buffer with the cursor on `line`.
     pub(crate) fn plugin_key(&mut self, plugin: &str, key: &str, line: usize) {
+        if self
+            .resolved_key_action(plugin, key, line)
+            .is_some_and(|a| wants_commit_message(&a))
+        {
+            self.open_commit_prompt(plugin);
+            return;
+        }
+        let snap_rev = self.source_revision();
         let snap = self.snapshot();
         let result = self.plugins.dispatch_key(plugin, key, line, &snap);
-        self.apply_dispatch(plugin, result, 0);
+        self.apply_dispatch(plugin, result, snap_rev);
     }
 
     /// A panel button or item.
     pub(crate) fn plugin_action(&mut self, plugin: &str, action: Action) {
+        if wants_commit_message(&action) {
+            self.open_commit_prompt(plugin);
+            return;
+        }
+        let snap_rev = self.source_revision();
         let snap = self.snapshot();
         let result = self
             .plugins
             .dispatch_event(plugin, PluginEvent::Action(action), &snap);
-        self.apply_dispatch(plugin, result, 0);
+        self.apply_dispatch(plugin, result, snap_rev);
     }
 
-    /// Applies a run's queued writes in order, then refreshes the plugin's view.
-    pub(crate) fn apply_dispatch(&mut self, plugin: &str, result: DispatchResult, depth: usize) {
+    /// Applies a run's writes, then runs the `work` it requested from a bounded queue
+    /// (at most [`MAX_WORK_ITEMS_PER_CHAIN`] items in total), then refreshes the view once.
+    /// `snap_rev` is the source buffer revision the run's snapshot described.
+    pub(crate) fn apply_dispatch(
+        &mut self,
+        plugin: &str,
+        result: DispatchResult,
+        snap_rev: Option<(BufferId, Revision)>,
+    ) {
+        let mut queue: VecDeque<WorkRequest> = VecDeque::new();
+        let mut dirty = self.apply_result(plugin, result, snap_rev, &mut queue);
+        let mut ran = 0;
+        while let Some(req) = queue.pop_front() {
+            if ran >= MAX_WORK_ITEMS_PER_CHAIN {
+                queue.push_front(req);
+                break;
+            }
+            ran += 1;
+            let snap_rev = self.source_revision();
+            let snap = self.snapshot();
+            let work = self.plugins.dispatch_work(plugin, &req, &snap);
+            dirty |= self.apply_result(plugin, work.result, snap_rev, &mut queue);
+            if let Some(reply) = work.reply {
+                let snap_rev = self.source_revision();
+                let snap = self.snapshot();
+                let done = self.plugins.dispatch_event(
+                    plugin,
+                    PluginEvent::WorkDone {
+                        id: reply.id,
+                        payload_json: reply.payload_json,
+                    },
+                    &snap,
+                );
+                dirty |= self.apply_result(plugin, done, snap_rev, &mut queue);
+            }
+        }
+        if !queue.is_empty() {
+            self.status(
+                Severity::Warning,
+                format!(
+                    "plugin {plugin}: stopped after {MAX_WORK_ITEMS_PER_CHAIN} work items ({} dropped)",
+                    queue.len()
+                ),
+            );
+        }
+        if dirty {
+            self.refresh_plugin_now(plugin);
+        }
+        self.bump();
+    }
+
+    /// Applies one run's result: its edits as one atomic transaction per buffer, then its
+    /// other writes in order. Requested work is queued. Returns whether the view is dirty.
+    fn apply_result(
+        &mut self,
+        plugin: &str,
+        result: DispatchResult,
+        snap_rev: Option<(BufferId, Revision)>,
+        queue: &mut VecDeque<WorkRequest>,
+    ) -> bool {
         self.note_telemetry(plugin);
         if let Some(e) = &result.error {
             self.status(Severity::Error, format!("plugin {plugin}: {e}"));
@@ -307,40 +513,76 @@ impl Controller {
                 format!("plugin {plugin}: write refused: {v:?}"),
             );
         }
+        let mut batches: Vec<(BufferId, Vec<Edit>)> = Vec::new();
+        let mut rest = Vec::new();
         for write in result.writes {
-            self.apply_write(plugin, write, depth);
+            match write {
+                QueuedWrite::ProposeEdit {
+                    buffer_id,
+                    start_byte,
+                    end_byte,
+                    insert,
+                } => {
+                    let id = BufferId(u64::try_from(buffer_id).unwrap_or(u64::MAX));
+                    let edit = Edit::new(ByteOffset(start_byte), ByteOffset(end_byte), insert);
+                    match batches.iter_mut().find(|(b, _)| *b == id) {
+                        Some((_, edits)) => edits.push(edit),
+                        None => batches.push((id, vec![edit])),
+                    }
+                }
+                other => rest.push(other),
+            }
         }
-        if result.view_dirty {
-            self.refresh_plugin(plugin);
+        if !batches.is_empty() {
+            self.apply_edit_batches(plugin, batches, snap_rev);
         }
-        self.bump();
+        for write in rest {
+            self.apply_write(write, queue);
+        }
+        result.view_dirty
     }
 
-    fn apply_write(&mut self, plugin: &str, write: QueuedWrite, depth: usize) {
-        match write {
-            QueuedWrite::ProposeEdit {
-                buffer_id,
-                start_byte,
-                end_byte,
-                insert,
-            } => {
-                let id = BufferId(u64::try_from(buffer_id).unwrap_or(0));
-                let edit = Edit::new(ByteOffset(start_byte), ByteOffset(end_byte), insert);
-                let applied = ChangeSet::new(vec![edit])
+    /// Applies each buffer's edits as one transaction (one undo step) against the revision
+    /// the plugin saw; any invalid edit refuses that buffer's whole batch.
+    fn apply_edit_batches(
+        &mut self,
+        plugin: &str,
+        batches: Vec<(BufferId, Vec<Edit>)>,
+        snap_rev: Option<(BufferId, Revision)>,
+    ) {
+        for (id, edits) in batches {
+            let Some(doc) = self.text_doc(id) else {
+                self.status(
+                    Severity::Error,
+                    format!("plugin {plugin}: edit refused: no text buffer {}", id.0),
+                );
+                continue;
+            };
+            let expected = match snap_rev {
+                Some((b, rev)) if b == id => rev,
+                _ => doc.revision(),
+            };
+            let applied = edit_batch(doc.text(), edits).and_then(|set| {
+                let tx = Transaction::new(set).with_expected_revision(expected);
+                self.ws
+                    .apply_transaction(id, &tx)
+                    .map(|_| ())
                     .map_err(|e| format!("{e:?}"))
-                    .and_then(|set| {
-                        self.ws
-                            .apply_transaction(id, &Transaction::new(set))
-                            .map_err(|e| format!("{e:?}"))
-                    });
-                if let Err(e) = applied {
-                    self.status(
-                        Severity::Error,
-                        format!("plugin {plugin}: edit refused: {e}"),
-                    );
-                }
-                self.sync();
+            });
+            if let Err(e) = applied {
+                self.status(
+                    Severity::Error,
+                    format!("plugin {plugin}: edit refused: {e}"),
+                );
             }
+        }
+        self.sync();
+    }
+
+    fn apply_write(&mut self, write: QueuedWrite, queue: &mut VecDeque<WorkRequest>) {
+        match write {
+            // Batched into one transaction per buffer by `apply_result`.
+            QueuedWrite::ProposeEdit { .. } => {}
             QueuedWrite::JumpTo { path, line } => {
                 if !path.is_empty() {
                     let target = self.resolve(&path);
@@ -375,22 +617,8 @@ impl Controller {
             QueuedWrite::RequestWork(req) => {
                 if req.kind == "git.status" {
                     self.refresh_git_status();
-                } else if depth < MAX_WORK_DEPTH {
-                    let snap = self.snapshot();
-                    let work = self.plugins.dispatch_work(plugin, &req, &snap);
-                    self.apply_dispatch(plugin, work.result, depth + 1);
-                    if let Some(reply) = work.reply {
-                        let snap = self.snapshot();
-                        let done = self.plugins.dispatch_event(
-                            plugin,
-                            PluginEvent::WorkDone {
-                                id: reply.id,
-                                payload_json: reply.payload_json,
-                            },
-                            &snap,
-                        );
-                        self.apply_dispatch(plugin, done, depth + 1);
-                    }
+                } else {
+                    queue.push_back(req);
                 }
             }
             QueuedWrite::GitStage { path } => {

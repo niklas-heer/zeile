@@ -2,7 +2,9 @@
 //!
 //! Every helper runs `git` with an explicit `current_dir(repo_root)`; paths
 //! are relative to the repository top level with `/` separators, matching
-//! `git status --porcelain` output.
+//! `git status --porcelain` output. Every command runs with
+//! `--literal-pathspecs`, so a file named `foo*.txt` or `:(glob)x` is only
+//! ever that file, never a wildcard or pathspec magic.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -33,6 +35,8 @@ pub struct GitStatusItem {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct GitDiffOutput {
     pub path: String,
+    /// True for index vs `HEAD` (`--cached`), false for working tree vs index.
+    pub staged: bool,
     pub lines: Vec<String>,
 }
 
@@ -70,6 +74,7 @@ pub fn compute_gutter_diff(base_text: &str, current_text: &str) -> BTreeMap<usiz
 fn run_git(repo_root: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
         .current_dir(repo_root)
+        .arg("--literal-pathspecs")
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -163,6 +168,7 @@ pub fn git_diff_file(
     let out = run_git(repo_root, &args)?;
     Ok(GitDiffOutput {
         path: rel_path.to_owned(),
+        staged,
         lines: out.lines().map(str::to_owned).collect(),
     })
 }
@@ -345,6 +351,86 @@ mod tests {
                 .any(|i| i.path == "src/renamed.rs" && i.status == "renamed" && i.staged)
         );
         assert!(!status.iter().any(|i| i.path == "src/lib.rs"));
+    }
+
+    #[test]
+    fn pathspecs_are_literal() {
+        if !has_git() {
+            return;
+        }
+        let dir = TempDir::new("git-literal");
+        let root = dir.path();
+        git(root, &["init", "--quiet"]);
+        git(root, &["config", "user.name", "Zeile Test"]);
+        git(root, &["config", "user.email", "zeile@example.invalid"]);
+        git(root, &["config", "commit.gpgsign", "false"]);
+        git(root, &["config", "core.hooksPath", "/dev/null"]);
+        for f in [
+            "foo*.txt",
+            "foo1.txt",
+            "a[1].txt",
+            "a1.txt",
+            ":(glob)b.txt",
+            "b.txt",
+        ] {
+            dir.write(f, "x\n");
+        }
+        let staged = |root: &Path| -> Vec<String> {
+            let mut v: Vec<String> = git_status(root)
+                .expect("status")
+                .into_iter()
+                .filter(|i| i.staged)
+                .map(|i| i.path)
+                .collect();
+            v.sort();
+            v
+        };
+        git_stage(root, "foo*.txt").expect("stage");
+        assert_eq!(staged(root), vec!["foo*.txt".to_owned()]);
+        git_stage(root, "a[1].txt").expect("stage");
+        git_stage(root, ":(glob)b.txt").expect("stage");
+        assert_eq!(
+            staged(root),
+            vec![
+                ":(glob)b.txt".to_owned(),
+                "a[1].txt".to_owned(),
+                "foo*.txt".to_owned()
+            ]
+        );
+        git_unstage(root, "foo*.txt").expect("unstage");
+        assert_eq!(
+            staged(root),
+            vec![":(glob)b.txt".to_owned(), "a[1].txt".to_owned()]
+        );
+
+        git(root, &["add", "--all"]);
+        git_commit(root, "all").expect("commit");
+        dir.write("foo*.txt", "changed\n");
+        dir.write("foo1.txt", "changed too\n");
+        let diff = git_diff_file(root, "foo*.txt", false).expect("diff");
+        assert!(!diff.staged);
+        assert!(
+            diff.lines.iter().any(|l| l == "+changed"),
+            "{:?}",
+            diff.lines
+        );
+        assert!(
+            !diff.lines.iter().any(|l| l.contains("foo1.txt")),
+            "{:?}",
+            diff.lines
+        );
+        git_stage(root, "foo*.txt").expect("stage");
+        dir.write("foo*.txt", "changed again\n");
+        let cached = git_diff_file(root, "foo*.txt", true).expect("diff");
+        assert!(cached.staged);
+        assert!(
+            cached.lines.iter().any(|l| l == "+changed"),
+            "{:?}",
+            cached.lines
+        );
+        let unstaged = git_diff_file(root, "foo*.txt", false).expect("diff");
+        assert!(unstaged.lines.iter().any(|l| l == "+changed again"));
+        assert_eq!(staged(root), vec!["foo*.txt".to_owned()]);
     }
 
     #[test]

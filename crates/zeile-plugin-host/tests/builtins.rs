@@ -124,7 +124,7 @@ fn git_status_keys_inherit_the_cursor_line_path() {
                 path: "src/parser.rs".to_owned()
             },
             QueuedWrite::SetStatus {
-                message: "Staged src/parser.rs".to_owned()
+                message: "Staging src/parser.rs…".to_owned()
             },
             QueuedWrite::RequestWork(WorkRequest {
                 id: "git_status.refresh".to_owned(),

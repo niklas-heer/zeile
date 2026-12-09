@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
@@ -343,6 +343,40 @@ impl Fnv1a {
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Makes `path` absolute against the current directory and removes `.` and
+/// `..` components lexically, without touching the file system.
+///
+/// Symbolic links are not resolved, so a symlinked file keeps its link path.
+/// When the current directory is unknown a relative path stays relative but
+/// is still cleaned.
+#[must_use]
+pub fn normalize_path(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                // `..` at the root stays at the root.
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(Component::ParentDir.as_os_str()),
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(Component::CurDir.as_os_str());
+    }
+    out
+}
+
 /// Document text backed by a rope, with its file metadata.
 #[derive(Debug, Clone, Default)]
 pub struct DocumentText {
@@ -400,7 +434,7 @@ impl DocumentText {
         let bytes = fs::read(path)?;
         let meta = fs::metadata(path)?;
         let mut doc = Self::from_bytes(&bytes)?;
-        doc.path = Some(path.to_path_buf());
+        doc.path = Some(normalize_path(path));
         doc.disk = Some(DiskFingerprint {
             mtime: meta.modified().ok(),
             len: meta.len(),
@@ -421,9 +455,10 @@ impl DocumentText {
         self.path.as_deref()
     }
 
-    /// Sets the file path. The next conflict check treats any existing file at
-    /// the new path as unknown.
+    /// Sets the file path, made absolute with [`normalize_path`]. The next
+    /// conflict check treats any existing file at the new path as unknown.
     pub fn set_path(&mut self, path: Option<PathBuf>) {
+        let path = path.map(|p| normalize_path(&p));
         if self.path != path {
             self.disk = None;
         }
@@ -747,9 +782,11 @@ impl DocumentText {
         self.write_atomic(&path)
     }
 
-    /// Atomically saves to `path` and makes it the document's path.
+    /// Atomically saves to `path` and makes it the document's path. This
+    /// overwrites an existing file at `path` without asking; callers decide
+    /// whether that is allowed.
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<SaveReport, SaveError> {
-        let path = path.as_ref().to_path_buf();
+        let path = normalize_path(path.as_ref());
         let report = self.write_atomic(&path)?;
         self.path = Some(path);
         Ok(report)
@@ -757,6 +794,11 @@ impl DocumentText {
 
     /// Writes a temporary file next to the target, syncs it, and renames it
     /// over the target. A symlinked target keeps its link.
+    ///
+    /// On Unix, when the target exists the temporary file is created with mode
+    /// `0o600` before any byte is written and gets the target's permissions
+    /// only right before the rename, so a private file is never readable by
+    /// others at any point. A new file gets the usual umask-based mode.
     fn write_atomic(&mut self, path: &Path) -> Result<SaveReport, SaveError> {
         let bytes = self.to_bytes()?;
         let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -771,15 +813,20 @@ impl DocumentText {
             std::process::id(),
             TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
+        let existing = fs::metadata(&target).ok();
         let result = (|| -> io::Result<()> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?;
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            if existing.is_some() {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&tmp)?;
             file.write_all(&bytes)?;
-            if let Ok(meta) = fs::metadata(&target) {
-                // Best effort: keep the original file's permissions.
-                let _ = fs::set_permissions(&tmp, meta.permissions());
+            if let Some(meta) = &existing {
+                // Keep the original file's permissions.
+                file.set_permissions(meta.permissions())?;
             }
             file.sync_all()?;
             drop(file);
@@ -907,6 +954,33 @@ mod tests {
             LanguageId::from_path(Path::new("x.unknown")),
             LanguageId::Plain
         );
+    }
+
+    #[test]
+    fn normalize_path_makes_absolute_and_cleans() {
+        let cwd = std::env::current_dir().expect("cwd");
+        assert_eq!(
+            normalize_path(Path::new("a/./b/../c.rs")),
+            cwd.join("a/c.rs")
+        );
+        assert!(normalize_path(Path::new("x.md")).is_absolute());
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                normalize_path(Path::new("/tmp/../../etc/./x")),
+                PathBuf::from("/etc/x")
+            );
+            assert_eq!(normalize_path(Path::new("/")), PathBuf::from("/"));
+        }
+    }
+
+    #[test]
+    fn set_path_stores_absolute_paths() {
+        let mut d = DocumentText::from("x");
+        d.set_path(Some(PathBuf::from("rel/./notes.md")));
+        let p = d.path().expect("path");
+        assert!(p.is_absolute());
+        assert!(p.ends_with("rel/notes.md"));
     }
 
     #[test]

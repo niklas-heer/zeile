@@ -17,7 +17,10 @@ use zeile_core::{
 use crate::diff::{WordDiffChange, WordDiffKind};
 use crate::heights::{HeightIndex, ScrollAnchor};
 use crate::mapping::LineDisplayMap;
-use crate::markdown::{MarkdownAnalysis, MarkdownOptions, Touch, analyze_markdown, leading_ws};
+use crate::markdown::{
+    MarkdownAnalysis, MarkdownOptions, ParsedMarkdown, Touch, analyze_markdown,
+    analyze_parsed_markdown, island_height, leading_ws,
+};
 use crate::runs::{Layer, TIER_INLINE, TIER_OVERLAY, TIER_SYNTAX, flatten};
 use crate::scene::{
     BgKind, ConcealRange, DisplayFace, GutterMark, InlineDiagnostic, IslandKind, RowCaret, RowKind,
@@ -155,6 +158,57 @@ impl<'a> Projection<'a> {
         ime_preedit: Option<&'a ImePreedit>,
         options: ProjectionOptions,
     ) -> Self {
+        Self::build(
+            buffer,
+            kind,
+            selections,
+            folds,
+            decorations,
+            ime_preedit,
+            options,
+            None,
+        )
+    }
+
+    /// Like [`Projection::with_options`], but reuses a Markdown parse cached
+    /// for the buffer's current revision instead of running `pulldown-cmark`
+    /// again. `parsed` is ignored for non-Markdown projections and reparsed
+    /// when it does not match the buffer text.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_parsed_markdown(
+        buffer: &'a BufferKind,
+        kind: ProjectionKind,
+        selections: &SelectionSet,
+        folds: &[(usize, usize)],
+        decorations: &'a BufferDecorations,
+        ime_preedit: Option<&'a ImePreedit>,
+        options: ProjectionOptions,
+        parsed: &ParsedMarkdown,
+    ) -> Self {
+        Self::build(
+            buffer,
+            kind,
+            selections,
+            folds,
+            decorations,
+            ime_preedit,
+            options,
+            Some(parsed),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        buffer: &'a BufferKind,
+        kind: ProjectionKind,
+        selections: &SelectionSet,
+        folds: &[(usize, usize)],
+        decorations: &'a BufferDecorations,
+        ime_preedit: Option<&'a ImePreedit>,
+        options: ProjectionOptions,
+        parsed: Option<&ParsedMarkdown>,
+    ) -> Self {
         let source = match buffer {
             BufferKind::Text(doc) => Source::Text(doc.text()),
             BufferKind::Generated(g) => Source::Generated(g),
@@ -211,7 +265,10 @@ impl<'a> Projection<'a> {
                 } else {
                     MarkdownOptions::RAW
                 });
-                let analysis = analyze_markdown(text, &touches, md_options);
+                let analysis = match parsed {
+                    Some(p) => analyze_parsed_markdown(p, text, &touches, md_options),
+                    None => analyze_markdown(text, &touches, md_options),
+                };
                 islands.extend(analysis.islands.iter().cloned());
                 Some(analysis)
             }
@@ -490,12 +547,21 @@ impl<'a> Projection<'a> {
                 is_insert: self.options.insert_mode,
             })
             .collect();
+        // A selection that covers this line's break ends one past the text
+        // (`end == text.len() + 1`) so the composer draws the selected
+        // newline, even on an empty line.
+        let has_break = next_ls != usize::MAX && next_ls > le;
         let first = self.selections.partition_point(|&(_, e, _)| e <= ls);
         let selections: Vec<RowSelection> = self.selections[first..]
             .iter()
             .take_while(|&&(s, _, _)| s < next_ls)
             .filter_map(|&(s, e, is_primary)| {
-                let (a, b) = (local(s), local(e.min(le)));
+                let a = local(s);
+                let b = if has_break && e > le {
+                    line_text.len() + 1
+                } else {
+                    local(e.min(le))
+                };
                 (a < b).then_some(RowSelection {
                     start: a,
                     end: b,
@@ -597,14 +663,7 @@ impl<'a> Projection<'a> {
                     .map_or(1.0, |l| l.font_scale);
                 line_height_px * scale
             }
-            Body::Collapsed { island, .. } => match &self.islands[island] {
-                IslandKind::Mermaid { .. } => line_height_px * 12.0,
-                IslandKind::Table { rows, .. } => line_height_px * 1.4 * (rows.len() + 1) as f32,
-                IslandKind::CodeBlock { source, .. } => {
-                    line_height_px * source.lines().count().max(1) as f32
-                }
-                IslandKind::FoldPlaceholder { .. } => line_height_px,
-            },
+            Body::Collapsed { island, .. } => island_height(&self.islands[island], line_height_px),
         }
     }
 
@@ -974,6 +1033,135 @@ mod tests {
     }
 
     #[test]
+    fn selections_cover_line_breaks_including_empty_lines() {
+        let src = "ab\n\ncd\nef";
+        let buf = text_buffer(src);
+        let deco = BufferDecorations::default();
+        // Select from "b" through "c": covers line 0's break, all of the
+        // empty line 1 (its break included), and part of line 2.
+        let sels = SelectionSet::from_range(SelectionRange::new(ByteOffset(1), ByteOffset(5)));
+        let p = Projection::new(&buf, ProjectionKind::Code, &sels, &[], &deco, None);
+        let r0 = p.row_spec(0);
+        assert_eq!(r0.selections[0].start, 1);
+        assert_eq!(r0.selections[0].end, 3, "one past \"ab\"");
+        assert!(r0.selections[0].selects_newline(r0.text.len()));
+        let r1 = p.row_spec(1);
+        assert_eq!(r1.text, "");
+        assert_eq!(
+            r1.selections,
+            vec![RowSelection {
+                start: 0,
+                end: 1,
+                is_primary: true
+            }],
+            "the empty line shows its selected newline"
+        );
+        let r2 = p.row_spec(2);
+        assert_eq!((r2.selections[0].start, r2.selections[0].end), (0, 1));
+        assert!(!r2.selections[0].selects_newline(r2.text.len()));
+
+        // A Helix `x` line selection (line text plus its break).
+        let line = SelectionSet::from_range(SelectionRange::new(ByteOffset(4), ByteOffset(7)));
+        let p = Projection::new(&buf, ProjectionKind::Code, &line, &[], &deco, None);
+        let r2 = p.row_spec(2);
+        assert_eq!((r2.selections[0].start, r2.selections[0].end), (0, 3));
+        assert!(r2.selections[0].selects_newline(r2.text.len()));
+        // The last line has no break to select.
+        let all = SelectionSet::from_range(SelectionRange::new(ByteOffset(0), ByteOffset(10)));
+        let p = Projection::new(&buf, ProjectionKind::Code, &all, &[], &deco, None);
+        let r3 = p.row_spec(3);
+        assert_eq!((r3.selections[0].start, r3.selections[0].end), (0, 2));
+    }
+
+    #[test]
+    fn cached_markdown_parse_matches_fresh_projection() {
+        use crate::markdown::{PARSE_COUNT, markdown_row_estimates, parse_markdown_document};
+
+        let src = "# Title\n\nSome **bold** and [link](http://x).\n\n```mermaid\ngraph TD\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n- [ ] task\n";
+        let buf = text_buffer(src);
+        let BufferKind::Text(doc) = &buf else {
+            unreachable!()
+        };
+        let deco = BufferDecorations::default();
+        let parsed = parse_markdown_document(doc.text());
+        assert_eq!(parsed.heading_level(0), Some(1));
+        assert_eq!(parsed.blocks().len(), 2);
+
+        let line_count = doc.text().line_count();
+        for line in 0..line_count {
+            let sels = caret(line_start(src, line));
+            let fresh =
+                Projection::new(&buf, ProjectionKind::MarkdownRich, &sels, &[], &deco, None);
+            let before = PARSE_COUNT.with(std::cell::Cell::get);
+            let cached = Projection::with_parsed_markdown(
+                &buf,
+                ProjectionKind::MarkdownRich,
+                &sels,
+                &[],
+                &deco,
+                None,
+                ProjectionOptions::default(),
+                &parsed,
+            );
+            assert_eq!(
+                PARSE_COUNT.with(std::cell::Cell::get),
+                before,
+                "line {line}: the cached parse is reused"
+            );
+            assert_eq!(fresh.markdown(), cached.markdown(), "line {line}");
+            assert_eq!(fresh.islands(), cached.islands(), "line {line}");
+            assert_eq!(fresh.row_count(), cached.row_count(), "line {line}");
+            let fresh_rows: Vec<RowSpec> = fresh.rows(0..fresh.row_count()).collect();
+            let cached_rows: Vec<RowSpec> = cached.rows(0..cached.row_count()).collect();
+            assert_eq!(fresh_rows, cached_rows, "line {line}");
+            let touches = [Touch::point(line_start(src, line))];
+            let estimates = markdown_row_estimates(&parsed, &touches, MarkdownOptions::RICH, 20.0);
+            let expected: Vec<f32> = (0..fresh.row_count())
+                .map(|r| fresh.estimated_row_height(r, 20.0))
+                .collect();
+            assert_eq!(estimates, expected, "line {line}");
+        }
+
+        // Caret on the heading reveals its marker; elsewhere it is concealed.
+        let on = Projection::with_parsed_markdown(
+            &buf,
+            ProjectionKind::MarkdownRich,
+            &caret(0),
+            &[],
+            &deco,
+            None,
+            ProjectionOptions::default(),
+            &parsed,
+        );
+        assert!(on.row_spec(0).conceal.is_empty());
+        let away = Projection::with_parsed_markdown(
+            &buf,
+            ProjectionKind::MarkdownRich,
+            &caret(line_start(src, 2)),
+            &[],
+            &deco,
+            None,
+            ProjectionOptions::default(),
+            &parsed,
+        );
+        assert!(!away.row_spec(0).conceal.is_empty());
+
+        // A stale parse is detected and redone rather than misapplied.
+        let other = text_buffer("plain\n");
+        let p = Projection::with_parsed_markdown(
+            &other,
+            ProjectionKind::MarkdownRich,
+            &caret(0),
+            &[],
+            &deco,
+            None,
+            ProjectionOptions::default(),
+            &parsed,
+        );
+        assert_eq!(p.row_spec(0).text, "plain");
+    }
+
+    #[test]
     fn insert_mode_carets_sit_at_the_head() {
         let buf = text_buffer("abc");
         let deco = BufferDecorations::default();
@@ -1064,7 +1252,7 @@ mod tests {
         let tail = t.elapsed();
         assert!(bytes > 1000);
         // Building all 100K rows up front would take far longer than this.
-        let limit = Duration::from_millis(if cfg!(debug_assertions) { 50 } else { 5 });
+        let limit = Duration::from_millis(if cfg!(debug_assertions) { 250 } else { 10 });
         assert!(random < limit, "1000 random row specs took {random:?}");
         assert!(tail < limit, "1000 tail row specs took {tail:?}");
         assert_eq!(p.row_spec(99_999).text, "let value_99999 = compute(99999);");

@@ -3,21 +3,22 @@
 use std::borrow::Cow;
 
 use rune::tok::{TextStyle, motion};
-use rune::{Color, El, GrowthSpec, ScrollSpec, col, el, row, text};
-use zeile_core::{BufferKind, ByteOffset, LanguageId, LineIdx, PaneId, ProjectionKind};
-use zeile_display::{IslandKind, RowKind, RowSpec};
+use rune::{Color, El, GrowthSpec, ScrollSpec, Tx, col, el, row, text};
+use zeile_core::{BufferKind, ByteOffset, LanguageId, LineIdx, Mode, PaneId, ProjectionKind};
+use zeile_display::{IslandKind, RowKind, RowSpec, floor_char_boundary};
 
-use crate::compose::{CaretStyle, ComposedText, compose_row};
+use crate::compose::{CaretStyle, ComposedMap, ComposedText, compose_row};
 use crate::host::UiCommand;
 use crate::metrics::{
-    CHAR_W, CODE_FONT, GUTTER_W, LINE_H, MARK_W, MD_FONT, MD_LINE_H, MD_PAD_X, TEXT_GAP,
+    CHAR_W, CODE_FONT, CODE_TEXT_X, GUTTER_W, LINE_H, MARK_W, MD_FONT, MD_LINE_H, MD_PAD_X,
+    MERMAID_MAX_W, MERMAID_MIN_W, TEXT_GAP,
 };
 use crate::panel::render_document;
 use crate::state::UiState;
 use crate::theme::Theme;
 
-/// Left edge of code text inside a row.
-const CODE_TEXT_X: f32 = MARK_W + GUTTER_W + TEXT_GAP;
+/// Width reserved at the right of generated rows for the action chevron.
+const CHEVRON_W: f32 = 26.0;
 
 pub(crate) fn scroll_key(pane: PaneId) -> String {
     format!("pane-scroll-{}", pane.0)
@@ -32,9 +33,6 @@ pub(crate) fn styled_text(c: ComposedText, font: TextStyle, color: Color) -> El 
     let mut t = text(c.text).font(font).color(color).spans(c.spans);
     if !c.conceal.is_empty() {
         t = t.conceal(c.conceal);
-    }
-    if !c.boxes.is_empty() {
-        t = t.span_boxes(c.boxes);
     }
     for (s, e) in c.strikes {
         t = t.strike(s, e, None);
@@ -163,7 +161,12 @@ fn pane_header(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
         None => {}
     }
     if let Some(text_ref) = buffer.and_then(BufferKind::text) {
-        let cursor = pane.selections.primary().cursor(text_ref);
+        let sel = pane.selections.primary();
+        let cursor = if focused && ws.mode() == Mode::Insert {
+            sel.head
+        } else {
+            sel.cursor(text_ref)
+        };
         let (line, col) = text_ref.line_col_bytes(cursor);
         right = right.child(
             text(format!("Ln {}, Col {}", line.0 + 1, col + 1))
@@ -236,6 +239,7 @@ pub(crate) fn render_pane(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
 }
 
 fn row_surface(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
+    s.follow_caret_x(pane_id);
     let meta = s.pane_meta(pane_id);
     let estimate = if meta.fixed_height { LINE_H } else { MD_LINE_H };
     let mut list = col()
@@ -266,13 +270,22 @@ fn row_surface(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
         .child(list)
 }
 
-/// Approximate authored offset under the pointer on a row whose text starts at `text_x`.
-fn pointer_offset(s: &UiState, spec: &RowSpec, text_x: f32, advance: f32) -> ByteOffset {
-    let x = s.pointer_x.get();
-    if x < 0.0 || spec.is_island() {
+/// The authored offset of row offset `row_offset`, normalized across concealed markers the
+/// way the display maps them, as an absolute buffer offset.
+fn source_offset(spec: &RowSpec, row_offset: usize) -> ByteOffset {
+    let map = spec.display_map();
+    let local = map.display_to_source(map.source_to_display(row_offset.min(spec.text.len())));
+    let local = floor_char_boundary(&spec.text, local.min(spec.text.len()));
+    ByteOffset(spec.source_byte_start + local)
+}
+
+/// The metrics fallback when Rune cannot hit-test the text: `x` is the pointer's distance
+/// from the text's left edge, `advance` the approximate width of one column.
+fn metrics_offset(spec: &RowSpec, x: f32, advance: f32) -> ByteOffset {
+    if spec.is_island() || !x.is_finite() {
         return ByteOffset(spec.source_byte_start);
     }
-    let col = ((x - text_x) / advance).round().max(0.0) as usize;
+    let col = (x / advance).round().max(0.0) as usize;
     let visible = spec.visible_text();
     let display_byte = visible
         .char_indices()
@@ -282,11 +295,65 @@ fn pointer_offset(s: &UiState, spec: &RowSpec, text_x: f32, advance: f32) -> Byt
     ByteOffset(spec.source_byte_start + source.min(spec.text.len()))
 }
 
-fn track_pointer(e: El) -> El {
-    e.on_pointer_move_local(|s: &mut UiState, ev, tx| {
-        s.pointer_x.set(ev.x);
-        tx.live_only();
-    })
+/// Where a row's text starts and how wide a column is, for the metrics fallback.
+#[derive(Debug, Clone, Copy)]
+struct TextOrigin {
+    /// Row-local x of the first column (after horizontal scroll).
+    x: f32,
+    advance: f32,
+}
+
+/// A press handler that puts the caret where the pointer hit the row's text. Rune hit-tests
+/// the laid-out text named `key` at the press point (so wrapped lines, proportional glyphs,
+/// and concealed markers land exactly); the column metrics are only a fallback.
+fn click_to_caret(
+    pane_id: PaneId,
+    key: String,
+    spec: RowSpec,
+    map: ComposedMap,
+    origin: TextOrigin,
+) -> impl Fn(&mut UiState, &mut Tx) + 'static {
+    move |s: &mut UiState, tx: &mut Tx| {
+        let Some(p) = tx.press_point() else {
+            s.host.command(UiCommand::Click {
+                pane: pane_id,
+                offset: ByteOffset(spec.source_byte_start),
+            });
+            return;
+        };
+        let fallback = metrics_offset(&spec, p.x - origin.x, origin.advance);
+        let spec = spec.clone();
+        let map = map.clone();
+        tx.text_offset_at(
+            key.clone(),
+            p.window_x,
+            p.window_y,
+            move |s: &mut UiState, at: Option<usize>, _tx: &mut Tx| {
+                let offset = at.map_or(fallback, |c| source_offset(&spec, map.row_offset(c)));
+                s.host.command(UiCommand::Click {
+                    pane: pane_id,
+                    offset,
+                });
+            },
+        );
+    }
+}
+
+/// Visible columns before the primary caret of `spec`, when the row has it.
+fn caret_column(spec: &RowSpec) -> Option<usize> {
+    let caret = spec.carets.iter().find(|c| c.is_primary)?;
+    let display = spec
+        .display_map()
+        .source_to_display(caret.byte_offset.min(spec.text.len()));
+    let visible = spec.visible_text();
+    let display = floor_char_boundary(&visible, display.min(visible.len()));
+    Some(visible[..display].chars().count())
+}
+
+/// A zero-ink marker at the caret that owns the input method, so candidate windows open at
+/// the caret rather than at the start of the row.
+fn ime_marker(x: f32, y: f32, h: f32) -> El {
+    el().absolute(x.max(0.0), y).size(2.0, h).ime_cursor()
 }
 
 fn render_row(s: &UiState, pane_id: PaneId, row_idx: usize) -> El {
@@ -305,29 +372,55 @@ fn render_row(s: &UiState, pane_id: PaneId, row_idx: usize) -> El {
     match &spec.kind {
         RowKind::Island(kind) => render_island(s, &t, pane_id, &spec, kind, fixed),
         RowKind::GeneratedLine { depth } => {
-            let has_action = match ws.buffer(pane.buffer_id) {
+            let chevron = match ws.buffer(pane.buffer_id) {
                 Some(BufferKind::Generated(g)) => g
                     .line(LineIdx(spec.source_line))
-                    .is_some_and(|l| l.action.is_some()),
+                    .is_some_and(|l| l.action.is_some() && !(l.section == "diff" && l.depth > 0)),
                 _ => false,
             };
-            generated_row(s, &t, pane_id, spec.clone(), *depth, focused, has_action)
+            generated_row(s, &t, pane_id, spec.clone(), *depth, focused, chevron)
         }
         _ if fixed => code_row(s, &t, pane_id, spec.clone(), focused),
         _ => markdown_row(s, &t, pane_id, spec.clone(), focused),
     }
 }
 
-fn code_row(_s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: bool) -> El {
+/// The key of a row's text element (for hit testing).
+pub(crate) fn text_key(pane: PaneId, row: usize) -> String {
+    format!("row-txt-{}-{}", pane.0, row)
+}
+
+/// A clip box for monospace text scrolled `sx` points to the left.
+fn hscrolled(body: El, sx: f32) -> El {
+    row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .center_y()
+        .clip_x()
+        .child(body.ml(-sx))
+}
+
+fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: bool) -> El {
     let caret_row = spec.carets.iter().any(|c| c.is_primary);
     let diag = spec.diagnostics.first().cloned();
-    let composed = compose_row(&spec, t, CODE_FONT, CaretStyle { focused });
-    let mut body = styled_text(composed, TextStyle::new(CODE_FONT, 400.0).mono(), t.text)
+    let composed = compose_row(
+        &spec,
+        t,
+        CODE_FONT,
+        CaretStyle {
+            focused,
+            proportional: false,
+        },
+    );
+    let map = composed.map.clone();
+    let key = text_key(pane_id, spec.row_idx);
+    let sx = s.hscroll(pane_id);
+    let body = styled_text(composed, TextStyle::new(CODE_FONT, 400.0).mono(), t.text)
+        .key(key.clone())
         .nowrap()
-        .min_w(0.0);
-    if caret_row && focused {
-        body = body.ime_cursor();
-    }
+        .shrink_by(0.0);
     let mark_color = t.gutter_color(spec.gutter).unwrap_or(Color::TRANSPARENT);
     let number = text(format!("{}", spec.source_line + 1))
         .font(TextStyle::new(11.5, if spec.is_active { 600.0 } else { 400.0 }).mono())
@@ -352,14 +445,16 @@ fn code_row(_s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: bo
         .child(el().w(MARK_W - 7.0))
         .child(row().w(GUTTER_W).justify_end().child(number))
         .child(el().w(TEXT_GAP))
-        .child(body);
+        .child(hscrolled(body, sx));
     if let Some(d) = diag {
         r = r.child(
             row()
                 .ml(18.0)
+                .mr(8.0)
                 .px(7.0)
                 .py(1.0)
                 .radius(4.0)
+                .shrink_by(0.0)
                 .fill(t.severity_color(d.severity).alpha(0.14))
                 .child(
                     text(format!("● {}", d.message))
@@ -369,67 +464,91 @@ fn code_row(_s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: bo
                 ),
         );
     }
-    let click_spec = spec;
-    track_pointer(r).on_press(move |s: &mut UiState| {
-        let offset = pointer_offset(s, &click_spec, CODE_TEXT_X, CHAR_W);
-        s.host.command(UiCommand::Click {
-            pane: pane_id,
-            offset,
-        });
-    })
+    if caret_row
+        && focused
+        && let Some(col) = caret_column(&spec)
+    {
+        let x = CODE_TEXT_X + col as f32 * CHAR_W - sx;
+        r = r.child(ime_marker(x, 3.0, LINE_H - 6.0));
+    }
+    let origin = TextOrigin {
+        x: CODE_TEXT_X - sx,
+        advance: CHAR_W,
+    };
+    r.on_press(click_to_caret(pane_id, key, spec, map, origin))
 }
 
 fn generated_row(
-    _s: &UiState,
+    s: &UiState,
     t: &Theme,
     pane_id: PaneId,
     spec: RowSpec,
     depth: u16,
     focused: bool,
-    has_action: bool,
+    chevron: bool,
 ) -> El {
     let caret_row = spec.carets.iter().any(|c| c.is_primary);
     let heading = depth == 0 && !spec.runs.is_empty() && spec.runs[0].start == 0;
-    let composed = compose_row(&spec, t, CODE_FONT, CaretStyle { focused });
+    let composed = compose_row(
+        &spec,
+        t,
+        CODE_FONT,
+        CaretStyle {
+            focused,
+            proportional: false,
+        },
+    );
+    let map = composed.map.clone();
+    let key = text_key(pane_id, spec.row_idx);
+    let sx = s.hscroll(pane_id);
     let weight = if heading { 650.0 } else { 400.0 };
-    let mut body = styled_text(composed, TextStyle::new(CODE_FONT, weight).mono(), t.text)
+    let body = styled_text(composed, TextStyle::new(CODE_FONT, weight).mono(), t.text)
+        .key(key.clone())
         .nowrap()
-        .min_w(0.0);
-    if caret_row && focused {
-        body = body.ime_cursor();
-    }
+        .shrink_by(0.0);
     let indent = 14.0 + f32::from(depth) * 16.0;
     let bg = if spec.is_active && focused {
         t.active_row
     } else {
         t.bg
     };
+    // The chevron column is always reserved, so text never runs under it.
+    let chevron_el = row()
+        .w(CHEVRON_W)
+        .shrink_by(0.0)
+        .h_full()
+        .center_y()
+        .justify_center()
+        .children(chevron.then(|| {
+            text("›")
+                .font(TextStyle::new(13.0, 600.0))
+                .color(if spec.is_active { t.accent } else { t.dim })
+        }));
     let mut r = row()
         .w_full()
         .h(LINE_H)
         .center_y()
         .fill(bg)
         .clip_x()
-        .child(el().w(indent))
-        .child(body.grow(1.0));
-    if has_action {
-        r = r.child(
-            text("›")
-                .font(TextStyle::new(13.0, 600.0))
-                .color(if spec.is_active { t.accent } else { t.dim })
-                .mr(12.0),
-        );
+        .child(el().w(indent).shrink_by(0.0))
+        .child(hscrolled(body, sx))
+        .child(chevron_el);
+    if caret_row
+        && focused
+        && let Some(col) = caret_column(&spec)
+    {
+        r = r.child(ime_marker(
+            indent + col as f32 * CHAR_W - sx,
+            3.0,
+            LINE_H - 6.0,
+        ));
     }
     let line = spec.source_line;
-    let click_spec = spec;
-    track_pointer(r)
-        .on_press(move |s: &mut UiState| {
-            let offset = pointer_offset(s, &click_spec, indent, CHAR_W);
-            s.host.command(UiCommand::Click {
-                pane: pane_id,
-                offset,
-            });
-        })
+    let origin = TextOrigin {
+        x: indent - sx,
+        advance: CHAR_W,
+    };
+    r.on_press(click_to_caret(pane_id, key, spec, map, origin))
         .on_double_press(move |s: &mut UiState| {
             s.host.command(UiCommand::ActivateLine {
                 pane: pane_id,
@@ -455,7 +574,17 @@ fn markdown_row(_s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused
         RowKind::MarkdownTableRow => (CODE_FONT, 400.0, true, 3.0, 3.0),
         _ => (MD_FONT, 400.0, false, 4.0, 4.0),
     };
-    let composed = compose_row(&spec, t, size, CaretStyle { focused });
+    let composed = compose_row(
+        &spec,
+        t,
+        size,
+        CaretStyle {
+            focused,
+            proportional: !mono,
+        },
+    );
+    let map = composed.map.clone();
+    let key = text_key(pane_id, spec.row_idx);
     let font = if mono {
         TextStyle::new(size, weight).mono()
     } else {
@@ -467,16 +596,15 @@ fn markdown_row(_s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused
         _ => t.text,
     };
     let mut body = styled_text(composed, font, base_color)
+        .key(key.clone())
         .wrap()
         .grow(1.0)
         .min_w(0.0);
     if spec.hanging_indent_px > 0.0 {
         body = body.hanging_indent(spec.hanging_indent_px);
     }
-    if caret_row && focused {
-        body = body.ime_cursor();
-    }
     let mut content = row().w_full().gap(10.0).items_start();
+    let mut lead = 0.0;
     match &spec.kind {
         RowKind::MarkdownQuote { depth } => {
             for _ in 0..(*depth).max(1) {
@@ -486,6 +614,7 @@ fn markdown_row(_s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused
                         .radius(1.5)
                         .fill(t.accent.alpha(0.7)),
                 );
+                lead += 13.0;
             }
         }
         RowKind::MarkdownTask { checked } if !spec.conceal.is_empty() => {
@@ -505,6 +634,7 @@ fn markdown_row(_s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused
                 b = b.child(text("✓").font(TextStyle::new(11.0, 800.0)).color(t.bg));
             }
             content = content.child(b);
+            lead += 25.0;
         }
         _ => {}
     }
@@ -537,15 +667,21 @@ fn markdown_row(_s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused
                 .fill(t.accent),
         );
     }
-    let click_spec = spec;
     let advance = if mono { CHAR_W } else { size * 0.5 };
-    track_pointer(r).on_press(move |s: &mut UiState| {
-        let offset = pointer_offset(s, &click_spec, MD_PAD_X, advance);
-        s.host.command(UiCommand::Click {
-            pane: pane_id,
-            offset,
-        });
-    })
+    if caret_row
+        && focused
+        && let Some(col) = caret_column(&spec)
+    {
+        // Proportional rows only know an estimate; the candidate window still opens on the
+        // caret's line instead of the row's left edge.
+        let x = MD_PAD_X + lead + col as f32 * advance;
+        r = r.child(ime_marker(x, pt, size * 1.3));
+    }
+    let origin = TextOrigin {
+        x: MD_PAD_X + lead,
+        advance,
+    };
+    r.on_press(click_to_caret(pane_id, key, spec, map, origin))
 }
 
 fn card(t: &Theme) -> El {
@@ -586,7 +722,14 @@ fn code_card(t: &Theme, lang: &str, source: &str, note: Option<&str>) -> El {
     c.gap(1.0)
 }
 
-fn mermaid_card(t: &Theme, source: &str) -> El {
+/// Mermaid width for a pane `pane_w` points wide.
+pub(crate) fn mermaid_width(pane_w: Option<f32>) -> f32 {
+    pane_w.map_or(MERMAID_MAX_W, |w| {
+        (w - 2.0 * MD_PAD_X - 56.0).clamp(MERMAID_MIN_W, MERMAID_MAX_W)
+    })
+}
+
+fn mermaid_card(t: &Theme, source: &str, max_width: f32) -> El {
     let mut style = rune_mermaid::DiagramStyle::neutral(t.dark);
     style.text = t.text;
     style.muted = t.muted;
@@ -595,7 +738,7 @@ fn mermaid_card(t: &Theme, source: &str) -> El {
     style.node_fill = t.surface_alt;
     style.node_border = t.accent.alpha(0.55);
     style.line = t.muted;
-    style.max_width = 760.0;
+    style.max_width = max_width;
     match rune_mermaid::try_render(source, &style) {
         Ok(diagram) => card(t)
             .items_center()
@@ -667,7 +810,6 @@ fn render_island(
     kind: &IslandKind,
     fixed: bool,
 ) -> El {
-    let _ = s;
     let offset = ByteOffset(spec.source_byte_start);
     let enter = move |s: &mut UiState| {
         s.host.command(UiCommand::Click {
@@ -718,7 +860,11 @@ fn render_island(
             .px(MD_PAD_X)
             .py(8.0)
             .on_press(enter)
-            .child(mermaid_card(t, source)),
+            .child(mermaid_card(
+                t,
+                source,
+                mermaid_width(s.pane_width(pane_id)),
+            )),
         IslandKind::Table { headers, rows, .. } => row()
             .w_full()
             .px(MD_PAD_X)

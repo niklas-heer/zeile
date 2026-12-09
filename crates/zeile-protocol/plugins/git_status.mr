@@ -5,14 +5,28 @@ import editor
 ///
 /// Keys (cursor-target rule: bindings carry no arguments, so the host fills them from the
 /// line under the cursor): `s` stage, `u` unstage, `Enter` open file, `d` toggle the diff
-/// preview, `r` refresh.
+/// preview, `r` refresh. `c` (and the "Commit staged changes" row and panel button) emit
+/// `git:commit` with `int_arg: 1` and no message; the host prompts for a message and sends
+/// it back as `Action(name: "git:commit", text_arg: message)` or as an action named
+/// `"git:commit:<message>"`.
 ///
 /// Capabilities: reads git metadata; writes through `editor.git_stage`,
-/// `editor.git_unstage`, `editor.open_file`, `editor.set_status`, and queues refreshes
-/// with `editor.request_work`.
+/// `editor.git_unstage`, `editor.git_commit`, `editor.open_file`, `editor.set_status`, and
+/// queues refreshes with `editor.request_work`.
 
-/// Upper bound for rendered entries per section and for diff preview lines.
-const MAX_ITEMS = 400
+/// Upper bound for rendered file entries across all sections; the rest of each section is
+/// summarized as "… N more files", so repositories with thousands of untracked files stay
+/// inside the plugin fuel budget.
+const MAX_ITEMS = 150
+
+/// Upper bound for diff preview lines.
+const MAX_DIFF_LINES = 400
+
+/// Action name of the commit flow.
+const COMMIT_ACTION = "git:commit"
+
+/// Prefix of an action that carries the commit message in its name.
+const COMMIT_PREFIX = "git:commit:"
 
 /// Work kind the host answers by re-running `git status`.
 const REFRESH_KIND = "git.status"
@@ -52,16 +66,40 @@ fn refresh() -> Bool {
     editor.request_work(editor.WorkRequest(id: "git_status.refresh", kind: REFRESH_KIND))
 }
 
-fn report(ok: Bool, done: String, failed: String, path: String) {
-    let msg = if ok { done + " " + path } else { failed + " " + path }
+fn report(ok: Bool, pending: String, failed: String, path: String) {
+    let msg = if ok { pending + " " + path + "…" } else { failed + " " + path }
     let _ = editor.set_status(msg)
+}
+
+/// Commit the staged changes with `message`. The write is queued, so the status reports
+/// a pending commit; the host's git worker reports the result.
+fn commit(message: String) {
+    let msg = message.trim()
+    if msg.is_empty() {
+        let _ = editor.set_status("Enter a commit message to commit staged changes")
+        return
+    }
+    if editor.git_commit(msg) {
+        let _ = editor.set_status("Committing staged changes…")
+        let _ = refresh()
+    } else {
+        let _ = editor.set_status("Could not commit staged changes")
+    }
 }
 
 fn apply_action(st: GitState, a: editor.Action) -> editor.StateEnvelope {
     let path = a.text_arg
+    if let Some(message) = a.name.strip_prefix(COMMIT_PREFIX) {
+        commit(message)
+        return encode(st)
+    }
     match a.name {
         "refresh" => {
             let _ = refresh()
+            encode(st)
+        },
+        "git:commit" => {
+            commit(a.text_arg)
             encode(st)
         },
         "toggle_diff" => {
@@ -75,7 +113,7 @@ fn apply_action(st: GitState, a: editor.Action) -> editor.StateEnvelope {
             if path.is_empty() {
                 return encode(st)
             }
-            report(editor.git_stage(path), "Staged", "Could not stage", path)
+            report(editor.git_stage(path), "Staging", "Could not stage", path)
             let _ = refresh()
             encode(st)
         },
@@ -83,7 +121,7 @@ fn apply_action(st: GitState, a: editor.Action) -> editor.StateEnvelope {
             if path.is_empty() {
                 return encode(st)
             }
-            report(editor.git_unstage(path), "Unstaged", "Could not unstage", path)
+            report(editor.git_unstage(path), "Unstaging", "Could not unstage", path)
             let _ = refresh()
             encode(st)
         },
@@ -118,7 +156,7 @@ fn host_diff(path: String) -> List<String> {
     }
     let parsed: Result<editor.GitDiff, String> = raw.parse_json()
     match parsed {
-        Ok(diff) => diff.lines.slice(0, MAX_ITEMS),
+        Ok(diff) => diff.lines.slice(0, MAX_DIFF_LINES),
         Err(_) => [],
     }
 }
@@ -163,17 +201,33 @@ fn entry_line(e: editor.GitStatusEntry, section: String) -> editor.GenLine {
     )
 }
 
-fn section(title: String, id: String, entries: List<editor.GitStatusEntry>) -> List<editor.GenLine> {
+/// Lines of one section, rendering at most `budget` entries; the rest are summarized.
+fn section(title: String, id: String, entries: List<editor.GitStatusEntry>, budget: Int) -> List<editor.GenLine> {
     if entries.is_empty() {
         return []
     }
     let head = styled(title + " (" + entries.len().to_string() + ")", editor.Face::Heading)
     let mut out = [editor.GenLine(..head, section: id)]
-    for e in entries.slice(0, MAX_ITEMS) {
+    let shown = entries.slice(0, budget.max(0))
+    for e in shown {
         out.push(entry_line(e, id))
+    }
+    let hidden = entries.len() - shown.len()
+    if hidden > 0 {
+        let more = "  … " + hidden.to_string() + " more files"
+        out.push(editor.GenLine(..styled(more, editor.Face::Muted), depth: 1, section: id))
     }
     out.push(editor.GenLine(text: "", section: id))
     out
+}
+
+/// Entries a section of `n` files renders out of the remaining `budget`.
+fn used(n: Int, budget: Int) -> Int {
+    n.min(budget.max(0))
+}
+
+fn commit_action() -> editor.Action {
+    editor.Action(name: COMMIT_ACTION, int_arg: 1)
 }
 
 fn diff_face(line: String) -> editor.Face {
@@ -226,7 +280,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
     let unstaged = entries.filter(|e| e.unstaged && e.status != "untracked")
     let untracked = entries.filter(|e| e.status == "untracked")
 
-    let hint = "s stage  u unstage  RET open  d diff  r refresh"
+    let hint = "s stage  u unstage  c commit  RET open  d diff  r refresh"
     let title = "Git status"
     let header = editor.GenLine(
         text: title + "    " + hint,
@@ -236,10 +290,18 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
         ],
         section: "header",
     )
-    let mut lines = [header, editor.GenLine(text: "", section: "header")]
-    lines = lines.concat(section("Staged changes", "staged", staged))
-    lines = lines.concat(section("Unstaged changes", "unstaged", unstaged))
-    lines = lines.concat(section("Untracked", "untracked", untracked))
+    let mut lines = [header]
+    if !staged.is_empty() {
+        let row = styled("[Commit staged changes]", editor.Face::Accent)
+        lines.push(editor.GenLine(..row, section: "header", action: Some(commit_action())))
+    }
+    lines.push(editor.GenLine(text: "", section: "header"))
+    let mut budget = MAX_ITEMS
+    lines = lines.concat(section("Staged changes", "staged", staged, budget))
+    budget = budget - used(staged.len(), budget)
+    lines = lines.concat(section("Unstaged changes", "unstaged", unstaged, budget))
+    budget = budget - used(unstaged.len(), budget)
+    lines = lines.concat(section("Untracked", "untracked", untracked, budget))
     if entries.is_empty() {
         lines.push(styled("Nothing to commit, working tree clean", editor.Face::Success))
     }
@@ -248,7 +310,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
     }
 
     let panel = editor.UiDocument(
-        roots: [0, 1, 5],
+        roots: [0, 1, 5, 6],
         nodes: [
             editor.UiNode(id: "git.header", kind: editor.NodeKind::Header, text: "Git", face: editor.Face::Accent),
             editor.UiNode(id: "git.counts", kind: editor.NodeKind::Row, children: [2, 3, 4]),
@@ -261,6 +323,14 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
                 text: "Refresh",
                 detail: "r",
                 action: Some(bind("refresh")),
+            ),
+            editor.UiNode(
+                id: "git.commit",
+                kind: editor.NodeKind::Button,
+                text: "Commit staged changes",
+                detail: "c",
+                face: if staged.is_empty() { editor.Face::Muted } else { editor.Face::Accent },
+                action: Some(commit_action()),
             ),
         ],
     )
@@ -276,6 +346,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
             "Enter": bind("visit"),
             "d": bind("toggle_diff"),
             "r": bind("refresh"),
+            "c": commit_action(),
         ],
     )
 }
@@ -305,7 +376,7 @@ test "stage calls editor.git_stage, reports, and queues a refresh" {
         true
     }
     mock editor.set_status = |msg| {
-        assert_eq(msg, "Staged src/main.rs")
+        assert_eq(msg, "Staging src/main.rs…")
         true
     }
     mock editor.request_work = |req| {
@@ -382,7 +453,9 @@ test "view binds Magit keys without arguments so the cursor line supplies the pa
     mock editor.git_status_json = || SAMPLE
     mock editor.git_diff_json = |path| ""
     let v = view(init())
-    assert_eq(v.keys.keys(), ["Enter", "d", "r", "s", "u"])
+    assert_eq(v.keys.keys(), ["Enter", "c", "d", "r", "s", "u"])
+    // `c` carries an argument, so the cursor line never fills a file path in as a message.
+    assert_eq(v.keys.get("c"), Some(editor.Action(name: "git:commit", int_arg: 1)))
     assert_eq(v.keys.get("s"), Some(editor.Action(name: "stage")))
     assert_eq(v.keys.get("u"), Some(editor.Action(name: "unstage")))
     assert_eq(v.keys.get("Enter"), Some(editor.Action(name: "visit")))
@@ -413,4 +486,86 @@ test "a clean tree says so" {
     let v = view(init())
     assert_eq(v.lines[v.lines.len() - 1].text, "Nothing to commit, working tree clean")
     assert(v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Metric).all(|n| n.face == editor.Face::Muted))
+}
+
+test "unstage reports a pending unstage when the write is queued" {
+    mock editor.git_unstage = |path| true
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "Unstaging src/lib.rs…")
+        true
+    }
+    mock editor.request_work = |req| true
+    assert_eq(update(init(), act("unstage", "src/lib.rs")), init())
+}
+
+test "git:commit with a message commits, reports pending, and refreshes" {
+    mock editor.git_commit = |message| {
+        assert_eq(message, "Fix the parser")
+        true
+    }
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "Committing staged changes…")
+        true
+    }
+    mock editor.request_work = |req| {
+        assert_eq(req.kind, "git.status")
+        true
+    }
+    let with_arg = editor.Event::Action(editor.Action(name: "git:commit", text_arg: "  Fix the parser "))
+    assert_eq(update(init(), with_arg), init())
+    let in_name = editor.Event::Action(editor.Action(name: "git:commit:Fix the parser"))
+    assert_eq(update(init(), in_name), init())
+}
+
+test "git:commit without a message asks for one and never commits" {
+    // No git_commit mock: reaching it would trap the test.
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "Enter a commit message to commit staged changes")
+        true
+    }
+    assert_eq(update(init(), editor.Event::Action(editor.Action(name: "git:commit", int_arg: 1))), init())
+    assert_eq(update(init(), editor.Event::Action(editor.Action(name: "git:commit:   "))), init())
+}
+
+test "a refused commit is reported" {
+    mock editor.git_commit = |message| false
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "Could not commit staged changes")
+        true
+    }
+    assert_eq(update(init(), editor.Event::Action(editor.Action(name: "git:commit:wip"))), init())
+}
+
+test "staged changes show a commit row and an active commit button" {
+    mock editor.git_status_json = || SAMPLE
+    mock editor.git_diff_json = |path| ""
+    let v = view(init())
+    assert_eq(v.lines[1].text, "[Commit staged changes]")
+    assert_eq(v.lines[1].action, Some(editor.Action(name: "git:commit", int_arg: 1)))
+    let commit = v.panel.nodes.filter(|n| n.id == "git.commit")
+    assert_eq(commit[0].face, editor.Face::Accent)
+    assert_eq(commit[0].action, Some(editor.Action(name: "git:commit", int_arg: 1)))
+}
+
+fn many_untracked_json(n: Int) -> String {
+    let mut out: List<editor.GitStatusEntry> = []
+    out.push(editor.GitStatusEntry(path: "a.rs", staged: true, unstaged: false, status: "modified"))
+    for i in 0..n {
+        out.push(editor.GitStatusEntry(path: "new/f" + i.to_string() + ".txt", staged: false, unstaged: false, status: "untracked"))
+    }
+    out.to_json()
+}
+
+test "huge untracked sets are capped with a trailing count" {
+    mock editor.git_status_json = || many_untracked_json(400)
+    mock editor.git_diff_json = |path| ""
+    let v = view(init())
+    assert_eq(v.lines.filter(|l| l.action.is_some() && l.section != "header").len(), MAX_ITEMS)
+    let untracked = v.lines.filter(|l| l.section == "untracked")
+    assert_eq(untracked[0].text, "Untracked (400)")
+    // One staged entry used one slot of the shared budget.
+    assert_eq(untracked[untracked.len() - 2].text, "  … 251 more files")
+    assert_eq(untracked[untracked.len() - 2].action, None)
+    let metrics = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Metric)
+    assert_eq(metrics.map(|n| n.detail), ["1", "0", "400"])
 }

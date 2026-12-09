@@ -32,9 +32,13 @@ pub use git::{
 pub use hub::{GitOp, RequestId, ServiceHub, ServiceHubConfig, ServiceReply};
 pub use lsp::{
     LspClient, LspCompletionItem, LspDiagnosticItem, LspEvent, LspLocation, LspRequestId,
-    LspServerConfig, LspTextEdit, default_server_for_language, path_to_uri, read_rpc_message,
-    uri_to_path, write_rpc_message,
+    LspServerConfig, LspTextEdit, SHUTDOWN_EXIT_GRACE, SHUTDOWN_REPLY_TIMEOUT,
+    default_server_for_language, path_to_file_uri, path_to_uri, read_rpc_message, uri_to_path,
+    write_rpc_message,
 };
-pub use search::{FileIndex, PickerCandidate, SearchHit, workspace_grep};
+pub use search::{
+    FileIndex, MIN_QUALITY_WORD_CHARS, MIN_SCORE_PER_CHAR, PickerCandidate, SearchHit,
+    fuzzy_match_with_indices, workspace_grep,
+};
 pub use syntax::{ExtractedSymbol, SyntaxEngine, SyntaxSpan, SyntaxTokenKind};
 pub use watcher::{WatchEvent, WatchEventKind, WorkspaceWatcher};

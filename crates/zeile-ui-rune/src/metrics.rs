@@ -20,3 +20,11 @@ pub(crate) const TEXT_GAP: f32 = 14.0;
 pub(crate) const MD_PAD_X: f32 = 36.0;
 /// Width of the plugin sidebar.
 pub(crate) const SIDEBAR_W: f32 = 300.0;
+/// Left edge of code text inside a row.
+pub(crate) const CODE_TEXT_X: f32 = MARK_W + GUTTER_W + TEXT_GAP;
+/// Rows kept visible between the caret and the top or bottom of a pane (scrolloff).
+pub(crate) const SCROLLOFF_ROWS: usize = 3;
+/// Mermaid diagrams never get narrower than this.
+pub(crate) const MERMAID_MIN_W: f32 = 320.0;
+/// Mermaid diagrams never get wider than this.
+pub(crate) const MERMAID_MAX_W: f32 = 740.0;

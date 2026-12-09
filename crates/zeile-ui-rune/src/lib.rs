@@ -21,17 +21,18 @@ mod view;
 
 pub use host::{
     CapabilityPrompt, ChromeInfo, CompletionOverlay, CompletionRow, ConflictBanner, EditorHost,
-    HoverCard, LaunchSpec, PickerKind, PickerOverlay, PickerRow, SearchOverlay, SearchRow,
-    SidebarPanel, UiCommand, UiOverlay, UiWaker, VmTelemetry,
+    HoverCard, LaunchSpec, PickerKind, PickerOverlay, PickerRow, PromptOverlay, QuitConfirm,
+    SearchOverlay, SearchRow, SidebarPanel, UiCommand, UiOverlay, UiWaker, VmTelemetry,
 };
 pub use keys::key_inputs;
 pub use simple::SimpleHost;
 pub use state::UiState;
 pub use theme::ThemePalette;
 
-use rune::{App, AppSpec, Ime, KeyEvent, Tx};
-use zeile_core::Workspace;
+use rune::{App, AppSpec, CloseResponse, Ime, KeyEvent, QuitResponse, Tx};
+use zeile_core::{Mode, Workspace};
 
+use crate::metrics::SCROLLOFF_ROWS;
 use crate::pane::{row_key, scroll_key};
 
 /// Scene slots: `AppSpec::scenes` takes plain function pointers, so each slot applies the
@@ -63,15 +64,53 @@ fn setup(s: &mut UiState, waker: rune::Waker) {
     s.host.setup(waker);
 }
 
-/// Scrolls the focused pane so its primary caret row stays visible.
+/// Scrolls the focused pane so its primary caret stays visible with [`SCROLLOFF_ROWS`] rows
+/// of context in the direction it moved. Keyed on the caret itself (pane, buffer, row, byte),
+/// so switching buffers or moving within a row is noticed too.
 fn follow_caret(s: &UiState, tx: &mut Tx) {
-    let pane = s.host.workspace().active_pane_id();
-    let Some(row) = s.pane_meta(pane).active_row else {
+    let ws = s.host.workspace();
+    let pane = ws.active_pane_id();
+    let meta = s.pane_meta(pane);
+    let Some(row) = meta.active_row else {
         return;
     };
-    if s.followed.get() != Some((pane, row)) {
-        s.followed.set(Some((pane, row)));
-        tx.scroll_into_view_in(scroll_key(pane), row_key(pane, row));
+    let active = ws.active_pane();
+    let caret = ws
+        .buffer(active.buffer_id)
+        .and_then(|b| b.text())
+        .map_or(0, |t| {
+            let sel = active.selections.primary();
+            if ws.mode() == Mode::Insert {
+                sel.head.0
+            } else {
+                sel.cursor(t).0
+            }
+        });
+    let key = (pane, active.buffer_id, row, caret);
+    let prev = s.followed.get();
+    if prev == Some(key) {
+        return;
+    }
+    s.followed.set(Some(key));
+    let last = meta.row_count.saturating_sub(1);
+    let above = row.saturating_sub(SCROLLOFF_ROWS);
+    let below = (row + SCROLLOFF_ROWS).min(last);
+    let targets: &[usize] = match prev {
+        Some((p, b, prev_row, _)) if p == pane && b == active.buffer_id && row > prev_row => {
+            &[below]
+        }
+        Some((p, b, prev_row, _)) if p == pane && b == active.buffer_id && row < prev_row => {
+            &[above]
+        }
+        Some((p, b, prev_row, _)) if p == pane && b == active.buffer_id && row == prev_row => {
+            &[row]
+        }
+        // A jump from an unknown position: reveals apply in order, so the second one only
+        // scrolls when the first left the caret near the bottom edge.
+        _ => &[above, below],
+    };
+    for &target in targets {
+        tx.scroll_into_view_in(scroll_key(pane), row_key(pane, target));
     }
 }
 
@@ -113,8 +152,35 @@ fn on_ime(s: &mut UiState, ev: &Ime, _tx: &mut Tx) -> bool {
             s.host.ime_commit(text);
             true
         }
+        Ime::Disabled => {
+            s.host.on_ime_cancel();
+            true
+        }
         _ => false,
     }
+}
+
+/// The window's close button: the host may veto to confirm unsaved changes first.
+fn on_close_request(s: &mut UiState, _tx: &mut Tx) -> CloseResponse {
+    if s.host.on_close_request() {
+        CloseResponse::Close
+    } else {
+        CloseResponse::Defer
+    }
+}
+
+/// An application quit (Cmd-Q, the Dock, logout): the same check as closing the window.
+fn on_quit_request(s: &mut UiState, _tx: &mut Tx) -> QuitResponse {
+    if s.host.on_close_request() {
+        QuitResponse::Quit
+    } else {
+        QuitResponse::Defer
+    }
+}
+
+/// The app is exiting (Rune may skip destructors): flush the session, stop services.
+fn on_quit(s: &mut UiState, _tx: &mut Tx) {
+    s.host.shutdown();
 }
 
 /// A named scene hook as Rune's `AppSpec` stores it.
@@ -143,7 +209,11 @@ pub fn build_app(host: Box<dyn EditorHost>, launch: LaunchSpec) -> App<UiState> 
     let mut app = App::new(spec)
         .init(move || state)
         .on_key_capture(on_key_capture)
-        .on_ime(on_ime);
+        .on_ime(on_ime)
+        .on_close_request(on_close_request)
+        .on_quit_request(on_quit_request)
+        .on_quit(on_quit)
+        .on_close(on_quit);
     if let Some(args) = launch.rune_args {
         app = app.args(args);
     }

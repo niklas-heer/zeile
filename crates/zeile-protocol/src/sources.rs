@@ -48,6 +48,18 @@ pub const PLUGIN_EXPORTS: &[&str] = &["init", "update", "view", "work", "migrate
 /// Required plugin exports.
 pub const REQUIRED_PLUGIN_EXPORTS: &[&str] = &["init", "update", "view"];
 
+/// Default whole-run fuel budget of one plugin export run (`zeile-plugin-host` uses it for
+/// `PluginLimits::default()`; Morrow `test` blocks of the built-ins run under it too).
+pub const PLUGIN_TOTAL_FUEL: u64 = 2_000_000;
+
+/// Default fuel per stepped `resume` slice before the VM yields back to the host.
+pub const PLUGIN_SLICE_FUEL: u64 = 20_000;
+
+/// Default number of fuel slices a run may use. `PLUGIN_SLICE_FUEL * PLUGIN_MAX_SLICES`
+/// equals [`PLUGIN_TOTAL_FUEL`], so the slice count never cancels a run that is still
+/// within its fuel budget.
+pub const PLUGIN_MAX_SLICES: usize = 100;
+
 /// The pure export of `config.mr`.
 pub const CONFIG_EXPORT: &str = "config";
 

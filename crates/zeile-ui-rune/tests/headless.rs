@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 
 use rune::{Env, Ime, Key, KeyEvent, Mods, Runtime};
-use zeile_core::{DocumentText, GeneratedBuffer, GeneratedLine, Mode, TextDocument, Workspace};
+use zeile_core::{
+    DocumentText, GeneratedBuffer, GeneratedLine, Mode, ProjectionKind, TextDocument, Workspace,
+};
 use zeile_protocol::{Action, NodeKind, UiDocument, UiNode};
 use zeile_ui_rune::{EditorHost, LaunchSpec, SidebarPanel, SimpleHost, UiCommand, UiState};
 
@@ -202,4 +204,89 @@ fn outline_button_reaches_host() {
         matches!(c, UiCommand::PluginAction { plugin, action: a } if plugin == "outline" && *a == action)
     });
     assert!(got, "commands: {:?}", self::host(&rt).commands());
+}
+
+fn last_click(rt: &Runtime<UiState>) -> Option<usize> {
+    host(rt).commands().iter().rev().find_map(|c| match c {
+        UiCommand::Click { offset, .. } => Some(offset.0),
+        _ => None,
+    })
+}
+
+#[test]
+fn clicking_a_wrapped_concealed_markdown_row_hits_the_glyph() {
+    let para = format!(
+        "{}END",
+        "Intro with **bold** words and *live* markers to wrap. ".repeat(8)
+    );
+    let text = format!("# Title\n\n{para}\n");
+    let para_start = text.find(&para).unwrap();
+    let mut ws = Workspace::new();
+    ws.open_document(doc_with_path(&text, "notes.md"));
+    ws.active_pane_mut().projection = ProjectionKind::MarkdownRich;
+    let mut rt = runtime(SimpleHost::new(ws));
+    rt.frame(2.0 / 60.0);
+
+    let key = "row-txt-1-2";
+    let [x, y, w, h] = rt
+        .elements()
+        .iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .map(|e| e.rect)
+        .expect("paragraph text is laid out");
+    assert!(h > 60.0, "the paragraph wraps onto several lines: {h}");
+
+    // The left edge of the last visual line: column math would say "row start".
+    rt.pointer_down(x + 3.0, y + h - 6.0);
+    rt.pointer_up(x + 3.0, y + h - 6.0);
+    rt.frame(3.0 / 60.0);
+    rt.frame(4.0 / 60.0);
+    let at = last_click(&rt).expect("the click reaches the host");
+    assert!(
+        at > para_start + para.len() / 2,
+        "a later visual line maps to a later source offset: {at}"
+    );
+    assert!(at <= para_start + para.len());
+
+    // The right part of the first line lands inside it, past the concealed `**`.
+    rt.pointer_down(x + w * 0.5, y + 8.0);
+    rt.pointer_up(x + w * 0.5, y + 8.0);
+    rt.frame(5.0 / 60.0);
+    rt.frame(6.0 / 60.0);
+    let mid = last_click(&rt).expect("second click");
+    assert!(mid > para_start + 10 && mid < at, "{mid} vs {at}");
+    let ws = host(&rt).workspace();
+    let caret = ws
+        .active_pane()
+        .selections
+        .primary()
+        .cursor(ws.active_text().unwrap());
+    assert_eq!(caret.0, mid, "the block caret moved to the clicked byte");
+}
+
+#[test]
+fn code_rows_hit_test_columns_exactly() {
+    let mut ws = Workspace::new();
+    ws.open_document(doc_with_path(RUST, "main.rs"));
+    let mut rt = runtime(SimpleHost::new(ws));
+    rt.frame(2.0 / 60.0);
+    let [x, y, _, h] = rt
+        .elements()
+        .iter()
+        .find(|e| e.key.as_deref() == Some("row-txt-1-1"))
+        .map(|e| e.rect)
+        .expect("code row text");
+    // `    let answer = 42;`: column 8 is the `a` of `answer`.
+    let col_w = 13.5 * 0.6;
+    rt.pointer_down(x + col_w * 8.4, y + h / 2.0);
+    rt.pointer_up(x + col_w * 8.4, y + h / 2.0);
+    rt.frame(3.0 / 60.0);
+    rt.frame(4.0 / 60.0);
+    let line_start = RUST.find("    let").unwrap();
+    let at = last_click(&rt).expect("click");
+    assert!(
+        (line_start + 7..=line_start + 9).contains(&at),
+        "{at} vs {}",
+        line_start + 8
+    );
 }

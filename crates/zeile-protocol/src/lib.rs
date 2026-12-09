@@ -27,9 +27,10 @@ pub use codec::{DecodeError, HostCodec, from_host_value, to_host_value};
 pub use sources::{
     ABI_VERSION, BUILTIN_PLUGINS, CONFIG_EXPORT, CompiledModule, DEFAULT_CONFIG_MR, DIAGNOSTICS_MR,
     EDITOR_INTERFACE_MR, GIT_STATUS_MR, INTERFACE_MODULE, OUTLINE_MR, PLUGIN_EXPORTS,
-    ProtocolError, REQUIRED_PLUGIN_EXPORTS, ROOT_MODULE, builtin_plugin_source,
-    builtin_plugins_dir, compile_builtin_plugin, compile_module, compile_plugin, decode_view,
-    eval_config, is_valid_plugin_name, read_plugin_source, source_set,
+    PLUGIN_MAX_SLICES, PLUGIN_SLICE_FUEL, PLUGIN_TOTAL_FUEL, ProtocolError,
+    REQUIRED_PLUGIN_EXPORTS, ROOT_MODULE, builtin_plugin_source, builtin_plugins_dir,
+    compile_builtin_plugin, compile_module, compile_plugin, decode_view, eval_config,
+    is_valid_plugin_name, read_plugin_source, source_set,
 };
 pub use validate::{
     GenLineError, MAX_GEN_LINES, MAX_LINE_DEPTH, MAX_UI_DEPTH, MAX_UI_NODES, UiDocumentError,

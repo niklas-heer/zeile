@@ -3,12 +3,16 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use zeile_core::{ByteOffset, Edit};
 use zeile_core::{DocumentText, GeneratedLine, LanguageId, LineIdx, TextFaceSpan, Utf16Pos};
 use zeile_display::{DiagSeverity, DisplayFace, GutterMark, InlineDiagnostic};
 use zeile_protocol::{
     DiagnosticInfo, DiagnosticSeverity, Face, GenLine, GitFileStatus, GitStatusEntry,
 };
-use zeile_services::{GitStatusItem, GutterChange, LspDiagnosticItem, SyntaxTokenKind};
+use zeile_services::{
+    GitStatusItem, GutterChange, LspDiagnosticItem, LspTextEdit, SyntaxTokenKind,
+    fuzzy_match_with_indices,
+};
 
 /// The display face of a syntax token; `None` for plain text.
 #[must_use]
@@ -141,6 +145,14 @@ pub fn utf16_offset(text: &DocumentText, line: usize, character: usize) -> zeile
     })
 }
 
+/// An LSP text edit (UTF-16 positions) as a byte edit of `text`.
+#[must_use]
+pub fn lsp_edit(text: &DocumentText, e: &LspTextEdit) -> Edit {
+    let start = utf16_offset(text, e.start_line as usize, e.start_char as usize);
+    let end = utf16_offset(text, e.end_line as usize, e.end_char as usize);
+    Edit::new(start, ByteOffset(end.0.max(start.0)), e.new_text.clone())
+}
+
 /// Inline diagnostics keyed by line, with line-local byte ranges.
 #[must_use]
 pub fn inline_diagnostics(
@@ -210,6 +222,44 @@ pub fn relative(root: &Path, path: &Path) -> String {
         .join("/")
 }
 
+/// Byte ranges of `s` covering the chars at `char_indices`, merged where adjacent.
+#[must_use]
+pub fn char_indices_to_byte_ranges(s: &str, char_indices: &[usize]) -> Vec<(usize, usize)> {
+    let mut wanted: Vec<usize> = char_indices.to_vec();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let mut next = wanted.iter().peekable();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (ci, (b, c)) in s.char_indices().enumerate() {
+        if next.peek().is_none() {
+            break;
+        }
+        if next.peek() == Some(&&ci) {
+            next.next();
+            let end = b + c.len_utf8();
+            match out.last_mut() {
+                Some(r) if r.1 == b => r.1 = end,
+                _ => out.push((b, end)),
+            }
+        }
+    }
+    out
+}
+
+/// Palette matching with the same `nucleo` scorer (and quality floor) as the file picker.
+/// Returns the score and the matched byte ranges of `candidate`.
+#[must_use]
+pub fn palette_match(query: &str, candidate: &str) -> Option<(i64, Vec<(usize, usize)>)> {
+    if query.trim().is_empty() {
+        return Some((0, Vec::new()));
+    }
+    let (score, indices) = fuzzy_match_with_indices(query, candidate)?;
+    Some((
+        i64::from(score),
+        char_indices_to_byte_ranges(candidate, &indices),
+    ))
+}
+
 /// Case-insensitive subsequence match. Returns a score (higher is better) and the matched
 /// byte ranges of `candidate`, merged where adjacent.
 #[must_use]
@@ -262,6 +312,24 @@ mod tests {
         let a = fuzzy_match("main", "src/main.rs").unwrap().0;
         let b = fuzzy_match("main", "src/domain/manifest.rs").map_or(i64::MIN, |m| m.0);
         assert!(a > b);
+    }
+
+    #[test]
+    fn char_indices_become_utf8_byte_ranges() {
+        assert_eq!(
+            char_indices_to_byte_ranges("split_vertical", &[0, 1, 2, 6]),
+            vec![(0, 3), (6, 7)]
+        );
+        // Multi-byte chars: `é` is two bytes.
+        assert_eq!(char_indices_to_byte_ranges("éab", &[0, 1]), vec![(0, 3)]);
+        let (_, ranges) = palette_match("splv", "split_vertical").unwrap();
+        assert!(!ranges.is_empty());
+        assert!(
+            ranges
+                .iter()
+                .all(|&(s, e)| s < e && e <= "split_vertical".len())
+        );
+        assert!(palette_match("", "anything").is_some());
     }
 
     #[test]

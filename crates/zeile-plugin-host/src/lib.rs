@@ -18,7 +18,7 @@ pub mod supervisor;
 
 pub use bridge::{
     BufferReadView, HostDataProvider, HostSnapshot, PROJECTIONS, PluginBrokerPolicy,
-    PolicyViolation, QueuedWrite, WriteAccess,
+    PolicyViolation, QueuedWrite, ResolvedPath, WriteAccess,
 };
 pub use capabilities::{
     ApprovalStatus, ApprovedPlugin, CapabilityLockfile, LOCKFILE_VERSION, source_sha256,
@@ -26,9 +26,9 @@ pub use capabilities::{
 pub use config::{ConfigManager, default_config_path};
 pub use runner::{
     PluginLimits, REPLAY_RING_CAPACITY, ReplayEntry, ReplayRing, RunError, RunErrorKind, RunOutput,
-    RunTelemetry, run_export,
+    RunTelemetry, TranscriptCapture, run_export, run_export_with,
 };
 pub use supervisor::{
-    DispatchResult, LoadedPlugin, PluginStatus, PluginSummary, PluginSupervisor, ReloadOutcome,
-    WorkDispatch,
+    ApprovalRequest, ApproveError, DenyOutcome, DispatchResult, LoadedPlugin, PluginStatus,
+    PluginSummary, PluginSupervisor, ReloadOutcome, WorkDispatch,
 };

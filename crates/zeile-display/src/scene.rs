@@ -264,8 +264,19 @@ pub struct RowCaret {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RowSelection {
     pub start: usize,
+    /// Exclusive end. `text.len() + 1` means the selection also covers the
+    /// row's line break (see [`RowSelection::selects_newline`]).
     pub end: usize,
     pub is_primary: bool,
+}
+
+impl RowSelection {
+    /// True when the selection covers the line break after a row whose text
+    /// is `text_len` bytes long.
+    #[must_use]
+    pub const fn selects_newline(&self, text_len: usize) -> bool {
+        self.end > text_len
+    }
 }
 
 /// A source-backed block that renders as one structured row while no caret

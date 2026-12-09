@@ -13,14 +13,16 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use zeile_core::{BufferId, DocumentText, LanguageId, Revision, TreeSitterEdit};
+use zeile_core::{BufferId, DocumentText, LanguageId, Revision, TreeSitterEdit, Utf16Pos};
 
 use crate::Waker;
 use crate::git::{
     GitDiffOutput, GitStatusItem, GutterChange, compute_gutter_diff, git_commit, git_diff_file,
     git_head_file, git_repo_root, git_stage, git_status, git_unstage,
 };
-use crate::lsp::{LspClient, LspEvent, LspServerConfig, default_server_for_language};
+use crate::lsp::{
+    LspClient, LspEvent, LspRequestId, LspServerConfig, LspTextEdit, default_server_for_language,
+};
 use crate::search::{FileIndex, PickerCandidate, SearchHit, workspace_grep};
 use crate::syntax::{ExtractedSymbol, SyntaxEngine, SyntaxSpan};
 use crate::watcher::{DEFAULT_DEBOUNCE, WatchEvent, WorkspaceWatcher};
@@ -94,8 +96,14 @@ pub enum ServiceReply {
         result: Result<String, String>,
     },
     FileChanged(WatchEvent),
+    /// An event from the language server for `language`. `server_gen`
+    /// identifies the server instance (see [`ServiceHub::lsp_generation`]);
+    /// it grows every time a server for any language starts, so replies from
+    /// a replaced or restarted server can be told apart. After an
+    /// [`LspEvent::Exited`] the hub forgets that server.
     Lsp {
         language: LanguageId,
+        server_gen: u64,
         event: LspEvent,
     },
     /// A service failed to start or a worker reported a problem.
@@ -544,6 +552,11 @@ fn git_worker(workspace_root: &Path, rx: &Receiver<GitJob>, sink: &ReplySink) {
 
 // ----- hub ------------------------------------------------------------------
 
+struct LspEntry {
+    server_gen: u64,
+    client: LspClient,
+}
+
 /// Background services behind one reply queue. See the module docs.
 pub struct ServiceHub {
     root: PathBuf,
@@ -554,7 +567,8 @@ pub struct ServiceHub {
     search: Option<Sender<SearchJob>>,
     git: Option<Sender<GitJob>>,
     watcher: Option<WorkspaceWatcher>,
-    lsp: HashMap<LanguageId, LspClient>,
+    lsp: HashMap<LanguageId, LspEntry>,
+    next_lsp_gen: u64,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -634,6 +648,7 @@ impl ServiceHub {
             git,
             watcher,
             lsp: HashMap::new(),
+            next_lsp_gen: 1,
             threads,
         }
     }
@@ -816,46 +831,195 @@ impl ServiceHub {
     // --- lsp ---
 
     /// Starts a language server for `language`, replacing a running one.
+    /// Returns the new server generation.
     pub fn start_lsp(
         &mut self,
         language: LanguageId,
         config: LspServerConfig,
-    ) -> Result<(), String> {
+    ) -> Result<u64, String> {
         let client = LspClient::spawn_with_waker(config, self.sink.waker.clone())?;
-        if let Some(mut old) = self.lsp.insert(language, client) {
-            old.shutdown();
-        }
-        Ok(())
+        Ok(self.attach_lsp(language, client))
     }
 
-    /// Starts an already connected client (e.g. over an in-process transport).
-    pub fn attach_lsp(&mut self, language: LanguageId, client: LspClient) {
-        if let Some(mut old) = self.lsp.insert(language, client) {
-            old.shutdown();
+    /// Starts an already connected client (e.g. over an in-process
+    /// transport), replacing a running one. Returns the new server generation.
+    pub fn attach_lsp(&mut self, language: LanguageId, client: LspClient) -> u64 {
+        let server_gen = self.next_lsp_gen;
+        self.next_lsp_gen += 1;
+        if let Some(mut old) = self.lsp.insert(language, LspEntry { server_gen, client }) {
+            old.client.shutdown();
         }
+        server_gen
     }
 
     /// Starts the default server for `language` when one is on `PATH`.
-    /// Returns `Ok(false)` when none is available or one already runs.
+    /// Returns `Ok(false)` when none is available or a live one already
+    /// runs; a server whose process has exited is replaced.
     pub fn start_default_lsp(&mut self, language: LanguageId) -> Result<bool, String> {
-        if self.lsp.contains_key(&language) {
+        if self
+            .lsp
+            .get(&language)
+            .is_some_and(|e| !e.client.has_exited())
+        {
             return Ok(false);
         }
         match default_server_for_language(language, &self.root) {
-            Some(config) => self.start_lsp(language, config).map(|()| true),
+            Some(config) => self.start_lsp(language, config).map(|_| true),
             None => Ok(false),
         }
     }
 
     /// The running client for `language`, for document sync and requests.
+    /// Prefer the `lsp_*` wrappers, which also report the server generation.
     #[must_use]
     pub fn lsp(&self, language: LanguageId) -> Option<&LspClient> {
-        self.lsp.get(&language)
+        self.lsp.get(&language).map(|e| &e.client)
     }
 
+    /// The generation of the running server for `language`.
+    #[must_use]
+    pub fn lsp_generation(&self, language: LanguageId) -> Option<u64> {
+        self.lsp.get(&language).map(|e| e.server_gen)
+    }
+
+    /// Stops the server for `language`. No [`LspEvent::Exited`] follows.
     pub fn stop_lsp(&mut self, language: LanguageId) {
-        if let Some(mut client) = self.lsp.remove(&language) {
-            client.shutdown();
+        if let Some(mut entry) = self.lsp.remove(&language) {
+            entry.client.shutdown();
+        }
+    }
+
+    /// Runs `f` on the client for `language`, returning `(server_gen, f(..))`.
+    fn with_lsp<T>(
+        &self,
+        language: LanguageId,
+        f: impl FnOnce(&LspClient) -> T,
+    ) -> Option<(u64, T)> {
+        self.lsp
+            .get(&language)
+            .map(|e| (e.server_gen, f(&e.client)))
+    }
+
+    /// `textDocument/didOpen`. Returns the server generation, if one runs.
+    pub fn lsp_did_open(
+        &self,
+        language: LanguageId,
+        path: &Path,
+        language_id: &str,
+        version: i32,
+        text: &str,
+    ) -> Option<u64> {
+        self.with_lsp(language, |c| c.did_open(path, language_id, version, text))
+            .map(|(g, ())| g)
+    }
+
+    /// Full-text `textDocument/didChange`.
+    pub fn lsp_did_change(
+        &self,
+        language: LanguageId,
+        path: &Path,
+        version: i32,
+        text: &str,
+    ) -> Option<u64> {
+        self.with_lsp(language, |c| c.did_change(path, version, text))
+            .map(|(g, ())| g)
+    }
+
+    /// Incremental `textDocument/didChange`.
+    pub fn lsp_did_change_incremental(
+        &self,
+        language: LanguageId,
+        path: &Path,
+        version: i32,
+        edits: &[LspTextEdit],
+    ) -> Option<u64> {
+        self.with_lsp(language, |c| c.did_change_incremental(path, version, edits))
+            .map(|(g, ())| g)
+    }
+
+    /// `textDocument/didSave`.
+    pub fn lsp_did_save(
+        &self,
+        language: LanguageId,
+        path: &Path,
+        text: Option<&str>,
+    ) -> Option<u64> {
+        self.with_lsp(language, |c| c.did_save(path, text))
+            .map(|(g, ())| g)
+    }
+
+    /// `textDocument/didClose` to the running server for `language`.
+    pub fn lsp_did_close(&self, language: LanguageId, path: &Path) -> Option<u64> {
+        self.with_lsp(language, |c| c.did_close(path))
+            .map(|(g, ())| g)
+    }
+
+    /// `textDocument/hover`; returns `(server_gen, request_id)`.
+    pub fn lsp_request_hover(
+        &self,
+        language: LanguageId,
+        path: &Path,
+        pos: Utf16Pos,
+    ) -> Option<(u64, LspRequestId)> {
+        self.with_lsp(language, |c| c.request_hover(path, pos))
+    }
+
+    /// `textDocument/definition`; returns `(server_gen, request_id)`.
+    pub fn lsp_request_definition(
+        &self,
+        language: LanguageId,
+        path: &Path,
+        pos: Utf16Pos,
+    ) -> Option<(u64, LspRequestId)> {
+        self.with_lsp(language, |c| c.request_definition(path, pos))
+    }
+
+    /// `textDocument/completion`; returns `(server_gen, request_id)`.
+    pub fn lsp_request_completion(
+        &self,
+        language: LanguageId,
+        path: &Path,
+        pos: Utf16Pos,
+    ) -> Option<(u64, LspRequestId)> {
+        self.with_lsp(language, |c| c.request_completion(path, pos))
+    }
+
+    /// `textDocument/rename`; returns `(server_gen, request_id)`.
+    pub fn lsp_request_rename(
+        &self,
+        language: LanguageId,
+        path: &Path,
+        pos: Utf16Pos,
+        new_name: &str,
+    ) -> Option<(u64, LspRequestId)> {
+        self.with_lsp(language, |c| c.request_rename(path, pos, new_name))
+    }
+
+    /// `textDocument/formatting`; returns `(server_gen, request_id)`.
+    pub fn lsp_request_formatting(
+        &self,
+        language: LanguageId,
+        path: &Path,
+        tab_size: u32,
+        insert_spaces: bool,
+    ) -> Option<(u64, LspRequestId)> {
+        self.with_lsp(language, |c| {
+            c.request_formatting(path, tab_size, insert_spaces)
+        })
+    }
+
+    /// Cancels `request_id` when `server_gen` is still the running server
+    /// for `language`; requests to an older server are already moot.
+    pub fn lsp_cancel_request(
+        &self,
+        language: LanguageId,
+        server_gen: u64,
+        request_id: LspRequestId,
+    ) {
+        if let Some(e) = self.lsp.get(&language)
+            && e.server_gen == server_gen
+        {
+            e.client.cancel_request(request_id);
         }
     }
 
@@ -869,16 +1033,25 @@ impl ServiceHub {
         if let Some(w) = &self.watcher {
             out.extend(w.try_recv_all().into_iter().map(ServiceReply::FileChanged));
         }
-        for (language, client) in &self.lsp {
-            out.extend(
-                client
-                    .try_recv_events()
-                    .into_iter()
-                    .map(|event| ServiceReply::Lsp {
-                        language: *language,
-                        event,
-                    }),
-            );
+        let mut exited = Vec::new();
+        for (language, entry) in &self.lsp {
+            for event in entry.client.try_recv_events() {
+                if event == LspEvent::Exited {
+                    exited.push(*language);
+                }
+                out.push(ServiceReply::Lsp {
+                    language: *language,
+                    server_gen: entry.server_gen,
+                    event,
+                });
+            }
+        }
+        // A server whose output closed is gone: reap it so a later
+        // `start_default_lsp` starts a fresh one.
+        for language in exited {
+            if let Some(mut entry) = self.lsp.remove(&language) {
+                entry.client.shutdown();
+            }
         }
         out
     }
@@ -889,9 +1062,13 @@ impl ServiceHub {
         self.search = None;
         self.git = None;
         self.watcher = None;
-        for (_, mut client) in self.lsp.drain() {
-            client.shutdown();
-        }
+        // Shut language servers down in parallel so quitting stays quick.
+        let mut clients: Vec<LspClient> = self.lsp.drain().map(|(_, e)| e.client).collect();
+        thread::scope(|scope| {
+            for client in &mut clients {
+                scope.spawn(move || client.shutdown());
+            }
+        });
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }

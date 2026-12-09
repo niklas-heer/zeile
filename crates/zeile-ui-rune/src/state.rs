@@ -10,12 +10,21 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use zeile_core::{BufferKind, Mode, PaneId};
-use zeile_display::{BufferDecorations, Projection, ProjectionOptions, RowSpec};
+use zeile_core::{BufferId, BufferKind, Mode, PaneId, ProjectionKind, Revision};
+use zeile_display::{
+    BufferDecorations, ParsedMarkdown, Projection, ProjectionOptions, RowSpec,
+    parse_markdown_document,
+};
 
 use crate::host::EditorHost;
-use crate::metrics::{CHAR_W, LINE_H, MD_LINE_H};
+use crate::metrics::{CHAR_W, CODE_TEXT_X, LINE_H, MD_LINE_H};
 use crate::theme::{Theme, ThemePalette};
+
+/// Columns of room kept between the caret and the right or left edge of a code pane.
+const HSCROLL_MARGIN_COLS: f32 = 6.0;
+
+/// The caret position the view last scrolled to: pane, buffer, row, and caret byte.
+pub(crate) type FollowKey = (PaneId, BufferId, usize, usize);
 
 /// Rows projected around a cache miss.
 const WINDOW_BEFORE: usize = 24;
@@ -43,10 +52,14 @@ pub struct UiState {
     pub(crate) scenes: Vec<&'static str>,
     cache: RefCell<HashMap<PaneId, PaneCache>>,
     empty: BufferDecorations,
-    /// Last pointer x inside an editor row, in row-local points.
-    pub(crate) pointer_x: Cell<f32>,
-    /// The caret row last scrolled into view, per pane, with the version that moved it.
-    pub(crate) followed: Cell<Option<(PaneId, usize)>>,
+    /// The caret last scrolled into view.
+    pub(crate) followed: Cell<Option<FollowKey>>,
+    /// Parsed Markdown per buffer revision, so caret moves never re-parse the document.
+    parsed: RefCell<HashMap<BufferId, (Revision, Rc<ParsedMarkdown>)>>,
+    /// Width of each pane's row surface in the last frame.
+    pane_widths: RefCell<HashMap<PaneId, f32>>,
+    /// Horizontal scroll of monospace rows, per pane.
+    hscroll: RefCell<HashMap<PaneId, f32>>,
     theme: Cell<Option<(ThemePalette, Theme)>>,
     /// Source lines of the rows built since the last poll, per pane.
     visible: RefCell<HashMap<PaneId, (usize, usize)>>,
@@ -61,8 +74,10 @@ impl UiState {
             scenes: Vec::new(),
             cache: RefCell::new(HashMap::new()),
             empty: BufferDecorations::default(),
-            pointer_x: Cell::new(-1.0),
             followed: Cell::new(None),
+            parsed: RefCell::new(HashMap::new()),
+            pane_widths: RefCell::new(HashMap::new()),
+            hscroll: RefCell::new(HashMap::new()),
             theme: Cell::new(None),
             visible: RefCell::new(HashMap::new()),
         }
@@ -142,16 +157,104 @@ impl UiState {
             char_width_px: CHAR_W,
             markdown: None,
         };
-        let projection = Projection::with_options(
-            buffer,
-            pane.projection,
-            &pane.selections,
-            &pane.folds,
-            decorations,
-            ime,
-            options,
-        );
+        let parsed = match (buffer, pane.projection) {
+            (BufferKind::Text(_), ProjectionKind::MarkdownRich | ProjectionKind::RawSource) => {
+                self.parsed_markdown(pane.buffer_id, buffer)
+            }
+            _ => None,
+        };
+        let projection = match parsed {
+            Some(parsed) => Projection::with_parsed_markdown(
+                buffer,
+                pane.projection,
+                &pane.selections,
+                &pane.folds,
+                decorations,
+                ime,
+                options,
+                &parsed,
+            ),
+            None => Projection::with_options(
+                buffer,
+                pane.projection,
+                &pane.selections,
+                &pane.folds,
+                decorations,
+                ime,
+                options,
+            ),
+        };
         Some(f(&projection))
+    }
+
+    /// The parsed Markdown of `buffer` at its current revision, parsing only on a miss.
+    fn parsed_markdown(&self, id: BufferId, buffer: &BufferKind) -> Option<Rc<ParsedMarkdown>> {
+        let text = buffer.text()?;
+        let revision = buffer.revision();
+        if let Some((rev, parsed)) = self.parsed.borrow().get(&id)
+            && *rev == revision
+        {
+            return Some(Rc::clone(parsed));
+        }
+        let parsed = Rc::new(parse_markdown_document(text));
+        self.parsed
+            .borrow_mut()
+            .insert(id, (revision, Rc::clone(&parsed)));
+        Some(parsed)
+    }
+
+    /// Records the width of a pane's row surface from the last layout.
+    pub(crate) fn set_pane_width(&self, pane: PaneId, width: f32) {
+        if width.is_finite() && width > 0.0 {
+            self.pane_widths.borrow_mut().insert(pane, width);
+        }
+    }
+
+    /// The width of a pane's row surface, when laid out.
+    pub(crate) fn pane_width(&self, pane: PaneId) -> Option<f32> {
+        self.pane_widths.borrow().get(&pane).copied()
+    }
+
+    /// Horizontal scroll of a pane's monospace rows.
+    pub(crate) fn hscroll(&self, pane: PaneId) -> f32 {
+        self.hscroll.borrow().get(&pane).copied().unwrap_or(0.0)
+    }
+
+    /// Scrolls a monospace pane horizontally just far enough to keep its caret visible.
+    pub(crate) fn follow_caret_x(&self, pane: PaneId) {
+        let meta = self.pane_meta(pane);
+        if !meta.fixed_height {
+            self.hscroll.borrow_mut().remove(&pane);
+            return;
+        }
+        let Some(width) = self.pane_width(pane) else {
+            return;
+        };
+        let caret = meta
+            .active_row
+            .and_then(|r| self.row_spec(pane, r))
+            .and_then(|spec| {
+                let c = spec.carets.iter().find(|c| c.is_primary)?;
+                let at = zeile_display::floor_char_boundary(
+                    &spec.text,
+                    c.byte_offset.min(spec.text.len()),
+                );
+                Some(spec.text[..at].chars().count())
+            });
+        let Some(col) = caret else {
+            return;
+        };
+        let view_w = (width - CODE_TEXT_X - 8.0).max(CHAR_W * 4.0);
+        let margin = (HSCROLL_MARGIN_COLS * CHAR_W).min(view_w / 3.0);
+        let caret_x = col as f32 * CHAR_W;
+        let mut sx = self.hscroll(pane);
+        if caret_x < sx + margin {
+            sx = (caret_x - margin).max(0.0);
+        } else if caret_x + CHAR_W > sx + view_w - margin {
+            sx = caret_x + CHAR_W - view_w + margin;
+        }
+        let sx = (sx / CHAR_W).round() * CHAR_W;
+        self.hscroll.borrow_mut().insert(pane, sx.max(0.0));
     }
 
     fn refresh(&self, pane: PaneId) {
@@ -165,9 +268,11 @@ impl UiState {
         entry.rows.clear();
         let computed = self.with_projection(pane, |p| {
             let ws = self.host.workspace();
+            let insert = pane == ws.active_pane_id() && ws.mode() == Mode::Insert;
             let active_row = ws.pane(pane).and_then(|pn| {
                 let text = ws.buffer(pn.buffer_id)?.text()?;
-                Some(p.row_for_byte(pn.selections.primary().cursor(text)))
+                let sel = pn.selections.primary();
+                Some(p.row_for_byte(if insert { sel.head } else { sel.cursor(text) }))
             });
             let meta = PaneMeta {
                 row_count: p.row_count(),
@@ -249,11 +354,68 @@ impl UiState {
         found
     }
 
-    /// Drops caches of panes that no longer exist.
+    /// Drops caches of panes and buffers that no longer exist.
     pub(crate) fn prune(&self) {
         let ws = self.host.workspace();
         self.cache
             .borrow_mut()
             .retain(|pane, _| ws.pane(*pane).is_some());
+        self.pane_widths
+            .borrow_mut()
+            .retain(|pane, _| ws.pane(*pane).is_some());
+        self.hscroll
+            .borrow_mut()
+            .retain(|pane, _| ws.pane(*pane).is_some());
+        self.parsed
+            .borrow_mut()
+            .retain(|id, _| ws.buffer(*id).is_some());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::rc::Rc;
+
+    use zeile_core::{
+        ByteOffset, CommandId, DocumentText, ProjectionKind, SelectionSet, TextDocument, Workspace,
+    };
+
+    use super::UiState;
+    use crate::simple::SimpleHost;
+
+    fn markdown_state() -> UiState {
+        let mut t = DocumentText::from("# Title\n\nSome *live* text.\n\n- [ ] task\n");
+        t.set_path(Some(PathBuf::from("notes.md")));
+        let mut ws = Workspace::new();
+        ws.open_document(TextDocument::new(t));
+        ws.active_pane_mut().projection = ProjectionKind::MarkdownRich;
+        UiState::new(Box::new(SimpleHost::new(ws)))
+    }
+
+    #[test]
+    fn caret_moves_reuse_the_parsed_markdown() {
+        let mut s = markdown_state();
+        let id = s.host.workspace().active_buffer_id();
+        let pane = s.host.workspace().active_pane_id();
+        let rows = s.pane_meta(pane).row_count;
+        assert!(rows > 3);
+        let buffer = s.host.workspace().buffer(id).unwrap();
+        let first = s.parsed_markdown(id, buffer).unwrap();
+
+        // Moving the caret bumps the host version but not the buffer revision.
+        let host = s.host_as_mut::<SimpleHost>().unwrap();
+        host.workspace_mut()
+            .set_selections(SelectionSet::single(ByteOffset(12)));
+        let _ = s.pane_meta(pane);
+        let buffer = s.host.workspace().buffer(id).unwrap();
+        assert!(Rc::ptr_eq(&first, &s.parsed_markdown(id, buffer).unwrap()));
+
+        // An edit changes the revision and re-parses.
+        let host = s.host_as_mut::<SimpleHost>().unwrap();
+        host.workspace_mut()
+            .execute_command(CommandId::InsertText("x".into()));
+        let buffer = s.host.workspace().buffer(id).unwrap();
+        assert!(!Rc::ptr_eq(&first, &s.parsed_markdown(id, buffer).unwrap()));
     }
 }

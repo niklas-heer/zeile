@@ -4,11 +4,13 @@
 //! (`Workspace::execute_command` and `Workspace::handle_key`).
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::document::{DiskState, DocumentText, LanguageId, LoadError, SaveError, SaveReport};
+use crate::document::{
+    DiskState, DocumentText, LanguageId, LoadError, SaveError, SaveReport, normalize_path,
+};
 use crate::modal::{Keymap, Mode};
 use crate::pos::{BufferId, ByteOffset, LineIdx, PaneId, Revision, SelectionRange, SelectionSet};
 use crate::transaction::{
@@ -35,6 +37,8 @@ pub struct AppliedTransaction {
 pub struct TextDocument {
     text: DocumentText,
     language: LanguageId,
+    /// Name shown for a buffer without a file path, such as `welcome.md`.
+    display_name: Option<String>,
     revision: Revision,
     saved_revision: Revision,
     history: UndoHistory,
@@ -55,6 +59,7 @@ impl TextDocument {
         Self {
             text,
             language,
+            display_name: None,
             revision: Revision(0),
             saved_revision: Revision(0),
             history: UndoHistory::new(),
@@ -65,6 +70,38 @@ impl TextDocument {
     /// Loads a file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LoadError> {
         Ok(Self::new(DocumentText::load(path)?))
+    }
+
+    /// A named, pathless scratch document (welcome, sample, or stress
+    /// buffers). It shows `name` as its title but has no file path, so `:w`
+    /// asks for one instead of writing anywhere.
+    #[must_use]
+    pub fn scratch(name: impl Into<String>, text: impl Into<String>, language: LanguageId) -> Self {
+        let mut doc = Self::new(DocumentText::from(text.into()));
+        doc.language = language;
+        doc.display_name = Some(name.into());
+        doc
+    }
+
+    /// The name shown for a pathless buffer, if one was given.
+    #[must_use]
+    pub fn display_name(&self) -> Option<&str> {
+        self.display_name.as_deref()
+    }
+
+    pub fn set_display_name(&mut self, name: Option<String>) {
+        self.display_name = name;
+    }
+
+    /// A display title: the file name, else the display name, else
+    /// `[scratch]`.
+    #[must_use]
+    pub fn title(&self) -> String {
+        self.path()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .or_else(|| self.display_name.clone())
+            .unwrap_or_else(|| "[scratch]".to_owned())
     }
 
     #[must_use]
@@ -456,14 +493,12 @@ impl BufferKind {
         }
     }
 
-    /// A display title: the file name, the plugin title, or `[scratch]`.
+    /// A display title: the file name, the scratch display name, the plugin
+    /// title, or `[scratch]`.
     #[must_use]
     pub fn title(&self) -> String {
         match self {
-            Self::Text(d) => d.path().and_then(|p| p.file_name()).map_or_else(
-                || "[scratch]".to_owned(),
-                |n| n.to_string_lossy().into_owned(),
-            ),
+            Self::Text(d) => d.title(),
             Self::Generated(g) => g.title().to_owned(),
             Self::Panel(p) => p.title.clone(),
         }
@@ -941,10 +976,23 @@ impl Workspace {
         id
     }
 
+    /// Adds a named, pathless scratch buffer (see [`TextDocument::scratch`])
+    /// and shows it in the active pane.
+    pub fn open_scratch(
+        &mut self,
+        name: impl Into<String>,
+        text: impl Into<String>,
+        language: LanguageId,
+    ) -> BufferId {
+        self.open_document(TextDocument::scratch(name, text, language))
+    }
+
     /// Opens a file in the active pane, reusing an existing buffer for it.
+    /// Relative paths resolve against the current directory; the buffer
+    /// stores an absolute path.
     pub fn open_file(&mut self, path: impl AsRef<Path>) -> Result<BufferId, LoadError> {
-        let path = path.as_ref();
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let path = &normalize_path(path.as_ref());
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
         let existing = self.buffers.iter().find_map(|(id, b)| {
             let p = b.as_text_document()?.path()?;
             let pc = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
@@ -957,7 +1005,7 @@ impl Workspace {
                     Ok(d) => d,
                     Err(LoadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                         let mut text = DocumentText::new();
-                        text.set_path(Some(PathBuf::from(path)));
+                        text.set_path(Some(path.clone()));
                         TextDocument::new(text)
                     }
                     Err(e) => return Err(e),
@@ -1025,8 +1073,18 @@ impl Workspace {
         true
     }
 
-    /// Removes a buffer. Panes showing it switch to another buffer (or a new
-    /// scratch buffer).
+    /// True when `id` is a text buffer with unsaved changes.
+    #[must_use]
+    pub fn is_buffer_modified(&self, id: BufferId) -> bool {
+        self.buffers
+            .get(&id)
+            .and_then(BufferKind::as_text_document)
+            .is_some_and(TextDocument::is_modified)
+    }
+
+    /// Removes a buffer unconditionally, discarding unsaved changes. Panes
+    /// showing it switch to another buffer (or a new scratch buffer). The
+    /// `:bc` command checks [`Workspace::is_buffer_modified`] first.
     pub fn close_buffer(&mut self, id: BufferId) -> bool {
         if self.buffers.remove(&id).is_none() {
             return false;
@@ -1341,6 +1399,44 @@ mod tests {
         assert_eq!(t.panes(), vec![a, c]);
         assert_eq!(t.close_pane(c), Some(a));
         assert_eq!(t.close_pane(a), None);
+    }
+
+    #[test]
+    fn open_file_stores_absolute_paths() {
+        let name = format!("zeile-rel-{}-{}.md", std::process::id(), line!());
+        let mut ws = Workspace::new();
+        let id = ws.open_file(format!("./sub/../{name}")).expect("opens");
+        let path = ws
+            .buffer(id)
+            .and_then(BufferKind::as_text_document)
+            .and_then(TextDocument::path)
+            .expect("path")
+            .to_path_buf();
+        assert!(path.is_absolute(), "{}", path.display());
+        assert_eq!(
+            path,
+            std::env::current_dir().expect("cwd").join(&name),
+            "relative path resolves against the current directory"
+        );
+        // Reopening through another spelling reuses the buffer.
+        assert_eq!(ws.open_file(&name).expect("reuses"), id);
+    }
+
+    #[test]
+    fn scratch_buffers_show_their_name_without_a_path() {
+        let mut ws = Workspace::new();
+        let id = ws.open_scratch("welcome.md", "# Hi\n", LanguageId::Markdown);
+        let buffer = ws.buffer(id).expect("buffer");
+        assert_eq!(buffer.title(), "welcome.md");
+        let doc = buffer.as_text_document().expect("text");
+        assert_eq!(doc.path(), None);
+        assert_eq!(doc.display_name(), Some("welcome.md"));
+        assert_eq!(doc.language(), LanguageId::Markdown);
+        assert_eq!(ws.active_pane().projection, ProjectionKind::MarkdownRich);
+        assert_eq!(
+            BufferKind::Text(TextDocument::default()).title(),
+            "[scratch]"
+        );
     }
 
     #[test]

@@ -166,6 +166,27 @@ impl CapabilityLockfile {
             .extend(summary.externs.iter().chain(&summary.unknown).cloned());
     }
 
+    /// Record `summary` for `name` only when the lockfile has no entry for it yet. Returns
+    /// whether an entry was created. An existing entry is never touched, so seeding can
+    /// never silently grant capabilities the user did not approve.
+    pub fn approve_if_missing(
+        &mut self,
+        name: &str,
+        sha256: &str,
+        summary: &CapabilitySummary,
+    ) -> bool {
+        if self.plugins.contains_key(name) {
+            return false;
+        }
+        self.approve(name, sha256, summary);
+        true
+    }
+
+    /// The source hash recorded when `name` was last approved or ran approved.
+    pub fn approved_sha(&self, name: &str) -> Option<&str> {
+        self.plugins.get(name).map(|e| e.sha256.as_str())
+    }
+
     /// Update the recorded hash of an approved plugin without changing its externs.
     pub fn refresh_sha(&mut self, name: &str, sha256: &str) {
         if let Some(entry) = self.plugins.get_mut(name) {
@@ -177,15 +198,67 @@ impl CapabilityLockfile {
         self.plugins.remove(name)
     }
 
-    /// Approve the embedded first-party plugins (`outline`, `diagnostics`, `git_status`)
-    /// with exactly the externs their current sources reach.
-    pub fn approve_builtins(&mut self) {
+    /// First-run seeding: approve each embedded first-party plugin (`outline`,
+    /// `diagnostics`, `git_status`) that has no lockfile entry yet, with exactly the externs
+    /// its current source reaches. Returns the names that were seeded.
+    ///
+    /// Existing entries are left alone ([`Self::approve_if_missing`]): when an upgrade makes
+    /// a built-in reach more externs than its entry approved, the supervisor asks the user
+    /// instead of the lockfile silently growing on launch.
+    pub fn approve_builtins(&mut self) -> Vec<String> {
+        let mut seeded = Vec::new();
         for (name, source) in BUILTIN_PLUGINS {
+            if self.plugins.contains_key(*name) {
+                continue;
+            }
             // Built-ins are compiled in CI; a failure here leaves them unapproved.
             if let Ok(module) = compile_builtin_plugin(name, false) {
                 let summary = CapabilitySummary::for_exports(&module.program, PLUGIN_EXPORTS);
-                self.approve(name, &source_sha256(source), &summary);
+                if self.approve_if_missing(name, &source_sha256(source), &summary) {
+                    seeded.push((*name).to_owned());
+                }
             }
         }
+        seeded
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caps(externs: &[&str]) -> CapabilitySummary {
+        CapabilitySummary::from_reaches(externs.iter().map(|e| (*e).to_owned()))
+    }
+
+    #[test]
+    fn seeding_never_expands_an_existing_entry() {
+        let mut lock = CapabilityLockfile::new();
+        lock.approve("git_status", "old", &caps(&["editor.git_status_json"]));
+        let seeded = lock.approve_builtins();
+        assert!(!seeded.contains(&"git_status".to_owned()), "{seeded:?}");
+        assert_eq!(
+            lock.get("git_status").unwrap().externs,
+            BTreeSet::from(["editor.git_status_json".to_owned()])
+        );
+        assert_eq!(lock.approved_sha("git_status"), Some("old"));
+        // Missing built-ins are seeded with exactly what they reach.
+        assert!(seeded.contains(&"outline".to_owned()));
+        assert!(
+            lock.get("outline")
+                .unwrap()
+                .externs
+                .contains("editor.jump_to")
+        );
+
+        assert!(!lock.approve_if_missing("git_status", "new", &caps(&["editor.git_commit"])));
+        assert!(
+            !lock
+                .get("git_status")
+                .unwrap()
+                .externs
+                .contains("editor.git_commit")
+        );
+        assert!(lock.approve_if_missing("fresh", "h", &caps(&["editor.set_status"])));
     }
 }

@@ -6,17 +6,23 @@ use zeile_core::{BufferKind, Mode, PromptKind, Severity, SplitAxis, SplitNode};
 
 use crate::host::UiCommand;
 use crate::metrics::SIDEBAR_W;
-use crate::overlay::{capability_modal, pending_infobox, render_overlay};
-use crate::pane::render_pane;
+use crate::overlay::{capability_modal, pending_infobox, quit_modal, render_overlay};
+use crate::pane::{render_pane, scroll_key};
 use crate::panel::render_document;
 use crate::state::UiState;
 use crate::theme::Theme;
 
 /// Rune's `view` callback.
-pub(crate) fn view(s: &UiState, _cx: &mut Cx<UiState>) -> El {
+pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     s.prune();
     let t = s.theme();
     let ws = s.host.workspace();
+    // Row surfaces size their content (horizontal scroll, Mermaid width) from the last layout.
+    for pane in ws.panes() {
+        if let Some([w, _]) = cx.layout_size(&scroll_key(pane.id)) {
+            s.set_pane_width(pane.id, w);
+        }
+    }
     let panes = row()
         .key("panes")
         .grow(1.0)
@@ -44,15 +50,20 @@ pub(crate) fn view(s: &UiState, _cx: &mut Cx<UiState>) -> El {
         root = root.child(conflict_banner(&t, &c.path));
     }
     root = root.child(body).child(status_bar(s, &t));
-    if let Some(o) = s.host.overlay() {
+    let overlay = s.host.overlay();
+    if let Some(o) = overlay {
         root = root.child(render_overlay(&t, o));
     }
+    let modal = s.host.capability_prompt().is_some() || s.host.quit_confirm().is_some();
+    // The pending-key infobox belongs to the editor; any overlay or modal hides it.
     let hints = ws.pending_hints();
-    if !hints.is_empty() {
+    if !hints.is_empty() && overlay.is_none() && !modal {
         root = root.child(pending_infobox(&t, ws.keymap().pending_label(), &hints));
     }
     if let Some(p) = s.host.capability_prompt() {
         root = root.child(capability_modal(&t, p));
+    } else if let Some(q) = s.host.quit_confirm() {
+        root = root.child(quit_modal(&t, q));
     }
     root
 }
@@ -277,11 +288,13 @@ fn sidebar(s: &UiState, t: &Theme) -> El {
     col()
         .key("sidebar")
         .w(SIDEBAR_W)
+        .min_w(SIDEBAR_W)
         .h_full()
         .padding(14.0)
         .radius(8.0)
         .fill(t.surface)
         .border(1.0, t.border)
+        .clip_rounded(8.0)
         .scroll(ScrollSpec::default())
         .transition(Transition::opacity())
         .child(panels)
@@ -353,7 +366,13 @@ fn status_bar(s: &UiState, t: &Theme) -> El {
     }
     let pane = ws.active_pane();
     if let Some(txt) = ws.buffer(pane.buffer_id).and_then(BufferKind::text) {
-        let cursor = pane.selections.primary().cursor(txt);
+        // In Insert mode the caret is the head (the insertion point), not the block cursor.
+        let sel = pane.selections.primary();
+        let cursor = if ws.mode() == Mode::Insert {
+            sel.head
+        } else {
+            sel.cursor(txt)
+        };
         let (line, col) = txt.line_col_bytes(cursor);
         let sels = pane.selections.len();
         right = right.child(

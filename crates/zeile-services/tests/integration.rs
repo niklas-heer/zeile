@@ -14,8 +14,9 @@ use zeile_core::{
     BufferId, ByteOffset, ChangeSet, DocumentText, Edit, LanguageId, Revision, Utf16Pos,
 };
 use zeile_services::{
-    GitOp, GutterChange, LspClient, LspEvent, LspServerConfig, ServiceHub, ServiceHubConfig,
-    ServiceReply, SyntaxTokenKind, path_to_uri, read_rpc_message, write_rpc_message,
+    GitOp, GutterChange, LspClient, LspEvent, LspServerConfig, LspTextEdit, ServiceHub,
+    ServiceHubConfig, ServiceReply, SyntaxTokenKind, path_to_uri, read_rpc_message,
+    write_rpc_message,
 };
 
 // ----- helpers --------------------------------------------------------------
@@ -165,7 +166,15 @@ fn mock_server(input: PipeReader, mut output: PipeWriter) -> Vec<String> {
                 send(
                     &mut output,
                     json!({"id": id, "result": [
-                        {"label": "push", "kind": 2, "detail": "fn push(&mut self)"}
+                        {"label": "push", "kind": 2, "detail": "fn push(&mut self)",
+                         "textEdit": {
+                            "range": {"start": {"line": 0, "character": 1}, "end": {"line": 0, "character": 3}},
+                            "newText": "push(item)"
+                         },
+                         "additionalTextEdits": [{
+                            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                            "newText": "use std::vec::Vec;\n"
+                         }]}
                     ]}),
                 );
             }
@@ -189,6 +198,15 @@ fn mock_server(input: PipeReader, mut output: PipeWriter) -> Vec<String> {
                         "newText": "fn"
                     }]}),
                 );
+            }
+            "textDocument/didClose" => {
+                let uri = params["textDocument"]["uri"].as_str().unwrap_or_default();
+                if uri.ends_with("/zeile-test-die") {
+                    // Simulate a crash: close the output.
+                    seen.push("crash".into());
+                    break;
+                }
+                seen.push(format!("didClose {uri}"));
             }
             "shutdown" => send(&mut output, json!({"id": id, "result": null})),
             "exit" => break,
@@ -302,6 +320,27 @@ fn lsp_round_trip_over_in_process_pipes() {
     assert_eq!(
         (items[0].label.as_str(), items[0].kind.as_str()),
         ("push", "method")
+    );
+    assert_eq!(items[0].insert_text, "push(item)");
+    assert_eq!(
+        items[0].text_edit,
+        Some(LspTextEdit {
+            start_line: 0,
+            start_char: 1,
+            end_line: 0,
+            end_char: 3,
+            new_text: "push(item)".into()
+        })
+    );
+    assert_eq!(
+        items[0].additional_text_edits,
+        vec![LspTextEdit {
+            start_line: 0,
+            start_char: 0,
+            end_line: 0,
+            end_char: 0,
+            new_text: "use std::vec::Vec;\n".into()
+        }]
     );
 
     let ren_id = client.request_rename(
@@ -728,18 +767,21 @@ fn service_hub_end_to_end() {
 
     // LSP events are funnelled through the same poll.
     let (client, server) = connect_mock(&root);
-    hub.attach_lsp(LanguageId::Rust, client);
-    hub.lsp(LanguageId::Rust)
-        .expect("client")
-        .did_open(&root.join("src/main.rs"), "rust", 1, src);
+    let rust_gen = hub.attach_lsp(LanguageId::Rust, client);
+    assert_eq!(hub.lsp_generation(LanguageId::Rust), Some(rust_gen));
+    assert_eq!(
+        hub.lsp_did_open(LanguageId::Rust, &root.join("src/main.rs"), "rust", 1, src),
+        Some(rust_gen)
+    );
     collect_until(&mut hub, &mut replies, |r| {
         r.iter().any(|x| {
             matches!(
                 x,
                 ServiceReply::Lsp {
                     language: LanguageId::Rust,
+                    server_gen,
                     event: LspEvent::Diagnostics { .. }
-                }
+                } if *server_gen == rust_gen
             )
         })
     });
@@ -750,11 +792,133 @@ fn service_hub_end_to_end() {
             ..
         }
     )));
+    let (comp_gen, comp_id) = hub
+        .lsp_request_completion(
+            LanguageId::Rust,
+            &root.join("src/main.rs"),
+            Utf16Pos {
+                line: 0,
+                character: 1,
+            },
+        )
+        .expect("running");
+    assert_eq!(comp_gen, rust_gen);
+    collect_until(&mut hub, &mut replies, |r| {
+        r.iter().any(|x| {
+            matches!(
+                x,
+                ServiceReply::Lsp { server_gen, event: LspEvent::Completion { request_id, .. }, .. }
+                    if *server_gen == comp_gen && *request_id == comp_id
+            )
+        })
+    });
+    assert_eq!(
+        hub.lsp_did_close(LanguageId::Rust, &root.join("src/main.rs")),
+        Some(rust_gen)
+    );
+    assert_eq!(hub.lsp_did_close(LanguageId::Go, &root.join("x.go")), None);
+    assert_eq!(
+        hub.lsp_request_hover(
+            LanguageId::Go,
+            &root,
+            Utf16Pos {
+                line: 0,
+                character: 0
+            }
+        ),
+        None
+    );
 
     assert!(wakes.load(Ordering::SeqCst) > 0, "waker should run");
     hub.shutdown();
     let seen = server.join().expect("server");
     assert_eq!(seen.last().map(String::as_str), Some("exit"));
+    let close = format!("didClose {}", path_to_uri(&root.join("src/main.rs")));
+    assert!(seen.contains(&close), "{seen:?}");
+}
+
+#[test]
+fn service_hub_reports_language_and_generation_on_exit() {
+    let dir = TempDir::new("hub-exit");
+    let root = dir.path().to_path_buf();
+    let mut hub = ServiceHub::new(ServiceHubConfig::new(&root));
+    let mut replies = Vec::new();
+
+    let (rust, rust_server) = connect_mock(&root);
+    let rust_gen = hub.attach_lsp(LanguageId::Rust, rust);
+    let (go, go_server) = connect_mock(&root);
+    let go_gen = hub.attach_lsp(LanguageId::Go, go);
+    assert!(go_gen > rust_gen);
+    collect_until(&mut hub, &mut replies, |r| {
+        r.iter()
+            .filter(|x| {
+                matches!(
+                    x,
+                    ServiceReply::Lsp {
+                        event: LspEvent::Initialized,
+                        ..
+                    }
+                )
+            })
+            .count()
+            == 2
+    });
+    assert!(replies.iter().any(|x| matches!(
+        x,
+        ServiceReply::Lsp { language: LanguageId::Go, server_gen, event: LspEvent::Initialized }
+            if *server_gen == go_gen
+    )));
+
+    // The Go server dies; only Go reports an exit, with its generation.
+    hub.lsp_did_close(LanguageId::Go, &root.join("zeile-test-die"));
+    collect_until(&mut hub, &mut replies, |r| {
+        r.iter().any(|x| {
+            matches!(
+                x,
+                ServiceReply::Lsp {
+                    event: LspEvent::Exited,
+                    ..
+                }
+            )
+        })
+    });
+    let exits: Vec<(LanguageId, u64)> = replies
+        .iter()
+        .filter_map(|x| match x {
+            ServiceReply::Lsp {
+                language,
+                server_gen,
+                event: LspEvent::Exited,
+            } => Some((*language, *server_gen)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(exits, vec![(LanguageId::Go, go_gen)]);
+    // The exited server is forgotten; Rust keeps running.
+    assert_eq!(hub.lsp_generation(LanguageId::Go), None);
+    assert_eq!(hub.lsp_generation(LanguageId::Rust), Some(rust_gen));
+    let go_seen = go_server.join().expect("go server");
+    assert_eq!(go_seen.last().map(String::as_str), Some("crash"));
+
+    // A replacement gets a fresh generation.
+    let (rust2, rust2_server) = connect_mock(&root);
+    let rust2_gen = hub.attach_lsp(LanguageId::Rust, rust2);
+    assert!(rust2_gen > go_gen);
+    assert_eq!(hub.lsp_generation(LanguageId::Rust), Some(rust2_gen));
+    let old = rust_server.join().expect("old rust server");
+    assert_eq!(old.last().map(String::as_str), Some("exit"));
+
+    let started = Instant::now();
+    hub.shutdown();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(
+        rust2_server
+            .join()
+            .expect("server")
+            .last()
+            .map(String::as_str),
+        Some("exit")
+    );
 }
 
 #[test]

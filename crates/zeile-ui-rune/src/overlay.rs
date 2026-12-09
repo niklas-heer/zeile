@@ -5,8 +5,8 @@ use rune::tok::{TextStyle, motion};
 use rune::{Color, El, Span, Transition, col, el, row, text};
 
 use crate::host::{
-    CapabilityPrompt, CompletionOverlay, HoverCard, PickerKind, PickerOverlay, SearchOverlay,
-    UiCommand, UiOverlay,
+    CapabilityPrompt, CompletionOverlay, HoverCard, PickerKind, PickerOverlay, PromptOverlay,
+    QuitConfirm, SearchOverlay, UiCommand, UiOverlay,
 };
 use crate::state::UiState;
 use crate::theme::Theme;
@@ -297,6 +297,28 @@ fn completion(t: &Theme, c: &CompletionOverlay) -> El {
         .child(card)
 }
 
+fn prompt(t: &Theme, p: &PromptOverlay) -> El {
+    let card = panel_card(t, "prompt-card", 560.0)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    text(p.title.clone())
+                        .font(TextStyle::new(13.5, 700.0))
+                        .color(t.text),
+                )
+                .child(
+                    text(p.hint.clone())
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(t.dim),
+                ),
+        )
+        .child(query_line(t, &p.label, &p.input, ""));
+    scrim("overlay-prompt", true).pt(84.0).child(card)
+}
+
 /// The open overlay.
 pub(crate) fn render_overlay(t: &Theme, overlay: &UiOverlay) -> El {
     match overlay {
@@ -304,7 +326,68 @@ pub(crate) fn render_overlay(t: &Theme, overlay: &UiOverlay) -> El {
         UiOverlay::Search(s) => search(t, s),
         UiOverlay::Hover(h) => hover(t, h),
         UiOverlay::Completion(c) => completion(t, c),
+        UiOverlay::Prompt(p) => prompt(t, p),
     }
+}
+
+fn modal_button(t: &Theme, key: &str, label: &str, tone: Option<Color>, cmd: UiCommand) -> El {
+    el().key(key.to_owned())
+        .px(14.0)
+        .py(7.0)
+        .radius(8.0)
+        .fill(tone.unwrap_or(t.surface_alt))
+        .border(1.0, tone.unwrap_or(t.border))
+        .press_scale(0.96)
+        .on_press(move |s: &mut UiState| s.host.command(cmd.clone()))
+        .child(
+            text(label)
+                .font(TextStyle::new(
+                    12.5,
+                    if tone.is_some() { 700.0 } else { 600.0 },
+                ))
+                .color(if tone.is_some() { t.bg } else { t.text }),
+        )
+}
+
+/// Confirmation after a vetoed window close while buffers have unsaved changes.
+pub(crate) fn quit_modal(t: &Theme, q: &QuitConfirm) -> El {
+    let card = panel_card(t, "quit-card", 520.0)
+        .padding(18.0)
+        .gap(10.0)
+        .border(1.0, t.warning.alpha(0.7))
+        .child(
+            text("Quit with unsaved changes?")
+                .font(TextStyle::new(16.0, 700.0))
+                .color(t.text),
+        )
+        .child(
+            text(q.message())
+                .key("quit-message")
+                .font(TextStyle::new(12.5, 400.0))
+                .color(t.muted)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .justify_end()
+                .child(modal_button(
+                    t,
+                    "quit-cancel",
+                    "Cancel  esc",
+                    None,
+                    UiCommand::QuitDecision { discard: false },
+                ))
+                .child(modal_button(
+                    t,
+                    "quit-discard",
+                    "Discard & Quit  q",
+                    Some(t.warning),
+                    UiCommand::QuitDecision { discard: true },
+                )),
+        );
+    scrim("overlay-quit", false).justify_center().child(card)
 }
 
 /// Helix-style infobox listing the keys a pending sequence can continue with.
@@ -390,47 +473,36 @@ pub(crate) fn capability_modal(t: &Theme, p: &CapabilityPrompt) -> El {
                 .wrap(),
         );
     }
-    card = card.child(list).child(
-        row()
-            .w_full()
-            .gap(10.0)
-            .justify_end()
-            .child(
-                el().key("capability-deny")
-                    .px(14.0)
-                    .py(7.0)
-                    .radius(8.0)
-                    .fill(t.surface_alt)
-                    .border(1.0, t.border)
-                    .press_scale(0.96)
-                    .on_press(move |s: &mut UiState| {
-                        s.host.command(UiCommand::CapabilityDecision {
-                            plugin: deny_plugin.clone(),
-                            approve: false,
-                        });
-                    })
-                    .child(text("Deny").font(TextStyle::new(12.5, 600.0)).color(t.text)),
-            )
-            .child(
-                el().key("capability-approve")
-                    .px(14.0)
-                    .py(7.0)
-                    .radius(8.0)
-                    .fill(t.success)
-                    .press_scale(0.96)
-                    .on_press(move |s: &mut UiState| {
-                        s.host.command(UiCommand::CapabilityDecision {
-                            plugin: plugin.clone(),
-                            approve: true,
-                        });
-                    })
-                    .child(
-                        text("Approve")
-                            .font(TextStyle::new(12.5, 700.0))
-                            .color(t.bg),
-                    ),
-            ),
-    );
+    let deny = UiCommand::CapabilityDecision {
+        plugin: deny_plugin,
+        approve: false,
+    };
+    let approve = UiCommand::CapabilityDecision {
+        plugin,
+        approve: true,
+    };
+    card = card
+        .child(list)
+        .child(
+            text("[a] Approve   [Enter / Esc] Deny (keep previous)")
+                .key("capability-keys")
+                .font(TextStyle::new(11.5, 600.0).mono())
+                .color(t.dim),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .justify_end()
+                .child(modal_button(t, "capability-deny", "Deny", None, deny))
+                .child(modal_button(
+                    t,
+                    "capability-approve",
+                    "Approve",
+                    Some(t.success),
+                    approve,
+                )),
+        );
     scrim("overlay-capability", false)
         .justify_center()
         .child(card)

@@ -345,7 +345,7 @@ fn custom_keymap_overrides() {
         .expect_err("two bad entries");
     assert_eq!(errors.len(), 2);
     let out = feed(&mut ws, "<C-s>");
-    assert!(matches!(&out[0], CommandOutcome::Failed(m) if m.contains("no file name")));
+    assert!(matches!(&out[0], CommandOutcome::Failed(m) if m.contains("No file path")));
     let out = feed(&mut ws, "<space>x");
     assert_eq!(
         host_command(&out[1]),

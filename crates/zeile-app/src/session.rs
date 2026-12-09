@@ -1,7 +1,7 @@
 //! Session persistence and the capability lockfile location.
 //!
 //! A session remembers the open files, the active file, and each file's cursor line in
-//! `$XDG_DATA_HOME/zeile/session.json`. Headless renders (`--snap`, `--scene`) never read or
+//! `$XDG_DATA_HOME/zeile/session-<hash>.json`, one file per workspace root. Headless renders (`--snap`, `--scene`) never read or
 //! write it.
 
 use std::io;
@@ -101,10 +101,23 @@ pub fn set_cursor_line(ws: &mut Workspace, line: usize) {
     ));
 }
 
-/// `$XDG_DATA_HOME/zeile/session.json` (or the platform equivalent).
+/// `$XDG_DATA_HOME/zeile/session-<hash>.json` (or the platform equivalent), keyed by the
+/// canonical workspace root so each project keeps its own session.
 #[must_use]
-pub fn default_session_path() -> Option<PathBuf> {
-    dirs::data_local_dir().map(|d| d.join("zeile").join("session.json"))
+pub fn default_session_path(root: &Path) -> Option<PathBuf> {
+    dirs::data_local_dir().map(|d| d.join("zeile").join(session_file_name(root)))
+}
+
+/// `session-<16 hex digits>.json`: a stable FNV-1a hash of the canonical root path.
+#[must_use]
+pub fn session_file_name(root: &Path) -> String {
+    let canonical = absolute(root);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in canonical.as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("session-{hash:016x}.json")
 }
 
 /// `$XDG_CONFIG_HOME/zeile/capabilities.json` (or the platform equivalent).

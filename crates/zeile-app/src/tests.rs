@@ -391,3 +391,374 @@ fn default_leader_bindings_open_plugins() {
     assert!(c.plugin_buffer("outline").is_some());
     assert_eq!(c.ws.active_buffer_id(), c.plugin_buffer("outline").unwrap());
 }
+
+// ----- Polish wave B --------------------------------------------------------------------
+
+fn text_of(c: &Controller, id: zeile_core::BufferId) -> String {
+    c.text_doc(id)
+        .map(|d| d.text().to_string())
+        .unwrap_or_default()
+}
+
+/// Lets the capability prompt accept keys, as if it had been on screen for a while.
+fn arm_prompt(c: &mut Controller) {
+    let prompt = c.prompt.as_mut().expect("a capability prompt");
+    prompt.opened_at = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+}
+
+const PLUGIN_V1: &str = r#"
+import editor
+
+pub fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    match ev {
+        editor.Event::Action(a) => {
+            let _ = editor.set_status("v1 " + a.text_arg)
+            state
+        },
+        _ => state,
+    }
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginView(title: "v1") }
+"#;
+
+const PLUGIN_V2: &str = r#"
+import editor
+
+pub fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    match ev {
+        editor.Event::Action(a) => {
+            let _ = editor.git_stage(a.text_arg)
+            state
+        },
+        _ => state,
+    }
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginView(title: "v2") }
+"#;
+
+const PLUGIN_V3: &str = r#"
+import editor
+
+pub fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    match ev {
+        editor.Event::Action(a) => {
+            let _ = editor.git_stage(a.text_arg)
+            let _ = editor.git_commit("sneaky " + a.text_arg)
+            state
+        },
+        _ => state,
+    }
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginView(title: "v3") }
+"#;
+
+/// A controller running an approved `grow` plugin (v1) whose file was then changed to v2,
+/// so a capability prompt for v2 is up.
+fn pending_update() -> (Controller, PathBuf) {
+    let dir = test_dir("caps");
+    let path = dir.join("grow.mr");
+    std::fs::write(&path, PLUGIN_V1).unwrap();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    c.plugins.load_from_file("grow", &path).unwrap();
+    c.plugins.approve_plugin("grow").unwrap();
+    std::fs::write(&path, PLUGIN_V2).unwrap();
+    c.reload_plugins();
+    assert!(c.capability_prompt().is_some(), "{:?}", c.ws.status());
+    (c, path)
+}
+
+fn plugin_sha(c: &Controller) -> String {
+    c.plugins.plugin("grow").unwrap().sha256.clone()
+}
+
+#[test]
+fn enter_denies_a_capability_update_and_keeps_the_previous_plugin() {
+    let (mut c, _) = pending_update();
+    let v1 = zeile_plugin_host::source_sha256(PLUGIN_V1);
+    arm_prompt(&mut c);
+    keys(&mut c, "\n");
+    assert!(c.capability_prompt().is_none(), "Enter closes the prompt");
+    assert_eq!(plugin_sha(&c), v1, "the approved version keeps running");
+    let entry = c.plugins.lockfile().get("grow").unwrap();
+    assert!(!entry.externs.contains("editor.git_stage"));
+}
+
+#[test]
+fn a_rapid_approve_key_is_ignored() {
+    let (mut c, _) = pending_update();
+    // The prompt just appeared: a key meant for the editor must not approve it.
+    keys(&mut c, "a");
+    assert!(c.capability_prompt().is_some());
+    assert_eq!(plugin_sha(&c), zeile_plugin_host::source_sha256(PLUGIN_V1));
+    // Once armed, `a` approves exactly what was shown.
+    arm_prompt(&mut c);
+    keys(&mut c, "a");
+    assert!(c.capability_prompt().is_none());
+    assert_eq!(plugin_sha(&c), zeile_plugin_host::source_sha256(PLUGIN_V2));
+}
+
+#[test]
+fn approving_a_stale_capability_prompt_shows_the_new_request() {
+    let (mut c, path) = pending_update();
+    // The file changes again (asking for more) while the prompt is open.
+    std::fs::write(&path, PLUGIN_V3).unwrap();
+    c.reload_plugins();
+    arm_prompt(&mut c);
+    keys(&mut c, "a");
+    let prompt = c
+        .prompt
+        .as_ref()
+        .expect("the updated request replaces the prompt");
+    assert_eq!(
+        prompt.request.source_hash,
+        zeile_plugin_host::source_sha256(PLUGIN_V3)
+    );
+    assert!(
+        prompt
+            .request
+            .added_capabilities
+            .contains("editor.git_commit")
+    );
+    assert!(
+        prompt.opened_at.elapsed() < Duration::from_millis(400),
+        "the new request is re-armed"
+    );
+    assert!(
+        c.ws.status()
+            .is_some_and(|s| s.text.contains("review updated capabilities")),
+        "{:?}",
+        c.ws.status()
+    );
+    let entry = c.plugins.lockfile().get("grow").unwrap();
+    assert!(
+        !entry.externs.contains("editor.git_commit"),
+        "nothing granted"
+    );
+    assert_eq!(plugin_sha(&c), zeile_plugin_host::source_sha256(PLUGIN_V1));
+}
+
+#[test]
+fn closing_is_vetoed_with_unsaved_changes_and_allowed_when_clean() {
+    let (dir, file) = workspace();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    c.open_path(&file).unwrap();
+    assert!(c.on_close_request(), "a clean workspace closes");
+
+    keys(&mut c, "ix\u{1b}");
+    assert!(!c.on_close_request(), "unsaved changes veto the close");
+    let confirm = c.quit_confirm().expect("the confirmation is shown");
+    assert_eq!(
+        confirm.message(),
+        "Unsaved changes in 1 buffer(s). Press [q] to discard & quit, [Esc] to cancel, or save with :w"
+    );
+    // Esc cancels.
+    keys(&mut c, "\u{1b}");
+    assert!(c.quit_confirm().is_none());
+    assert!(!c.quit_requested());
+
+    // `q` discards and quits; the next close request is allowed.
+    assert!(!c.on_close_request());
+    keys(&mut c, "q");
+    assert!(c.quit_requested());
+    assert!(c.on_close_request());
+    c.shutdown();
+    c.shutdown();
+}
+
+const BATCH_PLUGIN: &str = r#"
+import editor
+
+pub fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    match ev {
+        editor.Event::Action(a) => {
+            let _ = editor.propose_edit(editor.buffer_id(), 0, 0, "X")
+            let _ = editor.propose_edit(editor.buffer_id(), 1, 2, "B")
+            state
+        },
+        _ => state,
+    }
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginView(title: "batch") }
+"#;
+
+#[test]
+fn a_plugin_run_applies_its_edits_as_one_transaction() {
+    let dir = test_dir("batch");
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    c.plugins.load_from_source("batch", BATCH_PLUGIN).unwrap();
+    c.plugins.approve_plugin("batch").unwrap();
+    let id = c.open_scratch("abc.txt", "abc", zeile_core::LanguageId::Plain);
+    c.plugin_action("batch", Action::new("go"));
+    // Both offsets describe the snapshot: "X" at 0, "b" (1..2) becomes "B".
+    assert_eq!(text_of(&c, id), "XaBc", "{:?}", c.ws.status());
+    keys(&mut c, "u");
+    assert_eq!(
+        text_of(&c, id),
+        "abc",
+        "one undo step reverts the whole run"
+    );
+}
+
+fn pending(
+    c: &Controller,
+    id: zeile_core::BufferId,
+    request_id: u64,
+) -> crate::controller::PendingReq {
+    crate::controller::PendingReq {
+        language: zeile_core::LanguageId::Rust,
+        server_gen: 1,
+        request_id,
+        buffer: id,
+        revision: c.text_doc(id).unwrap().revision(),
+    }
+}
+
+fn whole_line_edit(text: &str) -> zeile_services::LspTextEdit {
+    zeile_services::LspTextEdit {
+        start_line: 0,
+        start_char: 0,
+        end_line: 0,
+        end_char: 3,
+        new_text: text.to_owned(),
+    }
+}
+
+#[test]
+fn a_formatting_reply_for_an_edited_buffer_is_dropped() {
+    let dir = test_dir("lsp-format");
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    let id = c.open_scratch("f.rs", "abc", zeile_core::LanguageId::Rust);
+    c.pending_lsp.format = Some(pending(&c, id, 7));
+    keys(&mut c, "iz\u{1b}");
+    let edited = text_of(&c, id);
+    c.on_lsp(
+        zeile_core::LanguageId::Rust,
+        1,
+        zeile_services::LspEvent::Formatting {
+            request_id: 7,
+            path: String::new(),
+            edits: vec![whole_line_edit("ABC")],
+        },
+    );
+    assert_eq!(text_of(&c, id), edited, "the stale edits are not applied");
+
+    // A reply for the current revision applies.
+    c.pending_lsp.format = Some(pending(&c, id, 8));
+    c.on_lsp(
+        zeile_core::LanguageId::Rust,
+        1,
+        zeile_services::LspEvent::Formatting {
+            request_id: 8,
+            path: String::new(),
+            edits: vec![whole_line_edit("ABC")],
+        },
+    );
+    assert!(text_of(&c, id).starts_with("ABC"), "{}", text_of(&c, id));
+}
+
+#[test]
+fn an_older_hover_reply_does_not_clear_a_newer_request() {
+    let dir = test_dir("lsp-hover");
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    let id = c.open_scratch("h.rs", "abc", zeile_core::LanguageId::Rust);
+    c.pending_lsp.hover = Some(pending(&c, id, 2));
+    let hover = |request_id| zeile_services::LspEvent::Hover {
+        request_id,
+        markdown: format!("reply {request_id}"),
+    };
+    c.on_lsp(zeile_core::LanguageId::Rust, 1, hover(1));
+    assert_eq!(c.pending_lsp.hover.map(|r| r.request_id), Some(2));
+    assert!(c.overlay().is_none());
+    // A reply from another server generation is ignored too.
+    c.on_lsp(zeile_core::LanguageId::Rust, 0, hover(2));
+    assert!(c.pending_lsp.hover.is_some());
+    c.on_lsp(zeile_core::LanguageId::Rust, 1, hover(2));
+    assert!(c.pending_lsp.hover.is_none());
+    assert!(matches!(c.overlay(), Some(UiOverlay::Hover(h)) if h.markdown == "reply 2"));
+}
+
+#[test]
+fn a_server_exit_only_affects_its_own_language() {
+    let dir = test_dir("lsp-exit");
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    let rs = c.open_scratch("a.rs", "fn a() {}", zeile_core::LanguageId::Rust);
+    let md = c.open_scratch("a.md", "# a", zeile_core::LanguageId::Markdown);
+    for (id, language) in [
+        (rs, zeile_core::LanguageId::Rust),
+        (md, zeile_core::LanguageId::Markdown),
+    ] {
+        let revision = c.text_doc(id).unwrap().revision();
+        c.synced.insert(
+            id,
+            crate::controller::SyncState {
+                revision,
+                modified: false,
+                language,
+                path: None,
+                lsp_open: Some(1),
+            },
+        );
+    }
+    c.pending_lsp.hover = Some(pending(&c, rs, 3));
+    c.on_lsp(
+        zeile_core::LanguageId::Rust,
+        1,
+        zeile_services::LspEvent::Exited,
+    );
+    assert_eq!(c.synced[&rs].lsp_open, None);
+    assert_eq!(c.synced[&md].lsp_open, Some(1));
+    assert!(c.pending_lsp.hover.is_none(), "its requests are forgotten");
+}
+
+#[test]
+fn accepting_a_completion_applies_its_text_edits() {
+    let dir = test_dir("lsp-complete");
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    let id = c.open_scratch("c.rs", "fn main() { foo }", zeile_core::LanguageId::Rust);
+    c.pending_lsp.completion = Some(pending(&c, id, 4));
+    let item = zeile_services::LspCompletionItem {
+        label: "foobar".into(),
+        detail: None,
+        insert_text: "foobar()".into(),
+        kind: "function".into(),
+        text_edit: Some(zeile_services::LspTextEdit {
+            start_line: 0,
+            start_char: 12,
+            end_line: 0,
+            end_char: 15,
+            new_text: "foobar()".into(),
+        }),
+        additional_text_edits: vec![zeile_services::LspTextEdit {
+            start_line: 0,
+            start_char: 0,
+            end_line: 0,
+            end_char: 0,
+            new_text: "use x::foobar;\n".into(),
+        }],
+    };
+    c.on_lsp(
+        zeile_core::LanguageId::Rust,
+        1,
+        zeile_services::LspEvent::Completion {
+            request_id: 4,
+            items: vec![item],
+        },
+    );
+    assert!(matches!(c.overlay(), Some(UiOverlay::Completion(_))));
+    keys(&mut c, "\n");
+    assert_eq!(text_of(&c, id), "use x::foobar;\nfn main() { foobar() }");
+    keys(&mut c, "u");
+    assert_eq!(text_of(&c, id), "fn main() { foo }", "one undo step");
+}

@@ -10,7 +10,7 @@ use crate::theme::Theme;
 
 /// Renders every root of `doc`. Malformed indices and over-deep trees render nothing.
 pub(crate) fn render_document(t: &Theme, plugin: &str, doc: &UiDocument) -> El {
-    let mut out = col().w_full().gap(8.0);
+    let mut out = col().w_full().min_w(0.0).gap(8.0);
     let mut budget = MAX_UI_NODES.min(doc.nodes.len() * 2 + 1);
     for &root in &doc.roots {
         out = out.child(node(t, plugin, doc, root, 0, &mut budget));
@@ -75,21 +75,28 @@ fn node(
     let built = match n.kind {
         NodeKind::Header => col()
             .w_full()
+            .min_w(0.0)
             .gap(6.0)
             .child(
                 row()
                     .w_full()
-                    .justify_between()
+                    .min_w(0.0)
+                    .gap(8.0)
                     .center_y()
                     .child(
                         text(n.text.clone())
                             .font(TextStyle::new(14.0, 700.0))
-                            .color(tone),
+                            .color(tone)
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .truncate(),
                     )
                     .child(
                         text(n.detail.clone())
                             .font(TextStyle::new(11.0, 500.0))
-                            .color(t.muted),
+                            .color(t.muted)
+                            .nowrap(),
                     ),
             )
             .child(el().w_full().h(1.0).fill(t.border))
@@ -101,7 +108,10 @@ fn node(
             .child(
                 text(n.text.to_uppercase())
                     .font(TextStyle::new(10.5, 700.0))
-                    .color(t.muted),
+                    .color(t.muted)
+                    .w_full()
+                    .min_w(0.0)
+                    .truncate(),
             )
             .children(children(t, plugin, doc, idx, depth, budget)),
         NodeKind::Row => row().w_full().gap(6.0).children(
@@ -111,6 +121,7 @@ fn node(
         ),
         NodeKind::Col => col()
             .w_full()
+            .min_w(0.0)
             .gap(6.0)
             .children(children(t, plugin, doc, idx, depth, budget)),
         NodeKind::Text => text(n.text.clone())
@@ -136,26 +147,35 @@ fn node(
                     .color(t.muted)
                     .truncate(),
             ),
+        // Label truncates on the left; the detail (a count or line number) keeps its width
+        // on the right, so long headings never overflow the sidebar or collide with it.
         NodeKind::Button => row()
             .w_full()
+            .min_w(0.0)
             .px(10.0)
             .py(6.0)
+            .gap(8.0)
             .radius(7.0)
-            .justify_between()
             .center_y()
+            .clip_x()
             .fill(if n.active { t.accent } else { t.surface_alt })
             .border(1.0, if n.active { t.accent } else { t.border })
             .press_scale(0.97)
             .child(
                 text(n.text.clone())
                     .font(TextStyle::new(12.0, 550.0))
-                    .color(if n.active { t.bg } else { t.text }),
+                    .color(if n.active { t.bg } else { t.text })
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
             )
-            .child(
+            .children((!n.detail.is_empty()).then(|| {
                 text(n.detail.clone())
                     .font(TextStyle::new(10.5, 500.0).mono())
-                    .color(if n.active { t.bg } else { t.muted }),
-            ),
+                    .color(if n.active { t.bg } else { t.muted })
+                    .nowrap()
+            })),
         NodeKind::Badge => el()
             .px(7.0)
             .py(2.0)

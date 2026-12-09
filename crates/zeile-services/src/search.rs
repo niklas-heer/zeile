@@ -1,11 +1,12 @@
 //! Workspace file index with `nucleo` fuzzy matching, and regex workspace grep.
 
+use std::cell::RefCell;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use ignore::{DirEntry, WalkBuilder};
-use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use regex::Regex;
 
@@ -207,6 +208,63 @@ impl FileIndex {
     }
 }
 
+/// The least score per pattern character a word of at least
+/// [`MIN_QUALITY_WORD_CHARS`] characters must reach in
+/// [`fuzzy_match_with_indices`]. `nucleo` gives 16 per matched character,
+/// adds bonuses for word starts and runs, and subtracts gap penalties; a
+/// floor of 18 keeps abbreviations like `cmd` → `command` but rejects sparse
+/// scatter like `open` → `collapse_selection`.
+pub const MIN_SCORE_PER_CHAR: u32 = 18;
+
+/// Words shorter than this skip the [`MIN_SCORE_PER_CHAR`] floor.
+pub const MIN_QUALITY_WORD_CHARS: usize = 3;
+
+thread_local! {
+    static PLAIN_MATCHER: RefCell<Matcher> = RefCell::new(Matcher::new(Config::DEFAULT));
+}
+
+/// Scores `candidate` against `pattern` with `nucleo` fuzzy matching, for
+/// short lists like a command palette. Returns the score (higher is better)
+/// and the sorted, deduplicated **char** indices (not byte offsets) of the
+/// matched characters in `candidate`.
+///
+/// `pattern` is split on whitespace; every word must match (scores add up).
+/// Case is smart (an uppercase letter makes the word case-sensitive) and no
+/// special syntax (`^`, `!`, `'`, `$`) is interpreted. A word of at least
+/// [`MIN_QUALITY_WORD_CHARS`] characters whose score is below
+/// [`MIN_SCORE_PER_CHAR`] per character is rejected as noise. An empty or
+/// blank pattern matches everything with `Some((0, vec![]))`.
+#[must_use]
+pub fn fuzzy_match_with_indices(pattern: &str, candidate: &str) -> Option<(u32, Vec<usize>)> {
+    PLAIN_MATCHER.with(|m| {
+        let mut matcher = m.borrow_mut();
+        let mut buf = Vec::new();
+        let haystack = Utf32Str::new(candidate, &mut buf);
+        let mut total = 0u32;
+        let mut indices: Vec<u32> = Vec::new();
+        for word in pattern.split_whitespace() {
+            let atom = Atom::new(
+                word,
+                CaseMatching::Smart,
+                Normalization::Smart,
+                AtomKind::Fuzzy,
+                false,
+            );
+            let score = u32::from(atom.indices(haystack, &mut matcher, &mut indices)?);
+            let chars = word.chars().count();
+            if chars >= MIN_QUALITY_WORD_CHARS
+                && score < MIN_SCORE_PER_CHAR * u32::try_from(chars).unwrap_or(u32::MAX)
+            {
+                return None;
+            }
+            total += score;
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        Some((total, indices.into_iter().map(|i| i as usize).collect()))
+    })
+}
+
 fn read_text_file(path: &Path) -> Option<String> {
     let meta = fs::metadata(path).ok()?;
     if meta.len() > MAX_GREP_FILE_BYTES {
@@ -350,6 +408,44 @@ mod tests {
 
         assert_eq!(index.fuzzy_filter("", 2).len(), 2);
         assert!(index.fuzzy_filter("qqqqzzz", 10).is_empty());
+    }
+
+    #[test]
+    fn fuzzy_match_with_indices_scores_and_rejects_noise() {
+        assert_eq!(
+            fuzzy_match_with_indices("", "anything"),
+            Some((0, Vec::new()))
+        );
+        assert_eq!(
+            fuzzy_match_with_indices("  ", "anything"),
+            Some((0, Vec::new()))
+        );
+
+        let (open_file, idx) = fuzzy_match_with_indices("open", "open_file").expect("open_file");
+        assert_eq!(idx, vec![0, 1, 2, 3]);
+        assert!(open_file > 0);
+        // Sparse scatter is noise, not a match.
+        assert_eq!(fuzzy_match_with_indices("open", "collapse_selection"), None);
+        assert_eq!(fuzzy_match_with_indices("open", "goto_previous_n"), None);
+        assert_eq!(fuzzy_match_with_indices("open", "save_all"), None);
+        // A whole-word match elsewhere still counts, just lower.
+        let (file_open, _) = fuzzy_match_with_indices("open", "file_open").expect("file_open");
+        assert!(open_file > file_open);
+        // Abbreviations of word starts survive the quality floor.
+        assert!(fuzzy_match_with_indices("cmd", "command_palette").is_some());
+        assert!(fuzzy_match_with_indices("gtd", "goto_definition").is_some());
+        assert!(fuzzy_match_with_indices("of", "open_file").is_some());
+
+        // Multiple words must all match; indices are sorted char indices.
+        let (_, idx) = fuzzy_match_with_indices("file open", "open_file").expect("both");
+        assert_eq!(idx, vec![0, 1, 2, 3, 5, 6, 7, 8]);
+        assert_eq!(fuzzy_match_with_indices("open zzz", "open_file"), None);
+        // Char indices, not bytes.
+        let (_, idx) = fuzzy_match_with_indices("öf", "Öffne Datei").expect("umlaut");
+        assert_eq!(idx, vec![0, 1]);
+        // Smart case.
+        assert!(fuzzy_match_with_indices("Open", "open_file").is_none());
+        assert!(fuzzy_match_with_indices("Open", "Open File").is_some());
     }
 
     #[test]

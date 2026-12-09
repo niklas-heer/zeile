@@ -4,14 +4,15 @@
 //! The supervisor never applies writes itself. Every dispatch returns the
 //! [`QueuedWrite`]s of a run that finished cleanly; the app applies them in order.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use morrow::HostValue;
 use zeile_protocol::{
-    Action, CapabilitySummary, CompiledModule, HostCodec, PLUGIN_EXPORTS, PluginEvent, PluginView,
-    StateEnvelope, WorkReply, WorkRequest, builtin_plugin_source, compile_plugin, decode_view,
-    is_valid_plugin_name, read_plugin_source,
+    Action, BUILTIN_PLUGINS, CapabilitySummary, CompiledModule, HostCodec, PLUGIN_EXPORTS,
+    PluginEvent, PluginView, StateEnvelope, WorkReply, WorkRequest, builtin_plugin_source,
+    compile_plugin, decode_view, is_valid_plugin_name, read_plugin_source,
 };
 
 use crate::bridge::{
@@ -19,7 +20,8 @@ use crate::bridge::{
 };
 use crate::capabilities::{ApprovalStatus, CapabilityLockfile, source_sha256};
 use crate::runner::{
-    PluginLimits, ReplayEntry, ReplayRing, RunOutput, RunTelemetry, now_ms, run_export,
+    PluginLimits, ReplayEntry, ReplayRing, RunOutput, RunTelemetry, TranscriptCapture, now_ms,
+    run_export_with,
 };
 
 /// Whether a plugin may run.
@@ -65,6 +67,9 @@ pub struct LoadedPlugin {
     pub reload_count: usize,
     pub last_error: Option<String>,
     pending: Option<PendingReload>,
+    /// Source hash of a reload the user denied; reloading the same source again keeps the
+    /// running version instead of prompting again.
+    denied_sha256: Option<String>,
 }
 
 impl LoadedPlugin {
@@ -85,6 +90,7 @@ impl LoadedPlugin {
             reload_count: 0,
             last_error: None,
             pending: None,
+            denied_sha256: None,
         }
     }
 
@@ -114,6 +120,73 @@ pub struct PluginSummary {
     pub telemetry: RunTelemetry,
     pub last_error: Option<String>,
     pub pending_reload: bool,
+    /// The approval the user is being asked for, when the plugin waits for one.
+    pub approval: Option<ApprovalRequest>,
+}
+
+/// A capability approval waiting for the user: what to show in the prompt and what to
+/// pass back to [`PluginSupervisor::approve_pending_checked`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalRequest {
+    pub name: String,
+    pub builtin: bool,
+    /// Hex SHA-256 of the source waiting for approval (the pending reload's source when an
+    /// approved version keeps running).
+    pub source_hash: String,
+    /// Qualified externs that the lockfile has not approved yet (the prompt's subject).
+    pub added_capabilities: BTreeSet<String>,
+    /// The same as a summary; `added.describe()` gives the plain-English prompt lines.
+    pub added: CapabilitySummary,
+    /// Everything the waiting source can reach.
+    pub capabilities: CapabilitySummary,
+    /// `true` when an approved version keeps running while this update waits.
+    pub expanded: bool,
+}
+
+/// Why [`PluginSupervisor::approve_pending_checked`] refused an approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApproveError {
+    NoSuchPlugin(String),
+    /// The plugin no longer waits for approval (for example a reload went back to an
+    /// approved source). Nothing was granted; close the prompt.
+    NotPending(String),
+    /// The source or capabilities changed after the prompt was shown (a background hot
+    /// reload). Nothing was granted; show `current` instead.
+    Stale {
+        expected_hash: String,
+        current: Box<ApprovalRequest>,
+    },
+    /// The approved plugin failed to start (`init` or `migrate`); the error is rendered.
+    Failed(String),
+}
+
+impl fmt::Display for ApproveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoSuchPlugin(name) => write!(f, "no plugin named `{name}`"),
+            Self::NotPending(name) => write!(f, "plugin `{name}` is not waiting for approval"),
+            Self::Stale { current, .. } => write!(
+                f,
+                "plugin `{}` changed while waiting for approval; review it again",
+                current.name
+            ),
+            Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for ApproveError {}
+
+/// Result of [`PluginSupervisor::deny_pending`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenyOutcome {
+    /// The pending update was dropped; the previously approved version keeps running.
+    KeptPrevious { generation: u64 },
+    /// Nothing approved was running, so the plugin was unloaded (its lockfile entry, if
+    /// any, is unchanged).
+    Unloaded,
+    /// The plugin was not waiting for approval; nothing changed.
+    NothingPending,
 }
 
 /// Result of [`PluginSupervisor::reload_plugin`].
@@ -124,7 +197,8 @@ pub enum ReloadOutcome {
     /// The source did not change.
     Unchanged,
     /// The new module needs approval for these capabilities; the previous version (if
-    /// any) keeps running until [`PluginSupervisor::approve_plugin`].
+    /// any) keeps running until [`PluginSupervisor::approve_pending_checked`] or
+    /// [`PluginSupervisor::deny_pending`].
     PendingApproval(CapabilitySummary),
 }
 
@@ -165,8 +239,15 @@ pub struct PluginSupervisor {
     plugins: BTreeMap<String, LoadedPlugin>,
     replay: ReplayRing,
     builtin_dir: Option<PathBuf>,
+    /// Names only [`PluginSupervisor::load_builtin`] may install.
+    reserved_builtins: BTreeSet<String>,
+    /// Debug recording: also keep transcripts of successful `view` runs.
+    record_all_runs: bool,
 }
 
+/// Run an export and keep its transcript in the replay ring when it failed, or when it
+/// succeeded and `record_success` is set. Successful runs that are not recorded are never
+/// serialized.
 #[allow(clippy::too_many_arguments)]
 fn run_recorded(
     replay: &mut ReplayRing,
@@ -180,7 +261,12 @@ fn run_recorded(
     access: WriteAccess,
     record_success: bool,
 ) -> RunOutput {
-    let out = run_export(module, export, args, snap, policy, limits, access);
+    let capture = if record_success {
+        TranscriptCapture::Always
+    } else {
+        TranscriptCapture::OnFailure
+    };
+    let out = run_export_with(module, export, args, snap, policy, limits, access, capture);
     if (record_success || out.result.is_err())
         && let Some(json) = &out.transcript_json
     {
@@ -214,7 +300,31 @@ impl PluginSupervisor {
             plugins: BTreeMap::new(),
             replay: ReplayRing::default(),
             builtin_dir: None,
+            reserved_builtins: BUILTIN_PLUGINS
+                .iter()
+                .map(|(name, _)| (*name).to_owned())
+                .collect(),
+            record_all_runs: false,
         }
+    }
+
+    /// Names reserved for built-in plugins: user plugins cannot be installed under them.
+    pub const fn reserved_builtins(&self) -> &BTreeSet<String> {
+        &self.reserved_builtins
+    }
+
+    pub fn is_reserved_builtin(&self, name: &str) -> bool {
+        self.reserved_builtins.contains(name)
+    }
+
+    /// Debug recording: with `true`, successful `view` runs are serialized into the
+    /// replay ring too. Off by default, so healthy view refreshes never pay for it.
+    pub const fn set_record_all_runs(&mut self, on: bool) {
+        self.record_all_runs = on;
+    }
+
+    pub const fn record_all_runs(&self) -> bool {
+        self.record_all_runs
     }
 
     pub const fn lockfile(&self) -> &CapabilityLockfile {
@@ -260,8 +370,12 @@ impl PluginSupervisor {
         &self.replay
     }
 
-    /// Load an embedded first-party plugin.
+    /// Load an embedded first-party plugin. Only names in
+    /// [`Self::reserved_builtins`] are built-ins.
     pub fn load_builtin(&mut self, name: &str) -> Result<PluginStatus, String> {
+        if !self.is_reserved_builtin(name) {
+            return Err(format!("no built-in plugin named `{name}`"));
+        }
         let source = match &self.builtin_dir {
             Some(dir) => read_plugin_source(dir, name).map_err(|e| e.to_string())?,
             None => builtin_plugin_source(name)
@@ -271,7 +385,8 @@ impl PluginSupervisor {
         self.install(name, &source, true, None)
     }
 
-    /// Load a plugin from a `.mr` file; [`Self::reload_plugin`] re-reads it.
+    /// Load a user plugin from a `.mr` file; [`Self::reload_plugin`] re-reads it. Names
+    /// reserved for built-ins are refused.
     pub fn load_from_file(&mut self, name: &str, path: &Path) -> Result<PluginStatus, String> {
         if !is_valid_plugin_name(name) {
             return Err(format!("invalid plugin name `{name}`"));
@@ -281,7 +396,8 @@ impl PluginSupervisor {
         self.install(name, &source, false, Some(path.to_owned()))
     }
 
-    /// Load a plugin from source text (no hot reload).
+    /// Load a user plugin from source text (no hot reload). Names reserved for built-ins
+    /// are refused.
     pub fn load_from_source(&mut self, name: &str, source: &str) -> Result<PluginStatus, String> {
         self.install(name, source, false, None)
     }
@@ -293,7 +409,8 @@ impl PluginSupervisor {
     }
 
     /// Compile, check capabilities, and (when approved) initialize a plugin, replacing any
-    /// plugin of the same name. Returns `Err` when the final status is `Error`.
+    /// plugin of the same name. Returns `Err` when the final status is `Error`. A user
+    /// plugin (`builtin == false`) can never take a reserved built-in name.
     fn install(
         &mut self,
         name: &str,
@@ -303,6 +420,11 @@ impl PluginSupervisor {
     ) -> Result<PluginStatus, String> {
         if !is_valid_plugin_name(name) {
             return Err(format!("invalid plugin name `{name}`"));
+        }
+        if !builtin && self.is_reserved_builtin(name) {
+            return Err(format!(
+                "plugin name `{name}` is reserved for the built-in plugin"
+            ));
         }
         let sha = source_sha256(source);
         let mut plugin = LoadedPlugin::new(name, builtin, source_path, sha.clone());
@@ -402,11 +524,109 @@ impl PluginSupervisor {
         plugin.status = PluginStatus::Active;
         plugin.last_error = None;
         plugin.pending = None;
+        plugin.denied_sha256 = None;
         Ok(plugin.generation)
     }
 
+    /// The approval `name` waits for, computed against the current lockfile.
+    pub fn pending_approval(&self, name: &str) -> Option<ApprovalRequest> {
+        let plugin = self.plugins.get(name)?;
+        let (sha, caps, expanded) = match &plugin.pending {
+            Some(pending) => (&pending.sha256, &pending.capabilities, true),
+            None if matches!(plugin.status, PluginStatus::PendingApproval(_)) => {
+                (&plugin.sha256, &plugin.capabilities, false)
+            }
+            None => return None,
+        };
+        let added = self
+            .lockfile
+            .check(name, sha, caps)
+            .needs_approval()
+            .cloned()
+            .unwrap_or_default();
+        Some(ApprovalRequest {
+            name: name.to_owned(),
+            builtin: plugin.builtin,
+            source_hash: sha.clone(),
+            added_capabilities: added
+                .externs
+                .iter()
+                .chain(&added.unknown)
+                .cloned()
+                .collect(),
+            added,
+            capabilities: caps.clone(),
+            expanded,
+        })
+    }
+
+    /// Every pending approval, in name order.
+    pub fn pending_approvals(&self) -> Vec<ApprovalRequest> {
+        self.plugins
+            .keys()
+            .filter_map(|name| self.pending_approval(name))
+            .collect()
+    }
+
+    /// Approve exactly what the user saw: the pending source `expected_hash` needing at
+    /// most `expected_caps` (the prompt's [`ApprovalRequest::added_capabilities`]).
+    ///
+    /// When a hot reload changed the waiting source, or it now needs a capability outside
+    /// `expected_caps`, nothing is granted and [`ApproveError::Stale`] carries the current
+    /// request to show instead. On success the lockfile records the approval; save it
+    /// afterwards with `lockfile().save(path)`.
+    pub fn approve_pending_checked(
+        &mut self,
+        name: &str,
+        expected_hash: &str,
+        expected_caps: &BTreeSet<String>,
+    ) -> Result<(), ApproveError> {
+        if !self.plugins.contains_key(name) {
+            return Err(ApproveError::NoSuchPlugin(name.to_owned()));
+        }
+        let current = self
+            .pending_approval(name)
+            .ok_or_else(|| ApproveError::NotPending(name.to_owned()))?;
+        if current.source_hash != expected_hash
+            || !current.added_capabilities.is_subset(expected_caps)
+        {
+            return Err(ApproveError::Stale {
+                expected_hash: expected_hash.to_owned(),
+                current: Box::new(current),
+            });
+        }
+        self.approve_plugin(name).map_err(ApproveError::Failed)
+    }
+
+    /// Deny the approval `name` waits for.
+    ///
+    /// A pending update of an approved plugin is dropped and the previously approved
+    /// version keeps running; reloading the same denied source does not prompt again. A
+    /// plugin with nothing approved running is unloaded. The lockfile is never changed.
+    pub fn deny_pending(&mut self, name: &str) -> Result<DenyOutcome, String> {
+        let plugin = self
+            .plugins
+            .get_mut(name)
+            .ok_or_else(|| format!("no plugin named `{name}`"))?;
+        if let Some(pending) = plugin.pending.take() {
+            plugin.denied_sha256 = Some(pending.sha256);
+            plugin.status = PluginStatus::Active;
+            plugin.last_error = None;
+            return Ok(DenyOutcome::KeptPrevious {
+                generation: plugin.generation,
+            });
+        }
+        if matches!(plugin.status, PluginStatus::PendingApproval(_)) {
+            self.unload(name);
+            return Ok(DenyOutcome::Unloaded);
+        }
+        Ok(DenyOutcome::NothingPending)
+    }
+
     /// Approve a plugin's current (or pending) capabilities, record them in the lockfile,
-    /// and activate it. Save the lockfile afterwards with `lockfile().save(path)`.
+    /// and activate it, without checking what the user saw. Prefer
+    /// [`Self::approve_pending_checked`] for prompts. Save the lockfile afterwards with
+    /// `lockfile().save(path)`.
     pub fn approve_plugin(&mut self, name: &str) -> Result<(), String> {
         let Self {
             plugins,
@@ -501,7 +721,9 @@ impl PluginSupervisor {
             });
         }
 
-        if plugin.sha256 == sha && plugin.pending.is_none() {
+        let denied = plugin.denied_sha256.as_deref() == Some(sha.as_str());
+        if (plugin.sha256 == sha || denied) && plugin.pending.is_none() {
+            // Unchanged, or the user already denied exactly this source.
             if let Some(p) = self.plugins.get_mut(name) {
                 p.last_error = None;
             }
@@ -744,6 +966,7 @@ impl PluginSupervisor {
             replay,
             policy,
             limits,
+            record_all_runs,
             ..
         } = self;
         let plugin = plugins
@@ -762,7 +985,7 @@ impl PluginSupervisor {
             &[plugin.state.to_host_value()],
             snap,
             WriteAccess::Denied,
-            false,
+            *record_all_runs,
         );
         plugin.telemetry = out.telemetry;
         let decoded = out
@@ -793,6 +1016,7 @@ impl PluginSupervisor {
         self.plugins
             .values()
             .map(|p| PluginSummary {
+                approval: self.pending_approval(&p.name),
                 name: p.name.clone(),
                 builtin: p.builtin,
                 source_path: p.source_path.clone(),

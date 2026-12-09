@@ -327,6 +327,48 @@ impl fmt::Display for PolicyViolation {
 
 impl std::error::Error for PolicyViolation {}
 
+/// A path argument that passed [`PluginBrokerPolicy::resolve_path`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPath {
+    /// Lexically normalized, workspace-relative path (`.` for the root itself). Symlinks
+    /// inside the workspace are kept as named, so git operates on the entry the plugin
+    /// named. Queued writes carry this form.
+    pub relative: PathBuf,
+    /// The verified real target inside the canonical workspace root (symlinks followed),
+    /// or `None` when the policy has no workspace root.
+    pub canonical: Option<PathBuf>,
+}
+
+fn non_empty(path: PathBuf) -> PathBuf {
+    if path.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        path
+    }
+}
+
+/// Canonicalize the deepest existing ancestor of `path` and append the remaining
+/// components. Returns `None` when a remaining component is a dangling symlink (its target
+/// cannot be verified) or when no ancestor exists.
+fn resolve_on_disk(path: &Path) -> Option<PathBuf> {
+    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(current) {
+            let mut out = real;
+            out.extend(rest.iter().rev());
+            return Some(out);
+        }
+        // `canonicalize` failed: the entry is missing, or it is a symlink whose target is
+        // missing. A dangling symlink could later be created outside the workspace.
+        if std::fs::symlink_metadata(current).is_ok_and(|m| m.file_type().is_symlink()) {
+            return None;
+        }
+        rest.push(current.file_name()?);
+        current = current.parent()?;
+    }
+}
+
 /// Projections accepted by `editor.switch_projection`.
 pub const PROJECTIONS: &[&str] = &["code", "markdown", "raw"];
 
@@ -367,8 +409,29 @@ impl PluginBrokerPolicy {
         }
     }
 
-    /// Accept a non-empty path with no `..` that is relative, or absolute under the root.
+    /// Accept a non-empty path with no `..` that is relative, or absolute under the root,
+    /// and whose real target (after following symlinks) stays inside the workspace.
+    /// See [`Self::resolve_path`].
     pub fn check_path(&self, extern_name: &str, path: &str) -> Result<(), PolicyViolation> {
+        self.resolve_path(extern_name, path).map(|_| ())
+    }
+
+    /// Check a plugin path argument against the workspace boundary and resolve it.
+    ///
+    /// Lexical rules: the path is non-empty, has no NUL byte, no `..`, and no Windows
+    /// prefix; an absolute path must lie under the workspace root. With a root set, the
+    /// path is then resolved on disk: the root is canonicalized (falling back to its
+    /// literal form when it does not exist), the deepest existing ancestor of the target is
+    /// canonicalized, the remaining components are appended, and the result must start with
+    /// the canonical root. A symlink that leads outside the workspace, including a dangling
+    /// one, is rejected.
+    ///
+    /// Without a root only relative paths are accepted and nothing is read from disk.
+    pub fn resolve_path(
+        &self,
+        extern_name: &str,
+        path: &str,
+    ) -> Result<ResolvedPath, PolicyViolation> {
         let outside = || PolicyViolation::PathOutsideWorkspace {
             extern_name: extern_name.to_owned(),
             path: path.to_owned(),
@@ -383,20 +446,43 @@ impl PluginBrokerPolicy {
         }
         let p = Path::new(path);
         let mut absolute = false;
+        let mut normalized = PathBuf::new();
         for component in p.components() {
             match component {
                 Component::ParentDir | Component::Prefix(_) => return Err(outside()),
                 Component::RootDir => absolute = true,
-                Component::CurDir | Component::Normal(_) => {}
+                Component::CurDir => {}
+                Component::Normal(part) => normalized.push(part),
             }
         }
-        if absolute {
-            match &self.workspace_root {
-                Some(root) if p.starts_with(root) => {}
-                _ => return Err(outside()),
+        let Some(root) = &self.workspace_root else {
+            if absolute {
+                return Err(outside());
             }
+            return Ok(ResolvedPath {
+                relative: non_empty(normalized),
+                canonical: None,
+            });
+        };
+        let canonical_root = resolve_on_disk(root).unwrap_or_else(|| root.clone());
+        let relative = if absolute {
+            // `normalized` dropped the leading `/`; compare the absolute form.
+            let full = Path::new("/").join(&normalized);
+            full.strip_prefix(root)
+                .or_else(|_| full.strip_prefix(&canonical_root))
+                .map_err(|_| outside())?
+                .to_path_buf()
+        } else {
+            normalized
+        };
+        let canonical = resolve_on_disk(&canonical_root.join(&relative)).ok_or_else(outside)?;
+        if !canonical.starts_with(&canonical_root) {
+            return Err(outside());
         }
-        Ok(())
+        Ok(ResolvedPath {
+            relative: non_empty(relative),
+            canonical: Some(canonical),
+        })
     }
 
     fn check_message(&self, extern_name: &str, msg: &str) -> Result<(), PolicyViolation> {
@@ -421,13 +507,24 @@ impl PluginBrokerPolicy {
         queued: &[QueuedWrite],
         snap: &dyn HostDataProvider,
     ) -> Result<(), PolicyViolation> {
+        self.admit(write.clone(), queued, snap).map(|_| ())
+    }
+
+    /// Check `write` like [`Self::check`] and return it with every path argument replaced
+    /// by its verified, workspace-relative form ([`ResolvedPath::relative`]).
+    pub fn admit(
+        &self,
+        mut write: QueuedWrite,
+        queued: &[QueuedWrite],
+        snap: &dyn HostDataProvider,
+    ) -> Result<QueuedWrite, PolicyViolation> {
         if queued.len() >= self.max_writes_per_call {
             return Err(PolicyViolation::TooManyWrites {
                 limit: self.max_writes_per_call,
             });
         }
         let name = write.extern_name();
-        match write {
+        match &mut write {
             QueuedWrite::ProposeEdit {
                 buffer_id,
                 start_byte,
@@ -462,23 +559,23 @@ impl PluginBrokerPolicy {
                         end: i64::try_from(*end_byte).unwrap_or(i64::MAX),
                     });
                 }
-                Ok(())
             }
             // An empty path means "the active buffer".
-            QueuedWrite::JumpTo { path, .. } if path.is_empty() => Ok(()),
+            QueuedWrite::JumpTo { path, .. } if path.is_empty() => {}
             QueuedWrite::JumpTo { path, .. }
             | QueuedWrite::OpenFile { path }
             | QueuedWrite::GitStage { path }
-            | QueuedWrite::GitUnstage { path } => self.check_path(name, path),
+            | QueuedWrite::GitUnstage { path } => {
+                let resolved = self.resolve_path(name, path)?;
+                *path = resolved.relative.to_string_lossy().into_owned();
+            }
             QueuedWrite::SwitchProjection { kind } => {
-                if PROJECTIONS.contains(&kind.as_str()) {
-                    Ok(())
-                } else {
-                    Err(PolicyViolation::UnknownProjection(kind.clone()))
+                if !PROJECTIONS.contains(&kind.as_str()) {
+                    return Err(PolicyViolation::UnknownProjection(kind.clone()));
                 }
             }
             QueuedWrite::SetStatus { message } | QueuedWrite::GitCommit { message } => {
-                self.check_message(name, message)
+                self.check_message(name, message)?;
             }
             QueuedWrite::RequestWork(req) => {
                 if req.id.is_empty() || req.kind.is_empty() {
@@ -486,9 +583,10 @@ impl PluginBrokerPolicy {
                         extern_name: name.to_owned(),
                     });
                 }
-                self.check_message(name, &req.payload_json)
+                self.check_message(name, &req.payload_json)?;
             }
         }
+        Ok(write)
     }
 }
 
@@ -588,9 +686,9 @@ impl<'a> Broker<'a> {
                 extern_name: name.to_owned(),
             }));
         }
-        match self.policy.check(&decoded, &self.writes, self.snap) {
-            Ok(()) => {
-                self.writes.push(decoded);
+        match self.policy.admit(decoded, &self.writes, self.snap) {
+            Ok(admitted) => {
+                self.writes.push(admitted);
                 Ok(true)
             }
             Err(violation) => Ok(self.reject(violation)),
@@ -682,6 +780,131 @@ mod tests {
         let unscoped = PluginBrokerPolicy::default();
         assert!(unscoped.check_path("editor.git_stage", "/tmp/x").is_err());
         assert!(unscoped.check_path("editor.git_stage", "x").is_ok());
+    }
+
+    #[test]
+    fn accepted_paths_are_normalized_to_workspace_relative_form() {
+        let p = policy();
+        let rel = |path: &str| {
+            p.resolve_path("editor.open_file", path)
+                .unwrap()
+                .relative
+                .to_string_lossy()
+                .into_owned()
+        };
+        assert_eq!(rel("./src/./main.rs"), "src/main.rs");
+        assert_eq!(rel("/work/repo/src/lib.rs"), "src/lib.rs");
+        assert_eq!(rel("/work/repo"), ".");
+        let snap = HostSnapshot::default();
+        let admitted = p
+            .admit(
+                QueuedWrite::GitStage {
+                    path: "/work/repo/./a.rs".to_owned(),
+                },
+                &[],
+                &snap,
+            )
+            .unwrap();
+        assert_eq!(
+            admitted,
+            QueuedWrite::GitStage {
+                path: "a.rs".to_owned()
+            }
+        );
+    }
+
+    /// A fresh directory under the system temp dir, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("zeile-bridge-{}-{label}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_cannot_escape_the_workspace() {
+        use std::os::unix::fs::symlink;
+
+        let outside = Scratch::new("outside");
+        let secret = outside.0.join("secret.txt");
+        std::fs::write(&secret, "secret").unwrap();
+        let ws = Scratch::new("ws");
+        std::fs::create_dir_all(ws.0.join("src")).unwrap();
+        std::fs::write(ws.0.join("src/real.rs"), "fn main() {}").unwrap();
+        symlink(&secret, ws.0.join("leak.txt")).unwrap();
+        symlink(&outside.0, ws.0.join("outdir")).unwrap();
+        symlink("/etc/hosts", ws.0.join("hosts")).unwrap();
+        symlink(outside.0.join("missing.txt"), ws.0.join("dangling")).unwrap();
+        symlink(ws.0.join("src/real.rs"), ws.0.join("inner.rs")).unwrap();
+
+        let p = PluginBrokerPolicy::for_workspace(&ws.0);
+        let abs = |name: &str| ws.0.join(name).to_string_lossy().into_owned();
+        for bad in [
+            "leak.txt".to_owned(),
+            "hosts".to_owned(),
+            "outdir/secret.txt".to_owned(),
+            "outdir/new-file.txt".to_owned(),
+            "dangling".to_owned(),
+            abs("leak.txt"),
+            abs("outdir/secret.txt"),
+        ] {
+            assert!(
+                matches!(
+                    p.check_path("editor.open_file", &bad),
+                    Err(PolicyViolation::PathOutsideWorkspace { .. })
+                ),
+                "{bad} must be rejected"
+            );
+        }
+
+        let inner = p.resolve_path("editor.git_stage", "inner.rs").unwrap();
+        assert_eq!(inner.relative, PathBuf::from("inner.rs"));
+        let real_root = std::fs::canonicalize(&ws.0).unwrap();
+        assert_eq!(inner.canonical, Some(real_root.join("src/real.rs")));
+        let fresh = p
+            .resolve_path("editor.open_file", "src/new/file.rs")
+            .unwrap();
+        assert_eq!(fresh.canonical, Some(real_root.join("src/new/file.rs")));
+        assert_eq!(
+            p.check_path("editor.open_file", &abs("src/real.rs")),
+            Ok(())
+        );
+
+        // A workspace root reached through a symlink accepts both spellings.
+        let alias_dir = Scratch::new("alias");
+        let alias = alias_dir.0.join("ws");
+        symlink(&ws.0, &alias).unwrap();
+        let via_alias = PluginBrokerPolicy::for_workspace(&alias);
+        let alias_path = alias.join("src/real.rs").to_string_lossy().into_owned();
+        assert_eq!(
+            via_alias
+                .resolve_path("editor.open_file", &alias_path)
+                .unwrap()
+                .relative,
+            PathBuf::from("src/real.rs")
+        );
+        let real_path = real_root.join("src/real.rs").to_string_lossy().into_owned();
+        assert!(via_alias.check_path("editor.open_file", &real_path).is_ok());
+        assert!(
+            via_alias
+                .check_path("editor.open_file", "leak.txt")
+                .is_err()
+        );
     }
 
     #[test]

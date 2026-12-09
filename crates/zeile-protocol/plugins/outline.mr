@@ -1,4 +1,5 @@
 import editor
+import std.text as stdtext
 
 /// Outline: symbols and tasks of the active buffer as a Magit-style generated buffer, plus
 /// a compact filter panel.
@@ -7,13 +8,18 @@ import editor
 /// `editor.jump_to`. It never edits buffers or touches git.
 
 /// Upper bound for the fallback line scan, so `view` never walks a huge file.
-const SCAN_LIMIT = 2000
+const SCAN_LIMIT = 1000
 
-/// Upper bound for rendered items per section.
-const MAX_ITEMS = 300
+/// Upper bound for rendered items per section; the rest is summarized as "… N more".
+const MAX_ITEMS = 150
 
-/// Longest label before truncation, in bytes.
+/// Longest label before truncation, in characters (not bytes).
 const MAX_LABEL = 60
+
+/// Labels are pre-cut to about this many bytes before character truncation, so a huge
+/// line never costs more than a bounded amount of fuel. Four bytes per character plus one
+/// spare character guarantees the cut text is still longer than `MAX_LABEL` characters.
+const LABEL_PRECUT = 244
 
 record OutlineState {
     filter: String,
@@ -91,15 +97,25 @@ fn cut_at(s: String, sep: String) -> String {
     }
 }
 
-fn shorten(s: String) -> String {
-    if s.byte_len() <= MAX_LABEL {
+/// A UTF-8-safe byte prefix of `s` of at most `max` bytes (and at least `max - 3`).
+fn byte_prefix(s: String, max: Int) -> String {
+    if s.byte_len() <= max {
         return s
     }
-    // Byte slicing can split a UTF-8 sequence; fall back to the full text when it would.
-    match s.slice(0, MAX_LABEL) {
-        Some(head) => head + "...",
-        None => s,
+    let mut end = max
+    while end > max - 4 {
+        if let Some(head) = s.slice(0, end) {
+            return head
+        }
+        end = end - 1
     }
+    ""
+}
+
+/// `s` cut to at most `MAX_LABEL` characters, ending in `…` when it was cut. Never splits a
+/// UTF-8 sequence and never returns unbounded text.
+fn shorten(s: String) -> String {
+    stdtext.truncate(byte_prefix(s, LABEL_PRECUT), MAX_LABEL, "…")
 }
 
 fn leading_depth(raw: String, trimmed: String) -> Int {
@@ -159,68 +175,126 @@ fn markdown_heading(trimmed: String, line: Int) -> Option<editor.SymbolInfo> {
     None
 }
 
-fn scan_limit() -> Int {
-    editor.line_count().min(SCAN_LIMIT)
+/// Host symbol kinds that are tasks, not headings or code symbols.
+fn is_task_kind(kind: String) -> Bool {
+    kind == "task" || kind.starts_with("task-")
 }
 
-fn scanned_symbols(kind: String) -> List<editor.SymbolInfo> {
-    let mut out: List<editor.SymbolInfo> = []
-    let limit = scan_limit()
-    let mut i = 0
-    while i < limit {
-        if let Some(raw) = editor.line_text(i) {
-            let trimmed = raw.trim()
-            let found = if kind == "markdown" {
-                markdown_heading(trimmed, i)
-            } else {
-                code_symbol(trimmed, i, leading_depth(raw, trimmed))
-            }
-            if let Some(sym) = found {
-                out.push(sym)
-            }
-        }
-        i = i + 1
+fn symbol_item(s: editor.SymbolInfo) -> Item {
+    Item(marker: s.kind, label: shorten(s.name), line: s.line, depth: s.depth, face: editor.Face::Keyword)
+}
+
+/// Task marker and face of a line, or `None` when the line is not a task.
+fn task_kind(trimmed: String) -> Option<Item> {
+    if trimmed.starts_with("- [ ] ") {
+        return Some(Item(marker: "[ ]", label: "", line: 0, depth: 0, face: editor.Face::Warning))
     }
-    out
-}
-
-fn symbol_items(kind: String) -> List<Item> {
-    let from_host = host_symbols()
-    let symbols = if from_host.is_empty() { scanned_symbols(kind) } else { from_host }
-    symbols
-        .slice(0, MAX_ITEMS)
-        .map(|s| Item(marker: s.kind, label: shorten(s.name), line: s.line, depth: s.depth, face: editor.Face::Keyword))
-}
-
-fn task_item(trimmed: String, line: Int) -> Option<Item> {
-    if let Some(rest) = trimmed.strip_prefix("- [ ] ") {
-        return Some(Item(marker: "[ ]", label: shorten(rest), line: line, depth: 0, face: editor.Face::Warning))
-    }
-    if let Some(rest) = trimmed.strip_prefix("- [x] ") {
-        return Some(Item(marker: "[x]", label: shorten(rest), line: line, depth: 0, face: editor.Face::Success))
+    if trimmed.starts_with("- [x] ") {
+        return Some(Item(marker: "[x]", label: "", line: 0, depth: 0, face: editor.Face::Success))
     }
     if trimmed.contains("FIXME") {
-        return Some(Item(marker: "FIXME", label: shorten(trimmed), line: line, depth: 0, face: editor.Face::Error))
+        return Some(Item(marker: "FIXME", label: "", line: 0, depth: 0, face: editor.Face::Error))
     }
     if trimmed.contains("TODO") {
-        return Some(Item(marker: "TODO", label: shorten(trimmed), line: line, depth: 0, face: editor.Face::Warning))
+        return Some(Item(marker: "TODO", label: "", line: 0, depth: 0, face: editor.Face::Warning))
     }
     None
 }
 
-fn task_items() -> List<Item> {
-    let mut out: List<Item> = []
-    let limit = scan_limit()
+/// The task item for `trimmed` at `line`, with its label shortened.
+fn task_item(trimmed: String, line: Int) -> Option<Item> {
+    match task_kind(trimmed) {
+        Some(k) => {
+            let label = if k.marker == "[ ]" || k.marker == "[x]" { trimmed.slice(6, trimmed.byte_len()).unwrap_or(trimmed) } else { trimmed }
+            Some(Item(..k, label: shorten(label), line: line))
+        },
+        None => None,
+    }
+}
+
+/// Items of one section: the first `MAX_ITEMS` found, plus how many were found in total.
+record Section {
+    items: List<Item>,
+    total: Int,
+}
+
+fn add(sec: Section, item: Item) -> Section {
+    let mut items = sec.items
+    items.push(item)
+    Section(items: items, total: sec.total + 1)
+}
+
+/// Count an item past the cap without building it.
+fn skip(sec: Section) -> Section {
+    Section(..sec, total: sec.total + 1)
+}
+
+fn has_room(sec: Section) -> Bool {
+    sec.items.len() < MAX_ITEMS
+}
+
+fn empty_section() -> Section {
+    Section(items: [], total: 0)
+}
+
+/// Symbols and tasks found in one bounded pass over the buffer.
+record Scan {
+    symbols: Section,
+    tasks: Section,
+    /// The buffer has more lines than the scan visited.
+    truncated: Bool,
+}
+
+/// Walk at most `SCAN_LIMIT` lines once. Symbols are collected only when `want_symbols`
+/// (no host index); tasks only when `want_tasks`. A task line is never also a symbol.
+fn scan_lines(kind: String, want_symbols: Bool, want_tasks: Bool) -> Scan {
+    let mut symbols = empty_section()
+    let mut tasks = empty_section()
+    if !want_symbols && !want_tasks {
+        return Scan(symbols: symbols, tasks: tasks, truncated: false)
+    }
+    let count = editor.line_count()
+    let limit = count.min(SCAN_LIMIT)
+    let markdown = kind == "markdown"
     let mut i = 0
-    while i < limit && out.len() < MAX_ITEMS {
+    while i < limit {
         if let Some(raw) = editor.line_text(i) {
-            if let Some(item) = task_item(raw.trim(), i) {
-                out.push(item)
+            let trimmed = raw.trim()
+            let is_task = want_tasks && task_kind(trimmed).is_some()
+            if is_task {
+                tasks = if has_room(tasks) {
+                    match task_item(trimmed, i) {
+                        Some(item) => add(tasks, item),
+                        None => tasks,
+                    }
+                } else {
+                    skip(tasks)
+                }
+            } else if want_symbols {
+                let found = if markdown {
+                    markdown_heading(trimmed, i)
+                } else {
+                    code_symbol(trimmed, i, leading_depth(raw, trimmed))
+                }
+                if let Some(sym) = found {
+                    symbols = if has_room(symbols) { add(symbols, symbol_item(sym)) } else { skip(symbols) }
+                }
             }
         }
         i = i + 1
     }
-    out
+    Scan(symbols: symbols, tasks: tasks, truncated: count > limit)
+}
+
+/// Host symbols without task entries, capped at `MAX_ITEMS`.
+fn host_symbol_section(list: List<editor.SymbolInfo>) -> Section {
+    let mut sec = empty_section()
+    for s in list {
+        if !is_task_kind(s.kind) {
+            sec = if has_room(sec) { add(sec, symbol_item(s)) } else { skip(sec) }
+        }
+    }
+    sec
 }
 
 // --- Rendering --------------------------------------------------------------------------
@@ -262,12 +336,19 @@ fn item_line(item: Item, section: String, current: Bool) -> editor.GenLine {
     )
 }
 
-fn section_lines(title: String, section: String, items: List<Item>, cursor: Int) -> List<editor.GenLine> {
-    let head = styled(title + " (" + items.len().to_string() + ")", editor.Face::Heading)
+fn more_line(hidden: Int, section: String) -> editor.GenLine {
+    editor.GenLine(..styled("  … " + hidden.to_string() + " more", editor.Face::Muted), section: section)
+}
+
+fn section_lines(title: String, section: String, sec: Section, cursor: Int) -> List<editor.GenLine> {
+    let head = styled(title + " (" + sec.total.to_string() + ")", editor.Face::Heading)
     let mut out = [editor.GenLine(..head, section: section)]
-    let current = current_index(items, cursor)
-    for i, item in items {
+    let current = current_index(sec.items, cursor)
+    for i, item in sec.items {
         out.push(item_line(item, section, i == current))
+    }
+    if sec.total > sec.items.len() {
+        out.push(more_line(sec.total - sec.items.len(), section))
     }
     out
 }
@@ -295,20 +376,28 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
     let markdown = kind == "markdown"
     let symbol_title = if markdown { "Headings" } else { "Symbols" }
 
-    let symbols: List<Item> = if st.filter == "tasks" { [] } else { symbol_items(kind) }
-    let tasks: List<Item> = if st.filter == "symbols" { [] } else { task_items() }
+    let want_symbols = st.filter != "tasks"
+    let want_tasks = st.filter != "symbols"
+    let from_host = if want_symbols { host_symbols() } else { [] }
+    let scan = scan_lines(kind, want_symbols && from_host.is_empty(), want_tasks)
+    let symbols = if from_host.is_empty() { scan.symbols } else { host_symbol_section(from_host) }
+    let tasks = scan.tasks
 
     let title = if path.is_empty() { "Outline" } else { "Outline: " + path }
     let mut lines = [styled(title, editor.Face::Heading)]
-    if st.filter != "tasks" {
+    if want_symbols {
         lines = lines.concat(section_lines(symbol_title, "symbols", symbols, cursor))
     }
-    if st.filter != "symbols" {
+    if want_tasks {
         lines = lines.concat(section_lines("Tasks", "tasks", tasks, cursor))
     }
-    let shown = symbols.len() + tasks.len()
+    let shown = symbols.total + tasks.total
     if shown == 0 {
         lines.push(styled("  No matching items", editor.Face::Muted))
+    }
+    if scan.truncated {
+        let note = "  Scanned the first " + SCAN_LIMIT.to_string() + " lines"
+        lines.push(styled(note, editor.Face::Muted))
     }
 
     let panel = editor.UiDocument(
@@ -476,4 +565,78 @@ test "panel exposes filter buttons, the active filter, and key bindings" {
     assert_eq(buttons.map(|n| n.active), [false, false, true])
     assert_eq(v.keys.get("s"), Some(editor.Action(name: "filter", text_arg: "symbols")))
     assert_eq(v.lines[v.lines.len() - 1].text, "  No matching items")
+}
+
+test "shorten cuts by characters and never splits UTF-8" {
+    assert_eq(shorten("short"), "short")
+    let wide = stdtext.repeat("äöü€😀", 30)
+    let cut = shorten(wide)
+    assert_eq(cut.char_len(), MAX_LABEL)
+    assert(cut.ends_with("…"))
+    // A huge line is pre-cut by bytes at a character boundary, then truncated.
+    let huge = stdtext.repeat("😀", 5000)
+    assert_eq(shorten(huge).char_len(), MAX_LABEL)
+    assert_eq(byte_prefix("a😀", 3), "a")
+    assert_eq(byte_prefix("abc", 10), "abc")
+}
+
+test "host task symbols appear only under Tasks, never under Headings" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_path = || "TODO.md"
+    mock editor.cursor_line = || 0
+    mock editor.line_count = || 3
+    mock editor.symbols_json = || r#"[{"name":"Plan","kind":"heading","line":0,"depth":0},{"name":"write docs","kind":"task","line":1,"depth":0},{"name":"ship","kind":"task-done","line":2,"depth":0}]"#
+    mock editor.line_text = |i| match i {
+        0 => Some("# Plan"),
+        1 => Some("- [ ] write docs"),
+        2 => Some("- [x] ship"),
+        _ => None,
+    }
+    let v = view(init())
+    let headings = v.lines.filter(|l| l.section == "symbols" && l.action.is_some())
+    assert_eq(headings.map(|l| l.text), ["  heading Plan  L1"])
+    let tasks = v.lines.filter(|l| l.section == "tasks" && l.action.is_some())
+    assert_eq(tasks.map(|l| l.text), ["  [ ] write docs  L2", "  [x] ship  L3"])
+}
+
+test "large files cap rendered items and bound the fallback scan" {
+    mock editor.buffer_kind = || "code"
+    mock editor.buffer_path = || "src/big.rs"
+    mock editor.cursor_line = || 0
+    mock editor.line_count = || 2500
+    mock editor.symbols_json = || ""
+    mock editor.line_text = |i| if i % 2 == 0 { Some("fn item" + i.to_string() + "() {}") } else { Some("    // TODO: item " + i.to_string()) }
+    let v = view(init())
+    let symbols = v.lines.filter(|l| l.section == "symbols")
+    // Header + MAX_ITEMS items + the "more" line.
+    assert_eq(symbols.len(), MAX_ITEMS + 2)
+    assert_eq(symbols[0].text, "Symbols (500)")
+    assert_eq(symbols[symbols.len() - 1].text, "  … 350 more")
+    assert_eq(symbols[symbols.len() - 1].action, None)
+    let tasks = v.lines.filter(|l| l.section == "tasks")
+    assert_eq(tasks[0].text, "Tasks (500)")
+    assert_eq(tasks.filter(|l| l.action.is_some()).len(), MAX_ITEMS)
+    assert_eq(v.lines[v.lines.len() - 1].text, "  Scanned the first 1000 lines")
+}
+
+fn many_symbols_json(n: Int) -> String {
+    let mut out: List<editor.SymbolInfo> = []
+    for i in 0..n {
+        out.push(editor.SymbolInfo(name: "f" + i.to_string(), kind: "fn", line: i, depth: 0))
+    }
+    out.to_json()
+}
+
+test "host symbol lists are capped too" {
+    mock editor.buffer_kind = || "code"
+    mock editor.buffer_path = || "src/gen.rs"
+    mock editor.cursor_line = || 0
+    mock editor.line_count = || 0
+    mock editor.line_text = |i| None
+    mock editor.symbols_json = || many_symbols_json(400)
+    let v = view(state_of("symbols"))
+    let symbols = v.lines.filter(|l| l.section == "symbols")
+    assert_eq(symbols[0].text, "Symbols (400)")
+    assert_eq(symbols.filter(|l| l.action.is_some()).len(), MAX_ITEMS)
+    assert_eq(symbols[symbols.len() - 1].text, "  … 250 more")
 }

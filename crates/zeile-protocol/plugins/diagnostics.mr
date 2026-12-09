@@ -5,8 +5,9 @@ import editor
 ///
 /// Capabilities: reads the diagnostics index; its only write is `editor.jump_to`.
 
-/// Upper bound for rendered diagnostics.
-const MAX_ITEMS = 500
+/// Upper bound for rendered diagnostics; the rest is summarized as "… N more diagnostics",
+/// so workspaces with thousands of diagnostics stay inside the plugin fuel budget.
+const MAX_ITEMS = 120
 
 record DiagState {
     filter: String,
@@ -182,10 +183,9 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
     let all = host_diagnostics()
     let errors = count(all, "error")
     let warnings = count(all, "warning")
-    let shown = all
-        .filter(|d| keep(st.filter, d))
-        .sort_by_key(|d| sort_key(d))
-        .slice(0, MAX_ITEMS)
+    let matching = all.filter(|d| keep(st.filter, d))
+    let shown = matching.sort_by_key(|d| sort_key(d)).slice(0, MAX_ITEMS)
+    let hidden = matching.len() - shown.len()
 
     let summary = "Diagnostics: " + plural(errors, "error") + ", " + plural(warnings, "warning")
     let mut lines = [styled(summary, editor.Face::Heading)]
@@ -199,6 +199,10 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
             first = false
         }
         lines.push(diag_line(d))
+    }
+    if hidden > 0 {
+        let more = "… " + hidden.to_string() + " more diagnostics"
+        lines.push(editor.GenLine(..styled(more, editor.Face::Muted), section: "more"))
     }
     if shown.is_empty() {
         lines.push(styled("  No diagnostics", editor.Face::Success))
@@ -327,4 +331,33 @@ test "panel shows filter buttons and severity badges" {
     assert_eq(badges.map(|n| n.text), ["2", "1"])
     assert_eq(badges.map(|n| n.face), [editor.Face::Error, editor.Face::Warning])
     assert_eq(v.keys.get("e"), Some(editor.Action(name: "filter", text_arg: "errors")))
+}
+
+fn many_diagnostics_json(n: Int) -> String {
+    let mut out: List<editor.DiagnosticInfo> = []
+    for i in 0..n {
+        let severity = if i % 2 == 0 { "error" } else { "warning" }
+        let path = "src/f" + (i % 7).to_string() + ".rs"
+        out.push(editor.DiagnosticInfo(path: path, line: i, col: 0, severity: severity, message: "problem", source: "rustc"))
+    }
+    out.to_json()
+}
+
+test "large diagnostic sets are capped with a trailing count" {
+    mock editor.diagnostics_json = || many_diagnostics_json(500)
+    let v = view(init())
+    assert_eq(v.lines[0].text, "Diagnostics: 250 errors, 250 warnings")
+    assert_eq(v.lines.filter(|l| l.action.is_some()).len(), MAX_ITEMS)
+    let last = v.lines[v.lines.len() - 1]
+    assert_eq(last.text, "… 380 more diagnostics")
+    assert_eq(last.action, None)
+    // Filters count against the filtered set.
+    let errors = view(state_of("errors"))
+    assert_eq(errors.lines[errors.lines.len() - 1].text, "… 130 more diagnostics")
+}
+
+test "small diagnostic sets have no trailing count" {
+    mock editor.diagnostics_json = || SAMPLE
+    let v = view(init())
+    assert(v.lines.all(|l| !l.text.contains("more diagnostics")))
 }

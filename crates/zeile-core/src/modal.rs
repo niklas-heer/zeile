@@ -8,10 +8,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::document::{DiskState, DocumentText, LanguageId};
+use crate::document::{DiskState, DocumentText, LanguageId, normalize_path};
 use crate::pos::{
     Affinity, BufferId, ByteOffset, LineIdx, PaneId, Revision, SelectionRange, SelectionSet,
 };
@@ -328,6 +329,10 @@ pub enum CommandId {
     SaveAll,
     Quit,
     ClosePane,
+    /// Closes the active buffer; refuses when it has unsaved changes (`:bc`).
+    CloseBuffer,
+    /// Closes the active buffer and discards unsaved changes (`:bc!`).
+    CloseBufferForce,
     SplitHorizontal,
     SplitVertical,
     FocusLeft,
@@ -472,6 +477,12 @@ static COMMANDS: &[(&str, CommandId, &str)] = &[
     ("save_all", CommandId::SaveAll, "Save all"),
     ("quit", CommandId::Quit, "Quit"),
     ("close_pane", CommandId::ClosePane, "Close window"),
+    ("close_buffer", CommandId::CloseBuffer, "Close buffer"),
+    (
+        "close_buffer_force",
+        CommandId::CloseBufferForce,
+        "Close buffer, discarding changes",
+    ),
     (
         "split_horizontal",
         CommandId::SplitHorizontal,
@@ -539,6 +550,8 @@ static ALIASES: &[(&str, &str)] = &[
     ("buffer_picker", "open_buffer_picker"),
     ("write", "save"),
     ("write_all", "save_all"),
+    ("buffer_close", "close_buffer"),
+    ("buffer_close_force", "close_buffer_force"),
     ("extend_line_below", "extend_line"),
     ("move_char_left", "move_left"),
     ("move_char_right", "move_right"),
@@ -1648,7 +1661,8 @@ impl Workspace {
             .map_or((line, ""), |(c, a)| (c, a.trim()));
         let outcome = match cmd {
             "" => CommandOutcome::Handled,
-            "w" | "write" if !arg.is_empty() => self.save_active_as(arg),
+            "w" | "write" if !arg.is_empty() => self.save_active_as(arg, false),
+            "w!" | "write!" if !arg.is_empty() => self.save_active_as(arg, true),
             "w" | "write" => self.save_active(false),
             "w!" | "write!" => self.save_active(true),
             "wa" | "write-all" => self.save_all(),
@@ -1667,11 +1681,8 @@ impl Workspace {
                 Err(e) => self.fail(e.to_string()),
             },
             "reload" => self.reload_active(),
-            "bc" | "buffer-close" => {
-                let id = self.active_buffer_id();
-                self.close_buffer(id);
-                CommandOutcome::Handled
-            }
+            "bc" | "bclose" | "buffer-close" => self.close_active_buffer(false),
+            "bc!" | "bclose!" | "buffer-close!" => self.close_active_buffer(true),
             "config-reload" => self.host(CommandId::ReloadConfig),
             "plugins-reload" | "reload-plugins" => self.host(CommandId::ReloadPlugins),
             "fmt" | "format" => self.host(CommandId::FormatBuffer),
@@ -2052,7 +2063,7 @@ impl Workspace {
             return self.fail("buffer is read-only");
         };
         if doc.path().is_none() {
-            return self.fail("buffer has no file name; use :w <path>");
+            return self.fail("No file path; use :w <path>");
         }
         if !force
             && matches!(
@@ -2076,12 +2087,22 @@ impl Workspace {
         }
     }
 
-    fn save_active_as(&mut self, path: &str) -> CommandOutcome {
+    /// `:w <path>` and `:w! <path>`. Writing to the buffer's own file keeps
+    /// the disk-conflict check; writing over a different existing file needs
+    /// `force`.
+    fn save_active_as(&mut self, path: &str, force: bool) -> CommandOutcome {
         let id = self.active_buffer_id();
+        let target = normalize_path(Path::new(path));
         let Some(BufferKind::Text(doc)) = self.buffers.get_mut(&id) else {
             return self.fail("buffer is read-only");
         };
-        match doc.save_as(path) {
+        if doc.path().is_some_and(|own| same_file(own, &target)) {
+            return self.save_buffer(id, force);
+        }
+        if !force && std::fs::symlink_metadata(&target).is_ok() {
+            return self.fail("File already exists; use :w! <path> to overwrite");
+        }
+        match doc.save_as(&target) {
             Ok(report) => {
                 let msg = format!(
                     "written {} ({} bytes)",
@@ -2093,6 +2114,17 @@ impl Workspace {
             }
             Err(e) => self.fail(e.to_string()),
         }
+    }
+
+    /// Closes the active buffer, refusing when it has unsaved changes unless
+    /// `force` is set.
+    fn close_active_buffer(&mut self, force: bool) -> CommandOutcome {
+        let id = self.active_buffer_id();
+        if !force && self.is_buffer_modified(id) {
+            return self.fail("Buffer has unsaved changes (use :bc! to force close)");
+        }
+        self.close_buffer(id);
+        CommandOutcome::Handled
     }
 
     fn save_all(&mut self) -> CommandOutcome {
@@ -2525,6 +2557,8 @@ impl Workspace {
             C::SaveAll => self.save_all(),
             C::Quit => self.quit(false),
             C::ClosePane => self.close_pane(),
+            C::CloseBuffer => self.close_active_buffer(false),
+            C::CloseBufferForce => self.close_active_buffer(true),
             C::SplitHorizontal => self.split(SplitAxis::Horizontal),
             C::SplitVertical => self.split(SplitAxis::Vertical),
             C::FocusLeft => self.focus(Direction::Left),
@@ -2549,6 +2583,18 @@ impl Workspace {
             | C::PrevDiagnostic
             | C::PluginKeyAction(_)) => self.host(host),
         }
+    }
+}
+
+/// True when `a` and `b` name the same file: equal after normalization, or
+/// equal after resolving symbolic links when both exist.
+fn same_file(a: &Path, b: &Path) -> bool {
+    if normalize_path(a) == normalize_path(b) {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
     }
 }
 

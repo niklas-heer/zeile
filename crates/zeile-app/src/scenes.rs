@@ -11,7 +11,7 @@ use zeile_core::{
     BufferId, ByteOffset, CommandId, KeyInput, LanguageId, LineIdx, SelectionRange, SelectionSet,
     Workspace,
 };
-use zeile_protocol::{Action, GitDiff, GitFileStatus, GitStatusEntry, json_payload};
+use zeile_protocol::{Action, GitDiff, GitFileStatus, GitStatusEntry};
 use zeile_services::{LspDiagnosticItem, SyntaxEngine, compute_gutter_diff};
 
 use crate::controller::Controller;
@@ -87,21 +87,10 @@ fn main() {
 
 pub const SAMPLE_MARKDOWN: &str = r#"# Welcome to Zeile
 
-Zeile is a **modal editor** with *live* Markdown. Source text stays the truth: press `i` to edit any line and the markers reveal under the cursor.
+Zeile is a **modal editor** with *live* Markdown: press `i` and the markers reveal under the cursor.
 
-## Getting around
-
-- [x] Helix keys: `w`, `b`, `x`, `d`, `c`, and `space` menus
-- [x] Rich Markdown and raw source over the same bytes
+- [x] Helix keys: `space f` files, `space /` search, `space p` palette
 - [ ] Write your first Morrow plugin
-
-### Shortcuts
-
-| Keys | Action |
-| ---- | ------ |
-| `space f` | Open a file |
-| `space /` | Search the workspace |
-| `space p` | Command palette |
 
 ## How it fits together
 
@@ -113,13 +102,7 @@ flowchart LR
   Plugins[Morrow plugins] --> Core
 ```
 
-> Plugins run in a sandboxed VM and can only write through capabilities you approve.
-
-```rust
-fn main() {
-    println!("hello from a fenced block");
-}
-```
+> Plugins run sandboxed and write only through capabilities you approve.
 "#;
 
 /// A Rust buffer with `lines` lines.
@@ -153,11 +136,9 @@ pub fn stress_text(lines: usize) -> String {
 
 /// Opens the sample Rust file and the Markdown guide side by side.
 pub fn welcome(c: &mut Controller) {
-    let rust = c.root.join("sample.rs");
-    let md = c.root.join("welcome.md");
-    c.open_text(&rust, SAMPLE_RUST, LanguageId::Rust);
+    c.open_scratch("sample.rs", SAMPLE_RUST, LanguageId::Rust);
     c.ws.execute_command(CommandId::SplitVertical);
-    c.open_text(&md, SAMPLE_MARKDOWN, LanguageId::Markdown);
+    c.open_scratch("welcome.md", SAMPLE_MARKDOWN, LanguageId::Markdown);
     c.drop_empty_scratch();
 }
 
@@ -203,16 +184,28 @@ fn reset(c: &mut Controller) {
     c.apply_config();
 }
 
+/// Where a scene buffer lives: a file under the root, or a pathless named scratch buffer.
+#[derive(Clone, Copy)]
+enum SceneBuffer<'a> {
+    File(&'a str),
+    Scratch(&'a str),
+}
+
 /// Opens `text` and computes its highlights and symbols synchronously.
 fn open_highlighted(
     c: &mut Controller,
-    rel: &str,
+    buffer: SceneBuffer<'_>,
     text: &str,
     language: LanguageId,
     lines: Range<usize>,
 ) -> BufferId {
-    let path = c.root.join(rel);
-    let id = c.open_text(&path, text, language);
+    let id = match buffer {
+        SceneBuffer::File(rel) => {
+            let path = c.root.join(rel);
+            c.open_text(&path, text, language)
+        }
+        SceneBuffer::Scratch(name) => c.open_scratch(name, text, language),
+    };
     c.drop_empty_scratch();
     let Some(doc) = c.text_doc(id) else {
         return id;
@@ -295,7 +288,13 @@ fn sample_diagnostic(c: &mut Controller, id: BufferId) {
 
 fn code(c: &mut Controller) {
     let lines = SAMPLE_RUST.lines().count() + 1;
-    let id = open_highlighted(c, "src/config.rs", SAMPLE_RUST, LanguageId::Rust, 0..lines);
+    let id = open_highlighted(
+        c,
+        SceneBuffer::File("src/config.rs"),
+        SAMPLE_RUST,
+        LanguageId::Rust,
+        0..lines,
+    );
     git_gutter(c, id, &sample_base());
     sample_diagnostic(c, id);
     select(&mut c.ws, "match raw.trim()");
@@ -307,7 +306,7 @@ fn markdown(c: &mut Controller) {
     let lines = SAMPLE_MARKDOWN.lines().count() + 1;
     open_highlighted(
         c,
-        "docs/welcome.md",
+        SceneBuffer::Scratch("welcome.md"),
         SAMPLE_MARKDOWN,
         LanguageId::Markdown,
         0..lines,
@@ -334,7 +333,13 @@ fn markdown(c: &mut Controller) {
 
 fn git(c: &mut Controller) {
     let lines = SAMPLE_RUST.lines().count() + 1;
-    let id = open_highlighted(c, "src/config.rs", SAMPLE_RUST, LanguageId::Rust, 0..lines);
+    let id = open_highlighted(
+        c,
+        SceneBuffer::File("src/config.rs"),
+        SAMPLE_RUST,
+        LanguageId::Rust,
+        0..lines,
+    );
     git_gutter(c, id, &sample_base());
     select(&mut c.ws, "fn parse_line");
     c.git_status = vec![
@@ -365,9 +370,7 @@ fn git(c: &mut Controller) {
         .map(str::to_owned)
         .to_vec(),
     };
-    if let Ok(json) = json_payload(&diff) {
-        c.git_diffs.insert(diff.path.clone(), json);
-    }
+    c.git_diffs.insert((diff.path, false), diff.lines);
     c.open_plugin_buffer("git_status");
     c.plugin_action(
         "git_status",
@@ -418,7 +421,7 @@ fn stress(c: &mut Controller) {
     let target = 50_000;
     open_highlighted(
         c,
-        "stress.rs",
+        SceneBuffer::Scratch("stress.rs"),
         &text,
         LanguageId::Rust,
         target - 80..target + 120,

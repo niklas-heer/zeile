@@ -8,29 +8,32 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use zeile_core::DiskState;
 use zeile_core::{
     BufferId, BufferKind, ByteOffset, ChangeSet, CommandId, CommandOutcome, DocumentText, Edit,
     HostRequest, ImePreedit, KeyInput, LanguageId, LineIdx, LogicalKey, Mode, PaneId,
     ProjectionKind, Revision, SelectionRange, SelectionSet, Severity, TextDocument, Transaction,
-    Workspace,
+    Utf16Pos, Workspace,
 };
 use zeile_display::BufferDecorations;
-use zeile_plugin_host::{ConfigManager, PluginBrokerPolicy, PluginSupervisor};
+use zeile_plugin_host::{
+    ApprovalRequest, ApproveError, ConfigManager, DenyOutcome, PluginBrokerPolicy, PluginSupervisor,
+};
 use zeile_protocol::{GitStatusEntry, SymbolInfo, UiDocument};
 use zeile_services::{
     LspDiagnosticItem, LspEvent, LspRequestId, LspTextEdit, RequestId, ServiceHub,
     ServiceHubConfig, ServiceReply, WatchEventKind,
 };
 use zeile_ui_rune::{
-    CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, HoverCard, SidebarPanel,
+    CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, HoverCard, QuitConfirm, SidebarPanel,
     ThemePalette, UiCommand, UiOverlay, UiWaker, VmTelemetry,
 };
 
 use crate::convert;
 use crate::overlay::OverlayState;
+use crate::plugins::ViewGate;
 use crate::session::{self, Session};
 
 /// Lines highlighted beyond the visible range, so small scrolls need no new request.
@@ -43,6 +46,9 @@ const HOT_RELOAD_INTERVAL: f64 = 1.0;
 const SESSION_INTERVAL: f64 = 5.0;
 /// Diff previews fetched after each git status (bounds the work per refresh).
 const MAX_PREFETCHED_DIFFS: usize = 24;
+/// Keys typed this soon after a capability prompt opens are ignored, so typing that was
+/// meant for the editor can never answer a prompt a background reload just raised.
+pub(crate) const PROMPT_GUARD: Duration = Duration::from_millis(500);
 
 /// How the controller starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,9 +86,10 @@ impl ControllerOptions {
     /// The interactive defaults: XDG session, lockfile, config, and plugins.
     #[must_use]
     pub fn interactive(root: impl Into<PathBuf>) -> Self {
+        let root = root.into();
         Self {
-            root: root.into(),
-            session_path: session::default_session_path(),
+            session_path: session::default_session_path(&root),
+            root,
             lockfile_path: session::default_lockfile_path(),
             config_path: zeile_plugin_host::default_config_path(),
             plugin_dir: session::user_plugin_dir(),
@@ -93,21 +100,110 @@ impl ControllerOptions {
 }
 
 /// What the services last saw of a text buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SyncState {
+    pub(crate) revision: Revision,
+    pub(crate) modified: bool,
+    pub(crate) language: LanguageId,
+    pub(crate) path: Option<PathBuf>,
+    /// Generation of the language server that got `didOpen` for this buffer.
+    pub(crate) lsp_open: Option<u64>,
+}
+
+/// One outstanding LSP request: the server instance it went to and the buffer revision it
+/// describes. A reply from another server, for another id, or for an edited buffer is stale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SyncState {
-    revision: Revision,
-    modified: bool,
-    lsp_open: bool,
+pub(crate) struct PendingReq {
+    pub(crate) language: LanguageId,
+    pub(crate) server_gen: u64,
+    pub(crate) request_id: LspRequestId,
+    pub(crate) buffer: BufferId,
+    pub(crate) revision: Revision,
+}
+
+impl PendingReq {
+    fn matches(&self, language: LanguageId, server_gen: u64, request_id: LspRequestId) -> bool {
+        self.language == language && self.server_gen == server_gen && self.request_id == request_id
+    }
 }
 
 /// Outstanding LSP requests; a reply for anything else is stale.
 #[derive(Debug, Default)]
-struct PendingLsp {
-    hover: Option<LspRequestId>,
-    definition: Option<LspRequestId>,
-    completion: Option<(LspRequestId, BufferId)>,
-    rename: Option<LspRequestId>,
-    format: Option<(LspRequestId, BufferId)>,
+pub(crate) struct PendingLsp {
+    pub(crate) hover: Option<PendingReq>,
+    pub(crate) definition: Option<PendingReq>,
+    pub(crate) completion: Option<PendingReq>,
+    pub(crate) rename: Option<PendingReq>,
+    pub(crate) format: Option<PendingReq>,
+}
+
+impl PendingLsp {
+    /// Takes the request in `slot` only when the reply is for it, so an older reply never
+    /// clears a newer request.
+    fn take(
+        slot: &mut Option<PendingReq>,
+        language: LanguageId,
+        server_gen: u64,
+        request_id: LspRequestId,
+    ) -> Option<PendingReq> {
+        if slot.is_some_and(|r| r.matches(language, server_gen, request_id)) {
+            slot.take()
+        } else {
+            None
+        }
+    }
+
+    /// Forgets every request sent to server `server_gen` of `language`.
+    fn forget_server(&mut self, language: LanguageId, server_gen: u64) {
+        for slot in [
+            &mut self.hover,
+            &mut self.definition,
+            &mut self.completion,
+            &mut self.rename,
+            &mut self.format,
+        ] {
+            if slot.is_some_and(|r| r.language == language && r.server_gen == server_gen) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+/// Which pending request a new LSP request fills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LspSlot {
+    Hover,
+    Definition,
+    Completion,
+    Rename,
+    Format,
+}
+
+/// The capability prompt on screen: what the user sees and exactly what approving grants.
+#[derive(Debug, Clone)]
+pub(crate) struct PromptState {
+    pub(crate) ui: CapabilityPrompt,
+    pub(crate) request: ApprovalRequest,
+    /// When the prompt (or its latest content) appeared; see [`PROMPT_GUARD`].
+    pub(crate) opened_at: Instant,
+}
+
+impl PromptState {
+    fn new(request: ApprovalRequest) -> Self {
+        Self {
+            ui: CapabilityPrompt {
+                plugin: request.name.clone(),
+                lines: request.added.describe(),
+                expanded: request.expanded,
+            },
+            request,
+            opened_at: Instant::now(),
+        }
+    }
+
+    fn armed(&self) -> bool {
+        self.opened_at.elapsed() >= PROMPT_GUARD
+    }
 }
 
 /// The editor behind the UI.
@@ -125,9 +221,9 @@ pub struct Controller {
     /// LSP diagnostics by absolute path.
     pub(crate) diagnostics: BTreeMap<PathBuf, Vec<LspDiagnosticItem>>,
     pub(crate) git_status: Vec<GitStatusEntry>,
-    /// Workspace-relative path to JSON `GitDiff`.
-    pub(crate) git_diffs: BTreeMap<String, String>,
-    git_diff_requests: HashMap<RequestId, String>,
+    /// Diff lines by workspace-relative path and side (`true` = staged, index vs `HEAD`).
+    pub(crate) git_diffs: BTreeMap<(String, bool), Vec<String>>,
+    git_diff_requests: HashMap<RequestId, (String, bool)>,
     git_status_request: Option<RequestId>,
     /// Plugin name to its generated buffer.
     pub(crate) plugin_buffers: BTreeMap<String, BufferId>,
@@ -135,10 +231,18 @@ pub struct Controller {
     pub(crate) sidebar_plugin: Option<String>,
     pub(crate) sidebar: Vec<SidebarPanel>,
     pub(crate) overlay: Option<OverlayState>,
-    pub(crate) prompt: Option<CapabilityPrompt>,
+    pub(crate) prompt: Option<PromptState>,
     conflict: Option<(BufferId, ConflictBanner)>,
+    /// The unsaved-changes confirmation after a vetoed window close.
+    pub(crate) quit_confirm: Option<QuitConfirm>,
+    /// The user chose to discard unsaved changes and quit.
+    force_quit: bool,
+    /// The editor asks the UI to close the window.
+    wants_quit: bool,
+    /// `shutdown` ran (it is idempotent).
+    shut_down: bool,
     pub(crate) version: u64,
-    synced: HashMap<BufferId, SyncState>,
+    pub(crate) synced: HashMap<BufferId, SyncState>,
     highlighted: HashMap<BufferId, (Revision, Range<usize>)>,
     viewports: HashMap<BufferId, Range<usize>>,
     /// The text buffer plugins describe (the last focused text buffer).
@@ -146,7 +250,11 @@ pub struct Controller {
     pub(crate) telemetry: Option<VmTelemetry>,
     lsp_status: Option<String>,
     lsp_started: HashSet<LanguageId>,
-    pending_lsp: PendingLsp,
+    pub(crate) pending_lsp: PendingLsp,
+    /// Bumped whenever plugin inputs change (diagnostics, git, symbols), so plugin views
+    /// re-render only when something they read changed.
+    pub(crate) inputs_rev: u64,
+    pub(crate) view_gates: HashMap<String, ViewGate>,
     mtimes: HashMap<PathBuf, Option<SystemTime>>,
     last_reload_check: f64,
     last_session_save: f64,
@@ -210,6 +318,10 @@ impl Controller {
             overlay: None,
             prompt: None,
             conflict: None,
+            quit_confirm: None,
+            force_quit: false,
+            wants_quit: false,
+            shut_down: false,
             version: 1,
             synced: HashMap::new(),
             highlighted: HashMap::new(),
@@ -219,6 +331,8 @@ impl Controller {
             lsp_status: None,
             lsp_started: HashSet::new(),
             pending_lsp: PendingLsp::default(),
+            inputs_rev: 0,
+            view_gates: HashMap::new(),
             mtimes: HashMap::new(),
             last_reload_check: 0.0,
             last_session_save: 0.0,
@@ -365,6 +479,15 @@ impl Controller {
         id
     }
 
+    /// Opens a named buffer without a file (welcome text, samples, generated stress text):
+    /// its tab shows `name`, and `:w` asks for a path instead of writing into the cwd.
+    pub fn open_scratch(&mut self, name: &str, text: &str, language: LanguageId) -> BufferId {
+        self.focus_text_pane();
+        let id = self.ws.open_scratch(name, text, language);
+        self.after_open(id);
+        id
+    }
+
     /// The open text buffer for `path`, compared canonically.
     pub(crate) fn buffer_for_path(&self, path: &Path) -> Option<BufferId> {
         let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -380,6 +503,7 @@ impl Controller {
         if let Some(lang) = self.text_doc(id).map(TextDocument::language) {
             self.ensure_lsp(lang);
         }
+        self.apply_cached_diagnostics(id);
         self.sync();
         self.refresh_open_plugins();
         self.bump();
@@ -533,45 +657,79 @@ impl Controller {
         }
         self.prompt = self
             .plugins
-            .list_plugins()
+            .pending_approvals()
             .into_iter()
-            .find(|p| {
-                matches!(
-                    p.status,
-                    zeile_plugin_host::PluginStatus::PendingApproval(_)
-                )
-            })
-            .map(|p| CapabilityPrompt {
-                plugin: p.name,
-                lines: p.capability_lines,
-                expanded: p.pending_reload,
-            });
+            .next()
+            .map(PromptState::new);
+        if self.prompt.is_some() {
+            self.ws.keymap_mut().reset_pending();
+        }
         self.bump();
     }
 
-    fn decide_capabilities(&mut self, plugin: &str, approve: bool) {
-        self.prompt = None;
+    /// Approves (only what the prompt showed) or denies (keeping any approved version).
+    pub(crate) fn decide_capabilities(&mut self, plugin: &str, approve: bool) {
+        let Some(state) = self.prompt.as_ref() else {
+            return;
+        };
+        if state.ui.plugin != plugin {
+            return;
+        }
         if approve {
-            match self.plugins.approve_plugin(plugin) {
+            if !state.armed() {
+                return;
+            }
+            let req = state.request.clone();
+            let result = self.plugins.approve_pending_checked(
+                &req.name,
+                &req.source_hash,
+                &req.added_capabilities,
+            );
+            match result {
                 Ok(()) => {
+                    self.prompt = None;
                     if let Some(path) = &self.opts.lockfile_path {
                         let _ = self.plugins.lockfile().save(path);
                     }
-                    self.refresh_plugin(plugin);
+                    self.refresh_plugin_now(plugin);
                     self.status(Severity::Info, format!("approved plugin {plugin}"));
                 }
-                Err(e) => self.status(Severity::Error, format!("plugin {plugin}: {e}")),
+                Err(ApproveError::Stale { current, .. }) => {
+                    // A hot reload changed what is waiting: show that instead, re-armed.
+                    self.prompt = Some(PromptState::new(*current));
+                    self.status(
+                        Severity::Warning,
+                        "Plugin changed on disk; review updated capabilities",
+                    );
+                    return;
+                }
+                Err(ApproveError::NotPending(_)) => self.prompt = None,
+                Err(e) => {
+                    self.prompt = None;
+                    self.status(Severity::Error, format!("plugin {plugin}: {e}"));
+                }
             }
         } else {
-            self.plugins.unload(plugin);
-            self.status(Severity::Warning, format!("plugin {plugin} not approved"));
+            self.prompt = None;
+            match self.plugins.deny_pending(plugin) {
+                Ok(DenyOutcome::KeptPrevious { .. }) => self.status(
+                    Severity::Warning,
+                    format!("plugin {plugin}: update denied; the approved version keeps running"),
+                ),
+                Ok(DenyOutcome::Unloaded) => {
+                    self.status(Severity::Warning, format!("plugin {plugin} not approved"));
+                }
+                Ok(DenyOutcome::NothingPending) => {}
+                Err(e) => self.status(Severity::Error, format!("plugin {plugin}: {e}")),
+            }
         }
         self.next_prompt();
     }
 
     // ----- service sync --------------------------------------------------------------
 
-    /// Sends new buffer revisions to syntax, git, and LSP, and requests highlights.
+    /// Sends new buffer revisions to syntax, git, and LSP, and requests highlights. Closed
+    /// buffers get `didClose` and lose their caches.
     pub(crate) fn sync(&mut self) {
         let ids: Vec<BufferId> = self
             .ws
@@ -587,11 +745,20 @@ impl Controller {
             .copied()
             .collect();
         for id in closed {
-            self.synced.remove(&id);
+            if let Some(state) = self.synced.remove(&id) {
+                self.lsp_close(&state);
+            }
             self.highlighted.remove(&id);
             self.decorations.remove(&id);
             self.symbols.remove(&id);
+            self.viewports.remove(&id);
             self.hub.syntax_close(id);
+            if self.source == Some(id) {
+                self.source = None;
+            }
+            if self.conflict.as_ref().is_some_and(|(b, _)| *b == id) {
+                self.conflict = None;
+            }
         }
         for id in ids {
             self.sync_buffer(id);
@@ -599,70 +766,120 @@ impl Controller {
         self.request_visible_highlights();
     }
 
+    /// `didClose` for a buffer the running server still knows.
+    fn lsp_close(&self, state: &SyncState) {
+        if let (Some(server_gen), Some(path)) = (state.lsp_open, &state.path)
+            && self.hub.lsp_generation(state.language) == Some(server_gen)
+        {
+            self.hub.lsp_did_close(state.language, path);
+        }
+    }
+
     fn sync_buffer(&mut self, id: BufferId) {
-        let Some(BufferKind::Text(doc)) = self.ws.buffer_mut(id) else {
+        let Some(BufferKind::Text(doc)) = self.ws.buffer(id) else {
             return;
         };
         let revision = doc.revision();
         let modified = doc.is_modified();
-        let prev = self.synced.get(&id).copied();
-        if prev.is_some_and(|p| p.revision == revision && p.modified == modified) {
+        let language = doc.language();
+        let path = doc.path().map(Path::to_path_buf);
+        let want_lsp = if path.is_some() && !self.offline {
+            self.hub.lsp_generation(language)
+        } else {
+            None
+        };
+        let prev = self.synced.get(&id).cloned();
+        if prev.as_ref().is_some_and(|p| {
+            p.revision == revision
+                && p.modified == modified
+                && p.language == language
+                && p.path == path
+                && p.lsp_open == want_lsp
+        }) {
             return;
         }
+        let Some(BufferKind::Text(doc)) = self.ws.buffer_mut(id) else {
+            return;
+        };
         let edits = doc.take_syntax_edits();
-        let language = doc.language();
         let text = doc.text().clone();
-        let path = doc.path().map(Path::to_path_buf);
         if self.offline {
             self.synced.insert(
                 id,
                 SyncState {
                     revision,
                     modified,
-                    lsp_open: false,
+                    language,
+                    path,
+                    lsp_open: None,
                 },
             );
             return;
         }
-        let mut state = prev.unwrap_or(SyncState {
-            revision,
-            modified,
-            lsp_open: false,
-        });
-        if prev.is_none() {
-            self.hub.syntax_open(id, revision, language, &text);
-        } else if prev.is_some_and(|p| p.revision != revision) {
-            if edits.is_empty() {
+        let changed = prev.as_ref().is_none_or(|p| p.revision != revision);
+        match &prev {
+            None => self.hub.syntax_open(id, revision, language, &text),
+            Some(p) if p.language != language => {
                 self.hub.syntax_open(id, revision, language, &text);
-            } else {
-                self.hub.syntax_edit(id, revision, edits, &text);
             }
+            Some(_) if changed => {
+                if edits.is_empty() {
+                    self.hub.syntax_open(id, revision, language, &text);
+                } else {
+                    self.hub.syntax_edit(id, revision, edits, &text);
+                }
+            }
+            Some(_) => {}
         }
-        self.hub.request_symbols(id);
+        if changed {
+            self.hub.request_symbols(id);
+        }
+        let mut lsp_open = prev.as_ref().and_then(|p| p.lsp_open);
+        // A rename (`:w other.rs`) or language change closes the old document first.
+        if let Some(p) = &prev
+            && (p.path != path || p.language != language)
+        {
+            self.lsp_close(p);
+            lsp_open = None;
+        }
+        // The server exited or was replaced: the new one has never seen this buffer.
+        if lsp_open.is_some() && lsp_open != want_lsp {
+            lsp_open = None;
+        }
+        let saved = prev.as_ref().is_some_and(|p| p.modified) && !modified;
         if let Some(path) = &path {
-            self.hub.request_git_gutter(id, revision, path, &text);
-            if let Some(lsp) = self.hub.lsp(language) {
+            if changed || prev.as_ref().is_some_and(|p| p.path.as_ref() != Some(path)) {
+                self.hub.request_git_gutter(id, revision, path, &text);
+            }
+            if let Some(server_gen) = want_lsp {
                 let version = i32::try_from(revision.0).unwrap_or(i32::MAX);
                 let content = text.to_string();
-                if state.lsp_open {
-                    if prev.is_some_and(|p| p.revision != revision) {
-                        lsp.did_change(path, version, &content);
-                    }
-                } else {
-                    lsp.did_open(path, convert::lsp_language_id(language), version, &content);
-                    state.lsp_open = true;
+                if lsp_open.is_none() {
+                    let lang_id = convert::lsp_language_id(language);
+                    self.hub
+                        .lsp_did_open(language, path, lang_id, version, &content);
+                    lsp_open = Some(server_gen);
+                } else if changed {
+                    self.hub.lsp_did_change(language, path, version, &content);
                 }
-                if prev.is_some_and(|p| p.modified) && !modified {
-                    lsp.did_save(path, Some(&content));
+                if saved {
+                    self.hub.lsp_did_save(language, path, Some(&content));
                 }
             }
-            if prev.is_some_and(|p| p.modified) && !modified {
+            if saved {
                 self.refresh_git_status();
             }
         }
-        state.revision = revision;
-        state.modified = modified;
-        self.synced.insert(id, state);
+        self.synced.insert(
+            id,
+            SyncState {
+                revision,
+                modified,
+                language,
+                path,
+                lsp_open,
+            },
+        );
     }
 
     /// Requests highlights for the reported (or cursor) viewport of each visible buffer.
@@ -756,6 +973,7 @@ impl Controller {
                     })
                     .collect();
                 self.symbols.insert(buffer_id, infos);
+                self.inputs_rev += 1;
                 if self.source == Some(buffer_id) {
                     self.refresh_plugin("outline");
                 }
@@ -784,6 +1002,7 @@ impl Controller {
                 match result {
                     Ok(items) => {
                         self.git_status = items.iter().map(convert::git_entry).collect();
+                        self.inputs_rev += 1;
                         self.prefetch_diffs();
                         self.refresh_plugin("git_status");
                     }
@@ -795,17 +1014,13 @@ impl Controller {
                 }
             }
             ServiceReply::GitDiff { request_id, result } => {
-                let Some(path) = self.git_diff_requests.remove(&request_id) else {
+                let Some(key) = self.git_diff_requests.remove(&request_id) else {
                     return;
                 };
                 if let Ok(diff) = result {
-                    let diff = zeile_protocol::GitDiff {
-                        path: path.clone(),
-                        lines: diff.lines,
-                    };
-                    if let Ok(json) = zeile_protocol::json_payload(&diff) {
-                        self.git_diffs.insert(path, json);
-                    }
+                    // The reply names its side; trust it over the request bookkeeping.
+                    self.git_diffs.insert((key.0, diff.staged), diff.lines);
+                    self.inputs_rev += 1;
                     if self.git_diff_requests.is_empty() {
                         self.refresh_plugin("git_status");
                     }
@@ -818,7 +1033,11 @@ impl Controller {
                 }
             }
             ServiceReply::FileChanged(event) => self.on_file_changed(&event.path, event.kind),
-            ServiceReply::Lsp { language, event } => self.on_lsp(language, event),
+            ServiceReply::Lsp {
+                language,
+                server_gen,
+                event,
+            } => self.on_lsp(language, server_gen, event),
             ServiceReply::Error(e) => self.ws.set_status(Severity::Warning, e),
         }
     }
@@ -849,18 +1068,26 @@ impl Controller {
         }
     }
 
+    /// Requests the staged and the unstaged diff of each changed file, so a partially staged
+    /// file shows both sides.
     fn prefetch_diffs(&mut self) {
         self.git_diff_requests.clear();
         let wanted: Vec<(String, bool)> = self
             .git_status
             .iter()
             .filter(|e| e.status != zeile_protocol::GitFileStatus::Untracked)
+            .flat_map(|e| {
+                let staged = e.staged.then(|| (e.path.clone(), true));
+                let unstaged = e.unstaged.then(|| (e.path.clone(), false));
+                staged.into_iter().chain(unstaged)
+            })
             .take(MAX_PREFETCHED_DIFFS)
-            .map(|e| (e.path.clone(), e.staged && !e.unstaged))
             .collect();
+        let keep: HashSet<&(String, bool)> = wanted.iter().collect();
+        self.git_diffs.retain(|k, _| keep.contains(k));
         for (path, staged) in wanted {
             let id = self.hub.request_git_diff(Path::new(&path), staged);
-            self.git_diff_requests.insert(id, path);
+            self.git_diff_requests.insert(id, (path, staged));
         }
     }
 
@@ -946,11 +1173,27 @@ impl Controller {
     }
 
     /// The language server and position for an LSP request at the primary cursor.
-    fn lsp_target(&self, req: &HostRequest) -> Option<(LanguageId, PathBuf, zeile_core::Utf16Pos)> {
+    fn lsp_target(&self, req: &HostRequest) -> Option<(LanguageId, PathBuf, Utf16Pos)> {
         let doc = self.text_doc(req.buffer_id)?;
         let path = doc.path()?.to_path_buf();
         let cursor = req.cursor?;
         Some((doc.language(), path, doc.text().byte_to_utf16(cursor)))
+    }
+
+    /// Records a sent request in `slot`, cancelling the one it replaces.
+    fn track_lsp(&mut self, slot: LspSlot, req: PendingReq) {
+        let pending = &mut self.pending_lsp;
+        let slot = match slot {
+            LspSlot::Hover => &mut pending.hover,
+            LspSlot::Definition => &mut pending.definition,
+            LspSlot::Completion => &mut pending.completion,
+            LspSlot::Rename => &mut pending.rename,
+            LspSlot::Format => &mut pending.format,
+        };
+        if let Some(old) = slot.replace(req) {
+            self.hub
+                .lsp_cancel_request(old.language, old.server_gen, old.request_id);
+        }
     }
 
     fn lsp_request(&mut self, req: &HostRequest) {
@@ -959,99 +1202,209 @@ impl Controller {
             return;
         };
         self.ensure_lsp(language);
-        let Some(lsp) = self.hub.lsp(language) else {
-            self.status(
+        // A server that just started must see `didOpen` before the request.
+        self.sync();
+        let revision = self
+            .text_doc(req.buffer_id)
+            .map_or(Revision(0), TextDocument::revision);
+        let tab = self.config.config().tab_width;
+        let sent = match &req.command {
+            CommandId::Hover => self
+                .hub
+                .lsp_request_hover(language, &path, pos)
+                .map(|r| (LspSlot::Hover, r)),
+            CommandId::GotoDefinition => self
+                .hub
+                .lsp_request_definition(language, &path, pos)
+                .map(|r| (LspSlot::Definition, r)),
+            CommandId::TriggerCompletion => self
+                .hub
+                .lsp_request_completion(language, &path, pos)
+                .map(|r| (LspSlot::Completion, r)),
+            CommandId::FormatBuffer => self
+                .hub
+                .lsp_request_formatting(language, &path, tab, true)
+                .map(|r| (LspSlot::Format, r)),
+            _ => return,
+        };
+        match sent {
+            Some((slot, (server_gen, request_id))) => self.track_lsp(
+                slot,
+                PendingReq {
+                    language,
+                    server_gen,
+                    request_id,
+                    buffer: req.buffer_id,
+                    revision,
+                },
+            ),
+            None => self.status(
                 Severity::Warning,
                 format!(
                     "no language server for {}",
                     convert::lsp_language_id(language)
                 ),
-            );
-            return;
-        };
-        match &req.command {
-            CommandId::Hover => self.pending_lsp.hover = Some(lsp.request_hover(&path, pos)),
-            CommandId::GotoDefinition => {
-                self.pending_lsp.definition = Some(lsp.request_definition(&path, pos));
-            }
-            CommandId::TriggerCompletion => {
-                self.pending_lsp.completion =
-                    Some((lsp.request_completion(&path, pos), req.buffer_id));
-            }
-            CommandId::FormatBuffer => {
-                let tab = self.config.config().tab_width;
-                self.pending_lsp.format =
-                    Some((lsp.request_formatting(&path, tab, true), req.buffer_id));
-            }
-            _ => {}
+            ),
         }
     }
 
-    fn rename(&mut self, new_name: &str) {
+    /// The identifier under the primary caret of the active buffer, with its UTF-16
+    /// position, when the buffer is a file.
+    pub(crate) fn rename_target(&self) -> Option<(BufferId, Revision, Utf16Pos, String)> {
         let pane = self.ws.active_pane();
-        let req = HostRequest {
-            command: CommandId::RenameSymbol,
-            pane_id: pane.id,
-            buffer_id: pane.buffer_id,
-            revision: Revision(0),
-            cursor: self
-                .ws
-                .active_buffer()
-                .and_then(BufferKind::text)
-                .map(|t| pane.selections.primary().cursor(t)),
+        let doc = self.text_doc(pane.buffer_id)?;
+        doc.path()?;
+        let text = doc.text();
+        let sel = pane.selections.primary();
+        let cursor = if self.ws.mode() == Mode::Insert {
+            sel.head
+        } else {
+            sel.cursor(text)
         };
-        let Some((language, path, pos)) = self.lsp_target(&req) else {
+        let (line, col) = text.line_col_bytes(cursor);
+        let line_text = text.line_text_without_newline(line);
+        let line_text: &str = line_text.as_ref();
+        let col = col.min(line_text.len());
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let start = line_text[..col]
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| is_word(*c))
+            .last()
+            .map_or(col, |(i, _)| i);
+        let end = line_text[col..]
+            .char_indices()
+            .find(|(_, c)| !is_word(*c))
+            .map_or(line_text.len(), |(i, _)| col + i);
+        let word = line_text[start..end].to_owned();
+        Some((
+            pane.buffer_id,
+            doc.revision(),
+            text.byte_to_utf16(cursor),
+            word,
+        ))
+    }
+
+    /// Sends `textDocument/rename` for the symbol at `pos` of `buffer` as it was at
+    /// `revision`.
+    pub(crate) fn rename_at(
+        &mut self,
+        buffer: BufferId,
+        revision: Revision,
+        pos: Utf16Pos,
+        new_name: &str,
+    ) {
+        let new_name = new_name.trim();
+        if new_name.is_empty() {
+            self.status(Severity::Warning, "rename needs a new name");
+            return;
+        }
+        let Some(doc) = self.text_doc(buffer) else {
+            return;
+        };
+        if doc.revision() != revision {
+            self.status(Severity::Warning, "rename cancelled: the buffer changed");
+            return;
+        }
+        let language = doc.language();
+        let Some(path) = doc.path().map(Path::to_path_buf) else {
             self.status(Severity::Warning, "rename needs a file buffer");
             return;
         };
-        match self.hub.lsp(language) {
-            Some(lsp) => self.pending_lsp.rename = Some(lsp.request_rename(&path, pos, new_name)),
+        self.ensure_lsp(language);
+        self.sync();
+        match self.hub.lsp_request_rename(language, &path, pos, new_name) {
+            Some((server_gen, request_id)) => self.track_lsp(
+                LspSlot::Rename,
+                PendingReq {
+                    language,
+                    server_gen,
+                    request_id,
+                    buffer,
+                    revision,
+                },
+            ),
             None => self.status(Severity::Warning, "no language server for rename"),
         }
     }
 
-    fn on_lsp(&mut self, language: LanguageId, event: LspEvent) {
+    fn rename(&mut self, new_name: &str) {
+        match self.rename_target() {
+            Some((buffer, revision, pos, _)) => self.rename_at(buffer, revision, pos, new_name),
+            None => self.status(Severity::Warning, "rename needs a file buffer"),
+        }
+    }
+
+    /// True when the text of `buffer` is still at `revision`.
+    fn at_revision(&self, buffer: BufferId, revision: Revision) -> bool {
+        self.text_doc(buffer)
+            .is_some_and(|d| d.revision() == revision)
+    }
+
+    pub(crate) fn on_lsp(&mut self, language: LanguageId, server_gen: u64, event: LspEvent) {
         let name = self
             .hub
             .lsp(language)
             .map(|c| server_name(&c.config().command))
             .unwrap_or_else(|| convert::lsp_language_id(language).to_owned());
+        // A newer server for this language already runs: this event is from the old one.
+        let superseded = self
+            .hub
+            .lsp_generation(language)
+            .is_some_and(|g| g != server_gen);
+        let pending = &mut self.pending_lsp;
         match event {
-            LspEvent::Initialized => self.lsp_status = Some(format!("{name} ready")),
+            LspEvent::Initialized => {
+                if !superseded {
+                    self.lsp_status = Some(format!("{name} ready"));
+                }
+            }
             LspEvent::Exited => {
+                pending.forget_server(language, server_gen);
+                if superseded {
+                    return;
+                }
                 self.lsp_status = Some(format!("{name} exited"));
                 self.lsp_started.remove(&language);
-                self.hub.stop_lsp(language);
+                // Only this language's buffers lose their server; others keep theirs.
                 for s in self.synced.values_mut() {
-                    s.lsp_open = false;
+                    if s.language == language {
+                        s.lsp_open = None;
+                    }
                 }
             }
             LspEvent::Error(e) => self
                 .ws
                 .set_status(Severity::Warning, format!("{name}: {e}")),
             LspEvent::Diagnostics { path, items } => {
-                self.set_diagnostics(PathBuf::from(path), items)
+                if !superseded {
+                    self.set_diagnostics(PathBuf::from(path), items);
+                }
             }
             LspEvent::Hover {
                 request_id,
                 markdown,
             } => {
-                if self.pending_lsp.hover.take() == Some(request_id) {
-                    if markdown.trim().is_empty() {
-                        self.ws.set_status(Severity::Info, "no hover information");
-                    } else {
-                        self.overlay = Some(OverlayState::hover(HoverCard {
-                            title: name,
-                            markdown,
-                        }));
-                    }
+                if PendingLsp::take(&mut pending.hover, language, server_gen, request_id).is_none()
+                {
+                    return;
+                }
+                if markdown.trim().is_empty() {
+                    self.ws.set_status(Severity::Info, "no hover information");
+                } else {
+                    self.set_overlay(OverlayState::hover(HoverCard {
+                        title: name,
+                        markdown,
+                    }));
                 }
             }
             LspEvent::Definition {
                 request_id,
                 locations,
             } => {
-                if self.pending_lsp.definition.take() != Some(request_id) {
+                if PendingLsp::take(&mut pending.definition, language, server_gen, request_id)
+                    .is_none()
+                {
                     return;
                 }
                 match locations.first() {
@@ -1078,32 +1431,61 @@ impl Controller {
                 }
             }
             LspEvent::Completion { request_id, items } => {
-                if let Some((id, buffer)) = self.pending_lsp.completion
-                    && id == request_id
+                let Some(req) =
+                    PendingLsp::take(&mut pending.completion, language, server_gen, request_id)
+                else {
+                    return;
+                };
+                if !self.at_revision(req.buffer, req.revision)
+                    || self.ws.active_buffer_id() != req.buffer
                 {
-                    self.pending_lsp.completion = None;
-                    if items.is_empty() {
-                        self.ws.set_status(Severity::Info, "no completions");
-                    } else if self.ws.active_buffer_id() == buffer {
-                        self.overlay = Some(OverlayState::completion(items));
-                    }
+                    // Typed on (or moved away) since asking: the ranges no longer fit.
+                    return;
+                }
+                if items.is_empty() {
+                    self.ws.set_status(Severity::Info, "no completions");
+                } else {
+                    self.set_overlay(OverlayState::completion(items, req.buffer, req.revision));
                 }
             }
             LspEvent::Rename {
                 request_id,
                 edits_by_path,
             } => {
-                if self.pending_lsp.rename.take() != Some(request_id) {
+                let Some(req) =
+                    PendingLsp::take(&mut pending.rename, language, server_gen, request_id)
+                else {
+                    return;
+                };
+                if !self.at_revision(req.buffer, req.revision) {
+                    self.ws
+                        .set_status(Severity::Warning, "rename dropped: the buffer changed");
                     return;
                 }
+                let origin = self
+                    .text_doc(req.buffer)
+                    .and_then(TextDocument::path)
+                    .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
                 let mut files = 0;
                 for (path, edits) in edits_by_path {
                     let path = PathBuf::from(path);
-                    if let Ok(id) = self.open_path(&path)
-                        && self.apply_lsp_edits(id, &edits)
+                    let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    let (id, expected) = if Some(&canon) == origin.as_ref() {
+                        (Some(req.buffer), Some(req.revision))
+                    } else {
+                        let id = self
+                            .buffer_for_path(&path)
+                            .or_else(|| self.open_path(&path).ok());
+                        (id, None)
+                    };
+                    if let Some(id) = id
+                        && self.apply_lsp_edits(id, &edits, expected)
                     {
                         files += 1;
                     }
+                }
+                if let Some(p) = self.pane_showing(req.buffer) {
+                    self.ws.focus_pane(p);
                 }
                 self.ws
                     .set_status(Severity::Info, format!("renamed in {files} file(s)"));
@@ -1111,13 +1493,18 @@ impl Controller {
             LspEvent::Formatting {
                 request_id, edits, ..
             } => {
-                if let Some((id, buffer)) = self.pending_lsp.format
-                    && id == request_id
-                {
-                    self.pending_lsp.format = None;
-                    if self.apply_lsp_edits(buffer, &edits) {
-                        self.ws.set_status(Severity::Info, "formatted");
-                    }
+                let Some(req) =
+                    PendingLsp::take(&mut pending.format, language, server_gen, request_id)
+                else {
+                    return;
+                };
+                if !self.at_revision(req.buffer, req.revision) {
+                    self.ws
+                        .set_status(Severity::Warning, "format dropped: the buffer changed");
+                    return;
+                }
+                if self.apply_lsp_edits(req.buffer, &edits, Some(req.revision)) {
+                    self.ws.set_status(Severity::Info, "formatted");
                 }
             }
         }
@@ -1138,33 +1525,57 @@ impl Controller {
         } else {
             self.diagnostics.insert(canon, items);
         }
+        self.inputs_rev += 1;
         self.refresh_plugin("diagnostics");
     }
 
-    /// Applies LSP text edits (UTF-16 positions) to a text buffer as one transaction.
-    pub(crate) fn apply_lsp_edits(&mut self, buffer: BufferId, edits: &[LspTextEdit]) -> bool {
+    /// Shows diagnostics the server already published for a buffer's file.
+    fn apply_cached_diagnostics(&mut self, id: BufferId) {
+        let Some(doc) = self.text_doc(id) else {
+            return;
+        };
+        let Some(path) = doc.path() else {
+            return;
+        };
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Some(items) = self.diagnostics.get(&canon) {
+            let by_line = convert::inline_diagnostics(items, doc.text());
+            self.decorations.entry(id).or_default().diagnostics_by_line = by_line;
+        }
+    }
+
+    /// LSP text edits (UTF-16 positions) as byte edits of `text`, sorted.
+    pub(crate) fn lsp_edits_to_bytes(text: &DocumentText, edits: &[LspTextEdit]) -> Vec<Edit> {
+        let mut out: Vec<Edit> = edits.iter().map(|e| convert::lsp_edit(text, e)).collect();
+        out.sort_by_key(|e| (e.start, e.end));
+        out
+    }
+
+    /// Applies LSP text edits to a text buffer as one transaction (one undo step). With
+    /// `expected`, the transaction is refused when the buffer moved past that revision.
+    pub(crate) fn apply_lsp_edits(
+        &mut self,
+        buffer: BufferId,
+        edits: &[LspTextEdit],
+        expected: Option<Revision>,
+    ) -> bool {
         let Some(text) = self.text_doc(buffer).map(|d| d.text().clone()) else {
             return false;
         };
-        let mut changes: Vec<Edit> = edits
-            .iter()
-            .map(|e| {
-                let start =
-                    convert::utf16_offset(&text, e.start_line as usize, e.start_char as usize);
-                let end = convert::utf16_offset(&text, e.end_line as usize, e.end_char as usize);
-                Edit::new(start, end.max(start), e.new_text.clone())
-            })
-            .collect();
+        let changes = Self::lsp_edits_to_bytes(&text, edits);
         if changes.is_empty() {
             return false;
         }
-        changes.sort_by_key(|e| (e.start, e.end));
         let Ok(set) = ChangeSet::new(changes) else {
             self.ws
                 .set_status(Severity::Error, "overlapping edits from server");
             return false;
         };
-        match self.ws.apply_transaction(buffer, &Transaction::new(set)) {
+        let mut tx = Transaction::new(set);
+        if let Some(rev) = expected {
+            tx = tx.with_expected_revision(rev);
+        }
+        match self.ws.apply_transaction(buffer, &tx) {
             Ok(_) => {
                 self.sync();
                 self.bump();
@@ -1237,9 +1648,7 @@ impl Controller {
             | CommandId::GotoDefinition
             | CommandId::TriggerCompletion
             | CommandId::FormatBuffer => self.lsp_request(req),
-            CommandId::RenameSymbol => {
-                self.status(Severity::Info, "type :rename NEW_NAME to rename the symbol");
-            }
+            CommandId::RenameSymbol => self.open_rename_prompt(),
             CommandId::ToggleSidebar => {
                 if self.sidebar.is_empty() {
                     let plugin = self
@@ -1307,8 +1716,7 @@ impl Controller {
     /// Opens a generated 100,000-line Rust buffer.
     pub fn open_stress_buffer(&mut self) {
         let text = crate::scenes::stress_text(100_000);
-        let path = self.root.join("stress.rs");
-        self.open_text(&path, &text, LanguageId::Rust);
+        self.open_scratch("stress.rs", &text, LanguageId::Rust);
         self.status(Severity::Info, "stress buffer: 100,000 lines");
     }
 
@@ -1511,16 +1919,77 @@ impl Controller {
 
     // ----- keys ----------------------------------------------------------------------
 
+    /// Keys while a capability prompt is up. Only an explicit `a` approves; Enter and Esc
+    /// deny (keeping any approved version). Every key is swallowed, and keys within
+    /// [`PROMPT_GUARD`] of the prompt appearing are ignored.
     fn prompt_key(&mut self, key: KeyInput) -> bool {
-        let Some(plugin) = self.prompt.as_ref().map(|p| p.plugin.clone()) else {
+        let Some(state) = self.prompt.as_ref() else {
             return false;
         };
+        if !state.armed() {
+            return true;
+        }
+        let plugin = state.ui.plugin.clone();
+        let plain = !key.ctrl && !key.alt && !key.super_key;
         match (key.key, key.printable_char()) {
-            (LogicalKey::Enter, _) | (_, Some('y')) => self.decide_capabilities(&plugin, true),
-            (LogicalKey::Escape, _) | (_, Some('n')) => self.decide_capabilities(&plugin, false),
+            (_, Some('a')) if plain => self.decide_capabilities(&plugin, true),
+            (LogicalKey::Enter | LogicalKey::Escape, _) => {
+                self.decide_capabilities(&plugin, false);
+            }
+            (_, Some('n')) if plain => self.decide_capabilities(&plugin, false),
             _ => {}
         }
         true
+    }
+
+    /// Text buffers with unsaved changes.
+    fn dirty_buffers(&self) -> usize {
+        self.ws
+            .buffers()
+            .filter(|(id, _)| self.ws.is_buffer_modified(*id))
+            .count()
+    }
+
+    /// Keys while the unsaved-changes confirmation is up: `q` discards and quits, Esc
+    /// cancels, anything else dismisses it and reaches the editor (so `:w` works).
+    fn quit_confirm_key(&mut self, key: KeyInput) -> Option<bool> {
+        self.quit_confirm.as_ref()?;
+        let plain = !key.ctrl && !key.alt && !key.super_key;
+        match (key.key, key.printable_char()) {
+            (_, Some('q')) if plain => {
+                self.decide_quit(true);
+                Some(true)
+            }
+            (LogicalKey::Escape, _) => {
+                self.decide_quit(false);
+                Some(true)
+            }
+            _ => {
+                self.quit_confirm = None;
+                self.bump();
+                None
+            }
+        }
+    }
+
+    fn decide_quit(&mut self, discard: bool) {
+        self.quit_confirm = None;
+        if discard {
+            self.force_quit = true;
+            self.wants_quit = true;
+        }
+        self.bump();
+    }
+
+    /// Flushes the session and stops services (language servers get `shutdown`/`exit`).
+    /// Idempotent; also runs on drop.
+    pub(crate) fn shutdown_now(&mut self) {
+        if self.shut_down {
+            return;
+        }
+        self.shut_down = true;
+        self.save_session();
+        self.hub.shutdown();
     }
 
     /// Keys bound by a focused plugin buffer (`s` stage, `d` diff, ...) go to the plugin.
@@ -1602,8 +2071,7 @@ pub(crate) fn plugin_name(name: &str) -> String {
 
 impl Drop for Controller {
     fn drop(&mut self) {
-        self.save_session();
-        self.hub.shutdown();
+        self.shutdown_now();
     }
 }
 
@@ -1652,7 +2120,34 @@ impl EditorHost for Controller {
     }
 
     fn capability_prompt(&self) -> Option<&CapabilityPrompt> {
-        self.prompt.as_ref()
+        self.prompt.as_ref().map(|p| &p.ui)
+    }
+
+    fn quit_confirm(&self) -> Option<&QuitConfirm> {
+        self.quit_confirm.as_ref()
+    }
+
+    fn quit_requested(&self) -> bool {
+        self.wants_quit || self.ws.quit_requested()
+    }
+
+    fn on_close_request(&mut self) -> bool {
+        if self.force_quit {
+            return true;
+        }
+        let dirty = self.dirty_buffers();
+        if dirty == 0 {
+            return true;
+        }
+        self.overlay = None;
+        self.ws.keymap_mut().reset_pending();
+        self.quit_confirm = Some(QuitConfirm { dirty });
+        self.bump();
+        false
+    }
+
+    fn shutdown(&mut self) {
+        self.shutdown_now();
     }
 
     fn conflict(&self) -> Option<&ConflictBanner> {
@@ -1693,6 +2188,8 @@ impl EditorHost for Controller {
     fn handle_key(&mut self, key: KeyInput) -> bool {
         let used = if self.prompt.is_some() {
             self.prompt_key(key)
+        } else if let Some(used) = self.quit_confirm_key(key) {
+            used
         } else if let Some(used) = self.overlay_key(key) {
             used
         } else if self.command_line_enter(key) || self.generated_key(key) {
@@ -1701,6 +2198,13 @@ impl EditorHost for Controller {
             let out = self.ws.handle_key(key);
             self.handle_outcome(out)
         };
+        // A composition belongs to Insert mode in the buffer; leaving it (or opening an
+        // overlay) drops whatever the input method still showed.
+        if self.ws.ime_preedit().is_some()
+            && (self.ws.mode() != Mode::Insert || self.overlay.is_some())
+        {
+            self.ws.set_ime_preedit(None);
+        }
         self.note_focus();
         self.sync();
         self.quit_hook();
@@ -1709,17 +2213,31 @@ impl EditorHost for Controller {
     }
 
     fn ime_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>) {
+        let in_buffer =
+            self.ws.mode() == Mode::Insert && !self.overlay_takes_text() && self.prompt.is_none();
         self.ws
-            .set_ime_preedit((!text.is_empty()).then(|| ImePreedit {
+            .set_ime_preedit((in_buffer && !text.is_empty()).then(|| ImePreedit {
                 text: text.to_owned(),
                 cursor,
             }));
         self.bump();
     }
 
+    /// Composed text goes where typing goes: an open input overlay (picker, search, prompt),
+    /// the `:` line, or the buffer in Insert mode.
     fn ime_commit(&mut self, text: &str) {
         self.ws.set_ime_preedit(None);
-        if self.ws.mode() == Mode::Insert && !text.is_empty() {
+        if text.is_empty() || self.prompt.is_some() {
+            self.bump();
+            return;
+        }
+        if self.overlay_takes_text() {
+            self.overlay_insert_text(text);
+        } else if self.ws.mode() == Mode::CommandLine {
+            for c in text.chars() {
+                self.ws.handle_key(KeyInput::char(c));
+            }
+        } else if self.ws.mode() == Mode::Insert {
             let out = self
                 .ws
                 .execute_command(CommandId::InsertText(text.to_owned()));
@@ -1765,8 +2283,9 @@ impl EditorHost for Controller {
                 self.decide_capabilities(&plugin, approve);
             }
             UiCommand::ConflictDecision { reload_from_disk } => {
-                self.decide_conflict(reload_from_disk)
+                self.decide_conflict(reload_from_disk);
             }
+            UiCommand::QuitDecision { discard } => self.decide_quit(discard),
         }
         self.note_focus();
         self.sync();

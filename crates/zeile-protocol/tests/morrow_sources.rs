@@ -7,13 +7,18 @@ use morrow::{Limits, RenderOptions, export_reaches, run_tests};
 use zeile_protocol::{
     ABI_VERSION, BUILTIN_PLUGINS, CONFIG_EXPORT, CapabilityKind, CapabilitySummary, CompiledModule,
     DEFAULT_CONFIG_MR, EDITOR_EXTERNS, EDITOR_INTERFACE_MR, EditorConfig, PLUGIN_EXPORTS,
-    ProtocolError, builtin_plugin_source, builtin_plugins_dir, compile_builtin_plugin,
-    compile_module, compile_plugin, eval_config, read_plugin_source,
+    PLUGIN_TOTAL_FUEL, ProtocolError, builtin_plugin_source, builtin_plugins_dir,
+    compile_builtin_plugin, compile_module, compile_plugin, eval_config, read_plugin_source,
 };
 
-/// Run every Morrow `test` block and fail with rendered traps if any fails.
+/// Run every Morrow `test` block under the plugin fuel budget and fail with rendered traps
+/// if any fails.
 fn run_morrow_tests(name: &str, module: &CompiledModule) -> usize {
-    let report = run_tests(&module.program, Limits::default());
+    let limits = Limits {
+        fuel: PLUGIN_TOTAL_FUEL,
+        ..Limits::default()
+    };
+    let report = run_tests(&module.program, limits);
     let failures: Vec<String> = report
         .results
         .iter()
@@ -188,6 +193,7 @@ fn git_status_truthfully_reports_git_writes() {
     for needed in [
         "editor.git_stage",
         "editor.git_unstage",
+        "editor.git_commit",
         "editor.open_file",
         "editor.set_status",
         "editor.request_work",
@@ -201,7 +207,6 @@ fn git_status_truthfully_reports_git_writes() {
     assert!(all.has(CapabilityKind::GitMutate));
     assert!(all.has(CapabilityKind::AsyncWork));
     assert!(!all.reaches("editor.propose_edit"));
-    assert!(!all.reaches("editor.git_commit"));
     let prompt = all.describe().join("\n");
     assert!(
         prompt.contains("Change git: can stage files in git, unstage files in git"),

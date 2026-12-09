@@ -6,6 +6,12 @@
 //! lines touched by a caret or selection (or inside a touched span) are
 //! revealed in [`DisplayFace::SyntaxDim`] instead of concealed. Mermaid blocks
 //! and GFM tables that no caret touches become source-backed islands.
+//!
+//! Analysis runs in two stages. [`parse_markdown_document`] runs
+//! `pulldown-cmark` once and keeps everything that does not depend on carets
+//! or options as a [`ParsedMarkdown`]; hosts cache it per `(BufferId,
+//! Revision)`. [`analyze_parsed_markdown`] then applies carets and options,
+//! which is cheap enough to run every frame. [`analyze_markdown`] does both.
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use zeile_core::{ByteOffset, DocumentText, LineIdx};
@@ -131,6 +137,171 @@ const PRIO_TABLE: u8 = 5;
 const PRIO_CODE_LINE: u8 = 6;
 const PRIO_CODE_FENCE: u8 = 7;
 
+/// A fenced code block or table that may collapse into an island.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MarkdownBlock {
+    pub kind: MarkdownBlockKind,
+    /// First source line (inclusive).
+    pub start_line: usize,
+    /// Last source line (inclusive).
+    pub end_line: usize,
+}
+
+/// The kind of a [`MarkdownBlock`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum MarkdownBlockKind {
+    /// A fenced block whose info string is `mermaid`.
+    Mermaid { source: String },
+    /// Any other fenced code block.
+    FencedCode { lang: String, source: String },
+    /// A GFM table.
+    Table {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+}
+
+/// The caret-independent result of parsing a Markdown document: per-line
+/// kinds, faces, concealable markers, heading scales, and block candidates.
+///
+/// Build it once per buffer revision with [`parse_markdown_document`] and
+/// pass it to [`analyze_parsed_markdown`], [`markdown_row_estimates`], or
+/// [`crate::Projection::with_parsed_markdown`] as carets move.
+#[derive(Debug, Clone, Default)]
+pub struct ParsedMarkdown {
+    source_len: usize,
+    starts: Vec<usize>,
+    lines: Vec<LineAcc>,
+    blocks: Vec<MarkdownBlock>,
+}
+
+impl ParsedMarkdown {
+    /// Number of source lines.
+    #[must_use]
+    pub fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    /// Byte length of the parsed source.
+    #[must_use]
+    pub const fn source_len(&self) -> usize {
+        self.source_len
+    }
+
+    /// True when this parse plausibly belongs to `text` (same length and line
+    /// count). Callers should still key their cache by buffer revision.
+    #[must_use]
+    pub fn matches(&self, text: &DocumentText) -> bool {
+        self.source_len == text.len_bytes() && self.lines.len() == text.line_count()
+    }
+
+    /// Fenced code blocks and tables, in source order.
+    #[must_use]
+    pub fn blocks(&self) -> &[MarkdownBlock] {
+        &self.blocks
+    }
+
+    /// The row kind of `line`, before carets are applied.
+    #[must_use]
+    pub fn line_kind(&self, line: usize) -> Option<&RowKind> {
+        self.lines.get(line).map(|l| &l.kind)
+    }
+
+    /// The heading level of `line`, if it is a heading line.
+    #[must_use]
+    pub fn heading_level(&self, line: usize) -> Option<u8> {
+        match self.line_kind(line)? {
+            RowKind::MarkdownHeading(level) => Some(*level),
+            _ => None,
+        }
+    }
+
+    /// The font scale of `line` with heading scaling on.
+    #[must_use]
+    pub fn font_scale(&self, line: usize) -> f32 {
+        self.lines.get(line).map_or(1.0, |l| l.font_scale)
+    }
+
+    fn line_of(&self, abs: usize) -> usize {
+        self.starts.partition_point(|&s| s <= abs).saturating_sub(1)
+    }
+
+    /// One flag per line: whether any touch meets it.
+    fn touched_lines(&self, touches: &[Touch]) -> Vec<bool> {
+        let mut touched = vec![false; self.lines.len()];
+        for t in touches {
+            let (a, b) = (self.line_of(t.start), self.line_of(t.end));
+            for flag in touched.iter_mut().take(b + 1).skip(a) {
+                *flag = true;
+            }
+        }
+        touched
+    }
+
+    /// The islands for these touches and options, sorted and non-overlapping.
+    fn islands(&self, touched_lines: &[bool], options: MarkdownOptions) -> Vec<IslandKind> {
+        if !options.islands {
+            return Vec::new();
+        }
+        let mut islands: Vec<IslandKind> = self
+            .blocks
+            .iter()
+            .filter(|b| {
+                !touched_lines
+                    .get(b.start_line..=b.end_line)
+                    .is_some_and(|ls| ls.iter().any(|&t| t))
+            })
+            .filter_map(|b| {
+                let (start_line, end_line) = (b.start_line, b.end_line);
+                match &b.kind {
+                    MarkdownBlockKind::Mermaid { source } => Some(IslandKind::Mermaid {
+                        source: source.clone(),
+                        start_line,
+                        end_line,
+                    }),
+                    MarkdownBlockKind::FencedCode { lang, source } => {
+                        options.code_block_islands.then(|| IslandKind::CodeBlock {
+                            lang: lang.clone(),
+                            source: source.clone(),
+                            start_line,
+                            end_line,
+                        })
+                    }
+                    MarkdownBlockKind::Table { headers, rows } => Some(IslandKind::Table {
+                        headers: headers.clone(),
+                        rows: rows.clone(),
+                        start_line,
+                        end_line,
+                    }),
+                }
+            })
+            .collect();
+        islands.sort_by_key(|k| k.line_range().0);
+        let mut kept: Vec<IslandKind> = Vec::with_capacity(islands.len());
+        for island in islands {
+            let overlaps = kept
+                .last()
+                .is_some_and(|prev| island.line_range().0 <= prev.line_range().1);
+            if !overlaps {
+                kept.push(island);
+            }
+        }
+        kept
+    }
+}
+
+/// An estimated height for a collapsed island row.
+pub(crate) fn island_height(island: &IslandKind, line_height_px: f32) -> f32 {
+    match island {
+        IslandKind::Mermaid { .. } => line_height_px * 12.0,
+        IslandKind::Table { rows, .. } => line_height_px * 1.4 * (rows.len() + 1) as f32,
+        IslandKind::CodeBlock { source, .. } => {
+            line_height_px * source.lines().count().max(1) as f32
+        }
+        IslandKind::FoldPlaceholder { .. } => line_height_px,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Marker {
     start: usize,
@@ -187,15 +358,14 @@ struct TableCtx {
     cell: Option<String>,
 }
 
+/// The parse stage: records faces, markers, and block candidates without
+/// looking at carets or options.
 struct Analyzer<'s> {
     src: &'s str,
     starts: Vec<usize>,
     ends: Vec<usize>,
     lines: Vec<LineAcc>,
-    touched_lines: Vec<bool>,
-    touches: &'s [Touch],
-    options: MarkdownOptions,
-    islands: Vec<IslandKind>,
+    blocks: Vec<MarkdownBlock>,
 }
 
 impl<'s> Analyzer<'s> {
@@ -213,10 +383,6 @@ impl<'s> Analyzer<'s> {
     fn line_text(&self, line: usize) -> &'s str {
         let src: &'s str = self.src;
         &src[self.starts[line]..self.ends[line]]
-    }
-
-    fn lines_touched(&self, first: usize, last: usize) -> bool {
-        self.touched_lines[first..=last].iter().any(|&t| t)
     }
 
     fn set_kind(&mut self, line: usize, kind: RowKind, prio: u8) {
@@ -282,11 +448,8 @@ impl<'s> Analyzer<'s> {
 
     fn heading(&mut self, level: u8, start: usize, end: usize) {
         let (first, last) = self.line_span(start, end);
-        let scale = if self.options.scale_headings {
-            heading_scale(level)
-        } else {
-            1.0
-        };
+        // Scaling is undone in the analysis stage when the options turn it off.
+        let scale = heading_scale(level);
         let face = DisplayFace::heading(level);
         // Block ranges include the trailing line break; reveal only on the
         // heading's own lines.
@@ -390,22 +553,22 @@ impl<'s> Analyzer<'s> {
     fn code_block(&mut self, ctx: CodeCtx) {
         let (first, last) = self.line_span(ctx.start, ctx.end);
         let closed = ctx.fenced && last > first && is_fence(self.line_text(last));
-        let touched = self.lines_touched(first, last);
-        if self.options.islands && !touched && ctx.fenced {
-            if ctx.lang.eq_ignore_ascii_case("mermaid") {
-                self.islands.push(IslandKind::Mermaid {
+        if ctx.fenced {
+            let kind = if ctx.lang.eq_ignore_ascii_case("mermaid") {
+                MarkdownBlockKind::Mermaid {
                     source: ctx.source.clone(),
-                    start_line: first,
-                    end_line: last,
-                });
-            } else if self.options.code_block_islands {
-                self.islands.push(IslandKind::CodeBlock {
+                }
+            } else {
+                MarkdownBlockKind::FencedCode {
                     lang: ctx.lang.clone(),
                     source: ctx.source.clone(),
-                    start_line: first,
-                    end_line: last,
-                });
-            }
+                }
+            };
+            self.blocks.push(MarkdownBlock {
+                kind,
+                start_line: first,
+                end_line: last,
+            });
         }
         for line in first..=last {
             let is_fence_line = ctx.fenced && (line == first || (closed && line == last));
@@ -421,14 +584,14 @@ impl<'s> Analyzer<'s> {
 
     fn table(&mut self, ctx: TableCtx) {
         let (first, last) = self.line_span(ctx.start, ctx.end);
-        if self.options.islands && !self.lines_touched(first, last) {
-            self.islands.push(IslandKind::Table {
+        self.blocks.push(MarkdownBlock {
+            kind: MarkdownBlockKind::Table {
                 headers: ctx.headers,
                 rows: ctx.rows,
-                start_line: first,
-                end_line: last,
-            });
-        }
+            },
+            start_line: first,
+            end_line: last,
+        });
         for line in first..=last {
             self.set_kind(line, RowKind::MarkdownTableRow, PRIO_TABLE);
             let ls = self.starts[line];
@@ -449,72 +612,134 @@ impl<'s> Analyzer<'s> {
         }
     }
 
-    fn finish(self) -> MarkdownAnalysis {
-        let Self {
-            src,
-            starts,
-            ends,
-            lines,
-            touched_lines,
-            touches,
-            options,
-            mut islands,
-        } = self;
-        let out_lines = lines
-            .into_iter()
-            .enumerate()
-            .map(|(i, mut acc)| {
-                let text = &src[starts[i]..ends[i]];
-                let revealed = !options.conceal || touched_lines[i];
-                let mut conceal = Vec::new();
-                for m in &acc.markers {
-                    let span_touched = touches.iter().any(|t| t.hits(m.span.0, m.span.1));
-                    if revealed || span_touched {
-                        acc.layers.push(Layer::face(
-                            m.start,
-                            m.end,
-                            TIER_MARKER,
-                            DisplayFace::SyntaxDim,
-                        ));
-                    } else {
-                        conceal.push(ConcealRange::new(m.start, m.end));
-                    }
-                }
-                let content_start = acc.content_start.unwrap_or_else(|| leading_ws(text));
-                MarkdownLine {
-                    kind: acc.kind,
-                    runs: flatten(text, &acc.layers),
-                    conceal: normalize_conceal(text, &conceal),
-                    font_scale: acc.font_scale,
-                    content_start: content_start.min(text.len()),
-                }
-            })
-            .collect();
-        islands.sort_by_key(|k| k.line_range().0);
-        let mut kept: Vec<IslandKind> = Vec::with_capacity(islands.len());
-        for island in islands {
-            let overlaps = kept
-                .last()
-                .is_some_and(|prev| island.line_range().0 <= prev.line_range().1);
-            if !overlaps {
-                kept.push(island);
-            }
-        }
-        MarkdownAnalysis {
-            lines: out_lines,
-            islands: kept,
+    fn finish(self) -> ParsedMarkdown {
+        ParsedMarkdown {
+            source_len: self.src.len(),
+            starts: self.starts,
+            lines: self.lines,
+            blocks: self.blocks,
         }
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread ran `pulldown-cmark`, so tests can prove reuse.
+    pub(crate) static PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Analyzes `text` as Markdown. `touches` are the carets and selections that
-/// reveal markers and expand islands.
+/// reveal markers and expand islands. Parses the whole document; to reuse a
+/// parse across caret moves, see [`parse_markdown_document`].
 #[must_use]
 pub fn analyze_markdown(
     text: &DocumentText,
     touches: &[Touch],
     options: MarkdownOptions,
 ) -> MarkdownAnalysis {
+    analyze_parsed_markdown(&parse_markdown_document(text), text, touches, options)
+}
+
+/// Applies carets and options to a cached parse. `text` must be the text
+/// `parsed` came from; a parse that does not [match](ParsedMarkdown::matches)
+/// `text` is redone so the result is never out of bounds.
+#[must_use]
+pub fn analyze_parsed_markdown(
+    parsed: &ParsedMarkdown,
+    text: &DocumentText,
+    touches: &[Touch],
+    options: MarkdownOptions,
+) -> MarkdownAnalysis {
+    if !parsed.matches(text) {
+        return analyze_parsed_markdown(&parse_markdown_document(text), text, touches, options);
+    }
+    let touched_lines = parsed.touched_lines(touches);
+    let lines = parsed
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(i, acc)| {
+            let text = text.line_text_without_newline(LineIdx(i));
+            let text = text.as_ref();
+            let revealed = !options.conceal || touched_lines[i];
+            let mut layers = acc.layers.clone();
+            let mut conceal = Vec::new();
+            for m in &acc.markers {
+                let span_touched = touches.iter().any(|t| t.hits(m.span.0, m.span.1));
+                if revealed || span_touched {
+                    layers.push(Layer::face(
+                        m.start,
+                        m.end,
+                        TIER_MARKER,
+                        DisplayFace::SyntaxDim,
+                    ));
+                } else {
+                    conceal.push(ConcealRange::new(m.start, m.end));
+                }
+            }
+            let content_start = acc.content_start.unwrap_or_else(|| leading_ws(text));
+            MarkdownLine {
+                kind: acc.kind.clone(),
+                runs: flatten(text, &layers),
+                conceal: normalize_conceal(text, &conceal),
+                font_scale: if options.scale_headings {
+                    acc.font_scale
+                } else {
+                    1.0
+                },
+                content_start: content_start.min(text.len()),
+            }
+        })
+        .collect();
+    MarkdownAnalysis {
+        lines,
+        islands: parsed.islands(&touched_lines, options),
+    }
+}
+
+/// One estimated height per display row of a Markdown document, with
+/// untouched blocks collapsed into islands as [`analyze_parsed_markdown`]
+/// would. Folds are not applied. Does not parse or build runs.
+#[must_use]
+pub fn markdown_row_estimates(
+    parsed: &ParsedMarkdown,
+    touches: &[Touch],
+    options: MarkdownOptions,
+    line_height_px: f32,
+) -> Vec<f32> {
+    let touched_lines = parsed.touched_lines(touches);
+    let islands = parsed.islands(&touched_lines, options);
+    let mut out = Vec::with_capacity(parsed.line_count());
+    let mut line = 0;
+    for island in &islands {
+        let (s, e) = island.line_range();
+        if e >= parsed.line_count() || s < line {
+            continue;
+        }
+        out.extend((line..s).map(|l| line_height_px * line_scale(parsed, l, options)));
+        out.push(island_height(island, line_height_px));
+        line = e + 1;
+    }
+    out.extend(
+        (line..parsed.line_count()).map(|l| line_height_px * line_scale(parsed, l, options)),
+    );
+    out
+}
+
+fn line_scale(parsed: &ParsedMarkdown, line: usize, options: MarkdownOptions) -> f32 {
+    if options.scale_headings {
+        parsed.font_scale(line)
+    } else {
+        1.0
+    }
+}
+
+/// Parses `text` with `pulldown-cmark` into its caret-independent
+/// structure. Cache the result per buffer revision.
+#[must_use]
+pub fn parse_markdown_document(text: &DocumentText) -> ParsedMarkdown {
+    #[cfg(test)]
+    PARSE_COUNT.with(|c| c.set(c.get() + 1));
     let src = text.slice_str(ByteOffset(0), ByteOffset(text.len_bytes()));
     let line_count = text.line_count();
     let mut starts = Vec::with_capacity(line_count);
@@ -523,23 +748,12 @@ pub fn analyze_markdown(
         starts.push(text.line_start_byte(LineIdx(line)).0);
         ends.push(text.line_end_byte(LineIdx(line)).0);
     }
-    let mut touched_lines = vec![false; line_count];
-    let line_of = |abs: usize| starts.partition_point(|&s| s <= abs).saturating_sub(1);
-    for t in touches {
-        let (a, b) = (line_of(t.start), line_of(t.end));
-        for flag in touched_lines.iter_mut().take(b + 1).skip(a) {
-            *flag = true;
-        }
-    }
     let mut an = Analyzer {
         src: &src,
         starts,
         ends,
         lines: vec![LineAcc::default(); line_count],
-        touched_lines,
-        touches,
-        options,
-        islands: Vec::new(),
+        blocks: Vec::new(),
     };
 
     let parser_options =

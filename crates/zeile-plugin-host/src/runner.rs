@@ -5,6 +5,10 @@
 //! queueing writes. The run is recorded as a `morrow::Transcript`, so a failure can be
 //! replayed offline with `morrow replay`. A trap or slice-budget cancellation discards
 //! every queued write.
+//!
+//! Serializing a transcript to JSON is the expensive part of recording, so
+//! [`run_export_with`] only does it when the run failed or the caller asked for it with
+//! [`TranscriptCapture::Always`].
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -15,13 +19,17 @@ use morrow::{
     Step, Trap, TrapKind, Vm,
 };
 use serde::{Deserialize, Serialize};
-use zeile_protocol::CompiledModule;
+use zeile_protocol::{CompiledModule, PLUGIN_MAX_SLICES, PLUGIN_SLICE_FUEL, PLUGIN_TOTAL_FUEL};
 
 use crate::bridge::{
     Broker, HostDataProvider, PluginBrokerPolicy, PolicyViolation, QueuedWrite, WriteAccess,
 };
 
 /// Execution budget for one plugin run.
+///
+/// Keep `slice_fuel * max_slices >= total_limits.fuel` (see
+/// [`Self::slices_cover_total_fuel`]); otherwise the slice count cancels runs that are
+/// still well within their fuel budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PluginLimits {
     /// Fuel per `resume` slice before the VM yields back to the host.
@@ -33,17 +41,38 @@ pub struct PluginLimits {
 }
 
 impl Default for PluginLimits {
+    /// 20,000 fuel per slice, 100 slices, 2,000,000 total fuel
+    /// (`zeile_protocol::PLUGIN_*`), 32 MiB of memory, and call depth 128.
     fn default() -> Self {
         Self {
-            slice_fuel: 1_000,
+            slice_fuel: PLUGIN_SLICE_FUEL,
             total_limits: Limits {
-                fuel: 1_000_000,
+                fuel: PLUGIN_TOTAL_FUEL,
                 memory_bytes: 32 * 1024 * 1024,
                 call_depth: 128,
             },
-            max_slices: 200,
+            max_slices: PLUGIN_MAX_SLICES,
         }
     }
+}
+
+impl PluginLimits {
+    /// Whether the slices together grant at least the whole-run fuel, so only the total
+    /// fuel limit (never the slice count) stops a run that keeps computing.
+    pub fn slices_cover_total_fuel(&self) -> bool {
+        let slices = u64::try_from(self.max_slices).unwrap_or(u64::MAX);
+        self.slice_fuel.saturating_mul(slices) >= self.total_limits.fuel
+    }
+}
+
+/// When a run serializes its `morrow::Transcript` to JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TranscriptCapture {
+    /// Only when the run trapped, was cancelled, or failed to start (the default).
+    #[default]
+    OnFailure,
+    /// After every run, including successful ones (debugging, recording).
+    Always,
 }
 
 /// Cost of one run.
@@ -93,7 +122,8 @@ pub struct RunOutput {
     /// Writes the broker refused (the plugin saw `false`). Kept even on failure.
     pub rejected: Vec<PolicyViolation>,
     pub telemetry: RunTelemetry,
-    /// Canonical `morrow::Transcript` JSON, when the run returned or trapped.
+    /// Canonical `morrow::Transcript` JSON. Present when the run trapped or was cancelled,
+    /// and after a successful run only with [`TranscriptCapture::Always`].
     pub transcript_json: Option<String>,
 }
 
@@ -132,7 +162,8 @@ fn extern_name(program: &Program, extern_idx: u32) -> String {
         )
 }
 
-/// Run `export` of `module` with `args` against `snap`.
+/// Run `export` of `module` with `args` against `snap`, serializing the transcript only
+/// when the run fails ([`TranscriptCapture::OnFailure`]).
 ///
 /// With [`WriteAccess::Transactional`], write externs are checked against `policy` and
 /// queued; with [`WriteAccess::Denied`] they return `false`. Writes are returned only when
@@ -145,6 +176,30 @@ pub fn run_export(
     policy: &PluginBrokerPolicy,
     limits: &PluginLimits,
     access: WriteAccess,
+) -> RunOutput {
+    run_export_with(
+        module,
+        export,
+        args,
+        snap,
+        policy,
+        limits,
+        access,
+        TranscriptCapture::OnFailure,
+    )
+}
+
+/// [`run_export`] with an explicit [`TranscriptCapture`] mode.
+#[allow(clippy::too_many_arguments)]
+pub fn run_export_with(
+    module: &CompiledModule,
+    export: &str,
+    args: &[HostValue],
+    snap: &dyn HostDataProvider,
+    policy: &PluginBrokerPolicy,
+    limits: &PluginLimits,
+    access: WriteAccess,
+    capture: TranscriptCapture,
 ) -> RunOutput {
     let started = Instant::now();
     let program: &Program = &module.program;
@@ -225,7 +280,12 @@ pub fn run_export(
     });
 
     telemetry.duration_us = started.elapsed().as_micros();
-    let transcript_json = recorder.finish().map(|t| t.to_json());
+    let serialize = result.is_err() || capture == TranscriptCapture::Always;
+    let transcript_json = if serialize {
+        recorder.finish().map(|t| t.to_json())
+    } else {
+        None
+    };
     let Broker {
         writes, rejected, ..
     } = broker;

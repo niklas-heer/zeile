@@ -28,6 +28,13 @@ use crate::Waker;
 /// Identifies a request sent with [`LspClient`].
 pub type LspRequestId = u64;
 
+/// How long [`LspClient::shutdown`] waits for the `shutdown` reply.
+pub const SHUTDOWN_REPLY_TIMEOUT: Duration = Duration::from_millis(400);
+
+/// How long [`LspClient::shutdown`] waits for the process to exit after
+/// `exit` before killing it.
+pub const SHUTDOWN_EXIT_GRACE: Duration = Duration::from_millis(200);
+
 /// How to start a language server.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LspServerConfig {
@@ -68,6 +75,11 @@ pub struct LspCompletionItem {
     /// The lowercase completion kind (`function`, `method`, `variable`, ...),
     /// or empty when the server sent none.
     pub kind: String,
+    /// The edit replacing the completed range, when the server sent one.
+    /// For an insert-and-replace edit this is the `replace` range.
+    pub text_edit: Option<LspTextEdit>,
+    /// Further edits applied with the completion (e.g. an auto-import).
+    pub additional_text_edits: Vec<LspTextEdit>,
 }
 
 /// A text edit in LSP UTF-16 coordinates (zero-based).
@@ -170,18 +182,71 @@ pub fn read_rpc_message<R: BufRead + ?Sized>(r: &mut R) -> io::Result<Option<Val
 
 // ----- URIs -----------------------------------------------------------------
 
-/// A `file://` URI for `path`, percent-encoding everything but unreserved
-/// characters, `/`, and `:`.
+/// `path` made absolute against the current directory, with `.` removed and
+/// `..` resolved lexically (symlinks are not followed).
+fn absolute_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    };
+    let mut out = PathBuf::new();
+    for c in joined.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(c);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    path.to_string_lossy().replace('\\', "/").into_bytes()
+}
+
+#[cfg(unix)]
+fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+}
+
+#[cfg(not(unix))]
+fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
+    let mut s = String::from_utf8(bytes).ok()?;
+    // `/C:/x` → `C:/x` on Windows-style URIs.
+    if s.len() > 2 && s.as_bytes()[0] == b'/' && s.as_bytes()[2] == b':' {
+        s.remove(0);
+    }
+    Some(PathBuf::from(s))
+}
+
+/// An absolute `file://` URI for `path`. Relative paths are resolved
+/// against [`std::env::current_dir`] first, so `src/main.rs` never turns
+/// into `file:///src/main.rs`. Every byte except unreserved characters, `/`,
+/// and `:` is percent-encoded (spaces, `#`, `?`, `%`, non-ASCII, ...).
 #[must_use]
 pub fn path_to_uri(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
+    let raw = path_bytes(&absolute_path(path));
     let mut out = String::from("file://");
-    if !raw.starts_with('/') {
+    if raw.first() != Some(&b'/') {
         out.push('/');
     }
-    for b in raw.bytes() {
+    for b in raw {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
-            out.push(b as char);
+            out.push(char::from(b));
         } else {
             out.push_str(&format!("%{b:02X}"));
         }
@@ -189,11 +254,23 @@ pub fn path_to_uri(path: &Path) -> String {
     out
 }
 
-/// The path of a `file://` URI.
+/// Alias of [`path_to_uri`].
+#[must_use]
+pub fn path_to_file_uri(path: &Path) -> String {
+    path_to_uri(path)
+}
+
+/// The path of a `file://` URI, percent-decoded. Accepts an empty or
+/// `localhost` authority; any query or fragment is ignored. Returns `None`
+/// for other schemes, remote hosts, and malformed escapes.
 #[must_use]
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    if !rest.starts_with('/') {
+        return None;
+    }
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
     let bytes = rest.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -207,12 +284,7 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
             i += 1;
         }
     }
-    let mut s = String::from_utf8(out).ok()?;
-    // `/C:/x` → `C:/x` on Windows-style URIs.
-    if s.len() > 2 && s.as_bytes()[0] == b'/' && s.as_bytes()[2] == b':' && cfg!(windows) {
-        s.remove(0);
-    }
-    Some(PathBuf::from(s))
+    path_from_bytes(out)
 }
 
 fn uri_display(uri: &str) -> String {
@@ -313,9 +385,15 @@ pub fn parse_completion(result: Value) -> Vec<LspCompletionItem> {
     items
         .into_iter()
         .map(|item| {
-            let insert_text = match item.text_edit {
-                Some(CompletionTextEdit::Edit(e)) => e.new_text,
-                Some(CompletionTextEdit::InsertAndReplace(e)) => e.new_text,
+            let edit = item.text_edit.map(|te| match te {
+                CompletionTextEdit::Edit(e) => text_edit(e),
+                CompletionTextEdit::InsertAndReplace(ir) => text_edit(TextEdit {
+                    range: ir.replace,
+                    new_text: ir.new_text,
+                }),
+            });
+            let insert_text = match &edit {
+                Some(e) => e.new_text.clone(),
                 None => item.insert_text.unwrap_or_else(|| item.label.clone()),
             };
             LspCompletionItem {
@@ -326,6 +404,13 @@ pub fn parse_completion(result: Value) -> Vec<LspCompletionItem> {
                 label: item.label,
                 detail: item.detail,
                 insert_text,
+                text_edit: edit,
+                additional_text_edits: item
+                    .additional_text_edits
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(text_edit)
+                    .collect(),
             }
         })
         .collect()
@@ -910,7 +995,9 @@ impl LspClient {
     }
 
     /// Sends `shutdown` and `exit`, closes the connection, and reaps the
-    /// process (killing it after a grace period). Idempotent.
+    /// process. A well-behaved server gets up to [`SHUTDOWN_REPLY_TIMEOUT`]
+    /// to answer `shutdown` and [`SHUTDOWN_EXIT_GRACE`] to exit afterwards;
+    /// then it is killed. Idempotent.
     pub fn shutdown(&mut self) {
         if self.shut_down {
             return;
@@ -922,14 +1009,14 @@ impl LspClient {
             self.send(WriterMsg::Queued(json!({
                 "jsonrpc": "2.0", "id": id, "method": "shutdown", "params": null
             })));
-            let _ = rx.recv_timeout(Duration::from_secs(2));
+            let _ = rx.recv_timeout(SHUTDOWN_REPLY_TIMEOUT);
             self.send(WriterMsg::Queued(
                 json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
             ));
         }
         self.send(WriterMsg::Close);
         if let Some(mut child) = self.child.take() {
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + SHUTDOWN_EXIT_GRACE;
             loop {
                 match child.try_wait() {
                     Ok(Some(_)) | Err(_) => break,
@@ -938,7 +1025,7 @@ impl LspClient {
                         let _ = child.wait();
                         break;
                     }
-                    Ok(None) => thread::sleep(Duration::from_millis(10)),
+                    Ok(None) => thread::sleep(Duration::from_millis(5)),
                 }
             }
         }
@@ -995,6 +1082,127 @@ mod tests {
         assert_eq!(uri_to_path(&uri).as_deref(), Some(p));
         assert!(uri.parse::<lsp_types::Uri>().is_ok());
         assert_eq!(uri_to_path("http://x"), None);
+        assert_eq!(uri_to_path("file://remote-host/x"), None);
+        assert_eq!(
+            uri_to_path("file://localhost/a%20b").as_deref(),
+            Some(Path::new("/a b"))
+        );
+        assert_eq!(uri_to_path("file:///a%2"), None);
+    }
+
+    #[test]
+    fn special_characters_round_trip() {
+        let p = Path::new("/ws/we ird/#hash?q=1&x%41;[1]+ü€😀.rs");
+        let uri = path_to_uri(p);
+        assert_eq!(
+            uri,
+            "file:///ws/we%20ird/%23hash%3Fq%3D1%26x%2541%3B%5B1%5D%2B%C3%BC%E2%82%AC%F0%9F%98%80.rs"
+        );
+        for forbidden in [' ', '#', '?', '[', ']'] {
+            assert!(!uri.contains(forbidden), "{uri}");
+        }
+        assert!(uri.parse::<lsp_types::Uri>().is_ok());
+        assert_eq!(uri_to_path(&uri).as_deref(), Some(p));
+        // An unescaped query or fragment is not part of the path.
+        assert_eq!(
+            uri_to_path("file:///a/b.rs#L3").as_deref(),
+            Some(Path::new("/a/b.rs"))
+        );
+    }
+
+    #[test]
+    fn relative_paths_become_absolute_uris() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let uri = path_to_uri(Path::new("src/main.rs"));
+        assert_ne!(uri, "file:///src/main.rs");
+        assert_eq!(uri, path_to_uri(&cwd.join("src/main.rs")));
+        assert_eq!(uri_to_path(&uri), Some(cwd.join("src/main.rs")));
+        assert!(uri.parse::<lsp_types::Uri>().is_ok());
+        // `.` and `..` are resolved lexically.
+        assert_eq!(
+            path_to_uri(Path::new("./a/../src/./main.rs")),
+            path_to_uri(&cwd.join("src/main.rs"))
+        );
+        assert_eq!(path_to_uri(Path::new("/ws/a/../b.rs")), "file:///ws/b.rs");
+        assert_eq!(path_to_file_uri(Path::new("/x")), "file:///x");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_round_trip() {
+        use std::os::unix::ffi::OsStrExt;
+        let p = Path::new(std::ffi::OsStr::from_bytes(b"/ws/bad\xFFname.rs"));
+        let uri = path_to_uri(p);
+        assert_eq!(uri, "file:///ws/bad%FFname.rs");
+        assert_eq!(uri_to_path(&uri).as_deref(), Some(p));
+    }
+
+    #[test]
+    fn completion_keeps_text_edits() {
+        let range = |l: u32, a: u32, b: u32| json!({"start": {"line": l, "character": a}, "end": {"line": l, "character": b}});
+        let items = parse_completion(json!([
+            {"label": "push", "textEdit": {"range": range(3, 4, 6), "newText": "push()"},
+             "additionalTextEdits": [{"range": range(0, 0, 0), "newText": "use std::vec::Vec;\n"}]},
+            {"label": "len", "textEdit": {"newText": "len()", "insert": range(1, 2, 4), "replace": range(1, 2, 9)}},
+            {"label": "plain"}
+        ]));
+        assert_eq!(
+            items[0].text_edit,
+            Some(LspTextEdit {
+                start_line: 3,
+                start_char: 4,
+                end_line: 3,
+                end_char: 6,
+                new_text: "push()".into()
+            })
+        );
+        assert_eq!(items[0].insert_text, "push()");
+        assert_eq!(items[0].additional_text_edits.len(), 1);
+        assert_eq!(
+            items[0].additional_text_edits[0].new_text,
+            "use std::vec::Vec;\n"
+        );
+        let len = items[1].text_edit.as_ref().expect("insert-and-replace");
+        assert_eq!(
+            (len.start_char, len.end_char),
+            (2, 9),
+            "uses the replace range"
+        );
+        assert_eq!(len.new_text, "len()");
+        assert_eq!(items[2].text_edit, None);
+        assert!(items[2].additional_text_edits.is_empty());
+        assert_eq!(items[2].insert_text, "plain");
+    }
+
+    #[test]
+    fn did_close_is_sent_with_absolute_uri() {
+        let (client_read, mut server_write) = std::io::pipe().expect("pipe");
+        let (server_read, client_write) = std::io::pipe().expect("pipe");
+        let config = LspServerConfig {
+            command: "mock".into(),
+            args: Vec::new(),
+            root_uri: "file:///ws".into(),
+        };
+        let client = LspClient::connect(client_read, client_write, config, None).expect("connect");
+        client.did_close(Path::new("/ws/my file.rs"));
+        let mut r = BufReader::new(server_read);
+        let init = read_rpc_message(&mut r).expect("read").expect("initialize");
+        assert_eq!(init["method"], "initialize");
+        write_rpc_message(
+            &mut server_write,
+            &json!({"jsonrpc": "2.0", "id": init["id"], "result": {"capabilities": {}}}),
+        )
+        .expect("write");
+        let initialized = read_rpc_message(&mut r)
+            .expect("read")
+            .expect("initialized");
+        assert_eq!(initialized["method"], "initialized");
+        let close = read_rpc_message(&mut r).expect("read").expect("didClose");
+        assert_eq!(close["method"], "textDocument/didClose");
+        assert_eq!(
+            close["params"]["textDocument"]["uri"],
+            "file:///ws/my%20file.rs"
+        );
     }
 
     #[test]
@@ -1032,6 +1240,7 @@ mod tests {
         assert_eq!(items[1].insert_text, "bar()");
         assert_eq!(items[2].insert_text, "baz!");
         assert_eq!(items[2].kind, "");
+        assert_eq!(items[2].text_edit.as_ref().map(|e| e.end_char), Some(1));
         let edit = |l: u32, t: &str| json!({"range": {"start": {"line": l, "character": 0}, "end": {"line": l, "character": 2}}, "newText": t});
         let ws = parse_workspace_edit(json!({
             "changes": {"file:///a.rs": [edit(0, "x")]},

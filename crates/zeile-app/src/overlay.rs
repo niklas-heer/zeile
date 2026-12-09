@@ -3,17 +3,18 @@
 use std::path::PathBuf;
 
 use zeile_core::{
-    BufferId, BufferKind, ByteOffset, ChangeSet, CommandId, Edit, KeyInput, LogicalKey,
-    SelectionSet, Severity, Transaction,
+    BufferId, BufferKind, ByteOffset, ChangeSet, CommandId, Edit, KeyInput, LogicalKey, Mode,
+    Revision, SelectionSet, Severity, Transaction, Utf16Pos,
 };
+use zeile_protocol::Action;
 use zeile_services::{LspCompletionItem, PickerCandidate, RequestId, SearchHit};
 use zeile_ui_rune::{
     CompletionOverlay, CompletionRow, HoverCard, PickerKind, PickerOverlay, PickerRow,
-    SearchOverlay, SearchRow, UiOverlay,
+    PromptOverlay, SearchOverlay, SearchRow, UiOverlay,
 };
 
 use crate::controller::Controller;
-use crate::convert::fuzzy_match;
+use crate::convert::{self, fuzzy_match, palette_match};
 
 /// Files listed by the picker.
 const PICKER_LIMIT: usize = 200;
@@ -23,6 +24,19 @@ const GREP_LIMIT: usize = 500;
 /// Matched byte ranges of a row label.
 type Ranges = Vec<(usize, usize)>;
 
+/// What a one-line prompt does with its input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PromptAction {
+    /// Rename the symbol at `pos` of `buffer` as it was at `revision`.
+    Rename {
+        buffer: BufferId,
+        revision: Revision,
+        pos: Utf16Pos,
+    },
+    /// Commit staged changes through the plugin's `git:commit` action.
+    GitCommit { plugin: String },
+}
+
 /// What the selected row of the overlay refers to.
 #[derive(Debug, Clone)]
 enum OverlayData {
@@ -30,8 +44,14 @@ enum OverlayData {
     Search(Vec<SearchHit>),
     Commands(Vec<CommandId>),
     Buffers(Vec<BufferId>),
-    Completion(Vec<LspCompletionItem>),
+    /// Completion items for `buffer` at `revision` (the request's revision).
+    Completion {
+        items: Vec<LspCompletionItem>,
+        buffer: BufferId,
+        revision: Revision,
+    },
     Hover,
+    Prompt(PromptAction),
 }
 
 /// The open overlay: what the UI draws plus what its rows mean.
@@ -51,7 +71,11 @@ impl OverlayState {
         }
     }
 
-    pub(crate) fn completion(items: Vec<LspCompletionItem>) -> Self {
+    pub(crate) fn completion(
+        items: Vec<LspCompletionItem>,
+        buffer: BufferId,
+        revision: Revision,
+    ) -> Self {
         let rows = items
             .iter()
             .map(|i| CompletionRow {
@@ -62,9 +86,34 @@ impl OverlayState {
             .collect();
         Self {
             ui: UiOverlay::Completion(CompletionOverlay { rows, selected: 0 }),
-            data: OverlayData::Completion(items),
+            data: OverlayData::Completion {
+                items,
+                buffer,
+                revision,
+            },
             request: None,
         }
+    }
+
+    pub(crate) fn prompt(action: PromptAction, title: &str, label: &str, input: String) -> Self {
+        Self {
+            ui: UiOverlay::Prompt(PromptOverlay {
+                title: title.to_owned(),
+                label: label.to_owned(),
+                input,
+                hint: "⏎ confirm · esc cancel".to_owned(),
+            }),
+            data: OverlayData::Prompt(action),
+            request: None,
+        }
+    }
+
+    /// True when typing goes into this overlay (a query or prompt input).
+    pub(crate) fn takes_text(&self) -> bool {
+        matches!(
+            self.ui,
+            UiOverlay::Picker(_) | UiOverlay::Search(_) | UiOverlay::Prompt(_)
+        )
     }
 
     fn picker(kind: PickerKind, title: &str, data: OverlayData) -> Self {
@@ -86,6 +135,7 @@ impl OverlayState {
         match &self.ui {
             UiOverlay::Picker(p) => p.query.clone(),
             UiOverlay::Search(s) => s.query.clone(),
+            UiOverlay::Prompt(p) => p.input.clone(),
             _ => String::new(),
         }
     }
@@ -94,6 +144,7 @@ impl OverlayState {
         match &mut self.ui {
             UiOverlay::Picker(p) => p.query = query,
             UiOverlay::Search(s) => s.query = query,
+            UiOverlay::Prompt(p) => p.input = query,
             _ => {}
         }
     }
@@ -103,7 +154,7 @@ impl OverlayState {
             UiOverlay::Picker(p) => p.rows.len(),
             UiOverlay::Search(s) => s.rows.len(),
             UiOverlay::Completion(c) => c.rows.len(),
-            UiOverlay::Hover(_) => 0,
+            UiOverlay::Hover(_) | UiOverlay::Prompt(_) => 0,
         }
     }
 
@@ -112,7 +163,7 @@ impl OverlayState {
             UiOverlay::Picker(p) => p.selected,
             UiOverlay::Search(s) => s.selected,
             UiOverlay::Completion(c) => c.selected,
-            UiOverlay::Hover(_) => 0,
+            UiOverlay::Hover(_) | UiOverlay::Prompt(_) => 0,
         }
     }
 
@@ -122,7 +173,7 @@ impl OverlayState {
             UiOverlay::Picker(p) => p.selected = index,
             UiOverlay::Search(s) => s.selected = index,
             UiOverlay::Completion(c) => c.selected = index,
-            UiOverlay::Hover(_) => {}
+            UiOverlay::Hover(_) | UiOverlay::Prompt(_) => {}
         }
     }
 
@@ -151,12 +202,42 @@ fn key_hint(cmd: &CommandId) -> &'static str {
         CommandId::SplitHorizontal => "C-w s",
         CommandId::Undo => "u",
         CommandId::Redo => "U",
+        CommandId::CloseBuffer => ":bc",
+        CommandId::CloseBufferForce => ":bc!",
         _ => "",
     }
 }
 
 impl Controller {
     // ----- opening -------------------------------------------------------------------
+
+    /// Shows `state`, dropping any half-typed key sequence and IME composition so the Space
+    /// infobox and preedit never linger under an overlay.
+    pub(crate) fn set_overlay(&mut self, state: OverlayState) {
+        self.ws.keymap_mut().reset_pending();
+        self.ws.set_ime_preedit(None);
+        self.overlay = Some(state);
+        self.bump();
+    }
+
+    /// True when an overlay with a text input is open.
+    pub(crate) fn overlay_takes_text(&self) -> bool {
+        self.overlay.as_ref().is_some_and(OverlayState::takes_text)
+    }
+
+    /// Appends composed text to the open overlay's input.
+    pub(crate) fn overlay_insert_text(&mut self, text: &str) {
+        let Some(state) = self.overlay.as_mut() else {
+            return;
+        };
+        let mut q = state.query();
+        q.push_str(text);
+        state.set_query(q);
+        if !matches!(state.data, OverlayData::Prompt(_)) {
+            self.requery();
+        }
+        self.bump();
+    }
 
     pub(crate) fn open_file_picker(&mut self) {
         let mut state = OverlayState::picker(
@@ -166,11 +247,41 @@ impl Controller {
         );
         state.set_status("indexing…".into());
         state.request = Some(self.hub.request_picker("", PICKER_LIMIT));
-        self.overlay = Some(state);
-        self.bump();
+        self.set_overlay(state);
+    }
+
+    /// `space r`: a prompt prefilled with the identifier under the caret.
+    pub(crate) fn open_rename_prompt(&mut self) {
+        let Some((buffer, revision, pos, word)) = self.rename_target() else {
+            self.status(Severity::Warning, "rename needs a file buffer");
+            return;
+        };
+        self.set_overlay(OverlayState::prompt(
+            PromptAction::Rename {
+                buffer,
+                revision,
+                pos,
+            },
+            "Rename symbol",
+            "Name",
+            word,
+        ));
+    }
+
+    /// The commit message prompt for the git plugin's `git:commit` action.
+    pub(crate) fn open_commit_prompt(&mut self, plugin: &str) {
+        self.set_overlay(OverlayState::prompt(
+            PromptAction::GitCommit {
+                plugin: plugin.to_owned(),
+            },
+            "Commit staged changes",
+            "Message",
+            String::new(),
+        ));
     }
 
     pub(crate) fn open_global_search(&mut self) {
+        self.ws.keymap_mut().reset_pending();
         self.overlay = Some(OverlayState {
             ui: UiOverlay::Search(SearchOverlay {
                 query: String::new(),
@@ -185,7 +296,7 @@ impl Controller {
     }
 
     pub(crate) fn open_command_palette(&mut self) {
-        self.overlay = Some(OverlayState::picker(
+        self.set_overlay(OverlayState::picker(
             PickerKind::Commands,
             "Command palette",
             OverlayData::Commands(Vec::new()),
@@ -194,7 +305,7 @@ impl Controller {
     }
 
     pub(crate) fn open_buffer_picker(&mut self) {
-        self.overlay = Some(OverlayState::picker(
+        self.set_overlay(OverlayState::picker(
             PickerKind::Buffers,
             "Buffers",
             OverlayData::Buffers(Vec::new()),
@@ -219,7 +330,30 @@ impl Controller {
                 self.bump();
                 return (key.key == LogicalKey::Escape).then_some(true);
             }
-            OverlayData::Completion(_) => {
+            OverlayData::Prompt(_) => {
+                match key.key {
+                    LogicalKey::Escape => self.overlay = None,
+                    LogicalKey::Enter => self.submit_prompt(),
+                    LogicalKey::Backspace => {
+                        let mut q = state.query();
+                        q.pop();
+                        state.set_query(q);
+                    }
+                    _ => {
+                        if let Some(c) = key.printable_char()
+                            && !key.ctrl
+                            && !key.alt
+                        {
+                            let mut q = state.query();
+                            q.push(c);
+                            state.set_query(q);
+                        }
+                    }
+                }
+                self.bump();
+                return Some(true);
+            }
+            OverlayData::Completion { .. } => {
                 if key.key == LogicalKey::Escape {
                     self.overlay = None;
                 } else if down {
@@ -294,10 +428,12 @@ impl Controller {
                 }
             }
             OverlayData::Commands(_) => {
+                // The palette never lists itself.
                 let mut scored: Vec<(i64, CommandId, Ranges)> = CommandId::all()
+                    .filter(|c| !matches!(c, CommandId::OpenCommandPalette))
                     .filter_map(|c| {
                         let name = c.name();
-                        let (score, ranges) = fuzzy_match(&query, &name)?;
+                        let (score, ranges) = palette_match(&query, &name)?;
                         Some((score, c.clone(), ranges))
                     })
                     .collect();
@@ -353,7 +489,7 @@ impl Controller {
                 let ids = scored.into_iter().map(|(_, id, ..)| id).collect();
                 self.set_picker_rows(rows, OverlayData::Buffers(ids));
             }
-            OverlayData::Completion(_) | OverlayData::Hover => {}
+            OverlayData::Completion { .. } | OverlayData::Hover | OverlayData::Prompt(_) => {}
         }
         self.bump();
     }
@@ -477,24 +613,112 @@ impl Controller {
                     }
                 }
             }
-            OverlayData::Completion(items) => {
+            OverlayData::Completion {
+                items,
+                buffer,
+                revision,
+            } => {
                 if let Some(item) = items.get(index) {
-                    self.insert_completion(&item.insert_text);
+                    self.accept_completion(item, buffer, revision);
                 }
             }
             OverlayData::Hover => {}
+            OverlayData::Prompt(_) => {
+                self.overlay = Some(state);
+                self.submit_prompt();
+            }
         }
         self.note_focus();
         self.bump();
     }
 
-    /// Replaces the word before the primary cursor with `insert`.
-    fn insert_completion(&mut self, insert: &str) {
-        let buffer = self.ws.active_buffer_id();
-        let Some(text) = self.ws.active_buffer().and_then(BufferKind::text).cloned() else {
+    /// Runs the open prompt with its input and closes it. An empty commit message keeps
+    /// the prompt open.
+    fn submit_prompt(&mut self) {
+        let Some(state) = self.overlay.as_ref() else {
             return;
         };
-        let cursor = self.ws.active_pane().selections.primary().cursor(&text);
+        let input = state.query();
+        let OverlayData::Prompt(action) = &state.data else {
+            return;
+        };
+        if matches!(action, PromptAction::GitCommit { .. }) && input.trim().is_empty() {
+            self.status(Severity::Warning, "Enter a commit message");
+            return;
+        }
+        let action = action.clone();
+        self.overlay = None;
+        match action {
+            PromptAction::Rename {
+                buffer,
+                revision,
+                pos,
+            } => self.rename_at(buffer, revision, pos, &input),
+            PromptAction::GitCommit { plugin } => {
+                let action = Action::new("git:commit").with_text(input.trim());
+                self.plugin_action(&plugin, action);
+            }
+        }
+    }
+
+    /// Accepts a completion item. With a server `textEdit`, applies it and the item's
+    /// additional edits as one transaction checked against the request's revision (dropped
+    /// when stale); without one, replaces the word before the insertion point.
+    pub(crate) fn accept_completion(
+        &mut self,
+        item: &LspCompletionItem,
+        buffer: BufferId,
+        revision: Revision,
+    ) {
+        let Some(doc) = self.text_doc(buffer) else {
+            return;
+        };
+        if doc.revision() != revision {
+            self.status(Severity::Warning, "completion dropped: the buffer changed");
+            return;
+        }
+        let text = doc.text().clone();
+        let Some(main) = &item.text_edit else {
+            self.insert_completion(buffer, &item.insert_text);
+            return;
+        };
+        let main = convert::lsp_edit(&text, main);
+        let extra = Self::lsp_edits_to_bytes(&text, &item.additional_text_edits);
+        // The caret lands after the main insert, shifted by extra edits before it.
+        let shift: isize = extra
+            .iter()
+            .filter(|e| e.end <= main.start)
+            .map(|e| e.insert.len() as isize - (e.end.0 - e.start.0) as isize)
+            .sum();
+        let caret = (main.start.0 as isize + shift).max(0) as usize + main.insert.len();
+        let mut edits = extra;
+        edits.push(main);
+        edits.sort_by_key(|e| (e.start, e.end));
+        let Ok(set) = ChangeSet::new(edits) else {
+            self.status(Severity::Error, "completion: overlapping edits from server");
+            return;
+        };
+        let tx = Transaction::new(set)
+            .with_expected_revision(revision)
+            .with_selection(SelectionSet::single(ByteOffset(caret)));
+        if let Err(e) = self.ws.apply_transaction(buffer, &tx) {
+            self.status(Severity::Error, format!("completion: {e:?}"));
+        }
+        self.sync();
+    }
+
+    /// Replaces the word before the insertion point (the selection head in Insert mode) with
+    /// `insert`.
+    fn insert_completion(&mut self, buffer: BufferId, insert: &str) {
+        let Some(text) = self.text_doc(buffer).map(|d| d.text().clone()) else {
+            return;
+        };
+        let sel = self.ws.active_pane().selections.primary();
+        let cursor = if self.ws.mode() == Mode::Insert {
+            sel.head
+        } else {
+            sel.cursor(&text)
+        };
         let (line, col) = text.line_col_bytes(cursor);
         let line_text = text.line_text_without_newline(line);
         let before = &line_text[..col.min(line_text.len())];

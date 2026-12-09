@@ -25,7 +25,9 @@ pub use diff::{WordDiffChange, WordDiffKind, gutter_marks, word_diff_changes, wo
 pub use heights::{HeightIndex, ScrollAnchor};
 pub use mapping::LineDisplayMap;
 pub use markdown::{
-    MarkdownAnalysis, MarkdownLine, MarkdownOptions, Touch, analyze_markdown, heading_scale,
+    MarkdownAnalysis, MarkdownBlock, MarkdownBlockKind, MarkdownLine, MarkdownOptions,
+    ParsedMarkdown, Touch, analyze_markdown, analyze_parsed_markdown, heading_scale,
+    markdown_row_estimates, parse_markdown_document,
 };
 pub use projection::{BufferDecorations, Projection, ProjectionOptions};
 pub use scene::{
