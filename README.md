@@ -1,26 +1,35 @@
 <p align="center">
-  <img src="assets/header.png" alt="Zeile: Modal editing, rich Markdown, and typed plugins" width="100%">
+  <img src="assets/header.png" alt="Zeile: Modal editing, rich Markdown, Org-mode, Knowledge Graph, and typed plugins" width="100%">
 </p>
 
 # Zeile
 
-Zeile is a native, GPU-rendered modal editor written in Rust for people who write both code and Markdown every day.
+Zeile is a native, GPU-rendered modal editor written in Rust for people who write code, Markdown notes, and Org-mode plans every day.
 
-If you like Neovim, Helix, or Emacs, you know the tradeoff. Terminal grids make code fast, then flatten Markdown docs, tables, and diagrams into raw text. You end up bouncing between your editor for code and another app for writing. Programmable editors carry a different cost: hours spent wiring untyped plugins just to get file picking, Git staging, and diagnostics.
+If you use Neovim, Helix, or Emacs, you know the tradeoff. Terminal grids make code fast, then flatten Markdown, Org outlines, tables, and diagrams into plain monospace text. You end up juggling a terminal editor for code, Obsidian for linked notes, and another tool for planning.
 
-Zeile brings those workflows into one native app that you can make your own:
+Zeile brings those workflows into one native app that you can shape in Morrow:
 
-- **Slip right into your favorite keymap home.** Zeile ships with four built-in homes: **Helix**, **Neovim**, **Emacs**, and **Doom Emacs**. Switch live from the Keymap Picker (`space t k`) or set `keymap: "doom"` in `config.mr`. The Command Palette and bottom status bar update their shortcuts automatically.
-- **Read and edit Markdown in the same buffer.** Open any `.md` file to see scaled headings, inline code pills, interactive checkboxes, formatted tables, and rendered Mermaid diagrams. Move your cursor onto a line or diagram and the raw Markdown reveals right where you edit. No split preview pane, and your file on disk stays plain Markdown.
-- **42 built-in themes plus pure Morrow themes.** Pick from 42 dark and light palettes, including Catppuccin, Tokyo Night, Kanagawa, Gruvbox, Rosé Pine, Nord, Dracula, Everforest, Solarized, GitHub, Ayu, Flexoki, and Nightfox. Browse with 5-dot swatches and live preview (`space t t`), or drop a pure `.mr` theme file in `~/.config/zeile/themes/`.
-- **Plugins you can inspect and debug live.** Configure and extend Zeile in [Morrow](https://github.com/morrow-lang/morrow), a statically typed scripting language. Before a plugin runs, Zeile inspects which host capabilities it can reach and asks for your approval. Open the built-in Inspector (`space h d`) to watch live fuel meters, config diagnostics, keystroke traces, and bit-for-bit replay verification.
-- **Native GPU speed.** Zeile is written in Rust with GPU text and layout rendering, with no Electron or browser engine. Smooth spring scrolling, native IME input, and virtualized buffers handle 100,000-line files cleanly.
+- **Native Org-mode built in Morrow.** Open any `.org` file for scaled headings, `TODO` / `IN-PROGRESS` / `DONE` pills, `[#A]` priorities, `:tags:`, and `SCHEDULED` / `DEADLINE` dates. Press `TAB` to fold subtrees, toggle checkboxes with `[1/2]` progress cookies, view tables and Mermaid blocks, and open the Org Agenda (`space a`). Every Org edit runs through the built-in `org_mode.mr` plugin as one undoable transaction.
+- **Obsidian-style Wiki-links, Backlinks, and GPU Knowledge Graph.** Link Markdown and Org notes with `[[note]]`, `[[note|alias]]`, or `[[note#heading]]`, and tag them with `#tags`. Press `g f` to follow links, or open the interactive GPU Knowledge Graph (`space v g`) and Backlinks sidebar (`space v b`) powered by `vault_graph.mr`.
+- **Distraction-free Zen mode and Minimal mode.** Press `space z` (`C-c z` in Emacs) to hide every toolbar, sidebar, and gutter and write in a calm centered column. Press `space Z` for minimal chrome without the top bar.
+- **Four built-in keymap homes.** Slip right into **Helix**, **Neovim**, **Emacs**, or **Doom Emacs** (`space t k` or `keymap: "doom"` in `config.mr`). Every home updates the Command Palette, Which-Key infobox, and status bar hints automatically.
+- **42 built-in themes plus pure Morrow themes.** Browse 42 WCAG-checked dark and light themes with 5-dot color swatches and live preview (`space t t`), or drop a pure `.mr` theme file into `~/.config/zeile/themes/`.
+- **Sandboxed Morrow plugins with a live Inspector.** Before a plugin runs, Zeile inspects which host capabilities it can reach and asks for your approval. Open the Inspector (`space h d`) to watch live fuel meters, config errors, keystroke traces, and one-click bit-for-bit replay verification.
 
 ## Screenshots
 
-### Rich Markdown with live syntax reveal, native Mermaid diagrams, and Outline
+### Native Org-mode with live folding, TODO pills, tables, Mermaid, and Morrow Org Agenda
 
-![Zeile Rich Markdown view with native Mermaid flowchart and Outline sidebar](assets/screenshots/markdown.png)
+![Zeile Org-mode view with folding, TODO states, table, Mermaid flowchart, and Org Agenda](assets/screenshots/org.png)
+
+### Obsidian-style Markdown vault with Wiki-links, interactive GPU Knowledge Graph, and Backlinks
+
+![Zeile split view with Rich Markdown wikilinks, GPU Knowledge Graph, and Backlinks sidebar](assets/screenshots/graph.png)
+
+### Distraction-free Zen mode with centered typography and native Mermaid diagrams
+
+![Zeile Zen mode centered writing column with live checkboxes, wikilink, and Mermaid flowchart](assets/screenshots/zen.png)
 
 ### Live Theme Picker with 42 built-in palettes and instant split-pane preview
 
@@ -30,11 +39,9 @@ Zeile brings those workflows into one native app that you can make your own:
 
 ![Zeile Inspector sidebar showing Morrow plugin fuel meters, capabilities, and verified replay](assets/screenshots/inspector.png)
 
-### Code editing with Tree-sitter highlighting, Git gutter, inline diagnostics, and Symbols
+### Code editing with Tree-sitter highlighting, Git gutter, diagnostics, and Git diff splits
 
 ![Zeile Code view editing Rust with Tree-sitter, Git gutter, diagnostics, and Outline](assets/screenshots/code.png)
-
-### Split panes with a Morrow-powered Git status and inline diff buffer
 
 ![Zeile split view showing Rust code beside the Morrow Git status and diff buffer](assets/screenshots/git.png)
 
@@ -44,22 +51,22 @@ Switch homes at any time with `:keymap <name>`, the Keymap Picker (`space t k` o
 
 | Home | Style | Signature bindings |
 | --- | --- | --- |
-| **Helix** (default) | Selection-first modal | `space f` files, `space p` palette, `space g` Git, `space t t` themes, `space h d` Inspector |
-| **Neovim** | Verb-first modal | `dd` / `yy`, `C-p` / `space f f` files, `space f g` grep, `space g g` Git, `C-w` splits |
-| **Emacs** | Chorded, Insert-first | `C-x C-f` files, `C-x C-s` save, `M-x` palette, `C-k` / `C-y` kill ring, `C-x g` Git, `C-h d` Inspector |
-| **Doom Emacs** | Evil motions + mnemonic `SPC` | `SPC f f` files, `SPC b b` buffers, `SPC g g` Git, `SPC s p` grep, `SPC :` palette, `SPC h t` themes |
+| **Helix** (default) | Selection-first modal | `space f` files, `space p` palette, `space g` Git, `space v g` graph, `space a` agenda, `space z` Zen |
+| **Neovim** | Verb-first modal | `dd` / `yy`, `C-p` / `space f f` files, `space g g` Git, `space v g` graph, `space z` Zen, `C-w` splits |
+| **Emacs** | Chorded, Insert-first | `C-x C-f` files, `M-x` palette, `C-k` / `C-y` kill ring, `C-c a` agenda, `C-c g` graph, `C-c z` Zen |
+| **Doom Emacs** | Evil motions + mnemonic `SPC` | `SPC f f` files, `SPC g g` Git, `SPC v g` graph, `SPC a` agenda, `SPC z` Zen, `SPC :` palette |
 
 Every home supports custom overrides in `config.mr` and live Which-Key hints when a prefix chord is pending.
 
 ## What works today
 
-Zeile `0.2.0` targets Linux (Wayland and X11) first, with macOS support.
+Zeile `0.3.0` targets Linux (Wayland and X11) first, with macOS support.
 
-- **Editing engine:** Rope-backed buffers, atomic saves that preserve file permissions, disk-conflict detection, and unsaved-change close guards. Includes 256-step undo/redo history, multi-cursor motions, Emacs kill-ring append and charwise yank, and Wayland/macOS IME preedit.
-- **Rich Markdown:** Live syntax concealment and reveal on the active line, mixed typography, inline code pills, checkboxes, styled tables, and native Mermaid flowcharts. Press `space m` to cycle Rich Markdown, Raw, and Code views.
-- **Syntax and LSP:** Incremental Tree-sitter highlighting for Rust, Go, C, Python, JavaScript, Bash, JSON, and TOML, plus Morrow and Markdown lexers. Built-in stdio LSP handles diagnostics, hover, go-to-definition, completion, rename, and formatting. Zeile auto-detects servers like `rust-analyzer`, `morrow lsp`, `gopls`, `pyright`, and `clangd` on `PATH`.
-- **Themes:** 42 dark and light built-in themes with WCAG contrast checks across syntax, carets, selections, and muted text. Includes live preview and pure Morrow custom themes.
-- **Built-in Morrow plugins and Inspector:** Outline (`space o`), Diagnostics (`space d`), and Git status (`space g`) ship in Morrow using the public plugin API. The Git buffer supports staging, unstaging, inline diffs, and commit prompts. The Inspector (`space h d`) displays fuel meters, capability grants, config errors, key traces, and deterministic replay checks.
+- **Editing engine:** Rope-backed buffers, atomic saves that preserve permissions, disk-conflict controls (including in Zen mode), and unsaved-change close guards. Includes 256-step undo/redo, fold-safe movement with transaction fold remapping, and Wayland/macOS IME.
+- **Rich Markdown and Org-mode:** Live syntax reveal under the cursor, mixed typography, inline code pills, `[[wikilinks]]`, and `#tags`. Supports interactive checkboxes with cookie updates, styled tables, native Mermaid flowcharts, and `TAB` / `S-TAB` outline folding.
+- **Knowledge Graph and Backlinks:** Workspace indexer scanning `.md` and `.org` folders with workspace-confined `g f` link following (including `#heading` jumps and percent decoding). Ships with a Backlinks/Outgoing/Tags/Orphans sidebar and a cached GPU Knowledge Graph view.
+- **Syntax, LSP, and Git:** Incremental Tree-sitter for Rust, Go, C, Python, JavaScript, Bash, JSON, and TOML, plus Morrow, Markdown, and Org lexers. Built-in stdio LSP handles diagnostics, hover, definition, completion, rename, and formatting. Git gutter and Morrow `git_status` support staging, unstaging, inline diffs, and commits.
+- **Themes and Inspector:** 42 dark and light themes with WCAG contrast checks, pure Morrow custom themes, and a 4-tab Inspector (`Plugins`, `Config`, `Replays`, `Keys`) with live deterministic replay checks.
 
 ## Quick start
 
@@ -71,19 +78,20 @@ cd zeile
 cargo build --release -p zeile-app
 ```
 
-Open a file or try one of the built-in demo scenes (`code`, `markdown`, `git`, `palette`, `stress`, `themes`, `inspector`):
+Open a file or try any of the built-in demo scenes (`code`, `markdown`, `git`, `palette`, `stress`, `themes`, `inspector`, `org`, `graph`, `zen`):
 
 ```sh
 ./target/release/zeile path/to/file.rs
-./target/release/zeile --scene markdown
+./target/release/zeile --scene org
+./target/release/zeile --scene graph
+./target/release/zeile --scene zen
 ./target/release/zeile --scene themes
-./target/release/zeile --scene inspector
 ```
 
 Render any built-in scene to a PNG without a display server:
 
 ```sh
-./target/release/zeile --scene themes --snap preview.png --size 1280x800
+./target/release/zeile --scene graph --snap preview.png --size 1280x800
 ```
 
 ## Configuration, themes, and plugins
@@ -97,6 +105,8 @@ pub fn config() -> editor.EditorConfig {
     editor.EditorConfig(
         keymap: "doom",
         theme: "catppuccin-mocha",
+        minimal_chrome: false,
+        zen_width: 780,
         font_size: 14,
         tab_width: 4,
         markdown_live_conceal: true,
@@ -133,7 +143,7 @@ pub fn theme() -> editor.ThemeDef {
 
 ### Writing plugins
 
-User plugins live in `~/.config/zeile/plugins/<name>.mr` and implement the typed `editor.mr` interface (`init`, `update`, `view`). Whenever a plugin is new or requests extra host capabilities, Zeile shows the exact capability diff and waits for approval. Press `a` to approve, or `Enter` or `Esc` to deny while keeping the previous version running.
+User plugins live in `~/.config/zeile/plugins/<name>.mr` and implement the typed `editor.mr` interface (`init`, `update`, `view`). Outline, Diagnostics, Git Status, Org Mode, and Vault Graph all ship as built-in Morrow plugins using this exact API. Whenever a plugin is new or requests extra host capabilities, Zeile shows the exact capability diff and waits for approval (`a` to approve, `Enter` or `Esc` to deny while keeping the previous version running).
 
 ## Architecture
 
@@ -141,13 +151,13 @@ Zeile uses a seven-crate Rust workspace with `#![forbid(unsafe_code)]` and zero 
 
 | Crate | Responsibility |
 | --- | --- |
-| `crates/zeile-core` | Rope document model, atomic saves, transactions, 4 keymap homes, key trace, split tree |
-| `crates/zeile-display` | Line display maps, Fenwick heights, cached rich Markdown, word diffs, 42-theme catalog |
-| `crates/zeile-services` | Incremental Tree-sitter, fuzzy index, workspace grep, Git helpers, file watcher, stdio LSP |
-| `crates/zeile-protocol` | Morrow plugin ABI (`editor.mr`), built-in plugins, keymap/theme presets, panel validator |
-| `crates/zeile-plugin-host` | Stepped Morrow VM runner, fuel budgets, pure theme loader, capability lockfile, replay verifier |
-| `crates/zeile-ui-rune` | GPU UI, caret and selection rendering, mouse hit-testing, IME, Mermaid cards, overlays |
-| `crates/zeile-app` | Binary entry point, controller loop, Theme/Keymap pickers, Inspector, session restore |
+| `crates/zeile-core` | Rope document model, fold-safe editing, transactions, 4 keymap homes, key trace, splits |
+| `crates/zeile-display` | Line display maps, cached rich Markdown and Org projections, wikilinks, 42-theme catalog |
+| `crates/zeile-services` | Tree-sitter, workspace vault graph, Org agenda scanner, search, Git helpers, watcher, LSP |
+| `crates/zeile-protocol` | Morrow plugin ABI (`editor.mr`), 5 built-in plugins, presets, graph and panel validator |
+| `crates/zeile-plugin-host` | Stepped Morrow VM runner, fuel budgets, pure theme loader, lockfile, replay verifier |
+| `crates/zeile-ui-rune` | GPU UI, interactive Knowledge Graph, Zen mode, Mermaid cards, caret/IME, overlays |
+| `crates/zeile-app` | Binary entry point, controller, pickers, Inspector, Org/Vault wiring, session restore |
 
 Architectural decisions are recorded in [decisions/](decisions/).
 
