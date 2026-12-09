@@ -4,11 +4,15 @@
 //! [`EditorHost`] over plain data from `zeile-core`, `zeile-display`, and `zeile-protocol`,
 //! and the adapter turns that data into Rune elements.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use zeile_core::{BufferId, ByteOffset, KeyInput, PaneId, ProjectionKind, Workspace};
-use zeile_display::BufferDecorations;
-use zeile_protocol::{Action, UiDocument};
+use zeile_core::{
+    BufferId, BufferKind, ByteOffset, CommandId, KeyInput, PaneId, ProjectionKind, SplitAxis,
+    Workspace,
+};
+use zeile_display::{BufferDecorations, RulerMark, RulerSources, StyledRun, collect_ruler_marks};
+use zeile_protocol::{Action, EditorConfig, UiDocument, UiToast};
 
 use crate::terminal::{AgentFollowBanner, TerminalDrawer};
 use crate::theme::ThemePalette;
@@ -60,6 +64,77 @@ pub trait EditorHost: std::any::Any {
     /// The live agent-follow HUD and the lines it highlights, when following.
     fn agent_follow(&self) -> Option<&AgentFollowBanner> {
         None
+    }
+
+    /// The buffers shown as tabs above `pane`, in tab order. The default lists every text
+    /// buffer in id order with the pane's own buffer active.
+    fn tabs(&self, pane: PaneId) -> Vec<BufferTab> {
+        let ws = self.workspace();
+        let shown = ws.pane(pane).map(|p| p.buffer_id);
+        let mut tabs: Vec<BufferTab> = ws
+            .buffers()
+            .filter(|(id, b)| matches!(b, BufferKind::Text(_)) || Some(*id) == shown)
+            .map(|(id, b)| BufferTab {
+                buffer: id,
+                title: b.title(),
+                path: b
+                    .as_text_document()
+                    .and_then(|d| d.path())
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                dirty: b.as_text_document().is_some_and(|d| d.is_modified()),
+                active: Some(id) == shown,
+            })
+            .collect();
+        tabs.sort_by_key(|t| t.buffer.0);
+        tabs
+    }
+
+    /// Marks for the overview ruler beside `pane`, bucketed to `buckets` rows. The default
+    /// collects diagnostics, git changes, the caret, and lines the followed agent edited.
+    fn ruler_marks(&self, pane: PaneId, buckets: usize) -> Vec<RulerMark> {
+        let ws = self.workspace();
+        let Some(p) = ws.pane(pane) else {
+            return Vec::new();
+        };
+        let Some(text) = ws.buffer(p.buffer_id).and_then(BufferKind::text) else {
+            return Vec::new();
+        };
+        let caret = text.line_col_bytes(p.selections.primary().cursor(text)).0.0;
+        let agent: &[usize] = self
+            .agent_follow()
+            .filter(|b| b.active && b.buffer.is_none_or(|id| id == p.buffer_id))
+            .map_or(&[], |b| b.highlighted_lines.as_slice());
+        collect_ruler_marks(
+            &RulerSources {
+                decorations: self.decorations(p.buffer_id),
+                search_lines: &[],
+                agent_edit_lines: agent,
+                caret_lines: &[caret],
+            },
+            text.line_count(),
+            buckets,
+        )
+    }
+
+    /// Frosted notifications for the bottom-right corner, oldest first.
+    fn toasts(&self) -> &[UiToast] {
+        &[]
+    }
+
+    /// The start page, shown in place of the panes while it is open.
+    fn start_page(&self) -> Option<&StartPage> {
+        None
+    }
+
+    /// Editor preferences the canvas reads (line numbers, guides, caret glide, which-key).
+    fn view_prefs(&self) -> ViewPrefs {
+        ViewPrefs::default()
+    }
+
+    /// Local calendar date used for Org relative date badges (`Today`, `in 9 days`).
+    fn today(&self) -> zeile_display::CalendarDate {
+        zeile_display::CalendarDate::today_utc()
     }
 
     /// Colors for the current theme.
@@ -117,7 +192,7 @@ pub trait EditorHost: std::any::Any {
 }
 
 /// Pointer-driven actions the UI reports to the host.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum UiCommand {
     /// Focus a pane without moving its caret.
     FocusPane(PaneId),
@@ -218,6 +293,60 @@ pub enum UiCommand {
     OpenWrapped,
     /// Open the plugin manager.
     OpenPluginManager,
+    /// Run any editor command, exactly as its key binding would (split, equalize, export
+    /// Wrapped, the cheatsheet, ...).
+    RunCommand(CommandId),
+    /// Select the word at `offset` (double click).
+    DoubleClickCell {
+        pane: PaneId,
+        offset: ByteOffset,
+    },
+    /// Select the whole line at `offset` (triple click).
+    TripleClickLine {
+        pane: PaneId,
+        offset: ByteOffset,
+    },
+    /// Extend the primary selection to `offset` while the pointer drags.
+    DragSelectCell {
+        pane: PaneId,
+        offset: ByteOffset,
+    },
+    /// A split divider dragged: grow `pane` by `delta` (a share of the split, negative
+    /// shrinks) along `axis`, as `Workspace::layout_mut().resize(pane, axis, delta)` does.
+    /// A double-clicked divider sends `RunCommand(CommandId::EqualizeSplits)`.
+    ResizeSplit {
+        pane: PaneId,
+        axis: SplitAxis,
+        delta: f32,
+    },
+    /// Show `buffer` in `pane` (a tab click).
+    SwitchBuffer {
+        pane: PaneId,
+        buffer: BufferId,
+    },
+    /// Close `buffer` (a tab's ×, or a middle click on the tab).
+    CloseBuffer(BufferId),
+    /// Files dropped onto the window, to open.
+    DropFiles(Vec<PathBuf>),
+    /// Scroll `pane` so zero-based `line` is in view (an overview ruler click or drag).
+    RulerJump {
+        pane: PaneId,
+        line: usize,
+    },
+    /// Close the toast at `index` of [`EditorHost::toasts`].
+    DismissToast(usize),
+    /// Run a toast's action command (its `action_cmd`).
+    ToastAction(String),
+    /// Choose a keymap home by preset id (`helix`, `neovim`, `emacs`, `doom`).
+    SelectKeymap(String),
+    /// Apply a theme by id.
+    SelectTheme(String),
+    /// Open a recent project from the start page by its path.
+    OpenRecentProject(String),
+    /// Start-page quick actions.
+    NewNote,
+    StartTour,
+    CloseStartPage,
 }
 
 /// Information for the top and bottom bars.
@@ -248,6 +377,106 @@ pub struct ChromeInfo {
     pub terminal_visible: bool,
     /// The editor follows the active agent's edits.
     pub agent_following: bool,
+    /// The current git branch, e.g. `main`; empty outside a repository.
+    pub branch: String,
+    /// An agent is working right now (the violet live dot on the Agent button).
+    pub agent_running: bool,
+    /// The symbol around the caret for the breadcrumb, e.g. `impl Editor › fn save`.
+    pub active_symbol: String,
+}
+
+/// One buffer in a pane's tab strip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BufferTab {
+    pub buffer: BufferId,
+    /// The tab label, usually the file name.
+    pub title: String,
+    /// The file path, or empty for scratch and generated buffers. Picks the file icon.
+    pub path: String,
+    /// Unsaved changes.
+    pub dirty: bool,
+    /// Shown in the pane.
+    pub active: bool,
+}
+
+/// Editor preferences the canvas reads every frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewPrefs {
+    /// Line numbers count from the caret line.
+    pub relative_numbers: bool,
+    /// Draw indent guides.
+    pub indent_guides: bool,
+    /// The caret glides between cells instead of jumping.
+    pub caret_glide: bool,
+    /// Milliseconds a chord waits before the which-key sheet appears.
+    pub whichkey_delay_ms: u32,
+    /// Show Morrow plugin timings in the status line.
+    pub dev_stats: bool,
+}
+
+impl Default for ViewPrefs {
+    fn default() -> Self {
+        Self {
+            relative_numbers: false,
+            indent_guides: true,
+            caret_glide: true,
+            whichkey_delay_ms: 200,
+            dev_stats: false,
+        }
+    }
+}
+
+impl From<&EditorConfig> for ViewPrefs {
+    fn from(c: &EditorConfig) -> Self {
+        Self {
+            relative_numbers: c.relative_numbers,
+            indent_guides: c.indent_guides,
+            caret_glide: c.caret_glide,
+            whichkey_delay_ms: c.whichkey_delay_ms,
+            dev_stats: c.dev_stats,
+        }
+    }
+}
+
+/// The start page: a first-run and empty-window home.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartPage {
+    /// Recent projects, newest first.
+    pub recent: Vec<RecentProject>,
+    /// Preset id of the active keymap home (`helix`, `neovim`, `emacs`, `doom`).
+    pub keymap: String,
+    /// Id of the active theme.
+    pub theme: String,
+}
+
+/// A project on the start page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecentProject {
+    pub name: String,
+    /// Absolute path; [`UiCommand::OpenRecentProject`] carries it back.
+    pub path: String,
+    /// When it was last opened, e.g. `2 days ago`.
+    pub when: String,
+}
+
+/// The palette's live preview of the selected row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PalettePreview {
+    /// File or symbol the preview shows, e.g. `src/main.rs`.
+    pub title: String,
+    /// Lines of source around the target.
+    pub lines: Vec<PreviewLine>,
+    /// Index into `lines` of the target line, highlighted.
+    pub focus: Option<usize>,
+    /// One-based number of `lines[0]`.
+    pub first_line: usize,
+}
+
+/// One syntax-highlighted line of a [`PalettePreview`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreviewLine {
+    pub text: String,
+    pub runs: Vec<StyledRun>,
 }
 
 /// Cost of the last Morrow plugin run.
@@ -360,6 +589,8 @@ pub struct PickerOverlay {
     pub selected: usize,
     /// e.g. `128 files` or `indexing…`.
     pub status: String,
+    /// Live preview of the selected row, drawn beside the list in wide windows.
+    pub preview: Option<PalettePreview>,
 }
 
 /// One picker entry.

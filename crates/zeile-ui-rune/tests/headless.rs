@@ -2,17 +2,19 @@
 
 use std::path::PathBuf;
 
-use rune::{Env, Ime, Key, KeyEvent, Mods, Runtime};
+use rune::{Env, Ime, Key, KeyEvent, Mods, PointerButton, Runtime};
 use zeile_core::{
-    DocumentText, GeneratedBuffer, GeneratedLine, Mode, PanelBuffer, ProjectionKind, TextDocument,
-    Workspace,
+    CommandId, DocumentText, GeneratedBuffer, GeneratedLine, Mode, PanelBuffer, ProjectionKind,
+    TextDocument, Workspace,
 };
-use zeile_protocol::{Action, Face, GraphEdge, GraphNode, NodeKind, UiDocument, UiNode};
+use zeile_protocol::{
+    Action, Face, GraphEdge, GraphNode, LAYOUT_CANVAS, NodeKind, UiDocument, UiNode, UiToast,
+};
 use zeile_ui_rune::{
     AgentFollowBanner, EditorHost, KeymapPickerOverlay, KeymapRow, LaunchSpec, PickerKind,
-    PickerOverlay, PickerRow, SidebarPanel, SimpleHost, TerminalDrawer, TerminalDrawerError,
-    TerminalDrawerLine, TerminalDrawerSnapshot, TerminalSpan, ThemePalette, ThemePickerOverlay,
-    ThemeRow, UiCommand, UiOverlay, UiState,
+    PickerOverlay, PickerRow, RecentProject, SidebarPanel, SimpleHost, StartPage, TerminalDrawer,
+    TerminalDrawerError, TerminalDrawerLine, TerminalDrawerSnapshot, TerminalSpan, ThemePalette,
+    ThemePickerOverlay, ThemeRow, UiCommand, UiOverlay, UiState,
 };
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
@@ -70,7 +72,9 @@ fn code_frame_renders_rows() {
     let mut rt = runtime(SimpleHost::new(ws));
     assert!(rt.find("p1r0").is_some(), "first code row is laid out");
     assert!(rt.find("mode-pill").is_some());
-    assert!(rt.find("btn-outline").is_some());
+    assert!(rt.find("top-bar").is_some());
+    assert!(rt.find("palette-launcher").is_some());
+    assert!(rt.find("ruler-1").is_some(), "the overview ruler shows");
     rt.frame(1.0 / 60.0);
 }
 
@@ -430,12 +434,12 @@ fn status_badges_open_the_pickers() {
     rt.frame(2.0 / 60.0);
     rt.click("theme-badge");
     rt.frame(3.0 / 60.0);
-    rt.click("btn-inspect");
+    rt.click("btn-terminal");
     rt.frame(4.0 / 60.0);
     let cmds = host(&rt).commands().to_vec();
     assert!(cmds.contains(&UiCommand::OpenKeymapPicker), "{cmds:?}");
     assert!(cmds.contains(&UiCommand::OpenThemePicker), "{cmds:?}");
-    assert!(cmds.contains(&UiCommand::OpenInspector), "{cmds:?}");
+    assert!(cmds.contains(&UiCommand::ToggleTerminal), "{cmds:?}");
 }
 
 #[test]
@@ -508,6 +512,7 @@ fn keymap_picker_and_palette_pills_render() {
         }],
         selected: 0,
         status: "1 items".into(),
+        preview: None,
     })));
     let mut rt = runtime(host);
     rt.frame(2.0 / 60.0);
@@ -843,10 +848,14 @@ fn agent_follow_hud_and_highlighted_rows_render() {
     ] {
         assert!(rt.find(key).is_some(), "{key} is laid out");
     }
-    // The HUD floats inside the editor panes, near the top right.
+    // The frosted HUD floats at the bottom center of the editor canvas.
     let [hx, hy, hw, _] = rect_of(&rt, "agent-hud");
-    assert!(hx + hw <= SIZE.0 && hx > SIZE.0 / 3.0, "HUD x {hx}+{hw}");
-    assert!(hy < SIZE.1 / 3.0, "HUD y {hy}");
+    let center = hx + hw / 2.0;
+    assert!(
+        (center - SIZE.0 / 2.0).abs() < SIZE.0 / 4.0,
+        "HUD centered: {hx}+{hw}"
+    );
+    assert!(hy > SIZE.1 * 2.0 / 3.0, "HUD y {hy}");
     assert!(
         self::host(&rt)
             .agent_follow()
@@ -862,4 +871,457 @@ fn agent_follow_hud_and_highlighted_rows_render() {
             .contains(&UiCommand::ToggleAgentFollow)
     );
     assert!(rt.find("agent-hud").is_none(), "pausing hides the HUD");
+}
+
+fn key_with_prefix(rt: &Runtime<UiState>, prefix: &str) -> Option<String> {
+    rt.elements()
+        .iter()
+        .filter_map(|e| e.key.as_deref())
+        .find(|k| k.starts_with(prefix))
+        .map(ToOwned::to_owned)
+}
+
+#[test]
+fn command_strip_buttons_reach_the_host() {
+    let mut host = SimpleHost::new(Workspace::with_text(RUST));
+    host.set_branch("main", true);
+    let mut rt = runtime(host);
+    for key in [
+        "top-bar",
+        "brand-mark",
+        "project-selector",
+        "project-branch",
+        "palette-launcher",
+        "btn-split",
+        "btn-terminal",
+        "btn-agent",
+        "btn-zen",
+        "btn-sidebar",
+    ] {
+        assert!(rt.find(key).is_some(), "{key} is laid out");
+    }
+    let [_, _, w, h] = rect_of(&rt, "top-bar");
+    assert!((h - 34.0).abs() < 0.5, "the strip is 34pt tall: {h}");
+    assert!((w - SIZE.0).abs() < 0.5, "the strip spans the window: {w}");
+    for key in [
+        "palette-launcher",
+        "project-selector",
+        "btn-agent",
+        "btn-split",
+    ] {
+        rt.click(key);
+        rt.frame(1.0 / 60.0);
+    }
+    let cmds = host_cmds(&rt);
+    assert!(cmds.contains(&UiCommand::OpenCommandPalette), "{cmds:?}");
+    assert!(cmds.contains(&UiCommand::OpenProjects), "{cmds:?}");
+    assert!(cmds.contains(&UiCommand::ToggleAgentMode), "{cmds:?}");
+    assert!(
+        cmds.contains(&UiCommand::RunCommand(CommandId::SplitVertical)),
+        "{cmds:?}"
+    );
+    assert_eq!(
+        self::host(&rt).workspace().layout().panes().len(),
+        2,
+        "the split button splits"
+    );
+}
+
+/// Runs half a second of frames so springs and delays finish.
+fn settle(rt: &mut Runtime<UiState>) {
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+fn host_cmds(rt: &Runtime<UiState>) -> Vec<UiCommand> {
+    host(rt).commands().to_vec()
+}
+
+#[test]
+fn tabs_switch_and_close_buffers() {
+    let mut ws = Workspace::new();
+    ws.open_document(doc_with_path(RUST, "main.rs"));
+    ws.open_document(doc_with_path(MARKDOWN, "notes.md"));
+    let host = SimpleHost::new(ws);
+    let pane = host.workspace().active_pane().id;
+    let shown = host.workspace().active_pane().buffer_id;
+    let tabs = host.tabs(pane);
+    assert!(tabs.len() >= 2, "{tabs:?}");
+    let other = tabs
+        .iter()
+        .find(|t| t.buffer != shown)
+        .expect("a second tab")
+        .buffer;
+    let tab_key = |b: zeile_core::BufferId| format!("tab-{}-{}", pane.0, b.0);
+    let mut rt = runtime(host);
+    assert!(rt.find(&tab_key(shown)).is_some());
+    assert!(rt.find(&tab_key(other)).is_some());
+    assert!(
+        rt.find(&format!("tab-underline-{}", pane.0)).is_some(),
+        "the active tab is underlined"
+    );
+    let [_, _, _, h] = rect_of(&rt, &tab_key(shown));
+    assert!((h - 32.0).abs() < 0.5, "tabs are 32pt tall: {h}");
+
+    rt.click(&tab_key(other));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(self::host(&rt).workspace().active_pane().buffer_id, other);
+
+    // A middle click closes the tab under the pointer.
+    let (x, y) = rt.find(&tab_key(shown)).expect("first tab");
+    rt.button_down(x, y, PointerButton::Middle);
+    rt.button_up(x, y, PointerButton::Middle);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        host_cmds(&rt).contains(&UiCommand::CloseBuffer(shown)),
+        "{:?}",
+        host_cmds(&rt)
+    );
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find(&tab_key(shown)).is_none(), "the closed tab is gone");
+}
+
+#[test]
+fn breadcrumb_shows_in_full_chrome_only() {
+    let mut ws = Workspace::new();
+    ws.open_document(doc_with_path(RUST, "src/main.rs"));
+    let pane = ws.active_pane().id;
+    let crumb = format!("crumb-{}", pane.0);
+    let rt = runtime(SimpleHost::new(ws));
+    assert!(rt.find(&crumb).is_some(), "the breadcrumb shows");
+    let [_, _, _, h] = rect_of(&rt, &crumb);
+    assert!((h - 22.0).abs() < 0.5, "the breadcrumb is 22pt tall: {h}");
+
+    let mut ws = Workspace::new();
+    ws.open_document(doc_with_path(RUST, "src/main.rs"));
+    let mut host = SimpleHost::new(ws);
+    host.set_chrome_modes(false, true);
+    let rt = runtime(host);
+    assert!(rt.find(&crumb).is_none(), "minimal chrome hides it");
+    assert!(
+        rt.find("top-bar").is_none(),
+        "minimal chrome hides the strip"
+    );
+}
+
+#[test]
+fn dragging_a_divider_resizes_the_split() {
+    let mut ws = Workspace::with_text(RUST);
+    let _ = ws.execute_command(CommandId::SplitVertical);
+    let mut rt = runtime(SimpleHost::new(ws));
+    rt.frame(1.0 / 60.0);
+    let divider = key_with_prefix(&rt, "divider-v-").expect("a vertical divider");
+    let [x0, _, w0, _] = rect_of(&rt, &divider);
+    let (x, y) = rt.find(&divider).expect("divider center");
+    rt.pointer_down(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(x + 120.0, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(x + 120.0, y);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let grew = host_cmds(&rt)
+        .iter()
+        .any(|c| matches!(c, UiCommand::ResizeSplit { delta, .. } if *delta > 0.0));
+    assert!(grew, "{:?}", host_cmds(&rt));
+    let [x1, _, w1, _] = rect_of(&rt, &divider);
+    assert!(
+        x1 + w1 / 2.0 > x0 + w0 / 2.0 + 60.0,
+        "the divider followed the drag: {x0} -> {x1}"
+    );
+}
+
+#[test]
+fn ruler_click_jumps_to_the_line() {
+    let text: String = (0..400).map(|i| format!("let v{i} = {i};\n")).collect();
+    let mut ws = Workspace::new();
+    ws.open_document(doc_with_path(&text, "long.rs"));
+    let pane = ws.active_pane().id;
+    let mut rt = runtime(SimpleHost::new(ws));
+    let ruler = format!("ruler-{}", pane.0);
+    let [x, y, w, h] = rect_of(&rt, &ruler);
+    assert!((w - 10.0).abs() < 0.5, "the ruler is 10pt wide: {w}");
+    rt.pointer_down(x + w / 2.0, y + h - 4.0);
+    rt.pointer_up(x + w / 2.0, y + h - 4.0);
+    rt.frame(1.0 / 60.0);
+    let line = host_cmds(&rt).iter().find_map(|c| match c {
+        UiCommand::RulerJump { line, .. } => Some(*line),
+        _ => None,
+    });
+    assert!(
+        line.is_some_and(|l| l > 300),
+        "jumped near the end: {line:?}"
+    );
+}
+
+fn toast(severity: &str, title: &str, action: &str) -> UiToast {
+    UiToast {
+        severity: severity.into(),
+        title: title.into(),
+        detail: String::new(),
+        action_cmd: action.into(),
+    }
+}
+
+#[test]
+fn toasts_stack_bottom_right_and_dismiss() {
+    let mut host = SimpleHost::new(Workspace::with_text(RUST));
+    host.set_toasts(vec![
+        toast("info", "Saved main.rs", ""),
+        toast("warning", "git_status took 40ms", "plugin.git_status"),
+    ]);
+    let mut rt = runtime(host);
+    for key in ["toast-dock", "toast-0", "toast-1", "toast-1-action"] {
+        assert!(rt.find(key).is_some(), "{key} is laid out");
+    }
+    let [x, y, w, _] = rect_of(&rt, "toast-0");
+    assert!(
+        x + w > SIZE.0 * 0.75 && y > SIZE.1 / 2.0,
+        "bottom right: {x},{y}"
+    );
+
+    rt.click("toast-1-action");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        host_cmds(&rt).contains(&UiCommand::ToastAction("plugin.git_status".into())),
+        "{:?}",
+        host_cmds(&rt)
+    );
+    rt.click("toast-0-close");
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(host_cmds(&rt).contains(&UiCommand::DismissToast(0)));
+    assert!(rt.find("toast-1").is_none(), "one toast is left");
+}
+
+#[test]
+fn start_page_offers_keymaps_themes_and_recents() {
+    let mut host = SimpleHost::new(Workspace::with_text(RUST));
+    host.set_start_page(Some(StartPage {
+        recent: vec![RecentProject {
+            name: "zeile".into(),
+            path: "/src/zeile".into(),
+            when: "today".into(),
+        }],
+        keymap: "helix".into(),
+        theme: "zeile-dark".into(),
+    }));
+    let mut rt = runtime(host);
+    for key in [
+        "start-page",
+        "start-wordmark",
+        "start-keymap-helix",
+        "start-keymap-neovim",
+        "start-keymap-emacs",
+        "start-keymap-doom",
+        "start-theme-zeile-dark",
+        "start-theme-zeile-light",
+        "start-theme-tokyo-night",
+        "start-recent-0",
+        "start-note",
+    ] {
+        assert!(rt.find(key).is_some(), "{key} is laid out");
+    }
+    rt.click("start-keymap-neovim");
+    rt.frame(1.0 / 60.0);
+    rt.click("start-theme-tokyo-night");
+    rt.frame(1.0 / 60.0);
+    rt.click("start-recent-0");
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let cmds = host_cmds(&rt);
+    assert!(
+        cmds.contains(&UiCommand::SelectKeymap("neovim".into())),
+        "{cmds:?}"
+    );
+    assert!(
+        cmds.contains(&UiCommand::SelectTheme("tokyo-night".into())),
+        "{cmds:?}"
+    );
+    assert!(
+        cmds.contains(&UiCommand::OpenRecentProject("/src/zeile".into())),
+        "{cmds:?}"
+    );
+    assert!(
+        rt.find("start-page").is_none(),
+        "opening a project closes it"
+    );
+    assert!(rt.find("p1r0").is_some(), "the editor is back");
+}
+
+#[test]
+fn theme_sheet_filters_light_and_dark() {
+    let rows = theme_rows();
+    let mut host = SimpleHost::new(Workspace::with_text(RUST));
+    host.set_overlay(Some(UiOverlay::ThemePicker(ThemePickerOverlay {
+        query: String::new(),
+        rows: rows.clone(),
+        selected: 0,
+        status: format!("{} themes", rows.len()),
+    })));
+    let mut rt = runtime(host);
+    let [x, _, w, _] = rect_of(&rt, "theme-picker-card");
+    assert!(
+        x + w > SIZE.0 - 40.0 && w < 480.0,
+        "a right-side sheet: {x}+{w}"
+    );
+    rt.click("theme-filter-light");
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    for (i, row) in rows.iter().enumerate() {
+        if !row.is_light {
+            assert!(
+                rt.find(&format!("theme-row-{i}")).is_none(),
+                "dark {} hidden",
+                row.id
+            );
+        }
+    }
+    let shown = (0..rows.len())
+        .filter(|i| rt.find(&format!("theme-row-{i}")).is_some())
+        .count();
+    assert!(shown > 0, "light themes stay listed");
+}
+
+#[test]
+fn whichkey_sheet_shows_the_pending_chord() {
+    let mut rt = runtime(SimpleHost::new(Workspace::with_text(RUST)));
+    press(&mut rt, Key::Text(" ".into()));
+    assert!(
+        host(&rt).workspace().keymap().is_pending(),
+        "space starts a chord"
+    );
+    // The sheet waits a beat (200 ms by default) before it appears.
+    settle(&mut rt);
+    for key in ["pending-infobox", "whichkey-crumb", "whichkey-grid"] {
+        assert!(rt.find(key).is_some(), "{key} is laid out");
+    }
+    press(&mut rt, Key::Escape);
+    assert!(
+        !host(&rt).workspace().keymap().is_pending(),
+        "escape ends the chord"
+    );
+    settle(&mut rt);
+    assert!(
+        rt.find("pending-infobox").is_none(),
+        "escape closes the sheet"
+    );
+}
+
+#[test]
+fn canvas_layout_panels_fill_the_center() {
+    let mut header = UiNode::new("wrap.header", NodeKind::Header);
+    header.text = "Zeile Wrapped".into();
+    let metric = |id: &str, label: &str, value: &str| {
+        let mut m = UiNode::new(id, NodeKind::Metric);
+        m.text = label.into();
+        m.detail = value.into();
+        m
+    };
+    let doc = UiDocument {
+        roots: vec![0, 1, 2, 6],
+        nodes: vec![
+            header,
+            UiNode::hero_card("wrap.hero", "412h 5m", "this year", Face::Accent),
+            UiNode {
+                children: vec![3, 4, 5],
+                ..UiNode::new("wrap.metrics", NodeKind::Row)
+            },
+            metric("m-lines", "Lines", "18.4k"),
+            metric("m-streak", "Streak", "12 days"),
+            metric("m-files", "Files", "214"),
+            UiNode::sparkline(
+                "wrap.activity",
+                "Last 7 days",
+                vec![2, 5, 3, 9, 4, 7, 6],
+                "avg 1h/day",
+                Face::Accent,
+            ),
+        ],
+        layout: LAYOUT_CANVAS.into(),
+        ..UiDocument::default()
+    };
+    let mut host = SimpleHost::new(Workspace::with_text(RUST));
+    host.set_sidebar(vec![SidebarPanel {
+        plugin: "wrapped".into(),
+        title: "Wrapped".into(),
+        document: doc,
+    }]);
+    let mut rt = runtime(host);
+    for key in [
+        "canvas",
+        "canvas-wrapped",
+        "canvas-hero",
+        "kpi-0",
+        "canvas-spark",
+    ] {
+        assert!(rt.find(key).is_some(), "{key} is laid out");
+    }
+    assert!(
+        rt.find("sidebar").is_none(),
+        "a canvas panel is not a rail panel"
+    );
+    rt.click("canvas-export");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        host_cmds(&rt).contains(&UiCommand::RunCommand(CommandId::ExportWrappedPng)),
+        "{:?}",
+        host_cmds(&rt)
+    );
+}
+
+#[test]
+fn dropped_files_reach_the_host() {
+    let mut rt = runtime(SimpleHost::new(Workspace::with_text(RUST)));
+    let path = PathBuf::from("/notes/today.md");
+    rt.drop_files(vec![path.clone()], Some((SIZE.0 / 2.0, SIZE.1 / 2.0)));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        host_cmds(&rt).contains(&UiCommand::DropFiles(vec![path])),
+        "{:?}",
+        host_cmds(&rt)
+    );
+}
+
+#[test]
+fn graph_pans_zooms_and_resets() {
+    let mut ws = Workspace::with_text("# Index\n");
+    let buffer = ws.open_panel(PanelBuffer {
+        plugin_id: "vault_graph".into(),
+        title: "Knowledge Graph".into(),
+        json_view: String::new(),
+    });
+    let doc = UiDocument {
+        graph_nodes: vec![
+            graph_node("index.md", true, false),
+            graph_node("ideas.md", false, false),
+            graph_node("todo.org", false, false),
+        ],
+        graph_edges: vec![
+            GraphEdge::new("index.md", "ideas.md"),
+            GraphEdge::new("index.md", "todo.org"),
+        ],
+        ..UiDocument::default()
+    };
+    let mut host = SimpleHost::new(ws);
+    host.set_panel_document(buffer, doc);
+    let mut rt = runtime(host);
+    for key in ["graph-legend", "graph-n0-here", "graph-zoom", "graph-reset"] {
+        assert!(rt.find(key).is_some(), "{key} is laid out");
+    }
+    settle(&mut rt);
+    let before = rect_of(&rt, "graph-n1-dot");
+    rt.click("graph-zoom-in");
+    settle(&mut rt);
+    let zoomed = rect_of(&rt, "graph-n1-dot");
+    assert_ne!(before[..2], zoomed[..2], "zooming moves the nodes");
+    assert!(rt.find("graph-zoom").is_some());
+    rt.click("graph-reset");
+    settle(&mut rt);
+    let reset = rect_of(&rt, "graph-n1-dot");
+    assert!(
+        (reset[0] - before[0]).abs() < 0.5 && (reset[1] - before[1]).abs() < 0.5,
+        "reset restores the fitted view: {before:?} vs {reset:?}"
+    );
 }

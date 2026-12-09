@@ -5,15 +5,15 @@
 use std::collections::HashMap;
 
 use zeile_core::{
-    BufferId, BufferKind, CommandId, CommandOutcome, ImePreedit, KeyInput, Mode, ProjectionKind,
-    SelectionRange, SelectionSet, Workspace,
+    BufferId, BufferKind, ByteOffset, CommandId, CommandOutcome, ImePreedit, KeyInput, LineIdx,
+    Mode, PaneId, ProjectionKind, SelectionRange, SelectionSet, Workspace,
 };
 use zeile_display::BufferDecorations;
-use zeile_protocol::UiDocument;
+use zeile_protocol::{UiDocument, UiToast};
 
 use crate::host::{
-    CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, SidebarPanel, UiCommand, UiOverlay,
-    UiWaker,
+    CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, SidebarPanel, StartPage, UiCommand,
+    UiOverlay, UiWaker, ViewPrefs,
 };
 use crate::terminal::{AgentFollowBanner, TerminalDrawer};
 use crate::theme::ThemePalette;
@@ -37,6 +37,11 @@ pub struct SimpleHost {
     minimal: bool,
     terminal: Option<TerminalDrawer>,
     agent: Option<AgentFollowBanner>,
+    toasts: Vec<UiToast>,
+    start: Option<StartPage>,
+    prefs: ViewPrefs,
+    branch: String,
+    agent_running: bool,
 }
 
 impl SimpleHost {
@@ -117,6 +122,31 @@ impl SimpleHost {
     }
 
     /// Every command the UI reported, in order.
+    /// Replaces the frosted notifications.
+    pub fn set_toasts(&mut self, toasts: Vec<UiToast>) {
+        self.toasts = toasts;
+        self.version += 1;
+    }
+
+    /// Shows (or with `None` hides) the start page.
+    pub fn set_start_page(&mut self, start: Option<StartPage>) {
+        self.start = start;
+        self.version += 1;
+    }
+
+    /// Replaces the editor preferences the canvas reads.
+    pub fn set_view_prefs(&mut self, prefs: ViewPrefs) {
+        self.prefs = prefs;
+        self.version += 1;
+    }
+
+    /// Sets the Git branch the command strip and status line show, and whether an agent runs.
+    pub fn set_branch(&mut self, branch: impl Into<String>, agent_running: bool) {
+        self.branch = branch.into();
+        self.agent_running = agent_running;
+        self.version += 1;
+    }
+
     #[must_use]
     pub fn commands(&self) -> &[UiCommand] {
         &self.commands
@@ -142,6 +172,85 @@ impl SimpleHost {
             range.min_width_1(text)
         };
         self.ws.set_selections(SelectionSet::from_range(range));
+    }
+
+    /// Selects the word (or the run of other non-space characters) around `offset`.
+    fn select_word(&mut self, pane: PaneId, offset: ByteOffset) {
+        self.click(pane, offset);
+        let Some(text) = self.ws.active_text() else {
+            return;
+        };
+        let line = text.byte_to_line(offset);
+        let start = text.line_start_byte(line);
+        let content = text.slice_str(start, text.line_end_byte(line)).into_owned();
+        let at = offset.0.saturating_sub(start.0).min(content.len());
+        let class = |c: char| {
+            if c.is_alphanumeric() || c == '_' {
+                1
+            } else if c.is_whitespace() {
+                0
+            } else {
+                2
+            }
+        };
+        let Some(here) = content[at..].chars().next().map(class) else {
+            return;
+        };
+        let lo = content[..at]
+            .char_indices()
+            .rev()
+            .take_while(|&(_, c)| class(c) == here)
+            .last()
+            .map_or(at, |(i, _)| i);
+        let hi = content[at..]
+            .char_indices()
+            .find(|&(_, c)| class(c) != here)
+            .map_or(content.len(), |(i, _)| at + i);
+        self.ws
+            .set_selections(SelectionSet::from_range(SelectionRange::new(
+                ByteOffset(start.0 + lo),
+                ByteOffset(start.0 + hi),
+            )));
+    }
+
+    /// Selects the whole line at `offset`, line break included.
+    fn select_line(&mut self, pane: PaneId, offset: ByteOffset) {
+        self.click(pane, offset);
+        let Some(text) = self.ws.active_text() else {
+            return;
+        };
+        let line = text.byte_to_line(offset);
+        let range = SelectionRange::new(
+            text.line_start_byte(line),
+            text.line_end_byte_with_newline(line),
+        );
+        self.ws.set_selections(SelectionSet::from_range(range));
+    }
+
+    /// Extends the primary selection's head to `offset`.
+    fn drag_select(&mut self, pane: PaneId, offset: ByteOffset) {
+        self.ws.focus_pane(pane);
+        let Some(text) = self.ws.active_text() else {
+            return;
+        };
+        let head = text.snap(offset.min(ByteOffset(text.len_bytes())));
+        let anchor = self
+            .ws
+            .pane(pane)
+            .map_or(head, |p| p.selections.primary().anchor);
+        self.ws
+            .set_selections(SelectionSet::from_range(SelectionRange::new(anchor, head)));
+    }
+
+    /// Puts `pane`'s caret at the start of zero-based `line`.
+    fn jump_to_line(&mut self, pane: PaneId, line: usize) {
+        self.ws.focus_pane(pane);
+        let Some(text) = self.ws.active_text() else {
+            return;
+        };
+        let last = text.line_count().saturating_sub(1);
+        let offset = text.line_start_byte(LineIdx(line.min(last)));
+        self.click(pane, offset);
     }
 }
 
@@ -179,6 +288,8 @@ impl EditorHost for SimpleHost {
             zen_width: 760.0,
             terminal_visible: self.terminal.as_ref().is_some_and(|t| t.visible),
             agent_following: self.agent.as_ref().is_some_and(|a| a.active),
+            branch: self.branch.clone(),
+            agent_running: self.agent_running,
             ..ChromeInfo::default()
         }
     }
@@ -209,6 +320,18 @@ impl EditorHost for SimpleHost {
 
     fn agent_follow(&self) -> Option<&AgentFollowBanner> {
         self.agent.as_ref().filter(|a| a.active)
+    }
+
+    fn toasts(&self) -> &[UiToast] {
+        &self.toasts
+    }
+
+    fn start_page(&self) -> Option<&StartPage> {
+        self.start.as_ref()
+    }
+
+    fn view_prefs(&self) -> ViewPrefs {
+        self.prefs
     }
 
     fn conflict(&self) -> Option<&ConflictBanner> {
@@ -306,6 +429,31 @@ impl EditorHost for SimpleHost {
                 if let Some(a) = &mut self.agent {
                     a.active = !a.active;
                 }
+            }
+            UiCommand::DoubleClickCell { pane, offset } => self.select_word(pane, offset),
+            UiCommand::TripleClickLine { pane, offset } => self.select_line(pane, offset),
+            UiCommand::DragSelectCell { pane, offset } => self.drag_select(pane, offset),
+            UiCommand::ResizeSplit { pane, axis, delta } => {
+                self.ws.layout_mut().resize(pane, axis, delta);
+            }
+            UiCommand::SwitchBuffer { pane, buffer } => {
+                self.ws.focus_pane(pane);
+                self.ws.show_buffer(buffer);
+            }
+            UiCommand::CloseBuffer(buffer) => {
+                self.ws.close_buffer(buffer);
+            }
+            UiCommand::RunCommand(cmd) => {
+                let _ = self.ws.execute_command(cmd);
+            }
+            UiCommand::RulerJump { pane, line } => self.jump_to_line(pane, line),
+            UiCommand::DismissToast(i) => {
+                if i < self.toasts.len() {
+                    self.toasts.remove(i);
+                }
+            }
+            UiCommand::CloseStartPage | UiCommand::OpenRecentProject(_) | UiCommand::NewNote => {
+                self.start = None;
             }
             _ => {}
         }

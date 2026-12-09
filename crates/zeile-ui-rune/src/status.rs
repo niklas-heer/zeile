@@ -1,0 +1,383 @@
+//! The 24pt status line. Left: the mode, the branch with its diff summary, and clickable
+//! diagnostics. Center: only the transient `:` prompt or a message. Right: the caret
+//! position, the language, the keymap badge, the theme swatch, and Morrow timings when
+//! developer stats are on.
+
+use rune::tok::TextStyle;
+use rune::{Color, El, el, row, text};
+use zeile_core::{BufferId, BufferKind, KeymapPreset, Mode, PromptKind, Severity};
+use zeile_display::{DiagSeverity, GutterMark};
+
+use crate::host::{ChromeInfo, UiCommand};
+use crate::icons;
+use crate::metrics::STATUS_H;
+use crate::motion;
+use crate::state::UiState;
+use crate::theme::Theme;
+
+/// The status line.
+pub(crate) fn status_line(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
+    row()
+        .key("status-bar")
+        .w_full()
+        .h(STATUS_H)
+        .shrink_by(0.0)
+        .px(8.0)
+        .gap(10.0)
+        .center_y()
+        .fill(t.chrome)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
+        .child(status_left(s, t, chrome))
+        .child(status_center(s, t))
+        .child(status_right(s, t, chrome))
+}
+
+/// Whether keys go to the terminal drawer's prompt rather than the editor.
+pub(crate) fn terminal_focused(s: &UiState) -> bool {
+    s.host
+        .terminal_drawer()
+        .is_some_and(|d| d.visible && d.focused)
+}
+
+/// The mode pill: NORMAL rests in a neutral raised fill; the other modes wear their
+/// semantic colours so a mode you did not expect is impossible to miss.
+pub(crate) fn mode_pill(t: &Theme, mode: Mode, terminal: bool) -> El {
+    let (label, fill, fg) = match mode {
+        _ if terminal => ("TERMINAL", t.success, t.on_success),
+        Mode::Normal => ("NORMAL", t.raised, t.muted),
+        Mode::Insert => ("INSERT", t.success, t.on_success),
+        Mode::Select => ("SELECT", t.warning, t.on_warning),
+        Mode::CommandLine => ("COMMAND", t.keyword, t.on_keyword),
+    };
+    motion::quick(
+        el().key("mode-pill")
+            .h(17.0)
+            .px(7.0)
+            .radius(4.0)
+            .center()
+            .shrink_by(0.0)
+            .fill(fill)
+            .child(
+                text(label)
+                    .font(TextStyle::new(10.0, 750.0))
+                    .color(fg)
+                    .nowrap(),
+            ),
+    )
+}
+
+/// Git gutter totals of a buffer: added, modified, deleted lines.
+fn gutter_counts(s: &UiState, buffer: BufferId) -> (usize, usize, usize) {
+    let Some(deco) = s.host.decorations(buffer) else {
+        return (0, 0, 0);
+    };
+    deco.gutter_by_line
+        .values()
+        .fold((0, 0, 0), |(a, m, d), mark| match mark {
+            GutterMark::Added => (a + 1, m, d),
+            GutterMark::Modified => (a, m + 1, d),
+            GutterMark::Deleted => (a, m, d + 1),
+            GutterMark::None => (a, m, d),
+        })
+}
+
+/// Diagnostic totals of a buffer: errors and warnings.
+fn diagnostic_counts(s: &UiState, buffer: BufferId) -> (usize, usize) {
+    let Some(deco) = s.host.decorations(buffer) else {
+        return (0, 0);
+    };
+    deco.diagnostics_by_line
+        .values()
+        .flatten()
+        .fold((0, 0), |(e, w), d| match d.severity {
+            DiagSeverity::Error => (e + 1, w),
+            DiagSeverity::Warning => (e, w + 1),
+            _ => (e, w),
+        })
+}
+
+fn small(label: impl Into<String>, color: Color) -> El {
+    text(label.into())
+        .font(TextStyle::new(11.0, 500.0))
+        .color(color)
+        .nowrap()
+}
+
+fn small_mono(label: impl Into<String>, color: Color) -> El {
+    text(label.into())
+        .font(TextStyle::new(11.0, 550.0).mono())
+        .color(color)
+        .nowrap()
+}
+
+fn status_left(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
+    let ws = s.host.workspace();
+    let pane = ws.active_pane();
+    let mut left = row()
+        .key("status-left")
+        .gap(10.0)
+        .center_y()
+        .shrink_by(0.0)
+        .child(mode_pill(t, ws.mode(), terminal_focused(s)));
+    let (added, modified, deleted) = gutter_counts(s, pane.buffer_id);
+    if !chrome.branch.is_empty() || added + modified + deleted > 0 {
+        let mut git = row().key("status-git").gap(5.0).center_y();
+        if !chrome.branch.is_empty() {
+            git = git
+                .child(icons::glyph("git-branch", 12.0, t.muted))
+                .child(small(chrome.branch.clone(), t.muted));
+        }
+        if added > 0 {
+            git = git.child(small_mono(format!("+{added}"), t.success));
+        }
+        if modified > 0 {
+            git = git.child(small_mono(format!("~{modified}"), t.warning));
+        }
+        if deleted > 0 {
+            git = git.child(small_mono(format!("-{deleted}"), t.error));
+        }
+        left = left.child(git);
+    }
+    let (errors, warnings) = diagnostic_counts(s, pane.buffer_id);
+    if errors + warnings > 0 {
+        left = left.child(
+            row()
+                .key("status-diagnostics")
+                .h(18.0)
+                .px(5.0)
+                .gap(4.0)
+                .radius(4.0)
+                .center_y()
+                .hover_fill(t.raised)
+                .label(format!("{errors} errors, {warnings} warnings"))
+                .help("Open diagnostics")
+                .on_press(|s: &mut UiState| {
+                    s.host
+                        .command(UiCommand::OpenPluginBuffer("diagnostics".into()));
+                })
+                .child(icons::glyph(
+                    "circle-x",
+                    12.0,
+                    if errors > 0 { t.error } else { t.dim },
+                ))
+                .child(small_mono(
+                    errors.to_string(),
+                    if errors > 0 { t.error } else { t.dim },
+                ))
+                .child(icons::glyph(
+                    "alert",
+                    12.0,
+                    if warnings > 0 { t.warning } else { t.dim },
+                ))
+                .child(small_mono(
+                    warnings.to_string(),
+                    if warnings > 0 { t.warning } else { t.dim },
+                )),
+        );
+    }
+    left
+}
+
+/// The middle: the `:` or `/` prompt while it is open, else the latest message. Nothing
+/// at rest.
+fn status_center(s: &UiState, t: &Theme) -> El {
+    let ws = s.host.workspace();
+    let center = row()
+        .key("status-center")
+        .grow(1.0)
+        .min_w(0.0)
+        .justify_center()
+        .center_y();
+    if let Some(cl) = ws.command_line() {
+        let prefix = match cl.kind {
+            PromptKind::Command => ":",
+            PromptKind::Search => "/",
+        };
+        return center.child(
+            row()
+                .key("command-line")
+                .gap(2.0)
+                .center_y()
+                .min_w(0.0)
+                .child(
+                    text(prefix)
+                        .font(TextStyle::new(12.0, 800.0).mono())
+                        .color(t.caret),
+                )
+                .child(
+                    text(format!("{}▏", cl.input))
+                        .font(TextStyle::new(12.0, 500.0).mono())
+                        .color(t.text)
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        );
+    }
+    if let Some(msg) = ws.status() {
+        let color = match msg.severity {
+            Severity::Info => t.muted,
+            Severity::Warning => t.warning,
+            Severity::Error => t.error,
+        };
+        return center.child(
+            text(msg.text.clone())
+                .key("status-message")
+                .font(TextStyle::new(11.5, 500.0))
+                .color(color)
+                .min_w(0.0)
+                .truncate()
+                .transition(rune::Transition::opacity()),
+        );
+    }
+    center
+}
+
+/// The keymap badge: `HX`, `NV`, `EM`, or `DM`.
+pub(crate) fn keymap_short(preset: KeymapPreset) -> &'static str {
+    match preset {
+        KeymapPreset::Helix => "HX",
+        KeymapPreset::Neovim => "NV",
+        KeymapPreset::Emacs => "EM",
+        KeymapPreset::Doom => "DM",
+    }
+}
+
+fn status_right(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
+    let ws = s.host.workspace();
+    let prefs = s.host.view_prefs();
+    let mut right = row()
+        .key("status-right")
+        .gap(10.0)
+        .center_y()
+        .shrink_by(0.0);
+    if prefs.dev_stats
+        && let Some(tel) = &chrome.telemetry
+    {
+        right = right.child(
+            row()
+                .key("status-telemetry")
+                .gap(4.0)
+                .center_y()
+                .child(el().size(5.0, 5.0).radius(2.5).fill(t.success))
+                .child(small_mono(
+                    format!(
+                        "{} {}µs · {}",
+                        tel.plugin,
+                        tel.duration_us,
+                        compact(tel.fuel)
+                    ),
+                    t.dim,
+                )),
+        );
+    }
+    let pane = ws.active_pane();
+    if let Some(BufferKind::Text(doc)) = ws.buffer(pane.buffer_id) {
+        let txt = doc.text();
+        // In Insert mode the caret is the head (the insertion point), not the block cursor.
+        let sel = pane.selections.primary();
+        let cursor = if ws.mode() == Mode::Insert {
+            sel.head
+        } else {
+            sel.cursor(txt)
+        };
+        let (line, col) = txt.line_col_bytes(cursor);
+        let sels = pane.selections.len();
+        let mut pos = row()
+            .key("status-position")
+            .gap(4.0)
+            .center_y()
+            .child(small_mono(format!("Ln {}:{}", line.0 + 1, col + 1), t.text));
+        if sels > 1 {
+            pos = pos.child(small(format!("· {sels} carets"), t.muted));
+        }
+        right = right.child(pos);
+        let icon = icons::language_icon(doc.language());
+        let mut lang = row()
+            .key("status-language")
+            .gap(5.0)
+            .center_y()
+            .child(icons::glyph(icon, 12.0, icons::file_tone(t, icon)))
+            .child(small(doc.language().display_name(), t.muted));
+        if let Some(lsp) = &chrome.lsp_status {
+            lang = lang.help(lsp.clone());
+        }
+        right = right.child(lang);
+    }
+    let preset = ws.keymap().preset();
+    right = right
+        .child(motion::quick(
+            el().key("keymap-badge")
+                .h(16.0)
+                .px(5.0)
+                .radius(4.0)
+                .center()
+                .border(1.0, t.hairline_strong)
+                .hover_fill(t.raised)
+                .label(format!("Keymap {}", preset.badge()))
+                .help("Choose keymap")
+                .on_press(|s: &mut UiState| s.host.command(UiCommand::OpenKeymapPicker))
+                .child(
+                    text(keymap_short(preset))
+                        .font(TextStyle::new(9.5, 750.0).mono())
+                        .color(t.muted),
+                ),
+        ))
+        .child(motion::quick(
+            row()
+                .key("theme-badge")
+                .size(16.0, 16.0)
+                .radius(8.0)
+                .center()
+                .hover_fill(t.raised)
+                .label(if chrome.theme_name.is_empty() {
+                    "Theme".to_owned()
+                } else {
+                    format!("Theme {}", chrome.theme_name)
+                })
+                .help(if chrome.theme_name.is_empty() {
+                    "Theme".to_owned()
+                } else {
+                    chrome.theme_name.clone()
+                })
+                .on_press(|s: &mut UiState| s.host.command(UiCommand::OpenThemePicker))
+                .child(
+                    el().size(9.0, 9.0)
+                        .radius(4.5)
+                        .fill(t.caret)
+                        .border(1.0, t.hairline_strong),
+                ),
+        ));
+    right
+}
+
+pub(crate) fn compact(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zeile_core::KeymapPreset;
+
+    #[test]
+    fn compact_numbers() {
+        assert_eq!(super::compact(950), "950");
+        assert_eq!(super::compact(41_250), "41.2k");
+        assert_eq!(super::compact(3_400_000), "3.4M");
+    }
+
+    #[test]
+    fn keymap_badges_are_two_letters() {
+        for p in [
+            KeymapPreset::Helix,
+            KeymapPreset::Neovim,
+            KeymapPreset::Emacs,
+            KeymapPreset::Doom,
+        ] {
+            assert_eq!(super::keymap_short(p).len(), 2);
+        }
+    }
+}

@@ -3,11 +3,13 @@
 //! Both are plain data the host fills (the controller maps `zeile-services` terminals and
 //! agent tasks into them), so this crate stays independent of the services.
 
-use rune::tok::{TextStyle, motion};
-use rune::{Color, El, Span, Transition, col, el, row, text};
+use rune::tok::TextStyle;
+use rune::{Color, Cursor, Drag, El, Phase, Span, Transition, Tx, col, el, row, text};
 use zeile_core::{KeyInput, LogicalKey};
 
 use crate::host::UiCommand;
+use crate::icons;
+use crate::motion;
 use crate::state::UiState;
 use crate::theme::{Theme, lin};
 
@@ -203,22 +205,20 @@ fn terminal_line(t: &Theme, idx: usize, line: &TerminalDrawerLine) -> El {
     .truncate()
 }
 
-fn header_button(t: &Theme, key: &str, label: &str, cmd: UiCommand) -> El {
-    el().key(key.to_owned())
-        .px(8.0)
-        .py(2.5)
-        .radius(5.0)
-        .border(1.0, t.border)
-        .hover_fill(t.surface_alt)
-        .press_scale(0.95)
-        .motion(motion::SNAPPY)
-        .on_press(move |s: &mut UiState| s.host.command(cmd.clone()))
-        .child(
-            text(label)
-                .font(TextStyle::new(11.0, 600.0))
-                .color(t.text)
-                .nowrap(),
-        )
+/// A quiet icon control in the drawer header, labeled and with a tooltip.
+fn header_button(t: &Theme, key: &str, icon_name: &str, label: &str, cmd: UiCommand) -> El {
+    motion::quick(
+        el().key(key.to_owned())
+            .size(24.0, 22.0)
+            .radius(5.0)
+            .center()
+            .hover_fill(t.raised)
+            .press_scale(0.94)
+            .label(label.to_owned())
+            .help(label.to_owned())
+            .on_press(move |s: &mut UiState| s.host.command(cmd.clone()))
+            .child(icons::glyph(icon_name, 13.0, t.muted)),
+    )
 }
 
 fn error_pill(t: &Theme, idx: usize, e: &TerminalDrawerError) -> El {
@@ -254,7 +254,7 @@ fn error_pill(t: &Theme, idx: usize, e: &TerminalDrawerError) -> El {
 
 /// The collapsible drawer above the status bar: header, colored scrollback, error pills,
 /// and the prompt line.
-pub(crate) fn terminal_drawer(t: &Theme, d: &TerminalDrawer, now_blink: bool) -> El {
+pub(crate) fn terminal_drawer(t: &Theme, d: &TerminalDrawer, now_blink: bool, height: f32) -> El {
     let snap = &d.snapshot;
     let (dot, status) = if snap.running {
         (t.success, "running".to_owned())
@@ -274,21 +274,16 @@ pub(crate) fn terminal_drawer(t: &Theme, d: &TerminalDrawer, now_blink: bool) ->
     let header = row()
         .key("term-header")
         .w_full()
-        .h(32.0)
-        .px(12.0)
+        .h(28.0)
+        .px(10.0)
         .gap(8.0)
         .center_y()
-        .fill(t.surface)
-        .child(
-            text("❯")
-                .font(TextStyle::new(12.0, 800.0).mono())
-                .color(t.accent),
-        )
+        .child(icons::glyph("terminal", 13.0, t.muted))
         .child(
             text(title)
                 .key("term-title")
-                .font(TextStyle::new(12.0, 650.0))
-                .color(t.text)
+                .font(TextStyle::new(12.0, 600.0))
+                .color(t.muted)
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
@@ -314,18 +309,21 @@ pub(crate) fn terminal_drawer(t: &Theme, d: &TerminalDrawer, now_blink: bool) ->
         .child(header_button(
             t,
             "term-clear",
+            "rotate-ccw",
             "Clear",
             UiCommand::TerminalClear,
         ))
         .child(header_button(
             t,
             "term-kill",
+            "circle-x",
             "Kill",
             UiCommand::TerminalKill,
         ))
         .child(header_button(
             t,
             "term-close",
+            "chevron-down",
             "Close",
             UiCommand::ToggleTerminal,
         ));
@@ -389,14 +387,14 @@ pub(crate) fn terminal_drawer(t: &Theme, d: &TerminalDrawer, now_blink: bool) ->
         .gap(8.0)
         .center_y()
         .fill(if d.focused {
-            t.accent.alpha(0.07)
+            t.accent_soft
         } else {
             Color::TRANSPARENT
         })
         .child(
             text("$")
                 .font(TextStyle::new(12.5, 800.0).mono())
-                .color(if d.focused { t.accent } else { t.dim }),
+                .color(if d.focused { t.caret } else { t.dim }),
         )
         .child(
             text(if d.input.is_empty() && !d.focused {
@@ -421,68 +419,97 @@ pub(crate) fn terminal_drawer(t: &Theme, d: &TerminalDrawer, now_blink: bool) ->
                 .color(t.dim)
                 .nowrap()
         }));
-    col()
-        .key("terminal-drawer")
+    // A grab strip on the drawer's top edge resizes it.
+    let handle = row()
+        .key("term-resize")
         .w_full()
-        .h(TERMINAL_DRAWER_H)
-        .min_h(TERMINAL_DRAWER_H)
-        .radius(8.0)
-        .fill(t.code_bg)
-        .border(
-            if d.focused { 1.5 } else { 1.0 },
-            if d.focused { t.accent } else { t.border },
-        )
-        .clip_rounded(8.0)
-        .shadow(6.0, 18.0, t.shadow)
-        .animate_layout()
-        .motion(motion::SNAPPY)
-        .transition(Transition::opacity())
-        .on_background_press(|s: &mut UiState| s.host.command(UiCommand::FocusTerminal))
-        .child(header)
-        .child(el().w_full().h(1.0).fill(t.border))
-        .child(scroll)
-        .children(pills)
-        .child(el().w_full().h(1.0).fill(t.border.alpha(0.7)))
-        .child(prompt)
+        .h(6.0)
+        .justify_center()
+        .center_y()
+        .cursor(Cursor::ResizeRow)
+        .hover_fill(t.accent_soft)
+        .label("Resize terminal")
+        .on_drag(|s: &mut UiState, g: &mut Drag, _tx: &mut Tx| {
+            if g.phase == Phase::Down {
+                g.data = s.drawer_h;
+                return;
+            }
+            if g.cancelled() {
+                s.set_drawer_h(g.data);
+                return;
+            }
+            s.set_drawer_h(g.data - g.dy);
+        })
+        .child(el().w(36.0).h(3.0).radius(1.5).fill(t.hairline_strong));
+    motion::reflow(
+        col()
+            .key("terminal-drawer")
+            .w_full()
+            .h(height)
+            .min_h(height)
+            .fill(t.code_bg)
+            .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
+            .animate_layout()
+            .transition(Transition::opacity().combined(Transition::offset(0.0, 12.0)))
+            .on_background_press(|s: &mut UiState| s.host.command(UiCommand::FocusTerminal))
+            .child(handle)
+            .child(header)
+            .child(scroll)
+            .children(pills)
+            .child(el().w_full().h(1.0).fill(t.hairline))
+            .child(prompt),
+    )
 }
 
-/// The floating frosted pill in the top-right of the editor canvas while following an
-/// agent.
+/// The frosted capsule at the bottom center of the editor canvas while following an agent,
+/// lit with the agent's violet.
 pub(crate) fn agent_follow_hud(t: &Theme, b: &AgentFollowBanner, pulse: bool) -> El {
-    let dot_tone = t.success;
+    let violet = t.agent;
     let mut pill = row()
         .key("agent-hud")
-        .px(12.0)
-        .py(6.0)
+        .h(34.0)
+        .pl(12.0)
+        .pr(5.0)
         .gap(8.0)
-        .radius(16.0)
+        .radius(17.0)
         .center_y()
-        .fill(t.surface.alpha(if t.dark { 0.72 } else { 0.78 }))
-        .backdrop_blur(10.0)
-        .border(1.0, t.accent.alpha(0.55))
-        .shadow(10.0, 28.0, t.shadow)
-        .motion(motion::SNAPPY)
-        .transition(Transition::opacity())
+        .fill(t.float.alpha(if t.dark { 0.8 } else { 0.86 }))
+        .backdrop_blur(20.0)
+        .border(1.0, violet.alpha(0.45))
+        .shadow(12.0, 30.0, t.shadow)
+        .shadow(0.0, 18.0, violet.alpha(0.18));
+    pill = motion::pop_in(pill)
         .child(
             el().key("agent-hud-dot")
                 .size(8.0, 8.0)
                 .radius(4.0)
-                .fill(if pulse { dot_tone } else { dot_tone.alpha(0.6) })
-                .shadow(0.0, 8.0, dot_tone.alpha(0.6)),
+                .fill(if pulse { violet } else { violet.alpha(0.6) })
+                .shadow(0.0, 8.0, violet.alpha(0.6)),
         )
         .child(
-            text("Agent")
-                .font(TextStyle::new(11.5, 800.0))
-                .color(t.text)
-                .nowrap(),
+            el().size(20.0, 20.0)
+                .radius(10.0)
+                .center()
+                .fill(violet)
+                .child(icons::glyph("bot", 12.0, t.on_agent)),
+        )
+        .child(
+            text(if b.agent_name.is_empty() {
+                "Agent".to_owned()
+            } else {
+                b.agent_name.clone()
+            })
+            .font(TextStyle::new(11.5, 700.0))
+            .color(t.text)
+            .nowrap(),
         );
     let dot = || text("·").font(TextStyle::new(11.5, 700.0)).color(t.dim);
     if !b.task_title.is_empty() {
         pill = pill.child(dot()).child(
             text(b.task_title.clone())
                 .key("agent-hud-task")
-                .font(TextStyle::new(11.5, 600.0))
-                .color(t.accent)
+                .font(TextStyle::new(11.5, 550.0))
+                .color(t.text)
                 .max_w(260.0)
                 .min_w(0.0)
                 .truncate(),
@@ -499,27 +526,28 @@ pub(crate) fn agent_follow_hud(t: &Theme, b: &AgentFollowBanner, pulse: bool) ->
                 .truncate(),
         );
     }
-    pill = pill.child(
-        el().key("agent-hud-pause")
-            .px(8.0)
-            .py(2.5)
-            .radius(9.0)
-            .fill(t.accent.alpha(0.14))
-            .border(1.0, t.accent.alpha(0.5))
-            .hover_fill(t.accent.alpha(0.24))
+    pill.child(
+        row()
+            .key("agent-hud-pause")
+            .h(24.0)
+            .px(9.0)
+            .gap(5.0)
+            .radius(12.0)
+            .center_y()
+            .fill(t.raised)
+            .border(1.0, t.hairline_strong)
+            .hover_fill(t.float)
             .press_scale(0.95)
+            .label("Pause follow")
             .on_press(|s: &mut UiState| s.host.command(UiCommand::ToggleAgentFollow))
+            .child(icons::glyph("pause", 11.0, t.muted))
             .child(
-                text("Pause Follow")
-                    .font(TextStyle::new(10.5, 700.0))
-                    .color(t.accent)
+                text("Pause")
+                    .font(TextStyle::new(10.5, 650.0))
+                    .color(t.text)
                     .nowrap(),
             ),
-    );
-    row()
-        .key("agent-hud-anchor")
-        .pin(None, Some(52.0), Some(22.0), None)
-        .child(pill)
+    )
 }
 
 #[cfg(test)]
@@ -615,7 +643,7 @@ mod tests {
                 }],
             },
         };
-        let _ = terminal_drawer(&t, &d, true);
+        let _ = terminal_drawer(&t, &d, true, TERMINAL_DRAWER_H);
         let b = AgentFollowBanner {
             active: true,
             task_title: "Refactor".into(),

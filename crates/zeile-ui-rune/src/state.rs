@@ -10,6 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use rune::Live;
 use zeile_core::{BufferId, BufferKind, LanguageId, Mode, PaneId, ProjectionKind, Revision};
 use zeile_display::{
     BufferDecorations, ParsedMarkdown, ParsedOrg, Projection, ProjectionOptions, RowSpec,
@@ -17,7 +18,9 @@ use zeile_display::{
 };
 
 use crate::host::EditorHost;
-use crate::metrics::{CHAR_W, CODE_TEXT_X, LINE_H, MD_LINE_H, ZEN_TEXT_X};
+use crate::metrics::{
+    CHAR_W, CODE_TEXT_X, DRAWER_MAX_H, DRAWER_MIN_H, LINE_H, MD_LINE_H, ZEN_TEXT_X,
+};
 use crate::theme::{Theme, ThemePalette};
 
 /// Columns of room kept between the caret and the right or left edge of a code pane.
@@ -39,6 +42,87 @@ pub(crate) struct PaneMeta {
     pub row_count: usize,
     pub fixed_height: bool,
     pub active_row: Option<usize>,
+    /// Columns per indent stop (indent guides).
+    pub indent_width: usize,
+    /// Source line of the primary caret (relative line numbers).
+    pub caret_line: usize,
+}
+
+impl PaneMeta {
+    const EMPTY: Self = Self {
+        row_count: 0,
+        fixed_height: true,
+        active_row: None,
+        indent_width: zeile_display::DEFAULT_INDENT_WIDTH,
+        caret_line: 0,
+    };
+}
+
+/// Which themes the theme sheet lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ThemeFilter {
+    #[default]
+    All,
+    Dark,
+    Light,
+}
+
+/// Pan and zoom of one graph canvas.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GraphView {
+    pub pan: [f32; 2],
+    pub zoom: f32,
+    /// The pan when the current drag started.
+    pub grab: [f32; 2],
+}
+
+impl Default for GraphView {
+    fn default() -> Self {
+        Self {
+            pan: [0.0, 0.0],
+            zoom: 1.0,
+            grab: [0.0, 0.0],
+        }
+    }
+}
+
+impl GraphView {
+    pub(crate) const MIN_ZOOM: f32 = 0.4;
+    pub(crate) const MAX_ZOOM: f32 = 3.0;
+
+    /// Zooms by `factor` around canvas point `at`, keeping that point still.
+    pub(crate) fn zoom_at(&mut self, factor: f32, at: [f32; 2]) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let z = (self.zoom * factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        let k = z / self.zoom;
+        self.pan = [
+            at[0] - (at[0] - self.pan[0]) * k,
+            at[1] - (at[1] - self.pan[1]) * k,
+        ];
+        self.zoom = z;
+    }
+
+    /// Whether the view is moved or zoomed away from the fitted layout.
+    pub(crate) fn is_moved(&self) -> bool {
+        self.pan != [0.0, 0.0] || (self.zoom - 1.0).abs() > f32::EPSILON
+    }
+
+    /// Where layout point `p` lands on the canvas.
+    pub(crate) fn apply(&self, p: [f32; 2]) -> [f32; 2] {
+        [
+            self.pan[0] + p[0] * self.zoom,
+            self.pan[1] + p[1] * self.zoom,
+        ]
+    }
+}
+
+/// The overview ruler's scroll thumb, moved by live values so it follows the scroll exactly.
+#[derive(Clone)]
+pub(crate) struct RulerThumb {
+    pub top: Live<f32>,
+    pub height: Live<f32>,
 }
 
 #[derive(Debug, Default)]
@@ -78,6 +162,20 @@ pub struct UiState {
     graph_layouts: RefCell<HashMap<String, (u64, Rc<GraphPositions>)>>,
     /// Seconds of the last poll; drives the terminal caret and the agent HUD pulse.
     pub(crate) now: Cell<f64>,
+    /// The tab under the pointer (its close button shows).
+    pub(crate) hover_tab: Option<(PaneId, BufferId)>,
+    /// Pan and zoom of each graph canvas, by slot.
+    pub(crate) graph_views: HashMap<String, GraphView>,
+    /// The graph node under the pointer, as (canvas slot, node id): its neighbourhood lights up.
+    pub(crate) graph_hover: Option<(String, String)>,
+    /// The theme sheet's Light / Dark / All filter.
+    pub(crate) theme_filter: ThemeFilter,
+    /// Height of the terminal drawer, dragged by its handle.
+    pub(crate) drawer_h: f32,
+    /// Seconds when the pending chord started (the which-key sheet waits a beat).
+    pub(crate) pending_since: Cell<Option<f64>>,
+    /// Scroll thumbs of the overview rulers.
+    ruler_thumbs: RefCell<HashMap<PaneId, RulerThumb>>,
 }
 
 impl UiState {
@@ -101,7 +199,59 @@ impl UiState {
             pane_bodies: RefCell::new(HashMap::new()),
             graph_layouts: RefCell::new(HashMap::new()),
             now: Cell::new(0.0),
+            hover_tab: None,
+            graph_views: HashMap::new(),
+            graph_hover: None,
+            theme_filter: ThemeFilter::All,
+            drawer_h: crate::terminal::TERMINAL_DRAWER_H,
+            pending_since: Cell::new(None),
+            ruler_thumbs: RefCell::new(HashMap::new()),
         }
+    }
+
+    /// Sets the drawer height, clamped to its drag limits.
+    pub(crate) fn set_drawer_h(&mut self, h: f32) {
+        if h.is_finite() {
+            self.drawer_h = h.clamp(DRAWER_MIN_H, DRAWER_MAX_H);
+        }
+    }
+
+    /// The pan and zoom of graph canvas `slot`.
+    pub(crate) fn graph_view(&self, slot: &str) -> GraphView {
+        self.graph_views.get(slot).copied().unwrap_or_default()
+    }
+
+    /// The pan and zoom of graph canvas `slot`, for changing.
+    pub(crate) fn graph_view_mut(&mut self, slot: &str) -> &mut GraphView {
+        self.graph_views.entry(slot.to_owned()).or_default()
+    }
+
+    /// The live scroll thumb of `pane`'s ruler.
+    pub(crate) fn ruler_thumb(&self, pane: PaneId) -> RulerThumb {
+        self.ruler_thumbs
+            .borrow_mut()
+            .entry(pane)
+            .or_insert_with(|| RulerThumb {
+                top: Live::new(0.0),
+                height: Live::new(0.0),
+            })
+            .clone()
+    }
+
+    /// Whether the which-key sheet should show at `now`: a chord is pending and has waited
+    /// `delay_ms`. Records when the chord started.
+    pub(crate) fn whichkey_due(&self, pending: bool, delay_ms: u32) -> bool {
+        if !pending {
+            self.pending_since.set(None);
+            return false;
+        }
+        let now = self.now.get();
+        let since = self.pending_since.get().unwrap_or_else(|| {
+            self.pending_since.set(Some(now));
+            now
+        });
+        // Headless snapshots and tests never tick the clock: show the sheet at once there.
+        delay_ms == 0 || now - since >= f64::from(delay_ms) / 1000.0 || crate::is_headless()
     }
 
     /// The on phase of a half-second blink (terminal caret, agent HUD dot).
@@ -206,6 +356,7 @@ impl UiState {
         let is_org = buffer
             .as_text_document()
             .is_some_and(|d| d.language() == LanguageId::Org);
+        let today = self.host.today();
         let projection = match (buffer, pane.projection) {
             (BufferKind::Text(_), ProjectionKind::OrgRich | ProjectionKind::RawSource)
                 if is_org =>
@@ -221,6 +372,7 @@ impl UiState {
                     options,
                     &parsed,
                 )
+                .with_today(today)
             }
             (BufferKind::Text(_), ProjectionKind::MarkdownRich | ProjectionKind::RawSource) => {
                 let parsed = self.parsed_markdown(pane.buffer_id, buffer)?;
@@ -384,10 +536,21 @@ impl UiState {
                 let sel = pn.selections.primary();
                 Some(p.row_for_byte(if insert { sel.head } else { sel.cursor(text) }))
             });
+            let caret_line = ws
+                .pane(pane)
+                .and_then(|pn| {
+                    let text = ws.buffer(pn.buffer_id)?.text()?;
+                    let sel = pn.selections.primary();
+                    let at = if insert { sel.head } else { sel.cursor(text) };
+                    Some(text.line_col_bytes(at).0.0)
+                })
+                .unwrap_or(0);
             let meta = PaneMeta {
                 row_count: p.row_count(),
                 fixed_height: p.is_fixed_height(),
                 active_row,
+                indent_width: p.indent_width(),
+                caret_line,
             };
             let estimates = if meta.fixed_height {
                 Vec::new()
@@ -398,14 +561,7 @@ impl UiState {
             };
             (meta, estimates)
         });
-        let (meta, estimates) = computed.unwrap_or((
-            PaneMeta {
-                row_count: 0,
-                fixed_height: true,
-                active_row: None,
-            },
-            Vec::new(),
-        ));
+        let (meta, estimates) = computed.unwrap_or((PaneMeta::EMPTY, Vec::new()));
         entry.meta = Some(meta);
         entry.estimates = Rc::new(estimates);
     }
@@ -417,11 +573,7 @@ impl UiState {
             .borrow()
             .get(&pane)
             .and_then(|c| c.meta)
-            .unwrap_or(PaneMeta {
-                row_count: 0,
-                fixed_height: true,
-                active_row: None,
-            })
+            .unwrap_or(PaneMeta::EMPTY)
     }
 
     /// The estimated height of a rich Markdown row.
@@ -482,6 +634,9 @@ impl UiState {
         self.pane_bodies
             .borrow_mut()
             .retain(|pane, _| ws.pane(*pane).is_some());
+        self.ruler_thumbs
+            .borrow_mut()
+            .retain(|pane, _| ws.pane(*pane).is_some());
         self.parsed
             .borrow_mut()
             .retain(|id, _| ws.buffer(*id).is_some());
@@ -505,8 +660,33 @@ mod tests {
         ByteOffset, CommandId, DocumentText, ProjectionKind, SelectionSet, TextDocument, Workspace,
     };
 
-    use super::UiState;
+    use super::{GraphView, UiState};
     use crate::simple::SimpleHost;
+
+    #[test]
+    fn graph_zoom_keeps_the_pointer_still_and_clamps() {
+        let mut v = GraphView::default();
+        assert!(!v.is_moved());
+        let at = [120.0, 80.0];
+        let p = [40.0, 30.0];
+        let before = v.apply(p);
+        v.zoom_at(1.5, at);
+        assert!(v.is_moved());
+        // The point under the pointer stays under it.
+        assert_eq!(v.apply(at), at);
+        assert_ne!(v.apply(p), before);
+        for _ in 0..20 {
+            v.zoom_at(2.0, at);
+        }
+        assert!((v.zoom - GraphView::MAX_ZOOM).abs() < 1e-4);
+        for _ in 0..40 {
+            v.zoom_at(0.5, at);
+        }
+        assert!((v.zoom - GraphView::MIN_ZOOM).abs() < 1e-4);
+        v.zoom_at(f32::NAN, at);
+        v.zoom_at(-1.0, at);
+        assert!(v.zoom.is_finite() && v.pan.iter().all(|c| c.is_finite()));
+    }
 
     fn markdown_state() -> UiState {
         let mut t = DocumentText::from("# Title\n\nSome *live* text.\n\n- [ ] task\n");

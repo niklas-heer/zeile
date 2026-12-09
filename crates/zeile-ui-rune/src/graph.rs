@@ -10,12 +10,16 @@
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 
-use rune::tok::{TextStyle, motion};
-use rune::{Color, El, canvas, col, el, row, shape::Shape, text};
+use rune::tok::TextStyle;
+use rune::{
+    Color, Cursor, Drag, El, Phase, Tx, WheelEvent, canvas, col, el, row, shape::Shape, text,
+};
 use zeile_protocol::{Action, GraphEdge, GraphNode, UiDocument};
 
 use crate::host::UiCommand;
-use crate::state::UiState;
+use crate::icons;
+use crate::motion;
+use crate::state::{GraphView, UiState};
 use crate::theme::Theme;
 
 /// The plugin whose panel carries the graph.
@@ -523,11 +527,70 @@ pub(crate) fn open_action(node: &GraphNode) -> Action {
     Action::new(format!("vault:open:{target}"))
 }
 
-fn edge_shape(t: &Theme, nodes: &[GraphNode], layout: &GraphLayout) -> Shape {
+/// How a node reads while another node is hovered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spot {
+    /// Nothing is hovered.
+    Normal,
+    /// The hovered node or one of its neighbours.
+    Lit,
+    /// Outside the hovered neighbourhood.
+    Dim,
+}
+
+/// The hovered node of canvas `slot` and its direct neighbours, as node indices.
+fn spotlight(
+    s: &UiState,
+    slot: &str,
+    nodes: &[GraphNode],
+    layout: &GraphLayout,
+) -> Option<(usize, BTreeSet<usize>)> {
+    let (hover_slot, id) = s.graph_hover.as_ref()?;
+    if hover_slot != slot {
+        return None;
+    }
+    let h = nodes.iter().position(|n| &n.id == id)?;
+    let mut lit: BTreeSet<usize> = BTreeSet::new();
+    lit.insert(h);
+    for &(a, b, _) in &layout.edges {
+        if a == h {
+            lit.insert(b);
+        } else if b == h {
+            lit.insert(a);
+        }
+    }
+    Some((h, lit))
+}
+
+/// The layout as drawn under `view`: positions panned and zoomed, radii scaled gently so
+/// zooming out never shrinks a node below a clickable size.
+fn viewed(layout: &GraphLayout, view: GraphView) -> GraphLayout {
+    let scale = view.zoom.sqrt().clamp(0.75, 1.5);
+    GraphLayout {
+        pos: layout.pos.iter().map(|&p| view.apply(p)).collect(),
+        radius: layout.radius.iter().map(|r| r * scale).collect(),
+        edges: layout.edges.clone(),
+    }
+}
+
+fn edge_shape(
+    t: &Theme,
+    nodes: &[GraphNode],
+    layout: &GraphLayout,
+    spot: Option<&(usize, BTreeSet<usize>)>,
+) -> Shape {
     let mut shape = Shape::new();
-    // Quiet edges first, then edges touching the active note on top.
+    let touches = |a: usize, b: usize| spot.is_some_and(|(h, _)| a == *h || b == *h);
+    // Quiet edges first, then edges touching the active or hovered note on top.
     let mut ordered: Vec<&(usize, usize, bool)> = layout.edges.iter().collect();
-    ordered.sort_by_key(|(a, b, broken)| (nodes[*a].active || nodes[*b].active, *broken));
+    ordered.sort_by_key(|(a, b, broken)| {
+        (
+            touches(*a, *b),
+            nodes[*a].active || nodes[*b].active,
+            *broken,
+        )
+    });
+    let lit_color = spot.map(|(h, _)| group_color(t, &nodes[*h]));
     for &&(a, b, broken) in &ordered {
         let (pa, pb) = (layout.pos[a], layout.pos[b]);
         let bend = if (a + b) % 2 == 0 { 0.14 } else { -0.14 };
@@ -539,28 +602,42 @@ fn edge_shape(t: &Theme, nodes: &[GraphNode], layout: &GraphLayout) -> Shape {
         if points.len() < 2 {
             continue;
         }
+        let lit = touches(a, b);
+        let dim = spot.is_some() && !lit;
         let hot = nodes[a].active || nodes[b].active;
         if broken || nodes[a].broken || nodes[b].broken {
+            let alpha = if dim { 0.2 } else { 0.75 };
             for dash in dashes(&points, 5.0, 4.0) {
-                shape = shape.stroke(dash, 1.4, t.error.alpha(0.75));
+                shape = shape.stroke(dash, 1.4, t.error.alpha(alpha));
             }
-        } else if hot {
+        } else if lit {
+            let c = lit_color.unwrap_or(t.accent);
+            shape = shape.stroke(points, 2.2, c.alpha(0.9));
+        } else if hot && !dim {
             shape = shape.stroke(points, 2.0, t.accent.alpha(0.8));
         } else {
-            shape = shape.stroke(points, 1.2, t.muted.alpha(if t.dark { 0.4 } else { 0.45 }));
+            let alpha = match (dim, t.dark) {
+                (true, _) => 0.12,
+                (false, true) => 0.4,
+                (false, false) => 0.45,
+            };
+            shape = shape.stroke(points, 1.2, t.muted.alpha(alpha));
         }
     }
     shape
 }
 
+#[allow(clippy::too_many_arguments)]
 fn node_els(
     t: &Theme,
+    slot: &str,
     key: &str,
     node: &GraphNode,
     at: [f32; 2],
     r: f32,
     compact: bool,
     show_label: bool,
+    spot: Spot,
 ) -> Vec<El> {
     let fill = group_color(t, node);
     let action = open_action(node);
@@ -570,6 +647,15 @@ fn node_els(
             action: action.clone(),
         });
     };
+    let hover_id = (slot.to_owned(), node.id.clone());
+    let hover = move |s: &mut UiState, on: bool, _tx: &mut Tx| {
+        if on {
+            s.graph_hover = Some(hover_id.clone());
+        } else if s.graph_hover.as_ref() == Some(&hover_id) {
+            s.graph_hover = None;
+        }
+    };
+    let dim = spot == Spot::Dim;
     let dot = if node.broken {
         el().size(2.0 * r, 2.0 * r)
             .radius(r)
@@ -588,74 +674,76 @@ fn node_els(
     };
     let mut out: Vec<El> = Vec::new();
     if node.active {
-        let ring = r + 7.0;
+        // "You are here": the caret's amber, so the open note reads like the cursor.
+        let ring = r + 6.0;
+        out.push(
+            el().key(format!("{key}-here"))
+                .absolute(at[0] - ring, at[1] - ring)
+                .size(2.0 * ring, 2.0 * ring)
+                .radius(ring)
+                .fill(t.caret.alpha(0.12))
+                .border(2.0, t.caret.alpha(0.9))
+                .shadow(0.0, 12.0, t.caret.alpha(if t.dark { 0.35 } else { 0.2 })),
+        );
+    } else if spot == Spot::Lit {
+        let ring = r + 4.0;
         out.push(
             el().absolute(at[0] - ring, at[1] - ring)
                 .size(2.0 * ring, 2.0 * ring)
                 .radius(ring)
-                .fill(t.accent.alpha(0.16))
-                .border(1.5, t.accent.alpha(0.55)),
+                .fill(fill.alpha(0.14)),
         );
     }
-    out.push(
+    out.push(motion::quick(
         dot.key(format!("{key}-dot"))
             .absolute(at[0] - r, at[1] - r)
+            .opacity(if dim { 0.3 } else { 1.0 })
             .hover_fill(fill.alpha(0.85))
             .press_scale(0.9)
-            .motion(motion::SNAPPY)
+            .cursor(Cursor::Pointer)
+            .label(display_label(node, false))
+            .on_hover_change(hover)
             .on_press(press.clone()),
-    );
-    if !show_label {
+    ));
+    if !(show_label || spot == Spot::Lit) {
         return out;
     }
     let label = display_label(node, compact);
     let lw = label_width(&label, node.todo_open);
     let todo = node.todo_open.clamp(0, 999);
-    let mut pill = row()
+    let color = if node.broken {
+        t.error
+    } else if node.active {
+        t.heading
+    } else if spot == Spot::Lit {
+        t.text
+    } else {
+        t.muted
+    };
+    // A halo in the canvas colour keeps the label legible over the edges behind it.
+    let mut label_row = row()
         .key(format!("{key}-label"))
         .absolute(at[0] - lw / 2.0, at[1] + r + LABEL_GAP)
         .w(lw)
         .h(LABEL_H)
-        .px(7.0)
-        .py(2.0)
         .gap(4.0)
-        .radius(8.0)
         .center_y()
         .justify_center()
-        // Opaque, so edges passing behind a label never show through it.
-        .fill(if node.active {
-            t.bg.mix(t.accent, 0.18).alpha(1.0)
-        } else {
-            t.surface.alpha(1.0)
-        })
-        .border(
-            1.0,
-            if node.active {
-                t.accent.alpha(0.6)
-            } else {
-                t.border.alpha(0.8)
-            },
-        )
-        .hover_fill(t.surface_alt)
+        .opacity(if dim { 0.35 } else { 1.0 })
         .on_press(press)
         .child(
             text(label)
                 .font(TextStyle::new(
                     if compact { 10.0 } else { 11.0 },
-                    if node.active { 700.0 } else { 550.0 },
+                    if node.active { 700.0 } else { 560.0 },
                 ))
-                .color(if node.broken {
-                    t.error
-                } else if node.active {
-                    t.accent
-                } else {
-                    t.text
-                })
+                .color(color)
+                .text_stroke(3.0, t.bg)
                 .min_w(0.0)
                 .truncate(),
         );
     if todo > 0 {
-        pill = pill.child(
+        label_row = label_row.child(
             el().px(4.0).radius(5.0).fill(t.warning.alpha(0.2)).child(
                 text(todo.to_string())
                     .font(TextStyle::new(9.5, 750.0))
@@ -664,12 +752,14 @@ fn node_els(
             ),
         );
     }
-    out.push(pill);
+    out.push(label_row);
     out
 }
 
 /// The graph drawn in a `width` × `height` box: curved edges on a canvas, clickable nodes
-/// with labels on top. `compact` shrinks labels for the sidebar card.
+/// with haloed labels on top. `compact` shrinks labels for the sidebar card. The wheel
+/// zooms around the pointer, a drag on the background pans, and hovering a node lights up
+/// its neighbourhood.
 pub(crate) fn graph_canvas(
     s: &UiState,
     t: &Theme,
@@ -679,21 +769,62 @@ pub(crate) fn graph_canvas(
     [width, height]: [f32; 2],
     compact: bool,
 ) -> El {
-    let layout = cached_layout(s, key, nodes, edges, width, height, compact);
-    let mut root = el().key(key.to_owned()).size(width, height).child(
-        canvas(edge_shape(t, nodes, &layout))
-            .absolute(0.0, 0.0)
-            .size(width, height),
-    );
+    let fitted = cached_layout(s, key, nodes, edges, width, height, compact);
+    let view = s.graph_view(key);
+    let layout = viewed(&fitted, view);
+    let spot = spotlight(s, key, nodes, &layout);
+    let wheel_slot = key.to_owned();
+    let drag_slot = key.to_owned();
+    let mut root = el()
+        .key(key.to_owned())
+        .size(width, height)
+        .clip_x()
+        .clip_y()
+        .on_wheel(move |s: &mut UiState, e: WheelEvent, tx: &mut Tx| {
+            let zooming = e.mods.cmd || e.mods.ctrl || !(e.precise || e.touch);
+            let v = s.graph_view_mut(&wheel_slot);
+            if zooming {
+                v.zoom_at((e.dy * 0.002).exp(), [e.x, e.y]);
+            } else {
+                v.pan = [v.pan[0] + e.dx, v.pan[1] + e.dy];
+            }
+            tx.live_only();
+            true
+        })
+        .on_drag(move |s: &mut UiState, d: &mut Drag, _tx: &mut Tx| {
+            let v = s.graph_view_mut(&drag_slot);
+            match d.phase {
+                Phase::Down => {
+                    if d.clicks >= 2 {
+                        *v = GraphView::default();
+                    }
+                    v.grab = v.pan;
+                }
+                _ if d.cancelled() => v.pan = v.grab,
+                _ => v.pan = [v.grab[0] + d.dx, v.grab[1] + d.dy],
+            }
+        })
+        .child(
+            canvas(edge_shape(t, nodes, &layout, spot.as_ref()))
+                .absolute(0.0, 0.0)
+                .size(width, height),
+        );
     for (i, node) in nodes.iter().enumerate() {
+        let node_spot = match &spot {
+            None => Spot::Normal,
+            Some((_, lit)) if lit.contains(&i) => Spot::Lit,
+            Some(_) => Spot::Dim,
+        };
         root = root.children(node_els(
             t,
+            key,
             &format!("{key}-n{i}"),
             node,
             layout.pos[i],
             layout.radius[i],
             compact,
             shows_label(node, nodes.len()),
+            node_spot,
         ));
     }
     root
@@ -729,17 +860,114 @@ fn chip(t: &Theme, label: String, tone: Color) -> El {
     el().px(8.0)
         .py(2.0)
         .radius(9.0)
-        .fill(tone.alpha(if t.dark { 0.16 } else { 0.12 }))
-        .border(1.0, tone.alpha(0.35))
+        .fill(tone.alpha(if t.dark { 0.14 } else { 0.1 }))
         .child(
             text(label)
-                .font(TextStyle::new(10.5, 650.0))
+                .font(TextStyle::new(10.5, 600.0))
                 .color(tone)
                 .nowrap(),
         )
 }
 
-/// The Knowledge Graph pane body: a header with counts and a close button over the graph.
+/// The legend's display name for a node group.
+fn group_name(group: &str) -> String {
+    match group {
+        "" | "markdown" => "Markdown".to_owned(),
+        "org" => "Org".to_owned(),
+        g => {
+            let mut c = g.chars();
+            c.next()
+                .map(|f| f.to_uppercase().chain(c).collect())
+                .unwrap_or_default()
+        }
+    }
+}
+
+/// One legend entry per node group, with its colour, plus broken links when any are drawn.
+pub(crate) fn legend_entries(t: &Theme, nodes: &[GraphNode]) -> Vec<(String, Color)> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::new();
+    for n in nodes.iter().filter(|n| !n.broken) {
+        let name = group_name(&n.group);
+        if seen.insert(name.clone()) {
+            // The group's own colour, not the active note's accent.
+            let probe = GraphNode {
+                active: false,
+                ..n.clone()
+            };
+            out.push((name, group_color(t, &probe)));
+        }
+    }
+    if nodes.iter().any(|n| n.broken) {
+        out.push(("Missing note".to_owned(), t.error));
+    }
+    out
+}
+
+/// Compact horizontal group legend footer below the graph canvas (never overlaps nodes).
+fn legend(t: &Theme, nodes: &[GraphNode]) -> Option<El> {
+    let entries = legend_entries(t, nodes);
+    if entries.is_empty() {
+        return None;
+    }
+    let mut bar = row()
+        .key("graph-legend")
+        .w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .py(6.0)
+        .gap(8.0)
+        .wrap()
+        .center_y()
+        .fill(t.chrome)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline);
+    for (name, color) in entries {
+        bar = bar.child(
+            row()
+                .gap(5.0)
+                .center_y()
+                .child(el().size(6.5, 6.5).radius(3.25).fill(color))
+                .child(
+                    text(name)
+                        .font(TextStyle::new(10.0, 520.0))
+                        .color(t.muted)
+                        .nowrap(),
+                ),
+        );
+    }
+    Some(bar)
+}
+
+/// A quiet icon control in the graph header.
+fn graph_control(
+    t: &Theme,
+    key: &str,
+    icon: &str,
+    label: &str,
+    lit: bool,
+    on: impl Fn(&mut UiState) + 'static,
+) -> El {
+    motion::quick(
+        el().key(key.to_owned())
+            .size(24.0, 24.0)
+            .radius(6.0)
+            .center()
+            .hover_fill(t.surface_alt)
+            .press_scale(0.94)
+            .cursor(Cursor::Pointer)
+            .label(label.to_owned())
+            .help(label.to_owned())
+            .on_press(on)
+            .child(icons::glyph(
+                icon,
+                14.0,
+                if lit { t.accent } else { t.muted },
+            )),
+    )
+}
+
+/// The Knowledge Graph pane body: a header with counts and view controls over the graph,
+/// with the group legend floating in its corner.
 pub(crate) fn graph_pane(
     s: &UiState,
     t: &Theme,
@@ -748,88 +976,111 @@ pub(crate) fn graph_pane(
     focused: bool,
     on_focus: impl Fn(&mut UiState) + 'static,
 ) -> El {
+    let legend_el = legend(t, &doc.graph_nodes);
+    let legend_reserve = if legend_el.is_some() { 34.0 } else { 0.0 };
     let [w, h] = size.unwrap_or([640.0, 560.0]);
-    let graph_h = (h - GRAPH_HEADER_H).max(160.0);
+    let graph_h = (h - GRAPH_HEADER_H - legend_reserve).max(160.0);
     let graph_w = w.max(200.0);
     let (notes, links) = counts(doc);
+    let view = s.graph_view("graph");
     let mut left = row()
         .gap(8.0)
         .center_y()
         .min_w(0.0)
-        .child(el().size(9.0, 9.0).radius(4.5).fill(t.accent))
+        .child(icons::glyph("network", 15.0, t.accent))
         .child(
             text("Knowledge Graph")
-                .font(TextStyle::new(13.5, 720.0))
-                .color(t.heading)
+                .font(TextStyle::new(13.0, 650.0))
+                .color(if focused { t.heading } else { t.text_inactive })
                 .nowrap(),
         )
         .child(chip(t, format!("{notes} notes · {links} links"), t.muted));
     if let Some(tag) = active_tag(doc) {
         left = left.child(chip(t, format!("#{tag}"), t.keyword));
     }
-    // The pane's only header: it focuses the pane like the generic header would.
+    let center = [graph_w / 2.0, graph_h / 2.0];
+    let zoom =
+        |factor: f32| move |s: &mut UiState| s.graph_view_mut("graph").zoom_at(factor, center);
+    let controls = row()
+        .gap(2.0)
+        .center_y()
+        .child(
+            text(format!("{:.0}%", view.zoom * 100.0))
+                .key("graph-zoom")
+                .font(TextStyle::new(10.5, 500.0))
+                .color(t.dim)
+                .nowrap(),
+        )
+        .child(graph_control(
+            t,
+            "graph-zoom-out",
+            "zoom-out",
+            "Zoom out",
+            false,
+            zoom(1.0 / 1.25),
+        ))
+        .child(graph_control(
+            t,
+            "graph-zoom-in",
+            "zoom-in",
+            "Zoom in",
+            false,
+            zoom(1.25),
+        ))
+        .child(graph_control(
+            t,
+            "graph-reset",
+            "rotate-ccw",
+            "Reset view",
+            view.is_moved(),
+            |s: &mut UiState| {
+                s.graph_views.remove("graph");
+            },
+        ))
+        .child(el().w(1.0).h(16.0).mx(4.0).fill(t.hairline))
+        .child(graph_control(
+            t,
+            "graph-close",
+            "x",
+            "Close graph",
+            false,
+            |s: &mut UiState| {
+                s.host.command(UiCommand::OpenVaultGraph);
+            },
+        ));
+    // The pane's only header: it focuses the pane like a tab strip would.
     let header = row()
         .key("graph-header")
         .w_full()
         .h(GRAPH_HEADER_H)
-        .fill(if focused { t.surface_alt } else { t.surface })
+        .fill(t.chrome)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
         .on_press(on_focus)
-        .px(14.0)
+        .px(12.0)
         .gap(10.0)
         .center_y()
         .justify_between()
         .child(left)
-        .child(
-            row()
-                .gap(10.0)
-                .center_y()
-                .child(
-                    text("click a node to open")
-                        .font(TextStyle::new(10.5, 450.0))
-                        .color(t.dim)
-                        .nowrap(),
-                )
-                .child(
-                    el().key("graph-close")
-                        .px(9.0)
-                        .py(3.0)
-                        .radius(6.0)
-                        .border(1.0, t.border)
-                        .hover_fill(t.surface_alt)
-                        .press_scale(0.95)
-                        .on_press(|s: &mut UiState| s.host.command(UiCommand::OpenVaultGraph))
-                        .child(
-                            text("Close")
-                                .font(TextStyle::new(11.0, 600.0))
-                                .color(t.text)
-                                .nowrap(),
-                        ),
-                ),
-        );
+        .child(controls);
+    let stage = el().grow(1.0).min_h(0.0).w_full().clip_x().child(
+        row().w_full().h_full().justify_center().child(graph_canvas(
+            s,
+            t,
+            "graph",
+            &doc.graph_nodes,
+            &doc.graph_edges,
+            [graph_w, graph_h],
+            false,
+        )),
+    );
     col()
         .w_full()
         .h_full()
         .min_h(0.0)
         .fill(t.bg)
         .child(header)
-        .child(el().w_full().h(1.0).fill(t.border.alpha(0.7)))
-        .child(
-            row()
-                .grow(1.0)
-                .min_h(0.0)
-                .w_full()
-                .justify_center()
-                .clip_x()
-                .child(graph_canvas(
-                    s,
-                    t,
-                    "graph",
-                    &doc.graph_nodes,
-                    &doc.graph_edges,
-                    [graph_w, graph_h],
-                    false,
-                )),
-        )
+        .child(stage)
+        .children(legend_el)
 }
 
 /// The active note and its direct neighbors, for the sidebar's local graph.
@@ -878,41 +1129,48 @@ pub(crate) fn mini_graph_card(s: &UiState, t: &Theme, doc: &UiDocument, width: f
     col()
         .key("mini-graph")
         .w_full()
-        .gap(6.0)
+        .gap(4.0)
         .radius(10.0)
-        .fill(t.bg)
-        .border(1.0, t.border)
+        .fill(t.surface)
+        .border(1.0, t.hairline)
         .clip_rounded(10.0)
         .child(
             row()
                 .w_full()
                 .px(10.0)
                 .pt(8.0)
-                .justify_between()
+                .gap(6.0)
                 .center_y()
+                .child(icons::glyph("network", 13.0, t.muted))
                 .child(
                     text("Local graph")
-                        .font(TextStyle::new(11.5, 700.0))
+                        .font(TextStyle::new(11.5, 600.0))
                         .color(t.text)
                         .nowrap(),
                 )
-                .child(
-                    el().key("mini-graph-expand")
-                        .px(8.0)
-                        .py(2.0)
+                .child(el().grow(1.0))
+                .child(motion::quick(
+                    row()
+                        .key("mini-graph-expand")
+                        .h(22.0)
+                        .px(7.0)
+                        .gap(4.0)
                         .radius(6.0)
-                        .fill(t.accent.alpha(0.14))
-                        .border(1.0, t.accent.alpha(0.5))
-                        .hover_fill(t.accent.alpha(0.24))
+                        .center_y()
+                        .hover_fill(t.accent_soft)
                         .press_scale(0.95)
+                        .cursor(Cursor::Pointer)
+                        .label("Expand Graph")
+                        .help("Open the knowledge graph")
                         .on_press(|s: &mut UiState| s.host.command(UiCommand::OpenVaultGraph))
                         .child(
-                            text("Expand Graph")
-                                .font(TextStyle::new(10.5, 650.0))
+                            text("Expand")
+                                .font(TextStyle::new(10.5, 600.0))
                                 .color(t.accent)
                                 .nowrap(),
-                        ),
-                ),
+                        )
+                        .child(icons::glyph("arrow-up-right", 11.0, t.accent)),
+                )),
         )
         .child(graph_canvas(
             s,
@@ -1118,5 +1376,56 @@ mod tests {
         assert!(n.iter().all(|n| !n.broken));
         assert_eq!(e.len(), 6);
         assert_eq!(counts(&doc), (6, 6));
+    }
+
+    #[test]
+    fn legend_lists_each_group_once_with_missing_notes_last() {
+        let t = crate::theme::Theme::from_palette(&crate::theme::ThemePalette::default());
+        let mut nodes = vec![
+            GraphNode {
+                group: "markdown".into(),
+                active: true,
+                ..node("index", 2)
+            },
+            GraphNode {
+                group: "org".into(),
+                ..node("plan", 1)
+            },
+            GraphNode {
+                group: "markdown".into(),
+                ..node("ideas", 1)
+            },
+        ];
+        let names: Vec<String> = legend_entries(&t, &nodes)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(names, ["Markdown", "Org"]);
+        // The active note keeps its group's colour in the legend, not the accent.
+        assert_eq!(legend_entries(&t, &nodes)[0].1, t.function);
+        nodes.push(GraphNode {
+            broken: true,
+            ..node("broken:x", 0)
+        });
+        assert_eq!(
+            legend_entries(&t, &nodes).last().map(|(n, _)| n.as_str()),
+            Some("Missing note")
+        );
+    }
+
+    #[test]
+    fn viewed_layout_pans_and_zooms_positions() {
+        let layout = GraphLayout {
+            pos: vec![[10.0, 20.0], [100.0, 50.0]],
+            radius: vec![6.0, 8.0],
+            edges: vec![(0, 1, false)],
+        };
+        assert_eq!(viewed(&layout, GraphView::default()), layout);
+        let mut view = GraphView::default();
+        view.zoom_at(2.0, [10.0, 20.0]);
+        let v = viewed(&layout, view);
+        assert_eq!(v.pos[0], [10.0, 20.0], "the zoom anchor stays put");
+        assert_eq!(v.pos[1], [190.0, 80.0]);
+        assert!(v.radius[0] > 6.0 && v.radius[0] < 12.0, "radii grow gently");
     }
 }

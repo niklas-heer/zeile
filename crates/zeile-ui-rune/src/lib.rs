@@ -7,25 +7,33 @@
 //! headless `--snap` / `--scene`), and [`build_app`] returns the configured Rune app so tests
 //! can drive it with `App::headless_runtime`.
 
+mod chrome;
 mod compose;
 mod graph;
 mod host;
+mod icons;
 mod keys;
 mod metrics;
+mod motion;
 mod overlay;
 mod pane;
 mod panel;
+mod ruler;
 mod simple;
+mod start;
 mod state;
+mod status;
 mod terminal;
 mod theme;
+mod toast;
 mod view;
 
 pub use host::{
-    CapabilityPrompt, ChromeInfo, CompletionOverlay, CompletionRow, ConflictBanner, EditorHost,
-    HoverCard, KeymapPickerOverlay, KeymapRow, LaunchSpec, PickerKind, PickerOverlay, PickerRow,
-    PromptOverlay, QuitConfirm, SearchOverlay, SearchRow, SidebarPanel, ThemePickerOverlay,
-    ThemeRow, UiCommand, UiOverlay, UiWaker, VmTelemetry,
+    BufferTab, CapabilityPrompt, ChromeInfo, CompletionOverlay, CompletionRow, ConflictBanner,
+    EditorHost, HoverCard, KeymapPickerOverlay, KeymapRow, LaunchSpec, PalettePreview, PickerKind,
+    PickerOverlay, PickerRow, PreviewLine, PromptOverlay, QuitConfirm, RecentProject,
+    SearchOverlay, SearchRow, SidebarPanel, StartPage, ThemePickerOverlay, ThemeRow, UiCommand,
+    UiOverlay, UiWaker, ViewPrefs, VmTelemetry,
 };
 pub use keys::key_inputs;
 pub use simple::SimpleHost;
@@ -133,6 +141,14 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     if blinking && state::blink_phase(now) != state::blink_phase(s.now.get()) {
         changed = true;
     }
+    // The which-key sheet waits a beat after a chord starts: repaint once that beat is over.
+    if let Some(since) = s.pending_since.get() {
+        let delay = f64::from(s.host.view_prefs().whichkey_delay_ms) / 1000.0;
+        let due = |t: f64| t - since >= delay;
+        if s.host.workspace().keymap().is_pending() && due(now) && !due(s.now.get()) {
+            changed = true;
+        }
+    }
     s.now.set(now);
     follow_caret(s, tx);
     if s.host.quit_requested() {
@@ -146,6 +162,8 @@ fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if keys.is_empty() {
         return false;
     }
+    // A key that cancels a chord is unbound, yet it still closes the which-key sheet.
+    let was_pending = s.host.workspace().keymap().is_pending();
     let mut used = false;
     for k in keys {
         // While the terminal prompt has focus it owns typing; chords it does not claim
@@ -157,6 +175,9 @@ fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         } else {
             used |= s.host.handle_key(k);
         }
+    }
+    if was_pending && !s.host.workspace().keymap().is_pending() {
+        used = true;
     }
     follow_caret(s, tx);
     if s.host.quit_requested() {

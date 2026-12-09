@@ -7,6 +7,11 @@ use zeile_protocol::Face;
 
 /// Theme colors as `0xRRGGBB` sRGB values. The adapter converts them to the linear RGB
 /// that Rune's `Color` expects.
+///
+/// The first block holds a theme's own colors; the second block (from `chrome` on) is the
+/// workbench's elevation and editing-aid tokens, derived from the first by
+/// [`ThemePalette::derive_aids`] so every built-in, Omarchy, and custom theme gets the same
+/// calm four-level surface ladder and legible caret, guides, and bracket marks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ThemePalette {
     pub dark: bool,
@@ -44,92 +49,186 @@ pub struct ThemePalette {
     pub diff_del_bg: u32,
     pub diff_mod_bg: u32,
     pub search_bg: u32,
+    /// Level 0: the rail behind the editor (command strip, sidebar, status line).
+    pub chrome: u32,
+    /// Level 2: cards and chips that sit on the canvas (inline code, keycaps, Mermaid).
+    pub raised: u32,
+    /// Level 3: floating popovers and sheets (palette, which-key, toasts).
+    pub float: u32,
+    /// A one-point separator that is always visible against the canvas and the rail.
+    pub hairline: u32,
+    /// A firmer separator for focused or hovered edges.
+    pub hairline_strong: u32,
+    /// The accent mixed into the canvas: active-line washes, selected list rows.
+    pub accent_soft: u32,
+    /// The accent's glow tone, drawn translucent under the caret and active controls.
+    pub accent_glow: u32,
+    /// Indent guides.
+    pub guide: u32,
+    /// The indent guide of the block that holds the caret.
+    pub guide_active: u32,
+    /// The background of a matched bracket pair.
+    pub bracket_match: u32,
+    /// The overview ruler's track.
+    pub ruler_track: u32,
+    /// Agent provenance: a violet that never reads as the accent.
+    pub agent: u32,
+    /// Text in an inactive pane.
+    pub text_inactive: u32,
+    /// The glyph drawn inside a block caret.
+    pub on_caret: u32,
 }
 
 impl ThemePalette {
-    /// The default dark theme.
+    /// Zeile Dark: calm slate ink, a warm amber caret, and restrained syntax hues.
     #[must_use]
-    pub const fn dark() -> Self {
-        Self {
+    pub fn dark() -> Self {
+        let mut p = Self {
             dark: true,
             bg: 0x0f1117,
             surface: 0x161922,
             surface_alt: 0x1d212c,
-            border: 0x272c3a,
-            active_row: 0x1a1f2b,
-            selection: 0x2c3d63,
-            selection_secondary: 0x263350,
-            text: 0xe4e8f1,
-            muted: 0x8b93a7,
-            dim: 0x596176,
-            accent: 0x7aa2f7,
-            caret: 0x7ee2a8,
-            caret_secondary: 0x5fae86,
-            success: 0x7ee2a8,
-            warning: 0xf2c36b,
-            error: 0xf7768e,
-            info: 0x7dcfff,
-            keyword: 0xbb9af7,
-            type_: 0xe0c27a,
-            function: 0x7aa2f7,
-            string: 0x9ece6a,
-            comment: 0x5f6b85,
-            number: 0xff9e64,
-            macro_: 0x7dcfff,
-            attribute: 0xe0af68,
-            operator: 0x89ddff,
-            heading: 0xf0f3fa,
-            link: 0x7dcfff,
-            code_fg: 0xf2a6c2,
-            code_bg: 0x232838,
-            diff_add_bg: 0x1d3527,
-            diff_del_bg: 0x3d1f27,
-            diff_mod_bg: 0x3a3220,
-            search_bg: 0x5a4a1c,
-        }
+            border: 0x262b38,
+            active_row: 0x161a23,
+            selection: 0x283a5e,
+            selection_secondary: 0x222e48,
+            text: 0xe2e6ee,
+            muted: 0x8c94a8,
+            dim: 0x6a7184,
+            accent: 0x86aee0,
+            caret: 0xe8a33d,
+            caret_secondary: 0x9c7436,
+            success: 0x93c08c,
+            warning: 0xe8b25c,
+            error: 0xec7a86,
+            info: 0x7cc4d2,
+            keyword: 0xb8a2e6,
+            type_: 0xd9c084,
+            function: 0x86aee0,
+            string: 0x9fc290,
+            comment: 0x6a7389,
+            number: 0xe3a771,
+            macro_: 0x7cc4d2,
+            attribute: 0xd6ad74,
+            operator: 0x93b5d0,
+            heading: 0xf3f5f9,
+            link: 0x86aee0,
+            code_fg: 0xe8dfd0,
+            code_bg: 0x1b202b,
+            diff_add_bg: 0x1a2c22,
+            diff_del_bg: 0x35191f,
+            diff_mod_bg: 0x32291a,
+            search_bg: 0x564316,
+            ..Self::UNDERIVED
+        };
+        p.derive_aids();
+        // The signature elevation ladder from the Zeile artwork.
+        p.chrome = 0x0b0d12;
+        p.raised = 0x161922;
+        p.float = 0x1b202b;
+        p
     }
 
-    /// A light theme.
+    /// Zeile Light: warm editorial alabaster with an amber caret.
     #[must_use]
-    pub const fn light() -> Self {
-        Self {
+    pub fn light() -> Self {
+        let mut p = Self {
             dark: false,
-            bg: 0xfbfbfd,
-            surface: 0xf1f2f6,
-            surface_alt: 0xe8eaf0,
-            border: 0xd5d8e0,
-            active_row: 0xf0f3fa,
-            selection: 0xc9d8f7,
-            selection_secondary: 0xdbe4f8,
-            text: 0x1f2330,
-            muted: 0x5d6475,
-            dim: 0x9aa1b2,
-            accent: 0x2e5bd8,
-            caret: 0x1a9c5b,
-            caret_secondary: 0x5fb98a,
-            success: 0x1a9c5b,
-            warning: 0xb7791f,
-            error: 0xd23a50,
-            info: 0x1f7fb3,
-            keyword: 0x8a3fd1,
-            type_: 0x9a6b00,
-            function: 0x2e5bd8,
-            string: 0x3c7d1e,
-            comment: 0x8890a2,
-            number: 0xc2551d,
-            macro_: 0x1f7fb3,
-            attribute: 0xa1661b,
-            operator: 0x3a6a8a,
-            heading: 0x10131c,
-            link: 0x1f6fb3,
-            code_fg: 0xb0336a,
-            code_bg: 0xe9ebf2,
-            diff_add_bg: 0xd9f2df,
-            diff_del_bg: 0xf8dadf,
-            diff_mod_bg: 0xf6ecd0,
-            search_bg: 0xf6e3a1,
-        }
+            bg: 0xfaf8f4,
+            surface: 0xf2efe8,
+            surface_alt: 0xe9e5dc,
+            border: 0xd9d4c9,
+            active_row: 0xf3efe6,
+            selection: 0xd5dff2,
+            selection_secondary: 0xe3e9f4,
+            text: 0x26231f,
+            muted: 0x635e55,
+            dim: 0x7f796f,
+            accent: 0x2f5fb8,
+            caret: 0xc87d18,
+            caret_secondary: 0xd9a865,
+            success: 0x3c7f37,
+            warning: 0x9a620a,
+            error: 0xc23548,
+            info: 0x1d7290,
+            keyword: 0x7d46b5,
+            type_: 0x8a5f00,
+            function: 0x2f5fb8,
+            string: 0x467528,
+            comment: 0x857f74,
+            number: 0xaf5119,
+            macro_: 0x1d7290,
+            attribute: 0x93611a,
+            operator: 0x4a6782,
+            heading: 0x15130f,
+            link: 0x285ab0,
+            code_fg: 0x3a352d,
+            code_bg: 0xefebe2,
+            diff_add_bg: 0xdcefd6,
+            diff_del_bg: 0xf6dadd,
+            diff_mod_bg: 0xf4e8cc,
+            search_bg: 0xf3df9e,
+            ..Self::UNDERIVED
+        };
+        p.derive_aids();
+        p.chrome = 0xf1ede5;
+        p.raised = 0xefebe2;
+        p.float = 0xfffdf9;
+        p
     }
+
+    /// Every derived token zeroed, for building a palette before [`Self::derive_aids`].
+    const UNDERIVED: Self = Self {
+        dark: true,
+        bg: 0,
+        surface: 0,
+        surface_alt: 0,
+        border: 0,
+        active_row: 0,
+        selection: 0,
+        selection_secondary: 0,
+        text: 0,
+        muted: 0,
+        dim: 0,
+        accent: 0,
+        caret: 0,
+        caret_secondary: 0,
+        success: 0,
+        warning: 0,
+        error: 0,
+        info: 0,
+        keyword: 0,
+        type_: 0,
+        function: 0,
+        string: 0,
+        comment: 0,
+        number: 0,
+        macro_: 0,
+        attribute: 0,
+        operator: 0,
+        heading: 0,
+        link: 0,
+        code_fg: 0,
+        code_bg: 0,
+        diff_add_bg: 0,
+        diff_del_bg: 0,
+        diff_mod_bg: 0,
+        search_bg: 0,
+        chrome: 0,
+        raised: 0,
+        float: 0,
+        hairline: 0,
+        hairline_strong: 0,
+        accent_soft: 0,
+        accent_glow: 0,
+        guide: 0,
+        guide_active: 0,
+        bracket_match: 0,
+        ruler_track: 0,
+        agent: 0,
+        text_inactive: 0,
+        on_caret: 0,
+    };
 
     /// The palette for a theme name from `config.mr`: a built-in theme by id, display name,
     /// or alias, else the default light or dark palette.
@@ -145,12 +244,74 @@ impl ThemePalette {
         }
     }
 
+    /// Fills the workbench tokens (from `chrome` on) from the theme's own colors: a four-level
+    /// elevation ladder (rail, canvas, raised, float) with a visible step between neighbors,
+    /// hairlines that never vanish, and editing aids (guides, bracket marks, the glyph inside
+    /// the caret, the agent's violet) that keep their contrast on every background.
+    pub fn derive_aids(&mut self) {
+        let (bg, fg, dark) = (self.bg, self.text, self.dark);
+        self.chrome = if dark {
+            separate(mix(bg, 0x000000, 0.32), bg, RAIL_STEP, false)
+        } else {
+            separate(mix(bg, fg, 0.04), bg, RAIL_STEP, false)
+        };
+        self.raised = if dark {
+            separate(mix(bg, fg, 0.045), bg, ELEVATION_STEP, true)
+        } else {
+            separate(mix(bg, fg, 0.035), bg, ELEVATION_STEP, false)
+        };
+        self.float = if dark {
+            separate(mix(bg, fg, 0.085), self.raised, ELEVATION_STEP, true)
+        } else {
+            let lifted = mix(bg, 0xffffff, 0.75);
+            if contrast(lifted, bg) >= 1.015 {
+                lifted
+            } else {
+                separate(mix(bg, fg, 0.015), self.chrome, 1.02, true)
+            }
+        };
+        let rule = |t: f32, min: f32| {
+            let c = separate(mix(bg, fg, t), bg, min, dark);
+            separate(c, self.chrome, min, dark)
+        };
+        self.hairline = rule(if dark { 0.11 } else { 0.13 }, HAIRLINE_FLOOR);
+        self.hairline_strong = rule(if dark { 0.2 } else { 0.24 }, HAIRLINE_STRONG_FLOOR);
+        self.accent_soft = mix(bg, self.accent, if dark { 0.16 } else { 0.12 });
+        self.accent_glow = if dark {
+            mix(self.accent, 0xffffff, 0.12)
+        } else {
+            self.accent
+        };
+        self.guide = separate(
+            mix(bg, fg, if dark { 0.075 } else { 0.09 }),
+            bg,
+            GUIDE_FLOOR,
+            dark,
+        );
+        self.guide_active = separate(mix(bg, self.accent, 0.45), bg, GUIDE_ACTIVE_FLOOR, dark);
+        // The bracket fill recedes toward the canvas until text on it stays legible.
+        let strength: f32 = if dark { 0.26 } else { 0.2 };
+        self.bracket_match = (0..=10)
+            .map(|i| mix(bg, self.accent, strength * (1.0 - i as f32 / 10.0)))
+            .find(|c| contrast(fg, *c) >= 4.5)
+            .unwrap_or(bg);
+        self.ruler_track = mix(self.chrome, fg, if dark { 0.035 } else { 0.03 });
+        self.agent = agent_violet(self.keyword, self.accent, bg, dark);
+        self.text_inactive = ensure_contrast_srgb(mix(fg, bg, 0.24), bg, 4.5);
+        self.on_caret = on_caret(self.caret, bg, fg);
+    }
+
     /// Maps a catalog palette (`#RRGGBB` strings) onto every UI tone, deriving the secondary
     /// ones (active line, washes, dim text, heading) from the 16 base colors so dark and
     /// light palettes both keep clean contrast. Unparseable colors fall back to the default
-    /// dark or light palette's value.
+    /// dark or light palette's value. Zeile's own themes map to their signature palettes.
     #[must_use]
     pub fn from_display_palette(p: &DisplayPalette) -> Self {
+        match p.id.as_str() {
+            "zeile-dark" => return Self::dark(),
+            "zeile-light" => return Self::light(),
+            _ => {}
+        }
         let dark = !p.is_light;
         let base = if dark { Self::dark() } else { Self::light() };
         let bg = hex(&p.bg, base.bg);
@@ -185,7 +346,7 @@ impl ThemePalette {
         let cyan = syntax(cyan);
         let orange = syntax(orange);
         let accent = both(accent, ACCENT_FLOOR);
-        let caret = ensure_contrast_srgb(caret, bg, ACCENT_FLOOR);
+        let caret = ensure_contrast_srgb(caret, bg, CARET_FLOOR);
         let muted = both(muted, SECONDARY_FLOOR);
         let dim = both(mix(muted, bg, 0.3), SECONDARY_FLOOR);
         let comment = ensure_contrast_srgb(mix(muted, bg, 0.08), bg, SECONDARY_FLOOR);
@@ -206,7 +367,8 @@ impl ThemePalette {
         } else {
             border
         };
-        Self {
+        let code_bg = mix(elevated, fg, if dark { 0.05 } else { 0.04 });
+        let mut out = Self {
             dark,
             bg,
             surface: panel,
@@ -240,15 +402,161 @@ impl ThemePalette {
                 mix(fg, 0x000000, 0.3)
             },
             link: blue,
-            code_fg: mix(red, purple, 0.35),
-            code_bg: mix(elevated, fg, if dark { 0.05 } else { 0.04 }),
+            // Inline code stays neutral ink on its chip: a hint of the keyword hue, never a
+            // saturated pink that bleeds into the prose around it.
+            code_fg: ensure_contrast_srgb(mix(fg, purple, 0.12), code_bg, 4.5),
+            code_bg,
             diff_add_bg: mix(bg, green, wash),
             diff_del_bg: mix(bg, red, wash),
             diff_mod_bg: mix(bg, yellow, wash),
             search_bg: mix(bg, yellow, if dark { 0.32 } else { 0.42 }),
-        }
+            ..Self::UNDERIVED
+        };
+        out.derive_aids();
+        out
     }
 }
+
+/// The smallest WCAG contrast between the rail and the canvas (a hairline separates them too).
+pub(crate) const RAIL_STEP: f32 = 1.025;
+/// The smallest WCAG contrast between neighboring elevation levels.
+pub(crate) const ELEVATION_STEP: f32 = 1.05;
+/// Hairlines stay visible against the canvas and the rail.
+pub(crate) const HAIRLINE_FLOOR: f32 = 1.2;
+/// Firm hairlines (focused edges, hovered controls).
+pub(crate) const HAIRLINE_STRONG_FLOOR: f32 = 1.45;
+/// Indent guides read as a whisper, never as noise.
+pub(crate) const GUIDE_FLOOR: f32 = 1.15;
+/// The guide of the caret's block stands out from the rest.
+pub(crate) const GUIDE_ACTIVE_FLOOR: f32 = 1.7;
+/// Minimum contrast of the glyph inside a block caret.
+pub(crate) const ON_CARET_FLOOR: f32 = 4.5;
+
+/// `c` pushed away from `from` until their contrast reaches `min`: toward white when
+/// `lighter`, else toward black, and the other way when that extreme cannot get there.
+pub(crate) fn separate(c: u32, from: u32, min: f32, lighter: bool) -> u32 {
+    if contrast(c, from) >= min {
+        return c;
+    }
+    let toward = |target: u32| {
+        let mut t = 0.0_f32;
+        while t < 1.0 {
+            t = (t + 0.02).min(1.0);
+            let m = mix(c, target, t);
+            if contrast(m, from) >= min {
+                return Some(m);
+            }
+        }
+        None
+    };
+    let (first, second) = if lighter {
+        (0xffffff, 0x000000)
+    } else {
+        (0x000000, 0xffffff)
+    };
+    toward(first).or_else(|| toward(second)).unwrap_or(c)
+}
+
+/// The glyph color inside a block caret: whichever of the canvas, the text, black, or white
+/// reads best on `caret`, pushed until it clears [`ON_CARET_FLOOR`].
+fn on_caret(caret: u32, bg: u32, fg: u32) -> u32 {
+    let best = [bg, fg, 0x000000, 0xffffff]
+        .into_iter()
+        .max_by(|a, b| contrast(*a, caret).total_cmp(&contrast(*b, caret)))
+        .unwrap_or(bg);
+    // Prefer the theme's own ink when it already clears the floor.
+    let own = [bg, fg]
+        .into_iter()
+        .filter(|c| contrast(*c, caret) >= ON_CARET_FLOOR)
+        .max_by(|a, b| contrast(*a, caret).total_cmp(&contrast(*b, caret)));
+    ensure_contrast_srgb(own.unwrap_or(best), caret, ON_CARET_FLOOR)
+}
+
+/// sRGB channels of `0xRRGGBB` in `0.0..=1.0`.
+fn channels(c: u32) -> [f32; 3] {
+    [
+        ((c >> 16) & 0xff) as f32 / 255.0,
+        ((c >> 8) & 0xff) as f32 / 255.0,
+        (c & 0xff) as f32 / 255.0,
+    ]
+}
+
+/// Hue (degrees), saturation, and lightness of `0xRRGGBB`.
+pub(crate) fn to_hsl(c: u32) -> (f32, f32, f32) {
+    let [r, g, b] = channels(c);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    if d <= f32::EPSILON {
+        return (0.0, 0.0, l);
+    }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs()).max(f32::EPSILON);
+    let h = if (max - r).abs() <= f32::EPSILON {
+        60.0 * ((g - b) / d).rem_euclid(6.0)
+    } else if (max - g).abs() <= f32::EPSILON {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    (h.rem_euclid(360.0), s.clamp(0.0, 1.0), l)
+}
+
+/// `0xRRGGBB` from hue (degrees), saturation, and lightness.
+pub(crate) fn from_hsl(h: f32, s: f32, l: f32) -> u32 {
+    let h = h.rem_euclid(360.0);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r, g, b) = match h {
+        h if h < 60.0 => (c, x, 0.0),
+        h if h < 120.0 => (x, c, 0.0),
+        h if h < 180.0 => (0.0, c, x),
+        h if h < 240.0 => (0.0, x, c),
+        h if h < 300.0 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let ch = |v: f32| (((v + m).clamp(0.0, 1.0) * 255.0).round() as u32).min(255);
+    (ch(r) << 16) | (ch(g) << 8) | ch(b)
+}
+
+/// The shortest distance between two hues, in degrees.
+pub(crate) fn hue_distance(a: f32, b: f32) -> f32 {
+    let d = (a - b).rem_euclid(360.0);
+    d.min(360.0 - d)
+}
+
+/// The violet agents paint their edits with: the keyword hue pulled toward violet, kept
+/// apart from the accent, and legible on the canvas.
+fn agent_violet(keyword: u32, accent: u32, bg: u32, dark: bool) -> u32 {
+    const VIOLET: f32 = 272.0;
+    let (kh, ks, _) = to_hsl(keyword);
+    let mut h = if ks < 0.15 {
+        VIOLET
+    } else {
+        // Blend along the shorter arc from the keyword hue to violet.
+        let delta = ((VIOLET - kh + 540.0).rem_euclid(360.0)) - 180.0;
+        kh + delta * 0.7
+    };
+    let (ah, as_, _) = to_hsl(accent);
+    if as_ > 0.2 && hue_distance(h, ah) < AGENT_HUE_GAP {
+        let away = if (h - ah).rem_euclid(360.0) < 180.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        h = ah + away * AGENT_HUE_GAP;
+    }
+    let c = from_hsl(h, ks.clamp(0.5, 0.72), if dark { 0.72 } else { 0.47 });
+    ensure_contrast_srgb(c, bg, SYNTAX_FLOOR)
+}
+
+/// The smallest hue gap between the agent violet and a saturated accent.
+pub(crate) const AGENT_HUE_GAP: f32 = 28.0;
+
+/// Paint-only padding of inline code chips (vertical breathing room; the horizontal room is
+/// laid out by thin spaces the composer inserts).
+pub(crate) const INLINE_CODE_PAD: f32 = 3.0;
 
 /// Paint-only padding of note pills (tags, TODO keywords).
 const PILL_PAD: f32 = 2.5;
@@ -264,8 +572,10 @@ fn pill_size(base_size: f32, scale: f32) -> f32 {
 
 /// Minimum WCAG contrast of syntax and status colors on the editor canvas.
 pub(crate) const SYNTAX_FLOOR: f32 = 3.8;
-/// Minimum contrast of the accent (canvas and panels) and the caret (canvas).
+/// Minimum contrast of the accent on the canvas and panels.
 pub(crate) const ACCENT_FLOOR: f32 = 3.2;
+/// Minimum contrast of the caret on the canvas: WCAG's 3:1 for non-text marks.
+pub(crate) const CARET_FLOOR: f32 = 3.0;
 /// Minimum contrast of muted and dim text on the canvas and panels.
 pub(crate) const SECONDARY_FLOOR: f32 = 3.0;
 /// Minimum contrast between the selection fill and the canvas, so a selection is visible.
@@ -406,6 +716,27 @@ pub(crate) struct Theme {
     pub on_keyword: Color,
     /// Notes and Org faces (wikilinks, tags, TODO pills, dates).
     pub notes: NoteTones<Color>,
+    /// Elevation level 0: the rail (command strip, sidebar, status line).
+    pub chrome: Color,
+    /// Elevation level 2: chips and cards on the canvas.
+    pub raised: Color,
+    /// Elevation level 3: floating popovers and sheets.
+    pub float: Color,
+    pub hairline: Color,
+    pub hairline_strong: Color,
+    pub accent_soft: Color,
+    pub accent_glow: Color,
+    pub guide: Color,
+    pub guide_active: Color,
+    pub bracket_match: Color,
+    pub ruler_track: Color,
+    /// Agent provenance (violet).
+    pub agent: Color,
+    pub text_inactive: Color,
+    /// The glyph inside a block caret.
+    pub on_caret: Color,
+    /// Text drawn on an `agent` fill.
+    pub on_agent: Color,
 }
 
 /// Wash strength of note pills (tags, TODO keywords) over the canvas.
@@ -543,6 +874,21 @@ impl Theme {
             on_warning: on_fill(p, p.warning),
             on_keyword: on_fill(p, p.keyword),
             notes: NoteTones::from_palette(p).lin(),
+            chrome: lin(p.chrome),
+            raised: lin(p.raised),
+            float: lin(p.float),
+            hairline: lin(p.hairline),
+            hairline_strong: lin(p.hairline_strong),
+            accent_soft: lin(p.accent_soft),
+            accent_glow: lin(p.accent_glow),
+            guide: lin(p.guide),
+            guide_active: lin(p.guide_active),
+            bracket_match: lin(p.bracket_match),
+            ruler_track: lin(p.ruler_track),
+            agent: lin(p.agent),
+            text_inactive: lin(p.text_inactive),
+            on_caret: lin(p.on_caret),
+            on_agent: on_fill(p, p.agent),
         }
     }
 
@@ -574,11 +920,12 @@ impl Theme {
             }
             DisplayFace::Bold => span.weight(700.0).color(self.heading),
             DisplayFace::Italic => span.italic(),
+            // A neutral raised chip; the composer adds the fill as a padded span box so it
+            // never touches the prose around it.
             DisplayFace::InlineCode => span
                 .mono()
                 .size((base_size - 1.5).max(9.0))
-                .color(self.code_fg)
-                .bg(self.code_bg, 3.0),
+                .color(self.code_fg),
             DisplayFace::Quote => span.color(self.muted).italic(),
             DisplayFace::Link => span.color(self.link).underline(self.link.alpha(0.6)),
             DisplayFace::Strikethrough => span.color(self.muted),
@@ -748,7 +1095,7 @@ mod tests {
             check("dim/panel", t.dim, t.surface, SECONDARY_FLOOR);
             check("muted", t.muted, t.bg, SECONDARY_FLOOR);
             check("muted/panel", t.muted, t.surface, SECONDARY_FLOOR);
-            check("caret", t.caret, t.bg, ACCENT_FLOOR);
+            check("caret", t.caret, t.bg, CARET_FLOOR);
             check("accent", t.accent, t.bg, ACCENT_FLOOR);
             check("accent/panel", t.accent, t.surface, ACCENT_FLOOR);
             for (name, c) in [
@@ -802,6 +1149,103 @@ mod tests {
         assert_eq!(mix(0x000000, 0xffffff, 0.5), 0x808080);
         assert_eq!(mix(0x102030, 0x102030, 0.7), 0x102030);
         assert_eq!(mix(0xff0000, 0x0000ff, 0.0), 0xff0000);
+    }
+
+    #[test]
+    fn zeile_themes_carry_the_signature_amber_caret() {
+        let dark = display("zeile-dark");
+        assert_eq!(dark, ThemePalette::dark());
+        assert_eq!(dark.caret, 0xe8a33d);
+        assert_eq!(
+            (dark.bg, dark.chrome, dark.raised, dark.float),
+            (0x0f1117, 0x0b0d12, 0x161922, 0x1b202b)
+        );
+        let light = display("zeile-light");
+        assert_eq!(light, ThemePalette::light());
+        assert_eq!(light.caret, 0xc87d18);
+        assert!(!light.dark);
+        // Other themes stay faithful to their authors' canvases.
+        assert_eq!(display("tokyo-night").bg, 0x1a1b26);
+    }
+
+    #[test]
+    fn every_builtin_derives_a_separated_elevation_ladder_and_legible_aids() {
+        let themes = zeile_display::builtin_themes();
+        assert_eq!(themes.len(), 42);
+        for p in themes {
+            let t = ThemePalette::from_display_palette(&p);
+            let id = &p.id;
+            let check = |name: &str, a: u32, b: u32, min: f32| {
+                let ratio = contrast(a, b);
+                assert!(
+                    ratio >= min - 1e-4,
+                    "{id}: {name} {a:06x} vs {b:06x} is {ratio:.3}:1, below {min}:1"
+                );
+            };
+            check("rail/canvas", t.chrome, t.bg, RAIL_STEP);
+            check("raised/canvas", t.raised, t.bg, ELEVATION_STEP);
+            if t.dark {
+                check("float/raised", t.float, t.raised, ELEVATION_STEP);
+                assert!(luminance(t.raised) > luminance(t.bg), "{id}: raised lifts");
+                assert!(
+                    luminance(t.float) > luminance(t.raised),
+                    "{id}: float lifts"
+                );
+            } else {
+                check("float/rail", t.float, t.chrome, 1.02);
+            }
+            check("hairline/canvas", t.hairline, t.bg, HAIRLINE_FLOOR);
+            check("hairline/rail", t.hairline, t.chrome, HAIRLINE_FLOOR);
+            check(
+                "hairline strong",
+                t.hairline_strong,
+                t.bg,
+                HAIRLINE_STRONG_FLOOR,
+            );
+            check("guide", t.guide, t.bg, GUIDE_FLOOR);
+            check("active guide", t.guide_active, t.bg, GUIDE_ACTIVE_FLOOR);
+            check("text/bracket", t.text, t.bracket_match, 4.5);
+            check("glyph in caret", t.on_caret, t.caret, ON_CARET_FLOOR);
+            check("inactive text", t.text_inactive, t.bg, 4.5);
+            check("agent", t.agent, t.bg, SYNTAX_FLOOR);
+            check("inline code", t.code_fg, t.raised, 4.5);
+            assert_ne!(t.accent_soft, t.bg, "{id}: accent wash shows");
+            let (ah, as_, _) = to_hsl(t.accent);
+            let (gh, _, _) = to_hsl(t.agent);
+            if as_ > 0.2 {
+                assert!(
+                    hue_distance(ah, gh) >= AGENT_HUE_GAP - 6.0,
+                    "{id}: agent {:06x} too close to accent {:06x}",
+                    t.agent,
+                    t.accent
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hsl_round_trips_and_hue_distance_wraps() {
+        for c in [0x7aa2f7, 0xe8a33d, 0x101010, 0xffffff, 0xbb9af7] {
+            let (h, s, l) = to_hsl(c);
+            let back = from_hsl(h, s, l);
+            for shift in [16, 8, 0] {
+                let a = (c >> shift) & 0xff;
+                let b = (back >> shift) & 0xff;
+                assert!(a.abs_diff(b) <= 1, "{c:06x} -> {back:06x}");
+            }
+        }
+        assert!((hue_distance(350.0, 10.0) - 20.0).abs() < 1e-4);
+        assert!((hue_distance(90.0, 270.0) - 180.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn separate_moves_until_the_step_shows() {
+        let c = separate(0x101010, 0x101010, 1.1, true);
+        assert!(contrast(c, 0x101010) >= 1.1);
+        assert!(luminance(c) > luminance(0x101010));
+        // Pure black cannot get darker: it turns the other way.
+        let c = separate(0x000000, 0x000000, 1.1, false);
+        assert!(contrast(c, 0x000000) >= 1.1);
     }
 
     #[test]

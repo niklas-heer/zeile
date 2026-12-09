@@ -7,10 +7,12 @@
 
 use std::ops::Range;
 
-use rune::{Color, Span};
-use zeile_display::{DisplayFace, RowSpec, ceil_char_boundary, floor_char_boundary};
+use rune::{Color, Span, SpanBox};
+use zeile_display::{
+    BadgeKind, DisplayFace, RelativeDay, RowSpec, ceil_char_boundary, floor_char_boundary,
+};
 
-use crate::theme::Theme;
+use crate::theme::{INLINE_CODE_PAD, Theme};
 
 /// A hair space painted (not padded) in the accent color as the Insert-mode bar caret, so
 /// the bar shifts the text after it by no more than the hair space's own sliver.
@@ -23,12 +25,17 @@ const BAR_PAD: f32 = 0.9;
 const PROPORTIONAL_CARET_PAD: f32 = 1.5;
 
 /// How carets in this row are drawn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct CaretStyle {
     /// The row belongs to the focused pane.
     pub focused: bool,
     /// The row uses a proportional font.
     pub proportional: bool,
+    /// A separate caret layer paints the primary caret under the text: the row only tints
+    /// the glyph under a block caret and inserts nothing for a bar.
+    pub layer: bool,
+    /// Draw Org badges as chips (rich rows only).
+    pub badges: bool,
 }
 
 /// Everything one row's text element needs.
@@ -38,6 +45,8 @@ pub(crate) struct ComposedText {
     pub spans: Vec<Span>,
     pub conceal: Vec<Range<usize>>,
     pub strikes: Vec<(usize, usize)>,
+    /// Padded chips (inline code, Org badges) that reserve room in the line.
+    pub boxes: Vec<(Range<usize>, SpanBox)>,
     /// How composed offsets map back to row offsets.
     pub map: ComposedMap,
 }
@@ -72,6 +81,7 @@ impl ComposedMap {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum InsertKind {
+    Badge(usize),
     Preedit,
     Bar { primary: bool },
     Pad,
@@ -148,8 +158,13 @@ pub(crate) fn compose_row(
         };
         if style.focused { c } else { c.alpha(0.45) }
     };
+    // The caret layer paints the primary caret itself.
+    let layered = |primary: bool| style.layer && primary;
     for caret in &row.carets {
         let at = floor_char_boundary(text, caret.byte_offset.min(len));
+        if layered(caret.is_primary) {
+            continue;
+        }
         if caret.is_insert {
             inserts.push(Insertion {
                 at,
@@ -181,6 +196,29 @@ pub(crate) fn compose_row(
             kind: InsertKind::Preedit,
             text: pre.clone(),
         });
+    }
+    // Org badges: the label as a chip in place of the concealed source.
+    let mut badge_conceal: Vec<(usize, usize)> = Vec::new();
+    if style.badges {
+        for (i, b) in row.badges.iter().enumerate() {
+            let (bs, be) = (clamp_to(text, b.range.start), clamp_to(text, b.range.end));
+            if bs >= be {
+                continue;
+            }
+            let label = match &b.kind {
+                BadgeKind::RelativeDate { label, .. } => label.clone(),
+                BadgeKind::Tag { name } => name.clone(),
+            };
+            if label.is_empty() {
+                continue;
+            }
+            inserts.push(Insertion {
+                at: bs,
+                kind: InsertKind::Badge(i),
+                text: label,
+            });
+            badge_conceal.push((bs, be));
+        }
     }
     if pad_bg.is_some() {
         inserts.push(Insertion {
@@ -217,6 +255,7 @@ pub(crate) fn compose_row(
 
     let mut spans: Vec<Span> = Vec::new();
     let mut strikes = Vec::new();
+    let mut boxes: Vec<(Range<usize>, SpanBox)> = Vec::new();
     let clamp = |o: usize| ceil_char_boundary(text, o.min(len));
 
     // 1. Faces, run backgrounds, and run underlines.
@@ -228,6 +267,20 @@ pub(crate) fn compose_row(
         let (s, e) = map.range(rs, re);
         if let Some(sp) = theme.face_span(run.face, s, e, base_size) {
             spans.push(sp);
+        }
+        // Inline code sits on a neutral raised chip. Proportional rows give it layout room;
+        // monospace rows keep exact cells and only paint the fill.
+        if run.face == DisplayFace::InlineCode {
+            if style.proportional {
+                boxes.push((
+                    s..e,
+                    SpanBox::new()
+                        .bg(theme.raised)
+                        .pad_x(INLINE_CODE_PAD, INLINE_CODE_PAD),
+                ));
+            } else {
+                spans.push(span(s, e).bg(theme.raised, 0.0));
+            }
         }
         if run.face == DisplayFace::Strikethrough {
             strikes.push((s, e));
@@ -257,6 +310,29 @@ pub(crate) fn compose_row(
         }
     }
 
+    // 2b. The bracket pair at the caret: a quiet fill and a bolder weight. Skip the fill on
+    // a cell under the focused layered block caret so its background doesn't mask the caret.
+    let layered_caret_at = |pos: usize| {
+        style.focused
+            && row.carets.iter().any(|c| {
+                !c.is_insert
+                    && layered(c.is_primary)
+                    && floor_char_boundary(text, c.byte_offset.min(len)) == pos
+            })
+    };
+    for b in &row.bracket_marks {
+        let (bs, be) = (clamp(b.start), clamp(b.end));
+        if bs < be {
+            let (s, e) = map.range(bs, be);
+            let sp = if layered_caret_at(bs) {
+                span(s, e).weight(700.0)
+            } else {
+                span(s, e).bg(theme.bracket_match, 0.0).weight(700.0)
+            };
+            spans.push(sp);
+        }
+    }
+
     // 3. Selections.
     for sel in &row.selections {
         let (ss, se) = (clamp(sel.start), clamp(sel.end));
@@ -273,13 +349,18 @@ pub(crate) fn compose_row(
         }
     }
 
-    // 4. Block carets on the cursor grapheme.
+    // 4. Block carets on the cursor grapheme. A layered primary caret only tints its glyph.
     for caret in row.carets.iter().filter(|c| !c.is_insert) {
         let at = floor_char_boundary(text, caret.byte_offset.min(len));
-        if at < len {
+        if at < len && layered(caret.is_primary) {
+            if style.focused {
+                let (s, e) = map.range(at, next_char_end(text, at));
+                spans.push(span(s, e).color(theme.on_caret));
+            }
+        } else if at < len {
             let end = next_char_end(text, at);
             let (s, e) = map.range(at, end);
-            let mut sp = span(s, e).color(theme.bg);
+            let mut sp = span(s, e).color(theme.on_caret);
             sp.bg = Some(caret_colors(caret.is_primary));
             sp.bg_pad = if style.proportional {
                 PROPORTIONAL_CARET_PAD
@@ -290,9 +371,19 @@ pub(crate) fn compose_row(
         }
     }
 
-    // 5. Inserted text: pad cell, preedit, bar carets.
+    // 5. Inserted text: badges, pad cell, preedit, bar carets.
     for (range, kind) in &placed {
         match kind {
+            InsertKind::Badge(i) => {
+                let (fg, bg) = badge_colors(theme, &row.badges[*i].kind);
+                spans.push(
+                    span(range.start, range.end)
+                        .color(fg)
+                        .weight(600.0)
+                        .size((base_size * 0.78).max(9.0)),
+                );
+                boxes.push((range.clone(), SpanBox::new().bg(bg).pad_x(5.0, 5.0)));
+            }
             InsertKind::Pad => {
                 let mut sp = span(range.start, range.end);
                 sp.bg = pad_bg;
@@ -320,8 +411,10 @@ pub(crate) fn compose_row(
         .conceal
         .iter()
         .filter(|c| c.start < c.end)
-        .map(|c| {
-            let (s, e) = map.range(clamp(c.start), clamp(c.end));
+        .map(|c| (c.start, c.end))
+        .chain(badge_conceal)
+        .map(|(cs, ce)| {
+            let (s, e) = map.range(clamp(cs), clamp(ce));
             s..e
         })
         .filter(|r| r.start < r.end)
@@ -332,8 +425,33 @@ pub(crate) fn compose_row(
         spans,
         conceal,
         strikes,
+        boxes,
         map: back,
     }
+}
+
+/// `o` clamped into `text` on a character boundary.
+fn clamp_to(text: &str, o: usize) -> usize {
+    ceil_char_boundary(text, o.min(text.len()))
+}
+
+/// Text and chip colours of an Org badge: overdue in the error tone, today in the caret's
+/// amber, the near future in the accent, logged dates and tags neutral.
+fn badge_colors(t: &Theme, kind: &BadgeKind) -> (Color, Color) {
+    let tone = match kind {
+        BadgeKind::RelativeDate {
+            relative, active, ..
+        } => match relative {
+            RelativeDay::Overdue(_) => t.error,
+            RelativeDay::Today if *active => t.warning,
+            RelativeDay::Today | RelativeDay::Tomorrow | RelativeDay::InDays(_) if *active => {
+                t.accent
+            }
+            _ => t.muted,
+        },
+        BadgeKind::Tag { .. } => t.muted,
+    };
+    (tone, tone.alpha(if t.dark { 0.16 } else { 0.12 }))
 }
 
 /// The composed-text byte offset of authored `offset` on this row, for pointer mapping.
@@ -347,30 +465,17 @@ pub(crate) fn display_offset(row: &RowSpec, offset: usize) -> usize {
 mod tests {
     use super::*;
     use zeile_display::{
-        ConcealRange, DiagSeverity, GutterMark, InlineDiagnostic, RowCaret, RowKind, RowSelection,
-        StyledRun,
+        ConcealRange, DiagSeverity, InlineDiagnostic, RowBadge, RowCaret, RowSelection, StyledRun,
     };
 
     use crate::theme::ThemePalette;
 
     fn row(text: &str) -> RowSpec {
         RowSpec {
-            row_idx: 0,
-            source_line: 0,
-            source_byte_start: 0,
             source_byte_end: text.len(),
-            kind: RowKind::CodeLine,
             text: text.to_owned(),
-            runs: Vec::new(),
-            conceal: Vec::new(),
-            hanging_indent_px: 0.0,
-            font_scale: 1.0,
-            gutter: GutterMark::None,
-            diagnostics: Vec::new(),
-            carets: Vec::new(),
-            selections: Vec::new(),
             is_active: true,
-            ime_preedit: None,
+            ..RowSpec::default()
         }
     }
 
@@ -381,6 +486,8 @@ mod tests {
     const FOCUSED: CaretStyle = CaretStyle {
         focused: true,
         proportional: false,
+        layer: false,
+        badges: false,
     };
 
     #[test]
@@ -477,6 +584,7 @@ mod tests {
         let style = CaretStyle {
             focused: true,
             proportional: true,
+            ..FOCUSED
         };
         let c = compose_row(&r, &theme(), 15.5, style);
         assert_eq!(c.text, "a *live* line", "no text is inserted");
@@ -526,5 +634,92 @@ mod tests {
                 .iter()
                 .any(|s| s.start == 2 && s.bg == Some(theme().selection_secondary))
         );
+    }
+
+    #[test]
+    fn a_layered_caret_tints_only_its_glyph_and_inserts_no_bar() {
+        let t = theme();
+        let layered = CaretStyle {
+            layer: true,
+            ..FOCUSED
+        };
+        let mut r = row("fn main");
+        r.carets.push(RowCaret {
+            byte_offset: 3,
+            is_primary: true,
+            is_insert: false,
+        });
+        let c = compose_row(&r, &t, 13.0, layered);
+        let glyph = c.spans.last().unwrap();
+        assert_eq!((glyph.start, glyph.end), (3, 4));
+        assert_eq!(glyph.color, Some(t.on_caret));
+        assert_eq!(glyph.bg, None, "the layer paints the block");
+        r.carets[0].is_insert = true;
+        let c = compose_row(&r, &t, 13.0, layered);
+        assert_eq!(c.text, "fn main", "no hair space for a layered bar");
+        r.carets[0] = RowCaret {
+            byte_offset: 7,
+            is_primary: true,
+            is_insert: false,
+        };
+        assert_eq!(compose_row(&r, &t, 13.0, layered).text, "fn main");
+    }
+
+    #[test]
+    fn bracket_marks_are_bold_on_the_match_fill() {
+        let t = theme();
+        let mut r = row("f(x)");
+        r.bracket_marks = vec![1..2, 3..4];
+        let c = compose_row(&r, &t, 13.0, FOCUSED);
+        let marks: Vec<_> = c
+            .spans
+            .iter()
+            .filter(|s| s.bg == Some(t.bracket_match))
+            .collect();
+        assert_eq!(marks.len(), 2);
+        assert!(marks.iter().all(|s| s.weight == Some(700.0)));
+    }
+
+    #[test]
+    fn inline_code_gets_a_padded_chip_only_in_prose() {
+        let t = theme();
+        let mut r = row("run `cargo` now");
+        r.runs.push(StyledRun::new(5, 10, DisplayFace::InlineCode));
+        let prose = CaretStyle {
+            proportional: true,
+            ..FOCUSED
+        };
+        let c = compose_row(&r, &t, 15.5, prose);
+        assert_eq!(c.boxes.len(), 1);
+        assert_eq!(c.boxes[0].0, 5..10);
+        let mono = compose_row(&r, &t, 13.0, FOCUSED);
+        assert!(mono.boxes.is_empty());
+        assert!(mono.spans.iter().any(|s| s.bg == Some(t.raised)));
+    }
+
+    #[test]
+    fn org_badges_replace_their_source_with_a_chip() {
+        let t = theme();
+        let mut r = row("* Plan :work:");
+        r.badges.push(RowBadge {
+            range: 7..13,
+            kind: BadgeKind::Tag {
+                name: "work".into(),
+            },
+        });
+        let raw = compose_row(&r, &t, 15.5, FOCUSED);
+        assert_eq!(raw.text, "* Plan :work:", "no chips without badge support");
+        let chips = CaretStyle {
+            proportional: true,
+            badges: true,
+            ..FOCUSED
+        };
+        let c = compose_row(&r, &t, 15.5, chips);
+        assert_eq!(c.text, "* Plan work:work:");
+        assert_eq!(c.boxes.len(), 1);
+        assert_eq!(c.boxes[0].0, 7..11);
+        assert_eq!(c.conceal, vec![11..17]);
+        // A click on the chip lands on the badge's source start.
+        assert_eq!(c.map.row_offset(9), 7);
     }
 }
