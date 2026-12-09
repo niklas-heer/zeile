@@ -8,8 +8,8 @@ use std::ops::Range;
 use std::path::Path;
 
 use zeile_core::{
-    BufferId, ByteOffset, CommandId, KeyInput, LanguageId, LineIdx, SelectionRange, SelectionSet,
-    Workspace,
+    BufferId, ByteOffset, CommandId, KeyInput, LanguageId, LineIdx, LogicalKey, ProjectionKind,
+    SelectionRange, SelectionSet, Workspace,
 };
 use zeile_protocol::{Action, GitDiff, GitFileStatus, GitStatusEntry};
 use zeile_services::{LspDiagnosticItem, SyntaxEngine, compute_gutter_diff};
@@ -18,7 +18,15 @@ use crate::controller::Controller;
 use crate::convert;
 
 /// Scene names accepted by `--scene`.
-pub const SCENES: &[&str] = &["code", "markdown", "git", "palette", "stress"];
+pub const SCENES: &[&str] = &[
+    "code",
+    "markdown",
+    "git",
+    "palette",
+    "stress",
+    "themes",
+    "inspector",
+];
 
 pub const SAMPLE_RUST: &str = r#"//! A tiny line-oriented config parser.
 
@@ -151,6 +159,8 @@ pub fn apply(c: &mut Controller, name: &str) {
         "git" => git(c),
         "palette" => palette(c),
         "stress" => stress(c),
+        "themes" => themes(c),
+        "inspector" => inspector(c),
         other => c.ws.set_status(
             zeile_core::Severity::Error,
             format!(
@@ -176,6 +186,8 @@ fn reset(c: &mut Controller) {
     c.overlay = None;
     c.prompt = None;
     c.source = None;
+    c.inspector = crate::inspector::InspectorState::default();
+    c.plugins.set_record_all_runs(false);
     // Fresh plugin state, so a scene looks the same however often it is applied.
     for (name, _) in zeile_protocol::BUILTIN_PLUGINS {
         c.plugins.unload(name);
@@ -428,4 +440,96 @@ fn stress(c: &mut Controller) {
     );
     c.goto(target, 4);
     c.ws.set_status(zeile_core::Severity::Info, "stress buffer: 100,000 lines");
+}
+
+/// Split view (Rust left, rich Markdown right) under the live theme picker, previewing
+/// Catppuccin Mocha across the whole workspace.
+fn themes(c: &mut Controller) {
+    let lines = SAMPLE_RUST.lines().count() + 1;
+    let id = open_highlighted(
+        c,
+        SceneBuffer::File("src/config.rs"),
+        SAMPLE_RUST,
+        LanguageId::Rust,
+        0..lines,
+    );
+    git_gutter(c, id, &sample_base());
+    sample_diagnostic(c, id);
+    select(&mut c.ws, "fn parse_line");
+    c.ws.execute_command(CommandId::SplitVertical);
+    let md_lines = SAMPLE_MARKDOWN.lines().count() + 1;
+    open_highlighted(
+        c,
+        SceneBuffer::Scratch("welcome.md"),
+        SAMPLE_MARKDOWN,
+        LanguageId::Markdown,
+        0..md_lines,
+    );
+    c.ws.active_pane_mut().projection = ProjectionKind::MarkdownRich;
+    c.ws.execute_command(CommandId::FocusLeft);
+    c.note_focus();
+    c.open_theme_picker();
+    // Walk the selection down to Catppuccin Mocha: every step previews live.
+    for _ in 0..8 {
+        let on_mocha = c.theme_id == "catppuccin-mocha";
+        if on_mocha {
+            break;
+        }
+        let _ = c.overlay_key(KeyInput::new(LogicalKey::Down));
+    }
+}
+
+/// `config.rs` with a populated key trace, every view run recorded, a verified replay, and
+/// the inspector open on its Plugins tab.
+fn inspector(c: &mut Controller) {
+    let lines = SAMPLE_RUST.lines().count() + 1;
+    let id = open_highlighted(
+        c,
+        SceneBuffer::File("src/config.rs"),
+        SAMPLE_RUST,
+        LanguageId::Rust,
+        0..lines,
+    );
+    git_gutter(c, id, &sample_base());
+    sample_diagnostic(c, id);
+    select(&mut c.ws, "match raw.trim()");
+    c.note_focus();
+    c.plugins.set_record_all_runs(true);
+    // Realistic keystrokes: open and dismiss the file picker, move, then open the inspector.
+    let typed = [
+        KeyInput::char(' '),
+        KeyInput::char('f'),
+        KeyInput::new(LogicalKey::Escape),
+        KeyInput::char('j'),
+        KeyInput::char('j'),
+        KeyInput::char('w'),
+        KeyInput::char('b'),
+    ];
+    for key in typed {
+        zeile_ui_rune::EditorHost::handle_key(c, key);
+    }
+    for name in ["outline", "diagnostics", "git_status"] {
+        let _ = c.render_view(name);
+    }
+    let _ = c.render_view("outline");
+    let recorded = c
+        .plugins
+        .recent_replays()
+        .into_iter()
+        .find(|r| r.plugin == "outline" && r.has_transcript)
+        .map(|r| r.id);
+    for key in [
+        KeyInput::char(' '),
+        KeyInput::char('h'),
+        KeyInput::char('d'),
+    ] {
+        zeile_ui_rune::EditorHost::handle_key(c, key);
+    }
+    if !c.inspector_open() {
+        c.open_inspector(None);
+    }
+    if let Some(id) = recorded {
+        c.verify_replay(id);
+    }
+    c.open_inspector(Some(crate::inspector::InspectorTab::Plugins));
 }

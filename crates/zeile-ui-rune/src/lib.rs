@@ -21,8 +21,9 @@ mod view;
 
 pub use host::{
     CapabilityPrompt, ChromeInfo, CompletionOverlay, CompletionRow, ConflictBanner, EditorHost,
-    HoverCard, LaunchSpec, PickerKind, PickerOverlay, PickerRow, PromptOverlay, QuitConfirm,
-    SearchOverlay, SearchRow, SidebarPanel, UiCommand, UiOverlay, UiWaker, VmTelemetry,
+    HoverCard, KeymapPickerOverlay, KeymapRow, LaunchSpec, PickerKind, PickerOverlay, PickerRow,
+    PromptOverlay, QuitConfirm, SearchOverlay, SearchRow, SidebarPanel, ThemePickerOverlay,
+    ThemeRow, UiCommand, UiOverlay, UiWaker, VmTelemetry,
 };
 pub use keys::key_inputs;
 pub use simple::SimpleHost;

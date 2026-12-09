@@ -1,6 +1,7 @@
 //! Theme colors as plain sRGB hex values, and their conversion to Rune's linear colors.
 
 use rune::{Color, Span};
+use zeile_display::ThemePalette as DisplayPalette;
 use zeile_display::{BgKind, DiagSeverity, DisplayFace, GutterMark, UnderlineKind};
 use zeile_protocol::Face;
 
@@ -130,15 +131,190 @@ impl ThemePalette {
         }
     }
 
-    /// The palette for a theme name from `config.mr` (`light` or anything else for dark).
+    /// The palette for a theme name from `config.mr`: a built-in theme by id, display name,
+    /// or alias, else the default light or dark palette.
     #[must_use]
     pub fn named(name: &str) -> Self {
+        if let Some(p) = zeile_display::builtin_theme_by_name(name) {
+            return Self::from_display_palette(&p);
+        }
         if name.to_ascii_lowercase().contains("light") {
             Self::light()
         } else {
             Self::dark()
         }
     }
+
+    /// Maps a catalog palette (`#RRGGBB` strings) onto every UI tone, deriving the secondary
+    /// ones (active line, washes, dim text, heading) from the 16 base colors so dark and
+    /// light palettes both keep clean contrast. Unparseable colors fall back to the default
+    /// dark or light palette's value.
+    #[must_use]
+    pub fn from_display_palette(p: &DisplayPalette) -> Self {
+        let dark = !p.is_light;
+        let base = if dark { Self::dark() } else { Self::light() };
+        let bg = hex(&p.bg, base.bg);
+        let elevated = hex(&p.bg_elevated, base.surface_alt);
+        let panel = hex(&p.bg_panel, base.surface);
+        let selection = hex(&p.bg_selection, base.selection);
+        let border = hex(&p.border, base.border);
+        let fg = hex(&p.fg, base.text);
+        let muted = hex(&p.fg_muted, base.muted);
+        let accent = hex(&p.accent, base.accent);
+        let caret = hex(&p.caret, base.caret);
+        let green = hex(&p.green, base.success);
+        let yellow = hex(&p.yellow, base.warning);
+        let red = hex(&p.red, base.error);
+        let blue = hex(&p.blue, base.function);
+        let purple = hex(&p.purple, base.keyword);
+        let cyan = hex(&p.cyan, base.info);
+        let orange = hex(&p.orange, base.number);
+        // Contrast floors: syntax and status colors stay readable on the canvas, accents
+        // and the caret stand out on both canvas and panels, and secondary text never fades
+        // into the background (Catppuccin Latte's yellow, Kanagawa Lotus's muted text).
+        let syntax = |c: u32| ensure_contrast_srgb(c, bg, SYNTAX_FLOOR);
+        let both = |c: u32, min: f32| {
+            let c = ensure_contrast_srgb(ensure_contrast_srgb(c, bg, min), panel, min);
+            ensure_contrast_srgb(c, bg, min)
+        };
+        let green = syntax(green);
+        let yellow = syntax(yellow);
+        let red = syntax(red);
+        let blue = syntax(blue);
+        let purple = syntax(purple);
+        let cyan = syntax(cyan);
+        let orange = syntax(orange);
+        let accent = both(accent, ACCENT_FLOOR);
+        let caret = ensure_contrast_srgb(caret, bg, ACCENT_FLOOR);
+        let muted = both(muted, SECONDARY_FLOOR);
+        let dim = both(mix(muted, bg, 0.3), SECONDARY_FLOOR);
+        let comment = ensure_contrast_srgb(mix(muted, bg, 0.08), bg, SECONDARY_FLOOR);
+        let attribute = syntax(mix(yellow, orange, 0.5));
+        // The selection fill must separate from the canvas without swallowing the text.
+        let selection = ensure_contrast_srgb(selection, bg, SELECTION_FLOOR);
+        // Washes are stronger on light backgrounds, where tinted surfaces read paler.
+        let wash = if dark { 0.17 } else { 0.2 };
+        // Pills and buttons need a surface that separates from both the panel and the canvas.
+        let surface_alt = if contrast(elevated, panel) < 1.08 {
+            mix(elevated, fg, if dark { 0.06 } else { 0.05 })
+        } else {
+            elevated
+        };
+        // A hairline that is never invisible against the panels it separates.
+        let border = if contrast(border, panel) < 1.12 {
+            mix(border, fg, if dark { 0.1 } else { 0.12 })
+        } else {
+            border
+        };
+        Self {
+            dark,
+            bg,
+            surface: panel,
+            surface_alt,
+            border,
+            active_row: mix(bg, fg, if dark { 0.045 } else { 0.04 }),
+            selection,
+            selection_secondary: mix(selection, bg, 0.45),
+            text: fg,
+            muted,
+            dim,
+            accent,
+            caret,
+            caret_secondary: mix(caret, bg, 0.4),
+            success: green,
+            warning: yellow,
+            error: red,
+            info: cyan,
+            keyword: purple,
+            type_: yellow,
+            function: blue,
+            string: green,
+            comment,
+            number: orange,
+            macro_: cyan,
+            attribute,
+            operator: cyan,
+            heading: if dark {
+                mix(fg, 0xffffff, 0.3)
+            } else {
+                mix(fg, 0x000000, 0.3)
+            },
+            link: blue,
+            code_fg: mix(red, purple, 0.35),
+            code_bg: mix(elevated, fg, if dark { 0.05 } else { 0.04 }),
+            diff_add_bg: mix(bg, green, wash),
+            diff_del_bg: mix(bg, red, wash),
+            diff_mod_bg: mix(bg, yellow, wash),
+            search_bg: mix(bg, yellow, if dark { 0.32 } else { 0.42 }),
+        }
+    }
+}
+
+/// Minimum WCAG contrast of syntax and status colors on the editor canvas.
+pub(crate) const SYNTAX_FLOOR: f32 = 3.8;
+/// Minimum contrast of the accent (canvas and panels) and the caret (canvas).
+pub(crate) const ACCENT_FLOOR: f32 = 3.2;
+/// Minimum contrast of muted and dim text on the canvas and panels.
+pub(crate) const SECONDARY_FLOOR: f32 = 3.0;
+/// Minimum contrast between the selection fill and the canvas, so a selection is visible.
+pub(crate) const SELECTION_FLOOR: f32 = 1.25;
+
+/// `fg` nudged until its WCAG contrast on `bg` reaches `min_ratio`: darkened toward black
+/// on a light background, lightened toward white on a dark one, in small sRGB steps so the
+/// hue survives. Colors that already meet the floor come back unchanged.
+#[must_use]
+pub(crate) fn ensure_contrast_srgb(fg: u32, bg: u32, min_ratio: f32) -> u32 {
+    if contrast(fg, bg) >= min_ratio {
+        return fg;
+    }
+    // Move toward whichever extreme can separate further from this background.
+    let target = if contrast(0x000000, bg) >= contrast(0xffffff, bg) {
+        0x000000
+    } else {
+        0xffffff
+    };
+    let mut t = 0.0_f32;
+    while t < 1.0 {
+        t = (t + 0.02).min(1.0);
+        let c = mix(fg, target, t);
+        if contrast(c, bg) >= min_ratio {
+            return c;
+        }
+    }
+    target
+}
+
+/// `#RRGGBB` as `0xRRGGBB`, or `fallback` when it does not parse.
+fn hex(color: &str, fallback: u32) -> u32 {
+    zeile_display::parse_hex_rgb(color).map_or(fallback, |(r, g, b)| {
+        (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
+    })
+}
+
+/// Interpolates two `0xRRGGBB` colors channel by channel in sRGB; `t = 0` is `a`.
+#[must_use]
+pub(crate) fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |shift: u32| {
+        let x = ((a >> shift) & 0xff) as f32;
+        let y = ((b >> shift) & 0xff) as f32;
+        ((x + (y - x) * t).round() as u32).min(255) << shift
+    };
+    ch(16) | ch(8) | ch(0)
+}
+
+/// WCAG relative luminance of `0xRRGGBB`.
+fn luminance(c: u32) -> f32 {
+    let l = lin(c);
+    0.2126 * l.r + 0.7152 * l.g + 0.0722 * l.b
+}
+
+/// WCAG contrast ratio of two `0xRRGGBB` colors.
+#[must_use]
+pub(crate) fn contrast(a: u32, b: u32) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
 }
 
 impl Default for ThemePalette {
@@ -204,6 +380,27 @@ pub(crate) struct Theme {
     pub diff_del_bg: Color,
     pub diff_mod_bg: Color,
     pub search_bg: Color,
+    /// Drop shadows under floating cards.
+    pub shadow: Color,
+    /// The dimming layer behind modal overlays.
+    pub scrim: Color,
+    /// Text drawn on an `accent` fill.
+    pub on_accent: Color,
+    /// Text drawn on a `success` fill.
+    pub on_success: Color,
+    /// Text drawn on a `warning` fill.
+    pub on_warning: Color,
+    /// Text drawn on a `keyword` fill.
+    pub on_keyword: Color,
+}
+
+/// Whichever of `bg` or `text` reads better on `fill`.
+fn on_fill(p: &ThemePalette, fill: u32) -> Color {
+    if contrast(fill, p.bg) >= contrast(fill, p.text) {
+        lin(p.bg)
+    } else {
+        lin(p.text)
+    }
 }
 
 impl Theme {
@@ -244,6 +441,12 @@ impl Theme {
             diff_del_bg: lin(p.diff_del_bg),
             diff_mod_bg: lin(p.diff_mod_bg),
             search_bg: lin(p.search_bg),
+            shadow: Color::BLACK.alpha(if p.dark { 0.5 } else { 0.16 }),
+            scrim: Color::BLACK.alpha(if p.dark { 0.45 } else { 0.2 }),
+            on_accent: on_fill(p, p.accent),
+            on_success: on_fill(p, p.success),
+            on_warning: on_fill(p, p.warning),
+            on_keyword: on_fill(p, p.keyword),
         }
     }
 
@@ -365,9 +568,110 @@ mod tests {
         assert_eq!(lin(0x000000).b, 0.0);
     }
 
+    fn display(id: &str) -> ThemePalette {
+        ThemePalette::from_display_palette(&zeile_display::builtin_theme_by_name(id).unwrap())
+    }
+
+    #[test]
+    fn every_builtin_converts_with_legible_tones() {
+        for p in zeile_display::builtin_themes() {
+            let t = ThemePalette::from_display_palette(&p);
+            assert_eq!(t.dark, !p.is_light, "{}", p.id);
+            assert!(contrast(t.text, t.bg) >= 4.5, "{} text", p.id);
+            assert!(contrast(t.border, t.surface) >= 1.08, "{} border", p.id);
+            assert_ne!(t.active_row, t.bg, "{} active line", p.id);
+            assert_ne!(t.diff_add_bg, t.bg, "{} diff wash", p.id);
+        }
+    }
+
+    #[test]
+    fn ensure_contrast_darkens_on_light_and_lightens_on_dark() {
+        // Catppuccin Latte's yellow on its base is about 2.3:1.
+        let latte_yellow = 0xdf8e1d;
+        let latte_bg = 0xeff1f5;
+        assert!(contrast(latte_yellow, latte_bg) < 3.0);
+        let fixed = ensure_contrast_srgb(latte_yellow, latte_bg, 3.8);
+        assert!(contrast(fixed, latte_bg) >= 3.8);
+        assert!(luminance(fixed) < luminance(latte_yellow), "darkened");
+        let dark = ensure_contrast_srgb(0x303040, 0x1e1e2e, 3.0);
+        assert!(contrast(dark, 0x1e1e2e) >= 3.0);
+        assert!(luminance(dark) > luminance(0x303040), "lightened");
+        // Already legible colors are untouched.
+        assert_eq!(ensure_contrast_srgb(0xffffff, 0x000000, 4.5), 0xffffff);
+    }
+
+    #[test]
+    fn every_builtin_meets_its_contrast_floors() {
+        let themes = zeile_display::builtin_themes();
+        assert_eq!(themes.len(), 42);
+        let (mut dark, mut light) = (0, 0);
+        for p in themes {
+            let t = ThemePalette::from_display_palette(&p);
+            if t.dark {
+                dark += 1;
+            } else {
+                light += 1;
+            }
+            let id = &p.id;
+            let check = |name: &str, fg: u32, bg: u32, min: f32| {
+                let ratio = contrast(fg, bg);
+                assert!(
+                    ratio >= min,
+                    "{id}: {name} {fg:06x} on {bg:06x} is {ratio:.2}:1, below {min}:1"
+                );
+            };
+            check("fg", t.text, t.bg, 4.5);
+            check("dim", t.dim, t.bg, SECONDARY_FLOOR);
+            check("dim/panel", t.dim, t.surface, SECONDARY_FLOOR);
+            check("muted", t.muted, t.bg, SECONDARY_FLOOR);
+            check("muted/panel", t.muted, t.surface, SECONDARY_FLOOR);
+            check("caret", t.caret, t.bg, ACCENT_FLOOR);
+            check("accent", t.accent, t.bg, ACCENT_FLOOR);
+            check("accent/panel", t.accent, t.surface, ACCENT_FLOOR);
+            for (name, c) in [
+                ("ty", t.type_),
+                ("string", t.string),
+                ("keyword", t.keyword),
+                ("func", t.function),
+                ("number", t.number),
+                ("attr", t.attribute),
+                ("error", t.error),
+                ("warning", t.warning),
+                ("info", t.info),
+            ] {
+                check(name, c, t.bg, SYNTAX_FLOOR);
+            }
+            check("selection", t.selection, t.bg, SELECTION_FLOOR);
+            // Text stays readable on top of the selection.
+            check("fg/selection", t.text, t.selection, 3.0);
+        }
+        assert!(dark > 0 && light > 0, "{dark} dark, {light} light");
+    }
+
+    #[test]
+    fn catppuccin_mocha_maps_its_base_colors() {
+        let t = display("catppuccin-mocha");
+        assert!(t.dark);
+        assert_eq!(t.bg, 0x1e1e2e);
+        let latte = display("catppuccin-latte");
+        assert!(!latte.dark);
+        assert!(contrast(latte.text, latte.bg) >= 4.5);
+        // Washes stay between the canvas and the tint.
+        assert_ne!(latte.diff_del_bg, latte.bg);
+    }
+
+    #[test]
+    fn mix_interpolates_channels() {
+        assert_eq!(mix(0x000000, 0xffffff, 0.5), 0x808080);
+        assert_eq!(mix(0x102030, 0x102030, 0.7), 0x102030);
+        assert_eq!(mix(0xff0000, 0x0000ff, 0.0), 0xff0000);
+    }
+
     #[test]
     fn named_theme_picks_light_or_dark() {
         assert!(!ThemePalette::named("zeile-light").dark);
         assert!(ThemePalette::named("tokyonight").dark);
+        assert!(!ThemePalette::named("my-light-custom").dark);
+        assert!(ThemePalette::named("unknown").dark);
     }
 }

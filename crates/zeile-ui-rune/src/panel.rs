@@ -96,10 +96,26 @@ fn node(
                         text(n.detail.clone())
                             .font(TextStyle::new(11.0, 500.0))
                             .color(t.muted)
-                            .nowrap(),
+                            .min_w(0.0)
+                            .truncate(),
                     ),
             )
             .child(el().w_full().h(1.0).fill(t.border))
+            .children(children(t, plugin, doc, idx, depth, budget)),
+        // A heading-faced section (an inspector plugin card) keeps its own casing and reads
+        // as a title; others are small uppercase group labels.
+        NodeKind::Section if n.face == zeile_protocol::Face::Heading => col()
+            .w_full()
+            .pt(8.0)
+            .gap(6.0)
+            .child(
+                text(n.text.clone())
+                    .font(TextStyle::new(13.0, 700.0))
+                    .color(t.text)
+                    .w_full()
+                    .min_w(0.0)
+                    .truncate(),
+            )
             .children(children(t, plugin, doc, idx, depth, budget)),
         NodeKind::Section => col()
             .w_full()
@@ -114,11 +130,37 @@ fn node(
                     .truncate(),
             )
             .children(children(t, plugin, doc, idx, depth, budget)),
-        NodeKind::Row => row().w_full().gap(6.0).children(
-            children(t, plugin, doc, idx, depth, budget)
-                .into_iter()
-                .map(|c| col().grow(1.0).min_w(0.0).child(c)),
-        ),
+        // Badges keep their natural width; everything else shares the rest. A row of only
+        // badges wraps, so capability lists never overflow the sidebar.
+        NodeKind::Row => {
+            let kinds: Vec<Option<NodeKind>> = n
+                .children
+                .iter()
+                .map(|&c| doc.nodes.get(c).map(|k| k.kind))
+                .collect();
+            let all_badges = !kinds.is_empty() && kinds.iter().all(|k| *k == Some(NodeKind::Badge));
+            let all_buttons =
+                !kinds.is_empty() && kinds.iter().all(|k| *k == Some(NodeKind::Button));
+            let has_metric = kinds.contains(&Some(NodeKind::Metric));
+            let built = children(t, plugin, doc, idx, depth, budget);
+            let mut r = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(if all_buttons { 4.0 } else { 6.0 });
+            if !has_metric {
+                r = r.center_y();
+            }
+            if all_badges {
+                r = r.flex_wrap().gaps(5.0, 5.0);
+            }
+            r.children(built.into_iter().zip(kinds).map(|(c, kind)| {
+                if kind == Some(NodeKind::Badge) {
+                    el().min_w(0.0).shrink().child(c)
+                } else {
+                    col().grow(1.0).min_w(0.0).child(c)
+                }
+            }))
+        }
         NodeKind::Col => col()
             .w_full()
             .min_w(0.0)
@@ -127,6 +169,7 @@ fn node(
         NodeKind::Text => text(n.text.clone())
             .font(TextStyle::new(12.0, 400.0))
             .color(tone)
+            .min_w(0.0)
             .wrap(),
         NodeKind::Metric => col()
             .grow(1.0)
@@ -152,9 +195,9 @@ fn node(
         NodeKind::Button => row()
             .w_full()
             .min_w(0.0)
-            .px(10.0)
+            .px(8.0)
             .py(6.0)
-            .gap(8.0)
+            .gap(6.0)
             .radius(7.0)
             .center_y()
             .clip_x()
@@ -164,7 +207,7 @@ fn node(
             .child(
                 text(n.text.clone())
                     .font(TextStyle::new(12.0, 550.0))
-                    .color(if n.active { t.bg } else { t.text })
+                    .color(if n.active { t.on_accent } else { t.text })
                     .grow(1.0)
                     .shrink()
                     .min_w(0.0)
@@ -173,14 +216,20 @@ fn node(
             .children((!n.detail.is_empty()).then(|| {
                 text(n.detail.clone())
                     .font(TextStyle::new(10.5, 500.0).mono())
-                    .color(if n.active { t.bg } else { t.muted })
-                    .nowrap()
+                    .color(if n.active { t.on_accent } else { t.muted })
+                    .min_w(0.0)
+                    .truncate()
             })),
+        // A crisp tonal pill: tinted fill, a hairline of the same tone, never wider than
+        // its row.
         NodeKind::Badge => el()
+            .min_w(0.0)
             .px(7.0)
             .py(2.0)
             .radius(9.0)
-            .fill(tone.alpha(0.16))
+            .fill(tone.alpha(if t.dark { 0.16 } else { 0.13 }))
+            .border(1.0, tone.alpha(0.32))
+            .clip_x()
             .child(
                 text(if n.detail.is_empty() {
                     n.text.clone()
@@ -188,9 +237,62 @@ fn node(
                     format!("{} {}", n.text, n.detail)
                 })
                 .font(TextStyle::new(10.5, 650.0))
-                .color(tone),
+                .color(tone)
+                .min_w(0.0)
+                .truncate(),
             ),
-        NodeKind::Divider => el().w_full().h(1.0).fill(t.border),
+        NodeKind::Divider => el().w_full().h(1.0).my(2.0).fill(t.border.alpha(0.8)),
+        // Label left, detail right, then a rounded track with a tonal fill.
+        NodeKind::Meter => {
+            let frac = n.meter_fraction().clamp(0.0, 1.0);
+            let fill_tone = if n.face == zeile_protocol::Face::Default {
+                t.accent
+            } else {
+                tone
+            };
+            let mut track = el()
+                .w_full()
+                .h(6.0)
+                .radius(3.0)
+                .fill(t.border.alpha(if t.dark { 0.7 } else { 0.55 }))
+                .clip_rounded(3.0);
+            if frac > 0.0 {
+                track = track.child(
+                    el().w_frac(frac.max(0.02))
+                        .h(6.0)
+                        .radius(3.0)
+                        .fill(fill_tone),
+                );
+            }
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(5.0)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(n.text.clone())
+                                .font(TextStyle::new(11.5, 600.0))
+                                .color(t.text)
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .children((!n.detail.is_empty()).then(|| {
+                            text(n.detail.clone())
+                                .font(TextStyle::new(10.5, 500.0).mono())
+                                .color(t.muted)
+                                .min_w(0.0)
+                                .truncate()
+                        })),
+                )
+                .child(track)
+        }
     };
     let mut built = built.key(key).motion(motion::SNAPPY);
     if let Some(f) = press {
@@ -215,5 +317,30 @@ mod tests {
             nodes: vec![header],
         };
         let _ = render_document(&t, "outline", &doc);
+    }
+
+    #[test]
+    fn meters_badges_and_dividers_render_for_any_numbers() {
+        let t = Theme::from_palette(&ThemePalette::light());
+        let mut col = UiNode::new("c", NodeKind::Col);
+        col.children = vec![1, 2, 3, 4];
+        let doc = UiDocument {
+            roots: vec![0],
+            nodes: vec![
+                col,
+                UiNode::meter(
+                    "m",
+                    "fuel",
+                    3_700,
+                    1_000_000,
+                    "163µs",
+                    zeile_protocol::Face::Accent,
+                ),
+                UiNode::meter("over", "over", 9, 3, "", zeile_protocol::Face::Error),
+                UiNode::badge("b", "Running", zeile_protocol::Face::Success),
+                UiNode::divider("d"),
+            ],
+        };
+        let _ = render_document(&t, "inspector", &doc);
     }
 }

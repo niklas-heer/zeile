@@ -138,6 +138,12 @@ pub enum UiCommand {
     OpenGlobalSearch,
     OpenCommandPalette,
     OpenBufferPicker,
+    /// The live theme picker.
+    OpenThemePicker,
+    /// The keymap home picker (Helix, Neovim, Emacs, Doom).
+    OpenKeymapPicker,
+    /// Toggle the plugin, extension, and config inspector in the sidebar.
+    OpenInspector,
     ReloadPlugins,
     ReloadConfig,
     /// A plugin panel button or item.
@@ -172,8 +178,11 @@ pub struct ChromeInfo {
     pub telemetry: Option<VmTelemetry>,
     /// Language server state, e.g. `rust-analyzer ready`.
     pub lsp_status: Option<String>,
-    /// Plugins whose generated buffers are open (highlights their toggle buttons).
+    /// Plugins whose generated buffers are open (highlights their toggle buttons). The
+    /// inspector counts as `inspector` while it is in the sidebar.
     pub open_plugins: Vec<String>,
+    /// Display name of the active theme, e.g. `Catppuccin Mocha`.
+    pub theme_name: String,
 }
 
 /// Cost of the last Morrow plugin run.
@@ -205,6 +214,57 @@ pub enum UiOverlay {
     Completion(CompletionOverlay),
     /// A one-line text prompt (rename symbol, commit message).
     Prompt(PromptOverlay),
+    /// The live theme picker: moving the selection previews the theme.
+    ThemePicker(ThemePickerOverlay),
+    /// The keymap home picker.
+    KeymapPicker(KeymapPickerOverlay),
+}
+
+/// The live theme picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThemePickerOverlay {
+    pub query: String,
+    pub rows: Vec<ThemeRow>,
+    pub selected: usize,
+    /// e.g. `42 themes · 2 custom`.
+    pub status: String,
+}
+
+/// One theme in the picker.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThemeRow {
+    pub id: String,
+    pub name: String,
+    /// Family tag, e.g. `Catppuccin` or `Custom`.
+    pub family: String,
+    pub is_light: bool,
+    pub is_custom: bool,
+    /// The theme committed before the picker opened (or the one now active).
+    pub active: bool,
+    /// `[bg, accent, green, purple, yellow]` as `0xRRGGBB`.
+    pub swatches: [u32; 5],
+    /// Byte ranges of `name` that matched the query.
+    pub matched: Vec<(usize, usize)>,
+}
+
+/// The keymap home picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeymapPickerOverlay {
+    pub rows: Vec<KeymapRow>,
+    pub selected: usize,
+}
+
+/// One keymap home.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeymapRow {
+    /// `Helix`, `Neovim`, `Emacs`, `Doom Emacs`.
+    pub label: String,
+    /// `HELIX`, `NVIM`, `EMACS`, `DOOM`.
+    pub badge: String,
+    pub description: String,
+    /// Signature chords, e.g. `["space f", "x", "g d"]`.
+    pub chords: Vec<String>,
+    pub active: bool,
 }
 
 /// A one-line text prompt.
@@ -244,6 +304,8 @@ pub struct PickerRow {
     pub detail: String,
     /// A key hint shown at the right, such as `space f`.
     pub hint: String,
+    /// A category pill shown before the hint, such as `Theme` or `LSP`.
+    pub category: String,
     /// Byte ranges of `label` that matched the query.
     pub matched: Vec<(usize, usize)>,
 }

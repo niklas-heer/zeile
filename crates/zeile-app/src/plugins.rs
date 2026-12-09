@@ -20,6 +20,7 @@ use zeile_ui_rune::{SidebarPanel, VmTelemetry};
 
 use crate::controller::Controller;
 use crate::convert;
+use crate::inspector::INSPECTOR;
 
 /// Work items (`work` runs) one user action may cause in total, across `work` →
 /// `WorkDone` → `work` chains, so a plugin can never fan out without bound.
@@ -227,7 +228,7 @@ impl Controller {
     }
 
     /// Renders the plugin's view and returns it, tracking failures for backoff.
-    fn render_view(&mut self, name: &str) -> Option<PluginView> {
+    pub(crate) fn render_view(&mut self, name: &str) -> Option<PluginView> {
         let inputs = self.view_inputs();
         let snap = self.snapshot();
         let result = self.plugins.refresh_view(name, &snap).cloned();
@@ -258,6 +259,10 @@ impl Controller {
     /// Re-renders a visible plugin when something it reads changed (and it is not backing
     /// off after a failure).
     pub(crate) fn refresh_plugin(&mut self, name: &str) {
+        if name == INSPECTOR {
+            self.refresh_inspector();
+            return;
+        }
         if let Some(gate) = self.view_gates.get(name) {
             if gate.inputs == Some(self.view_inputs()) {
                 return;
@@ -272,6 +277,10 @@ impl Controller {
     /// Re-renders a visible plugin into its buffer and sidebar panel unconditionally (its
     /// own state changed, or it was just approved).
     pub(crate) fn refresh_plugin_now(&mut self, name: &str) {
+        if name == INSPECTOR {
+            self.refresh_inspector();
+            return;
+        }
         if !self.plugin_visible(name) && self.plugin_buffer(name).is_none() {
             return;
         }
@@ -314,6 +323,10 @@ impl Controller {
 
     /// Shows a plugin's panel in the sidebar.
     pub(crate) fn show_sidebar(&mut self, name: &str) {
+        if name == INSPECTOR {
+            self.open_inspector(None);
+            return;
+        }
         if self.plugins.plugin(name).is_none() {
             self.status(Severity::Error, format!("no plugin named `{name}`"));
             return;
@@ -431,6 +444,10 @@ impl Controller {
 
     /// A panel button or item.
     pub(crate) fn plugin_action(&mut self, plugin: &str, action: Action) {
+        if plugin == INSPECTOR {
+            self.inspector_action(&action);
+            return;
+        }
         if wants_commit_message(&action) {
             self.open_commit_prompt(plugin);
             return;

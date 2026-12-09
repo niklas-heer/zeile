@@ -6,8 +6,12 @@ use rune::{Env, Ime, Key, KeyEvent, Mods, Runtime};
 use zeile_core::{
     DocumentText, GeneratedBuffer, GeneratedLine, Mode, ProjectionKind, TextDocument, Workspace,
 };
-use zeile_protocol::{Action, NodeKind, UiDocument, UiNode};
-use zeile_ui_rune::{EditorHost, LaunchSpec, SidebarPanel, SimpleHost, UiCommand, UiState};
+use zeile_protocol::{Action, Face, NodeKind, UiDocument, UiNode};
+use zeile_ui_rune::{
+    EditorHost, KeymapPickerOverlay, KeymapRow, LaunchSpec, PickerKind, PickerOverlay, PickerRow,
+    SidebarPanel, SimpleHost, ThemePalette, ThemePickerOverlay, ThemeRow, UiCommand, UiOverlay,
+    UiState,
+};
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
 
@@ -289,4 +293,219 @@ fn code_rows_hit_test_columns_exactly() {
         "{at} vs {}",
         line_start + 8
     );
+}
+
+// ----- Wave 2B: themes, pickers, inspector panel nodes ---------------------------------
+
+fn themed(id: &str) -> ThemePalette {
+    let p = zeile_display::builtin_theme_by_name(id).expect("built-in theme");
+    ThemePalette::from_display_palette(&p)
+}
+
+fn theme_rows() -> Vec<ThemeRow> {
+    zeile_display::builtin_themes()
+        .iter()
+        .take(16)
+        .enumerate()
+        .map(|(i, p)| ThemeRow {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            family: p.family.clone(),
+            is_light: p.is_light,
+            is_custom: false,
+            active: i == 0,
+            swatches: p.swatches().map(|c| {
+                let (r, g, b) = zeile_display::parse_hex_rgb(c).unwrap();
+                (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
+            }),
+            matched: Vec::new(),
+        })
+        .collect()
+}
+
+#[test]
+fn inspector_nodes_render_meters_badges_and_dividers() {
+    let doc = UiDocument {
+        roots: vec![0],
+        nodes: vec![
+            UiNode {
+                children: vec![1, 2, 3, 6],
+                ..UiNode::new("root", NodeKind::Col)
+            },
+            UiNode::meter(
+                "fuel",
+                "Fuel · view",
+                3_700,
+                1_000_000,
+                "163µs · 3.7k",
+                Face::Accent,
+            ),
+            UiNode::divider("rule"),
+            UiNode {
+                children: vec![4, 5],
+                ..UiNode::new("badges", NodeKind::Row)
+            },
+            UiNode::badge("running", "Running", Face::Success),
+            UiNode::badge(
+                "cap",
+                "a-very-long-capability-name-that-must-truncate",
+                Face::Warning,
+            ),
+            UiNode::meter("over", "Overfull", 50, 10, "", Face::Error),
+        ],
+    };
+    for palette in [themed("catppuccin-mocha"), themed("catppuccin-latte")] {
+        let mut host = SimpleHost::new(Workspace::with_text(RUST));
+        host.set_theme(palette, "Catppuccin");
+        host.set_sidebar(vec![SidebarPanel {
+            plugin: "inspector".into(),
+            title: "Inspector".into(),
+            document: doc.clone(),
+        }]);
+        let mut rt = runtime(host);
+        rt.frame(2.0 / 60.0);
+        for key in [
+            "inspector:fuel",
+            "inspector:rule",
+            "inspector:running",
+            "inspector:over",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} is laid out");
+        }
+        // Nothing in the sidebar is wider than the sidebar.
+        let sidebar = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("sidebar"))
+            .map(|e| e.rect)
+            .expect("sidebar");
+        let [sx, _, sw, _] = sidebar;
+        for key in ["inspector:fuel", "inspector:cap", "inspector:badges"] {
+            let [x, _, w, _] = rt
+                .elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("{key}"));
+            assert!(
+                x + w <= sx + sw + 0.5,
+                "{key} overflows: {x}+{w} > {sx}+{sw}"
+            );
+        }
+    }
+}
+
+#[test]
+fn light_and_dark_themes_paint_the_whole_frame() {
+    for (id, dark) in [
+        ("catppuccin-mocha", true),
+        ("catppuccin-latte", false),
+        ("tokyo-night", true),
+        ("zeile-light", false),
+    ] {
+        let palette = themed(id);
+        assert_eq!(palette.dark, dark, "{id}");
+        let mut ws = Workspace::new();
+        ws.open_document(doc_with_path(MARKDOWN, "notes.md"));
+        ws.active_pane_mut().projection = ProjectionKind::MarkdownRich;
+        let mut host = SimpleHost::new(ws);
+        host.set_theme(palette, id);
+        let mut rt = runtime(host);
+        rt.frame(2.0 / 60.0);
+        assert!(rt.find("p1r0").is_some(), "{id}: rows render");
+        assert!(rt.find("theme-badge").is_some(), "{id}: theme badge");
+        assert!(rt.find("keymap-badge").is_some(), "{id}: keymap badge");
+        assert!(rt.find("status-position").is_some(), "{id}: position");
+    }
+}
+
+#[test]
+fn status_badges_open_the_pickers() {
+    let mut rt = runtime(SimpleHost::new(Workspace::with_text(RUST)));
+    rt.click("keymap-badge");
+    rt.frame(2.0 / 60.0);
+    rt.click("theme-badge");
+    rt.frame(3.0 / 60.0);
+    rt.click("btn-inspect");
+    rt.frame(4.0 / 60.0);
+    let cmds = host(&rt).commands().to_vec();
+    assert!(cmds.contains(&UiCommand::OpenKeymapPicker), "{cmds:?}");
+    assert!(cmds.contains(&UiCommand::OpenThemePicker), "{cmds:?}");
+    assert!(cmds.contains(&UiCommand::OpenInspector), "{cmds:?}");
+}
+
+#[test]
+fn theme_picker_overlay_renders_swatches_and_picks_rows() {
+    let mut host = SimpleHost::new(Workspace::with_text(RUST));
+    host.set_theme(themed("catppuccin-mocha"), "Catppuccin Mocha");
+    host.set_overlay(Some(UiOverlay::ThemePicker(ThemePickerOverlay {
+        query: String::new(),
+        rows: theme_rows(),
+        selected: 2,
+        status: "42 themes".into(),
+    })));
+    let mut rt = runtime(host);
+    rt.frame(2.0 / 60.0);
+    assert!(rt.find("theme-picker-card").is_some());
+    assert!(rt.find("theme-row-0").is_some());
+    assert!(rt.find("theme-row-2").is_some());
+    rt.click("theme-row-3");
+    rt.frame(3.0 / 60.0);
+    assert!(
+        self::host(&rt)
+            .commands()
+            .contains(&UiCommand::OverlayPick(3)),
+        "{:?}",
+        self::host(&rt).commands()
+    );
+}
+
+#[test]
+fn keymap_picker_and_palette_pills_render() {
+    let rows = ["HELIX", "NVIM", "EMACS", "DOOM"]
+        .iter()
+        .enumerate()
+        .map(|(i, b)| KeymapRow {
+            label: (*b).to_owned(),
+            badge: (*b).to_owned(),
+            description: "a keymap home".into(),
+            chords: vec!["space f".into(), "x".into()],
+            active: i == 0,
+        })
+        .collect();
+    let mut host = SimpleHost::new(Workspace::with_text(RUST));
+    host.set_overlay(Some(UiOverlay::KeymapPicker(KeymapPickerOverlay {
+        rows,
+        selected: 1,
+    })));
+    let mut rt = runtime(host);
+    rt.frame(2.0 / 60.0);
+    assert!(rt.find("keymap-picker-card").is_some());
+    rt.click("keymap-row-3");
+    rt.frame(3.0 / 60.0);
+    assert!(
+        self::host(&rt)
+            .commands()
+            .contains(&UiCommand::OverlayPick(3))
+    );
+
+    let mut host = SimpleHost::new(Workspace::with_text(RUST));
+    host.set_theme(themed("catppuccin-latte"), "Catppuccin Latte");
+    host.set_overlay(Some(UiOverlay::Picker(PickerOverlay {
+        kind: PickerKind::Commands,
+        title: "Command palette".into(),
+        query: String::new(),
+        rows: vec![PickerRow {
+            label: "Theme picker".into(),
+            detail: "open_theme_picker".into(),
+            hint: "space t t".into(),
+            category: "Theme".into(),
+            matched: Vec::new(),
+        }],
+        selected: 0,
+        status: "1 items".into(),
+    })));
+    let mut rt = runtime(host);
+    rt.frame(2.0 / 60.0);
+    assert!(rt.find("picker-row-0").is_some());
 }

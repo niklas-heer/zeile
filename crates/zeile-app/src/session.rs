@@ -31,6 +31,13 @@ pub struct Session {
     pub files: Vec<SessionFile>,
     /// The file shown in the focused pane.
     pub active: Option<PathBuf>,
+    /// The theme picked interactively (theme picker or `:theme`); a `config.mr` reload
+    /// clears it so the config wins again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+    /// The keymap home picked interactively (keymap picker, palette, or `:keymap`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keymap: Option<String>,
 }
 
 impl Session {
@@ -60,6 +67,8 @@ impl Session {
             root: absolute(root),
             files,
             active: active.map(absolute),
+            theme: None,
+            keymap: None,
         }
     }
 
@@ -175,5 +184,19 @@ mod tests {
         )
         .unwrap();
         assert!(Session::load(&path).is_none());
+    }
+
+    #[test]
+    fn sessions_without_theme_or_keymap_still_load() {
+        let dir = crate::test_dir("session-compat");
+        let path = dir.join("v1.json");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"root":"/","files":[],"active":null}"#,
+        )
+        .unwrap();
+        let session = Session::load(&path).expect("a v1 session without preferences loads");
+        assert_eq!(session.theme, None);
+        assert_eq!(session.keymap, None);
     }
 }

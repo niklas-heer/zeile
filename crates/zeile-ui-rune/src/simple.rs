@@ -15,6 +15,7 @@ use crate::host::{
     CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, SidebarPanel, UiCommand, UiOverlay,
     UiWaker,
 };
+use crate::theme::ThemePalette;
 
 /// A host that edits a workspace directly and records every [`UiCommand`].
 #[derive(Default)]
@@ -29,6 +30,8 @@ pub struct SimpleHost {
     commands: Vec<UiCommand>,
     waker: Option<UiWaker>,
     version: u64,
+    theme: ThemePalette,
+    theme_name: String,
 }
 
 impl SimpleHost {
@@ -68,6 +71,13 @@ impl SimpleHost {
 
     pub fn set_capability_prompt(&mut self, prompt: Option<CapabilityPrompt>) {
         self.capability = prompt;
+        self.version += 1;
+    }
+
+    /// Paints with `palette`, named `name` in the status bar.
+    pub fn set_theme(&mut self, palette: ThemePalette, name: impl Into<String>) {
+        self.theme = palette;
+        self.theme_name = name.into();
         self.version += 1;
     }
 
@@ -129,8 +139,17 @@ impl EditorHost for SimpleHost {
                     _ => None,
                 })
                 .collect(),
+            theme_name: if self.theme_name.is_empty() {
+                "Zeile Dark".to_owned()
+            } else {
+                self.theme_name.clone()
+            },
             ..ChromeInfo::default()
         }
+    }
+
+    fn theme(&self) -> ThemePalette {
+        self.theme
     }
 
     fn overlay(&self) -> Option<&UiOverlay> {

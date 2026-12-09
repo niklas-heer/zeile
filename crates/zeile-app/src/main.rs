@@ -3,16 +3,19 @@
 //!
 //! With no arguments Zeile restores the last session for the current directory, or opens a
 //! welcome workspace. `--snap PATH --scene NAME` renders a scene headlessly (Rune's own
-//! flags); scenes are `code`, `markdown`, `git`, `palette`, and `stress`.
+//! flags); scenes are `code`, `markdown`, `git`, `palette`, `stress`, `themes`, and
+//! `inspector`.
 
 mod controller;
 mod convert;
+mod inspector;
 mod overlay;
 mod plugins;
 mod scenes;
 mod session;
 #[cfg(test)]
 mod tests;
+mod themes;
 
 use std::path::PathBuf;
 
@@ -28,7 +31,14 @@ session for the current directory or opens a welcome workspace.
 Options:
   -V, --version          print the version
   -h, --help             print this help
-  --snap PATH --scene S  render scene S headlessly (code, markdown, git, palette, stress)
+  --snap PATH --scene S  render scene S headlessly. Scenes:
+                           code       Rust with git gutter, diagnostics, and the outline
+                           markdown   rich Markdown with a live Mermaid diagram
+                           git        the Morrow git status buffer with a diff preview
+                           palette    the command palette over the editor
+                           stress     a 100,000-line buffer
+                           themes     the live theme picker previewing Catppuccin Mocha
+                           inspector  the plugin, config, and key inspector
 ";
 
 fn main() {
@@ -61,6 +71,9 @@ fn main() {
         ControllerOptions::interactive(&root)
     };
     let mut c = Controller::new(opts);
+    if !scripted {
+        c.restore_preferences();
+    }
     if !files.is_empty() {
         for f in &files {
             if let Err(e) = c.open_path(f) {

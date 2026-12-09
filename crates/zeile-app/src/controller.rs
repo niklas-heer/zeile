@@ -13,11 +13,11 @@ use std::time::{Duration, Instant, SystemTime};
 use zeile_core::DiskState;
 use zeile_core::{
     BufferId, BufferKind, ByteOffset, ChangeSet, CommandId, CommandOutcome, DocumentText, Edit,
-    HostRequest, ImePreedit, KeyInput, LanguageId, LineIdx, LogicalKey, Mode, PaneId,
-    ProjectionKind, Revision, SelectionRange, SelectionSet, Severity, TextDocument, Transaction,
-    Utf16Pos, Workspace,
+    HostRequest, ImePreedit, KeyInput, Keymap, KeymapPreset, LanguageId, LineIdx, LogicalKey, Mode,
+    PaneId, ProjectionKind, Revision, SelectionRange, SelectionSet, Severity, TextDocument,
+    Transaction, Utf16Pos, Workspace,
 };
-use zeile_display::BufferDecorations;
+use zeile_display::{BufferDecorations, ThemeCatalog};
 use zeile_plugin_host::{
     ApprovalRequest, ApproveError, ConfigManager, DenyOutcome, PluginBrokerPolicy, PluginSupervisor,
 };
@@ -32,9 +32,11 @@ use zeile_ui_rune::{
 };
 
 use crate::convert;
+use crate::inspector::{INSPECTOR, InspectorState, InspectorTab};
 use crate::overlay::OverlayState;
 use crate::plugins::ViewGate;
 use crate::session::{self, Session};
+use crate::themes::{CustomThemes, FALLBACK_DARK};
 
 /// Lines highlighted beyond the visible range, so small scrolls need no new request.
 const HIGHLIGHT_MARGIN: usize = 60;
@@ -62,6 +64,8 @@ pub struct ControllerOptions {
     pub config_path: Option<PathBuf>,
     /// Directory of user plugins named in `config.mr`.
     pub plugin_dir: Option<PathBuf>,
+    /// Directory of standalone `*.mr` theme files; `None` loads none.
+    pub themes_dir: Option<PathBuf>,
     /// Watch the workspace for external changes.
     pub watch: bool,
     /// Start language servers found on `PATH`.
@@ -78,6 +82,7 @@ impl ControllerOptions {
             lockfile_path: None,
             config_path: None,
             plugin_dir: None,
+            themes_dir: None,
             watch: false,
             lsp: false,
         }
@@ -93,6 +98,7 @@ impl ControllerOptions {
             lockfile_path: session::default_lockfile_path(),
             config_path: zeile_plugin_host::default_config_path(),
             plugin_dir: session::user_plugin_dir(),
+            themes_dir: zeile_plugin_host::default_themes_dir(),
             watch: true,
             lsp: true,
         }
@@ -210,12 +216,26 @@ impl PromptState {
 pub struct Controller {
     pub(crate) ws: Workspace,
     pub(crate) root: PathBuf,
-    opts: ControllerOptions,
+    pub(crate) opts: ControllerOptions,
     pub(crate) hub: ServiceHub,
     waker: Arc<Mutex<Option<UiWaker>>>,
     pub(crate) plugins: PluginSupervisor,
     pub(crate) config: ConfigManager,
+    /// The UI palette of [`Controller::theme_id`].
     pub(crate) theme: ThemePalette,
+    /// Built-in and custom themes.
+    pub(crate) themes: ThemeCatalog,
+    /// The active (or, while the theme picker is open, previewed) catalog theme.
+    pub(crate) theme_id: String,
+    /// Where custom themes came from, and the files that failed.
+    pub(crate) custom_themes: CustomThemes,
+    /// The inspector's tab and last replay verdict.
+    pub(crate) inspector: InspectorState,
+    /// `config.mr` keybindings applied on top of the keymap home.
+    pub(crate) keymap_overrides: usize,
+    /// The keybindings of the built-in default config; the keymap homes already carry
+    /// their own equivalents, so only entries that differ are applied as overrides.
+    default_bindings: BTreeMap<String, String>,
     pub(crate) decorations: HashMap<BufferId, BufferDecorations>,
     pub(crate) symbols: HashMap<BufferId, Vec<SymbolInfo>>,
     /// LSP diagnostics by absolute path.
@@ -259,6 +279,10 @@ pub struct Controller {
     last_reload_check: f64,
     last_session_save: f64,
     last_session: Option<Session>,
+    /// The theme and keymap home picked interactively; saved in the session so they
+    /// survive restarts, and cleared when `config.mr` is reloaded.
+    pub(crate) chosen_theme: Option<String>,
+    pub(crate) chosen_keymap: Option<KeymapPreset>,
     /// The cursor line the outline last rendered for.
     outline_cursor: Option<(BufferId, usize)>,
     /// Scenes freeze the content: background replies for buffers are ignored.
@@ -304,6 +328,12 @@ impl Controller {
             waker,
             plugins,
             theme: ThemePalette::dark(),
+            themes: ThemeCatalog::new(),
+            theme_id: FALLBACK_DARK.to_owned(),
+            custom_themes: CustomThemes::default(),
+            inspector: InspectorState::default(),
+            keymap_overrides: 0,
+            default_bindings: ConfigManager::load_default().config().keybindings.clone(),
             config,
             decorations: HashMap::new(),
             symbols: HashMap::new(),
@@ -337,6 +367,8 @@ impl Controller {
             last_reload_check: 0.0,
             last_session_save: 0.0,
             last_session: None,
+            chosen_theme: None,
+            chosen_keymap: None,
             outline_cursor: None,
             offline: false,
         };
@@ -511,23 +543,47 @@ impl Controller {
 
     // ----- config and plugins --------------------------------------------------------
 
-    /// Applies the current config: theme and keybinding overrides.
+    /// Applies the current config: custom themes, the theme, the keymap home, and the
+    /// keybinding overrides on top of it.
     pub(crate) fn apply_config(&mut self) {
         let cfg = self.config.config().clone();
-        self.theme = ThemePalette::named(&cfg.theme);
-        // `plugin.NAME` is the config shorthand for opening a plugin's buffer.
-        let bindings: BTreeMap<String, String> = cfg
+        self.apply_theme_config(&cfg);
+        let preset = KeymapPreset::parse(&cfg.keymap).unwrap_or_else(|| {
+            self.ws.set_status(
+                Severity::Warning,
+                format!("config: unknown keymap `{}`, using helix", cfg.keymap),
+            );
+            KeymapPreset::Helix
+        });
+        self.set_keymap_preset(preset);
+        self.bump();
+    }
+
+    /// The config's keybindings as override entries: `plugin.NAME` becomes
+    /// `open_plugin_buffer:NAME`. A user `config.mr` is honored entry by entry; only the
+    /// embedded default config leaves its entries to the keymap home (so Doom keeps
+    /// `SPC f f` and Neovim keeps its own leader tree).
+    fn keybinding_overrides(&self) -> BTreeMap<String, String> {
+        let user = self.config.has_user_config();
+        self.config
+            .config()
             .keybindings
             .iter()
+            .filter(|(k, v)| user || self.default_bindings.get(*k) != Some(*v))
             .map(|(k, v)| {
                 let v = v
                     .strip_prefix("plugin.")
                     .map_or_else(|| v.clone(), |name| format!("open_plugin_buffer:{name}"));
                 (k.clone(), v)
             })
-            .collect();
-        match self.ws.keymap_mut().apply_overrides(&bindings) {
-            Ok(_) => {}
+            .collect()
+    }
+
+    /// Switches to keymap home `preset` with the user's overrides on top.
+    pub(crate) fn set_keymap_preset(&mut self, preset: KeymapPreset) {
+        let mut km = Keymap::for_preset(preset);
+        match km.apply_overrides(&self.keybinding_overrides()) {
+            Ok(n) => self.keymap_overrides = n,
             Err(errors) => {
                 let first = errors.first().map(|e| format!("{e:?}")).unwrap_or_default();
                 self.ws.set_status(
@@ -536,11 +592,15 @@ impl Controller {
                 );
             }
         }
+        self.ws.set_keymap(km);
         self.bump();
     }
 
     /// Re-reads `config.mr` and re-applies it.
     pub fn reload_config(&mut self) {
+        // An explicit reload makes `config.mr` the source of truth again.
+        self.chosen_theme = None;
+        self.chosen_keymap = None;
         if self.config.path().is_none() {
             self.apply_config();
             self.status(Severity::Info, "config: using built-in defaults");
@@ -595,6 +655,8 @@ impl Controller {
             }
         }
         self.next_prompt();
+        // A verdict about a run of the previous generation is stale now.
+        self.inspector.verify = None;
         self.refresh_open_plugins();
         if errors.is_empty() {
             self.status(
@@ -1642,6 +1704,18 @@ impl Controller {
             CommandId::OpenCommandPalette => self.open_command_palette(),
             CommandId::OpenBufferPicker => self.open_buffer_picker(),
             CommandId::OpenPluginBuffer(name) => self.open_plugin_buffer(&plugin_name(name)),
+            CommandId::OpenPluginPanel(name) => self.show_sidebar(&plugin_name(name)),
+            CommandId::OpenThemePicker => self.open_theme_picker(),
+            CommandId::OpenKeymapPicker => self.open_keymap_picker(),
+            CommandId::OpenInspector => self.toggle_inspector(),
+            CommandId::SetKeymapHelix
+            | CommandId::SetKeymapNeovim
+            | CommandId::SetKeymapEmacs
+            | CommandId::SetKeymapDoom => {
+                if let Some(preset) = req.command.keymap_preset() {
+                    self.switch_keymap(preset);
+                }
+            }
             CommandId::ReloadConfig => self.reload_config(),
             CommandId::ReloadPlugins => self.reload_plugins(),
             CommandId::Hover
@@ -1650,7 +1724,7 @@ impl Controller {
             | CommandId::FormatBuffer => self.lsp_request(req),
             CommandId::RenameSymbol => self.open_rename_prompt(),
             CommandId::ToggleSidebar => {
-                if self.sidebar.is_empty() {
+                if self.sidebar.is_empty() && self.sidebar_plugin.as_deref() != Some(INSPECTOR) {
                     let plugin = self
                         .sidebar_plugin
                         .clone()
@@ -1709,8 +1783,46 @@ impl Controller {
                 self.reload_plugins();
                 true
             }
+            "inspect" | "inspector" => {
+                match InspectorTab::parse(arg) {
+                    Some(tab) => self.open_inspector(Some(tab)),
+                    None => self.toggle_inspector(),
+                }
+                true
+            }
+            "theme" if !arg.is_empty() => {
+                if self.set_theme(arg) {
+                    self.chosen_theme = Some(self.theme_id.clone());
+                    let name = self.theme_name();
+                    self.status(Severity::Info, format!("Theme: {name}"));
+                } else {
+                    self.status(Severity::Warning, format!("no theme named `{arg}`"));
+                }
+                true
+            }
+            "theme" | "themes" => {
+                self.open_theme_picker();
+                true
+            }
+            "keymap" => {
+                match KeymapPreset::parse(arg) {
+                    Some(p) => self.switch_keymap(p),
+                    None => self.open_keymap_picker(),
+                }
+                true
+            }
             _ => false,
         }
+    }
+
+    /// Switches the keymap home live and says so.
+    pub(crate) fn switch_keymap(&mut self, preset: KeymapPreset) {
+        self.set_keymap_preset(preset);
+        self.chosen_keymap = Some(preset);
+        self.status(
+            Severity::Info,
+            format!("Keymap: {} ({})", preset.label(), preset.badge()),
+        );
     }
 
     /// Opens a generated 100,000-line Rust buffer.
@@ -1835,8 +1947,37 @@ impl Controller {
         self.restore(&session)
     }
 
-    /// Reopens the files of `session` and its active file.
+    /// Applies only the saved theme and keymap home (used when files are named on the
+    /// command line, so the session's files are not reopened).
+    pub fn restore_preferences(&mut self) {
+        let Some(path) = self.opts.session_path.clone() else {
+            return;
+        };
+        if let Some(session) = Session::load(&path)
+            && session.root == self.root
+        {
+            self.apply_session_preferences(&session);
+        }
+    }
+
+    /// Re-applies the theme and keymap home picked in an earlier run, when they still exist.
+    fn apply_session_preferences(&mut self, session: &Session) {
+        if let Some(theme) = &session.theme
+            && self.set_theme(theme)
+        {
+            self.chosen_theme = Some(self.theme_id.clone());
+        }
+        if let Some(preset) = session.keymap.as_deref().and_then(KeymapPreset::parse) {
+            if self.ws.keymap().preset() != preset {
+                self.set_keymap_preset(preset);
+            }
+            self.chosen_keymap = Some(preset);
+        }
+    }
+
+    /// Reopens the files of `session` and its active file, and its picked theme and keymap.
     pub fn restore(&mut self, session: &Session) -> usize {
+        self.apply_session_preferences(session);
         let mut opened = 0;
         let files: Vec<_> = session.existing_files().into_iter().cloned().collect();
         for f in &files {
@@ -1884,7 +2025,10 @@ impl Controller {
             .source
             .and_then(|s| self.text_doc(s))
             .and_then(TextDocument::path);
-        Session::capture(&self.ws, &self.root, active)
+        let mut session = Session::capture(&self.ws, &self.root, active);
+        session.theme.clone_from(&self.chosen_theme);
+        session.keymap = self.chosen_keymap.map(|p| p.id().to_owned());
+        session
     }
 
     /// Saves the session when persistence is on and it changed.
@@ -1893,7 +2037,10 @@ impl Controller {
             return;
         };
         let session = self.capture_session();
-        if session.files.is_empty() || self.last_session.as_ref() == Some(&session) {
+        let has_preferences = session.theme.is_some() || session.keymap.is_some();
+        if (session.files.is_empty() && !has_preferences)
+            || self.last_session.as_ref() == Some(&session)
+        {
             return;
         }
         if session.save(&path).is_ok() {
@@ -1993,8 +2140,18 @@ impl Controller {
     }
 
     /// Keys bound by a focused plugin buffer (`s` stage, `d` diff, ...) go to the plugin.
+    ///
+    /// They work in Normal mode and in the home's resting mode (Insert for Emacs), so a
+    /// read-only plugin buffer never swallows `s` as typed text. A pending chord (`C-x`,
+    /// `space`) and any Ctrl/Alt chord still go through the keymap first.
     fn generated_key(&mut self, key: KeyInput) -> bool {
-        if self.ws.mode() != Mode::Normal || self.ws.keymap().is_pending() {
+        let mode = self.ws.mode();
+        if (mode != Mode::Normal && mode != self.ws.resting_mode())
+            || self.ws.keymap().is_pending()
+            || key.ctrl
+            || key.alt
+            || key.super_key
+        {
             return false;
         }
         let Some(BufferKind::Generated(g)) = self.ws.active_buffer() else {
@@ -2040,6 +2197,11 @@ impl Controller {
                 | "config-reload"
                 | "reload-plugins"
                 | "plugins-reload"
+                | "inspect"
+                | "inspector"
+                | "theme"
+                | "themes"
+                | "keymap"
         ) {
             return false;
         }
@@ -2104,6 +2266,7 @@ impl EditorHost for Controller {
                 .map(|(name, _)| name.clone())
                 .chain(self.sidebar_plugin.iter().cloned())
                 .collect(),
+            theme_name: self.theme_name(),
         }
     }
 
@@ -2139,7 +2302,7 @@ impl EditorHost for Controller {
         if dirty == 0 {
             return true;
         }
-        self.overlay = None;
+        self.close_overlay();
         self.ws.keymap_mut().reset_pending();
         self.quit_confirm = Some(QuitConfirm { dirty });
         self.bump();
@@ -2176,6 +2339,7 @@ impl EditorHost for Controller {
             self.last_session_save = now_secs;
             self.save_session();
         }
+        self.refresh_inspector();
         self.version != before
     }
 
@@ -2192,7 +2356,8 @@ impl EditorHost for Controller {
             used
         } else if let Some(used) = self.overlay_key(key) {
             used
-        } else if self.command_line_enter(key) || self.generated_key(key) {
+        } else if self.inspector_key(key) || self.command_line_enter(key) || self.generated_key(key)
+        {
             true
         } else {
             let out = self.ws.handle_key(key);
@@ -2208,6 +2373,7 @@ impl EditorHost for Controller {
         self.note_focus();
         self.sync();
         self.quit_hook();
+        self.refresh_inspector();
         self.bump();
         used
     }
@@ -2274,11 +2440,14 @@ impl EditorHost for Controller {
             UiCommand::OpenGlobalSearch => self.open_global_search(),
             UiCommand::OpenCommandPalette => self.open_command_palette(),
             UiCommand::OpenBufferPicker => self.open_buffer_picker(),
+            UiCommand::OpenThemePicker => self.open_theme_picker(),
+            UiCommand::OpenKeymapPicker => self.open_keymap_picker(),
+            UiCommand::OpenInspector => self.toggle_inspector(),
             UiCommand::ReloadPlugins => self.reload_plugins(),
             UiCommand::ReloadConfig => self.reload_config(),
             UiCommand::PluginAction { plugin, action } => self.plugin_action(&plugin, action),
             UiCommand::OverlayPick(i) => self.overlay_pick(i),
-            UiCommand::OverlayClose => self.overlay = None,
+            UiCommand::OverlayClose => self.close_overlay(),
             UiCommand::CapabilityDecision { plugin, approve } => {
                 self.decide_capabilities(&plugin, approve);
             }
@@ -2289,6 +2458,7 @@ impl EditorHost for Controller {
         }
         self.note_focus();
         self.sync();
+        self.refresh_inspector();
         self.bump();
     }
 

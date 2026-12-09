@@ -63,6 +63,8 @@ pub struct UiState {
     theme: Cell<Option<(ThemePalette, Theme)>>,
     /// Source lines of the rows built since the last poll, per pane.
     visible: RefCell<HashMap<PaneId, (usize, usize)>>,
+    /// Height of each pane's body (below its header) in the last frame.
+    pane_heights: RefCell<HashMap<PaneId, f32>>,
 }
 
 impl UiState {
@@ -80,6 +82,7 @@ impl UiState {
             hscroll: RefCell::new(HashMap::new()),
             theme: Cell::new(None),
             visible: RefCell::new(HashMap::new()),
+            pane_heights: RefCell::new(HashMap::new()),
         }
     }
 
@@ -208,6 +211,18 @@ impl UiState {
         if width.is_finite() && width > 0.0 {
             self.pane_widths.borrow_mut().insert(pane, width);
         }
+    }
+
+    /// Records the height of a pane's body from the last layout.
+    pub(crate) fn set_pane_height(&self, pane: PaneId, height: f32) {
+        if height.is_finite() && height > 0.0 {
+            self.pane_heights.borrow_mut().insert(pane, height);
+        }
+    }
+
+    /// The height of a pane's body, when laid out.
+    pub(crate) fn pane_height(&self, pane: PaneId) -> Option<f32> {
+        self.pane_heights.borrow().get(&pane).copied()
     }
 
     /// The width of a pane's row surface, when laid out.
@@ -364,6 +379,9 @@ impl UiState {
             .borrow_mut()
             .retain(|pane, _| ws.pane(*pane).is_some());
         self.hscroll
+            .borrow_mut()
+            .retain(|pane, _| ws.pane(*pane).is_some());
+        self.pane_heights
             .borrow_mut()
             .retain(|pane, _| ws.pane(*pane).is_some());
         self.parsed

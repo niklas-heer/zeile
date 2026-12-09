@@ -3,14 +3,15 @@
 use std::path::PathBuf;
 
 use zeile_core::{
-    BufferId, BufferKind, ByteOffset, ChangeSet, CommandId, Edit, KeyInput, LogicalKey, Mode,
-    Revision, SelectionSet, Severity, Transaction, Utf16Pos,
+    BufferId, BufferKind, ByteOffset, ChangeSet, CommandId, Edit, KeyInput, KeymapPreset,
+    LogicalKey, Mode, Revision, SelectionSet, Severity, Transaction, Utf16Pos,
 };
 use zeile_protocol::Action;
 use zeile_services::{LspCompletionItem, PickerCandidate, RequestId, SearchHit};
 use zeile_ui_rune::{
-    CompletionOverlay, CompletionRow, HoverCard, PickerKind, PickerOverlay, PickerRow,
-    PromptOverlay, SearchOverlay, SearchRow, UiOverlay,
+    CompletionOverlay, CompletionRow, HoverCard, KeymapPickerOverlay, KeymapRow, PickerKind,
+    PickerOverlay, PickerRow, PromptOverlay, SearchOverlay, SearchRow, ThemePickerOverlay,
+    ThemeRow, UiOverlay,
 };
 
 use crate::controller::Controller;
@@ -52,6 +53,13 @@ enum OverlayData {
     },
     Hover,
     Prompt(PromptAction),
+    /// Theme ids by row, and the theme committed before the picker opened.
+    Themes {
+        ids: Vec<String>,
+        original: String,
+    },
+    /// Keymap homes by row.
+    Keymaps(Vec<KeymapPreset>),
 }
 
 /// The open overlay: what the UI draws plus what its rows mean.
@@ -112,7 +120,10 @@ impl OverlayState {
     pub(crate) fn takes_text(&self) -> bool {
         matches!(
             self.ui,
-            UiOverlay::Picker(_) | UiOverlay::Search(_) | UiOverlay::Prompt(_)
+            UiOverlay::Picker(_)
+                | UiOverlay::Search(_)
+                | UiOverlay::Prompt(_)
+                | UiOverlay::ThemePicker(_)
         )
     }
 
@@ -136,6 +147,7 @@ impl OverlayState {
             UiOverlay::Picker(p) => p.query.clone(),
             UiOverlay::Search(s) => s.query.clone(),
             UiOverlay::Prompt(p) => p.input.clone(),
+            UiOverlay::ThemePicker(p) => p.query.clone(),
             _ => String::new(),
         }
     }
@@ -145,6 +157,7 @@ impl OverlayState {
             UiOverlay::Picker(p) => p.query = query,
             UiOverlay::Search(s) => s.query = query,
             UiOverlay::Prompt(p) => p.input = query,
+            UiOverlay::ThemePicker(p) => p.query = query,
             _ => {}
         }
     }
@@ -154,6 +167,8 @@ impl OverlayState {
             UiOverlay::Picker(p) => p.rows.len(),
             UiOverlay::Search(s) => s.rows.len(),
             UiOverlay::Completion(c) => c.rows.len(),
+            UiOverlay::ThemePicker(p) => p.rows.len(),
+            UiOverlay::KeymapPicker(p) => p.rows.len(),
             UiOverlay::Hover(_) | UiOverlay::Prompt(_) => 0,
         }
     }
@@ -163,6 +178,8 @@ impl OverlayState {
             UiOverlay::Picker(p) => p.selected,
             UiOverlay::Search(s) => s.selected,
             UiOverlay::Completion(c) => c.selected,
+            UiOverlay::ThemePicker(p) => p.selected,
+            UiOverlay::KeymapPicker(p) => p.selected,
             UiOverlay::Hover(_) | UiOverlay::Prompt(_) => 0,
         }
     }
@@ -173,6 +190,8 @@ impl OverlayState {
             UiOverlay::Picker(p) => p.selected = index,
             UiOverlay::Search(s) => s.selected = index,
             UiOverlay::Completion(c) => c.selected = index,
+            UiOverlay::ThemePicker(p) => p.selected = index,
+            UiOverlay::KeymapPicker(p) => p.selected = index,
             UiOverlay::Hover(_) | UiOverlay::Prompt(_) => {}
         }
     }
@@ -181,31 +200,42 @@ impl OverlayState {
         match &mut self.ui {
             UiOverlay::Picker(p) => p.status = status,
             UiOverlay::Search(s) => s.status = status,
+            UiOverlay::ThemePicker(p) => p.status = status,
             _ => {}
         }
     }
 }
 
-/// Default key hints for palette rows.
-fn key_hint(cmd: &CommandId) -> &'static str {
-    match cmd {
-        CommandId::OpenFilePicker => "space f",
-        CommandId::OpenGlobalSearch => "space /",
-        CommandId::OpenCommandPalette => "space p",
-        CommandId::OpenBufferPicker => "space b",
-        CommandId::Hover => "space k",
-        CommandId::RenameSymbol => "space r",
-        CommandId::GotoDefinition => "g d",
-        CommandId::Save => ":w",
-        CommandId::Quit => ":q",
-        CommandId::SplitVertical => "C-w v",
-        CommandId::SplitHorizontal => "C-w s",
-        CommandId::Undo => "u",
-        CommandId::Redo => "U",
-        CommandId::CloseBuffer => ":bc",
-        CommandId::CloseBufferForce => ":bc!",
-        _ => "",
+/// Signature chords shown for each keymap home in the picker.
+fn signature_chords(preset: KeymapPreset) -> &'static [&'static str] {
+    match preset {
+        KeymapPreset::Helix => &["space f", "x", "g d"],
+        KeymapPreset::Neovim => &["dd", "C-p", ":w"],
+        KeymapPreset::Emacs => &["C-x C-f", "M-x", "C-k"],
+        KeymapPreset::Doom => &["SPC f f", "SPC g g", "SPC :"],
     }
+}
+
+/// Extra palette entries that open the built-in plugins, with their labels.
+fn plugin_palette_entries() -> Vec<(CommandId, &'static str)> {
+    vec![
+        (CommandId::OpenPluginBuffer("outline".into()), "Outline"),
+        (
+            CommandId::OpenPluginBuffer("diagnostics".into()),
+            "Diagnostics",
+        ),
+        (
+            CommandId::OpenPluginBuffer("git_status".into()),
+            "Git Status",
+        ),
+    ]
+}
+
+/// `0xRRGGBB` of a catalog color, black when it does not parse.
+fn swatch_hex(color: &str) -> u32 {
+    zeile_display::parse_hex_rgb(color).map_or(0, |(r, g, b)| {
+        (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
+    })
 }
 
 impl Controller {
@@ -214,6 +244,7 @@ impl Controller {
     /// Shows `state`, dropping any half-typed key sequence and IME composition so the Space
     /// infobox and preedit never linger under an overlay.
     pub(crate) fn set_overlay(&mut self, state: OverlayState) {
+        self.revert_theme_preview();
         self.ws.keymap_mut().reset_pending();
         self.ws.set_ime_preedit(None);
         self.overlay = Some(state);
@@ -235,6 +266,7 @@ impl Controller {
         state.set_query(q);
         if !matches!(state.data, OverlayData::Prompt(_)) {
             self.requery();
+            self.preview_selected_theme();
         }
         self.bump();
     }
@@ -281,6 +313,7 @@ impl Controller {
     }
 
     pub(crate) fn open_global_search(&mut self) {
+        self.revert_theme_preview();
         self.ws.keymap_mut().reset_pending();
         self.overlay = Some(OverlayState {
             ui: UiOverlay::Search(SearchOverlay {
@@ -304,6 +337,109 @@ impl Controller {
         self.requery();
     }
 
+    /// The live theme picker, starting on the active theme.
+    pub(crate) fn open_theme_picker(&mut self) {
+        let original = self.theme_id.clone();
+        let mut state = OverlayState {
+            ui: UiOverlay::ThemePicker(ThemePickerOverlay {
+                query: String::new(),
+                rows: Vec::new(),
+                selected: 0,
+                status: String::new(),
+            }),
+            data: OverlayData::Themes {
+                ids: Vec::new(),
+                original: original.clone(),
+            },
+            request: None,
+        };
+        state.set_status(String::new());
+        self.set_overlay(state);
+        self.requery();
+        if let Some(state) = self.overlay.as_mut()
+            && let OverlayData::Themes { ids, .. } = &state.data
+            && let Some(i) = ids.iter().position(|id| *id == original)
+        {
+            state.select(i);
+        }
+        self.bump();
+    }
+
+    /// The keymap home picker, starting on the active home.
+    pub(crate) fn open_keymap_picker(&mut self) {
+        let active = self.ws.keymap().preset();
+        let presets = KeymapPreset::all().to_vec();
+        let rows = presets
+            .iter()
+            .map(|p| KeymapRow {
+                label: p.label().to_owned(),
+                badge: p.badge().to_owned(),
+                description: p.description().to_owned(),
+                chords: signature_chords(*p)
+                    .iter()
+                    .map(|c| (*c).to_owned())
+                    .collect(),
+                active: *p == active,
+            })
+            .collect();
+        let selected = presets.iter().position(|p| *p == active).unwrap_or(0);
+        self.set_overlay(OverlayState {
+            ui: UiOverlay::KeymapPicker(KeymapPickerOverlay { rows, selected }),
+            data: OverlayData::Keymaps(presets),
+            request: None,
+        });
+    }
+
+    /// Closes the overlay; a theme picker restores the theme it opened with.
+    pub(crate) fn close_overlay(&mut self) {
+        if let Some(OverlayState {
+            data: OverlayData::Themes { original, .. },
+            ..
+        }) = self.overlay.take()
+        {
+            self.set_theme(&original);
+        }
+        self.bump();
+    }
+
+    /// Closes an open theme picker without restoring the theme it opened with: a config
+    /// reload is about to replace the catalog, so that theme (or the previewed one) may be
+    /// stale or gone, and a later `Esc` must not bring it back.
+    pub(crate) fn dismiss_theme_picker(&mut self) {
+        if matches!(
+            self.overlay.as_ref().map(|o| &o.data),
+            Some(OverlayData::Themes { .. })
+        ) {
+            self.overlay = None;
+            self.bump();
+        }
+    }
+
+    /// An open theme picker gives way: its preview reverts to the theme it opened with.
+    fn revert_theme_preview(&mut self) {
+        if matches!(
+            self.overlay.as_ref().map(|o| &o.data),
+            Some(OverlayData::Themes { .. })
+        ) {
+            self.close_overlay();
+        }
+    }
+
+    /// Paints the theme under the theme picker's selection.
+    fn preview_selected_theme(&mut self) {
+        let Some(state) = self.overlay.as_ref() else {
+            return;
+        };
+        let OverlayData::Themes { ids, original } = &state.data else {
+            return;
+        };
+        let id = ids
+            .get(state.selected())
+            .cloned()
+            .unwrap_or_else(|| original.clone());
+        self.set_theme(&id);
+    }
+
     pub(crate) fn open_buffer_picker(&mut self) {
         self.set_overlay(OverlayState::picker(
             PickerKind::Buffers,
@@ -317,8 +453,15 @@ impl Controller {
 
     /// Routes a key to the open overlay. `None` when no overlay is open or the overlay
     /// let the key through to the editor.
+    /// `C-g` cancels like `Escape` in every overlay (the Emacs keyboard-quit), including
+    /// reverting a theme picker's live preview.
     pub(crate) fn overlay_key(&mut self, key: KeyInput) -> Option<bool> {
         let state = self.overlay.as_mut()?;
+        let key = if key.ctrl && !key.alt && key.key == LogicalKey::Char('g') {
+            KeyInput::new(LogicalKey::Escape)
+        } else {
+            key
+        };
         let selected = state.selected();
         let down = matches!(key.key, LogicalKey::Down | LogicalKey::Tab)
             || (key.ctrl && matches!(key.key, LogicalKey::Char('n' | 'j')));
@@ -353,6 +496,26 @@ impl Controller {
                 self.bump();
                 return Some(true);
             }
+            OverlayData::Keymaps(presets) => {
+                let digit = key
+                    .printable_char()
+                    .and_then(|c| c.to_digit(10))
+                    .and_then(|d| usize::try_from(d).ok())
+                    .filter(|d| (1..=presets.len()).contains(d));
+                if key.key == LogicalKey::Escape {
+                    self.overlay = None;
+                } else if key.key == LogicalKey::Enter {
+                    self.overlay_pick(selected);
+                } else if let Some(d) = digit {
+                    self.overlay_pick(d - 1);
+                } else if down || key.printable_char() == Some('j') {
+                    state.select(selected + 1);
+                } else if up || key.printable_char() == Some('k') {
+                    state.select(selected.saturating_sub(1));
+                }
+                self.bump();
+                return Some(true);
+            }
             OverlayData::Completion { .. } => {
                 if key.key == LogicalKey::Escape {
                     self.overlay = None;
@@ -372,8 +535,12 @@ impl Controller {
             }
             _ => {}
         }
+        let themes = matches!(state.data, OverlayData::Themes { .. });
         match key.key {
-            LogicalKey::Escape => self.overlay = None,
+            LogicalKey::Escape => {
+                self.close_overlay();
+                return Some(true);
+            }
             LogicalKey::Enter => self.overlay_pick(selected),
             LogicalKey::Backspace => {
                 let mut q = state.query();
@@ -391,6 +558,9 @@ impl Controller {
                     self.requery();
                 }
             }
+        }
+        if themes {
+            self.preview_selected_theme();
         }
         self.bump();
         Some(true)
@@ -428,29 +598,63 @@ impl Controller {
                 }
             }
             OverlayData::Commands(_) => {
-                // The palette never lists itself.
-                let mut scored: Vec<(i64, CommandId, Ranges)> = CommandId::all()
-                    .filter(|c| !matches!(c, CommandId::OpenCommandPalette))
-                    .filter_map(|c| {
-                        let name = c.name();
-                        let (score, ranges) = palette_match(&query, &name)?;
-                        Some((score, c.clone(), ranges))
-                    })
-                    .collect();
-                if !query.is_empty() {
-                    scored.sort_by_key(|(s, _, _)| -s);
-                }
-                let rows = scored
-                    .iter()
-                    .map(|(_, c, ranges)| PickerRow {
-                        label: c.name(),
-                        detail: c.description(),
-                        hint: key_hint(c).to_owned(),
-                        matched: ranges.clone(),
-                    })
-                    .collect();
-                let cmds = scored.into_iter().map(|(_, c, _)| c).collect();
+                let rows = self.palette_rows(&query);
+                let (rows, cmds): (Vec<PickerRow>, Vec<CommandId>) = rows.into_iter().unzip();
                 self.set_picker_rows(rows, OverlayData::Commands(cmds));
+            }
+            OverlayData::Themes { original, .. } => {
+                let original = original.clone();
+                let mut scored: Vec<(i64, usize, Ranges)> = Vec::new();
+                for (i, p) in self.themes.all().iter().enumerate() {
+                    let custom = self.themes.is_custom(&p.id);
+                    let tags = format!(
+                        "{} {} {} {}",
+                        p.id,
+                        p.family,
+                        if p.is_light { "light" } else { "dark" },
+                        if custom { "custom" } else { "" }
+                    );
+                    if let Some((score, ranges)) = palette_match(&query, &p.name) {
+                        scored.push((score + 1, i, ranges));
+                    } else if let Some((score, _)) = palette_match(&query, &tags) {
+                        scored.push((score, i, Vec::new()));
+                    }
+                }
+                if !query.trim().is_empty() {
+                    scored.sort_by_key(|(s, i, _)| (-s, *i));
+                }
+                let all = self.themes.all();
+                let rows: Vec<ThemeRow> = scored
+                    .iter()
+                    .map(|(_, i, ranges)| {
+                        let p = &all[*i];
+                        ThemeRow {
+                            id: p.id.clone(),
+                            name: p.name.clone(),
+                            family: p.family.clone(),
+                            is_light: p.is_light,
+                            is_custom: self.themes.is_custom(&p.id),
+                            active: p.id == original,
+                            swatches: p.swatches().map(swatch_hex),
+                            matched: ranges.clone(),
+                        }
+                    })
+                    .collect();
+                let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+                let customs = all.iter().filter(|p| self.themes.is_custom(&p.id)).count();
+                let status = if customs > 0 {
+                    format!("{} of {} themes · {customs} custom", rows.len(), all.len())
+                } else {
+                    format!("{} of {} themes", rows.len(), all.len())
+                };
+                if let Some(state) = self.overlay.as_mut() {
+                    if let UiOverlay::ThemePicker(p) = &mut state.ui {
+                        p.rows = rows;
+                        p.selected = 0;
+                        p.status = status;
+                    }
+                    state.data = OverlayData::Themes { ids, original };
+                }
             }
             OverlayData::Buffers(_) => {
                 let mut scored: Vec<(i64, BufferId, String, String, Ranges)> = self
@@ -482,16 +686,98 @@ impl Controller {
                     .map(|(_, _, title, detail, ranges)| PickerRow {
                         label: title.clone(),
                         detail: detail.clone(),
-                        hint: String::new(),
                         matched: ranges.clone(),
+                        ..PickerRow::default()
                     })
                     .collect();
                 let ids = scored.into_iter().map(|(_, id, ..)| id).collect();
                 self.set_picker_rows(rows, OverlayData::Buffers(ids));
             }
-            OverlayData::Completion { .. } | OverlayData::Hover | OverlayData::Prompt(_) => {}
+            OverlayData::Completion { .. }
+            | OverlayData::Hover
+            | OverlayData::Prompt(_)
+            | OverlayData::Keymaps(_) => {}
         }
         self.bump();
+    }
+
+    /// The mode whose bindings the palette shows: the mode the editor is in, or the
+    /// keymap home's resting mode while a prompt is open.
+    fn palette_mode(&self) -> Mode {
+        match self.ws.mode() {
+            Mode::CommandLine => self.ws.resting_mode(),
+            m => m,
+        }
+    }
+
+    /// The live shortcut of `cmd` in the active keymap home, if any.
+    pub(crate) fn shortcut_for(&self, cmd: &CommandId) -> Option<String> {
+        let km = self.ws.keymap();
+        let mode = self.palette_mode();
+        let variants: Vec<CommandId> = match cmd {
+            CommandId::OpenPluginBuffer(name) | CommandId::OpenPluginPanel(name) => {
+                let dotted = name.replace('_', ".");
+                vec![
+                    CommandId::OpenPluginBuffer(name.clone()),
+                    CommandId::OpenPluginBuffer(dotted.clone()),
+                    CommandId::OpenPluginPanel(name.clone()),
+                    CommandId::OpenPluginPanel(dotted),
+                ]
+            }
+            other => vec![other.clone()],
+        };
+        let keys = variants.into_iter().find_map(|c| {
+            km.binding_for(mode, c.clone())
+                .or_else(|| km.binding_for(self.ws.resting_mode(), c))
+        })?;
+        // Emacs-style homes write the leader as `SPC`, as Doom's own docs do.
+        Some(if km.preset().uses_meta_notation() {
+            keys.split(' ')
+                .map(|k| if k == "space" { "SPC" } else { k })
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            keys
+        })
+    }
+
+    /// Command palette rows for `query`, best match first: every palette command plus the
+    /// built-in plugin views, with their category and live shortcut.
+    pub(crate) fn palette_rows(&self, query: &str) -> Vec<(PickerRow, CommandId)> {
+        let mut entries: Vec<(CommandId, String)> = CommandId::all_palette_commands()
+            .iter()
+            .map(|c| {
+                let d = c.description();
+                (c.clone(), if d.is_empty() { c.name() } else { d })
+            })
+            .collect();
+        entries.extend(
+            plugin_palette_entries()
+                .into_iter()
+                .map(|(c, label)| (c, label.to_owned())),
+        );
+        let mut scored: Vec<(i64, usize, PickerRow, CommandId)> = entries
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, (cmd, label))| {
+                let name = cmd.name();
+                let (score, matched) = palette_match(query, &label)
+                    .map(|(s, r)| (s + 1, r))
+                    .or_else(|| palette_match(query, &name).map(|(s, _)| (s, Vec::new())))?;
+                let row = PickerRow {
+                    label,
+                    detail: name,
+                    hint: self.shortcut_for(&cmd).unwrap_or_default(),
+                    category: cmd.category().to_owned(),
+                    matched,
+                };
+                Some((score, i, row, cmd))
+            })
+            .collect();
+        if !query.trim().is_empty() {
+            scored.sort_by_key(|(s, i, ..)| (-s, *i));
+        }
+        scored.into_iter().map(|(_, _, r, c)| (r, c)).collect()
     }
 
     fn set_picker_rows(&mut self, rows: Vec<PickerRow>, data: OverlayData) {
@@ -521,11 +807,10 @@ impl Controller {
             .iter()
             .map(|c| PickerRow {
                 label: c.rel_path.clone(),
-                detail: String::new(),
-                hint: String::new(),
                 matched: fuzzy_match(&query, &c.rel_path)
                     .map(|m| m.1)
                     .unwrap_or_default(),
+                ..PickerRow::default()
             })
             .collect();
         let paths = candidates.into_iter().map(|c| c.path).collect();
@@ -626,6 +911,21 @@ impl Controller {
             OverlayData::Prompt(_) => {
                 self.overlay = Some(state);
                 self.submit_prompt();
+            }
+            OverlayData::Themes { ids, original } => match ids.get(index) {
+                Some(id) if self.set_theme(id) => {
+                    self.chosen_theme = Some(self.theme_id.clone());
+                    let name = self.theme_name();
+                    self.status(Severity::Info, format!("Theme: {name}"));
+                }
+                _ => {
+                    self.set_theme(&original);
+                }
+            },
+            OverlayData::Keymaps(presets) => {
+                if let Some(p) = presets.get(index) {
+                    self.switch_keymap(*p);
+                }
             }
         }
         self.note_focus();

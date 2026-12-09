@@ -5,23 +5,23 @@ use rune::tok::{TextStyle, motion};
 use rune::{Color, El, Span, Transition, col, el, row, text};
 
 use crate::host::{
-    CapabilityPrompt, CompletionOverlay, HoverCard, PickerKind, PickerOverlay, PromptOverlay,
-    QuitConfirm, SearchOverlay, UiCommand, UiOverlay,
+    CapabilityPrompt, CompletionOverlay, HoverCard, KeymapPickerOverlay, PickerKind, PickerOverlay,
+    PromptOverlay, QuitConfirm, SearchOverlay, ThemePickerOverlay, UiCommand, UiOverlay,
 };
 use crate::state::UiState;
-use crate::theme::Theme;
+use crate::theme::{Theme, lin};
 
 /// Rows shown at once in a list overlay.
 const VISIBLE_ROWS: usize = 14;
 
-fn scrim(key: &str, dismiss: bool) -> El {
+fn scrim(t: &Theme, key: &str, dismiss: bool) -> El {
     let mut s = col()
         .key(key.to_owned())
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
         .items_center()
-        .fill(Color::BLACK.alpha(0.45))
+        .fill(t.scrim)
         .transition(Transition::opacity());
     if dismiss {
         s = s.on_background_press(|s: &mut UiState| s.host.command(UiCommand::OverlayClose));
@@ -38,7 +38,7 @@ fn panel_card(t: &Theme, key: &str, width: f32) -> El {
         .radius(12.0)
         .fill(t.surface)
         .border(1.0, t.accent.alpha(0.55))
-        .shadow(18.0, 40.0, Color::BLACK.alpha(0.45))
+        .shadow(18.0, 40.0, t.shadow)
         .motion(motion::SNAPPY)
         .transition(Transition::opacity())
         // Presses inside the card must not reach the scrim.
@@ -158,18 +158,15 @@ fn picker(t: &Theme, p: &PickerOverlay) -> El {
                 .min_w(0.0)
                 .truncate(),
         );
+        if !r.category.is_empty() {
+            line = line.child(category_pill(t, &r.category));
+        }
         if !r.hint.is_empty() {
-            line = line.child(
-                el().px(6.0).py(1.0).radius(4.0).fill(t.surface_alt).child(
-                    text(r.hint.clone())
-                        .font(TextStyle::new(11.0, 600.0).mono())
-                        .color(t.accent),
-                ),
-            );
+            line = line.child(key_pill(t, &r.hint));
         }
         card = card.child(line);
     }
-    scrim("overlay-picker", true).pt(84.0).child(card)
+    scrim(t, "overlay-picker", true).pt(84.0).child(card)
 }
 
 fn search(t: &Theme, s: &SearchOverlay) -> El {
@@ -196,7 +193,7 @@ fn search(t: &Theme, s: &SearchOverlay) -> El {
         let sel = i == s.selected;
         let (ms, me) = r.match_range;
         let spans = if ms < me && me <= r.snippet.len() {
-            vec![Span::new(ms, me).color(t.bg).bg(t.warning, 1.0)]
+            vec![Span::new(ms, me).color(t.on_warning).bg(t.warning, 1.0)]
         } else {
             Vec::new()
         };
@@ -220,7 +217,7 @@ fn search(t: &Theme, s: &SearchOverlay) -> El {
                 ),
         );
     }
-    scrim("overlay-search", true).pt(84.0).child(card)
+    scrim(t, "overlay-search", true).pt(84.0).child(card)
 }
 
 fn hover(t: &Theme, h: &HoverCard) -> El {
@@ -316,7 +313,252 @@ fn prompt(t: &Theme, p: &PromptOverlay) -> El {
                 ),
         )
         .child(query_line(t, &p.label, &p.input, ""));
-    scrim("overlay-prompt", true).pt(84.0).child(card)
+    scrim(t, "overlay-prompt", true).pt(84.0).child(card)
+}
+
+/// The tone of a command-palette category pill.
+fn category_tone(t: &Theme, category: &str) -> Color {
+    match category {
+        "Theme" => t.keyword,
+        "Keymap" => t.warning,
+        "Search" => t.info,
+        "LSP" => t.function,
+        "Debug" => t.error,
+        "Window" | "View" => t.operator,
+        "Editing" => t.success,
+        "Plugin" => t.macro_,
+        "File" => t.accent,
+        _ => t.muted,
+    }
+}
+
+/// A small tonal pill naming a command's category.
+fn category_pill(t: &Theme, category: &str) -> El {
+    let tone = category_tone(t, category);
+    el().px(7.0)
+        .py(1.5)
+        .radius(8.0)
+        .fill(tone.alpha(if t.dark { 0.14 } else { 0.12 }))
+        .border(1.0, tone.alpha(0.3))
+        .child(
+            text(category.to_owned())
+                .font(TextStyle::new(10.0, 650.0))
+                .color(tone)
+                .nowrap(),
+        )
+}
+
+/// A keycap-style pill showing a live shortcut such as `space f f` or `C-x C-f`.
+fn key_pill(t: &Theme, keys: &str) -> El {
+    el().px(6.0)
+        .py(1.5)
+        .radius(5.0)
+        .fill(t.bg)
+        .border(1.0, t.border)
+        .child(
+            text(keys.to_owned())
+                .font(TextStyle::new(10.5, 600.0).mono())
+                .color(t.text)
+                .nowrap(),
+        )
+}
+
+/// A crisp color dot for theme swatches.
+fn swatch(t: &Theme, color: u32, size: f32) -> El {
+    el().size(size, size)
+        .min_w(size)
+        .radius(size / 2.0)
+        .fill(lin(color))
+        .border(1.0, t.text.alpha(0.18))
+}
+
+fn theme_picker(t: &Theme, p: &ThemePickerOverlay) -> El {
+    let mut card = panel_card(t, "theme-picker-card", 660.0)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    text("Theme")
+                        .font(TextStyle::new(13.5, 700.0))
+                        .color(t.text),
+                )
+                .child(
+                    text("↑↓ live preview · ⏎ apply · esc revert")
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(t.dim),
+                ),
+        )
+        .child(query_line(t, "◐", &p.query, &p.status));
+    if p.rows.is_empty() {
+        card = card.child(
+            text("No matching themes")
+                .font(TextStyle::new(12.5, 400.0))
+                .color(t.muted)
+                .py(10.0),
+        );
+    }
+    for i in window(p.rows.len(), p.selected) {
+        let r = &p.rows[i];
+        let sel = i == p.selected;
+        let spans: Vec<Span> = r
+            .matched
+            .iter()
+            .filter(|(s, e)| s < e && *e <= r.name.len())
+            .map(|&(s, e)| Span::new(s, e).color(t.accent).weight(750.0))
+            .collect();
+        let dots = row()
+            .gap(4.0)
+            .center_y()
+            .children(r.swatches.iter().map(|c| swatch(t, *c, 10.0)));
+        let mode = if r.is_light { "Light" } else { "Dark" };
+        let mut line = list_row(t, format!("theme-row-{i}"), sel, i)
+            .child(
+                el().px(6.0)
+                    .py(4.0)
+                    .radius(7.0)
+                    .fill(t.bg)
+                    .border(1.0, t.border)
+                    .child(dots),
+            )
+            .child(
+                text(r.name.clone())
+                    .font(TextStyle::new(13.0, if sel { 650.0 } else { 500.0 }))
+                    .color(t.text)
+                    .spans(spans)
+                    .nowrap(),
+            )
+            .child(
+                text(if r.is_custom {
+                    format!("Custom · {}", r.id)
+                } else {
+                    r.family.clone()
+                })
+                .font(TextStyle::new(11.0, 450.0))
+                .color(t.muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+            );
+        if r.is_custom {
+            line = line.child(category_pill(t, "Custom"));
+        }
+        line = line.child(
+            el().px(7.0)
+                .py(1.5)
+                .radius(8.0)
+                .fill(if r.is_light {
+                    t.warning.alpha(0.14)
+                } else {
+                    t.keyword.alpha(0.14)
+                })
+                .child(
+                    text(mode)
+                        .font(TextStyle::new(10.0, 650.0))
+                        .color(if r.is_light { t.warning } else { t.keyword })
+                        .nowrap(),
+                ),
+        );
+        line = line.child(
+            text(if r.active { "●" } else { " " })
+                .font(TextStyle::new(11.0, 700.0))
+                .color(t.success)
+                .w(12.0),
+        );
+        card = card.child(line);
+    }
+    scrim(t, "overlay-theme-picker", true).pt(84.0).child(card)
+}
+
+fn keymap_picker(t: &Theme, p: &KeymapPickerOverlay) -> El {
+    let mut card = panel_card(t, "keymap-picker-card", 640.0).gap(6.0).child(
+        row()
+            .w_full()
+            .justify_between()
+            .center_y()
+            .pb(4.0)
+            .child(
+                text("Keymap home")
+                    .font(TextStyle::new(13.5, 700.0))
+                    .color(t.text),
+            )
+            .child(
+                text("↑↓ select · ⏎ switch · esc close")
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(t.dim),
+            ),
+    );
+    for (i, r) in p.rows.iter().enumerate() {
+        let sel = i == p.selected;
+        let badge = el()
+            .w(64.0)
+            .min_w(64.0)
+            .py(3.0)
+            .radius(6.0)
+            .items_center()
+            .fill(if r.active { t.accent } else { t.surface_alt })
+            .border(1.0, if r.active { t.accent } else { t.border })
+            .child(
+                text(r.badge.clone())
+                    .font(TextStyle::new(10.5, 800.0))
+                    .color(if r.active { t.on_accent } else { t.text })
+                    .nowrap(),
+            );
+        let chords = row()
+            .gap(5.0)
+            .center_y()
+            .children(r.chords.iter().map(|c| key_pill(t, c)));
+        let body = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(4.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(r.label.clone())
+                            .font(TextStyle::new(13.5, 700.0))
+                            .color(t.text)
+                            .nowrap(),
+                    )
+                    .child(
+                        text(if r.active { "● active" } else { "" })
+                            .font(TextStyle::new(10.5, 650.0))
+                            .color(t.success)
+                            .nowrap(),
+                    ),
+            )
+            .child(
+                text(r.description.clone())
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(t.muted)
+                    .w_full()
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(chords);
+        card = card.child(
+            list_row(t, format!("keymap-row-{i}"), sel, i)
+                .py(9.0)
+                .gap(12.0)
+                .border(
+                    1.0,
+                    if sel {
+                        t.accent.alpha(0.5)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .child(badge)
+                .child(body),
+        );
+    }
+    scrim(t, "overlay-keymap-picker", true)
+        .pt(110.0)
+        .child(card)
 }
 
 /// The open overlay.
@@ -327,6 +569,8 @@ pub(crate) fn render_overlay(t: &Theme, overlay: &UiOverlay) -> El {
         UiOverlay::Hover(h) => hover(t, h),
         UiOverlay::Completion(c) => completion(t, c),
         UiOverlay::Prompt(p) => prompt(t, p),
+        UiOverlay::ThemePicker(p) => theme_picker(t, p),
+        UiOverlay::KeymapPicker(p) => keymap_picker(t, p),
     }
 }
 
@@ -345,7 +589,11 @@ fn modal_button(t: &Theme, key: &str, label: &str, tone: Option<Color>, cmd: UiC
                     12.5,
                     if tone.is_some() { 700.0 } else { 600.0 },
                 ))
-                .color(if tone.is_some() { t.bg } else { t.text }),
+                .color(match tone {
+                    Some(c) if c == t.success => t.on_success,
+                    Some(_) => t.on_warning,
+                    None => t.text,
+                }),
         )
 }
 
@@ -387,7 +635,7 @@ pub(crate) fn quit_modal(t: &Theme, q: &QuitConfirm) -> El {
                     UiCommand::QuitDecision { discard: true },
                 )),
         );
-    scrim("overlay-quit", false).justify_center().child(card)
+    scrim(t, "overlay-quit", false).justify_center().child(card)
 }
 
 /// Helix-style infobox listing the keys a pending sequence can continue with.
@@ -400,7 +648,7 @@ pub(crate) fn pending_infobox(t: &Theme, label: Option<String>, hints: &[(String
         .radius(10.0)
         .fill(t.surface)
         .border(1.0, t.border)
-        .shadow(12.0, 30.0, Color::BLACK.alpha(0.4))
+        .shadow(12.0, 30.0, t.shadow)
         .motion(motion::SNAPPY)
         .transition(Transition::opacity())
         .child(
@@ -503,7 +751,7 @@ pub(crate) fn capability_modal(t: &Theme, p: &CapabilityPrompt) -> El {
                     approve,
                 )),
         );
-    scrim("overlay-capability", false)
+    scrim(t, "overlay-capability", false)
         .justify_center()
         .child(card)
 }

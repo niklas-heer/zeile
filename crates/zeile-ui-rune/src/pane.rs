@@ -68,7 +68,7 @@ fn segment(t: &Theme, key: String, label: &str, on: bool, cmd: UiCommand) -> El 
         .child(
             text(label)
                 .font(TextStyle::new(11.0, if on { 650.0 } else { 500.0 }))
-                .color(if on { t.bg } else { t.muted }),
+                .color(if on { t.on_accent } else { t.muted }),
         )
 }
 
@@ -260,14 +260,35 @@ fn row_surface(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
         list.virtual_row_estimates(move |s: &UiState, i| s.row_estimate(pane_id, i))
             .virtual_row_estimates_version(s.host.version())
     };
-    col()
+    let viewport = col()
         .key(scroll_key(pane_id))
+        .w_full()
+        .fill(t.bg)
+        .scroll(ScrollSpec::default());
+    // Uniform rows get a viewport exactly a whole number of rows tall, so every reveal (and
+    // the end of the buffer) rests on a row top and the first visible line is never sliced
+    // under the pane header. The leftover sliver below is plain canvas.
+    let viewport = match s.pane_height(pane_id).filter(|_| meta.fixed_height) {
+        Some(h) => viewport.h(row_aligned_height(h)),
+        None => viewport.grow(1.0).min_h(0.0),
+    };
+    col()
+        .key(body_key(pane_id))
         .grow(1.0)
         .min_h(0.0)
         .w_full()
         .fill(t.bg)
-        .scroll(ScrollSpec::default())
-        .child(list)
+        .child(viewport.child(list))
+}
+
+/// The key of a pane's body, measured for its height.
+pub(crate) fn body_key(pane: PaneId) -> String {
+    format!("pane-body-{}", pane.0)
+}
+
+/// The tallest height of whole `LINE_H` rows that fits in `available` points (at least one row).
+pub(crate) fn row_aligned_height(available: f32) -> f32 {
+    ((available / LINE_H).floor() * LINE_H).max(LINE_H)
 }
 
 /// The authored offset of row offset `row_offset`, normalized across concealed markers the
@@ -631,7 +652,11 @@ fn markdown_row(_s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused
                     Color::TRANSPARENT
                 });
             if checked {
-                b = b.child(text("✓").font(TextStyle::new(11.0, 800.0)).color(t.bg));
+                b = b.child(
+                    text("✓")
+                        .font(TextStyle::new(11.0, 800.0))
+                        .color(t.on_success),
+                );
             }
             content = content.child(b);
             lead += 25.0;
