@@ -1229,7 +1229,14 @@ impl Controller {
     pub(crate) fn on_file_changed(&mut self, path: &Path, kind: WatchEventKind) {
         let buffer = self.buffer_for_path(path);
         let following = self.studio.agent.follow_enabled && kind != WatchEventKind::Removed;
-        if buffer.is_none() && following && path.is_file() && path.starts_with(&self.root) {
+        // The root is canonical; compare against the canonical path so symlinked
+        // locations (macOS `/var` -> `/private/var`) still count as inside it.
+        let inside_root = || {
+            std::fs::canonicalize(path)
+                .unwrap_or_else(|_| path.to_path_buf())
+                .starts_with(&self.root)
+        };
+        if buffer.is_none() && following && path.is_file() && inside_root() {
             self.follow_external_edit(path, None);
         }
         if let Some(id) = buffer {
