@@ -1,0 +1,23 @@
+[package]
+name = "zeile-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zeile"
+path = "src/main.rs"
+
+[dependencies]
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeile-core.workspace = true
+zeile-display.workspace = true
+zeile-plugin-host.workspace = true
+zeile-protocol.workspace = true
+zeile-services.workspace = true
+zeile-ui-rune.workspace = true
+
+[lints]
+workspace = true

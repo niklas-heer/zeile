@@ -1,0 +1,15 @@
+[package]
+name = "zeile-ui-rune"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rune.workspace = true
+rune-mermaid.workspace = true
+zeile-core.workspace = true
+zeile-display.workspace = true
+zeile-protocol.workspace = true
+
+[lints]
+workspace = true

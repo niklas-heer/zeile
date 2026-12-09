@@ -1,0 +1,81 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/zeile-core",
+    "crates/zeile-display",
+    "crates/zeile-services",
+    "crates/zeile-protocol",
+    "crates/zeile-plugin-host",
+    "crates/zeile-ui-rune",
+    "crates/zeile-app",
+]
+default-members = [
+    "crates/zeile-core",
+    "crates/zeile-display",
+    "crates/zeile-services",
+    "crates/zeile-protocol",
+    "crates/zeile-plugin-host",
+    "crates/zeile-ui-rune",
+    "crates/zeile-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/niklas-heer/zeile"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+zeile-core = { path = "crates/zeile-core" }
+zeile-display = { path = "crates/zeile-display" }
+zeile-services = { path = "crates/zeile-services" }
+zeile-protocol = { path = "crates/zeile-protocol" }
+zeile-plugin-host = { path = "crates/zeile-plugin-host" }
+zeile-ui-rune = { path = "crates/zeile-ui-rune" }
+
+# Core editing & search
+ropey = "1.6"
+unicode-segmentation = "1.12"
+encoding_rs = "0.8"
+pulldown-cmark = "0.13"
+similar = "2.7"
+nucleo-matcher = "0.3"
+ignore = "0.4"
+regex = "1.11"
+notify = "8.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+lsp-types = "0.97"
+dirs = "6.0"
+
+# Syntax highlighting
+tree-sitter = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-json = "0.24"
+tree-sitter-toml-ng = "0.7"
+tree-sitter-python = "0.25"
+tree-sitter-javascript = "0.25"
+tree-sitter-bash = "0.25"
+tree-sitter-c = "0.24"
+tree-sitter-go = "0.25"
+
+# Morrow scripting & config runtime
+morrow = { git = "https://github.com/morrow-lang/morrow", rev = "f7aaa57c5e93136a61147118a80d8ffad501cee9", default-features = false, features = ["compiler", "std-core", "std-json", "analysis", "debug"] }
+
+# Anomaly Rune UI (strictly isolated inside zeile-ui-rune and zeile-app)
+rune = { git = "https://github.com/anomalyco/rune", rev = "6a7cb4fadafb212e16aca94369f8abea8066b036", features = ["tooling"] }
+rune-mermaid = { git = "https://github.com/anomalyco/rune", rev = "6a7cb4fadafb212e16aca94369f8abea8066b036" }
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "6a7cb4fadafb212e16aca94369f8abea8066b036" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "6a7cb4fadafb212e16aca94369f8abea8066b036" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "6a7cb4fadafb212e16aca94369f8abea8066b036" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "6a7cb4fadafb212e16aca94369f8abea8066b036" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "6a7cb4fadafb212e16aca94369f8abea8066b036" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "6a7cb4fadafb212e16aca94369f8abea8066b036" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "6a7cb4fadafb212e16aca94369f8abea8066b036" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "6a7cb4fadafb212e16aca94369f8abea8066b036" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "6a7cb4fadafb212e16aca94369f8abea8066b036" }
