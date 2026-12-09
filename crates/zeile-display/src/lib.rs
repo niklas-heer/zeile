@@ -11,6 +11,7 @@
 //! - [`markdown`]: live Markdown analysis with conceal, reveal, and islands.
 //! - [`diff`]: `similar`-based word diffs and gutter marks.
 //! - [`projection`]: the unified, lazy buffer-to-rows projection.
+//! - [`themes`]: the built-in palette catalog and WCAG contrast helpers.
 #![forbid(unsafe_code)]
 
 pub mod diff;
@@ -20,6 +21,7 @@ pub mod markdown;
 pub mod projection;
 mod runs;
 pub mod scene;
+pub mod themes;
 
 pub use diff::{WordDiffChange, WordDiffKind, gutter_marks, word_diff_changes, word_diff_line};
 pub use heights::{HeightIndex, ScrollAnchor};
@@ -34,4 +36,8 @@ pub use scene::{
     BgKind, ConcealRange, DiagSeverity, DisplayFace, GutterMark, InlineDiagnostic, IslandKind,
     RowCaret, RowKind, RowSelection, RowSpec, StyledRun, UnderlineKind, ceil_char_boundary,
     floor_char_boundary, normalize_conceal,
+};
+pub use themes::{
+    ThemeCatalog, ThemePalette, builtin_theme_by_name, builtin_themes, contrast_ratio,
+    parse_hex_rgb, relative_luminance, resolve_theme_alias,
 };

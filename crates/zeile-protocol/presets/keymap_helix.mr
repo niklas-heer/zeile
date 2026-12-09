@@ -1,0 +1,49 @@
+/// Helix keymap preset (`keymap: "helix"`, the default).
+///
+/// Zeile's built-in key bindings already follow Helix, so this preset only spells out the
+/// space-leader pickers and plugin buffers. Bindings use `config.mr` syntax: keys separated
+/// by spaces (`"space f"`), modifiers as `C-` / `A-` / `S-`, an optional mode prefix
+/// (`"insert:C-a"`), and a command name or `plugin.NAME` as the value.
+///
+/// Your own `keybindings` in `config.mr` are applied after this preset.
+
+pub fn keybindings() -> Map<String, String> {
+    [
+        "space f": "file_picker",
+        "space b": "buffer_picker",
+        "space /": "global_search",
+        "space p": "command_palette",
+        "space o": "plugin.outline",
+        "space d": "plugin.diagnostics",
+        "space g": "plugin.git_status",
+        "space k": "hover",
+        "space r": "rename_symbol",
+        "space e": "toggle_sidebar",
+        "space m": "toggle_markdown_projection",
+        "g d": "goto_definition",
+        "] d": "next_diagnostic",
+        "[ d": "prev_diagnostic",
+    ]
+}
+
+test "helix keeps the space-leader pickers" {
+    let k = keybindings()
+    assert_eq(k.get("space f"), Some("file_picker"))
+    assert_eq(k.get("space /"), Some("global_search"))
+    assert_eq(k.get("space p"), Some("command_palette"))
+}
+
+test "helix opens every built-in plugin from the leader" {
+    let k = keybindings()
+    for name in ["outline", "diagnostics", "git_status"] {
+        assert(k.values().contains("plugin." + name))
+    }
+}
+
+test "helix has no empty keys or commands" {
+    let k = keybindings()
+    for key in k.keys() {
+        assert(!key.trim().is_empty())
+        assert(!k.get(key).unwrap_or("").trim().is_empty())
+    }
+}

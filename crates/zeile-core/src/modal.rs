@@ -6,7 +6,7 @@
 //! [`Workspace::execute_command`] directly. Commands that need the host (file
 //! pickers, LSP, plugins) return [`CommandOutcome::Host`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::Path;
 
@@ -36,6 +36,30 @@ pub enum Mode {
     Select,
     /// A `:` command or `/` search prompt is open.
     CommandLine,
+}
+
+/// How a yank register pastes: at the cursor (`Charwise`) or as whole lines
+/// above or below the cursor line (`Linewise`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub enum RegisterKind {
+    #[default]
+    Charwise,
+    Linewise,
+}
+
+impl RegisterKind {
+    /// Linewise when every value ends with a line break (Helix's rule for a
+    /// selection yank), otherwise charwise.
+    #[must_use]
+    pub fn infer(values: &[String]) -> Self {
+        if !values.is_empty() && values.iter().all(|v| v.ends_with(['\n', '\r'])) {
+            Self::Linewise
+        } else {
+            Self::Charwise
+        }
+    }
 }
 
 impl Mode {
@@ -141,6 +165,23 @@ impl KeyInput {
     /// `ret`, `esc`, `backspace`, `del`, `tab`, arrows, `home`, `end`,
     /// `pageup`, `pagedown`, `F1`..`F12`. `S-` is shift and `M-` is super.
     pub fn parse(token: &str) -> Result<Self, KeymapError> {
+        Self::parse_notation(token, false)
+    }
+
+    /// Parses one key in `preset`'s notation. In Emacs and Doom, `M-` is
+    /// Alt (Meta) and `s-` is Super, matching [`KeymapPreset::format_key`];
+    /// `A-` is accepted as Alt in every preset.
+    pub fn parse_for(token: &str, preset: KeymapPreset) -> Result<Self, KeymapError> {
+        Self::parse_notation(token, preset.uses_meta_notation())
+    }
+
+    /// Parses a key sequence in `preset`'s notation (see
+    /// [`KeyInput::parse_for`] and [`KeyInput::parse_sequence`]).
+    pub fn parse_sequence_for(input: &str, preset: KeymapPreset) -> Result<Vec<Self>, KeymapError> {
+        Self::parse_sequence_notation(input, preset.uses_meta_notation())
+    }
+
+    fn parse_notation(token: &str, meta: bool) -> Result<Self, KeymapError> {
         let err = |msg: &str| KeymapError {
             input: token.to_owned(),
             message: msg.to_owned(),
@@ -150,11 +191,14 @@ impl KeyInput {
         loop {
             let mut chars = rest.chars();
             match (chars.next(), chars.next()) {
-                (Some(m @ ('C' | 'A' | 'S' | 'M')), Some('-')) if rest.len() > 2 => {
+                (Some(m @ ('C' | 'A' | 'S' | 'M' | 's')), Some('-'))
+                    if rest.len() > 2 && (m != 's' || meta) =>
+                {
                     match m {
                         'C' => ctrl = true,
                         'A' => alt = true,
                         'S' => shift = true,
+                        'M' if meta => alt = true,
                         _ => super_key = true,
                     }
                     rest = &rest[2..];
@@ -195,6 +239,14 @@ impl KeyInput {
                 }
             }
         };
+        // `S-` on a letter means the uppercase letter, which is what the UI
+        // reports for Shift (so `C-S-p` is Ctrl+`P`, distinct from `C-p`).
+        let key = match key {
+            LogicalKey::Char(c) if shift && c.is_ascii_lowercase() => {
+                LogicalKey::Char(c.to_ascii_uppercase())
+            }
+            other => other,
+        };
         Ok(Self {
             key,
             ctrl,
@@ -208,9 +260,13 @@ impl KeyInput {
     /// Parses a key sequence: whitespace-separated keys, where a token that is
     /// not a single key is read as one key per character (`gg` = `g g`).
     pub fn parse_sequence(input: &str) -> Result<Vec<Self>, KeymapError> {
+        Self::parse_sequence_notation(input, false)
+    }
+
+    fn parse_sequence_notation(input: &str, meta: bool) -> Result<Vec<Self>, KeymapError> {
         let mut out = Vec::new();
         for token in input.split_whitespace() {
-            match Self::parse(token) {
+            match Self::parse_notation(token, meta) {
                 Ok(k) => out.push(k),
                 Err(e) if !token.contains('-') => {
                     let _ = e;
@@ -229,23 +285,34 @@ impl KeyInput {
     }
 }
 
-impl fmt::Display for KeyInput {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl KeyInput {
+    /// Writes the key with the given modifier prefixes. A modified uppercase
+    /// letter is written as `S-` plus the lowercase letter (`C-S-p`).
+    fn write_with(&self, f: &mut impl fmt::Write, alt: &str, super_key: &str) -> fmt::Result {
+        let modified = self.ctrl || self.alt || self.super_key;
+        let shifted_letter = match self.key {
+            LogicalKey::Char(c) if modified && c.is_ascii_uppercase() => Some(c),
+            _ => None,
+        };
         if self.ctrl {
             f.write_str("C-")?;
         }
         if self.alt {
-            f.write_str("A-")?;
+            f.write_str(alt)?;
         }
-        if self.shift && !matches!(self.key, LogicalKey::Char(_)) {
+        if (self.shift && !matches!(self.key, LogicalKey::Char(_))) || shifted_letter.is_some() {
             f.write_str("S-")?;
         }
         if self.super_key {
-            f.write_str("M-")?;
+            f.write_str(super_key)?;
         }
         match self.key {
             LogicalKey::Char(' ') => f.write_str("space"),
-            LogicalKey::Char(c) => write!(f, "{c}"),
+            LogicalKey::Char(c) => write!(
+                f,
+                "{}",
+                shifted_letter.map_or(c, |u| u.to_ascii_lowercase())
+            ),
             LogicalKey::Enter => f.write_str("ret"),
             LogicalKey::Escape => f.write_str("esc"),
             LogicalKey::Backspace => f.write_str("backspace"),
@@ -261,6 +328,20 @@ impl fmt::Display for KeyInput {
             LogicalKey::PageDown => f.write_str("pagedown"),
             LogicalKey::F(n) => write!(f, "F{n}"),
         }
+    }
+
+    /// The key in Emacs notation: Alt is `M-` (Meta) and Super is `s-`.
+    #[must_use]
+    pub fn to_emacs_string(&self) -> String {
+        let mut s = String::new();
+        let _ = self.write_with(&mut s, "M-", "s-");
+        s
+    }
+}
+
+impl fmt::Display for KeyInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write_with(f, "A-", "M-")
     }
 }
 
@@ -319,6 +400,13 @@ pub enum CommandId {
     DeleteForward,
     Indent,
     Unindent,
+    /// Deletes the lines the selections cover into the yank register (`dd`).
+    DeleteLine,
+    /// Yanks the lines the selections cover (`yy`).
+    YankLine,
+    /// Kills from the caret to the end of the line, or the line break when
+    /// the caret is already there (Emacs `C-k`).
+    KillToLineEnd,
     // Modes
     NormalMode,
     /// Toggles Select mode.
@@ -339,6 +427,14 @@ pub enum CommandId {
     FocusRight,
     FocusUp,
     FocusDown,
+    /// Focuses the next window in layout order (Emacs `C-x o`).
+    FocusNextPane,
+    /// Focuses the previous window in layout order.
+    FocusPrevPane,
+    /// Shows the next text buffer in the active window.
+    CycleNextBuffer,
+    /// Shows the previous text buffer in the active window.
+    CyclePrevBuffer,
     OpenFilePicker,
     OpenGlobalSearch,
     OpenCommandPalette,
@@ -356,6 +452,16 @@ pub enum CommandId {
     NextDiagnostic,
     PrevDiagnostic,
     PluginKeyAction(String),
+    /// Shows a plugin's view in the side panel instead of a window.
+    OpenPluginPanel(String),
+    OpenThemePicker,
+    OpenKeymapPicker,
+    /// Opens the Plugin & Config Inspector.
+    OpenInspector,
+    SetKeymapHelix,
+    SetKeymapNeovim,
+    SetKeymapEmacs,
+    SetKeymapDoom,
 }
 
 static COMMANDS: &[(&str, CommandId, &str)] = &[
@@ -540,6 +646,60 @@ static COMMANDS: &[(&str, CommandId, &str)] = &[
         CommandId::PrevDiagnostic,
         "Previous diagnostic",
     ),
+    ("delete_line", CommandId::DeleteLine, "Delete line"),
+    ("yank_line", CommandId::YankLine, "Yank line"),
+    (
+        "kill_to_line_end",
+        CommandId::KillToLineEnd,
+        "Kill to end of line",
+    ),
+    (
+        "focus_next_pane",
+        CommandId::FocusNextPane,
+        "Focus next window",
+    ),
+    (
+        "focus_prev_pane",
+        CommandId::FocusPrevPane,
+        "Focus previous window",
+    ),
+    ("next_buffer", CommandId::CycleNextBuffer, "Next buffer"),
+    ("prev_buffer", CommandId::CyclePrevBuffer, "Previous buffer"),
+    (
+        "open_theme_picker",
+        CommandId::OpenThemePicker,
+        "Theme picker",
+    ),
+    (
+        "open_keymap_picker",
+        CommandId::OpenKeymapPicker,
+        "Keymap home picker",
+    ),
+    (
+        "open_inspector",
+        CommandId::OpenInspector,
+        "Plugin & config inspector",
+    ),
+    (
+        "keymap_helix",
+        CommandId::SetKeymapHelix,
+        "Switch to the Helix keymap",
+    ),
+    (
+        "keymap_neovim",
+        CommandId::SetKeymapNeovim,
+        "Switch to the Neovim keymap",
+    ),
+    (
+        "keymap_emacs",
+        CommandId::SetKeymapEmacs,
+        "Switch to the Emacs keymap",
+    ),
+    (
+        "keymap_doom",
+        CommandId::SetKeymapDoom,
+        "Switch to the Doom Emacs keymap",
+    ),
 ];
 
 /// Helix command names accepted as aliases.
@@ -575,6 +735,97 @@ static ALIASES: &[(&str, &str)] = &[
     ("completion", "trigger_completion"),
     ("goto_next_diag", "next_diagnostic"),
     ("goto_prev_diag", "prev_diagnostic"),
+    ("theme_picker", "open_theme_picker"),
+    ("keymap_picker", "open_keymap_picker"),
+    ("inspector", "open_inspector"),
+    ("debug_inspector", "open_inspector"),
+    ("kill_line", "kill_to_line_end"),
+    ("goto_next_buffer", "next_buffer"),
+    ("goto_previous_buffer", "prev_buffer"),
+    ("other_window", "focus_next_pane"),
+    ("rotate_view", "focus_next_pane"),
+    ("rotate_view_reverse", "focus_prev_pane"),
+];
+
+/// User-facing commands for the command palette, grouped by category.
+static PALETTE_COMMANDS: &[CommandId] = &[
+    // File
+    CommandId::OpenFilePicker,
+    CommandId::OpenBufferPicker,
+    CommandId::Save,
+    CommandId::SaveAll,
+    CommandId::CloseBuffer,
+    CommandId::CloseBufferForce,
+    CommandId::CycleNextBuffer,
+    CommandId::CyclePrevBuffer,
+    CommandId::Quit,
+    // Search
+    CommandId::OpenGlobalSearch,
+    CommandId::SearchPrompt,
+    CommandId::SearchNext,
+    CommandId::SearchPrev,
+    // View
+    CommandId::ToggleSidebar,
+    CommandId::ToggleMarkdownProjection,
+    CommandId::CommandMode,
+    // Window
+    CommandId::SplitVertical,
+    CommandId::SplitHorizontal,
+    CommandId::ClosePane,
+    CommandId::FocusNextPane,
+    CommandId::FocusPrevPane,
+    CommandId::FocusLeft,
+    CommandId::FocusRight,
+    CommandId::FocusUp,
+    CommandId::FocusDown,
+    // LSP
+    CommandId::GotoDefinition,
+    CommandId::Hover,
+    CommandId::RenameSymbol,
+    CommandId::FormatBuffer,
+    CommandId::TriggerCompletion,
+    CommandId::NextDiagnostic,
+    CommandId::PrevDiagnostic,
+    // Theme
+    CommandId::OpenThemePicker,
+    // Keymap
+    CommandId::OpenKeymapPicker,
+    CommandId::SetKeymapHelix,
+    CommandId::SetKeymapNeovim,
+    CommandId::SetKeymapEmacs,
+    CommandId::SetKeymapDoom,
+    // Debug
+    CommandId::OpenInspector,
+    CommandId::ReloadConfig,
+    // Plugin
+    CommandId::ReloadPlugins,
+    // Editing
+    CommandId::Undo,
+    CommandId::Redo,
+    CommandId::Yank,
+    CommandId::YankLine,
+    CommandId::PasteAfter,
+    CommandId::PasteBefore,
+    CommandId::DeleteSelection,
+    CommandId::DeleteLine,
+    CommandId::KillToLineEnd,
+    CommandId::ChangeSelection,
+    CommandId::Indent,
+    CommandId::Unindent,
+    CommandId::OpenBelow,
+    CommandId::OpenAbove,
+    // Navigation
+    CommandId::DocStart,
+    CommandId::DocEnd,
+    CommandId::SelectAll,
+    CommandId::ExtendLine,
+    CommandId::MatchBracket,
+    CommandId::AddCursorBelow,
+    CommandId::AddCursorAbove,
+    CommandId::KeepPrimarySelection,
+    CommandId::CollapseSelection,
+    CommandId::FlipSelection,
+    CommandId::SelectMode,
 ];
 
 impl CommandId {
@@ -588,6 +839,7 @@ impl CommandId {
             Self::InsertText(s) => format!("insert_text:{s}"),
             Self::OpenPluginBuffer(s) => format!("open_plugin_buffer:{s}"),
             Self::PluginKeyAction(s) => format!("plugin_key_action:{s}"),
+            Self::OpenPluginPanel(s) => format!("open_plugin_panel:{s}"),
             other => COMMANDS
                 .iter()
                 .find(|(_, c, _)| c == other)
@@ -605,6 +857,7 @@ impl CommandId {
             Self::InsertText(s) => format!("Insert {s:?}"),
             Self::OpenPluginBuffer(s) => format!("Open {s}"),
             Self::PluginKeyAction(s) => format!("Plugin action {s}"),
+            Self::OpenPluginPanel(s) => format!("Show {s} panel"),
             other => COMMANDS
                 .iter()
                 .find(|(_, c, _)| c == other)
@@ -629,6 +882,9 @@ impl CommandId {
                 "plugin_key_action" if !arg.is_empty() => {
                     Some(Self::PluginKeyAction(arg.to_owned()))
                 }
+                "open_plugin_panel" if !arg.is_empty() => {
+                    Some(Self::OpenPluginPanel(arg.to_owned()))
+                }
                 _ => None,
             };
         }
@@ -647,6 +903,125 @@ impl CommandId {
         COMMANDS.iter().map(|(_, c, _)| c)
     }
 
+    /// User-facing commands for the command palette, ordered by category.
+    /// Excludes [`CommandId::OpenCommandPalette`] itself and low-level
+    /// keystroke commands such as single-character motions.
+    #[must_use]
+    pub fn all_palette_commands() -> &'static [Self] {
+        PALETTE_COMMANDS
+    }
+
+    /// The command-palette group: `"Navigation"`, `"Editing"`, `"Search"`,
+    /// `"View"`, `"Window"`, `"LSP"`, `"Theme"`, `"Keymap"`, `"Plugin"`,
+    /// `"Debug"`, or `"File"`.
+    #[must_use]
+    pub const fn category(&self) -> &'static str {
+        match self {
+            Self::MoveLeft
+            | Self::MoveRight
+            | Self::MoveUp
+            | Self::MoveDown
+            | Self::WordForward
+            | Self::WordBackward
+            | Self::WordEnd
+            | Self::LineStart
+            | Self::LineEnd
+            | Self::FirstNonBlank
+            | Self::DocStart
+            | Self::DocEnd
+            | Self::PageUp
+            | Self::PageDown
+            | Self::ExtendLine
+            | Self::SelectAll
+            | Self::FindChar(..)
+            | Self::MatchBracket
+            | Self::AddCursorBelow
+            | Self::AddCursorAbove
+            | Self::KeepPrimarySelection
+            | Self::CollapseSelection
+            | Self::FlipSelection
+            | Self::NormalMode
+            | Self::SelectMode => "Navigation",
+            Self::InsertBefore
+            | Self::InsertAfter
+            | Self::InsertLineStart
+            | Self::InsertLineEnd
+            | Self::OpenBelow
+            | Self::OpenAbove
+            | Self::DeleteSelection
+            | Self::ChangeSelection
+            | Self::Yank
+            | Self::PasteAfter
+            | Self::PasteBefore
+            | Self::Undo
+            | Self::Redo
+            | Self::InsertText(_)
+            | Self::InsertNewline
+            | Self::Backspace
+            | Self::DeleteForward
+            | Self::Indent
+            | Self::Unindent
+            | Self::DeleteLine
+            | Self::YankLine
+            | Self::KillToLineEnd => "Editing",
+            Self::SearchPrompt | Self::SearchNext | Self::SearchPrev | Self::OpenGlobalSearch => {
+                "Search"
+            }
+            Self::CommandMode
+            | Self::OpenCommandPalette
+            | Self::ToggleMarkdownProjection
+            | Self::ToggleSidebar => "View",
+            Self::ClosePane
+            | Self::SplitHorizontal
+            | Self::SplitVertical
+            | Self::FocusLeft
+            | Self::FocusRight
+            | Self::FocusUp
+            | Self::FocusDown
+            | Self::FocusNextPane
+            | Self::FocusPrevPane => "Window",
+            Self::GotoDefinition
+            | Self::Hover
+            | Self::TriggerCompletion
+            | Self::RenameSymbol
+            | Self::FormatBuffer
+            | Self::NextDiagnostic
+            | Self::PrevDiagnostic => "LSP",
+            Self::OpenThemePicker => "Theme",
+            Self::OpenKeymapPicker
+            | Self::SetKeymapHelix
+            | Self::SetKeymapNeovim
+            | Self::SetKeymapEmacs
+            | Self::SetKeymapDoom => "Keymap",
+            Self::OpenPluginBuffer(_)
+            | Self::OpenPluginPanel(_)
+            | Self::ReloadPlugins
+            | Self::PluginKeyAction(_) => "Plugin",
+            Self::OpenInspector | Self::ReloadConfig => "Debug",
+            Self::Save
+            | Self::SaveAll
+            | Self::Quit
+            | Self::CloseBuffer
+            | Self::CloseBufferForce
+            | Self::OpenFilePicker
+            | Self::OpenBufferPicker
+            | Self::CycleNextBuffer
+            | Self::CyclePrevBuffer => "File",
+        }
+    }
+
+    /// The keymap home a `SetKeymap*` command selects.
+    #[must_use]
+    pub const fn keymap_preset(&self) -> Option<KeymapPreset> {
+        match self {
+            Self::SetKeymapHelix => Some(KeymapPreset::Helix),
+            Self::SetKeymapNeovim => Some(KeymapPreset::Neovim),
+            Self::SetKeymapEmacs => Some(KeymapPreset::Emacs),
+            Self::SetKeymapDoom => Some(KeymapPreset::Doom),
+            _ => None,
+        }
+    }
+
     /// True for commands only the host can carry out.
     #[must_use]
     pub const fn is_host_command(&self) -> bool {
@@ -657,6 +1032,14 @@ impl CommandId {
                 | Self::OpenCommandPalette
                 | Self::OpenBufferPicker
                 | Self::OpenPluginBuffer(_)
+                | Self::OpenPluginPanel(_)
+                | Self::OpenThemePicker
+                | Self::OpenKeymapPicker
+                | Self::OpenInspector
+                | Self::SetKeymapHelix
+                | Self::SetKeymapNeovim
+                | Self::SetKeymapEmacs
+                | Self::SetKeymapDoom
                 | Self::ReloadConfig
                 | Self::ReloadPlugins
                 | Self::GotoDefinition
@@ -669,6 +1052,147 @@ impl CommandId {
                 | Self::PrevDiagnostic
                 | Self::PluginKeyAction(_)
         )
+    }
+}
+
+// ----- keymap presets ---------------------------------------------------------------
+
+/// A built-in keymap "home": the bindings a user starts from before
+/// `config.mr` overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum KeymapPreset {
+    /// Selection-first modal editing.
+    #[default]
+    Helix,
+    /// Verb-first Vim/Neovim modal editing with a Space leader.
+    Neovim,
+    /// Modeless Emacs chords (`C-x`, `C-h`, `M-x`).
+    Emacs,
+    /// Evil (Vim) motions plus the Doom Emacs Space mnemonic tree.
+    Doom,
+}
+
+impl KeymapPreset {
+    /// Parses a preset name: `helix`, `neovim`/`nvim`/`vim`, `emacs`, or
+    /// `doom`/`doom-emacs` (case-insensitive).
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "helix" | "hx" => Some(Self::Helix),
+            "neovim" | "nvim" | "vim" => Some(Self::Neovim),
+            "emacs" => Some(Self::Emacs),
+            "doom" | "doom-emacs" | "doom_emacs" => Some(Self::Doom),
+            _ => None,
+        }
+    }
+
+    /// The stable lowercase id used in config and session files.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Helix => "helix",
+            Self::Neovim => "neovim",
+            Self::Emacs => "emacs",
+            Self::Doom => "doom",
+        }
+    }
+
+    /// The display name.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Helix => "Helix",
+            Self::Neovim => "Neovim",
+            Self::Emacs => "Emacs",
+            Self::Doom => "Doom Emacs",
+        }
+    }
+
+    /// The short status-bar badge.
+    #[must_use]
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Helix => "HELIX",
+            Self::Neovim => "NVIM",
+            Self::Emacs => "EMACS",
+            Self::Doom => "DOOM",
+        }
+    }
+
+    /// A one-line description of the home's editing style.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Helix => "Selection-first modal editing: select, then act (space menu, gd, x, d)",
+            Self::Neovim => "Verb-first Vim motions (dd, yy, gg, C-w) with a Space leader",
+            Self::Emacs => "Modeless chords: C-x C-f, C-x C-s, C-k, C-y, M-x",
+            Self::Doom => "Evil Vim motions plus Doom's Space mnemonic tree (SPC f f, SPC b b)",
+        }
+    }
+
+    /// Every preset, in picker order.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[Self::Helix, Self::Neovim, Self::Emacs, Self::Doom]
+    }
+
+    /// The mode the editor rests in: `Insert` for Emacs, `Normal` otherwise.
+    #[must_use]
+    pub const fn default_mode(self) -> Mode {
+        match self {
+            Self::Emacs => Mode::Insert,
+            Self::Helix | Self::Neovim | Self::Doom => Mode::Normal,
+        }
+    }
+
+    /// The `SetKeymap*` command that selects this preset.
+    #[must_use]
+    pub const fn command(self) -> CommandId {
+        match self {
+            Self::Helix => CommandId::SetKeymapHelix,
+            Self::Neovim => CommandId::SetKeymapNeovim,
+            Self::Emacs => CommandId::SetKeymapEmacs,
+            Self::Doom => CommandId::SetKeymapDoom,
+        }
+    }
+
+    /// True when Normal-mode motions select text (Helix). Otherwise motions
+    /// only move the cursor, as in Vim and Emacs.
+    #[must_use]
+    pub const fn selection_first(self) -> bool {
+        matches!(self, Self::Helix)
+    }
+
+    /// True when Alt is written `M-` (Meta), as in Emacs and Doom.
+    #[must_use]
+    pub const fn uses_meta_notation(self) -> bool {
+        matches!(self, Self::Emacs | Self::Doom)
+    }
+
+    /// Formats one key in this preset's notation (`A-x` in Helix and Neovim,
+    /// `M-x` in Emacs and Doom).
+    #[must_use]
+    pub fn format_key(self, key: &KeyInput) -> String {
+        if self.uses_meta_notation() {
+            key.to_emacs_string()
+        } else {
+            key.to_string()
+        }
+    }
+
+    /// Formats a key sequence, space-separated (`space f f`, `C-x C-f`).
+    #[must_use]
+    pub fn format_keys(self, keys: &[KeyInput]) -> String {
+        keys.iter()
+            .map(|k| self.format_key(k))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+impl fmt::Display for KeymapPreset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
     }
 }
 
@@ -784,13 +1308,37 @@ pub struct Keymap {
     pending: Vec<KeyInput>,
     pending_mode: Mode,
     awaiting_char: Option<bool>,
+    preset: KeymapPreset,
 }
 
 impl Default for Keymap {
     fn default() -> Self {
-        Self::helix_default()
+        Self::helix()
     }
 }
+
+/// Parses a built-in key sequence. Every built-in table is covered by tests,
+/// so a typo fails loudly in debug builds.
+fn builtin_keys(s: &str) -> Vec<KeyInput> {
+    let parsed = KeyInput::parse_sequence(s);
+    debug_assert!(parsed.is_ok(), "invalid built-in key sequence {s:?}");
+    parsed.unwrap_or_default()
+}
+
+const fn cmd(c: CommandId) -> KeyAction {
+    KeyAction::Command(c)
+}
+
+fn plugin_buffer(name: &str) -> KeyAction {
+    cmd(CommandId::OpenPluginBuffer(name.to_owned()))
+}
+
+fn plugin_panel(name: &str) -> KeyAction {
+    cmd(CommandId::OpenPluginPanel(name.to_owned()))
+}
+
+const NORMAL_SELECT: &[Mode] = &[Mode::Normal, Mode::Select];
+const EMACS_MODES: &[Mode] = &[Mode::Normal, Mode::Insert, Mode::Select];
 
 impl Keymap {
     /// A keymap with no bindings.
@@ -801,95 +1349,138 @@ impl Keymap {
             pending: Vec::new(),
             pending_mode: Mode::Normal,
             awaiting_char: None,
+            preset: KeymapPreset::Helix,
         }
     }
 
-    /// The default Helix-style bindings.
+    fn empty_for(preset: KeymapPreset) -> Self {
+        Self {
+            preset,
+            ..Self::empty()
+        }
+    }
+
+    /// The built-in bindings of `preset`.
+    #[must_use]
+    pub fn for_preset(preset: KeymapPreset) -> Self {
+        match preset {
+            KeymapPreset::Helix => Self::helix(),
+            KeymapPreset::Neovim => Self::neovim(),
+            KeymapPreset::Emacs => Self::emacs(),
+            KeymapPreset::Doom => Self::doom(),
+        }
+    }
+
+    /// The preset these bindings started from.
+    #[must_use]
+    pub const fn preset(&self) -> KeymapPreset {
+        self.preset
+    }
+
+    fn bind_table(&mut self, modes: &[Mode], table: &[(&str, KeyAction)]) {
+        for mode in modes {
+            for (keys, action) in table {
+                self.bind_action(*mode, &builtin_keys(keys), action.clone());
+            }
+        }
+    }
+
+    fn label_table(&mut self, modes: &[Mode], labels: &[(&str, &str)]) {
+        for mode in modes {
+            for (keys, label) in labels {
+                self.set_group_label(*mode, &builtin_keys(keys), label);
+            }
+        }
+    }
+
+    /// The default Helix-style bindings. Same as [`Keymap::helix`].
     #[must_use]
     pub fn helix_default() -> Self {
+        Self::helix()
+    }
+
+    /// The Helix home: selection-first modal editing with the Space menu.
+    #[must_use]
+    pub fn helix() -> Self {
         use CommandId as C;
-        let mut km = Self::empty();
-        let k = |s: &str| KeyInput::parse_sequence(s).unwrap_or_default();
+        let mut km = Self::empty_for(KeymapPreset::Helix);
+        let k = builtin_keys;
 
         let normal: Vec<(&str, KeyAction)> = vec![
-            ("h", KeyAction::Command(C::MoveLeft)),
-            ("left", KeyAction::Command(C::MoveLeft)),
-            ("l", KeyAction::Command(C::MoveRight)),
-            ("right", KeyAction::Command(C::MoveRight)),
-            ("j", KeyAction::Command(C::MoveDown)),
-            ("down", KeyAction::Command(C::MoveDown)),
-            ("k", KeyAction::Command(C::MoveUp)),
-            ("up", KeyAction::Command(C::MoveUp)),
-            ("w", KeyAction::Command(C::WordForward)),
-            ("b", KeyAction::Command(C::WordBackward)),
-            ("e", KeyAction::Command(C::WordEnd)),
-            ("x", KeyAction::Command(C::ExtendLine)),
-            ("%", KeyAction::Command(C::SelectAll)),
-            ("v", KeyAction::Command(C::SelectMode)),
-            ("i", KeyAction::Command(C::InsertBefore)),
-            ("a", KeyAction::Command(C::InsertAfter)),
-            ("I", KeyAction::Command(C::InsertLineStart)),
-            ("A", KeyAction::Command(C::InsertLineEnd)),
-            ("o", KeyAction::Command(C::OpenBelow)),
-            ("O", KeyAction::Command(C::OpenAbove)),
-            ("d", KeyAction::Command(C::DeleteSelection)),
-            ("c", KeyAction::Command(C::ChangeSelection)),
-            ("y", KeyAction::Command(C::Yank)),
-            ("p", KeyAction::Command(C::PasteAfter)),
-            ("P", KeyAction::Command(C::PasteBefore)),
-            ("u", KeyAction::Command(C::Undo)),
-            ("U", KeyAction::Command(C::Redo)),
-            ("C", KeyAction::Command(C::AddCursorBelow)),
-            ("A-C", KeyAction::Command(C::AddCursorAbove)),
-            (",", KeyAction::Command(C::KeepPrimarySelection)),
-            (";", KeyAction::Command(C::CollapseSelection)),
-            ("A-;", KeyAction::Command(C::FlipSelection)),
-            ("gt", KeyAction::Command(C::Indent)),
-            ("lt", KeyAction::Command(C::Unindent)),
+            ("h", cmd(C::MoveLeft)),
+            ("left", cmd(C::MoveLeft)),
+            ("l", cmd(C::MoveRight)),
+            ("right", cmd(C::MoveRight)),
+            ("j", cmd(C::MoveDown)),
+            ("down", cmd(C::MoveDown)),
+            ("k", cmd(C::MoveUp)),
+            ("up", cmd(C::MoveUp)),
+            ("w", cmd(C::WordForward)),
+            ("b", cmd(C::WordBackward)),
+            ("e", cmd(C::WordEnd)),
+            ("x", cmd(C::ExtendLine)),
+            ("%", cmd(C::SelectAll)),
+            ("v", cmd(C::SelectMode)),
+            ("i", cmd(C::InsertBefore)),
+            ("a", cmd(C::InsertAfter)),
+            ("I", cmd(C::InsertLineStart)),
+            ("A", cmd(C::InsertLineEnd)),
+            ("o", cmd(C::OpenBelow)),
+            ("O", cmd(C::OpenAbove)),
+            ("d", cmd(C::DeleteSelection)),
+            ("c", cmd(C::ChangeSelection)),
+            ("y", cmd(C::Yank)),
+            ("p", cmd(C::PasteAfter)),
+            ("P", cmd(C::PasteBefore)),
+            ("u", cmd(C::Undo)),
+            ("U", cmd(C::Redo)),
+            ("C", cmd(C::AddCursorBelow)),
+            ("A-C", cmd(C::AddCursorAbove)),
+            (",", cmd(C::KeepPrimarySelection)),
+            (";", cmd(C::CollapseSelection)),
+            ("A-;", cmd(C::FlipSelection)),
+            ("gt", cmd(C::Indent)),
+            ("lt", cmd(C::Unindent)),
             ("f", KeyAction::AwaitChar { inclusive: true }),
             ("t", KeyAction::AwaitChar { inclusive: false }),
-            ("/", KeyAction::Command(C::SearchPrompt)),
-            ("n", KeyAction::Command(C::SearchNext)),
-            ("N", KeyAction::Command(C::SearchPrev)),
-            (":", KeyAction::Command(C::CommandMode)),
-            ("=", KeyAction::Command(C::FormatBuffer)),
-            ("home", KeyAction::Command(C::LineStart)),
-            ("end", KeyAction::Command(C::LineEnd)),
-            ("pageup", KeyAction::Command(C::PageUp)),
-            ("pagedown", KeyAction::Command(C::PageDown)),
-            ("C-b", KeyAction::Command(C::PageUp)),
-            ("C-f", KeyAction::Command(C::PageDown)),
-            ("esc", KeyAction::Command(C::NormalMode)),
-            ("g g", KeyAction::Command(C::DocStart)),
-            ("g e", KeyAction::Command(C::DocEnd)),
-            ("g h", KeyAction::Command(C::LineStart)),
-            ("g l", KeyAction::Command(C::LineEnd)),
-            ("g s", KeyAction::Command(C::FirstNonBlank)),
-            ("g d", KeyAction::Command(C::GotoDefinition)),
-            ("m m", KeyAction::Command(C::MatchBracket)),
-            ("] d", KeyAction::Command(C::NextDiagnostic)),
-            ("[ d", KeyAction::Command(C::PrevDiagnostic)),
-            ("space f", KeyAction::Command(C::OpenFilePicker)),
-            ("space /", KeyAction::Command(C::OpenGlobalSearch)),
-            ("space b", KeyAction::Command(C::OpenBufferPicker)),
-            ("space p", KeyAction::Command(C::OpenCommandPalette)),
-            ("space m", KeyAction::Command(C::ToggleMarkdownProjection)),
-            (
-                "space g",
-                KeyAction::Command(C::OpenPluginBuffer("git.status".into())),
-            ),
-            (
-                "space o",
-                KeyAction::Command(C::OpenPluginBuffer("outline".into())),
-            ),
-            (
-                "space d",
-                KeyAction::Command(C::OpenPluginBuffer("diagnostics".into())),
-            ),
-            ("space k", KeyAction::Command(C::Hover)),
-            ("space r", KeyAction::Command(C::RenameSymbol)),
-            ("space e", KeyAction::Command(C::ToggleSidebar)),
-            (":", KeyAction::Command(C::CommandMode)),
+            ("/", cmd(C::SearchPrompt)),
+            ("n", cmd(C::SearchNext)),
+            ("N", cmd(C::SearchPrev)),
+            (":", cmd(C::CommandMode)),
+            ("=", cmd(C::FormatBuffer)),
+            ("home", cmd(C::LineStart)),
+            ("end", cmd(C::LineEnd)),
+            ("pageup", cmd(C::PageUp)),
+            ("pagedown", cmd(C::PageDown)),
+            ("C-b", cmd(C::PageUp)),
+            ("C-f", cmd(C::PageDown)),
+            ("esc", cmd(C::NormalMode)),
+            ("C-S-p", cmd(C::OpenCommandPalette)),
+            ("g g", cmd(C::DocStart)),
+            ("g e", cmd(C::DocEnd)),
+            ("g h", cmd(C::LineStart)),
+            ("g l", cmd(C::LineEnd)),
+            ("g s", cmd(C::FirstNonBlank)),
+            ("g d", cmd(C::GotoDefinition)),
+            ("m m", cmd(C::MatchBracket)),
+            ("] d", cmd(C::NextDiagnostic)),
+            ("[ d", cmd(C::PrevDiagnostic)),
+            ("space f", cmd(C::OpenFilePicker)),
+            ("space /", cmd(C::OpenGlobalSearch)),
+            ("space b", cmd(C::OpenBufferPicker)),
+            ("space p", cmd(C::OpenCommandPalette)),
+            ("space m", cmd(C::ToggleMarkdownProjection)),
+            ("space g", plugin_buffer("git.status")),
+            ("space o", plugin_buffer("outline")),
+            ("space d", plugin_buffer("diagnostics")),
+            ("space k", cmd(C::Hover)),
+            ("space r", cmd(C::RenameSymbol)),
+            ("space e", cmd(C::ToggleSidebar)),
+            ("space t t", cmd(C::OpenThemePicker)),
+            ("space t k", cmd(C::OpenKeymapPicker)),
+            ("space t m", cmd(C::ToggleMarkdownProjection)),
+            ("space h d", cmd(C::OpenInspector)),
+            ("space h r", cmd(C::ReloadConfig)),
         ];
         let window: Vec<(&str, CommandId)> = vec![
             ("v", C::SplitVertical),
@@ -900,44 +1491,389 @@ impl Keymap {
             ("l", C::FocusRight),
             ("q", C::ClosePane),
         ];
+        km.bind_table(NORMAL_SELECT, &normal);
         for mode in [Mode::Normal, Mode::Select] {
-            for (keys, action) in &normal {
-                km.bind_action(mode, &k(keys), action.clone());
-            }
             for prefix in ["space w", "C-w"] {
-                for (key, cmd) in &window {
+                for (key, c) in &window {
                     let mut seq = k(prefix);
                     seq.extend(k(key));
-                    km.bind(mode, &seq, cmd.clone());
+                    km.bind(mode, &seq, c.clone());
                 }
             }
-            km.set_group_label(mode, &k("g"), "Goto");
-            km.set_group_label(mode, &k("m"), "Match");
-            km.set_group_label(mode, &k("]"), "Next");
-            km.set_group_label(mode, &k("["), "Previous");
-            km.set_group_label(mode, &k("space"), "Space");
-            km.set_group_label(mode, &k("space w"), "Window");
-            km.set_group_label(mode, &k("C-w"), "Window");
         }
+        km.label_table(
+            NORMAL_SELECT,
+            &[
+                ("g", "Goto"),
+                ("m", "Match"),
+                ("]", "Next"),
+                ("[", "Previous"),
+                ("space", "Space"),
+                ("space w", "Window"),
+                ("space t", "Theme / Toggle"),
+                ("space h", "Help / Debug"),
+                ("C-w", "Window"),
+            ],
+        );
         km.bind(Mode::Select, &k("v"), C::NormalMode);
 
-        let insert: Vec<(&str, CommandId)> = vec![
-            ("esc", C::NormalMode),
-            ("ret", C::InsertNewline),
-            ("backspace", C::Backspace),
-            ("del", C::DeleteForward),
-            ("tab", C::InsertText("    ".into())),
-            ("left", C::MoveLeft),
-            ("right", C::MoveRight),
-            ("up", C::MoveUp),
-            ("down", C::MoveDown),
-            ("home", C::LineStart),
-            ("end", C::LineEnd),
-            ("C-x", C::TriggerCompletion),
+        let insert: Vec<(&str, KeyAction)> = vec![
+            ("esc", cmd(C::NormalMode)),
+            ("ret", cmd(C::InsertNewline)),
+            ("backspace", cmd(C::Backspace)),
+            ("del", cmd(C::DeleteForward)),
+            ("tab", cmd(C::InsertText("    ".into()))),
+            ("left", cmd(C::MoveLeft)),
+            ("right", cmd(C::MoveRight)),
+            ("up", cmd(C::MoveUp)),
+            ("down", cmd(C::MoveDown)),
+            ("home", cmd(C::LineStart)),
+            ("end", cmd(C::LineEnd)),
+            ("C-x", cmd(C::TriggerCompletion)),
+            ("C-S-p", cmd(C::OpenCommandPalette)),
         ];
-        for (keys, cmd) in insert {
-            km.bind(Mode::Insert, &k(keys), cmd);
-        }
+        km.bind_table(&[Mode::Insert], &insert);
+        km
+    }
+
+    /// Vim motions and verbs shared by the Neovim and Doom homes.
+    fn vim_core(preset: KeymapPreset) -> Self {
+        use CommandId as C;
+        let mut km = Self::empty_for(preset);
+
+        // Motions extend in Select (Visual) mode and move in Normal mode.
+        let motions: Vec<(&str, KeyAction)> = vec![
+            ("h", cmd(C::MoveLeft)),
+            ("left", cmd(C::MoveLeft)),
+            ("l", cmd(C::MoveRight)),
+            ("right", cmd(C::MoveRight)),
+            ("j", cmd(C::MoveDown)),
+            ("down", cmd(C::MoveDown)),
+            ("k", cmd(C::MoveUp)),
+            ("up", cmd(C::MoveUp)),
+            ("w", cmd(C::WordForward)),
+            ("b", cmd(C::WordBackward)),
+            ("e", cmd(C::WordEnd)),
+            ("0", cmd(C::LineStart)),
+            ("home", cmd(C::LineStart)),
+            ("$", cmd(C::LineEnd)),
+            ("end", cmd(C::LineEnd)),
+            ("^", cmd(C::FirstNonBlank)),
+            ("g g", cmd(C::DocStart)),
+            ("G", cmd(C::DocEnd)),
+            ("%", cmd(C::MatchBracket)),
+            ("f", KeyAction::AwaitChar { inclusive: true }),
+            ("t", KeyAction::AwaitChar { inclusive: false }),
+            ("C-d", cmd(C::PageDown)),
+            ("C-u", cmd(C::PageUp)),
+            ("pagedown", cmd(C::PageDown)),
+            ("pageup", cmd(C::PageUp)),
+            ("n", cmd(C::SearchNext)),
+            ("N", cmd(C::SearchPrev)),
+            (":", cmd(C::CommandMode)),
+            ("C-S-p", cmd(C::OpenCommandPalette)),
+        ];
+        km.bind_table(NORMAL_SELECT, &motions);
+
+        let normal: Vec<(&str, KeyAction)> = vec![
+            ("i", cmd(C::InsertBefore)),
+            ("a", cmd(C::InsertAfter)),
+            ("I", cmd(C::InsertLineStart)),
+            ("A", cmd(C::InsertLineEnd)),
+            ("o", cmd(C::OpenBelow)),
+            ("O", cmd(C::OpenAbove)),
+            ("x", cmd(C::DeleteSelection)),
+            ("D", cmd(C::KillToLineEnd)),
+            ("d d", cmd(C::DeleteLine)),
+            ("y y", cmd(C::YankLine)),
+            ("p", cmd(C::PasteAfter)),
+            ("P", cmd(C::PasteBefore)),
+            ("u", cmd(C::Undo)),
+            ("C-r", cmd(C::Redo)),
+            ("v", cmd(C::SelectMode)),
+            ("/", cmd(C::SearchPrompt)),
+            ("esc", cmd(C::NormalMode)),
+            ("> >", cmd(C::Indent)),
+            ("< <", cmd(C::Unindent)),
+            ("K", cmd(C::Hover)),
+            ("g d", cmd(C::GotoDefinition)),
+            ("] d", cmd(C::NextDiagnostic)),
+            ("[ d", cmd(C::PrevDiagnostic)),
+            ("] b", cmd(C::CycleNextBuffer)),
+            ("[ b", cmd(C::CyclePrevBuffer)),
+            ("C-w v", cmd(C::SplitVertical)),
+            ("C-w s", cmd(C::SplitHorizontal)),
+            ("C-w h", cmd(C::FocusLeft)),
+            ("C-w j", cmd(C::FocusDown)),
+            ("C-w k", cmd(C::FocusUp)),
+            ("C-w l", cmd(C::FocusRight)),
+            ("C-w w", cmd(C::FocusNextPane)),
+            ("C-w C-w", cmd(C::FocusNextPane)),
+            ("C-w q", cmd(C::ClosePane)),
+        ];
+        km.bind_table(&[Mode::Normal], &normal);
+        km.label_table(
+            &[Mode::Normal],
+            &[
+                ("g", "Goto"),
+                ("d", "Delete"),
+                ("y", "Yank"),
+                (">", "Indent"),
+                ("<", "Unindent"),
+                ("]", "Next"),
+                ("[", "Previous"),
+                ("C-w", "Window"),
+            ],
+        );
+        km.label_table(&[Mode::Select], &[("g", "Goto")]);
+
+        let visual: Vec<(&str, KeyAction)> = vec![
+            ("d", cmd(C::DeleteSelection)),
+            ("x", cmd(C::DeleteSelection)),
+            ("y", cmd(C::Yank)),
+            ("c", cmd(C::ChangeSelection)),
+            (">", cmd(C::Indent)),
+            ("<", cmd(C::Unindent)),
+            ("o", cmd(C::FlipSelection)),
+            ("v", cmd(C::NormalMode)),
+            ("esc", cmd(C::NormalMode)),
+        ];
+        km.bind_table(&[Mode::Select], &visual);
+
+        let insert: Vec<(&str, KeyAction)> = vec![
+            ("esc", cmd(C::NormalMode)),
+            ("ret", cmd(C::InsertNewline)),
+            ("backspace", cmd(C::Backspace)),
+            ("del", cmd(C::DeleteForward)),
+            ("tab", cmd(C::InsertText("    ".into()))),
+            ("left", cmd(C::MoveLeft)),
+            ("right", cmd(C::MoveRight)),
+            ("up", cmd(C::MoveUp)),
+            ("down", cmd(C::MoveDown)),
+            ("home", cmd(C::LineStart)),
+            ("end", cmd(C::LineEnd)),
+            ("C-n", cmd(C::TriggerCompletion)),
+            ("C-x C-o", cmd(C::TriggerCompletion)),
+            ("C-S-p", cmd(C::OpenCommandPalette)),
+        ];
+        km.bind_table(&[Mode::Insert], &insert);
+        km.label_table(&[Mode::Insert], &[("C-x", "Completion")]);
+        km
+    }
+
+    /// The Neovim home: verb-first Vim editing with a Space leader in the
+    /// style of popular Neovim distributions.
+    #[must_use]
+    pub fn neovim() -> Self {
+        use CommandId as C;
+        let mut km = Self::vim_core(KeymapPreset::Neovim);
+        let leader: Vec<(&str, KeyAction)> = vec![
+            ("C-p", cmd(C::OpenFilePicker)),
+            ("space f f", cmd(C::OpenFilePicker)),
+            ("space f g", cmd(C::OpenGlobalSearch)),
+            ("space f b", cmd(C::OpenBufferPicker)),
+            ("space b b", cmd(C::OpenBufferPicker)),
+            ("space b d", cmd(C::CloseBuffer)),
+            ("space b n", cmd(C::CycleNextBuffer)),
+            ("space b p", cmd(C::CyclePrevBuffer)),
+            ("space p", cmd(C::OpenCommandPalette)),
+            ("space g g", plugin_buffer("git_status")),
+            ("space o", plugin_panel("outline")),
+            ("space d", plugin_panel("diagnostics")),
+            ("space e", cmd(C::ToggleSidebar)),
+            ("space r n", cmd(C::RenameSymbol)),
+            ("space c f", cmd(C::FormatBuffer)),
+            ("space t t", cmd(C::OpenThemePicker)),
+            ("space t k", cmd(C::OpenKeymapPicker)),
+            ("space t m", cmd(C::ToggleMarkdownProjection)),
+            ("space h d", cmd(C::OpenInspector)),
+            ("space h r", cmd(C::ReloadConfig)),
+        ];
+        km.bind_table(&[Mode::Normal], &leader);
+        km.label_table(
+            &[Mode::Normal],
+            &[
+                ("space", "Leader"),
+                ("space f", "Find"),
+                ("space b", "Buffer"),
+                ("space g", "Git"),
+                ("space r", "Refactor"),
+                ("space c", "Code"),
+                ("space t", "Theme / Toggle"),
+                ("space h", "Debug / Help"),
+            ],
+        );
+        km
+    }
+
+    /// The Doom Emacs home: Evil (Vim) motions plus Doom's Space mnemonic
+    /// leader tree.
+    #[must_use]
+    pub fn doom() -> Self {
+        use CommandId as C;
+        let mut km = Self::vim_core(KeymapPreset::Doom);
+        let leader: Vec<(&str, KeyAction)> = vec![
+            ("A-x", cmd(C::OpenCommandPalette)),
+            ("space :", cmd(C::OpenCommandPalette)),
+            ("space space", cmd(C::OpenFilePicker)),
+            ("space .", cmd(C::OpenFilePicker)),
+            ("space ,", cmd(C::OpenBufferPicker)),
+            ("space /", cmd(C::OpenGlobalSearch)),
+            ("space f f", cmd(C::OpenFilePicker)),
+            ("space f s", cmd(C::Save)),
+            ("space b b", cmd(C::OpenBufferPicker)),
+            ("space b k", cmd(C::CloseBuffer)),
+            ("space b d", cmd(C::CloseBuffer)),
+            ("space b n", cmd(C::CycleNextBuffer)),
+            ("space b p", cmd(C::CyclePrevBuffer)),
+            ("space g g", plugin_buffer("git_status")),
+            ("space s p", cmd(C::OpenGlobalSearch)),
+            ("space s s", cmd(C::SearchPrompt)),
+            ("space o o", plugin_panel("outline")),
+            ("space o d", plugin_panel("diagnostics")),
+            ("space o p", cmd(C::ToggleSidebar)),
+            ("space c r", cmd(C::RenameSymbol)),
+            ("space c f", cmd(C::FormatBuffer)),
+            ("space c d", cmd(C::GotoDefinition)),
+            ("space c k", cmd(C::Hover)),
+            ("space c x", plugin_panel("diagnostics")),
+            ("space w v", cmd(C::SplitVertical)),
+            ("space w s", cmd(C::SplitHorizontal)),
+            ("space w h", cmd(C::FocusLeft)),
+            ("space w j", cmd(C::FocusDown)),
+            ("space w k", cmd(C::FocusUp)),
+            ("space w l", cmd(C::FocusRight)),
+            ("space w w", cmd(C::FocusNextPane)),
+            ("space w q", cmd(C::ClosePane)),
+            ("space w d", cmd(C::ClosePane)),
+            ("space t t", cmd(C::OpenThemePicker)),
+            ("space t k", cmd(C::OpenKeymapPicker)),
+            ("space t m", cmd(C::ToggleMarkdownProjection)),
+            ("space h d", cmd(C::OpenInspector)),
+            ("space h r", cmd(C::ReloadConfig)),
+            ("space h t", cmd(C::OpenThemePicker)),
+            ("space q q", cmd(C::Quit)),
+        ];
+        km.bind_table(&[Mode::Normal], &leader);
+        km.bind_table(
+            &[Mode::Select, Mode::Insert],
+            &[("A-x", cmd(C::OpenCommandPalette))],
+        );
+        km.label_table(
+            &[Mode::Normal],
+            &[
+                ("space", "leader"),
+                ("space f", "file"),
+                ("space b", "buffer"),
+                ("space g", "git"),
+                ("space s", "search"),
+                ("space o", "open"),
+                ("space c", "code"),
+                ("space w", "window"),
+                ("space t", "toggle"),
+                ("space h", "help"),
+                ("space q", "quit"),
+            ],
+        );
+        km
+    }
+
+    /// The Emacs home: modeless chords. The editor rests in Insert mode, and
+    /// Normal and Select mode honor the same chords.
+    #[must_use]
+    pub fn emacs() -> Self {
+        use CommandId as C;
+        let mut km = Self::empty_for(KeymapPreset::Emacs);
+        let chords: Vec<(&str, KeyAction)> = vec![
+            // Motion
+            ("C-f", cmd(C::MoveRight)),
+            ("C-b", cmd(C::MoveLeft)),
+            ("C-n", cmd(C::MoveDown)),
+            ("C-p", cmd(C::MoveUp)),
+            ("C-a", cmd(C::LineStart)),
+            ("C-e", cmd(C::LineEnd)),
+            ("A-f", cmd(C::WordForward)),
+            ("A-b", cmd(C::WordBackward)),
+            ("A-<", cmd(C::DocStart)),
+            ("A->", cmd(C::DocEnd)),
+            ("C-v", cmd(C::PageDown)),
+            ("A-v", cmd(C::PageUp)),
+            ("left", cmd(C::MoveLeft)),
+            ("right", cmd(C::MoveRight)),
+            ("up", cmd(C::MoveUp)),
+            ("down", cmd(C::MoveDown)),
+            ("home", cmd(C::LineStart)),
+            ("end", cmd(C::LineEnd)),
+            ("pageup", cmd(C::PageUp)),
+            ("pagedown", cmd(C::PageDown)),
+            // Editing and the region
+            ("C-k", cmd(C::KillToLineEnd)),
+            ("C-y", cmd(C::PasteBefore)),
+            ("C-/", cmd(C::Undo)),
+            ("C-_", cmd(C::Undo)),
+            // `C-?` is what Ctrl+Shift+/ reports; `C-M-_` is the Emacs 28
+            // `undo-redo` chord.
+            ("C-?", cmd(C::Redo)),
+            ("C-A-_", cmd(C::Redo)),
+            ("C-g", cmd(C::NormalMode)),
+            ("C-space", cmd(C::SelectMode)),
+            ("A-w", cmd(C::Yank)),
+            ("C-w", cmd(C::DeleteSelection)),
+            ("C-s", cmd(C::OpenGlobalSearch)),
+            ("A-s", cmd(C::SearchPrompt)),
+            ("A-.", cmd(C::GotoDefinition)),
+            ("A-x", cmd(C::OpenCommandPalette)),
+            ("C-S-p", cmd(C::OpenCommandPalette)),
+            // C-x: files, buffers, windows
+            ("C-x C-f", cmd(C::OpenFilePicker)),
+            ("C-x C-s", cmd(C::Save)),
+            ("C-x s", cmd(C::SaveAll)),
+            ("C-x b", cmd(C::OpenBufferPicker)),
+            ("C-x C-b", cmd(C::OpenBufferPicker)),
+            ("C-x k", cmd(C::CloseBuffer)),
+            ("C-x left", cmd(C::CyclePrevBuffer)),
+            ("C-x right", cmd(C::CycleNextBuffer)),
+            ("C-x 2", cmd(C::SplitHorizontal)),
+            ("C-x 3", cmd(C::SplitVertical)),
+            ("C-x 0", cmd(C::ClosePane)),
+            ("C-x o", cmd(C::FocusNextPane)),
+            ("C-x g", plugin_buffer("git_status")),
+            ("C-x h", cmd(C::SelectAll)),
+            ("C-x u", cmd(C::Undo)),
+            ("C-x C-c", cmd(C::Quit)),
+            // C-h: help and debugging
+            ("C-h d", cmd(C::OpenInspector)),
+            ("C-h t", cmd(C::OpenThemePicker)),
+            ("C-h k", cmd(C::OpenKeymapPicker)),
+            ("C-h r", cmd(C::ReloadConfig)),
+            ("C-h o", plugin_panel("outline")),
+            ("C-h e", plugin_panel("diagnostics")),
+        ];
+        km.bind_table(EMACS_MODES, &chords);
+        km.label_table(
+            EMACS_MODES,
+            &[("C-x", "File / Window"), ("C-h", "Help / Debug")],
+        );
+
+        let insert: Vec<(&str, KeyAction)> = vec![
+            ("C-d", cmd(C::DeleteForward)),
+            ("ret", cmd(C::InsertNewline)),
+            ("backspace", cmd(C::Backspace)),
+            ("del", cmd(C::DeleteForward)),
+            ("tab", cmd(C::InsertText("    ".into()))),
+            ("esc", cmd(C::NormalMode)),
+        ];
+        km.bind_table(&[Mode::Insert], &insert);
+
+        // Normal and Select are only reached from the palette or the region;
+        // they delete the block cursor and return to typing on `esc`/`i`.
+        let modal: Vec<(&str, KeyAction)> = vec![
+            ("C-d", cmd(C::DeleteSelection)),
+            ("del", cmd(C::DeleteSelection)),
+            ("esc", cmd(C::NormalMode)),
+        ];
+        km.bind_table(NORMAL_SELECT, &modal);
+        km.bind_table(&[Mode::Normal], &[("i", cmd(C::InsertBefore))]);
         km
     }
 
@@ -1076,13 +2012,66 @@ impl Keymap {
                     KeyTrie::Node(n) if n.label.is_empty() => "…".into(),
                     KeyTrie::Node(n) => n.label.clone(),
                 };
-                (k.to_string(), desc)
+                (self.preset.format_key(k), desc)
             })
             .collect()
     }
 
+    /// The shortest key sequence bound to `cmd` in `mode`, formatted for
+    /// humans in the active preset's notation (`space f f`, `C-x C-f`,
+    /// `M-x`). Reflects `config.mr` overrides. Ties prefer the shorter text.
+    #[must_use]
+    pub fn binding_for(&self, mode: Mode, cmd: CommandId) -> Option<String> {
+        self.binding_for_action(mode, &KeyAction::Command(cmd))
+    }
+
+    /// Like [`Keymap::binding_for`], for any [`KeyAction`].
+    #[must_use]
+    pub fn binding_for_action(&self, mode: Mode, action: &KeyAction) -> Option<String> {
+        self.bindings(mode)
+            .into_iter()
+            .filter(|(_, a)| a == action)
+            .map(|(keys, _)| {
+                let text = self.preset.format_keys(&keys);
+                (keys.len(), text.len(), text)
+            })
+            .min()
+            .map(|(_, _, text)| text)
+    }
+
+    /// Every binding in `mode` as `(keys, action)`, in key order.
+    #[must_use]
+    pub fn bindings(&self, mode: Mode) -> Vec<(Vec<KeyInput>, KeyAction)> {
+        fn walk(
+            node: &KeyTrieNode,
+            path: &mut Vec<KeyInput>,
+            out: &mut Vec<(Vec<KeyInput>, KeyAction)>,
+        ) {
+            for (key, child) in &node.children {
+                path.push(*key);
+                match child {
+                    KeyTrie::Leaf(action) => out.push((path.clone(), action.clone())),
+                    KeyTrie::Node(n) => walk(n, path, out),
+                }
+                path.pop();
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(root) = self.modes.get(&mode) {
+            walk(root, &mut Vec::new(), &mut out);
+        }
+        out
+    }
+
+    /// Formats keys in this keymap's preset notation.
+    #[must_use]
+    pub fn format_keys(&self, keys: &[KeyInput]) -> String {
+        self.preset.format_keys(keys)
+    }
+
     /// Applies user overrides from `config.mr`. Keys are `"[mode:]keys"`
-    /// (mode is `normal`, `insert`, or `select`; default `normal`), values are
+    /// (mode is `normal`, `insert`, or `select`; default `normal`) in the
+    /// home's notation (`M-x` is Alt+x in Emacs and Doom), values are
     /// command names (see [`CommandId::from_name`]) or `no_op` to unbind.
     /// Valid entries apply even when others fail; returns the number applied.
     pub fn apply_overrides(
@@ -1098,7 +2087,7 @@ impl Keymap {
                 Some(("select", rest)) => (Mode::Select, rest),
                 _ => (Mode::Normal, raw_keys.as_str()),
             };
-            let keys = match KeyInput::parse_sequence(keys) {
+            let keys = match KeyInput::parse_sequence_for(keys, self.preset) {
                 Ok(k) => k,
                 Err(e) => {
                     errors.push(e);
@@ -1161,6 +2150,103 @@ impl CommandOutcome {
     #[must_use]
     pub const fn is_handled(&self) -> bool {
         matches!(self, Self::Handled | Self::Host(_))
+    }
+}
+
+// ----- key trace --------------------------------------------------------------------
+
+/// One key press and what it did, for the Plugin & Config Inspector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyTraceEntry {
+    /// The key in the active preset's notation (`C-x`, `space`, `M-x`).
+    pub key: String,
+    /// The mode the key was pressed in.
+    pub mode: Mode,
+    /// What happened: a command name with its result, `pending …`,
+    /// `cancelled`, or `unbound`.
+    pub outcome: String,
+}
+
+/// A capped ring buffer of recent key presses, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyTrace {
+    entries: VecDeque<KeyTraceEntry>,
+    capacity: usize,
+}
+
+impl Default for KeyTrace {
+    fn default() -> Self {
+        Self::with_capacity(Self::DEFAULT_CAPACITY)
+    }
+}
+
+impl KeyTrace {
+    /// The number of entries kept by default.
+    pub const DEFAULT_CAPACITY: usize = 24;
+
+    /// An empty trace keeping [`KeyTrace::DEFAULT_CAPACITY`] entries.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// An empty trace keeping at most `capacity` entries (at least one).
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            entries: VecDeque::with_capacity(capacity),
+            capacity,
+        }
+    }
+
+    /// Appends an entry, dropping the oldest when full.
+    pub fn push(&mut self, entry: KeyTraceEntry) {
+        while self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(entry);
+    }
+
+    /// The entries, oldest first. Use `.rev()` for newest first.
+    pub fn entries(&self) -> impl DoubleEndedIterator<Item = &KeyTraceEntry> + ExactSizeIterator {
+        self.entries.iter()
+    }
+
+    /// The most recent entry.
+    #[must_use]
+    pub fn latest(&self) -> Option<&KeyTraceEntry> {
+        self.entries.back()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// The trace text for a command and its outcome.
+fn trace_outcome(cmd: &CommandId, outcome: &CommandOutcome) -> String {
+    let name = cmd.name();
+    match outcome {
+        CommandOutcome::Handled | CommandOutcome::Pending => name,
+        CommandOutcome::Host(_) => format!("{name} -> host"),
+        CommandOutcome::Unhandled => format!("{name} (no effect)"),
+        CommandOutcome::Failed(m) => format!("{name} failed: {m}"),
     }
 }
 
@@ -1264,6 +2350,8 @@ fn covered_lines(text: &DocumentText, r: SelectionRange) -> (LineIdx, LineIdx) {
 struct MotionCtx {
     extend: bool,
     insert: bool,
+    /// An Emacs region: exclusive endpoints, point moves like a caret.
+    region: bool,
 }
 
 fn set_cursor(
@@ -1542,13 +2630,32 @@ fn paste_plan(
     text: &DocumentText,
     sel: &SelectionSet,
     values: &[String],
+    linewise: bool,
     before: bool,
 ) -> EditPlan {
     if values.is_empty() {
         return None;
     }
     let le = text.line_ending().as_str();
-    let joined = values.join(le);
+    let values: Vec<String> = if linewise {
+        values
+            .iter()
+            .map(|v| {
+                if v.ends_with(['\n', '\r']) {
+                    v.clone()
+                } else {
+                    format!("{v}{le}")
+                }
+            })
+            .collect()
+    } else {
+        values.to_vec()
+    };
+    let joined = if linewise {
+        values.concat()
+    } else {
+        values.join(le)
+    };
     let ends_with_break = matches!(
         text.char_before(ByteOffset(text.len_bytes())),
         Some('\n' | '\r')
@@ -1560,7 +2667,6 @@ fn paste_plan(
         } else {
             joined.clone()
         };
-        let linewise = value.ends_with('\n') || value.ends_with('\r');
         let (first, last) = covered_lines(text, *r);
         let (pos, value) = match (before, linewise) {
             (true, true) => (text.line_start_byte(first), value),
@@ -1608,34 +2714,200 @@ fn lines_of(text: &DocumentText, sel: &SelectionSet) -> BTreeSet<usize> {
 
 impl Workspace {
     /// Feeds a key press through the keymap and runs the resulting command.
+    /// Every key is recorded in [`Workspace::key_trace`].
     pub fn handle_key(&mut self, key: KeyInput) -> CommandOutcome {
+        let mode = self.mode;
+        let (outcome, what) = self.resolve_key(key);
+        let key = self.keymap.preset().format_key(&key.normalized());
+        self.key_trace.push(KeyTraceEntry {
+            key,
+            mode,
+            outcome: what,
+        });
+        outcome
+    }
+
+    /// The recent keystrokes and what they resolved to.
+    #[must_use]
+    pub fn key_trace(&self) -> &KeyTrace {
+        &self.key_trace
+    }
+
+    pub fn key_trace_mut(&mut self) -> &mut KeyTrace {
+        &mut self.key_trace
+    }
+
+    /// The mode the active keymap home rests in (`Insert` for Emacs).
+    #[must_use]
+    pub fn resting_mode(&self) -> Mode {
+        self.keymap.preset().default_mode()
+    }
+
+    /// Installs a new keymap (for example a different preset with the user's
+    /// overrides applied) and drops pending keys. When the preset changes, it
+    /// also moves to the new home's resting mode (unless a prompt is open)
+    /// and collapses selections for homes where motions do not select. When
+    /// the preset is unchanged, as on a config hot reload, the mode and
+    /// selections are kept.
+    pub fn set_keymap(&mut self, keymap: Keymap) {
+        let old_preset = self.keymap.preset();
+        let new_preset = keymap.preset();
+        self.keymap = keymap;
+        self.keymap.reset_pending();
+        if new_preset == old_preset {
+            return;
+        }
+        let rest = new_preset.default_mode();
         if self.mode == Mode::CommandLine {
-            return self.command_line_key(key);
+            if let Some(state) = self.command_line.as_mut() {
+                state.return_mode = rest;
+            }
+            return;
+        }
+        if self.mode == Mode::Insert
+            && rest != Mode::Insert
+            && let Some(d) = self.active_document_mut()
+        {
+            d.end_undo_group();
+        }
+        self.mode = rest;
+        if rest == Mode::Insert || !new_preset.selection_first() {
+            let _ = self.reselect(|t, s, _| {
+                let mut s = s.clone();
+                s.transform(|r| SelectionRange::point(r.cursor(t)));
+                Some(s)
+            });
+        }
+        self.finish_command();
+    }
+
+    /// True in the Emacs home while a region is active: Select mode with
+    /// exclusive `(anchor, head)` endpoints that may be empty.
+    fn emacs_region(&self) -> bool {
+        self.mode == Mode::Select && self.resting_mode() == Mode::Insert
+    }
+
+    /// The edit an unbound key makes on an active Emacs region: typing,
+    /// Enter, and Backspace replace the region and return to typing.
+    fn region_key_command(&self, k: KeyInput) -> Option<CommandId> {
+        if !self.emacs_region() {
+            return None;
+        }
+        if let Some(c) = k.printable_char() {
+            return Some(CommandId::InsertText(c.to_string()));
+        }
+        if k.ctrl || k.alt || k.super_key {
+            return None;
+        }
+        match k.key {
+            LogicalKey::Enter => Some(CommandId::InsertNewline),
+            LogicalKey::Backspace => Some(CommandId::Backspace),
+            _ => None,
+        }
+    }
+
+    /// Deletes the active Emacs region (without touching the yank register),
+    /// leaves a caret where it was, and returns to Insert mode. Returns true
+    /// when text was deleted.
+    fn replace_region(&mut self) -> bool {
+        let deleted = self.selections().ranges().iter().any(|r| !r.is_empty());
+        if deleted && self.active_is_editable() {
+            let _ = self.edit(|_, s, _| {
+                let edits: Vec<Edit> = s
+                    .ranges()
+                    .iter()
+                    .filter(|r| !r.is_empty())
+                    .map(|r| Edit::delete(r.start(), r.end()))
+                    .collect();
+                let changes = ChangeSet::new_dedup(edits);
+                let mut next = s.clone();
+                next.transform(|r| {
+                    SelectionRange::point(changes.map_offset(r.start(), Affinity::Before))
+                });
+                Some((changes, Some(next)))
+            });
+        } else {
+            let _ = self.reselect(|_, s, _| {
+                let mut s = s.clone();
+                s.transform(|r| SelectionRange::point(r.head));
+                Some(s)
+            });
+        }
+        self.mode = Mode::Insert;
+        deleted
+    }
+
+    /// Resolves and runs one key; returns the outcome and its trace text.
+    fn resolve_key(&mut self, key: KeyInput) -> (CommandOutcome, String) {
+        if self.mode == Mode::CommandLine {
+            self.last_was_kill = false;
+            let outcome = self.command_line_key(key);
+            return (outcome, "command line".to_owned());
         }
         match self.keymap.feed(self.mode, key) {
-            KeymapResult::Matched(cmd) => self.execute_command(cmd),
-            KeymapResult::Pending => CommandOutcome::Pending,
-            KeymapResult::Cancelled => CommandOutcome::Unhandled,
+            KeymapResult::Matched(cmd) => {
+                let outcome = self.execute_command(cmd.clone());
+                let what = trace_outcome(&cmd, &outcome);
+                (outcome, what)
+            }
+            KeymapResult::Pending => {
+                let label = self.keymap.pending_label().filter(|l| !l.is_empty());
+                let keys = self.keymap.format_keys(self.keymap.pending_keys());
+                let what = match label {
+                    Some(l) => format!("pending {keys} ({l})"),
+                    None => format!("pending {keys}"),
+                };
+                (CommandOutcome::Pending, what)
+            }
+            KeymapResult::Cancelled => {
+                self.last_was_kill = false;
+                (CommandOutcome::Unhandled, "cancelled".to_owned())
+            }
             KeymapResult::NotFound(k) => {
-                if self.mode == Mode::Insert
-                    && let Some(c) = k.printable_char()
-                {
-                    return self.execute_command(CommandId::InsertText(c.to_string()));
-                }
-                if k.key == LogicalKey::Enter && !k.has_modifiers() {
-                    let action = match self.active_buffer() {
-                        Some(BufferKind::Generated(g)) => g
-                            .action_at(self.active_pane().selections.primary().cursor(g.text()))
-                            .map(str::to_owned),
-                        _ => None,
+                if let Some(cmd) = self.region_key_command(k) {
+                    let deleted = self.replace_region();
+                    let outcome = if deleted && cmd == CommandId::Backspace {
+                        self.last_was_kill = false;
+                        self.finish_command();
+                        CommandOutcome::Handled
+                    } else {
+                        self.execute_command(cmd.clone())
                     };
-                    if let Some(a) = action {
-                        return self.execute_command(CommandId::PluginKeyAction(a));
+                    let what = trace_outcome(&cmd, &outcome);
+                    return (outcome, what);
+                }
+                match self.unbound_key_command(k) {
+                    Some(cmd) => {
+                        let outcome = self.execute_command(cmd.clone());
+                        let what = trace_outcome(&cmd, &outcome);
+                        (outcome, what)
+                    }
+                    None => {
+                        self.last_was_kill = false;
+                        (CommandOutcome::Unhandled, "unbound".to_owned())
                     }
                 }
-                CommandOutcome::Unhandled
             }
         }
+    }
+
+    /// The command for a key with no binding: typing in Insert mode, and
+    /// Enter on a generated buffer's action line.
+    fn unbound_key_command(&self, k: KeyInput) -> Option<CommandId> {
+        if self.mode == Mode::Insert
+            && let Some(c) = k.printable_char()
+        {
+            return Some(CommandId::InsertText(c.to_string()));
+        }
+        if k.key == LogicalKey::Enter && !k.has_modifiers() {
+            return match self.active_buffer() {
+                Some(BufferKind::Generated(g)) => g
+                    .action_at(self.active_pane().selections.primary().cursor(g.text()))
+                    .map(|a| CommandId::PluginKeyAction(a.to_owned())),
+                _ => None,
+            };
+        }
+        None
     }
 
     /// Runs one command against the active pane.
@@ -1647,9 +2919,73 @@ impl Workspace {
         if !vertical && let Some(p) = self.panes.get_mut(&self.active_pane) {
             p.preferred_col = None;
         }
-        let outcome = self.dispatch(cmd);
+        let mode_before = self.mode;
+        let continuing_kill = std::mem::take(&mut self.last_was_kill);
+        let outcome = if cmd == CommandId::KillToLineEnd {
+            self.kill_to_line_end(continuing_kill)
+        } else {
+            self.dispatch(cmd.clone())
+        };
+        if !self.keymap.preset().selection_first() {
+            self.settle_cursor_motion(&cmd, mode_before);
+        }
         self.finish_command();
         outcome
+    }
+
+    /// Vim and Emacs homes: a Visual-mode verb returns to the resting mode,
+    /// and every command that ends in Normal mode leaves single cursors, so
+    /// motions, paste, and search move the cursor instead of selecting.
+    fn settle_cursor_motion(&mut self, cmd: &CommandId, mode_before: Mode) {
+        use CommandId as C;
+        let rest = self.resting_mode();
+        if mode_before == Mode::Select
+            && self.mode == Mode::Select
+            && matches!(cmd, C::DeleteSelection | C::Yank | C::Indent | C::Unindent)
+        {
+            self.mode = rest;
+            // Emacs `M-w` leaves point where it was; Vim returns to the start.
+            let at_head = rest == Mode::Insert;
+            let _ = self.reselect(|_, s, _| {
+                let mut s = s.clone();
+                s.transform(|r| SelectionRange::point(if at_head { r.head } else { r.start() }));
+                Some(s)
+            });
+            return;
+        }
+        if rest == Mode::Insert && self.mode == Mode::Insert && *cmd == C::SelectAll {
+            // Emacs `C-x h` activates the region over the whole buffer.
+            self.mode = Mode::Select;
+            return;
+        }
+        if self.mode != Mode::Normal {
+            return;
+        }
+        if mode_before == Mode::Normal && matches!(cmd, C::SelectAll | C::ExtendLine) {
+            // A whole-buffer or whole-line selection is a Visual selection.
+            self.mode = Mode::Select;
+            return;
+        }
+        let to_head = matches!(cmd, C::WordForward);
+        let to_start = matches!(cmd, C::SearchNext | C::SearchPrev);
+        let line_paste = matches!(cmd, C::PasteAfter | C::PasteBefore)
+            && self.yank_kind == RegisterKind::Linewise;
+        let _ = self.reselect(|t, s, _| {
+            let mut s = s.clone();
+            s.transform(|r| {
+                let pos = if to_head {
+                    clamp_cursor(t, r.head)
+                } else if to_start {
+                    r.start()
+                } else if line_paste {
+                    first_non_blank(t, t.byte_to_line(r.start()))
+                } else {
+                    r.cursor(t)
+                };
+                SelectionRange::point(pos)
+            });
+            Some(s)
+        });
     }
 
     /// Runs a `:` command line, such as `w`, `q!`, `vsplit`, `open path`, a
@@ -1726,6 +3062,7 @@ impl Workspace {
         MotionCtx {
             extend: self.mode == Mode::Select,
             insert: self.mode == Mode::Insert,
+            region: self.emacs_region(),
         }
     }
 
@@ -1742,6 +3079,16 @@ impl Workspace {
             return CommandOutcome::Unhandled;
         };
         pane.selections.transform(|r| {
+            if ctx.region {
+                // Emacs region: move point like a caret, keep the mark.
+                let caret = MotionCtx {
+                    extend: false,
+                    insert: true,
+                    region: false,
+                };
+                let n = f(text, SelectionRange::point(r.head), caret);
+                return SelectionRange::new(r.anchor, n.cursor(text));
+            }
             let n = f(text, r, ctx);
             if ctx.insert {
                 SelectionRange::point(n.cursor(text))
@@ -1783,7 +3130,7 @@ impl Workspace {
         let last = last_navigable_line(text).0;
         let mut used_col = None;
         pane.selections.transform(|r| {
-            let cur = r.cursor(text);
+            let cur = if ctx.region { r.head } else { r.cursor(text) };
             let line = text.byte_to_line(cur).0;
             let col = preferred.unwrap_or_else(|| grapheme_col(text, cur));
             used_col = Some(col);
@@ -1793,6 +3140,9 @@ impl Workspace {
                 line.saturating_sub(lines)
             };
             let pos = pos_at_col(text, LineIdx(target), col);
+            if ctx.region {
+                return SelectionRange::new(r.anchor, pos);
+            }
             let n = set_cursor(text, r, pos, ctx);
             if ctx.insert {
                 SelectionRange::point(pos)
@@ -1909,6 +3259,13 @@ impl Workspace {
             .collect();
         let n = values.len();
         if values.iter().any(|v| !v.is_empty()) {
+            // Emacs regions are always charwise; Helix and Vim treat a
+            // selection that ends in a line break as whole lines.
+            self.yank_kind = if self.resting_mode() == Mode::Insert {
+                RegisterKind::Charwise
+            } else {
+                RegisterKind::infer(&values)
+            };
             self.yank_register = values;
         }
         n
@@ -1949,9 +3306,9 @@ impl Workspace {
                 if let Some(d) = self.active_document_mut() {
                     d.end_undo_group();
                 }
-                Mode::Normal
+                self.resting_mode()
             }
-            _ => Mode::Normal,
+            _ => self.resting_mode(),
         };
         self.command_line = Some(CommandLineState {
             kind,
@@ -1964,7 +3321,7 @@ impl Workspace {
 
     fn command_line_key(&mut self, key: KeyInput) -> CommandOutcome {
         let Some(state) = self.command_line.as_mut() else {
-            self.mode = Mode::Normal;
+            self.mode = self.resting_mode();
             return CommandOutcome::Unhandled;
         };
         match key.key {
@@ -2225,6 +3582,217 @@ impl Workspace {
         CommandOutcome::Handled
     }
 
+    /// Focuses the next (or previous) window in layout order, wrapping.
+    fn focus_cycle(&mut self, forward: bool) -> CommandOutcome {
+        let panes = self.layout.panes();
+        let Some(i) = panes.iter().position(|p| *p == self.active_pane) else {
+            return CommandOutcome::Unhandled;
+        };
+        let n = panes.len();
+        let next = if forward {
+            (i + 1) % n
+        } else {
+            (i + n - 1) % n
+        };
+        self.active_pane = panes[next];
+        CommandOutcome::Handled
+    }
+
+    /// Shows the next (or previous) text buffer in the active window,
+    /// wrapping around in buffer-id order.
+    fn cycle_buffer(&mut self, forward: bool) -> CommandOutcome {
+        let ids: Vec<BufferId> = self
+            .buffers
+            .iter()
+            .filter(|(_, b)| matches!(b, BufferKind::Text(_)))
+            .map(|(id, _)| *id)
+            .collect();
+        let current = self.active_buffer_id();
+        let target = match ids.iter().position(|id| *id == current) {
+            Some(_) if ids.len() < 2 => {
+                self.set_status(Severity::Info, "no other buffer");
+                return CommandOutcome::Handled;
+            }
+            Some(i) if forward => ids[(i + 1) % ids.len()],
+            Some(i) => ids[(i + ids.len() - 1) % ids.len()],
+            None if forward => match ids.first() {
+                Some(id) => *id,
+                None => return self.fail("no text buffers"),
+            },
+            None => match ids.last() {
+                Some(id) => *id,
+                None => return self.fail("no text buffers"),
+            },
+        };
+        if self.mode == Mode::Insert
+            && let Some(d) = self.active_document_mut()
+        {
+            d.end_undo_group();
+        }
+        self.show_buffer(target);
+        CommandOutcome::Handled
+    }
+
+    /// Whole-line yank values, one per selection; each ends with a line
+    /// break so it pastes linewise.
+    fn line_values(text: &DocumentText, sel: &SelectionSet) -> Vec<String> {
+        let le = text.line_ending().as_str();
+        sel.ranges()
+            .iter()
+            .map(|r| {
+                let (first, last) = covered_lines(text, *r);
+                let mut v = text
+                    .slice_str(
+                        text.line_start_byte(first),
+                        text.line_end_byte_with_newline(last),
+                    )
+                    .into_owned();
+                if !v.ends_with(['\n', '\r']) {
+                    v.push_str(le);
+                }
+                v
+            })
+            .collect()
+    }
+
+    fn yank_lines(&mut self) -> usize {
+        let pane = self.active_pane();
+        let Some(text) = self.buffers.get(&pane.buffer_id).and_then(BufferKind::text) else {
+            return 0;
+        };
+        let values = Self::line_values(text, &pane.selections);
+        let lines = lines_of(text, &pane.selections).len();
+        if !values.is_empty() {
+            self.yank_register = values;
+            self.yank_kind = RegisterKind::Linewise;
+        }
+        lines
+    }
+
+    /// Deletes every line the selections cover into the yank register.
+    fn delete_lines(&mut self) -> CommandOutcome {
+        if !self.active_is_editable() {
+            return self.fail("buffer is read-only");
+        }
+        let n = self.yank_lines();
+        if self.mode == Mode::Insert
+            && let Some(d) = self.active_document_mut()
+        {
+            d.end_undo_group();
+        }
+        let outcome = self.edit(|t, sel, _| {
+            let lines: Vec<usize> = lines_of(t, sel).into_iter().collect();
+            let mut blocks: Vec<(usize, usize)> = Vec::new();
+            for l in lines {
+                match blocks.last_mut() {
+                    Some((_, end)) if *end + 1 == l => *end = l,
+                    _ => blocks.push((l, l)),
+                }
+            }
+            let edits: Vec<Edit> = blocks
+                .into_iter()
+                .map(|(a, b)| {
+                    let mut start = t.line_start_byte(LineIdx(a));
+                    let end = t.line_end_byte_with_newline(LineIdx(b));
+                    let ends_in_break = matches!(t.char_before(end), Some('\n' | '\r'));
+                    if !ends_in_break && a > 0 {
+                        // The last line has no break: take the one before it.
+                        start = t.line_end_byte(LineIdx(a - 1));
+                    }
+                    Edit::delete(start, end)
+                })
+                .filter(|e| e.deleted_len() > 0)
+                .collect();
+            Some((ChangeSet::new_dedup(edits), None))
+        });
+        if matches!(outcome, CommandOutcome::Handled) {
+            let _ = self.reselect(|t, s, mode| {
+                let mut s = s.clone();
+                s.transform(|r| {
+                    let line = t.byte_to_line(r.head.min(ByteOffset(t.len_bytes())));
+                    let line = line.min(last_navigable_line(t));
+                    let pos = if mode == Mode::Insert {
+                        t.line_start_byte(line)
+                    } else {
+                        first_non_blank(t, line)
+                    };
+                    SelectionRange::point(pos)
+                });
+                Some(s)
+            });
+            self.set_status(Severity::Info, format!("deleted {n} line(s)"));
+        }
+        outcome
+    }
+
+    /// Kills from each caret to its line end (or the line break when the
+    /// caret is at the end) into the yank register, charwise. In the Emacs
+    /// home, consecutive kills (`append`) extend the register instead of
+    /// replacing it, so `C-k C-k` collects a line and its break.
+    fn kill_to_line_end(&mut self, append: bool) -> CommandOutcome {
+        if !self.active_is_editable() {
+            return self.fail("buffer is read-only");
+        }
+        let insert = self.mode == Mode::Insert;
+        let pane = self.active_pane();
+        let Some(text) = self.buffers.get(&pane.buffer_id).and_then(BufferKind::text) else {
+            return CommandOutcome::Unhandled;
+        };
+        let spans: Vec<(ByteOffset, ByteOffset)> = pane
+            .selections
+            .ranges()
+            .iter()
+            .map(|r| {
+                let pos = if insert { r.head } else { r.cursor(text) };
+                let line = text.byte_to_line(pos);
+                let end = text.line_end_byte(line);
+                let end = if pos >= end {
+                    text.line_end_byte_with_newline(line)
+                } else {
+                    end
+                };
+                (pos, end)
+            })
+            .collect();
+        let values: Vec<String> = spans
+            .iter()
+            .map(|(s, e)| text.slice_str(*s, *e).into_owned())
+            .collect();
+        if values.iter().all(String::is_empty) {
+            self.last_was_kill = append;
+            return CommandOutcome::Handled;
+        }
+        let append = append
+            && self.resting_mode() == Mode::Insert
+            && self.yank_kind == RegisterKind::Charwise
+            && self.yank_register.len() == values.len();
+        if append {
+            for (reg, v) in self.yank_register.iter_mut().zip(&values) {
+                reg.push_str(v);
+            }
+        } else {
+            self.yank_register = values;
+            self.yank_kind = RegisterKind::Charwise;
+        }
+        self.last_was_kill = true;
+        self.edit(|_, sel, _| {
+            let edits: Vec<Edit> = spans
+                .iter()
+                .filter(|(s, e)| s < e)
+                .map(|(s, e)| Edit::delete(*s, *e))
+                .collect();
+            let changes = ChangeSet::new_dedup(edits);
+            let mut next = sel.clone();
+            let mut i = 0;
+            next.transform(|_| {
+                let pos = spans.get(i).map_or(ByteOffset(0), |(s, _)| *s);
+                i += 1;
+                SelectionRange::point(changes.map_offset(pos, Affinity::Before))
+            });
+            Some((changes, Some(next)))
+        })
+    }
+
     fn toggle_markdown(&mut self) -> CommandOutcome {
         let is_markdown = self
             .active_document()
@@ -2241,9 +3809,11 @@ impl Workspace {
     }
 
     /// Keeps Normal/Select ranges at least one grapheme wide and in bounds,
-    /// and scrolls the primary cursor into view.
+    /// and scrolls the primary cursor into view. An Emacs region keeps its
+    /// exclusive endpoints and may be empty.
     fn finish_command(&mut self) {
         let mode = self.mode;
+        let region = self.emacs_region();
         let vp = self.viewport_lines.max(1);
         let Some(pane) = self.panes.get_mut(&self.active_pane) else {
             return;
@@ -2253,7 +3823,7 @@ impl Workspace {
         };
         let len = text.len_bytes();
         pane.selections.clamp(len);
-        if matches!(mode, Mode::Normal | Mode::Select) && len > 0 {
+        if matches!(mode, Mode::Normal | Mode::Select) && !region && len > 0 {
             pane.selections.transform(|r| {
                 if r.is_empty() {
                     let p = clamp_cursor(text, r.head);
@@ -2263,7 +3833,13 @@ impl Workspace {
                 }
             });
         }
-        let line = text.byte_to_line(pane.selections.primary().cursor(text)).0;
+        let primary = pane.selections.primary();
+        let caret = if region {
+            primary.head
+        } else {
+            primary.cursor(text)
+        };
+        let line = text.byte_to_line(caret).0;
         if line < pane.scroll_top_line {
             pane.scroll_top_line = line;
         } else if line >= pane.scroll_top_line + vp {
@@ -2468,13 +4044,30 @@ impl Workspace {
                 self.set_status(Severity::Info, format!("yanked {n} selection(s)"));
                 CommandOutcome::Handled
             }
+            C::YankLine => {
+                let n = self.yank_lines();
+                self.set_status(Severity::Info, format!("yanked {n} line(s)"));
+                CommandOutcome::Handled
+            }
+            C::DeleteLine => self.delete_lines(),
+            C::KillToLineEnd => self.kill_to_line_end(false),
             C::PasteAfter | C::PasteBefore => {
                 if self.yank_register.is_empty() {
                     return self.fail("nothing to paste");
                 }
                 let values = self.yank_register.clone();
+                let linewise = self.yank_kind == RegisterKind::Linewise;
                 let before = cmd == C::PasteBefore;
-                self.edit(|t, s, _| paste_plan(t, s, &values, before))
+                let outcome = self.edit(|t, s, _| paste_plan(t, s, &values, linewise, before));
+                if self.mode == Mode::Insert {
+                    // Emacs `C-y`: point lands after the yanked text.
+                    let _ = self.reselect(|_, s, _| {
+                        let mut s = s.clone();
+                        s.transform(|r| SelectionRange::point(r.end()));
+                        Some(s)
+                    });
+                }
+                outcome
             }
             C::Undo => self.undo_redo(false),
             C::Redo => self.undo_redo(true),
@@ -2539,12 +4132,31 @@ impl Workspace {
                     Mode::Normal | Mode::Select => {}
                 }
                 self.keymap.reset_pending();
-                self.mode = Mode::Normal;
+                let rest = self.resting_mode();
+                if rest == Mode::Insert {
+                    // Emacs `C-g`: drop the region and keep typing.
+                    let _ = self.reselect(|_, s, _| {
+                        let mut s = s.clone();
+                        s.transform(|r| SelectionRange::point(r.head));
+                        Some(s)
+                    });
+                }
+                self.mode = rest;
                 CommandOutcome::Handled
             }
             C::SelectMode => {
+                let rest = self.resting_mode();
+                if rest == Mode::Insert {
+                    // Emacs `C-space`: set the mark at point (an empty
+                    // region), or drop the region when one is active.
+                    let _ = self.reselect(|_, s, _| {
+                        let mut s = s.clone();
+                        s.transform(|r| SelectionRange::point(r.head));
+                        Some(s)
+                    });
+                }
                 self.mode = if self.mode == Mode::Select {
-                    Mode::Normal
+                    rest
                 } else {
                     Mode::Select
                 };
@@ -2565,12 +4177,24 @@ impl Workspace {
             C::FocusRight => self.focus(Direction::Right),
             C::FocusUp => self.focus(Direction::Up),
             C::FocusDown => self.focus(Direction::Down),
+            C::FocusNextPane => self.focus_cycle(true),
+            C::FocusPrevPane => self.focus_cycle(false),
+            C::CycleNextBuffer => self.cycle_buffer(true),
+            C::CyclePrevBuffer => self.cycle_buffer(false),
             C::ToggleMarkdownProjection => self.toggle_markdown(),
             host @ (C::OpenFilePicker
             | C::OpenGlobalSearch
             | C::OpenCommandPalette
             | C::OpenBufferPicker
             | C::OpenPluginBuffer(_)
+            | C::OpenPluginPanel(_)
+            | C::OpenThemePicker
+            | C::OpenKeymapPicker
+            | C::OpenInspector
+            | C::SetKeymapHelix
+            | C::SetKeymapNeovim
+            | C::SetKeymapEmacs
+            | C::SetKeymapDoom
             | C::ReloadConfig
             | C::ReloadPlugins
             | C::GotoDefinition

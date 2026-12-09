@@ -72,19 +72,37 @@ pub record GenLine {
     action: Option<Action> = None,
 }
 
+/// Panel node kinds. Container kinds (`Header`, `Section`, `Row`, `Col`) lay out their
+/// `children`; the others are leaves and must not have children.
 pub enum NodeKind {
+    /// Panel title (`text`) with a right-aligned `detail`, followed by a rule.
     Header,
+    /// Titled group of children.
     Section,
+    /// Children side by side.
     Row,
+    /// Children stacked vertically.
     Col,
+    /// Wrapped paragraph in `face`.
     Text,
+    /// Big number (`detail`) above a small label (`text`).
     Metric,
+    /// Pressable row that dispatches `action`; `active` highlights it.
     Button,
+    /// Compact pill showing `text` (and `detail`), tinted by `face`.
     Badge,
+    /// Subtle horizontal rule. Ignores every field except `id`.
     Divider,
+    /// Labeled progress bar: `text` is the label, `value` out of `max` fills the bar,
+    /// `detail` is shown on the right (for example "1.2M / 2M fuel"), tinted by `face`.
+    /// Hosts clamp `value` into `0..=max`; `max <= 0` renders an empty bar.
+    Meter,
 }
 
 /// Node of a flat-arena panel. `children` are indices into `UiDocument.nodes`.
+///
+/// `face` doubles as the tone of `Badge` and `Meter` nodes (`Success`, `Warning`,
+/// `Error`, `Accent`, `Muted`). `value` and `max` are only read by `Meter`.
 pub record UiNode {
     id: String,
     kind: NodeKind,
@@ -94,6 +112,8 @@ pub record UiNode {
     face: Face = Face::Default,
     active: Bool = false,
     action: Option<Action> = None,
+    value: Int = 0,
+    max: Int = 0,
 }
 
 /// Structured panel: a forest over a flat node arena. Hosts reject documents with
@@ -179,6 +199,38 @@ pub record GitDiff {
 // User configuration (`config.mr` must stay pure: zero reachable externs)
 // ---------------------------------------------------------------------------------------
 
+/// A complete color theme. Every color is a `#RRGGBB` hex string; unset fields keep the
+/// defaults below (Zeile's dark palette), so a theme only needs to name what it changes.
+///
+/// Define themes inline in `EditorConfig.custom_themes`, or as standalone pure files in
+/// `~/.config/zeile/themes/<name>.mr` exporting `pub fn theme() -> editor.ThemeDef`.
+/// Select one by setting `EditorConfig.theme` to its `name`.
+pub record ThemeDef {
+    name: String,
+    is_light: Bool = false,
+    bg: String = "#11141a",
+    bg_elevated: String = "#181d26",
+    bg_panel: String = "#141820",
+    bg_selection: String = "#273752",
+    border: String = "#262e3d",
+    fg: String = "#e6ebf5",
+    fg_muted: String = "#8591a6",
+    accent: String = "#7aa2f7",
+    caret: String = "#9ece6a",
+    green: String = "#9ece6a",
+    yellow: String = "#e0af68",
+    red: String = "#f7768e",
+    blue: String = "#7aa2f7",
+    purple: String = "#bb9af7",
+    cyan: String = "#7dcfff",
+    orange: String = "#ff9e64",
+}
+
+/// What `config()` returns.
+///
+/// - `keymap` picks the base key bindings: `"helix"` (default), `"neovim"`, `"emacs"`, or
+///   `"doom"`. `keybindings` are applied on top of it.
+/// - `theme` names a built-in theme or one of `custom_themes`.
 pub record EditorConfig {
     theme: String = "dark",
     font_size: Int = 14,
@@ -188,6 +240,8 @@ pub record EditorConfig {
     markdown_live_conceal: Bool = true,
     keybindings: Map<String, String> = [:],
     plugins: List<String> = ["outline", "diagnostics", "git_status"],
+    keymap: String = "helix",
+    custom_themes: List<ThemeDef> = [],
 }
 
 // ---------------------------------------------------------------------------------------

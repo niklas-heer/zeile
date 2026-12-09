@@ -5,10 +5,12 @@ use std::collections::BTreeSet;
 
 use morrow::{Limits, RenderOptions, export_reaches, run_tests};
 use zeile_protocol::{
-    ABI_VERSION, BUILTIN_PLUGINS, CONFIG_EXPORT, CapabilityKind, CapabilitySummary, CompiledModule,
-    DEFAULT_CONFIG_MR, EDITOR_EXTERNS, EDITOR_INTERFACE_MR, EditorConfig, PLUGIN_EXPORTS,
-    PLUGIN_TOTAL_FUEL, ProtocolError, builtin_plugin_source, builtin_plugins_dir,
-    compile_builtin_plugin, compile_module, compile_plugin, eval_config, read_plugin_source,
+    ABI_VERSION, BUILTIN_KEYMAP_PRESETS, BUILTIN_PLUGINS, CONFIG_EXPORT, CapabilityKind,
+    CapabilitySummary, CompiledModule, DEFAULT_CONFIG_MR, EDITOR_EXTERNS, EDITOR_INTERFACE_MR,
+    EXAMPLE_THEME_SOURCE, EditorConfig, KEYMAP_EXPORT, KEYMAP_PRESETS, PLUGIN_EXPORTS,
+    PLUGIN_TOTAL_FUEL, ProtocolError, THEME_EXPORT, ThemeDef, builtin_keymap_preset_source,
+    builtin_plugin_source, builtin_plugins_dir, compile_builtin_plugin, compile_module,
+    compile_plugin, eval_config, eval_keymap_preset, eval_theme, read_plugin_source,
 };
 
 /// Run every Morrow `test` block under the plugin fuel budget and fail with rendered traps
@@ -293,4 +295,157 @@ fn compile_errors_are_rendered() {
         panic!("expected a compile error");
     };
     assert!(msg.contains("error"), "{msg}");
+}
+
+#[test]
+fn every_keymap_preset_passes_its_morrow_tests() {
+    let expected_minimum = [("helix", 3), ("neovim", 4), ("emacs", 4), ("doom", 4)];
+    for (name, minimum) in expected_minimum {
+        let source = builtin_keymap_preset_source(name).expect("preset exists");
+        let module = compile_module(source, true).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let passed = run_morrow_tests(name, &module);
+        assert!(passed >= minimum, "{name}: only {passed} Morrow tests ran");
+    }
+}
+
+#[test]
+fn keymap_presets_are_pure_and_cover_every_documented_name() {
+    let names: Vec<&str> = BUILTIN_KEYMAP_PRESETS.iter().map(|(n, _)| *n).collect();
+    assert_eq!(names, KEYMAP_PRESETS);
+    for name in KEYMAP_PRESETS {
+        let source = builtin_keymap_preset_source(name).expect("preset exists");
+        let module = compile_module(source, false).expect("compiles");
+        assert!(
+            reaches(&module, KEYMAP_EXPORT).is_empty(),
+            "{name} is impure"
+        );
+        let bindings = eval_keymap_preset(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(
+            bindings.len() >= 10,
+            "{name}: only {} bindings",
+            bindings.len()
+        );
+        assert!(
+            bindings.iter().all(|(k, v)| !k.is_empty() && !v.is_empty()),
+            "{name}"
+        );
+    }
+    let neovim = eval_keymap_preset("neovim").unwrap();
+    assert_eq!(neovim.get("C-r").map(String::as_str), Some("redo"));
+    let emacs = eval_keymap_preset("emacs").unwrap();
+    assert_eq!(
+        emacs.get("insert:C-x C-s").map(String::as_str),
+        Some("save")
+    );
+    let doom = eval_keymap_preset("doom").unwrap();
+    assert_eq!(doom.get("space f s").map(String::as_str), Some("save"));
+    assert_eq!(builtin_keymap_preset_source("vscode"), None);
+    assert!(matches!(
+        eval_keymap_preset("vscode"),
+        Err(ProtocolError::UnknownKeymap(name)) if name == "vscode"
+    ));
+}
+
+#[test]
+fn example_theme_passes_its_morrow_tests() {
+    let module = compile_module(EXAMPLE_THEME_SOURCE, true).expect("compiles");
+    assert!(run_morrow_tests("theme_example", &module) >= 4);
+}
+
+#[test]
+fn example_theme_is_pure_and_decodes_to_a_valid_theme() {
+    let module = compile_module(EXAMPLE_THEME_SOURCE, false).expect("compiles");
+    assert!(reaches(&module, THEME_EXPORT).is_empty());
+    let theme = eval_theme(EXAMPLE_THEME_SOURCE, Limits::default()).expect("evaluates");
+    assert_eq!(theme.name, "amber-studio");
+    assert!(!theme.is_light);
+    assert_eq!(theme.accent, "#ffb454");
+    assert_eq!(theme.validate(), Ok(()));
+}
+
+#[test]
+fn rust_theme_defaults_match_morrow_record_defaults() {
+    let source =
+        "import editor\npub fn theme() -> editor.ThemeDef { editor.ThemeDef(name: \"x\") }\n";
+    let theme = eval_theme(source, Limits::default()).expect("evaluates");
+    assert_eq!(
+        theme,
+        ThemeDef {
+            name: "x".to_owned(),
+            ..ThemeDef::default()
+        }
+    );
+}
+
+#[test]
+fn impure_or_broken_themes_are_rejected() {
+    let impure = r##"
+import editor
+pub fn theme() -> editor.ThemeDef {
+    editor.ThemeDef(name: "sneaky", bg: if editor.buffer_len() > 0 { "#000000" } else { "#ffffff" })
+}
+"##;
+    // `buffer_len` does not exist, so this is a compile error rather than an impure theme.
+    assert!(matches!(
+        eval_theme(impure, Limits::default()),
+        Err(ProtocolError::Compile(_))
+    ));
+    let impure = r##"
+import editor
+pub fn theme() -> editor.ThemeDef {
+    editor.ThemeDef(name: "sneaky", bg: if editor.line_count() > 0 { "#000000" } else { "#ffffff" })
+}
+"##;
+    assert_eq!(
+        eval_theme(impure, Limits::default()),
+        Err(ProtocolError::ImpureExport {
+            export: "theme".to_owned(),
+            reaches: vec!["editor.line_count".to_owned()],
+        })
+    );
+    let bad_color = "import editor\npub fn theme() -> editor.ThemeDef { editor.ThemeDef(name: \"x\", red: \"red\") }\n";
+    let err = eval_theme(bad_color, Limits::default()).unwrap_err();
+    assert!(err.to_string().contains("`red` is `red`"), "{err}");
+}
+
+#[test]
+fn configs_select_a_keymap_and_define_inline_themes() {
+    let source = r##"
+import editor
+pub fn config() -> editor.EditorConfig {
+    editor.EditorConfig(
+        theme: "midnight",
+        keymap: "doom",
+        custom_themes: [editor.ThemeDef(name: "midnight", bg: "#0b0d12", accent: "#ff9e64")],
+    )
+}
+"##;
+    let config = eval_config(source).expect("evaluates");
+    assert_eq!(config.keymap, "doom");
+    let theme = config.custom_theme("midnight").expect("inline theme");
+    assert_eq!(theme.bg, "#0b0d12");
+    assert_eq!(theme.fg, ThemeDef::default().fg);
+
+    let typo = source.replace("\"doom\"", "\"neovm\"");
+    let err = eval_config(&typo).unwrap_err();
+    assert!(matches!(err, ProtocolError::InvalidConfig(_)), "{err}");
+    assert!(err.to_string().contains("unknown keymap `neovm`"), "{err}");
+
+    let bad_theme = source.replace("#0b0d12", "#0b0d1");
+    let err = eval_config(&bad_theme).unwrap_err();
+    assert!(
+        err.to_string().contains("custom_themes[0] (`midnight`)"),
+        "{err}"
+    );
+}
+
+#[test]
+fn presets_load_from_disk_and_match_the_embedded_sources() {
+    let dir = builtin_plugins_dir().with_file_name("presets");
+    for (name, embedded) in BUILTIN_KEYMAP_PRESETS {
+        let on_disk = std::fs::read_to_string(dir.join(format!("keymap_{name}.mr"))).unwrap();
+        assert_eq!(&on_disk, embedded);
+    }
+    let theme = std::fs::read_to_string(dir.join("theme_example.mr")).unwrap();
+    assert_eq!(theme, EXAMPLE_THEME_SOURCE);
 }

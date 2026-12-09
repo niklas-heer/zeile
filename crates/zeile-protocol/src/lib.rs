@@ -2,12 +2,16 @@
 //!
 //! - [`EDITOR_INTERFACE_MR`]: the `editor` interface module (records, enums, externs).
 //! - [`BUILTIN_PLUGINS`] and [`DEFAULT_CONFIG_MR`]: first-party Morrow sources.
+//! - [`BUILTIN_KEYMAP_PRESETS`] and [`EXAMPLE_THEME_SOURCE`]: pure keymap presets and a
+//!   sample standalone theme file.
 //! - [`abi`]: Rust mirrors of every interface type, with strict [`HostCodec`] conversion.
 //! - [`validate`]: limits and structural checks for plugin output.
 //! - [`capability`]: plain-English meaning of every `editor.*` extern.
 //!
 //! This crate never depends on `rune`; it compiles Morrow sources and evaluates pure
 //! config, while `zeile-plugin-host` owns running plugin VMs.
+
+#![forbid(unsafe_code)]
 
 pub mod abi;
 pub mod capability;
@@ -17,22 +21,26 @@ pub mod validate;
 
 pub use abi::{
     Action, DiagnosticInfo, DiagnosticSeverity, EditorConfig, Face, GenLine, GitDiff,
-    GitFileStatus, GitStatusEntry, NodeKind, PluginEvent, PluginView, ProtoSpan, StateEnvelope,
-    SymbolInfo, UiDocument, UiNode, WorkReply, WorkRequest, json_payload, type_names,
+    GitFileStatus, GitStatusEntry, KEYMAP_PRESETS, NodeKind, PluginEvent, PluginView, ProtoSpan,
+    StateEnvelope, SymbolInfo, ThemeDef, UiDocument, UiNode, WorkReply, WorkRequest, json_payload,
+    type_names,
 };
 pub use capability::{
     CapabilityKind, CapabilitySummary, EDITOR_EXTERNS, ExternCapability, capability_of,
 };
 pub use codec::{DecodeError, HostCodec, from_host_value, to_host_value};
 pub use sources::{
-    ABI_VERSION, BUILTIN_PLUGINS, CONFIG_EXPORT, CompiledModule, DEFAULT_CONFIG_MR, DIAGNOSTICS_MR,
-    EDITOR_INTERFACE_MR, GIT_STATUS_MR, INTERFACE_MODULE, OUTLINE_MR, PLUGIN_EXPORTS,
-    PLUGIN_MAX_SLICES, PLUGIN_SLICE_FUEL, PLUGIN_TOTAL_FUEL, ProtocolError,
-    REQUIRED_PLUGIN_EXPORTS, ROOT_MODULE, builtin_plugin_source, builtin_plugins_dir,
+    ABI_VERSION, BUILTIN_KEYMAP_PRESETS, BUILTIN_PLUGINS, CONFIG_EXPORT, CompiledModule,
+    DEFAULT_CONFIG_MR, DIAGNOSTICS_MR, EDITOR_INTERFACE_MR, EXAMPLE_THEME_SOURCE, GIT_STATUS_MR,
+    INTERFACE_MODULE, KEYMAP_DOOM_MR, KEYMAP_EMACS_MR, KEYMAP_EXPORT, KEYMAP_HELIX_MR,
+    KEYMAP_NEOVIM_MR, OUTLINE_MR, PLUGIN_EXPORTS, PLUGIN_MAX_SLICES, PLUGIN_SLICE_FUEL,
+    PLUGIN_TOTAL_FUEL, ProtocolError, REQUIRED_PLUGIN_EXPORTS, ROOT_MODULE, THEME_EXPORT,
+    builtin_keymap_preset_source, builtin_plugin_source, builtin_plugins_dir,
     compile_builtin_plugin, compile_module, compile_plugin, decode_view, eval_config,
-    is_valid_plugin_name, read_plugin_source, source_set,
+    eval_keymap_preset, eval_pure_export, eval_theme, is_valid_plugin_name, read_plugin_source,
+    source_set, validate_config,
 };
 pub use validate::{
-    GenLineError, MAX_GEN_LINES, MAX_LINE_DEPTH, MAX_UI_DEPTH, MAX_UI_NODES, UiDocumentError,
-    ViewError,
+    GenLineError, MAX_GEN_LINES, MAX_LINE_DEPTH, MAX_UI_DEPTH, MAX_UI_NODES, ThemeError,
+    UiDocumentError, ViewError,
 };

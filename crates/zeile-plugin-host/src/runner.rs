@@ -315,6 +315,10 @@ pub fn run_export_with(
 /// A recorded run kept for debugging.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplayEntry {
+    /// Run id shared with the [`ReplayEntrySummary`] of the same run; assigned by
+    /// [`ReplayRing::push`] and [`ReplayRing::record_run`].
+    #[serde(default)]
+    pub id: u64,
     pub timestamp_ms: u64,
     pub plugin: String,
     pub export: String,
@@ -322,15 +326,41 @@ pub struct ReplayEntry {
     pub transcript_json: String,
 }
 
-/// Per-plugin ring of the most recent recorded runs.
+/// One plugin run as listed by the Inspector, recorded whether or not its transcript was
+/// kept. Ids increase monotonically per supervisor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayEntrySummary {
+    pub id: u64,
+    pub timestamp_ms: u64,
+    pub plugin: String,
+    pub export: String,
+    /// The export returned a value and its result decoded cleanly.
+    pub succeeded: bool,
+    pub fuel_used: u64,
+    pub duration_us: u64,
+    /// Rendered trap or decode error when the run failed.
+    pub error: Option<String>,
+    /// A transcript for this run is in the ring, so `verify_replay` can check it.
+    pub has_transcript: bool,
+}
+
+/// Per-plugin ring of the most recent recorded runs, plus a bounded log of every run
+/// (recorded or not) for the Inspector.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayRing {
     capacity: usize,
     entries: BTreeMap<String, VecDeque<ReplayEntry>>,
+    /// Last id handed out; ids start at 1.
+    last_id: u64,
+    runs: VecDeque<ReplayEntrySummary>,
+    run_capacity: usize,
 }
 
 /// Recorded runs kept per plugin.
 pub const REPLAY_RING_CAPACITY: usize = 16;
+
+/// Run summaries kept across all plugins (oldest dropped first).
+pub const RUN_LOG_CAPACITY: usize = 256;
 
 impl Default for ReplayRing {
     fn default() -> Self {
@@ -349,15 +379,65 @@ impl ReplayRing {
         Self {
             capacity: capacity.max(1),
             entries: BTreeMap::new(),
+            last_id: 0,
+            runs: VecDeque::new(),
+            run_capacity: RUN_LOG_CAPACITY,
         }
     }
 
-    pub fn push(&mut self, entry: ReplayEntry) {
+    const fn next_id(&mut self) -> u64 {
+        self.last_id += 1;
+        self.last_id
+    }
+
+    /// Keep `entry`'s transcript under a fresh id (overwriting `entry.id`) and return it.
+    pub fn push(&mut self, mut entry: ReplayEntry) -> u64 {
+        let id = self.next_id();
+        entry.id = id;
+        self.store(entry);
+        id
+    }
+
+    fn store(&mut self, entry: ReplayEntry) {
         let ring = self.entries.entry(entry.plugin.clone()).or_default();
         if ring.len() >= self.capacity {
             ring.pop_front();
         }
         ring.push_back(entry);
+    }
+
+    /// Log a run under a fresh id (overwriting `summary.id`), keeping `transcript_json`
+    /// in the ring when present. Returns the id.
+    pub fn record_run(
+        &mut self,
+        mut summary: ReplayEntrySummary,
+        transcript_json: Option<String>,
+    ) -> u64 {
+        let id = self.next_id();
+        summary.id = id;
+        summary.has_transcript = transcript_json.is_some();
+        if let Some(transcript_json) = transcript_json {
+            self.store(ReplayEntry {
+                id,
+                timestamp_ms: summary.timestamp_ms,
+                plugin: summary.plugin.clone(),
+                export: summary.export.clone(),
+                transcript_json,
+            });
+        }
+        if self.runs.len() >= self.run_capacity {
+            self.runs.pop_front();
+        }
+        self.runs.push_back(summary);
+        id
+    }
+
+    /// Mark run `id` as failed after the fact (its value did not decode).
+    pub fn mark_failed(&mut self, id: u64, error: &str) {
+        if let Some(run) = self.runs.iter_mut().rev().find(|r| r.id == id) {
+            run.succeeded = false;
+            run.error = Some(error.to_owned());
+        }
     }
 
     /// Oldest first.
@@ -369,15 +449,34 @@ impl ReplayRing {
         self.entries.get(plugin).and_then(VecDeque::back)
     }
 
+    /// The recorded transcript of run `id`, if it is still in the ring.
+    pub fn find(&self, id: u64) -> Option<&ReplayEntry> {
+        self.entries.values().flatten().find(|entry| entry.id == id)
+    }
+
+    /// Every logged run, oldest first, with `has_transcript` as recorded at run time.
+    pub fn runs(&self) -> impl DoubleEndedIterator<Item = &ReplayEntrySummary> {
+        self.runs.iter()
+    }
+
+    /// The logged summary of run `id`, if it is still in the log.
+    pub fn run(&self, id: u64) -> Option<&ReplayEntrySummary> {
+        self.runs.iter().rev().find(|r| r.id == id)
+    }
+
+    /// Recorded transcripts kept for `plugin`.
     pub fn len(&self, plugin: &str) -> usize {
         self.entries.get(plugin).map_or(0, VecDeque::len)
     }
 
+    /// No transcripts are recorded (the run log may still hold summaries).
     pub fn is_empty(&self) -> bool {
         self.entries.values().all(VecDeque::is_empty)
     }
 
+    /// Drop `plugin`'s transcripts and run summaries.
     pub fn clear(&mut self, plugin: &str) {
         self.entries.remove(plugin);
+        self.runs.retain(|r| r.plugin != plugin);
     }
 }

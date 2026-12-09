@@ -6,6 +6,14 @@ import editor
 /// `morrow::export_reaches(program, "config")` is empty and the host can evaluate it at any
 /// time, on any thread, without side effects. Copy this file to your config directory as
 /// `config.mr` and override only what you need.
+///
+/// - `keymap` picks your base key bindings: `"helix"` (the default), `"neovim"`,
+///   `"emacs"`, or `"doom"`. Entries in `keybindings` are applied on top of it.
+/// - `theme` names one of the 40+ built-in themes (`"dark"`, `"light"`, ...) or a custom one.
+/// - `custom_themes` defines themes inline, for example
+///   `custom_themes: [editor.ThemeDef(name: "midnight", bg: "#0b0d12", accent: "#ff9e64")]`
+///   with `theme: "midnight"`. Unset colors keep the default palette. Standalone theme
+///   files in `~/.config/zeile/themes/<name>.mr` export `pub fn theme() -> editor.ThemeDef`.
 
 pub fn config() -> editor.EditorConfig {
     editor.EditorConfig(
@@ -29,6 +37,8 @@ test "defaults match the documented editor settings" {
     assert(c.show_line_numbers)
     assert(c.markdown_live_conceal)
     assert_eq(c.plugins, ["outline", "diagnostics", "git_status"])
+    assert_eq(c.keymap, "helix")
+    assert(c.custom_themes.is_empty())
 }
 
 test "every built-in plugin has a leader binding" {

@@ -1,0 +1,78 @@
+import editor
+
+/// Amber Studio: a warm, low-glare dark theme.
+///
+/// Copy this file to `~/.config/zeile/themes/amber-studio.mr` and set
+/// `theme: "amber-studio"` in `config.mr`. Theme files must stay pure: `theme()` builds a
+/// value and never calls an `editor.*` function. Every color is a `#RRGGBB` string, and
+/// any field you leave out keeps Zeile's default dark palette.
+
+pub fn theme() -> editor.ThemeDef {
+    editor.ThemeDef(
+        name: "amber-studio",
+        is_light: false,
+        bg: "#16130f",
+        bg_elevated: "#1f1a14",
+        bg_panel: "#1a1611",
+        bg_selection: "#4a3520",
+        border: "#33291e",
+        fg: "#f2e6d4",
+        fg_muted: "#a08c72",
+        accent: "#ffb454",
+        caret: "#ffcc66",
+        green: "#b8cc52",
+        yellow: "#ffd580",
+        red: "#f07178",
+        blue: "#6cb6eb",
+        purple: "#d4a6f5",
+        cyan: "#95e6cb",
+        orange: "#ff8f40",
+    )
+}
+
+/// Whether `color` is a `#RRGGBB` hex string.
+fn is_hex_color(color: String) -> Bool {
+    if !color.starts_with("#") || color.byte_len() != 7 {
+        return false
+    }
+    let digits = "0123456789abcdefABCDEF"
+    for i in [1, 2, 3, 4, 5, 6] {
+        let ok = match color.slice(i, i + 1) {
+            Some(c) => digits.contains(c),
+            None => false,
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+test "amber studio is a named dark theme" {
+    let t = theme()
+    assert_eq(t.name, "amber-studio")
+    assert(!t.is_light)
+}
+
+test "every amber studio color is a hex color" {
+    let t = theme()
+    let colors = [
+        t.bg, t.bg_elevated, t.bg_panel, t.bg_selection, t.border, t.fg, t.fg_muted,
+        t.accent, t.caret, t.green, t.yellow, t.red, t.blue, t.purple, t.cyan, t.orange,
+    ]
+    for c in colors {
+        assert(is_hex_color(c))
+    }
+}
+
+test "the hex check rejects malformed colors" {
+    assert(!is_hex_color("ffb454"))
+    assert(!is_hex_color("#ffb45"))
+    assert(!is_hex_color("#ffb45g"))
+}
+
+test "unset fields keep the default palette" {
+    let t = editor.ThemeDef(name: "minimal")
+    assert_eq(t.bg, "#11141a")
+    assert_eq(t.accent, "#7aa2f7")
+}

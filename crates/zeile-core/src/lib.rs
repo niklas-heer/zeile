@@ -5,7 +5,8 @@
 //! - [`document`]: rope-backed text with encoding-preserving atomic file I/O.
 //! - [`transaction`]: change sets, transactions, tree-sitter edits, and undo.
 //! - [`workspace`]: buffers, panes, split layout, and the workspace.
-//! - [`modal`]: modes, keys, commands, the keymap, and command execution.
+//! - [`modal`]: modes, keys, commands, keymap presets (Helix, Neovim, Emacs,
+//!   Doom), the key trace, and command execution.
 #![forbid(unsafe_code)]
 
 pub mod document;
@@ -19,8 +20,8 @@ pub use document::{
     SaveReport, TextEncoding,
 };
 pub use modal::{
-    CommandId, CommandOutcome, HostRequest, KeyAction, KeyInput, KeyTrie, KeyTrieNode, Keymap,
-    KeymapError, KeymapResult, LogicalKey, Mode,
+    CommandId, CommandOutcome, HostRequest, KeyAction, KeyInput, KeyTrace, KeyTraceEntry, KeyTrie,
+    KeyTrieNode, Keymap, KeymapError, KeymapPreset, KeymapResult, LogicalKey, Mode, RegisterKind,
 };
 pub use pos::{
     Affinity, Anchor, BufferId, ByteOffset, LineIdx, PaneId, Revision, SelectionRange,

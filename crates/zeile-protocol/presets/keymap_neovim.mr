@@ -1,0 +1,87 @@
+/// Neovim keymap preset (`keymap: "neovim"`).
+///
+/// Layers Vim muscle memory over Zeile's modal core: `0` / `^` / `$` line motions, `G` to
+/// the end of the file, `C-d` / `C-u` paging, `C-r` redo, `V` line selection, `x` delete,
+/// `%` bracket matching, and `K` hover. Pickers live under a space leader, like the
+/// popular Telescope setups (`space f` files, `space /` grep, `space b` buffers).
+///
+/// Your own `keybindings` in `config.mr` are applied after this preset.
+
+pub fn keybindings() -> Map<String, String> {
+    [
+        // Motions
+        "0": "line_start",
+        "^": "first_non_blank",
+        "$": "line_end",
+        "G": "doc_end",
+        "g g": "doc_start",
+        "C-d": "page_down",
+        "C-u": "page_up",
+        "C-f": "page_down",
+        "C-b": "page_up",
+        "%": "match_bracket",
+        // Editing
+        "x": "delete_forward",
+        "V": "extend_line",
+        "u": "undo",
+        "C-r": "redo",
+        ">": "indent",
+        "<": "unindent",
+        // LSP
+        "K": "hover",
+        "g d": "goto_definition",
+        "] d": "next_diagnostic",
+        "[ d": "prev_diagnostic",
+        // Files and windows
+        "Z Z": "save",
+        "Z Q": "quit",
+        "C-s": "save",
+        "C-w v": "split_vertical",
+        "C-w s": "split_horizontal",
+        "C-w q": "close_pane",
+        // Space leader (Telescope style)
+        "space f": "file_picker",
+        "space /": "global_search",
+        "space b": "buffer_picker",
+        "space p": "command_palette",
+        "space e": "toggle_sidebar",
+        "space r": "rename_symbol",
+        "space o": "plugin.outline",
+        "space d": "plugin.diagnostics",
+        "space g": "plugin.git_status",
+        // Insert mode
+        "insert:C-s": "save",
+        "insert:C-n": "trigger_completion",
+    ]
+}
+
+test "neovim has vim line and file motions" {
+    let k = keybindings()
+    assert_eq(k.get("0"), Some("line_start"))
+    assert_eq(k.get("$"), Some("line_end"))
+    assert_eq(k.get("G"), Some("doc_end"))
+    assert_eq(k.get("g g"), Some("doc_start"))
+}
+
+test "neovim redoes with ctrl-r and hovers with K" {
+    let k = keybindings()
+    assert_eq(k.get("C-r"), Some("redo"))
+    assert_eq(k.get("K"), Some("hover"))
+    assert_eq(k.get("Z Z"), Some("save"))
+}
+
+test "neovim opens every built-in plugin from the leader" {
+    let k = keybindings()
+    for name in ["outline", "diagnostics", "git_status"] {
+        assert(k.values().contains("plugin." + name))
+    }
+}
+
+test "neovim has no empty keys or commands" {
+    let k = keybindings()
+    assert(k.len() >= 30)
+    for key in k.keys() {
+        assert(!key.trim().is_empty())
+        assert(!k.get(key).unwrap_or("").trim().is_empty())
+    }
+}

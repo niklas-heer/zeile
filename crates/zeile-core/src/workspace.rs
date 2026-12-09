@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::document::{
     DiskState, DocumentText, LanguageId, LoadError, SaveError, SaveReport, normalize_path,
 };
-use crate::modal::{Keymap, Mode};
+use crate::modal::{KeyTrace, Keymap, Mode, RegisterKind};
 use crate::pos::{BufferId, ByteOffset, LineIdx, PaneId, Revision, SelectionRange, SelectionSet};
 use crate::transaction::{
     ChangeSet, ChangeSetError, HistoryReplay, Transaction, TransactionError, TreeSitterEdit,
@@ -900,8 +900,13 @@ pub struct Workspace {
     pub(crate) active_pane: PaneId,
     pub(crate) mode: Mode,
     pub(crate) keymap: Keymap,
+    pub(crate) key_trace: KeyTrace,
     pub(crate) command_line: Option<CommandLineState>,
     pub(crate) yank_register: Vec<String>,
+    pub(crate) yank_kind: RegisterKind,
+    /// True when the last command was a kill (`C-k`), so the next kill in
+    /// the Emacs home appends to the register instead of replacing it.
+    pub(crate) last_was_kill: bool,
     pub(crate) last_search: Option<String>,
     pub(crate) ime_preedit: Option<ImePreedit>,
     pub(crate) status: Option<StatusMessage>,
@@ -935,8 +940,11 @@ impl Workspace {
             active_pane: pane_id,
             mode: Mode::Normal,
             keymap: Keymap::default(),
+            key_trace: KeyTrace::default(),
             command_line: None,
             yank_register: Vec::new(),
+            yank_kind: RegisterKind::Charwise,
+            last_was_kill: false,
             last_search: None,
             ime_preedit: None,
             status: None,
@@ -1057,11 +1065,12 @@ impl Workspace {
             }
             _ => ProjectionKind::Code,
         };
+        // Insert mode (the Emacs home's resting mode) uses a caret, not a block.
         let selection = match buffer.text() {
-            Some(t) => {
+            Some(t) if self.mode != Mode::Insert => {
                 SelectionSet::from_range(SelectionRange::point(ByteOffset(0)).min_width_1(t))
             }
-            None => SelectionSet::single(ByteOffset(0)),
+            _ => SelectionSet::single(ByteOffset(0)),
         };
         if let Some(pane) = self.panes.get_mut(&self.active_pane) {
             *pane = Pane {
@@ -1249,8 +1258,26 @@ impl Workspace {
         &self.yank_register
     }
 
+    /// Whether the yank register pastes charwise or linewise.
+    #[must_use]
+    pub fn yank_register_kind(&self) -> RegisterKind {
+        self.yank_kind
+    }
+
+    /// Replaces the yank register. The shape is inferred: linewise when
+    /// every value ends with a line break, otherwise charwise. Use
+    /// [`Workspace::set_yank_register_with_kind`] to set it explicitly.
     pub fn set_yank_register(&mut self, values: Vec<String>) {
+        self.yank_kind = RegisterKind::infer(&values);
         self.yank_register = values;
+        self.last_was_kill = false;
+    }
+
+    /// Replaces the yank register with an explicit paste shape.
+    pub fn set_yank_register_with_kind(&mut self, values: Vec<String>, kind: RegisterKind) {
+        self.yank_register = values;
+        self.yank_kind = kind;
+        self.last_was_kill = false;
     }
 
     #[must_use]

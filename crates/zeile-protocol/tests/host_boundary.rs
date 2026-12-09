@@ -7,7 +7,7 @@ use morrow::{HostValue, Limits, Linker, Step, Vm, eval_pure_value};
 use zeile_protocol::{
     Action, CompiledModule, DiagnosticInfo, DiagnosticSeverity, EDITOR_EXTERNS, EditorConfig, Face,
     GenLine, GitDiff, GitFileStatus, GitStatusEntry, HostCodec, NodeKind, PluginEvent, PluginView,
-    ProtoSpan, StateEnvelope, SymbolInfo, UiDocument, UiNode, WorkReply, WorkRequest,
+    ProtoSpan, StateEnvelope, SymbolInfo, ThemeDef, UiDocument, UiNode, WorkReply, WorkRequest,
     compile_builtin_plugin, compile_module, decode_view, from_host_value, json_payload,
     to_host_value,
 };
@@ -49,6 +49,7 @@ pub fn every_kind() -> List<editor.NodeKind> {
         editor.NodeKind::Header, editor.NodeKind::Section, editor.NodeKind::Row,
         editor.NodeKind::Col, editor.NodeKind::Text, editor.NodeKind::Metric,
         editor.NodeKind::Button, editor.NodeKind::Badge, editor.NodeKind::Divider,
+        editor.NodeKind::Meter,
     ]
 }
 
@@ -69,9 +70,19 @@ fn sample_view() -> PluginView {
     let header = UiNode {
         text: "Git".to_owned(),
         face: Face::Accent,
-        children: vec![1],
+        children: vec![1, 2, 3, 4],
         ..UiNode::new("hdr", NodeKind::Header)
     };
+    let rule = UiNode::divider("rule");
+    let badge = UiNode::badge("dirty", "3 dirty", Face::Warning);
+    let meter = UiNode::meter(
+        "fuel",
+        "Fuel",
+        1_200_000,
+        2_000_000,
+        "1.2M / 2M",
+        Face::Success,
+    );
     let button = UiNode {
         text: "Refresh".to_owned(),
         detail: "r".to_owned(),
@@ -103,7 +114,7 @@ fn sample_view() -> PluginView {
         ],
         panel: UiDocument {
             roots: vec![0],
-            nodes: vec![header, button],
+            nodes: vec![header, button, rule, badge, meter],
         },
         keys: BTreeMap::from([
             ("s".to_owned(), Action::new("stage")),
@@ -148,7 +159,14 @@ fn views_configs_and_state_round_trip_through_the_vm() {
     assert_eq!(back, view);
 
     let mut config = EditorConfig {
-        theme: "light".to_owned(),
+        theme: "midnight".to_owned(),
+        keymap: "emacs".to_owned(),
+        custom_themes: vec![ThemeDef {
+            name: "midnight".to_owned(),
+            is_light: true,
+            bg: "#0b0d12".to_owned(),
+            ..ThemeDef::default()
+        }],
         ..EditorConfig::default()
     };
     config

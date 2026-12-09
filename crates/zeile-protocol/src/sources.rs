@@ -11,9 +11,11 @@ use morrow::{
     compile_with_sources, eval_pure_value, export_reaches,
 };
 
-use crate::abi::{EditorConfig, PluginView};
+use std::collections::BTreeMap;
+
+use crate::abi::{EditorConfig, KEYMAP_PRESETS, PluginView, ThemeDef};
 use crate::codec::{DecodeError, HostCodec};
-use crate::validate::ViewError;
+use crate::validate::{ThemeError, ViewError};
 
 /// Version of the `editor.mr` interface; matches `editor.ABI_VERSION`.
 pub const ABI_VERSION: i64 = 1;
@@ -33,6 +35,32 @@ pub const DEFAULT_CONFIG_MR: &str = include_str!("../plugins/default_config.mr")
 pub const OUTLINE_MR: &str = include_str!("../plugins/outline.mr");
 pub const DIAGNOSTICS_MR: &str = include_str!("../plugins/diagnostics.mr");
 pub const GIT_STATUS_MR: &str = include_str!("../plugins/git_status.mr");
+
+/// Pure keymap preset modules. Each exports `pub fn keybindings() -> Map<String, String>`
+/// in `config.mr` keybinding syntax (`"C-s": "save"`, `"insert:C-a": "line_start"`),
+/// applied on top of Zeile's Helix-style defaults.
+pub const KEYMAP_HELIX_MR: &str = include_str!("../presets/keymap_helix.mr");
+pub const KEYMAP_NEOVIM_MR: &str = include_str!("../presets/keymap_neovim.mr");
+pub const KEYMAP_EMACS_MR: &str = include_str!("../presets/keymap_emacs.mr");
+pub const KEYMAP_DOOM_MR: &str = include_str!("../presets/keymap_doom.mr");
+
+/// Keymap presets as `(name, source)`, in [`KEYMAP_PRESETS`] order.
+pub const BUILTIN_KEYMAP_PRESETS: &[(&str, &str)] = &[
+    ("helix", KEYMAP_HELIX_MR),
+    ("neovim", KEYMAP_NEOVIM_MR),
+    ("emacs", KEYMAP_EMACS_MR),
+    ("doom", KEYMAP_DOOM_MR),
+];
+
+/// A sample standalone theme file (`pub fn theme() -> editor.ThemeDef`), the template
+/// for `~/.config/zeile/themes/<name>.mr`.
+pub const EXAMPLE_THEME_SOURCE: &str = include_str!("../presets/theme_example.mr");
+
+/// The pure export of a keymap preset module.
+pub const KEYMAP_EXPORT: &str = "keybindings";
+
+/// The pure export of a standalone theme file.
+pub const THEME_EXPORT: &str = "theme";
 
 /// First-party plugins as `(name, source)`; `name` is also the file stem on disk.
 pub const BUILTIN_PLUGINS: &[(&str, &str)] = &[
@@ -80,6 +108,16 @@ pub enum ProtocolError {
     MissingExport(String),
     /// `config()` can reach these externs, so it is not pure.
     ImpureConfig(Vec<String>),
+    /// Another export that must be pure (`theme`, `keybindings`) can reach these externs.
+    ImpureExport {
+        export: String,
+        reaches: Vec<String>,
+    },
+    /// `config()` returned a value with an unknown `keymap` or a broken custom theme.
+    InvalidConfig(String),
+    /// No keymap preset has this name.
+    UnknownKeymap(String),
+    InvalidTheme(ThemeError),
     /// Evaluation trapped or failed; holds the rendered error.
     Eval(String),
     Decode(DecodeError),
@@ -102,6 +140,18 @@ impl fmt::Display for ProtocolError {
                 "config() must be pure but can call: {}",
                 reaches.join(", ")
             ),
+            Self::ImpureExport { export, reaches } => write!(
+                f,
+                "{export}() must be pure but can call: {}",
+                reaches.join(", ")
+            ),
+            Self::InvalidConfig(msg) => write!(f, "invalid config: {msg}"),
+            Self::UnknownKeymap(name) => write!(
+                f,
+                "unknown keymap `{name}`; choose one of: {}",
+                KEYMAP_PRESETS.join(", ")
+            ),
+            Self::InvalidTheme(err) => write!(f, "invalid theme: {err}"),
             Self::Eval(msg) => write!(f, "evaluation failed: {msg}"),
             Self::Decode(err) => write!(f, "decode error: {err}"),
             Self::InvalidView(err) => write!(f, "invalid view: {err}"),
@@ -117,6 +167,12 @@ impl From<DecodeError> for ProtocolError {
     }
 }
 
+impl From<ThemeError> for ProtocolError {
+    fn from(err: ThemeError) -> Self {
+        Self::InvalidTheme(err)
+    }
+}
+
 impl From<ViewError> for ProtocolError {
     fn from(err: ViewError) -> Self {
         Self::InvalidView(err)
@@ -126,6 +182,14 @@ impl From<ViewError> for ProtocolError {
 /// Source of a built-in plugin.
 pub fn builtin_plugin_source(name: &str) -> Option<&'static str> {
     BUILTIN_PLUGINS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, src)| *src)
+}
+
+/// Source of a keymap preset (`"helix"`, `"neovim"`, `"emacs"`, `"doom"`).
+pub fn builtin_keymap_preset_source(name: &str) -> Option<&'static str> {
+    BUILTIN_KEYMAP_PRESETS
         .iter()
         .find(|(n, _)| *n == name)
         .map(|(_, src)| *src)
@@ -214,25 +278,81 @@ pub fn compile_builtin_plugin(
     compile_plugin(source, include_tests)
 }
 
-/// Compile a `config.mr` source, require `config()` to be pure, evaluate it, and decode
-/// the result.
-pub fn eval_config(source: &str) -> Result<EditorConfig, ProtocolError> {
+/// Compile `source`, require the zero-argument `export` to be pure (no reachable
+/// `editor.*` extern), evaluate it under `limits`, and decode the result.
+///
+/// An impure `config` export reports [`ProtocolError::ImpureConfig`]; any other export
+/// reports [`ProtocolError::ImpureExport`].
+pub fn eval_pure_export<T: HostCodec>(
+    source: &str,
+    export: &str,
+    limits: Limits,
+) -> Result<T, ProtocolError> {
     let module = compile_module(source, false)?;
-    let reaches = export_reaches(&module.program, CONFIG_EXPORT)
-        .ok_or_else(|| ProtocolError::MissingExport(CONFIG_EXPORT.to_owned()))?;
-    if !reaches.is_empty() {
-        return Err(ProtocolError::ImpureConfig(reaches));
-    }
-    let outcome = eval_pure_value(&module.program, CONFIG_EXPORT, &[], Limits::default()).map_err(
-        |e| match e {
-            ConfigError::ImpureExport { reaches, .. } => ProtocolError::ImpureConfig(reaches),
-            ConfigError::Trap(trap) => {
-                ProtocolError::Eval(trap.render(Some(&module.sources), RenderOptions::plain()))
+    let impure = |reaches: Vec<String>| {
+        if export == CONFIG_EXPORT {
+            ProtocolError::ImpureConfig(reaches)
+        } else {
+            ProtocolError::ImpureExport {
+                export: export.to_owned(),
+                reaches,
             }
-            other => ProtocolError::Eval(other.to_string()),
-        },
-    )?;
-    Ok(EditorConfig::from_host_value(&outcome.value)?)
+        }
+    };
+    let reaches = export_reaches(&module.program, export)
+        .ok_or_else(|| ProtocolError::MissingExport(export.to_owned()))?;
+    if !reaches.is_empty() {
+        return Err(impure(reaches));
+    }
+    let outcome = eval_pure_value(&module.program, export, &[], limits).map_err(|e| match e {
+        ConfigError::ImpureExport { reaches, .. } => impure(reaches),
+        ConfigError::Trap(trap) => {
+            ProtocolError::Eval(trap.render(Some(&module.sources), RenderOptions::plain()))
+        }
+        other => ProtocolError::Eval(other.to_string()),
+    })?;
+    Ok(T::from_host_value(&outcome.value)?)
+}
+
+/// Compile a `config.mr` source, require `config()` to be pure, evaluate it, decode the
+/// result, and check that `keymap` names a preset and every custom theme is valid.
+pub fn eval_config(source: &str) -> Result<EditorConfig, ProtocolError> {
+    let config: EditorConfig = eval_pure_export(source, CONFIG_EXPORT, Limits::default())?;
+    validate_config(&config)?;
+    Ok(config)
+}
+
+/// The checks [`eval_config`] applies after decoding.
+pub fn validate_config(config: &EditorConfig) -> Result<(), ProtocolError> {
+    if !KEYMAP_PRESETS.contains(&config.keymap.as_str()) {
+        return Err(ProtocolError::InvalidConfig(format!(
+            "unknown keymap `{}`; choose one of: {}",
+            config.keymap,
+            KEYMAP_PRESETS.join(", ")
+        )));
+    }
+    for (i, theme) in config.custom_themes.iter().enumerate() {
+        theme.validate().map_err(|e| {
+            ProtocolError::InvalidConfig(format!("custom_themes[{i}] (`{}`): {e}", theme.name))
+        })?;
+    }
+    Ok(())
+}
+
+/// Evaluate a standalone theme file's pure `theme()` export under `limits` and validate
+/// the result.
+pub fn eval_theme(source: &str, limits: Limits) -> Result<ThemeDef, ProtocolError> {
+    let theme: ThemeDef = eval_pure_export(source, THEME_EXPORT, limits)?;
+    theme.validate()?;
+    Ok(theme)
+}
+
+/// Evaluate the keymap preset `name` (`"helix"`, `"neovim"`, `"emacs"`, `"doom"`) into
+/// its keybinding overrides.
+pub fn eval_keymap_preset(name: &str) -> Result<BTreeMap<String, String>, ProtocolError> {
+    let source = builtin_keymap_preset_source(name)
+        .ok_or_else(|| ProtocolError::UnknownKeymap(name.to_owned()))?;
+    eval_pure_export(source, KEYMAP_EXPORT, Limits::default())
 }
 
 /// Decode a `view` result and validate it before rendering.

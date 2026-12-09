@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use crate::abi::{GenLine, PluginView, UiDocument};
+use crate::abi::{GenLine, NodeKind, PluginView, ThemeDef, UiDocument};
 
 /// Most nodes a [`UiDocument`] may contain.
 pub const MAX_UI_NODES: usize = 4096;
@@ -54,6 +54,12 @@ pub enum UiDocumentError {
         depth: usize,
         max: usize,
     },
+    /// A leaf kind (`Text`, `Metric`, `Button`, `Badge`, `Divider`, `Meter`) lists
+    /// children; only `Header`, `Section`, `Row`, and `Col` may have them.
+    LeafWithChildren {
+        index: usize,
+        kind: NodeKind,
+    },
 }
 
 impl fmt::Display for UiDocumentError {
@@ -81,6 +87,11 @@ impl fmt::Display for UiDocumentError {
             Self::TooDeep { index, depth, max } => {
                 write!(f, "node {index} sits at depth {depth}; the limit is {max}")
             }
+            Self::LeafWithChildren { index, kind } => write!(
+                f,
+                "node {index} is a {} and cannot have children",
+                kind.name()
+            ),
         }
     }
 }
@@ -123,6 +134,12 @@ impl UiDocument {
         for (parent, node) in self.nodes.iter().enumerate() {
             if let Some(&index) = node.children.iter().find(|&&c| c >= n) {
                 return Err(UiDocumentError::InvalidChild { parent, index });
+            }
+            if !node.children.is_empty() && !node.kind.is_container() {
+                return Err(UiDocumentError::LeafWithChildren {
+                    index: parent,
+                    kind: node.kind,
+                });
             }
         }
 
@@ -207,6 +224,54 @@ impl UiDocument {
     /// Find a node by id.
     pub fn node_by_id(&self, id: &str) -> Option<(usize, &crate::abi::UiNode)> {
         self.nodes.iter().enumerate().find(|(_, n)| n.id == id)
+    }
+}
+
+/// Why a [`ThemeDef`] was rejected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThemeError {
+    /// `name` is empty or contains characters outside `[a-z0-9_-]`.
+    InvalidName(String),
+    /// A color field is not a `#RRGGBB` hex string.
+    InvalidColor { field: &'static str, value: String },
+}
+
+impl fmt::Display for ThemeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidName(name) => write!(
+                f,
+                "invalid theme name `{name}`: use lowercase letters, digits, `-`, and `_`"
+            ),
+            Self::InvalidColor { field, value } => {
+                write!(f, "`{field}` is `{value}`; expected a `#RRGGBB` hex color")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ThemeError {}
+
+impl ThemeDef {
+    /// Check that the name is a non-empty `[a-z0-9_-]+` and every color is `#RRGGBB`.
+    pub fn validate(&self) -> Result<(), ThemeError> {
+        let name_ok = !self.name.is_empty()
+            && self
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+        if !name_ok {
+            return Err(ThemeError::InvalidName(self.name.clone()));
+        }
+        for (field, value) in self.colors() {
+            if Self::parse_hex(value).is_none() {
+                return Err(ThemeError::InvalidColor {
+                    field,
+                    value: value.to_owned(),
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -328,7 +393,7 @@ impl PluginView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::abi::{Face, NodeKind, ProtoSpan, UiNode};
+    use crate::abi::{Face, ProtoSpan, UiNode};
 
     fn node(id: &str, children: &[usize]) -> UiNode {
         UiNode {
@@ -357,6 +422,67 @@ mod tests {
         );
         assert_eq!(d.validate(), Ok(()));
         assert_eq!(UiDocument::default().validate(), Ok(()));
+    }
+
+    #[test]
+    fn leaf_kinds_cannot_have_children() {
+        let mut d = doc(
+            &[0],
+            vec![
+                node("col", &[1, 2, 3]),
+                UiNode::divider("rule"),
+                UiNode::badge("ok", "ok", Face::Success),
+                UiNode::meter("fuel", "Fuel", 5, 10, "5 / 10", Face::Accent),
+            ],
+        );
+        assert_eq!(d.validate(), Ok(()));
+        d.nodes[3].children.push(1);
+        d.nodes[0].children.retain(|&c| c != 1);
+        assert_eq!(
+            d.validate(),
+            Err(UiDocumentError::LeafWithChildren {
+                index: 3,
+                kind: NodeKind::Meter
+            })
+        );
+    }
+
+    #[test]
+    fn meters_clamp_any_plugin_numbers() {
+        let m = |value, max| UiNode::meter("m", "", value, max, "", Face::Default);
+        assert!((m(5, 10).meter_fraction() - 0.5).abs() < f32::EPSILON);
+        assert!((m(50, 10).meter_fraction() - 1.0).abs() < f32::EPSILON);
+        assert_eq!(m(50, 10).meter_value(), 10);
+        assert!(m(-3, 10).meter_fraction().abs() < f32::EPSILON);
+        assert!(m(3, 0).meter_fraction().abs() < f32::EPSILON);
+        assert!(m(3, -7).meter_fraction().abs() < f32::EPSILON);
+        assert_eq!(m(i64::MAX, i64::MAX).meter_value(), i64::MAX);
+        assert!((m(i64::MAX, i64::MAX).meter_fraction() - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn themes_need_a_name_and_hex_colors() {
+        let theme = ThemeDef {
+            name: "amber-studio".to_owned(),
+            ..ThemeDef::default()
+        };
+        assert_eq!(theme.validate(), Ok(()));
+        assert_eq!(ThemeDef::parse_hex("#7aA2f7"), Some([0x7a, 0xa2, 0xf7]));
+        assert_eq!(
+            ThemeDef::default().validate(),
+            Err(ThemeError::InvalidName(String::new()))
+        );
+        let bad = ThemeDef {
+            red: "#ff00".to_owned(),
+            ..theme
+        };
+        assert_eq!(
+            bad.validate(),
+            Err(ThemeError::InvalidColor {
+                field: "red",
+                value: "#ff00".to_owned()
+            })
+        );
     }
 
     #[test]

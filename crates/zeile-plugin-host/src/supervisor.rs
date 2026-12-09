@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use morrow::HostValue;
+use morrow::{HostValue, ReplayError, Transcript, replay_transcript};
 use zeile_protocol::{
     Action, BUILTIN_PLUGINS, CapabilitySummary, CompiledModule, HostCodec, PLUGIN_EXPORTS,
     PluginEvent, PluginView, StateEnvelope, WorkReply, WorkRequest, builtin_plugin_source,
@@ -20,8 +20,8 @@ use crate::bridge::{
 };
 use crate::capabilities::{ApprovalStatus, CapabilityLockfile, source_sha256};
 use crate::runner::{
-    PluginLimits, ReplayEntry, ReplayRing, RunOutput, RunTelemetry, TranscriptCapture, now_ms,
-    run_export_with,
+    PluginLimits, REPLAY_RING_CAPACITY, ReplayEntrySummary, ReplayRing, RunOutput, RunTelemetry,
+    TranscriptCapture, now_ms, run_export_with,
 };
 
 /// Whether a plugin may run.
@@ -66,6 +66,15 @@ pub struct LoadedPlugin {
     pub generation: u64,
     pub reload_count: usize,
     pub last_error: Option<String>,
+    /// Export runs since the plugin was installed (`init`, `migrate`, `update`, `view`,
+    /// `work`), successful or not.
+    pub run_count: u64,
+    /// Runs that trapped, were cancelled, or returned a value that failed to decode.
+    pub failed_runs: u64,
+    /// Export of the most recent run.
+    pub last_export: Option<String>,
+    /// Replay-log id of the most recent run ([`PluginSupervisor::recent_replays`]).
+    pub last_run_id: Option<u64>,
     pending: Option<PendingReload>,
     /// Source hash of a reload the user denied; reloading the same source again keeps the
     /// running version instead of prompting again.
@@ -89,6 +98,10 @@ impl LoadedPlugin {
             generation: 1,
             reload_count: 0,
             last_error: None,
+            run_count: 0,
+            failed_runs: 0,
+            last_export: None,
+            last_run_id: None,
             pending: None,
             denied_sha256: None,
         }
@@ -230,6 +243,40 @@ pub struct WorkDispatch {
     pub result: DispatchResult,
 }
 
+/// Live per-plugin metrics for the Plugin & Config Inspector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginTelemetry {
+    pub name: String,
+    pub builtin: bool,
+    pub status: PluginStatus,
+    pub generation: u64,
+    pub reload_count: usize,
+    /// Export runs since install, successful or not.
+    pub run_count: u64,
+    /// Runs that trapped, were cancelled, or failed to decode.
+    pub failed_runs: u64,
+    /// Export of the most recent run.
+    pub last_export: Option<String>,
+    /// Wall-clock duration of the most recent run.
+    pub last_run_us: u64,
+    /// Fuel the most recent run used.
+    pub last_fuel: u64,
+    /// Whole-run fuel limit (`PluginLimits::total_limits.fuel`).
+    pub fuel_budget: u64,
+    pub last_mem_peak: u64,
+    pub last_host_calls: usize,
+    /// Fuel slices the most recent run used.
+    pub last_slices: usize,
+    pub last_error: Option<String>,
+    /// Qualified externs the capability lockfile approves for this plugin.
+    pub granted_capabilities: Vec<String>,
+    /// Qualified externs the running source can reach (`export_reaches`).
+    pub requested_capabilities: Vec<String>,
+    /// Transcripts currently kept in the replay ring for this plugin.
+    pub recorded_replays: usize,
+    pub pending_reload: bool,
+}
+
 /// Owns every plugin, the capability lockfile, the broker policy, and the replay ring.
 #[derive(Debug)]
 pub struct PluginSupervisor {
@@ -245,9 +292,9 @@ pub struct PluginSupervisor {
     record_all_runs: bool,
 }
 
-/// Run an export and keep its transcript in the replay ring when it failed, or when it
-/// succeeded and `record_success` is set. Successful runs that are not recorded are never
-/// serialized.
+/// Run an export, log it in the replay ring's run log, and keep its transcript when it
+/// failed, or when it succeeded and `record_success` is set. Successful runs that are not
+/// recorded are never serialized. Returns the output and the run's id.
 #[allow(clippy::too_many_arguments)]
 fn run_recorded(
     replay: &mut ReplayRing,
@@ -260,24 +307,46 @@ fn run_recorded(
     snap: &dyn HostDataProvider,
     access: WriteAccess,
     record_success: bool,
-) -> RunOutput {
+) -> (RunOutput, u64) {
     let capture = if record_success {
         TranscriptCapture::Always
     } else {
         TranscriptCapture::OnFailure
     };
     let out = run_export_with(module, export, args, snap, policy, limits, access, capture);
-    if (record_success || out.result.is_err())
-        && let Some(json) = &out.transcript_json
-    {
-        replay.push(ReplayEntry {
-            timestamp_ms: now_ms(),
-            plugin: plugin.to_owned(),
-            export: export.to_owned(),
-            transcript_json: json.clone(),
-        });
-    }
-    out
+    let keep = record_success || out.result.is_err();
+    let summary = ReplayEntrySummary {
+        id: 0,
+        timestamp_ms: now_ms(),
+        plugin: plugin.to_owned(),
+        export: export.to_owned(),
+        succeeded: out.result.is_ok(),
+        fuel_used: out.telemetry.fuel_used,
+        duration_us: u64::try_from(out.telemetry.duration_us).unwrap_or(u64::MAX),
+        error: out.result.as_ref().err().map(|e| e.rendered.clone()),
+        has_transcript: false,
+    };
+    let transcript = if keep {
+        out.transcript_json.clone()
+    } else {
+        None
+    };
+    let id = replay.record_run(summary, transcript);
+    (out, id)
+}
+
+/// Update a plugin's counters and telemetry after run `id`.
+fn note_run(plugin: &mut LoadedPlugin, export: &str, out: &RunOutput, id: u64) {
+    plugin.telemetry = out.telemetry;
+    plugin.run_count += 1;
+    plugin.last_export = Some(export.to_owned());
+    plugin.last_run_id = Some(id);
+}
+
+/// Count a failed run (trap or decode error) and record the final error in the run log.
+fn note_failure(replay: &mut ReplayRing, plugin: &mut LoadedPlugin, id: u64, msg: &str) {
+    plugin.failed_runs += 1;
+    replay.mark_failed(id, msg);
 }
 
 fn summarize(module: &CompiledModule) -> CapabilitySummary {
@@ -466,7 +535,7 @@ impl PluginSupervisor {
     /// Run `init` (no writes) and mark the plugin active.
     fn initialize(&mut self, plugin: &mut LoadedPlugin) -> Result<(), String> {
         let module = plugin.module.as_ref().ok_or("plugin is not compiled")?;
-        let out = run_recorded(
+        let (out, id) = run_recorded(
             &mut self.replay,
             &self.policy,
             &self.limits,
@@ -478,9 +547,14 @@ impl PluginSupervisor {
             WriteAccess::Denied,
             true,
         );
-        plugin.telemetry = out.telemetry;
-        let value = out.result.map_err(|e| e.rendered)?;
-        plugin.state = StateEnvelope::from_host_value(&value).map_err(|e| format!("init: {e}"))?;
+        note_run(plugin, "init", &out, id);
+        let decoded = out.result.map_err(|e| e.rendered).and_then(|value| {
+            StateEnvelope::from_host_value(&value).map_err(|e| format!("init: {e}"))
+        });
+        if let Err(msg) = &decoded {
+            note_failure(&mut self.replay, plugin, id, msg);
+        }
+        plugin.state = decoded?;
         plugin.status = PluginStatus::Active;
         plugin.view_dirty = true;
         plugin.last_error = None;
@@ -497,7 +571,7 @@ impl PluginSupervisor {
         next: PendingReload,
     ) -> Result<u64, String> {
         let state = if next.module.program.find_export("migrate").is_some() {
-            let out = run_recorded(
+            let (out, id) = run_recorded(
                 replay,
                 policy,
                 limits,
@@ -509,8 +583,14 @@ impl PluginSupervisor {
                 WriteAccess::Denied,
                 true,
             );
-            let value = out.result.map_err(|e| e.rendered)?;
-            StateEnvelope::from_host_value(&value).map_err(|e| format!("migrate: {e}"))?
+            note_run(plugin, "migrate", &out, id);
+            let decoded = out.result.map_err(|e| e.rendered).and_then(|value| {
+                StateEnvelope::from_host_value(&value).map_err(|e| format!("migrate: {e}"))
+            });
+            if let Err(msg) = &decoded {
+                note_failure(replay, plugin, id, msg);
+            }
+            decoded?
         } else {
             plugin.state.clone()
         };
@@ -801,7 +881,7 @@ impl PluginSupervisor {
             return DispatchResult::failed(format!("plugin `{name}` is not active"));
         };
         let args = [plugin.state.to_host_value(), event.to_host_value()];
-        let out = run_recorded(
+        let (out, id) = run_recorded(
             replay,
             policy,
             limits,
@@ -813,7 +893,7 @@ impl PluginSupervisor {
             WriteAccess::Transactional,
             true,
         );
-        plugin.telemetry = out.telemetry;
+        note_run(plugin, "update", &out, id);
         let decoded = out.result.map_err(|e| e.rendered).and_then(|value| {
             StateEnvelope::from_host_value(&value).map_err(|e| format!("update: {e}"))
         });
@@ -831,6 +911,7 @@ impl PluginSupervisor {
                 }
             }
             Err(msg) => {
+                note_failure(replay, plugin, id, &msg);
                 plugin.last_error = Some(msg.clone());
                 DispatchResult {
                     writes: Vec::new(),
@@ -911,7 +992,7 @@ impl PluginSupervisor {
                 result: DispatchResult::failed(format!("plugin `{name}` has no `work` export")),
             };
         }
-        let out = run_recorded(
+        let (out, id) = run_recorded(
             replay,
             policy,
             limits,
@@ -923,7 +1004,7 @@ impl PluginSupervisor {
             WriteAccess::Transactional,
             true,
         );
-        plugin.telemetry = out.telemetry;
+        note_run(plugin, "work", &out, id);
         let decoded = out
             .result
             .map_err(|e| e.rendered)
@@ -940,6 +1021,7 @@ impl PluginSupervisor {
                 },
             },
             Err(msg) => {
+                note_failure(replay, plugin, id, &msg);
                 plugin.last_error = Some(msg.clone());
                 WorkDispatch {
                     reply: None,
@@ -975,7 +1057,7 @@ impl PluginSupervisor {
         let Some(module) = plugin.module.as_ref().filter(|_| plugin.is_runnable()) else {
             return Err(format!("plugin `{name}` is not active"));
         };
-        let out = run_recorded(
+        let (out, id) = run_recorded(
             replay,
             policy,
             limits,
@@ -987,7 +1069,7 @@ impl PluginSupervisor {
             WriteAccess::Denied,
             *record_all_runs,
         );
-        plugin.telemetry = out.telemetry;
+        note_run(plugin, "view", &out, id);
         let decoded = out
             .result
             .map_err(|e| e.rendered)
@@ -999,6 +1081,7 @@ impl PluginSupervisor {
                 Ok(plugin.view.insert(view))
             }
             Err(msg) => {
+                note_failure(replay, plugin, id, &msg);
                 plugin.last_error = Some(msg.clone());
                 Err(msg)
             }
@@ -1031,4 +1114,147 @@ impl PluginSupervisor {
             })
             .collect()
     }
+
+    /// Live metrics for every plugin, in name order.
+    pub fn telemetry(&self) -> Vec<PluginTelemetry> {
+        self.plugins
+            .values()
+            .map(|p| PluginTelemetry {
+                name: p.name.clone(),
+                builtin: p.builtin,
+                status: p.status.clone(),
+                generation: p.generation,
+                reload_count: p.reload_count,
+                run_count: p.run_count,
+                failed_runs: p.failed_runs,
+                last_export: p.last_export.clone(),
+                last_run_us: u64::try_from(p.telemetry.duration_us).unwrap_or(u64::MAX),
+                last_fuel: p.telemetry.fuel_used,
+                fuel_budget: self.limits.total_limits.fuel,
+                last_mem_peak: p.telemetry.mem_peak,
+                last_host_calls: p.telemetry.host_calls,
+                last_slices: p.telemetry.slices,
+                last_error: p.last_error.clone(),
+                granted_capabilities: self
+                    .lockfile
+                    .get(&p.name)
+                    .map(|a| a.externs.iter().cloned().collect())
+                    .unwrap_or_default(),
+                requested_capabilities: p
+                    .capabilities
+                    .externs
+                    .iter()
+                    .chain(&p.capabilities.unknown)
+                    .cloned()
+                    .collect(),
+                recorded_replays: self.replay.len(&p.name),
+                pending_reload: p.pending.is_some(),
+            })
+            .collect()
+    }
+
+    /// Recent runs of every plugin, newest first. `has_transcript` tells whether
+    /// [`Self::verify_replay`] can still check the run (transcripts of healthy `view` runs
+    /// are only kept with [`Self::set_record_all_runs`], and the ring keeps the last
+    /// [`REPLAY_RING_CAPACITY`] per plugin).
+    pub fn recent_replays(&self) -> Vec<ReplayEntrySummary> {
+        self.replay
+            .runs()
+            .rev()
+            .map(|run| ReplayEntrySummary {
+                has_transcript: run.has_transcript && self.replay.find(run.id).is_some(),
+                ..run.clone()
+            })
+            .collect()
+    }
+
+    /// Re-run the recorded transcript of run `entry_id` offline against the plugin's
+    /// program with `morrow::replay_transcript` and check that every host call, the result
+    /// or trap, and the fuel and memory counters reproduce exactly.
+    ///
+    /// Returns a one-line verdict such as `Replay verified bit-for-bit (3 host calls,
+    /// 1,204 fuel)`, or an explanation when the run cannot be checked (no transcript was
+    /// recorded, it was evicted, or the plugin was reloaded or unloaded since).
+    pub fn verify_replay(&self, entry_id: u64) -> Result<String, String> {
+        let entry = match (self.replay.find(entry_id), self.replay.run(entry_id)) {
+            (Some(entry), _) => entry,
+            (None, Some(run)) if run.has_transcript => {
+                return Err(format!(
+                    "run #{entry_id} ({}.{}) was recorded, but its transcript has been evicted; \
+                     the ring keeps the last {REPLAY_RING_CAPACITY} transcripts per plugin",
+                    run.plugin, run.export
+                ));
+            }
+            (None, Some(run)) => {
+                return Err(format!(
+                    "run #{entry_id} ({}.{}) finished cleanly and no transcript was recorded; \
+                     turn on \"Record all replays\" to capture healthy view runs",
+                    run.plugin, run.export
+                ));
+            }
+            (None, None) => return Err(format!("no run #{entry_id} in the replay log")),
+        };
+        let transcript = Transcript::from_json(&entry.transcript_json)
+            .map_err(|e| format!("run #{entry_id}: unreadable transcript: {e}"))?;
+        let plugin = self.plugins.get(&entry.plugin).ok_or_else(|| {
+            format!(
+                "run #{entry_id}: plugin `{}` is no longer loaded",
+                entry.plugin
+            )
+        })?;
+        // The transcript may belong to the running module or to a reload waiting for
+        // approval (its `migrate` run).
+        let candidates = plugin
+            .module
+            .iter()
+            .chain(plugin.pending.as_ref().map(|p| &p.module));
+        let mut last = None;
+        for module in candidates {
+            match replay_transcript(&module.program, &transcript) {
+                Ok(report) => {
+                    let calls = report.calls_replayed;
+                    let plural = if calls == 1 { "" } else { "s" };
+                    let fuel = group_digits(report.stats.fuel_used);
+                    let trap = match &report.outcome {
+                        Ok(_) => String::new(),
+                        Err(trap) => format!("; reproduced trap: {}", trap.kind),
+                    };
+                    return Ok(format!(
+                        "Replay verified bit-for-bit ({calls} host call{plural}, {fuel} fuel{trap})"
+                    ));
+                }
+                Err(err @ ReplayError::ProgramMismatch { .. }) => last = Some(err),
+                Err(err) => {
+                    return Err(format!(
+                        "run #{entry_id} ({}.{}) did not replay exactly: {err}",
+                        entry.plugin, entry.export
+                    ));
+                }
+            }
+        }
+        Err(match last {
+            Some(_) => format!(
+                "run #{entry_id}: plugin `{}` was reloaded since this run; the transcript \
+                 targets a different program",
+                entry.plugin
+            ),
+            None => format!(
+                "run #{entry_id}: plugin `{}` has no compiled module",
+                entry.plugin
+            ),
+        })
+    }
+}
+
+/// `1234567` as `1,234,567`.
+fn group_digits(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }

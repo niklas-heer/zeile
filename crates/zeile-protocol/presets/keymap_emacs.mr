@@ -1,0 +1,88 @@
+/// Emacs keymap preset (`keymap: "emacs"`).
+///
+/// Zeile stays modal, but insert mode speaks Emacs: `C-f` / `C-b` / `C-n` / `C-p` to move,
+/// `C-a` / `C-e` for line edges, `A-f` / `A-b` by word, `C-v` / `A-v` to page, and the
+/// `C-x` prefix for files and windows (`C-x C-s` save, `C-x C-f` find file, `C-x b`
+/// buffers, `C-x 2` / `C-x 3` splits). `A-x` opens the command palette and `A-/`
+/// completes, since `C-x` is now a prefix. The same `C-x` chords work in normal mode.
+///
+/// Your own `keybindings` in `config.mr` are applied after this preset.
+
+pub fn keybindings() -> Map<String, String> {
+    [
+        // Movement
+        "insert:C-f": "move_right",
+        "insert:C-b": "move_left",
+        "insert:C-n": "move_down",
+        "insert:C-p": "move_up",
+        "insert:C-a": "line_start",
+        "insert:C-e": "line_end",
+        "insert:A-f": "word_forward",
+        "insert:A-b": "word_backward",
+        "insert:C-v": "page_down",
+        "insert:A-v": "page_up",
+        "insert:A-lt": "doc_start",
+        "insert:A-gt": "doc_end",
+        // Editing
+        "insert:C-d": "delete_forward",
+        "insert:C-/": "undo",
+        "insert:C-y": "paste_before",
+        "insert:A-/": "trigger_completion",
+        "insert:C-s": "search_prompt",
+        "insert:C-g": "normal_mode",
+        // Commands, files, and windows
+        "insert:A-x": "command_palette",
+        "insert:A-.": "goto_definition",
+        "insert:C-x C-s": "save",
+        "insert:C-x s": "save_all",
+        "insert:C-x C-f": "file_picker",
+        "insert:C-x b": "buffer_picker",
+        "insert:C-x k": "close_buffer",
+        "insert:C-x C-c": "quit",
+        "insert:C-x 0": "close_pane",
+        "insert:C-x 2": "split_horizontal",
+        "insert:C-x 3": "split_vertical",
+        "insert:C-x o": "focus_right",
+        "A-x": "command_palette",
+        "C-x C-s": "save",
+        "C-x C-f": "file_picker",
+        "C-x b": "buffer_picker",
+        "C-x k": "close_buffer",
+        "C-x C-c": "quit",
+        "C-x 0": "close_pane",
+        "C-x 2": "split_horizontal",
+        "C-x 3": "split_vertical",
+        "C-x o": "focus_right",
+        "C-g": "collapse_selection",
+        "C-x g": "plugin.git_status",
+    ]
+}
+
+test "emacs moves with control keys in insert mode" {
+    let k = keybindings()
+    assert_eq(k.get("insert:C-f"), Some("move_right"))
+    assert_eq(k.get("insert:C-b"), Some("move_left"))
+    assert_eq(k.get("insert:C-a"), Some("line_start"))
+    assert_eq(k.get("insert:C-e"), Some("line_end"))
+}
+
+test "emacs saves and quits through the C-x prefix in both modes" {
+    let k = keybindings()
+    assert_eq(k.get("insert:C-x C-s"), Some("save"))
+    assert_eq(k.get("C-x C-s"), Some("save"))
+    assert_eq(k.get("C-x C-c"), Some("quit"))
+}
+
+test "emacs keeps completion reachable after C-x becomes a prefix" {
+    let k = keybindings()
+    assert(k.values().contains("trigger_completion"))
+    assert_eq(k.get("insert:A-x"), Some("command_palette"))
+}
+
+test "emacs has no empty keys or commands" {
+    let k = keybindings()
+    for key in k.keys() {
+        assert(!key.trim().is_empty())
+        assert(!k.get(key).unwrap_or("").trim().is_empty())
+    }
+}

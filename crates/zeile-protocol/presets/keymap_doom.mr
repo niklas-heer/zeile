@@ -1,0 +1,91 @@
+/// Doom Emacs keymap preset (`keymap: "doom"`).
+///
+/// Evil-style Vim motions plus Doom's mnemonic `SPC` leader: `SPC SPC` / `SPC .` find
+/// file, `SPC ,` switch buffer, `SPC f s` save, `SPC s p` search the project, `SPC :`
+/// run a command, `SPC w` windows, `SPC g g` git status, `SPC c` code actions,
+/// `SPC o p` the sidebar, `SPC h r r` reload config, and `SPC q q` quit.
+///
+/// Your own `keybindings` in `config.mr` are applied after this preset.
+
+pub fn keybindings() -> Map<String, String> {
+    [
+        // Evil motions
+        "0": "line_start",
+        "^": "first_non_blank",
+        "$": "line_end",
+        "G": "doc_end",
+        "C-d": "page_down",
+        "C-u": "page_up",
+        "%": "match_bracket",
+        "x": "delete_forward",
+        "V": "extend_line",
+        "C-r": "redo",
+        "K": "hover",
+        // Files and buffers
+        "space space": "file_picker",
+        "space .": "file_picker",
+        "space ,": "buffer_picker",
+        "space f f": "file_picker",
+        "space f s": "save",
+        "space f S": "save_all",
+        "space b b": "buffer_picker",
+        "space b k": "close_buffer",
+        "space b K": "close_buffer_force",
+        // Search and commands
+        "space /": "global_search",
+        "space s p": "global_search",
+        "space s s": "search_prompt",
+        "space :": "command_palette",
+        // Windows
+        "space w v": "split_vertical",
+        "space w s": "split_horizontal",
+        "space w c": "close_pane",
+        "space w h": "focus_left",
+        "space w j": "focus_down",
+        "space w k": "focus_up",
+        "space w l": "focus_right",
+        // Code
+        "space c d": "goto_definition",
+        "space c r": "rename_symbol",
+        "space c f": "format_buffer",
+        "space c k": "hover",
+        "space c x": "plugin.diagnostics",
+        // Git, outline, toggles
+        "space g g": "plugin.git_status",
+        "space o p": "toggle_sidebar",
+        "space o o": "plugin.outline",
+        "space t m": "toggle_markdown_projection",
+        // Help and quitting
+        "space h r r": "reload_config",
+        "space h r p": "reload_plugins",
+        "space q q": "quit",
+    ]
+}
+
+test "doom finds files from the double space leader" {
+    let k = keybindings()
+    assert_eq(k.get("space space"), Some("file_picker"))
+    assert_eq(k.get("space ."), Some("file_picker"))
+    assert_eq(k.get("space ,"), Some("buffer_picker"))
+}
+
+test "doom uses mnemonic leader groups" {
+    let k = keybindings()
+    assert_eq(k.get("space f s"), Some("save"))
+    assert_eq(k.get("space g g"), Some("plugin.git_status"))
+    assert_eq(k.get("space h r r"), Some("reload_config"))
+    assert_eq(k.get("space q q"), Some("quit"))
+}
+
+test "doom keeps evil motions" {
+    let k = keybindings()
+    assert_eq(k.get("G"), Some("doc_end"))
+    assert_eq(k.get("C-r"), Some("redo"))
+}
+
+test "doom opens every built-in plugin from the leader" {
+    let k = keybindings()
+    for name in ["outline", "diagnostics", "git_status"] {
+        assert(k.values().contains("plugin." + name))
+    }
+}

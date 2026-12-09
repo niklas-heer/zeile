@@ -27,6 +27,7 @@ pub mod type_names {
     pub const WORK_REQUEST: &str = "editor.WorkRequest";
     pub const WORK_REPLY: &str = "editor.WorkReply";
     pub const EDITOR_CONFIG: &str = "editor.EditorConfig";
+    pub const THEME_DEF: &str = "editor.ThemeDef";
 }
 
 /// Implements [`HostCodec`] for a payload-free enum, plus `ALL`, `name`, and `from_name`.
@@ -249,17 +250,30 @@ pub enum NodeKind {
     Text,
     Metric,
     Button,
+    /// Compact pill: `text` (and `detail`), tinted by `face`.
     Badge,
+    /// Subtle horizontal rule.
     Divider,
+    /// Labeled progress bar: `text` label, `value` of `max`, `detail` on the right,
+    /// tinted by `face`. Use [`UiNode::meter_fraction`] to render it.
+    Meter,
 }
 
 unit_enum!(
     NodeKind,
     type_names::NODE_KIND,
     [
-        Header, Section, Row, Col, Text, Metric, Button, Badge, Divider
+        Header, Section, Row, Col, Text, Metric, Button, Badge, Divider, Meter
     ]
 );
+
+impl NodeKind {
+    /// Whether nodes of this kind lay out children. Leaf kinds must have none
+    /// ([`crate::UiDocumentError::LeafWithChildren`]).
+    pub const fn is_container(self) -> bool {
+        matches!(self, Self::Header | Self::Section | Self::Row | Self::Col)
+    }
+}
 
 /// Flat-arena panel node (`editor.UiNode`); `children` index into [`UiDocument::nodes`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,6 +286,10 @@ pub struct UiNode {
     pub face: Face,
     pub active: bool,
     pub action: Option<Action>,
+    /// Current amount of a [`NodeKind::Meter`]; ignored by other kinds.
+    pub value: i64,
+    /// Full-scale amount of a [`NodeKind::Meter`]; ignored by other kinds.
+    pub max: i64,
 }
 
 record_codec!(
@@ -286,6 +304,8 @@ record_codec!(
         5 => face,
         6 => active,
         7 => action,
+        8 => value,
+        9 => max,
     ]
 );
 
@@ -301,7 +321,64 @@ impl UiNode {
             face: Face::Default,
             active: false,
             action: None,
+            value: 0,
+            max: 0,
         }
+    }
+
+    /// A [`NodeKind::Divider`].
+    pub fn divider(id: impl Into<String>) -> Self {
+        Self::new(id, NodeKind::Divider)
+    }
+
+    /// A [`NodeKind::Badge`] showing `text`, tinted by `tone`.
+    pub fn badge(id: impl Into<String>, text: impl Into<String>, tone: Face) -> Self {
+        Self {
+            text: text.into(),
+            face: tone,
+            ..Self::new(id, NodeKind::Badge)
+        }
+    }
+
+    /// A [`NodeKind::Meter`]: `label`, `value` of `max`, a right-aligned `detail`, tinted
+    /// by `tone`. `value` is clamped into `0..=max` (see [`Self::meter_fraction`]).
+    pub fn meter(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        value: i64,
+        max: i64,
+        detail: impl Into<String>,
+        tone: Face,
+    ) -> Self {
+        Self {
+            text: label.into(),
+            detail: detail.into(),
+            face: tone,
+            value,
+            max,
+            ..Self::new(id, NodeKind::Meter)
+        }
+    }
+
+    /// `value` clamped into `0..=max`; `0` when `max <= 0`.
+    pub const fn meter_value(&self) -> i64 {
+        if self.max <= 0 || self.value < 0 {
+            0
+        } else if self.value > self.max {
+            self.max
+        } else {
+            self.value
+        }
+    }
+
+    /// Fill of a meter in `0.0..=1.0`: `value / max` after clamping, `0.0` when
+    /// `max <= 0`. Safe for any plugin-supplied numbers.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn meter_fraction(&self) -> f32 {
+        if self.max <= 0 {
+            return 0.0;
+        }
+        (self.meter_value() as f64 / self.max as f64) as f32
     }
 }
 
@@ -385,6 +462,20 @@ pub struct EditorConfig {
     pub markdown_live_conceal: bool,
     pub keybindings: BTreeMap<String, String>,
     pub plugins: Vec<String>,
+    /// Base key bindings: one of [`KEYMAP_PRESETS`] (`"helix"` by default).
+    pub keymap: String,
+    /// Themes defined inline in `config.mr`; select one by `name` with `theme`.
+    pub custom_themes: Vec<ThemeDef>,
+}
+
+/// Keymap preset names `EditorConfig.keymap` accepts.
+pub const KEYMAP_PRESETS: &[&str] = &["helix", "neovim", "emacs", "doom"];
+
+impl EditorConfig {
+    /// The inline custom theme called `name`, if any (the last one wins on duplicates).
+    pub fn custom_theme(&self, name: &str) -> Option<&ThemeDef> {
+        self.custom_themes.iter().rev().find(|t| t.name == name)
+    }
 }
 
 record_codec!(
@@ -399,6 +490,8 @@ record_codec!(
         5 => markdown_live_conceal,
         6 => keybindings,
         7 => plugins,
+        8 => keymap,
+        9 => custom_themes,
     ]
 );
 
@@ -417,7 +510,117 @@ impl Default for EditorConfig {
                 "diagnostics".to_owned(),
                 "git_status".to_owned(),
             ],
+            keymap: "helix".to_owned(),
+            custom_themes: Vec::new(),
         }
+    }
+}
+
+/// A complete color theme (`editor.ThemeDef`). Every color is a `#RRGGBB` string;
+/// [`Default`] matches the Morrow field defaults (with an empty `name`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ThemeDef {
+    pub name: String,
+    pub is_light: bool,
+    pub bg: String,
+    pub bg_elevated: String,
+    pub bg_panel: String,
+    pub bg_selection: String,
+    pub border: String,
+    pub fg: String,
+    pub fg_muted: String,
+    pub accent: String,
+    pub caret: String,
+    pub green: String,
+    pub yellow: String,
+    pub red: String,
+    pub blue: String,
+    pub purple: String,
+    pub cyan: String,
+    pub orange: String,
+}
+
+record_codec!(
+    ThemeDef,
+    type_names::THEME_DEF,
+    [
+        0 => name,
+        1 => is_light,
+        2 => bg,
+        3 => bg_elevated,
+        4 => bg_panel,
+        5 => bg_selection,
+        6 => border,
+        7 => fg,
+        8 => fg_muted,
+        9 => accent,
+        10 => caret,
+        11 => green,
+        12 => yellow,
+        13 => red,
+        14 => blue,
+        15 => purple,
+        16 => cyan,
+        17 => orange,
+    ]
+);
+
+impl Default for ThemeDef {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            is_light: false,
+            bg: "#11141a".to_owned(),
+            bg_elevated: "#181d26".to_owned(),
+            bg_panel: "#141820".to_owned(),
+            bg_selection: "#273752".to_owned(),
+            border: "#262e3d".to_owned(),
+            fg: "#e6ebf5".to_owned(),
+            fg_muted: "#8591a6".to_owned(),
+            accent: "#7aa2f7".to_owned(),
+            caret: "#9ece6a".to_owned(),
+            green: "#9ece6a".to_owned(),
+            yellow: "#e0af68".to_owned(),
+            red: "#f7768e".to_owned(),
+            blue: "#7aa2f7".to_owned(),
+            purple: "#bb9af7".to_owned(),
+            cyan: "#7dcfff".to_owned(),
+            orange: "#ff9e64".to_owned(),
+        }
+    }
+}
+
+impl ThemeDef {
+    /// Every color as `(field name, value)`, in declaration order.
+    pub fn colors(&self) -> [(&'static str, &str); 16] {
+        [
+            ("bg", &self.bg),
+            ("bg_elevated", &self.bg_elevated),
+            ("bg_panel", &self.bg_panel),
+            ("bg_selection", &self.bg_selection),
+            ("border", &self.border),
+            ("fg", &self.fg),
+            ("fg_muted", &self.fg_muted),
+            ("accent", &self.accent),
+            ("caret", &self.caret),
+            ("green", &self.green),
+            ("yellow", &self.yellow),
+            ("red", &self.red),
+            ("blue", &self.blue),
+            ("purple", &self.purple),
+            ("cyan", &self.cyan),
+            ("orange", &self.orange),
+        ]
+    }
+
+    /// Parse a `#RRGGBB` color into `[r, g, b]`.
+    pub fn parse_hex(color: &str) -> Option<[u8; 3]> {
+        let hex = color.strip_prefix('#')?;
+        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+        Some([byte(0)?, byte(2)?, byte(4)?])
     }
 }
 
