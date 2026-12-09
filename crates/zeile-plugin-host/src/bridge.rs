@@ -1,0 +1,730 @@
+//! The host side of the `editor.*` extern boundary.
+//!
+//! - [`HostDataProvider`]: the read-only editor state a plugin run sees. [`HostSnapshot`] is
+//!   a ready-made, pinned implementation; the app may implement the trait directly over its
+//!   live workspace instead.
+//! - [`BufferReadView`]: line access without copying a whole buffer, implemented for
+//!   `Vec<String>`, `[String]`, and [`zeile_core::DocumentText`].
+//! - [`QueuedWrite`]: every write extern, captured during a run and committed by the app
+//!   only when the run finishes cleanly.
+//! - [`PluginBrokerPolicy`]: runtime scope checks applied to each write before it is queued.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use morrow::{HostError, HostValue};
+use serde::{Deserialize, Serialize};
+use zeile_core::{DocumentText, LineIdx};
+use zeile_protocol::{HostCodec, WorkRequest};
+
+// ---------------------------------------------------------------------------------------
+// Read side
+// ---------------------------------------------------------------------------------------
+
+/// Line access to the active buffer, so large buffers are read lazily, one line per
+/// `editor.line_text` call, instead of being copied up front.
+pub trait BufferReadView {
+    /// Number of lines.
+    fn line_count(&self) -> usize;
+
+    /// Text of zero-based line `index` without its line ending, or `None` past the end.
+    fn line_text(&self, index: usize) -> Option<Cow<'_, str>>;
+
+    /// Total length in UTF-8 bytes, when cheap to compute. Used to bound `propose_edit`.
+    fn len_bytes(&self) -> Option<usize> {
+        None
+    }
+}
+
+impl BufferReadView for [String] {
+    fn line_count(&self) -> usize {
+        self.len()
+    }
+
+    fn line_text(&self, index: usize) -> Option<Cow<'_, str>> {
+        self.get(index).map(|l| Cow::Borrowed(l.as_str()))
+    }
+}
+
+impl BufferReadView for Vec<String> {
+    fn line_count(&self) -> usize {
+        self.len()
+    }
+
+    fn line_text(&self, index: usize) -> Option<Cow<'_, str>> {
+        self.as_slice().line_text(index)
+    }
+}
+
+impl BufferReadView for DocumentText {
+    fn line_count(&self) -> usize {
+        Self::line_count(self)
+    }
+
+    fn line_text(&self, index: usize) -> Option<Cow<'_, str>> {
+        (index < Self::line_count(self)).then(|| self.line_text_without_newline(LineIdx(index)))
+    }
+
+    fn len_bytes(&self) -> Option<usize> {
+        Some(Self::len_bytes(self))
+    }
+}
+
+/// Everything the ten read externs can observe. Implementations must be a consistent,
+/// pinned view for the duration of one plugin run.
+pub trait HostDataProvider {
+    fn buffer_id(&self) -> i64;
+    /// `"code"` or `"markdown"`.
+    fn buffer_kind(&self) -> Cow<'_, str>;
+    /// Workspace-relative path, or `""` for an unsaved buffer.
+    fn buffer_path(&self) -> Cow<'_, str>;
+    /// Zero-based cursor line.
+    fn cursor_line(&self) -> i64;
+    fn buffer(&self) -> &dyn BufferReadView;
+    /// JSON `List<SymbolInfo>`.
+    fn symbols_json(&self) -> Cow<'_, str>;
+    /// JSON `List<DiagnosticInfo>`.
+    fn diagnostics_json(&self) -> Cow<'_, str>;
+    /// JSON `List<GitStatusEntry>`.
+    fn git_status_json(&self) -> Cow<'_, str>;
+    /// JSON `GitDiff` for `path`, or `None` when unavailable.
+    fn git_diff_json(&self, path: &str) -> Option<Cow<'_, str>>;
+}
+
+/// Immutable editor state pinned for one or more plugin runs.
+#[derive(Clone)]
+pub struct HostSnapshot {
+    pub buffer_id: i64,
+    pub buffer_kind: String,
+    pub buffer_path: String,
+    pub cursor_line: i64,
+    /// Shared, lazily read buffer lines. Use `Arc::new(document.clone())` for a rope-backed
+    /// [`DocumentText`] (cheap clone) or `Arc::new(vec_of_lines)` in tests.
+    pub lines: Arc<dyn BufferReadView + Send + Sync>,
+    pub symbols_json: String,
+    pub diagnostics_json: String,
+    pub git_status_json: String,
+    /// `path -> JSON GitDiff`.
+    pub git_diffs: BTreeMap<String, String>,
+}
+
+impl HostSnapshot {
+    /// A snapshot over `lines` with empty metadata.
+    pub fn new(lines: Arc<dyn BufferReadView + Send + Sync>) -> Self {
+        Self {
+            buffer_id: 0,
+            buffer_kind: "code".to_owned(),
+            buffer_path: String::new(),
+            cursor_line: 0,
+            lines,
+            symbols_json: "[]".to_owned(),
+            diagnostics_json: "[]".to_owned(),
+            git_status_json: "[]".to_owned(),
+            git_diffs: BTreeMap::new(),
+        }
+    }
+
+    /// A snapshot over owned lines.
+    pub fn from_lines<I, S>(lines: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let lines: Vec<String> = lines.into_iter().map(Into::into).collect();
+        Self::new(Arc::new(lines))
+    }
+}
+
+impl Default for HostSnapshot {
+    fn default() -> Self {
+        Self::new(Arc::new(Vec::<String>::new()))
+    }
+}
+
+impl fmt::Debug for HostSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostSnapshot")
+            .field("buffer_id", &self.buffer_id)
+            .field("buffer_kind", &self.buffer_kind)
+            .field("buffer_path", &self.buffer_path)
+            .field("cursor_line", &self.cursor_line)
+            .field("line_count", &self.lines.line_count())
+            .field("git_diffs", &self.git_diffs.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+impl HostDataProvider for HostSnapshot {
+    fn buffer_id(&self) -> i64 {
+        self.buffer_id
+    }
+
+    fn buffer_kind(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.buffer_kind)
+    }
+
+    fn buffer_path(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.buffer_path)
+    }
+
+    fn cursor_line(&self) -> i64 {
+        self.cursor_line
+    }
+
+    fn buffer(&self) -> &dyn BufferReadView {
+        &*self.lines
+    }
+
+    fn symbols_json(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.symbols_json)
+    }
+
+    fn diagnostics_json(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.diagnostics_json)
+    }
+
+    fn git_status_json(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.git_status_json)
+    }
+
+    fn git_diff_json(&self, path: &str) -> Option<Cow<'_, str>> {
+        self.git_diffs.get(path).map(|s| Cow::Borrowed(s.as_str()))
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Write side
+// ---------------------------------------------------------------------------------------
+
+/// A write extern call captured during a run. The app applies these, in order, only after
+/// the run returned; a trap or cancellation discards them all.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QueuedWrite {
+    ProposeEdit {
+        buffer_id: i64,
+        start_byte: usize,
+        end_byte: usize,
+        insert: String,
+    },
+    JumpTo {
+        path: String,
+        line: usize,
+    },
+    OpenFile {
+        path: String,
+    },
+    SwitchProjection {
+        kind: String,
+    },
+    SetStatus {
+        message: String,
+    },
+    RequestWork(WorkRequest),
+    GitStage {
+        path: String,
+    },
+    GitUnstage {
+        path: String,
+    },
+    GitCommit {
+        message: String,
+    },
+}
+
+impl QueuedWrite {
+    /// The qualified extern that produced this write.
+    pub const fn extern_name(&self) -> &'static str {
+        match self {
+            Self::ProposeEdit { .. } => "editor.propose_edit",
+            Self::JumpTo { .. } => "editor.jump_to",
+            Self::OpenFile { .. } => "editor.open_file",
+            Self::SwitchProjection { .. } => "editor.switch_projection",
+            Self::SetStatus { .. } => "editor.set_status",
+            Self::RequestWork(_) => "editor.request_work",
+            Self::GitStage { .. } => "editor.git_stage",
+            Self::GitUnstage { .. } => "editor.git_unstage",
+            Self::GitCommit { .. } => "editor.git_commit",
+        }
+    }
+}
+
+/// Why the broker refused a write. The plugin sees `false`; the host sees this.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PolicyViolation {
+    /// The export is not allowed to write at all (`init`, `view`, `migrate`).
+    WritesDenied {
+        extern_name: String,
+    },
+    /// A path argument is empty, absolute outside the workspace, or contains `..`.
+    PathOutsideWorkspace {
+        extern_name: String,
+        path: String,
+    },
+    /// A negative offset, a reversed range, or a range past the buffer end.
+    InvalidRange {
+        start: i64,
+        end: i64,
+    },
+    /// The edit targets a buffer other than the active one.
+    WrongBuffer {
+        expected: i64,
+        found: i64,
+    },
+    TooManyEdits {
+        limit: usize,
+    },
+    EditTooLarge {
+        bytes: usize,
+        limit: usize,
+    },
+    TooManyWrites {
+        limit: usize,
+    },
+    MessageTooLong {
+        bytes: usize,
+        limit: usize,
+    },
+    EmptyArgument {
+        extern_name: String,
+    },
+    UnknownProjection(String),
+    NegativeLine(i64),
+}
+
+impl fmt::Display for PolicyViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WritesDenied { extern_name } => {
+                write!(f, "{extern_name} is not allowed from this export")
+            }
+            Self::PathOutsideWorkspace { extern_name, path } => {
+                write!(f, "{extern_name}: path `{path}` is outside the workspace")
+            }
+            Self::InvalidRange { start, end } => write!(f, "invalid edit range {start}..{end}"),
+            Self::WrongBuffer { expected, found } => {
+                write!(
+                    f,
+                    "edit targets buffer {found}, active buffer is {expected}"
+                )
+            }
+            Self::TooManyEdits { limit } => write!(f, "more than {limit} edits in one call"),
+            Self::EditTooLarge { bytes, limit } => {
+                write!(f, "edit inserts {bytes} bytes, limit is {limit}")
+            }
+            Self::TooManyWrites { limit } => write!(f, "more than {limit} writes in one call"),
+            Self::MessageTooLong { bytes, limit } => {
+                write!(f, "message is {bytes} bytes, limit is {limit}")
+            }
+            Self::EmptyArgument { extern_name } => write!(f, "{extern_name}: empty argument"),
+            Self::UnknownProjection(kind) => write!(f, "unknown projection `{kind}`"),
+            Self::NegativeLine(line) => write!(f, "negative line {line}"),
+        }
+    }
+}
+
+impl std::error::Error for PolicyViolation {}
+
+/// Projections accepted by `editor.switch_projection`.
+pub const PROJECTIONS: &[&str] = &["code", "markdown", "raw"];
+
+/// Runtime scope guard applied to every write before it is queued.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginBrokerPolicy {
+    /// Absolute paths must lie under this root. With `None`, only workspace-relative paths
+    /// are accepted. `..` components are always rejected.
+    pub workspace_root: Option<PathBuf>,
+    /// Maximum `propose_edit` calls queued by one run.
+    pub max_edits_per_call: usize,
+    /// Maximum bytes inserted by one `propose_edit`.
+    pub max_edit_bytes: usize,
+    /// Maximum writes of any kind queued by one run.
+    pub max_writes_per_call: usize,
+    /// Maximum bytes of a status message, commit message, or work payload.
+    pub max_message_bytes: usize,
+}
+
+impl Default for PluginBrokerPolicy {
+    fn default() -> Self {
+        Self {
+            workspace_root: None,
+            max_edits_per_call: 64,
+            max_edit_bytes: 64 * 1024,
+            max_writes_per_call: 256,
+            max_message_bytes: 16 * 1024,
+        }
+    }
+}
+
+impl PluginBrokerPolicy {
+    /// A default policy scoped to `root`.
+    pub fn for_workspace(root: impl Into<PathBuf>) -> Self {
+        Self {
+            workspace_root: Some(root.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Accept a non-empty path with no `..` that is relative, or absolute under the root.
+    pub fn check_path(&self, extern_name: &str, path: &str) -> Result<(), PolicyViolation> {
+        let outside = || PolicyViolation::PathOutsideWorkspace {
+            extern_name: extern_name.to_owned(),
+            path: path.to_owned(),
+        };
+        if path.is_empty() {
+            return Err(PolicyViolation::EmptyArgument {
+                extern_name: extern_name.to_owned(),
+            });
+        }
+        if path.contains('\0') {
+            return Err(outside());
+        }
+        let p = Path::new(path);
+        let mut absolute = false;
+        for component in p.components() {
+            match component {
+                Component::ParentDir | Component::Prefix(_) => return Err(outside()),
+                Component::RootDir => absolute = true,
+                Component::CurDir | Component::Normal(_) => {}
+            }
+        }
+        if absolute {
+            match &self.workspace_root {
+                Some(root) if p.starts_with(root) => {}
+                _ => return Err(outside()),
+            }
+        }
+        Ok(())
+    }
+
+    fn check_message(&self, extern_name: &str, msg: &str) -> Result<(), PolicyViolation> {
+        if msg.len() > self.max_message_bytes {
+            return Err(PolicyViolation::MessageTooLong {
+                bytes: msg.len(),
+                limit: self.max_message_bytes,
+            });
+        }
+        if msg.trim().is_empty() && extern_name != "editor.set_status" {
+            return Err(PolicyViolation::EmptyArgument {
+                extern_name: extern_name.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Check `write` against the policy, given the writes already queued in this run.
+    pub fn check(
+        &self,
+        write: &QueuedWrite,
+        queued: &[QueuedWrite],
+        snap: &dyn HostDataProvider,
+    ) -> Result<(), PolicyViolation> {
+        if queued.len() >= self.max_writes_per_call {
+            return Err(PolicyViolation::TooManyWrites {
+                limit: self.max_writes_per_call,
+            });
+        }
+        let name = write.extern_name();
+        match write {
+            QueuedWrite::ProposeEdit {
+                buffer_id,
+                start_byte,
+                end_byte,
+                insert,
+            } => {
+                if *buffer_id != snap.buffer_id() {
+                    return Err(PolicyViolation::WrongBuffer {
+                        expected: snap.buffer_id(),
+                        found: *buffer_id,
+                    });
+                }
+                let edits = queued
+                    .iter()
+                    .filter(|w| matches!(w, QueuedWrite::ProposeEdit { .. }))
+                    .count();
+                if edits >= self.max_edits_per_call {
+                    return Err(PolicyViolation::TooManyEdits {
+                        limit: self.max_edits_per_call,
+                    });
+                }
+                if insert.len() > self.max_edit_bytes {
+                    return Err(PolicyViolation::EditTooLarge {
+                        bytes: insert.len(),
+                        limit: self.max_edit_bytes,
+                    });
+                }
+                let past_end = snap.buffer().len_bytes().is_some_and(|len| *end_byte > len);
+                if start_byte > end_byte || past_end {
+                    return Err(PolicyViolation::InvalidRange {
+                        start: i64::try_from(*start_byte).unwrap_or(i64::MAX),
+                        end: i64::try_from(*end_byte).unwrap_or(i64::MAX),
+                    });
+                }
+                Ok(())
+            }
+            // An empty path means "the active buffer".
+            QueuedWrite::JumpTo { path, .. } if path.is_empty() => Ok(()),
+            QueuedWrite::JumpTo { path, .. }
+            | QueuedWrite::OpenFile { path }
+            | QueuedWrite::GitStage { path }
+            | QueuedWrite::GitUnstage { path } => self.check_path(name, path),
+            QueuedWrite::SwitchProjection { kind } => {
+                if PROJECTIONS.contains(&kind.as_str()) {
+                    Ok(())
+                } else {
+                    Err(PolicyViolation::UnknownProjection(kind.clone()))
+                }
+            }
+            QueuedWrite::SetStatus { message } | QueuedWrite::GitCommit { message } => {
+                self.check_message(name, message)
+            }
+            QueuedWrite::RequestWork(req) => {
+                if req.id.is_empty() || req.kind.is_empty() {
+                    return Err(PolicyViolation::EmptyArgument {
+                        extern_name: name.to_owned(),
+                    });
+                }
+                self.check_message(name, &req.payload_json)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Broker: answers one run's host calls
+// ---------------------------------------------------------------------------------------
+
+/// Whether a run may queue writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteAccess {
+    /// Writes are checked against the policy and queued (`update`, `work`).
+    Transactional,
+    /// Every write is refused with `false` (`init`, `view`, `migrate`).
+    Denied,
+}
+
+/// Answers reads from the provider and captures writes for one run.
+pub(crate) struct Broker<'a> {
+    snap: &'a dyn HostDataProvider,
+    policy: &'a PluginBrokerPolicy,
+    access: WriteAccess,
+    pub(crate) writes: Vec<QueuedWrite>,
+    pub(crate) rejected: Vec<PolicyViolation>,
+}
+
+fn arg<T: HostCodec>(name: &str, args: &[HostValue], idx: usize) -> Result<T, HostError> {
+    let value = args
+        .get(idx)
+        .ok_or_else(|| HostError::new(format!("{name}: missing argument {idx}")))?;
+    T::from_host_value(value).map_err(|e| HostError::new(format!("{name}: argument {idx}: {e}")))
+}
+
+fn text(s: Cow<'_, str>) -> HostValue {
+    HostValue::String(s.into_owned())
+}
+
+fn int(n: usize) -> HostValue {
+    HostValue::Int(i64::try_from(n).unwrap_or(i64::MAX))
+}
+
+impl<'a> Broker<'a> {
+    pub(crate) fn new(
+        snap: &'a dyn HostDataProvider,
+        policy: &'a PluginBrokerPolicy,
+        access: WriteAccess,
+    ) -> Self {
+        Self {
+            snap,
+            policy,
+            access,
+            writes: Vec::new(),
+            rejected: Vec::new(),
+        }
+    }
+
+    /// Answer the extern `name`. Reads return data, writes return `Bool`, and unknown
+    /// externs or malformed arguments are host errors (they trap the run).
+    pub(crate) fn answer(
+        &mut self,
+        name: &str,
+        args: &[HostValue],
+    ) -> Result<HostValue, HostError> {
+        let s = self.snap;
+        let value = match name {
+            "editor.buffer_id" => HostValue::Int(s.buffer_id()),
+            "editor.buffer_kind" => text(s.buffer_kind()),
+            "editor.buffer_path" => text(s.buffer_path()),
+            "editor.line_count" => int(s.buffer().line_count()),
+            "editor.cursor_line" => HostValue::Int(s.cursor_line()),
+            "editor.line_text" => {
+                let index: i64 = arg(name, args, 0)?;
+                let line = usize::try_from(index)
+                    .ok()
+                    .and_then(|i| s.buffer().line_text(i))
+                    .map(Cow::into_owned);
+                line.to_host_value()
+            }
+            "editor.symbols_json" => text(s.symbols_json()),
+            "editor.diagnostics_json" => text(s.diagnostics_json()),
+            "editor.git_status_json" => text(s.git_status_json()),
+            "editor.git_diff_json" => {
+                let path: String = arg(name, args, 0)?;
+                text(s.git_diff_json(&path).unwrap_or(Cow::Borrowed("")))
+            }
+            _ => return self.write(name, args).map(HostValue::Bool),
+        };
+        Ok(value)
+    }
+
+    fn write(&mut self, name: &str, args: &[HostValue]) -> Result<bool, HostError> {
+        let decoded = match decode_write(name, args)? {
+            Ok(write) => write,
+            Err(violation) => return Ok(self.reject(violation)),
+        };
+        if self.access == WriteAccess::Denied {
+            return Ok(self.reject(PolicyViolation::WritesDenied {
+                extern_name: name.to_owned(),
+            }));
+        }
+        match self.policy.check(&decoded, &self.writes, self.snap) {
+            Ok(()) => {
+                self.writes.push(decoded);
+                Ok(true)
+            }
+            Err(violation) => Ok(self.reject(violation)),
+        }
+    }
+
+    fn reject(&mut self, violation: PolicyViolation) -> bool {
+        self.rejected.push(violation);
+        false
+    }
+}
+
+/// Decode a write extern call. The outer error is a malformed call (traps); the inner
+/// error is a well-typed but invalid argument (refused with `false`).
+fn decode_write(
+    name: &str,
+    args: &[HostValue],
+) -> Result<Result<QueuedWrite, PolicyViolation>, HostError> {
+    let string = |idx| arg::<String>(name, args, idx);
+    let write = match name {
+        "editor.propose_edit" => {
+            let buffer_id: i64 = arg(name, args, 0)?;
+            let start: i64 = arg(name, args, 1)?;
+            let end: i64 = arg(name, args, 2)?;
+            let insert = string(3)?;
+            match (usize::try_from(start), usize::try_from(end)) {
+                (Ok(start_byte), Ok(end_byte)) => QueuedWrite::ProposeEdit {
+                    buffer_id,
+                    start_byte,
+                    end_byte,
+                    insert,
+                },
+                _ => return Ok(Err(PolicyViolation::InvalidRange { start, end })),
+            }
+        }
+        "editor.jump_to" => {
+            let path = string(0)?;
+            let line: i64 = arg(name, args, 1)?;
+            match usize::try_from(line) {
+                Ok(line) => QueuedWrite::JumpTo { path, line },
+                Err(_) => return Ok(Err(PolicyViolation::NegativeLine(line))),
+            }
+        }
+        "editor.open_file" => QueuedWrite::OpenFile { path: string(0)? },
+        "editor.switch_projection" => QueuedWrite::SwitchProjection { kind: string(0)? },
+        "editor.set_status" => QueuedWrite::SetStatus {
+            message: string(0)?,
+        },
+        "editor.request_work" => QueuedWrite::RequestWork(arg(name, args, 0)?),
+        "editor.git_stage" => QueuedWrite::GitStage { path: string(0)? },
+        "editor.git_unstage" => QueuedWrite::GitUnstage { path: string(0)? },
+        "editor.git_commit" => QueuedWrite::GitCommit {
+            message: string(0)?,
+        },
+        other => return Err(HostError::new(format!("unknown host call `{other}`"))),
+    };
+    Ok(Ok(write))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn policy() -> PluginBrokerPolicy {
+        PluginBrokerPolicy::for_workspace("/work/repo")
+    }
+
+    #[test]
+    fn paths_must_stay_inside_the_workspace() {
+        let p = policy();
+        for ok in [
+            "src/main.rs",
+            "./README.md",
+            "/work/repo/src/lib.rs",
+            "a/b/c",
+        ] {
+            assert_eq!(p.check_path("editor.open_file", ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            "",
+            "../../etc/passwd",
+            "src/../../secret",
+            "/etc/passwd",
+            "/work/repo/../other",
+            "/work/repository/x",
+        ] {
+            assert!(p.check_path("editor.open_file", bad).is_err(), "{bad}");
+        }
+        let unscoped = PluginBrokerPolicy::default();
+        assert!(unscoped.check_path("editor.git_stage", "/tmp/x").is_err());
+        assert!(unscoped.check_path("editor.git_stage", "x").is_ok());
+    }
+
+    #[test]
+    fn edits_are_bounded() {
+        let p = PluginBrokerPolicy {
+            max_edits_per_call: 1,
+            max_edit_bytes: 4,
+            ..policy()
+        };
+        let mut snap = HostSnapshot::from_lines(["abc"]);
+        snap.buffer_id = 7;
+        let edit = |id, start, end, insert: &str| QueuedWrite::ProposeEdit {
+            buffer_id: id,
+            start_byte: start,
+            end_byte: end,
+            insert: insert.to_owned(),
+        };
+        assert_eq!(p.check(&edit(7, 0, 1, "x"), &[], &snap), Ok(()));
+        assert!(matches!(
+            p.check(&edit(8, 0, 1, "x"), &[], &snap),
+            Err(PolicyViolation::WrongBuffer { .. })
+        ));
+        assert!(matches!(
+            p.check(&edit(7, 2, 1, "x"), &[], &snap),
+            Err(PolicyViolation::InvalidRange { .. })
+        ));
+        assert!(matches!(
+            p.check(&edit(7, 0, 0, "xxxxx"), &[], &snap),
+            Err(PolicyViolation::EditTooLarge { .. })
+        ));
+        assert!(matches!(
+            p.check(&edit(7, 0, 0, "x"), &[edit(7, 0, 0, "y")], &snap),
+            Err(PolicyViolation::TooManyEdits { .. })
+        ));
+    }
+
+    #[test]
+    fn document_text_reads_lines_lazily() {
+        let doc = DocumentText::from_bytes(b"one\ntwo\r\nthree").unwrap();
+        let view: &dyn BufferReadView = &doc;
+        assert_eq!(view.line_count(), 3);
+        assert_eq!(view.line_text(1).as_deref(), Some("two"));
+        assert_eq!(view.line_text(3), None);
+        assert_eq!(view.len_bytes(), Some(14));
+    }
+}

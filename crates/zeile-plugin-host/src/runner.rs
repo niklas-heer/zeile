@@ -1,0 +1,323 @@
+//! Stepped, budgeted plugin execution with transactional writes and a replay ring.
+//!
+//! Each run drives a fresh `Vm` through `start -> resume(slice_fuel) -> Step::HostCall ->
+//! provide -> ... -> Step::Done`, answering every host call from a [`HostDataProvider`] and
+//! queueing writes. The run is recorded as a `morrow::Transcript`, so a failure can be
+//! replayed offline with `morrow replay`. A trap or slice-budget cancellation discards
+//! every queued write.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use morrow::{
+    HostCtx, HostError, HostReply, HostValue, Limits, Program, Recorder, RenderOptions, RunStats,
+    Step, Trap, TrapKind, Vm,
+};
+use serde::{Deserialize, Serialize};
+use zeile_protocol::CompiledModule;
+
+use crate::bridge::{
+    Broker, HostDataProvider, PluginBrokerPolicy, PolicyViolation, QueuedWrite, WriteAccess,
+};
+
+/// Execution budget for one plugin run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PluginLimits {
+    /// Fuel per `resume` slice before the VM yields back to the host.
+    pub slice_fuel: u64,
+    /// Whole-run fuel, memory, and call-depth limits.
+    pub total_limits: Limits,
+    /// Fuel slices (yields) allowed before the run is cancelled.
+    pub max_slices: usize,
+}
+
+impl Default for PluginLimits {
+    fn default() -> Self {
+        Self {
+            slice_fuel: 1_000,
+            total_limits: Limits {
+                fuel: 1_000_000,
+                memory_bytes: 32 * 1024 * 1024,
+                call_depth: 128,
+            },
+            max_slices: 200,
+        }
+    }
+}
+
+/// Cost of one run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RunTelemetry {
+    pub duration_us: u128,
+    pub fuel_used: u64,
+    pub mem_peak: u64,
+    /// Fuel slices the run used (1 + the number of yields).
+    pub slices: usize,
+    /// Host calls answered.
+    pub host_calls: usize,
+}
+
+/// Why a run produced no value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunErrorKind {
+    /// The VM trapped (including `OutOfFuel` and host errors).
+    Trap(TrapKind),
+    /// The run used `max_slices` fuel slices and was cancelled.
+    SliceBudgetExhausted,
+    /// The export does not exist or the run could not start.
+    Call,
+}
+
+/// A failed run, with a rendered Morrow diagnostic (source snippet and stack trace).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunError {
+    pub kind: RunErrorKind,
+    pub rendered: String,
+}
+
+impl fmt::Display for RunError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.rendered)
+    }
+}
+
+impl std::error::Error for RunError {}
+
+/// Everything one run produced.
+#[derive(Debug, Clone)]
+pub struct RunOutput {
+    pub result: Result<HostValue, RunError>,
+    /// Policy-approved writes, in call order. Always empty when `result` is an error.
+    pub writes: Vec<QueuedWrite>,
+    /// Writes the broker refused (the plugin saw `false`). Kept even on failure.
+    pub rejected: Vec<PolicyViolation>,
+    pub telemetry: RunTelemetry,
+    /// Canonical `morrow::Transcript` JSON, when the run returned or trapped.
+    pub transcript_json: Option<String>,
+}
+
+/// Host that defers every call, so each one surfaces as `Step::HostCall`.
+struct DeferAll;
+
+impl morrow::Host for DeferAll {
+    fn call(
+        &mut self,
+        extern_idx: u32,
+        _args: &[HostValue],
+        _ctx: &mut HostCtx<'_>,
+    ) -> Result<HostValue, HostError> {
+        Err(HostError::new(format!(
+            "extern {extern_idx} must be answered through Step::HostCall"
+        )))
+    }
+
+    fn call_step(
+        &mut self,
+        _extern_idx: u32,
+        _args: &[HostValue],
+        _ctx: &mut HostCtx<'_>,
+    ) -> Result<HostReply, HostError> {
+        Ok(HostReply::Pending)
+    }
+}
+
+fn extern_name(program: &Program, extern_idx: u32) -> String {
+    usize::try_from(extern_idx)
+        .ok()
+        .and_then(|i| program.externs.get(i))
+        .map_or_else(
+            || format!("<extern {extern_idx}>"),
+            |e| e.qualified_name.clone(),
+        )
+}
+
+/// Run `export` of `module` with `args` against `snap`.
+///
+/// With [`WriteAccess::Transactional`], write externs are checked against `policy` and
+/// queued; with [`WriteAccess::Denied`] they return `false`. Writes are returned only when
+/// the export returns a value.
+pub fn run_export(
+    module: &CompiledModule,
+    export: &str,
+    args: &[HostValue],
+    snap: &dyn HostDataProvider,
+    policy: &PluginBrokerPolicy,
+    limits: &PluginLimits,
+    access: WriteAccess,
+) -> RunOutput {
+    let started = Instant::now();
+    let program: &Program = &module.program;
+    let render = |trap: &Trap| trap.render(Some(&module.sources), RenderOptions::plain());
+    let mut broker = Broker::new(snap, policy, access);
+    let mut telemetry = RunTelemetry {
+        slices: 1,
+        ..RunTelemetry::default()
+    };
+
+    let mut recorder = match Recorder::new(program, export, args, limits.total_limits) {
+        Ok(recorder) => recorder,
+        Err(e) => {
+            return RunOutput {
+                result: Err(RunError {
+                    kind: RunErrorKind::Call,
+                    rendered: e.render(Some(&module.sources), RenderOptions::plain()),
+                }),
+                writes: Vec::new(),
+                rejected: Vec::new(),
+                telemetry,
+                transcript_json: None,
+            };
+        }
+    };
+
+    let mut vm = Vm::new();
+    let result: Result<(HostValue, RunStats), RunError> = (|| -> Result<
+        (HostValue, RunStats),
+        (RunStats, RunError),
+    > {
+        let as_error = |trap: Trap| RunError {
+            kind: RunErrorKind::Trap(trap.kind),
+            rendered: render(&trap),
+        };
+        recorder.start(&mut vm).map_err(|t| (t.stats, as_error(t)))?;
+        loop {
+            match recorder.resume(&mut vm, &mut DeferAll, limits.slice_fuel) {
+                Ok(Step::Done(outcome)) => return Ok((outcome.value, outcome.stats)),
+                Ok(Step::Yielded) => {
+                    if telemetry.slices >= limits.max_slices {
+                        vm.cancel();
+                        let slices = u64::try_from(telemetry.slices).unwrap_or(u64::MAX);
+                        let fuel = limits.slice_fuel.saturating_mul(slices);
+                        return Err((
+                            RunStats {
+                                fuel_used: fuel,
+                                mem_peak: 0,
+                            },
+                            RunError {
+                                kind: RunErrorKind::SliceBudgetExhausted,
+                                rendered: format!(
+                                    "error: `{export}` cancelled after {} fuel slices of {} fuel; \
+                                     queued writes were discarded",
+                                    telemetry.slices, limits.slice_fuel
+                                ),
+                            },
+                        ));
+                    }
+                    telemetry.slices += 1;
+                }
+                Ok(Step::HostCall(call)) => {
+                    telemetry.host_calls += 1;
+                    let name = extern_name(program, call.extern_idx);
+                    let reply = broker.answer(&name, &call.args);
+                    recorder
+                        .provide(&mut vm, reply, 0)
+                        .map_err(|t| (t.stats, as_error(t)))?;
+                }
+                Err(trap) => return Err((trap.stats, as_error(trap))),
+            }
+        }
+    })()
+    .map_err(|(stats, err)| {
+        telemetry.fuel_used = stats.fuel_used;
+        telemetry.mem_peak = stats.mem_peak;
+        err
+    });
+
+    telemetry.duration_us = started.elapsed().as_micros();
+    let transcript_json = recorder.finish().map(|t| t.to_json());
+    let Broker {
+        writes, rejected, ..
+    } = broker;
+    match result {
+        Ok((value, stats)) => {
+            telemetry.fuel_used = stats.fuel_used;
+            telemetry.mem_peak = stats.mem_peak;
+            RunOutput {
+                result: Ok(value),
+                writes,
+                rejected,
+                telemetry,
+                transcript_json,
+            }
+        }
+        // Transactional rollback: nothing the run queued survives a failure.
+        Err(err) => RunOutput {
+            result: Err(err),
+            writes: Vec::new(),
+            rejected,
+            telemetry,
+            transcript_json,
+        },
+    }
+}
+
+/// A recorded run kept for debugging.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayEntry {
+    pub timestamp_ms: u64,
+    pub plugin: String,
+    pub export: String,
+    /// Canonical `morrow::Transcript` JSON (`morrow replay` input).
+    pub transcript_json: String,
+}
+
+/// Per-plugin ring of the most recent recorded runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayRing {
+    capacity: usize,
+    entries: BTreeMap<String, VecDeque<ReplayEntry>>,
+}
+
+/// Recorded runs kept per plugin.
+pub const REPLAY_RING_CAPACITY: usize = 16;
+
+impl Default for ReplayRing {
+    fn default() -> Self {
+        Self::new(REPLAY_RING_CAPACITY)
+    }
+}
+
+pub(crate) fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+impl ReplayRing {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            entries: BTreeMap::new(),
+        }
+    }
+
+    pub fn push(&mut self, entry: ReplayEntry) {
+        let ring = self.entries.entry(entry.plugin.clone()).or_default();
+        if ring.len() >= self.capacity {
+            ring.pop_front();
+        }
+        ring.push_back(entry);
+    }
+
+    /// Oldest first.
+    pub fn entries(&self, plugin: &str) -> impl Iterator<Item = &ReplayEntry> {
+        self.entries.get(plugin).into_iter().flatten()
+    }
+
+    pub fn latest(&self, plugin: &str) -> Option<&ReplayEntry> {
+        self.entries.get(plugin).and_then(VecDeque::back)
+    }
+
+    pub fn len(&self, plugin: &str) -> usize {
+        self.entries.get(plugin).map_or(0, VecDeque::len)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.values().all(VecDeque::is_empty)
+    }
+
+    pub fn clear(&mut self, plugin: &str) {
+        self.entries.remove(plugin);
+    }
+}

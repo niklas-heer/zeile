@@ -1,0 +1,810 @@
+//! Plugin lifecycle: loading, capability approval, transactional hot reload, and event,
+//! key, and work dispatch.
+//!
+//! The supervisor never applies writes itself. Every dispatch returns the
+//! [`QueuedWrite`]s of a run that finished cleanly; the app applies them in order.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use morrow::HostValue;
+use zeile_protocol::{
+    Action, CapabilitySummary, CompiledModule, HostCodec, PLUGIN_EXPORTS, PluginEvent, PluginView,
+    StateEnvelope, WorkReply, WorkRequest, builtin_plugin_source, compile_plugin, decode_view,
+    is_valid_plugin_name, read_plugin_source,
+};
+
+use crate::bridge::{
+    HostDataProvider, HostSnapshot, PluginBrokerPolicy, PolicyViolation, QueuedWrite, WriteAccess,
+};
+use crate::capabilities::{ApprovalStatus, CapabilityLockfile, source_sha256};
+use crate::runner::{
+    PluginLimits, ReplayEntry, ReplayRing, RunOutput, RunTelemetry, now_ms, run_export,
+};
+
+/// Whether a plugin may run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginStatus {
+    Active,
+    /// Waiting for the user to approve these capabilities. When a reload expanded the
+    /// capabilities of an approved plugin, the previous version keeps running meanwhile.
+    PendingApproval(CapabilitySummary),
+    /// Cannot run: compile error, unknown host calls, or a failed `init`.
+    Error(String),
+}
+
+/// A compiled reload waiting for capability approval.
+#[derive(Debug, Clone)]
+struct PendingReload {
+    module: CompiledModule,
+    sha256: String,
+    capabilities: CapabilitySummary,
+}
+
+/// One plugin and everything the host keeps for it.
+#[derive(Debug, Clone)]
+pub struct LoadedPlugin {
+    pub name: String,
+    /// Embedded first-party plugin (reloads from the built-in dir when one is set).
+    pub builtin: bool,
+    /// Source file for disk hot reload.
+    pub source_path: Option<PathBuf>,
+    /// The running module; `None` only when the first compile failed.
+    pub module: Option<CompiledModule>,
+    pub sha256: String,
+    pub capabilities: CapabilitySummary,
+    pub state: StateEnvelope,
+    /// Last successfully rendered view.
+    pub view: Option<PluginView>,
+    /// State or host data changed since `view` was rendered.
+    pub view_dirty: bool,
+    pub telemetry: RunTelemetry,
+    pub status: PluginStatus,
+    /// Starts at 1; incremented by every successful module swap.
+    pub generation: u64,
+    pub reload_count: usize,
+    pub last_error: Option<String>,
+    pending: Option<PendingReload>,
+}
+
+impl LoadedPlugin {
+    fn new(name: &str, builtin: bool, source_path: Option<PathBuf>, sha256: String) -> Self {
+        Self {
+            name: name.to_owned(),
+            builtin,
+            source_path,
+            module: None,
+            sha256,
+            capabilities: CapabilitySummary::default(),
+            state: StateEnvelope::default(),
+            view: None,
+            view_dirty: true,
+            telemetry: RunTelemetry::default(),
+            status: PluginStatus::Error("not loaded".to_owned()),
+            generation: 1,
+            reload_count: 0,
+            last_error: None,
+            pending: None,
+        }
+    }
+
+    /// An approved version is loaded and may run (possibly while a reload awaits approval).
+    pub fn is_runnable(&self) -> bool {
+        self.module.is_some() && (self.status == PluginStatus::Active || self.pending.is_some())
+    }
+
+    /// A reload with expanded capabilities is waiting for approval.
+    pub const fn has_pending_reload(&self) -> bool {
+        self.pending.is_some()
+    }
+}
+
+/// Listing row for a plugin manager UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginSummary {
+    pub name: String,
+    pub builtin: bool,
+    pub source_path: Option<PathBuf>,
+    pub status: PluginStatus,
+    pub capabilities: CapabilitySummary,
+    /// Plain-English capability lines (`CapabilitySummary::describe`).
+    pub capability_lines: Vec<String>,
+    pub generation: u64,
+    pub reload_count: usize,
+    pub telemetry: RunTelemetry,
+    pub last_error: Option<String>,
+    pub pending_reload: bool,
+}
+
+/// Result of [`PluginSupervisor::reload_plugin`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReloadOutcome {
+    /// The new module is running.
+    Swapped { generation: u64 },
+    /// The source did not change.
+    Unchanged,
+    /// The new module needs approval for these capabilities; the previous version (if
+    /// any) keeps running until [`PluginSupervisor::approve_plugin`].
+    PendingApproval(CapabilitySummary),
+}
+
+/// Result of one dispatch. `writes` is empty whenever `error` is set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DispatchResult {
+    pub writes: Vec<QueuedWrite>,
+    /// Writes the broker refused; the plugin saw `false`.
+    pub rejected: Vec<PolicyViolation>,
+    /// The plugin's state changed, so its view should be refreshed.
+    pub view_dirty: bool,
+    pub telemetry: Option<RunTelemetry>,
+    pub error: Option<String>,
+}
+
+impl DispatchResult {
+    fn failed(error: impl Into<String>) -> Self {
+        Self {
+            error: Some(error.into()),
+            ..Self::default()
+        }
+    }
+}
+
+/// Result of [`PluginSupervisor::dispatch_work`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkDispatch {
+    pub reply: Option<WorkReply>,
+    pub result: DispatchResult,
+}
+
+/// Owns every plugin, the capability lockfile, the broker policy, and the replay ring.
+#[derive(Debug)]
+pub struct PluginSupervisor {
+    lockfile: CapabilityLockfile,
+    policy: PluginBrokerPolicy,
+    limits: PluginLimits,
+    plugins: BTreeMap<String, LoadedPlugin>,
+    replay: ReplayRing,
+    builtin_dir: Option<PathBuf>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_recorded(
+    replay: &mut ReplayRing,
+    policy: &PluginBrokerPolicy,
+    limits: &PluginLimits,
+    plugin: &str,
+    module: &CompiledModule,
+    export: &str,
+    args: &[HostValue],
+    snap: &dyn HostDataProvider,
+    access: WriteAccess,
+    record_success: bool,
+) -> RunOutput {
+    let out = run_export(module, export, args, snap, policy, limits, access);
+    if (record_success || out.result.is_err())
+        && let Some(json) = &out.transcript_json
+    {
+        replay.push(ReplayEntry {
+            timestamp_ms: now_ms(),
+            plugin: plugin.to_owned(),
+            export: export.to_owned(),
+            transcript_json: json.clone(),
+        });
+    }
+    out
+}
+
+fn summarize(module: &CompiledModule) -> CapabilitySummary {
+    CapabilitySummary::for_exports(&module.program, PLUGIN_EXPORTS)
+}
+
+fn unknown_error(caps: &CapabilitySummary) -> Option<String> {
+    (!caps.unknown.is_empty()).then(|| {
+        let names: Vec<&str> = caps.unknown.iter().map(String::as_str).collect();
+        format!("plugin calls unknown host functions: {}", names.join(", "))
+    })
+}
+
+impl PluginSupervisor {
+    pub fn new(lockfile: CapabilityLockfile, policy: PluginBrokerPolicy) -> Self {
+        Self {
+            lockfile,
+            policy,
+            limits: PluginLimits::default(),
+            plugins: BTreeMap::new(),
+            replay: ReplayRing::default(),
+            builtin_dir: None,
+        }
+    }
+
+    pub const fn lockfile(&self) -> &CapabilityLockfile {
+        &self.lockfile
+    }
+
+    pub const fn lockfile_mut(&mut self) -> &mut CapabilityLockfile {
+        &mut self.lockfile
+    }
+
+    pub const fn policy(&self) -> &PluginBrokerPolicy {
+        &self.policy
+    }
+
+    pub fn set_policy(&mut self, policy: PluginBrokerPolicy) {
+        self.policy = policy;
+    }
+
+    pub const fn limits(&self) -> &PluginLimits {
+        &self.limits
+    }
+
+    pub const fn set_limits(&mut self, limits: PluginLimits) {
+        self.limits = limits;
+    }
+
+    /// Reload built-in plugins from `<dir>/<name>.mr` instead of the embedded sources
+    /// (for example `zeile_protocol::builtin_plugins_dir()` during development).
+    pub fn set_builtin_dir(&mut self, dir: Option<PathBuf>) {
+        self.builtin_dir = dir;
+    }
+
+    pub fn plugin(&self, name: &str) -> Option<&LoadedPlugin> {
+        self.plugins.get(name)
+    }
+
+    /// The last successfully rendered view.
+    pub fn view(&self, name: &str) -> Option<&PluginView> {
+        self.plugins.get(name).and_then(|p| p.view.as_ref())
+    }
+
+    pub const fn replay(&self) -> &ReplayRing {
+        &self.replay
+    }
+
+    /// Load an embedded first-party plugin.
+    pub fn load_builtin(&mut self, name: &str) -> Result<PluginStatus, String> {
+        let source = match &self.builtin_dir {
+            Some(dir) => read_plugin_source(dir, name).map_err(|e| e.to_string())?,
+            None => builtin_plugin_source(name)
+                .ok_or_else(|| format!("no built-in plugin named `{name}`"))?
+                .to_owned(),
+        };
+        self.install(name, &source, true, None)
+    }
+
+    /// Load a plugin from a `.mr` file; [`Self::reload_plugin`] re-reads it.
+    pub fn load_from_file(&mut self, name: &str, path: &Path) -> Result<PluginStatus, String> {
+        if !is_valid_plugin_name(name) {
+            return Err(format!("invalid plugin name `{name}`"));
+        }
+        let source =
+            std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.install(name, &source, false, Some(path.to_owned()))
+    }
+
+    /// Load a plugin from source text (no hot reload).
+    pub fn load_from_source(&mut self, name: &str, source: &str) -> Result<PluginStatus, String> {
+        self.install(name, source, false, None)
+    }
+
+    /// Remove a plugin. Its lockfile entry is kept.
+    pub fn unload(&mut self, name: &str) -> bool {
+        self.replay.clear(name);
+        self.plugins.remove(name).is_some()
+    }
+
+    /// Compile, check capabilities, and (when approved) initialize a plugin, replacing any
+    /// plugin of the same name. Returns `Err` when the final status is `Error`.
+    fn install(
+        &mut self,
+        name: &str,
+        source: &str,
+        builtin: bool,
+        source_path: Option<PathBuf>,
+    ) -> Result<PluginStatus, String> {
+        if !is_valid_plugin_name(name) {
+            return Err(format!("invalid plugin name `{name}`"));
+        }
+        let sha = source_sha256(source);
+        let mut plugin = LoadedPlugin::new(name, builtin, source_path, sha.clone());
+        let result = self.prepare(&mut plugin, source, &sha);
+        if let Err(msg) = &result {
+            plugin.status = PluginStatus::Error(msg.clone());
+            plugin.last_error = Some(msg.clone());
+        }
+        self.plugins.insert(name.to_owned(), plugin);
+        result
+    }
+
+    fn prepare(
+        &mut self,
+        plugin: &mut LoadedPlugin,
+        source: &str,
+        sha: &str,
+    ) -> Result<PluginStatus, String> {
+        let module = compile_plugin(source, false).map_err(|e| e.to_string())?;
+        let caps = summarize(&module);
+        plugin.capabilities = caps.clone();
+        plugin.module = Some(module);
+        if let Some(msg) = unknown_error(&caps) {
+            return Err(msg);
+        }
+        match self.lockfile.check(&plugin.name, sha, &caps) {
+            ApprovalStatus::Approved => {
+                self.lockfile.refresh_sha(&plugin.name, sha);
+                self.initialize(plugin)?;
+            }
+            other => {
+                let need = other.needs_approval().cloned().unwrap_or_default();
+                plugin.status = PluginStatus::PendingApproval(need);
+            }
+        }
+        Ok(plugin.status.clone())
+    }
+
+    /// Run `init` (no writes) and mark the plugin active.
+    fn initialize(&mut self, plugin: &mut LoadedPlugin) -> Result<(), String> {
+        let module = plugin.module.as_ref().ok_or("plugin is not compiled")?;
+        let out = run_recorded(
+            &mut self.replay,
+            &self.policy,
+            &self.limits,
+            &plugin.name,
+            module,
+            "init",
+            &[],
+            &HostSnapshot::default(),
+            WriteAccess::Denied,
+            true,
+        );
+        plugin.telemetry = out.telemetry;
+        let value = out.result.map_err(|e| e.rendered)?;
+        plugin.state = StateEnvelope::from_host_value(&value).map_err(|e| format!("init: {e}"))?;
+        plugin.status = PluginStatus::Active;
+        plugin.view_dirty = true;
+        plugin.last_error = None;
+        Ok(())
+    }
+
+    /// Run `migrate(old_state)` when the new module exports it, then swap the module in.
+    /// Leaves `plugin` untouched on failure.
+    fn swap_in(
+        replay: &mut ReplayRing,
+        policy: &PluginBrokerPolicy,
+        limits: &PluginLimits,
+        plugin: &mut LoadedPlugin,
+        next: PendingReload,
+    ) -> Result<u64, String> {
+        let state = if next.module.program.find_export("migrate").is_some() {
+            let out = run_recorded(
+                replay,
+                policy,
+                limits,
+                &plugin.name,
+                &next.module,
+                "migrate",
+                &[plugin.state.to_host_value()],
+                &HostSnapshot::default(),
+                WriteAccess::Denied,
+                true,
+            );
+            let value = out.result.map_err(|e| e.rendered)?;
+            StateEnvelope::from_host_value(&value).map_err(|e| format!("migrate: {e}"))?
+        } else {
+            plugin.state.clone()
+        };
+        plugin.module = Some(next.module);
+        plugin.sha256 = next.sha256;
+        plugin.capabilities = next.capabilities;
+        plugin.state = state;
+        plugin.generation += 1;
+        plugin.reload_count += 1;
+        plugin.view_dirty = true;
+        plugin.status = PluginStatus::Active;
+        plugin.last_error = None;
+        plugin.pending = None;
+        Ok(plugin.generation)
+    }
+
+    /// Approve a plugin's current (or pending) capabilities, record them in the lockfile,
+    /// and activate it. Save the lockfile afterwards with `lockfile().save(path)`.
+    pub fn approve_plugin(&mut self, name: &str) -> Result<(), String> {
+        let Self {
+            plugins,
+            lockfile,
+            replay,
+            policy,
+            limits,
+            ..
+        } = self;
+        let plugin = plugins
+            .get_mut(name)
+            .ok_or_else(|| format!("no plugin named `{name}`"))?;
+        if let Some(pending) = plugin.pending.clone() {
+            let (sha, caps) = (pending.sha256.clone(), pending.capabilities.clone());
+            match Self::swap_in(replay, policy, limits, plugin, pending) {
+                Ok(_) => {
+                    lockfile.approve(name, &sha, &caps);
+                    return Ok(());
+                }
+                Err(msg) => {
+                    plugin.last_error = Some(msg.clone());
+                    return Err(msg);
+                }
+            }
+        }
+        match &plugin.status {
+            PluginStatus::Active => {
+                lockfile.approve(name, &plugin.sha256, &plugin.capabilities);
+                Ok(())
+            }
+            PluginStatus::Error(msg) => Err(msg.clone()),
+            PluginStatus::PendingApproval(_) => {
+                let (sha, caps) = (plugin.sha256.clone(), plugin.capabilities.clone());
+                let mut taken = plugins.remove(name).ok_or("plugin vanished")?;
+                let result = self.initialize(&mut taken);
+                if let Err(msg) = &result {
+                    taken.status = PluginStatus::Error(msg.clone());
+                    taken.last_error = Some(msg.clone());
+                } else {
+                    self.lockfile.approve(name, &sha, &caps);
+                }
+                self.plugins.insert(name.to_owned(), taken);
+                result
+            }
+        }
+    }
+
+    fn read_source(&self, plugin: &LoadedPlugin) -> Result<String, String> {
+        if let Some(path) = &plugin.source_path {
+            return std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()));
+        }
+        if plugin.builtin {
+            return match &self.builtin_dir {
+                Some(dir) => read_plugin_source(dir, &plugin.name).map_err(|e| e.to_string()),
+                None => builtin_plugin_source(&plugin.name)
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("no built-in plugin named `{}`", plugin.name)),
+            };
+        }
+        Err(format!("plugin `{}` has no source to reload", plugin.name))
+    }
+
+    /// Re-read, compile, and capability-check a plugin's source, then swap it in only if
+    /// everything succeeds. On any error the previous module, state, and view stay live and
+    /// the error is stored in `last_error`.
+    pub fn reload_plugin(&mut self, name: &str) -> Result<ReloadOutcome, String> {
+        let plugin = self
+            .plugins
+            .get(name)
+            .ok_or_else(|| format!("no plugin named `{name}`"))?;
+        let source = match self.read_source(plugin) {
+            Ok(source) => source,
+            Err(msg) => return Err(self.record_error(name, msg)),
+        };
+        let sha = source_sha256(&source);
+        let serving = plugin.module.is_some()
+            && (plugin.status == PluginStatus::Active || plugin.pending.is_some());
+
+        if !serving {
+            // Nothing approved is running: reload is a fresh install that keeps counters.
+            let (builtin, path) = (plugin.builtin, plugin.source_path.clone());
+            let (generation, reloads) = (plugin.generation, plugin.reload_count);
+            let status = self.install(name, &source, builtin, path)?;
+            let plugin = self.plugins.get_mut(name).ok_or("plugin vanished")?;
+            plugin.generation = generation + 1;
+            plugin.reload_count = reloads + 1;
+            return Ok(match status {
+                PluginStatus::PendingApproval(caps) => ReloadOutcome::PendingApproval(caps),
+                _ => ReloadOutcome::Swapped {
+                    generation: plugin.generation,
+                },
+            });
+        }
+
+        if plugin.sha256 == sha && plugin.pending.is_none() {
+            if let Some(p) = self.plugins.get_mut(name) {
+                p.last_error = None;
+            }
+            return Ok(ReloadOutcome::Unchanged);
+        }
+
+        let module = match compile_plugin(&source, false) {
+            Ok(module) => module,
+            Err(e) => return Err(self.record_error(name, e.to_string())),
+        };
+        let caps = summarize(&module);
+        if let Some(msg) = unknown_error(&caps) {
+            return Err(self.record_error(name, msg));
+        }
+        let next = PendingReload {
+            module,
+            sha256: sha.clone(),
+            capabilities: caps.clone(),
+        };
+        let Self {
+            plugins,
+            lockfile,
+            replay,
+            policy,
+            limits,
+            ..
+        } = self;
+        let plugin = plugins.get_mut(name).ok_or("plugin vanished")?;
+        match lockfile.check(name, &sha, &caps) {
+            ApprovalStatus::Approved => match Self::swap_in(replay, policy, limits, plugin, next) {
+                Ok(generation) => {
+                    lockfile.refresh_sha(name, &sha);
+                    Ok(ReloadOutcome::Swapped { generation })
+                }
+                Err(msg) => {
+                    plugin.last_error = Some(msg.clone());
+                    Err(msg)
+                }
+            },
+            other => {
+                let need = other.needs_approval().cloned().unwrap_or_default();
+                plugin.pending = Some(next);
+                plugin.status = PluginStatus::PendingApproval(need.clone());
+                Ok(ReloadOutcome::PendingApproval(need))
+            }
+        }
+    }
+
+    fn record_error(&mut self, name: &str, msg: String) -> String {
+        if let Some(plugin) = self.plugins.get_mut(name) {
+            plugin.last_error = Some(msg.clone());
+        }
+        msg
+    }
+
+    /// Run `update(state, event)`. On success the new state is kept and the run's writes
+    /// are returned; on failure state is unchanged and no writes are returned.
+    pub fn dispatch_event(
+        &mut self,
+        name: &str,
+        event: PluginEvent,
+        snap: &dyn HostDataProvider,
+    ) -> DispatchResult {
+        let Self {
+            plugins,
+            replay,
+            policy,
+            limits,
+            ..
+        } = self;
+        let Some(plugin) = plugins.get_mut(name) else {
+            return DispatchResult::failed(format!("no plugin named `{name}`"));
+        };
+        let Some(module) = plugin.module.as_ref().filter(|_| plugin.is_runnable()) else {
+            return DispatchResult::failed(format!("plugin `{name}` is not active"));
+        };
+        let args = [plugin.state.to_host_value(), event.to_host_value()];
+        let out = run_recorded(
+            replay,
+            policy,
+            limits,
+            name,
+            module,
+            "update",
+            &args,
+            snap,
+            WriteAccess::Transactional,
+            true,
+        );
+        plugin.telemetry = out.telemetry;
+        let decoded = out.result.map_err(|e| e.rendered).and_then(|value| {
+            StateEnvelope::from_host_value(&value).map_err(|e| format!("update: {e}"))
+        });
+        match decoded {
+            Ok(state) => {
+                plugin.state = state;
+                plugin.view_dirty = true;
+                plugin.last_error = None;
+                DispatchResult {
+                    writes: out.writes,
+                    rejected: out.rejected,
+                    view_dirty: true,
+                    telemetry: Some(out.telemetry),
+                    error: None,
+                }
+            }
+            Err(msg) => {
+                plugin.last_error = Some(msg.clone());
+                DispatchResult {
+                    writes: Vec::new(),
+                    rejected: out.rejected,
+                    view_dirty: false,
+                    telemetry: Some(out.telemetry),
+                    error: Some(msg),
+                }
+            }
+        }
+    }
+
+    /// Dispatch a key pressed while the plugin's generated buffer has focus, with the
+    /// cursor on `cursor_line` of the current view.
+    ///
+    /// A key bound in `PluginView.keys` dispatches its action, filled from the cursor
+    /// line's action by `Action::resolve_key_binding` (so `s` in `git_status` stages the
+    /// file under the cursor). An unbound `Enter` activates the cursor line's action.
+    /// Any other key dispatches `Event::Key`.
+    pub fn dispatch_key(
+        &mut self,
+        name: &str,
+        key: &str,
+        cursor_line: usize,
+        snap: &dyn HostDataProvider,
+    ) -> DispatchResult {
+        if self.plugins.get(name).is_some_and(|p| p.view.is_none()) {
+            // Errors are reported by the dispatch below or kept in `last_error`.
+            let _ = self.refresh_view(name, snap);
+        }
+        let Some(plugin) = self.plugins.get(name) else {
+            return DispatchResult::failed(format!("no plugin named `{name}`"));
+        };
+        let view = plugin.view.as_ref();
+        let line_action = view
+            .and_then(|v| v.lines.get(cursor_line))
+            .and_then(|l| l.action.as_ref());
+        let event = match (view.and_then(|v| v.keys.get(key)), line_action) {
+            (Some(binding), _) => {
+                PluginEvent::Action(Action::resolve_key_binding(binding, line_action))
+            }
+            (None, Some(action)) if key == "Enter" => PluginEvent::Action(action.clone()),
+            (None, _) => PluginEvent::Key(key.to_owned()),
+        };
+        self.dispatch_event(name, event, snap)
+    }
+
+    /// Run the plugin's optional `work(request)` export. Writes are transactional like
+    /// `update`. Deliver the reply back with `dispatch_event(PluginEvent::WorkDone { .. })`.
+    pub fn dispatch_work(
+        &mut self,
+        name: &str,
+        request: &WorkRequest,
+        snap: &dyn HostDataProvider,
+    ) -> WorkDispatch {
+        let Self {
+            plugins,
+            replay,
+            policy,
+            limits,
+            ..
+        } = self;
+        let Some(plugin) = plugins.get_mut(name) else {
+            return WorkDispatch {
+                reply: None,
+                result: DispatchResult::failed(format!("no plugin named `{name}`")),
+            };
+        };
+        let Some(module) = plugin.module.as_ref().filter(|_| plugin.is_runnable()) else {
+            return WorkDispatch {
+                reply: None,
+                result: DispatchResult::failed(format!("plugin `{name}` is not active")),
+            };
+        };
+        if module.program.find_export("work").is_none() {
+            return WorkDispatch {
+                reply: None,
+                result: DispatchResult::failed(format!("plugin `{name}` has no `work` export")),
+            };
+        }
+        let out = run_recorded(
+            replay,
+            policy,
+            limits,
+            name,
+            module,
+            "work",
+            &[request.to_host_value()],
+            snap,
+            WriteAccess::Transactional,
+            true,
+        );
+        plugin.telemetry = out.telemetry;
+        let decoded = out
+            .result
+            .map_err(|e| e.rendered)
+            .and_then(|value| WorkReply::from_host_value(&value).map_err(|e| format!("work: {e}")));
+        match decoded {
+            Ok(reply) => WorkDispatch {
+                reply: Some(reply),
+                result: DispatchResult {
+                    writes: out.writes,
+                    rejected: out.rejected,
+                    view_dirty: false,
+                    telemetry: Some(out.telemetry),
+                    error: None,
+                },
+            },
+            Err(msg) => {
+                plugin.last_error = Some(msg.clone());
+                WorkDispatch {
+                    reply: None,
+                    result: DispatchResult {
+                        rejected: out.rejected,
+                        telemetry: Some(out.telemetry),
+                        error: Some(msg),
+                        ..DispatchResult::default()
+                    },
+                }
+            }
+        }
+    }
+
+    /// Render `view(state)` (writes refused) and cache it. On failure the previous view
+    /// stays cached (see [`Self::view`]) and the error is returned and kept in `last_error`.
+    pub fn refresh_view(
+        &mut self,
+        name: &str,
+        snap: &dyn HostDataProvider,
+    ) -> Result<&PluginView, String> {
+        let Self {
+            plugins,
+            replay,
+            policy,
+            limits,
+            ..
+        } = self;
+        let plugin = plugins
+            .get_mut(name)
+            .ok_or_else(|| format!("no plugin named `{name}`"))?;
+        let Some(module) = plugin.module.as_ref().filter(|_| plugin.is_runnable()) else {
+            return Err(format!("plugin `{name}` is not active"));
+        };
+        let out = run_recorded(
+            replay,
+            policy,
+            limits,
+            name,
+            module,
+            "view",
+            &[plugin.state.to_host_value()],
+            snap,
+            WriteAccess::Denied,
+            false,
+        );
+        plugin.telemetry = out.telemetry;
+        let decoded = out
+            .result
+            .map_err(|e| e.rendered)
+            .and_then(|value| decode_view(&value).map_err(|e| format!("view: {e}")));
+        match decoded {
+            Ok(view) => {
+                plugin.view_dirty = false;
+                plugin.last_error = None;
+                Ok(plugin.view.insert(view))
+            }
+            Err(msg) => {
+                plugin.last_error = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    /// The most recent recorded run of `name` as canonical `morrow::Transcript` JSON.
+    pub fn export_replay_trace(&self, name: &str) -> Option<String> {
+        self.replay
+            .latest(name)
+            .map(|entry| entry.transcript_json.clone())
+    }
+
+    pub fn list_plugins(&self) -> Vec<PluginSummary> {
+        self.plugins
+            .values()
+            .map(|p| PluginSummary {
+                name: p.name.clone(),
+                builtin: p.builtin,
+                source_path: p.source_path.clone(),
+                status: p.status.clone(),
+                capabilities: p.capabilities.clone(),
+                capability_lines: p.capabilities.describe(),
+                generation: p.generation,
+                reload_count: p.reload_count,
+                telemetry: p.telemetry,
+                last_error: p.last_error.clone(),
+                pending_reload: p.pending.is_some(),
+            })
+            .collect()
+    }
+}
