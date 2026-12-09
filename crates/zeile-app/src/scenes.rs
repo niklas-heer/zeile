@@ -12,7 +12,11 @@ use zeile_core::{
     SelectionRange, SelectionSet, Workspace,
 };
 use zeile_protocol::{Action, GitDiff, GitFileStatus, GitStatusEntry};
-use zeile_services::{LspDiagnosticItem, SyntaxEngine, compute_gutter_diff};
+use zeile_services::{
+    ActivityEvent, AgentActivitySnapshot, AgentEdit, AgentTask, AnsiSpan, LspDiagnosticItem,
+    StatsStore, SyntaxEngine, TerminalLine, TerminalSnapshot, compute_gutter_diff,
+};
+use zeile_ui_rune::TerminalDrawer;
 
 use crate::controller::Controller;
 use crate::convert;
@@ -29,6 +33,9 @@ pub const SCENES: &[&str] = &[
     "org",
     "graph",
     "zen",
+    "agent",
+    "terminal",
+    "wrapped",
 ];
 
 pub const SAMPLE_RUST: &str = r#"//! A tiny line-oriented config parser.
@@ -167,6 +174,9 @@ pub fn apply(c: &mut Controller, name: &str) {
         "org" => org(c),
         "graph" => graph(c),
         "zen" => zen(c),
+        "agent" => agent(c),
+        "terminal" => terminal(c),
+        "wrapped" => wrapped(c),
         other => c.ws.set_status(
             zeile_core::Severity::Error,
             format!(
@@ -201,6 +211,7 @@ fn reset(c: &mut Controller) {
     c.vault_disk = zeile_services::VaultGraph::default();
     c.agenda_disk.clear();
     c.knowledge_rev += 1;
+    c.studio.reset_for_scene();
     c.plugins.set_record_all_runs(false);
     // Fresh plugin state, so a scene looks the same however often it is applied.
     for (name, _) in zeile_protocol::BUILTIN_PLUGINS {
@@ -708,4 +719,296 @@ fn caret_on_line(c: &mut Controller, prefix: &str, col: usize) {
     c.ws.set_selections(SelectionSet::from_range(
         SelectionRange::point(ByteOffset((start + col).min(end))).min_width_1(&text),
     ));
+}
+
+/// The sample config parser as `src/config.rs`, highlighted, with its git gutter.
+fn config_rs(c: &mut Controller) -> BufferId {
+    let lines = SAMPLE_RUST.lines().count() + 1;
+    let id = open_highlighted(
+        c,
+        SceneBuffer::File("src/config.rs"),
+        SAMPLE_RUST,
+        LanguageId::Rust,
+        0..lines,
+    );
+    git_gutter(c, id, &sample_base());
+    id
+}
+
+fn edit(path: &str, line: usize, added: usize, removed: usize, summary: &str) -> AgentEdit {
+    AgentEdit {
+        path: path.to_owned(),
+        line,
+        added,
+        removed,
+        summary: summary.to_owned(),
+        ts_ms: 0,
+    }
+}
+
+/// Three agents across `zeile`, `morrow`, and `repot`; the editor follows the one
+/// refactoring the config parser, with its freshly edited lines glowing.
+fn agent(c: &mut Controller) {
+    let id = config_rs(c);
+    let root = c.root.display().to_string();
+    let sibling = |name: &str| {
+        c.root
+            .parent()
+            .map_or_else(|| name.to_owned(), |p| p.join(name).display().to_string())
+    };
+    let mut refactor = AgentTask {
+        id: "t1".into(),
+        project: "zeile".into(),
+        project_path: root,
+        title: "Refactor config parser".into(),
+        agent: "claude".into(),
+        status: "running".into(),
+        ..AgentTask::default()
+    };
+    for e in [
+        edit("src/config.rs", 2, 1, 0, "Import the error type"),
+        edit("src/config.rs", 44, 8, 3, "Return typed parse errors"),
+        edit("src/config.rs", 31, 15, 3, "Skip comments in one pass"),
+    ] {
+        refactor.push_edit(e);
+    }
+    for line in [
+        "Reading src/config.rs (64 lines)",
+        "Plan: typed errors, one-pass comment skipping, keep line numbers",
+        "Edited parse(): skip blank lines and `#` comments in one pass",
+        "Running cargo test -p zeile-config …",
+        "41 passed; following edits live",
+    ] {
+        refactor.push_log(line);
+    }
+    let mut lowering = AgentTask {
+        id: "t2".into(),
+        project: "morrow".into(),
+        project_path: sibling("morrow"),
+        title: "Lower trait objects to vtables".into(),
+        agent: "codex".into(),
+        status: "waiting".into(),
+        active_file: "src/lower/traits.rs".into(),
+        active_line: 118,
+        ..AgentTask::default()
+    };
+    lowering.push_edit(edit(
+        "src/lower/traits.rs",
+        118,
+        42,
+        9,
+        "Emit vtable layout",
+    ));
+    lowering.push_log("Waiting for review: 3 files changed");
+    let mut cache = AgentTask {
+        id: "t3".into(),
+        project: "repot".into(),
+        project_path: sibling("repot"),
+        title: "Cache repository scans".into(),
+        agent: "claude".into(),
+        status: "done".into(),
+        active_file: "src/scan.rs".into(),
+        active_line: 57,
+        ..AgentTask::default()
+    };
+    cache.push_edit(edit(
+        "src/scan.rs",
+        57,
+        19,
+        4,
+        "Memoize git status per root",
+    ));
+    cache.push_log("Done: scans 4.2x faster");
+    c.studio.agent = AgentActivitySnapshot {
+        follow_enabled: true,
+        active_task_id: "t1".into(),
+        tasks: vec![refactor, lowering, cache],
+    };
+    c.update_agent_banner();
+    c.studio.banner.buffer = Some(id);
+    c.studio.banner.highlighted_lines = (31..38).collect();
+    c.goto(37, 0);
+    c.note_focus();
+    c.studio_changed();
+    c.show_sidebar("agent_studio");
+    c.ws.clear_status();
+}
+
+/// One ANSI-colored output line: `(text, [(start, end, color, bold)])`.
+fn term_line(text: &str, spans: &[(usize, usize, &str, bool)]) -> TerminalLine {
+    TerminalLine {
+        text: text.to_owned(),
+        spans: spans
+            .iter()
+            .map(|&(start, end, fg, bold)| AnsiSpan {
+                start,
+                end,
+                fg: fg.to_owned(),
+                bold,
+            })
+            .collect(),
+    }
+}
+
+/// `cargo test` output with a warning in `src/config.rs:49` and one failing test.
+pub(crate) fn sample_cargo_test() -> Vec<TerminalLine> {
+    vec![
+        term_line("$ cargo test --workspace", &[(0, 1, "green", true)]),
+        term_line(
+            "   Compiling zeile-config v0.4.0 (crates/zeile-config)",
+            &[(3, 12, "green", true)],
+        ),
+        term_line(
+            "warning: unused variable: `unused`",
+            &[(0, 7, "yellow", true), (7, 34, "", true)],
+        ),
+        term_line("  --> src/config.rs:49:9", &[(2, 5, "blue", true)]),
+        term_line(
+            "   = note: `#[warn(unused_variables)]` on by default",
+            &[(3, 4, "blue", true)],
+        ),
+        term_line(
+            "    Finished `test` profile [unoptimized + debuginfo] in 2.41s",
+            &[(4, 12, "green", true)],
+        ),
+        term_line(
+            "     Running unittests src/lib.rs",
+            &[(5, 12, "green", true)],
+        ),
+        term_line("running 42 tests", &[]),
+        term_line(
+            "test config::parses_bools_and_ints ... ok",
+            &[(39, 41, "green", false)],
+        ),
+        term_line(
+            "test config::skips_comments ... ok",
+            &[(32, 34, "green", false)],
+        ),
+        term_line(
+            "test config::keeps_line_numbers ... FAILED",
+            &[(36, 42, "red", true)],
+        ),
+        term_line(
+            "test result: FAILED. 41 passed; 1 failed; finished in 0.08s",
+            &[(13, 19, "red", true)],
+        ),
+    ]
+}
+
+/// `config.rs` above the terminal drawer running the tests, with the Morrow terminal
+/// panel beside it.
+fn terminal(c: &mut Controller) {
+    config_rs(c);
+    sample_diagnostic_line(c);
+    let lines = sample_cargo_test();
+    let detected_errors = zeile_services::detect_error_links(&lines);
+    // A fixed, home-free cwd keeps the screenshot deterministic on every machine.
+    let emitted = u64::try_from(lines.len()).unwrap_or(0);
+    let mock = TerminalSnapshot {
+        cwd: "~/Projects/zeile".into(),
+        shell: "zsh".into(),
+        running: false,
+        exit_code: Some(101),
+        cols: 120,
+        rows: 30,
+        lines,
+        detected_errors,
+        total_lines_emitted: emitted,
+        first_line_index: 0,
+    };
+    c.studio.drawer = TerminalDrawer {
+        visible: true,
+        focused: true,
+        input: "cargo test --workspace".into(),
+        snapshot: crate::studio::drawer_snapshot(&mock),
+    };
+    c.studio.terminal_last = Some(mock.clone());
+    c.studio.terminal_mock = Some(mock);
+    c.goto(48, 8);
+    c.note_focus();
+    c.studio_changed();
+    c.show_sidebar("terminal_panel");
+    c.ws.clear_status();
+}
+
+/// The warning the scene's `cargo test` prints, as a diagnostic on line 49.
+fn sample_diagnostic_line(c: &mut Controller) {
+    if let Some(id) = c.source {
+        sample_diagnostic(c, id);
+    }
+}
+
+/// A deterministic year of local activity across four projects and languages.
+pub(crate) fn seed_stats(store: &StatsStore, now_ms: i64) {
+    const DAY: i64 = 86_400_000;
+    let today = now_ms - now_ms.rem_euclid(DAY);
+    let projects = [("zeile", 9), ("morrow", 5), ("repot", 3), ("hub", 2)];
+    let languages = [("Rust", 10), ("Morrow", 5), ("Markdown", 3), ("TOML", 1)];
+    let pick = |table: &[(&'static str, u64)], r: u64| -> &'static str {
+        let total: u64 = table.iter().map(|(_, w)| w).sum();
+        let mut x = r % total;
+        for (name, w) in table {
+            if x < *w {
+                return name;
+            }
+            x -= w;
+        }
+        table[0].0
+    };
+    let mut seed: u64 = 0x5eed_2026;
+    let mut next = move || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        seed >> 33
+    };
+    for back in 0..300_i64 {
+        let r = next();
+        // Weekends and a few gaps stay quiet; the last two weeks are a streak.
+        if back > 13 && (r % 7 == 0 || back % 7 == 5) {
+            continue;
+        }
+        let sessions = 2 + (r % 3);
+        for s in 0..sessions {
+            let hour = [9_i64, 10, 10, 11, 14, 15, 21][usize::try_from((r + s) % 7).unwrap_or(0)];
+            let ts = today - back * DAY + hour * 3_600_000;
+            let weight = 1 + (13 - back.min(13)).unsigned_abs() / 3;
+            let event = ActivityEvent {
+                project: pick(&projects, next()).to_owned(),
+                language: pick(&languages, next()).to_owned(),
+                lines_added: 20 + next() % 90 * weight,
+                lines_removed: 4 + next() % 30,
+                saves: 3 + next() % 9,
+                active_secs: (20 + next() % 35) * 60,
+                theme: if back % 9 == 0 {
+                    "catppuccin-mocha"
+                } else {
+                    "tokyo-night"
+                }
+                .into(),
+                keymap: "helix".into(),
+            };
+            let _ = store.record_event_at(ts, &event);
+        }
+        for p in 0..(1 + next() % 5) {
+            let plugin = ["outline", "git_status", "agent_studio", "wrapped"]
+                [usize::try_from(p % 4).unwrap_or(0)];
+            let _ = store.record_plugin_run_at(today - back * DAY + 12 * 3_600_000, plugin, 40_000);
+        }
+    }
+}
+
+/// Zeile Wrapped for the year beside clean Rust code.
+fn wrapped(c: &mut Controller) {
+    config_rs(c);
+    c.note_focus();
+    if let Some(store) = &c.studio.stats {
+        let now = i64::try_from(crate::studio::now_ms()).unwrap_or(0);
+        seed_stats(store, now);
+    }
+    c.studio.invalidate_stats();
+    c.studio_changed();
+    c.show_sidebar("wrapped");
+    c.plugin_action("wrapped", Action::new("wrap:period:year"));
+    c.ws.clear_status();
 }

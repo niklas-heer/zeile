@@ -36,6 +36,9 @@ pub(crate) enum PromptAction {
     },
     /// Commit staged changes through the plugin's `git:commit` action.
     GitCommit { plugin: String },
+    /// Send the input back to `plugin` as action `action` with the input as `text_arg`
+    /// (`term:run`, `agent:new_task`, `pm:install`).
+    PluginText { plugin: String, action: String },
 }
 
 /// What the selected row of the overlay refers to.
@@ -308,6 +311,25 @@ impl Controller {
             },
             "Commit staged changes",
             "Message",
+            String::new(),
+        ));
+    }
+
+    /// A one-line prompt whose input goes back to `plugin` as `action` with `text_arg`.
+    pub(crate) fn open_plugin_text_prompt(
+        &mut self,
+        plugin: &str,
+        action: &str,
+        title: &str,
+        label: &str,
+    ) {
+        self.set_overlay(OverlayState::prompt(
+            PromptAction::PluginText {
+                plugin: plugin.to_owned(),
+                action: action.to_owned(),
+            },
+            title,
+            label,
             String::new(),
         ));
     }
@@ -946,6 +968,10 @@ impl Controller {
             self.status(Severity::Warning, "Enter a commit message");
             return;
         }
+        if matches!(action, PromptAction::PluginText { .. }) && input.trim().is_empty() {
+            self.status(Severity::Warning, "Type something first, or press Esc");
+            return;
+        }
         let action = action.clone();
         self.overlay = None;
         match action {
@@ -956,6 +982,10 @@ impl Controller {
             } => self.rename_at(buffer, revision, pos, &input),
             PromptAction::GitCommit { plugin } => {
                 let action = Action::new("git:commit").with_text(input.trim());
+                self.plugin_action(&plugin, action);
+            }
+            PromptAction::PluginText { plugin, action } => {
+                let action = Action::new(action).with_text(input.trim());
                 self.plugin_action(&plugin, action);
             }
         }

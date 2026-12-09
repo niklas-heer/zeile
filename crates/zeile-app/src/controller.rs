@@ -39,6 +39,7 @@ use crate::notes::{FoldCycle, Knowledge};
 use crate::overlay::OverlayState;
 use crate::plugins::ViewGate;
 use crate::session::{self, Session};
+use crate::studio::Studio;
 use crate::themes::{CustomThemes, FALLBACK_DARK};
 
 /// Lines highlighted beyond the visible range, so small scrolls need no new request.
@@ -73,6 +74,10 @@ pub struct ControllerOptions {
     pub watch: bool,
     /// Start language servers found on `PATH`.
     pub lsp: bool,
+    /// The local usage database; `None` keeps stats in memory.
+    pub stats_path: Option<PathBuf>,
+    /// Read the machine: the live Omarchy theme and `repot` projects.
+    pub system: bool,
 }
 
 impl ControllerOptions {
@@ -88,6 +93,8 @@ impl ControllerOptions {
             themes_dir: None,
             watch: false,
             lsp: false,
+            stats_path: None,
+            system: false,
         }
     }
 
@@ -104,6 +111,8 @@ impl ControllerOptions {
             themes_dir: zeile_plugin_host::default_themes_dir(),
             watch: true,
             lsp: true,
+            stats_path: zeile_services::default_stats_path(),
+            system: true,
         }
     }
 }
@@ -221,7 +230,7 @@ pub struct Controller {
     pub(crate) root: PathBuf,
     pub(crate) opts: ControllerOptions,
     pub(crate) hub: ServiceHub,
-    waker: Arc<Mutex<Option<UiWaker>>>,
+    pub(crate) waker: Arc<Mutex<Option<UiWaker>>>,
     pub(crate) plugins: PluginSupervisor,
     pub(crate) config: ConfigManager,
     /// The UI palette of [`Controller::theme_id`].
@@ -312,13 +321,16 @@ pub struct Controller {
     /// The Knowledge Graph panel buffer, and the vault panel it draws.
     pub(crate) graph_buffer: Option<BufferId>,
     pub(crate) graph_doc: UiDocument,
+    /// Terminal, projects, agents, stats, plugin management, and the Omarchy theme.
+    pub(crate) studio: Studio,
 }
 
 impl Controller {
     /// Starts services and loads config and the built-in plugins.
     #[must_use]
-    pub fn new(opts: ControllerOptions) -> Self {
+    pub fn new(mut opts: ControllerOptions) -> Self {
         let root = std::fs::canonicalize(&opts.root).unwrap_or_else(|_| opts.root.clone());
+        opts.root.clone_from(&root);
         let waker: Arc<Mutex<Option<UiWaker>>> = Arc::new(Mutex::new(None));
         let hub_waker = {
             let slot = Arc::clone(&waker);
@@ -345,6 +357,11 @@ impl Controller {
             let _ = lockfile.save(path);
         }
         let plugins = PluginSupervisor::new(lockfile, PluginBrokerPolicy::for_workspace(&root));
+        let mut studio = Studio::new(opts.stats_path.as_deref());
+        if opts.system {
+            studio.omarchy = zeile_services::load_omarchy_theme();
+            studio.omarchy_gen = zeile_services::omarchy_theme_generation();
+        }
         let mut c = Self {
             ws: Workspace::new(),
             root,
@@ -409,6 +426,7 @@ impl Controller {
             fold_cycle: HashMap::new(),
             graph_buffer: None,
             graph_doc: UiDocument::default(),
+            studio,
         };
         for (name, _) in zeile_protocol::BUILTIN_PLUGINS {
             if let Err(e) = c.plugins.load_builtin(name) {
@@ -660,13 +678,13 @@ impl Controller {
             return;
         };
         for name in self.config.config().plugins.clone() {
-            if self.plugins.plugin(&name).is_some() {
+            if self.plugins.plugin(&name).is_some() || self.studio.disabled.contains(&name) {
                 continue;
             }
-            let path = dir.join(format!("{name}.mr"));
-            if !path.is_file() {
+            // A Git install (`plugins/<name>/` with a manifest) or a single `<name>.mr`.
+            let Some(path) = zeile_services::installed_plugin_entry(&dir, &name) else {
                 continue;
-            }
+            };
             if let Err(e) = self.plugins.load_from_file(&name, &path) {
                 self.ws
                     .set_status(Severity::Error, format!("plugin {name}: {e}"));
@@ -947,6 +965,9 @@ impl Controller {
             lsp_open = None;
         }
         let saved = prev.as_ref().is_some_and(|p| p.modified) && !modified;
+        if changed || saved {
+            self.record_buffer_activity(id, language, text.line_count(), saved);
+        }
         if let Some(path) = &path {
             if changed || prev.as_ref().is_some_and(|p| p.path.as_ref() != Some(path)) {
                 self.hub.request_git_gutter(id, revision, path, &text);
@@ -1205,11 +1226,20 @@ impl Controller {
         }
     }
 
-    fn on_file_changed(&mut self, path: &Path, kind: WatchEventKind) {
+    pub(crate) fn on_file_changed(&mut self, path: &Path, kind: WatchEventKind) {
         let buffer = self.buffer_for_path(path);
+        let following = self.studio.agent.follow_enabled && kind != WatchEventKind::Removed;
+        if buffer.is_none() && following && path.is_file() && path.starts_with(&self.root) {
+            self.follow_external_edit(path, None);
+        }
         if let Some(id) = buffer {
             let state = self.text_doc(id).map(TextDocument::check_disk_conflict);
             match state {
+                Some(DiskState::ExternallyModified) if following => {
+                    let old = self.text_doc(id).map(|d| d.text().to_string());
+                    self.reload_buffer(id);
+                    self.follow_external_edit(path, old.as_deref());
+                }
                 Some(DiskState::ExternallyModified) => self.reload_buffer(id),
                 Some(DiskState::Conflict) => {
                     self.conflict = Some((
@@ -1246,8 +1276,10 @@ impl Controller {
         let Some(BufferKind::Text(doc)) = self.ws.buffer_mut(id) else {
             return;
         };
+        let mut reloaded_lines = None;
         match doc.reload_from_disk(&selection) {
             Ok(applied) => {
+                reloaded_lines = Some(doc.text().line_count());
                 let name = doc
                     .path()
                     .map(|p| p.display().to_string())
@@ -1263,6 +1295,11 @@ impl Controller {
             Err(e) => self
                 .ws
                 .set_status(Severity::Error, format!("reload failed: {e:?}")),
+        }
+        // Text from disk (an agent, `git checkout`) is not typed by the user: move the
+        // stats baseline so the next sync records no edit.
+        if let Some(lines) = reloaded_lines {
+            self.studio.set_line_baseline(id, lines);
         }
         self.sync();
         self.bump();
@@ -1810,6 +1847,12 @@ impl Controller {
             CommandId::OrgDemote => self.org_edit("org:demote"),
             CommandId::OpenVaultGraph => self.toggle_vault_graph(),
             CommandId::OpenOrgAgenda => self.open_org_agenda(),
+            CommandId::ToggleTerminal => self.toggle_terminal(),
+            CommandId::OpenProjects => self.open_projects(),
+            CommandId::ToggleAgentMode => self.toggle_sidebar_plugin("agent_studio"),
+            CommandId::ToggleAgentFollow => self.toggle_agent_follow(),
+            CommandId::OpenWrapped => self.toggle_sidebar_plugin("wrapped"),
+            CommandId::OpenPluginManager => self.toggle_sidebar_plugin("plugin_manager"),
             other => {
                 self.status(
                     Severity::Warning,
@@ -1876,8 +1919,137 @@ impl Controller {
                 }
                 true
             }
+            "terminal" | "term" => {
+                if arg.is_empty() {
+                    self.toggle_terminal();
+                } else if let Err(e) = self.terminal_open("", arg) {
+                    self.status(Severity::Error, format!("terminal: {e}"));
+                }
+                true
+            }
+            "projects" | "project" => {
+                if arg.is_empty() {
+                    self.open_projects();
+                } else {
+                    let path = self.resolve(arg);
+                    if let Err(e) = self.switch_project(&path.display().to_string()) {
+                        self.status(Severity::Error, format!("projects: {e}"));
+                    }
+                }
+                true
+            }
+            "agent" => {
+                match arg {
+                    "" => self.toggle_sidebar_plugin("agent_studio"),
+                    "follow" => self.toggle_agent_follow(),
+                    task => {
+                        if let Err(e) = self.agent_control("new_task", "", task) {
+                            self.status(Severity::Error, format!("agent: {e}"));
+                        }
+                    }
+                }
+                true
+            }
+            "wrapped" | "stats" => {
+                self.show_sidebar("wrapped");
+                if !arg.is_empty() {
+                    let action = zeile_protocol::Action::new(format!("wrap:period:{arg}"));
+                    self.plugin_action("wrapped", action);
+                }
+                true
+            }
+            "plugins" | "plugin" => {
+                let mut parts = arg.splitn(2, ' ');
+                match (parts.next().unwrap_or(""), parts.next().map(str::trim)) {
+                    ("", _) => self.toggle_sidebar_plugin("plugin_manager"),
+                    (action, Some(spec)) if !spec.is_empty() => {
+                        match self.plugin_manage(action, spec) {
+                            Ok(msg) => self.status(Severity::Info, msg),
+                            Err(e) => self.status(Severity::Error, format!("plugins: {e}")),
+                        }
+                    }
+                    _ => self.status(
+                        Severity::Warning,
+                        "usage: :plugins [install|update|remove|enable|disable NAME]",
+                    ),
+                }
+                true
+            }
             _ => false,
         }
+    }
+
+    /// Shows plugin `name` in the sidebar, or hides it when it is already there.
+    pub(crate) fn toggle_sidebar_plugin(&mut self, name: &str) {
+        if self.sidebar_plugin.as_deref() == Some(name) && !self.sidebar.is_empty() {
+            self.sidebar.clear();
+            self.sidebar_plugin = None;
+            self.bump();
+        } else {
+            if name == "projects" {
+                self.refresh_projects();
+            }
+            self.show_sidebar(name);
+        }
+    }
+
+    /// Text buffers with unsaved changes.
+    pub(crate) fn dirty_buffer_count(&self) -> usize {
+        self.dirty_buffers()
+    }
+
+    /// Replaces the service hub with one rooted at the current [`Self::root`].
+    pub(crate) fn rebuild_services(&mut self) {
+        self.hub.shutdown();
+        let slot = Arc::clone(&self.waker);
+        let waker: zeile_services::Waker = Arc::new(move || {
+            if let Some(w) = slot.lock().ok().and_then(|g| g.clone()) {
+                w();
+            }
+        });
+        self.hub = ServiceHub::new(ServiceHubConfig {
+            watch: self.opts.watch && !self.offline,
+            waker: Some(waker),
+            ..ServiceHubConfig::new(self.root.clone())
+        });
+    }
+
+    /// Forgets everything that belonged to the previous project: buffers, caches, git,
+    /// diagnostics, the vault, and pending requests. The keymap and theme stay.
+    pub(crate) fn reset_workspace_state(&mut self) {
+        let preset = self.ws.keymap().preset();
+        self.ws = Workspace::new();
+        self.set_keymap_preset(preset);
+        self.decorations.clear();
+        self.symbols.clear();
+        self.diagnostics.clear();
+        self.git_status.clear();
+        self.git_diffs.clear();
+        self.git_diff_requests.clear();
+        self.git_status_request = None;
+        self.plugin_buffers.clear();
+        self.synced.clear();
+        self.highlighted.clear();
+        self.viewports.clear();
+        self.source = None;
+        self.lsp_status = None;
+        self.lsp_started.clear();
+        self.pending_lsp = PendingLsp::default();
+        self.conflict = None;
+        self.outline_cursor = None;
+        self.vault_disk = VaultGraph::default();
+        self.agenda_disk.clear();
+        self.vault_request = None;
+        self.agenda_request = None;
+        self.knowledge_rev = self.knowledge_rev.wrapping_add(1);
+        self.knowledge_cache.replace(None);
+        self.fold_cycle.clear();
+        self.graph_buffer = None;
+        self.graph_doc = UiDocument::default();
+        self.last_session = None;
+        self.studio.reset_line_counts();
+        self.inputs_rev = self.inputs_rev.wrapping_add(1);
+        self.bump();
     }
 
     /// Switches the keymap home live and says so.
@@ -2274,6 +2446,15 @@ impl Controller {
                 | "theme"
                 | "themes"
                 | "keymap"
+                | "terminal"
+                | "term"
+                | "projects"
+                | "project"
+                | "agent"
+                | "wrapped"
+                | "stats"
+                | "plugins"
+                | "plugin"
         ) {
             return false;
         }
@@ -2343,7 +2524,17 @@ impl EditorHost for Controller {
             minimal_mode: self.minimal_mode && !self.zen_mode,
             zen_width: self.zen_width as f32,
             zen_hint: self.zen_hint(),
+            terminal_visible: self.studio.drawer.visible,
+            agent_following: self.studio.agent.follow_enabled,
         }
+    }
+
+    fn terminal_drawer(&self) -> Option<&zeile_ui_rune::TerminalDrawer> {
+        (self.studio.drawer.visible && !self.zen_mode).then_some(&self.studio.drawer)
+    }
+
+    fn agent_follow(&self) -> Option<&zeile_ui_rune::AgentFollowBanner> {
+        self.studio.banner.active.then_some(&self.studio.banner)
     }
 
     fn overlay(&self) -> Option<&UiOverlay> {
@@ -2407,6 +2598,7 @@ impl EditorHost for Controller {
         let before = self.version;
         self.process_replies();
         self.sync();
+        self.poll_studio(now_secs);
         if now_secs - self.last_reload_check >= HOT_RELOAD_INTERVAL {
             self.last_reload_check = now_secs;
             self.check_hot_reload();
@@ -2426,6 +2618,7 @@ impl EditorHost for Controller {
     }
 
     fn handle_key(&mut self, key: KeyInput) -> bool {
+        self.note_input();
         let used = if self.prompt.is_some() {
             self.prompt_key(key)
         } else if let Some(used) = self.quit_confirm_key(key) {
@@ -2473,6 +2666,11 @@ impl EditorHost for Controller {
             self.bump();
             return;
         }
+        if self.studio.drawer.visible && self.studio.drawer.focused {
+            self.studio.drawer.input.push_str(text);
+            self.bump();
+            return;
+        }
         if self.overlay_takes_text() {
             self.overlay_insert_text(text);
         } else if self.ws.mode() == Mode::CommandLine {
@@ -2490,6 +2688,7 @@ impl EditorHost for Controller {
     }
 
     fn command(&mut self, command: UiCommand) {
+        self.note_input();
         match command {
             UiCommand::FocusPane(p) => {
                 self.ws.focus_pane(p);
@@ -2535,6 +2734,20 @@ impl EditorHost for Controller {
                 self.decide_conflict(reload_from_disk);
             }
             UiCommand::QuitDecision { discard } => self.decide_quit(discard),
+            cmd @ (UiCommand::ToggleTerminal
+            | UiCommand::FocusTerminal
+            | UiCommand::BlurTerminal
+            | UiCommand::TerminalEdit(_)
+            | UiCommand::TerminalInput(_)
+            | UiCommand::TerminalInterrupt
+            | UiCommand::TerminalClear
+            | UiCommand::TerminalKill
+            | UiCommand::OpenTerminalError { .. }) => self.terminal_command(cmd),
+            UiCommand::ToggleAgentFollow => self.toggle_agent_follow(),
+            UiCommand::ToggleAgentMode => self.toggle_sidebar_plugin("agent_studio"),
+            UiCommand::OpenProjects => self.toggle_sidebar_plugin("projects"),
+            UiCommand::OpenWrapped => self.toggle_sidebar_plugin("wrapped"),
+            UiCommand::OpenPluginManager => self.toggle_sidebar_plugin("plugin_manager"),
         }
         self.note_focus();
         self.sync();

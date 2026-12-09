@@ -10,6 +10,7 @@ use zeile_core::{BufferId, ByteOffset, KeyInput, PaneId, ProjectionKind, Workspa
 use zeile_display::BufferDecorations;
 use zeile_protocol::{Action, UiDocument};
 
+use crate::terminal::{AgentFollowBanner, TerminalDrawer};
 use crate::theme::ThemePalette;
 
 /// A callback other threads run when new data is ready, waking the UI loop.
@@ -48,6 +49,16 @@ pub trait EditorHost: std::any::Any {
 
     /// The unsaved-changes confirmation shown after a vetoed window close, if any.
     fn quit_confirm(&self) -> Option<&QuitConfirm> {
+        None
+    }
+
+    /// The bottom terminal drawer, when the host has one.
+    fn terminal_drawer(&self) -> Option<&TerminalDrawer> {
+        None
+    }
+
+    /// The live agent-follow HUD and the lines it highlights, when following.
+    fn agent_follow(&self) -> Option<&AgentFollowBanner> {
         None
     }
 
@@ -175,6 +186,38 @@ pub enum UiCommand {
     QuitDecision {
         discard: bool,
     },
+    /// Show or hide the bottom terminal drawer.
+    ToggleTerminal,
+    /// Give the terminal prompt keyboard focus.
+    FocusTerminal,
+    /// Return keyboard focus from the terminal to the editor.
+    BlurTerminal,
+    /// Replace the line typed at the terminal prompt.
+    TerminalEdit(String),
+    /// Run a line in the terminal (Enter at the prompt).
+    TerminalInput(String),
+    /// Send `C-c` to the terminal.
+    TerminalInterrupt,
+    /// Clear the terminal scrollback.
+    TerminalClear,
+    /// Stop the terminal's process.
+    TerminalKill,
+    /// Open a `path:line[:col]` location printed in the terminal (`line` one-based).
+    OpenTerminalError {
+        path: String,
+        line: usize,
+        col: usize,
+    },
+    /// Toggle live follow of the active agent's edits.
+    ToggleAgentFollow,
+    /// Show or hide the Agent Studio panel.
+    ToggleAgentMode,
+    /// Open the project switcher.
+    OpenProjects,
+    /// Open Zeile Wrapped.
+    OpenWrapped,
+    /// Open the plugin manager.
+    OpenPluginManager,
 }
 
 /// Information for the top and bottom bars.
@@ -201,6 +244,10 @@ pub struct ChromeInfo {
     /// The key sequence that toggles zen mode in the active keymap, e.g. `space z` or
     /// `C-c z`; empty when it has none.
     pub zen_hint: String,
+    /// The bottom terminal drawer is open.
+    pub terminal_visible: bool,
+    /// The editor follows the active agent's edits.
+    pub agent_following: bool,
 }
 
 /// Cost of the last Morrow plugin run.

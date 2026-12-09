@@ -15,6 +15,7 @@ use crate::host::{
     CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, SidebarPanel, UiCommand, UiOverlay,
     UiWaker,
 };
+use crate::terminal::{AgentFollowBanner, TerminalDrawer};
 use crate::theme::ThemePalette;
 
 /// A host that edits a workspace directly and records every [`UiCommand`].
@@ -34,6 +35,8 @@ pub struct SimpleHost {
     theme_name: String,
     zen: bool,
     minimal: bool,
+    terminal: Option<TerminalDrawer>,
+    agent: Option<AgentFollowBanner>,
 }
 
 impl SimpleHost {
@@ -53,6 +56,24 @@ impl SimpleHost {
 
     pub fn set_decorations(&mut self, buffer: BufferId, decorations: BufferDecorations) {
         self.decorations.insert(buffer, decorations);
+        self.version += 1;
+    }
+
+    /// Shows (or with `None` removes) the bottom terminal drawer.
+    pub fn set_terminal(&mut self, drawer: Option<TerminalDrawer>) {
+        self.terminal = drawer;
+        self.version += 1;
+    }
+
+    /// The terminal drawer as the UI last edited it.
+    #[must_use]
+    pub fn terminal(&self) -> Option<&TerminalDrawer> {
+        self.terminal.as_ref()
+    }
+
+    /// Shows (or with `None` hides) the agent-follow HUD.
+    pub fn set_agent_follow(&mut self, banner: Option<AgentFollowBanner>) {
+        self.agent = banner;
         self.version += 1;
     }
 
@@ -156,6 +177,8 @@ impl EditorHost for SimpleHost {
             zen_mode: self.zen,
             minimal_mode: self.minimal,
             zen_width: 760.0,
+            terminal_visible: self.terminal.as_ref().is_some_and(|t| t.visible),
+            agent_following: self.agent.as_ref().is_some_and(|a| a.active),
             ..ChromeInfo::default()
         }
     }
@@ -178,6 +201,14 @@ impl EditorHost for SimpleHost {
 
     fn capability_prompt(&self) -> Option<&CapabilityPrompt> {
         self.capability.as_ref()
+    }
+
+    fn terminal_drawer(&self) -> Option<&TerminalDrawer> {
+        self.terminal.as_ref().filter(|t| t.visible)
+    }
+
+    fn agent_follow(&self) -> Option<&AgentFollowBanner> {
+        self.agent.as_ref().filter(|a| a.active)
     }
 
     fn conflict(&self) -> Option<&ConflictBanner> {
@@ -246,6 +277,36 @@ impl EditorHost for SimpleHost {
             UiCommand::OverlayClose | UiCommand::OverlayPick(_) => self.overlay = None,
             UiCommand::CapabilityDecision { .. } => self.capability = None,
             UiCommand::ConflictDecision { .. } => self.conflict = None,
+            UiCommand::ToggleTerminal => {
+                let t = self.terminal.get_or_insert_with(TerminalDrawer::default);
+                t.visible = !t.visible;
+                t.focused = t.visible;
+            }
+            UiCommand::FocusTerminal => {
+                if let Some(t) = &mut self.terminal {
+                    t.focused = t.visible;
+                }
+            }
+            UiCommand::BlurTerminal => {
+                if let Some(t) = &mut self.terminal {
+                    t.focused = false;
+                }
+            }
+            UiCommand::TerminalEdit(input) => {
+                if let Some(t) = &mut self.terminal {
+                    t.input = input;
+                }
+            }
+            UiCommand::TerminalInput(_) => {
+                if let Some(t) = &mut self.terminal {
+                    t.input.clear();
+                }
+            }
+            UiCommand::ToggleAgentFollow => {
+                if let Some(a) = &mut self.agent {
+                    a.active = !a.active;
+                }
+            }
             _ => {}
         }
         self.version += 1;

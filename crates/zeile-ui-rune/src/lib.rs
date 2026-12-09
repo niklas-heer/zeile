@@ -17,6 +17,7 @@ mod pane;
 mod panel;
 mod simple;
 mod state;
+mod terminal;
 mod theme;
 mod view;
 
@@ -29,6 +30,10 @@ pub use host::{
 pub use keys::key_inputs;
 pub use simple::SimpleHost;
 pub use state::UiState;
+pub use terminal::{
+    AgentFollowBanner, TERMINAL_DRAWER_H, TerminalDrawer, TerminalDrawerError, TerminalDrawerLine,
+    TerminalDrawerSnapshot, TerminalSpan, terminal_key,
+};
 pub use theme::ThemePalette;
 
 use rune::{App, AppSpec, CloseResponse, Ime, KeyEvent, QuitResponse, Tx};
@@ -50,6 +55,7 @@ scene_slots!(
     0 => scene_0, 1 => scene_1, 2 => scene_2, 3 => scene_3,
     4 => scene_4, 5 => scene_5, 6 => scene_6, 7 => scene_7,
     8 => scene_8, 9 => scene_9, 10 => scene_10, 11 => scene_11,
+    12 => scene_12, 13 => scene_13, 14 => scene_14, 15 => scene_15,
 );
 
 fn apply_scene_slot(s: &mut UiState, idx: usize) {
@@ -120,7 +126,14 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     for (pane, lines) in s.take_visible() {
         s.host.visible_lines(pane, lines);
     }
-    let changed = s.host.poll(now);
+    let mut changed = s.host.poll(now);
+    // The focused terminal caret and the following agent's dot blink: repaint on each flip.
+    let blinking = s.host.terminal_drawer().is_some_and(|d| d.focused)
+        || s.host.agent_follow().is_some_and(|a| a.active);
+    if blinking && state::blink_phase(now) != state::blink_phase(s.now.get()) {
+        changed = true;
+    }
+    s.now.set(now);
     follow_caret(s, tx);
     if s.host.quit_requested() {
         tx.quit();
@@ -135,7 +148,15 @@ fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     let mut used = false;
     for k in keys {
-        used |= s.host.handle_key(k);
+        // While the terminal prompt has focus it owns typing; chords it does not claim
+        // (such as the drawer toggle) still reach the editor.
+        let routed = s.host.terminal_drawer().and_then(|d| terminal_key(d, k));
+        if let Some(cmd) = routed {
+            s.host.command(cmd);
+            used = true;
+        } else {
+            used |= s.host.handle_key(k);
+        }
     }
     follow_caret(s, tx);
     if s.host.quit_requested() {

@@ -47,6 +47,22 @@ fn wants_commit_message(action: &Action) -> bool {
     action.name == "git:commit" && action.text_arg.trim().is_empty()
 }
 
+/// Actions that ask the host for a line of text first (`int_arg: 1`, no `text_arg`), as
+/// `(action to send back, prompt title, input label)`.
+fn wants_text_prompt(action: &Action) -> Option<(&'static str, &'static str, &'static str)> {
+    let empty = action.text_arg.trim().is_empty();
+    match action.name.as_str() {
+        "term:run" if empty => Some(("term:run", "Run in terminal", "Command")),
+        "agent:new_task" if empty => Some(("agent:new_task", "New agent task", "Task")),
+        "pm:install_prompt" => Some((
+            "pm:install",
+            "Install plugin or theme from GitHub",
+            "owner/repo",
+        )),
+        _ => None,
+    }
+}
+
 /// Validates one plugin run's edits to a buffer as a single change set: in bounds, on char
 /// boundaries, and non-overlapping, so they apply together against the snapshot.
 fn edit_batch(text: &DocumentText, mut edits: Vec<Edit>) -> Result<ChangeSet, String> {
@@ -162,6 +178,7 @@ impl Controller {
         let knowledge = self.knowledge();
         snap.vault_graph_json.clone_from(&knowledge.graph_json);
         snap.org_agenda_json.clone_from(&knowledge.agenda_json);
+        self.fill_studio_snapshot(&mut snap);
         snap
     }
 
@@ -328,9 +345,9 @@ impl Controller {
 
     fn set_sidebar_panel(&mut self, name: &str, view: &PluginView) {
         // Without a pane showing the plugin's buffer, its lines go into the sidebar too.
-        // The note plugins' panels already list the same entries, so they skip them.
-        let rich_panel = matches!(name, crate::notes::ORG_PLUGIN | crate::notes::VAULT_PLUGIN)
-            && !view.panel.nodes.is_empty();
+        // A plugin that draws a panel already shows its content there, so the plain
+        // lines would only repeat it below.
+        let rich_panel = !view.panel.nodes.is_empty();
         let with_lines = !rich_panel
             && !self
                 .plugin_buffer(name)
@@ -453,11 +470,13 @@ impl Controller {
 
     /// A key pressed in a plugin's generated buffer with the cursor on `line`.
     pub(crate) fn plugin_key(&mut self, plugin: &str, key: &str, line: usize) {
-        if self
-            .resolved_key_action(plugin, key, line)
-            .is_some_and(|a| wants_commit_message(&a))
-        {
+        let resolved = self.resolved_key_action(plugin, key, line);
+        if resolved.as_ref().is_some_and(wants_commit_message) {
             self.open_commit_prompt(plugin);
+            return;
+        }
+        if let Some((action, title, label)) = resolved.as_ref().and_then(wants_text_prompt) {
+            self.open_plugin_text_prompt(plugin, action, title, label);
             return;
         }
         let snap_rev = self.source_revision();
@@ -474,6 +493,10 @@ impl Controller {
         }
         if wants_commit_message(&action) {
             self.open_commit_prompt(plugin);
+            return;
+        }
+        if let Some((name, title, label)) = wants_text_prompt(&action) {
+            self.open_plugin_text_prompt(plugin, name, title, label);
             return;
         }
         let snap_rev = self.source_revision();
@@ -494,6 +517,7 @@ impl Controller {
         snap_rev: Option<(BufferId, Revision)>,
     ) {
         let mut queue: VecDeque<WorkRequest> = VecDeque::new();
+        self.record_plugin_activity(plugin);
         let mut dirty = self.apply_result(plugin, result, snap_rev, &mut queue);
         let mut ran = 0;
         while let Some(req) = queue.pop_front() {
@@ -677,6 +701,38 @@ impl Controller {
             }
             QueuedWrite::GitCommit { message } => {
                 self.hub.git_commit(&message);
+            }
+            QueuedWrite::TerminalOpen { cwd, command } => {
+                if let Err(e) = self.terminal_open(&cwd, &command) {
+                    self.status(Severity::Error, format!("plugin {plugin}: terminal: {e}"));
+                }
+                self.studio_changed();
+            }
+            QueuedWrite::TerminalSend { input } => {
+                if let Err(e) = self.terminal_send(&input) {
+                    self.status(Severity::Error, format!("plugin {plugin}: terminal: {e}"));
+                }
+                self.studio_changed();
+            }
+            QueuedWrite::SwitchProject { path } => {
+                if let Err(e) = self.switch_project(&path) {
+                    self.status(Severity::Error, format!("plugin {plugin}: {e}"));
+                }
+            }
+            QueuedWrite::AgentControl {
+                action,
+                task_id,
+                payload,
+            } => {
+                if let Err(e) = self.agent_control(&action, &task_id, &payload) {
+                    self.status(Severity::Error, format!("plugin {plugin}: agent: {e}"));
+                }
+            }
+            QueuedWrite::PluginManage { action, spec } => {
+                match self.plugin_manage(&action, &spec) {
+                    Ok(msg) => self.status(Severity::Info, msg),
+                    Err(e) => self.status(Severity::Error, format!("plugin {plugin}: {e}")),
+                }
             }
         }
     }

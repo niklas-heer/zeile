@@ -15,6 +15,48 @@ use crate::controller::Controller;
 pub(crate) const FALLBACK_DARK: &str = "zeile-dark";
 pub(crate) const FALLBACK_LIGHT: &str = "zeile-light";
 
+/// Catalog id of the live Omarchy system theme.
+pub(crate) const OMARCHY_ID: &str = "omarchy";
+/// Config value that follows the system: Omarchy when detected, else Zeile Dark.
+pub(crate) const AUTO_THEME: &str = "auto";
+
+/// Whether a configured theme name asks for the system theme.
+pub(crate) fn wants_omarchy(name: &str) -> bool {
+    let n = name.trim();
+    n.eq_ignore_ascii_case(OMARCHY_ID) || n.eq_ignore_ascii_case(AUTO_THEME)
+}
+
+/// `tokyo-night` → `Tokyo Night`.
+pub(crate) fn title_case(slug: &str) -> String {
+    display_name(slug)
+}
+
+/// The detected Omarchy theme as a catalog palette (`omarchy`, family `Omarchy`).
+pub(crate) fn omarchy_palette(om: &zeile_services::OmarchyTheme) -> DisplayPalette {
+    DisplayPalette {
+        id: OMARCHY_ID.to_owned(),
+        name: format!("Omarchy ({})", title_case(&om.name)),
+        family: "Omarchy".to_owned(),
+        is_light: om.is_light,
+        bg: om.bg.clone(),
+        bg_elevated: om.bg_elevated.clone(),
+        bg_panel: om.bg_panel.clone(),
+        bg_selection: om.bg_selection.clone(),
+        border: om.border.clone(),
+        fg: om.fg.clone(),
+        fg_muted: om.fg_muted.clone(),
+        accent: om.accent.clone(),
+        caret: om.caret.clone(),
+        green: om.green.clone(),
+        yellow: om.yellow.clone(),
+        red: om.red.clone(),
+        blue: om.blue.clone(),
+        purple: om.purple.clone(),
+        cyan: om.cyan.clone(),
+        orange: om.orange.clone(),
+    }
+}
+
 /// Where each custom theme came from, and the files that failed to load.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CustomThemes {
@@ -77,9 +119,13 @@ pub(crate) fn palette_from_def(def: &ThemeDef) -> DisplayPalette {
 pub(crate) fn build_catalog(
     config: &EditorConfig,
     themes_dir: Option<&std::path::Path>,
+    omarchy: Option<&zeile_services::OmarchyTheme>,
 ) -> (ThemeCatalog, CustomThemes) {
     let mut catalog = ThemeCatalog::new();
     let mut custom = CustomThemes::default();
+    if let Some(om) = omarchy {
+        catalog.register_custom(omarchy_palette(om));
+    }
     if let Some(dir) = themes_dir {
         let report = load_themes_dir(dir);
         for loaded in report.themes {
@@ -135,11 +181,31 @@ impl Controller {
     /// configured theme (falling back to Zeile Dark or Light with a warning).
     pub(crate) fn apply_theme_config(&mut self, config: &EditorConfig) {
         self.dismiss_theme_picker();
-        let (catalog, custom) = build_catalog(config, self.opts.themes_dir.as_deref());
+        let (catalog, custom) = build_catalog(
+            config,
+            self.opts.themes_dir.as_deref(),
+            self.studio.omarchy.as_ref(),
+        );
         self.themes = catalog;
         let errors = custom.errors.len();
         self.custom_themes = custom;
-        if !self.set_theme(&config.theme) {
+        let has_omarchy = self.studio.omarchy.is_some();
+        let wanted = if config.theme.trim().eq_ignore_ascii_case(AUTO_THEME) {
+            if has_omarchy {
+                OMARCHY_ID
+            } else {
+                FALLBACK_DARK
+            }
+        } else {
+            config.theme.as_str()
+        };
+        if wanted.eq_ignore_ascii_case(OMARCHY_ID) && !has_omarchy {
+            self.set_theme(FALLBACK_DARK);
+            self.ws.set_status(
+                Severity::Warning,
+                format!("config: no Omarchy theme detected, using {FALLBACK_DARK}"),
+            );
+        } else if !self.set_theme(wanted) {
             let fallback = if config.theme.to_ascii_lowercase().contains("light") {
                 FALLBACK_LIGHT
             } else {
@@ -185,7 +251,7 @@ mod tests {
             ],
             ..EditorConfig::default()
         };
-        let (catalog, custom) = build_catalog(&cfg, None);
+        let (catalog, custom) = build_catalog(&cfg, None, None);
         assert!(catalog.is_custom("midnight"));
         assert_eq!(catalog.get("midnight").unwrap().accent, "#ff9e64");
         assert_eq!(custom.inline, ["midnight"]);

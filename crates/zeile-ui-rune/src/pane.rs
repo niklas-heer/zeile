@@ -505,18 +505,36 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
         } else {
             t.dim
         });
-    let bg = if spec.is_active && focused {
+    // A line the followed agent just edited: a soft accent wash and a glowing left edge.
+    let agent_edit = s.host.agent_follow().is_some_and(|b| {
+        s.host
+            .workspace()
+            .pane(pane_id)
+            .is_some_and(|p| b.highlights(p.buffer_id, spec.source_line))
+    });
+    let bg = if agent_edit {
+        t.accent.alpha(if t.dark { 0.13 } else { 0.10 })
+    } else if spec.is_active && focused {
         t.active_row
     } else {
         t.bg
     };
     let text_x = s.code_text_x();
     let mut r = row().w_full().h(LINE_H).center_y().fill(bg).clip_x();
+    let mark = if agent_edit {
+        el().w(3.0)
+            .h(LINE_H)
+            .radius(1.5)
+            .fill(t.accent)
+            .shadow(0.0, 10.0, t.accent.alpha(0.75))
+    } else {
+        el().w(3.0).h(LINE_H - 6.0).radius(1.5).fill(mark_color)
+    };
     r = if s.zen.get() {
         r.child(el().w(text_x).shrink_by(0.0))
     } else {
         r.child(el().w(4.0))
-            .child(el().w(3.0).h(LINE_H - 6.0).radius(1.5).fill(mark_color))
+            .child(mark)
             .child(el().w(MARK_W - 7.0))
             .child(row().w(GUTTER_W).justify_end().child(number))
             .child(el().w(TEXT_GAP))

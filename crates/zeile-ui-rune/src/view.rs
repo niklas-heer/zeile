@@ -15,6 +15,7 @@ use crate::overlay::{capability_modal, pending_infobox, quit_modal, render_overl
 use crate::pane::{body_key, render_pane, scroll_key};
 use crate::panel::render_document;
 use crate::state::UiState;
+use crate::terminal::{TERMINAL_DRAWER_H, agent_follow_hud, terminal_drawer};
 use crate::theme::Theme;
 
 /// Rune's `view` callback.
@@ -45,8 +46,13 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             43.0
         };
         let status = if chrome.zen_mode { 64.0 } else { 33.0 };
+        let drawer = if !chrome.zen_mode && s.host.terminal_drawer().is_some() {
+            TERMINAL_DRAWER_H + 8.0
+        } else {
+            0.0
+        };
         let w = win_w - 16.0 - if sidebar { SIDEBAR_W + 8.0 } else { 0.0 };
-        let h = win_h - top - status - 16.0 - if chrome.zen_mode { 0.0 } else { 33.0 };
+        let h = win_h - top - status - drawer - 16.0 - if chrome.zen_mode { 0.0 } else { 33.0 };
         let mut sizes = Vec::new();
         estimate_panes(ws.layout().root(), w, h, &mut sizes);
         for (pane, size) in sizes {
@@ -58,16 +64,31 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             }
         }
     }
-    let mut root = col().key("root").w_full().h_full().fill(t.bg);
+    let mut root = col()
+        .key("root")
+        .w_full()
+        .h_full()
+        .fill(t.bg)
+        .animate_layout();
     if chrome.zen_mode {
         root = root.child(zen_body(s, &t, &chrome));
     } else {
+        // The agent HUD floats over the top-right of the editor canvas, frosted so the
+        // code under it stays legible.
+        let hud = s
+            .host
+            .agent_follow()
+            .filter(|b| b.active)
+            .map(|b| agent_follow_hud(&t, b, s.blink_on()));
         let panes = row()
             .key("panes")
             .grow(1.0)
             .min_w(0.0)
             .h_full()
-            .child(split(s, &t, ws.layout().root()));
+            .animate_layout()
+            .child(split(s, &t, ws.layout().root()))
+            .children(hud);
+        let drawer = s.host.terminal_drawer().filter(|d| d.visible);
         let mut body = row()
             .key("body")
             .w_full()
@@ -75,6 +96,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             .min_h(0.0)
             .padding(8.0)
             .gap(8.0)
+            .animate_layout()
             .child(panes);
         if !s.host.sidebar().is_empty() {
             body = body.child(sidebar(s, &t));
@@ -85,7 +107,19 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         if let Some(c) = s.host.conflict() {
             root = root.child(conflict_banner(&t, &c.path));
         }
-        root = root.child(body).child(status_bar(s, &t));
+        root = root.child(body);
+        if let Some(d) = drawer {
+            root = root.child(
+                col()
+                    .key("terminal-dock")
+                    .w_full()
+                    .px(8.0)
+                    .pb(8.0)
+                    .animate_layout()
+                    .child(terminal_drawer(&t, d, s.blink_on())),
+            );
+        }
+        root = root.child(status_bar(s, &t));
     }
     let overlay = s.host.overlay();
     if let Some(o) = overlay {
@@ -114,7 +148,12 @@ fn zen_body(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         780.0
     }
     .clamp(ZEN_MIN_W, ZEN_MAX_W);
-    let mut body = col().key("zen").w_full().grow(1.0).min_h(0.0);
+    let mut body = col()
+        .key("zen")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .animate_layout();
     // A dirty buffer changed on disk: never hide that decision behind the quiet page.
     if let Some(c) = s.host.conflict() {
         body = body.child(conflict_banner(t, &c.path));
@@ -190,7 +229,7 @@ fn zen_body(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
                         .fill(t.surface.alpha(0.94))
                         .border(1.0, t.border)
                         .transition(Transition::opacity())
-                        .child(mode_pill(t, ws.mode()))
+                        .child(mode_pill(t, ws.mode(), terminal_focused(s)))
                         .child(m),
                 ),
         );
@@ -273,8 +312,17 @@ fn split(s: &UiState, t: &Theme, node: &SplitNode) -> El {
     }
 }
 
-fn mode_pill(t: &Theme, mode: Mode) -> El {
+/// Whether keys go to the terminal drawer's prompt rather than the editor.
+fn terminal_focused(s: &UiState) -> bool {
+    s.host
+        .terminal_drawer()
+        .is_some_and(|d| d.visible && d.focused)
+}
+
+/// The bottom-left mode pill; `TERMINAL` while the drawer has the keyboard.
+fn mode_pill(t: &Theme, mode: Mode, terminal: bool) -> El {
     let (label, color, on) = match mode {
+        _ if terminal => ("TERMINAL", t.success, t.on_success),
         Mode::Normal => ("NORMAL", t.accent, t.on_accent),
         Mode::Insert => ("INSERT", t.success, t.on_success),
         Mode::Select => ("SELECT", t.warning, t.on_warning),
@@ -415,6 +463,35 @@ fn top_bar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
             graph_open,
             UiCommand::OpenVaultGraph,
         ))
+        .child(el().w(1.0).h(16.0).mx(3.0).fill(t.border))
+        // The workbench: terminal, agents, and projects. Wrapped and the plugin manager
+        // live one keystroke away in the palette.
+        .child(bar_button(
+            t,
+            "btn-terminal",
+            "Terminal",
+            chrome.terminal_visible,
+            UiCommand::ToggleTerminal,
+        ))
+        .child(bar_button(
+            t,
+            "btn-agent",
+            if chrome.agent_following {
+                "● Agent"
+            } else {
+                "Agent"
+            },
+            open("agent_studio") || chrome.agent_following,
+            UiCommand::ToggleAgentMode,
+        ))
+        .child(bar_button(
+            t,
+            "btn-projects",
+            "Projects",
+            open("projects"),
+            UiCommand::OpenProjects,
+        ))
+        .child(el().w(1.0).h(16.0).mx(3.0).fill(t.border))
         .child(bar_button(
             t,
             "btn-zen",
@@ -422,7 +499,6 @@ fn top_bar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
             chrome.zen_mode,
             UiCommand::ToggleZen,
         ))
-        .child(el().w(1.0).h(16.0).mx(3.0).fill(t.border))
         .child(bar_button(
             t,
             "btn-inspect",
@@ -432,24 +508,10 @@ fn top_bar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         ))
         .child(bar_button(
             t,
-            "btn-themes",
-            "Themes",
-            matches!(s.host.overlay(), Some(UiOverlay::ThemePicker(_))),
-            UiCommand::OpenThemePicker,
-        ))
-        .child(bar_button(
-            t,
             "btn-palette",
             "Palette",
-            false,
+            matches!(s.host.overlay(), Some(UiOverlay::Picker(_))),
             UiCommand::OpenCommandPalette,
-        ))
-        .child(bar_button(
-            t,
-            "btn-reload",
-            "Reload",
-            false,
-            UiCommand::ReloadPlugins,
         ));
     col()
         .key("top-bar-wrap")
@@ -537,6 +599,7 @@ fn sidebar(s: &UiState, t: &Theme) -> El {
         .border(1.0, t.border)
         .clip_rounded(8.0)
         .scroll(ScrollSpec::default())
+        .animate_layout()
         .transition(Transition::opacity())
         .child(panels)
 }
@@ -608,7 +671,7 @@ fn status_left(s: &UiState, t: &Theme) -> El {
         .min_w(0.0)
         .gap(8.0)
         .center_y()
-        .child(mode_pill(t, ws.mode()))
+        .child(mode_pill(t, ws.mode(), terminal_focused(s)))
         .child(
             el().key("keymap-badge")
                 .px(7.0)

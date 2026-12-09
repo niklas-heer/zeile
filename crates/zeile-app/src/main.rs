@@ -2,10 +2,11 @@
 //! `zeile [files_or_dir...]`: the Zeile editor.
 //!
 //! With no arguments Zeile restores the last session for the current directory, or opens a
-//! welcome workspace. `--snap PATH --scene NAME` renders a scene headlessly (Rune's own
-//! flags); scenes are `code`, `markdown`, `git`, `palette`, `stress`, `themes`,
-//! `inspector`, `org`, `graph`, and `zen`.
+//! welcome workspace. `zeile init|plugin|theme|stats|projects|doctor` run headless
+//! subcommands (see [`cli`]). `--snap PATH --scene NAME` renders a scene headlessly
+//! (Rune's own flags); see [`scenes::SCENES`] for the names.
 
+mod cli;
 mod controller;
 mod convert;
 mod inspector;
@@ -14,6 +15,7 @@ mod overlay;
 mod plugins;
 mod scenes;
 mod session;
+mod studio;
 #[cfg(test)]
 mod tests;
 mod themes;
@@ -25,9 +27,11 @@ use zeile_ui_rune::LaunchSpec;
 
 const USAGE: &str = "\
 usage: zeile [FILE|DIR]...
+       zeile COMMAND [ARGS] [--json]
 
 Opens files (or a directory as the workspace root). Without arguments, restores the last
-session for the current directory or opens a welcome workspace.
+session for the current directory or opens a welcome workspace. To open a file named like
+a command, write `./doctor`.
 
 Options:
   -V, --version          print the version
@@ -43,6 +47,9 @@ Options:
                            org        a rich Org roadmap with the Morrow agenda
                            graph      a 9-note vault with the native knowledge graph
                            zen        distraction-free zen mode on a Markdown note
+                           agent      Agent Studio following a live agent edit
+                           terminal   the terminal drawer with clickable test errors
+                           wrapped    your year in Zeile: hours, languages, projects
 ";
 
 fn main() {
@@ -52,8 +59,11 @@ fn main() {
         return;
     }
     if raw.iter().any(|a| a == "-h" || a == "--help") {
-        print!("{USAGE}");
+        print!("{USAGE}\n{}", cli::SUBCOMMAND_USAGE);
         return;
+    }
+    if let Some(code) = cli::run(&raw) {
+        std::process::exit(code);
     }
     let scripted = raw
         .iter()
@@ -69,6 +79,9 @@ fn main() {
         [dir] if dir.is_dir() => (dir.clone(), Vec::new()),
         _ => (cwd, args.into_iter().filter(|p| !p.is_dir()).collect()),
     };
+    // `/tmp` is `/private/tmp` on macOS: use the real path so sessions and `repot`
+    // project paths agree with the workspace root.
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
     let opts = if scripted {
         ControllerOptions::isolated(&root)
     } else {

@@ -9,9 +9,10 @@ use zeile_core::{
 };
 use zeile_protocol::{Action, Face, GraphEdge, GraphNode, NodeKind, UiDocument, UiNode};
 use zeile_ui_rune::{
-    EditorHost, KeymapPickerOverlay, KeymapRow, LaunchSpec, PickerKind, PickerOverlay, PickerRow,
-    SidebarPanel, SimpleHost, ThemePalette, ThemePickerOverlay, ThemeRow, UiCommand, UiOverlay,
-    UiState,
+    AgentFollowBanner, EditorHost, KeymapPickerOverlay, KeymapRow, LaunchSpec, PickerKind,
+    PickerOverlay, PickerRow, SidebarPanel, SimpleHost, TerminalDrawer, TerminalDrawerError,
+    TerminalDrawerLine, TerminalDrawerSnapshot, TerminalSpan, ThemePalette, ThemePickerOverlay,
+    ThemeRow, UiCommand, UiOverlay, UiState,
 };
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
@@ -609,4 +610,256 @@ fn zen_mode_hides_the_chrome() {
         rt.find("status-bar").is_some(),
         "minimal keeps the status bar"
     );
+}
+
+fn rect_of(rt: &Runtime<UiState>, key: &str) -> [f32; 4] {
+    rt.elements()
+        .iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .map(|e| e.rect)
+        .unwrap_or_else(|| panic!("{key} is laid out"))
+}
+
+#[test]
+fn hero_cards_and_sparklines_render_and_click_through() {
+    let open = Action::new("wrap:period:year");
+    let doc = UiDocument {
+        roots: vec![0],
+        nodes: vec![
+            UiNode {
+                children: vec![1, 2, 3, 4],
+                ..UiNode::new("root", NodeKind::Col)
+            },
+            UiNode::hero_card(
+                "hero",
+                "Your Year Wrapped",
+                "412h 5m · 18.4k lines · 12-day streak",
+                Face::Accent,
+            )
+            .with_action(open.clone()),
+            UiNode::sparkline(
+                "spark",
+                "Last 14 days",
+                vec![0, 3, -2, 40, 12, i64::MAX, 7],
+                "avg 1h 2m/day",
+                Face::Accent,
+            ),
+            UiNode::sparkline("empty", "Nothing yet", Vec::new(), "", Face::Muted),
+            UiNode::hero_card("static", "No action", "", Face::Success),
+        ],
+        ..UiDocument::default()
+    };
+    for palette in [themed("tokyo-night"), themed("catppuccin-latte")] {
+        let mut host = SimpleHost::new(Workspace::with_text(RUST));
+        host.set_theme(palette, "Theme");
+        host.set_sidebar(vec![SidebarPanel {
+            plugin: "wrapped".into(),
+            title: "Wrapped".into(),
+            document: doc.clone(),
+        }]);
+        let mut rt = runtime(host);
+        rt.frame(2.0 / 60.0);
+        let [sx, _, sw, _] = rect_of(&rt, "sidebar");
+        for key in [
+            "wrapped:hero",
+            "wrapped:spark",
+            "wrapped:empty",
+            "wrapped:static",
+        ] {
+            let [x, _, w, h] = rect_of(&rt, key);
+            assert!(h > 0.0, "{key} has height");
+            assert!(x + w <= sx + sw + 0.5, "{key} stays inside the sidebar");
+        }
+        // The sparkline is a real chart, taller than a text row.
+        assert!(rect_of(&rt, "wrapped:spark")[3] >= 44.0);
+        rt.click("wrapped:hero");
+        rt.frame(1.0 / 60.0);
+        let clicked = self::host(&rt).commands().iter().any(|c| {
+            matches!(c, UiCommand::PluginAction { plugin, action } if plugin == "wrapped" && *action == open)
+        });
+        assert!(clicked, "commands: {:?}", self::host(&rt).commands());
+    }
+}
+
+fn sample_drawer() -> TerminalDrawer {
+    TerminalDrawer {
+        visible: true,
+        focused: true,
+        input: String::new(),
+        snapshot: TerminalDrawerSnapshot {
+            shell: "zsh".into(),
+            cwd: "~/zeile".into(),
+            running: false,
+            exit_code: Some(101),
+            lines: vec![
+                TerminalDrawerLine {
+                    text: "$ cargo test".into(),
+                    spans: Vec::new(),
+                },
+                TerminalDrawerLine {
+                    text: "error[E0308]: mismatched types".into(),
+                    spans: vec![TerminalSpan {
+                        start: 0,
+                        end: 5,
+                        fg: "red".into(),
+                        bold: true,
+                    }],
+                },
+                TerminalDrawerLine {
+                    text: "  --> src/config.rs:42:9".into(),
+                    spans: vec![TerminalSpan {
+                        start: 6,
+                        end: 99,
+                        fg: "bright_blue".into(),
+                        bold: false,
+                    }],
+                },
+            ],
+            detected_errors: vec![TerminalDrawerError {
+                path: "src/config.rs".into(),
+                line: 42,
+                col: 9,
+                text: "mismatched types".into(),
+            }],
+        },
+    }
+}
+
+#[test]
+fn terminal_drawer_renders_types_runs_and_opens_errors() {
+    let mut host = SimpleHost::new(Workspace::with_text(RUST));
+    host.set_terminal(Some(sample_drawer()));
+    let mut rt = runtime(host);
+    rt.frame(2.0 / 60.0);
+    for key in [
+        "terminal-drawer",
+        "term-header",
+        "term-clear",
+        "term-kill",
+        "term-close",
+        "term-line-0",
+        "term-line-2",
+        "term-error-0",
+        "term-prompt",
+    ] {
+        assert!(rt.find(key).is_some(), "{key} is laid out");
+    }
+    // The drawer docks under the editor and above the status bar, inside the window.
+    let [_, y, _, h] = rect_of(&rt, "terminal-drawer");
+    assert!(y > 100.0 && y + h <= SIZE.1, "drawer at {y}+{h}");
+
+    // Typing goes to the focused prompt, not the buffer; Enter runs it.
+    let before = active_text(&rt);
+    type_text(&mut rt, "ls -la");
+    assert_eq!(
+        self::host(&rt).terminal().map(|d| d.input.as_str()),
+        Some("ls -la")
+    );
+    assert_eq!(active_text(&rt), before, "the buffer is untouched");
+    press(&mut rt, Key::Backspace);
+    press(&mut rt, Key::Enter);
+    assert!(
+        self::host(&rt)
+            .commands()
+            .contains(&UiCommand::TerminalInput("ls -l".into())),
+        "{:?}",
+        self::host(&rt).commands()
+    );
+    assert_eq!(
+        self::host(&rt).terminal().map(|d| d.input.as_str()),
+        Some("")
+    );
+
+    // Ctrl-C interrupts.
+    rt.key(KeyEvent {
+        key: Key::Text("c".into()),
+        mods: Mods {
+            ctrl: true,
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        self::host(&rt)
+            .commands()
+            .contains(&UiCommand::TerminalInterrupt)
+    );
+
+    // Esc hands the keys back to the editor; clicking the drawer takes them again.
+    press(&mut rt, Key::Escape);
+    assert_eq!(self::host(&rt).terminal().map(|d| d.focused), Some(false));
+    type_text(&mut rt, "x");
+    assert_eq!(
+        self::host(&rt).terminal().map(|d| d.input.as_str()),
+        Some("")
+    );
+    rt.click("term-line-1");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(self::host(&rt).terminal().map(|d| d.focused), Some(true));
+
+    // An error pill opens its location.
+    rt.click("term-error-0");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        self::host(&rt)
+            .commands()
+            .contains(&UiCommand::OpenTerminalError {
+                path: "src/config.rs".into(),
+                line: 42,
+                col: 9,
+            }),
+        "{:?}",
+        self::host(&rt).commands()
+    );
+
+    // Close hides it.
+    rt.click("term-close");
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("terminal-drawer").is_none());
+}
+
+#[test]
+fn agent_follow_hud_and_highlighted_rows_render() {
+    let mut host = SimpleHost::new(Workspace::with_text(RUST));
+    let buffer = host.workspace().active_pane().buffer_id;
+    host.set_agent_follow(Some(AgentFollowBanner {
+        active: true,
+        task_title: "Refactor config parser".into(),
+        agent_name: "claude".into(),
+        project: "zeile".into(),
+        summary: "+24 -6 · Following live".into(),
+        highlighted_lines: vec![1, 2],
+        buffer: Some(buffer),
+    }));
+    let mut rt = runtime(host);
+    rt.frame(2.0 / 60.0);
+    for key in [
+        "agent-hud",
+        "agent-hud-task",
+        "agent-hud-summary",
+        "agent-hud-pause",
+    ] {
+        assert!(rt.find(key).is_some(), "{key} is laid out");
+    }
+    // The HUD floats inside the editor panes, near the top right.
+    let [hx, hy, hw, _] = rect_of(&rt, "agent-hud");
+    assert!(hx + hw <= SIZE.0 && hx > SIZE.0 / 3.0, "HUD x {hx}+{hw}");
+    assert!(hy < SIZE.1 / 3.0, "HUD y {hy}");
+    assert!(
+        self::host(&rt)
+            .agent_follow()
+            .is_some_and(|b| b.highlights(buffer, 2))
+    );
+
+    rt.click("agent-hud-pause");
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        self::host(&rt)
+            .commands()
+            .contains(&UiCommand::ToggleAgentFollow)
+    );
+    assert!(rt.find("agent-hud").is_none(), "pausing hides the HUD");
 }

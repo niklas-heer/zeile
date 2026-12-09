@@ -76,6 +76,8 @@ pub struct UiState {
     pane_bodies: RefCell<HashMap<PaneId, [f32; 2]>>,
     /// Knowledge graph node positions by id, per canvas, with the key they were laid out for.
     graph_layouts: RefCell<HashMap<String, (u64, Rc<GraphPositions>)>>,
+    /// Seconds of the last poll; drives the terminal caret and the agent HUD pulse.
+    pub(crate) now: Cell<f64>,
 }
 
 impl UiState {
@@ -98,7 +100,13 @@ impl UiState {
             zen: Cell::new(false),
             pane_bodies: RefCell::new(HashMap::new()),
             graph_layouts: RefCell::new(HashMap::new()),
+            now: Cell::new(0.0),
         }
+    }
+
+    /// The on phase of a half-second blink (terminal caret, agent HUD dot).
+    pub(crate) fn blink_on(&self) -> bool {
+        blink_phase(self.now.get())
     }
 
     /// The node positions of graph canvas `slot` laid out for `key`, computed by `layout`
@@ -481,6 +489,11 @@ impl UiState {
             .borrow_mut()
             .retain(|id, _| ws.buffer(*id).is_some());
     }
+}
+
+/// Whether a half-second blink is on at `now` seconds.
+pub(crate) fn blink_phase(now: f64) -> bool {
+    !now.is_finite() || (now * 2.0).floor().rem_euclid(2.0) < 1.0
 }
 
 #[cfg(test)]

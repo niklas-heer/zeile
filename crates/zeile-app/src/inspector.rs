@@ -138,6 +138,15 @@ fn heading_section(id: impl Into<String>, title: impl Into<String>) -> UiNode {
 
 /// `git_status` → `Git Status`, `outline` → `Outline`.
 pub(crate) fn humanize(name: &str) -> String {
+    // The workbench built-ins read as the feature they power.
+    match name {
+        "agent_studio" => return "Agent Studio".to_owned(),
+        "terminal_panel" => return "Terminal".to_owned(),
+        "plugin_manager" => return "Plugin Manager".to_owned(),
+        "projects" => return "Projects".to_owned(),
+        "wrapped" => return "Wrapped".to_owned(),
+        _ => {}
+    }
     name.split(['_', '-', '.'])
         .filter(|w| !w.is_empty())
         .map(|w| {
@@ -762,6 +771,11 @@ mod tests {
         assert_eq!(humanize("outline"), "Outline");
         assert_eq!(humanize("org_mode"), "Org Mode");
         assert_eq!(humanize("vault_graph"), "Vault Graph");
+        assert_eq!(humanize("agent_studio"), "Agent Studio");
+        assert_eq!(humanize("projects"), "Projects");
+        assert_eq!(humanize("terminal_panel"), "Terminal");
+        assert_eq!(humanize("wrapped"), "Wrapped");
+        assert_eq!(humanize("plugin_manager"), "Plugin Manager");
         assert_eq!(sqrt_meter(0, 2_000_000), 0);
         assert_eq!(sqrt_meter(5, 0), 0);
         // 7.6k of 2.0M is 0.38%: about 6% of the track on a sqrt scale.

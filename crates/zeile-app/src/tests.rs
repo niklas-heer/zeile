@@ -1748,3 +1748,807 @@ fn note_commands_run_from_the_command_line() {
     keys(&mut c, ":agenda\n");
     assert!(c.plugin_buffer("org_mode").is_some(), "{:?}", c.ws.status());
 }
+
+// ----- Wave 4B: studio features through their Morrow plugins ---------------------------
+
+/// Sends a panel action to a plugin, as a click on its sidebar would.
+fn studio_action(c: &mut Controller, plugin: &str, name: &str, text: &str) {
+    c.command(UiCommand::PluginAction {
+        plugin: plugin.into(),
+        action: Action::new(name).with_text(text),
+    });
+}
+
+fn sidebar_doc(c: &Controller, plugin: &str) -> UiDocument {
+    let panel = c
+        .sidebar()
+        .iter()
+        .find(|p| p.plugin == plugin)
+        .unwrap_or_else(|| panic!("{plugin} in the sidebar: {:?}", c.ws.status()));
+    panel.document.validate().expect("valid plugin document");
+    panel.document.clone()
+}
+
+/// Every node's text and detail, for "the panel shows X" checks.
+fn doc_text(doc: &UiDocument) -> String {
+    doc.nodes
+        .iter()
+        .flat_map(|n| [n.text.as_str(), n.detail.as_str()])
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn config_file(dir: &Path, body: &str) -> PathBuf {
+    let path = dir.join("config.mr");
+    std::fs::write(
+        &path,
+        format!("import editor\n\npub fn config() -> editor.EditorConfig {{\n    editor.EditorConfig({body})\n}}\n"),
+    )
+    .unwrap();
+    path
+}
+
+fn omarchy(name: &str, bg: &str) -> zeile_services::OmarchyTheme {
+    zeile_services::parse_omarchy_colors_toml(
+        name,
+        &format!("background = \"{bg}\"\nforeground = \"#c0caf5\"\naccent = \"#7aa2f7\"\n"),
+    )
+    .expect("valid colors.toml")
+}
+
+#[test]
+fn omarchy_registers_as_a_theme_and_follows_the_config() {
+    let (dir, file) = workspace();
+    let config = config_file(&dir, "theme: \"omarchy\"");
+    let mut c = Controller::new(ControllerOptions {
+        config_path: Some(config.clone()),
+        ..ControllerOptions::isolated(&dir)
+    });
+    c.open_path(&file).unwrap();
+    // Without Omarchy, `theme: "omarchy"` falls back to Zeile Dark.
+    assert_eq!(c.theme_id, "zeile-dark");
+    assert!(c.themes.get("omarchy").is_none());
+
+    // Detected: registered in its own family and applied.
+    c.set_omarchy_theme(Some(omarchy("tokyo-night", "#1a1b26")));
+    let p = c.themes.get("omarchy").expect("registered");
+    assert_eq!(p.name, "Omarchy (Tokyo Night)");
+    assert_eq!(p.family, "Omarchy");
+    assert_eq!(c.theme_id, "omarchy");
+    assert_eq!(c.theme().bg, 0x1a1b26);
+    assert_eq!(c.chrome().theme_name, "Omarchy (Tokyo Night)");
+
+    // A system theme switch (new generation) repaints live.
+    c.set_omarchy_theme(Some(omarchy("gruvbox", "#282828")));
+    assert_eq!(c.theme().bg, 0x282828);
+    assert_eq!(c.chrome().theme_name, "Omarchy (Gruvbox)");
+
+    // Omarchy going away falls back again.
+    c.set_omarchy_theme(None);
+    assert_eq!(c.theme_id, "zeile-dark");
+
+    // `auto` picks Omarchy when present.
+    let auto = config_file(&dir, "theme: \"auto\"");
+    let mut c = Controller::new(ControllerOptions {
+        config_path: Some(auto),
+        ..ControllerOptions::isolated(&dir)
+    });
+    assert_eq!(c.theme_id, "zeile-dark");
+    c.set_omarchy_theme(Some(omarchy("nord", "#2e3440")));
+    assert_eq!(c.theme_id, "omarchy");
+
+    // Another configured theme stays; Omarchy is still selectable by name.
+    let fixed = config_file(&dir, "theme: \"tokyo-night\"");
+    let mut c = Controller::new(ControllerOptions {
+        config_path: Some(fixed),
+        ..ControllerOptions::isolated(&dir)
+    });
+    c.open_path(&file).unwrap();
+    c.set_omarchy_theme(Some(omarchy("nord", "#2e3440")));
+    assert_eq!(c.theme_id, "tokyo-night");
+    keys(&mut c, ":theme omarchy\n");
+    assert_eq!(c.theme_id, "omarchy");
+}
+
+#[test]
+fn stats_record_edits_saves_and_time_and_wrapped_renders_each_period() {
+    let (dir, file) = workspace();
+    let db = dir.join("data").join("stats.db");
+    let mut c = Controller::new(ControllerOptions {
+        stats_path: Some(db.clone()),
+        ..ControllerOptions::isolated(&dir)
+    });
+    c.open_path(&file).unwrap();
+    keys(&mut c, "ofirst\nsecond\nthird\u{1b}");
+    keys(&mut c, ":w\n");
+    c.poll(61.0);
+    c.poll(122.0);
+    assert!(db.is_file(), "stats live on disk");
+    let report = c
+        .studio
+        .stats
+        .as_ref()
+        .expect("store")
+        .wrapped(zeile_services::StatsPeriod::Week)
+        .unwrap();
+    assert!(report.total_lines_added >= 3, "{report:?}");
+    assert!(report.total_saves >= 1, "{report:?}");
+    assert!(report.total_active_mins >= 1, "heartbeat: {report:?}");
+    assert_eq!(report.top_languages[0].name, "Rust");
+    let project = dir.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(report.top_projects[0].name, project);
+
+    // wrapped.mr reads `editor.stats_json` per period.
+    let now = i64::try_from(crate::studio::now_ms()).unwrap();
+    crate::scenes::seed_stats(c.studio.stats.as_ref().unwrap(), now);
+    c.studio.invalidate_stats();
+    c.show_sidebar("wrapped");
+    studio_action(&mut c, "wrapped", "wrap:period:week", "");
+    let week = sidebar_doc(&c, "wrapped");
+    let hero = node(&week, "wrap.hero").expect("hero");
+    assert_eq!(hero.kind, NodeKind::HeroCard);
+    assert_eq!(hero.text, "Your Week Wrapped");
+    assert!(week.nodes.iter().any(|n| n.kind == NodeKind::Sparkline));
+    studio_action(&mut c, "wrapped", "wrap:period:year", "");
+    let year = sidebar_doc(&c, "wrapped");
+    let year_hero = node(&year, "wrap.hero").expect("hero");
+    assert_eq!(year_hero.text, "Your Year Wrapped");
+    assert_ne!(
+        year_hero.detail, hero.detail,
+        "a year holds more than a week"
+    );
+    assert!(doc_text(&year).contains("Rust"));
+    assert!(
+        c.studio
+            .stats
+            .as_ref()
+            .unwrap()
+            .wrapped(zeile_services::StatsPeriod::Week)
+            .unwrap()
+            .total_plugin_runs
+            > 0,
+        "plugin runs are recorded"
+    );
+}
+
+#[test]
+fn agent_studio_follows_external_edits_starts_and_focuses_tasks() {
+    let (dir, file) = workspace();
+    let config = config_file(&test_dir("agent-config"), "agent_command: [\"echo\"]");
+    let mut c = Controller::new(ControllerOptions {
+        config_path: Some(config),
+        ..ControllerOptions::isolated(&dir)
+    });
+    let id = c.open_path(&file).unwrap();
+    c.show_sidebar("agent_studio");
+    assert!(c.agent_follow().is_none());
+
+    studio_action(&mut c, "agent_studio", "agent:toggle_follow", "");
+    assert!(c.studio.agent.follow_enabled);
+    assert!(c.agent_follow().is_some(), "the HUD shows while following");
+    assert!(c.chrome().agent_following);
+
+    // An external edit (an agent writing the file) jumps to and highlights the change.
+    let old = std::fs::read_to_string(&file).unwrap();
+    let mut lines: Vec<&str> = old.lines().collect();
+    lines.splice(5..5, ["// agent: one", "// agent: two", "// agent: three"]);
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+    c.on_file_changed(&file, zeile_services::WatchEventKind::Modified);
+    let banner = c.agent_follow().expect("still following").clone();
+    assert_eq!(banner.highlighted_lines.len(), 3, "{banner:?}");
+    let first = banner.highlighted_lines[0];
+    assert_eq!(c.cursor_line(id), first, "the cursor jumps to the edit");
+    let text = text_of(&c, id);
+    assert_eq!(text.lines().nth(first), Some("// agent: one"));
+    assert!(banner.highlights(id, first + 2));
+    let task = &c.studio.agent.tasks[0];
+    assert_eq!(task.title, "External edits");
+    assert_eq!(task.recent_edits[0].path, "src/main.rs");
+    assert_eq!(task.recent_edits[0].added, 3);
+    assert!(banner.summary.starts_with("+3 -0"), "{}", banner.summary);
+    assert!(doc_text(&sidebar_doc(&c, "agent_studio")).contains("External edits"));
+
+    // A new file the agent creates opens.
+    let fresh = dir.join("src/fresh.rs");
+    std::fs::write(&fresh, "pub fn fresh() {}\n").unwrap();
+    c.on_file_changed(&fresh, zeile_services::WatchEventKind::Created);
+    assert!(c.buffer_for_path(&fresh).is_some());
+
+    // New task: the plugin asks the host for text, the host runs it.
+    studio_action(&mut c, "agent_studio", "agent:new_task", "");
+    assert!(
+        matches!(c.overlay(), Some(UiOverlay::Prompt(_))),
+        "{:?}",
+        c.overlay()
+    );
+    keys(&mut c, "zeile-agent-ok\n");
+    let task_id = c.studio.agent.active_task_id.clone();
+    assert_ne!(task_id, c.studio.agent.tasks.last().unwrap().id);
+    wait_for(&mut c, "the agent task to finish", |c| {
+        c.studio
+            .agent
+            .tasks
+            .iter()
+            .any(|t| t.id == task_id && t.status == "done")
+    });
+    let run = c
+        .studio
+        .agent
+        .tasks
+        .iter()
+        .find(|t| t.id == task_id)
+        .unwrap();
+    assert!(
+        run.log.iter().any(|l| l.trim() == "zeile-agent-ok"),
+        "the agent's own output streams into the log: {:?}",
+        run.log
+    );
+    assert_eq!(run.agent, "echo");
+
+    // Focus switches the active task (and its project, here the same one).
+    let external = c
+        .studio
+        .agent
+        .tasks
+        .iter()
+        .find(|t| t.title == "External edits")
+        .unwrap()
+        .id
+        .clone();
+    studio_action(&mut c, "agent_studio", "agent:focus", &external);
+    assert_eq!(c.studio.agent.active_task_id, external);
+    assert_eq!(c.agent_follow().unwrap().task_title, "External edits");
+
+    // Pausing hides the HUD and stops jumping.
+    studio_action(&mut c, "agent_studio", "agent:toggle_follow", "");
+    assert!(!c.studio.agent.follow_enabled);
+    assert!(c.agent_follow().is_none());
+    let line = c.cursor_line(id);
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(&file, "fn moved() {}\n".repeat(3)).unwrap();
+    c.on_file_changed(&file, zeile_services::WatchEventKind::Modified);
+    assert!(c.agent_follow().is_none());
+    assert!(c.cursor_line(id) <= line);
+}
+
+#[test]
+fn projects_plugin_switches_the_workspace_and_refuses_with_unsaved_changes() {
+    let base = test_dir("projects");
+    let (alpha, beta) = (base.join("alpha"), base.join("beta"));
+    for p in [&alpha, &beta] {
+        std::fs::create_dir_all(p.join("src")).unwrap();
+        std::fs::write(p.join("src/main.rs"), SAMPLE_RUST).unwrap();
+    }
+    let mut c = Controller::new(ControllerOptions::isolated(&alpha));
+    c.open_path(&alpha.join("src/main.rs")).unwrap();
+    c.studio.recent_roots.push(beta.clone());
+    host(&mut c, CommandId::OpenProjects);
+    let names: Vec<(String, bool)> = c
+        .studio
+        .projects
+        .iter()
+        .map(|p| (p.name.clone(), p.active))
+        .collect();
+    assert!(names.contains(&("alpha".into(), true)), "{names:?}");
+    assert!(names.contains(&("beta".into(), false)), "{names:?}");
+    assert!(doc_text(&sidebar_doc(&c, "projects")).contains("beta"));
+
+    let beta_path = beta.canonicalize().unwrap();
+    keys(&mut c, "ix\u{1b}");
+    studio_action(
+        &mut c,
+        "projects",
+        "proj:switch",
+        &beta_path.display().to_string(),
+    );
+    assert_eq!(c.root.file_name().unwrap(), "alpha", "dirty buffers block");
+
+    keys(&mut c, ":w\n");
+    studio_action(
+        &mut c,
+        "projects",
+        "proj:switch",
+        &beta_path.display().to_string(),
+    );
+    assert_eq!(c.root, beta_path);
+    assert!(c.studio.recent_roots[0].ends_with("alpha"));
+    assert!(
+        c.studio
+            .projects
+            .iter()
+            .any(|p| p.name == "beta" && p.active)
+    );
+    assert!(status_text(&c).contains("beta"), "{}", status_text(&c));
+}
+
+fn git_repo(dir: &Path) {
+    git(dir, &["init", "-q"]);
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-qm", "init"]);
+}
+
+#[test]
+fn plugin_manager_installs_toggles_and_removes_from_a_local_git_repo() {
+    if !git_available() {
+        return;
+    }
+    let base = test_dir("plugin-manager");
+    let repo = base.join("word-tally");
+    zeile_services::scaffold_plugin_project(&repo, "word_tally").unwrap();
+    git_repo(&repo);
+    let theme_repo = base.join("amber-theme");
+    zeile_services::scaffold_theme_project(&theme_repo, "amber").unwrap();
+    git_repo(&theme_repo);
+    let ws = base.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let plugins = base.join("config/plugins");
+    let themes = base.join("config/themes");
+    let opts = ControllerOptions {
+        plugin_dir: Some(plugins.clone()),
+        themes_dir: Some(themes.clone()),
+        ..ControllerOptions::isolated(&ws)
+    };
+    let mut c = Controller::new(opts.clone());
+    host(&mut c, CommandId::OpenPluginManager);
+    assert!(c.sidebar().iter().any(|p| p.plugin == "plugin_manager"));
+
+    // Install through the plugin's own write.
+    studio_action(
+        &mut c,
+        "plugin_manager",
+        "pm:install",
+        &repo.display().to_string(),
+    );
+    assert!(
+        c.ws.status()
+            .is_some_and(|m| m.text.starts_with("Installing ")),
+        "the install runs in the background: {:?}",
+        c.ws.status()
+    );
+    wait_for(&mut c, "the install", |c| {
+        !c.studio.extension_jobs_pending()
+    });
+    assert!(
+        zeile_services::installed_plugin_entry(&plugins, "word_tally").is_some(),
+        "{:?}",
+        c.ws.status()
+    );
+    assert!(
+        c.plugins.plugin("word_tally").is_some(),
+        "loaded after install"
+    );
+    let registry = c.plugin_registry();
+    let entry = registry.iter().find(|e| e.name == "word_tally").unwrap();
+    assert!(!entry.builtin && entry.enabled);
+    assert!(doc_text(&sidebar_doc(&c, "plugin_manager")).contains("word_tally"));
+    // A new plugin asks for its capabilities first; that prompt is modal.
+    assert_eq!(
+        c.capability_prompt().map(|p| p.plugin.as_str()),
+        Some("word_tally")
+    );
+    arm_prompt(&mut c);
+    keys(&mut c, "a");
+    assert!(c.capability_prompt().is_none());
+
+    // A theme through the host's text prompt.
+    studio_action(&mut c, "plugin_manager", "pm:install_prompt", "");
+    assert!(matches!(c.overlay(), Some(UiOverlay::Prompt(_))));
+    keys(&mut c, &format!("{}\n", theme_repo.display()));
+    wait_for(&mut c, "the theme install", |c| {
+        !c.studio.extension_jobs_pending()
+    });
+    assert!(c.themes.get("amber").is_some(), "{:?}", c.ws.status());
+
+    // Disable, enable, remove.
+    studio_action(&mut c, "plugin_manager", "pm:disable:word_tally", "");
+    assert!(c.plugins.plugin("word_tally").is_none());
+    assert!(
+        !c.plugin_registry()
+            .iter()
+            .any(|e| e.name == "word_tally" && e.enabled)
+    );
+    studio_action(&mut c, "plugin_manager", "pm:enable:word_tally", "");
+    assert!(c.plugins.plugin("word_tally").is_some());
+    studio_action(&mut c, "plugin_manager", "pm:remove:outline", "");
+    assert!(
+        c.plugins.plugin("outline").is_some(),
+        "built-ins cannot be removed"
+    );
+    studio_action(&mut c, "plugin_manager", "pm:remove:word_tally", "");
+    assert!(zeile_services::installed_plugin_entry(&plugins, "word_tally").is_none());
+    assert!(c.plugins.plugin("word_tally").is_none());
+
+    // A fresh start loads an installed plugin named in config.mr from its checkout.
+    zeile_services::install_extension_from_git(&repo.display().to_string(), &plugins, &themes)
+        .unwrap();
+    let config = config_file(&base, "plugins: [\"outline\", \"word_tally\"]");
+    let c = Controller::new(ControllerOptions {
+        config_path: Some(config),
+        ..opts
+    });
+    assert!(c.plugins.plugin("word_tally").is_some());
+}
+
+// ----- headless CLI --------------------------------------------------------------------
+
+fn cli_env(dir: &Path) -> crate::cli::CliEnv {
+    let config = dir.join("config").join("zeile");
+    crate::cli::CliEnv {
+        cwd: dir.to_path_buf(),
+        config_path: Some(config.join("config.mr")),
+        plugins_dir: Some(config.join("plugins")),
+        themes_dir: Some(config.join("themes")),
+        stats_path: Some(dir.join("data").join("stats.db")),
+        system: false,
+    }
+}
+
+fn cli(env: &crate::cli::CliEnv, args: &[&str]) -> (i32, String, String) {
+    let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = crate::cli::run_with(env, &args, &mut out, &mut err);
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+fn cli_json(env: &crate::cli::CliEnv, args: &[&str]) -> serde_json::Value {
+    let (code, out, err) = cli(env, args);
+    assert_eq!(code, 0, "{args:?}: {err}");
+    serde_json::from_str(&out).unwrap_or_else(|e| panic!("{args:?} JSON: {e}\n{out}"))
+}
+
+#[test]
+fn cli_doctor_reports_every_check_as_json() {
+    let dir = test_dir("cli-doctor");
+    let env = cli_env(&dir);
+    let v = cli_json(&env, &["doctor", "--json"]);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+    let checks = v["checks"].as_array().unwrap();
+    let status = |name: &str| {
+        checks
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap_or_else(|| panic!("check {name}"))["status"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    for name in [
+        "version",
+        "config",
+        "omarchy",
+        "git",
+        "repot",
+        "rust-analyzer",
+        "morrow",
+        "stats",
+        "builtin-plugins",
+        "themes",
+        "user-plugins",
+    ] {
+        status(name);
+    }
+    assert_eq!(status("builtin-plugins"), "ok");
+    assert_eq!(status("config"), "info", "a missing config is fine");
+    assert!(!dir.join("data").exists(), "doctor creates nothing");
+
+    // A broken config fails the doctor.
+    let config = env.config_path.clone().unwrap();
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "pub fn config( {").unwrap();
+    let (code, out, _) = cli(&env, &["doctor"]);
+    assert_eq!(code, 1);
+    assert!(out.contains("✗ config"), "{out}");
+}
+
+#[test]
+fn cli_init_scaffolds_plugins_themes_and_config() {
+    let dir = test_dir("cli-init");
+    let env = cli_env(&dir);
+
+    // A plugin that compiles against the ABI, tests included.
+    let v = cli_json(&env, &["init", "plugin", "word_tally", "--json"]);
+    assert_eq!(v["files"].as_array().unwrap().len(), 3);
+    let src = std::fs::read_to_string(dir.join("word_tally/src/word_tally.mr")).unwrap();
+    zeile_protocol::compile_plugin(&src, true).expect("the scaffold compiles");
+    let (code, _, err) = cli(&env, &["init", "plugin", "word_tally"]);
+    assert_eq!(code, 1, "no overwrite: {err}");
+    let (code, _, _) = cli(&env, &["init", "plugin", "Bad-Name"]);
+    assert_eq!(code, 1);
+
+    // A theme scaffolded into the themes dir shows up in `theme list`.
+    let themes = env.themes_dir.clone().unwrap();
+    let (code, out, err) = cli(
+        &env,
+        &[
+            "init",
+            "theme",
+            "amber",
+            "--dir",
+            &themes.display().to_string(),
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("amber.mr"), "{out}");
+    let v = cli_json(&env, &["theme", "list", "--json"]);
+    assert_eq!(v["custom"], 1, "{v}");
+    assert!(
+        v["themes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == "amber" && t["source"] == "custom")
+    );
+
+    // config.mr: written once, then only with --force.
+    let v = cli_json(&env, &["init", "config", "--json"]);
+    assert_eq!(v["overwritten"], false);
+    let path = env.config_path.clone().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        zeile_protocol::DEFAULT_CONFIG_MR
+    );
+    assert!(
+        zeile_plugin_host::ConfigManager::load_or_default(&path)
+            .last_error()
+            .is_none()
+    );
+    let (code, _, err) = cli(&env, &["init", "config"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("--force"), "{err}");
+    let v = cli_json(&env, &["init", "config", "--force", "--json"]);
+    assert_eq!(v["overwritten"], true);
+}
+
+#[test]
+fn cli_theme_list_stats_projects_and_plugins() {
+    let dir = test_dir("cli-query");
+    let env = cli_env(&dir);
+
+    let v = cli_json(&env, &["theme", "list", "--json"]);
+    assert_eq!(v["builtin"], 42);
+    assert_eq!(v["count"], 42);
+    assert_eq!(v["active"], "zeile-dark");
+    assert!(v["omarchy"].is_null());
+    let (code, _, _) = cli(&env, &["theme", "omarchy"]);
+    assert_eq!(code, 1, "no Omarchy here");
+
+    // Stats: empty without creating a database, then a seeded one.
+    let v = cli_json(&env, &["stats", "--json"]);
+    assert_eq!(v["on_disk"], false);
+    assert_eq!(v["active_days"], 0);
+    assert!(!env.stats_path.as_ref().unwrap().exists());
+    let db = env.stats_path.clone().unwrap();
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let store = zeile_services::StatsStore::open(&db).unwrap();
+    crate::scenes::seed_stats(&store, i64::try_from(crate::studio::now_ms()).unwrap());
+    drop(store);
+    let week = cli_json(&env, &["stats", "week", "--json"]);
+    let year = cli_json(&env, &["stats", "year", "--json"]);
+    assert_eq!(week["on_disk"], true);
+    assert_eq!(week["period"], "week");
+    assert!(week["active_days"].as_u64().unwrap() > 0);
+    assert!(year["total_active_mins"].as_u64() > week["total_active_mins"].as_u64());
+    let (code, out, _) = cli(&env, &["stats", "month"]);
+    assert_eq!(code, 0);
+    assert!(out.starts_with("Zeile Wrapped · This month"), "{out}");
+    let (code, _, err) = cli(&env, &["stats", "fortnight"]);
+    assert_eq!(code, 2, "{err}");
+
+    let v = cli_json(&env, &["projects", "--json"]);
+    assert!(v["count"].as_u64().unwrap() >= 1);
+    assert_eq!(v["projects"][0]["active"], true);
+
+    let v = cli_json(&env, &["plugin", "list", "--json"]);
+    let exts = v["extensions"].as_array().unwrap();
+    assert!(
+        exts.iter()
+            .any(|e| e["name"] == "agent_studio" && e["builtin"] == true)
+    );
+    let (code, _, err) = cli(&env, &["plugin", "remove", "outline"]);
+    assert_eq!(code, 1, "{err}");
+
+    if git_available() {
+        let repo = dir.join("word-tally");
+        zeile_services::scaffold_plugin_project(&repo, "word_tally").unwrap();
+        git_repo(&repo);
+        let v = cli_json(&env, &["plugin", "install", "word-tally", "--json"]);
+        assert_eq!(v["installed"]["name"], "word_tally");
+        let v = cli_json(&env, &["plugin", "list", "--json"]);
+        let entry = v["extensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "word_tally")
+            .cloned()
+            .expect("listed");
+        assert_eq!(entry["builtin"], false);
+        assert_eq!(entry["enabled"], false, "not yet in config.mr");
+        cli_json(&env, &["plugin", "remove", "word_tally", "--json"]);
+        let v = cli_json(&env, &["plugin", "list", "--json"]);
+        assert!(
+            !v["extensions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["name"] == "word_tally")
+        );
+    }
+
+    let (code, _, err) = cli(&env, &["plugin", "frobnicate"]);
+    assert_eq!(code, 2, "{err}");
+}
+
+// ----- agent tasks, terminal cwd, and stats baselines ---------------------------------
+
+/// A controller on a fresh workspace whose config sets `agent_command` to `argv`.
+fn agent_controller(name: &str, argv: &str) -> (PathBuf, Controller) {
+    let (dir, _) = workspace();
+    let config = config_file(&test_dir(name), &format!("agent_command: {argv}"));
+    let c = Controller::new(ControllerOptions {
+        config_path: Some(config),
+        ..ControllerOptions::isolated(&dir)
+    });
+    (dir, c)
+}
+
+fn task_done(c: &Controller, id: &str) -> bool {
+    c.studio
+        .agent
+        .tasks
+        .iter()
+        .any(|t| t.id == id && t.status != "running" && t.status != "queued")
+        && !c.studio.agent_run_tracked(id)
+}
+
+fn task_log(c: &Controller, id: &str) -> Vec<String> {
+    c.studio
+        .agent
+        .tasks
+        .iter()
+        .find(|t| t.id == id)
+        .map(|t| t.log.clone())
+        .unwrap_or_default()
+}
+
+#[test]
+fn agent_tasks_refuse_without_an_agent_command() {
+    let (dir, _) = workspace();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    let err = c
+        .agent_control("new_task", "", "touch should_not_exist")
+        .unwrap_err();
+    assert_eq!(err, crate::studio::AGENT_COMMAND_HINT);
+    assert!(c.studio.agent.tasks.is_empty(), "no task starts");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!dir.join("should_not_exist").exists(), "no shell ran");
+
+    // A blank program is no better than none.
+    let (dir, mut c) = agent_controller("agent-blank", "[\"  \", \"-p\"]");
+    assert!(c.agent_control("new_task", "", "hi").is_err());
+    assert!(c.studio.agent.tasks.is_empty());
+    assert!(!dir.join("hi").exists());
+}
+
+#[test]
+fn agent_prompts_pass_as_one_argument_without_a_shell() {
+    let (dir, mut c) = agent_controller("agent-argv", "[\"printf\", \"%s\\\\n\"]");
+    c.agent_control("new_task", "", "hello > should_not_create; touch pwned")
+        .unwrap();
+    let id = c.studio.agent.active_task_id.clone();
+    wait_for(&mut c, "the agent task to finish", |c| task_done(c, &id));
+    let log = task_log(&c, &id);
+    assert!(
+        log.iter()
+            .any(|l| l.trim() == "hello > should_not_create; touch pwned"),
+        "printf received the prompt verbatim: {log:?}"
+    );
+    assert!(!dir.join("should_not_create").exists(), "no redirection");
+    assert!(!dir.join("pwned").exists(), "no command chaining");
+    let task = c.studio.agent.tasks.iter().find(|t| t.id == id).unwrap();
+    assert_eq!(task.status, "done");
+    assert_eq!(task.agent, "printf");
+}
+
+#[test]
+fn agent_retry_runs_the_full_prompt_not_the_title() {
+    let (_, mut c) = agent_controller("agent-retry", "[\"echo\"]");
+    let prompt = format!("refactor {} end-of-prompt", "the config parser ".repeat(8));
+    assert!(prompt.chars().count() > 80);
+    c.agent_control("new_task", "", &prompt).unwrap();
+    let first = c.studio.agent.active_task_id.clone();
+    wait_for(&mut c, "the first run", |c| task_done(c, &first));
+    let title = &c.studio.agent.tasks[0].title;
+    assert_eq!(title.chars().count(), 80, "titles stay short");
+
+    c.agent_control("retry", &first, "").unwrap();
+    let second = c.studio.agent.active_task_id.clone();
+    assert_ne!(first, second);
+    assert_eq!(c.studio.agent_prompt(&second), Some(prompt.trim()));
+    wait_for(&mut c, "the retry", |c| task_done(c, &second));
+    let log = task_log(&c, &second);
+    assert!(
+        log.iter().any(|l| l.trim().ends_with("end-of-prompt")),
+        "the retry ran the whole prompt: {log:?}"
+    );
+}
+
+#[test]
+fn agent_stop_kills_the_process_and_waits_for_its_exit() {
+    let (_, mut c) = agent_controller("agent-stop", "[\"sleep\"]");
+    c.agent_control("new_task", "", "30").unwrap();
+    let id = c.studio.agent.active_task_id.clone();
+    assert!(c.studio.agent_run_tracked(&id));
+    let started = Instant::now();
+    c.agent_control("stop", &id, "").unwrap();
+    wait_for(&mut c, "the stopped task", |c| task_done(c, &id));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let task = c.studio.agent.tasks.iter().find(|t| t.id == id).unwrap();
+    assert_eq!(task.status, "failed");
+    assert!(
+        task.log.iter().any(|l| l == "stopped by you"),
+        "{:?}",
+        task.log
+    );
+}
+
+#[test]
+fn terminal_restarts_in_a_new_cwd_and_closes_on_project_switch() {
+    let (dir, _) = workspace();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    let sub = dir.join("src");
+    c.terminal_open(&sub.display().to_string(), "").unwrap();
+    let cwd = |c: &Controller| {
+        c.studio
+            .terminal
+            .as_ref()
+            .map(|t| std::fs::canonicalize(t.snapshot().cwd).unwrap())
+    };
+    assert_eq!(cwd(&c), Some(std::fs::canonicalize(&sub).unwrap()));
+    c.terminal_open(&dir.display().to_string(), "").unwrap();
+    assert_eq!(
+        cwd(&c),
+        Some(std::fs::canonicalize(&dir).unwrap()),
+        "a shell in another directory is restarted where asked"
+    );
+
+    let other = test_dir("terminal-other");
+    c.switch_project(&other.display().to_string()).unwrap();
+    assert!(
+        c.studio.terminal.is_none(),
+        "the old project's shell is gone"
+    );
+    assert!(c.studio.terminal_last.is_none());
+}
+
+#[test]
+fn reloads_from_disk_do_not_count_as_typed_lines() {
+    let (_, file) = workspace();
+    let dir = file.parent().unwrap().parent().unwrap().to_path_buf();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    let id = c.open_path(&file).unwrap();
+    c.sync();
+    let added = |c: &Controller| {
+        c.studio
+            .stats
+            .as_ref()
+            .unwrap()
+            .wrapped(zeile_services::StatsPeriod::Week)
+            .unwrap()
+            .total_lines_added
+    };
+    let before = added(&c);
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    text.push_str(&"// from an agent\n".repeat(25));
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(&file, text).unwrap();
+    c.on_file_changed(&file, zeile_services::WatchEventKind::Modified);
+    assert!(text_of(&c, id).contains("// from an agent"), "reloaded");
+    c.sync();
+    assert_eq!(added(&c), before, "disk changes are not typing");
+}
