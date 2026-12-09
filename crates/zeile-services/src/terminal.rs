@@ -589,6 +589,26 @@ pub const KILL_TERM_GRACE: Duration = Duration::from_millis(120);
 /// so `running == false` implies the final output is in the snapshot.
 const EXIT_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
+/// How long the reader must go without new output after the process exits before the
+/// waiter closes its slave handle.
+const EXIT_QUIET: Duration = Duration::from_millis(30);
+
+/// Waits until the reader has read nothing new for [`EXIT_QUIET`], or until `deadline`.
+fn wait_for_quiet_reader(shared: &Mutex<Shared>, deadline: Instant) {
+    let mut last = lock(shared).reads;
+    let mut quiet_since = Instant::now();
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+        let reads = lock(shared).reads;
+        if reads != last {
+            last = reads;
+            quiet_since = Instant::now();
+        } else if quiet_since.elapsed() >= EXIT_QUIET {
+            return;
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Shared {
     buffer: TerminalBuffer,
@@ -597,6 +617,8 @@ struct Shared {
     exit_code: Option<i32>,
     /// The reader saw EOF: nothing holds the PTY open any more.
     reader_done: bool,
+    /// How many reads returned output, so the waiter can tell when the reader is idle.
+    reads: u64,
     cols: u16,
     rows: u16,
 }
@@ -734,8 +756,10 @@ impl TerminalSession {
             .slave
             .spawn_command(cmd)
             .map_err(|e| format!("spawn {program}: {e}"))?;
-        // Close our copy of the slave so the reader sees EOF when the child exits.
-        drop(pair.slave);
+        // Keep our copy of the slave until the child is reaped and its output read:
+        // macOS discards unread PTY output when the last slave handle closes, so a
+        // command that prints and exits at once could otherwise lose its output.
+        let slave = pair.slave;
         let killer = child.clone_killer();
         let pid = child.process_id();
         let mut reader = pair
@@ -752,6 +776,7 @@ impl TerminalSession {
             running: true,
             exit_code: None,
             reader_done: false,
+            reads: 0,
             cols,
             rows,
         }));
@@ -766,7 +791,10 @@ impl TerminalSession {
                     match reader.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            lock(&reader_shared).buffer.feed(&buf[..n]);
+                            let mut s = lock(&reader_shared);
+                            s.buffer.feed(&buf[..n]);
+                            s.reads += 1;
+                            drop(s);
                             if let Some(w) = &reader_waker {
                                 w();
                             }
@@ -791,8 +819,11 @@ impl TerminalSession {
                     .wait()
                     .ok()
                     .map(|s| i32::try_from(s.exit_code()).unwrap_or(i32::MAX));
-                // Give the reader a moment to drain the final output.
+                // Give the reader a moment to drain the final output, then close our
+                // slave so it sees EOF once nothing else holds the PTY.
                 let deadline = Instant::now() + EXIT_DRAIN_GRACE;
+                wait_for_quiet_reader(&waiter_shared, deadline);
+                drop(slave);
                 while !lock(&waiter_shared).reader_done && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -908,12 +939,18 @@ impl TerminalSession {
         }
     }
 
-    /// Whether the process is unreaped or something (a descendant in its group)
-    /// still holds the PTY open.
+    /// Whether the process is unreaped, and whether something in its group is still
+    /// around: a descendant holding the PTY open or, once the reader saw EOF, a live
+    /// group member. macOS revokes the PTY when the session leader exits, so a job that
+    /// outlives its shell no longer keeps the reader open there.
     #[cfg(unix)]
     fn lingering(&self) -> (bool, bool) {
-        let s = lock(&self.shared);
-        (s.running, !s.reader_done)
+        let (running, pty_open) = {
+            let s = lock(&self.shared);
+            (s.running, !s.reader_done)
+        };
+        let group_alive = pty_open || (!running && self.pid.is_some_and(group_exists));
+        (running, group_alive)
     }
 
     #[cfg(unix)]
@@ -939,7 +976,7 @@ impl TerminalSession {
             let (running, group_alive) = self.lingering();
             // Once the leader is reaped its pid may be reused, so only signal it
             // while unreaped; the group id stays reserved while members exist, and
-            // an open PTY means they do.
+            // an open PTY or a successful group probe means they do.
             if running || group_alive {
                 send_signal(signal, &format!("-{pid}"));
             }
@@ -949,6 +986,18 @@ impl TerminalSession {
         }
         let _ = self.wait_settled(KILL_TERM_GRACE);
     }
+}
+
+/// Whether any process is left in the process group `pgid` (`kill -0 -- -<pgid>`).
+#[cfg(unix)]
+fn group_exists(pgid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", "--", &format!("-{pgid}")])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// `kill <signal> -- <target>` (a negative target names a process group).
@@ -1262,10 +1311,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn exit_is_seen_with_a_background_job_and_drop_kills_the_group() {
-        // The job ignores SIGHUP, so only the process-group kill can stop it.
+        // The job ignores SIGHUP, so only the process-group kill can stop it. The shell
+        // ignores SIGHUP before forking, so the job never races its own `trap` against
+        // the hangup the shell's exit sends.
         let session = TerminalSession::spawn(
             &std::env::temp_dir(),
-            Some("(trap '' HUP; exec sleep 600) & echo bgpid=$!; exit 4"),
+            Some("trap '' HUP; sleep 600 & echo bgpid=$!; exit 4"),
             80,
             24,
             None,
