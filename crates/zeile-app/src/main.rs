@@ -1,5 +1,96 @@
 #![forbid(unsafe_code)]
+//! `zeile [files_or_dir...]`: the Zeile editor.
+//!
+//! With no arguments Zeile restores the last session for the current directory, or opens a
+//! welcome workspace. `--snap PATH --scene NAME` renders a scene headlessly (Rune's own
+//! flags); scenes are `code`, `markdown`, `git`, `palette`, and `stress`.
+
+mod controller;
+mod convert;
+mod overlay;
+mod plugins;
+mod scenes;
+mod session;
+#[cfg(test)]
+mod tests;
+
+use std::path::PathBuf;
+
+use controller::{Controller, ControllerOptions};
+use zeile_ui_rune::LaunchSpec;
+
+const USAGE: &str = "\
+usage: zeile [FILE|DIR]...
+
+Opens files (or a directory as the workspace root). Without arguments, restores the last
+session for the current directory or opens a welcome workspace.
+
+Options:
+  -V, --version          print the version
+  -h, --help             print this help
+  --snap PATH --scene S  render scene S headlessly (code, markdown, git, palette, stress)
+";
 
 fn main() {
-    println!("zeile scaffold ready");
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.iter().any(|a| a == "--version" || a == "-V") {
+        println!("zeile {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if raw.iter().any(|a| a == "-h") {
+        print!("{USAGE}");
+        return;
+    }
+    let scripted = raw
+        .iter()
+        .any(|a| a.starts_with("--snap") || a.starts_with("--scene"))
+        || zeile_ui_rune::is_headless();
+    let args: Vec<PathBuf> = zeile_ui_rune::cli_extra_args()
+        .into_iter()
+        .filter(|a| !a.starts_with('-'))
+        .map(PathBuf::from)
+        .collect();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let (root, files): (PathBuf, Vec<PathBuf>) = match args.as_slice() {
+        [dir] if dir.is_dir() => (dir.clone(), Vec::new()),
+        _ => (cwd, args.into_iter().filter(|p| !p.is_dir()).collect()),
+    };
+    let opts = if scripted {
+        ControllerOptions::isolated(&root)
+    } else {
+        ControllerOptions::interactive(&root)
+    };
+    let mut c = Controller::new(opts);
+    if !files.is_empty() {
+        for f in &files {
+            if let Err(e) = c.open_path(f) {
+                eprintln!("zeile: {e}");
+            }
+        }
+        c.drop_empty_scratch();
+    } else if scripted || c.restore_session() == 0 {
+        scenes::welcome(&mut c);
+    }
+    let launch = LaunchSpec {
+        title: "Zeile",
+        size: (1440.0, 900.0),
+        scenes: scenes::SCENES.to_vec(),
+        rune_args: None,
+    };
+    if let Err(e) = zeile_ui_rune::try_run(Box::new(c), launch) {
+        eprintln!("zeile: {e}");
+        std::process::exit(1);
+    }
+}
+
+/// A fresh, empty directory under the system temp dir for one test.
+#[cfg(test)]
+pub(crate) fn test_dir(name: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("zeile-app-{}-{name}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create test dir");
+    dir
 }

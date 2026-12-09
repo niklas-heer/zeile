@@ -1,2 +1,177 @@
 #![forbid(unsafe_code)]
-//! The sole crate in Zeile that imports `rune::*`. Maps plain display scenes and protocol views into Rune elements.
+//! The sole crate in Zeile that imports `rune::*`. Maps plain display scenes and protocol
+//! views into Rune elements.
+//!
+//! The editor plugs in through [`EditorHost`], a trait over plain `zeile-core`,
+//! `zeile-display`, and `zeile-protocol` data. [`run`] opens the window (or renders a
+//! headless `--snap` / `--scene`), and [`build_app`] returns the configured Rune app so tests
+//! can drive it with `App::headless_runtime`.
+
+mod compose;
+mod host;
+mod keys;
+mod metrics;
+mod overlay;
+mod pane;
+mod panel;
+mod simple;
+mod state;
+mod theme;
+mod view;
+
+pub use host::{
+    CapabilityPrompt, ChromeInfo, CompletionOverlay, CompletionRow, ConflictBanner, EditorHost,
+    HoverCard, LaunchSpec, PickerKind, PickerOverlay, PickerRow, SearchOverlay, SearchRow,
+    SidebarPanel, UiCommand, UiOverlay, UiWaker, VmTelemetry,
+};
+pub use keys::key_inputs;
+pub use simple::SimpleHost;
+pub use state::UiState;
+pub use theme::ThemePalette;
+
+use rune::{App, AppSpec, Ime, KeyEvent, Tx};
+use zeile_core::Workspace;
+
+use crate::pane::{row_key, scroll_key};
+
+/// Scene slots: `AppSpec::scenes` takes plain function pointers, so each slot applies the
+/// host scene registered at its index.
+macro_rules! scene_slots {
+    ($($idx:literal => $name:ident),* $(,)?) => {
+        $(fn $name(s: &mut UiState) { apply_scene_slot(s, $idx); })*
+        const SCENE_SLOTS: &[fn(&mut UiState)] = &[$($name),*];
+    };
+}
+
+scene_slots!(
+    0 => scene_0, 1 => scene_1, 2 => scene_2, 3 => scene_3,
+    4 => scene_4, 5 => scene_5, 6 => scene_6, 7 => scene_7,
+    8 => scene_8, 9 => scene_9, 10 => scene_10, 11 => scene_11,
+);
+
+fn apply_scene_slot(s: &mut UiState, idx: usize) {
+    if let Some(name) = s.scenes.get(idx).copied() {
+        s.host.apply_scene(name);
+    }
+}
+
+fn fallback_init() -> UiState {
+    UiState::new(Box::new(SimpleHost::new(Workspace::new())))
+}
+
+fn setup(s: &mut UiState, waker: rune::Waker) {
+    s.host.setup(waker);
+}
+
+/// Scrolls the focused pane so its primary caret row stays visible.
+fn follow_caret(s: &UiState, tx: &mut Tx) {
+    let pane = s.host.workspace().active_pane_id();
+    let Some(row) = s.pane_meta(pane).active_row else {
+        return;
+    };
+    if s.followed.get() != Some((pane, row)) {
+        s.followed.set(Some((pane, row)));
+        tx.scroll_into_view_in(scroll_key(pane), row_key(pane, row));
+    }
+}
+
+fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
+    for (pane, lines) in s.take_visible() {
+        s.host.visible_lines(pane, lines);
+    }
+    let changed = s.host.poll(now);
+    follow_caret(s, tx);
+    if s.host.quit_requested() {
+        tx.quit();
+    }
+    changed
+}
+
+fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let keys = key_inputs(ev);
+    if keys.is_empty() {
+        return false;
+    }
+    let mut used = false;
+    for k in keys {
+        used |= s.host.handle_key(k);
+    }
+    follow_caret(s, tx);
+    if s.host.quit_requested() {
+        tx.quit();
+    }
+    used
+}
+
+fn on_ime(s: &mut UiState, ev: &Ime, _tx: &mut Tx) -> bool {
+    match ev {
+        Ime::Preedit(text, cursor, _) => {
+            s.host.ime_preedit(text, *cursor);
+            true
+        }
+        Ime::Commit(text) => {
+            s.host.ime_commit(text);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// A named scene hook as Rune's `AppSpec` stores it.
+type Scene = (&'static str, fn(&mut UiState));
+
+/// The configured Rune app for `host`.
+#[must_use]
+pub fn build_app(host: Box<dyn EditorHost>, launch: LaunchSpec) -> App<UiState> {
+    let mut names = launch.scenes;
+    names.truncate(SCENE_SLOTS.len());
+    let scenes: Vec<Scene> = names
+        .iter()
+        .zip(SCENE_SLOTS)
+        .map(|(name, slot)| (*name, *slot))
+        .collect();
+    // `AppSpec::scenes` wants a `'static` slice; the app lives for the whole process.
+    let scenes: &'static [Scene] = Box::leak(scenes.into_boxed_slice());
+    let spec = AppSpec {
+        scenes,
+        setup: Some(setup),
+        poll: Some(poll),
+        ..AppSpec::new(launch.title, launch.size, fallback_init, view::view)
+    };
+    let mut state = UiState::new(host);
+    state.scenes = names;
+    let mut app = App::new(spec)
+        .init(move || state)
+        .on_key_capture(on_key_capture)
+        .on_ime(on_ime);
+    if let Some(args) = launch.rune_args {
+        app = app.args(args);
+    }
+    app
+}
+
+/// Opens the editor window, or renders headlessly for Rune's `--snap` / `--scene` flags.
+/// Returns when the app quits.
+pub fn run(host: Box<dyn EditorHost>, launch: LaunchSpec) {
+    build_app(host, launch).run();
+}
+
+/// [`run`], returning start-up errors instead of exiting.
+///
+/// # Errors
+/// When the window or a headless render can't start.
+pub fn try_run(host: Box<dyn EditorHost>, launch: LaunchSpec) -> Result<(), String> {
+    build_app(host, launch).try_run()
+}
+
+/// Command-line arguments Rune did not recognise (file paths, app flags), in order.
+#[must_use]
+pub fn cli_extra_args() -> Vec<String> {
+    rune::extra_args().to_vec()
+}
+
+/// True when the process renders headlessly (`--snap`, `--tree`, ...).
+#[must_use]
+pub fn is_headless() -> bool {
+    rune::is_headless()
+}

@@ -1,0 +1,288 @@
+//! The UI-agnostic contract between the Rune adapter and the editor controller.
+//!
+//! Nothing in this module mentions `rune`: the controller in `zeile-app` implements
+//! [`EditorHost`] over plain data from `zeile-core`, `zeile-display`, and `zeile-protocol`,
+//! and the adapter turns that data into Rune elements.
+
+use std::sync::Arc;
+
+use zeile_core::{BufferId, ByteOffset, KeyInput, PaneId, ProjectionKind, Workspace};
+use zeile_display::BufferDecorations;
+use zeile_protocol::{Action, UiDocument};
+
+use crate::theme::ThemePalette;
+
+/// A callback other threads run when new data is ready, waking the UI loop.
+pub type UiWaker = Arc<dyn Fn() + Send + Sync>;
+
+/// The editor behind the UI. The adapter reads state through `&self` while it builds a
+/// frame and routes input through `&mut self`.
+pub trait EditorHost: std::any::Any {
+    /// The workspace: buffers, panes, split layout, modal state.
+    fn workspace(&self) -> &Workspace;
+
+    /// Syntax, git gutter, and diagnostic decorations of a buffer, when known.
+    fn decorations(&self, buffer: BufferId) -> Option<&BufferDecorations>;
+
+    /// A counter that changes whenever anything the UI shows changed. Row caches are keyed
+    /// on it, so bump it after every handled input and every applied background reply.
+    fn version(&self) -> u64;
+
+    /// Top and bottom bar information.
+    fn chrome(&self) -> ChromeInfo;
+
+    /// The open overlay (picker, search, hover, completion), if any.
+    fn overlay(&self) -> Option<&UiOverlay>;
+
+    /// Plugin panels shown in the right-hand sidebar.
+    fn sidebar(&self) -> &[SidebarPanel];
+
+    /// The structured view of a [`zeile_core::BufferKind::Panel`] buffer.
+    fn panel_document(&self, buffer: BufferId) -> Option<&UiDocument>;
+
+    /// A plugin waiting for the user to approve its capabilities.
+    fn capability_prompt(&self) -> Option<&CapabilityPrompt>;
+
+    /// A file changed on disk while its buffer had unsaved edits.
+    fn conflict(&self) -> Option<&ConflictBanner>;
+
+    /// Colors for the current theme.
+    fn theme(&self) -> ThemePalette {
+        ThemePalette::dark()
+    }
+
+    /// Called once at startup with a waker background threads use to wake the UI.
+    fn setup(&mut self, waker: UiWaker);
+
+    /// Called at the start of every frame. Returns true when visible state changed.
+    fn poll(&mut self, now_secs: f64) -> bool;
+
+    /// A key press. Returns true when the editor consumed it.
+    fn handle_key(&mut self, key: KeyInput) -> bool;
+
+    /// The input method's current composition (empty `text` ends it).
+    fn ime_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>);
+
+    /// Text the input method composed, to insert at the carets.
+    fn ime_commit(&mut self, text: &str);
+
+    /// A button, row, or overlay item the user activated with the pointer.
+    fn command(&mut self, command: UiCommand);
+
+    /// Source lines of `pane` the UI just built rows for, so the host can fetch syntax
+    /// highlights for what is on screen.
+    fn visible_lines(&mut self, pane: PaneId, lines: std::ops::Range<usize>) {
+        let _ = (pane, lines);
+    }
+
+    /// Applies a named headless scene (`--scene NAME`).
+    fn apply_scene(&mut self, name: &str);
+
+    /// True once the editor wants the window closed.
+    fn quit_requested(&self) -> bool {
+        self.workspace().quit_requested()
+    }
+}
+
+/// Pointer-driven actions the UI reports to the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiCommand {
+    /// Focus a pane without moving its caret.
+    FocusPane(PaneId),
+    /// Focus `pane` and put its caret at `offset` (absolute buffer bytes).
+    Click {
+        pane: PaneId,
+        offset: ByteOffset,
+    },
+    /// Activate the action of a generated line (double click).
+    ActivateLine {
+        pane: PaneId,
+        line: usize,
+    },
+    /// Pick a projection for a pane.
+    SetProjection {
+        pane: PaneId,
+        projection: ProjectionKind,
+    },
+    /// Toggle the active pane between Code / rich Markdown / raw.
+    ToggleProjection,
+    /// Unfold the fold starting at `start_line`.
+    ToggleFold {
+        pane: PaneId,
+        start_line: usize,
+    },
+    /// Open or focus a plugin's generated buffer (`outline`, `diagnostics`, `git_status`).
+    OpenPluginBuffer(String),
+    OpenFilePicker,
+    OpenGlobalSearch,
+    OpenCommandPalette,
+    OpenBufferPicker,
+    ReloadPlugins,
+    ReloadConfig,
+    /// A plugin panel button or item.
+    PluginAction {
+        plugin: String,
+        action: Action,
+    },
+    /// Choose the overlay row at `index`.
+    OverlayPick(usize),
+    OverlayClose,
+    /// Approve or deny a pending plugin.
+    CapabilityDecision {
+        plugin: String,
+        approve: bool,
+    },
+    /// Resolve the disk conflict banner.
+    ConflictDecision {
+        reload_from_disk: bool,
+    },
+}
+
+/// Information for the top and bottom bars.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChromeInfo {
+    /// Project or workspace name shown next to the app title.
+    pub project: String,
+    /// The most recent Morrow VM run, e.g. `outline 182µs · 41k fuel`.
+    pub telemetry: Option<VmTelemetry>,
+    /// Language server state, e.g. `rust-analyzer ready`.
+    pub lsp_status: Option<String>,
+    /// Plugins whose generated buffers are open (highlights their toggle buttons).
+    pub open_plugins: Vec<String>,
+}
+
+/// Cost of the last Morrow plugin run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VmTelemetry {
+    pub plugin: String,
+    pub duration_us: u128,
+    pub fuel: u64,
+}
+
+/// A plugin panel for the sidebar.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SidebarPanel {
+    pub plugin: String,
+    pub title: String,
+    pub document: UiDocument,
+}
+
+/// The modal or floating overlay.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UiOverlay {
+    /// File picker, command palette, or buffer picker.
+    Picker(PickerOverlay),
+    /// Workspace grep.
+    Search(SearchOverlay),
+    /// LSP hover documentation.
+    Hover(HoverCard),
+    /// LSP completion list.
+    Completion(CompletionOverlay),
+}
+
+/// What a picker lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PickerKind {
+    Files,
+    Commands,
+    Buffers,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerOverlay {
+    pub kind: PickerKind,
+    pub title: String,
+    pub query: String,
+    pub rows: Vec<PickerRow>,
+    pub selected: usize,
+    /// e.g. `128 files` or `indexing…`.
+    pub status: String,
+}
+
+/// One picker entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PickerRow {
+    pub label: String,
+    pub detail: String,
+    /// A key hint shown at the right, such as `space f`.
+    pub hint: String,
+    /// Byte ranges of `label` that matched the query.
+    pub matched: Vec<(usize, usize)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchOverlay {
+    pub query: String,
+    pub rows: Vec<SearchRow>,
+    pub selected: usize,
+    pub status: String,
+}
+
+/// One grep hit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchRow {
+    pub path: String,
+    /// One-based line number.
+    pub line: usize,
+    pub snippet: String,
+    /// Byte range of the match inside `snippet`.
+    pub match_range: (usize, usize),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HoverCard {
+    pub title: String,
+    pub markdown: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionOverlay {
+    pub rows: Vec<CompletionRow>,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompletionRow {
+    pub label: String,
+    pub detail: String,
+    pub kind: String,
+}
+
+/// A plugin that asks for capabilities before it may run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CapabilityPrompt {
+    pub plugin: String,
+    /// Plain-English capability lines (`CapabilitySummary::describe`).
+    pub lines: Vec<String>,
+    /// True when an already approved plugin asks for more.
+    pub expanded: bool,
+}
+
+/// An external change that conflicts with unsaved edits.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConflictBanner {
+    pub path: String,
+}
+
+/// How the window starts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaunchSpec {
+    pub title: &'static str,
+    pub size: (f32, f32),
+    /// Scene names accepted by `--scene NAME`; each calls [`EditorHost::apply_scene`].
+    pub scenes: Vec<&'static str>,
+    /// Arguments for Rune's own flags (`--snap`, `--scene`, ...). `None` reads the process
+    /// arguments.
+    pub rune_args: Option<Vec<String>>,
+}
+
+impl Default for LaunchSpec {
+    fn default() -> Self {
+        Self {
+            title: "Zeile",
+            size: (1440.0, 900.0),
+            scenes: Vec::new(),
+            rune_args: None,
+        }
+    }
+}

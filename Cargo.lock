@@ -5365,7 +5365,6 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-toml-ng",
  "zeile-core",
- "zeile-display",
 ]
 
 [[package]]

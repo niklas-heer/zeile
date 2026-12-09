@@ -1,0 +1,428 @@
+//! Sample content: the welcome workspace, headless `--scene` setups, and `:stress`.
+//!
+//! Scenes compute syntax highlights, symbols, and git data synchronously and switch the
+//! controller offline, so a snapshot shows the same frame every run.
+
+use std::fmt::Write as _;
+use std::ops::Range;
+use std::path::Path;
+
+use zeile_core::{
+    BufferId, ByteOffset, CommandId, KeyInput, LanguageId, LineIdx, SelectionRange, SelectionSet,
+    Workspace,
+};
+use zeile_protocol::{Action, GitDiff, GitFileStatus, GitStatusEntry, json_payload};
+use zeile_services::{LspDiagnosticItem, SyntaxEngine, compute_gutter_diff};
+
+use crate::controller::Controller;
+use crate::convert;
+
+/// Scene names accepted by `--scene`.
+pub const SCENES: &[&str] = &["code", "markdown", "git", "palette", "stress"];
+
+pub const SAMPLE_RUST: &str = r#"//! A tiny line-oriented config parser.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// One `key = value` entry with its source line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    pub key: String,
+    pub value: Value,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Bool(bool),
+    Int(i64),
+    Text(String),
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bool(b) => write!(f, "{b}"),
+            Self::Int(n) => write!(f, "{n}"),
+            Self::Text(s) => write!(f, "{s:?}"),
+        }
+    }
+}
+
+/// Parses `src`, skipping blank lines and `#` comments.
+pub fn parse(src: &str) -> Result<BTreeMap<String, Entry>, String> {
+    let mut entries = BTreeMap::new();
+    for (idx, raw) in src.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let entry = parse_line(line, idx + 1)?;
+        entries.insert(entry.key.clone(), entry);
+    }
+    Ok(entries)
+}
+
+fn parse_line(line: &str, number: usize) -> Result<Entry, String> {
+    let (key, raw) = line
+        .split_once('=')
+        .ok_or_else(|| format!("line {number}: expected `key = value`"))?;
+    let unused = raw.len();
+    let value = match raw.trim() {
+        "true" => Value::Bool(true),
+        "false" => Value::Bool(false),
+        v => v.parse().map_or_else(|_| Value::Text(v.to_owned()), Value::Int),
+    };
+    Ok(Entry { key: key.trim().to_owned(), value, line: number })
+}
+
+fn main() {
+    let src = "name = zeile\nversion = 1\nfast = true\n";
+    for (key, entry) in parse(src).expect("valid config") {
+        println!("{key} = {} (line {})", entry.value, entry.line);
+    }
+}
+"#;
+
+pub const SAMPLE_MARKDOWN: &str = r#"# Welcome to Zeile
+
+Zeile is a **modal editor** with *live* Markdown. Source text stays the truth: press `i` to edit any line and the markers reveal under the cursor.
+
+## Getting around
+
+- [x] Helix keys: `w`, `b`, `x`, `d`, `c`, and `space` menus
+- [x] Rich Markdown and raw source over the same bytes
+- [ ] Write your first Morrow plugin
+
+### Shortcuts
+
+| Keys | Action |
+| ---- | ------ |
+| `space f` | Open a file |
+| `space /` | Search the workspace |
+| `space p` | Command palette |
+
+## How it fits together
+
+```mermaid
+flowchart LR
+  Keys[Modal keys] --> Core[zeile-core]
+  Core --> Display[Projections]
+  Display --> UI[Rune UI]
+  Plugins[Morrow plugins] --> Core
+```
+
+> Plugins run in a sandboxed VM and can only write through capabilities you approve.
+
+```rust
+fn main() {
+    println!("hello from a fenced block");
+}
+```
+"#;
+
+/// A Rust buffer with `lines` lines.
+#[must_use]
+pub fn stress_text(lines: usize) -> String {
+    let mut out = String::with_capacity(lines * 48);
+    let mut i = 0;
+    while i < lines {
+        match i % 8 {
+            0 => {
+                let _ = writeln!(out, "/// Generated function number {}.", i / 8);
+            }
+            1 => {
+                let _ = writeln!(out, "pub fn generated_{}(input: u64) -> u64 {{", i / 8);
+            }
+            2..=5 => {
+                let _ = writeln!(
+                    out,
+                    "    let step_{} = input.wrapping_mul({}) ^ 0x5a5a;",
+                    i % 8,
+                    i
+                );
+            }
+            6 => out.push_str("    step_2 + step_3 + step_4 + step_5\n"),
+            _ => out.push_str("}\n"),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Opens the sample Rust file and the Markdown guide side by side.
+pub fn welcome(c: &mut Controller) {
+    let rust = c.root.join("sample.rs");
+    let md = c.root.join("welcome.md");
+    c.open_text(&rust, SAMPLE_RUST, LanguageId::Rust);
+    c.ws.execute_command(CommandId::SplitVertical);
+    c.open_text(&md, SAMPLE_MARKDOWN, LanguageId::Markdown);
+    c.drop_empty_scratch();
+}
+
+/// Applies a named scene.
+pub fn apply(c: &mut Controller, name: &str) {
+    reset(c);
+    match name {
+        "code" => code(c),
+        "markdown" => markdown(c),
+        "git" => git(c),
+        "palette" => palette(c),
+        "stress" => stress(c),
+        other => c.ws.set_status(
+            zeile_core::Severity::Error,
+            format!(
+                "unknown scene `{other}` (expected one of {})",
+                SCENES.join(", ")
+            ),
+        ),
+    }
+}
+
+/// Clears the workspace and stops background updates.
+fn reset(c: &mut Controller) {
+    c.offline = true;
+    c.ws = Workspace::new();
+    c.decorations.clear();
+    c.symbols.clear();
+    c.diagnostics.clear();
+    c.git_status.clear();
+    c.git_diffs.clear();
+    c.plugin_buffers.clear();
+    c.sidebar.clear();
+    c.sidebar_plugin = None;
+    c.overlay = None;
+    c.prompt = None;
+    c.source = None;
+    // Fresh plugin state, so a scene looks the same however often it is applied.
+    for (name, _) in zeile_protocol::BUILTIN_PLUGINS {
+        c.plugins.unload(name);
+        let _ = c.plugins.load_builtin(name);
+    }
+    c.apply_config();
+}
+
+/// Opens `text` and computes its highlights and symbols synchronously.
+fn open_highlighted(
+    c: &mut Controller,
+    rel: &str,
+    text: &str,
+    language: LanguageId,
+    lines: Range<usize>,
+) -> BufferId {
+    let path = c.root.join(rel);
+    let id = c.open_text(&path, text, language);
+    c.drop_empty_scratch();
+    let Some(doc) = c.text_doc(id) else {
+        return id;
+    };
+    let doc_text = doc.text().clone();
+    let mut engine = SyntaxEngine::new();
+    engine.parse(id, language, doc.revision(), &doc_text);
+    let spans = engine.highlight_range(id, &doc_text, lines.clone());
+    c.apply_highlights(id, lines, &spans);
+    let symbols = engine
+        .extract_symbols(id, &doc_text)
+        .into_iter()
+        .map(|s| zeile_protocol::SymbolInfo {
+            name: s.name,
+            kind: s.kind,
+            line: s.line,
+            depth: s.depth,
+        })
+        .collect();
+    c.symbols.insert(id, symbols);
+    id
+}
+
+/// Selects `needle`'s first occurrence (anchor at its start, head on its last byte).
+fn select(ws: &mut Workspace, needle: &str) {
+    let Some(text) = ws.active_document().map(|d| d.text().to_string()) else {
+        return;
+    };
+    if let Some(start) = text.find(needle) {
+        let end = start + needle.len();
+        ws.set_selections(SelectionSet::from_range(SelectionRange::new(
+            ByteOffset(start),
+            ByteOffset(end),
+        )));
+    }
+}
+
+fn git_gutter(c: &mut Controller, id: BufferId, base: &str) {
+    let Some(current) = c.text_doc(id).map(|d| d.text().to_string()) else {
+        return;
+    };
+    let deco = c.decorations.entry(id).or_default();
+    deco.gutter_by_line = compute_gutter_diff(base, &current)
+        .into_iter()
+        .map(|(l, ch)| (l, convert::gutter_mark(ch)))
+        .collect();
+}
+
+/// The sample as it is in `HEAD`: one line changed and two not yet written.
+fn sample_base() -> String {
+    SAMPLE_RUST
+        .replace("    let unused = raw.len();\n", "")
+        .replace("Parses `src`, skipping blank lines and `#` comments.", "Parses `src`.")
+        .replace("        if line.is_empty() || line.starts_with('#') {\n            continue;\n        }\n", "")
+}
+
+fn sample_diagnostic(c: &mut Controller, id: BufferId) {
+    let Some(doc) = c.text_doc(id) else {
+        return;
+    };
+    let text = doc.text().clone();
+    let path = doc.path().map(Path::to_path_buf).unwrap_or_default();
+    let src = text.to_string();
+    let Some(at) = src.find("let unused") else {
+        return;
+    };
+    let (line, col) = text.line_col_bytes(ByteOffset(at + 4));
+    let items = vec![LspDiagnosticItem {
+        path: path.to_string_lossy().into_owned(),
+        line: line.0,
+        col,
+        end_line: line.0,
+        end_col: col + "unused".len(),
+        severity: "warning".into(),
+        message: "unused variable: `unused`".into(),
+        source: "rustc".into(),
+    }];
+    c.set_diagnostics(path, items);
+}
+
+fn code(c: &mut Controller) {
+    let lines = SAMPLE_RUST.lines().count() + 1;
+    let id = open_highlighted(c, "src/config.rs", SAMPLE_RUST, LanguageId::Rust, 0..lines);
+    git_gutter(c, id, &sample_base());
+    sample_diagnostic(c, id);
+    select(&mut c.ws, "match raw.trim()");
+    c.show_sidebar("outline");
+    c.note_focus();
+}
+
+fn markdown(c: &mut Controller) {
+    let lines = SAMPLE_MARKDOWN.lines().count() + 1;
+    open_highlighted(
+        c,
+        "docs/welcome.md",
+        SAMPLE_MARKDOWN,
+        LanguageId::Markdown,
+        0..lines,
+    );
+    // Cursor inside the inline code on the intro line: its markers reveal there.
+    let line = SAMPLE_MARKDOWN
+        .lines()
+        .position(|l| l.starts_with("Zeile is"))
+        .unwrap_or(2);
+    if let Some(text) = c.ws.active_document().map(|d| d.text().clone()) {
+        let start = text.line_start_byte(LineIdx(line)).0;
+        let col = SAMPLE_MARKDOWN
+            .lines()
+            .nth(line)
+            .and_then(|l| l.find("live"))
+            .unwrap_or(0);
+        c.ws.set_selections(SelectionSet::from_range(
+            SelectionRange::point(ByteOffset(start + col)).min_width_1(&text),
+        ));
+    }
+    c.show_sidebar("outline");
+    c.note_focus();
+}
+
+fn git(c: &mut Controller) {
+    let lines = SAMPLE_RUST.lines().count() + 1;
+    let id = open_highlighted(c, "src/config.rs", SAMPLE_RUST, LanguageId::Rust, 0..lines);
+    git_gutter(c, id, &sample_base());
+    select(&mut c.ws, "fn parse_line");
+    c.git_status = vec![
+        entry("Cargo.toml", true, false, GitFileStatus::Modified),
+        entry("src/lib.rs", true, true, GitFileStatus::Modified),
+        entry("src/config.rs", false, true, GitFileStatus::Modified),
+        entry("src/legacy.rs", false, true, GitFileStatus::Deleted),
+        entry("docs/welcome.md", false, false, GitFileStatus::Untracked),
+        entry("notes/todo.md", false, false, GitFileStatus::Untracked),
+    ];
+    let diff = GitDiff {
+        path: "src/config.rs".into(),
+        lines: [
+            "diff --git a/src/config.rs b/src/config.rs",
+            "--- a/src/config.rs",
+            "+++ b/src/config.rs",
+            "@@ -31,7 +31,10 @@ impl fmt::Display for Value {",
+            "-/// Parses `src`.",
+            "+/// Parses `src`, skipping blank lines and `#` comments.",
+            " pub fn parse(src: &str) -> Result<BTreeMap<String, Entry>, String> {",
+            "     let mut entries = BTreeMap::new();",
+            "     for (idx, raw) in src.lines().enumerate() {",
+            "         let line = raw.trim();",
+            "+        if line.is_empty() || line.starts_with('#') {",
+            "+            continue;",
+            "+        }",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    };
+    if let Ok(json) = json_payload(&diff) {
+        c.git_diffs.insert(diff.path.clone(), json);
+    }
+    c.open_plugin_buffer("git_status");
+    c.plugin_action(
+        "git_status",
+        Action::new("toggle_diff").with_text("src/config.rs"),
+    );
+    // Put the cursor on the unstaged `src/config.rs` entry.
+    if let Some(text) =
+        c.ws.active_buffer()
+            .and_then(zeile_core::BufferKind::text)
+            .cloned()
+    {
+        let src = text.to_string();
+        if let Some(line) = src
+            .lines()
+            .position(|l| l.ends_with("src/config.rs") && l.contains("modified"))
+        {
+            let start = text.line_start_byte(LineIdx(line));
+            c.ws.set_selections(SelectionSet::from_range(
+                SelectionRange::point(start).min_width_1(&text),
+            ));
+        }
+    }
+}
+
+fn entry(path: &str, staged: bool, unstaged: bool, status: GitFileStatus) -> GitStatusEntry {
+    GitStatusEntry {
+        path: path.to_owned(),
+        staged,
+        unstaged,
+        status,
+    }
+}
+
+fn palette(c: &mut Controller) {
+    code(c);
+    c.sidebar.clear();
+    c.sidebar_plugin = None;
+    // `space` opens the pending-key infobox; the palette overlays the editor.
+    let _ = c.ws.handle_key(KeyInput::char(' '));
+    c.open_command_palette();
+    for ch in "open".chars() {
+        let _ = c.overlay_key(KeyInput::char(ch));
+    }
+}
+
+fn stress(c: &mut Controller) {
+    let text = stress_text(100_000);
+    let target = 50_000;
+    open_highlighted(
+        c,
+        "stress.rs",
+        &text,
+        LanguageId::Rust,
+        target - 80..target + 120,
+    );
+    c.goto(target, 4);
+    c.ws.set_status(zeile_core::Severity::Info, "stress buffer: 100,000 lines");
+}
