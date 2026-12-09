@@ -3,6 +3,10 @@ import editor
 /// Git status: a mini-Magit generated buffer with staged, unstaged, and untracked
 /// sections, an optional diff preview, and buffer-local key bindings.
 ///
+/// The panel shows the same files: a one-line summary (`2 staged · 3 unstaged ·
+/// 2 untracked`), then one row per file. Clicking the file opens it; the pill next to it
+/// stages or unstages it.
+///
 /// Keys (cursor-target rule: bindings carry no arguments, so the host fills them from the
 /// line under the cursor): `s` stage, `u` unstage, `Enter` open file, `d` toggle the diff
 /// preview, `r` refresh. `c` (and the "Commit staged changes" row and panel button) emit
@@ -21,6 +25,9 @@ const MAX_ITEMS = 150
 
 /// Upper bound for diff preview lines.
 const MAX_DIFF_LINES = 400
+
+/// Longest file path in a panel row, in bytes. Longer paths lose their leading folders.
+const MAX_PATH = 44
 
 /// Action name of the commit flow.
 const COMMIT_ACTION = "git:commit"
@@ -263,14 +270,108 @@ fn bind(name: String) -> editor.Action {
     editor.Action(name: name)
 }
 
-fn metric(id: String, label: String, n: Int, face: editor.Face) -> editor.UiNode {
-    editor.UiNode(
-        id: id,
-        kind: editor.NodeKind::Metric,
-        text: label,
-        detail: n.to_string(),
-        face: if n > 0 { face } else { editor.Face::Muted },
-    )
+// --- Panel ------------------------------------------------------------------------------
+
+/// The panel under construction: a flat node arena plus its root indices.
+record Panel {
+    roots: List<Int>,
+    nodes: List<editor.UiNode>,
+}
+
+/// One-character status badge of a file row.
+fn status_badge(status: String) -> String {
+    match status {
+        "added" => "A",
+        "deleted" => "D",
+        "renamed" => "R",
+        "untracked" => "?",
+        _ => "M",
+    }
+}
+
+/// The last `max` bytes of `s` at a character boundary (never more than `max`).
+fn byte_suffix(s: String, max: Int) -> String {
+    let len = s.byte_len()
+    if len <= max {
+        return s
+    }
+    let mut start = len - max
+    while start < len {
+        if let Some(tail) = s.slice(start, len) {
+            return tail
+        }
+        start = start + 1
+    }
+    ""
+}
+
+/// `path` shortened from the front to about `max` bytes, so the file name survives:
+/// `crates/zeile-protocol/src/config.rs` -> `…/src/config.rs`.
+fn tail_path(path: String, max: Int) -> String {
+    if path.byte_len() <= max {
+        return path
+    }
+    let tail = byte_suffix(path, max)
+    match tail.find("/") {
+        Some(i) => "…" + tail.slice(i, tail.byte_len()).unwrap_or(tail),
+        None => "…" + tail,
+    }
+}
+
+/// The one-line summary: `2 staged · 3 unstaged · 2 untracked`.
+fn stat_text(staged: Int, unstaged: Int, untracked: Int) -> String {
+    if staged + unstaged + untracked == 0 {
+        return "No changes"
+    }
+    staged.to_string() + " staged · " + unstaged.to_string() + " unstaged · " + untracked.to_string() + " untracked"
+}
+
+/// Append one section of file rows, rendering at most `budget` entries. Each row is the
+/// file (click to open) plus a pill that runs `verb` (`stage` or `unstage`) on it.
+fn push_files(p: Panel, id: String, title: String, entries: List<editor.GitStatusEntry>, budget: Int, verb: String, diff_path: String) -> Panel {
+    if entries.is_empty() {
+        return p
+    }
+    let mut out = p
+    let at = out.nodes.len()
+    out.roots.push(at)
+    out.nodes.push(editor.UiNode(id: id, kind: editor.NodeKind::Section, text: title, detail: entries.len().to_string()))
+    let mut kids: List<Int> = []
+    let shown = entries.slice(0, budget.max(0))
+    for i, e in shown {
+        let n = i.to_string()
+        let row = out.nodes.len()
+        kids.push(row)
+        out.nodes.push(editor.UiNode(id: id + ".row." + n, kind: editor.NodeKind::Row, children: [row + 1, row + 2]))
+        out.nodes.push(editor.UiNode(
+            id: id + ".item." + n,
+            kind: editor.NodeKind::ListItem,
+            text: tail_path(e.path, MAX_PATH),
+            detail: status_badge(e.status),
+            face: status_face(e.status),
+            active: e.path == diff_path,
+            action: Some(visit(e.path)),
+        ))
+        out.nodes.push(editor.UiNode(
+            id: id + ".act." + n,
+            kind: editor.NodeKind::Badge,
+            text: if verb == "unstage" { "Unstage" } else { "Stage" },
+            face: if verb == "unstage" { editor.Face::Muted } else { editor.Face::Success },
+            action: Some(editor.Action(name: verb, text_arg: e.path)),
+        ))
+    }
+    let hidden = entries.len() - shown.len()
+    if hidden > 0 {
+        kids.push(out.nodes.len())
+        out.nodes.push(editor.UiNode(
+            id: id + ".more",
+            kind: editor.NodeKind::Text,
+            text: "… " + hidden.to_string() + " more files",
+            face: editor.Face::Muted,
+        ))
+    }
+    out.nodes[at] = editor.UiNode(..out.nodes[at], children: kids)
+    out
 }
 
 pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
@@ -309,21 +410,18 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
         lines = lines.concat(diff_lines(st.diff_path))
     }
 
-    let panel = editor.UiDocument(
-        roots: [0, 1, 5, 6],
+    // Nodes 0..=4 are the header, the summary, and the action row with its two buttons.
+    let mut panel = Panel(
+        roots: [0, 1, 2],
         nodes: [
             editor.UiNode(id: "git.header", kind: editor.NodeKind::Header, text: "Git", face: editor.Face::Accent),
-            editor.UiNode(id: "git.counts", kind: editor.NodeKind::Row, children: [2, 3, 4]),
-            metric("git.count.staged", "Staged", staged.len(), editor.Face::Success),
-            metric("git.count.unstaged", "Unstaged", unstaged.len(), editor.Face::Warning),
-            metric("git.count.untracked", "Untracked", untracked.len(), editor.Face::Accent),
             editor.UiNode(
-                id: "git.refresh",
-                kind: editor.NodeKind::Button,
-                text: "Refresh",
-                detail: "r",
-                action: Some(bind("refresh")),
+                id: "git.stat",
+                kind: editor.NodeKind::StatLine,
+                text: stat_text(staged.len(), unstaged.len(), untracked.len()),
+                face: editor.Face::Muted,
             ),
+            editor.UiNode(id: "git.actions", kind: editor.NodeKind::Row, children: [3, 4]),
             editor.UiNode(
                 id: "git.commit",
                 kind: editor.NodeKind::Button,
@@ -332,14 +430,38 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
                 face: if staged.is_empty() { editor.Face::Muted } else { editor.Face::Accent },
                 action: Some(commit_action()),
             ),
+            editor.UiNode(
+                id: "git.refresh",
+                kind: editor.NodeKind::Button,
+                text: "Refresh",
+                detail: "r",
+                action: Some(bind("refresh")),
+            ),
         ],
     )
+    let mut room = MAX_ITEMS
+    panel = push_files(panel, "git.staged", "Staged", staged, room, "unstage", st.diff_path)
+    room = room - used(staged.len(), room)
+    panel = push_files(panel, "git.unstaged", "Unstaged", unstaged, room, "stage", st.diff_path)
+    room = room - used(unstaged.len(), room)
+    panel = push_files(panel, "git.untracked", "Untracked", untracked, room, "stage", st.diff_path)
+    if entries.is_empty() {
+        panel.roots.push(panel.nodes.len())
+        panel.nodes.push(editor.UiNode(
+            id: "git.clean",
+            kind: editor.NodeKind::Empty,
+            icon: "check",
+            text: "Working tree clean",
+            detail: "Nothing to commit",
+            face: editor.Face::Muted,
+        ))
+    }
 
     editor.PluginView(
         title: "Git",
         mode_name: "git-status",
         lines: lines,
-        panel: panel,
+        panel: editor.UiDocument(roots: panel.roots, nodes: panel.nodes),
         keys: [
             "s": bind("stage"),
             "u": bind("unstage"),
@@ -459,8 +581,86 @@ test "view binds Magit keys without arguments so the cursor line supplies the pa
     assert_eq(v.keys.get("s"), Some(editor.Action(name: "stage")))
     assert_eq(v.keys.get("u"), Some(editor.Action(name: "unstage")))
     assert_eq(v.keys.get("Enter"), Some(editor.Action(name: "visit")))
-    let metrics = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Metric)
-    assert_eq(metrics.map(|n| n.detail), ["2", "1", "1"])
+}
+
+fn node(v: editor.PluginView, id: String) -> editor.UiNode {
+    v.panel.nodes.filter(|n| n.id == id)[0]
+}
+
+fn rows(v: editor.PluginView, section: String) -> List<editor.UiNode> {
+    v.panel.nodes.filter(|n| n.kind == editor.NodeKind::ListItem && n.id.starts_with(section + ".item."))
+}
+
+/// Every node is a root or the child of exactly one node, and ids are unique.
+fn well_formed(v: editor.PluginView) -> Bool {
+    let reached = v.panel.roots.concat(v.panel.nodes.flat_map(|n| n.children))
+    let ids = v.panel.nodes.map(|n| n.id)
+    reached.len() == v.panel.nodes.len() && reached.unique().len() == reached.len() && ids.unique().len() == ids.len()
+}
+
+test "the panel summarizes counts in one line instead of metric tiles" {
+    mock editor.git_status_json = || SAMPLE
+    mock editor.git_diff_json = |path| ""
+    let v = view(init())
+    assert_eq(node(v, "git.stat").kind, editor.NodeKind::StatLine)
+    assert_eq(node(v, "git.stat").text, "2 staged · 1 unstaged · 1 untracked")
+    assert_eq(v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Metric).len(), 0)
+    assert_eq(stat_text(2, 3, 2), "2 staged · 3 unstaged · 2 untracked")
+    assert_eq(stat_text(0, 0, 0), "No changes")
+    let sections = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Section)
+    assert_eq(sections.map(|n| n.text), ["Staged", "Unstaged", "Untracked"])
+    assert_eq(sections.map(|n| n.detail), ["2", "1", "1"])
+    assert(well_formed(v))
+}
+
+test "panel file rows open on click and stage or unstage from their pill" {
+    mock editor.git_status_json = || SAMPLE
+    mock editor.git_diff_json = |path| ""
+    let v = view(encode(GitState(diff_path: "src/main.rs")))
+    let staged = rows(v, "git.staged")
+    assert_eq(staged.map(|n| n.text), ["old.rs", "src/lib.rs"])
+    assert_eq(staged.map(|n| n.detail), ["D", "A"])
+    assert_eq(staged.map(|n| n.face), [editor.Face::DiffDel, editor.Face::DiffAdd])
+    assert_eq(staged[1].action, Some(editor.Action(name: "visit", text_arg: "src/lib.rs")))
+    let unstage = node(v, "git.staged.act.1")
+    assert_eq(unstage.kind, editor.NodeKind::Badge)
+    assert_eq(unstage.text, "Unstage")
+    assert_eq(unstage.action, Some(editor.Action(name: "unstage", text_arg: "src/lib.rs")))
+    // The file and its pill sit side by side in one row.
+    let row = node(v, "git.staged.row.1")
+    assert_eq(row.kind, editor.NodeKind::Row)
+    assert_eq(row.children.map(|i| v.panel.nodes[i].id), ["git.staged.item.1", "git.staged.act.1"])
+
+    let unstaged = rows(v, "git.unstaged")
+    assert_eq(unstaged.map(|n| n.detail), ["M"])
+    // The file whose diff is previewed is the active row.
+    assert_eq(unstaged.map(|n| n.active), [true])
+    assert_eq(staged.map(|n| n.active), [false, false])
+    assert_eq(node(v, "git.unstaged.act.0").text, "Stage")
+    assert_eq(node(v, "git.unstaged.act.0").action, Some(editor.Action(name: "stage", text_arg: "src/main.rs")))
+    let untracked = rows(v, "git.untracked")
+    assert_eq(untracked.map(|n| n.detail), ["?"])
+    assert_eq(node(v, "git.untracked.act.0").action, Some(editor.Action(name: "stage", text_arg: "notes.txt")))
+}
+
+test "a file with staged and unstaged changes appears in both sections" {
+    mock editor.git_status_json = || r#"[{"path":"src/app.rs","staged":true,"unstaged":true,"status":"modified"}]"#
+    mock editor.git_diff_json = |path| ""
+    let v = view(init())
+    assert_eq(node(v, "git.stat").text, "1 staged · 1 unstaged · 0 untracked")
+    assert_eq(node(v, "git.staged.act.0").action, Some(editor.Action(name: "unstage", text_arg: "src/app.rs")))
+    assert_eq(node(v, "git.unstaged.act.0").action, Some(editor.Action(name: "stage", text_arg: "src/app.rs")))
+    assert(well_formed(v))
+}
+
+test "long paths keep the file name and lose leading folders" {
+    assert_eq(tail_path("src/main.rs", MAX_PATH), "src/main.rs")
+    assert_eq(tail_path("crates/zeile-protocol/src/config.rs", 20), "…/src/config.rs")
+    assert_eq(tail_path("a-very-long-file-name-without-folders.rs", 12), "…t-folders.rs")
+    // Multi-byte names are cut at a character boundary.
+    assert_eq(tail_path("notizen/grüße-und-überraschungen.md", 17), "…berraschungen.md")
+    assert_eq(status_badge("renamed"), "R")
+    assert_eq(status_badge("modified"), "M")
 }
 
 test "diff preview colors added, removed, and hunk lines" {
@@ -485,7 +685,14 @@ test "a clean tree says so" {
     mock editor.git_status_json = || "[]"
     let v = view(init())
     assert_eq(v.lines[v.lines.len() - 1].text, "Nothing to commit, working tree clean")
-    assert(v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Metric).all(|n| n.face == editor.Face::Muted))
+    assert_eq(node(v, "git.stat").text, "No changes")
+    let clean = node(v, "git.clean")
+    assert_eq(clean.kind, editor.NodeKind::Empty)
+    assert_eq(clean.text, "Working tree clean")
+    assert_eq(clean.icon, "check")
+    assert_eq(v.panel.nodes.filter(|n| n.kind == editor.NodeKind::ListItem).len(), 0)
+    assert_eq(node(v, "git.commit").face, editor.Face::Muted)
+    assert(well_formed(v))
 }
 
 test "unstage reports a pending unstage when the write is queued" {
@@ -566,6 +773,9 @@ test "huge untracked sets are capped with a trailing count" {
     // One staged entry used one slot of the shared budget.
     assert_eq(untracked[untracked.len() - 2].text, "  … 251 more files")
     assert_eq(untracked[untracked.len() - 2].action, None)
-    let metrics = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Metric)
-    assert_eq(metrics.map(|n| n.detail), ["1", "0", "400"])
+    // The panel shares the same budget and says what it left out.
+    assert_eq(node(v, "git.stat").text, "1 staged · 0 unstaged · 400 untracked")
+    assert_eq(v.panel.nodes.filter(|n| n.kind == editor.NodeKind::ListItem).len(), MAX_ITEMS)
+    assert_eq(node(v, "git.untracked.more").text, "… 251 more files")
+    assert(well_formed(v))
 }

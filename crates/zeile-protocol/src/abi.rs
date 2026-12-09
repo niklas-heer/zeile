@@ -266,15 +266,31 @@ pub enum NodeKind {
     /// Prominent summary card: `text` headline, `detail` subtitle, tinted by `face`, drawn
     /// with subtle depth; pressable when `action` is set.
     HeroCard,
+    /// Row of a list or tree: `text` label, muted `detail` on the right, a leading
+    /// [`UiNode::icon`], nesting from [`UiNode::indent_level`], highlighted when `active`,
+    /// pressable when `action` is set.
+    ListItem,
+    /// Quiet one-line summary in `text` (`"9 notes · 21 links · 2 broken"`).
+    StatLine,
+    /// Calm empty-state placeholder: optional [`UiNode::icon`], `text` headline, optional
+    /// `detail` hint; pressable when `action` is set.
+    Empty,
 }
 
 unit_enum!(
     NodeKind,
     type_names::NODE_KIND,
     [
-        Header, Section, Row, Col, Text, Metric, Button, Badge, Divider, Meter, Sparkline, HeroCard
+        Header, Section, Row, Col, Text, Metric, Button, Badge, Divider, Meter, Sparkline,
+        HeroCard, ListItem, StatLine, Empty
     ]
 );
+
+/// Deepest nesting a [`NodeKind::ListItem`] is drawn at; see [`UiNode::indent_level`].
+pub const MAX_LIST_INDENT: usize = 8;
+
+/// Longest [`UiNode::icon`] name in bytes.
+pub const MAX_ICON_BYTES: usize = 48;
 
 impl NodeKind {
     /// Whether nodes of this kind lay out children. Leaf kinds must have none
@@ -302,6 +318,15 @@ pub struct UiNode {
     pub max: i64,
     /// Bars of a [`NodeKind::Sparkline`], oldest first; ignored by other kinds.
     pub values: Vec<i64>,
+    /// Lucide-style icon name of a [`NodeKind::ListItem`] or [`NodeKind::Empty`] in
+    /// lowercase kebab-case, or `""` for none. Validated by [`UiNode::icon_is_valid`];
+    /// draw nothing for a name the host does not know.
+    #[serde(default)]
+    pub icon: String,
+    /// Nesting depth of a [`NodeKind::ListItem`] as the plugin sent it. Plugin-supplied:
+    /// render with [`UiNode::indent_level`].
+    #[serde(default)]
+    pub indent: i64,
 }
 
 record_codec!(
@@ -319,6 +344,8 @@ record_codec!(
         8 => value,
         9 => max,
         10 => values,
+        11 => icon,
+        12 => indent,
     ]
 );
 
@@ -337,14 +364,93 @@ impl UiNode {
             value: 0,
             max: 0,
             values: Vec::new(),
+            icon: String::new(),
+            indent: 0,
         }
     }
 
-    /// Set the action dispatched when the node is pressed (`Button`, `HeroCard`).
+    /// Set the action dispatched when the node is pressed (`Button`, `HeroCard`,
+    /// `ListItem`, `Empty`).
     #[must_use]
     pub fn with_action(mut self, action: Action) -> Self {
         self.action = Some(action);
         self
+    }
+
+    /// Set the icon name (`ListItem`, `Empty`).
+    #[must_use]
+    pub fn with_icon(mut self, icon: impl Into<String>) -> Self {
+        self.icon = icon.into();
+        self
+    }
+
+    /// Set the nesting depth of a `ListItem`.
+    #[must_use]
+    pub const fn with_indent(mut self, indent: i64) -> Self {
+        self.indent = indent;
+        self
+    }
+
+    /// A [`NodeKind::ListItem`]: `label` with muted `detail` on the right. Add an icon,
+    /// nesting, and a click target with [`Self::with_icon`], [`Self::with_indent`], and
+    /// [`Self::with_action`].
+    pub fn list_item(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            text: label.into(),
+            detail: detail.into(),
+            ..Self::new(id, NodeKind::ListItem)
+        }
+    }
+
+    /// A [`NodeKind::StatLine`] showing `text`.
+    pub fn stat_line(id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            face: Face::Muted,
+            ..Self::new(id, NodeKind::StatLine)
+        }
+    }
+
+    /// A [`NodeKind::Empty`] placeholder: `icon` (or `""`), a `headline`, and a `hint`.
+    pub fn empty_state(
+        id: impl Into<String>,
+        icon: impl Into<String>,
+        headline: impl Into<String>,
+        hint: impl Into<String>,
+    ) -> Self {
+        Self {
+            text: headline.into(),
+            detail: hint.into(),
+            icon: icon.into(),
+            face: Face::Muted,
+            ..Self::new(id, NodeKind::Empty)
+        }
+    }
+
+    /// `indent` clamped into `0..=`[`MAX_LIST_INDENT`]. Safe for any plugin number.
+    pub fn indent_level(&self) -> usize {
+        usize::try_from(self.indent).map_or(0, |n| n.min(MAX_LIST_INDENT))
+    }
+
+    /// Whether `icon` is empty or a lowercase kebab-case name (`[a-z0-9]` words joined by
+    /// single `-`) of at most [`MAX_ICON_BYTES`] bytes. Anything else, such as a path, is
+    /// rejected by [`UiDocument::validate`], so hosts can look icons up by name safely.
+    pub fn icon_is_valid(&self) -> bool {
+        let icon = self.icon.as_bytes();
+        if icon.is_empty() {
+            return true;
+        }
+        icon.len() <= MAX_ICON_BYTES
+            && icon.split(|b| *b == b'-').all(|word| {
+                !word.is_empty()
+                    && word
+                        .iter()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            })
     }
 
     /// A [`NodeKind::Sparkline`]: `label` above bars of `values` (oldest first), a
@@ -526,7 +632,7 @@ impl GraphEdge {
 /// Structured panel: a forest over a flat node arena, plus an optional knowledge graph
 /// (`editor.UiDocument`). Call [`UiDocument::validate`] before rendering one received
 /// from a plugin.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiDocument {
     pub roots: Vec<usize>,
     pub nodes: Vec<UiNode>,
@@ -534,18 +640,64 @@ pub struct UiDocument {
     pub graph_nodes: Vec<GraphNode>,
     /// Links between [`Self::graph_nodes`] ids.
     pub graph_edges: Vec<GraphEdge>,
+    /// Where the plugin asks to be presented: [`LAYOUT_SIDEBAR`] (the default) or
+    /// [`LAYOUT_CANVAS`]. Plugin-supplied: read it through [`Self::panel_layout`].
+    #[serde(default = "default_layout")]
+    pub layout: String,
 }
 
 record_codec!(
     UiDocument,
     type_names::UI_DOCUMENT,
-    [0 => roots, 1 => nodes, 2 => graph_nodes, 3 => graph_edges]
+    [0 => roots, 1 => nodes, 2 => graph_nodes, 3 => graph_edges, 4 => layout]
 );
+
+/// `UiDocument.layout` of a side panel (the default).
+pub const LAYOUT_SIDEBAR: &str = "sidebar";
+
+/// `UiDocument.layout` of a full-canvas showcase view.
+pub const LAYOUT_CANVAS: &str = "canvas";
+
+fn default_layout() -> String {
+    LAYOUT_SIDEBAR.to_owned()
+}
+
+/// Where a panel is presented; see [`UiDocument::panel_layout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PanelLayout {
+    /// A side panel next to the editor.
+    #[default]
+    Sidebar,
+    /// The whole editor canvas.
+    Canvas,
+}
+
+impl Default for UiDocument {
+    fn default() -> Self {
+        Self {
+            roots: Vec::new(),
+            nodes: Vec::new(),
+            graph_nodes: Vec::new(),
+            graph_edges: Vec::new(),
+            layout: default_layout(),
+        }
+    }
+}
 
 impl UiDocument {
     /// Whether the document carries a knowledge graph to draw.
     pub fn has_graph(&self) -> bool {
         !self.graph_nodes.is_empty()
+    }
+
+    /// The requested presentation. Any `layout` other than [`LAYOUT_CANVAS`] is a
+    /// sidebar, so a panel written for a newer host still renders.
+    pub fn panel_layout(&self) -> PanelLayout {
+        if self.layout == LAYOUT_CANVAS {
+            PanelLayout::Canvas
+        } else {
+            PanelLayout::Sidebar
+        }
     }
 }
 
@@ -632,6 +784,29 @@ pub struct EditorConfig {
     /// shell. Empty disables running agents.
     #[serde(default)]
     pub agent_command: Vec<String>,
+    /// Show line numbers relative to the cursor line.
+    #[serde(default)]
+    pub relative_numbers: bool,
+    /// Draw a faint vertical guide per indentation level.
+    #[serde(default = "default_true")]
+    pub indent_guides: bool,
+    /// Animate the caret between positions instead of jumping.
+    #[serde(default = "default_true")]
+    pub caret_glide: bool,
+    /// Milliseconds a pending key prefix waits before the which-key popup appears.
+    #[serde(default = "default_whichkey_delay_ms")]
+    pub whichkey_delay_ms: u32,
+    /// Show frame and plugin timings for development.
+    #[serde(default)]
+    pub dev_stats: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_whichkey_delay_ms() -> u32 {
+    200
 }
 
 /// Keymap preset names `EditorConfig.keymap` accepts.
@@ -661,6 +836,11 @@ record_codec!(
         10 => minimal_chrome,
         11 => zen_width,
         12 => agent_command,
+        13 => relative_numbers,
+        14 => indent_guides,
+        15 => caret_glide,
+        16 => whichkey_delay_ms,
+        17 => dev_stats,
     ]
 );
 
@@ -685,12 +865,18 @@ impl Default for EditorConfig {
                 "terminal_panel".to_owned(),
                 "wrapped".to_owned(),
                 "plugin_manager".to_owned(),
+                "files".to_owned(),
             ],
             keymap: "helix".to_owned(),
             custom_themes: Vec::new(),
             minimal_chrome: false,
             zen_width: 780,
             agent_command: Vec::new(),
+            relative_numbers: false,
+            indent_guides: true,
+            caret_glide: true,
+            whichkey_delay_ms: default_whichkey_delay_ms(),
+            dev_stats: false,
         }
     }
 }
@@ -1096,6 +1282,42 @@ impl Default for StatsInfo {
             plugin_runs: 0,
         }
     }
+}
+
+/// Element of `editor.list_dir(path)` (`editor.DirEntry`): one entry of a workspace
+/// directory.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DirEntry {
+    pub name: String,
+    /// Workspace-relative path, usable with `editor.list_dir` and `editor.open_file`.
+    pub path: String,
+    pub is_dir: bool,
+    /// `"modified"`, `"added"`, `"deleted"`, `"renamed"`, `"untracked"`, or `""` when
+    /// unchanged.
+    pub git_status: String,
+}
+
+/// Most entries a host sends for one `editor.list_dir` call.
+pub const MAX_DIR_ENTRIES: usize = 500;
+
+/// Severities `editor.notify` accepts.
+pub const TOAST_SEVERITIES: &[&str] = &["info", "success", "warning", "error"];
+
+/// A toast a plugin emitted through `editor.notify`. The plugin host collects these per
+/// run and hands them to the app together with the run's writes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct UiToast {
+    /// One of [`TOAST_SEVERITIES`].
+    pub severity: String,
+    /// One short line.
+    pub title: String,
+    /// Optional longer text, `""` for none.
+    pub detail: String,
+    /// Editor command offered as the toast's button, in keybinding syntax
+    /// (`"plugin.git_status"`), or `""` for none. Run it only when the user presses the
+    /// button.
+    pub action_cmd: String,
 }
 
 /// Element of `editor.plugins_registry_json()` (`editor.PluginRegistryEntry`).

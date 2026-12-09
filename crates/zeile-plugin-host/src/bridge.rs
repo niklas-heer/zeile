@@ -6,7 +6,8 @@
 //! - [`BufferReadView`]: line access without copying a whole buffer, implemented for
 //!   `Vec<String>`, `[String]`, and [`zeile_core::DocumentText`].
 //! - [`QueuedWrite`]: every write extern, captured during a run and committed by the app
-//!   only when the run finishes cleanly.
+//!   only when the run finishes cleanly. Toasts from `editor.notify` are collected the
+//!   same way, as [`zeile_protocol::UiToast`]s.
 //! - [`PluginBrokerPolicy`]: runtime scope checks applied to each write before it is queued.
 
 use std::borrow::Cow;
@@ -18,7 +19,7 @@ use std::sync::Arc;
 use morrow::{HostError, HostValue};
 use serde::{Deserialize, Serialize};
 use zeile_core::{DocumentText, LineIdx};
-use zeile_protocol::{HostCodec, STATS_PERIODS, StatsInfo, WorkRequest};
+use zeile_protocol::{HostCodec, STATS_PERIODS, StatsInfo, TOAST_SEVERITIES, UiToast, WorkRequest};
 
 // ---------------------------------------------------------------------------------------
 // Read side
@@ -95,7 +96,7 @@ impl BufferReadView for DocumentText {
     }
 }
 
-/// Everything the eighteen read externs can observe. Implementations must be a consistent,
+/// Everything the nineteen read externs can observe. Implementations must be a consistent,
 /// pinned view for the duration of one plugin run.
 pub trait HostDataProvider {
     fn buffer_id(&self) -> i64;
@@ -144,7 +145,21 @@ pub trait HostDataProvider {
     fn plugins_registry_json(&self) -> Cow<'_, str> {
         Cow::Borrowed("[]")
     }
+    /// JSON `List<DirEntry>` (`zeile_protocol::DirEntry`) for workspace directory `path`,
+    /// directories first, at most `zeile_protocol::MAX_DIR_ENTRIES` entries. Defaults to
+    /// `"[]"`.
+    ///
+    /// `path` already passed [`PluginBrokerPolicy::resolve_path`]: it is `""` for the
+    /// workspace root, or a normalized workspace-relative path without `..` whose real
+    /// target lies inside the workspace. Implementations still decide what to hide
+    /// (ignored files, `.git`).
+    fn list_dir(&self, _path: &str) -> String {
+        EMPTY_DIR_LISTING_JSON.to_owned()
+    }
 }
+
+/// `editor.list_dir(path)` answer for an unknown, refused, or empty directory.
+pub const EMPTY_DIR_LISTING_JSON: &str = "[]";
 
 /// `editor.vault_graph_json()` answer when no note index is available.
 pub const EMPTY_VAULT_GRAPH_JSON: &str = r#"{"nodes":[],"edges":[]}"#;
@@ -206,6 +221,9 @@ pub struct HostSnapshot {
     pub stats: BTreeMap<String, String>,
     /// JSON `List<PluginRegistryEntry>` for `editor.plugins_registry_json`.
     pub plugins_registry_json: String,
+    /// `workspace-relative directory -> JSON List<DirEntry>` for `editor.list_dir`; the
+    /// workspace root is `""`. A missing directory answers `"[]"`.
+    pub dir_listings: BTreeMap<String, String>,
 }
 
 impl HostSnapshot {
@@ -228,6 +246,7 @@ impl HostSnapshot {
             agent_activity_json: EMPTY_AGENT_ACTIVITY_JSON.to_owned(),
             stats: BTreeMap::new(),
             plugins_registry_json: "[]".to_owned(),
+            dir_listings: BTreeMap::new(),
         }
     }
 
@@ -264,6 +283,10 @@ impl fmt::Debug for HostSnapshot {
             .field("agent_activity_bytes", &self.agent_activity_json.len())
             .field("stats_periods", &self.stats.keys().collect::<Vec<_>>())
             .field("plugins_registry_bytes", &self.plugins_registry_json.len())
+            .field(
+                "dir_listings",
+                &self.dir_listings.keys().collect::<Vec<_>>(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -334,6 +357,12 @@ impl HostDataProvider for HostSnapshot {
 
     fn plugins_registry_json(&self) -> Cow<'_, str> {
         Cow::Borrowed(&self.plugins_registry_json)
+    }
+
+    fn list_dir(&self, path: &str) -> String {
+        self.dir_listings
+            .get(path)
+            .map_or_else(|| EMPTY_DIR_LISTING_JSON.to_owned(), Clone::clone)
     }
 }
 
@@ -495,6 +524,15 @@ pub enum PolicyViolation {
     InvalidCharacters {
         extern_name: String,
     },
+    /// `editor.notify` got a severity outside `zeile_protocol::TOAST_SEVERITIES`.
+    UnknownSeverity(String),
+    TooManyToasts {
+        limit: usize,
+    },
+    /// One run listed more directories than the policy allows.
+    TooManyDirListings {
+        limit: usize,
+    },
 }
 
 impl fmt::Display for PolicyViolation {
@@ -547,6 +585,13 @@ impl fmt::Display for PolicyViolation {
                     f,
                     "{extern_name}: argument contains whitespace or control characters"
                 )
+            }
+            Self::UnknownSeverity(severity) => write!(f, "unknown severity `{severity}`"),
+            Self::TooManyToasts { limit } => {
+                write!(f, "more than {limit} notifications in one call")
+            }
+            Self::TooManyDirListings { limit } => {
+                write!(f, "more than {limit} directory listings in one call")
             }
         }
     }
@@ -617,8 +662,24 @@ pub struct PluginBrokerPolicy {
     pub max_terminal_input_bytes: usize,
     /// Maximum bytes of a `terminal_open` cwd or a `switch_project` path.
     pub max_path_bytes: usize,
-    /// Maximum bytes of a `plugin_manage` spec or an `agent_control` task id.
+    /// Maximum bytes of a `plugin_manage` spec, an `agent_control` task id, or a `notify`
+    /// title or action command.
     pub max_spec_bytes: usize,
+    /// Maximum `notify` toasts collected from one run.
+    #[serde(default = "default_max_toasts")]
+    pub max_toasts_per_call: usize,
+    /// Maximum `list_dir` calls answered in one run; later calls answer `"[]"`. Each call
+    /// may read a directory from disk, so this bounds a run's I/O.
+    #[serde(default = "default_max_dir_listings")]
+    pub max_dir_listings_per_call: usize,
+}
+
+const fn default_max_toasts() -> usize {
+    4
+}
+
+const fn default_max_dir_listings() -> usize {
+    64
 }
 
 impl Default for PluginBrokerPolicy {
@@ -632,6 +693,8 @@ impl Default for PluginBrokerPolicy {
             max_terminal_input_bytes: 4 * 1024,
             max_path_bytes: 4 * 1024,
             max_spec_bytes: 512,
+            max_toasts_per_call: default_max_toasts(),
+            max_dir_listings_per_call: default_max_dir_listings(),
         }
     }
 }
@@ -812,6 +875,35 @@ impl PluginBrokerPolicy {
         Ok(())
     }
 
+    /// Check a toast from `editor.notify`, given how many this run already emitted: a known
+    /// severity, a non-empty single-line title and a detail within the message limits, no
+    /// NUL bytes, and an `action_cmd` that is empty or one command token.
+    pub fn check_toast(&self, toast: &UiToast, emitted: usize) -> Result<(), PolicyViolation> {
+        const NAME: &str = "editor.notify";
+        if emitted >= self.max_toasts_per_call {
+            return Err(PolicyViolation::TooManyToasts {
+                limit: self.max_toasts_per_call,
+            });
+        }
+        if !TOAST_SEVERITIES.contains(&toast.severity.as_str()) {
+            // Bound the echoed value: it is plugin-controlled.
+            let severity = toast.severity.chars().take(32).collect();
+            return Err(PolicyViolation::UnknownSeverity(severity));
+        }
+        self.check_text(NAME, &toast.title, self.max_spec_bytes)?;
+        Self::check_non_empty(NAME, &toast.title)?;
+        if toast.title.chars().any(char::is_control) {
+            return Err(PolicyViolation::InvalidCharacters {
+                extern_name: NAME.to_owned(),
+            });
+        }
+        self.check_text(NAME, &toast.detail, self.max_message_bytes)?;
+        if !toast.action_cmd.is_empty() {
+            self.check_token(NAME, &toast.action_cmd)?;
+        }
+        Ok(())
+    }
+
     /// Check `write` against the policy, given the writes already queued in this run.
     pub fn check(
         &self,
@@ -965,7 +1057,11 @@ pub(crate) struct Broker<'a> {
     policy: &'a PluginBrokerPolicy,
     access: WriteAccess,
     pub(crate) writes: Vec<QueuedWrite>,
+    /// Toasts from `editor.notify`, in call order. Transactional like `writes`.
+    pub(crate) toasts: Vec<UiToast>,
     pub(crate) rejected: Vec<PolicyViolation>,
+    /// `editor.list_dir` calls answered from the provider in this run.
+    dir_listings: usize,
 }
 
 fn arg<T: HostCodec>(name: &str, args: &[HostValue], idx: usize) -> Result<T, HostError> {
@@ -994,7 +1090,9 @@ impl<'a> Broker<'a> {
             policy,
             access,
             writes: Vec::new(),
+            toasts: Vec::new(),
             rejected: Vec::new(),
+            dir_listings: 0,
         }
     }
 
@@ -1044,9 +1142,73 @@ impl<'a> Broker<'a> {
                 text(s.stats_json(stats_period(&period)))
             }
             "editor.plugins_registry_json" => text(s.plugins_registry_json()),
+            "editor.list_dir" => {
+                let path: String = arg(name, args, 0)?;
+                HostValue::String(self.list_dir(name, &path))
+            }
+            "editor.notify" => {
+                let toast = UiToast {
+                    severity: arg(name, args, 0)?,
+                    title: arg(name, args, 1)?,
+                    detail: arg(name, args, 2)?,
+                    action_cmd: arg(name, args, 3)?,
+                };
+                HostValue::Bool(self.notify(name, toast))
+            }
             _ => return self.write(name, args).map(HostValue::Bool),
         };
         Ok(value)
+    }
+
+    /// Answer `editor.list_dir`: `""` and `"."` are the workspace root; any other path
+    /// must resolve inside the workspace. A refused path or a run past its listing budget
+    /// answers an empty listing and records why.
+    fn list_dir(&mut self, name: &str, path: &str) -> String {
+        let limit = self.policy.max_dir_listings_per_call;
+        if self.dir_listings >= limit {
+            // Record the refusal once, however often the plugin keeps asking.
+            if self.dir_listings == limit {
+                self.rejected
+                    .push(PolicyViolation::TooManyDirListings { limit });
+                self.dir_listings = limit.saturating_add(1);
+            }
+            return EMPTY_DIR_LISTING_JSON.to_owned();
+        }
+        let dir = if path.is_empty() {
+            String::new()
+        } else {
+            let checked = self
+                .policy
+                .check_text(name, path, self.policy.max_path_bytes)
+                .and_then(|()| self.policy.resolve_path(name, path));
+            match checked {
+                Ok(resolved) if resolved.relative == Path::new(".") => String::new(),
+                Ok(resolved) => resolved.relative.to_string_lossy().into_owned(),
+                Err(violation) => {
+                    self.rejected.push(violation);
+                    return EMPTY_DIR_LISTING_JSON.to_owned();
+                }
+            }
+        };
+        self.dir_listings += 1;
+        self.snap.list_dir(&dir)
+    }
+
+    /// Answer `editor.notify`: collect the toast when the export may write and the toast
+    /// passes [`PluginBrokerPolicy::check_toast`].
+    fn notify(&mut self, name: &str, toast: UiToast) -> bool {
+        if self.access == WriteAccess::Denied {
+            return self.reject(PolicyViolation::WritesDenied {
+                extern_name: name.to_owned(),
+            });
+        }
+        match self.policy.check_toast(&toast, self.toasts.len()) {
+            Ok(()) => {
+                self.toasts.push(toast);
+                true
+            }
+            Err(violation) => self.reject(violation),
+        }
     }
 
     fn write(&mut self, name: &str, args: &[HostValue]) -> Result<bool, HostError> {

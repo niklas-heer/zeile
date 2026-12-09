@@ -106,6 +106,19 @@ pub enum NodeKind {
     /// `face`. Hosts draw it with subtle depth (perspective tilt and shadow); `action`, when
     /// set, makes the whole card pressable.
     HeroCard,
+    /// Row of a list or tree: `text` is the label, `detail` is muted metadata on the right
+    /// (a line such as `L32`, a date, a git badge), `icon` names a leading icon, `indent` is
+    /// the nesting depth (hosts clamp it into `0..=8`), `active` highlights the row (the
+    /// symbol under the cursor, the open file), `face` tints the icon and label, and
+    /// `action` is dispatched on click or `Enter`. Hosts keep `detail` whole and shorten
+    /// `text` from the end when the row is too narrow, so put a path's file name last.
+    ListItem,
+    /// Quiet one-line summary in `text`, such as `"9 notes · 21 links · 2 broken"`. Use it
+    /// instead of rows of `Metric` tiles in a sidebar.
+    StatLine,
+    /// Calm empty-state placeholder: an optional `icon`, a `text` headline, an optional
+    /// `detail` hint, and an optional `action` that makes it pressable.
+    Empty,
 }
 
 /// Node of a flat-arena panel. `children` are indices into `UiDocument.nodes`.
@@ -113,6 +126,11 @@ pub enum NodeKind {
 /// `face` doubles as the tone of `Badge`, `Meter`, `Sparkline`, and `HeroCard` nodes
 /// (`Success`, `Warning`, `Error`, `Accent`, `Muted`). `value` is only read by `Meter`,
 /// `max` by `Meter` and `Sparkline`, and `values` only by `Sparkline`.
+///
+/// `icon` is read by `ListItem` and `Empty`: a Lucide-style icon name in lowercase
+/// kebab-case (`"folder-open"`, `"file-rust"`, `"function"`), at most 48 bytes, or `""` for
+/// none. Hosts reject any other spelling and draw nothing for a name they do not know.
+/// `indent` is only read by `ListItem`.
 pub record UiNode {
     id: String,
     kind: NodeKind,
@@ -125,6 +143,8 @@ pub record UiNode {
     value: Int = 0,
     max: Int = 0,
     values: List<Int> = [],
+    icon: String = "",
+    indent: Int = 0,
 }
 
 /// Node of a knowledge graph a panel asks the host to draw natively. `id` is unique and
@@ -151,13 +171,18 @@ pub record GraphEdge {
 
 /// Structured panel: a forest over a flat node arena, plus an optional knowledge graph.
 /// Hosts reject documents with duplicate ids, invalid indices, cycles, shared or orphaned
-/// nodes, depth above 32, more than 4096 nodes, or more than 90 `values` on a node; and graphs with more than 256 nodes or
+/// nodes, depth above 32, more than 4096 nodes, more than 90 `values` on a node, or an
+/// `icon` that is not a short kebab-case name; and graphs with more than 256 nodes or
 /// 1024 edges, empty or duplicate node ids, or edges whose endpoints name no node.
+///
+/// `layout` asks where the host presents the panel: `"sidebar"` (the default) or
+/// `"canvas"` for a full-canvas showcase. Hosts treat any other value as `"sidebar"`.
 pub record UiDocument {
     roots: List<Int> = [],
     nodes: List<UiNode> = [],
     graph_nodes: List<GraphNode> = [],
     graph_edges: List<GraphEdge> = [],
+    layout: String = "sidebar",
 }
 
 /// Everything a plugin shows: a generated text buffer, an optional structured panel, and
@@ -378,6 +403,17 @@ pub record StatsInfo {
     plugin_runs: Int,
 }
 
+/// Element of `list_dir(path)`: one entry of a workspace directory. `path` is
+/// workspace-relative and can be passed back to `list_dir` (directories) or `open_file`
+/// (files). `git_status` is `"modified"`, `"added"`, `"deleted"`, `"renamed"`,
+/// `"untracked"`, or `""` for an unchanged entry.
+pub record DirEntry {
+    name: String,
+    path: String,
+    is_dir: Bool,
+    git_status: String,
+}
+
 /// Element of `plugins_registry_json()`: an installed plugin, theme, or keymap. `kind` is
 /// `"plugin"`, `"theme"`, or `"keymap"`; `source` is where it came from (`"builtin"`, a
 /// GitHub spec such as `"github:owner/repo"`, or a local path); `path` is its file.
@@ -435,6 +471,12 @@ pub record ThemeDef {
 ///   arguments, for example `["claude", "-p"]` or `["codex", "exec"]`. The host appends the
 ///   prompt as one final argument and runs the program directly, never through a shell.
 ///   Empty (the default) disables running agents.
+/// - `relative_numbers` shows line numbers relative to the cursor line.
+/// - `indent_guides` draws a faint vertical guide per indentation level.
+/// - `caret_glide` animates the caret between positions instead of jumping.
+/// - `whichkey_delay_ms` is how long a pending key prefix waits before the which-key
+///   popup appears.
+/// - `dev_stats` shows frame and plugin timings for development.
 pub record EditorConfig {
     theme: String = "dark",
     font_size: Int = 14,
@@ -445,13 +487,18 @@ pub record EditorConfig {
     keybindings: Map<String, String> = [:],
     plugins: List<String> = [
         "outline", "diagnostics", "git_status", "org_mode", "vault_graph",
-        "agent_studio", "projects", "terminal_panel", "wrapped", "plugin_manager",
+        "agent_studio", "projects", "terminal_panel", "wrapped", "plugin_manager", "files",
     ],
     keymap: String = "helix",
     custom_themes: List<ThemeDef> = [],
     minimal_chrome: Bool = false,
     zen_width: Int = 780,
     agent_command: List<String> = [],
+    relative_numbers: Bool = false,
+    indent_guides: Bool = true,
+    caret_glide: Bool = true,
+    whichkey_delay_ms: Int = 200,
+    dev_stats: Bool = false,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -520,6 +567,13 @@ pub extern fn stats_json(period: String) -> String
 /// JSON `List<PluginRegistryEntry>`: installed plugins, themes, and keymaps.
 pub extern fn plugins_registry_json() -> String
 
+/// JSON `List<DirEntry>`: the entries of workspace directory `path` (`""` is the workspace
+/// root), directories first, then by name. Answers `"[]"` for a path outside the
+/// workspace, a file, or a missing directory. Hosts send at most 500 entries per directory
+/// and skip what the workspace ignores (such as `.git` and build output). One run may list
+/// a bounded number of directories (64 by default); later calls answer `"[]"`.
+pub extern fn list_dir(path: String) -> String
+
 // ---------------------------------------------------------------------------------------
 // Transactional write externs (capabilities: EditBuffer, Navigate, GitMutate, AsyncWork,
 // Terminal, Projects, Agent, ManagePlugins). Each returns `false` when the host refuses.
@@ -540,6 +594,15 @@ pub extern fn switch_projection(kind: String) -> Bool
 
 /// Show `msg` in the status line.
 pub extern fn set_status(msg: String) -> Bool
+
+/// Show a toast notification. `severity` is `"info"`, `"success"`, `"warning"`, or
+/// `"error"`; `title` is one short line; `detail` is optional longer text. `action_cmd`,
+/// when not empty, names an editor command in keybinding syntax (`"plugin.git_status"`,
+/// `"command_palette"`) that the toast offers as a button; the host runs it only when the
+/// user presses that button. Answers `false` for an unknown severity, an empty or
+/// multi-line title, or once a run has raised its few allowed toasts (4 by default). Like
+/// every write, it is refused in `view` and discarded when the run fails.
+pub extern fn notify(severity: String, title: String, detail: String, action_cmd: String) -> Bool
 
 /// Queue slow work (git, file I/O) for the plugin's `work` export; the reply arrives later
 /// as `Event::WorkDone`.

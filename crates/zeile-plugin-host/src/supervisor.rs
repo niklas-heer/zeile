@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use morrow::{HostValue, ReplayError, Transcript, replay_transcript};
 use zeile_protocol::{
     Action, BUILTIN_PLUGINS, CapabilitySummary, CompiledModule, HostCodec, PLUGIN_EXPORTS,
-    PluginEvent, PluginView, StateEnvelope, WorkReply, WorkRequest, builtin_plugin_source,
+    PluginEvent, PluginView, StateEnvelope, UiToast, WorkReply, WorkRequest, builtin_plugin_source,
     compile_plugin, decode_view, is_valid_plugin_name, read_plugin_source,
 };
 
@@ -215,10 +215,12 @@ pub enum ReloadOutcome {
     PendingApproval(CapabilitySummary),
 }
 
-/// Result of one dispatch. `writes` is empty whenever `error` is set.
+/// Result of one dispatch. `writes` and `toasts` are empty whenever `error` is set.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DispatchResult {
     pub writes: Vec<QueuedWrite>,
+    /// Toasts the run emitted through `editor.notify`, for the app to show.
+    pub toasts: Vec<UiToast>,
     /// Writes the broker refused; the plugin saw `false`.
     pub rejected: Vec<PolicyViolation>,
     /// The plugin's state changed, so its view should be refreshed.
@@ -904,6 +906,7 @@ impl PluginSupervisor {
                 plugin.last_error = None;
                 DispatchResult {
                     writes: out.writes,
+                    toasts: out.toasts,
                     rejected: out.rejected,
                     view_dirty: true,
                     telemetry: Some(out.telemetry),
@@ -915,6 +918,7 @@ impl PluginSupervisor {
                 plugin.last_error = Some(msg.clone());
                 DispatchResult {
                     writes: Vec::new(),
+                    toasts: Vec::new(),
                     rejected: out.rejected,
                     view_dirty: false,
                     telemetry: Some(out.telemetry),
@@ -1014,6 +1018,7 @@ impl PluginSupervisor {
                 reply: Some(reply),
                 result: DispatchResult {
                     writes: out.writes,
+                    toasts: out.toasts,
                     rejected: out.rejected,
                     view_dirty: false,
                     telemetry: Some(out.telemetry),

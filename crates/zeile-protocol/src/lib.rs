@@ -20,12 +20,14 @@ pub mod sources;
 pub mod validate;
 
 pub use abi::{
-    Action, AgentActivity, AgentEdit, AgentTask, DiagnosticInfo, DiagnosticSeverity, EditorConfig,
-    Face, GenLine, GitDiff, GitFileStatus, GitStatusEntry, GraphEdge, GraphNode, KEYMAP_PRESETS,
-    NodeKind, OrgTaskInfo, PluginEvent, PluginRegistryEntry, PluginView, ProjectInfo, ProtoSpan,
-    STATS_PERIODS, StatAmount, StateEnvelope, StatsInfo, SymbolInfo, TerminalError, TerminalLine,
-    TerminalSnapshot, ThemeDef, UiDocument, UiNode, VaultGraphInfo, VaultLinkInfo, VaultNoteInfo,
-    WorkReply, WorkRequest, json_payload, type_names,
+    Action, AgentActivity, AgentEdit, AgentTask, DiagnosticInfo, DiagnosticSeverity, DirEntry,
+    EditorConfig, Face, GenLine, GitDiff, GitFileStatus, GitStatusEntry, GraphEdge, GraphNode,
+    KEYMAP_PRESETS, LAYOUT_CANVAS, LAYOUT_SIDEBAR, MAX_DIR_ENTRIES, MAX_ICON_BYTES,
+    MAX_LIST_INDENT, NodeKind, OrgTaskInfo, PanelLayout, PluginEvent, PluginRegistryEntry,
+    PluginView, ProjectInfo, ProtoSpan, STATS_PERIODS, StatAmount, StateEnvelope, StatsInfo,
+    SymbolInfo, TOAST_SEVERITIES, TerminalError, TerminalLine, TerminalSnapshot, ThemeDef,
+    UiDocument, UiNode, UiToast, VaultGraphInfo, VaultLinkInfo, VaultNoteInfo, WorkReply,
+    WorkRequest, json_payload, type_names,
 };
 pub use capability::{
     CapabilityKind, CapabilitySummary, EDITOR_EXTERNS, ExternCapability, capability_of,
@@ -34,7 +36,7 @@ pub use codec::{DecodeError, HostCodec, from_host_value, to_host_value};
 pub use sources::{
     ABI_VERSION, AGENT_STUDIO_MR, BUILTIN_KEYMAP_PRESETS, BUILTIN_PLUGINS, CONFIG_EXPORT,
     CompiledModule, DEFAULT_CONFIG_MR, DIAGNOSTICS_MR, EDITOR_INTERFACE_MR, EXAMPLE_THEME_SOURCE,
-    GIT_STATUS_MR, INTERFACE_MODULE, KEYMAP_DOOM_MR, KEYMAP_EMACS_MR, KEYMAP_EXPORT,
+    FILES_MR, GIT_STATUS_MR, INTERFACE_MODULE, KEYMAP_DOOM_MR, KEYMAP_EMACS_MR, KEYMAP_EXPORT,
     KEYMAP_HELIX_MR, KEYMAP_NEOVIM_MR, ORG_MODE_MR, OUTLINE_MR, PLUGIN_EXPORTS, PLUGIN_MANAGER_MR,
     PLUGIN_MAX_SLICES, PLUGIN_SLICE_FUEL, PLUGIN_TOTAL_FUEL, PROJECTS_MR, ProtocolError,
     REQUIRED_PLUGIN_EXPORTS, ROOT_MODULE, TERMINAL_PANEL_MR, THEME_EXPORT, VAULT_GRAPH_MR,

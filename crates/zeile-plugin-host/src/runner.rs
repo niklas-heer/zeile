@@ -19,7 +19,9 @@ use morrow::{
     Step, Trap, TrapKind, Vm,
 };
 use serde::{Deserialize, Serialize};
-use zeile_protocol::{CompiledModule, PLUGIN_MAX_SLICES, PLUGIN_SLICE_FUEL, PLUGIN_TOTAL_FUEL};
+use zeile_protocol::{
+    CompiledModule, PLUGIN_MAX_SLICES, PLUGIN_SLICE_FUEL, PLUGIN_TOTAL_FUEL, UiToast,
+};
 
 use crate::bridge::{
     Broker, HostDataProvider, PluginBrokerPolicy, PolicyViolation, QueuedWrite, WriteAccess,
@@ -119,6 +121,9 @@ pub struct RunOutput {
     pub result: Result<HostValue, RunError>,
     /// Policy-approved writes, in call order. Always empty when `result` is an error.
     pub writes: Vec<QueuedWrite>,
+    /// Toasts the run emitted through `editor.notify`, in call order. Always empty when
+    /// `result` is an error.
+    pub toasts: Vec<UiToast>,
     /// Writes the broker refused (the plugin saw `false`). Kept even on failure.
     pub rejected: Vec<PolicyViolation>,
     pub telemetry: RunTelemetry,
@@ -166,8 +171,8 @@ fn extern_name(program: &Program, extern_idx: u32) -> String {
 /// when the run fails ([`TranscriptCapture::OnFailure`]).
 ///
 /// With [`WriteAccess::Transactional`], write externs are checked against `policy` and
-/// queued; with [`WriteAccess::Denied`] they return `false`. Writes are returned only when
-/// the export returns a value.
+/// queued; with [`WriteAccess::Denied`] they return `false`. Writes and toasts are
+/// returned only when the export returns a value.
 pub fn run_export(
     module: &CompiledModule,
     export: &str,
@@ -219,6 +224,7 @@ pub fn run_export_with(
                     rendered: e.render(Some(&module.sources), RenderOptions::plain()),
                 }),
                 writes: Vec::new(),
+                toasts: Vec::new(),
                 rejected: Vec::new(),
                 telemetry,
                 transcript_json: None,
@@ -287,7 +293,10 @@ pub fn run_export_with(
         None
     };
     let Broker {
-        writes, rejected, ..
+        writes,
+        toasts,
+        rejected,
+        ..
     } = broker;
     match result {
         Ok((value, stats)) => {
@@ -296,6 +305,7 @@ pub fn run_export_with(
             RunOutput {
                 result: Ok(value),
                 writes,
+                toasts,
                 rejected,
                 telemetry,
                 transcript_json,
@@ -305,6 +315,7 @@ pub fn run_export_with(
         Err(err) => RunOutput {
             result: Err(err),
             writes: Vec::new(),
+            toasts: Vec::new(),
             rejected,
             telemetry,
             transcript_json,

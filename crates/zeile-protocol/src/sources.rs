@@ -42,6 +42,7 @@ pub const PROJECTS_MR: &str = include_str!("../plugins/projects.mr");
 pub const TERMINAL_PANEL_MR: &str = include_str!("../plugins/terminal_panel.mr");
 pub const WRAPPED_MR: &str = include_str!("../plugins/wrapped.mr");
 pub const PLUGIN_MANAGER_MR: &str = include_str!("../plugins/plugin_manager.mr");
+pub const FILES_MR: &str = include_str!("../plugins/files.mr");
 
 /// Pure keymap preset modules. Each exports `pub fn keybindings() -> Map<String, String>`
 /// in `config.mr` keybinding syntax (`"C-s": "save"`, `"insert:C-a": "line_start"`),
@@ -81,6 +82,7 @@ pub const BUILTIN_PLUGINS: &[(&str, &str)] = &[
     ("terminal_panel", TERMINAL_PANEL_MR),
     ("wrapped", WRAPPED_MR),
     ("plugin_manager", PLUGIN_MANAGER_MR),
+    ("files", FILES_MR),
 ];
 
 /// Exports a plugin may define. `init`, `update`, and `view` are required; `work` and

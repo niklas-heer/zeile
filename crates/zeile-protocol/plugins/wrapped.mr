@@ -8,6 +8,9 @@ import std.text as stdtext
 /// Actions (`update`): `wrap:period:week`, `wrap:period:month`, `wrap:period:quarter`,
 /// `wrap:period:year`, and `wrap:period:all` pick the period.
 ///
+/// The panel asks for the `canvas` layout: a wide, centered page instead of the narrow
+/// sidebar column. A host without a canvas shows the same nodes in the sidebar.
+///
 /// Built only on public externs and node kinds: any plugin can read `editor.stats_json` and
 /// draw the same `HeroCard`, `Sparkline`, and `Meter` nodes.
 ///
@@ -195,7 +198,7 @@ fn highlights(s: editor.StatsInfo, period: String) -> String {
     if has_peak(s) {
         parts.push("Peak coding at " + hour_label(s.peak_hour))
     } else if !s.favorite_theme.is_empty() {
-        parts.push("Favorite theme: " + short(s.favorite_theme))
+        parts.push("Top theme: " + short(s.favorite_theme))
     }
     if parts.is_empty() {
         return "Your coding " + period_phrase(period)
@@ -328,11 +331,11 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
     }
     if !s.favorite_theme.is_empty() {
         kids.push(nodes.len())
-        nodes.push(badge("wrap.theme", "Theme " + short(s.favorite_theme), editor.Face::Accent))
+        nodes.push(badge("wrap.theme", "Top theme: " + short(s.favorite_theme), editor.Face::Accent))
     }
     if !s.favorite_keymap.is_empty() {
         kids.push(nodes.len())
-        nodes.push(badge("wrap.keymap", "Keymap " + short(s.favorite_keymap), editor.Face::Accent))
+        nodes.push(badge("wrap.keymap", "Top keymap: " + short(s.favorite_keymap), editor.Face::Accent))
     }
     kids.push(nodes.len())
     nodes.push(badge("wrap.plugins", plural(s.plugin_runs, "plugin run", "plugin runs"), editor.Face::Muted))
@@ -352,7 +355,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
         title: "Wrapped",
         mode_name: "wrapped",
         lines: lines,
-        panel: editor.UiDocument(roots: roots, nodes: nodes),
+        panel: editor.UiDocument(roots: roots, nodes: nodes, layout: "canvas"),
         keys: [
             "1": editor.Action(name: "wrap:period:week"),
             "2": editor.Action(name: "wrap:period:month"),
@@ -466,14 +469,16 @@ test "populated stats render a hero card, metrics, a sparkline, and rankings" {
     assert_eq(projects.map(|n| n.value), [78, 21])
     // The peak hour moved into the hero card, so the footer does not repeat it.
     let footer = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Badge).map(|n| n.text)
-    assert_eq(footer, ["Theme tokyo-night", "Keymap helix", "321 plugin runs"])
+    assert_eq(footer, ["Top theme: tokyo-night", "Top keymap: helix", "321 plugin runs"])
+    // Wrapped is a page, not a sidebar column.
+    assert_eq(v.panel.layout, "canvas")
     assert_eq(v.lines[1].text, "42h 15m · 18.4k lines · 12-day streak")
     assert_eq(v.lines[2].text, "Top language: Rust · Peak coding at 09:00")
 }
 
 test "highlights fall back when languages or the peak hour are missing" {
     let bare = editor.StatsInfo(..empty_stats("week"), minutes: 30, favorite_theme: "dark")
-    assert_eq(highlights(bare, "week"), "Favorite theme: dark")
+    assert_eq(highlights(bare, "week"), "Top theme: dark")
     let projects = editor.StatsInfo(..bare, projects: [editor.StatAmount(name: "hub", minutes: 30)], peak_hour: 23)
     assert_eq(highlights(projects, "week"), "Top project: hub · Peak coding at 23:00")
     assert_eq(highlights(empty_stats("year"), "year"), "Your coding this year")

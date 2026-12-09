@@ -14,6 +14,11 @@ import std.text as stdtext
 ///   text (the "+ Run Task" button) the host prompts and sends the text back.
 /// - `agent:stop` stops the task whose id is `text_arg`.
 ///
+/// The panel is a one-line summary (`1 running · 1 waiting · 1 done`), the tab row, and
+/// the active tab. The live tab shows the active task as a plain card (title, the file the
+/// agent is in, status pills) above a timeline of its recent edits; every edit and task is
+/// a clickable `ListItem`.
+///
 /// Built only on public externs and node kinds: any plugin can read
 /// `editor.agent_activity_json` and call `editor.agent_control` and `editor.switch_project`
 /// the same way.
@@ -30,8 +35,9 @@ const MAX_LOG = 40
 const MAX_TITLE = 56
 const MAX_PATH = 48
 const MAX_SUMMARY = 64
-/// Edit rows in the side panel: the summary is cut short so the file name keeps its room.
-const MAX_ROW_SUMMARY = 20
+/// Longest path in a panel row, in bytes. Longer paths lose their leading folders, so the
+/// file name and line always survive (`…/config.rs:32`).
+const MAX_ROW_PATH = 28
 const MAX_LOG_LINE = 120
 
 record StudioState {
@@ -243,17 +249,39 @@ fn location(path: String, line: Int) -> String {
     short(path, MAX_PATH) + ":" + (line + 1).to_string()
 }
 
-/// The file name of `path` (`src/config.rs` -> `config.rs`).
-fn file_name(path: String) -> String {
-    match path.split("/").filter(|c| !c.is_empty()).last() {
-        Some(name) => name,
-        None => path,
+/// The last `max` bytes of `s` at a character boundary (never more than `max`).
+fn byte_suffix(s: String, max: Int) -> String {
+    let len = s.byte_len()
+    if len <= max {
+        return s
+    }
+    let mut start = len - max
+    while start < len {
+        if let Some(tail) = s.slice(start, len) {
+            return tail
+        }
+        start = start + 1
+    }
+    ""
+}
+
+/// `path` shortened from the front to about `max` bytes, so the file name survives:
+/// `crates/zeile-protocol/src/config.rs` -> `…/src/config.rs`.
+fn tail_path(path: String, max: Int) -> String {
+    if path.byte_len() <= max {
+        return path
+    }
+    let tail = byte_suffix(path, max)
+    match tail.find("/") {
+        Some(i) => "…" + tail.slice(i, tail.byte_len()).unwrap_or(tail),
+        None => "…" + tail,
     }
 }
 
-/// A compact `file.rs:42` location for narrow panel rows.
+/// A compact `…/config.rs:32` location for narrow panel rows: cut from the front, never
+/// from the file name or the line.
 fn short_location(path: String, line: Int) -> String {
-    short(file_name(path), 32) + ":" + (line + 1).to_string()
+    tail_path(path, MAX_ROW_PATH) + ":" + (line + 1).to_string()
 }
 
 fn focus_action(t: editor.AgentTask) -> editor.Action {
@@ -292,21 +320,38 @@ fn muted(id: String, text: String) -> editor.UiNode {
     editor.UiNode(id: id, kind: editor.NodeKind::Text, text: text, face: editor.Face::Muted)
 }
 
-fn metric(id: String, label: String, n: Int, face: editor.Face) -> editor.UiNode {
-    editor.UiNode(id: id, kind: editor.NodeKind::Metric, text: label, detail: n.to_string(), face: if n > 0 { face } else { editor.Face::Muted })
+/// The one-line summary: `1 running · 1 waiting · 1 done`.
+fn stat_text(running: Int, waiting: Int, done: Int) -> String {
+    running.to_string() + " running · " + waiting.to_string() + " waiting · " + done.to_string() + " done"
 }
 
-/// An edit row: the file name and line on the left (never squeezed to `src/…`), the diff
-/// stat and a short summary on the right.
-fn edit_button(id: String, e: editor.AgentEdit) -> editor.UiNode {
-    let summary = one_line(e.summary, MAX_ROW_SUMMARY)
+/// Icon name of a task by its status.
+fn status_icon(s: String) -> String {
+    match s {
+        "running" => "circle-dot",
+        "waiting" => "clock",
+        "done" => "check",
+        "failed" => "x",
+        _ => "circle",
+    }
+}
+
+/// One entry of the edit timeline: where the agent edited (path cut from the front) and
+/// the diff stat. Clicking it jumps to the edit.
+fn edit_row(id: String, e: editor.AgentEdit) -> editor.UiNode {
     editor.UiNode(
         id: id,
-        kind: editor.NodeKind::Button,
+        kind: editor.NodeKind::ListItem,
         text: short_location(e.path, e.line),
-        detail: if summary.is_empty() { diffstat(e.added, e.removed) } else { diffstat(e.added, e.removed) + " · " + summary },
+        detail: diffstat(e.added, e.removed),
+        icon: "pencil",
         action: Some(jump_action(e.path, e.line)),
     )
+}
+
+/// A calm empty state with an optional call to action.
+fn empty(id: String, icon: String, headline: String, hint: String) -> editor.UiNode {
+    editor.UiNode(id: id, kind: editor.NodeKind::Empty, icon: icon, text: headline, detail: hint, face: editor.Face::Muted)
 }
 
 fn styled(text: String, face: editor.Face) -> editor.GenLine {
@@ -337,23 +382,42 @@ fn close_section(o: Out, sec: Int, kids: List<Int>) -> Out {
 fn live(o: Out, a: editor.AgentActivity) -> Out {
     let mut out = o
     let Some(t) = active_task(a) else {
-        out = push_root(out, muted("agent.live.empty", "No agent is working right now"))
+        out = push_root(out, empty("agent.live.empty", "bot", "No agent is working right now", "Pick a task on the Tasks tab to follow it"))
         out.lines.push(styled("  No agent is working right now", editor.Face::Muted))
         return out
     }
     let here = if t.active_file.is_empty() { "idle" } else { location(t.active_file, t.active_line) }
-    // The hero names where the agent is; project, status, diff, and agent live in the
-    // badge row right below it, so neither repeats the other.
+    // The active-task card: the title, the file the agent is in, then project, status,
+    // diff, and agent as pills. A plain section, so nothing tilts or glows at rest.
+    let card = out.nodes.len()
     out = push_root(out, editor.UiNode(
-        id: "agent.hero",
-        kind: editor.NodeKind::HeroCard,
+        id: "agent.active",
+        kind: editor.NodeKind::Section,
         text: title_of(t),
-        detail: if t.active_file.is_empty() { "No active file" } else { "Active: " + here },
-        face: status_face(t.status),
-        action: Some(focus_action(t)),
+        face: editor.Face::Heading,
+        children: [card + 1, card + 2],
     ))
-    let row = out.nodes.len()
-    out = push_root(out, editor.UiNode(id: "agent.live.badges", kind: editor.NodeKind::Row, children: [row + 1, row + 2, row + 3, row + 4]))
+    out.nodes.push(if t.active_file.is_empty() {
+        editor.UiNode(
+            id: "agent.active.file",
+            kind: editor.NodeKind::ListItem,
+            text: "No active file",
+            icon: status_icon(t.status),
+            face: editor.Face::Muted,
+            action: Some(focus_action(t)),
+        )
+    } else {
+        editor.UiNode(
+            id: "agent.active.file",
+            kind: editor.NodeKind::ListItem,
+            text: short_location(t.active_file, t.active_line),
+            icon: "file-code",
+            face: status_face(t.status),
+            active: true,
+            action: Some(jump_action(t.active_file, t.active_line)),
+        )
+    })
+    out.nodes.push(editor.UiNode(id: "agent.live.badges", kind: editor.NodeKind::Row, children: [card + 3, card + 4, card + 5, card + 6]))
     out.nodes.push(badge("agent.live.project", project_name(t), editor.Face::Keyword))
     out.nodes.push(badge("agent.live.status", t.status, status_face(t.status)))
     out.nodes.push(badge("agent.live.diff", diffstat(added(t), removed(t)), editor.Face::DiffAdd))
@@ -376,7 +440,7 @@ fn live(o: Out, a: editor.AgentActivity) -> Out {
         let mut kids: List<Int> = []
         for i, e in edits {
             kids.push(out.nodes.len())
-            out.nodes.push(edit_button("agent.live.edit." + i.to_string(), e))
+            out.nodes.push(edit_row("agent.live.edit." + i.to_string(), e))
             out.lines.push(editor.GenLine(text: "  " + location(e.path, e.line) + "  " + diffstat(e.added, e.removed), depth: 1, section: "live", action: Some(jump_action(e.path, e.line))))
         }
         out = close_section(out, sec, kids)
@@ -405,18 +469,15 @@ fn tasks(o: Out, a: editor.AgentActivity, active_id: String) -> Out {
             out = push_root(out, editor.UiNode(id: "agent.project." + i.to_string(), kind: editor.NodeKind::Section, text: project, detail: count.to_string()))
             out.lines.push(editor.GenLine(..styled(project, editor.Face::Heading), section: "tasks"))
         }
-        let key = i.to_string()
-        let row = out.nodes.len()
-        kids.push(row)
-        out.nodes.push(editor.UiNode(id: "agent.task.row." + key, kind: editor.NodeKind::Row, children: [row + 1, row + 2]))
-        out.nodes.push(badge("agent.task.status." + key, t.status, status_face(t.status)))
+        kids.push(out.nodes.len())
         out.nodes.push(editor.UiNode(
-            id: "agent.task." + key,
-            kind: editor.NodeKind::Button,
+            id: "agent.task." + i.to_string(),
+            kind: editor.NodeKind::ListItem,
             text: title_of(t),
-            detail: short(t.agent, 16) + " · " + diffstat(added(t), removed(t)),
+            detail: diffstat(added(t), removed(t)),
+            icon: status_icon(t.status),
             active: t.id == active_id,
-            face: if t.id == active_id { editor.Face::Accent } else { editor.Face::Default },
+            face: status_face(t.status),
             action: Some(focus_action(t)),
         ))
         let status_text = "[" + t.status + "]"
@@ -454,7 +515,7 @@ fn edits(o: Out, a: editor.AgentActivity) -> Out {
                 break
             }
             kids.push(out.nodes.len())
-            out.nodes.push(edit_button("agent.edit." + n.to_string(), e))
+            out.nodes.push(edit_row("agent.edit." + n.to_string(), e))
             let loc = location(e.path, e.line)
             out.lines.push(editor.GenLine(
                 text: "  " + loc + "  " + diffstat(e.added, e.removed) + "  " + project_name(t),
@@ -472,7 +533,7 @@ fn edits(o: Out, a: editor.AgentActivity) -> Out {
     }
     if total == 0 {
         kids.push(out.nodes.len())
-        out.nodes.push(muted("agent.edits.empty", "No edits yet"))
+        out.nodes.push(empty("agent.edits.empty", "pencil", "No edits yet", ""))
         out.lines.push(styled("  No edits yet", editor.Face::Muted))
     }
     let mut closed = close_section(out, sec, kids)
@@ -483,7 +544,7 @@ fn edits(o: Out, a: editor.AgentActivity) -> Out {
 fn log(o: Out, a: editor.AgentActivity) -> Out {
     let mut out = o
     let Some(t) = active_task(a) else {
-        out = push_root(out, muted("agent.log.empty", "No active task"))
+        out = push_root(out, empty("agent.log.empty", "bot", "No active task", ""))
         out.lines.push(styled("  No active task", editor.Face::Muted))
         return out
     }
@@ -517,7 +578,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
     let follow = if a.follow_enabled { "ON" } else { "OFF" }
 
     let nodes = [
-        editor.UiNode(id: "agent.header", kind: editor.NodeKind::Header, text: "Agent Studio", detail: running.to_string() + " running", face: editor.Face::Accent),
+        editor.UiNode(id: "agent.header", kind: editor.NodeKind::Header, text: "Agent Studio", face: editor.Face::Accent),
         editor.UiNode(id: "agent.tabs", kind: editor.NodeKind::Row, children: [2, 3, 4, 5]),
         tab_button("live", st.tab),
         tab_button("tasks", st.tab),
@@ -541,15 +602,15 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
             face: editor.Face::Accent,
             action: Some(editor.Action(name: "agent:new_task", int_arg: 1)),
         ),
-        editor.UiNode(id: "agent.metrics", kind: editor.NodeKind::Row, children: [10, 11, 12]),
-        metric("agent.metric.running", "Running", running, editor.Face::Accent),
-        metric("agent.metric.waiting", "Waiting", waiting, editor.Face::Warning),
-        metric("agent.metric.done", "Done", done, editor.Face::Success),
+        editor.UiNode(id: "agent.stat", kind: editor.NodeKind::StatLine, text: stat_text(running, waiting, done), face: editor.Face::Muted),
     ]
     let head = "Agent Studio: " + tab_label(st.tab) + "    Follow " + follow
     let mut out = Out(nodes: nodes, roots: [0, 1, 6, 9], lines: [styled(head, editor.Face::Heading)])
     if a.tasks.is_empty() {
-        out = push_root(out, muted("agent.empty", "No agent tasks yet. Start one with + Run Task."))
+        out = push_root(out, editor.UiNode(
+            ..empty("agent.empty", "bot", "No agent tasks yet", "Start one with + Run Task"),
+            action: Some(editor.Action(name: "agent:new_task", int_arg: 1)),
+        ))
         out.lines.push(styled("  No agent tasks yet. Press n to run one.", editor.Face::Muted))
     } else {
         out = match st.tab {
@@ -693,42 +754,84 @@ test "new tasks need a prompt and stop needs a known task" {
     assert_eq(update(init(), ev_text("agent:stop", "src/stats.rs")), init())
 }
 
-test "the live tab shows a hero card for the active task" {
+/// Every node is a root or the child of exactly one node, and ids are unique.
+fn well_formed(v: editor.PluginView) -> Bool {
+    let reached = v.panel.roots.concat(v.panel.nodes.flat_map(|n| n.children))
+    let ids = v.panel.nodes.map(|n| n.id)
+    reached.len() == v.panel.nodes.len() && reached.unique().len() == reached.len() && ids.unique().len() == ids.len()
+}
+
+test "the live tab shows a crisp card for the active task" {
     mock editor.agent_activity_json = || ACTIVITY
     let v = view(init())
-    let hero = node(v, "agent.hero")
-    assert_eq(hero.kind, editor.NodeKind::HeroCard)
-    assert_eq(hero.text, "Add wrapped stats")
-    assert_eq(hero.detail, "Active: src/stats.rs:42")
+    // A plain titled section: no hero card, so nothing tilts at rest.
+    assert_eq(v.panel.nodes.filter(|n| n.kind == editor.NodeKind::HeroCard).len(), 0)
+    let card = node(v, "agent.active")
+    assert_eq(card.kind, editor.NodeKind::Section)
+    assert_eq(card.text, "Add wrapped stats")
+    assert_eq(card.face, editor.Face::Heading)
+    assert_eq(card.children.map(|i| v.panel.nodes[i].id), ["agent.active.file", "agent.live.badges"])
+    let file = node(v, "agent.active.file")
+    assert_eq(file.kind, editor.NodeKind::ListItem)
+    assert_eq(file.text, "src/stats.rs:42")
+    assert_eq(file.icon, "file-code")
+    assert(file.active)
+    assert_eq(file.face, editor.Face::Accent)
+    assert_eq(file.action, Some(editor.Action(name: "agent:jump", int_arg: 41, text_arg: "src/stats.rs")))
     let badges = v.panel.nodes.filter(|n| n.id.starts_with("agent.live.") && n.kind == editor.NodeKind::Badge).map(|n| n.text)
     assert_eq(badges, ["zeile", "running", "+31 −2", "claude"])
-    assert(badges.all(|b| !hero.detail.contains(b)))
-    assert_eq(hero.face, editor.Face::Accent)
-    assert_eq(hero.action, Some(editor.Action(name: "agent:focus", text_arg: "t2")))
     assert_eq(node(v, "agent.follow").text, "Follow Agent: OFF")
     assert_eq(node(v, "agent.new").action, Some(editor.Action(name: "agent:new_task", int_arg: 1)))
+    assert(well_formed(v))
+}
+
+test "one quiet line replaces the three metric tiles" {
+    mock editor.agent_activity_json = || ACTIVITY
+    let v = view(init())
+    assert_eq(node(v, "agent.stat").kind, editor.NodeKind::StatLine)
+    assert_eq(node(v, "agent.stat").text, "1 running · 1 waiting · 1 done")
+    assert_eq(v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Metric).len(), 0)
+    assert_eq(v.panel.roots.slice(0, 4).map(|i| v.panel.nodes[i].id), ["agent.header", "agent.tabs", "agent.controls", "agent.stat"])
+    assert_eq(stat_text(0, 2, 13), "0 running · 2 waiting · 13 done")
+}
+
+test "recent edits form a clickable timeline" {
+    mock editor.agent_activity_json = || ACTIVITY
+    let v = view(init())
     let edits = v.panel.nodes.filter(|n| n.id.starts_with("agent.live.edit."))
-    assert_eq(edits.map(|n| n.text), ["stats.rs:42", "lib.rs:10"])
-    assert_eq(edits[0].detail, "+30 −2 · Add the stats store")
+    assert(edits.all(|n| n.kind == editor.NodeKind::ListItem && n.icon == "pencil"))
+    assert_eq(edits.map(|n| n.text), ["src/stats.rs:42", "src/lib.rs:10"])
+    assert_eq(edits.map(|n| n.detail), ["+30 −2", "+1 −0"])
     assert_eq(edits[1].action, Some(editor.Action(name: "agent:jump", int_arg: 9, text_arg: "src/lib.rs")))
-    let metrics = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Metric).map(|n| n.detail)
-    assert_eq(metrics, ["1", "1", "1"])
+    let section = node(v, "agent.live.edits")
+    assert_eq(section.text, "Recent edits")
+    assert_eq(section.children.len(), 2)
 }
 
-test "edit rows keep the file name and cut the summary instead" {
+test "edit rows cut long paths from the front and keep the file name and line" {
     let e = editor.AgentEdit(path: "crates/zeile-protocol/src/config.rs", line: 31, added: 15, removed: 3, summary: "Skip comments when parsing the config header")
-    let row = edit_button("x", e)
-    assert_eq(row.text, "config.rs:32")
-    assert(row.detail.starts_with("+15 −3 · Skip comments"))
-    assert(row.detail.char_len() <= "+15 −3 · ".char_len() + MAX_ROW_SUMMARY)
+    let row = edit_row("x", e)
+    assert_eq(row.text, "…/src/config.rs:32")
+    assert_eq(row.detail, "+15 −3")
     assert_eq(row.action, Some(editor.Action(name: "agent:jump", int_arg: 31, text_arg: "crates/zeile-protocol/src/config.rs")))
-    assert_eq(file_name("README.md"), "README.md")
-    assert_eq(file_name("docs/"), "docs")
+    assert_eq(tail_path("crates/zeile-protocol/src/config.rs", 12), "…/config.rs")
+    assert_eq(tail_path("crates/zeile-protocol/src/config.rs", 12) + ":32", "…/config.rs:32")
+    assert_eq(short_location("README.md", 0), "README.md:1")
+    assert_eq(tail_path("a-very-long-file-name-without-folders.rs", 12), "…t-folders.rs")
+    // Multi-byte names are cut at a character boundary.
+    assert_eq(tail_path("notizen/grüße-und-überraschungen.md", 17), "…berraschungen.md")
 }
 
-test "an active task without a file says so in the hero card" {
+test "an active task without a file says so in the card" {
     mock editor.agent_activity_json = || r#"{"follow_enabled":false,"active_task_id":"t3","tasks":[{"id":"t3","project":"zeile","project_path":"/src/zeile","title":"Fix flaky test","agent":"claude","status":"waiting","active_file":"","active_line":0,"recent_edits":[],"log":[]}]}"#
-    assert_eq(node(view(init()), "agent.hero").detail, "No active file")
+    let v = view(init())
+    let file = node(v, "agent.active.file")
+    assert_eq(file.text, "No active file")
+    assert_eq(file.icon, "clock")
+    assert(!file.active)
+    assert_eq(file.action, Some(editor.Action(name: "agent:focus", text_arg: "t3")))
+    assert_eq(node(v, "agent.stat").text, "0 running · 1 waiting · 0 done")
+    assert(well_formed(v))
 }
 
 test "the tasks tab groups tasks by project, running first" {
@@ -736,9 +839,14 @@ test "the tasks tab groups tasks by project, running first" {
     let v = view(encode(StudioState(tab: "tasks")))
     let sections = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Section).map(|n| n.text)
     assert_eq(sections, ["hub", "zeile"])
-    let tasks = v.panel.nodes.filter(|n| n.id.starts_with("agent.task.") && n.kind == editor.NodeKind::Button)
+    let tasks = v.panel.nodes.filter(|n| n.id.starts_with("agent.task.") && n.kind == editor.NodeKind::ListItem)
     assert_eq(tasks.map(|n| n.text), ["Sync repos", "Add wrapped stats", "Fix flaky test"])
     assert_eq(tasks.map(|n| n.active), [false, true, false])
+    assert_eq(tasks.map(|n| n.icon), ["check", "circle-dot", "clock"])
+    assert_eq(tasks.map(|n| n.detail), ["+4 −1", "+31 −2", "+0 −0"])
+    assert_eq(tasks.map(|n| n.face), [editor.Face::Success, editor.Face::Accent, editor.Face::Warning])
+    assert_eq(tasks[0].action, Some(editor.Action(name: "agent:focus", text_arg: "t1")))
+    assert(well_formed(v))
     let lines = v.lines.filter(|l| l.action.is_some()).map(|l| l.text)
     assert_eq(lines, ["  [done] Sync repos", "  [running] Add wrapped stats", "  [waiting] Fix flaky test"])
 }
@@ -747,6 +855,9 @@ test "edits and log tabs list edits across tasks and the active log" {
     mock editor.agent_activity_json = || ACTIVITY
     let e = view(encode(StudioState(tab: "edits")))
     assert_eq(node(e, "agent.edits").detail, "3")
+    let rows = e.panel.nodes.filter(|n| n.kind == editor.NodeKind::ListItem)
+    assert_eq(rows.map(|n| n.text), ["docs/sync.md:4", "src/stats.rs:42", "src/lib.rs:10"])
+    assert(well_formed(e))
     assert_eq(e.lines.filter(|l| l.section == "edits").map(|l| l.text), [
         "  docs/sync.md:4  +4 −1  hub",
         "  src/stats.rs:42  +30 −2  zeile",
@@ -759,7 +870,13 @@ test "edits and log tabs list edits across tasks and the active log" {
 test "no tasks renders an empty state and follow ON when enabled" {
     mock editor.agent_activity_json = || r#"{"follow_enabled":true,"active_task_id":"","tasks":[]}"#
     let v = view(init())
-    assert_eq(node(v, "agent.empty").text, "No agent tasks yet. Start one with + Run Task.")
+    let none = node(v, "agent.empty")
+    assert_eq(none.kind, editor.NodeKind::Empty)
+    assert_eq(none.text, "No agent tasks yet")
+    assert_eq(none.detail, "Start one with + Run Task")
+    assert_eq(none.icon, "bot")
+    assert_eq(none.action, Some(editor.Action(name: "agent:new_task", int_arg: 1)))
+    assert_eq(node(v, "agent.stat").text, "0 running · 0 waiting · 0 done")
     assert_eq(node(v, "agent.follow").text, "Follow Agent: ON")
     assert(node(v, "agent.follow").active)
 }
@@ -790,7 +907,8 @@ fn busy(n: Int) -> String {
 test "large task boards are capped" {
     mock editor.agent_activity_json = || busy(60)
     let t = view(encode(StudioState(tab: "tasks")))
-    assert_eq(t.panel.nodes.filter(|n| n.id.starts_with("agent.task.") && n.kind == editor.NodeKind::Button).len(), MAX_TASKS)
+    assert_eq(t.panel.nodes.filter(|n| n.id.starts_with("agent.task.") && n.kind == editor.NodeKind::ListItem).len(), MAX_TASKS)
+    assert(well_formed(t))
     assert_eq(node(t, "agent.tasks.more").text, "… 20 more tasks")
     let e = view(encode(StudioState(tab: "edits")))
     assert_eq(e.lines.filter(|l| l.section == "edits").len(), MAX_EDITS)

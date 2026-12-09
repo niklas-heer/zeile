@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use zeile_plugin_host::{CapabilityLockfile, HostSnapshot, PluginBrokerPolicy, PluginSupervisor};
 use zeile_protocol::{
-    AgentActivity, AgentEdit, AgentTask, DiagnosticInfo, DiagnosticSeverity, GitDiff,
+    AgentActivity, AgentEdit, AgentTask, DiagnosticInfo, DiagnosticSeverity, DirEntry, GitDiff,
     GitFileStatus, GitStatusEntry, PluginRegistryEntry, ProjectInfo, StatAmount, StatsInfo,
     SymbolInfo, TerminalError, TerminalLine, TerminalSnapshot, json_payload,
 };
@@ -66,6 +66,27 @@ pub fn snapshot() -> HostSnapshot {
         },
     ])
     .unwrap();
+    let entry = |name: &str, path: &str, is_dir: bool, git_status: &str| DirEntry {
+        name: name.to_owned(),
+        path: path.to_owned(),
+        is_dir,
+        git_status: git_status.to_owned(),
+    };
+    snap.dir_listings = BTreeMap::from([
+        (
+            String::new(),
+            json_payload(&[
+                entry("src", "src", true, ""),
+                entry("notes.md", "notes.md", false, "untracked"),
+                entry("Cargo.toml", "Cargo.toml", false, ""),
+            ])
+            .unwrap(),
+        ),
+        (
+            "src".to_owned(),
+            json_payload(&[entry("parser.rs", "src/parser.rs", false, "modified")]).unwrap(),
+        ),
+    ]);
     snap.git_diffs = BTreeMap::from([(
         "src/parser.rs".to_owned(),
         json_payload(&GitDiff {

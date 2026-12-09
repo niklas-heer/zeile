@@ -1,4 +1,4 @@
-//! The ten first-party plugins run end to end through the supervisor.
+//! The eleven first-party plugins run end to end through the supervisor.
 
 mod common;
 
@@ -9,8 +9,8 @@ use common::{builtin_supervisor, snapshot, workbench_snapshot};
 use zeile_core::DocumentText;
 use zeile_plugin_host::{HostSnapshot, PluginStatus, PolicyViolation, QueuedWrite};
 use zeile_protocol::{
-    Action, BUILTIN_PLUGINS, Face, NodeKind, OrgTaskInfo, PluginEvent, VaultGraphInfo,
-    VaultLinkInfo, VaultNoteInfo, WorkRequest, json_payload,
+    Action, BUILTIN_PLUGINS, Face, NodeKind, OrgTaskInfo, PanelLayout, PluginEvent, UiNode,
+    UiToast, VaultGraphInfo, VaultLinkInfo, VaultNoteInfo, WorkRequest, json_payload,
 };
 
 #[test]
@@ -33,6 +33,7 @@ fn builtins_load_active_and_render_views() {
         [
             "agent_studio",
             "diagnostics",
+            "files",
             "git_status",
             "org_mode",
             "outline",
@@ -684,6 +685,176 @@ fn status(message: &str) -> QueuedWrite {
     }
 }
 
+fn list_items(nodes: &[UiNode]) -> Vec<(&str, &str, &str, usize, bool)> {
+    nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::ListItem)
+        .map(|n| {
+            (
+                n.text.as_str(),
+                n.icon.as_str(),
+                n.detail.as_str(),
+                n.indent_level(),
+                n.active,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn outline_panel_is_the_clickable_symbol_tree() {
+    let mut sup = builtin_supervisor();
+    let snap = snapshot();
+    sup.load_builtin("outline").unwrap();
+    let view = sup.refresh_view("outline", &snap).unwrap().clone();
+    assert_eq!(view.panel.validate(), Ok(()));
+    assert_eq!(
+        list_items(&view.panel.nodes),
+        [
+            ("Parser", "struct", "L1", 0, false),
+            ("parse", "function", "L5", 1, true),
+            ("// TODO: track spans", "circle", "L2", 0, false),
+        ]
+    );
+    let stat = view.panel.node_by_id("outline.stat").unwrap().1;
+    assert_eq!(
+        (stat.kind, stat.text.as_str()),
+        (NodeKind::StatLine, "2 symbols · 1 task · Rust")
+    );
+
+    // Clicking a row jumps there through the same public extern any plugin has.
+    let click = view
+        .panel
+        .node_by_id("outline.sym.1")
+        .unwrap()
+        .1
+        .action
+        .clone()
+        .expect("row action");
+    let result = sup.dispatch_event("outline", PluginEvent::Action(click), &snap);
+    assert_eq!(result.error, None);
+    assert_eq!(
+        result.writes,
+        [QueuedWrite::JumpTo {
+            path: "src/parser.rs".to_owned(),
+            line: 4
+        }]
+    );
+    let named = sup.dispatch_event("outline", act("outline:jump:0"), &snap);
+    assert_eq!(
+        named.writes,
+        [QueuedWrite::JumpTo {
+            path: "src/parser.rs".to_owned(),
+            line: 0
+        }]
+    );
+
+    // An empty buffer gets a calm empty state instead of a blank panel.
+    let empty = HostSnapshot::default();
+    let view = sup.refresh_view("outline", &empty).unwrap().clone();
+    assert_eq!(view.panel.validate(), Ok(()));
+    let none = view.panel.node_by_id("outline.empty").unwrap().1;
+    assert_eq!(
+        (none.kind, none.text.as_str()),
+        (NodeKind::Empty, "Nothing to outline")
+    );
+}
+
+#[test]
+fn files_lists_the_workspace_and_opens_files_through_public_externs() {
+    let mut sup = builtin_supervisor();
+    let snap = snapshot();
+    sup.load_builtin("files").unwrap();
+    let view = sup.refresh_view("files", &snap).unwrap().clone();
+    assert_eq!(view.panel.validate(), Ok(()));
+    assert_eq!(
+        list_items(&view.panel.nodes),
+        [
+            ("src", "folder", "", 0, false),
+            ("Cargo.toml", "file-toml", "", 0, false),
+            ("notes.md", "file-md", "?", 0, false),
+        ]
+    );
+    let stat = view.panel.node_by_id("files.stat").unwrap().1;
+    assert_eq!(stat.text, "3 entries · 1 changed");
+
+    // Expanding a folder is plugin state; the next view lists it one level deeper.
+    let toggle = view
+        .panel
+        .node_by_id("files.item:src")
+        .unwrap()
+        .1
+        .action
+        .clone()
+        .expect("folder action");
+    assert_eq!(toggle, Action::new("files:toggle").with_text("src"));
+    let result = sup.dispatch_event("files", PluginEvent::Action(toggle), &snap);
+    assert_eq!(result.error, None);
+    assert!(result.writes.is_empty() && result.toasts.is_empty());
+    assert!(result.view_dirty);
+    let view = sup.refresh_view("files", &snap).unwrap().clone();
+    assert_eq!(view.panel.validate(), Ok(()));
+    assert_eq!(
+        list_items(&view.panel.nodes),
+        [
+            ("src", "folder-open", "", 0, false),
+            // The open buffer is `src/parser.rs`.
+            ("parser.rs", "file-rust", "M", 1, true),
+            ("Cargo.toml", "file-toml", "", 0, false),
+            ("notes.md", "file-md", "?", 0, false),
+        ]
+    );
+
+    // Clicking a file queues exactly one open, in verified workspace-relative form.
+    let open = view
+        .panel
+        .node_by_id("files.item:src/parser.rs")
+        .unwrap()
+        .1
+        .action
+        .clone()
+        .expect("file action");
+    let result = sup.dispatch_event("files", PluginEvent::Action(open), &snap);
+    assert_eq!(result.error, None);
+    assert_eq!(
+        result.writes,
+        [QueuedWrite::OpenFile {
+            path: "src/parser.rs".to_owned()
+        }]
+    );
+    assert!(result.toasts.is_empty());
+
+    // A path the broker refuses is reported as a structured error toast, not a write.
+    let result = sup.dispatch_event("files", act("files:open:/etc/passwd"), &snap);
+    assert_eq!(result.error, None);
+    assert!(result.writes.is_empty());
+    assert!(matches!(
+        result.rejected[..],
+        [PolicyViolation::PathOutsideWorkspace { .. }]
+    ));
+    assert_eq!(
+        result.toasts,
+        [UiToast {
+            severity: "error".to_owned(),
+            title: "Could not open file".to_owned(),
+            detail: "/etc/passwd".to_owned(),
+            action_cmd: String::new(),
+        }]
+    );
+
+    // Without a listing the plugin shows an empty state.
+    let view = sup
+        .refresh_view("files", &HostSnapshot::default())
+        .unwrap()
+        .clone();
+    assert_eq!(view.panel.validate(), Ok(()));
+    let none = view.panel.node_by_id("files.none").unwrap().1;
+    assert_eq!(
+        (none.kind, none.text.as_str()),
+        (NodeKind::Empty, "No files")
+    );
+}
+
 #[test]
 fn agent_studio_focuses_tasks_follows_and_jumps_through_public_externs() {
     let mut sup = builtin_supervisor();
@@ -691,13 +862,27 @@ fn agent_studio_focuses_tasks_follows_and_jumps_through_public_externs() {
     sup.load_builtin("agent_studio").unwrap();
     let view = sup.refresh_view("agent_studio", &snap).unwrap().clone();
     assert_eq!(view.panel.validate(), Ok(()));
-    let hero = view.panel.node_by_id("agent.hero").unwrap().1;
-    assert_eq!(hero.kind, NodeKind::HeroCard);
-    assert_eq!(hero.text, "Teach the parser spans");
-    assert_eq!(hero.detail, "Active: src/parser.rs:5");
+    // The active task is a plain titled card, not a hero card, above the edit timeline.
+    assert!(
+        view.panel
+            .nodes
+            .iter()
+            .all(|n| n.kind != NodeKind::HeroCard)
+    );
+    let card = view.panel.node_by_id("agent.active").unwrap().1;
+    assert_eq!((card.kind, card.face), (NodeKind::Section, Face::Heading));
+    assert_eq!(card.text, "Teach the parser spans");
+    let file = view.panel.node_by_id("agent.active.file").unwrap().1;
+    assert_eq!(file.kind, NodeKind::ListItem);
+    assert_eq!(file.text, "src/parser.rs:5");
+    assert!(file.active);
     let edit = view.panel.node_by_id("agent.live.edit.0").unwrap().1;
-    assert_eq!(edit.text, "parser.rs:2");
-    assert_eq!(edit.detail, "+12 −3 · Track spans");
+    assert_eq!(edit.kind, NodeKind::ListItem);
+    assert_eq!(edit.text, "src/parser.rs:2");
+    assert_eq!(edit.detail, "+12 −3");
+    let stat = view.panel.node_by_id("agent.stat").unwrap().1;
+    assert_eq!(stat.kind, NodeKind::StatLine);
+    assert_eq!(stat.text, "1 running · 0 waiting · 1 done");
 
     let result = sup.dispatch_event("agent_studio", act_text("agent:focus", "t-docs"), &snap);
     assert_eq!(result.error, None);
@@ -798,6 +983,22 @@ fn terminal_panel_runs_commands_and_jumps_to_detected_errors() {
     assert_eq!(view.panel.validate(), Ok(()));
     let badge = view.panel.node_by_id("term.status").unwrap().1;
     assert_eq!((badge.text.as_str(), badge.face), ("Exit 101", Face::Error));
+    // The panel lists the error, never the raw output the terminal already shows.
+    assert!(view.panel.node_by_id("term.output").is_none());
+    assert!(view.panel.nodes.iter().all(|n| n.face != Face::Code));
+    let error = view.panel.node_by_id("term.error.0").unwrap().1;
+    assert_eq!(
+        (error.kind, error.text.as_str()),
+        (NodeKind::ListItem, "src/parser.rs:5")
+    );
+    let groups: Vec<&str> = view
+        .panel
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Section)
+        .map(|n| n.text.as_str())
+        .collect();
+    assert_eq!(groups, ["Quick commands", "Session", "Errors"]);
 
     let result = sup.dispatch_event("terminal_panel", act("term:run:cargo test"), &snap);
     assert_eq!(
@@ -855,9 +1056,15 @@ fn wrapped_renders_a_hero_card_and_sparkline_per_period_without_writes() {
     sup.load_builtin("wrapped").unwrap();
     let view = sup.refresh_view("wrapped", &snap).unwrap().clone();
     assert_eq!(view.panel.validate(), Ok(()));
+    // Wrapped asks for the wide canvas instead of the sidebar column.
+    assert_eq!(view.panel.panel_layout(), PanelLayout::Canvas);
     let hero = view.panel.node_by_id("wrap.hero").unwrap().1;
     assert_eq!(hero.kind, NodeKind::HeroCard);
     assert_eq!(hero.detail, "Top language: Rust · Peak coding at 10:00");
+    let theme = view.panel.node_by_id("wrap.theme").unwrap().1;
+    assert_eq!(theme.text, "Top theme: dark");
+    let keymap = view.panel.node_by_id("wrap.keymap").unwrap().1;
+    assert_eq!(keymap.text, "Top keymap: helix");
     let hours = view.panel.node_by_id("wrap.metric.hours").unwrap().1;
     assert_eq!(hours.detail, "42h");
     let tabs: Vec<&str> = ["week", "month", "quarter", "year", "all"]

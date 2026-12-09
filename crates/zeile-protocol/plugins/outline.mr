@@ -1,8 +1,16 @@
 import editor
 import std.text as stdtext
 
-/// Outline: symbols and tasks of the active buffer as a Magit-style generated buffer, plus
-/// a compact filter panel.
+/// Outline: symbols, headings, and tasks of the active buffer.
+///
+/// The panel is the tree itself: one clickable `ListItem` per symbol (icon by kind, nested
+/// by `indent`, `L<line>` as detail, `active` on the symbol under the cursor), a one-line
+/// summary (`7 symbols · Rust`), and filter buttons. The generated buffer shows the same
+/// items as a Magit-style list.
+///
+/// Actions (`update`):
+/// - `jump` with the 0-based line in `int_arg`, or `outline:jump:<line>`, moves the cursor.
+/// - `filter` with `all`, `symbols`, or `tasks` in `text_arg` switches the filter.
 ///
 /// Capabilities: reads the active buffer and its symbol index; its only write is
 /// `editor.jump_to`. It never edits buffers or touches git.
@@ -31,6 +39,8 @@ record Item {
     line: Int,
     depth: Int,
     face: editor.Face,
+    /// Icon name for the panel row.
+    icon: String,
 }
 
 // --- State ------------------------------------------------------------------------------
@@ -68,13 +78,25 @@ pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnve
 }
 
 fn apply_action(st: OutlineState, a: editor.Action) -> editor.StateEnvelope {
+    if let Some(arg) = a.name.strip_prefix("outline:jump:") {
+        if let Some(line) = arg.parse_int() {
+            jump(line)
+        }
+        return encode(st)
+    }
     match a.name {
         "filter" => if is_filter(a.text_arg) { encode(OutlineState(filter: a.text_arg)) } else { encode(st) },
         "jump" => {
-            let _ = editor.jump_to(editor.buffer_path(), a.int_arg)
+            jump(a.int_arg)
             encode(st)
         },
         _ => encode(st),
+    }
+}
+
+fn jump(line: Int) {
+    if line >= 0 {
+        let _ = editor.jump_to(editor.buffer_path(), line)
     }
 }
 
@@ -180,23 +202,53 @@ fn is_task_kind(kind: String) -> Bool {
     kind == "task" || kind.starts_with("task-")
 }
 
+/// Icon name for a symbol kind as hosts and the fallback scan spell it.
+fn symbol_icon(kind: String) -> String {
+    match kind {
+        "fn" => "function",
+        "function" => "function",
+        "method" => "function",
+        "struct" => "struct",
+        "record" => "struct",
+        "class" => "struct",
+        "enum" => "enum",
+        "trait" => "trait",
+        "interface" => "trait",
+        "impl" => "impl",
+        "mod" => "module",
+        "module" => "module",
+        "const" => "constant",
+        "static" => "constant",
+        "type" => "type",
+        "#" => "heading",
+        _ => if kind.starts_with("heading") { "heading" } else { "symbol" },
+    }
+}
+
 fn symbol_item(s: editor.SymbolInfo) -> Item {
-    Item(marker: s.kind, label: shorten(s.name), line: s.line, depth: s.depth, face: editor.Face::Keyword)
+    Item(
+        marker: s.kind,
+        label: shorten(s.name),
+        line: s.line,
+        depth: s.depth.max(0).min(24),
+        face: editor.Face::Keyword,
+        icon: symbol_icon(s.kind),
+    )
 }
 
 /// Task marker and face of a line, or `None` when the line is not a task.
 fn task_kind(trimmed: String) -> Option<Item> {
     if trimmed.starts_with("- [ ] ") {
-        return Some(Item(marker: "[ ]", label: "", line: 0, depth: 0, face: editor.Face::Warning))
+        return Some(Item(marker: "[ ]", label: "", line: 0, depth: 0, face: editor.Face::Warning, icon: "circle"))
     }
     if trimmed.starts_with("- [x] ") {
-        return Some(Item(marker: "[x]", label: "", line: 0, depth: 0, face: editor.Face::Success))
+        return Some(Item(marker: "[x]", label: "", line: 0, depth: 0, face: editor.Face::Success, icon: "check"))
     }
     if trimmed.contains("FIXME") {
-        return Some(Item(marker: "FIXME", label: "", line: 0, depth: 0, face: editor.Face::Error))
+        return Some(Item(marker: "FIXME", label: "", line: 0, depth: 0, face: editor.Face::Error, icon: "alert"))
     }
     if trimmed.contains("TODO") {
-        return Some(Item(marker: "TODO", label: "", line: 0, depth: 0, face: editor.Face::Warning))
+        return Some(Item(marker: "TODO", label: "", line: 0, depth: 0, face: editor.Face::Warning, icon: "circle"))
     }
     None
 }
@@ -368,6 +420,147 @@ fn filter_action(value: String) -> editor.Action {
     editor.Action(name: "filter", text_arg: value)
 }
 
+// --- Panel ------------------------------------------------------------------------------
+
+/// The panel under construction: a flat node arena plus its root indices.
+record Panel {
+    roots: List<Int>,
+    nodes: List<editor.UiNode>,
+}
+
+fn push_root(p: Panel, node: editor.UiNode) -> Panel {
+    let mut out = p
+    out.roots.push(out.nodes.len())
+    out.nodes.push(node)
+    out
+}
+
+/// Index of the item exactly on the cursor line, or -1. Unlike a symbol, a task does not
+/// contain the lines below it.
+fn index_at(items: List<Item>, cursor: Int) -> Int {
+    let mut found = -1
+    for i, item in items {
+        if item.line == cursor {
+            found = i
+        }
+    }
+    found
+}
+
+/// One clickable row: icon by kind, `L<line>` on the right, nested by depth.
+fn item_node(id: String, item: Item, active: Bool) -> editor.UiNode {
+    editor.UiNode(
+        id: id,
+        kind: editor.NodeKind::ListItem,
+        text: item.label,
+        detail: "L" + (item.line + 1).to_string(),
+        icon: item.icon,
+        indent: item.depth.min(8),
+        face: item.face,
+        active: active,
+        action: Some(editor.Action(name: "jump", int_arg: item.line)),
+    )
+}
+
+/// Append a titled section whose children are the items of `sec`.
+fn push_section(p: Panel, id: String, title: String, item_prefix: String, sec: Section, active: Int) -> Panel {
+    let mut out = p
+    let at = out.nodes.len()
+    out.roots.push(at)
+    out.nodes.push(editor.UiNode(id: id, kind: editor.NodeKind::Section, text: title, detail: sec.total.to_string()))
+    let mut kids: List<Int> = []
+    for i, item in sec.items {
+        kids.push(out.nodes.len())
+        out.nodes.push(item_node(item_prefix + i.to_string(), item, i == active))
+    }
+    if sec.total > sec.items.len() {
+        kids.push(out.nodes.len())
+        out.nodes.push(editor.UiNode(
+            id: id + ".more",
+            kind: editor.NodeKind::Text,
+            text: "… " + (sec.total - sec.items.len()).to_string() + " more",
+            face: editor.Face::Muted,
+        ))
+    }
+    out.nodes[at] = editor.UiNode(..out.nodes[at], children: kids)
+    out
+}
+
+fn empty_node(filter: String, markdown: Bool) -> editor.UiNode {
+    let symbols = if markdown { "headings" } else { "symbols" }
+    let headline = match filter {
+        "tasks" => "No tasks",
+        "symbols" => "No " + symbols,
+        _ => "Nothing to outline",
+    }
+    let hint = match filter {
+        "tasks" => "TODO, FIXME, and checkbox lines of the open file appear here",
+        _ => if markdown { "Headings and tasks of the open file appear here" } else { "Functions, types, and tasks of the open file appear here" },
+    }
+    editor.UiNode(
+        id: "outline.empty",
+        kind: editor.NodeKind::Empty,
+        icon: if filter == "tasks" { "check" } else { "list-tree" },
+        text: headline,
+        detail: hint,
+        face: editor.Face::Muted,
+    )
+}
+
+/// Display name of the language of `path`, or `""` when the extension is not known.
+fn language(path: String, kind: String) -> String {
+    let name = path.split("/").last().unwrap_or("")
+    let parts = name.split(".")
+    let ext = if parts.len() < 2 { "" } else { parts.last().unwrap_or("").to_ascii_lower() }
+    match ext {
+        "rs" => "Rust",
+        "md" => "Markdown",
+        "markdown" => "Markdown",
+        "org" => "Org",
+        "mr" => "Morrow",
+        "toml" => "TOML",
+        "json" => "JSON",
+        "yaml" => "YAML",
+        "yml" => "YAML",
+        "py" => "Python",
+        "js" => "JavaScript",
+        "jsx" => "JavaScript",
+        "ts" => "TypeScript",
+        "tsx" => "TypeScript",
+        "go" => "Go",
+        "c" => "C",
+        "h" => "C",
+        "cpp" => "C++",
+        "hpp" => "C++",
+        "zig" => "Zig",
+        "lua" => "Lua",
+        "sh" => "Shell",
+        "nix" => "Nix",
+        "html" => "HTML",
+        "css" => "CSS",
+        _ => if kind == "markdown" { "Markdown" } else { "" },
+    }
+}
+
+fn plural(n: Int, one: String) -> String {
+    n.to_string() + " " + one + (if n == 1 { "" } else { "s" })
+}
+
+/// The one-line summary: `7 symbols · Rust`, `4 headings · 2 tasks · Markdown`, `3 tasks`.
+fn stat_text(symbols: Int, tasks: Int, want_symbols: Bool, want_tasks: Bool, markdown: Bool, lang: String) -> String {
+    let mut parts: List<String> = []
+    if want_symbols {
+        parts.push(plural(symbols, if markdown { "heading" } else { "symbol" }))
+    }
+    if want_tasks && (tasks > 0 || !want_symbols) {
+        parts.push(plural(tasks, "task"))
+    }
+    if !lang.is_empty() {
+        parts.push(lang)
+    }
+    parts.join(" · ")
+}
+
 pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
     let st = decode(state)
     let kind = editor.buffer_kind()
@@ -400,7 +593,8 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
         lines.push(styled(note, editor.Face::Muted))
     }
 
-    let panel = editor.UiDocument(
+    // Nodes 0..=5 are the header, the filter row with its three buttons, and the summary.
+    let mut panel = Panel(
         roots: [0, 1, 5],
         nodes: [
             editor.UiNode(
@@ -415,20 +609,36 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
             filter_button("outline.filter.symbols", symbol_title, "symbols", st.filter),
             filter_button("outline.filter.tasks", "Tasks", "tasks", st.filter),
             editor.UiNode(
-                id: "outline.count",
-                kind: editor.NodeKind::Metric,
-                text: "Items",
-                detail: shown.to_string(),
+                id: "outline.stat",
+                kind: editor.NodeKind::StatLine,
+                text: stat_text(symbols.total, tasks.total, want_symbols, want_tasks, markdown, language(path, kind)),
                 face: editor.Face::Muted,
             ),
         ],
     )
+    if want_symbols && symbols.total > 0 {
+        panel = push_section(panel, "outline.symbols", symbol_title, "outline.sym.", symbols, current_index(symbols.items, cursor))
+    }
+    if want_tasks && tasks.total > 0 {
+        panel = push_section(panel, "outline.tasks", "Tasks", "outline.task.", tasks, index_at(tasks.items, cursor))
+    }
+    if shown == 0 {
+        panel = push_root(panel, empty_node(st.filter, markdown))
+    }
+    if scan.truncated {
+        panel = push_root(panel, editor.UiNode(
+            id: "outline.truncated",
+            kind: editor.NodeKind::Text,
+            text: "Scanned the first " + SCAN_LIMIT.to_string() + " lines",
+            face: editor.Face::Muted,
+        ))
+    }
 
     editor.PluginView(
         title: "Outline",
         mode_name: "outline",
         lines: lines,
-        panel: panel,
+        panel: editor.UiDocument(roots: panel.roots, nodes: panel.nodes),
         keys: ["a": filter_action("all"), "s": filter_action("symbols"), "t": filter_action("tasks")],
     )
 }
@@ -472,6 +682,26 @@ test "jump actions call editor.jump_to with the buffer path and line" {
     assert_eq(filter_of(out), "symbols")
 }
 
+test "named jump actions carry the line in the action name" {
+    mock editor.buffer_path = || "notes.md"
+    mock editor.jump_to = |path, line| {
+        assert_eq(path, "notes.md")
+        assert_eq(line, 7)
+        true
+    }
+    let st = state_of("all")
+    assert_eq(update(st, editor.Event::Action(editor.Action(name: "outline:jump:7"))), st)
+}
+
+test "malformed or negative jump targets never reach the host" {
+    // No mocks: a call to editor.jump_to would trap the test.
+    let st = state_of("all")
+    assert_eq(update(st, editor.Event::Action(editor.Action(name: "outline:jump:"))), st)
+    assert_eq(update(st, editor.Event::Action(editor.Action(name: "outline:jump:abc"))), st)
+    assert_eq(update(st, editor.Event::Action(editor.Action(name: "outline:jump:-3"))), st)
+    assert_eq(update(st, editor.Event::Action(editor.Action(name: "jump", int_arg: -1))), st)
+}
+
 test "other events leave the state unchanged" {
     let st = state_of("tasks")
     assert_eq(update(st, editor.Event::Key("x")), st)
@@ -502,6 +732,140 @@ test "view renders host symbols with depth, faces, and jump actions" {
     // The cursor (line 12) sits inside `parse`, so its label is highlighted.
     assert_eq(items[1].spans[1].face, editor.Face::Accent)
     assert_eq(items[0].spans[1].face, editor.Face::Default)
+}
+
+fn rows(v: editor.PluginView) -> List<editor.UiNode> {
+    v.panel.nodes.filter(|n| n.kind == editor.NodeKind::ListItem)
+}
+
+fn node(v: editor.PluginView, id: String) -> editor.UiNode {
+    v.panel.nodes.filter(|n| n.id == id)[0]
+}
+
+fn has_node(v: editor.PluginView, id: String) -> Bool {
+    v.panel.nodes.any(|n| n.id == id)
+}
+
+/// Every node is a root or the child of exactly one node.
+fn well_formed(v: editor.PluginView) -> Bool {
+    let reached = v.panel.roots.concat(v.panel.nodes.flat_map(|n| n.children))
+    let ids = v.panel.nodes.map(|n| n.id)
+    reached.len() == v.panel.nodes.len() && reached.unique().len() == reached.len() && ids.unique().len() == ids.len()
+}
+
+test "the panel lists Rust symbols as a clickable nested tree" {
+    mock editor.buffer_kind = || "code"
+    mock editor.buffer_path = || "crates/zeile-core/src/parser.rs"
+    mock editor.cursor_line = || 12
+    mock editor.line_count = || 0
+    mock editor.line_text = |i| None
+    mock editor.symbols_json = || r#"[{"name":"Parser","kind":"struct","line":3,"depth":0},{"name":"Parser","kind":"impl","line":8,"depth":0},{"name":"parse","kind":"fn","line":10,"depth":1},{"name":"Token","kind":"enum","line":20,"depth":0},{"name":"Visit","kind":"trait","line":26,"depth":0},{"name":"LIMIT","kind":"const","line":29,"depth":0},{"name":"main","kind":"fn","line":30,"depth":0}]"#
+    let v = view(init())
+    let items = rows(v)
+    assert_eq(items.len(), 7)
+    assert_eq(items.map(|n| n.text), ["Parser", "Parser", "parse", "Token", "Visit", "LIMIT", "main"])
+    assert_eq(items.map(|n| n.icon), ["struct", "impl", "function", "enum", "trait", "constant", "function"])
+    assert_eq(items.map(|n| n.detail), ["L4", "L9", "L11", "L21", "L27", "L30", "L31"])
+    assert_eq(items.map(|n| n.indent), [0, 0, 1, 0, 0, 0, 0])
+    // The cursor (line 12) sits inside `parse`: exactly that row is active.
+    assert_eq(items.map(|n| n.active), [false, false, true, false, false, false, false])
+    assert_eq(items[2].action, Some(editor.Action(name: "jump", int_arg: 10)))
+    assert_eq(items.map(|n| n.id), [
+        "outline.sym.0", "outline.sym.1", "outline.sym.2", "outline.sym.3", "outline.sym.4", "outline.sym.5",
+        "outline.sym.6",
+    ])
+    // A quiet one-line summary replaces the KPI tile.
+    assert_eq(node(v, "outline.stat").kind, editor.NodeKind::StatLine)
+    assert_eq(node(v, "outline.stat").text, "7 symbols · Rust")
+    assert_eq(v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Metric).len(), 0)
+    let section = node(v, "outline.symbols")
+    assert_eq(section.kind, editor.NodeKind::Section)
+    assert_eq(section.text, "Symbols")
+    assert_eq(section.detail, "7")
+    assert_eq(section.children.len(), 7)
+    // Without tasks there is no empty Tasks section and no empty state.
+    assert(!has_node(v, "outline.tasks"))
+    assert(!has_node(v, "outline.empty"))
+    assert(well_formed(v))
+}
+
+test "the panel lists Markdown headings by level, then tasks" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_path = || "docs/guide.md"
+    mock editor.cursor_line = || 5
+    mock editor.line_count = || 7
+    mock editor.symbols_json = || "[]"
+    mock editor.line_text = |i| match i {
+        0 => Some("# Zeile"),
+        1 => Some("## Install"),
+        2 => Some("### From source"),
+        3 => Some("## Usage"),
+        4 => Some("- [x] pick a name"),
+        5 => Some("- [ ] write docs"),
+        6 => Some("FIXME: broken link"),
+        _ => None,
+    }
+    let v = view(init())
+    let headings = rows(v).filter(|n| n.id.starts_with("outline.sym."))
+    assert_eq(headings.map(|n| n.text), ["Zeile", "Install", "From source", "Usage"])
+    assert_eq(headings.map(|n| n.icon), ["heading", "heading", "heading", "heading"])
+    assert_eq(headings.map(|n| n.indent), [0, 1, 2, 1])
+    assert_eq(headings.map(|n| n.detail), ["L1", "L2", "L3", "L4"])
+    // The cursor is below `## Usage`, so that heading is the active one.
+    assert_eq(headings.map(|n| n.active), [false, false, false, true])
+    assert_eq(node(v, "outline.symbols").text, "Headings")
+    let tasks = rows(v).filter(|n| n.id.starts_with("outline.task."))
+    assert_eq(tasks.map(|n| n.text), ["pick a name", "write docs", "FIXME: broken link"])
+    assert_eq(tasks.map(|n| n.icon), ["check", "circle", "alert"])
+    assert_eq(tasks.map(|n| n.face), [editor.Face::Success, editor.Face::Warning, editor.Face::Error])
+    // A task is active only when the cursor is on its line.
+    assert_eq(tasks.map(|n| n.active), [false, true, false])
+    assert_eq(tasks[1].action, Some(editor.Action(name: "jump", int_arg: 5)))
+    assert_eq(node(v, "outline.stat").text, "4 headings · 3 tasks · Markdown")
+    assert(well_formed(v))
+
+    let only_headings = view(state_of("symbols"))
+    assert_eq(node(only_headings, "outline.stat").text, "4 headings · Markdown")
+    assert_eq(rows(only_headings).len(), 4)
+    let only_tasks = view(state_of("tasks"))
+    assert_eq(node(only_tasks, "outline.stat").text, "3 tasks · Markdown")
+    assert_eq(rows(only_tasks).len(), 3)
+}
+
+test "a buffer without symbols shows a calm empty state" {
+    mock editor.buffer_kind = || "code"
+    mock editor.buffer_path = || "notes.txt"
+    mock editor.cursor_line = || 0
+    mock editor.line_count = || 1
+    mock editor.line_text = |i| Some("plain text")
+    mock editor.symbols_json = || "[]"
+    let v = view(init())
+    assert_eq(rows(v).len(), 0)
+    let empty = node(v, "outline.empty")
+    assert_eq(empty.kind, editor.NodeKind::Empty)
+    assert_eq(empty.text, "Nothing to outline")
+    assert_eq(empty.icon, "list-tree")
+    assert(!empty.detail.is_empty())
+    assert_eq(node(v, "outline.stat").text, "0 symbols")
+    assert_eq(node(view(state_of("tasks")), "outline.empty").text, "No tasks")
+    assert_eq(node(view(state_of("symbols")), "outline.empty").text, "No symbols")
+    assert(well_formed(v))
+}
+
+test "summaries name the language and use singular counts" {
+    assert_eq(stat_text(7, 0, true, true, false, "Rust"), "7 symbols · Rust")
+    assert_eq(stat_text(4, 0, true, true, true, "Markdown"), "4 headings · Markdown")
+    assert_eq(stat_text(1, 1, true, true, false, ""), "1 symbol · 1 task")
+    assert_eq(stat_text(0, 0, false, true, true, "Org"), "0 tasks · Org")
+    assert_eq(language("src/main.rs", "code"), "Rust")
+    assert_eq(language("README.MD", "markdown"), "Markdown")
+    assert_eq(language("notes", "markdown"), "Markdown")
+    assert_eq(language("Makefile", "code"), "")
+    assert_eq(language("plugins/outline.mr", "code"), "Morrow")
+    assert_eq(symbol_icon("fn"), "function")
+    assert_eq(symbol_icon("record"), "struct")
+    assert_eq(symbol_icon("heading-2"), "heading")
+    assert_eq(symbol_icon("macro"), "symbol")
 }
 
 test "view falls back to scanning lines when no symbol index exists" {
@@ -558,7 +922,8 @@ test "panel exposes filter buttons, the active filter, and key bindings" {
     mock editor.symbols_json = || "[]"
     let v = view(state_of("tasks"))
     assert_eq(v.lines[0].text, "Outline")
-    assert_eq(v.panel.roots, [0, 1, 5])
+    assert_eq(v.panel.roots, [0, 1, 5, 6])
+    assert_eq(v.panel.nodes[6].id, "outline.empty")
     assert_eq(v.panel.nodes[1].children, [2, 3, 4])
     let buttons = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Button)
     assert_eq(buttons.map(|n| n.text), ["All", "Symbols", "Tasks"])
@@ -617,6 +982,24 @@ test "large files cap rendered items and bound the fallback scan" {
     assert_eq(tasks[0].text, "Tasks (500)")
     assert_eq(tasks.filter(|l| l.action.is_some()).len(), MAX_ITEMS)
     assert_eq(v.lines[v.lines.len() - 1].text, "  Scanned the first 1000 lines")
+    // The panel is capped the same way and says what it left out.
+    assert_eq(rows(v).len(), 2 * MAX_ITEMS)
+    assert_eq(node(v, "outline.symbols.more").text, "… 350 more")
+    assert_eq(node(v, "outline.tasks.more").text, "… 350 more")
+    assert_eq(node(v, "outline.truncated").text, "Scanned the first 1000 lines")
+    assert_eq(node(v, "outline.stat").text, "500 symbols · 500 tasks · Rust")
+    assert(well_formed(v))
+}
+
+test "deep nesting is clamped to the deepest indent a host draws" {
+    mock editor.buffer_kind = || "code"
+    mock editor.buffer_path = || "deep.rs"
+    mock editor.cursor_line = || 0
+    mock editor.line_count = || 0
+    mock editor.line_text = |i| None
+    mock editor.symbols_json = || r#"[{"name":"deep","kind":"fn","line":1,"depth":40},{"name":"odd","kind":"fn","line":2,"depth":-5}]"#
+    let v = view(state_of("symbols"))
+    assert_eq(rows(v).map(|n| n.indent), [8, 0])
 }
 
 fn many_symbols_json(n: Int) -> String {

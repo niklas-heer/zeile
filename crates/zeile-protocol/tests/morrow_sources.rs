@@ -68,7 +68,9 @@ fn every_builtin_plugin_passes_its_morrow_tests() {
         ("terminal_panel", 6),
         ("wrapped", 6),
         ("plugin_manager", 6),
+        ("files", 14),
     ];
+    assert_eq!(expected_minimum.len(), BUILTIN_PLUGINS.len());
     for (name, minimum) in expected_minimum {
         let module = compile_builtin_plugin(name, true).unwrap_or_else(|e| panic!("{name}: {e}"));
         let passed = run_morrow_tests(name, &module);
@@ -132,12 +134,20 @@ fn default_config_is_pure_and_evaluates_to_editor_config() {
             "terminal_panel",
             "wrapped",
             "plugin_manager",
+            "files",
         ]
     );
     assert_eq!(
         config.keybindings.get("space i a").map(String::as_str),
         Some("plugin.agent_studio")
     );
+    assert_eq!(
+        config.keybindings.get("space i f").map(String::as_str),
+        Some("plugin.files")
+    );
+    assert!(!config.relative_numbers && !config.dev_stats);
+    assert!(config.indent_guides && config.caret_glide);
+    assert_eq!(config.whichkey_delay_ms, 200);
     assert!(!config.minimal_chrome);
     assert_eq!(config.zen_width, 780);
     assert!(config.agent_command.is_empty());
@@ -288,7 +298,7 @@ fn capability_table_covers_every_interface_extern() {
         .collect();
     let described: BTreeSet<String> = EDITOR_EXTERNS.iter().map(|c| c.name.to_owned()).collect();
     assert_eq!(declared, described);
-    assert_eq!(declared.len(), 32);
+    assert_eq!(declared.len(), 34);
 }
 
 #[test]
@@ -555,7 +565,16 @@ fn vault_graph_only_reads_and_navigates() {
 
 #[test]
 fn workbench_plugins_reach_exactly_their_public_externs() {
-    let expected: [(&str, &[&str]); 5] = [
+    let expected: [(&str, &[&str]); 6] = [
+        (
+            "files",
+            &[
+                "editor.buffer_path",
+                "editor.list_dir",
+                "editor.notify",
+                "editor.open_file",
+            ],
+        ),
         (
             "agent_studio",
             &[
@@ -623,6 +642,66 @@ fn workbench_plugins_reach_exactly_their_public_externs() {
     assert!(manager.contains("Manage plugins: can install"), "{manager}");
     assert!(summary("agent_studio").has(CapabilityKind::Agent));
     assert!(summary("projects").has(CapabilityKind::Projects));
+
+    // Files lists the workspace from `view` and only opens or notifies from `update`.
+    let files = compile_builtin_plugin("files", false).expect("compiles");
+    assert_eq!(
+        reaches(&files, "view"),
+        ["editor.buffer_path", "editor.list_dir"]
+            .map(str::to_owned)
+            .into()
+    );
+    let files = summary("files");
+    assert_eq!(
+        files.kinds,
+        [
+            CapabilityKind::ReadBuffer,
+            CapabilityKind::ReadWorkspaceMetadata,
+            CapabilityKind::Navigate,
+        ]
+        .into()
+    );
+    assert!(!files.has(CapabilityKind::EditBuffer) && !files.has(CapabilityKind::Terminal));
+}
+
+#[test]
+fn listing_folders_is_a_read_and_notifying_is_a_navigation_write() {
+    let cap = |name: &str| {
+        EDITOR_EXTERNS
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("{name} is in the table"))
+    };
+    let list_dir = cap("editor.list_dir");
+    assert_eq!(list_dir.kind, CapabilityKind::ReadWorkspaceMetadata);
+    assert!(!list_dir.kind.is_write());
+    // A `view` may list folders but may never raise a toast.
+    let notify = cap("editor.notify");
+    assert_eq!(notify.kind, CapabilityKind::Navigate);
+    assert!(notify.kind.is_write());
+    assert_eq!(notify.kind, cap("editor.set_status").kind);
+
+    let source = r#"
+import editor
+
+pub fn init() -> editor.StateEnvelope { editor.StateEnvelope(version: 1, json: "{}") }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    let _ = editor.notify("success", "Saved", "", "")
+    state
+}
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(title: editor.list_dir(""), mode_name: "t")
+}
+"#;
+    let module = compile_plugin(source, false).expect("compiles");
+    let all = CapabilitySummary::for_exports(&module.program, PLUGIN_EXPORTS);
+    assert!(all.unknown.is_empty());
+    let prompt = all.describe().join("\n");
+    assert!(prompt.contains("show notifications"), "{prompt}");
+    assert!(
+        prompt.contains("list the files and folders of the workspace"),
+        "{prompt}"
+    );
 }
 
 #[test]

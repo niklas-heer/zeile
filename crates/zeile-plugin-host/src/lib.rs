@@ -19,10 +19,10 @@ pub mod supervisor;
 pub mod themes;
 
 pub use bridge::{
-    AGENT_CONTROL_ACTIONS, BufferReadView, EMPTY_AGENT_ACTIVITY_JSON, EMPTY_TERMINAL_SNAPSHOT_JSON,
-    EMPTY_VAULT_GRAPH_JSON, HostDataProvider, HostSnapshot, PLUGIN_MANAGE_ACTIONS, PROJECTIONS,
-    PluginBrokerPolicy, PolicyViolation, QueuedWrite, ResolvedPath, WriteAccess, empty_stats_json,
-    stats_period,
+    AGENT_CONTROL_ACTIONS, BufferReadView, EMPTY_AGENT_ACTIVITY_JSON, EMPTY_DIR_LISTING_JSON,
+    EMPTY_TERMINAL_SNAPSHOT_JSON, EMPTY_VAULT_GRAPH_JSON, HostDataProvider, HostSnapshot,
+    PLUGIN_MANAGE_ACTIONS, PROJECTIONS, PluginBrokerPolicy, PolicyViolation, QueuedWrite,
+    ResolvedPath, WriteAccess, empty_stats_json, stats_period,
 };
 pub use capabilities::{
     ApprovalStatus, ApprovedPlugin, CapabilityLockfile, LOCKFILE_VERSION, source_sha256,

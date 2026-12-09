@@ -15,9 +15,11 @@ use serde::{Deserialize, Serialize};
 pub enum CapabilityKind {
     /// Read the active buffer's text, path, kind, and cursor.
     ReadBuffer,
-    /// Read derived workspace data: symbols, diagnostics, git status and diffs.
+    /// Read derived workspace data: symbols, diagnostics, git status and diffs, and the
+    /// names of files and folders.
     ReadWorkspaceMetadata,
-    /// Move the cursor, open files, switch projections, or show status messages.
+    /// Move the cursor, open files, switch projections, or show status messages and
+    /// notifications.
     Navigate,
     /// Change buffer text.
     EditBuffer,
@@ -99,10 +101,10 @@ impl CapabilityKind {
                 "Can read the text, path, and cursor position of the file you are editing."
             }
             Self::ReadWorkspaceMetadata => {
-                "Can read symbols, diagnostics, git status, diffs, note links, Org tasks, your project list, and installed plugins that Zeile has already computed."
+                "Can read symbols, diagnostics, git status, diffs, note links, Org tasks, your project list, installed plugins, and the names of files and folders in the workspace."
             }
             Self::Navigate => {
-                "Can move your cursor, open files, switch views, and show status messages."
+                "Can move your cursor, open files, switch views, and show status messages and notifications."
             }
             Self::EditBuffer => "Can propose changes to the text of open files.",
             Self::GitMutate => "Can stage, unstage, and commit changes in your git repository.",
@@ -251,6 +253,11 @@ pub const EDITOR_EXTERNS: &[ExternCapability] = &[
         "list installed plugins and themes",
     ),
     ext(
+        "editor.list_dir",
+        CapabilityKind::ReadWorkspaceMetadata,
+        "list the files and folders of the workspace",
+    ),
+    ext(
         "editor.propose_edit",
         CapabilityKind::EditBuffer,
         "change the text of open files",
@@ -270,6 +277,11 @@ pub const EDITOR_EXTERNS: &[ExternCapability] = &[
         "editor.set_status",
         CapabilityKind::Navigate,
         "show status messages",
+    ),
+    ext(
+        "editor.notify",
+        CapabilityKind::Navigate,
+        "show notifications",
     ),
     ext(
         "editor.request_work",

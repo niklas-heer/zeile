@@ -1,8 +1,12 @@
 import editor
 import std.text as stdtext
 
-/// Terminal companion: the focused terminal's status, one-click commands, clickable error
-/// locations found in its output, and a preview of recent output.
+/// Terminal companion: the focused terminal's status, one-click commands, and clickable
+/// error locations found in its output.
+///
+/// The panel never repeats the terminal's raw output: the terminal already shows it. It
+/// keeps what the terminal lacks: status, quick commands, session controls, and the list
+/// of detected errors. The generated buffer adds a recap of recent output below the errors.
 ///
 /// Actions (`update`):
 /// - `term:run:<command>` runs `<command>`; `term:run` runs `text_arg`. With no terminal
@@ -13,7 +17,7 @@ import std.text as stdtext
 ///   none is open).
 /// - `term:clear` clears the screen; `term:interrupt` sends Ctrl-C.
 /// - `term:jump` moves to `text_arg` (a path) at zero-based line `int_arg`.
-/// - `term:toggle_output` shows more or less output.
+/// - `term:toggle_output` shows more or less output in the generated buffer.
 ///
 /// Built only on public externs: any plugin can read `editor.terminal_snapshot_json` and
 /// call `editor.terminal_open` and `editor.terminal_send` the same way.
@@ -21,12 +25,9 @@ import std.text as stdtext
 /// Capabilities: reads the terminal; writes through `editor.terminal_open`,
 /// `editor.terminal_send`, `editor.jump_to`, and `editor.set_status`.
 
-/// Output lines shown in the panel, collapsed and expanded.
-const PANEL_LINES = 8
-const PANEL_LINES_EXPANDED = 24
-
-/// Output lines shown in the generated buffer.
+/// Output lines shown in the generated buffer, collapsed and expanded.
 const BUFFER_LINES = 60
+const BUFFER_LINES_EXPANDED = 150
 
 /// Upper bound for detected error rows.
 const MAX_ERRORS = 20
@@ -38,6 +39,9 @@ const MAX_CWD = 40
 /// The working-directory badge shares a row with the status badge, so it stays compact.
 const MAX_CWD_BADGE = 24
 const MAX_ERROR_TEXT = 72
+/// Longest error path in a panel row, in bytes. Longer paths lose their leading folders, so
+/// the file name and line always survive (`…/config.rs:49`).
+const MAX_ROW_PATH = 28
 
 record TermState {
     expanded: Bool,
@@ -246,6 +250,50 @@ fn location(e: editor.TerminalError) -> String {
     e.path + ":" + (e.line + 1).to_string() + ":" + (e.col + 1).to_string()
 }
 
+/// The last `max` bytes of `s` at a character boundary (never more than `max`).
+fn byte_suffix(s: String, max: Int) -> String {
+    let len = s.byte_len()
+    if len <= max {
+        return s
+    }
+    let mut start = len - max
+    while start < len {
+        if let Some(tail) = s.slice(start, len) {
+            return tail
+        }
+        start = start + 1
+    }
+    ""
+}
+
+/// `path` shortened from the front to about `max` bytes, so the file name survives:
+/// `crates/zeile-protocol/src/config.rs` -> `…/src/config.rs`.
+fn tail_path(path: String, max: Int) -> String {
+    if path.byte_len() <= max {
+        return path
+    }
+    let tail = byte_suffix(path, max)
+    match tail.find("/") {
+        Some(i) => "…" + tail.slice(i, tail.byte_len()).unwrap_or(tail),
+        None => "…" + tail,
+    }
+}
+
+/// A compact `…/config.rs:49` location for narrow panel rows: cut from the front, never
+/// from the file name or the line.
+fn row_location(e: editor.TerminalError) -> String {
+    tail_path(e.path, MAX_ROW_PATH) + ":" + (e.line + 1).to_string()
+}
+
+fn plural(n: Int, one: String) -> String {
+    n.to_string() + " " + one + (if n == 1 { "" } else { "s" })
+}
+
+/// The one-line summary: `128 lines · 2 errors`, or `128 lines · no errors`.
+fn stat_text(lines: Int, errors: Int) -> String {
+    plural(lines, "line") + " · " + (if errors == 0 { "no errors" } else { plural(errors, "error") })
+}
+
 fn jump(e: editor.TerminalError) -> editor.Action {
     editor.Action(name: "term:jump", int_arg: e.line, text_arg: e.path)
 }
@@ -282,7 +330,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
             ))
         }
     }
-    let output = tail(t.lines, BUFFER_LINES)
+    let output = tail(t.lines, if st.expanded { BUFFER_LINES_EXPANDED } else { BUFFER_LINES })
     if !output.is_empty() {
         lines.push(editor.GenLine(..styled("Output", editor.Face::Heading), section: "output"))
         for l in output {
@@ -307,18 +355,39 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
             text: if open { short_path(t.cwd, MAX_CWD_BADGE) } else { "project root" },
             face: editor.Face::Muted,
         ),
-        // Two rows of three short labels: nothing truncates in a narrow side panel.
-        editor.UiNode(id: "term.quick", kind: editor.NodeKind::Section, text: "Quick commands", children: [5, 9]),
-        editor.UiNode(id: "term.quick.row1", kind: editor.NodeKind::Row, children: [6, 7, 8]),
+        // Commands that type into the terminal, apart from the controls of the session
+        // itself. Three short labels per row: nothing truncates in a narrow side panel.
+        editor.UiNode(id: "term.quick", kind: editor.NodeKind::Section, text: "Quick commands", children: [5]),
+        editor.UiNode(id: "term.quick.row", kind: editor.NodeKind::Row, children: [6, 7, 8]),
         button("term.run.test", "cargo test", "", act("term:run:cargo test")),
         button("term.run.status", "git status", "", act("term:run:git status")),
         button("term.run.prompt", "Run…", "", editor.Action(name: "term:run", int_arg: 1)),
-        editor.UiNode(id: "term.quick.row2", kind: editor.NodeKind::Row, children: [10, 11, 12]),
+        editor.UiNode(id: "term.session", kind: editor.NodeKind::Section, text: "Session", children: [10]),
+        editor.UiNode(id: "term.session.row", kind: editor.NodeKind::Row, children: [11, 12, 13]),
         button("term.open", "Open", "", act("term:open")),
         button("term.clear", "Clear", "", act("term:clear")),
         button("term.interrupt", "Stop", "", act("term:interrupt")),
     ]
-    let mut roots = [0, 1, 4]
+    let mut roots = [0, 1, 4, 9]
+    roots.push(nodes.len())
+    if open {
+        nodes.push(editor.UiNode(
+            id: "term.stat",
+            kind: editor.NodeKind::StatLine,
+            text: stat_text(t.lines.len(), t.detected_errors.len()),
+            face: editor.Face::Muted,
+        ))
+    } else {
+        nodes.push(editor.UiNode(
+            id: "term.empty",
+            kind: editor.NodeKind::Empty,
+            icon: "terminal",
+            text: "No terminal open",
+            detail: "Open a terminal or run a command",
+            face: editor.Face::Muted,
+            action: Some(act("term:open")),
+        ))
+    }
     if !errors.is_empty() {
         let sec = nodes.len()
         roots.push(sec)
@@ -331,42 +400,40 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
         ))
         let mut kids: List<Int> = []
         for i, e in errors {
+            // The location (cut from the front), then its message one indent deeper.
             kids.push(nodes.len())
             nodes.push(editor.UiNode(
                 id: "term.error." + i.to_string(),
-                kind: editor.NodeKind::Button,
-                text: short(location(e), 56),
-                detail: short(error_message(e, t.lines), MAX_ERROR_TEXT),
+                kind: editor.NodeKind::ListItem,
+                text: row_location(e),
+                icon: "alert",
                 face: editor.Face::Error,
                 action: Some(jump(e)),
+            ))
+            let message = error_message(e, t.lines)
+            if !message.is_empty() {
+                kids.push(nodes.len())
+                nodes.push(editor.UiNode(
+                    id: "term.errmsg." + i.to_string(),
+                    kind: editor.NodeKind::ListItem,
+                    text: short(message, MAX_ERROR_TEXT),
+                    indent: 1,
+                    face: editor.Face::Muted,
+                    action: Some(jump(e)),
+                ))
+            }
+        }
+        if t.detected_errors.len() > errors.len() {
+            kids.push(nodes.len())
+            nodes.push(editor.UiNode(
+                id: "term.errors.more",
+                kind: editor.NodeKind::Text,
+                text: "… " + (t.detected_errors.len() - errors.len()).to_string() + " more",
+                face: editor.Face::Muted,
             ))
         }
         nodes[sec] = editor.UiNode(..nodes[sec], children: kids)
     }
-    let preview = tail(t.lines, if st.expanded { PANEL_LINES_EXPANDED } else { PANEL_LINES })
-    let sec = nodes.len()
-    roots.push(sec)
-    nodes.push(editor.UiNode(
-        id: "term.output",
-        kind: editor.NodeKind::Section,
-        text: "Output",
-        detail: t.lines.len().to_string() + " lines",
-    ))
-    let mut kids: List<Int> = []
-    for i, l in preview {
-        kids.push(nodes.len())
-        nodes.push(editor.UiNode(id: "term.line." + i.to_string(), kind: editor.NodeKind::Text, text: clean(l.text), face: editor.Face::Code))
-    }
-    if preview.is_empty() {
-        kids.push(nodes.len())
-        let empty = if open { "No output yet" } else { "Open a terminal or run a command" }
-        nodes.push(editor.UiNode(id: "term.empty", kind: editor.NodeKind::Text, text: empty, face: editor.Face::Muted))
-    }
-    if t.lines.len() > PANEL_LINES {
-        kids.push(nodes.len())
-        nodes.push(button("term.more", if st.expanded { "Show less" } else { "Show more" }, "", act("term:toggle_output")))
-    }
-    nodes[sec] = editor.UiNode(..nodes[sec], children: kids)
 
     editor.PluginView(
         title: "Terminal",
@@ -495,17 +562,54 @@ test "view shows status, errors, and cleaned output" {
     assert_eq(badge.face, editor.Face::Error)
     let quick = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Button && n.id.starts_with("term.run."))
     assert_eq(quick.map(|n| n.action.unwrap_or(act("")).name), ["term:run:cargo test", "term:run:git status", "term:run"])
+    assert_eq(node(v, "term.stat").kind, editor.NodeKind::StatLine)
+    assert_eq(node(v, "term.stat").text, "4 lines · 1 error")
+    assert(well_formed(v))
 }
 
-test "quick actions sit in short rows with labels that never truncate" {
+fn node(v: editor.PluginView, id: String) -> editor.UiNode {
+    v.panel.nodes.filter(|n| n.id == id)[0]
+}
+
+/// Every node is a root or the child of exactly one node, and ids are unique.
+fn well_formed(v: editor.PluginView) -> Bool {
+    let reached = v.panel.roots.concat(v.panel.nodes.flat_map(|n| n.children))
+    let ids = v.panel.nodes.map(|n| n.id)
+    reached.len() == v.panel.nodes.len() && reached.unique().len() == reached.len() && ids.unique().len() == ids.len()
+}
+
+test "the panel never repeats the terminal's raw output" {
     mock editor.terminal_snapshot_json = || SNAPSHOT
     let v = view(init())
-    let rows = v.panel.nodes.filter(|n| n.id.starts_with("term.quick.row"))
-    assert(rows.all(|r| r.children.len() <= 3))
-    let labels = rows.flat_map(|r| r.children.map(|i| v.panel.nodes[i].text))
-    assert_eq(labels, ["cargo test", "git status", "Run…", "Open", "Clear", "Stop"])
-    let stop = v.panel.nodes.filter(|n| n.id == "term.interrupt")[0]
-    assert_eq(stop.detail, "")
+    // No output section and no code-faced dump: the terminal itself shows the output.
+    assert(!v.panel.nodes.any(|n| n.id == "term.output" || n.id.starts_with("term.line.") || n.id == "term.more"))
+    assert_eq(v.panel.nodes.filter(|n| n.face == editor.Face::Code).len(), 0)
+    assert(!v.panel.nodes.any(|n| n.text.contains("Compiling") || n.text.contains("test result")))
+    // The generated buffer still recaps it below the errors.
+    assert_eq(v.lines.filter(|l| l.section == "output" && l.depth == 1).len(), 4)
+    assert_eq(stat_text(128, 0), "128 lines · no errors")
+    assert_eq(stat_text(1, 2), "1 line · 2 errors")
+}
+
+test "quick commands and session controls are separate groups" {
+    mock editor.terminal_snapshot_json = || SNAPSHOT
+    let v = view(init())
+    let quick = node(v, "term.quick")
+    let session = node(v, "term.session")
+    assert_eq(quick.kind, editor.NodeKind::Section)
+    assert_eq(quick.text, "Quick commands")
+    assert_eq(session.kind, editor.NodeKind::Section)
+    assert_eq(session.text, "Session")
+    let quick_row = v.panel.nodes[quick.children[0]]
+    let session_row = v.panel.nodes[session.children[0]]
+    // Short labels, three per row: nothing truncates in a narrow side panel.
+    assert_eq(quick_row.children.map(|i| v.panel.nodes[i].text), ["cargo test", "git status", "Run…"])
+    assert_eq(session_row.children.map(|i| v.panel.nodes[i].text), ["Open", "Clear", "Stop"])
+    // Quick commands type into the terminal; session controls never run a command.
+    assert(quick_row.children.all(|i| v.panel.nodes[i].action.unwrap_or(act("")).name.starts_with("term:run")))
+    assert_eq(session_row.children.map(|i| v.panel.nodes[i].action.unwrap_or(act("")).name), ["term:open", "term:clear", "term:interrupt"])
+    assert_eq(node(v, "term.interrupt").detail, "")
+    assert_eq(v.panel.roots.slice(0, 4).map(|i| v.panel.nodes[i].id), ["term.header", "term.badges", "term.quick", "term.session"])
 }
 
 test "long working directories keep their last two path components" {
@@ -543,10 +647,29 @@ test "error rows show the location once and the message beside it" {
     let lone = editor.TerminalError(path: "a.rs", line: 0, col: 0, text: "a.rs:1:1")
     assert_eq(error_message(lone, []), "")
     let v = view(init())
-    let row = v.panel.nodes.filter(|n| n.id == "term.error.0")[0]
-    assert_eq(row.text, "src/config.rs:49:9")
-    assert_eq(row.detail, "error[E0425]: cannot find value `x`")
-    assert(!row.detail.contains("config.rs"))
+    let row = node(v, "term.error.0")
+    assert_eq(row.kind, editor.NodeKind::ListItem)
+    assert_eq(row.text, "src/config.rs:49")
+    assert_eq(row.icon, "alert")
+    assert_eq(row.face, editor.Face::Error)
+    assert_eq(row.action, Some(editor.Action(name: "term:jump", int_arg: 48, text_arg: "src/config.rs")))
+    let message = node(v, "term.errmsg.0")
+    assert_eq(message.text, "error[E0425]: cannot find value `x`")
+    assert_eq(message.indent, 1)
+    assert_eq(message.face, editor.Face::Muted)
+    assert(!message.text.contains("config.rs"))
+    assert_eq(node(v, "term.errors").children.map(|i| v.panel.nodes[i].id), ["term.error.0", "term.errmsg.0"])
+    assert(well_formed(v))
+}
+
+test "error paths are cut from the front so the file name and line survive" {
+    let deep = editor.TerminalError(path: "crates/zeile-protocol/src/config.rs", line: 48, col: 8, text: "boom")
+    assert_eq(row_location(deep), "…/src/config.rs:49")
+    assert_eq(tail_path("crates/zeile-protocol/src/config.rs", 12) + ":49", "…/config.rs:49")
+    assert_eq(row_location(editor.TerminalError(path: "main.rs", line: 0, col: 0, text: "")), "main.rs:1")
+    assert_eq(tail_path("a-very-long-file-name-without-folders.rs", 12), "…t-folders.rs")
+    // Multi-byte names are cut at a character boundary.
+    assert_eq(tail_path("notizen/grüße-und-überraschungen.md", 17), "…berraschungen.md")
 }
 
 test "a closed terminal renders an empty state" {
@@ -555,7 +678,14 @@ test "a closed terminal renders an empty state" {
     assert_eq(v.lines.len(), 1)
     assert_eq(v.lines[0].text, "Terminal: not open")
     assert_eq(v.panel.nodes.filter(|n| n.id == "term.status")[0].text, "No terminal")
-    assert_eq(v.panel.nodes.filter(|n| n.id == "term.empty")[0].text, "Open a terminal or run a command")
+    let empty = node(v, "term.empty")
+    assert_eq(empty.kind, editor.NodeKind::Empty)
+    assert_eq(empty.icon, "terminal")
+    assert_eq(empty.text, "No terminal open")
+    assert_eq(empty.detail, "Open a terminal or run a command")
+    assert_eq(empty.action, Some(editor.Action(name: "term:open")))
+    assert(!v.panel.nodes.any(|n| n.id == "term.stat"))
+    assert(well_formed(v))
 }
 
 fn noisy(n: Int) -> String {
@@ -568,15 +698,20 @@ fn noisy(n: Int) -> String {
     editor.TerminalSnapshot(cwd: "/w", shell: "zsh", running: true, exit_code: None, lines: lines, detected_errors: errors).to_json()
 }
 
-test "huge output is capped and toggling expands the preview" {
-    mock editor.terminal_snapshot_json = || noisy(90)
+test "huge output is capped and toggling expands the buffer recap" {
+    mock editor.terminal_snapshot_json = || noisy(250)
     let v = view(init())
     assert_eq(v.lines.filter(|l| l.section == "errors" && l.action.is_some()).len(), MAX_ERRORS)
     assert_eq(v.lines.filter(|l| l.section == "output" && l.depth == 1).len(), BUFFER_LINES)
     assert(v.lines.all(|l| l.text.char_len() <= MAX_LINE + 24))
-    assert_eq(v.panel.nodes.filter(|n| n.id.starts_with("term.line.")).len(), PANEL_LINES)
-    assert_eq(v.panel.nodes.filter(|n| n.id == "term.status")[0].text, "Running")
+    assert_eq(node(v, "term.status").text, "Running")
+    // The panel lists a bounded number of errors and says what it left out.
+    assert_eq(v.panel.nodes.filter(|n| n.id.starts_with("term.error.")).len(), MAX_ERRORS)
+    assert_eq(node(v, "term.errors.more").text, "… 230 more")
+    assert_eq(node(v, "term.stat").text, "250 lines · 250 errors")
+    assert(well_formed(v))
     let wide = view(update(init(), ev("term:toggle_output")))
-    assert_eq(wide.panel.nodes.filter(|n| n.id.starts_with("term.line.")).len(), PANEL_LINES_EXPANDED)
-    assert_eq(wide.panel.nodes.filter(|n| n.id == "term.more")[0].text, "Show less")
+    assert_eq(wide.lines.filter(|l| l.section == "output" && l.depth == 1).len(), BUFFER_LINES_EXPANDED)
+    // More output in the buffer never grows the panel.
+    assert_eq(wide.panel.nodes.len(), v.panel.nodes.len())
 }

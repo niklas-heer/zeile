@@ -5,10 +5,11 @@ use std::collections::BTreeMap;
 
 use morrow::{HostValue, Limits, Linker, Step, Vm, eval_pure_value};
 use zeile_protocol::{
-    Action, CompiledModule, DiagnosticInfo, DiagnosticSeverity, EDITOR_EXTERNS, EditorConfig, Face,
-    GenLine, GitDiff, GitFileStatus, GitStatusEntry, GraphEdge, GraphNode, HostCodec, NodeKind,
-    PluginEvent, PluginView, ProtoSpan, StateEnvelope, SymbolInfo, ThemeDef, UiDocument, UiNode,
-    WorkReply, WorkRequest, compile_builtin_plugin, compile_module, decode_view, from_host_value,
+    Action, CompiledModule, DiagnosticInfo, DiagnosticSeverity, DirEntry, EDITOR_EXTERNS,
+    EditorConfig, Face, GenLine, GitDiff, GitFileStatus, GitStatusEntry, GraphEdge, GraphNode,
+    HostCodec, LAYOUT_CANVAS, NodeKind, PanelLayout, PluginEvent, PluginView, ProtoSpan,
+    StateEnvelope, SymbolInfo, TOAST_SEVERITIES, ThemeDef, UiDocument, UiNode, UiToast, WorkReply,
+    WorkRequest, compile_builtin_plugin, compile_module, decode_view, from_host_value,
     json_payload, to_host_value,
 };
 
@@ -50,6 +51,7 @@ pub fn every_kind() -> List<editor.NodeKind> {
         editor.NodeKind::Col, editor.NodeKind::Text, editor.NodeKind::Metric,
         editor.NodeKind::Button, editor.NodeKind::Badge, editor.NodeKind::Divider,
         editor.NodeKind::Meter, editor.NodeKind::Sparkline, editor.NodeKind::HeroCard,
+        editor.NodeKind::ListItem, editor.NodeKind::StatLine, editor.NodeKind::Empty,
     ]
 }
 
@@ -70,7 +72,7 @@ fn sample_view() -> PluginView {
     let header = UiNode {
         text: "Git".to_owned(),
         face: Face::Accent,
-        children: vec![1, 2, 3, 4, 5, 6],
+        children: vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
         ..UiNode::new("hdr", NodeKind::Header)
     };
     let spark = UiNode::sparkline(
@@ -99,6 +101,15 @@ fn sample_view() -> PluginView {
         action: Some(Action::new("refresh")),
         ..UiNode::new("btn", NodeKind::Button)
     };
+    let item = UiNode {
+        active: true,
+        ..UiNode::list_item("row", "grüße.rs", "L32")
+            .with_icon("file-rust")
+            .with_indent(3)
+            .with_action(Action::new("open").with_text("src/grüße.rs"))
+    };
+    let stat = UiNode::stat_line("stat", "7 symbols · Rust");
+    let empty = UiNode::empty_state("none", "folder", "No files", "This folder is empty");
     PluginView {
         title: "Git".to_owned(),
         mode_name: "git-status".to_owned(),
@@ -123,7 +134,10 @@ fn sample_view() -> PluginView {
         ],
         panel: UiDocument {
             roots: vec![0],
-            nodes: vec![header, button, rule, badge, meter, spark, hero],
+            nodes: vec![
+                header, button, rule, badge, meter, spark, hero, item, stat, empty,
+            ],
+            layout: LAYOUT_CANVAS.to_owned(),
             graph_nodes: vec![
                 GraphNode {
                     group: "rust".to_owned(),
@@ -184,6 +198,13 @@ fn views_configs_and_state_round_trip_through_the_vm() {
     let back =
         decode_view(&call(&module, "echo_view", &[view.to_host_value()])).expect("valid view");
     assert_eq!(back, view);
+    // The fields appended to `UiNode` and `UiDocument` survive the trip.
+    assert_eq!(back.panel.panel_layout(), PanelLayout::Canvas);
+    let row = &back.panel.nodes[7];
+    assert_eq!(
+        (row.kind, row.icon.as_str(), row.indent_level(), row.active),
+        (NodeKind::ListItem, "file-rust", 3, true)
+    );
 
     let mut config = EditorConfig {
         theme: "midnight".to_owned(),
@@ -195,6 +216,11 @@ fn views_configs_and_state_round_trip_through_the_vm() {
             ..ThemeDef::default()
         }],
         agent_command: vec!["codex".to_owned(), "exec".to_owned()],
+        relative_numbers: true,
+        indent_guides: false,
+        caret_glide: false,
+        whichkey_delay_ms: 450,
+        dev_stats: true,
         ..EditorConfig::default()
     };
     config
@@ -227,6 +253,75 @@ fn views_configs_and_state_round_trip_through_the_vm() {
             payload_json: "{}".to_owned(),
         }
     );
+}
+
+#[test]
+fn data_written_before_the_appended_fields_still_loads() {
+    // JSON saved by a host that knew neither `icon`/`indent`, `layout`, nor the new
+    // settings decodes to the documented defaults.
+    let without = |value: serde_json::Value, keys: &[&str]| {
+        let serde_json::Value::Object(mut map) = value else {
+            panic!("expected a JSON object");
+        };
+        for key in keys {
+            assert!(map.remove(*key).is_some(), "{key} is serialized");
+        }
+        serde_json::Value::Object(map)
+    };
+    let old_node = without(
+        serde_json::to_value(UiNode::new("a", NodeKind::Button)).unwrap(),
+        &["icon", "indent"],
+    );
+    let node: UiNode = serde_json::from_value(old_node).expect("old node");
+    assert_eq!(node, UiNode::new("a", NodeKind::Button));
+    assert_eq!((node.icon.as_str(), node.indent), ("", 0));
+    let old_doc = without(
+        serde_json::to_value(UiDocument::default()).unwrap(),
+        &["layout"],
+    );
+    let doc: UiDocument = serde_json::from_value(old_doc).expect("old doc");
+    assert_eq!(doc.layout, "sidebar");
+    assert_eq!(doc, UiDocument::default());
+    let old_config = without(
+        serde_json::to_value(EditorConfig {
+            font_size: 15,
+            ..EditorConfig::default()
+        })
+        .unwrap(),
+        &[
+            "relative_numbers",
+            "indent_guides",
+            "caret_glide",
+            "whichkey_delay_ms",
+            "dev_stats",
+        ],
+    );
+    let config: EditorConfig = serde_json::from_value(old_config).expect("old config");
+    assert_eq!(
+        (
+            config.relative_numbers,
+            config.indent_guides,
+            config.caret_glide,
+            config.whichkey_delay_ms,
+            config.dev_stats,
+        ),
+        (false, true, true, 200, false)
+    );
+    assert_eq!(config.font_size, 15);
+
+    // Toasts and directory listings are plain JSON a host can produce and store.
+    let toast = UiToast {
+        severity: "warning".to_owned(),
+        title: "Could not open file".to_owned(),
+        detail: "src/main.rs".to_owned(),
+        action_cmd: "plugin.files".to_owned(),
+    };
+    let json = json_payload(&toast).unwrap();
+    assert_eq!(serde_json::from_str::<UiToast>(&json).unwrap(), toast);
+    assert!(TOAST_SEVERITIES.contains(&toast.severity.as_str()));
+    let entries: Vec<DirEntry> =
+        serde_json::from_str(r#"[{"name":"src","path":"src","is_dir":true}]"#).unwrap();
+    assert_eq!(entries[0].git_status, "");
 }
 
 #[test]
@@ -414,6 +509,35 @@ impl StubHost {
                 })
                 .unwrap(),
             ),
+            "editor.list_dir" => match args.first() {
+                Some(HostValue::String(path)) if path.is_empty() => text(
+                    json_payload(&[
+                        DirEntry {
+                            name: "src".to_owned(),
+                            path: "src".to_owned(),
+                            is_dir: true,
+                            git_status: String::new(),
+                        },
+                        DirEntry {
+                            name: "notes.md".to_owned(),
+                            path: "notes.md".to_owned(),
+                            is_dir: false,
+                            git_status: "untracked".to_owned(),
+                        },
+                    ])
+                    .unwrap(),
+                ),
+                Some(HostValue::String(path)) if path == "src" => text(
+                    json_payload(&[DirEntry {
+                        name: "parser.rs".to_owned(),
+                        path: "src/parser.rs".to_owned(),
+                        is_dir: false,
+                        git_status: "modified".to_owned(),
+                    }])
+                    .unwrap(),
+                ),
+                _ => text("[]".to_owned()),
+            },
             // Every write succeeds.
             _ => HostValue::Bool(true),
         }
@@ -477,7 +601,45 @@ fn outline_view_decodes_validates_and_jumps() {
         ]
     );
     assert_eq!(view.lines[3].spans[1].face, Face::Accent);
-    assert_eq!(view.panel.nodes.len(), 6);
+
+    // The panel carries the same tree as clickable rows, not just a count.
+    let rows: Vec<&UiNode> = view
+        .panel
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::ListItem)
+        .collect();
+    let seen: Vec<(&str, &str, &str, usize, bool)> = rows
+        .iter()
+        .map(|n| {
+            (
+                n.text.as_str(),
+                n.icon.as_str(),
+                n.detail.as_str(),
+                n.indent_level(),
+                n.active,
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("Parser", "struct", "L1", 0, false),
+            // The cursor (line 4) is on `parse`.
+            ("parse", "function", "L5", 1, true),
+            ("// TODO: track spans", "circle", "L2", 0, false),
+        ]
+    );
+    assert_eq!(rows[1].action, Some(Action::new("jump").with_int(4)));
+    let stat = view
+        .panel
+        .nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::StatLine)
+        .expect("summary line");
+    assert_eq!(stat.text, "2 symbols · 1 task · Rust");
+    assert!(view.panel.nodes.iter().all(|n| n.kind != NodeKind::Metric));
+    assert_eq!(view.panel.panel_layout(), PanelLayout::Sidebar);
 
     let jump = view.lines[3].action.clone().expect("jump action");
     let mut host = StubHost::default();
@@ -499,6 +661,98 @@ fn outline_view_decodes_validates_and_jumps() {
             HostValue::String("src/parser.rs".to_owned()),
             HostValue::Int(4)
         ]
+    );
+}
+
+#[test]
+fn files_view_decodes_validates_and_opens_files() {
+    let module = compile_builtin_plugin("files", false).unwrap();
+    let state = init_state(&module);
+
+    // Expanding a folder is pure state: no host call.
+    let mut host = StubHost::default();
+    let toggled = run(
+        &module,
+        &mut host,
+        "update",
+        &[
+            state.to_host_value(),
+            PluginEvent::Action(Action::new("files:toggle:src")).to_host_value(),
+        ],
+    );
+    assert!(host.calls.is_empty());
+
+    let mut host = StubHost::default();
+    let view = decode_view(&run(&module, &mut host, "view", &[toggled])).expect("valid view");
+    let listed: Vec<&HostValue> = host
+        .calls
+        .iter()
+        .filter(|(name, _)| name == "editor.list_dir")
+        .map(|(_, args)| &args[0])
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            &HostValue::String(String::new()),
+            &HostValue::String("src".to_owned())
+        ]
+    );
+    let rows: Vec<(&str, &str, &str, usize, bool)> = view
+        .panel
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::ListItem)
+        .map(|n| {
+            (
+                n.text.as_str(),
+                n.icon.as_str(),
+                n.detail.as_str(),
+                n.indent_level(),
+                n.active,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("src", "folder-open", "", 0, false),
+            // The stub's open buffer is `src/parser.rs`.
+            ("parser.rs", "file-rust", "M", 1, true),
+            ("notes.md", "file-md", "?", 0, false),
+        ]
+    );
+    let stat = view
+        .panel
+        .nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::StatLine)
+        .expect("summary line");
+    assert_eq!(stat.text, "3 entries · 2 changed");
+
+    // Clicking a file row opens exactly that file.
+    let open = view
+        .panel
+        .nodes
+        .iter()
+        .find(|n| n.text == "parser.rs")
+        .and_then(|n| n.action.clone())
+        .expect("open action");
+    let mut host = StubHost::default();
+    let _ = run(
+        &module,
+        &mut host,
+        "update",
+        &[
+            state.to_host_value(),
+            PluginEvent::Action(open).to_host_value(),
+        ],
+    );
+    assert_eq!(
+        host.calls,
+        [(
+            "editor.open_file".to_owned(),
+            vec![HostValue::String("src/parser.rs".to_owned())]
+        )]
     );
 }
 

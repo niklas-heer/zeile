@@ -310,7 +310,7 @@ fn lockfiles_round_trip_through_disk() {
     let mut lock = CapabilityLockfile::new();
     lock.approve_builtins();
     assert_eq!(lock.plugins.len(), zeile_protocol::BUILTIN_PLUGINS.len());
-    assert_eq!(lock.plugins.len(), 10);
+    assert_eq!(lock.plugins.len(), 11);
     assert!(
         lock.get("git_status")
             .unwrap()

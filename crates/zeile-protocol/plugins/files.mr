@@ -1,0 +1,709 @@
+import editor
+
+/// Files: the workspace as a nested tree with folders that expand in place, file-type
+/// icons, git status badges, and click-to-open.
+///
+/// Actions (`update`):
+/// - `files:toggle:<path>` expands or collapses the folder at `<path>`; `files:toggle` takes
+///   the path from `text_arg`.
+/// - `files:open:<path>` opens the file at `<path>`; `files:open` takes it from `text_arg`.
+/// - `files:collapse_all` collapses every folder.
+///
+/// Keys: `Enter` activates the row under the cursor (toggle a folder, open a file), `c`
+/// collapses all folders, `r` re-reads the tree.
+///
+/// Built only on public externs: any plugin can list directories with `editor.list_dir`
+/// and open files with `editor.open_file` the same way. Which folders are expanded is plain
+/// plugin state; the tree itself is read fresh on every `view`.
+///
+/// Capabilities: reads the open file's path and workspace file names; writes through
+/// `editor.open_file` and `editor.notify`.
+
+/// Upper bound for rendered rows; the rest is summarized as "… N more".
+const MAX_ROWS = 300
+
+/// Folders remembered as expanded. Each expanded folder on screen costs one
+/// `editor.list_dir` call per `view`, and the host answers a bounded number per run.
+const MAX_EXPANDED = 32
+
+/// Entries one `view` reads from the host before it stops opening further folders. A host
+/// may answer up to 500 entries per folder; this keeps a view of several huge folders well
+/// inside the fuel budget.
+const MAX_READ = 1000
+
+/// Deepest folder level the tree descends into (the deepest indent a host draws).
+const MAX_DEPTH = 8
+
+/// Longest path accepted into plugin state, in bytes.
+const MAX_PATH_BYTES = 1024
+
+record FilesState {
+    /// Expanded folder paths, oldest first.
+    expanded: List<String>,
+}
+
+// --- State ------------------------------------------------------------------------------
+
+fn default_state() -> FilesState {
+    FilesState(expanded: [])
+}
+
+fn encode(st: FilesState) -> editor.StateEnvelope {
+    editor.StateEnvelope(version: 1, json: st.to_json())
+}
+
+fn decode(env: editor.StateEnvelope) -> FilesState {
+    let parsed: Result<FilesState, String> = env.json.parse_json()
+    match parsed {
+        Ok(st) => FilesState(expanded: bounded(st.expanded.filter(|p| is_path(p)).unique())),
+        Err(_) => default_state(),
+    }
+}
+
+/// A path worth remembering: non-empty, bounded, and without `..` components.
+fn is_path(p: String) -> Bool {
+    !p.is_empty() && p.byte_len() <= MAX_PATH_BYTES && !p.split("/").contains("..")
+}
+
+/// The newest `MAX_EXPANDED` folders.
+fn bounded(paths: List<String>) -> List<String> {
+    paths.slice((paths.len() - MAX_EXPANDED).max(0), paths.len())
+}
+
+pub fn init() -> editor.StateEnvelope {
+    encode(default_state())
+}
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    let st = decode(state)
+    match ev {
+        editor.Event::Action(a) => apply_action(st, a),
+        _ => encode(st),
+    }
+}
+
+fn apply_action(st: FilesState, a: editor.Action) -> editor.StateEnvelope {
+    if let Some(path) = a.name.strip_prefix("files:toggle:") {
+        return encode(toggle(st, path))
+    }
+    if let Some(path) = a.name.strip_prefix("files:open:") {
+        open(path)
+        return encode(st)
+    }
+    match a.name {
+        "files:toggle" => encode(toggle(st, a.text_arg)),
+        "files:open" => {
+            open(a.text_arg)
+            encode(st)
+        },
+        "files:collapse_all" => encode(default_state()),
+        _ => encode(st),
+    }
+}
+
+fn toggle(st: FilesState, path: String) -> FilesState {
+    if !is_path(path) {
+        return st
+    }
+    if st.expanded.contains(path) {
+        return FilesState(expanded: st.expanded.filter(|p| p != path))
+    }
+    let mut next = st.expanded
+    next.push(path)
+    FilesState(expanded: bounded(next))
+}
+
+fn open(path: String) {
+    if !is_path(path) {
+        return
+    }
+    if !editor.open_file(path) {
+        let _ = editor.notify("error", "Could not open file", tail_path(path, 64), "")
+    }
+}
+
+// --- Data -------------------------------------------------------------------------------
+
+/// Entries of `path` (`""` is the workspace root): folders first, then by name. Entries
+/// without a name or path are dropped.
+fn list(path: String) -> List<editor.DirEntry> {
+    let raw = editor.list_dir(path)
+    if raw.trim().is_empty() {
+        return []
+    }
+    let parsed: Result<List<editor.DirEntry>, String> = raw.parse_json()
+    match parsed {
+        Ok(entries) => entries.filter(|e| !e.name.is_empty() && !e.path.is_empty()).sort_by_key(|e| sort_key(e)),
+        Err(_) => [],
+    }
+}
+
+fn sort_key(e: editor.DirEntry) -> String {
+    (if e.is_dir { "0" } else { "1" }) + e.name.to_ascii_lower() + "\u{0}" + e.name
+}
+
+/// The extension of `name` in lowercase, or `""` (`main.rs` -> `rs`, `LICENSE` -> ``).
+fn extension(name: String) -> String {
+    let parts = name.split(".")
+    if parts.len() < 2 || parts[0].is_empty() && parts.len() == 2 {
+        return ""
+    }
+    parts.last().unwrap_or("").to_ascii_lower()
+}
+
+fn is_code(ext: String) -> Bool {
+    [
+        "mr", "py", "js", "jsx", "ts", "tsx", "go", "c", "h", "cc", "cpp", "hpp", "zig", "sh",
+        "bash", "zsh", "fish", "lua", "rb", "java", "kt", "swift", "cs", "css", "html", "nix",
+        "sql", "yml", "yaml", "dang",
+    ].contains(ext)
+}
+
+/// Icon name of an entry: `folder` / `folder-open`, or a file icon by extension.
+fn icon_of(e: editor.DirEntry, open: Bool) -> String {
+    if e.is_dir {
+        return if open { "folder-open" } else { "folder" }
+    }
+    match extension(e.name) {
+        "rs" => "file-rust",
+        "md" => "file-md",
+        "markdown" => "file-md",
+        "org" => "file-org",
+        "toml" => "file-toml",
+        "json" => "file-json",
+        ext => if is_code(ext) { "file-code" } else { "file" },
+    }
+}
+
+/// One-character git badge (`M`, `A`, `D`, `R`, `?`), or `""` for an unchanged entry.
+fn git_badge(status: String) -> String {
+    match status {
+        "modified" => "M",
+        "added" => "A",
+        "deleted" => "D",
+        "renamed" => "R",
+        "untracked" => "?",
+        _ => "",
+    }
+}
+
+fn git_face(status: String) -> editor.Face {
+    match status {
+        "modified" => editor.Face::Warning,
+        "added" => editor.Face::Success,
+        "untracked" => editor.Face::Success,
+        "deleted" => editor.Face::Error,
+        "renamed" => editor.Face::Accent,
+        _ => editor.Face::Default,
+    }
+}
+
+/// The last `max` bytes of `s` at a character boundary (never more than `max`).
+fn byte_suffix(s: String, max: Int) -> String {
+    let len = s.byte_len()
+    if len <= max {
+        return s
+    }
+    let mut start = len - max
+    while start < len {
+        if let Some(tail) = s.slice(start, len) {
+            return tail
+        }
+        start = start + 1
+    }
+    ""
+}
+
+/// `path` shortened from the front to about `max` bytes, so the file name survives:
+/// `crates/zeile-protocol/src/config.rs` -> `…/src/config.rs`.
+fn tail_path(path: String, max: Int) -> String {
+    if path.byte_len() <= max {
+        return path
+    }
+    let tail = byte_suffix(path, max)
+    match tail.find("/") {
+        Some(i) => "…" + tail.slice(i, tail.byte_len()).unwrap_or(tail),
+        None => "…" + tail,
+    }
+}
+
+// --- Rendering --------------------------------------------------------------------------
+
+/// The tree under construction.
+record Walk {
+    nodes: List<editor.UiNode>,
+    kids: List<Int>,
+    lines: List<editor.GenLine>,
+    /// Paths already rendered, so a repeated entry never produces a duplicate node id.
+    seen: Map<String, Bool>,
+    /// Entries read but not rendered because the tree is full.
+    hidden: Int,
+    changed: Int,
+    /// Entries read from the host so far, against `MAX_READ`.
+    read: Int,
+}
+
+fn entry_action(e: editor.DirEntry) -> editor.Action {
+    editor.Action(name: if e.is_dir { "files:toggle" } else { "files:open" }, text_arg: e.path)
+}
+
+fn pad(depth: Int) -> String {
+    let mut out = ""
+    let mut i = 0
+    while i < depth {
+        out = out + "  "
+        i = i + 1
+    }
+    out
+}
+
+fn entry_line(e: editor.DirEntry, depth: Int, open: Bool) -> editor.GenLine {
+    let marker = if !e.is_dir { "  " } else if open { "▾ " } else { "▸ " }
+    let head = "  " + pad(depth) + marker
+    let badge = git_badge(e.git_status)
+    let name_end = head.byte_len() + e.name.byte_len()
+    let mut spans = [editor.Span(
+        start: head.byte_len(),
+        end: name_end,
+        face: if e.is_dir { editor.Face::Heading } else { git_face(e.git_status) },
+    )]
+    let mut text = head + e.name
+    if !badge.is_empty() {
+        text = text + "  " + badge
+        spans.push(editor.Span(start: name_end + 2, end: text.byte_len(), face: git_face(e.git_status)))
+    }
+    editor.GenLine(text: text, spans: spans, depth: depth + 1, section: "tree", action: Some(entry_action(e)))
+}
+
+/// Append the entries of one folder at `depth`, descending into expanded folders.
+fn walk(w: Walk, entries: List<editor.DirEntry>, depth: Int, expanded: List<String>, active: String) -> Walk {
+    let mut out = w
+    for i, e in entries {
+        if out.kids.len() >= MAX_ROWS {
+            // The tree is full: count the rest of this folder without walking it.
+            let rest = entries.slice(i, entries.len())
+            out.hidden = out.hidden + rest.len()
+            out.changed = out.changed + rest.filter(|r| !git_badge(r.git_status).is_empty()).len()
+            break
+        }
+        if out.seen.contains_key(e.path) {
+            continue
+        }
+        out.seen.insert(e.path, true)
+        if !git_badge(e.git_status).is_empty() {
+            out.changed = out.changed + 1
+        }
+        let open = e.is_dir && depth < MAX_DEPTH && expanded.contains(e.path)
+        out.kids.push(out.nodes.len())
+        out.nodes.push(editor.UiNode(
+            id: "files.item:" + e.path,
+            kind: editor.NodeKind::ListItem,
+            text: e.name,
+            detail: git_badge(e.git_status),
+            icon: icon_of(e, open),
+            indent: depth,
+            face: git_face(e.git_status),
+            active: !e.is_dir && e.path == active,
+            action: Some(entry_action(e)),
+        ))
+        out.lines.push(entry_line(e, depth, open))
+        if !open {
+            continue
+        }
+        if out.read >= MAX_READ {
+            out = push_note(out, "files.skipped:" + e.path, "… too many entries to list", depth + 1)
+            continue
+        }
+        let children = list(e.path)
+        out.read = out.read + children.len()
+        if children.is_empty() {
+            out = push_note(out, "files.empty:" + e.path, "empty", depth + 1)
+        } else {
+            out = walk(out, children, depth + 1, expanded, active)
+        }
+    }
+    out
+}
+
+/// A muted, unclickable row under an open folder.
+fn push_note(w: Walk, id: String, text: String, depth: Int) -> Walk {
+    let mut out = w
+    out.kids.push(out.nodes.len())
+    out.nodes.push(editor.UiNode(id: id, kind: editor.NodeKind::ListItem, text: text, indent: depth, face: editor.Face::Muted))
+    out
+}
+
+fn plural(n: Int, one: String, many: String) -> String {
+    n.to_string() + " " + (if n == 1 { one } else { many })
+}
+
+fn styled(text: String, face: editor.Face) -> editor.GenLine {
+    editor.GenLine(text: text, spans: [editor.Span(start: 0, end: text.byte_len(), face: face)])
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    let st = decode(state)
+    let active = editor.buffer_path()
+    let root = list("")
+
+    // Nodes 0..=2 are the header, the summary, and the tree container.
+    let start = Walk(
+        nodes: [
+            editor.UiNode(id: "files.header", kind: editor.NodeKind::Header, text: "Files", face: editor.Face::Accent),
+            editor.UiNode(id: "files.stat", kind: editor.NodeKind::StatLine, face: editor.Face::Muted),
+            editor.UiNode(id: "files.tree", kind: editor.NodeKind::Col),
+        ],
+        kids: [],
+        lines: [styled("Files", editor.Face::Heading)],
+        seen: [:],
+        hidden: 0,
+        changed: 0,
+        read: root.len(),
+    )
+    let mut w = walk(start, root, 0, st.expanded, active)
+
+    let shown = w.seen.len()
+    let mut stat = plural(shown + w.hidden, "entry", "entries")
+    if w.changed > 0 {
+        stat = stat + " · " + w.changed.to_string() + " changed"
+    }
+    w.nodes[1] = editor.UiNode(..w.nodes[1], text: stat)
+
+    let mut roots = [0, 1]
+    if root.is_empty() {
+        roots.push(w.nodes.len())
+        w.nodes.push(editor.UiNode(
+            id: "files.none",
+            kind: editor.NodeKind::Empty,
+            icon: "folder",
+            text: "No files",
+            detail: "This workspace folder is empty",
+            face: editor.Face::Muted,
+        ))
+        w.lines.push(styled("  No files", editor.Face::Muted))
+        // The unused tree container would be an orphan node; drop it.
+        w.nodes = [w.nodes[0], w.nodes[1], w.nodes[3]]
+        roots = [0, 1, 2]
+    } else {
+        if w.hidden > 0 {
+            let more = "… " + w.hidden.to_string() + " more"
+            w.kids.push(w.nodes.len())
+            w.nodes.push(editor.UiNode(id: "files.more", kind: editor.NodeKind::Text, text: more, face: editor.Face::Muted))
+            w.lines.push(styled("  " + more, editor.Face::Muted))
+        }
+        w.nodes[2] = editor.UiNode(..w.nodes[2], children: w.kids)
+        roots.push(2)
+    }
+
+    editor.PluginView(
+        title: "Files",
+        mode_name: "files",
+        lines: w.lines,
+        panel: editor.UiDocument(roots: roots, nodes: w.nodes),
+        keys: [
+            "c": editor.Action(name: "files:collapse_all", int_arg: 1),
+            "r": editor.Action(name: "files:refresh", int_arg: 1),
+        ],
+    )
+}
+
+// --- Tests ------------------------------------------------------------------------------
+
+fn dir(name: String, path: String) -> editor.DirEntry {
+    editor.DirEntry(name: name, path: path, is_dir: true, git_status: "")
+}
+
+fn file(name: String, path: String, git_status: String) -> editor.DirEntry {
+    editor.DirEntry(name: name, path: path, is_dir: false, git_status: git_status)
+}
+
+/// A small workspace: `src/` and `docs/` folders plus a few root files.
+fn listing(path: String) -> String {
+    let entries = match path {
+        "" => [
+            file("README.md", "README.md", ""),
+            file("Cargo.toml", "Cargo.toml", "modified"),
+            dir("src", "src"),
+            file("notes.org", "notes.org", "untracked"),
+            dir("docs", "docs"),
+            file("LICENSE", "LICENSE", ""),
+        ],
+        "src" => [
+            file("main.rs", "src/main.rs", "added"),
+            dir("ui", "src/ui"),
+            file("data.json", "src/data.json", ""),
+        ],
+        "src/ui" => [file("panel.mr", "src/ui/panel.mr", "")],
+        _ => [],
+    }
+    entries.to_json()
+}
+
+fn ev(name: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name: name))
+}
+
+fn ev_text(name: String, text: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name: name, text_arg: text))
+}
+
+fn expanded(paths: List<String>) -> editor.StateEnvelope {
+    encode(FilesState(expanded: paths))
+}
+
+fn items(v: editor.PluginView) -> List<editor.UiNode> {
+    v.panel.nodes.filter(|n| n.kind == editor.NodeKind::ListItem)
+}
+
+fn node(v: editor.PluginView, id: String) -> editor.UiNode {
+    v.panel.nodes.filter(|n| n.id == id)[0]
+}
+
+test "init starts with every folder collapsed" {
+    let env = init()
+    assert_eq(env.version, 1)
+    assert_eq(decode(env).expanded, [])
+}
+
+test "toggle expands and collapses a folder, by name or by argument" {
+    let open = update(init(), ev("files:toggle:src"))
+    assert_eq(decode(open).expanded, ["src"])
+    let nested = update(open, ev_text("files:toggle", "src/ui"))
+    assert_eq(decode(nested).expanded, ["src", "src/ui"])
+    // Collapsing a folder keeps what was open inside it for the next time.
+    let closed = update(nested, ev("files:toggle:src"))
+    assert_eq(decode(closed).expanded, ["src/ui"])
+    assert_eq(decode(update(nested, ev("files:collapse_all"))).expanded, [])
+    assert_eq(update(nested, editor.Event::Key("x")), nested)
+    assert_eq(update(nested, ev("files:refresh")), nested)
+}
+
+test "toggle ignores empty paths and paths that climb out" {
+    // No mocks: reaching any extern here would trap the test.
+    assert_eq(update(init(), ev("files:toggle")), init())
+    assert_eq(update(init(), ev("files:toggle:")), init())
+    assert_eq(update(init(), ev("files:toggle:../secrets")), init())
+    assert_eq(update(init(), ev_text("files:toggle", "src/../..")), init())
+    assert_eq(update(init(), ev("files:open")), init())
+    assert_eq(update(init(), ev("files:open:../../etc/passwd")), init())
+}
+
+test "expanded folders are bounded and corrupt state falls back" {
+    let mut env = init()
+    for i in 0..40 {
+        env = update(env, ev("files:toggle:d" + i.to_string()))
+    }
+    let kept = decode(env).expanded
+    assert_eq(kept.len(), MAX_EXPANDED)
+    // The oldest folders were dropped first.
+    assert_eq(kept[0], "d8")
+    assert_eq(kept[kept.len() - 1], "d39")
+    assert_eq(decode(editor.StateEnvelope(version: 1, json: "not json")).expanded, [])
+    let hostile = editor.StateEnvelope(version: 1, json: r#"{"expanded":["src","","../x","src"]}"#)
+    assert_eq(decode(hostile).expanded, ["src"])
+}
+
+test "opening a file calls editor.open_file with its path" {
+    mock editor.open_file = |path| {
+        assert_eq(path, "src/main.rs")
+        true
+    }
+    assert_eq(update(init(), ev("files:open:src/main.rs")), init())
+    assert_eq(update(expanded(["src"]), ev_text("files:open", "src/main.rs")), expanded(["src"]))
+}
+
+test "a refused open raises an error toast naming the file" {
+    mock editor.open_file = |path| false
+    mock editor.notify = |severity, title, detail, action_cmd| {
+        assert_eq(severity, "error")
+        assert_eq(title, "Could not open file")
+        assert_eq(detail, "src/main.rs")
+        assert_eq(action_cmd, "")
+        true
+    }
+    assert_eq(update(init(), ev("files:open:src/main.rs")), init())
+}
+
+test "the collapsed root lists folders first with icons and git badges" {
+    mock editor.buffer_path = || "Cargo.toml"
+    mock editor.list_dir = |path| {
+        // Nothing is expanded, so only the root is listed.
+        assert_eq(path, "")
+        listing(path)
+    }
+    let v = view(init())
+    assert_eq(v.title, "Files")
+    assert_eq(v.mode_name, "files")
+    let rows = items(v)
+    assert_eq(rows.map(|n| n.text), ["docs", "src", "Cargo.toml", "LICENSE", "notes.org", "README.md"])
+    assert_eq(rows.map(|n| n.icon), ["folder", "folder", "file-toml", "file", "file-org", "file-md"])
+    assert_eq(rows.map(|n| n.detail), ["", "", "M", "", "?", ""])
+    assert_eq(rows.map(|n| n.indent), [0, 0, 0, 0, 0, 0])
+    // The open file is the active row.
+    assert_eq(rows.map(|n| n.active), [false, false, true, false, false, false])
+    assert_eq(rows[2].face, editor.Face::Warning)
+    assert_eq(rows[1].action, Some(editor.Action(name: "files:toggle", text_arg: "src")))
+    assert_eq(rows[5].action, Some(editor.Action(name: "files:open", text_arg: "README.md")))
+    assert_eq(node(v, "files.stat").kind, editor.NodeKind::StatLine)
+    assert_eq(node(v, "files.stat").text, "6 entries · 2 changed")
+}
+
+test "expanded folders nest their entries one indent deeper" {
+    mock editor.buffer_path = || "src/ui/panel.mr"
+    mock editor.list_dir = |path| listing(path)
+    let v = view(expanded(["src", "src/ui"]))
+    let rows = items(v)
+    assert_eq(rows.map(|n| n.text), [
+        "docs", "src", "ui", "panel.mr", "data.json", "main.rs", "Cargo.toml", "LICENSE", "notes.org", "README.md",
+    ])
+    assert_eq(rows.map(|n| n.indent), [0, 0, 1, 2, 1, 1, 0, 0, 0, 0])
+    assert_eq(rows.slice(1, 6).map(|n| n.icon), ["folder-open", "folder-open", "file-code", "file-json", "file-rust"])
+    assert_eq(rows[3].active, true)
+    assert_eq(rows[5].detail, "A")
+    assert_eq(node(v, "files.item:src/main.rs").action, Some(editor.Action(name: "files:open", text_arg: "src/main.rs")))
+    assert_eq(node(v, "files.stat").text, "10 entries · 3 changed")
+    // The generated buffer mirrors the tree, so Enter works on every row.
+    let lines = v.lines.filter(|l| l.action.is_some())
+    assert_eq(lines.len(), rows.len())
+    assert_eq(lines[1].text, "  ▾ src")
+    assert_eq(lines[2].text, "    ▾ ui")
+    assert_eq(lines[3].text, "        panel.mr")
+    assert_eq(lines[5].text, "      main.rs  A")
+    assert_eq(lines[0].text, "  ▸ docs")
+    assert_eq(lines[5].action, Some(editor.Action(name: "files:open", text_arg: "src/main.rs")))
+    assert_eq(lines[5].depth, 2)
+}
+
+test "an expanded folder without entries says so" {
+    mock editor.buffer_path = || ""
+    mock editor.list_dir = |path| listing(path)
+    let v = view(expanded(["docs"]))
+    let rows = items(v)
+    assert_eq(rows[0].icon, "folder-open")
+    assert_eq(rows[1].text, "empty")
+    assert_eq(rows[1].indent, 1)
+    assert_eq(rows[1].face, editor.Face::Muted)
+    assert_eq(rows[1].action, None)
+    // The placeholder is not an entry.
+    assert_eq(node(v, "files.stat").text, "6 entries · 2 changed")
+}
+
+test "an empty or unreadable workspace renders a calm empty state" {
+    mock editor.buffer_path = || ""
+    mock editor.list_dir = |path| "[]"
+    let v = view(init())
+    let empty = node(v, "files.none")
+    assert_eq(empty.kind, editor.NodeKind::Empty)
+    assert_eq(empty.icon, "folder")
+    assert_eq(empty.text, "No files")
+    assert_eq(node(v, "files.stat").text, "0 entries")
+    assert_eq(items(v).len(), 0)
+    assert_eq(v.lines.map(|l| l.text), ["Files", "  No files"])
+    assert_eq(v.panel.roots, [0, 1, 2])
+    assert_eq(v.panel.nodes.len(), 3)
+}
+
+test "broken listings never break the view" {
+    mock editor.buffer_path = || ""
+    mock editor.list_dir = |path| if path == "" { r#"[{"name":"src","path":"src","is_dir":true,"git_status":""}]"# } else { "{oops" }
+    let v = view(expanded(["src"]))
+    assert_eq(items(v).map(|n| n.text), ["src", "empty"])
+}
+
+test "a listing that is not JSON renders the empty state" {
+    mock editor.buffer_path = || ""
+    mock editor.list_dir = |path| "garbage"
+    assert_eq(node(view(init()), "files.none").text, "No files")
+    assert_eq(node(view(expanded(["src"])), "files.stat").text, "0 entries")
+}
+
+test "repeated and nameless entries never produce duplicate rows" {
+    mock editor.buffer_path = || ""
+    mock editor.list_dir = |path| [
+        file("a.rs", "a.rs", ""),
+        file("a.rs", "a.rs", "modified"),
+        file("", "ghost", ""),
+        file("b.rs", "", ""),
+        // A folder that lists itself must not recurse.
+        dir("loop", "loop"),
+    ].to_json()
+    let v = view(expanded(["loop"]))
+    assert_eq(items(v).map(|n| n.text), ["loop", "a.rs"])
+    let ids = v.panel.nodes.map(|n| n.id)
+    assert_eq(ids.unique().len(), ids.len())
+}
+
+fn wide(n: Int) -> String {
+    let mut out: List<editor.DirEntry> = []
+    for i in 0..n {
+        out.push(file("f" + i.to_string() + ".rs", "f" + i.to_string() + ".rs", if i % 50 == 0 { "modified" } else { "" }))
+    }
+    out.to_json()
+}
+
+test "huge folders are capped with a trailing count" {
+    mock editor.buffer_path = || ""
+    mock editor.list_dir = |path| wide(500)
+    let v = view(init())
+    assert_eq(items(v).len(), MAX_ROWS)
+    assert_eq(node(v, "files.more").text, "… 200 more")
+    assert_eq(node(v, "files.stat").text, "500 entries · 10 changed")
+    assert_eq(v.lines[v.lines.len() - 1].text, "  … 200 more")
+}
+
+fn deep_listing(path: String) -> String {
+    // Every folder holds one sub-folder and 399 files.
+    let prefix = if path.is_empty() { "" } else { path + "/" }
+    let mut out: List<editor.DirEntry> = [dir("d", prefix + "d")]
+    for i in 0..399 {
+        out.push(file("f" + i.to_string() + ".rs", prefix + "f" + i.to_string() + ".rs", ""))
+    }
+    out.to_json()
+}
+
+test "a view stops opening folders once it has read enough entries" {
+    mock editor.buffer_path = || ""
+    mock editor.list_dir = |path| deep_listing(path)
+    let v = view(expanded(["d", "d/d", "d/d/d", "d/d/d/d"]))
+    // 400 (root) + 400 (d) + 400 (d/d) entries were read; d/d/d stays unread.
+    let skipped = node(v, "files.skipped:d/d/d")
+    assert_eq(skipped.text, "… too many entries to list")
+    assert_eq(skipped.indent, 3)
+    assert_eq(skipped.action, None)
+    assert_eq(node(v, "files.item:d/d/d").icon, "folder-open")
+    assert_eq(items(v).filter(|n| n.action.is_some()).len(), MAX_ROWS - 1)
+    assert_eq(node(v, "files.stat").text, "1200 entries")
+    let ids = v.panel.nodes.map(|n| n.id)
+    assert_eq(ids.unique().len(), ids.len())
+}
+
+test "the panel tree is well formed in every state" {
+    mock editor.buffer_path = || "src/main.rs"
+    mock editor.list_dir = |path| listing(path)
+    for st in [init(), expanded(["src"]), expanded(["src", "src/ui", "docs"])] {
+        let v = view(st)
+        let reached = v.panel.roots.concat(v.panel.nodes.flat_map(|n| n.children))
+        assert_eq(reached.len(), v.panel.nodes.len())
+        assert_eq(reached.unique().len(), v.panel.nodes.len())
+        assert_eq(v.panel.layout, "sidebar")
+    }
+}
+
+test "file icons follow the extension and paths shorten from the front" {
+    assert_eq(extension("main.rs"), "rs")
+    assert_eq(extension("archive.TAR.GZ"), "gz")
+    assert_eq(extension("LICENSE"), "")
+    assert_eq(extension(".gitignore"), "")
+    assert_eq(icon_of(file("notes.MD", "notes.MD", ""), false), "file-md")
+    assert_eq(icon_of(file("build.sh", "build.sh", ""), false), "file-code")
+    assert_eq(icon_of(file(".gitignore", ".gitignore", ""), false), "file")
+    assert_eq(icon_of(dir("src", "src"), true), "folder-open")
+    assert_eq(git_badge("deleted"), "D")
+    assert_eq(git_badge("renamed"), "R")
+    assert_eq(git_badge("weird"), "")
+    assert_eq(tail_path("src/main.rs", 64), "src/main.rs")
+    assert_eq(tail_path("crates/zeile-protocol/src/config.rs", 20), "…/src/config.rs")
+    assert_eq(tail_path("a-very-long-file-name-without-folders.rs", 12), "…t-folders.rs")
+    // Multi-byte names are cut at a character boundary.
+    assert_eq(tail_path("notizen/grüße-und-überraschungen.md", 17), "…berraschungen.md")
+}

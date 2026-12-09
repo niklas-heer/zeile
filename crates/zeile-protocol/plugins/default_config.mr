@@ -9,8 +9,8 @@ import editor
 ///
 /// - `keymap` picks your base key bindings: `"helix"` (the default), `"neovim"`,
 ///   `"emacs"`, or `"doom"`. Entries in `keybindings` are applied on top of it.
-/// - `space i` opens the workbench panels: `a` Agent Studio, `p` Projects, `t` Terminal,
-///   `w` Wrapped, `m` Plugin Manager.
+/// - `space i` opens the workbench panels: `a` Agent Studio, `f` Files, `p` Projects,
+///   `t` Terminal, `w` Wrapped, `m` Plugin Manager.
 /// - `theme` names one of the 40+ built-in themes (`"dark"`, `"light"`, ...) or a custom one.
 /// - `custom_themes` defines themes inline, for example
 ///   `custom_themes: [editor.ThemeDef(name: "midnight", bg: "#0b0d12", accent: "#ff9e64")]`
@@ -32,6 +32,7 @@ pub fn config() -> editor.EditorConfig {
             "space a": "plugin.org_mode",
             "space v b": "plugin.vault_graph",
             "space i a": "plugin.agent_studio",
+            "space i f": "plugin.files",
             "space i p": "plugin.projects",
             "space i t": "plugin.terminal_panel",
             "space i w": "plugin.wrapped",
@@ -51,13 +52,18 @@ test "defaults match the documented editor settings" {
     assert(c.markdown_live_conceal)
     assert_eq(c.plugins, [
         "outline", "diagnostics", "git_status", "org_mode", "vault_graph",
-        "agent_studio", "projects", "terminal_panel", "wrapped", "plugin_manager",
+        "agent_studio", "projects", "terminal_panel", "wrapped", "plugin_manager", "files",
     ])
     assert_eq(c.keymap, "helix")
     assert(c.custom_themes.is_empty())
     assert(!c.minimal_chrome)
     assert_eq(c.zen_width, 780)
     assert(c.agent_command.is_empty())
+    assert(!c.relative_numbers)
+    assert(c.indent_guides)
+    assert(c.caret_glide)
+    assert_eq(c.whichkey_delay_ms, 200)
+    assert(!c.dev_stats)
 }
 
 test "plugin bindings never clobber a built-in leader group" {

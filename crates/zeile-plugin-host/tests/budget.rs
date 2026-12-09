@@ -9,10 +9,11 @@ use zeile_plugin_host::{
     TranscriptCapture, WriteAccess, run_export, run_export_with,
 };
 use zeile_protocol::{
-    Action, AgentActivity, AgentEdit, AgentTask, DiagnosticInfo, DiagnosticSeverity, GitFileStatus,
-    GitStatusEntry, HostCodec, OrgTaskInfo, PluginEvent, PluginRegistryEntry, ProjectInfo,
-    StatAmount, StateEnvelope, StatsInfo, TerminalError, TerminalLine, TerminalSnapshot,
-    VaultGraphInfo, VaultLinkInfo, VaultNoteInfo, compile_builtin_plugin, json_payload,
+    Action, AgentActivity, AgentEdit, AgentTask, DiagnosticInfo, DiagnosticSeverity, DirEntry,
+    GitFileStatus, GitStatusEntry, HostCodec, MAX_DIR_ENTRIES, NodeKind, OrgTaskInfo, PluginEvent,
+    PluginRegistryEntry, ProjectInfo, StatAmount, StateEnvelope, StatsInfo, TerminalError,
+    TerminalLine, TerminalSnapshot, VaultGraphInfo, VaultLinkInfo, VaultNoteInfo,
+    compile_builtin_plugin, json_payload,
 };
 
 /// A 2,500-line Rust-like buffer with symbols and TODOs and no host symbol index.
@@ -602,4 +603,85 @@ fn workbench_plugins_render_heavy_inputs_under_a_fifth_of_the_budget() {
         result.writes.first(),
         Some(QueuedWrite::AgentControl { task_id, .. }) if task_id == "task-49"
     ));
+}
+
+// ---------------------------------------------------------------------------------------
+// Files stays cheap on the largest listings a host may answer.
+// ---------------------------------------------------------------------------------------
+
+/// Nine nested folders, each expanded and each answering the host's largest listing
+/// (`MAX_DIR_ENTRIES` entries with long Unicode names): more than a `view` agrees to read.
+fn deep_workspace() -> (HostSnapshot, Vec<String>) {
+    let mut snap = HostSnapshot::default();
+    let mut expanded = Vec::new();
+    let mut dir = String::new();
+    for level in 0..9 {
+        let prefix = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
+        };
+        let child = format!("{prefix}level-{level}-ünïcödé");
+        let mut entries = vec![DirEntry {
+            name: format!("level-{level}-ünïcödé"),
+            path: child.clone(),
+            is_dir: true,
+            git_status: String::new(),
+        }];
+        entries.extend((1..MAX_DIR_ENTRIES).map(|i| {
+            let name = format!("generated-file-{i:04}-with-a-long-ünïcödé-name.rs");
+            DirEntry {
+                path: format!("{prefix}{name}"),
+                name,
+                is_dir: false,
+                git_status: ["", "modified", "untracked"][i % 3].to_owned(),
+            }
+        }));
+        snap.dir_listings
+            .insert(dir.clone(), json_payload(&entries).unwrap());
+        expanded.push(child.clone());
+        dir = child;
+    }
+    (snap, expanded)
+}
+
+#[test]
+fn files_renders_a_deep_expanded_tree_under_a_fifth_of_the_budget() {
+    let mut sup = builtin_supervisor();
+    let (snap, expanded) = deep_workspace();
+    sup.load_builtin("files").unwrap();
+    for path in &expanded {
+        let result = sup.dispatch_event(
+            "files",
+            PluginEvent::Action(Action::new("files:toggle").with_text(path)),
+            &snap,
+        );
+        assert_eq!(result.error, None, "{path}");
+        assert_under_fifth("files/toggle", result.telemetry.unwrap(), sup.limits());
+    }
+    let view = sup
+        .refresh_view("files", &snap)
+        .unwrap_or_else(|e| panic!("files: {e}"))
+        .clone();
+    let telemetry = sup.plugin("files").unwrap().telemetry;
+    assert_under_fifth("files/view", telemetry, sup.limits());
+    assert_eq!(view.validate(), Ok(()));
+    let rows = view
+        .panel
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::ListItem)
+        .count();
+    assert_eq!(rows, 300);
+    assert!(view.panel.nodes.len() < 1_000);
+    assert!(view.lines.len() <= 310, "{}", view.lines.len());
+    // Rows never indent deeper than a host draws.
+    assert!(view.panel.nodes.iter().all(|n| n.indent <= 8));
+    // The view read three maximal folders and then stopped opening more.
+    assert!(
+        view.panel
+            .nodes
+            .iter()
+            .any(|n| n.id.starts_with("files.skipped:"))
+    );
 }

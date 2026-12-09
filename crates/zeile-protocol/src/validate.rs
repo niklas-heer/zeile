@@ -61,10 +61,17 @@ pub enum UiDocumentError {
         max: usize,
     },
     /// A leaf kind (`Text`, `Metric`, `Button`, `Badge`, `Divider`, `Meter`, `Sparkline`,
-    /// `HeroCard`) lists children; only `Header`, `Section`, `Row`, and `Col` may have them.
+    /// `HeroCard`, `ListItem`, `StatLine`, `Empty`) lists children; only `Header`,
+    /// `Section`, `Row`, and `Col` may have them.
     LeafWithChildren {
         index: usize,
         kind: NodeKind,
+    },
+    /// A node's `icon` is not empty and not a lowercase kebab-case name of at most
+    /// [`crate::MAX_ICON_BYTES`] bytes (see [`crate::UiNode::icon_is_valid`]).
+    InvalidIcon {
+        index: usize,
+        icon: String,
     },
     /// A node carries more than [`MAX_SPARKLINE_VALUES`] `values`.
     TooManyValues {
@@ -127,6 +134,12 @@ impl fmt::Display for UiDocumentError {
                 "node {index} is a {} and cannot have children",
                 kind.name()
             ),
+            Self::InvalidIcon { index, icon } => write!(
+                f,
+                "node {index} has the icon `{}`; use a lowercase kebab-case name of at most {} bytes",
+                icon.escape_debug(),
+                crate::abi::MAX_ICON_BYTES
+            ),
             Self::TooManyValues { index, count, max } => {
                 write!(f, "node {index} has {count} values; the limit is {max}")
             }
@@ -156,8 +169,12 @@ impl UiDocument {
     /// Check that the arena forms a bounded forest: unique non-empty ids, valid indices,
     /// no cycles, every node reachable from exactly one parent or root, depth at most
     /// [`MAX_UI_DEPTH`], at most [`MAX_UI_NODES`] nodes, children only on container kinds,
-    /// and at most [`MAX_SPARKLINE_VALUES`] values per node. The knowledge graph is checked
-    /// by [`Self::validate_graph`].
+    /// at most [`MAX_SPARKLINE_VALUES`] values per node, and only well-formed icon names.
+    /// The knowledge graph is checked by [`Self::validate_graph`].
+    ///
+    /// Numbers a host must clamp anyway (`indent`, `value`, `max`) and an unknown `layout`
+    /// are not errors: read them through [`crate::UiNode::indent_level`],
+    /// [`crate::UiNode::meter_fraction`], and [`Self::panel_layout`].
     pub fn validate(&self) -> Result<(), UiDocumentError> {
         self.validate_graph()?;
         self.validate_tree()
@@ -250,6 +267,13 @@ impl UiDocument {
                     index: parent,
                     count: node.values.len(),
                     max: MAX_SPARKLINE_VALUES,
+                });
+            }
+            if !node.icon_is_valid() {
+                return Err(UiDocumentError::InvalidIcon {
+                    index: parent,
+                    // Bound the echoed name: it is plugin-controlled.
+                    icon: node.icon.chars().take(crate::abi::MAX_ICON_BYTES).collect(),
                 });
             }
         }
@@ -664,6 +688,106 @@ mod tests {
                 kind: NodeKind::HeroCard
             })
         );
+    }
+
+    #[test]
+    fn list_items_stat_lines_and_empty_states_are_leaves() {
+        let item = UiNode::list_item("row", "parse", "L32")
+            .with_icon("function")
+            .with_indent(2)
+            .with_action(crate::abi::Action::new("jump").with_int(31));
+        let stat = UiNode::stat_line("stat", "7 symbols · Rust");
+        let empty = UiNode::empty_state("none", "file", "No symbols", "Open a source file");
+        assert_eq!(item.kind, NodeKind::ListItem);
+        assert_eq!((item.text.as_str(), item.detail.as_str()), ("parse", "L32"));
+        assert_eq!(stat.face, Face::Muted);
+        assert_eq!(empty.icon, "file");
+        for kind in [NodeKind::ListItem, NodeKind::StatLine, NodeKind::Empty] {
+            assert!(!kind.is_container(), "{kind:?}");
+            assert_eq!(NodeKind::from_name(kind.name()), Some(kind));
+        }
+        let mut d = doc(&[0], vec![node("col", &[1, 2, 3]), item, stat, empty]);
+        assert_eq!(d.validate(), Ok(()));
+        for leaf in 1..=3 {
+            let kind = d.nodes[leaf].kind;
+            d.nodes[0].children = vec![leaf];
+            d.nodes[leaf].children = (1..=3).filter(|c| *c != leaf).collect();
+            assert_eq!(
+                d.validate(),
+                Err(UiDocumentError::LeafWithChildren { index: leaf, kind })
+            );
+            d.nodes[leaf].children.clear();
+        }
+    }
+
+    #[test]
+    fn list_indent_clamps_any_plugin_number() {
+        let at = |indent| UiNode::list_item("r", "", "").with_indent(indent);
+        assert_eq!(at(0).indent_level(), 0);
+        assert_eq!(at(3).indent_level(), 3);
+        assert_eq!(at(8).indent_level(), crate::abi::MAX_LIST_INDENT);
+        assert_eq!(at(9).indent_level(), crate::abi::MAX_LIST_INDENT);
+        assert_eq!(at(i64::MAX).indent_level(), crate::abi::MAX_LIST_INDENT);
+        assert_eq!(at(-1).indent_level(), 0);
+        assert_eq!(at(i64::MIN).indent_level(), 0);
+        // An out-of-range indent degrades; it never fails validation.
+        assert_eq!(doc(&[0], vec![at(-40)]).validate(), Ok(()));
+        assert_eq!(doc(&[0], vec![at(4000)]).validate(), Ok(()));
+    }
+
+    #[test]
+    fn icons_must_be_short_kebab_case_names() {
+        let with = |icon: &str| doc(&[0], vec![UiNode::list_item("r", "x", "").with_icon(icon)]);
+        for ok in ["", "file", "folder-open", "file-rust", "heading-2", "x"] {
+            assert_eq!(with(ok).validate(), Ok(()), "{ok}");
+        }
+        let longest = "a".repeat(crate::abi::MAX_ICON_BYTES);
+        assert_eq!(with(&longest).validate(), Ok(()));
+        for bad in [
+            "Folder",
+            "file_rust",
+            "../../etc/passwd",
+            "a/b",
+            "-file",
+            "file-",
+            "a--b",
+            "file rust",
+            "ordner-öffnen",
+            "x\0",
+            &"a".repeat(crate::abi::MAX_ICON_BYTES + 1),
+        ] {
+            assert!(
+                matches!(
+                    with(bad).validate(),
+                    Err(UiDocumentError::InvalidIcon { index: 0, .. })
+                ),
+                "{bad}"
+            );
+        }
+        let err = with("../secret").validate().unwrap_err();
+        assert!(err.to_string().contains("`../secret`"), "{err}");
+        // The echoed name is bounded even for a huge icon string.
+        let Err(UiDocumentError::InvalidIcon { icon, .. }) = with(&"é".repeat(10_000)).validate()
+        else {
+            panic!("expected an invalid icon");
+        };
+        assert_eq!(icon.chars().count(), crate::abi::MAX_ICON_BYTES);
+    }
+
+    #[test]
+    fn unknown_layouts_fall_back_to_the_sidebar() {
+        use crate::abi::{LAYOUT_CANVAS, LAYOUT_SIDEBAR, PanelLayout};
+        let with = |layout: &str| UiDocument {
+            layout: layout.to_owned(),
+            ..UiDocument::default()
+        };
+        assert_eq!(UiDocument::default().layout, LAYOUT_SIDEBAR);
+        assert_eq!(UiDocument::default().panel_layout(), PanelLayout::Sidebar);
+        assert_eq!(with(LAYOUT_CANVAS).panel_layout(), PanelLayout::Canvas);
+        for other in ["", "Canvas", "floating", "canvas "] {
+            assert_eq!(with(other).panel_layout(), PanelLayout::Sidebar, "{other}");
+            assert_eq!(with(other).validate(), Ok(()), "{other}");
+        }
     }
 
     #[test]

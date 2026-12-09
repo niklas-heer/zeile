@@ -27,6 +27,10 @@ import std.text as stdtext
 /// `editor.line_start_byte`, which the host answers exactly for every line ending (LF,
 /// CRLF, CR, U+2028), so edits never drift and any line of the buffer can be edited.
 ///
+/// The panel is a one-line summary (`3 due · 2 active · 4 open · 2 done`), the tab row, and
+/// the agenda as clickable `ListItem` rows: the title on the left, priority and a short
+/// date (`#A · due Dec 10`) on the right.
+///
 /// Capabilities: reads the active buffer and the workspace Org agenda; writes through
 /// `editor.propose_edit`, `editor.jump_to`, and `editor.set_status`.
 
@@ -731,43 +735,78 @@ fn tab_button(tab: String, active: String) -> editor.UiNode {
     )
 }
 
-fn metric(id: String, label: String, value: Int, face: editor.Face) -> editor.UiNode {
-    editor.UiNode(id: id, kind: editor.NodeKind::Metric, text: label, detail: value.to_string(), face: face)
-}
-
 fn muted_text(id: String, text: String) -> editor.UiNode {
     editor.UiNode(id: id, kind: editor.NodeKind::Text, text: text, face: editor.Face::Muted)
 }
 
-/// Sidebar row for one task: an optional priority badge and a jump button whose detail is
-/// the date (or the location for undated tasks).
-fn task_row(t: editor.OrgTaskInfo, n: Int, nodes: List<editor.UiNode>) -> List<editor.UiNode> {
-    let mut out = nodes
-    let row = out.len()
-    out.push(editor.UiNode(id: "org.row." + n.to_string(), kind: editor.NodeKind::Row))
-    let mut kids: List<Int> = []
-    if !t.priority.is_empty() {
-        kids.push(out.len())
-        out.push(editor.UiNode(
-            id: "org.prio." + n.to_string(),
-            kind: editor.NodeKind::Badge,
-            text: "[#" + t.priority + "]",
-            face: priority_face(t.priority),
-        ))
+/// The one-line summary: `3 due · 2 active · 4 open · 2 done`.
+fn stat_text(c: Counts) -> String {
+    c.scheduled.to_string() + " due · " + c.progress.to_string() + " active · " + c.open.to_string() + " open · " + c.done.to_string() + " done"
+}
+
+/// `2026-12-10` as `Dec 10`. Anything that is not an ISO date is returned cut to its first
+/// ten bytes, so a detail never grows past a short date.
+fn short_date(iso: String) -> String {
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let parts = iso.trim().split("-")
+    if parts.len() >= 3 {
+        let month = parts[1].parse_int().unwrap_or(0)
+        // The day may be followed by a weekday or a time (`10 Thu`, `10T09:00`).
+        let day = byte_prefix(parts[2], 2).trim().parse_int().unwrap_or(0)
+        if month >= 1 && month <= 12 && day >= 1 && day <= 31 {
+            return months[month - 1] + " " + day.to_string()
+        }
     }
-    let dated = date_key(t)
-    let detail = if dated.is_empty() { location(t) } else { dated }
-    kids.push(out.len())
-    out.push(editor.UiNode(
+    byte_prefix(iso.trim(), 10)
+}
+
+/// Compact date of a task: `due Dec 10` for a deadline, `Dec 12` for a scheduled date. The
+/// earlier of the two wins, as in the agenda order.
+fn date_short(t: editor.OrgTaskInfo) -> String {
+    let key = date_key(t)
+    if key.is_empty() {
+        return ""
+    }
+    if key == t.deadline { "due " + short_date(key) } else { short_date(key) }
+}
+
+/// Right-hand detail of a task row: priority, then the short date.
+fn row_detail(t: editor.OrgTaskInfo) -> String {
+    let mut parts: List<String> = []
+    if !t.priority.is_empty() {
+        parts.push("#" + t.priority)
+    }
+    let date = date_short(t)
+    if !date.is_empty() {
+        parts.push(date)
+    }
+    parts.join(" · ")
+}
+
+/// Icon name of a task by its TODO keyword.
+fn state_icon(state: String) -> String {
+    match state {
+        "IN-PROGRESS" => "circle-dot",
+        "WAITING" => "clock",
+        "DONE" => "check",
+        "CANCELLED" => "x",
+        "CANCELED" => "x",
+        "" => "calendar",
+        _ => "circle",
+    }
+}
+
+/// Sidebar row for one task: the readable title, with priority and a short date as detail.
+fn task_row(t: editor.OrgTaskInfo, n: Int) -> editor.UiNode {
+    editor.UiNode(
         id: "org.item." + n.to_string(),
-        kind: editor.NodeKind::Button,
+        kind: editor.NodeKind::ListItem,
         text: short_title(t.title),
-        detail: detail,
+        detail: row_detail(t),
+        icon: state_icon(t.state),
         face: if is_done(t) { editor.Face::Muted } else { state_face(t.state) },
         action: Some(jump_action(t)),
-    ))
-    out[row] = editor.UiNode(..out[row], children: kids)
-    out
+    )
 }
 
 fn more_text(hidden: Int) -> String {
@@ -809,7 +848,6 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
             id: "org.header",
             kind: editor.NodeKind::Header,
             text: "Org Agenda",
-            detail: counts.open.to_string() + " open",
             face: editor.Face::Accent,
         ),
         editor.UiNode(id: "org.tabs", kind: editor.NodeKind::Row, children: [2, 3, 4, 5]),
@@ -817,11 +855,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
         tab_button("todo", st.tab),
         tab_button("done", st.tab),
         tab_button("all", st.tab),
-        editor.UiNode(id: "org.metrics", kind: editor.NodeKind::Row, children: [7, 8, 9, 10]),
-        metric("org.metric.scheduled", "Due", counts.scheduled, editor.Face::Warning),
-        metric("org.metric.progress", "Active", counts.progress, editor.Face::Accent),
-        metric("org.metric.open", "Open", counts.open, editor.Face::Default),
-        metric("org.metric.done", "Done", counts.done, editor.Face::Success),
+        editor.UiNode(id: "org.stat", kind: editor.NodeKind::StatLine, text: stat_text(counts), face: editor.Face::Muted),
     ]
     let mut roots = [0, 1, 6]
     let mut n = 0
@@ -839,7 +873,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
         for t in g.tasks {
             if n < MAX_PANEL_ITEMS {
                 kids.push(nodes.len())
-                nodes = task_row(t, n, nodes)
+                nodes.push(task_row(t, n))
                 n = n + 1
             } else {
                 panel_hidden = panel_hidden + 1
@@ -853,7 +887,14 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
     }
     if groups.is_empty() {
         roots.push(nodes.len())
-        nodes.push(muted_text("org.empty", "No tasks"))
+        nodes.push(editor.UiNode(
+            id: "org.empty",
+            kind: editor.NodeKind::Empty,
+            icon: "calendar",
+            text: "No tasks",
+            detail: "TODO headings and dated tasks of your Org files appear here",
+            face: editor.Face::Muted,
+        ))
     }
     if !st.status.is_empty() {
         roots.push(nodes.len())
@@ -1265,16 +1306,55 @@ test "agenda view groups dated and in-progress tasks" {
     assert_eq(dated[0].spans[1], editor.Span(start: 7, end: 11, face: editor.Face::Accent))
     assert_eq(dated[1].text, "  TODO [#A] Quarterly review  SCHEDULED 2026-12-12  work.org:3")
     assert_eq(dated[1].spans[1].face, editor.Face::Error)
-    let metrics = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Metric)
-    assert_eq(metrics.map(|n| n.text), ["Due", "Active", "Open", "Done"])
-    assert_eq(metrics.map(|n| n.detail), ["2", "1", "4", "1"])
+    // One quiet line replaces the four metric tiles.
+    let stat = v.panel.nodes.filter(|n| n.id == "org.stat")[0]
+    assert_eq(stat.kind, editor.NodeKind::StatLine)
+    assert_eq(stat.text, "2 due · 1 active · 4 open · 1 done")
+    assert_eq(v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Metric).len(), 0)
     let tabs = v.panel.nodes.filter(|n| n.id.starts_with("org.tab."))
     assert_eq(tabs.map(|n| n.text), ["Agenda", "TODO", "Done", "All"])
     assert_eq(tabs.map(|n| n.active), [true, false, false, false])
-    let badges = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Badge)
-    assert_eq(badges.map(|n| n.text), ["[#C]", "[#A]", "[#A]"])
-    assert_eq(badges.map(|n| n.face), [editor.Face::Accent, editor.Face::Error, editor.Face::Error])
+    // Agenda rows read as titles, with priority and a short date on the right.
+    let rows = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::ListItem)
+    assert_eq(rows.map(|n| n.text), ["Renew domain", "Quarterly review", "Ship org mode"])
+    assert_eq(rows.map(|n| n.detail), ["#C · due Dec 10", "#A · Dec 12", "#A"])
+    assert_eq(rows.map(|n| n.icon), ["circle", "circle", "circle-dot"])
+    assert_eq(rows.map(|n| n.face), [editor.Face::Warning, editor.Face::Warning, editor.Face::Accent])
+    assert_eq(rows[0].action, Some(editor.Action(name: "org:jump", int_arg: 7, text_arg: "work.org")))
+    assert_eq(rows.map(|n| n.id), ["org.item.0", "org.item.1", "org.item.2"])
+    let sections = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Section)
+    assert_eq(sections.map(|n| n.children.len()), [2, 1])
+    assert(well_formed(v.panel))
     assert_eq(v.keys.get("t"), Some(editor.Action(name: "org:agenda_cycle")))
+}
+
+/// Every node is a root or the child of exactly one node, and ids are unique.
+fn well_formed(doc: editor.UiDocument) -> Bool {
+    let reached = doc.roots.concat(doc.nodes.flat_map(|n| n.children))
+    let ids = doc.nodes.map(|n| n.id)
+    reached.len() == doc.nodes.len() && reached.unique().len() == reached.len() && ids.unique().len() == ids.len()
+}
+
+test "dates shorten to a month and day and deadlines say due" {
+    assert_eq(short_date("2026-12-10"), "Dec 10")
+    assert_eq(short_date("2027-01-05"), "Jan 5")
+    assert_eq(short_date("2026-12-10 Thu"), "Dec 10")
+    assert_eq(short_date("2026-12-10T09:30"), "Dec 10")
+    // Not a date: shown as it is, but never longer than a date.
+    assert_eq(short_date("someday maybe"), "someday ma")
+    assert_eq(short_date("2026-13-40"), "2026-13-40")
+    assert_eq(short_date(""), "")
+    assert_eq(date_short(task("a.org", 0, "TODO", "", "x", "", "2026-12-10")), "due Dec 10")
+    assert_eq(date_short(task("a.org", 0, "TODO", "", "x", "2026-12-12", "")), "Dec 12")
+    // With both dates the earlier one is shown.
+    assert_eq(date_short(task("a.org", 0, "TODO", "", "x", "2026-12-08", "2026-12-10")), "Dec 8")
+    assert_eq(date_short(task("a.org", 0, "TODO", "", "x", "2026-12-12", "2026-12-10")), "due Dec 10")
+    assert_eq(row_detail(task("a.org", 0, "TODO", "", "x", "", "")), "")
+    assert_eq(row_detail(task("a.org", 0, "TODO", "B", "x", "", "")), "#B")
+    assert_eq(stat_text(Counts(scheduled: 3, progress: 2, open: 4, done: 2)), "3 due · 2 active · 4 open · 2 done")
+    assert_eq(state_icon("DONE"), "check")
+    assert_eq(state_icon("WAITING"), "clock")
+    assert_eq(state_icon(""), "calendar")
 }
 
 test "tabs filter TODO, done, and all tasks" {
@@ -1288,6 +1368,10 @@ test "tabs filter TODO, done, and all tasks" {
     let done = view(state_of("done"))
     assert_eq(done.lines.filter(|l| l.action.is_some()).len(), 1)
     assert_eq(done.lines[1].text, "DONE (1)")
+    let finished = done.panel.nodes.filter(|n| n.kind == editor.NodeKind::ListItem)
+    assert_eq(finished.map(|n| n.text), ["Pick a name"])
+    assert_eq(finished.map(|n| n.icon), ["check"])
+    assert_eq(finished.map(|n| n.face), [editor.Face::Muted])
     let all = view(state_of("all"))
     let all_heads = all.lines.filter(|l| l.action.is_none()).map(|l| l.text)
     assert_eq(all_heads, ["Org Agenda: All", "DEADLINES & SCHEDULED (2)", "IN PROGRESS (1)", "TODO (1)", "DONE (1)"])
@@ -1299,7 +1383,12 @@ test "empty or broken agenda data renders an empty state" {
     mock editor.org_agenda_json = || "not json"
     let v = view(init())
     assert_eq(v.lines.map(|l| l.text), ["Org Agenda: Agenda", "  No tasks"])
-    assert(v.panel.nodes.any(|n| n.id == "org.empty"))
+    let empty = v.panel.nodes.filter(|n| n.id == "org.empty")[0]
+    assert_eq(empty.kind, editor.NodeKind::Empty)
+    assert_eq(empty.text, "No tasks")
+    assert_eq(empty.icon, "calendar")
+    assert_eq(v.panel.nodes.filter(|n| n.id == "org.stat")[0].text, "0 due · 0 active · 0 open · 0 done")
+    assert(well_formed(v.panel))
 }
 
 fn many_tasks(n: Int) -> String {
@@ -1319,5 +1408,7 @@ test "large agendas cap rendered items" {
     assert_eq(v.lines[v.lines.len() - 1].text, "  … 180 more tasks")
     let rows = v.panel.nodes.filter(|n| n.id.starts_with("org.item."))
     assert_eq(rows.len(), MAX_PANEL_ITEMS)
+    assert(rows.all(|n| n.kind == editor.NodeKind::ListItem))
     assert(v.panel.nodes.any(|n| n.id == "org.more" && n.text == "… 260 more tasks"))
+    assert(well_formed(v.panel))
 }
