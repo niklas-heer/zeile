@@ -8,54 +8,60 @@ Zeile is a native, GPU-rendered modal editor written in Rust for people who writ
 
 If you use Neovim, Helix, or Emacs, you know the tradeoff. Terminal grids make code fast, then flatten Markdown, Org outlines, tables, and diagrams into plain monospace text. You end up juggling a terminal editor for code, Obsidian for linked notes, another tool for planning, and separate windows for coding agents and terminals.
 
-Zeile brings those workflows into one native app built on [Morrow](https://github.com/morrow-lang/morrow) and [Rune](https://github.com/anomalyco/rune). Every built-in feature (Outline, Diagnostics, Git Status, Org Mode, Vault Graph, Agent Studio, Projects, Terminal Companion, Zeile Wrapped, and Plugin Manager) is written in Morrow using the exact same public plugin API available to users.
+Zeile brings those workflows into one native app built on [Morrow](https://github.com/morrow-lang/morrow) and [Rune](https://github.com/anomalyco/rune). Every built-in feature (Files, Outline, Diagnostics, Git Status, Org Mode, Vault Graph, Agent Studio, Projects, Terminal Companion, Zeile Wrapped, and Plugin Manager) is written in Morrow using the exact same public plugin API available to users.
 
-- **Agent Studio and Live Edit Follow (`space A`, `space F`).** Track coding-agent tasks per project, launch configured agent commands safely without shell injection (`agent_command` in `config.mr`), and follow external agent edits in real time with glowing highlighted lines and a frosted-glass Follow HUD.
+- **"One Line" GPU workbench.** Flush edge-to-edge panes with draggable hairline splits, per-pane buffer tabs, breadcrumbs, a slim command strip with a central palette launcher, a collapsible sidebar rail with an icon switcher, a living amber caret with indent guides, bracket-pair matching, and an overview ruler.
+- **Unified Command Palette, Live Preview, and Which-Key (`space p`, `space`).** Jump across files, commands (`>`), symbols (`@`), workspace text (`#`), lines (`:`), and active keybindings (`?`) with syntax-highlighted live preview, plus a multi-column keycap Which-Key bottom sheet and a first-run Start Page.
+- **Agent Studio and Live Edit Follow (`space A`, `space F`).** Track coding-agent tasks per project, launch configured agent commands safely without shell injection (`agent_command` in `config.mr`), and follow external agent edits in real time with violet provenance highlights and a compact bottom-center Follow HUD.
 - **Built-in interactive PTY terminal (`C-\`` or `space T`).** Run commands in a real login shell drawer with ANSI colors, clickable `file:line` error pills, and a Morrow terminal companion panel.
 - **Multi-project switcher powered by `repot` (`space P`).** Discover Git repositories across your machine via `repot` and jump between projects with clean session and terminal handoff.
-- **Native Org-mode in Morrow (`space a`, `space n`).** Scaled `.org` headings, `TODO` / `IN-PROGRESS` / `NEXT` / `WAITING` / `DONE` pills, `[#A]` priorities, `:tags:`, `SCHEDULED` / `DEADLINE` dates, fold-safe `TAB` / `S-TAB` outline folding, checkboxes with `[n/m]` cookies, Org tables, Mermaid blocks, and a live Org Agenda.
-- **Obsidian-style Wiki-links, Backlinks, and GPU Knowledge Graph (`space v g`, `space v b`).** Link notes with `[[note]]`, `[[note|alias]]`, or `[[note#heading]]`, tag with `#tags`, follow links safely with `g f`, and explore your folder through a cached GPU Knowledge Graph.
+- **Native Org-mode in Morrow (`space a`, `space n`).** Scaled `.org` headings, `TODO` / `IN-PROGRESS` / `NEXT` / `WAITING` / `DONE` pills, `[#A]` priorities, clean tag chips, local-timezone relative date badges, fold-safe `TAB` / `S-TAB` outline folding, checkboxes with `[n/m]` cookies, Org tables, single-frame Mermaid cards, and a live Org Agenda.
+- **Obsidian-style Wiki-links, Backlinks, and Interactive GPU Knowledge Graph (`space v g`, `space v b`).** Link notes with `[[note]]`, `[[note|alias]]`, or `[[note#heading]]`, tag with `#tags`, follow links safely with `g f`, and explore your vault with pan, zoom, hover neighborhood spotlight, and a color legend.
 - **Distraction-free Zen mode and Minimal mode (`space z`, `space Z`).** Hide toolbars, sidebars, and gutters to write in a calm centered column while keeping disk-conflict controls visible.
-- **Four built-in keymap homes (`space t k`).** Slip right into **Helix**, **Neovim**, **Emacs**, or **Doom Emacs**. The Command Palette, Which-Key infobox, and status bar update their shortcuts automatically.
-- **42 themes, Omarchy live sync, and pure Morrow themes (`space t t`).** Pick from 42 WCAG-checked dark and light themes with 5-dot color swatches and live preview, sync automatically with your active Omarchy desktop theme (`theme: "omarchy"`), or drop pure `.mr` theme files into `~/.config/zeile/themes/`.
-- **Local SQLite stats and Zeile Wrapped (`space W`).** Private, local-only coding analytics stored in `~/.local/share/zeile/stats.db` (`0600` permissions). View weekly, monthly, quarterly, or yearly wraps with 3D hero cards, 14-day sparklines, and language/project breakdowns.
-- **Plugin Manager and AI-friendly CLI (`space h p`, `zeile init`).** Install plugin and theme Git repositories with capability review prompts, inspect live fuel meters and bit-for-bit replay proofs in the Inspector (`space h d`), and scaffold plugins or themes from the CLI.
+- **Four built-in keymap homes (`space t k`).** Slip right into **Helix**, **Neovim**, **Emacs**, or **Doom Emacs**. The Start Page, Command Palette, Which-Key sheet, and status bar adapt automatically.
+- **42 themes, Omarchy live sync, and pure Morrow themes (`space t t`).** Preview 42 WCAG-checked dark and light themes live in a scrim-free side sheet with mini code-chip previews, sync automatically with your active Omarchy desktop theme (`theme: "omarchy"`), or drop pure `.mr` theme files into `~/.config/zeile/themes/`.
+- **Local SQLite stats and Full-Canvas Zeile Wrapped (`space W`).** Private, local-only coding analytics stored in `~/.local/share/zeile/stats.db` (`0600` permissions) rendered as a full-canvas Wrapped showcase with radial spotlight lighting, 14-day gradient sparklines, language breakdowns, and one-click PNG export.
+- **Plugin Manager and AI-friendly CLI (`space h p`, `zeile init`).** Install plugin and theme Git repositories with capability review prompts, inspect live fuel meters, frosted replay toasts, and bit-for-bit replay proofs in the Inspector (`space h d`), and scaffold plugins or themes from the CLI.
 
 ## Screenshots
 
-### Agent Studio with frosted-glass Live Follow HUD, glowing edited lines, and 3D task card
+### First-run Start Page and Code editing (Zeile Dark & Zeile Light)
 
-![Zeile Agent Studio with live follow HUD and Morrow agent_studio sidebar](assets/screenshots/agent.png)
+![Zeile first-run Start Page with four keymap homes, themes, and recent projects](assets/screenshots/start.png)
 
-### Interactive PTY Terminal drawer with ANSI colors, clickable error pill, and terminal companion
+![Zeile Code view editing Rust with buffer tabs, breadcrumbs, indent guides, overview ruler, and Outline tree](assets/screenshots/code.png)
+
+![Zeile Light theme editing Rust with warm amber caret, indent guides, and Outline tree](assets/screenshots/light.png)
+
+### Unified Command Palette with live preview, Which-Key sheet, and Scrim-free Theme Picker
+
+![Zeile unified Command Palette with fuzzy highlights and live syntax-highlighted preview](assets/screenshots/palette.png)
+
+![Zeile multi-column keycap Which-Key bottom sheet](assets/screenshots/whichkey.png)
+
+![Zeile scrim-free right-side Theme Picker with mini code-chip previews](assets/screenshots/themes.png)
+
+### Full-canvas Zeile Wrapped and Agent Studio Live Follow
+
+![Zeile Wrapped full-canvas summary with radial spotlight, 14-day sparkline, and Export PNG](assets/screenshots/wrapped.png)
+
+![Zeile Agent Studio with bottom-center Follow HUD, violet provenance highlights, and edit timeline](assets/screenshots/agent.png)
+
+### Interactive PTY Terminal, Native Org-mode, and Interactive Knowledge Graph
 
 ![Zeile interactive PTY terminal drawer and Morrow terminal companion](assets/screenshots/terminal.png)
 
-### Zeile Wrapped powered by local SQLite and Morrow with 3D hero card and 14-day sparkline
+![Zeile Org-mode view with folding, TODO states, clean tag chips, table, Mermaid card, and Org Agenda](assets/screenshots/org.png)
 
-![Zeile Wrapped year summary with 3D HeroCard, 14-day sparkline, and language meters](assets/screenshots/wrapped.png)
+![Zeile split view with Rich Markdown wikilinks, interactive GPU Knowledge Graph, and Backlinks sidebar](assets/screenshots/graph.png)
 
-### Native Org-mode with live folding, TODO pills, tables, Mermaid, and Morrow Org Agenda
+### Distraction-free Zen mode, Git diff splits, and Plugin Inspector
 
-![Zeile Org-mode view with folding, TODO states, table, Mermaid flowchart, and Org Agenda](assets/screenshots/org.png)
-
-### Obsidian-style Markdown vault with Wiki-links, interactive GPU Knowledge Graph, and Backlinks
-
-![Zeile split view with Rich Markdown wikilinks, GPU Knowledge Graph, and Backlinks sidebar](assets/screenshots/graph.png)
-
-### Distraction-free Zen mode and Live 42-Theme Picker
-
-![Zeile Zen mode centered writing column with live checkboxes, wikilink, and Mermaid flowchart](assets/screenshots/zen.png)
-
-![Zeile live Theme Picker previewing Catppuccin Mocha across split panes](assets/screenshots/themes.png)
-
-### Code editing, Git diff splits, and Plugin Inspector
-
-![Zeile Code view editing Rust with Tree-sitter, Git gutter, diagnostics, and Outline](assets/screenshots/code.png)
+![Zeile Zen mode centered writing column with live checkboxes, wikilink, and single-frame Mermaid card](assets/screenshots/zen.png)
 
 ![Zeile split view showing Rust code beside the Morrow Git status and diff buffer](assets/screenshots/git.png)
 
-![Zeile Inspector sidebar showing Morrow plugin fuel meters, capabilities, and verified replay](assets/screenshots/inspector.png)
+![Zeile Inspector sidebar showing Morrow plugin fuel meters, capabilities, and frosted Replay verified toast](assets/screenshots/inspector.png)
 
 ## Install
 
@@ -87,7 +93,7 @@ cargo build --release -p zeile-app
 
 ## Quick start and CLI
 
-Open a file or try any of the 13 built-in demo scenes (`code`, `markdown`, `git`, `palette`, `stress`, `themes`, `inspector`, `org`, `graph`, `zen`, `agent`, `terminal`, `wrapped`):
+Open a file or try any of the 16 built-in demo scenes (`code`, `light`, `start`, `palette`, `whichkey`, `markdown`, `git`, `stress`, `themes`, `inspector`, `org`, `graph`, `zen`, `agent`, `terminal`, `wrapped`):
 
 ```sh
 zeile path/to/file.rs

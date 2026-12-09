@@ -17,6 +17,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zeile_core::{BufferId, Severity};
+use zeile_display::CalendarDate;
 use zeile_plugin_host::{PluginBrokerPolicy, empty_stats_json};
 use zeile_protocol::{
     AgentActivity, PluginRegistryEntry, ProjectInfo as ProtoProject, STATS_PERIODS, StatAmount,
@@ -74,6 +75,16 @@ pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// The calendar date at `unix_secs` in the local time zone (see [`local_utc_offset_secs`]).
+pub(crate) fn local_date_at(unix_secs: i64) -> CalendarDate {
+    CalendarDate::from_days((unix_secs + local_utc_offset_secs()).div_euclid(86_400))
+}
+
+/// Today's date in the local time zone.
+pub(crate) fn local_today() -> CalendarDate {
+    local_date_at(i64::try_from(now_ms() / 1000).unwrap_or(0))
 }
 
 /// The local UTC offset in seconds, from `TZ` (`UTC+2`, `+02:00`, a POSIX

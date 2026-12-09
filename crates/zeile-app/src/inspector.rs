@@ -298,8 +298,15 @@ impl Controller {
     pub(crate) fn verify_replay(&mut self, id: u64) {
         let verdict = self.plugins.verify_replay(id);
         match &verdict {
-            Ok(msg) => self.status(Severity::Info, format!("run #{id}: {msg}")),
-            Err(e) => self.status(Severity::Warning, format!("run #{id}: {e}")),
+            Ok(msg) => {
+                self.status(Severity::Info, format!("run #{id}: {msg}"));
+                let how = msg.strip_prefix("Replay verified ").unwrap_or(msg);
+                self.toast("success", "Replay verified", &format!("run #{id}: {how}"));
+            }
+            Err(e) => {
+                self.status(Severity::Warning, format!("run #{id}: {e}"));
+                self.toast("warning", "Replay did not verify", e);
+            }
         }
         self.inspector.verify = Some((id, verdict));
         self.refresh_inspector();

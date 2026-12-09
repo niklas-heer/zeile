@@ -15,6 +15,7 @@ mod overlay;
 mod plugins;
 mod scenes;
 mod session;
+mod shell;
 mod studio;
 #[cfg(test)]
 mod tests;
@@ -37,10 +38,10 @@ Options:
   -V, --version          print the version
   -h, --help             print this help
   --snap PATH --scene S  render scene S headlessly. Scenes:
-                           code       Rust with git gutter, diagnostics, and the outline
+                           code       Rust with tabs, git gutter, a warning, and the outline
                            markdown   rich Markdown with a live Mermaid diagram
                            git        the Morrow git status buffer with a diff preview
-                           palette    the command palette over the editor
+                           palette    the unified palette with a live file preview
                            stress     a 100,000-line buffer
                            themes     the live theme picker previewing Catppuccin Mocha
                            inspector  the plugin, config, and key inspector
@@ -50,6 +51,10 @@ Options:
                            agent      Agent Studio following a live agent edit
                            terminal   the terminal drawer with clickable test errors
                            wrapped    your year in Zeile: hours, languages, projects
+                           start      the start page: keymap homes, themes, projects
+                           whichkey   the which-key sheet after `space`
+                           light      the code scene in Zeile Light
+  --theme NAME           paint the scene in theme NAME, such as tokyo-night
 ";
 
 fn main() {
@@ -88,7 +93,9 @@ fn main() {
         ControllerOptions::interactive(&root)
     };
     let mut c = Controller::new(opts);
-    if !scripted {
+    if scripted {
+        c.scene_theme = scene_theme(&raw);
+    } else {
         c.restore_preferences();
     }
     if !files.is_empty() {
@@ -98,8 +105,12 @@ fn main() {
             }
         }
         c.drop_empty_scratch();
-    } else if scripted || c.restore_session() == 0 {
+    } else if scripted {
         scenes::welcome(&mut c);
+    } else if c.restore_session() == 0 {
+        // Nothing to come back to: the start page greets, over the welcome workspace.
+        scenes::welcome(&mut c);
+        c.open_start_page();
     }
     let launch = LaunchSpec {
         title: "Zeile",
@@ -111,6 +122,26 @@ fn main() {
         eprintln!("zeile: {e}");
         std::process::exit(1);
     }
+}
+
+/// The theme named by `--theme NAME` or `--theme=NAME` for a scripted render. `dark` and
+/// `light` are Rune's own values for the system appearance and name no theme.
+fn scene_theme(raw: &[String]) -> Option<String> {
+    let mut args = raw.iter();
+    let mut found = None;
+    while let Some(arg) = args.next() {
+        let value = match arg.strip_prefix("--theme") {
+            Some("") => args.next().map(String::as_str),
+            Some(rest) => rest.strip_prefix('='),
+            None => None,
+        };
+        if let Some(value) = value {
+            found = Some(value);
+        }
+    }
+    found
+        .filter(|name| !matches!(*name, "" | "dark" | "light"))
+        .map(str::to_owned)
 }
 
 /// A fresh, empty directory under the system temp dir for one test.

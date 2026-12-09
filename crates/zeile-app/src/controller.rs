@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -19,26 +20,29 @@ use zeile_core::{
     PaneId, ProjectionKind, Revision, SelectionRange, SelectionSet, Severity, TextDocument,
     Transaction, Utf16Pos, Workspace,
 };
-use zeile_display::{BufferDecorations, ThemeCatalog};
+use zeile_display::{BufferDecorations, RulerMark, ThemeCatalog};
 use zeile_plugin_host::{
     ApprovalRequest, ApproveError, ConfigManager, DenyOutcome, PluginBrokerPolicy, PluginSupervisor,
 };
-use zeile_protocol::{GitStatusEntry, SymbolInfo, UiDocument};
+use zeile_protocol::{GitStatusEntry, SymbolInfo, UiDocument, UiToast};
 use zeile_services::{
     LspDiagnosticItem, LspEvent, LspRequestId, LspTextEdit, OrgAgendaItem, RequestId, ServiceHub,
-    ServiceHubConfig, ServiceReply, VaultGraph, WatchEventKind,
+    ServiceHubConfig, ServiceReply, SyntaxEngine, VaultGraph, WatchEventKind,
 };
 use zeile_ui_rune::{
-    CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, HoverCard, QuitConfirm, SidebarPanel,
-    ThemePalette, UiCommand, UiOverlay, UiWaker, VmTelemetry,
+    BufferTab, CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, HoverCard, QuitConfirm,
+    SidebarPanel, StartPage, ThemePalette, UiCommand, UiOverlay, UiWaker, ViewPrefs, VmTelemetry,
 };
 
 use crate::convert;
 use crate::inspector::{INSPECTOR, InspectorState, InspectorTab};
 use crate::notes::{FoldCycle, Knowledge};
 use crate::overlay::OverlayState;
-use crate::plugins::ViewGate;
+use crate::plugins::{DirListings, ViewGate};
 use crate::session::{self, Session};
+use crate::shell::{
+    BRANCH_INTERVAL, FILES_PLUGIN, PointerSelect, SearchMarks, ToastQueue, WrappedExport,
+};
 use crate::studio::Studio;
 use crate::themes::{CustomThemes, FALLBACK_DARK};
 
@@ -323,6 +327,29 @@ pub struct Controller {
     pub(crate) graph_doc: UiDocument,
     /// Terminal, projects, agents, stats, plugin management, and the Omarchy theme.
     pub(crate) studio: Studio,
+    /// Toasts on screen: plugin `editor.notify` calls and host confirmations.
+    pub(crate) toasts: ToastQueue,
+    /// The start page while it is open.
+    pub(crate) start: Option<StartPage>,
+    /// The focused buffer and its revision when the start page opened: an edit under the
+    /// page takes it down, so nobody types into a buffer they cannot see.
+    pub(crate) start_anchor: Option<(BufferId, u64)>,
+    /// The current git branch (`""` outside a repository).
+    pub(crate) branch: String,
+    last_branch_check: f64,
+    /// Lines matching the last search, per buffer, for the overview ruler.
+    pub(crate) search_marks: RefCell<HashMap<BufferId, SearchMarks>>,
+    /// The command that renders the Wrapped PNG headlessly (this binary; the export adds
+    /// `--snap PATH --scene wrapped`). Empty where there is none.
+    pub(crate) export_renderer: Vec<OsString>,
+    /// The Wrapped PNG render in flight.
+    pub(crate) wrapped_export: Option<WrappedExport>,
+    /// The theme every scene is painted in (`--theme NAME` next to `--scene`).
+    pub(crate) scene_theme: Option<String>,
+    /// Highlights palette previews of open buffers.
+    pub(crate) preview_syntax: Option<SyntaxEngine>,
+    /// Folder listings the file tree last read.
+    pub(crate) dir_listings: RefCell<DirListings>,
 }
 
 impl Controller {
@@ -427,6 +454,23 @@ impl Controller {
             graph_buffer: None,
             graph_doc: UiDocument::default(),
             studio,
+            toasts: ToastQueue::default(),
+            start: None,
+            start_anchor: None,
+            branch: String::new(),
+            last_branch_check: 0.0,
+            search_marks: RefCell::new(HashMap::new()),
+            // The test harness is not an editor: tests name a renderer themselves.
+            // The test binary is no renderer: a test names its own.
+            export_renderer: std::env::current_exe()
+                .ok()
+                .filter(|_| !cfg!(test))
+                .map(|exe| vec![exe.into_os_string()])
+                .unwrap_or_default(),
+            wrapped_export: None,
+            scene_theme: None,
+            preview_syntax: None,
+            dir_listings: RefCell::new(DirListings::default()),
         };
         for (name, _) in zeile_protocol::BUILTIN_PLUGINS {
             if let Err(e) = c.plugins.load_builtin(name) {
@@ -437,6 +481,7 @@ impl Controller {
         c.load_user_plugins();
         c.remember_mtimes();
         c.refresh_git_status();
+        c.refresh_branch();
         c.request_knowledge();
         c
     }
@@ -448,6 +493,11 @@ impl Controller {
     }
 
     pub(crate) fn status(&mut self, severity: Severity, text: impl Into<String>) {
+        let text = text.into();
+        // An error also raises a toast: the status line is easy to miss.
+        if severity == Severity::Error {
+            self.error_toast(&text);
+        }
         self.ws.set_status(severity, text);
         self.bump();
     }
@@ -542,6 +592,7 @@ impl Controller {
     pub fn open_path(&mut self, path: &Path) -> Result<BufferId, String> {
         if let Some(id) = self.buffer_for_path(path) {
             self.show_text_buffer(id);
+            self.start = None;
             return Ok(id);
         }
         self.focus_text_pane();
@@ -586,6 +637,8 @@ impl Controller {
 
     fn after_open(&mut self, id: BufferId) {
         self.source = Some(id);
+        // Opening anything leaves the start page.
+        self.start = None;
         if let Some(lang) = self.text_doc(id).map(TextDocument::language) {
             self.ensure_lsp(lang);
         }
@@ -870,6 +923,7 @@ impl Controller {
             self.decorations.remove(&id);
             self.symbols.remove(&id);
             self.viewports.remove(&id);
+            self.forget_search_marks(id);
             self.hub.syntax_close(id);
             if self.source == Some(id) {
                 self.source = None;
@@ -1129,6 +1183,8 @@ impl Controller {
                         self.inputs_rev += 1;
                         self.prefetch_diffs();
                         self.refresh_plugin("git_status");
+                        // The file tree badges its rows with the same status.
+                        self.refresh_plugin(FILES_PLUGIN);
                     }
                     Err(e) => {
                         if self.plugin_buffers.contains_key("git_status") {
@@ -1165,6 +1221,9 @@ impl Controller {
             ServiceReply::FileChanged(event) => {
                 if Self::is_note_path(&event.path) {
                     self.request_knowledge();
+                }
+                if event.kind != WatchEventKind::Modified {
+                    self.files_changed();
                 }
                 self.on_file_changed(&event.path, event.kind);
             }
@@ -1858,8 +1917,12 @@ impl Controller {
             CommandId::OpenProjects => self.open_projects(),
             CommandId::ToggleAgentMode => self.toggle_sidebar_plugin("agent_studio"),
             CommandId::ToggleAgentFollow => self.toggle_agent_follow(),
-            CommandId::OpenWrapped => self.toggle_sidebar_plugin("wrapped"),
+            CommandId::OpenWrapped | CommandId::ToggleWrappedCanvas => self.toggle_wrapped(),
             CommandId::OpenPluginManager => self.toggle_sidebar_plugin("plugin_manager"),
+            CommandId::OpenStartPage => self.toggle_start_page(),
+            CommandId::ToggleFileTree => self.toggle_sidebar_plugin(FILES_PLUGIN),
+            CommandId::ExportWrappedPng => self.export_wrapped_png(),
+            CommandId::OpenCheatsheet => self.open_cheatsheet(),
             other => {
                 self.status(
                     Severity::Warning,
@@ -2055,6 +2118,9 @@ impl Controller {
         self.graph_doc = UiDocument::default();
         self.last_session = None;
         self.studio.reset_line_counts();
+        self.search_marks.borrow_mut().clear();
+        self.dir_listings.borrow_mut().clear();
+        self.refresh_branch();
         self.inputs_rev = self.inputs_rev.wrapping_add(1);
         self.bump();
     }
@@ -2525,6 +2591,11 @@ impl EditorHost for Controller {
                 .filter(|(_, id)| self.ws.panes().any(|p| p.buffer_id == **id))
                 .map(|(name, _)| name.clone())
                 .chain(self.sidebar_plugin.iter().cloned())
+                // The rail's Files button lights up for the `files` plugin.
+                .chain(
+                    (self.sidebar_plugin.as_deref() == Some(FILES_PLUGIN))
+                        .then(|| "file_tree".to_owned()),
+                )
                 .collect(),
             theme_name: self.theme_name(),
             zen_mode: self.zen_mode,
@@ -2533,7 +2604,34 @@ impl EditorHost for Controller {
             zen_hint: self.zen_hint(),
             terminal_visible: self.studio.drawer.visible,
             agent_following: self.studio.agent.follow_enabled,
+            branch: self.branch.clone(),
+            agent_running: self.agent_running(),
+            active_symbol: self.active_symbol(),
         }
+    }
+
+    fn tabs(&self, pane: PaneId) -> Vec<BufferTab> {
+        self.pane_tabs(pane)
+    }
+
+    fn ruler_marks(&self, pane: PaneId, buckets: usize) -> Vec<RulerMark> {
+        self.pane_ruler_marks(pane, buckets)
+    }
+
+    fn toasts(&self) -> &[UiToast] {
+        self.toasts.items()
+    }
+
+    fn start_page(&self) -> Option<&StartPage> {
+        self.start.as_ref()
+    }
+
+    fn view_prefs(&self) -> ViewPrefs {
+        ViewPrefs::from(self.config.config())
+    }
+
+    fn today(&self) -> zeile_display::CalendarDate {
+        crate::studio::local_today()
     }
 
     fn terminal_drawer(&self) -> Option<&zeile_ui_rune::TerminalDrawer> {
@@ -2604,8 +2702,15 @@ impl EditorHost for Controller {
     fn poll(&mut self, now_secs: f64) -> bool {
         let before = self.version;
         self.process_replies();
+        self.poll_file_preview();
         self.sync();
         self.poll_studio(now_secs);
+        self.poll_wrapped_export();
+        self.expire_toasts();
+        if (now_secs - self.last_branch_check).abs() >= BRANCH_INTERVAL {
+            self.last_branch_check = now_secs;
+            self.refresh_branch();
+        }
         if now_secs - self.last_reload_check >= HOT_RELOAD_INTERVAL {
             self.last_reload_check = now_secs;
             self.check_hot_reload();
@@ -2632,7 +2737,10 @@ impl EditorHost for Controller {
             used
         } else if let Some(used) = self.overlay_key(key) {
             used
-        } else if self.inspector_key(key) || self.command_line_enter(key) || self.generated_key(key)
+        } else if self.start_page_key(key)
+            || self.inspector_key(key)
+            || self.command_line_enter(key)
+            || self.generated_key(key)
         {
             true
         } else {
@@ -2650,6 +2758,7 @@ impl EditorHost for Controller {
         self.sync();
         self.quit_hook();
         self.refresh_inspector();
+        self.sync_start_page();
         self.bump();
         used
     }
@@ -2691,6 +2800,7 @@ impl EditorHost for Controller {
             self.handle_outcome(out);
             self.sync();
         }
+        self.sync_start_page();
         self.bump();
     }
 
@@ -2753,17 +2863,55 @@ impl EditorHost for Controller {
             UiCommand::ToggleAgentFollow => self.toggle_agent_follow(),
             UiCommand::ToggleAgentMode => self.toggle_sidebar_plugin("agent_studio"),
             UiCommand::OpenProjects => self.toggle_sidebar_plugin("projects"),
-            UiCommand::OpenWrapped => self.toggle_sidebar_plugin("wrapped"),
+            UiCommand::OpenWrapped => self.toggle_wrapped(),
             UiCommand::OpenPluginManager => self.toggle_sidebar_plugin("plugin_manager"),
+            UiCommand::RunCommand(cmd) => self.run_command(cmd),
+            UiCommand::DoubleClickCell { pane, offset } => {
+                self.pointer_select(pane, offset, PointerSelect::Word);
+            }
+            UiCommand::TripleClickLine { pane, offset } => {
+                self.pointer_select(pane, offset, PointerSelect::Line);
+            }
+            UiCommand::DragSelectCell { pane, offset } => {
+                self.pointer_select(pane, offset, PointerSelect::Extend);
+            }
+            UiCommand::ResizeSplit { pane, axis, delta } => {
+                if delta.is_finite() {
+                    self.ws.layout_mut().resize(pane, axis, delta);
+                }
+            }
+            UiCommand::SwitchBuffer { pane, buffer } => self.switch_buffer(pane, buffer),
+            UiCommand::CloseBuffer(buffer) => self.close_buffer(buffer),
+            UiCommand::DropFiles(paths) => self.drop_files(&paths),
+            UiCommand::RulerJump { pane, line } => {
+                self.ws.focus_pane(pane);
+                self.goto(line, 0);
+            }
+            UiCommand::DismissToast(index) => self.dismiss_toast(index),
+            UiCommand::ToastAction(cmd) => self.toast_action(&cmd),
+            UiCommand::SelectKeymap(name) => self.select_keymap(&name),
+            UiCommand::SelectTheme(name) => self.select_theme(&name),
+            UiCommand::OpenRecentProject(path) => self.open_recent_project(&path),
+            UiCommand::NewNote => self.new_note(),
+            UiCommand::StartTour => self.start_tour(),
+            UiCommand::CloseStartPage => self.close_start_page(),
         }
         self.note_focus();
         self.sync();
         self.refresh_inspector();
+        self.sync_start_page();
         self.bump();
     }
 
     fn apply_scene(&mut self, name: &str) {
         crate::scenes::apply(self, name);
+        // `--theme NAME` repaints whichever scene was asked for.
+        if let Some(theme) = self.scene_theme.clone()
+            && !self.set_theme(&theme)
+        {
+            self.status(Severity::Warning, format!("no theme named `{theme}`"));
+        }
+        self.sync_start_page();
         self.bump();
     }
 }

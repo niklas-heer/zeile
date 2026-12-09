@@ -1,17 +1,27 @@
-//! Pickers, global search, the command palette, hover, and completion.
+//! The unified palette, the buffer switcher, global search, hover, and completion.
+//!
+//! One palette answers every "go to" question. What it lists follows the first character
+//! typed: nothing lists open buffers, workspace files, and matching commands; `>` lists
+//! commands; `@` the symbols of the current buffer; `:` a line to jump to; `?` the key
+//! bindings of the active keymap home; `#` turns it into workspace search.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use zeile_core::{
-    BufferId, BufferKind, ByteOffset, ChangeSet, CommandId, Edit, KeyInput, KeymapPreset,
-    LogicalKey, Mode, Revision, SelectionSet, Severity, Transaction, Utf16Pos,
+    BufferId, BufferKind, ByteOffset, ChangeSet, CommandId, DocumentText, Edit, KeyInput,
+    KeymapPreset, LanguageId, LineIdx, LogicalKey, Mode, Revision, SelectionSet, Severity,
+    Transaction, Utf16Pos,
 };
+use zeile_display::StyledRun;
 use zeile_protocol::Action;
-use zeile_services::{LspCompletionItem, PickerCandidate, RequestId, SearchHit};
+use zeile_services::{
+    FilePreview, LspCompletionItem, PickerCandidate, RequestId, SearchHit, SyntaxEngine, SyntaxSpan,
+};
 use zeile_ui_rune::{
-    CompletionOverlay, CompletionRow, HoverCard, KeymapPickerOverlay, KeymapRow, PickerKind,
-    PickerOverlay, PickerRow, PromptOverlay, SearchOverlay, SearchRow, ThemePickerOverlay,
-    ThemeRow, UiOverlay,
+    CompletionOverlay, CompletionRow, HoverCard, KeymapPickerOverlay, KeymapRow, PalettePreview,
+    PickerKind, PickerOverlay, PickerRow, PreviewLine, PromptOverlay, SearchOverlay, SearchRow,
+    ThemePickerOverlay, ThemeRow, UiOverlay,
 };
 
 use crate::controller::Controller;
@@ -21,6 +31,65 @@ use crate::convert::{self, fuzzy_match, palette_match};
 const PICKER_LIMIT: usize = 200;
 /// Grep hits listed by global search.
 const GREP_LIMIT: usize = 500;
+/// Lines a palette preview shows.
+const PREVIEW_LINES: usize = 28;
+/// Lines shown above a previewed symbol or line.
+const PREVIEW_CONTEXT: usize = 6;
+/// Commands mixed into the file list of an unprefixed query.
+const MIXED_COMMANDS: usize = 6;
+/// File rows listed before those commands, so the commands stay in reach.
+const MIXED_FILES: usize = 40;
+/// Characters an unprefixed query needs before commands join the list.
+const MIXED_COMMANDS_MIN_QUERY: usize = 2;
+/// Title of the palette with no prefix typed; a prefix names its own scope.
+const PALETTE_TITLE: &str = "Go to anything";
+
+/// What the unified palette lists, chosen by the first character of its input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaletteScope {
+    /// No prefix: open buffers, workspace files, and matching commands.
+    Anything,
+    /// `>`: commands.
+    Commands,
+    /// `@`: symbols of the current buffer.
+    Symbols,
+    /// `:`: a line of the current buffer.
+    Line,
+    /// `?`: key bindings of the active keymap home.
+    Keys,
+}
+
+/// Splits palette input into its scope and the query after the prefix. `#` is not a
+/// scope: it hands the query to workspace search.
+fn palette_scope(input: &str) -> (PaletteScope, &str) {
+    let scope = match input.chars().next() {
+        Some('>') => PaletteScope::Commands,
+        Some('@') => PaletteScope::Symbols,
+        Some(':') => PaletteScope::Line,
+        Some('?') => PaletteScope::Keys,
+        _ => return (PaletteScope::Anything, input),
+    };
+    (scope, &input[1..])
+}
+
+/// What a palette row opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PaletteEntry {
+    /// A workspace file by absolute path.
+    File(PathBuf),
+    /// An open buffer.
+    Buffer(BufferId),
+    Command(CommandId),
+    /// A line (and byte column) of an open buffer.
+    Line {
+        buffer: BufferId,
+        line: usize,
+        col: usize,
+    },
+}
+
+/// Rows of one palette scope with what each opens and the status beside the query.
+type PaletteRows = (Vec<PickerRow>, Vec<PaletteEntry>, String);
 
 /// Matched byte ranges of a row label.
 type Ranges = Vec<(usize, usize)>;
@@ -44,9 +113,14 @@ pub(crate) enum PromptAction {
 /// What the selected row of the overlay refers to.
 #[derive(Debug, Clone)]
 enum OverlayData {
-    Files(Vec<PathBuf>),
+    /// The unified palette: what each row opens, the newest file index answer, and
+    /// whether one has arrived yet.
+    Palette {
+        entries: Vec<PaletteEntry>,
+        files: Vec<PickerCandidate>,
+        indexed: bool,
+    },
     Search(Vec<SearchHit>),
-    Commands(Vec<CommandId>),
     Buffers(Vec<BufferId>),
     /// Completion items for `buffer` at `revision` (the request's revision).
     Completion {
@@ -71,15 +145,31 @@ pub struct OverlayState {
     pub ui: UiOverlay,
     data: OverlayData,
     request: Option<RequestId>,
+    /// What was typed into the palette, prefix included (the UI shows it without `>`).
+    input: String,
+    /// What the preview shows (or is loading), so moving within the same row costs nothing.
+    preview_key: Option<String>,
+    /// The file preview being loaded off the UI thread.
+    preview_request: Option<RequestId>,
+    /// Search opened by typing `#` in the palette: Backspace on an empty query returns.
+    from_palette: bool,
 }
 
 impl OverlayState {
-    pub(crate) fn hover(card: HoverCard) -> Self {
+    fn new(ui: UiOverlay, data: OverlayData) -> Self {
         Self {
-            ui: UiOverlay::Hover(card),
-            data: OverlayData::Hover,
+            ui,
+            data,
             request: None,
+            input: String::new(),
+            preview_key: None,
+            preview_request: None,
+            from_palette: false,
         }
+    }
+
+    pub(crate) fn hover(card: HoverCard) -> Self {
+        Self::new(UiOverlay::Hover(card), OverlayData::Hover)
     }
 
     pub(crate) fn completion(
@@ -95,28 +185,26 @@ impl OverlayState {
                 kind: i.kind.clone(),
             })
             .collect();
-        Self {
-            ui: UiOverlay::Completion(CompletionOverlay { rows, selected: 0 }),
-            data: OverlayData::Completion {
+        Self::new(
+            UiOverlay::Completion(CompletionOverlay { rows, selected: 0 }),
+            OverlayData::Completion {
                 items,
                 buffer,
                 revision,
             },
-            request: None,
-        }
+        )
     }
 
     pub(crate) fn prompt(action: PromptAction, title: &str, label: &str, input: String) -> Self {
-        Self {
-            ui: UiOverlay::Prompt(PromptOverlay {
+        Self::new(
+            UiOverlay::Prompt(PromptOverlay {
                 title: title.to_owned(),
                 label: label.to_owned(),
                 input,
                 hint: "⏎ confirm · esc cancel".to_owned(),
             }),
-            data: OverlayData::Prompt(action),
-            request: None,
-        }
+            OverlayData::Prompt(action),
+        )
     }
 
     /// True when typing goes into this overlay (a query or prompt input).
@@ -131,22 +219,27 @@ impl OverlayState {
     }
 
     fn picker(kind: PickerKind, title: &str, data: OverlayData) -> Self {
-        Self {
-            ui: UiOverlay::Picker(PickerOverlay {
+        Self::new(
+            UiOverlay::Picker(PickerOverlay {
                 kind,
                 title: title.to_owned(),
                 query: String::new(),
                 rows: Vec::new(),
                 selected: 0,
                 status: String::new(),
+                preview: None,
             }),
             data,
-            request: None,
-        }
+        )
+    }
+
+    fn is_palette(&self) -> bool {
+        matches!(self.data, OverlayData::Palette { .. })
     }
 
     fn query(&self) -> String {
         match &self.ui {
+            UiOverlay::Picker(_) if self.is_palette() => self.input.clone(),
             UiOverlay::Picker(p) => p.query.clone(),
             UiOverlay::Search(s) => s.query.clone(),
             UiOverlay::Prompt(p) => p.input.clone(),
@@ -156,6 +249,11 @@ impl OverlayState {
     }
 
     fn set_query(&mut self, query: String) {
+        if self.is_palette() {
+            // The rows and the shown query follow in `rebuild_palette`.
+            self.input = query;
+            return;
+        }
         match &mut self.ui {
             UiOverlay::Picker(p) => p.query = query,
             UiOverlay::Search(s) => s.query = query,
@@ -241,6 +339,64 @@ fn swatch_hex(color: &str) -> u32 {
     })
 }
 
+/// The short kind shown as a symbol row's pill.
+fn symbol_kind(kind: &str) -> &str {
+    match kind {
+        "function" | "method" => "fn",
+        "heading" => "section",
+        other => other,
+    }
+}
+
+/// Highlight spans of `lines` read as a snippet of `language`, keyed by line.
+fn snippet_spans(
+    engine: &mut SyntaxEngine,
+    language: LanguageId,
+    lines: &[String],
+) -> BTreeMap<usize, Vec<SyntaxSpan>> {
+    if lines.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut joined = lines.join("\n");
+    joined.push('\n');
+    let doc = DocumentText::from(joined.as_str());
+    let id = BufferId(u64::MAX);
+    engine.parse(id, language, Revision(0), &doc);
+    let spans = engine.highlight_range(id, &doc, 0..lines.len());
+    engine.remove(id);
+    spans
+}
+
+/// Preview lines from source lines and their highlight spans.
+fn preview_lines(lines: Vec<String>, spans: &BTreeMap<usize, Vec<SyntaxSpan>>) -> Vec<PreviewLine> {
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| PreviewLine {
+            runs: spans
+                .get(&i)
+                .into_iter()
+                .flatten()
+                .filter_map(|s| {
+                    convert::token_face(s.kind)
+                        .map(|face| StyledRun::new(s.start_byte, s.end_byte, face))
+                })
+                .collect(),
+            text,
+        })
+        .collect()
+}
+
+/// A file preview loaded by the services, as the palette draws it.
+fn file_preview(preview: FilePreview) -> PalettePreview {
+    PalettePreview {
+        title: preview.rel_path,
+        lines: preview_lines(preview.lines, &preview.spans),
+        focus: None,
+        first_line: 1,
+    }
+}
+
 impl Controller {
     // ----- opening -------------------------------------------------------------------
 
@@ -274,15 +430,30 @@ impl Controller {
         self.bump();
     }
 
-    pub(crate) fn open_file_picker(&mut self) {
+    /// Opens the unified palette with `input` already typed: `""` for files and open
+    /// buffers, `>` for commands, `@` symbols, `:` a line, `?` key bindings, `#` search.
+    pub(crate) fn open_palette(&mut self, input: &str) {
         let mut state = OverlayState::picker(
             PickerKind::Files,
-            "Open file",
-            OverlayData::Files(Vec::new()),
+            PALETTE_TITLE,
+            OverlayData::Palette {
+                entries: Vec::new(),
+                files: Vec::new(),
+                indexed: false,
+            },
         );
-        state.set_status("indexing…".into());
-        state.request = Some(self.hub.request_picker("", PICKER_LIMIT));
+        input.clone_into(&mut state.input);
         self.set_overlay(state);
+        self.requery();
+    }
+
+    pub(crate) fn open_file_picker(&mut self) {
+        self.open_palette("");
+    }
+
+    /// `space ?`: every key binding of the active keymap home, searchable.
+    pub(crate) fn open_cheatsheet(&mut self) {
+        self.open_palette("?");
     }
 
     /// `space r`: a prompt prefilled with the identifier under the caret.
@@ -337,45 +508,41 @@ impl Controller {
     pub(crate) fn open_global_search(&mut self) {
         self.revert_theme_preview();
         self.ws.keymap_mut().reset_pending();
-        self.overlay = Some(OverlayState {
-            ui: UiOverlay::Search(SearchOverlay {
-                query: String::new(),
+        self.overlay = Some(Self::search_overlay(String::new()));
+        self.bump();
+    }
+
+    fn search_overlay(query: String) -> OverlayState {
+        OverlayState::new(
+            UiOverlay::Search(SearchOverlay {
+                query,
                 rows: Vec::new(),
                 selected: 0,
                 status: "type to search the workspace".into(),
             }),
-            data: OverlayData::Search(Vec::new()),
-            request: None,
-        });
-        self.bump();
+            OverlayData::Search(Vec::new()),
+        )
     }
 
     pub(crate) fn open_command_palette(&mut self) {
-        self.set_overlay(OverlayState::picker(
-            PickerKind::Commands,
-            "Command palette",
-            OverlayData::Commands(Vec::new()),
-        ));
-        self.requery();
+        self.open_palette(">");
     }
 
     /// The live theme picker, starting on the active theme.
     pub(crate) fn open_theme_picker(&mut self) {
         let original = self.theme_id.clone();
-        let mut state = OverlayState {
-            ui: UiOverlay::ThemePicker(ThemePickerOverlay {
+        let state = OverlayState::new(
+            UiOverlay::ThemePicker(ThemePickerOverlay {
                 query: String::new(),
                 rows: Vec::new(),
                 selected: 0,
                 status: String::new(),
             }),
-            data: OverlayData::Themes {
+            OverlayData::Themes {
                 ids: Vec::new(),
                 original: original.clone(),
             },
-            request: None,
-        };
-        state.set_status(String::new());
+        );
         self.set_overlay(state);
         self.requery();
         if let Some(state) = self.overlay.as_mut()
@@ -405,11 +572,10 @@ impl Controller {
             })
             .collect();
         let selected = presets.iter().position(|p| *p == active).unwrap_or(0);
-        self.set_overlay(OverlayState {
-            ui: UiOverlay::KeymapPicker(KeymapPickerOverlay { rows, selected }),
-            data: OverlayData::Keymaps(presets),
-            request: None,
-        });
+        self.set_overlay(OverlayState::new(
+            UiOverlay::KeymapPicker(KeymapPickerOverlay { rows, selected }),
+            OverlayData::Keymaps(presets),
+        ));
     }
 
     /// Closes the overlay; a theme picker restores the theme it opened with.
@@ -566,6 +732,11 @@ impl Controller {
             LogicalKey::Enter => self.overlay_pick(selected),
             LogicalKey::Backspace => {
                 let mut q = state.query();
+                if q.is_empty() && state.from_palette {
+                    // `#` came from the palette: deleting past it goes back there.
+                    self.open_palette("");
+                    return Some(true);
+                }
                 q.pop();
                 state.set_query(q);
                 self.requery();
@@ -584,6 +755,7 @@ impl Controller {
         if themes {
             self.preview_selected_theme();
         }
+        self.update_preview();
         self.bump();
         Some(true)
     }
@@ -595,11 +767,21 @@ impl Controller {
         };
         let query = state.query();
         match &state.data {
-            OverlayData::Files(_) => {
-                let id = self.hub.request_picker(&query, PICKER_LIMIT);
-                if let Some(s) = self.overlay.as_mut() {
-                    s.request = Some(id);
+            OverlayData::Palette { .. } => {
+                if let Some(rest) = query.strip_prefix('#') {
+                    let mut search = Self::search_overlay(rest.to_owned());
+                    search.from_palette = true;
+                    self.overlay = Some(search);
+                    self.requery();
+                    return;
                 }
+                // Only the unprefixed scope lists workspace files.
+                let request = (palette_scope(&query).0 == PaletteScope::Anything)
+                    .then(|| self.hub.request_picker(&query, PICKER_LIMIT));
+                if let Some(s) = self.overlay.as_mut() {
+                    s.request = request;
+                }
+                self.rebuild_palette(false);
             }
             OverlayData::Search(_) => {
                 if query.chars().count() < 2 {
@@ -618,11 +800,6 @@ impl Controller {
                     s.request = Some(id);
                     s.set_status("searching…".into());
                 }
-            }
-            OverlayData::Commands(_) => {
-                let rows = self.palette_rows(&query);
-                let (rows, cmds): (Vec<PickerRow>, Vec<CommandId>) = rows.into_iter().unzip();
-                self.set_picker_rows(rows, OverlayData::Commands(cmds));
             }
             OverlayData::Themes { original, .. } => {
                 let original = original.clone();
@@ -679,10 +856,15 @@ impl Controller {
                 }
             }
             OverlayData::Buffers(_) => {
-                let mut scored: Vec<(i64, BufferId, String, String, Ranges)> = self
+                // Switcher order: the previous buffer first, the active one last, so
+                // `space b` then Enter flips between the two most recent buffers.
+                let mut scored: Vec<(i64, usize, BufferId, String, String, Ranges)> = self
                     .ws
-                    .buffers()
-                    .filter_map(|(id, b)| {
+                    .recent_buffers()
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(order, id)| {
+                        let b = self.ws.buffer(id)?;
                         let title = b.title();
                         let detail = match b {
                             BufferKind::Text(d) => {
@@ -697,28 +879,450 @@ impl Controller {
                             BufferKind::Panel(p) => format!("panel · {}", p.plugin_id),
                         };
                         let (score, ranges) = fuzzy_match(&query, &title)?;
-                        Some((score, id, title, detail, ranges))
+                        Some((score, order, id, title, detail, ranges))
                     })
                     .collect();
                 if !query.is_empty() {
-                    scored.sort_by_key(|(s, ..)| -s);
+                    scored.sort_by_key(|(s, order, ..)| (-s, *order));
                 }
                 let rows = scored
                     .iter()
-                    .map(|(_, _, title, detail, ranges)| PickerRow {
+                    .map(|(_, _, _, title, detail, ranges)| PickerRow {
                         label: title.clone(),
                         detail: detail.clone(),
                         matched: ranges.clone(),
                         ..PickerRow::default()
                     })
                     .collect();
-                let ids = scored.into_iter().map(|(_, id, ..)| id).collect();
+                let ids = scored.into_iter().map(|(_, _, id, ..)| id).collect();
                 self.set_picker_rows(rows, OverlayData::Buffers(ids));
+                self.update_preview();
             }
             OverlayData::Completion { .. }
             | OverlayData::Hover
             | OverlayData::Prompt(_)
             | OverlayData::Keymaps(_) => {}
+        }
+        self.bump();
+    }
+
+    // ----- the unified palette --------------------------------------------------------
+
+    /// Rebuilds the palette's rows for its input. With `keep_selection` (a file index
+    /// answer arriving under the user's hands) a row the user moved to stays selected;
+    /// an untouched selection goes to the new best row.
+    fn rebuild_palette(&mut self, keep_selection: bool) {
+        let Some(mut state) = self.overlay.take() else {
+            return;
+        };
+        let OverlayData::Palette {
+            entries,
+            files,
+            indexed,
+        } = &mut state.data
+        else {
+            self.overlay = Some(state);
+            return;
+        };
+        let previous = keep_selection
+            .then(|| match &state.ui {
+                UiOverlay::Picker(p) if p.selected > 0 => entries.get(p.selected).cloned(),
+                _ => None,
+            })
+            .flatten();
+        let (scope, query) = palette_scope(&state.input);
+        let (kind, title, shown, (rows, found, status)) = match scope {
+            PaletteScope::Anything => (
+                PickerKind::Files,
+                PALETTE_TITLE,
+                state.input.clone(),
+                self.anything_rows(query, files, *indexed),
+            ),
+            // The `>` pill already says "commands": the query shows without it.
+            PaletteScope::Commands => (
+                PickerKind::Commands,
+                "Command palette",
+                query.to_owned(),
+                self.command_rows(query),
+            ),
+            PaletteScope::Symbols => (
+                PickerKind::Files,
+                "Go to symbol",
+                state.input.clone(),
+                self.symbol_rows(query),
+            ),
+            PaletteScope::Line => (
+                PickerKind::Files,
+                "Go to line",
+                state.input.clone(),
+                self.line_rows(query),
+            ),
+            PaletteScope::Keys => (
+                PickerKind::Commands,
+                "Key bindings",
+                state.input.clone(),
+                self.key_rows(query),
+            ),
+        };
+        let selected = previous
+            .and_then(|p| found.iter().position(|e| *e == p))
+            .unwrap_or(0);
+        *entries = found;
+        if let UiOverlay::Picker(p) = &mut state.ui {
+            p.kind = kind;
+            title.clone_into(&mut p.title);
+            p.query = shown;
+            p.rows = rows;
+            p.selected = selected;
+            p.status = status;
+        }
+        self.overlay = Some(state);
+        self.update_preview();
+        self.bump();
+    }
+
+    /// File names for the palette's file list in a scene, where no index answers.
+    pub(crate) fn set_palette_files(&mut self, rel_paths: &[&str]) {
+        let found: Vec<PickerCandidate> = rel_paths
+            .iter()
+            .map(|rel| PickerCandidate {
+                path: self.root.join(rel),
+                rel_path: (*rel).to_owned(),
+                score: 0,
+            })
+            .collect();
+        if let Some(OverlayData::Palette { files, indexed, .. }) =
+            self.overlay.as_mut().map(|s| &mut s.data)
+        {
+            *files = found;
+            *indexed = true;
+        }
+        self.rebuild_palette(false);
+    }
+
+    /// No prefix: open buffers (most recently used first), then workspace files, then the
+    /// commands the query matches.
+    fn anything_rows(&self, query: &str, files: &[PickerCandidate], indexed: bool) -> PaletteRows {
+        let mut open: Vec<(i64, usize, PickerRow, BufferId)> = self
+            .ws
+            .recent_buffers()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(order, id)| {
+                let doc = self.text_doc(id)?;
+                if doc.path().is_none() && doc.text().len_bytes() == 0 {
+                    return None;
+                }
+                let label = doc.path().map_or_else(|| doc.title(), |p| self.rel_path(p));
+                let (score, matched) = fuzzy_match(query, &label)?;
+                let row = PickerRow {
+                    label,
+                    detail: if doc.is_modified() {
+                        "unsaved".to_owned()
+                    } else {
+                        String::new()
+                    },
+                    category: "Open".to_owned(),
+                    matched,
+                    ..PickerRow::default()
+                };
+                Some((score, order, row, id))
+            })
+            .collect();
+        if !query.is_empty() {
+            open.sort_by_key(|(score, order, ..)| (-score, *order));
+        }
+        let commands: Vec<(PickerRow, CommandId)> =
+            if query.trim().chars().count() >= MIXED_COMMANDS_MIN_QUERY {
+                let mut rows = self.palette_rows(query);
+                rows.truncate(MIXED_COMMANDS);
+                rows
+            } else {
+                Vec::new()
+            };
+        // Until the index answers the new query, the previous answer is filtered by it.
+        let file_limit = if commands.is_empty() {
+            PICKER_LIMIT
+        } else {
+            MIXED_FILES
+        };
+        let listed: Vec<(PickerRow, PathBuf)> = files
+            .iter()
+            .filter(|c| !open.iter().any(|(_, _, row, _)| row.label == c.rel_path))
+            .filter_map(|c| {
+                let (_, matched) = fuzzy_match(query, &c.rel_path)?;
+                let row = PickerRow {
+                    label: c.rel_path.clone(),
+                    matched,
+                    ..PickerRow::default()
+                };
+                Some((row, c.path.clone()))
+            })
+            .take(file_limit)
+            .collect();
+        let mut status: Vec<String> = Vec::new();
+        if !open.is_empty() {
+            status.push(format!("{} open", open.len()));
+        }
+        if !indexed && !self.offline {
+            status.push("indexing…".to_owned());
+        } else if !listed.is_empty() || open.is_empty() {
+            status.push(format!("{} files", listed.len()));
+        }
+        if !commands.is_empty() {
+            status.push(format!("{} commands", commands.len()));
+        }
+        let mut rows = Vec::new();
+        let mut entries = Vec::new();
+        for (_, _, row, id) in open {
+            rows.push(row);
+            entries.push(PaletteEntry::Buffer(id));
+        }
+        for (row, path) in listed {
+            rows.push(row);
+            entries.push(PaletteEntry::File(path));
+        }
+        for (row, command) in commands {
+            rows.push(row);
+            entries.push(PaletteEntry::Command(command));
+        }
+        (rows, entries, status.join(" · "))
+    }
+
+    /// `>`: every palette command, best match first.
+    fn command_rows(&self, query: &str) -> PaletteRows {
+        let (rows, commands): (Vec<PickerRow>, Vec<CommandId>) =
+            self.palette_rows(query).into_iter().unzip();
+        let status = format!("{} items", rows.len());
+        let entries = commands.into_iter().map(PaletteEntry::Command).collect();
+        (rows, entries, status)
+    }
+
+    /// The text buffer `@` and `:` describe: the one the palette opened over.
+    fn palette_buffer(&self) -> Option<(BufferId, String)> {
+        let id = self
+            .source
+            .filter(|id| self.text_doc(*id).is_some())
+            .or_else(|| {
+                let active = self.ws.active_buffer_id();
+                self.text_doc(active).map(|_| active)
+            })?;
+        let doc = self.text_doc(id)?;
+        let name = doc.path().map_or_else(|| doc.title(), |p| self.rel_path(p));
+        Some((id, name))
+    }
+
+    /// `@`: the outline symbols of the current buffer, in document order until a query
+    /// ranks them.
+    fn symbol_rows(&self, query: &str) -> PaletteRows {
+        let Some((buffer, name)) = self.palette_buffer() else {
+            return (Vec::new(), Vec::new(), "no buffer".to_owned());
+        };
+        let symbols = self.symbols.get(&buffer).map_or(&[][..], Vec::as_slice);
+        let mut scored: Vec<(i64, usize, PickerRow, PaletteEntry)> = symbols
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let (score, matched) = fuzzy_match(query, &s.name)?;
+                let row = PickerRow {
+                    label: s.name.clone(),
+                    // The file name last, so the row carries the file's icon.
+                    detail: format!("line {} · {name}", s.line + 1),
+                    category: symbol_kind(&s.kind).to_owned(),
+                    matched,
+                    ..PickerRow::default()
+                };
+                let entry = PaletteEntry::Line {
+                    buffer,
+                    line: s.line,
+                    col: 0,
+                };
+                Some((score, i, row, entry))
+            })
+            .collect();
+        if !query.is_empty() {
+            scored.sort_by_key(|(score, i, ..)| (-score, *i));
+        }
+        let status = if symbols.is_empty() {
+            format!("no symbols in {name}")
+        } else {
+            format!("{} of {} symbols", scored.len(), symbols.len())
+        };
+        let (rows, entries) = scored.into_iter().map(|(_, _, r, e)| (r, e)).unzip();
+        (rows, entries, status)
+    }
+
+    /// `:`: `:42` or `:42:7` jumps to a line (and column) of the current buffer.
+    fn line_rows(&self, query: &str) -> PaletteRows {
+        let Some((buffer, name)) = self.palette_buffer() else {
+            return (Vec::new(), Vec::new(), "no buffer".to_owned());
+        };
+        let count = self
+            .text_doc(buffer)
+            .map_or(1, |d| d.text().line_count().max(1));
+        let mut parts = query.trim().splitn(2, ':');
+        let number = |part: Option<&str>| part.and_then(|n| n.trim().parse::<usize>().ok());
+        let Some(line) = number(parts.next()).filter(|n| *n >= 1) else {
+            return (
+                Vec::new(),
+                Vec::new(),
+                format!("type a line number, 1–{count}"),
+            );
+        };
+        let line = line.min(count);
+        let col = number(parts.next()).unwrap_or(1).max(1);
+        let row = PickerRow {
+            label: format!("Go to line {line}"),
+            detail: name,
+            ..PickerRow::default()
+        };
+        let entry = PaletteEntry::Line {
+            buffer,
+            line: line - 1,
+            col: col - 1,
+        };
+        (vec![row], vec![entry], format!("of {count} lines"))
+    }
+
+    /// `?`: every binding of the active keymap home with its chord, searchable by what it
+    /// does, by its keys, or by its group.
+    fn key_rows(&self, query: &str) -> PaletteRows {
+        let keymap = self.ws.keymap();
+        let bindings = keymap.bindings_summary();
+        let total = bindings.len();
+        let mut scored: Vec<(i64, usize, PickerRow, PaletteEntry)> = bindings
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                let name = b.command.name();
+                let label = if b.description.is_empty() {
+                    name.clone()
+                } else {
+                    b.description
+                };
+                let (score, matched) = palette_match(query, &label)
+                    .map(|(s, r)| (s + 2, r))
+                    .or_else(|| palette_match(query, &b.chord).map(|(s, _)| (s + 1, Vec::new())))
+                    .or_else(|| palette_match(query, &b.group).map(|(s, _)| (s, Vec::new())))?;
+                let row = PickerRow {
+                    label,
+                    detail: name,
+                    hint: b.chord,
+                    category: b.group,
+                    matched,
+                };
+                Some((score, i, row, PaletteEntry::Command(b.command)))
+            })
+            .collect();
+        if !query.trim().is_empty() {
+            scored.sort_by_key(|(score, i, ..)| (-score, *i));
+        }
+        let status = format!(
+            "{} of {total} keys · {}",
+            scored.len(),
+            keymap.preset().label()
+        );
+        let (rows, entries) = scored.into_iter().map(|(_, _, r, e)| (r, e)).unzip();
+        (rows, entries, status)
+    }
+
+    // ----- the live preview -----------------------------------------------------------
+
+    /// Shows the selected row in the preview pane: an open buffer straight away, a
+    /// workspace file once the services have loaded it off the UI thread.
+    fn update_preview(&mut self) {
+        let Some(state) = self.overlay.as_ref() else {
+            return;
+        };
+        let target = match &state.data {
+            OverlayData::Palette { entries, .. } => entries.get(state.selected()).cloned(),
+            OverlayData::Buffers(ids) => ids
+                .get(state.selected())
+                .map(|id| PaletteEntry::Buffer(*id)),
+            _ => return,
+        };
+        let revision = |id: &BufferId| self.ws.buffer(*id).map_or(0, |b| b.revision().0);
+        let key = match &target {
+            Some(PaletteEntry::File(path)) => Some(format!("file:{}", path.display())),
+            Some(PaletteEntry::Buffer(id)) => Some(format!("buffer:{}:{}", id.0, revision(id))),
+            Some(PaletteEntry::Line { buffer, line, .. }) => {
+                Some(format!("line:{}:{}:{line}", buffer.0, revision(buffer)))
+            }
+            Some(PaletteEntry::Command(_)) | None => None,
+        };
+        if key.is_some() && state.preview_key == key {
+            return;
+        }
+        let mut preview = None;
+        let mut request = None;
+        match target {
+            Some(PaletteEntry::Buffer(id)) => preview = self.buffer_preview(id, None),
+            Some(PaletteEntry::Line { buffer, line, .. }) => {
+                preview = self.buffer_preview(buffer, Some(line));
+            }
+            Some(PaletteEntry::File(path)) => {
+                if let Some(id) = self.buffer_for_path(&path) {
+                    preview = self.buffer_preview(id, None);
+                } else if !self.offline {
+                    let rel = self.rel_path(&path);
+                    request = Some(self.hub.request_file_preview(&rel, PREVIEW_LINES));
+                }
+            }
+            Some(PaletteEntry::Command(_)) | None => {}
+        }
+        let Some(state) = self.overlay.as_mut() else {
+            return;
+        };
+        state.preview_key = key;
+        state.preview_request = request;
+        // While a file loads, the previous preview stays instead of flashing empty.
+        if request.is_none()
+            && let UiOverlay::Picker(p) = &mut state.ui
+        {
+            p.preview = preview;
+        }
+    }
+
+    /// A preview of an open buffer: from the top, or around `focus` with that line marked.
+    fn buffer_preview(&mut self, id: BufferId, focus: Option<usize>) -> Option<PalettePreview> {
+        let buffer = self.ws.buffer(id)?;
+        let text = buffer.text()?;
+        let count = text.line_count();
+        let focus = focus.map(|l| l.min(count.saturating_sub(1)));
+        let first = focus.map_or(0, |l| l.saturating_sub(PREVIEW_CONTEXT));
+        let last = (first + PREVIEW_LINES).min(count);
+        let lines: Vec<String> = (first..last)
+            .map(|l| text.line_text_without_newline(LineIdx(l)).to_string())
+            .collect();
+        let doc = buffer.as_text_document();
+        let language = doc.map_or(LanguageId::Plain, |d| d.language());
+        let title = doc
+            .and_then(|d| d.path())
+            .map_or_else(|| buffer.title(), |p| self.rel_path(p));
+        let engine = self.preview_syntax.get_or_insert_with(SyntaxEngine::new);
+        let spans = snippet_spans(engine, language, &lines);
+        Some(PalettePreview {
+            title,
+            lines: preview_lines(lines, &spans),
+            focus: focus.map(|l| l - first),
+            first_line: first + 1,
+        })
+    }
+
+    /// Puts a loaded file preview on screen when it still answers the selected row.
+    pub(crate) fn poll_file_preview(&mut self) {
+        let Some(reply) = self.hub.poll_file_preview() else {
+            return;
+        };
+        let Some(state) = self.overlay.as_mut() else {
+            return;
+        };
+        if state.preview_request != Some(reply.request_id) {
+            return;
+        }
+        state.preview_request = None;
+        if let UiOverlay::Picker(p) = &mut state.ui {
+            p.preview = reply.result.ok().map(file_preview);
         }
         self.bump();
     }
@@ -818,28 +1422,18 @@ impl Controller {
     // ----- replies -------------------------------------------------------------------
 
     pub(crate) fn on_picker_reply(&mut self, request: RequestId, candidates: Vec<PickerCandidate>) {
-        let Some(state) = self.overlay.as_ref() else {
+        let Some(state) = self.overlay.as_mut() else {
             return;
         };
         if state.request != Some(request) {
             return;
         }
-        let query = state.query();
-        let rows = candidates
-            .iter()
-            .map(|c| PickerRow {
-                label: c.rel_path.clone(),
-                matched: fuzzy_match(&query, &c.rel_path)
-                    .map(|m| m.1)
-                    .unwrap_or_default(),
-                ..PickerRow::default()
-            })
-            .collect();
-        let paths = candidates.into_iter().map(|c| c.path).collect();
-        self.set_picker_rows(rows, OverlayData::Files(paths));
-        if let Some(UiOverlay::Picker(p)) = self.overlay.as_mut().map(|s| &mut s.ui) {
-            p.status = format!("{} files", p.rows.len());
-        }
+        let OverlayData::Palette { files, indexed, .. } = &mut state.data else {
+            return;
+        };
+        *files = candidates;
+        *indexed = true;
+        self.rebuild_palette(true);
     }
 
     pub(crate) fn on_grep_reply(
@@ -890,25 +1484,30 @@ impl Controller {
             return;
         };
         match state.data {
-            OverlayData::Files(paths) => {
-                if let Some(path) = paths.get(index)
-                    && let Err(e) = self.open_path(path)
-                {
-                    self.status(Severity::Error, e);
+            OverlayData::Palette { entries, .. } => match entries.get(index) {
+                Some(PaletteEntry::File(path)) => {
+                    if let Err(e) = self.open_path(path) {
+                        self.status(Severity::Error, e);
+                    }
                 }
-            }
+                Some(PaletteEntry::Buffer(id)) => {
+                    self.show_text_buffer(*id);
+                    self.start = None;
+                }
+                Some(PaletteEntry::Command(cmd)) => self.run_command(cmd.clone()),
+                Some(PaletteEntry::Line { buffer, line, col }) => {
+                    self.show_text_buffer(*buffer);
+                    self.goto(*line, *col);
+                    self.start = None;
+                }
+                None => {}
+            },
             OverlayData::Search(hits) => {
                 if let Some(hit) = hits.get(index) {
                     match self.open_path(&hit.path) {
                         Ok(_) => self.goto(hit.line, hit.col),
                         Err(e) => self.status(Severity::Error, e),
                     }
-                }
-            }
-            OverlayData::Commands(cmds) => {
-                if let Some(cmd) = cmds.get(index) {
-                    let out = self.ws.execute_command(cmd.clone());
-                    self.handle_outcome(out);
                 }
             }
             OverlayData::Buffers(ids) => {
@@ -918,6 +1517,7 @@ impl Controller {
                     } else {
                         self.ws.show_buffer(id);
                     }
+                    self.start = None;
                 }
             }
             OverlayData::Completion {

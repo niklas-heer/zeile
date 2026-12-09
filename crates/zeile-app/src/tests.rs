@@ -1,21 +1,23 @@
 //! Controller flows against real services in a temporary workspace.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use zeile_core::{BufferKind, CommandId, KeyInput, LogicalKey, Mode, Revision};
-use zeile_core::{KeymapPreset, Severity};
-use zeile_protocol::Action;
+use zeile_core::{BufferKind, ByteOffset, CommandId, KeyInput, LogicalKey, Mode, Revision};
+use zeile_core::{KeymapPreset, Severity, SplitAxis, SplitNode};
+use zeile_protocol::{Action, PanelLayout, UiToast};
 use zeile_protocol::{NodeKind, UiDocument};
 use zeile_services::ServiceReply;
-use zeile_ui_rune::{EditorHost, UiCommand, UiOverlay};
+use zeile_ui_rune::{EditorHost, PickerKind, PickerOverlay, UiCommand, UiOverlay, ViewPrefs};
 
 use crate::inspector::InspectorTab;
 
 use crate::controller::{Controller, ControllerOptions};
 use crate::scenes::SAMPLE_RUST;
 use crate::session::Session;
+use crate::shell::MAX_TOASTS;
 use crate::test_dir;
 
 /// Polls replies until `done` holds or the timeout passes.
@@ -332,6 +334,12 @@ fn scenes_build_without_services() {
                 .is_none_or(|s| !s.text.contains("unknown scene")),
             "{name}"
         );
+        assert!(
+            c.toasts().iter().all(|t| t.severity != "error"),
+            "{name}: {:?}",
+            c.toasts()
+        );
+        assert_eq!(c.chrome().branch, "main", "{name}");
     }
     c.apply_scene("git");
     assert!(c.plugin_buffer("git_status").is_some());
@@ -853,7 +861,7 @@ fn keymap_homes_switch_live_with_signature_bindings_and_palette_hints() {
     keys(&mut c, "u");
     assert_eq!(active_line_count(&c), before);
     ctrl(&mut c, 'p');
-    assert!(matches!(c.overlay(), Some(UiOverlay::Picker(p)) if p.title == "Open file"));
+    assert!(matches!(c.overlay(), Some(UiOverlay::Picker(p)) if p.title == "Go to anything"));
     press(&mut c, LogicalKey::Escape);
 
     // `:keymap emacs` rests in Insert mode with Emacs chords.
@@ -884,7 +892,7 @@ fn keymap_homes_switch_live_with_signature_bindings_and_palette_hints() {
     assert_eq!(c.ws.mode(), Mode::Normal);
     assert!(palette_hint(&c, &CommandId::OpenFilePicker).starts_with("SPC"));
     keys(&mut c, " ff");
-    assert!(matches!(c.overlay(), Some(UiOverlay::Picker(p)) if p.title == "Open file"));
+    assert!(matches!(c.overlay(), Some(UiOverlay::Picker(p)) if p.title == "Go to anything"));
     press(&mut c, LogicalKey::Escape);
 
     // Back to Helix through the picker.
@@ -1189,7 +1197,9 @@ fn new_scenes_show_the_picker_and_the_inspector() {
     c.apply_scene("themes");
     assert_eq!(c.theme_id, "catppuccin-mocha");
     assert!(matches!(c.overlay(), Some(UiOverlay::ThemePicker(_))));
-    assert_eq!(c.ws.layout().panes().len(), 2);
+    // The sheet sits beside one pane of live code, with the crate's files as tabs.
+    assert_eq!(c.ws.layout().panes().len(), 1);
+    assert_eq!(c.tabs(c.ws.active_pane_id()).len(), 3);
     c.apply_scene("inspector");
     assert_eq!(
         c.theme_id, "zeile-dark",
@@ -1260,7 +1270,7 @@ fn emacs_git_buffer_keys_reach_the_plugin_instead_of_inserting() {
     // Pending chords still reach the keymap first: `C-x C-f` opens the file picker.
     ctrl(&mut c, 'x');
     ctrl(&mut c, 'f');
-    assert!(matches!(c.overlay(), Some(UiOverlay::Picker(p)) if p.title == "Open file"));
+    assert!(matches!(c.overlay(), Some(UiOverlay::Picker(p)) if p.title == "Go to anything"));
 }
 
 #[test]
@@ -1330,7 +1340,7 @@ pub fn config() -> editor.EditorConfig {
     // `space f` is now the file picker itself, not Doom's file prefix.
     keys(&mut c, " f");
     assert!(
-        matches!(c.overlay(), Some(UiOverlay::Picker(p)) if p.title == "Open file"),
+        matches!(c.overlay(), Some(UiOverlay::Picker(p)) if p.title == "Go to anything"),
         "{:?}",
         c.overlay()
     );
@@ -2551,4 +2561,876 @@ fn reloads_from_disk_do_not_count_as_typed_lines() {
     assert!(text_of(&c, id).contains("// from an agent"), "reloaded");
     c.sync();
     assert_eq!(added(&c), before, "disk changes are not typing");
+}
+
+// ----- the window shell: chrome, tabs, ruler, toasts, start page ----------------------
+
+/// The open picker.
+fn picker(c: &Controller) -> &PickerOverlay {
+    match c.overlay() {
+        Some(UiOverlay::Picker(p)) => p,
+        other => panic!("expected a picker, found {other:?}"),
+    }
+}
+
+/// The title of the focused buffer.
+fn active_title(c: &Controller) -> String {
+    c.ws.active_buffer()
+        .map(BufferKind::title)
+        .unwrap_or_default()
+}
+
+/// Every node of the `plugin` sidebar panel as `text detail`, one per line.
+fn panel_text(c: &Controller, plugin: &str) -> String {
+    c.sidebar()
+        .iter()
+        .find(|p| p.plugin == plugin)
+        .map(|p| {
+            p.document
+                .nodes
+                .iter()
+                .map(|n| format!("{} {}", n.text, n.detail))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn chrome_names_the_branch_the_symbol_and_a_running_agent() {
+    let dir = test_dir("shell-chrome");
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/trunk\n").unwrap();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    assert_eq!(c.chrome().branch, "trunk");
+    // A checkout made outside the editor shows up on a later poll.
+    std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/feature/tabs\n").unwrap();
+    c.poll(10.0);
+    assert_eq!(c.chrome().branch, "feature/tabs");
+
+    c.apply_scene("code");
+    let chrome = c.chrome();
+    assert_eq!(chrome.branch, "main", "scenes do not read the checkout");
+    assert_eq!(chrome.active_symbol, "fn parse_line");
+    assert!(!chrome.agent_running);
+    // Above the first symbol there is nothing to name.
+    c.goto(0, 0);
+    assert_eq!(c.chrome().active_symbol, "");
+    c.apply_scene("agent");
+    assert!(c.chrome().agent_running);
+}
+
+#[test]
+fn view_prefs_come_from_the_config() {
+    let dir = test_dir("shell-prefs");
+    let c = Controller::new(ControllerOptions::isolated(&dir));
+    assert_eq!(c.view_prefs(), ViewPrefs::from(c.config.config()));
+    assert_eq!(c.view_prefs(), ViewPrefs::default());
+}
+
+#[test]
+fn tabs_follow_open_buffers_and_close_without_losing_work() {
+    let dir = test_dir("shell-tabs");
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    c.apply_scene("code");
+    let pane = c.ws.active_pane_id();
+    let tabs = c.tabs(pane);
+    let titles: Vec<&str> = tabs.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(titles, ["lib.rs", "config.rs", "Cargo.toml"]);
+    assert_eq!(tabs[1].path, "src/config.rs");
+    assert!(tabs[1].active && !tabs[1].dirty);
+    assert_eq!(tabs.iter().filter(|t| t.active).count(), 1);
+
+    // A tab click shows that buffer in the pane.
+    c.command(UiCommand::SwitchBuffer {
+        pane,
+        buffer: tabs[0].buffer,
+    });
+    assert_eq!(c.ws.active_buffer_id(), tabs[0].buffer);
+    assert!(c.tabs(pane)[0].active);
+
+    // A clean buffer just closes.
+    c.command(UiCommand::CloseBuffer(tabs[2].buffer));
+    assert_eq!(c.tabs(pane).len(), 2);
+
+    // A buffer with unsaved changes comes forward, and a toast offers to discard them.
+    c.command(UiCommand::SwitchBuffer {
+        pane,
+        buffer: tabs[1].buffer,
+    });
+    keys(&mut c, "ix\u{1b}");
+    assert!(c.tabs(pane)[1].dirty);
+    c.command(UiCommand::SwitchBuffer {
+        pane,
+        buffer: tabs[0].buffer,
+    });
+    c.command(UiCommand::CloseBuffer(tabs[1].buffer));
+    assert_eq!(c.tabs(pane).len(), 2, "unsaved work is never dropped");
+    assert_eq!(c.ws.active_buffer_id(), tabs[1].buffer);
+    let toast = c.toasts().last().cloned().expect("a toast");
+    assert_eq!(toast.severity, "warning");
+    assert_eq!(toast.action_cmd, "close_buffer_force");
+    c.command(UiCommand::ToastAction(toast.action_cmd));
+    assert_eq!(c.tabs(pane).len(), 1);
+    assert!(c.toasts().is_empty());
+
+    // A pane showing a plugin buffer has that one tab.
+    c.open_plugin_buffer("outline");
+    let plugin_tabs = c.tabs(c.ws.active_pane_id());
+    assert_eq!(plugin_tabs.len(), 1);
+    assert!(plugin_tabs[0].active && plugin_tabs[0].path.is_empty());
+}
+
+#[test]
+fn the_overview_ruler_marks_problems_changes_hits_agent_edits_and_the_caret() {
+    use zeile_display::{RulerMark, RulerMarkKind as Kind};
+    let dir = test_dir("shell-ruler");
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    c.apply_scene("code");
+    let pane = c.ws.active_pane_id();
+    let buffer = c.ws.active_buffer_id();
+    let marks = c.ruler_marks(pane, 400);
+    let has = |kind: Kind| marks.iter().any(|m| m.kind == kind);
+    assert!(
+        has(Kind::Caret) && has(Kind::Warning) && has(Kind::Search),
+        "{marks:?}"
+    );
+    assert!(has(Kind::GitAdded) && has(Kind::GitModified), "{marks:?}");
+    assert!(marks.contains(&RulerMark {
+        line: c.cursor_line(buffer),
+        kind: Kind::Caret,
+    }));
+    assert!(marks.windows(2).all(|w| w[0].line <= w[1].line));
+    assert!(
+        c.ruler_marks(pane, 4).len() < marks.len(),
+        "buckets thin the marks"
+    );
+
+    // Search marks follow the last search.
+    c.ws.set_last_search(Some("BTreeMap".to_owned()));
+    let hits: Vec<usize> = c
+        .ruler_marks(pane, 400)
+        .iter()
+        .filter(|m| m.kind == Kind::Search)
+        .map(|m| m.line)
+        .collect();
+    assert_eq!(hits, [2, 31, 32]);
+    c.ws.set_last_search(None);
+    assert!(
+        !c.ruler_marks(pane, 400)
+            .iter()
+            .any(|m| m.kind == Kind::Search)
+    );
+
+    // A click on the ruler goes to that line.
+    c.command(UiCommand::RulerJump { pane, line: 31 });
+    assert_eq!(c.cursor_line(buffer), 31);
+
+    // The lines an agent just edited glow on the ruler of the buffer it follows.
+    c.apply_scene("agent");
+    let marks = c.ruler_marks(c.ws.active_pane_id(), 400);
+    assert!(marks.iter().any(|m| m.kind == Kind::AgentEdit), "{marks:?}");
+}
+
+#[test]
+fn toasts_queue_plugin_notifications_and_host_confirmations() {
+    let (dir, file) = workspace();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    c.open_path(&file).unwrap();
+    assert!(c.toasts().is_empty());
+
+    // `editor.notify` from a plugin: the file tree cannot open a path outside the workspace.
+    c.plugin_action(
+        "files",
+        Action::new("files:open:/zeile-no-such-dir/outside.rs"),
+    );
+    let toast = c.toasts().last().cloned().expect("the plugin's toast");
+    assert_eq!(toast.severity, "error");
+    assert_eq!(toast.title, "Could not open file");
+    while !c.toasts().is_empty() {
+        c.command(UiCommand::DismissToast(0));
+    }
+
+    // A host error raises one too, split into a title and a detail.
+    c.status(Severity::Error, "plugin outline: budget exceeded");
+    let toast = c.toasts().last().cloned().unwrap();
+    assert_eq!(
+        (
+            toast.severity.as_str(),
+            toast.title.as_str(),
+            toast.detail.as_str()
+        ),
+        ("error", "Plugin outline", "budget exceeded")
+    );
+    c.status(Severity::Error, "plugin outline: budget exceeded");
+    assert_eq!(c.toasts().len(), 1, "the same toast shows once");
+
+    // The queue is bounded: the oldest give way.
+    for n in 0..10 {
+        c.toast("info", format!("note {n}"), "");
+    }
+    assert_eq!(c.toasts().len(), MAX_TOASTS);
+    assert_eq!(c.toasts().last().unwrap().title, "note 9");
+    c.command(UiCommand::DismissToast(99));
+    assert_eq!(c.toasts().len(), MAX_TOASTS, "a stale index is ignored");
+    c.command(UiCommand::DismissToast(0));
+    assert_eq!(c.toasts().len(), MAX_TOASTS - 1);
+    assert!(c.toasts().iter().all(|t| t.title != "note 6"));
+
+    // Toasts fade on their own.
+    c.poll(1.0);
+    assert_eq!(c.toasts().len(), MAX_TOASTS - 1, "not before their time");
+    assert!(c.toasts.expire(Instant::now() + Duration::from_secs(60)));
+    assert!(c.toasts().is_empty());
+
+    // A toast's button runs its command and takes the toast down.
+    c.push_toast(UiToast {
+        severity: "info".to_owned(),
+        title: "Welcome back".to_owned(),
+        detail: String::new(),
+        action_cmd: "open_start_page".to_owned(),
+    });
+    c.command(UiCommand::ToastAction("open_start_page".to_owned()));
+    assert!(c.start_page().is_some());
+    assert!(c.toasts().is_empty());
+    c.command(UiCommand::ToastAction("no_such_command".to_owned()));
+    let toast = c.toasts().last().unwrap();
+    assert_eq!(
+        (toast.title.as_str(), toast.detail.as_str()),
+        ("Unknown command", "no_such_command")
+    );
+}
+
+#[test]
+fn exporting_wrapped_without_a_renderer_says_so() {
+    let dir = test_dir("shell-export-none");
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    assert!(
+        c.export_renderer.is_empty(),
+        "the test binary renders nothing"
+    );
+    c.command(UiCommand::RunCommand(CommandId::ExportWrappedPng));
+    let toast = c.toasts().last().cloned().expect("a toast");
+    assert_eq!(toast.severity, "warning");
+    assert_eq!(toast.title, "PNG export is not available here");
+    assert!(c.wrapped_export.is_none());
+
+    // A headless scene never starts a renderer, even where one exists.
+    c.export_renderer = vec![OsString::from("/bin/sh")];
+    c.apply_scene("wrapped");
+    c.command(UiCommand::RunCommand(CommandId::ExportWrappedPng));
+    assert!(c.wrapped_export.is_none());
+    assert_eq!(
+        c.toasts().last().unwrap().title,
+        "PNG export is not available here"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn exporting_wrapped_renders_in_a_child_and_reports_the_file() {
+    let dir = test_dir("shell-export");
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    // Stands in for the headless renderer: `sh -c SCRIPT sh --snap PATH --scene wrapped`.
+    let renderer = |script: &str| -> Vec<OsString> {
+        ["/bin/sh", "-c", script, "sh"].map(OsString::from).to_vec()
+    };
+    c.export_renderer = renderer(
+        r#"[ "$1 $3 $4" = "--snap --scene wrapped" ] && printf '%s' "$ZEILE_WRAPPED_PERIOD/$ZEILE_WRAPPED_THEME" > "$2""#,
+    );
+    c.command(UiCommand::RunCommand(CommandId::ExportWrappedPng));
+    wait_for(&mut c, "the export", |c| {
+        c.toasts().iter().any(|t| t.title == "Wrapped exported")
+    });
+    let path = c.wrapped_png_path();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "week/zeile-dark",
+        "the child renders the period and theme on screen"
+    );
+    let toast = c
+        .toasts()
+        .iter()
+        .find(|t| t.title == "Wrapped exported")
+        .cloned()
+        .unwrap();
+    assert_eq!(toast.severity, "success");
+    assert_eq!(toast.detail, path.display().to_string());
+    assert!(c.wrapped_export.is_none());
+    let _ = std::fs::remove_file(&path);
+
+    // A renderer that fails is reported, and leaves no stale image behind.
+    c.export_renderer = renderer("exit 3");
+    c.command(UiCommand::RunCommand(CommandId::ExportWrappedPng));
+    wait_for(&mut c, "the failed export", |c| {
+        c.toasts()
+            .iter()
+            .any(|t| t.title == "Could not export Wrapped")
+    });
+    assert!(c.wrapped_export.is_none());
+    assert!(!path.exists());
+
+    // So is a renderer that cannot start.
+    c.export_renderer = vec![OsString::from("/zeile-no-such-renderer")];
+    c.command(UiCommand::RunCommand(CommandId::ExportWrappedPng));
+    let toast = c.toasts().last().unwrap();
+    assert_eq!(
+        (toast.severity.as_str(), toast.title.as_str()),
+        ("error", "Could not export Wrapped")
+    );
+    assert!(c.wrapped_export.is_none());
+}
+
+#[test]
+fn the_start_page_follows_choices_and_gets_out_of_the_way() {
+    let (dir, file) = workspace();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    c.open_path(&file).unwrap();
+    assert!(c.start_page().is_none());
+
+    keys(&mut c, " hs");
+    let page = c.start_page().cloned().expect("the start page");
+    assert_eq!(page.keymap, "helix");
+    assert_eq!(page.theme, c.theme_id);
+
+    // Its cards switch the keymap home and the theme, and the page follows.
+    c.command(UiCommand::SelectKeymap("doom".to_owned()));
+    assert_eq!(c.ws.keymap().preset(), KeymapPreset::Doom);
+    c.command(UiCommand::SelectTheme("tokyo-night".to_owned()));
+    assert_eq!(c.theme_id, "tokyo-night");
+    let page = c.start_page().cloned().unwrap();
+    assert_eq!(
+        (page.keymap.as_str(), page.theme.as_str()),
+        ("doom", "tokyo-night")
+    );
+    c.command(UiCommand::SelectKeymap("qwerty".to_owned()));
+    assert_eq!(c.toasts().last().unwrap().title, "Unknown keymap");
+    c.command(UiCommand::SelectTheme("no-such-theme".to_owned()));
+    assert_eq!(c.toasts().last().unwrap().title, "Unknown theme");
+    assert_eq!(c.theme_id, "tokyo-night");
+    c.command(UiCommand::SelectKeymap("helix".to_owned()));
+
+    // `esc` and the close button leave it.
+    keys(&mut c, "\u{1b}");
+    assert!(c.start_page().is_none());
+    c.command(UiCommand::RunCommand(CommandId::OpenStartPage));
+    c.command(UiCommand::CloseStartPage);
+    assert!(c.start_page().is_none());
+
+    // Typing under the page closes it: nobody edits text they cannot see.
+    c.command(UiCommand::RunCommand(CommandId::OpenStartPage));
+    keys(&mut c, "j");
+    assert!(c.start_page().is_some(), "moving the caret keeps the page");
+    keys(&mut c, "i");
+    keys(&mut c, "\u{1b}");
+    assert!(c.start_page().is_some(), "esc leaves Insert mode first");
+    keys(&mut c, "ix");
+    assert!(c.start_page().is_none());
+    keys(&mut c, "\u{1b}u");
+
+    // Opening a file, a new note, or the tour leaves it too.
+    c.command(UiCommand::RunCommand(CommandId::OpenStartPage));
+    c.open_path(&file).unwrap();
+    assert!(c.start_page().is_none());
+    c.command(UiCommand::RunCommand(CommandId::OpenStartPage));
+    c.command(UiCommand::NewNote);
+    assert!(c.start_page().is_none());
+    assert_eq!(active_title(&c), "untitled.md");
+    c.command(UiCommand::NewNote);
+    assert_eq!(active_title(&c), "untitled-2.md");
+    c.command(UiCommand::RunCommand(CommandId::OpenStartPage));
+    c.command(UiCommand::StartTour);
+    assert!(c.start_page().is_none());
+    assert_eq!(active_title(&c), "welcome.md");
+    let tour = c.ws.active_text().map(ToString::to_string).unwrap();
+    assert!(tour.starts_with("# Welcome to Zeile"), "{tour}");
+    // The tour is one buffer, however often it is started.
+    c.command(UiCommand::StartTour);
+    let tours =
+        c.ws.buffers()
+            .filter(|(_, b)| b.title() == "welcome.md")
+            .count();
+    assert_eq!(tours, 1);
+}
+
+#[test]
+fn the_start_page_lists_recent_projects_and_opens_one() {
+    let dir = test_dir("shell-recent");
+    let other = test_dir("shell-recent-other");
+    let sessions = test_dir("shell-recent-sessions");
+    let mut c = Controller::new(ControllerOptions {
+        session_path: Some(sessions.join("session-here.json")),
+        ..ControllerOptions::isolated(&dir)
+    });
+    let save = |root: &Path, name: &str| {
+        Session::capture(&c.ws, root, None)
+            .save(&sessions.join(name))
+            .unwrap();
+    };
+    save(&other, "session-other.json");
+    // This workspace, a project that is gone, and stray files are left out.
+    save(&dir, "session-here.json");
+    save(&dir.join("gone"), "session-gone.json");
+    std::fs::write(sessions.join("notes.json"), "{}").unwrap();
+    c.command(UiCommand::RunCommand(CommandId::OpenStartPage));
+    let recent = c.start_page().unwrap().recent.clone();
+    assert_eq!(recent.len(), 1, "{recent:?}");
+    assert_eq!(recent[0].path, other.display().to_string());
+    assert_eq!(recent[0].name, other.file_name().unwrap().to_string_lossy());
+    assert_eq!(recent[0].when, "today");
+
+    // A row switches the workspace; the one left behind becomes a recent project.
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    c.command(UiCommand::RunCommand(CommandId::OpenStartPage));
+    c.command(UiCommand::OpenRecentProject(other.display().to_string()));
+    assert_eq!(c.root, std::fs::canonicalize(&other).unwrap());
+    assert!(c.start_page().is_none());
+    c.command(UiCommand::RunCommand(CommandId::OpenStartPage));
+    let recent = c.start_page().unwrap().recent.clone();
+    assert_eq!(recent.len(), 1, "{recent:?}");
+    assert_eq!(recent[0].path, dir.display().to_string());
+    // A project that is gone says so and keeps the page.
+    c.command(UiCommand::OpenRecentProject(
+        dir.join("gone").display().to_string(),
+    ));
+    assert!(c.start_page().is_some());
+    assert_eq!(c.toasts().last().unwrap().title, "Could not open project");
+}
+
+#[test]
+fn pointer_gestures_select_text_and_resize_splits() {
+    let (dir, file) = workspace();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    c.open_path(&file).unwrap();
+    let pane = c.ws.active_pane_id();
+    let at = |needle: &str| SAMPLE_RUST.find(needle).unwrap();
+    let selected = |c: &Controller| {
+        let sel = c.ws.pane(pane).unwrap().selections.primary();
+        SAMPLE_RUST[sel.start().0..sel.end().0].to_owned()
+    };
+
+    // A double click takes the word under the pointer.
+    c.command(UiCommand::DoubleClickCell {
+        pane,
+        offset: ByteOffset(at("BTreeMap") + 3),
+    });
+    assert_eq!(selected(&c), "BTreeMap");
+    // A triple click takes the line.
+    c.command(UiCommand::TripleClickLine {
+        pane,
+        offset: ByteOffset(at("struct Entry")),
+    });
+    assert_eq!(selected(&c).trim_end(), "pub struct Entry {");
+    // A drag extends the selection to the pointer.
+    c.command(UiCommand::DoubleClickCell {
+        pane,
+        offset: ByteOffset(at("BTreeMap")),
+    });
+    c.command(UiCommand::DragSelectCell {
+        pane,
+        offset: ByteOffset(at("use std::fmt;") + 6),
+    });
+    let dragged = selected(&c);
+    assert!(
+        dragged.starts_with("BTreeMap;") && dragged.contains("use st"),
+        "{dragged:?}"
+    );
+    // A pointer beyond the text clamps to its end.
+    c.command(UiCommand::DoubleClickCell {
+        pane,
+        offset: ByteOffset(usize::MAX),
+    });
+
+    // A dragged divider resizes its split; a maximized pane takes the window.
+    c.command(UiCommand::RunCommand(CommandId::SplitVertical));
+    assert_eq!(c.ws.layout().panes().len(), 2);
+    let ratio = |c: &Controller| match c.ws.layout().root() {
+        SplitNode::Split { ratio, .. } => *ratio,
+        SplitNode::Leaf(_) => panic!("the window is not split"),
+    };
+    let active = c.ws.active_pane_id();
+    let before = ratio(&c);
+    for axis in [SplitAxis::Horizontal, SplitAxis::Vertical] {
+        c.command(UiCommand::ResizeSplit {
+            pane: active,
+            axis,
+            delta: 0.125,
+        });
+    }
+    assert!((ratio(&c) - before).abs() > 0.1, "{} {before}", ratio(&c));
+    let resized = ratio(&c);
+    c.command(UiCommand::ResizeSplit {
+        pane: active,
+        axis: SplitAxis::Vertical,
+        delta: f32::NAN,
+    });
+    assert!(
+        (ratio(&c) - resized).abs() < f32::EPSILON,
+        "NaN moves nothing"
+    );
+    c.command(UiCommand::RunCommand(CommandId::EqualizeSplits));
+    assert!((ratio(&c) - 0.5).abs() < f32::EPSILON);
+    c.command(UiCommand::RunCommand(CommandId::ToggleMaximizePane));
+    assert_eq!(c.ws.maximized_pane(), Some(active));
+    c.command(UiCommand::RunCommand(CommandId::ToggleMaximizePane));
+    assert_eq!(c.ws.maximized_pane(), None);
+}
+
+#[test]
+fn dropped_files_open_and_a_dropped_folder_becomes_the_workspace() {
+    let (dir, file) = workspace();
+    let other = dir.join("src/other.rs");
+    std::fs::write(&other, "fn other() {}\n").unwrap();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    c.command(UiCommand::RunCommand(CommandId::OpenStartPage));
+    c.command(UiCommand::DropFiles(vec![file.clone(), other.clone()]));
+    assert!(c.start_page().is_none());
+    assert!(c.buffer_for_path(&file).is_some() && c.buffer_for_path(&other).is_some());
+    assert_eq!(c.tabs(c.ws.active_pane_id()).len(), 2);
+    assert!(c.toasts().is_empty());
+
+    let project = test_dir("shell-drop-project");
+    c.command(UiCommand::DropFiles(vec![project.clone()]));
+    assert_eq!(c.root, std::fs::canonicalize(&project).unwrap());
+}
+
+// ----- the unified palette -----------------------------------------------------------
+
+#[test]
+fn palette_prefixes_scope_one_palette() {
+    let dir = test_dir("palette-prefixes");
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    c.apply_scene("code");
+    let config = c.ws.active_buffer_id();
+
+    // No prefix: open buffers first, with a live preview of the selected one.
+    keys(&mut c, " f");
+    let p = picker(&c);
+    assert_eq!(
+        (p.title.as_str(), p.kind),
+        ("Go to anything", PickerKind::Files)
+    );
+    assert_eq!(p.rows.iter().filter(|r| r.category == "Open").count(), 3);
+    keys(&mut c, "conf");
+    let p = picker(&c);
+    assert_eq!(p.rows[0].label, "src/config.rs");
+    let preview = p.preview.as_ref().expect("a preview");
+    assert_eq!(preview.title, "src/config.rs");
+    assert!(
+        preview.lines.iter().any(|l| !l.runs.is_empty()),
+        "highlighted"
+    );
+    keys(&mut c, "\u{1b}");
+
+    // `>`: commands.
+    keys(&mut c, " f>split");
+    let p = picker(&c);
+    assert_eq!(
+        (p.title.as_str(), p.kind, p.query.as_str()),
+        ("Command palette", PickerKind::Commands, "split")
+    );
+    assert_eq!(p.rows[0].label, "Vertical split");
+    keys(&mut c, "\u{1b}");
+
+    // `@`: the symbols of the buffer under the palette; Enter goes there.
+    keys(&mut c, " f@parse_l");
+    let p = picker(&c);
+    assert_eq!(p.title, "Go to symbol");
+    assert_eq!(p.rows[0].label, "parse_line");
+    assert_eq!(p.rows[0].detail, "line 45 · src/config.rs");
+    let preview = p.preview.as_ref().expect("a preview around the symbol");
+    assert_eq!(
+        preview.focus.map(|f| preview.lines[f].text.as_str()),
+        Some("fn parse_line(line: &str, number: usize) -> Result<Entry, String> {")
+    );
+    keys(&mut c, "\n");
+    assert!(c.overlay().is_none());
+    assert_eq!(c.cursor_line(config), 44);
+
+    // `:`: a line of that buffer.
+    keys(&mut c, " f:12");
+    let p = picker(&c);
+    assert_eq!(p.title, "Go to line");
+    assert_eq!(p.rows[0].label, "Go to line 12");
+    keys(&mut c, "\n");
+    assert_eq!(c.cursor_line(config), 11);
+    keys(&mut c, " f:abc");
+    let p = picker(&c);
+    assert!(p.rows.is_empty());
+    assert!(p.status.starts_with("type a line number"), "{}", p.status);
+    keys(&mut c, "\u{1b}");
+
+    // `?`: every key of the keymap home, by what it does or by its chord.
+    keys(&mut c, " ?");
+    let p = picker(&c);
+    assert_eq!(p.title, "Key bindings");
+    assert!(p.status.ends_with("keys · Helix"), "{}", p.status);
+    assert!(p.rows.len() > 80 && p.rows.iter().all(|r| !r.hint.is_empty()));
+    assert!(p.rows.iter().any(|r| r.hint == "space t t"));
+    keys(&mut c, "start page");
+    let p = picker(&c);
+    assert_eq!(p.rows[0].hint, "space h s", "{:?}", p.rows.first());
+    keys(&mut c, "\n");
+    assert!(c.start_page().is_some(), "Enter runs the binding's command");
+    c.command(UiCommand::CloseStartPage);
+
+    // `#`: workspace search; Backspace on its empty query returns to the palette.
+    keys(&mut c, " f#Entry");
+    match c.overlay() {
+        Some(UiOverlay::Search(s)) => assert_eq!(s.query, "Entry"),
+        other => panic!("expected the search overlay, found {other:?}"),
+    }
+    for _ in 0..6 {
+        c.handle_key(KeyInput::new(LogicalKey::Backspace));
+    }
+    assert_eq!(picker(&c).title, "Go to anything");
+}
+
+#[test]
+fn the_buffer_picker_lists_the_previous_buffer_first() {
+    let dir = test_dir("palette-mru");
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    c.apply_scene("code");
+    keys(&mut c, " b");
+    let p = picker(&c);
+    let labels: Vec<&str> = p.rows.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(labels, ["Cargo.toml", "lib.rs", "config.rs"]);
+    assert_eq!(
+        p.preview.as_ref().map(|v| v.title.as_str()),
+        Some("Cargo.toml")
+    );
+    // Enter flips to the previous buffer, and back again.
+    keys(&mut c, "\n");
+    assert_eq!(active_title(&c), "Cargo.toml");
+    keys(&mut c, " b\n");
+    assert_eq!(active_title(&c), "config.rs");
+}
+
+#[test]
+fn the_palette_previews_a_workspace_file_off_the_ui_thread() {
+    let (dir, file) = workspace();
+    let other = dir.join("src/other.rs");
+    std::fs::write(&other, "/// Other.\npub fn other() -> u32 {\n    42\n}\n").unwrap();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    c.open_path(&file).unwrap();
+    keys(&mut c, " fother");
+    wait_for(&mut c, "the file index", |c| {
+        matches!(c.overlay(), Some(UiOverlay::Picker(p))
+            if p.rows.first().is_some_and(|r| r.label == "src/other.rs"))
+    });
+    wait_for(&mut c, "the preview", |c| {
+        matches!(c.overlay(), Some(UiOverlay::Picker(p))
+            if p.preview.as_ref().is_some_and(|v| v.title == "src/other.rs"))
+    });
+    let preview = picker(&c).preview.clone().unwrap();
+    assert_eq!(preview.first_line, 1);
+    assert_eq!(preview.focus, None);
+    assert_eq!(preview.lines[1].text, "pub fn other() -> u32 {");
+    assert!(!preview.lines[1].runs.is_empty(), "syntax-highlighted");
+
+    // Enter opens the selected file.
+    keys(&mut c, "\n");
+    assert_eq!(c.buffer_for_path(&other), Some(c.ws.active_buffer_id()));
+}
+
+#[test]
+fn the_file_tree_lists_folders_with_git_badges() {
+    if !git_available() {
+        eprintln!("git not found; skipping");
+        return;
+    }
+    let (dir, file) = workspace();
+    std::fs::write(dir.join("README.md"), "# Readme\n").unwrap();
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-q", "-m", "init"]);
+    std::fs::write(&file, "fn changed() {}\n").unwrap();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    c.open_path(&file).unwrap();
+
+    // `space e` shows the tree: the root, folders first, nothing expanded.
+    keys(&mut c, " e");
+    assert_eq!(c.sidebar_plugin.as_deref(), Some("files"));
+    assert!(c.chrome().open_plugins.iter().any(|p| p == "file_tree"));
+    let tree = panel_text(&c, "files");
+    assert!(tree.contains("src") && tree.contains("README.md"), "{tree}");
+    assert!(!tree.contains("main.rs"), "{tree}");
+
+    // A folder expands in place, and its files carry their git status.
+    c.plugin_action("files", Action::new("files:toggle:src"));
+    wait_for(&mut c, "the git badge", |c| {
+        panel_text(c, "files").contains("main.rs M")
+    });
+
+    // A file that appears on disk shows up, badged as untracked.
+    std::fs::write(dir.join("src/new.rs"), "fn new() {}\n").unwrap();
+    c.handle_reply(ServiceReply::FileChanged(zeile_services::WatchEvent {
+        path: dir.join("src/new.rs"),
+        kind: zeile_services::WatchEventKind::Created,
+    }));
+    c.refresh_git_status();
+    wait_for(&mut c, "the new file", |c| {
+        panel_text(c, "files").contains("new.rs ?")
+    });
+
+    // `space e` again hides it.
+    keys(&mut c, " e");
+    assert!(c.sidebar().is_empty());
+}
+
+// ----- scenes -----------------------------------------------------------------------
+
+#[test]
+fn the_shell_scenes_show_what_they_promise() {
+    let dir = test_dir("shell-scenes");
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    assert_eq!(
+        crate::scenes::SCENES.len(),
+        16,
+        "Rune has sixteen scene slots"
+    );
+
+    c.apply_scene("start");
+    let page = c.start_page().cloned().expect("the start page");
+    assert_eq!(page.recent.len(), 4);
+    assert_eq!(
+        (page.keymap.as_str(), page.theme.as_str()),
+        ("helix", "zeile-dark")
+    );
+
+    c.apply_scene("palette");
+    assert!(
+        c.start_page().is_none(),
+        "a scene starts from a clean slate"
+    );
+    let p = picker(&c);
+    assert_eq!(p.query, "conf");
+    assert_eq!(p.rows[0].label, "src/config.rs");
+    assert!(p.rows.iter().any(|r| r.label == "docs/configuration.md"));
+    assert!(
+        p.rows.iter().any(|r| !r.hint.is_empty()),
+        "commands join in"
+    );
+    assert!(
+        p.preview
+            .as_ref()
+            .is_some_and(|v| v.title == "src/config.rs")
+    );
+
+    c.apply_scene("whichkey");
+    assert!(c.ws.keymap().is_pending());
+    assert!(c.overlay().is_none());
+
+    c.apply_scene("light");
+    assert_eq!(c.theme_id, "zeile-light");
+    assert!(!c.theme().dark);
+
+    c.apply_scene("wrapped");
+    assert_eq!(c.theme_id, "zeile-dark", "the next scene starts over");
+    let wrapped = c.sidebar().iter().find(|p| p.plugin == "wrapped").unwrap();
+    assert_eq!(wrapped.document.panel_layout(), PanelLayout::Canvas);
+
+    c.apply_scene("markdown");
+    let outline = panel_text(&c, "outline");
+    for heading in ["How it fits together", "Find anything", "Themes"] {
+        assert!(outline.contains(heading), "{outline}");
+    }
+
+    // `--theme NAME` repaints any scene, and an unknown name says so.
+    c.scene_theme = Some("tokyo-night".to_owned());
+    c.apply_scene("code");
+    assert_eq!(c.theme_id, "tokyo-night");
+    c.apply_scene("start");
+    assert_eq!(c.start_page().unwrap().theme, "tokyo-night");
+    c.scene_theme = Some("no-such-theme".to_owned());
+    c.apply_scene("code");
+    assert!(
+        c.ws.status()
+            .is_some_and(|s| s.text.contains("no theme named `no-such-theme`"))
+    );
+}
+
+#[test]
+fn the_wrapped_scene_draws_live_stats_for_the_export() {
+    use crate::scenes::{WrappedSource, apply_wrapped};
+    use zeile_services::{ActivityEvent, StatsStore};
+    let dir = test_dir("wrapped-live");
+    let db = dir.join("stats.db");
+    {
+        let store = StatsStore::open(&db).unwrap();
+        let now = i64::try_from(crate::studio::now_ms()).unwrap();
+        let event = ActivityEvent {
+            project: "livewire".to_owned(),
+            language: "Zig".to_owned(),
+            lines_added: 120,
+            lines_removed: 8,
+            saves: 5,
+            active_secs: 3600,
+            theme: "tokyo-night".to_owned(),
+            keymap: "helix".to_owned(),
+        };
+        store.record_event_at(now, &event).unwrap();
+    }
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+
+    // On its own the scene shows the seeded sample year.
+    c.apply_scene("wrapped");
+    let sample = panel_text(&c, "wrapped");
+    assert!(
+        sample.contains("Your Year Wrapped") && sample.contains("Morrow"),
+        "{sample}"
+    );
+
+    // The export's child reads the real database, period, and theme instead.
+    apply_wrapped(
+        &mut c,
+        &WrappedSource {
+            stats: Some(db),
+            period: Some("month".to_owned()),
+            theme: Some("tokyo-night".to_owned()),
+        },
+    );
+    let live = panel_text(&c, "wrapped");
+    assert!(
+        live.contains("Your Month Wrapped") && live.contains("Zig"),
+        "{live}"
+    );
+    assert!(!live.contains("Morrow"), "{live}");
+    assert_eq!(c.theme_id, "tokyo-night");
+
+    // A database that is gone and a period nobody knows fall back to the sample year.
+    apply_wrapped(
+        &mut c,
+        &WrappedSource {
+            stats: Some(dir.join("missing.db")),
+            period: Some("decade".to_owned()),
+            theme: Some("no-such-theme".to_owned()),
+        },
+    );
+    let fallback = panel_text(&c, "wrapped");
+    assert!(
+        fallback.contains("Your Year Wrapped") && fallback.contains("Morrow"),
+        "{fallback}"
+    );
+    assert_eq!(c.theme_id, "zeile-dark");
+}
+
+#[test]
+fn the_theme_flag_names_a_theme_but_leaves_rune_its_own_values() {
+    let args = |list: &[&str]| -> Vec<String> { list.iter().map(|a| (*a).to_owned()).collect() };
+    let theme = |list: &[&str]| crate::scene_theme(&args(list));
+    assert_eq!(theme(&["--snap", "a.png", "--scene", "code"]), None);
+    assert_eq!(
+        theme(&["--scene", "code", "--theme", "tokyo-night"]).as_deref(),
+        Some("tokyo-night")
+    );
+    assert_eq!(
+        theme(&["--theme=catppuccin-mocha"]).as_deref(),
+        Some("catppuccin-mocha")
+    );
+    // `dark` and `light` are Rune's system appearance, not theme names.
+    assert_eq!(theme(&["--theme", "light"]), None);
+    assert_eq!(theme(&["--theme=dark"]), None);
+    assert_eq!(theme(&["--theme"]), None);
+    assert_eq!(theme(&["--themes", "x"]), None);
 }

@@ -5,7 +5,7 @@
 
 use std::fmt::Write as _;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use zeile_core::{
     BufferId, ByteOffset, CommandId, KeyInput, LanguageId, LineIdx, LogicalKey, ProjectionKind,
@@ -16,12 +16,13 @@ use zeile_services::{
     ActivityEvent, AgentActivitySnapshot, AgentEdit, AgentTask, AnsiSpan, LspDiagnosticItem,
     StatsStore, SyntaxEngine, TerminalLine, TerminalSnapshot, compute_gutter_diff,
 };
-use zeile_ui_rune::TerminalDrawer;
+use zeile_ui_rune::{RecentProject, StartPage, TerminalDrawer};
 
 use crate::controller::Controller;
 use crate::convert;
+use crate::shell::{WRAPPED_PERIOD_ENV, WRAPPED_STATS_ENV, WRAPPED_THEME_ENV};
 
-/// Scene names accepted by `--scene`.
+/// Scene names accepted by `--scene`: Rune has sixteen scene slots, and these fill them.
 pub const SCENES: &[&str] = &[
     "code",
     "markdown",
@@ -36,7 +37,44 @@ pub const SCENES: &[&str] = &[
     "agent",
     "terminal",
     "wrapped",
+    "start",
+    "whichkey",
+    "light",
 ];
+
+/// The manifest beside the sample parser: a second tab in the code scenes.
+const SAMPLE_TOML: &str = r#"[package]
+name = "zeile-config"
+version = "0.4.0"
+edition = "2024"
+description = "A tiny line-oriented config parser"
+license = "MIT"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+"#;
+
+/// The crate root of the sample parser: a third tab in the code scenes.
+const SAMPLE_LIB: &str = r#"//! Line-oriented `key = value` configuration.
+
+mod config;
+
+pub use config::{Entry, Value, parse};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_bools_and_ints() {
+        let entries = parse("fast = true\nversion = 1\n").expect("valid config");
+        assert_eq!(entries["fast"].value, Value::Bool(true));
+        assert_eq!(entries["version"].value, Value::Int(1));
+    }
+}
+"#;
 
 pub const SAMPLE_RUST: &str = r#"//! A tiny line-oriented config parser.
 
@@ -121,6 +159,32 @@ flowchart LR
 ```
 
 > Plugins run sandboxed and write only through capabilities you approve.
+
+## Find anything
+
+`space f` opens one palette for files, open buffers, and commands. A prefix narrows it:
+
+| Prefix | Finds                         |
+|--------|-------------------------------|
+| `>`    | commands                      |
+| `@`    | symbols in this file          |
+| `#`    | text across the workspace     |
+| `:`    | a line number                 |
+| `?`    | every key of your keymap home |
+
+## Make it yours
+
+### Keymap homes
+
+Helix, Neovim, Emacs, and Doom share one editor. `space t k` switches the home, and `space ?` lists its keys.
+
+### Themes
+
+`space t t` previews every theme live on your own text.
+
+### Start page
+
+`space h s` brings back the start page with your recent projects.
 "#;
 
 /// A Rust buffer with `lines` lines.
@@ -176,7 +240,10 @@ pub fn apply(c: &mut Controller, name: &str) {
         "zen" => zen(c),
         "agent" => agent(c),
         "terminal" => terminal(c),
-        "wrapped" => wrapped(c),
+        "wrapped" => wrapped(c, &WrappedSource::from_env()),
+        "start" => start(c),
+        "whichkey" => whichkey(c),
+        "light" => light(c),
         other => c.ws.set_status(
             zeile_core::Severity::Error,
             format!(
@@ -207,6 +274,14 @@ fn reset(c: &mut Controller) {
     c.sidebar_before_zen = None;
     c.graph_buffer = None;
     c.graph_doc = zeile_protocol::UiDocument::default();
+    c.toasts.clear();
+    c.start = None;
+    c.start_anchor = None;
+    // No scene reads the checkout it runs in: the branch is part of the picture.
+    c.branch = "main".to_owned();
+    c.search_marks.borrow_mut().clear();
+    c.dir_listings.borrow_mut().clear();
+    c.wrapped_export = None;
     c.fold_cycle.clear();
     c.vault_disk = zeile_services::VaultGraph::default();
     c.agenda_disk.clear();
@@ -280,6 +355,18 @@ fn select(ws: &mut Workspace, needle: &str) {
     }
 }
 
+/// Puts the caret on the first byte of `needle`'s first occurrence.
+fn caret_on(c: &mut Controller, needle: &str) {
+    let Some(text) = c.ws.active_document().map(|d| d.text().clone()) else {
+        return;
+    };
+    if let Some(at) = text.to_string().find(needle) {
+        c.ws.set_selections(SelectionSet::from_range(
+            SelectionRange::point(ByteOffset(at)).min_width_1(&text),
+        ));
+    }
+}
+
 fn git_gutter(c: &mut Controller, id: BufferId, base: &str) {
     let Some(current) = c.text_doc(id).map(|d| d.text().to_string()) else {
         return;
@@ -323,18 +410,38 @@ fn sample_diagnostic(c: &mut Controller, id: BufferId) {
     c.set_diagnostics(path, items);
 }
 
-fn code(c: &mut Controller) {
-    let lines = SAMPLE_RUST.lines().count() + 1;
-    let id = open_highlighted(
+/// Three tabs of one small crate: `src/lib.rs`, `src/config.rs` (focused, with its git
+/// gutter and a warning), and `Cargo.toml`.
+fn code_buffers(c: &mut Controller) -> BufferId {
+    let whole = |text: &str| 0..text.lines().count() + 1;
+    open_highlighted(
         c,
-        SceneBuffer::File("src/config.rs"),
-        SAMPLE_RUST,
+        SceneBuffer::File("src/lib.rs"),
+        SAMPLE_LIB,
         LanguageId::Rust,
-        0..lines,
+        whole(SAMPLE_LIB),
     );
-    git_gutter(c, id, &sample_base());
+    let id = config_rs(c);
     sample_diagnostic(c, id);
-    select(&mut c.ws, "match raw.trim()");
+    open_highlighted(
+        c,
+        SceneBuffer::File("Cargo.toml"),
+        SAMPLE_TOML,
+        LanguageId::Toml,
+        whole(SAMPLE_TOML),
+    );
+    c.show_text_buffer(id);
+    id
+}
+
+/// The everyday editor: tabs, the breadcrumb, the outline, the git gutter, a warning, and
+/// the caret on a brace so its partner, the indent guides, and the ruler all show.
+fn code(c: &mut Controller) {
+    code_buffers(c);
+    // The opening brace of the `Entry` literal: its partner closes on the same line.
+    caret_on(c, "{ key: key.trim()");
+    // A finished search leaves its hits on the overview ruler.
+    c.ws.set_last_search(Some("Entry".to_owned()));
     c.show_sidebar("outline");
     c.note_focus();
 }
@@ -441,16 +548,74 @@ fn entry(path: &str, staged: bool, unstaged: bool, status: GitFileStatus) -> Git
     }
 }
 
+/// Workspace files the palette lists in a scene, where no file index answers.
+const PALETTE_FILES: &[&str] = &[
+    "Cargo.toml",
+    "README.md",
+    "docs/configuration.md",
+    "src/config.rs",
+    "src/config/defaults.rs",
+    "src/lib.rs",
+    "src/main.rs",
+    "tests/config.rs",
+];
+
+/// The unified palette over the editor: a fuzzy query matching an open buffer, files, and
+/// commands, with the selected buffer previewed beside the list.
 fn palette(c: &mut Controller) {
     code(c);
     c.sidebar.clear();
     c.sidebar_plugin = None;
-    // `space` opens the pending-key infobox; the palette overlays the editor.
-    let _ = c.ws.handle_key(KeyInput::char(' '));
-    c.open_command_palette();
-    for ch in "open".chars() {
+    c.open_file_picker();
+    c.set_palette_files(PALETTE_FILES);
+    for ch in "conf".chars() {
         let _ = c.overlay_key(KeyInput::char(ch));
     }
+}
+
+/// The start page over a quiet workspace: four keymap homes, the signature themes, and
+/// recent projects.
+fn start(c: &mut Controller) {
+    // A clean buffer behind the page: no diff counts or warnings in the status bar.
+    let lines = SAMPLE_RUST.lines().count() + 1;
+    open_highlighted(
+        c,
+        SceneBuffer::File("src/config.rs"),
+        SAMPLE_RUST,
+        LanguageId::Rust,
+        0..lines,
+    );
+    c.note_focus();
+    let recent = [
+        ("zeile", "~/Projects/zeile", "today"),
+        ("morrow", "~/Projects/morrow", "yesterday"),
+        ("repot", "~/Projects/repot", "3 days ago"),
+        ("notes", "~/Documents/notes", "6 days ago"),
+    ]
+    .map(|(name, path, when)| RecentProject {
+        name: name.to_owned(),
+        path: path.to_owned(),
+        when: when.to_owned(),
+    })
+    .to_vec();
+    c.show_start_page(StartPage {
+        recent,
+        keymap: c.ws.keymap().preset().id().to_owned(),
+        theme: c.theme_id.clone(),
+    });
+    c.ws.clear_status();
+}
+
+/// The code scene with `space` pressed: the which-key sheet lists what can follow.
+fn whichkey(c: &mut Controller) {
+    code(c);
+    let _ = c.ws.handle_key(KeyInput::char(' '));
+}
+
+/// The code scene in Zeile Light.
+fn light(c: &mut Controller) {
+    code(c);
+    let _ = c.set_theme("zeile-light");
 }
 
 fn stress(c: &mut Controller) {
@@ -467,31 +632,11 @@ fn stress(c: &mut Controller) {
     c.ws.set_status(zeile_core::Severity::Info, "stress buffer: 100,000 lines");
 }
 
-/// Split view (Rust left, rich Markdown right) under the live theme picker, previewing
-/// Catppuccin Mocha across the whole workspace.
+/// The theme picker as a sheet on the right, previewing Catppuccin Mocha live on the code
+/// beside it.
 fn themes(c: &mut Controller) {
-    let lines = SAMPLE_RUST.lines().count() + 1;
-    let id = open_highlighted(
-        c,
-        SceneBuffer::File("src/config.rs"),
-        SAMPLE_RUST,
-        LanguageId::Rust,
-        0..lines,
-    );
-    git_gutter(c, id, &sample_base());
-    sample_diagnostic(c, id);
+    code_buffers(c);
     select(&mut c.ws, "fn parse_line");
-    c.ws.execute_command(CommandId::SplitVertical);
-    let md_lines = SAMPLE_MARKDOWN.lines().count() + 1;
-    open_highlighted(
-        c,
-        SceneBuffer::Scratch("welcome.md"),
-        SAMPLE_MARKDOWN,
-        LanguageId::Markdown,
-        0..md_lines,
-    );
-    c.ws.active_pane_mut().projection = ProjectionKind::MarkdownRich;
-    c.ws.execute_command(CommandId::FocusLeft);
     c.note_focus();
     c.open_theme_picker();
     // Walk the selection down to Catppuccin Mocha: every step previews live.
@@ -998,17 +1143,62 @@ pub(crate) fn seed_stats(store: &StatsStore, now_ms: i64) {
     }
 }
 
-/// Zeile Wrapped for the year beside clean Rust code.
-fn wrapped(c: &mut Controller) {
+/// What the Wrapped scene shows instead of its seeded sample year. The PNG export passes
+/// these to the headless child through the environment.
+#[derive(Debug, Default)]
+pub(crate) struct WrappedSource {
+    /// The stats database to read.
+    pub(crate) stats: Option<PathBuf>,
+    /// `week`, `month`, `quarter`, `year`, or `all`.
+    pub(crate) period: Option<String>,
+    /// Theme id.
+    pub(crate) theme: Option<String>,
+}
+
+impl WrappedSource {
+    fn from_env() -> Self {
+        Self {
+            stats: std::env::var_os(WRAPPED_STATS_ENV).map(PathBuf::from),
+            period: std::env::var(WRAPPED_PERIOD_ENV).ok(),
+            theme: std::env::var(WRAPPED_THEME_ENV).ok(),
+        }
+    }
+}
+
+/// Applies the Wrapped scene for `source`.
+#[cfg(test)]
+pub(crate) fn apply_wrapped(c: &mut Controller, source: &WrappedSource) {
+    reset(c);
+    wrapped(c, source);
+}
+
+/// Zeile Wrapped as a full canvas. A snapshot shows a seeded year; the PNG export runs this
+/// same scene in a headless child and points it at the live stats, period, and theme.
+fn wrapped(c: &mut Controller, source: &WrappedSource) {
     config_rs(c);
     c.note_focus();
-    if let Some(store) = &c.studio.stats {
+    let live = source
+        .stats
+        .as_deref()
+        .filter(|p| p.is_file())
+        .and_then(|p| StatsStore::open(p).ok());
+    if let Some(store) = live {
+        store.set_utc_offset_secs(crate::studio::local_utc_offset_secs());
+        c.studio.stats = Some(store);
+    } else if let Some(store) = &c.studio.stats {
         let now = i64::try_from(crate::studio::now_ms()).unwrap_or(0);
         seed_stats(store, now);
     }
     c.studio.invalidate_stats();
     c.studio_changed();
+    if let Some(theme) = &source.theme {
+        let _ = c.set_theme(theme);
+    }
     c.show_sidebar("wrapped");
+    // The plugin ignores a period it does not know, so the year stays the fallback.
     c.plugin_action("wrapped", Action::new("wrap:period:year"));
+    if let Some(period) = &source.period {
+        c.plugin_action("wrapped", Action::new(format!("wrap:period:{period}")));
+    }
     c.ws.clear_status();
 }
