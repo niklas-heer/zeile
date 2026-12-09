@@ -1,5 +1,6 @@
 [package]
 name = "zeile-services"
+description = "Incremental Tree-sitter, workspace search, Git helpers, file watcher, and stdio LSP client for Zeile"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

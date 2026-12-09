@@ -1,5 +1,6 @@
 [package]
 name = "zeile-core"
+description = "Rope document model, transactions, Helix modal keymap, and workspace state for Zeile"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

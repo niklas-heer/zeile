@@ -1,5 +1,6 @@
 [package]
 name = "zeile-ui-rune"
+description = "GPU-rendered Anomaly Rune editing surface, Mermaid cards, panels, and overlays for Zeile"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

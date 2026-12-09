@@ -1,5 +1,6 @@
 [package]
 name = "zeile-app"
+description = "Native GPU-rendered modal editor combining Helix editing, rich Markdown, and Morrow plugins"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

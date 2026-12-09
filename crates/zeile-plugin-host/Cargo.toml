@@ -1,5 +1,6 @@
 [package]
 name = "zeile-plugin-host"
+description = "Sandboxed Morrow plugin supervisor, capability lockfile, fuel budgets, and hot reload for Zeile"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

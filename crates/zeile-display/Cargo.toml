@@ -1,5 +1,6 @@
 [package]
 name = "zeile-display"
+description = "Source-preserving display projections, cached rich Markdown, Fenwick row heights, and diffs for Zeile"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

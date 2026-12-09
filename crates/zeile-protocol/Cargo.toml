@@ -1,5 +1,6 @@
 [package]
 name = "zeile-protocol"
+description = "Typed Morrow plugin ABI, built-in plugins, host codec, and UI document validator for Zeile"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

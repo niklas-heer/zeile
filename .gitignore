@@ -1,5 +1,7 @@
 /target
 /scratch
 *.png
+!assets/*.png
+!assets/**/*.png
 .DS_Store
 .zeile/
