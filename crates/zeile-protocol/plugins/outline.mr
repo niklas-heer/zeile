@@ -1,0 +1,479 @@
+import editor
+
+/// Outline: symbols and tasks of the active buffer as a Magit-style generated buffer, plus
+/// a compact filter panel.
+///
+/// Capabilities: reads the active buffer and its symbol index; its only write is
+/// `editor.jump_to`. It never edits buffers or touches git.
+
+/// Upper bound for the fallback line scan, so `view` never walks a huge file.
+const SCAN_LIMIT = 2000
+
+/// Upper bound for rendered items per section.
+const MAX_ITEMS = 300
+
+/// Longest label before truncation, in bytes.
+const MAX_LABEL = 60
+
+record OutlineState {
+    filter: String,
+}
+
+record Item {
+    marker: String,
+    label: String,
+    line: Int,
+    depth: Int,
+    face: editor.Face,
+}
+
+// --- State ------------------------------------------------------------------------------
+
+fn is_filter(f: String) -> Bool {
+    f == "all" || f == "symbols" || f == "tasks"
+}
+
+fn default_state() -> OutlineState {
+    OutlineState(filter: "all")
+}
+
+fn encode(st: OutlineState) -> editor.StateEnvelope {
+    editor.StateEnvelope(version: 1, json: st.to_json())
+}
+
+fn decode(env: editor.StateEnvelope) -> OutlineState {
+    let parsed: Result<OutlineState, String> = env.json.parse_json()
+    match parsed {
+        Ok(st) => if is_filter(st.filter) { st } else { default_state() },
+        Err(_) => default_state(),
+    }
+}
+
+pub fn init() -> editor.StateEnvelope {
+    encode(default_state())
+}
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    let st = decode(state)
+    match ev {
+        editor.Event::Action(a) => apply_action(st, a),
+        _ => encode(st),
+    }
+}
+
+fn apply_action(st: OutlineState, a: editor.Action) -> editor.StateEnvelope {
+    match a.name {
+        "filter" => if is_filter(a.text_arg) { encode(OutlineState(filter: a.text_arg)) } else { encode(st) },
+        "jump" => {
+            let _ = editor.jump_to(editor.buffer_path(), a.int_arg)
+            encode(st)
+        },
+        _ => encode(st),
+    }
+}
+
+// --- Text helpers -----------------------------------------------------------------------
+
+fn indent(depth: Int) -> String {
+    let mut out = ""
+    let mut i = 0
+    while i < depth {
+        out = out + "  "
+        i = i + 1
+    }
+    out
+}
+
+fn cut_at(s: String, sep: String) -> String {
+    match s.find(sep) {
+        Some(i) => s.slice(0, i).unwrap_or(s),
+        None => s,
+    }
+}
+
+fn shorten(s: String) -> String {
+    if s.byte_len() <= MAX_LABEL {
+        return s
+    }
+    // Byte slicing can split a UTF-8 sequence; fall back to the full text when it would.
+    match s.slice(0, MAX_LABEL) {
+        Some(head) => head + "...",
+        None => s,
+    }
+}
+
+fn leading_depth(raw: String, trimmed: String) -> Int {
+    match raw.find(trimmed) {
+        Some(i) => i / 4,
+        None => 0,
+    }
+}
+
+// --- Symbol extraction ------------------------------------------------------------------
+
+fn host_symbols() -> List<editor.SymbolInfo> {
+    let raw = editor.symbols_json()
+    if raw.trim().is_empty() {
+        return []
+    }
+    let parsed: Result<List<editor.SymbolInfo>, String> = raw.parse_json()
+    match parsed {
+        Ok(list) => list,
+        Err(_) => [],
+    }
+}
+
+fn code_symbol(trimmed: String, line: Int, depth: Int) -> Option<editor.SymbolInfo> {
+    let prefixes = [
+        "pub fn ",
+        "fn ",
+        "pub struct ",
+        "struct ",
+        "pub enum ",
+        "enum ",
+        "pub trait ",
+        "trait ",
+        "impl ",
+        "pub mod ",
+        "mod ",
+        "pub record ",
+        "record ",
+    ]
+    for prefix in prefixes {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let kind = prefix.strip_prefix("pub ").unwrap_or(prefix).trim()
+            let name = cut_at(cut_at(cut_at(cut_at(rest, "("), "<"), " "), "{").trim()
+            return Some(editor.SymbolInfo(name: name, kind: kind, line: line, depth: depth))
+        }
+    }
+    None
+}
+
+fn markdown_heading(trimmed: String, line: Int) -> Option<editor.SymbolInfo> {
+    let levels = ["# ", "## ", "### ", "#### ", "##### ", "###### "]
+    for level, prefix in levels {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return Some(editor.SymbolInfo(name: rest.trim(), kind: "#", line: line, depth: level))
+        }
+    }
+    None
+}
+
+fn scan_limit() -> Int {
+    editor.line_count().min(SCAN_LIMIT)
+}
+
+fn scanned_symbols(kind: String) -> List<editor.SymbolInfo> {
+    let mut out: List<editor.SymbolInfo> = []
+    let limit = scan_limit()
+    let mut i = 0
+    while i < limit {
+        if let Some(raw) = editor.line_text(i) {
+            let trimmed = raw.trim()
+            let found = if kind == "markdown" {
+                markdown_heading(trimmed, i)
+            } else {
+                code_symbol(trimmed, i, leading_depth(raw, trimmed))
+            }
+            if let Some(sym) = found {
+                out.push(sym)
+            }
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn symbol_items(kind: String) -> List<Item> {
+    let from_host = host_symbols()
+    let symbols = if from_host.is_empty() { scanned_symbols(kind) } else { from_host }
+    symbols
+        .slice(0, MAX_ITEMS)
+        .map(|s| Item(marker: s.kind, label: shorten(s.name), line: s.line, depth: s.depth, face: editor.Face::Keyword))
+}
+
+fn task_item(trimmed: String, line: Int) -> Option<Item> {
+    if let Some(rest) = trimmed.strip_prefix("- [ ] ") {
+        return Some(Item(marker: "[ ]", label: shorten(rest), line: line, depth: 0, face: editor.Face::Warning))
+    }
+    if let Some(rest) = trimmed.strip_prefix("- [x] ") {
+        return Some(Item(marker: "[x]", label: shorten(rest), line: line, depth: 0, face: editor.Face::Success))
+    }
+    if trimmed.contains("FIXME") {
+        return Some(Item(marker: "FIXME", label: shorten(trimmed), line: line, depth: 0, face: editor.Face::Error))
+    }
+    if trimmed.contains("TODO") {
+        return Some(Item(marker: "TODO", label: shorten(trimmed), line: line, depth: 0, face: editor.Face::Warning))
+    }
+    None
+}
+
+fn task_items() -> List<Item> {
+    let mut out: List<Item> = []
+    let limit = scan_limit()
+    let mut i = 0
+    while i < limit && out.len() < MAX_ITEMS {
+        if let Some(raw) = editor.line_text(i) {
+            if let Some(item) = task_item(raw.trim(), i) {
+                out.push(item)
+            }
+        }
+        i = i + 1
+    }
+    out
+}
+
+// --- Rendering --------------------------------------------------------------------------
+
+fn styled(text: String, face: editor.Face) -> editor.GenLine {
+    editor.GenLine(text: text, spans: [editor.Span(start: 0, end: text.byte_len(), face: face)])
+}
+
+/// Index of the last item at or above the cursor, or -1 when the cursor precedes them all.
+fn current_index(items: List<Item>, cursor: Int) -> Int {
+    let mut found = -1
+    for i, item in items {
+        if item.line <= cursor {
+            found = i
+        }
+    }
+    found
+}
+
+fn item_line(item: Item, section: String, current: Bool) -> editor.GenLine {
+    let prefix = indent(item.depth + 1)
+    let marker_start = prefix.byte_len()
+    let marker_end = marker_start + item.marker.byte_len()
+    let label_start = marker_end + 1
+    let label_end = label_start + item.label.byte_len()
+    let loc = "L" + (item.line + 1).to_string()
+    let text = prefix + item.marker + " " + item.label + "  " + loc
+    let label_face = if current { editor.Face::Accent } else { editor.Face::Default }
+    editor.GenLine(
+        text: text,
+        spans: [
+            editor.Span(start: marker_start, end: marker_end, face: item.face),
+            editor.Span(start: label_start, end: label_end, face: label_face),
+            editor.Span(start: label_end + 2, end: text.byte_len(), face: editor.Face::Muted),
+        ],
+        depth: item.depth + 1,
+        section: section,
+        action: Some(editor.Action(name: "jump", int_arg: item.line)),
+    )
+}
+
+fn section_lines(title: String, section: String, items: List<Item>, cursor: Int) -> List<editor.GenLine> {
+    let head = styled(title + " (" + items.len().to_string() + ")", editor.Face::Heading)
+    let mut out = [editor.GenLine(..head, section: section)]
+    let current = current_index(items, cursor)
+    for i, item in items {
+        out.push(item_line(item, section, i == current))
+    }
+    out
+}
+
+fn filter_button(id: String, label: String, value: String, filter: String) -> editor.UiNode {
+    editor.UiNode(
+        id: id,
+        kind: editor.NodeKind::Button,
+        text: label,
+        active: filter == value,
+        face: if filter == value { editor.Face::Accent } else { editor.Face::Default },
+        action: Some(editor.Action(name: "filter", text_arg: value)),
+    )
+}
+
+fn filter_action(value: String) -> editor.Action {
+    editor.Action(name: "filter", text_arg: value)
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    let st = decode(state)
+    let kind = editor.buffer_kind()
+    let path = editor.buffer_path()
+    let cursor = editor.cursor_line()
+    let markdown = kind == "markdown"
+    let symbol_title = if markdown { "Headings" } else { "Symbols" }
+
+    let symbols: List<Item> = if st.filter == "tasks" { [] } else { symbol_items(kind) }
+    let tasks: List<Item> = if st.filter == "symbols" { [] } else { task_items() }
+
+    let title = if path.is_empty() { "Outline" } else { "Outline: " + path }
+    let mut lines = [styled(title, editor.Face::Heading)]
+    if st.filter != "tasks" {
+        lines = lines.concat(section_lines(symbol_title, "symbols", symbols, cursor))
+    }
+    if st.filter != "symbols" {
+        lines = lines.concat(section_lines("Tasks", "tasks", tasks, cursor))
+    }
+    let shown = symbols.len() + tasks.len()
+    if shown == 0 {
+        lines.push(styled("  No matching items", editor.Face::Muted))
+    }
+
+    let panel = editor.UiDocument(
+        roots: [0, 1, 5],
+        nodes: [
+            editor.UiNode(
+                id: "outline.header",
+                kind: editor.NodeKind::Header,
+                text: "Outline",
+                detail: kind,
+                face: editor.Face::Accent,
+            ),
+            editor.UiNode(id: "outline.filters", kind: editor.NodeKind::Row, children: [2, 3, 4]),
+            filter_button("outline.filter.all", "All", "all", st.filter),
+            filter_button("outline.filter.symbols", symbol_title, "symbols", st.filter),
+            filter_button("outline.filter.tasks", "Tasks", "tasks", st.filter),
+            editor.UiNode(
+                id: "outline.count",
+                kind: editor.NodeKind::Metric,
+                text: "Items",
+                detail: shown.to_string(),
+                face: editor.Face::Muted,
+            ),
+        ],
+    )
+
+    editor.PluginView(
+        title: "Outline",
+        mode_name: "outline",
+        lines: lines,
+        panel: panel,
+        keys: ["a": filter_action("all"), "s": filter_action("symbols"), "t": filter_action("tasks")],
+    )
+}
+
+// --- Tests ------------------------------------------------------------------------------
+
+fn state_of(filter: String) -> editor.StateEnvelope {
+    encode(OutlineState(filter: filter))
+}
+
+fn filter_of(env: editor.StateEnvelope) -> String {
+    decode(env).filter
+}
+
+test "init starts on the all filter at state version 1" {
+    let env = init()
+    assert_eq(env.version, 1)
+    assert_eq(filter_of(env), "all")
+}
+
+test "filter actions switch the filter and reject unknown values" {
+    let tasks = update(init(), editor.Event::Action(editor.Action(name: "filter", text_arg: "tasks")))
+    assert_eq(filter_of(tasks), "tasks")
+    let bogus = update(tasks, editor.Event::Action(editor.Action(name: "filter", text_arg: "bogus")))
+    assert_eq(filter_of(bogus), "tasks")
+}
+
+test "corrupt state falls back to the default filter" {
+    assert_eq(filter_of(editor.StateEnvelope(version: 1, json: "not json")), "all")
+    assert_eq(filter_of(editor.StateEnvelope(version: 1, json: r#"{"filter":"nope"}"#)), "all")
+}
+
+test "jump actions call editor.jump_to with the buffer path and line" {
+    mock editor.buffer_path = || "src/lib.rs"
+    mock editor.jump_to = |path, line| {
+        assert_eq(path, "src/lib.rs")
+        assert_eq(line, 41)
+        true
+    }
+    let out = update(state_of("symbols"), editor.Event::Action(editor.Action(name: "jump", int_arg: 41)))
+    assert_eq(filter_of(out), "symbols")
+}
+
+test "other events leave the state unchanged" {
+    let st = state_of("tasks")
+    assert_eq(update(st, editor.Event::Key("x")), st)
+    assert_eq(update(st, editor.Event::BufferChanged(3)), st)
+    assert_eq(update(st, editor.Event::WorkDone("id", "{}")), st)
+}
+
+test "view renders host symbols with depth, faces, and jump actions" {
+    mock editor.buffer_kind = || "code"
+    mock editor.buffer_path = || "src/lib.rs"
+    mock editor.cursor_line = || 12
+    mock editor.line_count = || 0
+    mock editor.line_text = |i| None
+    mock editor.symbols_json = || r#"[{"name":"Parser","kind":"struct","line":3,"depth":0},{"name":"parse","kind":"fn","line":10,"depth":1},{"name":"main","kind":"fn","line":30,"depth":0}]"#
+    let v = view(state_of("symbols"))
+    assert_eq(v.title, "Outline")
+    assert_eq(v.mode_name, "outline")
+    assert_eq(v.lines[0].text, "Outline: src/lib.rs")
+    assert_eq(v.lines[1].text, "Symbols (3)")
+    assert_eq(v.lines[1].section, "symbols")
+    let items = v.lines.filter(|l| l.action.is_some())
+    assert_eq(items.len(), 3)
+    assert_eq(items[0].text, "  struct Parser  L4")
+    assert_eq(items[1].text, "    fn parse  L11")
+    assert_eq(items[1].depth, 2)
+    assert_eq(items[1].action, Some(editor.Action(name: "jump", int_arg: 10)))
+    assert_eq(items[0].spans[0], editor.Span(start: 2, end: 8, face: editor.Face::Keyword))
+    // The cursor (line 12) sits inside `parse`, so its label is highlighted.
+    assert_eq(items[1].spans[1].face, editor.Face::Accent)
+    assert_eq(items[0].spans[1].face, editor.Face::Default)
+}
+
+test "view falls back to scanning lines when no symbol index exists" {
+    mock editor.buffer_kind = || "code"
+    mock editor.buffer_path = || "src/main.rs"
+    mock editor.cursor_line = || 0
+    mock editor.line_count = || 4
+    mock editor.symbols_json = || ""
+    mock editor.line_text = |i| match i {
+        0 => Some("pub fn render(ctx: &Ctx) {"),
+        1 => Some("    // TODO: split diff"),
+        2 => Some("}"),
+        3 => Some("struct Pane<T> {"),
+        _ => None,
+    }
+    let v = view(init())
+    let symbols = v.lines.filter(|l| l.section == "symbols" && l.action.is_some())
+    assert_eq(symbols.map(|l| l.text), ["  fn render  L1", "  struct Pane  L4"])
+    let tasks = v.lines.filter(|l| l.section == "tasks" && l.action.is_some())
+    assert_eq(tasks.len(), 1)
+    assert_eq(tasks[0].action, Some(editor.Action(name: "jump", int_arg: 1)))
+    assert_eq(tasks[0].spans[0].face, editor.Face::Warning)
+}
+
+test "markdown headings nest by level and the tasks filter hides symbols" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_path = || "README.md"
+    mock editor.cursor_line = || 0
+    mock editor.line_count = || 4
+    mock editor.symbols_json = || "[]"
+    mock editor.line_text = |i| match i {
+        0 => Some("# Zeile"),
+        1 => Some("## Install"),
+        2 => Some("- [ ] write docs"),
+        3 => Some("- [x] pick a name"),
+        _ => None,
+    }
+    let all = view(init())
+    let headings = all.lines.filter(|l| l.section == "symbols" && l.action.is_some())
+    assert_eq(headings.map(|l| l.depth), [1, 2])
+    assert_eq(all.lines[1].text, "Headings (2)")
+    let tasks_only = view(state_of("tasks"))
+    assert_eq(tasks_only.lines.filter(|l| l.section == "symbols").len(), 0)
+    let tasks = tasks_only.lines.filter(|l| l.section == "tasks" && l.action.is_some())
+    assert_eq(tasks.map(|l| l.spans[0].face), [editor.Face::Warning, editor.Face::Success])
+}
+
+test "panel exposes filter buttons, the active filter, and key bindings" {
+    mock editor.buffer_kind = || "code"
+    mock editor.buffer_path = || ""
+    mock editor.cursor_line = || 0
+    mock editor.line_count = || 0
+    mock editor.line_text = |i| None
+    mock editor.symbols_json = || "[]"
+    let v = view(state_of("tasks"))
+    assert_eq(v.lines[0].text, "Outline")
+    assert_eq(v.panel.roots, [0, 1, 5])
+    assert_eq(v.panel.nodes[1].children, [2, 3, 4])
+    let buttons = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Button)
+    assert_eq(buttons.map(|n| n.text), ["All", "Symbols", "Tasks"])
+    assert_eq(buttons.map(|n| n.active), [false, false, true])
+    assert_eq(v.keys.get("s"), Some(editor.Action(name: "filter", text_arg: "symbols")))
+    assert_eq(v.lines[v.lines.len() - 1].text, "  No matching items")
+}

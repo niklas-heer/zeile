@@ -1,0 +1,537 @@
+//! Structural validation for plugin output before the host renders it.
+
+use std::collections::HashMap;
+use std::fmt;
+
+use crate::abi::{GenLine, PluginView, UiDocument};
+
+/// Most nodes a [`UiDocument`] may contain.
+pub const MAX_UI_NODES: usize = 4096;
+/// Deepest root-to-leaf path in a [`UiDocument`], counting the root as depth 1.
+pub const MAX_UI_DEPTH: usize = 32;
+/// Most lines a generated buffer may contain.
+pub const MAX_GEN_LINES: usize = 100_000;
+/// Largest [`GenLine::depth`].
+pub const MAX_LINE_DEPTH: usize = 32;
+
+/// Why a [`UiDocument`] was rejected. Indices refer to [`UiDocument::nodes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiDocumentError {
+    TooManyNodes {
+        count: usize,
+        max: usize,
+    },
+    EmptyId {
+        index: usize,
+    },
+    DuplicateId {
+        id: String,
+        first: usize,
+        second: usize,
+    },
+    InvalidRoot {
+        position: usize,
+        index: usize,
+    },
+    InvalidChild {
+        parent: usize,
+        index: usize,
+    },
+    Cycle {
+        index: usize,
+    },
+    /// A node is listed twice as a root, or has more than one parent, or is both a root
+    /// and a child.
+    SharedNode {
+        index: usize,
+    },
+    /// A node is not reachable from any root.
+    Orphan {
+        index: usize,
+    },
+    TooDeep {
+        index: usize,
+        depth: usize,
+        max: usize,
+    },
+}
+
+impl fmt::Display for UiDocumentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooManyNodes { count, max } => {
+                write!(f, "panel has {count} nodes; the limit is {max}")
+            }
+            Self::EmptyId { index } => write!(f, "node {index} has an empty id"),
+            Self::DuplicateId { id, first, second } => {
+                write!(f, "nodes {first} and {second} share the id `{id}`")
+            }
+            Self::InvalidRoot { position, index } => {
+                write!(
+                    f,
+                    "root {position} points at node {index}, which does not exist"
+                )
+            }
+            Self::InvalidChild { parent, index } => {
+                write!(f, "node {parent} lists child {index}, which does not exist")
+            }
+            Self::Cycle { index } => write!(f, "node {index} is part of a cycle"),
+            Self::SharedNode { index } => write!(f, "node {index} has more than one parent"),
+            Self::Orphan { index } => write!(f, "node {index} is not reachable from any root"),
+            Self::TooDeep { index, depth, max } => {
+                write!(f, "node {index} sits at depth {depth}; the limit is {max}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for UiDocumentError {}
+
+impl UiDocument {
+    /// Check that the arena forms a bounded forest: unique non-empty ids, valid indices,
+    /// no cycles, every node reachable from exactly one parent or root, depth at most
+    /// [`MAX_UI_DEPTH`], and at most [`MAX_UI_NODES`] nodes.
+    pub fn validate(&self) -> Result<(), UiDocumentError> {
+        let n = self.nodes.len();
+        if n > MAX_UI_NODES {
+            return Err(UiDocumentError::TooManyNodes {
+                count: n,
+                max: MAX_UI_NODES,
+            });
+        }
+
+        let mut ids: HashMap<&str, usize> = HashMap::with_capacity(n);
+        for (index, node) in self.nodes.iter().enumerate() {
+            if node.id.is_empty() {
+                return Err(UiDocumentError::EmptyId { index });
+            }
+            if let Some(&first) = ids.get(node.id.as_str()) {
+                return Err(UiDocumentError::DuplicateId {
+                    id: node.id.clone(),
+                    first,
+                    second: index,
+                });
+            }
+            ids.insert(&node.id, index);
+        }
+
+        for (position, &index) in self.roots.iter().enumerate() {
+            if index >= n {
+                return Err(UiDocumentError::InvalidRoot { position, index });
+            }
+        }
+        for (parent, node) in self.nodes.iter().enumerate() {
+            if let Some(&index) = node.children.iter().find(|&&c| c >= n) {
+                return Err(UiDocumentError::InvalidChild { parent, index });
+            }
+        }
+
+        self.check_acyclic()?;
+
+        let mut parents = vec![0_usize; n];
+        for &root in &self.roots {
+            parents[root] += 1;
+        }
+        for node in &self.nodes {
+            for &child in &node.children {
+                parents[child] += 1;
+            }
+        }
+        if let Some(index) = parents.iter().position(|&p| p > 1) {
+            return Err(UiDocumentError::SharedNode { index });
+        }
+
+        // The graph is now a forest, so a depth-first walk from the roots visits each
+        // reachable node exactly once.
+        let mut depth = vec![0_usize; n];
+        let mut stack: Vec<usize> = self.roots.clone();
+        for &root in &self.roots {
+            depth[root] = 1;
+        }
+        while let Some(index) = stack.pop() {
+            if depth[index] > MAX_UI_DEPTH {
+                return Err(UiDocumentError::TooDeep {
+                    index,
+                    depth: depth[index],
+                    max: MAX_UI_DEPTH,
+                });
+            }
+            for &child in &self.nodes[index].children {
+                depth[child] = depth[index] + 1;
+                stack.push(child);
+            }
+        }
+        if let Some(index) = depth.iter().position(|&d| d == 0) {
+            return Err(UiDocumentError::Orphan { index });
+        }
+        Ok(())
+    }
+
+    /// Iterative three-color depth-first search over every node (reachable or not).
+    fn check_acyclic(&self) -> Result<(), UiDocumentError> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Mark {
+            New,
+            Active,
+            Done,
+        }
+        let mut mark = vec![Mark::New; self.nodes.len()];
+        for start in 0..self.nodes.len() {
+            if mark[start] != Mark::New {
+                continue;
+            }
+            // (node, next child position)
+            let mut stack = vec![(start, 0_usize)];
+            mark[start] = Mark::Active;
+            while let Some(top) = stack.last_mut() {
+                let (index, pos) = *top;
+                if let Some(&child) = self.nodes[index].children.get(pos) {
+                    top.1 += 1;
+                    match mark[child] {
+                        Mark::Active => return Err(UiDocumentError::Cycle { index: child }),
+                        Mark::New => {
+                            mark[child] = Mark::Active;
+                            stack.push((child, 0));
+                        }
+                        Mark::Done => {}
+                    }
+                } else {
+                    mark[index] = Mark::Done;
+                    stack.pop();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Find a node by id.
+    pub fn node_by_id(&self, id: &str) -> Option<(usize, &crate::abi::UiNode)> {
+        self.nodes.iter().enumerate().find(|(_, n)| n.id == id)
+    }
+}
+
+/// Why a [`GenLine`] was rejected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenLineError {
+    /// `text` contains a line break; generated lines are single lines.
+    LineBreak,
+    TooDeep {
+        depth: usize,
+        max: usize,
+    },
+    /// Span `span` is reversed, ends past the text, or splits a UTF-8 character.
+    BadSpan {
+        span: usize,
+        start: usize,
+        end: usize,
+        len: usize,
+    },
+}
+
+impl fmt::Display for GenLineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LineBreak => f.write_str("text contains a line break"),
+            Self::TooDeep { depth, max } => write!(f, "depth {depth} exceeds the limit {max}"),
+            Self::BadSpan {
+                span,
+                start,
+                end,
+                len,
+            } => write!(
+                f,
+                "span {span} [{start}, {end}) is not a valid UTF-8 byte range of a {len}-byte line"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for GenLineError {}
+
+impl GenLine {
+    /// Check that the text is one line, the depth is bounded, and every span is an
+    /// ordered byte range on UTF-8 character boundaries within `text`.
+    pub fn validate(&self) -> Result<(), GenLineError> {
+        if self.text.contains(['\n', '\r']) {
+            return Err(GenLineError::LineBreak);
+        }
+        if self.depth > MAX_LINE_DEPTH {
+            return Err(GenLineError::TooDeep {
+                depth: self.depth,
+                max: MAX_LINE_DEPTH,
+            });
+        }
+        let len = self.text.len();
+        for (span, s) in self.spans.iter().enumerate() {
+            let ok = s.start <= s.end
+                && s.end <= len
+                && self.text.is_char_boundary(s.start)
+                && self.text.is_char_boundary(s.end);
+            if !ok {
+                return Err(GenLineError::BadSpan {
+                    span,
+                    start: s.start,
+                    end: s.end,
+                    len,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Why a [`PluginView`] was rejected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewError {
+    TooManyLines { count: usize, max: usize },
+    Line { index: usize, error: GenLineError },
+    Panel(UiDocumentError),
+    EmptyKey,
+}
+
+impl fmt::Display for ViewError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooManyLines { count, max } => {
+                write!(f, "view has {count} lines; the limit is {max}")
+            }
+            Self::Line { index, error } => write!(f, "line {index}: {error}"),
+            Self::Panel(error) => write!(f, "panel: {error}"),
+            Self::EmptyKey => f.write_str("key map contains an empty key"),
+        }
+    }
+}
+
+impl std::error::Error for ViewError {}
+
+impl PluginView {
+    /// Validate every generated line, the panel, and the key map.
+    pub fn validate(&self) -> Result<(), ViewError> {
+        if self.lines.len() > MAX_GEN_LINES {
+            return Err(ViewError::TooManyLines {
+                count: self.lines.len(),
+                max: MAX_GEN_LINES,
+            });
+        }
+        for (index, line) in self.lines.iter().enumerate() {
+            line.validate()
+                .map_err(|error| ViewError::Line { index, error })?;
+        }
+        self.panel.validate().map_err(ViewError::Panel)?;
+        if self.keys.contains_key("") {
+            return Err(ViewError::EmptyKey);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::{Face, NodeKind, ProtoSpan, UiNode};
+
+    fn node(id: &str, children: &[usize]) -> UiNode {
+        UiNode {
+            children: children.to_vec(),
+            ..UiNode::new(id, NodeKind::Row)
+        }
+    }
+
+    fn doc(roots: &[usize], nodes: Vec<UiNode>) -> UiDocument {
+        UiDocument {
+            roots: roots.to_vec(),
+            nodes,
+        }
+    }
+
+    #[test]
+    fn accepts_a_valid_forest() {
+        let d = doc(
+            &[0, 3],
+            vec![
+                node("a", &[1, 2]),
+                node("b", &[]),
+                node("c", &[]),
+                node("d", &[]),
+            ],
+        );
+        assert_eq!(d.validate(), Ok(()));
+        assert_eq!(UiDocument::default().validate(), Ok(()));
+    }
+
+    #[test]
+    fn rejects_a_cycle() {
+        let d = doc(
+            &[0],
+            vec![node("a", &[1]), node("b", &[2]), node("c", &[1])],
+        );
+        assert_eq!(d.validate(), Err(UiDocumentError::Cycle { index: 1 }));
+    }
+
+    #[test]
+    fn rejects_a_self_loop_and_an_unreachable_cycle() {
+        let self_loop = doc(&[0], vec![node("a", &[0])]);
+        assert_eq!(
+            self_loop.validate(),
+            Err(UiDocumentError::Cycle { index: 0 })
+        );
+        let detached = doc(&[0], vec![node("a", &[]), node("b", &[2]), node("c", &[1])]);
+        assert_eq!(
+            detached.validate(),
+            Err(UiDocumentError::Cycle { index: 1 })
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_indices() {
+        let bad_child = doc(&[0], vec![node("a", &[5])]);
+        assert_eq!(
+            bad_child.validate(),
+            Err(UiDocumentError::InvalidChild {
+                parent: 0,
+                index: 5
+            })
+        );
+        let bad_root = doc(&[0, 2], vec![node("a", &[]), node("b", &[])]);
+        assert_eq!(
+            bad_root.validate(),
+            Err(UiDocumentError::InvalidRoot {
+                position: 1,
+                index: 2
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_and_empty_ids() {
+        let dup = doc(&[0, 1], vec![node("x", &[]), node("x", &[])]);
+        assert_eq!(
+            dup.validate(),
+            Err(UiDocumentError::DuplicateId {
+                id: "x".to_owned(),
+                first: 0,
+                second: 1
+            })
+        );
+        let empty = doc(&[0], vec![node("", &[])]);
+        assert_eq!(empty.validate(), Err(UiDocumentError::EmptyId { index: 0 }));
+    }
+
+    #[test]
+    fn rejects_shared_and_orphaned_nodes() {
+        let shared = doc(
+            &[0, 1],
+            vec![node("a", &[2]), node("b", &[2]), node("c", &[])],
+        );
+        assert_eq!(
+            shared.validate(),
+            Err(UiDocumentError::SharedNode { index: 2 })
+        );
+        let root_and_child = doc(&[0, 1], vec![node("a", &[1]), node("b", &[])]);
+        assert_eq!(
+            root_and_child.validate(),
+            Err(UiDocumentError::SharedNode { index: 1 })
+        );
+        let orphan = doc(&[0], vec![node("a", &[]), node("b", &[])]);
+        assert_eq!(orphan.validate(), Err(UiDocumentError::Orphan { index: 1 }));
+    }
+
+    fn chain(len: usize) -> UiDocument {
+        let nodes = (0..len)
+            .map(|i| {
+                let children = if i + 1 < len { vec![i + 1] } else { Vec::new() };
+                node(&format!("n{i}"), &children)
+            })
+            .collect();
+        doc(&[0], nodes)
+    }
+
+    #[test]
+    fn enforces_the_depth_limit() {
+        assert_eq!(chain(MAX_UI_DEPTH).validate(), Ok(()));
+        assert_eq!(
+            chain(MAX_UI_DEPTH + 1).validate(),
+            Err(UiDocumentError::TooDeep {
+                index: MAX_UI_DEPTH,
+                depth: MAX_UI_DEPTH + 1,
+                max: MAX_UI_DEPTH
+            })
+        );
+    }
+
+    #[test]
+    fn enforces_the_node_limit() {
+        let nodes: Vec<UiNode> = (0..=MAX_UI_NODES)
+            .map(|i| node(&format!("n{i}"), &[]))
+            .collect();
+        let roots: Vec<usize> = (0..nodes.len()).collect();
+        assert_eq!(
+            doc(&roots, nodes).validate(),
+            Err(UiDocumentError::TooManyNodes {
+                count: MAX_UI_NODES + 1,
+                max: MAX_UI_NODES
+            })
+        );
+    }
+
+    #[test]
+    fn checks_gen_line_spans_and_text() {
+        let mut line = GenLine {
+            text: "fn grüße".to_owned(),
+            spans: vec![ProtoSpan {
+                start: 0,
+                end: 2,
+                face: Face::Keyword,
+            }],
+            ..GenLine::default()
+        };
+        assert_eq!(line.validate(), Ok(()));
+        // `ü` is two bytes starting at offset 5; ending at 6 splits it.
+        line.spans.push(ProtoSpan {
+            start: 3,
+            end: 6,
+            face: Face::Default,
+        });
+        assert!(matches!(
+            line.validate(),
+            Err(GenLineError::BadSpan { span: 1, .. })
+        ));
+        line.spans.truncate(1);
+        line.spans.push(ProtoSpan {
+            start: 4,
+            end: 3,
+            face: Face::Default,
+        });
+        assert!(matches!(
+            line.validate(),
+            Err(GenLineError::BadSpan { span: 1, .. })
+        ));
+        line.spans.truncate(1);
+        line.text.push('\n');
+        assert_eq!(line.validate(), Err(GenLineError::LineBreak));
+    }
+
+    #[test]
+    fn view_validation_reports_the_failing_line() {
+        let view = PluginView {
+            lines: vec![
+                GenLine::default(),
+                GenLine {
+                    depth: MAX_LINE_DEPTH + 1,
+                    ..GenLine::default()
+                },
+            ],
+            ..PluginView::default()
+        };
+        assert_eq!(
+            view.validate(),
+            Err(ViewError::Line {
+                index: 1,
+                error: GenLineError::TooDeep {
+                    depth: MAX_LINE_DEPTH + 1,
+                    max: MAX_LINE_DEPTH
+                }
+            })
+        );
+    }
+}

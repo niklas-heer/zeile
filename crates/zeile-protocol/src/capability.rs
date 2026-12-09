@@ -1,0 +1,305 @@
+//! Plain-English capability descriptions for every `editor.*` extern.
+//!
+//! The host computes `morrow::export_reaches` for each plugin export, folds the result
+//! into a [`CapabilitySummary`], shows [`CapabilitySummary::describe`] on first load, and
+//! re-prompts only when [`CapabilitySummary::added_since`] is non-empty.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use morrow::{Program, export_reaches};
+use serde::{Deserialize, Serialize};
+
+/// Coarse permission category shown to the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum CapabilityKind {
+    /// Read the active buffer's text, path, kind, and cursor.
+    ReadBuffer,
+    /// Read derived workspace data: symbols, diagnostics, git status and diffs.
+    ReadWorkspaceMetadata,
+    /// Move the cursor, open files, switch projections, or show status messages.
+    Navigate,
+    /// Change buffer text.
+    EditBuffer,
+    /// Change the git index or create commits.
+    GitMutate,
+    /// Queue slow background work.
+    AsyncWork,
+}
+
+impl CapabilityKind {
+    pub const ALL: [Self; 6] = [
+        Self::ReadBuffer,
+        Self::ReadWorkspaceMetadata,
+        Self::Navigate,
+        Self::EditBuffer,
+        Self::GitMutate,
+        Self::AsyncWork,
+    ];
+
+    /// Whether this capability changes editor or repository state.
+    pub const fn is_write(self) -> bool {
+        matches!(
+            self,
+            Self::Navigate | Self::EditBuffer | Self::GitMutate | Self::AsyncWork
+        )
+    }
+
+    /// Short label for a permission prompt.
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::ReadBuffer => "Read the open file",
+            Self::ReadWorkspaceMetadata => "Read workspace information",
+            Self::Navigate => "Move around the editor",
+            Self::EditBuffer => "Edit files",
+            Self::GitMutate => "Change git",
+            Self::AsyncWork => "Run background work",
+        }
+    }
+
+    /// One-sentence explanation for a permission prompt.
+    pub const fn plain_english(self) -> &'static str {
+        match self {
+            Self::ReadBuffer => {
+                "Can read the text, path, and cursor position of the file you are editing."
+            }
+            Self::ReadWorkspaceMetadata => {
+                "Can read symbols, diagnostics, git status, and diffs that Zeile has already computed."
+            }
+            Self::Navigate => {
+                "Can move your cursor, open files, switch views, and show status messages."
+            }
+            Self::EditBuffer => "Can propose changes to the text of open files.",
+            Self::GitMutate => "Can stage, unstage, and commit changes in your git repository.",
+            Self::AsyncWork => {
+                "Can ask Zeile to run slow work, such as refreshing git status, in the background."
+            }
+        }
+    }
+}
+
+impl fmt::Display for CapabilityKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.title())
+    }
+}
+
+/// One `editor.*` extern and what it lets a plugin do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExternCapability {
+    /// Qualified name as reported by `export_reaches`, such as `editor.git_stage`.
+    pub name: &'static str,
+    pub kind: CapabilityKind,
+    /// What the call does, phrased to follow "Can ...".
+    pub description: &'static str,
+}
+
+const fn ext(
+    name: &'static str,
+    kind: CapabilityKind,
+    description: &'static str,
+) -> ExternCapability {
+    ExternCapability {
+        name,
+        kind,
+        description,
+    }
+}
+
+/// Every extern declared in `editor.mr`, in declaration order.
+pub const EDITOR_EXTERNS: &[ExternCapability] = &[
+    ext(
+        "editor.buffer_id",
+        CapabilityKind::ReadBuffer,
+        "identify the open file",
+    ),
+    ext(
+        "editor.buffer_kind",
+        CapabilityKind::ReadBuffer,
+        "see whether the open file is code or Markdown",
+    ),
+    ext(
+        "editor.buffer_path",
+        CapabilityKind::ReadBuffer,
+        "read the path of the open file",
+    ),
+    ext(
+        "editor.line_count",
+        CapabilityKind::ReadBuffer,
+        "count the lines of the open file",
+    ),
+    ext(
+        "editor.cursor_line",
+        CapabilityKind::ReadBuffer,
+        "see which line your cursor is on",
+    ),
+    ext(
+        "editor.line_text",
+        CapabilityKind::ReadBuffer,
+        "read lines of the open file",
+    ),
+    ext(
+        "editor.symbols_json",
+        CapabilityKind::ReadWorkspaceMetadata,
+        "read the symbols of the open file",
+    ),
+    ext(
+        "editor.diagnostics_json",
+        CapabilityKind::ReadWorkspaceMetadata,
+        "read errors and warnings",
+    ),
+    ext(
+        "editor.git_status_json",
+        CapabilityKind::ReadWorkspaceMetadata,
+        "read git status",
+    ),
+    ext(
+        "editor.git_diff_json",
+        CapabilityKind::ReadWorkspaceMetadata,
+        "read git diffs",
+    ),
+    ext(
+        "editor.propose_edit",
+        CapabilityKind::EditBuffer,
+        "change the text of open files",
+    ),
+    ext(
+        "editor.jump_to",
+        CapabilityKind::Navigate,
+        "move the cursor to a line",
+    ),
+    ext("editor.open_file", CapabilityKind::Navigate, "open files"),
+    ext(
+        "editor.switch_projection",
+        CapabilityKind::Navigate,
+        "switch between code and Markdown views",
+    ),
+    ext(
+        "editor.set_status",
+        CapabilityKind::Navigate,
+        "show status messages",
+    ),
+    ext(
+        "editor.request_work",
+        CapabilityKind::AsyncWork,
+        "queue background work",
+    ),
+    ext(
+        "editor.git_stage",
+        CapabilityKind::GitMutate,
+        "stage files in git",
+    ),
+    ext(
+        "editor.git_unstage",
+        CapabilityKind::GitMutate,
+        "unstage files in git",
+    ),
+    ext(
+        "editor.git_commit",
+        CapabilityKind::GitMutate,
+        "create git commits",
+    ),
+];
+
+/// Look up a qualified extern name.
+pub fn capability_of(extern_name: &str) -> Option<&'static ExternCapability> {
+    EDITOR_EXTERNS.iter().find(|c| c.name == extern_name)
+}
+
+/// Union of the externs a set of exports can reach, grouped by capability.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CapabilitySummary {
+    pub kinds: BTreeSet<CapabilityKind>,
+    /// Known `editor.*` externs that are reachable.
+    pub externs: BTreeSet<String>,
+    /// Reachable externs outside this ABI. Hosts must refuse to load such a plugin.
+    pub unknown: BTreeSet<String>,
+}
+
+impl CapabilitySummary {
+    /// Build a summary from qualified extern names, as returned by `export_reaches`.
+    pub fn from_reaches<I, S>(names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut out = Self::default();
+        for name in names {
+            let name = name.as_ref();
+            match capability_of(name) {
+                Some(cap) => {
+                    out.kinds.insert(cap.kind);
+                    out.externs.insert(name.to_owned());
+                }
+                None => {
+                    out.unknown.insert(name.to_owned());
+                }
+            }
+        }
+        out
+    }
+
+    /// Union of `export_reaches` over `exports`; exports the program lacks are skipped.
+    pub fn for_exports(program: &Program, exports: &[&str]) -> Self {
+        Self::from_reaches(
+            exports
+                .iter()
+                .filter_map(|export| export_reaches(program, export))
+                .flatten(),
+        )
+    }
+
+    /// No reachable host calls at all (required for `config.mr`).
+    pub fn is_pure(&self) -> bool {
+        self.externs.is_empty() && self.unknown.is_empty()
+    }
+
+    pub fn has(&self, kind: CapabilityKind) -> bool {
+        self.kinds.contains(&kind)
+    }
+
+    /// Whether the qualified extern `name` is reachable.
+    pub fn reaches(&self, name: &str) -> bool {
+        self.externs.contains(name) || self.unknown.contains(name)
+    }
+
+    /// Externs reachable now that were not reachable in `previous` (lockfile growth).
+    pub fn added_since(&self, previous: &Self) -> BTreeSet<String> {
+        self.externs
+            .iter()
+            .chain(&self.unknown)
+            .filter(|name| !previous.reaches(name))
+            .cloned()
+            .collect()
+    }
+
+    /// Plain-English lines for a permission prompt, one per capability kind, such as
+    /// `"Change git: can stage files in git, unstage files in git (editor.git_stage, editor.git_unstage)"`.
+    pub fn describe(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for kind in CapabilityKind::ALL {
+            let members: Vec<&ExternCapability> = EDITOR_EXTERNS
+                .iter()
+                .filter(|c| c.kind == kind && self.externs.contains(c.name))
+                .collect();
+            if members.is_empty() {
+                continue;
+            }
+            let what: Vec<&str> = members.iter().map(|c| c.description).collect();
+            let names: Vec<&str> = members.iter().map(|c| c.name).collect();
+            lines.push(format!(
+                "{}: can {} ({})",
+                kind.title(),
+                what.join(", "),
+                names.join(", ")
+            ));
+        }
+        for name in &self.unknown {
+            lines.push(format!("Unknown host call: {name}"));
+        }
+        if lines.is_empty() {
+            lines.push("No access: this code cannot call into the editor.".to_owned());
+        }
+        lines
+    }
+}

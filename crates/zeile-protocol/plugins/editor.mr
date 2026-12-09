@@ -1,0 +1,267 @@
+/// Zeile editor host interface, ABI version 1.
+///
+/// Every plugin and `config.mr` imports this module as `editor`. Hosts must add it to the
+/// `SourceSet` under exactly that name, because record and enum values cross the boundary
+/// with module-qualified type names (`editor.Action`, `editor.Face`, ...).
+///
+/// Capability truth: every read and every write a plugin can perform is an `extern fn`
+/// below, so `morrow::export_reaches` reports exactly what each export may do. Writes are
+/// transactional: the host queues them while an export runs and commits them only when
+/// the export finishes without a trap or cancellation.
+
+/// Version of this interface. Bump on any incompatible change to the declarations below.
+pub const ABI_VERSION = 1
+
+// ---------------------------------------------------------------------------------------
+// Presentation
+// ---------------------------------------------------------------------------------------
+
+/// Semantic text style. The host theme maps each face to concrete colors.
+pub enum Face {
+    Default,
+    Muted,
+    Accent,
+    Success,
+    Warning,
+    Error,
+    Keyword,
+    Heading,
+    DiffAdd,
+    DiffDel,
+    Code,
+}
+
+/// A named plugin command with two optional arguments.
+///
+/// Cursor-target rule: when a key from `PluginView.keys` fires and its bound action has
+/// `int_arg == 0` and `text_arg == ""`, the host copies both arguments from the `action`
+/// of the generated line under the cursor (if that line has one) before dispatching
+/// `Event::Action`. Bindings with explicit arguments are dispatched unchanged.
+pub record Action {
+    name: String,
+    int_arg: Int = 0,
+    text_arg: String = "",
+}
+
+/// Input delivered to a plugin's `update` export.
+pub enum Event {
+    /// A button, a generated line, or a key binding was activated.
+    Action(Action),
+    /// A key with no binding in `PluginView.keys` was pressed while the plugin had focus.
+    Key(String),
+    /// The buffer with this id changed (new revision available through the read externs).
+    BufferChanged(Int),
+    /// Async work finished: `(request id, reply payload JSON)`.
+    WorkDone(String, String),
+}
+
+/// Styled range over a generated line, as UTF-8 byte offsets `[start, end)` into `text`.
+pub record Span {
+    start: Int,
+    end: Int,
+    face: Face,
+}
+
+/// One line of a generated read-only text buffer (the Magit model). All modal motions,
+/// search, and yank work on `text`; `Enter` activates `action`.
+pub record GenLine {
+    text: String,
+    spans: List<Span> = [],
+    depth: Int = 0,
+    section: String = "",
+    action: Option<Action> = None,
+}
+
+pub enum NodeKind {
+    Header,
+    Section,
+    Row,
+    Col,
+    Text,
+    Metric,
+    Button,
+    Badge,
+    Divider,
+}
+
+/// Node of a flat-arena panel. `children` are indices into `UiDocument.nodes`.
+pub record UiNode {
+    id: String,
+    kind: NodeKind,
+    children: List<Int> = [],
+    text: String = "",
+    detail: String = "",
+    face: Face = Face::Default,
+    active: Bool = false,
+    action: Option<Action> = None,
+}
+
+/// Structured panel: a forest over a flat node arena. Hosts reject documents with
+/// duplicate ids, invalid indices, cycles, shared or orphaned nodes, depth above 32, or
+/// more than 4096 nodes.
+pub record UiDocument {
+    roots: List<Int> = [],
+    nodes: List<UiNode> = [],
+}
+
+/// Everything a plugin shows: a generated text buffer, an optional structured panel, and
+/// buffer-local key bindings.
+pub record PluginView {
+    title: String = "",
+    mode_name: String = "",
+    lines: List<GenLine> = [],
+    panel: UiDocument = UiDocument(),
+    keys: Map<String, Action> = [:],
+}
+
+// ---------------------------------------------------------------------------------------
+// Plugin state and async work
+// ---------------------------------------------------------------------------------------
+
+/// Opaque, versioned plugin state. Plugins encode their own record with `to_json()` and
+/// decode it with `parse_json()`; the host stores it and passes it back unchanged.
+pub record StateEnvelope {
+    version: Int = 1,
+    json: String = "{}",
+}
+
+pub record WorkRequest {
+    id: String,
+    kind: String,
+    payload_json: String = "{}",
+}
+
+pub record WorkReply {
+    id: String,
+    ok: Bool = true,
+    payload_json: String = "{}",
+}
+
+// ---------------------------------------------------------------------------------------
+// JSON payloads returned by the workspace metadata externs
+// ---------------------------------------------------------------------------------------
+
+/// Element of `symbols_json()`: zero-based `line`, nesting `depth` (0 = top level).
+pub record SymbolInfo {
+    name: String,
+    kind: String,
+    line: Int,
+    depth: Int,
+}
+
+/// Element of `diagnostics_json()`. `severity` is `"error"`, `"warning"`, `"info"`, or
+/// `"hint"`; `line` and `col` are zero-based.
+pub record DiagnosticInfo {
+    path: String,
+    line: Int,
+    col: Int,
+    severity: String,
+    message: String,
+    source: String,
+}
+
+/// Element of `git_status_json()`. `status` is `"modified"`, `"added"`, `"deleted"`,
+/// `"renamed"`, or `"untracked"`.
+pub record GitStatusEntry {
+    path: String,
+    staged: Bool,
+    unstaged: Bool,
+    status: String,
+}
+
+/// Result of `git_diff_json(path)`: unified diff lines without trailing newlines.
+pub record GitDiff {
+    path: String,
+    lines: List<String>,
+}
+
+// ---------------------------------------------------------------------------------------
+// User configuration (`config.mr` must stay pure: zero reachable externs)
+// ---------------------------------------------------------------------------------------
+
+pub record EditorConfig {
+    theme: String = "dark",
+    font_size: Int = 14,
+    line_height_pct: Int = 140,
+    tab_width: Int = 4,
+    show_line_numbers: Bool = true,
+    markdown_live_conceal: Bool = true,
+    keybindings: Map<String, String> = [:],
+    plugins: List<String> = ["outline", "diagnostics", "git_status"],
+}
+
+// ---------------------------------------------------------------------------------------
+// Read externs (capabilities: ReadBuffer, ReadWorkspaceMetadata)
+// ---------------------------------------------------------------------------------------
+
+/// Id of the active text buffer.
+pub extern fn buffer_id() -> Int
+
+/// Active buffer kind: `"code"` or `"markdown"`.
+pub extern fn buffer_kind() -> String
+
+/// Workspace-relative path of the active buffer, or `""` for an unsaved buffer.
+pub extern fn buffer_path() -> String
+
+/// Line count of the active buffer.
+pub extern fn line_count() -> Int
+
+/// Zero-based cursor line in the active buffer.
+pub extern fn cursor_line() -> Int
+
+/// Text of zero-based line `index` without its line ending, or `None` when out of range.
+pub extern fn line_text(index: Int) -> Option<String>
+
+/// JSON `List<SymbolInfo>` for the active buffer from the revision-cached symbol worker,
+/// or `""` / `"[]"` when no symbols are available yet.
+pub extern fn symbols_json() -> String
+
+/// JSON `List<DiagnosticInfo>` for the whole workspace.
+pub extern fn diagnostics_json() -> String
+
+/// JSON `List<GitStatusEntry>` from the last `git status` refresh.
+pub extern fn git_status_json() -> String
+
+/// JSON `GitDiff` for `path` from the last refresh, or `""` when unavailable.
+pub extern fn git_diff_json(path: String) -> String
+
+// ---------------------------------------------------------------------------------------
+// Transactional write externs (capabilities: EditBuffer, Navigate, GitMutate, AsyncWork)
+// ---------------------------------------------------------------------------------------
+
+/// Propose replacing bytes `[start_byte, end_byte)` of buffer `buffer_id` with `insert`.
+/// Returns `false` when the host rejects the range.
+pub extern fn propose_edit(buffer_id: Int, start_byte: Int, end_byte: Int, insert: String) -> Bool
+
+/// Move the cursor to zero-based `line` of `path` (opening it if needed).
+pub extern fn jump_to(path: String, line: Int) -> Bool
+
+/// Open `path` in the focused pane.
+pub extern fn open_file(path: String) -> Bool
+
+/// Switch the focused pane's projection: `"code"`, `"markdown"`, or `"raw"`.
+pub extern fn switch_projection(kind: String) -> Bool
+
+/// Show `msg` in the status line.
+pub extern fn set_status(msg: String) -> Bool
+
+/// Queue slow work (git, file I/O) for the plugin's `work` export; the reply arrives later
+/// as `Event::WorkDone`.
+pub extern fn request_work(req: WorkRequest) -> Bool
+
+/// Stage `path` in the git index.
+pub extern fn git_stage(path: String) -> Bool
+
+/// Unstage `path` from the git index.
+pub extern fn git_unstage(path: String) -> Bool
+
+/// Commit the staged changes with `message`.
+pub extern fn git_commit(message: String) -> Bool
+
+// ---------------------------------------------------------------------------------------
+// Plugin contract (checked by `morrow bindgen`; emits no code)
+// ---------------------------------------------------------------------------------------
+
+expect pub fn init() -> StateEnvelope
+expect pub fn update(state: StateEnvelope, ev: Event) -> StateEnvelope
+expect pub fn view(state: StateEnvelope) -> PluginView

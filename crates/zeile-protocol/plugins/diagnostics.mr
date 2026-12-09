@@ -1,0 +1,330 @@
+import editor
+
+/// Diagnostics: workspace errors and warnings grouped by file, as a generated buffer with
+/// clickable lines and a severity filter panel.
+///
+/// Capabilities: reads the diagnostics index; its only write is `editor.jump_to`.
+
+/// Upper bound for rendered diagnostics.
+const MAX_ITEMS = 500
+
+record DiagState {
+    filter: String,
+}
+
+// --- State ------------------------------------------------------------------------------
+
+fn is_filter(f: String) -> Bool {
+    f == "all" || f == "errors" || f == "warnings"
+}
+
+fn default_state() -> DiagState {
+    DiagState(filter: "all")
+}
+
+fn encode(st: DiagState) -> editor.StateEnvelope {
+    editor.StateEnvelope(version: 1, json: st.to_json())
+}
+
+fn decode(env: editor.StateEnvelope) -> DiagState {
+    let parsed: Result<DiagState, String> = env.json.parse_json()
+    match parsed {
+        Ok(st) => if is_filter(st.filter) { st } else { default_state() },
+        Err(_) => default_state(),
+    }
+}
+
+pub fn init() -> editor.StateEnvelope {
+    encode(default_state())
+}
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    let st = decode(state)
+    match ev {
+        editor.Event::Action(a) => apply_action(st, a),
+        _ => encode(st),
+    }
+}
+
+fn apply_action(st: DiagState, a: editor.Action) -> editor.StateEnvelope {
+    match a.name {
+        "filter" => if is_filter(a.text_arg) { encode(DiagState(filter: a.text_arg)) } else { encode(st) },
+        "jump" => {
+            if !a.text_arg.is_empty() {
+                let _ = editor.jump_to(a.text_arg, a.int_arg)
+            }
+            encode(st)
+        },
+        _ => encode(st),
+    }
+}
+
+// --- Data -------------------------------------------------------------------------------
+
+fn host_diagnostics() -> List<editor.DiagnosticInfo> {
+    let raw = editor.diagnostics_json()
+    if raw.trim().is_empty() {
+        return []
+    }
+    let parsed: Result<List<editor.DiagnosticInfo>, String> = raw.parse_json()
+    match parsed {
+        Ok(list) => list,
+        Err(_) => [],
+    }
+}
+
+fn keep(filter: String, d: editor.DiagnosticInfo) -> Bool {
+    match filter {
+        "errors" => d.severity == "error",
+        "warnings" => d.severity == "warning",
+        _ => true,
+    }
+}
+
+fn severity_face(severity: String) -> editor.Face {
+    match severity {
+        "error" => editor.Face::Error,
+        "warning" => editor.Face::Warning,
+        "info" => editor.Face::Accent,
+        _ => editor.Face::Muted,
+    }
+}
+
+fn severity_tag(severity: String) -> String {
+    match severity {
+        "error" => "E",
+        "warning" => "W",
+        "info" => "I",
+        _ => "H",
+    }
+}
+
+fn severity_rank(severity: String) -> Int {
+    match severity {
+        "error" => 0,
+        "warning" => 1,
+        "info" => 2,
+        _ => 3,
+    }
+}
+
+/// Zero-pad `n` to ten digits so string keys sort numerically.
+fn pad(n: Int) -> String {
+    let s = n.max(0).to_string()
+    let mut out = ""
+    let mut i = s.byte_len()
+    while i < 10 {
+        out = out + "0"
+        i = i + 1
+    }
+    out + s
+}
+
+fn sort_key(d: editor.DiagnosticInfo) -> String {
+    d.path + "\n" + pad(d.line) + ":" + pad(d.col) + ":" + severity_rank(d.severity).to_string()
+}
+
+fn count(list: List<editor.DiagnosticInfo>, severity: String) -> Int {
+    list.filter(|d| d.severity == severity).len()
+}
+
+// --- Rendering --------------------------------------------------------------------------
+
+fn styled(text: String, face: editor.Face) -> editor.GenLine {
+    editor.GenLine(text: text, spans: [editor.Span(start: 0, end: text.byte_len(), face: face)])
+}
+
+fn plural(n: Int, word: String) -> String {
+    if n == 1 { "1 " + word } else { n.to_string() + " " + word + "s" }
+}
+
+fn diag_line(d: editor.DiagnosticInfo) -> editor.GenLine {
+    let tag = severity_tag(d.severity)
+    let loc = (d.line + 1).to_string() + ":" + (d.col + 1).to_string()
+    let src = if d.source.is_empty() { "" } else { "  [" + d.source + "]" }
+    let text = "  " + tag + " " + loc + "  " + d.message + src
+    let loc_start = 2 + tag.byte_len() + 1
+    let loc_end = loc_start + loc.byte_len()
+    let msg_end = loc_end + 2 + d.message.byte_len()
+    let mut spans = [
+        editor.Span(start: 2, end: 2 + tag.byte_len(), face: severity_face(d.severity)),
+        editor.Span(start: loc_start, end: loc_end, face: editor.Face::Muted),
+    ]
+    if msg_end < text.byte_len() {
+        spans.push(editor.Span(start: msg_end, end: text.byte_len(), face: editor.Face::Muted))
+    }
+    editor.GenLine(
+        text: text,
+        spans: spans,
+        depth: 1,
+        section: d.path,
+        action: Some(editor.Action(name: "jump", int_arg: d.line, text_arg: d.path)),
+    )
+}
+
+fn filter_button(id: String, label: String, value: String, filter: String) -> editor.UiNode {
+    editor.UiNode(
+        id: id,
+        kind: editor.NodeKind::Button,
+        text: label,
+        active: filter == value,
+        face: if filter == value { editor.Face::Accent } else { editor.Face::Default },
+        action: Some(editor.Action(name: "filter", text_arg: value)),
+    )
+}
+
+fn filter_action(value: String) -> editor.Action {
+    editor.Action(name: "filter", text_arg: value)
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    let st = decode(state)
+    let all = host_diagnostics()
+    let errors = count(all, "error")
+    let warnings = count(all, "warning")
+    let shown = all
+        .filter(|d| keep(st.filter, d))
+        .sort_by_key(|d| sort_key(d))
+        .slice(0, MAX_ITEMS)
+
+    let summary = "Diagnostics: " + plural(errors, "error") + ", " + plural(warnings, "warning")
+    let mut lines = [styled(summary, editor.Face::Heading)]
+    let mut current = ""
+    let mut first = true
+    for d in shown {
+        if first || d.path != current {
+            let head = styled(d.path, editor.Face::Keyword)
+            lines.push(editor.GenLine(..head, section: d.path))
+            current = d.path
+            first = false
+        }
+        lines.push(diag_line(d))
+    }
+    if shown.is_empty() {
+        lines.push(styled("  No diagnostics", editor.Face::Success))
+    }
+
+    let panel = editor.UiDocument(
+        roots: [0, 1, 5],
+        nodes: [
+            editor.UiNode(
+                id: "diagnostics.header",
+                kind: editor.NodeKind::Header,
+                text: "Diagnostics",
+                detail: st.filter,
+                face: editor.Face::Accent,
+            ),
+            editor.UiNode(id: "diagnostics.filters", kind: editor.NodeKind::Row, children: [2, 3, 4]),
+            filter_button("diagnostics.filter.all", "All", "all", st.filter),
+            filter_button("diagnostics.filter.errors", "Errors", "errors", st.filter),
+            filter_button("diagnostics.filter.warnings", "Warnings", "warnings", st.filter),
+            editor.UiNode(id: "diagnostics.counts", kind: editor.NodeKind::Row, children: [6, 7]),
+            editor.UiNode(
+                id: "diagnostics.count.errors",
+                kind: editor.NodeKind::Badge,
+                text: errors.to_string(),
+                detail: "errors",
+                face: if errors > 0 { editor.Face::Error } else { editor.Face::Muted },
+            ),
+            editor.UiNode(
+                id: "diagnostics.count.warnings",
+                kind: editor.NodeKind::Badge,
+                text: warnings.to_string(),
+                detail: "warnings",
+                face: if warnings > 0 { editor.Face::Warning } else { editor.Face::Muted },
+            ),
+        ],
+    )
+
+    editor.PluginView(
+        title: "Diagnostics",
+        mode_name: "diagnostics",
+        lines: lines,
+        panel: panel,
+        keys: ["a": filter_action("all"), "e": filter_action("errors"), "w": filter_action("warnings")],
+    )
+}
+
+// --- Tests ------------------------------------------------------------------------------
+
+const SAMPLE = r#"[
+    {"path":"src/b.rs","line":4,"col":0,"severity":"warning","message":"unused variable `x`","source":"rustc"},
+    {"path":"src/a.rs","line":20,"col":8,"severity":"error","message":"mismatched types","source":"rustc"},
+    {"path":"src/a.rs","line":2,"col":1,"severity":"hint","message":"consider `let`","source":""},
+    {"path":"src/b.rs","line":9,"col":3,"severity":"error","message":"cannot find value","source":"rustc"}
+]"#
+
+fn state_of(filter: String) -> editor.StateEnvelope {
+    encode(DiagState(filter: filter))
+}
+
+fn filter_of(env: editor.StateEnvelope) -> String {
+    decode(env).filter
+}
+
+test "init and filter actions round-trip through the state envelope" {
+    assert_eq(filter_of(init()), "all")
+    let errs = update(init(), editor.Event::Action(editor.Action(name: "filter", text_arg: "errors")))
+    assert_eq(filter_of(errs), "errors")
+    let bogus = update(errs, editor.Event::Action(editor.Action(name: "filter", text_arg: "fatal")))
+    assert_eq(filter_of(bogus), "errors")
+}
+
+test "jump actions call editor.jump_to with the diagnostic's path and line" {
+    mock editor.jump_to = |path, line| {
+        assert_eq(path, "src/b.rs")
+        assert_eq(line, 9)
+        true
+    }
+    let st = state_of("warnings")
+    assert_eq(update(st, editor.Event::Action(editor.Action(name: "jump", int_arg: 9, text_arg: "src/b.rs"))), st)
+}
+
+test "view groups diagnostics by file in path and line order" {
+    mock editor.diagnostics_json = || SAMPLE
+    let v = view(init())
+    assert_eq(v.title, "Diagnostics")
+    assert_eq(v.lines.map(|l| l.text), [
+        "Diagnostics: 2 errors, 1 warning",
+        "src/a.rs",
+        "  H 3:2  consider `let`",
+        "  E 21:9  mismatched types  [rustc]",
+        "src/b.rs",
+        "  W 5:1  unused variable `x`  [rustc]",
+        "  E 10:4  cannot find value  [rustc]",
+    ])
+    assert_eq(v.lines[3].action, Some(editor.Action(name: "jump", int_arg: 20, text_arg: "src/a.rs")))
+    assert_eq(v.lines[3].spans[0], editor.Span(start: 2, end: 3, face: editor.Face::Error))
+    assert_eq(v.lines[3].spans[1], editor.Span(start: 4, end: 8, face: editor.Face::Muted))
+    assert_eq(v.lines[2].spans.len(), 2)
+    assert_eq(v.lines[5].spans[0].face, editor.Face::Warning)
+    assert_eq(v.lines[1].action, None)
+}
+
+test "severity filters keep only matching diagnostics" {
+    mock editor.diagnostics_json = || SAMPLE
+    let errors = view(state_of("errors")).lines.filter(|l| l.action.is_some())
+    assert_eq(errors.len(), 2)
+    assert(errors.all(|l| l.spans[0].face == editor.Face::Error))
+    let warnings = view(state_of("warnings")).lines.filter(|l| l.action.is_some())
+    assert_eq(warnings.map(|l| l.section), ["src/b.rs"])
+}
+
+test "empty or malformed diagnostics render a clean state" {
+    mock editor.diagnostics_json = || "{oops"
+    let v = view(init())
+    assert_eq(v.lines.map(|l| l.text), ["Diagnostics: 0 errors, 0 warnings", "  No diagnostics"])
+    assert_eq(v.panel.nodes[6].face, editor.Face::Muted)
+}
+
+test "panel shows filter buttons and severity badges" {
+    mock editor.diagnostics_json = || SAMPLE
+    let v = view(state_of("errors"))
+    assert_eq(v.panel.roots, [0, 1, 5])
+    let buttons = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Button)
+    assert_eq(buttons.map(|n| n.active), [false, true, false])
+    let badges = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Badge)
+    assert_eq(badges.map(|n| n.text), ["2", "1"])
+    assert_eq(badges.map(|n| n.face), [editor.Face::Error, editor.Face::Warning])
+    assert_eq(v.keys.get("e"), Some(editor.Action(name: "filter", text_arg: "errors")))
+}

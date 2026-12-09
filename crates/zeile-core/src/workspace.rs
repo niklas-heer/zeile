@@ -1,0 +1,1382 @@
+//! Buffers, panes, split layout, and the workspace that holds them.
+//!
+//! Commands that act on a workspace live in [`crate::modal`]
+//! (`Workspace::execute_command` and `Workspace::handle_key`).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::document::{DiskState, DocumentText, LanguageId, LoadError, SaveError, SaveReport};
+use crate::modal::{Keymap, Mode};
+use crate::pos::{BufferId, ByteOffset, LineIdx, PaneId, Revision, SelectionRange, SelectionSet};
+use crate::transaction::{
+    ChangeSet, ChangeSetError, HistoryReplay, Transaction, TransactionError, TreeSitterEdit,
+    UndoHistory,
+};
+
+// ----- text documents -------------------------------------------------------
+
+/// What applying a transaction produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedTransaction {
+    /// The document revision after the change.
+    pub revision: Revision,
+    /// The selection after the change.
+    pub selection: SelectionSet,
+    /// The applied changes; map other views through them.
+    pub changes: ChangeSet,
+    pub syntax_edits: Vec<TreeSitterEdit>,
+}
+
+/// An editable file-backed (or scratch) document with revision and history.
+#[derive(Debug, Clone)]
+pub struct TextDocument {
+    text: DocumentText,
+    language: LanguageId,
+    revision: Revision,
+    saved_revision: Revision,
+    history: UndoHistory,
+    pending_syntax_edits: Vec<TreeSitterEdit>,
+}
+
+impl Default for TextDocument {
+    fn default() -> Self {
+        Self::new(DocumentText::new())
+    }
+}
+
+impl TextDocument {
+    /// Wraps text; the language comes from its path, if any.
+    #[must_use]
+    pub fn new(text: DocumentText) -> Self {
+        let language = text.path().map(LanguageId::from_path).unwrap_or_default();
+        Self {
+            text,
+            language,
+            revision: Revision(0),
+            saved_revision: Revision(0),
+            history: UndoHistory::new(),
+            pending_syntax_edits: Vec::new(),
+        }
+    }
+
+    /// Loads a file.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, LoadError> {
+        Ok(Self::new(DocumentText::load(path)?))
+    }
+
+    #[must_use]
+    pub fn text(&self) -> &DocumentText {
+        &self.text
+    }
+
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        self.text.path()
+    }
+
+    #[must_use]
+    pub fn language(&self) -> LanguageId {
+        self.language
+    }
+
+    pub fn set_language(&mut self, language: LanguageId) {
+        self.language = language;
+    }
+
+    #[must_use]
+    pub fn revision(&self) -> Revision {
+        self.revision
+    }
+
+    /// True when the document changed since it was loaded or last saved.
+    #[must_use]
+    pub fn is_modified(&self) -> bool {
+        self.revision != self.saved_revision
+    }
+
+    #[must_use]
+    pub fn history(&self) -> &UndoHistory {
+        &self.history
+    }
+
+    pub fn begin_undo_group(&mut self) {
+        self.history.begin_group();
+    }
+
+    pub fn end_undo_group(&mut self) {
+        self.history.end_group();
+    }
+
+    /// Applies a transaction and records it for undo. `selection_before` is the
+    /// editing view's selection; it is mapped through the changes when the
+    /// transaction carries no explicit next selection.
+    pub fn apply_transaction(
+        &mut self,
+        tx: &Transaction,
+        selection_before: &SelectionSet,
+    ) -> Result<AppliedTransaction, TransactionError> {
+        if let Some(expected) = tx.expected_revision
+            && expected != self.revision
+        {
+            return Err(TransactionError::StaleRevision {
+                expected,
+                actual: self.revision,
+            });
+        }
+        let inverse = tx.changes.invert(&self.text)?;
+        let syntax_edits = tx.changes.apply(&mut self.text)?;
+        let mut selection = tx
+            .next_selection
+            .clone()
+            .unwrap_or_else(|| selection_before.map_through(&tx.changes));
+        selection.clamp(self.text.len_bytes());
+        self.history
+            .record(tx.changes.clone(), inverse, selection_before, &selection);
+        self.revision = self.revision.next();
+        self.pending_syntax_edits.extend_from_slice(&syntax_edits);
+        Ok(AppliedTransaction {
+            revision: self.revision,
+            selection,
+            changes: tx.changes.clone(),
+            syntax_edits,
+        })
+    }
+
+    /// Undoes the latest history entry.
+    pub fn undo(&mut self) -> Result<Option<HistoryReplay>, ChangeSetError> {
+        let replay = self.history.undo(&mut self.text)?;
+        self.after_replay(replay.as_ref());
+        Ok(replay)
+    }
+
+    /// Redoes the latest undone history entry.
+    pub fn redo(&mut self) -> Result<Option<HistoryReplay>, ChangeSetError> {
+        let replay = self.history.redo(&mut self.text)?;
+        self.after_replay(replay.as_ref());
+        Ok(replay)
+    }
+
+    fn after_replay(&mut self, replay: Option<&HistoryReplay>) {
+        if let Some(r) = replay {
+            self.revision = self.revision.next();
+            self.pending_syntax_edits.extend_from_slice(&r.syntax_edits);
+        }
+    }
+
+    /// Drains the tree-sitter edits accumulated since the last call.
+    pub fn take_syntax_edits(&mut self) -> Vec<TreeSitterEdit> {
+        std::mem::take(&mut self.pending_syntax_edits)
+    }
+
+    /// Atomically saves to the document's path.
+    pub fn save(&mut self) -> Result<SaveReport, SaveError> {
+        let report = self.text.save()?;
+        self.saved_revision = self.revision;
+        Ok(report)
+    }
+
+    /// Atomically saves to `path` and adopts it.
+    pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<SaveReport, SaveError> {
+        let report = self.text.save_as(path)?;
+        self.saved_revision = self.revision;
+        if self.language == LanguageId::Plain {
+            self.language = self
+                .text
+                .path()
+                .map(LanguageId::from_path)
+                .unwrap_or_default();
+        }
+        Ok(report)
+    }
+
+    #[must_use]
+    pub fn check_disk_conflict(&self) -> DiskState {
+        self.text.check_disk_conflict()
+    }
+
+    /// Replaces the text with the file's current contents as one undoable
+    /// change and marks the document as saved.
+    pub fn reload_from_disk(
+        &mut self,
+        selection: &SelectionSet,
+    ) -> Result<AppliedTransaction, ReloadError> {
+        let path = self.text.path().ok_or(ReloadError::NoPath)?.to_path_buf();
+        let fresh = DocumentText::load(&path).map_err(ReloadError::Load)?;
+        let edit = crate::transaction::Edit::new(
+            ByteOffset(0),
+            ByteOffset(self.text.len_bytes()),
+            fresh.to_string(),
+        );
+        let changes = ChangeSet::new(vec![edit]).map_err(TransactionError::from)?;
+        let applied = self.apply_transaction(&Transaction::new(changes), selection)?;
+        self.text.adopt_file_state(&fresh);
+        self.saved_revision = self.revision;
+        Ok(applied)
+    }
+}
+
+/// Why reloading from disk failed.
+#[derive(Debug)]
+pub enum ReloadError {
+    NoPath,
+    Load(LoadError),
+    Transaction(TransactionError),
+}
+
+impl std::fmt::Display for ReloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoPath => f.write_str("buffer has no file name"),
+            Self::Load(e) => e.fmt(f),
+            Self::Transaction(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ReloadError {}
+
+impl From<TransactionError> for ReloadError {
+    fn from(e: TransactionError) -> Self {
+        Self::Transaction(e)
+    }
+}
+
+// ----- generated and panel buffers -------------------------------------------
+
+/// A styled byte range within one generated line.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TextFaceSpan {
+    /// Byte offset within the line text.
+    pub start: usize,
+    /// Exclusive end byte offset within the line text.
+    pub end: usize,
+    /// Theme face name, such as `"diff.plus"` or `"ui.text.focus"`.
+    pub face: String,
+}
+
+/// One line of a plugin-generated buffer.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct GeneratedLine {
+    pub text: String,
+    pub spans: Vec<TextFaceSpan>,
+    /// Nesting depth, used for folding.
+    pub depth: u16,
+    /// Section name this line belongs to.
+    pub section: String,
+    /// Plugin action to run when this line is activated.
+    pub action: Option<String>,
+}
+
+impl GeneratedLine {
+    #[must_use]
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// A read-only, plugin-generated buffer (Magit-style status, outline,
+/// diagnostics). Its text is real [`DocumentText`], so motions, search, yank,
+/// and folding work as in any other buffer.
+#[derive(Debug, Clone)]
+pub struct GeneratedBuffer {
+    plugin_id: String,
+    title: String,
+    text: DocumentText,
+    lines: Vec<GeneratedLine>,
+    revision: Revision,
+}
+
+impl GeneratedBuffer {
+    /// Builds the buffer. Line breaks inside a line's text become spaces so
+    /// line indices match `lines`.
+    #[must_use]
+    pub fn new(
+        plugin_id: impl Into<String>,
+        title: impl Into<String>,
+        lines: Vec<GeneratedLine>,
+    ) -> Self {
+        let mut buf = Self {
+            plugin_id: plugin_id.into(),
+            title: title.into(),
+            text: DocumentText::new(),
+            lines: Vec::new(),
+            revision: Revision(0),
+        };
+        buf.set_lines(lines);
+        buf
+    }
+
+    /// Replaces the content and bumps the revision.
+    pub fn set_lines(&mut self, mut lines: Vec<GeneratedLine>) {
+        let mut joined = String::new();
+        for (i, line) in lines.iter_mut().enumerate() {
+            if line.text.contains([
+                '\n', '\r', '\u{0B}', '\u{0C}', '\u{85}', '\u{2028}', '\u{2029}',
+            ]) {
+                line.text = line.text.replace(
+                    [
+                        '\n', '\r', '\u{0B}', '\u{0C}', '\u{85}', '\u{2028}', '\u{2029}',
+                    ],
+                    " ",
+                );
+            }
+            if i > 0 {
+                joined.push('\n');
+            }
+            joined.push_str(&line.text);
+        }
+        self.text = DocumentText::from(joined.as_str());
+        self.lines = lines;
+        self.revision = self.revision.next();
+    }
+
+    #[must_use]
+    pub fn plugin_id(&self) -> &str {
+        &self.plugin_id
+    }
+
+    #[must_use]
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    #[must_use]
+    pub fn text(&self) -> &DocumentText {
+        &self.text
+    }
+
+    #[must_use]
+    pub fn lines(&self) -> &[GeneratedLine] {
+        &self.lines
+    }
+
+    #[must_use]
+    pub fn revision(&self) -> Revision {
+        self.revision
+    }
+
+    #[must_use]
+    pub fn line(&self, line: LineIdx) -> Option<&GeneratedLine> {
+        self.lines.get(line.0)
+    }
+
+    /// The action of the line containing `offset`.
+    #[must_use]
+    pub fn action_at(&self, offset: ByteOffset) -> Option<&str> {
+        self.line(self.text.byte_to_line(offset))
+            .and_then(|l| l.action.as_deref())
+    }
+
+    /// The section of the line containing `offset`.
+    #[must_use]
+    pub fn section_at(&self, offset: ByteOffset) -> Option<&str> {
+        self.line(self.text.byte_to_line(offset))
+            .map(|l| l.section.as_str())
+    }
+
+    /// First and last line (inclusive) of the named section.
+    #[must_use]
+    pub fn section_range(&self, section: &str) -> Option<(usize, usize)> {
+        let first = self.lines.iter().position(|l| l.section == section)?;
+        let last = self.lines.iter().rposition(|l| l.section == section)?;
+        Some((first, last))
+    }
+
+    /// The fold for `line`: the following lines nested deeper than it.
+    #[must_use]
+    pub fn fold_range_at(&self, line: LineIdx) -> Option<(usize, usize)> {
+        let depth = self.lines.get(line.0)?.depth;
+        let end = self.lines[line.0 + 1..]
+            .iter()
+            .take_while(|l| l.depth > depth)
+            .count();
+        (end > 0).then_some((line.0, line.0 + end))
+    }
+}
+
+/// A plugin panel rendered by the UI from an opaque serialized view document.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct PanelBuffer {
+    pub plugin_id: String,
+    pub title: String,
+    pub json_view: String,
+}
+
+/// The content of a buffer.
+#[derive(Debug, Clone)]
+pub enum BufferKind {
+    Text(TextDocument),
+    Generated(GeneratedBuffer),
+    Panel(PanelBuffer),
+}
+
+impl BufferKind {
+    /// The navigable text, for text and generated buffers.
+    #[must_use]
+    pub fn text(&self) -> Option<&DocumentText> {
+        match self {
+            Self::Text(d) => Some(d.text()),
+            Self::Generated(g) => Some(g.text()),
+            Self::Panel(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_text_document(&self) -> Option<&TextDocument> {
+        match self {
+            Self::Text(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    pub fn as_text_document_mut(&mut self) -> Option<&mut TextDocument> {
+        match self {
+            Self::Text(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        !matches!(self, Self::Text(_))
+    }
+
+    #[must_use]
+    pub fn revision(&self) -> Revision {
+        match self {
+            Self::Text(d) => d.revision(),
+            Self::Generated(g) => g.revision(),
+            Self::Panel(_) => Revision(0),
+        }
+    }
+
+    /// A display title: the file name, the plugin title, or `[scratch]`.
+    #[must_use]
+    pub fn title(&self) -> String {
+        match self {
+            Self::Text(d) => d.path().and_then(|p| p.file_name()).map_or_else(
+                || "[scratch]".to_owned(),
+                |n| n.to_string_lossy().into_owned(),
+            ),
+            Self::Generated(g) => g.title().to_owned(),
+            Self::Panel(p) => p.title.clone(),
+        }
+    }
+}
+
+// ----- panes and layout -------------------------------------------------------
+
+/// How a pane presents its buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ProjectionKind {
+    /// Source text with syntax highlighting.
+    #[default]
+    Code,
+    /// Rendered Markdown over the same source bytes.
+    MarkdownRich,
+    /// Markdown shown as plain source.
+    RawSource,
+}
+
+/// One view onto a buffer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pane {
+    pub id: PaneId,
+    pub buffer_id: BufferId,
+    pub projection: ProjectionKind,
+    pub selections: SelectionSet,
+    pub scroll_top_line: usize,
+    pub scroll_offset_px: f32,
+    /// Grapheme column kept across vertical moves.
+    pub preferred_col: Option<usize>,
+    /// Folded line ranges (inclusive).
+    pub folds: Vec<(usize, usize)>,
+}
+
+impl Pane {
+    #[must_use]
+    pub fn new(id: PaneId, buffer_id: BufferId, projection: ProjectionKind) -> Self {
+        Self {
+            id,
+            buffer_id,
+            projection,
+            selections: SelectionSet::single(ByteOffset(0)),
+            scroll_top_line: 0,
+            scroll_offset_px: 0.0,
+            preferred_col: None,
+            folds: Vec::new(),
+        }
+    }
+}
+
+/// How a split divides its area. `Horizontal` stacks children top and bottom
+/// (Helix `hsplit`); `Vertical` places them side by side (Helix `vsplit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SplitAxis {
+    Horizontal,
+    Vertical,
+}
+
+/// A focus direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// A rectangle in layout space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Rect {
+    /// The unit square.
+    pub const UNIT: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+    };
+}
+
+/// A node of the split tree.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SplitNode {
+    Leaf(PaneId),
+    Split {
+        axis: SplitAxis,
+        /// Share of the area given to `first`, in `0.1..=0.9`.
+        ratio: f32,
+        first: Box<SplitNode>,
+        second: Box<SplitNode>,
+    },
+}
+
+/// Binary tree of pane splits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SplitTree {
+    root: SplitNode,
+}
+
+const MIN_RATIO: f32 = 0.1;
+const MAX_RATIO: f32 = 0.9;
+const EPS: f32 = 1e-4;
+
+impl SplitTree {
+    #[must_use]
+    pub fn new(root: PaneId) -> Self {
+        Self {
+            root: SplitNode::Leaf(root),
+        }
+    }
+
+    #[must_use]
+    pub fn root(&self) -> &SplitNode {
+        &self.root
+    }
+
+    /// Panes in layout order (top-left to bottom-right).
+    #[must_use]
+    pub fn panes(&self) -> Vec<PaneId> {
+        fn walk(n: &SplitNode, out: &mut Vec<PaneId>) {
+            match n {
+                SplitNode::Leaf(p) => out.push(*p),
+                SplitNode::Split { first, second, .. } => {
+                    walk(first, out);
+                    walk(second, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.root, &mut out);
+        out
+    }
+
+    #[must_use]
+    pub fn contains(&self, pane: PaneId) -> bool {
+        self.panes().contains(&pane)
+    }
+
+    /// Splits `target`, placing `new_pane` below (`Horizontal`) or to the
+    /// right (`Vertical`). Returns false when `target` is not in the tree.
+    pub fn split(&mut self, target: PaneId, new_pane: PaneId, axis: SplitAxis) -> bool {
+        fn go(n: &mut SplitNode, target: PaneId, new_pane: PaneId, axis: SplitAxis) -> bool {
+            match n {
+                SplitNode::Leaf(p) if *p == target => {
+                    *n = SplitNode::Split {
+                        axis,
+                        ratio: 0.5,
+                        first: Box::new(SplitNode::Leaf(target)),
+                        second: Box::new(SplitNode::Leaf(new_pane)),
+                    };
+                    true
+                }
+                SplitNode::Leaf(_) => false,
+                SplitNode::Split { first, second, .. } => {
+                    go(first, target, new_pane, axis) || go(second, target, new_pane, axis)
+                }
+            }
+        }
+        go(&mut self.root, target, new_pane, axis)
+    }
+
+    /// Splits `target` top/bottom.
+    pub fn split_h(&mut self, target: PaneId, new_pane: PaneId) -> bool {
+        self.split(target, new_pane, SplitAxis::Horizontal)
+    }
+
+    /// Splits `target` left/right.
+    pub fn split_v(&mut self, target: PaneId, new_pane: PaneId) -> bool {
+        self.split(target, new_pane, SplitAxis::Vertical)
+    }
+
+    /// Removes `pane` and returns the pane that should take focus. Returns
+    /// `None` when `pane` is missing or is the last pane.
+    pub fn close_pane(&mut self, pane: PaneId) -> Option<PaneId> {
+        fn first_leaf(n: &SplitNode) -> PaneId {
+            match n {
+                SplitNode::Leaf(p) => *p,
+                SplitNode::Split { first, .. } => first_leaf(first),
+            }
+        }
+        fn go(n: &mut SplitNode, pane: PaneId) -> Option<PaneId> {
+            let SplitNode::Split { first, second, .. } = n else {
+                return None;
+            };
+            let sibling = if matches!(**first, SplitNode::Leaf(p) if p == pane) {
+                Some(std::mem::replace(&mut **second, SplitNode::Leaf(pane)))
+            } else if matches!(**second, SplitNode::Leaf(p) if p == pane) {
+                Some(std::mem::replace(&mut **first, SplitNode::Leaf(pane)))
+            } else {
+                None
+            };
+            if let Some(s) = sibling {
+                let focus = first_leaf(&s);
+                *n = s;
+                return Some(focus);
+            }
+            go(first, pane).or_else(|| go(second, pane))
+        }
+        go(&mut self.root, pane)
+    }
+
+    /// The pane after `current` in layout order, wrapping around.
+    #[must_use]
+    pub fn focus_next(&self, current: PaneId) -> PaneId {
+        let panes = self.panes();
+        let i = panes.iter().position(|p| *p == current).unwrap_or(0);
+        panes[(i + 1) % panes.len()]
+    }
+
+    /// The pane before `current` in layout order, wrapping around.
+    #[must_use]
+    pub fn focus_prev(&self, current: PaneId) -> PaneId {
+        let panes = self.panes();
+        let i = panes.iter().position(|p| *p == current).unwrap_or(0);
+        panes[(i + panes.len() - 1) % panes.len()]
+    }
+
+    /// Lays the tree out in `area`.
+    #[must_use]
+    pub fn layout(&self, area: Rect) -> Vec<(PaneId, Rect)> {
+        fn go(n: &SplitNode, r: Rect, out: &mut Vec<(PaneId, Rect)>) {
+            match n {
+                SplitNode::Leaf(p) => out.push((*p, r)),
+                SplitNode::Split {
+                    axis,
+                    ratio,
+                    first,
+                    second,
+                } => {
+                    let (a, b) = match axis {
+                        SplitAxis::Horizontal => {
+                            let h = r.height * ratio;
+                            (
+                                Rect { height: h, ..r },
+                                Rect {
+                                    y: r.y + h,
+                                    height: r.height - h,
+                                    ..r
+                                },
+                            )
+                        }
+                        SplitAxis::Vertical => {
+                            let w = r.width * ratio;
+                            (
+                                Rect { width: w, ..r },
+                                Rect {
+                                    x: r.x + w,
+                                    width: r.width - w,
+                                    ..r
+                                },
+                            )
+                        }
+                    };
+                    go(first, a, out);
+                    go(second, b, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        go(&self.root, area, &mut out);
+        out
+    }
+
+    /// The nearest pane in `dir` from `current` that shares an edge span.
+    #[must_use]
+    pub fn focus_dir(&self, current: PaneId, dir: Direction) -> Option<PaneId> {
+        let rects = self.layout(Rect::UNIT);
+        let c = rects.iter().find(|(p, _)| *p == current)?.1;
+        let overlap = |a0: f32, a1: f32, b0: f32, b1: f32| a1.min(b1) - a0.max(b0);
+        rects
+            .iter()
+            .filter(|(p, _)| *p != current)
+            .filter_map(|(p, r)| {
+                let (dist, ov) = match dir {
+                    Direction::Right => (
+                        r.x - (c.x + c.width),
+                        overlap(c.y, c.y + c.height, r.y, r.y + r.height),
+                    ),
+                    Direction::Left => (
+                        c.x - (r.x + r.width),
+                        overlap(c.y, c.y + c.height, r.y, r.y + r.height),
+                    ),
+                    Direction::Down => (
+                        r.y - (c.y + c.height),
+                        overlap(c.x, c.x + c.width, r.x, r.x + r.width),
+                    ),
+                    Direction::Up => (
+                        c.y - (r.y + r.height),
+                        overlap(c.x, c.x + c.width, r.x, r.x + r.width),
+                    ),
+                };
+                (dist > -EPS && ov > EPS).then_some((*p, dist, ov))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.2.total_cmp(&a.2)))
+            .map(|(p, _, _)| p)
+    }
+
+    /// Grows `pane` by `delta` (a share of its parent split) along `axis` by
+    /// adjusting the nearest enclosing split on that axis. Returns false when
+    /// there is no such split.
+    pub fn resize(&mut self, pane: PaneId, axis: SplitAxis, delta: f32) -> bool {
+        fn contains(n: &SplitNode, pane: PaneId) -> bool {
+            match n {
+                SplitNode::Leaf(p) => *p == pane,
+                SplitNode::Split { first, second, .. } => {
+                    contains(first, pane) || contains(second, pane)
+                }
+            }
+        }
+        // Returns Some(adjusted) once a deeper split took the change.
+        fn go(n: &mut SplitNode, pane: PaneId, axis: SplitAxis, delta: f32) -> bool {
+            let SplitNode::Split {
+                axis: a,
+                ratio,
+                first,
+                second,
+            } = n
+            else {
+                return false;
+            };
+            let in_first = contains(first, pane);
+            if !in_first && !contains(second, pane) {
+                return false;
+            }
+            let deeper = if in_first {
+                go(first, pane, axis, delta)
+            } else {
+                go(second, pane, axis, delta)
+            };
+            if deeper {
+                return true;
+            }
+            if *a != axis {
+                return false;
+            }
+            let signed = if in_first { delta } else { -delta };
+            *ratio = (*ratio + signed).clamp(MIN_RATIO, MAX_RATIO);
+            true
+        }
+        go(&mut self.root, pane, axis, delta)
+    }
+}
+
+// ----- workspace ----------------------------------------------------------------
+
+/// In-progress IME composition text for the active pane.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ImePreedit {
+    pub text: String,
+    /// Selected byte range within `text`, if the IME reports one.
+    pub cursor: Option<(usize, usize)>,
+}
+
+/// Status message severity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Severity {
+    Info,
+    Warning,
+    Error,
+}
+
+/// A message for the status line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusMessage {
+    pub severity: Severity,
+    pub text: String,
+}
+
+/// What the command-line prompt is collecting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PromptKind {
+    /// A `:` command.
+    Command,
+    /// A `/` search query.
+    Search,
+}
+
+/// The active command-line prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandLineState {
+    pub kind: PromptKind,
+    pub input: String,
+    pub(crate) return_mode: Mode,
+}
+
+/// Buffers, panes, layout, modal state, and registers.
+#[derive(Debug, Clone)]
+pub struct Workspace {
+    pub(crate) buffers: BTreeMap<BufferId, BufferKind>,
+    pub(crate) panes: BTreeMap<PaneId, Pane>,
+    pub(crate) layout: SplitTree,
+    pub(crate) active_pane: PaneId,
+    pub(crate) mode: Mode,
+    pub(crate) keymap: Keymap,
+    pub(crate) command_line: Option<CommandLineState>,
+    pub(crate) yank_register: Vec<String>,
+    pub(crate) last_search: Option<String>,
+    pub(crate) ime_preedit: Option<ImePreedit>,
+    pub(crate) status: Option<StatusMessage>,
+    pub(crate) viewport_lines: usize,
+    pub(crate) indent_unit: String,
+    pub(crate) quit_requested: bool,
+    next_buffer_id: u64,
+    next_pane_id: u64,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Workspace {
+    /// A workspace with one empty scratch buffer in one pane.
+    #[must_use]
+    pub fn new() -> Self {
+        let buffer_id = BufferId(1);
+        let pane_id = PaneId(1);
+        let mut buffers = BTreeMap::new();
+        buffers.insert(buffer_id, BufferKind::Text(TextDocument::default()));
+        let mut panes = BTreeMap::new();
+        panes.insert(pane_id, Pane::new(pane_id, buffer_id, ProjectionKind::Code));
+        Self {
+            buffers,
+            panes,
+            layout: SplitTree::new(pane_id),
+            active_pane: pane_id,
+            mode: Mode::Normal,
+            keymap: Keymap::default(),
+            command_line: None,
+            yank_register: Vec::new(),
+            last_search: None,
+            ime_preedit: None,
+            status: None,
+            viewport_lines: 40,
+            indent_unit: "    ".to_owned(),
+            quit_requested: false,
+            next_buffer_id: 2,
+            next_pane_id: 2,
+        }
+    }
+
+    /// A workspace showing `text` as a scratch buffer.
+    #[must_use]
+    pub fn with_text(text: &str) -> Self {
+        let mut ws = Self::new();
+        let id = ws.add_buffer(BufferKind::Text(TextDocument::new(DocumentText::from(
+            text,
+        ))));
+        ws.show_buffer(id);
+        ws
+    }
+
+    // ----- buffers -----
+
+    /// Adds a buffer without showing it.
+    pub fn add_buffer(&mut self, kind: BufferKind) -> BufferId {
+        let id = BufferId(self.next_buffer_id);
+        self.next_buffer_id += 1;
+        self.buffers.insert(id, kind);
+        id
+    }
+
+    /// Adds a text document and shows it in the active pane.
+    pub fn open_document(&mut self, doc: TextDocument) -> BufferId {
+        let id = self.add_buffer(BufferKind::Text(doc));
+        self.show_buffer(id);
+        id
+    }
+
+    /// Opens a file in the active pane, reusing an existing buffer for it.
+    pub fn open_file(&mut self, path: impl AsRef<Path>) -> Result<BufferId, LoadError> {
+        let path = path.as_ref();
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let existing = self.buffers.iter().find_map(|(id, b)| {
+            let p = b.as_text_document()?.path()?;
+            let pc = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            (pc == canonical).then_some(*id)
+        });
+        let id = match existing {
+            Some(id) => id,
+            None => {
+                let doc = match TextDocument::open(path) {
+                    Ok(d) => d,
+                    Err(LoadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let mut text = DocumentText::new();
+                        text.set_path(Some(PathBuf::from(path)));
+                        TextDocument::new(text)
+                    }
+                    Err(e) => return Err(e),
+                };
+                self.add_buffer(BufferKind::Text(doc))
+            }
+        };
+        self.show_buffer(id);
+        Ok(id)
+    }
+
+    /// Adds a generated buffer and shows it in the active pane.
+    pub fn open_generated(&mut self, buffer: GeneratedBuffer) -> BufferId {
+        let id = self.add_buffer(BufferKind::Generated(buffer));
+        self.show_buffer(id);
+        id
+    }
+
+    /// Adds a panel buffer and shows it in the active pane.
+    pub fn open_panel(&mut self, panel: PanelBuffer) -> BufferId {
+        let id = self.add_buffer(BufferKind::Panel(panel));
+        self.show_buffer(id);
+        id
+    }
+
+    /// Replaces a generated buffer's lines, keeping panes' selections in
+    /// bounds. Returns false when `id` is not a generated buffer.
+    pub fn update_generated(&mut self, id: BufferId, lines: Vec<GeneratedLine>) -> bool {
+        let Some(BufferKind::Generated(g)) = self.buffers.get_mut(&id) else {
+            return false;
+        };
+        g.set_lines(lines);
+        let len = g.text().len_bytes();
+        for pane in self.panes.values_mut().filter(|p| p.buffer_id == id) {
+            pane.selections.clamp(len);
+        }
+        true
+    }
+
+    /// Shows `id` in the active pane with a fresh selection. Markdown opens in
+    /// the rich projection.
+    pub fn show_buffer(&mut self, id: BufferId) -> bool {
+        let Some(buffer) = self.buffers.get(&id) else {
+            return false;
+        };
+        let projection = match buffer {
+            BufferKind::Text(d) if d.language() == LanguageId::Markdown => {
+                ProjectionKind::MarkdownRich
+            }
+            _ => ProjectionKind::Code,
+        };
+        let selection = match buffer.text() {
+            Some(t) => {
+                SelectionSet::from_range(SelectionRange::point(ByteOffset(0)).min_width_1(t))
+            }
+            None => SelectionSet::single(ByteOffset(0)),
+        };
+        if let Some(pane) = self.panes.get_mut(&self.active_pane) {
+            *pane = Pane {
+                projection,
+                selections: selection,
+                ..Pane::new(pane.id, id, projection)
+            };
+        }
+        true
+    }
+
+    /// Removes a buffer. Panes showing it switch to another buffer (or a new
+    /// scratch buffer).
+    pub fn close_buffer(&mut self, id: BufferId) -> bool {
+        if self.buffers.remove(&id).is_none() {
+            return false;
+        }
+        let fallback = match self.buffers.keys().next() {
+            Some(b) => *b,
+            None => self.add_buffer(BufferKind::Text(TextDocument::default())),
+        };
+        let active = self.active_pane;
+        let affected: Vec<PaneId> = self
+            .panes
+            .values()
+            .filter(|p| p.buffer_id == id)
+            .map(|p| p.id)
+            .collect();
+        for p in affected {
+            self.active_pane = p;
+            self.show_buffer(fallback);
+        }
+        self.active_pane = active;
+        true
+    }
+
+    #[must_use]
+    pub fn buffer(&self, id: BufferId) -> Option<&BufferKind> {
+        self.buffers.get(&id)
+    }
+
+    pub fn buffer_mut(&mut self, id: BufferId) -> Option<&mut BufferKind> {
+        self.buffers.get_mut(&id)
+    }
+
+    pub fn buffers(&self) -> impl Iterator<Item = (BufferId, &BufferKind)> {
+        self.buffers.iter().map(|(id, b)| (*id, b))
+    }
+
+    // ----- panes -----
+
+    #[must_use]
+    pub fn pane(&self, id: PaneId) -> Option<&Pane> {
+        self.panes.get(&id)
+    }
+
+    pub fn pane_mut(&mut self, id: PaneId) -> Option<&mut Pane> {
+        self.panes.get_mut(&id)
+    }
+
+    pub fn panes(&self) -> impl Iterator<Item = &Pane> {
+        self.panes.values()
+    }
+
+    #[must_use]
+    pub fn active_pane_id(&self) -> PaneId {
+        self.active_pane
+    }
+
+    /// Focuses `id`. Returns false when it does not exist.
+    pub fn focus_pane(&mut self, id: PaneId) -> bool {
+        if !self.panes.contains_key(&id) {
+            return false;
+        }
+        self.active_pane = id;
+        true
+    }
+
+    /// The focused pane.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: the workspace always keeps its active pane.
+    #[must_use]
+    pub fn active_pane(&self) -> &Pane {
+        &self.panes[&self.active_pane]
+    }
+
+    pub fn active_pane_mut(&mut self) -> &mut Pane {
+        self.panes
+            .get_mut(&self.active_pane)
+            .expect("workspace always keeps its active pane")
+    }
+
+    #[must_use]
+    pub fn active_buffer_id(&self) -> BufferId {
+        self.active_pane().buffer_id
+    }
+
+    #[must_use]
+    pub fn active_buffer(&self) -> Option<&BufferKind> {
+        self.buffers.get(&self.active_buffer_id())
+    }
+
+    /// The navigable text of the active buffer.
+    #[must_use]
+    pub fn active_text(&self) -> Option<&DocumentText> {
+        self.active_buffer().and_then(BufferKind::text)
+    }
+
+    #[must_use]
+    pub fn active_document(&self) -> Option<&TextDocument> {
+        self.active_buffer().and_then(BufferKind::as_text_document)
+    }
+
+    pub fn active_document_mut(&mut self) -> Option<&mut TextDocument> {
+        let id = self.active_buffer_id();
+        self.buffers
+            .get_mut(&id)
+            .and_then(BufferKind::as_text_document_mut)
+    }
+
+    /// The active pane's selections.
+    #[must_use]
+    pub fn selections(&self) -> &SelectionSet {
+        &self.active_pane().selections
+    }
+
+    /// Replaces the active pane's selections (clamped to the text).
+    pub fn set_selections(&mut self, mut selections: SelectionSet) {
+        if let Some(t) = self.active_text() {
+            selections.clamp(t.len_bytes());
+        }
+        self.active_pane_mut().selections = selections;
+    }
+
+    #[must_use]
+    pub fn layout(&self) -> &SplitTree {
+        &self.layout
+    }
+
+    pub fn layout_mut(&mut self) -> &mut SplitTree {
+        &mut self.layout
+    }
+
+    // ----- modal state & registers -----
+
+    #[must_use]
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    #[must_use]
+    pub fn keymap(&self) -> &Keymap {
+        &self.keymap
+    }
+
+    pub fn keymap_mut(&mut self) -> &mut Keymap {
+        &mut self.keymap
+    }
+
+    /// The Helix pending-key infobox entries.
+    #[must_use]
+    pub fn pending_hints(&self) -> Vec<(String, String)> {
+        self.keymap.pending_hints()
+    }
+
+    #[must_use]
+    pub fn command_line(&self) -> Option<&CommandLineState> {
+        self.command_line.as_ref()
+    }
+
+    #[must_use]
+    pub fn yank_register(&self) -> &[String] {
+        &self.yank_register
+    }
+
+    pub fn set_yank_register(&mut self, values: Vec<String>) {
+        self.yank_register = values;
+    }
+
+    #[must_use]
+    pub fn last_search(&self) -> Option<&str> {
+        self.last_search.as_deref()
+    }
+
+    pub fn set_last_search(&mut self, query: Option<String>) {
+        self.last_search = query;
+    }
+
+    #[must_use]
+    pub fn ime_preedit(&self) -> Option<&ImePreedit> {
+        self.ime_preedit.as_ref()
+    }
+
+    pub fn set_ime_preedit(&mut self, preedit: Option<ImePreedit>) {
+        self.ime_preedit = preedit;
+    }
+
+    #[must_use]
+    pub fn status(&self) -> Option<&StatusMessage> {
+        self.status.as_ref()
+    }
+
+    pub fn set_status(&mut self, severity: Severity, text: impl Into<String>) {
+        self.status = Some(StatusMessage {
+            severity,
+            text: text.into(),
+        });
+    }
+
+    pub fn clear_status(&mut self) {
+        self.status = None;
+    }
+
+    /// Lines per page, used for paging and scrolling.
+    #[must_use]
+    pub fn viewport_lines(&self) -> usize {
+        self.viewport_lines
+    }
+
+    pub fn set_viewport_lines(&mut self, lines: usize) {
+        self.viewport_lines = lines.max(1);
+    }
+
+    #[must_use]
+    pub fn indent_unit(&self) -> &str {
+        &self.indent_unit
+    }
+
+    pub fn set_indent_unit(&mut self, unit: impl Into<String>) {
+        self.indent_unit = unit.into();
+    }
+
+    /// True once a quit command succeeded.
+    #[must_use]
+    pub fn quit_requested(&self) -> bool {
+        self.quit_requested
+    }
+
+    pub(crate) fn alloc_pane_id(&mut self) -> PaneId {
+        let id = PaneId(self.next_pane_id);
+        self.next_pane_id += 1;
+        id
+    }
+
+    // ----- transactions -----
+
+    /// Applies an external transaction (formatter, completion, plugin) to a
+    /// text buffer. The active pane uses `tx.next_selection` when it shows the
+    /// buffer; every other pane maps its selection through the changes.
+    pub fn apply_transaction(
+        &mut self,
+        buffer_id: BufferId,
+        tx: &Transaction,
+    ) -> Result<AppliedTransaction, TransactionError> {
+        let editing_pane = if self.active_pane().buffer_id == buffer_id {
+            Some(self.active_pane)
+        } else {
+            self.panes
+                .values()
+                .find(|p| p.buffer_id == buffer_id)
+                .map(|p| p.id)
+        };
+        let before = editing_pane.and_then(|p| self.panes.get(&p)).map_or_else(
+            || SelectionSet::single(ByteOffset(0)),
+            |p| p.selections.clone(),
+        );
+        let doc = match self.buffers.get_mut(&buffer_id) {
+            Some(BufferKind::Text(d)) => d,
+            _ => return Err(TransactionError::ReadOnly),
+        };
+        let applied = doc.apply_transaction(tx, &before)?;
+        if let Some(p) = editing_pane.and_then(|p| self.panes.get_mut(&p)) {
+            p.selections = applied.selection.clone();
+        }
+        self.map_other_panes(
+            buffer_id,
+            editing_pane,
+            std::slice::from_ref(&applied.changes),
+        );
+        Ok(applied)
+    }
+
+    /// Maps the selections of every pane on `buffer_id` except `except`
+    /// through `changes`.
+    pub(crate) fn map_other_panes(
+        &mut self,
+        buffer_id: BufferId,
+        except: Option<PaneId>,
+        changes: &[ChangeSet],
+    ) {
+        for pane in self
+            .panes
+            .values_mut()
+            .filter(|p| p.buffer_id == buffer_id && Some(p.id) != except)
+        {
+            for c in changes {
+                pane.selections = pane.selections.map_through(c);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_close_and_focus() {
+        let (a, b, c) = (PaneId(1), PaneId(2), PaneId(3));
+        let mut t = SplitTree::new(a);
+        assert!(t.split_v(a, b));
+        assert!(t.split_h(b, c));
+        assert_eq!(t.panes(), vec![a, b, c]);
+        assert_eq!(t.focus_dir(a, Direction::Right), Some(b));
+        assert_eq!(t.focus_dir(b, Direction::Down), Some(c));
+        assert_eq!(t.focus_dir(c, Direction::Up), Some(b));
+        assert_eq!(t.focus_dir(c, Direction::Left), Some(a));
+        assert_eq!(t.focus_dir(a, Direction::Left), None);
+        assert_eq!(t.focus_next(c), a);
+        assert!(t.resize(a, SplitAxis::Vertical, 0.2));
+        assert!(!t.resize(a, SplitAxis::Horizontal, 0.2));
+        assert_eq!(t.close_pane(b), Some(c));
+        assert_eq!(t.panes(), vec![a, c]);
+        assert_eq!(t.close_pane(c), Some(a));
+        assert_eq!(t.close_pane(a), None);
+    }
+
+    #[test]
+    fn generated_buffer_indexes_lines() {
+        let lines = vec![
+            GeneratedLine {
+                text: "Unstaged (2)".into(),
+                section: "unstaged".into(),
+                ..GeneratedLine::default()
+            },
+            GeneratedLine {
+                text: "M src/lib.rs".into(),
+                section: "unstaged".into(),
+                depth: 1,
+                action: Some("git.stage:src/lib.rs".into()),
+                ..GeneratedLine::default()
+            },
+            GeneratedLine {
+                text: "M multi\nline".into(),
+                section: "unstaged".into(),
+                depth: 1,
+                ..GeneratedLine::default()
+            },
+            GeneratedLine {
+                text: "Recent commits".into(),
+                section: "log".into(),
+                ..GeneratedLine::default()
+            },
+        ];
+        let g = GeneratedBuffer::new("git", "Git status", lines);
+        assert_eq!(g.text().line_count(), 4);
+        let off = g.text().line_start_byte(LineIdx(1));
+        assert_eq!(g.action_at(off), Some("git.stage:src/lib.rs"));
+        assert_eq!(g.section_at(off), Some("unstaged"));
+        assert_eq!(g.section_range("unstaged"), Some((0, 2)));
+        assert_eq!(g.fold_range_at(LineIdx(0)), Some((0, 2)));
+        assert_eq!(g.fold_range_at(LineIdx(3)), None);
+    }
+}

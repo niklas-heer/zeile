@@ -1,0 +1,39 @@
+import editor
+
+/// Zeile's default user configuration.
+///
+/// `config()` must stay pure: it may build values but never call an `editor.*` extern, so
+/// `morrow::export_reaches(program, "config")` is empty and the host can evaluate it at any
+/// time, on any thread, without side effects. Copy this file to your config directory as
+/// `config.mr` and override only what you need.
+
+pub fn config() -> editor.EditorConfig {
+    editor.EditorConfig(
+        keybindings: [
+            "space f": "file_picker",
+            "space /": "global_search",
+            "space o": "plugin.outline",
+            "space d": "plugin.diagnostics",
+            "space g": "plugin.git_status",
+            "space p": "command_palette",
+        ],
+    )
+}
+
+test "defaults match the documented editor settings" {
+    let c = config()
+    assert_eq(c.theme, "dark")
+    assert_eq(c.font_size, 14)
+    assert_eq(c.line_height_pct, 140)
+    assert_eq(c.tab_width, 4)
+    assert(c.show_line_numbers)
+    assert(c.markdown_live_conceal)
+    assert_eq(c.plugins, ["outline", "diagnostics", "git_status"])
+}
+
+test "every built-in plugin has a leader binding" {
+    let c = config()
+    for name in c.plugins {
+        assert(c.keybindings.values().contains("plugin." + name))
+    }
+}

@@ -1,0 +1,416 @@
+import editor
+
+/// Git status: a mini-Magit generated buffer with staged, unstaged, and untracked
+/// sections, an optional diff preview, and buffer-local key bindings.
+///
+/// Keys (cursor-target rule: bindings carry no arguments, so the host fills them from the
+/// line under the cursor): `s` stage, `u` unstage, `Enter` open file, `d` toggle the diff
+/// preview, `r` refresh.
+///
+/// Capabilities: reads git metadata; writes through `editor.git_stage`,
+/// `editor.git_unstage`, `editor.open_file`, `editor.set_status`, and queues refreshes
+/// with `editor.request_work`.
+
+/// Upper bound for rendered entries per section and for diff preview lines.
+const MAX_ITEMS = 400
+
+/// Work kind the host answers by re-running `git status`.
+const REFRESH_KIND = "git.status"
+
+record GitState {
+    diff_path: String,
+}
+
+// --- State ------------------------------------------------------------------------------
+
+fn default_state() -> GitState {
+    GitState(diff_path: "")
+}
+
+fn encode(st: GitState) -> editor.StateEnvelope {
+    editor.StateEnvelope(version: 1, json: st.to_json())
+}
+
+fn decode(env: editor.StateEnvelope) -> GitState {
+    let parsed: Result<GitState, String> = env.json.parse_json()
+    parsed.unwrap_or(default_state())
+}
+
+pub fn init() -> editor.StateEnvelope {
+    encode(default_state())
+}
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    let st = decode(state)
+    match ev {
+        editor.Event::Action(a) => apply_action(st, a),
+        _ => encode(st),
+    }
+}
+
+fn refresh() -> Bool {
+    editor.request_work(editor.WorkRequest(id: "git_status.refresh", kind: REFRESH_KIND))
+}
+
+fn report(ok: Bool, done: String, failed: String, path: String) {
+    let msg = if ok { done + " " + path } else { failed + " " + path }
+    let _ = editor.set_status(msg)
+}
+
+fn apply_action(st: GitState, a: editor.Action) -> editor.StateEnvelope {
+    let path = a.text_arg
+    match a.name {
+        "refresh" => {
+            let _ = refresh()
+            encode(st)
+        },
+        "toggle_diff" => {
+            if path.is_empty() {
+                return encode(st)
+            }
+            let next = if st.diff_path == path { "" } else { path }
+            encode(GitState(diff_path: next))
+        },
+        "stage" => {
+            if path.is_empty() {
+                return encode(st)
+            }
+            report(editor.git_stage(path), "Staged", "Could not stage", path)
+            let _ = refresh()
+            encode(st)
+        },
+        "unstage" => {
+            if path.is_empty() {
+                return encode(st)
+            }
+            report(editor.git_unstage(path), "Unstaged", "Could not unstage", path)
+            let _ = refresh()
+            encode(st)
+        },
+        "visit" => {
+            if !path.is_empty() {
+                let _ = editor.open_file(path)
+            }
+            encode(st)
+        },
+        _ => encode(st),
+    }
+}
+
+// --- Data -------------------------------------------------------------------------------
+
+fn host_entries() -> List<editor.GitStatusEntry> {
+    let raw = editor.git_status_json()
+    if raw.trim().is_empty() {
+        return []
+    }
+    let parsed: Result<List<editor.GitStatusEntry>, String> = raw.parse_json()
+    match parsed {
+        Ok(list) => list.sort_by_key(|e| e.path),
+        Err(_) => [],
+    }
+}
+
+fn host_diff(path: String) -> List<String> {
+    let raw = editor.git_diff_json(path)
+    if raw.trim().is_empty() {
+        return []
+    }
+    let parsed: Result<editor.GitDiff, String> = raw.parse_json()
+    match parsed {
+        Ok(diff) => diff.lines.slice(0, MAX_ITEMS),
+        Err(_) => [],
+    }
+}
+
+// --- Rendering --------------------------------------------------------------------------
+
+fn styled(text: String, face: editor.Face) -> editor.GenLine {
+    editor.GenLine(text: text, spans: [editor.Span(start: 0, end: text.byte_len(), face: face)])
+}
+
+fn status_face(status: String) -> editor.Face {
+    match status {
+        "added" => editor.Face::DiffAdd,
+        "deleted" => editor.Face::DiffDel,
+        "renamed" => editor.Face::Accent,
+        "untracked" => editor.Face::Muted,
+        _ => editor.Face::Warning,
+    }
+}
+
+fn pad_right(s: String, width: Int) -> String {
+    let mut out = s
+    while out.byte_len() < width {
+        out = out + " "
+    }
+    out
+}
+
+fn visit(path: String) -> editor.Action {
+    editor.Action(name: "visit", text_arg: path)
+}
+
+fn entry_line(e: editor.GitStatusEntry, section: String) -> editor.GenLine {
+    let label = pad_right(e.status, 10)
+    let text = "  " + label + " " + e.path
+    editor.GenLine(
+        text: text,
+        spans: [editor.Span(start: 2, end: 2 + e.status.byte_len(), face: status_face(e.status))],
+        depth: 1,
+        section: section,
+        action: Some(visit(e.path)),
+    )
+}
+
+fn section(title: String, id: String, entries: List<editor.GitStatusEntry>) -> List<editor.GenLine> {
+    if entries.is_empty() {
+        return []
+    }
+    let head = styled(title + " (" + entries.len().to_string() + ")", editor.Face::Heading)
+    let mut out = [editor.GenLine(..head, section: id)]
+    for e in entries.slice(0, MAX_ITEMS) {
+        out.push(entry_line(e, id))
+    }
+    out.push(editor.GenLine(text: "", section: id))
+    out
+}
+
+fn diff_face(line: String) -> editor.Face {
+    if line.starts_with("+++") || line.starts_with("---") {
+        editor.Face::Muted
+    } else if line.starts_with("@@") {
+        editor.Face::Accent
+    } else if line.starts_with("+") {
+        editor.Face::DiffAdd
+    } else if line.starts_with("-") {
+        editor.Face::DiffDel
+    } else {
+        editor.Face::Code
+    }
+}
+
+fn diff_lines(path: String) -> List<editor.GenLine> {
+    let head = styled("Diff preview: " + path, editor.Face::Heading)
+    let mut out = [editor.GenLine(..head, section: "diff", action: Some(visit(path)))]
+    let lines = host_diff(path)
+    if lines.is_empty() {
+        out.push(editor.GenLine(..styled("  (no diff available)", editor.Face::Muted), section: "diff"))
+        return out
+    }
+    for l in lines {
+        let line = editor.GenLine(..styled(l, diff_face(l)), depth: 1, section: "diff", action: Some(visit(path)))
+        out.push(line)
+    }
+    out
+}
+
+fn bind(name: String) -> editor.Action {
+    editor.Action(name: name)
+}
+
+fn metric(id: String, label: String, n: Int, face: editor.Face) -> editor.UiNode {
+    editor.UiNode(
+        id: id,
+        kind: editor.NodeKind::Metric,
+        text: label,
+        detail: n.to_string(),
+        face: if n > 0 { face } else { editor.Face::Muted },
+    )
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    let st = decode(state)
+    let entries = host_entries()
+    let staged = entries.filter(|e| e.staged)
+    let unstaged = entries.filter(|e| e.unstaged && e.status != "untracked")
+    let untracked = entries.filter(|e| e.status == "untracked")
+
+    let hint = "s stage  u unstage  RET open  d diff  r refresh"
+    let title = "Git status"
+    let header = editor.GenLine(
+        text: title + "    " + hint,
+        spans: [
+            editor.Span(start: 0, end: title.byte_len(), face: editor.Face::Heading),
+            editor.Span(start: title.byte_len() + 4, end: title.byte_len() + 4 + hint.byte_len(), face: editor.Face::Muted),
+        ],
+        section: "header",
+    )
+    let mut lines = [header, editor.GenLine(text: "", section: "header")]
+    lines = lines.concat(section("Staged changes", "staged", staged))
+    lines = lines.concat(section("Unstaged changes", "unstaged", unstaged))
+    lines = lines.concat(section("Untracked", "untracked", untracked))
+    if entries.is_empty() {
+        lines.push(styled("Nothing to commit, working tree clean", editor.Face::Success))
+    }
+    if !st.diff_path.is_empty() {
+        lines = lines.concat(diff_lines(st.diff_path))
+    }
+
+    let panel = editor.UiDocument(
+        roots: [0, 1, 5],
+        nodes: [
+            editor.UiNode(id: "git.header", kind: editor.NodeKind::Header, text: "Git", face: editor.Face::Accent),
+            editor.UiNode(id: "git.counts", kind: editor.NodeKind::Row, children: [2, 3, 4]),
+            metric("git.count.staged", "Staged", staged.len(), editor.Face::Success),
+            metric("git.count.unstaged", "Unstaged", unstaged.len(), editor.Face::Warning),
+            metric("git.count.untracked", "Untracked", untracked.len(), editor.Face::Accent),
+            editor.UiNode(
+                id: "git.refresh",
+                kind: editor.NodeKind::Button,
+                text: "Refresh",
+                detail: "r",
+                action: Some(bind("refresh")),
+            ),
+        ],
+    )
+
+    editor.PluginView(
+        title: "Git",
+        mode_name: "git-status",
+        lines: lines,
+        panel: panel,
+        keys: [
+            "s": bind("stage"),
+            "u": bind("unstage"),
+            "Enter": bind("visit"),
+            "d": bind("toggle_diff"),
+            "r": bind("refresh"),
+        ],
+    )
+}
+
+// --- Tests ------------------------------------------------------------------------------
+
+const SAMPLE = r#"[
+    {"path":"src/main.rs","staged":false,"unstaged":true,"status":"modified"},
+    {"path":"notes.txt","staged":false,"unstaged":false,"status":"untracked"},
+    {"path":"src/lib.rs","staged":true,"unstaged":false,"status":"added"},
+    {"path":"old.rs","staged":true,"unstaged":false,"status":"deleted"}
+]"#
+
+const DIFF = r#"{"path":"src/main.rs","lines":["--- a/src/main.rs","+++ b/src/main.rs","@@ -1,2 +1,2 @@"," fn main() {","-    old();","+    new();"]}"#
+
+fn act(name: String, path: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name: name, text_arg: path))
+}
+
+fn diff_of(env: editor.StateEnvelope) -> String {
+    decode(env).diff_path
+}
+
+test "stage calls editor.git_stage, reports, and queues a refresh" {
+    mock editor.git_stage = |path| {
+        assert_eq(path, "src/main.rs")
+        true
+    }
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "Staged src/main.rs")
+        true
+    }
+    mock editor.request_work = |req| {
+        assert_eq(req.kind, "git.status")
+        true
+    }
+    assert_eq(update(init(), act("stage", "src/main.rs")), init())
+}
+
+test "unstage calls editor.git_unstage and reports failures" {
+    mock editor.git_unstage = |path| {
+        assert_eq(path, "src/lib.rs")
+        false
+    }
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "Could not unstage src/lib.rs")
+        true
+    }
+    mock editor.request_work = |req| true
+    assert_eq(update(init(), act("unstage", "src/lib.rs")), init())
+}
+
+test "actions without a target path do nothing" {
+    // No mocks: reaching any git or status extern here would trap the test.
+    assert_eq(update(init(), act("stage", "")), init())
+    assert_eq(update(init(), act("unstage", "")), init())
+    assert_eq(update(init(), act("visit", "")), init())
+    assert_eq(update(init(), act("toggle_diff", "")), init())
+}
+
+test "Enter opens the file under the cursor" {
+    mock editor.open_file = |path| {
+        assert_eq(path, "notes.txt")
+        true
+    }
+    assert_eq(update(init(), act("visit", "notes.txt")), init())
+}
+
+test "d toggles the diff preview for the file under the cursor" {
+    let on = update(init(), act("toggle_diff", "src/main.rs"))
+    assert_eq(diff_of(on), "src/main.rs")
+    let other = update(on, act("toggle_diff", "src/lib.rs"))
+    assert_eq(diff_of(other), "src/lib.rs")
+    let off = update(other, act("toggle_diff", "src/lib.rs"))
+    assert_eq(diff_of(off), "")
+}
+
+test "r queues a git status refresh" {
+    mock editor.request_work = |req| {
+        assert_eq(req.id, "git_status.refresh")
+        assert_eq(req.kind, "git.status")
+        true
+    }
+    assert_eq(update(init(), act("refresh", "")), init())
+}
+
+test "view renders staged, unstaged, and untracked sections" {
+    mock editor.git_status_json = || SAMPLE
+    mock editor.git_diff_json = |path| ""
+    let v = view(init())
+    assert_eq(v.title, "Git")
+    assert_eq(v.mode_name, "git-status")
+    let heads = v.lines.filter(|l| l.depth == 0 && l.section != "header" && !l.text.is_empty())
+    assert_eq(heads.map(|l| l.text), ["Staged changes (2)", "Unstaged changes (1)", "Untracked (1)"])
+    let staged = v.lines.filter(|l| l.section == "staged" && l.action.is_some())
+    assert_eq(staged.map(|l| l.text), ["  deleted    old.rs", "  added      src/lib.rs"])
+    assert_eq(staged.map(|l| l.spans[0].face), [editor.Face::DiffDel, editor.Face::DiffAdd])
+    assert_eq(staged[1].action, Some(editor.Action(name: "visit", text_arg: "src/lib.rs")))
+    let untracked = v.lines.filter(|l| l.section == "untracked" && l.action.is_some())
+    assert_eq(untracked[0].spans[0], editor.Span(start: 2, end: 11, face: editor.Face::Muted))
+}
+
+test "view binds Magit keys without arguments so the cursor line supplies the path" {
+    mock editor.git_status_json = || SAMPLE
+    mock editor.git_diff_json = |path| ""
+    let v = view(init())
+    assert_eq(v.keys.keys(), ["Enter", "d", "r", "s", "u"])
+    assert_eq(v.keys.get("s"), Some(editor.Action(name: "stage")))
+    assert_eq(v.keys.get("u"), Some(editor.Action(name: "unstage")))
+    assert_eq(v.keys.get("Enter"), Some(editor.Action(name: "visit")))
+    let metrics = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Metric)
+    assert_eq(metrics.map(|n| n.detail), ["2", "1", "1"])
+}
+
+test "diff preview colors added, removed, and hunk lines" {
+    mock editor.git_status_json = || SAMPLE
+    mock editor.git_diff_json = |path| if path == "src/main.rs" { DIFF } else { "" }
+    let v = view(encode(GitState(diff_path: "src/main.rs")))
+    let diff = v.lines.filter(|l| l.section == "diff")
+    assert_eq(diff[0].text, "Diff preview: src/main.rs")
+    let faces = diff.slice(1, diff.len()).map(|l| l.spans[0].face)
+    assert_eq(faces, [
+        editor.Face::Muted,
+        editor.Face::Muted,
+        editor.Face::Accent,
+        editor.Face::Code,
+        editor.Face::DiffDel,
+        editor.Face::DiffAdd,
+    ])
+    assert(diff.all(|l| l.action == Some(editor.Action(name: "visit", text_arg: "src/main.rs"))))
+}
+
+test "a clean tree says so" {
+    mock editor.git_status_json = || "[]"
+    let v = view(init())
+    assert_eq(v.lines[v.lines.len() - 1].text, "Nothing to commit, working tree clean")
+    assert(v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Metric).all(|n| n.face == editor.Face::Muted))
+}
