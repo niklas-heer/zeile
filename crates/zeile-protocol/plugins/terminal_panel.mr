@@ -509,15 +509,15 @@ test "quick actions sit in short rows with labels that never truncate" {
 }
 
 test "long working directories keep their last two path components" {
-    mock editor.terminal_snapshot_json = || r#"{"cwd":"/home/nheer/Projects/github.com/niklas-heer/zeile","shell":"zsh","running":true,"exit_code":null,"lines":[],"detected_errors":[]}"#
+    mock editor.terminal_snapshot_json = || r#"{"cwd":"/home/alice/Projects/github.com/example/zeile","shell":"zsh","running":true,"exit_code":null,"lines":[],"detected_errors":[]}"#
     assert_eq(short_path("/src/zeile", MAX_CWD_BADGE), "/src/zeile")
-    assert_eq(short_path("/home/nheer/Projects/github.com/niklas-heer/zeile", MAX_CWD_BADGE), "…/niklas-heer/zeile")
-    assert_eq(short_path("/home/nheer/Projects/github.com/niklas-heer/zeile/", MAX_CWD_BADGE), "…/niklas-heer/zeile")
+    assert_eq(short_path("/home/alice/Projects/github.com/example/zeile", MAX_CWD_BADGE), "…/example/zeile")
+    assert_eq(short_path("/home/alice/Projects/github.com/example/zeile/", MAX_CWD_BADGE), "…/example/zeile")
     let home = short_path("~/Projects/zeile-with-a-long-name", MAX_CWD_BADGE)
     assert(home.starts_with("~/Projects/") && home.char_len() <= MAX_CWD_BADGE)
     let v = view(init())
-    assert_eq(v.panel.nodes.filter(|n| n.id == "term.cwd")[0].text, "…/niklas-heer/zeile")
-    assert_eq(v.lines[0].text, "Terminal: …/niklas-heer/zeile")
+    assert_eq(v.panel.nodes.filter(|n| n.id == "term.cwd")[0].text, "…/example/zeile")
+    assert_eq(v.lines[0].text, "Terminal: …/example/zeile")
 }
 
 fn arrow_snapshot() -> String {
