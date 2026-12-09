@@ -1276,6 +1276,12 @@ mod tests {
         Command::new("git").arg("--version").output().is_ok()
     }
 
+    /// The canonical form an install records for a local source (macOS temp dirs live
+    /// behind the `/var` -> `/private/var` symlink).
+    fn canonical(path: impl AsRef<Path>) -> String {
+        std::fs::canonicalize(path).unwrap().display().to_string()
+    }
+
     #[test]
     fn install_list_remove_round_trip() {
         if !has_git() {
@@ -1334,8 +1340,8 @@ mod tests {
             [
                 ("outline", "plugin", "builtin", true),
                 ("darkula", "theme", "builtin", true),
-                ("word_count", "plugin", spec.as_str(), false),
-                ("dusk-mode", "theme", theme_repo.to_str().unwrap(), false),
+                ("word_count", "plugin", canonical(&spec).as_str(), false),
+                ("dusk-mode", "theme", canonical(&theme_repo).as_str(), false),
                 ("handmade", "theme", "local", false),
             ]
         );
