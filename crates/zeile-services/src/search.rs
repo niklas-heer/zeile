@@ -47,7 +47,7 @@ pub struct SearchHit {
 
 /// The walker shared by indexing and grep: respects `.gitignore` (even outside
 /// a Git repository), shows hidden files, and skips [`SKIPPED_DIRS`].
-fn workspace_walker(root: &Path) -> ignore::Walk {
+pub(crate) fn workspace_walker(root: &Path) -> ignore::Walk {
     WalkBuilder::new(root)
         .hidden(false)
         .git_ignore(true)

@@ -970,3 +970,121 @@ fn key_trace_is_a_capped_ring() {
     });
     assert_eq!(small.len(), 1);
 }
+
+#[test]
+fn notes_and_org_commands_have_names_aliases_and_route_to_the_host() {
+    use CommandId as C;
+    let all = [
+        (C::ToggleZenMode, "toggle_zen_mode", "View"),
+        (C::ToggleMinimalMode, "toggle_minimal_mode", "View"),
+        (C::FollowLink, "follow_link", "Navigation"),
+        (C::ToggleFoldAtCursor, "toggle_fold", "View"),
+        (C::CycleGlobalFolds, "cycle_global_folds", "View"),
+        (C::OrgCycleTodo, "org_cycle_todo", "Editing"),
+        (C::OrgToggleCheckbox, "org_toggle_checkbox", "Editing"),
+        (C::OrgPromote, "org_promote", "Editing"),
+        (C::OrgDemote, "org_demote", "Editing"),
+        (C::OpenVaultGraph, "open_vault_graph", "View"),
+        (C::OpenOrgAgenda, "open_org_agenda", "View"),
+    ];
+    let palette = CommandId::all_palette_commands();
+    for (cmd, name, category) in all {
+        assert_eq!(cmd.name(), name);
+        assert_eq!(CommandId::from_name(name), Some(cmd.clone()));
+        assert_eq!(cmd.category(), category, "{name}");
+        assert!(!cmd.description().is_empty(), "{name}");
+        assert!(cmd.is_host_command(), "{name}");
+        assert!(palette.contains(&cmd), "{name} in palette");
+        let mut ws = Workspace::with_text("x");
+        let out = ws.execute_command(cmd.clone());
+        assert_eq!(host_command(&out), Some(&cmd), "{name}");
+    }
+    for (alias, cmd) in [
+        ("zen", C::ToggleZenMode),
+        ("minimal", C::ToggleMinimalMode),
+        ("org_todo", C::OrgCycleTodo),
+        ("org_checkbox", C::OrgToggleCheckbox),
+        ("graph", C::OpenVaultGraph),
+        ("vault_graph", C::OpenVaultGraph),
+        ("agenda", C::OpenOrgAgenda),
+        ("org_agenda", C::OpenOrgAgenda),
+    ] {
+        assert_eq!(CommandId::from_name(alias), Some(cmd), "{alias}");
+    }
+}
+
+#[test]
+fn notes_bindings_exist_in_every_home() {
+    use CommandId as C;
+    let leader = [
+        ("space z", C::ToggleZenMode),
+        ("space Z", C::ToggleMinimalMode),
+        ("space a", C::OpenOrgAgenda),
+        ("space n a", C::OpenOrgAgenda),
+        ("space n t", C::OrgCycleTodo),
+        ("space n c", C::OrgToggleCheckbox),
+        ("space n lt", C::OrgPromote),
+        ("space n gt", C::OrgDemote),
+        ("space n f", C::ToggleFoldAtCursor),
+        ("space n g", C::OpenVaultGraph),
+        ("space n b", panel("vault_graph")),
+        ("space v g", C::OpenVaultGraph),
+        ("space v b", panel("vault_graph")),
+        ("g f", C::FollowLink),
+        ("tab", C::ToggleFoldAtCursor),
+        ("S-tab", C::CycleGlobalFolds),
+        // Existing projection toggles are untouched.
+        ("space t m", C::ToggleMarkdownProjection),
+    ];
+    for km in [Keymap::helix(), Keymap::neovim(), Keymap::doom()] {
+        assert_table(&km, Mode::Normal, &leader);
+    }
+    assert_table(
+        &Keymap::helix(),
+        Mode::Normal,
+        &[("space m", C::ToggleMarkdownProjection)],
+    );
+    let emacs = Keymap::emacs();
+    for mode in [Mode::Insert, Mode::Normal] {
+        assert_table(
+            &emacs,
+            mode,
+            &[
+                ("C-c z", C::ToggleZenMode),
+                ("C-c Z", C::ToggleMinimalMode),
+                ("C-c o", C::FollowLink),
+                ("C-c t", C::OrgCycleTodo),
+                ("C-c c", C::OrgToggleCheckbox),
+                ("C-c lt", C::OrgPromote),
+                ("C-c gt", C::OrgDemote),
+                ("C-c a", C::OpenOrgAgenda),
+                ("C-c g", C::OpenVaultGraph),
+                ("C-c b", panel("vault_graph")),
+                ("C-c f", C::ToggleFoldAtCursor),
+                ("S-tab", C::CycleGlobalFolds),
+            ],
+        );
+    }
+    // Tab still indents in Insert mode.
+    assert_eq!(
+        bound(&Keymap::helix(), Mode::Insert, "tab"),
+        Some(C::InsertText("    ".into()))
+    );
+}
+
+#[test]
+fn projection_toggle_cycles_org_between_rich_and_code() {
+    use zeile_core::{LanguageId, ProjectionKind};
+    let mut ws = Workspace::new();
+    ws.open_scratch("plan.org", "* TODO Ship\n", LanguageId::Org);
+    assert_eq!(ws.active_pane().projection, ProjectionKind::OrgRich);
+    ws.execute_command(CommandId::ToggleMarkdownProjection);
+    assert_eq!(ws.active_pane().projection, ProjectionKind::Code);
+    ws.execute_command(CommandId::ToggleMarkdownProjection);
+    assert_eq!(ws.active_pane().projection, ProjectionKind::OrgRich);
+
+    ws.open_scratch("notes.md", "# Hi\n", LanguageId::Markdown);
+    assert_eq!(ws.active_pane().projection, ProjectionKind::MarkdownRich);
+    ws.execute_command(CommandId::ToggleMarkdownProjection);
+    assert_eq!(ws.active_pane().projection, ProjectionKind::RawSource);
+}

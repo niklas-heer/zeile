@@ -8,7 +8,11 @@
 //! - [`scene`]: faces, runs, conceal ranges, islands, and [`RowSpec`].
 //! - [`mapping`]: exact display-to-source mapping across conceal ranges.
 //! - [`heights`]: Fenwick-backed row heights and scroll anchors.
-//! - [`markdown`]: live Markdown analysis with conceal, reveal, and islands.
+//! - [`markdown`]: live Markdown analysis with conceal, reveal, and islands,
+//!   including Obsidian `[[wikilinks]]` and `#tags`.
+//! - [`org`]: live Org-mode analysis on the same row pipeline, plus outline
+//!   fold helpers for Org and Markdown.
+//! - [`links`]: wikilink, tag, and link scanners and link-under-cursor lookup.
 //! - [`diff`]: `similar`-based word diffs and gutter marks.
 //! - [`projection`]: the unified, lazy buffer-to-rows projection.
 //! - [`themes`]: the built-in palette catalog and WCAG contrast helpers.
@@ -16,8 +20,10 @@
 
 pub mod diff;
 pub mod heights;
+pub mod links;
 pub mod mapping;
 pub mod markdown;
+pub mod org;
 pub mod projection;
 mod runs;
 pub mod scene;
@@ -25,11 +31,20 @@ pub mod themes;
 
 pub use diff::{WordDiffChange, WordDiffKind, gutter_marks, word_diff_changes, word_diff_line};
 pub use heights::{HeightIndex, ScrollAnchor};
+pub use links::{
+    MarkdownLinkSpan, TagSpan, WikiLinkSpan, link_target_at, markdown_links_in_line, tags_in_line,
+    wikilink_at, wikilinks_in_line,
+};
 pub use mapping::LineDisplayMap;
 pub use markdown::{
     MarkdownAnalysis, MarkdownBlock, MarkdownBlockKind, MarkdownLine, MarkdownOptions,
     ParsedMarkdown, Touch, analyze_markdown, analyze_parsed_markdown, heading_scale,
     markdown_row_estimates, parse_markdown_document,
+};
+pub use org::{
+    FoldRange, OrgHeading, OutlineSyntax, ParsedOrg, all_heading_fold_ranges, analyze_org,
+    analyze_parsed_org, heading_fold_ranges, org_heading_scale, org_row_estimates,
+    org_subtree_range, org_todo_face, outline_heading_levels, parse_org_document, subtree_range,
 };
 pub use projection::{BufferDecorations, Projection, ProjectionOptions};
 pub use scene::{

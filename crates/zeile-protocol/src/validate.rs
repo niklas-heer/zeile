@@ -13,6 +13,10 @@ pub const MAX_UI_DEPTH: usize = 32;
 pub const MAX_GEN_LINES: usize = 100_000;
 /// Largest [`GenLine::depth`].
 pub const MAX_LINE_DEPTH: usize = 32;
+/// Most knowledge-graph nodes a [`UiDocument`] may carry.
+pub const MAX_GRAPH_NODES: usize = 256;
+/// Most knowledge-graph edges a [`UiDocument`] may carry.
+pub const MAX_GRAPH_EDGES: usize = 1024;
 
 /// Why a [`UiDocument`] was rejected. Indices refer to [`UiDocument::nodes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +64,29 @@ pub enum UiDocumentError {
         index: usize,
         kind: NodeKind,
     },
+    TooManyGraphNodes {
+        count: usize,
+        max: usize,
+    },
+    TooManyGraphEdges {
+        count: usize,
+        max: usize,
+    },
+    /// Indices refer to [`UiDocument::graph_nodes`].
+    EmptyGraphNodeId {
+        index: usize,
+    },
+    DuplicateGraphNodeId {
+        id: String,
+        first: usize,
+        second: usize,
+    },
+    /// Edge `index` of [`UiDocument::graph_edges`] names `endpoint`, which is no graph
+    /// node id.
+    DanglingGraphEdge {
+        index: usize,
+        endpoint: String,
+    },
 }
 
 impl fmt::Display for UiDocumentError {
@@ -92,6 +119,22 @@ impl fmt::Display for UiDocumentError {
                 "node {index} is a {} and cannot have children",
                 kind.name()
             ),
+            Self::TooManyGraphNodes { count, max } => {
+                write!(f, "graph has {count} nodes; the limit is {max}")
+            }
+            Self::TooManyGraphEdges { count, max } => {
+                write!(f, "graph has {count} edges; the limit is {max}")
+            }
+            Self::EmptyGraphNodeId { index } => {
+                write!(f, "graph node {index} has an empty id")
+            }
+            Self::DuplicateGraphNodeId { id, first, second } => {
+                write!(f, "graph nodes {first} and {second} share the id `{id}`")
+            }
+            Self::DanglingGraphEdge { index, endpoint } => write!(
+                f,
+                "graph edge {index} points at `{endpoint}`, which is no graph node"
+            ),
         }
     }
 }
@@ -101,8 +144,57 @@ impl std::error::Error for UiDocumentError {}
 impl UiDocument {
     /// Check that the arena forms a bounded forest: unique non-empty ids, valid indices,
     /// no cycles, every node reachable from exactly one parent or root, depth at most
-    /// [`MAX_UI_DEPTH`], and at most [`MAX_UI_NODES`] nodes.
+    /// [`MAX_UI_DEPTH`], and at most [`MAX_UI_NODES`] nodes. The knowledge graph is checked
+    /// by [`Self::validate_graph`].
     pub fn validate(&self) -> Result<(), UiDocumentError> {
+        self.validate_graph()?;
+        self.validate_tree()
+    }
+
+    /// Check the knowledge graph: at most [`MAX_GRAPH_NODES`] nodes and
+    /// [`MAX_GRAPH_EDGES`] edges, unique non-empty node ids, and every edge endpoint
+    /// naming a node.
+    pub fn validate_graph(&self) -> Result<(), UiDocumentError> {
+        if self.graph_nodes.len() > MAX_GRAPH_NODES {
+            return Err(UiDocumentError::TooManyGraphNodes {
+                count: self.graph_nodes.len(),
+                max: MAX_GRAPH_NODES,
+            });
+        }
+        if self.graph_edges.len() > MAX_GRAPH_EDGES {
+            return Err(UiDocumentError::TooManyGraphEdges {
+                count: self.graph_edges.len(),
+                max: MAX_GRAPH_EDGES,
+            });
+        }
+        let mut ids: HashMap<&str, usize> = HashMap::with_capacity(self.graph_nodes.len());
+        for (index, node) in self.graph_nodes.iter().enumerate() {
+            if node.id.is_empty() {
+                return Err(UiDocumentError::EmptyGraphNodeId { index });
+            }
+            if let Some(&first) = ids.get(node.id.as_str()) {
+                return Err(UiDocumentError::DuplicateGraphNodeId {
+                    id: node.id.clone(),
+                    first,
+                    second: index,
+                });
+            }
+            ids.insert(&node.id, index);
+        }
+        for (index, edge) in self.graph_edges.iter().enumerate() {
+            for endpoint in [&edge.from, &edge.to] {
+                if !ids.contains_key(endpoint.as_str()) {
+                    return Err(UiDocumentError::DanglingGraphEdge {
+                        index,
+                        endpoint: endpoint.clone(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_tree(&self) -> Result<(), UiDocumentError> {
         let n = self.nodes.len();
         if n > MAX_UI_NODES {
             return Err(UiDocumentError::TooManyNodes {
@@ -393,7 +485,7 @@ impl PluginView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::abi::{Face, ProtoSpan, UiNode};
+    use crate::abi::{Face, GraphEdge, GraphNode, ProtoSpan, UiNode};
 
     fn node(id: &str, children: &[usize]) -> UiNode {
         UiNode {
@@ -406,7 +498,81 @@ mod tests {
         UiDocument {
             roots: roots.to_vec(),
             nodes,
+            ..UiDocument::default()
         }
+    }
+
+    fn graph(nodes: &[&str], edges: &[(&str, &str)]) -> UiDocument {
+        UiDocument {
+            graph_nodes: nodes.iter().map(|id| GraphNode::new(*id, *id)).collect(),
+            graph_edges: edges.iter().map(|(a, b)| GraphEdge::new(*a, *b)).collect(),
+            ..UiDocument::default()
+        }
+    }
+
+    #[test]
+    fn accepts_a_valid_graph() {
+        let g = graph(
+            &["a", "b", "c"],
+            &[("a", "b"), ("b", "c"), ("c", "a"), ("a", "a")],
+        );
+        assert_eq!(g.validate(), Ok(()));
+        assert!(g.has_graph());
+        assert!(!UiDocument::default().has_graph());
+    }
+
+    #[test]
+    fn rejects_bad_graph_ids_and_dangling_edges() {
+        assert_eq!(
+            graph(&["a", ""], &[]).validate(),
+            Err(UiDocumentError::EmptyGraphNodeId { index: 1 })
+        );
+        assert_eq!(
+            graph(&["a", "b", "a"], &[]).validate(),
+            Err(UiDocumentError::DuplicateGraphNodeId {
+                id: "a".to_owned(),
+                first: 0,
+                second: 2
+            })
+        );
+        let err = graph(&["a", "b"], &[("a", "b"), ("b", "ghost")])
+            .validate()
+            .unwrap_err();
+        assert_eq!(
+            err,
+            UiDocumentError::DanglingGraphEdge {
+                index: 1,
+                endpoint: "ghost".to_owned()
+            }
+        );
+        assert!(err.to_string().contains("`ghost`"), "{err}");
+        assert!(matches!(
+            graph(&["a"], &[("nope", "a")]).validate(),
+            Err(UiDocumentError::DanglingGraphEdge { index: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn enforces_the_graph_limits() {
+        let ids: Vec<String> = (0..=MAX_GRAPH_NODES).map(|i| format!("n{i}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        assert_eq!(
+            graph(&refs, &[]).validate(),
+            Err(UiDocumentError::TooManyGraphNodes {
+                count: MAX_GRAPH_NODES + 1,
+                max: MAX_GRAPH_NODES
+            })
+        );
+        assert_eq!(graph(&refs[..MAX_GRAPH_NODES], &[]).validate(), Ok(()));
+        let edges = vec![("a", "a"); MAX_GRAPH_EDGES + 1];
+        assert_eq!(
+            graph(&["a"], &edges).validate(),
+            Err(UiDocumentError::TooManyGraphEdges {
+                count: MAX_GRAPH_EDGES + 1,
+                max: MAX_GRAPH_EDGES
+            })
+        );
+        assert_eq!(graph(&["a"], &edges[..MAX_GRAPH_EDGES]).validate(), Ok(()));
     }
 
     #[test]

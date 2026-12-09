@@ -158,6 +158,8 @@ impl TextEncoding {
 pub enum LanguageId {
     Rust,
     Markdown,
+    /// Emacs Org-mode outlines (`.org`).
+    Org,
     Morrow,
     Json,
     Toml,
@@ -191,6 +193,7 @@ impl LanguageId {
         match ext.as_str() {
             "rs" => Self::Rust,
             "md" | "markdown" | "mdx" => Self::Markdown,
+            "org" => Self::Org,
             "mr" => Self::Morrow,
             "json" | "jsonc" => Self::Json,
             "toml" => Self::Toml,
@@ -209,6 +212,7 @@ impl LanguageId {
         match self {
             Self::Rust => "rust",
             Self::Markdown => "markdown",
+            Self::Org => "org",
             Self::Morrow => "morrow",
             Self::Json => "json",
             Self::Toml => "toml",
@@ -219,6 +223,37 @@ impl LanguageId {
             Self::Go => "go",
             Self::Plain => "plaintext",
         }
+    }
+
+    /// The stable lowercase name. Same as [`LanguageId::name`].
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.name()
+    }
+
+    /// A human-readable name for status bars and pickers.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Rust => "Rust",
+            Self::Markdown => "Markdown",
+            Self::Org => "Org",
+            Self::Morrow => "Morrow",
+            Self::Json => "JSON",
+            Self::Toml => "TOML",
+            Self::Python => "Python",
+            Self::JavaScript => "JavaScript",
+            Self::Bash => "Bash",
+            Self::C => "C",
+            Self::Go => "Go",
+            Self::Plain => "Plain Text",
+        }
+    }
+
+    /// True for prose formats with a rich projection (Markdown and Org).
+    #[must_use]
+    pub const fn is_rich_prose(self) -> bool {
+        matches!(self, Self::Markdown | Self::Org)
     }
 }
 
@@ -950,6 +985,12 @@ mod tests {
             LanguageId::from_path(Path::new("Cargo.lock")),
             LanguageId::Toml
         );
+        assert_eq!(
+            LanguageId::from_path(Path::new("notes/Agenda.ORG")),
+            LanguageId::Org
+        );
+        assert_eq!(LanguageId::Org.as_str(), "org");
+        assert_eq!(LanguageId::Org.display_name(), "Org");
         assert_eq!(
             LanguageId::from_path(Path::new("x.unknown")),
             LanguageId::Plain

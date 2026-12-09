@@ -5,13 +5,16 @@
 //! The mapping is stored as a short list of segments, so construction does not
 //! touch every line of a Code buffer and [`Projection::row_spec`] builds one
 //! row on demand.
+//!
+//! Rich Markdown and rich Org share one row pipeline: both analyses produce a
+//! [`MarkdownAnalysis`] with the same row kinds, conceal ranges, and islands.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
 
 use zeile_core::{
-    BufferKind, ByteOffset, DocumentText, GeneratedBuffer, ImePreedit, LineIdx, ProjectionKind,
-    SelectionSet,
+    BufferKind, ByteOffset, DocumentText, GeneratedBuffer, ImePreedit, LanguageId, LineIdx,
+    ProjectionKind, SelectionSet,
 };
 
 use crate::diff::{WordDiffChange, WordDiffKind};
@@ -21,6 +24,7 @@ use crate::markdown::{
     MarkdownAnalysis, MarkdownOptions, ParsedMarkdown, Touch, analyze_markdown,
     analyze_parsed_markdown, island_height, leading_ws,
 };
+use crate::org::{ParsedOrg, analyze_org, analyze_parsed_org};
 use crate::runs::{Layer, TIER_INLINE, TIER_OVERLAY, TIER_SYNTAX, flatten};
 use crate::scene::{
     BgKind, ConcealRange, DisplayFace, GutterMark, InlineDiagnostic, IslandKind, RowCaret, RowKind,
@@ -46,7 +50,8 @@ pub struct ProjectionOptions {
     pub insert_mode: bool,
     /// Width of one column, used for hanging indents.
     pub char_width_px: f32,
-    /// Overrides the Markdown options implied by the projection kind.
+    /// Overrides the Markdown (and Org) options implied by the projection
+    /// kind.
     pub markdown: Option<MarkdownOptions>,
 }
 
@@ -81,6 +86,7 @@ impl<'a> Source<'a> {
 enum Mode {
     Code,
     Markdown { rich: bool },
+    Org { rich: bool },
     Generated,
     Empty,
 }
@@ -93,6 +99,14 @@ enum Body {
         end_line: usize,
         island: usize,
     },
+}
+
+/// A cached caret-independent parse handed to [`Projection::build`].
+#[derive(Debug, Clone, Copy)]
+enum Parsed<'p> {
+    None,
+    Markdown(&'p ParsedMarkdown),
+    Org(&'p ParsedOrg),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,7 +180,7 @@ impl<'a> Projection<'a> {
             decorations,
             ime_preedit,
             options,
-            None,
+            Parsed::None,
         )
     }
 
@@ -194,7 +208,34 @@ impl<'a> Projection<'a> {
             decorations,
             ime_preedit,
             options,
-            Some(parsed),
+            Parsed::Markdown(parsed),
+        )
+    }
+
+    /// Like [`Projection::with_options`], but reuses an Org parse cached for
+    /// the buffer's current revision. `parsed` is ignored for non-Org
+    /// projections and reparsed when it does not match the buffer text.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_parsed_org(
+        buffer: &'a BufferKind,
+        kind: ProjectionKind,
+        selections: &SelectionSet,
+        folds: &[(usize, usize)],
+        decorations: &'a BufferDecorations,
+        ime_preedit: Option<&'a ImePreedit>,
+        options: ProjectionOptions,
+        parsed: &ParsedOrg,
+    ) -> Self {
+        Self::build(
+            buffer,
+            kind,
+            selections,
+            folds,
+            decorations,
+            ime_preedit,
+            options,
+            Parsed::Org(parsed),
         )
     }
 
@@ -207,18 +248,21 @@ impl<'a> Projection<'a> {
         decorations: &'a BufferDecorations,
         ime_preedit: Option<&'a ImePreedit>,
         options: ProjectionOptions,
-        parsed: Option<&ParsedMarkdown>,
+        parsed: Parsed<'_>,
     ) -> Self {
         let source = match buffer {
             BufferKind::Text(doc) => Source::Text(doc.text()),
             BufferKind::Generated(g) => Source::Generated(g),
             BufferKind::Panel(_) => Source::Empty,
         };
+        let is_org = matches!(buffer, BufferKind::Text(doc) if doc.language() == LanguageId::Org);
         let mode = match (source, kind) {
             (Source::Empty, _) => Mode::Empty,
             (Source::Generated(_), _) => Mode::Generated,
             (Source::Text(_), ProjectionKind::Code) => Mode::Code,
             (Source::Text(_), ProjectionKind::MarkdownRich) => Mode::Markdown { rich: true },
+            (Source::Text(_), ProjectionKind::OrgRich) => Mode::Org { rich: true },
+            (Source::Text(_), ProjectionKind::RawSource) if is_org => Mode::Org { rich: false },
             (Source::Text(_), ProjectionKind::RawSource) => Mode::Markdown { rich: false },
         };
         let line_count = source.text().map_or(0, DocumentText::line_count);
@@ -258,22 +302,33 @@ impl<'a> Projection<'a> {
             .map(|(t, p)| t.byte_to_line(ByteOffset(p)).0);
 
         let mut islands: Vec<IslandKind> = Vec::new();
+        let rich_options = |rich: bool| {
+            options.markdown.unwrap_or(if rich {
+                MarkdownOptions::RICH
+            } else {
+                MarkdownOptions::RAW
+            })
+        };
         let markdown = match (mode, source) {
             (Mode::Markdown { rich }, Source::Text(text)) => {
-                let md_options = options.markdown.unwrap_or(if rich {
-                    MarkdownOptions::RICH
-                } else {
-                    MarkdownOptions::RAW
-                });
-                let analysis = match parsed {
-                    Some(p) => analyze_parsed_markdown(p, text, &touches, md_options),
-                    None => analyze_markdown(text, &touches, md_options),
-                };
-                islands.extend(analysis.islands.iter().cloned());
-                Some(analysis)
+                let md_options = rich_options(rich);
+                Some(match parsed {
+                    Parsed::Markdown(p) => analyze_parsed_markdown(p, text, &touches, md_options),
+                    _ => analyze_markdown(text, &touches, md_options),
+                })
+            }
+            (Mode::Org { rich }, Source::Text(text)) => {
+                let org_options = rich_options(rich);
+                Some(match parsed {
+                    Parsed::Org(p) => analyze_parsed_org(p, text, &touches, org_options),
+                    _ => analyze_org(text, &touches, org_options),
+                })
             }
             _ => None,
         };
+        if let Some(analysis) = &markdown {
+            islands.extend(analysis.islands.iter().cloned());
+        }
         for &(start, end) in folds {
             let end = end.min(line_count.saturating_sub(1));
             if end > start {
@@ -372,10 +427,14 @@ impl<'a> Projection<'a> {
     /// True when every row has the same height (Code, raw, and generated).
     #[must_use]
     pub const fn is_fixed_height(&self) -> bool {
-        !matches!(self.mode, Mode::Markdown { rich: true })
+        !matches!(
+            self.mode,
+            Mode::Markdown { rich: true } | Mode::Org { rich: true }
+        )
     }
 
-    /// The Markdown analysis, for Markdown projections.
+    /// The prose analysis, for Markdown and Org projections. Org analyses
+    /// use the same row kinds and faces as Markdown.
     #[must_use]
     pub const fn markdown(&self) -> Option<&MarkdownAnalysis> {
         self.markdown.as_ref()
@@ -470,7 +529,7 @@ impl<'a> Projection<'a> {
         let mut content_start = leading_ws(&line_text);
         let with_syntax;
         let kind = match self.mode {
-            Mode::Markdown { .. } => {
+            Mode::Markdown { .. } | Mode::Org { .. } => {
                 let md = self.markdown.as_ref().and_then(|m| m.lines.get(line));
                 let md_kind = md.map_or(RowKind::MarkdownParagraph, |m| m.kind.clone());
                 if let Some(md) = md {
@@ -480,7 +539,10 @@ impl<'a> Projection<'a> {
                     content_start = md.content_start;
                 }
                 with_syntax = matches!(md_kind, RowKind::MarkdownCodeLine)
-                    || self.mode == (Mode::Markdown { rich: false });
+                    || matches!(
+                        self.mode,
+                        Mode::Markdown { rich: false } | Mode::Org { rich: false }
+                    );
                 md_kind
             }
             Mode::Generated => {
@@ -822,6 +884,52 @@ mod tests {
             r1.runs
         );
         assert_eq!(r1.source_byte_start, line_start(src, 1));
+    }
+
+    #[test]
+    fn org_rich_projection_scales_conceals_and_collapses() {
+        let src = "* TODO Plan :work:\nbody\n#+BEGIN_SRC mermaid\ngraph TD\n#+END_SRC\nend";
+        let mut doc = TextDocument::new(DocumentText::from(src));
+        doc.set_language(LanguageId::Org);
+        let buf = BufferKind::Text(doc);
+        let deco = BufferDecorations::default();
+        let at_end = caret(src.len());
+        let p = Projection::new(&buf, ProjectionKind::OrgRich, &at_end, &[], &deco, None);
+        assert!(!p.is_fixed_height());
+        assert_eq!(p.row_count(), 4, "mermaid block collapses into one row");
+        let h = p.row_spec(0);
+        assert_eq!(h.kind, RowKind::MarkdownHeading(1));
+        assert!((h.font_scale - 1.65).abs() < f32::EPSILON);
+        assert_eq!(h.visible_text(), "TODO Plan :work:");
+        assert!(matches!(
+            p.row_spec(2).kind,
+            RowKind::Island(IslandKind::Mermaid { .. })
+        ));
+
+        let parsed = crate::org::parse_org_document(buf.text().expect("text"));
+        let on_heading = Projection::with_parsed_org(
+            &buf,
+            ProjectionKind::OrgRich,
+            &caret(2),
+            &[],
+            &deco,
+            None,
+            ProjectionOptions::default(),
+            &parsed,
+        );
+        assert_eq!(on_heading.row_spec(0).visible_text(), "* TODO Plan :work:");
+
+        // Raw source on an Org buffer keeps Org faces without conceal.
+        let raw = Projection::new(&buf, ProjectionKind::RawSource, &at_end, &[], &deco, None);
+        assert!(raw.is_fixed_height());
+        assert_eq!(raw.row_count(), 6);
+        assert!(raw.row_spec(0).conceal.is_empty());
+        assert!(
+            raw.row_spec(0)
+                .runs
+                .iter()
+                .any(|r| r.face == DisplayFace::OrgTodo)
+        );
     }
 
     #[test]

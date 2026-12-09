@@ -5,11 +5,12 @@ mod common;
 
 use common::builtin_supervisor;
 use zeile_plugin_host::{
-    HostSnapshot, PluginBrokerPolicy, PluginLimits, PluginSupervisor, RunTelemetry,
+    HostSnapshot, PluginBrokerPolicy, PluginLimits, PluginSupervisor, QueuedWrite, RunTelemetry,
     TranscriptCapture, WriteAccess, run_export, run_export_with,
 };
 use zeile_protocol::{
-    DiagnosticInfo, DiagnosticSeverity, GitFileStatus, GitStatusEntry, HostCodec, StateEnvelope,
+    Action, DiagnosticInfo, DiagnosticSeverity, GitFileStatus, GitStatusEntry, HostCodec,
+    OrgTaskInfo, PluginEvent, StateEnvelope, VaultGraphInfo, VaultLinkInfo, VaultNoteInfo,
     compile_builtin_plugin, json_payload,
 };
 
@@ -202,4 +203,191 @@ fn debug_recording_keeps_successful_views() {
         .unwrap();
     assert_eq!(sup.replay().len("diagnostics"), 2);
     assert_eq!(sup.replay().latest("diagnostics").unwrap().export, "view");
+}
+
+/// 300 Org tasks across 12 files: a mix of states, priorities, tags, and dates.
+fn org_agenda() -> HostSnapshot {
+    let states = ["TODO", "IN-PROGRESS", "DONE", "", "WAITING"];
+    let priorities = ["A", "B", "C", ""];
+    let tasks: Vec<OrgTaskInfo> = (0..300)
+        .map(|i| OrgTaskInfo {
+            path: format!("org/project_{}.org", i % 12),
+            line: i * 3,
+            level: 1 + i % 3,
+            state: states[i % states.len()].to_owned(),
+            priority: priorities[i % priorities.len()].to_owned(),
+            title: format!(
+                "Task {i}: follow up on the ünïcödé ✓ thread {}",
+                "x".repeat(i % 90)
+            ),
+            tags: vec!["work".to_owned(), format!("t{}", i % 5)],
+            scheduled: if i % 4 == 0 {
+                format!("2026-12-{:02}", 1 + i % 28)
+            } else {
+                String::new()
+            },
+            deadline: if i % 7 == 0 {
+                format!("2027-01-{:02}", 1 + i % 28)
+            } else {
+                String::new()
+            },
+        })
+        .collect();
+    HostSnapshot {
+        org_agenda_json: json_payload(&tasks).unwrap(),
+        ..HostSnapshot::default()
+    }
+}
+
+/// A 120-note vault with about 400 links, some broken, and seven tags.
+fn vault() -> HostSnapshot {
+    let n = 120;
+    let mut edges = Vec::new();
+    for i in 0..n {
+        for k in 1..=3 {
+            edges.push(VaultLinkInfo {
+                from: format!("notes/n{i}"),
+                to: format!("notes/n{}", (i + k * 17) % n),
+                label: format!("n{}", (i + k * 17) % n),
+                line: k * 4,
+                snippet: format!(
+                    "As discussed in [[n{}]], the ünïcödé plan holds.",
+                    (i + k) % n
+                ),
+                broken: false,
+            });
+        }
+        if i % 9 == 0 {
+            edges.push(VaultLinkInfo {
+                from: format!("notes/n{i}"),
+                to: format!("missing/{i}"),
+                label: format!("missing {i}"),
+                line: 20,
+                snippet: "a dangling [[link]]".to_owned(),
+                broken: true,
+            });
+        }
+    }
+    let nodes = (0..n)
+        .map(|i| VaultNoteInfo {
+            id: format!("notes/n{i}"),
+            rel_path: format!("notes/n{i}.md"),
+            title: format!("Note number {i}"),
+            kind: if i % 5 == 0 { "org" } else { "markdown" }.to_owned(),
+            tags: vec![format!("t{}", i % 7), "vault".to_owned()],
+            todo_open: i % 4,
+            todo_done: i % 3,
+            in_degree: 3,
+            out_degree: 3,
+        })
+        .collect();
+    let mut snap = HostSnapshot::from_lines(["# Note number 5"]);
+    snap.buffer_path = "notes/n5.md".to_owned();
+    snap.vault_graph_json = json_payload(&VaultGraphInfo { nodes, edges }).unwrap();
+    snap
+}
+
+fn assert_under_quarter(name: &str, telemetry: RunTelemetry, limits: &PluginLimits) {
+    assert!(
+        telemetry.fuel_used < limits.total_limits.fuel / 4,
+        "{name} used {} of {} fuel",
+        telemetry.fuel_used,
+        limits.total_limits.fuel
+    );
+}
+
+#[test]
+fn org_mode_renders_300_tasks_well_under_budget() {
+    let mut sup = builtin_supervisor();
+    let snap = org_agenda();
+    for tab in ["agenda", "todo", "done", "all"] {
+        sup.load_builtin("org_mode").unwrap();
+        let event = PluginEvent::Action(Action::new(format!("org:tab:{tab}")));
+        assert_eq!(sup.dispatch_event("org_mode", event, &snap).error, None);
+        let view = sup.refresh_view("org_mode", &snap).unwrap().clone();
+        let telemetry = sup.plugin("org_mode").unwrap().telemetry;
+        assert_under_quarter(&format!("org_mode/{tab}"), telemetry, sup.limits());
+        assert_eq!(view.panel.validate(), Ok(()));
+        let items = view.lines.iter().filter(|l| l.action.is_some()).count();
+        assert!(items <= 120, "{tab}: {items} items");
+        assert!(view.lines.iter().all(|l| l.text.chars().count() < 160));
+    }
+    // The `all` tab: 261 tasks (stateless, undated headings are not tasks), 120 shown.
+    let view = sup.view("org_mode").unwrap();
+    assert_eq!(
+        view.lines.last().map(|l| l.text.as_str()),
+        Some("  … 141 more tasks")
+    );
+}
+
+#[test]
+fn org_mode_edits_deep_in_a_large_file_within_budget() {
+    let lines: Vec<String> = (0..6_000)
+        .map(|i| {
+            if i % 10 == 0 {
+                format!("* TODO Heading {i}")
+            } else {
+                format!("- [ ] item {i} with ünïcödé text")
+            }
+        })
+        .collect();
+    let mut snap = HostSnapshot::from_lines(lines.clone());
+    snap.buffer_id = 9;
+    snap.cursor_line = 5_990;
+    let mut sup = builtin_supervisor();
+    sup.load_builtin("org_mode").unwrap();
+    let event = PluginEvent::Action(Action::new("org:cycle_todo"));
+    let result = sup.dispatch_event("org_mode", event, &snap);
+    assert_eq!(result.error, None);
+    let start: usize = lines[..5_990].iter().map(|l| l.len() + 1).sum();
+    assert_eq!(
+        result.writes,
+        [QueuedWrite::ProposeEdit {
+            buffer_id: 9,
+            start_byte: start,
+            end_byte: start + lines[5_990].len(),
+            insert: "* IN-PROGRESS Heading 5990".to_owned(),
+        }]
+    );
+    let telemetry = result.telemetry.expect("telemetry");
+    assert_under_quarter("org_mode/cycle_todo", telemetry, sup.limits());
+}
+
+#[test]
+fn vault_graph_renders_120_notes_well_under_budget() {
+    let mut sup = builtin_supervisor();
+    let snap = vault();
+    for (tab, tag) in [
+        ("backlinks", ""),
+        ("outgoing", ""),
+        ("tags", ""),
+        ("orphans", "t3"),
+    ] {
+        sup.load_builtin("vault_graph").unwrap();
+        let event = PluginEvent::Action(Action::new(format!("vault:tab:{tab}")));
+        assert_eq!(sup.dispatch_event("vault_graph", event, &snap).error, None);
+        if !tag.is_empty() {
+            let event = PluginEvent::Action(Action::new(format!("vault:tag:{tag}")));
+            sup.dispatch_event("vault_graph", event, &snap);
+        }
+        let view = sup.refresh_view("vault_graph", &snap).unwrap().clone();
+        let telemetry = sup.plugin("vault_graph").unwrap().telemetry;
+        assert_under_quarter(&format!("vault_graph/{tab}"), telemetry, sup.limits());
+        let panel = &view.panel;
+        assert_eq!(panel.validate(), Ok(()));
+        assert!(panel.graph_nodes.len() <= 80);
+        assert!(panel.graph_edges.len() <= 240);
+        assert_eq!(panel.graph_nodes[0].id, "notes/n5");
+        assert!(panel.graph_nodes[0].active);
+        if tag.is_empty() {
+            assert_eq!(panel.graph_nodes.len(), 80);
+        } else {
+            let tagged = panel
+                .graph_nodes
+                .iter()
+                .filter(|n| !n.active && !n.broken)
+                .all(|n| n.group == tag);
+            assert!(tagged, "{:?}", panel.graph_nodes);
+        }
+    }
 }

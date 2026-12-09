@@ -21,6 +21,8 @@ pub mod type_names {
     pub const GEN_LINE: &str = "editor.GenLine";
     pub const NODE_KIND: &str = "editor.NodeKind";
     pub const UI_NODE: &str = "editor.UiNode";
+    pub const GRAPH_NODE: &str = "editor.GraphNode";
+    pub const GRAPH_EDGE: &str = "editor.GraphEdge";
     pub const UI_DOCUMENT: &str = "editor.UiDocument";
     pub const PLUGIN_VIEW: &str = "editor.PluginView";
     pub const STATE_ENVELOPE: &str = "editor.StateEnvelope";
@@ -382,15 +384,95 @@ impl UiNode {
     }
 }
 
-/// Structured panel: a forest over a flat node arena (`editor.UiDocument`).
-/// Call [`UiDocument::validate`] before rendering one received from a plugin.
+/// Knowledge-graph node a panel asks the host to draw (`editor.GraphNode`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct GraphNode {
+    /// Unique, non-empty id; [`GraphEdge`] endpoints refer to it.
+    pub id: String,
+    pub label: String,
+    /// Color family, such as a primary tag, `"org"`, `"markdown"`, or `"broken"`.
+    pub group: String,
+    /// Link count used to size the node. Plugin-supplied: clamp before use.
+    pub degree: i64,
+    /// The note open in the editor.
+    pub active: bool,
+    /// Target of a link that resolves to no note.
+    pub broken: bool,
+    /// Open tasks in the note. Plugin-supplied: clamp before use.
+    pub todo_open: i64,
+}
+
+record_codec!(
+    GraphNode,
+    type_names::GRAPH_NODE,
+    [
+        0 => id,
+        1 => label,
+        2 => group,
+        3 => degree,
+        4 => active,
+        5 => broken,
+        6 => todo_open,
+    ]
+);
+
+impl GraphNode {
+    /// A node with Morrow's field defaults.
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Directed link between two [`GraphNode`] ids (`editor.GraphEdge`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct GraphEdge {
+    pub from: String,
+    pub to: String,
+    /// The link target does not exist.
+    pub broken: bool,
+}
+
+record_codec!(GraphEdge, type_names::GRAPH_EDGE, [0 => from, 1 => to, 2 => broken]);
+
+impl GraphEdge {
+    pub fn new(from: impl Into<String>, to: impl Into<String>) -> Self {
+        Self {
+            from: from.into(),
+            to: to.into(),
+            broken: false,
+        }
+    }
+}
+
+/// Structured panel: a forest over a flat node arena, plus an optional knowledge graph
+/// (`editor.UiDocument`). Call [`UiDocument::validate`] before rendering one received
+/// from a plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct UiDocument {
     pub roots: Vec<usize>,
     pub nodes: Vec<UiNode>,
+    /// Knowledge-graph nodes to draw natively; empty for panels without a graph.
+    pub graph_nodes: Vec<GraphNode>,
+    /// Links between [`Self::graph_nodes`] ids.
+    pub graph_edges: Vec<GraphEdge>,
 }
 
-record_codec!(UiDocument, type_names::UI_DOCUMENT, [0 => roots, 1 => nodes]);
+record_codec!(
+    UiDocument,
+    type_names::UI_DOCUMENT,
+    [0 => roots, 1 => nodes, 2 => graph_nodes, 3 => graph_edges]
+);
+
+impl UiDocument {
+    /// Whether the document carries a knowledge graph to draw.
+    pub fn has_graph(&self) -> bool {
+        !self.graph_nodes.is_empty()
+    }
+}
 
 /// Everything a plugin's `view` export returns (`editor.PluginView`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -466,6 +548,10 @@ pub struct EditorConfig {
     pub keymap: String,
     /// Themes defined inline in `config.mr`; select one by `name` with `theme`.
     pub custom_themes: Vec<ThemeDef>,
+    /// Hide tab bars and status chrome.
+    pub minimal_chrome: bool,
+    /// Centered text column width in logical pixels for zen layouts.
+    pub zen_width: u32,
 }
 
 /// Keymap preset names `EditorConfig.keymap` accepts.
@@ -492,6 +578,8 @@ record_codec!(
         7 => plugins,
         8 => keymap,
         9 => custom_themes,
+        10 => minimal_chrome,
+        11 => zen_width,
     ]
 );
 
@@ -509,9 +597,13 @@ impl Default for EditorConfig {
                 "outline".to_owned(),
                 "diagnostics".to_owned(),
                 "git_status".to_owned(),
+                "org_mode".to_owned(),
+                "vault_graph".to_owned(),
             ],
             keymap: "helix".to_owned(),
             custom_themes: Vec::new(),
+            minimal_chrome: false,
+            zen_width: 780,
         }
     }
 }
@@ -686,6 +778,74 @@ pub struct GitStatusEntry {
 pub struct GitDiff {
     pub path: String,
     pub lines: Vec<String>,
+}
+
+/// Element of `editor.org_agenda_json()` (`editor.OrgTaskInfo`): one Org-mode heading.
+/// Every field is always serialized; empty strings mean "absent".
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OrgTaskInfo {
+    /// Workspace-relative path.
+    pub path: String,
+    /// Zero-based line of the heading.
+    pub line: usize,
+    /// Number of leading `*`.
+    pub level: usize,
+    /// TODO keyword (`"TODO"`, `"IN-PROGRESS"`, `"DONE"`, ...) or `""`.
+    pub state: String,
+    /// `"A"`, `"B"`, `"C"`, or `""`.
+    pub priority: String,
+    pub title: String,
+    pub tags: Vec<String>,
+    /// ISO date (`"2026-12-09"`) or `""`.
+    pub scheduled: String,
+    /// ISO date or `""`.
+    pub deadline: String,
+}
+
+/// Note of `editor.vault_graph_json()` (`editor.VaultNoteInfo`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultNoteInfo {
+    /// Stable unique id, usually the workspace-relative path without extension.
+    pub id: String,
+    /// Workspace-relative path.
+    pub rel_path: String,
+    pub title: String,
+    /// `"markdown"` or `"org"`.
+    pub kind: String,
+    pub tags: Vec<String>,
+    pub todo_open: usize,
+    pub todo_done: usize,
+    /// Links pointing at this note.
+    pub in_degree: usize,
+    /// Links leaving this note.
+    pub out_degree: usize,
+}
+
+/// Link of `editor.vault_graph_json()` (`editor.VaultLinkInfo`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultLinkInfo {
+    /// Id of the note containing the link.
+    pub from: String,
+    /// Id of the target note, or the unresolved target text when `broken`.
+    pub to: String,
+    /// Link text as written.
+    pub label: String,
+    /// Zero-based line of the link in `from`.
+    pub line: usize,
+    /// Surrounding text, one line.
+    pub snippet: String,
+    pub broken: bool,
+}
+
+/// Result of `editor.vault_graph_json()` (`editor.VaultGraphInfo`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultGraphInfo {
+    pub nodes: Vec<VaultNoteInfo>,
+    pub edges: Vec<VaultLinkInfo>,
 }
 
 /// Serialize a payload for a `*_json` extern answer, such as `&[SymbolInfo]` for

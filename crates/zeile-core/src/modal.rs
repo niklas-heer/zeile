@@ -462,6 +462,29 @@ pub enum CommandId {
     SetKeymapNeovim,
     SetKeymapEmacs,
     SetKeymapDoom,
+    // Notes, Org, and focus (v0.3); all host-handled.
+    /// Hides chrome around the text column (zen mode).
+    ToggleZenMode,
+    /// Hides secondary chrome but keeps the status line (minimal mode).
+    ToggleMinimalMode,
+    /// Follows the `[[wikilink]]`, Org link, or Markdown link under the cursor.
+    FollowLink,
+    /// Folds or unfolds the heading subtree at the cursor.
+    ToggleFoldAtCursor,
+    /// Cycles global folds: overview, contents, show all.
+    CycleGlobalFolds,
+    /// Cycles the Org TODO keyword of the heading at the cursor.
+    OrgCycleTodo,
+    /// Toggles the checkbox of the list item at the cursor.
+    OrgToggleCheckbox,
+    /// Promotes the heading at the cursor one level.
+    OrgPromote,
+    /// Demotes the heading at the cursor one level.
+    OrgDemote,
+    /// Opens the vault link graph.
+    OpenVaultGraph,
+    /// Opens the Org agenda.
+    OpenOrgAgenda,
 }
 
 static COMMANDS: &[(&str, CommandId, &str)] = &[
@@ -700,6 +723,45 @@ static COMMANDS: &[(&str, CommandId, &str)] = &[
         CommandId::SetKeymapDoom,
         "Switch to the Doom Emacs keymap",
     ),
+    (
+        "toggle_zen_mode",
+        CommandId::ToggleZenMode,
+        "Toggle zen mode",
+    ),
+    (
+        "toggle_minimal_mode",
+        CommandId::ToggleMinimalMode,
+        "Toggle minimal mode",
+    ),
+    (
+        "follow_link",
+        CommandId::FollowLink,
+        "Follow link under cursor",
+    ),
+    (
+        "toggle_fold",
+        CommandId::ToggleFoldAtCursor,
+        "Fold or unfold heading",
+    ),
+    (
+        "cycle_global_folds",
+        CommandId::CycleGlobalFolds,
+        "Cycle folds: overview, contents, all",
+    ),
+    (
+        "org_cycle_todo",
+        CommandId::OrgCycleTodo,
+        "Cycle TODO state",
+    ),
+    (
+        "org_toggle_checkbox",
+        CommandId::OrgToggleCheckbox,
+        "Toggle checkbox",
+    ),
+    ("org_promote", CommandId::OrgPromote, "Promote heading"),
+    ("org_demote", CommandId::OrgDemote, "Demote heading"),
+    ("open_vault_graph", CommandId::OpenVaultGraph, "Vault graph"),
+    ("open_org_agenda", CommandId::OpenOrgAgenda, "Org agenda"),
 ];
 
 /// Helix command names accepted as aliases.
@@ -745,6 +807,14 @@ static ALIASES: &[(&str, &str)] = &[
     ("other_window", "focus_next_pane"),
     ("rotate_view", "focus_next_pane"),
     ("rotate_view_reverse", "focus_prev_pane"),
+    ("zen", "toggle_zen_mode"),
+    ("minimal", "toggle_minimal_mode"),
+    ("org_todo", "org_cycle_todo"),
+    ("org_checkbox", "org_toggle_checkbox"),
+    ("graph", "open_vault_graph"),
+    ("vault_graph", "open_vault_graph"),
+    ("agenda", "open_org_agenda"),
+    ("org_agenda", "open_org_agenda"),
 ];
 
 /// User-facing commands for the command palette, grouped by category.
@@ -767,6 +837,12 @@ static PALETTE_COMMANDS: &[CommandId] = &[
     // View
     CommandId::ToggleSidebar,
     CommandId::ToggleMarkdownProjection,
+    CommandId::ToggleZenMode,
+    CommandId::ToggleMinimalMode,
+    CommandId::ToggleFoldAtCursor,
+    CommandId::CycleGlobalFolds,
+    CommandId::OpenVaultGraph,
+    CommandId::OpenOrgAgenda,
     CommandId::CommandMode,
     // Window
     CommandId::SplitVertical,
@@ -814,9 +890,14 @@ static PALETTE_COMMANDS: &[CommandId] = &[
     CommandId::Unindent,
     CommandId::OpenBelow,
     CommandId::OpenAbove,
+    CommandId::OrgCycleTodo,
+    CommandId::OrgToggleCheckbox,
+    CommandId::OrgPromote,
+    CommandId::OrgDemote,
     // Navigation
     CommandId::DocStart,
     CommandId::DocEnd,
+    CommandId::FollowLink,
     CommandId::SelectAll,
     CommandId::ExtendLine,
     CommandId::MatchBracket,
@@ -941,7 +1022,8 @@ impl CommandId {
             | Self::CollapseSelection
             | Self::FlipSelection
             | Self::NormalMode
-            | Self::SelectMode => "Navigation",
+            | Self::SelectMode
+            | Self::FollowLink => "Navigation",
             Self::InsertBefore
             | Self::InsertAfter
             | Self::InsertLineStart
@@ -963,14 +1045,24 @@ impl CommandId {
             | Self::Unindent
             | Self::DeleteLine
             | Self::YankLine
-            | Self::KillToLineEnd => "Editing",
+            | Self::KillToLineEnd
+            | Self::OrgCycleTodo
+            | Self::OrgToggleCheckbox
+            | Self::OrgPromote
+            | Self::OrgDemote => "Editing",
             Self::SearchPrompt | Self::SearchNext | Self::SearchPrev | Self::OpenGlobalSearch => {
                 "Search"
             }
             Self::CommandMode
             | Self::OpenCommandPalette
             | Self::ToggleMarkdownProjection
-            | Self::ToggleSidebar => "View",
+            | Self::ToggleSidebar
+            | Self::ToggleZenMode
+            | Self::ToggleMinimalMode
+            | Self::ToggleFoldAtCursor
+            | Self::CycleGlobalFolds
+            | Self::OpenVaultGraph
+            | Self::OpenOrgAgenda => "View",
             Self::ClosePane
             | Self::SplitHorizontal
             | Self::SplitVertical
@@ -1051,6 +1143,17 @@ impl CommandId {
                 | Self::NextDiagnostic
                 | Self::PrevDiagnostic
                 | Self::PluginKeyAction(_)
+                | Self::ToggleZenMode
+                | Self::ToggleMinimalMode
+                | Self::FollowLink
+                | Self::ToggleFoldAtCursor
+                | Self::CycleGlobalFolds
+                | Self::OrgCycleTodo
+                | Self::OrgToggleCheckbox
+                | Self::OrgPromote
+                | Self::OrgDemote
+                | Self::OpenVaultGraph
+                | Self::OpenOrgAgenda
         )
     }
 }
@@ -1337,6 +1440,33 @@ fn plugin_panel(name: &str) -> KeyAction {
     cmd(CommandId::OpenPluginPanel(name.to_owned()))
 }
 
+/// Notes, Org, vault, fold, and focus bindings shared by the Space-leader
+/// homes (Helix, Neovim, Doom).
+fn notes_leader_bindings() -> Vec<(&'static str, KeyAction)> {
+    use CommandId as C;
+    vec![
+        ("g f", cmd(C::FollowLink)),
+        ("tab", cmd(C::ToggleFoldAtCursor)),
+        ("S-tab", cmd(C::CycleGlobalFolds)),
+        ("space z", cmd(C::ToggleZenMode)),
+        ("space Z", cmd(C::ToggleMinimalMode)),
+        ("space t z", cmd(C::ToggleZenMode)),
+        ("space a", cmd(C::OpenOrgAgenda)),
+        ("space n a", cmd(C::OpenOrgAgenda)),
+        ("space n t", cmd(C::OrgCycleTodo)),
+        ("space n c", cmd(C::OrgToggleCheckbox)),
+        ("space n lt", cmd(C::OrgPromote)),
+        ("space n gt", cmd(C::OrgDemote)),
+        ("space n f", cmd(C::ToggleFoldAtCursor)),
+        ("space n F", cmd(C::CycleGlobalFolds)),
+        ("space n l", cmd(C::FollowLink)),
+        ("space n g", cmd(C::OpenVaultGraph)),
+        ("space n b", plugin_panel("vault_graph")),
+        ("space v g", cmd(C::OpenVaultGraph)),
+        ("space v b", plugin_panel("vault_graph")),
+    ]
+}
+
 const NORMAL_SELECT: &[Mode] = &[Mode::Normal, Mode::Select];
 const EMACS_MODES: &[Mode] = &[Mode::Normal, Mode::Insert, Mode::Select];
 
@@ -1482,6 +1612,8 @@ impl Keymap {
             ("space h d", cmd(C::OpenInspector)),
             ("space h r", cmd(C::ReloadConfig)),
         ];
+        let normal: Vec<(&str, KeyAction)> =
+            normal.into_iter().chain(notes_leader_bindings()).collect();
         let window: Vec<(&str, CommandId)> = vec![
             ("v", C::SplitVertical),
             ("s", C::SplitHorizontal),
@@ -1512,6 +1644,8 @@ impl Keymap {
                 ("space w", "Window"),
                 ("space t", "Theme / Toggle"),
                 ("space h", "Help / Debug"),
+                ("space n", "Notes / Org"),
+                ("space v", "Vault / Graph"),
                 ("C-w", "Window"),
             ],
         );
@@ -1690,9 +1824,12 @@ impl Keymap {
             ("space h r", cmd(C::ReloadConfig)),
         ];
         km.bind_table(&[Mode::Normal], &leader);
+        km.bind_table(&[Mode::Normal], &notes_leader_bindings());
         km.label_table(
             &[Mode::Normal],
             &[
+                ("space n", "Notes / Org"),
+                ("space v", "Vault / Graph"),
                 ("space", "Leader"),
                 ("space f", "Find"),
                 ("space b", "Buffer"),
@@ -1755,6 +1892,7 @@ impl Keymap {
             ("space q q", cmd(C::Quit)),
         ];
         km.bind_table(&[Mode::Normal], &leader);
+        km.bind_table(&[Mode::Normal], &notes_leader_bindings());
         km.bind_table(
             &[Mode::Select, Mode::Insert],
             &[("A-x", cmd(C::OpenCommandPalette))],
@@ -1772,6 +1910,8 @@ impl Keymap {
                 ("space w", "window"),
                 ("space t", "toggle"),
                 ("space h", "help"),
+                ("space n", "notes"),
+                ("space v", "vault"),
                 ("space q", "quit"),
             ],
         );
@@ -1848,11 +1988,28 @@ impl Keymap {
             ("C-h r", cmd(C::ReloadConfig)),
             ("C-h o", plugin_panel("outline")),
             ("C-h e", plugin_panel("diagnostics")),
+            // C-c: notes, Org, vault, and focus
+            ("C-c z", cmd(C::ToggleZenMode)),
+            ("C-c Z", cmd(C::ToggleMinimalMode)),
+            ("C-c o", cmd(C::FollowLink)),
+            ("C-c t", cmd(C::OrgCycleTodo)),
+            ("C-c c", cmd(C::OrgToggleCheckbox)),
+            ("C-c lt", cmd(C::OrgPromote)),
+            ("C-c gt", cmd(C::OrgDemote)),
+            ("C-c a", cmd(C::OpenOrgAgenda)),
+            ("C-c g", cmd(C::OpenVaultGraph)),
+            ("C-c b", plugin_panel("vault_graph")),
+            ("C-c f", cmd(C::ToggleFoldAtCursor)),
+            ("S-tab", cmd(C::CycleGlobalFolds)),
         ];
         km.bind_table(EMACS_MODES, &chords);
         km.label_table(
             EMACS_MODES,
-            &[("C-x", "File / Window"), ("C-h", "Help / Debug")],
+            &[
+                ("C-x", "File / Window"),
+                ("C-h", "Help / Debug"),
+                ("C-c", "Notes / Org"),
+            ],
         );
 
         let insert: Vec<(&str, KeyAction)> = vec![
@@ -2286,6 +2443,26 @@ fn last_navigable_line(text: &DocumentText) -> LineIdx {
     } else {
         last
     }
+}
+
+/// Moves a vertical-motion `target` line out of folded interiors: past the
+/// fold when moving down (or onto its heading when the fold reaches the last
+/// line), onto the heading when moving up. Folds are inclusive `(start, end)`
+/// line ranges whose lines `start + 1..=end` are hidden.
+fn skip_folded(folds: &[(usize, usize)], mut target: usize, down: bool, last: usize) -> usize {
+    // Each step moves strictly up or down a fold, so this ends; the bound
+    // guards against malformed fold lists.
+    for _ in 0..=folds.len() {
+        let Some(&(start, end)) = folds
+            .iter()
+            .filter(|&&(s, e)| target > s && target <= e)
+            .max_by_key(|&&(s, e)| if down { e } else { usize::MAX - s })
+        else {
+            break;
+        };
+        target = if !down || end >= last { start } else { end + 1 };
+    }
+    target
 }
 
 fn grapheme_col(text: &DocumentText, pos: ByteOffset) -> usize {
@@ -3128,6 +3305,7 @@ impl Workspace {
         let single = pane.selections.len() == 1;
         let preferred = if single { pane.preferred_col } else { None };
         let last = last_navigable_line(text).0;
+        let folds = &pane.folds;
         let mut used_col = None;
         pane.selections.transform(|r| {
             let cur = if ctx.region { r.head } else { r.cursor(text) };
@@ -3139,6 +3317,7 @@ impl Workspace {
             } else {
                 line.saturating_sub(lines)
             };
+            let target = skip_folded(folds, target, down, last);
             let pos = pos_at_col(text, LineIdx(target), col);
             if ctx.region {
                 return SelectionRange::new(r.anchor, pos);
@@ -3181,6 +3360,8 @@ impl Workspace {
         &mut self,
         build: impl FnOnce(&DocumentText, &SelectionSet, &str) -> EditPlan,
     ) -> CommandOutcome {
+        // Never edit a hidden line silently: open any fold a selection is in.
+        self.reveal_folds_for_selections();
         let pane_id = self.active_pane;
         let Some(pane) = self.panes.get(&pane_id) else {
             return CommandOutcome::Unhandled;
@@ -3188,6 +3369,7 @@ impl Workspace {
         let buffer_id = pane.buffer_id;
         let before = pane.selections.clone();
         let indent = self.indent_unit.clone();
+        let folds = self.capture_folds(buffer_id);
         let Some(BufferKind::Text(doc)) = self.buffers.get_mut(&buffer_id) else {
             return self.fail("buffer is read-only");
         };
@@ -3217,6 +3399,7 @@ impl Workspace {
                     Some(pane_id),
                     std::slice::from_ref(&applied.changes),
                 );
+                self.remap_folds(buffer_id, folds, std::slice::from_ref(&applied.changes));
                 CommandOutcome::Handled
             }
             Err(e) => self.fail(e.to_string()),
@@ -3274,6 +3457,7 @@ impl Workspace {
     fn undo_redo(&mut self, redo: bool) -> CommandOutcome {
         let pane_id = self.active_pane;
         let buffer_id = self.active_buffer_id();
+        let folds = self.capture_folds(buffer_id);
         let Some(BufferKind::Text(doc)) = self.buffers.get_mut(&buffer_id) else {
             return self.fail("buffer is read-only");
         };
@@ -3284,6 +3468,7 @@ impl Workspace {
                     p.selections = replay.selection;
                 }
                 self.map_other_panes(buffer_id, Some(pane_id), &replay.applied);
+                self.remap_folds(buffer_id, folds, &replay.applied);
                 CommandOutcome::Handled
             }
             Ok(None) => {
@@ -3516,6 +3701,8 @@ impl Workspace {
         };
         match doc.reload_from_disk(&sel) {
             Ok(applied) => {
+                // The whole text was replaced; old fold lines mean nothing now.
+                self.clear_folds(buffer_id);
                 if let Some(p) = self.panes.get_mut(&pane_id) {
                     p.selections = applied.selection;
                 }
@@ -3793,17 +3980,21 @@ impl Workspace {
         })
     }
 
+    /// Toggles a prose buffer between its rich and source projections:
+    /// Markdown cycles `MarkdownRich -> RawSource`, Org cycles
+    /// `OrgRich -> Code`.
     fn toggle_markdown(&mut self) -> CommandOutcome {
-        let is_markdown = self
-            .active_document()
-            .is_some_and(|d| d.language() == LanguageId::Markdown);
-        if !is_markdown {
-            return self.fail("rich Markdown needs a Markdown buffer");
-        }
+        let language = self.active_document().map(|d| d.language());
+        let (rich, source) = match language {
+            Some(LanguageId::Markdown) => (ProjectionKind::MarkdownRich, ProjectionKind::RawSource),
+            Some(LanguageId::Org) => (ProjectionKind::OrgRich, ProjectionKind::Code),
+            _ => return self.fail("rich view needs a Markdown or Org buffer"),
+        };
         let pane = self.active_pane_mut();
-        pane.projection = match pane.projection {
-            ProjectionKind::MarkdownRich => ProjectionKind::RawSource,
-            _ => ProjectionKind::MarkdownRich,
+        pane.projection = if pane.projection == rich {
+            source
+        } else {
+            rich
         };
         CommandOutcome::Handled
     }
@@ -3812,6 +4003,9 @@ impl Workspace {
     /// and scrolls the primary cursor into view. An Emacs region keeps its
     /// exclusive endpoints and may be empty.
     fn finish_command(&mut self) {
+        // Wherever the command put the cursor (search, goto, jump), keep it
+        // on a visible line.
+        self.reveal_folds_for_selections();
         let mode = self.mode;
         let region = self.emacs_region();
         let vp = self.viewport_lines.max(1);
@@ -4205,7 +4399,18 @@ impl Workspace {
             | C::ToggleSidebar
             | C::NextDiagnostic
             | C::PrevDiagnostic
-            | C::PluginKeyAction(_)) => self.host(host),
+            | C::PluginKeyAction(_)
+            | C::ToggleZenMode
+            | C::ToggleMinimalMode
+            | C::FollowLink
+            | C::ToggleFoldAtCursor
+            | C::CycleGlobalFolds
+            | C::OrgCycleTodo
+            | C::OrgToggleCheckbox
+            | C::OrgPromote
+            | C::OrgDemote
+            | C::OpenVaultGraph
+            | C::OpenOrgAgenda) => self.host(host),
         }
     }
 }

@@ -35,6 +35,8 @@ pub const DEFAULT_CONFIG_MR: &str = include_str!("../plugins/default_config.mr")
 pub const OUTLINE_MR: &str = include_str!("../plugins/outline.mr");
 pub const DIAGNOSTICS_MR: &str = include_str!("../plugins/diagnostics.mr");
 pub const GIT_STATUS_MR: &str = include_str!("../plugins/git_status.mr");
+pub const ORG_MODE_MR: &str = include_str!("../plugins/org_mode.mr");
+pub const VAULT_GRAPH_MR: &str = include_str!("../plugins/vault_graph.mr");
 
 /// Pure keymap preset modules. Each exports `pub fn keybindings() -> Map<String, String>`
 /// in `config.mr` keybinding syntax (`"C-s": "save"`, `"insert:C-a": "line_start"`),
@@ -67,6 +69,8 @@ pub const BUILTIN_PLUGINS: &[(&str, &str)] = &[
     ("outline", OUTLINE_MR),
     ("diagnostics", DIAGNOSTICS_MR),
     ("git_status", GIT_STATUS_MR),
+    ("org_mode", ORG_MODE_MR),
+    ("vault_graph", VAULT_GRAPH_MR),
 ];
 
 /// Exports a plugin may define. `init`, `update`, and `view` are required; `work` and

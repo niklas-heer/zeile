@@ -12,10 +12,15 @@
 //! or options as a [`ParsedMarkdown`]; hosts cache it per `(BufferId,
 //! Revision)`. [`analyze_parsed_markdown`] then applies carets and options,
 //! which is cheap enough to run every frame. [`analyze_markdown`] does both.
+//!
+//! Obsidian-style `[[wikilinks]]` (with optional `|alias`) and inline
+//! `#tags` are recognized on top of CommonMark: wikilinks conceal their
+//! brackets and target, and tags take [`DisplayFace::Tag`].
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use zeile_core::{ByteOffset, DocumentText, LineIdx};
 
+use crate::links::{tags_in_line, wikilinks_in_line};
 use crate::runs::{Layer, TIER_BLOCK, TIER_INLINE, TIER_MARKER, TIER_SYNTAX, flatten};
 use crate::scene::{
     ConcealRange, DisplayFace, IslandKind, RowKind, StyledRun, UnderlineKind, normalize_conceal,
@@ -128,14 +133,14 @@ pub const fn heading_scale(level: u8) -> f32 {
     }
 }
 
-const PRIO_PARAGRAPH: u8 = 0;
-const PRIO_QUOTE: u8 = 1;
-const PRIO_BULLET: u8 = 2;
-const PRIO_TASK: u8 = 3;
-const PRIO_HEADING: u8 = 4;
-const PRIO_TABLE: u8 = 5;
-const PRIO_CODE_LINE: u8 = 6;
-const PRIO_CODE_FENCE: u8 = 7;
+pub(crate) const PRIO_PARAGRAPH: u8 = 0;
+pub(crate) const PRIO_QUOTE: u8 = 1;
+pub(crate) const PRIO_BULLET: u8 = 2;
+pub(crate) const PRIO_TASK: u8 = 3;
+pub(crate) const PRIO_HEADING: u8 = 4;
+pub(crate) const PRIO_TABLE: u8 = 5;
+pub(crate) const PRIO_CODE_LINE: u8 = 6;
+pub(crate) const PRIO_CODE_FENCE: u8 = 7;
 
 /// A fenced code block or table that may collapse into an island.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -359,16 +364,45 @@ struct TableCtx {
 }
 
 /// The parse stage: records faces, markers, and block candidates without
-/// looking at carets or options.
-struct Analyzer<'s> {
-    src: &'s str,
-    starts: Vec<usize>,
-    ends: Vec<usize>,
+/// looking at carets or options. Shared by the Markdown and Org parsers.
+pub(crate) struct Analyzer<'s> {
+    pub(crate) src: &'s str,
+    pub(crate) starts: Vec<usize>,
+    pub(crate) ends: Vec<usize>,
     lines: Vec<LineAcc>,
-    blocks: Vec<MarkdownBlock>,
+    pub(crate) blocks: Vec<MarkdownBlock>,
+    /// Absolute half-open ranges of inline code spans.
+    code_spans: Vec<(usize, usize)>,
 }
 
 impl<'s> Analyzer<'s> {
+    /// An analyzer over `src`, which must be the full text of `text`.
+    pub(crate) fn new(src: &'s str, text: &DocumentText) -> Self {
+        let line_count = text.line_count();
+        let mut starts = Vec::with_capacity(line_count);
+        let mut ends = Vec::with_capacity(line_count);
+        for line in 0..line_count {
+            starts.push(text.line_start_byte(LineIdx(line)).0);
+            ends.push(text.line_end_byte(LineIdx(line)).0);
+        }
+        Self {
+            src,
+            starts,
+            ends,
+            lines: vec![LineAcc::default(); line_count],
+            blocks: Vec::new(),
+            code_spans: Vec::new(),
+        }
+    }
+
+    pub(crate) fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub(crate) fn set_font_scale(&mut self, line: usize, scale: f32) {
+        self.lines[line].font_scale = scale;
+    }
+
     fn line_of(&self, abs: usize) -> usize {
         self.starts.partition_point(|&s| s <= abs).saturating_sub(1)
     }
@@ -380,12 +414,12 @@ impl<'s> Analyzer<'s> {
         (first, last.max(first))
     }
 
-    fn line_text(&self, line: usize) -> &'s str {
+    pub(crate) fn line_text(&self, line: usize) -> &'s str {
         let src: &'s str = self.src;
         &src[self.starts[line]..self.ends[line]]
     }
 
-    fn set_kind(&mut self, line: usize, kind: RowKind, prio: u8) {
+    pub(crate) fn set_kind(&mut self, line: usize, kind: RowKind, prio: u8) {
         let acc = &mut self.lines[line];
         if prio >= acc.prio {
             acc.kind = kind;
@@ -394,11 +428,11 @@ impl<'s> Analyzer<'s> {
     }
 
     /// Adds a face over an absolute range, split across lines.
-    fn layer(&mut self, start: usize, end: usize, tier: u8, face: DisplayFace) {
+    pub(crate) fn layer(&mut self, start: usize, end: usize, tier: u8, face: DisplayFace) {
         self.layer_with(start, end, tier, face, None);
     }
 
-    fn layer_with(
+    pub(crate) fn layer_with(
         &mut self,
         start: usize,
         end: usize,
@@ -423,7 +457,7 @@ impl<'s> Analyzer<'s> {
     }
 
     /// Adds a concealable marker over an absolute range.
-    fn marker(&mut self, start: usize, end: usize, span: (usize, usize)) {
+    pub(crate) fn marker(&mut self, start: usize, end: usize, span: (usize, usize)) {
         if start >= end {
             return;
         }
@@ -441,7 +475,7 @@ impl<'s> Analyzer<'s> {
         }
     }
 
-    fn set_content_start(&mut self, line: usize, local: usize) {
+    pub(crate) fn set_content_start(&mut self, line: usize, local: usize) {
         let acc = &mut self.lines[line];
         acc.content_start = Some(acc.content_start.map_or(local, |c| c.max(local)));
     }
@@ -517,7 +551,7 @@ impl<'s> Analyzer<'s> {
         self.set_content_start(line, marker_end - ls);
     }
 
-    fn delimited(&mut self, start: usize, end: usize, delim: usize, face: DisplayFace) {
+    pub(crate) fn delimited(&mut self, start: usize, end: usize, delim: usize, face: DisplayFace) {
         let delim = delim.min((end - start) / 2);
         self.layer(start, end, TIER_INLINE, face);
         if delim > 0 {
@@ -612,7 +646,51 @@ impl<'s> Analyzer<'s> {
         }
     }
 
-    fn finish(self) -> ParsedMarkdown {
+    /// Styles Obsidian `[[wikilinks]]` and inline `#tags` outside code.
+    /// Wikilinks conceal `[[`, `target|`, and `]]`; tags skip headings.
+    fn wikilinks_and_tags(&mut self) {
+        for line in 0..self.lines.len() {
+            let kind = self.lines[line].kind.clone();
+            if matches!(kind, RowKind::MarkdownCodeLine | RowKind::MarkdownCodeFence) {
+                continue;
+            }
+            let text = self.line_text(line);
+            let ls = self.starts[line];
+            let in_code = |a: usize, b: usize, spans: &[(usize, usize)]| {
+                spans.iter().any(|&(s, e)| a < e && b > s)
+            };
+            let links = wikilinks_in_line(text);
+            for link in &links {
+                let (a, b) = (ls + link.start_byte, ls + link.end_byte);
+                if in_code(a, b, &self.code_spans) {
+                    continue;
+                }
+                let span = (a, b);
+                self.layer(
+                    ls + link.label_start,
+                    ls + link.label_end,
+                    TIER_INLINE,
+                    DisplayFace::WikiLink,
+                );
+                self.marker(a, ls + link.label_start, span);
+                self.marker(ls + link.label_end, b, span);
+            }
+            if matches!(kind, RowKind::MarkdownHeading(_)) {
+                continue;
+            }
+            for tag in tags_in_line(text) {
+                let (a, b) = (ls + tag.start_byte, ls + tag.end_byte);
+                let in_link = links
+                    .iter()
+                    .any(|l| tag.start_byte < l.end_byte && tag.end_byte > l.start_byte);
+                if !in_link && !in_code(a, b, &self.code_spans) {
+                    self.layer(a, b, TIER_INLINE, DisplayFace::Tag);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn finish(self) -> ParsedMarkdown {
         ParsedMarkdown {
             source_len: self.src.len(),
             starts: self.starts,
@@ -653,6 +731,16 @@ pub fn analyze_parsed_markdown(
     if !parsed.matches(text) {
         return analyze_parsed_markdown(&parse_markdown_document(text), text, touches, options);
     }
+    apply_touches(parsed, text, touches, options)
+}
+
+/// Applies carets and options to a parse that matches `text`.
+pub(crate) fn apply_touches(
+    parsed: &ParsedMarkdown,
+    text: &DocumentText,
+    touches: &[Touch],
+    options: MarkdownOptions,
+) -> MarkdownAnalysis {
     let touched_lines = parsed.touched_lines(touches);
     let lines = parsed
         .lines
@@ -741,20 +829,7 @@ pub fn parse_markdown_document(text: &DocumentText) -> ParsedMarkdown {
     #[cfg(test)]
     PARSE_COUNT.with(|c| c.set(c.get() + 1));
     let src = text.slice_str(ByteOffset(0), ByteOffset(text.len_bytes()));
-    let line_count = text.line_count();
-    let mut starts = Vec::with_capacity(line_count);
-    let mut ends = Vec::with_capacity(line_count);
-    for line in 0..line_count {
-        starts.push(text.line_start_byte(LineIdx(line)).0);
-        ends.push(text.line_end_byte(LineIdx(line)).0);
-    }
-    let mut an = Analyzer {
-        src: &src,
-        starts,
-        ends,
-        lines: vec![LineAcc::default(); line_count],
-        blocks: Vec::new(),
-    };
+    let mut an = Analyzer::new(&src, text);
 
     let parser_options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
@@ -881,6 +956,7 @@ pub fn parse_markdown_document(text: &DocumentText) -> ParsedMarkdown {
                     cell.push_str(&t);
                 }
                 let ticks = src[start..end].bytes().take_while(|&b| b == b'`').count();
+                an.code_spans.push((start, end));
                 an.delimited(start, end, ticks, DisplayFace::InlineCode);
             }
             Event::TaskListMarker(checked) => an.task(items.last().copied(), start, end, checked),
@@ -888,6 +964,7 @@ pub fn parse_markdown_document(text: &DocumentText) -> ParsedMarkdown {
             _ => {}
         }
     }
+    an.wikilinks_and_tags();
     an.finish()
 }
 
@@ -1200,6 +1277,42 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn wikilinks_conceal_and_tags_style() {
+        let src = "See [[architecture|System Architecture]] and [[notes]] #project/sub `[[code]] #no`\n## Head #nottag\n```\n[[fenced]] #fenced\n```\nend";
+        let a = analyze(src, &[Touch::point(src.len())]);
+        assert_eq!(
+            visible(src, &a, 0),
+            "See System Architecture and notes #project/sub [[code]] #no"
+        );
+        let text = src.lines().next().unwrap_or("");
+        let faces = |line: usize, face: DisplayFace| -> Vec<String> {
+            let text = src.lines().nth(line).unwrap_or("");
+            a.lines[line]
+                .runs
+                .iter()
+                .filter(|r| r.face == face)
+                .map(|r| text[r.start..r.end].to_owned())
+                .collect()
+        };
+        assert_eq!(
+            faces(0, DisplayFace::WikiLink),
+            vec!["System Architecture", "notes"]
+        );
+        assert_eq!(faces(0, DisplayFace::Tag), vec!["#project/sub"]);
+        assert!(faces(1, DisplayFace::Tag).is_empty(), "no tags in headings");
+        assert!(
+            faces(3, DisplayFace::WikiLink).is_empty(),
+            "no links in code"
+        );
+        assert!(faces(3, DisplayFace::Tag).is_empty());
+        assert!(text.contains("[[code]]"));
+        // The caret on the line reveals the raw link.
+        let on = analyze(src, &[Touch::point(2)]);
+        assert!(on.lines[0].conceal.is_empty());
+        assert_eq!(visible(src, &on, 0), text);
     }
 
     #[test]

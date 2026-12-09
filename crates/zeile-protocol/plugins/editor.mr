@@ -116,12 +116,37 @@ pub record UiNode {
     max: Int = 0,
 }
 
-/// Structured panel: a forest over a flat node arena. Hosts reject documents with
-/// duplicate ids, invalid indices, cycles, shared or orphaned nodes, depth above 32, or
-/// more than 4096 nodes.
+/// Node of a knowledge graph a panel asks the host to draw natively. `id` is unique and
+/// non-empty; `group` picks a color family (for example a primary tag, `"org"`, or
+/// `"markdown"`); `degree` sizes the node; `active` marks the open note; `broken` marks
+/// the target of a link that resolves to no note; `todo_open` counts open tasks.
+pub record GraphNode {
+    id: String,
+    label: String,
+    group: String = "",
+    degree: Int = 0,
+    active: Bool = false,
+    broken: Bool = false,
+    todo_open: Int = 0,
+}
+
+/// Directed link between two `GraphNode` ids of the same document. `broken` marks a link
+/// whose target does not exist.
+pub record GraphEdge {
+    from: String,
+    to: String,
+    broken: Bool = false,
+}
+
+/// Structured panel: a forest over a flat node arena, plus an optional knowledge graph.
+/// Hosts reject documents with duplicate ids, invalid indices, cycles, shared or orphaned
+/// nodes, depth above 32, or more than 4096 nodes; and graphs with more than 256 nodes or
+/// 1024 edges, empty or duplicate node ids, or edges whose endpoints name no node.
 pub record UiDocument {
     roots: List<Int> = [],
     nodes: List<UiNode> = [],
+    graph_nodes: List<GraphNode> = [],
+    graph_edges: List<GraphEdge> = [],
 }
 
 /// Everything a plugin shows: a generated text buffer, an optional structured panel, and
@@ -195,6 +220,53 @@ pub record GitDiff {
     lines: List<String>,
 }
 
+/// Element of `org_agenda_json()`: one Org-mode heading. `line` is zero-based, `level` is
+/// the number of leading stars, `state` is the TODO keyword (`"TODO"`, `"IN-PROGRESS"`,
+/// `"DONE"`, ...) or `""`, `priority` is `"A"`, `"B"`, `"C"`, or `""`, and `scheduled`
+/// and `deadline` are ISO dates (`"2026-12-09"`) or `""`.
+pub record OrgTaskInfo {
+    path: String,
+    line: Int,
+    level: Int,
+    state: String,
+    priority: String,
+    title: String,
+    tags: List<String>,
+    scheduled: String,
+    deadline: String,
+}
+
+/// Note of `vault_graph_json()`. `id` is stable and unique (usually the workspace-relative
+/// path without extension), `kind` is `"markdown"` or `"org"`.
+pub record VaultNoteInfo {
+    id: String,
+    rel_path: String,
+    title: String,
+    kind: String,
+    tags: List<String>,
+    todo_open: Int,
+    todo_done: Int,
+    in_degree: Int,
+    out_degree: Int,
+}
+
+/// Link of `vault_graph_json()` from note `from` to note `to`, found on zero-based `line`
+/// of `from` with surrounding `snippet`. `broken` links name a `to` that is no note id.
+pub record VaultLinkInfo {
+    from: String,
+    to: String,
+    label: String,
+    line: Int,
+    snippet: String,
+    broken: Bool,
+}
+
+/// Result of `vault_graph_json()`.
+pub record VaultGraphInfo {
+    nodes: List<VaultNoteInfo>,
+    edges: List<VaultLinkInfo>,
+}
+
 // ---------------------------------------------------------------------------------------
 // User configuration (`config.mr` must stay pure: zero reachable externs)
 // ---------------------------------------------------------------------------------------
@@ -231,6 +303,8 @@ pub record ThemeDef {
 /// - `keymap` picks the base key bindings: `"helix"` (default), `"neovim"`, `"emacs"`, or
 ///   `"doom"`. `keybindings` are applied on top of it.
 /// - `theme` names a built-in theme or one of `custom_themes`.
+/// - `minimal_chrome` hides tab bars and status chrome; `zen_width` is the centered text
+///   column width in logical pixels.
 pub record EditorConfig {
     theme: String = "dark",
     font_size: Int = 14,
@@ -239,9 +313,11 @@ pub record EditorConfig {
     show_line_numbers: Bool = true,
     markdown_live_conceal: Bool = true,
     keybindings: Map<String, String> = [:],
-    plugins: List<String> = ["outline", "diagnostics", "git_status"],
+    plugins: List<String> = ["outline", "diagnostics", "git_status", "org_mode", "vault_graph"],
     keymap: String = "helix",
     custom_themes: List<ThemeDef> = [],
+    minimal_chrome: Bool = false,
+    zen_width: Int = 780,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -266,6 +342,11 @@ pub extern fn cursor_line() -> Int
 /// Text of zero-based line `index` without its line ending, or `None` when out of range.
 pub extern fn line_text(index: Int) -> Option<String>
 
+/// UTF-8 byte offset where zero-based `line` starts in the active buffer, or `-1` when out
+/// of range. Exact for every line ending (`\n`, `\r\n`, `\r`, U+2028, ...), so plugins
+/// never have to sum line lengths to build `propose_edit` ranges.
+pub extern fn line_start_byte(line: Int) -> Int
+
 /// JSON `List<SymbolInfo>` for the active buffer from the revision-cached symbol worker,
 /// or `""` / `"[]"` when no symbols are available yet.
 pub extern fn symbols_json() -> String
@@ -278,6 +359,13 @@ pub extern fn git_status_json() -> String
 
 /// JSON `GitDiff` for `path` from the last refresh, or `""` when unavailable.
 pub extern fn git_diff_json(path: String) -> String
+
+/// JSON `VaultGraphInfo`: workspace notes, their links, tags, and task counts, or
+/// `{"nodes":[],"edges":[]}` when no index is available yet.
+pub extern fn vault_graph_json() -> String
+
+/// JSON `List<OrgTaskInfo>`: Org-mode headings across the workspace, or `"[]"`.
+pub extern fn org_agenda_json() -> String
 
 // ---------------------------------------------------------------------------------------
 // Transactional write externs (capabilities: EditBuffer, Navigate, GitMutate, AsyncWork)

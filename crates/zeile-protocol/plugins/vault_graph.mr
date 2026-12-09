@@ -1,0 +1,884 @@
+import editor
+import std.text as stdtext
+
+/// Vault graph: backlinks, outgoing links, tags, and orphan notes of the workspace, plus a
+/// knowledge graph (`UiDocument.graph_nodes` / `graph_edges`) the host draws natively.
+///
+/// Actions (`update`):
+/// - `vault:tab:backlinks`, `vault:tab:outgoing`, `vault:tab:tags`, `vault:tab:orphans`
+///   switch the sidebar tab.
+/// - `vault:tag:<tag>` filters notes by tag; the active tag clears the filter.
+/// - `vault:open:<path>`, or `vault:open` with `text_arg: path`, opens a note.
+/// - `vault:jump` moves to `text_arg` (a path) at line `int_arg`.
+///
+/// Capabilities: reads the active buffer path and the workspace note graph; writes only
+/// through `editor.open_file` and `editor.jump_to`.
+
+/// Upper bound for rows in one tab; the rest is "… N more".
+const MAX_ITEMS = 100
+
+/// Upper bound for knowledge-graph nodes (host limit: 256).
+const MAX_GRAPH_NODES = 80
+
+/// Upper bound for knowledge-graph edges (host limit: 1024).
+const MAX_GRAPH_EDGES = 240
+
+/// Longest title or snippet before truncation, in characters.
+const MAX_LABEL = 48
+
+/// Labels are pre-cut to about this many bytes before character truncation.
+const LABEL_PRECUT = 200
+
+/// Prefix of the ids of nodes standing in for broken link targets.
+const BROKEN_PREFIX = "broken:"
+
+record VaultState {
+    tab: String,
+    active_tag: String,
+    status: String,
+}
+
+// --- State ------------------------------------------------------------------------------
+
+fn is_tab(t: String) -> Bool {
+    t == "backlinks" || t == "outgoing" || t == "tags" || t == "orphans"
+}
+
+fn default_state() -> VaultState {
+    VaultState(tab: "backlinks", active_tag: "", status: "")
+}
+
+fn encode(st: VaultState) -> editor.StateEnvelope {
+    editor.StateEnvelope(version: 1, json: st.to_json())
+}
+
+fn decode(env: editor.StateEnvelope) -> VaultState {
+    let parsed: Result<VaultState, String> = env.json.parse_json()
+    match parsed {
+        Ok(st) => if is_tab(st.tab) { st } else { default_state() },
+        Err(_) => default_state(),
+    }
+}
+
+pub fn init() -> editor.StateEnvelope {
+    encode(default_state())
+}
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    let st = decode(state)
+    match ev {
+        editor.Event::Action(a) => apply_action(st, a),
+        _ => encode(st),
+    }
+}
+
+fn open(st: VaultState, path: String) -> editor.StateEnvelope {
+    if path.is_empty() {
+        return encode(st)
+    }
+    let ok = editor.open_file(path)
+    let msg = if ok { "" } else { "Could not open " + path }
+    encode(VaultState(..st, status: msg))
+}
+
+fn apply_action(st: VaultState, a: editor.Action) -> editor.StateEnvelope {
+    if let Some(tab) = a.name.strip_prefix("vault:tab:") {
+        return if is_tab(tab) { encode(VaultState(..st, tab: tab, status: "")) } else { encode(st) }
+    }
+    if let Some(tag) = a.name.strip_prefix("vault:tag:") {
+        let next = if tag == st.active_tag { "" } else { tag }
+        return encode(VaultState(..st, active_tag: next, status: ""))
+    }
+    if let Some(path) = a.name.strip_prefix("vault:open:") {
+        return open(st, path)
+    }
+    match a.name {
+        "vault:open" => open(st, a.text_arg),
+        "vault:jump" => {
+            if a.text_arg.is_empty() {
+                return encode(st)
+            }
+            let _ = editor.jump_to(a.text_arg, a.int_arg)
+            encode(st)
+        },
+        _ => encode(st),
+    }
+}
+
+// --- Data -------------------------------------------------------------------------------
+
+fn empty_graph() -> editor.VaultGraphInfo {
+    editor.VaultGraphInfo(nodes: [], edges: [])
+}
+
+fn host_graph() -> editor.VaultGraphInfo {
+    let raw = editor.vault_graph_json()
+    if raw.trim().is_empty() {
+        return empty_graph()
+    }
+    let parsed: Result<editor.VaultGraphInfo, String> = raw.parse_json()
+    parsed.unwrap_or(empty_graph())
+}
+
+/// Id of the note open in the editor: an exact `rel_path` match, else a path-suffix match.
+fn active_id(notes: List<editor.VaultNoteInfo>, path: String) -> String {
+    if path.is_empty() {
+        return ""
+    }
+    for n in notes {
+        if n.rel_path == path {
+            return n.id
+        }
+    }
+    for n in notes {
+        if !n.rel_path.is_empty() && (path.ends_with("/" + n.rel_path) || n.rel_path.ends_with("/" + path)) {
+            return n.id
+        }
+    }
+    ""
+}
+
+fn has_tag(n: editor.VaultNoteInfo, tag: String) -> Bool {
+    tag.is_empty() || n.tags.contains(tag)
+}
+
+/// A UTF-8-safe byte prefix of `s` of at most `max` bytes.
+fn byte_prefix(s: String, max: Int) -> String {
+    if s.byte_len() <= max {
+        return s
+    }
+    let mut end = max
+    while end > max - 4 {
+        if let Some(head) = s.slice(0, end) {
+            return head
+        }
+        end = end - 1
+    }
+    ""
+}
+
+fn shorten(s: String) -> String {
+    stdtext.truncate(byte_prefix(s.trim(), LABEL_PRECUT), MAX_LABEL, "…")
+}
+
+fn title_of(n: editor.VaultNoteInfo) -> String {
+    if n.title.trim().is_empty() { shorten(n.id) } else { shorten(n.title) }
+}
+
+fn group_of(n: editor.VaultNoteInfo) -> String {
+    match n.tags.first() {
+        Some(t) => t,
+        None => if n.kind == "org" { "org" } else { "markdown" },
+    }
+}
+
+/// One row of a tab, rendered both as a generated line and as a panel button.
+record Item {
+    label: String,
+    detail: String,
+    snippet: String,
+    face: editor.Face,
+    broken: Bool,
+    action: editor.Action,
+}
+
+fn jump(path: String, line: Int) -> editor.Action {
+    editor.Action(name: "vault:jump", int_arg: line, text_arg: path)
+}
+
+fn open_action(path: String) -> editor.Action {
+    editor.Action(name: "vault:open", text_arg: path)
+}
+
+/// Everything the panel and the generated buffer show, computed in one pass.
+record Model {
+    active: String,
+    active_title: String,
+    note_count: Int,
+    link_count: Int,
+    broken_count: Int,
+    backlink_count: Int,
+    items: List<Item>,
+    total: Int,
+    tags: Map<String, Int>,
+}
+
+fn add_item(items: List<Item>, total: Int, item: Item) -> List<Item> {
+    let mut out = items
+    if total < MAX_ITEMS {
+        out.push(item)
+    }
+    out
+}
+
+/// The outgoing-tab row for link `e` to note `dst` (`None` for a broken link), or `None`
+/// when the tag filter hides it. Broken links are shown only without a tag filter.
+fn outgoing_item(e: editor.VaultLinkInfo, dst: Option<editor.VaultNoteInfo>, tag: String, active_path: String) -> Option<Item> {
+    let detail = "L" + (e.line + 1).to_string()
+    match dst {
+        Some(n) => {
+            if e.broken || !has_tag(n, tag) {
+                return None
+            }
+            Some(Item(
+                label: title_of(n),
+                detail: detail,
+                snippet: shorten(e.snippet),
+                face: editor.Face::Default,
+                broken: false,
+                action: open_action(n.rel_path),
+            ))
+        },
+        None => {
+            if !tag.is_empty() {
+                return None
+            }
+            Some(Item(
+                label: shorten(if e.label.is_empty() { e.to } else { e.label }),
+                detail: detail,
+                snippet: shorten(e.snippet),
+                face: editor.Face::Error,
+                broken: true,
+                action: jump(active_path, e.line),
+            ))
+        },
+    }
+}
+
+fn build_model(st: VaultState, g: editor.VaultGraphInfo, path: String) -> Model {
+    let mut by_id: Map<String, editor.VaultNoteInfo> = [:]
+    let mut tags: Map<String, Int> = [:]
+    for n in g.nodes {
+        by_id.insert(n.id, n)
+        for t in n.tags {
+            tags.insert(t, tags.get(t).unwrap_or(0) + 1)
+        }
+    }
+    let active = active_id(g.nodes, path)
+    let active_title = match by_id.get(active) {
+        Some(n) => title_of(n),
+        None => "",
+    }
+    let active_path = match by_id.get(active) {
+        Some(n) => n.rel_path,
+        None => path,
+    }
+    let mut items: List<Item> = []
+    let mut total = 0
+    let mut links = 0
+    let mut broken = 0
+    let mut backlinks = 0
+    for e in g.edges {
+        if e.broken {
+            broken = broken + 1
+        } else {
+            links = links + 1
+        }
+        if active.is_empty() {
+            continue
+        }
+        if !e.broken && e.to == active {
+            backlinks = backlinks + 1
+            if st.tab == "backlinks" {
+                if let Some(src) = by_id.get(e.from) {
+                    if has_tag(src, st.active_tag) {
+                        let item = Item(
+                            label: title_of(src),
+                            detail: "L" + (e.line + 1).to_string(),
+                            snippet: shorten(e.snippet),
+                            face: editor.Face::Default,
+                            broken: false,
+                            action: jump(src.rel_path, e.line),
+                        )
+                        items = add_item(items, total, item)
+                        total = total + 1
+                    }
+                }
+            }
+        }
+        if st.tab == "outgoing" && e.from == active {
+            let item = outgoing_item(e, by_id.get(e.to), st.active_tag, active_path)
+            if let Some(it) = item {
+                items = add_item(items, total, it)
+                total = total + 1
+            }
+        }
+    }
+    if st.tab == "tags" {
+        for tag, count in tags {
+            let item = Item(
+                label: "#" + tag,
+                detail: count.to_string(),
+                snippet: "",
+                face: if tag == st.active_tag { editor.Face::Accent } else { editor.Face::Default },
+                broken: false,
+                action: editor.Action(name: "vault:tag:" + tag),
+            )
+            items = add_item(items, total, item)
+            total = total + 1
+        }
+    }
+    if st.tab == "orphans" {
+        for n in g.nodes {
+            if n.in_degree == 0 && n.out_degree == 0 && has_tag(n, st.active_tag) {
+                let item = Item(
+                    label: title_of(n),
+                    detail: n.rel_path,
+                    snippet: "",
+                    face: editor.Face::Muted,
+                    broken: false,
+                    action: open_action(n.rel_path),
+                )
+                items = add_item(items, total, item)
+                total = total + 1
+            }
+        }
+    }
+    Model(
+        active: active,
+        active_title: active_title,
+        note_count: g.nodes.len(),
+        link_count: links,
+        broken_count: broken,
+        backlink_count: backlinks,
+        items: items,
+        total: total,
+        tags: tags,
+    )
+}
+
+// --- Knowledge graph --------------------------------------------------------------------
+
+/// The graph the host draws: notes carrying `tag` (all notes when empty) plus the active
+/// note, ranked active first, then its neighbors, then by degree; broken link targets
+/// become `broken` nodes. Capped at `MAX_GRAPH_NODES` nodes and `MAX_GRAPH_EDGES` edges,
+/// and every edge joins two kept nodes.
+record Graph {
+    nodes: List<editor.GraphNode>,
+    edges: List<editor.GraphEdge>,
+}
+
+fn rank_key(n: editor.VaultNoteInfo, active: String, neighbors: Map<String, Bool>) -> String {
+    let tier = if n.id == active { "0" } else if neighbors.contains_key(n.id) { "1" } else { "2" }
+    let inverse = (999999 - (n.in_degree + n.out_degree).min(999999)).to_string()
+    tier + stdtext.pad_left(inverse, 6, "0") + n.id
+}
+
+fn build_graph(g: editor.VaultGraphInfo, active: String, tag: String) -> Graph {
+    let mut neighbors: Map<String, Bool> = [:]
+    if !active.is_empty() {
+        for e in g.edges {
+            if e.from == active {
+                neighbors.insert(e.to, true)
+            }
+            if e.to == active {
+                neighbors.insert(e.from, true)
+            }
+        }
+    }
+    let candidates = g.nodes
+        .filter(|n| !n.id.is_empty() && (n.id == active || has_tag(n, tag)))
+        .sort_by_key(|n| rank_key(n, active, neighbors))
+    let mut kept: Map<String, Bool> = [:]
+    let mut nodes: List<editor.GraphNode> = []
+    for n in candidates {
+        if nodes.len() >= MAX_GRAPH_NODES {
+            break
+        }
+        if kept.contains_key(n.id) {
+            continue
+        }
+        kept.insert(n.id, true)
+        nodes.push(editor.GraphNode(
+            id: n.id,
+            label: title_of(n),
+            group: group_of(n),
+            degree: n.in_degree + n.out_degree,
+            active: n.id == active,
+            broken: false,
+            todo_open: n.todo_open,
+        ))
+    }
+    let mut seen: Map<String, Bool> = [:]
+    let mut edges: List<editor.GraphEdge> = []
+    for e in g.edges {
+        if edges.len() >= MAX_GRAPH_EDGES {
+            break
+        }
+        if !kept.contains_key(e.from) {
+            continue
+        }
+        let target = if e.broken { BROKEN_PREFIX + e.to } else { e.to }
+        if e.broken && !kept.contains_key(target) {
+            if nodes.len() >= MAX_GRAPH_NODES {
+                continue
+            }
+            kept.insert(target, true)
+            nodes.push(editor.GraphNode(id: target, label: shorten(e.to), group: "broken", broken: true))
+        }
+        if !kept.contains_key(target) {
+            continue
+        }
+        let key = e.from + "\n" + target
+        if seen.contains_key(key) {
+            continue
+        }
+        seen.insert(key, true)
+        edges.push(editor.GraphEdge(from: e.from, to: target, broken: e.broken))
+    }
+    Graph(nodes: nodes, edges: edges)
+}
+
+// --- Rendering --------------------------------------------------------------------------
+
+fn styled(text: String, face: editor.Face) -> editor.GenLine {
+    editor.GenLine(text: text, spans: [editor.Span(start: 0, end: text.byte_len(), face: face)])
+}
+
+fn tab_label(tab: String) -> String {
+    match tab {
+        "backlinks" => "Backlinks",
+        "outgoing" => "Outgoing",
+        "tags" => "Tags",
+        _ => "Orphans",
+    }
+}
+
+/// Compact tab button label that fits a quarter of the sidebar without truncation.
+fn tab_short(tab: String) -> String {
+    match tab {
+        "backlinks" => "Back",
+        "outgoing" => "Out",
+        "tags" => "Tags",
+        _ => "Solo",
+    }
+}
+
+fn empty_message(tab: String, active: String) -> String {
+    if active.is_empty() && (tab == "backlinks" || tab == "outgoing") {
+        return "Open a note to see its links"
+    }
+    match tab {
+        "backlinks" => "No backlinks",
+        "outgoing" => "No outgoing links",
+        "tags" => "No tags",
+        _ => "No orphan notes",
+    }
+}
+
+fn item_line(item: Item, section: String) -> editor.GenLine {
+    let mut text = "  " + item.label
+    let mut spans = [editor.Span(start: 2, end: text.byte_len(), face: item.face)]
+    if item.broken {
+        let at = text.byte_len() + 2
+        text = text + "  [broken]"
+        spans.push(editor.Span(start: at, end: text.byte_len(), face: editor.Face::Error))
+    }
+    if !item.detail.is_empty() {
+        let at = text.byte_len() + 2
+        text = text + "  " + item.detail
+        spans.push(editor.Span(start: at, end: text.byte_len(), face: editor.Face::Muted))
+    }
+    if !item.snippet.is_empty() {
+        let at = text.byte_len() + 2
+        text = text + "  " + item.snippet
+        spans.push(editor.Span(start: at, end: text.byte_len(), face: editor.Face::Muted))
+    }
+    editor.GenLine(text: text, spans: spans, depth: 1, section: section, action: Some(item.action))
+}
+
+fn tab_button(tab: String, active: String) -> editor.UiNode {
+    editor.UiNode(
+        id: "vault.tab." + tab,
+        kind: editor.NodeKind::Button,
+        text: tab_short(tab),
+        active: tab == active,
+        face: if tab == active { editor.Face::Accent } else { editor.Face::Default },
+        action: Some(editor.Action(name: "vault:tab:" + tab)),
+    )
+}
+
+fn metric(id: String, label: String, value: Int, face: editor.Face) -> editor.UiNode {
+    editor.UiNode(id: id, kind: editor.NodeKind::Metric, text: label, detail: value.to_string(), face: face)
+}
+
+fn muted_text(id: String, text: String) -> editor.UiNode {
+    editor.UiNode(id: id, kind: editor.NodeKind::Text, text: text, face: editor.Face::Muted)
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    let st = decode(state)
+    let g = host_graph()
+    let path = editor.buffer_path()
+    let m = build_model(st, g, path)
+    let graph = build_graph(g, m.active, st.active_tag)
+    let hidden = m.total - m.items.len()
+
+    // Generated buffer.
+    let title = if m.active_title.is_empty() { "Vault" } else { "Vault: " + m.active_title }
+    let mut lines = [styled(title, editor.Face::Heading)]
+    let head = styled(tab_label(st.tab) + " (" + m.total.to_string() + ")", editor.Face::Heading)
+    lines.push(editor.GenLine(..head, section: st.tab))
+    for item in m.items {
+        lines.push(item_line(item, st.tab))
+    }
+    if hidden > 0 {
+        lines.push(styled("  … " + hidden.to_string() + " more", editor.Face::Muted))
+    }
+    if m.total == 0 {
+        lines.push(styled("  " + empty_message(st.tab, m.active), editor.Face::Muted))
+    }
+
+    // Sidebar panel.
+    let mut nodes = [
+        editor.UiNode(
+            id: "vault.header",
+            kind: editor.NodeKind::Header,
+            text: "Vault",
+            detail: if m.active_title.is_empty() { "No note open" } else { m.active_title },
+            face: editor.Face::Accent,
+        ),
+        editor.UiNode(id: "vault.tabs", kind: editor.NodeKind::Row, children: [2, 3, 4, 5]),
+        tab_button("backlinks", st.tab),
+        tab_button("outgoing", st.tab),
+        tab_button("tags", st.tab),
+        tab_button("orphans", st.tab),
+        editor.UiNode(id: "vault.metrics", kind: editor.NodeKind::Row, children: [7, 8, 9]),
+        metric("vault.metric.notes", "Notes", m.note_count, editor.Face::Default),
+        metric("vault.metric.links", "Links", m.link_count, editor.Face::Accent),
+        metric("vault.metric.backlinks", "Backlinks", m.backlink_count, editor.Face::Success),
+    ]
+    let mut roots = [0, 1, 6]
+    if !st.active_tag.is_empty() {
+        roots.push(nodes.len())
+        let at = nodes.len()
+        nodes.push(editor.UiNode(id: "vault.filter", kind: editor.NodeKind::Row, children: [at + 1, at + 2]))
+        nodes.push(editor.UiNode(
+            id: "vault.filter.tag",
+            kind: editor.NodeKind::Badge,
+            text: "#" + st.active_tag,
+            detail: graph.nodes.len().to_string() + " notes",
+            face: editor.Face::Accent,
+        ))
+        nodes.push(editor.UiNode(
+            id: "vault.filter.clear",
+            kind: editor.NodeKind::Button,
+            text: "Clear filter",
+            action: Some(editor.Action(name: "vault:tag:" + st.active_tag)),
+        ))
+    }
+    if m.broken_count > 0 {
+        // A natural-width pill in its own row: informative, not a full-width alarm.
+        let at = nodes.len()
+        roots.push(at)
+        nodes.push(editor.UiNode(id: "vault.broken.row", kind: editor.NodeKind::Row, children: [at + 1]))
+        nodes.push(editor.UiNode(
+            id: "vault.broken",
+            kind: editor.NodeKind::Badge,
+            text: "Broken links: " + m.broken_count.to_string(),
+            face: editor.Face::Warning,
+        ))
+    }
+    let sec = nodes.len()
+    roots.push(sec)
+    nodes.push(editor.UiNode(
+        id: "vault.sec." + st.tab,
+        kind: editor.NodeKind::Section,
+        text: tab_label(st.tab),
+        detail: m.total.to_string(),
+    ))
+    let mut kids: List<Int> = []
+    for i, item in m.items {
+        let n = i.to_string()
+        let button = editor.UiNode(
+            id: "vault.item." + n,
+            kind: editor.NodeKind::Button,
+            text: item.label,
+            detail: item.detail,
+            face: item.face,
+            active: st.tab == "tags" && item.label == "#" + st.active_tag,
+            action: Some(item.action),
+        )
+        if item.broken {
+            kids.push(nodes.len())
+            let row = nodes.len()
+            nodes.push(editor.UiNode(id: "vault.row." + n, kind: editor.NodeKind::Row, children: [row + 1, row + 2]))
+            nodes.push(button)
+            nodes.push(editor.UiNode(id: "vault.badge." + n, kind: editor.NodeKind::Badge, text: "broken", face: editor.Face::Error))
+        } else {
+            kids.push(nodes.len())
+            nodes.push(button)
+        }
+    }
+    if hidden > 0 {
+        kids.push(nodes.len())
+        nodes.push(muted_text("vault.more", "… " + hidden.to_string() + " more"))
+    }
+    if m.total == 0 {
+        kids.push(nodes.len())
+        nodes.push(muted_text("vault.empty", empty_message(st.tab, m.active)))
+    }
+    nodes[sec] = editor.UiNode(..nodes[sec], children: kids)
+
+    editor.PluginView(
+        title: "Vault",
+        mode_name: "vault",
+        lines: lines,
+        panel: editor.UiDocument(roots: roots, nodes: nodes, graph_nodes: graph.nodes, graph_edges: graph.edges),
+        keys: [
+            "o": editor.Action(name: "vault:open"),
+            "1": editor.Action(name: "vault:tab:backlinks"),
+            "2": editor.Action(name: "vault:tab:outgoing"),
+            "3": editor.Action(name: "vault:tab:tags"),
+            "4": editor.Action(name: "vault:tab:orphans"),
+        ],
+    )
+}
+
+// --- Tests ------------------------------------------------------------------------------
+
+fn state_of(tab: String, tag: String) -> editor.StateEnvelope {
+    encode(VaultState(tab: tab, active_tag: tag, status: ""))
+}
+
+fn act(name: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name: name))
+}
+
+fn note(id: String, rel_path: String, title: String, kind: String, tags: List<String>, todo_open: Int, in_degree: Int, out_degree: Int) -> editor.VaultNoteInfo {
+    editor.VaultNoteInfo(
+        id: id,
+        rel_path: rel_path,
+        title: title,
+        kind: kind,
+        tags: tags,
+        todo_open: todo_open,
+        todo_done: 0,
+        in_degree: in_degree,
+        out_degree: out_degree,
+    )
+}
+
+fn link(from: String, to: String, line: Int, broken: Bool) -> editor.VaultLinkInfo {
+    editor.VaultLinkInfo(from: from, to: to, label: to, line: line, snippet: "see [[" + to + "]]", broken: broken)
+}
+
+fn sample_vault() -> String {
+    editor.VaultGraphInfo(
+        nodes: [
+            note("index", "notes/index.md", "Index", "markdown", ["hub"], 1, 1, 3),
+            note("rust", "notes/rust.md", "Rust", "markdown", ["lang", "rust"], 0, 2, 1),
+            note("zig", "notes/zig.md", "Zig", "markdown", ["lang"], 0, 1, 0),
+            note("plan", "plan.org", "Plan", "org", [], 4, 0, 1),
+            note("lonely", "notes/lonely.md", "Lonely", "markdown", ["lang"], 0, 0, 0),
+        ],
+        edges: [
+            link("index", "rust", 2, false),
+            link("index", "zig", 3, false),
+            link("index", "ghost", 4, true),
+            link("rust", "index", 0, false),
+            link("plan", "rust", 10, false),
+            link("index", "rust", 7, false),
+        ],
+    ).to_json()
+}
+
+fn ids(nodes: List<editor.GraphNode>) -> List<String> {
+    nodes.map(|n| n.id)
+}
+
+/// Every edge joins two node ids of the same graph, as the host validator requires.
+fn edges_are_closed(doc: editor.UiDocument) -> Bool {
+    let known = ids(doc.graph_nodes)
+    doc.graph_edges.all(|e| known.contains(e.from) && known.contains(e.to))
+}
+
+test "init starts on backlinks and tab and tag actions update state" {
+    let env = init()
+    assert_eq(env.version, 1)
+    assert_eq(decode(env), default_state())
+    let out = update(env, act("vault:tab:outgoing"))
+    assert_eq(decode(out).tab, "outgoing")
+    assert_eq(decode(update(out, act("vault:tab:nope"))).tab, "outgoing")
+    let tagged = update(out, act("vault:tag:lang"))
+    assert_eq(decode(tagged).active_tag, "lang")
+    assert_eq(decode(update(tagged, act("vault:tag:rust"))).active_tag, "rust")
+    // Clicking the active tag clears the filter.
+    assert_eq(decode(update(tagged, act("vault:tag:lang"))).active_tag, "")
+    assert_eq(decode(editor.StateEnvelope(version: 1, json: "{}")), default_state())
+    let st = state_of("tags", "")
+    assert_eq(update(st, editor.Event::Key("x")), st)
+}
+
+test "open and jump actions call the navigation externs" {
+    mock editor.open_file = |path| {
+        assert(path == "notes/zig.md" || path == "plan.org")
+        true
+    }
+    mock editor.jump_to = |path, line| {
+        assert_eq(path, "notes/index.md")
+        assert_eq(line, 4)
+        true
+    }
+    let _ = update(init(), act("vault:open:notes/zig.md"))
+    let _ = update(init(), editor.Event::Action(editor.Action(name: "vault:open", text_arg: "plan.org")))
+    let _ = update(init(), editor.Event::Action(editor.Action(name: "vault:jump", int_arg: 4, text_arg: "notes/index.md")))
+    // Without a path nothing is opened.
+    let _ = update(init(), act("vault:open"))
+    let _ = update(init(), act("vault:jump"))
+}
+
+test "a failed open is reported in state" {
+    mock editor.open_file = |path| false
+    assert_eq(decode(update(init(), act("vault:open:x.md"))).status, "Could not open x.md")
+}
+
+test "backlinks list the notes linking to the open note" {
+    mock editor.vault_graph_json = || sample_vault()
+    mock editor.buffer_path = || "notes/rust.md"
+    let v = view(init())
+    assert_eq(v.lines[0].text, "Vault: Rust")
+    assert_eq(v.lines[1].text, "Backlinks (3)")
+    let items = v.lines.filter(|l| l.action.is_some())
+    assert_eq(items.map(|l| l.text), [
+        "  Index  L3  see [[rust]]",
+        "  Plan  L11  see [[rust]]",
+        "  Index  L8  see [[rust]]",
+    ])
+    assert_eq(items[1].action, Some(editor.Action(name: "vault:jump", int_arg: 10, text_arg: "plan.org")))
+    let metrics = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Metric)
+    assert_eq(metrics.map(|n| n.text), ["Notes", "Links", "Backlinks"])
+    assert_eq(metrics.map(|n| n.detail), ["5", "5", "3"])
+    let tabs = v.panel.nodes.filter(|n| n.id.starts_with("vault.tab."))
+    assert_eq(tabs.map(|n| n.active), [true, false, false, false])
+    // Short labels fit a quarter of the sidebar without an ellipsis.
+    assert_eq(tabs.map(|n| n.text), ["Back", "Out", "Tags", "Solo"])
+    assert_eq(v.keys.get("o"), Some(editor.Action(name: "vault:open")))
+}
+
+test "outgoing links flag broken targets" {
+    mock editor.vault_graph_json = || sample_vault()
+    mock editor.buffer_path = || "notes/index.md"
+    let v = view(state_of("outgoing", ""))
+    let items = v.lines.filter(|l| l.action.is_some())
+    assert_eq(items.map(|l| l.text), [
+        "  Rust  L3  see [[rust]]",
+        "  Zig  L4  see [[zig]]",
+        "  ghost  [broken]  L5  see [[ghost]]",
+        "  Rust  L8  see [[rust]]",
+    ])
+    assert_eq(items[0].action, Some(editor.Action(name: "vault:open", text_arg: "notes/rust.md")))
+    assert_eq(items[2].action, Some(editor.Action(name: "vault:jump", int_arg: 4, text_arg: "notes/index.md")))
+    assert_eq(items[2].spans[0].face, editor.Face::Error)
+    assert_eq(items[2].spans[1], editor.Span(start: 9, end: 17, face: editor.Face::Error))
+    let badges = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Badge)
+    assert_eq(badges.map(|n| n.text), ["Broken links: 1", "broken"])
+    assert_eq(badges.map(|n| n.face), [editor.Face::Warning, editor.Face::Error])
+    // The summary pill sits alone in a row, so it keeps its natural width.
+    let row = v.panel.nodes.filter(|n| n.id == "vault.broken.row")
+    assert_eq(row.map(|n| n.kind), [editor.NodeKind::Row])
+    assert_eq(row[0].children.map(|i| v.panel.nodes[i].id), ["vault.broken"])
+}
+
+test "the knowledge graph marks the open note and broken targets" {
+    mock editor.vault_graph_json = || sample_vault()
+    mock editor.buffer_path = || "notes/index.md"
+    let doc = view(init()).panel
+    // Active note first, then its neighbors by degree, then the rest; ghosts last.
+    assert_eq(ids(doc.graph_nodes), ["index", "rust", "zig", "plan", "lonely", "broken:ghost"])
+    assert_eq(doc.graph_nodes.filter(|n| n.active).map(|n| n.id), ["index"])
+    let ghost = doc.graph_nodes[5]
+    assert(ghost.broken)
+    assert_eq(ghost.group, "broken")
+    assert_eq(ghost.label, "ghost")
+    assert_eq(doc.graph_nodes.map(|n| n.group), ["hub", "lang", "lang", "org", "lang", "broken"])
+    assert_eq(doc.graph_nodes[0].degree, 4)
+    assert_eq(doc.graph_nodes[3].todo_open, 4)
+    // The duplicate index -> rust link collapses into one edge.
+    assert_eq(doc.graph_edges.len(), 5)
+    assert_eq(doc.graph_edges.filter(|e| e.broken), [editor.GraphEdge(from: "index", to: "broken:ghost", broken: true)])
+    assert(edges_are_closed(doc))
+}
+
+test "a tag filter narrows the graph and keeps edges closed" {
+    mock editor.vault_graph_json = || sample_vault()
+    mock editor.buffer_path = || "notes/index.md"
+    let doc = view(state_of("backlinks", "lang")).panel
+    // The open note stays visible; `plan` has no `lang` tag and drops out with its edge.
+    assert_eq(ids(doc.graph_nodes), ["index", "rust", "zig", "lonely", "broken:ghost"])
+    assert(!doc.graph_edges.any(|e| e.from == "plan" || e.to == "plan"))
+    assert(edges_are_closed(doc))
+    let filter = doc.nodes.filter(|n| n.id == "vault.filter.tag")
+    assert_eq(filter.map(|n| n.text), ["#lang"])
+    let clear = doc.nodes.filter(|n| n.id == "vault.filter.clear")
+    assert_eq(clear[0].action, Some(editor.Action(name: "vault:tag:lang")))
+    // Backlinks of `index` come only from `rust`, which carries the tag.
+    let v = view(state_of("backlinks", "rust"))
+    assert_eq(v.lines.filter(|l| l.action.is_some()).map(|l| l.text), ["  Rust  L1  see [[index]]"])
+}
+
+test "tags count notes and orphans list unlinked notes" {
+    mock editor.vault_graph_json = || sample_vault()
+    mock editor.buffer_path = || ""
+    let tags = view(state_of("tags", "lang"))
+    let items = tags.lines.filter(|l| l.action.is_some())
+    assert_eq(items.map(|l| l.text), ["  #hub  1", "  #lang  3", "  #rust  1"])
+    assert_eq(items[1].action, Some(editor.Action(name: "vault:tag:lang")))
+    let buttons = tags.panel.nodes.filter(|n| n.id.starts_with("vault.item."))
+    assert_eq(buttons.map(|n| n.active), [false, true, false])
+    let orphans = view(state_of("orphans", ""))
+    let rows = orphans.lines.filter(|l| l.action.is_some())
+    assert_eq(rows.map(|l| l.text), ["  Lonely  notes/lonely.md"])
+    assert_eq(rows[0].action, Some(editor.Action(name: "vault:open", text_arg: "notes/lonely.md")))
+    // Without an open note, link tabs explain what to do.
+    let back = view(init())
+    assert_eq(back.lines[0].text, "Vault")
+    assert_eq(back.lines[2].text, "  Open a note to see its links")
+    assert_eq(back.panel.graph_nodes.filter(|n| n.active).len(), 0)
+}
+
+test "the open note matches by path suffix" {
+    let notes = [note("zig", "notes/zig.md", "Zig", "markdown", [], 0, 0, 0)]
+    assert_eq(active_id(notes, "notes/zig.md"), "zig")
+    assert_eq(active_id(notes, "/home/me/vault/notes/zig.md"), "zig")
+    assert_eq(active_id(notes, "zig.md"), "zig")
+    assert_eq(active_id(notes, "other/zig.mdx"), "")
+    assert_eq(active_id(notes, ""), "")
+}
+
+test "broken or empty graph data renders an empty vault" {
+    mock editor.vault_graph_json = || "{oops"
+    mock editor.buffer_path = || "a.md"
+    let v = view(init())
+    assert_eq(v.panel.graph_nodes, [])
+    assert_eq(v.panel.graph_edges, [])
+    assert(v.panel.nodes.any(|n| n.id == "vault.empty"))
+}
+
+fn big_vault(n: Int) -> String {
+    let mut nodes: List<editor.VaultNoteInfo> = []
+    let mut edges: List<editor.VaultLinkInfo> = []
+    for i in 0..n {
+        let id = "n" + i.to_string()
+        nodes.push(note(id, "notes/" + id + ".md", "Note " + i.to_string(), "markdown", ["t" + (i % 7).to_string()], i % 3, 3, 3))
+        for k in 1..4 {
+            edges.push(link(id, "n" + ((i + k * 13) % n).to_string(), k, false))
+        }
+        if i % 10 == 0 {
+            edges.push(link(id, "missing" + i.to_string(), 9, true))
+        }
+    }
+    editor.VaultGraphInfo(nodes: nodes, edges: edges).to_json()
+}
+
+test "large vaults cap the graph and the lists" {
+    mock editor.vault_graph_json = || big_vault(200)
+    mock editor.buffer_path = || "notes/n5.md"
+    let v = view(state_of("tags", ""))
+    assert_eq(v.panel.graph_nodes.len(), MAX_GRAPH_NODES)
+    assert(v.panel.graph_edges.len() <= MAX_GRAPH_EDGES)
+    assert_eq(v.panel.graph_nodes[0].id, "n5")
+    assert(edges_are_closed(v.panel))
+    let outgoing = view(state_of("outgoing", "")).lines.filter(|l| l.action.is_some())
+    assert_eq(outgoing.len(), 3)
+}

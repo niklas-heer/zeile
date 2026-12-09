@@ -315,7 +315,7 @@ pub fn default_server_for_language(language: LanguageId, root: &Path) -> Option<
         LanguageId::Toml => ("taplo", &["lsp", "stdio"]),
         LanguageId::Json => ("vscode-json-language-server", &["--stdio"]),
         LanguageId::Markdown => ("marksman", &["server"]),
-        LanguageId::Plain => return None,
+        LanguageId::Org | LanguageId::Plain => return None,
     };
     let exe = find_on_path(cmd)?;
     Some(LspServerConfig {

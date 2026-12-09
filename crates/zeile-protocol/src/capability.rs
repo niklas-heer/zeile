@@ -64,7 +64,7 @@ impl CapabilityKind {
                 "Can read the text, path, and cursor position of the file you are editing."
             }
             Self::ReadWorkspaceMetadata => {
-                "Can read symbols, diagnostics, git status, and diffs that Zeile has already computed."
+                "Can read symbols, diagnostics, git status, diffs, note links, and Org tasks that Zeile has already computed."
             }
             Self::Navigate => {
                 "Can move your cursor, open files, switch views, and show status messages."
@@ -139,6 +139,11 @@ pub const EDITOR_EXTERNS: &[ExternCapability] = &[
         "read lines of the open file",
     ),
     ext(
+        "editor.line_start_byte",
+        CapabilityKind::ReadBuffer,
+        "inspect line byte offsets in the active buffer",
+    ),
+    ext(
         "editor.symbols_json",
         CapabilityKind::ReadWorkspaceMetadata,
         "read the symbols of the open file",
@@ -157,6 +162,16 @@ pub const EDITOR_EXTERNS: &[ExternCapability] = &[
         "editor.git_diff_json",
         CapabilityKind::ReadWorkspaceMetadata,
         "read git diffs",
+    ),
+    ext(
+        "editor.vault_graph_json",
+        CapabilityKind::ReadWorkspaceMetadata,
+        "read workspace note links and graph metadata",
+    ),
+    ext(
+        "editor.org_agenda_json",
+        CapabilityKind::ReadWorkspaceMetadata,
+        "read Org-mode headings, TODO states, and schedule dates across the workspace",
     ),
     ext(
         "editor.propose_edit",

@@ -6,10 +6,10 @@ use std::collections::BTreeMap;
 use morrow::{HostValue, Limits, Linker, Step, Vm, eval_pure_value};
 use zeile_protocol::{
     Action, CompiledModule, DiagnosticInfo, DiagnosticSeverity, EDITOR_EXTERNS, EditorConfig, Face,
-    GenLine, GitDiff, GitFileStatus, GitStatusEntry, HostCodec, NodeKind, PluginEvent, PluginView,
-    ProtoSpan, StateEnvelope, SymbolInfo, ThemeDef, UiDocument, UiNode, WorkReply, WorkRequest,
-    compile_builtin_plugin, compile_module, decode_view, from_host_value, json_payload,
-    to_host_value,
+    GenLine, GitDiff, GitFileStatus, GitStatusEntry, GraphEdge, GraphNode, HostCodec, NodeKind,
+    PluginEvent, PluginView, ProtoSpan, StateEnvelope, SymbolInfo, ThemeDef, UiDocument, UiNode,
+    WorkReply, WorkRequest, compile_builtin_plugin, compile_module, decode_view, from_host_value,
+    json_payload, to_host_value,
 };
 
 const ECHO: &str = r#"
@@ -115,6 +115,24 @@ fn sample_view() -> PluginView {
         panel: UiDocument {
             roots: vec![0],
             nodes: vec![header, button, rule, badge, meter],
+            graph_nodes: vec![
+                GraphNode {
+                    group: "rust".to_owned(),
+                    degree: 2,
+                    active: true,
+                    todo_open: 1,
+                    ..GraphNode::new("notes/a", "Note A")
+                },
+                GraphNode {
+                    broken: true,
+                    group: "broken".to_owned(),
+                    ..GraphNode::new("missing", "missing")
+                },
+            ],
+            graph_edges: vec![GraphEdge {
+                broken: true,
+                ..GraphEdge::new("notes/a", "missing")
+            }],
         },
         keys: BTreeMap::from([
             ("s".to_owned(), Action::new("stage")),

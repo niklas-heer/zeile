@@ -1,0 +1,1323 @@
+import editor
+import std.text as stdtext
+
+/// Org mode: TODO cycling, checkbox toggling with statistics cookies, heading
+/// promote/demote, and a live agenda across the workspace.
+///
+/// Actions (`update`):
+/// - `org:tab:agenda`, `org:tab:todo`, `org:tab:done`, `org:tab:all` switch the agenda filter.
+/// - `org:jump` moves to `text_arg` (a path; empty means the active buffer) at line `int_arg`.
+/// - `org:cycle_todo` cycles the heading keyword: none → `TODO` → `IN-PROGRESS` → `DONE` →
+///   none. `NEXT` and `WAITING` move on to `IN-PROGRESS`; `CANCELLED` (or `CANCELED`)
+///   clears the keyword.
+/// - `org:agenda_cycle` is the agenda buffer's `t`: it cycles the task under the cursor and
+///   refuses (with a status message) on header or blank lines, so it never edits the
+///   active buffer's cursor line by accident.
+/// - `org:toggle_checkbox` flips `[ ]` and `[X]` on `-`, `+`, and indented `*` items and on
+///   ordered items (`1.`, `2)`), then updates the `[n/m]` or `[p%]` cookie of the enclosing
+///   heading. Only the shallowest checkboxes under the heading count, so nested sub-items
+///   are not counted twice; a list longer than the scan window leaves the cookie as it is.
+/// - `org:promote` removes one leading `*` (never below level 1); `org:demote` adds one.
+///
+/// Editing actions target the cursor line of the active buffer. From the agenda buffer, the
+/// cursor-target rule fills `text_arg` (path) and `int_arg` (line) from the task under the
+/// cursor: a task in the active buffer is edited in place, a task elsewhere is opened first.
+///
+/// Byte offsets: `propose_edit` takes UTF-8 byte offsets. Line starts come from
+/// `editor.line_start_byte`, which the host answers exactly for every line ending (LF,
+/// CRLF, CR, U+2028), so edits never drift and any line of the buffer can be edited.
+///
+/// Capabilities: reads the active buffer and the workspace Org agenda; writes through
+/// `editor.propose_edit`, `editor.jump_to`, and `editor.set_status`.
+
+/// Upper bound for agenda lines in the generated buffer; the rest is "… N more tasks".
+const MAX_ITEMS = 120
+
+/// Upper bound for task rows in the sidebar panel.
+const MAX_PANEL_ITEMS = 40
+
+/// Longest task title before truncation, in characters.
+const MAX_TITLE = 56
+
+/// Titles are pre-cut to about this many bytes before character truncation, so a huge
+/// heading never costs more than a bounded amount of fuel.
+const TITLE_PRECUT = 232
+
+/// How far a checkbox looks up for its heading and down for its siblings.
+const COOKIE_SCAN = 400
+
+const TODO = "TODO"
+const PROGRESS = "IN-PROGRESS"
+const NEXT = "NEXT"
+const WAITING = "WAITING"
+const DONE = "DONE"
+const CANCELLED = "CANCELLED"
+const CANCELED = "CANCELED"
+
+record OrgState {
+    tab: String,
+    status: String,
+}
+
+// --- State ------------------------------------------------------------------------------
+
+fn is_tab(t: String) -> Bool {
+    t == "agenda" || t == "todo" || t == "done" || t == "all"
+}
+
+fn default_state() -> OrgState {
+    OrgState(tab: "agenda", status: "")
+}
+
+fn encode(st: OrgState) -> editor.StateEnvelope {
+    editor.StateEnvelope(version: 1, json: st.to_json())
+}
+
+fn decode(env: editor.StateEnvelope) -> OrgState {
+    let parsed: Result<OrgState, String> = env.json.parse_json()
+    match parsed {
+        Ok(st) => if is_tab(st.tab) { st } else { default_state() },
+        Err(_) => default_state(),
+    }
+}
+
+pub fn init() -> editor.StateEnvelope {
+    encode(default_state())
+}
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    let st = decode(state)
+    match ev {
+        editor.Event::Action(a) => apply_action(st, a),
+        _ => encode(st),
+    }
+}
+
+fn with_status(st: OrgState, msg: String) -> editor.StateEnvelope {
+    let _ = editor.set_status(msg)
+    encode(OrgState(..st, status: msg))
+}
+
+fn apply_action(st: OrgState, a: editor.Action) -> editor.StateEnvelope {
+    if let Some(tab) = a.name.strip_prefix("org:tab:") {
+        return if is_tab(tab) { encode(OrgState(tab: tab, status: "")) } else { encode(st) }
+    }
+    match a.name {
+        "org:jump" => {
+            let path = if a.text_arg.is_empty() { editor.buffer_path() } else { a.text_arg }
+            let _ = editor.jump_to(path, a.int_arg)
+            encode(st)
+        },
+        "org:cycle_todo" => edit_line(st, a, "cycle"),
+        "org:agenda_cycle" => if a.text_arg.is_empty() {
+            with_status(st, "Move the cursor to a task to change its state")
+        } else {
+            edit_line(st, a, "cycle")
+        },
+        "org:toggle_checkbox" => edit_line(st, a, "checkbox"),
+        "org:promote" => edit_line(st, a, "promote"),
+        "org:demote" => edit_line(st, a, "demote"),
+        _ => encode(st),
+    }
+}
+
+// --- Line transforms (pure) -------------------------------------------------------------
+
+/// An Org heading split into its stars, TODO keyword (or `""`), and the rest of the line.
+record Heading {
+    level: Int,
+    keyword: String,
+    rest: String,
+}
+
+fn stars(level: Int) -> String {
+    stdtext.repeat("*", level)
+}
+
+fn star_count(line: String) -> Int {
+    let mut n = 0
+    while line.slice(n, n + 1) == Some("*") {
+        n = n + 1
+    }
+    n
+}
+
+/// The heading on `line`: one or more `*` at column 0 followed by a space (or nothing).
+fn parse_heading(line: String) -> Option<Heading> {
+    let level = star_count(line)
+    if level == 0 {
+        return None
+    }
+    let len = line.byte_len()
+    if level == len {
+        return Some(Heading(level: level, keyword: "", rest: ""))
+    }
+    if line.slice(level, level + 1) != Some(" ") {
+        return None
+    }
+    let body = line.slice(level + 1, len).unwrap_or("")
+    for kw in [PROGRESS, TODO, NEXT, WAITING, DONE, CANCELLED, CANCELED] {
+        if body == kw {
+            return Some(Heading(level: level, keyword: kw, rest: ""))
+        }
+        if let Some(rest) = body.strip_prefix(kw + " ") {
+            return Some(Heading(level: level, keyword: kw, rest: rest))
+        }
+    }
+    Some(Heading(level: level, keyword: "", rest: body))
+}
+
+fn render_heading(h: Heading) -> String {
+    let head = stars(h.level)
+    let kw = if h.keyword.is_empty() { "" } else { " " + h.keyword }
+    let rest = if h.rest.is_empty() { "" } else { " " + h.rest }
+    head + kw + rest
+}
+
+/// The keyword after `kw`. Waiting and next-up tasks start; cancelled tasks clear.
+fn next_keyword(kw: String) -> String {
+    match kw {
+        "" => TODO,
+        "TODO" => PROGRESS,
+        "NEXT" => PROGRESS,
+        "WAITING" => PROGRESS,
+        "IN-PROGRESS" => DONE,
+        _ => "",
+    }
+}
+
+/// `line` with its TODO keyword cycled, or `None` when it is not a heading.
+fn cycle_line(line: String) -> Option<String> {
+    let h = parse_heading(line)?
+    Some(render_heading(Heading(..h, keyword: next_keyword(h.keyword))))
+}
+
+/// `line` promoted one level (`**` → `*`), or `None` at level 1 or for non-headings.
+fn promote_line(line: String) -> Option<String> {
+    let h = parse_heading(line)?
+    if h.level <= 1 {
+        return None
+    }
+    line.slice(1, line.byte_len())
+}
+
+/// `line` demoted one level (`*` → `**`), or `None` for non-headings.
+fn demote_line(line: String) -> Option<String> {
+    let _ = parse_heading(line)?
+    Some("*" + line)
+}
+
+/// A list item checkbox: `indent` columns, a bullet, and `[mark]` at byte `box_at`.
+record Checkbox {
+    indent: Int,
+    box_at: Int,
+    checked: Bool,
+}
+
+fn leading_spaces(line: String) -> Int {
+    let mut n = 0
+    while line.slice(n, n + 1) == Some(" ") || line.slice(n, n + 1) == Some("\t") {
+        n = n + 1
+    }
+    n
+}
+
+fn is_digit_at(s: String, i: Int) -> Bool {
+    match s.slice(i, i + 1) {
+        Some(c) => c >= "0" && c <= "9",
+        None => false,
+    }
+}
+
+/// Byte length of the list bullet (with its trailing space) that starts `rest`, or 0.
+/// Unordered bullets are `- `, `+ `, and `* ` (the last only when indented, because a `*`
+/// at column 0 is a heading); ordered bullets are digits followed by `. ` or `) `.
+fn bullet_len(rest: String, indent: Int) -> Int {
+    if rest.starts_with("- ") || rest.starts_with("+ ") {
+        return 2
+    }
+    if indent > 0 && rest.starts_with("* ") {
+        return 2
+    }
+    let mut d = 0
+    while d < 10 && is_digit_at(rest, d) {
+        d = d + 1
+    }
+    if d == 0 {
+        return 0
+    }
+    let sep = rest.slice(d, d + 2)
+    if sep == Some(". ") || sep == Some(") ") { d + 2 } else { 0 }
+}
+
+fn checkbox_of(line: String) -> Option<Checkbox> {
+    let indent = leading_spaces(line)
+    let rest = line.slice(indent, line.byte_len()).unwrap_or("")
+    let bullet = bullet_len(rest, indent)
+    if bullet == 0 {
+        return None
+    }
+    let after = rest.slice(bullet, rest.byte_len()).unwrap_or("")
+    let at = indent + bullet
+    if after.starts_with("[ ]") || after.starts_with("[-]") {
+        return Some(Checkbox(indent: indent, box_at: at, checked: false))
+    }
+    if after.starts_with("[X]") || after.starts_with("[x]") {
+        return Some(Checkbox(indent: indent, box_at: at, checked: true))
+    }
+    None
+}
+
+/// `line` with its checkbox flipped, or `None` when it has none.
+fn toggle_line(line: String) -> Option<String> {
+    let cb = checkbox_of(line)?
+    let head = line.slice(0, cb.box_at)?
+    let tail = line.slice(cb.box_at + 3, line.byte_len())?
+    let mark = if cb.checked { "[ ]" } else { "[X]" }
+    Some(head + mark + tail)
+}
+
+/// A statistics cookie `[n/m]` or `[p%]` at bytes `[start, end)` of a heading.
+record Cookie {
+    start: Int,
+    end: Int,
+    percent: Bool,
+}
+
+fn digits_or_empty(s: String) -> Bool {
+    s.is_empty() || stdtext.is_ascii_digit(s)
+}
+
+fn is_cookie(inner: String) -> Bool {
+    if let Some(p) = inner.strip_suffix("%") {
+        return digits_or_empty(p)
+    }
+    match stdtext.split_once(inner, "/") {
+        Some(sp) => digits_or_empty(sp.before) && digits_or_empty(sp.after),
+        None => false,
+    }
+}
+
+fn find_cookie(text: String) -> Option<Cookie> {
+    let mut base = 0
+    let mut rest = text
+    while true {
+        let open = rest.find("[")?
+        let after = rest.slice(open + 1, rest.byte_len())?
+        let close = after.find("]")?
+        let inner = after.slice(0, close)?
+        if is_cookie(inner) {
+            let start = base + open
+            return Some(Cookie(start: start, end: start + close + 2, percent: inner.ends_with("%")))
+        }
+        base = base + open + 1
+        rest = after
+    }
+    None
+}
+
+fn cookie_text(done: Int, total: Int, percent: Bool) -> String {
+    if percent {
+        let pct = if total == 0 { 0 } else { done * 100 / total }
+        "[" + pct.to_string() + "%]"
+    } else {
+        "[" + done.to_string() + "/" + total.to_string() + "]"
+    }
+}
+
+// --- Buffer edits -----------------------------------------------------------------------
+
+/// Replace line `line` (whose current text is `old`, starting at byte `start`) with `new`.
+fn replace_line(start: Int, old: String, new: String) -> Bool {
+    editor.propose_edit(editor.buffer_id(), start, start + old.byte_len(), new)
+}
+
+/// The line an editing action targets: the agenda task's line when it names the active
+/// buffer, otherwise the cursor line. `None` when the task lives in another file.
+fn target_line(a: editor.Action) -> Option<Int> {
+    if a.text_arg.is_empty() {
+        return Some(editor.cursor_line())
+    }
+    if a.text_arg == editor.buffer_path() {
+        return Some(a.int_arg)
+    }
+    None
+}
+
+fn transform(kind: String, line: String) -> Option<String> {
+    match kind {
+        "cycle" => cycle_line(line),
+        "checkbox" => toggle_line(line),
+        "promote" => promote_line(line),
+        _ => demote_line(line),
+    }
+}
+
+fn refusal(kind: String) -> String {
+    match kind {
+        "checkbox" => "No checkbox on this line",
+        "promote" => "Cannot promote: not a heading below level 1",
+        _ => "Not an Org heading",
+    }
+}
+
+fn edit_line(st: OrgState, a: editor.Action, kind: String) -> editor.StateEnvelope {
+    let Some(line) = target_line(a) else {
+        let _ = editor.jump_to(a.text_arg, a.int_arg)
+        return with_status(st, "Opened " + a.text_arg + "; run the command again to edit the task")
+    }
+    if line < 0 {
+        return with_status(st, "Line is out of range for Org edits")
+    }
+    let Some(old) = editor.line_text(line) else {
+        return with_status(st, "Line is out of range for Org edits")
+    }
+    let Some(new) = transform(kind, old) else {
+        return with_status(st, refusal(kind))
+    }
+    let start = editor.line_start_byte(line)
+    if start < 0 {
+        return with_status(st, "Line is out of range for Org edits")
+    }
+    if !replace_line(start, old, new) {
+        return with_status(st, "The editor refused the Org edit")
+    }
+    if kind == "checkbox" {
+        update_cookie(line, new)
+    }
+    let msg = match kind {
+        "cycle" => match parse_heading(new) {
+            Some(h) => if h.keyword.is_empty() { "Cleared TODO state" } else { "State: " + h.keyword },
+            None => "",
+        },
+        "checkbox" => if checkbox_of(new).map(|c| c.checked).unwrap_or(false) { "Checked" } else { "Unchecked" },
+        "promote" => "Promoted heading",
+        _ => "Demoted heading",
+    }
+    encode(OrgState(..st, status: msg))
+}
+
+record Counted {
+    done: Int,
+    total: Int,
+}
+
+/// Done and total checkboxes at the shallowest indentation of `boxes`, so nested
+/// sub-items never count twice toward their heading's cookie.
+fn top_level_counts(boxes: List<Checkbox>) -> Counted {
+    let mut min = -1
+    for b in boxes {
+        if min < 0 || b.indent < min {
+            min = b.indent
+        }
+    }
+    let mut c = Counted(done: 0, total: 0)
+    for b in boxes {
+        if b.indent == min {
+            c.total = c.total + 1
+            if b.checked {
+                c.done = c.done + 1
+            }
+        }
+    }
+    c
+}
+
+/// Rewrite the statistics cookie of the heading above checkbox line `line` (which now
+/// reads `new`), counting the shallowest checkboxes up to the next heading. Emits a second
+/// edit in the same transaction; the checkbox edit keeps its length, so both ranges refer
+/// to the same snapshot. When the list runs past `COOKIE_SCAN` lines without reaching the
+/// next heading or the end of the buffer, the count would be incomplete, so the cookie is
+/// left untouched.
+fn update_cookie(line: Int, new: String) {
+    let floor = (line - COOKIE_SCAN).max(0)
+    let mut h = line - 1
+    let mut heading = ""
+    let mut found = false
+    while h >= floor && !found {
+        match editor.line_text(h) {
+            Some(t) => {
+                if parse_heading(t).is_some() {
+                    heading = t
+                    found = true
+                } else {
+                    h = h - 1
+                }
+            },
+            None => {
+                return
+            },
+        }
+    }
+    if !found {
+        return
+    }
+    let Some(cookie) = find_cookie(heading) else {
+        return
+    }
+    let count = editor.line_count()
+    let limit = h + 1 + COOKIE_SCAN
+    let mut boxes: List<Checkbox> = []
+    let mut complete = false
+    let mut i = h + 1
+    while i < limit {
+        if i >= count {
+            complete = true
+            break
+        }
+        let text = if i == line { new } else { editor.line_text(i).unwrap_or("") }
+        if parse_heading(text).is_some() {
+            complete = true
+            break
+        }
+        if let Some(cb) = checkbox_of(text) {
+            boxes.push(cb)
+        }
+        i = i + 1
+    }
+    if !complete && i >= count {
+        complete = true
+    }
+    if !complete {
+        return
+    }
+    let heading_start = editor.line_start_byte(h)
+    if heading_start < 0 {
+        return
+    }
+    let c = top_level_counts(boxes)
+    let replacement = cookie_text(c.done, c.total, cookie.percent)
+    let _ = editor.propose_edit(editor.buffer_id(), heading_start + cookie.start, heading_start + cookie.end, replacement)
+}
+
+// --- Agenda data ------------------------------------------------------------------------
+
+fn host_tasks() -> List<editor.OrgTaskInfo> {
+    let raw = editor.org_agenda_json()
+    if raw.trim().is_empty() {
+        return []
+    }
+    let parsed: Result<List<editor.OrgTaskInfo>, String> = raw.parse_json()
+    parsed.unwrap_or([])
+}
+
+fn is_done(t: editor.OrgTaskInfo) -> Bool {
+    t.state == DONE || t.state == CANCELLED || t.state == CANCELED
+}
+
+fn is_progress(t: editor.OrgTaskInfo) -> Bool {
+    t.state == PROGRESS
+}
+
+fn is_dated(t: editor.OrgTaskInfo) -> Bool {
+    !t.scheduled.is_empty() || !t.deadline.is_empty()
+}
+
+fn is_task(t: editor.OrgTaskInfo) -> Bool {
+    !t.state.is_empty() || is_dated(t)
+}
+
+/// The section a task belongs to on `tab`, or `""` when the tab hides it.
+fn bucket(t: editor.OrgTaskInfo, tab: String) -> String {
+    if !is_task(t) {
+        return ""
+    }
+    if is_done(t) {
+        return if tab == "done" || tab == "all" { "done" } else { "" }
+    }
+    match tab {
+        "agenda" => if is_dated(t) { "dated" } else if is_progress(t) { "progress" } else { "" },
+        "todo" => if is_progress(t) { "progress" } else { "todo" },
+        "all" => if is_dated(t) { "dated" } else if is_progress(t) { "progress" } else { "todo" },
+        _ => "",
+    }
+}
+
+/// Earliest of deadline and scheduled date (ISO dates sort as strings).
+fn date_key(t: editor.OrgTaskInfo) -> String {
+    if t.deadline.is_empty() {
+        return t.scheduled
+    }
+    if t.scheduled.is_empty() {
+        return t.deadline
+    }
+    if t.deadline < t.scheduled { t.deadline } else { t.scheduled }
+}
+
+fn priority_key(p: String) -> String {
+    match p {
+        "A" => "0",
+        "B" => "1",
+        "C" => "2",
+        _ => "3",
+    }
+}
+
+fn priority_face(p: String) -> editor.Face {
+    match p {
+        "A" => editor.Face::Error,
+        "B" => editor.Face::Warning,
+        _ => editor.Face::Accent,
+    }
+}
+
+fn state_face(state: String) -> editor.Face {
+    match state {
+        "TODO" => editor.Face::Warning,
+        "NEXT" => editor.Face::Warning,
+        "IN-PROGRESS" => editor.Face::Accent,
+        "WAITING" => editor.Face::Keyword,
+        "DONE" => editor.Face::Success,
+        _ => editor.Face::Muted,
+    }
+}
+
+/// A UTF-8-safe byte prefix of `s` of at most `max` bytes.
+fn byte_prefix(s: String, max: Int) -> String {
+    if s.byte_len() <= max {
+        return s
+    }
+    let mut end = max
+    while end > max - 4 {
+        if let Some(head) = s.slice(0, end) {
+            return head
+        }
+        end = end - 1
+    }
+    ""
+}
+
+fn short_title(s: String) -> String {
+    let t = if s.trim().is_empty() { "(untitled)" } else { s.trim() }
+    stdtext.truncate(byte_prefix(t, TITLE_PRECUT), MAX_TITLE, "…")
+}
+
+fn date_detail(t: editor.OrgTaskInfo) -> String {
+    let mut parts: List<String> = []
+    if !t.deadline.is_empty() {
+        parts.push("DEADLINE " + t.deadline)
+    }
+    if !t.scheduled.is_empty() {
+        parts.push("SCHEDULED " + t.scheduled)
+    }
+    parts.join(" · ")
+}
+
+fn location(t: editor.OrgTaskInfo) -> String {
+    t.path + ":" + (t.line + 1).to_string()
+}
+
+fn jump_action(t: editor.OrgTaskInfo) -> editor.Action {
+    editor.Action(name: "org:jump", int_arg: t.line, text_arg: t.path)
+}
+
+/// Tasks of one section, sorted, plus the section title.
+record Group {
+    key: String,
+    title: String,
+    tasks: List<editor.OrgTaskInfo>,
+}
+
+fn section_title(key: String) -> String {
+    match key {
+        "dated" => "DEADLINES & SCHEDULED",
+        "progress" => "IN PROGRESS",
+        "todo" => "TODO",
+        _ => "DONE",
+    }
+}
+
+fn groups_for(tasks: List<editor.OrgTaskInfo>, tab: String) -> List<Group> {
+    let mut dated: List<editor.OrgTaskInfo> = []
+    let mut progress: List<editor.OrgTaskInfo> = []
+    let mut todo: List<editor.OrgTaskInfo> = []
+    let mut done: List<editor.OrgTaskInfo> = []
+    for t in tasks {
+        match bucket(t, tab) {
+            "dated" => dated.push(t),
+            "progress" => progress.push(t),
+            "todo" => todo.push(t),
+            "done" => done.push(t),
+            _ => {},
+        }
+    }
+    let all = [
+        Group(key: "dated", title: section_title("dated"), tasks: dated.sort_by_key(|t| date_key(t) + priority_key(t.priority))),
+        Group(key: "progress", title: section_title("progress"), tasks: progress.sort_by_key(|t| priority_key(t.priority))),
+        Group(key: "todo", title: section_title("todo"), tasks: todo.sort_by_key(|t| priority_key(t.priority))),
+        Group(key: "done", title: section_title("done"), tasks: done),
+    ]
+    all.filter(|g| !g.tasks.is_empty())
+}
+
+record Counts {
+    scheduled: Int,
+    progress: Int,
+    open: Int,
+    done: Int,
+}
+
+fn counts_of(tasks: List<editor.OrgTaskInfo>) -> Counts {
+    let mut c = Counts(scheduled: 0, progress: 0, open: 0, done: 0)
+    for t in tasks {
+        if !is_task(t) {
+            continue
+        }
+        if is_done(t) {
+            c.done = c.done + 1
+        } else {
+            c.open = c.open + 1
+            if is_progress(t) {
+                c.progress = c.progress + 1
+            }
+            if is_dated(t) {
+                c.scheduled = c.scheduled + 1
+            }
+        }
+    }
+    c
+}
+
+// --- Rendering --------------------------------------------------------------------------
+
+fn styled(text: String, face: editor.Face) -> editor.GenLine {
+    editor.GenLine(text: text, spans: [editor.Span(start: 0, end: text.byte_len(), face: face)])
+}
+
+fn tab_label(tab: String) -> String {
+    match tab {
+        "agenda" => "Agenda",
+        "todo" => "TODO",
+        "done" => "Done",
+        _ => "All",
+    }
+}
+
+/// One agenda line: `  STATE [#P] Title  dates  path:line`, jumping to the task on Enter.
+fn task_line(t: editor.OrgTaskInfo, section: String) -> editor.GenLine {
+    let state = if t.state.is_empty() { "-" } else { t.state }
+    let mut text = "  " + state
+    let mut spans = [editor.Span(start: 2, end: text.byte_len(), face: state_face(t.state))]
+    if !t.priority.is_empty() {
+        let at = text.byte_len() + 1
+        text = text + " [#" + t.priority + "]"
+        spans.push(editor.Span(start: at, end: text.byte_len(), face: priority_face(t.priority)))
+    }
+    let title_at = text.byte_len() + 1
+    text = text + " " + short_title(t.title)
+    let title_face = if is_done(t) { editor.Face::Muted } else { editor.Face::Default }
+    spans.push(editor.Span(start: title_at, end: text.byte_len(), face: title_face))
+    let dates = date_detail(t)
+    if !dates.is_empty() {
+        let at = text.byte_len() + 2
+        text = text + "  " + dates
+        let face = if t.deadline.is_empty() { editor.Face::Accent } else { editor.Face::Warning }
+        spans.push(editor.Span(start: at, end: text.byte_len(), face: face))
+    }
+    let loc_at = text.byte_len() + 2
+    text = text + "  " + location(t)
+    spans.push(editor.Span(start: loc_at, end: text.byte_len(), face: editor.Face::Muted))
+    editor.GenLine(text: text, spans: spans, depth: 1, section: section, action: Some(jump_action(t)))
+}
+
+fn tab_button(tab: String, active: String) -> editor.UiNode {
+    editor.UiNode(
+        id: "org.tab." + tab,
+        kind: editor.NodeKind::Button,
+        text: tab_label(tab),
+        active: tab == active,
+        face: if tab == active { editor.Face::Accent } else { editor.Face::Default },
+        action: Some(editor.Action(name: "org:tab:" + tab)),
+    )
+}
+
+fn metric(id: String, label: String, value: Int, face: editor.Face) -> editor.UiNode {
+    editor.UiNode(id: id, kind: editor.NodeKind::Metric, text: label, detail: value.to_string(), face: face)
+}
+
+fn muted_text(id: String, text: String) -> editor.UiNode {
+    editor.UiNode(id: id, kind: editor.NodeKind::Text, text: text, face: editor.Face::Muted)
+}
+
+/// Sidebar row for one task: an optional priority badge and a jump button whose detail is
+/// the date (or the location for undated tasks).
+fn task_row(t: editor.OrgTaskInfo, n: Int, nodes: List<editor.UiNode>) -> List<editor.UiNode> {
+    let mut out = nodes
+    let row = out.len()
+    out.push(editor.UiNode(id: "org.row." + n.to_string(), kind: editor.NodeKind::Row))
+    let mut kids: List<Int> = []
+    if !t.priority.is_empty() {
+        kids.push(out.len())
+        out.push(editor.UiNode(
+            id: "org.prio." + n.to_string(),
+            kind: editor.NodeKind::Badge,
+            text: "[#" + t.priority + "]",
+            face: priority_face(t.priority),
+        ))
+    }
+    let dated = date_key(t)
+    let detail = if dated.is_empty() { location(t) } else { dated }
+    kids.push(out.len())
+    out.push(editor.UiNode(
+        id: "org.item." + n.to_string(),
+        kind: editor.NodeKind::Button,
+        text: short_title(t.title),
+        detail: detail,
+        face: if is_done(t) { editor.Face::Muted } else { state_face(t.state) },
+        action: Some(jump_action(t)),
+    ))
+    out[row] = editor.UiNode(..out[row], children: kids)
+    out
+}
+
+fn more_text(hidden: Int) -> String {
+    "… " + hidden.to_string() + " more tasks"
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    let st = decode(state)
+    let tasks = host_tasks()
+    let counts = counts_of(tasks)
+    let groups = groups_for(tasks, st.tab)
+
+    // Generated agenda buffer.
+    let mut lines = [styled("Org Agenda: " + tab_label(st.tab), editor.Face::Heading)]
+    let mut shown = 0
+    let mut hidden = 0
+    for g in groups {
+        let head = styled(g.title + " (" + g.tasks.len().to_string() + ")", editor.Face::Heading)
+        lines.push(editor.GenLine(..head, section: g.key))
+        for t in g.tasks {
+            if shown < MAX_ITEMS {
+                lines.push(task_line(t, g.key))
+                shown = shown + 1
+            } else {
+                hidden = hidden + 1
+            }
+        }
+    }
+    if hidden > 0 {
+        lines.push(styled("  " + more_text(hidden), editor.Face::Muted))
+    }
+    if groups.is_empty() {
+        lines.push(styled("  No tasks", editor.Face::Muted))
+    }
+
+    // Sidebar panel.
+    let mut nodes = [
+        editor.UiNode(
+            id: "org.header",
+            kind: editor.NodeKind::Header,
+            text: "Org Agenda",
+            detail: counts.open.to_string() + " open",
+            face: editor.Face::Accent,
+        ),
+        editor.UiNode(id: "org.tabs", kind: editor.NodeKind::Row, children: [2, 3, 4, 5]),
+        tab_button("agenda", st.tab),
+        tab_button("todo", st.tab),
+        tab_button("done", st.tab),
+        tab_button("all", st.tab),
+        editor.UiNode(id: "org.metrics", kind: editor.NodeKind::Row, children: [7, 8, 9, 10]),
+        metric("org.metric.scheduled", "Due", counts.scheduled, editor.Face::Warning),
+        metric("org.metric.progress", "Active", counts.progress, editor.Face::Accent),
+        metric("org.metric.open", "Open", counts.open, editor.Face::Default),
+        metric("org.metric.done", "Done", counts.done, editor.Face::Success),
+    ]
+    let mut roots = [0, 1, 6]
+    let mut n = 0
+    let mut panel_hidden = 0
+    for g in groups {
+        let sec = nodes.len()
+        roots.push(sec)
+        nodes.push(editor.UiNode(
+            id: "org.sec." + g.key,
+            kind: editor.NodeKind::Section,
+            text: g.title,
+            detail: g.tasks.len().to_string(),
+        ))
+        let mut kids: List<Int> = []
+        for t in g.tasks {
+            if n < MAX_PANEL_ITEMS {
+                kids.push(nodes.len())
+                nodes = task_row(t, n, nodes)
+                n = n + 1
+            } else {
+                panel_hidden = panel_hidden + 1
+            }
+        }
+        nodes[sec] = editor.UiNode(..nodes[sec], children: kids)
+    }
+    if panel_hidden > 0 {
+        roots.push(nodes.len())
+        nodes.push(muted_text("org.more", more_text(panel_hidden)))
+    }
+    if groups.is_empty() {
+        roots.push(nodes.len())
+        nodes.push(muted_text("org.empty", "No tasks"))
+    }
+    if !st.status.is_empty() {
+        roots.push(nodes.len())
+        nodes.push(muted_text("org.status", st.status))
+    }
+
+    editor.PluginView(
+        title: "Org Agenda",
+        mode_name: "org-agenda",
+        lines: lines,
+        panel: editor.UiDocument(roots: roots, nodes: nodes),
+        keys: [
+            "t": editor.Action(name: "org:agenda_cycle"),
+            "1": editor.Action(name: "org:tab:agenda"),
+            "2": editor.Action(name: "org:tab:todo"),
+            "3": editor.Action(name: "org:tab:done"),
+            "4": editor.Action(name: "org:tab:all"),
+        ],
+    )
+}
+
+// --- Tests ------------------------------------------------------------------------------
+
+fn state_of(tab: String) -> editor.StateEnvelope {
+    encode(OrgState(tab: tab, status: ""))
+}
+
+fn act(name: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name: name))
+}
+
+fn task(path: String, line: Int, state: String, priority: String, title: String, scheduled: String, deadline: String) -> editor.OrgTaskInfo {
+    editor.OrgTaskInfo(
+        path: path,
+        line: line,
+        level: 1,
+        state: state,
+        priority: priority,
+        title: title,
+        tags: [],
+        scheduled: scheduled,
+        deadline: deadline,
+    )
+}
+
+fn sample_tasks() -> String {
+    [
+        task("inbox.org", 0, "TODO", "B", "Write release notes", "", ""),
+        task("inbox.org", 4, "IN-PROGRESS", "A", "Ship org mode", "", ""),
+        task("inbox.org", 9, "DONE", "", "Pick a name", "", ""),
+        task("work.org", 2, "TODO", "A", "Quarterly review", "2026-12-12", ""),
+        task("work.org", 7, "TODO", "C", "Renew domain", "", "2026-12-10"),
+        task("work.org", 11, "", "", "Plain heading", "", ""),
+    ].to_json()
+}
+
+test "init starts on the agenda tab and tab actions switch it" {
+    let env = init()
+    assert_eq(env.version, 1)
+    assert_eq(decode(env).tab, "agenda")
+    let done = update(env, act("org:tab:done"))
+    assert_eq(decode(done).tab, "done")
+    assert_eq(decode(update(done, act("org:tab:bogus"))).tab, "done")
+    assert_eq(decode(editor.StateEnvelope(version: 1, json: "nope")).tab, "agenda")
+    assert_eq(decode(editor.StateEnvelope(version: 1, json: r#"{"tab":"x","status":""}"#)).tab, "agenda")
+    let st = state_of("todo")
+    assert_eq(update(st, editor.Event::Key("x")), st)
+    assert_eq(update(st, editor.Event::BufferChanged(2)), st)
+}
+
+test "TODO keywords cycle through all four states" {
+    assert_eq(cycle_line("* Write docs"), Some("* TODO Write docs"))
+    assert_eq(cycle_line("* TODO Write docs"), Some("* IN-PROGRESS Write docs"))
+    assert_eq(cycle_line("* IN-PROGRESS Write docs"), Some("* DONE Write docs"))
+    assert_eq(cycle_line("* DONE Write docs"), Some("* Write docs"))
+    assert_eq(cycle_line("*** TODO [#A] Deep :tag:"), Some("*** IN-PROGRESS [#A] Deep :tag:"))
+    assert_eq(cycle_line("** TODO"), Some("** IN-PROGRESS"))
+    assert_eq(cycle_line("** DONE"), Some("**"))
+    assert_eq(cycle_line("*"), Some("* TODO"))
+    // Keywords are whole words, and non-headings are left alone.
+    assert_eq(cycle_line("* TODOS list"), Some("* TODO TODOS list"))
+    // Every Org keyword is recognized, so none of them gains a second keyword.
+    assert_eq(cycle_line("* NEXT ship"), Some("* IN-PROGRESS ship"))
+    assert_eq(cycle_line("** WAITING [#B] reply"), Some("** IN-PROGRESS [#B] reply"))
+    assert_eq(cycle_line("* CANCELLED ship"), Some("* ship"))
+    assert_eq(cycle_line("* CANCELED ship"), Some("* ship"))
+    assert_eq(cycle_line("* NEXT"), Some("* IN-PROGRESS"))
+    assert_eq(cycle_line("* NEXTS week"), Some("* TODO NEXTS week"))
+    assert_eq(cycle_line("*bold* text"), None)
+    assert_eq(cycle_line("  * item"), None)
+    assert_eq(cycle_line("plain"), None)
+}
+
+test "org:cycle_todo replaces the cursor line in one transactional edit" {
+    mock editor.buffer_id = || 7
+    mock editor.buffer_path = || "notes/plan.org"
+    mock editor.cursor_line = || 2
+    mock editor.line_text = |i| match i {
+        0 => Some("#+TITLE: Plan"),
+        1 => Some("ünï"),
+        2 => Some("** TODO Ship it"),
+        _ => None,
+    }
+    // The host answers line starts; here lines end in CRLF, so line 2 starts at
+    // "#+TITLE: Plan\r\n" (15) + "ünï\r\n" (7) = 22.
+    mock editor.line_start_byte = |i| match i {
+        0 => 0,
+        1 => 15,
+        2 => 22,
+        _ => -1,
+    }
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert_eq(id, 7)
+        assert_eq(start, 22)
+        assert_eq(end, 37)
+        assert_eq(insert, "** IN-PROGRESS Ship it")
+        true
+    }
+    mock editor.set_status = |msg| {
+        assert(false)
+        true
+    }
+    let out = update(state_of("todo"), act("org:cycle_todo"))
+    assert_eq(decode(out).status, "State: IN-PROGRESS")
+    assert_eq(decode(out).tab, "todo")
+}
+
+test "editing a non-heading reports instead of editing" {
+    mock editor.buffer_id = || 1
+    mock editor.buffer_path = || "a.org"
+    mock editor.cursor_line = || 0
+    mock editor.line_text = |i| if i == 0 { Some("just text") } else { None }
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert(false)
+        false
+    }
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "Not an Org heading")
+        true
+    }
+    assert_eq(decode(update(init(), act("org:cycle_todo"))).status, "Not an Org heading")
+}
+
+test "checkboxes toggle for every bullet and keep their length" {
+    assert_eq(toggle_line("- [ ] milk"), Some("- [X] milk"))
+    assert_eq(toggle_line("- [X] milk"), Some("- [ ] milk"))
+    assert_eq(toggle_line("  + [x] eggs"), Some("  + [ ] eggs"))
+    assert_eq(toggle_line("    * [-] partial"), Some("    * [X] partial"))
+    assert_eq(toggle_line("* [ ] heading, not an item"), None)
+    assert_eq(toggle_line("- plain item"), None)
+    assert_eq(toggle_line("- [ ]"), Some("- [X]"))
+}
+
+test "ordered list checkboxes toggle and count" {
+    assert_eq(toggle_line("1. [ ] first"), Some("1. [X] first"))
+    assert_eq(toggle_line("2) [X] second"), Some("2) [ ] second"))
+    assert_eq(toggle_line("  10. [x] tenth"), Some("  10. [ ] tenth"))
+    assert_eq(toggle_line("1.[ ] cramped"), None)
+    assert_eq(toggle_line("1. no box"), None)
+    assert_eq(toggle_line("x. [ ] letter"), None)
+    assert_eq(checkbox_of("  3) [X] done").map(|c| c.indent), Some(2))
+    assert_eq(checkbox_of("  3) [X] done").map(|c| c.box_at), Some(5))
+}
+
+test "cookies count only the shallowest checkboxes" {
+    let boxes = [
+        Checkbox(indent: 0, box_at: 2, checked: true),
+        Checkbox(indent: 2, box_at: 4, checked: false),
+        Checkbox(indent: 2, box_at: 4, checked: true),
+        Checkbox(indent: 0, box_at: 2, checked: false),
+    ]
+    assert_eq(top_level_counts(boxes), Counted(done: 1, total: 2))
+    assert_eq(top_level_counts([]), Counted(done: 0, total: 0))
+    // Nested-only lists count their shallowest level.
+    assert_eq(top_level_counts([Checkbox(indent: 4, box_at: 6, checked: true)]), Counted(done: 1, total: 1))
+}
+
+test "statistics cookies are found and rendered" {
+    assert_eq(find_cookie("* Groceries [1/3] [#A]"), Some(Cookie(start: 12, end: 17, percent: false)))
+    assert_eq(find_cookie("* [#A] Groceries [50%]"), Some(Cookie(start: 17, end: 22, percent: true)))
+    assert_eq(find_cookie("* Groceries [/]"), Some(Cookie(start: 12, end: 15, percent: false)))
+    assert_eq(find_cookie("* Groceries [#A]"), None)
+    assert_eq(find_cookie("* Groceries [1/3"), None)
+    assert_eq(cookie_text(2, 3, false), "[2/3]")
+    assert_eq(cookie_text(2, 3, true), "[66%]")
+    assert_eq(cookie_text(0, 0, true), "[0%]")
+}
+
+test "org:toggle_checkbox flips the box and updates the heading cookie" {
+    mock editor.buffer_id = || 3
+    mock editor.buffer_path = || "list.org"
+    mock editor.cursor_line = || 3
+    mock editor.line_count = || 6
+    mock editor.line_text = |i| match i {
+        0 => Some("* Intro"),
+        1 => Some("* Groceries [1/3]"),
+        2 => Some("- [X] milk"),
+        3 => Some("- [ ] eggs"),
+        4 => Some("- [ ] flour"),
+        5 => Some("* Next"),
+        _ => None,
+    }
+    mock editor.line_start_byte = |i| match i {
+        0 => 0,
+        1 => 8,
+        2 => 26,
+        3 => 37,
+        4 => 48,
+        5 => 60,
+        _ => -1,
+    }
+    // Line 3 starts at 8 + 18 + 11 = 37; the cookie sits at bytes 12..17 of line 1 (8).
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert_eq(id, 3)
+        if start == 37 {
+            assert_eq(end, 47)
+            assert_eq(insert, "- [X] eggs")
+        } else {
+            assert_eq(start, 20)
+            assert_eq(end, 25)
+            assert_eq(insert, "[2/3]")
+        }
+        true
+    }
+    let out = update(init(), act("org:toggle_checkbox"))
+    assert_eq(decode(out).status, "Checked")
+}
+
+test "nested and ordered checkboxes update the cookie without double counting" {
+    mock editor.buffer_id = || 3
+    mock editor.buffer_path = || "list.org"
+    mock editor.cursor_line = || 4
+    mock editor.line_count = || 6
+    mock editor.line_text = |i| match i {
+        0 => Some("* Release [0%]"),
+        1 => Some("1. [X] build"),
+        2 => Some("   - [X] linux"),
+        3 => Some("   - [ ] mac"),
+        4 => Some("2. [ ] publish"),
+        5 => Some("3. [ ] announce"),
+        _ => None,
+    }
+    mock editor.line_start_byte = |i| match i {
+        0 => 0,
+        1 => 15,
+        2 => 28,
+        3 => 43,
+        4 => 56,
+        5 => 71,
+        _ => -1,
+    }
+    // Three top-level items, two done after the toggle: 66%. The nested boxes are ignored.
+    mock editor.propose_edit = |id, start, end, insert| {
+        if start == 56 {
+            assert_eq(end, 70)
+            assert_eq(insert, "2. [X] publish")
+        } else {
+            assert_eq(start, 10)
+            assert_eq(end, 14)
+            assert_eq(insert, "[66%]")
+        }
+        true
+    }
+    assert_eq(decode(update(init(), act("org:toggle_checkbox"))).status, "Checked")
+}
+
+test "a list longer than the scan window keeps its cookie" {
+    mock editor.buffer_id = || 3
+    mock editor.buffer_path = || "long.org"
+    mock editor.cursor_line = || 1
+    mock editor.line_count = || COOKIE_SCAN + 50
+    mock editor.line_text = |i| if i == 0 { Some("* Huge [3/999]") } else if i < COOKIE_SCAN + 50 { Some("- [ ] item") } else { None }
+    mock editor.line_start_byte = |i| if i == 0 { 0 } else { 15 + (i - 1) * 11 }
+    // Only the checkbox itself changes; an incomplete count must not overwrite the cookie.
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert_eq(start, 15)
+        assert_eq(end, 25)
+        assert_eq(insert, "- [X] item")
+        true
+    }
+    assert_eq(decode(update(init(), act("org:toggle_checkbox"))).status, "Checked")
+}
+
+test "a list that ends exactly at the scan window still updates its cookie" {
+    mock editor.buffer_id = || 3
+    mock editor.buffer_path = || "edge.org"
+    mock editor.cursor_line = || 1
+    mock editor.line_count = || COOKIE_SCAN + 1
+    mock editor.line_text = |i| if i == 0 { Some("* Edge [0/0]") } else if i <= COOKIE_SCAN { Some("- [ ] item") } else { None }
+    mock editor.line_start_byte = |i| if i == 0 { 0 } else { 13 + (i - 1) * 11 }
+    mock editor.propose_edit = |id, start, end, insert| {
+        if start != 13 {
+            assert_eq(start, 7)
+            assert_eq(end, 12)
+            assert_eq(insert, "[1/" + COOKIE_SCAN.to_string() + "]")
+        }
+        true
+    }
+    assert_eq(decode(update(init(), act("org:toggle_checkbox"))).status, "Checked")
+}
+
+test "promote and demote change the heading level" {
+    assert_eq(promote_line("*** TODO Deep"), Some("** TODO Deep"))
+    assert_eq(promote_line("* Top"), None)
+    assert_eq(promote_line("text"), None)
+    assert_eq(demote_line("* Top"), Some("** Top"))
+    assert_eq(demote_line("- item"), None)
+}
+
+test "org:promote and org:demote emit exact edits" {
+    mock editor.buffer_id = || 1
+    mock editor.buffer_path = || "a.org"
+    mock editor.cursor_line = || 1
+    mock editor.line_text = |i| match i {
+        0 => Some("* A"),
+        1 => Some("** B"),
+        _ => None,
+    }
+    mock editor.line_start_byte = |i| if i == 1 { 4 } else { 0 }
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert_eq(start, 4)
+        assert_eq(end, 8)
+        assert(insert == "* B" || insert == "*** B")
+        true
+    }
+    assert_eq(decode(update(init(), act("org:promote"))).status, "Promoted heading")
+    assert_eq(decode(update(init(), act("org:demote"))).status, "Demoted heading")
+}
+
+test "agenda edits on another file open it first" {
+    mock editor.buffer_path = || "inbox.org"
+    mock editor.jump_to = |path, line| {
+        assert_eq(path, "work.org")
+        assert_eq(line, 7)
+        true
+    }
+    mock editor.set_status = |msg| {
+        assert(msg.starts_with("Opened work.org"))
+        true
+    }
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert(false)
+        false
+    }
+    let a = editor.Action(name: "org:cycle_todo", int_arg: 7, text_arg: "work.org")
+    let _ = update(init(), editor.Event::Action(a))
+}
+
+test "agenda edits on the active file target the task line" {
+    mock editor.buffer_id = || 1
+    mock editor.buffer_path = || "work.org"
+    mock editor.cursor_line = || 0
+    mock editor.line_text = |i| match i {
+        0 => Some("* Head"),
+        1 => Some("* TODO Task"),
+        _ => None,
+    }
+    mock editor.line_start_byte = |i| if i == 1 { 7 } else { 0 }
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert_eq(start, 7)
+        assert_eq(end, 18)
+        assert_eq(insert, "* IN-PROGRESS Task")
+        true
+    }
+    let a = editor.Action(name: "org:agenda_cycle", int_arg: 1, text_arg: "work.org")
+    let _ = update(init(), editor.Event::Action(a))
+}
+
+test "agenda t on a header line never edits the cursor line" {
+    mock editor.buffer_id = || 1
+    mock editor.buffer_path = || "work.org"
+    mock editor.cursor_line = || 0
+    mock editor.line_text = |i| if i == 0 { Some("* TODO Cursor task") } else { None }
+    mock editor.line_start_byte = |i| 0
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert(false)
+        false
+    }
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "Move the cursor to a task to change its state")
+        true
+    }
+    let out = update(init(), act("org:agenda_cycle"))
+    assert_eq(decode(out).status, "Move the cursor to a task to change its state")
+}
+
+test "org:jump uses the task path or the active buffer" {
+    mock editor.buffer_path = || "here.org"
+    mock editor.jump_to = |path, line| {
+        assert(path == "work.org" && line == 7 || path == "here.org" && line == 3)
+        true
+    }
+    let _ = update(init(), editor.Event::Action(editor.Action(name: "org:jump", int_arg: 7, text_arg: "work.org")))
+    let _ = update(init(), editor.Event::Action(editor.Action(name: "org:jump", int_arg: 3)))
+}
+
+test "agenda view groups dated and in-progress tasks" {
+    mock editor.org_agenda_json = || sample_tasks()
+    let v = view(init())
+    assert_eq(v.title, "Org Agenda")
+    assert_eq(v.lines[0].text, "Org Agenda: Agenda")
+    let heads = v.lines.filter(|l| l.action.is_none()).map(|l| l.text)
+    assert_eq(heads, ["Org Agenda: Agenda", "DEADLINES & SCHEDULED (2)", "IN PROGRESS (1)"])
+    let dated = v.lines.filter(|l| l.section == "dated" && l.action.is_some())
+    // Sorted by date: the deadline on the 10th comes before the 12th.
+    assert_eq(dated[0].text, "  TODO [#C] Renew domain  DEADLINE 2026-12-10  work.org:8")
+    assert_eq(dated[0].action, Some(editor.Action(name: "org:jump", int_arg: 7, text_arg: "work.org")))
+    assert_eq(dated[0].spans[0], editor.Span(start: 2, end: 6, face: editor.Face::Warning))
+    assert_eq(dated[0].spans[1], editor.Span(start: 7, end: 11, face: editor.Face::Accent))
+    assert_eq(dated[1].text, "  TODO [#A] Quarterly review  SCHEDULED 2026-12-12  work.org:3")
+    assert_eq(dated[1].spans[1].face, editor.Face::Error)
+    let metrics = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Metric)
+    assert_eq(metrics.map(|n| n.text), ["Due", "Active", "Open", "Done"])
+    assert_eq(metrics.map(|n| n.detail), ["2", "1", "4", "1"])
+    let tabs = v.panel.nodes.filter(|n| n.id.starts_with("org.tab."))
+    assert_eq(tabs.map(|n| n.text), ["Agenda", "TODO", "Done", "All"])
+    assert_eq(tabs.map(|n| n.active), [true, false, false, false])
+    let badges = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Badge)
+    assert_eq(badges.map(|n| n.text), ["[#C]", "[#A]", "[#A]"])
+    assert_eq(badges.map(|n| n.face), [editor.Face::Accent, editor.Face::Error, editor.Face::Error])
+    assert_eq(v.keys.get("t"), Some(editor.Action(name: "org:agenda_cycle")))
+}
+
+test "tabs filter TODO, done, and all tasks" {
+    mock editor.org_agenda_json = || sample_tasks()
+    let todo = view(state_of("todo"))
+    let heads = todo.lines.filter(|l| l.action.is_none()).map(|l| l.text)
+    assert_eq(heads, ["Org Agenda: TODO", "IN PROGRESS (1)", "TODO (3)"])
+    // Priority order inside a section: A before B before C.
+    let open = todo.lines.filter(|l| l.section == "todo" && l.action.is_some())
+    assert_eq(open.map(|l| l.action.map(|a| a.int_arg).unwrap_or(-1)), [2, 0, 7])
+    let done = view(state_of("done"))
+    assert_eq(done.lines.filter(|l| l.action.is_some()).len(), 1)
+    assert_eq(done.lines[1].text, "DONE (1)")
+    let all = view(state_of("all"))
+    let all_heads = all.lines.filter(|l| l.action.is_none()).map(|l| l.text)
+    assert_eq(all_heads, ["Org Agenda: All", "DEADLINES & SCHEDULED (2)", "IN PROGRESS (1)", "TODO (1)", "DONE (1)"])
+    // The stateless, undated heading is never a task.
+    assert(!all.lines.any(|l| l.text.contains("Plain heading")))
+}
+
+test "empty or broken agenda data renders an empty state" {
+    mock editor.org_agenda_json = || "not json"
+    let v = view(init())
+    assert_eq(v.lines.map(|l| l.text), ["Org Agenda: Agenda", "  No tasks"])
+    assert(v.panel.nodes.any(|n| n.id == "org.empty"))
+}
+
+fn many_tasks(n: Int) -> String {
+    let mut out: List<editor.OrgTaskInfo> = []
+    for i in 0..n {
+        let state = if i % 3 == 0 { "DONE" } else if i % 3 == 1 { "TODO" } else { "IN-PROGRESS" }
+        let sched = if i % 5 == 0 { "2026-12-" + (10 + i % 9).to_string() } else { "" }
+        out.push(task("notes/f" + (i % 12).to_string() + ".org", i, state, "B", "Task number " + i.to_string(), sched, ""))
+    }
+    out.to_json()
+}
+
+test "large agendas cap rendered items" {
+    mock editor.org_agenda_json = || many_tasks(300)
+    let v = view(state_of("all"))
+    assert_eq(v.lines.filter(|l| l.action.is_some()).len(), MAX_ITEMS)
+    assert_eq(v.lines[v.lines.len() - 1].text, "  … 180 more tasks")
+    let rows = v.panel.nodes.filter(|n| n.id.starts_with("org.item."))
+    assert_eq(rows.len(), MAX_PANEL_ITEMS)
+    assert(v.panel.nodes.any(|n| n.id == "org.more" && n.text == "… 260 more tasks"))
+}

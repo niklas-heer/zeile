@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -23,8 +24,10 @@ use crate::git::{
 use crate::lsp::{
     LspClient, LspEvent, LspRequestId, LspServerConfig, LspTextEdit, default_server_for_language,
 };
+use crate::org::{OrgAgendaItem, scan_org_agenda};
 use crate::search::{FileIndex, PickerCandidate, SearchHit, workspace_grep};
 use crate::syntax::{ExtractedSymbol, SyntaxEngine, SyntaxSpan};
+use crate::vault::{VaultGraph, build_vault_graph};
 use crate::watcher::{DEFAULT_DEBOUNCE, WatchEvent, WorkspaceWatcher};
 
 /// Identifies a non-buffer request made through the hub.
@@ -95,6 +98,16 @@ pub enum ServiceReply {
         op: GitOp,
         result: Result<String, String>,
     },
+    /// The workspace knowledge graph from [`ServiceHub::request_vault_graph`].
+    VaultGraph {
+        request_id: RequestId,
+        graph: VaultGraph,
+    },
+    /// Workspace Org agenda items from [`ServiceHub::request_org_agenda`].
+    OrgAgenda {
+        request_id: RequestId,
+        items: Vec<OrgAgendaItem>,
+    },
     FileChanged(WatchEvent),
     /// An event from the language server for `language`. `server_gen`
     /// identifies the server instance (see [`ServiceHub::lsp_generation`]);
@@ -148,7 +161,9 @@ impl ServiceReply {
             | Self::Grep { request_id, .. }
             | Self::GitStatus { request_id, .. }
             | Self::GitDiff { request_id, .. }
-            | Self::GitOp { request_id, .. } => Some(*request_id),
+            | Self::GitOp { request_id, .. }
+            | Self::VaultGraph { request_id, .. }
+            | Self::OrgAgenda { request_id, .. } => Some(*request_id),
             _ => None,
         }
     }
@@ -550,6 +565,34 @@ fn git_worker(workspace_root: &Path, rx: &Receiver<GitJob>, sink: &ReplySink) {
     }
 }
 
+// ----- knowledge worker -----------------------------------------------------
+
+enum KnowledgeJob {
+    Vault(RequestId),
+    OrgAgenda(RequestId),
+}
+
+/// Builds the vault graph and Org agenda. Requests queued together share one
+/// scan; each still gets its own reply.
+fn knowledge_worker(root: &Path, rx: &Receiver<KnowledgeJob>, sink: &ReplySink) {
+    while let Some(batch) = recv_batch(rx) {
+        let mut graph: Option<VaultGraph> = None;
+        let mut agenda: Option<Vec<OrgAgendaItem>> = None;
+        for job in batch {
+            match job {
+                KnowledgeJob::Vault(request_id) => {
+                    let graph = graph.get_or_insert_with(|| build_vault_graph(root)).clone();
+                    sink.send(ServiceReply::VaultGraph { request_id, graph });
+                }
+                KnowledgeJob::OrgAgenda(request_id) => {
+                    let items = agenda.get_or_insert_with(|| scan_org_agenda(root)).clone();
+                    sink.send(ServiceReply::OrgAgenda { request_id, items });
+                }
+            }
+        }
+    }
+}
+
 // ----- hub ------------------------------------------------------------------
 
 struct LspEntry {
@@ -560,12 +603,13 @@ struct LspEntry {
 /// Background services behind one reply queue. See the module docs.
 pub struct ServiceHub {
     root: PathBuf,
-    next_request: u64,
+    next_request: AtomicU64,
     sink: ReplySink,
     replies: Receiver<ServiceReply>,
     syntax: Option<Sender<SyntaxJob>>,
     search: Option<Sender<SearchJob>>,
     git: Option<Sender<GitJob>>,
+    knowledge: Option<Sender<KnowledgeJob>>,
     watcher: Option<WorkspaceWatcher>,
     lsp: HashMap<LanguageId, LspEntry>,
     next_lsp_gen: u64,
@@ -626,6 +670,10 @@ impl ServiceHub {
         let git = spawn_worker("zeile-git", &mut threads, &sink, move |rx, s| {
             git_worker(&git_root, rx, s);
         });
+        let knowledge_root = root.clone();
+        let knowledge = spawn_worker("zeile-knowledge", &mut threads, &sink, move |rx, s| {
+            knowledge_worker(&knowledge_root, rx, s);
+        });
         let watcher = if config.watch {
             match WorkspaceWatcher::with_options(&root, config.watch_debounce, config.waker.clone())
             {
@@ -640,12 +688,13 @@ impl ServiceHub {
         };
         Self {
             root,
-            next_request: 1,
+            next_request: AtomicU64::new(1),
             sink,
             replies,
             syntax,
             search,
             git,
+            knowledge,
             watcher,
             lsp: HashMap::new(),
             next_lsp_gen: 1,
@@ -658,9 +707,15 @@ impl ServiceHub {
         &self.root
     }
 
-    fn next_id(&mut self) -> RequestId {
-        let id = RequestId(self.next_request);
-        self.next_request += 1;
+    fn next_id(&self) -> RequestId {
+        RequestId(self.next_request.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn send_knowledge(&self, job: impl FnOnce(RequestId) -> KnowledgeJob) -> RequestId {
+        let id = self.next_id();
+        if let Some(tx) = &self.knowledge {
+            let _ = tx.send(job(id));
+        }
         id
     }
 
@@ -1023,6 +1078,20 @@ impl ServiceHub {
         }
     }
 
+    // --- knowledge ---
+
+    /// Builds the workspace knowledge graph ([`build_vault_graph`]) on a
+    /// background thread; the result arrives as [`ServiceReply::VaultGraph`].
+    pub fn request_vault_graph(&self) -> RequestId {
+        self.send_knowledge(KnowledgeJob::Vault)
+    }
+
+    /// Scans the workspace's `.org` files ([`scan_org_agenda`]) on a
+    /// background thread; the result arrives as [`ServiceReply::OrgAgenda`].
+    pub fn request_org_agenda(&self) -> RequestId {
+        self.send_knowledge(KnowledgeJob::OrgAgenda)
+    }
+
     // --- replies ---
 
     /// Every reply available now, without blocking: worker results, watcher
@@ -1061,6 +1130,7 @@ impl ServiceHub {
         self.syntax = None;
         self.search = None;
         self.git = None;
+        self.knowledge = None;
         self.watcher = None;
         // Shut language servers down in parallel so quitting stays quick.
         let mut clients: Vec<LspClient> = self.lsp.drain().map(|(_, e)| e.client).collect();
@@ -1107,5 +1177,58 @@ mod tests {
         };
         assert_eq!(g.request_id(), Some(RequestId(4)));
         assert_eq!(g.buffer_tag(), None);
+    }
+
+    #[test]
+    fn knowledge_requests_reply_and_wake() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Instant;
+
+        let dir = crate::test_support::TempDir::new("hub-knowledge");
+        dir.write("a.md", "# Alpha\n[[b]] #tag\n");
+        dir.write("b.org", "* TODO [#A] Bee\n  DEADLINE: <2026-12-12 Sat>\n");
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        let mut config = ServiceHubConfig::new(dir.path());
+        config.waker = Some(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        let mut hub = ServiceHub::new(config);
+        let vault_id = hub.request_vault_graph();
+        let agenda_id = hub.request_org_agenda();
+        assert_ne!(vault_id, agenda_id);
+        let mut graph = None;
+        let mut items = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (graph.is_none() || items.is_none()) && Instant::now() < deadline {
+            for reply in hub.poll_replies() {
+                match reply {
+                    ServiceReply::VaultGraph {
+                        request_id,
+                        graph: g,
+                    } => {
+                        assert_eq!(request_id, vault_id);
+                        graph = Some(g);
+                    }
+                    ServiceReply::OrgAgenda {
+                        request_id,
+                        items: i,
+                    } => {
+                        assert_eq!(request_id, agenda_id);
+                        items = Some(i);
+                    }
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let graph = graph.expect("vault graph reply");
+        assert_eq!(graph.nodes.len(), 2);
+        assert_eq!(graph.backlinks_for("b.org")[0].source_title, "Alpha");
+        let items = items.expect("org agenda reply");
+        assert_eq!(items[0].deadline.as_deref(), Some("2026-12-12"));
+        assert!(wakes.load(Ordering::SeqCst) >= 2);
+        hub.shutdown();
     }
 }

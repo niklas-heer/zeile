@@ -37,6 +37,24 @@ pub trait BufferReadView {
     fn len_bytes(&self) -> Option<usize> {
         None
     }
+
+    /// UTF-8 byte offset where zero-based line `index` starts, or `None` past the end.
+    ///
+    /// The default sums the preceding lines plus one `\n` each, which is exact for lines
+    /// joined with LF (as in the in-memory test views). Rope-backed views override it with
+    /// an exact lookup that honours every line ending.
+    fn line_start_byte(&self, index: usize) -> Option<usize> {
+        if index >= self.line_count() {
+            return None;
+        }
+        let mut offset = 0usize;
+        for i in 0..index {
+            offset = offset
+                .saturating_add(self.line_text(i)?.len())
+                .saturating_add(1);
+        }
+        Some(offset)
+    }
 }
 
 impl BufferReadView for [String] {
@@ -71,9 +89,13 @@ impl BufferReadView for DocumentText {
     fn len_bytes(&self) -> Option<usize> {
         Some(Self::len_bytes(self))
     }
+
+    fn line_start_byte(&self, index: usize) -> Option<usize> {
+        (index < Self::line_count(self)).then(|| Self::line_start_byte(self, LineIdx(index)).0)
+    }
 }
 
-/// Everything the ten read externs can observe. Implementations must be a consistent,
+/// Everything the thirteen read externs can observe. Implementations must be a consistent,
 /// pinned view for the duration of one plugin run.
 pub trait HostDataProvider {
     fn buffer_id(&self) -> i64;
@@ -92,7 +114,18 @@ pub trait HostDataProvider {
     fn git_status_json(&self) -> Cow<'_, str>;
     /// JSON `GitDiff` for `path`, or `None` when unavailable.
     fn git_diff_json(&self, path: &str) -> Option<Cow<'_, str>>;
+    /// JSON `VaultGraphInfo`. Defaults to an empty graph.
+    fn vault_graph_json(&self) -> Cow<'_, str> {
+        Cow::Borrowed(EMPTY_VAULT_GRAPH_JSON)
+    }
+    /// JSON `List<OrgTaskInfo>`. Defaults to `"[]"`.
+    fn org_agenda_json(&self) -> Cow<'_, str> {
+        Cow::Borrowed("[]")
+    }
 }
+
+/// `editor.vault_graph_json()` answer when no note index is available.
+pub const EMPTY_VAULT_GRAPH_JSON: &str = r#"{"nodes":[],"edges":[]}"#;
 
 /// Immutable editor state pinned for one or more plugin runs.
 #[derive(Clone)]
@@ -109,6 +142,10 @@ pub struct HostSnapshot {
     pub git_status_json: String,
     /// `path -> JSON GitDiff`.
     pub git_diffs: BTreeMap<String, String>,
+    /// JSON `VaultGraphInfo` for `editor.vault_graph_json`.
+    pub vault_graph_json: String,
+    /// JSON `List<OrgTaskInfo>` for `editor.org_agenda_json`.
+    pub org_agenda_json: String,
 }
 
 impl HostSnapshot {
@@ -124,6 +161,8 @@ impl HostSnapshot {
             diagnostics_json: "[]".to_owned(),
             git_status_json: "[]".to_owned(),
             git_diffs: BTreeMap::new(),
+            vault_graph_json: EMPTY_VAULT_GRAPH_JSON.to_owned(),
+            org_agenda_json: "[]".to_owned(),
         }
     }
 
@@ -153,6 +192,8 @@ impl fmt::Debug for HostSnapshot {
             .field("cursor_line", &self.cursor_line)
             .field("line_count", &self.lines.line_count())
             .field("git_diffs", &self.git_diffs.keys().collect::<Vec<_>>())
+            .field("vault_graph_bytes", &self.vault_graph_json.len())
+            .field("org_agenda_bytes", &self.org_agenda_json.len())
             .finish_non_exhaustive()
     }
 }
@@ -192,6 +233,14 @@ impl HostDataProvider for HostSnapshot {
 
     fn git_diff_json(&self, path: &str) -> Option<Cow<'_, str>> {
         self.git_diffs.get(path).map(|s| Cow::Borrowed(s.as_str()))
+    }
+
+    fn vault_graph_json(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.vault_graph_json)
+    }
+
+    fn org_agenda_json(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.org_agenda_json)
     }
 }
 
@@ -664,6 +713,13 @@ impl<'a> Broker<'a> {
                     .map(Cow::into_owned);
                 line.to_host_value()
             }
+            "editor.line_start_byte" => {
+                let index: i64 = arg(name, args, 0)?;
+                let start = usize::try_from(index)
+                    .ok()
+                    .and_then(|i| s.buffer().line_start_byte(i));
+                start.map_or(HostValue::Int(-1), int)
+            }
             "editor.symbols_json" => text(s.symbols_json()),
             "editor.diagnostics_json" => text(s.diagnostics_json()),
             "editor.git_status_json" => text(s.git_status_json()),
@@ -671,6 +727,8 @@ impl<'a> Broker<'a> {
                 let path: String = arg(name, args, 0)?;
                 text(s.git_diff_json(&path).unwrap_or(Cow::Borrowed("")))
             }
+            "editor.vault_graph_json" => text(s.vault_graph_json()),
+            "editor.org_agenda_json" => text(s.org_agenda_json()),
             _ => return self.write(name, args).map(HostValue::Bool),
         };
         Ok(value)
@@ -942,6 +1000,68 @@ mod tests {
     }
 
     #[test]
+    fn vault_and_org_externs_answer_from_the_snapshot() {
+        let policy = policy();
+        let mut snap = HostSnapshot::default();
+        let answer = |snap: &HostSnapshot, name: &str| {
+            Broker::new(snap, &policy, WriteAccess::Denied)
+                .answer(name, &[])
+                .unwrap()
+        };
+        let text = |s: &str| HostValue::String(s.to_owned());
+        assert_eq!(
+            answer(&snap, "editor.vault_graph_json"),
+            text(EMPTY_VAULT_GRAPH_JSON)
+        );
+        assert_eq!(answer(&snap, "editor.org_agenda_json"), text("[]"));
+        snap.vault_graph_json = r#"{"nodes":[{"id":"a"}],"edges":[]}"#.to_owned();
+        snap.org_agenda_json = r#"[{"path":"a.org"}]"#.to_owned();
+        assert_eq!(
+            answer(&snap, "editor.vault_graph_json"),
+            text(&snap.vault_graph_json)
+        );
+        assert_eq!(
+            answer(&snap, "editor.org_agenda_json"),
+            text(&snap.org_agenda_json)
+        );
+
+        /// A provider that only implements the required methods gets empty defaults.
+        struct Minimal(Vec<String>);
+        impl HostDataProvider for Minimal {
+            fn buffer_id(&self) -> i64 {
+                0
+            }
+            fn buffer_kind(&self) -> Cow<'_, str> {
+                Cow::Borrowed("code")
+            }
+            fn buffer_path(&self) -> Cow<'_, str> {
+                Cow::Borrowed("")
+            }
+            fn cursor_line(&self) -> i64 {
+                0
+            }
+            fn buffer(&self) -> &dyn BufferReadView {
+                &self.0
+            }
+            fn symbols_json(&self) -> Cow<'_, str> {
+                Cow::Borrowed("[]")
+            }
+            fn diagnostics_json(&self) -> Cow<'_, str> {
+                Cow::Borrowed("[]")
+            }
+            fn git_status_json(&self) -> Cow<'_, str> {
+                Cow::Borrowed("[]")
+            }
+            fn git_diff_json(&self, _path: &str) -> Option<Cow<'_, str>> {
+                None
+            }
+        }
+        let minimal = Minimal(Vec::new());
+        assert_eq!(minimal.vault_graph_json(), EMPTY_VAULT_GRAPH_JSON);
+        assert_eq!(minimal.org_agenda_json(), "[]");
+    }
+
+    #[test]
     fn document_text_reads_lines_lazily() {
         let doc = DocumentText::from_bytes(b"one\ntwo\r\nthree").unwrap();
         let view: &dyn BufferReadView = &doc;
@@ -949,5 +1069,38 @@ mod tests {
         assert_eq!(view.line_text(1).as_deref(), Some("two"));
         assert_eq!(view.line_text(3), None);
         assert_eq!(view.len_bytes(), Some(14));
+    }
+
+    #[test]
+    fn line_start_byte_is_exact_for_every_line_ending() {
+        let doc = DocumentText::from_bytes("a\r\nbb\rc\u{2028}dd\n".as_bytes()).unwrap();
+        let view: &dyn BufferReadView = &doc;
+        assert_eq!(view.line_count(), 5);
+        let starts: Vec<Option<usize>> = (0..6).map(|i| view.line_start_byte(i)).collect();
+        assert_eq!(
+            starts,
+            [Some(0), Some(3), Some(6), Some(10), Some(13), None]
+        );
+        assert_eq!(view.line_text(3).as_deref(), Some("dd"));
+
+        // In-memory views join lines with `\n`.
+        let lines = vec!["ab".to_owned(), "ü".to_owned(), String::new()];
+        let view: &dyn BufferReadView = &lines;
+        let starts: Vec<Option<usize>> = (0..4).map(|i| view.line_start_byte(i)).collect();
+        assert_eq!(starts, [Some(0), Some(3), Some(6), None]);
+
+        // The broker answers `-1` out of range, including negative lines.
+        let policy = policy();
+        let snap = HostSnapshot::new(Arc::new(doc));
+        let mut broker = Broker::new(&snap, &policy, WriteAccess::Denied);
+        let mut ask = |line: i64| {
+            broker
+                .answer("editor.line_start_byte", &[HostValue::Int(line)])
+                .unwrap()
+        };
+        assert_eq!(ask(1), HostValue::Int(3));
+        assert_eq!(ask(3), HostValue::Int(10));
+        assert_eq!(ask(5), HostValue::Int(-1));
+        assert_eq!(ask(-2), HostValue::Int(-1));
     }
 }

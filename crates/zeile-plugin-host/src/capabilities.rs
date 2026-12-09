@@ -199,7 +199,7 @@ impl CapabilityLockfile {
     }
 
     /// First-run seeding: approve each embedded first-party plugin (`outline`,
-    /// `diagnostics`, `git_status`) that has no lockfile entry yet, with exactly the externs
+    /// `diagnostics`, `git_status`, `org_mode`, `vault_graph`) that has no lockfile entry yet, with exactly the externs
     /// its current source reaches. Returns the names that were seeded.
     ///
     /// Existing entries are left alone ([`Self::approve_if_missing`]): when an upgrade makes

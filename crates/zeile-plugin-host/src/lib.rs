@@ -19,8 +19,8 @@ pub mod supervisor;
 pub mod themes;
 
 pub use bridge::{
-    BufferReadView, HostDataProvider, HostSnapshot, PROJECTIONS, PluginBrokerPolicy,
-    PolicyViolation, QueuedWrite, ResolvedPath, WriteAccess,
+    BufferReadView, EMPTY_VAULT_GRAPH_JSON, HostDataProvider, HostSnapshot, PROJECTIONS,
+    PluginBrokerPolicy, PolicyViolation, QueuedWrite, ResolvedPath, WriteAccess,
 };
 pub use capabilities::{
     ApprovalStatus, ApprovedPlugin, CapabilityLockfile, LOCKFILE_VERSION, source_sha256,

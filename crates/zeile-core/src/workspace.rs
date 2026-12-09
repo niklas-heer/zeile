@@ -12,7 +12,9 @@ use crate::document::{
     DiskState, DocumentText, LanguageId, LoadError, SaveError, SaveReport, normalize_path,
 };
 use crate::modal::{KeyTrace, Keymap, Mode, RegisterKind};
-use crate::pos::{BufferId, ByteOffset, LineIdx, PaneId, Revision, SelectionRange, SelectionSet};
+use crate::pos::{
+    Affinity, BufferId, ByteOffset, LineIdx, PaneId, Revision, SelectionRange, SelectionSet,
+};
 use crate::transaction::{
     ChangeSet, ChangeSetError, HistoryReplay, Transaction, TransactionError, TreeSitterEdit,
     UndoHistory,
@@ -515,8 +517,93 @@ pub enum ProjectionKind {
     Code,
     /// Rendered Markdown over the same source bytes.
     MarkdownRich,
-    /// Markdown shown as plain source.
+    /// Markdown or Org shown as plain source.
     RawSource,
+    /// Rendered Org-mode outline over the same source bytes.
+    OrgRich,
+}
+
+impl ProjectionKind {
+    /// The projection a freshly shown buffer of `language` starts in:
+    /// rich Markdown for Markdown, rich Org for Org, code otherwise.
+    #[must_use]
+    pub const fn default_for(language: LanguageId) -> Self {
+        match language {
+            LanguageId::Markdown => Self::MarkdownRich,
+            LanguageId::Org => Self::OrgRich,
+            _ => Self::Code,
+        }
+    }
+
+    /// True for the rendered prose projections.
+    #[must_use]
+    pub const fn is_rich(self) -> bool {
+        matches!(self, Self::MarkdownRich | Self::OrgRich)
+    }
+}
+
+/// The folds of one pane, captured as byte anchors before an edit.
+#[derive(Debug, Clone)]
+pub(crate) struct PaneFolds {
+    pane: PaneId,
+    folds: Vec<FoldAnchor>,
+}
+
+/// One fold `(start_line, end_line)` held as byte anchors that survive edits.
+#[derive(Debug, Clone)]
+struct FoldAnchor {
+    /// Start of the heading line (mapped with `After`).
+    start: ByteOffset,
+    /// Start of the line after the fold, or the text end when the fold runs to
+    /// the last line (mapped with `Before`, so text inserted right after the
+    /// fold stays visible).
+    end: ByteOffset,
+    /// True when `end` is the text end rather than the next line's start.
+    end_at_eof: bool,
+    /// The heading line's text; any change to it drops the fold.
+    heading: String,
+}
+
+impl FoldAnchor {
+    fn capture(text: &DocumentText, start: usize, end: usize) -> Option<Self> {
+        if start >= end || end > text.last_line().0 {
+            return None;
+        }
+        let end_at_eof = end == text.last_line().0;
+        Some(Self {
+            start: text.line_start_byte(LineIdx(start)),
+            end: if end_at_eof {
+                ByteOffset(text.len_bytes())
+            } else {
+                text.line_start_byte(LineIdx(end + 1))
+            },
+            end_at_eof,
+            heading: text.line_text_without_newline(LineIdx(start)).into_owned(),
+        })
+    }
+
+    fn remap(self, text: &DocumentText, changes: &[ChangeSet]) -> Option<(usize, usize)> {
+        let (mut start, mut end) = (self.start, self.end);
+        for c in changes {
+            start = c.map_offset(start, Affinity::After);
+            end = c.map_offset(end, Affinity::Before);
+        }
+        let line = text.byte_to_line(start);
+        // An edit that reached into the heading leaves the anchor mid-line or
+        // changes the heading's text: the fold no longer names its heading.
+        if text.line_start_byte(line) != start
+            || text.line_text_without_newline(line) != self.heading
+        {
+            return None;
+        }
+        let end_line = if self.end_at_eof {
+            text.byte_to_line(end).0
+        } else {
+            text.byte_to_line(end).0.checked_sub(1)?
+        };
+        let end_line = end_line.min(text.last_line().0);
+        (line.0 < end_line).then_some((line.0, end_line))
+    }
 }
 
 /// One view onto a buffer.
@@ -1053,16 +1140,14 @@ impl Workspace {
         true
     }
 
-    /// Shows `id` in the active pane with a fresh selection. Markdown opens in
-    /// the rich projection.
+    /// Shows `id` in the active pane with a fresh selection. Markdown and Org
+    /// open in their rich projections.
     pub fn show_buffer(&mut self, id: BufferId) -> bool {
         let Some(buffer) = self.buffers.get(&id) else {
             return false;
         };
         let projection = match buffer {
-            BufferKind::Text(d) if d.language() == LanguageId::Markdown => {
-                ProjectionKind::MarkdownRich
-            }
+            BufferKind::Text(d) => ProjectionKind::default_for(d.language()),
             _ => ProjectionKind::Code,
         };
         // Insert mode (the Emacs home's resting mode) uses a caret, not a block.
@@ -1209,12 +1294,14 @@ impl Workspace {
         &self.active_pane().selections
     }
 
-    /// Replaces the active pane's selections (clamped to the text).
+    /// Replaces the active pane's selections (clamped to the text) and opens
+    /// any fold that would hide one of them.
     pub fn set_selections(&mut self, mut selections: SelectionSet) {
         if let Some(t) = self.active_text() {
             selections.clamp(t.len_bytes());
         }
         self.active_pane_mut().selections = selections;
+        self.reveal_folds_for_selections();
     }
 
     #[must_use]
@@ -1367,6 +1454,7 @@ impl Workspace {
             || SelectionSet::single(ByteOffset(0)),
             |p| p.selections.clone(),
         );
+        let folds = self.capture_folds(buffer_id);
         let doc = match self.buffers.get_mut(&buffer_id) {
             Some(BufferKind::Text(d)) => d,
             _ => return Err(TransactionError::ReadOnly),
@@ -1380,7 +1468,101 @@ impl Workspace {
             editing_pane,
             std::slice::from_ref(&applied.changes),
         );
+        self.remap_folds(buffer_id, folds, std::slice::from_ref(&applied.changes));
         Ok(applied)
+    }
+
+    // ----- folds -----
+
+    /// Captures every fold on panes showing `buffer_id` as byte anchors, so
+    /// [`Workspace::remap_folds`] can carry them through an edit. Call it
+    /// before the buffer changes.
+    pub(crate) fn capture_folds(&self, buffer_id: BufferId) -> Vec<PaneFolds> {
+        let Some(text) = self.buffers.get(&buffer_id).and_then(BufferKind::text) else {
+            return Vec::new();
+        };
+        self.panes
+            .values()
+            .filter(|p| p.buffer_id == buffer_id && !p.folds.is_empty())
+            .map(|p| PaneFolds {
+                pane: p.id,
+                folds: p
+                    .folds
+                    .iter()
+                    .filter_map(|&(s, e)| FoldAnchor::capture(text, s, e))
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Carries folds captured by [`Workspace::capture_folds`] through
+    /// `changes` (applied in order). A fold whose heading line was edited,
+    /// joined, or deleted, or whose interior vanished, is dropped so it can
+    /// never hide unrelated lines.
+    pub(crate) fn remap_folds(
+        &mut self,
+        buffer_id: BufferId,
+        captured: Vec<PaneFolds>,
+        changes: &[ChangeSet],
+    ) {
+        if captured.is_empty() {
+            return;
+        }
+        let Some(text) = self.buffers.get(&buffer_id).and_then(BufferKind::text) else {
+            return;
+        };
+        for PaneFolds { pane, folds } in captured {
+            let mut mapped: Vec<(usize, usize)> = folds
+                .into_iter()
+                .filter_map(|f| f.remap(text, changes))
+                .collect();
+            mapped.sort_unstable();
+            mapped.dedup();
+            if let Some(p) = self.panes.get_mut(&pane) {
+                p.folds = mapped;
+            }
+        }
+    }
+
+    /// Removes every fold on panes showing `buffer_id`, for example after
+    /// the whole buffer was replaced by a reload from disk.
+    pub fn clear_folds(&mut self, buffer_id: BufferId) {
+        for p in self.panes.values_mut().filter(|p| p.buffer_id == buffer_id) {
+            p.folds.clear();
+        }
+    }
+
+    /// Opens every fold on the active pane that hides a selection's first or
+    /// last line, so no cursor or selection end sits on an invisible line.
+    /// Returns true when a fold was opened.
+    pub fn reveal_folds_for_selections(&mut self) -> bool {
+        let Some(pane) = self.panes.get_mut(&self.active_pane) else {
+            return false;
+        };
+        if pane.folds.is_empty() {
+            return false;
+        }
+        let Some(text) = self.buffers.get(&pane.buffer_id).and_then(BufferKind::text) else {
+            return false;
+        };
+        let lines: Vec<usize> = pane
+            .selections
+            .ranges()
+            .iter()
+            .flat_map(|r| {
+                let first = text.byte_to_line(r.start()).0;
+                let last = if r.is_empty() {
+                    first
+                } else {
+                    text.byte_to_line(text.prev_char(r.end())).0.max(first)
+                };
+                [first, last]
+            })
+            .collect();
+        let before = pane.folds.len();
+        pane.folds
+            .retain(|&(s, e)| !lines.iter().any(|&l| l > s && l <= e));
+        pane.folds.len() != before
     }
 
     /// Maps the selections of every pane on `buffer_id` except `except`
@@ -1464,6 +1646,17 @@ mod tests {
             BufferKind::Text(TextDocument::default()).title(),
             "[scratch]"
         );
+    }
+
+    #[test]
+    fn org_buffers_open_in_the_rich_org_projection() {
+        let mut ws = Workspace::new();
+        ws.open_scratch("todo.org", "* TODO Ship\n", LanguageId::Org);
+        assert_eq!(ws.active_pane().projection, ProjectionKind::OrgRich);
+        ws.open_scratch("notes.txt", "plain\n", LanguageId::Plain);
+        assert_eq!(ws.active_pane().projection, ProjectionKind::Code);
+        assert!(ProjectionKind::OrgRich.is_rich());
+        assert!(!ProjectionKind::RawSource.is_rich());
     }
 
     #[test]

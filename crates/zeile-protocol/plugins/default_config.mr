@@ -23,6 +23,8 @@ pub fn config() -> editor.EditorConfig {
             "space o": "plugin.outline",
             "space d": "plugin.diagnostics",
             "space g": "plugin.git_status",
+            "space a": "plugin.org_mode",
+            "space v b": "plugin.vault_graph",
             "space p": "command_palette",
         ],
     )
@@ -36,9 +38,19 @@ test "defaults match the documented editor settings" {
     assert_eq(c.tab_width, 4)
     assert(c.show_line_numbers)
     assert(c.markdown_live_conceal)
-    assert_eq(c.plugins, ["outline", "diagnostics", "git_status"])
+    assert_eq(c.plugins, ["outline", "diagnostics", "git_status", "org_mode", "vault_graph"])
     assert_eq(c.keymap, "helix")
     assert(c.custom_themes.is_empty())
+    assert(!c.minimal_chrome)
+    assert_eq(c.zen_width, 780)
+}
+
+test "plugin bindings never clobber a built-in leader group" {
+    let c = config()
+    // `space n` (Notes / Org) and `space v` (Vault / Graph) are prefix groups.
+    assert(!c.keybindings.contains_key("space n"))
+    assert(!c.keybindings.contains_key("space v"))
+    assert_eq(c.keybindings.get("space v b"), Some("plugin.vault_graph"))
 }
 
 test "every built-in plugin has a leader binding" {

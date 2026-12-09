@@ -27,6 +27,8 @@ pub enum DisplayFace {
     Heading1,
     Heading2,
     Heading3,
+    /// Fourth-level and deeper headings (Org `****`).
+    Heading4,
     Bold,
     Italic,
     InlineCode,
@@ -40,6 +42,20 @@ pub enum DisplayFace {
     Warning,
     Info,
     Hint,
+    /// The visible label of an Obsidian `[[wikilink]]`.
+    WikiLink,
+    /// An inline `#tag` or an Org heading `:tag:`.
+    Tag,
+    /// An open Org TODO keyword (`TODO`).
+    OrgTodo,
+    /// An active Org keyword (`NEXT`, `IN-PROGRESS`, `WAITING`, `HOLD`).
+    OrgInProgress,
+    /// A closed Org keyword (`DONE`, `CANCELLED`).
+    OrgDone,
+    /// An Org priority cookie (`[#A]`).
+    OrgPriority,
+    /// Org planning keywords and timestamps (`SCHEDULED: <2026-12-09 Wed>`).
+    OrgDate,
 }
 
 impl DisplayFace {
@@ -105,6 +121,18 @@ impl DisplayFace {
             0 | 1 => Self::Heading1,
             2 => Self::Heading2,
             _ => Self::Heading3,
+        }
+    }
+
+    /// The heading face for an Org outline level (1-based): levels four and
+    /// deeper share [`DisplayFace::Heading4`].
+    #[must_use]
+    pub const fn org_heading(level: u8) -> Self {
+        match level {
+            0 | 1 => Self::Heading1,
+            2 => Self::Heading2,
+            3 => Self::Heading3,
+            _ => Self::Heading4,
         }
     }
 }

@@ -67,7 +67,9 @@ pub fn tree_sitter_language(language: LanguageId) -> Option<Language> {
         LanguageId::Bash => tree_sitter_bash::LANGUAGE.into(),
         LanguageId::C => tree_sitter_c::LANGUAGE.into(),
         LanguageId::Go => tree_sitter_go::LANGUAGE.into(),
-        LanguageId::Markdown | LanguageId::Morrow | LanguageId::Plain => return None,
+        LanguageId::Markdown | LanguageId::Morrow | LanguageId::Org | LanguageId::Plain => {
+            return None;
+        }
     })
 }
 
@@ -247,6 +249,12 @@ impl SyntaxEngine {
                     push_line(&mut out, line, lex_markdown_line(&text));
                 }
             }
+            (None, LanguageId::Org) => {
+                for line in first..last {
+                    let text = doc.line_text_without_newline(LineIdx(line));
+                    push_line(&mut out, line, lex_org_line(&text));
+                }
+            }
             (None, _) => {}
         }
         out
@@ -262,6 +270,7 @@ impl SyntaxEngine {
             (Some(tree), language) => tree_symbols(tree, doc, language),
             (None, LanguageId::Morrow) => morrow_symbols(doc),
             (None, LanguageId::Markdown) => markdown_symbols(doc),
+            (None, LanguageId::Org) => org_symbols(doc),
             (None, _) => Vec::new(),
         }
     }
@@ -1047,6 +1056,167 @@ fn markdown_symbols(doc: &DocumentText) -> Vec<ExtractedSymbol> {
     out
 }
 
+/// Byte length of an Org timestamp (`<2026-12-10 Thu>` or `[2026-12-10]`)
+/// starting at `rest`, if any.
+fn org_timestamp_len(rest: &str) -> Option<usize> {
+    let close = match rest.as_bytes().first()? {
+        b'<' => '>',
+        b'[' => ']',
+        _ => return None,
+    };
+    let date = rest.as_bytes().get(1..6)?;
+    if !(date[..4].iter().all(u8::is_ascii_digit) && date[4] == b'-') {
+        return None;
+    }
+    rest.find(close).map(|p| p + 1)
+}
+
+/// Inline Org markup from `from` on: links, planning keywords, timestamps.
+fn lex_org_inline(line: &str, from: usize, out: &mut Vec<SyntaxSpan>) {
+    let mut i = from;
+    while i < line.len() {
+        let rest = &line[i..];
+        if rest.starts_with("[[") {
+            let end = rest.find("]]").map_or(line.len(), |p| i + p + 2);
+            out.push(span(i, end, SyntaxTokenKind::String));
+            i = end;
+            continue;
+        }
+        if let Some(kw) = ["SCHEDULED:", "DEADLINE:", "CLOSED:"]
+            .iter()
+            .find(|k| rest.starts_with(**k))
+        {
+            out.push(span(i, i + kw.len(), SyntaxTokenKind::Keyword));
+            i += kw.len();
+            continue;
+        }
+        if let Some(len) = org_timestamp_len(rest) {
+            out.push(span(i, i + len, SyntaxTokenKind::Number));
+            i += len;
+            continue;
+        }
+        i += rest.chars().next().map_or(1, char::len_utf8);
+    }
+}
+
+/// Lexes one line of Org source: headings (stars, TODO state, `[#A]`
+/// priority, title, `:tags:`), `#+KEYWORD:` lines and blocks, `# comments`,
+/// list bullets and checkboxes, `SCHEDULED:` / `DEADLINE:` planning,
+/// timestamps, and `[[links]]`.
+#[must_use]
+pub fn lex_org_line(line: &str) -> Vec<SyntaxSpan> {
+    let mut out = Vec::new();
+    let trimmed = line.trim_start();
+    let indent = line.len() - trimmed.len();
+    if trimmed == "#" || trimmed.starts_with("# ") {
+        out.push(span(indent, line.len(), SyntaxTokenKind::Comment));
+        return out;
+    }
+    if crate::org::org_block_marker(line).is_some() {
+        out.push(span(indent, line.len(), SyntaxTokenKind::Macro));
+        return out;
+    }
+    if trimmed.starts_with("#+") {
+        let end = trimmed.find(':').map_or(line.len(), |p| indent + p + 1);
+        out.push(span(indent, end, SyntaxTokenKind::Macro));
+        lex_org_inline(line, end, &mut out);
+        return out;
+    }
+    if let Some(h) = crate::org::parse_org_heading(line) {
+        out.push(span(0, h.level, SyntaxTokenKind::Operator));
+        let mut at = h.level;
+        let mut rest = line[at..].trim_start();
+        at = line.len() - rest.len();
+        if !h.state.is_empty() {
+            let word_len = rest.find([' ', '\t']).unwrap_or(rest.len());
+            let kind = if crate::org::ORG_CLOSED_STATES.contains(&h.state) {
+                SyntaxTokenKind::Comment
+            } else {
+                SyntaxTokenKind::Keyword
+            };
+            out.push(span(at, at + word_len, kind));
+            rest = rest[word_len..].trim_start();
+            at = line.len() - rest.len();
+        }
+        if h.priority.is_some() {
+            out.push(span(at, at + 4, SyntaxTokenKind::Number));
+            rest = rest[4..].trim_start();
+            at = line.len() - rest.len();
+        }
+        let (title, tags) = crate::org::split_org_tags(rest);
+        if !title.is_empty() {
+            out.push(span(at, at + title.len(), SyntaxTokenKind::Function));
+        }
+        if !tags.is_empty() {
+            let end = line.trim_end().len();
+            let start = line[..end].rfind([' ', '\t']).map_or(at, |p| p + 1);
+            out.push(span(start, end, SyntaxTokenKind::Attribute));
+        }
+        return out;
+    }
+    let mut body = indent;
+    if let Some((ind, _, text_at)) = markdown_task(line) {
+        out.push(span(ind, ind + 1, SyntaxTokenKind::Operator));
+        out.push(span(ind + 2, text_at, SyntaxTokenKind::Attribute));
+        body = text_at;
+    } else if trimmed.starts_with("- [-]") || trimmed.starts_with("+ [-]") {
+        out.push(span(indent, indent + 1, SyntaxTokenKind::Operator));
+        out.push(span(indent + 2, indent + 5, SyntaxTokenKind::Attribute));
+        body = indent + 5;
+    } else if trimmed.starts_with("- ") || trimmed.starts_with("+ ") {
+        out.push(span(indent, indent + 1, SyntaxTokenKind::Operator));
+        body = indent + 1;
+    }
+    lex_org_inline(line, body, &mut out);
+    out
+}
+
+/// Outline symbols for Org text: headings (`heading`, or `task` /
+/// `task-done` when they carry a TODO state) and checkboxes.
+#[must_use]
+pub fn org_outline(text: &str) -> Vec<ExtractedSymbol> {
+    let mut out = Vec::new();
+    let mut in_block = false;
+    for (line_idx, line) in text.lines().enumerate() {
+        if let Some(open) = crate::org::org_block_marker(line) {
+            in_block = open;
+            continue;
+        }
+        if in_block {
+            continue;
+        }
+        if let Some(h) = crate::org::parse_org_heading(line) {
+            let kind = if h.state.is_empty() {
+                "heading"
+            } else if crate::org::ORG_CLOSED_STATES.contains(&h.state) {
+                "task-done"
+            } else {
+                "task"
+            };
+            out.push(ExtractedSymbol {
+                name: h.title.to_owned(),
+                kind: kind.to_owned(),
+                line: line_idx,
+                depth: h.level - 1,
+            });
+        } else if let Some((indent, done, text_at)) = markdown_task(line) {
+            out.push(ExtractedSymbol {
+                name: line[text_at..].trim().to_owned(),
+                kind: if done { "task-done" } else { "task" }.to_owned(),
+                line: line_idx,
+                depth: indent / 2,
+            });
+        }
+    }
+    out
+}
+
+/// [`org_outline`] over a document.
+#[must_use]
+pub fn org_symbols(doc: &DocumentText) -> Vec<ExtractedSymbol> {
+    org_outline(&doc.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1416,5 +1586,73 @@ fn main() {
                 .collect();
             assert_eq!(got, want, "{lang:?}");
         }
+    }
+
+    #[test]
+    fn org_line_lexing() {
+        use SyntaxTokenKind as K;
+        let kinds = |line: &str| -> Vec<(String, K)> {
+            lex_org_line(line)
+                .into_iter()
+                .map(|s| (line[s.start_byte..s.end_byte].to_owned(), s.kind))
+                .collect()
+        };
+        assert_eq!(
+            kinds("** TODO [#A] Ship it :work:zeile:"),
+            vec![
+                ("**".to_owned(), K::Operator),
+                ("TODO".to_owned(), K::Keyword),
+                ("[#A]".to_owned(), K::Number),
+                ("Ship it".to_owned(), K::Function),
+                (":work:zeile:".to_owned(), K::Attribute),
+            ]
+        );
+        assert_eq!(kinds("* DONE old")[1], ("DONE".to_owned(), K::Comment));
+        assert_eq!(
+            kinds("#+TITLE: Plan"),
+            vec![("#+TITLE:".to_owned(), K::Macro)]
+        );
+        assert_eq!(
+            kinds("#+begin_src rust"),
+            vec![("#+begin_src rust".to_owned(), K::Macro)]
+        );
+        assert_eq!(kinds("# note"), vec![("# note".to_owned(), K::Comment)]);
+        assert_eq!(
+            kinds("  SCHEDULED: <2026-12-10 Thu> see [[file:a.org][a]]"),
+            vec![
+                ("SCHEDULED:".to_owned(), K::Keyword),
+                ("<2026-12-10 Thu>".to_owned(), K::Number),
+                ("[[file:a.org][a]]".to_owned(), K::String),
+            ]
+        );
+        assert_eq!(
+            kinds("- [X] done"),
+            vec![
+                ("-".to_owned(), K::Operator),
+                ("[X]".to_owned(), K::Attribute)
+            ]
+        );
+        assert!(lex_org_line("plain text").is_empty());
+        assert!(lex_org_line("").is_empty());
+    }
+
+    #[test]
+    fn org_outline_symbols() {
+        let syms = org_outline(
+            "* Intro\n** TODO Task :x:\n#+BEGIN_SRC\n* no\n#+END_SRC\n*** DONE Old\n- [ ] item\n",
+        );
+        let got: Vec<(&str, &str, usize, usize)> = syms
+            .iter()
+            .map(|s| (s.name.as_str(), s.kind.as_str(), s.line, s.depth))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("Intro", "heading", 0, 0),
+                ("Task", "task", 1, 1),
+                ("Old", "task-done", 5, 2),
+                ("item", "task", 6, 0),
+            ]
+        );
     }
 }

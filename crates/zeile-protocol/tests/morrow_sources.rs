@@ -57,7 +57,13 @@ fn summary(name: &str) -> CapabilitySummary {
 
 #[test]
 fn every_builtin_plugin_passes_its_morrow_tests() {
-    let expected_minimum = [("outline", 9), ("diagnostics", 6), ("git_status", 10)];
+    let expected_minimum = [
+        ("outline", 9),
+        ("diagnostics", 6),
+        ("git_status", 10),
+        ("org_mode", 8),
+        ("vault_graph", 8),
+    ];
     for (name, minimum) in expected_minimum {
         let module = compile_builtin_plugin(name, true).unwrap_or_else(|e| panic!("{name}: {e}"));
         let passed = run_morrow_tests(name, &module);
@@ -108,7 +114,18 @@ fn default_config_is_pure_and_evaluates_to_editor_config() {
     assert_eq!(config.line_height_pct, 140);
     assert_eq!(config.tab_width, 4);
     assert!(config.show_line_numbers && config.markdown_live_conceal);
-    assert_eq!(config.plugins, ["outline", "diagnostics", "git_status"]);
+    assert_eq!(
+        config.plugins,
+        [
+            "outline",
+            "diagnostics",
+            "git_status",
+            "org_mode",
+            "vault_graph"
+        ]
+    );
+    assert!(!config.minimal_chrome);
+    assert_eq!(config.zen_width, 780);
     assert_eq!(
         config.keybindings.get("space g").map(String::as_str),
         Some("plugin.git_status")
@@ -244,7 +261,7 @@ fn capability_table_covers_every_interface_extern() {
         .collect();
     let described: BTreeSet<String> = EDITOR_EXTERNS.iter().map(|c| c.name.to_owned()).collect();
     assert_eq!(declared, described);
-    assert_eq!(declared.len(), 19);
+    assert_eq!(declared.len(), 22);
 }
 
 #[test]
@@ -448,4 +465,63 @@ fn presets_load_from_disk_and_match_the_embedded_sources() {
     }
     let theme = std::fs::read_to_string(dir.join("theme_example.mr")).unwrap();
     assert_eq!(theme, EXAMPLE_THEME_SOURCE);
+}
+
+#[test]
+fn org_mode_edits_buffers_but_never_touches_git() {
+    let all = summary("org_mode");
+    assert_eq!(
+        all.externs,
+        BTreeSet::from(
+            [
+                "editor.buffer_id",
+                "editor.buffer_path",
+                "editor.cursor_line",
+                "editor.jump_to",
+                "editor.line_count",
+                "editor.line_start_byte",
+                "editor.line_text",
+                "editor.org_agenda_json",
+                "editor.propose_edit",
+                "editor.set_status",
+            ]
+            .map(str::to_owned)
+        )
+    );
+    let module = compile_builtin_plugin("org_mode", false).expect("compiles");
+    assert_eq!(
+        reaches(&module, "view"),
+        BTreeSet::from(["editor.org_agenda_json".to_owned()])
+    );
+    assert!(!all.has(CapabilityKind::GitMutate));
+    let prompt = all.describe().join("\n");
+    assert!(
+        prompt.contains("read Org-mode headings, TODO states, and schedule dates"),
+        "{prompt}"
+    );
+}
+
+#[test]
+fn vault_graph_only_reads_and_navigates() {
+    let all = summary("vault_graph");
+    assert_eq!(
+        all.externs,
+        BTreeSet::from(
+            [
+                "editor.buffer_path",
+                "editor.jump_to",
+                "editor.open_file",
+                "editor.vault_graph_json",
+            ]
+            .map(str::to_owned)
+        )
+    );
+    assert_eq!(
+        all.kinds,
+        BTreeSet::from([
+            CapabilityKind::ReadBuffer,
+            CapabilityKind::ReadWorkspaceMetadata,
+            CapabilityKind::Navigate,
+        ])
+    );
 }
