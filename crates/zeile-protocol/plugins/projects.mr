@@ -76,7 +76,7 @@ fn switch_to(path: String) {
         return
     }
     let msg = if editor.switch_project(path) {
-        "Switching to " + short(path, MAX_PATH) + "…"
+        "Switching to " + short_path(path, MAX_PATH) + "…"
     } else {
         "Could not switch to " + short(path, MAX_PATH)
     }
@@ -112,6 +112,15 @@ fn sort_key(p: editor.ProjectInfo) -> String {
 
 fn short(s: String, max: Int) -> String {
     stdtext.truncate(s, max, "…")
+}
+
+/// A path shortened from the front, so the project directory at its end stays visible.
+fn short_path(path: String, max: Int) -> String {
+    let chars = path.chars()
+    if chars.len() <= max || max <= 1 {
+        return short(path, max)
+    }
+    "…" + chars.slice(chars.len() - (max - 1), chars.len()).join("")
 }
 
 fn display_name(p: editor.ProjectInfo) -> String {
@@ -323,6 +332,20 @@ test "switching calls editor.switch_project and reports progress" {
         true
     }
     assert_eq(update(init(), act("proj:switch", "/src/hub")), init())
+}
+
+test "a long switch target keeps the project directory in the status" {
+    mock editor.switch_project = |path| true
+    mock editor.set_status = |msg| {
+        assert(msg.ends_with("zeile-app-1234-beta-7…"))
+        assert(msg.starts_with("Switching to …"))
+        assert_eq(msg.char_len(), "Switching to ".char_len() + MAX_PATH + 1)
+        true
+    }
+    let target = "/private/var/folders/n1/d2x5svbs71dd5xvfqyzc2qc/T/zeile-app-1234-beta-7"
+    assert_eq(update(init(), act("proj:switch", target)), init())
+    assert_eq(short_path("/src/hub", MAX_PATH), "/src/hub")
+    assert_eq(short_path("/a/ü/é/project", 6), "…oject")
 }
 
 test "a refused switch is reported and an empty target never switches" {
