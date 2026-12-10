@@ -2,7 +2,12 @@
 //!
 //! - [`syntax`]: incremental Tree-sitter parsing, viewport highlighting, symbols.
 //! - [`search`]: workspace file index with `nucleo` fuzzy matching, regex grep.
-//! - [`git`]: gutter diffs and `git` subprocess helpers.
+//! - [`git`]: gutter diffs, `git` subprocess helpers, and the Magit/Lazygit
+//!   style workbench backend (structured diffs, hunk staging, branches,
+//!   log, stashes).
+//! - [`git_workbench`]: the background worker behind the Git workbench.
+//! - [`fonts`]: system font discovery and Nerd Font / ligature-aware font
+//!   resolution.
 //! - [`files`]: workspace-confined directory listings and latest-wins,
 //!   syntax-highlighted file previews.
 //! - [`watcher`]: debounced recursive file watching.
@@ -23,12 +28,15 @@ use std::sync::Arc;
 
 pub mod agent;
 pub mod files;
+pub mod fonts;
 pub mod git;
+pub mod git_workbench;
 pub mod hub;
 pub mod lsp;
 pub mod omarchy;
 pub mod org;
 pub mod plugin_manager;
+mod proc;
 pub mod projects;
 pub mod search;
 pub mod stats;
@@ -51,9 +59,24 @@ pub use files::{
     DirEntryInfo, FilePreview, FilePreviewReply, FilePreviewWorker, MAX_DIR_ENTRIES,
     MAX_PREVIEW_BYTES, apply_git_status, list_workspace_dir, load_file_preview,
 };
+pub use fonts::{
+    FALLBACK_MONO_FAMILY, FALLBACK_UI_FAMILY, FontChoice, SystemFonts, classify_font,
+    discover_system_fonts, discover_system_fonts_async, family_from_font_file,
+    has_coding_ligatures, is_nerd_font_family, parse_fc_list, resolve_mono_family,
+    resolve_ui_family,
+};
 pub use git::{
-    GitDiffOutput, GitStatusItem, GutterChange, compute_gutter_diff, git_commit, git_diff_file,
-    git_head_file, git_repo_root, git_stage, git_status, git_unstage,
+    DiffHunk, DiffLine, DiffLineKind, GIT_NETWORK_TIMEOUT, GitBranch, GitDiffOutput, GitLogEntry,
+    GitStash, GitStatus, GitStatusItem, GitWorkbenchSnapshot, GutterChange, ParsedFileDiff,
+    checkout_branch, commit_diff, commit_with_options, compute_gutter_diff, create_branch,
+    delete_branch, discard_file, discard_hunk, file_diff_parsed, git_commit, git_diff_file,
+    git_fetch, git_head_file, git_log, git_pull, git_push, git_repo_root, git_stage, git_status,
+    git_unstage, git_workbench_status, list_branches, list_stashes, load_workbench_snapshot,
+    parse_unified_diff, stage_all, stage_hunk, stash_apply, stash_drop, stash_pop, stash_push,
+    stash_push_with_options, unstage_all, unstage_hunk,
+};
+pub use git_workbench::{
+    DEFAULT_WORKBENCH_LOG_LIMIT, GitWorkbenchAction, GitWorkbenchReply, GitWorkbenchWorker,
 };
 pub use hub::{GitOp, RequestId, ServiceHub, ServiceHubConfig, ServiceReply};
 pub use lsp::{

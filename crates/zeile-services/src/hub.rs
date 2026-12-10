@@ -22,6 +22,7 @@ use crate::git::{
     GitDiffOutput, GitStatusItem, GutterChange, compute_gutter_diff, git_commit, git_diff_file,
     git_head_file, git_repo_root, git_stage, git_status, git_unstage,
 };
+use crate::git_workbench::{GitWorkbenchAction, GitWorkbenchReply, GitWorkbenchWorker};
 use crate::lsp::{
     LspClient, LspEvent, LspRequestId, LspServerConfig, LspTextEdit, default_server_for_language,
 };
@@ -614,6 +615,8 @@ pub struct ServiceHub {
     watcher: Option<WorkspaceWatcher>,
     /// Started on the first preview request.
     preview: Option<FilePreviewWorker>,
+    /// Started on the first Git workbench request.
+    git_workbench: Option<GitWorkbenchWorker>,
     lsp: HashMap<LanguageId, LspEntry>,
     next_lsp_gen: u64,
     threads: Vec<JoinHandle<()>>,
@@ -700,6 +703,7 @@ impl ServiceHub {
             knowledge,
             watcher,
             preview: None,
+            git_workbench: None,
             lsp: HashMap::new(),
             next_lsp_gen: 1,
             threads,
@@ -1127,6 +1131,60 @@ impl ServiceHub {
         self.preview.as_ref().and_then(FilePreviewWorker::poll)
     }
 
+    // --- git workbench ---
+
+    fn git_workbench(&mut self) -> &GitWorkbenchWorker {
+        let root = &self.root;
+        let waker = &self.sink.waker;
+        self.git_workbench
+            .get_or_insert_with(|| GitWorkbenchWorker::new(root.clone(), waker.clone()))
+    }
+
+    /// Loads a [`GitWorkbenchSnapshot`](crate::git::GitWorkbenchSnapshot)
+    /// with the newest `log_limit` commits on the workbench thread. Collect
+    /// it with [`ServiceHub::poll_git_workbench`]; the hub's waker runs when
+    /// it is ready.
+    pub fn request_git_workbench(&mut self, log_limit: usize) -> RequestId {
+        self.git_workbench().request_snapshot(log_limit)
+    }
+
+    /// Runs a Git workbench action on the workbench thread, after every
+    /// earlier workbench request. Its [`GitWorkbenchReply::Action`] is
+    /// followed by a fresh snapshot with the same request id.
+    pub fn request_git_workbench_action(&mut self, action: GitWorkbenchAction) -> RequestId {
+        self.git_workbench().request_action(action)
+    }
+
+    /// Loads the parsed diff of `rel_path` (repository-relative) for the
+    /// workbench; the result arrives as [`GitWorkbenchReply::FileDiff`].
+    pub fn request_git_file_diff(&mut self, rel_path: &str, staged: bool) -> RequestId {
+        self.git_workbench().request_file_diff(rel_path, staged)
+    }
+
+    /// Loads `git show` of one commit; the result arrives as
+    /// [`GitWorkbenchReply::CommitDiff`].
+    pub fn request_git_commit_diff(&mut self, rev: &str) -> RequestId {
+        self.git_workbench().request_commit_diff(rev)
+    }
+
+    /// Every Git workbench reply available now, in order. Seeing a finished
+    /// action also refreshes the gutter's cached `HEAD` contents.
+    #[must_use]
+    pub fn poll_git_workbench(&self) -> Vec<GitWorkbenchReply> {
+        let replies = self
+            .git_workbench
+            .as_ref()
+            .map(GitWorkbenchWorker::poll)
+            .unwrap_or_default();
+        if replies
+            .iter()
+            .any(|r| matches!(r, GitWorkbenchReply::Action { .. }))
+        {
+            self.git_refresh();
+        }
+        replies
+    }
+
     // --- replies ---
 
     /// Every reply available now, without blocking: worker results, watcher
@@ -1169,6 +1227,9 @@ impl ServiceHub {
         self.watcher = None;
         if let Some(mut preview) = self.preview.take() {
             preview.shutdown();
+        }
+        if let Some(mut workbench) = self.git_workbench.take() {
+            workbench.shutdown();
         }
         // Shut language servers down in parallel so quitting stays quick.
         let mut clients: Vec<LspClient> = self.lsp.drain().map(|(_, e)| e.client).collect();
@@ -1267,6 +1328,132 @@ mod tests {
         let items = items.expect("org agenda reply");
         assert_eq!(items[0].deadline.as_deref(), Some("2026-12-12"));
         assert!(wakes.load(Ordering::SeqCst) >= 2);
+        hub.shutdown();
+    }
+
+    #[test]
+    fn git_workbench_requests_reply_in_order() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Instant;
+
+        use crate::git_workbench::{GitWorkbenchAction, GitWorkbenchReply};
+
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = crate::test_support::TempDir::new("hub-workbench");
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .output()
+                .expect("git")
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "--quiet", "--initial-branch=main"]);
+        git(&["config", "user.name", "Zeile Test"]);
+        git(&["config", "user.email", "zeile@example.invalid"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        git(&["config", "core.hooksPath", "/dev/null"]);
+        dir.write("a.txt", "a\n");
+        git(&["add", "--all"]);
+        git(&["commit", "--quiet", "-m", "initial"]);
+        dir.write("a.txt", "a\nb\n");
+        dir.write("new.txt", "n\n");
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        let mut config = ServiceHubConfig::new(root);
+        config.waker = Some(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        let mut hub = ServiceHub::new(config);
+        assert!(hub.poll_git_workbench().is_empty(), "no worker yet");
+
+        let first = hub.request_git_workbench(20);
+        let again = hub.request_git_workbench(20);
+        let diff = hub.request_git_file_diff("a.txt", false);
+        let stage = hub.request_git_workbench_action(GitWorkbenchAction::StageAll);
+        let commit = hub.request_git_workbench_action(GitWorkbenchAction::Commit {
+            subject: "Second".into(),
+            body: String::new(),
+            amend: false,
+        });
+        let show = hub.request_git_commit_diff("HEAD");
+        let bad = hub.request_git_workbench_action(GitWorkbenchAction::CheckoutBranch("-f".into()));
+
+        let mut replies = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !replies.iter().any(|r: &GitWorkbenchReply| {
+            r.request_id() == bad && matches!(r, GitWorkbenchReply::Snapshot { .. })
+        }) && Instant::now() < deadline
+        {
+            replies.extend(hub.poll_git_workbench());
+            thread::sleep(Duration::from_millis(5));
+        }
+        let ids: Vec<RequestId> = replies.iter().map(GitWorkbenchReply::request_id).collect();
+        for id in [first, again, diff, stage, commit, show, bad] {
+            assert!(ids.contains(&id), "{id:?} answered: {ids:?}");
+        }
+        // Requests are answered in order, and every action is followed by
+        // a snapshot with its id.
+        let pos = |id: RequestId| ids.iter().position(|i| *i == id).expect("reply");
+        assert!(pos(first) < pos(diff) && pos(diff) < pos(stage));
+        assert!(pos(stage) < pos(commit) && pos(commit) < pos(show) && pos(show) < pos(bad));
+
+        for reply in &replies {
+            match reply {
+                GitWorkbenchReply::Snapshot { request_id, result } if *request_id == first => {
+                    let snap = result.as_ref().expect("snapshot");
+                    assert_eq!(snap.branch, "main");
+                    assert_eq!(snap.status.unstaged.len(), 1);
+                    assert_eq!(snap.status.untracked.len(), 1);
+                }
+                GitWorkbenchReply::FileDiff {
+                    request_id,
+                    path,
+                    result,
+                    ..
+                } => {
+                    assert_eq!((*request_id, path.as_str()), (diff, "a.txt"));
+                    assert_eq!(result.as_ref().expect("diff").hunks.len(), 1);
+                }
+                GitWorkbenchReply::Action {
+                    request_id,
+                    action,
+                    result,
+                } if *request_id == commit => {
+                    assert_eq!(action.label(), "Commit");
+                    assert_eq!(result.as_ref().expect("commit").len(), 40);
+                }
+                GitWorkbenchReply::Snapshot { request_id, result } if *request_id == commit => {
+                    let snap = result.as_ref().expect("snapshot");
+                    assert!(snap.status.is_clean(), "{:?}", snap.status);
+                    assert_eq!(snap.head_subject, "Second");
+                    assert_eq!(snap.log.len(), 2);
+                }
+                GitWorkbenchReply::CommitDiff { rev, result, .. } => {
+                    assert_eq!(rev, "HEAD");
+                    assert!(result.as_ref().expect("show").contains("+n"));
+                }
+                GitWorkbenchReply::Action {
+                    request_id, result, ..
+                } if *request_id == bad => {
+                    assert!(result.is_err());
+                }
+                _ => {}
+            }
+        }
+        assert!(wakes.load(Ordering::SeqCst) >= ids.len());
+        hub.shutdown();
         hub.shutdown();
     }
 }

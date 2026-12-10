@@ -520,6 +520,25 @@ pub enum CommandId {
     ExportWrappedPng,
     /// Opens the key binding cheatsheet for the active keymap (host-handled).
     OpenCheatsheet,
+    // Git workbench, Config Studio, and fonts (v0.6); all host-handled.
+    /// Opens the full-canvas Git workbench: status, hunks, log, branches,
+    /// and stashes in the style of Magit and Lazygit.
+    OpenGitWorkbench,
+    /// Opens the full-canvas, searchable Config Studio.
+    OpenSettings,
+    /// Opens the user's `config.mr` source (`~/.config/zeile/config.mr`) in
+    /// an editor window.
+    EditConfigSource,
+    /// Turns programming ligatures in the editor font on or off.
+    ToggleLigatures,
+    /// Switches between the Nerd Font and the plain monospace font.
+    ToggleNerdFont,
+    /// Makes the editor font one step larger.
+    IncreaseFontSize,
+    /// Makes the editor font one step smaller.
+    DecreaseFontSize,
+    /// Restores the configured editor font size.
+    ResetFontSize,
 }
 
 static COMMANDS: &[(&str, CommandId, &str)] = &[
@@ -856,6 +875,46 @@ static COMMANDS: &[(&str, CommandId, &str)] = &[
         CommandId::OpenCheatsheet,
         "Key binding cheatsheet",
     ),
+    (
+        "open_git_workbench",
+        CommandId::OpenGitWorkbench,
+        "Git workbench",
+    ),
+    (
+        "open_settings",
+        CommandId::OpenSettings,
+        "Settings (Config Studio)",
+    ),
+    (
+        "edit_config_source",
+        CommandId::EditConfigSource,
+        "Edit config.mr source",
+    ),
+    (
+        "toggle_ligatures",
+        CommandId::ToggleLigatures,
+        "Toggle font ligatures",
+    ),
+    (
+        "toggle_nerd_font",
+        CommandId::ToggleNerdFont,
+        "Toggle Nerd Font",
+    ),
+    (
+        "increase_font_size",
+        CommandId::IncreaseFontSize,
+        "Increase font size",
+    ),
+    (
+        "decrease_font_size",
+        CommandId::DecreaseFontSize,
+        "Decrease font size",
+    ),
+    (
+        "reset_font_size",
+        CommandId::ResetFontSize,
+        "Reset font size",
+    ),
 ];
 
 /// Helix command names accepted as aliases.
@@ -936,12 +995,31 @@ static ALIASES: &[(&str, &str)] = &[
     ("cheatsheet", "open_cheatsheet"),
     ("keys", "open_cheatsheet"),
     ("describe_bindings", "open_cheatsheet"),
+    ("git", "open_git_workbench"),
+    ("git_workbench", "open_git_workbench"),
+    ("magit", "open_git_workbench"),
+    ("lazygit", "open_git_workbench"),
+    ("settings", "open_settings"),
+    ("preferences", "open_settings"),
+    ("config_studio", "open_settings"),
+    ("edit_config", "edit_config_source"),
+    ("config_source", "edit_config_source"),
+    ("open_config", "edit_config_source"),
+    ("ligatures", "toggle_ligatures"),
+    ("nerd_font", "toggle_nerd_font"),
+    ("zoom_in", "increase_font_size"),
+    ("zoom_out", "decrease_font_size"),
+    ("zoom_reset", "reset_font_size"),
+    ("text_scale_increase", "increase_font_size"),
+    ("text_scale_decrease", "decrease_font_size"),
+    ("text_scale_reset", "reset_font_size"),
 ];
 
 /// User-facing commands for the command palette, grouped by category.
 static PALETTE_COMMANDS: &[CommandId] = &[
     // File
     CommandId::OpenStartPage,
+    CommandId::EditConfigSource,
     CommandId::OpenFilePicker,
     CommandId::OpenBufferPicker,
     CommandId::Save,
@@ -957,6 +1035,8 @@ static PALETTE_COMMANDS: &[CommandId] = &[
     CommandId::SearchNext,
     CommandId::SearchPrev,
     // View
+    CommandId::OpenGitWorkbench,
+    CommandId::OpenSettings,
     CommandId::ToggleFileTree,
     CommandId::ToggleSidebar,
     CommandId::ToggleMarkdownProjection,
@@ -996,6 +1076,11 @@ static PALETTE_COMMANDS: &[CommandId] = &[
     CommandId::PrevDiagnostic,
     // Theme
     CommandId::OpenThemePicker,
+    CommandId::IncreaseFontSize,
+    CommandId::DecreaseFontSize,
+    CommandId::ResetFontSize,
+    CommandId::ToggleLigatures,
+    CommandId::ToggleNerdFont,
     // Keymap
     CommandId::OpenKeymapPicker,
     CommandId::SetKeymapHelix,
@@ -1205,7 +1290,9 @@ impl CommandId {
             | Self::ToggleFileTree
             | Self::ToggleWrappedCanvas
             | Self::ExportWrappedPng
-            | Self::OpenCheatsheet => "View",
+            | Self::OpenCheatsheet
+            | Self::OpenGitWorkbench
+            | Self::OpenSettings => "View",
             Self::ClosePane
             | Self::SplitHorizontal
             | Self::SplitVertical
@@ -1226,7 +1313,12 @@ impl CommandId {
             | Self::FormatBuffer
             | Self::NextDiagnostic
             | Self::PrevDiagnostic => "LSP",
-            Self::OpenThemePicker => "Theme",
+            Self::OpenThemePicker
+            | Self::ToggleLigatures
+            | Self::ToggleNerdFont
+            | Self::IncreaseFontSize
+            | Self::DecreaseFontSize
+            | Self::ResetFontSize => "Theme",
             Self::OpenKeymapPicker
             | Self::SetKeymapHelix
             | Self::SetKeymapNeovim
@@ -1249,7 +1341,8 @@ impl CommandId {
             | Self::OpenBufferPicker
             | Self::CycleNextBuffer
             | Self::CyclePrevBuffer
-            | Self::OpenStartPage => "File",
+            | Self::OpenStartPage
+            | Self::EditConfigSource => "File",
         }
     }
 
@@ -1316,6 +1409,14 @@ impl CommandId {
                 | Self::ToggleWrappedCanvas
                 | Self::ExportWrappedPng
                 | Self::OpenCheatsheet
+                | Self::OpenGitWorkbench
+                | Self::OpenSettings
+                | Self::EditConfigSource
+                | Self::ToggleLigatures
+                | Self::ToggleNerdFont
+                | Self::IncreaseFontSize
+                | Self::DecreaseFontSize
+                | Self::ResetFontSize
         )
     }
 }
@@ -1666,8 +1767,34 @@ fn terminal_insert_bindings() -> Vec<(&'static str, KeyAction)> {
     vec![("C-`", cmd(CommandId::ToggleTerminal))]
 }
 
+/// Git workbench, config source, and font toggle bindings shared by the
+/// Space-leader homes (Helix, Neovim, Doom), bound in Normal mode. Every
+/// chord is free in all three homes; see [`Keymap::binding_conflict`].
+fn studio_leader_bindings() -> Vec<(&'static str, KeyAction)> {
+    use CommandId as C;
+    vec![
+        ("space G", cmd(C::OpenGitWorkbench)),
+        ("space h c", cmd(C::EditConfigSource)),
+        ("space t l", cmd(C::ToggleLigatures)),
+        ("space t n", cmd(C::ToggleNerdFont)),
+    ]
+}
+
+/// Font zoom chords (Ctrl with `=`, `+`, `-`, `0`), bound in every mode of
+/// every home.
+fn font_size_bindings() -> Vec<(&'static str, KeyAction)> {
+    use CommandId as C;
+    vec![
+        ("C-=", cmd(C::IncreaseFontSize)),
+        ("C-+", cmd(C::IncreaseFontSize)),
+        ("C-minus", cmd(C::DecreaseFontSize)),
+        ("C-0", cmd(C::ResetFontSize)),
+    ]
+}
+
 const NORMAL_SELECT: &[Mode] = &[Mode::Normal, Mode::Select];
 const EMACS_MODES: &[Mode] = &[Mode::Normal, Mode::Insert, Mode::Select];
+const EDITING_MODES: &[Mode] = &[Mode::Normal, Mode::Insert, Mode::Select];
 
 impl Keymap {
     /// A keymap with no bindings.
@@ -1712,6 +1839,65 @@ impl Keymap {
                 self.bind_action(*mode, &builtin_keys(keys), action.clone());
             }
         }
+    }
+
+    /// Like `bind_table`, for chords that must be free: in debug builds a
+    /// chord that would replace or shadow an existing binding panics, so a
+    /// new built-in binding can never silently steal a key.
+    fn bind_free_table(&mut self, modes: &[Mode], table: &[(&str, KeyAction)]) {
+        for mode in modes {
+            for (keys, action) in table {
+                let keys = builtin_keys(keys);
+                let conflict = self.binding_conflict(*mode, &keys);
+                debug_assert!(
+                    conflict.is_none(),
+                    "{} {mode:?}: {}",
+                    self.preset.id(),
+                    conflict.unwrap_or_default()
+                );
+                self.bind_action(*mode, &keys, action.clone());
+            }
+        }
+    }
+
+    /// Why binding `keys` in `mode` would replace or shadow an existing
+    /// binding, or `None` when the chord is free. A chord is taken when it
+    /// is bound itself, names a group of longer chords, or starts with a
+    /// shorter chord that is already bound.
+    #[must_use]
+    pub fn binding_conflict(&self, mode: Mode, keys: &[KeyInput]) -> Option<String> {
+        let keys: Vec<KeyInput> = keys.iter().map(|k| k.normalized()).collect();
+        if keys.is_empty() {
+            return Some("empty key sequence".to_owned());
+        }
+        let root = self.modes.get(&mode)?;
+        for end in 1..=keys.len() {
+            let chord = self.preset.format_keys(&keys[..end]);
+            match root.get(&keys[..end])? {
+                KeyTrie::Leaf(action) => {
+                    let what = match action {
+                        KeyAction::Command(c) => c.name(),
+                        KeyAction::AwaitChar { inclusive: true } => "find_char".to_owned(),
+                        KeyAction::AwaitChar { inclusive: false } => "till_char".to_owned(),
+                    };
+                    return Some(if end == keys.len() {
+                        format!("{chord} is already bound to {what}")
+                    } else {
+                        format!("{chord} is bound to {what}, so it cannot start a longer chord")
+                    });
+                }
+                KeyTrie::Node(n) if end == keys.len() => {
+                    let label = if n.label.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", n.label)
+                    };
+                    return Some(format!("{chord} is a key group{label}"));
+                }
+                KeyTrie::Node(_) => {}
+            }
+        }
+        None
     }
 
     fn label_table(&mut self, modes: &[Mode], labels: &[(&str, &str)]) {
@@ -1875,6 +2061,11 @@ impl Keymap {
         ];
         km.bind_table(&[Mode::Insert], &insert);
         km.bind_table(&[Mode::Insert], &terminal_insert_bindings());
+        // `space g` stays on the git.status plugin, so the workbench takes
+        // `space G`.
+        km.bind_free_table(NORMAL_SELECT, &studio_leader_bindings());
+        km.bind_free_table(NORMAL_SELECT, &[("space ,", cmd(C::OpenSettings))]);
+        km.bind_free_table(EDITING_MODES, &font_size_bindings());
         km
     }
 
@@ -2055,6 +2246,15 @@ impl Keymap {
                 ("space h", "Debug / Help"),
             ],
         );
+        km.bind_free_table(&[Mode::Normal], &studio_leader_bindings());
+        km.bind_free_table(
+            &[Mode::Normal],
+            &[
+                ("space g G", cmd(C::OpenGitWorkbench)),
+                ("space ,", cmd(C::OpenSettings)),
+            ],
+        );
+        km.bind_free_table(EDITING_MODES, &font_size_bindings());
         km
     }
 
@@ -2140,6 +2340,18 @@ impl Keymap {
                 ("space p", "project"),
             ],
         );
+        // Doom's `SPC ,` switches buffers, so settings follow Doom's private
+        // config chords instead (`SPC f p`, `SPC f P`).
+        km.bind_free_table(&[Mode::Normal], &studio_leader_bindings());
+        km.bind_free_table(
+            &[Mode::Normal],
+            &[
+                ("space g G", cmd(C::OpenGitWorkbench)),
+                ("space f p", cmd(C::OpenSettings)),
+                ("space f P", cmd(C::EditConfigSource)),
+            ],
+        );
+        km.bind_free_table(EDITING_MODES, &font_size_bindings());
         km
     }
 
@@ -2272,6 +2484,24 @@ impl Keymap {
         ];
         km.bind_table(NORMAL_SELECT, &modal);
         km.bind_table(&[Mode::Normal], &[("i", cmd(C::InsertBefore))]);
+
+        // `C-x g` stays on the git_status plugin; the workbench takes Magit's
+        // dispatch chord `C-x M-g`. `C-x C-=`/`C-x C--`/`C-x C-0` are Emacs's
+        // own text-scale chords.
+        let studio: Vec<(&str, KeyAction)> = vec![
+            ("C-x A-g", cmd(C::OpenGitWorkbench)),
+            ("C-c G", cmd(C::OpenGitWorkbench)),
+            ("C-c ,", cmd(C::OpenSettings)),
+            ("C-h c", cmd(C::EditConfigSource)),
+            ("C-c L", cmd(C::ToggleLigatures)),
+            ("C-c N", cmd(C::ToggleNerdFont)),
+            ("C-x C-=", cmd(C::IncreaseFontSize)),
+            ("C-x C-+", cmd(C::IncreaseFontSize)),
+            ("C-x C-minus", cmd(C::DecreaseFontSize)),
+            ("C-x C-0", cmd(C::ResetFontSize)),
+        ];
+        km.bind_free_table(EMACS_MODES, &studio);
+        km.bind_free_table(EMACS_MODES, &font_size_bindings());
         km
     }
 
@@ -4897,7 +5127,15 @@ impl Workspace {
             | C::ToggleFileTree
             | C::ToggleWrappedCanvas
             | C::ExportWrappedPng
-            | C::OpenCheatsheet) => self.host(host),
+            | C::OpenCheatsheet
+            | C::OpenGitWorkbench
+            | C::OpenSettings
+            | C::EditConfigSource
+            | C::ToggleLigatures
+            | C::ToggleNerdFont
+            | C::IncreaseFontSize
+            | C::DecreaseFontSize
+            | C::ResetFontSize) => self.host(host),
         }
     }
 }
@@ -4963,5 +5201,332 @@ mod tests {
             Some(CommandId::OpenFilePicker)
         );
         assert_eq!(CommandId::from_name("nope"), None);
+    }
+
+    const STUDIO_COMMANDS: [(CommandId, &str, &str); 8] = [
+        (CommandId::OpenGitWorkbench, "open_git_workbench", "View"),
+        (CommandId::OpenSettings, "open_settings", "View"),
+        (CommandId::EditConfigSource, "edit_config_source", "File"),
+        (CommandId::ToggleLigatures, "toggle_ligatures", "Theme"),
+        (CommandId::ToggleNerdFont, "toggle_nerd_font", "Theme"),
+        (CommandId::IncreaseFontSize, "increase_font_size", "Theme"),
+        (CommandId::DecreaseFontSize, "decrease_font_size", "Theme"),
+        (CommandId::ResetFontSize, "reset_font_size", "Theme"),
+    ];
+
+    fn bound(km: &Keymap, mode: Mode, keys: &str) -> Option<CommandId> {
+        let keys = KeyInput::parse_sequence(keys).expect("valid keys");
+        match km.lookup(mode, &keys)? {
+            KeyTrie::Leaf(KeyAction::Command(c)) => Some(c.clone()),
+            _ => None,
+        }
+    }
+
+    /// Feeds `keys` one by one and returns the final result.
+    fn fed(km: &Keymap, mode: Mode, keys: &str) -> KeymapResult {
+        let mut km = km.clone();
+        let mut last = KeymapResult::Pending;
+        for key in KeyInput::parse_sequence(keys).expect("valid keys") {
+            last = km.feed(mode, key);
+        }
+        last
+    }
+
+    #[test]
+    fn studio_commands_are_named_categorized_and_host_routed() {
+        let palette = CommandId::all_palette_commands();
+        for (cmd, name, category) in STUDIO_COMMANDS {
+            assert_eq!(cmd.name(), name);
+            assert_eq!(CommandId::from_name(name), Some(cmd.clone()));
+            assert_eq!(cmd.category(), category, "{name}");
+            assert!(!cmd.description().is_empty(), "{name}");
+            assert!(cmd.is_host_command(), "{name}");
+            assert!(palette.contains(&cmd), "{name} in palette");
+            let mut ws = crate::Workspace::with_text("x");
+            assert!(
+                matches!(ws.execute_command(cmd.clone()), CommandOutcome::Host(r) if r.command == cmd),
+                "{name}"
+            );
+        }
+        for (alias, cmd) in [
+            ("git", CommandId::OpenGitWorkbench),
+            ("magit", CommandId::OpenGitWorkbench),
+            ("lazygit", CommandId::OpenGitWorkbench),
+            ("settings", CommandId::OpenSettings),
+            ("config_studio", CommandId::OpenSettings),
+            ("edit_config", CommandId::EditConfigSource),
+            ("ligatures", CommandId::ToggleLigatures),
+            ("nerd_font", CommandId::ToggleNerdFont),
+            ("zoom_in", CommandId::IncreaseFontSize),
+            ("zoom_out", CommandId::DecreaseFontSize),
+            ("zoom_reset", CommandId::ResetFontSize),
+        ] {
+            assert_eq!(CommandId::from_name(alias), Some(cmd), "{alias}");
+        }
+        // Existing aliases keep their meaning.
+        assert_eq!(
+            CommandId::from_name("zoom"),
+            Some(CommandId::ToggleMaximizePane)
+        );
+    }
+
+    /// The new chords of every home, by the modes they are bound in.
+    fn studio_bindings(preset: KeymapPreset) -> Vec<(&'static [Mode], &'static str, CommandId)> {
+        use CommandId as C;
+        let fonts = [
+            ("C-=", C::IncreaseFontSize),
+            ("C-+", C::IncreaseFontSize),
+            ("C-minus", C::DecreaseFontSize),
+            ("C-0", C::ResetFontSize),
+        ];
+        let mut out: Vec<(&'static [Mode], &'static str, CommandId)> = fonts
+            .into_iter()
+            .map(|(k, c)| (EDITING_MODES, k, c))
+            .collect();
+        let leader_modes: &'static [Mode] = match preset {
+            KeymapPreset::Helix => NORMAL_SELECT,
+            _ => &[Mode::Normal],
+        };
+        let specific: Vec<(&'static str, CommandId)> = match preset {
+            KeymapPreset::Helix => vec![
+                ("space G", C::OpenGitWorkbench),
+                ("space ,", C::OpenSettings),
+                ("space h c", C::EditConfigSource),
+                ("space t l", C::ToggleLigatures),
+                ("space t n", C::ToggleNerdFont),
+            ],
+            KeymapPreset::Neovim => vec![
+                ("space G", C::OpenGitWorkbench),
+                ("space g G", C::OpenGitWorkbench),
+                ("space ,", C::OpenSettings),
+                ("space h c", C::EditConfigSource),
+                ("space t l", C::ToggleLigatures),
+                ("space t n", C::ToggleNerdFont),
+            ],
+            KeymapPreset::Doom => vec![
+                ("space G", C::OpenGitWorkbench),
+                ("space g G", C::OpenGitWorkbench),
+                ("space f p", C::OpenSettings),
+                ("space f P", C::EditConfigSource),
+                ("space h c", C::EditConfigSource),
+                ("space t l", C::ToggleLigatures),
+                ("space t n", C::ToggleNerdFont),
+            ],
+            KeymapPreset::Emacs => vec![
+                ("C-x A-g", C::OpenGitWorkbench),
+                ("C-c G", C::OpenGitWorkbench),
+                ("C-c ,", C::OpenSettings),
+                ("C-h c", C::EditConfigSource),
+                ("C-c L", C::ToggleLigatures),
+                ("C-c N", C::ToggleNerdFont),
+                ("C-x C-=", C::IncreaseFontSize),
+                ("C-x C-+", C::IncreaseFontSize),
+                ("C-x C-minus", C::DecreaseFontSize),
+                ("C-x C-0", C::ResetFontSize),
+            ],
+        };
+        let modes = if preset == KeymapPreset::Emacs {
+            EMACS_MODES
+        } else {
+            leader_modes
+        };
+        out.extend(specific.into_iter().map(|(k, c)| (modes, k, c)));
+        out
+    }
+
+    #[test]
+    fn studio_bindings_resolve_in_every_home() {
+        for preset in KeymapPreset::all() {
+            // Building a home runs the debug-build conflict check of every
+            // new chord, so this also proves none of them shadows a key.
+            let km = Keymap::for_preset(*preset);
+            for (modes, keys, cmd) in studio_bindings(*preset) {
+                for mode in modes {
+                    assert_eq!(
+                        bound(&km, *mode, keys).as_ref(),
+                        Some(&cmd),
+                        "{} {mode:?} {keys}",
+                        preset.id()
+                    );
+                    assert_eq!(
+                        fed(&km, *mode, keys),
+                        KeymapResult::Matched(cmd.clone()),
+                        "{} {mode:?} {keys}",
+                        preset.id()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn studio_bindings_keep_every_existing_chord() {
+        use CommandId as C;
+        let git_status = |n: &str| C::OpenPluginBuffer(n.to_owned());
+        let kept: [(KeymapPreset, Mode, &str, CommandId); 14] = [
+            (
+                KeymapPreset::Helix,
+                Mode::Normal,
+                "space g",
+                git_status("git.status"),
+            ),
+            (
+                KeymapPreset::Helix,
+                Mode::Normal,
+                ",",
+                C::KeepPrimarySelection,
+            ),
+            (
+                KeymapPreset::Helix,
+                Mode::Normal,
+                "space t t",
+                C::OpenThemePicker,
+            ),
+            (
+                KeymapPreset::Helix,
+                Mode::Normal,
+                "space h d",
+                C::OpenInspector,
+            ),
+            (
+                KeymapPreset::Neovim,
+                Mode::Normal,
+                "space g g",
+                git_status("git_status"),
+            ),
+            (KeymapPreset::Neovim, Mode::Normal, "0", C::LineStart),
+            (
+                KeymapPreset::Neovim,
+                Mode::Normal,
+                "space f f",
+                C::OpenFilePicker,
+            ),
+            (
+                KeymapPreset::Doom,
+                Mode::Normal,
+                "space g g",
+                git_status("git_status"),
+            ),
+            (
+                KeymapPreset::Doom,
+                Mode::Normal,
+                "space ,",
+                C::OpenBufferPicker,
+            ),
+            (KeymapPreset::Doom, Mode::Normal, "space f s", C::Save),
+            (
+                KeymapPreset::Emacs,
+                Mode::Insert,
+                "C-x g",
+                git_status("git_status"),
+            ),
+            (KeymapPreset::Emacs, Mode::Insert, "C-_", C::Undo),
+            (
+                KeymapPreset::Emacs,
+                Mode::Insert,
+                "C-x minus",
+                C::ShrinkSplit,
+            ),
+            (
+                KeymapPreset::Emacs,
+                Mode::Insert,
+                "C-c g",
+                C::OpenVaultGraph,
+            ),
+        ];
+        for (preset, mode, keys, cmd) in kept {
+            let km = Keymap::for_preset(preset);
+            assert_eq!(
+                bound(&km, mode, keys),
+                Some(cmd),
+                "{} {mode:?} {keys}",
+                preset.id()
+            );
+        }
+    }
+
+    #[test]
+    fn binding_conflict_reports_taken_chords() {
+        let keys = |s: &str| KeyInput::parse_sequence(s).expect("valid keys");
+        let helix = Keymap::helix();
+        let msg = helix
+            .binding_conflict(Mode::Normal, &keys("space g g"))
+            .expect("space g is a leaf");
+        assert!(msg.contains("cannot start a longer chord"), "{msg}");
+        assert!(msg.contains("open_plugin_buffer:git.status"), "{msg}");
+        let msg = helix
+            .binding_conflict(Mode::Normal, &keys("space f"))
+            .expect("bound");
+        assert!(msg.contains("already bound to open_file_picker"), "{msg}");
+        let msg = helix
+            .binding_conflict(Mode::Normal, &keys("space w"))
+            .expect("group");
+        assert!(msg.contains("key group (Window)"), "{msg}");
+        assert!(helix.binding_conflict(Mode::Normal, &keys("f x")).is_some());
+        assert!(
+            helix
+                .binding_conflict(Mode::Normal, &keys("space j"))
+                .is_none()
+        );
+        assert!(helix.binding_conflict(Mode::Normal, &[]).is_some());
+        assert!(
+            Keymap::empty()
+                .binding_conflict(Mode::Normal, &keys("x"))
+                .is_none()
+        );
+        let doom = Keymap::doom();
+        assert!(
+            doom.binding_conflict(Mode::Normal, &keys("space ,"))
+                .is_some()
+        );
+        let emacs = Keymap::emacs();
+        let msg = emacs
+            .binding_conflict(Mode::Insert, &keys("C-x g"))
+            .expect("bound");
+        assert!(msg.starts_with("C-x g "), "{msg}");
+        // Every new chord is now taken, so binding it again would conflict.
+        for preset in KeymapPreset::all() {
+            let km = Keymap::for_preset(*preset);
+            for (modes, chord, _) in studio_bindings(*preset) {
+                for mode in modes {
+                    assert!(
+                        km.binding_conflict(*mode, &keys(chord)).is_some(),
+                        "{} {mode:?} {chord}",
+                        preset.id()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bindings_summary_lists_studio_commands_in_every_home() {
+        for preset in KeymapPreset::all() {
+            let km = Keymap::for_preset(*preset);
+            let summary = km.bindings_summary();
+            for (cmd, name, _) in STUDIO_COMMANDS {
+                let entry = summary
+                    .iter()
+                    .find(|e| e.command == cmd)
+                    .unwrap_or_else(|| panic!("{} lists {name}", preset.id()));
+                assert_eq!(entry.description, cmd.description());
+                assert!(!entry.group.is_empty());
+                assert_eq!(entry.chord, km.format_keys(&entry.keys));
+            }
+        }
+        let emacs = Keymap::emacs().bindings_summary();
+        assert!(
+            emacs
+                .iter()
+                .any(|e| e.chord == "C-x M-g" && e.command == CommandId::OpenGitWorkbench),
+            "Emacs notation for the Magit dispatch chord"
+        );
+        let helix = Keymap::helix().bindings_summary();
+        let settings = helix
+            .iter()
+            .find(|e| e.command == CommandId::OpenSettings)
+            .expect("settings");
+        assert_eq!(settings.chord, "space ,");
+        assert_eq!(settings.group, "Space");
     }
 }

@@ -1,16 +1,32 @@
-//! Git gutter diffs and `git` subprocess helpers.
+//! Git gutter diffs, `git` subprocess helpers, and the Git workbench backend.
 //!
 //! Every helper runs `git` with an explicit `current_dir(repo_root)`; paths
 //! are relative to the repository top level with `/` separators, matching
 //! `git status --porcelain` output. Every command runs with
 //! `--literal-pathspecs`, so a file named `foo*.txt` or `:(glob)x` is only
 //! ever that file, never a wildcard or pathspec magic.
+//!
+//! The workbench half (Magit/Lazygit style) adds a structured diff and hunk
+//! parser ([`parse_unified_diff`], [`file_diff_parsed`]), a repository
+//! snapshot ([`load_workbench_snapshot`]: status sections, branches, log,
+//! stashes), and write operations down to single hunks ([`stage_hunk`],
+//! [`unstage_hunk`], [`discard_hunk`]). Its hardening rules:
+//!
+//! - `git` runs with an argument vector only, never through a shell.
+//! - `GIT_TERMINAL_PROMPT=0` on every invocation, and no editor can open.
+//! - Every pathspec follows `--`; paths must be repository-relative and may
+//!   not leave the repository or enter `.git`.
+//! - Branch names and revisions may not start with `-`.
+//! - Network commands are killed after [`GIT_NETWORK_TIMEOUT`].
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use similar::{DiffTag, TextDiff};
+
+use crate::proc;
 
 /// How a line differs from the Git base.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -71,13 +87,29 @@ pub fn compute_gutter_diff(base_text: &str, current_text: &str) -> BTreeMap<usiz
     out
 }
 
-fn run_git(repo_root: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .current_dir(repo_root)
-        .arg("--literal-pathspecs")
-        .args(args)
+/// A `git` command for `repo_root` with literal pathspecs, no terminal
+/// prompts, and no optional locks.
+fn git_command(repo_root: &Path) -> Command {
+    let mut cmd = git_command_with_magic(repo_root);
+    cmd.arg("--literal-pathspecs");
+    cmd
+}
+
+/// Like [`git_command`] but keeps git's internal pathspec magic, for
+/// commands that take no pathspec from us. `git stash push -u` needs it:
+/// under `--literal-pathspecs` its internal `:/` clean never removes the
+/// stashed untracked files.
+fn git_command_with_magic(repo_root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo_root)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    cmd
+}
+
+fn run_git(repo_root: &Path, args: &[&str]) -> Result<String, String> {
+    let output = git_command(repo_root)
+        .args(args)
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("failed to run git: {e}"))?;
@@ -125,10 +157,10 @@ fn status_name(x: char, y: char) -> &'static str {
     }
 }
 
-/// `git status --porcelain=v1 -uall`, parsed.
-pub fn git_status(repo_root: &Path) -> Result<Vec<GitStatusItem>, String> {
-    let out = run_git(repo_root, &["status", "--porcelain=v1", "-uall", "-z"])?;
-    let mut items = Vec::new();
+/// `(index code, worktree code, path)` for each entry of
+/// `git status --porcelain=v1 -z` output.
+fn porcelain_entries(out: &str) -> Vec<(char, char, String)> {
+    let mut entries = Vec::new();
     let mut fields = out.split('\0');
     while let Some(entry) = fields.next() {
         if entry.len() < 4 {
@@ -137,20 +169,35 @@ pub fn git_status(repo_root: &Path) -> Result<Vec<GitStatusItem>, String> {
         let mut chars = entry.chars();
         let x = chars.next().unwrap_or(' ');
         let y = chars.next().unwrap_or(' ');
-        let path = entry[3..].to_owned();
+        let Some(path) = entry.get(3..) else {
+            continue;
+        };
         if matches!(x, 'R' | 'C') {
             // The original path follows as its own field.
             fields.next();
         }
-        let untracked = x == '?';
-        items.push(GitStatusItem {
-            path,
-            staged: !untracked && x != ' ' && x != '!',
-            unstaged: untracked || (y != ' ' && y != '!'),
-            status: status_name(x, y).to_owned(),
-        });
+        entries.push((x, y, path.to_owned()));
     }
-    Ok(items)
+    entries
+}
+
+fn status_item(x: char, y: char, path: String) -> GitStatusItem {
+    let untracked = x == '?';
+    GitStatusItem {
+        path,
+        staged: !untracked && x != ' ' && x != '!',
+        unstaged: untracked || (y != ' ' && y != '!'),
+        status: status_name(x, y).to_owned(),
+    }
+}
+
+/// `git status --porcelain=v1 -uall`, parsed.
+pub fn git_status(repo_root: &Path) -> Result<Vec<GitStatusItem>, String> {
+    let out = run_git(repo_root, &["status", "--porcelain=v1", "-uall", "-z"])?;
+    Ok(porcelain_entries(&out)
+        .into_iter()
+        .map(|(x, y, path)| status_item(x, y, path))
+        .collect())
 }
 
 /// The unified diff of `rel_path`: working tree vs index, or index vs `HEAD`
@@ -197,6 +244,1170 @@ pub fn git_commit(repo_root: &Path, message: &str) -> Result<String, String> {
     Ok(run_git(repo_root, &["rev-parse", "HEAD"])?
         .trim()
         .to_owned())
+}
+
+// ----- workbench plumbing -----------------------------------------------------
+
+/// How long a network command (`fetch`, `pull`, `push`) may run before it is
+/// killed, so a stalled remote cannot wedge the workbench worker.
+pub const GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(180);
+
+const NOT_A_REPO: &str = "not a git repository";
+
+/// Options for one workbench `git` run.
+#[derive(Debug, Clone, Copy, Default)]
+struct GitRun<'a> {
+    /// Fed to the child's stdin; stdin is null otherwise.
+    stdin: Option<&'a [u8]>,
+    timeout: Option<Duration>,
+    /// Exit codes besides 0 that mean success (`diff --no-index` exits 1
+    /// when the files differ).
+    ok_codes: &'a [i32],
+    /// Run with `LC_ALL=C` because the output is parsed.
+    c_locale: bool,
+    /// Leave out `--literal-pathspecs`; only for commands given no
+    /// pathspec (see [`git_command_with_magic`]).
+    pathspec_magic: bool,
+}
+
+struct GitOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl GitOutput {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+
+    /// Everything git told the user (stdout, then stderr), trimmed.
+    fn message(&self) -> String {
+        let out = String::from_utf8_lossy(&self.stdout);
+        let err = String::from_utf8_lossy(&self.stderr);
+        [out.trim(), err.trim()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+fn git_run(repo_root: &Path, args: &[&str], opts: GitRun<'_>) -> Result<GitOutput, String> {
+    let mut cmd = if opts.pathspec_magic {
+        git_command_with_magic(repo_root)
+    } else {
+        git_command(repo_root)
+    };
+    cmd.args(args)
+        // Nothing the workbench runs may wait for an editor.
+        .env("GIT_EDITOR", "true")
+        .env("GIT_SEQUENCE_EDITOR", "true")
+        .env("GIT_MERGE_AUTOEDIT", "no");
+    if opts.c_locale {
+        cmd.env("LC_ALL", "C");
+    }
+    let what = args.first().copied().unwrap_or_default();
+    let out = proc::run(cmd, opts.stdin, opts.timeout).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::TimedOut {
+            format!("git {what} {e}")
+        } else {
+            format!("failed to run git: {e}")
+        }
+    })?;
+    let ok = out.status.success()
+        || out
+            .status
+            .code()
+            .is_some_and(|c| opts.ok_codes.contains(&c));
+    let output = GitOutput {
+        stdout: out.stdout,
+        stderr: out.stderr,
+    };
+    if ok {
+        return Ok(output);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // "nothing to commit" and friends arrive on stdout.
+    Err(match (stderr.trim(), stdout.trim()) {
+        ("", "") => format!("git {what} failed with {}", out.status),
+        ("", msg) | (msg, _) => msg.to_owned(),
+    })
+}
+
+/// A read-only command's stdout.
+fn git_read(repo_root: &Path, args: &[&str]) -> Result<String, String> {
+    git_run(repo_root, args, GitRun::default()).map(|o| o.text())
+}
+
+/// A mutating command; returns what git reported.
+fn git_write(repo_root: &Path, args: &[&str]) -> Result<String, String> {
+    git_run(repo_root, args, GitRun::default()).map(|o| o.message())
+}
+
+/// A `git stash` command. None of them gets a pathspec from us, so git's
+/// own pathspec magic stays on (see [`git_command_with_magic`]).
+fn git_stash(repo_root: &Path, args: &[&str]) -> Result<GitOutput, String> {
+    debug_assert_eq!(args.first(), Some(&"stash"));
+    git_run(
+        repo_root,
+        args,
+        GitRun {
+            pathspec_magic: true,
+            ..GitRun::default()
+        },
+    )
+}
+
+fn git_network(repo_root: &Path, args: &[&str]) -> Result<String, String> {
+    git_run(
+        repo_root,
+        args,
+        GitRun {
+            timeout: Some(GIT_NETWORK_TIMEOUT),
+            ..GitRun::default()
+        },
+    )
+    .map(|o| o.message())
+}
+
+/// Checks that `rel_path` names one repository-relative path: not empty,
+/// not absolute, only normal components (no `.`, `..`, or trailing `/`), no
+/// NUL, and never inside `.git`.
+fn validate_rel_path(rel_path: &str) -> Result<(), String> {
+    if rel_path.is_empty() {
+        return Err("empty path".to_owned());
+    }
+    if rel_path.contains('\0') || rel_path.ends_with('/') || rel_path.ends_with('\\') {
+        return Err(format!("invalid path {rel_path:?}"));
+    }
+    let mut parts = 0;
+    for component in Path::new(rel_path).components() {
+        match component {
+            Component::Normal(name) => {
+                if name.to_string_lossy().eq_ignore_ascii_case(".git") {
+                    return Err(format!("refusing to touch {rel_path:?} inside .git"));
+                }
+                parts += 1;
+            }
+            _ => {
+                return Err(format!(
+                    "path {rel_path:?} must be relative and stay inside the repository"
+                ));
+            }
+        }
+    }
+    if parts == 0 {
+        return Err(format!("invalid path {rel_path:?}"));
+    }
+    Ok(())
+}
+
+/// `repo_root/rel_path` after checking that it stays inside the canonical
+/// repository root, also through symlinked directories.
+fn resolve_inside_root(repo_root: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    validate_rel_path(rel_path)?;
+    let root = repo_root
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve {}: {e}", repo_root.display()))?;
+    let full = root.join(rel_path);
+    // The parent may be gone (a deleted directory): check the nearest
+    // existing ancestor, since only existing directories can be symlinks.
+    let mut probe = full
+        .parent()
+        .map_or_else(|| root.clone(), Path::to_path_buf);
+    while !probe.exists() && probe.pop() {}
+    let canon = probe
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve {rel_path:?}: {e}"))?;
+    if !canon.starts_with(&root) {
+        return Err(format!("path {rel_path:?} leaves the repository"));
+    }
+    Ok(full)
+}
+
+/// Rejects names git could read as options, and whitespace or control
+/// characters.
+fn validate_ref_arg(kind: &str, name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err(format!("{kind} name is empty"));
+    }
+    if name.starts_with('-') {
+        return Err(format!("{kind} name {name:?} must not start with '-'"));
+    }
+    if name.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("invalid {kind} name {name:?}"));
+    }
+    Ok(())
+}
+
+/// A revision for [`commit_diff`]: a hash or a plain ref expression
+/// (`main`, `HEAD~2`, `v1.0^`), never an option or a range.
+fn validate_revision(rev: &str) -> Result<(), String> {
+    validate_ref_arg("revision", rev)?;
+    let allowed = |c: char| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '.' | '_' | '/' | '-' | '~' | '^' | '@' | '{' | '}')
+    };
+    if rev.len() > 256 || !rev.chars().all(allowed) || rev.contains("..") {
+        return Err(format!("invalid revision {rev:?}"));
+    }
+    Ok(())
+}
+
+fn has_head(repo_root: &Path) -> bool {
+    git_read(repo_root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok()
+}
+
+fn ref_exists(repo_root: &Path, full_ref: &str) -> bool {
+    git_read(repo_root, &["show-ref", "--verify", "--quiet", full_ref]).is_ok()
+}
+
+/// Whether `rel_path` is an untracked (possibly ignored) file.
+fn is_untracked_path(repo_root: &Path, rel_path: &str) -> Result<bool, String> {
+    let out = git_run(
+        repo_root,
+        &["ls-files", "--others", "-z", "--", rel_path],
+        GitRun::default(),
+    )?;
+    Ok(out
+        .stdout
+        .split(|b| *b == 0)
+        .any(|p| p == rel_path.as_bytes()))
+}
+
+/// `text` on one line: line breaks become single spaces, ends trimmed.
+fn one_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn current_branch(repo_root: &Path) -> Option<String> {
+    git_read(repo_root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+// ----- structured diffs ---------------------------------------------------------
+
+/// What a line of a [`DiffHunk`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DiffLineKind {
+    /// Unchanged context.
+    Context,
+    Added,
+    Removed,
+    /// The `@@ … @@` hunk header, or a `\ No newline at end of file` marker.
+    Header,
+}
+
+/// One line of a [`DiffHunk`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    /// 1-based line in the old file, for context and removed lines.
+    pub old_line: Option<u32>,
+    /// 1-based line in the new file, for context and added lines.
+    pub new_line: Option<u32>,
+    /// The line without its `+`/`-`/space prefix or line break. Header
+    /// lines keep their full text.
+    pub text: String,
+}
+
+/// One hunk of a file diff.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct DiffHunk {
+    /// Position among the file's hunks, from 0.
+    pub index: usize,
+    /// The `@@ -a,b +c,d @@ context` line.
+    pub header: String,
+    pub old_start: u32,
+    pub old_count: u32,
+    pub new_start: u32,
+    pub new_count: u32,
+    /// The header line first, then the body in order.
+    pub lines: Vec<DiffLine>,
+    /// A complete patch holding only this hunk: the `diff --git`, file-mode
+    /// (new or deleted file only), `---`, and `+++` lines, then the hunk
+    /// exactly as git printed it. Feed it to [`stage_hunk`],
+    /// [`unstage_hunk`], or [`discard_hunk`]. Mode changes and the `index`
+    /// line are left out, so applying a hunk changes only content.
+    pub raw_patch: String,
+}
+
+impl DiffHunk {
+    /// The number of added lines.
+    #[must_use]
+    pub fn added(&self) -> usize {
+        self.lines
+            .iter()
+            .filter(|l| l.kind == DiffLineKind::Added)
+            .count()
+    }
+
+    /// The number of removed lines.
+    #[must_use]
+    pub fn removed(&self) -> usize {
+        self.lines
+            .iter()
+            .filter(|l| l.kind == DiffLineKind::Removed)
+            .count()
+    }
+}
+
+/// The parsed diff of one file.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct ParsedFileDiff {
+    pub path: String,
+    /// True for index vs `HEAD`, false for working tree vs index.
+    pub staged: bool,
+    /// A binary file (or text that is not UTF-8); it has no hunks.
+    pub binary: bool,
+    pub hunks: Vec<DiffHunk>,
+}
+
+/// `line` without its line break (`\n` or `\r\n`).
+fn strip_eol(line: &str) -> &str {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+fn push_line(buf: &mut String, line: &str) {
+    buf.push_str(line);
+    if !line.ends_with('\n') {
+        buf.push('\n');
+    }
+}
+
+/// `(old_start, old_count, new_start, new_count)` of a `@@ -a,b +c,d @@`
+/// header; an omitted count is 1.
+fn parse_hunk_header(line: &str) -> Option<(u32, u32, u32, u32)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (ranges, _) = rest.split_once(" @@")?;
+    let (old, new) = ranges.split_once(" +")?;
+    let range = |r: &str| -> Option<(u32, u32)> {
+        match r.split_once(',') {
+            Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
+            None => Some((r.parse().ok()?, 1)),
+        }
+    };
+    let (old_start, old_count) = range(old)?;
+    let (new_start, new_count) = range(new)?;
+    Some((old_start, old_count, new_start, new_count))
+}
+
+/// Parses the unified diff of one file (`git diff` output) into hunks with
+/// line numbers and a self-contained `raw_patch` per hunk. Only the first
+/// file of a multi-file diff is read. Hunk bodies are consumed by their
+/// header counts, so content lines such as `--- x` are never mistaken for
+/// headers. Blank lines inside a hunk count as context
+/// (`diff.suppressBlankEmpty`).
+#[must_use]
+pub fn parse_unified_diff(path: &str, staged: bool, raw: &str) -> ParsedFileDiff {
+    let mut out = ParsedFileDiff {
+        path: path.to_owned(),
+        staged,
+        ..ParsedFileDiff::default()
+    };
+    let lines: Vec<&str> = raw.split_inclusive('\n').collect();
+    let mut file_header = String::new();
+    let mut seen_diff_git = false;
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let bare = strip_eol(line);
+        if bare.starts_with("@@ ") {
+            break;
+        }
+        if bare.starts_with("diff --git ") {
+            if seen_diff_git {
+                return out;
+            }
+            seen_diff_git = true;
+            push_line(&mut file_header, line);
+        } else if bare.starts_with("Binary files ") || bare == "GIT binary patch" {
+            out.binary = true;
+        } else if bare.starts_with("new file mode ")
+            || bare.starts_with("deleted file mode ")
+            || bare.starts_with("--- ")
+            || bare.starts_with("+++ ")
+        {
+            push_line(&mut file_header, line);
+        }
+        i += 1;
+    }
+    while i < lines.len() {
+        let bare = strip_eol(lines[i]);
+        if bare.starts_with("diff --git ") {
+            break;
+        }
+        let Some((old_start, old_count, new_start, new_count)) = bare
+            .starts_with("@@ ")
+            .then(|| parse_hunk_header(bare))
+            .flatten()
+        else {
+            i += 1;
+            continue;
+        };
+        let mut hunk = DiffHunk {
+            index: out.hunks.len(),
+            header: bare.to_owned(),
+            old_start,
+            old_count,
+            new_start,
+            new_count,
+            lines: vec![DiffLine {
+                kind: DiffLineKind::Header,
+                old_line: None,
+                new_line: None,
+                text: bare.to_owned(),
+            }],
+            raw_patch: String::new(),
+        };
+        let mut body = String::new();
+        push_line(&mut body, lines[i]);
+        i += 1;
+        let (mut old_left, mut new_left) = (old_count, new_count);
+        let (mut old_no, mut new_no) = (old_start, new_start);
+        while i < lines.len() {
+            let line = lines[i];
+            let bare = strip_eol(line);
+            if bare.starts_with('\\') {
+                // `\ No newline at end of file` belongs to the line before.
+                hunk.lines.push(DiffLine {
+                    kind: DiffLineKind::Header,
+                    old_line: None,
+                    new_line: None,
+                    text: bare.to_owned(),
+                });
+                push_line(&mut body, line);
+                i += 1;
+                continue;
+            }
+            if old_left == 0 && new_left == 0 {
+                break;
+            }
+            let (kind, text) = match bare.as_bytes().first() {
+                Some(b'+') if new_left > 0 => (DiffLineKind::Added, &bare[1..]),
+                Some(b'-') if old_left > 0 => (DiffLineKind::Removed, &bare[1..]),
+                Some(b' ') if old_left > 0 && new_left > 0 => (DiffLineKind::Context, &bare[1..]),
+                None if old_left > 0 && new_left > 0 => (DiffLineKind::Context, ""),
+                // A line the counts do not allow: the hunk is malformed.
+                _ => break,
+            };
+            let (old_line, new_line) = match kind {
+                DiffLineKind::Added => {
+                    new_left -= 1;
+                    new_no += 1;
+                    (None, Some(new_no - 1))
+                }
+                DiffLineKind::Removed => {
+                    old_left -= 1;
+                    old_no += 1;
+                    (Some(old_no - 1), None)
+                }
+                _ => {
+                    old_left -= 1;
+                    new_left -= 1;
+                    old_no += 1;
+                    new_no += 1;
+                    (Some(old_no - 1), Some(new_no - 1))
+                }
+            };
+            hunk.lines.push(DiffLine {
+                kind,
+                old_line,
+                new_line,
+                text: text.to_owned(),
+            });
+            push_line(&mut body, line);
+            i += 1;
+        }
+        hunk.raw_patch = format!("{file_header}{body}");
+        out.hunks.push(hunk);
+    }
+    out
+}
+
+const DIFF_ARGS: &[&str] = &[
+    "diff",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-renames",
+    "--unified=3",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
+
+/// The parsed diff of `rel_path`: working tree vs index, or index vs `HEAD`
+/// when `staged`. An untracked file reads as one all-added hunk whose patch
+/// creates the file, so [`stage_hunk`] adds it. Text that is not UTF-8
+/// cannot round-trip through a patch string and reads as binary.
+pub fn file_diff_parsed(
+    repo_root: &Path,
+    rel_path: &str,
+    staged: bool,
+) -> Result<ParsedFileDiff, String> {
+    validate_rel_path(rel_path)?;
+    let mut args = DIFF_ARGS.to_vec();
+    if staged {
+        args.push("--cached");
+    }
+    args.extend(["--", rel_path]);
+    let mut raw = git_run(repo_root, &args, GitRun::default())?.stdout;
+    if raw.is_empty() && !staged && is_untracked_path(repo_root, rel_path)? {
+        resolve_inside_root(repo_root, rel_path)?;
+        let mut args: Vec<&str> = DIFF_ARGS
+            .iter()
+            .copied()
+            .filter(|a| *a != "--no-renames")
+            .collect();
+        args.extend(["--no-index", "--", "/dev/null", rel_path]);
+        raw = git_run(
+            repo_root,
+            &args,
+            GitRun {
+                ok_codes: &[1],
+                ..GitRun::default()
+            },
+        )?
+        .stdout;
+    }
+    Ok(match String::from_utf8(raw) {
+        Ok(text) => parse_unified_diff(rel_path, staged, &text),
+        Err(_) => ParsedFileDiff {
+            path: rel_path.to_owned(),
+            staged,
+            binary: true,
+            hunks: Vec::new(),
+        },
+    })
+}
+
+/// `git show` of one commit: the header, a diffstat, and the patch. `rev` is
+/// a hash or a plain ref expression; it may not start with `-` or name a
+/// range.
+pub fn commit_diff(repo_root: &Path, rev: &str) -> Result<String, String> {
+    validate_revision(rev)?;
+    let commit = format!("{rev}^{{commit}}");
+    let sha = git_read(repo_root, &["rev-parse", "--verify", "--quiet", &commit])
+        .map_err(|_| format!("unknown commit {rev:?}"))?;
+    let sha = sha.trim();
+    if sha.is_empty() || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("unknown commit {rev:?}"));
+    }
+    git_read(
+        repo_root,
+        &[
+            "show",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-show-signature",
+            "--format=fuller",
+            "--stat",
+            "--patch",
+            sha,
+            "--",
+        ],
+    )
+}
+
+// ----- workbench snapshot -------------------------------------------------------
+
+/// The working tree state in Magit's sections. A file with staged and
+/// unstaged changes appears in both `staged` and `unstaged`, each with that
+/// side's status.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct GitStatus {
+    /// Changes in the index; `status` is the index side.
+    pub staged: Vec<GitStatusItem>,
+    /// Tracked files with working tree changes; `status` is the worktree
+    /// side.
+    pub unstaged: Vec<GitStatusItem>,
+    pub untracked: Vec<GitStatusItem>,
+    /// Unmerged paths.
+    pub conflicted: Vec<GitStatusItem>,
+}
+
+/// The status name of one side (`X` or `Y`) of a porcelain entry.
+fn side_status(code: char) -> &'static str {
+    match code {
+        'A' | 'C' => "added",
+        'D' => "deleted",
+        'R' => "renamed",
+        _ => "modified",
+    }
+}
+
+impl GitStatus {
+    fn from_entries(entries: Vec<(char, char, String)>) -> Self {
+        let mut status = Self::default();
+        for (x, y, path) in entries {
+            if x == '!' {
+                continue;
+            }
+            let name = status_name(x, y);
+            if name == "untracked" || name == "conflicted" {
+                let item = status_item(x, y, path);
+                if name == "untracked" {
+                    status.untracked.push(item);
+                } else {
+                    status.conflicted.push(item);
+                }
+                continue;
+            }
+            if x != ' ' {
+                status.staged.push(GitStatusItem {
+                    path: path.clone(),
+                    staged: true,
+                    unstaged: y != ' ',
+                    status: side_status(x).to_owned(),
+                });
+            }
+            if y != ' ' {
+                status.unstaged.push(GitStatusItem {
+                    path,
+                    staged: x != ' ',
+                    unstaged: true,
+                    status: side_status(y).to_owned(),
+                });
+            }
+        }
+        status
+    }
+
+    /// True when nothing is staged, changed, untracked, or conflicted.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.staged.is_empty()
+            && self.unstaged.is_empty()
+            && self.untracked.is_empty()
+            && self.conflicted.is_empty()
+    }
+}
+
+/// `git status`, grouped into [`GitStatus`] sections.
+pub fn git_workbench_status(repo_root: &Path) -> Result<GitStatus, String> {
+    let out = run_git(repo_root, &["status", "--porcelain=v1", "-uall", "-z"])?;
+    Ok(GitStatus::from_entries(porcelain_entries(&out)))
+}
+
+/// A local or remote-tracking branch.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct GitBranch {
+    /// `main`, `feature/x`, or `origin/main` for remote-tracking branches.
+    pub name: String,
+    pub is_current: bool,
+    pub is_remote: bool,
+    /// The upstream, such as `origin/main`, for local branches.
+    pub upstream: Option<String>,
+    /// Commits ahead of the upstream.
+    pub ahead: u32,
+    /// Commits behind the upstream.
+    pub behind: u32,
+    /// The subject of the branch's tip commit.
+    pub subject: String,
+}
+
+/// One commit of [`git_log`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct GitLogEntry {
+    pub sha: String,
+    pub short_sha: String,
+    /// The `git log --graph` lane art left of this commit (`*`, `| *`).
+    /// Connector-only graph rows between commits are left out.
+    pub graph: String,
+    pub author: String,
+    /// `2 hours ago`, in the user's locale.
+    pub relative_time: String,
+    /// Decorations: `HEAD -> main`, `origin/main`, `tag: v1.0`.
+    pub refs: Vec<String>,
+    pub subject: String,
+}
+
+/// One stash entry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct GitStash {
+    /// Position in `git stash list`, from 0.
+    pub index: usize,
+    /// `stash@{N}`.
+    pub selector: String,
+    /// The branch the stash was made on, when recorded.
+    pub branch: String,
+    pub message: String,
+}
+
+/// Everything the workbench shows, loaded at once.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct GitWorkbenchSnapshot {
+    /// The repository top level.
+    pub root: PathBuf,
+    /// The current branch, or `(HEAD detached at abc1234)`.
+    pub branch: String,
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    /// Empty before the first commit.
+    pub head_short: String,
+    pub head_subject: String,
+    pub status: GitStatus,
+    /// The current branch first, then local branches, then remote-tracking
+    /// ones; each group by most recent commit.
+    pub branches: Vec<GitBranch>,
+    pub log: Vec<GitLogEntry>,
+    pub stashes: Vec<GitStash>,
+}
+
+/// `ahead N, behind M` (any part optional) as `(N, M)`.
+fn parse_track(track: &str) -> (u32, u32) {
+    let (mut ahead, mut behind) = (0, 0);
+    for part in track.split(',').map(str::trim) {
+        if let Some(n) = part.strip_prefix("ahead ") {
+            ahead = n.trim().parse().unwrap_or(0);
+        } else if let Some(n) = part.strip_prefix("behind ") {
+            behind = n.trim().parse().unwrap_or(0);
+        }
+    }
+    (ahead, behind)
+}
+
+/// Local and remote-tracking branches with upstream and ahead/behind counts.
+pub fn list_branches(repo_root: &Path) -> Result<Vec<GitBranch>, String> {
+    let out = git_run(
+        repo_root,
+        &[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(HEAD)%00%(refname)%00%(refname:lstrip=2)%00%(upstream:lstrip=2)%00%(upstream:track,nobracket)%00%(contents:subject)%1e",
+            "refs/heads",
+            "refs/remotes",
+        ],
+        GitRun {
+            c_locale: true,
+            ..GitRun::default()
+        },
+    )?
+    .text();
+    let mut branches: Vec<GitBranch> = out
+        .split('\u{1e}')
+        .filter_map(|record| {
+            let fields: Vec<&str> = record.trim_start_matches('\n').split('\0').collect();
+            let [head, refname, name, upstream, track, subject] = fields.as_slice() else {
+                return None;
+            };
+            let is_remote = refname.starts_with("refs/remotes/");
+            if is_remote && refname.ends_with("/HEAD") {
+                return None;
+            }
+            let (ahead, behind) = parse_track(track);
+            Some(GitBranch {
+                name: (*name).to_owned(),
+                is_current: *head == "*",
+                is_remote,
+                upstream: (!upstream.is_empty()).then(|| (*upstream).to_owned()),
+                ahead,
+                behind,
+                subject: subject.trim_end().to_owned(),
+            })
+        })
+        .collect();
+    branches.sort_by_key(|b| (!b.is_current, b.is_remote));
+    Ok(branches)
+}
+
+/// The newest `limit` commits of `HEAD` with `--graph` lane art. Empty
+/// before the first commit.
+pub fn git_log(repo_root: &Path, limit: usize) -> Result<Vec<GitLogEntry>, String> {
+    if limit == 0 || !has_head(repo_root) {
+        return Ok(Vec::new());
+    }
+    let max = format!("--max-count={limit}");
+    let out = git_read(
+        repo_root,
+        &[
+            "log",
+            "--graph",
+            "--no-color",
+            "--no-show-signature",
+            &max,
+            "--format=%x1e%H%x1f%h%x1f%an%x1f%ar%x1f%D%x1f%s",
+            "HEAD",
+            "--",
+        ],
+    )?;
+    Ok(out
+        .lines()
+        .filter_map(|line| {
+            let (graph, rest) = line.split_once('\u{1e}')?;
+            let fields: Vec<&str> = rest.splitn(6, '\u{1f}').collect();
+            let [sha, short_sha, author, relative_time, refs, subject] = fields.as_slice() else {
+                return None;
+            };
+            Some(GitLogEntry {
+                sha: (*sha).to_owned(),
+                short_sha: (*short_sha).to_owned(),
+                graph: graph.trim_end().to_owned(),
+                author: (*author).to_owned(),
+                relative_time: (*relative_time).to_owned(),
+                refs: refs
+                    .split(", ")
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                subject: (*subject).to_owned(),
+            })
+        })
+        .collect())
+}
+
+/// `git stash list`, newest first.
+pub fn list_stashes(repo_root: &Path) -> Result<Vec<GitStash>, String> {
+    let out = git_stash(repo_root, &["stash", "list", "--format=%gs"])?.text();
+    Ok(out
+        .lines()
+        .enumerate()
+        .map(|(index, subject)| {
+            // `On main: message` or `WIP on main: abc1234 subject`.
+            let parsed = subject
+                .strip_prefix("WIP on ")
+                .or_else(|| subject.strip_prefix("On "))
+                .and_then(|rest| rest.split_once(": "));
+            let (branch, message) = parsed.unwrap_or(("", subject));
+            GitStash {
+                index,
+                selector: format!("stash@{{{index}}}"),
+                branch: branch.to_owned(),
+                message: message.to_owned(),
+            }
+        })
+        .collect())
+}
+
+/// Loads the whole workbench: status sections, branch and upstream state,
+/// the newest `log_limit` commits, branches, and stashes. `root` may be any
+/// path inside the repository.
+pub fn load_workbench_snapshot(
+    root: &Path,
+    log_limit: usize,
+) -> Result<GitWorkbenchSnapshot, String> {
+    let top = git_repo_root(root).ok_or_else(|| NOT_A_REPO.to_owned())?;
+    let status = git_workbench_status(&top)?;
+    let (head_short, head_subject) = if has_head(&top) {
+        let out = git_read(
+            &top,
+            &[
+                "log",
+                "-1",
+                "--no-show-signature",
+                "--format=%h%x1f%s",
+                "HEAD",
+                "--",
+            ],
+        )?;
+        let line = out.trim_end_matches(['\n', '\r']);
+        let (short, subject) = line.split_once('\u{1f}').unwrap_or((line, ""));
+        (short.to_owned(), subject.to_owned())
+    } else {
+        (String::new(), String::new())
+    };
+    let branch = current_branch(&top).unwrap_or_else(|| format!("(HEAD detached at {head_short})"));
+    let branches = list_branches(&top).unwrap_or_default();
+    let current = branches.iter().find(|b| b.is_current && !b.is_remote);
+    let upstream = current.and_then(|b| b.upstream.clone());
+    let (ahead, behind) = current.map_or((0, 0), |b| (b.ahead, b.behind));
+    let log = git_log(&top, log_limit)?;
+    let stashes = list_stashes(&top).unwrap_or_default();
+    Ok(GitWorkbenchSnapshot {
+        root: top,
+        branch,
+        upstream,
+        ahead,
+        behind,
+        head_short,
+        head_subject,
+        status,
+        branches,
+        log,
+        stashes,
+    })
+}
+
+// ----- workbench writes ---------------------------------------------------------
+
+/// Pipes `raw_patch` (from [`DiffHunk::raw_patch`]) into `git apply`.
+fn apply_patch(repo_root: &Path, raw_patch: &str, mode: &[&str]) -> Result<(), String> {
+    if raw_patch.contains('\0') {
+        return Err("patch contains a NUL byte".to_owned());
+    }
+    if !raw_patch.lines().any(|l| l.starts_with("@@ ")) {
+        return Err("patch has no hunk".to_owned());
+    }
+    if !raw_patch.lines().any(|l| l.starts_with("+++ ")) {
+        return Err("patch has no file header".to_owned());
+    }
+    let mut patch = raw_patch.to_owned();
+    if !patch.ends_with('\n') {
+        patch.push('\n');
+    }
+    let mut args = vec!["apply"];
+    args.extend(mode);
+    args.extend(["--unidiff-zero", "--whitespace=nowarn", "-"]);
+    git_run(
+        repo_root,
+        &args,
+        GitRun {
+            stdin: Some(patch.as_bytes()),
+            ..GitRun::default()
+        },
+    )
+    .map(drop)
+}
+
+/// Stages one hunk of an unstaged diff (`git apply --cached`).
+pub fn stage_hunk(repo_root: &Path, raw_patch: &str) -> Result<(), String> {
+    apply_patch(repo_root, raw_patch, &["--cached"])
+}
+
+/// Unstages one hunk of a staged diff (`git apply --cached -R`).
+pub fn unstage_hunk(repo_root: &Path, raw_patch: &str) -> Result<(), String> {
+    apply_patch(repo_root, raw_patch, &["--cached", "-R"])
+}
+
+/// Reverts one hunk of an unstaged diff in the working tree
+/// (`git apply -R`).
+pub fn discard_hunk(repo_root: &Path, raw_patch: &str) -> Result<(), String> {
+    apply_patch(repo_root, raw_patch, &["-R"])
+}
+
+/// Stages every change, including untracked files and deletions
+/// (`git add -A`).
+pub fn stage_all(repo_root: &Path) -> Result<(), String> {
+    git_write(repo_root, &["add", "--all"]).map(drop)
+}
+
+/// Unstages everything (`git reset HEAD --`); before the first commit, the
+/// index is emptied instead.
+pub fn unstage_all(repo_root: &Path) -> Result<(), String> {
+    if has_head(repo_root) {
+        git_write(repo_root, &["reset", "--quiet", "HEAD", "--"]).map(drop)
+    } else {
+        git_write(repo_root, &["read-tree", "--empty"]).map(drop)
+    }
+}
+
+/// Throws away the working tree changes of one file. A tracked file is
+/// restored from the index (`git checkout -- <path>`); an untracked file is
+/// deleted after checking that git lists it as untracked and that it lies
+/// inside the repository. Directories are refused.
+pub fn discard_file(repo_root: &Path, rel_path: &str, is_untracked: bool) -> Result<(), String> {
+    let full = resolve_inside_root(repo_root, rel_path)?;
+    let meta = std::fs::symlink_metadata(&full);
+    if meta.as_ref().is_ok_and(std::fs::Metadata::is_dir) {
+        return Err(format!("{rel_path} is a directory"));
+    }
+    if is_untracked {
+        if !is_untracked_path(repo_root, rel_path)? {
+            return Err(format!("{rel_path} is not an untracked file"));
+        }
+        std::fs::remove_file(&full).map_err(|e| format!("cannot remove {rel_path}: {e}"))
+    } else {
+        git_write(repo_root, &["checkout", "--", rel_path]).map(drop)
+    }
+}
+
+/// Commits the index with `subject` and an optional `body`, or amends
+/// `HEAD`. An amend with an empty subject keeps the old message. Returns
+/// the new `HEAD` hash. Hooks run as usual.
+pub fn commit_with_options(
+    repo_root: &Path,
+    subject: &str,
+    body: &str,
+    amend: bool,
+) -> Result<String, String> {
+    let subject = one_line(subject);
+    let body = body.trim_matches(['\n', '\r']).trim_end();
+    if subject.is_empty() {
+        if !amend {
+            return Err("commit message is empty".to_owned());
+        }
+        if !body.trim().is_empty() {
+            return Err("commit subject is empty".to_owned());
+        }
+        git_write(repo_root, &["commit", "--quiet", "--amend", "--no-edit"])?;
+    } else {
+        let mut message = subject;
+        if !body.trim().is_empty() {
+            message.push_str("\n\n");
+            message.push_str(body);
+        }
+        message.push('\n');
+        let mut args = vec!["commit", "--quiet", "--file=-"];
+        if amend {
+            args.push("--amend");
+        }
+        git_run(
+            repo_root,
+            &args,
+            GitRun {
+                stdin: Some(message.as_bytes()),
+                ..GitRun::default()
+            },
+        )?;
+    }
+    Ok(git_read(repo_root, &["rev-parse", "HEAD"])?
+        .trim()
+        .to_owned())
+}
+
+/// Switches to branch `name` (`git switch`). A remote-tracking name such as
+/// `origin/feature` switches to the local branch of the same name, creating
+/// it to track the remote one when needed.
+pub fn checkout_branch(repo_root: &Path, name: &str) -> Result<String, String> {
+    validate_ref_arg("branch", name)?;
+    if !ref_exists(repo_root, &format!("refs/heads/{name}"))
+        && ref_exists(repo_root, &format!("refs/remotes/{name}"))
+    {
+        let local = name.split_once('/').map_or(name, |(_, b)| b);
+        validate_ref_arg("branch", local)?;
+        if ref_exists(repo_root, &format!("refs/heads/{local}")) {
+            return git_write(repo_root, &["switch", local]);
+        }
+        return git_write(repo_root, &["switch", "--track", name]);
+    }
+    git_write(repo_root, &["switch", name])
+}
+
+/// Creates branch `name` at `HEAD` and switches to it. The name must pass
+/// `git check-ref-format --branch` unchanged.
+pub fn create_branch(repo_root: &Path, name: &str) -> Result<String, String> {
+    validate_ref_arg("branch", name)?;
+    let checked = git_read(repo_root, &["check-ref-format", "--branch", name])
+        .map_err(|_| format!("invalid branch name {name:?}"))?;
+    if checked.trim() != name {
+        return Err(format!("invalid branch name {name:?}"));
+    }
+    git_write(repo_root, &["switch", "--create", name])
+}
+
+/// Deletes local branch `name`; `force` also deletes unmerged work.
+pub fn delete_branch(repo_root: &Path, name: &str, force: bool) -> Result<String, String> {
+    validate_ref_arg("branch", name)?;
+    let flag = if force { "-D" } else { "-d" };
+    git_write(repo_root, &["branch", flag, "--", name])
+}
+
+/// Fetches every remote.
+pub fn git_fetch(repo_root: &Path) -> Result<String, String> {
+    git_network(repo_root, &["fetch", "--all"])
+}
+
+/// Pulls the upstream, fast-forward only, so it never creates a merge.
+pub fn git_pull(repo_root: &Path) -> Result<String, String> {
+    git_network(repo_root, &["pull", "--ff-only"])
+}
+
+/// The remote a branch without an upstream is pushed to: `origin`, or the
+/// only remote.
+fn default_remote(repo_root: &Path) -> Result<String, String> {
+    let remotes: Vec<String> = git_read(repo_root, &["remote"])?
+        .lines()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if remotes.iter().any(|r| r == "origin") {
+        return Ok("origin".to_owned());
+    }
+    match remotes.as_slice() {
+        [only] => Ok(only.clone()),
+        [] => Err("no remote to push to".to_owned()),
+        _ => Err("several remotes and no upstream; set an upstream first".to_owned()),
+    }
+}
+
+/// Pushes the current branch. A branch without an upstream is pushed to
+/// `origin` (or the only remote) under its own name and starts tracking it.
+pub fn git_push(repo_root: &Path, force_with_lease: bool) -> Result<String, String> {
+    let has_upstream = git_read(
+        repo_root,
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+    )
+    .is_ok();
+    let remote = if has_upstream {
+        None
+    } else {
+        current_branch(repo_root).ok_or_else(|| "not on a branch".to_owned())?;
+        let remote = default_remote(repo_root)?;
+        validate_ref_arg("remote", &remote)?;
+        Some(remote)
+    };
+    let mut args = vec!["push"];
+    if force_with_lease {
+        args.push("--force-with-lease");
+    }
+    if let Some(remote) = &remote {
+        args.extend(["--set-upstream", remote.as_str(), "HEAD"]);
+    }
+    git_network(repo_root, &args)
+}
+
+/// Stashes tracked changes (`git stash push`) with an optional message.
+pub fn stash_push(repo_root: &Path, message: &str) -> Result<String, String> {
+    stash_push_with_options(repo_root, message, false)
+}
+
+/// Like [`stash_push`]; `include_untracked` also stashes untracked files.
+pub fn stash_push_with_options(
+    repo_root: &Path,
+    message: &str,
+    include_untracked: bool,
+) -> Result<String, String> {
+    let message = one_line(message);
+    let mut args = vec!["stash", "push"];
+    if include_untracked {
+        args.push("--include-untracked");
+    }
+    if !message.is_empty() {
+        args.extend(["--message", message.as_str()]);
+    }
+    git_stash(repo_root, &args).map(|o| o.message())
+}
+
+fn stash_command(repo_root: &Path, verb: &str, index: usize) -> Result<String, String> {
+    let selector = format!("stash@{{{index}}}");
+    git_stash(repo_root, &["stash", verb, "--quiet", &selector])?;
+    Ok(match verb {
+        "apply" => format!("Applied {selector}"),
+        "pop" => format!("Applied and dropped {selector}"),
+        _ => format!("Dropped {selector}"),
+    })
+}
+
+/// Applies `stash@{index}` and keeps it.
+pub fn stash_apply(repo_root: &Path, index: usize) -> Result<String, String> {
+    stash_command(repo_root, "apply", index)
+}
+
+/// Applies `stash@{index}` and drops it.
+pub fn stash_pop(repo_root: &Path, index: usize) -> Result<String, String> {
+    stash_command(repo_root, "pop", index)
+}
+
+/// Drops `stash@{index}`.
+pub fn stash_drop(repo_root: &Path, index: usize) -> Result<String, String> {
+    stash_command(repo_root, "drop", index)
 }
 
 #[cfg(test)]
@@ -449,5 +1660,723 @@ mod tests {
             "untracked"
         );
         assert!(git_status(&std::env::temp_dir().join("zeile-definitely-not-a-repo-xyz")).is_err());
+    }
+
+    // ----- workbench ------------------------------------------------------------
+
+    /// A fresh repository on branch `main` with a local identity and no
+    /// hooks or signing.
+    fn workbench_repo(tag: &str) -> TempDir {
+        let dir = TempDir::new(tag);
+        let root = dir.path();
+        git(root, &["init", "--quiet", "--initial-branch=main"]);
+        for (key, value) in [
+            ("user.name", "Zeile Test"),
+            ("user.email", "zeile@example.invalid"),
+            ("commit.gpgsign", "false"),
+            ("tag.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+            ("core.autocrlf", "false"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+        dir
+    }
+
+    fn numbered(n: usize) -> String {
+        (1..=n).map(|i| format!("line {i}\n")).collect()
+    }
+
+    fn read(dir: &TempDir, rel: &str) -> String {
+        std::fs::read_to_string(dir.path().join(rel)).expect("read")
+    }
+
+    fn head_message(root: &Path) -> String {
+        run_git(root, &["log", "-1", "--format=%B"])
+            .expect("log")
+            .trim_end()
+            .to_owned()
+    }
+
+    #[test]
+    fn parses_hunks_with_line_numbers_and_exact_patches() {
+        let raw = "\
+diff --git a/src/a.rs b/src/a.rs
+index 1111111..2222222 100644
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1,4 +1,5 @@ fn main()
+ one
+-two
++TWO
++extra
+ three
+ four
+@@ -10,3 +11,2 @@
+ ten
+--- a dash line
+-
+\\ No newline at end of file
+";
+        let d = parse_unified_diff("src/a.rs", false, raw);
+        assert_eq!(d.path, "src/a.rs");
+        assert!(!d.staged && !d.binary);
+        assert_eq!(d.hunks.len(), 2);
+        let h = &d.hunks[0];
+        assert_eq!(
+            (h.index, h.old_start, h.old_count, h.new_start, h.new_count),
+            (0, 1, 4, 1, 5)
+        );
+        assert_eq!(h.header, "@@ -1,4 +1,5 @@ fn main()");
+        assert_eq!((h.added(), h.removed()), (2, 1));
+        let kinds: Vec<_> = h
+            .lines
+            .iter()
+            .map(|l| (l.kind, l.old_line, l.new_line))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (DiffLineKind::Header, None, None),
+                (DiffLineKind::Context, Some(1), Some(1)),
+                (DiffLineKind::Removed, Some(2), None),
+                (DiffLineKind::Added, None, Some(2)),
+                (DiffLineKind::Added, None, Some(3)),
+                (DiffLineKind::Context, Some(3), Some(4)),
+                (DiffLineKind::Context, Some(4), Some(5)),
+            ]
+        );
+        assert_eq!(h.lines[2].text, "two");
+        assert_eq!(
+            h.raw_patch,
+            "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n\
+             @@ -1,4 +1,5 @@ fn main()\n one\n-two\n+TWO\n+extra\n three\n four\n"
+        );
+        let h = &d.hunks[1];
+        assert_eq!(h.index, 1);
+        // `--- a dash line` is a removed line, not a file header.
+        assert_eq!(h.lines[2].kind, DiffLineKind::Removed);
+        assert_eq!(h.lines[2].text, "-- a dash line");
+        // A blank line inside a hunk is context (`diff.suppressBlankEmpty`).
+        assert_eq!(h.lines[3].kind, DiffLineKind::Removed);
+        assert_eq!(h.lines[4].kind, DiffLineKind::Header);
+        assert!(h.raw_patch.ends_with("-\n\\ No newline at end of file\n"));
+        assert!(
+            h.raw_patch
+                .starts_with("diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n")
+        );
+
+        let blank_context = "@@ -1,3 +1,3 @@\n a\n\n-b\n+c\n";
+        let d = parse_unified_diff("x", true, blank_context);
+        assert!(d.staged);
+        assert_eq!(d.hunks[0].lines[2].kind, DiffLineKind::Context);
+        assert_eq!(d.hunks[0].lines[2].old_line, Some(2));
+
+        let binary = "diff --git a/i.png b/i.png\nindex 1..2 100644\nBinary files a/i.png and b/i.png differ\n";
+        let d = parse_unified_diff("i.png", false, binary);
+        assert!(d.binary && d.hunks.is_empty());
+
+        let new_file = "diff --git a/n b/n\nnew file mode 100644\nindex 0000000..1\n--- /dev/null\n+++ b/n\n@@ -0,0 +1 @@\n+x\n";
+        let d = parse_unified_diff("n", false, new_file);
+        assert_eq!(
+            d.hunks[0].raw_patch,
+            "diff --git a/n b/n\nnew file mode 100644\n--- /dev/null\n+++ b/n\n@@ -0,0 +1 @@\n+x\n"
+        );
+        assert_eq!(d.hunks[0].lines[1].new_line, Some(1));
+
+        let two_files =
+            format!("{new_file}diff --git a/m b/m\n--- a/m\n+++ b/m\n@@ -1 +1 @@\n-a\n+b\n");
+        assert_eq!(parse_unified_diff("n", false, &two_files).hunks.len(), 1);
+        assert!(parse_unified_diff("x", false, "").hunks.is_empty());
+        assert_eq!(parse_hunk_header("@@ -3 +4,0 @@"), Some((3, 1, 4, 0)));
+        assert_eq!(parse_hunk_header("@@ -a +1 @@"), None);
+    }
+
+    #[test]
+    fn validates_paths_refs_and_revisions() {
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../x",
+            "a/../../x",
+            ".",
+            "./a",
+            "a/",
+            ".git/config",
+            "sub/.GIT/x",
+            "a\0b",
+        ] {
+            assert!(validate_rel_path(bad).is_err(), "{bad:?}");
+        }
+        for ok in ["a", "src/lib.rs", "-weird", "a b/c d.txt", "foo*.txt"] {
+            assert!(validate_rel_path(ok).is_ok(), "{ok:?}");
+        }
+        for bad in ["", "-D", "--force", "a b", "a\tb", "x\n"] {
+            assert!(validate_ref_arg("branch", bad).is_err(), "{bad:?}");
+        }
+        for bad in ["-p", "a..b", "a...b", "HEAD:secret", "x;rm", "a b"] {
+            assert!(validate_revision(bad).is_err(), "{bad:?}");
+        }
+        for ok in [
+            "abc123",
+            "HEAD~2",
+            "v1.0^",
+            "main",
+            "origin/main",
+            "HEAD@{1}",
+        ] {
+            assert!(validate_revision(ok).is_ok(), "{ok:?}");
+        }
+        assert_eq!(parse_track("ahead 2, behind 13"), (2, 13));
+        assert_eq!(parse_track("behind 1"), (0, 1));
+        assert_eq!(parse_track("gone"), (0, 0));
+        assert_eq!(one_line("  fix:\n  the bug \n"), "fix: the bug");
+    }
+
+    #[test]
+    fn hunk_staging_unstaging_and_discarding() {
+        if !has_git() {
+            return;
+        }
+        let dir = workbench_repo("git-hunks");
+        let root = dir.path();
+        dir.write("f.txt", &numbered(30));
+        git(root, &["add", "--all"]);
+        git_commit(root, "initial").expect("commit");
+
+        // Two separate hunks; the first one also adds a line.
+        let edited = numbered(30)
+            .replace("line 2\n", "line 2 changed\nline 2b\n")
+            .replace("line 28\n", "line 28 changed\n");
+        dir.write("f.txt", &edited);
+        let unstaged = file_diff_parsed(root, "f.txt", false).expect("diff");
+        assert_eq!(unstaged.hunks.len(), 2, "{unstaged:#?}");
+        assert!(
+            file_diff_parsed(root, "f.txt", true)
+                .expect("diff")
+                .hunks
+                .is_empty()
+        );
+
+        // Stage the second hunk only.
+        stage_hunk(root, &unstaged.hunks[1].raw_patch).expect("stage hunk 1");
+        let staged = file_diff_parsed(root, "f.txt", true).expect("diff");
+        assert_eq!(staged.hunks.len(), 1);
+        assert!(
+            staged.hunks[0]
+                .lines
+                .iter()
+                .any(|l| l.text == "line 28 changed")
+        );
+        let rest = file_diff_parsed(root, "f.txt", false).expect("diff");
+        assert_eq!(rest.hunks.len(), 1);
+        assert!(rest.hunks[0].lines.iter().any(|l| l.text == "line 2b"));
+        let status = git_workbench_status(root).expect("status");
+        assert_eq!(status.staged.len(), 1);
+        assert_eq!(status.unstaged.len(), 1);
+        assert!(status.staged[0].staged && status.staged[0].unstaged);
+
+        // The first hunk's patch from the original diff still applies.
+        stage_hunk(root, &unstaged.hunks[0].raw_patch).expect("stage hunk 0");
+        assert!(
+            file_diff_parsed(root, "f.txt", false)
+                .expect("diff")
+                .hunks
+                .is_empty()
+        );
+        assert_eq!(
+            file_diff_parsed(root, "f.txt", true)
+                .expect("diff")
+                .hunks
+                .len(),
+            2
+        );
+        assert!(
+            stage_hunk(root, &unstaged.hunks[0].raw_patch).is_err(),
+            "already staged"
+        );
+
+        // Unstage the first staged hunk again.
+        let staged = file_diff_parsed(root, "f.txt", true).expect("diff");
+        unstage_hunk(root, &staged.hunks[0].raw_patch).expect("unstage");
+        let staged = file_diff_parsed(root, "f.txt", true).expect("diff");
+        assert_eq!(staged.hunks.len(), 1);
+        assert!(
+            staged.hunks[0]
+                .lines
+                .iter()
+                .any(|l| l.text == "line 28 changed")
+        );
+        assert_eq!(read(&dir, "f.txt"), edited, "the working tree is untouched");
+
+        // Discard the remaining unstaged hunk from the working tree.
+        let unstaged = file_diff_parsed(root, "f.txt", false).expect("diff");
+        assert_eq!(unstaged.hunks.len(), 1);
+        discard_hunk(root, &unstaged.hunks[0].raw_patch).expect("discard");
+        assert_eq!(
+            read(&dir, "f.txt"),
+            numbered(30).replace("line 28\n", "line 28 changed\n")
+        );
+        assert!(
+            file_diff_parsed(root, "f.txt", false)
+                .expect("diff")
+                .hunks
+                .is_empty()
+        );
+
+        assert!(stage_hunk(root, "garbage").is_err());
+        assert!(stage_hunk(root, "--- a/x\n+++ b/x\n").is_err(), "no hunk");
+        assert!(file_diff_parsed(root, "../outside", false).is_err());
+    }
+
+    #[test]
+    fn untracked_and_deleted_files_as_hunks() {
+        if !has_git() {
+            return;
+        }
+        let dir = workbench_repo("git-untracked");
+        let root = dir.path();
+        dir.write("keep.txt", "keep\n");
+        dir.write("gone.txt", "a\nb\n");
+        git(root, &["add", "--all"]);
+        git_commit(root, "initial").expect("commit");
+
+        dir.write("new file.txt", "fresh\nlines");
+        let d = file_diff_parsed(root, "new file.txt", false).expect("diff");
+        assert_eq!(d.hunks.len(), 1, "{d:#?}");
+        let h = &d.hunks[0];
+        assert_eq!(
+            (h.old_start, h.old_count, h.new_start, h.new_count),
+            (0, 0, 1, 2)
+        );
+        assert_eq!(h.added(), 2);
+        assert!(h.raw_patch.contains("new file mode"));
+        stage_hunk(root, &h.raw_patch).expect("stage new file");
+        let status = git_workbench_status(root).expect("status");
+        assert!(status.untracked.is_empty(), "{status:?}");
+        assert_eq!(status.staged[0].path, "new file.txt");
+        assert_eq!(status.staged[0].status, "added");
+        let staged = file_diff_parsed(root, "new file.txt", true).expect("diff");
+        unstage_hunk(root, &staged.hunks[0].raw_patch).expect("unstage new file");
+        assert_eq!(
+            git_workbench_status(root).expect("status").untracked[0].path,
+            "new file.txt"
+        );
+
+        std::fs::remove_file(root.join("gone.txt")).expect("rm");
+        let d = file_diff_parsed(root, "gone.txt", false).expect("diff");
+        assert_eq!(d.hunks.len(), 1);
+        assert_eq!(d.hunks[0].removed(), 2);
+        stage_hunk(root, &d.hunks[0].raw_patch).expect("stage deletion");
+        let status = git_workbench_status(root).expect("status");
+        assert!(
+            status
+                .staged
+                .iter()
+                .any(|i| i.path == "gone.txt" && i.status == "deleted")
+        );
+
+        dir.write("bin.dat", "a\0b");
+        git(root, &["add", "bin.dat"]);
+        dir.write("bin.dat", "a\0c");
+        let d = file_diff_parsed(root, "bin.dat", false).expect("diff");
+        assert!(d.binary && d.hunks.is_empty());
+    }
+
+    #[test]
+    fn whole_file_and_tree_operations() {
+        if !has_git() {
+            return;
+        }
+        let dir = workbench_repo("git-files");
+        let root = dir.path();
+        dir.write("a.txt", "a\n");
+        dir.write("b.txt", "b\n");
+        git(root, &["add", "--all"]);
+        git_commit(root, "initial").expect("commit");
+
+        dir.write("a.txt", "A\n");
+        dir.write("c.txt", "c\n");
+        std::fs::remove_file(root.join("b.txt")).expect("rm");
+        stage_all(root).expect("stage all");
+        let status = git_workbench_status(root).expect("status");
+        assert_eq!(status.staged.len(), 3, "{status:?}");
+        assert!(status.unstaged.is_empty() && status.untracked.is_empty());
+        unstage_all(root).expect("unstage all");
+        let status = git_workbench_status(root).expect("status");
+        assert!(status.staged.is_empty(), "{status:?}");
+        assert_eq!(status.unstaged.len(), 2);
+        assert_eq!(status.untracked.len(), 1);
+
+        discard_file(root, "a.txt", false).expect("discard tracked");
+        assert_eq!(read(&dir, "a.txt"), "a\n");
+        discard_file(root, "b.txt", false).expect("restore deleted");
+        assert_eq!(read(&dir, "b.txt"), "b\n");
+        assert!(
+            discard_file(root, "a.txt", true).is_err(),
+            "tracked is not untracked"
+        );
+        assert!(root.join("a.txt").exists());
+        discard_file(root, "c.txt", true).expect("delete untracked");
+        assert!(!root.join("c.txt").exists());
+        assert!(git_workbench_status(root).expect("status").is_clean());
+
+        for bad in ["../escape.txt", ".git/HEAD", "", "."] {
+            assert!(discard_file(root, bad, true).is_err(), "{bad:?}");
+        }
+        std::fs::create_dir_all(root.join("dir")).expect("mkdir");
+        dir.write("dir/x.txt", "x\n");
+        assert!(
+            discard_file(root, "dir", true).is_err(),
+            "directories are refused"
+        );
+        assert!(root.join("dir/x.txt").exists());
+
+        #[cfg(unix)]
+        {
+            let outside = TempDir::new("git-outside");
+            outside.write("victim.txt", "keep me\n");
+            std::os::unix::fs::symlink(outside.path(), root.join("link")).expect("symlink");
+            assert!(discard_file(root, "link/victim.txt", true).is_err());
+            assert_eq!(read(&outside, "victim.txt"), "keep me\n");
+        }
+
+        // Before the first commit, unstage_all empties the index.
+        let fresh = workbench_repo("git-unborn");
+        fresh.write("x.txt", "x\n");
+        stage_all(fresh.path()).expect("stage");
+        assert_eq!(
+            git_workbench_status(fresh.path())
+                .expect("status")
+                .staged
+                .len(),
+            1
+        );
+        unstage_all(fresh.path()).expect("unstage");
+        let status = git_workbench_status(fresh.path()).expect("status");
+        assert!(status.staged.is_empty());
+        assert_eq!(status.untracked.len(), 1);
+    }
+
+    #[test]
+    fn commit_amend_log_and_commit_diff() {
+        if !has_git() {
+            return;
+        }
+        let dir = workbench_repo("git-commit");
+        let root = dir.path();
+        assert!(commit_with_options(root, "  ", "", false).is_err());
+        dir.write("a.txt", "a\n");
+        stage_all(root).expect("stage");
+        let first =
+            commit_with_options(root, "Add a", "Why:\n\n- because\n", false).expect("commit");
+        assert_eq!(first.len(), 40);
+        assert_eq!(head_message(root), "Add a\n\nWhy:\n\n- because");
+
+        dir.write("b.txt", "b\n");
+        stage_all(root).expect("stage");
+        let amended = commit_with_options(root, "", "", true).expect("amend keeps message");
+        assert_ne!(amended, first);
+        assert_eq!(head_message(root), "Add a\n\nWhy:\n\n- because");
+        assert!(
+            git_head_file(root, "b.txt").is_some(),
+            "amend took the staged file"
+        );
+        assert!(commit_with_options(root, "", "body only", true).is_err());
+        commit_with_options(root, "Add a and b\nsecond line", "", true).expect("reword");
+        assert_eq!(head_message(root), "Add a and b second line");
+
+        dir.write("a.txt", "a\nmore\n");
+        stage_all(root).expect("stage");
+        let second = commit_with_options(root, "Grow a", "", false).expect("commit");
+        let log = git_log(root, 10).expect("log");
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].sha, second);
+        assert!(log[0].short_sha.len() >= 7);
+        assert_eq!(log[0].graph, "*");
+        assert_eq!(log[0].subject, "Grow a");
+        assert_eq!(log[0].author, "Zeile Test");
+        assert!(!log[0].relative_time.is_empty());
+        assert!(
+            log[0].refs.iter().any(|r| r == "HEAD -> main"),
+            "{:?}",
+            log[0].refs
+        );
+        assert_eq!(git_log(root, 1).expect("log").len(), 1);
+        assert!(git_log(root, 0).expect("log").is_empty());
+
+        let shown = commit_diff(root, &second).expect("show");
+        assert!(shown.contains("Grow a"), "{shown}");
+        assert!(shown.contains("+more"), "{shown}");
+        assert!(shown.contains("a.txt | 1 +"), "{shown}");
+        assert!(
+            commit_diff(root, "HEAD~1")
+                .expect("show")
+                .contains("Add a and b")
+        );
+        assert!(commit_diff(root, &log[1].short_sha).is_ok());
+        for bad in [
+            "-p",
+            "--output=/tmp/x",
+            "HEAD..HEAD~1",
+            "deadbeefdeadbeef",
+            "nope",
+        ] {
+            assert!(commit_diff(root, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn branch_create_checkout_and_delete() {
+        if !has_git() {
+            return;
+        }
+        let dir = workbench_repo("git-branches");
+        let root = dir.path();
+        dir.write("a.txt", "a\n");
+        stage_all(root).expect("stage");
+        commit_with_options(root, "initial", "", false).expect("commit");
+
+        create_branch(root, "feature/x").expect("create");
+        assert_eq!(current_branch(root).as_deref(), Some("feature/x"));
+        for bad in ["-x", "bad name", "a..b", "@{-1}", "x.lock", ""] {
+            assert!(create_branch(root, bad).is_err(), "{bad:?}");
+        }
+        assert!(create_branch(root, "feature/x").is_err(), "exists");
+        dir.write("a.txt", "a\nfeature\n");
+        stage_all(root).expect("stage");
+        commit_with_options(root, "feature work", "", false).expect("commit");
+
+        checkout_branch(root, "main").expect("checkout");
+        assert_eq!(current_branch(root).as_deref(), Some("main"));
+        assert_eq!(read(&dir, "a.txt"), "a\n");
+        assert!(checkout_branch(root, "-f").is_err());
+        assert!(checkout_branch(root, "missing").is_err());
+
+        let branches = list_branches(root).expect("branches");
+        assert_eq!(branches[0].name, "main");
+        assert!(branches[0].is_current && !branches[0].is_remote);
+        let feature = branches
+            .iter()
+            .find(|b| b.name == "feature/x")
+            .expect("feature");
+        assert!(!feature.is_current);
+        assert_eq!(feature.subject, "feature work");
+        assert_eq!(feature.upstream, None);
+
+        assert!(delete_branch(root, "feature/x", false).is_err(), "unmerged");
+        delete_branch(root, "feature/x", true).expect("force delete");
+        assert!(
+            list_branches(root)
+                .expect("branches")
+                .iter()
+                .all(|b| b.name != "feature/x")
+        );
+        assert!(delete_branch(root, "main", true).is_err(), "current branch");
+        assert!(delete_branch(root, "--all", true).is_err());
+
+        create_branch(root, "merged").expect("create");
+        checkout_branch(root, "main").expect("checkout");
+        delete_branch(root, "merged", false).expect("delete merged");
+    }
+
+    #[test]
+    fn remotes_push_fetch_pull_and_tracking() {
+        if !has_git() {
+            return;
+        }
+        let remote = TempDir::new("git-remote");
+        git(
+            remote.path(),
+            &["init", "--quiet", "--bare", "--initial-branch=main"],
+        );
+        let dir = workbench_repo("git-local");
+        let root = dir.path();
+        dir.write("a.txt", "a\n");
+        stage_all(root).expect("stage");
+        commit_with_options(root, "initial", "", false).expect("commit");
+        assert!(git_push(root, false).is_err(), "no remote yet");
+        let url = remote.path().to_string_lossy().into_owned();
+        git(root, &["remote", "add", "origin", &url]);
+
+        git_push(root, false).expect("first push sets the upstream");
+        let snap = load_workbench_snapshot(root, 10).expect("snapshot");
+        assert_eq!(snap.upstream.as_deref(), Some("origin/main"));
+        assert_eq!((snap.ahead, snap.behind), (0, 0));
+        assert!(
+            snap.branches
+                .iter()
+                .any(|b| b.is_remote && b.name == "origin/main")
+        );
+        assert!(!snap.branches.iter().any(|b| b.name.ends_with("/HEAD")));
+
+        dir.write("a.txt", "a\nlocal\n");
+        stage_all(root).expect("stage");
+        commit_with_options(root, "local work", "", false).expect("commit");
+        let snap = load_workbench_snapshot(root, 10).expect("snapshot");
+        assert_eq!((snap.ahead, snap.behind), (1, 0));
+        git_push(root, false).expect("push");
+
+        // A second clone moves the remote ahead; fetch and pull catch up.
+        let other = TempDir::new("git-other");
+        git(other.path(), &["clone", "--quiet", &url, "."]);
+        for (key, value) in [
+            ("user.name", "Other"),
+            ("user.email", "other@example.invalid"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git(other.path(), &["config", key, value]);
+        }
+        other.write("b.txt", "b\n");
+        stage_all(other.path()).expect("stage");
+        commit_with_options(other.path(), "from other", "", false).expect("commit");
+        git_push(other.path(), false).expect("push");
+
+        git_fetch(root).expect("fetch");
+        let snap = load_workbench_snapshot(root, 10).expect("snapshot");
+        assert_eq!((snap.ahead, snap.behind), (0, 1));
+        git_pull(root).expect("pull");
+        assert_eq!(read(&dir, "b.txt"), "b\n");
+        let snap = load_workbench_snapshot(root, 10).expect("snapshot");
+        assert_eq!((snap.ahead, snap.behind), (0, 0));
+        assert_eq!(snap.head_subject, "from other");
+
+        // Rewriting history needs a forced push; the lease keeps it safe.
+        commit_with_options(root, "rewritten", "", true).expect("amend");
+        assert!(git_push(root, false).is_err(), "non-fast-forward");
+        git_push(root, true).expect("force with lease");
+
+        checkout_branch(root, "origin/main").expect("remote name maps to local");
+        assert_eq!(current_branch(root).as_deref(), Some("main"));
+        git(
+            other.path(),
+            &["push", "--quiet", "origin", "HEAD:refs/heads/topic"],
+        );
+        git_fetch(root).expect("fetch");
+        checkout_branch(root, "origin/topic").expect("track remote branch");
+        assert_eq!(current_branch(root).as_deref(), Some("topic"));
+        let topic = list_branches(root)
+            .expect("branches")
+            .into_iter()
+            .find(|b| b.is_current)
+            .expect("current");
+        assert_eq!(topic.upstream.as_deref(), Some("origin/topic"));
+    }
+
+    #[test]
+    fn stash_push_apply_pop_and_drop() {
+        if !has_git() {
+            return;
+        }
+        let dir = workbench_repo("git-stash");
+        let root = dir.path();
+        dir.write("a.txt", "a\n");
+        stage_all(root).expect("stage");
+        commit_with_options(root, "initial", "", false).expect("commit");
+        assert!(list_stashes(root).expect("stashes").is_empty());
+
+        dir.write("a.txt", "one\n");
+        stash_push(root, "first change").expect("stash");
+        assert_eq!(read(&dir, "a.txt"), "a\n");
+        dir.write("a.txt", "two\n");
+        dir.write("new.txt", "untracked\n");
+        stash_push_with_options(root, "", true).expect("stash with untracked");
+        assert!(!root.join("new.txt").exists());
+
+        let stashes = list_stashes(root).expect("stashes");
+        assert_eq!(stashes.len(), 2);
+        assert_eq!(stashes[0].selector, "stash@{0}");
+        assert_eq!(stashes[0].branch, "main");
+        assert!(stashes[0].message.ends_with("initial"), "{stashes:?}");
+        assert_eq!(stashes[1].index, 1);
+        assert_eq!(stashes[1].message, "first change");
+        assert_eq!(stashes[1].branch, "main");
+
+        stash_apply(root, 1).expect("apply");
+        assert_eq!(read(&dir, "a.txt"), "one\n");
+        assert_eq!(
+            list_stashes(root).expect("stashes").len(),
+            2,
+            "apply keeps it"
+        );
+        discard_file(root, "a.txt", false).expect("discard");
+
+        stash_pop(root, 0).expect("pop");
+        assert_eq!(read(&dir, "a.txt"), "two\n");
+        assert_eq!(read(&dir, "new.txt"), "untracked\n");
+        let stashes = list_stashes(root).expect("stashes");
+        assert_eq!(stashes.len(), 1);
+        assert_eq!(stashes[0].message, "first change");
+
+        stash_drop(root, 0).expect("drop");
+        assert!(list_stashes(root).expect("stashes").is_empty());
+        assert!(stash_drop(root, 0).is_err());
+        assert!(stash_apply(root, 7).is_err());
+        let snap = load_workbench_snapshot(root, 5).expect("snapshot");
+        assert!(snap.stashes.is_empty());
+    }
+
+    #[test]
+    fn workbench_snapshot_sections() {
+        if !has_git() {
+            return;
+        }
+        let dir = workbench_repo("git-snapshot");
+        let root = dir.path();
+
+        let unborn = load_workbench_snapshot(root, 10).expect("unborn snapshot");
+        assert_eq!(unborn.branch, "main");
+        assert!(unborn.head_short.is_empty() && unborn.log.is_empty());
+        assert!(unborn.status.is_clean());
+
+        dir.write("a.txt", "a\n");
+        dir.write("b.txt", "b\n");
+        stage_all(root).expect("stage");
+        commit_with_options(root, "initial", "", false).expect("commit");
+        dir.write("a.txt", "A\n");
+        git_stage(root, "a.txt").expect("stage");
+        dir.write("a.txt", "AA\n");
+        std::fs::remove_file(root.join("b.txt")).expect("rm");
+        dir.write("sub/new.txt", "n\n");
+
+        let snap = load_workbench_snapshot(&root.join("sub"), 10).expect("snapshot");
+        assert_eq!(
+            snap.root.canonicalize().ok(),
+            root.canonicalize().ok(),
+            "any path inside the repository works"
+        );
+        assert_eq!(snap.branch, "main");
+        assert_eq!(snap.head_subject, "initial");
+        assert!(!snap.head_short.is_empty());
+        assert_eq!(snap.upstream, None);
+        assert_eq!(snap.log.len(), 1);
+        let s = &snap.status;
+        assert_eq!(s.staged.len(), 1);
+        assert_eq!(
+            (s.staged[0].path.as_str(), s.staged[0].status.as_str()),
+            ("a.txt", "modified")
+        );
+        let unstaged: Vec<(&str, &str)> = s
+            .unstaged
+            .iter()
+            .map(|i| (i.path.as_str(), i.status.as_str()))
+            .collect();
+        assert_eq!(unstaged, vec![("a.txt", "modified"), ("b.txt", "deleted")]);
+        assert_eq!(s.untracked[0].path, "sub/new.txt");
+        assert!(s.conflicted.is_empty());
+        assert!(!s.is_clean());
+
+        let sha = snap.log[0].sha.clone();
+        git(root, &["checkout", "--quiet", "--detach", &sha]);
+        let detached = load_workbench_snapshot(root, 10).expect("snapshot");
+        assert!(
+            detached.branch.starts_with("(HEAD detached at "),
+            "{}",
+            detached.branch
+        );
+        assert!(
+            load_workbench_snapshot(&std::env::temp_dir().join("zeile-not-a-repo-xyz"), 1).is_err()
+        );
     }
 }
