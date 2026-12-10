@@ -1,0 +1,851 @@
+//! Background agent turns and child process lifecycle.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::agent_providers::{
+    ClaudeTextFrame, RuntimeMode, acp_command, acp_frame, api_key_names, build_acp_request,
+    build_cli_invocation, configured_api_keys, find_program, http_invocation, is_executable,
+    parse_acp_line, parse_stream_line, redact_secrets,
+};
+use crate::agent_threads::{AgentApproval, AgentFileChange, AgentToolCall};
+
+const POLL: Duration = Duration::from_millis(20);
+const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const MAX_FRAME: u64 = 16 * 1024 * 1024;
+
+/// Selects a project and an existing working directory inside it.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct AgentRunRequest {
+    pub thread_id: String,
+    pub project_path: PathBuf,
+    pub working_dir: PathBuf,
+    pub provider_id: String,
+    pub model: String,
+    pub runtime_mode: RuntimeMode,
+    pub session_id: Option<String>,
+    pub prompt: String,
+    /// An explicit executable path, primarily for testing against a local stub.
+    pub binary_override: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStreamEvent {
+    Delta(String),
+    ToolCall(AgentToolCall),
+    FileChanged(AgentFileChange),
+    SessionId(String),
+    ApprovalRequested(AgentApproval),
+    Completed { duration_ms: u64 },
+    Failed(String),
+}
+
+impl AgentStreamEvent {
+    pub(crate) fn is_terminal(&self) -> bool {
+        matches!(self, Self::Completed { .. } | Self::Failed(_))
+    }
+}
+
+struct ApprovalDecision {
+    id: String,
+    allow: bool,
+}
+
+pub(crate) struct AgentRun {
+    cancel: Arc<AtomicBool>,
+    decisions: Sender<ApprovalDecision>,
+    handle: JoinHandle<()>,
+}
+
+impl AgentRun {
+    pub(crate) fn start(
+        req: AgentRunRequest,
+        send: impl Fn(AgentStreamEvent) + Send + 'static,
+    ) -> Result<Self, String> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = cancel.clone();
+        let (decisions, responses) = mpsc::channel();
+        let handle = thread::Builder::new()
+            .name("zeile-agent-turn".into())
+            .spawn(move || {
+                let started = Instant::now();
+                let secrets = configured_api_keys();
+                let emit = |mut event| {
+                    redact_event(&mut event, &secrets);
+                    send(event);
+                };
+                let result = run_turn(&req, &cancelled, &responses, &secrets, &emit);
+                let terminal = if cancelled.load(Ordering::Acquire) {
+                    AgentStreamEvent::Failed("Agent turn cancelled".into())
+                } else {
+                    match result {
+                        Ok(duration_ms) => AgentStreamEvent::Completed {
+                            duration_ms: duration_ms
+                                .filter(|ms| *ms != 0)
+                                .unwrap_or_else(|| millis(started.elapsed())),
+                        },
+                        Err(error) => AgentStreamEvent::Failed(error),
+                    }
+                };
+                emit(terminal);
+            })
+            .map_err(|e| format!("cannot start agent worker: {e}"))?;
+        Ok(Self {
+            cancel,
+            decisions,
+            handle,
+        })
+    }
+
+    pub(crate) fn cancel(&self) -> bool {
+        !self.cancel.swap(true, Ordering::AcqRel)
+    }
+
+    pub(crate) fn respond(&self, id: &str, allow: bool) -> bool {
+        self.decisions
+            .send(ApprovalDecision {
+                id: id.into(),
+                allow,
+            })
+            .is_ok()
+    }
+
+    pub(crate) fn join(self) {
+        let _ = self.handle.join();
+    }
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn redact_event(event: &mut AgentStreamEvent, keys: &[String]) {
+    let redact = |value: &mut String| {
+        if keys.iter().any(|key| value.contains(key)) {
+            *value = redact_secrets(value, keys);
+        }
+    };
+    match event {
+        AgentStreamEvent::Delta(text)
+        | AgentStreamEvent::Failed(text)
+        | AgentStreamEvent::SessionId(text) => redact(text),
+        AgentStreamEvent::ToolCall(call) => {
+            redact(&mut call.id);
+            redact(&mut call.name);
+            redact(&mut call.summary);
+            redact(&mut call.status);
+            if let Some(path) = &mut call.file_path {
+                redact(path);
+            }
+        }
+        AgentStreamEvent::FileChanged(file) => {
+            redact(&mut file.path);
+            redact(&mut file.summary);
+        }
+        AgentStreamEvent::ApprovalRequested(approval) => {
+            redact(&mut approval.summary);
+            redact(&mut approval.command_or_path);
+        }
+        AgentStreamEvent::Completed { .. } => {}
+    }
+}
+
+fn working_dir(req: &AgentRunRequest) -> Result<PathBuf, String> {
+    let project = req
+        .project_path
+        .canonicalize()
+        .map_err(|_| "cannot open agent project directory")?;
+    let cwd = project
+        .join(&req.working_dir)
+        .canonicalize()
+        .map_err(|_| "cannot open agent working directory")?;
+    if !cwd.starts_with(&project) || !cwd.is_dir() {
+        return Err("agent working directory must be inside the project".into());
+    }
+    Ok(cwd)
+}
+
+fn resolve_program(override_path: Option<&Path>, name: &str) -> Result<PathBuf, String> {
+    if let Some(path) = override_path {
+        return path
+            .canonicalize()
+            .ok()
+            .filter(|path| is_executable(path))
+            .ok_or_else(|| "agent executable override is missing or cannot run directly".into());
+    }
+    find_program(name).ok_or_else(|| format!("{name} is not on PATH"))
+}
+
+fn run_turn(
+    req: &AgentRunRequest,
+    cancelled: &AtomicBool,
+    decisions: &Receiver<ApprovalDecision>,
+    secrets: &[String],
+    emit: &impl Fn(AgentStreamEvent),
+) -> Result<Option<u64>, String> {
+    let cwd = working_dir(req)?;
+    let override_path = req.binary_override.as_deref();
+    let mut pipe_input = false;
+    let mut whole_response = false;
+    let mut body = None;
+    let mut cmd = match req.provider_id.as_str() {
+        "claude" | "codex" | "gemini" => {
+            let invocation = build_cli_invocation(
+                &req.provider_id,
+                &req.model,
+                req.runtime_mode,
+                req.session_id.as_deref(),
+                &req.prompt,
+            )?;
+            let mut cmd = Command::new(resolve_program(override_path, invocation.program)?);
+            if req.provider_id == "codex"
+                && req.session_id.as_ref().is_some_and(|id| !id.is_empty())
+            {
+                // Codex otherwise reuses the saved session's working directory.
+                cmd.arg(&invocation.args[0])
+                    .arg("-C")
+                    .arg(&cwd)
+                    .args(&invocation.args[1..]);
+            } else {
+                cmd.args(invocation.args);
+            }
+            if req.provider_id == "codex" && req.prompt == "-" {
+                body = Some("-".into());
+                pipe_input = true;
+            }
+            cmd
+        }
+        "acp" => {
+            pipe_input = true;
+            let (program, args) = if override_path.is_some() {
+                (resolve_program(override_path, "acp")?, Vec::new())
+            } else {
+                acp_command()?
+            };
+            let mut cmd = Command::new(program);
+            cmd.args(args);
+            cmd
+        }
+        "anthropic-api" | "openai-api" | "gemini-api" | "openrouter" | "ollama" => {
+            let invocation = http_invocation(
+                &req.provider_id,
+                &req.model,
+                req.session_id.as_deref(),
+                &req.prompt,
+            )?;
+            let mut cmd = Command::new(resolve_program(override_path, "curl")?);
+            cmd.args(invocation.args);
+            body = Some(invocation.config);
+            pipe_input = true;
+            whole_response = invocation.whole_response;
+            cmd
+        }
+        _ => return Err("unknown agent provider".into()),
+    };
+    if std::iter::once(cmd.get_program())
+        .chain(cmd.get_args())
+        .any(|arg| {
+            secrets
+                .iter()
+                .any(|key| arg.to_string_lossy().contains(key))
+        })
+    {
+        return Err("agent command arguments contain a configured provider API key".into());
+    }
+
+    // Only the corresponding official CLI may use its API key from the
+    // environment. BYOK transports authenticate through curl's stdin.
+    for name in api_key_names() {
+        if !matches!(
+            (req.provider_id.as_str(), name),
+            ("claude", "ANTHROPIC_API_KEY")
+                | ("codex", "OPENAI_API_KEY")
+                | ("gemini", "GEMINI_API_KEY")
+        ) {
+            cmd.env_remove(name);
+        }
+    }
+    cmd.current_dir(&cwd);
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Agent turn cancelled".into());
+    }
+    let mut process = AgentProcess::spawn(cmd, pipe_input, whole_response)?;
+    if let Some(input) = body {
+        process.send(input)?;
+        process.input = None;
+    }
+    let deadline = Instant::now() + TURN_TIMEOUT;
+    if req.provider_id == "acp" {
+        run_acp(
+            &mut process,
+            req,
+            &cwd,
+            deadline,
+            cancelled,
+            decisions,
+            emit,
+        )?;
+        return Ok(None);
+    }
+
+    let mut progress = TurnProgress::default();
+    while let Some(line) = process.next_frame(deadline, cancelled)? {
+        progress.accept(&req.provider_id, &line, emit)?;
+    }
+    let status = process
+        .exit
+        .ok_or("agent process exit status was unavailable")?;
+    if !status.success() {
+        return Err(format!("Agent provider exited with {status}"));
+    }
+    progress
+        .duration_ms
+        .map(Some)
+        .ok_or_else(|| "Agent stream closed before turn completion".into())
+}
+
+#[derive(Default)]
+struct TurnProgress {
+    duration_ms: Option<u64>,
+    session: Option<String>,
+    tools: HashMap<String, AgentToolCall>,
+    claude_partial: HashSet<String>,
+}
+
+impl TurnProgress {
+    fn accept(
+        &mut self,
+        provider: &str,
+        line: &str,
+        emit: &impl Fn(AgentStreamEvent),
+    ) -> Result<(), String> {
+        let Some(chunk) = parse_stream_line(provider, line) else {
+            return Ok(());
+        };
+        let already_streamed = match chunk.claude_text_frame {
+            Some(ClaudeTextFrame::Partial(parent)) => {
+                self.claude_partial.insert(parent);
+                false
+            }
+            Some(ClaudeTextFrame::Final(parent)) => self.claude_partial.remove(&parent),
+            None => false,
+        };
+        for event in chunk.events {
+            match event {
+                AgentStreamEvent::Delta(_) if already_streamed => {}
+                AgentStreamEvent::Completed { duration_ms } => self.duration_ms = Some(duration_ms),
+                AgentStreamEvent::Failed(error) => return Err(error),
+                AgentStreamEvent::SessionId(id) if self.session.as_ref() == Some(&id) => {}
+                AgentStreamEvent::SessionId(id) => {
+                    self.session = Some(id.clone());
+                    emit(AgentStreamEvent::SessionId(id));
+                }
+                AgentStreamEvent::ToolCall(call) if !call.id.is_empty() => {
+                    let call = self.merge_tool(call);
+                    let file = if call.status == "completed"
+                        && matches!(
+                            (provider, call.name.as_str()),
+                            ("claude", "Edit" | "Write" | "MultiEdit" | "NotebookEdit")
+                                | ("gemini", "replace" | "write_file")
+                        ) {
+                        call.file_path.as_ref().map(|path| AgentFileChange {
+                            path: path.clone(),
+                            summary: call.name.clone(),
+                            ..AgentFileChange::default()
+                        })
+                    } else {
+                        None
+                    };
+                    emit(AgentStreamEvent::ToolCall(call));
+                    if let Some(file) = file {
+                        emit(AgentStreamEvent::FileChanged(file));
+                    }
+                }
+                event => emit(event),
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_tool(&mut self, mut call: AgentToolCall) -> AgentToolCall {
+        if let Some(previous) = self.tools.remove(&call.id) {
+            if call.name.is_empty() {
+                call.name = previous.name;
+            }
+            if call.summary.is_empty() {
+                call.summary = previous.summary;
+            }
+            if call.file_path.is_none() {
+                call.file_path = previous.file_path;
+            }
+            if call.status.is_empty() {
+                call.status = previous.status;
+            }
+        }
+        if !matches!(call.status.as_str(), "failed" | "completed") {
+            self.tools.insert(call.id.clone(), call.clone());
+        }
+        call
+    }
+}
+
+struct AgentProcess {
+    child: Child,
+    input: Option<Sender<String>>,
+    frames: Receiver<Result<String, String>>,
+    reader_done: bool,
+    exit: Option<ExitStatus>,
+}
+
+impl AgentProcess {
+    fn spawn(mut cmd: Command, pipe_input: bool, whole_response: bool) -> Result<Self, String> {
+        cmd.stdin(if pipe_input {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        // Provider stderr may contain credentials, request data, or tool output.
+        .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("cannot launch agent provider: {e}"))?;
+        let (tx, frames) = mpsc::sync_channel(32);
+        let mut process = Self {
+            input: None,
+            frames,
+            reader_done: false,
+            exit: None,
+            child,
+        };
+        if let Some(mut stdin) = process.child.stdin.take() {
+            let (input, writes) = mpsc::channel::<String>();
+            thread::Builder::new()
+                .name("zeile-agent-stdin".into())
+                .spawn(move || {
+                    for text in writes {
+                        if stdin.write_all(text.as_bytes()).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .map_err(|e| format!("cannot start agent stdin worker: {e}"))?;
+            process.input = Some(input);
+        }
+        let stdout = process
+            .child
+            .stdout
+            .take()
+            .ok_or("agent stdout is unavailable")?;
+        thread::Builder::new()
+            .name("zeile-agent-stdout".into())
+            .spawn(move || {
+                let mut stdout = BufReader::new(stdout);
+                loop {
+                    let mut line = Vec::new();
+                    let mut bounded = (&mut stdout).take(MAX_FRAME + 1);
+                    let size = if whole_response {
+                        bounded.read_to_end(&mut line)
+                    } else {
+                        bounded.read_until(b'\n', &mut line)
+                    };
+                    let frame = match size {
+                        Ok(0) => break,
+                        Ok(size) if size as u64 <= MAX_FRAME => {
+                            String::from_utf8(line).map_err(|_| "agent stream is not UTF-8".into())
+                        }
+                        Ok(_) => Err("agent response exceeded the frame size limit".into()),
+                        Err(_) => Err("cannot read agent stream".into()),
+                    };
+                    let done = whole_response || frame.is_err();
+                    if tx.send(frame).is_err() || done {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("cannot start agent stdout worker: {e}"))?;
+        Ok(process)
+    }
+
+    fn send(&self, frame: String) -> Result<(), String> {
+        self.input
+            .as_ref()
+            .ok_or("agent stdin is closed")?
+            .send(frame)
+            .map_err(|_| "agent stdin exited".into())
+    }
+
+    fn check(&mut self) -> Result<(), String> {
+        if self.exit.is_none() {
+            self.exit = self
+                .child
+                .try_wait()
+                .map_err(|_| "cannot check agent process status")?;
+            if self.exit.is_some() {
+                // A descendant can inherit the pipes after the provider exits.
+                signal_process_group(&self.child);
+            }
+        }
+        Ok(())
+    }
+
+    fn poll_frame(&mut self, deadline: Instant, cancelled: &AtomicBool) -> Result<Frame, String> {
+        self.check()?;
+        check_turn(deadline, cancelled)?;
+        if self.reader_done {
+            if self.exit.is_some() {
+                return Ok(Frame::End);
+            }
+            thread::sleep(POLL);
+        } else {
+            match self.frames.recv_timeout(POLL) {
+                Ok(frame) => return frame.map(Frame::Data),
+                Err(RecvTimeoutError::Disconnected) => self.reader_done = true,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        Ok(Frame::Pending)
+    }
+
+    fn next_frame(
+        &mut self,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<String>, String> {
+        loop {
+            match self.poll_frame(deadline, cancelled)? {
+                Frame::Data(line) => return Ok(Some(line)),
+                Frame::End => return Ok(None),
+                Frame::Pending => {}
+            }
+        }
+    }
+}
+
+enum Frame {
+    Data(String),
+    Pending,
+    End,
+}
+
+impl Drop for AgentProcess {
+    fn drop(&mut self) {
+        if self.exit.is_none() {
+            signal_process_group(&self.child);
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn signal_process_group(child: &Child) {
+    // The provider is its own process-group leader. Use the OS kill utility
+    // with an explicit negative group id to cover ordinary tool subprocesses.
+    let _ = Command::new("/bin/kill")
+        .env_clear()
+        .args(["-KILL", "--", &format!("-{}", child.id())])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(unix))]
+fn signal_process_group(_child: &Child) {}
+
+fn check_turn(deadline: Instant, cancelled: &AtomicBool) -> Result<(), String> {
+    if cancelled.load(Ordering::Acquire) {
+        Err("Agent turn cancelled".into())
+    } else if Instant::now() >= deadline {
+        Err("Agent turn timed out".into())
+    } else {
+        Ok(())
+    }
+}
+
+const ACP_INITIALIZE: u64 = 1;
+const ACP_SESSION: u64 = 2;
+const ACP_MODEL: u64 = 3;
+const ACP_PROMPT: u64 = 4;
+static NEXT_APPROVAL: AtomicU64 = AtomicU64::new(1);
+
+fn run_acp(
+    process: &mut AgentProcess,
+    req: &AgentRunRequest,
+    cwd: &Path,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+    decisions: &Receiver<ApprovalDecision>,
+    emit: &impl Fn(AgentStreamEvent),
+) -> Result<(), String> {
+    let cwd = cwd
+        .to_str()
+        .ok_or("ACP requires a UTF-8 working directory")?;
+    process.send(build_acp_request(
+        ACP_INITIALIZE,
+        "initialize",
+        json!({"protocolVersion": 1, "clientCapabilities": {},
+            "clientInfo": {"name": "zeile", "version": env!("CARGO_PKG_VERSION")}}),
+    ))?;
+    let mut expected = ACP_INITIALIZE;
+    let mut session = req.session_id.clone().filter(|id| !id.is_empty());
+    let mut progress = TurnProgress::default();
+    let mut pending = VecDeque::<AcpApproval>::new();
+    loop {
+        while let Ok(decision) = decisions.try_recv() {
+            if let Some(approval) =
+                pending.pop_front_if(|approval| approval.public_id == decision.id)
+            {
+                approval.respond(process, decision.allow)?;
+                if let Some(next) = pending.front() {
+                    emit(next.event());
+                }
+            }
+        }
+        if cancelled.load(Ordering::Acquire) {
+            for approval in pending {
+                let _ = send_permission(process, &approval.rpc_id, None);
+            }
+            if let Some(session_id) = &session {
+                let _ = process.send(acp_frame(
+                    json!({"jsonrpc": "2.0", "method": "session/cancel",
+                    "params": {"sessionId": session_id}}),
+                ));
+            }
+            // Give the stdio writer a bounded chance to deliver cancellation.
+            let grace = Instant::now() + Duration::from_millis(100);
+            let grace_cancel = AtomicBool::new(false);
+            while let Ok(frame) = process.poll_frame(grace, &grace_cancel) {
+                match frame {
+                    Frame::End => break,
+                    Frame::Data(line)
+                        if parse_acp_line(&line)
+                            .is_some_and(|v| v["id"] == ACP_PROMPT && v["method"].is_null()) =>
+                    {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            return Err("Agent turn cancelled".into());
+        }
+        let line = match process.poll_frame(deadline, cancelled) {
+            Ok(Frame::Data(line)) => line,
+            Ok(Frame::Pending) => continue,
+            Ok(Frame::End) => return Err("ACP agent exited before finishing the turn".into()),
+            Err(_) if cancelled.load(Ordering::Acquire) => continue,
+            Err(error) => return Err(error),
+        };
+        let Some(v) = parse_acp_line(&line) else {
+            continue;
+        };
+        if let Some(method) = v["method"].as_str() {
+            let params = &v["params"];
+            if method == "session/update"
+                && expected == ACP_PROMPT
+                && params["sessionId"].as_str() == session.as_deref()
+            {
+                progress.accept("acp", &line, emit)?;
+            } else if let Some(id) = v.get("id").filter(|id| id.is_string() || id.is_number()) {
+                if method == "session/request_permission"
+                    && expected == ACP_PROMPT
+                    && params["sessionId"].as_str() == session.as_deref()
+                {
+                    let approval = AcpApproval::new(id.clone(), params);
+                    if approval.allow.is_none() {
+                        approval.respond(process, false)?;
+                    } else if req.runtime_mode == RuntimeMode::FullAccess
+                        || (req.runtime_mode == RuntimeMode::AutoAcceptEdits
+                            && params["toolCall"]["kind"] == "edit")
+                    {
+                        approval.respond(process, true)?;
+                    } else {
+                        if pending.is_empty() {
+                            emit(approval.event());
+                        }
+                        pending.push_back(approval);
+                    }
+                } else {
+                    process.send(acp_frame(json!({"jsonrpc": "2.0", "id": id, "error":
+                        {"code": -32601, "message": "Client method unavailable"}})))?;
+                }
+            }
+            continue;
+        }
+        if v["id"].as_u64() != Some(expected) {
+            continue;
+        }
+        if !v["error"].is_null() {
+            return Err(match expected {
+                ACP_INITIALIZE => "ACP initialization failed",
+                ACP_SESSION => {
+                    "ACP could not open a session. Check the harness login and session ID"
+                }
+                ACP_MODEL => "ACP could not select the requested model",
+                _ => "ACP agent reported a failed turn",
+            }
+            .into());
+        }
+        let result = &v["result"];
+        match expected {
+            ACP_INITIALIZE => {
+                if result["protocolVersion"] != 1 {
+                    return Err("ACP agent did not negotiate protocol version 1".into());
+                }
+                let mut params = json!({"cwd": cwd, "mcpServers": []});
+                let method = if let Some(id) = &session {
+                    if result["agentCapabilities"]["loadSession"] != true {
+                        return Err("ACP agent cannot restore this session".into());
+                    }
+                    params["sessionId"] = json!(id);
+                    "session/load"
+                } else {
+                    "session/new"
+                };
+                expected = ACP_SESSION;
+                process.send(build_acp_request(expected, method, params))?;
+            }
+            ACP_SESSION => {
+                if session.is_none() {
+                    session = result["sessionId"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned);
+                }
+                let id = session
+                    .as_deref()
+                    .ok_or("ACP agent did not return a session ID")?;
+                emit(AgentStreamEvent::SessionId(id.into()));
+                if req.model.is_empty() {
+                    expected = ACP_PROMPT;
+                    send_acp_prompt(process, id, &req.prompt)?;
+                } else {
+                    let config_id = result["configOptions"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|o| o["category"] == "model" && o["type"] == "select")
+                        .and_then(|o| o["id"].as_str())
+                        .ok_or("ACP agent does not expose a model selector")?;
+                    expected = ACP_MODEL;
+                    process.send(build_acp_request(
+                        expected,
+                        "session/set_config_option",
+                        json!({"sessionId": id, "configId": config_id, "value": req.model}),
+                    ))?;
+                }
+            }
+            ACP_MODEL => {
+                expected = ACP_PROMPT;
+                send_acp_prompt(
+                    process,
+                    session.as_deref().ok_or("ACP session ID is missing")?,
+                    &req.prompt,
+                )?;
+            }
+            ACP_PROMPT => match result["stopReason"].as_str() {
+                Some("end_turn" | "stop") => return Ok(()),
+                Some("max_tokens") => return Err("ACP agent reached its token limit".into()),
+                Some("max_turn_requests") => {
+                    return Err("ACP agent reached its request limit".into());
+                }
+                Some("refusal") => return Err("ACP agent refused the request".into()),
+                Some("cancelled") => return Err("Agent turn cancelled".into()),
+                _ => return Err("ACP agent returned no recognized stop reason".into()),
+            },
+            _ => unreachable!("all sent ACP requests have known ids"),
+        }
+    }
+}
+
+fn send_acp_prompt(process: &AgentProcess, session: &str, prompt: &str) -> Result<(), String> {
+    process.send(build_acp_request(
+        ACP_PROMPT,
+        "session/prompt",
+        json!({
+            "sessionId": session, "prompt": [{"type": "text", "text": prompt}],
+        }),
+    ))
+}
+
+struct AcpApproval {
+    rpc_id: Value,
+    public_id: String,
+    allow: Option<String>,
+    reject: Option<String>,
+    call: Value,
+    created_ms: u64,
+}
+
+impl AcpApproval {
+    fn new(rpc_id: Value, params: &Value) -> Self {
+        let options = params["options"].as_array();
+        let find = |kind: &str| {
+            options?.iter().find(|o| o["kind"] == kind)?["optionId"]
+                .as_str()
+                .map(str::to_owned)
+        };
+        Self {
+            rpc_id,
+            public_id: format!("approval-{}", NEXT_APPROVAL.fetch_add(1, Ordering::Relaxed)),
+            allow: find("allow_once"),
+            reject: find("reject_once"),
+            call: params["toolCall"].clone(),
+            created_ms: millis(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default(),
+            ),
+        }
+    }
+
+    fn event(&self) -> AgentStreamEvent {
+        let command = &self.call["rawInput"]["command"];
+        let path = &self.call["locations"][0]["path"];
+        AgentStreamEvent::ApprovalRequested(AgentApproval {
+            id: self.public_id.clone(),
+            summary: self.call["title"]
+                .as_str()
+                .unwrap_or("ACP tool permission")
+                .into(),
+            command_or_path: command
+                .as_str()
+                .or_else(|| path.as_str())
+                .unwrap_or_default()
+                .into(),
+            created_ms: self.created_ms,
+        })
+    }
+
+    fn respond(&self, process: &AgentProcess, allow: bool) -> Result<(), String> {
+        let option = if allow { &self.allow } else { &self.reject };
+        send_permission(process, &self.rpc_id, option.as_deref())
+    }
+}
+
+fn send_permission(process: &AgentProcess, id: &Value, option: Option<&str>) -> Result<(), String> {
+    let outcome = match option {
+        Some(id) => json!({"outcome": "selected", "optionId": id}),
+        None => json!({"outcome": "cancelled"}),
+    };
+    process.send(acp_frame(
+        json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}}),
+    ))
+}

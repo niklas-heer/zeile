@@ -9,6 +9,11 @@
 //! can apply [`ConfigManager::preset_keybindings`] first and the user's own
 //! `keybindings` on top.
 //!
+//! Keymap names are normalized as strings ([`normalize_keymap_name`]): `"vscode"`,
+//! `"vs-code"`, and `"code"` all select `"vscode"`, and `"zed"` selects `"zed"`. Presets the
+//! host implements natively (`zeile_protocol::HOST_KEYMAP_PRESETS`) contribute no Morrow
+//! preset bindings until a preset source exists; the app supplies their whole keymap.
+//!
 //! Settings changed in the editor go the other way: [`ConfigManager::save`],
 //! [`ConfigManager::apply_setting`], and [`ConfigManager::toggle_setting`] render the new
 //! config as `config.mr`, verify it, replace the file atomically, and make it current.
@@ -17,9 +22,37 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use zeile_protocol::{
-    DEFAULT_CONFIG_MR, EditorConfig, SettingValue, eval_config, eval_keymap_preset,
+    DEFAULT_CONFIG_MR, EditorConfig, HOST_KEYMAP_PRESETS, ProtocolError, SettingValue,
+    accepted_keymap_presets, canonical_keymap_preset, eval_config, eval_keymap_preset,
     write_config_mr_atomic,
 };
+
+/// The canonical keymap preset name for `name`, ignoring ASCII case and surrounding
+/// whitespace and resolving aliases (`"VS-Code"` and `"code"` are `"vscode"`), or `None`
+/// for an unknown preset.
+pub fn normalize_keymap_name(name: &str) -> Option<&'static str> {
+    canonical_keymap_preset(name)
+}
+
+/// The Morrow preset bindings of keymap `name` (any spelling [`normalize_keymap_name`]
+/// accepts). A host-native preset without an embedded preset source yet (`"vscode"`,
+/// `"zed"`) contributes no bindings.
+pub fn keymap_preset_bindings(name: &str) -> Result<BTreeMap<String, String>, String> {
+    let Some(canonical) = normalize_keymap_name(name) else {
+        let accepted: Vec<&str> = accepted_keymap_presets().collect();
+        return Err(format!(
+            "keymap `{name}`: unknown keymap; choose one of: {}",
+            accepted.join(", ")
+        ));
+    };
+    match eval_keymap_preset(canonical) {
+        Ok(bindings) => Ok(bindings),
+        Err(ProtocolError::UnknownKeymap(_)) if HOST_KEYMAP_PRESETS.contains(&canonical) => {
+            Ok(BTreeMap::new())
+        }
+        Err(e) => Err(format!("keymap `{name}`: {e}")),
+    }
+}
 
 /// The current valid editor configuration and where it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,7 +123,7 @@ impl ConfigManager {
             Ok((config, preset)) => (config, preset, None),
             Err(e) => {
                 let config = EditorConfig::default();
-                let preset = eval_keymap_preset(&config.keymap).unwrap_or_default();
+                let preset = keymap_preset_bindings(&config.keymap).unwrap_or_default();
                 (config, preset, Some(e))
             }
         };
@@ -108,8 +141,7 @@ impl ConfigManager {
     /// Evaluate `src` and its keymap preset.
     fn evaluate(src: &str) -> Result<(EditorConfig, BTreeMap<String, String>), String> {
         let config = eval_config(src).map_err(|e| e.to_string())?;
-        let preset = eval_keymap_preset(&config.keymap)
-            .map_err(|e| format!("keymap `{}`: {e}", config.keymap))?;
+        let preset = keymap_preset_bindings(&config.keymap)?;
         Ok((config, preset))
     }
 
@@ -235,11 +267,15 @@ impl ConfigManager {
             .path
             .clone()
             .ok_or_else(|| "no config path to write".to_owned())?;
-        // Evaluate the preset first so a config that cannot become current is not written.
-        let preset = eval_keymap_preset(&config.keymap)
-            .map_err(|e| format!("keymap `{}`: {e}", config.keymap))?;
-        write_config_mr_atomic(&path, config)?;
-        self.config = config.clone();
+        // Normalize the keymap name and evaluate its preset first, so a config that cannot
+        // become current is not written.
+        let mut config = config.clone();
+        if let Some(canonical) = normalize_keymap_name(&config.keymap) {
+            canonical.clone_into(&mut config.keymap);
+        }
+        let preset = keymap_preset_bindings(&config.keymap)?;
+        write_config_mr_atomic(&path, &config)?;
+        self.config = config;
         self.preset_keybindings = preset;
         self.has_user_config = true;
         self.last_error = None;
@@ -271,6 +307,87 @@ impl ConfigManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn config_with_keymap(keymap: &str) -> String {
+        format!(
+            "import editor\n\npub fn config() -> editor.EditorConfig {{\n    editor.EditorConfig(keymap: \"{keymap}\")\n}}\n"
+        )
+    }
+
+    #[test]
+    fn keymap_names_normalize_vscode_and_zed_aliases() {
+        for (input, canonical) in [
+            ("vscode", "vscode"),
+            ("vs-code", "vscode"),
+            ("VS-Code", "vscode"),
+            ("code", "vscode"),
+            (" zed ", "zed"),
+            ("Zed", "zed"),
+            ("helix", "helix"),
+            ("nvim", "neovim"),
+        ] {
+            assert_eq!(normalize_keymap_name(input), Some(canonical), "{input}");
+        }
+        assert_eq!(normalize_keymap_name("sublime"), None);
+        assert_eq!(normalize_keymap_name(""), None);
+    }
+
+    #[test]
+    fn vscode_and_zed_configs_load_with_host_native_presets() {
+        for (input, canonical) in [
+            ("vscode", "vscode"),
+            ("vs-code", "vscode"),
+            ("code", "vscode"),
+            ("zed", "zed"),
+        ] {
+            let mut manager = ConfigManager::load_default();
+            let config = manager
+                .reload_from_str(&config_with_keymap(input))
+                .unwrap_or_else(|e| panic!("{input}: {e}"))
+                .clone();
+            assert_eq!(config.keymap, canonical, "{input}");
+            assert_eq!(manager.diagnostics().active_keymap, canonical);
+            // Embedded Morrow presets supply real keybindings for VS Code and Zed.
+            assert!(!manager.preset_keybindings().is_empty(), "{input}");
+            assert_eq!(manager.last_error(), None);
+        }
+        // All Morrow-backed presets contribute their bindings.
+        assert!(!keymap_preset_bindings("emacs").unwrap().is_empty());
+        assert!(!keymap_preset_bindings("vscode").unwrap().is_empty());
+        assert!(!keymap_preset_bindings("zed").unwrap().is_empty());
+    }
+
+    #[test]
+    fn unknown_keymaps_are_rejected_and_keep_the_previous_config() {
+        let mut manager = ConfigManager::load_default();
+        let err = manager
+            .reload_from_str(&config_with_keymap("sublime"))
+            .unwrap_err();
+        assert!(err.contains("sublime"), "{err}");
+        assert!(err.contains("vscode") && err.contains("zed"), "{err}");
+        assert_eq!(manager.config().keymap, "helix");
+        let err = keymap_preset_bindings("sublime").unwrap_err();
+        assert!(err.contains("choose one of"), "{err}");
+    }
+
+    #[test]
+    fn saving_an_aliased_keymap_writes_the_canonical_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "zeile-keymap-save-{}-{}",
+            std::process::id(),
+            crate::runner::now_ms()
+        ));
+        let path = dir.join("config.mr");
+        let mut manager = ConfigManager::load_or_default(&path);
+        let mut next = manager.config().clone();
+        "VS-Code".clone_into(&mut next.keymap);
+        let saved = manager.save(&next).unwrap().clone();
+        assert_eq!(saved.keymap, "vscode");
+        let mut reloaded = ConfigManager::load_or_default(&path);
+        assert_eq!(reloaded.config().keymap, "vscode");
+        assert!(reloaded.reload().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn has_user_config_tracks_the_config_source() {

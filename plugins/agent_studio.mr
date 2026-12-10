@@ -2,10 +2,12 @@ import editor
 import std.text as stdtext
 
 /// Agent Studio: watch coding agents work across projects, follow the active one live,
-/// jump to their edits, and start new tasks.
+/// jump to their edits, answer their approval requests, see which providers are available,
+/// and start new tasks.
 ///
 /// Actions (`update`):
-/// - `agent:tab:live`, `agent:tab:tasks`, `agent:tab:edits`, `agent:tab:log` switch views.
+/// - `agent:tab:live`, `agent:tab:tasks`, `agent:tab:edits`, `agent:tab:log`,
+///   `agent:tab:providers` switch views.
 /// - `agent:toggle_follow` turns Follow Agent on or off (the editor then tracks the active
 ///   agent's file and line).
 /// - `agent:focus` focuses the task whose id is `text_arg` and switches to its project.
@@ -13,18 +15,35 @@ import std.text as stdtext
 /// - `agent:new_task` starts a task from the prompt in `text_arg`. With `int_arg: 1` and no
 ///   text (the "+ Run Task" button) the host prompts and sends the text back.
 /// - `agent:stop` stops the task whose id is `text_arg`.
+/// - `agent:approve` and `agent:deny` answer pending approval `int_arg` (0 is the first) of
+///   a thread, through `editor.agent_control` with `"approve"` or `"reject"`. `text_arg` is
+///   `approval:<thread id or task id>`; the prefix keeps `a` and `d` from answering anything
+///   when the cursor is on a line that is not an approval. `agent:approval` only selects an
+///   approval row (so `Enter` never approves by accident); `a` and `d` then answer the
+///   approval under the cursor.
 ///
 /// The panel is a one-line summary (`1 running · 1 waiting · 1 done`), the tab row, and
 /// the active tab. The live tab shows the active task as a plain card (title, the file the
 /// agent is in, status pills) above a timeline of its recent edits; every edit and task is
 /// a clickable `ListItem`.
 ///
-/// Built only on public externs and node kinds: any plugin can read
-/// `editor.agent_activity_json` and call `editor.agent_control` and `editor.switch_project`
-/// the same way.
+/// Multi-provider threads (`editor.agent_threads_json`) enrich the view when the host
+/// tracks them: the live card gains provider, model, and worktree-branch pills and the
+/// latest turn, a "Needs approval" section lists pending approvals with Approve and Deny
+/// buttons, and the summary line counts them. The providers tab lists the detected
+/// providers (`editor.agent_providers_json`) with their terms-of-service-safe lane
+/// (`Official CLI`, `Open ACP`, `Official API`, `Local`), availability, and models;
+/// providers on any other lane are never shown. Without threads or providers the panel
+/// looks exactly as before.
 ///
-/// Capabilities: reads coding-agent activity; writes through `editor.agent_control`,
-/// `editor.switch_project`, `editor.jump_to`, and `editor.set_status`.
+/// Built only on public externs and node kinds: any plugin can read
+/// `editor.agent_activity_json`, `editor.agent_threads_json`, and
+/// `editor.agent_providers_json` and call `editor.agent_control` and
+/// `editor.switch_project` the same way.
+///
+/// Capabilities: reads coding-agent activity, threads, and providers; writes through
+/// `editor.agent_control`, `editor.switch_project`, `editor.jump_to`, and
+/// `editor.set_status`.
 
 /// Upper bounds for rendered tasks, edits, and log lines.
 const MAX_TASKS = 40
@@ -39,6 +58,11 @@ const MAX_SUMMARY = 64
 /// file name and line always survive (`…/config.rs:32`).
 const MAX_ROW_PATH = 28
 const MAX_LOG_LINE = 120
+/// Upper bounds for rendered providers, models per provider, and pending approvals.
+const MAX_PROVIDERS = 16
+const MAX_MODELS = 4
+const MAX_APPROVALS = 8
+const MAX_TURN_TEXT = 72
 
 record StudioState {
     tab: String,
@@ -47,7 +71,7 @@ record StudioState {
 // --- State ------------------------------------------------------------------------------
 
 fn is_tab(t: String) -> Bool {
-    t == "live" || t == "tasks" || t == "edits" || t == "log"
+    t == "live" || t == "tasks" || t == "edits" || t == "log" || t == "providers"
 }
 
 fn default_state() -> StudioState {
@@ -98,6 +122,9 @@ fn apply_action(st: StudioState, a: editor.Action) -> editor.StateEnvelope {
         },
         "agent:new_task" => new_task(a.text_arg),
         "agent:stop" => stop(a.text_arg),
+        "agent:approve" => answer_approval(a.text_arg, a.int_arg, true),
+        "agent:deny" => answer_approval(a.text_arg, a.int_arg, false),
+        "agent:approval" => select_approval(a.text_arg, a.int_arg),
         _ => {},
     }
     encode(st)
@@ -156,7 +183,133 @@ fn stop(id: String) {
     status(if ok { "Stopping " + short(task.title, MAX_TITLE) + "…" } else { "Could not stop " + short(task.title, MAX_TITLE) })
 }
 
+/// The pending approval `index` of the thread named by `id` (a thread id or task id).
+fn find_approval(id: String, index: Int) -> Option<ThreadApproval> {
+    let Some(th) = find_thread(host_threads(), id) else {
+        return None
+    }
+    let at = index.max(0)
+    match th.pending_approvals.get(at) {
+        Some(ap) => Some(ThreadApproval(thread: th, approval: ap, index: at)),
+        None => None,
+    }
+}
+
+/// Prefix of the `text_arg` of every approval action.
+const APPROVAL_PREFIX = "approval:"
+
+fn answer_approval(target: String, index: Int, approve: Bool) {
+    let Some(id) = target.strip_prefix(APPROVAL_PREFIX) else {
+        status("Move the cursor to an approval to answer it")
+        return
+    }
+    let Some(found) = find_approval(id, index) else {
+        status("Nothing is waiting for approval there")
+        return
+    }
+    let what = one_line(found.approval.summary, MAX_TITLE)
+    let action = if approve { "approve" } else { "reject" }
+    let ok = editor.agent_control(action, control_id(found.thread), found.approval.id)
+    if !ok {
+        status(if approve { "Could not approve " } else { "Could not deny " } + what)
+    } else {
+        status(if approve { "Approved: " } else { "Denied: " } + what)
+    }
+}
+
+fn select_approval(target: String, index: Int) {
+    let id = target.strip_prefix(APPROVAL_PREFIX).unwrap_or(target)
+    let Some(found) = find_approval(id, index) else {
+        status("Nothing is waiting for approval there")
+        return
+    }
+    let detail = one_line(found.approval.detail, MAX_SUMMARY)
+    status("Press a to approve or d to deny" + if detail.is_empty() { "" } else { ": " + detail })
+}
+
 // --- Data -------------------------------------------------------------------------------
+
+/// A pending approval with the thread it belongs to.
+record ThreadApproval {
+    thread: editor.AgentThread,
+    approval: editor.AgentApproval,
+    /// Position of `approval` in `thread.pending_approvals`.
+    index: Int,
+}
+
+fn no_threads() -> editor.AgentThreads {
+    editor.AgentThreads(active_thread_id: "", threads: [])
+}
+
+/// The host's threads; an empty, `{}`, or undecodable payload means none.
+fn host_threads() -> editor.AgentThreads {
+    let raw = editor.agent_threads_json()
+    if raw.trim().is_empty() {
+        return no_threads()
+    }
+    let parsed: Result<editor.AgentThreads, String> = raw.parse_json()
+    parsed.unwrap_or(no_threads())
+}
+
+/// The host's providers; an empty or undecodable payload means none.
+fn host_providers() -> List<editor.AgentProvider> {
+    let raw = editor.agent_providers_json()
+    if raw.trim().is_empty() {
+        return []
+    }
+    let parsed: Result<List<editor.AgentProvider>, String> = raw.parse_json()
+    parsed.unwrap_or([])
+}
+
+/// The thread whose id or task id is `id`.
+fn find_thread(th: editor.AgentThreads, id: String) -> Option<editor.AgentThread> {
+    if id.is_empty() {
+        return None
+    }
+    match th.threads.find(|x| x.id == id) {
+        Some(x) => Some(x),
+        None => th.threads.find(|x| x.task_id == id),
+    }
+}
+
+/// The thread of task `t`: the one linked by `task_id`, else one with the same id.
+fn thread_of(th: editor.AgentThreads, t: editor.AgentTask) -> Option<editor.AgentThread> {
+    if t.id.is_empty() {
+        return None
+    }
+    match th.threads.find(|x| x.task_id == t.id) {
+        Some(x) => Some(x),
+        None => th.threads.find(|x| x.id == t.id),
+    }
+}
+
+/// The id `editor.agent_control` expects for a thread: its task id when linked.
+fn control_id(x: editor.AgentThread) -> String {
+    if x.task_id.is_empty() { x.id } else { x.task_id }
+}
+
+/// Pending approvals across threads, the focused thread first, at most `MAX_APPROVALS`.
+fn pending_approvals(th: editor.AgentThreads) -> List<ThreadApproval> {
+    let ordered = th.threads.sort_by_key(|x| if x.id == th.active_thread_id { "0" } else { "1" })
+    let mut out: List<ThreadApproval> = []
+    for x in ordered {
+        for k, ap in x.pending_approvals {
+            if out.len() < MAX_APPROVALS {
+                out.push(ThreadApproval(thread: x, approval: ap, index: k))
+            }
+        }
+    }
+    out
+}
+
+fn approval_count(th: editor.AgentThreads) -> Int {
+    th.threads.fold(0, |acc, x| acc + x.pending_approvals.len())
+}
+
+/// Lanes a provider may be reached through without breaking its terms of service.
+fn is_safe_lane(lane: String) -> Bool {
+    lane == "Official CLI" || lane == "Open ACP" || lane == "Official API" || lane == "Local"
+}
 
 fn no_activity() -> editor.AgentActivity {
     editor.AgentActivity(follow_enabled: false, active_task_id: "", tasks: [])
@@ -297,6 +450,7 @@ fn tab_label(tab: String) -> String {
         "tasks" => "Tasks",
         "edits" => "Edits",
         "log" => "Log",
+        "providers" => "Providers",
         _ => "Live",
     }
 }
@@ -323,6 +477,53 @@ fn muted(id: String, text: String) -> editor.UiNode {
 /// The one-line summary: `1 running · 1 waiting · 1 done`.
 fn stat_text(running: Int, waiting: Int, done: Int) -> String {
     running.to_string() + " running · " + waiting.to_string() + " waiting · " + done.to_string() + " done"
+}
+
+/// The summary with the pending-approval count appended when there is any.
+fn stat_with_approvals(running: Int, waiting: Int, done: Int, approvals: Int) -> String {
+    let base = stat_text(running, waiting, done)
+    if approvals <= 0 {
+        base
+    } else {
+        base + " · " + approvals.to_string() + if approvals == 1 { " approval" } else { " approvals" }
+    }
+}
+
+fn lane_face(lane: String) -> editor.Face {
+    match lane {
+        "Official CLI" => editor.Face::Accent,
+        "Open ACP" => editor.Face::Keyword,
+        "Official API" => editor.Face::Heading,
+        "Local" => editor.Face::Success,
+        _ => editor.Face::Muted,
+    }
+}
+
+fn provider_status_label(p: editor.AgentProvider) -> String {
+    match p.status {
+        "ready" => "ready",
+        "signed_out" => "signed out",
+        "missing" => "not installed",
+        "error" => "error",
+        _ => if p.available { "ready" } else { "unavailable" },
+    }
+}
+
+/// `a, b, c +2` for at most `MAX_MODELS` models, each shortened.
+fn models_text(models: List<String>) -> String {
+    let shown = models.slice(0, MAX_MODELS).map(|m| short(m, 28)).join(", ")
+    let more = models.len() - MAX_MODELS
+    if more > 0 { shown + " +" + more.to_string() } else { shown }
+}
+
+fn turn_text(turn: editor.AgentTurn) -> String {
+    let tools = turn.tool_calls.len()
+    let suffix = if tools == 0 { "" } else if tools == 1 { " · 1 tool" } else { " · " + tools.to_string() + " tools" }
+    one_line(turn.role + ": " + turn.text, MAX_TURN_TEXT) + suffix
+}
+
+fn approval_action(name: String, x: ThreadApproval) -> editor.Action {
+    editor.Action(name: name, int_arg: x.index, text_arg: APPROVAL_PREFIX + x.thread.id)
 }
 
 /// Icon name of a task by its status.
@@ -379,7 +580,7 @@ fn close_section(o: Out, sec: Int, kids: List<Int>) -> Out {
     out
 }
 
-fn live(o: Out, a: editor.AgentActivity) -> Out {
+fn live(o: Out, a: editor.AgentActivity, th: editor.AgentThreads) -> Out {
     let mut out = o
     let Some(t) = active_task(a) else {
         out = push_root(out, empty("agent.live.empty", "bot", "No agent is working right now", "Pick a task on the Tasks tab to follow it"))
@@ -390,12 +591,13 @@ fn live(o: Out, a: editor.AgentActivity) -> Out {
     // The active-task card: the title, the file the agent is in, then project, status,
     // diff, and agent as pills. A plain section, so nothing tilts or glows at rest.
     let card = out.nodes.len()
+    let mut card_kids = [card + 1, card + 2]
     out = push_root(out, editor.UiNode(
         id: "agent.active",
         kind: editor.NodeKind::Section,
         text: title_of(t),
         face: editor.Face::Heading,
-        children: [card + 1, card + 2],
+        children: card_kids,
     ))
     out.nodes.push(if t.active_file.is_empty() {
         editor.UiNode(
@@ -424,6 +626,42 @@ fn live(o: Out, a: editor.AgentActivity) -> Out {
     out.nodes.push(badge("agent.live.agent", short(t.agent, 16), editor.Face::Muted))
     out.lines.push(editor.GenLine(..styled("▸ " + title_of(t), status_face(t.status)), section: "live", action: Some(focus_action(t))))
     out.lines.push(editor.GenLine(text: "  " + project_name(t) + " · " + t.status + " · " + here, depth: 1, section: "live"))
+    if let Some(x) = thread_of(th, t) {
+        // Thread metadata: provider, model, and worktree branch pills, then the last turn.
+        let mut pills: List<editor.UiNode> = []
+        let mut meta: List<String> = []
+        if !x.provider.is_empty() {
+            pills.push(badge("agent.live.provider", short(x.provider, 20), editor.Face::Accent))
+            meta.push(short(x.provider, 20))
+        }
+        if !x.model.is_empty() {
+            pills.push(badge("agent.live.model", short(x.model, 28), editor.Face::Muted))
+            meta.push(short(x.model, 28))
+        }
+        if !x.branch.is_empty() {
+            pills.push(badge("agent.live.branch", "⎇ " + short(x.branch, 32), editor.Face::Keyword))
+            meta.push("⎇ " + short(x.branch, 32))
+        }
+        if !pills.is_empty() {
+            let row = out.nodes.len()
+            card_kids.push(row)
+            let mut kids: List<Int> = []
+            for i, _ in pills {
+                kids.push(row + 1 + i)
+            }
+            out.nodes.push(editor.UiNode(id: "agent.live.thread", kind: editor.NodeKind::Row, children: kids))
+            for pill in pills {
+                out.nodes.push(pill)
+            }
+            out.lines.push(editor.GenLine(text: "  " + meta.join(" · "), depth: 1, section: "live"))
+        }
+        if let Some(turn) = x.turns.last() {
+            card_kids.push(out.nodes.len())
+            out.nodes.push(editor.UiNode(id: "agent.live.turn", kind: editor.NodeKind::Text, text: turn_text(turn), face: editor.Face::Muted))
+            out.lines.push(styled("  " + turn_text(turn), editor.Face::Muted))
+        }
+        out = close_section(out, card, card_kids)
+    }
     if !t.active_file.is_empty() {
         out.lines.push(editor.GenLine(
             ..styled("  Following: " + here, editor.Face::Accent),
@@ -432,6 +670,8 @@ fn live(o: Out, a: editor.AgentActivity) -> Out {
             action: Some(jump_action(t.active_file, t.active_line)),
         ))
     }
+
+    out = approvals(out, th)
 
     let edits = t.recent_edits.slice(0, MAX_LIVE_EDITS)
     if !edits.is_empty() {
@@ -448,7 +688,122 @@ fn live(o: Out, a: editor.AgentActivity) -> Out {
     out
 }
 
-fn tasks(o: Out, a: editor.AgentActivity, active_id: String) -> Out {
+/// "Needs approval": each pending approval with Approve and Deny buttons. Clicking the
+/// row only selects it, so nothing is approved by accident.
+fn approvals(o: Out, th: editor.AgentThreads) -> Out {
+    let mut out = o
+    let pending = pending_approvals(th)
+    if pending.is_empty() {
+        return out
+    }
+    let sec = out.nodes.len()
+    out = push_root(out, editor.UiNode(id: "agent.approvals", kind: editor.NodeKind::Section, text: "Needs approval", detail: approval_count(th).to_string(), face: editor.Face::Warning))
+    out.lines.push(editor.GenLine(..styled("Needs approval", editor.Face::Warning), section: "approvals"))
+    let mut kids: List<Int> = []
+    for i, x in pending {
+        let id = "agent.approval." + i.to_string()
+        let label = one_line(if x.approval.summary.trim().is_empty() { "(approval)" } else { x.approval.summary }, MAX_TITLE)
+        let where_ = if x.thread.project.is_empty() { short(x.thread.title, 24) } else { short(x.thread.project, 24) }
+        kids.push(out.nodes.len())
+        out.nodes.push(editor.UiNode(
+            id: id,
+            kind: editor.NodeKind::ListItem,
+            text: label,
+            detail: if x.approval.kind.is_empty() { where_ } else { x.approval.kind + " · " + where_ },
+            icon: "shield-alert",
+            face: editor.Face::Warning,
+            action: Some(approval_action("agent:approval", x)),
+        ))
+        let row = out.nodes.len()
+        kids.push(row)
+        out.nodes.push(editor.UiNode(id: id + ".actions", kind: editor.NodeKind::Row, children: [row + 1, row + 2]))
+        out.nodes.push(editor.UiNode(id: id + ".approve", kind: editor.NodeKind::Button, text: "Approve", detail: "a", face: editor.Face::Success, action: Some(approval_action("agent:approve", x))))
+        out.nodes.push(editor.UiNode(id: id + ".deny", kind: editor.NodeKind::Button, text: "Deny", detail: "d", face: editor.Face::Error, action: Some(approval_action("agent:deny", x))))
+        let tag = "[" + (if x.approval.kind.is_empty() { "approval" } else { x.approval.kind }) + "]"
+        out.lines.push(editor.GenLine(
+            text: "  " + tag + " " + label + "  (" + where_ + ")",
+            spans: [editor.Span(start: 2, end: 2 + tag.byte_len(), face: editor.Face::Warning)],
+            depth: 1,
+            section: "approvals",
+            action: Some(approval_action("agent:approval", x)),
+        ))
+    }
+    close_section(out, sec, kids)
+}
+
+/// The providers tab: each detected provider on a terms-of-service-safe lane with its lane
+/// pill, availability, and models.
+fn providers(o: Out, all: List<editor.AgentProvider>) -> Out {
+    let mut out = o
+    let safe = all.filter(|p| is_safe_lane(p.lane))
+    let hidden = all.len() - safe.len()
+    if safe.is_empty() {
+        out = push_root(out, empty("agent.providers.empty", "plug", "No agent providers detected", "Install an official CLI such as claude or codex, or run a local model"))
+        out.lines.push(styled("  No agent providers detected", editor.Face::Muted))
+    } else {
+        let shown = safe.slice(0, MAX_PROVIDERS)
+        let ready = safe.filter(|p| p.available).len()
+        let sec = out.nodes.len()
+        out = push_root(out, editor.UiNode(id: "agent.providers", kind: editor.NodeKind::Section, text: "Providers", detail: ready.to_string() + " of " + safe.len().to_string() + " ready"))
+        out.lines.push(editor.GenLine(..styled("Providers", editor.Face::Heading), section: "providers"))
+        let mut kids: List<Int> = []
+        for i, p in shown {
+            let id = "agent.provider." + i.to_string()
+            let name = short(if p.name.trim().is_empty() { p.id } else { p.name }, 32)
+            let label = provider_status_label(p)
+            kids.push(out.nodes.len())
+            out.nodes.push(editor.UiNode(
+                id: id,
+                kind: editor.NodeKind::ListItem,
+                text: name,
+                detail: label,
+                icon: if p.available { "check" } else { "x" },
+                face: if p.available { editor.Face::Success } else { editor.Face::Muted },
+                active: p.available,
+            ))
+            let row = out.nodes.len()
+            kids.push(row)
+            let model = if !p.default_model.is_empty() { p.default_model } else { p.models.first().unwrap_or("") }
+            let mut pills = [badge(id + ".lane", p.lane, lane_face(p.lane))]
+            if !model.is_empty() {
+                pills.push(badge(id + ".model", short(model, 28), editor.Face::Muted))
+            }
+            let mut pill_ids: List<Int> = []
+            for k, _ in pills {
+                pill_ids.push(row + 1 + k)
+            }
+            out.nodes.push(editor.UiNode(id: id + ".badges", kind: editor.NodeKind::Row, children: pill_ids))
+            for pill in pills {
+                out.nodes.push(pill)
+            }
+            let lane_tag = "[" + p.lane + "]"
+            let head = "  " + (if p.available { "✓ " } else { "✗ " }) + name + "  "
+            out.lines.push(editor.GenLine(
+                text: head + lane_tag + "  " + label,
+                spans: [editor.Span(start: head.byte_len(), end: head.byte_len() + lane_tag.byte_len(), face: lane_face(p.lane))],
+                depth: 1,
+                section: "providers",
+            ))
+            let models = models_text(p.models)
+            let joined = if models.is_empty() { p.detail } else if p.detail.trim().is_empty() { "Models: " + models } else { "Models: " + models + " · " + p.detail }
+            let info = one_line(joined, MAX_LOG_LINE)
+            if !info.is_empty() {
+                kids.push(out.nodes.len())
+                out.nodes.push(muted(id + ".info", info))
+                out.lines.push(editor.GenLine(..styled("    " + info, editor.Face::Muted), depth: 2, section: "providers"))
+            }
+        }
+        out = close_section(out, sec, kids)
+    }
+    if hidden > 0 {
+        let note = hidden.to_string() + (if hidden == 1 { " provider hidden" } else { " providers hidden" }) + ": not on an official or local lane"
+        out = push_root(out, muted("agent.providers.hidden", note))
+        out.lines.push(styled("  " + note, editor.Face::Muted))
+    }
+    out
+}
+
+fn tasks(o: Out, a: editor.AgentActivity, th: editor.AgentThreads, active_id: String) -> Out {
     let mut out = o
     let sorted = a.tasks.sort_by_key(|t| project_name(t) + "\u{0}" + status_rank(t.status) + t.title)
     let names = sorted.map(|t| project_name(t))
@@ -469,12 +824,17 @@ fn tasks(o: Out, a: editor.AgentActivity, active_id: String) -> Out {
             out = push_root(out, editor.UiNode(id: "agent.project." + i.to_string(), kind: editor.NodeKind::Section, text: project, detail: count.to_string()))
             out.lines.push(editor.GenLine(..styled(project, editor.Face::Heading), section: "tasks"))
         }
+        let waiting_on = match thread_of(th, t) {
+            Some(x) => x.pending_approvals.len(),
+            None => 0,
+        }
+        let pending = if waiting_on == 0 { "" } else if waiting_on == 1 { " · 1 approval" } else { " · " + waiting_on.to_string() + " approvals" }
         kids.push(out.nodes.len())
         out.nodes.push(editor.UiNode(
             id: "agent.task." + i.to_string(),
             kind: editor.NodeKind::ListItem,
             text: title_of(t),
-            detail: diffstat(added(t), removed(t)),
+            detail: diffstat(added(t), removed(t)) + pending,
             icon: status_icon(t.status),
             active: t.id == active_id,
             face: status_face(t.status),
@@ -568,6 +928,7 @@ fn log(o: Out, a: editor.AgentActivity) -> Out {
 pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
     let st = decode(state)
     let a = host_activity()
+    let th = host_threads()
     let running = a.tasks.filter(|t| t.status == "running").len()
     let waiting = a.tasks.filter(|t| t.status == "waiting").len()
     let done = a.tasks.filter(|t| t.status == "done").len()
@@ -579,12 +940,13 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
 
     let nodes = [
         editor.UiNode(id: "agent.header", kind: editor.NodeKind::Header, text: "Agent Studio", face: editor.Face::Accent),
-        editor.UiNode(id: "agent.tabs", kind: editor.NodeKind::Row, children: [2, 3, 4, 5]),
+        editor.UiNode(id: "agent.tabs", kind: editor.NodeKind::Row, children: [2, 3, 4, 5, 6]),
         tab_button("live", st.tab),
         tab_button("tasks", st.tab),
         tab_button("edits", st.tab),
         tab_button("log", st.tab),
-        editor.UiNode(id: "agent.controls", kind: editor.NodeKind::Row, children: [7, 8]),
+        tab_button("providers", st.tab),
+        editor.UiNode(id: "agent.controls", kind: editor.NodeKind::Row, children: [8, 9]),
         editor.UiNode(
             id: "agent.follow",
             kind: editor.NodeKind::Button,
@@ -602,11 +964,13 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
             face: editor.Face::Accent,
             action: Some(editor.Action(name: "agent:new_task", int_arg: 1)),
         ),
-        editor.UiNode(id: "agent.stat", kind: editor.NodeKind::StatLine, text: stat_text(running, waiting, done), face: editor.Face::Muted),
+        editor.UiNode(id: "agent.stat", kind: editor.NodeKind::StatLine, text: stat_with_approvals(running, waiting, done, approval_count(th)), face: editor.Face::Muted),
     ]
     let head = "Agent Studio: " + tab_label(st.tab) + "    Follow " + follow
-    let mut out = Out(nodes: nodes, roots: [0, 1, 6, 9], lines: [styled(head, editor.Face::Heading)])
-    if a.tasks.is_empty() {
+    let mut out = Out(nodes: nodes, roots: [0, 1, 7, 10], lines: [styled(head, editor.Face::Heading)])
+    if st.tab == "providers" {
+        out = providers(out, host_providers())
+    } else if a.tasks.is_empty() {
         out = push_root(out, editor.UiNode(
             ..empty("agent.empty", "bot", "No agent tasks yet", "Start one with + Run Task"),
             action: Some(editor.Action(name: "agent:new_task", int_arg: 1)),
@@ -614,10 +978,10 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
         out.lines.push(styled("  No agent tasks yet. Press n to run one.", editor.Face::Muted))
     } else {
         out = match st.tab {
-            "tasks" => tasks(out, a, active_id),
+            "tasks" => tasks(out, a, th, active_id),
             "edits" => edits(out, a),
             "log" => log(out, a),
-            _ => live(out, a),
+            _ => live(out, a, th),
         }
     }
 
@@ -634,6 +998,9 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
             "2": editor.Action(name: "agent:tab:tasks"),
             "3": editor.Action(name: "agent:tab:edits"),
             "4": editor.Action(name: "agent:tab:log"),
+            "5": editor.Action(name: "agent:tab:providers"),
+            "a": editor.Action(name: "agent:approve"),
+            "d": editor.Action(name: "agent:deny"),
         ],
     )
 }
@@ -762,6 +1129,7 @@ fn well_formed(v: editor.PluginView) -> Bool {
 }
 
 test "the live tab shows a crisp card for the active task" {
+    mock editor.agent_threads_json = || ""
     mock editor.agent_activity_json = || ACTIVITY
     let v = view(init())
     // A plain titled section: no hero card, so nothing tilts at rest.
@@ -786,6 +1154,7 @@ test "the live tab shows a crisp card for the active task" {
 }
 
 test "one quiet line replaces the three metric tiles" {
+    mock editor.agent_threads_json = || ""
     mock editor.agent_activity_json = || ACTIVITY
     let v = view(init())
     assert_eq(node(v, "agent.stat").kind, editor.NodeKind::StatLine)
@@ -796,6 +1165,7 @@ test "one quiet line replaces the three metric tiles" {
 }
 
 test "recent edits form a clickable timeline" {
+    mock editor.agent_threads_json = || ""
     mock editor.agent_activity_json = || ACTIVITY
     let v = view(init())
     let edits = v.panel.nodes.filter(|n| n.id.starts_with("agent.live.edit."))
@@ -823,6 +1193,7 @@ test "edit rows cut long paths from the front and keep the file name and line" {
 }
 
 test "an active task without a file says so in the card" {
+    mock editor.agent_threads_json = || ""
     mock editor.agent_activity_json = || r#"{"follow_enabled":false,"active_task_id":"t3","tasks":[{"id":"t3","project":"zeile","project_path":"/src/zeile","title":"Fix flaky test","agent":"claude","status":"waiting","active_file":"","active_line":0,"recent_edits":[],"log":[]}]}"#
     let v = view(init())
     let file = node(v, "agent.active.file")
@@ -835,6 +1206,7 @@ test "an active task without a file says so in the card" {
 }
 
 test "the tasks tab groups tasks by project, running first" {
+    mock editor.agent_threads_json = || ""
     mock editor.agent_activity_json = || ACTIVITY
     let v = view(encode(StudioState(tab: "tasks")))
     let sections = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Section).map(|n| n.text)
@@ -852,6 +1224,7 @@ test "the tasks tab groups tasks by project, running first" {
 }
 
 test "edits and log tabs list edits across tasks and the active log" {
+    mock editor.agent_threads_json = || ""
     mock editor.agent_activity_json = || ACTIVITY
     let e = view(encode(StudioState(tab: "edits")))
     assert_eq(node(e, "agent.edits").detail, "3")
@@ -868,6 +1241,7 @@ test "edits and log tabs list edits across tasks and the active log" {
 }
 
 test "no tasks renders an empty state and follow ON when enabled" {
+    mock editor.agent_threads_json = || ""
     mock editor.agent_activity_json = || r#"{"follow_enabled":true,"active_task_id":"","tasks":[]}"#
     let v = view(init())
     let none = node(v, "agent.empty")
@@ -905,6 +1279,7 @@ fn busy(n: Int) -> String {
 }
 
 test "large task boards are capped" {
+    mock editor.agent_threads_json = || ""
     mock editor.agent_activity_json = || busy(60)
     let t = view(encode(StudioState(tab: "tasks")))
     assert_eq(t.panel.nodes.filter(|n| n.id.starts_with("agent.task.") && n.kind == editor.NodeKind::ListItem).len(), MAX_TASKS)
@@ -913,4 +1288,274 @@ test "large task boards are capped" {
     let e = view(encode(StudioState(tab: "edits")))
     assert_eq(e.lines.filter(|l| l.section == "edits").len(), MAX_EDITS)
     assert_eq(node(e, "agent.edits.more").text, "… 200 more edits")
+}
+
+// --- Multi-provider threads and providers -------------------------------------------------
+
+const THREADS = r#"{
+    "active_thread_id": "th2",
+    "threads": [
+        {
+            "id": "th9", "task_id": "", "title": "Explore repo", "project": "hub", "project_path": "/src/hub",
+            "provider": "codex", "model": "gpt-sol", "status": "waiting", "branch": "", "worktree": "",
+            "turns": [],
+            "pending_approvals": [
+                {"id": "ap7", "kind": "network", "summary": "Fetch crates.io index", "detail": "https://index.crates.io"},
+                {"id": "ap8", "kind": "edit", "summary": "Edit README.md", "detail": "README.md"}
+            ]
+        },
+        {
+            "id": "th2", "task_id": "t2", "title": "Add wrapped stats", "project": "zeile", "project_path": "/src/zeile",
+            "provider": "claude", "model": "claude-opus-5-5", "status": "running",
+            "branch": "agent/wrapped-stats", "worktree": "/src/zeile-wt/wrapped",
+            "turns": [
+                {"id": "u1", "role": "user", "text": "Add wrapped stats", "tool_calls": []},
+                {"id": "a1", "role": "assistant", "text": "Running the test suite\nnow", "tool_calls": [
+                    {"id": "c1", "name": "bash", "status": "running", "summary": "cargo test", "path": ""},
+                    {"id": "c2", "name": "edit", "status": "done", "summary": "stats", "path": "src/stats.rs"}
+                ]}
+            ],
+            "pending_approvals": [
+                {"id": "ap1", "kind": "command", "summary": "Run cargo test --workspace", "detail": "cargo test --workspace"}
+            ]
+        }
+    ]
+}"#
+
+const PROVIDERS = r#"[
+    {"id": "claude", "name": "Claude Code", "lane": "Official CLI", "available": true, "status": "ready", "version": "2.1.0",
+     "models": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"], "default_model": "claude-opus-5-5", "detail": "signed in"},
+    {"id": "gemini", "name": "Gemini CLI", "lane": "Open ACP", "available": false, "status": "signed_out", "version": "",
+     "models": [], "default_model": "", "detail": "run gemini to sign in"},
+    {"id": "ollama", "name": "", "lane": "Local", "available": true, "status": "ready", "version": "0.9",
+     "models": ["qwen3", "llama4", "mistral", "phi5", "gemma4", "deepseek"], "default_model": "", "detail": ""},
+    {"id": "scraper", "name": "Web Session Proxy", "lane": "Browser session", "available": true, "status": "ready", "version": "",
+     "models": ["x"], "default_model": "", "detail": ""}
+]"#
+
+fn act(name: String, index: Int, text: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name: name, int_arg: index, text_arg: text))
+}
+
+fn ids(v: editor.PluginView, parent: String) -> List<String> {
+    node(v, parent).children.map(|i| v.panel.nodes[i].id)
+}
+
+fn texts(v: editor.PluginView, parent: String) -> List<String> {
+    node(v, parent).children.map(|i| v.panel.nodes[i].text)
+}
+
+test "the providers tab is a tab and old states still decode" {
+    mock editor.agent_activity_json = || ACTIVITY
+    mock editor.agent_threads_json = || ""
+    mock editor.agent_providers_json = || PROVIDERS
+    let p = update(init(), ev("agent:tab:providers"))
+    assert_eq(decode(p).tab, "providers")
+    assert_eq(decode(editor.StateEnvelope(version: 1, json: r#"{"tab":"edits"}"#)).tab, "edits")
+    assert_eq(tab_label("providers"), "Providers")
+    let v = view(p)
+    assert_eq(texts(v, "agent.tabs"), ["Live", "Tasks", "Edits", "Log", "Providers"])
+    assert(node(v, "agent.tab.providers").active)
+    assert_eq(node(v, "agent.tab.providers").action, Some(editor.Action(name: "agent:tab:providers")))
+    assert_eq(v.keys.get("5"), Some(editor.Action(name: "agent:tab:providers")))
+    assert_eq(v.panel.roots.slice(0, 4).map(|i| v.panel.nodes[i].id), ["agent.header", "agent.tabs", "agent.controls", "agent.stat"])
+}
+
+test "the providers tab lists only terms-of-service-safe providers with lane, status, and models" {
+    mock editor.agent_activity_json = || ACTIVITY
+    mock editor.agent_threads_json = || ""
+    mock editor.agent_providers_json = || PROVIDERS
+    let v = view(encode(StudioState(tab: "providers")))
+    let sec = node(v, "agent.providers")
+    assert_eq(sec.kind, editor.NodeKind::Section)
+    assert_eq(sec.detail, "2 of 3 ready")
+    let items = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::ListItem && n.id.starts_with("agent.provider."))
+    assert_eq(items.map(|n| n.text), ["Claude Code", "Gemini CLI", "ollama"])
+    assert_eq(items.map(|n| n.detail), ["ready", "signed out", "ready"])
+    assert_eq(items.map(|n| n.icon), ["check", "x", "check"])
+    assert_eq(items.map(|n| n.face), [editor.Face::Success, editor.Face::Muted, editor.Face::Success])
+    let lanes = v.panel.nodes.filter(|n| n.id.ends_with(".lane"))
+    assert_eq(lanes.map(|n| n.text), ["Official CLI", "Open ACP", "Local"])
+    assert_eq(lanes.map(|n| n.face), [editor.Face::Accent, editor.Face::Keyword, editor.Face::Success])
+    assert(lanes.all(|n| n.kind == editor.NodeKind::Badge))
+    assert_eq(texts(v, "agent.provider.0.badges"), ["Official CLI", "claude-opus-5-5"])
+    assert_eq(texts(v, "agent.provider.1.badges"), ["Open ACP"])
+    assert_eq(texts(v, "agent.provider.2.badges"), ["Local", "qwen3"])
+    assert_eq(node(v, "agent.provider.0.info").text, "Models: claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5 · signed in")
+    assert_eq(node(v, "agent.provider.1.info").text, "run gemini to sign in")
+    assert_eq(node(v, "agent.provider.2.info").text, "Models: qwen3, llama4, mistral, phi5 +2")
+    // A provider on any other lane is never shown, only counted.
+    assert_eq(node(v, "agent.providers.hidden").text, "1 provider hidden: not on an official or local lane")
+    assert(!v.panel.nodes.any(|n| n.text.contains("Web Session Proxy") || n.text.contains("Browser session")))
+    assert(!v.lines.any(|l| l.text.contains("Web Session Proxy")))
+    let lines = v.lines.filter(|l| l.section == "providers").map(|l| l.text)
+    assert_eq(lines[1], "  ✓ Claude Code  [Official CLI]  ready")
+    assert_eq(lines[3], "  ✗ Gemini CLI  [Open ACP]  signed out")
+    assert(well_formed(v))
+}
+
+test "the providers tab works without tasks and shows an empty state without providers" {
+    mock editor.agent_activity_json = || r#"{"follow_enabled":false,"active_task_id":"","tasks":[]}"#
+    mock editor.agent_threads_json = || ""
+    mock editor.agent_providers_json = || "[]"
+    let v = view(encode(StudioState(tab: "providers")))
+    let none = node(v, "agent.providers.empty")
+    assert_eq(none.kind, editor.NodeKind::Empty)
+    assert_eq(none.text, "No agent providers detected")
+    assert_eq(v.panel.nodes.filter(|n| n.id == "agent.empty").len(), 0)
+    assert(well_formed(v))
+    assert_eq(host_providers(), [])
+}
+
+test "undecodable provider payloads count as none" {
+    mock editor.agent_providers_json = || "not json"
+    assert_eq(host_providers(), [])
+    assert(is_safe_lane("Official API") && is_safe_lane("Local"))
+    assert(!is_safe_lane("official cli") && !is_safe_lane(""))
+    assert_eq(models_text([]), "")
+    assert_eq(models_text(["a", "b"]), "a, b")
+}
+
+test "the live card shows provider, model, and worktree branch pills from the thread" {
+    mock editor.agent_activity_json = || ACTIVITY
+    mock editor.agent_threads_json = || THREADS
+    let v = view(init())
+    assert_eq(ids(v, "agent.active"), ["agent.active.file", "agent.live.badges", "agent.live.thread", "agent.live.turn"])
+    assert_eq(texts(v, "agent.live.thread"), ["claude", "claude-opus-5-5", "⎇ agent/wrapped-stats"])
+    assert_eq(node(v, "agent.live.provider").face, editor.Face::Accent)
+    assert_eq(node(v, "agent.live.branch").face, editor.Face::Keyword)
+    assert_eq(node(v, "agent.live.turn").text, "assistant: Running the test suite now · 2 tools")
+    // The task's own pills are unchanged.
+    assert_eq(texts(v, "agent.live.badges"), ["zeile", "running", "+31 −2", "claude"])
+    let live = v.lines.filter(|l| l.section == "live").map(|l| l.text)
+    assert(live.contains("  claude · claude-opus-5-5 · ⎇ agent/wrapped-stats"))
+    assert(well_formed(v))
+}
+
+test "a thread without metadata or turns adds nothing to the card" {
+    mock editor.agent_activity_json = || ACTIVITY
+    mock editor.agent_threads_json = || r#"{"active_thread_id":"","threads":[{"id":"t2","task_id":"","title":"","project":"","project_path":"","provider":"","model":"","status":"running","branch":"","worktree":"","turns":[],"pending_approvals":[]}]}"#
+    let v = view(init())
+    assert_eq(ids(v, "agent.active"), ["agent.active.file", "agent.live.badges"])
+    assert(well_formed(v))
+}
+
+test "pending approvals get Approve and Deny buttons and count in the summary" {
+    mock editor.agent_activity_json = || ACTIVITY
+    mock editor.agent_threads_json = || THREADS
+    let v = view(init())
+    assert_eq(node(v, "agent.stat").text, "1 running · 1 waiting · 1 done · 3 approvals")
+    let sec = node(v, "agent.approvals")
+    assert_eq(sec.text, "Needs approval")
+    assert_eq(sec.detail, "3")
+    assert_eq(sec.face, editor.Face::Warning)
+    let rows = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::ListItem && n.id.starts_with("agent.approval."))
+    // The focused thread comes first.
+    assert_eq(rows.map(|n| n.text), ["Run cargo test --workspace", "Fetch crates.io index", "Edit README.md"])
+    assert_eq(rows.map(|n| n.detail), ["command · zeile", "network · hub", "edit · hub"])
+    assert(rows.all(|n| n.face == editor.Face::Warning))
+    // Clicking a row only selects it.
+    assert_eq(rows[0].action, Some(editor.Action(name: "agent:approval", int_arg: 0, text_arg: "approval:th2")))
+    assert_eq(texts(v, "agent.approval.0.actions"), ["Approve", "Deny"])
+    assert_eq(node(v, "agent.approval.0.approve").action, Some(editor.Action(name: "agent:approve", int_arg: 0, text_arg: "approval:th2")))
+    assert_eq(node(v, "agent.approval.2.deny").action, Some(editor.Action(name: "agent:deny", int_arg: 1, text_arg: "approval:th9")))
+    assert_eq(node(v, "agent.approval.2.deny").face, editor.Face::Error)
+    let lines = v.lines.filter(|l| l.section == "approvals" && l.action.is_some())
+    assert_eq(lines.map(|l| l.text), [
+        "  [command] Run cargo test --workspace  (zeile)",
+        "  [network] Fetch crates.io index  (hub)",
+        "  [edit] Edit README.md  (hub)",
+    ])
+    assert(lines.all(|l| l.action.map(|a| a.name) == Some("agent:approval")))
+    assert(well_formed(v))
+    assert_eq(stat_with_approvals(1, 0, 0, 1), "1 running · 0 waiting · 0 done · 1 approval")
+    assert_eq(stat_with_approvals(0, 0, 0, 0), stat_text(0, 0, 0))
+}
+
+test "approving and denying answer through agent_control with the approval id" {
+    mock editor.agent_threads_json = || THREADS
+    mock editor.agent_control = |action, task_id, payload| {
+        assert((action == "approve" && task_id == "t2" && payload == "ap1") || (action == "reject" && task_id == "th9" && payload == "ap8"))
+        true
+    }
+    mock editor.set_status = |msg| {
+        assert(msg == "Approved: Run cargo test --workspace" || msg == "Denied: Edit README.md")
+        true
+    }
+    assert_eq(update(init(), act("agent:approve", 0, "approval:th2")), init())
+    // A task id names its thread too.
+    assert_eq(update(init(), act("agent:approve", 0, "approval:t2")), init())
+    assert_eq(update(init(), act("agent:deny", 1, "approval:th9")), init())
+}
+
+test "a refused approval says so" {
+    mock editor.agent_threads_json = || THREADS
+    mock editor.agent_control = |action, task_id, payload| false
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "Could not deny Fetch crates.io index")
+        true
+    }
+    assert_eq(update(init(), act("agent:deny", 0, "approval:th9")), init())
+}
+
+test "approval keys never answer anything but the approval under the cursor" {
+    mock editor.agent_activity_json = || ACTIVITY
+    mock editor.agent_threads_json = || THREADS
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "Move the cursor to an approval to answer it")
+        true
+    }
+    // A task line under the cursor hands its task id to `a`: no approval is answered.
+    assert_eq(update(init(), act("agent:approve", 0, "t2")), init())
+    assert_eq(update(init(), act("agent:deny", 0, "")), init())
+    let v = view(init())
+    assert_eq(v.keys.get("a"), Some(editor.Action(name: "agent:approve")))
+    assert_eq(v.keys.get("d"), Some(editor.Action(name: "agent:deny")))
+}
+
+test "unknown threads or approvals are reported, and selecting explains the keys" {
+    mock editor.agent_threads_json = || THREADS
+    mock editor.set_status = |msg| {
+        assert(msg == "Nothing is waiting for approval there" || msg == "Press a to approve or d to deny: cargo test --workspace")
+        true
+    }
+    assert_eq(update(init(), act("agent:approve", 0, "approval:nope")), init())
+    assert_eq(update(init(), act("agent:approve", 5, "approval:th2")), init())
+    assert_eq(update(init(), act("agent:approval", 0, "approval:th2")), init())
+}
+
+test "the tasks tab marks tasks that wait on approvals" {
+    mock editor.agent_activity_json = || ACTIVITY
+    mock editor.agent_threads_json = || THREADS
+    let v = view(encode(StudioState(tab: "tasks")))
+    let tasks = v.panel.nodes.filter(|n| n.id.starts_with("agent.task.") && n.kind == editor.NodeKind::ListItem)
+    assert_eq(tasks.map(|n| n.detail), ["+4 −1", "+31 −2 · 1 approval", "+0 −0"])
+    assert(well_formed(v))
+}
+
+/// The live view looks exactly as it does without any thread support.
+fn classic(v: editor.PluginView) -> Bool {
+    let card = ids(v, "agent.active") == ["agent.active.file", "agent.live.badges"]
+    let stat = node(v, "agent.stat").text == "1 running · 1 waiting · 1 done"
+    let quiet = v.panel.nodes.filter(|n| n.id == "agent.approvals").len() == 0
+    card && stat && quiet && well_formed(v)
+}
+
+test "an empty-object thread payload keeps the classic panel" {
+    mock editor.agent_activity_json = || ACTIVITY
+    mock editor.agent_threads_json = || "{}"
+    assert(classic(view(init())))
+    assert_eq(host_threads(), no_threads())
+}
+
+test "a broken thread payload keeps the classic panel" {
+    mock editor.agent_activity_json = || ACTIVITY
+    mock editor.agent_threads_json = || "not json"
+    assert(classic(view(init())))
+}
+
+test "an empty thread list keeps the classic panel" {
+    mock editor.agent_activity_json = || ACTIVITY
+    mock editor.agent_threads_json = || r#"{"active_thread_id":"","threads":[]}"#
+    assert(classic(view(init())))
 }

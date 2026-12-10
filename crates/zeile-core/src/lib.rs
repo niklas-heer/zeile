@@ -6,7 +6,7 @@
 //! - [`transaction`]: change sets, transactions, tree-sitter edits, and undo.
 //! - [`workspace`]: buffers, panes, split layout, and the workspace.
 //! - [`modal`]: modes, keys, commands, keymap presets (Helix, Neovim, Emacs,
-//!   Doom), the key trace, and command execution.
+//!   Doom, VS Code, Zed), the key trace, and command execution.
 #![forbid(unsafe_code)]
 
 pub mod document;

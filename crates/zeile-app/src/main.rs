@@ -6,6 +6,7 @@
 //! subcommands (see [`cli`]). `--snap PATH --scene NAME` renders a scene headlessly
 //! (Rune's own flags); see [`scenes::SCENES`] for the names.
 
+mod agents;
 mod cli;
 mod controller;
 mod convert;

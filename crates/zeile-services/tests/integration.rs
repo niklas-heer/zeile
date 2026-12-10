@@ -959,3 +959,480 @@ fn service_hub_watcher_and_no_repo_errors() {
         assert!(e.contains("not a git repository"), "{e}");
     }
 }
+
+#[test]
+fn agent_thread_store_round_trips_updates_and_orders_projects() {
+    use zeile_services::{
+        AgentThread, AgentThreadStore, AgentThreadsSnapshot, AgentTurn, ThreadStatus,
+    };
+
+    let dir = TempDir::new("agent-store");
+    let path = dir.path().join("private/threads.db");
+    let mut thread = AgentThread {
+        id: "thread-a".into(),
+        project_name: "project-a".into(),
+        project_path: dir.path().join("project-a"),
+        worktree_path: Some(dir.path().join("project-a/.zeile-worktrees/thread-a")),
+        branch: Some("zeile/thread-a".into()),
+        provider_id: "claude".into(),
+        model: "sonnet".into(),
+        turns: vec![AgentTurn {
+            role: "user".into(),
+            text: "hello".into(),
+            ..AgentTurn::default()
+        }],
+        updated_ms: 10,
+        ..AgentThread::default()
+    };
+    let other = AgentThread {
+        id: "thread-b".into(),
+        project_name: "project-b".into(),
+        project_path: dir.path().join("project-b"),
+        updated_ms: 20,
+        ..AgentThread::default()
+    };
+    {
+        let store = AgentThreadStore::open(&path).unwrap();
+        store.upsert_thread(&thread).unwrap();
+        store.upsert_thread(&other).unwrap();
+        thread.status = ThreadStatus::Done;
+        thread.session_id = Some("session-a".into());
+        thread.updated_ms = 25;
+        store.upsert_thread(&thread).unwrap();
+    }
+    let store = AgentThreadStore::open(&path).unwrap();
+    assert_eq!(store.get_thread(&thread.id).unwrap(), Some(thread.clone()));
+    assert_eq!(
+        store.list_threads().unwrap(),
+        [thread.clone(), other.clone()]
+    );
+    let snapshot = AgentThreadsSnapshot {
+        active_thread_id: thread.id.clone(),
+        threads: vec![thread.clone(), other.clone()],
+        providers: zeile_services::discover_providers(),
+    };
+    assert_eq!(
+        AgentThreadsSnapshot::from_json(&snapshot.to_json().unwrap()).unwrap(),
+        snapshot
+    );
+    store.delete_thread(&thread.id).unwrap();
+    assert_eq!(store.get_thread(&thread.id).unwrap(), None);
+    assert_eq!(store.list_threads().unwrap(), [other]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+        assert_eq!(mode(&path), 0o600);
+    }
+}
+
+#[test]
+fn agent_worktree_uses_head_and_rejects_traversal() {
+    use zeile_services::{create_thread_worktree, remove_thread_worktree};
+
+    if !have("git") {
+        return;
+    }
+    let dir = TempDir::new("agent-worktree");
+    let repo = dir.path();
+    git(repo, &["init", "--quiet"]);
+    git(repo, &["config", "user.name", "Zeile Test"]);
+    git(repo, &["config", "user.email", "zeile@example.invalid"]);
+    git(repo, &["config", "commit.gpgsign", "false"]);
+    git(repo, &["config", "core.hooksPath", "/dev/null"]);
+    dir.write("a.txt", "from HEAD");
+    git(repo, &["add", "a.txt"]);
+    git(repo, &["commit", "--quiet", "-m", "initial"]);
+    dir.write("a.txt", "dirty primary working tree");
+
+    for invalid in ["", "../../elsewhere", "a/b", "A", "two words", "a\\b"] {
+        assert!(create_thread_worktree(repo, invalid).is_err());
+    }
+    let (path, branch) = create_thread_worktree(repo, "thread-7").unwrap();
+    assert_eq!(
+        path,
+        repo.canonicalize()
+            .unwrap()
+            .join(".zeile-worktrees/thread-7")
+    );
+    assert_eq!(branch, "zeile/thread-7");
+    assert_eq!(
+        std::fs::read_to_string(path.join("a.txt")).unwrap(),
+        "from HEAD"
+    );
+    git(
+        &path,
+        &["rev-parse", "--verify", "refs/heads/zeile/thread-7"],
+    );
+    assert!(create_thread_worktree(repo, "thread-7").is_err());
+    assert!(remove_thread_worktree(repo, &path.join("../thread-7")).is_err());
+    assert!(remove_thread_worktree(repo, repo).is_err());
+    std::fs::write(path.join("scratch.txt"), "untracked").unwrap();
+    remove_thread_worktree(repo, &path).unwrap();
+    assert!(!path.exists());
+    assert_eq!(
+        std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+        "dirty primary working tree"
+    );
+    git(
+        repo,
+        &["rev-parse", "--verify", "refs/heads/zeile/thread-7"],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_worktree_rejects_symlinked_directory_and_destination() {
+    use std::os::unix::fs::symlink;
+    use zeile_services::{create_thread_worktree, remove_thread_worktree};
+
+    let project = TempDir::new("agent-worktree-project");
+    let outside = TempDir::new("agent-worktree-outside");
+    let base = project.path().join(".zeile-worktrees");
+    symlink(outside.path(), &base).unwrap();
+    assert!(create_thread_worktree(project.path(), "unsafe").is_err());
+    assert!(remove_thread_worktree(project.path(), &base.join("unsafe")).is_err());
+    std::fs::remove_file(&base).unwrap();
+    std::fs::create_dir(&base).unwrap();
+    symlink(outside.path(), base.join("unsafe")).unwrap();
+    assert!(create_thread_worktree(project.path(), "unsafe").is_err());
+    assert!(remove_thread_worktree(project.path(), &base.join("unsafe")).is_err());
+    assert_eq!(outside.path().read_dir().unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+fn agent_script(dir: &TempDir, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    dir.write(name, &format!("#!/bin/sh\nset -eu\n{body}"));
+    let path = dir.path().join(name);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+#[cfg(unix)]
+fn wait_agent_events(
+    hub: &mut ServiceHub,
+    mut predicate: impl FnMut(&[(String, zeile_services::AgentStreamEvent)]) -> bool,
+) -> Vec<(String, zeile_services::AgentStreamEvent)> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut events = Vec::new();
+    loop {
+        events.extend(
+            hub.poll_replies()
+                .into_iter()
+                .filter_map(|reply| match reply {
+                    ServiceReply::AgentStream { thread_id, event } => Some((thread_id, event)),
+                    _ => None,
+                }),
+        );
+        if predicate(&events) {
+            return events;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for events: {events:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(unix)]
+fn terminal_event(event: &zeile_services::AgentStreamEvent) -> bool {
+    use zeile_services::AgentStreamEvent::{Completed, Failed};
+    matches!(event, Completed { .. } | Failed(_))
+}
+
+#[cfg(unix)]
+#[test]
+fn service_hub_streams_mock_clis_in_distinct_projects() {
+    use zeile_services::{AgentRunRequest, AgentStreamEvent};
+
+    let a = TempDir::new("agent-runner-a");
+    let b = TempDir::new("agent-runner-b");
+    a.write(".zeile-worktrees/a/worktree-marker", "");
+    b.write(".zeile-worktrees/a/worktree-marker", "");
+    let bin = agent_script(
+        &a,
+        "fake-claude",
+        r#"
+[ -f worktree-marker ]
+for arg do prompt="$arg"; done
+[ "$prompt" = 'literal $(touch unexpected)' ]
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"mock-session"}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"running"}}}'
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"running"},{"type":"tool_use","id":"write1","name":"Write","input":{"file_path":"a.txt"}}]}}'
+while [ ! -f continue ]; do sleep 0.02; done
+printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"write1"}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","session_id":"mock-session","duration_ms":42}'
+"#,
+    );
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wake_count = Arc::clone(&wakes);
+    let mut config = ServiceHubConfig::new(a.path());
+    config.waker = Some(Arc::new(move || {
+        wake_count.fetch_add(1, Ordering::SeqCst);
+    }));
+    let mut hub = ServiceHub::new(config);
+
+    for (id, dir) in [("a", &a), ("b", &b)] {
+        let request = AgentRunRequest {
+            thread_id: id.into(),
+            project_path: dir.path().to_path_buf(),
+            working_dir: ".zeile-worktrees/a".into(),
+            provider_id: "claude".into(),
+            prompt: "literal $(touch unexpected)".into(),
+            binary_override: Some(bin.clone()),
+            ..AgentRunRequest::default()
+        };
+        hub.start_agent_turn(request.clone()).unwrap();
+        assert!(hub.start_agent_turn(request).is_err());
+    }
+
+    let initial = wait_agent_events(&mut hub, |events| {
+        events
+            .iter()
+            .filter(
+                |(_, event)| matches!(event, AgentStreamEvent::Delta(text) if text == "running"),
+            )
+            .count()
+            == 2
+            || events.iter().any(|(_, event)| terminal_event(event))
+    });
+    assert!(
+        initial.iter().all(|(_, event)| !terminal_event(event)),
+        "{initial:?}"
+    );
+    assert_eq!(initial.iter().filter(|(_, event)| matches!(event, AgentStreamEvent::SessionId(id) if id == "mock-session")).count(), 2);
+
+    a.write(".zeile-worktrees/a/continue", "");
+    b.write(".zeile-worktrees/a/continue", "");
+    let finished = wait_agent_events(&mut hub, |events| {
+        events.iter().filter(|(_, e)| terminal_event(e)).count() == 2
+    });
+    for id in ["a", "b"] {
+        assert!(finished.iter().any(|(t, event)| t == id
+            && matches!(event, AgentStreamEvent::FileChanged(file) if file.path == "a.txt")));
+        assert!(finished.contains(&(id.into(), AgentStreamEvent::Completed { duration_ms: 42 })));
+        assert!(!hub.cancel_agent_turn(id));
+    }
+    for id in ["a", "b"] {
+        assert_eq!(
+            initial
+                .iter()
+                .chain(&finished)
+                .filter(|(t, event)| t == id
+                    && matches!(event, AgentStreamEvent::Delta(text) if text == "running"))
+                .count(),
+            1
+        );
+    }
+    assert!(wakes.load(Ordering::SeqCst) >= 2);
+    assert!(!a.path().join(".zeile-worktrees/a/unexpected").exists());
+    assert!(!b.path().join(".zeile-worktrees/a/unexpected").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn service_hub_cancels_and_reaps_agent_child() {
+    use zeile_services::{AgentRunRequest, AgentStreamEvent};
+
+    let dir = TempDir::new("agent-cancel");
+    let bin = agent_script(
+        &dir,
+        "fake-claude",
+        r#"
+printf '%s' "$$" > child-pid
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"started"}]}}'
+exec sleep 60
+"#,
+    );
+    let mut hub = ServiceHub::new(ServiceHubConfig::new(dir.path()));
+    let request = AgentRunRequest {
+        thread_id: "cancel".into(),
+        project_path: dir.path().to_path_buf(),
+        provider_id: "claude".into(),
+        binary_override: Some(bin),
+        ..AgentRunRequest::default()
+    };
+    hub.start_agent_turn(request.clone()).unwrap();
+    let events = wait_agent_events(&mut hub, |events| !events.is_empty());
+    assert_eq!(events[0].1, AgentStreamEvent::Delta("started".into()));
+    assert!(hub.cancel_agent_turn("cancel"));
+    assert!(!hub.cancel_agent_turn("cancel"));
+    let events = wait_agent_events(&mut hub, |events| {
+        events.iter().any(|(_, e)| terminal_event(e))
+    });
+    assert_eq!(
+        events.last().unwrap().1,
+        AgentStreamEvent::Failed("Agent turn cancelled".into())
+    );
+    let pid = std::fs::read_to_string(dir.path().join("child-pid")).unwrap();
+    assert!(
+        !Command::new("/bin/kill")
+            .arg("-0")
+            .arg(pid)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    hub.start_agent_turn(request).unwrap();
+    hub.shutdown();
+    assert!(hub.poll_replies().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn service_hub_runs_acp_handshake_and_waits_for_permission() {
+    use zeile_services::{AgentRunRequest, AgentStreamEvent};
+
+    let dir = TempDir::new("agent-acp");
+    let bin = agent_script(
+        &dir,
+        "fake-acp",
+        r#"
+read -r request
+case "$request" in *'"method":"initialize"'*) ;; *) exit 11 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+read -r request
+case "$request" in *'"method":"session/load"'*'"sessionId":"already-saved"'*) ;; *) exit 12 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"type":"select","category":"model","id":"model","options":[{"value":"chosen"}]}]}}'
+read -r request
+case "$request" in *'"method":"session/set_config_option"'*'"value":"chosen"'*) ;; *) exit 13 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}'
+read -r request
+case "$request" in *'"method":"session/prompt"'*'"text":"hello"'*) ;; *) exit 14 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","id":"permission-1","method":"session/request_permission","params":{"sessionId":"already-saved","toolCall":{"toolCallId":"call-id","title":"Run Git","kind":"execute","rawInput":{"command":"git status"}},"options":[{"kind":"allow_once","optionId":"allow"},{"kind":"reject_once","optionId":"deny"}]}}'
+read -r response
+case "$response" in *'"id":"permission-1"'*'"optionId":"allow"'*) ;; *) exit 15 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"already-saved","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ACP output"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+"#,
+    );
+    let mut hub = ServiceHub::new(ServiceHubConfig::new(dir.path()));
+    hub.start_agent_turn(AgentRunRequest {
+        thread_id: "acp-thread".into(),
+        project_path: dir.path().to_path_buf(),
+        provider_id: "acp".into(),
+        session_id: Some("already-saved".into()),
+        model: "chosen".into(),
+        prompt: "hello".into(),
+        binary_override: Some(bin),
+        ..AgentRunRequest::default()
+    })
+    .unwrap();
+    let events = wait_agent_events(&mut hub, |events| {
+        events.iter().any(|(_, event)| {
+            matches!(
+                event,
+                AgentStreamEvent::ApprovalRequested(_) | AgentStreamEvent::Failed(_)
+            )
+        })
+    });
+    assert_eq!(
+        events[0].1,
+        AgentStreamEvent::SessionId("already-saved".into())
+    );
+    let AgentStreamEvent::ApprovalRequested(approval) = &events[1].1 else {
+        panic!("{events:?}")
+    };
+    assert_eq!(approval.command_or_path, "git status");
+    assert!(hub.respond_agent_approval("acp-thread", "stale-id", false));
+    assert!(hub.respond_agent_approval("acp-thread", &approval.id, true));
+    let events = wait_agent_events(&mut hub, |events| {
+        events.iter().any(|(_, e)| terminal_event(e))
+    });
+    assert_eq!(events[0].1, AgentStreamEvent::Delta("ACP output".into()));
+    assert!(matches!(events[1].1, AgentStreamEvent::Completed { .. }));
+}
+
+#[cfg(unix)]
+#[test]
+fn service_hub_byok_credentials_use_only_curl_stdin() {
+    use zeile_services::{AgentRunRequest, AgentStreamEvent, AgentThread, AgentThreadStore};
+
+    const KEY: &str = "zeile-test-key-not-a-real-credential";
+    const CHILD: &str = "ZEILE_BYOK_INTEGRATION_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // Isolate the fixture environment from all other tests.
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "service_hub_byok_credentials_use_only_curl_stdin",
+            ])
+            .env(CHILD, "1")
+            .env("OPENAI_API_KEY", KEY)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(KEY));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(KEY));
+        return;
+    }
+    let dir = TempDir::new("agent-curl");
+    let bin = agent_script(
+        &dir,
+        "fake-curl",
+        r#"
+[ "$1" = -q ]
+[ "$2" = -K ]
+[ "$3" = - ]
+[ -z "${OPENAI_API_KEY-}" ]
+for arg do
+    case "$arg" in *zeile-test-key*) exit 61 ;; esac
+done
+found_key=no
+found_target=no
+while IFS= read -r line; do
+    case "$line" in
+      'header = "Authorization: Bearer zeile-test-key-not-a-real-credential"') found_key=yes ;;
+      'url = "https://api.openai.com/v1/responses"') found_target=yes ;;
+    esac
+done
+[ "$found_key" = yes ]
+[ "$found_target" = yes ]
+printf '%s\n' 'debug output zeile-test-key-not-a-real-credential' >&2
+printf '%s\n' 'data: {"type":"response.output_text.delta","delta":"echo zeile-test-key-not-a-real-credential"}' ''
+printf '%s\n' 'data: {"type":"response.completed","response":{"id":"safe-id"}}' ''
+"#,
+    );
+    let mut hub = ServiceHub::new(ServiceHubConfig::new(dir.path()));
+    hub.start_agent_turn(AgentRunRequest {
+        thread_id: "http".into(),
+        project_path: dir.path().to_path_buf(),
+        provider_id: "openai-api".into(),
+        prompt: "hello".into(),
+        binary_override: Some(bin),
+        ..AgentRunRequest::default()
+    })
+    .unwrap();
+    let events = wait_agent_events(&mut hub, |events| {
+        events.iter().any(|(_, e)| terminal_event(e))
+    });
+    assert!(
+        matches!(&events[..], [(_, AgentStreamEvent::Delta(text)), (_, AgentStreamEvent::SessionId(id)),
+        (_, AgentStreamEvent::Completed { .. })] if text == "echo [redacted]" && id == "safe-id")
+    );
+    assert!(
+        !serde_json::to_string(&zeile_services::discover_providers())
+            .unwrap()
+            .contains(KEY)
+    );
+
+    let db = dir.path().join("store/threads.db");
+    let store = AgentThreadStore::open(&db).unwrap();
+    let result = store.upsert_thread(&AgentThread {
+        id: "attempt".into(),
+        title: KEY.into(),
+        ..AgentThread::default()
+    });
+    assert!(result.is_err_and(|error| !error.contains(KEY)));
+    assert!(store.list_threads().unwrap().is_empty());
+    assert!(!String::from_utf8_lossy(&std::fs::read(db).unwrap()).contains(KEY));
+}

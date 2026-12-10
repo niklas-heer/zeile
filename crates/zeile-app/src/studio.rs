@@ -929,6 +929,7 @@ impl Controller {
         snap.stats = self.studio.stats_map();
         snap.plugins_registry_json =
             serde_json::to_string(&self.plugin_registry()).unwrap_or_else(|_| "[]".into());
+        self.fill_agent_snapshot(snap);
     }
 
     /// Installed plugins, themes, and keymaps with their live enabled state.
@@ -1586,6 +1587,10 @@ impl Controller {
         task_id: &str,
         payload: &str,
     ) -> Result<(), String> {
+        // Thread ids belong to the Agent Studio's provider threads.
+        if let Some(result) = self.agent_thread_control(action, task_id, payload) {
+            return result;
+        }
         match action {
             "follow" => {
                 self.studio.agent.follow_enabled = payload == "on";

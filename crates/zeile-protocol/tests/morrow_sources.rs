@@ -313,7 +313,7 @@ fn capability_table_covers_every_interface_extern() {
         .collect();
     let described: BTreeSet<String> = EDITOR_EXTERNS.iter().map(|c| c.name.to_owned()).collect();
     assert_eq!(declared, described);
-    assert_eq!(declared.len(), 39);
+    assert_eq!(declared.len(), 41);
 }
 
 #[test]
@@ -327,7 +327,7 @@ fn forge_externs_are_appended_after_the_existing_interface() {
         .collect();
     assert_eq!(declared[33], "plugin_manage");
     assert_eq!(
-        declared[34..],
+        declared[34..39],
         [
             "forge_list_json",
             "forge_detail_json",
@@ -552,11 +552,13 @@ fn keymap_presets_are_pure_and_cover_every_documented_name() {
     );
     let doom = eval_keymap_preset("doom").unwrap();
     assert_eq!(doom.get("space f s").map(String::as_str), Some("save"));
-    assert_eq!(builtin_keymap_preset_source("vscode"), None);
-    assert!(matches!(
-        eval_keymap_preset("vscode"),
-        Err(ProtocolError::UnknownKeymap(name)) if name == "vscode"
-    ));
+    let vscode = eval_keymap_preset("vscode").unwrap();
+    assert_eq!(vscode.get("insert:C-s").map(String::as_str), Some("save"));
+    let zed = eval_keymap_preset("zed").unwrap();
+    assert_eq!(
+        zed.get("insert:C-j").map(String::as_str),
+        Some("toggle_terminal")
+    );
 }
 
 #[test]
@@ -800,6 +802,8 @@ fn workbench_plugins_reach_exactly_their_public_externs() {
             &[
                 "editor.agent_activity_json",
                 "editor.agent_control",
+                "editor.agent_providers_json",
+                "editor.agent_threads_json",
                 "editor.jump_to",
                 "editor.set_status",
                 "editor.switch_project",
@@ -952,4 +956,85 @@ fn every_capability_kind_has_an_extern_and_new_kinds_split_reads_from_writes() {
     }
     let unique: BTreeSet<CapabilityKind> = CapabilityKind::ALL.into_iter().collect();
     assert_eq!(unique.len(), CapabilityKind::ALL.len());
+}
+
+#[test]
+fn multi_provider_agent_externs_are_appended_after_the_forge_externs() {
+    // ABI v1 stays backward-compatible: the agent provider and thread reads come after
+    // every extern that was there before, in this order.
+    let declared: Vec<&str> = EDITOR_INTERFACE_MR
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("pub extern fn "))
+        .map(|rest| rest.split('(').next().unwrap_or_default())
+        .collect();
+    assert_eq!(declared[38], "forge_checkout");
+    assert_eq!(
+        declared[39..],
+        ["agent_providers_json", "agent_threads_json"]
+    );
+    let signatures: Vec<&str> = EDITOR_INTERFACE_MR
+        .lines()
+        .filter(|l| {
+            l.starts_with("pub extern fn agent_providers_json")
+                || l.starts_with("pub extern fn agent_threads_json")
+        })
+        .collect();
+    assert_eq!(
+        signatures,
+        [
+            "pub extern fn agent_providers_json() -> String",
+            "pub extern fn agent_threads_json() -> String",
+        ]
+    );
+    // Both are reads in the existing coding-agent capability.
+    for name in ["editor.agent_providers_json", "editor.agent_threads_json"] {
+        let cap = EDITOR_EXTERNS.iter().find(|c| c.name == name).unwrap();
+        assert_eq!(cap.kind, CapabilityKind::ReadAgent, "{name}");
+        assert!(!cap.kind.is_write());
+    }
+    let agent = summary("agent_studio");
+    assert!(agent.has(CapabilityKind::ReadAgent) && agent.has(CapabilityKind::Agent));
+    assert!(
+        agent
+            .describe()
+            .join("\n")
+            .contains("list the coding-agent providers and models available on this machine")
+    );
+}
+
+const KEYMAP_CONFIG: &str = r#"
+import editor
+
+pub fn config() -> editor.EditorConfig {
+    editor.EditorConfig(keymap: "KEYMAP")
+}
+"#;
+
+#[test]
+fn configs_accept_vscode_and_zed_keymaps_and_their_aliases() {
+    for (input, canonical) in [
+        ("vscode", "vscode"),
+        ("vs-code", "vscode"),
+        ("VS-Code", "vscode"),
+        ("code", "vscode"),
+        ("zed", "zed"),
+        ("Zed", "zed"),
+        ("nvim", "neovim"),
+        ("helix", "helix"),
+    ] {
+        let config = eval_config(&KEYMAP_CONFIG.replace("KEYMAP", input))
+            .unwrap_or_else(|e| panic!("{input}: {e}"));
+        assert_eq!(config.keymap, canonical, "{input}");
+    }
+    let err = eval_config(&KEYMAP_CONFIG.replace("KEYMAP", "sublime"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unknown keymap `sublime`"), "{err}");
+    assert!(err.contains("vscode, zed"), "{err}");
+    assert!(eval_keymap_preset("vscode").is_ok());
+    assert!(eval_keymap_preset("zed").is_ok());
+    assert_eq!(
+        zeile_protocol::accepted_keymap_presets().collect::<Vec<_>>(),
+        ["helix", "neovim", "emacs", "doom", "vscode", "zed"]
+    );
 }

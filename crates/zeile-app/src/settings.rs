@@ -487,6 +487,7 @@ impl Controller {
     pub(crate) fn open_settings(&mut self, setting: Option<&str>) {
         self.close_overlay();
         self.close_git_workbench();
+        self.close_agent_studio();
         self.ws.keymap_mut().reset_pending();
         self.ensure_fonts();
         self.refresh_config_origin();

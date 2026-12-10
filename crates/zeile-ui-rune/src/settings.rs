@@ -1090,8 +1090,11 @@ fn choice(t: &Theme, v: &SettingsView, d: &SettingDescriptor, options: &[&str]) 
     seg
 }
 
-/// `helix` → `Helix`.
+/// `helix` → `Helix`, `vscode` → `VS Code`.
 fn title_case(s: &str) -> String {
+    if s == "vscode" {
+        return "VS Code".to_owned();
+    }
     let mut chars = s.chars();
     chars.next().map_or_else(String::new, |c| {
         c.to_uppercase().chain(chars).collect::<String>()
@@ -2040,6 +2043,8 @@ mod tests {
             }
         }
         assert_eq!(title_case("helix"), "Helix");
+        assert_eq!(title_case("vscode"), "VS Code");
+        assert_eq!(title_case("zed"), "Zed");
         assert_eq!(
             cycle(["a", "b"].into_iter(), "b", true).as_deref(),
             Some("a")

@@ -6,6 +6,7 @@ use rune::{Color, Cursor, Cx, Drag, El, Phase, ScrollSpec, Transition, Tx, col, 
 use zeile_core::{BufferKind, CommandId, Mode, PromptKind, Severity, SplitAxis, SplitNode};
 use zeile_protocol::PanelLayout;
 
+use crate::agent_studio::agent_studio;
 use crate::chrome::command_strip;
 use crate::git_workbench::git_workbench;
 use crate::graph::{GRAPH_PLUGIN, mini_graph_card};
@@ -87,8 +88,11 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             }
         }
     }
-    // The Git Workbench and the Config Studio replace the panes and the sidebar while open.
-    let mut full_canvas: Option<El> = if let Some(g) = s.host.git_workbench() {
+    // The Agent Studio, the Git Workbench, and the Config Studio replace the panes and the
+    // sidebar while open.
+    let mut full_canvas: Option<El> = if let Some(a) = s.host.agent_studio() {
+        Some(agent_studio(&t, a))
+    } else if let Some(g) = s.host.git_workbench() {
         Some(git_workbench(s, &t, g))
     } else {
         s.host
@@ -301,7 +305,12 @@ fn zen_body(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
                         .backdrop_blur(18.0)
                         .border(1.0, t.hairline_strong)
                         .transition(Transition::opacity())
-                        .child(mode_pill(t, ws.mode(), terminal_focused(s)))
+                        .child(mode_pill(
+                            t,
+                            ws.mode(),
+                            terminal_focused(s),
+                            ws.keymap().preset(),
+                        ))
                         .child(m),
                 ),
         );

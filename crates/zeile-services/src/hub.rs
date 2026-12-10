@@ -17,6 +17,7 @@ use std::time::Duration;
 use zeile_core::{BufferId, DocumentText, LanguageId, Revision, TreeSitterEdit, Utf16Pos};
 
 use crate::Waker;
+use crate::agent_runner::{AgentRun, AgentRunRequest, AgentStreamEvent};
 use crate::files::{DirEntryInfo, FilePreviewReply, FilePreviewWorker, list_workspace_dir};
 use crate::forge::ReviewVerdict;
 use crate::git::{
@@ -123,6 +124,11 @@ pub enum ServiceReply {
         language: LanguageId,
         server_gen: u64,
         event: LspEvent,
+    },
+    /// An update from a project thread, through its terminal event.
+    AgentStream {
+        thread_id: String,
+        event: AgentStreamEvent,
     },
     /// A service failed to start or a worker reported a problem.
     Error(String),
@@ -624,6 +630,9 @@ pub struct ServiceHub {
     forge: Option<ForgeWorker>,
     lsp: HashMap<LanguageId, LspEntry>,
     next_lsp_gen: u64,
+    agents: HashMap<String, AgentRun>,
+    agent_sink: ReplySink,
+    agent_replies: Receiver<ServiceReply>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -697,6 +706,11 @@ impl ServiceHub {
         } else {
             None
         };
+        let (agent_tx, agent_replies) = mpsc::channel();
+        let agent_sink = ReplySink {
+            tx: agent_tx,
+            waker: sink.waker.clone(),
+        };
         Self {
             root,
             next_request: AtomicU64::new(1),
@@ -712,6 +726,9 @@ impl ServiceHub {
             forge: None,
             lsp: HashMap::new(),
             next_lsp_gen: 1,
+            agents: HashMap::new(),
+            agent_sink,
+            agent_replies,
             threads,
         }
     }
@@ -1282,6 +1299,43 @@ impl ServiceHub {
         replies
     }
 
+    /// Starts a background turn and sends events through [Self::poll_replies].
+    /// Each thread may have one active turn through receipt of its terminal reply.
+    /// The caller owns transcript updates and persistence.
+    pub fn start_agent_turn(&mut self, req: AgentRunRequest) -> Result<(), String> {
+        if req.thread_id.is_empty() {
+            return Err("agent thread id cannot be empty".into());
+        }
+        let id = req.thread_id.clone();
+        if self.agents.contains_key(&id) {
+            return Err("agent thread already has a turn awaiting its terminal reply".into());
+        }
+        let thread_id = id.clone();
+        let sink = self.agent_sink.clone();
+        let run = AgentRun::start(req, move |event| {
+            sink.send(ServiceReply::AgentStream {
+                thread_id: thread_id.clone(),
+                event,
+            });
+        })?;
+        self.agents.insert(id, run);
+        Ok(())
+    }
+
+    /// Requests cancellation without blocking. The terminal reply arrives
+    /// after the provider process is reaped.
+    pub fn cancel_agent_turn(&self, thread_id: &str) -> bool {
+        self.agents.get(thread_id).is_some_and(AgentRun::cancel)
+    }
+
+    /// Sends a one-time decision for an ACP approval. The return value reports
+    /// delivery to the worker. Stale or mismatched approval IDs are ignored.
+    pub fn respond_agent_approval(&self, thread_id: &str, approval_id: &str, allow: bool) -> bool {
+        self.agents
+            .get(thread_id)
+            .is_some_and(|run| run.respond(approval_id, allow))
+    }
+
     // --- replies ---
 
     /// Every reply available now, without blocking: worker results, watcher
@@ -1289,6 +1343,14 @@ impl ServiceHub {
     #[must_use]
     pub fn poll_replies(&mut self) -> Vec<ServiceReply> {
         let mut out: Vec<ServiceReply> = self.replies.try_iter().collect();
+        for reply in self.agent_replies.try_iter() {
+            if let ServiceReply::AgentStream { thread_id, event } = &reply
+                && event.is_terminal()
+            {
+                self.agents.remove(thread_id);
+            }
+            out.push(reply);
+        }
         if let Some(w) = &self.watcher {
             out.extend(w.try_recv_all().into_iter().map(ServiceReply::FileChanged));
         }
@@ -1317,6 +1379,13 @@ impl ServiceHub {
 
     /// Stops every worker, the watcher, and all language servers. Idempotent.
     pub fn shutdown(&mut self) {
+        for agent in self.agents.values() {
+            agent.cancel();
+        }
+        for (_, agent) in self.agents.drain() {
+            agent.join();
+        }
+        self.agent_replies.try_iter().for_each(drop);
         self.syntax = None;
         self.search = None;
         self.git = None;

@@ -39,11 +39,26 @@ pub(crate) fn terminal_focused(s: &UiState) -> bool {
         .is_some_and(|d| d.visible && d.focused)
 }
 
+/// The calm label a modeless VS Code or Zed home shows while it rests in Insert mode:
+/// people coming from those editors never think in modes, so `INSERT` would only confuse.
+pub(crate) fn modeless_badge(preset: KeymapPreset) -> Option<&'static str> {
+    match preset {
+        KeymapPreset::VsCode => Some("VS CODE"),
+        KeymapPreset::Zed => Some("ZED"),
+        KeymapPreset::Helix | KeymapPreset::Neovim | KeymapPreset::Emacs | KeymapPreset::Doom => {
+            None
+        }
+    }
+}
+
 /// The mode pill: NORMAL rests in a neutral raised fill; the other modes wear their
-/// semantic colours so a mode you did not expect is impossible to miss.
-pub(crate) fn mode_pill(t: &Theme, mode: Mode, terminal: bool) -> El {
+/// semantic colours so a mode you did not expect is impossible to miss. The VS Code and
+/// Zed homes rest in Insert mode and show their own name there, in the same calm fill.
+pub(crate) fn mode_pill(t: &Theme, mode: Mode, terminal: bool, preset: KeymapPreset) -> El {
+    let resting = modeless_badge(preset).filter(|_| mode == Mode::Insert);
     let (label, fill, fg) = match mode {
         _ if terminal => ("TERMINAL", t.success, t.on_success),
+        _ if resting.is_some() => (resting.unwrap_or("INSERT"), t.raised, t.muted),
         Mode::Normal => ("NORMAL", t.raised, t.muted),
         Mode::Insert => ("INSERT", t.success, t.on_success),
         Mode::Select => ("SELECT", t.warning, t.on_warning),
@@ -118,7 +133,12 @@ fn status_left(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         .gap(10.0)
         .center_y()
         .shrink_by(0.0)
-        .child(mode_pill(t, ws.mode(), terminal_focused(s)));
+        .child(mode_pill(
+            t,
+            ws.mode(),
+            terminal_focused(s),
+            ws.keymap().preset(),
+        ));
     let (added, modified, deleted) = gutter_counts(s, pane.buffer_id);
     if !chrome.branch.is_empty() || added + modified + deleted > 0 {
         let mut git = row().key("status-git").gap(5.0).center_y();
@@ -232,13 +252,15 @@ fn status_center(s: &UiState, t: &Theme) -> El {
     center
 }
 
-/// The keymap badge: `HX`, `NV`, `EM`, or `DM`.
+/// The keymap badge: `HX`, `NV`, `EM`, `DM`, `VS`, or `ZD`.
 pub(crate) fn keymap_short(preset: KeymapPreset) -> &'static str {
     match preset {
         KeymapPreset::Helix => "HX",
         KeymapPreset::Neovim => "NV",
         KeymapPreset::Emacs => "EM",
         KeymapPreset::Doom => "DM",
+        KeymapPreset::VsCode => "VS",
+        KeymapPreset::Zed => "ZD",
     }
 }
 
@@ -371,13 +393,22 @@ mod tests {
 
     #[test]
     fn keymap_badges_are_two_letters() {
+        for p in KeymapPreset::ALL {
+            assert_eq!(super::keymap_short(p).len(), 2);
+        }
+    }
+
+    #[test]
+    fn only_vscode_and_zed_rename_their_resting_mode() {
+        assert_eq!(super::modeless_badge(KeymapPreset::VsCode), Some("VS CODE"));
+        assert_eq!(super::modeless_badge(KeymapPreset::Zed), Some("ZED"));
         for p in [
             KeymapPreset::Helix,
             KeymapPreset::Neovim,
             KeymapPreset::Emacs,
             KeymapPreset::Doom,
         ] {
-            assert_eq!(super::keymap_short(p).len(), 2);
+            assert_eq!(super::modeless_badge(p), None);
         }
     }
 }

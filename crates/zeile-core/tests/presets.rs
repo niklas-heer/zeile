@@ -1,5 +1,4 @@
-//! Keymap homes (Helix, Neovim, Emacs, Doom), command metadata, reverse
-//! shortcut lookup, and the key trace.
+//! Keymap homes, command metadata, reverse shortcut lookup, and the key trace.
 
 mod common;
 
@@ -66,18 +65,25 @@ fn preset_metadata() {
     for name in ["doom", "Doom-Emacs"] {
         assert_eq!(KeymapPreset::parse(name), Some(KeymapPreset::Doom));
     }
+    for name in ["vscode", " VS-Code ", "vs_code", "code"] {
+        assert_eq!(KeymapPreset::parse(name), Some(KeymapPreset::VsCode));
+    }
+    assert_eq!(KeymapPreset::parse("Zed"), Some(KeymapPreset::Zed));
     assert_eq!(KeymapPreset::parse("kakoune"), None);
-    assert_eq!(KeymapPreset::all().len(), 4);
+    assert_eq!(KeymapPreset::all().len(), 6);
     for p in KeymapPreset::all() {
         assert_eq!(KeymapPreset::parse(p.id()), Some(*p));
         assert_eq!(Keymap::for_preset(*p).preset(), *p);
         assert!(!p.description().is_empty());
         assert_eq!(p.command().keymap_preset(), Some(*p));
+        assert_eq!(p.default_mode() == Mode::Insert, p.is_modeless());
     }
     assert_eq!(KeymapPreset::Doom.label(), "Doom Emacs");
     assert_eq!(KeymapPreset::Neovim.badge(), "NVIM");
     assert_eq!(KeymapPreset::Emacs.default_mode(), Mode::Insert);
     assert_eq!(KeymapPreset::Doom.default_mode(), Mode::Normal);
+    assert_eq!(KeymapPreset::VsCode.label(), "VS Code");
+    assert_eq!(KeymapPreset::Zed.label(), "Zed");
     assert_eq!(Keymap::default().preset(), KeymapPreset::Helix);
 }
 
@@ -117,6 +123,8 @@ fn new_commands_have_names_aliases_and_metadata() {
         ("keymap_neovim", CommandId::SetKeymapNeovim),
         ("keymap_emacs", CommandId::SetKeymapEmacs),
         ("keymap_doom", CommandId::SetKeymapDoom),
+        ("keymap_vscode", CommandId::SetKeymapVsCode),
+        ("keymap_zed", CommandId::SetKeymapZed),
     ] {
         assert_eq!(CommandId::from_name(alias), Some(cmd), "{alias}");
     }
@@ -130,6 +138,9 @@ fn new_commands_have_names_aliases_and_metadata() {
     assert!(!palette.contains(&CommandId::OpenCommandPalette));
     assert!(palette.contains(&CommandId::OpenThemePicker));
     assert!(palette.contains(&CommandId::SetKeymapDoom));
+    assert!(palette.contains(&CommandId::SetKeymapVsCode));
+    assert!(palette.contains(&CommandId::SetKeymapZed));
+    assert!(palette.contains(&CommandId::NormalMode));
     let unique: BTreeSet<String> = palette.iter().map(CommandId::name).collect();
     assert_eq!(unique.len(), palette.len(), "no duplicate palette rows");
     assert_eq!(CommandId::OpenInspector.category(), "Debug");
@@ -830,6 +841,109 @@ fn switching_homes_moves_to_the_resting_mode() {
 }
 
 #[test]
+fn vscode_and_zed_type_immediately_and_escape_clears_the_selection() {
+    use CommandId as C;
+    for preset in [KeymapPreset::VsCode, KeymapPreset::Zed] {
+        let mut ws = Workspace::with_text("abc");
+        let command = preset.command();
+        let outcome = ws.execute_command(command.clone());
+        assert!(command.is_host_command());
+        assert_eq!(host_command(&outcome), Some(&command));
+        ws.set_keymap(Keymap::for_preset(preset));
+        assert_eq!(ws.mode(), Mode::Insert);
+
+        feed(&mut ws, "é<esc>日");
+        assert_eq!(text(&ws), "é日abc");
+        assert_eq!(ws.mode(), Mode::Insert);
+
+        feed(&mut ws, "<C-a>");
+        assert_eq!(sel(&ws), [(0, "é日abc".len())]);
+        feed(&mut ws, "<esc>!");
+        assert_eq!(text(&ws), "é日abc!");
+        assert_eq!(ws.mode(), Mode::Insert);
+
+        ws.execute_command(C::NormalMode);
+        assert_eq!(ws.mode(), Mode::Normal);
+        assert_eq!(last_host(&feed(&mut ws, "<C-p>")), Some(C::OpenFilePicker));
+        feed(&mut ws, "i");
+        assert_eq!(ws.mode(), Mode::Insert);
+
+        feed(&mut ws, "<ret>second<C-g>1<ret>");
+        assert_eq!(ws.mode(), Mode::Insert);
+        assert_eq!(sel(&ws), [(0, 0)]);
+    }
+}
+
+#[test]
+fn vscode_and_zed_copy_cut_and_paste_using_the_selection() {
+    for preset in [KeymapPreset::VsCode, KeymapPreset::Zed] {
+        let mut ws = with_preset("abc", preset);
+        feed(&mut ws, "<C-a><C-c>");
+        assert_eq!(sel(&ws), [(0, 3)]);
+        feed(&mut ws, "<C-v>!");
+        assert_eq!(text(&ws), "abc!");
+        assert_eq!(ws.mode(), Mode::Insert);
+
+        feed(&mut ws, "<C-a><C-x>");
+        assert_eq!(text(&ws), "");
+        feed(&mut ws, "<C-v>");
+        assert_eq!(text(&ws), "abc!");
+        feed(&mut ws, "<C-z>");
+        assert_eq!(text(&ws), "");
+        feed(&mut ws, "<C-S-z>");
+        assert_eq!(text(&ws), "abc!");
+    }
+}
+
+#[test]
+fn vscode_and_zed_control_chords_work_in_insert_and_normal() {
+    use CommandId as C;
+    for mode in [Mode::Insert, Mode::Normal] {
+        for km in [Keymap::vscode(), Keymap::zed()] {
+            assert_table(
+                &km,
+                mode,
+                &[
+                    ("C-p", C::OpenFilePicker),
+                    ("C-S-p", C::OpenCommandPalette),
+                    ("C-b", C::ToggleSidebar),
+                    ("C-S-f", C::OpenGlobalSearch),
+                    ("C-f", C::SearchPrompt),
+                    ("C-s", C::Save),
+                    ("C-S-s", C::SaveAll),
+                    ("C-z", C::Undo),
+                    ("C-S-z", C::Redo),
+                    ("C-w", C::CloseBuffer),
+                    ("C-,", C::OpenSettings),
+                    ("C-S-g", C::OpenGitWorkbench),
+                    ("C-S-r", C::OpenReviews),
+                    ("C-S-a", C::ToggleAgentMode),
+                    ("C-S-o", panel("outline")),
+                    ("C-g", C::CommandMode),
+                    ("C-k C-t", C::OpenThemePicker),
+                    ("C-k C-s", C::OpenKeymapPicker),
+                    ("F12", C::GotoDefinition),
+                    ("F2", C::RenameSymbol),
+                    ("C-\\", C::SplitVertical),
+                    ("esc", C::CollapseSelection),
+                ],
+            );
+        }
+        assert_table(&Keymap::vscode(), mode, &[("C-y", C::Redo)]);
+        assert_table(
+            &Keymap::zed(),
+            mode,
+            &[
+                ("C-j", C::ToggleTerminal),
+                ("C-A-a", C::ToggleAgentMode),
+                ("C-k left", C::SplitVertical),
+                ("C-k right", C::SplitVertical),
+            ],
+        );
+    }
+}
+
+#[test]
 fn binding_for_follows_the_home_and_overrides() {
     use CommandId as C;
     let helix = Keymap::helix();
@@ -1220,6 +1334,8 @@ fn open_reviews_keys_reach_the_host_in_every_home() {
         (KeymapPreset::Neovim, &[" R", " gr"][..]),
         (KeymapPreset::Doom, &[" R", " gr"][..]),
         (KeymapPreset::Emacs, &["<C-x><A-r>", "<C-c>R"][..]),
+        (KeymapPreset::VsCode, &["<C-S-r>"][..]),
+        (KeymapPreset::Zed, &["<C-S-r>"][..]),
     ] {
         for chord in chords {
             let mut ws = with_preset("text", preset);

@@ -9,8 +9,9 @@ use common::{builtin_supervisor, snapshot, workbench_snapshot};
 use zeile_core::DocumentText;
 use zeile_plugin_host::{HostSnapshot, PluginStatus, PolicyViolation, QueuedWrite};
 use zeile_protocol::{
-    Action, BUILTIN_PLUGINS, Face, NodeKind, OrgTaskInfo, PanelLayout, PluginEvent, UiNode,
-    UiToast, VaultGraphInfo, VaultLinkInfo, VaultNoteInfo, WorkRequest, json_payload,
+    Action, AgentApproval, AgentProvider, AgentThread, AgentThreads, AgentToolCall, AgentTurn,
+    BUILTIN_PLUGINS, Face, NodeKind, OrgTaskInfo, PanelLayout, PluginEvent, UiNode, UiToast,
+    VaultGraphInfo, VaultLinkInfo, VaultNoteInfo, WorkRequest, json_payload,
 };
 
 #[test]
@@ -944,6 +945,177 @@ fn agent_studio_focuses_tasks_follows_and_jumps_through_public_externs() {
             payload: "Add tests".to_owned(),
         }
     );
+}
+
+/// The workbench snapshot plus a Claude thread with a pending approval on the running
+/// task and three detected providers (one on a lane Zeile never shows).
+fn multi_provider_snapshot() -> HostSnapshot {
+    let mut snap = workbench_snapshot();
+    snap.agent_threads_json = json_payload(&AgentThreads {
+        active_thread_id: "th-parse".to_owned(),
+        threads: vec![AgentThread {
+            id: "th-parse".to_owned(),
+            task_id: "t-parse".to_owned(),
+            title: "Teach the parser spans".to_owned(),
+            project: "repo".to_owned(),
+            project_path: "/work/repo".to_owned(),
+            provider: "claude".to_owned(),
+            model: "claude-opus-5-5".to_owned(),
+            status: "running".to_owned(),
+            branch: "agent/parser-spans".to_owned(),
+            worktree: "/work/repo-wt/parser-spans".to_owned(),
+            turns: vec![AgentTurn {
+                id: "a1".to_owned(),
+                role: "assistant".to_owned(),
+                text: "Running the parser tests".to_owned(),
+                tool_calls: vec![AgentToolCall {
+                    id: "c1".to_owned(),
+                    name: "bash".to_owned(),
+                    status: "pending".to_owned(),
+                    summary: "cargo test -p parser".to_owned(),
+                    path: String::new(),
+                }],
+            }],
+            pending_approvals: vec![AgentApproval {
+                id: "ap-1".to_owned(),
+                kind: "command".to_owned(),
+                summary: "Run cargo test -p parser".to_owned(),
+                detail: "cargo test -p parser".to_owned(),
+            }],
+        }],
+    })
+    .unwrap();
+    snap.agent_providers_json = json_payload(&[
+        AgentProvider {
+            id: "claude".to_owned(),
+            name: "Claude Code".to_owned(),
+            lane: "Official CLI".to_owned(),
+            available: true,
+            status: "ready".to_owned(),
+            models: vec!["claude-opus-5-5".to_owned()],
+            default_model: "claude-opus-5-5".to_owned(),
+            ..AgentProvider::default()
+        },
+        AgentProvider {
+            id: "ollama".to_owned(),
+            name: "Ollama".to_owned(),
+            lane: "Local".to_owned(),
+            available: false,
+            status: "missing".to_owned(),
+            ..AgentProvider::default()
+        },
+        AgentProvider {
+            id: "proxy".to_owned(),
+            name: "Session Proxy".to_owned(),
+            lane: "Browser session".to_owned(),
+            available: true,
+            status: "ready".to_owned(),
+            ..AgentProvider::default()
+        },
+    ])
+    .unwrap();
+    snap
+}
+
+#[test]
+fn agent_studio_shows_threads_and_answers_approvals_through_public_externs() {
+    let mut sup = builtin_supervisor();
+    let snap = multi_provider_snapshot();
+    sup.load_builtin("agent_studio").unwrap();
+    let view = sup.refresh_view("agent_studio", &snap).unwrap().clone();
+    assert_eq!(view.panel.validate(), Ok(()));
+    let text = |id: &str| view.panel.node_by_id(id).unwrap().1.text.clone();
+    assert_eq!(text("agent.live.provider"), "claude");
+    assert_eq!(text("agent.live.model"), "claude-opus-5-5");
+    assert_eq!(text("agent.live.branch"), "⎇ agent/parser-spans");
+    assert_eq!(
+        text("agent.live.turn"),
+        "assistant: Running the parser tests · 1 tool"
+    );
+    assert_eq!(
+        text("agent.stat"),
+        "1 running · 0 waiting · 1 done · 1 approval"
+    );
+    assert_eq!(text("agent.approval.0"), "Run cargo test -p parser");
+    let approve = view
+        .panel
+        .node_by_id("agent.approval.0.approve")
+        .unwrap()
+        .1
+        .action
+        .clone()
+        .unwrap();
+
+    // The Approve button answers the approval with its id.
+    let result = sup.dispatch_event("agent_studio", PluginEvent::Action(approve), &snap);
+    assert_eq!(result.error, None);
+    assert_eq!(
+        result.writes,
+        [
+            QueuedWrite::AgentControl {
+                action: "approve".to_owned(),
+                task_id: "t-parse".to_owned(),
+                payload: "ap-1".to_owned(),
+            },
+            status("Approved: Run cargo test -p parser"),
+        ]
+    );
+
+    // `d` on the approval line denies it through the cursor-target rule ("reject").
+    let line = view
+        .lines
+        .iter()
+        .position(|l| l.text.starts_with("  [command] Run cargo test -p parser"))
+        .expect("approval line");
+    let result = sup.dispatch_key("agent_studio", "d", line, &snap);
+    assert_eq!(
+        result.writes,
+        [
+            QueuedWrite::AgentControl {
+                action: "reject".to_owned(),
+                task_id: "t-parse".to_owned(),
+                payload: "ap-1".to_owned(),
+            },
+            status("Denied: Run cargo test -p parser"),
+        ]
+    );
+    // `Enter` on the same line only selects the approval.
+    let result = sup.dispatch_key("agent_studio", "Enter", line, &snap);
+    assert_eq!(
+        result.writes,
+        [status(
+            "Press a to approve or d to deny: cargo test -p parser"
+        )]
+    );
+    // `a` on a task line answers nothing.
+    let task_line = view
+        .lines
+        .iter()
+        .position(|l| l.text.starts_with("▸ Teach the parser spans"))
+        .expect("task line");
+    let result = sup.dispatch_key("agent_studio", "a", task_line, &snap);
+    assert_eq!(
+        result.writes,
+        [status("Move the cursor to an approval to answer it")]
+    );
+
+    // The providers tab lists only providers on a terms-of-service-safe lane.
+    sup.dispatch_event("agent_studio", act("agent:tab:providers"), &snap);
+    let view = sup.refresh_view("agent_studio", &snap).unwrap().clone();
+    assert_eq!(view.panel.validate(), Ok(()));
+    let providers: Vec<&str> = view
+        .panel
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::ListItem && n.id.starts_with("agent.provider."))
+        .map(|n| n.text.as_str())
+        .collect();
+    assert_eq!(providers, ["Claude Code", "Ollama"]);
+    assert_eq!(
+        view.panel.node_by_id("agent.providers").unwrap().1.detail,
+        "1 of 2 ready"
+    );
+    assert!(view.lines.iter().all(|l| !l.text.contains("Session Proxy")));
 }
 
 #[test]

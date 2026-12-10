@@ -244,6 +244,7 @@ impl Controller {
     pub(crate) fn open_git_workbench_on(&mut self, tab: GitWorkbenchTab) {
         self.close_overlay();
         self.close_settings();
+        self.close_agent_studio();
         self.ws.keymap_mut().reset_pending();
         let mut view = GitWorkbenchView {
             branch: self.branch.clone(),

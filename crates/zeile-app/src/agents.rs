@@ -1,0 +1,1202 @@
+//! The full-canvas Agent Studio behind `space A` / `Ctrl+Shift+A`: multi-project,
+//! multi-provider agent threads that run only through terms-of-service-safe lanes (the
+//! vendor's own CLI, an open ACP adapter, the user's own API key, or a local model).
+//!
+//! Threads live in an [`AgentThreadStore`] (`~/.local/share/zeile/threads.db`, private to
+//! the user) when Zeile runs interactively, and only in memory for tests and scenes.
+//! Turns stream in as [`ServiceReply::AgentStream`] replies. The same threads and
+//! providers reach Morrow plugins through `editor.agent_threads_json()` and
+//! `editor.agent_providers_json()`, and the `agent_studio` sidebar answers approvals with
+//! `editor.agent_control("approve" | "reject", thread_id, approval_id)`.
+//!
+//! [`ServiceReply::AgentStream`]: zeile_services::ServiceReply::AgentStream
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use zeile_core::Severity;
+use zeile_protocol::{
+    AgentApproval as ProtoApproval, AgentProvider, AgentThread as ProtoThread, AgentThreads,
+    AgentToolCall as ProtoToolCall, AgentTurn as ProtoTurn, tos_safe_providers,
+};
+use zeile_services::{
+    AgentApproval, AgentFileChange, AgentRunRequest, AgentStreamEvent, AgentThread,
+    AgentThreadStore, AgentToolCall, AgentTurn, ProviderLane, ProviderStatus, RuntimeMode,
+    ThreadStatus, create_thread_worktree, remove_thread_worktree,
+};
+use zeile_ui_rune::{
+    AgentApprovalView, AgentComposer, AgentFilePill, AgentProjectGroup, AgentProviderView,
+    AgentRole, AgentRuntimeMode, AgentStudioCmd, AgentStudioView, AgentThreadDetail,
+    AgentThreadRow, AgentThreadState, AgentToolCallView, AgentTurnView,
+};
+
+use crate::controller::Controller;
+use crate::studio::now_ms;
+
+/// Projects without threads listed in the rail, beyond the active one.
+const MAX_IDLE_PROJECTS: usize = 8;
+/// Characters of a prompt kept as a new thread's title.
+const TITLE_CHARS: usize = 60;
+/// Characters of the title kept in a worktree slug.
+const SLUG_CHARS: usize = 32;
+
+/// The lane label plugins and the studio show: `"Official API"` for the user's own key
+/// (as `zeile_protocol::AGENT_PROVIDER_LANES` names it), with `BYOK` in the detail.
+pub(crate) fn lane_label(lane: ProviderLane) -> &'static str {
+    match lane {
+        ProviderLane::OfficialCli => "Official CLI",
+        ProviderLane::OpenAcp => "Open ACP",
+        ProviderLane::OfficialApiByok => "Official API",
+        ProviderLane::Local => "Local",
+    }
+}
+
+/// The short badge of a provider in the rail.
+pub(crate) fn provider_short(id: &str) -> String {
+    match id {
+        "claude" => "Claude",
+        "codex" => "Codex",
+        "gemini" => "Gemini",
+        "acp" => "ACP",
+        "anthropic-api" => "Anthropic",
+        "openai-api" => "OpenAI",
+        "gemini-api" => "Gemini API",
+        "openrouter" => "OpenRouter",
+        "ollama" => "Ollama",
+        other => other,
+    }
+    .to_owned()
+}
+
+/// One provider as `editor.agent_providers_json()` lists it.
+pub(crate) fn provider_payload(p: &ProviderStatus) -> AgentProvider {
+    let mut models = Vec::new();
+    if !p.default_model.is_empty() {
+        models.push(p.default_model.clone());
+    }
+    models.extend(p.models.iter().filter(|m| **m != p.default_model).cloned());
+    let detail = if p.lane == ProviderLane::OfficialApiByok {
+        if p.detail.is_empty() {
+            "BYOK".to_owned()
+        } else {
+            format!("BYOK · {}", p.detail)
+        }
+    } else {
+        p.detail.clone()
+    };
+    AgentProvider {
+        id: p.id.clone(),
+        name: p.name.clone(),
+        lane: lane_label(p.lane).to_owned(),
+        available: p.available,
+        status: if p.available { "ready" } else { "missing" }.to_owned(),
+        version: String::new(),
+        models,
+        default_model: p.default_model.clone(),
+        detail,
+    }
+}
+
+/// Every terms-of-service-safe provider, as plugins see them.
+pub(crate) fn providers_payload(providers: &[ProviderStatus]) -> Vec<AgentProvider> {
+    tos_safe_providers(providers.iter().map(provider_payload))
+}
+
+fn status_payload(status: ThreadStatus) -> &'static str {
+    match status {
+        ThreadStatus::Idle => "queued",
+        ThreadStatus::Working => "running",
+        ThreadStatus::WaitingApproval => "waiting",
+        ThreadStatus::Done => "done",
+        ThreadStatus::Failed => "failed",
+    }
+}
+
+fn thread_payload(t: &AgentThread) -> ProtoThread {
+    ProtoThread {
+        id: t.id.clone(),
+        task_id: String::new(),
+        title: t.title.clone(),
+        project: t.project_name.clone(),
+        project_path: t.project_path.display().to_string(),
+        provider: t.provider_id.clone(),
+        model: t.model.clone(),
+        status: status_payload(t.status).to_owned(),
+        branch: t.branch.clone().unwrap_or_default(),
+        worktree: t
+            .worktree_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        turns: t
+            .turns
+            .iter()
+            .map(|turn| ProtoTurn {
+                id: turn.id.clone(),
+                role: turn.role.clone(),
+                text: turn.text.chars().take(400).collect(),
+                tool_calls: turn
+                    .tool_calls
+                    .iter()
+                    .map(|c| ProtoToolCall {
+                        id: c.id.clone(),
+                        name: c.name.clone(),
+                        status: c.status.clone(),
+                        summary: c.summary.clone(),
+                        path: c.file_path.clone().unwrap_or_default(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+        pending_approvals: t
+            .pending_approval
+            .iter()
+            .map(|a| ProtoApproval {
+                id: a.id.clone(),
+                kind: if a.command_or_path.contains('/') && !a.command_or_path.contains(' ') {
+                    "edit"
+                } else {
+                    "command"
+                }
+                .to_owned(),
+                summary: a.summary.clone(),
+                detail: a.command_or_path.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// `editor.agent_threads_json()`: every thread, most recent first, cut to the ABI caps.
+pub(crate) fn threads_payload(active: &str, threads: &[AgentThread]) -> AgentThreads {
+    AgentThreads {
+        active_thread_id: active.to_owned(),
+        threads: threads.iter().map(thread_payload).collect(),
+    }
+    .capped()
+}
+
+fn runtime_to_ui(mode: RuntimeMode) -> AgentRuntimeMode {
+    match mode {
+        RuntimeMode::ApprovalRequired => AgentRuntimeMode::Approval,
+        RuntimeMode::AutoAcceptEdits => AgentRuntimeMode::AutoEdit,
+        RuntimeMode::FullAccess => AgentRuntimeMode::Full,
+    }
+}
+
+fn runtime_from_ui(mode: AgentRuntimeMode) -> RuntimeMode {
+    match mode {
+        AgentRuntimeMode::Approval => RuntimeMode::ApprovalRequired,
+        AgentRuntimeMode::AutoEdit => RuntimeMode::AutoAcceptEdits,
+        AgentRuntimeMode::Full => RuntimeMode::FullAccess,
+    }
+}
+
+fn state_of(status: ThreadStatus) -> AgentThreadState {
+    match status {
+        ThreadStatus::Idle => AgentThreadState::Idle,
+        ThreadStatus::Working => AgentThreadState::Working,
+        ThreadStatus::WaitingApproval => AgentThreadState::Approval,
+        ThreadStatus::Done => AgentThreadState::Done,
+        ThreadStatus::Failed => AgentThreadState::Failed,
+    }
+}
+
+/// `now`, `5m`, `2h`, `3d`.
+pub(crate) fn ago(then_ms: u64, now: u64) -> String {
+    let secs = now.saturating_sub(then_ms) / 1000;
+    match secs {
+        0..60 => "now".to_owned(),
+        60..3_600 => format!("{}m", secs / 60),
+        3_600..86_400 => format!("{}h", secs / 3_600),
+        _ => format!("{}d", secs / 86_400),
+    }
+}
+
+/// A worktree slug from a thread title: lowercase words joined by hyphens, then a short
+/// unique suffix, so branches read like `zeile/fix-login-timeout-3f2a`.
+pub(crate) fn worktree_slug(title: &str, id: &str) -> String {
+    let mut words = String::new();
+    for c in title.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            words.push(c);
+        } else if !words.ends_with('-') && !words.is_empty() {
+            words.push('-');
+        }
+        if words.len() >= SLUG_CHARS {
+            break;
+        }
+    }
+    let words = words.trim_matches('-');
+    let suffix: String = id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    match (words.is_empty(), suffix.is_empty()) {
+        (true, true) => "thread".to_owned(),
+        (true, false) => format!("thread-{suffix}"),
+        (false, true) => words.to_owned(),
+        (false, false) => format!("{words}-{suffix}"),
+    }
+}
+
+/// What the Agent Studio holds.
+pub(crate) struct AgentStudio {
+    /// The private thread store; `None` keeps threads in memory (tests, scenes, or a store
+    /// that could not open).
+    store: Option<AgentThreadStore>,
+    /// Every thread, most recent first.
+    pub(crate) threads: Vec<AgentThread>,
+    /// The terms-of-service-safe providers found on this machine.
+    pub(crate) providers: Vec<ProviderStatus>,
+    /// The selected thread, `""` for a new-thread draft.
+    pub(crate) active: String,
+    /// Where a new-thread draft will run, `None` for the open workspace.
+    pub(crate) draft_project: Option<PathBuf>,
+    pub(crate) composer: AgentComposer,
+    pub(crate) open: bool,
+    pub(crate) show_providers: bool,
+    pub(crate) provider_menu: bool,
+    pub(crate) model_menu: bool,
+    /// The view the UI reads while the studio is open.
+    pub(crate) view: Option<AgentStudioView>,
+    seq: u64,
+}
+
+impl std::fmt::Debug for AgentStudio {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentStudio")
+            .field("persistent", &self.persistent())
+            .field("threads", &self.threads.len())
+            .field("providers", &self.providers.len())
+            .field("open", &self.open)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for AgentStudio {
+    fn default() -> Self {
+        Self::new(None, Vec::new())
+    }
+}
+
+impl AgentStudio {
+    /// A studio over `store` (threads load from it) and the given providers.
+    pub(crate) fn new(store: Option<AgentThreadStore>, providers: Vec<ProviderStatus>) -> Self {
+        let threads = store
+            .as_ref()
+            .and_then(|s| s.list_threads().ok())
+            .unwrap_or_default();
+        let mut studio = Self {
+            store,
+            threads,
+            providers,
+            active: String::new(),
+            draft_project: None,
+            composer: AgentComposer {
+                worktree: false,
+                ..AgentComposer::default()
+            },
+            open: false,
+            show_providers: false,
+            provider_menu: false,
+            model_menu: false,
+            view: None,
+            seq: 0,
+        };
+        studio.active = studio
+            .threads
+            .first()
+            .map(|t| t.id.clone())
+            .unwrap_or_default();
+        studio.default_provider();
+        studio
+    }
+
+    /// The store opened at `path`, `None` when it cannot open.
+    pub(crate) fn open_store(path: &Path) -> Option<AgentThreadStore> {
+        AgentThreadStore::open(path).ok()
+    }
+
+    /// Whether threads are written to disk.
+    pub(crate) fn persistent(&self) -> bool {
+        self.store.is_some()
+    }
+
+    /// Picks the first available provider (else Claude Code) for the composer.
+    fn default_provider(&mut self) {
+        if self
+            .providers
+            .iter()
+            .any(|p| p.id == self.composer.provider_id)
+        {
+            return;
+        }
+        let p = self
+            .providers
+            .iter()
+            .find(|p| p.available)
+            .or_else(|| self.providers.first());
+        self.composer.provider_id = p.map_or_else(|| "claude".to_owned(), |p| p.id.clone());
+        self.composer.model = p.map(|p| p.default_model.clone()).unwrap_or_default();
+    }
+
+    /// Replaces the providers (a fresh discovery, or a scene's fixed list).
+    pub(crate) fn set_providers(&mut self, providers: Vec<ProviderStatus>) {
+        self.providers = providers;
+        self.default_provider();
+    }
+
+    pub(crate) fn thread(&self, id: &str) -> Option<&AgentThread> {
+        self.threads.iter().find(|t| t.id == id)
+    }
+
+    pub(crate) fn thread_mut(&mut self, id: &str) -> Option<&mut AgentThread> {
+        self.threads.iter_mut().find(|t| t.id == id)
+    }
+
+    /// Any thread has a turn streaming.
+    pub(crate) fn any_working(&self) -> bool {
+        self.threads
+            .iter()
+            .any(|t| t.status == ThreadStatus::Working)
+    }
+
+    /// Writes `id` to the store (no-op in memory). Returns the store's error.
+    pub(crate) fn persist(&self, id: &str) -> Result<(), String> {
+        match (&self.store, self.thread(id)) {
+            (Some(store), Some(t)) => store.upsert_thread(t),
+            _ => Ok(()),
+        }
+    }
+
+    /// Adds `thread` at the top and makes it the active one.
+    pub(crate) fn insert(&mut self, thread: AgentThread) {
+        self.active.clone_from(&thread.id);
+        self.threads.retain(|t| t.id != thread.id);
+        self.threads.insert(0, thread);
+    }
+
+    fn next_id(&mut self) -> String {
+        self.seq += 1;
+        format!("th-{}-{}", now_ms(), self.seq)
+    }
+
+    fn provider(&self, id: &str) -> Option<&ProviderStatus> {
+        self.providers.iter().find(|p| p.id == id)
+    }
+
+    /// The studio as the UI draws it.
+    pub(crate) fn build_view(
+        &self,
+        root: &Path,
+        branch: &str,
+        projects: &[(String, PathBuf)],
+        follow: bool,
+    ) -> AgentStudioView {
+        let now = now_ms();
+        // Group threads by project, keeping the open workspace first.
+        let mut groups: Vec<AgentProjectGroup> = Vec::new();
+        let mut index: BTreeMap<PathBuf, usize> = BTreeMap::new();
+        let mut add_group = |groups: &mut Vec<AgentProjectGroup>, name: String, path: &Path| {
+            *index.entry(path.to_path_buf()).or_insert_with(|| {
+                groups.push(AgentProjectGroup {
+                    name,
+                    path: path.display().to_string(),
+                    active: path == root,
+                    threads: Vec::new(),
+                });
+                groups.len() - 1
+            })
+        };
+        let root_name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| root.display().to_string());
+        add_group(&mut groups, root_name, root);
+        for t in &self.threads {
+            let name = if t.project_name.is_empty() {
+                t.project_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            } else {
+                t.project_name.clone()
+            };
+            let i = add_group(&mut groups, name, &t.project_path);
+            groups[i].threads.push(AgentThreadRow {
+                id: t.id.clone(),
+                title: if t.title.is_empty() {
+                    "Untitled thread".to_owned()
+                } else {
+                    t.title.clone()
+                },
+                state: state_of(t.status),
+                provider: provider_short(&t.provider_id),
+                branch: t.branch.clone().unwrap_or_default(),
+                when: ago(t.updated_ms, now),
+                selected: t.id == self.active,
+            });
+        }
+        let with_threads = groups.len();
+        for (name, path) in projects {
+            if groups.len() >= with_threads + MAX_IDLE_PROJECTS {
+                break;
+            }
+            add_group(&mut groups, name.clone(), path);
+        }
+        let thread = self.thread(&self.active).map(|t| {
+            let provider = self.provider(&t.provider_id);
+            let compliance = provider.map_or_else(
+                || "Official CLI".to_owned(),
+                |p| lane_label(p.lane).to_owned(),
+            );
+            let last_assistant = t.turns.iter().rposition(|x| x.role == "assistant");
+            AgentThreadDetail {
+                id: t.id.clone(),
+                title: t.title.clone(),
+                project: t.project_name.clone(),
+                branch: t.branch.clone().unwrap_or_else(|| {
+                    if t.project_path == root {
+                        branch.to_owned()
+                    } else {
+                        String::new()
+                    }
+                }),
+                worktree: t.worktree_path.is_some(),
+                provider: provider
+                    .map_or_else(|| provider_short(&t.provider_id), |p| p.name.clone()),
+                compliance,
+                model: t.model.clone(),
+                state: state_of(t.status),
+                turns: t
+                    .turns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, turn)| AgentTurnView {
+                        role: match turn.role.as_str() {
+                            "user" => AgentRole::User,
+                            "system" => AgentRole::System,
+                            _ => AgentRole::Assistant,
+                        },
+                        text: turn.text.clone(),
+                        tool_calls: turn
+                            .tool_calls
+                            .iter()
+                            .map(|c| AgentToolCallView {
+                                name: c.name.clone(),
+                                summary: c.summary.clone(),
+                                file_path: c.file_path.clone().unwrap_or_default(),
+                                status: c.status.clone(),
+                                duration_ms: c.duration_ms,
+                            })
+                            .collect(),
+                        // A turn waiting on an approval is still in flight.
+                        streaming: matches!(
+                            t.status,
+                            ThreadStatus::Working | ThreadStatus::WaitingApproval
+                        ) && Some(i) == last_assistant,
+                        error: turn.error.clone(),
+                        duration: if turn.duration_ms > 0 {
+                            zeile_duration(turn.duration_ms)
+                        } else {
+                            String::new()
+                        },
+                    })
+                    .collect(),
+                files: t
+                    .touched_files
+                    .iter()
+                    .map(|f| AgentFilePill {
+                        path: f.path.clone(),
+                        added: f.added,
+                        removed: f.removed,
+                    })
+                    .collect(),
+                pending_approval: t.pending_approval.as_ref().map(|a| AgentApprovalView {
+                    id: a.id.clone(),
+                    summary: a.summary.clone(),
+                    command_or_path: a.command_or_path.clone(),
+                }),
+            }
+        });
+        AgentStudioView {
+            projects: groups,
+            thread,
+            providers: self
+                .providers
+                .iter()
+                .map(|p| AgentProviderView {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    short: provider_short(&p.id),
+                    compliance: lane_label(p.lane).to_owned(),
+                    available: p.available,
+                    detail: if p.lane == ProviderLane::OfficialApiByok {
+                        format!("BYOK · {}", p.detail)
+                    } else {
+                        p.detail.clone()
+                    },
+                    models: p.models.clone(),
+                })
+                .collect(),
+            composer: self.composer.clone(),
+            follow_enabled: follow,
+            show_providers: self.show_providers,
+            provider_menu: self.provider_menu,
+            model_menu: self.model_menu,
+        }
+    }
+}
+
+/// `14s`, `1m 4s`.
+fn zeile_duration(ms: u64) -> String {
+    match ms {
+        0..1_000 => format!("{ms}ms"),
+        1_000..60_000 => format!("{}s", ms / 1_000),
+        _ => format!("{}m {}s", ms / 60_000, (ms % 60_000) / 1_000),
+    }
+}
+
+/// Puts `call` into the newest assistant turn, replacing an earlier report of it.
+fn upsert_tool_call(turn: &mut AgentTurn, call: AgentToolCall) {
+    match turn
+        .tool_calls
+        .iter_mut()
+        .find(|c| !call.id.is_empty() && c.id == call.id)
+    {
+        Some(existing) => *existing = call,
+        None => turn.tool_calls.push(call),
+    }
+}
+
+/// The newest assistant turn of `t`, appended when the last turn is someone else's.
+fn assistant_turn(t: &mut AgentThread) -> &mut AgentTurn {
+    if t.turns.last().is_none_or(|x| x.role != "assistant") {
+        t.turns.push(AgentTurn {
+            id: format!("{}-a{}", t.id, t.turns.len()),
+            role: "assistant".to_owned(),
+            ts_ms: now_ms(),
+            ..AgentTurn::default()
+        });
+    }
+    let last = t.turns.len() - 1;
+    &mut t.turns[last]
+}
+
+impl Controller {
+    /// Whether turns start real provider processes: only in the interactive editor, never
+    /// in scenes or tests.
+    pub(crate) fn agents_live(&self) -> bool {
+        !self.offline && self.opts.system
+    }
+
+    /// `space A`, `Ctrl+Shift+A`, the strip's Agent button.
+    pub(crate) fn toggle_agent_studio(&mut self) {
+        if self.agents.open {
+            self.close_agent_studio();
+        } else {
+            self.open_agent_studio();
+        }
+    }
+
+    pub(crate) fn open_agent_studio(&mut self) {
+        self.close_overlay();
+        self.close_git_workbench();
+        self.close_settings();
+        self.ws.keymap_mut().reset_pending();
+        if self.agents.providers.is_empty() && self.opts.system {
+            self.agents
+                .set_providers(zeile_services::discover_providers());
+        }
+        if self.opts.system && !self.studio.projects_scanned {
+            self.refresh_projects();
+        }
+        self.agents.open = true;
+        self.refresh_agent_view();
+        self.bump();
+    }
+
+    pub(crate) fn close_agent_studio(&mut self) {
+        if self.agents.open {
+            self.agents.open = false;
+            self.agents.provider_menu = false;
+            self.agents.model_menu = false;
+            self.agents.view = None;
+            self.bump();
+        }
+    }
+
+    /// Rebuilds the view the UI reads (only while the studio is open).
+    pub(crate) fn refresh_agent_view(&mut self) {
+        if !self.agents.open {
+            self.agents.view = None;
+            return;
+        }
+        let projects: Vec<(String, PathBuf)> = self
+            .studio
+            .projects
+            .iter()
+            .map(|p| (p.name.clone(), PathBuf::from(&p.path)))
+            .collect();
+        let view = self.agents.build_view(
+            &self.root,
+            &self.branch,
+            &projects,
+            self.studio.agent.follow_enabled,
+        );
+        if self.agents.view.as_ref() != Some(&view) {
+            self.agents.view = Some(view);
+            self.bump();
+        }
+    }
+
+    /// Keys reach here while the studio is open only as Ctrl or Super chords the composer
+    /// did not claim. Only the editor's global commands run (the palette, pickers, quit,
+    /// the studio toggle); nothing edits the buffer hidden underneath.
+    pub(crate) fn agent_studio_key(&mut self, key: zeile_core::KeyInput) -> bool {
+        use zeile_core::{CommandId, KeyAction, KeyTrie};
+        let found = self.ws.keymap().lookup(self.ws.mode(), &[key]).cloned();
+        match found {
+            Some(KeyTrie::Leaf(KeyAction::Command(cmd)))
+                if cmd.is_host_command() || matches!(cmd, CommandId::Quit) =>
+            {
+                self.run_command(cmd);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// An action from the studio.
+    pub(crate) fn agent_command(&mut self, cmd: AgentStudioCmd) {
+        match cmd {
+            AgentStudioCmd::Close => self.close_agent_studio(),
+            AgentStudioCmd::SelectThread(id) => self.select_agent_thread(&id),
+            AgentStudioCmd::MoveThread(delta) => {
+                let view = self.agents.view.clone().unwrap_or_default();
+                let ids = view.thread_ids();
+                if !ids.is_empty() {
+                    let at = ids.iter().position(|i| *i == self.agents.active);
+                    let next = match at {
+                        Some(i) => (i as i64 + i64::from(delta)).clamp(0, ids.len() as i64 - 1),
+                        None => 0,
+                    };
+                    let id = ids[next as usize].to_owned();
+                    self.select_agent_thread(&id);
+                }
+            }
+            AgentStudioCmd::NewThread => {
+                self.agents.active.clear();
+                self.agents.draft_project = None;
+            }
+            AgentStudioCmd::NewThreadIn(path) => {
+                self.agents.active.clear();
+                self.agents.draft_project = Some(PathBuf::from(path));
+            }
+            AgentStudioCmd::DeleteThread(id) => self.delete_agent_thread(&id),
+            AgentStudioCmd::SendPrompt => self.send_agent_prompt(),
+            AgentStudioCmd::StopThread => {
+                let id = self.agents.active.clone();
+                self.stop_agent_thread(&id);
+            }
+            AgentStudioCmd::SelectProvider(id) => {
+                if let Some(p) = self.agents.provider(&id) {
+                    if p.available {
+                        self.agents.composer.model = p.default_model.clone();
+                        self.agents.composer.provider_id = id;
+                    } else {
+                        let hint = p.detail.clone();
+                        self.toast("warning", format!("{} is not ready", p.name), &hint);
+                    }
+                }
+                self.agents.provider_menu = false;
+            }
+            AgentStudioCmd::SelectModel(model) => {
+                self.agents.composer.model = model;
+                self.agents.model_menu = false;
+            }
+            AgentStudioCmd::CycleRuntimeMode => {
+                let next = self.agents.composer.runtime.next();
+                self.agents.composer.runtime = next;
+                let id = self.agents.active.clone();
+                if let Some(t) = self.agents.thread_mut(&id) {
+                    // Applies from the thread's next turn.
+                    t.runtime_mode = runtime_from_ui(next);
+                    let _ = self.agents.persist(&id);
+                }
+            }
+            AgentStudioCmd::ToggleWorktree => {
+                self.agents.composer.worktree = !self.agents.composer.worktree;
+            }
+            AgentStudioCmd::Approve | AgentStudioCmd::Deny => {
+                let id = self.agents.active.clone();
+                let allow = cmd == AgentStudioCmd::Approve;
+                if let Err(e) = self.answer_agent_approval(&id, "", allow) {
+                    self.status(Severity::Warning, format!("agent: {e}"));
+                }
+            }
+            AgentStudioCmd::OpenFile(path) => self.open_agent_file(&path),
+            AgentStudioCmd::ToggleFollow => self.toggle_agent_follow(),
+            AgentStudioCmd::ComposerEdit(text) => self.agents.composer.text = text,
+            AgentStudioCmd::ToggleProviders => {
+                self.agents.show_providers = !self.agents.show_providers;
+                self.agents.provider_menu = false;
+                self.agents.model_menu = false;
+            }
+            AgentStudioCmd::ToggleProviderMenu => {
+                self.agents.provider_menu = !self.agents.provider_menu;
+                self.agents.model_menu = false;
+            }
+            AgentStudioCmd::ToggleModelMenu => {
+                self.agents.model_menu = !self.agents.model_menu;
+                self.agents.provider_menu = false;
+            }
+            AgentStudioCmd::CloseMenus => {
+                self.agents.provider_menu = false;
+                self.agents.model_menu = false;
+            }
+        }
+        self.agents_changed();
+    }
+
+    /// Selects thread `id`; the composer takes over its provider, model, and runtime mode.
+    fn select_agent_thread(&mut self, id: &str) {
+        let Some(t) = self.agents.thread(id) else {
+            return;
+        };
+        let (provider, model, runtime) = (t.provider_id.clone(), t.model.clone(), t.runtime_mode);
+        self.agents.active = id.to_owned();
+        self.agents.draft_project = None;
+        let c = &mut self.agents.composer;
+        c.provider_id = provider;
+        c.model = model;
+        c.runtime = runtime_to_ui(runtime);
+    }
+
+    /// Thread data changed: plugins reading it re-render, and the view rebuilds.
+    pub(crate) fn agents_changed(&mut self) {
+        self.refresh_agent_view();
+        self.studio_changed();
+        self.refresh_open_plugins();
+    }
+
+    /// Creates a thread for the composer's prompt in the draft project, in an isolated
+    /// worktree when the composer asks for one.
+    fn new_agent_thread(&mut self, prompt: &str) -> Result<String, String> {
+        let project = self
+            .agents
+            .draft_project
+            .clone()
+            .unwrap_or_else(|| self.root.clone());
+        let id = self.agents.next_id();
+        let title: String = prompt
+            .lines()
+            .next()
+            .unwrap_or(prompt)
+            .chars()
+            .take(TITLE_CHARS)
+            .collect();
+        let c = self.agents.composer.clone();
+        let (worktree_path, branch) = if c.worktree {
+            let slug = worktree_slug(&title, &id);
+            if self.agents_live() {
+                let (path, branch) = create_thread_worktree(&project, &slug)?;
+                (Some(path), Some(branch))
+            } else {
+                // Scenes and tests show the branch without touching Git.
+                (
+                    Some(project.join(".zeile-worktrees").join(&slug)),
+                    Some(format!("zeile/{slug}")),
+                )
+            }
+        } else {
+            (None, None)
+        };
+        let now = now_ms();
+        self.agents.insert(AgentThread {
+            id: id.clone(),
+            project_name: project
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            project_path: project,
+            worktree_path,
+            branch,
+            title,
+            provider_id: c.provider_id,
+            model: c.model,
+            runtime_mode: runtime_from_ui(c.runtime),
+            created_ms: now,
+            updated_ms: now,
+            ..AgentThread::default()
+        });
+        self.agents.draft_project = None;
+        Ok(id)
+    }
+
+    /// Sends the composer's text: a new thread from a draft, else a follow-up turn.
+    pub(crate) fn send_agent_prompt(&mut self) {
+        let prompt = self.agents.composer.text.trim().to_owned();
+        if prompt.is_empty() {
+            return;
+        }
+        let id = if self.agents.thread(&self.agents.active).is_some() {
+            self.agents.active.clone()
+        } else {
+            match self.new_agent_thread(&prompt) {
+                Ok(id) => id,
+                Err(e) => {
+                    self.toast("error", "Could not start the thread", &e);
+                    return;
+                }
+            }
+        };
+        if self.agents.thread(&id).is_some_and(|t| {
+            matches!(
+                t.status,
+                ThreadStatus::Working | ThreadStatus::WaitingApproval
+            )
+        }) {
+            self.status(
+                Severity::Warning,
+                "agent: wait for this turn or stop it first",
+            );
+            return;
+        }
+        self.agents.composer.text.clear();
+        let live = self.agents_live();
+        let now = now_ms();
+        let Some(t) = self.agents.thread_mut(&id) else {
+            return;
+        };
+        t.turns.push(AgentTurn {
+            id: format!("{id}-u{}", t.turns.len()),
+            role: "user".to_owned(),
+            text: prompt.clone(),
+            ts_ms: now,
+            ..AgentTurn::default()
+        });
+        t.status = ThreadStatus::Working;
+        t.updated_ms = now;
+        let req = AgentRunRequest {
+            thread_id: id.clone(),
+            project_path: t.project_path.clone(),
+            working_dir: t
+                .worktree_path
+                .clone()
+                .unwrap_or_else(|| t.project_path.clone()),
+            provider_id: t.provider_id.clone(),
+            model: t.model.clone(),
+            runtime_mode: t.runtime_mode,
+            session_id: t.session_id.clone(),
+            prompt,
+            binary_override: None,
+        };
+        assistant_turn(t);
+        if live && let Err(e) = self.hub.start_agent_turn(req) {
+            self.apply_agent_event(&id, AgentStreamEvent::Failed(e));
+        }
+        if let Err(e) = self.agents.persist(&id) {
+            self.status(Severity::Warning, format!("agent threads: {e}"));
+        }
+        self.record_plugin_activity("agent");
+    }
+
+    fn stop_agent_thread(&mut self, id: &str) {
+        let live = self.agents_live() && self.hub.cancel_agent_turn(id);
+        if !live
+            && self.agents.thread(id).is_some_and(|t| {
+                matches!(
+                    t.status,
+                    ThreadStatus::Working | ThreadStatus::WaitingApproval
+                )
+            })
+        {
+            self.apply_agent_event(id, AgentStreamEvent::Failed("Stopped by you".into()));
+        }
+    }
+
+    fn delete_agent_thread(&mut self, id: &str) {
+        let Some(t) = self.agents.thread(id).cloned() else {
+            return;
+        };
+        if self.agents_live() {
+            self.hub.cancel_agent_turn(id);
+            if let Some(path) = &t.worktree_path
+                && let Err(e) = remove_thread_worktree(&t.project_path, path)
+            {
+                self.toast("warning", "Worktree kept", &e);
+            }
+        }
+        self.agents.threads.retain(|x| x.id != id);
+        if let Some(store) = &self.agents.store
+            && let Err(e) = store.delete_thread(id)
+        {
+            self.status(Severity::Warning, format!("agent threads: {e}"));
+        }
+        if self.agents.active == id {
+            self.agents.active = self
+                .agents
+                .threads
+                .first()
+                .map(|t| t.id.clone())
+                .unwrap_or_default();
+        }
+    }
+
+    /// Answers thread `id`'s pending approval (`approval_id` must match when given).
+    pub(crate) fn answer_agent_approval(
+        &mut self,
+        id: &str,
+        approval_id: &str,
+        allow: bool,
+    ) -> Result<(), String> {
+        let live = self.agents_live();
+        let Some(t) = self.agents.thread_mut(id) else {
+            return Err(format!("no agent thread `{id}`"));
+        };
+        let Some(pending) = t.pending_approval.clone() else {
+            return Err("nothing waits for approval".to_owned());
+        };
+        if !approval_id.is_empty() && pending.id != approval_id {
+            return Err(format!("approval `{approval_id}` is no longer pending"));
+        }
+        t.pending_approval = None;
+        t.status = ThreadStatus::Working;
+        t.updated_ms = now_ms();
+        let turn = assistant_turn(t);
+        if let Some(call) = turn
+            .tool_calls
+            .iter_mut()
+            .rev()
+            .find(|c| c.status == "pending")
+        {
+            call.status = if allow { "running" } else { "failed" }.to_owned();
+        }
+        if live {
+            self.hub.respond_agent_approval(id, &pending.id, allow);
+        }
+        let _ = self.agents.persist(id);
+        self.status(
+            Severity::Info,
+            if allow {
+                format!("Approved: {}", pending.summary)
+            } else {
+                format!("Denied: {}", pending.summary)
+            },
+        );
+        Ok(())
+    }
+
+    /// `ServiceReply::AgentStream`: streams one event into its thread.
+    pub(crate) fn on_agent_stream(&mut self, thread_id: &str, event: AgentStreamEvent) {
+        if self.agents.thread(thread_id).is_none() {
+            return;
+        }
+        self.apply_agent_event(thread_id, event);
+        self.agents_changed();
+    }
+
+    /// Applies one stream event to thread `id`, persisting everything but text deltas.
+    pub(crate) fn apply_agent_event(&mut self, id: &str, event: AgentStreamEvent) {
+        let delta = matches!(event, AgentStreamEvent::Delta(_));
+        let mut followed: Option<AgentFileChange> = None;
+        let mut approval: Option<AgentApproval> = None;
+        let now = now_ms();
+        {
+            let Some(t) = self.agents.thread_mut(id) else {
+                return;
+            };
+            t.updated_ms = now;
+            match event {
+                AgentStreamEvent::Delta(text) => {
+                    if t.status == ThreadStatus::Idle || t.status == ThreadStatus::Done {
+                        t.status = ThreadStatus::Working;
+                    }
+                    assistant_turn(t).text.push_str(&text);
+                }
+                AgentStreamEvent::ToolCall(call) => {
+                    upsert_tool_call(assistant_turn(t), call);
+                }
+                AgentStreamEvent::FileChanged(change) => {
+                    match t.touched_files.iter_mut().find(|f| f.path == change.path) {
+                        Some(f) => {
+                            f.added += change.added;
+                            f.removed += change.removed;
+                            f.summary.clone_from(&change.summary);
+                        }
+                        None => t.touched_files.push(change.clone()),
+                    }
+                    followed = Some(change);
+                }
+                AgentStreamEvent::SessionId(session) => t.session_id = Some(session),
+                AgentStreamEvent::ApprovalRequested(a) => {
+                    t.status = ThreadStatus::WaitingApproval;
+                    t.pending_approval = Some(a.clone());
+                    approval = Some(a);
+                }
+                AgentStreamEvent::Completed { duration_ms } => {
+                    t.status = ThreadStatus::Done;
+                    t.pending_approval = None;
+                    let turn = assistant_turn(t);
+                    turn.duration_ms = duration_ms;
+                    for c in &mut turn.tool_calls {
+                        if c.status == "running" || c.status == "pending" {
+                            c.status = "done".to_owned();
+                        }
+                    }
+                }
+                AgentStreamEvent::Failed(error) => {
+                    t.status = ThreadStatus::Failed;
+                    t.pending_approval = None;
+                    assistant_turn(t).error = Some(error);
+                }
+            }
+        }
+        if !delta && let Err(e) = self.agents.persist(id) {
+            self.status(Severity::Warning, format!("agent threads: {e}"));
+        }
+        if let Some(a) = approval {
+            let title = self
+                .agents
+                .thread(id)
+                .map(|t| t.title.clone())
+                .unwrap_or_default();
+            self.toast("warning", format!("Approval needed: {title}"), &a.summary);
+        }
+        if let Some(change) = followed
+            && self.studio.agent.follow_enabled
+        {
+            self.follow_agent_file(id, &change);
+        }
+    }
+
+    /// The working directory of thread `id`: its worktree, else its project.
+    fn agent_dir(&self, id: &str) -> PathBuf {
+        self.agents.thread(id).map_or_else(
+            || self.root.clone(),
+            |t| {
+                t.worktree_path
+                    .clone()
+                    .filter(|p| p.is_dir())
+                    .unwrap_or_else(|| t.project_path.clone())
+            },
+        )
+    }
+
+    /// Follow Agent: jumps into the file the agent just changed and lights the HUD.
+    fn follow_agent_file(&mut self, id: &str, change: &AgentFileChange) {
+        let path = self.agent_dir(id).join(&change.path);
+        let Some(t) = self.agents.thread(id).cloned() else {
+            return;
+        };
+        let banner = &mut self.studio.banner;
+        banner.active = true;
+        banner.task_title.clone_from(&t.title);
+        banner.agent_name = provider_short(&t.provider_id);
+        banner.project.clone_from(&t.project_name);
+        banner.summary = format!("+{} -{} · Following live", change.added, change.removed);
+        if path.is_file() {
+            self.close_agent_studio();
+            if let Ok(b) = self.open_path(&path) {
+                self.studio.banner.buffer = Some(b);
+                self.studio.banner.highlighted_lines = vec![0];
+            }
+        }
+        self.bump();
+    }
+
+    /// A diff pill or tool call's file: opens it in the editor.
+    fn open_agent_file(&mut self, path: &str) {
+        let id = self.agents.active.clone();
+        let target = if Path::new(path).is_absolute() {
+            PathBuf::from(path)
+        } else {
+            self.agent_dir(&id).join(path)
+        };
+        let target = if target.is_file() {
+            target
+        } else {
+            self.resolve(path)
+        };
+        match self.open_path(&target) {
+            Ok(_) => self.close_agent_studio(),
+            Err(e) => self.toast("warning", "Could not open the file", &e),
+        }
+    }
+
+    /// `editor.agent_control` for a thread id (from the Morrow `agent_studio` sidebar).
+    /// Returns `None` when `id` names no thread, so task ids keep their own meaning.
+    pub(crate) fn agent_thread_control(
+        &mut self,
+        action: &str,
+        id: &str,
+        payload: &str,
+    ) -> Option<Result<(), String>> {
+        self.agents.thread(id)?;
+        let out = match action {
+            "approve" | "reject" => self.answer_agent_approval(id, payload, action == "approve"),
+            "stop" => {
+                self.stop_agent_thread(id);
+                Ok(())
+            }
+            "focus" => {
+                self.agents.active = id.to_owned();
+                Ok(())
+            }
+            _ => return None,
+        };
+        self.agents_changed();
+        Some(out)
+    }
+
+    /// The payloads Morrow plugins read.
+    pub(crate) fn fill_agent_snapshot(&self, snap: &mut zeile_plugin_host::HostSnapshot) {
+        snap.agent_providers_json =
+            zeile_protocol::json_payload(&providers_payload(&self.agents.providers))
+                .unwrap_or_else(|_| zeile_plugin_host::EMPTY_AGENT_PROVIDERS_JSON.into());
+        snap.agent_threads_json = zeile_protocol::json_payload(&threads_payload(
+            &self.agents.active,
+            &self.agents.threads,
+        ))
+        .unwrap_or_else(|_| zeile_plugin_host::EMPTY_AGENT_THREADS_JSON.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugs_are_valid_worktree_names() {
+        assert_eq!(
+            worktree_slug("Fix the login timeout!", "th-17-3"),
+            "fix-the-login-timeout-th173"
+        );
+        assert_eq!(worktree_slug("", "th-1"), "thread-th1");
+        assert_eq!(worktree_slug("Ünïcode ✨ only", ""), "n-code-only");
+        let long = worktree_slug(&"word ".repeat(40), "th-9");
+        assert!(long.len() <= SLUG_CHARS + 8, "{long}");
+        for slug in [long, worktree_slug("a--b", "x")] {
+            assert!(
+                slug.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            );
+            assert!(!slug.starts_with('-') && !slug.ends_with('-'));
+        }
+    }
+
+    #[test]
+    fn ages_read_short() {
+        assert_eq!(ago(1_000, 30_000), "now");
+        assert_eq!(ago(0, 5 * 60_000), "5m");
+        assert_eq!(ago(0, 2 * 3_600_000), "2h");
+        assert_eq!(ago(0, 3 * 86_400_000), "3d");
+    }
+}

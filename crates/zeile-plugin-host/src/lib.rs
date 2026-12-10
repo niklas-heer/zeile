@@ -7,6 +7,9 @@
 //! - [`supervisor`]: plugin lifecycle, hot reload, and event/key/work dispatch.
 //! - [`config`]: pure `config.mr` evaluation with last-known-good fallback.
 //! - [`themes`]: pure standalone theme files (`~/.config/zeile/themes/*.mr`).
+//! - [`profiling`]: deterministic profiles, hotspots, and flame graphs of plugin runs.
+//! - [`regression`]: regression replays of recorded runs against changed programs.
+//! - [`sealed_state`]: tamper-evident plugin state in Morrow `MRSE` v1 envelopes.
 //!
 //! This crate never depends on `rune` or an async runtime.
 #![forbid(unsafe_code)]
@@ -14,24 +17,41 @@
 pub mod bridge;
 pub mod capabilities;
 pub mod config;
+pub mod profiling;
+pub mod regression;
 pub mod runner;
+pub mod sealed_state;
 pub mod supervisor;
 pub mod themes;
 
 pub use bridge::{
-    AGENT_CONTROL_ACTIONS, BufferReadView, EMPTY_AGENT_ACTIVITY_JSON, EMPTY_DIR_LISTING_JSON,
-    EMPTY_FORGE_LIST_JSON, EMPTY_TERMINAL_SNAPSHOT_JSON, EMPTY_VAULT_GRAPH_JSON, HostDataProvider,
-    HostSnapshot, PLUGIN_MANAGE_ACTIONS, PROJECTIONS, PluginBrokerPolicy, PolicyViolation,
-    QueuedWrite, ResolvedPath, WriteAccess, empty_stats_json, stats_period,
+    AGENT_CONTROL_ACTIONS, BufferReadView, EMPTY_AGENT_ACTIVITY_JSON, EMPTY_AGENT_PROVIDERS_JSON,
+    EMPTY_AGENT_THREADS_JSON, EMPTY_DIR_LISTING_JSON, EMPTY_FORGE_LIST_JSON,
+    EMPTY_TERMINAL_SNAPSHOT_JSON, EMPTY_VAULT_GRAPH_JSON, HostDataProvider, HostSnapshot,
+    PLUGIN_MANAGE_ACTIONS, PROJECTIONS, PluginBrokerPolicy, PolicyViolation, QueuedWrite,
+    ResolvedPath, WriteAccess, empty_stats_json, stats_period,
 };
 pub use capabilities::{
-    ApprovalStatus, ApprovedPlugin, CapabilityLockfile, LOCKFILE_VERSION, source_sha256,
+    ApprovalStatus, ApprovedPlugin, CapabilityDiffSummary, CapabilityEdge, CapabilityLockfile,
+    LOCKFILE_VERSION, diff_plugin_capabilities, diff_plugin_programs, source_sha256,
 };
-pub use config::{ConfigDiagnostics, ConfigManager, default_config_path};
+pub use config::{
+    ConfigDiagnostics, ConfigManager, default_config_path, keymap_preset_bindings,
+    normalize_keymap_name,
+};
+pub use profiling::{
+    FunctionHotspot, MAX_PROFILE_HOTSPOTS, PROFILE_FUEL_REGRESSION_PCT, PluginProfileSummary,
+    ProfileBaseline, profile_recorded_run,
+};
+pub use regression::{REGRESSION_FUEL_TOLERANCE_PCT, RegressionSummary, regression_check};
 pub use runner::{
     PluginLimits, REPLAY_RING_CAPACITY, RUN_LOG_CAPACITY, ReplayEntry, ReplayEntrySummary,
     ReplayRing, RunError, RunErrorKind, RunOutput, RunTelemetry, TranscriptCapture, run_export,
     run_export_with,
+};
+pub use sealed_state::{
+    MAX_SEAL_KEY_ID_BYTES, SEAL_KEY_LEN, SEALED_STATE_WORKFLOW_PREFIX, SealKey, SealStateError,
+    SealStatus, inspect_sealed_state, open_state, open_state_with_keys, seal_state,
 };
 pub use supervisor::{
     ApprovalRequest, ApproveError, DenyOutcome, DispatchResult, LoadedPlugin, PluginStatus,

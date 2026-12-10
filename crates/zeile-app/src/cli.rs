@@ -605,8 +605,8 @@ fn projects(env: &CliEnv, _a: &Args) -> Report {
 
 // ----- doctor ------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Level {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Level {
     Ok,
     Info,
     Warn,
@@ -631,6 +631,60 @@ impl Level {
             Self::Error => "✗",
         }
     }
+}
+
+/// The Morrow release Zeile embeds (the workspace pins its exact commit).
+pub(crate) const MORROW_VERSION: &str = "0.9.0";
+
+/// The `ai-providers` doctor check: how many terms-of-service-safe providers are ready,
+/// and their names. Only names and lanes are reported, never a key or its value.
+pub(crate) fn ai_providers_check(
+    providers: &[zeile_services::ProviderStatus],
+    system: bool,
+) -> (Level, String) {
+    if !system {
+        return (Level::Info, "not checked in isolated mode".to_owned());
+    }
+    let ready: Vec<&str> = providers
+        .iter()
+        .filter(|p| p.available)
+        .map(|p| p.name.as_str())
+        .collect();
+    if ready.is_empty() {
+        return (
+            Level::Info,
+            format!(
+                "0 of {} ready · install an official agent CLI, an ACP adapter, or Ollama, or set a provider API key",
+                providers.len()
+            ),
+        );
+    }
+    (
+        Level::Ok,
+        format!(
+            "{} of {} ready: {}",
+            ready.len(),
+            providers.len(),
+            ready.join(", ")
+        ),
+    )
+}
+
+/// Providers as `doctor --json` lists them: id, name, lane, and readiness only.
+pub(crate) fn ai_providers_json(providers: &[zeile_services::ProviderStatus]) -> Value {
+    Value::Array(
+        providers
+            .iter()
+            .map(|p| {
+                json!({
+                    "id": p.id,
+                    "name": p.name,
+                    "lane": crate::agents::lane_label(p.lane),
+                    "available": p.available,
+                })
+            })
+            .collect(),
+    )
 }
 
 fn doctor(env: &CliEnv, _a: &Args) -> Report {
@@ -681,7 +735,6 @@ fn doctor(env: &CliEnv, _a: &Args) -> Report {
         ("git", Level::Warn),
         ("repot", Level::Info),
         ("rust-analyzer", Level::Info),
-        ("morrow", Level::Info),
     ] {
         let found = if env.system {
             zeile_services::lsp::find_on_path(tool)
@@ -693,6 +746,29 @@ fn doctor(env: &CliEnv, _a: &Args) -> Report {
             None => (tool, missing, "not on PATH".to_owned()),
         });
     }
+
+    // The Morrow runtime is built in; a `morrow` CLI on PATH is optional.
+    let morrow_cli = if env.system {
+        zeile_services::lsp::find_on_path("morrow")
+    } else {
+        None
+    };
+    checks.push((
+        "morrow",
+        Level::Ok,
+        format!(
+            "v{MORROW_VERSION} embedded · profiler, regression replay, MRSE v1 sealing{}",
+            morrow_cli.map_or_else(String::new, |p| format!(" · CLI {}", tilde(&p)))
+        ),
+    ));
+
+    let providers = if env.system {
+        zeile_services::discover_providers()
+    } else {
+        Vec::new()
+    };
+    let (level, detail) = ai_providers_check(&providers, env.system);
+    checks.push(("ai-providers", level, detail));
 
     checks.push(match env.stats_path.as_deref() {
         None => (
@@ -807,7 +883,12 @@ fn doctor(env: &CliEnv, _a: &Args) -> Report {
         .map(|(name, level, detail)| json!({ "name": name, "status": level.as_str(), "detail": detail }))
         .collect();
     Report {
-        json: json!({ "ok": ok, "version": env!("CARGO_PKG_VERSION"), "checks": rows }),
+        json: json!({
+            "ok": ok,
+            "version": env!("CARGO_PKG_VERSION"),
+            "checks": rows,
+            "ai_providers": ai_providers_json(&providers),
+        }),
         text,
         code: i32::from(!ok),
     }

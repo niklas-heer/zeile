@@ -2702,3 +2702,424 @@ mod wave7b {
         assert!(rt.find("git-workbench").is_some());
     }
 }
+
+// ----- v0.6.0 wave 2: VS Code and Zed homes, the Agent Studio ---------------------------
+
+mod wave2_v060 {
+    use super::*;
+    use zeile_core::{Keymap, KeymapPreset};
+    use zeile_ui_rune::{
+        AgentApprovalView, AgentComposer, AgentFilePill, AgentProjectGroup, AgentProviderView,
+        AgentRole, AgentStudioCmd, AgentStudioView, AgentThreadDetail, AgentThreadRow,
+        AgentThreadState, AgentToolCallView, AgentTurnView,
+    };
+
+    fn texts(rt: &Runtime<UiState>) -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.text)
+            .collect()
+    }
+
+    fn agent_cmds(rt: &Runtime<UiState>) -> Vec<AgentStudioCmd> {
+        host_cmds(rt)
+            .into_iter()
+            .filter_map(|c| match c {
+                UiCommand::Agent(a) => Some(a),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn click(rt: &mut Runtime<UiState>, key: &str) {
+        assert!(rt.find(key).is_some(), "{key} is laid out");
+        rt.click(key);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn provider(id: &str, name: &str, compliance: &str, available: bool) -> AgentProviderView {
+        AgentProviderView {
+            id: id.into(),
+            name: name.into(),
+            short: name.split(' ').next().unwrap_or(name).into(),
+            compliance: compliance.into(),
+            available,
+            detail: if available { "ready" } else { "not installed" }.into(),
+            models: if id == "claude" {
+                vec!["sonnet".into(), "opus".into()]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn studio() -> AgentStudioView {
+        let providers = vec![
+            provider("claude", "Claude Code", "Official CLI", true),
+            provider("codex", "Codex CLI", "Official CLI", true),
+            provider("gemini", "Gemini CLI", "Official CLI", false),
+            provider("acp", "ACP Harness", "Open ACP", true),
+            provider("anthropic-api", "Anthropic API", "Official API", true),
+            provider("openai-api", "OpenAI API", "Official API", false),
+            provider("gemini-api", "Gemini API", "Official API", false),
+            provider("openrouter", "OpenRouter", "Official API", false),
+            provider("ollama", "Ollama", "Local", true),
+        ];
+        AgentStudioView {
+            projects: vec![
+                AgentProjectGroup {
+                    name: "zeile".into(),
+                    path: "/src/zeile".into(),
+                    active: true,
+                    threads: vec![
+                        AgentThreadRow {
+                            id: "th-1".into(),
+                            title: "Refactor the config parser".into(),
+                            state: AgentThreadState::Approval,
+                            provider: "Claude".into(),
+                            branch: "zeile/refactor-config".into(),
+                            when: "2m".into(),
+                            selected: true,
+                        },
+                        AgentThreadRow {
+                            id: "th-2".into(),
+                            title: "Zed keymap".into(),
+                            state: AgentThreadState::Done,
+                            provider: "Codex".into(),
+                            branch: String::new(),
+                            when: "1h".into(),
+                            selected: false,
+                        },
+                    ],
+                },
+                AgentProjectGroup {
+                    name: "morrow".into(),
+                    path: "/src/morrow".into(),
+                    active: false,
+                    threads: vec![AgentThreadRow {
+                        id: "th-3".into(),
+                        title: "Profile vtables".into(),
+                        state: AgentThreadState::Working,
+                        provider: "ACP".into(),
+                        branch: "zeile/vtables".into(),
+                        when: "now".into(),
+                        selected: false,
+                    }],
+                },
+            ],
+            thread: Some(AgentThreadDetail {
+                id: "th-1".into(),
+                title: "Refactor the config parser".into(),
+                project: "zeile".into(),
+                branch: "zeile/refactor-config".into(),
+                worktree: true,
+                provider: "Claude Code".into(),
+                compliance: "Official CLI".into(),
+                model: "sonnet".into(),
+                state: AgentThreadState::Approval,
+                turns: vec![
+                    AgentTurnView {
+                        role: AgentRole::User,
+                        text: "Split the parser into modules".into(),
+                        ..AgentTurnView::default()
+                    },
+                    AgentTurnView {
+                        role: AgentRole::Assistant,
+                        text: "I moved the lexer out.".into(),
+                        tool_calls: vec![AgentToolCallView {
+                            name: "Edit".into(),
+                            summary: "src/lexer.rs".into(),
+                            file_path: "src/lexer.rs".into(),
+                            status: "done".into(),
+                            duration_ms: 120,
+                        }],
+                        streaming: true,
+                        ..AgentTurnView::default()
+                    },
+                ],
+                files: vec![AgentFilePill {
+                    path: "src/lexer.rs".into(),
+                    added: 40,
+                    removed: 12,
+                }],
+                pending_approval: Some(AgentApprovalView {
+                    id: "ap-1".into(),
+                    summary: "Run the tests".into(),
+                    command_or_path: "cargo test -p zeile-config".into(),
+                }),
+            }),
+            providers,
+            composer: AgentComposer {
+                text: String::new(),
+                provider_id: "claude".into(),
+                model: "sonnet".into(),
+                ..AgentComposer::default()
+            },
+            ..AgentStudioView::default()
+        }
+    }
+
+    fn studio_runtime() -> Runtime<UiState> {
+        runtime_with(studio())
+    }
+
+    fn runtime_with(view: AgentStudioView) -> Runtime<UiState> {
+        let mut host = SimpleHost::new(Workspace::with_text(RUST));
+        host.set_agent_studio(Some(view));
+        let mut rt = runtime(host);
+        settle(&mut rt);
+        rt
+    }
+
+    #[test]
+    fn start_page_offers_six_homes_in_a_three_by_two_grid() {
+        let mut host = SimpleHost::new(Workspace::with_text(RUST));
+        host.set_start_page(Some(StartPage {
+            recent: Vec::new(),
+            keymap: "helix".into(),
+            theme: "zeile-dark".into(),
+        }));
+        let mut rt = runtime(host);
+        let homes = ["helix", "neovim", "doom", "emacs", "vscode", "zed"];
+        for id in homes {
+            assert!(rt.find(&format!("start-keymap-{id}")).is_some(), "{id}");
+        }
+        // Two rows of three cards each.
+        let rows: Vec<f32> = homes
+            .iter()
+            .map(|id| rect_of(&rt, &format!("start-keymap-{id}"))[1])
+            .collect();
+        assert!(
+            rows[..3].iter().all(|y| (y - rows[0]).abs() < 0.5),
+            "{rows:?}"
+        );
+        assert!(
+            rows[3..].iter().all(|y| (y - rows[3]).abs() < 0.5),
+            "{rows:?}"
+        );
+        assert!(rows[3] > rows[0], "{rows:?}");
+        let shown = texts(&rt);
+        assert!(
+            shown
+                .iter()
+                .any(|t| t == "Modeless · Ctrl/Cmd+P, Ctrl/Cmd+S"),
+            "{shown:?}"
+        );
+        assert!(
+            shown
+                .iter()
+                .any(|t| t == "Modeless · Ctrl/Cmd+P, Ctrl/Cmd+J"),
+            "{shown:?}"
+        );
+
+        click(&mut rt, "start-keymap-vscode");
+        click(&mut rt, "start-keymap-zed");
+        let cmds = host_cmds(&rt);
+        assert!(
+            cmds.contains(&UiCommand::SelectKeymap("vscode".into())),
+            "{cmds:?}"
+        );
+        assert!(
+            cmds.contains(&UiCommand::SelectKeymap("zed".into())),
+            "{cmds:?}"
+        );
+    }
+
+    #[test]
+    fn vscode_and_zed_show_their_name_in_the_mode_pill() {
+        for (preset, badge) in [
+            (KeymapPreset::VsCode, "VS CODE"),
+            (KeymapPreset::Zed, "ZED"),
+        ] {
+            let mut ws = Workspace::with_text(RUST);
+            ws.set_keymap(Keymap::for_preset(preset));
+            assert_eq!(ws.mode(), Mode::Insert);
+            let rt = runtime(SimpleHost::new(ws));
+            assert!(rt.find("mode-pill").is_some());
+            let shown = texts(&rt);
+            assert!(shown.iter().any(|t| t == badge), "{badge}: {shown:?}");
+            assert!(!shown.iter().any(|t| t == "INSERT"), "{shown:?}");
+        }
+        // Helix still names its modes.
+        let mut ws = Workspace::with_text(RUST);
+        ws.set_keymap(Keymap::for_preset(KeymapPreset::Helix));
+        let rt = runtime(SimpleHost::new(ws));
+        assert!(texts(&rt).iter().any(|t| t == "NORMAL"));
+    }
+
+    #[test]
+    fn agent_studio_renders_the_rail_turns_approval_and_composer() {
+        let rt = studio_runtime();
+        for key in [
+            "agent-studio",
+            "agent-rail",
+            "agent-new-thread",
+            "agent-project-0",
+            "agent-project-1",
+            "agent-thread-th-1",
+            "agent-thread-th-1-dot",
+            "agent-thread-th-1-branch",
+            "agent-thread-th-3",
+            "agent-header",
+            "agent-title",
+            "agent-branch-pill",
+            "agent-compliance",
+            "agent-follow",
+            "agent-turn-0",
+            "agent-turn-1",
+            "agent-turn-1-streaming",
+            "agent-tool-1-0",
+            "agent-file-0",
+            "agent-approval",
+            "agent-approve",
+            "agent-deny",
+            "agent-composer",
+            "agent-provider-pill",
+            "agent-model-pill",
+            "agent-runtime-pill",
+            "agent-worktree-toggle",
+            "agent-stop",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} is laid out");
+        }
+        // A thread that waits on you offers Stop, not Send.
+        assert!(rt.find("agent-send").is_none());
+        // The studio replaces the panes; the buffer is not drawn underneath.
+        assert!(rt.find("agent-providers").is_none());
+        let shown = texts(&rt);
+        assert!(
+            shown
+                .iter()
+                .any(|t| t.contains("cargo test -p zeile-config")),
+            "{shown:?}"
+        );
+        assert!(
+            shown.iter().any(|t| t.contains("Official CLI")),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
+    fn agent_studio_clicks_reach_the_host() {
+        // Approve and Deny each answer the pending card (which then goes away).
+        for (key, want) in [
+            ("agent-approve", AgentStudioCmd::Approve),
+            ("agent-deny", AgentStudioCmd::Deny),
+        ] {
+            let mut rt = studio_runtime();
+            click(&mut rt, key);
+            settle(&mut rt);
+            assert!(agent_cmds(&rt).contains(&want), "{want:?}");
+            assert!(rt.find("agent-approval").is_none(), "{key} clears the card");
+        }
+
+        let mut rt = studio_runtime();
+        for key in [
+            "agent-stop",
+            "agent-provider-pill",
+            "agent-worktree-toggle",
+            "agent-thread-th-3",
+            "agent-file-0",
+        ] {
+            click(&mut rt, key);
+        }
+        settle(&mut rt);
+        let cmds = agent_cmds(&rt);
+        for want in [
+            AgentStudioCmd::StopThread,
+            AgentStudioCmd::ToggleProviderMenu,
+            AgentStudioCmd::ToggleWorktree,
+            AgentStudioCmd::SelectThread("th-3".into()),
+            AgentStudioCmd::OpenFile("src/lexer.rs".into()),
+        ] {
+            assert!(cmds.contains(&want), "{want:?} in {cmds:?}");
+        }
+        assert!(
+            self::host(&rt)
+                .agent_studio_view()
+                .unwrap()
+                .composer
+                .worktree
+        );
+
+        // The provider menu lists the ready providers; picking one reaches the host.
+        settle(&mut rt);
+        if rt.find("agent-provider-menu").is_none() {
+            click(&mut rt, "agent-provider-pill");
+            settle(&mut rt);
+        }
+        click(&mut rt, "agent-provider-codex");
+        assert!(
+            agent_cmds(&rt).contains(&AgentStudioCmd::SelectProvider("codex".into())),
+            "{:?}",
+            agent_cmds(&rt)
+        );
+
+        // An idle thread offers Send, which goes out with the composer's text.
+        let mut view = studio();
+        if let Some(t) = view.thread.as_mut() {
+            t.state = AgentThreadState::Done;
+            t.pending_approval = None;
+        }
+        let mut rt = runtime_with(view);
+        type_text(&mut rt, "go");
+        click(&mut rt, "agent-send");
+        assert!(agent_cmds(&rt).contains(&AgentStudioCmd::SendPrompt));
+        assert!(
+            self::host(&rt)
+                .agent_studio_view()
+                .unwrap()
+                .composer
+                .text
+                .is_empty(),
+            "sending clears the composer"
+        );
+    }
+
+    #[test]
+    fn typing_in_the_studio_edits_the_composer_not_the_buffer() {
+        let mut rt = studio_runtime();
+        let before = active_text(&rt);
+        type_text(&mut rt, "ihello world");
+        rt.ime(Ime::Commit("ünï".into()));
+        rt.frame(1.0 / 60.0);
+        press(&mut rt, Key::Backspace);
+        assert_eq!(active_text(&rt), before, "the buffer is untouched");
+        let composer = &self::host(&rt).agent_studio_view().unwrap().composer.text;
+        assert_eq!(composer, "ihello worldün");
+        // Escape closes the studio.
+        press(&mut rt, Key::Escape);
+        settle(&mut rt);
+        assert!(agent_cmds(&rt).contains(&AgentStudioCmd::Close));
+        assert!(rt.find("agent-studio").is_none());
+    }
+
+    #[test]
+    fn the_providers_tab_lists_all_nine_tos_safe_providers() {
+        let mut rt = studio_runtime();
+        click(&mut rt, "agent-tab-providers");
+        settle(&mut rt);
+        for id in [
+            "claude",
+            "codex",
+            "gemini",
+            "acp",
+            "anthropic-api",
+            "openai-api",
+            "gemini-api",
+            "openrouter",
+            "ollama",
+        ] {
+            assert!(
+                rt.find(&format!("agent-provider-row-{id}")).is_some(),
+                "{id}"
+            );
+        }
+        let shown = texts(&rt);
+        for lane in ["Official CLI", "Open ACP", "Official API", "Local"] {
+            assert!(shown.iter().any(|t| t.contains(lane)), "{lane}: {shown:?}");
+        }
+    }
+}

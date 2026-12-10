@@ -848,7 +848,7 @@ fn keymap_homes_switch_live_with_signature_bindings_and_palette_hints() {
 
     // The keymap picker (space t k) switches to Neovim with `2`.
     keys(&mut c, " tk");
-    assert!(matches!(c.overlay(), Some(UiOverlay::KeymapPicker(p)) if p.rows.len() == 4));
+    assert!(matches!(c.overlay(), Some(UiOverlay::KeymapPicker(p)) if p.rows.len() == 6));
     keys(&mut c, "2");
     assert!(c.overlay().is_none());
     assert_eq!(c.ws.keymap().preset(), KeymapPreset::Neovim);
@@ -2236,6 +2236,7 @@ fn cli_doctor_reports_every_check_as_json() {
         "repot",
         "rust-analyzer",
         "morrow",
+        "ai-providers",
         "stats",
         "builtin-plugins",
         "themes",
@@ -5916,5 +5917,302 @@ index 3333333..4444444 100644
             c.snapshot().forge_list_json,
             zeile_plugin_host::EMPTY_FORGE_LIST_JSON
         );
+    }
+}
+
+/// v0.6.0 wave 2: VS Code and Zed homes, the Agent Studio, and the Morrow v0.9.0 tooling.
+mod wave2_v060 {
+    use super::*;
+    use zeile_plugin_host::ConfigManager;
+    use zeile_protocol::EditorConfig;
+    use zeile_services::{
+        AgentApproval, AgentFileChange, AgentStreamEvent, AgentToolCall, ProviderLane,
+        ProviderStatus, ThreadStatus,
+    };
+    use zeile_ui_rune::{AgentStudioCmd, AgentThreadState};
+
+    fn config_on_disk(path: &Path) -> EditorConfig {
+        let manager = ConfigManager::load_or_default(path);
+        assert_eq!(manager.last_error(), None, "config.mr loads");
+        manager.config().clone()
+    }
+
+    fn agent(c: &mut Controller, cmd: AgentStudioCmd) {
+        c.command(UiCommand::Agent(cmd));
+    }
+
+    #[test]
+    fn vscode_and_zed_rest_in_insert_and_persist_to_config() {
+        let (dir, file) = workspace();
+        let config = test_dir("wave2-keymaps").join("zeile").join("config.mr");
+        let mut c = Controller::new(ControllerOptions {
+            config_path: Some(config.clone()),
+            ..ControllerOptions::isolated(&dir)
+        });
+        c.open_path(&file).unwrap();
+
+        for (cmd, preset, id) in [
+            (CommandId::SetKeymapVsCode, KeymapPreset::VsCode, "vscode"),
+            (CommandId::SetKeymapZed, KeymapPreset::Zed, "zed"),
+        ] {
+            let out = c.ws.execute_command(cmd);
+            c.handle_outcome(out);
+            assert_eq!(c.ws.keymap().preset(), preset);
+            assert_eq!(c.ws.mode(), Mode::Insert, "{id} rests in Insert");
+            assert_eq!(config_on_disk(&config).keymap, id, "{id} persists");
+        }
+
+        // Typing inserts straight away, like the editors these homes copy.
+        c.ime_commit("zed");
+        assert!(text_of(&c, c.ws.active_buffer_id()).starts_with("zed"));
+
+        // The keymap picker offers both homes.
+        c.command(UiCommand::OpenKeymapPicker);
+        let Some(UiOverlay::KeymapPicker(p)) = c.overlay() else {
+            panic!("keymap picker")
+        };
+        let labels: Vec<String> = p.rows.iter().map(|r| r.label.clone()).collect();
+        assert_eq!(p.rows.len(), 6, "{labels:?}");
+        assert!(labels.iter().any(|l| l.contains("VS Code")), "{labels:?}");
+        assert!(labels.iter().any(|l| l.contains("Zed")), "{labels:?}");
+        assert!(p.rows.iter().any(|r| r.active && r.label.contains("Zed")));
+    }
+
+    #[test]
+    fn official_api_byok_projects_to_the_protocol_lane() {
+        let providers = crate::scenes::demo_providers();
+        assert_eq!(providers.len(), 9);
+        let payload = crate::agents::providers_payload(&providers);
+        assert_eq!(payload.len(), 9, "every TOS-safe provider is listed");
+        let api = payload.iter().find(|p| p.id == "anthropic-api").unwrap();
+        assert_eq!(api.lane, "Official API");
+        assert!(api.detail.contains("BYOK"), "{}", api.detail);
+        assert_eq!(api.default_model, "claude-sonnet-5-5");
+        assert_eq!(api.models[0], "claude-sonnet-5-5");
+        for p in &payload {
+            assert!(
+                ["Official CLI", "Open ACP", "Official API", "Local"].contains(&p.lane.as_str()),
+                "{}: {}",
+                p.id,
+                p.lane
+            );
+        }
+        let missing = payload.iter().find(|p| p.id == "openai-api").unwrap();
+        assert!(!missing.available);
+        assert_eq!(missing.status, "missing");
+    }
+
+    #[test]
+    fn agent_stream_fills_a_thread_and_approvals_answer_it() {
+        let dir = test_dir("wave2-agent-stream");
+        let mut c = Controller::new(ControllerOptions::isolated(&dir));
+        assert!(!c.agents.persistent(), "tests keep threads in memory");
+        c.agents.set_providers(crate::scenes::demo_providers());
+        c.command(UiCommand::ToggleAgentMode);
+        assert!(c.agent_studio().is_some(), "the studio opens");
+
+        agent(&mut c, AgentStudioCmd::SelectProvider("claude".into()));
+        agent(&mut c, AgentStudioCmd::ToggleWorktree);
+        agent(
+            &mut c,
+            AgentStudioCmd::ComposerEdit("Refactor the parser".into()),
+        );
+        let before = text_of(&c, c.ws.active_buffer_id());
+        agent(&mut c, AgentStudioCmd::SendPrompt);
+        assert_eq!(
+            text_of(&c, c.ws.active_buffer_id()),
+            before,
+            "the composer never edits the buffer"
+        );
+
+        let v = c.agent_studio().unwrap();
+        let t = v.thread.as_ref().expect("a new thread is active");
+        assert_eq!(t.state, AgentThreadState::Working);
+        assert_eq!(t.compliance, "Official CLI");
+        assert!(
+            t.worktree && t.branch.starts_with("zeile/refactor-the-parser"),
+            "{}",
+            t.branch
+        );
+        assert!(v.composer.text.is_empty(), "sending clears the composer");
+        let id = t.id.clone();
+
+        for event in [
+            AgentStreamEvent::Delta("Reading ".into()),
+            AgentStreamEvent::Delta("the parser.".into()),
+            AgentStreamEvent::ToolCall(AgentToolCall {
+                id: "tc-1".into(),
+                name: "Edit".into(),
+                summary: "src/parser.rs".into(),
+                file_path: Some("src/parser.rs".into()),
+                status: "pending".into(),
+                duration_ms: 0,
+            }),
+            AgentStreamEvent::FileChanged(AgentFileChange {
+                path: "src/parser.rs".into(),
+                added: 12,
+                removed: 3,
+                summary: String::new(),
+            }),
+            AgentStreamEvent::ApprovalRequested(AgentApproval {
+                id: "ap-1".into(),
+                summary: "Run the tests".into(),
+                command_or_path: "cargo test".into(),
+                created_ms: 0,
+            }),
+        ] {
+            c.handle_reply(ServiceReply::AgentStream {
+                thread_id: id.clone(),
+                event,
+            });
+        }
+        let t = c.agent_studio().unwrap().thread.clone().unwrap();
+        assert_eq!(t.state, AgentThreadState::Approval);
+        let reply = t.turns.last().unwrap();
+        assert_eq!(reply.text, "Reading the parser.");
+        assert!(reply.streaming);
+        assert_eq!(reply.tool_calls.len(), 1);
+        assert_eq!(t.files.len(), 1);
+        assert_eq!(
+            t.pending_approval.as_ref().unwrap().command_or_path,
+            "cargo test"
+        );
+
+        // Plugins see the same threads through the snapshot.
+        let snap = c.snapshot();
+        assert!(
+            snap.agent_threads_json.contains(&id),
+            "{}",
+            snap.agent_threads_json
+        );
+        assert!(snap.agent_providers_json.contains("Official API"));
+
+        // A stale approval id is refused; the current one is approved.
+        assert!(c.agent_control("approve", &id, "ap-0").is_err());
+        c.agent_control("approve", &id, "ap-1").unwrap();
+        assert_eq!(c.agents.thread(&id).unwrap().status, ThreadStatus::Working);
+        assert!(c.agents.thread(&id).unwrap().pending_approval.is_none());
+
+        c.handle_reply(ServiceReply::AgentStream {
+            thread_id: id.clone(),
+            event: AgentStreamEvent::Completed { duration_ms: 4_200 },
+        });
+        let t = c.agent_studio().unwrap().thread.clone().unwrap();
+        assert_eq!(t.state, AgentThreadState::Done);
+        assert!(!t.turns.last().unwrap().streaming);
+
+        // A follow-up asks again; Deny refuses it.
+        c.handle_reply(ServiceReply::AgentStream {
+            thread_id: id.clone(),
+            event: AgentStreamEvent::ApprovalRequested(AgentApproval {
+                id: "ap-2".into(),
+                summary: "Delete a file".into(),
+                command_or_path: "rm build.rs".into(),
+                created_ms: 0,
+            }),
+        });
+        agent(&mut c, AgentStudioCmd::Deny);
+        assert!(c.agents.thread(&id).unwrap().pending_approval.is_none());
+
+        // Esc-style close hides the studio; the thread stays.
+        agent(&mut c, AgentStudioCmd::Close);
+        assert!(c.agent_studio().is_none());
+        assert!(c.agents.thread(&id).is_some());
+    }
+
+    #[test]
+    fn studio_keys_type_into_the_composer_not_the_buffer() {
+        let (dir, file) = workspace();
+        let mut c = Controller::new(ControllerOptions::isolated(&dir));
+        c.open_path(&file).unwrap();
+        let before = text_of(&c, c.ws.active_buffer_id());
+        c.command(UiCommand::ToggleAgentMode);
+        // Without the UI, plain keys reach the controller: they must not edit the buffer.
+        keys(&mut c, "ihello");
+        c.ime_commit("world");
+        assert_eq!(text_of(&c, c.ws.active_buffer_id()), before);
+        assert!(c.agent_studio().is_some());
+    }
+
+    #[test]
+    fn doctor_lists_ai_providers_by_name_only() {
+        use crate::cli::{Level, ai_providers_check, ai_providers_json};
+        let providers = crate::scenes::demo_providers();
+        let (level, detail) = ai_providers_check(&providers, true);
+        assert_eq!(level, Level::Ok);
+        assert!(
+            detail.starts_with("5 of 9 ready: Claude Code, Codex CLI"),
+            "{detail}"
+        );
+        assert!(
+            !detail.contains("KEY"),
+            "never key names or values: {detail}"
+        );
+        let json = ai_providers_json(&providers);
+        assert_eq!(json.as_array().unwrap().len(), 9);
+        assert_eq!(json[4]["lane"], "Official API");
+        assert!(json[4].get("detail").is_none(), "details are not exported");
+
+        let none: Vec<ProviderStatus> = providers
+            .into_iter()
+            .map(|p| ProviderStatus {
+                available: false,
+                ..p
+            })
+            .collect();
+        assert_eq!(ai_providers_check(&none, true).0, Level::Info);
+        assert_eq!(ai_providers_check(&none, false).0, Level::Info);
+        let _ = ProviderLane::OfficialApiByok;
+
+        let dir = test_dir("wave2-doctor");
+        let v = cli_json(&cli_env(&dir), &["doctor", "--json"]);
+        let morrow = v["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "morrow")
+            .unwrap();
+        assert_eq!(morrow["status"], "ok");
+        assert!(
+            morrow["detail"].as_str().unwrap().contains("v0.9.0"),
+            "{morrow}"
+        );
+        assert!(v["ai_providers"].is_array());
+    }
+
+    #[test]
+    fn agent_and_inspector_scenes_show_the_new_surfaces() {
+        let dir = test_dir("wave2-scenes");
+        let mut c = Controller::new(ControllerOptions::isolated(&dir));
+        c.apply_scene("agent");
+        let v = c.agent_studio().expect("the agent scene opens the studio");
+        assert_eq!(v.providers.len(), 9);
+        assert!(v.projects.len() >= 3, "{:?}", v.projects.len());
+        let t = v.thread.as_ref().unwrap();
+        assert_eq!(t.state, AgentThreadState::Approval);
+        assert!(t.pending_approval.is_some());
+
+        c.apply_scene("inspector");
+        assert!(c.agent_studio().is_none(), "scenes reset the studio");
+        assert!(
+            matches!(&c.inspector.profile, Some(Ok(p)) if !p.hotspots.is_empty()),
+            "{:?}",
+            c.inspector.profile
+        );
+        assert!(
+            matches!(&c.inspector.regression, Some(Ok(r)) if r.ok),
+            "{:?}",
+            c.inspector.regression
+        );
+        assert!(
+            matches!(&c.inspector.seal, Some(Ok(_))),
+            "{:?}",
+            c.inspector.seal
+        );
+
+        let path = c.export_flamegraph().expect("a flame graph is written");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("<"));
+        assert!(c.toasts().iter().any(|t| t.title == "Flame graph saved"));
+        let _ = std::fs::remove_file(path);
     }
 }

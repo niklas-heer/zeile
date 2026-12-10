@@ -659,20 +659,20 @@ fn db_files(path: &Path) -> [PathBuf; 3] {
 
 /// Sets `path`'s Unix permission bits to `mode` (no-op elsewhere).
 #[cfg(unix)]
-fn restrict_permissions(path: &Path, mode: u32) -> Result<(), String> {
+pub(crate) fn restrict_permissions(path: &Path, mode: u32) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
         .map_err(|e| format!("chmod {mode:o} {}: {e}", path.display()))
 }
 
 #[cfg(not(unix))]
-fn restrict_permissions(_path: &Path, _mode: u32) -> Result<(), String> {
+pub(crate) fn restrict_permissions(_path: &Path, _mode: u32) -> Result<(), String> {
     Ok(())
 }
 
 /// Creates `path` as an empty `0600` file if it does not exist, so the database is
 /// never briefly readable by others, then forces `0600` on an existing one.
-fn create_private_file(path: &Path) -> Result<(), String> {
+pub(crate) fn create_private_file(path: &Path) -> Result<(), String> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(false);
     #[cfg(unix)]

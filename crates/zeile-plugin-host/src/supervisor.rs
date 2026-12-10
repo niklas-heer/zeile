@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use morrow::{HostValue, ReplayError, Transcript, replay_transcript};
+use morrow::{
+    HostValue, ProfileReport, ReplayError, Transcript, program_sha256, replay_transcript,
+};
 use zeile_protocol::{
     Action, BUILTIN_PLUGINS, CapabilitySummary, CompiledModule, HostCodec, PLUGIN_EXPORTS,
     PluginEvent, PluginView, StateEnvelope, UiToast, WorkReply, WorkRequest, builtin_plugin_source,
@@ -18,11 +20,16 @@ use zeile_protocol::{
 use crate::bridge::{
     HostDataProvider, HostSnapshot, PluginBrokerPolicy, PolicyViolation, QueuedWrite, WriteAccess,
 };
-use crate::capabilities::{ApprovalStatus, CapabilityLockfile, source_sha256};
+use crate::capabilities::{
+    ApprovalStatus, CapabilityDiffSummary, CapabilityLockfile, diff_plugin_programs, source_sha256,
+};
+use crate::profiling::{PluginProfileSummary, profile_recorded_run};
+use crate::regression::{RegressionSummary, regression_check};
 use crate::runner::{
     PluginLimits, REPLAY_RING_CAPACITY, ReplayEntrySummary, ReplayRing, RunOutput, RunTelemetry,
     TranscriptCapture, now_ms, run_export_with,
 };
+use crate::sealed_state::{SealKey, SealStatus, open_state, seal_state};
 
 /// Whether a plugin may run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,6 +299,8 @@ pub struct PluginSupervisor {
     reserved_builtins: BTreeSet<String>,
     /// Debug recording: also keep transcripts of successful `view` runs.
     record_all_runs: bool,
+    /// The latest deterministic profile of each plugin, the baseline for the next one.
+    profiles: BTreeMap<String, ProfileReport>,
 }
 
 /// Run an export, log it in the replay ring's run log, and keep its transcript when it
@@ -376,6 +385,7 @@ impl PluginSupervisor {
                 .map(|(name, _)| (*name).to_owned())
                 .collect(),
             record_all_runs: false,
+            profiles: BTreeMap::new(),
         }
     }
 
@@ -1248,6 +1258,215 @@ impl PluginSupervisor {
                 entry.plugin
             ),
         })
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Inspector tooling: profiles, regression replays, capability previews, sealed state
+// ---------------------------------------------------------------------------------------
+
+impl PluginSupervisor {
+    /// Profile `name`'s `view` export deterministically against `snap`.
+    ///
+    /// The view runs once with writes refused and its transcript captured (outside the
+    /// replay ring, so telemetry and counters are untouched), then `morrow::profile_transcript`
+    /// replays it offline and attributes every unit of fuel. The summary carries the top
+    /// hotspots by self fuel, an HTML flame graph, and the change against the previous
+    /// profile of this plugin, which this profile then replaces as the baseline.
+    pub fn profile_plugin(
+        &mut self,
+        name: &str,
+        snap: &dyn HostDataProvider,
+    ) -> Result<PluginProfileSummary, String> {
+        let plugin = self
+            .plugins
+            .get(name)
+            .ok_or_else(|| format!("no plugin named `{name}`"))?;
+        let Some(module) = plugin.module.as_ref().filter(|_| plugin.is_runnable()) else {
+            return Err(format!("plugin `{name}` is not active"));
+        };
+        let out = run_export_with(
+            module,
+            "view",
+            &[plugin.state.to_host_value()],
+            snap,
+            &self.policy,
+            &self.limits,
+            WriteAccess::Denied,
+            TranscriptCapture::Always,
+        );
+        let transcript = out
+            .transcript_json
+            .ok_or_else(|| format!("plugin `{name}`: the view run recorded no transcript"))?;
+        let report = profile_recorded_run(&module.program, &transcript)
+            .map_err(|e| format!("plugin `{name}`: {e}"))?;
+        let mut summary = PluginProfileSummary::from_report(name, &report, true);
+        if let Some(previous) = self.profiles.get(name) {
+            summary = summary.with_baseline(previous, &report);
+        }
+        self.profiles.insert(name.to_owned(), report);
+        Ok(summary)
+    }
+
+    /// Profile recorded run `entry_id` from the replay ring (for example a run that
+    /// trapped), without a flame graph or baseline.
+    pub fn profile_recorded(&self, entry_id: u64) -> Result<PluginProfileSummary, String> {
+        let entry = self
+            .replay
+            .find(entry_id)
+            .ok_or_else(|| format!("no recorded transcript for run #{entry_id}"))?;
+        let plugin = self.plugins.get(&entry.plugin).ok_or_else(|| {
+            format!(
+                "run #{entry_id}: plugin `{}` is no longer loaded",
+                entry.plugin
+            )
+        })?;
+        let mut last = None;
+        let candidates = plugin
+            .module
+            .iter()
+            .chain(plugin.pending.as_ref().map(|p| &p.module));
+        for module in candidates {
+            match profile_recorded_run(&module.program, &entry.transcript_json) {
+                Ok(report) => {
+                    return Ok(PluginProfileSummary::from_report(
+                        &entry.plugin,
+                        &report,
+                        false,
+                    ));
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(format!(
+            "run #{entry_id}: {}",
+            last.unwrap_or_else(|| "plugin has no compiled module".to_owned())
+        ))
+    }
+
+    /// The program a regression replay of `plugin` runs against: its pending reload (when
+    /// one awaits approval), else its running module.
+    fn regression_target(plugin: &LoadedPlugin) -> Option<(&'static str, &CompiledModule)> {
+        match (&plugin.pending, &plugin.module) {
+            (Some(pending), _) => Some(("pending", &pending.module)),
+            (None, Some(module)) => Some(("running", module)),
+            (None, None) => None,
+        }
+    }
+
+    /// Replay a recorded run of `name` against its pending reload (when one awaits
+    /// approval) or else its running module with `morrow::replay_regression`, and report
+    /// exact host-call match and divergence counts and the fuel and memory delta.
+    ///
+    /// The baseline is the newest recorded run of a *different* program (the version
+    /// before the latest reload), so the check answers "does the new code behave like the
+    /// old?"; without one it is the newest recorded run. Complements
+    /// [`Self::verify_replay`], which demands a bit-for-bit match against the recorded
+    /// program.
+    pub fn regression_replay(&self, name: &str) -> Result<RegressionSummary, String> {
+        let plugin = self
+            .plugins
+            .get(name)
+            .ok_or_else(|| format!("no plugin named `{name}`"))?;
+        let (target, module) = Self::regression_target(plugin)
+            .ok_or_else(|| format!("plugin `{name}` has no compiled module"))?;
+        let target_sha = program_sha256(&module.program);
+        let recorded: Vec<(u64, Transcript)> = self
+            .replay
+            .entries(name)
+            .filter_map(|e| {
+                Transcript::from_json(&e.transcript_json)
+                    .ok()
+                    .map(|t| (e.id, t))
+            })
+            .collect();
+        let chosen = recorded
+            .iter()
+            .rev()
+            .find(|(_, t)| t.program_sha256 != target_sha)
+            .or_else(|| recorded.last())
+            .ok_or_else(|| {
+                format!(
+                    "plugin `{name}` has no recorded run; turn on \"Record all replays\" to \
+                     capture healthy view runs"
+                )
+            })?;
+        regression_check(name, chosen.0, target, &module.program, &chosen.1)
+    }
+
+    /// [`Self::regression_replay`] of one specific recorded run `entry_id`.
+    pub fn regression_replay_run(&self, entry_id: u64) -> Result<RegressionSummary, String> {
+        let entry = self
+            .replay
+            .find(entry_id)
+            .ok_or_else(|| format!("no recorded transcript for run #{entry_id}"))?;
+        let plugin = self.plugins.get(&entry.plugin).ok_or_else(|| {
+            format!(
+                "run #{entry_id}: plugin `{}` is no longer loaded",
+                entry.plugin
+            )
+        })?;
+        let (target, module) = Self::regression_target(plugin)
+            .ok_or_else(|| format!("plugin `{}` has no compiled module", entry.plugin))?;
+        let transcript = Transcript::from_json(&entry.transcript_json)
+            .map_err(|e| format!("run #{entry_id}: unreadable transcript: {e}"))?;
+        regression_check(
+            &entry.plugin,
+            entry_id,
+            target,
+            &module.program,
+            &transcript,
+        )
+    }
+
+    /// Statically compare the capabilities of `name`'s running program with `new_source`
+    /// before loading it (`morrow::reach_diff`), including `editor` contract violations.
+    /// An unknown or never-compiled plugin is compared against nothing.
+    pub fn preview_capability_diff(
+        &self,
+        name: &str,
+        new_source: &str,
+    ) -> Result<CapabilityDiffSummary, String> {
+        let new = compile_plugin(new_source, false).map_err(|e| e.to_string())?;
+        let old = self
+            .plugins
+            .get(name)
+            .and_then(|p| p.module.as_ref())
+            .map(|m| m.program.as_ref());
+        Ok(diff_plugin_programs(old, &new.program))
+    }
+
+    /// Seal `name`'s current state with `key` (`MRSE` v1, HMAC-SHA256), stamped with the
+    /// caller's `created_at_ms`.
+    pub fn seal_plugin_state(
+        &self,
+        name: &str,
+        key: &SealKey,
+        created_at_ms: u64,
+    ) -> Result<Vec<u8>, String> {
+        let plugin = self
+            .plugins
+            .get(name)
+            .ok_or_else(|| format!("no plugin named `{name}`"))?;
+        seal_state(name, &plugin.state, key, created_at_ms).map_err(|e| e.to_string())
+    }
+
+    /// Verify `sealed` with `key` and make the state it holds `name`'s current state. On
+    /// any failure (tampering, wrong key, another plugin's state) nothing changes.
+    pub fn restore_sealed_plugin_state(
+        &mut self,
+        name: &str,
+        sealed: &[u8],
+        key: &SealKey,
+    ) -> Result<SealStatus, String> {
+        let plugin = self
+            .plugins
+            .get_mut(name)
+            .ok_or_else(|| format!("no plugin named `{name}`"))?;
+        let (state, status) = open_state(name, sealed, key).map_err(|e| e.to_string())?;
+        plugin.state = state;
+        plugin.view_dirty = true;
+        Ok(status)
     }
 }
 

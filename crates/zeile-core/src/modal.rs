@@ -462,6 +462,8 @@ pub enum CommandId {
     SetKeymapNeovim,
     SetKeymapEmacs,
     SetKeymapDoom,
+    SetKeymapVsCode,
+    SetKeymapZed,
     // Notes, Org, and focus (v0.3); all host-handled.
     /// Hides chrome around the text column (zen mode).
     ToggleZenMode,
@@ -781,6 +783,16 @@ static COMMANDS: &[(&str, CommandId, &str)] = &[
         "keymap_doom",
         CommandId::SetKeymapDoom,
         "Switch to the Doom Emacs keymap",
+    ),
+    (
+        "keymap_vscode",
+        CommandId::SetKeymapVsCode,
+        "Switch to the VS Code keymap",
+    ),
+    (
+        "keymap_zed",
+        CommandId::SetKeymapZed,
+        "Switch to the Zed keymap",
     ),
     (
         "toggle_zen_mode",
@@ -1105,6 +1117,8 @@ static PALETTE_COMMANDS: &[CommandId] = &[
     CommandId::SetKeymapNeovim,
     CommandId::SetKeymapEmacs,
     CommandId::SetKeymapDoom,
+    CommandId::SetKeymapVsCode,
+    CommandId::SetKeymapZed,
     // Debug
     CommandId::OpenInspector,
     CommandId::ReloadConfig,
@@ -1146,6 +1160,7 @@ static PALETTE_COMMANDS: &[CommandId] = &[
     CommandId::CollapseSelection,
     CommandId::FlipSelection,
     CommandId::SelectMode,
+    CommandId::NormalMode,
 ];
 
 impl CommandId {
@@ -1342,7 +1357,9 @@ impl CommandId {
             | Self::SetKeymapHelix
             | Self::SetKeymapNeovim
             | Self::SetKeymapEmacs
-            | Self::SetKeymapDoom => "Keymap",
+            | Self::SetKeymapDoom
+            | Self::SetKeymapVsCode
+            | Self::SetKeymapZed => "Keymap",
             Self::OpenPluginBuffer(_)
             | Self::OpenPluginPanel(_)
             | Self::ReloadPlugins
@@ -1373,6 +1390,8 @@ impl CommandId {
             Self::SetKeymapNeovim => Some(KeymapPreset::Neovim),
             Self::SetKeymapEmacs => Some(KeymapPreset::Emacs),
             Self::SetKeymapDoom => Some(KeymapPreset::Doom),
+            Self::SetKeymapVsCode => Some(KeymapPreset::VsCode),
+            Self::SetKeymapZed => Some(KeymapPreset::Zed),
             _ => None,
         }
     }
@@ -1395,6 +1414,8 @@ impl CommandId {
                 | Self::SetKeymapNeovim
                 | Self::SetKeymapEmacs
                 | Self::SetKeymapDoom
+                | Self::SetKeymapVsCode
+                | Self::SetKeymapZed
                 | Self::ReloadConfig
                 | Self::ReloadPlugins
                 | Self::GotoDefinition
@@ -1456,11 +1477,24 @@ pub enum KeymapPreset {
     Emacs,
     /// Evil (Vim) motions plus the Doom Emacs Space mnemonic tree.
     Doom,
+    /// VS Code shortcuts and direct typing.
+    VsCode,
+    /// Zed shortcuts and direct typing.
+    Zed,
 }
 
 impl KeymapPreset {
-    /// Parses a preset name: `helix`, `neovim`/`nvim`/`vim`, `emacs`, or
-    /// `doom`/`doom-emacs` (case-insensitive).
+    /// Every preset, in picker order.
+    pub const ALL: [Self; 6] = [
+        Self::Helix,
+        Self::Neovim,
+        Self::Emacs,
+        Self::Doom,
+        Self::VsCode,
+        Self::Zed,
+    ];
+
+    /// Parses a preset id or alias, ignoring case and surrounding whitespace.
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
@@ -1468,6 +1502,8 @@ impl KeymapPreset {
             "neovim" | "nvim" | "vim" => Some(Self::Neovim),
             "emacs" => Some(Self::Emacs),
             "doom" | "doom-emacs" | "doom_emacs" => Some(Self::Doom),
+            "vscode" | "vs-code" | "vs_code" | "code" => Some(Self::VsCode),
+            "zed" => Some(Self::Zed),
             _ => None,
         }
     }
@@ -1480,6 +1516,8 @@ impl KeymapPreset {
             Self::Neovim => "neovim",
             Self::Emacs => "emacs",
             Self::Doom => "doom",
+            Self::VsCode => "vscode",
+            Self::Zed => "zed",
         }
     }
 
@@ -1491,6 +1529,8 @@ impl KeymapPreset {
             Self::Neovim => "Neovim",
             Self::Emacs => "Emacs",
             Self::Doom => "Doom Emacs",
+            Self::VsCode => "VS Code",
+            Self::Zed => "Zed",
         }
     }
 
@@ -1502,6 +1542,8 @@ impl KeymapPreset {
             Self::Neovim => "NVIM",
             Self::Emacs => "EMACS",
             Self::Doom => "DOOM",
+            Self::VsCode => "VSCODE",
+            Self::Zed => "ZED",
         }
     }
 
@@ -1513,21 +1555,30 @@ impl KeymapPreset {
             Self::Neovim => "Verb-first Vim motions (dd, yy, gg, C-w) with a Space leader",
             Self::Emacs => "Modeless chords: C-x C-f, C-x C-s, C-k, C-y, M-x",
             Self::Doom => "Evil Vim motions plus Doom's Space mnemonic tree (SPC f f, SPC b b)",
+            Self::VsCode => "Direct typing with Quick Open (C-p) and C-k shortcuts",
+            Self::Zed => "Direct typing with Quick Open (C-p) and the bottom dock (C-j)",
         }
     }
 
     /// Every preset, in picker order.
     #[must_use]
     pub const fn all() -> &'static [Self] {
-        &[Self::Helix, Self::Neovim, Self::Emacs, Self::Doom]
+        &Self::ALL
     }
 
-    /// The mode the editor rests in: `Insert` for Emacs, `Normal` otherwise.
+    /// Whether this home starts in Insert mode.
+    #[must_use]
+    pub const fn is_modeless(&self) -> bool {
+        matches!(self, Self::Emacs | Self::VsCode | Self::Zed)
+    }
+
+    /// The mode the editor rests in.
     #[must_use]
     pub const fn default_mode(self) -> Mode {
-        match self {
-            Self::Emacs => Mode::Insert,
-            Self::Helix | Self::Neovim | Self::Doom => Mode::Normal,
+        if self.is_modeless() {
+            Mode::Insert
+        } else {
+            Mode::Normal
         }
     }
 
@@ -1539,6 +1590,8 @@ impl KeymapPreset {
             Self::Neovim => CommandId::SetKeymapNeovim,
             Self::Emacs => CommandId::SetKeymapEmacs,
             Self::Doom => CommandId::SetKeymapDoom,
+            Self::VsCode => CommandId::SetKeymapVsCode,
+            Self::Zed => CommandId::SetKeymapZed,
         }
     }
 
@@ -1853,6 +1906,8 @@ impl Keymap {
             KeymapPreset::Neovim => Self::neovim(),
             KeymapPreset::Emacs => Self::emacs(),
             KeymapPreset::Doom => Self::doom(),
+            KeymapPreset::VsCode => Self::vscode(),
+            KeymapPreset::Zed => Self::zed(),
         }
     }
 
@@ -2545,6 +2600,96 @@ impl Keymap {
             ],
         );
         km.bind_free_table(EMACS_MODES, &font_size_bindings());
+        km
+    }
+
+    /// The VS Code home, with Quick Open and Ctrl+K chords.
+    #[must_use]
+    pub fn vscode() -> Self {
+        Self::direct_typing(KeymapPreset::VsCode)
+    }
+
+    /// The Zed home, with Quick Open and the Ctrl+J bottom dock shortcut.
+    #[must_use]
+    pub fn zed() -> Self {
+        use CommandId as C;
+        let mut km = Self::direct_typing(KeymapPreset::Zed);
+        km.bind_free_table(
+            EDITING_MODES,
+            &[
+                ("C-j", cmd(C::ToggleTerminal)),
+                ("C-A-a", cmd(C::ToggleAgentMode)),
+                ("C-k right", cmd(C::SplitVertical)),
+                ("C-k left", cmd(C::SplitVertical)),
+            ],
+        );
+        km
+    }
+
+    /// Shortcuts shared by VS Code and Zed when typing or selecting text.
+    fn direct_typing(preset: KeymapPreset) -> Self {
+        use CommandId as C;
+        let mut km = Self::empty_for(preset);
+        km.bind_free_table(
+            EDITING_MODES,
+            &[
+                ("C-p", cmd(C::OpenFilePicker)),
+                ("C-S-p", cmd(C::OpenCommandPalette)),
+                ("F1", cmd(C::OpenCommandPalette)),
+                ("C-b", cmd(C::ToggleSidebar)),
+                ("C-S-f", cmd(C::OpenGlobalSearch)),
+                ("C-f", cmd(C::SearchPrompt)),
+                ("C-s", cmd(C::Save)),
+                ("C-S-s", cmd(C::SaveAll)),
+                ("C-z", cmd(C::Undo)),
+                ("C-S-z", cmd(C::Redo)),
+                ("C-y", cmd(C::Redo)),
+                ("C-w", cmd(C::CloseBuffer)),
+                ("C-,", cmd(C::OpenSettings)),
+                ("C-S-g", cmd(C::OpenGitWorkbench)),
+                ("C-S-r", cmd(C::OpenReviews)),
+                ("C-S-a", cmd(C::ToggleAgentMode)),
+                ("C-S-o", plugin_panel("outline")),
+                // The command prompt accepts a 1-based line number.
+                ("C-g", cmd(C::CommandMode)),
+                ("C-`", cmd(C::ToggleTerminal)),
+                ("C-k C-t", cmd(C::OpenThemePicker)),
+                ("C-k C-s", cmd(C::OpenKeymapPicker)),
+                ("C-k C-b", cmd(C::OpenCheatsheet)),
+                ("C-k C-e", cmd(C::EditConfigSource)),
+                ("C-k C-l", cmd(C::ToggleLigatures)),
+                ("C-k C-n", cmd(C::ToggleNerdFont)),
+                ("F12", cmd(C::GotoDefinition)),
+                ("F2", cmd(C::RenameSymbol)),
+                ("C-\\", cmd(C::SplitVertical)),
+                ("C-a", cmd(C::SelectAll)),
+                ("C-c", cmd(C::Yank)),
+                ("C-x", cmd(C::DeleteSelection)),
+                ("C-v", cmd(C::PasteBefore)),
+                ("C-space", cmd(C::TriggerCompletion)),
+                ("esc", cmd(C::CollapseSelection)),
+                ("left", cmd(C::MoveLeft)),
+                ("right", cmd(C::MoveRight)),
+                ("up", cmd(C::MoveUp)),
+                ("down", cmd(C::MoveDown)),
+                ("home", cmd(C::LineStart)),
+                ("end", cmd(C::LineEnd)),
+                ("pageup", cmd(C::PageUp)),
+                ("pagedown", cmd(C::PageDown)),
+            ],
+        );
+        km.label_table(EDITING_MODES, &[("C-k", "Editor")]);
+        km.bind_free_table(EDITING_MODES, &font_size_bindings());
+        km.bind_free_table(
+            &[Mode::Insert],
+            &[
+                ("ret", cmd(C::InsertNewline)),
+                ("backspace", cmd(C::Backspace)),
+                ("del", cmd(C::DeleteForward)),
+                ("tab", cmd(C::InsertText("    ".into()))),
+            ],
+        );
+        km.bind_free_table(&[Mode::Normal], &[("i", cmd(C::InsertBefore))]);
         km
     }
 
@@ -3404,6 +3549,7 @@ fn paste_plan(
     values: &[String],
     linewise: bool,
     before: bool,
+    replace_selection: bool,
 ) -> EditPlan {
     if values.is_empty() {
         return None;
@@ -3432,13 +3578,17 @@ fn paste_plan(
         text.char_before(ByteOffset(text.len_bytes())),
         Some('\n' | '\r')
     );
-    let mut inserts: Vec<(ByteOffset, String)> = Vec::new();
+    let mut edits = Vec::new();
     for (i, r) in sel.ranges().iter().enumerate() {
         let value = if values.len() == sel.len() {
             values[i].clone()
         } else {
             joined.clone()
         };
+        if replace_selection {
+            edits.push(Edit::new(r.start(), r.end(), value));
+            continue;
+        }
         let (first, last) = covered_lines(text, *r);
         let (pos, value) = match (before, linewise) {
             (true, true) => (text.line_start_byte(first), value),
@@ -3453,20 +3603,15 @@ fn paste_plan(
             }
             (false, false) => (r.end(), value),
         };
-        inserts.push((pos, value));
+        edits.push(Edit::insert(pos, value));
     }
-    let changes = ChangeSet::new(
-        inserts
-            .iter()
-            .map(|(p, v)| Edit::insert(*p, v.clone()))
-            .collect(),
-    )
-    .ok()?;
-    let ranges: Vec<SelectionRange> = inserts
+    let changes = ChangeSet::new(edits).ok()?;
+    let ranges: Vec<SelectionRange> = changes
+        .edits()
         .iter()
-        .map(|(p, v)| {
-            let start = changes.map_offset(*p, Affinity::Before);
-            SelectionRange::new(start, ByteOffset(start.0 + v.len()))
+        .map(|edit| {
+            let start = changes.map_offset(edit.start, Affinity::Before);
+            SelectionRange::new(start, ByteOffset(start.0 + edit.insert.len()))
         })
         .collect();
     let next = SelectionSet::from_ranges(ranges, sel.primary_index());
@@ -3509,7 +3654,7 @@ impl Workspace {
         &mut self.key_trace
     }
 
-    /// The mode the active keymap home rests in (`Insert` for Emacs).
+    /// The mode the active keymap home rests in.
     #[must_use]
     pub fn resting_mode(&self) -> Mode {
         self.keymap.preset().default_mode()
@@ -3833,9 +3978,15 @@ impl Workspace {
     fn settle_cursor_motion(&mut self, cmd: &CommandId, mode_before: Mode) {
         use CommandId as C;
         let rest = self.resting_mode();
+        let keep_selection = *cmd == C::Yank
+            && matches!(
+                self.keymap.preset(),
+                KeymapPreset::VsCode | KeymapPreset::Zed
+            );
         if mode_before == Mode::Select
             && self.mode == Mode::Select
             && matches!(cmd, C::DeleteSelection | C::Yank | C::Indent | C::Unindent)
+            && !keep_selection
         {
             self.mode = rest;
             // Emacs `M-w` leaves point where it was; Vim returns to the start.
@@ -4840,18 +4991,28 @@ impl Workspace {
                 s.keep_primary();
                 Some(s)
             }),
-            C::CollapseSelection => self.reselect(|t, s, mode| {
-                let mut s = s.clone();
-                s.transform(|r| {
-                    let c = r.cursor(t);
-                    if mode == Mode::Insert {
-                        SelectionRange::point(r.head)
-                    } else {
-                        SelectionRange::new(c, t.next_grapheme(c))
-                    }
-                });
-                Some(s)
-            }),
+            C::CollapseSelection => {
+                if self.mode == Mode::Select
+                    && matches!(
+                        self.keymap.preset(),
+                        KeymapPreset::VsCode | KeymapPreset::Zed
+                    )
+                {
+                    self.mode = Mode::Insert;
+                }
+                self.reselect(|t, s, mode| {
+                    let mut s = s.clone();
+                    s.transform(|r| {
+                        if mode == Mode::Insert {
+                            SelectionRange::point(r.head)
+                        } else {
+                            let c = r.cursor(t);
+                            SelectionRange::new(c, t.next_grapheme(c))
+                        }
+                    });
+                    Some(s)
+                })
+            }
             C::FlipSelection => self.reselect(|_, s, _| {
                 let mut s = s.clone();
                 s.transform(SelectionRange::flip);
@@ -4985,11 +5146,20 @@ impl Workspace {
                     return self.fail("nothing to paste");
                 }
                 let values = self.yank_register.clone();
-                let linewise = self.yank_kind == RegisterKind::Linewise;
+                let replace_selection = matches!(self.mode, Mode::Insert | Mode::Select)
+                    && matches!(
+                        self.keymap.preset(),
+                        KeymapPreset::VsCode | KeymapPreset::Zed
+                    );
+                let linewise = self.yank_kind == RegisterKind::Linewise && !replace_selection;
                 let before = cmd == C::PasteBefore;
-                let outcome = self.edit(|t, s, _| paste_plan(t, s, &values, linewise, before));
+                let outcome = self
+                    .edit(|t, s, _| paste_plan(t, s, &values, linewise, before, replace_selection));
+                if replace_selection && matches!(outcome, CommandOutcome::Handled) {
+                    self.mode = Mode::Insert;
+                }
                 if self.mode == Mode::Insert {
-                    // Emacs `C-y`: point lands after the yanked text.
+                    // Keep the caret after the pasted text.
                     let _ = self.reselect(|_, s, _| {
                         let mut s = s.clone();
                         s.transform(|r| SelectionRange::point(r.end()));
@@ -5061,16 +5231,17 @@ impl Workspace {
                     Mode::Normal | Mode::Select => {}
                 }
                 self.keymap.reset_pending();
-                let rest = self.resting_mode();
-                if rest == Mode::Insert {
+                self.mode = if self.keymap.preset() == KeymapPreset::Emacs {
                     // Emacs `C-g`: drop the region and keep typing.
                     let _ = self.reselect(|_, s, _| {
                         let mut s = s.clone();
                         s.transform(|r| SelectionRange::point(r.head));
                         Some(s)
                     });
-                }
-                self.mode = rest;
+                    Mode::Insert
+                } else {
+                    Mode::Normal
+                };
                 CommandOutcome::Handled
             }
             C::SelectMode => {
@@ -5138,6 +5309,8 @@ impl Workspace {
             | C::SetKeymapNeovim
             | C::SetKeymapEmacs
             | C::SetKeymapDoom
+            | C::SetKeymapVsCode
+            | C::SetKeymapZed
             | C::ReloadConfig
             | C::ReloadPlugins
             | C::GotoDefinition
@@ -5368,9 +5541,16 @@ mod tests {
                 ("C-x C-minus", C::DecreaseFontSize),
                 ("C-x C-0", C::ResetFontSize),
             ],
+            KeymapPreset::VsCode | KeymapPreset::Zed => vec![
+                ("C-S-g", C::OpenGitWorkbench),
+                ("C-,", C::OpenSettings),
+                ("C-k C-e", C::EditConfigSource),
+                ("C-k C-l", C::ToggleLigatures),
+                ("C-k C-n", C::ToggleNerdFont),
+            ],
         };
-        let modes = if preset == KeymapPreset::Emacs {
-            EMACS_MODES
+        let modes = if preset.is_modeless() {
+            EDITING_MODES
         } else {
             leader_modes
         };
@@ -5582,6 +5762,7 @@ mod tests {
                 vec![(&[Mode::Normal], "space R"), (&[Mode::Normal], "space g r")]
             }
             KeymapPreset::Emacs => vec![(EMACS_MODES, "C-x A-r"), (EMACS_MODES, "C-c R")],
+            KeymapPreset::VsCode | KeymapPreset::Zed => vec![(EDITING_MODES, "C-S-r")],
         }
     }
 

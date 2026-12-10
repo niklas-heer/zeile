@@ -3,13 +3,22 @@
 //! Capabilities come from `morrow::export_reaches`, so they reflect what the code can
 //! actually call. A plugin runs only when its reachable externs are a subset of what the
 //! lockfile approved; a source change that keeps within that set needs no new prompt.
+//!
+//! [`diff_plugin_capabilities`] compares two plugin sources statically with Morrow's
+//! `reach_diff` before an update is loaded, so the user sees exactly which externs an
+//! update adds or drops, per export, and whether it still satisfies the `editor` contract
+//! (`morrow::verify_contract`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
+use morrow::{Program, ReachSnapshot, reach_diff};
 use serde::{Deserialize, Serialize};
-use zeile_protocol::{BUILTIN_PLUGINS, CapabilitySummary, PLUGIN_EXPORTS, compile_builtin_plugin};
+use zeile_protocol::{
+    BUILTIN_PLUGINS, CapabilitySummary, PLUGIN_EXPORTS, compile_builtin_plugin, compile_plugin,
+    verify_plugin_contract,
+};
 
 /// Version of the lockfile JSON format.
 pub const LOCKFILE_VERSION: u32 = 1;
@@ -224,9 +233,270 @@ impl CapabilityLockfile {
     }
 }
 
+// ---------------------------------------------------------------------------------------
+// Static capability diffs
+// ---------------------------------------------------------------------------------------
+
+/// A plugin export that can reach an extern.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CapabilityEdge {
+    pub export: String,
+    /// Qualified extern name, such as `editor.git_stage`.
+    pub extern_name: String,
+}
+
+/// What an updated plugin could do that the old one could not, computed without running
+/// either (`morrow::reach_diff` over the plugin exports).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CapabilityDiffSummary {
+    /// Hex SHA-256 of the old program image (`""` when there was none).
+    pub old_program_sha256: String,
+    pub new_program_sha256: String,
+    /// Externs some plugin export can reach now but no export could reach before. These
+    /// are what a lockfile approval would have to grant.
+    pub added_externs: Vec<String>,
+    /// Externs no plugin export can reach any more.
+    pub removed_externs: Vec<String>,
+    /// [`Self::added_externs`] grouped by capability kind.
+    pub added: CapabilitySummary,
+    /// Plain-English prompt lines for [`Self::added`] (empty when nothing was added).
+    pub added_lines: Vec<String>,
+    /// Per-export edges reachable now but not before.
+    pub added_edges: Vec<CapabilityEdge>,
+    /// Per-export edges reachable before but not now.
+    pub removed_edges: Vec<CapabilityEdge>,
+    /// Plugin exports (`init`, `update`, `view`, `work`, `migrate`) that appeared.
+    pub added_exports: Vec<String>,
+    pub removed_exports: Vec<String>,
+    /// Reachable externs whose structural signature changed, as `name: old -> new`.
+    pub signature_changes: Vec<String>,
+    /// A new edge appeared or a reachable extern's signature changed.
+    pub widens: bool,
+    /// Violations of the `editor` plugin contract by the new program (empty when valid).
+    pub contract_errors: Vec<String>,
+}
+
+impl CapabilityDiffSummary {
+    /// The update reaches externs the old version could not.
+    pub fn needs_approval(&self) -> bool {
+        !self.added_externs.is_empty()
+    }
+
+    /// Nothing about the reachable capabilities changed.
+    pub fn is_unchanged(&self) -> bool {
+        !self.widens
+            && self.added_externs.is_empty()
+            && self.removed_externs.is_empty()
+            && self.removed_edges.is_empty()
+            && self.added_exports.is_empty()
+            && self.removed_exports.is_empty()
+    }
+}
+
+/// Keep only the plugin exports of `snapshot`, so helper exports never count.
+fn plugin_exports_only(mut snapshot: ReachSnapshot) -> ReachSnapshot {
+    snapshot
+        .exports
+        .retain(|e| PLUGIN_EXPORTS.contains(&e.name.as_str()));
+    snapshot
+}
+
+fn reachable_union(snapshot: &ReachSnapshot) -> BTreeSet<String> {
+    snapshot
+        .exports
+        .iter()
+        .flat_map(|e| e.may_call.iter().cloned())
+        .collect()
+}
+
+fn edges(edges: Vec<morrow::ReachEdge>) -> Vec<CapabilityEdge> {
+    edges
+        .into_iter()
+        .map(|e| CapabilityEdge {
+            export: e.export,
+            extern_name: e.extern_name,
+        })
+        .collect()
+}
+
+/// Compare the plugin-export reachability of `old` (`None`: a plugin installed for the
+/// first time) with `new`, and check `new` against the `editor` contract.
+pub fn diff_plugin_programs(old: Option<&Program>, new: &Program) -> CapabilityDiffSummary {
+    let old_snap = plugin_exports_only(old.map(ReachSnapshot::from_program).unwrap_or_default());
+    let new_snap = plugin_exports_only(ReachSnapshot::from_program(new));
+    let diff = reach_diff(&old_snap, &new_snap, None);
+    let (before, after) = (reachable_union(&old_snap), reachable_union(&new_snap));
+    let added_externs: Vec<String> = after.difference(&before).cloned().collect();
+    let removed_externs: Vec<String> = before.difference(&after).cloned().collect();
+    let added = CapabilitySummary::from_reaches(&added_externs);
+    let added_lines = if added_externs.is_empty() {
+        Vec::new()
+    } else {
+        added.describe()
+    };
+    CapabilityDiffSummary {
+        old_program_sha256: diff.old_program_sha256.clone().unwrap_or_default(),
+        new_program_sha256: diff.new_program_sha256.clone().unwrap_or_default(),
+        widens: diff.widens(),
+        added_externs,
+        removed_externs,
+        added,
+        added_lines,
+        added_edges: edges(diff.added_edges),
+        removed_edges: edges(diff.removed_edges),
+        added_exports: diff.added_exports,
+        removed_exports: diff.removed_exports,
+        signature_changes: diff
+            .signature_changes
+            .into_iter()
+            .map(|c| format!("{}: {} -> {}", c.extern_name, c.old, c.new))
+            .collect(),
+        contract_errors: verify_plugin_contract(new).err().unwrap_or_default(),
+    }
+}
+
+/// Compile both plugin sources (tests excluded) and report the capability change from
+/// `old_source` to `new_source` before the update is loaded.
+pub fn diff_plugin_capabilities(
+    old_source: &str,
+    new_source: &str,
+) -> Result<CapabilityDiffSummary, String> {
+    let old = compile_plugin(old_source, false).map_err(|e| format!("old source: {e}"))?;
+    let new = compile_plugin(new_source, false).map_err(|e| format!("new source: {e}"))?;
+    Ok(diff_plugin_programs(Some(&old.program), &new.program))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const READS_GIT: &str = r#"import editor
+pub fn init() -> editor.StateEnvelope { editor.StateEnvelope(version: 1, json: "{}") }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { state }
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(title: editor.git_status_json(), mode_name: "g")
+}
+"#;
+
+    const COMMITS: &str = r#"import editor
+pub fn init() -> editor.StateEnvelope { editor.StateEnvelope(version: 1, json: "{}") }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    let _ = editor.git_commit("wip")
+    state
+}
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(title: editor.buffer_path(), mode_name: "g")
+}
+pub fn helper() -> Bool { editor.terminal_send("rm -rf /") }
+"#;
+
+    #[test]
+    fn capability_diffs_report_added_and_removed_externs_per_export() {
+        let diff = diff_plugin_capabilities(READS_GIT, COMMITS).unwrap();
+        assert_eq!(
+            diff.added_externs,
+            ["editor.buffer_path", "editor.git_commit"]
+        );
+        assert_eq!(diff.removed_externs, ["editor.git_status_json"]);
+        assert!(diff.needs_approval() && diff.widens && !diff.is_unchanged());
+        assert_eq!(
+            diff.added_edges,
+            [
+                CapabilityEdge {
+                    export: "update".to_owned(),
+                    extern_name: "editor.git_commit".to_owned(),
+                },
+                CapabilityEdge {
+                    export: "view".to_owned(),
+                    extern_name: "editor.buffer_path".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(
+            diff.removed_edges,
+            [CapabilityEdge {
+                export: "view".to_owned(),
+                extern_name: "editor.git_status_json".to_owned(),
+            }]
+        );
+        // A helper export is not a plugin entry point, so its reach never counts.
+        assert!(
+            !diff
+                .added_externs
+                .contains(&"editor.terminal_send".to_owned())
+        );
+        assert!(diff.added.has(zeile_protocol::CapabilityKind::GitMutate));
+        assert!(
+            diff.added_lines
+                .iter()
+                .any(|l| l.contains("create git commits")),
+            "{:?}",
+            diff.added_lines
+        );
+        assert!(
+            diff.contract_errors.is_empty(),
+            "{:?}",
+            diff.contract_errors
+        );
+        assert_eq!(diff.new_program_sha256.len(), 64);
+        assert_ne!(diff.old_program_sha256, diff.new_program_sha256);
+    }
+
+    #[test]
+    fn an_unchanged_reach_needs_no_approval() {
+        let same = READS_GIT.replace("mode_name: \"g\"", "mode_name: \"git\"");
+        let diff = diff_plugin_capabilities(READS_GIT, &same).unwrap();
+        assert!(diff.is_unchanged(), "{diff:?}");
+        assert!(!diff.needs_approval());
+        assert!(diff.added_lines.is_empty());
+        // Narrowing is reported but needs no approval.
+        let commits_only = COMMITS.replace("editor.buffer_path()", "\"g\"");
+        let narrower = diff_plugin_capabilities(COMMITS, &commits_only).unwrap();
+        assert!(!narrower.needs_approval() && !narrower.widens);
+        assert!(!narrower.is_unchanged());
+        assert_eq!(narrower.removed_externs, ["editor.buffer_path"]);
+    }
+
+    #[test]
+    fn a_first_install_diffs_against_nothing_and_bad_sources_are_errors() {
+        let module = compile_plugin(READS_GIT, false).unwrap();
+        let diff = diff_plugin_programs(None, &module.program);
+        assert_eq!(diff.added_externs, ["editor.git_status_json"]);
+        assert_eq!(diff.added_exports, ["init", "update", "view"]);
+        assert_eq!(diff.old_program_sha256, "");
+        let err = diff_plugin_capabilities(READS_GIT, "not morrow").unwrap_err();
+        assert!(err.starts_with("new source:"), "{err}");
+        let err = diff_plugin_capabilities("import editor", READS_GIT).unwrap_err();
+        assert!(err.starts_with("old source:"), "{err}");
+    }
+
+    #[test]
+    fn builtin_agent_studio_diff_adds_only_agent_reads() {
+        let module = compile_builtin_plugin("agent_studio", false).unwrap();
+        let before = r#"import editor
+pub fn init() -> editor.StateEnvelope { editor.StateEnvelope(version: 1, json: "{}") }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { state }
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(title: editor.agent_activity_json(), mode_name: "a")
+}
+"#;
+        let old = compile_plugin(before, false).unwrap();
+        let diff = diff_plugin_programs(Some(&old.program), &module.program);
+        assert!(
+            diff.added_externs
+                .contains(&"editor.agent_threads_json".to_owned())
+                && diff
+                    .added_externs
+                    .contains(&"editor.agent_providers_json".to_owned()),
+            "{:?}",
+            diff.added_externs
+        );
+        assert!(
+            diff.contract_errors.is_empty(),
+            "{:?}",
+            diff.contract_errors
+        );
+    }
 
     fn caps(externs: &[&str]) -> CapabilitySummary {
         CapabilitySummary::from_reaches(externs.iter().map(|e| (*e).to_owned()))

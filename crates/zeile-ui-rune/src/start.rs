@@ -1,4 +1,4 @@
-//! The start page: the wordmark, four keymap homes, three signature themes, recent
+//! The start page: the wordmark, six keymap homes, three signature themes, recent
 //! projects, and quick actions.
 
 use rune::tok::TextStyle;
@@ -10,12 +10,60 @@ use crate::motion;
 use crate::state::UiState;
 use crate::theme::{Theme, ThemePalette};
 
-/// The keymap homes: preset id, name, badge, and three signature chords.
-const KEYMAPS: [(&str, &str, &str, [&str; 3]); 4] = [
-    ("helix", "Helix", "HX", ["space f", "x", "g d"]),
-    ("neovim", "Neovim", "NV", ["C-p", "dd", "g d"]),
-    ("emacs", "Emacs", "EM", ["C-x C-f", "M-x", "C-s"]),
-    ("doom", "Doom", "DM", ["SPC f f", "SPC :", "g d"]),
+/// One keymap home on the start page.
+struct Home {
+    id: &'static str,
+    name: &'static str,
+    badge: &'static str,
+    /// One line on how it feels, for people deciding where they come from.
+    tagline: &'static str,
+    chords: [&'static str; 3],
+}
+
+/// The six keymap homes in a 3×2 grid: modal homes on top, modeless below.
+const KEYMAPS: [Home; 6] = [
+    Home {
+        id: "helix",
+        name: "Helix",
+        badge: "HX",
+        tagline: "Modal · select first, then act",
+        chords: ["space f", "x", "g d"],
+    },
+    Home {
+        id: "neovim",
+        name: "Neovim",
+        badge: "NV",
+        tagline: "Modal · verb-first Vim motions",
+        chords: ["C-p", "dd", "g d"],
+    },
+    Home {
+        id: "doom",
+        name: "Doom",
+        badge: "DM",
+        tagline: "Modal · Evil with a Space leader",
+        chords: ["SPC f f", "SPC :", "g d"],
+    },
+    Home {
+        id: "emacs",
+        name: "Emacs",
+        badge: "EM",
+        tagline: "Modeless · C-x C-f, M-x",
+        chords: ["C-x C-f", "M-x", "C-s"],
+    },
+    Home {
+        id: "vscode",
+        name: "VS Code",
+        badge: "VS",
+        tagline: "Modeless · Ctrl/Cmd+P, Ctrl/Cmd+S",
+        chords: ["Ctrl+P", "Ctrl+Shift+P", "Ctrl+S"],
+    },
+    Home {
+        id: "zed",
+        name: "Zed",
+        badge: "ZD",
+        tagline: "Modeless · Ctrl/Cmd+P, Ctrl/Cmd+J",
+        chords: ["Ctrl+P", "Ctrl+J", "Ctrl+Shift+A"],
+    },
 ];
 
 /// The theme chips: id and name.
@@ -133,66 +181,94 @@ fn section(t: &Theme, title: &str, body: El) -> El {
 }
 
 fn keymaps(t: &Theme, active: &str) -> El {
-    let mut r = row().w_full().min_w(0.0).gap(10.0);
-    for (id, name, badge, chords) in KEYMAPS {
-        let on = active.eq_ignore_ascii_case(id);
-        let mut chips = row().gap(4.0).flex_wrap().gaps(4.0, 4.0);
-        for c in chords {
-            chips = chips.child(
-                el().px(5.0)
-                    .h(17.0)
-                    .radius(4.0)
-                    .center()
-                    .fill(t.float)
-                    .border(1.0, t.hairline_strong)
-                    .child(
-                        text(c)
-                            .font(TextStyle::new(10.0, 600.0).mono())
-                            .color(t.muted)
-                            .nowrap(),
-                    ),
-            );
+    let mut grid = col().key("start-keymaps").w_full().min_w(0.0).gap(10.0);
+    for (r, homes) in KEYMAPS.chunks(3).enumerate() {
+        let mut line = row()
+            .key(format!("start-keymap-row-{r}"))
+            .w_full()
+            .min_w(0.0)
+            .gap(10.0);
+        for home in homes {
+            line = line.child(home_card(t, home, active));
         }
-        r = r.child(motion::quick(
-            col()
-                .key(format!("start-keymap-{id}"))
-                .grow(1.0)
-                .w(0.0)
-                .min_w(0.0)
-                .px(14.0)
-                .py(12.0)
-                .gap(8.0)
-                .radius(12.0)
-                .fill(if on { t.accent_soft } else { t.raised })
-                .border(1.0, if on { t.accent } else { t.hairline })
-                .hover_border(if on { t.accent } else { t.hairline_strong })
-                .press_scale(0.98)
-                .label(format!("Use the {name} keymap"))
-                .on_press(move |s: &mut UiState| {
-                    s.host.command(UiCommand::SelectKeymap(id.to_owned()));
-                })
-                .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            el().px(5.0)
-                                .h(18.0)
-                                .radius(4.0)
-                                .center()
-                                .border(1.0, t.hairline_strong)
-                                .child(
-                                    text(badge)
-                                        .font(TextStyle::new(10.0, 750.0).mono())
-                                        .color(if on { t.accent } else { t.muted }),
-                                ),
-                        )
-                        .child(text(name).font(TextStyle::new(14.0, 650.0)).color(t.text)),
-                )
-                .child(chips),
-        ));
+        grid = grid.child(line);
     }
-    r
+    grid
+}
+
+fn home_card(t: &Theme, home: &Home, active: &str) -> El {
+    let Home {
+        id,
+        name,
+        badge,
+        tagline,
+        chords,
+    } = *home;
+    let on = active.eq_ignore_ascii_case(id);
+    let mut chips = row().gap(4.0).flex_wrap().gaps(4.0, 4.0);
+    for c in chords {
+        chips = chips.child(
+            el().px(5.0)
+                .h(17.0)
+                .radius(4.0)
+                .center()
+                .fill(t.float)
+                .border(1.0, t.hairline_strong)
+                .child(
+                    text(c)
+                        .font(TextStyle::new(10.0, 600.0).mono())
+                        .color(t.muted)
+                        .nowrap(),
+                ),
+        );
+    }
+    motion::quick(
+        col()
+            .key(format!("start-keymap-{id}"))
+            .grow(1.0)
+            .w(0.0)
+            .min_w(0.0)
+            .px(14.0)
+            .py(12.0)
+            .gap(7.0)
+            .radius(12.0)
+            .fill(if on { t.accent_soft } else { t.raised })
+            .border(1.0, if on { t.accent } else { t.hairline })
+            .hover_border(if on { t.accent } else { t.hairline_strong })
+            .press_scale(0.98)
+            .label(format!("Use the {name} keymap"))
+            .help(tagline)
+            .on_press(move |s: &mut UiState| {
+                s.host.command(UiCommand::SelectKeymap(id.to_owned()));
+            })
+            .child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        el().px(5.0)
+                            .h(18.0)
+                            .radius(4.0)
+                            .center()
+                            .border(1.0, t.hairline_strong)
+                            .child(
+                                text(badge)
+                                    .font(TextStyle::new(10.0, 750.0).mono())
+                                    .color(if on { t.accent } else { t.muted }),
+                            ),
+                    )
+                    .child(text(name).font(TextStyle::new(14.0, 650.0)).color(t.text)),
+            )
+            .child(
+                text(tagline)
+                    .key(format!("start-keymap-{id}-tagline"))
+                    .font(TextStyle::new(11.5, 450.0))
+                    .color(t.muted)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(chips),
+    )
 }
 
 fn themes(t: &Theme, active: &str) -> El {
@@ -345,4 +421,21 @@ fn actions(t: &Theme) -> El {
             "60-second tour",
             UiCommand::StartTour,
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn six_homes_in_a_three_by_two_grid() {
+        let ids: Vec<&str> = super::KEYMAPS.iter().map(|h| h.id).collect();
+        assert_eq!(ids.len(), 6);
+        for preset in zeile_core::KeymapPreset::ALL {
+            assert!(ids.contains(&preset.id()), "{preset:?} has a card");
+        }
+        assert_eq!(super::KEYMAPS.chunks(3).count(), 2);
+        let vscode = super::KEYMAPS.iter().find(|h| h.id == "vscode").unwrap();
+        assert_eq!(vscode.tagline, "Modeless · Ctrl/Cmd+P, Ctrl/Cmd+S");
+        let zed = super::KEYMAPS.iter().find(|h| h.id == "zed").unwrap();
+        assert_eq!(zed.tagline, "Modeless · Ctrl/Cmd+P, Ctrl/Cmd+J");
+    }
 }

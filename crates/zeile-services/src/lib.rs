@@ -26,12 +26,17 @@
 //! - [`projects`]: multi-project discovery through `repot` and Git.
 //! - [`terminal`]: an interactive PTY terminal with ANSI parsing and error links.
 //! - [`agent`]: agent activity across projects and the follow model.
+//! - [`agent_providers`]: official agent provider discovery and stream parsing.
+//! - [`agent_threads`]: project threads, private storage, and Git worktrees.
 //! - [`plugin_manager`]: Git-repository plugin and theme installs and scaffolding.
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
 
 pub mod agent;
+pub mod agent_providers;
+mod agent_runner;
+pub mod agent_threads;
 pub mod diff_highlight;
 pub mod files;
 pub mod fonts;
@@ -61,6 +66,15 @@ pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 pub use agent::{
     AgentActivitySnapshot, AgentEdit, AgentTask, MAX_LOG_LINES, MAX_RECENT_EDITS, diff_line_summary,
+};
+pub use agent_providers::{
+    AgentCliInvocation, AgentStreamChunk, ProviderLane, ProviderStatus, RuntimeMode,
+    build_acp_request, build_cli_invocation, discover_providers, parse_acp_line, parse_stream_line,
+};
+pub use agent_runner::{AgentRunRequest, AgentStreamEvent};
+pub use agent_threads::{
+    AgentApproval, AgentFileChange, AgentThread, AgentThreadStore, AgentThreadsSnapshot,
+    AgentToolCall, AgentTurn, ThreadStatus, create_thread_worktree, remove_thread_worktree,
 };
 pub use diff_highlight::{
     MAX_HIGHLIGHT_SOURCE_BYTES, MAX_INTRALINE_BYTES, compute_intraline_emphasis,

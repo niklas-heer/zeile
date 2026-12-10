@@ -13,10 +13,11 @@ use zeile_core::{
 };
 use zeile_protocol::{Action, GitDiff, GitFileStatus, GitStatusEntry};
 use zeile_services::{
-    ActivityEvent, AgentActivitySnapshot, AgentEdit, AgentTask, AnsiSpan, ChecksRollup, ForgeKind,
-    ForgeReply, ForgeStatus, LspDiagnosticItem, RequestId, ReviewCheck, ReviewComment,
-    ReviewDetail, ReviewSummary, StatsStore, SyntaxEngine, TerminalLine, TerminalSnapshot,
-    compute_gutter_diff,
+    ActivityEvent, AgentActivitySnapshot, AgentApproval, AgentEdit, AgentFileChange, AgentTask,
+    AgentThread, AgentToolCall, AgentTurn, AnsiSpan, ChecksRollup, ForgeKind, ForgeReply,
+    ForgeStatus, LspDiagnosticItem, ProviderLane, ProviderStatus, RequestId, ReviewCheck,
+    ReviewComment, ReviewDetail, ReviewSummary, StatsStore, SyntaxEngine, TerminalLine,
+    TerminalSnapshot, ThreadStatus, compute_gutter_diff,
 };
 use zeile_ui_rune::{
     GitBranchView, GitDiffHunkView, GitLogView, GitSectionKind, GitStashView, GitStatusItem,
@@ -302,6 +303,8 @@ fn reset(c: &mut Controller) {
     c.git = crate::git_workbench::GitWorkbench::default();
     c.forge = crate::reviews::ForgeCache::default();
     c.config_studio.view = None;
+    // Scenes never read or write the real thread store.
+    c.agents = crate::agents::AgentStudio::default();
     c.restore_fonts();
     c.plugins.set_record_all_runs(false);
     // Fresh plugin state, so a scene looks the same however often it is applied.
@@ -1153,7 +1156,14 @@ fn inspector(c: &mut Controller) {
     if let Some(id) = recorded {
         c.verify_replay(id);
     }
-    c.open_inspector(Some(crate::inspector::InspectorTab::Plugins));
+    // Morrow v0.9: where the outline's fuel goes, the call-level regression verdict, and a
+    // sealed checkpoint of its state, next to the bit-for-bit replay proof above.
+    c.profile_plugin("outline");
+    c.regression_replay("outline");
+    c.seal_plugin_checkpoint("outline");
+    c.toasts.clear();
+    c.ws.clear_status();
+    c.open_inspector(Some(crate::inspector::InspectorTab::Profile));
 }
 
 /// The Org roadmap: scaled headings, TODO pills, priorities, tags, dates, a progress cookie,
@@ -1428,7 +1438,322 @@ fn agent(c: &mut Controller) {
     c.note_focus();
     c.studio_changed();
     c.show_sidebar("agent_studio");
+    seed_agent_threads(c);
+    c.open_agent_studio();
     c.ws.clear_status();
+}
+
+/// The nine terms-of-service-safe providers as a scene shows them: no PATH or
+/// environment is read, so every snapshot is the same.
+pub(crate) fn demo_providers() -> Vec<ProviderStatus> {
+    use ProviderLane::{Local, OfficialApiByok, OfficialCli, OpenAcp};
+    [
+        (
+            "claude",
+            "Claude Code",
+            OfficialCli,
+            true,
+            "/usr/local/bin/claude",
+            "sonnet",
+            &["sonnet", "opus", "haiku"][..],
+        ),
+        (
+            "codex",
+            "Codex CLI",
+            OfficialCli,
+            true,
+            "/usr/local/bin/codex",
+            "",
+            &[][..],
+        ),
+        (
+            "gemini",
+            "Gemini CLI",
+            OfficialCli,
+            false,
+            "Install Gemini CLI and add it to PATH",
+            "",
+            &[][..],
+        ),
+        (
+            "acp",
+            "ACP Harness (Pi / OpenCode)",
+            OpenAcp,
+            true,
+            "/usr/local/bin/opencode",
+            "",
+            &[][..],
+        ),
+        (
+            "anthropic-api",
+            "Anthropic API",
+            OfficialApiByok,
+            true,
+            "ANTHROPIC_API_KEY is configured",
+            "claude-sonnet-5-5",
+            &["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"][..],
+        ),
+        (
+            "openai-api",
+            "OpenAI API",
+            OfficialApiByok,
+            false,
+            "Set OPENAI_API_KEY",
+            "",
+            &[][..],
+        ),
+        (
+            "gemini-api",
+            "Gemini API",
+            OfficialApiByok,
+            false,
+            "Set GEMINI_API_KEY",
+            "",
+            &[][..],
+        ),
+        (
+            "openrouter",
+            "OpenRouter",
+            OfficialApiByok,
+            false,
+            "Set OPENROUTER_API_KEY",
+            "",
+            &[][..],
+        ),
+        (
+            "ollama",
+            "Ollama (Local)",
+            Local,
+            true,
+            "/usr/local/bin/ollama",
+            "qwen3-coder",
+            &["qwen3-coder", "llama3.3"][..],
+        ),
+    ]
+    .into_iter()
+    .map(
+        |(id, name, lane, available, detail, model, models)| ProviderStatus {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            lane,
+            lane_label: lane.label().to_owned(),
+            available,
+            detail: detail.to_owned(),
+            default_model: model.to_owned(),
+            models: models.iter().map(|m| (*m).to_owned()).collect(),
+            compliance_note: String::new(),
+        },
+    )
+    .collect()
+}
+
+fn tool(
+    id: &str,
+    name: &str,
+    summary: &str,
+    file: Option<&str>,
+    status: &str,
+    ms: u64,
+) -> AgentToolCall {
+    AgentToolCall {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        summary: summary.to_owned(),
+        file_path: file.map(str::to_owned),
+        status: status.to_owned(),
+        duration_ms: ms,
+    }
+}
+
+fn turn(role: &str, text: &str, tool_calls: Vec<AgentToolCall>, ms: u64) -> AgentTurn {
+    AgentTurn {
+        id: format!("{role}-{}", text.len()),
+        role: role.to_owned(),
+        text: text.to_owned(),
+        tool_calls,
+        duration_ms: ms,
+        ..AgentTurn::default()
+    }
+}
+
+/// Five threads across `zeile`, `morrow`, and `repot`: one streaming in an isolated
+/// worktree and waiting on an approval, the rest done, idle, or failed.
+pub(crate) fn seed_agent_threads(c: &mut Controller) {
+    let sibling = |name: &str| {
+        c.root
+            .parent()
+            .map_or_else(|| PathBuf::from(name), |p| p.join(name))
+    };
+    let now = crate::studio::now_ms();
+    let thread = |id: &str,
+                  project: PathBuf,
+                  title: &str,
+                  provider: &str,
+                  model: &str,
+                  status: ThreadStatus,
+                  ago_min: u64| AgentThread {
+        id: id.to_owned(),
+        project_name: project
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        project_path: project,
+        title: title.to_owned(),
+        provider_id: provider.to_owned(),
+        model: model.to_owned(),
+        status,
+        created_ms: now.saturating_sub(ago_min * 60_000 + 60_000),
+        updated_ms: now.saturating_sub(ago_min * 60_000),
+        ..AgentThread::default()
+    };
+    let root = c.root.clone();
+    let mut refactor = thread(
+        "th-refactor",
+        root.clone(),
+        "Refactor the config parser",
+        "claude",
+        "sonnet",
+        ThreadStatus::WaitingApproval,
+        0,
+    );
+    refactor.worktree_path = Some(root.join(".zeile-worktrees/refactor-config-parser"));
+    refactor.branch = Some("zeile/refactor-config-parser".to_owned());
+    refactor.session_id = Some("sess-demo".to_owned());
+    refactor.turns = vec![
+        turn(
+            "user",
+            "Return typed parse errors from src/config.rs and skip comments in one pass. Keep line numbers in every error.",
+            Vec::new(),
+            0,
+        ),
+        turn(
+            "assistant",
+            "I read the parser and its tests. Errors now carry a `ParseError { line, kind }`, and blank lines and `#` comments are skipped in the same loop, so line numbers stay exact. Next I want to run the crate's tests",
+            vec![
+                tool(
+                    "c1",
+                    "Read",
+                    "src/config.rs (64 lines)",
+                    Some("src/config.rs"),
+                    "done",
+                    120,
+                ),
+                tool(
+                    "c2",
+                    "Edit",
+                    "Return typed parse errors",
+                    Some("src/config.rs"),
+                    "done",
+                    840,
+                ),
+                tool(
+                    "c3",
+                    "Write",
+                    "New error module",
+                    Some("src/error.rs"),
+                    "done",
+                    310,
+                ),
+                tool(
+                    "c4",
+                    "Bash",
+                    "cargo test -p zeile-config",
+                    None,
+                    "pending",
+                    0,
+                ),
+            ],
+            0,
+        ),
+    ];
+    refactor.touched_files = vec![
+        AgentFileChange {
+            path: "src/config.rs".to_owned(),
+            added: 15,
+            removed: 3,
+            summary: "Typed errors, one-pass comments".to_owned(),
+        },
+        AgentFileChange {
+            path: "src/error.rs".to_owned(),
+            added: 22,
+            removed: 0,
+            summary: "ParseError".to_owned(),
+        },
+    ];
+    refactor.pending_approval = Some(AgentApproval {
+        id: "ap-1".to_owned(),
+        summary: "Run the crate's tests".to_owned(),
+        command_or_path: "cargo test -p zeile-config".to_owned(),
+        created_ms: now,
+    });
+    let mut keymaps = thread(
+        "th-zed",
+        root.clone(),
+        "Cover the Zed keymap home with tests",
+        "codex",
+        "",
+        ThreadStatus::Done,
+        12,
+    );
+    keymaps.turns = vec![
+        turn("user", "Add tests for the Zed keymap home.", Vec::new(), 0),
+        turn(
+            "assistant",
+            "Added six tests for C-p, C-j, and the modeless resting mode. All pass.",
+            vec![tool(
+                "z1",
+                "Bash",
+                "cargo test -p zeile-core zed",
+                None,
+                "done",
+                4_200,
+            )],
+            38_000,
+        ),
+    ];
+    let mut lowering = thread(
+        "th-vtables",
+        sibling("morrow"),
+        "Lower trait objects to vtables",
+        "acp",
+        "",
+        ThreadStatus::Working,
+        2,
+    );
+    lowering.worktree_path = Some(sibling("morrow").join(".zeile-worktrees/lower-vtables"));
+    lowering.branch = Some("zeile/lower-vtables".to_owned());
+    let hotspots = thread(
+        "th-hotspots",
+        sibling("morrow"),
+        "Explain the profiler hotspots",
+        "ollama",
+        "qwen3-coder",
+        ThreadStatus::Idle,
+        95,
+    );
+    let mut cache = thread(
+        "th-cache",
+        sibling("repot"),
+        "Cache repository scans",
+        "anthropic-api",
+        "claude-sonnet-5-5",
+        ThreadStatus::Failed,
+        180,
+    );
+    cache.turns = vec![
+        turn("user", "Memoize git status per root.", Vec::new(), 0),
+        AgentTurn {
+            error: Some("Rate limited by the API; try again in a minute".to_owned()),
+            ..turn("assistant", "Looking at src/scan.rs", Vec::new(), 9_000)
+        },
+    ];
+    c.agents.set_providers(demo_providers());
+    c.agents.threads = vec![refactor, lowering, keymaps, hotspots, cache];
+    c.agents.active = "th-refactor".to_owned();
+    c.agents.composer.provider_id = "claude".to_owned();
+    c.agents.composer.model = "sonnet".to_owned();
+    c.agents.composer.worktree = true;
+    c.agents.composer.text = "Then update the docs for the new errors".to_owned();
 }
 
 /// One ANSI-colored output line: `(text, [(start, end, color, bold)])`.

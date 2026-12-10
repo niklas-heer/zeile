@@ -13,6 +13,7 @@ use zeile_protocol::{
     EditorConfig, FONT_FAMILY_AUTO, SettingValue, UiDocument, UiToast, render_config_mr,
 };
 
+use crate::agent_studio::{AgentStudioCmd, AgentStudioView};
 use crate::host::{
     CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, GitCommitComposer,
     GitCreateReviewComposer, GitPromptKind, GitPromptState, GitSectionKind,
@@ -48,6 +49,7 @@ pub struct SimpleHost {
     agent_running: bool,
     git: Option<GitWorkbenchView>,
     settings: Option<SettingsView>,
+    agent_studio: Option<AgentStudioView>,
 }
 
 impl SimpleHost {
@@ -151,6 +153,18 @@ impl SimpleHost {
         self.branch = branch.into();
         self.agent_running = agent_running;
         self.version += 1;
+    }
+
+    /// Shows (or hides) the full-canvas Agent Studio.
+    pub fn set_agent_studio(&mut self, view: Option<AgentStudioView>) {
+        self.agent_studio = view;
+        self.version += 1;
+    }
+
+    /// The Agent Studio as the last command left it.
+    #[must_use]
+    pub fn agent_studio_view(&self) -> Option<&AgentStudioView> {
+        self.agent_studio.as_ref()
     }
 
     /// Opens (or with `None` closes) the Git Workbench.
@@ -444,6 +458,54 @@ impl SimpleHost {
     }
 
     /// A minimal Config Studio over an in-memory [`EditorConfig`].
+    /// A minimal Agent Studio: the composer, menus, toggles, and thread selection. It runs
+    /// no agent.
+    fn agent_command(&mut self, cmd: AgentStudioCmd) {
+        let Some(v) = &mut self.agent_studio else {
+            return;
+        };
+        match cmd {
+            AgentStudioCmd::Close => self.agent_studio = None,
+            AgentStudioCmd::ComposerEdit(text) => v.composer.text = text,
+            AgentStudioCmd::SendPrompt => v.composer.text.clear(),
+            AgentStudioCmd::CycleRuntimeMode => v.composer.runtime = v.composer.runtime.next(),
+            AgentStudioCmd::ToggleWorktree => v.composer.worktree = !v.composer.worktree,
+            AgentStudioCmd::ToggleFollow => v.follow_enabled = !v.follow_enabled,
+            AgentStudioCmd::ToggleProviders => v.show_providers = !v.show_providers,
+            AgentStudioCmd::ToggleProviderMenu => {
+                v.provider_menu = !v.provider_menu;
+                v.model_menu = false;
+            }
+            AgentStudioCmd::ToggleModelMenu => {
+                v.model_menu = !v.model_menu;
+                v.provider_menu = false;
+            }
+            AgentStudioCmd::CloseMenus => {
+                v.provider_menu = false;
+                v.model_menu = false;
+            }
+            AgentStudioCmd::SelectProvider(id) => {
+                v.composer.provider_id = id;
+                v.provider_menu = false;
+            }
+            AgentStudioCmd::SelectModel(model) => {
+                v.composer.model = model;
+                v.model_menu = false;
+            }
+            AgentStudioCmd::SelectThread(id) => {
+                for r in v.projects.iter_mut().flat_map(|p| p.threads.iter_mut()) {
+                    r.selected = r.id == id;
+                }
+            }
+            AgentStudioCmd::Approve | AgentStudioCmd::Deny => {
+                if let Some(t) = &mut v.thread {
+                    t.pending_approval = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn settings_command(&mut self, cmd: SettingsCmd) {
         let Some(v) = &mut self.settings else {
             return;
@@ -588,6 +650,10 @@ impl EditorHost for SimpleHost {
 
     fn view_prefs(&self) -> ViewPrefs {
         self.prefs.clone()
+    }
+
+    fn agent_studio(&self) -> Option<&AgentStudioView> {
+        self.agent_studio.as_ref()
     }
 
     fn git_workbench(&self) -> Option<&GitWorkbenchView> {
@@ -743,6 +809,13 @@ impl EditorHost for SimpleHost {
                 let _ = self.ws.execute_command(cmd);
             }
             UiCommand::Git(cmd) => self.git_command(cmd),
+            UiCommand::Agent(cmd) => self.agent_command(cmd),
+            UiCommand::ToggleAgentMode => {
+                self.agent_studio = match self.agent_studio.take() {
+                    Some(_) => None,
+                    None => Some(AgentStudioView::default()),
+                };
+            }
             UiCommand::Settings(cmd) => self.settings_command(cmd),
             UiCommand::RulerJump { pane, line } => self.jump_to_line(pane, line),
             UiCommand::DismissToast(i) => {

@@ -11,16 +11,25 @@ A keymap home is a full set of key bindings in the style of one editor. Each fil
 exports `pub fn keybindings() -> Map<String, String>`, which maps a key sequence to a
 command name or to `plugin.NAME`.
 
-| File | `keymap` value | Style |
+| Home | `keymap` value | Style |
 | --- | --- | --- |
-| [`keymap_helix.mr`](keymap_helix.mr) | `"helix"` (default) | Selection first, `space` leader |
-| [`keymap_neovim.mr`](keymap_neovim.mr) | `"neovim"` | Verb first, `space` leader |
-| [`keymap_emacs.mr`](keymap_emacs.mr) | `"emacs"` | Chords such as `C-x C-f` |
-| [`keymap_doom.mr`](keymap_doom.mr) | `"doom"` | Vim motions with mnemonic `space` sequences |
+| [Helix](keymap_helix.mr) | `"helix"` (default) | Selection first, `space` leader |
+| [Neovim](keymap_neovim.mr) | `"neovim"` | Verb first, `space` leader |
+| [Emacs](keymap_emacs.mr) | `"emacs"` | Direct typing with chords such as `C-x C-f` |
+| [Doom Emacs](keymap_doom.mr) | `"doom"` | Vim motions with mnemonic `space` sequences |
+| [VS Code](keymap_vscode.mr) | `"vscode"` | Direct typing, Quick Open, terminal on Ctrl+Backtick |
+| [Zed](keymap_zed.mr) | `"zed"` | Direct typing, Quick Open, terminal on Ctrl+J |
 
 Pick one with `keymap: "neovim"` in `~/.config/zeile/config.mr`, with `:keymap neovim`,
-or in the Keymap Picker (`space t k`). Zeile applies your own `keybindings` from
-`config.mr` on top of the home you picked.
+or in the Keymap Picker. Open the picker with `space t k` in Helix, Neovim, or
+Doom Emacs, `C-h k` in Emacs, or `C-k C-s` in VS Code or Zed. Zeile applies your
+own `keybindings` from `config.mr` on top of the home you picked.
+
+VS Code and Zed start in Insert mode. Press Escape to clear a selection, Ctrl+P
+to open a file, or Ctrl+Shift+P to open the command palette. Both use `C-k C-t`
+for the Theme Picker. To jump to a line, press Ctrl+G, type its number, and press
+Enter. To enter Normal mode, choose **Normal mode** in the command palette.
+Press `i` to return to typing.
 
 A binding looks like this:
 

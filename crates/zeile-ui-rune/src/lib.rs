@@ -7,6 +7,7 @@
 //! headless `--snap` / `--scene`), and [`build_app`] returns the configured Rune app so tests
 //! can drive it with `App::headless_runtime`.
 
+mod agent_studio;
 mod chrome;
 mod compose;
 mod git_workbench;
@@ -30,6 +31,11 @@ mod theme;
 mod toast;
 mod view;
 
+pub use agent_studio::{
+    AgentApprovalView, AgentComposer, AgentFilePill, AgentProjectGroup, AgentProviderView,
+    AgentRole, AgentRuntimeMode, AgentStudioCmd, AgentStudioView, AgentThreadDetail,
+    AgentThreadRow, AgentThreadState, AgentToolCallView, AgentTurnView, agent_key, agent_text,
+};
 pub use git_workbench::{git_key, git_text};
 pub use host::{
     BUNDLED_UI_FAMILY, BufferTab, CapabilityPrompt, ChromeInfo, CompletionOverlay, CompletionRow,
@@ -44,7 +50,7 @@ pub use host::{
     SettingsCmd, SettingsView, SidebarPanel, StartPage, ThemePickerOverlay, ThemeRow, UiCommand,
     UiOverlay, UiWaker, ViewPrefs, VmTelemetry,
 };
-pub use keys::key_inputs;
+pub use keys::{key_inputs, mac_command_as_ctrl};
 pub use metrics::code_font_features;
 pub use settings::{settings_key, settings_text, visible_settings};
 pub use simple::SimpleHost;
@@ -213,14 +219,37 @@ fn follow_canvas_selection(s: &UiState, tx: &mut Tx) {
 }
 
 fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let keys = key_inputs(ev);
+    let preset = s.host.workspace().keymap().preset();
+    let mac = cfg!(target_os = "macos");
+    let keys: Vec<_> = key_inputs(ev)
+        .into_iter()
+        .map(|k| mac_command_as_ctrl(k, preset, mac))
+        .collect();
     if keys.is_empty() {
         return false;
     }
-    // The full-canvas Git Workbench and Config Studio own the keyboard while they are open
-    // (an overlay above them, such as the theme picker, still gets keys first): nothing
-    // typed there reaches the buffer underneath.
+    // The full-canvas Agent Studio, Git Workbench, and Config Studio own the keyboard while
+    // they are open (an overlay above them, such as the theme picker, still gets keys
+    // first): nothing typed there reaches the buffer underneath.
     if s.host.overlay().is_none() && s.host.capability_prompt().is_none() {
+        if s.host.agent_studio().is_some() {
+            for k in keys {
+                let routed = s.host.agent_studio().and_then(|v| agent_key(v, k));
+                match routed {
+                    Some(cmd) => s.host.command(cmd),
+                    // Unclaimed Ctrl or Super chords reach the editor, which runs only its
+                    // global commands (the palette, pickers, quit) while the studio is open.
+                    None if k.ctrl || k.super_key => {
+                        s.host.handle_key(k);
+                    }
+                    None => {}
+                }
+            }
+            if s.host.quit_requested() {
+                tx.quit();
+            }
+            return true;
+        }
         if s.host.git_workbench().is_some() {
             for k in keys {
                 let routed = s.host.git_workbench().and_then(|g| git_key(g, k));
@@ -284,7 +313,12 @@ fn on_ime(s: &mut UiState, ev: &Ime, _tx: &mut Tx) -> bool {
     // The full canvases own text input too: committed text goes to their open field and
     // never into the buffer underneath; preedit stays with the input method.
     if s.host.overlay().is_none() && s.host.capability_prompt().is_none() {
-        let routed = if let Some(g) = s.host.git_workbench() {
+        let routed = if let Some(v) = s.host.agent_studio() {
+            Some(match ev {
+                Ime::Commit(text) => agent_text(v, text),
+                _ => None,
+            })
+        } else if let Some(g) = s.host.git_workbench() {
             Some(match ev {
                 Ime::Commit(text) => git_text(g, text),
                 _ => None,

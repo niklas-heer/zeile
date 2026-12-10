@@ -5,13 +5,16 @@ use std::collections::BTreeMap;
 
 use morrow::{HostValue, Limits, Linker, Step, Vm, eval_pure_value};
 use zeile_protocol::{
-    Action, CompiledModule, DiagnosticInfo, DiagnosticSeverity, DirEntry, EDITOR_EXTERNS,
-    EditorConfig, FORGE_DETAIL_WORK, FORGE_REFRESH_WORK, Face, ForgeCheckInfo, ForgeCommentInfo,
-    ForgeDetailInfo, ForgeDetailRequest, ForgeListInfo, ForgeReviewInfo, GenLine, GitDiff,
-    GitFileStatus, GitStatusEntry, GraphEdge, GraphNode, HostCodec, LAYOUT_CANVAS, NodeKind,
-    PanelLayout, PluginEvent, PluginView, ProtoSpan, StateEnvelope, SymbolInfo, TOAST_SEVERITIES,
-    ThemeDef, UiDocument, UiNode, UiToast, WorkReply, WorkRequest, compile_builtin_plugin,
-    compile_module, decode_view, from_host_value, json_payload, to_host_value,
+    AGENT_PROVIDER_LANES, Action, AgentApproval, AgentProvider, AgentThread, AgentThreads,
+    AgentToolCall, AgentTurn, CompiledModule, DiagnosticInfo, DiagnosticSeverity, DirEntry,
+    EDITOR_EXTERNS, EditorConfig, FORGE_DETAIL_WORK, FORGE_REFRESH_WORK, Face, ForgeCheckInfo,
+    ForgeCommentInfo, ForgeDetailInfo, ForgeDetailRequest, ForgeListInfo, ForgeReviewInfo, GenLine,
+    GitDiff, GitFileStatus, GitStatusEntry, GraphEdge, GraphNode, HostCodec, LAYOUT_CANVAS,
+    MAX_AGENT_APPROVALS, MAX_AGENT_THREADS, MAX_AGENT_TOOL_CALLS, MAX_AGENT_TURNS, NodeKind,
+    PLUGIN_TOTAL_FUEL, PanelLayout, PluginEvent, PluginView, ProtoSpan, StateEnvelope, SymbolInfo,
+    TOAST_SEVERITIES, ThemeDef, UiDocument, UiNode, UiToast, WorkReply, WorkRequest,
+    compile_builtin_plugin, compile_module, decode_view, from_host_value, json_payload,
+    to_host_value, tos_safe_providers,
 };
 
 const ECHO: &str = r#"
@@ -1175,4 +1178,116 @@ fn git_status_stages_the_line_under_the_cursor() {
         faces,
         [Face::Heading, Face::Accent, Face::DiffDel, Face::DiffAdd]
     );
+}
+
+#[test]
+fn agent_threads_and_providers_from_the_host_decode_in_plugins() {
+    // Morrow rejects a payload that lacks a field, so every Rust default must carry them all.
+    let source = r#"
+import editor
+
+pub fn probe(threads_json: String, providers_json: String) -> String {
+    let threads: Result<editor.AgentThreads, String> = threads_json.parse_json()
+    let providers: Result<List<editor.AgentProvider>, String> = providers_json.parse_json()
+    match threads {
+        Ok(t) => match providers {
+            Ok(p) => {
+                let approvals = t.threads.fold(0, |acc, x| acc + x.pending_approvals.len())
+                let tools = t.threads.fold(0, |acc, x| acc + x.turns.fold(0, |n, turn| n + turn.tool_calls.len()))
+                "ok:" + t.threads.len().to_string() + ":" + approvals.to_string() + ":" + tools.to_string() + ":" + p.len().to_string()
+            },
+            Err(e) => "providers: " + e,
+        },
+        Err(e) => "threads: " + e,
+    }
+}
+"#;
+    let module = compile_module(source, false).expect("compiles");
+    // Decoding the largest payload a host may send fits the plugin fuel budget.
+    let limits = Limits {
+        fuel: PLUGIN_TOTAL_FUEL,
+        ..Limits::default()
+    };
+    let probe = |threads: String, providers: String| {
+        eval_pure_value(
+            &module.program,
+            "probe",
+            &[HostValue::String(threads), HostValue::String(providers)],
+            limits,
+        )
+        .unwrap_or_else(|e| panic!("probe: {e}"))
+        .value
+    };
+    assert_eq!(
+        probe(
+            json_payload(&AgentThreads::default()).unwrap(),
+            json_payload(&Vec::<AgentProvider>::new()).unwrap(),
+        ),
+        HostValue::String("ok:0:0:0:0".to_owned())
+    );
+
+    let turn = AgentTurn {
+        tool_calls: vec![AgentToolCall::default(); 9],
+        ..AgentTurn::default()
+    };
+    let thread = AgentThread {
+        id: "th".to_owned(),
+        turns: vec![turn; 30],
+        pending_approvals: vec![AgentApproval::default(); 12],
+        ..AgentThread::default()
+    };
+    let big = AgentThreads {
+        active_thread_id: "th".to_owned(),
+        threads: vec![thread; 60],
+    };
+    let capped = big.capped();
+    assert_eq!(capped.threads.len(), MAX_AGENT_THREADS);
+    assert!(capped.threads.iter().all(|t| {
+        t.turns.len() == MAX_AGENT_TURNS
+            && t.pending_approvals.len() == MAX_AGENT_APPROVALS
+            && t.turns
+                .iter()
+                .all(|turn| turn.tool_calls.len() == MAX_AGENT_TOOL_CALLS)
+    }));
+    let providers = tos_safe_providers(
+        [
+            "Official CLI",
+            "Open ACP",
+            "Official API",
+            "Local",
+            "Browser session",
+            "official cli",
+        ]
+        .into_iter()
+        .map(|lane| AgentProvider {
+            id: lane.to_lowercase(),
+            lane: lane.to_owned(),
+            ..AgentProvider::default()
+        }),
+    );
+    assert_eq!(
+        providers
+            .iter()
+            .map(|p| p.lane.as_str())
+            .collect::<Vec<_>>(),
+        AGENT_PROVIDER_LANES
+    );
+    assert!(providers.iter().all(AgentProvider::is_tos_safe_lane));
+    let expected = format!(
+        "ok:{MAX_AGENT_THREADS}:{}:{}:4",
+        MAX_AGENT_THREADS * MAX_AGENT_APPROVALS,
+        MAX_AGENT_THREADS * MAX_AGENT_TURNS * MAX_AGENT_TOOL_CALLS
+    );
+    assert_eq!(
+        probe(
+            json_payload(&capped).unwrap(),
+            json_payload(&providers).unwrap()
+        ),
+        HostValue::String(expected)
+    );
+    // A host that drops a field gets an error it can see, not a silently empty panel.
+    let HostValue::String(error) = probe(r#"{"threads":[]}"#.to_owned(), "[]".to_owned()) else {
+        panic!("probe returns a string");
+    };
+    assert!(error.starts_with("threads: "), "{error}");
 }

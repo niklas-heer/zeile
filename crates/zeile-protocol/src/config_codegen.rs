@@ -477,7 +477,7 @@ mod tests {
 
         for line in [
             "        theme: \"midnight\",\n",
-            "        keymap: \"neovim\", // helix, neovim, emacs, doom\n",
+            "        keymap: \"neovim\", // helix, neovim, emacs, doom, vscode, zed\n",
             "        font_family: \"JetBrainsMono Nerd Font\", // \"auto\" or an installed font family\n",
             "        ui_font_family: \"Inter \\\"Display\\\"\", // \"auto\" or an installed font family\n",
             "        font_size: 16, // 10 to 28 pt\n",

@@ -371,6 +371,16 @@ pub const EDITOR_EXTERNS: &[ExternCapability] = &[
         CapabilityKind::GitMutate,
         "check out the branch of a pull or merge request",
     ),
+    ext(
+        "editor.agent_providers_json",
+        CapabilityKind::ReadAgent,
+        "list the coding-agent providers and models available on this machine",
+    ),
+    ext(
+        "editor.agent_threads_json",
+        CapabilityKind::ReadAgent,
+        "read agent threads with their provider, model, worktree branch, turns, and pending approvals",
+    ),
 ];
 
 /// Look up a qualified extern name.

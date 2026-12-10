@@ -365,6 +365,8 @@ fn signature_chords(preset: KeymapPreset) -> &'static [&'static str] {
         KeymapPreset::Neovim => &["dd", "C-p", ":w"],
         KeymapPreset::Emacs => &["C-x C-f", "M-x", "C-k"],
         KeymapPreset::Doom => &["SPC f f", "SPC g g", "SPC :"],
+        KeymapPreset::VsCode => &["Ctrl+P", "Ctrl+Shift+P", "Ctrl+S"],
+        KeymapPreset::Zed => &["Ctrl+P", "Ctrl+J", "Ctrl+Shift+A"],
     }
 }
 

@@ -8,6 +8,7 @@
 //! - [`abi`]: Rust mirrors of every interface type, with strict [`HostCodec`] conversion.
 //! - [`validate`]: limits and structural checks for plugin output.
 //! - [`capability`]: plain-English meaning of every `editor.*` extern.
+//! - [`contract`]: the canonical `editor` plugin contract (`morrow::verify_contract`).
 //! - [`settings`]: the shared catalog of user-facing settings ([`SETTINGS_CATALOG`]).
 //! - [`config_codegen`]: an [`EditorConfig`] rendered back into verified `config.mr` source.
 //!
@@ -20,22 +21,27 @@ pub mod abi;
 pub mod capability;
 pub mod codec;
 pub mod config_codegen;
+pub mod contract;
 pub mod settings;
 pub mod sources;
 pub mod validate;
 
 pub use abi::{
-    Action, AgentActivity, AgentEdit, AgentTask, DiagnosticInfo, DiagnosticSeverity, DirEntry,
-    EditorConfig, FONT_FAMILY_AUTO, FORGE_DETAIL_WORK, FORGE_REFRESH_WORK, FORGE_REVIEW_VERDICTS,
-    Face, ForgeCheckInfo, ForgeCommentInfo, ForgeDetailInfo, ForgeDetailRequest, ForgeListInfo,
-    ForgeReviewInfo, GenLine, GitDiff, GitFileStatus, GitStatusEntry, GraphEdge, GraphNode,
-    KEYMAP_PRESETS, LAYOUT_CANVAS, LAYOUT_SIDEBAR, MAX_DIR_ENTRIES, MAX_FONT_SIZE,
-    MAX_FORGE_BODY_BYTES, MAX_FORGE_CHECKS, MAX_FORGE_COMMENTS, MAX_FORGE_REVIEWS, MAX_ICON_BYTES,
-    MAX_LINE_HEIGHT_PCT, MAX_LIST_INDENT, MIN_FONT_SIZE, MIN_LINE_HEIGHT_PCT, NodeKind,
-    OrgTaskInfo, PanelLayout, PluginEvent, PluginRegistryEntry, PluginView, ProjectInfo, ProtoSpan,
-    STATS_PERIODS, StatAmount, StateEnvelope, StatsInfo, SymbolInfo, TOAST_SEVERITIES,
+    AGENT_PROVIDER_LANES, AGENT_PROVIDER_STATUSES, Action, AgentActivity, AgentApproval, AgentEdit,
+    AgentProvider, AgentTask, AgentThread, AgentThreads, AgentToolCall, AgentTurn, DiagnosticInfo,
+    DiagnosticSeverity, DirEntry, EditorConfig, FONT_FAMILY_AUTO, FORGE_DETAIL_WORK,
+    FORGE_REFRESH_WORK, FORGE_REVIEW_VERDICTS, Face, ForgeCheckInfo, ForgeCommentInfo,
+    ForgeDetailInfo, ForgeDetailRequest, ForgeListInfo, ForgeReviewInfo, GenLine, GitDiff,
+    GitFileStatus, GitStatusEntry, GraphEdge, GraphNode, HOST_KEYMAP_PRESETS,
+    KEYMAP_PRESET_ALIASES, KEYMAP_PRESETS, LAYOUT_CANVAS, LAYOUT_SIDEBAR, MAX_AGENT_APPROVALS,
+    MAX_AGENT_PROVIDERS, MAX_AGENT_THREADS, MAX_AGENT_TOOL_CALLS, MAX_AGENT_TURNS, MAX_DIR_ENTRIES,
+    MAX_FONT_SIZE, MAX_FORGE_BODY_BYTES, MAX_FORGE_CHECKS, MAX_FORGE_COMMENTS, MAX_FORGE_REVIEWS,
+    MAX_ICON_BYTES, MAX_LINE_HEIGHT_PCT, MAX_LIST_INDENT, MIN_FONT_SIZE, MIN_LINE_HEIGHT_PCT,
+    NodeKind, OrgTaskInfo, PanelLayout, PluginEvent, PluginRegistryEntry, PluginView, ProjectInfo,
+    ProtoSpan, STATS_PERIODS, StatAmount, StateEnvelope, StatsInfo, SymbolInfo, TOAST_SEVERITIES,
     TerminalError, TerminalLine, TerminalSnapshot, ThemeDef, UiDocument, UiNode, UiToast,
-    VaultGraphInfo, VaultLinkInfo, VaultNoteInfo, WorkReply, WorkRequest, json_payload, type_names,
+    VaultGraphInfo, VaultLinkInfo, VaultNoteInfo, WorkReply, WorkRequest, accepted_keymap_presets,
+    canonical_keymap_preset, json_payload, tos_safe_providers, type_names,
 };
 pub use capability::{
     CapabilityKind, CapabilitySummary, EDITOR_EXTERNS, ExternCapability, capability_of,
@@ -44,6 +50,7 @@ pub use codec::{DecodeError, HostCodec, from_host_value, to_host_value};
 pub use config_codegen::{
     is_rendered_config_mr, render_and_verify_config_mr, render_config_mr, write_config_mr_atomic,
 };
+pub use contract::{editor_plugin_contract, editor_plugin_contract_json, verify_plugin_contract};
 pub use settings::{
     MAX_FONT_FAMILY_CHARS, MAX_THEME_NAME_CHARS, SETTINGS_CATALOG, SOURCE_ONLY_FIELDS,
     SettingCategory, SettingControl, SettingDescriptor, SettingValue, setting_descriptor,

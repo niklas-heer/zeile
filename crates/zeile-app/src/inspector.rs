@@ -4,8 +4,14 @@
 //! Its buttons send `PluginAction`s for the pseudo-plugin [`INSPECTOR`] (`inspector:tab:keys`,
 //! `inspector:verify_replay:42`, ...), which the controller handles itself.
 
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
 use zeile_core::{CommandId, KeyInput, LogicalKey, Mode, Severity};
-use zeile_plugin_host::{PluginStatus, PluginTelemetry, ReplayEntrySummary};
+use zeile_plugin_host::{
+    PluginProfileSummary, PluginStatus, PluginTelemetry, RegressionSummary, ReplayEntrySummary,
+    SEAL_KEY_LEN, SealKey, SealStatus,
+};
 use zeile_protocol::{Action, Face, NodeKind, UiDocument, UiNode};
 use zeile_ui_rune::SidebarPanel;
 
@@ -25,10 +31,18 @@ pub(crate) enum InspectorTab {
     Config,
     Replays,
     Keys,
+    /// Morrow v0.9 tooling: fuel hotspots, regression replays, sealed state.
+    Profile,
 }
 
 impl InspectorTab {
-    pub(crate) const ALL: [Self; 4] = [Self::Plugins, Self::Config, Self::Replays, Self::Keys];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Plugins,
+        Self::Config,
+        Self::Replays,
+        Self::Keys,
+        Self::Profile,
+    ];
 
     pub(crate) const fn id(self) -> &'static str {
         match self {
@@ -36,6 +50,7 @@ impl InspectorTab {
             Self::Config => "config",
             Self::Replays => "replays",
             Self::Keys => "keys",
+            Self::Profile => "profile",
         }
     }
 
@@ -45,6 +60,7 @@ impl InspectorTab {
             Self::Config => "Config",
             Self::Replays => "Replays",
             Self::Keys => "Keys",
+            Self::Profile => "Profile",
         }
     }
 
@@ -62,6 +78,45 @@ pub(crate) struct InspectorState {
     pub(crate) tab: InspectorTab,
     /// The last replay verification: run id and verdict.
     pub(crate) verify: Option<(u64, Result<String, String>)>,
+    /// The plugin the Profile tab measures (`outline` until another is profiled).
+    pub(crate) profile_plugin: String,
+    /// The last deterministic profile (`PluginSupervisor::profile_plugin`).
+    pub(crate) profile: Option<Result<PluginProfileSummary, String>>,
+    /// The last call-level regression replay (`PluginSupervisor::regression_replay`).
+    pub(crate) regression: Option<Result<RegressionSummary, String>>,
+    /// The last `MRSE` v1 checkpoint: its status and size in bytes.
+    pub(crate) seal: Option<Result<(SealStatus, usize), String>>,
+    /// Where the last flame graph was written.
+    pub(crate) flamegraph: Option<PathBuf>,
+}
+
+/// The plugin the Profile tab measures by default.
+const DEFAULT_PROFILE_PLUGIN: &str = "outline";
+
+/// The key this editor session seals plugin checkpoints with. It is made fresh for every
+/// session and never written anywhere, so no production seal key ships with Zeile; a
+/// checkpoint proves only that this session sealed it and nobody changed it since.
+fn session_seal_key() -> &'static SealKey {
+    static KEY: OnceLock<SealKey> = OnceLock::new();
+    KEY.get_or_init(|| {
+        use std::hash::{BuildHasher, Hasher};
+        let mut bytes = [0u8; SEAL_KEY_LEN];
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        for (i, chunk) in bytes.chunks_mut(8).enumerate() {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u128(nanos);
+            h.write_u32(std::process::id());
+            h.write_usize(i);
+            chunk.copy_from_slice(&h.finish().to_le_bytes());
+        }
+        // RandomState keys are random per process: an all-zero result is impossible in
+        // practice, and `SealKey::new` refuses one anyway.
+        bytes[0] |= 1;
+        SealKey::new(format!("zeile-session-{}", std::process::id()), bytes)
+            .unwrap_or_else(|_| unreachable!("a non-zero 32-byte key with a plain id"))
+    })
 }
 
 /// Builds a flat node arena.
@@ -276,6 +331,33 @@ impl Controller {
                 );
             }
             "clear_trace" => self.ws.key_trace_mut().clear(),
+            "profile" => {
+                let name = if arg.is_empty() {
+                    self.profile_target()
+                } else {
+                    arg.to_owned()
+                };
+                self.profile_plugin(&name);
+            }
+            "regression" => {
+                let name = if arg.is_empty() {
+                    self.profile_target()
+                } else {
+                    arg.to_owned()
+                };
+                self.regression_replay(&name);
+            }
+            "flamegraph" => {
+                self.export_flamegraph();
+            }
+            "seal" => {
+                let name = if arg.is_empty() {
+                    self.profile_target()
+                } else {
+                    arg.to_owned()
+                };
+                self.seal_plugin_checkpoint(&name);
+            }
             "verify_replay" => {
                 let id = arg
                     .parse::<u64>()
@@ -313,13 +395,136 @@ impl Controller {
         self.refresh_inspector();
     }
 
-    /// Inspector shortcuts while it is shown: `Alt-1`..`Alt-4` anywhere, and `1`..`4` in
+    /// The plugin the Profile tab measures.
+    fn profile_target(&self) -> String {
+        if self.inspector.profile_plugin.is_empty() {
+            DEFAULT_PROFILE_PLUGIN.to_owned()
+        } else {
+            self.inspector.profile_plugin.clone()
+        }
+    }
+
+    /// Profiles `name`'s view deterministically: per-function fuel hotspots and an HTML
+    /// flame graph, compared with its previous profile.
+    pub(crate) fn profile_plugin(&mut self, name: &str) {
+        let snap = self.snapshot();
+        let result = self.plugins.profile_plugin(name, &snap);
+        match &result {
+            Ok(p) => {
+                let top = p.top_hotspot().map_or_else(String::new, |h| {
+                    format!(" · hottest {} {}%", h.function, h.share_pct)
+                });
+                self.status(
+                    Severity::Info,
+                    format!("profiled {name}: {} fuel{top}", compact(p.total_fuel)),
+                );
+            }
+            Err(e) => self.status(Severity::Warning, format!("profile: {e}")),
+        }
+        self.inspector.profile_plugin = name.to_owned();
+        self.inspector.profile = Some(result);
+        self.inspector.tab = InspectorTab::Profile;
+        self.refresh_inspector();
+    }
+
+    /// Replays a recorded run of `name` against its current (or pending) program and
+    /// reports the call-level verdict.
+    pub(crate) fn regression_replay(&mut self, name: &str) {
+        let result = self.plugins.regression_replay(name);
+        match &result {
+            Ok(r) if r.ok => self.toast(
+                "success",
+                "Regression replay passed",
+                &format!(
+                    "{name}: {}/{} host calls matched",
+                    r.matched_calls, r.recorded_calls
+                ),
+            ),
+            Ok(r) => self.toast(
+                "warning",
+                "Regression replay diverged",
+                &format!("{name}: {}", r.status),
+            ),
+            Err(e) => self.status(Severity::Warning, format!("regression replay: {e}")),
+        }
+        self.inspector.profile_plugin = name.to_owned();
+        self.inspector.regression = Some(result);
+        self.inspector.tab = InspectorTab::Profile;
+        self.refresh_inspector();
+    }
+
+    /// Writes the last profile's Morrow flame graph to `scratch/` (or the temp directory
+    /// when the workspace is read-only) and says where.
+    pub(crate) fn export_flamegraph(&mut self) -> Option<PathBuf> {
+        let Some(Ok(profile)) = &self.inspector.profile else {
+            self.toast("warning", "No profile yet", "Profile a plugin first");
+            return None;
+        };
+        let Some(html) = profile.flamegraph_html.clone() else {
+            self.toast(
+                "warning",
+                "No flame graph",
+                "This profile has no flame graph",
+            );
+            return None;
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let file = format!("flamegraph-{}-{stamp}.html", profile.plugin);
+        let written = [
+            self.root.join("scratch"),
+            std::env::temp_dir().join("zeile"),
+        ]
+        .into_iter()
+        .find_map(|dir| {
+            let path = dir.join(&file);
+            std::fs::create_dir_all(&dir)
+                .and_then(|()| std::fs::write(&path, &html))
+                .ok()
+                .map(|()| path)
+        });
+        match &written {
+            Some(path) => {
+                let shown = self.rel_path(path);
+                self.toast("success", "Flame graph saved", &shown);
+                self.status(Severity::Info, format!("flame graph: {shown}"));
+            }
+            None => self.toast("error", "Could not save the flame graph", &file),
+        }
+        self.inspector.flamegraph.clone_from(&written);
+        self.refresh_inspector();
+        written
+    }
+
+    /// Seals `name`'s state into an `MRSE` v1 checkpoint with this session's key and
+    /// verifies it straight away by restoring it.
+    pub(crate) fn seal_plugin_checkpoint(&mut self, name: &str) {
+        let key = session_seal_key();
+        let result = self
+            .plugins
+            .seal_plugin_state(name, key, crate::studio::now_ms())
+            .and_then(|sealed| {
+                self.plugins
+                    .restore_sealed_plugin_state(name, &sealed, key)
+                    .map(|status| (status, sealed.len()))
+            });
+        if let Err(e) = &result {
+            self.status(Severity::Warning, format!("seal: {e}"));
+        }
+        self.inspector.profile_plugin = name.to_owned();
+        self.inspector.seal = Some(result);
+        self.inspector.tab = InspectorTab::Profile;
+        self.refresh_inspector();
+    }
+
+    /// Inspector shortcuts while it is shown: `Alt-1`..`Alt-5` anywhere, and `1`..`5` in
     /// Normal mode when the keymap leaves the digit unbound.
     pub(crate) fn inspector_key(&mut self, key: KeyInput) -> bool {
         if !self.inspector_open() || key.ctrl || key.super_key {
             return false;
         }
-        let LogicalKey::Char(c @ '1'..='4') = key.key else {
+        let LogicalKey::Char(c @ '1'..='5') = key.key else {
             return false;
         };
         if !key.alt {
@@ -365,7 +570,7 @@ impl Controller {
                 text: "Inspector".into(),
                 detail: self
                     .shortcut_for(&CommandId::OpenInspector)
-                    .map_or_else(|| "alt 1–4".to_owned(), |keys| format!("alt 1–4 · {keys}")),
+                    .map_or_else(|| "alt 1–5".to_owned(), |keys| format!("alt 1–5 · {keys}")),
                 face: Face::Heading,
                 ..UiNode::new("header", NodeKind::Header)
             },
@@ -430,8 +635,238 @@ impl Controller {
             InspectorTab::Config => self.inspector_config(&mut d),
             InspectorTab::Replays => self.inspector_replays(&mut d, &replays),
             InspectorTab::Keys => self.inspector_keys(&mut d),
+            InspectorTab::Profile => self.inspector_profile(&mut d),
         }
         d.finish()
+    }
+
+    fn inspector_profile(&self, d: &mut Doc) {
+        let target = self.profile_target();
+        let buttons = vec![
+            d.add(button(
+                "profile-run",
+                format!("Profile {}", humanize(&target)),
+                &format!("inspector:profile:{target}"),
+                false,
+            )),
+            d.add(button(
+                "profile-regression",
+                "Regression replay",
+                &format!("inspector:regression:{target}"),
+                false,
+            )),
+            d.add(button(
+                "profile-flamegraph",
+                "Export flame graph",
+                "inspector:flamegraph",
+                false,
+            )),
+            d.add(button(
+                "profile-seal",
+                "Seal state checkpoint",
+                &format!("inspector:seal:{target}"),
+                false,
+            )),
+        ];
+        let actions = d.parent(UiNode::new("profile-actions", NodeKind::Col), buttons);
+        d.root(actions);
+
+        match &self.inspector.profile {
+            None => {
+                let t = d.add(text(
+                    "profile-empty",
+                    "Profile a plugin to see where its fuel goes, function by function.",
+                    Face::Muted,
+                ));
+                d.root(t);
+            }
+            Some(Err(e)) => {
+                let t = d.add(text("profile-error", e.clone(), Face::Error));
+                d.root(t);
+            }
+            Some(Ok(p)) => self.profile_section(d, p),
+        }
+        if let Some(result) = &self.inspector.regression {
+            let children = match result {
+                Ok(r) => {
+                    let (label, face) = if r.ok {
+                        ("✓ matches", Face::Success)
+                    } else {
+                        ("✗ diverged", Face::Error)
+                    };
+                    let badges = vec![
+                        d.add(UiNode::badge("regression-verdict", label, face)),
+                        d.add(UiNode::badge(
+                            "regression-run",
+                            format!("run #{} → {}", r.run_id, r.target),
+                            Face::Muted,
+                        )),
+                        d.add(UiNode::badge(
+                            "regression-calls",
+                            format!("{}/{} calls", r.matched_calls, r.recorded_calls),
+                            Face::Accent,
+                        )),
+                    ];
+                    let row = d.parent(UiNode::new("regression-badges", NodeKind::Row), badges);
+                    let mut detail = format!(
+                        "{} · fuel {} → {}",
+                        r.status,
+                        compact(r.fuel_old),
+                        compact(r.fuel_new)
+                    );
+                    if let Some(pct) = &r.fuel_pct {
+                        detail.push_str(&format!(" ({pct}%)"));
+                    }
+                    let mut children = vec![
+                        row,
+                        d.add(text(
+                            "regression-text",
+                            detail,
+                            if r.fuel_regressed {
+                                Face::Warning
+                            } else {
+                                Face::Muted
+                            },
+                        )),
+                    ];
+                    if let Some(div) = &r.divergence {
+                        children.push(d.add(text(
+                            "regression-divergence",
+                            div.clone(),
+                            Face::Error,
+                        )));
+                    }
+                    children
+                }
+                Err(e) => vec![d.add(text("regression-error", e.clone(), Face::Warning))],
+            };
+            let s = d.parent(section("regression", "Regression replay"), children);
+            d.root(s);
+        }
+        if let Some(result) = &self.inspector.seal {
+            let children = match result {
+                Ok((status, len)) => {
+                    let badges = vec![
+                        d.add(UiNode::badge(
+                            "seal-verified",
+                            if status.verified {
+                                "✓ verified"
+                            } else {
+                                "unverified"
+                            },
+                            if status.verified {
+                                Face::Success
+                            } else {
+                                Face::Warning
+                            },
+                        )),
+                        d.add(UiNode::badge(
+                            "seal-version",
+                            format!("MRSE v{}", status.version),
+                            Face::Keyword,
+                        )),
+                        d.add(UiNode::badge("seal-size", format!("{len} B"), Face::Muted)),
+                    ];
+                    let row = d.parent(UiNode::new("seal-badges", NodeKind::Row), badges);
+                    vec![
+                        row,
+                        d.add(text(
+                            "seal-key",
+                            format!(
+                                "{} · session key {} (never stored)",
+                                humanize(&status.plugin),
+                                status.key_id
+                            ),
+                            Face::Muted,
+                        )),
+                    ]
+                }
+                Err(e) => vec![d.add(text("seal-error", e.clone(), Face::Warning))],
+            };
+            let s = d.parent(section("seal", "Sealed checkpoint"), children);
+            d.root(s);
+        }
+        if let Some(path) = &self.inspector.flamegraph {
+            let t = d.add(text(
+                "flamegraph-path",
+                format!("Flame graph: {}", self.rel_path(path)),
+                Face::Muted,
+            ));
+            d.root(t);
+        }
+    }
+
+    fn profile_section(&self, d: &mut Doc, p: &PluginProfileSummary) {
+        let metrics = vec![
+            d.add(metric(
+                "profile-fuel",
+                "fuel",
+                compact(p.total_fuel),
+                Face::Accent,
+            )),
+            d.add(metric(
+                "profile-calls",
+                "calls",
+                compact(p.total_calls),
+                Face::Default,
+            )),
+            d.add(metric(
+                "profile-host",
+                "host calls",
+                compact(p.host_calls),
+                Face::Default,
+            )),
+            d.add(metric(
+                "profile-mem",
+                "mem peak",
+                compact(p.mem_peak),
+                Face::Default,
+            )),
+        ];
+        let row = d.parent(UiNode::new("profile-metrics", NodeKind::Row), metrics);
+        let mut children = vec![row];
+        if let Some(b) = &p.baseline {
+            let (label, face) = if b.fuel_regressed {
+                ("fuel regressed", Face::Warning)
+            } else {
+                ("within budget", Face::Success)
+            };
+            let pct = b.fuel_pct.clone().unwrap_or_else(|| "0".to_owned());
+            let badges = vec![
+                d.add(UiNode::badge("profile-baseline", label, face)),
+                d.add(UiNode::badge(
+                    "profile-delta",
+                    format!("{pct}% vs last"),
+                    Face::Muted,
+                )),
+            ];
+            children.push(d.parent(UiNode::new("profile-baseline-row", NodeKind::Row), badges));
+        }
+        for (i, h) in p.hotspots.iter().enumerate() {
+            children.push(d.add(UiNode::meter(
+                format!("hotspot-{i}"),
+                format!("{} · {} calls", h.function, h.calls),
+                i64::from(h.share_pct),
+                100,
+                format!("{} self · {}%", compact(h.self_fuel), h.share_pct),
+                if i == 0 { Face::Warning } else { Face::Accent },
+            )));
+        }
+        if p.hotspots.is_empty() {
+            children.push(d.add(text(
+                "hotspots-empty",
+                "The run executed no code.",
+                Face::Muted,
+            )));
+        }
+        let s = d.parent(
+            heading_section(
+                "profile",
+                format!("{}.{} · {}", humanize(&p.plugin), p.export, p.outcome),
+            ),
+            children,
+        );
+        d.root(s);
     }
 
     fn inspector_plugins(&self, d: &mut Doc, telemetry: &[PluginTelemetry]) {
@@ -771,7 +1206,14 @@ fn mode_label(mode: Mode) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{InspectorTab, humanize, record_toggle, sqrt_meter};
+    use super::{InspectorTab, humanize, record_toggle, session_seal_key, sqrt_meter};
+
+    #[test]
+    fn the_session_seal_key_is_stable_and_never_a_fixed_secret() {
+        let key = session_seal_key();
+        assert!(key.id().starts_with("zeile-session-"));
+        assert!(std::ptr::eq(key, session_seal_key()), "one key per session");
+    }
 
     #[test]
     fn plugin_names_humanize_and_fuel_uses_a_sqrt_scale() {
@@ -800,6 +1242,8 @@ mod tests {
 
     #[test]
     fn tabs_parse_by_name_and_initial() {
+        assert_eq!(InspectorTab::parse("profile"), Some(InspectorTab::Profile));
+        assert_eq!(InspectorTab::ALL.len(), 5);
         assert_eq!(InspectorTab::parse("Keys"), Some(InspectorTab::Keys));
         assert_eq!(InspectorTab::parse("r"), Some(InspectorTab::Replays));
         assert_eq!(InspectorTab::parse("nope"), None);

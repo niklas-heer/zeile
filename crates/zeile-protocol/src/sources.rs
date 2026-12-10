@@ -13,7 +13,10 @@ use morrow::{
 
 use std::collections::BTreeMap;
 
-use crate::abi::{EditorConfig, KEYMAP_PRESETS, PluginView, ThemeDef};
+use crate::abi::{
+    EditorConfig, KEYMAP_PRESETS, PluginView, ThemeDef, accepted_keymap_presets,
+    canonical_keymap_preset,
+};
 use crate::codec::{DecodeError, HostCodec};
 use crate::validate::{ThemeError, ViewError};
 
@@ -52,6 +55,8 @@ pub const KEYMAP_HELIX_MR: &str = include_str!("../../../presets/keymap_helix.mr
 pub const KEYMAP_NEOVIM_MR: &str = include_str!("../../../presets/keymap_neovim.mr");
 pub const KEYMAP_EMACS_MR: &str = include_str!("../../../presets/keymap_emacs.mr");
 pub const KEYMAP_DOOM_MR: &str = include_str!("../../../presets/keymap_doom.mr");
+pub const KEYMAP_VSCODE_MR: &str = include_str!("../../../presets/keymap_vscode.mr");
+pub const KEYMAP_ZED_MR: &str = include_str!("../../../presets/keymap_zed.mr");
 
 /// Keymap presets as `(name, source)`, in [`KEYMAP_PRESETS`] order.
 pub const BUILTIN_KEYMAP_PRESETS: &[(&str, &str)] = &[
@@ -59,6 +64,8 @@ pub const BUILTIN_KEYMAP_PRESETS: &[(&str, &str)] = &[
     ("neovim", KEYMAP_NEOVIM_MR),
     ("emacs", KEYMAP_EMACS_MR),
     ("doom", KEYMAP_DOOM_MR),
+    ("vscode", KEYMAP_VSCODE_MR),
+    ("zed", KEYMAP_ZED_MR),
 ];
 
 /// A sample standalone theme file (`pub fn theme() -> editor.ThemeDef`), the template
@@ -361,19 +368,27 @@ pub fn eval_pure_export<T: HostCodec>(
 
 /// Compile a `config.mr` source, require `config()` to be pure, evaluate it, decode the
 /// result, and check that `keymap` names a preset and every custom theme is valid.
+///
+/// `keymap` comes back canonical: `"VS-Code"` and `"code"` become `"vscode"` (see
+/// [`crate::canonical_keymap_preset`]).
 pub fn eval_config(source: &str) -> Result<EditorConfig, ProtocolError> {
-    let config: EditorConfig = eval_pure_export(source, CONFIG_EXPORT, Limits::default())?;
+    let mut config: EditorConfig = eval_pure_export(source, CONFIG_EXPORT, Limits::default())?;
     validate_config(&config)?;
+    if let Some(canonical) = canonical_keymap_preset(&config.keymap) {
+        canonical.clone_into(&mut config.keymap);
+    }
     Ok(config)
 }
 
-/// The checks [`eval_config`] applies after decoding.
+/// The checks [`eval_config`] applies after decoding. `keymap` may be any spelling
+/// [`crate::canonical_keymap_preset`] resolves.
 pub fn validate_config(config: &EditorConfig) -> Result<(), ProtocolError> {
-    if !KEYMAP_PRESETS.contains(&config.keymap.as_str()) {
+    if canonical_keymap_preset(&config.keymap).is_none() {
+        let accepted: Vec<&str> = accepted_keymap_presets().collect();
         return Err(ProtocolError::InvalidConfig(format!(
             "unknown keymap `{}`; choose one of: {}",
             config.keymap,
-            KEYMAP_PRESETS.join(", ")
+            accepted.join(", ")
         )));
     }
     for (i, theme) in config.custom_themes.iter().enumerate() {

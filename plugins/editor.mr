@@ -378,6 +378,84 @@ pub record AgentActivity {
     tasks: List<AgentTask>,
 }
 
+/// Element of `agent_providers_json()`: a coding-agent provider the host detected. `id` is
+/// a stable key (`"claude"`, `"codex"`, `"gemini"`, `"ollama"`); `name` is its display
+/// name. `lane` says how Zeile talks to it, and is one of the terms-of-service-safe lanes
+/// `"Official CLI"` (the vendor's own command-line tool, signed in by the user),
+/// `"Open ACP"` (an open Agent Client Protocol adapter), `"Official API"` (the vendor's
+/// public API with the user's own key), or `"Local"` (a model running on this machine).
+/// `available` means it can start a task now; `status` is `"ready"`, `"signed_out"`,
+/// `"missing"`, or `"error"`; `models` lists model ids (`default_model` first when set);
+/// `detail` is one short line such as a version or why it is unavailable.
+pub record AgentProvider {
+    id: String,
+    name: String,
+    lane: String,
+    available: Bool,
+    status: String,
+    version: String,
+    models: List<String>,
+    default_model: String,
+    detail: String,
+}
+
+/// Tool call inside an agent turn. `status` is `"running"`, `"done"`, `"failed"`, or
+/// `"pending"`; `path` is the workspace-relative file it touched (`""` for none).
+pub record AgentToolCall {
+    id: String,
+    name: String,
+    status: String,
+    summary: String,
+    path: String,
+}
+
+/// One turn of an agent thread. `role` is `"user"`, `"assistant"`, `"tool"`, or
+/// `"system"`; `text` is a short excerpt.
+pub record AgentTurn {
+    id: String,
+    role: String,
+    text: String,
+    tool_calls: List<AgentToolCall>,
+}
+
+/// A request the agent is blocked on. `kind` is `"command"`, `"edit"`, `"network"`, or
+/// `"other"`; `summary` is one line (`"Run cargo test"`), `detail` the full command or path.
+pub record AgentApproval {
+    id: String,
+    kind: String,
+    summary: String,
+    detail: String,
+}
+
+/// One agent conversation (a T3-style thread) in a project. `task_id` links it to the
+/// matching `AgentTask.id` (`""` when it has none); `provider` is an `AgentProvider.id`;
+/// `branch` and `worktree` name the git worktree the agent works in (`""` when it works in
+/// the project checkout); `status` uses the `AgentTask` values; `turns` holds the most
+/// recent turns, oldest first; `pending_approvals` lists what the agent waits for.
+pub record AgentThread {
+    id: String,
+    task_id: String,
+    title: String,
+    project: String,
+    project_path: String,
+    provider: String,
+    model: String,
+    status: String,
+    branch: String,
+    worktree: String,
+    turns: List<AgentTurn>,
+    pending_approvals: List<AgentApproval>,
+}
+
+/// Result of `agent_threads_json()`: the focused thread id (or `""`) and the known threads
+/// across projects. Hosts send at most 50 threads (most recent first), each with its last
+/// 6 turns, at most 4 tool calls per turn, and at most 4 pending approvals, so every plugin
+/// can decode the payload well inside its fuel budget.
+pub record AgentThreads {
+    active_thread_id: String,
+    threads: List<AgentThread>,
+}
+
 /// Named amount in `StatsInfo` rankings, such as a language or project and its minutes.
 pub record StatAmount {
     name: String,
@@ -543,8 +621,9 @@ pub record ThemeDef {
 
 /// What `config()` returns.
 ///
-/// - `keymap` picks the base key bindings: `"helix"` (default), `"neovim"`, `"emacs"`, or
-///   `"doom"`. `keybindings` are applied on top of it.
+/// - `keymap` picks the base key bindings: `"helix"` (default), `"neovim"`, `"emacs"`,
+///   `"doom"`, `"vscode"` (also `"vs-code"` or `"code"`), or `"zed"`. `keybindings` are
+///   applied on top of it.
 /// - `theme` names a built-in theme or one of `custom_themes`.
 /// - `minimal_chrome` hides tab bars and status chrome; `zen_width` is the centered text
 ///   column width in logical pixels.
@@ -725,7 +804,8 @@ pub extern fn switch_project(path: String) -> Bool
 /// Control coding agents: `action` is `"focus"`, `"follow"`, `"new_task"`, `"stop"`,
 /// `"approve"`, `"reject"`, or `"retry"`; `task_id` names the task (`""` when the action
 /// needs none) and `payload` carries the argument (the project path for `"focus"`, `"on"` or
-/// `"off"` for `"follow"`, the prompt for `"new_task"`).
+/// `"off"` for `"follow"`, the prompt for `"new_task"`, the `AgentApproval.id` for
+/// `"approve"` and `"reject"`).
 pub extern fn agent_control(action: String, task_id: String, payload: String) -> Bool
 
 /// Manage installed plugins and themes: `action` is `"install"`, `"update"`, `"remove"`,
@@ -763,6 +843,21 @@ pub extern fn forge_review(number: Int, verdict: String, body: String) -> Bool
 
 /// Check out the branch of review `number` into the working tree.
 pub extern fn forge_checkout(number: Int) -> Bool
+
+// ---------------------------------------------------------------------------------------
+// Multi-provider agent reads (capability: ReadAgent). Appended after the forge externs so
+// ABI v1 stays backward-compatible. Plugins answer pending approvals through
+// `agent_control("approve" | "reject", task_id, approval_id)`.
+// ---------------------------------------------------------------------------------------
+
+/// JSON `List<AgentProvider>`: the coding-agent providers the host detected, at most 16,
+/// or `"[]"`. Hosts only list providers reached through a terms-of-service-safe lane.
+pub extern fn agent_providers_json() -> String
+
+/// JSON `AgentThreads`: agent threads across projects with their provider, model,
+/// worktree branch, recent turns and tool calls, and pending approvals, or
+/// `{"active_thread_id":"","threads":[]}` when the host tracks none.
+pub extern fn agent_threads_json() -> String
 
 // ---------------------------------------------------------------------------------------
 // Plugin contract (checked by `morrow bindgen`; emits no code)

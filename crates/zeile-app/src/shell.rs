@@ -213,11 +213,13 @@ impl Controller {
 
     /// An agent task is running right now.
     pub(crate) fn agent_running(&self) -> bool {
-        self.studio
-            .agent
-            .tasks
-            .iter()
-            .any(|t| t.status == "running")
+        self.agents.any_working()
+            || self
+                .studio
+                .agent
+                .tasks
+                .iter()
+                .any(|t| t.status == "running")
     }
 
     // ----- tabs and the ruler --------------------------------------------------------

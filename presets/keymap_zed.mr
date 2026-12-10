@@ -1,0 +1,107 @@
+/// Zed keymap preset (`keymap: "zed"`).
+///
+/// Zeile starts in Insert mode. Escape clears a selection and keeps typing available.
+/// Ctrl+J opens the terminal and Ctrl+K followed by an arrow splits the editor.
+pub fn keybindings() -> Map<String, String> {
+    let shortcuts = [
+        "C-p": "open_file_picker",
+        "C-S-p": "open_command_palette",
+        "F1": "open_command_palette",
+        "C-b": "toggle_sidebar",
+        "C-S-f": "open_global_search",
+        "C-f": "search_prompt",
+        "C-s": "save",
+        "C-S-s": "save_all",
+        "C-z": "undo",
+        "C-S-z": "redo",
+        "C-y": "redo",
+        "C-w": "close_buffer",
+        "C-,": "open_settings",
+        "C-S-g": "open_git_workbench",
+        "C-S-r": "open_reviews",
+        "C-S-a": "toggle_agent_mode",
+        "C-S-o": "open_plugin_panel:outline",
+        "C-g": "command_mode",
+        "C-`": "toggle_terminal",
+        "C-k C-t": "open_theme_picker",
+        "C-k C-s": "open_keymap_picker",
+        "C-k C-b": "open_cheatsheet",
+        "C-k C-e": "edit_config_source",
+        "C-k C-l": "toggle_ligatures",
+        "C-k C-n": "toggle_nerd_font",
+        "F12": "goto_definition",
+        "F2": "rename_symbol",
+        "C-\\": "split_vertical",
+        "C-a": "select_all",
+        "C-c": "yank",
+        "C-x": "delete_selection",
+        "C-v": "paste_before",
+        "C-space": "trigger_completion",
+        "esc": "collapse_selection",
+        "left": "move_left",
+        "right": "move_right",
+        "up": "move_up",
+        "down": "move_down",
+        "home": "line_start",
+        "end": "line_end",
+        "pageup": "page_up",
+        "pagedown": "page_down",
+        "C-=": "increase_font_size",
+        "C-+": "increase_font_size",
+        "C-minus": "decrease_font_size",
+        "C-0": "reset_font_size",
+        "C-j": "toggle_terminal",
+        "C-A-a": "toggle_agent_mode",
+        "C-k left": "split_vertical",
+        "C-k right": "split_vertical",
+    ]
+    let mut bindings = [
+        "i": "insert_before",
+        "insert:ret": "insert_newline",
+        "insert:backspace": "backspace",
+        "insert:del": "delete_forward",
+    ]
+    for key in shortcuts.keys() {
+        let command = shortcuts.get(key).unwrap_or("")
+        bindings.insert(key, command)
+        bindings.insert("insert:" + key, command)
+        bindings.insert("select:" + key, command)
+    }
+    bindings
+}
+
+test "Zed shortcuts are available while typing and in normal mode" {
+    let k = keybindings()
+    assert_eq(k.get("insert:C-p"), Some("open_file_picker"))
+    assert_eq(k.get("C-p"), Some("open_file_picker"))
+    assert_eq(k.get("insert:C-S-p"), Some("open_command_palette"))
+    assert_eq(k.get("insert:C-s"), Some("save"))
+    assert_eq(k.get("insert:C-k C-t"), Some("open_theme_picker"))
+    assert_eq(k.get("insert:C-k C-s"), Some("open_keymap_picker"))
+    assert_eq(k.get("insert:C-S-r"), Some("open_reviews"))
+}
+
+test "Zed escape clears a selection and keeps direct typing available" {
+    let k = keybindings()
+    assert_eq(k.get("insert:esc"), Some("collapse_selection"))
+    assert_eq(k.get("select:esc"), Some("collapse_selection"))
+    assert_eq(k.get("insert:a"), None)
+    assert_eq(k.get("insert:C-a"), Some("select_all"))
+    assert_eq(k.get("select:C-v"), Some("paste_before"))
+}
+
+test "Zed terminal and split shortcuts" {
+    let k = keybindings()
+    assert_eq(k.get("insert:C-j"), Some("toggle_terminal"))
+    assert_eq(k.get("insert:C-A-a"), Some("toggle_agent_mode"))
+    assert_eq(k.get("insert:C-k right"), Some("split_vertical"))
+    assert_eq(k.get("C-k left"), Some("split_vertical"))
+}
+
+test "Zed has no empty keys or commands" {
+    let k = keybindings()
+    for key in k.keys() {
+        assert(!key.trim().is_empty())
+        assert(!k.get(key).unwrap_or("").trim().is_empty())
+    }
+}

@@ -34,6 +34,7 @@ use zeile_ui_rune::{
     SidebarPanel, StartPage, ThemePalette, UiCommand, UiOverlay, UiWaker, ViewPrefs, VmTelemetry,
 };
 
+use crate::agents::AgentStudio;
 use crate::convert;
 use crate::git_workbench::GitWorkbench;
 use crate::inspector::{INSPECTOR, InspectorState, InspectorTab};
@@ -83,8 +84,11 @@ pub struct ControllerOptions {
     pub lsp: bool,
     /// The local usage database; `None` keeps stats in memory.
     pub stats_path: Option<PathBuf>,
-    /// Read the machine: the live Omarchy theme and `repot` projects.
+    /// Read the machine: the live Omarchy theme, `repot` projects, and agent providers.
+    /// Agent turns start real provider processes only when this is set.
     pub system: bool,
+    /// The private agent thread store; `None` keeps threads in memory.
+    pub agent_threads_path: Option<PathBuf>,
 }
 
 impl ControllerOptions {
@@ -102,6 +106,7 @@ impl ControllerOptions {
             lsp: false,
             stats_path: None,
             system: false,
+            agent_threads_path: None,
         }
     }
 
@@ -120,6 +125,8 @@ impl ControllerOptions {
             lsp: true,
             stats_path: zeile_services::default_stats_path(),
             system: true,
+            agent_threads_path: zeile_services::default_stats_path()
+                .and_then(|p| p.parent().map(|d| d.join("threads.db"))),
         }
     }
 }
@@ -359,6 +366,8 @@ pub struct Controller {
     pub(crate) forge: ForgeCache,
     /// Installed fonts, the resolved typography, and the Config Studio.
     pub(crate) config_studio: ConfigStudio,
+    /// The full-canvas Agent Studio: threads, providers, and the composer.
+    pub(crate) agents: AgentStudio,
 }
 
 impl Controller {
@@ -393,6 +402,16 @@ impl Controller {
             let _ = lockfile.save(path);
         }
         let plugins = PluginSupervisor::new(lockfile, PluginBrokerPolicy::for_workspace(&root));
+        let agents = AgentStudio::new(
+            opts.agent_threads_path
+                .as_deref()
+                .and_then(AgentStudio::open_store),
+            if opts.system {
+                zeile_services::discover_providers()
+            } else {
+                Vec::new()
+            },
+        );
         let mut studio = Studio::new(opts.stats_path.as_deref());
         if opts.system {
             studio.omarchy = zeile_services::load_omarchy_theme();
@@ -483,6 +502,7 @@ impl Controller {
             git: GitWorkbench::default(),
             forge: ForgeCache::default(),
             config_studio: ConfigStudio::default(),
+            agents,
         };
         for (name, _) in zeile_protocol::BUILTIN_PLUGINS {
             if let Err(e) = c.plugins.load_builtin(name) {
@@ -1265,6 +1285,9 @@ impl Controller {
                 server_gen,
                 event,
             } => self.on_lsp(language, server_gen, event),
+            ServiceReply::AgentStream { thread_id, event } => {
+                self.on_agent_stream(&thread_id, event);
+            }
             ServiceReply::Error(e) => self.ws.set_status(Severity::Warning, e),
         }
     }
@@ -1901,9 +1924,11 @@ impl Controller {
             CommandId::SetKeymapHelix
             | CommandId::SetKeymapNeovim
             | CommandId::SetKeymapEmacs
-            | CommandId::SetKeymapDoom => {
+            | CommandId::SetKeymapDoom
+            | CommandId::SetKeymapVsCode
+            | CommandId::SetKeymapZed => {
                 if let Some(preset) = req.command.keymap_preset() {
-                    self.switch_keymap(preset);
+                    self.switch_keymap_command(preset);
                 }
             }
             CommandId::ReloadConfig => self.reload_config(),
@@ -1948,7 +1973,7 @@ impl Controller {
             CommandId::OpenOrgAgenda => self.open_org_agenda(),
             CommandId::ToggleTerminal => self.toggle_terminal(),
             CommandId::OpenProjects => self.open_projects(),
-            CommandId::ToggleAgentMode => self.toggle_sidebar_plugin("agent_studio"),
+            CommandId::ToggleAgentMode => self.toggle_agent_studio(),
             CommandId::ToggleAgentFollow => self.toggle_agent_follow(),
             CommandId::OpenWrapped | CommandId::ToggleWrappedCanvas => self.toggle_wrapped(),
             CommandId::OpenPluginManager => self.toggle_sidebar_plugin("plugin_manager"),
@@ -2171,6 +2196,23 @@ impl Controller {
     }
 
     /// Switches the keymap home live and says so.
+    /// A `keymap_*` command (the palette, `:keymap_vscode`): switches the home, which
+    /// rests in its own mode (Insert for VS Code, Zed, and Emacs), and keeps the choice in
+    /// `config.mr` when there is one.
+    pub(crate) fn switch_keymap_command(&mut self, preset: KeymapPreset) {
+        self.switch_keymap(preset);
+        if self.config.path().is_some()
+            && self.config.config().keymap != preset.id()
+            && self.set_setting(
+                "keymap",
+                &zeile_protocol::SettingValue::Str(preset.id().to_owned()),
+            )
+        {
+            // `config.mr` now holds the choice.
+            self.chosen_keymap = None;
+        }
+    }
+
     pub(crate) fn switch_keymap(&mut self, preset: KeymapPreset) {
         self.set_keymap_preset(preset);
         self.chosen_keymap = Some(preset);
@@ -2675,6 +2717,10 @@ impl EditorHost for Controller {
         self.resolved_view_prefs()
     }
 
+    fn agent_studio(&self) -> Option<&zeile_ui_rune::AgentStudioView> {
+        self.agents.view.as_ref().filter(|_| self.agents.open)
+    }
+
     fn git_workbench(&self) -> Option<&zeile_ui_rune::GitWorkbenchView> {
         self.git.view.as_ref()
     }
@@ -2776,6 +2822,7 @@ impl EditorHost for Controller {
             self.save_session();
         }
         self.refresh_inspector();
+        self.refresh_agent_view();
         self.version != before
     }
 
@@ -2793,6 +2840,10 @@ impl EditorHost for Controller {
             used
         } else if let Some(used) = self.overlay_key(key) {
             used
+        } else if self.agents.open {
+            // Only global chords get here while the Agent Studio is open; nothing edits
+            // the buffer hidden underneath.
+            self.agent_studio_key(key)
         } else if self.start_page_key(key)
             || self.inspector_key(key)
             || self.command_line_enter(key)
@@ -2814,6 +2865,7 @@ impl EditorHost for Controller {
         self.sync();
         self.quit_hook();
         self.refresh_inspector();
+        self.refresh_agent_view();
         self.sync_start_page();
         self.bump();
         used
@@ -2917,7 +2969,7 @@ impl EditorHost for Controller {
             | UiCommand::TerminalKill
             | UiCommand::OpenTerminalError { .. }) => self.terminal_command(cmd),
             UiCommand::ToggleAgentFollow => self.toggle_agent_follow(),
-            UiCommand::ToggleAgentMode => self.toggle_sidebar_plugin("agent_studio"),
+            UiCommand::ToggleAgentMode => self.toggle_agent_studio(),
             UiCommand::OpenProjects => self.toggle_sidebar_plugin("projects"),
             UiCommand::OpenWrapped => self.toggle_wrapped(),
             UiCommand::OpenPluginManager => self.toggle_sidebar_plugin("plugin_manager"),
@@ -2953,10 +3005,12 @@ impl EditorHost for Controller {
             UiCommand::CloseStartPage => self.close_start_page(),
             UiCommand::Git(cmd) => self.git_command(cmd),
             UiCommand::Settings(cmd) => self.settings_command(cmd),
+            UiCommand::Agent(cmd) => self.agent_command(cmd),
         }
         self.note_focus();
         self.sync();
         self.refresh_inspector();
+        self.refresh_agent_view();
         self.sync_start_page();
         self.bump();
     }

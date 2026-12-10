@@ -19,6 +19,7 @@ use zeile_protocol::{
     MIN_LINE_HEIGHT_PCT, SettingCategory, UiDocument, UiToast,
 };
 
+use crate::agent_studio::{AgentStudioCmd, AgentStudioView};
 use crate::terminal::{AgentFollowBanner, TerminalDrawer};
 use crate::theme::ThemePalette;
 
@@ -139,6 +140,14 @@ pub trait EditorHost: std::any::Any {
         None
     }
 
+    /// The full-canvas Agent Studio, shown in place of the panes and sidebar while open.
+    /// While it is open (and no overlay is), keys become [`UiCommand::Agent`] commands:
+    /// typing fills its composer and never reaches [`Self::handle_key`]; only unclaimed
+    /// Ctrl or Super chords do.
+    fn agent_studio(&self) -> Option<&AgentStudioView> {
+        None
+    }
+
     /// The full-canvas Config Studio, shown in place of the panes and sidebar while open.
     /// While it is open (and no overlay is), keys become [`UiCommand::Settings`] commands
     /// and never reach [`Self::handle_key`].
@@ -245,7 +254,7 @@ pub enum UiCommand {
     OpenBufferPicker,
     /// The live theme picker.
     OpenThemePicker,
-    /// The keymap home picker (Helix, Neovim, Emacs, Doom).
+    /// The keymap home picker (Helix, Neovim, Emacs, Doom, VS Code, Zed).
     OpenKeymapPicker,
     /// Toggle the plugin, extension, and config inspector in the sidebar.
     OpenInspector,
@@ -304,7 +313,7 @@ pub enum UiCommand {
     },
     /// Toggle live follow of the active agent's edits.
     ToggleAgentFollow,
-    /// Show or hide the Agent Studio panel.
+    /// Open or close the full-canvas Agent Studio.
     ToggleAgentMode,
     /// Open the project switcher.
     OpenProjects,
@@ -356,7 +365,8 @@ pub enum UiCommand {
     DismissToast(usize),
     /// Run a toast's action command (its `action_cmd`).
     ToastAction(String),
-    /// Choose a keymap home by preset id (`helix`, `neovim`, `emacs`, `doom`).
+    /// Choose a keymap home by preset id (`helix`, `neovim`, `emacs`, `doom`, `vscode`,
+    /// `zed`).
     SelectKeymap(String),
     /// Apply a theme by id.
     SelectTheme(String),
@@ -370,6 +380,8 @@ pub enum UiCommand {
     Git(GitWorkbenchCmd),
     /// An action in the Config Studio.
     Settings(SettingsCmd),
+    /// An action in the Agent Studio.
+    Agent(AgentStudioCmd),
 }
 
 /// Information for the top and bottom bars.

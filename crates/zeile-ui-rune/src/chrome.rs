@@ -89,7 +89,9 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
                 key: "btn-agent",
                 icon: "bot",
                 label: "Agent",
-                active: open("agent_studio") || chrome.agent_following,
+                active: s.host.agent_studio().is_some()
+                    || open("agent_studio")
+                    || chrome.agent_following,
                 command: CommandId::ToggleAgentMode,
                 cmd: UiCommand::ToggleAgentMode,
                 dot: agent_live.then_some(t.agent),
@@ -355,6 +357,10 @@ fn icon_button(t: &Theme, ws: &Workspace, b: IconButton) -> El {
 pub(crate) fn hint_keys(ws: &Workspace, cmd: CommandId) -> Option<String> {
     let km = ws.keymap();
     let preset = km.preset();
+    // VS Code and Zed people read `Ctrl+Shift+P` (or `⇧⌘P`), not `C-S-p`.
+    if let Some(familiar) = familiar_hint(preset, &cmd, cfg!(target_os = "macos")) {
+        return Some(familiar.to_owned());
+    }
     let action = KeyAction::Command(cmd);
     let prefer_leader = preset == KeymapPreset::Doom;
     let keys = km
@@ -393,9 +399,109 @@ pub(crate) fn hint_keys(ws: &Workspace, cmd: CommandId) -> Option<String> {
     })
 }
 
+/// The shortcut a VS Code or Zed user already knows for `cmd`, written the way those
+/// editors print it: `Ctrl+Shift+P` elsewhere, `⇧⌘P` on macOS (where Zeile answers the
+/// `Cmd` chords of these homes like their `Ctrl` twins). `None` for other homes and
+/// commands, which fall back to the keymap's own notation.
+pub(crate) fn familiar_hint(
+    preset: KeymapPreset,
+    cmd: &CommandId,
+    mac: bool,
+) -> Option<&'static str> {
+    if !matches!(preset, KeymapPreset::VsCode | KeymapPreset::Zed) {
+        return None;
+    }
+    let zed = preset == KeymapPreset::Zed;
+    Some(match (cmd, mac) {
+        (CommandId::OpenFilePicker, false) => "Ctrl+P",
+        (CommandId::OpenFilePicker, true) => "⌘P",
+        (CommandId::OpenCommandPalette, false) => "Ctrl+Shift+P",
+        (CommandId::OpenCommandPalette, true) => "⇧⌘P",
+        (CommandId::OpenGitWorkbench, false) => "Ctrl+Shift+G",
+        (CommandId::OpenGitWorkbench, true) => "⇧⌘G",
+        (CommandId::OpenSettings, false) => "Ctrl+,",
+        (CommandId::OpenSettings, true) => "⌘,",
+        (CommandId::ToggleAgentMode, false) => "Ctrl+Shift+A",
+        (CommandId::ToggleAgentMode, true) => "⇧⌘A",
+        (CommandId::ToggleSidebar, false) => "Ctrl+B",
+        (CommandId::ToggleSidebar, true) => "⌘B",
+        (CommandId::OpenGlobalSearch, false) => "Ctrl+Shift+F",
+        (CommandId::OpenGlobalSearch, true) => "⇧⌘F",
+        (CommandId::OpenReviews, false) => "Ctrl+Shift+R",
+        (CommandId::OpenReviews, true) => "⇧⌘R",
+        (CommandId::ToggleTerminal, false) if zed => "Ctrl+J",
+        (CommandId::ToggleTerminal, true) if zed => "⌘J",
+        (CommandId::ToggleTerminal, false) => "Ctrl+`",
+        (CommandId::ToggleTerminal, true) => "⌃`",
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use zeile_core::{CommandId, Keymap, KeymapPreset, Workspace};
+
+    #[test]
+    fn vscode_and_zed_hints_read_like_their_own_editors() {
+        let hint = |p| super::hint_keys(&ws_with(p), CommandId::OpenCommandPalette);
+        let mac = cfg!(target_os = "macos");
+        let palette = if mac { "⇧⌘P" } else { "Ctrl+Shift+P" };
+        assert_eq!(hint(KeymapPreset::VsCode).as_deref(), Some(palette));
+        assert_eq!(hint(KeymapPreset::Zed).as_deref(), Some(palette));
+        let f = super::familiar_hint;
+        assert_eq!(
+            f(KeymapPreset::Zed, &CommandId::OpenFilePicker, true),
+            Some("⌘P")
+        );
+        assert_eq!(
+            f(KeymapPreset::VsCode, &CommandId::OpenFilePicker, false),
+            Some("Ctrl+P")
+        );
+        assert_eq!(
+            f(KeymapPreset::VsCode, &CommandId::OpenSettings, false),
+            Some("Ctrl+,")
+        );
+        assert_eq!(
+            f(KeymapPreset::Zed, &CommandId::OpenGitWorkbench, false),
+            Some("Ctrl+Shift+G")
+        );
+        assert_eq!(
+            f(KeymapPreset::Zed, &CommandId::ToggleTerminal, true),
+            Some("⌘J")
+        );
+        assert_eq!(
+            f(KeymapPreset::Helix, &CommandId::OpenFilePicker, false),
+            None
+        );
+        assert_eq!(
+            f(KeymapPreset::Emacs, &CommandId::OpenFilePicker, true),
+            None
+        );
+        // Every familiar hint names a chord the home really binds.
+        for p in [KeymapPreset::VsCode, KeymapPreset::Zed] {
+            let ws = ws_with(p);
+            for cmd in [
+                CommandId::OpenFilePicker,
+                CommandId::OpenCommandPalette,
+                CommandId::OpenGitWorkbench,
+                CommandId::OpenSettings,
+                CommandId::ToggleAgentMode,
+                CommandId::ToggleSidebar,
+                CommandId::OpenGlobalSearch,
+                CommandId::OpenReviews,
+                CommandId::ToggleTerminal,
+            ] {
+                let action = zeile_core::KeyAction::Command(cmd.clone());
+                assert!(
+                    ws.keymap()
+                        .bindings(ws.resting_mode())
+                        .into_iter()
+                        .any(|(_, a)| a == action),
+                    "{p:?} binds {cmd:?}"
+                );
+            }
+        }
+    }
 
     fn ws_with(preset: KeymapPreset) -> Workspace {
         let mut ws = Workspace::new();

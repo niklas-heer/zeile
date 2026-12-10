@@ -826,8 +826,54 @@ fn default_font_family() -> String {
     FONT_FAMILY_AUTO.to_owned()
 }
 
-/// Keymap preset names `EditorConfig.keymap` accepts.
-pub const KEYMAP_PRESETS: &[&str] = &["helix", "neovim", "emacs", "doom"];
+/// Keymap presets with an embedded Morrow preset source (`presets/keymap_<name>.mr`).
+/// `EditorConfig.keymap` also accepts the [`HOST_KEYMAP_PRESETS`] and the aliases
+/// [`canonical_keymap_preset`] resolves.
+pub const KEYMAP_PRESETS: &[&str] = &["helix", "neovim", "emacs", "doom", "vscode", "zed"];
+
+/// Keymap presets the host implements natively, without an embedded Morrow preset source
+/// yet. Empty now that all six built-in homes ship embedded Morrow presets.
+pub const HOST_KEYMAP_PRESETS: &[&str] = &[];
+
+/// Alternative spellings of keymap presets, as `(alias, canonical name)`.
+pub const KEYMAP_PRESET_ALIASES: &[(&str, &str)] = &[
+    ("vs-code", "vscode"),
+    ("vs_code", "vscode"),
+    ("code", "vscode"),
+    ("vim", "neovim"),
+    ("nvim", "neovim"),
+];
+
+/// The canonical preset name for `name` (one of [`KEYMAP_PRESETS`] or
+/// [`HOST_KEYMAP_PRESETS`]), ignoring ASCII case and surrounding whitespace and resolving
+/// [`KEYMAP_PRESET_ALIASES`], or `None` for an unknown preset.
+///
+/// ```
+/// use zeile_protocol::canonical_keymap_preset;
+/// assert_eq!(canonical_keymap_preset(" VS-Code "), Some("vscode"));
+/// assert_eq!(canonical_keymap_preset("zed"), Some("zed"));
+/// assert_eq!(canonical_keymap_preset("sublime"), None);
+/// ```
+pub fn canonical_keymap_preset(name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    KEYMAP_PRESETS
+        .iter()
+        .chain(HOST_KEYMAP_PRESETS)
+        .find(|preset| preset.eq_ignore_ascii_case(name))
+        .copied()
+        .or_else(|| {
+            KEYMAP_PRESET_ALIASES
+                .iter()
+                .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
+                .map(|(_, canonical)| *canonical)
+        })
+}
+
+/// Every canonical keymap preset name `EditorConfig.keymap` accepts: the
+/// [`KEYMAP_PRESETS`], then the [`HOST_KEYMAP_PRESETS`].
+pub fn accepted_keymap_presets() -> impl Iterator<Item = &'static str> {
+    KEYMAP_PRESETS.iter().chain(HOST_KEYMAP_PRESETS).copied()
+}
 
 /// `font_family` / `ui_font_family` value that lets the host choose the font.
 pub const FONT_FAMILY_AUTO: &str = "auto";
@@ -1283,6 +1329,159 @@ pub struct AgentActivity {
     /// Focused task id, or `""`.
     pub active_task_id: String,
     pub tasks: Vec<AgentTask>,
+}
+
+/// Terms-of-service-safe lanes an [`AgentProvider`] may use (`editor.AgentProvider.lane`):
+/// the vendor's own CLI, an open Agent Client Protocol adapter, the vendor's public API
+/// with the user's key, or a model on this machine.
+pub const AGENT_PROVIDER_LANES: &[&str] = &["Official CLI", "Open ACP", "Official API", "Local"];
+
+/// `editor.AgentProvider.status` values.
+pub const AGENT_PROVIDER_STATUSES: &[&str] = &["ready", "signed_out", "missing", "error"];
+
+/// Most providers a host sends in one `editor.agent_providers_json()` answer.
+pub const MAX_AGENT_PROVIDERS: usize = 16;
+/// Most threads a host sends in one `editor.agent_threads_json()` answer. Together with
+/// the per-thread caps below, this keeps the worst-case payload (long Unicode strings
+/// everywhere) decodable by Agent Studio within a fifth of the plugin fuel budget.
+pub const MAX_AGENT_THREADS: usize = 50;
+/// Most turns a host sends per [`AgentThread`].
+pub const MAX_AGENT_TURNS: usize = 6;
+/// Most tool calls a host sends per [`AgentTurn`].
+pub const MAX_AGENT_TOOL_CALLS: usize = 4;
+/// Most pending approvals a host sends per [`AgentThread`].
+pub const MAX_AGENT_APPROVALS: usize = 4;
+
+/// Element of `editor.agent_providers_json()` (`editor.AgentProvider`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentProvider {
+    /// Stable key, such as `"claude"` or `"codex"`.
+    pub id: String,
+    pub name: String,
+    /// One of [`AGENT_PROVIDER_LANES`].
+    pub lane: String,
+    /// The provider can start a task now.
+    pub available: bool,
+    /// One of [`AGENT_PROVIDER_STATUSES`].
+    pub status: String,
+    pub version: String,
+    /// Model ids, `default_model` first when set.
+    pub models: Vec<String>,
+    pub default_model: String,
+    /// One short line: a version, or why the provider is unavailable.
+    pub detail: String,
+}
+
+impl AgentProvider {
+    /// Whether [`Self::lane`] is one of the [`AGENT_PROVIDER_LANES`]. Hosts must not list
+    /// providers that fail this check.
+    pub fn is_tos_safe_lane(&self) -> bool {
+        AGENT_PROVIDER_LANES.contains(&self.lane.as_str())
+    }
+}
+
+/// Tool call inside an [`AgentTurn`] (`editor.AgentToolCall`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentToolCall {
+    pub id: String,
+    pub name: String,
+    /// `"running"`, `"done"`, `"failed"`, or `"pending"`.
+    pub status: String,
+    pub summary: String,
+    /// Workspace-relative file the call touched, `""` for none.
+    pub path: String,
+}
+
+/// One turn of an [`AgentThread`] (`editor.AgentTurn`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentTurn {
+    pub id: String,
+    /// `"user"`, `"assistant"`, `"tool"`, or `"system"`.
+    pub role: String,
+    /// Short excerpt.
+    pub text: String,
+    pub tool_calls: Vec<AgentToolCall>,
+}
+
+/// A request an agent is blocked on (`editor.AgentApproval`). Answer it with
+/// `editor.agent_control("approve" | "reject", task_id, approval.id)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentApproval {
+    pub id: String,
+    /// `"command"`, `"edit"`, `"network"`, or `"other"`.
+    pub kind: String,
+    pub summary: String,
+    pub detail: String,
+}
+
+/// One agent conversation in a project (`editor.AgentThread`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentThread {
+    pub id: String,
+    /// Matching [`AgentTask::id`], `""` when there is none.
+    pub task_id: String,
+    pub title: String,
+    pub project: String,
+    /// Absolute project path.
+    pub project_path: String,
+    /// An [`AgentProvider::id`].
+    pub provider: String,
+    pub model: String,
+    /// One of the [`AgentTask::status`] values.
+    pub status: String,
+    /// Git branch of the agent's worktree, `""` when it works in the project checkout.
+    pub branch: String,
+    /// Absolute worktree path, `""` when it works in the project checkout.
+    pub worktree: String,
+    /// Most recent turns, oldest first, at most [`MAX_AGENT_TURNS`].
+    pub turns: Vec<AgentTurn>,
+    /// At most [`MAX_AGENT_APPROVALS`].
+    pub pending_approvals: Vec<AgentApproval>,
+}
+
+/// Result of `editor.agent_threads_json()` (`editor.AgentThreads`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentThreads {
+    /// Focused thread id, or `""`.
+    pub active_thread_id: String,
+    /// At most [`MAX_AGENT_THREADS`], most recent first.
+    pub threads: Vec<AgentThread>,
+}
+
+impl AgentThreads {
+    /// Cut the payload to the ABI limits ([`MAX_AGENT_THREADS`], [`MAX_AGENT_TURNS`]
+    /// newest turns, [`MAX_AGENT_TOOL_CALLS`], [`MAX_AGENT_APPROVALS`]) so every plugin can
+    /// decode it well inside its fuel budget.
+    pub fn capped(mut self) -> Self {
+        self.threads.truncate(MAX_AGENT_THREADS);
+        for thread in &mut self.threads {
+            let excess = thread.turns.len().saturating_sub(MAX_AGENT_TURNS);
+            thread.turns.drain(..excess);
+            for turn in &mut thread.turns {
+                turn.tool_calls.truncate(MAX_AGENT_TOOL_CALLS);
+            }
+            thread.pending_approvals.truncate(MAX_AGENT_APPROVALS);
+        }
+        self
+    }
+}
+
+/// Keep only providers on a terms-of-service-safe lane and cut the list to
+/// [`MAX_AGENT_PROVIDERS`]: the `editor.agent_providers_json()` payload.
+pub fn tos_safe_providers(
+    providers: impl IntoIterator<Item = AgentProvider>,
+) -> Vec<AgentProvider> {
+    providers
+        .into_iter()
+        .filter(AgentProvider::is_tos_safe_lane)
+        .take(MAX_AGENT_PROVIDERS)
+        .collect()
 }
 
 /// Named amount in [`StatsInfo`] rankings (`editor.StatAmount`).

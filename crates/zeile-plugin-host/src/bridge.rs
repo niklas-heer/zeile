@@ -139,6 +139,18 @@ pub trait HostDataProvider {
     fn agent_activity_json(&self) -> Cow<'_, str> {
         Cow::Borrowed(EMPTY_AGENT_ACTIVITY_JSON)
     }
+    /// JSON `List<AgentProvider>` (`zeile_protocol::AgentProvider`): detected coding-agent
+    /// providers on a terms-of-service-safe lane, at most
+    /// `zeile_protocol::MAX_AGENT_PROVIDERS` (see `zeile_protocol::tos_safe_providers`).
+    /// Defaults to [`EMPTY_AGENT_PROVIDERS_JSON`].
+    fn agent_providers_json(&self) -> Cow<'_, str> {
+        Cow::Borrowed(EMPTY_AGENT_PROVIDERS_JSON)
+    }
+    /// JSON `AgentThreads` (`zeile_protocol::AgentThreads`, cut with
+    /// `AgentThreads::capped`). Defaults to [`EMPTY_AGENT_THREADS_JSON`].
+    fn agent_threads_json(&self) -> Cow<'_, str> {
+        Cow::Borrowed(EMPTY_AGENT_THREADS_JSON)
+    }
     /// JSON `StatsInfo` for `period`, always one of [`STATS_PERIODS`] (the broker maps
     /// unknown periods to `"week"`). Defaults to [`empty_stats_json`].
     fn stats_json(&self, period: &str) -> Cow<'_, str> {
@@ -197,6 +209,13 @@ pub const EMPTY_TERMINAL_SNAPSHOT_JSON: &str =
 pub const EMPTY_AGENT_ACTIVITY_JSON: &str =
     r#"{"follow_enabled":false,"active_task_id":"","tasks":[]}"#;
 
+/// `editor.agent_providers_json()` answer when no provider was detected.
+pub const EMPTY_AGENT_PROVIDERS_JSON: &str = "[]";
+
+/// `editor.agent_threads_json()` answer when the host tracks no thread: the JSON of
+/// `zeile_protocol::AgentThreads::default()`, so plugins decode it like any other payload.
+pub const EMPTY_AGENT_THREADS_JSON: &str = r#"{"active_thread_id":"","threads":[]}"#;
+
 /// The period `editor.stats_json(period)` answers for: `period` itself when it is one of
 /// [`STATS_PERIODS`], otherwise `"week"`.
 pub fn stats_period(period: &str) -> &'static str {
@@ -241,6 +260,10 @@ pub struct HostSnapshot {
     pub projects_json: String,
     /// JSON `AgentActivity` for `editor.agent_activity_json`.
     pub agent_activity_json: String,
+    /// JSON `List<AgentProvider>` for `editor.agent_providers_json`.
+    pub agent_providers_json: String,
+    /// JSON `AgentThreads` for `editor.agent_threads_json`.
+    pub agent_threads_json: String,
     /// `period -> JSON StatsInfo` for `editor.stats_json`; a missing period answers
     /// [`empty_stats_json`].
     pub stats: BTreeMap<String, String>,
@@ -274,6 +297,8 @@ impl HostSnapshot {
             terminal_snapshot_json: EMPTY_TERMINAL_SNAPSHOT_JSON.to_owned(),
             projects_json: "[]".to_owned(),
             agent_activity_json: EMPTY_AGENT_ACTIVITY_JSON.to_owned(),
+            agent_providers_json: EMPTY_AGENT_PROVIDERS_JSON.to_owned(),
+            agent_threads_json: EMPTY_AGENT_THREADS_JSON.to_owned(),
             stats: BTreeMap::new(),
             plugins_registry_json: "[]".to_owned(),
             dir_listings: BTreeMap::new(),
@@ -313,6 +338,8 @@ impl fmt::Debug for HostSnapshot {
             .field("terminal_bytes", &self.terminal_snapshot_json.len())
             .field("projects_bytes", &self.projects_json.len())
             .field("agent_activity_bytes", &self.agent_activity_json.len())
+            .field("agent_providers_bytes", &self.agent_providers_json.len())
+            .field("agent_threads_bytes", &self.agent_threads_json.len())
             .field("stats_periods", &self.stats.keys().collect::<Vec<_>>())
             .field("plugins_registry_bytes", &self.plugins_registry_json.len())
             .field(
@@ -383,6 +410,14 @@ impl HostDataProvider for HostSnapshot {
 
     fn agent_activity_json(&self) -> Cow<'_, str> {
         Cow::Borrowed(&self.agent_activity_json)
+    }
+
+    fn agent_providers_json(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.agent_providers_json)
+    }
+
+    fn agent_threads_json(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.agent_threads_json)
     }
 
     fn stats_json(&self, period: &str) -> Cow<'_, str> {
@@ -1320,6 +1355,8 @@ impl<'a> Broker<'a> {
             "editor.terminal_snapshot_json" => text(s.terminal_snapshot_json()),
             "editor.projects_json" => text(s.projects_json()),
             "editor.agent_activity_json" => text(s.agent_activity_json()),
+            "editor.agent_providers_json" => text(s.agent_providers_json()),
+            "editor.agent_threads_json" => text(s.agent_threads_json()),
             "editor.stats_json" => {
                 let period: String = arg(name, args, 0)?;
                 text(s.stats_json(stats_period(&period)))
@@ -1761,6 +1798,16 @@ mod tests {
         assert_eq!(minimal.org_agenda_json(), "[]");
         // A host that knows no forge answers like one without a forge tool.
         assert_eq!(minimal.forge_list_json(), EMPTY_FORGE_LIST_JSON);
+        // A host that tracks no providers or threads answers decodable empty payloads.
+        assert_eq!(minimal.agent_providers_json(), EMPTY_AGENT_PROVIDERS_JSON);
+        assert_eq!(minimal.agent_threads_json(), EMPTY_AGENT_THREADS_JSON);
+        let threads: zeile_protocol::AgentThreads =
+            serde_json::from_str(EMPTY_AGENT_THREADS_JSON).unwrap();
+        assert_eq!(threads, zeile_protocol::AgentThreads::default());
+        assert_eq!(
+            serde_json::to_string(&zeile_protocol::AgentThreads::default()).unwrap(),
+            EMPTY_AGENT_THREADS_JSON
+        );
         assert_eq!(minimal.forge_detail_json(42), "");
     }
 
@@ -1784,6 +1831,14 @@ mod tests {
             text(EMPTY_AGENT_ACTIVITY_JSON)
         );
         assert_eq!(
+            answer(&snap, "editor.agent_providers_json", &[]),
+            text(EMPTY_AGENT_PROVIDERS_JSON)
+        );
+        assert_eq!(
+            answer(&snap, "editor.agent_threads_json", &[]),
+            text(EMPTY_AGENT_THREADS_JSON)
+        );
+        assert_eq!(
             answer(&snap, "editor.plugins_registry_json", &[]),
             text("[]")
         );
@@ -1796,6 +1851,16 @@ mod tests {
         snap.stats
             .insert("week".to_owned(), r#"{"period":"week"}"#.to_owned());
         snap.projects_json = r#"[{"name":"a"}]"#.to_owned();
+        snap.agent_providers_json = r#"[{"id":"claude"}]"#.to_owned();
+        snap.agent_threads_json = r#"{"active_thread_id":"th1","threads":[]}"#.to_owned();
+        assert_eq!(
+            answer(&snap, "editor.agent_providers_json", &[]),
+            text(&snap.agent_providers_json)
+        );
+        assert_eq!(
+            answer(&snap, "editor.agent_threads_json", &[]),
+            text(&snap.agent_threads_json)
+        );
         assert_eq!(
             answer(&snap, "editor.stats_json", &[text("week")]),
             text(r#"{"period":"week"}"#)

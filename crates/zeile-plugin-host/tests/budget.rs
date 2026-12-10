@@ -9,11 +9,13 @@ use zeile_plugin_host::{
     TranscriptCapture, WriteAccess, run_export, run_export_with,
 };
 use zeile_protocol::{
-    Action, AgentActivity, AgentEdit, AgentTask, DiagnosticInfo, DiagnosticSeverity, DirEntry,
-    GitFileStatus, GitStatusEntry, HostCodec, MAX_DIR_ENTRIES, NodeKind, OrgTaskInfo, PluginEvent,
-    PluginRegistryEntry, ProjectInfo, StatAmount, StateEnvelope, StatsInfo, TerminalError,
-    TerminalLine, TerminalSnapshot, VaultGraphInfo, VaultLinkInfo, VaultNoteInfo,
-    compile_builtin_plugin, json_payload,
+    AGENT_PROVIDER_LANES, Action, AgentActivity, AgentApproval, AgentEdit, AgentProvider,
+    AgentTask, AgentThread, AgentThreads, AgentToolCall, AgentTurn, DiagnosticInfo,
+    DiagnosticSeverity, DirEntry, GitFileStatus, GitStatusEntry, HostCodec, MAX_AGENT_APPROVALS,
+    MAX_AGENT_PROVIDERS, MAX_AGENT_THREADS, MAX_AGENT_TOOL_CALLS, MAX_AGENT_TURNS, MAX_DIR_ENTRIES,
+    NodeKind, OrgTaskInfo, PluginEvent, PluginRegistryEntry, ProjectInfo, StatAmount,
+    StateEnvelope, StatsInfo, TerminalError, TerminalLine, TerminalSnapshot, VaultGraphInfo,
+    VaultLinkInfo, VaultNoteInfo, compile_builtin_plugin, json_payload,
 };
 
 /// A 2,500-line Rust-like buffer with symbols and TODOs and no host symbol index.
@@ -407,6 +409,70 @@ fn assert_under_fifth(name: &str, telemetry: RunTelemetry, limits: &PluginLimits
     );
 }
 
+/// The agent-thread and provider bounds `editor.mr` asks hosts to keep: 50 threads (one
+/// per task) with 20 turns of 8 tool calls and 8 pending approvals each, and 16 providers
+/// with many models.
+fn heavy_agents(long: &str) -> (AgentThreads, Vec<AgentProvider>) {
+    let threads = AgentThreads {
+        active_thread_id: "thread-7".to_owned(),
+        threads: (0..MAX_AGENT_THREADS)
+            .map(|i| AgentThread {
+                id: format!("thread-{i}"),
+                task_id: format!("task-{i}"),
+                title: format!("Thread {i}: {long}"),
+                project: format!("project-{}", i % 8),
+                project_path: format!("/work/project-{}", i % 8),
+                provider: ["claude", "codex", "gemini", "ollama"][i % 4].to_owned(),
+                model: format!("model-{i}-{long}"),
+                status: "running".to_owned(),
+                branch: format!("agent/thread-{i}-{long}"),
+                worktree: format!("/work/worktrees/thread-{i}"),
+                turns: (0..MAX_AGENT_TURNS)
+                    .map(|k| AgentTurn {
+                        id: format!("turn-{k}"),
+                        role: ["user", "assistant", "tool"][k % 3].to_owned(),
+                        text: format!("turn {k}\n{long}"),
+                        tool_calls: (0..MAX_AGENT_TOOL_CALLS)
+                            .map(|c| AgentToolCall {
+                                id: format!("call-{c}"),
+                                name: "bash".to_owned(),
+                                status: "done".to_owned(),
+                                summary: format!("cargo test {long}"),
+                                path: format!("src/file_{c}.rs"),
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+                pending_approvals: (0..MAX_AGENT_APPROVALS)
+                    .map(|k| AgentApproval {
+                        id: format!("ap-{i}-{k}"),
+                        kind: "command".to_owned(),
+                        summary: format!("Run step {k}: {long}"),
+                        detail: format!("cargo run -- {long}"),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    };
+    let providers: Vec<AgentProvider> = (0..MAX_AGENT_PROVIDERS)
+        .map(|i| AgentProvider {
+            id: format!("provider-{i}"),
+            name: format!("Provider {i} {long}"),
+            lane: AGENT_PROVIDER_LANES[i % AGENT_PROVIDER_LANES.len()].to_owned(),
+            available: i % 3 != 0,
+            status: if i % 3 == 0 { "missing" } else { "ready" }.to_owned(),
+            version: format!("{i}.0.0"),
+            models: (0..24).map(|m| format!("model-{m}-{long}")).collect(),
+            default_model: format!("model-0-{long}"),
+            detail: long.to_owned(),
+        })
+        .collect();
+    (
+        threads.capped(),
+        zeile_protocol::tos_safe_providers(providers),
+    )
+}
+
 /// The payload bounds `editor.mr` asks hosts to keep, filled with long Unicode strings:
 /// 50 agent tasks over 8 projects with 20 edits and 40 log lines each, 500 terminal lines
 /// with 100 detected errors, 200 projects, a year of stats, and 150 registry entries.
@@ -500,7 +566,10 @@ fn heavy_workbench() -> HostSnapshot {
             enabled: i % 4 != 0,
         })
         .collect();
+    let (threads, providers) = heavy_agents(&long);
     HostSnapshot {
+        agent_threads_json: json_payload(&threads).unwrap(),
+        agent_providers_json: json_payload(&providers).unwrap(),
         agent_activity_json: json_payload(&AgentActivity {
             follow_enabled: true,
             active_task_id: "task-7".to_owned(),
@@ -534,6 +603,7 @@ fn workbench_plugins_render_heavy_inputs_under_a_fifth_of_the_budget() {
                 "agent:tab:tasks",
                 "agent:tab:edits",
                 "agent:tab:log",
+                "agent:tab:providers",
             ],
         ),
         (
@@ -602,6 +672,28 @@ fn workbench_plugins_render_heavy_inputs_under_a_fifth_of_the_budget() {
     assert!(matches!(
         result.writes.first(),
         Some(QueuedWrite::AgentControl { task_id, .. }) if task_id == "task-49"
+    ));
+
+    // Answering the last approval of the last thread scans every thread and approval.
+    let result = sup.dispatch_event(
+        "agent_studio",
+        PluginEvent::Action(
+            Action::new("agent:approve")
+                .with_int(i64::try_from(MAX_AGENT_APPROVALS - 1).unwrap())
+                .with_text("approval:thread-49"),
+        ),
+        &snap,
+    );
+    assert_eq!(result.error, None);
+    assert_under_fifth(
+        "agent_studio/approve",
+        result.telemetry.unwrap(),
+        sup.limits(),
+    );
+    assert!(matches!(
+        result.writes.first(),
+        Some(QueuedWrite::AgentControl { action, task_id, payload })
+            if action == "approve" && task_id == "task-49" && payload == "ap-49-3"
     ));
 }
 
