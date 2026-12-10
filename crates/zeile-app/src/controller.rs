@@ -35,11 +35,13 @@ use zeile_ui_rune::{
 };
 
 use crate::convert;
+use crate::git_workbench::GitWorkbench;
 use crate::inspector::{INSPECTOR, InspectorState, InspectorTab};
 use crate::notes::{FoldCycle, Knowledge};
 use crate::overlay::OverlayState;
 use crate::plugins::{DirListings, ViewGate};
 use crate::session::{self, Session};
+use crate::settings::ConfigStudio;
 use crate::shell::{
     BRANCH_INTERVAL, FILES_PLUGIN, PointerSelect, SearchMarks, ToastQueue, WrappedExport,
 };
@@ -350,6 +352,10 @@ pub struct Controller {
     pub(crate) preview_syntax: Option<SyntaxEngine>,
     /// Folder listings the file tree last read.
     pub(crate) dir_listings: RefCell<DirListings>,
+    /// The full-canvas Git Workbench and what its answers belong to.
+    pub(crate) git: GitWorkbench,
+    /// Installed fonts, the resolved typography, and the Config Studio.
+    pub(crate) config_studio: ConfigStudio,
 }
 
 impl Controller {
@@ -471,15 +477,19 @@ impl Controller {
             scene_theme: None,
             preview_syntax: None,
             dir_listings: RefCell::new(DirListings::default()),
+            git: GitWorkbench::default(),
+            config_studio: ConfigStudio::default(),
         };
         for (name, _) in zeile_protocol::BUILTIN_PLUGINS {
             if let Err(e) = c.plugins.load_builtin(name) {
                 c.ws.set_status(Severity::Error, format!("plugin {name}: {e}"));
             }
         }
+        c.refresh_config_origin();
         c.apply_config();
         c.load_user_plugins();
         c.remember_mtimes();
+        c.start_font_discovery();
         c.refresh_git_status();
         c.refresh_branch();
         c.request_knowledge();
@@ -669,11 +679,13 @@ impl Controller {
     }
 
     /// The config's keybindings as override entries: `plugin.NAME` becomes
-    /// `open_plugin_buffer:NAME`. A user `config.mr` is honored entry by entry; only the
-    /// embedded default config leaves its entries to the keymap home (so Doom keeps
-    /// `SPC f f` and Neovim keeps its own leader tree).
+    /// `open_plugin_buffer:NAME`. A hand-written `config.mr` is honored entry by entry.
+    /// The embedded default config, and a `config.mr` Zeile rendered from it (the Config
+    /// Studio writes the default bindings out with every other field), leave entries equal
+    /// to the defaults to the keymap home, so Doom keeps `SPC f f` and Neovim keeps its
+    /// own leader tree after a setting is changed.
     fn keybinding_overrides(&self) -> BTreeMap<String, String> {
-        let user = self.config.has_user_config();
+        let user = self.config.has_user_config() && !self.config_studio.generated;
         self.config
             .config()
             .keybindings
@@ -715,10 +727,13 @@ impl Controller {
             self.status(Severity::Info, "config: using built-in defaults");
             return;
         }
+        self.remember_config_mtime();
         match self.config.reload() {
             Ok(_) => {
+                self.refresh_config_origin();
                 self.apply_config();
                 self.load_user_plugins();
+                self.refresh_settings_view();
                 self.status(Severity::Info, "config reloaded");
             }
             Err(e) => self.status(Severity::Error, format!("config: {e}")),
@@ -726,7 +741,7 @@ impl Controller {
     }
 
     /// Loads user plugins named in the config from the plugin directory.
-    fn load_user_plugins(&mut self) {
+    pub(crate) fn load_user_plugins(&mut self) {
         let Some(dir) = self.opts.plugin_dir.clone() else {
             return;
         };
@@ -797,6 +812,15 @@ impl Controller {
         }
     }
 
+    /// Notes the config file's modification time as seen, so the hot-reload check does
+    /// not answer a write (or reload) Zeile just made itself.
+    pub(crate) fn remember_config_mtime(&mut self) {
+        if let Some(path) = self.config.path().map(Path::to_path_buf) {
+            let m = mtime(&path);
+            self.mtimes.insert(path, m);
+        }
+    }
+
     /// Reloads config or plugins whose files changed on disk.
     fn check_hot_reload(&mut self) {
         let config_path = self.config.path().map(Path::to_path_buf);
@@ -814,7 +838,7 @@ impl Controller {
             }
         }
         if config_changed {
-            self.reload_config();
+            self.config_file_changed();
         }
         if plugins_changed {
             self.reload_plugins();
@@ -1048,6 +1072,8 @@ impl Controller {
                 }
             }
         }
+        // `config.mr` saved in a pane applies at once: theme, keys, fonts, and sizes.
+        let config_saved = saved && path.as_deref().is_some_and(|p| self.is_config_path(p));
         self.synced.insert(
             id,
             SyncState {
@@ -1058,6 +1084,9 @@ impl Controller {
                 lsp_open,
             },
         );
+        if config_saved {
+            self.config_file_changed();
+        }
     }
 
     /// Requests highlights for the reported (or cursor) viewport of each visible buffer.
@@ -1923,6 +1952,14 @@ impl Controller {
             CommandId::ToggleFileTree => self.toggle_sidebar_plugin(FILES_PLUGIN),
             CommandId::ExportWrappedPng => self.export_wrapped_png(),
             CommandId::OpenCheatsheet => self.open_cheatsheet(),
+            CommandId::OpenGitWorkbench => self.toggle_git_workbench(),
+            CommandId::OpenSettings => self.toggle_settings(),
+            CommandId::EditConfigSource => self.edit_config_source(),
+            CommandId::ToggleLigatures
+            | CommandId::ToggleNerdFont
+            | CommandId::IncreaseFontSize
+            | CommandId::DecreaseFontSize
+            | CommandId::ResetFontSize => self.typography_command(&req.command),
             other => {
                 self.status(
                     Severity::Warning,
@@ -2120,6 +2157,8 @@ impl Controller {
         self.studio.reset_line_counts();
         self.search_marks.borrow_mut().clear();
         self.dir_listings.borrow_mut().clear();
+        // The workbench showed the previous repository.
+        self.git = GitWorkbench::default();
         self.refresh_branch();
         self.inputs_rev = self.inputs_rev.wrapping_add(1);
         self.bump();
@@ -2627,7 +2666,15 @@ impl EditorHost for Controller {
     }
 
     fn view_prefs(&self) -> ViewPrefs {
-        ViewPrefs::from(self.config.config())
+        self.resolved_view_prefs()
+    }
+
+    fn git_workbench(&self) -> Option<&zeile_ui_rune::GitWorkbenchView> {
+        self.git.view.as_ref()
+    }
+
+    fn settings_view(&self) -> Option<&zeile_ui_rune::SettingsView> {
+        self.config_studio.view.as_ref()
     }
 
     fn today(&self) -> zeile_display::CalendarDate {
@@ -2703,6 +2750,8 @@ impl EditorHost for Controller {
         let before = self.version;
         self.process_replies();
         self.poll_file_preview();
+        self.poll_git_workbench();
+        self.poll_fonts();
         self.sync();
         self.poll_studio(now_secs);
         self.poll_wrapped_export();
@@ -2895,6 +2944,8 @@ impl EditorHost for Controller {
             UiCommand::NewNote => self.new_note(),
             UiCommand::StartTour => self.start_tour(),
             UiCommand::CloseStartPage => self.close_start_page(),
+            UiCommand::Git(cmd) => self.git_command(cmd),
+            UiCommand::Settings(cmd) => self.settings_command(cmd),
         }
         self.note_focus();
         self.sync();

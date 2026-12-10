@@ -9,12 +9,14 @@
 mod cli;
 mod controller;
 mod convert;
+mod git_workbench;
 mod inspector;
 mod notes;
 mod overlay;
 mod plugins;
 mod scenes;
 mod session;
+mod settings;
 mod shell;
 mod studio;
 #[cfg(test)]
@@ -54,6 +56,8 @@ Options:
                            start      the start page: keymap homes, themes, projects
                            whichkey   the which-key sheet after `space`
                            light      the code scene in Zeile Light
+                           git_workbench  the full-canvas Git Workbench with hunk controls
+                           settings   the Config Studio with the live typography card
   --theme NAME           paint the scene in theme NAME, such as tokyo-night
 ";
 

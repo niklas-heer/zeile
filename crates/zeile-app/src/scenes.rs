@@ -16,13 +16,17 @@ use zeile_services::{
     ActivityEvent, AgentActivitySnapshot, AgentEdit, AgentTask, AnsiSpan, LspDiagnosticItem,
     StatsStore, SyntaxEngine, TerminalLine, TerminalSnapshot, compute_gutter_diff,
 };
-use zeile_ui_rune::{RecentProject, StartPage, TerminalDrawer};
+use zeile_ui_rune::{
+    GitBranchView, GitDiffHunkView, GitDiffLine, GitDiffLineKind, GitLogView, GitSectionKind,
+    GitStashView, GitStatusItem, GitWorkbenchView, RecentProject, SettingsCategoryTab, StartPage,
+    TerminalDrawer,
+};
 
 use crate::controller::Controller;
 use crate::convert;
 use crate::shell::{WRAPPED_PERIOD_ENV, WRAPPED_STATS_ENV, WRAPPED_THEME_ENV};
 
-/// Scene names accepted by `--scene`: Rune has sixteen scene slots, and these fill them.
+/// Scene names accepted by `--scene`. Each takes one of the UI adapter's scene slots.
 pub const SCENES: &[&str] = &[
     "code",
     "markdown",
@@ -40,6 +44,8 @@ pub const SCENES: &[&str] = &[
     "start",
     "whichkey",
     "light",
+    "git_workbench",
+    "settings",
 ];
 
 /// The manifest beside the sample parser: a second tab in the code scenes.
@@ -244,6 +250,8 @@ pub fn apply(c: &mut Controller, name: &str) {
         "start" => start(c),
         "whichkey" => whichkey(c),
         "light" => light(c),
+        "git_workbench" => git_workbench(c),
+        "settings" => settings(c),
         other => c.ws.set_status(
             zeile_core::Severity::Error,
             format!(
@@ -287,6 +295,9 @@ fn reset(c: &mut Controller) {
     c.agenda_disk.clear();
     c.knowledge_rev += 1;
     c.studio.reset_for_scene();
+    c.git = crate::git_workbench::GitWorkbench::default();
+    c.config_studio.view = None;
+    c.restore_fonts();
     c.plugins.set_record_all_runs(false);
     // Fresh plugin state, so a scene looks the same however often it is applied.
     for (name, _) in zeile_protocol::BUILTIN_PLUGINS {
@@ -616,6 +627,319 @@ fn whichkey(c: &mut Controller) {
 fn light(c: &mut Controller) {
     code(c);
     let _ = c.set_theme("zeile-light");
+}
+
+/// One line of a scene diff: `' '` context, `'+'` added, `'-'` removed, numbered from the
+/// hunk's start lines.
+fn diff_lines(old_start: u32, new_start: u32, lines: &[(char, &str)]) -> Vec<GitDiffLine> {
+    let (mut old, mut new) = (old_start, new_start);
+    lines
+        .iter()
+        .map(|&(sign, text)| {
+            let (kind, old_line, new_line) = match sign {
+                '+' => (GitDiffLineKind::Added, None, Some(new)),
+                '-' => (GitDiffLineKind::Removed, Some(old), None),
+                _ => (GitDiffLineKind::Context, Some(old), Some(new)),
+            };
+            old += u32::from(old_line.is_some());
+            new += u32::from(new_line.is_some());
+            GitDiffLine {
+                kind,
+                old_line,
+                new_line,
+                text: text.to_owned(),
+            }
+        })
+        .collect()
+}
+
+fn diff_hunk(
+    index: usize,
+    header: &str,
+    old_start: u32,
+    new_start: u32,
+    lines: &[(char, &str)],
+) -> GitDiffHunkView {
+    GitDiffHunkView {
+        index,
+        header: header.to_owned(),
+        added: lines.iter().filter(|(sign, _)| *sign == '+').count(),
+        removed: lines.iter().filter(|(sign, _)| *sign == '-').count(),
+        lines: diff_lines(old_start, new_start, lines),
+    }
+}
+
+/// The full-canvas Git Workbench on `main`, two commits ahead: staged, unstaged, and
+/// untracked files, the unstaged diff of `src/config.rs` as two hunks (full of `->`, `=>`,
+/// `!=`, and `::` for the ligatures), and filled Log, Branches, and Stashes tabs.
+fn git_workbench(c: &mut Controller) {
+    config_rs(c);
+    c.note_focus();
+    showcase_fonts(c);
+    let file = |path: &str, status: &str, section, added: usize, removed: usize| GitStatusItem {
+        path: path.to_owned(),
+        status: status.to_owned(),
+        section,
+        added: Some(added),
+        removed: Some(removed),
+    };
+    let branch =
+        |name: &str, current: bool, remote: bool, ahead, behind, subject: &str| GitBranchView {
+            name: name.to_owned(),
+            is_current: current,
+            is_remote: remote,
+            ahead,
+            behind,
+            subject: subject.to_owned(),
+        };
+    let commit =
+        |sha: &str, graph: &str, author: &str, when: &str, refs: &[&str], subject: &str| {
+            GitLogView {
+                sha: format!("{sha}{}", "0".repeat(40 - sha.len())),
+                short_sha: sha.to_owned(),
+                graph: graph.to_owned(),
+                author: author.to_owned(),
+                relative_time: when.to_owned(),
+                refs: refs.iter().map(|r| (*r).to_owned()).collect(),
+                subject: subject.to_owned(),
+            }
+        };
+    let stash = |index: usize, branch: &str, message: &str| GitStashView {
+        index,
+        selector: format!("stash@{{{index}}}"),
+        branch: branch.to_owned(),
+        message: message.to_owned(),
+    };
+    c.git.view = Some(GitWorkbenchView {
+        branch: "main".to_owned(),
+        upstream: Some("origin/main".to_owned()),
+        ahead: 2,
+        behind: 0,
+        head_short: "a1b2c3d".to_owned(),
+        head_subject: "feat(config): skip blank lines and comments".to_owned(),
+        status_items: vec![
+            file("Cargo.toml", "M", GitSectionKind::Staged, 2, 1),
+            file("src/lib.rs", "M", GitSectionKind::Staged, 14, 3),
+            file("src/config.rs", "M", GitSectionKind::Unstaged, 7, 2),
+            file("src/legacy.rs", "D", GitSectionKind::Unstaged, 0, 48),
+            file("docs/welcome.md", "?", GitSectionKind::Untracked, 23, 0),
+            file("notes/todo.md", "?", GitSectionKind::Untracked, 9, 0),
+        ],
+        selected_index: 2,
+        diff_title: "src/config.rs".to_owned(),
+        diff_hunks: vec![
+            diff_hunk(
+                0,
+                "@@ -31,6 +31,9 @@ impl fmt::Display for Value",
+                31,
+                31,
+                &[
+                    (
+                        ' ',
+                        "pub fn parse(src: &str) -> Result<BTreeMap<String, Entry>, String> {",
+                    ),
+                    (' ', "    let mut entries = BTreeMap::new();"),
+                    ('-', "    for raw in src.lines() {"),
+                    ('+', "    for (idx, raw) in src.lines().enumerate() {"),
+                    (' ', "        let line = raw.trim();"),
+                    ('+', "        if line.is_empty() || line.starts_with('#') {"),
+                    ('+', "            continue;"),
+                    ('+', "        }"),
+                    (
+                        ' ',
+                        "        let entry = parse_line(line).map_err(|e| format!(\"{idx}: {e}\"))?;",
+                    ),
+                ],
+            ),
+            diff_hunk(
+                1,
+                "@@ -52,7 +55,9 @@ fn parse_value(raw: &str) -> Value",
+                52,
+                55,
+                &[
+                    (' ', "    match raw {"),
+                    (' ', "        \"true\" => Value::Bool(true),"),
+                    (' ', "        \"false\" => Value::Bool(false),"),
+                    ('-', "        other => Value::Text(other.to_owned()),"),
+                    (
+                        '+',
+                        "        other if other.parse::<i64>().is_ok() => Value::Int(other.parse().unwrap_or(0)),",
+                    ),
+                    (
+                        '+',
+                        "        other if other != \"null\" => Value::Text(other.to_owned()),",
+                    ),
+                    ('+', "        _ => Value::Null,"),
+                    (' ', "    }"),
+                    (' ', "}"),
+                ],
+            ),
+        ],
+        branches: vec![
+            branch(
+                "main",
+                true,
+                false,
+                2,
+                0,
+                "feat(config): skip blank lines and comments",
+            ),
+            branch(
+                "feat/git-workbench",
+                false,
+                false,
+                5,
+                1,
+                "feat(ui): hunk cards with stage controls",
+            ),
+            branch(
+                "feat/config-studio",
+                false,
+                false,
+                3,
+                0,
+                "feat(ui): the typography showcase card",
+            ),
+            branch(
+                "fix/ligature-shaping",
+                false,
+                false,
+                1,
+                4,
+                "fix(text): shape != and => as one cluster",
+            ),
+            branch("origin/main", false, true, 0, 0, "release: v0.5.0"),
+            branch(
+                "origin/feat/git-workbench",
+                false,
+                true,
+                0,
+                0,
+                "feat(ui): the workbench top strip",
+            ),
+        ],
+        log: vec![
+            commit(
+                "a1b2c3d",
+                "*",
+                "Niklas",
+                "12 minutes ago",
+                &["HEAD -> main"],
+                "feat(config): skip blank lines and comments",
+            ),
+            commit(
+                "9f8e7d6",
+                "*",
+                "Niklas",
+                "2 hours ago",
+                &[],
+                "feat(config): typed values with Display",
+            ),
+            commit(
+                "5c4b3a2",
+                "*",
+                "Niklas",
+                "5 hours ago",
+                &["origin/main"],
+                "Merge branch 'feat/nerd-fonts'",
+            ),
+            commit(
+                "3d2e1f0",
+                "| *",
+                "Ada",
+                "6 hours ago",
+                &["feat/nerd-fonts"],
+                "feat(fonts): prefer installed Nerd Fonts",
+            ),
+            commit(
+                "7a6b5c4",
+                "| *",
+                "Ada",
+                "9 hours ago",
+                &[],
+                "feat(fonts): discover families off the UI thread",
+            ),
+            commit(
+                "1c75a8f",
+                "*",
+                "Niklas",
+                "yesterday",
+                &["tag: v0.5.0"],
+                "release: v0.5.0",
+            ),
+            commit(
+                "e4d3c2b",
+                "*",
+                "Grace",
+                "2 days ago",
+                &[],
+                "fix(parser): report the line of a bad entry",
+            ),
+            commit(
+                "0b9a8f7",
+                "*",
+                "Niklas",
+                "3 days ago",
+                &[],
+                "docs: explain the config format",
+            ),
+        ],
+        stashes: vec![
+            stash(0, "main", "WIP on main: ligature shaping experiments"),
+            stash(
+                1,
+                "feat/config-studio",
+                "On feat/config-studio: font chips layout",
+            ),
+        ],
+        ..GitWorkbenchView::default()
+    });
+    c.ws.clear_status();
+}
+
+/// The Config Studio on Typography: the live showcase card in `JetBrainsMono Nerd Font` with
+/// ligatures on and the Nerd Font glyph strip, the font chips, steppers, and toggles. The
+/// fonts are the scene's own, so the picture is the same on a machine without them.
+fn settings(c: &mut Controller) {
+    config_rs(c);
+    c.note_focus();
+    showcase_fonts(c);
+    c.open_settings(None);
+    if let Some(view) = &mut c.config_studio.view {
+        view.tab = SettingsCategoryTab::Category(zeile_protocol::SettingCategory::Typography);
+        "~/.config/zeile/config.mr".clone_into(&mut view.config_path);
+        view.is_handwritten_source = false;
+    }
+    c.ws.clear_status();
+}
+
+/// The fonts the typography scenes pretend are installed: with `font_family: "auto"` the
+/// code font resolves to `JetBrainsMono Nerd Font` and the interface font to `Inter`.
+fn showcase_fonts(c: &mut Controller) {
+    let mono = [
+        "JetBrainsMono Nerd Font",
+        "JetBrains Mono",
+        "FiraCode Nerd Font",
+        "Fira Code",
+        "CaskaydiaCove Nerd Font",
+        "Cascadia Code",
+        "Hack Nerd Font",
+        "Iosevka",
+        "Source Code Pro",
+        "DejaVu Sans Mono",
+    ];
+    let ui = [
+        "Inter",
+        "IBM Plex Sans",
+        "Noto Sans",
+        "Cantarell",
+        "DejaVu Sans",
+    ];
+    c.set_scene_fonts(zeile_services::SystemFonts::from_families(
+        mono.iter()
+            .map(|f| (*f, true))
+            .chain(ui.iter().map(|f| (*f, false))),
+    ));
 }
 
 fn stress(c: &mut Controller) {

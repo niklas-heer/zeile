@@ -3,7 +3,8 @@
 //! One palette answers every "go to" question. What it lists follows the first character
 //! typed: nothing lists open buffers, workspace files, and matching commands; `>` lists
 //! commands; `@` the symbols of the current buffer; `:` a line to jump to; `?` the key
-//! bindings of the active keymap home; `#` turns it into workspace search.
+//! bindings of the active keymap home; `,` every setting with its live value; `#` turns it
+//! into workspace search.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -14,7 +15,9 @@ use zeile_core::{
     Transaction, Utf16Pos,
 };
 use zeile_display::StyledRun;
-use zeile_protocol::Action;
+use zeile_protocol::{
+    Action, SETTINGS_CATALOG, SettingControl, SettingDescriptor, setting_descriptor,
+};
 use zeile_services::{
     FilePreview, LspCompletionItem, PickerCandidate, RequestId, SearchHit, SyntaxEngine, SyntaxSpan,
 };
@@ -41,6 +44,10 @@ const MIXED_COMMANDS: usize = 6;
 const MIXED_FILES: usize = 40;
 /// Characters an unprefixed query needs before commands join the list.
 const MIXED_COMMANDS_MIN_QUERY: usize = 2;
+/// Settings mixed into the file list of an unprefixed query.
+const MIXED_SETTINGS: usize = 4;
+/// What a setting named by the query's words scores above one that only matches fuzzily.
+const NAMED_SETTING_BONUS: i64 = 10_000;
 /// Title of the palette with no prefix typed; a prefix names its own scope.
 const PALETTE_TITLE: &str = "Go to anything";
 
@@ -57,6 +64,8 @@ enum PaletteScope {
     Line,
     /// `?`: key bindings of the active keymap home.
     Keys,
+    /// `,`: every setting with its live value.
+    Settings,
 }
 
 /// Splits palette input into its scope and the query after the prefix. `#` is not a
@@ -67,6 +76,7 @@ fn palette_scope(input: &str) -> (PaletteScope, &str) {
         Some('@') => PaletteScope::Symbols,
         Some(':') => PaletteScope::Line,
         Some('?') => PaletteScope::Keys,
+        Some(',') => PaletteScope::Settings,
         _ => return (PaletteScope::Anything, input),
     };
     (scope, &input[1..])
@@ -86,6 +96,9 @@ enum PaletteEntry {
         line: usize,
         col: usize,
     },
+    /// A setting of the catalog, by id: a toggle flips, anything else opens in the Config
+    /// Studio.
+    Setting(&'static str),
 }
 
 /// Rows of one palette scope with what each opens and the status beside the query.
@@ -93,6 +106,44 @@ type PaletteRows = (Vec<PickerRow>, Vec<PaletteEntry>, String);
 
 /// Matched byte ranges of a row label.
 type Ranges = Vec<(usize, usize)>;
+
+/// How well `query` names `setting`: every word of it must appear in the setting's title,
+/// field, keywords, or category. Returns the score and the matched ranges of the title.
+fn setting_score(query: &str, setting: &SettingDescriptor) -> Option<(i64, Ranges)> {
+    let query = query.trim().to_ascii_lowercase();
+    if query.is_empty() {
+        return Some((0, Vec::new()));
+    }
+    let title = setting.title.to_ascii_lowercase();
+    let elsewhere = |word: &str| {
+        setting.id.contains(word)
+            || setting.mr_field.contains(word)
+            || setting.category.label().to_ascii_lowercase().contains(word)
+            || setting
+                .keywords
+                .iter()
+                .any(|k| k.to_ascii_lowercase().contains(word))
+    };
+    let mut score = 0;
+    let mut ranges: Ranges = Vec::new();
+    for word in query.split_whitespace() {
+        if let Some(at) = title.find(word) {
+            let word_start = at == 0 || title[..at].ends_with([' ', '-']);
+            score += if word_start { 30 } else { 20 };
+            ranges.push((at, at + word.len()));
+        } else if elsewhere(word) {
+            score += 10;
+        } else {
+            return None;
+        }
+    }
+    if title.starts_with(&query) {
+        score += 40;
+    }
+    ranges.sort_unstable();
+    ranges.dedup();
+    Some((score, ranges))
+}
 
 /// What a one-line prompt does with its input.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -963,6 +1014,12 @@ impl Controller {
                 state.input.clone(),
                 self.key_rows(query),
             ),
+            PaletteScope::Settings => (
+                PickerKind::Commands,
+                "Settings",
+                state.input.clone(),
+                self.setting_rows(query),
+            ),
         };
         let selected = previous
             .and_then(|p| found.iter().position(|e| *e == p))
@@ -1040,8 +1097,17 @@ impl Controller {
             } else {
                 Vec::new()
             };
+        // A query that names a setting (`ligatures`, `font size`) lists it too.
+        let settings: Vec<(PickerRow, &'static str)> =
+            if query.trim().chars().count() >= MIXED_COMMANDS_MIN_QUERY {
+                let mut rows = self.matching_settings(query, false);
+                rows.truncate(MIXED_SETTINGS);
+                rows
+            } else {
+                Vec::new()
+            };
         // Until the index answers the new query, the previous answer is filtered by it.
-        let file_limit = if commands.is_empty() {
+        let file_limit = if commands.is_empty() && settings.is_empty() {
             PICKER_LIMIT
         } else {
             MIXED_FILES
@@ -1072,6 +1138,9 @@ impl Controller {
         if !commands.is_empty() {
             status.push(format!("{} commands", commands.len()));
         }
+        if !settings.is_empty() {
+            status.push(format!("{} settings", settings.len()));
+        }
         let mut rows = Vec::new();
         let mut entries = Vec::new();
         for (_, _, row, id) in open {
@@ -1086,16 +1155,67 @@ impl Controller {
             rows.push(row);
             entries.push(PaletteEntry::Command(command));
         }
+        for (row, id) in settings {
+            rows.push(row);
+            entries.push(PaletteEntry::Setting(id));
+        }
         (rows, entries, status.join(" · "))
     }
 
-    /// `>`: every palette command, best match first.
+    /// `>`: every palette command, best match first, then the settings the query names.
     fn command_rows(&self, query: &str) -> PaletteRows {
-        let (rows, commands): (Vec<PickerRow>, Vec<CommandId>) =
+        let (mut rows, commands): (Vec<PickerRow>, Vec<CommandId>) =
             self.palette_rows(query).into_iter().unzip();
+        let mut entries: Vec<PaletteEntry> =
+            commands.into_iter().map(PaletteEntry::Command).collect();
+        if query.trim().chars().count() >= MIXED_COMMANDS_MIN_QUERY {
+            for (row, id) in self.matching_settings(query, false) {
+                rows.push(row);
+                entries.push(PaletteEntry::Setting(id));
+            }
+        }
         let status = format!("{} items", rows.len());
-        let entries = commands.into_iter().map(PaletteEntry::Command).collect();
         (rows, entries, status)
+    }
+
+    /// `,`: every setting of the catalog with its live value, best match first.
+    fn setting_rows(&self, query: &str) -> PaletteRows {
+        let (rows, ids): (Vec<PickerRow>, Vec<&'static str>) =
+            self.matching_settings(query, true).into_iter().unzip();
+        let status = format!("{} settings", rows.len());
+        let entries = ids.into_iter().map(PaletteEntry::Setting).collect();
+        (rows, entries, status)
+    }
+
+    /// The settings `query` names, best first: the title, the `config.mr` field, the
+    /// category, and the live value (`ON`, `14pt`). With `fuzzy`, a setting whose title
+    /// only matches loosely is listed after the named ones.
+    fn matching_settings(&self, query: &str, fuzzy: bool) -> Vec<(PickerRow, &'static str)> {
+        let config = self.config.config();
+        let mut scored: Vec<(i64, usize, PickerRow, &'static str)> = SETTINGS_CATALOG
+            .iter()
+            .enumerate()
+            .filter_map(|(i, setting)| {
+                let (score, matched) = setting_score(query, setting)
+                    .map(|(score, ranges)| (score + NAMED_SETTING_BONUS, ranges))
+                    .or_else(|| fuzzy.then(|| palette_match(query, setting.title)).flatten())?;
+                let row = PickerRow {
+                    label: setting.title.to_owned(),
+                    detail: setting.mr_field.to_owned(),
+                    hint: config.get_setting_display(setting.id),
+                    category: setting.category.label().to_owned(),
+                    matched,
+                };
+                Some((score, i, row, setting.id))
+            })
+            .collect();
+        if !query.trim().is_empty() {
+            scored.sort_by_key(|(score, i, ..)| (-score, *i));
+        }
+        scored
+            .into_iter()
+            .map(|(_, _, row, id)| (row, id))
+            .collect()
     }
 
     /// The text buffer `@` and `:` describe: the one the palette opened over.
@@ -1248,7 +1368,7 @@ impl Controller {
             Some(PaletteEntry::Line { buffer, line, .. }) => {
                 Some(format!("line:{}:{}:{line}", buffer.0, revision(buffer)))
             }
-            Some(PaletteEntry::Command(_)) | None => None,
+            Some(PaletteEntry::Command(_) | PaletteEntry::Setting(_)) | None => None,
         };
         if key.is_some() && state.preview_key == key {
             return;
@@ -1268,7 +1388,7 @@ impl Controller {
                     request = Some(self.hub.request_file_preview(&rel, PREVIEW_LINES));
                 }
             }
-            Some(PaletteEntry::Command(_)) | None => {}
+            Some(PaletteEntry::Command(_) | PaletteEntry::Setting(_)) | None => {}
         }
         let Some(state) = self.overlay.as_mut() else {
             return;
@@ -1486,24 +1606,29 @@ impl Controller {
         match state.data {
             OverlayData::Palette { entries, .. } => match entries.get(index) {
                 Some(PaletteEntry::File(path)) => {
+                    self.close_canvases();
                     if let Err(e) = self.open_path(path) {
                         self.status(Severity::Error, e);
                     }
                 }
                 Some(PaletteEntry::Buffer(id)) => {
+                    self.close_canvases();
                     self.show_text_buffer(*id);
                     self.start = None;
                 }
                 Some(PaletteEntry::Command(cmd)) => self.run_command(cmd.clone()),
                 Some(PaletteEntry::Line { buffer, line, col }) => {
+                    self.close_canvases();
                     self.show_text_buffer(*buffer);
                     self.goto(*line, *col);
                     self.start = None;
                 }
+                Some(PaletteEntry::Setting(id)) => self.pick_setting(id),
                 None => {}
             },
             OverlayData::Search(hits) => {
                 if let Some(hit) = hits.get(index) {
+                    self.close_canvases();
                     match self.open_path(&hit.path) {
                         Ok(_) => self.goto(hit.line, hit.col),
                         Err(e) => self.status(Severity::Error, e),
@@ -1535,6 +1660,11 @@ impl Controller {
                 self.submit_prompt();
             }
             OverlayData::Themes { ids, original } => match ids.get(index) {
+                // Picked from the Config Studio, the theme is a setting: it goes into
+                // `config.mr` and the studio stays open underneath.
+                Some(id) if self.config_studio.view.is_some() && self.set_theme(id) => {
+                    self.persist_theme_pick(&original);
+                }
                 Some(id) if self.set_theme(id) => {
                     self.chosen_theme = Some(self.theme_id.clone());
                     let name = self.theme_name();
@@ -1552,6 +1682,18 @@ impl Controller {
         }
         self.note_focus();
         self.bump();
+    }
+
+    /// A setting row of the palette: a toggle flips at once (written to `config.mr`, applied,
+    /// and confirmed by a toast); anything else opens the Config Studio on that setting.
+    fn pick_setting(&mut self, id: &str) {
+        match setting_descriptor(id).map(|d| d.control) {
+            Some(SettingControl::Toggle) => {
+                self.toggle_setting(id);
+            }
+            Some(_) => self.open_settings(Some(id)),
+            None => {}
+        }
     }
 
     /// Runs the open prompt with its input and closes it. An empty commit message keeps

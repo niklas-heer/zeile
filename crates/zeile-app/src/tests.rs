@@ -3286,8 +3286,8 @@ fn the_shell_scenes_show_what_they_promise() {
     let mut c = Controller::new(ControllerOptions::isolated(&dir));
     assert_eq!(
         crate::scenes::SCENES.len(),
-        16,
-        "Rune has sixteen scene slots"
+        18,
+        "the sixteen shell scenes, the Git Workbench, and the Config Studio"
     );
 
     c.apply_scene("start");
@@ -3433,4 +3433,1344 @@ fn the_theme_flag_names_a_theme_but_leaves_rune_its_own_values() {
     assert_eq!(theme(&["--theme=dark"]), None);
     assert_eq!(theme(&["--theme"]), None);
     assert_eq!(theme(&["--themes", "x"]), None);
+}
+
+/// Wave 6C: the Git Workbench, the Config Studio, live typography, and the two-way
+/// `config.mr` sync.
+mod wave6c {
+    use super::*;
+    use zeile_plugin_host::ConfigManager;
+    use zeile_protocol::{
+        EditorConfig, SETTINGS_CATALOG, SettingCategory, is_rendered_config_mr, render_config_mr,
+    };
+    use zeile_services::SystemFonts;
+    use zeile_ui_rune::{
+        GitPromptKind, GitSectionKind, GitWorkbenchCmd, GitWorkbenchFocus, GitWorkbenchTab,
+        GitWorkbenchView, SettingsCategoryTab, SettingsCmd, SettingsView,
+    };
+
+    use crate::settings::BACKUP_TOAST;
+
+    // ----- helpers ----------------------------------------------------------------------
+
+    fn wb(c: &Controller) -> &GitWorkbenchView {
+        c.git_workbench().expect("the Git Workbench is open")
+    }
+
+    fn git_cmd(c: &mut Controller, cmd: GitWorkbenchCmd) {
+        c.command(UiCommand::Git(cmd));
+    }
+
+    fn studio(c: &Controller) -> &SettingsView {
+        c.settings_view().expect("the Config Studio is open")
+    }
+
+    fn set(c: &mut Controller, cmd: SettingsCmd) {
+        c.command(UiCommand::Settings(cmd));
+    }
+
+    fn has_toast(c: &Controller, severity: &str, title: &str) -> bool {
+        c.toasts()
+            .iter()
+            .any(|t| t.severity == severity && t.title == title)
+    }
+
+    fn sections(c: &Controller) -> Vec<(GitSectionKind, String)> {
+        wb(c)
+            .status_items
+            .iter()
+            .map(|i| (i.section, i.path.clone()))
+            .collect()
+    }
+
+    /// What `config.mr` at `path` evaluates to, read fresh from disk.
+    fn config_on_disk(path: &Path) -> EditorConfig {
+        let manager = ConfigManager::load_or_default(path);
+        assert_eq!(manager.last_error(), None, "config.mr loads");
+        manager.config().clone()
+    }
+
+    /// A controller whose `config.mr` lives at a path that does not exist yet.
+    fn with_config_path(name: &str) -> (Controller, PathBuf, PathBuf) {
+        let (dir, file) = workspace();
+        let config = test_dir(name).join("zeile").join("config.mr");
+        let mut c = Controller::new(ControllerOptions {
+            config_path: Some(config.clone()),
+            ..ControllerOptions::isolated(&dir)
+        });
+        c.open_path(&file).unwrap();
+        (c, config, file)
+    }
+
+    /// Replaces the focused buffer's text (Helix: select all, change, type, leave Insert).
+    fn replace_text(c: &mut Controller, text: &str) {
+        keys(c, "%c");
+        c.ime_commit(text);
+        keys(c, "\u{1b}");
+    }
+
+    const MAIN_TXT: &str = "src/main.txt";
+
+    /// A repository on `main` with one commit, then two separate changes to `src/main.txt`
+    /// (two hunks) and an untracked `todo.md`, with the workbench open and loaded.
+    fn workbench_repo(name: &str) -> (Controller, PathBuf) {
+        let dir = test_dir(name).canonicalize().unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let body: String = (1..=30).map(|n| format!("line {n:02}\n")).collect();
+        std::fs::write(dir.join(MAIN_TXT), &body).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        // The workbench commits and stashes as the repository's own user.
+        for (key, value) in [
+            ("user.name", "zeile"),
+            ("user.email", "zeile@example.invalid"),
+            ("commit.gpgsign", "false"),
+            ("core.autocrlf", "false"),
+        ] {
+            git(&dir, &["config", key, value]);
+        }
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "init"]);
+        let edited = body
+            .replace("line 02\n", "line 02 changed\n")
+            .replace("line 28\n", "line 28 changed\nline 28b\n");
+        std::fs::write(dir.join(MAIN_TXT), edited).unwrap();
+        std::fs::write(dir.join("todo.md"), "- [ ] ship\n").unwrap();
+
+        let mut c = Controller::new(ControllerOptions::isolated(&dir));
+        host(&mut c, CommandId::OpenGitWorkbench);
+        assert_eq!(wb(&c).busy.as_deref(), Some("Loading…"));
+        wait_for(&mut c, "the first snapshot and diff", |c| {
+            wb(c).busy.is_none() && wb(c).diff_hunks.len() == 2
+        });
+        (c, dir)
+    }
+
+    fn git_out(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    // ----- the Git Workbench ----------------------------------------------------------
+
+    #[test]
+    fn git_workbench_loads_a_snapshot_and_stages_and_unstages_hunks() {
+        if !git_available() {
+            return;
+        }
+        let (mut c, _dir) = workbench_repo("wb-hunks");
+        let view = wb(&c).clone();
+        assert_eq!(view.branch, "main");
+        assert_eq!(view.head_subject, "init");
+        assert_eq!(view.head_short.len(), 7, "{}", view.head_short);
+        assert_eq!(
+            sections(&c),
+            [
+                (GitSectionKind::Unstaged, MAIN_TXT.to_owned()),
+                (GitSectionKind::Untracked, "todo.md".to_owned()),
+            ]
+        );
+        assert_eq!(view.status_items[0].status, "M");
+        assert_eq!(view.status_items[1].status, "?");
+        assert_eq!(view.log.len(), 1);
+        assert!(
+            view.branches
+                .iter()
+                .any(|b| b.name == "main" && b.is_current)
+        );
+
+        // The selected file's diff loaded by itself, parsed into two hunks.
+        assert_eq!(view.selected_index, 0);
+        assert_eq!(view.diff_title, MAIN_TXT);
+        assert!(!view.diff_staged && !view.diff_binary);
+        let first = &view.diff_hunks[0];
+        assert!(first.header.starts_with("@@ -1,"), "{}", first.header);
+        assert_eq!((first.added, first.removed), (1, 1));
+        assert!(
+            first.lines.iter().all(|l| !l.text.starts_with("@@")),
+            "the @@ line is the card header, not a body line"
+        );
+        assert_eq!(
+            (view.diff_hunks[1].added, view.diff_hunks[1].removed),
+            (2, 1)
+        );
+        assert_eq!(
+            (view.status_items[0].added, view.status_items[0].removed),
+            (Some(3), Some(2)),
+            "the selected row shows the diff's totals"
+        );
+
+        // Stage the first hunk: the file is now staged and unstaged at once.
+        git_cmd(&mut c, GitWorkbenchCmd::SetFocus(GitWorkbenchFocus::Diff));
+        git_cmd(&mut c, GitWorkbenchCmd::StageHunk(first.index));
+        assert_eq!(wb(&c).busy.as_deref(), Some("Stage hunk…"));
+        wait_for(&mut c, "the hunk to be staged", |c| {
+            wb(c).busy.is_none() && wb(c).staged_count() == 1 && wb(c).diff_hunks.len() == 1
+        });
+        assert_eq!(
+            sections(&c),
+            [
+                (GitSectionKind::Staged, MAIN_TXT.to_owned()),
+                (GitSectionKind::Unstaged, MAIN_TXT.to_owned()),
+                (GitSectionKind::Untracked, "todo.md".to_owned()),
+            ]
+        );
+        assert!(has_toast(&c, "success", "Stage hunk"), "{:?}", c.toasts());
+        // The selection stayed on the unstaged entry, whose diff is the hunk that is left.
+        assert_eq!(wb(&c).selected_index, 1);
+        assert!(!wb(&c).diff_staged);
+        assert!(wb(&c).diff_hunks[0].header.starts_with("@@ -25,"));
+        // The sidebar's status follows without being asked.
+        wait_for(&mut c, "the sidebar git status", |c| {
+            c.git_status.iter().any(|e| e.path == MAIN_TXT && e.staged)
+        });
+
+        // The staged entry shows the staged side; its hunk unstages.
+        git_cmd(&mut c, GitWorkbenchCmd::SelectIndex(0));
+        assert!(wb(&c).diff_hunks.is_empty(), "a new file empties the pane");
+        wait_for(&mut c, "the staged diff", |c| {
+            wb(c).diff_staged && wb(c).diff_hunks.len() == 1
+        });
+        // A stage command for the staged side does nothing.
+        let staged_hunk = wb(&c).diff_hunks[0].index;
+        git_cmd(&mut c, GitWorkbenchCmd::StageHunk(staged_hunk));
+        assert!(wb(&c).busy.is_none());
+        git_cmd(&mut c, GitWorkbenchCmd::UnstageHunk(staged_hunk));
+        wait_for(&mut c, "the hunk to be unstaged", |c| {
+            wb(c).busy.is_none() && wb(c).staged_count() == 0 && wb(c).diff_hunks.len() == 2
+        });
+        assert!(has_toast(&c, "success", "Unstage hunk"), "{:?}", c.toasts());
+        assert_eq!(wb(&c).selected_index, 0);
+        assert!(!wb(&c).diff_staged);
+
+        // Whole files: stage, then unstage with the staged row selected.
+        git_cmd(&mut c, GitWorkbenchCmd::StageAll);
+        wait_for(&mut c, "everything staged", |c| {
+            wb(c).busy.is_none() && wb(c).staged_count() == 2
+        });
+        git_cmd(&mut c, GitWorkbenchCmd::SelectIndex(0));
+        git_cmd(&mut c, GitWorkbenchCmd::UnstageSelected);
+        wait_for(&mut c, "one file unstaged", |c| {
+            wb(c).busy.is_none() && wb(c).staged_count() == 1
+        });
+        git_cmd(&mut c, GitWorkbenchCmd::UnstageAll);
+        wait_for(&mut c, "nothing staged", |c| {
+            wb(c).busy.is_none() && wb(c).staged_count() == 0
+        });
+
+        // Moving in the list loads the next file's diff; in the diff it moves by hunk.
+        git_cmd(&mut c, GitWorkbenchCmd::SetFocus(GitWorkbenchFocus::List));
+        git_cmd(&mut c, GitWorkbenchCmd::SelectIndex(0));
+        wait_for(&mut c, "the unstaged diff", |c| wb(c).diff_hunks.len() == 2);
+        git_cmd(&mut c, GitWorkbenchCmd::SetFocus(GitWorkbenchFocus::Diff));
+        git_cmd(&mut c, GitWorkbenchCmd::Move(1));
+        assert_eq!(wb(&c).selected_hunk, wb(&c).diff_hunks[1].index);
+        git_cmd(&mut c, GitWorkbenchCmd::Move(5));
+        assert_eq!(wb(&c).selected_hunk, wb(&c).diff_hunks[1].index);
+        let top = wb(&c).diff_hunks[0].index;
+        git_cmd(&mut c, GitWorkbenchCmd::SelectHunk(top));
+        assert_eq!(wb(&c).selected_hunk, wb(&c).diff_hunks[0].index);
+        git_cmd(&mut c, GitWorkbenchCmd::SetFocus(GitWorkbenchFocus::List));
+        git_cmd(&mut c, GitWorkbenchCmd::Move(1));
+        assert_eq!(wb(&c).selected_index, 1);
+        wait_for(&mut c, "the untracked file's diff", |c| {
+            wb(c).diff_title == "todo.md" && wb(c).diff_hunks.len() == 1
+        });
+        assert_eq!(wb(&c).diff_hunks[0].added, 1);
+        git_cmd(&mut c, GitWorkbenchCmd::Move(-10));
+        assert_eq!(wb(&c).selected_index, 0);
+
+        git_cmd(&mut c, GitWorkbenchCmd::ToggleHelp);
+        assert!(wb(&c).show_help);
+        git_cmd(&mut c, GitWorkbenchCmd::ToggleHelp);
+        git_cmd(&mut c, GitWorkbenchCmd::Refresh);
+        assert_eq!(wb(&c).busy.as_deref(), Some("Refreshing…"));
+        wait_for(&mut c, "the refresh", |c| wb(c).busy.is_none());
+        git_cmd(&mut c, GitWorkbenchCmd::Close);
+        assert!(c.git_workbench().is_none());
+    }
+
+    #[test]
+    fn git_workbench_commits_branches_and_stashes() {
+        if !git_available() {
+            return;
+        }
+        let (mut c, dir) = workbench_repo("wb-commit");
+
+        // Commit: a subject is required, and so is something staged.
+        git_cmd(&mut c, GitWorkbenchCmd::OpenCommitComposer);
+        git_cmd(&mut c, GitWorkbenchCmd::CommitSubmit);
+        assert!(wb(&c).composer.is_some(), "no subject: the composer stays");
+        git_cmd(&mut c, GitWorkbenchCmd::ComposerSubject("feat: x".into()));
+        git_cmd(&mut c, GitWorkbenchCmd::CommitSubmit);
+        assert!(
+            wb(&c).composer.is_some(),
+            "nothing staged: the composer stays"
+        );
+        assert!(has_toast(&c, "warning", "Nothing staged"));
+        git_cmd(&mut c, GitWorkbenchCmd::CommitCancel);
+        assert!(wb(&c).composer.is_none());
+
+        git_cmd(&mut c, GitWorkbenchCmd::StageSelected);
+        wait_for(&mut c, "the file to be staged", |c| {
+            wb(c).busy.is_none() && wb(c).staged_count() == 1
+        });
+        git_cmd(&mut c, GitWorkbenchCmd::OpenCommitComposer);
+        assert_eq!(wb(&c).composer.as_ref().map(|k| k.staged_count), Some(1));
+        git_cmd(
+            &mut c,
+            GitWorkbenchCmd::ComposerSubject("feat: change two lines".into()),
+        );
+        git_cmd(&mut c, GitWorkbenchCmd::ComposerFocusBody(true));
+        assert!(wb(&c).composer.as_ref().is_some_and(|k| k.focus_body));
+        git_cmd(
+            &mut c,
+            GitWorkbenchCmd::ComposerBody("Lines 2 and 28.".into()),
+        );
+        git_cmd(&mut c, GitWorkbenchCmd::CommitSubmit);
+        assert!(wb(&c).composer.is_none());
+        assert_eq!(wb(&c).busy.as_deref(), Some("Committing…"));
+        wait_for(&mut c, "the commit", |c| {
+            wb(c).busy.is_none() && wb(c).head_subject == "feat: change two lines"
+        });
+        assert_eq!(
+            git_out(&dir, &["log", "-1", "--format=%s|%b"]).trim(),
+            "feat: change two lines|Lines 2 and 28."
+        );
+        assert_eq!(wb(&c).staged_count(), 0);
+        assert_eq!(wb(&c).log.len(), 2);
+        let toast = c
+            .toasts()
+            .iter()
+            .find(|t| t.title.starts_with("Committed "))
+            .cloned()
+            .expect("the commit toast");
+        assert_eq!(toast.detail, "feat: change two lines");
+        assert_eq!(toast.title, format!("Committed {}", wb(&c).head_short));
+
+        // Amending starts from the message it replaces.
+        git_cmd(&mut c, GitWorkbenchCmd::OpenCommitComposer);
+        git_cmd(&mut c, GitWorkbenchCmd::ToggleAmend);
+        let composer = wb(&c).composer.clone().expect("the composer");
+        assert!(composer.amend);
+        assert_eq!(composer.subject, "feat: change two lines");
+        git_cmd(&mut c, GitWorkbenchCmd::CommitCancel);
+
+        // The Log tab previews the selected commit as hunks that name their file.
+        git_cmd(&mut c, GitWorkbenchCmd::SwitchTab(GitWorkbenchTab::Log));
+        assert_eq!(wb(&c).selected_index, 0);
+        wait_for(&mut c, "the commit diff", |c| wb(c).diff_hunks.len() == 2);
+        assert!(wb(&c).diff_title.ends_with("feat: change two lines"));
+        assert!(wb(&c).diff_hunks[0].header.contains(MAIN_TXT));
+        git_cmd(&mut c, GitWorkbenchCmd::Move(1));
+        wait_for(&mut c, "the first commit's diff", |c| {
+            wb(c).diff_title.ends_with("init") && !wb(c).diff_hunks.is_empty()
+        });
+
+        // A new branch is created and checked out; the status bar follows.
+        git_cmd(
+            &mut c,
+            GitWorkbenchCmd::SwitchTab(GitWorkbenchTab::Branches),
+        );
+        assert!(wb(&c).diff_hunks.is_empty(), "branches have no diff");
+        git_cmd(&mut c, GitWorkbenchCmd::OpenNewBranch);
+        assert_eq!(
+            wb(&c).prompt.as_ref().map(|p| p.kind.clone()),
+            Some(GitPromptKind::NewBranch)
+        );
+        git_cmd(&mut c, GitWorkbenchCmd::PromptSubmit);
+        assert!(wb(&c).prompt.is_some(), "an empty name keeps the prompt");
+        git_cmd(&mut c, GitWorkbenchCmd::PromptInput("feature-x".into()));
+        git_cmd(&mut c, GitWorkbenchCmd::PromptSubmit);
+        assert!(wb(&c).prompt.is_none());
+        wait_for(&mut c, "the new branch", |c| {
+            wb(c).busy.is_none() && wb(c).branch == "feature-x"
+        });
+        assert!(
+            wb(&c)
+                .branches
+                .iter()
+                .any(|b| b.name == "feature-x" && b.is_current)
+        );
+        assert_eq!(c.chrome().branch, "feature-x");
+        assert_eq!(
+            git_out(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+            "feature-x"
+        );
+        git_cmd(&mut c, GitWorkbenchCmd::CheckoutBranch("main".into()));
+        wait_for(&mut c, "the checkout", |c| {
+            wb(c).busy.is_none() && wb(c).branch == "main"
+        });
+        assert_eq!(c.chrome().branch, "main");
+        git_cmd(&mut c, GitWorkbenchCmd::DeleteBranch("feature-x".into()));
+        wait_for(&mut c, "the branch to be deleted", |c| {
+            wb(c).busy.is_none() && wb(c).branches.iter().all(|b| b.name != "feature-x")
+        });
+
+        // Stash the untracked file away and pop it back.
+        git_cmd(&mut c, GitWorkbenchCmd::SwitchTab(GitWorkbenchTab::Stashes));
+        git_cmd(&mut c, GitWorkbenchCmd::OpenStashPush);
+        git_cmd(&mut c, GitWorkbenchCmd::PromptInput("wip notes".into()));
+        git_cmd(&mut c, GitWorkbenchCmd::PromptSubmit);
+        wait_for(&mut c, "the stash", |c| {
+            wb(c).busy.is_none() && wb(c).stashes.len() == 1
+        });
+        assert!(wb(&c).status_items.is_empty());
+        assert!(!dir.join("todo.md").exists());
+        assert!(wb(&c).stashes[0].message.contains("wip notes"));
+        assert_eq!(wb(&c).stashes[0].selector, "stash@{0}");
+        git_cmd(&mut c, GitWorkbenchCmd::StashApply(0));
+        wait_for(&mut c, "the stash to apply", |c| {
+            wb(c).busy.is_none() && wb(c).status_items.len() == 1
+        });
+        assert_eq!(wb(&c).stashes.len(), 1, "apply keeps the stash");
+        std::fs::remove_file(dir.join("todo.md")).unwrap();
+        git_cmd(&mut c, GitWorkbenchCmd::StashPop(0));
+        wait_for(&mut c, "the stash to pop", |c| {
+            wb(c).busy.is_none() && wb(c).stashes.is_empty()
+        });
+        assert!(dir.join("todo.md").is_file());
+        assert_eq!(
+            sections(&c),
+            [(GitSectionKind::Untracked, "todo.md".to_owned())]
+        );
+        git_cmd(&mut c, GitWorkbenchCmd::OpenStashPush);
+        git_cmd(&mut c, GitWorkbenchCmd::PromptSubmit);
+        wait_for(&mut c, "a second stash", |c| {
+            wb(c).busy.is_none() && wb(c).stashes.len() == 1
+        });
+        git_cmd(&mut c, GitWorkbenchCmd::StashDrop(0));
+        wait_for(&mut c, "the stash to drop", |c| {
+            wb(c).busy.is_none() && wb(c).stashes.is_empty()
+        });
+
+        // A failing action says why and leaves the workbench usable.
+        git_cmd(
+            &mut c,
+            GitWorkbenchCmd::CheckoutBranch("no-such-branch".into()),
+        );
+        wait_for(&mut c, "the failed checkout", |c| wb(c).busy.is_none());
+        assert!(
+            has_toast(&c, "error", "Checkout no-such-branch failed"),
+            "{:?}",
+            c.toasts()
+        );
+        assert_eq!(wb(&c).branch, "main");
+    }
+
+    #[test]
+    fn git_workbench_discards_and_opens_the_selected_file_on_its_hunk() {
+        if !git_available() {
+            return;
+        }
+        let (mut c, dir) = workbench_repo("wb-open");
+
+        // Discarding asks first; cancelling changes nothing.
+        let second = wb(&c).diff_hunks[1].index;
+        git_cmd(&mut c, GitWorkbenchCmd::SetFocus(GitWorkbenchFocus::Diff));
+        git_cmd(&mut c, GitWorkbenchCmd::RequestDiscardHunk(second));
+        assert!(matches!(
+            wb(&c).prompt.as_ref().map(|p| &p.kind),
+            Some(GitPromptKind::ConfirmDiscard { is_hunk: true, label }) if label.starts_with(MAIN_TXT)
+        ));
+        git_cmd(&mut c, GitWorkbenchCmd::PromptCancel);
+        assert!(wb(&c).prompt.is_none());
+        git_cmd(&mut c, GitWorkbenchCmd::ConfirmDiscard);
+        assert!(wb(&c).busy.is_none(), "nothing is pending after a cancel");
+
+        git_cmd(&mut c, GitWorkbenchCmd::RequestDiscardHunk(second));
+        git_cmd(&mut c, GitWorkbenchCmd::ConfirmDiscard);
+        assert!(wb(&c).prompt.is_none());
+        wait_for(&mut c, "the hunk to be discarded", |c| {
+            wb(c).busy.is_none() && wb(c).diff_hunks.len() == 1
+        });
+        let text = std::fs::read_to_string(dir.join(MAIN_TXT)).unwrap();
+        assert!(text.contains("line 02 changed\n") && text.contains("line 28\nline 29\n"));
+        assert!(has_toast(&c, "success", "Discard hunk"));
+
+        // An untracked file is deleted by a confirmed discard.
+        git_cmd(&mut c, GitWorkbenchCmd::SetFocus(GitWorkbenchFocus::List));
+        git_cmd(&mut c, GitWorkbenchCmd::SelectIndex(1));
+        git_cmd(&mut c, GitWorkbenchCmd::RequestDiscard);
+        assert_eq!(
+            wb(&c).prompt.as_ref().map(|p| p.kind.clone()),
+            Some(GitPromptKind::ConfirmDiscard {
+                label: "todo.md".into(),
+                is_hunk: false
+            })
+        );
+        git_cmd(&mut c, GitWorkbenchCmd::PromptSubmit);
+        wait_for(&mut c, "the file to be discarded", |c| {
+            wb(c).busy.is_none() && wb(c).status_items.len() == 1
+        });
+        assert!(!dir.join("todo.md").exists());
+
+        // Enter on the diff opens the file on the selected hunk and closes the workbench.
+        wait_for(&mut c, "the remaining diff", |c| {
+            wb(c).diff_hunks.len() == 1
+        });
+        git_cmd(&mut c, GitWorkbenchCmd::SetFocus(GitWorkbenchFocus::Diff));
+        git_cmd(&mut c, GitWorkbenchCmd::OpenSelectedInEditor);
+        assert!(c.git_workbench().is_none());
+        let active = c.ws.active_buffer_id();
+        let path = c
+            .text_doc(active)
+            .and_then(|d| d.path())
+            .map(Path::to_path_buf);
+        assert_eq!(path.as_deref(), Some(dir.join(MAIN_TXT).as_path()));
+        assert_eq!(c.cursor_line(active), 1, "the changed line 2");
+
+        // The rail button (and `space G`) toggles; opening one canvas closes the other.
+        host(&mut c, CommandId::OpenGitWorkbench);
+        assert!(c.git_workbench().is_some());
+        host(&mut c, CommandId::OpenSettings);
+        assert!(c.git_workbench().is_none() && c.settings_view().is_some());
+        host(&mut c, CommandId::OpenGitWorkbench);
+        assert!(c.git_workbench().is_some() && c.settings_view().is_none());
+        host(&mut c, CommandId::OpenGitWorkbench);
+        assert!(c.git_workbench().is_none());
+    }
+
+    #[test]
+    fn git_workbench_outside_a_repository_says_so() {
+        if !git_available() {
+            return;
+        }
+        let dir = test_dir("wb-no-repo");
+        let mut c = Controller::new(ControllerOptions::isolated(&dir));
+        host(&mut c, CommandId::OpenGitWorkbench);
+        wait_for(&mut c, "the answer", |c| wb(c).busy.is_none());
+        assert!(wb(&c).status_items.is_empty() && wb(&c).branch.is_empty());
+        let toast = c.toasts().last().cloned().expect("a toast");
+        assert_eq!(
+            (toast.severity.as_str(), toast.title.as_str()),
+            ("warning", "Git Workbench")
+        );
+        assert!(toast.detail.contains("not a git repository"), "{toast:?}");
+        // Nothing to act on: commands are harmless.
+        git_cmd(&mut c, GitWorkbenchCmd::StageSelected);
+        git_cmd(&mut c, GitWorkbenchCmd::OpenSelectedInEditor);
+        git_cmd(&mut c, GitWorkbenchCmd::Move(3));
+        assert!(c.git_workbench().is_some());
+    }
+
+    // ----- the Config Studio and config.mr ---------------------------------------------
+
+    #[test]
+    fn config_studio_writes_config_mr_and_applies_every_change_live() {
+        let (mut c, config, _file) = with_config_path("studio");
+        assert!(!config.exists());
+        host(&mut c, CommandId::OpenSettings);
+        let view = studio(&c).clone();
+        assert_eq!(view.config, *c.config.config());
+        assert_eq!(view.rendered_mr, render_config_mr(c.config.config()));
+        assert!(!view.is_handwritten_source);
+        assert!(
+            view.config_path.ends_with("config.mr"),
+            "{}",
+            view.config_path
+        );
+        assert_eq!(view.tab, SettingsCategoryTab::All);
+        assert_eq!(
+            (view.resolved_mono.as_str(), view.resolved_ui.as_str()),
+            ("ui-monospace", "system-ui")
+        );
+
+        // A toggle writes the file, applies at once, and says so.
+        assert!(c.view_prefs().ligatures);
+        let before = c.version();
+        set(&mut c, SettingsCmd::Toggle("ligatures".into()));
+        assert!(!c.view_prefs().ligatures, "applied live");
+        assert!(c.version() > before, "the canvas redraws");
+        let written = std::fs::read_to_string(&config).expect("config.mr was written");
+        assert!(is_rendered_config_mr(&written));
+        assert!(written.contains("ligatures: false,"), "{written}");
+        assert!(
+            !config_on_disk(&config).ligatures,
+            "it round-trips through Morrow"
+        );
+        assert_eq!(studio(&c).rendered_mr, written, "the preview is the file");
+        assert!(!studio(&c).config.ligatures);
+        let toast = c.toasts().last().cloned().expect("a toast");
+        assert_eq!(
+            (
+                toast.severity.as_str(),
+                toast.title.as_str(),
+                toast.detail.as_str()
+            ),
+            ("success", "Font ligatures: OFF", "Saved to config.mr")
+        );
+
+        // Steppers move by the given delta and stop at the ends of their range.
+        set(
+            &mut c,
+            SettingsCmd::Step {
+                id: "font_size".into(),
+                delta: 1,
+            },
+        );
+        set(
+            &mut c,
+            SettingsCmd::Step {
+                id: "font_size".into(),
+                delta: 1,
+            },
+        );
+        assert!((c.view_prefs().font_size - 16.0).abs() < f32::EPSILON);
+        assert_eq!(config_on_disk(&config).font_size, 16);
+        assert!(has_toast(&c, "success", "Font size: 16pt"));
+        assert!(
+            !has_toast(&c, "success", "Font size: 15pt"),
+            "one toast per setting, not one per press"
+        );
+        set(
+            &mut c,
+            SettingsCmd::Step {
+                id: "font_size".into(),
+                delta: 100,
+            },
+        );
+        assert_eq!(config_on_disk(&config).font_size, 28);
+        set(
+            &mut c,
+            SettingsCmd::Step {
+                id: "line_height_pct".into(),
+                delta: -5,
+            },
+        );
+        assert_eq!(c.view_prefs().line_height_pct, 140);
+        set(
+            &mut c,
+            SettingsCmd::Step {
+                id: "zen_width".into(),
+                delta: 20,
+            },
+        );
+        assert_eq!(c.zen_width, 800);
+
+        // Choices, fonts, and the theme are strings.
+        set(
+            &mut c,
+            SettingsCmd::SetString {
+                id: "font_family".into(),
+                value: "Fira Code".into(),
+            },
+        );
+        assert_eq!(c.view_prefs().mono_family, "Fira Code");
+        assert_eq!(studio(&c).resolved_mono, "Fira Code");
+        set(
+            &mut c,
+            SettingsCmd::SetString {
+                id: "keymap".into(),
+                value: "emacs".into(),
+            },
+        );
+        assert_eq!(c.ws.keymap().preset(), KeymapPreset::Emacs);
+        set(
+            &mut c,
+            SettingsCmd::SetString {
+                id: "theme".into(),
+                value: "light".into(),
+            },
+        );
+        assert_eq!(c.theme_id, "zeile-light");
+        // A value the setting rejects changes nothing and says why.
+        set(
+            &mut c,
+            SettingsCmd::SetString {
+                id: "keymap".into(),
+                value: "vim".into(),
+            },
+        );
+        assert_eq!(config_on_disk(&config).keymap, "emacs");
+        assert!(
+            has_toast(&c, "error", "Keymap not changed"),
+            "{:?}",
+            c.toasts()
+        );
+
+        // A text setting is edited as a draft and applied on commit.
+        set(&mut c, SettingsCmd::BeginTextEdit("agent_command".into()));
+        assert_eq!(studio(&c).editing_text_id.as_deref(), Some("agent_command"));
+        set(
+            &mut c,
+            SettingsCmd::TextDraftInput("claude \"unclosed".into()),
+        );
+        set(&mut c, SettingsCmd::CommitTextEdit);
+        assert!(
+            studio(&c).editing_text_id.is_some(),
+            "a rejected value keeps the edit open"
+        );
+        set(&mut c, SettingsCmd::TextDraftInput("claude -p".into()));
+        set(&mut c, SettingsCmd::CommitTextEdit);
+        assert_eq!(studio(&c).editing_text_id, None);
+        assert_eq!(config_on_disk(&config).agent_command, ["claude", "-p"]);
+        set(&mut c, SettingsCmd::BeginTextEdit("agent_command".into()));
+        assert_eq!(studio(&c).text_draft, "claude -p");
+        set(&mut c, SettingsCmd::CancelTextEdit);
+        assert_eq!(studio(&c).editing_text_id, None);
+
+        // The view-only actions.
+        set(&mut c, SettingsCmd::FocusSetting(Some("font_size".into())));
+        assert_eq!(studio(&c).focused_setting_id.as_deref(), Some("font_size"));
+        set(&mut c, SettingsCmd::QueryInput("nerd".into()));
+        assert_eq!(studio(&c).query, "nerd");
+        assert_eq!(studio(&c).focused_setting_id, None);
+        set(&mut c, SettingsCmd::QueryInput(String::new()));
+        set(
+            &mut c,
+            SettingsCmd::SetTab(SettingsCategoryTab::MorrowSource),
+        );
+        assert_eq!(studio(&c).tab, SettingsCategoryTab::MorrowSource);
+
+        // Reset puts every setting back and keeps what is not a setting.
+        set(&mut c, SettingsCmd::ResetDefaults);
+        let reset = config_on_disk(&config);
+        let defaults = EditorConfig::default();
+        for setting in SETTINGS_CATALOG {
+            assert_eq!(
+                reset.setting_value(setting.id),
+                defaults.setting_value(setting.id),
+                "{}",
+                setting.id
+            );
+        }
+        assert_eq!(reset.keybindings, c.config.config().keybindings);
+        assert!(
+            !reset.keybindings.is_empty(),
+            "key bindings are not settings"
+        );
+        assert_eq!(c.view_prefs(), ViewPrefs::default());
+        assert_eq!(c.theme_id, "zeile-dark");
+        assert_eq!(c.ws.keymap().preset(), KeymapPreset::Helix);
+        assert!(has_toast(&c, "success", "Settings reset to defaults"));
+
+        set(&mut c, SettingsCmd::Close);
+        assert!(c.settings_view().is_none());
+        // Closed, its commands do nothing.
+        set(&mut c, SettingsCmd::Toggle("ligatures".into()));
+        assert!(c.view_prefs().ligatures);
+    }
+
+    #[test]
+    fn a_handwritten_config_is_backed_up_once_before_zeile_rewrites_it() {
+        let (dir, file) = workspace();
+        let config = config_file(&dir, "theme: \"light\", font_size: 15");
+        let original = std::fs::read_to_string(&config).unwrap();
+        let backup = dir.join("config.mr.bak");
+        let mut c = Controller::new(ControllerOptions {
+            config_path: Some(config.clone()),
+            ..ControllerOptions::isolated(&dir)
+        });
+        c.open_path(&file).unwrap();
+        assert_eq!(c.theme_id, "zeile-light");
+
+        host(&mut c, CommandId::OpenSettings);
+        assert!(studio(&c).is_handwritten_source);
+        assert!(!backup.exists(), "opening the studio writes nothing");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+
+        set(&mut c, SettingsCmd::Toggle("relative_numbers".into()));
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+        assert!(has_toast(&c, "info", BACKUP_TOAST), "{:?}", c.toasts());
+        let rewritten = std::fs::read_to_string(&config).unwrap();
+        assert!(is_rendered_config_mr(&rewritten));
+        let now = config_on_disk(&config);
+        assert_eq!(
+            (now.theme.as_str(), now.font_size),
+            ("light", 15),
+            "the rest is kept"
+        );
+        assert!(now.relative_numbers && c.view_prefs().relative_numbers);
+        assert_eq!(c.theme_id, "zeile-light");
+        assert!(!studio(&c).is_handwritten_source);
+
+        // A rendered file needs no backup, and an existing backup is never overwritten.
+        while !c.toasts().is_empty() {
+            c.command(UiCommand::DismissToast(0));
+        }
+        set(&mut c, SettingsCmd::Toggle("indent_guides".into()));
+        assert!(!has_toast(&c, "info", BACKUP_TOAST));
+        std::fs::write(&config, &original).unwrap();
+        c.reload_config();
+        assert!(studio(&c).is_handwritten_source, "hand-written again");
+        set(&mut c, SettingsCmd::Toggle("indent_guides".into()));
+        assert!(!has_toast(&c, "info", BACKUP_TOAST));
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            original,
+            "the first backup stays"
+        );
+        assert!(is_rendered_config_mr(
+            &std::fs::read_to_string(&config).unwrap()
+        ));
+    }
+
+    #[test]
+    fn saving_config_mr_in_a_pane_applies_it_live() {
+        let (dir, file) = workspace();
+        let config = config_file(&dir, "theme: \"dark\"");
+        let original = std::fs::read_to_string(&config).unwrap();
+        let mut c = Controller::new(ControllerOptions {
+            config_path: Some(config.clone()),
+            ..ControllerOptions::isolated(&dir)
+        });
+        c.open_path(&file).unwrap();
+
+        // `space h c` opens the existing file as it is; nothing is rewritten.
+        host(&mut c, CommandId::OpenSettings);
+        set(&mut c, SettingsCmd::OpenConfigSource);
+        assert!(
+            c.settings_view().is_none(),
+            "the studio makes way for the file"
+        );
+        let active = c.ws.active_buffer_id();
+        let path = c
+            .text_doc(active)
+            .and_then(|d| d.path())
+            .map(Path::to_path_buf);
+        assert_eq!(path.as_deref(), Some(config.as_path()));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+        assert!(!dir.join("config.mr.bak").exists());
+
+        replace_text(
+            &mut c,
+            "import editor\n\npub fn config() -> editor.EditorConfig {\n    editor.EditorConfig(\n        theme: \"light\",\n        keymap: \"emacs\",\n        font_size: 18,\n        line_height_pct: 160,\n        ligatures: false,\n        font_family: \"Fira Code\",\n    )\n}\n",
+        );
+        assert_eq!(c.theme_id, "zeile-dark", "nothing applies before the save");
+        keys(&mut c, ":w\n");
+        assert_eq!(c.theme_id, "zeile-light");
+        assert_eq!(c.ws.keymap().preset(), KeymapPreset::Emacs);
+        let prefs = c.view_prefs();
+        assert!((prefs.font_size - 18.0).abs() < f32::EPSILON);
+        assert_eq!(prefs.line_height_pct, 160);
+        assert!(!prefs.ligatures);
+        assert_eq!(prefs.mono_family, "Fira Code");
+        assert_eq!(status_text(&c), "config reloaded");
+        assert!(has_toast(&c, "success", "config.mr applied"));
+
+        // The Config Studio shows the saved file, and knows it is hand-written.
+        host(&mut c, CommandId::OpenSettings);
+        assert_eq!(studio(&c).config.font_size, 18);
+        assert!(studio(&c).is_handwritten_source);
+        set(&mut c, SettingsCmd::Close);
+
+        // A broken save keeps the last good config and reports the error.
+        c.ws.set_keymap(zeile_core::Keymap::for_preset(KeymapPreset::Helix));
+        replace_text(&mut c, "pub fn config( {");
+        keys(&mut c, ":w\n");
+        assert_eq!(c.theme_id, "zeile-light");
+        assert!((c.view_prefs().font_size - 18.0).abs() < f32::EPSILON);
+        assert!(
+            c.toasts().iter().any(|t| t.severity == "error"),
+            "{:?}",
+            c.toasts()
+        );
+    }
+
+    #[test]
+    fn edit_config_source_creates_the_file_and_a_settings_write_reloads_its_buffer() {
+        let (mut c, config, _file) = with_config_path("edit-source");
+        host(&mut c, CommandId::EditConfigSource);
+        let written = std::fs::read_to_string(&config).expect("config.mr was created");
+        assert_eq!(written, render_config_mr(c.config.config()));
+        assert!(has_toast(&c, "info", "Created config.mr"));
+        let active = c.ws.active_buffer_id();
+        let doc = c.text_doc(active).expect("a text buffer");
+        assert_eq!(doc.path(), Some(config.as_path()));
+        assert_eq!(doc.text().to_string(), written);
+
+        // A setting changed elsewhere shows up in the open, unmodified buffer.
+        host(&mut c, CommandId::ToggleLigatures);
+        let doc = c.text_doc(active).expect("a text buffer");
+        assert!(doc.text().to_string().contains("ligatures: false,"));
+        assert!(!doc.is_modified());
+
+        // Without a config path there is nothing to open.
+        let (dir, _) = workspace();
+        let mut bare = Controller::new(ControllerOptions::isolated(&dir));
+        host(&mut bare, CommandId::EditConfigSource);
+        assert!(has_toast(&bare, "warning", "No config.mr to edit"));
+        // Settings still apply, for the session.
+        host(&mut bare, CommandId::ToggleLigatures);
+        assert!(!bare.view_prefs().ligatures);
+        assert_eq!(
+            bare.toasts().last().map(|t| t.detail.as_str()),
+            Some("Applied for this session")
+        );
+    }
+
+    #[test]
+    fn the_watcher_stays_quiet_about_zeiles_own_write_and_applies_a_foreign_one() {
+        let (mut c, config, _file) = with_config_path("watcher");
+        host(&mut c, CommandId::ToggleNerdFont);
+        assert!(!c.view_prefs().nerd_font);
+        while !c.toasts().is_empty() {
+            c.command(UiCommand::DismissToast(0));
+        }
+        c.ws.clear_status();
+        let generation = c.config.generation();
+
+        // The hot-reload check sees a file it already knows.
+        c.poll(100.0);
+        assert_eq!(c.config.generation(), generation, "no second reload");
+        assert!(c.toasts().is_empty(), "{:?}", c.toasts());
+        assert_eq!(status_text(&c), "");
+
+        // The same content written again by someone else (a sync tool): reloaded, but
+        // nothing changed, so nothing is said and the chosen theme stays.
+        c.command(UiCommand::SelectTheme("tokyo-night".into()));
+        while !c.toasts().is_empty() {
+            c.command(UiCommand::DismissToast(0));
+        }
+        c.ws.clear_status();
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, &text).unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(&config)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        c.poll(200.0);
+        assert!(c.toasts().is_empty(), "{:?}", c.toasts());
+        assert_eq!(status_text(&c), "");
+        assert_eq!(c.theme_id, "tokyo-night");
+
+        // A real change from outside applies live, with the Config Studio open.
+        host(&mut c, CommandId::OpenSettings);
+        std::fs::write(
+            &config,
+            "import editor\n\npub fn config() -> editor.EditorConfig {\n    editor.EditorConfig(theme: \"light\", font_size: 20)\n}\n",
+        )
+        .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&config)
+            .unwrap()
+            .set_modified(later + Duration::from_secs(5))
+            .unwrap();
+        c.poll(300.0);
+        assert_eq!(c.theme_id, "zeile-light");
+        assert!((c.view_prefs().font_size - 20.0).abs() < f32::EPSILON);
+        assert_eq!(studio(&c).config.font_size, 20);
+        assert!(studio(&c).is_handwritten_source);
+        assert_eq!(status_text(&c), "config reloaded");
+    }
+
+    #[test]
+    fn the_theme_picker_from_the_studio_writes_the_theme_and_returns_to_it() {
+        let (mut c, config, _file) = with_config_path("studio-theme");
+        host(&mut c, CommandId::OpenSettings);
+
+        // Escape restores the theme and leaves the studio open.
+        set(&mut c, SettingsCmd::OpenThemePicker);
+        assert!(matches!(c.overlay(), Some(UiOverlay::ThemePicker(_))));
+        keys(&mut c, "tokyo");
+        assert_ne!(c.theme_id, "zeile-dark", "the picker previews");
+        keys(&mut c, "\u{1b}");
+        assert!(c.overlay().is_none());
+        assert_eq!(c.theme_id, "zeile-dark");
+        assert!(c.settings_view().is_some());
+        assert!(!config.exists(), "nothing was picked, nothing was written");
+
+        // A pick is a setting: written, applied, and shown in the studio.
+        set(&mut c, SettingsCmd::OpenThemePicker);
+        keys(&mut c, "tokyo");
+        let picked = c.theme_id.clone();
+        keys(&mut c, "\n");
+        assert!(c.overlay().is_none());
+        assert!(c.settings_view().is_some(), "back in the studio");
+        assert_eq!(c.theme_id, picked);
+        assert_eq!(config_on_disk(&config).theme, picked);
+        assert_eq!(studio(&c).config.theme, picked);
+        assert_eq!(c.chosen_theme, None, "config.mr holds the choice");
+        assert!(
+            has_toast(&c, "success", "Color theme: Tokyo Night"),
+            "{:?}",
+            c.toasts()
+        );
+    }
+
+    #[test]
+    fn a_rendered_config_leaves_the_default_bindings_to_the_keymap_home() {
+        let (mut c, config, _file) = with_config_path("studio-keymap");
+        // Picking Doom in the studio writes the default bindings out with it. They must
+        // not override Doom's own `SPC f` group.
+        host(&mut c, CommandId::OpenSettings);
+        set(
+            &mut c,
+            SettingsCmd::SetString {
+                id: "keymap".into(),
+                value: "doom".into(),
+            },
+        );
+        set(&mut c, SettingsCmd::Close);
+        assert_eq!(c.ws.keymap().preset(), KeymapPreset::Doom);
+        assert!(
+            std::fs::read_to_string(&config)
+                .unwrap()
+                .contains("\"space f\"")
+        );
+        keys(&mut c, " ff");
+        assert_eq!(
+            picker(&c).kind,
+            PickerKind::Files,
+            "SPC f f still finds files"
+        );
+        assert_eq!(picker(&c).query, "", "the second f was part of the chord");
+        keys(&mut c, "\u{1b}");
+        keys(&mut c, " fp");
+        assert!(
+            c.overlay().is_none() && c.settings_view().is_some(),
+            "SPC f p: settings"
+        );
+        set(&mut c, SettingsCmd::Close);
+        keys(&mut c, " fP");
+        let active = c.ws.active_buffer_id();
+        assert_eq!(
+            c.text_doc(active).and_then(|d| d.path()),
+            Some(config.as_path()),
+            "SPC f P: config.mr"
+        );
+
+        // The same holds after a restart, when the file is read from disk.
+        let (dir, _) = workspace();
+        let mut again = Controller::new(ControllerOptions {
+            config_path: Some(config),
+            ..ControllerOptions::isolated(&dir)
+        });
+        assert_eq!(again.ws.keymap().preset(), KeymapPreset::Doom);
+        keys(&mut again, " ff");
+        assert_eq!(picker(&again).kind, PickerKind::Files);
+        assert_eq!(picker(&again).query, "");
+    }
+
+    // ----- typography ------------------------------------------------------------------
+
+    #[test]
+    fn discovered_fonts_resolve_the_auto_families_and_redraw() {
+        let (mut c, _config, _file) = with_config_path("fonts");
+        assert_eq!(c.view_prefs(), ViewPrefs::default(), "no fonts known yet");
+
+        let before = c.version();
+        c.set_system_fonts(SystemFonts::from_families([
+            ("JetBrainsMono Nerd Font", true),
+            ("JetBrains Mono", true),
+            ("Fira Code", true),
+            ("Inter", false),
+            ("DejaVu Sans", false),
+        ]));
+        assert!(
+            c.version() > before,
+            "the canvas picks the fonts up at once"
+        );
+        let prefs = c.view_prefs();
+        assert_eq!(prefs.mono_family, "JetBrainsMono Nerd Font");
+        assert_eq!(prefs.ui_family, "Inter");
+        assert!(prefs.nerd_font_active);
+        let (sans, mono) = prefs.font_families();
+        assert!(sans.contains("Inter") && mono.contains("JetBrainsMono Nerd Font"));
+
+        // Without Nerd Fonts wanted, `auto` is the plain coding font and no icons draw.
+        host(&mut c, CommandId::ToggleNerdFont);
+        let prefs = c.view_prefs();
+        assert_eq!(prefs.mono_family, "JetBrains Mono");
+        assert!(!prefs.nerd_font && !prefs.nerd_font_active);
+        host(&mut c, CommandId::ToggleNerdFont);
+
+        // A named family is used as written; a Nerd Font that is not installed has no
+        // icons to draw.
+        host(&mut c, CommandId::OpenSettings);
+        assert_eq!(studio(&c).mono_fonts.len(), 3);
+        assert_eq!(studio(&c).ui_fonts.len(), 2);
+        assert!(studio(&c).mono_fonts.iter().any(|f| f.is_nerd_font));
+        assert!(studio(&c).nerd_font_active);
+        set(
+            &mut c,
+            SettingsCmd::SetString {
+                id: "font_family".into(),
+                value: "Hack Nerd Font".into(),
+            },
+        );
+        assert_eq!(c.view_prefs().mono_family, "Hack Nerd Font");
+        assert!(!c.view_prefs().nerd_font_active);
+        assert!(!studio(&c).nerd_font_active);
+        set(
+            &mut c,
+            SettingsCmd::SetString {
+                id: "font_family".into(),
+                value: "auto".into(),
+            },
+        );
+        assert_eq!(studio(&c).resolved_mono, "JetBrainsMono Nerd Font");
+    }
+
+    // ----- the palette ------------------------------------------------------------------
+
+    #[test]
+    fn the_palette_lists_settings_and_toggles_or_opens_them() {
+        let (mut c, config, _file) = with_config_path("palette-settings");
+
+        // `,` lists the whole catalog with live values.
+        c.open_palette(",");
+        let p = picker(&c);
+        assert_eq!(p.title, "Settings");
+        assert_eq!(p.rows.len(), SETTINGS_CATALOG.len());
+        assert_eq!(p.status, format!("{} settings", SETTINGS_CATALOG.len()));
+        let size = p
+            .rows
+            .iter()
+            .find(|r| r.detail == "font_size")
+            .expect("font size");
+        assert_eq!(
+            (
+                size.label.as_str(),
+                size.category.as_str(),
+                size.hint.as_str()
+            ),
+            ("Font size", "Typography", "14pt")
+        );
+
+        // Typing filters by title, field, or keyword.
+        keys(&mut c, "liga");
+        let p = picker(&c);
+        assert_eq!(p.query, ",liga");
+        let first = p.rows.first().cloned().expect("a match");
+        assert_eq!(
+            (
+                first.label.as_str(),
+                first.detail.as_str(),
+                first.hint.as_str()
+            ),
+            ("Font ligatures", "ligatures", "ON")
+        );
+        assert!(!first.matched.is_empty(), "the match is highlighted");
+
+        // Enter on a toggle flips it at once: file, editor, toast.
+        keys(&mut c, "\n");
+        assert!(c.overlay().is_none());
+        assert!(!c.view_prefs().ligatures);
+        assert!(!config_on_disk(&config).ligatures);
+        assert!(has_toast(&c, "success", "Font ligatures: OFF"));
+        assert!(c.settings_view().is_none(), "a toggle needs no studio");
+        c.open_palette(",liga");
+        assert_eq!(picker(&c).rows[0].hint, "OFF", "the value is live");
+        keys(&mut c, "\u{1b}");
+
+        // Enter on anything else opens the Config Studio on that setting.
+        c.open_palette(",font size");
+        assert_eq!(picker(&c).rows[0].detail, "font_size");
+        keys(&mut c, "\n");
+        let view = studio(&c);
+        assert_eq!(
+            view.tab,
+            SettingsCategoryTab::Category(SettingCategory::Typography)
+        );
+        assert_eq!(view.focused_setting_id.as_deref(), Some("font_size"));
+        set(&mut c, SettingsCmd::Close);
+
+        // The unprefixed palette and `>` list a setting the query names.
+        for (input, field) in [
+            ("ligatures", "ligatures"),
+            ("nerd", "nerd_font"),
+            ("font size", "font_size"),
+            ("relative", "relative_numbers"),
+            (">nerd", "nerd_font"),
+            (">relative", "relative_numbers"),
+        ] {
+            c.open_palette(input);
+            let p = picker(&c);
+            let row = p
+                .rows
+                .iter()
+                .position(|r| r.detail == field && !r.hint.is_empty());
+            assert!(row.is_some(), "`{input}` lists {field}: {:?}", p.rows);
+            keys(&mut c, "\u{1b}");
+        }
+        // A query that names no setting lists none, and an empty `>` is commands only.
+        c.open_palette(">");
+        assert_eq!(picker(&c).rows.len(), c.palette_rows("").len());
+        keys(&mut c, "\u{1b}");
+        c.open_palette(">split");
+        assert!(picker(&c).rows.iter().all(|r| r.detail != "font_size"));
+        keys(&mut c, "\u{1b}");
+
+        // Picked from the mixed list, a toggle still flips at once.
+        c.open_palette(">relative");
+        let at = picker(&c)
+            .rows
+            .iter()
+            .position(|r| r.detail == "relative_numbers")
+            .expect("the setting row");
+        c.command(UiCommand::OverlayPick(at));
+        assert!(c.view_prefs().relative_numbers);
+        assert!(config_on_disk(&config).relative_numbers);
+    }
+
+    // ----- the commands -----------------------------------------------------------------
+
+    #[test]
+    fn the_wave_6c_commands_run_from_the_host_keys_and_palette() {
+        let (mut c, config, _file) = with_config_path("commands");
+        let all = [
+            CommandId::OpenGitWorkbench,
+            CommandId::OpenSettings,
+            CommandId::EditConfigSource,
+            CommandId::ToggleLigatures,
+            CommandId::ToggleNerdFont,
+            CommandId::IncreaseFontSize,
+            CommandId::DecreaseFontSize,
+            CommandId::ResetFontSize,
+        ];
+        let palette: Vec<CommandId> = c.palette_rows("").into_iter().map(|(_, cmd)| cmd).collect();
+        for cmd in &all {
+            assert!(palette.contains(cmd), "{} is in the palette", cmd.name());
+        }
+
+        host(&mut c, CommandId::OpenGitWorkbench);
+        assert!(c.git_workbench().is_some());
+        host(&mut c, CommandId::OpenGitWorkbench);
+        assert!(c.git_workbench().is_none());
+
+        host(&mut c, CommandId::OpenSettings);
+        assert!(c.settings_view().is_some());
+        host(&mut c, CommandId::OpenSettings);
+        assert!(c.settings_view().is_none());
+
+        host(&mut c, CommandId::ToggleLigatures);
+        assert!(!c.view_prefs().ligatures);
+        host(&mut c, CommandId::ToggleLigatures);
+        assert!(c.view_prefs().ligatures);
+        host(&mut c, CommandId::ToggleNerdFont);
+        assert!(!c.view_prefs().nerd_font);
+
+        let size = |c: &Controller| c.config.config().font_size;
+        host(&mut c, CommandId::IncreaseFontSize);
+        host(&mut c, CommandId::IncreaseFontSize);
+        assert_eq!(size(&c), 16);
+        host(&mut c, CommandId::DecreaseFontSize);
+        assert_eq!(size(&c), 15);
+        assert_eq!(config_on_disk(&config).font_size, 15);
+        host(&mut c, CommandId::ResetFontSize);
+        assert_eq!(size(&c), 14);
+        assert_eq!(config_on_disk(&config).font_size, 14);
+        for _ in 0..40 {
+            host(&mut c, CommandId::DecreaseFontSize);
+        }
+        assert_eq!(size(&c), 10, "the size stops at its minimum");
+        host(&mut c, CommandId::ResetFontSize);
+
+        host(&mut c, CommandId::EditConfigSource);
+        let active = c.ws.active_buffer_id();
+        let path = c
+            .text_doc(active)
+            .and_then(|d| d.path())
+            .map(Path::to_path_buf);
+        assert_eq!(path.as_deref(), Some(config.as_path()));
+        assert!(
+            !status_text(&c).contains("is not available"),
+            "{}",
+            status_text(&c)
+        );
+
+        // The Helix home's keys reach the same commands.
+        keys(&mut c, " tl");
+        assert!(!c.view_prefs().ligatures, "space t l");
+        keys(&mut c, " tn");
+        assert!(c.view_prefs().nerd_font, "space t n");
+        ctrl(&mut c, '=');
+        assert_eq!(size(&c), 15, "C-=");
+        ctrl(&mut c, '-');
+        ctrl(&mut c, '-');
+        assert_eq!(size(&c), 13, "C-minus");
+        ctrl(&mut c, '0');
+        assert_eq!(size(&c), 14, "C-0");
+        keys(&mut c, " ,");
+        assert!(c.settings_view().is_some(), "space ,");
+        host(&mut c, CommandId::OpenSettings);
+        keys(&mut c, " G");
+        assert!(c.git_workbench().is_some(), "space G");
+        host(&mut c, CommandId::OpenGitWorkbench);
+        host(&mut c, CommandId::OpenSettings);
+        keys(&mut c, " hc");
+        assert!(c.settings_view().is_none(), "space h c leaves the studio");
+    }
+
+    // ----- scenes -----------------------------------------------------------------------
+
+    #[test]
+    fn the_git_workbench_and_settings_scenes_show_what_they_promise() {
+        let dir = test_dir("wave6c-scenes");
+        let mut c = Controller::new(ControllerOptions::isolated(&dir));
+
+        c.apply_scene("git_workbench");
+        let view = wb(&c).clone();
+        assert_eq!(
+            (view.branch.as_str(), view.ahead, view.behind),
+            ("main", 2, 0)
+        );
+        assert_eq!(view.upstream.as_deref(), Some("origin/main"));
+        for section in [
+            GitSectionKind::Staged,
+            GitSectionKind::Unstaged,
+            GitSectionKind::Untracked,
+        ] {
+            assert!(
+                view.status_items.iter().any(|i| i.section == section),
+                "{section:?}"
+            );
+        }
+        assert_eq!(
+            view.selected_status().map(|i| i.path.as_str()),
+            Some("src/config.rs")
+        );
+        assert_eq!(view.diff_hunks.len(), 2);
+        assert!(!view.diff_staged, "the hunks offer Stage");
+        let diff: String = view
+            .diff_hunks
+            .iter()
+            .flat_map(|h| h.lines.iter().map(|l| l.text.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for ligature in ["->", "=>", "!=", "::"] {
+            assert!(diff.contains(ligature), "{ligature}");
+        }
+        assert!(view.branches.iter().any(|b| b.is_current) && view.branches.len() >= 4);
+        assert!(view.log.iter().any(|k| !k.refs.is_empty()));
+        assert!(
+            view.log.iter().any(|k| k.graph.contains('|')),
+            "graph rails"
+        );
+        assert_eq!(view.stashes.len(), 2);
+        assert!(view.busy.is_none() && c.settings_view().is_none());
+        assert_eq!(c.view_prefs().mono_family, "JetBrainsMono Nerd Font");
+
+        c.apply_scene("settings");
+        assert!(c.git_workbench().is_none(), "a scene starts clean");
+        let view = studio(&c).clone();
+        assert_eq!(
+            view.tab,
+            SettingsCategoryTab::Category(SettingCategory::Typography)
+        );
+        assert_eq!(view.resolved_mono, "JetBrainsMono Nerd Font");
+        assert_eq!(view.resolved_ui, "Inter");
+        assert!(view.nerd_font_active && view.config.ligatures && view.config.nerd_font);
+        assert!(view.mono_fonts.len() >= 8 && view.ui_fonts.len() >= 4);
+        assert_eq!(view.rendered_mr, render_config_mr(&view.config));
+        assert!(!view.is_handwritten_source);
+        assert_eq!(view.config_path, "~/.config/zeile/config.mr");
+        let prefs = c.view_prefs();
+        assert!(prefs.ligatures && prefs.nerd_font_active);
+        assert_eq!(prefs.mono_family, "JetBrainsMono Nerd Font");
+
+        // The next scene has neither canvas nor the scene's fonts.
+        c.apply_scene("code");
+        assert!(c.settings_view().is_none() && c.git_workbench().is_none());
+        assert_eq!(c.view_prefs(), ViewPrefs::default());
+    }
 }

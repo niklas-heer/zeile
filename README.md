@@ -10,6 +10,9 @@ If you use Neovim, Helix, or Emacs, you know the tradeoff. Terminal grids make c
 
 Zeile brings those workflows into one native app built on [Morrow](https://github.com/morrow-lang/morrow) and [Rune](https://github.com/anomalyco/rune). Every built-in feature (Files, Outline, Diagnostics, Git Status, Org Mode, Vault Graph, Agent Studio, Projects, Terminal Companion, Zeile Wrapped, and Plugin Manager) is written in Morrow using the exact same public plugin API available to users.
 
+- **Keyboard-driven Git Workbench (`space G`, `C-x M-g`).** Eliminate the need for Magit or lazygit: stage or unstage whole files or individual diff hunks (`s`/`u`), discard with confirmation (`x`), compose commits with `--amend` and live 50/72 counters (`c`), inspect commit logs with graph rails and live diffs (`2`), manage branches (`3`) and stashes (`4`), fetch/pull/push non-interactively (`f`/`F`/`P`), and discover every binding from the bottom keycap bar or `?` transient sheet.
+- **Searchable Config Studio synced live with `config.mr` (`space ,`, `space h c`, `,` in palette).** Search and toggle settings from the full-canvas Config Studio or directly in the Command Palette. Every change applies immediately and compiles into verified, idiomatic pure Morrow in `~/.config/zeile/config.mr` (backing up hand-written configs first). Press `e` at any time to edit `config.mr` directly and watch changes live-reload back into the UI.
+- **Nerd Fonts & OpenType programming ligatures (`space t l`, `space t n`, `C-+`/`C--`/`C-0`).** Auto-detects installed Nerd Fonts (`JetBrainsMono Nerd Font`, `FiraCode Nerd Font`, `CaskaydiaCove Nerd Font`, etc.), switches fonts live with zero restart, and shapes real OpenType `calt`/`liga` programming ligatures (`->`, `=>`, `!=`, `>=`, `::`) with a live typography preview card.
 - **"One Line" GPU workbench.** Flush edge-to-edge panes with draggable hairline splits, per-pane buffer tabs, breadcrumbs, a slim command strip with a central palette launcher, a collapsible sidebar rail with an icon switcher, a living amber caret with indent guides, bracket-pair matching, and an overview ruler.
 - **Unified Command Palette, Live Preview, and Which-Key (`space p`, `space`).** Jump across files, commands (`>`), symbols (`@`), workspace text (`#`), lines (`:`), and active keybindings (`?`) with syntax-highlighted live preview, plus a multi-column keycap Which-Key bottom sheet and a first-run Start Page.
 - **Agent Studio and Live Edit Follow (`space A`, `space F`).** Track coding-agent tasks per project, launch configured agent commands safely without shell injection (`agent_command` in `config.mr`), and follow external agent edits in real time with violet provenance highlights and a compact bottom-center Follow HUD.
@@ -24,6 +27,12 @@ Zeile brings those workflows into one native app built on [Morrow](https://githu
 - **Plugin Manager and AI-friendly CLI (`space h p`, `zeile init`).** Install plugin and theme Git repositories with capability review prompts, inspect live fuel meters, frosted replay toasts, and bit-for-bit replay proofs in the Inspector (`space h d`), and scaffold plugins or themes from the CLI.
 
 ## Screenshots
+
+### Keyboard-driven Git Workbench (Magit / lazygit replacement) and Live Config Studio
+
+![Zeile Git Workbench with hunk-level staging, branches, log, stashes, and discoverable keybar](assets/screenshots/git_workbench.png)
+
+![Zeile Config Studio with live Nerd Font & ligature preview synced side-by-side with config.mr](assets/screenshots/settings.png)
 
 ### First-run Start Page and Code editing (Zeile Dark & Zeile Light)
 
@@ -93,7 +102,7 @@ cargo build --release -p zeile-app
 
 ## Quick start and CLI
 
-Open a file or try any of the 16 built-in demo scenes (`code`, `light`, `start`, `palette`, `whichkey`, `markdown`, `git`, `stress`, `themes`, `inspector`, `org`, `graph`, `zen`, `agent`, `terminal`, `wrapped`):
+Open a file or try any of the 18 built-in demo scenes (`code`, `light`, `start`, `palette`, `whichkey`, `git_workbench`, `settings`, `markdown`, `git`, `stress`, `themes`, `inspector`, `org`, `graph`, `zen`, `agent`, `terminal`, `wrapped`):
 
 ```sh
 zeile path/to/file.rs
