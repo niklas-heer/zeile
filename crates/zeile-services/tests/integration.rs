@@ -907,6 +907,16 @@ fn service_hub_reports_language_and_generation_on_exit() {
     assert_eq!(hub.lsp_generation(LanguageId::Rust), Some(rust2_gen));
     let old = rust_server.join().expect("old rust server");
     assert_eq!(old.last().map(String::as_str), Some("exit"));
+    // Only an initialized server gets the graceful shutdown/exit handshake.
+    collect_until(&mut hub, &mut replies, |r| {
+        r.iter().any(|x| {
+            matches!(
+                x,
+                ServiceReply::Lsp { server_gen, event: LspEvent::Initialized, .. }
+                    if *server_gen == rust2_gen
+            )
+        })
+    });
 
     let started = Instant::now();
     hub.shutdown();
