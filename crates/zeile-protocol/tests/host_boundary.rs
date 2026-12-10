@@ -221,6 +221,10 @@ fn views_configs_and_state_round_trip_through_the_vm() {
         caret_glide: false,
         whichkey_delay_ms: 450,
         dev_stats: true,
+        font_family: "JetBrainsMono Nerd Font".to_owned(),
+        ui_font_family: "Inter".to_owned(),
+        ligatures: false,
+        nerd_font: false,
         ..EditorConfig::default()
     };
     config
@@ -294,9 +298,22 @@ fn data_written_before_the_appended_fields_still_loads() {
             "caret_glide",
             "whichkey_delay_ms",
             "dev_stats",
+            "font_family",
+            "ui_font_family",
+            "ligatures",
+            "nerd_font",
         ],
     );
     let config: EditorConfig = serde_json::from_value(old_config).expect("old config");
+    assert_eq!(
+        (
+            config.font_family.as_str(),
+            config.ui_font_family.as_str(),
+            config.ligatures,
+            config.nerd_font,
+        ),
+        ("auto", "auto", true, true)
+    );
     assert_eq!(
         (
             config.relative_numbers,

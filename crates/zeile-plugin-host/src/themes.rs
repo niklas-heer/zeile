@@ -36,7 +36,7 @@ pub const MAX_THEME_FILE_BYTES: u64 = 256 * 1024;
 pub const MAX_THEME_FILES: usize = 64;
 
 /// Longest theme name, in characters.
-pub const MAX_THEME_NAME_CHARS: usize = 64;
+pub const MAX_THEME_NAME_CHARS: usize = zeile_protocol::MAX_THEME_NAME_CHARS;
 
 /// Most directory entries examined when scanning a themes directory, so a directory
 /// with a huge number of unrelated files cannot stall startup.

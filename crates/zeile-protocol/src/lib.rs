@@ -7,6 +7,8 @@
 //! - [`abi`]: Rust mirrors of every interface type, with strict [`HostCodec`] conversion.
 //! - [`validate`]: limits and structural checks for plugin output.
 //! - [`capability`]: plain-English meaning of every `editor.*` extern.
+//! - [`settings`]: the shared catalog of user-facing settings ([`SETTINGS_CATALOG`]).
+//! - [`config_codegen`]: an [`EditorConfig`] rendered back into verified `config.mr` source.
 //!
 //! This crate never depends on `rune`; it compiles Morrow sources and evaluates pure
 //! config, while `zeile-plugin-host` owns running plugin VMs.
@@ -16,14 +18,17 @@
 pub mod abi;
 pub mod capability;
 pub mod codec;
+pub mod config_codegen;
+pub mod settings;
 pub mod sources;
 pub mod validate;
 
 pub use abi::{
     Action, AgentActivity, AgentEdit, AgentTask, DiagnosticInfo, DiagnosticSeverity, DirEntry,
-    EditorConfig, Face, GenLine, GitDiff, GitFileStatus, GitStatusEntry, GraphEdge, GraphNode,
-    KEYMAP_PRESETS, LAYOUT_CANVAS, LAYOUT_SIDEBAR, MAX_DIR_ENTRIES, MAX_ICON_BYTES,
-    MAX_LIST_INDENT, NodeKind, OrgTaskInfo, PanelLayout, PluginEvent, PluginRegistryEntry,
+    EditorConfig, FONT_FAMILY_AUTO, Face, GenLine, GitDiff, GitFileStatus, GitStatusEntry,
+    GraphEdge, GraphNode, KEYMAP_PRESETS, LAYOUT_CANVAS, LAYOUT_SIDEBAR, MAX_DIR_ENTRIES,
+    MAX_FONT_SIZE, MAX_ICON_BYTES, MAX_LINE_HEIGHT_PCT, MAX_LIST_INDENT, MIN_FONT_SIZE,
+    MIN_LINE_HEIGHT_PCT, NodeKind, OrgTaskInfo, PanelLayout, PluginEvent, PluginRegistryEntry,
     PluginView, ProjectInfo, ProtoSpan, STATS_PERIODS, StatAmount, StateEnvelope, StatsInfo,
     SymbolInfo, TOAST_SEVERITIES, TerminalError, TerminalLine, TerminalSnapshot, ThemeDef,
     UiDocument, UiNode, UiToast, VaultGraphInfo, VaultLinkInfo, VaultNoteInfo, WorkReply,
@@ -33,6 +38,13 @@ pub use capability::{
     CapabilityKind, CapabilitySummary, EDITOR_EXTERNS, ExternCapability, capability_of,
 };
 pub use codec::{DecodeError, HostCodec, from_host_value, to_host_value};
+pub use config_codegen::{
+    is_rendered_config_mr, render_and_verify_config_mr, render_config_mr, write_config_mr_atomic,
+};
+pub use settings::{
+    MAX_FONT_FAMILY_CHARS, MAX_THEME_NAME_CHARS, SETTINGS_CATALOG, SOURCE_ONLY_FIELDS,
+    SettingCategory, SettingControl, SettingDescriptor, SettingValue, setting_descriptor,
+};
 pub use sources::{
     ABI_VERSION, AGENT_STUDIO_MR, BUILTIN_KEYMAP_PRESETS, BUILTIN_PLUGINS, CONFIG_EXPORT,
     CompiledModule, DEFAULT_CONFIG_MR, DIAGNOSTICS_MR, EDITOR_INTERFACE_MR, EXAMPLE_THEME_SOURCE,

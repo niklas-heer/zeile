@@ -799,6 +799,19 @@ pub struct EditorConfig {
     /// Show frame and plugin timings for development.
     #[serde(default)]
     pub dev_stats: bool,
+    /// Monospace editor font family: [`FONT_FAMILY_AUTO`] or an installed family such as
+    /// `"JetBrainsMono Nerd Font"`.
+    #[serde(default = "default_font_family")]
+    pub font_family: String,
+    /// Proportional interface font family: [`FONT_FAMILY_AUTO`] or an installed family.
+    #[serde(default = "default_font_family")]
+    pub ui_font_family: String,
+    /// Enable the OpenType `calt` and `liga` programming ligatures.
+    #[serde(default = "default_true")]
+    pub ligatures: bool,
+    /// Prefer installed Nerd Fonts and their icon glyphs when available.
+    #[serde(default = "default_true")]
+    pub nerd_font: bool,
 }
 
 const fn default_true() -> bool {
@@ -809,14 +822,49 @@ const fn default_whichkey_delay_ms() -> u32 {
     200
 }
 
+fn default_font_family() -> String {
+    FONT_FAMILY_AUTO.to_owned()
+}
+
 /// Keymap preset names `EditorConfig.keymap` accepts.
 pub const KEYMAP_PRESETS: &[&str] = &["helix", "neovim", "emacs", "doom"];
+
+/// `font_family` / `ui_font_family` value that lets the host choose the font.
+pub const FONT_FAMILY_AUTO: &str = "auto";
+
+/// Smallest and largest code font size in points; see [`EditorConfig::clamped_font_size`].
+pub const MIN_FONT_SIZE: u32 = 10;
+pub const MAX_FONT_SIZE: u32 = 28;
+
+/// Smallest and largest code line height as a percentage of the font size; see
+/// [`EditorConfig::clamped_line_height`].
+pub const MIN_LINE_HEIGHT_PCT: u32 = 115;
+pub const MAX_LINE_HEIGHT_PCT: u32 = 200;
 
 impl EditorConfig {
     /// The inline custom theme called `name`, if any (the last one wins on duplicates).
     pub fn custom_theme(&self, name: &str) -> Option<&ThemeDef> {
         self.custom_themes.iter().rev().find(|t| t.name == name)
     }
+
+    /// Code font size in points, clamped to [`MIN_FONT_SIZE`]`..=`[`MAX_FONT_SIZE`].
+    pub fn clamped_font_size(&self) -> f32 {
+        exact_f32(self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE))
+    }
+
+    /// Code line height as a multiple of the font size: `line_height_pct` clamped to
+    /// [`MIN_LINE_HEIGHT_PCT`]`..=`[`MAX_LINE_HEIGHT_PCT`], so `1.15..=2.0`.
+    pub fn clamped_line_height(&self) -> f32 {
+        let pct = self
+            .line_height_pct
+            .clamp(MIN_LINE_HEIGHT_PCT, MAX_LINE_HEIGHT_PCT);
+        exact_f32(pct) / 100.0
+    }
+}
+
+/// `value` as an `f32`, exact for the small clamped values it is called with.
+fn exact_f32(value: u32) -> f32 {
+    u16::try_from(value).map_or(f32::from(u16::MAX), f32::from)
 }
 
 record_codec!(
@@ -841,6 +889,10 @@ record_codec!(
         15 => caret_glide,
         16 => whichkey_delay_ms,
         17 => dev_stats,
+        18 => font_family,
+        19 => ui_font_family,
+        20 => ligatures,
+        21 => nerd_font,
     ]
 );
 
@@ -849,7 +901,7 @@ impl Default for EditorConfig {
         Self {
             theme: "dark".to_owned(),
             font_size: 14,
-            line_height_pct: 140,
+            line_height_pct: 145,
             tab_width: 4,
             show_line_numbers: true,
             markdown_live_conceal: true,
@@ -877,6 +929,10 @@ impl Default for EditorConfig {
             caret_glide: true,
             whichkey_delay_ms: default_whichkey_delay_ms(),
             dev_stats: false,
+            font_family: default_font_family(),
+            ui_font_family: default_font_family(),
+            ligatures: true,
+            nerd_font: true,
         }
     }
 }

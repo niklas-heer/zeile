@@ -8,11 +8,18 @@
 //! Accepting a config also evaluates its keymap preset (`keymap: "neovim"`), so the app
 //! can apply [`ConfigManager::preset_keybindings`] first and the user's own
 //! `keybindings` on top.
+//!
+//! Settings changed in the editor go the other way: [`ConfigManager::save`],
+//! [`ConfigManager::apply_setting`], and [`ConfigManager::toggle_setting`] render the new
+//! config as `config.mr`, verify it, replace the file atomically, and make it current.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use zeile_protocol::{DEFAULT_CONFIG_MR, EditorConfig, eval_config, eval_keymap_preset};
+use zeile_protocol::{
+    DEFAULT_CONFIG_MR, EditorConfig, SettingValue, eval_config, eval_keymap_preset,
+    write_config_mr_atomic,
+};
 
 /// The current valid editor configuration and where it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,6 +219,52 @@ impl ConfigManager {
             .clone()
             .ok_or_else(|| "no config path to reload".to_owned())?;
         self.reload_from_file(&path)
+    }
+
+    /// Write `config` to the remembered `config.mr` and make it the current config.
+    ///
+    /// The config is rendered as Morrow source, checked to load back to the same value,
+    /// and swapped into place with one rename (`zeile_protocol::write_config_mr_atomic`).
+    /// On any error nothing changes: the file, the current config, and
+    /// [`Self::last_error`] stay as they were.
+    ///
+    /// This replaces the whole file, so comments and helper code in a hand-written
+    /// `config.mr` are lost; `zeile_protocol::is_rendered_config_mr` tells the two apart.
+    pub fn save(&mut self, config: &EditorConfig) -> Result<&EditorConfig, String> {
+        let path = self
+            .path
+            .clone()
+            .ok_or_else(|| "no config path to write".to_owned())?;
+        // Evaluate the preset first so a config that cannot become current is not written.
+        let preset = eval_keymap_preset(&config.keymap)
+            .map_err(|e| format!("keymap `{}`: {e}", config.keymap))?;
+        write_config_mr_atomic(&path, config)?;
+        self.config = config.clone();
+        self.preset_keybindings = preset;
+        self.has_user_config = true;
+        self.last_error = None;
+        self.generation += 1;
+        Ok(&self.config)
+    }
+
+    /// Set one setting from `zeile_protocol::SETTINGS_CATALOG` and [`Self::save`] the
+    /// result. An invalid value or a failed write leaves everything unchanged.
+    pub fn apply_setting(
+        &mut self,
+        id: &str,
+        value: &SettingValue,
+    ) -> Result<&EditorConfig, String> {
+        let mut next = self.config.clone();
+        next.apply_setting(id, value)?;
+        self.save(&next)
+    }
+
+    /// Flip one on/off setting, [`Self::save`] the result, and return the new value.
+    pub fn toggle_setting(&mut self, id: &str) -> Result<bool, String> {
+        let mut next = self.config.clone();
+        let on = next.toggle_setting(id)?;
+        self.save(&next)?;
+        Ok(on)
     }
 }
 

@@ -118,7 +118,12 @@ fn default_config_is_pure_and_evaluates_to_editor_config() {
     let defaults = EditorConfig::default();
     assert_eq!(config.theme, defaults.theme);
     assert_eq!(config.font_size, 14);
-    assert_eq!(config.line_height_pct, 140);
+    assert_eq!(config.line_height_pct, 145);
+    assert_eq!(
+        (config.font_family.as_str(), config.ui_font_family.as_str()),
+        ("auto", "auto")
+    );
+    assert!(config.ligatures && config.nerd_font);
     assert_eq!(config.tab_width, 4);
     assert!(config.show_line_numbers && config.markdown_live_conceal);
     assert_eq!(

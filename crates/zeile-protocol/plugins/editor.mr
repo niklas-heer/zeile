@@ -477,10 +477,19 @@ pub record ThemeDef {
 /// - `whichkey_delay_ms` is how long a pending key prefix waits before the which-key
 ///   popup appears.
 /// - `dev_stats` shows frame and plugin timings for development.
+/// - `font_size` is the code font size in points; the host clamps it to 10 through 28.
+/// - `line_height_pct` is the code line height as a percentage of the font size; the host
+///   clamps it to 115 through 200.
+/// - `font_family` is the monospace editor font. `"auto"` (the default) lets Zeile pick;
+///   otherwise name an installed family such as `"JetBrainsMono Nerd Font"` or
+///   `"Fira Code"`.
+/// - `ui_font_family` is the proportional interface font; `"auto"` lets Zeile pick.
+/// - `ligatures` turns on the OpenType `calt` and `liga` programming ligatures.
+/// - `nerd_font` prefers installed Nerd Fonts and their icon glyphs when available.
 pub record EditorConfig {
     theme: String = "dark",
     font_size: Int = 14,
-    line_height_pct: Int = 140,
+    line_height_pct: Int = 145,
     tab_width: Int = 4,
     show_line_numbers: Bool = true,
     markdown_live_conceal: Bool = true,
@@ -499,6 +508,10 @@ pub record EditorConfig {
     caret_glide: Bool = true,
     whichkey_delay_ms: Int = 200,
     dev_stats: Bool = false,
+    font_family: String = "auto",
+    ui_font_family: String = "auto",
+    ligatures: Bool = true,
+    nerd_font: Bool = true,
 }
 
 // ---------------------------------------------------------------------------------------

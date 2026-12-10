@@ -20,6 +20,13 @@ import editor
 ///   arguments, for example `agent_command: ["claude", "-p"]` or `["codex", "exec"]`. The
 ///   host appends your prompt as one final argument and starts the program directly, never
 ///   through `sh -c`, so no shell quoting applies. Empty (the default) disables agent runs.
+/// - `font_family` and `ui_font_family` name the code and interface fonts. `"auto"` (the
+///   default) lets Zeile pick; otherwise name an installed family, for example
+///   `font_family: "JetBrainsMono Nerd Font"`.
+/// - `font_size` is the code size in points (10 to 28) and `line_height_pct` the line
+///   height as a percentage of it (115 to 200).
+/// - `ligatures` turns programming ligatures on or off; `nerd_font` prefers installed Nerd
+///   Fonts and their icon glyphs.
 
 pub fn config() -> editor.EditorConfig {
     editor.EditorConfig(
@@ -46,7 +53,7 @@ test "defaults match the documented editor settings" {
     let c = config()
     assert_eq(c.theme, "dark")
     assert_eq(c.font_size, 14)
-    assert_eq(c.line_height_pct, 140)
+    assert_eq(c.line_height_pct, 145)
     assert_eq(c.tab_width, 4)
     assert(c.show_line_numbers)
     assert(c.markdown_live_conceal)
@@ -64,6 +71,10 @@ test "defaults match the documented editor settings" {
     assert(c.caret_glide)
     assert_eq(c.whichkey_delay_ms, 200)
     assert(!c.dev_stats)
+    assert_eq(c.font_family, "auto")
+    assert_eq(c.ui_font_family, "auto")
+    assert(c.ligatures)
+    assert(c.nerd_font)
 }
 
 test "plugin bindings never clobber a built-in leader group" {
