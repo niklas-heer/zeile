@@ -1,7 +1,9 @@
 /target
+/build
 /scratch
 *.png
 !assets/*.png
 !assets/**/*.png
+!packaging/*.png
 .DS_Store
 .zeile/

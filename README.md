@@ -87,7 +87,15 @@ omarchy pkg add zeile
 
 See [niklas-heer/arch-repo](https://github.com/niklas-heer/arch-repo) for one-time setup of the signed `[nheer]` repository.
 
-### macOS and Linux (Homebrew)
+### macOS (Homebrew Cask)
+
+Installs `/Applications/Zeile.app` (signed and notarized for Apple Silicon) and links the `zeile` CLI into your `PATH`:
+
+```sh
+brew install --cask niklas-heer/tap/zeile
+```
+
+### Linux (Homebrew)
 
 ```sh
 brew install niklas-heer/tap/zeile

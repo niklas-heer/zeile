@@ -86,10 +86,8 @@ fn main() {
         .map(PathBuf::from)
         .collect();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let (root, files): (PathBuf, Vec<PathBuf>) = match args.as_slice() {
-        [dir] if dir.is_dir() => (dir.clone(), Vec::new()),
-        _ => (cwd, args.into_iter().filter(|p| !p.is_dir()).collect()),
-    };
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let (root, files, launched_from_root) = resolve_launch_target(args, cwd, home);
     // `/tmp` is `/private/tmp` on macOS: use the real path so sessions and `repot`
     // project paths agree with the workspace root.
     let root = std::fs::canonicalize(&root).unwrap_or(root);
@@ -113,8 +111,9 @@ fn main() {
         c.drop_empty_scratch();
     } else if scripted {
         scenes::welcome(&mut c);
-    } else if c.restore_session() == 0 {
-        // Nothing to come back to: the start page greets, over the welcome workspace.
+    } else if launched_from_root || c.restore_session() == 0 {
+        // Nothing to come back to (or launched from Finder/launcher at `/`):
+        // greet on the start page with recent projects ready to pick.
         scenes::welcome(&mut c);
         c.open_start_page();
     }
@@ -127,6 +126,36 @@ fn main() {
     if let Err(e) = zeile_ui_rune::try_run(Box::new(c), launch) {
         eprintln!("zeile: {e}");
         std::process::exit(1);
+    }
+}
+
+/// Chooses `(workspace_root, files, launched_from_root)` from CLI arguments and cwd.
+///
+/// Finder, Spotlight, and desktop launchers start GUI bundles with cwd set to `/`.
+/// Falling back to `$HOME` (or a passed file's parent) prevents indexing the entire
+/// filesystem root while still landing cleanly on the Start Page.
+fn resolve_launch_target(
+    args: Vec<PathBuf>,
+    cwd: PathBuf,
+    home: Option<PathBuf>,
+) -> (PathBuf, Vec<PathBuf>, bool) {
+    match args.as_slice() {
+        [dir] if dir.is_dir() => (dir.clone(), Vec::new(), false),
+        _ => {
+            let files: Vec<PathBuf> = args.into_iter().filter(|p| !p.is_dir()).collect();
+            let launched_from_root = cwd.parent().is_none();
+            if let Some(first) = files.first()
+                && launched_from_root
+                && let Some(parent) = first.parent().filter(|p| !p.as_os_str().is_empty())
+            {
+                return (parent.to_path_buf(), files, false);
+            }
+            if files.is_empty() && launched_from_root {
+                let fallback = home.filter(|h| h.is_dir()).unwrap_or(cwd);
+                return (fallback, files, true);
+            }
+            (cwd, files, false)
+        }
     }
 }
 
@@ -160,4 +189,44 @@ pub(crate) fn test_dir(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create test dir");
     dir
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+
+    #[test]
+    fn finder_launch_at_filesystem_root_falls_back_to_home() {
+        let home = test_dir("finder-home");
+        let (root, files, from_root) =
+            resolve_launch_target(Vec::new(), PathBuf::from("/"), Some(home.clone()));
+        assert_eq!(root, home);
+        assert!(files.is_empty());
+        assert!(from_root);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn finder_launch_with_file_uses_its_parent_directory() {
+        let dir = test_dir("finder-file");
+        let file = dir.join("note.md");
+        std::fs::write(&file, "# hi\n").expect("write");
+        let (root, files, from_root) =
+            resolve_launch_target(vec![file.clone()], PathBuf::from("/"), None);
+        assert_eq!(root, dir);
+        assert_eq!(files, vec![file]);
+        assert!(!from_root);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminal_launch_keeps_working_directory() {
+        let dir = test_dir("terminal-cwd");
+        let (root, files, from_root) =
+            resolve_launch_target(Vec::new(), dir.clone(), Some(PathBuf::from("/tmp")));
+        assert_eq!(root, dir);
+        assert!(files.is_empty());
+        assert!(!from_root);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

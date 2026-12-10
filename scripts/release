@@ -1,0 +1,75 @@
+#!/bin/bash
+# Prepare a Developer ID signed macOS Zeile release in build/release.
+#
+#   ZEILE_BUILD=1 scripts/release              signed dry run: nothing leaves this Mac
+#   ZEILE_BUILD=1 scripts/release --notarize   also submits to Apple's notary service
+#                                              and staples the ticket
+#
+# Overrides: ZEILE_SIGNING_IDENTITY, ZEILE_NOTARY_PROFILE.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$root"
+
+notarize=false
+case "${1:-}" in
+  --notarize) notarize=true ;;
+  "") ;;
+  *) echo "Usage: ZEILE_BUILD=N scripts/release [--notarize]" >&2; exit 64 ;;
+esac
+
+identity="${ZEILE_SIGNING_IDENTITY:-Developer ID Application: Niklas Heer (WL5ASJ82YX)}"
+profile="${ZEILE_NOTARY_PROFILE:-keywink-notary}"
+build="${ZEILE_BUILD:-1}"
+artifacts="build/release"
+
+if ! git diff --quiet || ! git diff --cached --quiet; then
+  echo 'Tracked files must be clean before preparing a release.' >&2
+  exit 65
+fi
+security find-identity -v -p codesigning | grep -q "$identity" || {
+  echo "No signing identity matching '$identity' in the Keychain." >&2
+  exit 64
+}
+
+ZEILE_BUILD="$build" scripts/bundle --sign "$identity"
+app="build/Zeile.app"
+plist="$app/Contents/Info.plist"
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" == com.niklasheer.zeile ]] || {
+  echo 'Unexpected bundle identifier.' >&2
+  exit 65
+}
+version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
+artifact="$artifacts/Zeile-$version-$build.zip"
+tarball="$artifacts/zeile-v$version-aarch64-apple-darwin.tar.gz"
+
+temporary="$(mktemp -d "${TMPDIR:-/tmp}/zeile-release.XXXXXX")"
+trap 'rm -rf "$temporary"' EXIT
+
+if $notarize; then
+  ditto -c -k --sequesterRsrc --keepParent "$app" "$temporary/Zeile-notarization.zip"
+  xcrun notarytool submit "$temporary/Zeile-notarization.zip" --keychain-profile "$profile" --wait
+  xcrun stapler staple "$app"
+  xcrun stapler validate "$app"
+  spctl --assess --type execute --verbose "$app"
+fi
+
+mkdir -p "$artifacts"
+rm -f "$artifact" "$artifact.sha256" "$tarball" "$tarball.sha256"
+ditto -c -k --sequesterRsrc --keepParent "$app" "$artifact"
+
+# Also package the standalone CLI tarball from the signed binary.
+cli_dir="$temporary/zeile-v$version-aarch64-apple-darwin"
+mkdir -p "$cli_dir"
+cp "$app/Contents/MacOS/zeile" "$cli_dir/zeile"
+cp LICENSE README.md "$cli_dir/"
+tar -C "$temporary" -czf "$tarball" "zeile-v$version-aarch64-apple-darwin"
+
+(cd "$artifacts" && shasum -a 256 "$(basename "$artifact")" > "$(basename "$artifact").sha256")
+(cd "$artifacts" && shasum -a 256 "$(basename "$tarball")" > "$(basename "$tarball").sha256")
+
+echo "Prepared release artifacts:"
+cat "$artifact.sha256"
+cat "$tarball.sha256"
+if ! $notarize; then
+  echo "Dry run: the app is signed but not notarized. Do not publish these artifacts."
+fi
