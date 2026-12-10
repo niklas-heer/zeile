@@ -11,7 +11,9 @@ use zeile_core::{
     BufferId, BufferKind, ByteOffset, CommandId, KeyInput, PaneId, ProjectionKind, SplitAxis,
     Workspace,
 };
-use zeile_display::{BufferDecorations, RulerMark, RulerSources, StyledRun, collect_ruler_marks};
+use zeile_display::{
+    BufferDecorations, DisplayFace, RulerMark, RulerSources, StyledRun, collect_ruler_marks,
+};
 use zeile_protocol::{
     Action, EditorConfig, FONT_FAMILY_AUTO, MAX_FONT_SIZE, MAX_LINE_HEIGHT_PCT, MIN_FONT_SIZE,
     MIN_LINE_HEIGHT_PCT, SettingCategory, UiDocument, UiToast,
@@ -845,7 +847,7 @@ impl Default for LaunchSpec {
 
 // ----- Git Workbench ----------------------------------------------------------------------
 
-/// The Git Workbench's tabs, in display order (`1`..`4` switch to them).
+/// The Git Workbench's tabs, in display order (`1`..`5` switch to them).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum GitWorkbenchTab {
     #[default]
@@ -853,13 +855,22 @@ pub enum GitWorkbenchTab {
     Log,
     Branches,
     Stashes,
+    /// Pull requests (GitHub, Gitea) or merge requests (GitLab) of the repository's forge.
+    Reviews,
 }
 
 impl GitWorkbenchTab {
     /// Every tab in display order.
-    pub const ALL: [Self; 4] = [Self::Status, Self::Log, Self::Branches, Self::Stashes];
+    pub const ALL: [Self; 5] = [
+        Self::Status,
+        Self::Log,
+        Self::Branches,
+        Self::Stashes,
+        Self::Reviews,
+    ];
 
-    /// The tab's title.
+    /// The tab's title. The Reviews tab shows [`GitWorkbenchView::forge_review_noun`] in its
+    /// place when the host knows the forge.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -867,6 +878,7 @@ impl GitWorkbenchTab {
             Self::Log => "Log",
             Self::Branches => "Branches",
             Self::Stashes => "Stashes",
+            Self::Reviews => "Reviews",
         }
     }
 
@@ -878,6 +890,7 @@ impl GitWorkbenchTab {
             Self::Log => '2',
             Self::Branches => '3',
             Self::Stashes => '4',
+            Self::Reviews => '5',
         }
     }
 }
@@ -913,13 +926,25 @@ pub struct GitDiffLine {
     pub new_line: Option<u32>,
     /// The line without its `+`, `-`, or space marker.
     pub text: String,
+    /// Syntax tokens: UTF-8 byte ranges into [`Self::text`] and their faces, drawn with the
+    /// theme's syntax colors. Sorted; where ranges overlap the later one wins. Ranges off a
+    /// char boundary or past the end are clamped, never trusted.
+    pub runs: Vec<(std::ops::Range<usize>, DisplayFace)>,
+    /// Changed words of an added or removed line (intraline diff): UTF-8 byte ranges into
+    /// [`Self::text`], drawn on a brighter green or red box over the line's wash.
+    pub emphasis: Vec<std::ops::Range<usize>>,
 }
 
 /// One hunk of the selected file's diff.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitDiffHunkView {
-    /// Index of the hunk in the file diff, as stage and discard commands name it.
+    /// Index of the hunk in the file diff, as stage and discard commands name it. In a
+    /// multi-file diff (a commit or a review) hunks are numbered across files, so every
+    /// index on screen is unique.
     pub index: usize,
+    /// The file the hunk belongs to, in multi-file diffs. A file banner opens the diff
+    /// wherever it changes from one hunk to the next; `None` draws no banner.
+    pub file_path: Option<String>,
     /// The `@@ -a,b +c,d @@ context` header.
     pub header: String,
     pub added: usize,
@@ -1057,6 +1082,269 @@ pub struct GitPromptState {
     pub input: String,
 }
 
+/// Which reviews the Reviews tab lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum GitReviewFilter {
+    /// Every open review.
+    #[default]
+    All,
+    /// Reviews the signed-in user opened.
+    Mine,
+    /// Reviews that ask the signed-in user for a review.
+    ToReview,
+    /// Reviews whose CI failed.
+    CiFailed,
+}
+
+impl GitReviewFilter {
+    /// Every filter in display order.
+    pub const ALL: [Self; 4] = [Self::All, Self::Mine, Self::ToReview, Self::CiFailed];
+
+    /// The filter pill's label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Mine => "Mine",
+            Self::ToReview => "To Review",
+            Self::CiFailed => "CI Failed",
+        }
+    }
+
+    /// The filter after (`step` 1) or before (`step` -1) this one, wrapping around.
+    #[must_use]
+    pub fn cycle(self, step: i32) -> Self {
+        let n = Self::ALL.len() as i32;
+        let at = Self::ALL.iter().position(|f| *f == self).unwrap_or(0) as i32;
+        Self::ALL[(at + step).rem_euclid(n) as usize]
+    }
+
+    /// Whether `review` passes the filter.
+    #[must_use]
+    pub fn matches(self, review: &GitReviewSummaryView) -> bool {
+        match self {
+            Self::All => true,
+            Self::Mine => review.is_mine,
+            Self::ToReview => review.review_requested,
+            Self::CiFailed => review.ci_failed(),
+        }
+    }
+}
+
+/// One pull request or merge request in the Reviews list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitReviewSummaryView {
+    /// The PR number (GitHub, Gitea) or MR IID (GitLab).
+    pub number: u64,
+    pub title: String,
+    /// The author's login, without `@`.
+    pub author: String,
+    pub draft: bool,
+    pub head_branch: String,
+    pub base_branch: String,
+    /// `approved`, `changes_requested`, `review_required`, or empty.
+    pub review_decision: String,
+    /// The CI rollup: `pass`, `fail`, `pending`, or empty when there are no checks.
+    pub checks: String,
+    pub comments_count: usize,
+    /// Lines added and deleted; 0 where the forge does not say.
+    pub additions: usize,
+    pub deletions: usize,
+    /// When it last changed, as the host words it (`2 hours ago` or an ISO timestamp).
+    pub updated_at: String,
+    /// Opened by the signed-in user.
+    pub is_mine: bool,
+    /// The signed-in user is asked to review it.
+    pub review_requested: bool,
+}
+
+impl GitReviewSummaryView {
+    /// The review was approved.
+    #[must_use]
+    pub fn approved(&self) -> bool {
+        self.review_decision.eq_ignore_ascii_case("approved")
+    }
+
+    /// A reviewer asked for changes.
+    #[must_use]
+    pub fn changes_requested(&self) -> bool {
+        self.review_decision
+            .eq_ignore_ascii_case("changes_requested")
+    }
+
+    /// At least one CI check failed.
+    #[must_use]
+    pub fn ci_failed(&self) -> bool {
+        matches!(
+            self.checks.trim().to_ascii_lowercase().as_str(),
+            "fail" | "failure" | "failed" | "error"
+        )
+    }
+
+    /// CI is still running.
+    #[must_use]
+    pub fn ci_pending(&self) -> bool {
+        matches!(
+            self.checks.trim().to_ascii_lowercase().as_str(),
+            "pending" | "running" | "queued" | "in_progress"
+        )
+    }
+
+    /// Every CI check passed.
+    #[must_use]
+    pub fn ci_passed(&self) -> bool {
+        matches!(
+            self.checks.trim().to_ascii_lowercase().as_str(),
+            "pass" | "success" | "passed"
+        )
+    }
+}
+
+/// One CI check of a review.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitReviewCheckView {
+    pub name: String,
+    /// Lowercase run state: `queued`, `in_progress`, `completed`, `pending`, ...
+    pub status: String,
+    /// Lowercase outcome: `success`, `failure`, `skipped`, ..., or empty while running.
+    pub conclusion: String,
+}
+
+/// How a CI check ended, for its pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GitCheckOutcome {
+    Passed,
+    Failed,
+    Running,
+    Skipped,
+}
+
+impl GitReviewCheckView {
+    /// How the check ended, or [`GitCheckOutcome::Running`] while it has no conclusion.
+    #[must_use]
+    pub fn outcome(&self) -> GitCheckOutcome {
+        match self.conclusion.trim().to_ascii_lowercase().as_str() {
+            "success" | "pass" | "passed" => GitCheckOutcome::Passed,
+            "skipped" | "neutral" | "stale" => GitCheckOutcome::Skipped,
+            "failure" | "fail" | "failed" | "error" | "cancelled" | "canceled" | "timed_out"
+            | "action_required" | "startup_failure" => GitCheckOutcome::Failed,
+            _ => GitCheckOutcome::Running,
+        }
+    }
+}
+
+/// A conversation or inline review comment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitReviewCommentView {
+    pub author: String,
+    /// The comment as Markdown source.
+    pub body: String,
+    pub created_at: String,
+    /// Where an inline comment sits, e.g. `src/main.rs:42`.
+    pub location: Option<String>,
+}
+
+/// The selected review's description, checks, and comments. The host fills
+/// [`GitWorkbenchView::diff_hunks`] with its changed files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitReviewDetailView {
+    /// The review this detail belongs to; it shows only while that review is selected.
+    pub number: u64,
+    /// The description, as Markdown source.
+    pub body: String,
+    pub checks: Vec<GitReviewCheckView>,
+    /// Conversation and inline comments, oldest first.
+    pub comments: Vec<GitReviewCommentView>,
+    /// Changed files.
+    pub files_count: usize,
+}
+
+/// The new pull/merge request composer, open over the workbench.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitCreateReviewComposer {
+    pub title: String,
+    pub body: String,
+    /// The branch to merge into, e.g. `main`.
+    pub base: String,
+    /// Open it as a draft.
+    pub draft: bool,
+    /// The field typing goes to: [`Self::FIELD_TITLE`], [`Self::FIELD_BASE`], or
+    /// [`Self::FIELD_BODY`].
+    pub focus_field: u8,
+}
+
+impl GitCreateReviewComposer {
+    pub const FIELD_TITLE: u8 = 0;
+    pub const FIELD_BASE: u8 = 1;
+    pub const FIELD_BODY: u8 = 2;
+    /// Fields in tab order.
+    pub const FIELDS: u8 = 3;
+
+    /// Whether Create may run: a title.
+    #[must_use]
+    pub fn can_submit(&self) -> bool {
+        !self.title.trim().is_empty()
+    }
+
+    /// The text of the focused field.
+    #[must_use]
+    pub fn focused_text(&self) -> &str {
+        match self.focus_field {
+            Self::FIELD_BASE => &self.base,
+            Self::FIELD_BODY => &self.body,
+            _ => &self.title,
+        }
+    }
+}
+
+/// The review verdict composer, open over the workbench.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitSubmitReviewComposer {
+    /// The review being reviewed.
+    pub number: u64,
+    /// [`Self::APPROVE`], [`Self::REQUEST_CHANGES`], or [`Self::COMMENT`].
+    pub verdict: String,
+    pub body: String,
+}
+
+impl GitSubmitReviewComposer {
+    pub const APPROVE: &'static str = "approve";
+    pub const REQUEST_CHANGES: &'static str = "request_changes";
+    pub const COMMENT: &'static str = "comment";
+    /// Verdicts in display order with their labels.
+    pub const VERDICTS: [(&'static str, &'static str); 3] = [
+        (Self::APPROVE, "Approve"),
+        (Self::REQUEST_CHANGES, "Request changes"),
+        (Self::COMMENT, "Comment"),
+    ];
+
+    /// The verdict after (`step` 1) or before (`step` -1) the current one, wrapping around.
+    #[must_use]
+    pub fn cycle_verdict(&self, step: i32) -> &'static str {
+        let n = Self::VERDICTS.len() as i32;
+        let at = Self::VERDICTS
+            .iter()
+            .position(|(v, _)| *v == self.verdict)
+            .unwrap_or(0) as i32;
+        Self::VERDICTS[(at + step).rem_euclid(n) as usize].0
+    }
+
+    /// The label of the current verdict.
+    #[must_use]
+    pub fn verdict_label(&self) -> &'static str {
+        Self::VERDICTS
+            .iter()
+            .find(|(v, _)| *v == self.verdict)
+            .map_or("Comment", |(_, label)| label)
+    }
+
+    /// Whether Submit may run: approving needs no words, the other verdicts need a body.
+    #[must_use]
+    pub fn can_submit(&self) -> bool {
+        self.verdict == Self::APPROVE || !self.body.trim().is_empty()
+    }
+}
+
 /// Everything the Git Workbench shows. The host builds it from its Git worker; the adapter
 /// never runs Git itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1093,6 +1381,21 @@ pub struct GitWorkbenchView {
     pub prompt: Option<GitPromptState>,
     /// The full keycap overlay.
     pub show_help: bool,
+    /// The forge and its CLI, e.g. `GitHub (gh)`, `GitLab (glab)`, `Gitea (tea)`.
+    pub forge_label: String,
+    /// What the forge calls its reviews: `Pull Requests`, `Merge Requests`, or `Reviews`.
+    pub forge_review_noun: String,
+    /// The forge CLI is installed and signed in, so reviews can be listed.
+    pub forge_ready: bool,
+    /// What is missing and how to fix it, e.g. `Install gh and run gh auth login`.
+    pub forge_hint: String,
+    pub review_filter: GitReviewFilter,
+    /// Open reviews, newest first. The list shows those [`Self::review_filter`] passes.
+    pub reviews: Vec<GitReviewSummaryView>,
+    /// The selected review's description, checks, and comments, once loaded.
+    pub review_detail: Option<GitReviewDetailView>,
+    pub create_review: Option<GitCreateReviewComposer>,
+    pub submit_review: Option<GitSubmitReviewComposer>,
 }
 
 impl GitWorkbenchView {
@@ -1104,6 +1407,50 @@ impl GitWorkbenchView {
             GitWorkbenchTab::Log => self.log.len(),
             GitWorkbenchTab::Branches => self.branches.len(),
             GitWorkbenchTab::Stashes => self.stashes.len(),
+            GitWorkbenchTab::Reviews => self.filtered_reviews().count(),
+        }
+    }
+
+    /// The reviews the Reviews list shows, in order: those the filter passes.
+    pub fn filtered_reviews(&self) -> impl Iterator<Item = &GitReviewSummaryView> {
+        let filter = self.review_filter;
+        self.reviews.iter().filter(move |r| filter.matches(r))
+    }
+
+    /// The selected review, on the Reviews tab.
+    #[must_use]
+    pub fn selected_review(&self) -> Option<&GitReviewSummaryView> {
+        if self.tab != GitWorkbenchTab::Reviews {
+            return None;
+        }
+        self.filtered_reviews().nth(self.selected_index)
+    }
+
+    /// The loaded detail of the selected review, if it is the one shown.
+    #[must_use]
+    pub fn selected_review_detail(&self) -> Option<&GitReviewDetailView> {
+        let number = self.selected_review()?.number;
+        self.review_detail.as_ref().filter(|d| d.number == number)
+    }
+
+    /// One review in the forge's words: `Pull Request`, `Merge Request`, or `Review`.
+    #[must_use]
+    pub fn review_noun_singular(&self) -> String {
+        let noun = self.forge_review_noun.trim();
+        if noun.is_empty() {
+            return "Review".to_owned();
+        }
+        noun.strip_suffix('s').unwrap_or(noun).to_owned()
+    }
+
+    /// The Reviews tab's title: [`Self::forge_review_noun`], or `Reviews`.
+    #[must_use]
+    pub fn reviews_title(&self) -> &str {
+        let noun = self.forge_review_noun.trim();
+        if noun.is_empty() {
+            GitWorkbenchTab::Reviews.label()
+        } else {
+            noun
         }
     }
 
@@ -1192,6 +1539,43 @@ pub enum GitWorkbenchCmd {
     PromptCancel,
     ToggleHelp,
     Refresh,
+    /// Show only the reviews this filter passes (the selection moves to the first row).
+    SetReviewFilter(GitReviewFilter),
+    /// Open the new pull/merge request composer for the current branch.
+    OpenCreateReview,
+    /// Replace the composer's title.
+    CreateReviewTitle(String),
+    /// Replace the composer's base branch.
+    CreateReviewBase(String),
+    /// Replace the composer's body.
+    CreateReviewBody(String),
+    CreateReviewToggleDraft,
+    /// Move typing to a field ([`GitCreateReviewComposer::FIELD_TITLE`] and friends).
+    CreateReviewFocus(u8),
+    CreateReviewSubmit,
+    CreateReviewCancel,
+    /// Open the verdict composer for review `number`, with `verdict` preselected.
+    OpenSubmitReview {
+        number: u64,
+        verdict: String,
+    },
+    /// Pick the verdict composer's verdict (`approve`, `request_changes`, `comment`).
+    SubmitReviewVerdict(String),
+    /// Replace the verdict composer's body.
+    SubmitReviewBody(String),
+    SubmitReviewSubmit,
+    SubmitReviewCancel,
+    /// Approve review `n` right away, with no comment.
+    ApproveReview(u64),
+    /// Check out review `n` locally.
+    CheckoutReview(u64),
+    /// Merge review `number`, squashing its commits when `squash`.
+    MergeReview {
+        number: u64,
+        squash: bool,
+    },
+    /// List the forge's reviews again.
+    RefreshReviews,
 }
 
 // ----- Config Studio ----------------------------------------------------------------------

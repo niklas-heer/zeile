@@ -14,9 +14,10 @@ use zeile_protocol::{
 };
 
 use crate::host::{
-    CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, GitCommitComposer, GitPromptKind,
-    GitPromptState, GitSectionKind, GitWorkbenchCmd, GitWorkbenchView, SettingsCmd, SettingsView,
-    SidebarPanel, StartPage, UiCommand, UiOverlay, UiWaker, ViewPrefs,
+    CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, GitCommitComposer,
+    GitCreateReviewComposer, GitPromptKind, GitPromptState, GitSectionKind,
+    GitSubmitReviewComposer, GitWorkbenchCmd, GitWorkbenchTab, GitWorkbenchView, SettingsCmd,
+    SettingsView, SidebarPanel, StartPage, UiCommand, UiOverlay, UiWaker, ViewPrefs,
 };
 use crate::terminal::{AgentFollowBanner, TerminalDrawer};
 use crate::theme::ThemePalette;
@@ -285,8 +286,9 @@ impl SimpleHost {
         }
     }
 
-    /// A minimal Git Workbench: selection, focus, the composer and prompts, and staging
-    /// that moves files between sections. It runs no Git.
+    /// A minimal Git Workbench: selection, focus, the composers and prompts, the review
+    /// filter, and staging that moves files between sections. It runs no Git and talks to no
+    /// forge.
     fn git_command(&mut self, cmd: GitWorkbenchCmd) {
         let Some(g) = &mut self.git else {
             return;
@@ -381,6 +383,61 @@ impl SimpleHost {
                         GitSectionKind::Unstaged
                     };
                 }
+            }
+            GitWorkbenchCmd::SetReviewFilter(filter) => {
+                g.review_filter = filter;
+                g.selected_index = 0;
+            }
+            GitWorkbenchCmd::OpenCreateReview => {
+                g.create_review = Some(GitCreateReviewComposer::default());
+            }
+            GitWorkbenchCmd::CreateReviewTitle(text) => {
+                if let Some(c) = &mut g.create_review {
+                    c.title = text;
+                }
+            }
+            GitWorkbenchCmd::CreateReviewBase(text) => {
+                if let Some(c) = &mut g.create_review {
+                    c.base = text;
+                }
+            }
+            GitWorkbenchCmd::CreateReviewBody(text) => {
+                if let Some(c) = &mut g.create_review {
+                    c.body = text;
+                }
+            }
+            GitWorkbenchCmd::CreateReviewToggleDraft => {
+                if let Some(c) = &mut g.create_review {
+                    c.draft = !c.draft;
+                }
+            }
+            GitWorkbenchCmd::CreateReviewFocus(field) => {
+                if let Some(c) = &mut g.create_review {
+                    c.focus_field = field.min(GitCreateReviewComposer::FIELDS - 1);
+                }
+            }
+            GitWorkbenchCmd::CreateReviewSubmit | GitWorkbenchCmd::CreateReviewCancel => {
+                g.create_review = None;
+            }
+            GitWorkbenchCmd::OpenSubmitReview { number, verdict } => {
+                g.submit_review = Some(GitSubmitReviewComposer {
+                    number,
+                    verdict,
+                    body: String::new(),
+                });
+            }
+            GitWorkbenchCmd::SubmitReviewVerdict(verdict) => {
+                if let Some(c) = &mut g.submit_review {
+                    c.verdict = verdict;
+                }
+            }
+            GitWorkbenchCmd::SubmitReviewBody(text) => {
+                if let Some(c) = &mut g.submit_review {
+                    c.body = text;
+                }
+            }
+            GitWorkbenchCmd::SubmitReviewSubmit | GitWorkbenchCmd::SubmitReviewCancel => {
+                g.submit_review = None;
             }
             _ => {}
         }
@@ -652,6 +709,11 @@ impl EditorHost for SimpleHost {
             }
             UiCommand::RunCommand(CommandId::OpenGitWorkbench) => {
                 self.git.get_or_insert_with(GitWorkbenchView::default);
+            }
+            UiCommand::RunCommand(CommandId::OpenReviews) => {
+                let g = self.git.get_or_insert_with(GitWorkbenchView::default);
+                g.tab = GitWorkbenchTab::Reviews;
+                g.selected_index = 0;
             }
             UiCommand::RunCommand(CommandId::OpenSettings) => {
                 let config = EditorConfig::default();

@@ -1344,6 +1344,7 @@ mod wave6b {
             old_line: old,
             new_line: new,
             text: text.to_owned(),
+            ..GitDiffLine::default()
         }
     }
 
@@ -1384,6 +1385,7 @@ mod wave6b {
                         line(GitDiffLineKind::Removed, Some(2), None, "use b;"),
                         line(GitDiffLineKind::Added, None, Some(2), "use c; // -> !="),
                     ],
+                    file_path: None,
                 },
                 GitDiffHunkView {
                     index: 7,
@@ -1394,6 +1396,7 @@ mod wave6b {
                         line(GitDiffLineKind::Context, Some(40), Some(40), "}"),
                         line(GitDiffLineKind::Added, None, Some(41), "// new"),
                     ],
+                    file_path: None,
                 },
             ],
             branches: vec![
@@ -2178,5 +2181,524 @@ mod wave6b {
             "ui-monospace",
             "auto restores the default"
         );
+    }
+}
+
+// One changed word is a one-range list, not a range to expand.
+#[allow(clippy::single_range_in_vec_init)]
+mod wave7b {
+    use super::*;
+    use zeile_display::DisplayFace;
+    use zeile_ui_rune::{
+        GitDiffHunkView, GitDiffLine, GitDiffLineKind, GitReviewCheckView, GitReviewCommentView,
+        GitReviewDetailView, GitReviewFilter, GitReviewSummaryView, GitWorkbenchCmd,
+        GitWorkbenchTab, GitWorkbenchView,
+    };
+
+    fn line(
+        kind: GitDiffLineKind,
+        (old, new): (Option<u32>, Option<u32>),
+        text: &str,
+        runs: Vec<(std::ops::Range<usize>, DisplayFace)>,
+        emphasis: Vec<std::ops::Range<usize>>,
+    ) -> GitDiffLine {
+        GitDiffLine {
+            kind,
+            old_line: old,
+            new_line: new,
+            text: text.to_owned(),
+            runs,
+            emphasis,
+        }
+    }
+
+    fn summary(number: u64, title: &str) -> GitReviewSummaryView {
+        GitReviewSummaryView {
+            number,
+            title: title.to_owned(),
+            author: "ada".into(),
+            head_branch: format!("feature-{number}"),
+            base_branch: "main".into(),
+            additions: 128,
+            deletions: 34,
+            updated_at: "2 hours ago".into(),
+            ..GitReviewSummaryView::default()
+        }
+    }
+
+    fn check(name: &str, conclusion: &str) -> GitReviewCheckView {
+        GitReviewCheckView {
+            name: name.to_owned(),
+            status: if conclusion.is_empty() {
+                "in_progress".into()
+            } else {
+                "completed".into()
+            },
+            conclusion: conclusion.to_owned(),
+        }
+    }
+
+    fn comment(author: &str, body: &str, location: Option<&str>) -> GitReviewCommentView {
+        GitReviewCommentView {
+            author: author.to_owned(),
+            body: body.to_owned(),
+            created_at: "1 hour ago".into(),
+            location: location.map(str::to_owned),
+        }
+    }
+
+    /// Pull request #42 selected: two files, three hunks numbered across them, syntax runs,
+    /// changed-word emphasis, a tab, and deliberately malformed ranges.
+    fn review_workbench() -> GitWorkbenchView {
+        use DisplayFace::{Keyword, Operator, String as Str};
+        use GitDiffLineKind::{Added, Context, Removed};
+        let rs = |old, new| (Some(old), Some(new));
+        GitWorkbenchView {
+            branch: "feature-42".into(),
+            tab: GitWorkbenchTab::Reviews,
+            forge_label: "GitHub (gh)".into(),
+            forge_review_noun: "Pull Requests".into(),
+            forge_ready: true,
+            reviews: vec![
+                GitReviewSummaryView {
+                    is_mine: true,
+                    review_decision: "approved".into(),
+                    checks: "pass".into(),
+                    comments_count: 3,
+                    ..summary(42, "Add the Reviews tab")
+                },
+                GitReviewSummaryView {
+                    draft: true,
+                    review_requested: true,
+                    checks: "fail".into(),
+                    review_decision: "changes_requested".into(),
+                    ..summary(7, "Fix the parser")
+                },
+                GitReviewSummaryView {
+                    checks: "pending".into(),
+                    ..summary(9, "Bump deps")
+                },
+            ],
+            review_detail: Some(GitReviewDetailView {
+                number: 42,
+                body: "Adds the Reviews tab.\n\n\n\nIt lists pull requests.".into(),
+                checks: vec![
+                    check("clippy", "success"),
+                    check("tests", "failure"),
+                    check("docs", ""),
+                ],
+                comments: vec![
+                    comment("bob", "First!", None),
+                    comment("cy", "Looks good.", None),
+                    comment("dee", "Rename this?", Some("src/git_workbench.rs:12")),
+                ],
+                files_count: 2,
+            }),
+            diff_title: "#42 · 2 files".into(),
+            diff_hunks: vec![
+                GitDiffHunkView {
+                    index: 0,
+                    file_path: Some("src/git_workbench.rs".into()),
+                    header: "@@ -10,2 +10,2 @@ fn view()".into(),
+                    added: 1,
+                    removed: 1,
+                    lines: vec![
+                        line(
+                            Removed,
+                            (Some(10), None),
+                            "let a = b -> c;",
+                            vec![(0..3, Keyword), (10..12, Operator)],
+                            vec![8..9],
+                        ),
+                        line(
+                            Added,
+                            (None, Some(10)),
+                            "let a = d -> c;",
+                            vec![(0..3, Keyword), (10..12, Operator)],
+                            vec![8..9],
+                        ),
+                        line(
+                            Context,
+                            rs(11, 11),
+                            "\tlet s = \"x\";",
+                            vec![(1..4, Keyword), (9..12, Str)],
+                            Vec::new(),
+                        ),
+                    ],
+                },
+                GitDiffHunkView {
+                    index: 1,
+                    file_path: Some("src/git_workbench.rs".into()),
+                    header: "@@ -40,1 +40,2 @@".into(),
+                    added: 1,
+                    removed: 0,
+                    lines: vec![line(
+                        Added,
+                        (None, Some(41)),
+                        "// new",
+                        Vec::new(),
+                        Vec::new(),
+                    )],
+                },
+                GitDiffHunkView {
+                    index: 2,
+                    file_path: Some("README.md".into()),
+                    header: "@@ -1 +1 @@".into(),
+                    added: 1,
+                    removed: 0,
+                    lines: vec![line(
+                        Added,
+                        (None, Some(1)),
+                        "grüße → ok",
+                        // Off char boundaries, inverted, and past the end: clamped, never a panic.
+                        vec![(3..4, Keyword), (100..200, Str)],
+                        vec![std::ops::Range { start: 9, end: 8 }, 0..1000],
+                    )],
+                },
+            ],
+            ..GitWorkbenchView::default()
+        }
+    }
+
+    fn reviews_host(view: GitWorkbenchView) -> SimpleHost {
+        let mut ws = Workspace::new();
+        ws.open_document(doc_with_path(RUST, "main.rs"));
+        let mut host = SimpleHost::new(ws);
+        host.set_branch("feature-42", false);
+        host.set_git_workbench(Some(view));
+        host
+    }
+
+    fn view(rt: &Runtime<UiState>) -> GitWorkbenchView {
+        host(rt)
+            .git_workbench()
+            .cloned()
+            .expect("the workbench is open")
+    }
+
+    fn git_cmds(rt: &Runtime<UiState>) -> Vec<GitWorkbenchCmd> {
+        host_cmds(rt)
+            .into_iter()
+            .filter_map(|c| match c {
+                UiCommand::Git(g) => Some(g),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn text_of(rt: &Runtime<UiState>, key: &str) -> String {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .and_then(|e| e.text)
+            .unwrap_or_else(|| panic!("{key} shows text"))
+    }
+
+    fn shows_text(rt: &Runtime<UiState>, text: &str) -> bool {
+        rt.elements()
+            .iter()
+            .any(|e| !e.exiting && e.text.as_deref() == Some(text))
+    }
+
+    fn press_mods(rt: &mut Runtime<UiState>, key: Key, mods: Mods) {
+        rt.key(KeyEvent { key, mods });
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn ctrl() -> Mods {
+        Mods {
+            ctrl: true,
+            cmd: true,
+            ..Mods::default()
+        }
+    }
+
+    #[test]
+    fn reviews_tab_renders_the_list_card_checks_comments_and_a_multi_file_diff() {
+        let mut rt = runtime(reviews_host(review_workbench()));
+        settle(&mut rt);
+        for key in [
+            "git-tab-reviews",
+            "git-review-header",
+            "git-forge-badge",
+            "git-review-new",
+            "git-review-filters",
+            "git-review-filter-all",
+            "git-review-filter-mine",
+            "git-review-filter-to-review",
+            "git-review-filter-ci-failed",
+            "git-review-0",
+            "git-review-1",
+            "git-review-2",
+            "git-review-status-0",
+            "git-review-draft-1",
+            "git-review-card",
+            "git-review-card-head",
+            "git-review-card-base",
+            "git-review-actions",
+            "git-review-approve",
+            "git-review-review",
+            "git-review-checkout",
+            "git-review-merge",
+            "git-review-checks",
+            "git-review-check-0",
+            "git-review-check-1",
+            "git-review-check-2",
+            "git-review-body",
+            "git-review-comments",
+            "git-review-comment-1",
+            "git-review-comment-2",
+            "git-diff-header",
+            "git-diff-files",
+            "git-file-banner-0",
+            "git-file-banner-2",
+            "git-hunk-header-0",
+            "git-hunk-header-1",
+            "git-hunk-header-2",
+            "git-keybar",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} is laid out");
+        }
+        assert_eq!(text_of(&rt, "git-tab-title-reviews"), "Pull Requests");
+        assert_eq!(text_of(&rt, "git-reviews-title"), "Pull Requests");
+        assert_eq!(text_of(&rt, "git-forge-label"), "GitHub (gh)");
+        assert_eq!(text_of(&rt, "git-review-title-0"), "Add the Reviews tab");
+        assert_eq!(text_of(&rt, "git-review-ci-0"), "CI ✓");
+        assert_eq!(text_of(&rt, "git-review-ci-1"), "CI ✗");
+        assert_eq!(text_of(&rt, "git-review-card-number"), "#42");
+        assert_eq!(text_of(&rt, "git-review-card-state"), "Approved");
+        assert_eq!(text_of(&rt, "git-diff-files"), "2 files");
+        assert_eq!(text_of(&rt, "git-file-banner-name-2"), "README.md");
+        assert_eq!(
+            text_of(&rt, "git-review-body"),
+            "Adds the Reviews tab.\n\nIt lists pull requests.",
+            "blank-line runs fold in the card"
+        );
+        assert!(
+            rt.find("git-review-comment-0").is_none(),
+            "only the latest comments show"
+        );
+        assert!(
+            rt.find("git-file-banner-1").is_none(),
+            "no banner between hunks of one file"
+        );
+        // Diff text draws whole (tabs as spaces), syntax spans and malformed ranges alike.
+        assert!(shows_text(&rt, "let a = d -> c;"));
+        assert!(shows_text(&rt, "    let s = \"x\";"));
+        assert!(shows_text(&rt, "grüße → ok"));
+
+        let [list_x, _, list_w, _] = rect_of(&rt, "git-list");
+        let [diff_x, _, diff_w, _] = rect_of(&rt, "git-diff");
+        assert!(
+            list_x < diff_x && list_w < diff_w,
+            "35% list beside a 65% diff"
+        );
+        let [card_x, card_y, card_w, card_h] = rect_of(&rt, "git-review-card");
+        assert!(card_x >= diff_x && card_x + card_w <= diff_x + diff_w + 0.5);
+        let [_, banner_y, _, _] = rect_of(&rt, "git-file-banner-0");
+        assert!(
+            banner_y >= card_y + card_h,
+            "the diff follows the summary card"
+        );
+    }
+
+    #[test]
+    fn reviews_clicks_and_filters_reach_the_host() {
+        let mut rt = runtime(reviews_host(review_workbench()));
+        settle(&mut rt);
+        rt.click("git-review-approve");
+        rt.click("git-review-checkout");
+        rt.click("git-review-merge");
+        rt.frame(1.0 / 60.0);
+        let cmds = git_cmds(&rt);
+        for want in [
+            GitWorkbenchCmd::ApproveReview(42),
+            GitWorkbenchCmd::CheckoutReview(42),
+            GitWorkbenchCmd::MergeReview {
+                number: 42,
+                squash: false,
+            },
+        ] {
+            assert!(cmds.contains(&want), "{want:?} in {cmds:?}");
+        }
+        rt.click("git-review-review");
+        settle(&mut rt);
+        assert!(
+            rt.find("git-submit-review").is_some(),
+            "Review opens the verdict composer"
+        );
+        rt.click("git-submit-review-cancel");
+        settle(&mut rt);
+        assert!(rt.find("git-submit-review").is_none());
+
+        rt.click("git-review-filter-ci-failed");
+        settle(&mut rt);
+        assert!(
+            git_cmds(&rt).contains(&GitWorkbenchCmd::SetReviewFilter(GitReviewFilter::CiFailed))
+        );
+        assert_eq!(view(&rt).review_filter, GitReviewFilter::CiFailed);
+        assert_eq!(
+            text_of(&rt, "git-review-title-0"),
+            "Fix the parser",
+            "the list shows only failing CI"
+        );
+        assert!(rt.find("git-review-1").is_none());
+        assert_eq!(text_of(&rt, "git-review-card-number"), "#7");
+        assert!(
+            rt.find("git-review-loading").is_some(),
+            "#42's detail never shows on #7"
+        );
+
+        rt.click("git-review-filter-mine");
+        settle(&mut rt);
+        rt.click("git-review-new");
+        settle(&mut rt);
+        assert!(
+            rt.find("git-create-review").is_some(),
+            "+ New opens the composer"
+        );
+    }
+
+    #[test]
+    fn review_composers_take_keys_and_ime_without_touching_the_buffer() {
+        let mut start = review_workbench();
+        start.tab = GitWorkbenchTab::Status;
+        let mut rt = runtime(reviews_host(start));
+        settle(&mut rt);
+        let before = active_text(&rt);
+
+        press(&mut rt, Key::Text("5".into()));
+        settle(&mut rt);
+        assert_eq!(view(&rt).tab, GitWorkbenchTab::Reviews, "5 opens Reviews");
+        assert!(rt.find("git-review-card").is_some());
+
+        press(&mut rt, Key::Text("n".into()));
+        settle(&mut rt);
+        assert!(
+            rt.find("git-create-review").is_some(),
+            "n opens the composer"
+        );
+        assert_eq!(
+            text_of(&rt, "git-create-review-heading"),
+            "New Pull Request"
+        );
+        type_text(&mut rt, "Add tab");
+        rt.ime(Ime::Commit(" ✓".into()));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(view(&rt).create_review.unwrap().title, "Add tab ✓");
+        press(&mut rt, Key::Tab);
+        type_text(&mut rt, "release 1");
+        assert_eq!(
+            view(&rt).create_review.unwrap().base,
+            "release-1",
+            "the base field types spaces as dashes"
+        );
+        press(&mut rt, Key::Enter);
+        type_text(&mut rt, "why");
+        press(&mut rt, Key::Enter);
+        rt.ime(Ime::Commit("ok".into()));
+        rt.frame(1.0 / 60.0);
+        let c = view(&rt).create_review.unwrap();
+        assert_eq!(c.body, "why\nok");
+        assert_eq!(c.focus_field, 2);
+        rt.click("git-create-review-draft");
+        rt.frame(1.0 / 60.0);
+        assert!(view(&rt).create_review.unwrap().draft);
+        rt.click("git-create-review-title");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(view(&rt).create_review.unwrap().focus_field, 0);
+        press_mods(&mut rt, Key::Enter, ctrl());
+        assert!(git_cmds(&rt).contains(&GitWorkbenchCmd::CreateReviewSubmit));
+        assert!(view(&rt).create_review.is_none(), "ctrl+enter creates");
+
+        press(&mut rt, Key::Text("r".into()));
+        settle(&mut rt);
+        assert!(rt.find("git-submit-review").is_some(), "r opens a review");
+        assert_eq!(text_of(&rt, "git-submit-review-heading"), "Review #42");
+        type_text(&mut rt, "Nice ");
+        rt.ime(Ime::Commit("work".into()));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(view(&rt).submit_review.unwrap().body, "Nice work");
+        press(&mut rt, Key::Tab);
+        assert_eq!(
+            view(&rt).submit_review.unwrap().verdict,
+            "approve",
+            "tab cycles comment → approve"
+        );
+        rt.click("git-verdict-request-changes");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(view(&rt).submit_review.unwrap().verdict, "request_changes");
+        press_mods(&mut rt, Key::Enter, ctrl());
+        assert!(git_cmds(&rt).contains(&GitWorkbenchCmd::SubmitReviewSubmit));
+        assert!(view(&rt).submit_review.is_none());
+
+        // Keys on the tab reach the host; IME text with no field open is dropped.
+        for k in ["a", "o", "M", "R", "]"] {
+            press(&mut rt, Key::Text(k.into()));
+        }
+        let cmds = git_cmds(&rt);
+        for want in [
+            GitWorkbenchCmd::ApproveReview(42),
+            GitWorkbenchCmd::CheckoutReview(42),
+            GitWorkbenchCmd::MergeReview {
+                number: 42,
+                squash: false,
+            },
+            GitWorkbenchCmd::RefreshReviews,
+            GitWorkbenchCmd::SetReviewFilter(GitReviewFilter::Mine),
+        ] {
+            assert!(cmds.contains(&want), "{want:?} in {cmds:?}");
+        }
+        press(&mut rt, Key::Text("?".into()));
+        settle(&mut rt);
+        assert_eq!(text_of(&rt, "git-help-title"), "Pull Requests keys");
+        press(&mut rt, Key::Escape);
+        rt.ime(Ime::Commit("ß".into()));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(active_text(&rt), before, "nothing reached the buffer");
+    }
+
+    #[test]
+    fn without_a_forge_the_reviews_tab_is_a_calm_empty_state() {
+        let mut rt = runtime(reviews_host(GitWorkbenchView {
+            tab: GitWorkbenchTab::Reviews,
+            forge_label: "GitHub (gh)".into(),
+            forge_review_noun: "Pull Requests".into(),
+            forge_hint: "Install gh or glab and sign in".into(),
+            ..GitWorkbenchView::default()
+        }));
+        settle(&mut rt);
+        assert!(rt.find("git-reviews-unavailable").is_some());
+        assert!(rt.find("git-review-empty").is_some());
+        assert!(shows_text(&rt, "Install gh or glab and sign in"));
+        assert!(rt.find("git-review-new").is_none(), "nothing to create on");
+        assert!(rt.find("git-review-filters").is_none());
+        press(&mut rt, Key::Text("n".into()));
+        settle(&mut rt);
+        assert!(rt.find("git-create-review").is_none());
+    }
+
+    #[test]
+    fn the_rail_switcher_opens_pull_requests() {
+        let mut ws = Workspace::new();
+        ws.open_document(doc_with_path(RUST, "main.rs"));
+        let mut host = SimpleHost::new(ws);
+        host.set_sidebar(vec![SidebarPanel {
+            plugin: "outline".into(),
+            title: "Outline".into(),
+            document: UiDocument::default(),
+        }]);
+        let mut rt = runtime(host);
+        settle(&mut rt);
+        let [sx, _, sw, _] = rect_of(&rt, "sidebar");
+        for key in ["rail-files", "rail-reviews", "rail-wrapped"] {
+            let [x, _, w, _] = rect_of(&rt, key);
+            assert!(x >= sx && x + w <= sx + sw + 0.5, "{key} fits the rail");
+        }
+        rt.click("rail-reviews");
+        settle(&mut rt);
+        assert!(host_cmds(&rt).contains(&UiCommand::RunCommand(CommandId::OpenReviews)));
+        assert_eq!(view(&rt).tab, GitWorkbenchTab::Reviews);
+        assert!(rt.find("git-workbench").is_some());
     }
 }

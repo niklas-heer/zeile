@@ -363,6 +363,21 @@ lucide!(
     r#"<path d="m16 18 6-6-6-6"/><path d="m8 6-6 6 6 6"/>"#
 );
 lucide!(
+    GIT_PULL_REQUEST,
+    "git-pull-request",
+    r#"<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><path d="M6 9v12"/>"#
+);
+lucide!(
+    GIT_MERGE,
+    "git-merge",
+    r#"<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M6 21V9a9 9 0 0 0 9 9"/>"#
+);
+lucide!(
+    MESSAGE_SQUARE,
+    "message-square",
+    r#"<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>"#
+);
+lucide!(
     TYPE_FACE,
     "typeface",
     r#"<path d="M4 7V4h16v3"/><path d="M9 20h6"/><path d="M12 4v16"/>"#
@@ -444,6 +459,9 @@ const ICONS: &[(&str, &Icon)] = &[
     ("trash", &TRASH),
     ("code", &CODE),
     ("typeface", &TYPE_FACE),
+    ("git-pull-request", &GIT_PULL_REQUEST),
+    ("git-merge", &GIT_MERGE),
+    ("message-square", &MESSAGE_SQUARE),
 ];
 
 /// The icons plugins may name (`UiNode::icon`), as Wave 5A-2 defined them.

@@ -1,11 +1,14 @@
-//! The full-canvas Git Workbench: a keyboard-first status, log, branch, and stash view with a
-//! structured, hunk-by-hunk diff.
+//! The full-canvas Git Workbench: a keyboard-first status, log, branch, stash, and forge
+//! review view with a structured, syntax-highlighted, hunk-by-hunk diff.
 //!
-//! Top to bottom: a 44pt strip (branch, ahead/behind, `HEAD`, the four tabs, remote
+//! Top to bottom: a 44pt strip (branch, ahead/behind, `HEAD`, the five tabs, remote
 //! actions), the list (35%) beside the diff (65%) behind a 1pt hairline, and a 30pt keybar
-//! naming the keys of whatever has focus. The commit composer, prompts, and the keycap sheet
+//! naming the keys of whatever has focus. Diff lines carry Tree-sitter syntax colors and
+//! intraline emphasis on the exact changed words. The Reviews tab lists the forge's pull or
+//! merge requests and shows the selected one's summary, checks, and comments above its
+//! multi-file diff. The commit composer, review composers, prompts, and the keycap sheet
 //! float over it, frosted. [`git_key`] turns keys into [`GitWorkbenchCmd`]s; the host runs Git
-//! and hands back a fresh [`GitWorkbenchView`].
+//! and the forge CLI and hands back a fresh [`GitWorkbenchView`].
 
 use rune::tok::TextStyle;
 use rune::{Align, Color, El, ScrollSpec, Span, Transition, Tx, col, el, row, text};
@@ -13,8 +16,10 @@ use zeile_core::{KeyInput, LogicalKey};
 
 use crate::chrome::{keycap, keycaps};
 use crate::host::{
-    GitBranchView, GitCommitComposer, GitDiffHunkView, GitDiffLine, GitDiffLineKind, GitLogView,
-    GitPromptKind, GitPromptState, GitSectionKind, GitStashView, GitStatusItem, GitWorkbenchCmd,
+    GitBranchView, GitCheckOutcome, GitCommitComposer, GitCreateReviewComposer, GitDiffHunkView,
+    GitDiffLine, GitDiffLineKind, GitLogView, GitPromptKind, GitPromptState, GitReviewCheckView,
+    GitReviewCommentView, GitReviewDetailView, GitReviewFilter, GitReviewSummaryView,
+    GitSectionKind, GitStashView, GitStatusItem, GitSubmitReviewComposer, GitWorkbenchCmd,
     GitWorkbenchFocus, GitWorkbenchTab, GitWorkbenchView, UiCommand,
 };
 use crate::icons;
@@ -35,6 +40,14 @@ pub(crate) const DIFF_SCROLL: &str = "git-diff-scroll";
 const MAX_DIFF_LINES: usize = 3000;
 /// Ref badges shown on one log row before `+N`.
 const MAX_REF_BADGES: usize = 3;
+/// CI check pills shown on a review card before `+N`.
+const MAX_CHECK_PILLS: usize = 8;
+/// Latest comments shown on a review card.
+const MAX_CARD_COMMENTS: usize = 2;
+/// Description characters shown on a review card; the diff stays the star.
+const MAX_CARD_BODY_CHARS: usize = 600;
+/// Points the changed-word box reaches past its glyphs.
+const EMPHASIS_PAD: f32 = 1.0;
 
 fn git(cmd: GitWorkbenchCmd) -> UiCommand {
     UiCommand::Git(cmd)
@@ -47,6 +60,7 @@ pub(crate) fn row_key(tab: GitWorkbenchTab, i: usize) -> String {
         GitWorkbenchTab::Log => format!("git-log-{i}"),
         GitWorkbenchTab::Branches => format!("git-branch-{i}"),
         GitWorkbenchTab::Stashes => format!("git-stash-{i}"),
+        GitWorkbenchTab::Reviews => format!("git-review-{i}"),
     }
 }
 
@@ -61,8 +75,10 @@ pub(crate) fn hunk_key(index: usize) -> String {
 ///
 /// Magit and Lazygit muscle memory: `j`/`k` move, `TAB` switches between the list and the
 /// hunks, `s`/`u` stage and unstage (the file, or the hunk when the diff has focus), `S`/`U`
-/// all, `x` discards, `c` commits, `f` fetches, `F` pulls, `P` pushes, `1`-`4` switch tabs,
-/// `?` shows every key. While the composer or a prompt is open, keys type into it.
+/// all, `x` discards, `c` commits, `f` fetches, `F` pulls, `P` pushes, `1`-`5` switch tabs,
+/// `?` shows every key. On the Reviews tab `a` approves, `r` reviews, `o` checks out, `M`
+/// merges, `n` opens a new pull/merge request, `R` refreshes, and `[`/`]` cycle the filter.
+/// While the commit composer, a review composer, or a prompt is open, keys type into it.
 #[must_use]
 pub fn git_key(g: &GitWorkbenchView, key: KeyInput) -> Option<UiCommand> {
     if let Some(p) = &g.prompt {
@@ -70,6 +86,12 @@ pub fn git_key(g: &GitWorkbenchView, key: KeyInput) -> Option<UiCommand> {
     }
     if let Some(c) = &g.composer {
         return composer_key(c, key);
+    }
+    if let Some(c) = &g.create_review {
+        return create_review_key(c, key);
+    }
+    if let Some(c) = &g.submit_review {
+        return submit_review_key(c, key);
     }
     if key.ctrl || key.alt || key.super_key {
         return None;
@@ -89,12 +111,14 @@ pub fn git_key(g: &GitWorkbenchView, key: KeyInput) -> Option<UiCommand> {
     let last_hunk = hunk_at(g.diff_hunks.len().saturating_sub(1));
     let hunk = hunk_at(at);
     let status = g.tab == GitWorkbenchTab::Status;
+    let reviews = g.tab == GitWorkbenchTab::Reviews;
+    let review = g.selected_review().map(|r| r.number);
     let cmd = match key.key {
         LogicalKey::Escape if g.focus == GitWorkbenchFocus::Diff => {
             GitWorkbenchCmd::SetFocus(GitWorkbenchFocus::List)
         }
         LogicalKey::Escape | LogicalKey::Char('q') => GitWorkbenchCmd::Close,
-        LogicalKey::Char(c @ '1'..='4') => {
+        LogicalKey::Char(c @ '1'..='5') => {
             GitWorkbenchCmd::SwitchTab(GitWorkbenchTab::ALL[(c as usize) - ('1' as usize)])
         }
         LogicalKey::Tab => GitWorkbenchCmd::SetFocus(match g.focus {
@@ -140,6 +164,29 @@ pub fn git_key(g: &GitWorkbenchView, key: KeyInput) -> Option<UiCommand> {
             Some(_) => GitWorkbenchCmd::StageSelected,
             None => return None,
         },
+        LogicalKey::Char('n') if reviews => {
+            if !g.forge_ready {
+                return None;
+            }
+            GitWorkbenchCmd::OpenCreateReview
+        }
+        LogicalKey::Char('r') if reviews => GitWorkbenchCmd::OpenSubmitReview {
+            number: review?,
+            verdict: GitSubmitReviewComposer::COMMENT.to_owned(),
+        },
+        LogicalKey::Char('a') if reviews => GitWorkbenchCmd::ApproveReview(review?),
+        LogicalKey::Char('o') if reviews => GitWorkbenchCmd::CheckoutReview(review?),
+        LogicalKey::Char('M') if reviews => GitWorkbenchCmd::MergeReview {
+            number: review?,
+            squash: false,
+        },
+        LogicalKey::Char('R') if reviews => GitWorkbenchCmd::RefreshReviews,
+        LogicalKey::Char(']') if reviews => {
+            GitWorkbenchCmd::SetReviewFilter(g.review_filter.cycle(1))
+        }
+        LogicalKey::Char('[') if reviews => {
+            GitWorkbenchCmd::SetReviewFilter(g.review_filter.cycle(-1))
+        }
         LogicalKey::Char('S') => GitWorkbenchCmd::StageAll,
         LogicalKey::Char('U') => GitWorkbenchCmd::UnstageAll,
         LogicalKey::Char('c') => GitWorkbenchCmd::OpenCommitComposer,
@@ -158,6 +205,10 @@ pub fn git_key(g: &GitWorkbenchView, key: KeyInput) -> Option<UiCommand> {
                 _ => return None,
             },
             GitWorkbenchTab::Stashes => GitWorkbenchCmd::StashApply(g.selected_stash()?.index),
+            GitWorkbenchTab::Reviews => {
+                review?;
+                GitWorkbenchCmd::SetFocus(GitWorkbenchFocus::Diff)
+            }
         },
         LogicalKey::Char('a') if g.tab == GitWorkbenchTab::Stashes => {
             GitWorkbenchCmd::StashApply(g.selected_stash()?.index)
@@ -263,9 +314,113 @@ fn prompt_key(p: &GitPromptState, key: KeyInput) -> Option<UiCommand> {
     }
 }
 
-/// Committed IME text (dead keys, compose sequences, input methods) for the open composer or
-/// prompt. `None` when no text field is open: the caller drops the text so it never reaches
-/// the buffer underneath.
+/// The command that replaces field `field` of the new-review composer with `text`.
+fn create_review_edit(field: u8, text: String) -> UiCommand {
+    git(match field {
+        GitCreateReviewComposer::FIELD_BASE => GitWorkbenchCmd::CreateReviewBase(text),
+        GitCreateReviewComposer::FIELD_BODY => GitWorkbenchCmd::CreateReviewBody(text),
+        _ => GitWorkbenchCmd::CreateReviewTitle(text),
+    })
+}
+
+/// `text` as it may join field `field`: branch names never hold whitespace (typed as
+/// dashes), the title is one line, and the body keeps its line breaks.
+fn create_review_clean(field: u8, text: &str) -> String {
+    match field {
+        GitCreateReviewComposer::FIELD_BASE => text
+            .chars()
+            .map(|c| if c.is_whitespace() { '-' } else { c })
+            .collect(),
+        GitCreateReviewComposer::FIELD_BODY => text.to_owned(),
+        _ => text.replace(['\n', '\r'], " "),
+    }
+}
+
+/// Keys while the new-review composer is open: typing edits the focused field, `TAB` moves
+/// between title, base, and body, `M-d` toggles draft, `C-⏎` creates, `esc` cancels.
+fn create_review_key(c: &GitCreateReviewComposer, key: KeyInput) -> Option<UiCommand> {
+    let field = c.focus_field.min(GitCreateReviewComposer::FIELDS - 1);
+    let current = c.focused_text();
+    if (key.ctrl || key.super_key) && key.key == LogicalKey::Enter {
+        return Some(git(GitWorkbenchCmd::CreateReviewSubmit));
+    }
+    if key.alt && matches!(key.key, LogicalKey::Char('d' | 'D')) {
+        return Some(git(GitWorkbenchCmd::CreateReviewToggleDraft));
+    }
+    if key.ctrl && matches!(key.key, LogicalKey::Char('u' | 'U')) {
+        return Some(create_review_edit(field, String::new()));
+    }
+    if key.ctrl || key.alt || key.super_key {
+        return None;
+    }
+    let step = |by: i32| {
+        let n = i32::from(GitCreateReviewComposer::FIELDS);
+        let next = (i32::from(field) + by).rem_euclid(n);
+        Some(git(GitWorkbenchCmd::CreateReviewFocus(
+            u8::try_from(next).unwrap_or(0),
+        )))
+    };
+    match key.key {
+        LogicalKey::Escape => Some(git(GitWorkbenchCmd::CreateReviewCancel)),
+        LogicalKey::Tab if key.shift => step(-1),
+        LogicalKey::Tab => step(1),
+        LogicalKey::Enter if field != GitCreateReviewComposer::FIELD_BODY => step(1),
+        LogicalKey::Enter => Some(create_review_edit(field, format!("{current}\n"))),
+        LogicalKey::Backspace => {
+            let mut text = current.to_owned();
+            text.pop();
+            Some(create_review_edit(field, text))
+        }
+        _ => {
+            let ch = key.printable_char()?;
+            let typed = create_review_clean(field, &ch.to_string());
+            Some(create_review_edit(field, format!("{current}{typed}")))
+        }
+    }
+}
+
+/// Keys while the verdict composer is open: typing edits the body, `TAB` cycles the
+/// verdict (`M-a`, `M-r`, `M-c` pick one), `C-⏎` submits, `esc` cancels.
+fn submit_review_key(c: &GitSubmitReviewComposer, key: KeyInput) -> Option<UiCommand> {
+    let verdict = |v: &str| Some(git(GitWorkbenchCmd::SubmitReviewVerdict(v.to_owned())));
+    if (key.ctrl || key.super_key) && key.key == LogicalKey::Enter {
+        return Some(git(GitWorkbenchCmd::SubmitReviewSubmit));
+    }
+    if key.alt {
+        match key.key {
+            LogicalKey::Char('a' | 'A') => return verdict(GitSubmitReviewComposer::APPROVE),
+            LogicalKey::Char('r' | 'R') => {
+                return verdict(GitSubmitReviewComposer::REQUEST_CHANGES);
+            }
+            LogicalKey::Char('c' | 'C') => return verdict(GitSubmitReviewComposer::COMMENT),
+            _ => {}
+        }
+    }
+    if key.ctrl && matches!(key.key, LogicalKey::Char('u' | 'U')) {
+        return Some(git(GitWorkbenchCmd::SubmitReviewBody(String::new())));
+    }
+    if key.ctrl || key.alt || key.super_key {
+        return None;
+    }
+    let body = |text: String| Some(git(GitWorkbenchCmd::SubmitReviewBody(text)));
+    match key.key {
+        LogicalKey::Escape => Some(git(GitWorkbenchCmd::SubmitReviewCancel)),
+        LogicalKey::Tab => verdict(c.cycle_verdict(if key.shift { -1 } else { 1 })),
+        LogicalKey::Enter => body(format!("{}\n", c.body)),
+        LogicalKey::Backspace => {
+            let mut text = c.body.clone();
+            text.pop();
+            body(text)
+        }
+        _ => key
+            .printable_char()
+            .and_then(|ch| body(format!("{}{ch}", c.body))),
+    }
+}
+
+/// Committed IME text (dead keys, compose sequences, input methods) for the open composer,
+/// review composer, or prompt. `None` when no text field is open: the caller drops the text
+/// so it never reaches the buffer underneath.
 pub fn git_text(g: &GitWorkbenchView, text: &str) -> Option<UiCommand> {
     if text.is_empty() {
         return None;
@@ -286,12 +441,25 @@ pub fn git_text(g: &GitWorkbenchView, text: &str) -> Option<UiCommand> {
             p.input
         ))));
     }
-    let c = g.composer.as_ref()?;
-    Some(git(if c.focus_body {
-        GitWorkbenchCmd::ComposerBody(format!("{}{text}", c.body))
-    } else {
-        GitWorkbenchCmd::ComposerSubject(format!("{}{}", c.subject, text.replace('\n', " ")))
-    }))
+    if let Some(c) = &g.composer {
+        return Some(git(if c.focus_body {
+            GitWorkbenchCmd::ComposerBody(format!("{}{text}", c.body))
+        } else {
+            GitWorkbenchCmd::ComposerSubject(format!("{}{}", c.subject, text.replace('\n', " ")))
+        }));
+    }
+    if let Some(c) = &g.create_review {
+        let field = c.focus_field.min(GitCreateReviewComposer::FIELDS - 1);
+        return Some(create_review_edit(
+            field,
+            format!("{}{}", c.focused_text(), create_review_clean(field, text)),
+        ));
+    }
+    let c = g.submit_review.as_ref()?;
+    Some(git(GitWorkbenchCmd::SubmitReviewBody(format!(
+        "{}{text}",
+        c.body
+    ))))
 }
 
 // ----- The canvas --------------------------------------------------------------------------
@@ -322,16 +490,24 @@ pub(crate) fn git_workbench(s: &UiState, t: &Theme, g: &GitWorkbenchView) -> El 
                         .shrink_by(0.0)
                         .fill(t.hairline),
                 )
-                .child(diff_pane(t, m, g)),
+                .child(if g.tab == GitWorkbenchTab::Reviews {
+                    review_pane(t, m, g)
+                } else {
+                    diff_pane(t, m, g)
+                }),
         )
         .child(keybar(t, g));
     if g.show_help {
-        root = root.child(help_sheet(t));
+        root = root.child(help_sheet(t, g));
     }
     if let Some(c) = &g.composer {
         root = root.child(composer_modal(t, c));
     } else if let Some(p) = &g.prompt {
         root = root.child(prompt_modal(t, p));
+    } else if let Some(c) = &g.create_review {
+        root = root.child(create_review_modal(t, g, c));
+    } else if let Some(c) = &g.submit_review {
+        root = root.child(submit_review_modal(t, g, c));
     }
     root
 }
@@ -351,6 +527,7 @@ fn top_strip(t: &Theme, g: &GitWorkbenchView) -> El {
         .min_w(0.0)
         .gap(8.0)
         .center_y()
+        .clip_x()
         .child(
             el().size(26.0, 26.0)
                 .radius(7.0)
@@ -377,10 +554,9 @@ fn top_strip(t: &Theme, g: &GitWorkbenchView) -> El {
                 .key("git-head-pill")
                 .h(22.0)
                 .px(8.0)
-                .gap(7.0)
                 .radius(6.0)
                 .center_y()
-                .min_w(0.0)
+                .shrink_by(0.0)
                 .fill(t.raised)
                 .border(1.0, t.hairline)
                 .help(format!("HEAD {} {}", g.head_short, g.head_subject))
@@ -390,14 +566,6 @@ fn top_strip(t: &Theme, g: &GitWorkbenchView) -> El {
                         .color(t.caret)
                         .shrink_by(0.0)
                         .nowrap(),
-                )
-                .child(
-                    text(g.head_subject.clone())
-                        .font(TextStyle::new(11.5, 450.0))
-                        .color(t.muted)
-                        .min_w(0.0)
-                        .max_w(260.0)
-                        .truncate(),
                 ),
         );
     }
@@ -495,7 +663,7 @@ fn top_strip(t: &Theme, g: &GitWorkbenchView) -> El {
 fn ahead_behind(t: &Theme, g: &GitWorkbenchView) -> El {
     let tone = |n: u32, c: Color| if n > 0 { c } else { t.dim };
     let upstream = g.upstream.clone().unwrap_or_default();
-    let mut r = row()
+    row()
         .key("git-ahead-behind")
         .h(22.0)
         .px(8.0)
@@ -523,17 +691,7 @@ fn ahead_behind(t: &Theme, g: &GitWorkbenchView) -> El {
             text(format!("↓{}", g.behind))
                 .font(TextStyle::new(11.0, 650.0).mono())
                 .color(tone(g.behind, t.warning)),
-        );
-    if !upstream.is_empty() {
-        r = r.child(
-            text(upstream)
-                .font(TextStyle::new(11.0, 450.0))
-                .color(t.dim)
-                .max_w(140.0)
-                .truncate(),
-        );
-    }
-    r
+        )
 }
 
 /// One tab of the segmented control: its digit key, its title, and a count.
@@ -544,6 +702,12 @@ fn tab_segment(t: &Theme, g: &GitWorkbenchView, tab: GitWorkbenchTab) -> El {
         GitWorkbenchTab::Log => 0,
         GitWorkbenchTab::Branches => g.branches.iter().filter(|b| !b.is_remote).count(),
         GitWorkbenchTab::Stashes => g.stashes.len(),
+        GitWorkbenchTab::Reviews => g.reviews.len(),
+    };
+    let title = if tab == GitWorkbenchTab::Reviews {
+        g.reviews_title().to_owned()
+    } else {
+        tab.label().to_owned()
     };
     let mut seg = row()
         .key(format!("git-tab-{}", tab.label().to_ascii_lowercase()))
@@ -562,8 +726,8 @@ fn tab_segment(t: &Theme, g: &GitWorkbenchView, tab: GitWorkbenchTab) -> El {
             },
         )
         .hover_fill(if on { t.bg } else { t.float })
-        .label(tab.label())
-        .help(tab.label())
+        .label(title.clone())
+        .help(title.clone())
         .help_keys([tab.key().to_string()])
         .on_press(move |s: &mut UiState| s.host.command(git(GitWorkbenchCmd::SwitchTab(tab))))
         .child(
@@ -572,9 +736,14 @@ fn tab_segment(t: &Theme, g: &GitWorkbenchView, tab: GitWorkbenchTab) -> El {
                 .color(if on { t.accent } else { t.dim }),
         )
         .child(
-            text(tab.label())
+            text(title)
+                .key(format!(
+                    "git-tab-title-{}",
+                    tab.label().to_ascii_lowercase()
+                ))
                 .font(TextStyle::new(12.0, if on { 650.0 } else { 500.0 }))
-                .color(if on { t.text } else { t.muted }),
+                .color(if on { t.text } else { t.muted })
+                .nowrap(),
         );
     if count > 0 {
         seg = seg.child(
@@ -700,6 +869,12 @@ fn list_pane(s: &UiState, t: &Theme, g: &GitWorkbenchView) -> El {
         GitWorkbenchTab::Log => log_list(t, g),
         GitWorkbenchTab::Branches => branch_list(s, t, g),
         GitWorkbenchTab::Stashes => stash_list(s, t, g),
+        GitWorkbenchTab::Reviews => review_list(t, g),
+    };
+    let header = if g.tab == GitWorkbenchTab::Reviews {
+        review_list_header(t, g)
+    } else {
+        list_header(t, g)
     };
     col()
         .key("git-list")
@@ -708,7 +883,7 @@ fn list_pane(s: &UiState, t: &Theme, g: &GitWorkbenchView) -> El {
         .min_w(0.0)
         .h_full()
         .fill(t.chrome)
-        .child(list_header(t, g))
+        .child(header)
         .child(
             col()
                 .key(LIST_SCROLL)
@@ -744,6 +919,7 @@ fn list_header(t: &Theme, g: &GitWorkbenchView) -> El {
             ),
         ),
         GitWorkbenchTab::Stashes => ("Stashes", format!("{} saved", g.stashes.len())),
+        GitWorkbenchTab::Reviews => ("Reviews", format!("{} open", g.reviews.len())),
     };
     let focused = g.focus == GitWorkbenchFocus::List;
     let mut r = row()
@@ -1425,6 +1601,868 @@ fn stash_row(s: &UiState, t: &Theme, g: &GitWorkbenchView, i: usize, st: &GitSta
     r
 }
 
+// ----- Reviews -----------------------------------------------------------------------------
+
+/// The icon, tone, and word of a review's state: changes requested or CI failing (red),
+/// approved (green), waiting on reviewers or CI (amber), or simply open.
+fn review_status(t: &Theme, r: &GitReviewSummaryView) -> (&'static str, Color, &'static str) {
+    if r.ci_failed() {
+        ("alert", t.error, "CI failing")
+    } else if r.changes_requested() {
+        ("alert", t.error, "Changes requested")
+    } else if r.approved() {
+        ("check", t.success, "Approved")
+    } else if r.ci_pending() || r.review_decision.eq_ignore_ascii_case("review_required") {
+        ("clock", t.warning, "Waiting for review")
+    } else if r.draft {
+        ("circle-dot", t.dim, "Draft")
+    } else {
+        ("circle-dot", t.info, "Open")
+    }
+}
+
+/// `CI ✓`, `CI ✗`, or `CI ●` in the rollup's tone; nothing for a review without checks.
+fn ci_mark(t: &Theme, r: &GitReviewSummaryView) -> Option<(&'static str, Color)> {
+    if r.ci_failed() {
+        Some(("CI ✗", t.error))
+    } else if r.ci_passed() {
+        Some(("CI ✓", t.success))
+    } else if r.ci_pending() {
+        Some(("CI ●", t.warning))
+    } else {
+        None
+    }
+}
+
+/// The tone of a review verdict: green approves, red requests changes, accent comments.
+fn verdict_tone(t: &Theme, verdict: &str) -> Color {
+    match verdict {
+        GitSubmitReviewComposer::APPROVE => t.success,
+        GitSubmitReviewComposer::REQUEST_CHANGES => t.error,
+        _ => t.accent,
+    }
+}
+
+/// The key suffix of a filter pill.
+fn filter_slug(f: GitReviewFilter) -> &'static str {
+    match f {
+        GitReviewFilter::All => "all",
+        GitReviewFilter::Mine => "mine",
+        GitReviewFilter::ToReview => "to-review",
+        GitReviewFilter::CiFailed => "ci-failed",
+    }
+}
+
+/// A muted `·` between facts on one line.
+fn dot_sep(t: &Theme) -> El {
+    text("·")
+        .font(TextStyle::new(11.0, 700.0))
+        .color(t.dim)
+        .shrink_by(0.0)
+}
+
+/// A small `Draft` pill.
+fn draft_pill(t: &Theme, key: String) -> El {
+    el().key(key)
+        .px(6.0)
+        .h(16.0)
+        .radius(4.0)
+        .center()
+        .shrink_by(0.0)
+        .fill(t.float)
+        .border(1.0, t.hairline_strong)
+        .child(
+            text("Draft")
+                .font(TextStyle::new(9.5, 700.0))
+                .color(t.muted),
+        )
+}
+
+/// A branch name chip in `tone`.
+fn branch_chip(t: &Theme, key: String, name: &str, tone: Color) -> El {
+    row()
+        .key(key)
+        .h(20.0)
+        .px(7.0)
+        .gap(4.0)
+        .radius(5.0)
+        .center_y()
+        .shrink_by(0.0)
+        .fill(tone.alpha(0.12))
+        .border(1.0, tone.alpha(0.3))
+        .child(icons::glyph("git-branch", 10.0, tone))
+        .child(
+            text(name.to_owned())
+                .font(TextStyle::new(10.5, 600.0).mono())
+                .color(if tone == t.muted { t.text } else { tone })
+                .max_w(220.0)
+                .truncate_middle(),
+        )
+}
+
+/// A round initial for a login.
+fn avatar(t: &Theme, login: &str) -> El {
+    let initial = login
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect());
+    el().size(18.0, 18.0)
+        .radius(9.0)
+        .center()
+        .shrink_by(0.0)
+        .fill(t.accent_soft)
+        .child(
+            text(initial)
+                .font(TextStyle::new(9.5, 750.0))
+                .color(t.accent),
+        )
+}
+
+/// The forge and its CLI, with a green dot when signed in (amber when not).
+fn forge_badge(t: &Theme, g: &GitWorkbenchView) -> El {
+    let label = if g.forge_label.trim().is_empty() {
+        "No forge".to_owned()
+    } else {
+        g.forge_label.clone()
+    };
+    let tone = if g.forge_ready { t.success } else { t.warning };
+    let help = if g.forge_ready || g.forge_hint.trim().is_empty() {
+        label.clone()
+    } else {
+        g.forge_hint.clone()
+    };
+    row()
+        .key("git-forge-badge")
+        .h(20.0)
+        .px(7.0)
+        .gap(5.0)
+        .radius(10.0)
+        .center_y()
+        .shrink_by(0.0)
+        .fill(t.float)
+        .border(1.0, t.hairline_strong)
+        .help(help)
+        .child(el().size(6.0, 6.0).radius(3.0).fill(tone))
+        .child(
+            text(label)
+                .key("git-forge-label")
+                .font(TextStyle::new(10.5, 600.0))
+                .color(t.muted)
+                .max_w(140.0)
+                .truncate(),
+        )
+}
+
+/// The Reviews list's heading (the forge's noun, its count, the forge badge, and `+ New`)
+/// over the filter pills.
+fn review_list_header(t: &Theme, g: &GitWorkbenchView) -> El {
+    let focused = g.focus == GitWorkbenchFocus::List;
+    let mut top = row()
+        .key("git-list-header")
+        .w_full()
+        .h(34.0)
+        .shrink_by(0.0)
+        .pl(14.0)
+        .pr(8.0)
+        .gap(8.0)
+        .center_y()
+        .child(icons::glyph(
+            "git-pull-request",
+            13.0,
+            if focused { t.accent } else { t.muted },
+        ))
+        .child(
+            text(g.reviews_title().to_owned())
+                .key("git-reviews-title")
+                .font(TextStyle::new(12.5, 700.0))
+                .color(if focused { t.text } else { t.muted })
+                .shrink_by(0.0)
+                .nowrap(),
+        )
+        .child(
+            text(if g.forge_ready {
+                format!("{} open", g.reviews.len())
+            } else {
+                String::new()
+            })
+            .font(TextStyle::new(11.0, 450.0))
+            .color(t.dim)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+        )
+        .child(forge_badge(t, g));
+    if g.forge_ready {
+        top = top.child(small_button(
+            t,
+            "git-review-new".to_owned(),
+            "+ New",
+            Some("n"),
+            ButtonTone::Accent,
+            git(GitWorkbenchCmd::OpenCreateReview),
+        ));
+    }
+    let mut header = col()
+        .key("git-review-header")
+        .w_full()
+        .shrink_by(0.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
+        .child(top);
+    if g.forge_ready {
+        let mut filters = row()
+            .key("git-review-filters")
+            .w_full()
+            .h(32.0)
+            .px(10.0)
+            .pb(4.0)
+            .gap(4.0)
+            .center_y()
+            .clip_x();
+        for f in GitReviewFilter::ALL {
+            filters = filters.child(filter_pill(t, g, f));
+        }
+        header = header.child(filters);
+    }
+    header
+}
+
+/// One filter pill: its label and how many reviews it passes.
+fn filter_pill(t: &Theme, g: &GitWorkbenchView, f: GitReviewFilter) -> El {
+    let on = g.review_filter == f;
+    let n = g.reviews.iter().filter(|r| f.matches(r)).count();
+    let tone = if f == GitReviewFilter::CiFailed && n > 0 {
+        t.error
+    } else {
+        t.accent
+    };
+    let mut pill = row()
+        .key(format!("git-review-filter-{}", filter_slug(f)))
+        .h(22.0)
+        .px(9.0)
+        .gap(5.0)
+        .radius(11.0)
+        .center_y()
+        .shrink_by(0.0)
+        .fill(if on {
+            tone.alpha(0.16)
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if on {
+                tone.alpha(0.45)
+            } else {
+                t.hairline_strong
+            },
+        )
+        .hover_fill(if on { tone.alpha(0.16) } else { t.raised })
+        .press_scale(0.96)
+        .label(f.label())
+        .help(f.label())
+        .help_keys(["[", "]"])
+        .on_press(move |s: &mut UiState| s.host.command(git(GitWorkbenchCmd::SetReviewFilter(f))))
+        .child(
+            text(f.label())
+                .font(TextStyle::new(11.5, if on { 650.0 } else { 520.0 }))
+                .color(if on { tone } else { t.muted })
+                .nowrap(),
+        );
+    if n > 0 {
+        pill = pill.child(
+            text(n.to_string())
+                .font(TextStyle::new(10.0, 650.0))
+                .color(if on { tone } else { t.dim }),
+        );
+    }
+    motion::quick(pill)
+}
+
+fn review_list(t: &Theme, g: &GitWorkbenchView) -> El {
+    let mut c = col();
+    if !g.forge_ready {
+        let hint = if g.forge_hint.trim().is_empty() {
+            "Install gh, glab, or tea and sign in."
+        } else {
+            g.forge_hint.as_str()
+        };
+        return c.child(empty_state(
+            t,
+            "git-reviews-unavailable",
+            "git-pull-request",
+            "No forge connected",
+            hint,
+        ));
+    }
+    let shown: Vec<&GitReviewSummaryView> = g.filtered_reviews().collect();
+    if shown.is_empty() {
+        let noun = g.reviews_title().to_lowercase();
+        let (title, detail) = if g.reviews.is_empty() {
+            (
+                format!("No open {noun}"),
+                "Open one for this branch with n.".to_owned(),
+            )
+        } else {
+            (
+                format!("No {noun} match {}", g.review_filter.label()),
+                "Press [ or ] for another filter.".to_owned(),
+            )
+        };
+        return c.child(empty_state(
+            t,
+            "git-reviews-empty",
+            "git-pull-request",
+            &title,
+            &detail,
+        ));
+    }
+    for (i, r) in shown.into_iter().enumerate() {
+        c = c.child(review_row(t, g, i, r));
+    }
+    c
+}
+
+/// One review: its state icon, `#42 Title`, and `head → base · @author · +12 −3 · CI ✓`.
+fn review_row(t: &Theme, g: &GitWorkbenchView, i: usize, r: &GitReviewSummaryView) -> El {
+    let sel = i == g.selected_index;
+    let (icon, tone, state) = review_status(t, r);
+    let mut title = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(
+            text(format!("#{}", r.number))
+                .font(TextStyle::new(11.5, 650.0).mono())
+                .color(t.caret)
+                .shrink_by(0.0)
+                .nowrap(),
+        )
+        .child(
+            text(r.title.clone())
+                .key(format!("git-review-title-{i}"))
+                .font(TextStyle::new(12.5, if sel { 620.0 } else { 520.0 }))
+                .color(t.text)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
+    if r.draft {
+        title = title.child(draft_pill(t, format!("git-review-draft-{i}")));
+    }
+    let mut meta = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(
+            text(format!("{} → {}", r.head_branch, r.base_branch))
+                .font(TextStyle::new(11.0, 450.0))
+                .color(t.muted)
+                .min_w(0.0)
+                .truncate_middle(),
+        )
+        .child(dot_sep(t))
+        .child(
+            text(format!("@{}", r.author))
+                .font(TextStyle::new(11.0, 500.0))
+                .color(t.dim)
+                .shrink_by(0.0)
+                .max_w(120.0)
+                .truncate(),
+        );
+    if r.additions > 0 || r.deletions > 0 {
+        meta =
+            meta.child(dot_sep(t))
+                .children(line_counts(t, Some(r.additions), Some(r.deletions)));
+    }
+    if let Some((label, ci)) = ci_mark(t, r) {
+        meta = meta.child(dot_sep(t)).child(
+            text(label)
+                .key(format!("git-review-ci-{i}"))
+                .font(TextStyle::new(10.5, 650.0))
+                .color(ci)
+                .shrink_by(0.0)
+                .nowrap(),
+        );
+    }
+    if r.comments_count > 0 {
+        meta = meta.child(
+            row()
+                .gap(3.0)
+                .center_y()
+                .shrink_by(0.0)
+                .child(icons::glyph("message-square", 11.0, t.dim))
+                .child(
+                    text(r.comments_count.to_string())
+                        .font(TextStyle::new(10.5, 600.0))
+                        .color(t.dim),
+                ),
+        );
+    }
+    list_row(t, g, i, 50.0)
+        .label(format!("#{} {} ({state})", r.number, r.title))
+        .on_double_press(|s: &mut UiState| {
+            s.host
+                .command(git(GitWorkbenchCmd::SetFocus(GitWorkbenchFocus::Diff)));
+        })
+        .child(
+            el().key(format!("git-review-status-{i}"))
+                .size(22.0, 22.0)
+                .radius(11.0)
+                .center()
+                .shrink_by(0.0)
+                .fill(tone.alpha(0.13))
+                .child(icons::glyph(icon, 12.0, tone)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .w(0.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(title)
+                .child(meta),
+        )
+}
+
+/// `body` trimmed for a card: blank-line runs folded to one, at most `max` characters.
+fn card_excerpt(body: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut blank = false;
+    for line in body.trim().lines() {
+        let line = line.trim_end();
+        if line.trim().is_empty() {
+            blank = true;
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(if blank { "\n\n" } else { "\n" });
+        }
+        blank = false;
+        out.push_str(line);
+    }
+    if out.chars().count() > max {
+        let cut: String = out.chars().take(max).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        out
+    }
+}
+
+/// One CI check: its name and `✓`, `✗`, `●`, or `–` in its tone.
+fn check_pill(t: &Theme, i: usize, c: &GitReviewCheckView) -> El {
+    let (mark, tone) = match c.outcome() {
+        GitCheckOutcome::Passed => ("✓", t.success),
+        GitCheckOutcome::Failed => ("✗", t.error),
+        GitCheckOutcome::Running => ("●", t.warning),
+        GitCheckOutcome::Skipped => ("–", t.dim),
+    };
+    let state = if c.conclusion.is_empty() {
+        &c.status
+    } else {
+        &c.conclusion
+    };
+    row()
+        .key(format!("git-review-check-{i}"))
+        .h(20.0)
+        .px(7.0)
+        .gap(5.0)
+        .radius(10.0)
+        .center_y()
+        .shrink_by(0.0)
+        .fill(tone.alpha(0.12))
+        .border(1.0, tone.alpha(0.32))
+        .help(format!("{} · {state}", c.name))
+        .child(
+            text(c.name.clone())
+                .font(TextStyle::new(10.5, 600.0))
+                .color(t.text)
+                .max_w(160.0)
+                .truncate(),
+        )
+        .child(text(mark).font(TextStyle::new(10.5, 800.0)).color(tone))
+}
+
+/// One comment: who, when, where, and its first lines.
+fn comment_block(t: &Theme, k: usize, c: &GitReviewCommentView) -> El {
+    let mut head = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(avatar(t, &c.author))
+        .child(
+            text(format!("@{}", c.author))
+                .font(TextStyle::new(11.5, 650.0))
+                .color(t.text)
+                .shrink_by(0.0)
+                .max_w(160.0)
+                .truncate(),
+        )
+        .child(
+            text(c.created_at.clone())
+                .font(TextStyle::new(10.5, 450.0))
+                .color(t.dim)
+                .min_w(0.0)
+                .truncate(),
+        );
+    if let Some(loc) = c.location.as_deref().filter(|l| !l.is_empty()) {
+        head = head.child(el().grow(1.0)).child(
+            el().px(6.0)
+                .h(16.0)
+                .radius(4.0)
+                .center()
+                .shrink_by(0.0)
+                .fill(t.float)
+                .child(
+                    text(loc.to_owned())
+                        .font(TextStyle::new(10.0, 550.0).mono())
+                        .color(t.info)
+                        .max_w(220.0)
+                        .truncate_head(),
+                ),
+        );
+    }
+    col()
+        .key(format!("git-review-comment-{k}"))
+        .w_full()
+        .gap(5.0)
+        .padding(9.0)
+        .radius(8.0)
+        .fill(t.bg)
+        .border(1.0, t.hairline)
+        .child(head)
+        .child(
+            text(card_excerpt(&c.body, 400))
+                .font(TextStyle::new(12.0, 420.0))
+                .color(t.text)
+                .wrap()
+                .max_lines(3)
+                .w_full(),
+        )
+}
+
+/// The summary card above a review's diff: `#42 Title`, who and which branches, the quick
+/// actions, CI checks, a capped description, and the latest comments.
+fn review_card(t: &Theme, r: &GitReviewSummaryView, detail: Option<&GitReviewDetailView>) -> El {
+    let number = r.number;
+    let (icon, tone, state) = review_status(t, r);
+    let mut title_row = row()
+        .w_full()
+        .gap(7.0)
+        .items_start()
+        .child(
+            text(format!("#{number}"))
+                .key("git-review-card-number")
+                .font(TextStyle::new(15.0, 700.0).mono())
+                .color(t.caret)
+                .shrink_by(0.0)
+                .nowrap(),
+        )
+        .child(
+            text(r.title.clone())
+                .key("git-review-card-title")
+                .font(TextStyle::new(15.0, 700.0))
+                .color(t.text)
+                .grow(1.0)
+                .min_w(0.0)
+                .max_lines(2),
+        );
+    if r.draft {
+        title_row = title_row.child(draft_pill(t, "git-review-card-draft".to_owned()));
+    }
+    let heading = row()
+        .w_full()
+        .gap(10.0)
+        .items_start()
+        .child(
+            el().size(28.0, 28.0)
+                .radius(8.0)
+                .center()
+                .shrink_by(0.0)
+                .fill(tone.alpha(0.14))
+                .child(icons::glyph(icon, 15.0, tone)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .w(0.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(title_row)
+                .child(
+                    text(state)
+                        .key("git-review-card-state")
+                        .font(TextStyle::new(11.0, 650.0))
+                        .color(tone),
+                ),
+        );
+    let mut who = row()
+        .key("git-review-card-meta")
+        .w_full()
+        .gap(7.0)
+        .center_y()
+        .flex_wrap()
+        .child(avatar(t, &r.author))
+        .child(
+            text(format!("@{}", r.author))
+                .font(TextStyle::new(12.0, 600.0))
+                .color(t.text)
+                .shrink_by(0.0)
+                .nowrap(),
+        )
+        .child(
+            text("wants to merge")
+                .font(TextStyle::new(11.5, 450.0))
+                .color(t.dim)
+                .shrink_by(0.0)
+                .nowrap(),
+        )
+        .child(branch_chip(
+            t,
+            "git-review-card-head".to_owned(),
+            &r.head_branch,
+            t.accent,
+        ))
+        .child(
+            text("→")
+                .font(TextStyle::new(12.0, 600.0))
+                .color(t.dim)
+                .shrink_by(0.0),
+        )
+        .child(branch_chip(
+            t,
+            "git-review-card-base".to_owned(),
+            &r.base_branch,
+            t.muted,
+        ));
+    if !r.updated_at.is_empty() {
+        who = who.child(dot_sep(t)).child(
+            text(r.updated_at.clone())
+                .font(TextStyle::new(11.0, 450.0))
+                .color(t.dim)
+                .shrink_by(0.0)
+                .nowrap(),
+        );
+    }
+    let mut actions = row()
+        .key("git-review-actions")
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(small_button(
+            t,
+            "git-review-approve".to_owned(),
+            "Approve",
+            Some("a"),
+            ButtonTone::Success,
+            git(GitWorkbenchCmd::ApproveReview(number)),
+        ))
+        .child(small_button(
+            t,
+            "git-review-review".to_owned(),
+            "Review",
+            Some("r"),
+            ButtonTone::Quiet,
+            git(GitWorkbenchCmd::OpenSubmitReview {
+                number,
+                verdict: GitSubmitReviewComposer::COMMENT.to_owned(),
+            }),
+        ))
+        .child(small_button(
+            t,
+            "git-review-checkout".to_owned(),
+            "Checkout",
+            Some("o"),
+            ButtonTone::Quiet,
+            git(GitWorkbenchCmd::CheckoutReview(number)),
+        ))
+        .child(small_button(
+            t,
+            "git-review-merge".to_owned(),
+            "Merge",
+            Some("M"),
+            ButtonTone::Accent,
+            git(GitWorkbenchCmd::MergeReview {
+                number,
+                squash: false,
+            }),
+        ))
+        .child(el().grow(1.0));
+    if r.additions > 0 || r.deletions > 0 {
+        actions = actions.children(line_counts(t, Some(r.additions), Some(r.deletions)));
+    }
+    let mut card = col()
+        .key("git-review-card")
+        .w_full()
+        .radius(10.0)
+        .padding(14.0)
+        .gap(11.0)
+        .fill(t.chrome)
+        .border(1.0, t.hairline)
+        .child(heading)
+        .child(who)
+        .child(actions);
+    let mut checks = row()
+        .key("git-review-checks")
+        .w_full()
+        .gap(5.0)
+        .center_y()
+        .flex_wrap();
+    let mut any_check = false;
+    match detail {
+        Some(d) if !d.checks.is_empty() => {
+            for (i, c) in d.checks.iter().take(MAX_CHECK_PILLS).enumerate() {
+                checks = checks.child(check_pill(t, i, c));
+            }
+            if d.checks.len() > MAX_CHECK_PILLS {
+                checks = checks.child(
+                    text(format!("+{}", d.checks.len() - MAX_CHECK_PILLS))
+                        .font(TextStyle::new(10.5, 600.0))
+                        .color(t.dim),
+                );
+            }
+            any_check = true;
+        }
+        _ => {
+            if let Some((label, ci)) = ci_mark(t, r) {
+                checks = checks.child(
+                    el().px(7.0)
+                        .h(20.0)
+                        .radius(10.0)
+                        .center()
+                        .shrink_by(0.0)
+                        .fill(ci.alpha(0.12))
+                        .border(1.0, ci.alpha(0.32))
+                        .child(text(label).font(TextStyle::new(10.5, 650.0)).color(ci)),
+                );
+                any_check = true;
+            }
+        }
+    }
+    if any_check {
+        card = card.child(checks);
+    }
+    let Some(d) = detail else {
+        return card.child(
+            text("Loading description, checks, and comments…")
+                .key("git-review-loading")
+                .font(TextStyle::new(11.5, 450.0))
+                .color(t.dim),
+        );
+    };
+    let body = card_excerpt(&d.body, MAX_CARD_BODY_CHARS);
+    card = card.child(
+        text(if body.is_empty() {
+            "No description provided.".to_owned()
+        } else {
+            body
+        })
+        .key("git-review-body")
+        .font(TextStyle::new(12.5, 420.0))
+        .color(if d.body.trim().is_empty() {
+            t.dim
+        } else {
+            t.muted
+        })
+        .wrap()
+        .max_lines(4)
+        .w_full(),
+    );
+    if !d.comments.is_empty() {
+        let skip = d.comments.len().saturating_sub(MAX_CARD_COMMENTS);
+        let n = d.comments.len();
+        let mut list = col().key("git-review-comments").w_full().gap(7.0).child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(icons::glyph("message-square", 12.0, t.dim))
+                .child(
+                    text(if skip > 0 {
+                        format!("LATEST COMMENTS · {n}")
+                    } else if n == 1 {
+                        "1 COMMENT".to_owned()
+                    } else {
+                        format!("{n} COMMENTS")
+                    })
+                    .font(TextStyle::new(10.5, 750.0))
+                    .color(t.dim),
+                ),
+        );
+        for (k, c) in d.comments.iter().enumerate().skip(skip) {
+            list = list.child(comment_block(t, k, c));
+        }
+        card = card.child(list);
+    }
+    card
+}
+
+/// The Reviews tab's right column: the selected review's summary card over its
+/// syntax-highlighted multi-file diff.
+fn review_pane(t: &Theme, m: CodeMetrics, g: &GitWorkbenchView) -> El {
+    let dm = DiffMetrics::new(m);
+    let body = if !g.forge_ready {
+        empty_state(
+            t,
+            "git-review-empty",
+            "git-pull-request",
+            "Reviews live on your forge",
+            "Pull and merge requests show here once a forge CLI is installed and signed in.",
+        )
+    } else if let Some(r) = g.selected_review() {
+        let detail = g.selected_review_detail();
+        let mut content = col()
+            .w_full()
+            .padding(14.0)
+            .gap(12.0)
+            .child(review_card(t, r, detail));
+        content = if g.diff_binary {
+            content.child(empty_state(
+                t,
+                "git-diff-binary",
+                "file",
+                "Binary changes",
+                "There is no text diff to show.",
+            ))
+        } else if g.diff_hunks.is_empty() {
+            let (title, d) = if detail.is_none() || g.busy.is_some() {
+                (
+                    "Loading changes…",
+                    "The diff shows as soon as the forge answers.",
+                )
+            } else {
+                ("No changes", "This review changes no text.")
+            };
+            content.child(empty_state(t, "git-diff-empty", "git-commit", title, d))
+        } else {
+            content.child(hunk_cards(t, dm, g))
+        };
+        col()
+            .key(DIFF_SCROLL)
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(content)
+    } else {
+        let noun = g.review_noun_singular().to_lowercase();
+        empty_state(
+            t,
+            "git-review-empty",
+            "git-pull-request",
+            &format!("Pick a {noun}"),
+            "Its summary, checks, comments, and changes show here.",
+        )
+    };
+    col()
+        .key("git-diff")
+        .grow(65.0)
+        .w(0.0)
+        .min_w(0.0)
+        .h_full()
+        .fill(t.bg)
+        .child(diff_header(t, g))
+        .child(body)
+}
+
 // ----- Buttons -----------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1543,31 +2581,13 @@ fn diff_pane(t: &Theme, m: CodeMetrics, g: &GitWorkbenchView) -> El {
         };
         empty_state(t, "git-diff-empty", "git-commit", title, detail)
     } else {
-        let mut budget = MAX_DIFF_LINES;
-        let mut cards = col().w_full().padding(14.0).gap(12.0);
-        let mut hidden = 0usize;
-        for h in &g.diff_hunks {
-            if budget == 0 {
-                hidden += h.lines.len();
-                continue;
-            }
-            cards = cards.child(hunk_card(t, dm, g, h, &mut budget));
-        }
-        if hidden > 0 {
-            cards = cards.child(
-                text(format!("{hidden} more lines not shown"))
-                    .key("git-diff-more")
-                    .font(TextStyle::new(11.5, 500.0))
-                    .color(t.dim),
-            );
-        }
         col()
             .key(DIFF_SCROLL)
             .w_full()
             .grow(1.0)
             .min_h(0.0)
             .scroll(ScrollSpec::default())
-            .child(cards)
+            .child(hunk_cards(t, dm, g).padding(14.0))
     };
     col()
         .key("git-diff")
@@ -1580,11 +2600,101 @@ fn diff_pane(t: &Theme, m: CodeMetrics, g: &GitWorkbenchView) -> El {
         .child(body)
 }
 
+/// Every hunk card in order, a file banner wherever the file changes, and a note for the
+/// lines past [`MAX_DIFF_LINES`].
+fn hunk_cards(t: &Theme, dm: DiffMetrics, g: &GitWorkbenchView) -> El {
+    let mut budget = MAX_DIFF_LINES;
+    let mut cards = col().w_full().gap(12.0);
+    let mut hidden = 0usize;
+    let mut last_file: Option<&str> = None;
+    for (at, h) in g.diff_hunks.iter().enumerate() {
+        if budget == 0 {
+            hidden += h.lines.len();
+            continue;
+        }
+        if let Some(path) = h.file_path.as_deref()
+            && last_file != Some(path)
+        {
+            last_file = Some(path);
+            cards = cards.child(file_banner(t, g, at, path));
+        }
+        cards = cards.child(hunk_card(t, dm, g, h, &mut budget));
+    }
+    if hidden > 0 {
+        cards = cards.child(
+            text(format!("{hidden} more lines not shown"))
+                .key("git-diff-more")
+                .font(TextStyle::new(11.5, 500.0))
+                .color(t.dim),
+        );
+    }
+    cards
+}
+
+/// The divider that opens a file's hunks in a multi-file diff: its icon, name, folder, and
+/// the lines the run of hunks from `at` adds and removes.
+fn file_banner(t: &Theme, g: &GitWorkbenchView, at: usize, path: &str) -> El {
+    let (dir, name) = split_path(path);
+    let icon_name = icons::file_icon(path);
+    let (added, removed) = g.diff_hunks[at..]
+        .iter()
+        .take_while(|h| h.file_path.as_deref() == Some(path))
+        .fold((0, 0), |(a, r), h| (a + h.added, r + h.removed));
+    let hunks = g.diff_hunks[at..]
+        .iter()
+        .take_while(|h| h.file_path.as_deref() == Some(path))
+        .count();
+    row()
+        .key(format!("git-file-banner-{at}"))
+        .w_full()
+        .h(30.0)
+        .mt(if at == 0 { 0.0 } else { 6.0 })
+        .px(10.0)
+        .gap(8.0)
+        .radius(8.0)
+        .center_y()
+        .shrink_by(0.0)
+        .fill(t.raised)
+        .border(1.0, t.hairline)
+        .label(path.to_owned())
+        .help(path.to_owned())
+        .child(icons::glyph(
+            icon_name,
+            13.0,
+            icons::file_tone(t, icon_name),
+        ))
+        .child(
+            text(name.to_owned())
+                .key(format!("git-file-banner-name-{at}"))
+                .font(TextStyle::new(12.5, 680.0))
+                .color(t.text)
+                .shrink_by(0.0)
+                .max_w(320.0)
+                .truncate_middle(),
+        )
+        .child(
+            text(dir.to_owned())
+                .font(TextStyle::new(11.5, 400.0))
+                .color(t.dim)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate_head(),
+        )
+        .children(line_counts(t, Some(added), Some(removed)))
+        .child(
+            text(format!("{hunks} hunk{}", if hunks == 1 { "" } else { "s" }))
+                .font(TextStyle::new(10.5, 450.0))
+                .color(t.dim)
+                .nowrap(),
+        )
+}
+
 /// The sticky header over the diff: what it shows, its totals, and file actions.
 fn diff_header(t: &Theme, g: &GitWorkbenchView) -> El {
     let focused = g.focus == GitWorkbenchFocus::Diff;
     let icon_name = match g.tab {
         GitWorkbenchTab::Log => "git-commit",
+        GitWorkbenchTab::Reviews => "git-pull-request",
         _ => icons::file_icon(&g.diff_title),
     };
     let added: usize = g.diff_hunks.iter().map(|h| h.added).sum();
@@ -1604,11 +2714,18 @@ fn diff_header(t: &Theme, g: &GitWorkbenchView) -> El {
             icons::file_tone(t, icon_name),
         ))
         .child(
-            text(if g.diff_title.is_empty() {
-                "Diff".to_owned()
-            } else {
-                g.diff_title.clone()
-            })
+            // A review's title is stale once no review is selected (or the forge left).
+            text(
+                if g.tab == GitWorkbenchTab::Reviews
+                    && (g.diff_title.is_empty() || g.selected_review().is_none())
+                {
+                    "Files changed".to_owned()
+                } else if !g.diff_title.is_empty() {
+                    g.diff_title.clone()
+                } else {
+                    "Diff".to_owned()
+                },
+            )
             .key("git-diff-title")
             .font(TextStyle::new(12.5, 650.0))
             .color(if focused { t.text } else { t.muted })
@@ -1632,6 +2749,21 @@ fn diff_header(t: &Theme, g: &GitWorkbenchView) -> El {
         );
     }
     r = r.child(el().grow(1.0));
+    if let Some(d) = g.selected_review_detail()
+        && d.files_count > 0
+    {
+        r = r.child(
+            text(format!(
+                "{} file{}",
+                d.files_count,
+                if d.files_count == 1 { "" } else { "s" }
+            ))
+            .key("git-diff-files")
+            .font(TextStyle::new(11.0, 550.0))
+            .color(t.muted)
+            .nowrap(),
+        );
+    }
     if !g.diff_hunks.is_empty() {
         r = r
             .children(line_counts(t, Some(added), Some(removed)))
@@ -1827,7 +2959,7 @@ fn diff_line(t: &Theme, dm: DiffMetrics, line: &GitDiffLine) -> El {
     let code = if line.text.is_empty() {
         " ".to_owned()
     } else {
-        line.text.replace('\t', "    ")
+        line.text.replace('\t', TAB_SPACES)
     };
     row()
         .w_full()
@@ -1847,7 +2979,9 @@ fn diff_line(t: &Theme, dm: DiffMetrics, line: &GitDiffLine) -> El {
         )
         .child(
             crate::metrics::apply_code_ligatures(
-                text(code.clone()).font(TextStyle::new(dm.font, 400.0).mono()),
+                text(code.clone())
+                    .font(TextStyle::new(dm.font, 400.0).mono())
+                    .spans(diff_line_spans(t, line, dm.font)),
                 code.len(),
                 dm.code.ligatures,
             )
@@ -1859,6 +2993,107 @@ fn diff_line(t: &Theme, dm: DiffMetrics, line: &GitDiffLine) -> El {
             .shrink_by(0.0)
             .nowrap(),
         )
+}
+
+/// What a tab draws as in diff text.
+const TAB_SPACES: &str = "    ";
+
+/// `i` moved down to the nearest char boundary of `s`, and never past its end.
+fn floor_boundary(s: &str, i: usize) -> usize {
+    let mut i = i.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// `i` moved up to the nearest char boundary of `s`, and never past its end.
+fn ceil_boundary(s: &str, i: usize) -> usize {
+    let mut i = i.min(s.len());
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+/// `r` clamped to char boundaries of `s` (start down, end up), or `None` when it is empty.
+fn clamp_range(s: &str, r: &std::ops::Range<usize>) -> Option<(usize, usize)> {
+    let start = floor_boundary(s, r.start);
+    let end = ceil_boundary(s, r.end);
+    (start < end).then_some((start, end))
+}
+
+/// A byte offset of a diff line's source text as an offset of its drawn text, where every
+/// tab before it widened to [`TAB_SPACES`].
+fn drawn_offset(tabs: &[usize], i: usize) -> usize {
+    i + tabs.partition_point(|&t| t < i) * (TAB_SPACES.len() - 1)
+}
+
+/// The box behind a changed word: a brighter tint of the line's own green or red wash.
+fn emphasis_bg(t: &Theme, kind: GitDiffLineKind) -> Option<Color> {
+    match kind {
+        GitDiffLineKind::Added => Some(t.success.alpha(if t.dark { 0.34 } else { 0.30 })),
+        GitDiffLineKind::Removed => Some(t.error.alpha(if t.dark { 0.36 } else { 0.26 })),
+        GitDiffLineKind::Context | GitDiffLineKind::Header => None,
+    }
+}
+
+/// The spans of one diff line's drawn text: its syntax faces in the theme's colors, with the
+/// changed words of an added or removed line boxed in a brighter tint of its wash. Spans never
+/// overlap (each glyph run takes one), so the text is cut at every syntax and emphasis edge
+/// and each piece carries both looks. Ranges are clamped to char boundaries first, so a
+/// malformed range from the host can never panic; offsets follow tabs widened to spaces.
+pub(crate) fn diff_line_spans(t: &Theme, line: &GitDiffLine, font: f32) -> Vec<Span> {
+    let src = line.text.as_str();
+    if line.kind == GitDiffLineKind::Header || src.is_empty() {
+        return Vec::new();
+    }
+    let runs: Vec<(usize, usize, zeile_display::DisplayFace)> = line
+        .runs
+        .iter()
+        .filter_map(|(r, face)| clamp_range(src, r).map(|(a, b)| (a, b, *face)))
+        .collect();
+    let bg = emphasis_bg(t, line.kind);
+    let emphasis: Vec<(usize, usize)> = if bg.is_some() {
+        line.emphasis
+            .iter()
+            .filter_map(|r| clamp_range(src, r))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if runs.is_empty() && emphasis.is_empty() {
+        return Vec::new();
+    }
+    let mut cuts: Vec<usize> = runs
+        .iter()
+        .flat_map(|&(a, b, _)| [a, b])
+        .chain(emphasis.iter().flat_map(|&(a, b)| [a, b]))
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let tabs: Vec<usize> = src.match_indices('\t').map(|(i, _)| i).collect();
+    let mut spans = Vec::new();
+    for w in cuts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        // Every range edge is a cut, so a range covers this piece whole or not at all; the
+        // later range wins where two overlap.
+        let face = runs
+            .iter()
+            .rev()
+            .find(|&&(start, end, _)| start <= a && b <= end)
+            .map(|&(.., face)| face);
+        let emphasized = emphasis.iter().any(|&(start, end)| start <= a && b <= end);
+        let (da, db) = (drawn_offset(&tabs, a), drawn_offset(&tabs, b));
+        let span = face.and_then(|f| t.face_span(f, da, db, font));
+        let span = match (span, bg.filter(|_| emphasized)) {
+            (Some(sp), Some(bg)) => Some(sp.bg(bg, EMPHASIS_PAD)),
+            (None, Some(bg)) => Some(Span::new(da, db).color(t.text).bg(bg, EMPHASIS_PAD)),
+            (sp, None) => sp,
+        };
+        spans.extend(span);
+    }
+    spans
 }
 
 // ----- Keybar and help ---------------------------------------------------------------------
@@ -1909,7 +3144,38 @@ fn keybar_pairs(g: &GitWorkbenchView) -> Vec<(&'static str, &'static str)> {
             ("d", "drop"),
             ("z", "stash"),
         ],
+        (GitWorkbenchTab::Reviews, _) if !g.forge_ready => {
+            vec![
+                ("R", "refresh"),
+                ("1 2 3 4", "other tabs"),
+                ("?", "all keys"),
+            ]
+        }
+        (GitWorkbenchTab::Reviews, false) => vec![
+            ("j k", "move"),
+            ("⏎", "diff"),
+            ("a", "approve"),
+            ("r", "review"),
+            ("o", "checkout"),
+            ("M", "merge"),
+            ("n", "new"),
+            ("[ ]", "filter"),
+            ("R", "refresh"),
+            ("?", "all keys"),
+        ],
+        (GitWorkbenchTab::Reviews, true) => vec![
+            ("j k", "hunk"),
+            ("TAB", "list"),
+            ("a", "approve"),
+            ("r", "review"),
+            ("o", "checkout"),
+            ("M", "merge"),
+            ("?", "all keys"),
+        ],
     };
+    if g.tab == GitWorkbenchTab::Reviews {
+        return pairs;
+    }
     pairs.extend([
         ("f", "fetch"),
         ("F", "pull"),
@@ -1954,15 +3220,18 @@ fn key_pair(t: &Theme, keys: &str, label: &str, key: &str) -> El {
         )
 }
 
+/// A titled group of `(keys, what they do)` on the keycap sheet.
+type HelpGroup = (&'static str, &'static [(&'static str, &'static str)]);
+
 /// Every key, grouped, as a frosted transient sheet.
-const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
+const HELP_GROUPS: &[HelpGroup] = &[
     (
         "Navigate",
         &[
             ("j k", "next / previous"),
             ("g G", "first / last"),
             ("TAB", "list ⇄ hunks"),
-            ("1 2 3 4", "status, log, branches, stashes"),
+            ("1 … 5", "switch tab"),
             ("⏎ o", "open or check out"),
             ("esc q", "close"),
         ],
@@ -2001,9 +3270,63 @@ const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
-fn help_sheet(t: &Theme) -> El {
+/// The keycap sheet on the Reviews tab: review actions and the composers' keys in place of
+/// staging.
+const REVIEW_HELP_GROUPS: &[HelpGroup] = &[
+    (
+        "Navigate",
+        &[
+            ("j k", "next / previous"),
+            ("g G", "first / last"),
+            ("TAB", "list ⇄ diff"),
+            ("1 … 5", "switch tab"),
+            ("⏎", "open the diff"),
+            ("esc q", "close"),
+        ],
+    ),
+    (
+        "Reviews",
+        &[
+            ("a", "approve"),
+            ("r", "review with a verdict"),
+            ("o", "check out locally"),
+            ("M", "merge"),
+            ("n", "new pull / merge request"),
+            ("R", "refresh"),
+            ("[ ]", "previous / next filter"),
+        ],
+    ),
+    (
+        "Composers",
+        &[
+            ("C-⏎", "create / submit"),
+            ("TAB", "next field / verdict"),
+            ("M-d", "toggle draft"),
+            ("M-a M-r M-c", "pick a verdict"),
+            ("C-u", "clear the field"),
+            ("esc", "cancel"),
+        ],
+    ),
+    (
+        "Commit & remote",
+        &[
+            ("c", "commit"),
+            ("f", "fetch"),
+            ("F", "pull"),
+            ("P", "push"),
+            ("?", "this sheet"),
+        ],
+    ),
+];
+
+fn help_sheet(t: &Theme, g: &GitWorkbenchView) -> El {
+    let (groups, title) = if g.tab == GitWorkbenchTab::Reviews {
+        (REVIEW_HELP_GROUPS, format!("{} keys", g.reviews_title()))
+    } else {
+        (HELP_GROUPS, "Git Workbench keys".to_owned())
+    };
     let mut grid = row().w_full().gap(22.0).items_start();
-    for (title, keys) in HELP_GROUPS {
+    for (title, keys) in groups {
         let mut c = col().grow(1.0).w(0.0).min_w(0.0).gap(7.0).child(
             text(title.to_ascii_uppercase())
                 .font(TextStyle::new(10.5, 750.0))
@@ -2036,7 +3359,8 @@ fn help_sheet(t: &Theme) -> El {
                 .center_y()
                 .child(icons::glyph("keyboard", 15.0, t.accent))
                 .child(
-                    text("Git Workbench keys")
+                    text(title)
+                        .key("git-help-title")
                         .font(TextStyle::new(14.0, 700.0))
                         .color(t.text),
                 )
@@ -2238,51 +3562,15 @@ fn composer_modal(t: &Theme, c: &GitCommitComposer) -> El {
         !c.focus_body,
         Some(git(GitWorkbenchCmd::ComposerFocusBody(false))),
     );
-    let body_text = if c.body.is_empty() && !c.focus_body {
-        text("Why this change? (optional)")
-            .font(TextStyle::new(12.5, 400.0))
-            .color(t.dim)
-    } else {
-        let shown = if c.focus_body {
-            format!("{}▏", c.body)
-        } else {
-            c.body.clone()
-        };
-        let caret_at = c.body.len();
-        let mut e = text(shown)
-            .font(TextStyle::new(12.5, 450.0).mono())
-            .color(t.text)
-            .wrap()
-            .w_full();
-        if c.focus_body {
-            e = e.spans(vec![
-                Span::new(caret_at, caret_at + '▏'.len_utf8())
-                    .color(t.caret)
-                    .weight(800.0),
-            ]);
-        }
-        e
-    };
-    let body = col()
-        .key("git-composer-body")
-        .w_full()
-        .min_h(110.0)
-        .padding(11.0)
-        .radius(8.0)
-        .fill(t.bg)
-        .border(
-            if c.focus_body { 1.5 } else { 1.0 },
-            if c.focus_body {
-                t.accent.alpha(0.75)
-            } else {
-                t.hairline_strong
-            },
-        )
-        .on_press(|s: &mut UiState| {
-            s.host
-                .command(git(GitWorkbenchCmd::ComposerFocusBody(true)))
-        })
-        .child(body_text);
+    let body = text_area(
+        t,
+        "git-composer-body",
+        &c.body,
+        "Why this change? (optional)",
+        c.focus_body,
+        110.0,
+        Some(git(GitWorkbenchCmd::ComposerFocusBody(true))),
+    );
     let amend = row()
         .key("git-composer-amend")
         .gap(8.0)
@@ -2365,6 +3653,454 @@ fn composer_modal(t: &Theme, c: &GitCommitComposer) -> El {
         );
     modal_scrim(t, "git-composer-scrim", None)
         .pt(90.0)
+        .child(card)
+}
+
+/// A multi-line text field: its text in mono (or a placeholder) with an amber caret glyph at
+/// the end while focused.
+fn text_area(
+    t: &Theme,
+    key: &str,
+    value: &str,
+    placeholder: &str,
+    focused: bool,
+    min_h: f32,
+    on_focus: Option<UiCommand>,
+) -> El {
+    let content = if value.is_empty() && !focused {
+        text(placeholder.to_owned())
+            .font(TextStyle::new(12.5, 400.0))
+            .color(t.dim)
+    } else {
+        let shown = if focused {
+            format!("{value}▏")
+        } else {
+            value.to_owned()
+        };
+        let caret_at = value.len();
+        let mut e = text(shown)
+            .font(TextStyle::new(12.5, 450.0).mono())
+            .color(t.text)
+            .wrap()
+            .w_full();
+        if focused {
+            e = e.spans(vec![
+                Span::new(caret_at, caret_at + '▏'.len_utf8())
+                    .color(t.caret)
+                    .weight(800.0),
+            ]);
+        }
+        e
+    };
+    let mut area = col()
+        .key(key.to_owned())
+        .w_full()
+        .min_h(min_h)
+        .padding(11.0)
+        .radius(8.0)
+        .fill(t.bg)
+        .border(
+            if focused { 1.5 } else { 1.0 },
+            if focused {
+                t.accent.alpha(0.75)
+            } else {
+                t.hairline_strong
+            },
+        );
+    if let Some(cmd) = on_focus {
+        area = area.on_press(move |s: &mut UiState| s.host.command(cmd.clone()));
+    }
+    area.child(content)
+}
+
+/// How a composer's main action looks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ActionLook {
+    /// It may not run yet: raised and dim, presses do nothing.
+    Disabled,
+    /// Filled with the tone.
+    Solid(Color),
+    /// A tint of the tone, with the tone for its label.
+    Tinted(Color),
+}
+
+impl ActionLook {
+    /// `look` when `enabled`, [`Self::Disabled`] otherwise.
+    fn when(enabled: bool, look: Self) -> Self {
+        if enabled { look } else { Self::Disabled }
+    }
+}
+
+/// A composer's main action: its label and keycaps, dimmed while it may not run.
+fn modal_action(
+    t: &Theme,
+    key: &str,
+    label: &str,
+    keys: &str,
+    look: ActionLook,
+    cmd: UiCommand,
+) -> El {
+    let enabled = look != ActionLook::Disabled;
+    let (fill, border, fg) = match look {
+        ActionLook::Disabled => (t.raised, t.hairline_strong, t.dim),
+        ActionLook::Solid(tone) => (tone, tone, t.on_accent),
+        ActionLook::Tinted(tone) => (tone.alpha(0.18), tone.alpha(0.55), tone),
+    };
+    row()
+        .key(key.to_owned())
+        .h(30.0)
+        .pl(12.0)
+        .pr(6.0)
+        .gap(8.0)
+        .radius(8.0)
+        .center_y()
+        .shrink_by(0.0)
+        .fill(fill)
+        .border(1.0, border)
+        .press_scale(0.96)
+        .label(label.to_owned())
+        .on_press(move |s: &mut UiState| {
+            if enabled {
+                s.host.command(cmd.clone());
+            }
+        })
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(12.5, 700.0))
+                .color(fg)
+                .nowrap(),
+        )
+        .child(keycaps(t, keys, &format!("{key}-keys")))
+}
+
+/// A composer's Cancel button with its `esc` keycap.
+fn modal_cancel(t: &Theme, key: &str, cmd: UiCommand) -> El {
+    row()
+        .key(key.to_owned())
+        .h(30.0)
+        .pl(12.0)
+        .pr(6.0)
+        .gap(8.0)
+        .radius(8.0)
+        .center_y()
+        .shrink_by(0.0)
+        .fill(t.raised)
+        .border(1.0, t.hairline_strong)
+        .press_scale(0.96)
+        .label("Cancel")
+        .on_press(move |s: &mut UiState| s.host.command(cmd.clone()))
+        .child(
+            text("Cancel")
+                .font(TextStyle::new(12.5, 600.0))
+                .color(t.text),
+        )
+        .child(keycap(t, "esc"))
+}
+
+/// A field label over a composer input, with an optional keycap hint at the right.
+fn field_label(t: &Theme, label: &'static str, hint: Option<&'static str>) -> El {
+    let mut r = row()
+        .w_full()
+        .center_y()
+        .child(text(label).font(TextStyle::new(11.0, 650.0)).color(t.muted));
+    if let Some(h) = hint {
+        r = r
+            .child(el().grow(1.0))
+            .child(text(h).font(TextStyle::new(10.5, 500.0)).color(t.dim));
+    }
+    r
+}
+
+/// The new pull/merge request composer: title, base branch, description, draft toggle.
+fn create_review_modal(t: &Theme, g: &GitWorkbenchView, c: &GitCreateReviewComposer) -> El {
+    let field = c.focus_field.min(GitCreateReviewComposer::FIELDS - 1);
+    let head = if g.branch.is_empty() {
+        "HEAD".to_owned()
+    } else {
+        g.branch.clone()
+    };
+    let base_shown = if c.base.trim().is_empty() {
+        "default branch".to_owned()
+    } else {
+        c.base.trim().to_owned()
+    };
+    let header = row()
+        .w_full()
+        .gap(9.0)
+        .center_y()
+        .child(
+            el().size(26.0, 26.0)
+                .radius(7.0)
+                .center()
+                .shrink_by(0.0)
+                .fill(t.accent_soft)
+                .child(icons::glyph("git-pull-request", 14.0, t.accent)),
+        )
+        .child(
+            text(format!("New {}", g.review_noun_singular()))
+                .key("git-create-review-heading")
+                .font(TextStyle::new(15.0, 700.0))
+                .color(t.text)
+                .shrink_by(0.0)
+                .nowrap(),
+        )
+        .child(el().grow(1.0))
+        .child(
+            row()
+                .key("git-create-review-flow")
+                .gap(5.0)
+                .center_y()
+                .min_w(0.0)
+                .child(branch_chip(
+                    t,
+                    "git-create-review-head".to_owned(),
+                    &head,
+                    t.accent,
+                ))
+                .child(
+                    text("→")
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(t.dim)
+                        .shrink_by(0.0),
+                )
+                .child(branch_chip(
+                    t,
+                    "git-create-review-into".to_owned(),
+                    &base_shown,
+                    t.muted,
+                )),
+        );
+    let focus = |f: u8| Some(git(GitWorkbenchCmd::CreateReviewFocus(f)));
+    let title = line_field(
+        t,
+        "git-create-review-title",
+        &c.title,
+        "Summarize the change in one line",
+        field == GitCreateReviewComposer::FIELD_TITLE,
+        focus(GitCreateReviewComposer::FIELD_TITLE),
+    );
+    let base = line_field(
+        t,
+        "git-create-review-base",
+        &c.base,
+        "main (empty uses the forge's default)",
+        field == GitCreateReviewComposer::FIELD_BASE,
+        focus(GitCreateReviewComposer::FIELD_BASE),
+    );
+    let body = text_area(
+        t,
+        "git-create-review-body",
+        &c.body,
+        "What changes, and why? (optional)",
+        field == GitCreateReviewComposer::FIELD_BODY,
+        120.0,
+        focus(GitCreateReviewComposer::FIELD_BODY),
+    );
+    let draft = row()
+        .key("git-create-review-draft")
+        .gap(8.0)
+        .center_y()
+        .press_scale(0.97)
+        .label("Draft")
+        .help("Open it as a draft")
+        .help_keys(["M-d"])
+        .on_press(|s: &mut UiState| {
+            s.host
+                .command(git(GitWorkbenchCmd::CreateReviewToggleDraft))
+        })
+        .child(toggle_switch(t, c.draft))
+        .child(
+            text("Draft")
+                .font(TextStyle::new(12.0, 550.0))
+                .color(t.text),
+        );
+    let create = modal_action(
+        t,
+        "git-create-review-submit",
+        if c.draft { "Create draft" } else { "Create" },
+        "C-⏎",
+        ActionLook::when(c.can_submit(), ActionLook::Solid(t.accent)),
+        git(GitWorkbenchCmd::CreateReviewSubmit),
+    );
+    let card = frosted_card(t, "git-create-review", 600.0)
+        .padding(18.0)
+        .gap(10.0)
+        .child(header)
+        .child(field_label(t, "Title", Some("TAB next field")))
+        .child(title)
+        .child(field_label(t, "Base branch", None))
+        .child(base)
+        .child(field_label(t, "Description", None))
+        .child(body)
+        .child(
+            row()
+                .w_full()
+                .pt(4.0)
+                .gap(10.0)
+                .center_y()
+                .child(draft)
+                .child(el().grow(1.0))
+                .child(modal_cancel(
+                    t,
+                    "git-create-review-cancel",
+                    git(GitWorkbenchCmd::CreateReviewCancel),
+                ))
+                .child(create),
+        );
+    modal_scrim(t, "git-create-review-scrim", None)
+        .pt(80.0)
+        .child(card)
+}
+
+/// The verdict composer: a segmented Approve / Request changes / Comment control over the
+/// review's body.
+fn submit_review_modal(t: &Theme, g: &GitWorkbenchView, c: &GitSubmitReviewComposer) -> El {
+    let number = c.number;
+    let tone = verdict_tone(t, &c.verdict);
+    let title = g
+        .reviews
+        .iter()
+        .find(|r| r.number == number)
+        .map(|r| r.title.clone())
+        .unwrap_or_default();
+    let header = row()
+        .w_full()
+        .gap(9.0)
+        .center_y()
+        .child(
+            el().size(26.0, 26.0)
+                .radius(7.0)
+                .center()
+                .shrink_by(0.0)
+                .fill(tone.alpha(0.16))
+                .child(icons::glyph("pencil", 14.0, tone)),
+        )
+        .child(
+            text(format!("Review #{number}"))
+                .key("git-submit-review-heading")
+                .font(TextStyle::new(15.0, 700.0))
+                .color(t.text)
+                .shrink_by(0.0)
+                .nowrap(),
+        )
+        .child(
+            text(title)
+                .font(TextStyle::new(12.5, 450.0))
+                .color(t.muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
+    let mut verdicts = row()
+        .key("git-verdicts")
+        .w_full()
+        .gap(2.0)
+        .padding(2.0)
+        .radius(9.0)
+        .fill(t.raised);
+    for (v, label) in GitSubmitReviewComposer::VERDICTS {
+        let on = c.verdict == v;
+        let vt = verdict_tone(t, v);
+        let (icon, keys) = match v {
+            GitSubmitReviewComposer::APPROVE => ("check", "M-a"),
+            GitSubmitReviewComposer::REQUEST_CHANGES => ("alert", "M-r"),
+            _ => ("message-square", "M-c"),
+        };
+        verdicts = verdicts.child(motion::quick(
+            row()
+                .key(format!("git-verdict-{}", v.replace('_', "-")))
+                .grow(1.0)
+                .w(0.0)
+                .h(30.0)
+                .gap(6.0)
+                .radius(7.0)
+                .center()
+                .fill(if on {
+                    vt.alpha(0.16)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(
+                    1.0,
+                    if on {
+                        vt.alpha(0.5)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .hover_fill(if on { vt.alpha(0.16) } else { t.float })
+                .press_scale(0.97)
+                .label(label)
+                .help(label)
+                .help_keys([keys])
+                .on_press(move |s: &mut UiState| {
+                    s.host
+                        .command(git(GitWorkbenchCmd::SubmitReviewVerdict(v.to_owned())));
+                })
+                .child(icons::glyph(icon, 13.0, if on { vt } else { t.dim }))
+                .child(
+                    text(label)
+                        .font(TextStyle::new(12.0, if on { 650.0 } else { 520.0 }))
+                        .color(if on { vt } else { t.muted })
+                        .nowrap(),
+                ),
+        ));
+    }
+    let placeholder = match c.verdict.as_str() {
+        GitSubmitReviewComposer::APPROVE => "Looks good to me (optional)",
+        GitSubmitReviewComposer::REQUEST_CHANGES => "What needs to change?",
+        _ => "Leave a comment",
+    };
+    let body = text_area(
+        t,
+        "git-submit-review-body",
+        &c.body,
+        placeholder,
+        true,
+        120.0,
+        None,
+    );
+    let submit = modal_action(
+        t,
+        "git-submit-review-submit",
+        c.verdict_label(),
+        "C-⏎",
+        ActionLook::when(c.can_submit(), ActionLook::Tinted(tone)),
+        git(GitWorkbenchCmd::SubmitReviewSubmit),
+    );
+    let card = frosted_card(t, "git-submit-review", 580.0)
+        .padding(18.0)
+        .gap(10.0)
+        .border(1.0, tone.alpha(0.45))
+        .child(header)
+        .child(verdicts)
+        .child(field_label(
+            t,
+            if c.verdict == GitSubmitReviewComposer::APPROVE {
+                "Comment (optional)"
+            } else {
+                "Comment"
+            },
+            None,
+        ))
+        .child(body)
+        .child(
+            row()
+                .w_full()
+                .pt(4.0)
+                .gap(10.0)
+                .center_y()
+                .child(key_pair(t, "TAB", "verdict", "git-submit-review-tab"))
+                .child(el().grow(1.0))
+                .child(modal_cancel(
+                    t,
+                    "git-submit-review-cancel",
+                    git(GitWorkbenchCmd::SubmitReviewCancel),
+                ))
+                .child(submit),
+        );
+    modal_scrim(t, "git-submit-review-scrim", None)
+        .pt(100.0)
         .child(card)
 }
 
@@ -2718,6 +4454,404 @@ mod tests {
         assert_eq!(cmd(&g, key('y')), Some(GitWorkbenchCmd::ConfirmDiscard));
         assert_eq!(cmd(&g, key('n')), Some(GitWorkbenchCmd::PromptCancel));
         assert_eq!(cmd(&g, key('s')), None);
+    }
+
+    fn dark() -> Theme {
+        Theme::from_palette(&crate::theme::ThemePalette::dark())
+    }
+
+    fn diff_line(kind: GitDiffLineKind, text: &str) -> GitDiffLine {
+        GitDiffLine {
+            kind,
+            text: text.to_owned(),
+            ..GitDiffLine::default()
+        }
+    }
+
+    fn ranges(spans: &[Span]) -> Vec<(u32, u32)> {
+        spans.iter().map(|s| (s.start, s.end)).collect()
+    }
+
+    #[test]
+    // One changed word is a one-range list, not a range to expand.
+    #[allow(clippy::single_range_in_vec_init)]
+    fn diff_line_spans_layer_syntax_colors_under_changed_word_boxes() {
+        use zeile_display::DisplayFace;
+        let t = dark();
+        let mut line = diff_line(GitDiffLineKind::Added, "let total = 42;");
+        line.runs = vec![(0..3, DisplayFace::Keyword), (12..14, DisplayFace::Number)];
+        // `total = 4`: plain text, then half of the number, boxed.
+        line.emphasis = vec![4..13];
+        let spans = diff_line_spans(&t, &line, 13.0);
+        assert_eq!(
+            ranges(&spans),
+            vec![(0, 3), (4, 12), (12, 13), (13, 14)],
+            "cut at every syntax and emphasis edge, never overlapping"
+        );
+        assert_eq!(spans[0].color, Some(t.keyword));
+        assert_eq!(
+            spans[0].bg, None,
+            "unchanged tokens keep a clean background"
+        );
+        let boxed = emphasis_bg(&t, GitDiffLineKind::Added);
+        assert_eq!(spans[1].bg, boxed, "changed plain text is boxed");
+        assert_eq!(spans[1].color, Some(t.text));
+        assert_eq!(
+            (spans[2].color, spans[2].bg),
+            (Some(t.number), boxed),
+            "a changed token keeps its syntax color on the box"
+        );
+        assert_eq!((spans[3].color, spans[3].bg), (Some(t.number), None));
+
+        let mut removed = diff_line(GitDiffLineKind::Removed, "old");
+        removed.emphasis = vec![0..3];
+        let spans = diff_line_spans(&t, &removed, 13.0);
+        assert_eq!(spans[0].bg, emphasis_bg(&t, GitDiffLineKind::Removed));
+        assert_ne!(
+            spans[0].bg, boxed,
+            "removed words box in red, added in green"
+        );
+
+        // Context lines keep syntax colors but never box words; header notes stay plain.
+        let mut context = diff_line(GitDiffLineKind::Context, "fn main()");
+        context.runs = vec![(0..2, DisplayFace::Keyword)];
+        context.emphasis = vec![0..9];
+        let spans = diff_line_spans(&t, &context, 13.0);
+        assert_eq!(ranges(&spans), vec![(0, 2)]);
+        assert_eq!(spans[0].bg, None);
+        let mut header = diff_line(GitDiffLineKind::Header, "\\ No newline at end of file");
+        header.runs = vec![(0..4, DisplayFace::Keyword)];
+        assert!(diff_line_spans(&t, &header, 13.0).is_empty());
+    }
+
+    #[test]
+    // One changed word is a one-range list, not a range to expand.
+    #[allow(clippy::single_range_in_vec_init)]
+    fn diff_line_spans_clamp_malformed_ranges_and_follow_tabs() {
+        use zeile_display::DisplayFace;
+        let t = dark();
+        // `é` is bytes 1..3 and `→` is bytes 7..10: ranges inside them widen to the char.
+        let mut line = diff_line(GitDiffLineKind::Added, "héllo\t→x");
+        let inverted = std::ops::Range { start: 6, end: 2 };
+        line.runs = vec![
+            (2..3, DisplayFace::String),
+            (inverted, DisplayFace::Keyword),
+            (100..200, DisplayFace::Number),
+            (8..9, DisplayFace::Operator),
+        ];
+        line.emphasis = vec![0..1000];
+        let spans = diff_line_spans(&t, &line, 13.0);
+        let drawn = line.text.replace('\t', TAB_SPACES);
+        for s in &spans {
+            assert!(s.start < s.end, "{s:?}");
+            assert!(drawn.is_char_boundary(s.start as usize), "{s:?}");
+            assert!(drawn.is_char_boundary(s.end as usize), "{s:?}");
+            assert!(s.end as usize <= drawn.len(), "{s:?}");
+        }
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.color == Some(t.string) && (s.start, s.end) == (1, 3)),
+            "a range inside `é` covers the whole char: {spans:?}"
+        );
+        // The tab at byte 6 draws as four spaces, so `→` (7..10) draws at 10..13.
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.color == Some(t.operator) && (s.start, s.end) == (10, 13)),
+            "offsets after a tab shift by three: {spans:?}"
+        );
+        assert_eq!(spans.last().map(|s| s.end as usize), Some(drawn.len()));
+        assert!(
+            spans.iter().all(|s| s.bg.is_some()),
+            "the whole line changed"
+        );
+
+        assert!(diff_line_spans(&t, &diff_line(GitDiffLineKind::Added, ""), 13.0).is_empty());
+        assert_eq!(drawn_offset(&[0, 5], 0), 0);
+        assert_eq!(drawn_offset(&[0, 5], 1), 4);
+        assert_eq!(drawn_offset(&[0, 5], 6), 12);
+    }
+
+    fn review(number: u64, title: &str) -> GitReviewSummaryView {
+        GitReviewSummaryView {
+            number,
+            title: title.to_owned(),
+            author: "ada".into(),
+            head_branch: format!("feature-{number}"),
+            base_branch: "main".into(),
+            ..GitReviewSummaryView::default()
+        }
+    }
+
+    fn reviews_view() -> GitWorkbenchView {
+        GitWorkbenchView {
+            tab: GitWorkbenchTab::Reviews,
+            forge_ready: true,
+            forge_label: "GitHub (gh)".into(),
+            forge_review_noun: "Pull Requests".into(),
+            reviews: vec![
+                GitReviewSummaryView {
+                    checks: "fail".into(),
+                    review_requested: true,
+                    ..review(7, "Fix the parser")
+                },
+                GitReviewSummaryView {
+                    is_mine: true,
+                    checks: "pass".into(),
+                    review_decision: "approved".into(),
+                    ..review(42, "Add the Reviews tab")
+                },
+            ],
+            ..GitWorkbenchView::default()
+        }
+    }
+
+    #[test]
+    fn review_filters_select_from_the_filtered_list() {
+        let mut g = reviews_view();
+        assert_eq!(g.list_len(), 2);
+        assert_eq!(g.selected_review().map(|r| r.number), Some(7));
+        g.review_filter = GitReviewFilter::Mine;
+        assert_eq!(g.list_len(), 1);
+        assert_eq!(
+            g.selected_review().map(|r| r.number),
+            Some(42),
+            "row 0 of the filtered list"
+        );
+        g.review_filter = GitReviewFilter::CiFailed;
+        assert_eq!(g.selected_review().map(|r| r.number), Some(7));
+        g.review_filter = GitReviewFilter::ToReview;
+        assert_eq!(g.list_len(), 1);
+        assert_eq!(GitReviewFilter::All.cycle(-1), GitReviewFilter::CiFailed);
+        assert_eq!(GitReviewFilter::CiFailed.cycle(1), GitReviewFilter::All);
+        assert_eq!(g.review_noun_singular(), "Pull Request");
+        g.forge_review_noun = String::new();
+        assert_eq!(g.reviews_title(), "Reviews");
+        assert_eq!(g.review_noun_singular(), "Review");
+        g.tab = GitWorkbenchTab::Log;
+        assert_eq!(
+            g.selected_review(),
+            None,
+            "only the Reviews tab selects reviews"
+        );
+    }
+
+    #[test]
+    fn review_keys_act_on_the_selected_review() {
+        let mut g = reviews_view();
+        g.selected_index = 1;
+        assert_eq!(cmd(&g, key('a')), Some(GitWorkbenchCmd::ApproveReview(42)));
+        assert_eq!(cmd(&g, key('o')), Some(GitWorkbenchCmd::CheckoutReview(42)));
+        assert_eq!(
+            cmd(&g, key('M')),
+            Some(GitWorkbenchCmd::MergeReview {
+                number: 42,
+                squash: false
+            })
+        );
+        assert_eq!(
+            cmd(&g, key('r')),
+            Some(GitWorkbenchCmd::OpenSubmitReview {
+                number: 42,
+                verdict: "comment".into()
+            })
+        );
+        assert_eq!(cmd(&g, key('n')), Some(GitWorkbenchCmd::OpenCreateReview));
+        assert_eq!(cmd(&g, key('R')), Some(GitWorkbenchCmd::RefreshReviews));
+        assert_eq!(
+            cmd(&g, key(']')),
+            Some(GitWorkbenchCmd::SetReviewFilter(GitReviewFilter::Mine))
+        );
+        assert_eq!(
+            cmd(&g, key('[')),
+            Some(GitWorkbenchCmd::SetReviewFilter(GitReviewFilter::CiFailed))
+        );
+        assert_eq!(cmd(&g, key('j')), Some(GitWorkbenchCmd::Move(1)));
+        assert_eq!(
+            cmd(&g, KeyInput::new(LogicalKey::Enter)),
+            Some(GitWorkbenchCmd::SetFocus(GitWorkbenchFocus::Diff))
+        );
+        assert_eq!(
+            cmd(&g, key('s')),
+            None,
+            "nothing to stage on the Reviews tab"
+        );
+
+        g.forge_ready = false;
+        assert_eq!(cmd(&g, key('n')), None, "no forge, no new review");
+        g.reviews.clear();
+        g.selected_index = 0;
+        assert_eq!(cmd(&g, key('a')), None, "no review selected");
+        assert_eq!(cmd(&g, key('R')), Some(GitWorkbenchCmd::RefreshReviews));
+
+        let status = view();
+        assert_eq!(
+            cmd(&status, key('5')),
+            Some(GitWorkbenchCmd::SwitchTab(GitWorkbenchTab::Reviews))
+        );
+        assert_eq!(
+            cmd(&status, key('r')),
+            Some(GitWorkbenchCmd::Refresh),
+            "other tabs keep r for refresh"
+        );
+    }
+
+    #[test]
+    fn review_composers_own_typing_and_ime() {
+        let mut g = reviews_view();
+        g.create_review = Some(GitCreateReviewComposer {
+            title: "Fix".into(),
+            ..GitCreateReviewComposer::default()
+        });
+        assert_eq!(
+            cmd(&g, key('a')),
+            Some(GitWorkbenchCmd::CreateReviewTitle("Fixa".into())),
+            "letters type instead of approving"
+        );
+        assert_eq!(
+            cmd(&g, KeyInput::new(LogicalKey::Tab)),
+            Some(GitWorkbenchCmd::CreateReviewFocus(1))
+        );
+        let mut back_tab = KeyInput::new(LogicalKey::Tab);
+        back_tab.shift = true;
+        assert_eq!(
+            cmd(&g, back_tab),
+            Some(GitWorkbenchCmd::CreateReviewFocus(2)),
+            "shift-tab wraps back to the body"
+        );
+        assert_eq!(
+            cmd(&g, KeyInput::new(LogicalKey::Enter)),
+            Some(GitWorkbenchCmd::CreateReviewFocus(1)),
+            "enter in the title moves on"
+        );
+        let mut draft = key('d');
+        draft.alt = true;
+        assert_eq!(
+            cmd(&g, draft),
+            Some(GitWorkbenchCmd::CreateReviewToggleDraft)
+        );
+        let mut ctrl_enter = KeyInput::new(LogicalKey::Enter);
+        ctrl_enter.ctrl = true;
+        assert_eq!(
+            cmd(&g, ctrl_enter),
+            Some(GitWorkbenchCmd::CreateReviewSubmit)
+        );
+        assert_eq!(
+            cmd(&g, KeyInput::new(LogicalKey::Escape)),
+            Some(GitWorkbenchCmd::CreateReviewCancel)
+        );
+        assert_eq!(
+            text_cmd(&g, "é\nx"),
+            Some(GitWorkbenchCmd::CreateReviewTitle("Fixé x".into())),
+            "the title stays one line"
+        );
+        if let Some(c) = &mut g.create_review {
+            c.focus_field = GitCreateReviewComposer::FIELD_BASE;
+            c.base = "rel".into();
+        }
+        assert_eq!(
+            cmd(&g, key(' ')),
+            Some(GitWorkbenchCmd::CreateReviewBase("rel-".into())),
+            "branch names never hold spaces"
+        );
+        assert_eq!(
+            text_cmd(&g, "ease 1"),
+            Some(GitWorkbenchCmd::CreateReviewBase("release-1".into()))
+        );
+        if let Some(c) = &mut g.create_review {
+            c.focus_field = GitCreateReviewComposer::FIELD_BODY;
+            c.body = "Why".into();
+        }
+        assert_eq!(
+            cmd(&g, KeyInput::new(LogicalKey::Enter)),
+            Some(GitWorkbenchCmd::CreateReviewBody("Why\n".into()))
+        );
+        assert_eq!(
+            cmd(&g, KeyInput::new(LogicalKey::Backspace)),
+            Some(GitWorkbenchCmd::CreateReviewBody("Wh".into()))
+        );
+
+        g.create_review = None;
+        g.submit_review = Some(GitSubmitReviewComposer {
+            number: 42,
+            verdict: "approve".into(),
+            body: "LGT".into(),
+        });
+        assert_eq!(
+            cmd(&g, key('M')),
+            Some(GitWorkbenchCmd::SubmitReviewBody("LGTM".into())),
+            "letters type instead of merging"
+        );
+        assert_eq!(
+            cmd(&g, KeyInput::new(LogicalKey::Tab)),
+            Some(GitWorkbenchCmd::SubmitReviewVerdict(
+                "request_changes".into()
+            ))
+        );
+        let mut changes = key('r');
+        changes.alt = true;
+        assert_eq!(
+            cmd(&g, changes),
+            Some(GitWorkbenchCmd::SubmitReviewVerdict(
+                "request_changes".into()
+            ))
+        );
+        assert_eq!(
+            cmd(&g, ctrl_enter),
+            Some(GitWorkbenchCmd::SubmitReviewSubmit)
+        );
+        assert_eq!(
+            cmd(&g, KeyInput::new(LogicalKey::Escape)),
+            Some(GitWorkbenchCmd::SubmitReviewCancel)
+        );
+        assert_eq!(
+            text_cmd(&g, "!\n"),
+            Some(GitWorkbenchCmd::SubmitReviewBody("LGT!\n".into())),
+            "the body keeps line breaks"
+        );
+        g.submit_review = None;
+        assert_eq!(
+            text_cmd(&g, "x"),
+            None,
+            "no field open: IME text is dropped"
+        );
+    }
+
+    fn text_cmd(g: &GitWorkbenchView, text: &str) -> Option<GitWorkbenchCmd> {
+        match git_text(g, text) {
+            Some(UiCommand::Git(c)) => Some(c),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn verdicts_and_checks_read_their_state() {
+        let mut c = GitSubmitReviewComposer {
+            number: 1,
+            verdict: GitSubmitReviewComposer::APPROVE.into(),
+            body: String::new(),
+        };
+        assert!(c.can_submit(), "approving needs no words");
+        assert_eq!(c.cycle_verdict(-1), GitSubmitReviewComposer::COMMENT);
+        c.verdict = GitSubmitReviewComposer::REQUEST_CHANGES.into();
+        assert!(!c.can_submit(), "asking for changes needs a reason");
+        assert_eq!(c.verdict_label(), "Request changes");
+        let check = |conclusion: &str| GitReviewCheckView {
+            name: "tests".into(),
+            status: "completed".into(),
+            conclusion: conclusion.into(),
+        };
+        assert_eq!(check("success").outcome(), GitCheckOutcome::Passed);
+        assert_eq!(check("timed_out").outcome(), GitCheckOutcome::Failed);
+        assert_eq!(check("skipped").outcome(), GitCheckOutcome::Skipped);
+        assert_eq!(check("").outcome(), GitCheckOutcome::Running);
+        assert!(!GitCreateReviewComposer::default().can_submit());
+        assert_eq!(
+            card_excerpt("  First\n\n\n\nSecond  \n", 100),
+            "First\n\nSecond"
+        );
+        assert_eq!(card_excerpt("abcdef", 3), "abc…");
     }
 
     #[test]

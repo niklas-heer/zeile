@@ -34,8 +34,10 @@ pub use git_workbench::{git_key, git_text};
 pub use host::{
     BUNDLED_UI_FAMILY, BufferTab, CapabilityPrompt, ChromeInfo, CompletionOverlay, CompletionRow,
     ConflictBanner, EditorHost, FALLBACK_MONO_FAMILY, FALLBACK_UI_FAMILY, FontOption,
-    GitBranchView, GitCommitComposer, GitDiffHunkView, GitDiffLine, GitDiffLineKind, GitLogView,
-    GitPromptKind, GitPromptState, GitSectionKind, GitStashView, GitStatusItem, GitWorkbenchCmd,
+    GitBranchView, GitCheckOutcome, GitCommitComposer, GitCreateReviewComposer, GitDiffHunkView,
+    GitDiffLine, GitDiffLineKind, GitLogView, GitPromptKind, GitPromptState, GitReviewCheckView,
+    GitReviewCommentView, GitReviewDetailView, GitReviewFilter, GitReviewSummaryView,
+    GitSectionKind, GitStashView, GitStatusItem, GitSubmitReviewComposer, GitWorkbenchCmd,
     GitWorkbenchFocus, GitWorkbenchTab, GitWorkbenchView, HoverCard, KeymapPickerOverlay,
     KeymapRow, LaunchSpec, PalettePreview, PickerKind, PickerOverlay, PickerRow, PreviewLine,
     PromptOverlay, QuitConfirm, RecentProject, SearchOverlay, SearchRow, SettingsCategoryTab,

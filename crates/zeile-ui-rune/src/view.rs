@@ -515,15 +515,18 @@ struct RailView {
     label: &'static str,
     plugin: &'static str,
     cmd: UiCommand,
+    /// The keycaps the tooltip shows, e.g. `["space", "R"]`.
+    keys: &'static [&'static str],
 }
 
-fn rail_views() -> [RailView; 9] {
+fn rail_views() -> [RailView; 10] {
     let v = |key, icon, label, plugin, cmd| RailView {
         key,
         icon,
         label,
         plugin,
         cmd,
+        keys: &[],
     };
     [
         v(
@@ -547,6 +550,16 @@ fn rail_views() -> [RailView; 9] {
             "git_status",
             UiCommand::OpenPluginBuffer("git_status".into()),
         ),
+        RailView {
+            keys: &["space", "R"],
+            ..v(
+                "rail-reviews",
+                "git-pull-request",
+                "Pull / Merge Requests",
+                "forge_reviews",
+                UiCommand::RunCommand(CommandId::OpenReviews),
+            )
+        },
         v(
             "rail-diagnostics",
             "alert",
@@ -615,18 +628,21 @@ fn sidebar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
     for v in rail_views() {
         let on = showing(v.plugin);
         let cmd = v.cmd.clone();
-        switcher = switcher.child(motion::quick(
-            el().key(v.key)
-                .size(30.0, 26.0)
-                .radius(6.0)
-                .center()
-                .fill(if on { t.raised } else { Color::TRANSPARENT })
-                .hover_fill(t.raised)
-                .label(v.label)
-                .help(v.label)
-                .on_press(move |s: &mut UiState| s.host.command(cmd.clone()))
-                .child(icons::glyph(v.icon, 15.0, if on { t.text } else { t.dim })),
-        ));
+        let mut button = el()
+            .key(v.key)
+            .size(28.0, 26.0)
+            .radius(6.0)
+            .center()
+            .fill(if on { t.raised } else { Color::TRANSPARENT })
+            .hover_fill(t.raised)
+            .label(v.label)
+            .help(v.label)
+            .on_press(move |s: &mut UiState| s.host.command(cmd.clone()))
+            .child(icons::glyph(v.icon, 15.0, if on { t.text } else { t.dim }));
+        if !v.keys.is_empty() {
+            button = button.help_keys(v.keys.iter().copied());
+        }
+        switcher = switcher.child(motion::quick(button));
     }
     let mut panels = col().w_full().gap(18.0);
     for p in s.host.sidebar() {
