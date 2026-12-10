@@ -40,6 +40,7 @@ use crate::inspector::{INSPECTOR, InspectorState, InspectorTab};
 use crate::notes::{FoldCycle, Knowledge};
 use crate::overlay::OverlayState;
 use crate::plugins::{DirListings, ViewGate};
+use crate::reviews::ForgeCache;
 use crate::session::{self, Session};
 use crate::settings::ConfigStudio;
 use crate::shell::{
@@ -354,6 +355,8 @@ pub struct Controller {
     pub(crate) dir_listings: RefCell<DirListings>,
     /// The full-canvas Git Workbench and what its answers belong to.
     pub(crate) git: GitWorkbench,
+    /// What the forge last answered: the Reviews tab and the `forge_reviews` plugin read it.
+    pub(crate) forge: ForgeCache,
     /// Installed fonts, the resolved typography, and the Config Studio.
     pub(crate) config_studio: ConfigStudio,
 }
@@ -478,6 +481,7 @@ impl Controller {
             preview_syntax: None,
             dir_listings: RefCell::new(DirListings::default()),
             git: GitWorkbench::default(),
+            forge: ForgeCache::default(),
             config_studio: ConfigStudio::default(),
         };
         for (name, _) in zeile_protocol::BUILTIN_PLUGINS {
@@ -1953,6 +1957,7 @@ impl Controller {
             CommandId::ExportWrappedPng => self.export_wrapped_png(),
             CommandId::OpenCheatsheet => self.open_cheatsheet(),
             CommandId::OpenGitWorkbench => self.toggle_git_workbench(),
+            CommandId::OpenReviews => self.toggle_reviews(),
             CommandId::OpenSettings => self.toggle_settings(),
             CommandId::EditConfigSource => self.edit_config_source(),
             CommandId::ToggleLigatures
@@ -2159,6 +2164,7 @@ impl Controller {
         self.dir_listings.borrow_mut().clear();
         // The workbench showed the previous repository.
         self.git = GitWorkbench::default();
+        self.forge = ForgeCache::default();
         self.refresh_branch();
         self.inputs_rev = self.inputs_rev.wrapping_add(1);
         self.bump();
@@ -2751,6 +2757,7 @@ impl EditorHost for Controller {
         self.process_replies();
         self.poll_file_preview();
         self.poll_git_workbench();
+        self.poll_forge();
         self.poll_fonts();
         self.sync();
         self.poll_studio(now_secs);

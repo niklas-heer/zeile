@@ -143,6 +143,7 @@ pub(crate) fn humanize(name: &str) -> String {
         "agent_studio" => return "Agent Studio".to_owned(),
         "terminal_panel" => return "Terminal".to_owned(),
         "plugin_manager" => return "Plugin Manager".to_owned(),
+        "forge_reviews" => return "Forge Reviews".to_owned(),
         "projects" => return "Projects".to_owned(),
         "wrapped" => return "Wrapped".to_owned(),
         _ => {}
@@ -783,6 +784,7 @@ mod tests {
         assert_eq!(humanize("terminal_panel"), "Terminal");
         assert_eq!(humanize("wrapped"), "Wrapped");
         assert_eq!(humanize("plugin_manager"), "Plugin Manager");
+        assert_eq!(humanize("forge_reviews"), "Forge Reviews");
         assert_eq!(sqrt_meter(0, 2_000_000), 0);
         assert_eq!(sqrt_meter(5, 0), 0);
         // 7.6k of 2.0M is 0.38%: about 6% of the track on a sqrt scale.

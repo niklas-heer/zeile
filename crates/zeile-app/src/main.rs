@@ -14,6 +14,7 @@ mod inspector;
 mod notes;
 mod overlay;
 mod plugins;
+mod reviews;
 mod scenes;
 mod session;
 mod settings;
@@ -58,6 +59,7 @@ Options:
                            light      the code scene in Zeile Light
                            git_workbench  the full-canvas Git Workbench with hunk controls
                            settings   the Config Studio with the live typography card
+                           reviews    the Git Workbench's Reviews tab on a pull request
   --theme NAME           paint the scene in theme NAME, such as tokyo-night
 ";
 

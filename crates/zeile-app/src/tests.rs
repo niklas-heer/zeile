@@ -3286,8 +3286,8 @@ fn the_shell_scenes_show_what_they_promise() {
     let mut c = Controller::new(ControllerOptions::isolated(&dir));
     assert_eq!(
         crate::scenes::SCENES.len(),
-        18,
-        "the sixteen shell scenes, the Git Workbench, and the Config Studio"
+        19,
+        "the sixteen shell scenes, the Git Workbench, the Config Studio, and Reviews"
     );
 
     c.apply_scene("start");
@@ -3764,7 +3764,20 @@ mod wave6c {
         assert_eq!(wb(&c).selected_index, 0);
         wait_for(&mut c, "the commit diff", |c| wb(c).diff_hunks.len() == 2);
         assert!(wb(&c).diff_title.ends_with("feat: change two lines"));
-        assert!(wb(&c).diff_hunks[0].header.contains(MAIN_TXT));
+        assert!(
+            wb(&c)
+                .diff_hunks
+                .iter()
+                .all(|h| h.file_path.as_deref() == Some(MAIN_TXT))
+        );
+        assert_eq!(
+            wb(&c)
+                .diff_hunks
+                .iter()
+                .map(|h| h.index)
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
         git_cmd(&mut c, GitWorkbenchCmd::Move(1));
         wait_for(&mut c, "the first commit's diff", |c| {
             wb(c).diff_title.ends_with("init") && !wb(c).diff_hunks.is_empty()
@@ -4740,6 +4753,27 @@ mod wave6c {
         for ligature in ["->", "=>", "!=", "::"] {
             assert!(diff.contains(ligature), "{ligature}");
         }
+        // The hunks are highlighted Rust, and a rewritten line marks its changed words.
+        let lines: Vec<_> = view.diff_hunks.iter().flat_map(|h| &h.lines).collect();
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.text.trim().len() < 2 || !l.runs.is_empty()),
+            "every line of code has syntax faces"
+        );
+        let rewritten = lines
+            .iter()
+            .find(|l| l.text.contains("(idx, raw)"))
+            .expect("the rewritten loop");
+        assert!(
+            rewritten
+                .emphasis
+                .iter()
+                .any(|r| rewritten.text[r.clone()].contains("idx")),
+            "{:?}",
+            rewritten.emphasis
+        );
+        assert!(view.diff_hunks.iter().all(|h| h.file_path.is_none()));
         assert!(view.branches.iter().any(|b| b.is_current) && view.branches.len() >= 4);
         assert!(view.log.iter().any(|k| !k.refs.is_empty()));
         assert!(
@@ -4772,5 +4806,1114 @@ mod wave6c {
         c.apply_scene("code");
         assert!(c.settings_view().is_none() && c.git_workbench().is_none());
         assert_eq!(c.view_prefs(), ViewPrefs::default());
+    }
+}
+
+// ----- Wave 7C: reviews, highlighted diffs, and the forge plugin -------------------------
+
+mod wave7c {
+    use super::*;
+    use zeile_display::DisplayFace;
+    use zeile_plugin_host::{DispatchResult, QueuedWrite};
+    use zeile_protocol::{
+        FORGE_DETAIL_WORK, FORGE_REFRESH_WORK, ForgeDetailInfo, ForgeDetailRequest, ForgeListInfo,
+        WorkRequest, json_payload,
+    };
+    use zeile_services::{
+        ChecksRollup, ForgeAction, ForgeKind, ForgeReply, ForgeStatus, RequestId, ReviewCheck,
+        ReviewComment, ReviewDetail, ReviewSummary, ReviewVerdict, parse_multi_file_diff,
+    };
+    use zeile_ui_rune::{
+        GitCreateReviewComposer, GitDiffLine, GitDiffLineKind, GitReviewFilter,
+        GitSubmitReviewComposer, GitWorkbenchCmd, GitWorkbenchTab, GitWorkbenchView,
+    };
+
+    use crate::reviews::FORGE_PLUGIN;
+
+    // ----- helpers ----------------------------------------------------------------------
+
+    /// What `gh pr diff` prints for the sample review: two hunks of Rust and one of Morrow.
+    const REVIEW_PATCH: &str = r#"diff --git a/src/lib.rs b/src/lib.rs
+index 1111111..2222222 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,4 @@
+-pub fn area(w: u32) -> u32 {
++pub fn area(w: u32, h: u32) -> u32 {
+     let scale = 2;
++    let depth = h * scale;
+     w * scale
+@@ -10,2 +11,2 @@ fn main() {
+-    println!("{}", area(3));
++    println!("{}", area(3, 4));
+ }
+diff --git a/plugins/demo.mr b/plugins/demo.mr
+index 3333333..4444444 100644
+--- a/plugins/demo.mr
++++ b/plugins/demo.mr
+@@ -1,3 +1,3 @@
+ fn mark(ci: String) -> String {
+-    if ci == "passing" { "ok" } else { "" }
++    if ci != "failing" { "ok" } else { "" }
+ }
+"#;
+
+    fn wb(c: &Controller) -> &GitWorkbenchView {
+        c.git_workbench().expect("the Git Workbench is open")
+    }
+
+    fn git_cmd(c: &mut Controller, cmd: GitWorkbenchCmd) {
+        c.command(UiCommand::Git(cmd));
+    }
+
+    fn toast<'a>(c: &'a Controller, severity: &str, title: &str) -> Option<&'a UiToast> {
+        c.toasts()
+            .iter()
+            .find(|t| t.severity == severity && t.title == title)
+    }
+
+    /// A repository without a remote, so no forge: `init`, then a commit that changes a
+    /// Rust file and a note.
+    fn repo(name: &str) -> (Controller, PathBuf) {
+        let dir = test_dir(name).canonicalize().unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            "pub fn area(w: u32) -> u32 {\n    let scale = 2;\n    w * scale\n}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("notes.md"), "# Notes\n\nfirst\n").unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("user.name", "zeile"),
+            ("user.email", "zeile@example.invalid"),
+            ("commit.gpgsign", "false"),
+            ("core.autocrlf", "false"),
+        ] {
+            git(&dir, &["config", key, value]);
+        }
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "init"]);
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            "pub fn area(w: u32, h: u32) -> u32 {\n    let scale = 2;\n    w * h * scale\n}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("notes.md"), "# Notes\n\nfirst\nsecond\n").unwrap();
+        git(&dir, &["commit", "-qam", "feat: areas have a height"]);
+        let c = Controller::new(ControllerOptions::isolated(&dir));
+        (c, dir)
+    }
+
+    /// Opens the Reviews tab and waits until Git and the forge have answered: the
+    /// repository has no remote, so there is no forge and nothing more on its way.
+    fn open_reviews(c: &mut Controller) {
+        host(c, CommandId::OpenReviews);
+        wait_for(c, "the first snapshot and the forge's answer", |c| {
+            c.forge.loaded && wb(c).busy.is_none() && !wb(c).head_short.is_empty()
+        });
+    }
+
+    fn github() -> ForgeStatus {
+        ForgeStatus {
+            kind: ForgeKind::GitHub,
+            cli_name: "gh".to_owned(),
+            cli_available: true,
+            authenticated: true,
+            host: "github.com".to_owned(),
+            repo_slug: "niklas-heer/zeile".to_owned(),
+            detail: "Signed in to github.com as niklas".to_owned(),
+        }
+    }
+
+    fn review(number: u64, title: &str, author: &str, head: &str) -> ReviewSummary {
+        ReviewSummary {
+            number,
+            title: title.to_owned(),
+            author: author.to_owned(),
+            state: "open".to_owned(),
+            head_branch: head.to_owned(),
+            base_branch: "main".to_owned(),
+            url: format!("https://github.com/niklas-heer/zeile/pull/{number}"),
+            ..ReviewSummary::default()
+        }
+    }
+
+    /// Four open pull requests, as `gh` words them.
+    fn sample_reviews() -> Vec<ReviewSummary> {
+        vec![
+            ReviewSummary {
+                review_decision: "APPROVED".to_owned(),
+                checks: ChecksRollup::Pass,
+                comments_count: 3,
+                additions: 128,
+                deletions: 34,
+                updated_at: "2026-01-02T03:04:05Z".to_owned(),
+                ..review(42, "Add syntax-highlighted diffs", "alice", "feat/diffs")
+            },
+            ReviewSummary {
+                review_decision: "CHANGES_REQUESTED".to_owned(),
+                checks: ChecksRollup::Fail,
+                additions: 12,
+                deletions: 3,
+                is_mine: true,
+                ..review(
+                    39,
+                    "Fix caret glide on wrapped lines",
+                    "niklas",
+                    "fix/caret-glide",
+                )
+            },
+            ReviewSummary {
+                draft: true,
+                review_decision: "REVIEW_REQUIRED".to_owned(),
+                checks: ChecksRollup::Pending,
+                review_requested: true,
+                ..review(
+                    37,
+                    "Rework the plugin inspector",
+                    "bob",
+                    "feat/plugin-inspector",
+                )
+            },
+            review(
+                35,
+                "Document the forge externs",
+                "carol",
+                "docs/forge-externs",
+            ),
+        ]
+    }
+
+    /// The forge's answer to a list request. Ids here are far above the ones the real
+    /// worker hands out, so an injected answer is never taken for a stale one.
+    fn list(id: u64, status: ForgeStatus, reviews: Vec<ReviewSummary>) -> ForgeReply {
+        ForgeReply::List {
+            request_id: RequestId(1_000 + id),
+            result: Ok((status, reviews)),
+        }
+    }
+
+    fn sample_detail() -> ReviewDetail {
+        let check = |name: &str, status: &str, conclusion: &str| ReviewCheck {
+            name: name.to_owned(),
+            status: status.to_owned(),
+            conclusion: conclusion.to_owned(),
+        };
+        ReviewDetail {
+            summary: sample_reviews().remove(0),
+            body: "Colors every hunk.".to_owned(),
+            checks: vec![
+                check("clippy", "COMPLETED", "SUCCESS"),
+                check("tests", "completed", "failure"),
+                check("macos-15", "in_progress", ""),
+            ],
+            comments: vec![
+                ReviewComment {
+                    author: "bob".to_owned(),
+                    body: "Nice.".to_owned(),
+                    created_at: "yesterday".to_owned(),
+                    path: None,
+                    line: None,
+                },
+                ReviewComment {
+                    author: "carol".to_owned(),
+                    body: "Rename this?".to_owned(),
+                    created_at: "1 hour ago".to_owned(),
+                    path: Some("src/lib.rs".to_owned()),
+                    line: Some(3),
+                },
+            ],
+            files: parse_multi_file_diff(REVIEW_PATCH),
+        }
+    }
+
+    fn detail(number: u64) -> ForgeReply {
+        ForgeReply::Detail {
+            request_id: RequestId(2_000 + number),
+            number,
+            result: Ok(Box::new(sample_detail())),
+        }
+    }
+
+    fn done(action: ForgeAction, message: &str) -> ForgeReply {
+        ForgeReply::Action {
+            request_id: RequestId(3_000),
+            action,
+            result: Ok(message.to_owned()),
+        }
+    }
+
+    /// The text of every run of `line` with its face.
+    fn faces(line: &GitDiffLine) -> Vec<(&str, DisplayFace)> {
+        line.runs
+            .iter()
+            .map(|(range, face)| (&line.text[range.clone()], *face))
+            .collect()
+    }
+
+    /// The emphasized words of `line`, joined.
+    fn emphasized(line: &GitDiffLine) -> String {
+        line.emphasis
+            .iter()
+            .map(|range| &line.text[range.clone()])
+            .collect()
+    }
+
+    /// What `editor.forge_list_json` answers a plugin now.
+    fn plugin_list(c: &Controller) -> ForgeListInfo {
+        serde_json::from_str(&c.snapshot().forge_list_json).expect("a forge list")
+    }
+
+    // ----- the Reviews tab --------------------------------------------------------------
+
+    #[test]
+    fn open_reviews_lists_the_forge_and_loads_the_selected_review() {
+        if !git_available() {
+            return;
+        }
+        let (mut c, _dir) = repo("wave7c-reviews");
+
+        // The rail button opens the workbench on Reviews and asks the forge at once.
+        host(&mut c, CommandId::OpenReviews);
+        assert_eq!(wb(&c).tab, GitWorkbenchTab::Reviews);
+        assert!(!wb(&c).forge_ready && wb(&c).reviews.is_empty());
+        assert_eq!(wb(&c).forge_hint, "Looking for this repository's forge…");
+        assert_eq!(wb(&c).busy.as_deref(), Some("Loading reviews…"));
+        wait_for(&mut c, "the first snapshot and the forge's answer", |c| {
+            c.forge.loaded && wb(c).busy.is_none() && !wb(c).head_short.is_empty()
+        });
+        // No remote, no forge: the tab says what is missing.
+        let view = wb(&c);
+        assert!(!view.forge_ready && view.forge_label.is_empty());
+        assert_eq!(view.forge_review_noun, "Reviews");
+        assert!(
+            view.forge_hint.contains("no Git remote"),
+            "{}",
+            view.forge_hint
+        );
+        assert!(view.selected_review().is_none() && view.review_detail.is_none());
+        assert_eq!(view.branch, "main");
+
+        // A signed-in GitHub with four pull requests.
+        c.on_forge_reply(list(1, github(), sample_reviews()));
+        let view = wb(&c).clone();
+        assert_eq!(
+            (view.forge_label.as_str(), view.forge_review_noun.as_str()),
+            ("GitHub (gh)", "Pull Requests")
+        );
+        assert!(view.forge_ready);
+        assert_eq!(view.forge_hint, "Signed in to github.com as niklas");
+        assert_eq!(
+            view.reviews
+                .iter()
+                .map(|r| (r.number, r.checks.as_str(), r.review_decision.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (42, "pass", "approved"),
+                (39, "fail", "changes_requested"),
+                (37, "pending", "review_required"),
+                (35, "", ""),
+            ]
+        );
+        let first = &view.reviews[0];
+        assert_eq!(
+            (first.title.as_str(), first.author.as_str()),
+            ("Add syntax-highlighted diffs", "alice")
+        );
+        assert_eq!(
+            (first.head_branch.as_str(), first.base_branch.as_str()),
+            ("feat/diffs", "main")
+        );
+        assert_eq!(
+            (first.additions, first.deletions, first.comments_count),
+            (128, 34, 3)
+        );
+        assert_eq!(
+            first.updated_at, "2026-01-02",
+            "an old review shows its date"
+        );
+        assert!(view.reviews[1].is_mine && view.reviews[2].review_requested);
+        assert!(view.reviews[2].draft);
+        // The first review is selected, and its detail is on its way.
+        assert_eq!(view.selected_review().map(|r| r.number), Some(42));
+        assert_eq!(view.diff_title, "#42 Add syntax-highlighted diffs");
+        assert!(view.review_detail.is_none() && view.diff_hunks.is_empty());
+
+        // This repository has no forge to ask: the card says why it stays empty.
+        wait_for(&mut c, "the forge's answer for #42", |c| {
+            wb(c).review_detail.is_some()
+        });
+        let failed = wb(&c).review_detail.clone().expect("the detail");
+        assert_eq!(failed.number, 42);
+        assert!(
+            failed
+                .body
+                .starts_with("Could not load this pull request: "),
+            "{}",
+            failed.body
+        );
+        assert!(wb(&c).diff_hunks.is_empty());
+        assert!(status_text(&c).starts_with("review #42: "));
+
+        // The detail: description, checks, comments, and every file as highlighted hunks.
+        c.on_forge_reply(detail(42));
+        let view = wb(&c).clone();
+        let shown = view.selected_review_detail().expect("the detail of #42");
+        assert_eq!(
+            (shown.number, shown.body.as_str()),
+            (42, "Colors every hunk.")
+        );
+        assert_eq!(shown.files_count, 2);
+        assert_eq!(
+            shown
+                .checks
+                .iter()
+                .map(|k| (k.name.as_str(), k.status.as_str(), k.conclusion.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("clippy", "completed", "success"),
+                ("tests", "completed", "failure"),
+                ("macos-15", "in_progress", ""),
+            ]
+        );
+        assert_eq!(
+            shown
+                .comments
+                .iter()
+                .map(|k| (k.author.as_str(), k.location.as_deref()))
+                .collect::<Vec<_>>(),
+            [("bob", None), ("carol", Some("src/lib.rs:3"))]
+        );
+        assert_eq!(
+            view.diff_hunks
+                .iter()
+                .map(|h| (h.index, h.file_path.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                (0, Some("src/lib.rs")),
+                (1, Some("src/lib.rs")),
+                (2, Some("plugins/demo.mr")),
+            ],
+            "hunk numbers are unique across the files"
+        );
+        assert!(!view.diff_staged && !view.diff_binary);
+        assert_eq!(view.selected_hunk, 0);
+        // Rust: `fn` is a keyword on both sides, and only the new parameter is marked.
+        let [removed, added, ..] = &view.diff_hunks[0].lines[..] else {
+            panic!("the first hunk: {:?}", view.diff_hunks[0].lines);
+        };
+        assert_eq!(
+            (removed.kind, added.kind),
+            (GitDiffLineKind::Removed, GitDiffLineKind::Added)
+        );
+        for line in [removed, added] {
+            assert!(
+                faces(line).contains(&("fn", DisplayFace::Keyword)),
+                "{:?}",
+                faces(line)
+            );
+            assert!(faces(line).contains(&("u32", DisplayFace::Type)));
+        }
+        assert!(removed.emphasis.is_empty(), "nothing was taken away");
+        assert!(emphasized(added).contains("h:"), "{:?}", emphasized(added));
+        assert!(!emphasized(added).contains("area"));
+        assert_eq!((added.old_line, added.new_line), (None, Some(1)));
+        // A macro call and its numbers.
+        let call = &view.diff_hunks[1].lines[1];
+        assert!(faces(call).iter().any(|(_, f)| *f == DisplayFace::Macro));
+        assert_eq!(emphasized(call), ", 4");
+        // Morrow: strings and keywords, and the operator that changed.
+        let [_, was, now, _] = &view.diff_hunks[2].lines[..] else {
+            panic!("the Morrow hunk: {:?}", view.diff_hunks[2].lines);
+        };
+        assert!(faces(now).contains(&("\"failing\"", DisplayFace::String)));
+        assert!(faces(now).iter().any(|(_, f)| *f == DisplayFace::Keyword));
+        assert!(emphasized(was).contains("passing") && emphasized(now).contains("failing"));
+
+        // `tab` reaches the hunks; a filter starts at its first review and loads it.
+        git_cmd(
+            &mut c,
+            GitWorkbenchCmd::SetReviewFilter(GitReviewFilter::Mine),
+        );
+        let view = wb(&c);
+        assert_eq!(view.review_filter, GitReviewFilter::Mine);
+        assert_eq!(view.selected_index, 0);
+        assert_eq!(view.selected_review().map(|r| r.number), Some(39));
+        assert_eq!(view.diff_title, "#39 Fix caret glide on wrapped lines");
+        assert!(view.review_detail.is_none() && view.diff_hunks.is_empty());
+        // An answer for a review that is no longer selected stays off the screen.
+        c.on_forge_reply(detail(42));
+        assert!(wb(&c).review_detail.is_none() && wb(&c).diff_hunks.is_empty());
+        wait_for(&mut c, "the forge's answer for #39", |c| {
+            wb(c).review_detail.as_ref().is_some_and(|d| d.number == 39)
+        });
+
+        // A new list keeps the selected review selected, wherever it moved to.
+        git_cmd(
+            &mut c,
+            GitWorkbenchCmd::SetReviewFilter(GitReviewFilter::All),
+        );
+        git_cmd(&mut c, GitWorkbenchCmd::Move(2));
+        assert_eq!(wb(&c).selected_review().map(|r| r.number), Some(37));
+        let mut reordered = sample_reviews();
+        reordered.reverse();
+        c.on_forge_reply(list(2, github(), reordered));
+        assert_eq!(wb(&c).selected_review().map(|r| r.number), Some(37));
+        assert_eq!(wb(&c).selected_index, 1);
+
+        // The button toggles; the list outlives the workbench and shows at once.
+        host(&mut c, CommandId::OpenReviews);
+        assert!(c.git_workbench().is_none());
+        host(&mut c, CommandId::OpenGitWorkbench);
+        assert_eq!(wb(&c).tab, GitWorkbenchTab::Status);
+        assert!(wb(&c).forge_ready, "the forge is known on every tab");
+        host(&mut c, CommandId::OpenReviews);
+        let view = wb(&c);
+        assert_eq!(view.tab, GitWorkbenchTab::Reviews);
+        assert_eq!(view.reviews.len(), 4);
+        assert_eq!(view.busy.as_deref(), Some("Loading reviews…"));
+        assert_eq!(view.selected_review().map(|r| r.number), Some(35));
+    }
+
+    #[test]
+    fn the_log_tab_shows_a_commit_as_highlighted_hunks_of_each_file() {
+        if !git_available() {
+            return;
+        }
+        let (mut c, _dir) = repo("wave7c-log");
+        host(&mut c, CommandId::OpenGitWorkbench);
+        wait_for(&mut c, "the first snapshot", |c| {
+            wb(c).busy.is_none() && wb(c).log.len() == 2
+        });
+        git_cmd(&mut c, GitWorkbenchCmd::SwitchTab(GitWorkbenchTab::Log));
+        assert!(wb(&c).diff_hunks.is_empty(), "the commit is on its way");
+        wait_for(&mut c, "the commit's diff", |c| wb(c).diff_hunks.len() == 2);
+        let view = wb(&c).clone();
+        assert!(view.diff_title.ends_with("feat: areas have a height"));
+        assert_eq!(
+            view.diff_hunks
+                .iter()
+                .map(|h| (h.index, h.file_path.as_deref()))
+                .collect::<Vec<_>>(),
+            [(0, Some("notes.md")), (1, Some("src/lib.rs"))]
+        );
+        assert!(!view.diff_staged, "a commit offers no staging");
+        let rust = &view.diff_hunks[1];
+        assert_eq!((rust.added, rust.removed), (2, 2));
+        let signature = rust
+            .lines
+            .iter()
+            .find(|l| l.kind == GitDiffLineKind::Added && l.text.starts_with("pub fn area"))
+            .expect("the new signature");
+        assert!(faces(signature).contains(&("pub", DisplayFace::Keyword)));
+        assert!(faces(signature).contains(&("area", DisplayFace::Function)));
+        assert!(
+            emphasized(signature).contains("h:"),
+            "{:?}",
+            emphasized(signature)
+        );
+        let body = rust
+            .lines
+            .iter()
+            .find(|l| l.kind == GitDiffLineKind::Added && l.text.contains("w * h"))
+            .expect("the new body");
+        assert!(emphasized(body).contains('h'), "{:?}", emphasized(body));
+
+        // The first commit adds both files whole.
+        git_cmd(&mut c, GitWorkbenchCmd::Move(1));
+        assert!(
+            wb(&c).diff_hunks.is_empty(),
+            "another commit empties the pane"
+        );
+        wait_for(&mut c, "the first commit's diff", |c| {
+            wb(c).diff_title.ends_with("init") && wb(c).diff_hunks.len() == 2
+        });
+        assert!(
+            wb(&c)
+                .diff_hunks
+                .iter()
+                .all(|h| h.removed == 0 && h.file_path.is_some())
+        );
+    }
+
+    // ----- composers and quick actions --------------------------------------------------
+
+    #[test]
+    fn the_review_composers_create_and_submit() {
+        if !git_available() {
+            return;
+        }
+        let (mut c, _dir) = repo("wave7c-composers");
+        open_reviews(&mut c);
+
+        // Without a forge, New says what is missing.
+        git_cmd(&mut c, GitWorkbenchCmd::OpenCreateReview);
+        assert!(wb(&c).create_review.is_none());
+        let missing = toast(&c, "warning", "No forge connected").expect("the hint");
+        assert!(
+            missing.detail.contains("no Git remote"),
+            "{}",
+            missing.detail
+        );
+
+        // A pull request for the current branch.
+        c.on_forge_reply(list(1, github(), Vec::new()));
+        git_cmd(
+            &mut c,
+            GitWorkbenchCmd::OpenSubmitReview {
+                number: 7,
+                verdict: "shrug".to_owned(),
+            },
+        );
+        assert_eq!(
+            wb(&c).submit_review.as_ref().map(|r| r.verdict.as_str()),
+            Some(GitSubmitReviewComposer::COMMENT),
+            "an unknown verdict comments"
+        );
+        git_cmd(&mut c, GitWorkbenchCmd::OpenCreateReview);
+        assert!(wb(&c).submit_review.is_none(), "one composer at a time");
+        assert_eq!(
+            wb(&c).create_review,
+            Some(GitCreateReviewComposer::default())
+        );
+        git_cmd(&mut c, GitWorkbenchCmd::CreateReviewSubmit);
+        assert!(toast(&c, "warning", "Pull request needs a title").is_some());
+        assert!(wb(&c).create_review.is_some(), "the composer stays open");
+        git_cmd(
+            &mut c,
+            GitWorkbenchCmd::CreateReviewTitle("Add syntax\nhighlighting".to_owned()),
+        );
+        git_cmd(
+            &mut c,
+            GitWorkbenchCmd::CreateReviewBase("release 1".to_owned()),
+        );
+        git_cmd(
+            &mut c,
+            GitWorkbenchCmd::CreateReviewBody("Colors every hunk.\n\nAnd marks words.".to_owned()),
+        );
+        git_cmd(&mut c, GitWorkbenchCmd::CreateReviewToggleDraft);
+        git_cmd(&mut c, GitWorkbenchCmd::CreateReviewFocus(9));
+        assert_eq!(
+            wb(&c).create_review,
+            Some(GitCreateReviewComposer {
+                title: "Add syntax highlighting".to_owned(),
+                body: "Colors every hunk.\n\nAnd marks words.".to_owned(),
+                base: "release-1".to_owned(),
+                draft: true,
+                focus_field: GitCreateReviewComposer::FIELD_BODY,
+            })
+        );
+        git_cmd(&mut c, GitWorkbenchCmd::CreateReviewCancel);
+        assert!(wb(&c).create_review.is_none());
+        git_cmd(&mut c, GitWorkbenchCmd::OpenCreateReview);
+        git_cmd(
+            &mut c,
+            GitWorkbenchCmd::CreateReviewTitle("Add syntax highlighting".to_owned()),
+        );
+        git_cmd(&mut c, GitWorkbenchCmd::CreateReviewToggleDraft);
+        git_cmd(&mut c, GitWorkbenchCmd::CreateReviewSubmit);
+        assert!(wb(&c).create_review.is_none(), "Create closes the composer");
+        assert_eq!(wb(&c).busy.as_deref(), Some("Opening pull request…"));
+        // The request ran: this repository has no forge to open it on. The list is read
+        // again after every action.
+        wait_for(&mut c, "the forge's answer to Create", |c| {
+            toast(c, "error", "Create draft failed").is_some() && wb(c).busy.is_none()
+        });
+        let failed = toast(&c, "error", "Create draft failed").expect("the toast");
+        assert!(failed.detail.contains("no Git remote"), "{}", failed.detail);
+        assert!(!wb(&c).forge_ready, "the list was read again");
+
+        // A verdict: requesting changes needs words, approving does not.
+        c.on_forge_reply(list(2, github(), Vec::new()));
+        git_cmd(
+            &mut c,
+            GitWorkbenchCmd::OpenSubmitReview {
+                number: 42,
+                verdict: GitSubmitReviewComposer::REQUEST_CHANGES.to_owned(),
+            },
+        );
+        assert_eq!(
+            wb(&c).submit_review,
+            Some(GitSubmitReviewComposer {
+                number: 42,
+                verdict: "request_changes".to_owned(),
+                body: String::new(),
+            })
+        );
+        git_cmd(&mut c, GitWorkbenchCmd::SubmitReviewSubmit);
+        assert!(toast(&c, "warning", "Request changes needs a message").is_some());
+        assert!(wb(&c).submit_review.is_some());
+        git_cmd(
+            &mut c,
+            GitWorkbenchCmd::SubmitReviewBody("Please split the parser.".to_owned()),
+        );
+        git_cmd(
+            &mut c,
+            GitWorkbenchCmd::SubmitReviewVerdict("merge".to_owned()),
+        );
+        assert_eq!(
+            wb(&c).submit_review.as_ref().map(|r| r.verdict.as_str()),
+            Some("comment")
+        );
+        git_cmd(&mut c, GitWorkbenchCmd::SubmitReviewCancel);
+        assert!(wb(&c).submit_review.is_none());
+        git_cmd(
+            &mut c,
+            GitWorkbenchCmd::OpenSubmitReview {
+                number: 42,
+                verdict: GitSubmitReviewComposer::COMMENT.to_owned(),
+            },
+        );
+        git_cmd(
+            &mut c,
+            GitWorkbenchCmd::SubmitReviewVerdict(GitSubmitReviewComposer::APPROVE.to_owned()),
+        );
+        git_cmd(&mut c, GitWorkbenchCmd::SubmitReviewSubmit);
+        assert!(wb(&c).submit_review.is_none(), "Submit closes the composer");
+        assert_eq!(wb(&c).busy.as_deref(), Some("Approving #42…"));
+        wait_for(&mut c, "the forge's answer to the verdict", |c| {
+            toast(c, "error", "Approve #42 failed").is_some() && wb(c).busy.is_none()
+        });
+
+        // The quick actions of the card each name what they do while they run.
+        c.on_forge_reply(list(3, github(), Vec::new()));
+        git_cmd(&mut c, GitWorkbenchCmd::CheckoutReview(42));
+        assert_eq!(wb(&c).busy.as_deref(), Some("Checking out #42…"));
+        git_cmd(
+            &mut c,
+            GitWorkbenchCmd::MergeReview {
+                number: 42,
+                squash: true,
+            },
+        );
+        assert_eq!(wb(&c).busy.as_deref(), Some("Merging #42…"));
+        git_cmd(&mut c, GitWorkbenchCmd::ApproveReview(39));
+        assert_eq!(wb(&c).busy.as_deref(), Some("Approving #39…"));
+        wait_for(&mut c, "the forge's answers", |c| {
+            [
+                "Checkout #42 failed",
+                "Squash merge #42 failed",
+                "Approve #39 failed",
+            ]
+            .iter()
+            .all(|title| toast(c, "error", title).is_some())
+                && wb(c).busy.is_none()
+        });
+
+        // What the forge says when it works: a toast that names the review, and the list
+        // is asked for again.
+        c.on_forge_reply(list(4, github(), sample_reviews()));
+        c.on_forge_reply(done(
+            ForgeAction::Review {
+                number: 42,
+                verdict: ReviewVerdict::Approve,
+                body: String::new(),
+            },
+            "Approved pull request #42",
+        ));
+        assert_eq!(
+            toast(&c, "success", "Approved #42").map(|t| t.detail.as_str()),
+            Some("Add syntax-highlighted diffs")
+        );
+        assert_eq!(wb(&c).busy.as_deref(), Some("Loading reviews…"));
+        c.on_forge_reply(done(
+            ForgeAction::Create {
+                title: "Add syntax highlighting".to_owned(),
+                body: String::new(),
+                base: String::new(),
+                draft: false,
+            },
+            "https://github.com/niklas-heer/zeile/pull/43\n",
+        ));
+        assert_eq!(
+            toast(&c, "success", "Pull request opened").map(|t| t.detail.as_str()),
+            Some("https://github.com/niklas-heer/zeile/pull/43")
+        );
+        c.on_forge_reply(done(
+            ForgeAction::Checkout(39),
+            "Switched to branch 'fix/caret-glide'",
+        ));
+        assert_eq!(
+            toast(&c, "success", "Checked out #39").map(|t| t.detail.as_str()),
+            Some("Fix caret glide on wrapped lines")
+        );
+        c.on_forge_reply(done(
+            ForgeAction::Merge {
+                number: 35,
+                squash: true,
+            },
+            "",
+        ));
+        assert_eq!(
+            toast(&c, "success", "Squash-merged #35").map(|t| t.detail.as_str()),
+            Some("Document the forge externs")
+        );
+    }
+
+    // ----- the forge_reviews plugin -----------------------------------------------------
+
+    /// Applies one write of a `forge_reviews` run.
+    fn write(c: &mut Controller, write: QueuedWrite) {
+        let result = DispatchResult {
+            writes: vec![write],
+            ..DispatchResult::default()
+        };
+        c.apply_dispatch(FORGE_PLUGIN, result, None);
+    }
+
+    fn work(kind: &str, payload_json: String) -> QueuedWrite {
+        QueuedWrite::RequestWork(WorkRequest {
+            id: format!("forge_reviews.{kind}"),
+            kind: kind.to_owned(),
+            payload_json,
+        })
+    }
+
+    #[test]
+    fn the_forge_reviews_plugin_reads_and_writes_through_the_host() {
+        if !git_available() {
+            return;
+        }
+        let (mut c, _dir) = repo("wave7c-plugin");
+
+        // Nothing asked for the list yet: plugins read "no forge tool".
+        assert_eq!(
+            c.snapshot().forge_list_json,
+            zeile_plugin_host::EMPTY_FORGE_LIST_JSON
+        );
+        // Showing the panel asks for it, and says that it is loading.
+        c.open_plugin_buffer(FORGE_PLUGIN);
+        let loading = plugin_list(&c);
+        assert!(loading.cli_available && loading.authenticated && loading.reviews.is_empty());
+        assert_eq!(loading.detail, "Loading reviews…");
+        wait_for(&mut c, "the forge's answer", |c| c.forge.loaded);
+        let none = plugin_list(&c);
+        assert!(none.forge.is_empty() && !none.cli_available);
+        assert!(none.detail.contains("no Git remote"), "{}", none.detail);
+        assert!(
+            panel_text(&c, FORGE_PLUGIN).contains("No forge tool found"),
+            "{}",
+            panel_text(&c, FORGE_PLUGIN)
+        );
+
+        // The list as `editor.forge_list_json` answers it, and the panel that reads it.
+        c.on_forge_reply(list(1, github(), sample_reviews()));
+        let listed = plugin_list(&c);
+        assert_eq!(
+            (
+                listed.forge.as_str(),
+                listed.review_noun.as_str(),
+                listed.cli_name.as_str()
+            ),
+            ("github", "Pull Request", "gh")
+        );
+        assert!(listed.cli_available && listed.authenticated);
+        assert_eq!(
+            listed
+                .reviews
+                .iter()
+                .map(|r| (r.number, r.ci_status.as_str(), r.review_decision.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (42, "passing", "approved"),
+                (39, "failing", "changes_requested"),
+                (37, "pending", "review_required"),
+                (35, "", ""),
+            ]
+        );
+        let first = &listed.reviews[0];
+        assert_eq!(
+            (first.source_branch.as_str(), first.target_branch.as_str()),
+            ("feat/diffs", "main")
+        );
+        assert_eq!((first.additions, first.deletions), (128, 34));
+        assert_eq!(first.updated, "2026-01-02T03:04:05Z");
+        assert!(listed.reviews[1].mine && listed.reviews[2].review_requested);
+        let panel = panel_text(&c, FORGE_PLUGIN);
+        assert!(
+            panel.contains("#42 Add syntax-highlighted diffs"),
+            "{panel}"
+        );
+        assert!(panel.contains("+128 -34"), "{panel}");
+        assert!(c.snapshot().forge_details.is_empty());
+
+        // `forge.detail` work goes to the forge, not to a `work` run of the plugin.
+        let ask = json_payload(&ForgeDetailRequest { number: 42 }).expect("a payload");
+        write(&mut c, work(FORGE_DETAIL_WORK, ask));
+        wait_for(&mut c, "the forge's answer for #42", |c| {
+            status_text(c).starts_with("review #42: ")
+        });
+        write(&mut c, work(FORGE_DETAIL_WORK, "{}".to_owned()));
+        assert!(
+            status_text(&c).contains("forge.detail needs a review number"),
+            "{}",
+            status_text(&c)
+        );
+        c.on_forge_reply(detail(42));
+        let details = c.snapshot().forge_details;
+        assert_eq!(details.keys().copied().collect::<Vec<_>>(), [42]);
+        let loaded: ForgeDetailInfo = serde_json::from_str(&details[&42]).expect("a detail");
+        assert_eq!(loaded.summary.number, 42);
+        assert_eq!(
+            (loaded.body.as_str(), loaded.file_count),
+            ("Colors every hunk.", 2)
+        );
+        assert_eq!(
+            loaded
+                .checks
+                .iter()
+                .map(|k| (k.name.as_str(), k.status.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("clippy", "passing"),
+                ("tests", "failing"),
+                ("macos-15", "pending")
+            ]
+        );
+        assert_eq!(
+            loaded
+                .comments
+                .iter()
+                .map(|k| (k.author.as_str(), k.path.as_str(), k.line))
+                .collect::<Vec<_>>(),
+            [("bob", "", 0), ("carol", "src/lib.rs", 2)]
+        );
+
+        // The plugin's writes reach the forge: it answers that there is none.
+        write(&mut c, QueuedWrite::ForgeCheckout { number: 42 });
+        write(
+            &mut c,
+            QueuedWrite::ForgeReview {
+                number: 42,
+                verdict: "approve".to_owned(),
+                body: String::new(),
+            },
+        );
+        write(
+            &mut c,
+            QueuedWrite::ForgeCreate {
+                title: "Add syntax highlighting".to_owned(),
+                body: "Colors every hunk.".to_owned(),
+                base: "main".to_owned(),
+                draft: false,
+            },
+        );
+        wait_for(&mut c, "the forge's answers", |c| {
+            ["Checkout #42 failed", "Approve #42 failed", "Create failed"]
+                .iter()
+                .all(|title| toast(c, "error", title).is_some())
+                && plugin_list(c).forge.is_empty()
+        });
+        assert!(
+            c.snapshot().forge_details.is_empty(),
+            "details go with the reviews they describe"
+        );
+        // What the broker would never queue is refused here too.
+        write(
+            &mut c,
+            QueuedWrite::ForgeReview {
+                number: 42,
+                verdict: "merge".to_owned(),
+                body: String::new(),
+            },
+        );
+        assert!(
+            status_text(&c).contains("forge review refused"),
+            "{}",
+            status_text(&c)
+        );
+        write(&mut c, QueuedWrite::ForgeCheckout { number: 0 });
+        assert!(status_text(&c).contains("forge checkout refused"));
+
+        // `forge.refresh` reads the list again.
+        c.on_forge_reply(list(2, github(), sample_reviews()));
+        assert_eq!(plugin_list(&c).reviews.len(), 4);
+        write(&mut c, work(FORGE_REFRESH_WORK, String::new()));
+        wait_for(&mut c, "the refreshed list", |c| {
+            plugin_list(c).forge.is_empty()
+        });
+
+        // `+ New PR` opens the composer in the workbench.
+        c.on_forge_reply(list(3, github(), sample_reviews()));
+        assert!(c.git_workbench().is_none());
+        c.plugin_action(FORGE_PLUGIN, Action::new("forge:open_create"));
+        let view = wb(&c);
+        assert_eq!(view.tab, GitWorkbenchTab::Reviews);
+        assert!(view.forge_ready && view.reviews.len() == 4);
+        assert_eq!(view.create_review, Some(GitCreateReviewComposer::default()));
+        git_cmd(&mut c, GitWorkbenchCmd::CreateReviewCancel);
+
+        // `Open in Git Workbench` selects the review and loads it.
+        c.plugin_action(
+            FORGE_PLUGIN,
+            Action {
+                name: "forge:open_workbench".to_owned(),
+                int_arg: 39,
+                ..Action::default()
+            },
+        );
+        let view = wb(&c);
+        assert_eq!(view.selected_review().map(|r| r.number), Some(39));
+        assert_eq!(view.diff_title, "#39 Fix caret glide on wrapped lines");
+        assert!(view.review_detail.is_none());
+        // A review the filter hides shows under All.
+        git_cmd(
+            &mut c,
+            GitWorkbenchCmd::SetReviewFilter(GitReviewFilter::CiFailed),
+        );
+        assert_eq!(wb(&c).selected_review().map(|r| r.number), Some(39));
+        c.plugin_action(
+            FORGE_PLUGIN,
+            Action {
+                name: "forge:open_workbench".to_owned(),
+                int_arg: 37,
+                ..Action::default()
+            },
+        );
+        assert_eq!(wb(&c).review_filter, GitReviewFilter::All);
+        assert_eq!(wb(&c).selected_review().map(|r| r.number), Some(37));
+        // Without a number the selection stays.
+        c.plugin_action(FORGE_PLUGIN, Action::new("forge:open_workbench"));
+        assert_eq!(wb(&c).selected_review().map(|r| r.number), Some(37));
+        // The plugin's `n` key is the same host action.
+        c.plugin_key(FORGE_PLUGIN, "n", 0);
+        assert!(wb(&c).create_review.is_some());
+        // Another plugin's action of that name is its own business.
+        git_cmd(&mut c, GitWorkbenchCmd::CreateReviewCancel);
+        c.plugin_action("outline", Action::new("forge:open_create"));
+        assert!(wb(&c).create_review.is_none());
+    }
+
+    // ----- scenes -----------------------------------------------------------------------
+
+    #[test]
+    fn the_reviews_scene_shows_what_it_promises() {
+        let dir = test_dir("wave7c-scene");
+        let mut c = Controller::new(ControllerOptions::isolated(&dir));
+
+        c.apply_scene("reviews");
+        let view = wb(&c).clone();
+        assert_eq!(view.tab, GitWorkbenchTab::Reviews);
+        assert_eq!(
+            (view.forge_label.as_str(), view.forge_review_noun.as_str()),
+            ("GitHub (gh)", "Pull Requests")
+        );
+        assert!(view.forge_ready && view.busy.is_none());
+        assert_eq!(
+            view.reviews.iter().map(|r| r.number).collect::<Vec<_>>(),
+            [42, 39, 37, 35]
+        );
+        // Every badge of the list is on screen.
+        assert!(view.reviews[0].approved() && view.reviews[0].ci_pending());
+        assert!(view.reviews[1].changes_requested() && view.reviews[1].ci_passed());
+        assert!(view.reviews[1].is_mine);
+        assert!(view.reviews[2].draft && view.reviews[2].review_requested);
+        assert!(view.reviews[3].ci_failed());
+        for filter in [
+            GitReviewFilter::Mine,
+            GitReviewFilter::ToReview,
+            GitReviewFilter::CiFailed,
+        ] {
+            let mut filtered = view.clone();
+            filtered.review_filter = filter;
+            assert_eq!(filtered.filtered_reviews().count(), 1, "{filter:?}");
+        }
+        let selected = view.selected_review().expect("a selected review");
+        assert_eq!((selected.number, selected.author.as_str()), (42, "alice"));
+        assert_eq!((selected.additions, selected.deletions), (128, 34));
+        assert_eq!(
+            (selected.head_branch.as_str(), selected.base_branch.as_str()),
+            ("feat/diffs", "main")
+        );
+        assert_eq!(selected.updated_at, "2 hours ago");
+        assert_eq!(view.diff_title, "#42 Add syntax-highlighted diffs");
+
+        // Its card: checks, description, and an inline comment.
+        let shown = view.selected_review_detail().expect("the detail of #42");
+        assert_eq!(
+            shown
+                .checks
+                .iter()
+                .map(|k| k.name.as_str())
+                .collect::<Vec<_>>(),
+            ["clippy", "tests", "macos-15"]
+        );
+        assert!(shown.body.starts_with("Diffs were plain text."));
+        assert_eq!(shown.comments.len(), 1);
+        assert_eq!(
+            shown.comments[0].location.as_deref(),
+            Some("crates/zeile-app/src/git_workbench.rs:148")
+        );
+        assert_eq!(shown.files_count, 2);
+
+        // A Rust and a Morrow file, highlighted, with the changed words marked.
+        assert_eq!(
+            view.diff_hunks
+                .iter()
+                .map(|h| (h.index, h.file_path.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                (0, Some("crates/zeile-app/src/git_workbench.rs")),
+                (1, Some("plugins/forge_reviews.mr")),
+                (2, Some("plugins/forge_reviews.mr")),
+            ]
+        );
+        for hunk in &view.diff_hunks {
+            assert!(
+                hunk.lines.iter().any(|l| !l.runs.is_empty()),
+                "{}",
+                hunk.header
+            );
+        }
+        let signature = view.diff_hunks[0]
+            .lines
+            .iter()
+            .find(|l| l.kind == GitDiffLineKind::Added && l.text.starts_with("fn hunk_view"))
+            .expect("the new signature");
+        assert!(faces(signature).contains(&("fn", DisplayFace::Keyword)));
+        assert!(
+            emphasized(signature).contains("path"),
+            "{:?}",
+            emphasized(signature)
+        );
+        let arm = view.diff_hunks[1]
+            .lines
+            .iter()
+            .find(|l| l.kind == GitDiffLineKind::Added && l.text.contains("\"passing\""))
+            .expect("the rewritten match arm");
+        assert!(faces(arm).contains(&("\"passing\"", DisplayFace::String)));
+        assert_eq!(emphasized(arm), "✓");
+        let diff: String = view
+            .diff_hunks
+            .iter()
+            .flat_map(|h| h.lines.iter().map(|l| l.text.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for ligature in ["->", "=>", "!=", "::", "=="] {
+            assert!(diff.contains(ligature), "{ligature}");
+        }
+
+        // The plugin's panel reads the same forge.
+        let listed = plugin_list(&c);
+        assert_eq!((listed.forge.as_str(), listed.reviews.len()), ("github", 4));
+        assert_eq!(
+            c.snapshot()
+                .forge_details
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            [42]
+        );
+
+        // The next scene starts without a forge.
+        c.apply_scene("git_workbench");
+        let view = wb(&c);
+        assert_eq!(view.tab, GitWorkbenchTab::Status);
+        assert!(!view.forge_ready && view.reviews.is_empty());
+        assert_eq!(
+            c.snapshot().forge_list_json,
+            zeile_plugin_host::EMPTY_FORGE_LIST_JSON
+        );
     }
 }

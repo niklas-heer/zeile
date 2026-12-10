@@ -13,12 +13,14 @@ use zeile_core::{
 };
 use zeile_protocol::{Action, GitDiff, GitFileStatus, GitStatusEntry};
 use zeile_services::{
-    ActivityEvent, AgentActivitySnapshot, AgentEdit, AgentTask, AnsiSpan, LspDiagnosticItem,
-    StatsStore, SyntaxEngine, TerminalLine, TerminalSnapshot, compute_gutter_diff,
+    ActivityEvent, AgentActivitySnapshot, AgentEdit, AgentTask, AnsiSpan, ChecksRollup, ForgeKind,
+    ForgeReply, ForgeStatus, LspDiagnosticItem, RequestId, ReviewCheck, ReviewComment,
+    ReviewDetail, ReviewSummary, StatsStore, SyntaxEngine, TerminalLine, TerminalSnapshot,
+    compute_gutter_diff,
 };
 use zeile_ui_rune::{
-    GitBranchView, GitDiffHunkView, GitDiffLine, GitDiffLineKind, GitLogView, GitSectionKind,
-    GitStashView, GitStatusItem, GitWorkbenchView, RecentProject, SettingsCategoryTab, StartPage,
+    GitBranchView, GitDiffHunkView, GitLogView, GitSectionKind, GitStashView, GitStatusItem,
+    GitWorkbenchTab, GitWorkbenchView, RecentProject, SettingsCategoryTab, StartPage,
     TerminalDrawer,
 };
 
@@ -46,6 +48,7 @@ pub const SCENES: &[&str] = &[
     "light",
     "git_workbench",
     "settings",
+    "reviews",
 ];
 
 /// The manifest beside the sample parser: a second tab in the code scenes.
@@ -252,6 +255,7 @@ pub fn apply(c: &mut Controller, name: &str) {
         "light" => light(c),
         "git_workbench" => git_workbench(c),
         "settings" => settings(c),
+        "reviews" => reviews(c),
         other => c.ws.set_status(
             zeile_core::Severity::Error,
             format!(
@@ -296,6 +300,7 @@ fn reset(c: &mut Controller) {
     c.knowledge_rev += 1;
     c.studio.reset_for_scene();
     c.git = crate::git_workbench::GitWorkbench::default();
+    c.forge = crate::reviews::ForgeCache::default();
     c.config_studio.view = None;
     c.restore_fonts();
     c.plugins.set_record_all_runs(false);
@@ -629,44 +634,80 @@ fn light(c: &mut Controller) {
     let _ = c.set_theme("zeile-light");
 }
 
-/// One line of a scene diff: `' '` context, `'+'` added, `'-'` removed, numbered from the
-/// hunk's start lines.
-fn diff_lines(old_start: u32, new_start: u32, lines: &[(char, &str)]) -> Vec<GitDiffLine> {
-    let (mut old, mut new) = (old_start, new_start);
-    lines
-        .iter()
-        .map(|&(sign, text)| {
-            let (kind, old_line, new_line) = match sign {
-                '+' => (GitDiffLineKind::Added, None, Some(new)),
-                '-' => (GitDiffLineKind::Removed, Some(old), None),
-                _ => (GitDiffLineKind::Context, Some(old), Some(new)),
-            };
-            old += u32::from(old_line.is_some());
-            new += u32::from(new_line.is_some());
-            GitDiffLine {
-                kind,
-                old_line,
-                new_line,
-                text: text.to_owned(),
-            }
-        })
-        .collect()
-}
+/// The unstaged change to `src/config.rs` in the workbench scene, as `git diff` prints it.
+const CONFIG_PATCH: &str = r##"diff --git a/src/config.rs b/src/config.rs
+index 762e94a..a71bdee 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -31,5 +31,8 @@ impl fmt::Display for Value
+ pub fn parse(src: &str) -> Result<BTreeMap<String, Entry>, String> {
+     let mut entries = BTreeMap::new();
+-    for raw in src.lines() {
++    for (idx, raw) in src.lines().enumerate() {
+         let line = raw.trim();
++        if line.is_empty() || line.starts_with('#') {
++            continue;
++        }
+         let entry = parse_line(line).map_err(|e| format!("{idx}: {e}"))?;
+@@ -52,6 +55,8 @@ fn parse_value(raw: &str) -> Value
+     match raw {
+         "true" => Value::Bool(true),
+         "false" => Value::Bool(false),
+-        other => Value::Text(other.to_owned()),
++        other if other.parse::<i64>().is_ok() => Value::Int(other.parse().unwrap_or(0)),
++        other if other != "null" => Value::Text(other.to_owned()),
++        _ => Value::Null,
+     }
+ }
+"##;
 
-fn diff_hunk(
-    index: usize,
-    header: &str,
-    old_start: u32,
-    new_start: u32,
-    lines: &[(char, &str)],
-) -> GitDiffHunkView {
-    GitDiffHunkView {
-        index,
-        header: header.to_owned(),
-        added: lines.iter().filter(|(sign, _)| *sign == '+').count(),
-        removed: lines.iter().filter(|(sign, _)| *sign == '-').count(),
-        lines: diff_lines(old_start, new_start, lines),
-    }
+/// The changes of pull request #42 in the reviews scene, as `gh pr diff` prints them: one
+/// hunk of Rust and two of a Morrow plugin, short enough that both files show at once.
+const REVIEW_PATCH: &str = r##"diff --git a/crates/zeile-app/src/git_workbench.rs b/crates/zeile-app/src/git_workbench.rs
+index c7cf8dd..479123c 100644
+--- a/crates/zeile-app/src/git_workbench.rs
++++ b/crates/zeile-app/src/git_workbench.rs
+@@ -148,5 +148,6 @@ fn status_items(status: &GitStatus) -> Vec<GitStatusItem> {
+-fn hunk_view(hunk: &DiffHunk) -> GitDiffHunkView {
++fn hunk_view(hunk: &DiffHunk, path: Option<&str>) -> GitDiffHunkView {
+     let count = |kind| hunk.lines.iter().filter(|l| l.kind == kind).count();
+     GitDiffHunkView {
+         index: hunk.index,
++        file_path: path.map(str::to_owned),
+         header: hunk.header.clone(),
+diff --git a/plugins/forge_reviews.mr b/plugins/forge_reviews.mr
+index 6e7a9c7..b836688 100644
+--- a/plugins/forge_reviews.mr
++++ b/plugins/forge_reviews.mr
+@@ -377,7 +377,8 @@ fn diffstat(r: editor.ForgeReview) -> String {
+ fn ci_mark(ci: String) -> String {
+     match ci {
+-        "passing" => "",
++        "passing" => "✓",
+         "failing" => "CI ✗",
++        "pending" => "CI …",
+         _ => "",
+     }
+ }
+@@ -398,5 +399,9 @@ fn row_detail(r: editor.ForgeReview) -> String {
+     if r.additions > 0 || r.deletions > 0 {
+         parts.push(diffstat(r))
+     }
++    let ci = ci_mark(r.ci_status)
++    if ci != "" {
++        parts.push(ci)
++    }
+     parts.join(" · ")
+ }
+"##;
+
+/// The hunks of a scene patch for one file, read the way the services read a diff from
+/// Git: fragment syntax highlighting and the changed words of each rewritten line.
+fn patch_hunks(path: &str, patch: &str) -> Vec<GitDiffHunkView> {
+    let mut diff = zeile_services::parse_unified_diff(path, false, patch);
+    zeile_services::highlight_parsed_diff_partial(&mut diff);
+    zeile_services::compute_intraline_emphasis(&mut diff);
+    crate::git_workbench::file_hunks(&diff)
 }
 
 /// The full-canvas Git Workbench on `main`, two commits ahead: staged, unstaged, and
@@ -676,6 +717,13 @@ fn git_workbench(c: &mut Controller) {
     config_rs(c);
     c.note_focus();
     showcase_fonts(c);
+    c.git.view = Some(workbench_view());
+    c.ws.clear_status();
+}
+
+/// The repository of the workbench scenes: `main`, two commits ahead, on its Status tab
+/// with `src/config.rs` selected.
+fn workbench_view() -> GitWorkbenchView {
     let file = |path: &str, status: &str, section, added: usize, removed: usize| GitStatusItem {
         path: path.to_owned(),
         status: status.to_owned(),
@@ -710,7 +758,7 @@ fn git_workbench(c: &mut Controller) {
         branch: branch.to_owned(),
         message: message.to_owned(),
     };
-    c.git.view = Some(GitWorkbenchView {
+    GitWorkbenchView {
         branch: "main".to_owned(),
         upstream: Some("origin/main".to_owned()),
         ahead: 2,
@@ -727,54 +775,7 @@ fn git_workbench(c: &mut Controller) {
         ],
         selected_index: 2,
         diff_title: "src/config.rs".to_owned(),
-        diff_hunks: vec![
-            diff_hunk(
-                0,
-                "@@ -31,6 +31,9 @@ impl fmt::Display for Value",
-                31,
-                31,
-                &[
-                    (
-                        ' ',
-                        "pub fn parse(src: &str) -> Result<BTreeMap<String, Entry>, String> {",
-                    ),
-                    (' ', "    let mut entries = BTreeMap::new();"),
-                    ('-', "    for raw in src.lines() {"),
-                    ('+', "    for (idx, raw) in src.lines().enumerate() {"),
-                    (' ', "        let line = raw.trim();"),
-                    ('+', "        if line.is_empty() || line.starts_with('#') {"),
-                    ('+', "            continue;"),
-                    ('+', "        }"),
-                    (
-                        ' ',
-                        "        let entry = parse_line(line).map_err(|e| format!(\"{idx}: {e}\"))?;",
-                    ),
-                ],
-            ),
-            diff_hunk(
-                1,
-                "@@ -52,7 +55,9 @@ fn parse_value(raw: &str) -> Value",
-                52,
-                55,
-                &[
-                    (' ', "    match raw {"),
-                    (' ', "        \"true\" => Value::Bool(true),"),
-                    (' ', "        \"false\" => Value::Bool(false),"),
-                    ('-', "        other => Value::Text(other.to_owned()),"),
-                    (
-                        '+',
-                        "        other if other.parse::<i64>().is_ok() => Value::Int(other.parse().unwrap_or(0)),",
-                    ),
-                    (
-                        '+',
-                        "        other if other != \"null\" => Value::Text(other.to_owned()),",
-                    ),
-                    ('+', "        _ => Value::Null,"),
-                    (' ', "    }"),
-                    (' ', "}"),
-                ],
-            ),
-        ],
+        diff_hunks: patch_hunks("src/config.rs", CONFIG_PATCH),
         branches: vec![
             branch(
                 "main",
@@ -893,6 +894,133 @@ fn git_workbench(c: &mut Controller) {
             ),
         ],
         ..GitWorkbenchView::default()
+    }
+}
+
+/// The Git Workbench on its Reviews tab: four open GitHub pull requests (approved, changes
+/// requested, a draft, failing CI) and #42 selected with its checks, description, an inline
+/// comment, and a Rust and a Morrow file changed. The forge's answers go through the same
+/// path as live ones, so the `forge_reviews` panel lists the same reviews.
+fn reviews(c: &mut Controller) {
+    config_rs(c);
+    c.note_focus();
+    showcase_fonts(c);
+    let review = |number: u64, title: &str, author: &str, head: &str| ReviewSummary {
+        number,
+        title: title.to_owned(),
+        author: author.to_owned(),
+        state: "open".to_owned(),
+        head_branch: head.to_owned(),
+        base_branch: "main".to_owned(),
+        url: format!("https://github.com/niklas-heer/zeile/pull/{number}"),
+        ..ReviewSummary::default()
+    };
+    // The forge sends timestamps; a scene says how long ago, so the picture never ages.
+    let reviews = vec![
+        ReviewSummary {
+            review_decision: "APPROVED".to_owned(),
+            checks: ChecksRollup::Pending,
+            comments_count: 3,
+            additions: 128,
+            deletions: 34,
+            updated_at: "2 hours ago".to_owned(),
+            ..review(42, "Add syntax-highlighted diffs", "alice", "feat/diffs")
+        },
+        ReviewSummary {
+            review_decision: "CHANGES_REQUESTED".to_owned(),
+            checks: ChecksRollup::Pass,
+            comments_count: 5,
+            additions: 12,
+            deletions: 3,
+            updated_at: "5 hours ago".to_owned(),
+            is_mine: true,
+            ..review(
+                39,
+                "Fix caret glide on wrapped lines",
+                "niklas",
+                "fix/caret-glide",
+            )
+        },
+        ReviewSummary {
+            draft: true,
+            review_decision: "REVIEW_REQUIRED".to_owned(),
+            checks: ChecksRollup::Pending,
+            additions: 310,
+            deletions: 45,
+            updated_at: "yesterday".to_owned(),
+            review_requested: true,
+            ..review(
+                37,
+                "Rework the plugin inspector",
+                "bob",
+                "feat/plugin-inspector",
+            )
+        },
+        ReviewSummary {
+            checks: ChecksRollup::Fail,
+            comments_count: 1,
+            additions: 46,
+            deletions: 8,
+            updated_at: "3 days ago".to_owned(),
+            ..review(
+                35,
+                "Document the forge externs",
+                "carol",
+                "docs/forge-externs",
+            )
+        },
+    ];
+    let check = |name: &str, status: &str, conclusion: &str| ReviewCheck {
+        name: name.to_owned(),
+        status: status.to_owned(),
+        conclusion: conclusion.to_owned(),
+    };
+    let detail = ReviewDetail {
+        summary: reviews[0].clone(),
+        body: "Diffs were plain text. This colors every hunk with the theme's syntax faces \
+               and marks the words that changed inside a rewritten line. Commits and \
+               reviews highlight from the patch alone."
+            .to_owned(),
+        checks: vec![
+            check("clippy", "completed", "success"),
+            check("tests", "completed", "success"),
+            check("macos-15", "in_progress", ""),
+        ],
+        comments: vec![ReviewComment {
+            author: "carol".to_owned(),
+            body: "Could `hunk_view` borrow the path from the file it belongs to? Then the \
+                   banner and the hunk can never disagree."
+                .to_owned(),
+            created_at: "1 hour ago".to_owned(),
+            path: Some("crates/zeile-app/src/git_workbench.rs".to_owned()),
+            line: Some(148),
+        }],
+        files: zeile_services::parse_multi_file_diff(REVIEW_PATCH),
+    };
+    c.git.view = Some(GitWorkbenchView {
+        tab: GitWorkbenchTab::Reviews,
+        selected_index: 0,
+        ..workbench_view()
+    });
+    c.on_forge_reply(ForgeReply::List {
+        request_id: RequestId(1),
+        result: Ok((
+            ForgeStatus {
+                kind: ForgeKind::GitHub,
+                cli_name: "gh".to_owned(),
+                cli_available: true,
+                authenticated: true,
+                host: "github.com".to_owned(),
+                repo_slug: "niklas-heer/zeile".to_owned(),
+                detail: "Signed in to github.com as niklas".to_owned(),
+            },
+            reviews,
+        )),
+    });
+    c.on_forge_reply(ForgeReply::Detail {
+        request_id: RequestId(2),
+        number: 42,
+        result: Ok(Box::new(detail)),
     });
     c.ws.clear_status();
 }

@@ -8,9 +8,10 @@ Zeile is a native, GPU-rendered modal editor written in Rust for people who writ
 
 If you use Neovim, Helix, or Emacs, you know the tradeoff. Terminal grids make code fast, then flatten Markdown, Org outlines, tables, and diagrams into plain monospace text. You end up juggling a terminal editor for code, Obsidian for linked notes, another tool for planning, and separate windows for coding agents and terminals.
 
-Zeile brings those workflows into one native app built on [Morrow](https://github.com/morrow-lang/morrow) and [Rune](https://github.com/anomalyco/rune). Every built-in feature (Files, Outline, Diagnostics, Git Status, Org Mode, Vault Graph, Agent Studio, Projects, Terminal Companion, Zeile Wrapped, and Plugin Manager) is written in Morrow using the exact same public plugin API available to users.
+Zeile brings those workflows into one native app built on [Morrow](https://github.com/morrow-lang/morrow) and [Rune](https://github.com/anomalyco/rune). Every built-in feature lives as readable, unit-tested Morrow source right at the root of this repository in [`plugins/`](plugins/) (12 built-in plugins: Files, Outline, Diagnostics, Git Status, Forge Reviews, Org Mode, Vault Graph, Agent Studio, Projects, Terminal Companion, Zeile Wrapped, and Plugin Manager) and [`presets/`](presets/) (4 keymap homes and pure-Morrow themes), using the exact same public capability-checked [`editor.mr`](plugins/editor.mr) API available to users.
 
-- **Keyboard-driven Git Workbench (`space G`, `C-x M-g`).** Eliminate the need for Magit or lazygit: stage or unstage whole files or individual diff hunks (`s`/`u`), discard with confirmation (`x`), compose commits with `--amend` and live 50/72 counters (`c`), inspect commit logs with graph rails and live diffs (`2`), manage branches (`3`) and stashes (`4`), fetch/pull/push non-interactively (`f`/`F`/`P`), and discover every binding from the bottom keycap bar or `?` transient sheet.
+- **Keyboard-driven Git Workbench with Syntax-Highlighted Diffs (`space G`, `C-x M-g`).** Eliminate the need for Magit or lazygit: stage or unstage whole files or individual diff hunks (`s`/`u`) with full-file and partial-fragment Tree-sitter syntax highlighting, word-level intraline emphasis, and OpenType ligatures; discard with confirmation (`x`); compose commits with `--amend` and live 50/72 counters (`c`); browse commit logs with graph rails (`2`), branches (`3`), and stashes (`4`); fetch/pull/push non-interactively (`f`/`F`/`P`); and discover every binding from the bottom keycap bar or `?` transient sheet.
+- **Merge Requests & Pull Requests in Morrow (`space R`, `space g r`, `[5] Reviews`).** Powered by [`plugins/forge_reviews.mr`](plugins/forge_reviews.mr) over GitHub CLI (`gh`), GitLab CLI (`glab`), and Gitea (`tea`). List open PRs/MRs, filter by `All` / `Mine` / `To Review` / `CI Failed`, inspect CI checks, inline comments, and syntax-highlighted multi-file diffs, create new PRs/MRs (`n`), submit reviews or approve (`r`/`a`), check out locally (`o`), and merge (`M`).
 - **Searchable Config Studio synced live with `config.mr` (`space ,`, `space h c`, `,` in palette).** Search and toggle settings from the full-canvas Config Studio or directly in the Command Palette. Every change applies immediately and compiles into verified, idiomatic pure Morrow in `~/.config/zeile/config.mr` (backing up hand-written configs first). Press `e` at any time to edit `config.mr` directly and watch changes live-reload back into the UI.
 - **Nerd Fonts & OpenType programming ligatures (`space t l`, `space t n`, `C-+`/`C--`/`C-0`).** Auto-detects installed Nerd Fonts (`JetBrainsMono Nerd Font`, `FiraCode Nerd Font`, `CaskaydiaCove Nerd Font`, etc.), switches fonts live with zero restart, and shapes real OpenType `calt`/`liga` programming ligatures (`->`, `=>`, `!=`, `>=`, `::`) with a live typography preview card.
 - **"One Line" GPU workbench.** Flush edge-to-edge panes with draggable hairline splits, per-pane buffer tabs, breadcrumbs, a slim command strip with a central palette launcher, a collapsible sidebar rail with an icon switcher, a living amber caret with indent guides, bracket-pair matching, and an overview ruler.
@@ -28,9 +29,11 @@ Zeile brings those workflows into one native app built on [Morrow](https://githu
 
 ## Screenshots
 
-### Keyboard-driven Git Workbench (Magit / lazygit replacement) and Live Config Studio
+### Keyboard-driven Git Workbench, Pull/Merge Request Reviews, and Live Config Studio
 
-![Zeile Git Workbench with hunk-level staging, branches, log, stashes, and discoverable keybar](assets/screenshots/git_workbench.png)
+![Zeile Git Workbench with syntax-highlighted diffs, intraline emphasis, hunk staging, and discoverable keybar](assets/screenshots/git_workbench.png)
+
+![Zeile Pull and Merge Request Reviews powered by Morrow forge_reviews.mr with CI checks, comments, and multi-file syntax-highlighted diffs](assets/screenshots/reviews.png)
 
 ![Zeile Config Studio with live Nerd Font & ligature preview synced side-by-side with config.mr](assets/screenshots/settings.png)
 
@@ -102,7 +105,7 @@ cargo build --release -p zeile-app
 
 ## Quick start and CLI
 
-Open a file or try any of the 18 built-in demo scenes (`code`, `light`, `start`, `palette`, `whichkey`, `git_workbench`, `settings`, `markdown`, `git`, `stress`, `themes`, `inspector`, `org`, `graph`, `zen`, `agent`, `terminal`, `wrapped`):
+Open a file or try any of the 19 built-in demo scenes (`code`, `light`, `start`, `palette`, `whichkey`, `git_workbench`, `reviews`, `settings`, `markdown`, `git`, `stress`, `themes`, `inspector`, `org`, `graph`, `zen`, `agent`, `terminal`, `wrapped`):
 
 ```sh
 zeile path/to/file.rs

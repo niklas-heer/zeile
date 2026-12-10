@@ -13,8 +13,8 @@ use zeile_core::{
 };
 use zeile_plugin_host::{DispatchResult, HostSnapshot, QueuedWrite};
 use zeile_protocol::{
-    Action, DirEntry, GitDiff, GitFileStatus, MAX_UI_NODES, NodeKind, PluginEvent, PluginView,
-    UiDocument, UiNode, WorkRequest, json_payload,
+    Action, DirEntry, FORGE_DETAIL_WORK, FORGE_REFRESH_WORK, GitDiff, GitFileStatus, MAX_UI_NODES,
+    NodeKind, PluginEvent, PluginView, UiDocument, UiNode, WorkRequest, json_payload,
 };
 use zeile_services::{DirEntryInfo, GitStatusItem};
 use zeile_ui_rune::{SidebarPanel, VmTelemetry};
@@ -23,6 +23,7 @@ use crate::controller::Controller;
 use crate::convert;
 use crate::inspector::INSPECTOR;
 use crate::notes::VAULT_PLUGIN;
+use crate::reviews::FORGE_PLUGIN;
 use crate::shell::FILES_PLUGIN;
 
 /// Work items (`work` runs) one user action may cause in total, across `work` →
@@ -225,6 +226,7 @@ impl Controller {
         snap.diagnostics_json = json_payload(&diagnostics).unwrap_or_else(|_| "[]".into());
         snap.git_status_json = json_payload(&self.git_status).unwrap_or_else(|_| "[]".into());
         snap.git_diffs = self.diff_payloads();
+        self.forge.fill_snapshot(&mut snap);
         let knowledge = self.knowledge();
         snap.vault_graph_json.clone_from(&knowledge.graph_json);
         snap.org_agenda_json.clone_from(&knowledge.agenda_json);
@@ -558,6 +560,10 @@ impl Controller {
         if name == "git_status" {
             self.refresh_git_status();
         }
+        // The panel never asks for the list by itself: showing it does.
+        if name == FORGE_PLUGIN {
+            self.ensure_forge_list();
+        }
         self.bump();
     }
 
@@ -614,6 +620,11 @@ impl Controller {
             self.reread_file_tree();
             return;
         }
+        if let Some(action) = &resolved
+            && self.forge_host_action(plugin, action)
+        {
+            return;
+        }
         let snap_rev = self.source_revision();
         let snap = self.snapshot();
         let result = self.plugins.dispatch_key(plugin, key, line, &snap);
@@ -636,6 +647,9 @@ impl Controller {
         }
         if rereads_file_tree(plugin, &action) {
             self.reread_file_tree();
+            return;
+        }
+        if self.forge_host_action(plugin, &action) {
             return;
         }
         let snap_rev = self.source_revision();
@@ -829,13 +843,13 @@ impl Controller {
                 }
             }
             QueuedWrite::SetStatus { message } => self.status(Severity::Info, message),
-            QueuedWrite::RequestWork(req) => {
-                if req.kind == "git.status" {
-                    self.refresh_git_status();
-                } else {
-                    queue.push_back(req);
-                }
-            }
+            // Git and the forge answer through the services, not through a `work` run.
+            QueuedWrite::RequestWork(req) => match req.kind.as_str() {
+                "git.status" => self.refresh_git_status(),
+                FORGE_REFRESH_WORK => self.forge_refresh_work(),
+                FORGE_DETAIL_WORK => self.forge_detail_work(plugin, &req.payload_json),
+                _ => queue.push_back(req),
+            },
             QueuedWrite::GitStage { path } => {
                 self.hub.git_stage(Path::new(&path));
             }
@@ -845,6 +859,18 @@ impl Controller {
             QueuedWrite::GitCommit { message } => {
                 self.hub.git_commit(&message);
             }
+            QueuedWrite::ForgeCreate {
+                title,
+                body,
+                base,
+                draft,
+            } => self.forge_create(&title, &body, &base, draft),
+            QueuedWrite::ForgeReview {
+                number,
+                verdict,
+                body,
+            } => self.forge_review_write(plugin, number, &verdict, &body),
+            QueuedWrite::ForgeCheckout { number } => self.forge_checkout_write(plugin, number),
             QueuedWrite::TerminalOpen { cwd, command } => {
                 if let Err(e) = self.terminal_open(&cwd, &command) {
                     self.status(Severity::Error, format!("plugin {plugin}: terminal: {e}"));
