@@ -23,7 +23,8 @@ pub enum CapabilityKind {
     Navigate,
     /// Change buffer text.
     EditBuffer,
-    /// Change the git index or create commits.
+    /// Change the git index, create commits, or check out the branch of a pull or merge
+    /// request.
     GitMutate,
     /// Queue slow background work.
     AsyncWork,
@@ -41,18 +42,24 @@ pub enum CapabilityKind {
     Agent,
     /// Install, update, remove, enable, or disable plugins and themes.
     ManagePlugins,
+    /// Read pull / merge requests and CI checks via `gh`/`glab`.
+    ReadForge,
+    /// Create, review, approve, or merge pull / merge requests via `gh`/`glab`.
+    WriteForge,
 }
 
 impl CapabilityKind {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::ReadBuffer,
         Self::ReadWorkspaceMetadata,
         Self::ReadTerminal,
         Self::ReadAgent,
         Self::ReadStats,
+        Self::ReadForge,
         Self::Navigate,
         Self::EditBuffer,
         Self::GitMutate,
+        Self::WriteForge,
         Self::AsyncWork,
         Self::Terminal,
         Self::Projects,
@@ -72,6 +79,7 @@ impl CapabilityKind {
                 | Self::Projects
                 | Self::Agent
                 | Self::ManagePlugins
+                | Self::WriteForge
         )
     }
 
@@ -91,6 +99,8 @@ impl CapabilityKind {
             Self::Projects => "Switch projects",
             Self::Agent => "Control coding agents",
             Self::ManagePlugins => "Manage plugins",
+            Self::ReadForge => "Read pull and merge requests",
+            Self::WriteForge => "Change pull and merge requests",
         }
     }
 
@@ -107,7 +117,9 @@ impl CapabilityKind {
                 "Can move your cursor, open files, switch views, and show status messages and notifications."
             }
             Self::EditBuffer => "Can propose changes to the text of open files.",
-            Self::GitMutate => "Can stage, unstage, and commit changes in your git repository.",
+            Self::GitMutate => {
+                "Can stage, unstage, and commit changes in your git repository, and check out the branch of a pull or merge request."
+            }
             Self::AsyncWork => {
                 "Can ask Zeile to run slow work, such as refreshing git status, in the background."
             }
@@ -127,6 +139,12 @@ impl CapabilityKind {
             Self::Agent => "Can start, focus, follow, stop, and approve coding-agent tasks.",
             Self::ManagePlugins => {
                 "Can install, update, remove, enable, and disable plugins and themes."
+            }
+            Self::ReadForge => {
+                "Can read the pull and merge requests of this repository, with their reviews, comments, and CI checks, through the gh or glab command-line tool."
+            }
+            Self::WriteForge => {
+                "Can open pull and merge requests and review them (approve, request changes, or comment) through the gh or glab command-line tool, as the account you are signed in with."
             }
         }
     }
@@ -327,6 +345,31 @@ pub const EDITOR_EXTERNS: &[ExternCapability] = &[
         "editor.plugin_manage",
         CapabilityKind::ManagePlugins,
         "install, update, and remove plugins and themes",
+    ),
+    ext(
+        "editor.forge_list_json",
+        CapabilityKind::ReadForge,
+        "list open pull and merge requests with their review and CI state",
+    ),
+    ext(
+        "editor.forge_detail_json",
+        CapabilityKind::ReadForge,
+        "read the description, checks, and comments of a pull or merge request",
+    ),
+    ext(
+        "editor.forge_create",
+        CapabilityKind::WriteForge,
+        "open pull and merge requests",
+    ),
+    ext(
+        "editor.forge_review",
+        CapabilityKind::WriteForge,
+        "approve, request changes on, or comment on pull and merge requests",
+    ),
+    ext(
+        "editor.forge_checkout",
+        CapabilityKind::GitMutate,
+        "check out the branch of a pull or merge request",
     ),
 ];
 

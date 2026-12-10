@@ -6,11 +6,12 @@ use std::collections::BTreeMap;
 use morrow::{HostValue, Limits, Linker, Step, Vm, eval_pure_value};
 use zeile_protocol::{
     Action, CompiledModule, DiagnosticInfo, DiagnosticSeverity, DirEntry, EDITOR_EXTERNS,
-    EditorConfig, Face, GenLine, GitDiff, GitFileStatus, GitStatusEntry, GraphEdge, GraphNode,
-    HostCodec, LAYOUT_CANVAS, NodeKind, PanelLayout, PluginEvent, PluginView, ProtoSpan,
-    StateEnvelope, SymbolInfo, TOAST_SEVERITIES, ThemeDef, UiDocument, UiNode, UiToast, WorkReply,
-    WorkRequest, compile_builtin_plugin, compile_module, decode_view, from_host_value,
-    json_payload, to_host_value,
+    EditorConfig, FORGE_DETAIL_WORK, FORGE_REFRESH_WORK, Face, ForgeCheckInfo, ForgeCommentInfo,
+    ForgeDetailInfo, ForgeDetailRequest, ForgeListInfo, ForgeReviewInfo, GenLine, GitDiff,
+    GitFileStatus, GitStatusEntry, GraphEdge, GraphNode, HostCodec, LAYOUT_CANVAS, NodeKind,
+    PanelLayout, PluginEvent, PluginView, ProtoSpan, StateEnvelope, SymbolInfo, TOAST_SEVERITIES,
+    ThemeDef, UiDocument, UiNode, UiToast, WorkReply, WorkRequest, compile_builtin_plugin,
+    compile_module, decode_view, from_host_value, json_payload, to_host_value,
 };
 
 const ECHO: &str = r#"
@@ -453,6 +454,72 @@ const BUFFER: &[&str] = &[
     "}",
 ];
 
+/// The reviews of the stub repository, as a host builds them from `gh pr list`.
+fn forge_list() -> ForgeListInfo {
+    ForgeListInfo {
+        forge: "github".to_owned(),
+        review_noun: "Pull Request".to_owned(),
+        cli_name: "gh".to_owned(),
+        cli_available: true,
+        authenticated: true,
+        detail: String::new(),
+        reviews: vec![
+            ForgeReviewInfo {
+                number: 42,
+                title: "Add syntax-highlighted diffs".to_owned(),
+                author: "alice".to_owned(),
+                state: "open".to_owned(),
+                source_branch: "feat/diffs".to_owned(),
+                target_branch: "main".to_owned(),
+                additions: 128,
+                deletions: 34,
+                review_decision: "approved".to_owned(),
+                ci_status: "passing".to_owned(),
+                ..ForgeReviewInfo::default()
+            },
+            ForgeReviewInfo {
+                number: 41,
+                title: "Fix caret glide on wrapped lines".to_owned(),
+                author: "niklas".to_owned(),
+                state: "open".to_owned(),
+                source_branch: "fix/caret".to_owned(),
+                target_branch: "main".to_owned(),
+                additions: 12,
+                deletions: 3,
+                ci_status: "failing".to_owned(),
+                mine: true,
+                ..ForgeReviewInfo::default()
+            },
+        ],
+    }
+}
+
+fn forge_detail() -> ForgeDetailInfo {
+    ForgeDetailInfo {
+        summary: forge_list().reviews.remove(0),
+        body: "Diffs were plain text.\n".to_owned(),
+        checks: vec![
+            ForgeCheckInfo {
+                name: "test".to_owned(),
+                status: "passing".to_owned(),
+                url: String::new(),
+            },
+            ForgeCheckInfo {
+                name: "clippy".to_owned(),
+                status: "failing".to_owned(),
+                url: String::new(),
+            },
+        ],
+        comments: vec![ForgeCommentInfo {
+            author: "bob".to_owned(),
+            body: "Nice.".to_owned(),
+            path: "src/diff.rs".to_owned(),
+            line: 41,
+        }],
+        file_count: 4,
+    }
+}
+
 impl StubHost {
     fn answer(&mut self, name: &str, args: &[HostValue]) -> HostValue {
         self.calls.push((name.to_owned(), args.to_vec()));
@@ -554,6 +621,11 @@ impl StubHost {
                     .unwrap(),
                 ),
                 _ => text("[]".to_owned()),
+            },
+            "editor.forge_list_json" => text(json_payload(&forge_list()).unwrap()),
+            "editor.forge_detail_json" => match args.first() {
+                Some(HostValue::Int(42)) => text(json_payload(&forge_detail()).unwrap()),
+                _ => text(String::new()),
             },
             // Every write succeeds.
             _ => HostValue::Bool(true),
@@ -771,6 +843,259 @@ fn files_view_decodes_validates_and_opens_files() {
             vec![HostValue::String("src/parser.rs".to_owned())]
         )]
     );
+}
+
+#[test]
+fn forge_reviews_view_decodes_validates_and_reviews() {
+    let module = compile_builtin_plugin("forge_reviews", false).unwrap();
+    let state = init_state(&module);
+
+    // The Rust mirrors serialize into exactly what the Morrow records decode.
+    let mut host = StubHost::default();
+    let view = decode_view(&run(&module, &mut host, "view", &[state.to_host_value()]))
+        .expect("valid view");
+    let asked: Vec<&str> = host.calls.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(asked, ["editor.forge_list_json"]);
+    assert_eq!(view.title, "Pull Requests");
+    let rows: Vec<(&str, &str, &str, bool)> = view
+        .panel
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::ListItem)
+        .map(|n| {
+            (
+                n.text.as_str(),
+                n.icon.as_str(),
+                n.detail.as_str(),
+                n.active,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                "#42 Add syntax-highlighted diffs",
+                "check",
+                "@alice \u{b7} +128 -34 \u{b7} \u{2713}",
+                false
+            ),
+            (
+                "#41 Fix caret glide on wrapped lines",
+                "alert",
+                "@niklas \u{b7} +12 -3 \u{b7} CI \u{2717}",
+                false
+            ),
+        ]
+    );
+    let stat = view
+        .panel
+        .nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::StatLine)
+        .expect("stat line");
+    assert_eq!(stat.text, "2 open \u{b7} 1 approved \u{b7} GitHub (gh)");
+
+    // `Enter` is unbound, so the host runs the action of the line under the cursor: on a
+    // row it selects that review and asks for its detail.
+    let line = view
+        .lines
+        .iter()
+        .find(|l| l.section == "reviews")
+        .expect("review line");
+    assert!(!view.keys.contains_key("Enter"));
+    let select = line.action.clone().expect("review lines are actions");
+    assert_eq!(select, Action::new("forge:select").with_int(42));
+    let mut host = StubHost::default();
+    let selected = run(
+        &module,
+        &mut host,
+        "update",
+        &[
+            state.to_host_value(),
+            PluginEvent::Action(select).to_host_value(),
+        ],
+    );
+    let names: Vec<&str> = host.calls.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["editor.request_work"]);
+    let request: WorkRequest = from_host_value(&host.calls[0].1[0]).unwrap();
+    assert_eq!(request.kind, FORGE_DETAIL_WORK);
+    assert_eq!(
+        serde_json::from_str::<ForgeDetailRequest>(&request.payload_json).unwrap(),
+        ForgeDetailRequest { number: 42 }
+    );
+
+    // The detail section reads the loaded review and offers the quick actions.
+    let mut host = StubHost::default();
+    let view = decode_view(&run(
+        &module,
+        &mut host,
+        "view",
+        std::slice::from_ref(&selected),
+    ))
+    .expect("valid view");
+    assert_eq!(
+        host.calls.last().unwrap(),
+        &(
+            "editor.forge_detail_json".to_owned(),
+            vec![HostValue::Int(42)]
+        )
+    );
+    let (_, branch) = view
+        .panel
+        .node_by_id("forge.detail.branch")
+        .expect("branch row");
+    assert_eq!(branch.text, "feat/diffs \u{2192} main");
+    let badges: Vec<&str> = view
+        .panel
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Badge)
+        .map(|n| n.text.as_str())
+        .collect();
+    assert_eq!(badges, ["Approved", "1 failed", "1 passed"]);
+    let actions: Vec<Action> = ["checkout", "approve", "workbench"]
+        .iter()
+        .map(|id| {
+            let (_, node) = view
+                .panel
+                .node_by_id(&format!("forge.detail.{id}"))
+                .expect("detail button");
+            assert_eq!(node.kind, NodeKind::Button);
+            node.action.clone().expect("button action")
+        })
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            Action::new("forge:checkout:42"),
+            Action::new("forge:approve:42"),
+            Action::new("forge:open_workbench").with_int(42),
+        ]
+    );
+
+    // Approving sends the verdict, then a toast.
+    let mut host = StubHost::default();
+    let after = run(
+        &module,
+        &mut host,
+        "update",
+        &[
+            selected.clone(),
+            PluginEvent::Action(actions[1].clone()).to_host_value(),
+        ],
+    );
+    assert_eq!(after, selected);
+    let names: Vec<&str> = host.calls.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "editor.forge_review",
+            "editor.forge_list_json",
+            "editor.notify"
+        ]
+    );
+    assert_eq!(
+        host.calls[0].1,
+        [
+            HostValue::Int(42),
+            HostValue::String("approve".to_owned()),
+            HostValue::String(String::new()),
+        ]
+    );
+    assert_eq!(
+        host.calls[2].1[..2],
+        [
+            HostValue::String("info".to_owned()),
+            HostValue::String("Approving #42\u{2026}".to_owned()),
+        ]
+    );
+
+    // `c` on the second row checks that review out; `r` asks for a fresh list.
+    let second = view
+        .lines
+        .iter()
+        .filter(|l| l.section == "reviews")
+        .nth(1)
+        .expect("second review line");
+    let checkout = Action::resolve_key_binding(&view.keys["c"], second.action.as_ref());
+    let mut host = StubHost::default();
+    run(
+        &module,
+        &mut host,
+        "update",
+        &[
+            selected.clone(),
+            PluginEvent::Action(checkout).to_host_value(),
+        ],
+    );
+    assert_eq!(
+        host.calls[0],
+        ("editor.forge_checkout".to_owned(), vec![HostValue::Int(41)])
+    );
+    let mut host = StubHost::default();
+    run(
+        &module,
+        &mut host,
+        "update",
+        &[
+            selected,
+            PluginEvent::Action(view.keys["r"].clone()).to_host_value(),
+        ],
+    );
+    let request: WorkRequest = from_host_value(&host.calls[0].1[0]).unwrap();
+    assert_eq!(request.kind, FORGE_REFRESH_WORK);
+}
+
+#[test]
+fn a_host_without_a_forge_tool_sends_a_list_the_panel_reads() {
+    // `ForgeListInfo::default()` is what a host answers before it has detected anything.
+    // Morrow rejects a payload that lacks a field, so the default must carry them all.
+    let source = r#"
+import editor
+
+pub fn probe(list_json: String, detail_json: String) -> String {
+    let list: Result<editor.ForgeList, String> = list_json.parse_json()
+    let detail: Result<editor.ForgeDetail, String> = detail_json.parse_json()
+    match list {
+        Ok(l) => match detail {
+            Ok(d) => "ok:" + l.reviews.len().to_string() + ":" + l.cli_available.to_string() + ":" + d.summary.number.to_string(),
+            Err(e) => "detail: " + e,
+        },
+        Err(e) => "list: " + e,
+    }
+}
+"#;
+    let module = compile_module(source, false).expect("compiles");
+    let probe = |list: String, detail: String| {
+        call(
+            &module,
+            "probe",
+            &[HostValue::String(list), HostValue::String(detail)],
+        )
+    };
+    assert_eq!(
+        probe(
+            json_payload(&ForgeListInfo::default()).unwrap(),
+            json_payload(&ForgeDetailInfo::default()).unwrap(),
+        ),
+        HostValue::String("ok:0:false:0".to_owned())
+    );
+    assert_eq!(
+        probe(
+            json_payload(&forge_list()).unwrap(),
+            json_payload(&forge_detail()).unwrap(),
+        ),
+        HostValue::String("ok:2:true:42".to_owned())
+    );
+    // A host that drops a field gets an error it can see, not a silently empty panel.
+    let HostValue::String(error) = probe(
+        r#"{"forge":"github","reviews":[]}"#.to_owned(),
+        json_payload(&ForgeDetailInfo::default()).unwrap(),
+    ) else {
+        panic!("probe returns a string");
+    };
+    assert!(error.starts_with("list: "), "{error}");
 }
 
 #[test]

@@ -19,7 +19,10 @@ use std::sync::Arc;
 use morrow::{HostError, HostValue};
 use serde::{Deserialize, Serialize};
 use zeile_core::{DocumentText, LineIdx};
-use zeile_protocol::{HostCodec, STATS_PERIODS, StatsInfo, TOAST_SEVERITIES, UiToast, WorkRequest};
+use zeile_protocol::{
+    FORGE_REVIEW_VERDICTS, HostCodec, STATS_PERIODS, StatsInfo, TOAST_SEVERITIES, UiToast,
+    WorkRequest,
+};
 
 // ---------------------------------------------------------------------------------------
 // Read side
@@ -96,8 +99,8 @@ impl BufferReadView for DocumentText {
     }
 }
 
-/// Everything the nineteen read externs can observe. Implementations must be a consistent,
-/// pinned view for the duration of one plugin run.
+/// Everything the read externs can observe. Implementations must be a consistent, pinned
+/// view for the duration of one plugin run.
 pub trait HostDataProvider {
     fn buffer_id(&self) -> i64;
     /// `"code"` or `"markdown"`.
@@ -156,10 +159,32 @@ pub trait HostDataProvider {
     fn list_dir(&self, _path: &str) -> String {
         EMPTY_DIR_LISTING_JSON.to_owned()
     }
+    /// JSON `ForgeList` (`zeile_protocol::ForgeListInfo`): the forge of this repository and
+    /// its open pull or merge requests, at most `zeile_protocol::MAX_FORGE_REVIEWS`.
+    /// Defaults to [`EMPTY_FORGE_LIST_JSON`] (no forge tool installed).
+    ///
+    /// Answer from the last refresh. A plugin run must never wait for `gh` or `glab`; a
+    /// plugin asks for fresh data with a `zeile_protocol::FORGE_REFRESH_WORK` request.
+    fn forge_list_json(&self) -> String {
+        EMPTY_FORGE_LIST_JSON.to_owned()
+    }
+    /// JSON `ForgeDetail` (`zeile_protocol::ForgeDetailInfo`) of review `number`, or `""`
+    /// when it is not loaded. Defaults to `""`.
+    ///
+    /// `number` is always positive; the broker answers `""` for anything else itself. Like
+    /// [`Self::forge_list_json`], answer from what is already loaded; a plugin asks for a
+    /// review with a `zeile_protocol::FORGE_DETAIL_WORK` request.
+    fn forge_detail_json(&self, _number: i64) -> String {
+        String::new()
+    }
 }
 
 /// `editor.list_dir(path)` answer for an unknown, refused, or empty directory.
 pub const EMPTY_DIR_LISTING_JSON: &str = "[]";
+
+/// `editor.forge_list_json()` answer of a host without any forge tool: the JSON of
+/// `zeile_protocol::ForgeListInfo::default()`.
+pub const EMPTY_FORGE_LIST_JSON: &str = r#"{"forge":"","review_noun":"","cli_name":"","cli_available":false,"authenticated":false,"detail":"","reviews":[]}"#;
 
 /// `editor.vault_graph_json()` answer when no note index is available.
 pub const EMPTY_VAULT_GRAPH_JSON: &str = r#"{"nodes":[],"edges":[]}"#;
@@ -224,6 +249,11 @@ pub struct HostSnapshot {
     /// `workspace-relative directory -> JSON List<DirEntry>` for `editor.list_dir`; the
     /// workspace root is `""`. A missing directory answers `"[]"`.
     pub dir_listings: BTreeMap<String, String>,
+    /// JSON `ForgeList` for `editor.forge_list_json`.
+    pub forge_list_json: String,
+    /// `review number -> JSON ForgeDetail` for `editor.forge_detail_json`; a missing
+    /// number answers `""`.
+    pub forge_details: BTreeMap<i64, String>,
 }
 
 impl HostSnapshot {
@@ -247,6 +277,8 @@ impl HostSnapshot {
             stats: BTreeMap::new(),
             plugins_registry_json: "[]".to_owned(),
             dir_listings: BTreeMap::new(),
+            forge_list_json: EMPTY_FORGE_LIST_JSON.to_owned(),
+            forge_details: BTreeMap::new(),
         }
     }
 
@@ -286,6 +318,11 @@ impl fmt::Debug for HostSnapshot {
             .field(
                 "dir_listings",
                 &self.dir_listings.keys().collect::<Vec<_>>(),
+            )
+            .field("forge_list_bytes", &self.forge_list_json.len())
+            .field(
+                "forge_details",
+                &self.forge_details.keys().collect::<Vec<_>>(),
             )
             .finish_non_exhaustive()
     }
@@ -364,6 +401,14 @@ impl HostDataProvider for HostSnapshot {
             .get(path)
             .map_or_else(|| EMPTY_DIR_LISTING_JSON.to_owned(), Clone::clone)
     }
+
+    fn forge_list_json(&self) -> String {
+        self.forge_list_json.clone()
+    }
+
+    fn forge_detail_json(&self, number: i64) -> String {
+        self.forge_details.get(&number).cloned().unwrap_or_default()
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -427,6 +472,28 @@ pub enum QueuedWrite {
         action: String,
         spec: String,
     },
+    /// Open a pull or merge request of the current branch against `base` (`""`: the
+    /// repository's default branch). `title` is one line, `body` is Markdown.
+    ///
+    /// Hand each field to the forge tool as its own argument, in `--flag=value` form, and
+    /// never through a shell: `title` and `body` are free text and may start with `-`.
+    ForgeCreate {
+        title: String,
+        body: String,
+        base: String,
+        draft: bool,
+    },
+    /// Submit `verdict` (one of `zeile_protocol::FORGE_REVIEW_VERDICTS`) on review
+    /// `number` with the review text `body` (empty only for `"approve"`).
+    ForgeReview {
+        number: i64,
+        verdict: String,
+        body: String,
+    },
+    /// Check out the branch of review `number` into the working tree.
+    ForgeCheckout {
+        number: i64,
+    },
 }
 
 /// Actions `editor.agent_control` accepts.
@@ -455,7 +522,18 @@ impl QueuedWrite {
             Self::SwitchProject { .. } => "editor.switch_project",
             Self::AgentControl { .. } => "editor.agent_control",
             Self::PluginManage { .. } => "editor.plugin_manage",
+            Self::ForgeCreate { .. } => "editor.forge_create",
+            Self::ForgeReview { .. } => "editor.forge_review",
+            Self::ForgeCheckout { .. } => "editor.forge_checkout",
         }
+    }
+
+    /// Whether this write runs the forge's command-line tool (`gh`, `glab`).
+    pub const fn is_forge(&self) -> bool {
+        matches!(
+            self,
+            Self::ForgeCreate { .. } | Self::ForgeReview { .. } | Self::ForgeCheckout { .. }
+        )
     }
 }
 
@@ -533,6 +611,20 @@ pub enum PolicyViolation {
     TooManyDirListings {
         limit: usize,
     },
+    /// A pull or merge request number that is zero or negative.
+    InvalidReviewNumber {
+        extern_name: String,
+        number: i64,
+    },
+    /// A branch argument that cannot be a git branch name.
+    InvalidBranch {
+        extern_name: String,
+        branch: String,
+    },
+    /// One run queued more forge writes than the policy allows.
+    TooManyForgeWrites {
+        limit: usize,
+    },
 }
 
 impl fmt::Display for PolicyViolation {
@@ -592,6 +684,20 @@ impl fmt::Display for PolicyViolation {
             }
             Self::TooManyDirListings { limit } => {
                 write!(f, "more than {limit} directory listings in one call")
+            }
+            Self::InvalidReviewNumber {
+                extern_name,
+                number,
+            } => write!(
+                f,
+                "{extern_name}: {number} is not a pull or merge request number"
+            ),
+            Self::InvalidBranch {
+                extern_name,
+                branch,
+            } => write!(f, "{extern_name}: `{branch}` is not a branch name"),
+            Self::TooManyForgeWrites { limit } => {
+                write!(f, "more than {limit} forge writes in one call")
             }
         }
     }
@@ -672,6 +778,11 @@ pub struct PluginBrokerPolicy {
     /// may read a directory from disk, so this bounds a run's I/O.
     #[serde(default = "default_max_dir_listings")]
     pub max_dir_listings_per_call: usize,
+    /// Maximum forge writes (`forge_create`, `forge_review`, `forge_checkout`) queued by
+    /// one run. Each one runs the forge tool and most reach other people, so one run may
+    /// only queue a few.
+    #[serde(default = "default_max_forge_writes")]
+    pub max_forge_writes_per_call: usize,
 }
 
 const fn default_max_toasts() -> usize {
@@ -680,6 +791,10 @@ const fn default_max_toasts() -> usize {
 
 const fn default_max_dir_listings() -> usize {
     64
+}
+
+const fn default_max_forge_writes() -> usize {
+    8
 }
 
 impl Default for PluginBrokerPolicy {
@@ -695,6 +810,7 @@ impl Default for PluginBrokerPolicy {
             max_spec_bytes: 512,
             max_toasts_per_call: default_max_toasts(),
             max_dir_listings_per_call: default_max_dir_listings(),
+            max_forge_writes_per_call: default_max_forge_writes(),
         }
     }
 }
@@ -875,6 +991,35 @@ impl PluginBrokerPolicy {
         Ok(())
     }
 
+    /// A positive pull or merge request number.
+    fn check_review_number(extern_name: &str, number: i64) -> Result<(), PolicyViolation> {
+        if number > 0 {
+            Ok(())
+        } else {
+            Err(PolicyViolation::InvalidReviewNumber {
+                extern_name: extern_name.to_owned(),
+                number,
+            })
+        }
+    }
+
+    /// A branch name git would accept, by its plainest rules: a bounded token that does
+    /// not start with `-` (so no tool can read it as an option) and has no `..` and none
+    /// of the characters git reserves.
+    fn check_branch(&self, extern_name: &str, branch: &str) -> Result<(), PolicyViolation> {
+        self.check_token(extern_name, branch)?;
+        let reserved = |c: char| matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\');
+        if branch.starts_with('-') || branch.contains("..") || branch.contains(reserved) {
+            // Bound the echoed value: it is plugin-controlled.
+            let branch = branch.chars().take(64).collect();
+            return Err(PolicyViolation::InvalidBranch {
+                extern_name: extern_name.to_owned(),
+                branch,
+            });
+        }
+        Ok(())
+    }
+
     /// Check a toast from `editor.notify`, given how many this run already emitted: a known
     /// severity, a non-empty single-line title and a detail within the message limits, no
     /// NUL bytes, and an `action_cmd` that is empty or one command token.
@@ -928,6 +1073,14 @@ impl PluginBrokerPolicy {
             });
         }
         let name = write.extern_name();
+        if write.is_forge() {
+            let forge_writes = queued.iter().filter(|w| w.is_forge()).count();
+            if forge_writes >= self.max_forge_writes_per_call {
+                return Err(PolicyViolation::TooManyForgeWrites {
+                    limit: self.max_forge_writes_per_call,
+                });
+            }
+        }
         match &mut write {
             QueuedWrite::ProposeEdit {
                 buffer_id,
@@ -1033,6 +1186,36 @@ impl PluginBrokerPolicy {
                 Self::check_action(name, action, PLUGIN_MANAGE_ACTIONS)?;
                 self.check_token(name, spec)?;
             }
+            QueuedWrite::ForgeCreate {
+                title, body, base, ..
+            } => {
+                self.check_text(name, title, self.max_spec_bytes)?;
+                Self::check_non_empty(name, title)?;
+                if title.chars().any(char::is_control) {
+                    return Err(PolicyViolation::InvalidCharacters {
+                        extern_name: name.to_owned(),
+                    });
+                }
+                self.check_text(name, body, self.max_message_bytes)?;
+                // `""` means the repository's default branch.
+                if !base.is_empty() {
+                    self.check_branch(name, base)?;
+                }
+            }
+            QueuedWrite::ForgeReview {
+                number,
+                verdict,
+                body,
+            } => {
+                Self::check_review_number(name, *number)?;
+                Self::check_action(name, verdict, FORGE_REVIEW_VERDICTS)?;
+                self.check_text(name, body, self.max_message_bytes)?;
+                // Forges refuse a change request or a comment without text.
+                if verdict != "approve" {
+                    Self::check_non_empty(name, body)?;
+                }
+            }
+            QueuedWrite::ForgeCheckout { number } => Self::check_review_number(name, *number)?,
         }
         Ok(write)
     }
@@ -1145,6 +1328,17 @@ impl<'a> Broker<'a> {
             "editor.list_dir" => {
                 let path: String = arg(name, args, 0)?;
                 HostValue::String(self.list_dir(name, &path))
+            }
+            "editor.forge_list_json" => HostValue::String(s.forge_list_json()),
+            "editor.forge_detail_json" => {
+                let number: i64 = arg(name, args, 0)?;
+                // Review numbers start at 1; anything else names no review.
+                let detail = if number > 0 {
+                    s.forge_detail_json(number)
+                } else {
+                    String::new()
+                };
+                HostValue::String(detail)
             }
             "editor.notify" => {
                 let toast = UiToast {
@@ -1292,6 +1486,20 @@ fn decode_write(
         "editor.plugin_manage" => QueuedWrite::PluginManage {
             action: string(0)?,
             spec: string(1)?,
+        },
+        "editor.forge_create" => QueuedWrite::ForgeCreate {
+            title: string(0)?,
+            body: string(1)?,
+            base: string(2)?,
+            draft: arg(name, args, 3)?,
+        },
+        "editor.forge_review" => QueuedWrite::ForgeReview {
+            number: arg(name, args, 0)?,
+            verdict: string(1)?,
+            body: string(2)?,
+        },
+        "editor.forge_checkout" => QueuedWrite::ForgeCheckout {
+            number: arg(name, args, 0)?,
         },
         other => return Err(HostError::new(format!("unknown host call `{other}`"))),
     };
@@ -1551,6 +1759,9 @@ mod tests {
         let minimal = Minimal(Vec::new());
         assert_eq!(minimal.vault_graph_json(), EMPTY_VAULT_GRAPH_JSON);
         assert_eq!(minimal.org_agenda_json(), "[]");
+        // A host that knows no forge answers like one without a forge tool.
+        assert_eq!(minimal.forge_list_json(), EMPTY_FORGE_LIST_JSON);
+        assert_eq!(minimal.forge_detail_json(42), "");
     }
 
     #[test]
@@ -1722,6 +1933,360 @@ mod tests {
             manage("install", &"a".repeat(513)),
             Err(PolicyViolation::ArgumentTooLong { limit: 512, .. })
         ));
+    }
+
+    #[test]
+    fn forge_externs_answer_from_the_snapshot_with_safe_defaults() {
+        let policy = policy();
+        let text = |s: &str| HostValue::String(s.to_owned());
+        let answer = |snap: &HostSnapshot, name: &str, args: &[HostValue]| {
+            Broker::new(snap, &policy, WriteAccess::Denied)
+                .answer(name, args)
+                .unwrap()
+        };
+        let detail = |snap: &HostSnapshot, number: i64| {
+            answer(snap, "editor.forge_detail_json", &[HostValue::Int(number)])
+        };
+        let mut snap = HostSnapshot::default();
+        assert_eq!(
+            answer(&snap, "editor.forge_list_json", &[]),
+            text(EMPTY_FORGE_LIST_JSON)
+        );
+        // Morrow rejects a payload that lacks a field, so the empty list carries them all.
+        assert_eq!(
+            EMPTY_FORGE_LIST_JSON,
+            zeile_protocol::json_payload(&zeile_protocol::ForgeListInfo::default()).unwrap()
+        );
+        assert_eq!(detail(&snap, 42), text(""));
+
+        snap.forge_list_json = r#"{"forge":"github"}"#.to_owned();
+        snap.forge_details
+            .insert(42, r#"{"body":"Diffs"}"#.to_owned());
+        assert_eq!(
+            answer(&snap, "editor.forge_list_json", &[]),
+            text(r#"{"forge":"github"}"#)
+        );
+        assert_eq!(detail(&snap, 42), text(r#"{"body":"Diffs"}"#));
+        assert_eq!(detail(&snap, 41), text(""));
+
+        // Numbers that cannot name a review never reach the provider.
+        for number in [0, -1, i64::MIN] {
+            snap.forge_details.insert(number, "leaked".to_owned());
+            assert_eq!(detail(&snap, number), text(""), "{number}");
+        }
+        // A malformed call traps instead of guessing.
+        for args in [vec![], vec![text("42")]] {
+            assert!(
+                Broker::new(&snap, &policy, WriteAccess::Denied)
+                    .answer("editor.forge_detail_json", &args)
+                    .is_err()
+            );
+        }
+        let shown = format!("{snap:?}");
+        assert!(shown.contains("forge_list_bytes: 18"), "{shown}");
+    }
+
+    #[test]
+    fn forge_writes_are_bounded_and_validated() {
+        let p = policy();
+        let snap = HostSnapshot::default();
+        let check = |w: QueuedWrite| p.check(&w, &[], &snap);
+        let s = |v: &str| v.to_owned();
+
+        let create = |title: &str, body: &str, base: &str| {
+            check(QueuedWrite::ForgeCreate {
+                title: s(title),
+                body: s(body),
+                base: s(base),
+                draft: true,
+            })
+        };
+        assert_eq!(create("Add diffs", "", ""), Ok(()));
+        assert_eq!(
+            create("Add diffs", "Why\n\nBecause.\n", "release/1.x"),
+            Ok(())
+        );
+        for title in ["", "  "] {
+            assert!(matches!(
+                create(title, "body", ""),
+                Err(PolicyViolation::EmptyArgument { .. })
+            ));
+        }
+        assert!(matches!(
+            create("two\nlines", "", ""),
+            Err(PolicyViolation::InvalidCharacters { .. })
+        ));
+        assert!(matches!(
+            create("a\0b", "", ""),
+            Err(PolicyViolation::ContainsNul { .. })
+        ));
+        assert!(matches!(
+            create(&"t".repeat(513), "", ""),
+            Err(PolicyViolation::ArgumentTooLong { limit: 512, .. })
+        ));
+        assert_eq!(create(&"t".repeat(512), "", ""), Ok(()));
+        assert!(matches!(
+            create("Add diffs", &"b".repeat(16 * 1024 + 1), ""),
+            Err(PolicyViolation::ArgumentTooLong { limit: 16384, .. })
+        ));
+        assert!(matches!(
+            create("Add diffs", "a\0b", ""),
+            Err(PolicyViolation::ContainsNul { .. })
+        ));
+        // A base is one git branch name. It can never pass as an option to the forge tool.
+        for base in [
+            "-main",
+            "--repo=evil/x",
+            "a..b",
+            "feat:x",
+            "a~1",
+            "x^",
+            "wild*",
+            "what?",
+            "[a]",
+            "back\\slash",
+        ] {
+            assert!(
+                matches!(
+                    create("Add diffs", "", base),
+                    Err(PolicyViolation::InvalidBranch { .. })
+                ),
+                "{base}"
+            );
+        }
+        for base in ["two words", "tab\tbed", "line\nbreak", " "] {
+            assert!(create("Add diffs", "", base).is_err(), "{base:?}");
+        }
+        // The echoed branch is bounded: it is plugin-controlled.
+        let Err(PolicyViolation::InvalidBranch { branch, .. }) =
+            create("Add diffs", "", &format!("-{}", "x".repeat(200)))
+        else {
+            panic!("expected an invalid branch");
+        };
+        assert_eq!(branch.chars().count(), 64);
+
+        let review = |number: i64, verdict: &str, body: &str| {
+            check(QueuedWrite::ForgeReview {
+                number,
+                verdict: s(verdict),
+                body: s(body),
+            })
+        };
+        assert_eq!(review(42, "approve", ""), Ok(()));
+        assert_eq!(review(42, "approve", "Looks good"), Ok(()));
+        assert_eq!(review(42, "request_changes", "Please rename"), Ok(()));
+        assert_eq!(review(42, "comment", "A thought"), Ok(()));
+        assert_eq!(
+            FORGE_REVIEW_VERDICTS,
+            ["approve", "request_changes", "comment"]
+        );
+        // No verdict merges, closes, or dismisses.
+        for verdict in ["merge", "close", "dismiss", "APPROVE", "", "approve "] {
+            assert!(
+                matches!(
+                    review(42, verdict, "text"),
+                    Err(PolicyViolation::UnknownAction { .. })
+                ),
+                "{verdict:?}"
+            );
+        }
+        for verdict in ["request_changes", "comment"] {
+            for body in ["", "  \n"] {
+                assert!(matches!(
+                    review(42, verdict, body),
+                    Err(PolicyViolation::EmptyArgument { .. })
+                ));
+            }
+        }
+        assert!(matches!(
+            review(42, "approve", "a\0b"),
+            Err(PolicyViolation::ContainsNul { .. })
+        ));
+        assert!(matches!(
+            review(42, "comment", &"c".repeat(16 * 1024 + 1)),
+            Err(PolicyViolation::ArgumentTooLong { .. })
+        ));
+        for number in [0, -7, i64::MIN] {
+            assert_eq!(
+                review(number, "approve", ""),
+                Err(PolicyViolation::InvalidReviewNumber {
+                    extern_name: s("editor.forge_review"),
+                    number
+                })
+            );
+            assert_eq!(
+                check(QueuedWrite::ForgeCheckout { number }),
+                Err(PolicyViolation::InvalidReviewNumber {
+                    extern_name: s("editor.forge_checkout"),
+                    number
+                })
+            );
+        }
+        assert_eq!(check(QueuedWrite::ForgeCheckout { number: 42 }), Ok(()));
+        assert_eq!(
+            check(QueuedWrite::ForgeCheckout { number: i64::MAX }),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn one_run_queues_only_a_few_forge_writes() {
+        let p = policy();
+        assert_eq!(p.max_forge_writes_per_call, 8);
+        let snap = HostSnapshot::default();
+        let approve = |number: i64| QueuedWrite::ForgeReview {
+            number,
+            verdict: "approve".to_owned(),
+            body: String::new(),
+        };
+        let mut queued: Vec<QueuedWrite> = (1..=7).map(approve).collect();
+        // Writes that are not forge writes do not count toward the forge limit.
+        queued.push(QueuedWrite::SetStatus {
+            message: "busy".to_owned(),
+        });
+        assert_eq!(p.check(&approve(8), &queued, &snap), Ok(()));
+        queued.push(approve(8));
+        for write in [
+            approve(9),
+            QueuedWrite::ForgeCheckout { number: 9 },
+            QueuedWrite::ForgeCreate {
+                title: "Nine".to_owned(),
+                body: String::new(),
+                base: String::new(),
+                draft: false,
+            },
+        ] {
+            assert!(write.is_forge());
+            assert_eq!(
+                p.check(&write, &queued, &snap),
+                Err(PolicyViolation::TooManyForgeWrites { limit: 8 })
+            );
+        }
+        // The run may still do everything else.
+        let status = QueuedWrite::SetStatus {
+            message: "done".to_owned(),
+        };
+        assert!(!status.is_forge());
+        assert_eq!(p.check(&status, &queued, &snap), Ok(()));
+        assert_eq!(
+            PolicyViolation::TooManyForgeWrites { limit: 8 }.to_string(),
+            "more than 8 forge writes in one call"
+        );
+
+        // A policy saved before the forge limit existed loads with the default.
+        let mut json = serde_json::to_value(&p).unwrap();
+        json.as_object_mut()
+            .unwrap()
+            .remove("max_forge_writes_per_call");
+        let old: PluginBrokerPolicy = serde_json::from_value(json).unwrap();
+        assert_eq!(old, p);
+    }
+
+    #[test]
+    fn forge_writes_are_refused_where_writes_are_denied() {
+        let policy = policy();
+        let snap = HostSnapshot::default();
+        let text = |s: &str| HostValue::String(s.to_owned());
+        let calls: [(&str, Vec<HostValue>); 3] = [
+            (
+                "editor.forge_create",
+                vec![
+                    text("Add diffs"),
+                    text(""),
+                    text(""),
+                    HostValue::Bool(false),
+                ],
+            ),
+            (
+                "editor.forge_review",
+                vec![HostValue::Int(42), text("approve"), text("")],
+            ),
+            ("editor.forge_checkout", vec![HostValue::Int(42)]),
+        ];
+
+        // `init`, `view`, and `migrate` run with writes denied: every forge write answers
+        // `false` and nothing is queued, while the two reads still answer.
+        let mut denied = Broker::new(&snap, &policy, WriteAccess::Denied);
+        for (name, args) in &calls {
+            assert_eq!(denied.answer(name, args).unwrap(), HostValue::Bool(false));
+        }
+        assert_eq!(
+            denied.answer("editor.forge_list_json", &[]).unwrap(),
+            text(EMPTY_FORGE_LIST_JSON)
+        );
+        assert!(denied.writes.is_empty());
+        assert_eq!(denied.rejected.len(), 3);
+        for (violation, (name, _)) in denied.rejected.iter().zip(&calls) {
+            assert_eq!(
+                violation,
+                &PolicyViolation::WritesDenied {
+                    extern_name: (*name).to_owned()
+                }
+            );
+        }
+
+        // `update` and `work` queue them, in order, decoded field for field.
+        let mut allowed = Broker::new(&snap, &policy, WriteAccess::Transactional);
+        for (name, args) in &calls {
+            assert_eq!(allowed.answer(name, args).unwrap(), HostValue::Bool(true));
+        }
+        assert!(allowed.rejected.is_empty());
+        assert_eq!(
+            allowed.writes,
+            [
+                QueuedWrite::ForgeCreate {
+                    title: "Add diffs".to_owned(),
+                    body: String::new(),
+                    base: String::new(),
+                    draft: false,
+                },
+                QueuedWrite::ForgeReview {
+                    number: 42,
+                    verdict: "approve".to_owned(),
+                    body: String::new(),
+                },
+                QueuedWrite::ForgeCheckout { number: 42 },
+            ]
+        );
+        let names: Vec<&str> = allowed
+            .writes
+            .iter()
+            .map(QueuedWrite::extern_name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "editor.forge_create",
+                "editor.forge_review",
+                "editor.forge_checkout"
+            ]
+        );
+
+        // A write the policy refuses answers `false`; a malformed call traps.
+        assert_eq!(
+            allowed
+                .answer("editor.forge_checkout", &[HostValue::Int(0)])
+                .unwrap(),
+            HostValue::Bool(false)
+        );
+        assert_eq!(allowed.writes.len(), 3);
+        assert!(matches!(
+            allowed.rejected.as_slice(),
+            [PolicyViolation::InvalidReviewNumber { number: 0, .. }]
+        ));
+        assert!(
+            allowed
+                .answer(
+                    "editor.forge_review",
+                    &[text("42"), text("approve"), text("")]
+                )
+                .is_err()
+        );
+        assert!(
+            allowed
+                .answer("editor.forge_create", &[text("Add diffs")])
+                .is_err()
+        );
     }
 
     #[test]

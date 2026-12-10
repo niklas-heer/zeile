@@ -564,7 +564,7 @@ mod tests {
         let source = render_and_verify_config_mr(&config).expect("verifies");
         assert!(
             source.contains(
-                "        plugins: [\n            \"files\",\n            \"plugin_manager\",\n"
+                "        plugins: [\n            \"forge_reviews\",\n            \"files\",\n"
             ),
             "{source}"
         );

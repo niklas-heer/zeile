@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use zeile_plugin_host::{CapabilityLockfile, HostSnapshot, PluginBrokerPolicy, PluginSupervisor};
 use zeile_protocol::{
-    AgentActivity, AgentEdit, AgentTask, DiagnosticInfo, DiagnosticSeverity, DirEntry, GitDiff,
+    AgentActivity, AgentEdit, AgentTask, DiagnosticInfo, DiagnosticSeverity, DirEntry,
+    ForgeCheckInfo, ForgeCommentInfo, ForgeDetailInfo, ForgeListInfo, ForgeReviewInfo, GitDiff,
     GitFileStatus, GitStatusEntry, PluginRegistryEntry, ProjectInfo, StatAmount, StatsInfo,
     SymbolInfo, TerminalError, TerminalLine, TerminalSnapshot, json_payload,
 };
@@ -102,10 +103,100 @@ pub fn snapshot() -> HostSnapshot {
     snap
 }
 
-/// [`snapshot`] plus workbench data for the terminal, projects, agent, stats, and plugin
-/// manager externs, serialized from the Rust ABI mirrors.
-pub fn workbench_snapshot() -> HostSnapshot {
+/// Four open pull requests on GitHub, as a host builds them from `gh pr list`: #42 is
+/// approved and green, #41 is mine with a failed check, #40 is a draft that waits for my
+/// review, and nobody has touched #39.
+pub fn forge_list() -> ForgeListInfo {
+    let review = |number: i64, title: &str, author: &str, branch: &str| ForgeReviewInfo {
+        number,
+        title: title.to_owned(),
+        author: author.to_owned(),
+        state: "open".to_owned(),
+        source_branch: branch.to_owned(),
+        target_branch: "main".to_owned(),
+        url: format!("https://github.com/acme/repo/pull/{number}"),
+        updated: "2026-12-09T10:00:00Z".to_owned(),
+        ..ForgeReviewInfo::default()
+    };
+    ForgeListInfo {
+        forge: "github".to_owned(),
+        review_noun: "Pull Request".to_owned(),
+        cli_name: "gh".to_owned(),
+        cli_available: true,
+        authenticated: true,
+        detail: String::new(),
+        reviews: vec![
+            ForgeReviewInfo {
+                additions: 128,
+                deletions: 34,
+                review_decision: "approved".to_owned(),
+                ci_status: "passing".to_owned(),
+                ..review(42, "Add syntax-highlighted diffs", "alice", "feat/diffs")
+            },
+            ForgeReviewInfo {
+                additions: 12,
+                deletions: 3,
+                review_decision: "approved".to_owned(),
+                ci_status: "failing".to_owned(),
+                mine: true,
+                ..review(
+                    41,
+                    "Fix caret glide on wrapped lines",
+                    "niklas",
+                    "fix/caret",
+                )
+            },
+            ForgeReviewInfo {
+                additions: 310,
+                deletions: 45,
+                draft: true,
+                ci_status: "pending".to_owned(),
+                review_requested: true,
+                ..review(40, "Rework the plugin inspector", "bob", "inspector")
+            },
+            review(39, "Document the forge externs", "carol", "docs/forge"),
+        ],
+    }
+}
+
+/// The loaded detail of #42 from [`forge_list`].
+pub fn forge_detail() -> ForgeDetailInfo {
+    let check = |name: &str, status: &str| ForgeCheckInfo {
+        name: name.to_owned(),
+        status: status.to_owned(),
+        url: String::new(),
+    };
+    ForgeDetailInfo {
+        summary: forge_list().reviews.remove(0),
+        body: "## Why\n\nDiffs were plain text. This colors them with the theme.\n".to_owned(),
+        checks: vec![
+            check("test", "passing"),
+            check("clippy", "passing"),
+            check("docs", "skipped"),
+        ],
+        comments: vec![ForgeCommentInfo {
+            author: "bob".to_owned(),
+            body: "Nice.".to_owned(),
+            path: "src/diff.rs".to_owned(),
+            line: 41,
+        }],
+        file_count: 4,
+    }
+}
+
+/// [`snapshot`] plus the reviews of [`forge_list`] and the loaded detail of #42.
+pub fn forge_snapshot() -> HostSnapshot {
     let mut snap = snapshot();
+    snap.forge_list_json = json_payload(&forge_list()).unwrap();
+    snap.forge_details
+        .insert(42, json_payload(&forge_detail()).unwrap());
+    snap
+}
+
+/// [`snapshot`] plus workbench data for the terminal, projects, agent, stats, plugin
+/// manager, and forge externs, serialized from the Rust ABI mirrors.
+pub fn workbench_snapshot() -> HostSnapshot {
+    let mut snap = forge_snapshot();
     snap.terminal_snapshot_json = json_payload(&TerminalSnapshot {
         cwd: "/work/repo".to_owned(),
         shell: "zsh".to_owned(),

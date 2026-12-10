@@ -429,6 +429,87 @@ pub record PluginRegistryEntry {
     enabled: Bool,
 }
 
+/// Pull request or merge request, called a review here: an element of `ForgeList.reviews`
+/// and the `summary` of a `ForgeDetail`.
+///
+/// `state` is `"open"`, `"merged"`, or `"closed"`. `review_decision` is `"approved"`,
+/// `"changes_requested"`, `"review_required"`, or `""` when the forge reports none.
+/// `ci_status` sums up the checks: `"passing"`, `"failing"`, `"pending"`, or `""` when the
+/// review has no checks. `mine` marks a review the signed-in user opened and
+/// `review_requested` one that waits for their review. `additions` and `deletions` count
+/// changed lines, `url` is the review's web page, and `updated` is an ISO 8601 timestamp
+/// (`"2026-12-10T09:30:00Z"`) or `""`.
+pub record ForgeReview {
+    number: Int,
+    title: String,
+    author: String,
+    state: String,
+    draft: Bool,
+    source_branch: String,
+    target_branch: String,
+    additions: Int,
+    deletions: Int,
+    review_decision: String,
+    ci_status: String,
+    mine: Bool,
+    review_requested: Bool,
+    url: String,
+    updated: String,
+}
+
+/// Result of `forge_list_json()`: the forge behind this repository and its open reviews.
+///
+/// `forge` is `"github"`, `"gitlab"`, `"gitea"`, or `""` when no remote names a known
+/// forge. `review_noun` is what that forge calls one review: `"Pull Request"` or
+/// `"Merge Request"`. `cli_name` is the command-line tool the host talks to the forge with
+/// (`"gh"`, `"glab"`, `"tea"`, or `""`); `cli_available` says whether it is installed and
+/// `authenticated` whether it is signed in. `detail` is one line for people about the
+/// current state, such as why the list is empty, or `""`. Hosts send at most 100 reviews,
+/// most recently updated first.
+pub record ForgeList {
+    forge: String,
+    review_noun: String,
+    cli_name: String,
+    cli_available: Bool,
+    authenticated: Bool,
+    detail: String,
+    reviews: List<ForgeReview>,
+}
+
+/// CI check of a review. `status` is `"passing"`, `"failing"`, `"pending"`, or
+/// `"skipped"`; `url` is the check's web page or `""`.
+pub record ForgeCheck {
+    name: String,
+    status: String,
+    url: String,
+}
+
+/// Comment on a review. A comment on a line of code names its workspace-relative `path`
+/// and zero-based `line`; a general comment has an empty `path` and `line` 0.
+pub record ForgeComment {
+    author: String,
+    body: String,
+    path: String,
+    line: Int,
+}
+
+/// Result of `forge_detail_json(number)`: the review, its Markdown description (`body`),
+/// its CI checks, its comments (oldest first), and the number of changed files. Hosts send
+/// at most 50 checks and 50 comments and shorten `body` and every comment to 4000 bytes, so
+/// every plugin can decode the payload well inside its fuel budget.
+pub record ForgeDetail {
+    summary: ForgeReview,
+    body: String,
+    checks: List<ForgeCheck>,
+    comments: List<ForgeComment>,
+    file_count: Int,
+}
+
+/// Payload of a `"forge.detail"` work request: the review to load.
+pub record ForgeDetailRequest {
+    number: Int,
+}
+
 // ---------------------------------------------------------------------------------------
 // User configuration (`config.mr` must stay pure: zero reachable externs)
 // ---------------------------------------------------------------------------------------
@@ -497,6 +578,7 @@ pub record EditorConfig {
     plugins: List<String> = [
         "outline", "diagnostics", "git_status", "org_mode", "vault_graph",
         "agent_studio", "projects", "terminal_panel", "wrapped", "plugin_manager", "files",
+        "forge_reviews",
     ],
     keymap: String = "helix",
     custom_themes: List<ThemeDef> = [],
@@ -650,6 +732,37 @@ pub extern fn agent_control(action: String, task_id: String, payload: String) ->
 /// `"enable"`, or `"disable"`; `spec` is a source such as `"github:owner/repo"` for
 /// `"install"` and an installed name otherwise.
 pub extern fn plugin_manage(action: String, spec: String) -> Bool
+
+// ---------------------------------------------------------------------------------------
+// Forge externs: pull requests and merge requests on GitHub, GitLab, or Gitea, reached
+// through the forge's own command-line tool (capabilities: ReadForge, WriteForge,
+// GitMutate).
+//
+// The two reads answer from the host's last refresh and never run the tool themselves. To
+// ask for fresh data, queue `request_work` with kind `"forge.refresh"` (re-read the list)
+// or kind `"forge.detail"` and a `ForgeDetailRequest` payload (load one review). The host
+// answers both kinds itself, so the plugin needs no `work` export for them. The three
+// writes are transactional like every other write and return `false` when the host refuses.
+// ---------------------------------------------------------------------------------------
+
+/// JSON `ForgeList`: the forge of this repository and its open reviews. Without an
+/// installed forge tool the list has `cli_available: false` and no reviews.
+pub extern fn forge_list_json() -> String
+
+/// JSON `ForgeDetail` of review `number`, or `""` while the host has not loaded it.
+pub extern fn forge_detail_json(number: Int) -> String
+
+/// Open a review of the current branch against `base` (`""` means the repository's
+/// default branch) with `title` (one line) and a Markdown `body`, as a draft when `draft`
+/// is true.
+pub extern fn forge_create(title: String, body: String, base: String, draft: Bool) -> Bool
+
+/// Submit a verdict on review `number`: `verdict` is `"approve"`, `"request_changes"`, or
+/// `"comment"`. `body` is the review text; only `"approve"` may leave it empty.
+pub extern fn forge_review(number: Int, verdict: String, body: String) -> Bool
+
+/// Check out the branch of review `number` into the working tree.
+pub extern fn forge_checkout(number: Int) -> Bool
 
 // ---------------------------------------------------------------------------------------
 // Plugin contract (checked by `morrow bindgen`; emits no code)

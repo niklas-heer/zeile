@@ -10,7 +10,7 @@ import editor
 /// - `keymap` picks your base key bindings: `"helix"` (the default), `"neovim"`,
 ///   `"emacs"`, or `"doom"`. Entries in `keybindings` are applied on top of it.
 /// - `space i` opens the workbench panels: `a` Agent Studio, `f` Files, `p` Projects,
-///   `t` Terminal, `w` Wrapped, `m` Plugin Manager.
+///   `r` Reviews (pull and merge requests), `t` Terminal, `w` Wrapped, `m` Plugin Manager.
 /// - `theme` names one of the 40+ built-in themes (`"dark"`, `"light"`, ...) or a custom one.
 /// - `custom_themes` defines themes inline, for example
 ///   `custom_themes: [editor.ThemeDef(name: "midnight", bg: "#0b0d12", accent: "#ff9e64")]`
@@ -41,6 +41,7 @@ pub fn config() -> editor.EditorConfig {
             "space i a": "plugin.agent_studio",
             "space i f": "plugin.files",
             "space i p": "plugin.projects",
+            "space i r": "plugin.forge_reviews",
             "space i t": "plugin.terminal_panel",
             "space i w": "plugin.wrapped",
             "space i m": "plugin.plugin_manager",
@@ -60,6 +61,7 @@ test "defaults match the documented editor settings" {
     assert_eq(c.plugins, [
         "outline", "diagnostics", "git_status", "org_mode", "vault_graph",
         "agent_studio", "projects", "terminal_panel", "wrapped", "plugin_manager", "files",
+        "forge_reviews",
     ])
     assert_eq(c.keymap, "helix")
     assert(c.custom_themes.is_empty())

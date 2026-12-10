@@ -918,6 +918,7 @@ impl Default for EditorConfig {
                 "wrapped".to_owned(),
                 "plugin_manager".to_owned(),
                 "files".to_owned(),
+                "forge_reviews".to_owned(),
             ],
             keymap: "helix".to_owned(),
             custom_themes: Vec::new(),
@@ -1392,4 +1393,127 @@ pub struct PluginRegistryEntry {
     pub path: String,
     pub builtin: bool,
     pub enabled: bool,
+}
+
+// ---------------------------------------------------------------------------------------
+// JSON payloads behind `forge_list_json` and `forge_detail_json`, and the work kinds a host
+// answers for them. Field names match `editor.mr`; always serialize every field, because
+// Morrow rejects a payload that lacks one.
+// ---------------------------------------------------------------------------------------
+
+/// `editor.request_work` kind a host answers by re-reading the review list.
+pub const FORGE_REFRESH_WORK: &str = "forge.refresh";
+
+/// `editor.request_work` kind a host answers by loading one review; the payload is a
+/// [`ForgeDetailRequest`].
+pub const FORGE_DETAIL_WORK: &str = "forge.detail";
+
+/// Verdicts `editor.forge_review` accepts.
+pub const FORGE_REVIEW_VERDICTS: &[&str] = &["approve", "request_changes", "comment"];
+
+/// Most reviews a host sends in one [`ForgeListInfo`].
+pub const MAX_FORGE_REVIEWS: usize = 100;
+
+/// Most checks a host sends in one [`ForgeDetailInfo`].
+pub const MAX_FORGE_CHECKS: usize = 50;
+
+/// Most comments a host sends in one [`ForgeDetailInfo`].
+pub const MAX_FORGE_COMMENTS: usize = 50;
+
+/// Longest review description or comment a host sends, in bytes.
+pub const MAX_FORGE_BODY_BYTES: usize = 4000;
+
+/// Pull or merge request (`editor.ForgeReview`): an element of [`ForgeListInfo::reviews`]
+/// and the summary of a [`ForgeDetailInfo`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ForgeReviewInfo {
+    pub number: i64,
+    pub title: String,
+    pub author: String,
+    /// `"open"`, `"merged"`, or `"closed"`.
+    pub state: String,
+    pub draft: bool,
+    pub source_branch: String,
+    pub target_branch: String,
+    /// Added lines.
+    pub additions: u64,
+    /// Removed lines.
+    pub deletions: u64,
+    /// `"approved"`, `"changes_requested"`, `"review_required"`, or `""`.
+    pub review_decision: String,
+    /// `"passing"`, `"failing"`, `"pending"`, or `""` without checks.
+    pub ci_status: String,
+    /// The signed-in user opened it.
+    pub mine: bool,
+    /// It waits for the signed-in user's review.
+    pub review_requested: bool,
+    /// Web page of the review.
+    pub url: String,
+    /// ISO 8601 timestamp of the last update, or `""`.
+    pub updated: String,
+}
+
+/// Result of `editor.forge_list_json()` (`editor.ForgeList`). The default is the answer of
+/// a host without any forge tool: nothing detected, nothing installed, no reviews.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ForgeListInfo {
+    /// `"github"`, `"gitlab"`, `"gitea"`, or `""`.
+    pub forge: String,
+    /// `"Pull Request"` or `"Merge Request"`.
+    pub review_noun: String,
+    /// `"gh"`, `"glab"`, `"tea"`, or `""`.
+    pub cli_name: String,
+    pub cli_available: bool,
+    pub authenticated: bool,
+    /// One line for people about the current state, or `""`.
+    pub detail: String,
+    /// At most [`MAX_FORGE_REVIEWS`], most recently updated first.
+    pub reviews: Vec<ForgeReviewInfo>,
+}
+
+/// CI check of a review (`editor.ForgeCheck`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ForgeCheckInfo {
+    pub name: String,
+    /// `"passing"`, `"failing"`, `"pending"`, or `"skipped"`.
+    pub status: String,
+    /// Web page of the check, or `""`.
+    pub url: String,
+}
+
+/// Comment on a review (`editor.ForgeComment`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ForgeCommentInfo {
+    pub author: String,
+    /// At most [`MAX_FORGE_BODY_BYTES`].
+    pub body: String,
+    /// Workspace-relative file of a code comment, or `""` for a general comment.
+    pub path: String,
+    /// Zero-based line of a code comment.
+    pub line: usize,
+}
+
+/// Result of `editor.forge_detail_json(number)` (`editor.ForgeDetail`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ForgeDetailInfo {
+    pub summary: ForgeReviewInfo,
+    /// Markdown description, at most [`MAX_FORGE_BODY_BYTES`].
+    pub body: String,
+    /// At most [`MAX_FORGE_CHECKS`].
+    pub checks: Vec<ForgeCheckInfo>,
+    /// Oldest first, at most [`MAX_FORGE_COMMENTS`].
+    pub comments: Vec<ForgeCommentInfo>,
+    pub file_count: usize,
+}
+
+/// Payload of a [`FORGE_DETAIL_WORK`] request (`editor.ForgeDetailRequest`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ForgeDetailRequest {
+    pub number: i64,
 }

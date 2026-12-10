@@ -7,10 +7,11 @@ use morrow::{Limits, RenderOptions, export_reaches, run_tests};
 use zeile_protocol::{
     ABI_VERSION, BUILTIN_KEYMAP_PRESETS, BUILTIN_PLUGINS, CONFIG_EXPORT, CapabilityKind,
     CapabilitySummary, CompiledModule, DEFAULT_CONFIG_MR, EDITOR_EXTERNS, EDITOR_INTERFACE_MR,
-    EXAMPLE_THEME_SOURCE, EditorConfig, KEYMAP_EXPORT, KEYMAP_PRESETS, PLUGIN_EXPORTS,
-    PLUGIN_TOTAL_FUEL, ProtocolError, THEME_EXPORT, ThemeDef, builtin_keymap_preset_source,
-    builtin_plugin_source, builtin_plugins_dir, compile_builtin_plugin, compile_module,
-    compile_plugin, eval_config, eval_keymap_preset, eval_theme, read_plugin_source,
+    EXAMPLE_THEME_SOURCE, EXAMPLE_THEMES, EditorConfig, KEYMAP_EXPORT, KEYMAP_PRESETS,
+    PLUGIN_EXPORTS, PLUGIN_TOTAL_FUEL, ProtocolError, THEME_AMBER_SLATE_MR, THEME_EXPORT, ThemeDef,
+    builtin_keymap_preset_source, builtin_plugin_source, builtin_plugins_dir, builtin_presets_dir,
+    compile_builtin_plugin, compile_module, compile_plugin, eval_config, eval_keymap_preset,
+    eval_theme, read_plugin_source,
 };
 
 /// Run every Morrow `test` block under the plugin fuel budget and fail with rendered traps
@@ -69,6 +70,7 @@ fn every_builtin_plugin_passes_its_morrow_tests() {
         ("wrapped", 6),
         ("plugin_manager", 6),
         ("files", 14),
+        ("forge_reviews", 35),
     ];
     assert_eq!(expected_minimum.len(), BUILTIN_PLUGINS.len());
     for (name, minimum) in expected_minimum {
@@ -140,11 +142,19 @@ fn default_config_is_pure_and_evaluates_to_editor_config() {
             "wrapped",
             "plugin_manager",
             "files",
+            "forge_reviews",
         ]
     );
+    assert_eq!(config.plugins, defaults.plugins);
+    let builtin_names: Vec<&str> = BUILTIN_PLUGINS.iter().map(|(name, _)| *name).collect();
+    assert_eq!(config.plugins, builtin_names);
     assert_eq!(
         config.keybindings.get("space i a").map(String::as_str),
         Some("plugin.agent_studio")
+    );
+    assert_eq!(
+        config.keybindings.get("space i r").map(String::as_str),
+        Some("plugin.forge_reviews")
     );
     assert_eq!(
         config.keybindings.get("space i f").map(String::as_str),
@@ -303,7 +313,151 @@ fn capability_table_covers_every_interface_extern() {
         .collect();
     let described: BTreeSet<String> = EDITOR_EXTERNS.iter().map(|c| c.name.to_owned()).collect();
     assert_eq!(declared, described);
-    assert_eq!(declared.len(), 34);
+    assert_eq!(declared.len(), 39);
+}
+
+#[test]
+fn forge_externs_are_appended_after_the_existing_interface() {
+    // ABI v1 stays backward-compatible: the forge externs come after every extern that
+    // was there before, in this order.
+    let declared: Vec<&str> = EDITOR_INTERFACE_MR
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("pub extern fn "))
+        .map(|rest| rest.split('(').next().unwrap_or_default())
+        .collect();
+    assert_eq!(declared[33], "plugin_manage");
+    assert_eq!(
+        declared[34..],
+        [
+            "forge_list_json",
+            "forge_detail_json",
+            "forge_create",
+            "forge_review",
+            "forge_checkout",
+        ]
+    );
+    let signatures: Vec<&str> = EDITOR_INTERFACE_MR
+        .lines()
+        .filter(|l| l.starts_with("pub extern fn forge_"))
+        .collect();
+    assert_eq!(
+        signatures,
+        [
+            "pub extern fn forge_list_json() -> String",
+            "pub extern fn forge_detail_json(number: Int) -> String",
+            "pub extern fn forge_create(title: String, body: String, base: String, draft: Bool) -> Bool",
+            "pub extern fn forge_review(number: Int, verdict: String, body: String) -> Bool",
+            "pub extern fn forge_checkout(number: Int) -> Bool",
+        ]
+    );
+}
+
+#[test]
+fn forge_externs_split_reads_from_writes() {
+    let kind = |name: &str| {
+        EDITOR_EXTERNS
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("{name} is in the table"))
+            .kind
+    };
+    assert_eq!(kind("editor.forge_list_json"), CapabilityKind::ReadForge);
+    assert_eq!(kind("editor.forge_detail_json"), CapabilityKind::ReadForge);
+    assert_eq!(kind("editor.forge_create"), CapabilityKind::WriteForge);
+    assert_eq!(kind("editor.forge_review"), CapabilityKind::WriteForge);
+    // Checking a review out moves the working tree, so it is a git change.
+    assert_eq!(kind("editor.forge_checkout"), CapabilityKind::GitMutate);
+    assert!(!CapabilityKind::ReadForge.is_write());
+    assert!(CapabilityKind::WriteForge.is_write());
+
+    // A view may list reviews; a view that reviews one is flagged as writing, and so is an
+    // init that opens one.
+    let source = r#"
+import editor
+
+pub fn init() -> editor.StateEnvelope {
+    let _ = editor.forge_create("Title", "", "", true)
+    editor.StateEnvelope(version: 1, json: "{}")
+}
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    let _ = editor.forge_checkout(7)
+    state
+}
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    let _ = editor.forge_review(7, "approve", "")
+    editor.PluginView(title: editor.forge_list_json() + editor.forge_detail_json(7), mode_name: "t")
+}
+"#;
+    let module = compile_plugin(source, false).expect("compiles");
+    let view = CapabilitySummary::from_reaches(reaches(&module, "view"));
+    assert!(view.has(CapabilityKind::ReadForge) && view.has(CapabilityKind::WriteForge));
+    assert!(view.kinds.iter().any(|k| k.is_write()));
+    let init = CapabilitySummary::from_reaches(reaches(&module, "init"));
+    assert_eq!(init.kinds, BTreeSet::from([CapabilityKind::WriteForge]));
+    let update = CapabilitySummary::from_reaches(reaches(&module, "update"));
+    assert_eq!(update.kinds, BTreeSet::from([CapabilityKind::GitMutate]));
+
+    let prompt = CapabilitySummary::for_exports(&module.program, PLUGIN_EXPORTS)
+        .describe()
+        .join("\n");
+    for line in [
+        "Read pull and merge requests: can list open pull and merge requests with their review and CI state, read the description, checks, and comments of a pull or merge request (editor.forge_list_json, editor.forge_detail_json)",
+        "Change git: can check out the branch of a pull or merge request (editor.forge_checkout)",
+        "Change pull and merge requests: can open pull and merge requests, approve, request changes on, or comment on pull and merge requests (editor.forge_create, editor.forge_review)",
+    ] {
+        assert!(prompt.contains(line), "{prompt}");
+    }
+}
+
+#[test]
+fn forge_reviews_reads_in_view_and_writes_only_from_update() {
+    let module = compile_builtin_plugin("forge_reviews", false).expect("compiles");
+    assert!(reaches(&module, "init").is_empty());
+    assert_eq!(
+        reaches(&module, "view"),
+        BTreeSet::from([
+            "editor.forge_detail_json".to_owned(),
+            "editor.forge_list_json".to_owned(),
+        ])
+    );
+    let all = summary("forge_reviews");
+    assert_eq!(
+        all.externs,
+        BTreeSet::from([
+            "editor.forge_checkout".to_owned(),
+            "editor.forge_detail_json".to_owned(),
+            "editor.forge_list_json".to_owned(),
+            "editor.forge_review".to_owned(),
+            "editor.notify".to_owned(),
+            "editor.request_work".to_owned(),
+        ])
+    );
+    assert_eq!(
+        all.kinds,
+        BTreeSet::from([
+            CapabilityKind::Navigate,
+            CapabilityKind::GitMutate,
+            CapabilityKind::AsyncWork,
+            CapabilityKind::ReadForge,
+            CapabilityKind::WriteForge,
+        ])
+    );
+    assert!(all.unknown.is_empty());
+    // The panel approves and checks out. Opening a review is the host's dialog, and the
+    // panel never touches the index, a buffer, or a terminal.
+    for forbidden in [
+        "editor.forge_create",
+        "editor.git_stage",
+        "editor.git_commit",
+        "editor.propose_edit",
+        "editor.terminal_send",
+        "editor.open_file",
+    ] {
+        assert!(
+            !all.reaches(forbidden),
+            "forge_reviews must not reach {forbidden}"
+        );
+    }
 }
 
 #[test]
@@ -423,6 +577,50 @@ fn example_theme_is_pure_and_decodes_to_a_valid_theme() {
 }
 
 #[test]
+fn amber_slate_theme_compiles_and_passes_its_morrow_tests() {
+    let module = compile_module(THEME_AMBER_SLATE_MR, true).expect("compiles");
+    assert!(run_morrow_tests("theme_amber_slate", &module) >= 6);
+}
+
+#[test]
+fn amber_slate_theme_is_pure_and_passes_theme_validation() {
+    let module = compile_module(THEME_AMBER_SLATE_MR, false).expect("compiles");
+    assert!(reaches(&module, THEME_EXPORT).is_empty());
+    let theme = eval_theme(THEME_AMBER_SLATE_MR, Limits::default()).expect("evaluates");
+    assert_eq!(theme.validate(), Ok(()));
+    assert_eq!(theme.name, "amber-slate");
+    assert!(!theme.is_light);
+    // The anchors are written out; the surfaces are mixed from them in Morrow.
+    assert_eq!(
+        (theme.bg.as_str(), theme.fg.as_str()),
+        ("#14181d", "#dde3ea")
+    );
+    assert_eq!(theme.accent, "#f5a623");
+    assert_eq!(theme.bg_elevated, "#202429");
+    assert_eq!(theme.bg_selection, "#4a3a1e");
+    assert_eq!(theme.caret, "#eeb85f");
+    // Nothing is left at the default dark palette by accident.
+    let defaults = ThemeDef::default();
+    assert_ne!(theme.bg, defaults.bg);
+    assert_ne!(theme.border, defaults.border);
+    assert_ne!(theme.green, defaults.green);
+}
+
+#[test]
+fn every_example_theme_is_a_distinct_valid_theme() {
+    let mut names = BTreeSet::new();
+    for (file, source) in EXAMPLE_THEMES {
+        let theme = eval_theme(source, Limits::default()).unwrap_or_else(|e| panic!("{file}: {e}"));
+        assert_eq!(theme.validate(), Ok(()), "{file}");
+        assert!(names.insert(theme.name.clone()), "{file}: duplicate name");
+    }
+    assert_eq!(
+        names,
+        BTreeSet::from(["amber-slate".to_owned(), "amber-studio".to_owned()])
+    );
+}
+
+#[test]
 fn rust_theme_defaults_match_morrow_record_defaults() {
     let source =
         "import editor\npub fn theme() -> editor.ThemeDef { editor.ThemeDef(name: \"x\") }\n";
@@ -500,13 +698,30 @@ pub fn config() -> editor.EditorConfig {
 
 #[test]
 fn presets_load_from_disk_and_match_the_embedded_sources() {
-    let dir = builtin_plugins_dir().with_file_name("presets");
+    let dir = builtin_presets_dir();
     for (name, embedded) in BUILTIN_KEYMAP_PRESETS {
         let on_disk = std::fs::read_to_string(dir.join(format!("keymap_{name}.mr"))).unwrap();
         assert_eq!(&on_disk, embedded);
     }
     let theme = std::fs::read_to_string(dir.join("theme_example.mr")).unwrap();
     assert_eq!(theme, EXAMPLE_THEME_SOURCE);
+    for (file, embedded) in EXAMPLE_THEMES {
+        let on_disk = std::fs::read_to_string(dir.join(format!("{file}.mr"))).unwrap();
+        assert_eq!(&on_disk, embedded, "{file}");
+    }
+    // The sources live at the repository root, next to their READMEs.
+    let root = dir.parent().expect("presets has a parent");
+    assert_eq!(builtin_plugins_dir(), root.join("plugins"));
+    assert!(root.join("Cargo.toml").is_file());
+    for readme in [
+        dir.join("README.md"),
+        builtin_plugins_dir().join("README.md"),
+    ] {
+        let text = std::fs::read_to_string(&readme).unwrap();
+        assert!(!text.contains('\u{2014}'), "{}", readme.display());
+    }
+    assert!(!root.join("crates/zeile-protocol/plugins").exists());
+    assert!(!root.join("crates/zeile-protocol/presets").exists());
 }
 
 #[test]
@@ -722,6 +937,7 @@ fn every_capability_kind_has_an_extern_and_new_kinds_split_reads_from_writes() {
         CapabilityKind::ReadTerminal,
         CapabilityKind::ReadAgent,
         CapabilityKind::ReadStats,
+        CapabilityKind::ReadForge,
     ] {
         assert!(!read.is_write(), "{read:?}");
     }
@@ -730,7 +946,10 @@ fn every_capability_kind_has_an_extern_and_new_kinds_split_reads_from_writes() {
         CapabilityKind::Projects,
         CapabilityKind::Agent,
         CapabilityKind::ManagePlugins,
+        CapabilityKind::WriteForge,
     ] {
         assert!(write.is_write(), "{write:?}");
     }
+    let unique: BTreeSet<CapabilityKind> = CapabilityKind::ALL.into_iter().collect();
+    assert_eq!(unique.len(), CapabilityKind::ALL.len());
 }

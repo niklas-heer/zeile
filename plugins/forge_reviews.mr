@@ -1,0 +1,1536 @@
+import editor
+import std.text as stdtext
+
+/// Reviews: the pull requests or merge requests of this repository. List them, filter
+/// them, read one at a glance, approve it, or check its branch out, without leaving the
+/// editor.
+///
+/// The host reaches GitHub, GitLab, or Gitea through that forge's own command-line tool
+/// (`gh`, `glab`, `tea`) and tells this plugin which forge it found, so the panel says
+/// "Pull Requests" on GitHub and "Merge Requests" on GitLab.
+///
+/// Actions (`update`):
+/// - `forge:tab:all`, `forge:tab:mine`, `forge:tab:to_review`, `forge:tab:ci_failed` pick
+///   the filter tab.
+/// - `forge:select:<number>` shows that review's detail and asks the host to load it;
+///   selecting it again closes the detail.
+/// - `forge:approve:<number>` approves the review.
+/// - `forge:checkout:<number>` checks its branch out.
+/// - `forge:refresh` asks the host to re-read the list.
+///
+/// Each numbered action also works without the suffix and with the number in `int_arg`.
+/// That is the form the generated lines and the key bindings use, so the host fills in
+/// the review under the cursor.
+///
+/// Host actions: `forge:open_create` (the "+ New PR" button) and `forge:open_workbench`
+/// (with the review number in `int_arg`, or 0) belong to the editor, which opens its Git
+/// Workbench for them. `update` ignores both.
+///
+/// Keys: `a` approve, `c` check out, `o` open in the Git Workbench, `n` new review, `r`
+/// refresh, `1` to `4` switch tabs. `Enter` is not bound, so the host runs the action of
+/// the line under the cursor: a review line opens or closes its detail, and `[Checkout]`
+/// or `[Approve]` in the detail does what it says.
+///
+/// Built only on public externs: any plugin can read `editor.forge_list_json` and call
+/// `editor.forge_review` the same way.
+///
+/// Capabilities: reads reviews through `editor.forge_list_json` and
+/// `editor.forge_detail_json`; writes through `editor.forge_review`,
+/// `editor.forge_checkout`, and `editor.notify`, and queues refreshes with
+/// `editor.request_work`. `view` only reads.
+
+/// Upper bound for review rows; the rest is summarized as "… N more".
+const MAX_ROWS = 60
+
+/// Longest review title in a row, in characters.
+const MAX_TITLE = 64
+
+/// Longest author name and branch name, in characters.
+const MAX_AUTHOR = 24
+const MAX_BRANCH = 32
+
+/// Longest excerpt of a review description, in characters.
+const MAX_BODY = 240
+
+/// Work kinds the host answers itself: re-read the list, and load one review.
+const REFRESH_KIND = "forge.refresh"
+const DETAIL_KIND = "forge.detail"
+
+/// The hint when no forge tool is installed at all.
+const INSTALL_HINT = "Install gh or glab and run gh auth login"
+
+record ReviewsState {
+    /// The filter tab: `all`, `mine`, `to_review`, or `ci_failed`.
+    tab: String,
+    /// Number of the review whose detail is open, or 0.
+    selected: Int,
+}
+
+// --- State ------------------------------------------------------------------------------
+
+const TABS: List<String> = ["all", "mine", "to_review", "ci_failed"]
+
+fn is_tab(t: String) -> Bool {
+    TABS.contains(t)
+}
+
+fn default_state() -> ReviewsState {
+    ReviewsState(tab: "all", selected: 0)
+}
+
+fn encode(st: ReviewsState) -> editor.StateEnvelope {
+    editor.StateEnvelope(version: 1, json: st.to_json())
+}
+
+fn decode(env: editor.StateEnvelope) -> ReviewsState {
+    let parsed: Result<ReviewsState, String> = env.json.parse_json()
+    match parsed {
+        Ok(st) => ReviewsState(tab: if is_tab(st.tab) { st.tab } else { "all" }, selected: st.selected.max(0)),
+        Err(_) => default_state(),
+    }
+}
+
+pub fn init() -> editor.StateEnvelope {
+    encode(default_state())
+}
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    let st = decode(state)
+    match ev {
+        editor.Event::Action(a) => apply_action(st, a),
+        _ => encode(st),
+    }
+}
+
+/// Whether `a` is the action `verb`, with or without a `:<number>` suffix.
+fn is_verb(a: editor.Action, verb: String) -> Bool {
+    a.name == verb || a.name.starts_with(verb + ":")
+}
+
+/// The review an action names: the suffix of `forge:approve:42`, otherwise `int_arg`.
+/// 0 means it names none.
+fn number_arg(a: editor.Action, verb: String) -> Int {
+    let n = match a.name.strip_prefix(verb + ":") {
+        Some(rest) => rest.parse_int().unwrap_or(0),
+        None => a.int_arg,
+    }
+    n.max(0)
+}
+
+fn apply_action(st: ReviewsState, a: editor.Action) -> editor.StateEnvelope {
+    if let Some(tab) = a.name.strip_prefix("forge:tab:") {
+        return encode(if is_tab(tab) { ReviewsState(..st, tab: tab) } else { st })
+    }
+    if a.name == "forge:refresh" {
+        refresh()
+        return encode(st)
+    }
+    if is_verb(a, "forge:select") {
+        return encode(select(st, number_arg(a, "forge:select")))
+    }
+    if is_verb(a, "forge:approve") {
+        approve(number_arg(a, "forge:approve"))
+        return encode(st)
+    }
+    if is_verb(a, "forge:checkout") {
+        checkout(number_arg(a, "forge:checkout"))
+    }
+    // `forge:open_create` and `forge:open_workbench` are the editor's to handle.
+    encode(st)
+}
+
+fn refresh() {
+    if !editor.request_work(editor.WorkRequest(id: "forge_reviews.refresh", kind: REFRESH_KIND)) {
+        let _ = editor.notify("error", "Could not refresh the reviews", "", "")
+    }
+}
+
+/// Open the detail of review `n` and ask the host to load it; selecting the open review
+/// again closes it.
+fn select(st: ReviewsState, n: Int) -> ReviewsState {
+    if n <= 0 {
+        return st
+    }
+    if st.selected == n {
+        return ReviewsState(..st, selected: 0)
+    }
+    let _ = editor.request_work(editor.WorkRequest(
+        id: "forge_reviews.detail." + n.to_string(),
+        kind: DETAIL_KIND,
+        payload_json: editor.ForgeDetailRequest(number: n).to_json(),
+    ))
+    ReviewsState(..st, selected: n)
+}
+
+/// Title of review `n` for a toast, or `""` when the list does not have it.
+fn title_of(n: Int) -> String {
+    let Some(list) = host_list() else {
+        return ""
+    }
+    let found = list.reviews.filter(|r| r.number == n)
+    if found.is_empty() { "" } else { short(found[0].title, MAX_TITLE) }
+}
+
+/// A key that needs a review was pressed on a line without one.
+fn no_target(what: String) {
+    let _ = editor.notify("info", "Move the cursor to a review to " + what, "", "")
+}
+
+/// Approve review `n`. The write is queued, so the toast reports a pending approval; the
+/// host reports what the forge answered.
+fn approve(n: Int) {
+    if n <= 0 {
+        no_target("approve it")
+        return
+    }
+    let label = "#" + n.to_string()
+    if editor.forge_review(n, "approve", "") {
+        let _ = editor.notify("info", "Approving " + label + "…", title_of(n), "")
+    } else {
+        let _ = editor.notify("error", "Could not approve " + label, title_of(n), "")
+    }
+}
+
+/// Check out the branch of review `n`.
+fn checkout(n: Int) {
+    if n <= 0 {
+        no_target("check it out")
+        return
+    }
+    let label = "#" + n.to_string()
+    if editor.forge_checkout(n) {
+        let _ = editor.notify("info", "Checking out " + label + "…", title_of(n), "")
+    } else {
+        let _ = editor.notify("error", "Could not check out " + label, title_of(n), "")
+    }
+}
+
+// --- Data -------------------------------------------------------------------------------
+
+/// The host's review list, or `None` when the payload is not a `ForgeList`. Reviews
+/// without a positive number and repeated numbers are dropped, so every row has its own id.
+fn host_list() -> Option<editor.ForgeList> {
+    let parsed: Result<editor.ForgeList, String> = editor.forge_list_json().parse_json()
+    let Ok(list) = parsed else {
+        return None
+    }
+    let mut seen: Map<Int, Bool> = [:]
+    let mut reviews: List<editor.ForgeReview> = []
+    for r in list.reviews {
+        if r.number > 0 && !seen.contains_key(r.number) {
+            seen.insert(r.number, true)
+            reviews.push(r)
+        }
+    }
+    Some(editor.ForgeList(..list, reviews: reviews))
+}
+
+/// The loaded detail of review `n`, or `None` while the host has none.
+fn host_detail(n: Int) -> Option<editor.ForgeDetail> {
+    let raw = editor.forge_detail_json(n)
+    if raw.trim().is_empty() {
+        return None
+    }
+    let parsed: Result<editor.ForgeDetail, String> = raw.parse_json()
+    match parsed {
+        Ok(d) => Some(d),
+        Err(_) => None,
+    }
+}
+
+fn on_tab(r: editor.ForgeReview, tab: String) -> Bool {
+    match tab {
+        "mine" => r.mine,
+        "to_review" => r.review_requested,
+        "ci_failed" => r.ci_status == "failing",
+        _ => true,
+    }
+}
+
+fn is_open(r: editor.ForgeReview) -> Bool {
+    r.state != "merged" && r.state != "closed"
+}
+
+// --- Wording ----------------------------------------------------------------------------
+
+/// What the forge calls one review. The host says so in `review_noun`; without it, GitHub
+/// has pull requests and the other forges have merge requests.
+fn noun(list: editor.ForgeList) -> String {
+    let given = list.review_noun.trim()
+    if !given.is_empty() {
+        return given
+    }
+    let unknown = list.forge.is_empty() && list.cli_name.is_empty()
+    if unknown || list.forge == "github" || list.cli_name == "gh" { "Pull Request" } else { "Merge Request" }
+}
+
+/// `Pull Request` -> `PR`.
+fn initials(noun: String) -> String {
+    noun.split(" ").filter(|w| !w.is_empty()).map(|w| w.chars()[0].to_ascii_upper()).join("")
+}
+
+fn forge_name(forge: String) -> String {
+    match forge {
+        "github" => "GitHub",
+        "gitlab" => "GitLab",
+        "gitea" => "Gitea",
+        _ => "",
+    }
+}
+
+/// `GitHub (gh)`, or whichever half the host knows.
+fn forge_label(list: editor.ForgeList) -> String {
+    let name = forge_name(list.forge)
+    if name.is_empty() {
+        return list.cli_name
+    }
+    if list.cli_name.is_empty() { name } else { name + " (" + list.cli_name + ")" }
+}
+
+/// The command that signs the forge tool in.
+fn login_command(cli: String) -> String {
+    match cli {
+        "" => "gh auth login",
+        "tea" => "tea login add",
+        _ => cli + " auth login",
+    }
+}
+
+fn short(s: String, max: Int) -> String {
+    stdtext.truncate(s, max, "…")
+}
+
+/// The one-line summary: `4 open · 1 needs review · 2 approved · GitHub (gh)`.
+fn stat_text(list: editor.ForgeList) -> String {
+    let open = list.reviews.filter(|r| is_open(r)).len()
+    let waiting = list.reviews.filter(|r| r.review_requested).len()
+    let approved = list.reviews.filter(|r| r.review_decision == "approved").len()
+    let mut parts = [open.to_string() + " open"]
+    if waiting > 0 {
+        parts.push(waiting.to_string() + (if waiting == 1 { " needs review" } else { " need review" }))
+    }
+    if approved > 0 {
+        parts.push(approved.to_string() + " approved")
+    }
+    let forge = forge_label(list)
+    if !forge.is_empty() {
+        parts.push(forge)
+    }
+    parts.join(" · ")
+}
+
+fn tab_label(tab: String) -> String {
+    match tab {
+        "mine" => "Mine",
+        "to_review" => "To Review",
+        "ci_failed" => "CI Failed",
+        _ => "All",
+    }
+}
+
+/// What needs attention first decides how a review looks: a failed check or requested
+/// changes, then an approval, then checks that still run.
+fn status_of(r: editor.ForgeReview) -> String {
+    if r.ci_status == "failing" || r.review_decision == "changes_requested" {
+        "attention"
+    } else if r.review_decision == "approved" {
+        "approved"
+    } else if r.ci_status == "pending" {
+        "pending"
+    } else {
+        "open"
+    }
+}
+
+fn status_icon(status: String) -> String {
+    match status {
+        "attention" => "alert",
+        "approved" => "check",
+        "pending" => "clock",
+        _ => "circle-dot",
+    }
+}
+
+fn status_face(status: String) -> editor.Face {
+    match status {
+        "attention" => editor.Face::Error,
+        "approved" => editor.Face::Success,
+        "pending" => editor.Face::Warning,
+        _ => editor.Face::Default,
+    }
+}
+
+/// One-character status mark of a generated line.
+fn status_mark(status: String) -> String {
+    match status {
+        "attention" => "!",
+        "approved" => "✓",
+        "pending" => "…",
+        _ => "○",
+    }
+}
+
+fn diffstat(r: editor.ForgeReview) -> String {
+    "+" + r.additions.max(0).to_string() + " -" + r.deletions.max(0).to_string()
+}
+
+fn ci_mark(ci: String) -> String {
+    match ci {
+        "passing" => "✓",
+        "failing" => "CI ✗",
+        "pending" => "CI …",
+        _ => "",
+    }
+}
+
+/// `#42 Add syntax-highlighted diffs`.
+fn row_label(r: editor.ForgeReview) -> String {
+    let title = r.title.trim()
+    "#" + r.number.to_string() + " " + (if title.is_empty() { "(no title)" } else { short(title, MAX_TITLE) })
+}
+
+/// The right-hand side of a row: `@alice · +128 -34 · ✓`.
+fn row_detail(r: editor.ForgeReview) -> String {
+    let mut parts: List<String> = []
+    if !r.author.is_empty() {
+        parts.push("@" + short(r.author, MAX_AUTHOR))
+    }
+    if r.additions > 0 || r.deletions > 0 {
+        parts.push(diffstat(r))
+    }
+    if r.draft {
+        parts.push("draft")
+    }
+    let ci = ci_mark(r.ci_status)
+    if !ci.is_empty() {
+        parts.push(ci)
+    }
+    parts.join(" · ")
+}
+
+/// `feat/diffs → main`, or whichever branch the host knows.
+fn branch_text(r: editor.ForgeReview) -> String {
+    let from = short(r.source_branch, MAX_BRANCH)
+    let to = short(r.target_branch, MAX_BRANCH)
+    if from.is_empty() || to.is_empty() { from + to } else { from + " → " + to }
+}
+
+/// First line of prose in a Markdown description, shortened. Headings and the HTML
+/// comments of review templates are skipped.
+fn excerpt(body: String) -> String {
+    let prose = body.lines().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.starts_with("#") && !l.starts_with("<!--"))
+    if prose.is_empty() { "" } else { short(prose[0], MAX_BODY) }
+}
+
+fn plural(n: Int, one: String, many: String) -> String {
+    n.to_string() + " " + (if n == 1 { one } else { many })
+}
+
+// --- Rendering --------------------------------------------------------------------------
+
+/// Nodes and generated lines under construction.
+record Out {
+    nodes: List<editor.UiNode>,
+    roots: List<Int>,
+    lines: List<editor.GenLine>,
+}
+
+fn push_root(o: Out, node: editor.UiNode) -> Out {
+    let mut out = o
+    out.roots.push(out.nodes.len())
+    out.nodes.push(node)
+    out
+}
+
+/// A container root whose children are the `nodes` right after it.
+fn push_group(o: Out, node: editor.UiNode, nodes: List<editor.UiNode>) -> Out {
+    let mut out = o
+    let at = out.nodes.len()
+    let mut kids: List<Int> = []
+    for i, _ in nodes {
+        kids.push(at + 1 + i)
+    }
+    out.roots.push(at)
+    out.nodes.push(editor.UiNode(..node, children: kids))
+    out.nodes = out.nodes.concat(nodes)
+    out
+}
+
+fn styled(text: String, face: editor.Face) -> editor.GenLine {
+    editor.GenLine(text: text, spans: [editor.Span(start: 0, end: text.byte_len(), face: face)])
+}
+
+fn button(id: String, text: String, key: String, action: editor.Action) -> editor.UiNode {
+    editor.UiNode(id: id, kind: editor.NodeKind::Button, text: text, detail: key, action: Some(action))
+}
+
+fn badge(id: String, text: String, face: editor.Face) -> editor.UiNode {
+    editor.UiNode(id: id, kind: editor.NodeKind::Badge, text: text, face: face)
+}
+
+fn tab_button(tab: String, active: String, count: Int) -> editor.UiNode {
+    editor.UiNode(
+        id: "forge.tab." + tab,
+        kind: editor.NodeKind::Button,
+        text: tab_label(tab),
+        detail: count.to_string(),
+        active: tab == active,
+        face: if tab == active { editor.Face::Accent } else { editor.Face::Default },
+        action: Some(editor.Action(name: "forge:tab:" + tab)),
+    )
+}
+
+fn select_action(n: Int) -> editor.Action {
+    editor.Action(name: "forge:select", int_arg: n)
+}
+
+/// A calm placeholder for a state without reviews. Pressing it asks for a refresh.
+fn placeholder(o: Out, id: String, icon: String, headline: String, hint: String) -> Out {
+    let mut out = push_root(o, editor.UiNode(
+        id: id,
+        kind: editor.NodeKind::Empty,
+        icon: icon,
+        text: headline,
+        detail: hint,
+        face: editor.Face::Muted,
+        action: Some(editor.Action(name: "forge:refresh")),
+    ))
+    out.lines.push(styled("  " + headline, editor.Face::Muted))
+    if !hint.is_empty() {
+        out.lines.push(styled("  " + hint, editor.Face::Muted))
+    }
+    out
+}
+
+/// The action row: refresh, open a new review, open the Git Workbench.
+fn push_actions(o: Out, short_noun: String) -> Out {
+    push_group(o, editor.UiNode(id: "forge.actions", kind: editor.NodeKind::Row), [
+        button("forge.refresh", "Refresh", "r", editor.Action(name: "forge:refresh")),
+        button("forge.create", "+ New " + short_noun, "n", editor.Action(name: "forge:open_create")),
+        button("forge.workbench", "Open Workbench", "o", editor.Action(name: "forge:open_workbench")),
+    ])
+}
+
+fn review_row(r: editor.ForgeReview, selected: Int) -> editor.UiNode {
+    let status = status_of(r)
+    editor.UiNode(
+        id: "forge.item." + r.number.to_string(),
+        kind: editor.NodeKind::ListItem,
+        text: row_label(r),
+        detail: row_detail(r),
+        icon: status_icon(status),
+        face: if r.draft && status == "open" { editor.Face::Muted } else { status_face(status) },
+        active: r.number == selected,
+        action: Some(editor.Action(name: "forge:select:" + r.number.to_string())),
+    )
+}
+
+fn review_line(r: editor.ForgeReview, selected: Int) -> editor.GenLine {
+    let status = status_of(r)
+    let lead = if r.number == selected { "▸ " } else { "  " }
+    let head = lead + status_mark(status) + " "
+    let label = row_label(r)
+    let detail = row_detail(r)
+    let mut text = head + label
+    let mut spans = [
+        editor.Span(start: lead.byte_len(), end: head.byte_len() - 1, face: status_face(status)),
+        editor.Span(
+            start: head.byte_len(),
+            end: text.byte_len(),
+            face: if r.number == selected { editor.Face::Accent } else { editor.Face::Default },
+        ),
+    ]
+    if !detail.is_empty() {
+        let at = text.byte_len() + 2
+        text = text + "  " + detail
+        spans.push(editor.Span(start: at, end: text.byte_len(), face: editor.Face::Muted))
+    }
+    editor.GenLine(text: text, spans: spans, depth: 1, section: "reviews", action: Some(select_action(r.number)))
+}
+
+/// The list of reviews on the active tab.
+fn push_rows(o: Out, tab: String, shown: List<editor.ForgeReview>, selected: Int, plural_noun: String) -> Out {
+    let visible = shown.slice(0, MAX_ROWS)
+    let hidden = shown.len() - visible.len()
+    let mut out = o
+    let mut rows: List<editor.UiNode> = []
+    for r in visible {
+        rows.push(review_row(r, selected))
+        out.lines.push(review_line(r, selected))
+    }
+    if hidden > 0 {
+        let more = "… " + hidden.to_string() + " more"
+        rows.push(editor.UiNode(id: "forge.more", kind: editor.NodeKind::Text, text: more, face: editor.Face::Muted))
+        out.lines.push(styled("  " + more, editor.Face::Muted))
+    }
+    if shown.is_empty() {
+        let none = "No " + plural_noun.to_ascii_lower() + " on this tab"
+        rows.push(editor.UiNode(id: "forge.none", kind: editor.NodeKind::Text, text: none, face: editor.Face::Muted))
+        out.lines.push(styled("  " + none, editor.Face::Muted))
+    }
+    push_group(out, editor.UiNode(
+        id: "forge.list",
+        kind: editor.NodeKind::Section,
+        text: tab_label(tab),
+        detail: shown.len().to_string(),
+    ), rows)
+}
+
+/// Badges that sum up a review's verdict and checks. With a loaded detail the checks are
+/// counted by status; without one the list's overall CI status stands in.
+fn summary_badges(r: editor.ForgeReview, detail: Option<editor.ForgeDetail>) -> List<editor.UiNode> {
+    let mut out: List<editor.UiNode> = []
+    match r.review_decision {
+        "approved" => out.push(badge("forge.detail.review", "Approved", editor.Face::Success)),
+        "changes_requested" => out.push(badge("forge.detail.review", "Changes requested", editor.Face::Error)),
+        "review_required" => out.push(badge("forge.detail.review", "Review required", editor.Face::Warning)),
+        _ => {},
+    }
+    if r.draft {
+        out.push(badge("forge.detail.draft", "Draft", editor.Face::Muted))
+    }
+    let checks = match detail {
+        Some(d) => d.checks,
+        None => [],
+    }
+    if checks.is_empty() {
+        match r.ci_status {
+            "passing" => out.push(badge("forge.detail.ci", "CI passing", editor.Face::Success)),
+            "failing" => out.push(badge("forge.detail.ci", "CI failing", editor.Face::Error)),
+            "pending" => out.push(badge("forge.detail.ci", "CI pending", editor.Face::Warning)),
+            _ => {},
+        }
+        return out
+    }
+    let failed = checks.filter(|c| c.status == "failing").len()
+    let pending = checks.filter(|c| c.status == "pending").len()
+    let passed = checks.filter(|c| c.status == "passing").len()
+    if failed > 0 {
+        out.push(badge("forge.detail.failed", failed.to_string() + " failed", editor.Face::Error))
+    }
+    if pending > 0 {
+        out.push(badge("forge.detail.pending", pending.to_string() + " pending", editor.Face::Warning))
+    }
+    if passed > 0 {
+        out.push(badge("forge.detail.passed", passed.to_string() + " passed", editor.Face::Success))
+    }
+    out
+}
+
+/// `+128 -34 · 4 files · 2 comments`; files and comments need a loaded detail.
+fn facts(r: editor.ForgeReview, detail: Option<editor.ForgeDetail>) -> String {
+    let mut parts = [diffstat(r)]
+    if let Some(d) = detail {
+        parts.push(plural(d.file_count.max(0), "file", "files"))
+        parts.push(plural(d.comments.len(), "comment", "comments"))
+    }
+    parts.join(" · ")
+}
+
+/// A line of the detail block. It belongs to review `n`, so the keys work on it too.
+fn detail_line(text: String, face: editor.Face, n: Int) -> editor.GenLine {
+    editor.GenLine(..styled("  " + text, face), depth: 1, section: "detail", action: Some(select_action(n)))
+}
+
+/// A line of the detail block that runs `action` on `Enter`: `  [Checkout]`. The action
+/// carries the review number in `int_arg`, so the other keys work on this line too.
+fn action_line(label: String, action: editor.Action) -> editor.GenLine {
+    editor.GenLine(..styled("  [" + label + "]", editor.Face::Accent), depth: 1, section: "detail", action: Some(action))
+}
+
+/// The detail of the selected review: where it merges, how it stands, and what to do next.
+fn push_detail(o: Out, r: editor.ForgeReview) -> Out {
+    let detail = host_detail(r.number)
+    let n = r.number
+    let label = row_label(r)
+    let branch = branch_text(r)
+    let badges = summary_badges(r, detail)
+    let stats = facts(r, detail)
+    let body = match detail {
+        Some(d) => excerpt(d.body),
+        None => "",
+    }
+    let checkout = editor.Action(name: "forge:checkout:" + n.to_string())
+    let approve = editor.Action(name: "forge:approve:" + n.to_string())
+    let workbench = editor.Action(name: "forge:open_workbench", int_arg: n)
+
+    let mut out = o
+    out.lines.push(editor.GenLine(text: "", section: "detail"))
+    out.lines.push(editor.GenLine(..styled(label, editor.Face::Heading), section: "detail", action: Some(select_action(n))))
+    if !branch.is_empty() {
+        out.lines.push(detail_line(branch, editor.Face::Keyword, n))
+    }
+    if !badges.is_empty() {
+        out.lines.push(detail_line(badges.map(|b| b.text).join(" · "), editor.Face::Default, n))
+    }
+    out.lines.push(detail_line(stats, editor.Face::Muted, n))
+    if !body.is_empty() {
+        out.lines.push(detail_line(body, editor.Face::Muted, n))
+    }
+    out.lines.push(action_line("Checkout", editor.Action(name: "forge:checkout", int_arg: n)))
+    out.lines.push(action_line("Approve", editor.Action(name: "forge:approve", int_arg: n)))
+    out.lines.push(action_line("Open in Git Workbench", workbench))
+
+    // The section holds the branch, a row of badges, the facts, the excerpt, and a row
+    // of buttons. Rows are built after it, so their children follow them directly.
+    let at = out.nodes.len()
+    let mut kids: List<Int> = []
+    out.roots.push(at)
+    out.nodes.push(editor.UiNode(
+        id: "forge.detail",
+        kind: editor.NodeKind::Section,
+        text: label,
+        detail: if r.author.is_empty() { "" } else { "@" + short(r.author, MAX_AUTHOR) },
+        face: editor.Face::Heading,
+    ))
+    if !branch.is_empty() {
+        kids.push(out.nodes.len())
+        out.nodes.push(editor.UiNode(id: "forge.detail.branch", kind: editor.NodeKind::ListItem, text: branch, icon: "git-branch", face: editor.Face::Keyword))
+    }
+    if !badges.is_empty() {
+        let row = out.nodes.len()
+        kids.push(row)
+        let mut pills: List<Int> = []
+        for i, _ in badges {
+            pills.push(row + 1 + i)
+        }
+        out.nodes.push(editor.UiNode(id: "forge.detail.badges", kind: editor.NodeKind::Row, children: pills))
+        out.nodes = out.nodes.concat(badges)
+    }
+    kids.push(out.nodes.len())
+    out.nodes.push(editor.UiNode(id: "forge.detail.facts", kind: editor.NodeKind::StatLine, text: stats, face: editor.Face::Muted))
+    if !body.is_empty() {
+        kids.push(out.nodes.len())
+        out.nodes.push(editor.UiNode(id: "forge.detail.body", kind: editor.NodeKind::Text, text: body, face: editor.Face::Muted))
+    }
+    let row = out.nodes.len()
+    kids.push(row)
+    out.nodes.push(editor.UiNode(id: "forge.detail.actions", kind: editor.NodeKind::Row, children: [row + 1, row + 2, row + 3]))
+    out.nodes.push(button("forge.detail.checkout", "Checkout", "c", checkout))
+    out.nodes.push(editor.UiNode(..button("forge.detail.approve", "Approve", "a", approve), face: editor.Face::Success))
+    out.nodes.push(button("forge.detail.workbench", "Open in Git Workbench", "o", workbench))
+    out.nodes[at] = editor.UiNode(..out.nodes[at], children: kids)
+    out
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    let st = decode(state)
+    let loaded = host_list()
+    let list = match loaded {
+        Some(l) => l,
+        None => editor.ForgeList(forge: "", review_noun: "", cli_name: "", cli_available: false, authenticated: false, detail: "", reviews: []),
+    }
+    let one = noun(list)
+    let title = one + "s"
+    let hint = "RET select  a approve  c checkout  o workbench  n new  r refresh  1-4 tabs"
+    let head = title + ": " + tab_label(st.tab)
+
+    let mut out = Out(
+        nodes: [editor.UiNode(id: "forge.header", kind: editor.NodeKind::Header, text: title, face: editor.Face::Accent)],
+        roots: [0],
+        lines: [editor.GenLine(
+            text: head + "    " + hint,
+            spans: [
+                editor.Span(start: 0, end: head.byte_len(), face: editor.Face::Heading),
+                editor.Span(start: head.byte_len() + 4, end: head.byte_len() + 4 + hint.byte_len(), face: editor.Face::Muted),
+            ],
+            section: "header",
+        )],
+    )
+
+    if loaded.is_none() {
+        out = placeholder(out, "forge.unreadable", "alert", "Reviews are unavailable", "The editor sent a review list this panel cannot read")
+    } else if !list.cli_available {
+        let install = if list.cli_name.is_empty() { INSTALL_HINT } else { "Install " + list.cli_name + " and run " + login_command(list.cli_name) }
+        out = placeholder(out, "forge.no_cli", "git-branch", "No forge tool found", install)
+    } else if !list.authenticated {
+        let forge = forge_name(list.forge)
+        let headline = if forge.is_empty() { "Not signed in" } else { "Not signed in to " + forge }
+        out = placeholder(out, "forge.signed_out", "alert", headline, "Run " + login_command(list.cli_name))
+    } else if list.reviews.is_empty() {
+        out = push_actions(out, initials(one))
+        let why = if list.detail.trim().is_empty() { "New ones show up here after a refresh" } else { short(list.detail.trim(), MAX_BODY) }
+        out = placeholder(out, "forge.empty", "check", "No open " + title.to_ascii_lower(), why)
+    } else {
+        let stat = stat_text(list)
+        out = push_root(out, editor.UiNode(id: "forge.stat", kind: editor.NodeKind::StatLine, text: stat, face: editor.Face::Muted))
+        out.lines.push(editor.GenLine(..styled(stat, editor.Face::Muted), section: "header"))
+        out.lines.push(editor.GenLine(text: "", section: "header"))
+        out = push_group(out, editor.UiNode(id: "forge.tabs", kind: editor.NodeKind::Row), TABS.map(|t| {
+            tab_button(t, st.tab, list.reviews.filter(|r| on_tab(r, t)).len())
+        }))
+        out = push_actions(out, initials(one))
+        let shown = list.reviews.filter(|r| on_tab(r, st.tab))
+        out = push_rows(out, st.tab, shown, st.selected, title)
+        // The detail follows its row: a review that the tab hides shows no detail.
+        let open = shown.slice(0, MAX_ROWS).filter(|r| r.number == st.selected)
+        if !open.is_empty() {
+            out = push_detail(out, open[0])
+        }
+    }
+
+    editor.PluginView(
+        title: title,
+        mode_name: "forge-reviews",
+        lines: out.lines,
+        panel: editor.UiDocument(roots: out.roots, nodes: out.nodes),
+        // `Enter` stays unbound: the host then runs the action of the line under the cursor.
+        keys: [
+            "a": editor.Action(name: "forge:approve"),
+            "c": editor.Action(name: "forge:checkout"),
+            "o": editor.Action(name: "forge:open_workbench"),
+            "n": editor.Action(name: "forge:open_create"),
+            "r": editor.Action(name: "forge:refresh"),
+            "1": editor.Action(name: "forge:tab:all"),
+            "2": editor.Action(name: "forge:tab:mine"),
+            "3": editor.Action(name: "forge:tab:to_review"),
+            "4": editor.Action(name: "forge:tab:ci_failed"),
+        ],
+    )
+}
+
+// --- Tests ------------------------------------------------------------------------------
+
+fn review(number: Int, title: String, author: String) -> editor.ForgeReview {
+    editor.ForgeReview(
+        number: number,
+        title: title,
+        author: author,
+        state: "open",
+        draft: false,
+        source_branch: "",
+        target_branch: "main",
+        additions: 0,
+        deletions: 0,
+        review_decision: "",
+        ci_status: "",
+        mine: false,
+        review_requested: false,
+        url: "",
+        updated: "",
+    )
+}
+
+/// Four open reviews: one approved and green, one of mine with a failed check, a draft
+/// that waits for my review while its checks run, and one nobody has touched.
+fn sample_reviews() -> List<editor.ForgeReview> {
+    [
+        editor.ForgeReview(
+            ..review(42, "Add syntax-highlighted diffs", "alice"),
+            source_branch: "feat/diffs",
+            additions: 128,
+            deletions: 34,
+            review_decision: "approved",
+            ci_status: "passing",
+        ),
+        editor.ForgeReview(
+            ..review(41, "Fix caret glide on wrapped lines", "niklas"),
+            source_branch: "fix/caret",
+            additions: 12,
+            deletions: 3,
+            review_decision: "approved",
+            ci_status: "failing",
+            mine: true,
+        ),
+        editor.ForgeReview(
+            ..review(40, "Rework the plugin inspector", "bob"),
+            source_branch: "inspector",
+            additions: 310,
+            deletions: 45,
+            draft: true,
+            ci_status: "pending",
+            review_requested: true,
+        ),
+        editor.ForgeReview(..review(39, "Document the forge externs", "carol"), source_branch: "docs/forge"),
+    ]
+}
+
+/// A signed-in forge with `reviews`.
+fn forge(name: String, review_noun: String, cli: String, reviews: List<editor.ForgeReview>) -> editor.ForgeList {
+    editor.ForgeList(
+        forge: name,
+        review_noun: review_noun,
+        cli_name: cli,
+        cli_available: true,
+        authenticated: true,
+        detail: "",
+        reviews: reviews,
+    )
+}
+
+fn github() -> String {
+    forge("github", "Pull Request", "gh", sample_reviews()).to_json()
+}
+
+fn gitlab() -> String {
+    forge("gitlab", "Merge Request", "glab", sample_reviews()).to_json()
+}
+
+fn check(name: String, status: String) -> editor.ForgeCheck {
+    editor.ForgeCheck(name: name, status: status, url: "")
+}
+
+/// The loaded detail of #42: a description behind a heading, four checks, two comments.
+fn detail_42() -> String {
+    editor.ForgeDetail(
+        summary: sample_reviews()[0],
+        body: "<!-- Describe your change -->\n## Why\n\nDiffs were plain text. This colors them with the theme.\n\nMore below.\n",
+        checks: [check("test", "passing"), check("clippy", "passing"), check("fmt", "passing"), check("docs", "skipped")],
+        comments: [
+            editor.ForgeComment(author: "bob", body: "Nice.", path: "", line: 0),
+            editor.ForgeComment(author: "carol", body: "Rename this?", path: "src/diff.rs", line: 41),
+        ],
+        file_count: 4,
+    ).to_json()
+}
+
+fn act(name: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name: name))
+}
+
+fn act_on(name: String, number: Int) -> editor.Event {
+    editor.Event::Action(editor.Action(name: name, int_arg: number))
+}
+
+fn at(tab: String, selected: Int) -> editor.StateEnvelope {
+    encode(ReviewsState(tab: tab, selected: selected))
+}
+
+fn rows(v: editor.PluginView) -> List<editor.UiNode> {
+    v.panel.nodes.filter(|n| n.id.starts_with("forge.item."))
+}
+
+fn node(v: editor.PluginView, id: String) -> editor.UiNode {
+    v.panel.nodes.filter(|n| n.id == id)[0]
+}
+
+fn has(v: editor.PluginView, id: String) -> Bool {
+    !v.panel.nodes.filter(|n| n.id == id).is_empty()
+}
+
+fn kids(v: editor.PluginView, id: String) -> List<editor.UiNode> {
+    node(v, id).children.map(|i| v.panel.nodes[i])
+}
+
+/// Every node is reached exactly once from the roots, ids are unique, and every span
+/// lies inside its line.
+fn well_formed(v: editor.PluginView) -> Bool {
+    let reached = v.panel.roots.concat(v.panel.nodes.flat_map(|n| n.children))
+    let ids = v.panel.nodes.map(|n| n.id)
+    let spans_fit = v.lines.all(|l| l.spans.all(|s| 0 <= s.start && s.start <= s.end && s.end <= l.text.byte_len()))
+    reached.len() == v.panel.nodes.len() && reached.unique().len() == v.panel.nodes.len() && ids.unique().len() == ids.len() && spans_fit
+}
+
+test "init starts on the All tab with no review selected" {
+    assert_eq(init().version, 1)
+    assert_eq(decode(init()), ReviewsState(tab: "all", selected: 0))
+}
+
+test "tab actions switch the filter and unknown tabs are ignored" {
+    // No mocks: switching tabs never reaches the editor.
+    let mine = update(init(), act("forge:tab:mine"))
+    assert_eq(decode(mine).tab, "mine")
+    assert_eq(decode(update(mine, act("forge:tab:to_review"))).tab, "to_review")
+    assert_eq(decode(update(mine, act("forge:tab:ci_failed"))).tab, "ci_failed")
+    assert_eq(decode(update(mine, act("forge:tab:all"))).tab, "all")
+    assert_eq(update(mine, act("forge:tab:nope")), mine)
+    assert_eq(update(mine, act("forge:tab:")), mine)
+    // The selection survives a tab switch.
+    assert_eq(update(at("all", 42), act("forge:tab:mine")), at("mine", 42))
+    assert_eq(update(mine, editor.Event::Key("x")), mine)
+    assert_eq(update(mine, editor.Event::BufferChanged(1)), mine)
+    assert_eq(update(mine, editor.Event::WorkDone("forge_reviews.refresh", "{}")), mine)
+}
+
+test "corrupt or hostile state falls back to safe values" {
+    assert_eq(decode(editor.StateEnvelope(version: 1, json: "not json")), default_state())
+    assert_eq(decode(editor.StateEnvelope(version: 1, json: r#"{"tab":"bogus","selected":-7}"#)), default_state())
+    let kept = editor.StateEnvelope(version: 1, json: r#"{"tab":"mine","selected":41}"#)
+    assert_eq(decode(kept), ReviewsState(tab: "mine", selected: 41))
+}
+
+test "a GitHub repository lists its pull requests with status, author, and diff" {
+    // `forge_detail_json` is not mocked: without a selection `view` must not ask for one.
+    mock editor.forge_list_json = || github()
+    let v = view(init())
+    assert_eq(v.title, "Pull Requests")
+    assert_eq(v.mode_name, "forge-reviews")
+    assert_eq(node(v, "forge.header").kind, editor.NodeKind::Header)
+    assert_eq(node(v, "forge.header").text, "Pull Requests")
+    assert_eq(node(v, "forge.stat").kind, editor.NodeKind::StatLine)
+    assert_eq(node(v, "forge.stat").text, "4 open · 1 needs review · 2 approved · GitHub (gh)")
+    let r = rows(v)
+    assert_eq(r.map(|n| n.kind).unique(), [editor.NodeKind::ListItem])
+    assert_eq(r.map(|n| n.text), [
+        "#42 Add syntax-highlighted diffs",
+        "#41 Fix caret glide on wrapped lines",
+        "#40 Rework the plugin inspector",
+        "#39 Document the forge externs",
+    ])
+    assert_eq(r.map(|n| n.detail), ["@alice · +128 -34 · ✓", "@niklas · +12 -3 · CI ✗", "@bob · +310 -45 · draft · CI …", "@carol"])
+    assert_eq(r.map(|n| n.icon), ["check", "alert", "clock", "circle-dot"])
+    assert_eq(r.map(|n| n.face), [editor.Face::Success, editor.Face::Error, editor.Face::Warning, editor.Face::Default])
+    assert_eq(r.map(|n| n.active), [false, false, false, false])
+    assert_eq(r[0].action, Some(editor.Action(name: "forge:select:42")))
+    assert_eq(r[3].action, Some(editor.Action(name: "forge:select:39")))
+    assert_eq(node(v, "forge.list").text, "All")
+    assert_eq(node(v, "forge.list").detail, "4")
+    assert(!has(v, "forge.detail"))
+    assert(well_formed(v))
+}
+
+test "the action row refreshes, opens a new pull request, and opens the workbench" {
+    mock editor.forge_list_json = || github()
+    let v = view(init())
+    assert_eq(node(v, "forge.actions").kind, editor.NodeKind::Row)
+    let buttons = kids(v, "forge.actions")
+    assert_eq(buttons.map(|b| b.kind).unique(), [editor.NodeKind::Button])
+    assert_eq(buttons.map(|b| b.text), ["Refresh", "+ New PR", "Open Workbench"])
+    assert_eq(buttons.map(|b| b.action), [
+        Some(editor.Action(name: "forge:refresh")),
+        Some(editor.Action(name: "forge:open_create")),
+        Some(editor.Action(name: "forge:open_workbench")),
+    ])
+}
+
+fn shown_on(tab: String) -> List<String> {
+    rows(view(at(tab, 0))).map(|n| n.id)
+}
+
+test "tabs filter to All, Mine, To Review, and CI Failed" {
+    mock editor.forge_list_json = || github()
+    assert_eq(shown_on("all"), ["forge.item.42", "forge.item.41", "forge.item.40", "forge.item.39"])
+    assert_eq(shown_on("mine"), ["forge.item.41"])
+    assert_eq(shown_on("to_review"), ["forge.item.40"])
+    assert_eq(shown_on("ci_failed"), ["forge.item.41"])
+
+    let v = view(at("to_review", 0))
+    let tabs = kids(v, "forge.tabs")
+    assert_eq(tabs.map(|n| n.text), ["All", "Mine", "To Review", "CI Failed"])
+    assert_eq(tabs.map(|n| n.detail), ["4", "1", "1", "1"])
+    assert_eq(tabs.map(|n| n.active), [false, false, true, false])
+    assert_eq(tabs.map(|n| n.action), [
+        Some(editor.Action(name: "forge:tab:all")),
+        Some(editor.Action(name: "forge:tab:mine")),
+        Some(editor.Action(name: "forge:tab:to_review")),
+        Some(editor.Action(name: "forge:tab:ci_failed")),
+    ])
+    assert_eq(node(v, "forge.list").text, "To Review")
+    assert_eq(node(v, "forge.list").detail, "1")
+    // The summary counts every review, whatever the tab shows.
+    assert_eq(node(v, "forge.stat").text, "4 open · 1 needs review · 2 approved · GitHub (gh)")
+    assert_eq(v.lines[0].text.starts_with("Pull Requests: To Review    "), true)
+    assert(well_formed(v))
+}
+
+test "a tab without reviews says so and keeps the tabs" {
+    mock editor.forge_list_json = || forge("github", "Pull Request", "gh", [sample_reviews()[0]]).to_json()
+    let v = view(at("ci_failed", 0))
+    assert_eq(rows(v).len(), 0)
+    assert_eq(node(v, "forge.none").text, "No pull requests on this tab")
+    assert_eq(kids(v, "forge.tabs").map(|n| n.detail), ["1", "0", "0", "0"])
+    assert_eq(node(v, "forge.stat").text, "1 open · 1 approved · GitHub (gh)")
+    assert_eq(v.lines[v.lines.len() - 1].text, "  No pull requests on this tab")
+    assert(well_formed(v))
+}
+
+test "a GitLab repository speaks of merge requests" {
+    mock editor.forge_list_json = || gitlab()
+    let v = view(init())
+    assert_eq(v.title, "Merge Requests")
+    assert_eq(node(v, "forge.header").text, "Merge Requests")
+    assert_eq(node(v, "forge.create").text, "+ New MR")
+    assert_eq(node(v, "forge.stat").text, "4 open · 1 needs review · 2 approved · GitLab (glab)")
+    assert_eq(v.lines[0].text.starts_with("Merge Requests: All    "), true)
+    assert_eq(rows(v).len(), 4)
+    let none = view(at("ci_failed", 40))
+    assert_eq(rows(none).map(|n| n.text), ["#41 Fix caret glide on wrapped lines"])
+}
+
+test "an empty GitLab tab and an empty GitLab repository use the same noun" {
+    mock editor.forge_list_json = || forge("gitlab", "Merge Request", "glab", []).to_json()
+    let v = view(init())
+    assert_eq(node(v, "forge.empty").text, "No open merge requests")
+    assert_eq(node(v, "forge.create").text, "+ New MR")
+}
+
+test "the noun follows the host and falls back on the forge" {
+    assert_eq(noun(forge("github", "", "gh", [])), "Pull Request")
+    assert_eq(noun(forge("gitlab", "", "glab", [])), "Merge Request")
+    assert_eq(noun(forge("gitea", "", "tea", [])), "Merge Request")
+    assert_eq(noun(forge("", "", "gh", [])), "Pull Request")
+    assert_eq(noun(forge("", "", "", [])), "Pull Request")
+    // What the host says wins.
+    assert_eq(noun(forge("gitea", "Pull Request", "tea", [])), "Pull Request")
+    assert_eq(noun(forge("github", " Change Request ", "gh", [])), "Change Request")
+    assert_eq(initials("Pull Request"), "PR")
+    assert_eq(initials("Merge Request"), "MR")
+    assert_eq(initials("change  request"), "CR")
+    assert_eq(forge_label(forge("gitea", "", "tea", [])), "Gitea (tea)")
+    assert_eq(forge_label(forge("github", "", "", [])), "GitHub")
+    assert_eq(forge_label(forge("sourcehut", "", "hut", [])), "hut")
+    assert_eq(forge_label(forge("", "", "", [])), "")
+}
+
+test "without a forge tool the panel explains how to install one" {
+    mock editor.forge_list_json = || editor.ForgeList(
+        forge: "",
+        review_noun: "",
+        cli_name: "",
+        cli_available: false,
+        authenticated: false,
+        detail: "",
+        reviews: [],
+    ).to_json()
+    let v = view(init())
+    let empty = node(v, "forge.no_cli")
+    assert_eq(empty.kind, editor.NodeKind::Empty)
+    assert_eq(empty.icon, "git-branch")
+    assert_eq(empty.text, "No forge tool found")
+    assert_eq(empty.detail, "Install gh or glab and run gh auth login")
+    // Pressing the placeholder tries again.
+    assert_eq(empty.action, Some(editor.Action(name: "forge:refresh")))
+    assert_eq(v.panel.nodes.map(|n| n.id), ["forge.header", "forge.no_cli"])
+    assert_eq(v.panel.roots, [0, 1])
+    assert_eq(v.title, "Pull Requests")
+    assert_eq(v.lines.slice(1, 3).map(|l| l.text), ["  No forge tool found", "  Install gh or glab and run gh auth login"])
+    assert(well_formed(v))
+}
+
+test "a missing tool is named when the host knows which one the forge needs" {
+    mock editor.forge_list_json = || editor.ForgeList(
+        ..forge("gitlab", "Merge Request", "glab", sample_reviews()),
+        cli_available: false,
+        authenticated: false,
+    ).to_json()
+    let v = view(init())
+    assert_eq(node(v, "forge.no_cli").detail, "Install glab and run glab auth login")
+    assert_eq(v.title, "Merge Requests")
+    // Reviews from an earlier refresh are not shown as if they were current.
+    assert_eq(rows(v).len(), 0)
+}
+
+test "a signed-out forge tool asks for a login" {
+    mock editor.forge_list_json = || editor.ForgeList(..forge("github", "Pull Request", "gh", []), authenticated: false).to_json()
+    let v = view(init())
+    let empty = node(v, "forge.signed_out")
+    assert_eq(empty.kind, editor.NodeKind::Empty)
+    assert_eq(empty.text, "Not signed in to GitHub")
+    assert_eq(empty.detail, "Run gh auth login")
+    assert_eq(v.panel.nodes.len(), 2)
+    assert_eq(login_command("glab"), "glab auth login")
+    assert_eq(login_command("tea"), "tea login add")
+    assert_eq(login_command(""), "gh auth login")
+    assert(well_formed(v))
+}
+
+test "a repository without open reviews stays calm and can still open one" {
+    mock editor.forge_list_json = || editor.ForgeList(
+        ..forge("github", "Pull Request", "gh", []),
+        detail: "No pull requests match is:open",
+    ).to_json()
+    let v = view(at("mine", 42))
+    let empty = node(v, "forge.empty")
+    assert_eq(empty.kind, editor.NodeKind::Empty)
+    assert_eq(empty.icon, "check")
+    assert_eq(empty.text, "No open pull requests")
+    // The host's own explanation is shown as the hint.
+    assert_eq(empty.detail, "No pull requests match is:open")
+    assert_eq(kids(v, "forge.actions").map(|b| b.text), ["Refresh", "+ New PR", "Open Workbench"])
+    assert(!has(v, "forge.tabs"))
+    assert(!has(v, "forge.stat"))
+    assert(well_formed(v))
+}
+
+test "a list the panel cannot read is reported, not guessed" {
+    mock editor.forge_list_json = || r#"{"forge":"github","reviews":[{"number":"forty-two"}]}"#
+    let v = view(at("all", 42))
+    let empty = node(v, "forge.unreadable")
+    assert_eq(empty.kind, editor.NodeKind::Empty)
+    assert_eq(empty.text, "Reviews are unavailable")
+    assert_eq(empty.detail, "The editor sent a review list this panel cannot read")
+    assert_eq(v.panel.nodes.len(), 2)
+    assert(well_formed(v))
+}
+
+test "an empty answer from the host is unreadable too" {
+    mock editor.forge_list_json = || ""
+    assert(has(view(init()), "forge.unreadable"))
+}
+
+test "selecting a review opens its detail and asks the host to load it" {
+    mock editor.request_work = |req| {
+        assert_eq(req.id, "forge_reviews.detail.42")
+        assert_eq(req.kind, "forge.detail")
+        assert_eq(req.payload_json, r#"{"number":42}"#)
+        true
+    }
+    let open = update(at("mine", 0), act("forge:select:42"))
+    assert_eq(open, at("mine", 42))
+    // The key form: the number arrives in `int_arg` from the line under the cursor.
+    assert_eq(update(at("mine", 0), act_on("forge:select", 42)), open)
+    // Moving the selection from another review loads the new one.
+    assert_eq(update(at("mine", 41), act("forge:select:42")), open)
+}
+
+test "a host that refuses to load a detail still lets the review open" {
+    mock editor.request_work = |req| false
+    assert_eq(update(init(), act("forge:select:42")), at("all", 42))
+}
+
+test "selecting the open review closes it, and bad numbers are ignored" {
+    // No mocks: closing a detail and ignoring a bad number never reach the editor.
+    assert_eq(update(at("all", 42), act("forge:select:42")), init())
+    assert_eq(update(at("all", 42), act_on("forge:select", 42)), init())
+    assert_eq(update(init(), act("forge:select")), init())
+    assert_eq(update(init(), act("forge:select:")), init())
+    assert_eq(update(init(), act("forge:select:abc")), init())
+    assert_eq(update(init(), act("forge:select:-3")), init())
+    assert_eq(update(init(), act("forge:select:0")), init())
+    assert_eq(update(init(), act_on("forge:select", -3)), init())
+}
+
+test "the selected review shows its branch, checks, and quick actions" {
+    mock editor.forge_list_json = || github()
+    mock editor.forge_detail_json = |number| {
+        assert_eq(number, 42)
+        detail_42()
+    }
+    let v = view(at("all", 42))
+    assert_eq(rows(v).map(|n| n.active), [true, false, false, false])
+    let detail = node(v, "forge.detail")
+    assert_eq(detail.kind, editor.NodeKind::Section)
+    assert_eq(detail.text, "#42 Add syntax-highlighted diffs")
+    assert_eq(detail.detail, "@alice")
+    assert_eq(kids(v, "forge.detail").map(|n| n.id), [
+        "forge.detail.branch", "forge.detail.badges", "forge.detail.facts", "forge.detail.body", "forge.detail.actions",
+    ])
+    let branch = node(v, "forge.detail.branch")
+    assert_eq(branch.text, "feat/diffs → main")
+    assert_eq(branch.icon, "git-branch")
+    // Skipped checks are not worth a badge.
+    let badges = kids(v, "forge.detail.badges")
+    assert_eq(badges.map(|b| b.kind).unique(), [editor.NodeKind::Badge])
+    assert_eq(badges.map(|b| b.text), ["Approved", "3 passed"])
+    assert_eq(badges.map(|b| b.face), [editor.Face::Success, editor.Face::Success])
+    assert_eq(node(v, "forge.detail.facts").text, "+128 -34 · 4 files · 2 comments")
+    // The excerpt skips the template comment and the heading.
+    assert_eq(node(v, "forge.detail.body").text, "Diffs were plain text. This colors them with the theme.")
+    let buttons = kids(v, "forge.detail.actions")
+    assert_eq(buttons.map(|b| b.text), ["Checkout", "Approve", "Open in Git Workbench"])
+    assert_eq(buttons.map(|b| b.action), [
+        Some(editor.Action(name: "forge:checkout:42")),
+        Some(editor.Action(name: "forge:approve:42")),
+        Some(editor.Action(name: "forge:open_workbench", int_arg: 42)),
+    ])
+    assert(well_formed(v))
+}
+
+test "a review whose detail is not loaded yet shows what the list knows" {
+    mock editor.forge_list_json = || github()
+    mock editor.forge_detail_json = |number| ""
+    let failing = view(at("all", 41))
+    assert_eq(kids(failing, "forge.detail.badges").map(|b| b.text), ["Approved", "CI failing"])
+    assert_eq(kids(failing, "forge.detail.badges").map(|b| b.face), [editor.Face::Success, editor.Face::Error])
+    assert_eq(node(failing, "forge.detail.facts").text, "+12 -3")
+    assert_eq(node(failing, "forge.detail.branch").text, "fix/caret → main")
+    assert(!has(failing, "forge.detail.body"))
+    let draft = view(at("all", 40))
+    assert_eq(kids(draft, "forge.detail.badges").map(|b| b.text), ["Draft", "CI pending"])
+    // A review without a verdict, a draft flag, or checks has no badge row at all.
+    let plain = view(at("all", 39))
+    assert(!has(plain, "forge.detail.badges"))
+    assert_eq(kids(plain, "forge.detail").map(|n| n.id), ["forge.detail.branch", "forge.detail.facts", "forge.detail.actions"])
+    assert(well_formed(failing) && well_formed(draft) && well_formed(plain))
+}
+
+test "a detail the panel cannot read counts as not loaded" {
+    mock editor.forge_list_json = || github()
+    mock editor.forge_detail_json = |number| "{oops"
+    let v = view(at("all", 42))
+    assert_eq(kids(v, "forge.detail.badges").map(|b| b.text), ["Approved", "CI passing"])
+    assert_eq(node(v, "forge.detail.facts").text, "+128 -34")
+}
+
+test "checks are counted by status, failures first" {
+    mock editor.forge_list_json = || github()
+    mock editor.forge_detail_json = |number| editor.ForgeDetail(
+        summary: sample_reviews()[1],
+        body: "",
+        checks: [check("test", "failing"), check("lint", "pending"), check("docs", "pending"), check("fmt", "passing")],
+        comments: [],
+        file_count: 1,
+    ).to_json()
+    let v = view(at("mine", 41))
+    let badges = kids(v, "forge.detail.badges")
+    assert_eq(badges.map(|b| b.text), ["Approved", "1 failed", "2 pending", "1 passed"])
+    assert_eq(badges.map(|b| b.face), [editor.Face::Success, editor.Face::Error, editor.Face::Warning, editor.Face::Success])
+    assert_eq(node(v, "forge.detail.facts").text, "+12 -3 · 1 file · 0 comments")
+    assert(well_formed(v))
+}
+
+test "a review hidden by the tab shows no detail" {
+    // `forge_detail_json` is not mocked: a hidden review must not be asked for.
+    mock editor.forge_list_json = || github()
+    let v = view(at("mine", 42))
+    assert(!has(v, "forge.detail"))
+    assert_eq(rows(v).map(|n| n.active), [false])
+    assert_eq(v.lines.filter(|l| l.section == "detail").len(), 0)
+}
+
+test "approving submits an approve verdict and announces it" {
+    mock editor.forge_list_json = || github()
+    mock editor.forge_review = |number, verdict, body| {
+        assert_eq(number, 42)
+        assert_eq(verdict, "approve")
+        assert_eq(body, "")
+        true
+    }
+    mock editor.notify = |severity, title, detail, action_cmd| {
+        assert_eq(severity, "info")
+        assert_eq(title, "Approving #42…")
+        assert_eq(detail, "Add syntax-highlighted diffs")
+        assert_eq(action_cmd, "")
+        true
+    }
+    // Approving neither selects the review nor switches the tab.
+    assert_eq(update(init(), act("forge:approve:42")), init())
+    assert_eq(update(at("mine", 41), act_on("forge:approve", 42)), at("mine", 41))
+}
+
+test "a refused approval raises an error toast" {
+    mock editor.forge_list_json = || github()
+    mock editor.forge_review = |number, verdict, body| false
+    mock editor.notify = |severity, title, detail, action_cmd| {
+        assert_eq(severity, "error")
+        assert_eq(title, "Could not approve #41")
+        assert_eq(detail, "Fix caret glide on wrapped lines")
+        true
+    }
+    assert_eq(update(init(), act("forge:approve:41")), init())
+}
+
+test "checking out queues the checkout and announces it" {
+    mock editor.forge_list_json = || github()
+    mock editor.forge_checkout = |number| {
+        assert_eq(number, 40)
+        true
+    }
+    mock editor.notify = |severity, title, detail, action_cmd| {
+        assert_eq(severity, "info")
+        assert_eq(title, "Checking out #40…")
+        assert_eq(detail, "Rework the plugin inspector")
+        assert_eq(action_cmd, "")
+        true
+    }
+    assert_eq(update(at("to_review", 40), act("forge:checkout:40")), at("to_review", 40))
+    assert_eq(update(init(), act_on("forge:checkout", 40)), init())
+}
+
+test "a refused checkout raises an error toast, even for a review the list lacks" {
+    mock editor.forge_list_json = || github()
+    mock editor.forge_checkout = |number| false
+    mock editor.notify = |severity, title, detail, action_cmd| {
+        assert_eq(severity, "error")
+        assert_eq(title, "Could not check out #7")
+        assert_eq(detail, "")
+        true
+    }
+    assert_eq(update(init(), act("forge:checkout:7")), init())
+}
+
+test "approve and checkout without a review under the cursor only hint" {
+    // Neither forge write is mocked: calling one here would trap the test.
+    mock editor.notify = |severity, title, detail, action_cmd| {
+        assert_eq(severity, "info")
+        assert(title == "Move the cursor to a review to approve it" || title == "Move the cursor to a review to check it out")
+        true
+    }
+    assert_eq(update(init(), act("forge:approve")), init())
+    assert_eq(update(init(), act("forge:approve:nope")), init())
+    assert_eq(update(init(), act_on("forge:approve", -1)), init())
+    assert_eq(update(init(), act("forge:checkout")), init())
+    assert_eq(update(init(), act("forge:checkout:0")), init())
+}
+
+test "refresh asks the host to re-read the list" {
+    mock editor.request_work = |req| {
+        assert_eq(req.id, "forge_reviews.refresh")
+        assert_eq(req.kind, "forge.refresh")
+        assert_eq(req.payload_json, "{}")
+        true
+    }
+    assert_eq(update(at("mine", 41), act("forge:refresh")), at("mine", 41))
+    assert_eq(update(init(), act_on("forge:refresh", 7)), init())
+}
+
+test "a refused refresh raises an error toast" {
+    mock editor.request_work = |req| false
+    mock editor.notify = |severity, title, detail, action_cmd| {
+        assert_eq(severity, "error")
+        assert_eq(title, "Could not refresh the reviews")
+        true
+    }
+    assert_eq(update(init(), act("forge:refresh")), init())
+}
+
+test "host actions and unknown actions never reach the editor" {
+    // No mocks: any extern call would trap the test.
+    for name in ["forge:open_create", "forge:open_workbench", "forge:merge:42", "forge:tabs", "forge:selected", "refresh", ""] {
+        assert_eq(update(at("mine", 41), act(name)), at("mine", 41))
+    }
+    assert_eq(update(init(), act_on("forge:open_workbench", 42)), init())
+}
+
+test "view only reads, in every state" {
+    // Only the two read externs are mocked. A write from `view` would trap the test, and
+    // the host refuses writes from `view` anyway.
+    mock editor.forge_list_json = || github()
+    mock editor.forge_detail_json = |number| if number == 42 { detail_42() } else { "" }
+    for state in [init(), at("mine", 0), at("mine", 41), at("to_review", 40), at("ci_failed", 41), at("all", 42), at("all", 7)] {
+        let v = view(state)
+        assert_eq(v.title, "Pull Requests")
+        assert(!v.lines.is_empty())
+        assert_eq(v.panel.layout, "sidebar")
+        assert(well_formed(v))
+    }
+}
+
+test "the generated buffer mirrors the panel so every key works on a row" {
+    mock editor.forge_list_json = || github()
+    mock editor.forge_detail_json = |number| detail_42()
+    let v = view(at("all", 42))
+    assert_eq(v.lines[0].text, "Pull Requests: All    RET select  a approve  c checkout  o workbench  n new  r refresh  1-4 tabs")
+    assert_eq(v.lines[1].text, "4 open · 1 needs review · 2 approved · GitHub (gh)")
+    let reviews = v.lines.filter(|l| l.section == "reviews")
+    assert_eq(reviews.map(|l| l.text), [
+        "▸ ✓ #42 Add syntax-highlighted diffs  @alice · +128 -34 · ✓",
+        "  ! #41 Fix caret glide on wrapped lines  @niklas · +12 -3 · CI ✗",
+        "  … #40 Rework the plugin inspector  @bob · +310 -45 · draft · CI …",
+        "  ○ #39 Document the forge externs  @carol",
+    ])
+    // Rows carry the number in `int_arg`, where key bindings without arguments find it.
+    assert_eq(reviews.map(|l| l.action), [
+        Some(editor.Action(name: "forge:select", int_arg: 42)),
+        Some(editor.Action(name: "forge:select", int_arg: 41)),
+        Some(editor.Action(name: "forge:select", int_arg: 40)),
+        Some(editor.Action(name: "forge:select", int_arg: 39)),
+    ])
+    let detail = v.lines.filter(|l| l.section == "detail")
+    assert_eq(detail.map(|l| l.text), [
+        "",
+        "#42 Add syntax-highlighted diffs",
+        "  feat/diffs → main",
+        "  Approved · 3 passed",
+        "  +128 -34 · 4 files · 2 comments",
+        "  Diffs were plain text. This colors them with the theme.",
+        "  [Checkout]",
+        "  [Approve]",
+        "  [Open in Git Workbench]",
+    ])
+    // `Enter` on a detail line closes the detail; on a bracketed line it runs that action.
+    assert_eq(detail.slice(1, 6).map(|l| l.action).unique(), [Some(editor.Action(name: "forge:select", int_arg: 42))])
+    assert_eq(detail.slice(6, 9).map(|l| l.action), [
+        Some(editor.Action(name: "forge:checkout", int_arg: 42)),
+        Some(editor.Action(name: "forge:approve", int_arg: 42)),
+        Some(editor.Action(name: "forge:open_workbench", int_arg: 42)),
+    ])
+    // Every line of the block carries the number, so `a`, `c`, and `o` work anywhere in it.
+    assert(detail.slice(1, 9).all(|l| match l.action {
+        Some(a) => a.int_arg == 42,
+        None => false,
+    }))
+    assert_eq(v.keys.get("Enter"), None)
+    assert_eq(v.keys.keys(), ["1", "2", "3", "4", "a", "c", "n", "o", "r"])
+    assert_eq(v.keys.get("a"), Some(editor.Action(name: "forge:approve")))
+    assert_eq(v.keys.get("c"), Some(editor.Action(name: "forge:checkout")))
+    assert_eq(v.keys.get("o"), Some(editor.Action(name: "forge:open_workbench")))
+    assert_eq(v.keys.get("n"), Some(editor.Action(name: "forge:open_create")))
+    assert_eq(v.keys.get("r"), Some(editor.Action(name: "forge:refresh")))
+    assert_eq(v.keys.get("3"), Some(editor.Action(name: "forge:tab:to_review")))
+    assert(well_formed(v))
+}
+
+fn many(count: Int) -> String {
+    let mut out: List<editor.ForgeReview> = []
+    for i in 0..count {
+        out.push(editor.ForgeReview(
+            ..review(i + 1, "A title that goes on for much longer than any row could ever hold, number " + i.to_string(), "an-author-with-a-rather-long-name"),
+            ci_status: if i % 4 == 0 { "failing" } else { "passing" },
+        ))
+    }
+    forge("github", "Pull Request", "gh", out).to_json()
+}
+
+test "long lists are capped and long titles shortened" {
+    mock editor.forge_list_json = || many(100)
+    let v = view(init())
+    assert_eq(rows(v).len(), MAX_ROWS)
+    assert_eq(node(v, "forge.more").text, "… 40 more")
+    assert_eq(node(v, "forge.list").detail, "100")
+    assert_eq(kids(v, "forge.tabs").map(|n| n.detail), ["100", "0", "0", "25"])
+    assert_eq(node(v, "forge.stat").text, "100 open · GitHub (gh)")
+    assert_eq(v.lines[v.lines.len() - 1].text, "  … 40 more")
+    assert(rows(v).all(|n| n.text.char_len() <= MAX_TITLE + 5))
+    assert(rows(v)[0].text.ends_with("…"))
+    assert_eq(rows(v)[0].detail, "@an-author-with-a-rather… · CI ✗")
+    assert(well_formed(v))
+}
+
+test "repeated and unnumbered reviews never produce duplicate rows" {
+    mock editor.forge_list_json = || forge("github", "Pull Request", "gh", [
+        review(7, "First", "ada"),
+        review(7, "Again", "ada"),
+        review(0, "Zero", "ada"),
+        review(-2, "Negative", "ada"),
+        review(8, "  ", ""),
+    ]).to_json()
+    let v = view(init())
+    assert_eq(rows(v).map(|n| n.text), ["#7 First", "#8 (no title)"])
+    assert_eq(rows(v).map(|n| n.detail), ["@ada", ""])
+    assert_eq(node(v, "forge.stat").text, "2 open · GitHub (gh)")
+    assert(well_formed(v))
+}
+
+test "what needs attention first decides the status" {
+    let base = review(1, "t", "a")
+    assert_eq(status_of(base), "open")
+    assert_eq(status_of(editor.ForgeReview(..base, ci_status: "passing")), "open")
+    assert_eq(status_of(editor.ForgeReview(..base, ci_status: "pending")), "pending")
+    assert_eq(status_of(editor.ForgeReview(..base, review_decision: "approved", ci_status: "pending")), "approved")
+    assert_eq(status_of(editor.ForgeReview(..base, review_decision: "approved", ci_status: "failing")), "attention")
+    assert_eq(status_of(editor.ForgeReview(..base, review_decision: "changes_requested", ci_status: "passing")), "attention")
+    assert_eq(status_of(editor.ForgeReview(..base, review_decision: "review_required")), "open")
+    assert_eq(["attention", "approved", "pending", "open"].map(|s| status_icon(s)), ["alert", "check", "clock", "circle-dot"])
+    assert_eq(["attention", "approved", "pending", "open"].map(|s| status_mark(s)), ["!", "✓", "…", "○"])
+    // A draft nobody has judged yet is muted.
+    let draft = review_row(editor.ForgeReview(..base, draft: true), 0)
+    assert_eq(draft.face, editor.Face::Muted)
+    assert_eq(draft.icon, "circle-dot")
+    assert_eq(draft.detail, "@a · draft")
+}
+
+test "merged and closed reviews are not counted as open" {
+    let list = forge("github", "Pull Request", "gh", [
+        review(1, "open", "a"),
+        editor.ForgeReview(..review(2, "merged", "a"), state: "merged", review_decision: "approved"),
+        editor.ForgeReview(..review(3, "closed", "a"), state: "closed"),
+        editor.ForgeReview(..review(4, "asked", "a"), review_requested: true),
+        editor.ForgeReview(..review(5, "asked too", "a"), review_requested: true),
+    ])
+    assert_eq(stat_text(list), "3 open · 2 need review · 1 approved · GitHub (gh)")
+    assert_eq(stat_text(forge("", "", "", [review(1, "open", "a")])), "1 open")
+}
+
+test "branches, excerpts, and counts read well at the edges" {
+    assert_eq(branch_text(editor.ForgeReview(..review(1, "t", "a"), source_branch: "feat/x")), "feat/x → main")
+    assert_eq(branch_text(editor.ForgeReview(..review(1, "t", "a"), source_branch: "feat/x", target_branch: "")), "feat/x")
+    assert_eq(branch_text(editor.ForgeReview(..review(1, "t", "a"), target_branch: "")), "")
+    assert_eq(excerpt(""), "")
+    assert_eq(excerpt("# Title\n\n<!-- template -->\n"), "")
+    assert_eq(excerpt("\n\n  Fixes the caret.  \nMore."), "Fixes the caret.")
+    assert_eq(plural(1, "file", "files"), "1 file")
+    assert_eq(plural(0, "comment", "comments"), "0 comments")
+    assert_eq(diffstat(editor.ForgeReview(..review(1, "t", "a"), additions: -4, deletions: 9)), "+0 -9")
+    assert_eq(ci_mark("skipped"), "")
+}

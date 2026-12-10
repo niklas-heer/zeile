@@ -1,4 +1,4 @@
-//! The eleven first-party plugins run end to end through the supervisor.
+//! The twelve first-party plugins run end to end through the supervisor.
 
 mod common;
 
@@ -34,6 +34,7 @@ fn builtins_load_active_and_render_views() {
             "agent_studio",
             "diagnostics",
             "files",
+            "forge_reviews",
             "git_status",
             "org_mode",
             "outline",

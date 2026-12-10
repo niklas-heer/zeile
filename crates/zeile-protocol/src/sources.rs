@@ -27,30 +27,31 @@ pub const INTERFACE_MODULE: &str = "editor";
 pub const ROOT_MODULE: &str = "main";
 
 /// The versioned host interface every plugin and config imports as `editor`.
-pub const EDITOR_INTERFACE_MR: &str = include_str!("../plugins/editor.mr");
+pub const EDITOR_INTERFACE_MR: &str = include_str!("../../../plugins/editor.mr");
 
 /// The default, pure user configuration (`config() -> editor.EditorConfig`).
-pub const DEFAULT_CONFIG_MR: &str = include_str!("../plugins/default_config.mr");
+pub const DEFAULT_CONFIG_MR: &str = include_str!("../../../plugins/default_config.mr");
 
-pub const OUTLINE_MR: &str = include_str!("../plugins/outline.mr");
-pub const DIAGNOSTICS_MR: &str = include_str!("../plugins/diagnostics.mr");
-pub const GIT_STATUS_MR: &str = include_str!("../plugins/git_status.mr");
-pub const ORG_MODE_MR: &str = include_str!("../plugins/org_mode.mr");
-pub const VAULT_GRAPH_MR: &str = include_str!("../plugins/vault_graph.mr");
-pub const AGENT_STUDIO_MR: &str = include_str!("../plugins/agent_studio.mr");
-pub const PROJECTS_MR: &str = include_str!("../plugins/projects.mr");
-pub const TERMINAL_PANEL_MR: &str = include_str!("../plugins/terminal_panel.mr");
-pub const WRAPPED_MR: &str = include_str!("../plugins/wrapped.mr");
-pub const PLUGIN_MANAGER_MR: &str = include_str!("../plugins/plugin_manager.mr");
-pub const FILES_MR: &str = include_str!("../plugins/files.mr");
+pub const OUTLINE_MR: &str = include_str!("../../../plugins/outline.mr");
+pub const DIAGNOSTICS_MR: &str = include_str!("../../../plugins/diagnostics.mr");
+pub const GIT_STATUS_MR: &str = include_str!("../../../plugins/git_status.mr");
+pub const ORG_MODE_MR: &str = include_str!("../../../plugins/org_mode.mr");
+pub const VAULT_GRAPH_MR: &str = include_str!("../../../plugins/vault_graph.mr");
+pub const AGENT_STUDIO_MR: &str = include_str!("../../../plugins/agent_studio.mr");
+pub const PROJECTS_MR: &str = include_str!("../../../plugins/projects.mr");
+pub const TERMINAL_PANEL_MR: &str = include_str!("../../../plugins/terminal_panel.mr");
+pub const WRAPPED_MR: &str = include_str!("../../../plugins/wrapped.mr");
+pub const PLUGIN_MANAGER_MR: &str = include_str!("../../../plugins/plugin_manager.mr");
+pub const FILES_MR: &str = include_str!("../../../plugins/files.mr");
+pub const FORGE_REVIEWS_MR: &str = include_str!("../../../plugins/forge_reviews.mr");
 
 /// Pure keymap preset modules. Each exports `pub fn keybindings() -> Map<String, String>`
 /// in `config.mr` keybinding syntax (`"C-s": "save"`, `"insert:C-a": "line_start"`),
 /// applied on top of Zeile's Helix-style defaults.
-pub const KEYMAP_HELIX_MR: &str = include_str!("../presets/keymap_helix.mr");
-pub const KEYMAP_NEOVIM_MR: &str = include_str!("../presets/keymap_neovim.mr");
-pub const KEYMAP_EMACS_MR: &str = include_str!("../presets/keymap_emacs.mr");
-pub const KEYMAP_DOOM_MR: &str = include_str!("../presets/keymap_doom.mr");
+pub const KEYMAP_HELIX_MR: &str = include_str!("../../../presets/keymap_helix.mr");
+pub const KEYMAP_NEOVIM_MR: &str = include_str!("../../../presets/keymap_neovim.mr");
+pub const KEYMAP_EMACS_MR: &str = include_str!("../../../presets/keymap_emacs.mr");
+pub const KEYMAP_DOOM_MR: &str = include_str!("../../../presets/keymap_doom.mr");
 
 /// Keymap presets as `(name, source)`, in [`KEYMAP_PRESETS`] order.
 pub const BUILTIN_KEYMAP_PRESETS: &[(&str, &str)] = &[
@@ -62,7 +63,17 @@ pub const BUILTIN_KEYMAP_PRESETS: &[(&str, &str)] = &[
 
 /// A sample standalone theme file (`pub fn theme() -> editor.ThemeDef`), the template
 /// for `~/.config/zeile/themes/<name>.mr`.
-pub const EXAMPLE_THEME_SOURCE: &str = include_str!("../presets/theme_example.mr");
+pub const EXAMPLE_THEME_SOURCE: &str = include_str!("../../../presets/theme_example.mr");
+
+/// Amber Slate: a second sample theme file that derives its colors from a small palette
+/// with ordinary Morrow functions.
+pub const THEME_AMBER_SLATE_MR: &str = include_str!("../../../presets/theme_amber_slate.mr");
+
+/// The sample theme files in `presets/` as `(file stem, source)`.
+pub const EXAMPLE_THEMES: &[(&str, &str)] = &[
+    ("theme_example", EXAMPLE_THEME_SOURCE),
+    ("theme_amber_slate", THEME_AMBER_SLATE_MR),
+];
 
 /// The pure export of a keymap preset module.
 pub const KEYMAP_EXPORT: &str = "keybindings";
@@ -83,6 +94,7 @@ pub const BUILTIN_PLUGINS: &[(&str, &str)] = &[
     ("wrapped", WRAPPED_MR),
     ("plugin_manager", PLUGIN_MANAGER_MR),
     ("files", FILES_MR),
+    ("forge_reviews", FORGE_REVIEWS_MR),
 ];
 
 /// Exports a plugin may define. `init`, `update`, and `view` are required; `work` and
@@ -211,10 +223,27 @@ pub fn builtin_keymap_preset_source(name: &str) -> Option<&'static str> {
         .map(|(_, src)| *src)
 }
 
-/// Directory holding the editable `.mr` sources of the embedded files (for development
-/// hot reload; release builds use the embedded constants).
+/// The repository root: two levels above this crate (`crates/zeile-protocol`).
+fn repository_root() -> PathBuf {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .ancestors()
+        .nth(2)
+        .unwrap_or(manifest_dir)
+        .to_path_buf()
+}
+
+/// Directory holding the editable `.mr` sources of the embedded interface, default config,
+/// and built-in plugins: `plugins/` at the repository root (for development hot reload;
+/// release builds use the embedded constants).
 pub fn builtin_plugins_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins")
+    repository_root().join("plugins")
+}
+
+/// Directory holding the editable `.mr` sources of the embedded keymap presets and example
+/// themes: `presets/` at the repository root.
+pub fn builtin_presets_dir() -> PathBuf {
+    repository_root().join("presets")
 }
 
 /// Whether `name` is a safe plugin file stem: non-empty `[a-z0-9_]+`.

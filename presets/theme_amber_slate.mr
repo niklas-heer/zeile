@@ -1,0 +1,166 @@
+import editor
+
+/// Amber Slate: cool slate surfaces, soft syntax colors, and one warm amber accent.
+///
+/// Copy this file to `~/.config/zeile/themes/amber-slate.mr` and set
+/// `theme: "amber-slate"` in `config.mr`.
+///
+/// A theme is an ordinary Morrow module, so it can compute its colors. This one names
+/// three anchors and mixes every surface from them. Change `SLATE`, `INK`, or `AMBER` and
+/// the panels, borders, selection, and caret follow. The tests at the bottom keep the
+/// result readable.
+///
+/// `theme()` must stay pure: it builds a value and never calls an `editor.*` function.
+
+/// The editor background.
+const SLATE = "#14181d"
+/// The text color.
+const INK = "#dde3ea"
+/// The accent: the cursor line number, the active tab, links.
+const AMBER = "#f5a623"
+
+pub fn theme() -> editor.ThemeDef {
+    editor.ThemeDef(
+        name: "amber-slate",
+        is_light: false,
+        bg: SLATE,
+        bg_elevated: mix(SLATE, INK, 6),
+        bg_panel: mix(SLATE, INK, 2),
+        bg_selection: mix(SLATE, AMBER, 24),
+        border: mix(SLATE, INK, 13),
+        fg: INK,
+        fg_muted: mix(SLATE, INK, 55),
+        accent: AMBER,
+        caret: mix(AMBER, INK, 30),
+        green: "#8fbf7f",
+        yellow: "#e8c46a",
+        red: "#e8705f",
+        blue: "#7aa7d8",
+        purple: "#b79ae0",
+        cyan: "#6fc2c0",
+        orange: "#ef8f4a",
+    )
+}
+
+const HEX = "0123456789abcdef"
+
+/// One channel of a `#RRGGBB` color as 0..=255: `index` 0 is red, 1 green, 2 blue.
+/// Returns -1 when `color` is not a hex color.
+fn channel(color: String, index: Int) -> Int {
+    if !color.starts_with("#") || color.byte_len() != 7 {
+        return -1
+    }
+    let at = 1 + index * 2
+    let high = digit(color, at)
+    let low = digit(color, at + 1)
+    if high < 0 || low < 0 { -1 } else { high * 16 + low }
+}
+
+/// Value of the hex digit at byte `at`, or -1.
+fn digit(color: String, at: Int) -> Int {
+    let Some(c) = color.slice(at, at + 1) else { return -1 }
+    match HEX.find(c.to_ascii_lower()) {
+        Some(value) => value,
+        None => -1,
+    }
+}
+
+/// Whether `color` is a `#RRGGBB` hex string.
+fn is_hex_color(color: String) -> Bool {
+    [0, 1, 2].all(|i| channel(color, i) >= 0)
+}
+
+/// `value` as two hex digits.
+fn hex_pair(value: Int) -> String {
+    let high = HEX.slice(value / 16, value / 16 + 1)
+    let low = HEX.slice(value % 16, value % 16 + 1)
+    match high {
+        Some(h) => match low {
+            Some(l) => h + l,
+            None => "00",
+        },
+        None => "00",
+    }
+}
+
+/// The color `percent` of the way from `from` to `to`, channel by channel. `mix(a, b, 0)`
+/// is `a` and `mix(a, b, 100)` is `b`. A malformed color returns `from` unchanged.
+fn mix(from: String, to: String, percent: Int) -> String {
+    if !is_hex_color(from) || !is_hex_color(to) || percent < 0 || percent > 100 {
+        return from
+    }
+    let mut out = "#"
+    for i in [0, 1, 2] {
+        let blended = (channel(from, i) * (100 - percent) + channel(to, i) * percent + 50) / 100
+        out = out + hex_pair(blended)
+    }
+    out
+}
+
+/// Perceived brightness of a color, 0 (black) to 255 (white).
+fn brightness(color: String) -> Int {
+    (channel(color, 0) * 299 + channel(color, 1) * 587 + channel(color, 2) * 114) / 1000
+}
+
+test "amber slate is a named dark theme" {
+    let t = theme()
+    assert_eq(t.name, "amber-slate")
+    assert(!t.is_light)
+    assert_eq(t.accent, "#f5a623")
+}
+
+test "every amber slate color is a hex color" {
+    let t = theme()
+    let colors = [
+        t.bg, t.bg_elevated, t.bg_panel, t.bg_selection, t.border, t.fg, t.fg_muted,
+        t.accent, t.caret, t.green, t.yellow, t.red, t.blue, t.purple, t.cyan, t.orange,
+    ]
+    assert(colors.all(|c| is_hex_color(c)))
+}
+
+test "the surfaces are mixed from the three anchors" {
+    let t = theme()
+    assert_eq(t.bg, "#14181d")
+    assert_eq(t.bg_panel, "#181c21")
+    assert_eq(t.bg_elevated, "#202429")
+    assert_eq(t.border, "#2e3238")
+    assert_eq(t.bg_selection, "#4a3a1e")
+    assert_eq(t.fg_muted, "#83888e")
+    assert_eq(t.caret, "#eeb85f")
+}
+
+test "surfaces get lighter in steps, and text stays readable on all of them" {
+    let t = theme()
+    let surfaces = [t.bg, t.bg_panel, t.bg_elevated, t.border, t.bg_selection]
+    let levels = surfaces.map(|c| brightness(c))
+    for i in [1, 2, 3, 4] {
+        assert(levels[i] > levels[i - 1])
+    }
+    for surface in surfaces {
+        assert(brightness(t.fg) - brightness(surface) >= 150)
+        assert(brightness(t.fg_muted) - brightness(surface) >= 70)
+    }
+    for color in [t.accent, t.caret, t.green, t.yellow, t.red, t.blue, t.purple, t.cyan, t.orange] {
+        assert(brightness(color) - brightness(t.bg_elevated) >= 100)
+    }
+}
+
+test "mix blends channel by channel and keeps its endpoints" {
+    assert_eq(mix("#000000", "#ffffff", 0), "#000000")
+    assert_eq(mix("#000000", "#ffffff", 100), "#ffffff")
+    assert_eq(mix("#000000", "#ffffff", 50), "#808080")
+    assert_eq(mix("#102030", "#102030", 37), "#102030")
+    assert_eq(mix("#FF0000", "#0000ff", 25), "#bf0040")
+}
+
+test "malformed colors are rejected, and mixing them changes nothing" {
+    assert(!is_hex_color("f5a623"))
+    assert(!is_hex_color("#f5a62"))
+    assert(!is_hex_color("#f5a62g"))
+    assert(!is_hex_color("#f5a6234"))
+    assert(is_hex_color("#F5A623"))
+    assert_eq(mix("#14181d", "amber", 50), "#14181d")
+    assert_eq(mix("slate", "#f5a623", 50), "slate")
+    assert_eq(mix("#14181d", "#f5a623", 140), "#14181d")
+    assert_eq(mix("#14181d", "#f5a623", -1), "#14181d")
+}

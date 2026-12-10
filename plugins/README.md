@@ -1,0 +1,207 @@
+# Zeile plugins
+
+Every panel Zeile ships is a plugin in this folder. Each one is a single file of
+[Morrow](https://github.com/morrow-lang/morrow), a small statically typed scripting
+language, compiled against one interface file: [`editor.mr`](editor.mr).
+
+The built-in plugins have no private API. A plugin you write can call the same functions,
+runs under the same limits, and is tested the same way.
+
+## Built-in plugins
+
+| File | Default key | What it shows | What it may change |
+| --- | --- | --- | --- |
+| [`outline.mr`](outline.mr) | `space o` | Symbols, headings, and tasks of the open file | The cursor |
+| [`diagnostics.mr`](diagnostics.mr) | `space d` | Errors and warnings, grouped by file | The cursor |
+| [`git_status.mr`](git_status.mr) | `space g` | Staged, unstaged, and untracked files with a diff preview | The git index and commits |
+| [`org_mode.mr`](org_mode.mr) | `space a` | Org TODO states, checkboxes, and an agenda across the workspace | Text of the open file |
+| [`vault_graph.mr`](vault_graph.mr) | `space v b` | Backlinks, tags, orphan notes, and the note graph | The cursor |
+| [`agent_studio.mr`](agent_studio.mr) | `space i a` | Coding agents at work across projects | Agent tasks, the active project |
+| [`files.mr`](files.mr) | `space i f` | The workspace as a file tree with git badges | Which file is open |
+| [`projects.mr`](projects.mr) | `space i p` | Local checkouts you can switch to | The active project |
+| [`forge_reviews.mr`](forge_reviews.mr) | `space i r` | Pull requests (GitHub) or merge requests (GitLab, Gitea) of the repository | Reviews, the checked-out branch |
+| [`terminal_panel.mr`](terminal_panel.mr) | `space i t` | The focused terminal's status and the errors in its output | Terminal input |
+| [`wrapped.mr`](wrapped.mr) | `space i w` | A local summary of your coding time | Nothing |
+| [`plugin_manager.mr`](plugin_manager.mr) | `space i m` | Installed plugins, themes, and keymaps | Installed plugins and themes |
+
+Two more files live here and are not plugins:
+
+- [`editor.mr`](editor.mr) is the interface. It declares every record a plugin can
+  build and every function a plugin can call. It is at ABI version 1: changes add
+  declarations and leave the existing ones as they are.
+- [`default_config.mr`](default_config.mr) is the configuration Zeile uses until you
+  write your own `~/.config/zeile/config.mr`.
+
+## How a plugin works
+
+A plugin exports three functions:
+
+```morrow
+pub fn init() -> editor.StateEnvelope
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView
+```
+
+`init` returns the first state. `update` receives the state and one event (a key, a
+clicked action, a finished background job) and returns the next state. `view` turns a
+state into what you see: a panel of typed nodes such as `Section`, `ListItem`, `Button`,
+and `Badge`, plus a plain text buffer with the same content for keyboard use.
+
+The state is a JSON string that Zeile keeps between runs. A plugin has no other memory,
+so the same state and the same editor answers always give the same view.
+
+Morrow checks the types before a plugin runs. A plugin that misspells a field or passes
+a value of the wrong type does not compile, and Zeile never loads it.
+
+## Capabilities
+
+A plugin cannot open a file, start a process, or reach the network. Everything it can
+do is an `extern fn` in `editor.mr`, for example `editor.git_stage(path)` or
+`editor.forge_list_json()`.
+
+The Morrow compiler reports which of those functions each export can reach. Zeile
+groups them into capabilities and shows them in plain words before a plugin first
+runs, for example "Change git: can stage files in git". Your approval is stored in
+`~/.config/zeile/capabilities.json`. Zeile asks again only when a new version of the
+plugin reaches a function the old version could not.
+
+Three rules hold for every plugin, built-in or not:
+
+1. **`view` and `init` only read.** Zeile refuses every write they attempt, and the
+   function returns `false`. Opening a panel can never change your files or repository.
+2. **Writes are all or nothing.** While `update` runs, Zeile queues its writes. It
+   applies them only when the run finishes cleanly. A run that crashes or runs out of
+   fuel changes nothing.
+3. **Zeile checks each write again.** An approved plugin still cannot stage a path
+   outside the workspace, edit a file other than the open one, or review a pull
+   request with an unknown verdict.
+
+## Fuel limits
+
+Morrow counts the work a run does in fuel, roughly one unit per instruction. One run of
+an export gets:
+
+- 2,000,000 fuel, handed out in slices of 20,000 so the editor stays responsive
+- 32 MiB of memory
+- a call depth of 128
+
+A run that exceeds a limit stops. Zeile discards its writes and shows the error in the
+Inspector (`space h d`). An endless loop in a plugin ends when its fuel is spent, so it
+cannot freeze the editor.
+
+For scale: the test in `forge_reviews.mr` that builds and draws a list of 100 pull
+requests uses about 180,000 fuel, under a tenth of the budget.
+
+## Deterministic replays
+
+A Morrow run has no clock and no random numbers. Its only inputs are its arguments and
+the answers of the `editor.*` functions it calls. Zeile records those answers as a
+transcript for every `init` and `update` run and for every `view` run that fails. It
+keeps the last 16 transcripts per plugin.
+
+Running a transcript again reproduces the run exactly: the same calls, the same result
+or error, the same fuel count. The Inspector does this for any recorded run and reports
+"Replay verified bit-for-bit" when everything matches. A bug in a plugin can therefore
+be replayed on another machine from the transcript alone.
+
+## Write your own plugin
+
+Create a project:
+
+```sh
+zeile init plugin my_tool
+```
+
+This writes `my_tool/zeile-plugin.toml` (the manifest), `my_tool/src/my_tool.mr` (a
+working plugin with tests), and a README. Plugin names use lowercase letters, digits,
+and `_`.
+
+Edit `src/my_tool.mr`. Add an `editor.*` call only when the plugin needs it, because
+each new call is a capability your users must approve.
+
+Install it from the folder and turn it on:
+
+```sh
+zeile plugin install ./my_tool
+```
+
+Then add `"my_tool"` to `plugins` in `~/.config/zeile/config.mr`, and bind a key to it
+if you like:
+
+```morrow
+keybindings: ["space i x": "plugin.my_tool"],
+```
+
+To publish, push the folder to a Git repository. Others install it with
+`zeile plugin install <owner>/<repo>`.
+
+## Morrow notes
+
+A few rules of the Morrow version Zeile uses today cost time when you first meet them:
+
+- **Decoding JSON is strict.** `text.parse_json()` into a record fails when the JSON
+  lacks a field, even one with a default value. Only `Option` fields may be missing.
+  Fields the record does not know are ignored. Handle the `Err` case: the built-in
+  panels show a short "unavailable" state for a payload they cannot read.
+- **A list constant needs its type:** `const TABS: List<String> = ["all", "mine"]`.
+- **There are no tuples and no list patterns in `match`.** Check `xs.is_empty()` and
+  index the list.
+- **Lambdas only work as arguments** to methods such as `map`, `filter`, and `all`.
+  Anything you want to reuse is a named function.
+- **A line cannot start with an operator.** Keep `a + b` on one line, or name the
+  parts with `let`.
+
+The compiler reports each of these with the line and a short explanation.
+
+## Test a plugin
+
+Tests live in the plugin file as `test` blocks. A test replaces the editor functions it
+needs with `mock` lambdas and calls the exports directly. The plugin that
+`zeile init plugin` creates comes with this one:
+
+```morrow
+test "view shows the buffer path and line count" {
+    mock editor.buffer_path = || "src/lib.rs"
+    mock editor.line_count = || 42
+    let v = view(init())
+    assert_eq(v.title, "My Tool")
+    assert_eq(v.lines[1].text, "  File: src/lib.rs")
+    assert_eq(v.lines[2].text, "  Lines: 42")
+    assert_eq(v.keys.get("c"), Some(click()))
+}
+```
+
+A call to a function the test did not mock fails the test. This lets a test prove that
+a view only reads: mock the reads, call `view`, and any write fails the test.
+
+A mock can also assert its arguments. `forge_reviews.mr` uses this to check that
+approving review 42 sends the verdict `approve` for number 42.
+
+Run the tests of your own plugin with the Morrow command-line tool. Point `--lib` at
+this folder's `editor.mr`, and use Zeile's fuel budget instead of Morrow's smaller
+default:
+
+```sh
+morrow test --lib editor=path/to/zeile/plugins/editor.mr --fuel 2000000 my_tool/src/my_tool.mr
+```
+
+The built-in plugins are tested as part of the Rust test suite:
+
+```sh
+cargo test -p zeile-protocol -p zeile-plugin-host
+```
+
+That run compiles every file in this folder, runs all of its `test` blocks, and checks
+that no built-in `view` or `init` can reach a write.
+
+## Add a built-in plugin
+
+1. Add `plugins/<name>.mr` with its tests.
+2. Embed it in `crates/zeile-protocol/src/sources.rs` and add it to `BUILTIN_PLUGINS`.
+3. Add the name to the default `plugins` list in `editor.mr`, in `default_config.mr`,
+   and in `EditorConfig::default()` in `crates/zeile-protocol/src/abi.rs`.
+4. Run the two test crates above.
+
+If the plugin needs something no `extern fn` offers yet, append the function at the end
+of `editor.mr`. Then give it a row in `crates/zeile-protocol/src/capability.rs`.
+Existing declarations stay as they are, so installed plugins keep working.
