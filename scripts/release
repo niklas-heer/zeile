@@ -45,23 +45,35 @@ tarball="$artifacts/zeile-v$version-aarch64-apple-darwin.tar.gz"
 temporary="$(mktemp -d "${TMPDIR:-/tmp}/zeile-release.XXXXXX")"
 trap 'rm -rf "$temporary"' EXIT
 
+# The bundle signature covers Info.plist and Resources, so it is invalid once the
+# binary leaves the app. Sign the standalone CLI copy on its own.
+cli_dir="$temporary/zeile-v$version-aarch64-apple-darwin"
+mkdir -p "$cli_dir"
+cp "$app/Contents/MacOS/zeile" "$cli_dir/zeile"
+cp LICENSE README.md "$cli_dir/"
+codesign --force --sign "$identity" --options runtime --timestamp \
+  --identifier com.niklasheer.zeile "$cli_dir/zeile"
+codesign --verify --strict "$cli_dir/zeile"
+
 if $notarize; then
-  ditto -c -k --sequesterRsrc --keepParent "$app" "$temporary/Zeile-notarization.zip"
-  xcrun notarytool submit "$temporary/Zeile-notarization.zip" --keychain-profile "$profile" --wait
+  # One submission covers both the app and the standalone CLI.
+  payload="$temporary/Zeile-notarization"
+  mkdir -p "$payload"
+  ditto "$app" "$payload/Zeile.app"
+  cp "$cli_dir/zeile" "$payload/zeile-cli"
+  ditto -c -k --sequesterRsrc --keepParent "$payload" "$payload.zip"
+  xcrun notarytool submit "$payload.zip" --keychain-profile "$profile" --wait
   xcrun stapler staple "$app"
   xcrun stapler validate "$app"
   spctl --assess --type execute --verbose "$app"
+  # A bare binary cannot be stapled; check its ticket with Apple instead.
+  codesign --verify --strict --check-notarization -R=notarized "$cli_dir/zeile"
 fi
 
 mkdir -p "$artifacts"
 rm -f "$artifact" "$artifact.sha256" "$tarball" "$tarball.sha256"
 ditto -c -k --sequesterRsrc --keepParent "$app" "$artifact"
 
-# Also package the standalone CLI tarball from the signed binary.
-cli_dir="$temporary/zeile-v$version-aarch64-apple-darwin"
-mkdir -p "$cli_dir"
-cp "$app/Contents/MacOS/zeile" "$cli_dir/zeile"
-cp LICENSE README.md "$cli_dir/"
 tar -C "$temporary" -czf "$tarball" "zeile-v$version-aarch64-apple-darwin"
 
 (cd "$artifacts" && shasum -a 256 "$(basename "$artifact")" > "$(basename "$artifact").sha256")
