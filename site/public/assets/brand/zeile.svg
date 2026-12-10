@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <filter id="body-shadow" x="48" y="64" width="928" height="928" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="16" stdDeviation="24" flood-color="#000000" flood-opacity="0.34"/>
+    </filter>
+    <linearGradient id="bg-grad" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A1E26"/>
+      <stop offset="50%" stop-color="#12151C"/>
+      <stop offset="100%" stop-color="#0C0E13"/>
+    </linearGradient>
+    <linearGradient id="rim-grad" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="35%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.35"/>
+    </linearGradient>
+    <radialGradient id="amber-wash" cx="655" cy="544" r="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E8A33D" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#E8A33D" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#E8A33D" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="caret-grad" x1="646" y1="454" x2="646" y2="634" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F8C45E"/>
+      <stop offset="50%" stop-color="#E8A33D"/>
+      <stop offset="100%" stop-color="#D48820"/>
+    </linearGradient>
+    <filter id="caret-glow" x="560" y="390" width="176" height="310" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="0" stdDeviation="18" flood-color="#E8A33D" flood-opacity="0.45"/>
+    </filter>
+    <clipPath id="body-clip">
+      <rect x="100" y="100" width="824" height="824" rx="185"/>
+    </clipPath>
+  </defs>
+
+  <!-- Apple HIG 824x824 squircle body -->
+  <g filter="url(#body-shadow)">
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg-grad)"/>
+  </g>
+
+  <g clip-path="url(#body-clip)">
+    <!-- Subtle warm radial halo behind the living amber caret -->
+    <rect x="100" y="100" width="824" height="824" fill="url(#amber-wash)"/>
+
+    <!-- Active-line highlight band ("One Line") -->
+    <rect x="100" y="472" width="824" height="144" fill="#E8A33D" fill-opacity="0.085"/>
+    <rect x="100" y="472" width="824" height="2" fill="#E8A33D" fill-opacity="0.18"/>
+    <rect x="100" y="614" width="824" height="2" fill="#E8A33D" fill-opacity="0.14"/>
+
+    <!-- Line 1 (dim code line) -->
+    <rect x="228" y="294" width="164" height="34" rx="17" fill="#313A4B"/>
+    <rect x="424" y="294" width="232" height="34" rx="17" fill="#252C39"/>
+
+    <!-- Line 2 (secondary code line) -->
+    <rect x="276" y="384" width="248" height="34" rx="17" fill="#3D485E"/>
+    <rect x="556" y="384" width="152" height="34" rx="17" fill="#2B3343"/>
+
+    <!-- Line 3: THE ONE LINE (bright warm ivory + living amber caret) -->
+    <rect x="228" y="522" width="356" height="44" rx="22" fill="#F2F5FA"/>
+    <g filter="url(#caret-glow)">
+      <rect x="618" y="454" width="56" height="180" rx="18" fill="url(#caret-grad)"/>
+    </g>
+    <!-- Crisp inner specular edge on caret -->
+    <rect x="622" y="458" width="48" height="172" rx="15" stroke="#FFE3A3" stroke-opacity="0.45" stroke-width="2.5"/>
+
+    <!-- Line 4 (dim code line below) -->
+    <rect x="276" y="672" width="186" height="34" rx="17" fill="#323B4D"/>
+    <rect x="494" y="672" width="236" height="34" rx="17" fill="#252C39"/>
+
+    <!-- Line 5 (subtle footer line) -->
+    <rect x="228" y="762" width="124" height="28" rx="14" fill="#232A37"/>
+  </g>
+
+  <!-- Crisp border rim -->
+  <rect x="101.5" y="101.5" width="821" height="821" rx="183.5" stroke="url(#rim-grad)" stroke-width="3"/>
+</svg>

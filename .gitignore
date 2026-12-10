@@ -5,5 +5,9 @@
 !assets/*.png
 !assets/**/*.png
 !packaging/*.png
+!site/public/assets/*.png
+!site/public/assets/**/*.png
 .DS_Store
 .zeile/
+.wrangler/
+.cloudflare/

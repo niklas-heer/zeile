@@ -1,0 +1,819 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Zeile | Native GPU modal editor in Rust</title>
+  <meta name="description" content="Zeile is a native, GPU-rendered modal code editor in Rust powered by Rune and Morrow. Code, Git Workbench, Pull Requests, Config Studio, Org-mode, Knowledge Graph, and Terminal in one fast app." />
+  <meta property="og:title" content="Zeile | Native GPU modal editor in Rust" />
+  <meta property="og:description" content="Replace five tools with one native Rust app. Code, Git hunk staging, GitHub/GitLab/Gitea reviews, live Nerd Fonts, Org-mode, and 12 built-in Morrow plugins." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://zeile.nheer.com/" />
+  <meta property="og:image" content="https://zeile.nheer.com/assets/og-image.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <link rel="icon" type="image/svg+xml" href="/assets/brand/zeile.svg" />
+  <link rel="apple-touch-icon" href="/assets/brand/zeile.png" />
+  <style>
+    :root {
+      --bg: #0c0f14;
+      --bg-elev: #131822;
+      --bg-card: #161c27;
+      --border: rgba(255, 255, 255, 0.09);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --fg: #f2f5fa;
+      --muted: #94a1b8;
+      --subtle: #66738a;
+      --amber: #e8a33d;
+      --amber-soft: rgba(232, 163, 61, 0.14);
+      --amber-line: rgba(232, 163, 61, 0.45);
+      --green: #4ade80;
+      --radius: 14px;
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--font-sans);
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: inherit; }
+
+    .wrap {
+      width: min(1160px, calc(100% - 2.5rem));
+      margin: 0 auto;
+    }
+
+    /* Top command strip */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: rgba(12, 15, 20, 0.84);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav {
+      height: 64px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1.5rem;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.7rem;
+      text-decoration: none;
+      font-weight: 800;
+      font-size: 1.15rem;
+      letter-spacing: -0.03em;
+    }
+    .brand img { width: 32px; height: 32px; display: block; }
+    .brand-ver {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      font-weight: 600;
+      color: var(--amber);
+      background: var(--amber-soft);
+      border: 1px solid var(--amber-line);
+      padding: 0.14rem 0.48rem;
+      border-radius: 999px;
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 1.5rem;
+      font-size: 0.92rem;
+      color: var(--muted);
+    }
+    .nav-links a {
+      text-decoration: none;
+      transition: color 0.15s ease;
+    }
+    .nav-links a:hover { color: var(--fg); }
+    .nav-cta {
+      padding: 0.48rem 0.95rem;
+      border-radius: 9px;
+      background: var(--amber);
+      color: #0c0f14 !important;
+      font-weight: 700;
+    }
+
+    /* Hero */
+    .hero {
+      padding: 4.5rem 0 3.2rem;
+    }
+    .hero-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 2.2rem;
+      align-items: center;
+    }
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      color: var(--amber);
+      margin-bottom: 1rem;
+    }
+    .eyebrow-bar {
+      width: 10px;
+      height: 16px;
+      border-radius: 3px;
+      background: var(--amber);
+      display: inline-block;
+    }
+    h1 {
+      margin: 0 0 1rem;
+      font-size: clamp(2.4rem, 5.4vw, 4.1rem);
+      font-weight: 800;
+      letter-spacing: -0.04em;
+      line-height: 1.06;
+      max-width: 18ch;
+    }
+    .hero-lead {
+      margin: 0 0 2rem;
+      font-size: clamp(1.05rem, 1.8vw, 1.25rem);
+      color: var(--muted);
+      max-width: 58ch;
+    }
+
+    /* Install command bar */
+    .install-panel {
+      background: var(--bg-elev);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius);
+      padding: 0.75rem;
+      max-width: 720px;
+    }
+    .install-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+      margin-bottom: 0.65rem;
+    }
+    .install-tab {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      font-family: var(--font-sans);
+      font-size: 0.82rem;
+      font-weight: 600;
+      padding: 0.35rem 0.72rem;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    .install-tab[aria-selected="true"] {
+      color: var(--fg);
+      background: rgba(255, 255, 255, 0.07);
+      border-color: var(--border-strong);
+    }
+    .cmd-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.8rem;
+      background: #090c10;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.85rem 1rem;
+    }
+    .cmd-code {
+      font-family: var(--font-mono);
+      font-size: 0.92rem;
+      color: var(--fg);
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+    .cmd-prompt { color: var(--amber); margin-right: 0.45rem; user-select: none; }
+    .copy-btn {
+      flex-shrink: 0;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-card);
+      color: var(--fg);
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      font-weight: 600;
+      padding: 0.42rem 0.8rem;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    .copy-btn:hover { border-color: var(--amber-line); color: var(--amber); }
+    .install-note {
+      margin: 0.65rem 0.25rem 0.1rem;
+      font-size: 0.84rem;
+      color: var(--muted);
+    }
+
+    .hero-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.9rem;
+      margin-top: 1.4rem;
+    }
+    .btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      padding: 0.65rem 1.15rem;
+      border-radius: 10px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elev);
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 0.92rem;
+    }
+    .btn-secondary:hover { border-color: var(--amber-line); }
+
+    /* Showcase / Gallery */
+    section { padding: 3.5rem 0; }
+    .section-head {
+      margin-bottom: 1.8rem;
+    }
+    .section-head h2 {
+      margin: 0 0 0.5rem;
+      font-size: clamp(1.65rem, 3vw, 2.3rem);
+      font-weight: 800;
+      letter-spacing: -0.03em;
+    }
+    .section-head p {
+      margin: 0;
+      color: var(--muted);
+      max-width: 62ch;
+    }
+
+    .video-frame {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      border-radius: 16px;
+      overflow: hidden;
+      background: #090b10;
+      border: 1px solid var(--border-strong);
+      box-shadow: 0 30px 90px rgba(0, 0, 0, 0.55);
+    }
+    .video-frame iframe {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      border: 0;
+    }
+
+    .gallery-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+      margin-bottom: 1.1rem;
+    }
+    .gallery-tab {
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--muted);
+      font-family: var(--font-sans);
+      font-size: 0.85rem;
+      font-weight: 600;
+      padding: 0.48rem 0.85rem;
+      border-radius: 9px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+    }
+    .gallery-tab kbd {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      padding: 0.1rem 0.36rem;
+      border-radius: 5px;
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--subtle);
+    }
+    .gallery-tab[aria-selected="true"] {
+      color: var(--fg);
+      border-color: var(--amber-line);
+      background: var(--amber-soft);
+    }
+    .gallery-tab[aria-selected="true"] kbd {
+      background: rgba(232, 163, 61, 0.25);
+      color: var(--amber);
+    }
+    .stage-frame {
+      border-radius: 16px;
+      overflow: hidden;
+      border: 1px solid var(--border-strong);
+      background: #090b10;
+      box-shadow: 0 32px 84px rgba(0, 0, 0, 0.55);
+    }
+    .stage-frame img {
+      display: block;
+      width: 100%;
+      height: auto;
+      aspect-ratio: 16 / 9;
+      object-fit: cover;
+    }
+    .stage-caption {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.75rem;
+      padding: 0.9rem 1.2rem;
+      background: var(--bg-elev);
+      border-top: 1px solid var(--border);
+      font-size: 0.9rem;
+      color: var(--muted);
+    }
+    .stage-caption strong { color: var(--fg); }
+
+    /* Feature pillars */
+    .pillars {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1.25rem;
+    }
+    .pillar {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.5rem;
+    }
+    .pillar-key {
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: var(--amber);
+      margin-bottom: 0.55rem;
+    }
+    .pillar h3 {
+      margin: 0 0 0.55rem;
+      font-size: 1.15rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .pillar p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.94rem;
+    }
+
+    /* Morrow plugin list */
+    .plugin-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 0.85rem;
+    }
+    .plugin-item {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 0.95rem 1.1rem;
+      text-decoration: none;
+      display: block;
+      transition: border-color 0.15s ease;
+    }
+    .plugin-item:hover { border-color: var(--amber-line); }
+    .plugin-file {
+      font-family: var(--font-mono);
+      font-size: 0.86rem;
+      font-weight: 600;
+      color: var(--amber);
+      margin-bottom: 0.25rem;
+    }
+    .plugin-desc {
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+
+    /* Metrics strip */
+    .facts-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 1rem;
+      margin-top: 2.2rem;
+    }
+    .fact-box {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.15rem 1.25rem;
+    }
+    .fact-num {
+      font-family: var(--font-mono);
+      font-size: 1.7rem;
+      font-weight: 700;
+      color: var(--fg);
+      letter-spacing: -0.03em;
+    }
+    .fact-label {
+      font-size: 0.84rem;
+      color: var(--muted);
+      margin-top: 0.2rem;
+    }
+
+    /* Footer */
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 2.5rem 0 3.2rem;
+      margin-top: 2rem;
+      color: var(--muted);
+      font-size: 0.88rem;
+    }
+    .footer-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 1rem;
+    }
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 1.25rem;
+    }
+    .footer-links a { text-decoration: none; }
+    .footer-links a:hover { color: var(--fg); }
+
+    @media (max-width: 860px) {
+      .pillars, .plugin-grid { grid-template-columns: 1fr; }
+      .facts-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .nav-links a:not(.nav-cta) { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap nav">
+      <a class="brand" href="/">
+        <img src="/assets/brand/zeile.svg" alt="Zeile icon" />
+        <span>Zeile</span>
+        <span class="brand-ver">v0.5.1</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#workbench">Workbench</a>
+        <a href="#features">Features</a>
+        <a href="#morrow">Morrow Plugins</a>
+        <a href="#install">Install</a>
+        <a class="nav-cta" href="https://github.com/niklas-heer/zeile">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="wrap hero-grid">
+        <div>
+          <div class="eyebrow">
+            <span class="eyebrow-bar" aria-hidden="true"></span>
+            Native Rust · GPU-rendered with Rune · Extended in Morrow
+          </div>
+          <h1>One native editor for code, Git, pull requests, and notes.</h1>
+          <p class="hero-lead">
+            Zeile replaces five open windows with one fast, keyboard-first desktop app. Edit code with Tree-sitter and LSP, stage Git hunks, review GitHub and GitLab pull requests, tune Nerd Fonts live, and organize Markdown or Org notes in the same window.
+          </p>
+
+          <div class="install-panel" id="install">
+            <div class="install-tabs" role="tablist" aria-label="Install method">
+              <button class="install-tab" role="tab" aria-selected="true" data-platform="macos">macOS (.app + CLI)</button>
+              <button class="install-tab" role="tab" aria-selected="false" data-platform="arch">Arch / Omarchy</button>
+              <button class="install-tab" role="tab" aria-selected="false" data-platform="linux">Linux (Homebrew)</button>
+              <button class="install-tab" role="tab" aria-selected="false" data-platform="source">Build from source</button>
+            </div>
+            <div class="cmd-row">
+              <code class="cmd-code" id="install-cmd"><span class="cmd-prompt">$</span>brew install --cask niklas-heer/tap/zeile</code>
+              <button class="copy-btn" id="copy-cmd" type="button">Copy</button>
+            </div>
+            <p class="install-note" id="install-note">Installs signed, notarized <code>/Applications/Zeile.app</code> (Apple Silicon) and links the <code>zeile</code> CLI.</p>
+          </div>
+
+          <div class="hero-actions">
+            <a class="btn-secondary" href="https://github.com/niklas-heer/zeile/releases/latest">Latest Release</a>
+            <a class="btn-secondary" href="https://github.com/niklas-heer/zeile">View Source (MIT)</a>
+            <a class="btn-secondary" href="#film">Watch Launch Film</a>
+          </div>
+
+          <div class="facts-strip">
+            <div class="fact-box">
+              <div class="fact-num">4</div>
+              <div class="fact-label">Built-in keymap homes (Helix, Neovim, Emacs, Doom)</div>
+            </div>
+            <div class="fact-box">
+              <div class="fact-num">42</div>
+              <div class="fact-label">WCAG-checked dark and light themes + Omarchy live sync</div>
+            </div>
+            <div class="fact-box">
+              <div class="fact-num">12</div>
+              <div class="fact-label">Built-in plugins written in typed, sandboxed Morrow</div>
+            </div>
+            <div class="fact-box">
+              <div class="fact-num">0</div>
+              <div class="fact-label">Electron runtimes or cloud accounts required</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="film">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>Launch Film</h2>
+          <p>See Zeile walk a Rust project from code to hunk staging, pull request review, live typography, and Morrow plugins in 69 seconds.</p>
+        </div>
+        <div class="video-frame" id="video-slot">
+          <iframe
+            src="https://www.youtube-nocookie.com/embed/1_p_-aINGFI?rel=0"
+            title="Zeile 0.5: a native Rust editor for code, Git, pull requests, and notes"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+            allowfullscreen
+            loading="lazy"
+          ></iframe>
+        </div>
+      </div>
+    </section>
+
+    <section id="workbench">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>Explore the Workbench</h2>
+          <p>Every screenshot below is captured directly from Zeile's native GPU renderer at 16:9.</p>
+        </div>
+
+        <div class="gallery-tabs" role="tablist" aria-label="Zeile views">
+          <button class="gallery-tab" role="tab" aria-selected="true" data-shot="code">Code (Dark)</button>
+          <button class="gallery-tab" role="tab" aria-selected="false" data-shot="light">Code (Light)</button>
+          <button class="gallery-tab" role="tab" aria-selected="false" data-shot="git_workbench">Git Workbench <kbd>space G</kbd></button>
+          <button class="gallery-tab" role="tab" aria-selected="false" data-shot="reviews">Pull Requests <kbd>space R</kbd></button>
+          <button class="gallery-tab" role="tab" aria-selected="false" data-shot="settings">Config Studio <kbd>space ,</kbd></button>
+          <button class="gallery-tab" role="tab" aria-selected="false" data-shot="themes">Theme Picker <kbd>space t t</kbd></button>
+          <button class="gallery-tab" role="tab" aria-selected="false" data-shot="palette">Command Palette <kbd>space p</kbd></button>
+          <button class="gallery-tab" role="tab" aria-selected="false" data-shot="org">Org-mode <kbd>space a</kbd></button>
+          <button class="gallery-tab" role="tab" aria-selected="false" data-shot="graph">Vault Graph <kbd>space v g</kbd></button>
+          <button class="gallery-tab" role="tab" aria-selected="false" data-shot="terminal">Terminal <kbd>space T</kbd></button>
+          <button class="gallery-tab" role="tab" aria-selected="false" data-shot="agent">Agent Studio <kbd>space A</kbd></button>
+          <button class="gallery-tab" role="tab" aria-selected="false" data-shot="wrapped">Zeile Wrapped <kbd>space W</kbd></button>
+        </div>
+
+        <div class="stage-frame">
+          <img id="stage-img" src="/assets/screens/code.webp" alt="Zeile Dark code workspace" width="1920" height="1080" />
+          <div class="stage-caption">
+            <span id="stage-text"><strong>One Line Code Canvas:</strong> Flush edge-to-edge panes, amber caret, indent guides, overview ruler, and symbol outline tree.</span>
+            <span style="font-family: var(--font-mono); font-size: 0.8rem;">1920x1080 GPU render</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="features">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>Built for daily shipping</h2>
+          <p>Native speed without giving up rich visual tools when a task calls for them.</p>
+        </div>
+
+        <div class="pillars">
+          <article class="pillar">
+            <div class="pillar-key">space G</div>
+            <h3>Keyboard-driven Git Workbench</h3>
+            <p>Five tabs (Status, Log, Branches, Stashes, Reviews) with hunk-level staging, unstaging, and discarding via argv-only git apply, inline commit composition with 50/72 counters, and Tree-sitter syntax-highlighted diffs with word-level emphasis.</p>
+          </article>
+
+          <article class="pillar">
+            <div class="pillar-key">space R</div>
+            <h3>Pull Requests and Merge Requests</h3>
+            <p>Powered by plugins/forge_reviews.mr over gh (GitHub), glab (GitLab), and tea (Gitea or Forgejo). Filter open PRs, check CI pills, read inline review comments, inspect multi-file syntax-highlighted diffs, create PRs, and merge.</p>
+          </article>
+
+          <article class="pillar">
+            <div class="pillar-key">space ,</div>
+            <h3>Live Config Studio and Nerd Fonts</h3>
+            <p>Search and toggle settings visually while watching verified Morrow code update side-by-side in ~/.config/zeile/config.mr. Switch Nerd Fonts and OpenType calt/liga ligatures live with zero restart.</p>
+          </article>
+
+          <article class="pillar">
+            <div class="pillar-key">space a · space v g</div>
+            <h3>Native Org-mode and Vault Graph</h3>
+            <p>Work with scaled Org headings, TODO states, tags, tables, Mermaid diagrams, and live Org Agendas alongside Obsidian-style [[wikilinks]], backlinks, and an interactive GPU knowledge graph.</p>
+          </article>
+
+          <article class="pillar">
+            <div class="pillar-key">space A · space T</div>
+            <h3>Agent Studio and PTY Terminal</h3>
+            <p>Track coding-agent tasks per project, follow live external edits with provenance highlights and a compact Follow HUD, and run shells in a built-in PTY terminal drawer with clickable file:line error pills.</p>
+          </article>
+
+          <article class="pillar">
+            <div class="pillar-key">space P · space W</div>
+            <h3>Multi-project Switcher and Local Wrapped</h3>
+            <p>Jump between Git checkouts via repot with clean session handoff, and review private, local-only SQLite coding analytics (0600 permissions) in full-canvas Zeile Wrapped with PNG export.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="morrow">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>Dogfooded in Morrow</h2>
+          <p>All 12 built-in plugins live as readable, unit-tested Morrow source at the root of the repository, running over the exact same capability-checked editor.mr ABI available to users.</p>
+        </div>
+
+        <div class="plugin-grid">
+          <a class="plugin-item" href="https://github.com/niklas-heer/zeile/blob/main/plugins/forge_reviews.mr">
+            <div class="plugin-file">plugins/forge_reviews.mr</div>
+            <div class="plugin-desc">GitHub, GitLab, and Gitea pull/merge request reviews</div>
+          </a>
+          <a class="plugin-item" href="https://github.com/niklas-heer/zeile/blob/main/plugins/git_status.mr">
+            <div class="plugin-file">plugins/git_status.mr</div>
+            <div class="plugin-desc">Git workbench status, diff summaries, and commit actions</div>
+          </a>
+          <a class="plugin-item" href="https://github.com/niklas-heer/zeile/blob/main/plugins/org_mode.mr">
+            <div class="plugin-file">plugins/org_mode.mr</div>
+            <div class="plugin-desc">Org outlines, TODO cycling, tags, dates, and Agenda</div>
+          </a>
+          <a class="plugin-item" href="https://github.com/niklas-heer/zeile/blob/main/plugins/vault_graph.mr">
+            <div class="plugin-file">plugins/vault_graph.mr</div>
+            <div class="plugin-desc">Wikilinks, backlinks, and interactive knowledge graph</div>
+          </a>
+          <a class="plugin-item" href="https://github.com/niklas-heer/zeile/blob/main/plugins/agent_studio.mr">
+            <div class="plugin-file">plugins/agent_studio.mr</div>
+            <div class="plugin-desc">Per-project agent task board and live edit follow</div>
+          </a>
+          <a class="plugin-item" href="https://github.com/niklas-heer/zeile/blob/main/plugins/files.mr">
+            <div class="plugin-file">plugins/files.mr</div>
+            <div class="plugin-desc">Workspace file explorer tree with ignore-aware listing</div>
+          </a>
+          <a class="plugin-item" href="https://github.com/niklas-heer/zeile/blob/main/plugins/outline.mr">
+            <div class="plugin-file">plugins/outline.mr</div>
+            <div class="plugin-desc">Tree-sitter and LSP symbol outline tree</div>
+          </a>
+          <a class="plugin-item" href="https://github.com/niklas-heer/zeile/blob/main/plugins/diagnostics.mr">
+            <div class="plugin-file">plugins/diagnostics.mr</div>
+            <div class="plugin-desc">Workspace diagnostics list with severity filters</div>
+          </a>
+          <a class="plugin-item" href="https://github.com/niklas-heer/zeile/blob/main/plugins/terminal_panel.mr">
+            <div class="plugin-file">plugins/terminal_panel.mr</div>
+            <div class="plugin-desc">Terminal companion panel with clickable error jump links</div>
+          </a>
+          <a class="plugin-item" href="https://github.com/niklas-heer/zeile/blob/main/plugins/projects.mr">
+            <div class="plugin-file">plugins/projects.mr</div>
+            <div class="plugin-desc">Multi-project switcher powered by repot</div>
+          </a>
+          <a class="plugin-item" href="https://github.com/niklas-heer/zeile/blob/main/plugins/wrapped.mr">
+            <div class="plugin-file">plugins/wrapped.mr</div>
+            <div class="plugin-desc">Local SQLite telemetry summary and Wrapped showcase</div>
+          </a>
+          <a class="plugin-item" href="https://github.com/niklas-heer/zeile/blob/main/plugins/plugin_manager.mr">
+            <div class="plugin-file">plugins/plugin_manager.mr</div>
+            <div class="plugin-desc">Install plugins and themes with capability approval</div>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap footer-row">
+      <div>Zeile · Built by <a href="https://nheer.com">Niklas Heer</a> · MIT License</div>
+      <div class="footer-links">
+        <a href="https://github.com/niklas-heer/zeile">GitHub</a>
+        <a href="https://github.com/niklas-heer/zeile/releases">Releases</a>
+        <a href="https://morrow-lang.org">Morrow</a>
+        <a href="https://nheer.com">nheer.com</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    const INSTALLS = {
+      macos: {
+        cmd: "brew install --cask niklas-heer/tap/zeile",
+        note: "Installs signed, notarized <code>/Applications/Zeile.app</code> (Apple Silicon) and links the <code>zeile</code> CLI."
+      },
+      arch: {
+        cmd: "sudo pacman -S nheer/zeile",
+        note: "From the signed <code>[nheer]</code> Arch/Omarchy repository. Includes the desktop launcher entry and icon."
+      },
+      linux: {
+        cmd: "brew install niklas-heer/tap/zeile",
+        note: "Prebuilt x86-64 Linux binary targeting glibc 2.39 or newer."
+      },
+      source: {
+        cmd: "git clone https://github.com/niklas-heer/zeile.git && cd zeile && cargo build --release -p zeile-app",
+        note: "Builds from source with Rust 1.100.1 (pinned in <code>rust-toolchain.toml</code>)."
+      }
+    };
+
+    const SHOTS = {
+      code: {
+        src: "/assets/screens/code.webp",
+        alt: "Zeile Dark code workspace",
+        caption: "<strong>One Line Code Canvas:</strong> Flush edge-to-edge panes, amber caret, indent guides, overview ruler, and symbol outline tree."
+      },
+      light: {
+        src: "/assets/screens/light.webp",
+        alt: "Zeile Light code workspace",
+        caption: "<strong>Zeile Light:</strong> Crisp daylight contrast with warm amber caret and WCAG-checked syntax colors."
+      },
+      git_workbench: {
+        src: "/assets/screens/git_workbench.webp",
+        alt: "Zeile Git Workbench",
+        caption: "<strong>Git Workbench (space G):</strong> Stage hunks, read syntax-highlighted diffs with word-level emphasis, and compose commits."
+      },
+      reviews: {
+        src: "/assets/screens/reviews.webp",
+        alt: "Zeile Pull and Merge Request Reviews",
+        caption: "<strong>Forge Reviews (space R):</strong> Browse PRs and MRs across GitHub, GitLab, and Gitea with CI checks, comments, and diffs."
+      },
+      settings: {
+        src: "/assets/screens/settings.webp",
+        alt: "Zeile Config Studio",
+        caption: "<strong>Config Studio (space ,):</strong> Live Nerd Font and OpenType ligature preview synced side-by-side with config.mr."
+      },
+      themes: {
+        src: "/assets/screens/themes.webp",
+        alt: "Zeile Theme Picker",
+        caption: "<strong>Scrim-free Theme Picker (space t t):</strong> Preview 42 built-in themes and Omarchy live sync without dimming your code."
+      },
+      palette: {
+        src: "/assets/screens/palette.webp",
+        alt: "Zeile Unified Command Palette",
+        caption: "<strong>Command Palette (space p):</strong> Jump across files, commands, symbols, lines, and settings with live syntax preview."
+      },
+      org: {
+        src: "/assets/screens/org.webp",
+        alt: "Zeile Org-mode and Agenda",
+        caption: "<strong>Native Org-mode (space a):</strong> Scaled headings, TODO states, clean tag chips, Mermaid cards, and live Org Agenda."
+      },
+      graph: {
+        src: "/assets/screens/graph.webp",
+        alt: "Zeile Knowledge Graph",
+        caption: "<strong>Vault Knowledge Graph (space v g):</strong> Wikilinks, backlinks, hover neighborhood spotlight, and smooth GPU pan/zoom."
+      },
+      terminal: {
+        src: "/assets/screens/terminal.webp",
+        alt: "Zeile PTY Terminal",
+        caption: "<strong>Integrated PTY Terminal (space T):</strong> Real login shell drawer with ANSI colors and clickable file:line error pills."
+      },
+      agent: {
+        src: "/assets/screens/agent.webp",
+        alt: "Zeile Agent Studio",
+        caption: "<strong>Agent Studio (space A):</strong> Track coding-agent runs and follow live edits with the compact bottom-center Follow HUD."
+      },
+      wrapped: {
+        src: "/assets/screens/wrapped.webp",
+        alt: "Zeile Wrapped",
+        caption: "<strong>Zeile Wrapped (space W):</strong> Private local SQLite analytics rendered full-canvas with 14-day sparklines and PNG export."
+      }
+    };
+
+    const cmdEl = document.getElementById("install-cmd");
+    const noteEl = document.getElementById("install-note");
+    const copyBtn = document.getElementById("copy-cmd");
+    let activeCmd = INSTALLS.macos.cmd;
+
+    document.querySelectorAll(".install-tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".install-tab").forEach((b) => b.setAttribute("aria-selected", "false"));
+        btn.setAttribute("aria-selected", "true");
+        const entry = INSTALLS[btn.dataset.platform];
+        activeCmd = entry.cmd;
+        cmdEl.innerHTML = '<span class="cmd-prompt">$</span>' + entry.cmd;
+        noteEl.innerHTML = entry.note;
+        copyBtn.textContent = "Copy";
+      });
+    });
+
+    copyBtn.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(activeCmd);
+        copyBtn.textContent = "Copied";
+        setTimeout(() => (copyBtn.textContent = "Copy"), 1800);
+      } catch {
+        copyBtn.textContent = "Select text";
+      }
+    });
+
+    const stageImg = document.getElementById("stage-img");
+    const stageText = document.getElementById("stage-text");
+    document.querySelectorAll(".gallery-tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".gallery-tab").forEach((b) => b.setAttribute("aria-selected", "false"));
+        btn.setAttribute("aria-selected", "true");
+        const shot = SHOTS[btn.dataset.shot];
+        stageImg.src = shot.src;
+        stageImg.alt = shot.alt;
+        stageText.innerHTML = shot.caption;
+      });
+    });
+  </script>
+</body>
+</html>
