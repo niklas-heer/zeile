@@ -321,6 +321,53 @@ lucide!(
     r#"<circle cx="12" cy="12" r="4.5" fill="currentColor" stroke="none"/>"#
 );
 
+lucide!(
+    UPLOAD,
+    "upload",
+    r#"<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/>"#
+);
+lucide!(MINUS, "minus", r#"<path d="M5 12h14"/>"#);
+lucide!(
+    GIT_COMMIT,
+    "git-commit",
+    r#"<circle cx="12" cy="12" r="3"/><path d="M3 12h6"/><path d="M15 12h6"/>"#
+);
+lucide!(
+    ARCHIVE,
+    "archive",
+    r#"<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>"#
+);
+lucide!(
+    CIRCLE_HELP,
+    "circle-help",
+    r#"<circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/>"#
+);
+lucide!(
+    REFRESH,
+    "refresh-cw",
+    r#"<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>"#
+);
+lucide!(
+    UNDO,
+    "undo",
+    r#"<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>"#
+);
+lucide!(
+    TRASH,
+    "trash",
+    r#"<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>"#
+);
+lucide!(
+    CODE,
+    "code",
+    r#"<path d="m16 18 6-6-6-6"/><path d="m8 6-6 6 6 6"/>"#
+);
+lucide!(
+    TYPE_FACE,
+    "typeface",
+    r#"<path d="M4 7V4h16v3"/><path d="M9 20h6"/><path d="M12 4v16"/>"#
+);
+
 /// Every icon by its public name. Plugin icons (Wave 5A-2) first, then chrome icons.
 const ICONS: &[(&str, &Icon)] = &[
     ("folder", &FOLDER),
@@ -387,6 +434,16 @@ const ICONS: &[(&str, &Icon)] = &[
     ("circle-check", &CIRCLE_CHECK),
     ("circle-x", &CIRCLE_X),
     ("dot", &DOT),
+    ("upload", &UPLOAD),
+    ("minus", &MINUS),
+    ("git-commit", &GIT_COMMIT),
+    ("archive", &ARCHIVE),
+    ("circle-help", &CIRCLE_HELP),
+    ("refresh-cw", &REFRESH),
+    ("undo", &UNDO),
+    ("trash", &TRASH),
+    ("code", &CODE),
+    ("typeface", &TYPE_FACE),
 ];
 
 /// The icons plugins may name (`UiNode::icon`), as Wave 5A-2 defined them.

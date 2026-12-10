@@ -25,7 +25,13 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         .gap(8.0)
         .center_y()
         .child(brand_mark(t))
-        .child(project_selector(t, chrome, open("projects")));
+        .child(project_selector(t, chrome, open("projects")))
+        .children(branch_badge(
+            t,
+            ws,
+            chrome,
+            s.host.git_workbench().is_some(),
+        ));
     let palette_open = matches!(s.host.overlay(), Some(UiOverlay::Picker(_)));
     let center = palette_launcher(t, ws, palette_open);
     let agent_live = chrome.agent_running || chrome.agent_following;
@@ -67,6 +73,19 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
             t,
             ws,
             IconButton {
+                key: "btn-git",
+                icon: "git-branch",
+                label: "Git",
+                active: s.host.git_workbench().is_some(),
+                command: CommandId::OpenGitWorkbench,
+                cmd: UiCommand::RunCommand(CommandId::OpenGitWorkbench),
+                dot: None,
+            },
+        ))
+        .child(icon_button(
+            t,
+            ws,
+            IconButton {
                 key: "btn-agent",
                 icon: "bot",
                 label: "Agent",
@@ -101,6 +120,19 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
                 cmd: UiCommand::RunCommand(CommandId::ToggleSidebar),
                 dot: None,
             },
+        ))
+        .child(icon_button(
+            t,
+            ws,
+            IconButton {
+                key: "btn-settings",
+                icon: "sliders",
+                label: "Settings",
+                active: s.host.settings_view().is_some(),
+                command: CommandId::OpenSettings,
+                cmd: UiCommand::RunCommand(CommandId::OpenSettings),
+                dot: None,
+            },
         ));
     row()
         .key("top-bar")
@@ -132,10 +164,10 @@ fn brand_mark(t: &Theme) -> El {
         )
 }
 
-/// `zeile · main ▾`: opens the Projects picker.
+/// `zeile ▾`: opens the Projects picker.
 fn project_selector(t: &Theme, chrome: &ChromeInfo, open: bool) -> El {
     let name = crate::view::project_label(&chrome.project).unwrap_or("zeile");
-    let mut r = row()
+    let r = row()
         .key("project-selector")
         .h(24.0)
         .px(8.0)
@@ -155,20 +187,49 @@ fn project_selector(t: &Theme, chrome: &ChromeInfo, open: bool) -> El {
                 .min_w(0.0)
                 .truncate(),
         );
-    if !chrome.branch.is_empty() {
-        r = r
-            .child(text("·").font(TextStyle::new(12.5, 500.0)).color(t.dim))
-            .child(icons::glyph("git-branch", 12.0, t.muted))
-            .child(
-                text(chrome.branch.clone())
-                    .key("project-branch")
-                    .font(TextStyle::new(12.0, 500.0))
-                    .color(t.muted)
-                    .min_w(0.0)
-                    .truncate(),
-            );
-    }
     motion::quick(r.child(icons::glyph("chevron-down", 12.0, t.dim)))
+}
+
+/// `⎇ main`: the current branch; opens the Git Workbench.
+fn branch_badge(t: &Theme, ws: &Workspace, chrome: &ChromeInfo, open: bool) -> Option<El> {
+    if chrome.branch.is_empty() {
+        return None;
+    }
+    let mut b = row()
+        .key("project-branch-button")
+        .h(24.0)
+        .px(7.0)
+        .gap(5.0)
+        .radius(6.0)
+        .center_y()
+        .min_w(0.0)
+        .shrink()
+        .fill(if open { t.raised } else { Color::TRANSPARENT })
+        .hover_fill(t.raised)
+        .label(format!("Git branch {}", chrome.branch))
+        .help("Git Workbench");
+    if let Some(k) = hint_keys(ws, CommandId::OpenGitWorkbench) {
+        b = b.help_keys(k.split(' ').map(str::to_owned).collect::<Vec<_>>());
+    }
+    Some(motion::quick(
+        b.on_press(|s: &mut UiState| {
+            s.host
+                .command(UiCommand::RunCommand(CommandId::OpenGitWorkbench));
+        })
+        .child(icons::glyph(
+            "git-branch",
+            12.0,
+            if open { t.accent } else { t.muted },
+        ))
+        .child(
+            text(chrome.branch.clone())
+                .key("project-branch")
+                .font(TextStyle::new(12.0, 500.0))
+                .color(t.muted)
+                .min_w(0.0)
+                .truncate(),
+        ),
+    ))
 }
 
 /// The capsule that opens the command palette.

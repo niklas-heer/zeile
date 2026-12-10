@@ -1325,3 +1325,858 @@ fn graph_pans_zooms_and_resets() {
         "reset restores the fitted view: {before:?} vs {reset:?}"
     );
 }
+
+// ----- Wave 6B: Git Workbench, Config Studio, live typography ------------------------------
+
+mod wave6b {
+    use super::*;
+    use zeile_protocol::{EditorConfig, render_config_mr};
+    use zeile_ui_rune::{
+        FontOption, GitBranchView, GitDiffHunkView, GitDiffLine, GitDiffLineKind, GitPromptKind,
+        GitSectionKind, GitStashView, GitStatusItem, GitWorkbenchCmd, GitWorkbenchFocus,
+        GitWorkbenchTab, GitWorkbenchView, SettingsCategoryTab, SettingsCmd, SettingsView,
+        ViewPrefs, code_font_features,
+    };
+
+    fn line(kind: GitDiffLineKind, old: Option<u32>, new: Option<u32>, text: &str) -> GitDiffLine {
+        GitDiffLine {
+            kind,
+            old_line: old,
+            new_line: new,
+            text: text.to_owned(),
+        }
+    }
+
+    fn item(path: &str, status: &str, section: GitSectionKind) -> GitStatusItem {
+        GitStatusItem {
+            path: path.to_owned(),
+            status: status.to_owned(),
+            section,
+            added: Some(3),
+            removed: Some(1),
+        }
+    }
+
+    /// Hunk indices are deliberately not list positions: commands must carry the index.
+    fn workbench() -> GitWorkbenchView {
+        GitWorkbenchView {
+            branch: "main".into(),
+            upstream: Some("origin/main".into()),
+            ahead: 2,
+            behind: 1,
+            head_short: "1c75a8f".into(),
+            head_subject: "feat(app): wire the overhaul".into(),
+            status_items: vec![
+                item("src/host.rs", "M", GitSectionKind::Staged),
+                item("src/pane.rs", "M", GitSectionKind::Unstaged),
+                item("README.md", "M", GitSectionKind::Unstaged),
+                item("notes.org", "?", GitSectionKind::Untracked),
+            ],
+            diff_title: "src/host.rs".into(),
+            diff_hunks: vec![
+                GitDiffHunkView {
+                    index: 3,
+                    header: "@@ -1,3 +1,3 @@ fn main()".into(),
+                    added: 1,
+                    removed: 1,
+                    lines: vec![
+                        line(GitDiffLineKind::Context, Some(1), Some(1), "use a;"),
+                        line(GitDiffLineKind::Removed, Some(2), None, "use b;"),
+                        line(GitDiffLineKind::Added, None, Some(2), "use c; // -> !="),
+                    ],
+                },
+                GitDiffHunkView {
+                    index: 7,
+                    header: "@@ -40,2 +40,3 @@".into(),
+                    added: 1,
+                    removed: 0,
+                    lines: vec![
+                        line(GitDiffLineKind::Context, Some(40), Some(40), "}"),
+                        line(GitDiffLineKind::Added, None, Some(41), "// new"),
+                    ],
+                },
+            ],
+            branches: vec![
+                GitBranchView {
+                    name: "main".into(),
+                    is_current: true,
+                    ..GitBranchView::default()
+                },
+                GitBranchView {
+                    name: "wave-6b".into(),
+                    subject: "feat(ui): the workbench".into(),
+                    ..GitBranchView::default()
+                },
+            ],
+            stashes: vec![GitStashView {
+                index: 4,
+                selector: "stash@{4}".into(),
+                branch: "main".into(),
+                message: "WIP on main".into(),
+            }],
+            ..GitWorkbenchView::default()
+        }
+    }
+
+    fn git_host() -> SimpleHost {
+        let mut ws = Workspace::new();
+        ws.open_document(doc_with_path(RUST, "main.rs"));
+        let mut host = SimpleHost::new(ws);
+        host.set_branch("main", false);
+        host.set_git_workbench(Some(workbench()));
+        host
+    }
+
+    fn view(rt: &Runtime<UiState>) -> GitWorkbenchView {
+        host(rt)
+            .git_workbench()
+            .cloned()
+            .expect("the workbench is open")
+    }
+
+    fn git_cmds(rt: &Runtime<UiState>) -> Vec<GitWorkbenchCmd> {
+        host_cmds(rt)
+            .into_iter()
+            .filter_map(|c| match c {
+                UiCommand::Git(g) => Some(g),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn text_of(rt: &Runtime<UiState>, key: &str) -> String {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .and_then(|e| e.text)
+            .unwrap_or_else(|| panic!("{key} shows text"))
+    }
+
+    fn press_mods(rt: &mut Runtime<UiState>, key: Key, mods: Mods) {
+        rt.key(KeyEvent { key, mods });
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn ctrl() -> Mods {
+        Mods {
+            ctrl: true,
+            cmd: true,
+            ..Mods::default()
+        }
+    }
+
+    #[test]
+    fn git_workbench_fills_the_body_with_its_layout() {
+        let mut rt = runtime(git_host());
+        settle(&mut rt);
+        for key in [
+            "git-workbench",
+            "git-top",
+            "git-branch-name",
+            "git-ahead-behind",
+            "git-head-pill",
+            "git-tabs",
+            "git-tab-status",
+            "git-tab-log",
+            "git-fetch",
+            "git-pull",
+            "git-push",
+            "git-commit",
+            "git-close",
+            "git-list",
+            "git-list-header",
+            "git-stage-all",
+            "git-section-staged",
+            "git-section-unstaged",
+            "git-section-untracked",
+            "git-file-0",
+            "git-file-3",
+            "git-diff",
+            "git-diff-header",
+            "git-hunk-header-3",
+            "git-hunk-header-7",
+            "git-stage-hunk-3",
+            "git-discard-hunk-7",
+            "git-keybar",
+            "status-bar",
+            "top-bar",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} is laid out");
+        }
+        assert!(rt.find("p1r0").is_none(), "the canvas replaces the panes");
+        let [_, _, top_w, top_h] = rect_of(&rt, "git-top");
+        assert!((top_h - 44.0).abs() < 0.5, "the strip is 44pt: {top_h}");
+        assert!(
+            (top_w - SIZE.0).abs() < 0.5,
+            "the strip spans the window: {top_w}"
+        );
+        let [_, _, _, bar_h] = rect_of(&rt, "git-keybar");
+        assert!((bar_h - 30.0).abs() < 0.5, "the keybar is 30pt: {bar_h}");
+        let [list_x, _, list_w, _] = rect_of(&rt, "git-list");
+        let [diff_x, _, diff_w, _] = rect_of(&rt, "git-diff");
+        let share = list_w / (list_w + diff_w);
+        assert!((share - 0.35).abs() < 0.02, "the list takes 35%: {share}");
+        assert!(
+            diff_x >= list_x + list_w - 1.0,
+            "the diff sits right of the list"
+        );
+        assert_eq!(text_of(&rt, "git-branch-name"), "main");
+    }
+
+    #[test]
+    fn git_workbench_keys_drive_the_host_and_never_edit_the_buffer() {
+        let mut rt = runtime(git_host());
+        settle(&mut rt);
+        let before = active_text(&rt);
+
+        press(&mut rt, Key::Text("j".into()));
+        assert_eq!(view(&rt).selected_index, 1, "j moves down the list");
+        press(&mut rt, Key::Text("s".into()));
+        assert_eq!(
+            view(&rt).status_items[1].section,
+            GitSectionKind::Staged,
+            "s stages the selected file"
+        );
+        press(&mut rt, Key::Text("u".into()));
+        assert_eq!(view(&rt).status_items[1].section, GitSectionKind::Unstaged);
+        press(&mut rt, Key::Text("k".into()));
+        assert_eq!(view(&rt).selected_index, 0);
+
+        // TAB moves to the diff, where j/k walk hunks by their index.
+        press(&mut rt, Key::Tab);
+        assert_eq!(view(&rt).focus, GitWorkbenchFocus::Diff);
+        press(&mut rt, Key::Text("j".into()));
+        assert_eq!(
+            view(&rt).selected_hunk,
+            7,
+            "j selects the next hunk's index"
+        );
+        press(&mut rt, Key::Text("s".into()));
+        assert!(
+            git_cmds(&rt).contains(&GitWorkbenchCmd::StageHunk(7)),
+            "{:?}",
+            git_cmds(&rt)
+        );
+        press(&mut rt, Key::Text("k".into()));
+        assert_eq!(view(&rt).selected_hunk, 3);
+        press(&mut rt, Key::Text("x".into()));
+        assert!(git_cmds(&rt).contains(&GitWorkbenchCmd::RequestDiscardHunk(3)));
+        assert!(rt.find("git-prompt").is_some(), "discard asks first");
+        press(&mut rt, Key::Text("n".into()));
+        assert!(view(&rt).prompt.is_none(), "n cancels the discard");
+        press(&mut rt, Key::Escape);
+        assert_eq!(
+            view(&rt).focus,
+            GitWorkbenchFocus::List,
+            "esc leaves the diff"
+        );
+
+        // Help overlay.
+        press(&mut rt, Key::Text("?".into()));
+        settle(&mut rt);
+        assert!(rt.find("git-help").is_some(), "? shows every key");
+        press(&mut rt, Key::Escape);
+        settle(&mut rt);
+        assert!(!view(&rt).show_help, "esc closes the help first");
+        assert!(rt.find("git-help").is_none());
+
+        // Tabs by number, and remote operations by letter.
+        press(&mut rt, Key::Text("2".into()));
+        assert_eq!(view(&rt).tab, GitWorkbenchTab::Log);
+        press(&mut rt, Key::Text("1".into()));
+        for k in ["f", "F", "P", "r", "S", "U"] {
+            press(&mut rt, Key::Text(k.into()));
+        }
+        let cmds = git_cmds(&rt);
+        for want in [
+            GitWorkbenchCmd::SwitchTab(GitWorkbenchTab::Log),
+            GitWorkbenchCmd::Fetch,
+            GitWorkbenchCmd::Pull,
+            GitWorkbenchCmd::Push,
+            GitWorkbenchCmd::Refresh,
+            GitWorkbenchCmd::StageAll,
+            GitWorkbenchCmd::UnstageAll,
+        ] {
+            assert!(cmds.contains(&want), "{want:?} in {cmds:?}");
+        }
+
+        // `i` would enter insert mode in the buffer; unbound keys here do nothing.
+        type_text(&mut rt, "iwy");
+        press(&mut rt, Key::Delete);
+        assert_eq!(active_text(&rt), before, "keys never reach the buffer");
+        assert_eq!(host(&rt).workspace().mode(), Mode::Normal);
+
+        // Ctrl chords the workbench does not claim still reach the editor keymap.
+        press_mods(&mut rt, Key::Text("p".into()), ctrl());
+
+        press(&mut rt, Key::Escape);
+        settle(&mut rt);
+        assert!(
+            host(&rt).git_workbench().is_none(),
+            "esc closes the workbench"
+        );
+        assert!(rt.find("git-workbench").is_none());
+        assert!(rt.find("p1r0").is_some(), "the panes come back");
+    }
+
+    #[test]
+    fn git_composer_and_prompts_take_typing_and_ime() {
+        let mut rt = runtime(git_host());
+        settle(&mut rt);
+        let before = active_text(&rt);
+
+        press(&mut rt, Key::Text("c".into()));
+        settle(&mut rt);
+        assert!(rt.find("git-composer").is_some(), "c opens the composer");
+        assert!(rt.find("git-composer-scrim").is_some());
+        type_text(&mut rt, "feat: add");
+        rt.ime(Ime::Commit(" grün".into()));
+        rt.frame(1.0 / 60.0);
+        let c = view(&rt).composer.expect("composer");
+        assert_eq!(c.subject, "feat: add grün");
+        assert_eq!(c.staged_count, 1);
+        assert_eq!(text_of(&rt, "git-composer-counter"), "14/72");
+        press(&mut rt, Key::Backspace);
+        assert_eq!(view(&rt).composer.unwrap().subject, "feat: add grü");
+        press(&mut rt, Key::Enter);
+        assert!(
+            view(&rt).composer.unwrap().focus_body,
+            "enter moves to the body"
+        );
+        type_text(&mut rt, "why");
+        assert_eq!(view(&rt).composer.unwrap().body, "why");
+        rt.click("git-composer-amend");
+        rt.frame(1.0 / 60.0);
+        assert!(view(&rt).composer.unwrap().amend);
+        press_mods(&mut rt, Key::Enter, ctrl());
+        assert!(git_cmds(&rt).contains(&GitWorkbenchCmd::CommitSubmit));
+        assert!(view(&rt).composer.is_none(), "ctrl+enter commits");
+
+        // A new-branch prompt: spaces type as dashes.
+        press(&mut rt, Key::Text("b".into()));
+        settle(&mut rt);
+        assert!(rt.find("git-prompt-input").is_some());
+        type_text(&mut rt, "feature x");
+        let p = view(&rt).prompt.expect("prompt");
+        assert_eq!(p.kind, GitPromptKind::NewBranch);
+        assert_eq!(p.input, "feature-x");
+        press(&mut rt, Key::Enter);
+        assert!(git_cmds(&rt).contains(&GitWorkbenchCmd::PromptSubmit));
+        assert!(view(&rt).prompt.is_none());
+
+        // The file discard confirmation, answered with a click.
+        press(&mut rt, Key::Text("x".into()));
+        settle(&mut rt);
+        assert!(matches!(
+            view(&rt).prompt.map(|p| p.kind),
+            Some(GitPromptKind::ConfirmDiscard { is_hunk: false, .. })
+        ));
+        rt.click("git-prompt-confirm");
+        rt.frame(1.0 / 60.0);
+        assert!(git_cmds(&rt).contains(&GitWorkbenchCmd::ConfirmDiscard));
+
+        // IME text with no field open is dropped, not inserted into the buffer.
+        rt.ime(Ime::Commit("ß".into()));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(active_text(&rt), before);
+    }
+
+    #[test]
+    fn git_workbench_clicks_reach_the_host() {
+        let mut rt = runtime(git_host());
+        settle(&mut rt);
+        rt.click("git-file-2");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(view(&rt).selected_index, 2, "clicking a row selects it");
+        rt.click("git-stage-hunk-7");
+        rt.click("git-fetch");
+        rt.click("git-push");
+        // Discarding opens a modal confirmation over the workbench.
+        rt.click("git-discard-hunk-3");
+        rt.frame(1.0 / 60.0);
+        let cmds = git_cmds(&rt);
+        for want in [
+            GitWorkbenchCmd::SelectIndex(2),
+            GitWorkbenchCmd::StageHunk(7),
+            GitWorkbenchCmd::RequestDiscardHunk(3),
+            GitWorkbenchCmd::Fetch,
+            GitWorkbenchCmd::Push,
+        ] {
+            assert!(cmds.contains(&want), "{want:?} in {cmds:?}");
+        }
+        rt.click("git-prompt-cancel");
+        rt.frame(1.0 / 60.0);
+
+        rt.click("git-tab-branches");
+        settle(&mut rt);
+        assert_eq!(view(&rt).tab, GitWorkbenchTab::Branches);
+        assert!(
+            rt.find("git-current-0").is_some(),
+            "the current branch is marked"
+        );
+        assert!(
+            rt.find("git-checkout-0").is_none(),
+            "the current branch has no checkout"
+        );
+        press(&mut rt, Key::Text("j".into()));
+        settle(&mut rt);
+        rt.click("git-checkout-1");
+        rt.frame(1.0 / 60.0);
+        assert!(
+            git_cmds(&rt).contains(&GitWorkbenchCmd::CheckoutBranch("wave-6b".into())),
+            "{:?}",
+            git_cmds(&rt)
+        );
+
+        rt.click("git-tab-stashes");
+        settle(&mut rt);
+        rt.click("git-stash-pop-0");
+        rt.frame(1.0 / 60.0);
+        assert!(
+            git_cmds(&rt).contains(&GitWorkbenchCmd::StashPop(4)),
+            "stash commands carry the stash index"
+        );
+
+        rt.click("git-commit");
+        settle(&mut rt);
+        assert!(
+            rt.find("git-composer").is_some(),
+            "the strip's Commit opens the composer"
+        );
+        rt.click("git-composer-cancel");
+        settle(&mut rt);
+        assert!(rt.find("git-composer").is_none());
+        rt.click("git-close");
+        settle(&mut rt);
+        assert!(host(&rt).git_workbench().is_none());
+    }
+
+    fn settings_view(config: EditorConfig) -> SettingsView {
+        SettingsView {
+            rendered_mr: render_config_mr(&config),
+            config,
+            config_path: "~/.config/zeile/config.mr".into(),
+            mono_fonts: vec![
+                FontOption {
+                    family: "JetBrainsMono Nerd Font".into(),
+                    is_nerd_font: true,
+                    supports_ligatures: true,
+                },
+                FontOption {
+                    family: "Fira Code".into(),
+                    is_nerd_font: false,
+                    supports_ligatures: true,
+                },
+            ],
+            resolved_mono: "JetBrainsMono Nerd Font".into(),
+            resolved_ui: "Inter".into(),
+            nerd_font_active: true,
+            ..SettingsView::default()
+        }
+    }
+
+    fn settings_host(v: SettingsView) -> SimpleHost {
+        let mut ws = Workspace::new();
+        ws.open_document(doc_with_path(RUST, "main.rs"));
+        let mut host = SimpleHost::new(ws);
+        host.set_settings_view(Some(v));
+        host
+    }
+
+    fn studio(rt: &Runtime<UiState>) -> SettingsView {
+        host(rt)
+            .settings_view()
+            .cloned()
+            .expect("the studio is open")
+    }
+
+    #[test]
+    fn config_studio_lays_out_rail_canvas_and_preview() {
+        let mut rt = runtime(settings_host(settings_view(EditorConfig::default())));
+        settle(&mut rt);
+        for key in [
+            "settings-studio",
+            "settings-top",
+            "settings-live-pill",
+            "settings-search",
+            "settings-search-caret",
+            "settings-edit-source",
+            "settings-reset",
+            "settings-close",
+            "settings-rail",
+            "settings-tab-all",
+            "settings-tab-typography",
+            "settings-tab-source",
+            "settings-typography-preview",
+            "settings-font-badge",
+            "settings-sample-code",
+            "settings-nerd-glyphs",
+            "setting-theme",
+            "setting-ligatures",
+            "setting-toggle-ligatures",
+            "setting-stepper-font_size",
+            "setting-fonts-font_family",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} is laid out");
+        }
+        assert!(rt.find("p1r0").is_none(), "the canvas replaces the panes");
+        assert!(rt.find("settings-nerd-hint").is_none());
+        let [_, _, _, top_h] = rect_of(&rt, "settings-top");
+        assert!((top_h - 48.0).abs() < 0.5, "the top bar is 48pt: {top_h}");
+        let [_, _, rail_w, _] = rect_of(&rt, "settings-rail");
+        assert!((rail_w - 186.0).abs() < 1.0, "the rail is 186pt: {rail_w}");
+        let [_, _, col_w, _] = rect_of(&rt, "settings-column");
+        assert!(col_w <= 780.5, "the canvas column is capped: {col_w}");
+        assert_eq!(text_of(&rt, "settings-ligature-state"), "Ligatures ON");
+        assert_eq!(text_of(&rt, "settings-size-badge"), "14pt · 145%");
+        let [_, _, caret_w, _] = rect_of(&rt, "settings-search-caret");
+        assert!((caret_w - 1.5).abs() < 0.1, "a 1.5pt caret: {caret_w}");
+
+        // Without a Nerd Font the glyph strip becomes a hint.
+        let mut v = settings_view(EditorConfig::default());
+        v.nerd_font_active = false;
+        let mut rt = runtime(settings_host(v));
+        settle(&mut rt);
+        assert!(rt.find("settings-nerd-hint").is_some());
+        assert!(rt.find("settings-nerd-glyphs").is_none());
+    }
+
+    #[test]
+    fn config_studio_search_focus_and_toggles_own_the_keyboard() {
+        let mut rt = runtime(settings_host(settings_view(EditorConfig::default())));
+        settle(&mut rt);
+        let before = active_text(&rt);
+
+        type_text(&mut rt, "ligatures");
+        settle(&mut rt);
+        assert_eq!(studio(&rt).query, "ligatures");
+        assert_eq!(active_text(&rt), before, "typing searches, not edits");
+        assert!(rt.find("setting-ligatures").is_some());
+        assert!(rt.find("setting-theme").is_none(), "the query filters rows");
+        assert!(rt.find("settings-typography-preview").is_none());
+        assert!(rt.find("settings-result-count").is_some());
+
+        press(&mut rt, Key::Down);
+        assert_eq!(studio(&rt).focused_setting_id.as_deref(), Some("ligatures"));
+        press(&mut rt, Key::Text(" ".into()));
+        assert!(!studio(&rt).config.ligatures, "space toggles the setting");
+        assert!(
+            !host(&rt).view_prefs_ref().ligatures,
+            "the live prefs follow the config"
+        );
+        assert!(
+            studio(&rt).rendered_mr.contains("ligatures: false"),
+            "the Morrow source re-renders"
+        );
+
+        press(&mut rt, Key::Escape);
+        assert!(
+            studio(&rt).focused_setting_id.is_none(),
+            "esc returns to search"
+        );
+        press(&mut rt, Key::Escape);
+        assert!(studio(&rt).query.is_empty(), "esc clears the query");
+        // Committed IME text lands in the search box.
+        rt.ime(Ime::Commit("schrift".into()));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(studio(&rt).query, "schrift");
+        press_mods(&mut rt, Key::Text("u".into()), Mods::default());
+        assert_eq!(active_text(&rt), before);
+        press(&mut rt, Key::Escape);
+        press(&mut rt, Key::Escape);
+        settle(&mut rt);
+        assert!(host(&rt).settings_view().is_none(), "esc closes the studio");
+        assert!(rt.find("p1r0").is_some());
+    }
+
+    #[test]
+    fn config_studio_controls_step_choose_and_edit() {
+        let mut rt = runtime(settings_host(settings_view(EditorConfig::default())));
+        settle(&mut rt);
+        rt.click("setting-inc-font_size");
+        rt.frame(1.0 / 60.0);
+        rt.click("setting-inc-font_size");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(studio(&rt).config.font_size, 16);
+        assert!((host(&rt).view_prefs_ref().font_size - 16.0).abs() < f32::EPSILON);
+        settle(&mut rt);
+        assert_eq!(text_of(&rt, "settings-size-badge"), "16pt · 145%");
+        rt.click("setting-toggle-caret_glide");
+        rt.frame(1.0 / 60.0);
+        assert!(!studio(&rt).config.caret_glide);
+
+        rt.click("setting-font-font_family-1");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(studio(&rt).config.font_family, "Fira Code");
+        assert_eq!(host(&rt).view_prefs_ref().mono_family, "Fira Code");
+
+        // Search narrows to one row; arrows focus it; its stepper steps in its own units.
+        type_text(&mut rt, "line height");
+        press(&mut rt, Key::Down);
+        settle(&mut rt);
+        assert_eq!(
+            studio(&rt).focused_setting_id.as_deref(),
+            Some("line_height_pct")
+        );
+        rt.click("setting-dec-line_height_pct");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            studio(&rt).config.line_height_pct,
+            140,
+            "line height steps by 5"
+        );
+        assert!(
+            host_cmds(&rt).contains(&UiCommand::Settings(SettingsCmd::Step {
+                id: "line_height_pct".into(),
+                delta: -5,
+            })),
+            "Step carries the delta in the setting's units"
+        );
+        press(&mut rt, Key::Escape);
+        press(&mut rt, Key::Escape);
+        assert!(studio(&rt).query.is_empty());
+
+        // The text control: begin, type, save.
+        rt.click("settings-tab-workbench");
+        settle(&mut rt);
+        rt.click("setting-agent_command");
+        rt.frame(1.0 / 60.0);
+        rt.click("setting-text-agent_command");
+        settle(&mut rt);
+        assert_eq!(
+            studio(&rt).editing_text_id.as_deref(),
+            Some("agent_command")
+        );
+        assert!(rt.find("setting-draft-agent_command").is_some());
+        press_mods(&mut rt, Key::Text("u".into()), ctrl());
+        type_text(&mut rt, "codex exec");
+        assert_eq!(studio(&rt).text_draft, "codex exec");
+        press(&mut rt, Key::Enter);
+        assert!(studio(&rt).editing_text_id.is_none());
+        assert!(
+            studio(&rt).rendered_mr.contains("\"codex\", \"exec\""),
+            "{}",
+            studio(&rt).rendered_mr
+        );
+
+        // Rail tabs and the Morrow source.
+        rt.click("settings-tab-source");
+        settle(&mut rt);
+        assert_eq!(studio(&rt).tab, SettingsCategoryTab::MorrowSource);
+        assert!(rt.find("settings-source").is_some());
+        assert!(rt.find("settings-source-code").is_some());
+        rt.click("settings-reset");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(studio(&rt).config, EditorConfig::default());
+        rt.click("settings-close");
+        settle(&mut rt);
+        assert!(host(&rt).settings_view().is_none());
+    }
+
+    #[test]
+    fn config_studio_marks_hand_written_sources() {
+        let mut v = settings_view(EditorConfig::default());
+        v.is_handwritten_source = true;
+        let mut rt = runtime(settings_host(v));
+        settle(&mut rt);
+        assert!(rt.find("settings-handwritten-banner").is_some());
+    }
+
+    #[test]
+    fn chrome_buttons_open_git_and_settings() {
+        let mut ws = Workspace::new();
+        ws.open_document(doc_with_path(RUST, "main.rs"));
+        let mut host = SimpleHost::new(ws);
+        host.set_branch("main", false);
+        let mut rt = runtime(host);
+        for key in ["btn-git", "btn-settings", "project-branch-button"] {
+            assert!(rt.find(key).is_some(), "{key} is laid out");
+        }
+        rt.click("btn-settings");
+        settle(&mut rt);
+        assert!(
+            host_cmds(&rt).contains(&UiCommand::RunCommand(CommandId::OpenSettings)),
+            "{:?}",
+            host_cmds(&rt)
+        );
+        assert!(rt.find("settings-studio").is_some(), "the studio opens");
+        rt.click("settings-close");
+        settle(&mut rt);
+
+        rt.click("project-branch-button");
+        settle(&mut rt);
+        assert!(host_cmds(&rt).contains(&UiCommand::RunCommand(CommandId::OpenGitWorkbench)));
+        assert!(
+            rt.find("git-workbench").is_some(),
+            "the branch badge opens Git"
+        );
+        let git_cmds_before = host_cmds(&rt).len();
+        rt.click("btn-git");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            host_cmds(&rt).len(),
+            git_cmds_before + 1,
+            "btn-git reaches the host"
+        );
+    }
+
+    #[test]
+    fn the_palette_lists_the_settings_prefix() {
+        let mut host = SimpleHost::new(Workspace::with_text(RUST));
+        host.set_overlay(Some(UiOverlay::Picker(PickerOverlay {
+            kind: PickerKind::Commands,
+            title: "Command palette".into(),
+            query: String::new(),
+            rows: Vec::new(),
+            selected: 0,
+            status: String::new(),
+            preview: None,
+        })));
+        let mut rt = runtime(host);
+        settle(&mut rt);
+        let [px, py, pw, ph] = rect_of(&rt, "palette-prefixes");
+        let inside = |r: [f32; 4]| {
+            r[0] >= px - 0.5
+                && r[1] >= py - 0.5
+                && r[0] + r[2] <= px + pw + 0.5
+                && r[1] + r[3] <= py + ph + 0.5
+        };
+        let texts: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| inside(e.rect))
+            .filter_map(|e| e.text)
+            .collect();
+        assert!(texts.iter().any(|t| t == ","), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "settings"), "{texts:?}");
+    }
+
+    #[test]
+    fn code_font_features_toggle_calt_and_liga() {
+        assert_eq!(code_font_features(true), [(*b"calt", 1), (*b"liga", 1)]);
+        assert_eq!(code_font_features(false), [(*b"calt", 0), (*b"liga", 0)]);
+    }
+
+    fn row_h(rt: &Runtime<UiState>) -> f32 {
+        rect_of(rt, "p1r1")[3]
+    }
+
+    #[test]
+    fn font_size_and_line_height_scale_code_rows() {
+        let mut ws = Workspace::new();
+        ws.open_document(doc_with_path(RUST, "main.rs"));
+        let mut rt = runtime(SimpleHost::new(ws));
+        rt.frame(2.0 / 60.0);
+        assert!(
+            (row_h(&rt) - 20.0).abs() < 0.5,
+            "14pt at 145% is 20pt: {}",
+            row_h(&rt)
+        );
+
+        let mut ws = Workspace::new();
+        ws.open_document(doc_with_path(RUST, "main.rs"));
+        let mut host = SimpleHost::new(ws);
+        host.set_view_prefs(ViewPrefs {
+            font_size: 20.0,
+            line_height_pct: 160,
+            ..ViewPrefs::default()
+        });
+        let mut rt = runtime(host);
+        rt.frame(2.0 / 60.0);
+        assert!(
+            (row_h(&rt) - 32.0).abs() < 0.5,
+            "20pt at 160% is 32pt: {}",
+            row_h(&rt)
+        );
+
+        // Live: the studio's stepper resizes rows on the next frame.
+        let mut ws = Workspace::new();
+        ws.open_document(doc_with_path(RUST, "main.rs"));
+        let mut rt = runtime(SimpleHost::new(ws));
+        rt.click("btn-settings");
+        settle(&mut rt);
+        for _ in 0..4 {
+            rt.click("setting-inc-font_size");
+            rt.frame(1.0 / 60.0);
+        }
+        rt.click("settings-close");
+        settle(&mut rt);
+        // 18pt at 145% rounds to 26pt.
+        assert!((row_h(&rt) - 26.0).abs() < 0.5, "{}", row_h(&rt));
+    }
+
+    #[test]
+    fn code_rows_hit_test_exactly_at_a_larger_size() {
+        let mut ws = Workspace::new();
+        ws.open_document(doc_with_path(RUST, "main.rs"));
+        let mut host = SimpleHost::new(ws);
+        host.set_view_prefs(ViewPrefs {
+            font_size: 22.0,
+            ..ViewPrefs::default()
+        });
+        let mut rt = runtime(host);
+        rt.frame(2.0 / 60.0);
+        let [x, y, _, h] = rect_of(&rt, "row-txt-1-1");
+        // `    let answer = 42;`: column 17 is the `=`.
+        let col_w = 22.0 * 0.6;
+        rt.pointer_down(x + col_w * 17.4, y + h / 2.0);
+        rt.pointer_up(x + col_w * 17.4, y + h / 2.0);
+        rt.frame(3.0 / 60.0);
+        rt.frame(4.0 / 60.0);
+        let line_start = RUST.find("    let").unwrap();
+        let at = super::last_click(&rt).expect("click");
+        assert!(
+            (line_start + 16..=line_start + 18).contains(&at),
+            "{at} vs {}",
+            line_start + 17
+        );
+    }
+
+    #[test]
+    fn font_families_reach_rune_at_launch_and_live() {
+        let mut ws = Workspace::new();
+        ws.open_document(doc_with_path(RUST, "main.rs"));
+        let rt = runtime(SimpleHost::new(ws));
+        assert_eq!(
+            rt.font_families(),
+            ("Inter", "ui-monospace"),
+            "defaults keep Rune's own families"
+        );
+
+        let mut ws = Workspace::new();
+        ws.open_document(doc_with_path(RUST, "main.rs"));
+        let mut host = SimpleHost::new(ws);
+        host.set_view_prefs(ViewPrefs {
+            mono_family: "JetBrainsMono Nerd Font".into(),
+            ui_family: "IBM Plex Sans".into(),
+            ..ViewPrefs::default()
+        });
+        let rt = runtime(host);
+        assert_eq!(
+            rt.font_families(),
+            (
+                "\"IBM Plex Sans\", Inter",
+                "\"JetBrainsMono Nerd Font\", ui-monospace"
+            ),
+            "launch families come from the prefs"
+        );
+
+        // A family picked in the studio reaches Rune on the next poll.
+        let mut ws = Workspace::new();
+        ws.open_document(doc_with_path(RUST, "main.rs"));
+        let mut v = settings_view(EditorConfig::default());
+        v.resolved_mono = String::new();
+        let mut rt = runtime(settings_host(v));
+        settle(&mut rt);
+        rt.click("setting-font-font_family-1");
+        settle(&mut rt);
+        assert_eq!(rt.font_families().1, "\"Fira Code\", ui-monospace");
+        rt.click("setting-font-font_family-auto");
+        settle(&mut rt);
+        assert_eq!(
+            rt.font_families().1,
+            "ui-monospace",
+            "auto restores the default"
+        );
+    }
+}

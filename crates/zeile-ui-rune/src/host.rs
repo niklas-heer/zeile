@@ -12,7 +12,10 @@ use zeile_core::{
     Workspace,
 };
 use zeile_display::{BufferDecorations, RulerMark, RulerSources, StyledRun, collect_ruler_marks};
-use zeile_protocol::{Action, EditorConfig, UiDocument, UiToast};
+use zeile_protocol::{
+    Action, EditorConfig, FONT_FAMILY_AUTO, MAX_FONT_SIZE, MAX_LINE_HEIGHT_PCT, MIN_FONT_SIZE,
+    MIN_LINE_HEIGHT_PCT, SettingCategory, UiDocument, UiToast,
+};
 
 use crate::terminal::{AgentFollowBanner, TerminalDrawer};
 use crate::theme::ThemePalette;
@@ -124,6 +127,20 @@ pub trait EditorHost: std::any::Any {
 
     /// The start page, shown in place of the panes while it is open.
     fn start_page(&self) -> Option<&StartPage> {
+        None
+    }
+
+    /// The full-canvas Git Workbench, shown in place of the panes and sidebar while open.
+    /// While it is open (and no overlay is), keys become [`UiCommand::Git`] commands and
+    /// never reach [`Self::handle_key`].
+    fn git_workbench(&self) -> Option<&GitWorkbenchView> {
+        None
+    }
+
+    /// The full-canvas Config Studio, shown in place of the panes and sidebar while open.
+    /// While it is open (and no overlay is), keys become [`UiCommand::Settings`] commands
+    /// and never reach [`Self::handle_key`].
+    fn settings_view(&self) -> Option<&SettingsView> {
         None
     }
 
@@ -347,6 +364,10 @@ pub enum UiCommand {
     NewNote,
     StartTour,
     CloseStartPage,
+    /// An action in the Git Workbench.
+    Git(GitWorkbenchCmd),
+    /// An action in the Config Studio.
+    Settings(SettingsCmd),
 }
 
 /// Information for the top and bottom bars.
@@ -399,8 +420,22 @@ pub struct BufferTab {
     pub active: bool,
 }
 
+/// The monospace family used when no coding font is known (Rune's system monospace slot).
+pub const FALLBACK_MONO_FAMILY: &str = "ui-monospace";
+
+/// The interface family used when no UI font is known. Zeile draws it with Rune's bundled
+/// Inter ([`BUNDLED_UI_FAMILY`]), so the interface never falls back to an arbitrary face.
+pub const FALLBACK_UI_FAMILY: &str = "system-ui";
+
+/// The interface face Rune bundles, and the one its sans slot holds at launch.
+pub const BUNDLED_UI_FAMILY: &str = "Inter";
+
 /// Editor preferences the canvas reads every frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The typography fields hold resolved values: the host turns `font_family: "auto"` into an
+/// installed family (or [`FALLBACK_MONO_FAMILY`]) before handing them over, and reports in
+/// [`Self::nerd_font_active`] whether that family really is an installed Nerd Font.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ViewPrefs {
     /// Line numbers count from the caret line.
     pub relative_numbers: bool,
@@ -412,21 +447,33 @@ pub struct ViewPrefs {
     pub whichkey_delay_ms: u32,
     /// Show Morrow plugin timings in the status line.
     pub dev_stats: bool,
+    /// The resolved code font family, e.g. `JetBrainsMono Nerd Font` or `ui-monospace`.
+    pub mono_family: String,
+    /// The resolved interface font family, e.g. `Inter` or `system-ui`.
+    pub ui_family: String,
+    /// Code font size in points (drawn clamped to `10.0..=28.0`).
+    pub font_size: f32,
+    /// Code row height as a percentage of the font size (drawn clamped to `115..=200`).
+    pub line_height_pct: u32,
+    /// OpenType programming ligatures (`calt`, `liga`) in code.
+    pub ligatures: bool,
+    /// The user prefers Nerd Fonts and their icon glyphs.
+    pub nerd_font: bool,
+    /// [`Self::mono_family`] is an installed Nerd Font, so its icon glyphs draw.
+    pub nerd_font_active: bool,
 }
 
 impl Default for ViewPrefs {
+    /// The preferences of [`EditorConfig::default`].
     fn default() -> Self {
-        Self {
-            relative_numbers: false,
-            indent_guides: true,
-            caret_glide: true,
-            whichkey_delay_ms: 200,
-            dev_stats: false,
-        }
+        Self::from(&EditorConfig::default())
     }
 }
 
 impl From<&EditorConfig> for ViewPrefs {
+    /// Preferences straight from a config. `"auto"` families become the fallbacks and
+    /// [`Self::nerd_font_active`] is false: a host that discovers installed fonts overrides
+    /// [`Self::mono_family`], [`Self::ui_family`], and [`Self::nerd_font_active`].
     fn from(c: &EditorConfig) -> Self {
         Self {
             relative_numbers: c.relative_numbers,
@@ -434,7 +481,102 @@ impl From<&EditorConfig> for ViewPrefs {
             caret_glide: c.caret_glide,
             whichkey_delay_ms: c.whichkey_delay_ms,
             dev_stats: c.dev_stats,
+            mono_family: configured_family(&c.font_family, FALLBACK_MONO_FAMILY),
+            ui_family: configured_family(&c.ui_font_family, FALLBACK_UI_FAMILY),
+            font_size: c.clamped_font_size(),
+            line_height_pct: c
+                .line_height_pct
+                .clamp(MIN_LINE_HEIGHT_PCT, MAX_LINE_HEIGHT_PCT),
+            ligatures: c.ligatures,
+            nerd_font: c.nerd_font,
+            nerd_font_active: false,
         }
+    }
+}
+
+/// `configured` trimmed, or `fallback` for `"auto"` and empty.
+fn configured_family(configured: &str, fallback: &str) -> String {
+    let c = configured.trim();
+    if c.is_empty() || c.eq_ignore_ascii_case(FONT_FAMILY_AUTO) {
+        fallback.to_owned()
+    } else {
+        c.to_owned()
+    }
+}
+
+/// `family` as one quoted entry of a CSS family list.
+fn css_family(family: &str) -> String {
+    let clean: String = family
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\\' | ',' | ';') && !c.is_control())
+        .collect();
+    format!("\"{}\"", clean.trim())
+}
+
+/// Whether `family` names no particular font (empty, `auto`, or a fallback slot name).
+fn is_generic(family: &str, fallback: &str) -> bool {
+    let f = family.trim();
+    f.is_empty() || f.eq_ignore_ascii_case(FONT_FAMILY_AUTO) || f.eq_ignore_ascii_case(fallback)
+}
+
+impl ViewPrefs {
+    /// The code font size in points, clamped to `10.0..=28.0` (14 when not a number).
+    #[must_use]
+    pub fn code_font_size(&self) -> f32 {
+        if self.font_size.is_finite() {
+            self.font_size
+                .clamp(MIN_FONT_SIZE as f32, MAX_FONT_SIZE as f32)
+        } else {
+            14.0
+        }
+    }
+
+    /// The code line height as a factor of the font size, `1.15..=2.0`.
+    #[must_use]
+    pub fn line_height_factor(&self) -> f32 {
+        self.line_height_pct
+            .clamp(MIN_LINE_HEIGHT_PCT, MAX_LINE_HEIGHT_PCT) as f32
+            / 100.0
+    }
+
+    /// The height of one code row in whole points, so rows land on pixel boundaries at every
+    /// scale: 20 at 14pt and 145%.
+    #[must_use]
+    pub fn row_height(&self) -> f32 {
+        let size = self.code_font_size();
+        (size * self.line_height_factor())
+            .round()
+            .max(size.ceil() + 2.0)
+    }
+
+    /// The `(sans, mono)` CSS family lists for Rune's font slots, as
+    /// `Tx::set_font_families` takes them. A named family keeps a fallback behind it, so an
+    /// uninstalled name still draws: the bundled Inter for the interface, the system
+    /// monospace for code. The fallbacks themselves map to exactly what Rune starts with.
+    #[must_use]
+    pub fn font_families(&self) -> (String, String) {
+        let sans = if is_generic(&self.ui_family, FALLBACK_UI_FAMILY)
+            || self
+                .ui_family
+                .trim()
+                .eq_ignore_ascii_case(BUNDLED_UI_FAMILY)
+        {
+            BUNDLED_UI_FAMILY.to_owned()
+        } else {
+            format!("{}, {BUNDLED_UI_FAMILY}", css_family(&self.ui_family))
+        };
+        let mono = if is_generic(&self.mono_family, FALLBACK_MONO_FAMILY) {
+            FALLBACK_MONO_FAMILY.to_owned()
+        } else {
+            format!("{}, {FALLBACK_MONO_FAMILY}", css_family(&self.mono_family))
+        };
+        (sans, mono)
+    }
+
+    /// Whether Nerd Font icon glyphs can draw: the user wants them and the code font has them.
+    #[must_use]
+    pub fn nerd_glyphs(&self) -> bool {
+        self.nerd_font && self.nerd_font_active
     }
 }
 
@@ -699,4 +841,442 @@ impl Default for LaunchSpec {
             rune_args: None,
         }
     }
+}
+
+// ----- Git Workbench ----------------------------------------------------------------------
+
+/// The Git Workbench's tabs, in display order (`1`..`4` switch to them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum GitWorkbenchTab {
+    #[default]
+    Status,
+    Log,
+    Branches,
+    Stashes,
+}
+
+impl GitWorkbenchTab {
+    /// Every tab in display order.
+    pub const ALL: [Self; 4] = [Self::Status, Self::Log, Self::Branches, Self::Stashes];
+
+    /// The tab's title.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Status => "Status",
+            Self::Log => "Log",
+            Self::Branches => "Branches",
+            Self::Stashes => "Stashes",
+        }
+    }
+
+    /// The digit key that switches to the tab.
+    #[must_use]
+    pub const fn key(self) -> char {
+        match self {
+            Self::Status => '1',
+            Self::Log => '2',
+            Self::Branches => '3',
+            Self::Stashes => '4',
+        }
+    }
+}
+
+/// Which half of the Git Workbench takes `j`/`k` and the stage keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum GitWorkbenchFocus {
+    /// The file, commit, branch, or stash list on the left.
+    #[default]
+    List,
+    /// The hunks of the diff on the right.
+    Diff,
+}
+
+/// The kind of one diff line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum GitDiffLineKind {
+    #[default]
+    Context,
+    Added,
+    Removed,
+    /// A `\ No newline at end of file` style note inside a hunk.
+    Header,
+}
+
+/// One line of a diff hunk.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitDiffLine {
+    pub kind: GitDiffLineKind,
+    /// One-based line number on the old side (`None` for added lines).
+    pub old_line: Option<u32>,
+    /// One-based line number on the new side (`None` for removed lines).
+    pub new_line: Option<u32>,
+    /// The line without its `+`, `-`, or space marker.
+    pub text: String,
+}
+
+/// One hunk of the selected file's diff.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitDiffHunkView {
+    /// Index of the hunk in the file diff, as stage and discard commands name it.
+    pub index: usize,
+    /// The `@@ -a,b +c,d @@ context` header.
+    pub header: String,
+    pub added: usize,
+    pub removed: usize,
+    pub lines: Vec<GitDiffLine>,
+}
+
+/// Where a file sits in `git status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PartialOrd, Ord)]
+pub enum GitSectionKind {
+    Staged,
+    #[default]
+    Unstaged,
+    Untracked,
+    Conflicted,
+}
+
+impl GitSectionKind {
+    /// Sections in display order.
+    pub const ALL: [Self; 4] = [
+        Self::Conflicted,
+        Self::Staged,
+        Self::Unstaged,
+        Self::Untracked,
+    ];
+
+    /// The section heading.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Staged => "STAGED",
+            Self::Unstaged => "UNSTAGED",
+            Self::Untracked => "UNTRACKED",
+            Self::Conflicted => "CONFLICTED",
+        }
+    }
+}
+
+/// One changed file in the Status tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitStatusItem {
+    /// Path relative to the repository root.
+    pub path: String,
+    /// The short status code: `M`, `A`, `D`, `R`, `?`, `U`.
+    pub status: String,
+    pub section: GitSectionKind,
+    /// Lines added and removed, when known.
+    pub added: Option<usize>,
+    pub removed: Option<usize>,
+}
+
+/// One branch in the Branches tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitBranchView {
+    pub name: String,
+    pub is_current: bool,
+    pub is_remote: bool,
+    pub ahead: u32,
+    pub behind: u32,
+    /// Subject of the branch tip.
+    pub subject: String,
+}
+
+/// One commit in the Log tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitLogView {
+    pub sha: String,
+    pub short_sha: String,
+    /// The `git log --graph` rails before the commit, e.g. `* ` or `| * `.
+    pub graph: String,
+    pub author: String,
+    /// e.g. `3 hours ago`.
+    pub relative_time: String,
+    /// Branch and tag names pointing at the commit, e.g. `HEAD -> main`, `tag: v0.5.0`.
+    pub refs: Vec<String>,
+    pub subject: String,
+}
+
+/// One stash in the Stashes tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitStashView {
+    pub index: usize,
+    /// e.g. `stash@{0}`.
+    pub selector: String,
+    pub branch: String,
+    pub message: String,
+}
+
+/// The commit composer, open over the workbench.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitCommitComposer {
+    pub subject: String,
+    pub body: String,
+    /// Amend the last commit instead of creating a new one.
+    pub amend: bool,
+    /// Typing goes to the body (otherwise to the subject).
+    pub focus_body: bool,
+    /// Files staged for the commit.
+    pub staged_count: usize,
+}
+
+impl GitCommitComposer {
+    /// The longest subject line that reads well in `git log --oneline`.
+    pub const SUBJECT_LIMIT: usize = 72;
+
+    /// Characters in the subject line.
+    #[must_use]
+    pub fn subject_len(&self) -> usize {
+        self.subject.chars().count()
+    }
+
+    /// Whether Commit may run: a subject (or amending, which keeps the old message).
+    #[must_use]
+    pub fn can_submit(&self) -> bool {
+        self.amend || !self.subject.trim().is_empty()
+    }
+}
+
+/// What a Git Workbench prompt asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitPromptKind {
+    /// The name of a new branch to create and check out.
+    NewBranch,
+    /// An optional message for `git stash push`.
+    StashMessage,
+    /// Confirm discarding changes to a file or one hunk of it.
+    ConfirmDiscard { label: String, is_hunk: bool },
+}
+
+/// A small prompt open over the workbench.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitPromptState {
+    pub kind: GitPromptKind,
+    /// The text typed so far (unused by [`GitPromptKind::ConfirmDiscard`]).
+    pub input: String,
+}
+
+/// Everything the Git Workbench shows. The host builds it from its Git worker; the adapter
+/// never runs Git itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitWorkbenchView {
+    /// The checked-out branch, or a detached `HEAD` description.
+    pub branch: String,
+    /// The upstream, e.g. `origin/main`.
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub head_short: String,
+    pub head_subject: String,
+    /// A running Git operation, e.g. `Pushing…`.
+    pub busy: Option<String>,
+    pub tab: GitWorkbenchTab,
+    pub focus: GitWorkbenchFocus,
+    /// Changed files in display order (see [`GitSectionKind::ALL`]).
+    pub status_items: Vec<GitStatusItem>,
+    /// The selected row of the active tab's list.
+    pub selected_index: usize,
+    /// The selected hunk of the diff.
+    pub selected_hunk: usize,
+    /// What the diff shows, e.g. `src/main.rs` or `a1b2c3d Fix the parser`.
+    pub diff_title: String,
+    /// The diff is of the staged version (hunks unstage instead of stage).
+    pub diff_staged: bool,
+    /// The selected file is binary: there are no hunks to show.
+    pub diff_binary: bool,
+    pub diff_hunks: Vec<GitDiffHunkView>,
+    pub branches: Vec<GitBranchView>,
+    pub log: Vec<GitLogView>,
+    pub stashes: Vec<GitStashView>,
+    pub composer: Option<GitCommitComposer>,
+    pub prompt: Option<GitPromptState>,
+    /// The full keycap overlay.
+    pub show_help: bool,
+}
+
+impl GitWorkbenchView {
+    /// Rows in the active tab's list.
+    #[must_use]
+    pub fn list_len(&self) -> usize {
+        match self.tab {
+            GitWorkbenchTab::Status => self.status_items.len(),
+            GitWorkbenchTab::Log => self.log.len(),
+            GitWorkbenchTab::Branches => self.branches.len(),
+            GitWorkbenchTab::Stashes => self.stashes.len(),
+        }
+    }
+
+    /// The selected changed file, on the Status tab.
+    #[must_use]
+    pub fn selected_status(&self) -> Option<&GitStatusItem> {
+        (self.tab == GitWorkbenchTab::Status)
+            .then(|| self.status_items.get(self.selected_index))
+            .flatten()
+    }
+
+    /// The selected branch, on the Branches tab.
+    #[must_use]
+    pub fn selected_branch(&self) -> Option<&GitBranchView> {
+        (self.tab == GitWorkbenchTab::Branches)
+            .then(|| self.branches.get(self.selected_index))
+            .flatten()
+    }
+
+    /// The selected stash, on the Stashes tab.
+    #[must_use]
+    pub fn selected_stash(&self) -> Option<&GitStashView> {
+        (self.tab == GitWorkbenchTab::Stashes)
+            .then(|| self.stashes.get(self.selected_index))
+            .flatten()
+    }
+
+    /// Files staged for the next commit.
+    #[must_use]
+    pub fn staged_count(&self) -> usize {
+        self.status_items
+            .iter()
+            .filter(|i| i.section == GitSectionKind::Staged)
+            .count()
+    }
+}
+
+/// Git Workbench actions. Text fields are replaced whole (`ComposerSubject`, `PromptInput`):
+/// the adapter edits a copy of the shown text and sends the result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitWorkbenchCmd {
+    Close,
+    SwitchTab(GitWorkbenchTab),
+    SetFocus(GitWorkbenchFocus),
+    /// Select row `n` of the active tab's list.
+    SelectIndex(usize),
+    SelectHunk(usize),
+    /// Move the list selection by this many rows.
+    Move(i32),
+    StageSelected,
+    UnstageSelected,
+    StageAll,
+    UnstageAll,
+    StageHunk(usize),
+    UnstageHunk(usize),
+    /// Ask to discard the selected file's changes (opens a confirm prompt).
+    RequestDiscard,
+    /// Ask to discard hunk `n` of the selected file (opens a confirm prompt).
+    RequestDiscardHunk(usize),
+    /// Discard what the open confirm prompt names.
+    ConfirmDiscard,
+    OpenSelectedInEditor,
+    OpenCommitComposer,
+    ToggleAmend,
+    CommitSubmit,
+    CommitCancel,
+    /// Move typing to the composer's body (`true`) or subject (`false`).
+    ComposerFocusBody(bool),
+    /// Replace the composer's subject line.
+    ComposerSubject(String),
+    /// Replace the composer's body.
+    ComposerBody(String),
+    Fetch,
+    Pull,
+    Push,
+    OpenNewBranch,
+    CheckoutBranch(String),
+    DeleteBranch(String),
+    OpenStashPush,
+    StashApply(usize),
+    StashPop(usize),
+    StashDrop(usize),
+    /// Replace the open prompt's input.
+    PromptInput(String),
+    PromptSubmit,
+    PromptCancel,
+    ToggleHelp,
+    Refresh,
+}
+
+// ----- Config Studio ----------------------------------------------------------------------
+
+/// An installed font family the Config Studio offers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FontOption {
+    pub family: String,
+    pub is_nerd_font: bool,
+    pub supports_ligatures: bool,
+}
+
+/// The Config Studio's left rail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SettingsCategoryTab {
+    /// Every setting.
+    #[default]
+    All,
+    Category(SettingCategory),
+    /// The rendered `config.mr` source.
+    MorrowSource,
+}
+
+/// Everything the Config Studio shows.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SettingsView {
+    /// The search box.
+    pub query: String,
+    pub tab: SettingsCategoryTab,
+    /// The live config the controls show.
+    pub config: EditorConfig,
+    /// `config` rendered as `config.mr` source.
+    pub rendered_mr: String,
+    /// Where the config lives, e.g. `~/.config/zeile/config.mr`.
+    pub config_path: String,
+    /// The file on disk is hand-written: saving backs it up to `config.mr.bak` first.
+    pub is_handwritten_source: bool,
+    /// Installed monospace families for the code font picker.
+    pub mono_fonts: Vec<FontOption>,
+    /// Installed proportional families for the interface font picker.
+    pub ui_fonts: Vec<FontOption>,
+    /// What `font_family` resolves to right now.
+    pub resolved_mono: String,
+    /// What `ui_font_family` resolves to right now.
+    pub resolved_ui: String,
+    /// [`Self::resolved_mono`] is an installed Nerd Font.
+    pub nerd_font_active: bool,
+    /// The text setting being edited, if any.
+    pub editing_text_id: Option<String>,
+    /// The edited text so far.
+    pub text_draft: String,
+    /// The setting the keyboard is on; `None` while typing goes to the search box.
+    pub focused_setting_id: Option<String>,
+}
+
+/// Config Studio actions. Text is replaced whole (`QueryInput`, `TextDraftInput`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsCmd {
+    Close,
+    SetTab(SettingsCategoryTab),
+    /// Replace the search query.
+    QueryInput(String),
+    /// Flip an on/off setting.
+    Toggle(String),
+    /// Change a stepper by `delta` in the setting's own units (one press moves it by the
+    /// control's `step`, e.g. `1` for `font_size`, `5` for `line_height_pct`).
+    Step {
+        id: String,
+        delta: i64,
+    },
+    /// Set a choice, font, or theme setting.
+    SetString {
+        id: String,
+        value: String,
+    },
+    /// Start editing a text setting (its value becomes the draft).
+    BeginTextEdit(String),
+    /// Replace the text draft.
+    TextDraftInput(String),
+    CommitTextEdit,
+    CancelTextEdit,
+    /// Put the keyboard on a setting, or back on the search box with `None`.
+    FocusSetting(Option<String>),
+    OpenThemePicker,
+    /// Open `config.mr` in an editor pane.
+    OpenConfigSource,
+    ResetDefaults,
 }

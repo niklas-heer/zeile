@@ -129,12 +129,13 @@ fn list_row(t: &Theme, key: String, selected: bool, index: usize) -> El {
 }
 
 /// The prefix hints under the palette's query: one keystroke switches what it searches.
-const PREFIXES: [(&str, &str); 5] = [
+const PREFIXES: [(&str, &str); 6] = [
     (">", "commands"),
     ("@", "symbols"),
     ("#", "grep"),
     (":", "line"),
     ("?", "keys"),
+    (",", "settings"),
 ];
 
 fn prefix_hints(t: &Theme) -> El {
@@ -168,7 +169,7 @@ fn match_spans(t: &Theme, label: &str, matched: &[(usize, usize)]) -> Vec<Span> 
 
 /// The unified palette: files, commands, and buffers behind one query, with a live
 /// preview beside the list in wide windows.
-fn picker(t: &Theme, p: &PickerOverlay, window_w: f32) -> El {
+fn picker(t: &Theme, p: &PickerOverlay, window_w: f32, features: CodeFeatures) -> El {
     let prompt = match p.kind {
         PickerKind::Files => "files",
         PickerKind::Commands => ">",
@@ -243,14 +244,18 @@ fn picker(t: &Theme, p: &PickerOverlay, window_w: f32) -> El {
     let mut card = panel_card(t, "picker-card", width).child(header);
     let body = row().w_full().gap(10.0).items_start().child(list);
     card = card.child(match preview {
-        Some(pv) => body.child(preview_pane(t, pv)),
+        Some(pv) => body.child(preview_pane(t, pv, features)),
         None => body,
     });
     scrim(t, "overlay-picker", true).pt(84.0).child(card)
 }
 
-/// The live, syntax-highlighted preview of the selected palette row.
-fn preview_pane(t: &Theme, pv: &PalettePreview) -> El {
+/// The OpenType features of code text ([`crate::metrics::code_font_features`]).
+type CodeFeatures = [([u8; 4], u16); 2];
+
+/// The live, syntax-highlighted preview of the selected palette row, in the code font with
+/// its ligatures.
+fn preview_pane(t: &Theme, pv: &PalettePreview, features: CodeFeatures) -> El {
     let mut lines = col().w_full().min_w(0.0).gap(0.0);
     for (i, l) in pv.lines.iter().take(28).enumerate() {
         let focus = pv.focus == Some(i);
@@ -280,13 +285,16 @@ fn preview_pane(t: &Theme, pv: &PalettePreview) -> El {
                         .align(rune::Align::End),
                 )
                 .child(
-                    text(l.text.clone())
-                        .font(TextStyle::new(12.0, 400.0).mono())
-                        .color(t.text)
-                        .spans(spans)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .nowrap(),
+                    crate::metrics::apply_code_ligatures(
+                        text(l.text.clone()).font(TextStyle::new(12.0, 400.0).mono()),
+                        l.text.len(),
+                        features[0].1 != 0,
+                    )
+                    .color(t.text)
+                    .spans(spans)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .nowrap(),
                 ),
         );
     }
@@ -813,7 +821,7 @@ pub(crate) fn render_overlay(
     cx: &mut Cx<UiState>,
 ) -> El {
     match overlay {
-        UiOverlay::Picker(p) => picker(t, p, cx.window_size().0),
+        UiOverlay::Picker(p) => picker(t, p, cx.window_size().0, s.metrics().features()),
         UiOverlay::Search(q) => search(t, q),
         UiOverlay::Hover(h) => hover(s, t, h, cx),
         UiOverlay::Completion(c) => completion(s, t, c, cx),

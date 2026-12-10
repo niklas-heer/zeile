@@ -14,8 +14,8 @@ use crate::graph::{GRAPH_PLUGIN, graph_pane};
 use crate::host::{BufferTab, UiCommand};
 use crate::icons;
 use crate::metrics::{
-    CHAR_W, CODE_FONT, CRUMB_H, FOLD_W, GUTTER_W, LINE_H, MARK_W, MAX_GUIDES, MD_FONT, MD_LINE_H,
-    MD_PAD_X, MERMAID_MAX_W, MERMAID_MIN_W, PROSE_MAX_W, TAB_H, TEXT_GAP,
+    CRUMB_H, CodeMetrics, FOLD_W, MARK_W, MAX_GUIDES, MD_FONT, MD_LINE_H, MD_PAD_X, MERMAID_MAX_W,
+    MERMAID_MIN_W, PROSE_MAX_W, TAB_H, TEXT_GAP,
 };
 use crate::motion;
 use crate::panel::{render_canvas, render_document};
@@ -472,7 +472,8 @@ pub(crate) fn render_pane(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
 fn row_surface(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
     s.follow_caret_x(pane_id);
     let meta = s.pane_meta(pane_id);
-    let estimate = if meta.fixed_height { LINE_H } else { MD_LINE_H };
+    let line_h = s.metrics().line_h;
+    let estimate = if meta.fixed_height { line_h } else { MD_LINE_H };
     let mut list = col()
         .key(format!("rows-{}", pane_id.0))
         .w_full()
@@ -485,8 +486,8 @@ fn row_surface(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
         )
         .virtual_rows_version(pane_id.0);
     list = if meta.fixed_height {
-        list.virtual_row_heights(|_: &UiState, _| LINE_H)
-            .virtual_row_heights_version(meta.row_count)
+        list.virtual_row_heights(move |_: &UiState, _| line_h)
+            .virtual_row_heights_version((meta.row_count, line_h.to_bits()))
     } else {
         list.virtual_row_estimates(move |s: &UiState, i| s.row_estimate(pane_id, i))
             .virtual_row_estimates_version(s.host.version())
@@ -502,7 +503,7 @@ fn row_surface(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
     // the end of the buffer) rests on a row top and the first visible line is never sliced
     // under the pane header. The leftover sliver below is plain canvas.
     let viewport = match s.pane_height(pane_id).filter(|_| meta.fixed_height) {
-        Some(h) => viewport.h(row_aligned_height(h)),
+        Some(h) => viewport.h(row_aligned_height(h, line_h)),
         None => viewport.grow(1.0).min_h(0.0),
     };
     col()
@@ -519,9 +520,11 @@ pub(crate) fn body_key(pane: PaneId) -> String {
     format!("pane-body-{}", pane.0)
 }
 
-/// The tallest height of whole `LINE_H` rows that fits in `available` points (at least one row).
-pub(crate) fn row_aligned_height(available: f32) -> f32 {
-    ((available / LINE_H).floor() * LINE_H).max(LINE_H)
+/// The tallest height of whole `line_h` rows that fits in `available` points (at least one
+/// row).
+pub(crate) fn row_aligned_height(available: f32, line_h: f32) -> f32 {
+    let line_h = line_h.max(1.0);
+    ((available / line_h).floor() * line_h).max(line_h)
 }
 
 /// The authored offset of row offset `row_offset`, normalized across concealed markers the
@@ -612,14 +615,15 @@ fn ime_marker(x: f32, y: f32, h: f32) -> El {
 
 fn render_row(s: &UiState, pane_id: PaneId, row_idx: usize) -> El {
     let t = s.theme();
+    let line_h = s.metrics().line_h;
     let Some(spec) = s.row_spec(pane_id, row_idx) else {
-        return el().w_full().h(LINE_H);
+        return el().w_full().h(line_h);
     };
     s.note_visible(pane_id, spec.source_line);
     let ws = s.host.workspace();
     let focused = pane_id == ws.active_pane_id();
     let Some(pane) = ws.pane(pane_id) else {
-        return el().w_full().h(LINE_H);
+        return el().w_full().h(line_h);
     };
     let fixed = !pane.projection.is_rich()
         || matches!(ws.buffer(pane.buffer_id), Some(BufferKind::Generated(_)));
@@ -673,6 +677,7 @@ enum CaretShape {
 /// from the composer.
 fn caret_layer(
     t: &Theme,
+    m: CodeMetrics,
     pane: PaneId,
     x: f32,
     shape: CaretShape,
@@ -680,11 +685,7 @@ fn caret_layer(
     glide: bool,
 ) -> El {
     let color = if focused { t.caret } else { t.caret.alpha(0.4) };
-    let (w, h, y) = match shape {
-        CaretShape::Block => (CHAR_W.ceil(), LINE_H - 4.0, 2.0),
-        CaretShape::Bar => (2.0, LINE_H - 4.0, 2.0),
-        CaretShape::Underline => (CHAR_W.ceil(), 2.0, LINE_H - 4.0),
-    };
+    let (w, h, y) = caret_rect(m, shape);
     let key = caret_key(pane);
     let mut e = el()
         .key(key.clone())
@@ -698,16 +699,27 @@ fn caret_layer(
     motion::caret(e, &key, glide)
 }
 
+/// Width, height, and top of the caret in a code row: a block one column wide, a 2pt bar,
+/// or a 2pt underline, inset 2pt from the row edges at every font size.
+fn caret_rect(m: CodeMetrics, shape: CaretShape) -> (f32, f32, f32) {
+    let h = (m.line_h - 4.0).max(2.0);
+    match shape {
+        CaretShape::Block => (m.char_w.ceil(), h, 2.0),
+        CaretShape::Bar => (2.0, h, 2.0),
+        CaretShape::Underline => (m.char_w.ceil(), 2.0, (m.line_h - 4.0).max(0.0)),
+    }
+}
+
 /// 1pt indent guides at each indent stop; the caret's block draws in `guide_active`.
-fn indent_guides(t: &Theme, spec: &RowSpec, indent_width: usize) -> Vec<El> {
+fn indent_guides(t: &Theme, m: CodeMetrics, spec: &RowSpec, indent_width: usize) -> Vec<El> {
     let levels = spec.indent_levels.min(MAX_GUIDES);
-    let step = indent_width.max(1) as f32 * CHAR_W;
+    let step = indent_width.max(1) as f32 * m.char_w;
     (0..levels)
         .map(|l| {
             let active = spec.active_indent_level == Some(l);
             el().absolute((f32::from(l) * step).round() + 0.5, 0.0)
                 .w(1.0)
-                .h(LINE_H)
+                .h(m.line_h)
                 .fill(if active { t.guide_active } else { t.guide })
         })
         .collect()
@@ -726,13 +738,14 @@ fn line_number(spec: &RowSpec, relative: bool, caret_line: usize) -> String {
 fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: bool) -> El {
     let ws = s.host.workspace();
     let prefs = s.host.view_prefs();
+    let m = s.metrics();
     let meta = s.pane_meta(pane_id);
     let caret = spec.carets.iter().find(|c| c.is_primary).copied();
     let diag = spec.diagnostics.first().cloned();
     let composed = compose_row(
         &spec,
         t,
-        CODE_FONT,
+        m.font,
         CaretStyle {
             focused,
             proportional: false,
@@ -744,10 +757,15 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
     let key = text_key(pane_id, spec.row_idx);
     let sx = s.hscroll(pane_id);
     let base = if focused { t.text } else { t.text_inactive };
-    let body = styled_text(composed, TextStyle::new(CODE_FONT, 400.0).mono(), base)
-        .key(key.clone())
-        .nowrap()
-        .shrink_by(0.0);
+    let text_len = composed.text.len();
+    let body = crate::metrics::apply_code_ligatures(
+        styled_text(composed, TextStyle::new(m.font, 400.0).mono(), base),
+        text_len,
+        m.ligatures,
+    )
+    .key(key.clone())
+    .nowrap()
+    .shrink_by(0.0);
     // A line the followed agent just edited: a violet wash and a glowing left edge.
     let agent_edit = s.host.agent_follow().is_some_and(|b| {
         ws.pane(pane_id)
@@ -763,7 +781,7 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
     let text_x = s.code_text_x();
     let mut under = Vec::new();
     if prefs.indent_guides && !s.zen.get() {
-        under.extend(indent_guides(t, &spec, meta.indent_width));
+        under.extend(indent_guides(t, m, &spec, meta.indent_width));
     }
     let caret_col = caret.and_then(|_| caret_column(&spec));
     if let (Some(c), Some(col)) = (caret, caret_col) {
@@ -776,20 +794,22 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
         };
         under.push(caret_layer(
             t,
+            m,
             pane_id,
-            col as f32 * CHAR_W,
+            col as f32 * m.char_w,
             shape,
             focused,
             prefs.caret_glide,
         ));
     }
-    let mut r = row().w_full().h(LINE_H).center_y().fill(bg).clip_x();
+    let mut r = row().w_full().h(m.line_h).center_y().fill(bg).clip_x();
     if s.zen.get() {
         r = r.child(el().w(text_x).shrink_by(0.0));
     } else {
         r = r.child(gutter(
             s,
             t,
+            m,
             pane_id,
             &spec,
             focused,
@@ -823,12 +843,12 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
         );
     }
     if focused && let Some(col) = caret_col {
-        let x = text_x + col as f32 * CHAR_W - sx;
-        r = r.child(ime_marker(x, 3.0, LINE_H - 6.0));
+        let x = text_x + col as f32 * m.char_w - sx;
+        r = r.child(ime_marker(x, 3.0, (m.line_h - 6.0).max(2.0)));
     }
     let origin = TextOrigin {
         x: text_x - sx,
-        advance: CHAR_W,
+        advance: m.char_w,
     };
     r.on_press(click_to_caret(pane_id, key, spec, map, origin))
 }
@@ -839,6 +859,7 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
 fn gutter(
     s: &UiState,
     t: &Theme,
+    m: CodeMetrics,
     pane_id: PaneId,
     spec: &RowSpec,
     focused: bool,
@@ -846,20 +867,22 @@ fn gutter(
     relative: bool,
     caret_line: usize,
 ) -> El {
+    let line_h = m.line_h;
     let mark = if agent_edit {
         el().w(3.0)
-            .h(LINE_H)
+            .h(line_h)
             .radius(1.5)
             .fill(t.agent)
             .shadow(0.0, 10.0, t.agent.alpha(0.75))
     } else {
         el().w(3.0)
-            .h(LINE_H - 6.0)
+            .h((line_h - 6.0).max(2.0))
             .radius(1.5)
             .fill(t.gutter_color(spec.gutter).unwrap_or(Color::TRANSPARENT))
     };
     let number = text(line_number(spec, relative, caret_line))
-        .font(TextStyle::new(CODE_FONT, if spec.is_active { 600.0 } else { 400.0 }).mono())
+        .font(TextStyle::new(m.font, if spec.is_active { 600.0 } else { 400.0 }).mono())
+        .font_features([(*b"tnum", 1)])
         .color(match (spec.is_active, focused) {
             (true, true) => t.accent,
             (true, false) => t.muted,
@@ -873,7 +896,7 @@ fn gutter(
     let line = spec.source_line;
     let fold_col: El = if folded {
         el().key(format!("fold-chevron-{}-{}", pane_id.0, line))
-            .size(FOLD_W, LINE_H)
+            .size(FOLD_W, line_h)
             .center()
             .label("Unfold")
             .on_press(move |s: &mut UiState| {
@@ -884,22 +907,22 @@ fn gutter(
             })
             .child(icons::glyph("chevron-right", 10.0, t.muted))
     } else if let Some(d) = spec.diagnostics.first() {
-        el().size(FOLD_W, LINE_H).center().child(
+        el().size(FOLD_W, line_h).center().child(
             el().size(6.0, 6.0)
                 .radius(3.0)
                 .fill(t.severity_color(d.severity)),
         )
     } else {
-        el().size(FOLD_W, LINE_H)
+        el().size(FOLD_W, line_h)
     };
     row()
-        .h(LINE_H)
+        .h(line_h)
         .shrink_by(0.0)
         .center_y()
         .child(el().w(4.0))
         .child(mark)
         .child(el().w(MARK_W - 7.0))
-        .child(row().w(GUTTER_W).justify_end().child(number))
+        .child(row().w(m.gutter_w()).justify_end().child(number))
         .child(el().w(TEXT_GAP - FOLD_W))
         .child(fold_col)
 }
@@ -915,10 +938,11 @@ fn generated_row(
 ) -> El {
     let caret_row = spec.carets.iter().any(|c| c.is_primary);
     let heading = depth == 0 && !spec.runs.is_empty() && spec.runs[0].start == 0;
+    let m = s.metrics();
     let composed = compose_row(
         &spec,
         t,
-        CODE_FONT,
+        m.font,
         CaretStyle {
             focused,
             proportional: false,
@@ -929,10 +953,15 @@ fn generated_row(
     let key = text_key(pane_id, spec.row_idx);
     let sx = s.hscroll(pane_id);
     let weight = if heading { 650.0 } else { 400.0 };
-    let body = styled_text(composed, TextStyle::new(CODE_FONT, weight).mono(), t.text)
-        .key(key.clone())
-        .nowrap()
-        .shrink_by(0.0);
+    let text_len = composed.text.len();
+    let body = crate::metrics::apply_code_ligatures(
+        styled_text(composed, TextStyle::new(m.font, weight).mono(), t.text),
+        text_len,
+        m.ligatures,
+    )
+    .key(key.clone())
+    .nowrap()
+    .shrink_by(0.0);
     let indent = 14.0 + f32::from(depth) * 16.0;
     let bg = if spec.is_active && focused {
         t.accent_soft
@@ -953,7 +982,7 @@ fn generated_row(
         }));
     let mut r = row()
         .w_full()
-        .h(LINE_H)
+        .h(m.line_h)
         .center_y()
         .fill(bg)
         .clip_x()
@@ -965,15 +994,15 @@ fn generated_row(
         && let Some(col) = caret_column(&spec)
     {
         r = r.child(ime_marker(
-            indent + col as f32 * CHAR_W - sx,
+            indent + col as f32 * m.char_w - sx,
             3.0,
-            LINE_H - 6.0,
+            (m.line_h - 6.0).max(2.0),
         ));
     }
     let line = spec.source_line;
     let origin = TextOrigin {
         x: indent - sx,
-        advance: CHAR_W,
+        advance: m.char_w,
     };
     r.on_press(click_to_caret(pane_id, key, spec, map, origin))
         .on_double_press(move |s: &mut UiState| {
@@ -984,7 +1013,8 @@ fn generated_row(
         })
 }
 
-fn markdown_row(_s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: bool) -> El {
+fn markdown_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: bool) -> El {
+    let m = s.metrics();
     // A run of blank lines collapses to a sliver; it still takes clicks for its line.
     if spec.compact_blank {
         let offset = ByteOffset(spec.source_byte_start);
@@ -1007,10 +1037,8 @@ fn markdown_row(_s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused
             };
             (MD_FONT * spec.font_scale, 700.0, false, pt, pb)
         }
-        RowKind::MarkdownCodeFence | RowKind::MarkdownCodeLine => {
-            (CODE_FONT, 400.0, true, 2.0, 2.0)
-        }
-        RowKind::MarkdownTableRow => (CODE_FONT, 400.0, true, 3.0, 3.0),
+        RowKind::MarkdownCodeFence | RowKind::MarkdownCodeLine => (m.font, 400.0, true, 2.0, 2.0),
+        RowKind::MarkdownTableRow => (m.font, 400.0, true, 3.0, 3.0),
         _ => (MD_FONT, 400.0, false, 4.0, 4.0),
     };
     let composed = compose_row(
@@ -1036,11 +1064,15 @@ fn markdown_row(_s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused
         RowKind::MarkdownQuote { .. } => t.muted,
         _ => t.text,
     };
+    let text_len = composed.text.len();
     let mut body = styled_text(composed, font, base_color)
         .key(key.clone())
         .wrap()
         .grow(1.0)
         .min_w(0.0);
+    if mono {
+        body = crate::metrics::apply_code_ligatures(body, text_len, m.ligatures);
+    }
     if spec.hanging_indent_px > 0.0 {
         body = body.hanging_indent(spec.hanging_indent_px);
     }
@@ -1116,7 +1148,7 @@ fn markdown_row(_s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused
                 .fill(t.accent),
         );
     }
-    let advance = if mono { CHAR_W } else { size * 0.5 };
+    let advance = if mono { m.char_w } else { size * 0.5 };
     if caret_row
         && focused
         && let Some(col) = caret_column(&spec)
@@ -1153,7 +1185,7 @@ fn badge(t: &Theme, label: &str) -> El {
         .child(text(label).font(TextStyle::new(10.5, 600.0)).color(t.muted))
 }
 
-fn code_card(t: &Theme, lang: &str, source: &str, note: Option<&str>) -> El {
+fn code_card(t: &Theme, m: CodeMetrics, lang: &str, source: &str, note: Option<&str>) -> El {
     let mut c = card(t).child(
         row()
             .w_full()
@@ -1163,11 +1195,15 @@ fn code_card(t: &Theme, lang: &str, source: &str, note: Option<&str>) -> El {
             .children(note.map(|n| text(n).font(TextStyle::new(10.5, 400.0)).color(t.muted))),
     );
     for line in source.lines().take(200) {
+        let rendered = if line.is_empty() { " " } else { line };
         c = c.child(
-            text(if line.is_empty() { " " } else { line })
-                .font(TextStyle::new(CODE_FONT - 0.5, 400.0).mono())
-                .color(t.code_fg)
-                .nowrap(),
+            crate::metrics::apply_code_ligatures(
+                text(rendered).font(TextStyle::new(m.font - 0.5, 400.0).mono()),
+                rendered.len(),
+                m.ligatures,
+            )
+            .color(t.code_fg)
+            .nowrap(),
         );
     }
     c.gap(1.0)
@@ -1181,7 +1217,7 @@ pub(crate) fn mermaid_width(pane_w: Option<f32>) -> f32 {
 }
 
 /// A Mermaid diagram as one raised card: the diagram draws without a surface of its own.
-fn mermaid_card(t: &Theme, source: &str, max_width: f32) -> El {
+fn mermaid_card(t: &Theme, m: CodeMetrics, source: &str, max_width: f32) -> El {
     let mut style = rune_mermaid::DiagramStyle::neutral(t.dark);
     style.text = t.text;
     style.muted = t.muted;
@@ -1209,6 +1245,7 @@ fn mermaid_card(t: &Theme, source: &str, max_width: f32) -> El {
             .child(diagram),
         Err(e) => code_card(
             t,
+            m,
             "mermaid",
             source,
             Some(&format!("could not render: {e}")),
@@ -1311,7 +1348,7 @@ fn render_island(
             };
             row()
                 .w_full()
-                .h(LINE_H)
+                .h(s.metrics().line_h)
                 .center_y()
                 .pl(left)
                 .fill(t.bg)
@@ -1324,6 +1361,7 @@ fn render_island(
             .on_press(enter)
             .child(mermaid_card(
                 t,
+                s.metrics(),
                 source,
                 mermaid_width(s.pane_width(pane_id)),
             )),
@@ -1338,6 +1376,6 @@ fn render_island(
             .px(MD_PAD_X)
             .py(6.0)
             .on_press(enter)
-            .child(code_card(t, lang, source, None)),
+            .child(code_card(t, s.metrics(), lang, source, None)),
     }
 }

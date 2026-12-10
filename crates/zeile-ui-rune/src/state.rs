@@ -17,9 +17,9 @@ use zeile_display::{
     parse_markdown_document, parse_org_document,
 };
 
-use crate::host::EditorHost;
+use crate::host::{EditorHost, GitWorkbenchTab};
 use crate::metrics::{
-    CHAR_W, CODE_TEXT_X, DRAWER_MAX_H, DRAWER_MIN_H, LINE_H, MD_LINE_H, ZEN_TEXT_X,
+    CodeMetrics, DRAWER_MAX_H, DRAWER_MIN_H, MD_LINE_H, MONO_ADVANCE_EM, ZEN_TEXT_X,
 };
 use crate::theme::{Theme, ThemePalette};
 
@@ -128,6 +128,8 @@ pub(crate) struct RulerThumb {
 #[derive(Debug, Default)]
 struct PaneCache {
     version: u64,
+    /// [`CodeMetrics::cache_key`] the rows were projected with.
+    metrics: (u32, u32),
     meta: Option<PaneMeta>,
     estimates: Rc<Vec<f32>>,
     rows: HashMap<usize, RowSpec>,
@@ -176,6 +178,20 @@ pub struct UiState {
     pub(crate) pending_since: Cell<Option<f64>>,
     /// Scroll thumbs of the overview rulers.
     ruler_thumbs: RefCell<HashMap<PaneId, RulerThumb>>,
+    /// Code typography for the frame being built.
+    metrics: Cell<CodeMetrics>,
+    /// The measured column width: font size bits, mono slot, font epoch, and the advance.
+    char_w: RefCell<Option<(u32, String, u64, f32)>>,
+    /// The `(sans, mono)` families Rune's slots hold, as last applied.
+    pub(crate) applied_families: RefCell<(String, String)>,
+    /// The Git Workbench row under the pointer (its quick actions show).
+    pub(crate) git_hover: Option<(GitWorkbenchTab, usize)>,
+    /// The Git Workbench selection last scrolled into view: tab, row, and hunk.
+    pub(crate) followed_git: Cell<Option<(GitWorkbenchTab, usize, usize)>>,
+    /// The Config Studio setting last scrolled into view.
+    pub(crate) followed_setting: RefCell<Option<String>>,
+    /// The Config Studio's `config.mr` footer card is expanded.
+    pub(crate) settings_source_open: bool,
 }
 
 impl UiState {
@@ -206,7 +222,60 @@ impl UiState {
             drawer_h: crate::terminal::TERMINAL_DRAWER_H,
             pending_since: Cell::new(None),
             ruler_thumbs: RefCell::new(HashMap::new()),
+            metrics: Cell::new(CodeMetrics::default()),
+            char_w: RefCell::new(None),
+            applied_families: RefCell::new((
+                crate::host::BUNDLED_UI_FAMILY.to_owned(),
+                crate::host::FALLBACK_MONO_FAMILY.to_owned(),
+            )),
+            git_hover: None,
+            followed_git: Cell::new(None),
+            followed_setting: RefCell::new(None),
+            settings_source_open: false,
         }
+    }
+
+    /// Code typography for the frame being built.
+    pub(crate) fn metrics(&self) -> CodeMetrics {
+        self.metrics.get()
+    }
+
+    /// Reads the host's font size, line height, and ligatures for the next frame, measuring
+    /// the code font's column width again only when the size or the fonts changed.
+    pub(crate) fn refresh_metrics(&self) {
+        let prefs = self.host.view_prefs();
+        let font = prefs.code_font_size();
+        let mono = self.applied_families.borrow().1.clone();
+        let epoch = rune::text::font_epoch();
+        let cached = self
+            .char_w
+            .borrow()
+            .as_ref()
+            .filter(|(size, m, e, _)| *size == font.to_bits() && *m == mono && *e == epoch)
+            .map(|c| c.3);
+        let char_w = cached.unwrap_or_else(|| {
+            let w = measure_column(font);
+            *self.char_w.borrow_mut() = Some((font.to_bits(), mono, epoch, w));
+            w
+        });
+        self.metrics.set(CodeMetrics {
+            font,
+            line_h: prefs.row_height(),
+            char_w,
+            ligatures: prefs.ligatures,
+        });
+    }
+
+    /// Points the Rune font slots at the host's families, when they changed since the last
+    /// call. Returns true when it switched them.
+    pub(crate) fn sync_font_families(&self, tx: &mut rune::Tx) -> bool {
+        let families = self.host.view_prefs().font_families();
+        if *self.applied_families.borrow() == families {
+            return false;
+        }
+        tx.set_font_families(families.0.clone(), families.1.clone());
+        *self.applied_families.borrow_mut() = families;
+        true
     }
 
     /// Sets the drawer height, clamped to its drag limits.
@@ -350,7 +419,7 @@ impl UiState {
         let ime = if active { ws.ime_preedit() } else { None };
         let options = ProjectionOptions {
             insert_mode: active && ws.mode() == Mode::Insert,
-            char_width_px: CHAR_W,
+            char_width_px: self.metrics().char_w,
             markdown: None,
         };
         let is_org = buffer
@@ -451,7 +520,7 @@ impl UiState {
         if self.zen.get() {
             ZEN_TEXT_X
         } else {
-            CODE_TEXT_X
+            self.metrics().code_text_x()
         }
     }
 
@@ -506,27 +575,30 @@ impl UiState {
         let Some(col) = caret else {
             return;
         };
-        let view_w = (width - self.code_text_x() - 8.0).max(CHAR_W * 4.0);
-        let margin = (HSCROLL_MARGIN_COLS * CHAR_W).min(view_w / 3.0);
-        let caret_x = col as f32 * CHAR_W;
+        let char_w = self.metrics().char_w;
+        let view_w = (width - self.code_text_x() - 8.0).max(char_w * 4.0);
+        let margin = (HSCROLL_MARGIN_COLS * char_w).min(view_w / 3.0);
+        let caret_x = col as f32 * char_w;
         let mut sx = self.hscroll(pane);
         if caret_x < sx + margin {
             sx = (caret_x - margin).max(0.0);
-        } else if caret_x + CHAR_W > sx + view_w - margin {
-            sx = caret_x + CHAR_W - view_w + margin;
+        } else if caret_x + char_w > sx + view_w - margin {
+            sx = caret_x + char_w - view_w + margin;
         }
-        let sx = (sx / CHAR_W).round() * CHAR_W;
+        let sx = (sx / char_w).round() * char_w;
         self.hscroll.borrow_mut().insert(pane, sx.max(0.0));
     }
 
     fn refresh(&self, pane: PaneId) {
         let version = self.host.version();
+        let metrics = self.metrics().cache_key();
         let mut cache = self.cache.borrow_mut();
         let entry = cache.entry(pane).or_default();
-        if entry.meta.is_some() && entry.version == version {
+        if entry.meta.is_some() && entry.version == version && entry.metrics == metrics {
             return;
         }
         entry.version = version;
+        entry.metrics = metrics;
         entry.rows.clear();
         let computed = self.with_projection(pane, |p| {
             let ws = self.host.workspace();
@@ -583,7 +655,7 @@ impl UiState {
             .borrow()
             .get(&pane)
             .and_then(|c| c.estimates.get(row).copied())
-            .unwrap_or(LINE_H)
+            .unwrap_or_else(|| self.metrics().line_h)
     }
 
     /// The spec of one row, projecting a window of rows on a miss.
@@ -643,6 +715,20 @@ impl UiState {
         self.parsed_org
             .borrow_mut()
             .retain(|id, _| ws.buffer(*id).is_some());
+    }
+}
+
+/// The advance of one column of the code font at `size` points, measured over a run of
+/// digits so rounding inside the shaper averages out. Falls back to the typical 0.6em.
+fn measure_column(size: f32) -> f32 {
+    const RUN: usize = 32;
+    let sample = "0".repeat(RUN);
+    let w =
+        rune::text::advance(&sample, rune::tok::TextStyle::new(size, 400.0).mono()) / RUN as f32;
+    if w.is_finite() && w > size * 0.3 && w < size * 1.2 {
+        w
+    } else {
+        size * MONO_ADVANCE_EM
     }
 }
 

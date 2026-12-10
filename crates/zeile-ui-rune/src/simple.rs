@@ -9,11 +9,14 @@ use zeile_core::{
     Mode, PaneId, ProjectionKind, SelectionRange, SelectionSet, Workspace,
 };
 use zeile_display::BufferDecorations;
-use zeile_protocol::{UiDocument, UiToast};
+use zeile_protocol::{
+    EditorConfig, FONT_FAMILY_AUTO, SettingValue, UiDocument, UiToast, render_config_mr,
+};
 
 use crate::host::{
-    CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, SidebarPanel, StartPage, UiCommand,
-    UiOverlay, UiWaker, ViewPrefs,
+    CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, GitCommitComposer, GitPromptKind,
+    GitPromptState, GitSectionKind, GitWorkbenchCmd, GitWorkbenchView, SettingsCmd, SettingsView,
+    SidebarPanel, StartPage, UiCommand, UiOverlay, UiWaker, ViewPrefs,
 };
 use crate::terminal::{AgentFollowBanner, TerminalDrawer};
 use crate::theme::ThemePalette;
@@ -42,6 +45,8 @@ pub struct SimpleHost {
     prefs: ViewPrefs,
     branch: String,
     agent_running: bool,
+    git: Option<GitWorkbenchView>,
+    settings: Option<SettingsView>,
 }
 
 impl SimpleHost {
@@ -147,6 +152,26 @@ impl SimpleHost {
         self.version += 1;
     }
 
+    /// Opens (or with `None` closes) the Git Workbench.
+    pub fn set_git_workbench(&mut self, view: Option<GitWorkbenchView>) {
+        self.git = view;
+        self.version += 1;
+    }
+
+    /// Opens (or with `None` closes) the Config Studio. Its typography drives the canvas,
+    /// as a real host's config does.
+    pub fn set_settings_view(&mut self, view: Option<SettingsView>) {
+        self.settings = view;
+        self.sync_prefs_from_settings();
+        self.version += 1;
+    }
+
+    /// The editor preferences the canvas reads.
+    #[must_use]
+    pub fn view_prefs_ref(&self) -> &ViewPrefs {
+        &self.prefs
+    }
+
     #[must_use]
     pub fn commands(&self) -> &[UiCommand] {
         &self.commands
@@ -242,6 +267,180 @@ impl SimpleHost {
             .set_selections(SelectionSet::from_range(SelectionRange::new(anchor, head)));
     }
 
+    /// The canvas typography follows the open Config Studio's config.
+    fn sync_prefs_from_settings(&mut self) {
+        if let Some(v) = &self.settings {
+            let mut prefs = ViewPrefs::from(&v.config);
+            prefs.nerd_font_active = v.nerd_font_active;
+            // `auto` takes whichever family the app resolved; a named family stays as set.
+            if v.config
+                .font_family
+                .trim()
+                .eq_ignore_ascii_case(FONT_FAMILY_AUTO)
+                && !v.resolved_mono.is_empty()
+            {
+                prefs.mono_family = v.resolved_mono.clone();
+            }
+            self.prefs = prefs;
+        }
+    }
+
+    /// A minimal Git Workbench: selection, focus, the composer and prompts, and staging
+    /// that moves files between sections. It runs no Git.
+    fn git_command(&mut self, cmd: GitWorkbenchCmd) {
+        let Some(g) = &mut self.git else {
+            return;
+        };
+        let last = g.list_len().saturating_sub(1);
+        match cmd {
+            GitWorkbenchCmd::Close => self.git = None,
+            GitWorkbenchCmd::SwitchTab(tab) => {
+                g.tab = tab;
+                g.selected_index = 0;
+            }
+            GitWorkbenchCmd::SetFocus(focus) => g.focus = focus,
+            GitWorkbenchCmd::SelectIndex(i) => g.selected_index = i.min(last),
+            GitWorkbenchCmd::SelectHunk(i) => g.selected_hunk = i,
+            GitWorkbenchCmd::Move(delta) => {
+                let at = i64::try_from(g.selected_index).unwrap_or(0) + i64::from(delta);
+                g.selected_index = usize::try_from(at.max(0)).unwrap_or(0).min(last);
+            }
+            GitWorkbenchCmd::ToggleHelp => g.show_help = !g.show_help,
+            GitWorkbenchCmd::OpenCommitComposer => {
+                g.composer = Some(GitCommitComposer {
+                    staged_count: g.staged_count(),
+                    ..GitCommitComposer::default()
+                });
+            }
+            GitWorkbenchCmd::ComposerSubject(text) => {
+                if let Some(c) = &mut g.composer {
+                    c.subject = text;
+                }
+            }
+            GitWorkbenchCmd::ComposerBody(text) => {
+                if let Some(c) = &mut g.composer {
+                    c.body = text;
+                }
+            }
+            GitWorkbenchCmd::ComposerFocusBody(body) => {
+                if let Some(c) = &mut g.composer {
+                    c.focus_body = body;
+                }
+            }
+            GitWorkbenchCmd::ToggleAmend => {
+                if let Some(c) = &mut g.composer {
+                    c.amend = !c.amend;
+                }
+            }
+            GitWorkbenchCmd::CommitSubmit | GitWorkbenchCmd::CommitCancel => g.composer = None,
+            GitWorkbenchCmd::OpenNewBranch | GitWorkbenchCmd::OpenStashPush => {
+                g.prompt = Some(GitPromptState {
+                    kind: if cmd == GitWorkbenchCmd::OpenNewBranch {
+                        GitPromptKind::NewBranch
+                    } else {
+                        GitPromptKind::StashMessage
+                    },
+                    input: String::new(),
+                });
+            }
+            GitWorkbenchCmd::RequestDiscard | GitWorkbenchCmd::RequestDiscardHunk(_) => {
+                if let Some(item) = g.selected_status() {
+                    g.prompt = Some(GitPromptState {
+                        kind: GitPromptKind::ConfirmDiscard {
+                            label: item.path.clone(),
+                            is_hunk: matches!(cmd, GitWorkbenchCmd::RequestDiscardHunk(_)),
+                        },
+                        input: String::new(),
+                    });
+                }
+            }
+            GitWorkbenchCmd::PromptInput(text) => {
+                if let Some(p) = &mut g.prompt {
+                    p.input = text;
+                }
+            }
+            GitWorkbenchCmd::PromptSubmit
+            | GitWorkbenchCmd::PromptCancel
+            | GitWorkbenchCmd::ConfirmDiscard => g.prompt = None,
+            GitWorkbenchCmd::StageSelected | GitWorkbenchCmd::UnstageSelected => {
+                let staged = cmd == GitWorkbenchCmd::StageSelected;
+                if let Some(item) = g.status_items.get_mut(g.selected_index) {
+                    item.section = if staged {
+                        GitSectionKind::Staged
+                    } else {
+                        GitSectionKind::Unstaged
+                    };
+                }
+            }
+            GitWorkbenchCmd::StageAll | GitWorkbenchCmd::UnstageAll => {
+                let staged = cmd == GitWorkbenchCmd::StageAll;
+                for item in &mut g.status_items {
+                    item.section = if staged {
+                        GitSectionKind::Staged
+                    } else {
+                        GitSectionKind::Unstaged
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A minimal Config Studio over an in-memory [`EditorConfig`].
+    fn settings_command(&mut self, cmd: SettingsCmd) {
+        let Some(v) = &mut self.settings else {
+            return;
+        };
+        match cmd {
+            SettingsCmd::Close => {
+                self.settings = None;
+                return;
+            }
+            SettingsCmd::SetTab(tab) => {
+                v.tab = tab;
+                v.focused_setting_id = None;
+            }
+            SettingsCmd::QueryInput(query) => {
+                v.query = query;
+                v.focused_setting_id = None;
+            }
+            SettingsCmd::Toggle(id) => {
+                let _ = v.config.toggle_setting(&id);
+            }
+            SettingsCmd::Step { id, delta } => {
+                if let Some(SettingValue::Int(n)) = v.config.setting_value(&id) {
+                    let _ = v.config.apply_setting(&id, &SettingValue::Int(n + delta));
+                }
+            }
+            SettingsCmd::SetString { id, value } => {
+                let _ = v.config.apply_setting(&id, &SettingValue::Str(value));
+            }
+            SettingsCmd::BeginTextEdit(id) => {
+                v.text_draft = match v.config.setting_value(&id) {
+                    Some(SettingValue::Str(s)) => s,
+                    _ => String::new(),
+                };
+                v.editing_text_id = Some(id);
+            }
+            SettingsCmd::TextDraftInput(text) => v.text_draft = text,
+            SettingsCmd::CommitTextEdit => {
+                if let Some(id) = v.editing_text_id.take() {
+                    let draft = std::mem::take(&mut v.text_draft);
+                    let _ = v.config.apply_setting(&id, &SettingValue::Str(draft));
+                }
+            }
+            SettingsCmd::CancelTextEdit => {
+                v.editing_text_id = None;
+                v.text_draft.clear();
+            }
+            SettingsCmd::FocusSetting(id) => v.focused_setting_id = id,
+            SettingsCmd::ResetDefaults => v.config = EditorConfig::default(),
+            SettingsCmd::OpenThemePicker | SettingsCmd::OpenConfigSource => {}
+        }
+        v.rendered_mr = render_config_mr(&v.config);
+        self.sync_prefs_from_settings();
+    }
+
     /// Puts `pane`'s caret at the start of zero-based `line`.
     fn jump_to_line(&mut self, pane: PaneId, line: usize) {
         self.ws.focus_pane(pane);
@@ -331,7 +530,15 @@ impl EditorHost for SimpleHost {
     }
 
     fn view_prefs(&self) -> ViewPrefs {
-        self.prefs
+        self.prefs.clone()
+    }
+
+    fn git_workbench(&self) -> Option<&GitWorkbenchView> {
+        self.git.as_ref()
+    }
+
+    fn settings_view(&self) -> Option<&SettingsView> {
+        self.settings.as_ref()
     }
 
     fn conflict(&self) -> Option<&ConflictBanner> {
@@ -443,9 +650,38 @@ impl EditorHost for SimpleHost {
             UiCommand::CloseBuffer(buffer) => {
                 self.ws.close_buffer(buffer);
             }
+            UiCommand::RunCommand(CommandId::OpenGitWorkbench) => {
+                self.git.get_or_insert_with(GitWorkbenchView::default);
+            }
+            UiCommand::RunCommand(CommandId::OpenSettings) => {
+                let config = EditorConfig::default();
+                self.settings.get_or_insert_with(|| SettingsView {
+                    rendered_mr: render_config_mr(&config),
+                    config,
+                    ..SettingsView::default()
+                });
+                self.sync_prefs_from_settings();
+            }
+            UiCommand::RunCommand(CommandId::ToggleLigatures) => {
+                self.prefs.ligatures = !self.prefs.ligatures;
+            }
+            UiCommand::RunCommand(CommandId::ToggleNerdFont) => {
+                self.prefs.nerd_font = !self.prefs.nerd_font;
+            }
+            UiCommand::RunCommand(CommandId::IncreaseFontSize) => {
+                self.prefs.font_size = (self.prefs.code_font_size() + 1.0).min(28.0);
+            }
+            UiCommand::RunCommand(CommandId::DecreaseFontSize) => {
+                self.prefs.font_size = (self.prefs.code_font_size() - 1.0).max(10.0);
+            }
+            UiCommand::RunCommand(CommandId::ResetFontSize) => {
+                self.prefs.font_size = ViewPrefs::default().font_size;
+            }
             UiCommand::RunCommand(cmd) => {
                 let _ = self.ws.execute_command(cmd);
             }
+            UiCommand::Git(cmd) => self.git_command(cmd),
+            UiCommand::Settings(cmd) => self.settings_command(cmd),
             UiCommand::RulerJump { pane, line } => self.jump_to_line(pane, line),
             UiCommand::DismissToast(i) => {
                 if i < self.toasts.len() {

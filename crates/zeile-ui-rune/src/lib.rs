@@ -9,6 +9,7 @@
 
 mod chrome;
 mod compose;
+mod git_workbench;
 mod graph;
 mod host;
 mod icons;
@@ -19,6 +20,7 @@ mod overlay;
 mod pane;
 mod panel;
 mod ruler;
+mod settings;
 mod simple;
 mod start;
 mod state;
@@ -28,14 +30,21 @@ mod theme;
 mod toast;
 mod view;
 
+pub use git_workbench::{git_key, git_text};
 pub use host::{
-    BufferTab, CapabilityPrompt, ChromeInfo, CompletionOverlay, CompletionRow, ConflictBanner,
-    EditorHost, HoverCard, KeymapPickerOverlay, KeymapRow, LaunchSpec, PalettePreview, PickerKind,
-    PickerOverlay, PickerRow, PreviewLine, PromptOverlay, QuitConfirm, RecentProject,
-    SearchOverlay, SearchRow, SidebarPanel, StartPage, ThemePickerOverlay, ThemeRow, UiCommand,
+    BUNDLED_UI_FAMILY, BufferTab, CapabilityPrompt, ChromeInfo, CompletionOverlay, CompletionRow,
+    ConflictBanner, EditorHost, FALLBACK_MONO_FAMILY, FALLBACK_UI_FAMILY, FontOption,
+    GitBranchView, GitCommitComposer, GitDiffHunkView, GitDiffLine, GitDiffLineKind, GitLogView,
+    GitPromptKind, GitPromptState, GitSectionKind, GitStashView, GitStatusItem, GitWorkbenchCmd,
+    GitWorkbenchFocus, GitWorkbenchTab, GitWorkbenchView, HoverCard, KeymapPickerOverlay,
+    KeymapRow, LaunchSpec, PalettePreview, PickerKind, PickerOverlay, PickerRow, PreviewLine,
+    PromptOverlay, QuitConfirm, RecentProject, SearchOverlay, SearchRow, SettingsCategoryTab,
+    SettingsCmd, SettingsView, SidebarPanel, StartPage, ThemePickerOverlay, ThemeRow, UiCommand,
     UiOverlay, UiWaker, ViewPrefs, VmTelemetry,
 };
 pub use keys::key_inputs;
+pub use metrics::code_font_features;
+pub use settings::{settings_key, settings_text, visible_settings};
 pub use simple::SimpleHost;
 pub use state::UiState;
 pub use terminal::{
@@ -64,6 +73,8 @@ scene_slots!(
     4 => scene_4, 5 => scene_5, 6 => scene_6, 7 => scene_7,
     8 => scene_8, 9 => scene_9, 10 => scene_10, 11 => scene_11,
     12 => scene_12, 13 => scene_13, 14 => scene_14, 15 => scene_15,
+    16 => scene_16, 17 => scene_17, 18 => scene_18, 19 => scene_19,
+    20 => scene_20, 21 => scene_21, 22 => scene_22, 23 => scene_23,
 );
 
 fn apply_scene_slot(s: &mut UiState, idx: usize) {
@@ -135,6 +146,8 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
         s.host.visible_lines(pane, lines);
     }
     let mut changed = s.host.poll(now);
+    // A new code or interface font switches Rune's slots live: no restart, one relayout.
+    changed |= s.sync_font_families(tx);
     // The focused terminal caret and the following agent's dot blink: repaint on each flip.
     let blinking = s.host.terminal_drawer().is_some_and(|d| d.focused)
         || s.host.agent_follow().is_some_and(|a| a.active);
@@ -151,16 +164,95 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     }
     s.now.set(now);
     follow_caret(s, tx);
+    follow_canvas_selection(s, tx);
     if s.host.quit_requested() {
         tx.quit();
     }
     changed
 }
 
+/// Keeps the Git Workbench's selected row and hunk, and the Config Studio's focused setting,
+/// scrolled into view as the keyboard moves them.
+fn follow_canvas_selection(s: &UiState, tx: &mut Tx) {
+    if let Some(g) = s.host.git_workbench() {
+        let key = (g.tab, g.selected_index, g.selected_hunk);
+        let prev = s.followed_git.get();
+        if prev != Some(key) {
+            s.followed_git.set(Some(key));
+            let len = g.list_len();
+            if len > 0 && prev.is_none_or(|(tab, row, _)| tab != g.tab || row != g.selected_index) {
+                tx.scroll_into_view_in(
+                    git_workbench::LIST_SCROLL,
+                    git_workbench::row_key(g.tab, g.selected_index.min(len - 1)),
+                );
+            }
+            if prev.is_none_or(|(.., hunk)| hunk != g.selected_hunk)
+                && g.diff_hunks.iter().any(|h| h.index == g.selected_hunk)
+            {
+                tx.scroll_into_view_in(
+                    git_workbench::DIFF_SCROLL,
+                    git_workbench::hunk_key(g.selected_hunk),
+                );
+            }
+        }
+    } else {
+        s.followed_git.set(None);
+    }
+    let focused = s
+        .host
+        .settings_view()
+        .and_then(|v| v.focused_setting_id.clone());
+    if *s.followed_setting.borrow() != focused {
+        if let Some(id) = &focused {
+            tx.scroll_into_view_in(settings::CANVAS_SCROLL, settings::setting_key(id));
+        }
+        *s.followed_setting.borrow_mut() = focused;
+    }
+}
+
 fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let keys = key_inputs(ev);
     if keys.is_empty() {
         return false;
+    }
+    // The full-canvas Git Workbench and Config Studio own the keyboard while they are open
+    // (an overlay above them, such as the theme picker, still gets keys first): nothing
+    // typed there reaches the buffer underneath.
+    if s.host.overlay().is_none() && s.host.capability_prompt().is_none() {
+        if s.host.git_workbench().is_some() {
+            for k in keys {
+                let routed = s.host.git_workbench().and_then(|g| git_key(g, k));
+                match routed {
+                    Some(cmd) => s.host.command(cmd),
+                    // Unclaimed chords with Ctrl or Super (the palette, quit) still reach
+                    // the editor; plain keys stop here.
+                    None if k.ctrl || k.super_key => {
+                        s.host.handle_key(k);
+                    }
+                    None => {}
+                }
+            }
+            if s.host.quit_requested() {
+                tx.quit();
+            }
+            return true;
+        }
+        if s.host.settings_view().is_some() {
+            for k in keys {
+                let routed = s.host.settings_view().and_then(|v| settings_key(v, k));
+                match routed {
+                    Some(cmd) => s.host.command(cmd),
+                    None if k.ctrl || k.super_key => {
+                        s.host.handle_key(k);
+                    }
+                    None => {}
+                }
+            }
+            if s.host.quit_requested() {
+                tx.quit();
+            }
+            return true;
+        }
     }
     // A key that cancels a chord is unbound, yet it still closes the which-key sheet.
     let was_pending = s.host.workspace().keymap().is_pending();
@@ -187,6 +279,27 @@ fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn on_ime(s: &mut UiState, ev: &Ime, _tx: &mut Tx) -> bool {
+    // The full canvases own text input too: committed text goes to their open field and
+    // never into the buffer underneath; preedit stays with the input method.
+    if s.host.overlay().is_none() && s.host.capability_prompt().is_none() {
+        let routed = if let Some(g) = s.host.git_workbench() {
+            Some(match ev {
+                Ime::Commit(text) => git_text(g, text),
+                _ => None,
+            })
+        } else {
+            s.host.settings_view().map(|v| match ev {
+                Ime::Commit(text) => settings_text(v, text),
+                _ => None,
+            })
+        };
+        if let Some(cmd) = routed {
+            if let Some(cmd) = cmd {
+                s.host.command(cmd);
+            }
+            return matches!(ev, Ime::Preedit(..) | Ime::Commit(_) | Ime::Disabled);
+        }
+    }
     match ev {
         Ime::Preedit(text, cursor, _) => {
             s.host.ime_preedit(text, *cursor);
@@ -227,6 +340,16 @@ fn on_quit(s: &mut UiState, _tx: &mut Tx) {
     s.host.shutdown();
 }
 
+/// `family` with the `'static` lifetime `AppSpec::families` wants. The two launch defaults
+/// are static already; anything else lives for the whole process like the app itself.
+fn static_family(family: &str) -> &'static str {
+    match family {
+        host::BUNDLED_UI_FAMILY => host::BUNDLED_UI_FAMILY,
+        host::FALLBACK_MONO_FAMILY => host::FALLBACK_MONO_FAMILY,
+        other => Box::leak(other.to_owned().into_boxed_str()),
+    }
+}
+
 /// A named scene hook as Rune's `AppSpec` stores it.
 type Scene = (&'static str, fn(&mut UiState));
 
@@ -242,14 +365,18 @@ pub fn build_app(host: Box<dyn EditorHost>, launch: LaunchSpec) -> App<UiState> 
         .collect();
     // `AppSpec::scenes` wants a `'static` slice; the app lives for the whole process.
     let scenes: &'static [Scene] = Box::leak(scenes.into_boxed_slice());
+    // The first frame (and a headless `--snap`) already draws in the configured fonts.
+    let (sans, mono) = host.view_prefs().font_families();
     let spec = AppSpec {
         scenes,
         setup: Some(setup),
         poll: Some(poll),
+        families: (static_family(&sans), static_family(&mono)),
         ..AppSpec::new(launch.title, launch.size, fallback_init, view::view)
     };
     let mut state = UiState::new(host);
     state.scenes = names;
+    *state.applied_families.get_mut() = (sans, mono);
     let mut app = App::new(spec)
         .init(move || state)
         .on_key_capture(on_key_capture)

@@ -1,11 +1,82 @@
-//! Fixed layout metrics shared by the views and the row cache.
+//! Layout metrics shared by the views and the row cache: fixed chrome sizes, and the code
+//! typography ([`CodeMetrics`]) that follows the user's font size and line height.
 
-/// Code font size in points.
-pub(crate) const CODE_FONT: f32 = 13.5;
-/// Height of a Code, raw, or generated row. Fixed so `virtual_row_heights` is exact.
-pub(crate) const LINE_H: f32 = 22.0;
-/// Approximate advance of one monospace column (pointer mapping, hanging indents).
-pub(crate) const CHAR_W: f32 = CODE_FONT * 0.6;
+/// The OpenType features of code text: programming ligatures (`calt` contextual alternates
+/// and `liga` standard ligatures) on, or both explicitly off so `->`, `!=`, and `>=` draw as
+/// their separate characters.
+#[must_use]
+pub fn code_font_features(ligatures: bool) -> [([u8; 4], u16); 2] {
+    let value = u16::from(ligatures);
+    [(*b"calt", value), (*b"liga", value)]
+}
+
+/// Applies programming ligatures (`calt`, `liga`, `clig`) to a monospace code `El`.
+///
+/// Rune disables ligatures on `Family::Mono` at the element default level, while
+/// span-level features (`El::span_features`) layer after that default. Setting them across
+/// `0..byte_len` enables real OpenType ligatures when `ligatures` is true, and leaves
+/// Rune's unligated default when false.
+pub(crate) fn apply_code_ligatures(el: rune::El, byte_len: usize, ligatures: bool) -> rune::El {
+    let el = el.font_features(code_font_features(ligatures));
+    if ligatures && byte_len > 0 {
+        el.span_features(0..byte_len, [(*b"calt", 1), (*b"liga", 1), (*b"clig", 1)])
+    } else {
+        el
+    }
+}
+
+/// Code typography for the frame being built, from the host's view preferences.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CodeMetrics {
+    /// Code font size in points.
+    pub font: f32,
+    /// Height of a Code, raw, or generated row, in whole points. Fixed per frame so
+    /// `virtual_row_heights` is exact.
+    pub line_h: f32,
+    /// Advance of one monospace column in the code font, measured (pointer mapping, caret
+    /// placement, horizontal scroll, hanging indents).
+    pub char_w: f32,
+    /// Programming ligatures are on.
+    pub ligatures: bool,
+}
+
+impl Default for CodeMetrics {
+    fn default() -> Self {
+        Self {
+            font: 14.0,
+            line_h: 20.0,
+            char_w: 14.0 * MONO_ADVANCE_EM,
+            ligatures: true,
+        }
+    }
+}
+
+impl CodeMetrics {
+    /// The OpenType features for code text ([`code_font_features`]).
+    pub(crate) fn features(self) -> [([u8; 4], u16); 2] {
+        code_font_features(self.ligatures)
+    }
+
+    /// Width of the line-number column: five digits of the code font, never narrower than
+    /// [`GUTTER_W`].
+    pub(crate) fn gutter_w(self) -> f32 {
+        (self.char_w * 5.0 + 10.0).max(GUTTER_W).round()
+    }
+
+    /// Left edge of code text inside a row: git bar, line numbers, fold column.
+    pub(crate) fn code_text_x(self) -> f32 {
+        MARK_W + self.gutter_w() + TEXT_GAP
+    }
+
+    /// A key that changes whenever row specs projected with these metrics would differ.
+    pub(crate) fn cache_key(self) -> (u32, u32) {
+        (self.char_w.to_bits(), self.line_h.to_bits())
+    }
+}
+
+/// Advance of one column of a typical monospace face, in ems: the estimate used before the
+/// code font can be measured.
+pub(crate) const MONO_ADVANCE_EM: f32 = 0.6;
 /// Body font size of rich Markdown.
 pub(crate) const MD_FONT: f32 = 15.5;
 /// Base line height of rich Markdown, used for row estimates.
@@ -45,8 +116,6 @@ pub(crate) const DRAWER_MAX_H: f32 = 640.0;
 pub(crate) const PREVIEW_MIN_WINDOW_W: f32 = 960.0;
 /// Width of the theme picker sheet.
 pub(crate) const THEME_SHEET_W: f32 = 420.0;
-/// Left edge of code text inside a row.
-pub(crate) const CODE_TEXT_X: f32 = MARK_W + GUTTER_W + TEXT_GAP;
 /// Rows kept visible between the caret and the top or bottom of a pane (scrolloff).
 pub(crate) const SCROLLOFF_ROWS: usize = 3;
 /// Mermaid diagrams never get narrower than this.

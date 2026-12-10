@@ -7,6 +7,7 @@ use zeile_core::{BufferKind, CommandId, Mode, PromptKind, Severity, SplitAxis, S
 use zeile_protocol::PanelLayout;
 
 use crate::chrome::command_strip;
+use crate::git_workbench::git_workbench;
 use crate::graph::{GRAPH_PLUGIN, mini_graph_card};
 use crate::host::{ChromeInfo, UiCommand};
 use crate::icons;
@@ -17,6 +18,7 @@ use crate::motion;
 use crate::overlay::{capability_modal, quit_modal, render_overlay, whichkey_sheet};
 use crate::pane::{body_key, render_pane, scroll_key};
 use crate::panel::{render_canvas, render_document};
+use crate::settings::settings_studio;
 use crate::start::start_page;
 use crate::state::UiState;
 use crate::status::{mode_pill, status_line, terminal_focused};
@@ -27,6 +29,7 @@ use crate::toast::toast_stack;
 /// Rune's `view` callback.
 pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     s.prune();
+    s.refresh_metrics();
     let t = s.theme();
     let chrome = s.host.chrome();
     s.zen.set(chrome.zen_mode);
@@ -84,6 +87,15 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             }
         }
     }
+    // The Git Workbench and the Config Studio replace the panes and the sidebar while open.
+    let mut full_canvas: Option<El> = if let Some(g) = s.host.git_workbench() {
+        Some(git_workbench(s, &t, g))
+    } else {
+        s.host
+            .settings_view()
+            .map(|v| settings_studio(s, &t, v, cx.window_size().0))
+    };
+    let canvas_open = full_canvas.is_some();
     let mut root = col()
         .key("root")
         .w_full()
@@ -98,7 +110,10 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             },
         );
     if chrome.zen_mode {
-        root = root.child(zen_body(s, &t, &chrome));
+        root = root.child(match full_canvas.take() {
+            Some(c) => c,
+            None => zen_body(s, &t, &chrome),
+        });
     } else {
         if !chrome.minimal_mode {
             root = root.child(command_strip(s, &t, &chrome));
@@ -106,49 +121,65 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         if let Some(c) = s.host.conflict() {
             root = root.child(conflict_banner(&t, &c.path));
         }
-        let center: El = if let Some(page) = s.host.start_page() {
-            start_page(&t, page)
-        } else if let Some(p) = canvas_panel {
-            render_canvas(&t, &p.plugin, &p.document)
+        if let Some(c) = full_canvas.take() {
+            root = root.child(
+                row()
+                    .key("body")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .animate_layout()
+                    .child(c),
+            );
+            if let Some(d) = s.host.terminal_drawer().filter(|d| d.visible) {
+                root = root.child(terminal_drawer(&t, d, s.blink_on(), s.drawer_h));
+            }
+            root = root.child(status_line(s, &t, &chrome));
         } else {
-            let root_node = match ws.maximized_pane() {
-                Some(p) if ws.layout().panes().contains(&p) => SplitNode::Leaf(p),
-                _ => ws.layout().root().clone(),
+            let center: El = if let Some(page) = s.host.start_page() {
+                start_page(&t, page)
+            } else if let Some(p) = canvas_panel {
+                render_canvas(&t, &p.plugin, &p.document)
+            } else {
+                let root_node = match ws.maximized_pane() {
+                    Some(p) if ws.layout().panes().contains(&p) => SplitNode::Leaf(p),
+                    _ => ws.layout().root().clone(),
+                };
+                split(s, &t, &root_node, cx)
             };
-            split(s, &t, &root_node, cx)
-        };
-        // The agent HUD floats over the bottom of the canvas, frosted so the code under it
-        // stays legible.
-        let hud = s.host.agent_follow().filter(|b| b.active).map(|b| {
-            row()
-                .key("agent-hud-dock")
-                .pin(Some(0.0), None, Some(0.0), Some(18.0))
-                .justify_center()
-                .child(agent_follow_hud(&t, b, s.blink_on()))
-        });
-        let panes = row()
-            .key("panes")
-            .grow(1.0)
-            .min_w(0.0)
-            .h_full()
-            .animate_layout()
-            .child(center)
-            .children(hud);
-        let mut body = row()
-            .key("body")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .animate_layout()
-            .child(panes);
-        if has_rail(s) {
-            body = body.child(sidebar(s, &t, &chrome));
+            // The agent HUD floats over the bottom of the canvas, frosted so the code under it
+            // stays legible.
+            let hud = s.host.agent_follow().filter(|b| b.active).map(|b| {
+                row()
+                    .key("agent-hud-dock")
+                    .pin(Some(0.0), None, Some(0.0), Some(18.0))
+                    .justify_center()
+                    .child(agent_follow_hud(&t, b, s.blink_on()))
+            });
+            let panes = row()
+                .key("panes")
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .animate_layout()
+                .child(center)
+                .children(hud);
+            let mut body = row()
+                .key("body")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .animate_layout()
+                .child(panes);
+            if has_rail(s) {
+                body = body.child(sidebar(s, &t, &chrome));
+            }
+            root = root.child(body);
+            if let Some(d) = s.host.terminal_drawer().filter(|d| d.visible) {
+                root = root.child(terminal_drawer(&t, d, s.blink_on(), s.drawer_h));
+            }
+            root = root.child(status_line(s, &t, &chrome));
         }
-        root = root.child(body);
-        if let Some(d) = s.host.terminal_drawer().filter(|d| d.visible) {
-            root = root.child(terminal_drawer(&t, d, s.blink_on(), s.drawer_h));
-        }
-        root = root.child(status_line(s, &t, &chrome));
     }
     let overlay = s.host.overlay();
     if let Some(o) = overlay {
@@ -156,7 +187,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     }
     let modal = s.host.capability_prompt().is_some() || s.host.quit_confirm().is_some();
     // The which-key sheet belongs to the editor; any overlay or modal hides it.
-    let pending = ws.keymap().is_pending() && overlay.is_none() && !modal;
+    let pending = ws.keymap().is_pending() && overlay.is_none() && !modal && !canvas_open;
     if s.whichkey_due(pending, s.host.view_prefs().whichkey_delay_ms) {
         root = root.child(whichkey_sheet(s, &t));
     }
