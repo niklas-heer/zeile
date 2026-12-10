@@ -2955,8 +2955,9 @@ fn the_start_page_follows_choices_and_gets_out_of_the_way() {
 
 #[test]
 fn the_start_page_lists_recent_projects_and_opens_one() {
-    let dir = test_dir("shell-recent");
-    let other = test_dir("shell-recent-other");
+    // Sessions store canonical roots; macOS temp dirs sit behind the /var symlink.
+    let dir = test_dir("shell-recent").canonicalize().unwrap();
+    let other = test_dir("shell-recent-other").canonicalize().unwrap();
     let sessions = test_dir("shell-recent-sessions");
     let mut c = Controller::new(ControllerOptions {
         session_path: Some(sessions.join("session-here.json")),
