@@ -20,13 +20,21 @@
 //! - Network commands are killed after [`GIT_NETWORK_TIMEOUT`].
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use similar::{DiffTag, TextDiff};
+use zeile_core::LanguageId;
 
+use crate::diff_highlight::{
+    MAX_HIGHLIGHT_SOURCE_BYTES, compute_intraline_emphasis, highlight_with_engine,
+    language_highlights, split_diff_sections,
+};
 use crate::proc;
+use crate::syntax::{SyntaxEngine, SyntaxSpan};
 
 /// How a line differs from the Git base.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -336,7 +344,7 @@ fn git_run(repo_root: &Path, args: &[&str], opts: GitRun<'_>) -> Result<GitOutpu
 }
 
 /// A read-only command's stdout.
-fn git_read(repo_root: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git_read(repo_root: &Path, args: &[&str]) -> Result<String, String> {
     git_run(repo_root, args, GitRun::default()).map(|o| o.text())
 }
 
@@ -359,7 +367,7 @@ fn git_stash(repo_root: &Path, args: &[&str]) -> Result<GitOutput, String> {
     )
 }
 
-fn git_network(repo_root: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git_network(repo_root: &Path, args: &[&str]) -> Result<String, String> {
     git_run(
         repo_root,
         args,
@@ -495,7 +503,7 @@ fn current_branch(repo_root: &Path) -> Option<String> {
 // ----- structured diffs ---------------------------------------------------------
 
 /// What a line of a [`DiffHunk`] is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DiffLineKind {
     /// Unchanged context.
     Context,
@@ -506,7 +514,7 @@ pub enum DiffLineKind {
 }
 
 /// One line of a [`DiffHunk`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DiffLine {
     pub kind: DiffLineKind,
     /// 1-based line in the old file, for context and removed lines.
@@ -516,10 +524,41 @@ pub struct DiffLine {
     /// The line without its `+`/`-`/space prefix or line break. Header
     /// lines keep their full text.
     pub text: String,
+    /// Syntax highlight spans; UTF-8 byte ranges relative to `text`, sorted
+    /// and non-overlapping. Empty until a highlighter runs (see
+    /// [`crate::diff_highlight`]) and always empty for header lines.
+    #[serde(default)]
+    pub spans: Vec<SyntaxSpan>,
+    /// Changed words of a removed line paired with an added line (or the
+    /// reverse): UTF-8 byte ranges relative to `text`, on char boundaries,
+    /// sorted and disjoint. Empty for lines without a similar partner (see
+    /// [`compute_intraline_emphasis`]).
+    #[serde(default)]
+    pub emphasis: Vec<Range<usize>>,
+}
+
+impl DiffLine {
+    /// A line without highlight spans or emphasis.
+    #[must_use]
+    pub fn new(
+        kind: DiffLineKind,
+        old_line: Option<u32>,
+        new_line: Option<u32>,
+        text: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            old_line,
+            new_line,
+            text: text.into(),
+            spans: Vec::new(),
+            emphasis: Vec::new(),
+        }
+    }
 }
 
 /// One hunk of a file diff.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct DiffHunk {
     /// Position among the file's hunks, from 0.
     pub index: usize,
@@ -560,7 +599,7 @@ impl DiffHunk {
 }
 
 /// The parsed diff of one file.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct ParsedFileDiff {
     pub path: String,
     /// True for index vs `HEAD`, false for working tree vs index.
@@ -660,12 +699,7 @@ pub fn parse_unified_diff(path: &str, staged: bool, raw: &str) -> ParsedFileDiff
             old_count,
             new_start,
             new_count,
-            lines: vec![DiffLine {
-                kind: DiffLineKind::Header,
-                old_line: None,
-                new_line: None,
-                text: bare.to_owned(),
-            }],
+            lines: vec![DiffLine::new(DiffLineKind::Header, None, None, bare)],
             raw_patch: String::new(),
         };
         let mut body = String::new();
@@ -678,12 +712,8 @@ pub fn parse_unified_diff(path: &str, staged: bool, raw: &str) -> ParsedFileDiff
             let bare = strip_eol(line);
             if bare.starts_with('\\') {
                 // `\ No newline at end of file` belongs to the line before.
-                hunk.lines.push(DiffLine {
-                    kind: DiffLineKind::Header,
-                    old_line: None,
-                    new_line: None,
-                    text: bare.to_owned(),
-                });
+                hunk.lines
+                    .push(DiffLine::new(DiffLineKind::Header, None, None, bare));
                 push_line(&mut body, line);
                 i += 1;
                 continue;
@@ -718,12 +748,8 @@ pub fn parse_unified_diff(path: &str, staged: bool, raw: &str) -> ParsedFileDiff
                     (Some(old_no - 1), Some(new_no - 1))
                 }
             };
-            hunk.lines.push(DiffLine {
-                kind,
-                old_line,
-                new_line,
-                text: text.to_owned(),
-            });
+            hunk.lines
+                .push(DiffLine::new(kind, old_line, new_line, text));
             push_line(&mut body, line);
             i += 1;
         }
@@ -748,6 +774,13 @@ const DIFF_ARGS: &[&str] = &[
 /// when `staged`. An untracked file reads as one all-added hunk whose patch
 /// creates the file, so [`stage_hunk`] adds it. Text that is not UTF-8
 /// cannot round-trip through a patch string and reads as binary.
+///
+/// Every line carries syntax [`DiffLine::spans`] and changed-word
+/// [`DiffLine::emphasis`]. Spans come from highlighting both whole files
+/// once (`HEAD` and index blobs, the working tree file; each at most
+/// [`MAX_HIGHLIGHT_SOURCE_BYTES`]), so multi-line strings and comments are
+/// exact; hunks whose file text is unavailable or does not match fall back
+/// to fragment highlighting (see [`crate::diff_highlight`]).
 pub fn file_diff_parsed(
     repo_root: &Path,
     rel_path: &str,
@@ -760,7 +793,9 @@ pub fn file_diff_parsed(
     }
     args.extend(["--", rel_path]);
     let mut raw = git_run(repo_root, &args, GitRun::default())?.stdout;
+    let mut untracked = false;
     if raw.is_empty() && !staged && is_untracked_path(repo_root, rel_path)? {
+        untracked = true;
         resolve_inside_root(repo_root, rel_path)?;
         let mut args: Vec<&str> = DIFF_ARGS
             .iter()
@@ -778,7 +813,7 @@ pub fn file_diff_parsed(
         )?
         .stdout;
     }
-    Ok(match String::from_utf8(raw) {
+    let mut parsed = match String::from_utf8(raw) {
         Ok(text) => parse_unified_diff(rel_path, staged, &text),
         Err(_) => ParsedFileDiff {
             path: rel_path.to_owned(),
@@ -786,13 +821,162 @@ pub fn file_diff_parsed(
             binary: true,
             hunks: Vec::new(),
         },
-    })
+    };
+    if !parsed.binary && !parsed.hunks.is_empty() {
+        let (old, new) = if language_highlights(LanguageId::from_path(Path::new(rel_path))) {
+            diff_sources(repo_root, rel_path, staged, untracked)
+        } else {
+            (None, None)
+        };
+        highlight_with_engine(
+            &mut SyntaxEngine::new(),
+            &mut parsed,
+            old.as_deref(),
+            new.as_deref(),
+        );
+        compute_intraline_emphasis(&mut parsed);
+    }
+    Ok(parsed)
 }
 
-/// `git show` of one commit: the header, a diffstat, and the patch. `rev` is
-/// a hash or a plain ref expression; it may not start with `-` or name a
-/// range.
-pub fn commit_diff(repo_root: &Path, rev: &str) -> Result<String, String> {
+/// The old and new full text of a [`file_diff_parsed`] diff, where available:
+/// `HEAD` and index blobs for a staged diff, the index blob and the working
+/// tree file otherwise.
+fn diff_sources(
+    repo_root: &Path,
+    rel_path: &str,
+    staged: bool,
+    untracked: bool,
+) -> (Option<String>, Option<String>) {
+    // `:0:` names stage 0 explicitly, so a path such as `0:x` stays a path.
+    let index = format!(":0:{rel_path}");
+    if staged {
+        let mut blobs = read_blob_texts(
+            repo_root,
+            &[format!("HEAD:{rel_path}"), index],
+            MAX_HIGHLIGHT_SOURCE_BYTES,
+        )
+        .into_iter();
+        let old = blobs.next().flatten();
+        return (old, blobs.next().flatten());
+    }
+    let old = if untracked {
+        None
+    } else {
+        read_blob_texts(repo_root, &[index], MAX_HIGHLIGHT_SOURCE_BYTES)
+            .pop()
+            .flatten()
+    };
+    (
+        old,
+        read_worktree_text(repo_root, rel_path, MAX_HIGHLIGHT_SOURCE_BYTES),
+    )
+}
+
+/// The working tree text of `rel_path` when it is a regular UTF-8 file of at
+/// most `max_bytes` without NUL bytes.
+fn read_worktree_text(repo_root: &Path, rel_path: &str, max_bytes: usize) -> Option<String> {
+    let path = resolve_inside_root(repo_root, rel_path).ok()?;
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let text = String::from_utf8(std::fs::read(&path).ok()?).ok()?;
+    (text.len() <= max_bytes && !text.contains('\0')).then_some(text)
+}
+
+fn is_object_name(name: &str) -> bool {
+    matches!(name.len(), 40 | 64) && name.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The text of each blob named by `specs` (`HEAD:path`, `:0:path`,
+/// `<sha>^:path`), or `None` when it is missing, not a blob, larger than
+/// `max_bytes`, not UTF-8, or contains NUL. Two `git cat-file` runs in
+/// total: sizes first, then only the blobs within the limit. Specs reach git
+/// on stdin, never as arguments.
+pub(crate) fn read_blob_texts(
+    repo_root: &Path,
+    specs: &[String],
+    max_bytes: usize,
+) -> Vec<Option<String>> {
+    let mut out = vec![None; specs.len()];
+    let valid: Vec<usize> = (0..specs.len())
+        .filter(|&i| !specs[i].is_empty() && !specs[i].contains(['\n', '\r', '\0']))
+        .collect();
+    if valid.is_empty() {
+        return out;
+    }
+    let input: String = valid.iter().map(|&i| format!("{}\n", specs[i])).collect();
+    let Ok(check) = git_run(
+        repo_root,
+        &[
+            "cat-file",
+            "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+        ],
+        GitRun {
+            stdin: Some(input.as_bytes()),
+            ..GitRun::default()
+        },
+    ) else {
+        return out;
+    };
+    let mut wanted: Vec<(usize, String)> = Vec::new();
+    for (line, &slot) in check.text().lines().zip(&valid) {
+        let mut parts = line.split(' ');
+        if let (Some(name), Some("blob"), Some(size), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+            && is_object_name(name)
+            && size.parse::<usize>().is_ok_and(|n| n <= max_bytes)
+        {
+            wanted.push((slot, name.to_owned()));
+        }
+    }
+    if wanted.is_empty() {
+        return out;
+    }
+    let input: String = wanted.iter().map(|(_, name)| format!("{name}\n")).collect();
+    let Ok(batch) = git_run(
+        repo_root,
+        &["cat-file", "--batch"],
+        GitRun {
+            stdin: Some(input.as_bytes()),
+            ..GitRun::default()
+        },
+    ) else {
+        return out;
+    };
+    let data = batch.stdout;
+    let mut pos = 0;
+    for (slot, _) in &wanted {
+        let Some(nl) = data[pos..].iter().position(|b| *b == b'\n') else {
+            break;
+        };
+        let header = String::from_utf8_lossy(&data[pos..pos + nl]).into_owned();
+        pos += nl + 1;
+        let mut parts = header.split(' ');
+        let (Some(_), Some(kind), Some(size)) = (parts.next(), parts.next(), parts.next()) else {
+            // `<name> missing`: no content follows.
+            continue;
+        };
+        let Ok(size) = size.parse::<usize>() else {
+            break;
+        };
+        let Some(content) = data.get(pos..pos + size) else {
+            break;
+        };
+        pos += size + 1;
+        if kind == "blob" {
+            out[*slot] = String::from_utf8(content.to_vec())
+                .ok()
+                .filter(|t| !t.contains('\0'));
+        }
+    }
+    out
+}
+
+/// The full hash of the commit `rev` names. `rev` is a hash or a plain ref
+/// expression; it may not start with `-` or name a range.
+fn resolve_commit(repo_root: &Path, rev: &str) -> Result<String, String> {
     validate_revision(rev)?;
     let commit = format!("{rev}^{{commit}}");
     let sha = git_read(repo_root, &["rev-parse", "--verify", "--quiet", &commit])
@@ -801,6 +985,14 @@ pub fn commit_diff(repo_root: &Path, rev: &str) -> Result<String, String> {
     if sha.is_empty() || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(format!("unknown commit {rev:?}"));
     }
+    Ok(sha.to_owned())
+}
+
+/// `git show` of one commit: the header, a diffstat, and the patch. `rev` is
+/// a hash or a plain ref expression; it may not start with `-` or name a
+/// range.
+pub fn commit_diff(repo_root: &Path, rev: &str) -> Result<String, String> {
+    let sha = resolve_commit(repo_root, rev)?;
     git_read(
         repo_root,
         &[
@@ -812,10 +1004,85 @@ pub fn commit_diff(repo_root: &Path, rev: &str) -> Result<String, String> {
             "--format=fuller",
             "--stat",
             "--patch",
-            sha,
+            &sha,
             "--",
         ],
     )
+}
+
+/// The patch of one commit split into one [`ParsedFileDiff`] per file, with
+/// syntax [`DiffLine::spans`] and changed-word [`DiffLine::emphasis`]. A
+/// merge commit is shown against its first parent. Each file is highlighted
+/// from its full old (`<rev>^:<path>`) and new (`<rev>:<path>`) blobs when
+/// they are at most [`MAX_HIGHLIGHT_SOURCE_BYTES`], with per-hunk fragment
+/// highlighting as the fallback (a root commit's files, oversized blobs).
+/// `rev` follows the rules of [`commit_diff`].
+pub fn commit_diff_parsed(repo_root: &Path, rev: &str) -> Result<Vec<ParsedFileDiff>, String> {
+    let sha = resolve_commit(repo_root, rev)?;
+    let raw = git_run(
+        repo_root,
+        &[
+            "-c",
+            "core.quotePath=false",
+            "show",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-show-signature",
+            "--format=",
+            "--patch",
+            "-m",
+            "--first-parent",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            &sha,
+            "--",
+        ],
+        GitRun::default(),
+    )?
+    .text();
+    let sections: Vec<_> = split_diff_sections(&raw)
+        .into_iter()
+        .filter(|s| !s.combined)
+        .collect();
+    let mut parsed: Vec<ParsedFileDiff> = sections
+        .iter()
+        .map(|s| parse_unified_diff(&s.path(), false, &s.text))
+        .collect();
+    // One blob request for every highlightable file: (file, old side?) slots.
+    let mut specs = Vec::new();
+    let mut slots: Vec<(usize, bool)> = Vec::new();
+    for (i, (section, diff)) in sections.iter().zip(&parsed).enumerate() {
+        if diff.binary
+            || diff.hunks.is_empty()
+            || !language_highlights(LanguageId::from_path(Path::new(&diff.path)))
+        {
+            continue;
+        }
+        if let Some(old) = &section.old_path {
+            specs.push(format!("{sha}^:{old}"));
+            slots.push((i, true));
+        }
+        if let Some(new) = &section.new_path {
+            specs.push(format!("{sha}:{new}"));
+            slots.push((i, false));
+        }
+    }
+    let blobs = read_blob_texts(repo_root, &specs, MAX_HIGHLIGHT_SOURCE_BYTES);
+    let mut sources: Vec<(Option<String>, Option<String>)> = vec![(None, None); parsed.len()];
+    for ((file, old_side), blob) in slots.into_iter().zip(blobs) {
+        if old_side {
+            sources[file].0 = blob;
+        } else {
+            sources[file].1 = blob;
+        }
+    }
+    let mut engine = SyntaxEngine::new();
+    for (diff, (old, new)) in parsed.iter_mut().zip(&sources) {
+        highlight_with_engine(&mut engine, diff, old.as_deref(), new.as_deref());
+        compute_intraline_emphasis(diff);
+    }
+    Ok(parsed)
 }
 
 // ----- workbench snapshot -------------------------------------------------------
@@ -2377,6 +2644,213 @@ index 1111111..2222222 100644
         );
         assert!(
             load_workbench_snapshot(&std::env::temp_dir().join("zeile-not-a-repo-xyz"), 1).is_err()
+        );
+    }
+    /// The syntax kinds of `line`'s spans, as `(token, kind)`.
+    fn span_tokens(line: &DiffLine) -> Vec<(&str, crate::syntax::SyntaxTokenKind)> {
+        line.spans
+            .iter()
+            .map(|s| (&line.text[s.start_byte..s.end_byte], s.kind))
+            .collect()
+    }
+
+    fn find_line<'a>(diff: &'a ParsedFileDiff, text: &str) -> &'a DiffLine {
+        diff.hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .find(|l| l.text == text)
+            .unwrap_or_else(|| panic!("no line {text:?} in {diff:#?}"))
+    }
+
+    #[test]
+    fn file_diffs_are_highlighted_from_whole_files() {
+        use crate::syntax::SyntaxTokenKind as K;
+        if !has_git() {
+            return;
+        }
+        let dir = workbench_repo("git-highlight");
+        let root = dir.path();
+        let base =
+            "/* Header comment\n   still a comment\n   and more */\nfn a() -> u8 {\n    1\n}\n";
+        dir.write("src/lib.rs", base);
+        dir.write("notes.txt", "plain words here\n");
+        git(root, &["add", "--all"]);
+        git_commit(root, "initial").expect("commit");
+
+        // Staged: HEAD vs index.
+        let staged_text = base.replace("   still a comment\n", "   still a comment, edited\n");
+        dir.write("src/lib.rs", &staged_text);
+        git(root, &["add", "src/lib.rs"]);
+        // Unstaged: index vs working tree.
+        let work_text = staged_text.replace("    1\n", "    let two: u8 = 2;\n    two\n");
+        dir.write("src/lib.rs", &work_text);
+
+        let staged = file_diff_parsed(root, "src/lib.rs", true).expect("staged diff");
+        let removed = find_line(&staged, "   still a comment");
+        assert_eq!(removed.kind, DiffLineKind::Removed);
+        // The middle of a block comment is a comment only with the whole file.
+        assert_eq!(
+            span_tokens(removed),
+            vec![("   still a comment", K::Comment)]
+        );
+        let added = find_line(&staged, "   still a comment, edited");
+        assert_eq!(
+            span_tokens(added),
+            vec![("   still a comment, edited", K::Comment)]
+        );
+        assert_eq!(
+            added
+                .emphasis
+                .iter()
+                .map(|r| &added.text[r.clone()])
+                .collect::<Vec<_>>(),
+            vec![", edited"]
+        );
+
+        let unstaged = file_diff_parsed(root, "src/lib.rs", false).expect("diff");
+        let let_line = find_line(&unstaged, "    let two: u8 = 2;");
+        assert!(span_tokens(let_line).contains(&("let", K::Keyword)));
+        assert!(span_tokens(let_line).contains(&("u8", K::Type)));
+        let sig = find_line(&unstaged, "fn a() -> u8 {");
+        assert!(span_tokens(sig).contains(&("a", K::Function)), "{sig:?}");
+
+        // Untracked files highlight from the working tree alone.
+        dir.write("src/new.rs", "// fresh\nconst N: u32 = 3;\n");
+        let untracked = file_diff_parsed(root, "src/new.rs", false).expect("diff");
+        let line = find_line(&untracked, "const N: u32 = 3;");
+        assert!(span_tokens(line).contains(&("const", K::Keyword)));
+
+        // Plain text gets emphasis but no spans.
+        dir.write("notes.txt", "plain words there\n");
+        let notes = file_diff_parsed(root, "notes.txt", false).expect("diff");
+        let changed = find_line(&notes, "plain words there");
+        assert!(changed.spans.is_empty());
+        assert_eq!(&changed.text[changed.emphasis[0].clone()], "there");
+    }
+
+    #[test]
+    fn blob_texts_are_read_in_one_batch_with_limits() {
+        if !has_git() {
+            return;
+        }
+        let dir = workbench_repo("git-blobs");
+        let root = dir.path();
+        dir.write("a b.txt", "spaced\n");
+        dir.write("big.txt", &"x".repeat(100));
+        dir.write("0:odd.txt", "odd\n");
+        git(root, &["add", "--all"]);
+        git_commit(root, "initial").expect("commit");
+        let specs: Vec<String> = [
+            "HEAD:a b.txt",
+            "HEAD:missing.txt",
+            ":0:big.txt",
+            "HEAD",
+            ":0:0:odd.txt",
+            "HEAD:bad\nname",
+            "",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let blobs = read_blob_texts(root, &specs, 50);
+        assert_eq!(
+            blobs,
+            vec![
+                Some("spaced\n".to_owned()),
+                None,
+                None, // larger than the limit
+                None, // a commit, not a blob
+                Some("odd\n".to_owned()),
+                None,
+                None,
+            ]
+        );
+        assert!(read_blob_texts(root, &[], 50).is_empty());
+    }
+
+    #[test]
+    fn commit_diffs_parse_per_file_with_highlighting() {
+        use crate::syntax::SyntaxTokenKind as K;
+        if !has_git() {
+            return;
+        }
+        let dir = workbench_repo("git-commit-parsed");
+        let root = dir.path();
+        dir.write(
+            "src/main.rs",
+            "/* multi\n   line */\nfn main() {\n    run(1);\n}\n",
+        );
+        dir.write("old name.py", "def f():\n    return 1\n");
+        git(root, &["add", "--all"]);
+        let root_commit = git_commit(root, "initial").expect("commit");
+
+        // The root commit has no parent: fragment highlighting only.
+        let first = commit_diff_parsed(root, &root_commit).expect("root commit");
+        assert_eq!(
+            first.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            vec!["old name.py", "src/main.rs"]
+        );
+        let main = &first[1];
+        assert!(span_tokens(find_line(main, "fn main() {")).contains(&("fn", K::Keyword)));
+
+        dir.write(
+            "src/main.rs",
+            "/* multi\n   line, edited */\nfn main() {\n    run(2);\n}\n",
+        );
+        git(root, &["mv", "old name.py", "new name.py"]);
+        dir.write("new name.py", "def f():\n    return 2\n");
+        git(root, &["add", "--all"]);
+        git_commit(root, "second").expect("commit");
+        let second = commit_diff_parsed(root, "HEAD").expect("parsed");
+        let names: Vec<&str> = second.iter().map(|f| f.path.as_str()).collect();
+        assert!(names.contains(&"new name.py"), "{names:?}");
+        let main = second
+            .iter()
+            .find(|f| f.path == "src/main.rs")
+            .expect("main.rs");
+        // Whole blobs make the comment's second line a comment.
+        assert_eq!(
+            span_tokens(find_line(main, "   line, edited */")),
+            vec![("   line, edited */", K::Comment)]
+        );
+        let run = find_line(main, "    run(2);");
+        assert!(span_tokens(run).contains(&("run", K::Function)));
+        assert_eq!(&run.text[run.emphasis[0].clone()], "2");
+        let py = second.iter().find(|f| f.path == "new name.py").expect("py");
+        assert!(span_tokens(find_line(py, "    return 2")).contains(&("return", K::Keyword)));
+
+        // A merge is shown against its first parent.
+        git(root, &["checkout", "--quiet", "-b", "side"]);
+        dir.write("side.rs", "fn side() {}\n");
+        git(root, &["add", "--all"]);
+        git_commit(root, "side").expect("commit");
+        git(root, &["checkout", "--quiet", "main"]);
+        git(
+            root,
+            &[
+                "merge",
+                "--quiet",
+                "--no-ff",
+                "--no-edit",
+                "-m",
+                "merge",
+                "side",
+            ],
+        );
+        let merge = commit_diff_parsed(root, "HEAD").expect("merge");
+        assert_eq!(
+            merge.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            vec!["side.rs"]
+        );
+
+        assert!(commit_diff_parsed(root, "-p").is_err());
+        assert!(commit_diff_parsed(root, "HEAD..HEAD~1").is_err());
+        assert!(commit_diff_parsed(root, "nope").is_err());
+        // The string helper still works.
+        assert!(
+            commit_diff(root, "HEAD~1")
+                .expect("show")
+                .contains("Author")
         );
     }
 }

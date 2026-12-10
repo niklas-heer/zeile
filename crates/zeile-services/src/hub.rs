@@ -18,11 +18,14 @@ use zeile_core::{BufferId, DocumentText, LanguageId, Revision, TreeSitterEdit, U
 
 use crate::Waker;
 use crate::files::{DirEntryInfo, FilePreviewReply, FilePreviewWorker, list_workspace_dir};
+use crate::forge::ReviewVerdict;
 use crate::git::{
     GitDiffOutput, GitStatusItem, GutterChange, compute_gutter_diff, git_commit, git_diff_file,
     git_head_file, git_repo_root, git_stage, git_status, git_unstage,
 };
-use crate::git_workbench::{GitWorkbenchAction, GitWorkbenchReply, GitWorkbenchWorker};
+use crate::git_workbench::{
+    ForgeAction, ForgeReply, ForgeWorker, GitWorkbenchAction, GitWorkbenchReply, GitWorkbenchWorker,
+};
 use crate::lsp::{
     LspClient, LspEvent, LspRequestId, LspServerConfig, LspTextEdit, default_server_for_language,
 };
@@ -617,6 +620,8 @@ pub struct ServiceHub {
     preview: Option<FilePreviewWorker>,
     /// Started on the first Git workbench request.
     git_workbench: Option<GitWorkbenchWorker>,
+    /// Started on the first forge (pull / merge request) request.
+    forge: Option<ForgeWorker>,
     lsp: HashMap<LanguageId, LspEntry>,
     next_lsp_gen: u64,
     threads: Vec<JoinHandle<()>>,
@@ -704,6 +709,7 @@ impl ServiceHub {
             watcher,
             preview: None,
             git_workbench: None,
+            forge: None,
             lsp: HashMap::new(),
             next_lsp_gen: 1,
             threads,
@@ -1185,6 +1191,97 @@ impl ServiceHub {
         replies
     }
 
+    // --- forge reviews ---
+
+    fn forge(&mut self) -> &ForgeWorker {
+        let root = &self.root;
+        let waker = &self.sink.waker;
+        self.forge
+            .get_or_insert_with(|| ForgeWorker::new(root.clone(), waker.clone()))
+    }
+
+    /// Detects the repository's forge and lists up to `limit` open pull /
+    /// merge requests on the forge thread; the result arrives as
+    /// [`ForgeReply::List`] from [`ServiceHub::poll_forge`].
+    pub fn request_forge_list(&mut self, limit: usize) -> RequestId {
+        self.forge().request_list(limit)
+    }
+
+    /// Loads one review's description, checks, comments, and highlighted
+    /// files; the result arrives as [`ForgeReply::Detail`].
+    pub fn request_forge_detail(&mut self, number: u64) -> RequestId {
+        self.forge().request_detail(number)
+    }
+
+    /// Opens a review of the current branch against `base` (the default
+    /// branch when empty); the URL arrives as [`ForgeReply::Action`].
+    pub fn request_forge_create(
+        &mut self,
+        title: &str,
+        body: &str,
+        base: &str,
+        draft: bool,
+    ) -> RequestId {
+        self.forge().request_action(ForgeAction::Create {
+            title: title.to_owned(),
+            body: body.to_owned(),
+            base: base.to_owned(),
+            draft,
+        })
+    }
+
+    /// Approves, requests changes on, or comments on review `number`.
+    pub fn request_forge_review(
+        &mut self,
+        number: u64,
+        verdict: ReviewVerdict,
+        body: &str,
+    ) -> RequestId {
+        self.forge().request_action(ForgeAction::Review {
+            number,
+            verdict,
+            body: body.to_owned(),
+        })
+    }
+
+    /// Checks review `number`'s branch out locally.
+    pub fn request_forge_checkout(&mut self, number: u64) -> RequestId {
+        self.forge().request_action(ForgeAction::Checkout(number))
+    }
+
+    /// Merges review `number`, squashing when `squash`.
+    pub fn request_forge_merge(&mut self, number: u64, squash: bool) -> RequestId {
+        self.forge()
+            .request_action(ForgeAction::Merge { number, squash })
+    }
+
+    /// Loads one commit as parsed, syntax-highlighted files with
+    /// changed-word emphasis; the result arrives as
+    /// [`ForgeReply::CommitDiff`] from [`ServiceHub::poll_forge`]. Runs on
+    /// the forge thread so the workbench's [`GitWorkbenchReply`] stays
+    /// unchanged; [`ServiceHub::request_git_commit_diff`] still returns the
+    /// raw text.
+    pub fn request_git_commit_diff_parsed(&mut self, rev: &str) -> RequestId {
+        self.forge().request_commit_diff(rev)
+    }
+
+    /// Every forge reply available now, in order. A finished checkout or
+    /// merge also refreshes the gutter's cached `HEAD` contents.
+    #[must_use]
+    pub fn poll_forge(&self) -> Vec<ForgeReply> {
+        let replies = self
+            .forge
+            .as_ref()
+            .map(ForgeWorker::poll)
+            .unwrap_or_default();
+        if replies.iter().any(|r| {
+            matches!(r, ForgeReply::Action { action, result: Ok(_), .. } if action.changes_worktree())
+        }) {
+            self.git_refresh();
+        }
+        replies
+    }
+
     // --- replies ---
 
     /// Every reply available now, without blocking: worker results, watcher
@@ -1230,6 +1327,9 @@ impl ServiceHub {
         }
         if let Some(mut workbench) = self.git_workbench.take() {
             workbench.shutdown();
+        }
+        if let Some(mut forge) = self.forge.take() {
+            forge.shutdown();
         }
         // Shut language servers down in parallel so quitting stays quick.
         let mut clients: Vec<LspClient> = self.lsp.drain().map(|(_, e)| e.client).collect();
@@ -1453,6 +1553,109 @@ mod tests {
             }
         }
         assert!(wakes.load(Ordering::SeqCst) >= ids.len());
+        hub.shutdown();
+        hub.shutdown();
+    }
+
+    #[test]
+    fn forge_requests_reply_in_order_without_a_forge() {
+        use std::time::Instant;
+
+        use crate::forge::ForgeKind;
+
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = crate::test_support::TempDir::new("hub-forge");
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .output()
+                .expect("git")
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "--quiet", "--initial-branch=main"]);
+        git(&["config", "user.name", "Zeile Test"]);
+        git(&["config", "user.email", "zeile@example.invalid"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        git(&["config", "core.hooksPath", "/dev/null"]);
+        dir.write("lib.rs", "fn one() -> u8 {\n    1\n}\n");
+        git(&["add", "--all"]);
+        git(&["commit", "--quiet", "-m", "initial"]);
+
+        let mut hub = ServiceHub::new(ServiceHubConfig::new(root));
+        assert!(hub.poll_forge().is_empty(), "no worker yet");
+        let list = hub.request_forge_list(30);
+        let list_again = hub.request_forge_list(10);
+        let show = hub.request_git_commit_diff_parsed("HEAD");
+        let create = hub.request_forge_create("Title", "", "-bad", false);
+        let review = hub.request_forge_review(3, ReviewVerdict::Comment, "");
+        let merge = hub.request_forge_merge(3, true);
+        let detail = hub.request_forge_detail(1);
+
+        let mut replies = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !replies
+            .iter()
+            .any(|r: &ForgeReply| r.request_id() == detail)
+            && Instant::now() < deadline
+        {
+            replies.extend(hub.poll_forge());
+            thread::sleep(Duration::from_millis(5));
+        }
+        let ids: Vec<RequestId> = replies.iter().map(ForgeReply::request_id).collect();
+        assert_eq!(
+            ids,
+            vec![list, list_again, show, create, review, merge, detail],
+            "one reply each, in request order"
+        );
+        for reply in &replies {
+            match reply {
+                ForgeReply::List { result, .. } => {
+                    let (status, reviews) = result.as_ref().expect("list");
+                    assert_eq!(status.kind, ForgeKind::Unknown);
+                    assert!(!status.is_ready());
+                    assert!(status.detail.contains("no Git remote"), "{}", status.detail);
+                    assert!(reviews.is_empty());
+                }
+                ForgeReply::CommitDiff { rev, result, .. } => {
+                    assert_eq!(rev, "HEAD");
+                    let files = result.as_ref().expect("show");
+                    assert_eq!(files.len(), 1);
+                    assert_eq!(files[0].path, "lib.rs");
+                    let fn_line = files[0].hunks[0]
+                        .lines
+                        .iter()
+                        .find(|l| l.text.starts_with("fn one"))
+                        .expect("added line");
+                    assert!(!fn_line.spans.is_empty(), "highlighted: {fn_line:?}");
+                }
+                ForgeReply::Action { action, result, .. } => {
+                    let error = result.as_ref().expect_err("no forge");
+                    match action {
+                        ForgeAction::Create { .. } => {
+                            assert!(error.contains("must not start with '-'"), "{error}");
+                        }
+                        ForgeAction::Review { .. } => {
+                            assert!(error.contains("needs a message"), "{error}");
+                        }
+                        _ => assert!(error.contains("no Git remote"), "{error}"),
+                    }
+                }
+                ForgeReply::Detail { number, result, .. } => {
+                    assert_eq!(*number, 1);
+                    assert!(result.is_err());
+                }
+            }
+        }
         hub.shutdown();
         hub.shutdown();
     }

@@ -539,6 +539,11 @@ pub enum CommandId {
     DecreaseFontSize,
     /// Restores the configured editor font size.
     ResetFontSize,
+    // Forge reviews (v0.7); host-handled.
+    /// Opens the pull request / merge request view of the repository's forge
+    /// (GitHub through `gh`, GitLab through `glab`, Gitea and Forgejo through
+    /// `tea`).
+    OpenReviews,
 }
 
 static COMMANDS: &[(&str, CommandId, &str)] = &[
@@ -915,6 +920,11 @@ static COMMANDS: &[(&str, CommandId, &str)] = &[
         CommandId::ResetFontSize,
         "Reset font size",
     ),
+    (
+        "open_reviews",
+        CommandId::OpenReviews,
+        "Open pull / merge requests",
+    ),
 ];
 
 /// Helix command names accepted as aliases.
@@ -1013,6 +1023,13 @@ static ALIASES: &[(&str, &str)] = &[
     ("text_scale_increase", "increase_font_size"),
     ("text_scale_decrease", "decrease_font_size"),
     ("text_scale_reset", "reset_font_size"),
+    ("pr", "open_reviews"),
+    ("mr", "open_reviews"),
+    ("prs", "open_reviews"),
+    ("mrs", "open_reviews"),
+    ("pull_requests", "open_reviews"),
+    ("merge_requests", "open_reviews"),
+    ("reviews", "open_reviews"),
 ];
 
 /// User-facing commands for the command palette, grouped by category.
@@ -1036,6 +1053,7 @@ static PALETTE_COMMANDS: &[CommandId] = &[
     CommandId::SearchPrev,
     // View
     CommandId::OpenGitWorkbench,
+    CommandId::OpenReviews,
     CommandId::OpenSettings,
     CommandId::ToggleFileTree,
     CommandId::ToggleSidebar,
@@ -1292,6 +1310,7 @@ impl CommandId {
             | Self::ExportWrappedPng
             | Self::OpenCheatsheet
             | Self::OpenGitWorkbench
+            | Self::OpenReviews
             | Self::OpenSettings => "View",
             Self::ClosePane
             | Self::SplitHorizontal
@@ -1410,6 +1429,7 @@ impl CommandId {
                 | Self::ExportWrappedPng
                 | Self::OpenCheatsheet
                 | Self::OpenGitWorkbench
+                | Self::OpenReviews
                 | Self::OpenSettings
                 | Self::EditConfigSource
                 | Self::ToggleLigatures
@@ -1780,6 +1800,15 @@ fn studio_leader_bindings() -> Vec<(&'static str, KeyAction)> {
     ]
 }
 
+/// The pull / merge request view in the Space-leader homes (Helix, Neovim,
+/// Doom), bound in Normal mode. `space R` sits next to the workbench's
+/// `space G` and is free in all three homes; Neovim and Doom also get
+/// `space g r` under their Git group (Helix's `space g` is a leaf, the
+/// git.status plugin, so it cannot start a longer chord).
+fn reviews_leader_bindings() -> Vec<(&'static str, KeyAction)> {
+    vec![("space R", cmd(CommandId::OpenReviews))]
+}
+
 /// Font zoom chords (Ctrl with `=`, `+`, `-`, `0`), bound in every mode of
 /// every home.
 fn font_size_bindings() -> Vec<(&'static str, KeyAction)> {
@@ -2065,6 +2094,7 @@ impl Keymap {
         // `space G`.
         km.bind_free_table(NORMAL_SELECT, &studio_leader_bindings());
         km.bind_free_table(NORMAL_SELECT, &[("space ,", cmd(C::OpenSettings))]);
+        km.bind_free_table(NORMAL_SELECT, &reviews_leader_bindings());
         km.bind_free_table(EDITING_MODES, &font_size_bindings());
         km
     }
@@ -2254,6 +2284,8 @@ impl Keymap {
                 ("space ,", cmd(C::OpenSettings)),
             ],
         );
+        km.bind_free_table(&[Mode::Normal], &reviews_leader_bindings());
+        km.bind_free_table(&[Mode::Normal], &[("space g r", cmd(C::OpenReviews))]);
         km.bind_free_table(EDITING_MODES, &font_size_bindings());
         km
     }
@@ -2351,6 +2383,8 @@ impl Keymap {
                 ("space f P", cmd(C::EditConfigSource)),
             ],
         );
+        km.bind_free_table(&[Mode::Normal], &reviews_leader_bindings());
+        km.bind_free_table(&[Mode::Normal], &[("space g r", cmd(C::OpenReviews))]);
         km.bind_free_table(EDITING_MODES, &font_size_bindings());
         km
     }
@@ -2501,6 +2535,15 @@ impl Keymap {
             ("C-x C-0", cmd(C::ResetFontSize)),
         ];
         km.bind_free_table(EMACS_MODES, &studio);
+        // Pull / merge requests sit next to the workbench: `C-x M-r` beside
+        // `C-x M-g`, and `C-c R` beside `C-c G`.
+        km.bind_free_table(
+            EMACS_MODES,
+            &[
+                ("C-x A-r", cmd(C::OpenReviews)),
+                ("C-c R", cmd(C::OpenReviews)),
+            ],
+        );
         km.bind_free_table(EMACS_MODES, &font_size_bindings());
         km
     }
@@ -5129,6 +5172,7 @@ impl Workspace {
             | C::ExportWrappedPng
             | C::OpenCheatsheet
             | C::OpenGitWorkbench
+            | C::OpenReviews
             | C::OpenSettings
             | C::EditConfigSource
             | C::ToggleLigatures
@@ -5528,5 +5572,195 @@ mod tests {
             .expect("settings");
         assert_eq!(settings.chord, "space ,");
         assert_eq!(settings.group, "Space");
+    }
+
+    /// The chords of [`CommandId::OpenReviews`] in every home, by mode.
+    fn review_bindings(preset: KeymapPreset) -> Vec<(&'static [Mode], &'static str)> {
+        match preset {
+            KeymapPreset::Helix => vec![(NORMAL_SELECT, "space R")],
+            KeymapPreset::Neovim | KeymapPreset::Doom => {
+                vec![(&[Mode::Normal], "space R"), (&[Mode::Normal], "space g r")]
+            }
+            KeymapPreset::Emacs => vec![(EMACS_MODES, "C-x A-r"), (EMACS_MODES, "C-c R")],
+        }
+    }
+
+    #[test]
+    fn open_reviews_is_named_categorized_aliased_and_host_routed() {
+        let cmd = CommandId::OpenReviews;
+        assert_eq!(cmd.name(), "open_reviews");
+        assert_eq!(CommandId::from_name("open_reviews"), Some(cmd.clone()));
+        assert_eq!(cmd.category(), "View");
+        assert_eq!(cmd.description(), "Open pull / merge requests");
+        assert!(cmd.is_host_command());
+        assert!(CommandId::all_palette_commands().contains(&cmd));
+        assert!(CommandId::all().any(|c| *c == cmd));
+        for alias in [
+            "pr",
+            "mr",
+            "prs",
+            "mrs",
+            "pull_requests",
+            "merge_requests",
+            "reviews",
+        ] {
+            assert_eq!(CommandId::from_name(alias), Some(cmd.clone()), "{alias}");
+        }
+        let mut ws = crate::Workspace::with_text("x");
+        assert!(
+            matches!(ws.execute_command(cmd.clone()), CommandOutcome::Host(r) if r.command == cmd)
+        );
+        // Neighbouring aliases keep their meaning.
+        assert_eq!(
+            CommandId::from_name("git"),
+            Some(CommandId::OpenGitWorkbench)
+        );
+    }
+
+    #[test]
+    fn open_reviews_is_bound_without_conflicts_in_every_home() {
+        use CommandId as C;
+        let keys = |s: &str| KeyInput::parse_sequence(s).expect("valid keys");
+        for preset in KeymapPreset::all() {
+            // Building a home runs the debug-build conflict check of every
+            // new chord (`bind_free_table`).
+            let km = Keymap::for_preset(*preset);
+            for (modes, chord) in review_bindings(*preset) {
+                for mode in modes {
+                    let ctx = format!("{} {mode:?} {chord}", preset.id());
+                    assert_eq!(bound(&km, *mode, chord), Some(C::OpenReviews), "{ctx}");
+                    assert_eq!(
+                        fed(&km, *mode, chord),
+                        KeymapResult::Matched(C::OpenReviews),
+                        "{ctx}"
+                    );
+                    assert!(km.binding_conflict(*mode, &keys(chord)).is_some(), "{ctx}");
+                }
+            }
+        }
+        // The chords around the new ones keep their meaning.
+        let git_status = |n: &str| C::OpenPluginBuffer(n.to_owned());
+        let kept: [(KeymapPreset, Mode, &str, CommandId); 12] = [
+            (
+                KeymapPreset::Helix,
+                Mode::Normal,
+                "space g",
+                git_status("git.status"),
+            ),
+            (
+                KeymapPreset::Helix,
+                Mode::Normal,
+                "space r",
+                C::RenameSymbol,
+            ),
+            (
+                KeymapPreset::Helix,
+                Mode::Normal,
+                "space G",
+                C::OpenGitWorkbench,
+            ),
+            (
+                KeymapPreset::Neovim,
+                Mode::Normal,
+                "space g g",
+                git_status("git_status"),
+            ),
+            (
+                KeymapPreset::Neovim,
+                Mode::Normal,
+                "space g G",
+                C::OpenGitWorkbench,
+            ),
+            (
+                KeymapPreset::Neovim,
+                Mode::Normal,
+                "space r n",
+                C::RenameSymbol,
+            ),
+            (
+                KeymapPreset::Doom,
+                Mode::Normal,
+                "space g g",
+                git_status("git_status"),
+            ),
+            (
+                KeymapPreset::Doom,
+                Mode::Normal,
+                "space g G",
+                C::OpenGitWorkbench,
+            ),
+            (
+                KeymapPreset::Emacs,
+                Mode::Insert,
+                "C-x g",
+                git_status("git_status"),
+            ),
+            (
+                KeymapPreset::Emacs,
+                Mode::Insert,
+                "C-x A-g",
+                C::OpenGitWorkbench,
+            ),
+            (
+                KeymapPreset::Emacs,
+                Mode::Insert,
+                "C-c G",
+                C::OpenGitWorkbench,
+            ),
+            (
+                KeymapPreset::Emacs,
+                Mode::Insert,
+                "C-c g",
+                C::OpenVaultGraph,
+            ),
+        ];
+        for (preset, mode, chord, cmd) in kept {
+            let km = Keymap::for_preset(preset);
+            assert_eq!(
+                bound(&km, mode, chord),
+                Some(cmd),
+                "{} {mode:?} {chord}",
+                preset.id()
+            );
+        }
+    }
+
+    #[test]
+    fn bindings_summary_lists_open_reviews_in_every_home() {
+        for preset in KeymapPreset::all() {
+            let km = Keymap::for_preset(*preset);
+            let entries: Vec<KeyBindingEntry> = km
+                .bindings_summary()
+                .into_iter()
+                .filter(|e| e.command == CommandId::OpenReviews)
+                .collect();
+            assert!(!entries.is_empty(), "{} lists open_reviews", preset.id());
+            for entry in &entries {
+                assert_eq!(entry.description, "Open pull / merge requests");
+                assert!(!entry.group.is_empty());
+                assert_eq!(entry.chord, km.format_keys(&entry.keys));
+            }
+        }
+        let emacs = Keymap::emacs().bindings_summary();
+        for chord in ["C-x M-r", "C-c R"] {
+            assert!(
+                emacs
+                    .iter()
+                    .any(|e| e.chord == chord && e.command == CommandId::OpenReviews),
+                "Emacs lists {chord}"
+            );
+        }
+        let helix = Keymap::helix();
+        assert_eq!(
+            helix.binding_for(Mode::Normal, CommandId::OpenReviews),
+            Some("space R".to_owned())
+        );
+        // The two-key leader chord wins over `space g r`.
+        let doom = Keymap::doom();
+        let space_r = KeyInput::parse_sequence("space R").expect("valid keys");
+        assert_eq!(
+            doom.binding_for(Mode::Normal, CommandId::OpenReviews),
+            Some(doom.format_keys(&space_r))
+        );
     }
 }

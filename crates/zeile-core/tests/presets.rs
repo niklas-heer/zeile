@@ -1210,3 +1210,76 @@ fn ctrl_backtick_toggles_the_terminal_while_typing() {
         assert_eq!(text(&ws), "abc", "{}", preset.id());
     }
 }
+
+#[test]
+fn open_reviews_keys_reach_the_host_in_every_home() {
+    use CommandId as C;
+    let reviews = Some(C::OpenReviews);
+    for (preset, chords) in [
+        (KeymapPreset::Helix, &[" R"][..]),
+        (KeymapPreset::Neovim, &[" R", " gr"][..]),
+        (KeymapPreset::Doom, &[" R", " gr"][..]),
+        (KeymapPreset::Emacs, &["<C-x><A-r>", "<C-c>R"][..]),
+    ] {
+        for chord in chords {
+            let mut ws = with_preset("text", preset);
+            assert_eq!(
+                last_host(&feed(&mut ws, chord)),
+                reviews,
+                "{} {chord}",
+                preset.id()
+            );
+            assert_eq!(text(&ws), "text", "{} {chord} leaves the text", preset.id());
+        }
+    }
+    // Existing Git chords around the new ones are untouched.
+    assert_table(
+        &Keymap::helix(),
+        Mode::Normal,
+        &[
+            ("space g", buffer("git.status")),
+            ("space G", C::OpenGitWorkbench),
+            ("space r", C::RenameSymbol),
+        ],
+    );
+    for km in [Keymap::neovim(), Keymap::doom()] {
+        assert_table(
+            &km,
+            Mode::Normal,
+            &[
+                ("space g g", buffer("git_status")),
+                ("space g G", C::OpenGitWorkbench),
+                ("space g r", C::OpenReviews),
+                ("space R", C::OpenReviews),
+            ],
+        );
+    }
+    let emacs = Keymap::emacs();
+    for mode in [Mode::Insert, Mode::Normal, Mode::Select] {
+        assert_table(
+            &emacs,
+            mode,
+            &[
+                ("C-x g", buffer("git_status")),
+                ("C-x A-g", C::OpenGitWorkbench),
+                ("C-x A-r", C::OpenReviews),
+                ("C-c R", C::OpenReviews),
+                ("C-c G", C::OpenGitWorkbench),
+            ],
+        );
+    }
+    // The cheatsheet shows the chord in each home's own notation.
+    let summary = Keymap::emacs().bindings_summary();
+    assert!(
+        summary
+            .iter()
+            .any(|e| e.chord == "C-x M-r" && e.command == C::OpenReviews)
+    );
+    let helix = Keymap::helix().bindings_summary();
+    let entry = helix
+        .iter()
+        .find(|e| e.command == C::OpenReviews)
+        .expect("helix lists open_reviews");
+    assert_eq!(entry.chord, "space R");
+    assert_eq!(entry.description, "Open pull / merge requests");
+}

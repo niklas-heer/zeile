@@ -8,6 +8,9 @@
 //!
 //! The worker thread is never joined on shutdown while it is busy: a slow
 //! `git push` must not delay quitting. It exits once its queue closes.
+//!
+//! [`ForgeWorker`] runs the pull / merge request CLIs (`gh`, `glab`, `tea`)
+//! and parsed commit diffs the same way on a thread of its own.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -15,12 +18,16 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
 use crate::Waker;
+use crate::forge::{
+    ForgeStatus, ReviewDetail, ReviewSummary, ReviewVerdict, checkout_review, create_review,
+    get_review_detail, list_reviews, merge_review, submit_review,
+};
 use crate::git::{
-    GitWorkbenchSnapshot, ParsedFileDiff, checkout_branch, commit_diff, commit_with_options,
-    create_branch, delete_branch, discard_file, discard_hunk, file_diff_parsed, git_fetch,
-    git_pull, git_push, git_repo_root, git_stage, git_unstage, load_workbench_snapshot, stage_all,
-    stage_hunk, stash_apply, stash_drop, stash_pop, stash_push_with_options, unstage_all,
-    unstage_hunk,
+    GitWorkbenchSnapshot, ParsedFileDiff, checkout_branch, commit_diff, commit_diff_parsed,
+    commit_with_options, create_branch, delete_branch, discard_file, discard_hunk,
+    file_diff_parsed, git_fetch, git_pull, git_push, git_repo_root, git_stage, git_unstage,
+    load_workbench_snapshot, stage_all, stage_hunk, stash_apply, stash_drop, stash_pop,
+    stash_push_with_options, unstage_all, unstage_hunk,
 };
 use crate::hub::RequestId;
 
@@ -440,6 +447,345 @@ impl GitWorkbenchWorker {
 }
 
 impl Drop for GitWorkbenchWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+// ----- forge reviews ----------------------------------------------------------------
+
+/// A pull request / merge request mutation for a [`ForgeWorker`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ForgeAction {
+    /// Opens a review of the current branch (see
+    /// [`create_review`](crate::forge::create_review)). An empty `base`
+    /// targets the forge's default branch.
+    Create {
+        title: String,
+        body: String,
+        base: String,
+        draft: bool,
+    },
+    /// Approves, requests changes on, or comments on a review.
+    Review {
+        number: u64,
+        verdict: ReviewVerdict,
+        body: String,
+    },
+    /// Checks the review's branch out locally.
+    Checkout(u64),
+    /// Merges the review, squashing when `squash`.
+    Merge { number: u64, squash: bool },
+}
+
+impl ForgeAction {
+    /// A short human label, such as `Merge #12` or `Approve #3`.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::Create { draft: true, .. } => "Create draft".to_owned(),
+            Self::Create { .. } => "Create".to_owned(),
+            Self::Review {
+                number, verdict, ..
+            } => format!("{} #{number}", verdict.label()),
+            Self::Checkout(n) => format!("Checkout #{n}"),
+            Self::Merge {
+                number,
+                squash: true,
+            } => format!("Squash merge #{number}"),
+            Self::Merge { number, .. } => format!("Merge #{number}"),
+        }
+    }
+
+    /// True when the action can change the working tree or `HEAD`, so the
+    /// Git status should be refreshed after it.
+    #[must_use]
+    pub const fn changes_worktree(&self) -> bool {
+        matches!(self, Self::Checkout(_) | Self::Merge { .. })
+    }
+
+    /// Runs the action in `repo`. `Ok` carries the CLI's message (the new
+    /// review's URL for [`ForgeAction::Create`]).
+    ///
+    /// # Errors
+    ///
+    /// The CLI's error message, or a validation error.
+    pub fn run(&self, repo: &Path) -> Result<String, String> {
+        match self {
+            Self::Create {
+                title,
+                body,
+                base,
+                draft,
+            } => create_review(repo, title, body, base, *draft),
+            Self::Review {
+                number,
+                verdict,
+                body,
+            } => submit_review(repo, *number, *verdict, body),
+            Self::Checkout(n) => checkout_review(repo, *n),
+            Self::Merge { number, squash } => merge_review(repo, *number, *squash),
+        }
+    }
+}
+
+/// A result from a [`ForgeWorker`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForgeReply {
+    /// The forge status and its open reviews. When the forge is not ready
+    /// (see [`ForgeStatus::is_ready`]) the list is empty and
+    /// [`ForgeStatus::detail`] says why.
+    List {
+        request_id: RequestId,
+        result: Result<(ForgeStatus, Vec<ReviewSummary>), String>,
+    },
+    /// One review with its comments, checks, and highlighted files. Boxed,
+    /// as details are much larger than the other replies.
+    Detail {
+        request_id: RequestId,
+        number: u64,
+        result: Result<Box<ReviewDetail>, String>,
+    },
+    /// A mutation finished.
+    Action {
+        request_id: RequestId,
+        action: ForgeAction,
+        result: Result<String, String>,
+    },
+    /// One commit's files, parsed and highlighted (see
+    /// [`commit_diff_parsed`](crate::git::commit_diff_parsed)).
+    CommitDiff {
+        request_id: RequestId,
+        rev: String,
+        result: Result<Vec<ParsedFileDiff>, String>,
+    },
+}
+
+impl ForgeReply {
+    /// The request this reply answers.
+    #[must_use]
+    pub const fn request_id(&self) -> RequestId {
+        match self {
+            Self::List { request_id, .. }
+            | Self::Detail { request_id, .. }
+            | Self::Action { request_id, .. }
+            | Self::CommitDiff { request_id, .. } => *request_id,
+        }
+    }
+}
+
+enum ForgeJob {
+    List { id: RequestId, limit: usize },
+    Detail { id: RequestId, number: u64 },
+    Action { id: RequestId, action: ForgeAction },
+    CommitDiff { id: RequestId, rev: String },
+}
+
+struct ForgeState {
+    workspace_root: PathBuf,
+    repo: Option<PathBuf>,
+    reply_tx: Sender<ForgeReply>,
+    waker: Option<Waker>,
+}
+
+impl ForgeState {
+    fn send(&self, reply: ForgeReply) -> bool {
+        let ok = self.reply_tx.send(reply).is_ok();
+        if let Some(w) = &self.waker {
+            w();
+        }
+        ok
+    }
+
+    fn repo(&mut self) -> Option<PathBuf> {
+        if self.repo.is_none() {
+            self.repo = git_repo_root(&self.workspace_root);
+        }
+        self.repo.clone()
+    }
+
+    /// Lists once for every id in `ids`, with the largest limit asked for.
+    fn flush_list(&mut self, ids: &mut Vec<RequestId>, limit: usize) -> bool {
+        if ids.is_empty() {
+            return true;
+        }
+        let result = match self.repo() {
+            Some(repo) => list_reviews(&repo, limit),
+            None => Err(NOT_A_REPO.to_owned()),
+        };
+        let mut alive = true;
+        for request_id in ids.drain(..) {
+            alive &= self.send(ForgeReply::List {
+                request_id,
+                result: result.clone(),
+            });
+        }
+        alive
+    }
+
+    fn run_batch(&mut self, batch: Vec<ForgeJob>) -> bool {
+        let mut alive = true;
+        // Consecutive list requests share one CLI call; any other job
+        // answers them first, so replies keep request order.
+        let mut list_ids = Vec::new();
+        let mut list_limit = 0;
+        for job in batch {
+            if !matches!(job, ForgeJob::List { .. }) {
+                alive &= self.flush_list(&mut list_ids, list_limit);
+                list_limit = 0;
+            }
+            match job {
+                ForgeJob::List { id, limit } => {
+                    list_ids.push(id);
+                    list_limit = list_limit.max(limit);
+                }
+                ForgeJob::Detail { id, number } => {
+                    let result = match self.repo() {
+                        Some(repo) => get_review_detail(&repo, number).map(Box::new),
+                        None => Err(NOT_A_REPO.to_owned()),
+                    };
+                    alive &= self.send(ForgeReply::Detail {
+                        request_id: id,
+                        number,
+                        result,
+                    });
+                }
+                ForgeJob::Action { id, action } => {
+                    let result = match self.repo() {
+                        Some(repo) => action.run(&repo),
+                        None => Err(NOT_A_REPO.to_owned()),
+                    };
+                    alive &= self.send(ForgeReply::Action {
+                        request_id: id,
+                        action,
+                        result,
+                    });
+                }
+                ForgeJob::CommitDiff { id, rev } => {
+                    let result = match self.repo() {
+                        Some(repo) => commit_diff_parsed(&repo, &rev),
+                        None => Err(NOT_A_REPO.to_owned()),
+                    };
+                    alive &= self.send(ForgeReply::CommitDiff {
+                        request_id: id,
+                        rev,
+                        result,
+                    });
+                }
+            }
+        }
+        alive &= self.flush_list(&mut list_ids, list_limit);
+        alive
+    }
+}
+
+/// Runs forge CLI jobs (`gh`, `glab`, `tea`) and parsed commit diffs on one
+/// background thread, separate from the [`GitWorkbenchWorker`] so a slow
+/// forge never holds up staging. Jobs run one at a time and are answered
+/// in request order; consecutive list requests share one CLI call. Like the
+/// workbench worker, a busy thread is never joined on shutdown.
+pub struct ForgeWorker {
+    tx: Option<Sender<ForgeJob>>,
+    replies: Receiver<ForgeReply>,
+    next: AtomicU64,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for ForgeWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForgeWorker")
+            .field("running", &self.tx.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ForgeWorker {
+    /// Starts the worker for the repository containing `workspace_root`.
+    /// `waker` runs whenever a reply is ready.
+    #[must_use]
+    pub fn new(workspace_root: impl Into<PathBuf>, waker: Option<Waker>) -> Self {
+        let workspace_root = workspace_root.into();
+        let (tx, rx) = mpsc::channel::<ForgeJob>();
+        let (reply_tx, replies) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("zeile-forge".to_owned())
+            .spawn(move || {
+                let mut state = ForgeState {
+                    workspace_root,
+                    repo: None,
+                    reply_tx,
+                    waker,
+                };
+                while let Ok(first) = rx.recv() {
+                    let mut batch = vec![first];
+                    batch.extend(rx.try_iter());
+                    if !state.run_batch(batch) {
+                        break;
+                    }
+                }
+            })
+            .ok();
+        Self {
+            tx: thread.as_ref().map(|_| tx),
+            replies,
+            next: AtomicU64::new(1),
+            thread,
+        }
+    }
+
+    fn submit(&self, job: impl FnOnce(RequestId) -> ForgeJob) -> RequestId {
+        let id = RequestId(self.next.fetch_add(1, Ordering::Relaxed));
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(job(id));
+        }
+        id
+    }
+
+    /// Requests the forge status and up to `limit` open reviews (see
+    /// [`list_reviews`](crate::forge::list_reviews)).
+    pub fn request_list(&self, limit: usize) -> RequestId {
+        self.submit(|id| ForgeJob::List { id, limit })
+    }
+
+    /// Requests one review's detail (see
+    /// [`get_review_detail`](crate::forge::get_review_detail)).
+    pub fn request_detail(&self, number: u64) -> RequestId {
+        self.submit(|id| ForgeJob::Detail { id, number })
+    }
+
+    /// Queues a forge mutation.
+    pub fn request_action(&self, action: ForgeAction) -> RequestId {
+        self.submit(|id| ForgeJob::Action { id, action })
+    }
+
+    /// Requests one commit's parsed, highlighted files (see
+    /// [`commit_diff_parsed`](crate::git::commit_diff_parsed)).
+    pub fn request_commit_diff(&self, rev: &str) -> RequestId {
+        self.submit(|id| ForgeJob::CommitDiff {
+            id,
+            rev: rev.to_owned(),
+        })
+    }
+
+    /// Every reply available now, in order, without blocking.
+    #[must_use]
+    pub fn poll(&self) -> Vec<ForgeReply> {
+        self.replies.try_iter().collect()
+    }
+
+    /// Stops accepting work. The thread is joined only when it is already
+    /// idle. Idempotent.
+    pub fn shutdown(&mut self) {
+        self.tx = None;
+        if let Some(handle) = self.thread.take()
+            && handle.is_finished()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ForgeWorker {
     fn drop(&mut self) {
         self.shutdown();
     }

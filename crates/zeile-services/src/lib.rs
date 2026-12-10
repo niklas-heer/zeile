@@ -5,7 +5,12 @@
 //! - [`git`]: gutter diffs, `git` subprocess helpers, and the Magit/Lazygit
 //!   style workbench backend (structured diffs, hunk staging, branches,
 //!   log, stashes).
-//! - [`git_workbench`]: the background worker behind the Git workbench.
+//! - [`git_workbench`]: the background workers behind the Git workbench and
+//!   the pull / merge request view.
+//! - [`diff_highlight`]: full-file and fragment syntax highlighting plus
+//!   changed-word emphasis for parsed diffs, and a multi-file patch splitter.
+//! - [`forge`]: pull requests and merge requests through `gh` (GitHub),
+//!   `glab` (GitLab), and `tea` (Gitea, Forgejo).
 //! - [`fonts`]: system font discovery and Nerd Font / ligature-aware font
 //!   resolution.
 //! - [`files`]: workspace-confined directory listings and latest-wins,
@@ -27,8 +32,10 @@
 use std::sync::Arc;
 
 pub mod agent;
+pub mod diff_highlight;
 pub mod files;
 pub mod fonts;
+pub mod forge;
 pub mod git;
 pub mod git_workbench;
 pub mod hub;
@@ -55,6 +62,11 @@ pub type Waker = Arc<dyn Fn() + Send + Sync>;
 pub use agent::{
     AgentActivitySnapshot, AgentEdit, AgentTask, MAX_LOG_LINES, MAX_RECENT_EDITS, diff_line_summary,
 };
+pub use diff_highlight::{
+    MAX_HIGHLIGHT_SOURCE_BYTES, MAX_INTRALINE_BYTES, compute_intraline_emphasis,
+    highlight_parsed_diff_partial, highlight_parsed_diff_with_files, language_highlights,
+    parse_multi_file_diff,
+};
 pub use files::{
     DirEntryInfo, FilePreview, FilePreviewReply, FilePreviewWorker, MAX_DIR_ENTRIES,
     MAX_PREVIEW_BYTES, apply_git_status, list_workspace_dir, load_file_preview,
@@ -65,18 +77,27 @@ pub use fonts::{
     has_coding_ligatures, is_nerd_font_family, parse_fc_list, resolve_mono_family,
     resolve_ui_family,
 };
+pub use forge::{
+    ChecksRollup, FORGE_ACTION_TIMEOUT, FORGE_QUERY_TIMEOUT, ForgeKind, ForgeStatus,
+    MAX_REVIEW_LIMIT, ReviewCheck, ReviewComment, ReviewDetail, ReviewSummary, ReviewVerdict,
+    checkout_review, create_review, detect_forge, forge_kind_for_host, get_review_detail,
+    list_reviews, merge_review, parse_gh_pr_list, parse_gh_pr_view, parse_gh_review_comments,
+    parse_glab_mr_list, parse_glab_mr_notes, parse_glab_mr_view, parse_remote_url,
+    parse_tea_pr_list, submit_review,
+};
 pub use git::{
     DiffHunk, DiffLine, DiffLineKind, GIT_NETWORK_TIMEOUT, GitBranch, GitDiffOutput, GitLogEntry,
     GitStash, GitStatus, GitStatusItem, GitWorkbenchSnapshot, GutterChange, ParsedFileDiff,
-    checkout_branch, commit_diff, commit_with_options, compute_gutter_diff, create_branch,
-    delete_branch, discard_file, discard_hunk, file_diff_parsed, git_commit, git_diff_file,
-    git_fetch, git_head_file, git_log, git_pull, git_push, git_repo_root, git_stage, git_status,
-    git_unstage, git_workbench_status, list_branches, list_stashes, load_workbench_snapshot,
-    parse_unified_diff, stage_all, stage_hunk, stash_apply, stash_drop, stash_pop, stash_push,
-    stash_push_with_options, unstage_all, unstage_hunk,
+    checkout_branch, commit_diff, commit_diff_parsed, commit_with_options, compute_gutter_diff,
+    create_branch, delete_branch, discard_file, discard_hunk, file_diff_parsed, git_commit,
+    git_diff_file, git_fetch, git_head_file, git_log, git_pull, git_push, git_repo_root, git_stage,
+    git_status, git_unstage, git_workbench_status, list_branches, list_stashes,
+    load_workbench_snapshot, parse_unified_diff, stage_all, stage_hunk, stash_apply, stash_drop,
+    stash_pop, stash_push, stash_push_with_options, unstage_all, unstage_hunk,
 };
 pub use git_workbench::{
-    DEFAULT_WORKBENCH_LOG_LIMIT, GitWorkbenchAction, GitWorkbenchReply, GitWorkbenchWorker,
+    DEFAULT_WORKBENCH_LOG_LIMIT, ForgeAction, ForgeReply, ForgeWorker, GitWorkbenchAction,
+    GitWorkbenchReply, GitWorkbenchWorker,
 };
 pub use hub::{GitOp, RequestId, ServiceHub, ServiceHubConfig, ServiceReply};
 pub use lsp::{

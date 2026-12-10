@@ -12,13 +12,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
+use serde::{Deserialize, Serialize};
 use tree_sitter::{InputEdit, Language, Node, Parser, Point, Tree, TreeCursor};
 use zeile_core::{
     BufferId, ByteOffset, DocumentText, LanguageId, LineIdx, Revision, TreeSitterEdit,
 };
 
 /// The highlight class of a span.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SyntaxTokenKind {
     Plain,
     Keyword,
@@ -34,7 +35,7 @@ pub enum SyntaxTokenKind {
 
 /// A highlighted span inside one line. Offsets are UTF-8 bytes relative to the
 /// start of the line and never include the line break.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SyntaxSpan {
     pub start_byte: usize,
     pub end_byte: usize,
