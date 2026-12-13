@@ -13,7 +13,7 @@ zeile plugin test examples/csv_dashboard/src/csv_dashboard.mr
 | Example | Document | What it shows |
 | --- | --- | --- |
 | [csv_dashboard](../examples/csv_dashboard/) | `sales.csv` | Totals, a clickable bar chart, a sortable table, and cell editing that replaces exactly one field's bytes |
-| [table_charts](../examples/table_charts/) | `report.md` | Markdown pipe tables drawn as charts in place of their lines, handed back as text the moment you select them |
+| [table_charts](../examples/table_charts/) | `report.md` | Markdown pipe tables drawn as charts in place of their lines. Drag a bar to rewrite that one number; select the lines to get the text back |
 | [config_form](../examples/config_form/) | `app.ini` | Switches, sliders, choices, and text fields over `key = value` lines; comments above an entry shape its control |
 | [worklog](../examples/worklog/) | `project.wlog` | A Gantt timeline and a log view with level filters over a plain-text journal, read-only with click-to-jump |
 
@@ -43,6 +43,8 @@ Four rules make a document interactive without making it fragile.
 
 **Writes are surgical and re-checked.** A control that edits the document carries enough context to find its target again (a line number, a guard value). Before writing, `update` re-reads and re-parses the target line and refuses with a status message when it changed shape. The write itself replaces the smallest possible byte range through `propose_edit`, so a slipped assumption cannot take neighboring text with it. `config_form` and `csv_dashboard` show this for every control type, including values that need quoting on the way back in.
 
+**A drag is one edit.** A draggable shape sends `start`, many `move`s, and an `end` or a `cancel` (see [drawing.md](drawing.md)). Keep the preview in plugin state and write only on `end`. Then a whole drag is one undo step, and `Escape` needs no rollback because nothing was written. At `start`, record the buffer id, the revision and the target line's text; at `end`, compare all three and refuse when any differs. `table_charts` does this for its bars and replaces only the digits of the dragged cell, so `$`, `%` and padding around the number stay byte for byte.
+
 **Budgets are explicit.** A plugin run has a fuel budget, so every scan is bounded: lines read, rows kept, bars drawn. The view says when it stopped early instead of silently truncating. Each example carries a "huge file" test that mocks a 20,000 to 50,000 line document and asserts the limits hold.
 
 ## Control cheat sheet
@@ -55,6 +57,7 @@ The examples together exercise most of the interactive `NodeKind`s from [`plugin
 - `Table` / `TableRow`: column-aligned data with pressable rows (`csv_dashboard`).
 - `Tabs` / `Tab`: two views in one panel (`worklog`).
 - `Drawing` with `DrawRect`, `DrawLine`, `DrawText`: bar charts and Gantt bars with clickable shapes; see [drawing.md](drawing.md) (`csv_dashboard`, `table_charts`, `worklog`).
+- `editor.draw_draggable_axis` with `editor.draw_gesture`: bars you drag or step with the arrow keys to edit the value they show (`table_charts`).
 - `Sparkline`, `Metric`, `Meter`, `HeroCard`, `Badge`, `StatLine`: summaries (all four).
 
 ## Testing

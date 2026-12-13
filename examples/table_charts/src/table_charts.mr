@@ -5,7 +5,8 @@ import editor
 ///
 /// The Markdown stays the single source of truth. Zeile shows the chart while you read
 /// and hands the lines back the moment your selection touches them, so editing the table
-/// is always one keystroke away. The plugin never writes to the document.
+/// is always one keystroke away. Dragging a bar rewrites exactly the number that bar was
+/// drawn from, and nothing else in the file.
 ///
 /// A table is a header row, a separator row, and data rows:
 ///
@@ -23,6 +24,10 @@ import editor
 /// - `chart.pick` switches which numeric column a table charts. The choice is plugin
 ///   state, keyed by the table's first line, and survives edits elsewhere.
 /// - `row.jump` moves the cursor to a data row's source line.
+/// - `bar.drag` carries a drawing gesture for one bar. A click jumps to the row. A pointer
+///   drag previews the new value in plugin state and writes once on release, so a whole
+///   drag is one undo step and `Escape` leaves the file untouched. An arrow-key step
+///   writes one edit per key press.
 ///
 /// Limits: one run reads at most `SCAN_LIMIT` lines and keeps `MAX_TABLES` tables of
 /// `MAX_TBL_ROWS` rows and `MAX_TBL_COLS` columns, so a huge document costs a bounded
@@ -46,15 +51,43 @@ const MAX_BARS = 16
 /// A longer line is not parsed as a table row.
 const MAX_LINE_BYTES = 1024
 
+/// Width in viewBox units of the bar for a chart's largest value. The track is
+/// `BAR_TRACK` wide, so a drag to its right edge raises a value above the current top.
+const BAR_TOP = 152
+
+/// Width in viewBox units of the whole bar track.
+const BAR_TRACK = 190
+
 // --- State ------------------------------------------------------------------------------
+
+/// A bar drag in progress. Nothing here is written until the drag ends, and every field
+/// is checked again against the document before the write.
+record Drag {
+    /// Zero-based source line of the dragged row.
+    line: Int,
+    col: Int,
+    /// Buffer and revision the drag started on.
+    buffer: Int,
+    revision: Int,
+    /// The row's full text when the drag started.
+    text: String,
+    /// The cell's value when the drag started.
+    orig: Int,
+    /// The value a bar of `BAR_TOP` units stands for, frozen for the whole drag.
+    scale: Int,
+    /// The value the bar previews right now.
+    value: Int,
+}
 
 record ChartState {
     /// Chosen chart column per table, keyed by the table's first line.
     picks: Map<String, Int>,
+    /// The drag in progress: empty, or exactly one entry.
+    drag: List<Drag>,
 }
 
 pure fn default_state() -> ChartState {
-    ChartState(picks: [:])
+    ChartState(picks: [:], drag: [])
 }
 
 pure fn encode(st: ChartState) -> editor.StateEnvelope ensures result.version == 1 {
@@ -64,7 +97,7 @@ pure fn encode(st: ChartState) -> editor.StateEnvelope ensures result.version ==
 pure fn decode(env: editor.StateEnvelope) -> ChartState {
     let parsed: Result<ChartState, String> = env.json.parse_json()
     match parsed {
-        Ok(st) => if st.picks.len() <= 64 { st } else { default_state() },
+        Ok(st) => if st.picks.len() <= 64 && st.drag.len() <= 1 { st } else { default_state() },
         Err(_) => default_state(),
     }
 }
@@ -135,6 +168,90 @@ pure fn cell_int(text: String) -> Option<Int> {
         return None
     }
     whole.parse_int()
+}
+
+/// The bytes `[start, end)` of the number inside one cell, counted from the start of the
+/// row's line. Decoration around the number (`$`, `%`, `**`, padding) lies outside.
+record NumberSpan {
+    start: Int,
+    end: Int,
+    /// The number is written with thousands commas (`1,204`).
+    commas: Bool,
+}
+
+/// Find the number in cell `col` of a raw pipe row. The span covers an optional minus
+/// sign, the digits, and any `,` or `.` between them. `None` when the cell is missing or
+/// holds no digit.
+pure fn number_span(line: String, col: Int) -> Option<NumberSpan> {
+    if col < 0 || line.byte_len() > MAX_LINE_BYTES {
+        return None
+    }
+    let parts = line.split("|")
+    let idx = col + 1
+    if idx >= parts.len() {
+        return None
+    }
+    let mut offset = 0
+    for k in 0..idx {
+        offset = offset + parts[k].byte_len() + 1
+    }
+    let bytes = parts[idx].bytes()
+    let mut first = -1
+    for i, b in bytes {
+        if b >= 48 && b <= 57 {
+            first = i
+            break
+        }
+    }
+    if first < 0 {
+        return None
+    }
+    let start = if first > 0 && bytes[first - 1] == 45 { first - 1 } else { first }
+    let mut end = first
+    let mut commas = false
+    while end < bytes.len() && ((bytes[end] >= 48 && bytes[end] <= 57) || bytes[end] == 44 || bytes[end] == 46) {
+        end = end + 1
+    }
+    while bytes[end - 1] == 44 || bytes[end - 1] == 46 {
+        end = end - 1
+    }
+    for i in first..end {
+        if bytes[i] == 44 {
+            commas = true
+        }
+    }
+    Some(NumberSpan(start: offset + start, end: offset + end, commas))
+}
+
+/// `1204` as `1,204`.
+pure fn grouped(n: Int) -> String {
+    let digits = n.to_string().chars()
+    let mut out = ""
+    for i, d in digits {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out = out + ","
+        }
+        out = out + d
+    }
+    out
+}
+
+/// The smallest change a drag makes on a chart whose top value is `scale`: 1 below
+/// 1,000, then 10, 100, and so on, so dragged values land on round numbers.
+pure fn drag_step(scale: Int) -> Int {
+    let mut step = 1
+    while scale / step >= 1000 {
+        step = step * 10
+    }
+    step
+}
+
+/// The value a bar shows after moving `dx` viewBox units from a value of `orig`. Never
+/// negative, and never past the right edge of the track.
+pure fn drag_value(orig: Int, dx: Int, scale: Int) -> Int {
+    let step = drag_step(scale)
+    let raw = (orig + dx * scale / BAR_TOP).max(0).min(scale * BAR_TRACK / BAR_TOP)
+    (raw + step / 2) / step * step
 }
 
 record Table {
@@ -260,9 +377,171 @@ pure fn pick_arg(start: Int, col: Int) -> Int {
     start * 100 + col
 }
 
-pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+/// Encode a bar's row line, column, and the value it was drawn from in one `int_arg`.
+/// The value part lets `update` refuse a bar whose cell changed after it was drawn.
+pure fn bar_arg(line: Int, col: Int, value: Int) -> Int {
+    (value % 1000000) * 100000 + line * 100 + col
+}
+
+/// The value a chart's `BAR_TOP` width stands for.
+pure fn scale_of(t: Table, col: Int) -> Int {
+    let mut top = 0
+    for i in 0..t.rows.len().min(MAX_BARS) {
+        top = top.max(value_of(t.rows[i], col))
+    }
+    if top <= 0 { 100 } else { top }
+}
+
+/// Find the cell a bar action names and check it still holds the value the bar showed.
+/// `None` when the row moved, the column stopped being numeric, or the value changed.
+fn locate(line: Int, col: Int, guard: Int) -> Option<Drag> uses [
+    editor.buffer_id,
+    editor.buffer_revision,
+    editor.line_count,
+    editor.line_text,
+] {
+    for t in scan() {
+        for i in 0..t.rows.len().min(MAX_BARS) {
+            if t.row_lines[i] != line {
+                continue
+            }
+            if !is_numeric(t, col) {
+                return None
+            }
+            let v = value_of(t.rows[i], col)
+            let text = editor.line_text(line)?
+            let span = number_span(text, col)?
+            if v < 0 || v % 1000000 != guard || cell_int(text.slice(span.start, span.end)?) != Some(v) {
+                return None
+            }
+            return Some(Drag(line, col, buffer: editor.buffer_id(), revision: editor.buffer_revision(),
+                text, orig: v, scale: scale_of(t, col), value: v))
+        }
+    }
+    None
+}
+
+/// Write `value` over exactly the number the drag started on, as one edit. Refuses when
+/// the buffer, its revision, or the row's text is no longer what the drag started on.
+fn commit(d: Drag, value: Int) -> Bool uses [
+    editor.buffer_id,
+    editor.buffer_revision,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.propose_edit,
+    editor.set_status,
+] {
+    if value == d.orig {
+        return editor.set_status("Value unchanged")
+    }
+    if editor.buffer_id() != d.buffer || editor.buffer_revision() != d.revision {
+        let _ = editor.set_status("The document changed during the drag; nothing was written")
+        return false
+    }
+    let text = editor.line_text(d.line).unwrap_or("")
+    let Some(span) = number_span(text, d.col) else {
+        let _ = editor.set_status("The table row changed; nothing was written")
+        return false
+    }
+    let start = editor.line_start_byte(d.line)
+    if text != d.text || start < 0 {
+        let _ = editor.set_status("The table row changed; nothing was written")
+        return false
+    }
+    let insert = if span.commas { grouped(value) } else { value.to_string() }
+    if !editor.propose_edit(d.buffer, start + span.start, start + span.end, insert) {
+        let _ = editor.set_status("The editor refused the edit")
+        return false
+    }
+    editor.set_status("Line " + (d.line + 1).to_string() + ": " + d.orig.to_string() + " → " + value.to_string())
+}
+
+/// One gesture on a bar. Only `end` and `step` can write, and each writes at most once.
+fn drag_bar(st: ChartState, a: editor.Action) -> ChartState uses [
+    editor.buffer_id,
     editor.buffer_path,
+    editor.buffer_revision,
     editor.jump_to,
+    editor.line_count,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.propose_edit,
+    editor.set_status,
+] {
+    let idle = ChartState(..st, drag: [])
+    let Some(g) = editor.draw_gesture(a.text_arg) else {
+        return idle
+    }
+    if a.int_arg < 0 {
+        return idle
+    }
+    let line = a.int_arg % 100000 / 100
+    let col = a.int_arg % 100
+    let guard = a.int_arg / 100000
+    match g.phase {
+        "click" => {
+            let _ = editor.jump_to(editor.buffer_path(), line)
+            idle
+        },
+        "start" => {
+            match locate(line, col, guard) {
+                Some(d) => ChartState(..st, drag: [Drag(..d, value: drag_value(d.orig, g.dx, d.scale))]),
+                None => {
+                    let _ = editor.set_status("The table changed; try the bar again")
+                    idle
+                },
+            }
+        },
+        "move" => {
+            if st.drag.len() == 1 && st.drag[0].line == line && st.drag[0].col == col {
+                let d = st.drag[0]
+                ChartState(..st, drag: [Drag(..d, value: drag_value(d.orig, g.dx, d.scale))])
+            } else {
+                st
+            }
+        },
+        "end" => {
+            if st.drag.len() == 1 && st.drag[0].line == line && st.drag[0].col == col {
+                let d = st.drag[0]
+                let _ = commit(d, drag_value(d.orig, g.dx, d.scale))
+            }
+            idle
+        },
+        "step" => {
+            match locate(line, col, guard) {
+                Some(d) => {
+                    // A key step always moves at least one drag step, even on a tiny scale.
+                    let step = drag_step(d.scale)
+                    let mut value = drag_value(d.orig, g.dx, d.scale)
+                    if value == d.orig && g.dx > 0 {
+                        value = d.orig + step
+                    }
+                    if value == d.orig && g.dx < 0 {
+                        value = (d.orig - step).max(0)
+                    }
+                    let _ = commit(d, value)
+                },
+                None => {
+                    let _ = editor.set_status("The table changed; try the bar again")
+                },
+            }
+            idle
+        },
+        // "cancel": drop the preview. Nothing was written, so there is nothing to undo.
+        _ => idle,
+    }
+}
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+    editor.buffer_id,
+    editor.buffer_path,
+    editor.buffer_revision,
+    editor.jump_to,
+    editor.line_count,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.propose_edit,
+    editor.set_status,
 ]
     ensures result.version == 1
 {
@@ -276,7 +555,7 @@ pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnve
                     }
                     let mut picks = st.picks
                     picks.insert((a.int_arg / 100).to_string(), a.int_arg % 100)
-                    encode(ChartState(picks))
+                    encode(ChartState(picks, drag: []))
                 },
                 "row.jump" => {
                     if a.int_arg >= 0 {
@@ -284,6 +563,7 @@ pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnve
                     }
                     encode(st)
                 },
+                "bar.drag" => encode(drag_bar(st, a)),
                 _ => encode(st),
             }
         },
@@ -312,25 +592,48 @@ pure fn bar_label(t: Table, row: List<String>, label_col: Int, line: Int) -> Str
     if text.is_empty() { "Line " + (line + 1).to_string() } else { text }
 }
 
-pure fn chart_of(t: Table, col: Int, label_col: Int) -> editor.Component {
+/// The drag that previews a value in this table's chart, when there is one.
+pure fn drag_in(st: ChartState, t: Table, col: Int) -> Option<Drag> {
+    if st.drag.len() == 1 && st.drag[0].col == col && t.row_lines.contains(st.drag[0].line) {
+        Some(st.drag[0])
+    } else {
+        None
+    }
+}
+
+pure fn chart_of(t: Table, col: Int, label_col: Int, drag: Option<Drag>) -> editor.Component {
     let shown = t.rows.len().min(MAX_BARS)
-    let mut top = 0
-    for i in 0..shown {
-        top = top.max(value_of(t.rows[i], col))
+    // A drag freezes the scale, so the other bars hold still while one moves.
+    let scale = match drag {
+        Some(d) => d.scale,
+        None => scale_of(t, col),
     }
     let height = shown * 22 + 10
     let mut parts: List<editor.Component> = []
     for i in 0..shown {
         let row = t.rows[i]
         let line = t.row_lines[i]
-        let v = value_of(row, col)
-        let w = if top <= 0 { 0 } else { v.max(0) * 190 / top }
+        let source = value_of(row, col)
+        let mut v = source
+        let mut face = editor.Face::Accent
+        if let Some(d) = drag {
+            if d.line == line {
+                v = d.value
+                face = editor.Face::Warning
+            }
+        }
+        let w = (v.max(0) * BAR_TOP / scale).min(BAR_TRACK)
         let y = i * 22 + 6
-        let bar = editor.draw_rect("bar" + i.to_string(), 96, y, w.max(2), 14, 3,
-            editor.Face::Accent, 60, 0)
-        parts.push(editor.draw_interactive(bar,
-            bar_label(t, row, label_col, line) + ": " + v.to_string(),
-            editor.Action(name: "row.jump", int_arg: line), false))
+        let bar = editor.draw_rect("bar" + i.to_string(), 96, y, w.max(2), 14, 3, face, 60, 0)
+        let label = bar_label(t, row, label_col, line) + ": " + v.to_string()
+        if source >= 0 {
+            parts.push(editor.draw_draggable_axis(editor.draw_interactive(bar, label,
+                editor.Action(name: "bar.drag", int_arg: bar_arg(line, col, source)), false), "x"))
+        } else {
+            // A negative value has no bar to drag; the bar still jumps to its row.
+            parts.push(editor.draw_interactive(bar, label,
+                editor.Action(name: "row.jump", int_arg: line), false))
+        }
         parts.push(editor.draw_text("lbl" + i.to_string(), 92, y + 11,
             clip(bar_label(t, row, label_col, line), 14), editor.Face::Muted, 9, 2))
         parts.push(editor.draw_text("val" + i.to_string(), 290, y + 11, v.to_string(),
@@ -374,12 +677,13 @@ pure fn block_of(st: ChartState, t: Table) -> editor.SourceBlock {
             }
             parts.push(editor.row("picks", chips))
         }
-        parts.push(chart_of(t, col, label_col))
+        let drag = drag_in(st, t, col)
+        parts.push(chart_of(t, col, label_col, drag))
         let hidden = t.total_rows - t.rows.len().min(MAX_BARS)
         parts.push(editor.leaf(editor.UiNode(id: "sum", kind: editor.NodeKind::StatLine,
             text: t.total_rows.to_string() + " rows · " + header_name(t, col) + " sum " + sum_of(t, col).to_string()
                 + (if hidden > 0 { " · " + hidden.to_string() + " rows not drawn" } else { "" })
-                + " · select the lines to edit the table",
+                + (if drag == None { " · drag a bar to change its value" } else { " · release to write, Esc to cancel" }),
             face: editor.Face::Muted)))
     }
     editor.SourceBlock(id, first: t.start, last: t.end, panel: editor.panel("sidebar", parts))
@@ -424,8 +728,11 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [
         editor.UiNode(id: "tc.header", kind: editor.NodeKind::Header, text: "Table Charts",
             detail: tables.len().to_string(), face: editor.Face::Accent),
     ]
+    // A preview from another buffer or an older revision is never drawn.
+    let live = if st.drag.len() == 1 && st.drag[0].buffer == editor.buffer_id() &&
+        st.drag[0].revision == editor.buffer_revision() { st } else { ChartState(..st, drag: []) }
     for t in tables {
-        blocks.push(block_of(st, t))
+        blocks.push(block_of(live, t))
         let numeric = numeric_cols(t)
         let col = chart_col(st, t, numeric)
         items.push(editor.UiNode(id: "tc.item." + t.start.to_string(),
@@ -436,7 +743,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [
             action: Some(editor.Action(name: "row.jump", int_arg: t.start))))
     }
     items.push(editor.UiNode(id: "tc.hint", kind: editor.NodeKind::StatLine,
-        text: "Press a chart bar to jump · select table lines to edit them", face: editor.Face::Muted))
+        text: "Drag a bar to change its value · press it to jump", face: editor.Face::Muted))
     editor.PluginView(
         title: "Table Charts",
         panel: editor.list_panel("sidebar", items),
@@ -445,6 +752,10 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [
 }
 
 // --- Tests ------------------------------------------------------------------------------
+
+pure fn gesture(line: Int, col: Int, value: Int, text_arg: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name: "bar.drag", int_arg: bar_arg(line, col, value), text_arg))
+}
 
 pure fn ev(name: String, int_arg: Int) -> editor.Event {
     editor.Event::Action(editor.Action(name, int_arg))
@@ -565,10 +876,11 @@ test "a chart has one clickable bar per row, scaled to the largest value" {
     let bars = panel.nodes.filter(|n| n.kind == editor.NodeKind::DrawRect)
     assert_eq(bars.len(), 3)
     assert_eq(bars[0].text, "Q1: 1200")
-    assert_eq(bars[0].action, Some(editor.Action(name: "row.jump", int_arg: 4)))
-    // Q2 holds the largest value, so its bar spans the full width.
-    assert_eq(bars[1].values[2], 190)
-    assert_eq(bars[2].values[2], 950 * 190 / 1430)
+    assert_eq(bars[0].action, Some(editor.Action(name: "bar.drag", int_arg: bar_arg(4, 1, 1200))))
+    assert_eq(bars.map(|n| n.icon), ["drag-x", "drag-x", "drag-x"])
+    // Q2 holds the largest value. Its bar leaves room on the track to drag it higher.
+    assert_eq(bars[1].values[2], BAR_TOP)
+    assert_eq(bars[2].values[2], 950 * BAR_TOP / 1430)
     // Revenue and Users are offered as chips; Revenue is active by default.
     let chips = panel.nodes.filter(|n| n.kind == editor.NodeKind::Button)
     assert_eq(chips.map(|n| n.text), ["Revenue", "Users"])
@@ -695,6 +1007,267 @@ test "a huge document stays inside every limit" {
     assert(stat.text.contains("rows not drawn"))
 }
 
+// --- Dragging ---------------------------------------------------------------------------
+
+test "a number span covers exactly the digits of its cell" {
+    let row = "| Q1      | 1,200   | 80    |"
+    assert_eq(number_span(row, 1), Some(NumberSpan(start: 12, end: 17, commas: true)))
+    assert_eq(number_span(row, 2), Some(NumberSpan(start: 22, end: 24, commas: false)))
+    assert_eq(number_span(row, 0), Some(NumberSpan(start: 3, end: 4, commas: false)))
+    assert_eq(number_span("| Q2      | $1430   | 102   |", 1), Some(NumberSpan(start: 13, end: 17, commas: false)))
+    assert_eq(number_span("| a | **42** | 87% | -5 | 12.5 | 3. |", 1), Some(NumberSpan(start: 8, end: 10, commas: false)))
+    assert_eq(number_span("| a | **42** | 87% | -5 | 12.5 | 3. |", 2), Some(NumberSpan(start: 15, end: 17, commas: false)))
+    assert_eq(number_span("| a | **42** | 87% | -5 | 12.5 | 3. |", 3), Some(NumberSpan(start: 21, end: 23, commas: false)))
+    assert_eq(number_span("| a | **42** | 87% | -5 | 12.5 | 3. |", 4), Some(NumberSpan(start: 26, end: 30, commas: false)))
+    assert_eq(number_span("| a | **42** | 87% | -5 | 12.5 | 3. |", 5), Some(NumberSpan(start: 33, end: 34, commas: false)))
+    assert_eq(number_span("| é€ | €7 |", 1), Some(NumberSpan(start: 13, end: 14, commas: false)))
+    assert_eq(number_span("| a | text |", 1), None)
+    assert_eq(number_span("| a |", 4), None)
+    assert_eq(number_span("| a |", -1), None)
+    assert_eq(grouped(950), "950")
+    assert_eq(grouped(1380), "1,380")
+    assert_eq(grouped(1234567), "1,234,567")
+}
+
+test "drag values snap, stay non-negative, and stop at the track edge" {
+    assert_eq(drag_step(999), 1)
+    assert_eq(drag_step(1430), 10)
+    assert_eq(drag_step(250000), 1000)
+    assert_eq(drag_value(1200, 0, 1430), 1200)
+    assert_eq(drag_value(1200, 19, 1430), 1380)
+    assert_eq(drag_value(1200, -500, 1430), 0)
+    // The track edge stands for 1787, which snaps to the nearest 10.
+    assert_eq(drag_value(1200, 500, 1430), 1790)
+}
+
+test "starting and moving a drag previews without writing" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_id = || 1
+    mock editor.buffer_revision = || 9
+    mock editor.line_count = || 18
+    mock editor.line_text = |i| report(i)
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert(false)
+        false
+    }
+    let started = update(init(), gesture(4, 1, 1200, "start,120,13,116,13"))
+    let moved = update(started, gesture(4, 1, 1200, "move,135,13,116,13"))
+    assert_eq(decode(moved).drag, [Drag(line: 4, col: 1, buffer: 1, revision: 9,
+        text: "| Q1      | 1,200   | 80    |", orig: 1200, scale: 1430, value: 1380)])
+    let panel = view(moved).source.unwrap_or(editor.SourceView(buffer_id: -1, revision: -1)).blocks[0].panel
+    let bars = panel.nodes.filter(|n| n.kind == editor.NodeKind::DrawRect)
+    assert_eq(bars[0].text, "Q1: 1380")
+    assert_eq(bars[0].face, editor.Face::Warning)
+    assert_eq(bars[0].values[2], 1380 * BAR_TOP / 1430)
+    // The bar keeps the action it was pressed with, and the other bars hold still.
+    assert_eq(bars[0].action, Some(editor.Action(name: "bar.drag", int_arg: bar_arg(4, 1, 1200))))
+    assert_eq(bars[1].values[2], BAR_TOP)
+    let stat = panel.nodes.filter(|n| n.kind == editor.NodeKind::StatLine)[0]
+    assert(stat.text.ends_with("release to write, Esc to cancel"))
+}
+
+test "releasing a drag writes exactly the number's bytes, once" {
+    mock editor.buffer_id = || 1
+    mock editor.buffer_revision = || 9
+    mock editor.line_count = || 18
+    mock editor.line_text = |i| report(i)
+    mock editor.line_start_byte = |i| i * 100
+    mock editor.propose_edit = |id, start, end, insert, call| {
+        assert_eq(call, 0)
+        assert_eq(id, 1)
+        assert_eq(start, 412)
+        assert_eq(end, 417)
+        assert_eq(insert, "1,380")
+        true
+    }
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "Line 5: 1200 → 1380")
+        true
+    }
+    let started = update(init(), gesture(4, 1, 1200, "start,120,13,116,13"))
+    let moved = update(started, gesture(4, 1, 1200, "move,150,13,116,13"))
+    let done = update(moved, gesture(4, 1, 1200, "end,135,13,116,13"))
+    assert_eq(decode(done).drag, [])
+}
+
+test "a decorated cell keeps its decoration" {
+    mock editor.buffer_id = || 1
+    mock editor.buffer_revision = || 9
+    mock editor.line_count = || 18
+    mock editor.line_text = |i| report(i)
+    mock editor.line_start_byte = |i| i * 100
+    // `$1430` keeps its `$` and gains no comma: only bytes 13..17 of line 5 change.
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert_eq(start, 513)
+        assert_eq(end, 517)
+        assert_eq(insert, "1050")
+        true
+    }
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "Line 6: 1430 → 1050")
+        true
+    }
+    let started = update(init(), gesture(5, 1, 1430, "start,240,35,244,35"))
+    let _ = update(started, gesture(5, 1, 1430, "end,204,35,244,35"))
+}
+
+test "cancelling a drag drops the preview and never writes" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_id = || 1
+    mock editor.buffer_revision = || 9
+    mock editor.line_count = || 18
+    mock editor.line_text = |i| report(i)
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert(false)
+        false
+    }
+    let started = update(init(), gesture(4, 1, 1200, "start,150,13,116,13"))
+    assert_eq(decode(started).drag.len(), 1)
+    let cancelled = update(started, gesture(4, 1, 1200, "cancel,116,13,116,13"))
+    assert_eq(cancelled, init())
+    let bars = view(cancelled).source.unwrap_or(editor.SourceView(buffer_id: -1, revision: -1))
+        .blocks[0].panel.nodes.filter(|n| n.kind == editor.NodeKind::DrawRect)
+    assert_eq(bars[0].text, "Q1: 1200")
+    // An end with no drag in progress, and a release where the drag started, write nothing.
+    assert_eq(update(init(), gesture(4, 1, 1200, "end,150,13,116,13")), init())
+}
+
+test "a drag back to the start value writes nothing" {
+    mock editor.buffer_id = || 1
+    mock editor.buffer_revision = || 9
+    mock editor.line_count = || 18
+    mock editor.line_text = |i| report(i)
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert(false)
+        false
+    }
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "Value unchanged")
+        true
+    }
+    let started = update(init(), gesture(4, 1, 1200, "start,150,13,116,13"))
+    assert_eq(update(started, gesture(4, 1, 1200, "end,116,13,116,13")), init())
+}
+
+test "a drag refuses to write after the document moved on" {
+    mock editor.buffer_id = || 1
+    // The drag starts on revision 9; by the release the buffer is at revision 10.
+    mock editor.buffer_revision = |call| if call == 0 { 9 } else { 10 }
+    mock editor.line_count = || 18
+    mock editor.line_text = |i| report(i)
+    mock editor.line_start_byte = |i| i * 100
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert(false)
+        false
+    }
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "The document changed during the drag; nothing was written")
+        true
+    }
+    let started = update(init(), gesture(4, 1, 1200, "start,120,13,116,13"))
+    let done = update(started, gesture(4, 1, 1200, "end,150,13,116,13"))
+    assert_eq(done, init())
+}
+
+test "a drag refuses to write when its row changed or another buffer is open" {
+    mock editor.buffer_id = || 1
+    mock editor.buffer_revision = || 9
+    mock editor.line_count = || 18
+    mock editor.line_text = |i| report(i)
+    mock editor.line_start_byte = |i| i * 100
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert(false)
+        false
+    }
+    mock editor.set_status = |msg| {
+        assert(msg.ends_with("nothing was written"))
+        true
+    }
+    // Same buffer and revision, but the row read `1,250` when the drag started.
+    let edited = encode(ChartState(picks: [:], drag: [Drag(line: 4, col: 1, buffer: 1, revision: 9,
+        text: "| Q1      | 1,250   | 80    |", orig: 1250, scale: 1430, value: 1300)]))
+    assert_eq(update(edited, gesture(4, 1, 1250, "end,150,13,116,13")), init())
+    // The row is intact, but the drag belongs to another buffer.
+    let other = encode(ChartState(picks: [:], drag: [Drag(line: 5, col: 1, buffer: 2, revision: 9,
+        text: "| Q2      | $1430   | 102   |", orig: 1430, scale: 1430, value: 1000)]))
+    assert_eq(update(other, gesture(5, 1, 1430, "end,150,35,244,35")), init())
+}
+
+test "a bar drawn from an older value cannot start a drag or a step" {
+    mock editor.buffer_id = || 1
+    mock editor.buffer_revision = || 9
+    mock editor.line_count = || 18
+    mock editor.line_text = |i| report(i)
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert(false)
+        false
+    }
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "The table changed; try the bar again")
+        true
+    }
+    // The bar says 1100, the cell holds 1,200.
+    assert_eq(update(init(), gesture(4, 1, 1100, "start,120,13,116,13")), init())
+    assert_eq(update(init(), gesture(4, 1, 1100, "step,120,13,116,13")), init())
+    // Line 7 is no table row, and column 0 holds no numbers.
+    assert_eq(update(init(), gesture(7, 1, 0, "start,120,13,116,13")), init())
+    assert_eq(update(init(), gesture(4, 0, 1, "step,120,13,116,13")), init())
+    // A malformed gesture and a negative argument change nothing.
+    assert_eq(update(init(), gesture(4, 1, 1200, "bogus")), init())
+    assert_eq(update(init(), editor.Event::Action(editor.Action(name: "bar.drag", int_arg: -1, text_arg: "start,1,1,1,1"))), init())
+}
+
+test "an arrow-key step writes one edit of at least one step" {
+    mock editor.buffer_id = || 1
+    mock editor.buffer_revision = || 9
+    mock editor.line_count = || 18
+    mock editor.line_text = |i| report(i)
+    mock editor.line_start_byte = |i| i * 100
+    // Users on line 6: 61 plus 4 units of a 102 scale rounds to 63. Bytes 22..24 change.
+    mock editor.propose_edit = |id, start, end, insert, call| {
+        assert_eq(call, 0)
+        assert_eq(start, 622)
+        assert_eq(end, 624)
+        assert_eq(insert, "63")
+        true
+    }
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "Line 7: 61 → 63")
+        true
+    }
+    assert_eq(update(init(), gesture(6, 2, 61, "step,191,57,187,57")), init())
+}
+
+test "a step on a tiny scale still moves by one" {
+    mock editor.buffer_id = || 1
+    mock editor.buffer_revision = || 9
+    mock editor.line_count = || 3
+    mock editor.line_text = |i| match i {
+        0 => Some("| n | v |"),
+        1 => Some("| - | - |"),
+        2 => Some("| a | 3 |"),
+        _ => None,
+    }
+    mock editor.line_start_byte = |i| i * 10
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert_eq(start, 26)
+        assert_eq(end, 27)
+        assert_eq(insert, "2")
+        true
+    }
+    mock editor.set_status = |msg| true
+    let _ = update(init(), gesture(2, 1, 3, "step,244,13,248,13"))
+}
+
+test "clicking a bar still jumps to its row" {
+    mock editor.buffer_path = || "report.md"
+    mock editor.jump_to = |path, line| {
+        assert_eq(line, 16)
+        true
+    }
+    assert_eq(update(init(), gesture(16, 1, 800, "120,13")), init())
+}
+
 // --- Property tests ---------------------------------------------------------------------
 
 test "any line parses without a trap"(line: String) {
@@ -711,4 +1284,26 @@ test "pick arguments round-trip"(a: Int, b: Int) {
     let arg = pick_arg(start, col)
     assert_eq(arg / 100, start)
     assert_eq(arg % 100, col)
+}
+
+test "a number span is always a number inside its line"(line: String, c: Int) {
+    assume(line.byte_len() < 256)
+    let col = (c % MAX_TBL_COLS + MAX_TBL_COLS) % MAX_TBL_COLS
+    if let Some(span) = number_span(line, col) {
+        assert(span.start >= 0 && span.start < span.end && span.end <= line.byte_len())
+        assert(!line.slice(span.start, span.end).unwrap_or("").contains("|"))
+    }
+}
+
+test "bar arguments round-trip and dragged values stay on the track"(a: Int, b: Int, v: Int, dx: Int) {
+    let line = (a % SCAN_LIMIT + SCAN_LIMIT) % SCAN_LIMIT
+    let col = (b % MAX_TBL_COLS + MAX_TBL_COLS) % MAX_TBL_COLS
+    let value = (v % 1000000000 + 1000000000) % 1000000000
+    let arg = bar_arg(line, col, value)
+    assert_eq(arg % 100000 / 100, line)
+    assert_eq(arg % 100, col)
+    assert_eq(arg / 100000, value % 1000000)
+    let scale = value.max(1)
+    let moved = drag_value(value, dx % 1000, scale)
+    assert(moved >= 0 && moved <= scale * BAR_TRACK / BAR_TOP + drag_step(scale))
 }
