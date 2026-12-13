@@ -390,7 +390,21 @@ pub fn eval_pure_export<T: HostCodec>(
     export: &str,
     limits: Limits,
 ) -> Result<T, ProtocolError> {
-    let module = compile_module(source, false)?;
+    eval_pure_resolved(
+        &crate::modules::ResolvedSource::bare(source),
+        export,
+        limits,
+    )
+}
+
+/// [`eval_pure_export`] for a source compiled with its shared modules
+/// ([`crate::modules::resolve_shared`]). Purity covers helpers in shared modules too.
+pub fn eval_pure_resolved<T: HostCodec>(
+    resolved: &crate::modules::ResolvedSource,
+    export: &str,
+    limits: Limits,
+) -> Result<T, ProtocolError> {
+    let module = resolved.compile(false)?;
     let impure = |reaches: Vec<String>| {
         if export == CONFIG_EXPORT {
             ProtocolError::ImpureConfig(reaches)
@@ -422,7 +436,18 @@ pub fn eval_pure_export<T: HostCodec>(
 /// `keymap` comes back canonical: `"VS-Code"` and `"code"` become `"vscode"` (see
 /// [`crate::canonical_keymap_preset`]).
 pub fn eval_config(source: &str) -> Result<EditorConfig, ProtocolError> {
-    let mut config: EditorConfig = eval_pure_export(source, CONFIG_EXPORT, Limits::default())?;
+    eval_config_with_modules(source, &crate::modules::NoModules)
+}
+
+/// [`eval_config`] where `config.mr` may `import shared.<name>` from `modules`
+/// (normally a [`crate::modules::SharedModuleDir`] over `~/.config/zeile/modules`).
+/// `config()` must stay pure through every shared helper it calls.
+pub fn eval_config_with_modules(
+    source: &str,
+    modules: &dyn crate::modules::ModuleProvider,
+) -> Result<EditorConfig, ProtocolError> {
+    let resolved = crate::modules::resolve_shared(source, modules)?;
+    let mut config: EditorConfig = eval_pure_resolved(&resolved, CONFIG_EXPORT, Limits::default())?;
     validate_config(&config)?;
     if let Some(canonical) = canonical_keymap_preset(&config.keymap) {
         canonical.clone_into(&mut config.keymap);

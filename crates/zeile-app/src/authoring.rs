@@ -16,7 +16,8 @@ use std::time::Duration;
 use zeile_core::{BufferId, DocumentText, LanguageId, LineIdx, Revision, Severity};
 use zeile_display::{DiagSeverity, InlineDiagnostic};
 use zeile_plugin_host::authoring::{
-    AuthoringReport, MAX_AUTHORING_SOURCE_BYTES, PreviewSession, PreviewStep, check_source,
+    AuthoringReport, MAX_AUTHORING_SOURCE_BYTES, PreviewSession, PreviewStep,
+    check_source_with_modules,
 };
 use zeile_plugin_host::bridge::{OpenBufferInfo, PaneInfo, WorkspaceLayout};
 use zeile_plugin_host::{HostSnapshot, PluginBrokerPolicy};
@@ -55,16 +56,29 @@ type Started = Result<PreviewSession, String>;
 
 /// Check `source` and start its preview: the whole job of the worker, also run inline
 /// by scenes.
-fn check_and_start(source: &DocumentText, tests: bool) -> (AuthoringReport, Started) {
+fn check_and_start(
+    source: &DocumentText,
+    tests: bool,
+    modules: Option<&std::path::Path>,
+) -> (AuthoringReport, Started) {
     if source.len_bytes() > MAX_AUTHORING_SOURCE_BYTES {
         let reason = "Plugin checks accept files up to 1 MiB";
         return (failed(reason), Err(reason.to_owned()));
     }
     let source = source.to_string();
-    (check_source(&source, tests), PreviewSession::start(&source))
+    let dir = modules.map(zeile_protocol::SharedModuleDir::new);
+    let provider: &dyn zeile_protocol::ModuleProvider = match dir.as_ref() {
+        Some(dir) => dir,
+        None => &zeile_protocol::NoModules,
+    };
+    (
+        check_source_with_modules(&source, tests, provider),
+        PreviewSession::start_with_modules(&source, provider),
+    )
 }
 
 struct Request {
+    modules: Option<std::path::PathBuf>,
     key: Snapshot,
     source: DocumentText,
     tests: bool,
@@ -95,7 +109,8 @@ impl Worker {
                             Err(RecvTimeoutError::Timeout) => break,
                         }
                     }
-                    let (report, preview) = check_and_start(&job.source, job.tests);
+                    let (report, preview) =
+                        check_and_start(&job.source, job.tests, job.modules.as_deref());
                     if done.send((job.key, job.tests, report, preview)).is_err() {
                         break;
                     }
@@ -169,6 +184,10 @@ impl Controller {
                     .as_ref()
                     .is_some_and(|d| p.starts_with(d))
                     || self.config.path() == Some(p)
+                    || self
+                        .plugins
+                        .shared_modules_dir()
+                        .is_some_and(|d| p.starts_with(d))
             })
         {
             return None;
@@ -313,6 +332,16 @@ impl Controller {
         self.refresh_inspector();
     }
 
+    pub(crate) fn invalidate_module_preview(&mut self) {
+        if let Some(key) = self.plugin_draft()
+            && (self.authoring.report(key).is_some()
+                || self.authoring.running.is_some()
+                || (self.inspector_open() && self.inspector.tab == InspectorTab::Morrow))
+        {
+            self.authoring.queued.get_or_insert((key, false));
+        }
+    }
+
     fn clear_authoring_result(&mut self) {
         if let Some(((id, _), _)) = self.authoring.last.take() {
             if let Some(d) = self.decorations.get_mut(&id) {
@@ -401,7 +430,8 @@ impl Controller {
         let source = doc.text().clone();
         if self.offline {
             // Scenes freeze background work: do the job here, with nothing to go stale.
-            let (report, preview) = check_and_start(&source, tests);
+            let (report, preview) =
+                check_and_start(&source, tests, self.plugins.shared_modules_dir());
             self.show_authoring_report(report);
             self.adopt_preview(key, preview);
             return;
@@ -424,6 +454,7 @@ impl Controller {
         }
         let worker = self.authoring.worker.as_ref().unwrap();
         let job = Request {
+            modules: self.plugins.shared_modules_dir().map(ToOwned::to_owned),
             key,
             source,
             tests,
@@ -476,7 +507,14 @@ impl Controller {
         self.authoring.last = Some((key, report));
         // A scene shows a report it computed itself; give it the matching preview.
         if self.offline && self.authoring.preview.as_ref().is_none_or(|p| p.key != key) {
-            self.adopt_preview(key, PreviewSession::start(&text.to_string()));
+            let preview = match self.plugins.shared_modules_dir() {
+                Some(dir) => PreviewSession::start_with_modules(
+                    &text.to_string(),
+                    &zeile_protocol::SharedModuleDir::new(dir),
+                ),
+                None => PreviewSession::start(&text.to_string()),
+            };
+            self.adopt_preview(key, preview);
         }
         self.bump();
     }

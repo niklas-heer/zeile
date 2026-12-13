@@ -8,7 +8,7 @@ use morrow::{
     explore_export,
 };
 use serde::{Deserialize, Serialize};
-use zeile_protocol::{ROOT_MODULE, compile_module, source_set};
+use zeile_protocol::{ROOT_MODULE, ResolvedSource, compile_module};
 
 use crate::runner::PluginLimits;
 use crate::supervisor::PluginSupervisor;
@@ -58,7 +58,16 @@ pub fn explore_source(
     source: &str,
     export: &str,
 ) -> Result<ExploreSummary, String> {
-    let sources = source_set(source).map_err(|error| error.to_string())?;
+    explore_resolved(plugin_name, &ResolvedSource::bare(source), export)
+}
+
+/// Explore the same resolved program that the supervisor will load.
+pub fn explore_resolved(
+    plugin_name: &str,
+    resolved: &ResolvedSource,
+    export: &str,
+) -> Result<ExploreSummary, String> {
+    let sources = resolved.source_set().map_err(|error| error.to_string())?;
     explore(
         plugin_name,
         &sources,

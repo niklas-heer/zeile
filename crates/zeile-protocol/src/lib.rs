@@ -10,6 +10,8 @@
 //! - [`capability`]: plain-English meaning of every `editor.*` extern.
 //! - [`contract`]: the canonical `editor` plugin contract (`morrow::verify_contract`).
 //! - [`settings`]: the shared catalog of user-facing settings ([`SETTINGS_CATALOG`]).
+//! - [`modules`]: shared user modules (`import shared.<name>`) resolved from a user-owned
+//!   directory, with limits and a dependency-aware source hash.
 //! - [`config_codegen`]: an [`EditorConfig`] rendered back into verified `config.mr` source.
 //!
 //! This crate never depends on `rune`; it compiles Morrow sources and evaluates pure
@@ -22,6 +24,7 @@ pub mod capability;
 pub mod codec;
 pub mod config_codegen;
 pub mod contract;
+pub mod modules;
 pub mod settings;
 pub mod sources;
 pub mod validate;
@@ -52,6 +55,11 @@ pub use config_codegen::{
     is_rendered_config_mr, render_and_verify_config_mr, render_config_mr, write_config_mr_atomic,
 };
 pub use contract::{editor_plugin_contract, editor_plugin_contract_json, verify_plugin_contract};
+pub use modules::{
+    InMemoryModules, MAX_SHARED_MODULE_BYTES, MAX_SHARED_MODULES, MAX_SHARED_TOTAL_BYTES,
+    ModuleProvider, NoModules, ResolvedSource, SHARED_NAMESPACE, SharedModuleDir, imported_modules,
+    resolve_shared, shared_imports,
+};
 pub use settings::{
     MAX_FONT_FAMILY_CHARS, MAX_THEME_NAME_CHARS, SETTINGS_CATALOG, SOURCE_ONLY_FIELDS,
     SettingCategory, SettingControl, SettingDescriptor, SettingValue, setting_descriptor,
@@ -65,8 +73,9 @@ pub use sources::{
     PROJECTS_MR, ProtocolError, REQUIRED_PLUGIN_EXPORTS, ROOT_MODULE, TERMINAL_PANEL_MR,
     THEME_AMBER_SLATE_MR, THEME_EXPORT, VAULT_GRAPH_MR, WRAPPED_MR, builtin_keymap_preset_source,
     builtin_plugin_source, builtin_plugins_dir, builtin_presets_dir, compile_builtin_plugin,
-    compile_module, compile_plugin, decode_view, eval_config, eval_keymap_preset, eval_pure_export,
-    eval_theme, is_valid_plugin_name, read_plugin_source, source_set, validate_config,
+    compile_module, compile_plugin, decode_view, eval_config, eval_config_with_modules,
+    eval_keymap_preset, eval_pure_export, eval_pure_resolved, eval_theme, is_valid_plugin_name,
+    read_plugin_source, source_set, validate_config,
 };
 pub use validate::{
     GenLineError, MAX_GEN_LINES, MAX_GRAPH_EDGES, MAX_GRAPH_NODES, MAX_LINE_DEPTH,

@@ -119,7 +119,8 @@ impl ConfigManager {
     /// Evaluate the embedded `DEFAULT_CONFIG_MR`. Should that ever fail, the Rust
     /// [`EditorConfig::default`] is used and the error recorded.
     pub fn load_default() -> Self {
-        let (config, preset_keybindings, last_error) = match Self::evaluate(DEFAULT_CONFIG_MR) {
+        let (config, preset_keybindings, last_error) = match Self::evaluate(DEFAULT_CONFIG_MR, None)
+        {
             Ok((config, preset)) => (config, preset, None),
             Err(e) => {
                 let config = EditorConfig::default();
@@ -139,8 +140,18 @@ impl ConfigManager {
     }
 
     /// Evaluate `src` and its keymap preset.
-    fn evaluate(src: &str) -> Result<(EditorConfig, BTreeMap<String, String>), String> {
-        let config = eval_config(src).map_err(|e| e.to_string())?;
+    fn evaluate(
+        src: &str,
+        path: Option<&Path>,
+    ) -> Result<(EditorConfig, BTreeMap<String, String>), String> {
+        let config = match path.and_then(Path::parent) {
+            Some(dir) => zeile_protocol::eval_config_with_modules(
+                src,
+                &zeile_protocol::SharedModuleDir::new(dir.join("modules")),
+            ),
+            None => eval_config(src),
+        }
+        .map_err(|e| e.to_string())?;
         let preset = keymap_preset_bindings(&config.keymap)?;
         Ok((config, preset))
     }
@@ -214,7 +225,7 @@ impl ConfigManager {
     /// [`Self::has_user_config`] becomes true.
     pub fn reload_from_str(&mut self, src: &str) -> Result<&EditorConfig, String> {
         self.reload_count += 1;
-        match Self::evaluate(src) {
+        match Self::evaluate(src, self.path.as_deref()) {
             Ok((config, preset)) => {
                 self.config = config;
                 self.preset_keybindings = preset;

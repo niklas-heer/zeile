@@ -49,7 +49,11 @@ impl PluginSupervisor {
         name: &str,
         new_source: &str,
     ) -> Result<PluginImpactSummary, String> {
-        let sources = source_set(new_source).map_err(|error| error.to_string())?;
+        let builtin = self.plugin(name).is_some_and(|p| p.builtin);
+        let sources = self
+            .resolve_source(new_source, builtin)?
+            .source_set()
+            .map_err(|e| e.to_string())?;
         self.analyze_loaded_impact(name, &sources)
     }
 

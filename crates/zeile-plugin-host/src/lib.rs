@@ -73,4 +73,6 @@ pub use themes::{
     theme_limits,
 };
 pub use time_travel::{ForkCallComparison, RecordedHostCall, TimeTravelDiff};
-pub use verify::{CompareSummary, ExploreSummary, compare_plugin_exports, explore_source};
+pub use verify::{
+    CompareSummary, ExploreSummary, compare_plugin_exports, explore_resolved, explore_source,
+};

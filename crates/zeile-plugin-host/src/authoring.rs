@@ -68,6 +68,9 @@
 //! - Check on idle or save with `run_tests: false`; run tests from an explicit command.
 //! - Treat the capability lines as a preview. The approval prompt stays authoritative,
 //!   because it compares against what the user already approved.
+//! - Shared modules (`import shared.<name>`) resolve only through
+//!   [`check_source_with_modules`] and [`PreviewSession::start_with_modules`]; the plain
+//!   entry points see none. See `docs/modules.md`.
 //! - This checks plugins. `config.mr` and theme files have their own pure-export rules
 //!   ([`zeile_protocol::eval_config`], [`crate::themes::load_theme_source`]) and would
 //!   report missing plugin exports here.
@@ -118,9 +121,9 @@ use morrow::{
     compile_with_sources,
 };
 use zeile_protocol::{
-    CapabilitySummary, CompiledModule, HostCodec, PLUGIN_EXPORTS, PluginEvent, PluginView,
-    REQUIRED_PLUGIN_EXPORTS, ROOT_MODULE, StateEnvelope, UiToast, WorkReply, WorkRequest,
-    compile_plugin, decode_view, source_set,
+    CapabilitySummary, CompiledModule, HostCodec, ModuleProvider, NoModules, PLUGIN_EXPORTS,
+    PluginEvent, PluginView, REQUIRED_PLUGIN_EXPORTS, ROOT_MODULE, StateEnvelope, UiToast,
+    WorkReply, WorkRequest, decode_view, resolve_shared,
 };
 
 use crate::bridge::{HostDataProvider, HostSnapshot, PluginBrokerPolicy, QueuedWrite, WriteAccess};
@@ -160,9 +163,24 @@ pub struct AuthoringReport {
 }
 
 /// Check an unsaved plugin source. See the [module documentation](self) for the contract.
+///
+/// `import shared.<name>` never resolves here; use [`check_source_with_modules`].
 pub fn check_source(source: &str, run_tests: bool) -> AuthoringReport {
+    check_source_with_modules(source, run_tests, &NoModules)
+}
+
+/// [`check_source`] where the plugin may `import shared.<name>` from `modules` (normally a
+/// [`zeile_protocol::SharedModuleDir`] over `~/.config/zeile/modules`, the same directory
+/// [`crate::PluginSupervisor::set_shared_modules_dir`] uses). Diagnostics inside a shared
+/// module are reported without a position, naming the module. Capability lines cover what
+/// the plugin reaches through shared helpers.
+pub fn check_source_with_modules(
+    source: &str,
+    run_tests: bool,
+    modules: &dyn ModuleProvider,
+) -> AuthoringReport {
     // A compiler bug must not take the editor down while the user is mid-edit.
-    catch_unwind(AssertUnwindSafe(|| check(source, run_tests))).unwrap_or_else(|_| {
+    catch_unwind(AssertUnwindSafe(|| check(source, run_tests, modules))).unwrap_or_else(|_| {
         failure("internal error: the Morrow toolchain panicked while checking this source")
     })
 }
@@ -186,14 +204,18 @@ fn note(text: impl Into<String>, error: bool) -> AuthoringMessage {
     }
 }
 
-fn check(source: &str, run_tests: bool) -> AuthoringReport {
+fn check(source: &str, run_tests: bool, modules: &dyn ModuleProvider) -> AuthoringReport {
     if source.len() > MAX_AUTHORING_SOURCE_BYTES {
         return failure(&format!(
             "source is {} bytes; plugin checks accept at most {MAX_AUTHORING_SOURCE_BYTES}",
             source.len()
         ));
     }
-    let sources = match source_set(source) {
+    let resolved = match resolve_shared(source, modules) {
+        Ok(resolved) => resolved,
+        Err(error) => return failure(&error.to_string()),
+    };
+    let sources = match resolved.source_set() {
         Ok(sources) => sources,
         Err(error) => return failure(&error.to_string()),
     };
@@ -215,6 +237,15 @@ fn check(source: &str, run_tests: bool) -> AuthoringReport {
     }
 
     let mut report = AuthoringReport::default();
+    if !resolved.modules.is_empty() {
+        report.messages.push(note(
+            format!(
+                "uses shared modules: {}",
+                resolved.module_names().join(", ")
+            ),
+            false,
+        ));
+    }
     for diagnostic in &diagnostics {
         report
             .messages
@@ -549,20 +580,34 @@ impl PreviewSession {
     /// Fails with the rendered compiler diagnostics, a missing required export, a host
     /// call outside the `editor` interface, or a failed `init`. Never panics.
     pub fn start(source: &str) -> Result<Self, String> {
-        // A compiler bug must not take the editor down while the user is mid-edit.
-        catch_unwind(AssertUnwindSafe(|| Self::start_checked(source))).unwrap_or_else(|_| {
-            Err("internal error: the Morrow toolchain panicked while starting the preview".into())
-        })
+        Self::start_with_modules(source, &NoModules)
     }
 
-    fn start_checked(source: &str) -> Result<Self, String> {
+    /// [`Self::start`] where the draft may `import shared.<name>` from `modules`. The
+    /// shared modules compile into the sandboxed program; their writes are captured like
+    /// the draft's own.
+    pub fn start_with_modules(source: &str, modules: &dyn ModuleProvider) -> Result<Self, String> {
+        // A compiler bug must not take the editor down while the user is mid-edit.
+        catch_unwind(AssertUnwindSafe(|| Self::start_checked(source, modules))).unwrap_or_else(
+            |_| {
+                Err(
+                    "internal error: the Morrow toolchain panicked while starting the preview"
+                        .into(),
+                )
+            },
+        )
+    }
+
+    fn start_checked(source: &str, modules: &dyn ModuleProvider) -> Result<Self, String> {
         if source.len() > MAX_AUTHORING_SOURCE_BYTES {
             return Err(format!(
                 "source is {} bytes; previews accept at most {MAX_AUTHORING_SOURCE_BYTES}",
                 source.len()
             ));
         }
-        let module = compile_plugin(source, false).map_err(|error| error.to_string())?;
+        let module = resolve_shared(source, modules)
+            .and_then(|resolved| resolved.compile_plugin(false))
+            .map_err(|error| error.to_string())?;
         let capabilities = CapabilitySummary::for_exports(&module.program, PLUGIN_EXPORTS);
         if !capabilities.unknown.is_empty() {
             let names: Vec<&str> = capabilities.unknown.iter().map(String::as_str).collect();
@@ -1273,5 +1318,61 @@ pub fn work(req: editor.WorkRequest) -> editor.WorkReply {
         assert_eq!(row_and_column("ab\ncd", 3), (1, 0));
         assert_eq!(row_and_column("ä\nöx", 5), (1, 2));
         assert_eq!(row_and_column("ab", 99), (0, 2));
+    }
+
+    const SHARED_PLUGIN: &str = r#"import editor
+import shared.panel as panel
+
+pub fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { state }
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView { panel.titled() }
+"#;
+
+    const PANEL: &str = "import editor\npub fn titled() -> editor.PluginView { editor.PluginView(title: editor.buffer_path()) }\n";
+
+    #[test]
+    fn checks_resolve_shared_modules_and_report_their_capabilities() {
+        let modules = zeile_protocol::InMemoryModules::default().with("panel", PANEL);
+        let report = check_source_with_modules(SHARED_PLUGIN, false, &modules);
+        assert!(report.ok, "{report:?}");
+        let texts: Vec<&str> = report.messages.iter().map(|m| m.text.as_str()).collect();
+        assert!(
+            texts.contains(&"uses shared modules: shared.panel"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.starts_with("capability:")),
+            "{texts:?}"
+        );
+
+        let plain = check_source(SHARED_PLUGIN, false);
+        assert!(!plain.ok);
+        assert!(
+            plain.summary.contains("no shared module `shared.panel`"),
+            "{plain:?}"
+        );
+
+        let broken = zeile_protocol::InMemoryModules::default().with(
+            "panel",
+            "import editor\npub fn titled() -> editor.PluginView { 1 }\n",
+        );
+        let report = check_source_with_modules(SHARED_PLUGIN, false, &broken);
+        assert!(!report.ok);
+        let error = report.messages.iter().find(|m| m.error).unwrap();
+        assert!(
+            error.line.is_none() && error.text.contains("in module `shared.panel`"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn previews_run_shared_components_in_the_sandbox() {
+        let modules = zeile_protocol::InMemoryModules::default().with("panel", PANEL);
+        assert!(PreviewSession::start(SHARED_PLUGIN).is_err());
+        let mut preview = PreviewSession::start_with_modules(SHARED_PLUGIN, &modules).unwrap();
+        let view = preview
+            .render(&HostSnapshot::default(), &PluginBrokerPolicy::default())
+            .unwrap();
+        assert_eq!(view.title, "");
     }
 }

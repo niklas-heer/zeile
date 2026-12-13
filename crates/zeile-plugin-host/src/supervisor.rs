@@ -12,9 +12,10 @@ use morrow::{
     HostValue, ProfileReport, ReplayError, Transcript, program_sha256, replay_transcript,
 };
 use zeile_protocol::{
-    Action, BUILTIN_PLUGINS, CapabilitySummary, CompiledModule, HostCodec, PLUGIN_EXPORTS,
-    PluginEvent, PluginView, StateEnvelope, UiToast, WorkReply, WorkRequest, builtin_plugin_source,
-    compile_plugin, decode_view, is_valid_plugin_name, read_plugin_source,
+    Action, BUILTIN_PLUGINS, CapabilitySummary, CompiledModule, HostCodec, NoModules,
+    PLUGIN_EXPORTS, PluginEvent, PluginView, ResolvedSource, SharedModuleDir, StateEnvelope,
+    UiToast, WorkReply, WorkRequest, builtin_plugin_source, decode_view, is_valid_plugin_name,
+    read_plugin_source, resolve_shared, shared_imports,
 };
 
 use crate::bridge::{
@@ -48,6 +49,7 @@ struct PendingReload {
     module: CompiledModule,
     sha256: String,
     capabilities: CapabilitySummary,
+    shared_modules: Vec<String>,
 }
 
 /// One plugin and everything the host keeps for it.
@@ -60,7 +62,12 @@ pub struct LoadedPlugin {
     pub source_path: Option<PathBuf>,
     /// The running module; `None` only when the first compile failed.
     pub module: Option<CompiledModule>,
+    /// Source hash for approval. Covers the shared modules the plugin imports
+    /// ([`ResolvedSource::sha256`]); equals the plain source hash without them.
     pub sha256: String,
+    /// Shared modules (`shared.<name>`) the running version was compiled with. When the
+    /// source failed to resolve, the modules it imports directly.
+    pub shared_modules: Vec<String>,
     pub capabilities: CapabilitySummary,
     pub state: StateEnvelope,
     /// Last successfully rendered view.
@@ -96,6 +103,7 @@ impl LoadedPlugin {
             source_path,
             module: None,
             sha256,
+            shared_modules: Vec::new(),
             capabilities: CapabilitySummary::default(),
             state: StateEnvelope::default(),
             view: None,
@@ -161,6 +169,9 @@ pub struct ApprovalRequest {
     pub capabilities: CapabilitySummary,
     /// `true` when an approved version keeps running while this update waits.
     pub expanded: bool,
+    /// Shared modules (`shared.<name>`) compiled into the waiting source. Their text is
+    /// part of `source_hash`, and their reachable externs are part of `capabilities`.
+    pub shared_modules: Vec<String>,
 }
 
 /// Why [`PluginSupervisor::approve_pending_checked`] refused an approval.
@@ -295,6 +306,8 @@ pub struct PluginSupervisor {
     plugins: BTreeMap<String, LoadedPlugin>,
     replay: ReplayRing,
     builtin_dir: Option<PathBuf>,
+    /// User-owned directory of shared modules user plugins may `import shared.<name>` from.
+    shared_modules: Option<SharedModuleDir>,
     /// Names only [`PluginSupervisor::load_builtin`] may install.
     reserved_builtins: BTreeSet<String>,
     /// Debug recording: also keep transcripts of successful `view` runs.
@@ -381,6 +394,7 @@ impl PluginSupervisor {
             plugins: BTreeMap::new(),
             replay: ReplayRing::default(),
             builtin_dir: None,
+            shared_modules: None,
             reserved_builtins: BUILTIN_PLUGINS
                 .iter()
                 .map(|(name, _)| (*name).to_owned())
@@ -437,6 +451,62 @@ impl PluginSupervisor {
     /// (for example `zeile_protocol::builtin_plugins_dir()` during development).
     pub fn set_builtin_dir(&mut self, dir: Option<PathBuf>) {
         self.builtin_dir = dir;
+    }
+
+    /// Let user plugins `import shared.<name>` from `<dir>/<name>.mr` (normally
+    /// `~/.config/zeile/modules`). `None` (the default) makes every `shared.*` import fail.
+    /// Built-in plugins never see shared modules. Takes effect on the next load or reload;
+    /// see [`Self::reload_shared_dependents`].
+    pub fn set_shared_modules_dir(&mut self, dir: Option<PathBuf>) {
+        self.shared_modules = dir.map(SharedModuleDir::new);
+    }
+
+    pub fn shared_modules_dir(&self) -> Option<&Path> {
+        self.shared_modules.as_ref().map(SharedModuleDir::path)
+    }
+
+    /// Resolve the shared modules `source` imports. Built-ins resolve none.
+    pub fn resolve_source(&self, source: &str, builtin: bool) -> Result<ResolvedSource, String> {
+        if builtin {
+            return Ok(ResolvedSource::bare(source));
+        }
+        match &self.shared_modules {
+            Some(dir) => resolve_shared(source, dir),
+            None => resolve_shared(source, &NoModules),
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    /// User plugins whose running, pending, or failed source imports `shared.<module>`
+    /// (`module` without the prefix), in name order.
+    pub fn plugins_importing(&self, module: &str) -> Vec<String> {
+        let full = format!("{}.{module}", zeile_protocol::SHARED_NAMESPACE);
+        self.plugins
+            .values()
+            .filter(|p| {
+                p.shared_modules.contains(&full)
+                    || p.pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.shared_modules.contains(&full))
+            })
+            .map(|p| p.name.clone())
+            .collect()
+    }
+
+    /// Reload every plugin that imports `shared.<module>`, after that file changed on disk.
+    /// Each reload is transactional like [`Self::reload_plugin`]: a dependency change that
+    /// adds capabilities waits for approval while the approved version keeps running.
+    pub fn reload_shared_dependents(
+        &mut self,
+        module: &str,
+    ) -> Vec<(String, Result<ReloadOutcome, String>)> {
+        self.plugins_importing(module)
+            .into_iter()
+            .map(|name| {
+                let outcome = self.reload_plugin(&name);
+                (name, outcome)
+            })
+            .collect()
     }
 
     /// Only approved modules. A pending upgrade keeps its previous registrations.
@@ -520,9 +590,22 @@ impl PluginSupervisor {
                 "plugin name `{name}` is reserved for the built-in plugin"
             ));
         }
-        let sha = source_sha256(source);
+        let resolved = self.resolve_source(source, builtin);
+        let sha = match &resolved {
+            Ok(resolved) => resolved.sha256(),
+            Err(_) => source_sha256(source),
+        };
         let mut plugin = LoadedPlugin::new(name, builtin, source_path, sha.clone());
-        let result = self.prepare(&mut plugin, source, &sha);
+        let result = match resolved {
+            Ok(resolved) => {
+                plugin.shared_modules = resolved.module_names();
+                self.prepare(&mut plugin, &resolved, &sha)
+            }
+            Err(msg) => {
+                plugin.shared_modules = direct_shared_modules(source);
+                Err(msg)
+            }
+        };
         if let Err(msg) = &result {
             plugin.status = PluginStatus::Error(msg.clone());
             plugin.last_error = Some(msg.clone());
@@ -534,13 +617,13 @@ impl PluginSupervisor {
     fn prepare(
         &mut self,
         plugin: &mut LoadedPlugin,
-        source: &str,
+        source: &ResolvedSource,
         sha: &str,
     ) -> Result<PluginStatus, String> {
         let module = if plugin.builtin && self.builtin_dir.is_none() {
             zeile_protocol::compile_builtin_plugin(&plugin.name, false)
         } else {
-            compile_plugin(source, false)
+            source.compile_plugin(false)
         }
         .map_err(|e| e.to_string())?;
         let caps = summarize(&module);
@@ -626,6 +709,7 @@ impl PluginSupervisor {
         };
         plugin.module = Some(next.module);
         plugin.sha256 = next.sha256;
+        plugin.shared_modules = next.shared_modules;
         plugin.capabilities = next.capabilities;
         plugin.state = state;
         plugin.generation += 1;
@@ -641,11 +725,19 @@ impl PluginSupervisor {
     /// The approval `name` waits for, computed against the current lockfile.
     pub fn pending_approval(&self, name: &str) -> Option<ApprovalRequest> {
         let plugin = self.plugins.get(name)?;
-        let (sha, caps, expanded) = match &plugin.pending {
-            Some(pending) => (&pending.sha256, &pending.capabilities, true),
-            None if matches!(plugin.status, PluginStatus::PendingApproval(_)) => {
-                (&plugin.sha256, &plugin.capabilities, false)
-            }
+        let (sha, caps, expanded, shared) = match &plugin.pending {
+            Some(pending) => (
+                &pending.sha256,
+                &pending.capabilities,
+                true,
+                &pending.shared_modules,
+            ),
+            None if matches!(plugin.status, PluginStatus::PendingApproval(_)) => (
+                &plugin.sha256,
+                &plugin.capabilities,
+                false,
+                &plugin.shared_modules,
+            ),
             None => return None,
         };
         let added = self
@@ -667,6 +759,7 @@ impl PluginSupervisor {
             added,
             capabilities: caps.clone(),
             expanded,
+            shared_modules: shared.clone(),
         })
     }
 
@@ -811,7 +904,20 @@ impl PluginSupervisor {
             Ok(source) => source,
             Err(msg) => return Err(self.record_error(name, msg)),
         };
-        let sha = source_sha256(&source);
+        let resolved = match self.resolve_source(&source, plugin.builtin) {
+            Ok(resolved) => resolved,
+            Err(msg) => {
+                // The running version (if any) stays live. Remember what the new source
+                // imports so creating the missing module reloads it.
+                if let Some(plugin) = self.plugins.get_mut(name)
+                    && !plugin.is_runnable()
+                {
+                    plugin.shared_modules = direct_shared_modules(&source);
+                }
+                return Err(self.record_error(name, msg));
+            }
+        };
+        let sha = resolved.sha256();
         let serving = plugin.module.is_some()
             && (plugin.status == PluginStatus::Active || plugin.pending.is_some());
 
@@ -840,7 +946,7 @@ impl PluginSupervisor {
             return Ok(ReloadOutcome::Unchanged);
         }
 
-        let module = match compile_plugin(&source, false) {
+        let module = match resolved.compile_plugin(false) {
             Ok(module) => module,
             Err(e) => return Err(self.record_error(name, e.to_string())),
         };
@@ -852,6 +958,7 @@ impl PluginSupervisor {
             module,
             sha256: sha.clone(),
             capabilities: caps.clone(),
+            shared_modules: resolved.module_names(),
         };
         let Self {
             plugins,
@@ -1465,7 +1572,11 @@ impl PluginSupervisor {
         name: &str,
         new_source: &str,
     ) -> Result<CapabilityDiffSummary, String> {
-        let new = compile_plugin(new_source, false).map_err(|e| e.to_string())?;
+        let builtin = self.plugins.get(name).is_some_and(|p| p.builtin);
+        let new = self
+            .resolve_source(new_source, builtin)?
+            .compile_plugin(false)
+            .map_err(|e| e.to_string())?;
         let old = self
             .plugins
             .get(name)
@@ -1509,6 +1620,17 @@ impl PluginSupervisor {
 }
 
 /// `1234567` as `1,234,567`.
+/// `shared.<name>` modules `source` imports directly, for plugins that failed to resolve.
+fn direct_shared_modules(source: &str) -> Vec<String> {
+    let mut names: Vec<String> = shared_imports(source)
+        .into_iter()
+        .map(|name| format!("{}.{name}", zeile_protocol::SHARED_NAMESPACE))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 fn group_digits(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);

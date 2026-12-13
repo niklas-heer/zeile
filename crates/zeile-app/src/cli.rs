@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use zeile_plugin_host::{
     CapabilityLockfile, ConfigManager, ExploreSummary, HostSnapshot, PluginBrokerPolicy,
-    PluginImpactSummary, PluginSupervisor, explore_source,
+    PluginImpactSummary, PluginSupervisor, explore_resolved,
 };
 use zeile_services::{StatsPeriod, StatsStore, WrappedReport};
 
@@ -59,6 +59,20 @@ pub(crate) struct CliEnv {
 }
 
 impl CliEnv {
+    fn modules_dir(&self) -> Option<PathBuf> {
+        self.config_path
+            .as_deref()
+            .or(self.plugins_dir.as_deref())
+            .and_then(Path::parent)
+            .map(|p| p.join("modules"))
+    }
+    fn modules(&self) -> Box<dyn zeile_protocol::ModuleProvider> {
+        match self.modules_dir() {
+            Some(dir) => Box::new(zeile_protocol::SharedModuleDir::new(dir)),
+            None => Box::new(zeile_protocol::NoModules),
+        }
+    }
+
     /// The real user paths.
     pub(crate) fn from_system() -> Self {
         Self {
@@ -495,7 +509,11 @@ fn with_fields(mut json: Value, fields: &[(&str, Value)]) -> Value {
 fn plugin_check(env: &CliEnv, spec: &str, tests: bool) -> Result<Report, Failure> {
     use std::fmt::Write as _;
     let plugin = resolve_plugin_source(env, spec)?;
-    let report = zeile_plugin_host::authoring::check_source(&plugin.source, tests);
+    let report = zeile_plugin_host::authoring::check_source_with_modules(
+        &plugin.source,
+        tests,
+        env.modules().as_ref(),
+    );
     let mut text = format!("{} · {}\n", plugin.name, report.summary);
     let mut messages = Vec::new();
     for message in report.messages {
@@ -521,7 +539,9 @@ fn plugin_check(env: &CliEnv, spec: &str, tests: bool) -> Result<Report, Failure
 fn plugin_explore(env: &CliEnv, a: &Args, spec: &str) -> Result<Report, Failure> {
     let plugin = resolve_plugin_source(env, spec)?;
     let export = a.export.as_deref().unwrap_or("init");
-    let summary = explore_source(&plugin.name, &plugin.source, export)?;
+    let resolved = zeile_protocol::resolve_shared(&plugin.source, env.modules().as_ref())
+        .map_err(|e| e.to_string())?;
+    let summary = explore_resolved(&plugin.name, &resolved, export)?;
     // A trap witness is a real bug in the plugin, so scripts and CI see a failure.
     let found_bug = summary.trap_witness.is_some() || summary.status == "counterexample";
     let json = with_fields(
@@ -595,12 +615,13 @@ pub(crate) fn impact_snapshot() -> HostSnapshot {
 pub(crate) fn offline_impact(
     baseline: &PluginSource,
     candidate: &str,
-    workspace: &Path,
+    env: &CliEnv,
 ) -> Result<PluginImpactSummary, String> {
     let mut sup = PluginSupervisor::new(
         CapabilityLockfile::new(),
-        PluginBrokerPolicy::for_workspace(workspace),
+        PluginBrokerPolicy::for_workspace(&env.cwd),
     );
+    sup.set_shared_modules_dir(env.modules_dir());
     sup.set_record_all_runs(true);
     // A local file may share a built-in's name; it is still the file that is analyzed.
     let name = if baseline.origin != "built-in" && sup.is_reserved_builtin(&baseline.name) {
@@ -624,7 +645,7 @@ fn plugin_impact(env: &CliEnv, _a: &Args, spec: &str, candidate: &str) -> Result
     let baseline = resolve_plugin_source(env, spec)?;
     let path = resolve(env, Path::new(candidate));
     let source = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let summary = offline_impact(&baseline, &source, &env.cwd)?;
+    let summary = offline_impact(&baseline, &source, env)?;
     let json = with_fields(
         serde_json::to_value(&summary).unwrap_or(Value::Null),
         &[

@@ -225,7 +225,13 @@ impl PromptState {
         Self {
             ui: CapabilityPrompt {
                 plugin: request.name.clone(),
-                lines: request.added.describe(),
+                lines: {
+                    let mut lines = request.added.describe();
+                    if !request.shared_modules.is_empty() {
+                        lines.push(format!("Uses {}", request.shared_modules.join(", ")));
+                    }
+                    lines
+                },
                 expanded: request.expanded,
             },
             request,
@@ -406,7 +412,14 @@ impl Controller {
             }
             let _ = lockfile.save(path);
         }
-        let plugins = PluginSupervisor::new(lockfile, PluginBrokerPolicy::for_workspace(&root));
+        let mut plugins = PluginSupervisor::new(lockfile, PluginBrokerPolicy::for_workspace(&root));
+        plugins.set_shared_modules_dir(
+            opts.config_path
+                .as_deref()
+                .or(opts.plugin_dir.as_deref())
+                .and_then(Path::parent)
+                .map(|dir| dir.join("modules")),
+        );
         let agents = AgentStudio::new(
             opts.agent_threads_path
                 .as_deref()
@@ -877,6 +890,17 @@ impl Controller {
         if let Some(p) = self.config.path() {
             files.push(p.to_path_buf());
         }
+        // A directory timestamp catches newly created and removed imports, including
+        // recovery after a failed compile. File timestamps catch in-place edits.
+        if let Some(dir) = self.plugins.shared_modules_dir() {
+            files.push(dir.to_owned());
+            files.extend(
+                zeile_protocol::SharedModuleDir::new(dir)
+                    .list()
+                    .iter()
+                    .map(|name| dir.join(format!("{name}.mr"))),
+            );
+        }
         files
     }
 
@@ -901,6 +925,7 @@ impl Controller {
         let config_path = self.config.path().map(Path::to_path_buf);
         let mut config_changed = false;
         let mut plugins_changed = false;
+        let mut modules_changed = false;
         for path in self.watched_files() {
             let now = mtime(&path);
             let before = self.mtimes.insert(path.clone(), now);
@@ -909,8 +934,16 @@ impl Controller {
                     config_changed = true;
                 } else {
                     plugins_changed = true;
+                    modules_changed |= self
+                        .plugins
+                        .shared_modules_dir()
+                        .is_some_and(|dir| path.starts_with(dir));
                 }
             }
+        }
+        if modules_changed {
+            config_changed |= config_path.as_ref().is_some_and(|p| p.is_file());
+            self.invalidate_module_preview();
         }
         if config_changed {
             self.config_file_changed();
@@ -3196,5 +3229,93 @@ impl EditorHost for Controller {
         }
         self.sync_start_page();
         self.bump();
+    }
+}
+
+#[cfg(test)]
+mod shared_module_tests {
+    use super::*;
+    use crate::test_dir;
+
+    #[test]
+    fn config_draft_and_approved_plugin_follow_shared_helpers() {
+        let dir = test_dir("shared-config");
+        let modules = dir.join("modules");
+        std::fs::create_dir(&modules).unwrap();
+        let palette = modules.join("palette.mr");
+        let config_path = dir.join("config.mr");
+        let plugin = dir.join("weekly.mr");
+        let helper =
+            |size| format!("import editor\npub pure fn size() -> editor.FontSize {{ {size} }}\n");
+        std::fs::write(&palette, helper(15)).unwrap();
+        std::fs::write(&config_path, "import editor\nimport shared.palette as pal\npub pure fn config() -> editor.EditorConfig { editor.EditorConfig(font_size: pal.size()) }").unwrap();
+        let draft = r#"import editor
+import shared.palette as pal
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+pub pure fn update(s: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { s }
+pub pure fn view(s: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(title: pal.size().to_string())
+}"#;
+        std::fs::write(&plugin, draft).unwrap();
+        let mut c = Controller::new(ControllerOptions {
+            config_path: Some(config_path),
+            ..ControllerOptions::isolated(&dir)
+        });
+        c.offline = true;
+        assert_eq!(
+            c.config.config().font_size,
+            15,
+            "{:?}",
+            c.config.last_error()
+        );
+        c.plugins.load_from_file("weekly", &plugin).unwrap();
+        c.next_prompt();
+        assert!(
+            c.prompt
+                .as_ref()
+                .unwrap()
+                .ui
+                .lines
+                .iter()
+                .any(|l| l.contains("shared.palette"))
+        );
+        c.plugins.approve_plugin("weekly").unwrap();
+        c.prompt = None;
+        c.open_scratch("draft.mr", draft, LanguageId::Morrow);
+        c.request_plugin_check(false);
+        let key = c.plugin_draft().unwrap();
+        assert!(c.authoring.report(key).unwrap().ok);
+        assert_eq!(
+            c.authoring
+                .preview(key)
+                .unwrap()
+                .session
+                .view()
+                .unwrap()
+                .title,
+            "15"
+        );
+        assert_eq!(c.render_view("weekly").unwrap().title, "15");
+        std::fs::write(&palette, helper(18)).unwrap();
+        c.mtimes.insert(palette.clone(), None);
+        c.check_hot_reload();
+        c.poll_authoring();
+        assert_eq!(c.config.config().font_size, 18);
+        assert_eq!(c.render_view("weekly").unwrap().title, "18");
+        assert_eq!(
+            c.authoring
+                .preview(key)
+                .unwrap()
+                .session
+                .view()
+                .unwrap()
+                .title,
+            "18"
+        );
+        std::fs::write(&palette, "invalid source").unwrap();
+        c.mtimes.insert(palette, None);
+        c.check_hot_reload();
+        assert_eq!(c.config.config().font_size, 18);
+        assert_eq!(c.render_view("weekly").unwrap().title, "18");
     }
 }
