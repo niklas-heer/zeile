@@ -283,6 +283,7 @@ fn reset(c: &mut Controller) {
     c.ws = Workspace::new();
     c.live_notes = Default::default();
     c.compact_chrome = false;
+    c.authoring = Default::default();
     c.decorations.clear();
     c.symbols.clear();
     c.diagnostics.clear();

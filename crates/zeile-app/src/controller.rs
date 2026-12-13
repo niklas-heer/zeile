@@ -259,6 +259,7 @@ pub struct Controller {
     pub(crate) custom_themes: CustomThemes,
     /// The inspector's tab and last replay verdict.
     pub(crate) inspector: InspectorState,
+    pub(crate) authoring: crate::authoring::Authoring,
     /// `config.mr` keybindings applied on top of the keymap home.
     pub(crate) keymap_overrides: usize,
     /// The keybindings of the built-in default config; the keymap homes already carry
@@ -434,6 +435,7 @@ impl Controller {
             theme_id: FALLBACK_DARK.to_owned(),
             custom_themes: CustomThemes::default(),
             inspector: InspectorState::default(),
+            authoring: Default::default(),
             keymap_overrides: 0,
             default_bindings: ConfigManager::load_default().config().keybindings.clone(),
             config,
@@ -1951,6 +1953,9 @@ impl Controller {
             CommandId::OpenThemePicker => self.open_theme_picker(),
             CommandId::OpenKeymapPicker => self.open_keymap_picker(),
             CommandId::OpenInspector => self.toggle_inspector(),
+            CommandId::CheckPlugin => self.request_plugin_check(false),
+            CommandId::TestPlugin => self.request_plugin_check(true),
+            CommandId::NewPlugin => self.new_plugin_example(),
             CommandId::SetKeymapHelix
             | CommandId::SetKeymapNeovim
             | CommandId::SetKeymapEmacs
@@ -2190,6 +2195,7 @@ impl Controller {
         self.ws = Workspace::new();
         self.live_notes = Default::default();
         self.compact_chrome = false;
+        self.authoring = Default::default();
         self.set_keymap_preset(preset);
         self.decorations.clear();
         self.symbols.clear();
@@ -2598,6 +2604,7 @@ impl Controller {
             return;
         }
         self.shut_down = true;
+        self.authoring = Default::default();
         self.save_session();
         self.hub.shutdown();
     }
@@ -2873,6 +2880,7 @@ impl EditorHost for Controller {
         self.poll_git_workbench();
         self.poll_forge();
         self.poll_fonts();
+        self.poll_authoring();
         self.sync();
         self.poll_studio(now_secs);
         self.poll_wrapped_export();

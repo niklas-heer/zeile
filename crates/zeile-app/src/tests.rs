@@ -6996,3 +6996,81 @@ fn compact_chrome_round_trips_even_without_files() {
     c.restore(&saved);
     assert!(c.chrome().compact_chrome);
 }
+
+#[test]
+fn plugin_workshop_checks_unsaved_edits_and_runs_tests_only_on_request() {
+    let dir = test_dir("morrow-workshop");
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    let outcome = c.ws.execute_command(CommandId::NewPlugin);
+    c.handle_outcome(outcome);
+    assert_eq!(c.inspector.tab, InspectorTab::Morrow);
+    let key = c.plugin_draft().unwrap();
+    wait_for(&mut c, "plugin check", |c| {
+        c.authoring.report(key).is_some()
+    });
+    let checked = c.authoring.report(key).unwrap();
+    assert!(checked.ok, "{checked:?}");
+    assert_eq!(checked.tests_passed, 0);
+    c.inspector_action(&Action::new("inspector:test_plugin"));
+    wait_for(&mut c, "plugin tests", |c| {
+        c.authoring.report(key).is_some_and(|r| r.tests_passed == 3)
+    });
+    c.goto(3, 0);
+    keys(&mut c, "i!!!!\u{1b}");
+    let edited = c.plugin_draft().unwrap();
+    assert_ne!(key, edited);
+    wait_for(&mut c, "compiler error", |c| {
+        c.authoring.report(edited).is_some_and(|r| !r.ok)
+    });
+    assert!(c.authoring.report(key).is_none());
+    let (index, message) = c
+        .authoring
+        .report(edited)
+        .unwrap()
+        .messages
+        .iter()
+        .enumerate()
+        .find(|(_, m)| m.error && m.line.is_some())
+        .unwrap();
+    let row = message.line.unwrap();
+    assert!(
+        c.decorations[&edited.0]
+            .diagnostics_by_line
+            .contains_key(&row)
+    );
+    c.goto(0, 0);
+    c.inspector_action(&Action::new(format!("inspector:goto_message:{index}")));
+    assert_eq!(c.cursor_line(edited.0), row);
+    assert!(!dir.join("my_plugin.mr").exists());
+    for name in ["config.mr", "theme.mr"] {
+        c.open_scratch(name, "", zeile_core::LanguageId::Morrow);
+        assert!(c.plugin_draft().is_none());
+    }
+}
+
+#[test]
+fn cli_plugin_checks_and_test_failures_have_machine_readable_locations() {
+    let dir = test_dir("cli-plugin-check");
+    let env = cli_env(&dir);
+    let source = crate::templates::plugin_source("demo");
+    std::fs::write(
+        dir.join("demo.mr"),
+        format!("{source}\ntest \"bad\" {{\n    assert_eq(1, 2)\n}}\n"),
+    )
+    .unwrap();
+    let check = cli_json(&env, &["plugin", "check", "demo.mr", "--json"]);
+    assert_eq!(check["tests_passed"], 0);
+    assert_eq!(check["ok"], true);
+    let (code, out, err) = cli(&env, &["plugin", "test", "demo.mr", "--json"]);
+    assert_eq!(code, 1, "{out} {err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["tests_passed"], 3);
+    assert_eq!(v["tests_failed"], 1);
+    let failure = v["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["error"] == true)
+        .unwrap();
+    assert!(failure["line"].as_u64().unwrap() > 0 && failure["column"].as_u64().unwrap() > 0);
+}

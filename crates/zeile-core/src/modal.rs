@@ -458,6 +458,12 @@ pub enum CommandId {
     OpenKeymapPicker,
     /// Opens the Plugin & Config Inspector.
     OpenInspector,
+    /// Check the current Morrow source without activating it.
+    CheckPlugin,
+    /// Run tests in the current Morrow source against offline mocks.
+    TestPlugin,
+    /// Open a pathless example with the plugin API and runnable tests.
+    NewPlugin,
     SetKeymapHelix,
     SetKeymapNeovim,
     SetKeymapEmacs,
@@ -762,6 +768,21 @@ static COMMANDS: &[(&str, CommandId, &str)] = &[
         "Keymap home picker",
     ),
     (
+        "check_plugin",
+        CommandId::CheckPlugin,
+        "Check Morrow plugin",
+    ),
+    (
+        "test_plugin",
+        CommandId::TestPlugin,
+        "Run Morrow plugin tests",
+    ),
+    (
+        "new_plugin",
+        CommandId::NewPlugin,
+        "New Morrow plugin from template",
+    ),
+    (
         "toggle_compact_chrome",
         CommandId::ToggleCompactChrome,
         "Toggle compact chrome",
@@ -992,6 +1013,8 @@ static ALIASES: &[(&str, &str)] = &[
     ("zen", "toggle_zen_mode"),
     ("minimal", "toggle_minimal_mode"),
     ("compact", "toggle_compact_chrome"),
+    ("plugin_check", "check_plugin"),
+    ("plugin_test", "test_plugin"),
     ("org_todo", "org_cycle_todo"),
     ("org_checkbox", "org_toggle_checkbox"),
     ("graph", "open_vault_graph"),
@@ -1130,6 +1153,9 @@ static PALETTE_COMMANDS: &[CommandId] = &[
     CommandId::SetKeymapZed,
     // Debug
     CommandId::OpenInspector,
+    CommandId::NewPlugin,
+    CommandId::CheckPlugin,
+    CommandId::TestPlugin,
     CommandId::ReloadConfig,
     // Plugin
     CommandId::OpenPluginManager,
@@ -1376,7 +1402,10 @@ impl CommandId {
             | Self::PluginKeyAction(_)
             | Self::ToggleAgentMode
             | Self::ToggleAgentFollow
-            | Self::OpenPluginManager => "Plugin",
+            | Self::OpenPluginManager
+            | Self::CheckPlugin
+            | Self::TestPlugin
+            | Self::NewPlugin => "Plugin",
             Self::OpenInspector | Self::ReloadConfig => "Debug",
             Self::Save
             | Self::SaveAll
@@ -1420,6 +1449,9 @@ impl CommandId {
                 | Self::OpenThemePicker
                 | Self::OpenKeymapPicker
                 | Self::OpenInspector
+                | Self::CheckPlugin
+                | Self::TestPlugin
+                | Self::NewPlugin
                 | Self::SetKeymapHelix
                 | Self::SetKeymapNeovim
                 | Self::SetKeymapEmacs
@@ -1842,6 +1874,8 @@ fn workbench_leader_bindings() -> Vec<(&'static str, KeyAction)> {
         ("space F", cmd(C::ToggleAgentFollow)),
         ("space W", cmd(C::OpenWrapped)),
         ("space h p", cmd(C::OpenPluginManager)),
+        ("space h m", cmd(C::CheckPlugin)),
+        ("space h M", cmd(C::TestPlugin)),
         ("space ?", cmd(C::OpenCheatsheet)),
         ("space h s", cmd(C::OpenStartPage)),
     ]
@@ -2555,6 +2589,8 @@ impl Keymap {
             ("C-c F", cmd(C::ToggleAgentFollow)),
             ("C-c W", cmd(C::OpenWrapped)),
             ("C-h p", cmd(C::OpenPluginManager)),
+            ("C-h m", cmd(C::CheckPlugin)),
+            ("C-h M", cmd(C::TestPlugin)),
             ("C-c d", cmd(C::ToggleCompactChrome)),
         ];
         km.bind_table(EMACS_MODES, &chords);
@@ -5318,6 +5354,9 @@ impl Workspace {
             | C::OpenThemePicker
             | C::OpenKeymapPicker
             | C::OpenInspector
+            | C::CheckPlugin
+            | C::TestPlugin
+            | C::NewPlugin
             | C::SetKeymapHelix
             | C::SetKeymapNeovim
             | C::SetKeymapEmacs

@@ -1,5 +1,6 @@
 //! Morrow VM supervisor: stepped execution, capability lockfile, transactional hot reload, config evaluation, and replay ring.
 //!
+//! - [`authoring`]: compile, capability, and inline-test checks of unsaved plugin source.
 //! - [`bridge`]: the pinned read view ([`HostDataProvider`], [`HostSnapshot`]), captured
 //!   writes ([`QueuedWrite`]), and the runtime scope guard ([`PluginBrokerPolicy`]).
 //! - [`capabilities`]: the user's approvals ([`CapabilityLockfile`]).
@@ -17,6 +18,7 @@
 //! This crate never depends on `rune` or an async runtime.
 #![forbid(unsafe_code)]
 
+pub mod authoring;
 pub mod bridge;
 pub mod capabilities;
 pub mod config;

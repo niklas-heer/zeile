@@ -1,0 +1,705 @@
+//! Plugin authoring checks: compile an unsaved Morrow plugin buffer against the editor
+//! interface and report diagnostics, capabilities, and (on request) inline test results.
+//!
+//! # API
+//!
+//! ```
+//! use zeile_plugin_host::authoring::check_source;
+//!
+//! let report = check_source("import editor\n", false);
+//! assert!(!report.ok); // `init`, `update`, and `view` are missing
+//! for message in &report.messages {
+//!     // `line` and `column` are zero-based; `column` is a UTF-8 byte offset in the row.
+//!     let _ = (message.line, message.column, &message.text, message.error);
+//! }
+//! ```
+//!
+//! [`check_source`] is the whole surface. It takes the buffer text, never a path, so it
+//! works on unsaved edits. It always returns a report and never panics or returns `Err`.
+//!
+//! # What a check does
+//!
+//! 1. Compiles `source` as module `main` against the embedded `editor` interface
+//!    (`plugins/editor.mr`, ABI [`zeile_protocol::ABI_VERSION`]) with `test` blocks
+//!    included, so test bodies are type-checked even when they are not run.
+//! 2. Reports every compiler error and warning with its location.
+//! 3. Checks the plugin contract: the `init`, `update`, and `view` exports exist, and no
+//!    reachable host call is outside the `editor` ABI.
+//! 4. Reports the capabilities the plugin would ask the user to approve, one message per
+//!    capability group, over the `init`, `update`, `view`, `work`, and `migrate` exports.
+//! 5. With `run_tests`, runs the `test` blocks and reports one message per test.
+//!
+//! # Messages
+//!
+//! - `error: true` messages make [`AuthoringReport::ok`] false: compiler errors, contract
+//!   violations, and failed tests.
+//! - `error: false` messages are informational: compiler warnings (prefixed `warning`),
+//!   capability lines (prefixed `capability:`), passed tests, and notes.
+//! - `line` and `column` are zero-based and refer to `source`. `column` is a UTF-8 byte
+//!   offset within the row, matching Zeile's internal positions. Both are `None` when the
+//!   message has no position in `source`: capability lines, missing exports, and
+//!   diagnostics inside the `editor` interface or `std`.
+//! - A failed test points at the innermost stack frame inside `source`; a test that failed
+//!   without one (an `assume` that discarded it) points at its `test` declaration.
+//! - `text` may span several lines for failed property tests (the minimized arguments
+//!   follow the first line). Show the first line where space is tight.
+//!
+//! # Constraints
+//!
+//! - No plugin is loaded, activated, approved, or hot reloaded, and the capability
+//!   lockfile is not read or written. The report describes the buffer only.
+//! - Tests run only when `run_tests` is true. They run in Morrow's sandboxed test runner:
+//!   a host call answers from the test's own `mock`, and an unmocked host call fails the
+//!   test. No `editor.*` call reaches Zeile, the file system, git, or the terminal.
+//! - Each test run gets the default plugin budget ([`PluginLimits::default`]): 2,000,000
+//!   fuel, 32 MiB, call depth 128. A property test runs Morrow's bounded sample of 16
+//!   generated cases plus shrinking of the first failure.
+//! - At most [`MAX_AUTHORING_TESTS`] tests run; the rest are skipped with a note.
+//! - Sources above [`MAX_AUTHORING_SOURCE_BYTES`] are refused without compiling. Morrow
+//!   reports at most 64 diagnostics per compile.
+//! - The check is synchronous and CPU-bound. A compile-only check of a built-in-sized
+//!   plugin takes milliseconds; a test run is bounded by fuel, not wall-clock time.
+//!
+//! # Recommendations for callers
+//!
+//! - Call from a background worker and tag the reply with `(buffer_id, revision)`, like
+//!   every other worker reply, so a stale report is dropped.
+//! - Check on idle or save with `run_tests: false`; run tests from an explicit command.
+//! - Treat the capability lines as a preview. The approval prompt stays authoritative,
+//!   because it compares against what the user already approved.
+//! - This checks plugins. `config.mr` and theme files have their own pure-export rules
+//!   ([`zeile_protocol::eval_config`], [`crate::themes::load_theme_source`]) and would
+//!   report missing plugin exports here.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use morrow::{
+    Analysis, CompileOptions, Diagnostic, FuzzOptions, Program, Severity, SourceSet, Span, Trap,
+    compile_with_sources,
+};
+use zeile_protocol::{
+    CapabilitySummary, PLUGIN_EXPORTS, REQUIRED_PLUGIN_EXPORTS, ROOT_MODULE, source_set,
+};
+
+use crate::runner::PluginLimits;
+
+/// Largest source [`check_source`] compiles, in bytes.
+pub const MAX_AUTHORING_SOURCE_BYTES: usize = 1024 * 1024;
+
+/// Most `test` blocks one [`check_source`] call runs.
+pub const MAX_AUTHORING_TESTS: usize = 256;
+
+/// One line of an [`AuthoringReport`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuthoringMessage {
+    /// Zero-based row in the checked source, when the message has a position in it.
+    pub line: Option<usize>,
+    /// Zero-based UTF-8 byte offset within `line`.
+    pub column: Option<usize>,
+    pub text: String,
+    /// The message makes the report not `ok`; otherwise it is a warning or a note.
+    pub error: bool,
+}
+
+/// Result of [`check_source`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuthoringReport {
+    /// The source compiles, meets the plugin contract, and no test that ran failed.
+    pub ok: bool,
+    /// One line for a status bar or toast.
+    pub summary: String,
+    /// Compiler diagnostics in source order, then contract and capability lines, then
+    /// test results in declaration order.
+    pub messages: Vec<AuthoringMessage>,
+    /// Zero unless tests were requested and the source compiled.
+    pub tests_passed: usize,
+    pub tests_failed: usize,
+}
+
+/// Check an unsaved plugin source. See the [module documentation](self) for the contract.
+pub fn check_source(source: &str, run_tests: bool) -> AuthoringReport {
+    // A compiler bug must not take the editor down while the user is mid-edit.
+    catch_unwind(AssertUnwindSafe(|| check(source, run_tests))).unwrap_or_else(|_| {
+        failure("internal error: the Morrow toolchain panicked while checking this source")
+    })
+}
+
+fn failure(text: &str) -> AuthoringReport {
+    AuthoringReport {
+        ok: false,
+        summary: text.to_owned(),
+        messages: vec![note(text, true)],
+        tests_passed: 0,
+        tests_failed: 0,
+    }
+}
+
+fn note(text: impl Into<String>, error: bool) -> AuthoringMessage {
+    AuthoringMessage {
+        line: None,
+        column: None,
+        text: text.into(),
+        error,
+    }
+}
+
+fn check(source: &str, run_tests: bool) -> AuthoringReport {
+    if source.len() > MAX_AUTHORING_SOURCE_BYTES {
+        return failure(&format!(
+            "source is {} bytes; plugin checks accept at most {MAX_AUTHORING_SOURCE_BYTES}",
+            source.len()
+        ));
+    }
+    let sources = match source_set(source) {
+        Ok(sources) => sources,
+        Err(error) => return failure(&error.to_string()),
+    };
+    let options = CompileOptions {
+        include_tests: true,
+        ..CompileOptions::default()
+    };
+
+    // `analyze` keeps warnings and test spans, which a successful compile drops.
+    let analysis = morrow::analyze(&sources, ROOT_MODULE, &options);
+    let mut diagnostics = analysis.diagnostics.clone();
+    let compiled = compile_with_sources(&sources, ROOT_MODULE, &options);
+    if let Err(error) = &compiled {
+        for diagnostic in error.diagnostics() {
+            if !diagnostics.contains(diagnostic) {
+                diagnostics.push(diagnostic.clone());
+            }
+        }
+    }
+
+    let mut report = AuthoringReport::default();
+    for diagnostic in &diagnostics {
+        report
+            .messages
+            .push(diagnostic_message(diagnostic, &sources, source));
+    }
+
+    let mut capabilities = None;
+    let mut tests_skipped = 0;
+    if let Ok((program, _)) = &compiled
+        && !has_errors(&report)
+    {
+        let summary = contract_messages(program, &mut report.messages);
+        if run_tests && !has_errors(&report) {
+            tests_skipped = run_inline_tests(program, &analysis, source, &mut report);
+        }
+        capabilities = Some(summary);
+    }
+
+    report.ok = !has_errors(&report);
+    report.summary = summarize(&report, capabilities.as_ref(), run_tests, tests_skipped);
+    report
+}
+
+fn has_errors(report: &AuthoringReport) -> bool {
+    report.messages.iter().any(|message| message.error)
+}
+
+/// Zero-based row and byte column of `offset` in `text` (clamped to its length).
+fn row_and_column(text: &str, offset: usize) -> (usize, usize) {
+    let mut offset = offset.min(text.len());
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let before = &text.as_bytes()[..offset];
+    let row = before.iter().filter(|&&byte| byte == b'\n').count();
+    let line_start = before
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |newline| newline + 1);
+    (row, offset - line_start)
+}
+
+/// Position of `span` in the checked source, or the name of the other module it is in.
+fn locate(span: Span, sources: &SourceSet, source: &str) -> Result<(usize, usize), String> {
+    match sources.get_by_id(span.source) {
+        Some(file) if file.name == ROOT_MODULE => Ok(row_and_column(
+            source,
+            usize::try_from(span.start).unwrap_or(usize::MAX),
+        )),
+        Some(file) => Err(file.name.clone()),
+        None => Err("std".to_owned()),
+    }
+}
+
+fn diagnostic_message(
+    diagnostic: &Diagnostic,
+    sources: &SourceSet,
+    source: &str,
+) -> AuthoringMessage {
+    let error = diagnostic.severity == Severity::Error;
+    let mut text = if error {
+        format!("{}: {}", diagnostic.code, diagnostic.message)
+    } else {
+        format!("warning {}: {}", diagnostic.code, diagnostic.message)
+    };
+    if let Some(label) = diagnostic
+        .label
+        .as_deref()
+        .filter(|label| !label.is_empty())
+    {
+        text.push_str(&format!(" ({label})"));
+    }
+    for note in &diagnostic.notes {
+        text.push_str(&format!("; note: {note}"));
+    }
+    if let Some(hint) = &diagnostic.hint {
+        text.push_str(&format!("; hint: {hint}"));
+    }
+    match locate(diagnostic.span, sources, source) {
+        Ok((line, column)) => AuthoringMessage {
+            line: Some(line),
+            column: Some(column),
+            text,
+            error,
+        },
+        Err(module) => note(format!("{text} (in module `{module}`)"), error),
+    }
+}
+
+/// Check the plugin contract of a compiled program and describe its capabilities.
+fn contract_messages(program: &Program, messages: &mut Vec<AuthoringMessage>) -> CapabilitySummary {
+    for export in REQUIRED_PLUGIN_EXPORTS {
+        if program.find_export(export).is_none() {
+            messages.push(note(
+                format!("missing export `{export}`: a plugin must define `pub fn {export}`"),
+                true,
+            ));
+        }
+    }
+    let summary = CapabilitySummary::for_exports(program, PLUGIN_EXPORTS);
+    for name in &summary.unknown {
+        messages.push(note(
+            format!(
+                "unknown host call `{name}`: Zeile refuses plugins that call outside the `editor` interface"
+            ),
+            true,
+        ));
+    }
+    let known = CapabilitySummary {
+        unknown: Default::default(),
+        ..summary.clone()
+    };
+    for line in known.describe() {
+        messages.push(note(format!("capability: {line}"), false));
+    }
+    summary
+}
+
+/// Run the `test` blocks of `program`; returns how many were skipped over the cap.
+fn run_inline_tests(
+    program: &Program,
+    analysis: &Analysis,
+    source: &str,
+    report: &mut AuthoringReport,
+) -> usize {
+    let total = program.tests.len();
+    if total == 0 {
+        report.messages.push(note("no `test` blocks to run", false));
+        return 0;
+    }
+    let skipped = total.saturating_sub(MAX_AUTHORING_TESTS);
+    let limited;
+    let program = if skipped > 0 {
+        let mut copy = program.clone();
+        copy.tests.truncate(MAX_AUTHORING_TESTS);
+        limited = copy;
+        &limited
+    } else {
+        program
+    };
+
+    let declarations: Vec<(&str, Span)> = analysis
+        .modules
+        .iter()
+        .filter(|module| module.module_name == ROOT_MODULE)
+        .flat_map(|module| &module.tests)
+        .map(|test| (test.name.as_str(), test.span))
+        .collect();
+    let declared_at = |name: &str| {
+        declarations
+            .iter()
+            .find(|(declared, _)| *declared == name)
+            .map(|(_, span)| row_and_column(source, usize::try_from(span.start).unwrap_or(0)))
+    };
+
+    let limits = PluginLimits::default().total_limits;
+    let results = morrow::run_tests_with(program, limits, &FuzzOptions::sample());
+    report.tests_passed = results.passed;
+    report.tests_failed = results.failed;
+    for case in &results.results {
+        let declaration = declared_at(&case.name);
+        let (position, text) = if case.passed {
+            (declaration, format!("test \"{}\" passed", case.name))
+        } else {
+            let mut text = format!("test \"{}\" failed", case.name);
+            let mut position = declaration;
+            if let Some(trap) = &case.trap {
+                text.push_str(&format!(": {}: {}", trap.kind, trap.message));
+                position = trap_position(trap, source).or(declaration);
+            }
+            if let Some(failure) = case.fuzz.as_ref().and_then(|fuzz| fuzz.failure.as_ref()) {
+                text.push_str(&format!(
+                    "\nminimized arguments: {} (seed {}, case {})",
+                    failure.minimized_json, failure.seed, failure.case_index
+                ));
+            }
+            (position, text)
+        };
+        report.messages.push(AuthoringMessage {
+            line: position.map(|(line, _)| line),
+            column: position.map(|(_, column)| column),
+            text,
+            error: !case.passed,
+        });
+    }
+    if skipped > 0 {
+        report.messages.push(note(
+            format!("ran the first {MAX_AUTHORING_TESTS} of {total} tests; {skipped} skipped"),
+            false,
+        ));
+    }
+    skipped
+}
+
+/// Innermost frame of `trap` inside the checked source. Morrow frames carry a 1-based line
+/// and a 1-based column counted in Unicode scalars.
+fn trap_position(trap: &Trap, source: &str) -> Option<(usize, usize)> {
+    let frame = trap
+        .frames
+        .iter()
+        .find(|frame| frame.module.as_deref() == Some(ROOT_MODULE) && frame.line > 0)?;
+    let row = usize::try_from(frame.line).ok()?.checked_sub(1)?;
+    let line = source.split('\n').nth(row)?;
+    let scalars = usize::try_from(frame.col).ok()?.saturating_sub(1);
+    let column = line
+        .char_indices()
+        .nth(scalars)
+        .map_or(line.len(), |(byte, _)| byte);
+    Some((row, column))
+}
+
+fn plural(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
+}
+
+fn summarize(
+    report: &AuthoringReport,
+    capabilities: Option<&CapabilitySummary>,
+    run_tests: bool,
+    tests_skipped: usize,
+) -> String {
+    let warnings = report
+        .messages
+        .iter()
+        .filter(|message| !message.error && message.text.starts_with("warning "))
+        .count();
+    let errors = report
+        .messages
+        .iter()
+        .filter(|message| message.error)
+        .count()
+        .saturating_sub(report.tests_failed);
+
+    let mut parts = Vec::new();
+    if errors > 0 {
+        parts.push(plural(errors, "error"));
+    } else {
+        parts.push("Compiles".to_owned());
+    }
+    if warnings > 0 {
+        parts.push(plural(warnings, "warning"));
+    }
+    if let Some(summary) = capabilities {
+        if summary.is_pure() {
+            parts.push("no editor access".to_owned());
+        } else {
+            let titles: Vec<&str> = summary.kinds.iter().map(|kind| kind.title()).collect();
+            parts.push(format!("needs: {}", titles.join(", ")));
+        }
+    }
+    let tests_ran = report.tests_passed + report.tests_failed;
+    if tests_ran > 0 {
+        let mut tests = format!("tests: {} passed", report.tests_passed);
+        if report.tests_failed > 0 {
+            tests.push_str(&format!(", {} failed", report.tests_failed));
+        }
+        if tests_skipped > 0 {
+            tests.push_str(&format!(", {tests_skipped} skipped"));
+        }
+        parts.push(tests);
+    } else if run_tests && errors == 0 {
+        parts.push("no tests".to_owned());
+    } else if run_tests {
+        parts.push("tests not run".to_owned());
+    }
+    parts.join(" · ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLUGIN: &str = r#"import editor
+
+pub fn init() -> editor.StateEnvelope { editor.StateEnvelope(version: 1, json: "{}") }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    let _ = editor.git_commit("wip")
+    state
+}
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(title: editor.buffer_path(), mode_name: "g")
+}
+"#;
+
+    fn with_tests(tests: &str) -> String {
+        format!("{PLUGIN}\n{tests}")
+    }
+
+    fn row_of(source: &str, needle: &str) -> usize {
+        source
+            .lines()
+            .position(|line| line.contains(needle))
+            .unwrap()
+    }
+
+    fn errors(report: &AuthoringReport) -> Vec<&AuthoringMessage> {
+        report.messages.iter().filter(|m| m.error).collect()
+    }
+
+    #[test]
+    fn valid_plugin_reports_capabilities_without_running_tests() {
+        let source = with_tests("test \"would fail\" {\n    assert_eq(1, 2)\n}\n");
+        let report = check_source(&source, false);
+
+        assert!(report.ok, "{report:#?}");
+        assert_eq!((report.tests_passed, report.tests_failed), (0, 0));
+        assert!(
+            report
+                .messages
+                .iter()
+                .all(|m| !m.text.contains("would fail"))
+        );
+        let capabilities: Vec<&str> = report
+            .messages
+            .iter()
+            .filter(|m| m.text.starts_with("capability: "))
+            .map(|m| m.text.as_str())
+            .collect();
+        assert!(capabilities.iter().any(|c| c.contains("editor.git_commit")));
+        assert!(
+            capabilities
+                .iter()
+                .any(|c| c.contains("editor.buffer_path"))
+        );
+        assert!(
+            report.summary.starts_with("Compiles · needs: "),
+            "{}",
+            report.summary
+        );
+    }
+
+    #[test]
+    fn compile_errors_carry_zero_based_rows_and_byte_columns() {
+        // `ä` is two bytes, so the byte column differs from the character column.
+        let source = PLUGIN.replace(
+            "    state\n",
+            "    let _ = editor.git_commit(\"ä\" + missing_name)\n    state\n",
+        );
+        let report = check_source(&source, true);
+
+        assert!(!report.ok);
+        assert_eq!((report.tests_passed, report.tests_failed), (0, 0));
+        let errors = errors(&report);
+        assert!(!errors.is_empty(), "{report:#?}");
+        let row = row_of(&source, "missing_name");
+        let line = source.lines().nth(row).unwrap();
+        let error = errors
+            .iter()
+            .find(|m| m.line == Some(row))
+            .unwrap_or_else(|| panic!("no error on row {row}: {report:#?}"));
+        assert_eq!(error.column, line.find("missing_name"), "{error:?}");
+        assert_ne!(
+            error.column,
+            Some(line.chars().take_while(|&c| c != 'm').count())
+        );
+        assert!(report.summary.contains("error"), "{}", report.summary);
+        assert!(
+            report.summary.contains("tests not run"),
+            "{}",
+            report.summary
+        );
+        // Capabilities are only described for a program that compiled.
+        assert!(
+            report
+                .messages
+                .iter()
+                .all(|m| !m.text.starts_with("capability"))
+        );
+    }
+
+    #[test]
+    fn test_bodies_are_type_checked_even_when_not_run() {
+        let source = with_tests("test \"typo\" {\n    assert_eq(undefined_name, 2)\n}\n");
+        let report = check_source(&source, false);
+
+        assert!(!report.ok);
+        let row = row_of(&source, "undefined_name");
+        assert!(
+            errors(&report).iter().any(|m| m.line == Some(row)),
+            "{report:#?}"
+        );
+    }
+
+    #[test]
+    fn missing_required_exports_are_errors() {
+        let report = check_source("import editor\npub fn helper() -> Int { 1 }\n", false);
+
+        assert!(!report.ok);
+        let text: String = errors(&report).iter().map(|m| m.text.as_str()).collect();
+        for export in REQUIRED_PLUGIN_EXPORTS {
+            assert!(
+                text.contains(export),
+                "no error names `{export}`: {report:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn requested_tests_run_against_mocks_and_locate_failures() {
+        let source = with_tests(
+            r#"test "passes with a mock" {
+    mock editor.buffer_path = || "notes.md"
+    assert_eq(view(init()).title, "notes.md")
+}
+
+test "fails an assertion" {
+    assert_eq(1 + 1, 3)
+}
+
+test "needs the host" {
+    let _ = view(init())
+}
+"#,
+        );
+        let report = check_source(&source, true);
+
+        assert!(!report.ok);
+        assert_eq!(
+            (report.tests_passed, report.tests_failed),
+            (1, 2),
+            "{report:#?}"
+        );
+        let message = |name: &str| {
+            report
+                .messages
+                .iter()
+                .find(|m| m.text.contains(name))
+                .unwrap_or_else(|| panic!("no message for {name}: {report:#?}"))
+        };
+        let passed = message("passes with a mock");
+        assert!(!passed.error);
+        assert_eq!(
+            passed.line,
+            Some(row_of(&source, "test \"passes with a mock\""))
+        );
+
+        let failed = message("fails an assertion");
+        assert!(failed.error);
+        assert_eq!(failed.line, Some(row_of(&source, "assert_eq(1 + 1, 3)")));
+        assert!(failed.column.is_some());
+
+        // An unmocked host call fails the test instead of reaching a real host.
+        let unmocked = message("needs the host");
+        assert!(unmocked.error);
+        assert!(unmocked.text.contains("buffer_path"), "{unmocked:?}");
+        assert!(
+            report.summary.contains("tests: 1 passed, 2 failed"),
+            "{}",
+            report.summary
+        );
+    }
+
+    #[test]
+    fn runaway_tests_stop_at_the_plugin_budget() {
+        let source = with_tests(
+            "fn spin(n: Int) -> Int { spin(n + 1) + 1 }\n\ntest \"never ends\" {\n    assert_eq(spin(0), 0)\n}\n",
+        );
+        let report = check_source(&source, true);
+
+        assert_eq!(
+            (report.tests_passed, report.tests_failed),
+            (0, 1),
+            "{report:#?}"
+        );
+        assert!(!report.ok);
+    }
+
+    #[test]
+    fn a_plugin_without_tests_stays_ok_when_tests_are_requested() {
+        let report = check_source(PLUGIN, true);
+
+        assert!(report.ok, "{report:#?}");
+        assert!(
+            report
+                .messages
+                .iter()
+                .any(|m| m.text.contains("no `test` blocks"))
+        );
+        assert!(report.summary.ends_with("no tests"), "{}", report.summary);
+    }
+
+    #[test]
+    fn broken_input_yields_a_report_instead_of_a_panic() {
+        let oversized = "/".repeat(MAX_AUTHORING_SOURCE_BYTES + 1);
+        let deep = format!(
+            "pub fn f() -> Int {{ {}1{} }}",
+            "(".repeat(5000),
+            ")".repeat(5000)
+        );
+        let truncated = &PLUGIN[..PLUGIN.len() / 2];
+        let inputs = [
+            "",
+            "\0\0\0",
+            "pub fn init( -> {",
+            "import editor\npub fn init() -> editor.StateEnvelope { \"unterminated",
+            "test \"🙂",
+            "}}}}))))",
+            truncated,
+            deep.as_str(),
+            oversized.as_str(),
+        ];
+        for input in inputs {
+            for run_tests in [false, true] {
+                let report = check_source(input, run_tests);
+                assert!(!report.ok, "accepted {:?}", &input[..input.len().min(40)]);
+                assert!(!report.summary.is_empty());
+                assert!(report.messages.iter().any(|m| m.error));
+                assert_eq!((report.tests_passed, report.tests_failed), (0, 0));
+                for message in &report.messages {
+                    if let (Some(line), Some(column)) = (message.line, message.column) {
+                        let row = input.split('\n').nth(line).expect("row inside the source");
+                        assert!(column <= row.len(), "{message:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn positions_are_zero_based_byte_offsets() {
+        assert_eq!(row_and_column("", 0), (0, 0));
+        assert_eq!(row_and_column("ab\ncd", 1), (0, 1));
+        assert_eq!(row_and_column("ab\ncd", 3), (1, 0));
+        assert_eq!(row_and_column("ä\nöx", 5), (1, 2));
+        assert_eq!(row_and_column("ab", 99), (0, 2));
+    }
+}

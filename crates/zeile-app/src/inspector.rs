@@ -54,15 +54,17 @@ pub(crate) enum InspectorTab {
     Keys,
     /// Morrow v0.9 tooling: fuel hotspots, regression replays, sealed state.
     Profile,
+    Morrow,
 }
 
 impl InspectorTab {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Plugins,
         Self::Config,
         Self::Replays,
         Self::Keys,
         Self::Profile,
+        Self::Morrow,
     ];
 
     pub(crate) const fn id(self) -> &'static str {
@@ -72,6 +74,7 @@ impl InspectorTab {
             Self::Replays => "replays",
             Self::Keys => "keys",
             Self::Profile => "profile",
+            Self::Morrow => "morrow",
         }
     }
 
@@ -82,6 +85,7 @@ impl InspectorTab {
             Self::Replays => "Replays",
             Self::Keys => "Keys",
             Self::Profile => "Profile",
+            Self::Morrow => "Morrow",
         }
     }
 
@@ -432,6 +436,14 @@ impl Controller {
             "tab" => {
                 if let Some(tab) = InspectorTab::parse(arg) {
                     self.inspector.tab = tab;
+                }
+            }
+            "new_plugin" => self.new_plugin_example(),
+            "check_plugin" => self.request_plugin_check(false),
+            "test_plugin" => self.request_plugin_check(true),
+            "goto_message" => {
+                if let Ok(index) = arg.parse() {
+                    self.goto_plugin_message(index);
                 }
             }
             "reload_plugins" => self.reload_plugins(),
@@ -889,13 +901,13 @@ impl Controller {
         written
     }
 
-    /// Inspector shortcuts while it is shown: `Alt-1`..`Alt-5` anywhere, and `1`..`5` in
+    /// Inspector shortcuts while it is shown: `Alt-1`..`Alt-6` anywhere, and `1`..`6` in
     /// Normal mode when the keymap leaves the digit unbound.
     pub(crate) fn inspector_key(&mut self, key: KeyInput) -> bool {
         if !self.inspector_open() || key.ctrl || key.super_key {
             return false;
         }
-        let LogicalKey::Char(c @ '1'..='5') = key.key else {
+        let LogicalKey::Char(c @ '1'..='6') = key.key else {
             return false;
         };
         if !key.alt {
@@ -935,19 +947,33 @@ impl Controller {
                 ))
             })
             .collect();
-        let tab_row = d.parent(UiNode::new("tabs", NodeKind::Row), tabs);
+        let rows = tabs
+            .chunks(3)
+            .enumerate()
+            .map(|(i, row)| {
+                d.parent(
+                    UiNode::new(format!("tabs-{i}"), NodeKind::Row),
+                    row.to_vec(),
+                )
+            })
+            .collect();
         let header = d.parent(
             UiNode {
                 text: "Inspector".into(),
                 detail: self
                     .shortcut_for(&CommandId::OpenInspector)
-                    .map_or_else(|| "alt 1–5".to_owned(), |keys| format!("alt 1–5 · {keys}")),
+                    .map_or_else(|| "alt 1–6".to_owned(), |keys| format!("alt 1–6 · {keys}")),
                 face: Face::Heading,
                 ..UiNode::new("header", NodeKind::Header)
             },
-            vec![tab_row],
+            rows,
         );
         d.root(header);
+
+        if tab == InspectorTab::Morrow {
+            self.inspector_morrow(&mut d);
+            return d.finish();
+        }
 
         // Summary metrics.
         let pending = telemetry
@@ -1007,8 +1033,102 @@ impl Controller {
             InspectorTab::Replays => self.inspector_replays(&mut d, &replays),
             InspectorTab::Keys => self.inspector_keys(&mut d),
             InspectorTab::Profile => self.inspector_profile(&mut d),
+            InspectorTab::Morrow => unreachable!(),
         }
         d.finish()
+    }
+
+    fn inspector_morrow(&self, d: &mut Doc) {
+        let Some(key) = self.plugin_draft() else {
+            let intro = d.add(text(
+                "mr-intro",
+                "Open a Morrow plugin or start with a working example and three tests.",
+                Face::Default,
+            ));
+            let new = d.add(button("mr-new", "New plugin", "inspector:new_plugin", true));
+            let card = d.parent(section("mr-empty", "Write a plugin"), vec![intro, new]);
+            d.root(card);
+            return;
+        };
+        let doc = self.ws.active_document().expect("active plugin");
+        let title = if doc.is_modified() {
+            format!("{} · unsaved", doc.title())
+        } else {
+            doc.title()
+        };
+        let check = d.add(button("mr-check", "Check", "inspector:check_plugin", false));
+        let test = d.add(button(
+            "mr-test",
+            "Run tests",
+            "inspector:test_plugin",
+            true,
+        ));
+        let buttons = d.parent(UiNode::new("mr-actions", NodeKind::Row), vec![check, test]);
+        let card = d.parent(heading_section("mr-draft", title), vec![buttons]);
+        d.root(card);
+        let Some(report) = self.authoring.report(key) else {
+            let msg = if self.authoring.testing(key) {
+                "Running tests…"
+            } else {
+                "Checking plugin…"
+            };
+            let pending = d.add(text("mr-busy", msg, Face::Muted));
+            d.root(pending);
+            return;
+        };
+        let summary = d.add(text(
+            "mr-summary",
+            &report.summary,
+            if report.ok {
+                Face::Success
+            } else {
+                Face::Error
+            },
+        ));
+        d.root(summary);
+        let mut rows = vec![];
+        for (i, m) in report.messages.iter().enumerate().take(24) {
+            let face = if m.error {
+                Face::Error
+            } else if m.text.starts_with("warning ") {
+                Face::Warning
+            } else {
+                Face::Default
+            };
+            let mut children = vec![d.add(text(format!("mr-msg-{i}"), &m.text, face))];
+            if let Some(line) = m.line {
+                children.push(d.add(button(
+                    format!("mr-line-{i}"),
+                    format!("Go to line {}", line + 1),
+                    &format!("inspector:goto_message:{i}"),
+                    false,
+                )));
+            }
+            rows.push(d.parent(
+                UiNode::new(format!("mr-entry-{i}"), NodeKind::Col),
+                children,
+            ));
+        }
+        if report.messages.len() > rows.len() {
+            rows.push(d.add(text(
+                "mr-more",
+                format!(
+                    "{} more messages. Run zeile plugin test on the saved file to see all results.",
+                    report.messages.len() - rows.len()
+                ),
+                Face::Muted,
+            )));
+        }
+        if !rows.is_empty() {
+            let results = d.parent(section("mr-results", "Results"), rows);
+            d.root(results);
+        }
+        let info = d.add(text(
+            "mr-info",
+            "Checks use the current buffer. Tests use mocks and leave installed plugins alone.",
+            Face::Muted,
+        ));
+        d.root(info);
     }
 
     fn inspector_profile(&self, d: &mut Doc) {
@@ -1968,7 +2088,7 @@ mod tests {
     #[test]
     fn tabs_parse_by_name_and_initial() {
         assert_eq!(InspectorTab::parse("profile"), Some(InspectorTab::Profile));
-        assert_eq!(InspectorTab::ALL.len(), 5);
+        assert_eq!(InspectorTab::ALL.len(), 6);
         assert_eq!(InspectorTab::parse("Keys"), Some(InspectorTab::Keys));
         assert_eq!(InspectorTab::parse("r"), Some(InspectorTab::Replays));
         assert_eq!(InspectorTab::parse("nope"), None);

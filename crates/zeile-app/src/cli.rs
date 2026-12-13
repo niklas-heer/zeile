@@ -29,6 +29,8 @@ Commands (headless, no display needed; add --json for machine-readable output):
   init theme NAME [--dir D]    scaffold a Morrow theme project (default ./NAME)
   init config [--force]        write the default config.mr to ~/.config/zeile/
   plugin list                  built-in, installed, and enabled plugins and themes
+  plugin check NAME            compile a plugin and inspect its capabilities
+  plugin test NAME             check a plugin and run its tests with mocked host calls
   plugin install REPO          install from owner/repo, an https:// URL, or a local dir
   plugin remove NAME           remove an installed plugin or theme
   plugin explore NAME [--export FN]
@@ -160,6 +162,8 @@ pub(crate) fn run_with(
         ["plugin", "list"] | ["plugin"] | ["plugins"] => Ok(plugin_list(env, &a)),
         ["plugin", "install", spec] => plugin_install(env, &a, spec),
         ["plugin", "remove", name] => plugin_remove(env, &a, name),
+        ["plugin", "check", name] => plugin_check(env, name, false),
+        ["plugin", "test", name] => plugin_check(env, name, true),
         ["plugin", "explore", name] => plugin_explore(env, &a, name),
         ["plugin", "impact", name, candidate] => plugin_impact(env, &a, name, candidate),
         ["theme", "list"] | ["theme"] | ["themes"] => Ok(theme_list(env, &a)),
@@ -483,6 +487,32 @@ fn with_fields(mut json: Value, fields: &[(&str, Value)]) -> Value {
         }
     }
     json
+}
+
+fn plugin_check(env: &CliEnv, spec: &str, tests: bool) -> Result<Report, Failure> {
+    use std::fmt::Write as _;
+    let plugin = resolve_plugin_source(env, spec)?;
+    let report = zeile_plugin_host::authoring::check_source(&plugin.source, tests);
+    let mut text = format!("{} · {}\n", plugin.name, report.summary);
+    let mut messages = Vec::new();
+    for message in report.messages {
+        let line = message.line.map(|n| n + 1);
+        let column = message.column.map(|n| n + 1);
+        if let Some(line) = line {
+            let _ = write!(text, "{spec}:{line}:{}  ", column.unwrap_or(1));
+        }
+        let _ = writeln!(text, "{}", message.text);
+        messages
+            .push(json!({"line":line,"column":column,"error":message.error,"text":message.text}));
+    }
+    Ok(Report {
+        code: i32::from(!report.ok),
+        text,
+        json: json!({
+           "name":plugin.name,"origin":plugin.origin,"ok":report.ok,"summary":report.summary,
+           "tests_passed":report.tests_passed,"tests_failed":report.tests_failed,"messages":messages,
+        }),
+    })
 }
 
 fn plugin_explore(env: &CliEnv, a: &Args, spec: &str) -> Result<Report, Failure> {
