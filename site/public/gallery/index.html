@@ -1,0 +1,2384 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zeile Gallery · Plugins, themes, workflows, interactive documents and environments</title>
+  <meta name="description" content="Explore Zeile 0.10.0 Morrow plugins, themes, workflows, interactive documents and editor environments with verified permissions, test counts, screenshots and local install paths.">
+  <link rel="canonical" href="https://zeile.nheer.com/gallery/">
+  <meta property="og:url" content="https://zeile.nheer.com/gallery/">
+  <meta property="og:title" content="Zeile Gallery · Plugins, themes, workflows and interactive documents">
+  <meta property="og:description" content="Search verified Zeile 0.10.0 Morrow plugins, themes, workflows, interactive documents and layouts. Review permissions and try them before installing.">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="https://zeile.nheer.com/assets/morrow/social.png">
+  <meta property="og:image:alt" content="Morrow source beside the native panel it describes in Zeile.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#0c0e12">
+  <link rel="icon" href="/assets/brand/zeile.svg">
+  <link rel="apple-touch-icon" href="/assets/brand/zeile.png">
+  <link rel="preload" href="/assets/fonts/bricolage-grotesque.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/gallery/gallery.css">
+  <script defer src="/site.js"></script>
+  <script defer src="/gallery/gallery.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header><div class="wrap bar">
+  <a class="brand" href="/" aria-label="Zeile home"><span class="mark">z</span>zeile</a>
+  <nav aria-label="Main"><a href="/#features">Features</a><a href="/gallery/" aria-current="page">Gallery</a><a href="/docs/">Docs</a><a href="/#install">Install</a></nav>
+  <a class="github" aria-label="GitHub" href="https://github.com/niklas-heer/zeile"><svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" d="M12 .7a11.5 11.5 0 0 0-3.63 22.42c.58.11.79-.25.79-.56v-2.14c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.12-3.05 0 0 .97-.31 3.17 1.17a11 11 0 0 1 5.76 0c2.2-1.48 3.16-1.17 3.16-1.17.63 1.59.24 2.76.12 3.05a4.45 4.45 0 0 1 1.19 3.09c0 4.42-2.7 5.4-5.26 5.69.42.36.78 1.06.78 2.14v3.13c0 .31.21.67.79.56A11.5 11.5 0 0 0 12 .7"/></svg>GitHub <span aria-hidden="true">↗</span></a>
+</div></header>
+
+<main id="main">
+  <section class="hero">
+    <div class="wrap gal-hero-inner">
+      <div class="gal-hero-grid">
+        <div>
+          <a class="release" href="https://github.com/niklas-heer/zeile/releases/tag/v0.10.0"><b>v0.10.0</b> Release downloads <span aria-hidden="true">→</span></a>
+          <h1>Zeile <em>Gallery</em></h1>
+        </div>
+        <div class="pitch hero-copy">
+          <p>Pick a tool and try it with sample data. Check what it can read and change before installing it. Items built for unreleased <code>main</code> features are marked explicitly.</p>
+          <div class="actions">
+            <a class="btn primary" href="#catalog">Browse 41 entries</a>
+            <a class="btn" href="#sandbox">Try before installing</a>
+            <a class="btn" href="#contribute">Submit yours</a>
+          </div>
+        </div>
+      </div>
+      <div class="gal-stats" aria-label="Verified gallery summary">
+        <div class="gal-stat"><strong>24 plugins</strong><span>14 built in and 10 examples on main</span></div>
+        <div class="gal-stat"><strong>42 + 4 themes</strong><span>42 built in plus 4 pure Morrow presets</span></div>
+        <div class="gal-stat"><strong>5 environments</strong><span>Engineer, Minimal, Research, Studio, Writer (main)</span></div>
+        <div class="gal-stat"><strong>Local first</strong><span>Install from folder, bundle or Git repo</span></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="sandbox" class="wrap gal-sandbox-wrap" aria-label="Try before installing interactive examples">
+    <div class="gal-section-head">
+      <div>
+        <div class="kicker">Try before you install</div>
+        <h2>Interactive browser examples</h2>
+        <p>Test four real Zeile 0.10.0 patterns right here before running a command locally. For a custom panel builder or Pulse habit tracker demo, visit the <a class="more" href="/#studio">homepage studio</a> or <a class="more" href="/#pulse">Pulse demo</a>.</p>
+      </div>
+    </div>
+
+    <div class="gal-sandbox">
+      <div class="gal-tabs" role="tablist" aria-label="Interactive gallery examples">
+        <button type="button" role="tab" class="gal-tab" id="tab-taskboard" aria-controls="panel-taskboard" aria-selected="true" data-sandbox-tab="taskboard">Task Board <span class="gal-tab-tag">Document</span></button>
+        <button type="button" role="tab" class="gal-tab" id="tab-theme" aria-controls="panel-theme" aria-selected="false" data-sandbox-tab="theme">Theme Lab <span class="gal-tab-tag">Themes</span></button>
+        <button type="button" role="tab" class="gal-tab" id="tab-layout" aria-controls="panel-layout" aria-selected="false" data-sandbox-tab="layout">Window Layout <span class="gal-tab-tag">Environment</span></button>
+        <button type="button" role="tab" class="gal-tab" id="tab-drawing" aria-controls="panel-drawing" aria-selected="false" data-sandbox-tab="drawing">Vector Chart <span class="gal-tab-tag">0 permissions</span></button>
+      </div>
+
+      <div id="panel-taskboard" class="gal-panel" role="tabpanel" aria-labelledby="tab-taskboard" data-sandbox-panel="taskboard">
+        <div class="gal-demo-grid">
+          <div class="gal-demo-box">
+            <div class="filebar">
+              <span class="file"><b class="mr">mr</b>task_board.mr</span>
+              <span class="sub" id="tb-summary">1/4 tasks done</span>
+            </div>
+            <div class="gal-demo-body">
+              <div class="tb-controls">
+                <form id="tb-add-form" class="tb-add-form">
+                  <label class="skip" for="tb-add-input">New task title</label>
+                  <input id="tb-add-input" type="text" maxlength="48" placeholder="Add a Markdown task..." autocomplete="off">
+                  <button type="submit" class="mini-btn">Add task</button>
+                </form>
+                <label class="chip"><input id="tb-hide-done" type="checkbox"><span>Hide done</span></label>
+                <button type="button" id="tb-undo" class="mini-btn" disabled>Undo</button>
+              </div>
+              <div class="tb-cols">
+                <div class="tb-col">
+                  <div class="tb-col-head"><span>To do</span><span id="tb-count-todo">2</span></div>
+                  <div id="tb-col-todo"></div>
+                </div>
+                <div class="tb-col">
+                  <div class="tb-col-head"><span>In progress</span><span id="tb-count-doing">1</span></div>
+                  <div id="tb-col-doing"></div>
+                </div>
+                <div class="tb-col">
+                  <div class="tb-col-head"><span>Done</span><span id="tb-count-done">1</span></div>
+                  <div id="tb-col-done"></div>
+                </div>
+              </div>
+            </div>
+            <div class="gal-demo-foot">
+              <span id="tb-status" aria-live="polite">Click any card to move it across columns and watch tasks.md update.</span>
+              <code>zeile --scene board</code>
+            </div>
+          </div>
+
+          <div class="gal-demo-box">
+            <div class="filebar">
+              <span class="file"><b class="md">M↓</b>tasks.md</span>
+              <span class="sub">Single source of truth</span>
+            </div>
+            <div id="tb-source" class="tb-source-lines" aria-label="Live tasks.md Markdown source"></div>
+            <div class="gal-demo-foot">
+              <span>Permissions: Read the open file · Move around the editor · Edit files</span>
+              <a class="more" href="#item-task-board">Install details ↓</a>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="panel-theme" class="gal-panel" role="tabpanel" aria-labelledby="tab-theme" data-sandbox-panel="theme" hidden>
+        <div class="theme-swatches-bar" role="group" aria-label="Preview a Zeile theme">
+          <button type="button" class="theme-pill" data-theme-choice="amber-slate" aria-pressed="true"><i class="tp-dot tp-dot-amber-slate" aria-hidden="true"></i>Amber Slate</button>
+          <button type="button" class="theme-pill" data-theme-choice="amber-studio" aria-pressed="false"><i class="tp-dot tp-dot-amber-studio" aria-hidden="true"></i>Amber Studio</button>
+          <button type="button" class="theme-pill" data-theme-choice="zeile-dark" aria-pressed="false"><i class="tp-dot tp-dot-zeile-dark" aria-hidden="true"></i>Zeile Dark</button>
+          <button type="button" class="theme-pill" data-theme-choice="zeile-light" aria-pressed="false"><i class="tp-dot tp-dot-zeile-light" aria-hidden="true"></i>Zeile Light</button>
+          <button type="button" class="theme-pill" data-theme-choice="catppuccin-mocha" aria-pressed="false"><i class="tp-dot tp-dot-catppuccin-mocha" aria-hidden="true"></i>Catppuccin Mocha</button>
+          <button type="button" class="theme-pill" data-theme-choice="tokyo-night" aria-pressed="false"><i class="tp-dot tp-dot-tokyo-night" aria-hidden="true"></i>Tokyo Night</button>
+          <button type="button" class="theme-pill" data-theme-choice="kanagawa-wave" aria-pressed="false"><i class="tp-dot tp-dot-kanagawa-wave" aria-hidden="true"></i>Kanagawa Wave</button>
+          <button type="button" class="theme-pill" data-theme-choice="gruvbox-dark" aria-pressed="false"><i class="tp-dot tp-dot-gruvbox-dark" aria-hidden="true"></i>Gruvbox Dark</button>
+          <button type="button" class="theme-pill" data-theme-choice="rose-pine" aria-pressed="false"><i class="tp-dot tp-dot-rose-pine" aria-hidden="true"></i>Rosé Pine</button>
+          <button type="button" class="theme-pill" data-theme-choice="studio-neon" aria-pressed="false"><i class="tp-dot tp-dot-studio-neon" aria-hidden="true"></i>Studio Neon</button>
+          <button type="button" class="theme-pill" data-theme-choice="paper-ink" aria-pressed="false"><i class="tp-dot tp-dot-paper-ink" aria-hidden="true"></i>Paper Ink</button>
+        </div>
+
+        <div class="gal-demo-grid">
+          <div id="theme-stage" class="theme-stage" data-theme-preview="amber-slate">
+            <div class="theme-bar">
+              <span>theme_preview.mr</span>
+              <span id="theme-bar-name">Amber Slate</span>
+            </div>
+            <div class="theme-code" aria-label="Theme syntax preview">
+              <code><span class="tc-ln">1</span><span class="tc-kw">import</span> editor</code>
+              <code><span class="tc-ln">2</span></code>
+              <code><span class="tc-ln">3</span><span class="tc-kw">pub pure fn</span> <span class="tc-fn">theme</span>() -&gt; editor.<span class="tc-ty">ThemeDef</span> {</code>
+              <code><span class="tc-ln">4</span>    editor.<span class="tc-ty">ThemeDef</span>(</code>
+              <code><span class="tc-ln">5</span>        name: <span class="tc-sel"><span class="tc-str">"amber-slate"</span></span>,</code>
+              <code><span class="tc-ln">6</span>        bg_elevated: <span class="tc-fn">mix</span>(SLATE, INK, <span class="tc-num">6</span>),</code>
+              <code><span class="tc-ln">7</span>    )</code>
+              <code><span class="tc-ln">8</span>}</code>
+            </div>
+            <div class="theme-statusline">
+              <strong id="theme-status-tests">9 Morrow tests passing (3 property tests)</strong>
+              <span>Pure · 0 host calls</span>
+            </div>
+          </div>
+
+          <div class="gal-demo-box">
+            <div class="filebar">
+              <span class="file"><b class="mr">mr</b>~/.config/zeile/config.mr</span>
+              <span class="sub">Palette tokens</span>
+            </div>
+            <div class="gal-demo-body">
+              <div class="theme-chips" aria-label="Selected theme hex values">
+                <div class="theme-chip"><i class="theme-chip-swatch sw-bg" aria-hidden="true"></i><span>bg</span><code id="th-bg">#14181d</code></div>
+                <div class="theme-chip"><i class="theme-chip-swatch sw-panel" aria-hidden="true"></i><span>panel</span><code id="th-panel">#181c21</code></div>
+                <div class="theme-chip"><i class="theme-chip-swatch sw-sel" aria-hidden="true"></i><span>selection</span><code id="th-sel">#4a3a1e</code></div>
+                <div class="theme-chip"><i class="theme-chip-swatch sw-fg" aria-hidden="true"></i><span>fg</span><code id="th-fg">#dde3ea</code></div>
+                <div class="theme-chip"><i class="theme-chip-swatch sw-accent" aria-hidden="true"></i><span>accent</span><code id="th-accent">#f5a623</code></div>
+                <div class="theme-chip"><i class="theme-chip-swatch sw-green" aria-hidden="true"></i><span>green</span><code id="th-green">#8fbf7f</code></div>
+                <div class="theme-chip"><i class="theme-chip-swatch sw-yellow" aria-hidden="true"></i><span>yellow</span><code id="th-yellow">#e8c46a</code></div>
+                <div class="theme-chip"><i class="theme-chip-swatch sw-purple" aria-hidden="true"></i><span>purple</span><code id="th-purple">#b79ae0</code></div>
+              </div>
+              <pre><code id="theme-config-code">import editor
+
+pub pure fn config() -&gt; editor.EditorConfig {
+    editor.EditorConfig(
+        theme: "amber-slate",
+    )
+}</code></pre>
+            </div>
+            <div class="gal-demo-foot">
+              <span id="theme-status-origin">Repo preset: presets/theme_amber_slate.mr</span>
+              <code>zeile theme list --json</code>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="panel-layout" class="gal-panel" role="tabpanel" aria-labelledby="tab-layout" data-sandbox-panel="layout" hidden>
+        <div class="layout-controls" role="group" aria-label="Window layout configuration">
+          <div class="ctl">
+            <span>Sidebar</span>
+            <div class="seg">
+              <button type="button" data-layout-key="sidebar" data-layout-val="Left" aria-pressed="true">Left</button>
+              <button type="button" data-layout-key="sidebar" data-layout-val="Right" aria-pressed="false">Right</button>
+            </div>
+          </div>
+          <div class="ctl">
+            <span>Toolbar</span>
+            <div class="seg">
+              <button type="button" data-layout-key="toolbar" data-layout-val="Top" aria-pressed="false">Top</button>
+              <button type="button" data-layout-key="toolbar" data-layout-val="Bottom" aria-pressed="true">Bottom</button>
+              <button type="button" data-layout-key="toolbar" data-layout-val="Hidden" aria-pressed="false">Hidden</button>
+            </div>
+          </div>
+          <div class="ctl">
+            <span>Tabs</span>
+            <div class="seg">
+              <button type="button" data-layout-key="tabs" data-layout-val="Top" aria-pressed="false">Top</button>
+              <button type="button" data-layout-key="tabs" data-layout-val="Bottom" aria-pressed="true">Bottom</button>
+            </div>
+          </div>
+          <div class="ctl">
+            <span>Status</span>
+            <div class="seg">
+              <button type="button" data-layout-key="status" data-layout-val="Top" aria-pressed="true">Top</button>
+              <button type="button" data-layout-key="status" data-layout-val="Bottom" aria-pressed="false">Bottom</button>
+            </div>
+          </div>
+          <div class="ctl">
+            <span>Startup panel</span>
+            <div class="seg">
+              <button type="button" data-layout-key="panel" data-layout-val="outline" aria-pressed="true">outline</button>
+              <button type="button" data-layout-key="panel" data-layout-val="diagnostics" aria-pressed="false">diagnostics</button>
+              <button type="button" data-layout-key="panel" data-layout-val="files" aria-pressed="false">files</button>
+              <button type="button" data-layout-key="panel" data-layout-val="git_status" aria-pressed="false">git_status</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="gal-demo-grid">
+          <div id="layout-window" class="layout-window" data-sidebar="Left" data-toolbar="Bottom" data-status="Top" data-tabs="Bottom">
+            <div id="lw-toolbar" class="lw-bar lw-toolbar" data-hidden="false">
+              <span>z · zeile · main</span>
+              <span>Search files, commands · Space p</span>
+            </div>
+            <div class="lw-bar lw-status">
+              <span>NORMAL · main +4 ~1</span>
+              <span>Ln 55:14 · Rust · HX</span>
+            </div>
+            <div class="lw-middle">
+              <div class="lw-editor">
+                <div class="lw-tabs">
+                  <span>lib.rs</span>
+                  <span class="lw-tab-active">config.rs</span>
+                  <span>Cargo.toml</span>
+                </div>
+                <div class="lw-code">
+                  <span>32  pub fn parse(src: &amp;str) -&gt; Result&lt;BTreeMap&lt;...&gt;&gt; {</span>
+                  <span>33      let mut entries = BTreeMap::new();</span>
+                  <span>34      for (idx, raw) in src.lines().enumerate() {</span>
+                  <span>35          let line = raw.trim();</span>
+                  <span>36      }</span>
+                </div>
+              </div>
+              <div class="lw-sidebar">
+                <strong id="lw-sidebar-title">outline</strong>
+                <div id="lw-sidebar-items">
+                  <span>{} Entry · L8</span>
+                  <span>fn parse · L32</span>
+                  <span>fn parse_line · L45</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="gal-demo-box">
+            <div class="filebar">
+              <span class="file"><b class="mr">mr</b>~/.config/zeile/config.mr</span>
+              <span class="sub">Pure EditorLayout</span>
+            </div>
+            <div class="gal-demo-body">
+              <pre><code id="layout-code">import editor
+
+pub pure fn config() -&gt; editor.EditorConfig {
+    editor.EditorConfig(
+        layout: editor.EditorLayout(
+            sidebar: editor.SidebarSide::Left,
+            status: editor.BarPosition::Top,
+            toolbar: editor.BarPosition::Bottom,
+            tabs: editor.BarPosition::Bottom,
+            sidebar_width: 280,
+            sidebar_panel: "outline",
+        ),
+    )
+}</code></pre>
+            </div>
+            <div class="gal-demo-foot">
+              <span>Pure config: invalid bounds fail to compile and keep your prior layout.</span>
+              <code>zeile --scene layout</code>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="panel-drawing" class="gal-panel" role="tabpanel" aria-labelledby="tab-drawing" data-sandbox-panel="drawing" hidden>
+        <div class="gal-demo-grid">
+          <div class="gal-demo-box">
+            <div class="filebar">
+              <span class="file"><b class="mr">mr</b>examples/drawing/src/drawing.mr</span>
+              <span class="sub">NodeKind::Drawing · interactive SVG mirror</span>
+            </div>
+            <div class="draw-stage">
+              <svg class="draw-svg" viewBox="0 0 420 190" role="img" aria-label="Interactive frame stage breakdown chart with selectable bars for Parse, Layout, Paint and Present">
+                <line class="draw-gridline" x1="36" y1="36" x2="394" y2="36"></line>
+                <line class="draw-gridline" x1="36" y1="92" x2="394" y2="92"></line>
+                <line class="draw-axis" x1="36" y1="148" x2="394" y2="148"></line>
+                <path class="draw-curve" d="M 86 90 C 122 50, 148 48, 176 54 C 206 60, 232 76, 266 74 C 300 72, 326 98, 356 112"></path>
+
+                <g class="draw-bar-btn" role="button" tabindex="0" data-draw-stage="Parse" aria-pressed="true" aria-label="Select Parse stage, 42 microseconds">
+                  <rect class="draw-bar draw-bar-parse" x="58" y="90" width="56" height="58" rx="6"></rect>
+                  <text class="draw-val" x="86" y="82">42us</text>
+                  <text class="draw-label" x="86" y="168">Parse</text>
+                </g>
+                <g class="draw-bar-btn" role="button" tabindex="0" data-draw-stage="Layout" aria-pressed="false" aria-label="Select Layout stage, 68 microseconds">
+                  <rect class="draw-bar draw-bar-layout" x="148" y="54" width="56" height="94" rx="6"></rect>
+                  <text class="draw-val" x="176" y="46">68us</text>
+                  <text class="draw-label" x="176" y="168">Layout</text>
+                </g>
+                <g class="draw-bar-btn" role="button" tabindex="0" data-draw-stage="Paint" aria-pressed="false" aria-label="Select Paint stage, 54 microseconds">
+                  <rect class="draw-bar draw-bar-paint" x="238" y="74" width="56" height="74" rx="6"></rect>
+                  <text class="draw-val" x="266" y="66">54us</text>
+                  <text class="draw-label" x="266" y="168">Paint</text>
+                </g>
+                <g class="draw-bar-btn" role="button" tabindex="0" data-draw-stage="Present" aria-pressed="false" aria-label="Select Present stage, 26 microseconds">
+                  <rect class="draw-bar draw-bar-present" x="328" y="112" width="56" height="36" rx="6"></rect>
+                  <text class="draw-val" x="356" y="104">26us</text>
+                  <text class="draw-label" x="356" y="168">Present</text>
+                </g>
+              </svg>
+
+              <div class="draw-metrics">
+                <div class="draw-metric"><strong id="draw-sel-name">Parse</strong><span>Selected stage</span></div>
+                <div class="draw-metric"><strong id="draw-sel-us">42 us</strong><span>Duration</span></div>
+                <div class="draw-metric"><strong id="draw-sel-share">22% of 190 us</strong><span>Frame share</span></div>
+              </div>
+            </div>
+            <div class="gal-demo-foot">
+              <span id="draw-status" aria-live="polite">Selected: Parse (42 us) · 0 editor permissions needed.</span>
+              <code>zeile --scene drawing</code>
+            </div>
+          </div>
+
+          <div class="gal-demo-box">
+            <div class="filebar">
+              <span class="file"><b class="mr">mr</b>Pure vector plugin</span>
+              <span class="sub">3/3 tests passing</span>
+            </div>
+            <div class="gal-demo-body">
+              <p>In Zeile, <code>examples/drawing</code> renders three GPU-painted panels (Chart, Diagram and Sketch) using your active theme colors. Every hit target triggers a Morrow <code>Action</code> without touching any file or host extern.</p>
+              <pre><code>zeile --scene drawing
+zeile plugin check examples/drawing/src/drawing.mr
+zeile plugin test examples/drawing/src/drawing.mr --json
+zeile plugin install ./examples/drawing</code></pre>
+            </div>
+            <div class="gal-demo-foot">
+              <span>Capabilities: No access (pure Morrow)</span>
+              <a class="more" href="#item-drawing">Install details ↓</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="catalog" class="wrap gal-catalog-wrap" aria-label="Zeile Gallery catalog">
+    <div class="gal-section-head">
+      <div>
+        <div class="kicker">Verified catalog · Zeile 0.10.0</div>
+        <h2>Search plugins, themes, workflows, documents and environments</h2>
+        <p>Every plugin permission list and test count below comes directly from running <code>zeile plugin check</code>, <code>zeile plugin test</code> and <code>cargo test -p zeile-protocol</code> on v0.10.0. On macOS, replace <code>~/.config/zeile</code> with <code>~/Library/Application Support/zeile</code>.</p>
+      </div>
+    </div>
+
+    <div class="gal-controls" role="region" aria-label="Filter gallery entries">
+      <div class="gal-search-row">
+        <div class="gal-search-box">
+          <label class="skip" for="gallery-search">Search gallery entries</label>
+          <input id="gallery-search" type="search" placeholder="Search by name, capability, command, file path or keyword..." autocomplete="off">
+          <span id="gallery-kbd" class="gal-search-kbd" aria-hidden="true">/</span>
+          <button type="button" id="gallery-clear" class="gal-clear-btn" hidden>Clear</button>
+        </div>
+        <div class="gal-count-row">
+          <span id="gallery-count" aria-live="polite">Showing 41 of 41 entries</span>
+          <button type="button" id="gallery-reset" class="mini-btn" hidden>Reset filters</button>
+        </div>
+      </div>
+
+      <div class="gal-cat-row" role="group" aria-label="Filter by category">
+        <button type="button" class="gal-filter-btn" data-filter-category="all" aria-pressed="true">All <span>41</span></button>
+        <button type="button" class="gal-filter-btn" data-filter-category="documents" aria-pressed="false">Interactive documents <span>9</span></button>
+        <button type="button" class="gal-filter-btn" data-filter-category="plugins" aria-pressed="false">Plugins <span>10</span></button>
+        <button type="button" class="gal-filter-btn" data-filter-category="workflows" aria-pressed="false">Workflows <span>7</span></button>
+        <button type="button" class="gal-filter-btn" data-filter-category="themes" aria-pressed="false">Themes <span>6</span></button>
+        <button type="button" class="gal-filter-btn" data-filter-category="environments" aria-pressed="false">Environments <span>9</span></button>
+      </div>
+
+      <div class="gal-subfilters">
+        <div class="gal-sub-group" role="group" aria-label="Filter by permissions">
+          <span class="gal-sub-label">Permissions</span>
+          <button type="button" class="gal-filter-btn" data-filter-perm="all" aria-pressed="true">Any</button>
+          <button type="button" class="gal-filter-btn" data-filter-perm="pure" aria-pressed="false">Pure / no access</button>
+          <button type="button" class="gal-filter-btn" data-filter-perm="read" aria-pressed="false">Read &amp; navigate</button>
+          <button type="button" class="gal-filter-btn" data-filter-perm="write" aria-pressed="false">Edits or tools</button>
+        </div>
+
+        <div class="gal-sub-group" role="group" aria-label="Filter by availability">
+          <span class="gal-sub-label">Availability</span>
+          <button type="button" class="gal-filter-btn" data-filter-source="all" aria-pressed="true">All</button>
+          <button type="button" class="gal-filter-btn" data-filter-source="v010" aria-pressed="false">Bundled in v0.10.0</button>
+          <button type="button" class="gal-filter-btn" data-filter-source="main" aria-pressed="false">Repo / main-only</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="gal-grid">
+      <!-- ==================== INTERACTIVE DOCUMENTS (5) ==================== -->
+
+      <article id="item-pulse" class="gal-card" data-category="documents" data-perm="write" data-source="v010" data-search="pulse habit tracker week.pulse projection interactive document storage format bundle examples/pulse">
+        <a class="gal-shot" data-lightbox href="/assets/v010/pulse.webp"><img src="/assets/v010/pulse.webp" width="1920" height="1200" loading="lazy" alt="Pulse habit tracker projecting clickable weekday cards over week.pulse in Zeile"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Interactive document</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 archive</span>
+            <span class="gal-badge gal-badge-test">1/1 test passed</span>
+          </div>
+          <h3>Pulse Habit Tracker</h3>
+          <p class="gal-card-summary">Projects clickable weekday habit cards over plain-text <code>week.pulse</code> rows, keeps one shared undo history, and stores a weekly goal privately per project.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm">Read the open file</span>
+            <span class="gal-perm">Read saved data</span>
+            <span class="gal-perm gal-perm-write">Move around editor</span>
+            <span class="gal-perm gal-perm-write">Edit files</span>
+            <span class="gal-perm gal-perm-write">Save data</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile --scene pulse</code>
+            <a class="gal-try-btn" href="/#pulse">Try browser demo →</a>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Try without installing</span>
+                <pre><code>zeile --scene pulse</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Local install path (bundled in v0.10.0 archive)</span>
+                <pre><code>zeile plugin install ./examples/pulse
+# Or pack a portable offline bundle:
+zeile plugin pack ./examples/pulse --out pulse.zeile-bundle.json
+zeile plugin install ./pulse.zeile-bundle.json</code></pre>
+                <p>Add <code>"pulse"</code> to <code>plugins</code> in <code>~/.config/zeile/config.mr</code>, approve permissions on first load, then open a <code>.pulse</code> file.</p>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions (zeile plugin check)</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Read the open file:</strong> <code>editor.buffer_id</code>, <code>editor.line_count</code>, <code>editor.line_text</code>, <code>editor.line_start_byte</code>, <code>editor.buffer_revision</code>.</li>
+                  <li><strong>Read its saved data:</strong> <code>editor.storage_get</code>.</li>
+                  <li><strong>Move around the editor:</strong> <code>editor.set_status</code>.</li>
+                  <li><strong>Edit files:</strong> <code>editor.propose_edit</code>, <code>editor.apply_edits</code>.</li>
+                  <li><strong>Save data:</strong> <code>editor.storage_set</code>.</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <pre><code>zeile plugin test examples/pulse/src/pulse.mr --json
+# Result: 1 passed, 0 failed</code></pre>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/tree/v0.10.0/examples/pulse">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/projections.md">Source views guide ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/storage.md">Storage guide ↗</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-task-board" class="gal-card" data-category="documents" data-perm="write" data-source="v010" data-search="task_board task board kanban markdown checklist checkboxes interactive document examples/task_board">
+        <a class="gal-shot" data-lightbox href="/assets/v09/board.webp"><img src="/assets/v09/board.webp" width="1920" height="1200" loading="lazy" alt="Task Board plugin showing a three-column board backed by a Markdown checklist"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Interactive document</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 archive</span>
+            <span class="gal-badge gal-badge-test">36/36 tests passed</span>
+          </div>
+          <h3>Task Board</h3>
+          <p class="gal-card-summary">Turns any Markdown checklist (<code>[ ]</code>, <code>[/]</code>, <code>[x]</code>) into a three-column canvas board with gutter marks, section progress chips, a task mode and palette commands.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm">Read the open file</span>
+            <span class="gal-perm gal-perm-write">Move around editor</span>
+            <span class="gal-perm gal-perm-write">Edit files</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile --scene board</code>
+            <button type="button" class="gal-try-btn" data-open-demo="taskboard">Try in sandbox ↑</button>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Try without installing</span>
+                <pre><code>zeile --scene board</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Local install path (bundled in v0.10.0 archive)</span>
+                <pre><code>zeile plugin install ./examples/task_board</code></pre>
+                <p>Add <code>"task_board"</code> to <code>plugins</code> in <code>~/.config/zeile/config.mr</code>, open a Markdown file, then run <code>:panel task_board</code> or <code>:plugin-mode task_board</code>.</p>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions (zeile plugin check)</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Read the open file:</strong> <code>editor.buffer_id</code>, <code>editor.buffer_kind</code>, <code>editor.buffer_path</code>, <code>editor.line_count</code>, <code>editor.cursor_line</code>, <code>editor.line_text</code>, <code>editor.line_start_byte</code>.</li>
+                  <li><strong>Move around the editor:</strong> <code>editor.jump_to</code>, <code>editor.set_status</code>, <code>editor.set_selections</code>.</li>
+                  <li><strong>Edit files:</strong> <code>editor.propose_edit</code> (replaces only the three checkbox bytes).</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <pre><code>zeile plugin test examples/task_board/src/task_board.mr --json
+# Result: 36 passed, 0 failed</code></pre>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/tree/v0.10.0/examples/task_board">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/programming.md">Programming guide ↗</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-drawing" class="gal-card" data-category="documents" data-perm="pure" data-source="v010" data-search="drawing vector graphics chart diagram sketch nodekind drawing gpu rune pure examples/drawing">
+        <a class="gal-shot" data-lightbox href="/assets/v010/drawing.webp"><img src="/assets/v010/drawing.webp" width="1920" height="1200" loading="lazy" alt="Vector Graphics example plugin rendering an interactive GPU frame breakdown chart in Zeile"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Interactive document</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 archive</span>
+            <span class="gal-badge gal-badge-test">3/3 tests passed</span>
+          </div>
+          <h3>Vector Graphics (<code>drawing</code>)</h3>
+          <p class="gal-card-summary">Draws theme-aware GPU charts, clickable service diagrams and an interactive sketch pad using <code>NodeKind::Drawing</code> with zero editor permissions.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm gal-perm-pure">No access (pure)</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile --scene drawing</code>
+            <button type="button" class="gal-try-btn" data-open-demo="drawing">Try in sandbox ↑</button>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Try without installing</span>
+                <pre><code>zeile --scene drawing</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Local install path (bundled in v0.10.0 archive)</span>
+                <pre><code>zeile plugin install ./examples/drawing</code></pre>
+                <p>Add <code>"drawing"</code> to <code>plugins</code> in <code>~/.config/zeile/config.mr</code>, then run <code>:panel drawing</code>.</p>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions (zeile plugin check)</span>
+                <ul class="gal-perm-list">
+                  <li><strong>No access:</strong> this code cannot call into the editor (0 <code>editor.*</code> externs).</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <pre><code>zeile plugin test examples/drawing/src/drawing.mr --json
+# Result: 3 passed, 0 failed</code></pre>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/tree/v0.10.0/examples/drawing">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/drawing.md">Drawing guide ↗</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-live-notes" class="gal-card" data-category="documents" data-perm="read" data-source="v010" data-search="live notes markdown transclusion symbol embed function rust python go js bash morrow">
+        <a class="gal-shot" data-lightbox href="/assets/v08/live_notes.webp"><img src="/assets/v08/live_notes.webp" width="1920" height="1200" loading="lazy" alt="Live Markdown note displaying an embedded Rust function beside its editable source buffer"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Interactive document</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-test">Workspace suite</span>
+          </div>
+          <h3>Live Markdown Notes</h3>
+          <p class="gal-card-summary">Embeds live functions or line ranges inside Markdown with <code>![[path#symbol]]</code>. Edit the source in a split and every linked note updates as you type.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm">Built-in read-only projection</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile --scene live_notes</code>
+            <a class="gal-try-btn" href="/#live-notes">Try browser demo →</a>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Try without installing</span>
+                <pre><code>zeile --scene live_notes
+# Or open the Start Page (Space h s) and pick "Try live notes"</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Use in any project (built into v0.10.0)</span>
+                <pre><code>![[src/retry.rs#should_retry]]
+![[Cargo.toml#L10-L25]]</code></pre>
+                <p>Place the link on its own line in a Markdown file, switch to <strong>Rich</strong> view and move the cursor off that line. Press <kbd>g f</kbd> to jump to the source.</p>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions &amp; boundaries</span>
+                <ul class="gal-perm-list">
+                  <li>Built-in read-only projection: reads open buffers first, then UTF-8 workspace files up to 8 MiB. Skips symbolic links and never runs code.</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Test status</span>
+                <p>Covered by Zeile's Rust workspace test suite (<code>mise run check</code>); not packaged as a standalone Morrow plugin.</p>
+              </div>
+              <div class="gal-card-links">
+                <a href="/docs/#live-notes">Live notes guide →</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-rich-markdown" class="gal-card" data-category="documents" data-perm="pure" data-source="v010" data-search="rich markdown mermaid tables diagrams conceal raw view projection">
+        <a class="gal-shot" data-lightbox href="/assets/v08/markdown.webp"><img src="/assets/v08/markdown.webp" width="1920" height="1200" loading="lazy" alt="Rich Markdown note rendering a Mermaid diagram and formatted prose over plain text"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Interactive document</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-test">Workspace suite</span>
+          </div>
+          <h3>Rich Markdown &amp; Mermaid</h3>
+          <p class="gal-card-summary">Projects headings, tables and Mermaid diagrams directly over the plain Markdown buffer. Switch between Raw and Rich views at any time without converting files.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm gal-perm-pure">Built-in projection</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile --scene markdown</code>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Try without installing</span>
+                <pre><code>zeile --scene markdown</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Enable in config (on by default in v0.10.0)</span>
+                <pre><code># ~/.config/zeile/config.mr
+markdown_live_conceal: true,</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions &amp; boundaries</span>
+                <ul class="gal-perm-list">
+                  <li>Built-in editor projection over the active <code>TextDocument</code>; source text remains the single editable truth.</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Test status</span>
+                <p>Covered by Zeile's Rust display and app test suites (<code>mise run check</code>).</p>
+              </div>
+              <div class="gal-card-links">
+                <a href="/docs/#planning">Markdown &amp; notes guide →</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-csv-dashboard" class="gal-card" data-category="documents" data-perm="write" data-source="main" data-search="csv_dashboard CSV Dashboard csv">
+        <a class="gal-shot" data-lightbox href="/assets/workshop/csv.webp"><img src="/assets/workshop/csv.webp" width="1920" height="1200" loading="lazy" alt="Eight rows of sales data, with column totals and a revenue chart"></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Interactive document</span>
+            <span class="gal-badge gal-badge-repo">Build from main</span>
+            <span class="gal-badge gal-badge-test">16 tests passed</span>
+          </div>
+          <h3>CSV Dashboard</h3>
+          <p class="gal-card-summary">Sort the table without moving rows in the file. Edit a cell, then undo the change in the source.</p>
+          <div class="gal-perms" aria-label="Permissions"><span class="gal-perm">Read the open file</span><span class="gal-perm">Move around the editor</span><span class="gal-perm">Edit files</span></div>
+          <div class="gal-try-row"><code class="gal-cmd-chip">zeile --scene csv</code></div>
+          <details class="gal-details">
+            <summary>Try, check or install</summary>
+            <div class="gal-detail-body">
+              <p>Run the scene from a checkout to try the sample in memory. The last command installs a local copy.</p>
+              <pre><code>cargo run --release -p zeile-app -- --scene csv
+target/release/zeile plugin test examples/csv_dashboard/src/csv_dashboard.mr
+target/release/zeile plugin install ./examples/csv_dashboard</code></pre>
+              <div class="gal-card-links"><a href="https://github.com/niklas-heer/zeile/tree/main/examples/csv_dashboard">Source and setup ↗</a></div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-table-charts" class="gal-card" data-category="documents" data-perm="read" data-source="main" data-search="table_charts Table Charts charts">
+        <a class="gal-shot" data-lightbox href="/assets/workshop/charts.webp"><img src="/assets/workshop/charts.webp" width="1920" height="1200" loading="lazy" alt="Two inline bar charts in a quarterly Markdown report"></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Interactive document</span>
+            <span class="gal-badge gal-badge-repo">Build from main</span>
+            <span class="gal-badge gal-badge-test">14 tests passed</span>
+          </div>
+          <h3>Table Charts</h3>
+          <p class="gal-card-summary">Choose a column to chart. Move the cursor into a bar chart to edit the Markdown table underneath.</p>
+          <div class="gal-perms" aria-label="Permissions"><span class="gal-perm">Read the open file</span><span class="gal-perm">Move around the editor</span></div>
+          <div class="gal-try-row"><code class="gal-cmd-chip">zeile --scene charts</code></div>
+          <details class="gal-details">
+            <summary>Try, check or install</summary>
+            <div class="gal-detail-body">
+              <p>Run the scene from a checkout to try the sample in memory. The last command installs a local copy.</p>
+              <pre><code>cargo run --release -p zeile-app -- --scene charts
+target/release/zeile plugin test examples/table_charts/src/table_charts.mr
+target/release/zeile plugin install ./examples/table_charts</code></pre>
+              <div class="gal-card-links"><a href="https://github.com/niklas-heer/zeile/tree/main/examples/table_charts">Source and setup ↗</a></div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-config-form" class="gal-card" data-category="documents" data-perm="write" data-source="main" data-search="config_form Config Form form">
+        <a class="gal-shot" data-lightbox href="/assets/workshop/form.webp"><img src="/assets/workshop/form.webp" width="1920" height="1200" loading="lazy" alt="An INI file with a font size slider and theme choices"></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Interactive document</span>
+            <span class="gal-badge gal-badge-repo">Build from main</span>
+            <span class="gal-badge gal-badge-test">14 tests passed</span>
+          </div>
+          <h3>Config Form</h3>
+          <p class="gal-card-summary">Turn an INI file into switches, sliders and text fields. One comment above a setting defines the range or choices.</p>
+          <div class="gal-perms" aria-label="Permissions"><span class="gal-perm">Read the open file</span><span class="gal-perm">Move around the editor</span><span class="gal-perm">Edit files</span></div>
+          <div class="gal-try-row"><code class="gal-cmd-chip">zeile --scene form</code></div>
+          <details class="gal-details">
+            <summary>Try, check or install</summary>
+            <div class="gal-detail-body">
+              <p>Run the scene from a checkout to try the sample in memory. The last command installs a local copy.</p>
+              <pre><code>cargo run --release -p zeile-app -- --scene form
+target/release/zeile plugin test examples/config_form/src/config_form.mr
+target/release/zeile plugin install ./examples/config_form</code></pre>
+              <div class="gal-card-links"><a href="https://github.com/niklas-heer/zeile/tree/main/examples/config_form">Source and setup ↗</a></div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-worklog" class="gal-card" data-category="documents" data-perm="read" data-source="main" data-search="worklog Worklog worklog">
+        <a class="gal-shot" data-lightbox href="/assets/workshop/worklog.webp"><img src="/assets/workshop/worklog.webp" width="1920" height="1200" loading="lazy" alt="Four overlapping project phases with a marker for today"></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Interactive document</span>
+            <span class="gal-badge gal-badge-repo">Build from main</span>
+            <span class="gal-badge gal-badge-test">14 tests passed</span>
+          </div>
+          <h3>Worklog</h3>
+          <p class="gal-card-summary">Switch between the project timeline and its logs. Pick an error to jump to the line that recorded it.</p>
+          <div class="gal-perms" aria-label="Permissions"><span class="gal-perm">Read the open file</span><span class="gal-perm">Move around the editor</span></div>
+          <div class="gal-try-row"><code class="gal-cmd-chip">zeile --scene worklog</code></div>
+          <details class="gal-details">
+            <summary>Try, check or install</summary>
+            <div class="gal-detail-body">
+              <p>Run the scene from a checkout to try the sample in memory. The last command installs a local copy.</p>
+              <pre><code>cargo run --release -p zeile-app -- --scene worklog
+target/release/zeile plugin test examples/worklog/src/worklog.mr
+target/release/zeile plugin install ./examples/worklog</code></pre>
+              <div class="gal-card-links"><a href="https://github.com/niklas-heer/zeile/tree/main/examples/worklog">Source and setup ↗</a></div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-structural" class="gal-card" data-category="plugins" data-perm="write" data-source="v010" data-search="structural_editing motions text objects unicode emoji multi cursor selections examples/structural_editing">
+        <a class="gal-shot" data-lightbox href="/assets/v010/structural.webp"><img src="/assets/v010/structural.webp" width="1920" height="1200" loading="lazy" alt="Structural Editing key layer active in Zeile showing multi-selection motions and sidebar reference"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Plugin</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 archive</span>
+            <span class="gal-badge gal-badge-test">44/44 tests passed</span>
+          </div>
+          <h3>Structural Editing</h3>
+          <p class="gal-card-summary">A full Morrow key layer of Unicode-safe motions, bracket expansion (<code>+</code> / <code>-</code>), text objects and numbered multi-cursor edits applied in one undo step.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm">Read the open file</span>
+            <span class="gal-perm gal-perm-write">Move around editor</span>
+            <span class="gal-perm gal-perm-write">Edit files</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile --scene structural</code>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Try without installing</span>
+                <pre><code>zeile --scene structural</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Local install path (bundled in v0.10.0 archive)</span>
+                <pre><code>zeile plugin install ./examples/structural_editing</code></pre>
+                <p>Add <code>"structural_editing"</code> to <code>plugins</code> in <code>~/.config/zeile/config.mr</code>, then enter the layer with <code>:plugin-mode structural_editing</code>.</p>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions (zeile plugin check)</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Read the open file:</strong> <code>editor.line_count</code>, <code>editor.line_text</code>, <code>editor.line_start_byte</code>, <code>editor.selections_json</code>, <code>editor.line_ending</code>.</li>
+                  <li><strong>Move around the editor:</strong> <code>editor.set_status</code>, <code>editor.set_selections</code>.</li>
+                  <li><strong>Edit files:</strong> <code>editor.apply_edits</code>.</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <pre><code>zeile plugin test examples/structural_editing/src/structural_editing.mr --json
+# Result: 44 passed, 0 failed (includes 6 VM budget tests)</code></pre>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/tree/v0.10.0/examples/structural_editing">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/motions.md">Motions guide ↗</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-editing" class="gal-card" data-category="plugins" data-perm="write" data-source="v010" data-search="editing unicode uppercase lowercase toggle case wrap sort deduplicate duplicate plugins/editing.mr">
+        <a class="gal-shot" data-lightbox href="/assets/v08/compact.webp"><img src="/assets/v08/compact.webp" width="1920" height="1200" loading="lazy" alt="Zeile code editor supporting built-in Unicode editing commands and selections"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Plugin · replaceable tool</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-test">22/22 tests passed</span>
+          </div>
+          <h3>Editing Commands (<code>editing</code>)</h3>
+          <p class="gal-card-summary">Wraps, duplicates, sorts and deduplicates selections, and runs Morrow 1.2.0 Unicode case transforms (such as <code>Straße</code> to <code>STRASSE</code>) while keeping selections intact.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm">Read the open file</span>
+            <span class="gal-perm gal-perm-write">Move around editor</span>
+            <span class="gal-perm gal-perm-write">Edit files</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">:plugin-mode editing</code>
+            <code class="gal-cmd-chip">Space i e</code>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Try or customize locally (bundled in plugins/editing.mr)</span>
+                <pre><code># In Zeile:
+:plugin-mode editing
+# Fork and customize:
+:plugin-source editing</code></pre>
+                <p>Replace the built-in tool with your copy via <code>replacements: ["editing": "my_editing"]</code> in <code>~/.config/zeile/config.mr</code>.</p>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions (zeile plugin check)</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Read the open file:</strong> <code>editor.line_count</code>, <code>editor.line_text</code>, <code>editor.line_start_byte</code>, <code>editor.selections_json</code>, <code>editor.line_ending</code>.</li>
+                  <li><strong>Move around the editor:</strong> <code>editor.set_status</code>.</li>
+                  <li><strong>Edit files:</strong> <code>editor.apply_edits</code>.</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <pre><code>zeile plugin test plugins/editing.mr --json
+# Result: 22 passed, 0 failed</code></pre>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/editing.mr">Source on GitHub ↗</a>
+                <a href="/docs/#editing">Editing guide →</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-buffers" class="gal-card" data-category="plugins" data-perm="read" data-source="v010" data-search="buffers buffer_picker switcher open files panes picker plugins/buffers.mr">
+        <a class="gal-shot" data-lightbox href="/assets/morrow/preview.webp"><img src="/assets/morrow/preview.webp" width="1920" height="1200" loading="lazy" alt="Morrow plugin source beside its interactive sandbox preview in Zeile"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Plugin · replaceable tool</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-test">4/4 tests passed</span>
+          </div>
+          <h3>Buffer Switcher (<code>buffers</code>)</h3>
+          <p class="gal-card-summary">Searchable picker of open files with live buffer previews that puts the previous file first. Fork it in seconds to change sorting or row labels.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm">Read workspace info</span>
+            <span class="gal-perm gal-perm-write">Move around editor</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">Space b</code>
+            <code class="gal-cmd-chip">:plugin-source buffers</code>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Customize &amp; replace locally (bundled in plugins/buffers.mr)</span>
+                <pre><code>:plugin-source buffers
+# Press Space h m -> Install a copy -> Customize tools -> Buffer switcher
+# Or in ~/.config/zeile/config.mr:
+replacements: ["buffer_picker": "my_buffers"],</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions (zeile plugin check)</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Read workspace information:</strong> <code>editor.workspace_json</code>.</li>
+                  <li><strong>Move around the editor:</strong> <code>editor.focus_pane</code>, <code>editor.show_buffer</code>.</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <pre><code>zeile plugin test plugins/buffers.mr --json
+# Result: 4 passed, 0 failed</code></pre>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/buffers.mr">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/programming.md">Customize tutorial ↗</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-outline" class="gal-card" data-category="plugins" data-perm="read" data-source="v010" data-search="outline symbols headings tasks jump sidebar plugins/outline.mr">
+        <a class="gal-shot" data-lightbox href="/assets/v010/layout.webp"><img src="/assets/v010/layout.webp" width="1920" height="1200" loading="lazy" alt="Outline plugin docked in the left sidebar listing Rust symbols and line numbers"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Plugin · replaceable tool</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-test">24/24 tests passed</span>
+          </div>
+          <h3>Outline (<code>outline</code>)</h3>
+          <p class="gal-card-summary">Lists symbols, Markdown headings and tasks for the active file with instant line jumps. Can open automatically at startup via <code>sidebar_panel: "outline"</code>.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm">Read the open file</span>
+            <span class="gal-perm">Read workspace info</span>
+            <span class="gal-perm gal-perm-write">Move around editor</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">Space o</code>
+            <code class="gal-cmd-chip">:plugin-source outline</code>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Local source &amp; replacement path</span>
+                <pre><code>zeile plugin check plugins/outline.mr
+# In ~/.config/zeile/config.mr:
+replacements: ["outline": "my_outline"],</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions (zeile plugin check)</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Read the open file:</strong> <code>editor.buffer_kind</code>, <code>editor.buffer_path</code>, <code>editor.line_count</code>, <code>editor.cursor_line</code>, <code>editor.line_text</code>.</li>
+                  <li><strong>Read workspace information:</strong> <code>editor.symbols_json</code>.</li>
+                  <li><strong>Move around the editor:</strong> <code>editor.jump_to</code>.</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <pre><code>zeile plugin test plugins/outline.mr --json
+# Result: 24 passed, 0 failed (includes UTF-8 property tests)</code></pre>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/outline.mr">Source on GitHub ↗</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-diagnostics" class="gal-card" data-category="plugins" data-perm="read" data-source="v010" data-search="diagnostics errors warnings lsp grouped file jump plugins/diagnostics.mr">
+        <a class="gal-shot" data-lightbox href="/assets/v08/morrow.webp"><img src="/assets/v08/morrow.webp" width="1920" height="1200" loading="lazy" alt="Morrow Inspector showing diagnostics, permission checks and passing tests"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Plugin · replaceable tool</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-test">8/8 tests passed</span>
+          </div>
+          <h3>Diagnostics (<code>diagnostics</code>)</h3>
+          <p class="gal-card-summary">Groups compiler and LSP errors and warnings by file and jumps straight to the failing line. Pair with the <a class="more" href="/#studio">homepage studio</a> to build your own status filter.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm">Read workspace info</span>
+            <span class="gal-perm gal-perm-write">Move around editor</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">Space d</code>
+            <a class="gal-try-btn" href="/#studio">Customize in Studio →</a>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Local source &amp; replacement path</span>
+                <pre><code>zeile plugin check plugins/diagnostics.mr
+# In ~/.config/zeile/config.mr:
+replacements: ["diagnostics": "my_diagnostics"],</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions (zeile plugin check)</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Read workspace information:</strong> <code>editor.diagnostics_json</code>.</li>
+                  <li><strong>Move around the editor:</strong> <code>editor.jump_to</code>.</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <pre><code>zeile plugin test plugins/diagnostics.mr --json
+# Result: 8 passed, 0 failed</code></pre>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/diagnostics.mr">Source on GitHub ↗</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-files" class="gal-card" data-category="plugins" data-perm="read" data-source="v010" data-search="files file_tree explorer directory folders git badges plugins/files.mr">
+        <a class="gal-shot" data-lightbox href="/assets/v08/compact.webp"><img src="/assets/v08/compact.webp" width="1920" height="1200" loading="lazy" alt="Zeile workspace file view with tabs and symbol breadcrumb"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Plugin · replaceable tool</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-test">17/17 tests passed</span>
+          </div>
+          <h3>File Tree (<code>files</code>)</h3>
+          <p class="gal-card-summary">Browses workspace folders and opens files using the typed <code>editor.directory()</code> helper. Approved copies can expand directories and track workspace changes.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm">Read the open file</span>
+            <span class="gal-perm">Read workspace info</span>
+            <span class="gal-perm gal-perm-write">Move around editor</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">Space i f</code>
+            <code class="gal-cmd-chip">:plugin-source files</code>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Local source &amp; replacement path</span>
+                <pre><code>zeile plugin check plugins/files.mr
+# In ~/.config/zeile/config.mr:
+replacements: ["file_tree": "my_files"],</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions (zeile plugin check)</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Read the open file:</strong> <code>editor.buffer_path</code>.</li>
+                  <li><strong>Read workspace information:</strong> <code>editor.list_dir</code>.</li>
+                  <li><strong>Move around the editor:</strong> <code>editor.open_file</code>, <code>editor.notify</code>.</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <pre><code>zeile plugin test plugins/files.mr --json
+# Result: 17 passed, 0 failed</code></pre>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/files.mr">Source on GitHub ↗</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-plugin-manager" class="gal-card" data-category="plugins" data-perm="write" data-source="v010" data-search="plugin_manager installed plugins themes keymaps manage catalog plugins/plugin_manager.mr">
+        <a class="gal-shot" data-lightbox href="/assets/v08/morrow.webp"><img src="/assets/v08/morrow.webp" width="1920" height="1200" loading="lazy" alt="Zeile Morrow plugin inspection and approval interface"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Plugin</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-test">9/9 tests passed</span>
+          </div>
+          <h3>Plugin Manager (<code>plugin_manager</code>)</h3>
+          <p class="gal-card-summary">Lists installed plugins, themes and keymaps inside Zeile and installs, updates or removes extensions without leaving the editor.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm">Read workspace info</span>
+            <span class="gal-perm gal-perm-write">Move around editor</span>
+            <span class="gal-perm gal-perm-write">Manage plugins</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">Space i m</code>
+            <code class="gal-cmd-chip">zeile plugin catalog</code>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Local source &amp; CLI companion</span>
+                <pre><code>zeile plugin catalog
+zeile plugin check plugins/plugin_manager.mr</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions (zeile plugin check)</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Read workspace information:</strong> <code>editor.plugins_registry_json</code>.</li>
+                  <li><strong>Move around the editor:</strong> <code>editor.set_status</code>.</li>
+                  <li><strong>Manage plugins:</strong> <code>editor.plugin_manage</code>.</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <pre><code>zeile plugin test plugins/plugin_manager.mr --json
+# Result: 9 passed, 0 failed</code></pre>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/plugin_manager.mr">Source on GitHub ↗</a>
+                <a href="/docs/#plugins">Plugin guide →</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-wrapped" class="gal-card" data-category="plugins" data-perm="read" data-source="v010" data-search="wrapped stats statistics hours languages streaks read-only canvas plugins/wrapped.mr">
+        <a class="gal-shot" data-lightbox href="/assets/screens/wrapped.webp"><img src="/assets/screens/wrapped.webp" width="1920" height="1200" loading="lazy" alt="Wrapped panel showing local coding hours, lines, saves, streak and language breakdown"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Plugin · replaceable tool</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-test">8/8 tests passed</span>
+          </div>
+          <h3>Wrapped Coding Stats (<code>wrapped</code>)</h3>
+          <p class="gal-card-summary">Local, offline summary of your coding hours, saves, streaks and top languages rendered on a Morrow canvas. Strictly read-only: changes nothing.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm">Read your usage statistics</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile --scene wrapped</code>
+            <code class="gal-cmd-chip">Space i w</code>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Try or customize locally (bundled in plugins/wrapped.mr)</span>
+                <pre><code>zeile --scene wrapped
+# Replace via ~/.config/zeile/config.mr:
+replacements: ["wrapped": "my_wrapped"],</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions (zeile plugin check)</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Read your usage statistics:</strong> <code>editor.stats_json</code> (read-only; cannot read files, move cursors or write state).</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <pre><code>zeile plugin test plugins/wrapped.mr --json
+# Result: 8 passed, 0 failed</code></pre>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/wrapped.mr">Source on GitHub ↗</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-language-tools" class="gal-card" data-category="plugins" data-perm="read" data-source="main" data-search="language_tools Language Tools packing">
+        <a class="gal-shot" data-lightbox href="/assets/workshop/packing.webp"><img src="/assets/workshop/packing.webp" width="1920" height="1200" loading="lazy" alt="A packing list with two inline diagnostics"></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Plugin</span>
+            <span class="gal-badge gal-badge-repo">Build from main</span>
+            <span class="gal-badge gal-badge-test">2 tests passed</span>
+          </div>
+          <h3>Language Tools</h3>
+          <p class="gal-card-summary">Complete item names and find two mistakes in a packing list. The plugin also supplies the outline.</p>
+          <div class="gal-perms" aria-label="Permissions"><span class="gal-perm">Read the open file</span></div>
+          <div class="gal-try-row"><code class="gal-cmd-chip">zeile --scene packing</code></div>
+          <details class="gal-details">
+            <summary>Try, check or install</summary>
+            <div class="gal-detail-body">
+              <p>Run the scene from a checkout to try the sample in memory. The last command installs a local copy.</p>
+              <pre><code>cargo run --release -p zeile-app -- --scene packing
+target/release/zeile plugin test examples/language_tools/src/language_tools.mr
+target/release/zeile plugin install ./examples/language_tools</code></pre>
+              <div class="gal-card-links"><a href="https://github.com/niklas-heer/zeile/tree/main/examples/language_tools">Source and setup ↗</a></div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-syntax-select" class="gal-card" data-category="plugins" data-perm="read" data-source="main" data-search="syntax_select Syntax Select syntax">
+        <a class="gal-shot" data-lightbox href="/assets/workshop/syntax.webp"><img src="/assets/workshop/syntax.webp" width="1920" height="1200" loading="lazy" alt="Rust source next to five selection commands"></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Plugin</span>
+            <span class="gal-badge gal-badge-repo">Build from main</span>
+            <span class="gal-badge gal-badge-test">7 tests passed</span>
+          </div>
+          <h3>Syntax Select</h3>
+          <p class="gal-card-summary">Select an expression, step to its sibling or expand to the enclosing function. Morrow reads the syntax tree Zeile already has.</p>
+          <div class="gal-perms" aria-label="Permissions"><span class="gal-perm">Read the open file</span><span class="gal-perm">Move around the editor</span></div>
+          <div class="gal-try-row"><code class="gal-cmd-chip">zeile --scene syntax</code></div>
+          <details class="gal-details">
+            <summary>Try, check or install</summary>
+            <div class="gal-detail-body">
+              <p>Run the scene from a checkout to try the sample in memory. The last command installs a local copy.</p>
+              <pre><code>cargo run --release -p zeile-app -- --scene syntax
+target/release/zeile plugin test examples/syntax_select/src/syntax_select.mr
+target/release/zeile plugin install ./examples/syntax_select</code></pre>
+              <div class="gal-card-links"><a href="https://github.com/niklas-heer/zeile/tree/main/examples/syntax_select">Source and setup ↗</a></div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-git-status" class="gal-card" data-category="workflows" data-perm="write" data-source="v010" data-search="git_status git workbench stage unstage commit diff hunk branch stash plugins/git_status.mr">
+        <a class="gal-shot" data-lightbox href="/assets/v08/git_workbench.webp"><img src="/assets/v08/git_workbench.webp" width="1920" height="1200" loading="lazy" alt="Git Workbench displaying individual diff hunks, word highlights and commit controls"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Workflow · replaceable tool</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-test">20/20 tests passed</span>
+          </div>
+          <h3>Git Status &amp; Workbench (<code>git_status</code>)</h3>
+          <p class="gal-card-summary">Inspect staged, unstaged and untracked files with word-level diff previews, stage or unstage individual hunks, and compose commits without leaving Zeile.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm">Read workspace info</span>
+            <span class="gal-perm gal-perm-write">Move around editor</span>
+            <span class="gal-perm gal-perm-write">Change git</span>
+            <span class="gal-perm gal-perm-write">Run background work</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile --scene git_workbench</code>
+            <code class="gal-cmd-chip">Space G</code>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Try or replace locally (bundled in plugins/git_status.mr)</span>
+                <pre><code>zeile --scene git_workbench
+# Fork in Zeile:
+:plugin-source git_status
+# Replace via ~/.config/zeile/config.mr:
+replacements: ["git_status": "my_git"],</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions (zeile plugin check)</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Read workspace information:</strong> <code>editor.git_status_json</code>, <code>editor.git_diff_json</code>.</li>
+                  <li><strong>Move around the editor:</strong> <code>editor.open_file</code>, <code>editor.set_status</code>.</li>
+                  <li><strong>Change git:</strong> <code>editor.git_stage</code>, <code>editor.git_unstage</code>, <code>editor.git_commit</code>.</li>
+                  <li><strong>Run background work:</strong> <code>editor.request_work</code>.</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <pre><code>zeile plugin test plugins/git_status.mr --json
+# Result: 20 passed, 0 failed</code></pre>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/git_status.mr">Source on GitHub ↗</a>
+                <a href="/docs/#git">Git &amp; reviews guide →</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-forge-reviews" class="gal-card" data-category="workflows" data-perm="write" data-source="v010" data-search="forge_reviews pull request merge request github gitlab gitea gh glab tea ci checks review plugins/forge_reviews.mr">
+        <a class="gal-shot" data-lightbox href="/assets/v08/reviews.webp"><img src="/assets/v08/reviews.webp" width="1920" height="1200" loading="lazy" alt="Forge Reviews panel showing pull request CI checks, comments and file diff"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Workflow · replaceable tool</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-test">39/39 tests passed</span>
+          </div>
+          <h3>Forge PR &amp; MR Reviews (<code>forge_reviews</code>)</h3>
+          <p class="gal-card-summary">Reviews GitHub pull requests and GitLab or Gitea merge requests through your signed-in <code>gh</code>, <code>glab</code> or <code>tea</code> CLI with CI checks, diffs and branch checkout.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm">Read PR / MR</span>
+            <span class="gal-perm gal-perm-write">Move around editor</span>
+            <span class="gal-perm gal-perm-write">Change git</span>
+            <span class="gal-perm gal-perm-write">Change PR / MR</span>
+            <span class="gal-perm gal-perm-write">Run background work</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile --scene reviews</code>
+            <code class="gal-cmd-chip">Space R</code>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Try or replace locally (bundled in plugins/forge_reviews.mr)</span>
+                <pre><code>zeile --scene reviews
+# Replace via ~/.config/zeile/config.mr:
+replacements: ["forge_reviews": "my_reviews"],</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions (zeile plugin check)</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Read pull and merge requests:</strong> <code>editor.forge_list_json</code>, <code>editor.forge_detail_json</code>.</li>
+                  <li><strong>Move around the editor:</strong> <code>editor.notify</code>.</li>
+                  <li><strong>Change git:</strong> <code>editor.forge_checkout</code>.</li>
+                  <li><strong>Change pull and merge requests:</strong> <code>editor.forge_review</code>.</li>
+                  <li><strong>Run background work:</strong> <code>editor.request_work</code>.</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <pre><code>zeile plugin test plugins/forge_reviews.mr --json
+# Result: 39 passed, 0 failed (includes 100-PR fuel budget test)</code></pre>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/forge_reviews.mr">Source on GitHub ↗</a>
+                <a href="/docs/#git">Review workflow guide →</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-agent-studio" class="gal-card" data-category="workflows" data-perm="write" data-source="v010" data-search="agent_studio agent compare threads claude codex ollama worktree providers plugins/agent_studio.mr">
+        <a class="gal-shot" data-lightbox href="/assets/v08/compare.webp"><img src="/assets/v08/compare.webp" width="1920" height="1200" loading="lazy" alt="Agent Studio comparing two coding-agent threads side by side with replies and changed files"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Workflow · replaceable tool</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-test">34/34 tests passed</span>
+          </div>
+          <h3>Agent Studio &amp; Compare (<code>agent_studio</code>)</h3>
+          <p class="gal-card-summary">Runs coding agents across separate Git worktrees using Claude Code, Codex CLI or local Ollama models, then compares replies, tool calls and changed files side by side.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm">Read agent activity</span>
+            <span class="gal-perm gal-perm-write">Move around editor</span>
+            <span class="gal-perm gal-perm-write">Switch projects</span>
+            <span class="gal-perm gal-perm-write">Control coding agents</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile --scene compare</code>
+            <code class="gal-cmd-chip">Space A</code>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Try or configure locally (bundled in plugins/agent_studio.mr)</span>
+                <pre><code>zeile --scene compare
+# Optional CLI command in ~/.config/zeile/config.mr:
+agent_command: ["claude", "-p"],</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions (zeile plugin check)</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Read coding-agent activity:</strong> <code>editor.agent_activity_json</code>, <code>editor.agent_providers_json</code>, <code>editor.agent_threads_json</code>.</li>
+                  <li><strong>Move around the editor:</strong> <code>editor.jump_to</code>, <code>editor.set_status</code>.</li>
+                  <li><strong>Switch projects:</strong> <code>editor.switch_project</code>.</li>
+                  <li><strong>Control coding agents:</strong> <code>editor.agent_control</code>.</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <pre><code>zeile plugin test plugins/agent_studio.mr --json
+# Result: 34 passed, 0 failed</code></pre>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/agent_studio.mr">Source on GitHub ↗</a>
+                <a href="/docs/#agents">Compare agents guide →</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-org-mode" class="gal-card" data-category="workflows" data-perm="write" data-source="v010" data-search="org_mode org agenda todo deadline schedule checkboxes folding outline plugins/org_mode.mr">
+        <a class="gal-shot" data-lightbox href="/assets/v08/org.webp"><img src="/assets/v08/org.webp" width="1920" height="1200" loading="lazy" alt="Org outline and project agenda shown side by side in Zeile"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Workflow · replaceable tool</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-test">27/27 tests passed</span>
+          </div>
+          <h3>Org Mode &amp; Agenda (<code>org_mode</code>)</h3>
+          <p class="gal-card-summary">Folds Org outlines, cycles TODO states and checkboxes, and builds a workspace-wide deadline and schedule agenda in Morrow.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm">Read the open file</span>
+            <span class="gal-perm">Read workspace info</span>
+            <span class="gal-perm gal-perm-write">Move around editor</span>
+            <span class="gal-perm gal-perm-write">Edit files</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile --scene org</code>
+            <code class="gal-cmd-chip">Space a</code>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Try or replace locally (bundled in plugins/org_mode.mr)</span>
+                <pre><code>zeile --scene org
+# In any .org buffer:
+:plugin-mode org_mode</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions (zeile plugin check)</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Read the open file:</strong> <code>editor.buffer_id</code>, <code>editor.buffer_path</code>, <code>editor.line_count</code>, <code>editor.cursor_line</code>, <code>editor.line_text</code>, <code>editor.line_start_byte</code>.</li>
+                  <li><strong>Read workspace information:</strong> <code>editor.org_agenda_json</code>.</li>
+                  <li><strong>Move around the editor:</strong> <code>editor.jump_to</code>, <code>editor.set_status</code>.</li>
+                  <li><strong>Edit files:</strong> <code>editor.propose_edit</code>.</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <pre><code>zeile plugin test plugins/org_mode.mr --json
+# Result: 27 passed, 0 failed</code></pre>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/org_mode.mr">Source on GitHub ↗</a>
+                <a href="/docs/#planning">Planning &amp; Org guide →</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-vault-graph" class="gal-card" data-category="workflows" data-perm="read" data-source="v010" data-search="vault_graph backlinks wikilinks tags orphan notes knowledge graph plugins/vault_graph.mr">
+        <a class="gal-shot" data-lightbox href="/assets/v08/graph.webp"><img src="/assets/v08/graph.webp" width="1920" height="1200" loading="lazy" alt="Knowledge graph showing linked Markdown notes, backlinks and topic clusters"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Workflow · replaceable tool</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-test">12/12 tests passed</span>
+          </div>
+          <h3>Vault Graph &amp; Backlinks (<code>vault_graph</code>)</h3>
+          <p class="gal-card-summary">Tracks <code>[[wikilinks]]</code>, tags, backlinks and orphan notes across your workspace and opens the interactive graph with <kbd>Space v g</kbd>.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm">Read the open file</span>
+            <span class="gal-perm">Read workspace info</span>
+            <span class="gal-perm gal-perm-write">Move around editor</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile --scene graph</code>
+            <code class="gal-cmd-chip">Space v b</code>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Try or replace locally (bundled in plugins/vault_graph.mr)</span>
+                <pre><code>zeile --scene graph
+# Replace via ~/.config/zeile/config.mr:
+replacements: ["vault_graph": "my_graph"],</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions (zeile plugin check)</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Read the open file:</strong> <code>editor.buffer_path</code>.</li>
+                  <li><strong>Read workspace information:</strong> <code>editor.vault_graph_json</code>.</li>
+                  <li><strong>Move around the editor:</strong> <code>editor.jump_to</code>, <code>editor.open_file</code>.</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <pre><code>zeile plugin test plugins/vault_graph.mr --json
+# Result: 12 passed, 0 failed</code></pre>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/vault_graph.mr">Source on GitHub ↗</a>
+                <a href="/docs/#planning">Notes &amp; graph guide →</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-terminal-panel" class="gal-card" data-category="workflows" data-perm="write" data-source="v010" data-search="terminal_panel drawer shell errors clickable test failure textprompt run plugins/terminal_panel.mr">
+        <a class="gal-shot" data-lightbox href="/assets/v08/terminal.webp"><img src="/assets/v08/terminal.webp" width="1920" height="1200" loading="lazy" alt="Zeile terminal drawer showing test failures with clickable file and line links"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Workflow · replaceable tool</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-test">14/14 tests passed</span>
+          </div>
+          <h3>Terminal Panel (<code>terminal_panel</code>)</h3>
+          <p class="gal-card-summary">Monitors the active terminal, parses file and line locations from failing tests so you can jump straight to source, and prompts for commands via <code>editor.TextPrompt</code>.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm">Read the terminal</span>
+            <span class="gal-perm gal-perm-write">Move around editor</span>
+            <span class="gal-perm gal-perm-write">Run terminal commands</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile --scene terminal</code>
+            <code class="gal-cmd-chip">Space T</code>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Try or replace locally (bundled in plugins/terminal_panel.mr)</span>
+                <pre><code>zeile --scene terminal
+# Replacing keeps the live terminal session running:
+replacements: ["terminal_panel": "my_terminal"],</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions (zeile plugin check)</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Read the terminal:</strong> <code>editor.terminal_snapshot_json</code>.</li>
+                  <li><strong>Move around the editor:</strong> <code>editor.jump_to</code>, <code>editor.set_status</code>.</li>
+                  <li><strong>Run terminal commands:</strong> <code>editor.terminal_open</code>, <code>editor.terminal_send</code>.</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <pre><code>zeile plugin test plugins/terminal_panel.mr --json
+# Result: 14 passed, 0 failed</code></pre>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/terminal_panel.mr">Source on GitHub ↗</a>
+                <a href="/docs/#editing">Terminal guide →</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-projects" class="gal-card" data-category="workflows" data-perm="write" data-source="v010" data-search="projects project_picker switcher workspace branches checkouts plugins/projects.mr">
+        <a class="gal-shot" data-lightbox href="/assets/v08/start.webp"><img src="/assets/v08/start.webp" width="1920" height="1200" loading="lazy" alt="Zeile Start Page and project workspace switcher"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Workflow · replaceable tool</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-test">8/8 tests passed</span>
+          </div>
+          <h3>Project Switcher (<code>projects</code>)</h3>
+          <p class="gal-card-summary">Lists your local Git checkouts with current branches and change counts, switching workspaces while restoring each project's splits, folds and scroll state.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm">Read workspace info</span>
+            <span class="gal-perm gal-perm-write">Move around editor</span>
+            <span class="gal-perm gal-perm-write">Switch projects</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">Space i p</code>
+            <code class="gal-cmd-chip">:plugin-source projects</code>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Local source &amp; replacement path</span>
+                <pre><code>zeile plugin check plugins/projects.mr
+# In ~/.config/zeile/config.mr:
+replacements: ["project_picker": "my_projects"],</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions (zeile plugin check)</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Read workspace information:</strong> <code>editor.projects_json</code>.</li>
+                  <li><strong>Move around the editor:</strong> <code>editor.set_status</code>.</li>
+                  <li><strong>Switch projects:</strong> <code>editor.switch_project</code>.</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <pre><code>zeile plugin test plugins/projects.mr --json
+# Result: 8 passed, 0 failed</code></pre>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/projects.mr">Source on GitHub ↗</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <!-- ==================== THEMES (4) ==================== -->
+
+      <article id="item-builtin-themes" class="gal-card" data-category="themes" data-perm="pure" data-source="v010" data-search="themes catppuccin tokyo night kanagawa gruvbox rose pine everforest solarized github ayu one flexoki nightfox nord dracula monokai oxocarbon vesper poimandres synthwave omarchy">
+        <a class="gal-shot" data-lightbox href="/assets/screens/themes.webp"><img src="/assets/screens/themes.webp" width="1920" height="1200" loading="lazy" alt="Zeile Theme Picker showing 42 built-in dark and light themes with live code previews"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Themes · 20 families</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-test">42 verified IDs</span>
+          </div>
+          <h3>42 Built-in Themes &amp; Omarchy Sync</h3>
+          <p class="gal-card-summary">Ships with 42 dark and light palettes (Catppuccin, Tokyo Night, Kanagawa, Gruvbox, Rosé Pine, Everforest, Solarized, GitHub, Ayu, Flexoki, Nord, Dracula, Vesper and more), plus automatic Omarchy desktop theme sync on Linux.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm gal-perm-pure">Pure / no editor access</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile theme list --json</code>
+            <button type="button" class="gal-try-btn" data-open-demo="theme" data-theme-pick="catppuccin-mocha">Try in Theme Lab ↑</button>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Preview without editing config</span>
+                <pre><code>zeile --scene themes
+# Inside Zeile, press Space t t to preview live (Esc cancels)</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Select in ~/.config/zeile/config.mr</span>
+                <pre><code>zeile theme list --json
+# Then set theme in ~/.config/zeile/config.mr:
+theme: "tokyo-night",</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Pure palette data:</strong> themes never access files, buffers or host calls.</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Verification</span>
+                <p>Verified via <code>zeile theme list --json</code> on v0.10.0 (42 built-in palettes across 20 families plus live Omarchy theme slot when present).</p>
+              </div>
+              <div class="gal-card-links">
+                <a href="/docs/#configuration">Settings &amp; themes guide →</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-zeile-light" class="gal-card" data-category="themes" data-perm="pure" data-source="v010" data-search="zeile light theme daylight bright high contrast built-in">
+        <a class="gal-shot" data-lightbox href="/assets/v08/light.webp"><img src="/assets/v08/light.webp" width="1920" height="1200" loading="lazy" alt="Rust source code displayed in the built-in Zeile Light theme"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Theme · light</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-test">Built-in palette</span>
+          </div>
+          <h3>Zeile Light (<code>zeile-light</code>)</h3>
+          <p class="gal-card-summary">Clean high-contrast daylight palette tuned for long reading sessions, Markdown notes and side-by-side diffs.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm gal-perm-pure">Pure / no editor access</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile --scene light</code>
+            <button type="button" class="gal-try-btn" data-open-demo="theme" data-theme-pick="zeile-light">Try in Theme Lab ↑</button>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Enable in ~/.config/zeile/config.mr</span>
+                <pre><code>theme: "zeile-light",</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Pure palette data:</strong> zero editor permissions.</li>
+                </ul>
+              </div>
+              <div class="gal-card-links">
+                <a href="/docs/#configuration">Themes guide →</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-amber-slate" class="gal-card" data-category="themes" data-perm="pure" data-source="main" data-search="amber-slate amber slate computed theme morrow mix contrast property tests presets/theme_amber_slate.mr">
+        <div class="gal-specimen gal-specimen-amber-slate" role="img" aria-label="Amber Slate theme palette specimen with #14181d background, #dde3ea foreground and #f5a623 amber accent">
+          <div class="gal-spec-top"><span>presets/theme_amber_slate.mr</span><span>amber-slate · dark</span></div>
+          <div class="gal-spec-code">const SLATE = "#14181d"
+const INK   = "#dde3ea"
+const AMBER = "#f5a623"
+bg_elevated: mix(SLATE, INK, 6)</div>
+          <div class="gal-spec-swatches" aria-hidden="true">
+            <span class="gal-spec-swatch as-1"></span>
+            <span class="gal-spec-swatch as-2"></span>
+            <span class="gal-spec-swatch as-3"></span>
+            <span class="gal-spec-swatch as-4"></span>
+            <span class="gal-spec-swatch as-5"></span>
+            <span class="gal-spec-swatch as-6"></span>
+          </div>
+        </div>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Theme · Morrow preset</span>
+            <span class="gal-badge gal-badge-repo">Repo / main</span>
+            <span class="gal-badge gal-badge-test">9/9 tests passed</span>
+          </div>
+          <h3>Amber Slate (<code>amber-slate</code>)</h3>
+          <p class="gal-card-summary">Computes every surface, border and selection color in Morrow from three anchor colors (<code>SLATE</code>, <code>INK</code>, <code>AMBER</code>), with property tests checking readability.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm gal-perm-pure">Pure / no editor access</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">~/.config/zeile/themes/amber-slate.mr</code>
+            <button type="button" class="gal-try-btn" data-open-demo="theme" data-theme-pick="amber-slate">Try in Theme Lab ↑</button>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Local install path (from Git repo; not unpacked in v0.10.0 archive)</span>
+                <pre><code>mkdir -p ~/.config/zeile/themes
+cp presets/theme_amber_slate.mr ~/.config/zeile/themes/amber-slate.mr
+# Then set theme: "amber-slate" in ~/.config/zeile/config.mr</code></pre>
+                <p>Works on Zeile 0.10.0 once copied from the repository into your local themes folder.</p>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Pure theme export:</strong> <code>pub pure fn theme() -&gt; editor.ThemeDef</code>. Evaluated with 100,000 fuel and 2 MiB limits; any <code>editor.*</code> call is rejected.</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Test status (verified via cargo test -p zeile-protocol)</span>
+                <pre><code>morrow test --lib editor=plugins/editor.mr presets/theme_amber_slate.mr
+# Result: 9 passed, 0 failed (includes 3 property tests)</code></pre>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/presets/theme_amber_slate.mr">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/presets/README.md">Presets guide ↗</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-amber-studio" class="gal-card" data-category="themes" data-perm="pure" data-source="main" data-search="amber-studio amber studio warm dark theme template starter presets/theme_example.mr zeile init theme">
+        <div class="gal-specimen gal-specimen-amber-studio" role="img" aria-label="Amber Studio theme palette specimen with #16130f background, #f2e6d4 foreground and #ffb454 amber accent">
+          <div class="gal-spec-top"><span>presets/theme_example.mr</span><span>amber-studio · dark</span></div>
+          <div class="gal-spec-code">editor.ThemeDef(
+  name: "amber-studio",
+  bg: "#16130f", accent: "#ffb454",
+)</div>
+          <div class="gal-spec-swatches" aria-hidden="true">
+            <span class="gal-spec-swatch ast-1"></span>
+            <span class="gal-spec-swatch ast-2"></span>
+            <span class="gal-spec-swatch ast-3"></span>
+            <span class="gal-spec-swatch ast-4"></span>
+            <span class="gal-spec-swatch ast-5"></span>
+            <span class="gal-spec-swatch ast-6"></span>
+          </div>
+        </div>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Theme · Morrow preset</span>
+            <span class="gal-badge gal-badge-repo">Repo / main</span>
+            <span class="gal-badge gal-badge-test">4/4 tests passed</span>
+          </div>
+          <h3>Amber Studio (<code>amber-studio</code>)</h3>
+          <p class="gal-card-summary">Warm low-glare dark palette written in the shortest static <code>ThemeDef</code> form, ideal as a starting point for custom themes or <code>zeile init theme</code>.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm gal-perm-pure">Pure / no editor access</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile init theme my-palette</code>
+            <button type="button" class="gal-try-btn" data-open-demo="theme" data-theme-pick="amber-studio">Try in Theme Lab ↑</button>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Local install path (from Git repo; or scaffold your own in v0.10.0)</span>
+                <pre><code>mkdir -p ~/.config/zeile/themes
+cp presets/theme_example.mr ~/.config/zeile/themes/amber-studio.mr
+# Or scaffold a new theme project in v0.10.0:
+zeile init theme my-palette</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Pure theme export:</strong> <code>pub pure fn theme() -&gt; editor.ThemeDef</code>. Zero editor permissions.</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Test status (verified via cargo test -p zeile-protocol)</span>
+                <pre><code>morrow test --lib editor=plugins/editor.mr presets/theme_example.mr
+# Result: 4 passed, 0 failed</code></pre>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/presets/theme_example.mr">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/presets/README.md">Presets guide ↗</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-studio-neon" class="gal-card" data-category="themes" data-perm="pure" data-source="main" data-search="studio-neon studio neon violet dark theme morrow preset main-only presets/environments/studio/themes/studio-neon.mr">
+        <div class="gal-specimen gal-specimen-studio-neon" role="img" aria-label="Studio Neon theme palette specimen with #14111f violet night background, #ece6ff text and #ff5fd2 pink accent">
+          <div class="gal-spec-top"><span>presets/environments/studio/themes/studio-neon.mr</span><span>studio-neon · dark</span></div>
+          <div class="gal-spec-code">editor.ThemeDef(
+  name: "studio-neon",
+  bg: "#14111f", accent: "#ff5fd2",
+  caret: "#5ff2ff",
+)</div>
+          <div class="gal-spec-swatches" aria-hidden="true">
+            <span class="gal-spec-swatch sn-1"></span>
+            <span class="gal-spec-swatch sn-2"></span>
+            <span class="gal-spec-swatch sn-3"></span>
+            <span class="gal-spec-swatch sn-4"></span>
+            <span class="gal-spec-swatch sn-5"></span>
+            <span class="gal-spec-swatch sn-6"></span>
+          </div>
+        </div>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Theme · Morrow preset</span>
+            <span class="gal-badge gal-badge-repo">main-only</span>
+            <span class="gal-badge gal-badge-test">Pure ThemeDef</span>
+          </div>
+          <h3>Studio Neon (<code>studio-neon</code>)</h3>
+          <p class="gal-card-summary">Deep violet night palette with bright pink and cyan accents, bundled inside the <code>main</code>-only Studio environment preset.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm gal-perm-pure">Pure / no editor access</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">~/.config/zeile/themes/studio-neon.mr</code>
+            <button type="button" class="gal-try-btn" data-open-demo="theme" data-theme-pick="studio-neon">Try in Theme Lab ↑</button>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Local install path (from main checkout)</span>
+                <pre><code>mkdir -p ~/.config/zeile/themes
+cp presets/environments/studio/themes/studio-neon.mr ~/.config/zeile/themes/
+# Set theme: "studio-neon" in ~/.config/zeile/config.mr</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Pure theme export:</strong> <code>pub pure fn theme() -&gt; editor.ThemeDef</code>. Zero editor permissions.</li>
+                </ul>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/main/presets/environments/studio/themes/studio-neon.mr">Source on main ↗</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-paper-ink" class="gal-card" data-category="themes" data-perm="pure" data-source="main" data-search="paper-ink paper ink warm light reading writing theme morrow preset main-only presets/environments/writer/themes/paper-ink.mr">
+        <div class="gal-specimen gal-specimen-paper-ink" role="img" aria-label="Paper Ink light theme palette specimen with #f7f3ea off-white paper background, #2f2a24 ink text and #9a4f2c accent">
+          <div class="gal-spec-top"><span>presets/environments/writer/themes/paper-ink.mr</span><span>paper-ink · light</span></div>
+          <div class="gal-spec-code">editor.ThemeDef(
+  name: "paper-ink", is_light: true,
+  bg: "#f7f3ea", fg: "#2f2a24",
+  accent: "#9a4f2c",
+)</div>
+          <div class="gal-spec-swatches" aria-hidden="true">
+            <span class="gal-spec-swatch pi-1"></span>
+            <span class="gal-spec-swatch pi-2"></span>
+            <span class="gal-spec-swatch pi-3"></span>
+            <span class="gal-spec-swatch pi-4"></span>
+            <span class="gal-spec-swatch pi-5"></span>
+            <span class="gal-spec-swatch pi-6"></span>
+          </div>
+        </div>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Theme · light preset</span>
+            <span class="gal-badge gal-badge-repo">main-only</span>
+            <span class="gal-badge gal-badge-test">Pure ThemeDef</span>
+          </div>
+          <h3>Paper Ink (<code>paper-ink</code>)</h3>
+          <p class="gal-card-summary">Warm off-white paper surface with soft dark ink designed for long-form prose and reading, bundled inside the <code>main</code>-only Writer environment.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm gal-perm-pure">Pure / no editor access</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">~/.config/zeile/themes/paper-ink.mr</code>
+            <button type="button" class="gal-try-btn" data-open-demo="theme" data-theme-pick="paper-ink">Try in Theme Lab ↑</button>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Local install path (from main checkout)</span>
+                <pre><code>mkdir -p ~/.config/zeile/themes
+cp presets/environments/writer/themes/paper-ink.mr ~/.config/zeile/themes/
+# Set theme: "paper-ink" in ~/.config/zeile/config.mr</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Pure theme export:</strong> <code>pub pure fn theme() -&gt; editor.ThemeDef</code>. Zero editor permissions.</li>
+                </ul>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/main/presets/environments/writer/themes/paper-ink.mr">Source on main ↗</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <!-- ==================== ENVIRONMENTS (9) ==================== -->
+
+      <article id="item-window-layout" class="gal-card" data-category="environments" data-perm="pure" data-source="v010" data-search="window layout editorlayout sidebar left bottom tabs toolbar status startup panel config.mr">
+        <a class="gal-shot" data-lightbox href="/assets/v010/layout.webp"><img src="/assets/v010/layout.webp" width="1920" height="1200" loading="lazy" alt="Zeile window layout with a left outline sidebar, top status bar and bottom tabs"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Environment</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-test">Workspace suite</span>
+          </div>
+          <h3>Window Layout (<code>EditorLayout</code>)</h3>
+          <p class="gal-card-summary">Dock the sidebar on the left or right, move tabs, status and toolbar to top, bottom or hidden, and open any plugin panel at startup from pure <code>config.mr</code>.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm gal-perm-pure">Pure / no editor access</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile --scene layout</code>
+            <button type="button" class="gal-try-btn" data-open-demo="layout">Try in Layout Lab ↑</button>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Try without editing config</span>
+                <pre><code>zeile --scene layout</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Configure in ~/.config/zeile/config.mr</span>
+                <pre><code>layout: editor.EditorLayout(
+    sidebar: editor.SidebarSide::Left,
+    status: editor.BarPosition::Top,
+    toolbar: editor.BarPosition::Bottom,
+    tabs: editor.BarPosition::Bottom,
+    sidebar_width: 280,
+    sidebar_panel: "outline",
+),</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions &amp; safety</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Pure config:</strong> out-of-range values fail to compile and leave your previous layout active.</li>
+                </ul>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/layout.md">Layout guide ↗</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-keymap-homes" class="gal-card" data-category="environments" data-perm="pure" data-source="v010" data-search="keymap homes helix neovim emacs doom vscode zed shortcuts presets keybindings">
+        <a class="gal-shot" data-lightbox href="/assets/v08/start.webp"><img src="/assets/v08/start.webp" width="1920" height="1200" loading="lazy" alt="Zeile Start Page with six keymap homes: Helix, Neovim, Emacs, Doom Emacs, VS Code and Zed"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Environment · 6 homes</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-test">23/23 tests passed</span>
+          </div>
+          <h3>Six Keymap Homes</h3>
+          <p class="gal-card-summary">Switch between Helix (default), Neovim, Emacs, Doom Emacs, VS Code and Zed keybindings written as pure Morrow maps. Your own bindings layer cleanly on top.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm gal-perm-pure">Pure / no editor access</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile --scene start</code>
+            <code class="gal-cmd-chip">Space t k</code>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Switch live or persist in ~/.config/zeile/config.mr</span>
+                <pre><code># Live inside Zeile:
+:keymap neovim
+# Or persist in ~/.config/zeile/config.mr:
+keymap: "vscode",</code></pre>
+                <p>Compiled into v0.10.0. Readable Morrow sources live in <code>presets/keymap_*.mr</code> in the Git repository (Helix 14, Neovim 37, Emacs 42, Doom 43, VS Code 50, Zed 54 bindings).</p>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Pure keymap export:</strong> <code>pub pure fn keybindings() -&gt; Map&lt;String, String&gt;</code>. Zero host calls.</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Test status (verified via cargo test -p zeile-protocol)</span>
+                <pre><code>cargo test -p zeile-protocol
+# 23/23 Morrow tests passing across all 6 keymap presets</code></pre>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/tree/v0.10.0/presets">Keymap sources ↗</a>
+                <a href="/docs/#editing">Keymaps guide →</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-config-studio" class="gal-card" data-category="environments" data-perm="pure" data-source="v010" data-search="config studio settings font ligatures default_config.mr config.mr range contracts">
+        <a class="gal-shot" data-lightbox href="/assets/v08/settings.webp"><img src="/assets/v08/settings.webp" width="1920" height="1200" loading="lazy" alt="Zeile Settings and Config Studio showing font search, text size and ligature previews"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Environment</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-test">3/3 tests passed</span>
+          </div>
+          <h3>Config Studio &amp; Pure <code>config.mr</code></h3>
+          <p class="gal-card-summary">Configure fonts, ligatures, tab width, plugins and tool replacements visually (<kbd>Space ,</kbd>) or in pure Morrow with compile-time range contracts on numeric settings.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm gal-perm-pure">Pure / no editor access</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile init config</code>
+            <code class="gal-cmd-chip">Space ,</code>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Create or inspect local config</span>
+                <pre><code>zeile init config
+# Linux: ~/.config/zeile/config.mr
+# macOS: ~/Library/Application Support/zeile/config.mr</code></pre>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions &amp; compile-time ranges</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Pure configuration:</strong> <code>export_reaches</code> must be empty. Enforces <code>font_size</code> (10-28), <code>line_height_pct</code> (115-200), <code>tab_width</code> (1-16), <code>zen_width</code> (400-1600) and <code>whichkey_delay_ms</code> (0-5000).</li>
+                </ul>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Test status (verified via cargo test -p zeile-protocol)</span>
+                <pre><code>cargo test -p zeile-protocol
+# plugins/default_config.mr: 3 passed, 0 failed</code></pre>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/default_config.mr">default_config.mr ↗</a>
+                <a href="/docs/#configuration">Settings guide →</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-shared-modules" class="gal-card" data-category="environments" data-perm="pure" data-source="v010" data-search="shared modules import shared compact zen chrome modules folder ~/.config/zeile/modules">
+        <a class="gal-shot" data-lightbox href="/assets/v08/compact.webp"><img src="/assets/v08/compact.webp" width="1920" height="1200" loading="lazy" alt="Compact chrome view in Zeile with active symbol beside tabs"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Environment</span>
+            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-test">Workspace suite</span>
+          </div>
+          <h3>Shared Modules &amp; Compact / Zen Modes</h3>
+          <p class="gal-card-summary">Share reusable Morrow helpers across plugins and config with <code>import shared.&lt;name&gt;</code>, and pair with compact tabs (<kbd>Space t d</kbd>) or centered Zen writing (<kbd>Space z</kbd>).</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm gal-perm-pure">Traced into caller permissions</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile --scene compact</code>
+            <code class="gal-cmd-chip">zeile --scene zen</code>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Local module path (v0.10.0)</span>
+                <pre><code>mkdir -p ~/.config/zeile/modules
+# Save helpers to ~/.config/zeile/modules/helpers.mr
+# Then in a plugin or config.mr:
+import shared.helpers</code></pre>
+                <p>Note: <code>zeile plugin pack</code> refuses plugins that import <code>shared.*</code> so offline bundles stay self-contained.</p>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Compile-time tracing:</strong> any <code>editor.*</code> call inside a shared module is traced into the calling plugin's permission report. <code>config.mr</code> may import only pure modules.</li>
+                </ul>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/modules.md">Shared modules guide ↗</a>
+                <a href="/docs/#editing">Compact &amp; Zen guide →</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+      <article id="item-env-engineer" class="gal-card" data-category="environments" data-perm="write" data-source="main" data-search="engineer environment preset helix tokyo-night structural_editing diagnostics dev_stats zeile env main-only presets/environments/engineer">
+        <a class="gal-shot" data-lightbox href="/assets/v010/structural.webp"><img src="/assets/v010/structural.webp" width="1920" height="1200" loading="lazy" alt="Zeile code workbench with Structural Editing and keyboard-first tooling"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Environment preset</span>
+            <span class="gal-badge gal-badge-repo">main-only (unreleased)</span>
+            <span class="gal-badge gal-badge-test">Pure config.mr</span>
+          </div>
+          <h3>Engineer Environment</h3>
+          <p class="gal-card-summary">Dense keyboard-first code workbench: Helix keys, <code>tokyo-night</code>, relative line numbers, ligatures, <code>dev_stats</code>, diagnostics docked right and <code>structural_editing</code>.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm gal-perm-write">Structural Editing requests file edits</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile env launch engineer</code>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Try in a separate profile on main</span>
+                <pre><code>zeile env preview engineer
+zeile env launch engineer</code></pre>
+                <p>Source path: <code>presets/environments/engineer/config.mr</code>. <code>zeile env</code> commands and <code>.zeile-env.json</code> bundles are unreleased <code>main</code>-only features.</p>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions &amp; isolation</span>
+                <ul class="gal-perm-list">
+                  <li>Structural Editing needs your approval to edit files. Check its permissions with <code>zeile env preview engineer</code>.</li>
+                  <li><strong>Pure configuration:</strong> bundles exclude plugin approvals and sessions. Review the source for secrets before you share it. Launching runs in an isolated profile under <code>~/.config/zeile/environments/engineer/</code>.</li>
+                </ul>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/main/docs/environments.md#keep-an-environment">Switch and roll back ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/tree/main/presets/environments/engineer">Source on main ↗</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-env-minimal" class="gal-card" data-category="environments" data-perm="pure" data-source="main" data-search="minimal environment preset neovim nord hidden toolbar tabs breadcrumb minimal_chrome zeile env main-only presets/environments/minimal">
+        <a class="gal-shot" data-lightbox href="/assets/v08/compact.webp"><img src="/assets/v08/compact.webp" width="1920" height="1200" loading="lazy" alt="Minimal distraction-free Zeile editor view"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Environment preset</span>
+            <span class="gal-badge gal-badge-repo">main-only (unreleased)</span>
+            <span class="gal-badge gal-badge-test">Pure config.mr</span>
+          </div>
+          <h3>Minimal Environment</h3>
+          <p class="gal-card-summary">Stripped-down Neovim setup on <code>nord</code> with toolbar, tabs, breadcrumb and rail switcher hidden, quiet caret motion and only three core plugins (<code>files</code>, <code>buffers</code>, <code>editing</code>).</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm gal-perm-pure">Pure config</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile env launch minimal</code>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Try in a separate profile on main</span>
+                <pre><code>zeile env preview minimal
+zeile env launch minimal</code></pre>
+                <p>Source path: <code>presets/environments/minimal/config.mr</code>.</p>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Pure configuration:</strong> zero host calls in <code>config.mr</code>.</li>
+                </ul>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/main/docs/environments.md#keep-an-environment">Switch and roll back ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/tree/main/presets/environments/minimal">Source on main ↗</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-env-research" class="gal-card" data-category="environments" data-perm="write" data-source="main" data-search="research environment preset emacs flexoki-light vault_graph org_mode task_board shared module research_keys zeile env main-only presets/environments/research">
+        <a class="gal-shot" data-lightbox href="/assets/v08/graph.webp"><img src="/assets/v08/graph.webp" width="1920" height="1200" loading="lazy" alt="Zeile knowledge graph and linked Markdown research workspace"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Environment preset</span>
+            <span class="gal-badge gal-badge-repo">main-only (unreleased)</span>
+            <span class="gal-badge gal-badge-test">Pure config + module</span>
+          </div>
+          <h3>Research Environment</h3>
+          <p class="gal-card-summary">Notes, links and synthesis setup: Emacs keys with a shared <code>C-c</code> module (<code>shared.research_keys</code>), <code>flexoki-light</code>, rich Markdown, <code>vault_graph</code>, <code>org_mode</code> and <code>task_board</code>.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm gal-perm-write">Task Board requests file edits</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile env launch research</code>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Try in a separate profile on main</span>
+                <pre><code>zeile env preview research
+zeile env launch research</code></pre>
+                <p>Source path: <code>presets/environments/research/</code>.</p>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions</span>
+                <ul class="gal-perm-list">
+                  <li>Task Board needs your approval to edit files. Check its permissions with <code>zeile env preview research</code>.</li>
+                  <li><strong>Pure config &amp; module:</strong> both <code>config.mr</code> and <code>modules/research_keys.mr</code> are statically verified pure.</li>
+                </ul>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/main/docs/environments.md#keep-an-environment">Switch and roll back ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/tree/main/presets/environments/research">Source on main ↗</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-env-studio" class="gal-card" data-category="environments" data-perm="pure" data-source="main" data-search="studio environment preset zed studio-neon drawing bottom dock sidebar zeile env main-only presets/environments/studio">
+        <a class="gal-shot" data-lightbox href="/assets/v010/drawing.webp"><img src="/assets/v010/drawing.webp" width="1920" height="1200" loading="lazy" alt="Zeile vector drawing canvas used in the Studio environment"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Environment preset</span>
+            <span class="gal-badge gal-badge-repo">main-only (unreleased)</span>
+            <span class="gal-badge gal-badge-test">Pure config + theme</span>
+          </div>
+          <h3>Studio Environment</h3>
+          <p class="gal-card-summary">Creative coding workspace: Zed keys, custom <code>studio-neon</code> theme, gliding caret and the <code>drawing</code> plugin docked in a bottom strip (<code>SidebarSide::Bottom</code>, <code>main</code>-only docking).</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm gal-perm-pure">Pure config + theme</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile env launch studio</code>
+            <button type="button" class="gal-try-btn" data-open-demo="theme" data-theme-pick="studio-neon">Preview theme ↑</button>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Try in a separate profile on main</span>
+                <pre><code>zeile env preview studio
+zeile env launch studio</code></pre>
+                <p>Source path: <code>presets/environments/studio/</code>. Uses <code>SidebarSide::Bottom</code> docking which is unreleased on <code>main</code>.</p>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions</span>
+                <ul class="gal-perm-list">
+                  <li><strong>Pure config &amp; theme:</strong> zero host calls in <code>config.mr</code>, <code>studio-neon.mr</code> and the docked <code>drawing</code> plugin.</li>
+                </ul>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/main/docs/environments.md#keep-an-environment">Switch and roll back ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/tree/main/presets/environments/studio">Source on main ↗</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+
+      <article id="item-env-writer" class="gal-card" data-category="environments" data-perm="write" data-source="main" data-search="writer environment preset vscode paper-ink prose pulse outline zen_width zeile env main-only presets/environments/writer">
+        <a class="gal-shot" data-lightbox href="/assets/v08/light.webp"><img src="/assets/v08/light.webp" width="1920" height="1200" loading="lazy" alt="Calm light reading and writing layout in Zeile"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
+        <div class="gal-card-body">
+          <div class="gal-badges">
+            <span class="gal-badge">Environment preset</span>
+            <span class="gal-badge gal-badge-repo">main-only (unreleased)</span>
+            <span class="gal-badge gal-badge-test">Pure config + theme</span>
+          </div>
+          <h3>Writer Environment</h3>
+          <p class="gal-card-summary">Calm paper-like workspace for long-form prose: VS Code keys, custom <code>paper-ink</code> light theme, 17 pt type with 175% line height, no line numbers, left outline and <code>pulse</code> tracker.</p>
+          <div class="gal-perms" aria-label="Permissions">
+            <span class="gal-perm gal-perm-write">Pulse requests file edits</span>
+          </div>
+          <div class="gal-try-row">
+            <code class="gal-cmd-chip">zeile env launch writer</code>
+            <button type="button" class="gal-try-btn" data-open-demo="theme" data-theme-pick="paper-ink">Preview theme ↑</button>
+          </div>
+          <details class="gal-details">
+            <summary>Install path, permissions &amp; tests</summary>
+            <div class="gal-detail-body">
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Try in a separate profile on main</span>
+                <pre><code>zeile env preview writer
+zeile env launch writer</code></pre>
+                <p>Source path: <code>presets/environments/writer/</code>.</p>
+              </div>
+              <div class="gal-detail-block">
+                <span class="gal-detail-label">Permissions</span>
+                <ul class="gal-perm-list">
+                  <li>Pulse needs your approval to edit files. Check its permissions with <code>zeile env preview writer</code>.</li>
+                  <li><strong>Pure config &amp; theme:</strong> <code>config.mr</code> and <code>paper-ink.mr</code> make zero host calls.</li>
+                </ul>
+              </div>
+              <div class="gal-card-links">
+                <a href="https://github.com/niklas-heer/zeile/blob/main/docs/environments.md#keep-an-environment">Switch and roll back ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/tree/main/presets/environments/writer">Source on main ↗</a>
+              </div>
+            </div>
+          </details>
+        </div>
+      </article>
+    </div>
+
+    <div id="gallery-empty" class="gal-empty" role="status" hidden>
+      <h3>No matching gallery entries</h3>
+      <p>Try a broader keyword or clear the active category, permission and availability filters.</p>
+      <button type="button" id="gallery-empty-reset" class="btn">Show all 41 entries</button>
+    </div>
+  </section>
+
+  <section id="contribute" class="band">
+    <div class="wrap gal-contrib-wrap">
+      <div class="kicker">Community contributions</div>
+      <h2>Share your plugin, theme or interactive document</h2>
+      <p>Zeile plugins and themes are plain Morrow files with explicit manifests, mocked tests and deterministic offline bundles. Follow these four steps to prepare an entry for the Gallery.</p>
+
+      <div class="gal-contrib-grid">
+        <div class="gal-step">
+          <span class="gal-step-num">01 · SCAFFOLD</span>
+          <h3>Start from a manifest</h3>
+          <p>Create a project with <code>zeile-plugin.toml</code> and an entry <code>.mr</code> file. Built-in plugin names stay reserved.</p>
+          <pre><code>zeile init plugin my_tool
+# Or for a pure theme:
+zeile init theme my-palette</code></pre>
+        </div>
+
+        <div class="gal-step">
+          <span class="gal-step-num">02 · VERIFY</span>
+          <h3>Check permissions &amp; tests</h3>
+          <p>Add <code>pure</code> and <code>uses [...]</code> bounds, mock host calls in inline <code>test</code> blocks, and confirm both commands pass.</p>
+          <pre><code>zeile plugin check src/my_tool.mr
+zeile plugin test src/my_tool.mr --json</code></pre>
+        </div>
+
+        <div class="gal-step">
+          <span class="gal-step-num">03 · PACKAGE</span>
+          <h3>Pack or publish to Git</h3>
+          <p>Make your entry self-contained (no <code>shared.*</code> imports) and run <code>plugin pack</code> to check for accidental secrets and compute a deterministic SHA-256.</p>
+          <pre><code>zeile plugin pack .
+zeile --snap preview.png --size 1280x800</code></pre>
+        </div>
+
+        <div class="gal-step">
+          <span class="gal-step-num">04 · SUBMIT</span>
+          <h3>Open an issue or PR</h3>
+          <p>Share your Git repository URL, license, <code>plugin check</code> permissions, <code>plugin test --json</code> output and screenshot in <code>niklas-heer/zeile</code>.</p>
+          <pre><code># Users install directly today:
+zeile plugin install owner/repo
+zeile plugin install ./tool.zeile-bundle.json</code></pre>
+        </div>
+      </div>
+
+      <div class="gal-boundary" aria-label="Release accuracy: Zeile 0.10.0 versus main-only">
+        <div>
+          <h3>What works in Zeile 0.10.0 today</h3>
+          <ul>
+            <li>Local folder installs (<code>zeile plugin install ./examples/pulse</code>) and Git repository installs (<code>zeile plugin install &lt;owner&gt;/&lt;repo&gt;</code>).</li>
+            <li>Deterministic offline bundles (<code>zeile plugin pack</code> and <code>zeile plugin install ./file.zeile-bundle.json</code>) with built-in secret and checksum checks.</li>
+            <li>Local discovery with <code>zeile plugin catalog</code> across your workspace and the four bundled examples.</li>
+            <li>User themes copied to <code>~/.config/zeile/themes/&lt;name&gt;.mr</code> (macOS: <code>~/Library/Application Support/zeile/themes/</code>) and shared modules in <code>~/.config/zeile/modules/</code>.</li>
+          </ul>
+        </div>
+        <div>
+          <h3>Unreleased <code>main</code>-only features (not in v0.10.0 archives)</h3>
+          <ul>
+            <li><strong>Shareable environments (<code>zeile env</code>):</strong> <code>presets/environments/</code> (Engineer, Minimal, Research, Studio, Writer), <code>zeile env launch|switch|rollback|export|import</code>, <code>.zeile-env.json</code> bundles and <code>SidebarSide::Bottom</code> docking are unreleased <code>main</code>-only work.</li>
+            <li>Build from <code>main</code> for the <a href="https://github.com/niklas-heer/zeile/blob/main/docs/workshop.md">Morrow workshop</a>, six new example scenes, draggable drawings and syntax queries.</li>
+            <li><strong>Repository-only theme presets:</strong> <code>presets/theme_amber_slate.mr</code> and <code>presets/theme_example.mr</code> live in the Git repository rather than inside the extracted <code>v0.10.0</code> archives. Copy them to <code>~/.config/zeile/themes/</code> to use them on <code>0.10.0</code>.</li>
+            <li><strong>No hosted gallery server:</strong> there is no remote registry API in <code>0.10.0</code>. Submissions are reviewed on GitHub and installed locally, and Zeile always compiles installed <code>.mr</code> sources locally before prompting for permissions.</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="gal-contrib-actions">
+        <a class="btn primary" href="https://github.com/niklas-heer/zeile/issues/new">Submit a Gallery listing ↗</a>
+        <a class="btn" href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/sharing.md">Read sharing &amp; bundle guide ↗</a>
+        <a class="more" href="/docs/#plugins">Plugin authoring docs →</a>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer><div class="wrap"><span>Zeile by <a href="https://nheer.com">Niklas Heer</a></span><a href="/gallery/">Gallery</a><a href="/docs/">Documentation</a><a href="https://github.com/niklas-heer/zeile/releases">Releases</a><a href="https://github.com/niklas-heer/zeile/issues">Report an issue</a><a href="https://github.com/niklas-heer/zeile/blob/main/LICENSE">MIT license</a></div></footer>
+<dialog id="gallery-lightbox" aria-label="Expanded screenshot"><button type="button" aria-label="Close screenshot">×</button><img alt=""></dialog>
+</body>
+</html>

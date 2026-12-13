@@ -1,6 +1,7 @@
 """Check static links, demo assets and release URLs without a network connection."""
 
 import re
+from collections import Counter
 import tomllib
 from html.parser import HTMLParser
 from pathlib import Path
@@ -22,11 +23,18 @@ class Page(HTMLParser):
         super().__init__()
         self.ids = set()
         self.links = []
+        self.cards = []
+        self.filters = {}
         self.feed(path.read_text())
         self.close()
 
     def handle_starttag(self, tag, attrs):
         values = dict(attrs)
+        if "gal-card" in values.get("class", "").split():
+            self.cards.append(values)
+        for key in ("category", "perm", "source"):
+            if option := values.get(f"data-filter-{key}"):
+                self.filters.setdefault(key, set()).add(option)
         if key := values.get("id"):
             assert key not in self.ids, f"Duplicate id {key}"
             self.ids.add(key)
@@ -58,8 +66,24 @@ pages = {path: Page(path) for path in PUBLIC.rglob("*.html")}
 for path, page in pages.items():
     for target in page.links:
         check_link(str(path.relative_to(PUBLIC)), target)
-for target in re.findall(r"url\(([^)]+)\)", (PUBLIC / "style.css").read_text()):
-    check_link("style.css", target)
+for css in PUBLIC.rglob("*.css"):
+    for target in re.findall(r"url\(([^)]+)\)", css.read_text()):
+        check_link(str(css.relative_to(PUBLIC)), target.strip("'\""))
+
+gallery_path = PUBLIC / "gallery/index.html"
+gallery = pages[gallery_path]
+for field in ("category", "perm", "source"):
+    options = {card[f"data-{field}"] for card in gallery.cards}
+    assert options | {"all"} == gallery.filters[field], f"Gallery filters disagree with cards for {field}"
+counts = Counter(card["data-category"] for card in gallery.cards)
+counts["all"] = len(gallery.cards)
+html = gallery_path.read_text()
+labels = dict(re.findall(r'data-filter-category="([^"]+)"[^>]*>[^<]*<span>(\d+)</span>', html))
+assert labels == {name: str(n) for name, n in counts.items()}, "Update the gallery category counts"
+assert f"Browse {len(gallery.cards)} entries" in html, "Update the gallery entry count"
+for target in gallery.links:
+    if local := re.match(r"https://github.com/niklas-heer/zeile/(?:tree|blob)/main/([^?#]+)", target):
+        assert (ROOT / local[1]).exists(), f"Missing gallery source for {target}"
 guides = [
     "README.md", f"docs/releases/{TAG}.md", "plugins/README.md",
     *[str(p.relative_to(ROOT)) for p in (ROOT / "docs").glob("*.md")],

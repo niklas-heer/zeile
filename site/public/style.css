@@ -690,11 +690,11 @@ article + * { min-width: 0 }
 @media (min-width: 821px) { #description { display: none } }
 
 @media (max-width: 570px) {
-  .bar { height: 66px; gap: 16px; font-size: 14px }
-  nav { gap: 14px }
-  .brand { font-size: 23px; gap: 7px }
-  .mark { width: 29px; height: 29px; border-radius: 7px; font-size: 23px; line-height: 24px }
-  .github { font-size: 0; gap: 0; padding-left: 14px }
+  .bar { height: 66px; gap: 12px; font-size: 13.5px }
+  nav { gap: 11px }
+  .brand { font-size: 22px; gap: 7px }
+  .mark { width: 28px; height: 28px; border-radius: 7px; font-size: 22px; line-height: 23px }
+  .github { font-size: 0; gap: 0; padding-left: 11px }
   .github svg { width: 21px; height: 21px }
   .hero-stack { padding-block: 30px 42px; gap: 26px }
   .release { margin-bottom: 14px }

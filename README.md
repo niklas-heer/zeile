@@ -4,6 +4,20 @@
 
 [Design a plugin in your browser](https://zeile.nheer.com/#studio) · [What’s new in 0.10.0](docs/releases/v0.10.0.md) · [Downloads](https://github.com/niklas-heer/zeile/releases) · [Read the docs](https://zeile.nheer.com/docs/)
 
+## Try the development build
+
+Make the buffer switcher show only unsaved files. You can try the change against four sample files before you install anything. From a checkout of `main`, run
+
+```sh
+cargo run --release -p zeile-app -- --scene workshop
+```
+
+[![Zeile showing the Morrow source for the buffer switcher and its live preview](site/public/assets/workshop/workshop.webp)](docs/workshop.md)
+
+Choose **Only unsaved files**, then **Try picker**. The list shrinks to `notes.md` and `week.pulse`. The [workshop guide](docs/workshop.md) shows how to keep your version or go back to the original.
+
+You can also [inspect a control](docs/inspect.md), [edit a CSV through a dashboard](docs/documents.md), [select code by its syntax](docs/syntax-queries.md) or [try a writing environment](docs/environments.md). The [gallery](site/public/gallery/index.html) marks which tools already ship in 0.10.0.
+
 ## Give a file its own interface
 
 [![Three weekly trackers drawn from plain text with the Pulse plugin](site/public/assets/v010/pulse.webp)](examples/pulse/)
