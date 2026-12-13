@@ -20,7 +20,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "MIT"
 
@@ -64,8 +64,8 @@ tree-sitter-bash = "0.25"
 tree-sitter-c = "0.24"
 tree-sitter-go = "0.25"
 
-# Morrow scripting & config runtime (v0.9.0: deterministic profiler, sealed checkpoints, capability contracts)
-morrow = { git = "https://github.com/morrow-lang/morrow", rev = "062f71811591ea2893951dda3de7a55d82df0113", default-features = false, features = ["compiler", "std-core", "std-json", "analysis", "debug", "snapshot"] }
+# Morrow scripting & config runtime (v1.0.0: refined types, host policies, contracts, impact, forkable replay, symbolic explore, profiler, sealed checkpoints)
+morrow = { git = "https://github.com/morrow-lang/morrow", rev = "f2c1995a07e23d11c26b3ceeebeb02a98b3e5f78", default-features = false, features = ["compiler", "std-core", "std-json", "analysis", "debug", "snapshot", "symbolic"] }
 
 # Anomaly Rune UI (strictly isolated inside zeile-ui-rune and zeile-app)
 rune = { git = "https://github.com/anomalyco/rune", rev = "6a7cb4fadafb212e16aca94369f8abea8066b036", features = ["tooling"] }

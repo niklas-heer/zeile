@@ -8,7 +8,7 @@ without side effects.
 ## Keymap homes
 
 A keymap home is a full set of key bindings in the style of one editor. Each file
-exports `pub fn keybindings() -> Map<String, String>`, which maps a key sequence to a
+exports `pub pure fn keybindings() -> Map<String, String>`, which maps a key sequence to a
 command name or to `plugin.NAME`.
 
 | Home | `keymap` value | Style |
@@ -43,7 +43,7 @@ optional prefix such as `insert:` limits a binding to one mode.
 
 ## Themes
 
-A theme file exports `pub fn theme() -> editor.ThemeDef`: a name, a light or dark flag,
+A theme file exports `pub pure fn theme() -> editor.ThemeDef`: a name, a light or dark flag,
 and 16 colors as `#RRGGBB` strings. A color you leave out keeps Zeile's default.
 
 | File | Theme name | What it shows |

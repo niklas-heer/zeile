@@ -2,7 +2,7 @@
 ///
 /// Zeile starts in Insert mode. Escape clears a selection and keeps typing available.
 /// Ctrl+J opens the terminal and Ctrl+K followed by an arrow splits the editor.
-pub fn keybindings() -> Map<String, String> {
+pub pure fn keybindings() -> Map<String, String> {
     let shortcuts = [
         "C-p": "open_file_picker",
         "C-S-p": "open_command_palette",

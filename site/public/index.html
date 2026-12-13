@@ -455,7 +455,7 @@
       <a class="brand" href="/">
         <img src="/assets/brand/zeile.svg" alt="Zeile icon" />
         <span>Zeile</span>
-        <span class="brand-ver">v0.6.0</span>
+        <span class="brand-ver">v0.7.0</span>
       </a>
       <nav class="nav-links" aria-label="Primary">
         <a href="#workbench">Workbench</a>
@@ -515,7 +515,7 @@
             </div>
             <div class="fact-box">
               <div class="fact-num">12</div>
-              <div class="fact-label">Built-in plugins powered by Morrow v0.9 (profiler + sealed state)</div>
+              <div class="fact-label">Built-in plugins on Morrow 1.0 (refined types, impact, time-travel)</div>
             </div>
           </div>
         </div>
@@ -559,6 +559,7 @@
           <button class="gallery-tab" role="tab" aria-selected="false" data-shot="graph">Vault Graph <kbd>space v g</kbd></button>
           <button class="gallery-tab" role="tab" aria-selected="false" data-shot="terminal">Terminal <kbd>space T</kbd></button>
           <button class="gallery-tab" role="tab" aria-selected="false" data-shot="agent">Agent Studio <kbd>space A</kbd></button>
+          <button class="gallery-tab" role="tab" aria-selected="false" data-shot="time_travel">Morrow 1.0 Replay <kbd>space h d</kbd></button>
           <button class="gallery-tab" role="tab" aria-selected="false" data-shot="wrapped">Zeile Wrapped <kbd>space W</kbd></button>
         </div>
 
@@ -622,8 +623,8 @@
     <section id="morrow">
       <div class="wrap">
         <div class="section-head">
-          <h2>Dogfooded in Morrow</h2>
-          <p>All 12 built-in plugins live as readable, unit-tested Morrow source at the root of the repository, running over the exact same capability-checked editor.mr ABI available to users.</p>
+          <h2>Dogfooded in Morrow 1.0</h2>
+          <p>All 12 built-in plugins live as readable, contract-verified Morrow 1.0 source at the root of the repository with refined <code>where</code> types, <code>else</code> host policies, explicit <code>pure</code> and <code>uses [...]</code> ceilings, offline behavioral impact analysis, and forkable time-travel replay.</p>
         </div>
 
         <div class="plugin-grid">
@@ -767,6 +768,11 @@
         src: "/assets/screens/agent.webp",
         alt: "Zeile T3 Code-style Multi-Provider Agent Studio",
         caption: "<strong>Agent Studio (space A):</strong> Multi-project threads, git worktree isolation, 9 TOS-safe official providers, streaming tool calls, and inline approvals."
+      },
+      time_travel: {
+        src: "/assets/screens/time_travel.webp",
+        alt: "Zeile Morrow 1.0 Inspector Time-Travel Replay and Regression Test Generation",
+        caption: "<strong>Morrow 1.0 Inspector (space h d):</strong> Rewind recorded plugin runs, fork what-if host replies offline, export .mr regression tests, and inspect fuel hotspots."
       },
       wrapped: {
         src: "/assets/screens/wrapped.webp",

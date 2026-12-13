@@ -30,19 +30,19 @@ record WrapState {
 
 // --- State ------------------------------------------------------------------------------
 
-fn is_period(p: String) -> Bool {
+pure fn is_period(p: String) -> Bool {
     p == "week" || p == "month" || p == "quarter" || p == "year" || p == "all"
 }
 
-fn default_state() -> WrapState {
+pure fn default_state() -> WrapState {
     WrapState(period: "week")
 }
 
-fn encode(st: WrapState) -> editor.StateEnvelope {
+pure fn encode(st: WrapState) -> editor.StateEnvelope {
     editor.StateEnvelope(version: 1, json: st.to_json())
 }
 
-fn decode(env: editor.StateEnvelope) -> WrapState {
+pure fn decode(env: editor.StateEnvelope) -> WrapState {
     let parsed: Result<WrapState, String> = env.json.parse_json()
     match parsed {
         Ok(st) => if is_period(st.period) { st } else { default_state() },
@@ -50,11 +50,13 @@ fn decode(env: editor.StateEnvelope) -> WrapState {
     }
 }
 
-pub fn init() -> editor.StateEnvelope {
+pub pure fn init() -> editor.StateEnvelope ensures result.version == 1 {
     encode(default_state())
 }
 
-pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope
+    ensures result.version == 1
+{
     let st = decode(state)
     match ev {
         editor.Event::Action(a) => {
@@ -71,7 +73,7 @@ pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnve
 
 // --- Data -------------------------------------------------------------------------------
 
-fn empty_stats(period: String) -> editor.StatsInfo {
+pure fn empty_stats(period: String) -> editor.StatsInfo {
     editor.StatsInfo(
         period: period,
         minutes: 0,
@@ -88,7 +90,7 @@ fn empty_stats(period: String) -> editor.StatsInfo {
     )
 }
 
-fn host_stats(period: String) -> editor.StatsInfo {
+fn host_stats(period: String) -> editor.StatsInfo uses [editor.stats_json] {
     let raw = editor.stats_json(period)
     if raw.trim().is_empty() {
         return empty_stats(period)
@@ -100,7 +102,7 @@ fn host_stats(period: String) -> editor.StatsInfo {
 // --- Formatting -------------------------------------------------------------------------
 
 /// `135` -> `"2h 15m"`, `40` -> `"40m"`.
-fn duration(minutes: Int) -> String {
+pure fn duration(minutes: Int) -> String {
     let m = minutes.max(0)
     if m < 60 {
         return m.to_string() + "m"
@@ -110,13 +112,13 @@ fn duration(minutes: Int) -> String {
 
 /// Whole hours for a metric tile: `25560` -> `"426h"`, `45` -> `"45m"`. Tiles are narrow,
 /// so the minutes past the hour are dropped; the hero card and rankings keep full detail.
-fn hours_tile(minutes: Int) -> String {
+pure fn hours_tile(minutes: Int) -> String {
     let m = minutes.max(0)
     if m < 60 { m.to_string() + "m" } else { (m / 60).to_string() + "h" }
 }
 
 /// `950` -> `"950"`, `18400` -> `"18.4k"`, `2500000` -> `"2.5M"`.
-fn compact(n: Int) -> String {
+pure fn compact(n: Int) -> String {
     let v = n.max(0)
     if v < 1000 {
         v.to_string()
@@ -127,18 +129,18 @@ fn compact(n: Int) -> String {
     }
 }
 
-fn tenths(v: Int, unit: Int) -> String {
+pure fn tenths(v: Int, unit: Int) -> String {
     let t = v * 10 / unit
     let whole = (t / 10).to_string()
     if t % 10 == 0 { whole } else { whole + "." + (t % 10).to_string() }
 }
 
-fn plural(n: Int, one: String, many: String) -> String {
+pure fn plural(n: Int, one: String, many: String) -> String {
     n.to_string() + " " + if n == 1 { one } else { many }
 }
 
 /// Short labels so all five period tabs fit a narrow panel without truncation.
-fn tab_label(p: String) -> String {
+pure fn tab_label(p: String) -> String {
     match p {
         "month" => "Month",
         "quarter" => "Qtr",
@@ -148,7 +150,7 @@ fn tab_label(p: String) -> String {
     }
 }
 
-fn period_label(p: String) -> String {
+pure fn period_label(p: String) -> String {
     match p {
         "month" => "Month",
         "quarter" => "Quarter",
@@ -158,7 +160,7 @@ fn period_label(p: String) -> String {
     }
 }
 
-fn period_phrase(p: String) -> String {
+pure fn period_phrase(p: String) -> String {
     match p {
         "month" => "this month",
         "quarter" => "this quarter",
@@ -168,27 +170,27 @@ fn period_phrase(p: String) -> String {
     }
 }
 
-fn hour_label(h: Int) -> String {
+pure fn hour_label(h: Int) -> String {
     let hh = if h < 10 { "0" + h.to_string() } else { h.to_string() }
     hh + ":00"
 }
 
-fn short(s: String) -> String {
+pure fn short(s: String) -> String {
     stdtext.truncate(s, MAX_NAME, "…")
 }
 
 /// The headline stats line, such as `"42h 15m · 18.4k lines · 12-day streak"`.
-fn summary(s: editor.StatsInfo) -> String {
+pure fn summary(s: editor.StatsInfo) -> String {
     duration(s.minutes) + " · " + compact(s.lines) + " lines · " + s.streak_days.to_string() + "-day streak"
 }
 
-fn has_peak(s: editor.StatsInfo) -> Bool {
+pure fn has_peak(s: editor.StatsInfo) -> Bool {
     s.peak_hour >= 0 && s.peak_hour <= 23
 }
 
 /// The hero card subline: highlights the metric tiles below do not already show, such as
 /// `"Top language: Rust · Peak coding at 09:00"`.
-fn highlights(s: editor.StatsInfo, period: String) -> String {
+pure fn highlights(s: editor.StatsInfo, period: String) -> String {
     let mut parts: List<String> = []
     if let Some(lang) = s.languages.first() {
         parts.push("Top language: " + short(lang.name))
@@ -208,7 +210,7 @@ fn highlights(s: editor.StatsInfo, period: String) -> String {
 
 // --- Rendering --------------------------------------------------------------------------
 
-fn tab_button(p: String, active: String) -> editor.UiNode {
+pure fn tab_button(p: String, active: String) -> editor.UiNode {
     editor.UiNode(
         id: "wrap.period." + p,
         kind: editor.NodeKind::Button,
@@ -219,21 +221,21 @@ fn tab_button(p: String, active: String) -> editor.UiNode {
     )
 }
 
-fn metric(id: String, label: String, value: String, face: editor.Face) -> editor.UiNode {
+pure fn metric(id: String, label: String, value: String, face: editor.Face) -> editor.UiNode {
     editor.UiNode(id: id, kind: editor.NodeKind::Metric, text: label, detail: value, face: face)
 }
 
-fn badge(id: String, text: String, face: editor.Face) -> editor.UiNode {
+pure fn badge(id: String, text: String, face: editor.Face) -> editor.UiNode {
     editor.UiNode(id: id, kind: editor.NodeKind::Badge, text: text, face: face)
 }
 
-fn last_days(values: List<Int>) -> List<Int> {
+pure fn last_days(values: List<Int>) -> List<Int> {
     values.slice((values.len() - SPARK_DAYS).max(0), values.len()).map(|v| v.max(0))
 }
 
 /// A titled section of `Meter` rows for a ranking. Each bar shows the item's honest share of
 /// the period (`value` percent of `max: 100`), so a 49% language fills half the bar.
-fn ranking(prefix: String, title: String, items: List<editor.StatAmount>, face: editor.Face, nodes: List<editor.UiNode>) -> List<editor.UiNode> {
+pure fn ranking(prefix: String, title: String, items: List<editor.StatAmount>, face: editor.Face, nodes: List<editor.UiNode>) -> List<editor.UiNode> {
     let mut out = nodes
     let top = items.slice(0, MAX_RANKED)
     let total = items.fold(0, |acc, i| acc + i.minutes.max(0))
@@ -261,11 +263,11 @@ fn ranking(prefix: String, title: String, items: List<editor.StatAmount>, face: 
     out
 }
 
-fn styled(text: String, face: editor.Face) -> editor.GenLine {
+pure fn styled(text: String, face: editor.Face) -> editor.GenLine {
     editor.GenLine(text: text, spans: [editor.Span(start: 0, end: text.byte_len(), face: face)])
 }
 
-fn ranking_lines(title: String, items: List<editor.StatAmount>) -> List<editor.GenLine> {
+pure fn ranking_lines(title: String, items: List<editor.StatAmount>) -> List<editor.GenLine> {
     let mut out = [editor.GenLine(..styled(title, editor.Face::Heading), section: title)]
     for item in items.slice(0, MAX_RANKED) {
         out.push(editor.GenLine(text: "  " + short(item.name) + "  " + duration(item.minutes), depth: 1, section: title))
@@ -273,7 +275,11 @@ fn ranking_lines(title: String, items: List<editor.StatAmount>) -> List<editor.G
     out
 }
 
-pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [
+    editor.stats_json,
+]
+    ensures !result.title.is_empty()
+{
     let st = decode(state)
     let s = host_stats(st.period)
     let has_data = s.minutes > 0 || s.lines > 0 || s.saves > 0
@@ -390,11 +396,11 @@ const STATS = r#"{
     "plugin_runs": 321
 }"#
 
-fn pick(name: String) -> editor.Event {
+pure fn pick(name: String) -> editor.Event {
     editor.Event::Action(editor.Action(name: name))
 }
 
-fn node(v: editor.PluginView, id: String) -> editor.UiNode {
+pure fn node(v: editor.PluginView, id: String) -> editor.UiNode {
     v.panel.nodes.filter(|n| n.id == id)[0]
 }
 

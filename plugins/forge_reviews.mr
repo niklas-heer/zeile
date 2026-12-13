@@ -70,19 +70,19 @@ record ReviewsState {
 
 const TABS: List<String> = ["all", "mine", "to_review", "ci_failed"]
 
-fn is_tab(t: String) -> Bool {
+pure fn is_tab(t: String) -> Bool {
     TABS.contains(t)
 }
 
-fn default_state() -> ReviewsState {
+pure fn default_state() -> ReviewsState {
     ReviewsState(tab: "all", selected: 0)
 }
 
-fn encode(st: ReviewsState) -> editor.StateEnvelope {
+pure fn encode(st: ReviewsState) -> editor.StateEnvelope {
     editor.StateEnvelope(version: 1, json: st.to_json())
 }
 
-fn decode(env: editor.StateEnvelope) -> ReviewsState {
+pure fn decode(env: editor.StateEnvelope) -> ReviewsState {
     let parsed: Result<ReviewsState, String> = env.json.parse_json()
     match parsed {
         Ok(st) => ReviewsState(tab: if is_tab(st.tab) { st.tab } else { "all" }, selected: st.selected.max(0)),
@@ -90,11 +90,19 @@ fn decode(env: editor.StateEnvelope) -> ReviewsState {
     }
 }
 
-pub fn init() -> editor.StateEnvelope {
+pub pure fn init() -> editor.StateEnvelope ensures result.version == 1 {
     encode(default_state())
 }
 
-pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+    editor.forge_checkout,
+    editor.forge_list_json,
+    editor.forge_review,
+    editor.notify,
+    editor.request_work,
+]
+    ensures result.version == 1
+{
     let st = decode(state)
     match ev {
         editor.Event::Action(a) => apply_action(st, a),
@@ -103,13 +111,13 @@ pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnve
 }
 
 /// Whether `a` is the action `verb`, with or without a `:<number>` suffix.
-fn is_verb(a: editor.Action, verb: String) -> Bool {
+pure fn is_verb(a: editor.Action, verb: String) -> Bool {
     a.name == verb || a.name.starts_with(verb + ":")
 }
 
 /// The review an action names: the suffix of `forge:approve:42`, otherwise `int_arg`.
 /// 0 means it names none.
-fn number_arg(a: editor.Action, verb: String) -> Int {
+pure fn number_arg(a: editor.Action, verb: String) -> Int {
     let n = match a.name.strip_prefix(verb + ":") {
         Some(rest) => rest.parse_int().unwrap_or(0),
         None => a.int_arg,
@@ -117,7 +125,13 @@ fn number_arg(a: editor.Action, verb: String) -> Int {
     n.max(0)
 }
 
-fn apply_action(st: ReviewsState, a: editor.Action) -> editor.StateEnvelope {
+fn apply_action(st: ReviewsState, a: editor.Action) -> editor.StateEnvelope uses [
+    editor.forge_checkout,
+    editor.forge_list_json,
+    editor.forge_review,
+    editor.notify,
+    editor.request_work,
+] {
     if let Some(tab) = a.name.strip_prefix("forge:tab:") {
         return encode(if is_tab(tab) { ReviewsState(..st, tab: tab) } else { st })
     }
@@ -139,7 +153,7 @@ fn apply_action(st: ReviewsState, a: editor.Action) -> editor.StateEnvelope {
     encode(st)
 }
 
-fn refresh() {
+fn refresh() uses [editor.notify, editor.request_work] {
     if !editor.request_work(editor.WorkRequest(id: "forge_reviews.refresh", kind: REFRESH_KIND)) {
         let _ = editor.notify("error", "Could not refresh the reviews", "", "")
     }
@@ -147,7 +161,7 @@ fn refresh() {
 
 /// Open the detail of review `n` and ask the host to load it; selecting the open review
 /// again closes it.
-fn select(st: ReviewsState, n: Int) -> ReviewsState {
+fn select(st: ReviewsState, n: Int) -> ReviewsState uses [editor.request_work] {
     if n <= 0 {
         return st
     }
@@ -163,7 +177,7 @@ fn select(st: ReviewsState, n: Int) -> ReviewsState {
 }
 
 /// Title of review `n` for a toast, or `""` when the list does not have it.
-fn title_of(n: Int) -> String {
+fn title_of(n: Int) -> String uses [editor.forge_list_json] {
     let Some(list) = host_list() else {
         return ""
     }
@@ -172,13 +186,13 @@ fn title_of(n: Int) -> String {
 }
 
 /// A key that needs a review was pressed on a line without one.
-fn no_target(what: String) {
+fn no_target(what: String) uses [editor.notify] {
     let _ = editor.notify("info", "Move the cursor to a review to " + what, "", "")
 }
 
 /// Approve review `n`. The write is queued, so the toast reports a pending approval; the
 /// host reports what the forge answered.
-fn approve(n: Int) {
+fn approve(n: Int) uses [editor.forge_list_json, editor.forge_review, editor.notify] {
     if n <= 0 {
         no_target("approve it")
         return
@@ -192,7 +206,7 @@ fn approve(n: Int) {
 }
 
 /// Check out the branch of review `n`.
-fn checkout(n: Int) {
+fn checkout(n: Int) uses [editor.forge_checkout, editor.forge_list_json, editor.notify] {
     if n <= 0 {
         no_target("check it out")
         return
@@ -209,7 +223,7 @@ fn checkout(n: Int) {
 
 /// The host's review list, or `None` when the payload is not a `ForgeList`. Reviews
 /// without a positive number and repeated numbers are dropped, so every row has its own id.
-fn host_list() -> Option<editor.ForgeList> {
+fn host_list() -> Option<editor.ForgeList> uses [editor.forge_list_json] {
     let parsed: Result<editor.ForgeList, String> = editor.forge_list_json().parse_json()
     let Ok(list) = parsed else {
         return None
@@ -226,7 +240,7 @@ fn host_list() -> Option<editor.ForgeList> {
 }
 
 /// The loaded detail of review `n`, or `None` while the host has none.
-fn host_detail(n: Int) -> Option<editor.ForgeDetail> {
+fn host_detail(n: Int) -> Option<editor.ForgeDetail> uses [editor.forge_detail_json] {
     let raw = editor.forge_detail_json(n)
     if raw.trim().is_empty() {
         return None
@@ -238,7 +252,7 @@ fn host_detail(n: Int) -> Option<editor.ForgeDetail> {
     }
 }
 
-fn on_tab(r: editor.ForgeReview, tab: String) -> Bool {
+pure fn on_tab(r: editor.ForgeReview, tab: String) -> Bool {
     match tab {
         "mine" => r.mine,
         "to_review" => r.review_requested,
@@ -247,7 +261,7 @@ fn on_tab(r: editor.ForgeReview, tab: String) -> Bool {
     }
 }
 
-fn is_open(r: editor.ForgeReview) -> Bool {
+pure fn is_open(r: editor.ForgeReview) -> Bool {
     r.state != "merged" && r.state != "closed"
 }
 
@@ -255,7 +269,7 @@ fn is_open(r: editor.ForgeReview) -> Bool {
 
 /// What the forge calls one review. The host says so in `review_noun`; without it, GitHub
 /// has pull requests and the other forges have merge requests.
-fn noun(list: editor.ForgeList) -> String {
+pure fn noun(list: editor.ForgeList) -> String {
     let given = list.review_noun.trim()
     if !given.is_empty() {
         return given
@@ -265,11 +279,11 @@ fn noun(list: editor.ForgeList) -> String {
 }
 
 /// `Pull Request` -> `PR`.
-fn initials(noun: String) -> String {
+pure fn initials(noun: String) -> String {
     noun.split(" ").filter(|w| !w.is_empty()).map(|w| w.chars()[0].to_ascii_upper()).join("")
 }
 
-fn forge_name(forge: String) -> String {
+pure fn forge_name(forge: String) -> String {
     match forge {
         "github" => "GitHub",
         "gitlab" => "GitLab",
@@ -279,7 +293,7 @@ fn forge_name(forge: String) -> String {
 }
 
 /// `GitHub (gh)`, or whichever half the host knows.
-fn forge_label(list: editor.ForgeList) -> String {
+pure fn forge_label(list: editor.ForgeList) -> String {
     let name = forge_name(list.forge)
     if name.is_empty() {
         return list.cli_name
@@ -288,7 +302,7 @@ fn forge_label(list: editor.ForgeList) -> String {
 }
 
 /// The command that signs the forge tool in.
-fn login_command(cli: String) -> String {
+pure fn login_command(cli: String) -> String {
     match cli {
         "" => "gh auth login",
         "tea" => "tea login add",
@@ -296,12 +310,12 @@ fn login_command(cli: String) -> String {
     }
 }
 
-fn short(s: String, max: Int) -> String {
+pure fn short(s: String, max: Int) -> String {
     stdtext.truncate(s, max, "…")
 }
 
 /// The one-line summary: `4 open · 1 needs review · 2 approved · GitHub (gh)`.
-fn stat_text(list: editor.ForgeList) -> String {
+pure fn stat_text(list: editor.ForgeList) -> String {
     let open = list.reviews.filter(|r| is_open(r)).len()
     let waiting = list.reviews.filter(|r| r.review_requested).len()
     let approved = list.reviews.filter(|r| r.review_decision == "approved").len()
@@ -319,7 +333,7 @@ fn stat_text(list: editor.ForgeList) -> String {
     parts.join(" · ")
 }
 
-fn tab_label(tab: String) -> String {
+pure fn tab_label(tab: String) -> String {
     match tab {
         "mine" => "Mine",
         "to_review" => "To Review",
@@ -330,7 +344,7 @@ fn tab_label(tab: String) -> String {
 
 /// What needs attention first decides how a review looks: a failed check or requested
 /// changes, then an approval, then checks that still run.
-fn status_of(r: editor.ForgeReview) -> String {
+pure fn status_of(r: editor.ForgeReview) -> String {
     if r.ci_status == "failing" || r.review_decision == "changes_requested" {
         "attention"
     } else if r.review_decision == "approved" {
@@ -342,7 +356,7 @@ fn status_of(r: editor.ForgeReview) -> String {
     }
 }
 
-fn status_icon(status: String) -> String {
+pure fn status_icon(status: String) -> String {
     match status {
         "attention" => "alert",
         "approved" => "check",
@@ -351,7 +365,7 @@ fn status_icon(status: String) -> String {
     }
 }
 
-fn status_face(status: String) -> editor.Face {
+pure fn status_face(status: String) -> editor.Face {
     match status {
         "attention" => editor.Face::Error,
         "approved" => editor.Face::Success,
@@ -361,7 +375,7 @@ fn status_face(status: String) -> editor.Face {
 }
 
 /// One-character status mark of a generated line.
-fn status_mark(status: String) -> String {
+pure fn status_mark(status: String) -> String {
     match status {
         "attention" => "!",
         "approved" => "✓",
@@ -370,11 +384,11 @@ fn status_mark(status: String) -> String {
     }
 }
 
-fn diffstat(r: editor.ForgeReview) -> String {
+pure fn diffstat(r: editor.ForgeReview) -> String {
     "+" + r.additions.max(0).to_string() + " -" + r.deletions.max(0).to_string()
 }
 
-fn ci_mark(ci: String) -> String {
+pure fn ci_mark(ci: String) -> String {
     match ci {
         "passing" => "✓",
         "failing" => "CI ✗",
@@ -384,13 +398,13 @@ fn ci_mark(ci: String) -> String {
 }
 
 /// `#42 Add syntax-highlighted diffs`.
-fn row_label(r: editor.ForgeReview) -> String {
+pure fn row_label(r: editor.ForgeReview) -> String {
     let title = r.title.trim()
     "#" + r.number.to_string() + " " + (if title.is_empty() { "(no title)" } else { short(title, MAX_TITLE) })
 }
 
 /// The right-hand side of a row: `@alice · +128 -34 · ✓`.
-fn row_detail(r: editor.ForgeReview) -> String {
+pure fn row_detail(r: editor.ForgeReview) -> String {
     let mut parts: List<String> = []
     if !r.author.is_empty() {
         parts.push("@" + short(r.author, MAX_AUTHOR))
@@ -409,7 +423,7 @@ fn row_detail(r: editor.ForgeReview) -> String {
 }
 
 /// `feat/diffs → main`, or whichever branch the host knows.
-fn branch_text(r: editor.ForgeReview) -> String {
+pure fn branch_text(r: editor.ForgeReview) -> String {
     let from = short(r.source_branch, MAX_BRANCH)
     let to = short(r.target_branch, MAX_BRANCH)
     if from.is_empty() || to.is_empty() { from + to } else { from + " → " + to }
@@ -417,12 +431,12 @@ fn branch_text(r: editor.ForgeReview) -> String {
 
 /// First line of prose in a Markdown description, shortened. Headings and the HTML
 /// comments of review templates are skipped.
-fn excerpt(body: String) -> String {
+pure fn excerpt(body: String) -> String {
     let prose = body.lines().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.starts_with("#") && !l.starts_with("<!--"))
     if prose.is_empty() { "" } else { short(prose[0], MAX_BODY) }
 }
 
-fn plural(n: Int, one: String, many: String) -> String {
+pure fn plural(n: Int, one: String, many: String) -> String {
     n.to_string() + " " + (if n == 1 { one } else { many })
 }
 
@@ -435,7 +449,7 @@ record Out {
     lines: List<editor.GenLine>,
 }
 
-fn push_root(o: Out, node: editor.UiNode) -> Out {
+pure fn push_root(o: Out, node: editor.UiNode) -> Out {
     let mut out = o
     out.roots.push(out.nodes.len())
     out.nodes.push(node)
@@ -443,7 +457,7 @@ fn push_root(o: Out, node: editor.UiNode) -> Out {
 }
 
 /// A container root whose children are the `nodes` right after it.
-fn push_group(o: Out, node: editor.UiNode, nodes: List<editor.UiNode>) -> Out {
+pure fn push_group(o: Out, node: editor.UiNode, nodes: List<editor.UiNode>) -> Out {
     let mut out = o
     let at = out.nodes.len()
     let mut kids: List<Int> = []
@@ -456,19 +470,19 @@ fn push_group(o: Out, node: editor.UiNode, nodes: List<editor.UiNode>) -> Out {
     out
 }
 
-fn styled(text: String, face: editor.Face) -> editor.GenLine {
+pure fn styled(text: String, face: editor.Face) -> editor.GenLine {
     editor.GenLine(text: text, spans: [editor.Span(start: 0, end: text.byte_len(), face: face)])
 }
 
-fn button(id: String, text: String, key: String, action: editor.Action) -> editor.UiNode {
+pure fn button(id: String, text: String, key: String, action: editor.Action) -> editor.UiNode {
     editor.UiNode(id: id, kind: editor.NodeKind::Button, text: text, detail: key, action: Some(action))
 }
 
-fn badge(id: String, text: String, face: editor.Face) -> editor.UiNode {
+pure fn badge(id: String, text: String, face: editor.Face) -> editor.UiNode {
     editor.UiNode(id: id, kind: editor.NodeKind::Badge, text: text, face: face)
 }
 
-fn tab_button(tab: String, active: String, count: Int) -> editor.UiNode {
+pure fn tab_button(tab: String, active: String, count: Int) -> editor.UiNode {
     editor.UiNode(
         id: "forge.tab." + tab,
         kind: editor.NodeKind::Button,
@@ -480,12 +494,12 @@ fn tab_button(tab: String, active: String, count: Int) -> editor.UiNode {
     )
 }
 
-fn select_action(n: Int) -> editor.Action {
+pure fn select_action(n: Int) -> editor.Action {
     editor.Action(name: "forge:select", int_arg: n)
 }
 
 /// A calm placeholder for a state without reviews. Pressing it asks for a refresh.
-fn placeholder(o: Out, id: String, icon: String, headline: String, hint: String) -> Out {
+pure fn placeholder(o: Out, id: String, icon: String, headline: String, hint: String) -> Out {
     let mut out = push_root(o, editor.UiNode(
         id: id,
         kind: editor.NodeKind::Empty,
@@ -503,7 +517,7 @@ fn placeholder(o: Out, id: String, icon: String, headline: String, hint: String)
 }
 
 /// The action row: refresh, open a new review, open the Git Workbench.
-fn push_actions(o: Out, short_noun: String) -> Out {
+pure fn push_actions(o: Out, short_noun: String) -> Out {
     push_group(o, editor.UiNode(id: "forge.actions", kind: editor.NodeKind::Row), [
         button("forge.refresh", "Refresh", "r", editor.Action(name: "forge:refresh")),
         button("forge.create", "+ New " + short_noun, "n", editor.Action(name: "forge:open_create")),
@@ -511,7 +525,7 @@ fn push_actions(o: Out, short_noun: String) -> Out {
     ])
 }
 
-fn review_row(r: editor.ForgeReview, selected: Int) -> editor.UiNode {
+pure fn review_row(r: editor.ForgeReview, selected: Int) -> editor.UiNode {
     let status = status_of(r)
     editor.UiNode(
         id: "forge.item." + r.number.to_string(),
@@ -525,7 +539,7 @@ fn review_row(r: editor.ForgeReview, selected: Int) -> editor.UiNode {
     )
 }
 
-fn review_line(r: editor.ForgeReview, selected: Int) -> editor.GenLine {
+pure fn review_line(r: editor.ForgeReview, selected: Int) -> editor.GenLine {
     let status = status_of(r)
     let lead = if r.number == selected { "▸ " } else { "  " }
     let head = lead + status_mark(status) + " "
@@ -549,7 +563,7 @@ fn review_line(r: editor.ForgeReview, selected: Int) -> editor.GenLine {
 }
 
 /// The list of reviews on the active tab.
-fn push_rows(o: Out, tab: String, shown: List<editor.ForgeReview>, selected: Int, plural_noun: String) -> Out {
+pure fn push_rows(o: Out, tab: String, shown: List<editor.ForgeReview>, selected: Int, plural_noun: String) -> Out {
     let visible = shown.slice(0, MAX_ROWS)
     let hidden = shown.len() - visible.len()
     let mut out = o
@@ -578,7 +592,7 @@ fn push_rows(o: Out, tab: String, shown: List<editor.ForgeReview>, selected: Int
 
 /// Badges that sum up a review's verdict and checks. With a loaded detail the checks are
 /// counted by status; without one the list's overall CI status stands in.
-fn summary_badges(r: editor.ForgeReview, detail: Option<editor.ForgeDetail>) -> List<editor.UiNode> {
+pure fn summary_badges(r: editor.ForgeReview, detail: Option<editor.ForgeDetail>) -> List<editor.UiNode> {
     let mut out: List<editor.UiNode> = []
     match r.review_decision {
         "approved" => out.push(badge("forge.detail.review", "Approved", editor.Face::Success)),
@@ -618,7 +632,7 @@ fn summary_badges(r: editor.ForgeReview, detail: Option<editor.ForgeDetail>) -> 
 }
 
 /// `+128 -34 · 4 files · 2 comments`; files and comments need a loaded detail.
-fn facts(r: editor.ForgeReview, detail: Option<editor.ForgeDetail>) -> String {
+pure fn facts(r: editor.ForgeReview, detail: Option<editor.ForgeDetail>) -> String {
     let mut parts = [diffstat(r)]
     if let Some(d) = detail {
         parts.push(plural(d.file_count.max(0), "file", "files"))
@@ -628,18 +642,18 @@ fn facts(r: editor.ForgeReview, detail: Option<editor.ForgeDetail>) -> String {
 }
 
 /// A line of the detail block. It belongs to review `n`, so the keys work on it too.
-fn detail_line(text: String, face: editor.Face, n: Int) -> editor.GenLine {
+pure fn detail_line(text: String, face: editor.Face, n: Int) -> editor.GenLine {
     editor.GenLine(..styled("  " + text, face), depth: 1, section: "detail", action: Some(select_action(n)))
 }
 
 /// A line of the detail block that runs `action` on `Enter`: `  [Checkout]`. The action
 /// carries the review number in `int_arg`, so the other keys work on this line too.
-fn action_line(label: String, action: editor.Action) -> editor.GenLine {
+pure fn action_line(label: String, action: editor.Action) -> editor.GenLine {
     editor.GenLine(..styled("  [" + label + "]", editor.Face::Accent), depth: 1, section: "detail", action: Some(action))
 }
 
 /// The detail of the selected review: where it merges, how it stands, and what to do next.
-fn push_detail(o: Out, r: editor.ForgeReview) -> Out {
+fn push_detail(o: Out, r: editor.ForgeReview) -> Out uses [editor.forge_detail_json] {
     let detail = host_detail(r.number)
     let n = r.number
     let label = row_label(r)
@@ -713,7 +727,12 @@ fn push_detail(o: Out, r: editor.ForgeReview) -> Out {
     out
 }
 
-pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [
+    editor.forge_detail_json,
+    editor.forge_list_json,
+]
+    ensures !result.title.is_empty()
+{
     let st = decode(state)
     let loaded = host_list()
     let list = match loaded {
@@ -791,7 +810,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
 
 // --- Tests ------------------------------------------------------------------------------
 
-fn review(number: Int, title: String, author: String) -> editor.ForgeReview {
+pure fn review(number: Int, title: String, author: String) -> editor.ForgeReview {
     editor.ForgeReview(
         number: number,
         title: title,
@@ -813,7 +832,7 @@ fn review(number: Int, title: String, author: String) -> editor.ForgeReview {
 
 /// Four open reviews: one approved and green, one of mine with a failed check, a draft
 /// that waits for my review while its checks run, and one nobody has touched.
-fn sample_reviews() -> List<editor.ForgeReview> {
+pure fn sample_reviews() -> List<editor.ForgeReview> {
     [
         editor.ForgeReview(
             ..review(42, "Add syntax-highlighted diffs", "alice"),
@@ -846,7 +865,7 @@ fn sample_reviews() -> List<editor.ForgeReview> {
 }
 
 /// A signed-in forge with `reviews`.
-fn forge(name: String, review_noun: String, cli: String, reviews: List<editor.ForgeReview>) -> editor.ForgeList {
+pure fn forge(name: String, review_noun: String, cli: String, reviews: List<editor.ForgeReview>) -> editor.ForgeList {
     editor.ForgeList(
         forge: name,
         review_noun: review_noun,
@@ -858,20 +877,20 @@ fn forge(name: String, review_noun: String, cli: String, reviews: List<editor.Fo
     )
 }
 
-fn github() -> String {
+pure fn github() -> String {
     forge("github", "Pull Request", "gh", sample_reviews()).to_json()
 }
 
-fn gitlab() -> String {
+pure fn gitlab() -> String {
     forge("gitlab", "Merge Request", "glab", sample_reviews()).to_json()
 }
 
-fn check(name: String, status: String) -> editor.ForgeCheck {
+pure fn check(name: String, status: String) -> editor.ForgeCheck {
     editor.ForgeCheck(name: name, status: status, url: "")
 }
 
 /// The loaded detail of #42: a description behind a heading, four checks, two comments.
-fn detail_42() -> String {
+pure fn detail_42() -> String {
     editor.ForgeDetail(
         summary: sample_reviews()[0],
         body: "<!-- Describe your change -->\n## Why\n\nDiffs were plain text. This colors them with the theme.\n\nMore below.\n",
@@ -884,37 +903,37 @@ fn detail_42() -> String {
     ).to_json()
 }
 
-fn act(name: String) -> editor.Event {
+pure fn act(name: String) -> editor.Event {
     editor.Event::Action(editor.Action(name: name))
 }
 
-fn act_on(name: String, number: Int) -> editor.Event {
+pure fn act_on(name: String, number: Int) -> editor.Event {
     editor.Event::Action(editor.Action(name: name, int_arg: number))
 }
 
-fn at(tab: String, selected: Int) -> editor.StateEnvelope {
+pure fn at(tab: String, selected: Int) -> editor.StateEnvelope {
     encode(ReviewsState(tab: tab, selected: selected))
 }
 
-fn rows(v: editor.PluginView) -> List<editor.UiNode> {
+pure fn rows(v: editor.PluginView) -> List<editor.UiNode> {
     v.panel.nodes.filter(|n| n.id.starts_with("forge.item."))
 }
 
-fn node(v: editor.PluginView, id: String) -> editor.UiNode {
+pure fn node(v: editor.PluginView, id: String) -> editor.UiNode {
     v.panel.nodes.filter(|n| n.id == id)[0]
 }
 
-fn has(v: editor.PluginView, id: String) -> Bool {
+pure fn has(v: editor.PluginView, id: String) -> Bool {
     !v.panel.nodes.filter(|n| n.id == id).is_empty()
 }
 
-fn kids(v: editor.PluginView, id: String) -> List<editor.UiNode> {
+pure fn kids(v: editor.PluginView, id: String) -> List<editor.UiNode> {
     node(v, id).children.map(|i| v.panel.nodes[i])
 }
 
 /// Every node is reached exactly once from the roots, ids are unique, and every span
 /// lies inside its line.
-fn well_formed(v: editor.PluginView) -> Bool {
+pure fn well_formed(v: editor.PluginView) -> Bool {
     let reached = v.panel.roots.concat(v.panel.nodes.flat_map(|n| n.children))
     let ids = v.panel.nodes.map(|n| n.id)
     let spans_fit = v.lines.all(|l| l.spans.all(|s| 0 <= s.start && s.start <= s.end && s.end <= l.text.byte_len()))
@@ -993,7 +1012,7 @@ test "the action row refreshes, opens a new pull request, and opens the workbenc
     ])
 }
 
-fn shown_on(tab: String) -> List<String> {
+fn shown_on(tab: String) -> List<String> uses [editor.forge_detail_json, editor.forge_list_json] {
     rows(view(at(tab, 0))).map(|n| n.id)
 }
 
@@ -1451,7 +1470,7 @@ test "the generated buffer mirrors the panel so every key works on a row" {
     assert(well_formed(v))
 }
 
-fn many(count: Int) -> String {
+pure fn many(count: Int) -> String {
     let mut out: List<editor.ForgeReview> = []
     for i in 0..count {
         out.push(editor.ForgeReview(

@@ -3288,8 +3288,8 @@ fn the_shell_scenes_show_what_they_promise() {
     let mut c = Controller::new(ControllerOptions::isolated(&dir));
     assert_eq!(
         crate::scenes::SCENES.len(),
-        19,
-        "the sixteen shell scenes, the Git Workbench, the Config Studio, and Reviews"
+        20,
+        "the sixteen shell scenes, the Git Workbench, the Config Studio, Reviews, and Time Travel"
     );
 
     c.apply_scene("start");
@@ -6174,7 +6174,7 @@ mod wave2_v060 {
             .unwrap();
         assert_eq!(morrow["status"], "ok");
         assert!(
-            morrow["detail"].as_str().unwrap().contains("v0.9.0"),
+            morrow["detail"].as_str().unwrap().contains("v1.0.0"),
             "{morrow}"
         );
         assert!(v["ai_providers"].is_array());
@@ -6214,5 +6214,480 @@ mod wave2_v060 {
         assert!(std::fs::read_to_string(&path).unwrap().contains("<"));
         assert!(c.toasts().iter().any(|t| t.title == "Flame graph saved"));
         let _ = std::fs::remove_file(path);
+    }
+}
+
+// ----- Morrow v1.0: explore, impact, time travel, templates, refined bounds -------------
+
+mod morrow_v1 {
+    use super::*;
+    use crate::settings::{REFINED_BOUNDS, refined_bounds};
+    use zeile_protocol::{SETTINGS_CATALOG, SettingControl, SettingValue};
+
+    /// The five verification states Morrow v1.0 reports.
+    const STATUSES: [&str; 5] = [
+        "proven",
+        "exhaustive_within_domain",
+        "searched",
+        "counterexample",
+        "inconclusive",
+    ];
+
+    /// Runs the `test` blocks of `source` (with the `editor` interface) through Morrow.
+    fn morrow_tests(source: &str) -> morrow::TestReport {
+        let module = zeile_protocol::compile_module(source, true)
+            .unwrap_or_else(|e| panic!("compiles: {e}\n{source}"));
+        morrow::run_tests(&module.program, morrow::Limits::default())
+    }
+
+    #[test]
+    fn doctor_reports_morrow_v1() {
+        let dir = test_dir("v1-doctor");
+        let v = cli_json(&cli_env(&dir), &["doctor", "--json"]);
+        let morrow = v["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "morrow")
+            .unwrap();
+        assert_eq!(morrow["status"], "ok");
+        assert_eq!(
+            morrow["detail"],
+            "v1.0.0 embedded · refined types, host policies, impact, replay forks, explore, profiler, MRSE v1"
+        );
+        assert!(crate::cli::SUBCOMMAND_USAGE.contains("plugin explore NAME [--export FN]"));
+        assert!(crate::cli::SUBCOMMAND_USAGE.contains("plugin impact NAME CANDIDATE.mr"));
+    }
+
+    #[test]
+    fn plugin_explore_reports_coverage_status_and_trap_witnesses() {
+        let dir = test_dir("v1-explore");
+        let env = cli_env(&dir);
+        let v = cli_json(&env, &["plugin", "explore", "outline", "--json"]);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["origin"], "built-in");
+        assert_eq!(v["plugin"], "outline");
+        assert_eq!(v["export"], "init");
+        assert!(v["branches_total"].is_u64(), "{v}");
+        assert!(v["branches_covered"].is_u64(), "{v}");
+        assert!(STATUSES.contains(&v["status"].as_str().unwrap()), "{v}");
+        assert!(v["trap_witness"].is_null());
+
+        // A file with a reachable division by zero: the witness fails the command.
+        let file = dir.join("ratio.mr");
+        std::fs::write(
+            &file,
+            "import editor\n\npub pure fn ratio(n: Int) -> Int {\n    if n == 7 { 100 / (n - 7) } else { n }\n}\n",
+        )
+        .unwrap();
+        let (code, out, _) = cli(
+            &env,
+            &["plugin", "explore", "ratio.mr", "--export=ratio", "--json"],
+        );
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(code, 1, "{v}");
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["origin"], "file");
+        assert!(v["branches_total"].as_u64().unwrap() >= 2, "{v}");
+        assert!(
+            v["trap_witness"]
+                .as_str()
+                .is_some_and(|w| w.contains("ratio(7)")),
+            "{v}"
+        );
+        let (code, text, _) = cli(
+            &env,
+            &["plugin", "explore", "ratio.mr", "--export", "ratio"],
+        );
+        assert_eq!(code, 1);
+        assert!(text.contains("Explore ratio.ratio (file)"), "{text}");
+
+        // Effectful exports and unknown plugins fail cleanly.
+        let (code, _, err) = cli(&env, &["plugin", "explore", "outline", "--export", "view"]);
+        assert_eq!(code, 1);
+        assert!(err.contains("only pure exports"), "{err}");
+        let (code, _, err) = cli(&env, &["plugin", "explore", "nope"]);
+        assert_eq!(code, 1);
+        assert!(err.contains("no built-in or installed plugin"), "{err}");
+    }
+
+    #[test]
+    fn plugin_impact_detects_a_changed_title_offline() {
+        let dir = test_dir("v1-impact");
+        let env = cli_env(&dir);
+        let original = zeile_protocol::builtin_plugin_source("outline").unwrap();
+        let modified = original.replacen("title: \"Outline\",", "title: \"Symbols\",", 1);
+        assert_ne!(original, modified, "the outline names its view");
+        std::fs::write(dir.join("outline_v2.mr"), &modified).unwrap();
+
+        let v = cli_json(
+            &env,
+            &["plugin", "impact", "outline", "outline_v2.mr", "--json"],
+        );
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["plugin"], "outline");
+        assert_eq!(v["origin"], "built-in");
+        assert_eq!(v["transcripts_analyzed"], 2, "init and one view: {v}");
+        assert_eq!(v["changed_runs"], 1, "{v}");
+        assert_eq!(v["unchanged_runs"], 1, "{v}");
+        assert_eq!(v["permission_status"], "unchanged");
+        let changes: Vec<&str> = v["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|g| g["field_changes"].as_array().unwrap())
+            .filter_map(|c| c.as_str())
+            .collect();
+        assert!(
+            changes
+                .iter()
+                .any(|c| c.ends_with("title: \"Outline\" → \"Symbols\"")),
+            "{changes:?}"
+        );
+
+        // The same source changes nothing; the text report says so.
+        std::fs::write(dir.join("outline_same.mr"), original).unwrap();
+        let (code, text, err) = cli(&env, &["plugin", "impact", "outline", "outline_same.mr"]);
+        assert_eq!(code, 0, "{err}");
+        assert!(text.contains("0 changed · 2 unchanged"), "{text}");
+        assert!(text.contains("No behavior change"), "{text}");
+
+        let (code, _, err) = cli(&env, &["plugin", "impact", "outline", "missing.mr"]);
+        assert_eq!(code, 1);
+        assert!(err.contains("missing.mr"), "{err}");
+    }
+
+    #[test]
+    fn init_templates_are_morrow_v1_and_pass_their_tests() {
+        let dir = test_dir("v1-init");
+        let env = cli_env(&dir);
+
+        cli_json(&env, &["init", "plugin", "word_tally", "--json"]);
+        let plugin = std::fs::read_to_string(dir.join("word_tally/src/word_tally.mr")).unwrap();
+        assert!(
+            plugin
+                .contains("pub pure fn init() -> editor.StateEnvelope ensures result.version == 1")
+        );
+        assert!(plugin.contains("-> editor.PluginView uses ["));
+        assert!(plugin.contains("ensures !result.title.is_empty()"));
+        assert!(plugin.contains("ensures result.version == 1\n{"));
+        zeile_protocol::compile_plugin(&plugin, false).expect("the plugin ABI is complete");
+        let report = morrow_tests(&plugin);
+        assert_eq!((report.passed, report.failed), (3, 0), "{report:#?}");
+        // The scaffold loads and renders in the supervisor, with only its declared reads.
+        let mut sup = zeile_plugin_host::PluginSupervisor::new(
+            zeile_plugin_host::CapabilityLockfile::new(),
+            zeile_plugin_host::PluginBrokerPolicy::for_workspace(&dir),
+        );
+        sup.load_from_source("word_tally", &plugin).unwrap();
+        sup.approve_plugin("word_tally").unwrap();
+        let view = sup
+            .refresh_view("word_tally", &crate::cli::impact_snapshot())
+            .unwrap();
+        assert_eq!(view.title, "Word Tally");
+        let explored = cli_json(
+            &env,
+            &[
+                "plugin",
+                "explore",
+                "word_tally/src/word_tally.mr",
+                "--json",
+            ],
+        );
+        assert_eq!(explored["status"], "exhaustive_within_domain", "{explored}");
+
+        let themes = env.themes_dir.clone().unwrap();
+        let (code, _, err) = cli(
+            &env,
+            &[
+                "init",
+                "theme",
+                "amber",
+                "--dir",
+                &themes.display().to_string(),
+            ],
+        );
+        assert_eq!(code, 0, "{err}");
+        let theme = std::fs::read_to_string(themes.join("amber.mr")).unwrap();
+        assert!(theme.contains("pub pure fn theme() -> editor.ThemeDef"));
+        let report = morrow_tests(&theme);
+        assert_eq!((report.passed, report.failed), (2, 0), "{report:#?}");
+        assert_eq!(
+            zeile_plugin_host::load_theme_source(&theme).unwrap().name,
+            "amber"
+        );
+
+        cli_json(&env, &["init", "config", "--json"]);
+        let config = std::fs::read_to_string(env.config_path.clone().unwrap()).unwrap();
+        assert!(config.contains("pub pure fn config() -> editor.EditorConfig"));
+        let report = morrow_tests(&config);
+        assert_eq!(report.failed, 0, "{report:#?}");
+        let module = zeile_protocol::compile_module(&config, false).unwrap();
+        assert_eq!(
+            morrow::export_reaches(&module.program, "config"),
+            Some(Vec::new()),
+            "config.mr stays pure"
+        );
+    }
+
+    /// A controller with `src/main.rs` open, every run recorded, and one outline view.
+    fn recorded_controller(label: &str) -> (PathBuf, Controller) {
+        let dir = test_dir(label);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let file = dir.join("src/main.rs");
+        std::fs::write(&file, SAMPLE_RUST).unwrap();
+        let mut c = Controller::new(ControllerOptions::isolated(&dir));
+        c.open_path(&file).unwrap();
+        c.plugins.set_record_all_runs(true);
+        assert!(c.render_view("outline").is_some());
+        keys(&mut c, " hd");
+        assert!(c.inspector_open());
+        (dir, c)
+    }
+
+    #[test]
+    fn inspector_explores_and_explains_impact() {
+        let (dir, mut c) = recorded_controller("v1-inspector-explore");
+        inspector_action(&mut c, "inspector:explore:outline");
+        assert_eq!(c.inspector.tab, InspectorTab::Profile);
+        let summary = match &c.inspector.explore {
+            Some(Ok(s)) => s.clone(),
+            other => panic!("explore: {other:?}"),
+        };
+        assert_eq!(summary.export, "init");
+        let doc = inspector_doc(&c);
+        assert!(node(&doc, "profile-explore").is_some());
+        assert!(
+            node(&doc, "explore-status")
+                .is_some_and(|n| n.text == "exhaustive" && n.face == zeile_protocol::Face::Success)
+        );
+        assert!(node(&doc, "explore-coverage").is_some_and(|n| n.text == "no branches"));
+        assert!(node(&doc, "explore").is_some_and(|n| n.text == "Explore · Outline.init"));
+        // An effectful export explains itself instead of panicking.
+        inspector_action(&mut c, "inspector:explore:outline:view");
+        assert!(matches!(&c.inspector.explore, Some(Err(e)) if e.contains("only pure exports")));
+        assert!(node(&inspector_doc(&c), "explore-error").is_some());
+
+        // A built-in with no pending reload: a clean explanation.
+        inspector_action(&mut c, "inspector:impact:outline");
+        assert!(matches!(&c.inspector.impact, Some((n, Ok(None))) if n == "outline"));
+        let doc = inspector_doc(&c);
+        assert!(node(&doc, "impact-none").is_some_and(|n| n.text.contains("No pending reload")));
+
+        // A user plugin whose source changed on disk: grouped field-level changes.
+        let path = dir.join("word_tally.mr");
+        let source = crate::templates::plugin_source("word_tally");
+        std::fs::write(&path, &source).unwrap();
+        c.plugins.load_from_file("word_tally", &path).unwrap();
+        c.plugins.approve_plugin("word_tally").unwrap();
+        assert!(c.render_view("word_tally").is_some());
+        std::fs::write(
+            &path,
+            source.replace("title: \"Word Tally\"", "title: \"Tally\""),
+        )
+        .unwrap();
+        inspector_action(&mut c, "inspector:impact:word_tally");
+        let report = match &c.inspector.impact {
+            Some((_, Ok(Some(r)))) => r.clone(),
+            other => panic!("impact: {other:?}"),
+        };
+        assert!(report.changed_runs >= 1, "{report:#?}");
+        assert_eq!(report.permission_status, "unchanged");
+        let doc = inspector_doc(&c);
+        assert!(node(&doc, "impact-changed").is_some_and(|n| n.text.ends_with("changed")));
+        assert!(node(&doc, "impact-permissions").is_some_and(|n| n.text == "caps unchanged"));
+        assert!(
+            doc.nodes
+                .iter()
+                .any(|n| n.id.starts_with("impact-group-") && n.text.contains("\"Tally\"")),
+            "a field change names the new title"
+        );
+        assert!(
+            c.toasts()
+                .iter()
+                .any(|t| t.title == "Reload changes behavior")
+        );
+        // The running plugin is untouched: the analysis is offline.
+        assert_eq!(c.plugins.view("word_tally").unwrap().title, "Word Tally");
+    }
+
+    #[test]
+    fn inspector_forks_runs_and_saves_passing_regression_tests() {
+        let (dir, mut c) = recorded_controller("v1-inspector-travel");
+        inspector_action(&mut c, "inspector:tab:replays");
+        let run = c
+            .plugins
+            .recent_replays()
+            .into_iter()
+            .find(|r| r.plugin == "outline" && r.export == "view" && r.has_transcript)
+            .expect("a recorded outline view");
+        let doc = inspector_doc(&c);
+        assert!(
+            node(&doc, "travel")
+                .is_some_and(|n| n.text == format!("Time travel · outline.view #{}", run.id))
+        );
+        assert!(
+            node(&doc, "travel-call-0-text")
+                .is_some_and(|n| n.text.starts_with("buffer_kind() → "))
+        );
+        assert!(node(&doc, "travel-save-test").is_some());
+        assert!(node(&doc, "travel-fork").is_some());
+
+        // Fork what-if: the first call answers `""` instead of `"code"`, offline.
+        let before = c.plugins.recent_replays().len();
+        let view_before = c.plugins.view("outline").cloned();
+        inspector_action(&mut c, &format!("inspector:fork_replay:{}", run.id));
+        let diff = match &c.inspector.fork {
+            Some(Ok(d)) => d.clone(),
+            other => panic!("fork: {other:?}"),
+        };
+        assert_eq!((diff.entry_id, diff.fork_call_index), (run.id, 0));
+        assert_eq!(diff.fork_extern, "editor.buffer_kind");
+        assert_ne!(diff.original_outcome, diff.forked_outcome);
+        assert!(
+            diff.outcome_changed && diff.diverged_calls >= 1,
+            "{diff:#?}"
+        );
+        assert_eq!(c.plugins.recent_replays().len(), before, "no live run");
+        assert_eq!(
+            c.plugins.view("outline").cloned(),
+            view_before,
+            "no live view change"
+        );
+        let doc = inspector_doc(&c);
+        assert!(node(&doc, "fork-verdict").is_some_and(|n| n.text == "outcome changed"));
+        assert!(node(&doc, "fork-forked").is_some_and(|n| n.text.starts_with("fork ")));
+        assert!(
+            c.toasts()
+                .iter()
+                .any(|t| t.title == "What-if fork replayed")
+        );
+
+        // Save .mr test: it lands in scratch/ and passes against the recorded source.
+        inspector_action(&mut c, "inspector:save_test");
+        let path = dir.join("scratch/outline_regression_test.mr");
+        assert_eq!(c.inspector.saved_test.as_deref(), Some(path.as_path()));
+        assert!(
+            c.toasts()
+                .iter()
+                .any(|t| t.title == "Saved regression test")
+        );
+        let test = std::fs::read_to_string(&path).unwrap();
+        assert!(test.contains(&format!(
+            "test \"outline view matches recorded run {}\"",
+            run.id
+        )));
+        let outline = zeile_protocol::builtin_plugin_source("outline").unwrap();
+        let report = morrow_tests(&format!("{outline}\n{test}"));
+        let generated = report
+            .results
+            .iter()
+            .find(|r| r.name == format!("outline view matches recorded run {}", run.id))
+            .expect("the generated test runs");
+        assert!(generated.passed, "{generated:#?}");
+        assert!(node(&inspector_doc(&c), "travel-saved").is_some());
+
+        // Without any recorded run, both actions explain instead of panicking.
+        c.plugins.set_record_all_runs(false);
+        inspector_action(&mut c, "inspector:fork_replay:999999");
+        inspector_action(&mut c, "inspector:save_test:999999");
+        assert!(c.toasts().iter().any(|t| t.title == "No recorded run"));
+    }
+
+    #[test]
+    fn the_inspector_scenes_show_morrow_v1() {
+        let dir = test_dir("v1-scenes");
+        let mut c = Controller::new(ControllerOptions::isolated(&dir));
+        c.apply_scene("inspector");
+        assert_eq!(c.inspector.tab, InspectorTab::Profile);
+        assert!(
+            matches!(&c.inspector.explore, Some(Ok(s)) if s.status == "exhaustive_within_domain")
+        );
+        let doc = inspector_doc(&c);
+        let explore = doc.nodes.iter().position(|n| n.id == "explore").unwrap();
+        let profile = doc.nodes.iter().position(|n| n.id == "profile").unwrap();
+        let root_index = |i: usize| doc.roots.iter().position(|r| *r == i).unwrap();
+        assert!(
+            root_index(explore) < root_index(profile),
+            "the explore card sits above the long hotspot list"
+        );
+
+        c.apply_scene("time_travel");
+        assert_eq!(c.inspector.tab, InspectorTab::Replays);
+        assert!(matches!(&c.inspector.fork, Some(Ok(d)) if d.outcome_changed));
+        assert!(c.inspector.saved_test.as_ref().is_some_and(|p| p.is_file()));
+        assert!(c.toasts().is_empty(), "the scene clears its toasts");
+        let doc = inspector_doc(&c);
+        for id in [
+            "travel",
+            "travel-save-test",
+            "travel-fork",
+            "fork-verdict",
+            "travel-saved",
+        ] {
+            assert!(node(&doc, id).is_some(), "{id}");
+        }
+    }
+
+    #[test]
+    fn config_studio_steppers_stay_inside_the_refined_types() {
+        // The table matches `editor.mr`: `where self >= MIN && self <= MAX`.
+        let interface = zeile_protocol::EDITOR_INTERFACE_MR;
+        for (id, min, max) in REFINED_BOUNDS {
+            let field = interface
+                .lines()
+                .find(|l| l.trim_start().starts_with(&format!("{id}: ")))
+                .unwrap_or_else(|| panic!("editor.mr declares `{id}`"));
+            let ty = field
+                .split(':')
+                .nth(1)
+                .unwrap()
+                .split('=')
+                .next()
+                .unwrap()
+                .trim();
+            let decl = interface
+                .lines()
+                .find(|l| l.starts_with(&format!("pub type {ty} = Int where")))
+                .unwrap_or_else(|| panic!("refined type {ty}"));
+            assert!(
+                decl.contains(&format!("self >= {min} && self <= {max}")),
+                "{id}: {decl}"
+            );
+        }
+        // Every numeric stepper is covered and its range lies inside the refined type.
+        let steppers: Vec<_> = SETTINGS_CATALOG
+            .iter()
+            .filter_map(|d| match d.control {
+                SettingControl::Stepper { min, max, .. } => Some((d.id, min, max)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(steppers.len(), REFINED_BOUNDS.len(), "{steppers:?}");
+        for (id, min, max) in &steppers {
+            let (lo, hi) = refined_bounds(id).unwrap_or_else(|| panic!("{id} has bounds"));
+            assert!(
+                lo <= *min && *max <= hi,
+                "{id}: {min}..={max} outside {lo}..={hi}"
+            );
+        }
+        // Stepping far past either end lands on a value `config.mr` accepts.
+        let dir = test_dir("v1-steppers");
+        let mut c = Controller::new(ControllerOptions::isolated(&dir));
+        for (id, _, _) in &steppers {
+            let (lo, hi) = refined_bounds(id).unwrap();
+            for delta in [i64::MAX, i64::MIN, 100_000, -100_000] {
+                c.step_setting(id, delta);
+                let Some(SettingValue::Int(v)) = c.config.config().setting_value(id) else {
+                    panic!("{id} is a number");
+                };
+                assert!((lo..=hi).contains(&v), "{id} = {v} after {delta}");
+            }
+            assert!(
+                c.config.last_error().is_none(),
+                "{id}: {:?}",
+                c.config.last_error()
+            );
+        }
     }
 }

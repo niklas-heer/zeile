@@ -32,8 +32,8 @@ const TRAPS: &str = r#"
 import editor
 
 pub fn config() -> editor.EditorConfig {
-    let sizes = [12]
-    editor.EditorConfig(font_size: sizes[3])
+    let themes = ["dark"]
+    editor.EditorConfig(theme: themes[3])
 }
 "#;
 

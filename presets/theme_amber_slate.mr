@@ -19,7 +19,7 @@ const INK = "#dde3ea"
 /// The accent: the cursor line number, the active tab, links.
 const AMBER = "#f5a623"
 
-pub fn theme() -> editor.ThemeDef {
+pub pure fn theme() -> editor.ThemeDef {
     editor.ThemeDef(
         name: "amber-slate",
         is_light: false,
@@ -46,7 +46,10 @@ const HEX = "0123456789abcdef"
 
 /// One channel of a `#RRGGBB` color as 0..=255: `index` 0 is red, 1 green, 2 blue.
 /// Returns -1 when `color` is not a hex color.
-fn channel(color: String, index: Int) -> Int {
+pure fn channel(color: String, index: Int) -> Int
+    requires index >= 0 && index <= 2 else "a color has channels 0 (red), 1 (green), and 2 (blue)"
+    ensures result >= -1 && result <= 255
+{
     if !color.starts_with("#") || color.byte_len() != 7 {
         return -1
     }
@@ -57,7 +60,7 @@ fn channel(color: String, index: Int) -> Int {
 }
 
 /// Value of the hex digit at byte `at`, or -1.
-fn digit(color: String, at: Int) -> Int {
+pure fn digit(color: String, at: Int) -> Int ensures result >= -1 && result <= 15 {
     let Some(c) = color.slice(at, at + 1) else { return -1 }
     match HEX.find(c.to_ascii_lower()) {
         Some(value) => value,
@@ -66,12 +69,15 @@ fn digit(color: String, at: Int) -> Int {
 }
 
 /// Whether `color` is a `#RRGGBB` hex string.
-fn is_hex_color(color: String) -> Bool {
+pure fn is_hex_color(color: String) -> Bool {
     [0, 1, 2].all(|i| channel(color, i) >= 0)
 }
 
 /// `value` as two hex digits.
-fn hex_pair(value: Int) -> String {
+pure fn hex_pair(value: Int) -> String
+    requires value >= 0 && value <= 255 else "a color channel is 0 through 255"
+    ensures result.byte_len() == 2
+{
     let high = HEX.slice(value / 16, value / 16 + 1)
     let low = HEX.slice(value % 16, value % 16 + 1)
     match high {
@@ -85,7 +91,9 @@ fn hex_pair(value: Int) -> String {
 
 /// The color `percent` of the way from `from` to `to`, channel by channel. `mix(a, b, 0)`
 /// is `a` and `mix(a, b, 100)` is `b`. A malformed color returns `from` unchanged.
-fn mix(from: String, to: String, percent: Int) -> String {
+pure fn mix(from: String, to: String, percent: Int) -> String
+    ensures result == from || is_hex_color(result)
+{
     if !is_hex_color(from) || !is_hex_color(to) || percent < 0 || percent > 100 {
         return from
     }
@@ -98,7 +106,10 @@ fn mix(from: String, to: String, percent: Int) -> String {
 }
 
 /// Perceived brightness of a color, 0 (black) to 255 (white).
-fn brightness(color: String) -> Int {
+pure fn brightness(color: String) -> Int
+    requires is_hex_color(color) else "brightness needs a #RRGGBB color"
+    ensures result >= 0 && result <= 255
+{
     (channel(color, 0) * 299 + channel(color, 1) * 587 + channel(color, 2) * 114) / 1000
 }
 
@@ -163,4 +174,41 @@ test "malformed colors are rejected, and mixing them changes nothing" {
     assert_eq(mix("slate", "#f5a623", 50), "slate")
     assert_eq(mix("#14181d", "#f5a623", 140), "#14181d")
     assert_eq(mix("#14181d", "#f5a623", -1), "#14181d")
+}
+
+// --- Property tests (generated inputs; `assume` discards the ones outside a precondition)
+
+/// A `#RRGGBB` color drawn from `seed`, for the property tests.
+pure fn color_of(seed: Int) -> String {
+    let r = (seed % 256 + 256) % 256
+    let g = (seed / 256 % 256 + 256) % 256
+    let b = (seed / 65536 % 256 + 256) % 256
+    "#" + hex_pair(r) + hex_pair(g) + hex_pair(b)
+}
+
+test "mixing stays a hex color, between its endpoints, channel by channel"(a: Int, b: Int, percent: Int) {
+    assume(percent >= 0 && percent <= 100)
+    let from = color_of(a)
+    let to = color_of(b)
+    let out = mix(from, to, percent)
+    assert(is_hex_color(out))
+    for i in [0, 1, 2] {
+        let lo = channel(from, i).min(channel(to, i))
+        let hi = channel(from, i).max(channel(to, i))
+        assert(channel(out, i) >= lo && channel(out, i) <= hi)
+    }
+    assert_eq(mix(from, to, 0), from)
+    assert_eq(mix(from, to, 100), to)
+}
+
+test "mixing by an out-of-range percent changes nothing"(a: Int, b: Int, percent: Int) {
+    assume(percent < 0 || percent > 100)
+    assert_eq(mix(color_of(a), color_of(b), percent), color_of(a))
+}
+
+test "hex pairs round-trip through channel parsing"(seed: Int) {
+    assume(seed >= 0 && seed <= 65535)
+    let value = seed % 256
+    let color = "#" + hex_pair(value) + "0000"
+    assert_eq(channel(color, 0), value)
 }

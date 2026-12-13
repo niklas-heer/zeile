@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use morrow::{
@@ -360,12 +361,28 @@ pub struct ReplayEntrySummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayRing {
     capacity: usize,
-    entries: BTreeMap<String, VecDeque<ReplayEntry>>,
+    entries: BTreeMap<String, VecDeque<RecordedRun>>,
     /// Last id handed out; ids start at 1.
     last_id: u64,
     runs: VecDeque<ReplayEntrySummary>,
     run_capacity: usize,
 }
+
+#[derive(Debug, Clone)]
+struct RecordedRun {
+    entry: ReplayEntry,
+    program: Option<Arc<Program>>,
+}
+
+// The transcript already carries the program's identity. The optional compiled
+// program makes that recording usable offline after the plugin is reloaded.
+impl PartialEq for RecordedRun {
+    fn eq(&self, other: &Self) -> bool {
+        self.entry == other.entry
+    }
+}
+
+impl Eq for RecordedRun {}
 
 /// Recorded runs kept per plugin.
 pub const REPLAY_RING_CAPACITY: usize = 16;
@@ -405,36 +422,48 @@ impl ReplayRing {
     pub fn push(&mut self, mut entry: ReplayEntry) -> u64 {
         let id = self.next_id();
         entry.id = id;
-        self.store(entry);
+        self.store(entry, None);
         id
     }
 
-    fn store(&mut self, entry: ReplayEntry) {
+    fn store(&mut self, entry: ReplayEntry, program: Option<Arc<Program>>) {
         let ring = self.entries.entry(entry.plugin.clone()).or_default();
         if ring.len() >= self.capacity {
             ring.pop_front();
         }
-        ring.push_back(entry);
+        ring.push_back(RecordedRun { entry, program });
     }
 
     /// Log a run under a fresh id (overwriting `summary.id`), keeping `transcript_json`
     /// in the ring when present. Returns the id.
     pub fn record_run(
         &mut self,
+        summary: ReplayEntrySummary,
+        transcript_json: Option<String>,
+    ) -> u64 {
+        self.record_run_with_program(summary, transcript_json, None)
+    }
+
+    pub(crate) fn record_run_with_program(
+        &mut self,
         mut summary: ReplayEntrySummary,
         transcript_json: Option<String>,
+        program: Option<Arc<Program>>,
     ) -> u64 {
         let id = self.next_id();
         summary.id = id;
         summary.has_transcript = transcript_json.is_some();
         if let Some(transcript_json) = transcript_json {
-            self.store(ReplayEntry {
-                id,
-                timestamp_ms: summary.timestamp_ms,
-                plugin: summary.plugin.clone(),
-                export: summary.export.clone(),
-                transcript_json,
-            });
+            self.store(
+                ReplayEntry {
+                    id,
+                    timestamp_ms: summary.timestamp_ms,
+                    plugin: summary.plugin.clone(),
+                    export: summary.export.clone(),
+                    transcript_json,
+                },
+                program,
+            );
         }
         if self.runs.len() >= self.run_capacity {
             self.runs.pop_front();
@@ -453,16 +482,34 @@ impl ReplayRing {
 
     /// Oldest first.
     pub fn entries(&self, plugin: &str) -> impl Iterator<Item = &ReplayEntry> {
-        self.entries.get(plugin).into_iter().flatten()
+        self.entries
+            .get(plugin)
+            .into_iter()
+            .flatten()
+            .map(|run| &run.entry)
     }
 
     pub fn latest(&self, plugin: &str) -> Option<&ReplayEntry> {
-        self.entries.get(plugin).and_then(VecDeque::back)
+        self.entries
+            .get(plugin)
+            .and_then(VecDeque::back)
+            .map(|run| &run.entry)
     }
 
     /// The recorded transcript of run `id`, if it is still in the ring.
     pub fn find(&self, id: u64) -> Option<&ReplayEntry> {
-        self.entries.values().flatten().find(|entry| entry.id == id)
+        self.recorded_run(id).map(|run| &run.entry)
+    }
+
+    pub(crate) fn recorded_program(&self, id: u64) -> Option<&Arc<Program>> {
+        self.recorded_run(id)?.program.as_ref()
+    }
+
+    fn recorded_run(&self, id: u64) -> Option<&RecordedRun> {
+        self.entries
+            .values()
+            .flatten()
+            .find(|run| run.entry.id == id)
     }
 
     /// Every logged run, oldest first, with `has_transcript` as recorded at run time.

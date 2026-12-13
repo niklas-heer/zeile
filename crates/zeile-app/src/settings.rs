@@ -400,13 +400,24 @@ impl Controller {
         }
     }
 
-    /// Moves the stepper setting `id` by `delta` in its own units, within its range.
+    /// Moves the stepper setting `id` by `delta` in its own units, within its range and
+    /// within the Morrow refined type `editor.mr` gives the field ([`REFINED_BOUNDS`]), so
+    /// the Config Studio can never write a `config.mr` that fails its type check.
     pub(crate) fn step_setting(&mut self, id: &str, delta: i64) -> bool {
         let Some(SettingValue::Int(now)) = self.config.config().setting_value(id) else {
             self.toast("warning", "Not a number setting", id);
             return false;
         };
-        self.set_setting(id, &SettingValue::Int(now.saturating_add(delta)))
+        let mut next = now.saturating_add(delta);
+        if let Some(SettingControl::Stepper { min, max, .. }) =
+            setting_descriptor(id).map(|d| d.control)
+        {
+            next = next.clamp(min, max);
+        }
+        if let Some((min, max)) = refined_bounds(id) {
+            next = next.clamp(min, max);
+        }
+        self.set_setting(id, &SettingValue::Int(next))
     }
 
     /// Puts setting `id` back to its built-in default.
@@ -621,6 +632,25 @@ impl Controller {
             _ => false,
         };
     }
+}
+
+/// The Morrow v1.0 refined-type bounds of every numeric setting in `editor.mr`
+/// (`pub type FontSize = Int where self >= 10 && self <= 28`, ...), as `(id, min, max)`.
+/// Each stepper's own range must lie inside these; a test checks them against the source.
+pub(crate) const REFINED_BOUNDS: [(&str, i64, i64); 5] = [
+    ("font_size", 10, 28),
+    ("line_height_pct", 115, 200),
+    ("tab_width", 1, 16),
+    ("zen_width", 400, 1600),
+    ("whichkey_delay_ms", 0, 5000),
+];
+
+/// The refined-type bounds of numeric setting `id`.
+pub(crate) fn refined_bounds(id: &str) -> Option<(i64, i64)> {
+    REFINED_BOUNDS
+        .iter()
+        .find(|(name, _, _)| *name == id)
+        .map(|&(_, min, max)| (min, max))
 }
 
 /// One press of `C-=` or `C-minus`, in points.

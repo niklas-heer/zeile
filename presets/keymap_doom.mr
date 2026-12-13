@@ -7,7 +7,7 @@
 ///
 /// Your own `keybindings` in `config.mr` are applied after this preset.
 
-pub fn keybindings() -> Map<String, String> {
+pub pure fn keybindings() -> Map<String, String> {
     [
         // Evil motions
         "0": "line_start",

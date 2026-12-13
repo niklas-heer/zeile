@@ -9,6 +9,9 @@
 //! - [`themes`]: pure standalone theme files (`~/.config/zeile/themes/*.mr`).
 //! - [`profiling`]: deterministic profiles, hotspots, and flame graphs of plugin runs.
 //! - [`regression`]: regression replays of recorded runs against changed programs.
+//! - [`impact`]: behavioral and permission impact of candidate reloads.
+//! - [`time_travel`]: offline replay forks and generated regression tests.
+//! - [`verify`]: symbolic coverage and differential comparison of pure exports.
 //! - [`sealed_state`]: tamper-evident plugin state in Morrow `MRSE` v1 envelopes.
 //!
 //! This crate never depends on `rune` or an async runtime.
@@ -17,12 +20,15 @@
 pub mod bridge;
 pub mod capabilities;
 pub mod config;
+pub mod impact;
 pub mod profiling;
 pub mod regression;
 pub mod runner;
 pub mod sealed_state;
 pub mod supervisor;
 pub mod themes;
+pub mod time_travel;
+pub mod verify;
 
 pub use bridge::{
     AGENT_CONTROL_ACTIONS, BufferReadView, EMPTY_AGENT_ACTIVITY_JSON, EMPTY_AGENT_PROVIDERS_JSON,
@@ -39,6 +45,7 @@ pub use config::{
     ConfigDiagnostics, ConfigManager, default_config_path, keymap_preset_bindings,
     normalize_keymap_name,
 };
+pub use impact::{ImpactGroupSummary, PluginImpactSummary, analyze_source_impact};
 pub use profiling::{
     FunctionHotspot, MAX_PROFILE_HOTSPOTS, PROFILE_FUEL_REGRESSION_PCT, PluginProfileSummary,
     ProfileBaseline, profile_recorded_run,
@@ -63,3 +70,5 @@ pub use themes::{
     default_themes_dir, load_default_themes, load_theme_file, load_theme_source, load_themes_dir,
     theme_limits,
 };
+pub use time_travel::{ForkCallComparison, RecordedHostCall, TimeTravelDiff};
+pub use verify::{CompareSummary, ExploreSummary, compare_plugin_exports, explore_source};

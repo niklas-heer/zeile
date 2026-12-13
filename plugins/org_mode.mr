@@ -65,19 +65,19 @@ record OrgState {
 
 // --- State ------------------------------------------------------------------------------
 
-fn is_tab(t: String) -> Bool {
+pure fn is_tab(t: String) -> Bool {
     t == "agenda" || t == "todo" || t == "done" || t == "all"
 }
 
-fn default_state() -> OrgState {
+pure fn default_state() -> OrgState {
     OrgState(tab: "agenda", status: "")
 }
 
-fn encode(st: OrgState) -> editor.StateEnvelope {
+pure fn encode(st: OrgState) -> editor.StateEnvelope {
     editor.StateEnvelope(version: 1, json: st.to_json())
 }
 
-fn decode(env: editor.StateEnvelope) -> OrgState {
+pure fn decode(env: editor.StateEnvelope) -> OrgState {
     let parsed: Result<OrgState, String> = env.json.parse_json()
     match parsed {
         Ok(st) => if is_tab(st.tab) { st } else { default_state() },
@@ -85,11 +85,23 @@ fn decode(env: editor.StateEnvelope) -> OrgState {
     }
 }
 
-pub fn init() -> editor.StateEnvelope {
+pub pure fn init() -> editor.StateEnvelope ensures result.version == 1 {
     encode(default_state())
 }
 
-pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+    editor.buffer_id,
+    editor.buffer_path,
+    editor.cursor_line,
+    editor.jump_to,
+    editor.line_count,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.propose_edit,
+    editor.set_status,
+]
+    ensures result.version == 1
+{
     let st = decode(state)
     match ev {
         editor.Event::Action(a) => apply_action(st, a),
@@ -97,19 +109,37 @@ pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnve
     }
 }
 
-fn with_status(st: OrgState, msg: String) -> editor.StateEnvelope {
+fn with_status(st: OrgState, msg: String) -> editor.StateEnvelope uses [editor.set_status]
+    requires !msg.is_empty() else "status message cannot be empty"
+{
     let _ = editor.set_status(msg)
     encode(OrgState(..st, status: msg))
 }
 
-fn apply_action(st: OrgState, a: editor.Action) -> editor.StateEnvelope {
+/// `line` clamped to a valid zero-based line index. Action arguments come from key
+/// bindings and host JSON, so a negative one must never reach `editor.jump_to`.
+pure fn line_index(line: Int) -> editor.NonNegative {
+    if line < 0 { 0 } else { line }
+}
+
+fn apply_action(st: OrgState, a: editor.Action) -> editor.StateEnvelope uses [
+    editor.buffer_id,
+    editor.buffer_path,
+    editor.cursor_line,
+    editor.jump_to,
+    editor.line_count,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.propose_edit,
+    editor.set_status,
+] {
     if let Some(tab) = a.name.strip_prefix("org:tab:") {
         return if is_tab(tab) { encode(OrgState(tab: tab, status: "")) } else { encode(st) }
     }
     match a.name {
         "org:jump" => {
             let path = if a.text_arg.is_empty() { editor.buffer_path() } else { a.text_arg }
-            let _ = editor.jump_to(path, a.int_arg)
+            let _ = editor.jump_to(path, line_index(a.int_arg))
             encode(st)
         },
         "org:cycle_todo" => edit_line(st, a, "cycle"),
@@ -134,11 +164,11 @@ record Heading {
     rest: String,
 }
 
-fn stars(level: Int) -> String {
+pure fn stars(level: Int) -> String {
     stdtext.repeat("*", level)
 }
 
-fn star_count(line: String) -> Int {
+pure fn star_count(line: String) -> Int ensures result >= 0 && result <= line.byte_len() {
     let mut n = 0
     while line.slice(n, n + 1) == Some("*") {
         n = n + 1
@@ -147,7 +177,7 @@ fn star_count(line: String) -> Int {
 }
 
 /// The heading on `line`: one or more `*` at column 0 followed by a space (or nothing).
-fn parse_heading(line: String) -> Option<Heading> {
+pure fn parse_heading(line: String) -> Option<Heading> {
     let level = star_count(line)
     if level == 0 {
         return None
@@ -171,7 +201,7 @@ fn parse_heading(line: String) -> Option<Heading> {
     Some(Heading(level: level, keyword: "", rest: body))
 }
 
-fn render_heading(h: Heading) -> String {
+pure fn render_heading(h: Heading) -> String {
     let head = stars(h.level)
     let kw = if h.keyword.is_empty() { "" } else { " " + h.keyword }
     let rest = if h.rest.is_empty() { "" } else { " " + h.rest }
@@ -179,7 +209,7 @@ fn render_heading(h: Heading) -> String {
 }
 
 /// The keyword after `kw`. Waiting and next-up tasks start; cancelled tasks clear.
-fn next_keyword(kw: String) -> String {
+pure fn next_keyword(kw: String) -> String {
     match kw {
         "" => TODO,
         "TODO" => PROGRESS,
@@ -191,13 +221,13 @@ fn next_keyword(kw: String) -> String {
 }
 
 /// `line` with its TODO keyword cycled, or `None` when it is not a heading.
-fn cycle_line(line: String) -> Option<String> {
+pure fn cycle_line(line: String) -> Option<String> {
     let h = parse_heading(line)?
     Some(render_heading(Heading(..h, keyword: next_keyword(h.keyword))))
 }
 
 /// `line` promoted one level (`**` → `*`), or `None` at level 1 or for non-headings.
-fn promote_line(line: String) -> Option<String> {
+pure fn promote_line(line: String) -> Option<String> {
     let h = parse_heading(line)?
     if h.level <= 1 {
         return None
@@ -206,7 +236,7 @@ fn promote_line(line: String) -> Option<String> {
 }
 
 /// `line` demoted one level (`*` → `**`), or `None` for non-headings.
-fn demote_line(line: String) -> Option<String> {
+pure fn demote_line(line: String) -> Option<String> {
     let _ = parse_heading(line)?
     Some("*" + line)
 }
@@ -218,7 +248,7 @@ record Checkbox {
     checked: Bool,
 }
 
-fn leading_spaces(line: String) -> Int {
+pure fn leading_spaces(line: String) -> Int ensures result >= 0 && result <= line.byte_len() {
     let mut n = 0
     while line.slice(n, n + 1) == Some(" ") || line.slice(n, n + 1) == Some("\t") {
         n = n + 1
@@ -226,7 +256,7 @@ fn leading_spaces(line: String) -> Int {
     n
 }
 
-fn is_digit_at(s: String, i: Int) -> Bool {
+pure fn is_digit_at(s: String, i: Int) -> Bool {
     match s.slice(i, i + 1) {
         Some(c) => c >= "0" && c <= "9",
         None => false,
@@ -236,7 +266,7 @@ fn is_digit_at(s: String, i: Int) -> Bool {
 /// Byte length of the list bullet (with its trailing space) that starts `rest`, or 0.
 /// Unordered bullets are `- `, `+ `, and `* ` (the last only when indented, because a `*`
 /// at column 0 is a heading); ordered bullets are digits followed by `. ` or `) `.
-fn bullet_len(rest: String, indent: Int) -> Int {
+pure fn bullet_len(rest: String, indent: Int) -> Int {
     if rest.starts_with("- ") || rest.starts_with("+ ") {
         return 2
     }
@@ -254,7 +284,7 @@ fn bullet_len(rest: String, indent: Int) -> Int {
     if sep == Some(". ") || sep == Some(") ") { d + 2 } else { 0 }
 }
 
-fn checkbox_of(line: String) -> Option<Checkbox> {
+pure fn checkbox_of(line: String) -> Option<Checkbox> {
     let indent = leading_spaces(line)
     let rest = line.slice(indent, line.byte_len()).unwrap_or("")
     let bullet = bullet_len(rest, indent)
@@ -273,7 +303,7 @@ fn checkbox_of(line: String) -> Option<Checkbox> {
 }
 
 /// `line` with its checkbox flipped, or `None` when it has none.
-fn toggle_line(line: String) -> Option<String> {
+pure fn toggle_line(line: String) -> Option<String> {
     let cb = checkbox_of(line)?
     let head = line.slice(0, cb.box_at)?
     let tail = line.slice(cb.box_at + 3, line.byte_len())?
@@ -288,11 +318,11 @@ record Cookie {
     percent: Bool,
 }
 
-fn digits_or_empty(s: String) -> Bool {
+pure fn digits_or_empty(s: String) -> Bool {
     s.is_empty() || stdtext.is_ascii_digit(s)
 }
 
-fn is_cookie(inner: String) -> Bool {
+pure fn is_cookie(inner: String) -> Bool {
     if let Some(p) = inner.strip_suffix("%") {
         return digits_or_empty(p)
     }
@@ -302,7 +332,7 @@ fn is_cookie(inner: String) -> Bool {
     }
 }
 
-fn find_cookie(text: String) -> Option<Cookie> {
+pure fn find_cookie(text: String) -> Option<Cookie> {
     let mut base = 0
     let mut rest = text
     while true {
@@ -320,7 +350,9 @@ fn find_cookie(text: String) -> Option<Cookie> {
     None
 }
 
-fn cookie_text(done: Int, total: Int, percent: Bool) -> String {
+pure fn cookie_text(done: Int, total: Int, percent: Bool) -> String
+    requires done >= 0 && done <= total else "a statistics cookie counts 0 <= done <= total"
+{
     if percent {
         let pct = if total == 0 { 0 } else { done * 100 / total }
         "[" + pct.to_string() + "%]"
@@ -332,13 +364,18 @@ fn cookie_text(done: Int, total: Int, percent: Bool) -> String {
 // --- Buffer edits -----------------------------------------------------------------------
 
 /// Replace line `line` (whose current text is `old`, starting at byte `start`) with `new`.
-fn replace_line(start: Int, old: String, new: String) -> Bool {
+fn replace_line(start: Int, old: String, new: String) -> Bool uses [
+    editor.buffer_id,
+    editor.propose_edit,
+]
+    requires start >= 0 else "replace_line needs the start byte of a buffer line"
+{
     editor.propose_edit(editor.buffer_id(), start, start + old.byte_len(), new)
 }
 
 /// The line an editing action targets: the agenda task's line when it names the active
 /// buffer, otherwise the cursor line. `None` when the task lives in another file.
-fn target_line(a: editor.Action) -> Option<Int> {
+fn target_line(a: editor.Action) -> Option<Int> uses [editor.buffer_path, editor.cursor_line] {
     if a.text_arg.is_empty() {
         return Some(editor.cursor_line())
     }
@@ -348,7 +385,7 @@ fn target_line(a: editor.Action) -> Option<Int> {
     None
 }
 
-fn transform(kind: String, line: String) -> Option<String> {
+pure fn transform(kind: String, line: String) -> Option<String> {
     match kind {
         "cycle" => cycle_line(line),
         "checkbox" => toggle_line(line),
@@ -357,7 +394,7 @@ fn transform(kind: String, line: String) -> Option<String> {
     }
 }
 
-fn refusal(kind: String) -> String {
+pure fn refusal(kind: String) -> String {
     match kind {
         "checkbox" => "No checkbox on this line",
         "promote" => "Cannot promote: not a heading below level 1",
@@ -365,9 +402,19 @@ fn refusal(kind: String) -> String {
     }
 }
 
-fn edit_line(st: OrgState, a: editor.Action, kind: String) -> editor.StateEnvelope {
+fn edit_line(st: OrgState, a: editor.Action, kind: String) -> editor.StateEnvelope uses [
+    editor.buffer_id,
+    editor.buffer_path,
+    editor.cursor_line,
+    editor.jump_to,
+    editor.line_count,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.propose_edit,
+    editor.set_status,
+] {
     let Some(line) = target_line(a) else {
-        let _ = editor.jump_to(a.text_arg, a.int_arg)
+        let _ = editor.jump_to(a.text_arg, line_index(a.int_arg))
         return with_status(st, "Opened " + a.text_arg + "; run the command again to edit the task")
     }
     if line < 0 {
@@ -408,7 +455,9 @@ record Counted {
 
 /// Done and total checkboxes at the shallowest indentation of `boxes`, so nested
 /// sub-items never count twice toward their heading's cookie.
-fn top_level_counts(boxes: List<Checkbox>) -> Counted {
+pure fn top_level_counts(boxes: List<Checkbox>) -> Counted
+    ensures result.done >= 0 && result.done <= result.total && result.total <= boxes.len()
+{
     let mut min = -1
     for b in boxes {
         if min < 0 || b.indent < min {
@@ -433,7 +482,15 @@ fn top_level_counts(boxes: List<Checkbox>) -> Counted {
 /// to the same snapshot. When the list runs past `COOKIE_SCAN` lines without reaching the
 /// next heading or the end of the buffer, the count would be incomplete, so the cookie is
 /// left untouched.
-fn update_cookie(line: Int, new: String) {
+fn update_cookie(line: Int, new: String) uses [
+    editor.buffer_id,
+    editor.line_count,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.propose_edit,
+]
+    requires line >= 0 else "update_cookie needs a non-negative checkbox line"
+{
     let floor = (line - COOKIE_SCAN).max(0)
     let mut h = line - 1
     let mut heading = ""
@@ -496,7 +553,7 @@ fn update_cookie(line: Int, new: String) {
 
 // --- Agenda data ------------------------------------------------------------------------
 
-fn host_tasks() -> List<editor.OrgTaskInfo> {
+fn host_tasks() -> List<editor.OrgTaskInfo> uses [editor.org_agenda_json] {
     let raw = editor.org_agenda_json()
     if raw.trim().is_empty() {
         return []
@@ -505,24 +562,24 @@ fn host_tasks() -> List<editor.OrgTaskInfo> {
     parsed.unwrap_or([])
 }
 
-fn is_done(t: editor.OrgTaskInfo) -> Bool {
+pure fn is_done(t: editor.OrgTaskInfo) -> Bool {
     t.state == DONE || t.state == CANCELLED || t.state == CANCELED
 }
 
-fn is_progress(t: editor.OrgTaskInfo) -> Bool {
+pure fn is_progress(t: editor.OrgTaskInfo) -> Bool {
     t.state == PROGRESS
 }
 
-fn is_dated(t: editor.OrgTaskInfo) -> Bool {
+pure fn is_dated(t: editor.OrgTaskInfo) -> Bool {
     !t.scheduled.is_empty() || !t.deadline.is_empty()
 }
 
-fn is_task(t: editor.OrgTaskInfo) -> Bool {
+pure fn is_task(t: editor.OrgTaskInfo) -> Bool {
     !t.state.is_empty() || is_dated(t)
 }
 
 /// The section a task belongs to on `tab`, or `""` when the tab hides it.
-fn bucket(t: editor.OrgTaskInfo, tab: String) -> String {
+pure fn bucket(t: editor.OrgTaskInfo, tab: String) -> String {
     if !is_task(t) {
         return ""
     }
@@ -538,7 +595,7 @@ fn bucket(t: editor.OrgTaskInfo, tab: String) -> String {
 }
 
 /// Earliest of deadline and scheduled date (ISO dates sort as strings).
-fn date_key(t: editor.OrgTaskInfo) -> String {
+pure fn date_key(t: editor.OrgTaskInfo) -> String {
     if t.deadline.is_empty() {
         return t.scheduled
     }
@@ -548,7 +605,7 @@ fn date_key(t: editor.OrgTaskInfo) -> String {
     if t.deadline < t.scheduled { t.deadline } else { t.scheduled }
 }
 
-fn priority_key(p: String) -> String {
+pure fn priority_key(p: String) -> String {
     match p {
         "A" => "0",
         "B" => "1",
@@ -557,7 +614,7 @@ fn priority_key(p: String) -> String {
     }
 }
 
-fn priority_face(p: String) -> editor.Face {
+pure fn priority_face(p: String) -> editor.Face {
     match p {
         "A" => editor.Face::Error,
         "B" => editor.Face::Warning,
@@ -565,7 +622,7 @@ fn priority_face(p: String) -> editor.Face {
     }
 }
 
-fn state_face(state: String) -> editor.Face {
+pure fn state_face(state: String) -> editor.Face {
     match state {
         "TODO" => editor.Face::Warning,
         "NEXT" => editor.Face::Warning,
@@ -577,7 +634,10 @@ fn state_face(state: String) -> editor.Face {
 }
 
 /// A UTF-8-safe byte prefix of `s` of at most `max` bytes.
-fn byte_prefix(s: String, max: Int) -> String {
+pure fn byte_prefix(s: String, max: Int) -> String
+    requires max >= 0 else "byte_prefix needs a non-negative byte budget"
+    ensures result.byte_len() <= max
+{
     if s.byte_len() <= max {
         return s
     }
@@ -591,12 +651,12 @@ fn byte_prefix(s: String, max: Int) -> String {
     ""
 }
 
-fn short_title(s: String) -> String {
+pure fn short_title(s: String) -> String {
     let t = if s.trim().is_empty() { "(untitled)" } else { s.trim() }
     stdtext.truncate(byte_prefix(t, TITLE_PRECUT), MAX_TITLE, "…")
 }
 
-fn date_detail(t: editor.OrgTaskInfo) -> String {
+pure fn date_detail(t: editor.OrgTaskInfo) -> String {
     let mut parts: List<String> = []
     if !t.deadline.is_empty() {
         parts.push("DEADLINE " + t.deadline)
@@ -607,11 +667,11 @@ fn date_detail(t: editor.OrgTaskInfo) -> String {
     parts.join(" · ")
 }
 
-fn location(t: editor.OrgTaskInfo) -> String {
+pure fn location(t: editor.OrgTaskInfo) -> String {
     t.path + ":" + (t.line + 1).to_string()
 }
 
-fn jump_action(t: editor.OrgTaskInfo) -> editor.Action {
+pure fn jump_action(t: editor.OrgTaskInfo) -> editor.Action {
     editor.Action(name: "org:jump", int_arg: t.line, text_arg: t.path)
 }
 
@@ -622,7 +682,7 @@ record Group {
     tasks: List<editor.OrgTaskInfo>,
 }
 
-fn section_title(key: String) -> String {
+pure fn section_title(key: String) -> String {
     match key {
         "dated" => "DEADLINES & SCHEDULED",
         "progress" => "IN PROGRESS",
@@ -631,7 +691,7 @@ fn section_title(key: String) -> String {
     }
 }
 
-fn groups_for(tasks: List<editor.OrgTaskInfo>, tab: String) -> List<Group> {
+pure fn groups_for(tasks: List<editor.OrgTaskInfo>, tab: String) -> List<Group> {
     let mut dated: List<editor.OrgTaskInfo> = []
     let mut progress: List<editor.OrgTaskInfo> = []
     let mut todo: List<editor.OrgTaskInfo> = []
@@ -661,7 +721,7 @@ record Counts {
     done: Int,
 }
 
-fn counts_of(tasks: List<editor.OrgTaskInfo>) -> Counts {
+pure fn counts_of(tasks: List<editor.OrgTaskInfo>) -> Counts {
     let mut c = Counts(scheduled: 0, progress: 0, open: 0, done: 0)
     for t in tasks {
         if !is_task(t) {
@@ -684,11 +744,11 @@ fn counts_of(tasks: List<editor.OrgTaskInfo>) -> Counts {
 
 // --- Rendering --------------------------------------------------------------------------
 
-fn styled(text: String, face: editor.Face) -> editor.GenLine {
+pure fn styled(text: String, face: editor.Face) -> editor.GenLine {
     editor.GenLine(text: text, spans: [editor.Span(start: 0, end: text.byte_len(), face: face)])
 }
 
-fn tab_label(tab: String) -> String {
+pure fn tab_label(tab: String) -> String {
     match tab {
         "agenda" => "Agenda",
         "todo" => "TODO",
@@ -698,7 +758,7 @@ fn tab_label(tab: String) -> String {
 }
 
 /// One agenda line: `  STATE [#P] Title  dates  path:line`, jumping to the task on Enter.
-fn task_line(t: editor.OrgTaskInfo, section: String) -> editor.GenLine {
+pure fn task_line(t: editor.OrgTaskInfo, section: String) -> editor.GenLine {
     let state = if t.state.is_empty() { "-" } else { t.state }
     let mut text = "  " + state
     let mut spans = [editor.Span(start: 2, end: text.byte_len(), face: state_face(t.state))]
@@ -724,7 +784,7 @@ fn task_line(t: editor.OrgTaskInfo, section: String) -> editor.GenLine {
     editor.GenLine(text: text, spans: spans, depth: 1, section: section, action: Some(jump_action(t)))
 }
 
-fn tab_button(tab: String, active: String) -> editor.UiNode {
+pure fn tab_button(tab: String, active: String) -> editor.UiNode {
     editor.UiNode(
         id: "org.tab." + tab,
         kind: editor.NodeKind::Button,
@@ -735,18 +795,18 @@ fn tab_button(tab: String, active: String) -> editor.UiNode {
     )
 }
 
-fn muted_text(id: String, text: String) -> editor.UiNode {
+pure fn muted_text(id: String, text: String) -> editor.UiNode {
     editor.UiNode(id: id, kind: editor.NodeKind::Text, text: text, face: editor.Face::Muted)
 }
 
 /// The one-line summary: `3 due · 2 active · 4 open · 2 done`.
-fn stat_text(c: Counts) -> String {
+pure fn stat_text(c: Counts) -> String {
     c.scheduled.to_string() + " due · " + c.progress.to_string() + " active · " + c.open.to_string() + " open · " + c.done.to_string() + " done"
 }
 
 /// `2026-12-10` as `Dec 10`. Anything that is not an ISO date is returned cut to its first
 /// ten bytes, so a detail never grows past a short date.
-fn short_date(iso: String) -> String {
+pure fn short_date(iso: String) -> String {
     let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
     let parts = iso.trim().split("-")
     if parts.len() >= 3 {
@@ -762,7 +822,7 @@ fn short_date(iso: String) -> String {
 
 /// Compact date of a task: `due Dec 10` for a deadline, `Dec 12` for a scheduled date. The
 /// earlier of the two wins, as in the agenda order.
-fn date_short(t: editor.OrgTaskInfo) -> String {
+pure fn date_short(t: editor.OrgTaskInfo) -> String {
     let key = date_key(t)
     if key.is_empty() {
         return ""
@@ -771,7 +831,7 @@ fn date_short(t: editor.OrgTaskInfo) -> String {
 }
 
 /// Right-hand detail of a task row: priority, then the short date.
-fn row_detail(t: editor.OrgTaskInfo) -> String {
+pure fn row_detail(t: editor.OrgTaskInfo) -> String {
     let mut parts: List<String> = []
     if !t.priority.is_empty() {
         parts.push("#" + t.priority)
@@ -784,7 +844,7 @@ fn row_detail(t: editor.OrgTaskInfo) -> String {
 }
 
 /// Icon name of a task by its TODO keyword.
-fn state_icon(state: String) -> String {
+pure fn state_icon(state: String) -> String {
     match state {
         "IN-PROGRESS" => "circle-dot",
         "WAITING" => "clock",
@@ -797,7 +857,7 @@ fn state_icon(state: String) -> String {
 }
 
 /// Sidebar row for one task: the readable title, with priority and a short date as detail.
-fn task_row(t: editor.OrgTaskInfo, n: Int) -> editor.UiNode {
+pure fn task_row(t: editor.OrgTaskInfo, n: Int) -> editor.UiNode {
     editor.UiNode(
         id: "org.item." + n.to_string(),
         kind: editor.NodeKind::ListItem,
@@ -809,11 +869,15 @@ fn task_row(t: editor.OrgTaskInfo, n: Int) -> editor.UiNode {
     )
 }
 
-fn more_text(hidden: Int) -> String {
+pure fn more_text(hidden: Int) -> String {
     "… " + hidden.to_string() + " more tasks"
 }
 
-pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [
+    editor.org_agenda_json,
+]
+    ensures !result.title.is_empty()
+{
     let st = decode(state)
     let tasks = host_tasks()
     let counts = counts_of(tasks)
@@ -918,15 +982,15 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
 
 // --- Tests ------------------------------------------------------------------------------
 
-fn state_of(tab: String) -> editor.StateEnvelope {
+pure fn state_of(tab: String) -> editor.StateEnvelope {
     encode(OrgState(tab: tab, status: ""))
 }
 
-fn act(name: String) -> editor.Event {
+pure fn act(name: String) -> editor.Event {
     editor.Event::Action(editor.Action(name: name))
 }
 
-fn task(path: String, line: Int, state: String, priority: String, title: String, scheduled: String, deadline: String) -> editor.OrgTaskInfo {
+pure fn task(path: String, line: Int, state: String, priority: String, title: String, scheduled: String, deadline: String) -> editor.OrgTaskInfo {
     editor.OrgTaskInfo(
         path: path,
         line: line,
@@ -940,7 +1004,7 @@ fn task(path: String, line: Int, state: String, priority: String, title: String,
     )
 }
 
-fn sample_tasks() -> String {
+pure fn sample_tasks() -> String {
     [
         task("inbox.org", 0, "TODO", "B", "Write release notes", "", ""),
         task("inbox.org", 4, "IN-PROGRESS", "A", "Ship org mode", "", ""),
@@ -1329,7 +1393,7 @@ test "agenda view groups dated and in-progress tasks" {
 }
 
 /// Every node is a root or the child of exactly one node, and ids are unique.
-fn well_formed(doc: editor.UiDocument) -> Bool {
+pure fn well_formed(doc: editor.UiDocument) -> Bool {
     let reached = doc.roots.concat(doc.nodes.flat_map(|n| n.children))
     let ids = doc.nodes.map(|n| n.id)
     reached.len() == doc.nodes.len() && reached.unique().len() == reached.len() && ids.unique().len() == ids.len()
@@ -1391,7 +1455,7 @@ test "empty or broken agenda data renders an empty state" {
     assert(well_formed(v.panel))
 }
 
-fn many_tasks(n: Int) -> String {
+pure fn many_tasks(n: Int) -> String {
     let mut out: List<editor.OrgTaskInfo> = []
     for i in 0..n {
         let state = if i % 3 == 0 { "DONE" } else if i % 3 == 1 { "TODO" } else { "IN-PROGRESS" }
@@ -1411,4 +1475,42 @@ test "large agendas cap rendered items" {
     assert(rows.all(|n| n.kind == editor.NodeKind::ListItem))
     assert(v.panel.nodes.any(|n| n.id == "org.more" && n.text == "… 260 more tasks"))
     assert(well_formed(v.panel))
+}
+
+// --- Property tests (generated inputs; `assume` discards the ones outside a precondition)
+
+test "promote undoes demote on every heading"(n: Int, title: String) {
+    assume(n >= 0 && n <= 65536)
+    let line = stars(1 + n % 8) + " " + title
+    let down = demote_line(line).unwrap_or("")
+    assert_eq(star_count(down), star_count(line) + 1)
+    assert_eq(promote_line(down), Some(line))
+}
+
+test "cycling a TODO keyword keeps the heading level"(n: Int, title: String) {
+    assume(n >= 0 && n <= 65536)
+    let line = stars(1 + n % 8) + " " + title
+    let cycled = cycle_line(line).unwrap_or("")
+    assert_eq(star_count(cycled), star_count(line))
+    assert(parse_heading(cycled).is_some())
+}
+
+test "toggling a checkbox twice restores the line and keeps its length"(n: Int, text: String) {
+    assume(n >= 0 && n <= 65536)
+    let bullet = ["- ", "+ ", "1. ", "12) "][n % 4]
+    let checked = n % 2 == 0
+    let line = stdtext.repeat(" ", n % 9) + bullet + (if checked { "[X]" } else { "[ ]" }) + " " + text
+    let once = toggle_line(line).unwrap_or("")
+    assert_eq(once.byte_len(), line.byte_len())
+    assert_eq(checkbox_of(once).map(|c| c.checked), Some(!checked))
+    assert_eq(toggle_line(once), Some(line))
+}
+
+test "statistics cookies stay within their bounds"(seed: Int, total: Int) {
+    assume(total >= 0 && total <= 65536)
+    let rem = seed % (total + 1)
+    let done = if rem < 0 { -rem } else { rem }
+    assert_eq(cookie_text(done, total, false), "[" + done.to_string() + "/" + total.to_string() + "]")
+    let pct = cookie_text(done, total, true).strip_prefix("[").unwrap_or("").strip_suffix("%]").unwrap_or("").parse_int().unwrap_or(-1)
+    assert(pct >= 0 && pct <= 100)
 }

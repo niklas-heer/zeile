@@ -7,7 +7,7 @@ import editor
 /// value and never calls an `editor.*` function. Every color is a `#RRGGBB` string, and
 /// any field you leave out keeps Zeile's default dark palette.
 
-pub fn theme() -> editor.ThemeDef {
+pub pure fn theme() -> editor.ThemeDef {
     editor.ThemeDef(
         name: "amber-studio",
         is_light: false,
@@ -31,7 +31,7 @@ pub fn theme() -> editor.ThemeDef {
 }
 
 /// Whether `color` is a `#RRGGBB` hex string.
-fn is_hex_color(color: String) -> Bool {
+pure fn is_hex_color(color: String) -> Bool {
     if !color.starts_with("#") || color.byte_len() != 7 {
         return false
     }

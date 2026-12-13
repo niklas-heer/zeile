@@ -48,7 +48,7 @@ pub const PLUGIN_MANAGER_MR: &str = include_str!("../../../plugins/plugin_manage
 pub const FILES_MR: &str = include_str!("../../../plugins/files.mr");
 pub const FORGE_REVIEWS_MR: &str = include_str!("../../../plugins/forge_reviews.mr");
 
-/// Pure keymap preset modules. Each exports `pub fn keybindings() -> Map<String, String>`
+/// Pure keymap preset modules. Each exports `pub pure fn keybindings() -> Map<String, String>`
 /// in `config.mr` keybinding syntax (`"C-s": "save"`, `"insert:C-a": "line_start"`),
 /// applied on top of Zeile's Helix-style defaults.
 pub const KEYMAP_HELIX_MR: &str = include_str!("../../../presets/keymap_helix.mr");
@@ -68,7 +68,7 @@ pub const BUILTIN_KEYMAP_PRESETS: &[(&str, &str)] = &[
     ("zed", KEYMAP_ZED_MR),
 ];
 
-/// A sample standalone theme file (`pub fn theme() -> editor.ThemeDef`), the template
+/// A sample standalone theme file (`pub pure fn theme() -> editor.ThemeDef`), the template
 /// for `~/.config/zeile/themes/<name>.mr`.
 pub const EXAMPLE_THEME_SOURCE: &str = include_str!("../../../presets/theme_example.mr");
 

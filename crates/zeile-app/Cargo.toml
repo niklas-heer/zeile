@@ -20,5 +20,9 @@ zeile-protocol.workspace = true
 zeile-services.workspace = true
 zeile-ui-rune.workspace = true
 
+[dev-dependencies]
+# Runs the Morrow `test` blocks of the `zeile init` templates (`morrow::run_tests`).
+morrow.workspace = true
+
 [lints]
 workspace = true

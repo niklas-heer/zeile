@@ -15,7 +15,7 @@ import editor
 /// - `custom_themes` defines themes inline, for example
 ///   `custom_themes: [editor.ThemeDef(name: "midnight", bg: "#0b0d12", accent: "#ff9e64")]`
 ///   with `theme: "midnight"`. Unset colors keep the default palette. Standalone theme
-///   files in `~/.config/zeile/themes/<name>.mr` export `pub fn theme() -> editor.ThemeDef`.
+///   files in `~/.config/zeile/themes/<name>.mr` export `pub pure fn theme() -> editor.ThemeDef`.
 /// - `agent_command` names the coding agent Agent Studio runs, as a program plus leading
 ///   arguments, for example `agent_command: ["claude", "-p"]` or `["codex", "exec"]`. The
 ///   host appends your prompt as one final argument and starts the program directly, never
@@ -28,7 +28,7 @@ import editor
 /// - `ligatures` turns programming ligatures on or off; `nerd_font` prefers installed Nerd
 ///   Fonts and their icon glyphs.
 
-pub fn config() -> editor.EditorConfig {
+pub pure fn config() -> editor.EditorConfig {
     editor.EditorConfig(
         keybindings: [
             "space f": "file_picker",

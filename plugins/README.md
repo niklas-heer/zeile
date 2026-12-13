@@ -37,10 +37,17 @@ Two more files live here and are not plugins:
 A plugin exports three functions:
 
 ```morrow
-pub fn init() -> editor.StateEnvelope
-pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope
-pub fn view(state: editor.StateEnvelope) -> editor.PluginView
+pub pure fn init() -> editor.StateEnvelope ensures result.version == 1
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+    editor.jump_to,
+]
+    ensures result.version == 1
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.buffer_path]
+    ensures !result.title.is_empty()
 ```
+
+The `pure` and `uses [...]` parts are optional, but every built-in plugin writes them.
+They are explained under [Capabilities](#capabilities).
 
 `init` returns the first state. `update` receives the state and one event (a key, a
 clicked action, a finished background job) and returns the next state. `view` turns a
@@ -65,6 +72,17 @@ runs, for example "Change git: can stage files in git". Your approval is stored 
 `~/.config/zeile/capabilities.json`. Zeile asks again only when a new version of the
 plugin reaches a function the old version could not.
 
+You can also state the limit yourself, and the compiler holds the plugin to it:
+
+- `pure fn` may not call any `editor.*` function.
+- `uses [editor.buffer_path, editor.list_dir]` allows exactly those functions and no
+  others.
+
+A call outside the limit is a compile error (`E0342`) that shows the chain of calls
+leading to it. Put `pure` on `init` and on helpers that only compute, and give `view`
+and `update` a `uses [...]` list. A reviewer then sees what each export may do from
+its first line, and a later change that adds a write to `view` fails to compile.
+
 Three rules hold for every plugin, built-in or not:
 
 1. **`view` and `init` only read.** Zeile refuses every write they attempt, and the
@@ -75,6 +93,54 @@ Three rules hold for every plugin, built-in or not:
 3. **Zeile checks each write again.** An approved plugin still cannot stage a path
    outside the workspace, edit a file other than the open one, or review a pull
    request with an unknown verdict.
+
+## Contracts on editor functions
+
+Some `editor.*` functions state what they need with a `requires` clause, and the
+compiler checks every call against it:
+
+| Function | Rule | Message |
+| --- | --- | --- |
+| `line_text(index)` | `index >= 0` | line_text requires a non-negative line index |
+| `line_start_byte(line)` | `line >= 0` | line_start_byte requires a non-negative line index |
+| `propose_edit(id, start, end, text)` | `0 <= start <= end` | propose_edit requires 0 <= start_byte <= end_byte |
+| `jump_to(path, line)` | `line >= 0` | jump_to requires a non-negative line index |
+| `set_status(msg)` | `msg` is not empty | status message cannot be empty |
+
+A call that always breaks a rule, such as `editor.line_text(-1)`, does not compile
+(`E0420`, with the message above). When the compiler cannot tell, for example for a line
+number taken from a key binding, the rule is checked when the call runs. A broken rule
+stops the run before Zeile sees the call, and like any failed run it changes nothing.
+
+Clamp numbers that come from actions or JSON before you pass them on. The built-in
+plugins use a helper whose result type proves the value is valid:
+
+```morrow
+pure fn line_index(line: Int) -> editor.NonNegative {
+    if line < 0 { 0 } else { line }
+}
+```
+
+`line_count` and `line_start_byte` also promise something about their answers
+(`ensures`): a count is never negative, and a start byte is an offset or `-1`.
+
+## Settings with ranges
+
+`config.mr` uses the same checks. Five settings have a range, written as a type in
+`editor.mr`:
+
+| Setting | Type | Range |
+| --- | --- | --- |
+| `font_size` | `editor.FontSize` | 10 to 28 pt |
+| `line_height_pct` | `editor.LineHeightPct` | 115 to 200 percent |
+| `tab_width` | `editor.TabWidth` | 1 to 16 |
+| `zen_width` | `editor.ZenWidth` | 400 to 1600 px |
+| `whichkey_delay_ms` | `editor.WhichKeyDelayMs` | 0 to 5000 ms |
+
+`font_size: 4` does not compile, and the error starts with
+"font_size must be between 10 and 28 pt". A value the compiler cannot work out, such as
+the result of your own function, must go through `editor.FontSize.of(n)`, which answers
+`None` when `n` is out of range.
 
 ## Fuel limits
 
@@ -177,6 +243,22 @@ a view only reads: mock the reads, call `view`, and any write fails the test.
 A mock can also assert its arguments. `forge_reviews.mr` uses this to check that
 approving review 42 sends the verdict `approve` for number 42.
 
+A test with parameters is a property test. Morrow generates 16 inputs for it (256 with
+`--fuzz`), and `assume(...)` skips the inputs a property is not about. From
+`outline.mr` (shortened):
+
+```morrow
+test "byte prefixes stay within budget and never split UTF-8"(s: String, max: Int) {
+    assume(max >= 0 && max <= 300)
+    let head = byte_prefix(s, max)
+    assert(head.byte_len() <= max)
+    assert(s.starts_with(head))
+}
+```
+
+A property test fails when one input breaks it, and also when `assume` skipped every
+input, because then it checked nothing.
+
 Run the tests of your own plugin with the Morrow command-line tool. Point `--lib` at
 this folder's `editor.mr`, and use Zeile's fuel budget instead of Morrow's smaller
 default:
@@ -192,11 +274,13 @@ cargo test -p zeile-protocol -p zeile-plugin-host
 ```
 
 That run compiles every file in this folder, runs all of its `test` blocks, and checks
-that no built-in `view` or `init` can reach a write.
+that no built-in `view` or `init` can reach a write. It also checks that each built-in
+`uses [...]` list names exactly the functions the export reaches.
 
 ## Add a built-in plugin
 
-1. Add `plugins/<name>.mr` with its tests.
+1. Add `plugins/<name>.mr` with its tests. Declare `pub pure fn init()` and a
+   `uses [...]` list on `view` and `update` that names exactly what each one calls.
 2. Embed it in `crates/zeile-protocol/src/sources.rs` and add it to `BUILTIN_PLUGINS`.
 3. Add the name to the default `plugins` list in `editor.mr`, in `default_config.mr`,
    and in `EditorConfig::default()` in `crates/zeile-protocol/src/abi.rs`.

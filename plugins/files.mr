@@ -44,15 +44,15 @@ record FilesState {
 
 // --- State ------------------------------------------------------------------------------
 
-fn default_state() -> FilesState {
+pure fn default_state() -> FilesState {
     FilesState(expanded: [])
 }
 
-fn encode(st: FilesState) -> editor.StateEnvelope {
+pure fn encode(st: FilesState) -> editor.StateEnvelope {
     editor.StateEnvelope(version: 1, json: st.to_json())
 }
 
-fn decode(env: editor.StateEnvelope) -> FilesState {
+pure fn decode(env: editor.StateEnvelope) -> FilesState {
     let parsed: Result<FilesState, String> = env.json.parse_json()
     match parsed {
         Ok(st) => FilesState(expanded: bounded(st.expanded.filter(|p| is_path(p)).unique())),
@@ -61,20 +61,25 @@ fn decode(env: editor.StateEnvelope) -> FilesState {
 }
 
 /// A path worth remembering: non-empty, bounded, and without `..` components.
-fn is_path(p: String) -> Bool {
+pure fn is_path(p: String) -> Bool {
     !p.is_empty() && p.byte_len() <= MAX_PATH_BYTES && !p.split("/").contains("..")
 }
 
 /// The newest `MAX_EXPANDED` folders.
-fn bounded(paths: List<String>) -> List<String> {
+pure fn bounded(paths: List<String>) -> List<String> {
     paths.slice((paths.len() - MAX_EXPANDED).max(0), paths.len())
 }
 
-pub fn init() -> editor.StateEnvelope {
+pub pure fn init() -> editor.StateEnvelope ensures result.version == 1 {
     encode(default_state())
 }
 
-pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+    editor.notify,
+    editor.open_file,
+]
+    ensures result.version == 1
+{
     let st = decode(state)
     match ev {
         editor.Event::Action(a) => apply_action(st, a),
@@ -82,7 +87,10 @@ pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnve
     }
 }
 
-fn apply_action(st: FilesState, a: editor.Action) -> editor.StateEnvelope {
+fn apply_action(st: FilesState, a: editor.Action) -> editor.StateEnvelope uses [
+    editor.notify,
+    editor.open_file,
+] {
     if let Some(path) = a.name.strip_prefix("files:toggle:") {
         return encode(toggle(st, path))
     }
@@ -101,7 +109,7 @@ fn apply_action(st: FilesState, a: editor.Action) -> editor.StateEnvelope {
     }
 }
 
-fn toggle(st: FilesState, path: String) -> FilesState {
+pure fn toggle(st: FilesState, path: String) -> FilesState {
     if !is_path(path) {
         return st
     }
@@ -113,7 +121,7 @@ fn toggle(st: FilesState, path: String) -> FilesState {
     FilesState(expanded: bounded(next))
 }
 
-fn open(path: String) {
+fn open(path: String) uses [editor.notify, editor.open_file] {
     if !is_path(path) {
         return
     }
@@ -126,7 +134,7 @@ fn open(path: String) {
 
 /// Entries of `path` (`""` is the workspace root): folders first, then by name. Entries
 /// without a name or path are dropped.
-fn list(path: String) -> List<editor.DirEntry> {
+fn list(path: String) -> List<editor.DirEntry> uses [editor.list_dir] {
     let raw = editor.list_dir(path)
     if raw.trim().is_empty() {
         return []
@@ -138,12 +146,12 @@ fn list(path: String) -> List<editor.DirEntry> {
     }
 }
 
-fn sort_key(e: editor.DirEntry) -> String {
+pure fn sort_key(e: editor.DirEntry) -> String {
     (if e.is_dir { "0" } else { "1" }) + e.name.to_ascii_lower() + "\u{0}" + e.name
 }
 
 /// The extension of `name` in lowercase, or `""` (`main.rs` -> `rs`, `LICENSE` -> ``).
-fn extension(name: String) -> String {
+pure fn extension(name: String) -> String {
     let parts = name.split(".")
     if parts.len() < 2 || parts[0].is_empty() && parts.len() == 2 {
         return ""
@@ -151,7 +159,7 @@ fn extension(name: String) -> String {
     parts.last().unwrap_or("").to_ascii_lower()
 }
 
-fn is_code(ext: String) -> Bool {
+pure fn is_code(ext: String) -> Bool {
     [
         "mr", "py", "js", "jsx", "ts", "tsx", "go", "c", "h", "cc", "cpp", "hpp", "zig", "sh",
         "bash", "zsh", "fish", "lua", "rb", "java", "kt", "swift", "cs", "css", "html", "nix",
@@ -160,7 +168,7 @@ fn is_code(ext: String) -> Bool {
 }
 
 /// Icon name of an entry: `folder` / `folder-open`, or a file icon by extension.
-fn icon_of(e: editor.DirEntry, open: Bool) -> String {
+pure fn icon_of(e: editor.DirEntry, open: Bool) -> String {
     if e.is_dir {
         return if open { "folder-open" } else { "folder" }
     }
@@ -176,7 +184,7 @@ fn icon_of(e: editor.DirEntry, open: Bool) -> String {
 }
 
 /// One-character git badge (`M`, `A`, `D`, `R`, `?`), or `""` for an unchanged entry.
-fn git_badge(status: String) -> String {
+pure fn git_badge(status: String) -> String {
     match status {
         "modified" => "M",
         "added" => "A",
@@ -187,7 +195,7 @@ fn git_badge(status: String) -> String {
     }
 }
 
-fn git_face(status: String) -> editor.Face {
+pure fn git_face(status: String) -> editor.Face {
     match status {
         "modified" => editor.Face::Warning,
         "added" => editor.Face::Success,
@@ -199,7 +207,10 @@ fn git_face(status: String) -> editor.Face {
 }
 
 /// The last `max` bytes of `s` at a character boundary (never more than `max`).
-fn byte_suffix(s: String, max: Int) -> String {
+pure fn byte_suffix(s: String, max: Int) -> String
+    requires max >= 0 else "byte_suffix needs a non-negative byte budget"
+    ensures result.byte_len() <= max
+{
     let len = s.byte_len()
     if len <= max {
         return s
@@ -216,7 +227,7 @@ fn byte_suffix(s: String, max: Int) -> String {
 
 /// `path` shortened from the front to about `max` bytes, so the file name survives:
 /// `crates/zeile-protocol/src/config.rs` -> `…/src/config.rs`.
-fn tail_path(path: String, max: Int) -> String {
+pure fn tail_path(path: String, max: Int) -> String {
     if path.byte_len() <= max {
         return path
     }
@@ -243,11 +254,11 @@ record Walk {
     read: Int,
 }
 
-fn entry_action(e: editor.DirEntry) -> editor.Action {
+pure fn entry_action(e: editor.DirEntry) -> editor.Action {
     editor.Action(name: if e.is_dir { "files:toggle" } else { "files:open" }, text_arg: e.path)
 }
 
-fn pad(depth: Int) -> String {
+pure fn pad(depth: Int) -> String {
     let mut out = ""
     let mut i = 0
     while i < depth {
@@ -257,7 +268,7 @@ fn pad(depth: Int) -> String {
     out
 }
 
-fn entry_line(e: editor.DirEntry, depth: Int, open: Bool) -> editor.GenLine {
+pure fn entry_line(e: editor.DirEntry, depth: Int, open: Bool) -> editor.GenLine {
     let marker = if !e.is_dir { "  " } else if open { "▾ " } else { "▸ " }
     let head = "  " + pad(depth) + marker
     let badge = git_badge(e.git_status)
@@ -276,7 +287,9 @@ fn entry_line(e: editor.DirEntry, depth: Int, open: Bool) -> editor.GenLine {
 }
 
 /// Append the entries of one folder at `depth`, descending into expanded folders.
-fn walk(w: Walk, entries: List<editor.DirEntry>, depth: Int, expanded: List<String>, active: String) -> Walk {
+fn walk(w: Walk, entries: List<editor.DirEntry>, depth: Int, expanded: List<String>, active: String) -> Walk uses [
+    editor.list_dir,
+] {
     let mut out = w
     for i, e in entries {
         if out.kids.len() >= MAX_ROWS {
@@ -326,22 +339,27 @@ fn walk(w: Walk, entries: List<editor.DirEntry>, depth: Int, expanded: List<Stri
 }
 
 /// A muted, unclickable row under an open folder.
-fn push_note(w: Walk, id: String, text: String, depth: Int) -> Walk {
+pure fn push_note(w: Walk, id: String, text: String, depth: Int) -> Walk {
     let mut out = w
     out.kids.push(out.nodes.len())
     out.nodes.push(editor.UiNode(id: id, kind: editor.NodeKind::ListItem, text: text, indent: depth, face: editor.Face::Muted))
     out
 }
 
-fn plural(n: Int, one: String, many: String) -> String {
+pure fn plural(n: Int, one: String, many: String) -> String {
     n.to_string() + " " + (if n == 1 { one } else { many })
 }
 
-fn styled(text: String, face: editor.Face) -> editor.GenLine {
+pure fn styled(text: String, face: editor.Face) -> editor.GenLine {
     editor.GenLine(text: text, spans: [editor.Span(start: 0, end: text.byte_len(), face: face)])
 }
 
-pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [
+    editor.buffer_path,
+    editor.list_dir,
+]
+    ensures !result.title.is_empty()
+{
     let st = decode(state)
     let active = editor.buffer_path()
     let root = list("")
@@ -409,16 +427,16 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
 
 // --- Tests ------------------------------------------------------------------------------
 
-fn dir(name: String, path: String) -> editor.DirEntry {
+pure fn dir(name: String, path: String) -> editor.DirEntry {
     editor.DirEntry(name: name, path: path, is_dir: true, git_status: "")
 }
 
-fn file(name: String, path: String, git_status: String) -> editor.DirEntry {
+pure fn file(name: String, path: String, git_status: String) -> editor.DirEntry {
     editor.DirEntry(name: name, path: path, is_dir: false, git_status: git_status)
 }
 
 /// A small workspace: `src/` and `docs/` folders plus a few root files.
-fn listing(path: String) -> String {
+pure fn listing(path: String) -> String {
     let entries = match path {
         "" => [
             file("README.md", "README.md", ""),
@@ -439,23 +457,23 @@ fn listing(path: String) -> String {
     entries.to_json()
 }
 
-fn ev(name: String) -> editor.Event {
+pure fn ev(name: String) -> editor.Event {
     editor.Event::Action(editor.Action(name: name))
 }
 
-fn ev_text(name: String, text: String) -> editor.Event {
+pure fn ev_text(name: String, text: String) -> editor.Event {
     editor.Event::Action(editor.Action(name: name, text_arg: text))
 }
 
-fn expanded(paths: List<String>) -> editor.StateEnvelope {
+pure fn expanded(paths: List<String>) -> editor.StateEnvelope {
     encode(FilesState(expanded: paths))
 }
 
-fn items(v: editor.PluginView) -> List<editor.UiNode> {
+pure fn items(v: editor.PluginView) -> List<editor.UiNode> {
     v.panel.nodes.filter(|n| n.kind == editor.NodeKind::ListItem)
 }
 
-fn node(v: editor.PluginView, id: String) -> editor.UiNode {
+pure fn node(v: editor.PluginView, id: String) -> editor.UiNode {
     v.panel.nodes.filter(|n| n.id == id)[0]
 }
 
@@ -633,7 +651,7 @@ test "repeated and nameless entries never produce duplicate rows" {
     assert_eq(ids.unique().len(), ids.len())
 }
 
-fn wide(n: Int) -> String {
+pure fn wide(n: Int) -> String {
     let mut out: List<editor.DirEntry> = []
     for i in 0..n {
         out.push(file("f" + i.to_string() + ".rs", "f" + i.to_string() + ".rs", if i % 50 == 0 { "modified" } else { "" }))
@@ -651,7 +669,7 @@ test "huge folders are capped with a trailing count" {
     assert_eq(v.lines[v.lines.len() - 1].text, "  … 200 more")
 }
 
-fn deep_listing(path: String) -> String {
+pure fn deep_listing(path: String) -> String {
     // Every folder holds one sub-folder and 399 files.
     let prefix = if path.is_empty() { "" } else { path + "/" }
     let mut out: List<editor.DirEntry> = [dir("d", prefix + "d")]

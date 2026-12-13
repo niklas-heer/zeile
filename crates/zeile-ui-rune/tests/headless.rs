@@ -403,6 +403,111 @@ fn inspector_nodes_render_meters_badges_and_dividers() {
     }
 }
 
+/// The Morrow v1.0 inspector cards: an explore status row, recorded host calls, the two
+/// time-travel buttons side by side, and a long fork outcome. They fit the sidebar and the
+/// buttons reach the host.
+#[test]
+fn morrow_v1_inspector_cards_fit_the_sidebar_and_click_through() {
+    let fork = Action::new("inspector:fork_replay:7");
+    let save = Action::new("inspector:save_test:7");
+    let long = format!(
+        "fork PluginView(title: \"Outline\", lines: [{}])",
+        "GenLine(…), ".repeat(12)
+    );
+    let doc = UiDocument {
+        roots: vec![0, 4],
+        nodes: vec![
+            UiNode {
+                text: "Explore · Outline.init".into(),
+                children: vec![1],
+                ..UiNode::new("explore", NodeKind::Section)
+            },
+            UiNode {
+                children: vec![2, 3],
+                ..UiNode::new("explore-badges", NodeKind::Row)
+            },
+            UiNode::badge("explore-status", "exhaustive", Face::Success),
+            UiNode::badge("explore-coverage", "12/14 branches", Face::Accent),
+            UiNode {
+                text: "Time travel · outline.view #7".into(),
+                children: vec![5, 8, 11],
+                ..UiNode::new("travel", NodeKind::Section)
+            },
+            UiNode {
+                children: vec![6, 7],
+                ..UiNode::new("travel-call-0-row", NodeKind::Row)
+            },
+            UiNode::badge("travel-call-0-index", "#0", Face::Muted),
+            UiNode {
+                text: "buffer_kind() → \"code\"".into(),
+                ..UiNode::new("travel-call-0-text", NodeKind::Text)
+            },
+            UiNode {
+                children: vec![9, 10],
+                ..UiNode::new("travel-actions", NodeKind::Row)
+            },
+            UiNode {
+                text: "Save .mr test".into(),
+                action: Some(save.clone()),
+                ..UiNode::new("travel-save-test", NodeKind::Button)
+            },
+            UiNode {
+                text: "Fork what-if".into(),
+                action: Some(fork.clone()),
+                ..UiNode::new("travel-fork", NodeKind::Button)
+            },
+            UiNode {
+                text: long,
+                face: Face::Warning,
+                ..UiNode::new("fork-forked", NodeKind::Text)
+            },
+        ],
+        ..UiDocument::default()
+    };
+    doc.validate().expect("a valid document");
+    let mut host = SimpleHost::new(Workspace::with_text(RUST));
+    host.set_sidebar(vec![SidebarPanel {
+        plugin: "inspector".into(),
+        title: "Inspector".into(),
+        document: doc,
+    }]);
+    let mut rt = runtime(host);
+    rt.frame(2.0 / 60.0);
+    let [sx, _, sw, _] = rect_of(&rt, "sidebar");
+    for key in [
+        "inspector:explore-badges",
+        "inspector:explore-status",
+        "inspector:travel-call-0-row",
+        "inspector:travel-actions",
+        "inspector:travel-save-test",
+        "inspector:travel-fork",
+        "inspector:fork-forked",
+    ] {
+        let [x, _, w, _] = rect_of(&rt, key);
+        assert!(
+            x + w <= sx + sw + 0.5,
+            "{key} overflows: {x}+{w} > {sx}+{sw}"
+        );
+    }
+    let [save_x, save_y, save_w, _] = rect_of(&rt, "inspector:travel-save-test");
+    let [fork_x, fork_y, _, _] = rect_of(&rt, "inspector:travel-fork");
+    assert!(
+        (save_y - fork_y).abs() < 0.5 && fork_x >= save_x + save_w,
+        "the two time-travel actions share one row"
+    );
+    for (key, action) in [
+        ("inspector:travel-fork", &fork),
+        ("inspector:travel-save-test", &save),
+    ] {
+        rt.click(key);
+        rt.frame(1.0 / 60.0);
+        let got = self::host(&rt).commands().iter().any(|c| {
+            matches!(c, UiCommand::PluginAction { plugin, action: a } if plugin == "inspector" && a == action)
+        });
+        assert!(got, "{key}: {:?}", self::host(&rt).commands());
+    }
+}
+
 #[test]
 fn light_and_dark_themes_paint_the_whole_frame() {
     for (id, dark) in [

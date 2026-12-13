@@ -2,7 +2,7 @@
 ///
 /// Zeile starts in Insert mode. Escape clears a selection and keeps typing available.
 /// Ctrl+P opens files and Ctrl+Shift+P opens the command palette.
-pub fn keybindings() -> Map<String, String> {
+pub pure fn keybindings() -> Map<String, String> {
     let shortcuts = [
         "C-p": "open_file_picker",
         "C-S-p": "open_command_palette",

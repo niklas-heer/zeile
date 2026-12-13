@@ -28,19 +28,19 @@ record ProjectsState {
 
 // --- State ------------------------------------------------------------------------------
 
-fn is_tab(t: String) -> Bool {
+pure fn is_tab(t: String) -> Bool {
     t == "all" || t == "dirty" || t == "repot"
 }
 
-fn default_state() -> ProjectsState {
+pure fn default_state() -> ProjectsState {
     ProjectsState(tab: "all")
 }
 
-fn encode(st: ProjectsState) -> editor.StateEnvelope {
+pure fn encode(st: ProjectsState) -> editor.StateEnvelope {
     editor.StateEnvelope(version: 1, json: st.to_json())
 }
 
-fn decode(env: editor.StateEnvelope) -> ProjectsState {
+pure fn decode(env: editor.StateEnvelope) -> ProjectsState {
     let parsed: Result<ProjectsState, String> = env.json.parse_json()
     match parsed {
         Ok(st) => if is_tab(st.tab) { st } else { default_state() },
@@ -48,11 +48,16 @@ fn decode(env: editor.StateEnvelope) -> ProjectsState {
     }
 }
 
-pub fn init() -> editor.StateEnvelope {
+pub pure fn init() -> editor.StateEnvelope ensures result.version == 1 {
     encode(default_state())
 }
 
-pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+    editor.set_status,
+    editor.switch_project,
+]
+    ensures result.version == 1
+{
     let st = decode(state)
     match ev {
         editor.Event::Action(a) => apply_action(st, a),
@@ -60,7 +65,10 @@ pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnve
     }
 }
 
-fn apply_action(st: ProjectsState, a: editor.Action) -> editor.StateEnvelope {
+fn apply_action(st: ProjectsState, a: editor.Action) -> editor.StateEnvelope uses [
+    editor.set_status,
+    editor.switch_project,
+] {
     if let Some(tab) = a.name.strip_prefix("proj:tab:") {
         return if is_tab(tab) { encode(ProjectsState(tab: tab)) } else { encode(st) }
     }
@@ -70,7 +78,7 @@ fn apply_action(st: ProjectsState, a: editor.Action) -> editor.StateEnvelope {
     encode(st)
 }
 
-fn switch_to(path: String) {
+fn switch_to(path: String) uses [editor.set_status, editor.switch_project] {
     if path.trim().is_empty() {
         let _ = editor.set_status("Move the cursor to a project to switch to it")
         return
@@ -85,7 +93,7 @@ fn switch_to(path: String) {
 
 // --- Data -------------------------------------------------------------------------------
 
-fn host_projects() -> List<editor.ProjectInfo> {
+fn host_projects() -> List<editor.ProjectInfo> uses [editor.projects_json] {
     let raw = editor.projects_json()
     if raw.trim().is_empty() {
         return []
@@ -94,7 +102,7 @@ fn host_projects() -> List<editor.ProjectInfo> {
     parsed.unwrap_or([])
 }
 
-fn on_tab(p: editor.ProjectInfo, tab: String) -> Bool {
+pure fn on_tab(p: editor.ProjectInfo, tab: String) -> Bool {
     match tab {
         "dirty" => p.dirty,
         "repot" => p.source == "repot",
@@ -103,19 +111,19 @@ fn on_tab(p: editor.ProjectInfo, tab: String) -> Bool {
 }
 
 /// Active project first, then dirty ones, then by name.
-fn sort_key(p: editor.ProjectInfo) -> String {
+pure fn sort_key(p: editor.ProjectInfo) -> String {
     let rank = if p.active { "0" } else if p.dirty { "1" } else { "2" }
     rank + p.name.to_ascii_lower()
 }
 
 // --- Rendering --------------------------------------------------------------------------
 
-fn short(s: String, max: Int) -> String {
+pure fn short(s: String, max: Int) -> String {
     stdtext.truncate(s, max, "…")
 }
 
 /// A path shortened from the front, so the project directory at its end stays visible.
-fn short_path(path: String, max: Int) -> String {
+pure fn short_path(path: String, max: Int) -> String {
     let chars = path.chars()
     if chars.len() <= max || max <= 1 {
         return short(path, max)
@@ -123,16 +131,16 @@ fn short_path(path: String, max: Int) -> String {
     "…" + chars.slice(chars.len() - (max - 1), chars.len()).join("")
 }
 
-fn display_name(p: editor.ProjectInfo) -> String {
+pure fn display_name(p: editor.ProjectInfo) -> String {
     let name = if p.name.trim().is_empty() { p.path } else { p.name }
     short(name, MAX_NAME)
 }
 
-fn switch_action(p: editor.ProjectInfo) -> editor.Action {
+pure fn switch_action(p: editor.ProjectInfo) -> editor.Action {
     editor.Action(name: "proj:switch", text_arg: p.path)
 }
 
-fn tab_label(tab: String) -> String {
+pure fn tab_label(tab: String) -> String {
     match tab {
         "dirty" => "Dirty",
         "repot" => "Repot",
@@ -140,7 +148,7 @@ fn tab_label(tab: String) -> String {
     }
 }
 
-fn tab_button(tab: String, active: String, count: Int) -> editor.UiNode {
+pure fn tab_button(tab: String, active: String, count: Int) -> editor.UiNode {
     editor.UiNode(
         id: "proj.tab." + tab,
         kind: editor.NodeKind::Button,
@@ -152,7 +160,7 @@ fn tab_button(tab: String, active: String, count: Int) -> editor.UiNode {
     )
 }
 
-fn metric(id: String, label: String, n: Int, face: editor.Face) -> editor.UiNode {
+pure fn metric(id: String, label: String, n: Int, face: editor.Face) -> editor.UiNode {
     editor.UiNode(
         id: id,
         kind: editor.NodeKind::Metric,
@@ -162,12 +170,12 @@ fn metric(id: String, label: String, n: Int, face: editor.Face) -> editor.UiNode
     )
 }
 
-fn badge(id: String, text: String, face: editor.Face) -> editor.UiNode {
+pure fn badge(id: String, text: String, face: editor.Face) -> editor.UiNode {
     editor.UiNode(id: id, kind: editor.NodeKind::Badge, text: text, face: face)
 }
 
 /// Panel row for one project: a switch button, a branch badge, and a dirty dot.
-fn project_row(p: editor.ProjectInfo, n: Int, nodes: List<editor.UiNode>) -> List<editor.UiNode> {
+pure fn project_row(p: editor.ProjectInfo, n: Int, nodes: List<editor.UiNode>) -> List<editor.UiNode> {
     let mut out = nodes
     let key = n.to_string()
     let row = out.len()
@@ -194,7 +202,7 @@ fn project_row(p: editor.ProjectInfo, n: Int, nodes: List<editor.UiNode>) -> Lis
     out
 }
 
-fn project_line(p: editor.ProjectInfo) -> editor.GenLine {
+pure fn project_line(p: editor.ProjectInfo) -> editor.GenLine {
     let mark = if p.active { "▸ " } else { "  " }
     let name = display_name(p)
     let mut text = mark + name
@@ -219,11 +227,15 @@ fn project_line(p: editor.ProjectInfo) -> editor.GenLine {
     editor.GenLine(text: text, spans: spans, depth: 1, section: "projects", action: Some(switch_action(p)))
 }
 
-fn styled(text: String, face: editor.Face) -> editor.GenLine {
+pure fn styled(text: String, face: editor.Face) -> editor.GenLine {
     editor.GenLine(text: text, spans: [editor.Span(start: 0, end: text.byte_len(), face: face)])
 }
 
-pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [
+    editor.projects_json,
+]
+    ensures !result.title.is_empty()
+{
     let st = decode(state)
     let all = host_projects()
     let dirty = all.filter(|p| p.dirty).len()
@@ -301,11 +313,11 @@ const SAMPLE = r#"[
     {"name":"notes","path":"/home/me/notes","branch":"","dirty":false,"active":false,"source":"recent"}
 ]"#
 
-fn act(name: String, arg: String) -> editor.Event {
+pure fn act(name: String, arg: String) -> editor.Event {
     editor.Event::Action(editor.Action(name: name, text_arg: arg))
 }
 
-fn tab_of(env: editor.StateEnvelope) -> String {
+pure fn tab_of(env: editor.StateEnvelope) -> String {
     decode(env).tab
 }
 
@@ -318,7 +330,7 @@ test "tabs switch the filter and unknown tabs are ignored" {
     assert_eq(tab_of(decode_fallback()), "all")
 }
 
-fn decode_fallback() -> editor.StateEnvelope {
+pure fn decode_fallback() -> editor.StateEnvelope {
     encode(decode(editor.StateEnvelope(version: 1, json: r#"{"tab":"bogus"}"#)))
 }
 
@@ -395,7 +407,7 @@ test "no projects and broken JSON render a helpful empty state" {
     assert(v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Metric).all(|n| n.face == editor.Face::Muted))
 }
 
-fn many_projects(n: Int) -> String {
+pure fn many_projects(n: Int) -> String {
     let mut out: List<editor.ProjectInfo> = []
     for i in 0..n {
         out.push(editor.ProjectInfo(

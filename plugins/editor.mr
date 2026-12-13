@@ -589,6 +589,34 @@ pub record ForgeDetailRequest {
 }
 
 // ---------------------------------------------------------------------------------------
+// Refined setting types (Morrow host policies)
+//
+// Each is an `Int` with a range the host can render. They erase to `Int` on the wire, so
+// the host codec and older hosts see plain integers. A `config.mr` whose literal breaks a
+// range fails to compile with the `else` message as the headline (`E0412`), and a value
+// the compiler cannot prove in range must go through `FontSize.of(n)` (`E0410` otherwise).
+// ---------------------------------------------------------------------------------------
+
+/// Code font size in points.
+pub type FontSize = Int where self >= 10 && self <= 28 else "font_size must be between 10 and 28 pt"
+
+/// Code line height as a percentage of the font size.
+pub type LineHeightPct = Int where self >= 115 && self <= 200 else "line_height_pct must be between 115 and 200 percent"
+
+/// Columns a tab or one indentation level takes.
+pub type TabWidth = Int where self >= 1 && self <= 16 else "tab_width must be between 1 and 16 spaces"
+
+/// Centered text column width of zen layouts, in logical pixels.
+pub type ZenWidth = Int where self >= 400 && self <= 1600 else "zen_width must be between 400 and 1600 px"
+
+/// Delay before the which-key popup appears, in milliseconds.
+pub type WhichKeyDelayMs = Int where self >= 0 && self <= 5000 else "whichkey_delay_ms must be between 0 and 5000 ms"
+
+/// A count, index, or offset that is never negative. Plugins use it as the result type of
+/// clamping helpers, so the line indices they pass to the read externs are provably valid.
+pub type NonNegative = Int where self >= 0 else "value cannot be negative"
+
+// ---------------------------------------------------------------------------------------
 // User configuration (`config.mr` must stay pure: zero reachable externs)
 // ---------------------------------------------------------------------------------------
 
@@ -596,7 +624,7 @@ pub record ForgeDetailRequest {
 /// defaults below (Zeile's dark palette), so a theme only needs to name what it changes.
 ///
 /// Define themes inline in `EditorConfig.custom_themes`, or as standalone pure files in
-/// `~/.config/zeile/themes/<name>.mr` exporting `pub fn theme() -> editor.ThemeDef`.
+/// `~/.config/zeile/themes/<name>.mr` exporting `pub pure fn theme() -> editor.ThemeDef`.
 /// Select one by setting `EditorConfig.theme` to its `name`.
 pub record ThemeDef {
     name: String,
@@ -635,11 +663,15 @@ pub record ThemeDef {
 /// - `indent_guides` draws a faint vertical guide per indentation level.
 /// - `caret_glide` animates the caret between positions instead of jumping.
 /// - `whichkey_delay_ms` is how long a pending key prefix waits before the which-key
-///   popup appears.
+///   popup appears, 0 through 5000.
 /// - `dev_stats` shows frame and plugin timings for development.
-/// - `font_size` is the code font size in points; the host clamps it to 10 through 28.
-/// - `line_height_pct` is the code line height as a percentage of the font size; the host
-///   clamps it to 115 through 200.
+/// - `font_size` is the code font size in points, 10 through 28.
+/// - `line_height_pct` is the code line height as a percentage of the font size, 115
+///   through 200.
+/// - `tab_width` is 1 through 16 columns; `zen_width` is 400 through 1600 pixels.
+///
+/// The ranged fields use the refined types above, so an out-of-range literal is a compile
+/// error that names the range, not a value the host silently clamps.
 /// - `font_family` is the monospace editor font. `"auto"` (the default) lets Zeile pick;
 ///   otherwise name an installed family such as `"JetBrainsMono Nerd Font"` or
 ///   `"Fira Code"`.
@@ -648,9 +680,9 @@ pub record ThemeDef {
 /// - `nerd_font` prefers installed Nerd Fonts and their icon glyphs when available.
 pub record EditorConfig {
     theme: String = "dark",
-    font_size: Int = 14,
-    line_height_pct: Int = 145,
-    tab_width: Int = 4,
+    font_size: FontSize = 14,
+    line_height_pct: LineHeightPct = 145,
+    tab_width: TabWidth = 4,
     show_line_numbers: Bool = true,
     markdown_live_conceal: Bool = true,
     keybindings: Map<String, String> = [:],
@@ -662,12 +694,12 @@ pub record EditorConfig {
     keymap: String = "helix",
     custom_themes: List<ThemeDef> = [],
     minimal_chrome: Bool = false,
-    zen_width: Int = 780,
+    zen_width: ZenWidth = 780,
     agent_command: List<String> = [],
     relative_numbers: Bool = false,
     indent_guides: Bool = true,
     caret_glide: Bool = true,
-    whichkey_delay_ms: Int = 200,
+    whichkey_delay_ms: WhichKeyDelayMs = 200,
     dev_stats: Bool = false,
     font_family: String = "auto",
     ui_font_family: String = "auto",
@@ -691,17 +723,23 @@ pub extern fn buffer_path() -> String
 
 /// Line count of the active buffer.
 pub extern fn line_count() -> Int
+    ensures result >= 0 else "line_count never answers a negative count"
 
 /// Zero-based cursor line in the active buffer.
 pub extern fn cursor_line() -> Int
 
-/// Text of zero-based line `index` without its line ending, or `None` when out of range.
+/// Text of zero-based line `index` without its line ending, or `None` past the last line.
+/// A negative `index` is a plugin bug: the call traps before it reaches the host.
 pub extern fn line_text(index: Int) -> Option<String>
+    requires index >= 0 else "line_text requires a non-negative line index"
 
 /// UTF-8 byte offset where zero-based `line` starts in the active buffer, or `-1` when out
 /// of range. Exact for every line ending (`\n`, `\r\n`, `\r`, U+2028, ...), so plugins
-/// never have to sum line lengths to build `propose_edit` ranges.
+/// never have to sum line lengths to build `propose_edit` ranges. A negative `line` traps
+/// before it reaches the host.
 pub extern fn line_start_byte(line: Int) -> Int
+    requires line >= 0 else "line_start_byte requires a non-negative line index"
+    ensures result >= -1 else "line_start_byte answers a byte offset, or -1 past the last line"
 
 /// JSON `List<SymbolInfo>` for the active buffer from the revision-cached symbol worker,
 /// or `""` / `"[]"` when no symbols are available yet.
@@ -754,11 +792,15 @@ pub extern fn list_dir(path: String) -> String
 // ---------------------------------------------------------------------------------------
 
 /// Propose replacing bytes `[start_byte, end_byte)` of buffer `buffer_id` with `insert`.
-/// Returns `false` when the host rejects the range.
+/// Returns `false` when the host rejects the range (for example past the end of the
+/// buffer). A negative or inverted range is a plugin bug: the call traps before it reaches
+/// the host, and the compiler rejects one it can prove broken.
 pub extern fn propose_edit(buffer_id: Int, start_byte: Int, end_byte: Int, insert: String) -> Bool
+    requires start_byte >= 0 && end_byte >= start_byte else "propose_edit requires 0 <= start_byte <= end_byte"
 
 /// Move the cursor to zero-based `line` of `path` (opening it if needed).
 pub extern fn jump_to(path: String, line: Int) -> Bool
+    requires line >= 0 else "jump_to requires a non-negative line index"
 
 /// Open `path` in the focused pane.
 pub extern fn open_file(path: String) -> Bool
@@ -766,8 +808,9 @@ pub extern fn open_file(path: String) -> Bool
 /// Switch the focused pane's projection: `"code"`, `"markdown"`, or `"raw"`.
 pub extern fn switch_projection(kind: String) -> Bool
 
-/// Show `msg` in the status line.
+/// Show `msg` in the status line. An empty message traps before it reaches the host.
 pub extern fn set_status(msg: String) -> Bool
+    requires !msg.is_empty() else "status message cannot be empty"
 
 /// Show a toast notification. `severity` is `"info"`, `"success"`, `"warning"`, or
 /// `"error"`; `title` is one short line; `detail` is optional longer text. `action_cmd`,
@@ -861,6 +904,10 @@ pub extern fn agent_threads_json() -> String
 
 // ---------------------------------------------------------------------------------------
 // Plugin contract (checked by `morrow bindgen`; emits no code)
+//
+// The contract carries no capability ceiling, so existing plugins stay compatible. Plugins
+// should still declare their own: `pub pure fn init()`, and `uses [...]` on `view` and
+// `update` naming exactly the externs each reaches. The built-in plugins do.
 // ---------------------------------------------------------------------------------------
 
 expect pub fn init() -> StateEnvelope

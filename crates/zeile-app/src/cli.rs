@@ -1,4 +1,5 @@
-//! Headless subcommands: `zeile init|plugin|theme|stats|projects|doctor`.
+//! Headless subcommands: `zeile init|plugin|theme|stats|projects|doctor`, including the
+//! Morrow v1.0 analyses `zeile plugin explore` and `zeile plugin impact`.
 //!
 //! These run before any window or GPU setup, so they work over SSH and in CI. Every
 //! query command takes `--json` for machine-readable output. Write errors on stdout (a
@@ -8,7 +9,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use zeile_plugin_host::ConfigManager;
+use zeile_plugin_host::{
+    CapabilityLockfile, ConfigManager, ExploreSummary, HostSnapshot, PluginBrokerPolicy,
+    PluginImpactSummary, PluginSupervisor, explore_source,
+};
 use zeile_services::{StatsPeriod, StatsStore, WrappedReport};
 
 use crate::studio::{builtin_extensions, local_utc_offset_secs, tilde};
@@ -27,6 +31,12 @@ Commands (headless, no display needed; add --json for machine-readable output):
   plugin list                  built-in, installed, and enabled plugins and themes
   plugin install REPO          install from owner/repo, an https:// URL, or a local dir
   plugin remove NAME           remove an installed plugin or theme
+  plugin explore NAME [--export FN]
+                               symbolic branch coverage of a pure export (default init);
+                               NAME is a built-in, an installed plugin, or a .mr file
+  plugin impact NAME CANDIDATE.mr
+                               replay NAME's init and view offline against a candidate
+                               and report behavior and capability changes
   theme list                   the 42 built-in themes, Omarchy, and custom themes
   theme omarchy                the live Omarchy system theme, if any
   stats [PERIOD]               your Wrapped: week, month, quarter, year (default), all
@@ -93,6 +103,8 @@ struct Args {
     json: bool,
     force: bool,
     dir: Option<PathBuf>,
+    /// `--export FN` for `plugin explore`.
+    export: Option<String>,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -101,6 +113,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         json: false,
         force: false,
         dir: None,
+        export: None,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -112,6 +125,11 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 parsed.dir = Some(PathBuf::from(d));
             }
             s if s.starts_with("--dir=") => parsed.dir = Some(PathBuf::from(&s[6..])),
+            "--export" => {
+                let e = it.next().ok_or("--export needs a function name")?;
+                parsed.export = Some(e.clone());
+            }
+            s if s.starts_with("--export=") => parsed.export = Some(s[9..].to_owned()),
             s if s.starts_with('-') && s.len() > 1 => return Err(format!("unknown option `{s}`")),
             _ => parsed.words.push(a.clone()),
         }
@@ -142,6 +160,8 @@ pub(crate) fn run_with(
         ["plugin", "list"] | ["plugin"] | ["plugins"] => Ok(plugin_list(env, &a)),
         ["plugin", "install", spec] => plugin_install(env, &a, spec),
         ["plugin", "remove", name] => plugin_remove(env, &a, name),
+        ["plugin", "explore", name] => plugin_explore(env, &a, name),
+        ["plugin", "impact", name, candidate] => plugin_impact(env, &a, name, candidate),
         ["theme", "list"] | ["theme"] | ["themes"] => Ok(theme_list(env, &a)),
         ["theme", "omarchy"] => theme_omarchy(env, &a),
         ["stats"] => stats(env, &a, StatsPeriod::default()),
@@ -230,6 +250,19 @@ fn init_project(env: &CliEnv, a: &Args, name: &str, theme: bool) -> Result<Repor
     } else {
         zeile_services::scaffold_plugin_project(&dir, name)?
     };
+    // Replace the entry file with the Morrow v1.0 template: pure exports, `uses [...]`
+    // capability lists, `ensures` contracts, and starter `test` blocks.
+    if let Some(entry) = files
+        .iter()
+        .find(|f| f.extension().is_some_and(|e| e == "mr"))
+    {
+        let source = if theme {
+            crate::templates::theme_source(name)
+        } else {
+            crate::templates::plugin_source(name)
+        };
+        std::fs::write(entry, source).map_err(|e| format!("write {}: {e}", entry.display()))?;
+    }
     let kind = if theme { "theme" } else { "plugin" };
     let mut text = format!("Created {kind} `{name}` in {}\n", dir.display());
     for f in &files {
@@ -375,6 +408,237 @@ fn plugin_remove(env: &CliEnv, _a: &Args, name: &str) -> Result<Report, Failure>
         json!({ "ok": true, "name": name, "message": message }),
         format!("{message}\n"),
     ))
+}
+
+// ----- Morrow v1.0 analyses -------------------------------------------------------------
+
+/// A plugin's source for `plugin explore` and `plugin impact`.
+pub(crate) struct PluginSource {
+    /// A valid plugin name: the built-in or installed name, or a `.mr` file's stem.
+    pub(crate) name: String,
+    pub(crate) source: String,
+    /// `built-in`, `installed`, or `file`.
+    pub(crate) origin: &'static str,
+}
+
+/// `./my-plugin.mr` → `my_plugin`: a file stem as a valid plugin name.
+fn plugin_name_from_stem(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let name: String = stem
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if name.is_empty() {
+        "plugin".to_owned()
+    } else {
+        name
+    }
+}
+
+/// Resolves `spec` as a `.mr` file path, a built-in plugin, or an installed plugin.
+fn resolve_plugin_source(env: &CliEnv, spec: &str) -> Result<PluginSource, Failure> {
+    let as_path = resolve(env, Path::new(spec));
+    if spec.ends_with(".mr") || spec.contains('/') || spec.contains(std::path::MAIN_SEPARATOR) {
+        let source =
+            std::fs::read_to_string(&as_path).map_err(|e| format!("{}: {e}", as_path.display()))?;
+        return Ok(PluginSource {
+            name: plugin_name_from_stem(&as_path),
+            source,
+            origin: "file",
+        });
+    }
+    if let Some(source) = zeile_protocol::builtin_plugin_source(spec) {
+        return Ok(PluginSource {
+            name: spec.to_owned(),
+            source: source.to_owned(),
+            origin: "built-in",
+        });
+    }
+    if let Some(entry) = env
+        .plugins_dir
+        .as_deref()
+        .and_then(|d| zeile_services::installed_plugin_entry(d, spec))
+    {
+        let source =
+            std::fs::read_to_string(&entry).map_err(|e| format!("{}: {e}", entry.display()))?;
+        return Ok(PluginSource {
+            name: spec.to_owned(),
+            source,
+            origin: "installed",
+        });
+    }
+    Err(Failure::Failed(format!(
+        "no built-in or installed plugin named `{spec}`, and no `.mr` file at {}",
+        as_path.display()
+    )))
+}
+
+fn with_fields(mut json: Value, fields: &[(&str, Value)]) -> Value {
+    if let Value::Object(map) = &mut json {
+        for (key, value) in fields {
+            map.insert((*key).to_owned(), value.clone());
+        }
+    }
+    json
+}
+
+fn plugin_explore(env: &CliEnv, a: &Args, spec: &str) -> Result<Report, Failure> {
+    let plugin = resolve_plugin_source(env, spec)?;
+    let export = a.export.as_deref().unwrap_or("init");
+    let summary = explore_source(&plugin.name, &plugin.source, export)?;
+    // A trap witness is a real bug in the plugin, so scripts and CI see a failure.
+    let found_bug = summary.trap_witness.is_some() || summary.status == "counterexample";
+    let json = with_fields(
+        serde_json::to_value(&summary).unwrap_or(Value::Null),
+        &[("ok", json!(!found_bug)), ("origin", json!(plugin.origin))],
+    );
+    Ok(Report {
+        json,
+        text: explore_text(&summary, plugin.origin),
+        code: i32::from(found_bug),
+    })
+}
+
+pub(crate) fn explore_text(s: &ExploreSummary, origin: &str) -> String {
+    let mut t = format!(
+        "Explore {}.{} ({origin})\n  status    {}\n  branches  {}/{} covered · {} unreachable · {} uncovered\n",
+        s.plugin,
+        s.export,
+        s.status,
+        s.branches_covered,
+        s.branches_total,
+        s.branches_unreachable,
+        s.branches_uncovered,
+    );
+    match &s.trap_witness {
+        Some(w) => t.push_str(&format!("  trap      {w}\n")),
+        None => t.push_str("  trap      none found\n"),
+    }
+    t.push_str(&format!("\n{}\n", s.summary_line));
+    t
+}
+
+/// The read-only buffer `plugin impact` records its baseline against: a small Rust file
+/// with two symbols, a TODO, and the cursor inside `impl Parser`. It never changes, so two
+/// runs of `plugin impact` record the same transcripts.
+pub(crate) fn impact_snapshot() -> HostSnapshot {
+    let lines = [
+        "pub struct Parser {",
+        "    // TODO: track spans",
+        "}",
+        "",
+        "impl Parser {",
+        "    pub fn parse(&self) {}",
+        "}",
+    ];
+    let mut snap = HostSnapshot::from_lines(lines);
+    snap.buffer_id = 1;
+    "code".clone_into(&mut snap.buffer_kind);
+    "src/lib.rs".clone_into(&mut snap.buffer_path);
+    snap.cursor_line = 5;
+    let symbol = |name: &str, kind: &str, line: usize, depth: usize| zeile_protocol::SymbolInfo {
+        name: name.to_owned(),
+        kind: kind.to_owned(),
+        line,
+        depth,
+    };
+    if let Ok(json) = zeile_protocol::json_payload(&[
+        symbol("Parser", "struct", 0, 0),
+        symbol("Parser", "impl", 4, 0),
+        symbol("parse", "fn", 5, 1),
+    ]) {
+        snap.symbols_json = json;
+    }
+    snap
+}
+
+/// Records `baseline`'s `init` and one `view` offline (writes refused, the fixed
+/// [`impact_snapshot`] buffer), then replays those transcripts against `candidate` with
+/// Morrow's impact analysis. The baseline program is the comparison target, so capability
+/// changes are known too.
+pub(crate) fn offline_impact(
+    baseline: &PluginSource,
+    candidate: &str,
+    workspace: &Path,
+) -> Result<PluginImpactSummary, String> {
+    let mut sup = PluginSupervisor::new(
+        CapabilityLockfile::new(),
+        PluginBrokerPolicy::for_workspace(workspace),
+    );
+    sup.set_record_all_runs(true);
+    // A local file may share a built-in's name; it is still the file that is analyzed.
+    let name = if baseline.origin != "built-in" && sup.is_reserved_builtin(&baseline.name) {
+        format!("{}_local", baseline.name)
+    } else {
+        baseline.name.clone()
+    };
+    if baseline.origin == "built-in" {
+        sup.load_builtin(&name)?;
+    } else {
+        sup.load_from_source(&name, &baseline.source)?;
+    }
+    sup.approve_plugin(&name)?;
+    sup.refresh_view(&name, &impact_snapshot())?;
+    let mut summary = sup.analyze_reload_impact(&name, candidate)?;
+    summary.plugin.clone_from(&baseline.name);
+    Ok(summary)
+}
+
+fn plugin_impact(env: &CliEnv, _a: &Args, spec: &str, candidate: &str) -> Result<Report, Failure> {
+    let baseline = resolve_plugin_source(env, spec)?;
+    let path = resolve(env, Path::new(candidate));
+    let source = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let summary = offline_impact(&baseline, &source, &env.cwd)?;
+    let json = with_fields(
+        serde_json::to_value(&summary).unwrap_or(Value::Null),
+        &[
+            ("ok", json!(true)),
+            ("origin", json!(baseline.origin)),
+            ("candidate", json!(path.display().to_string())),
+        ],
+    );
+    Ok(Report::ok(
+        json,
+        impact_text(&summary, baseline.origin, &tilde(&path)),
+    ))
+}
+
+pub(crate) fn impact_text(s: &PluginImpactSummary, origin: &str, candidate: &str) -> String {
+    let mut t = format!(
+        "Impact of {candidate} on {} ({origin})\n  runs        {} analyzed · {} changed · {} unchanged · {} trapped\n  capability  {}",
+        s.plugin,
+        s.transcripts_analyzed,
+        s.changed_runs,
+        s.unchanged_runs,
+        s.trapped_runs,
+        s.permission_status,
+    );
+    if !s.added_externs.is_empty() {
+        t.push_str(&format!(" · + {}", s.added_externs.join(", ")));
+    }
+    if !s.removed_externs.is_empty() {
+        t.push_str(&format!(" · − {}", s.removed_externs.join(", ")));
+    }
+    t.push('\n');
+    if s.groups.is_empty() {
+        t.push_str("\nNo behavior change in the recorded runs.\n");
+    }
+    for g in &s.groups {
+        t.push_str(&format!(
+            "\n{} ×{}  {}\n",
+            g.change_kind, g.count, g.summary
+        ));
+        for change in &g.field_changes {
+            t.push_str(&format!("    {change}\n"));
+        }
+        if let Some(site) = &g.site {
+            t.push_str(&format!("    at {site}\n"));
+        }
+    }
+    t
 }
 
 // ----- themes ------------------------------------------------------------------------
@@ -634,7 +898,7 @@ impl Level {
 }
 
 /// The Morrow release Zeile embeds (the workspace pins its exact commit).
-pub(crate) const MORROW_VERSION: &str = "0.9.0";
+pub(crate) const MORROW_VERSION: &str = "1.0.0";
 
 /// The `ai-providers` doctor check: how many terms-of-service-safe providers are ready,
 /// and their names. Only names and lanes are reported, never a key or its value.
@@ -757,7 +1021,7 @@ fn doctor(env: &CliEnv, _a: &Args) -> Report {
         "morrow",
         Level::Ok,
         format!(
-            "v{MORROW_VERSION} embedded · profiler, regression replay, MRSE v1 sealing{}",
+            "v{MORROW_VERSION} embedded · refined types, host policies, impact, replay forks, explore, profiler, MRSE v1{}",
             morrow_cli.map_or_else(String::new, |p| format!(" · CLI {}", tilde(&p)))
         ),
     ));

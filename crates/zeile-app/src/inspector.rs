@@ -3,14 +3,22 @@
 //!
 //! Its buttons send `PluginAction`s for the pseudo-plugin [`INSPECTOR`] (`inspector:tab:keys`,
 //! `inspector:verify_replay:42`, ...), which the controller handles itself.
+//!
+//! Morrow v1.0 tooling lives on two tabs. Profile: fuel hotspots, regression replays, sealed
+//! checkpoints, symbolic branch exploration (`inspector:explore`), and the behavioral impact
+//! of a pending reload (`inspector:impact`). Replays: the recorded host calls of the newest
+//! recorded run, a what-if fork of it (`inspector:fork_replay`), and a `.mr` regression test
+//! generated from it (`inspector:save_test`). All of them run offline against recordings,
+//! so none has a live side effect.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use zeile_core::{CommandId, KeyInput, LogicalKey, Mode, Severity};
 use zeile_plugin_host::{
-    PluginProfileSummary, PluginStatus, PluginTelemetry, RegressionSummary, ReplayEntrySummary,
-    SEAL_KEY_LEN, SealKey, SealStatus,
+    ExploreSummary, PluginImpactSummary, PluginProfileSummary, PluginStatus, PluginTelemetry,
+    RecordedHostCall, RegressionSummary, ReplayEntrySummary, SEAL_KEY_LEN, SealKey, SealStatus,
+    TimeTravelDiff, source_sha256,
 };
 use zeile_protocol::{Action, Face, NodeKind, UiDocument, UiNode};
 use zeile_ui_rune::SidebarPanel;
@@ -22,6 +30,19 @@ pub(crate) const INSPECTOR: &str = "inspector";
 
 /// Replay rows listed at once.
 const MAX_REPLAY_ROWS: usize = 14;
+
+/// Recorded host calls the time-travel card lists before summarizing the rest.
+const MAX_HOST_CALL_ROWS: usize = 4;
+
+/// Impact groups the impact card lists, and field changes per group.
+const MAX_IMPACT_GROUPS: usize = 3;
+const MAX_FIELD_CHANGES: usize = 2;
+
+/// The longest one-line value the sidebar shows before eliding it.
+const MAX_LINE_CHARS: usize = 64;
+
+/// The export `inspector:explore` checks unless one is named: every plugin's `init` is pure.
+const DEFAULT_EXPLORE_EXPORT: &str = "init";
 
 /// The inspector's tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -88,6 +109,99 @@ pub(crate) struct InspectorState {
     pub(crate) seal: Option<Result<(SealStatus, usize), String>>,
     /// Where the last flame graph was written.
     pub(crate) flamegraph: Option<PathBuf>,
+    /// The last symbolic branch exploration (`PluginSupervisor::explore_plugin`).
+    pub(crate) explore: Option<Result<ExploreSummary, String>>,
+    /// The last impact analysis: the plugin, and its report (`None` when it had no pending
+    /// reload and no changed source on disk).
+    pub(crate) impact: Option<(String, Result<Option<PluginImpactSummary>, String>)>,
+    /// The recorded run the time-travel card follows after a fork or a saved test.
+    pub(crate) travel_run: Option<u64>,
+    /// The last what-if fork (`PluginSupervisor::fork_and_replay`).
+    pub(crate) fork: Option<Result<TimeTravelDiff, String>>,
+    /// Where the last regression test was saved.
+    pub(crate) saved_test: Option<PathBuf>,
+}
+
+/// A neutral reply that differs from the recorded one, for a what-if fork. Each variant
+/// encodes through `zeile_protocol::to_host_value`, so Morrow sees the exact ABI value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WhatIf {
+    Bool(bool),
+    Int(i64),
+    Str(String),
+    NoneOption,
+    EmptyList,
+}
+
+impl WhatIf {
+    /// The alternate for a reply of type `ret` (Morrow's display, such as `Option<String>`)
+    /// that was recorded as `recorded`, or `None` when no simple alternate differs.
+    fn for_reply(ret: &str, recorded: &str) -> Option<Self> {
+        match ret {
+            "Bool" => Some(Self::Bool(recorded.trim() != "true")),
+            "Int" => Some(Self::Int(i64::from(recorded.trim() == "0"))),
+            "String" if recorded.trim() == "\"\"" => Some(Self::Str("what-if".to_owned())),
+            "String" => Some(Self::Str(String::new())),
+            r if r.starts_with("Option<") && !recorded.trim().starts_with("None") => {
+                Some(Self::NoneOption)
+            }
+            r if r.starts_with("List<") && recorded.trim() != "[]" => Some(Self::EmptyList),
+            _ => None,
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Bool(b) => b.to_string(),
+            Self::Int(n) => n.to_string(),
+            Self::Str(s) => format!("{s:?}"),
+            Self::NoneOption => "None".to_owned(),
+            Self::EmptyList => "[]".to_owned(),
+        }
+    }
+}
+
+/// `s` cut to `max` characters with an ellipsis.
+fn clip(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((cut, _)) => format!("{}…", s[..cut].trim_end()),
+        None => s.to_owned(),
+    }
+}
+
+/// `a` and `b` from shortly before the first character where they differ, so two long
+/// outcomes that share a prefix show what changed.
+fn divergent_tails(a: &str, b: &str) -> (String, String) {
+    const CONTEXT: usize = 16;
+    let first = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+    let tail = |s: &str| {
+        let skip = first.saturating_sub(CONTEXT);
+        if skip == 0 {
+            clip(s, MAX_LINE_CHARS)
+        } else {
+            let rest: String = s.chars().skip(skip).collect();
+            format!("…{}", clip(&rest, MAX_LINE_CHARS))
+        }
+    };
+    (tail(a), tail(b))
+}
+
+/// The tone of a Morrow v1.0 verification status.
+fn status_face(status: &str) -> Face {
+    match status {
+        "proven" | "exhaustive_within_domain" => Face::Success,
+        "searched" => Face::Accent,
+        "counterexample" => Face::Error,
+        _ => Face::Warning,
+    }
+}
+
+/// `exhaustive_within_domain` → `exhaustive`: the badge text of a verification status.
+fn status_label(status: &str) -> &str {
+    match status {
+        "exhaustive_within_domain" => "exhaustive",
+        other => other,
+    }
 }
 
 /// The plugin the Profile tab measures by default.
@@ -358,6 +472,36 @@ impl Controller {
                 };
                 self.seal_plugin_checkpoint(&name);
             }
+            "explore" => {
+                let (plugin, export) = arg.split_once(':').unwrap_or((arg, ""));
+                let name = if plugin.is_empty() {
+                    self.profile_target()
+                } else {
+                    plugin.to_owned()
+                };
+                let export = if export.is_empty() {
+                    DEFAULT_EXPLORE_EXPORT
+                } else {
+                    export
+                };
+                self.explore_plugin_branches(&name, export);
+            }
+            "impact" => {
+                let name = if arg.is_empty() {
+                    self.profile_target()
+                } else {
+                    arg.to_owned()
+                };
+                self.analyze_plugin_impact(&name);
+            }
+            "fork_replay" => {
+                let id = arg.parse::<u64>().ok();
+                self.fork_replay(id);
+            }
+            "save_test" => {
+                let id = arg.parse::<u64>().ok();
+                self.save_regression_test(id);
+            }
             "verify_replay" => {
                 let id = arg
                     .parse::<u64>()
@@ -518,6 +662,233 @@ impl Controller {
         self.refresh_inspector();
     }
 
+    /// Explores `name`'s pure `export` symbolically: branch coverage, Morrow's verification
+    /// status, and a trap witness when one input traps.
+    pub(crate) fn explore_plugin_branches(&mut self, name: &str, export: &str) {
+        let result = self.plugins.explore_plugin(name, export);
+        match &result {
+            Ok(s) if s.trap_witness.is_some() => {
+                self.toast(
+                    "warning",
+                    "Explore found a trap",
+                    s.trap_witness.as_deref().unwrap_or_default(),
+                );
+            }
+            Ok(s) => self.status(Severity::Info, s.summary_line.clone()),
+            Err(e) => self.status(Severity::Warning, format!("explore: {e}")),
+        }
+        self.inspector.profile_plugin = name.to_owned();
+        self.inspector.explore = Some(result);
+        self.inspector.tab = InspectorTab::Profile;
+        self.refresh_inspector();
+    }
+
+    /// Replays `name`'s recorded runs against its pending reload, or else against its
+    /// changed source on disk, and shows the field-level behavior changes.
+    pub(crate) fn analyze_plugin_impact(&mut self, name: &str) {
+        let result = self.plugin_impact(name);
+        match &result {
+            Ok(Some(r)) if r.changed_runs > 0 => self.toast(
+                "warning",
+                "Reload changes behavior",
+                &format!(
+                    "{}: {} of {} runs changed · capabilities {}",
+                    humanize(name),
+                    r.changed_runs,
+                    r.transcripts_analyzed,
+                    r.permission_status
+                ),
+            ),
+            Ok(Some(r)) => self.status(
+                Severity::Info,
+                format!(
+                    "impact {name}: {} runs unchanged · capabilities {}",
+                    r.unchanged_runs, r.permission_status
+                ),
+            ),
+            Ok(None) => self.status(
+                Severity::Info,
+                format!("impact {name}: no pending reload or source change"),
+            ),
+            Err(e) => self.status(Severity::Warning, format!("impact: {e}")),
+        }
+        self.inspector.profile_plugin = name.to_owned();
+        self.inspector.impact = Some((name.to_owned(), result));
+        self.inspector.tab = InspectorTab::Profile;
+        self.refresh_inspector();
+    }
+
+    fn plugin_impact(&self, name: &str) -> Result<Option<PluginImpactSummary>, String> {
+        if let Some(report) = self.plugins.analyze_pending_impact(name)? {
+            return Ok(Some(report));
+        }
+        let plugin = self
+            .plugins
+            .plugin(name)
+            .ok_or_else(|| format!("no plugin named `{name}`"))?;
+        let Some(path) = &plugin.source_path else {
+            return Ok(None);
+        };
+        let source =
+            std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if source_sha256(&source) == plugin.sha256 {
+            return Ok(None);
+        }
+        self.plugins.analyze_reload_impact(name, &source).map(Some)
+    }
+
+    /// The recorded run the time-travel card shows: the run of the last fork or saved test
+    /// while its transcript is kept, else the newest recorded `view` run, else the newest
+    /// recorded run.
+    fn time_travel_run(&self, replays: &[ReplayEntrySummary]) -> Option<ReplayEntrySummary> {
+        let recorded = || replays.iter().filter(|r| r.has_transcript);
+        self.inspector
+            .travel_run
+            .and_then(|id| recorded().find(|r| r.id == id))
+            .or_else(|| recorded().find(|r| r.export == "view"))
+            .or_else(|| recorded().next())
+            .cloned()
+    }
+
+    fn resolve_travel_run(&mut self, id: Option<u64>) -> Option<ReplayEntrySummary> {
+        let replays = self.plugins.recent_replays();
+        let run = match id {
+            Some(id) => replays.into_iter().find(|r| r.id == id && r.has_transcript),
+            None => self.time_travel_run(&replays),
+        };
+        if run.is_none() {
+            self.toast(
+                "warning",
+                "No recorded run",
+                "Turn on Record all replays, then use a plugin",
+            );
+        }
+        run
+    }
+
+    /// The declared return type of host function `extern_name`, as Morrow displays it.
+    /// Every plugin shares the `editor` interface, so `plugin`'s program declares it.
+    fn extern_return_type(&self, plugin: &str, extern_name: &str) -> Option<String> {
+        let program = &self.plugins.plugin(plugin)?.module.as_ref()?.program;
+        program
+            .externs
+            .iter()
+            .find(|e| e.qualified_name == extern_name)
+            .map(|e| e.sig.ret.display_with(&program.types))
+    }
+
+    /// Forks a recorded run at its first host call with a simple reply, answers that call
+    /// with a neutral alternate (`false`, `0`, `""`, `None`, `[]`), and finishes the fork
+    /// offline. Nothing reaches the editor: later calls reuse recorded or simulated replies.
+    pub(crate) fn fork_replay(&mut self, id: Option<u64>) {
+        let Some(run) = self.resolve_travel_run(id) else {
+            return;
+        };
+        let result = self.plugins.recorded_host_calls(run.id).and_then(|calls| {
+            let (call, what_if) = calls
+                .iter()
+                .find_map(|c| {
+                    let ret = self.extern_return_type(&run.plugin, &c.extern_name)?;
+                    WhatIf::for_reply(&ret, &c.reply_preview).map(|w| (c, w))
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "run #{}: no recorded host call with a simple reply to fork",
+                        run.id
+                    )
+                })?;
+            let label = what_if.label();
+            let fork = |value| {
+                self.plugins
+                    .fork_and_replay(run.id, call.index, value, false)
+            };
+            match what_if {
+                WhatIf::Bool(b) => fork(zeile_protocol::to_host_value(&b)),
+                WhatIf::Int(n) => fork(zeile_protocol::to_host_value(&n)),
+                WhatIf::Str(s) => fork(zeile_protocol::to_host_value(&s)),
+                WhatIf::NoneOption => fork(zeile_protocol::to_host_value(&None::<String>)),
+                WhatIf::EmptyList => fork(zeile_protocol::to_host_value(&Vec::<String>::new())),
+            }
+            .map(|diff| (diff, label))
+        });
+        let result = match result {
+            Ok((diff, label)) => {
+                let verdict = if diff.outcome_changed {
+                    "outcome changed"
+                } else {
+                    "same outcome"
+                };
+                self.toast(
+                    "info",
+                    "What-if fork replayed",
+                    &format!(
+                        "run #{}: {} → {label} · {verdict} · {} calls diverged",
+                        run.id, diff.fork_extern, diff.diverged_calls
+                    ),
+                );
+                Ok(diff)
+            }
+            Err(e) => {
+                self.status(Severity::Warning, format!("fork: {e}"));
+                Err(e)
+            }
+        };
+        self.inspector.travel_run = Some(run.id);
+        self.inspector.fork = Some(result);
+        self.inspector.tab = InspectorTab::Replays;
+        self.refresh_inspector();
+    }
+
+    /// Turns a recorded run into a Morrow `test` block (host replies as mocks, the recorded
+    /// result as the assertion) and writes it to `scratch/<plugin>_regression_test.mr`, or
+    /// the temp directory when the workspace is read-only.
+    pub(crate) fn save_regression_test(&mut self, id: Option<u64>) -> Option<PathBuf> {
+        let run = self.resolve_travel_run(id)?;
+        self.inspector.travel_run = Some(run.id);
+        self.inspector.tab = InspectorTab::Replays;
+        let name = format!(
+            "{} {} matches recorded run {}",
+            run.plugin, run.export, run.id
+        );
+        let test = match self.plugins.generate_regression_test(run.id, &name) {
+            Ok(test) => test,
+            Err(e) => {
+                self.toast("warning", "Could not generate a test", &e);
+                self.refresh_inspector();
+                return None;
+            }
+        };
+        let body = format!(
+            "// Regression test for {}.{} from recorded run #{}, generated by Zeile.\n\
+             // Append it to the plugin's source; its mocks replay the recorded host replies.\n\n{test}",
+            run.plugin, run.export, run.id
+        );
+        let file = format!("{}_regression_test.mr", run.plugin);
+        let written = [
+            self.root.join("scratch"),
+            std::env::temp_dir().join("zeile"),
+        ]
+        .into_iter()
+        .find_map(|dir| {
+            let path = dir.join(&file);
+            std::fs::create_dir_all(&dir)
+                .and_then(|()| std::fs::write(&path, &body))
+                .ok()
+                .map(|()| path)
+        });
+        match &written {
+            Some(path) => {
+                let shown = self.rel_path(path);
+                self.toast("success", "Saved regression test", &shown);
+                self.status(Severity::Info, format!("regression test: {shown}"));
+            }
+            None => self.toast("error", "Could not save the regression test", &file),
+        }
+        self.inspector.saved_test.clone_from(&written);
+        self.refresh_inspector();
+        written
+    }
+
     /// Inspector shortcuts while it is shown: `Alt-1`..`Alt-5` anywhere, and `1`..`5` in
     /// Normal mode when the keymap leaves the digit unbound.
     pub(crate) fn inspector_key(&mut self, key: KeyInput) -> bool {
@@ -670,6 +1041,30 @@ impl Controller {
         ];
         let actions = d.parent(UiNode::new("profile-actions", NodeKind::Col), buttons);
         d.root(actions);
+        // Morrow v1.0 analyses side by side: they read the program, never run it live.
+        let verify = vec![
+            d.add(button(
+                "profile-explore",
+                "Explore branches",
+                &format!("inspector:explore:{target}"),
+                false,
+            )),
+            d.add(button(
+                "profile-impact",
+                "Impact",
+                &format!("inspector:impact:{target}"),
+                false,
+            )),
+        ];
+        let verify_row = d.parent(UiNode::new("profile-verify-actions", NodeKind::Row), verify);
+        d.root(verify_row);
+        // The analysis cards are short, so they sit above the long hotspot list.
+        if let Some(result) = &self.inspector.explore {
+            explore_card(d, result);
+        }
+        if let Some((name, result)) = &self.inspector.impact {
+            impact_card(d, name, result);
+        }
 
         match &self.inspector.profile {
             None => {
@@ -1097,6 +1492,18 @@ impl Controller {
         let record = self.plugins.record_all_runs();
         let rec = d.add(record_toggle(record));
         d.root(rec);
+        match self.time_travel_run(replays) {
+            Some(run) => self.time_travel_card(d, &run),
+            None if !replays.is_empty() && !record => {
+                let t = d.add(text(
+                    "travel-hint",
+                    "Record replays to fork runs and save them as .mr tests.",
+                    Face::Muted,
+                ));
+                d.root(t);
+            }
+            None => {}
+        }
         if replays.is_empty() {
             let t = d.add(text(
                 "replays-empty",
@@ -1143,6 +1550,69 @@ impl Controller {
             );
             d.root(s);
         }
+    }
+
+    /// The recorded host calls of `run`, its two time-travel actions, and the last fork.
+    fn time_travel_card(&self, d: &mut Doc, run: &ReplayEntrySummary) {
+        let calls = self.plugins.recorded_host_calls(run.id);
+        let mut children = Vec::new();
+        match &calls {
+            Ok(calls) if calls.is_empty() => children.push(d.add(text(
+                "travel-no-calls",
+                "This run made no host calls.",
+                Face::Muted,
+            ))),
+            Ok(calls) => {
+                for c in calls.iter().take(MAX_HOST_CALL_ROWS) {
+                    children.push(host_call_row(d, c));
+                }
+                if calls.len() > MAX_HOST_CALL_ROWS {
+                    children.push(d.add(text(
+                        "travel-more",
+                        format!("… {} more host calls", calls.len() - MAX_HOST_CALL_ROWS),
+                        Face::Muted,
+                    )));
+                }
+            }
+            Err(e) => children.push(d.add(text("travel-error", clip(e, 120), Face::Warning))),
+        }
+        let actions = vec![
+            d.add(button(
+                "travel-save-test",
+                "Save .mr test",
+                &format!("inspector:save_test:{}", run.id),
+                false,
+            )),
+            d.add(button(
+                "travel-fork",
+                "Fork what-if",
+                &format!("inspector:fork_replay:{}", run.id),
+                false,
+            )),
+        ];
+        children.push(d.parent(UiNode::new("travel-actions", NodeKind::Row), actions));
+        match &self.inspector.fork {
+            Some(Ok(diff)) if diff.entry_id == run.id => fork_result(d, diff, &mut children),
+            Some(Err(e)) if self.inspector.travel_run == Some(run.id) => {
+                children.push(d.add(text("fork-error", clip(e, 120), Face::Warning)));
+            }
+            _ => {}
+        }
+        if let Some(path) = &self.inspector.saved_test {
+            children.push(d.add(text(
+                "travel-saved",
+                format!("Saved {}", self.rel_path(path)),
+                Face::Muted,
+            )));
+        }
+        let s = d.parent(
+            section(
+                "travel",
+                format!("Time travel · {}.{} #{}", run.plugin, run.export, run.id),
+            ),
+            children,
+        );
+        d.root(s);
     }
 
     fn inspector_keys(&self, d: &mut Doc) {
@@ -1195,6 +1665,220 @@ impl Controller {
     }
 }
 
+/// `#0  buffer_path() → "src/lib.rs"`.
+fn host_call_row(d: &mut Doc, c: &RecordedHostCall) -> usize {
+    let key = |s: &str| format!("travel-call-{}-{s}", c.index);
+    let short = c
+        .extern_name
+        .strip_prefix("editor.")
+        .unwrap_or(&c.extern_name);
+    let index = d.add(UiNode::badge(
+        key("index"),
+        format!("#{}", c.index),
+        Face::Muted,
+    ));
+    let call = d.add(text(
+        key("text"),
+        clip(
+            &format!("{short}{} → {}", c.args_preview, c.reply_preview),
+            MAX_LINE_CHARS,
+        ),
+        Face::Default,
+    ));
+    d.parent(UiNode::new(key("row"), NodeKind::Row), vec![index, call])
+}
+
+/// The verdict of a what-if fork: outcome, diverged calls, and both outcomes.
+fn fork_result(d: &mut Doc, diff: &TimeTravelDiff, children: &mut Vec<usize>) {
+    let (label, face) = if diff.outcome_changed {
+        ("outcome changed", Face::Warning)
+    } else {
+        ("same outcome", Face::Success)
+    };
+    let badges = vec![
+        d.add(UiNode::badge("fork-verdict", label, face)),
+        d.add(UiNode::badge(
+            "fork-diverged",
+            format!("{} diverged", diff.diverged_calls),
+            Face::Accent,
+        )),
+        d.add(UiNode::badge(
+            "fork-at",
+            format!(
+                "fork #{} {}",
+                diff.fork_call_index,
+                diff.fork_extern
+                    .strip_prefix("editor.")
+                    .unwrap_or(&diff.fork_extern)
+            ),
+            Face::Muted,
+        )),
+    ];
+    children.push(d.parent(UiNode::new("fork-badges", NodeKind::Row), badges));
+    let (was, now) = divergent_tails(&diff.original_outcome, &diff.forked_outcome);
+    children.push(d.add(text("fork-original", format!("was  {was}"), Face::Muted)));
+    children.push(d.add(text(
+        "fork-forked",
+        format!("fork {now}"),
+        if diff.outcome_changed {
+            Face::Warning
+        } else {
+            Face::Default
+        },
+    )));
+}
+
+/// Branch coverage, Morrow's five-state verification status, and any trap witness.
+fn explore_card(d: &mut Doc, result: &Result<ExploreSummary, String>) {
+    let (title, children) = match result {
+        Ok(s) => {
+            let mut badges = vec![
+                d.add(UiNode::badge(
+                    "explore-status",
+                    status_label(&s.status),
+                    status_face(&s.status),
+                )),
+                d.add(UiNode::badge(
+                    "explore-coverage",
+                    if s.branches_total == 0 {
+                        "no branches".to_owned()
+                    } else {
+                        format!("{}/{} branches", s.branches_covered, s.branches_total)
+                    },
+                    if s.branches_uncovered == 0 {
+                        Face::Success
+                    } else {
+                        Face::Accent
+                    },
+                )),
+            ];
+            if s.branches_unreachable > 0 {
+                badges.push(d.add(UiNode::badge(
+                    "explore-unreachable",
+                    format!("{} unreachable", s.branches_unreachable),
+                    Face::Muted,
+                )));
+            }
+            let mut children = vec![d.parent(UiNode::new("explore-badges", NodeKind::Row), badges)];
+            match &s.trap_witness {
+                Some(w) => children.push(d.add(text(
+                    "explore-trap",
+                    format!("Trap: {}", clip(w, 120)),
+                    Face::Error,
+                ))),
+                None => children.push(d.add(text(
+                    "explore-clean",
+                    if s.branches_total == 0 {
+                        "No branches; its single input returns without a trap."
+                    } else {
+                        "No input traps."
+                    },
+                    Face::Muted,
+                ))),
+            }
+            (
+                format!("Explore · {}.{}", humanize(&s.plugin), s.export),
+                children,
+            )
+        }
+        Err(e) => (
+            "Explore".to_owned(),
+            vec![d.add(text("explore-error", clip(e, 160), Face::Warning))],
+        ),
+    };
+    let s = d.parent(section("explore", title), children);
+    d.root(s);
+}
+
+/// Changed and unchanged runs, the capability delta, and grouped field-level changes.
+fn impact_card(d: &mut Doc, name: &str, result: &Result<Option<PluginImpactSummary>, String>) {
+    let children = match result {
+        Ok(Some(r)) => {
+            let (perm_face, perm) = match r.permission_status.as_str() {
+                "widened" => (Face::Warning, "caps widened"),
+                "narrowed" => (Face::Accent, "caps narrowed"),
+                "unchanged" => (Face::Success, "caps unchanged"),
+                _ => (Face::Muted, "caps unknown"),
+            };
+            let mut badges = vec![
+                d.add(UiNode::badge(
+                    "impact-changed",
+                    format!("{} changed", r.changed_runs),
+                    if r.changed_runs > 0 {
+                        Face::Warning
+                    } else {
+                        Face::Success
+                    },
+                )),
+                d.add(UiNode::badge(
+                    "impact-unchanged",
+                    format!("{} unchanged", r.unchanged_runs),
+                    Face::Muted,
+                )),
+            ];
+            if r.trapped_runs > 0 {
+                badges.push(d.add(UiNode::badge(
+                    "impact-trapped",
+                    format!("{} trap", r.trapped_runs),
+                    Face::Error,
+                )));
+            }
+            badges.push(d.add(UiNode::badge("impact-permissions", perm, perm_face)));
+            let mut children = vec![d.parent(UiNode::new("impact-badges", NodeKind::Row), badges)];
+            if !r.added_externs.is_empty() {
+                children.push(d.add(text(
+                    "impact-added",
+                    clip(&format!("+ {}", r.added_externs.join(", ")), MAX_LINE_CHARS),
+                    Face::Warning,
+                )));
+            }
+            if r.transcripts_analyzed == 0 {
+                children.push(d.add(text(
+                    "impact-no-runs",
+                    "No recorded runs to replay; record replays and use the plugin first.",
+                    Face::Muted,
+                )));
+            }
+            for (i, g) in r.groups.iter().take(MAX_IMPACT_GROUPS).enumerate() {
+                children.push(d.add(text(
+                    format!("impact-group-{i}"),
+                    clip(&format!("{} ×{}", g.summary, g.count), MAX_LINE_CHARS),
+                    Face::Default,
+                )));
+                for (j, change) in g.field_changes.iter().take(MAX_FIELD_CHANGES).enumerate() {
+                    children.push(d.add(text(
+                        format!("impact-group-{i}-field-{j}"),
+                        clip(change, MAX_LINE_CHARS),
+                        Face::Muted,
+                    )));
+                }
+            }
+            if r.groups.len() > MAX_IMPACT_GROUPS {
+                children.push(d.add(text(
+                    "impact-more",
+                    format!("… {} more changes", r.groups.len() - MAX_IMPACT_GROUPS),
+                    Face::Muted,
+                )));
+            }
+            children
+        }
+        Ok(None) => vec![d.add(text(
+            "impact-none",
+            format!(
+                "No pending reload or changed source for {}. Edit its .mr file to preview the impact before you approve it.",
+                humanize(name)
+            ),
+            Face::Muted,
+        ))],
+        Err(e) => vec![d.add(text("impact-error", clip(e, 160), Face::Warning))],
+    };
+    let s = d.parent(
+        section("impact", format!("Impact · {}", humanize(name))),
+        children,
+    );
+    d.root(s);
+}
+
 fn mode_label(mode: Mode) -> &'static str {
     match mode {
         Mode::Normal => "NOR",
@@ -1238,6 +1922,47 @@ mod tests {
             (rec.text.as_str(), rec.detail.as_str(), rec.active),
             ("Record all replays", "ON", false)
         );
+    }
+
+    #[test]
+    fn what_if_replies_differ_from_the_recorded_ones() {
+        use super::WhatIf;
+        assert_eq!(WhatIf::for_reply("Bool", "true"), Some(WhatIf::Bool(false)));
+        assert_eq!(WhatIf::for_reply("Bool", "false"), Some(WhatIf::Bool(true)));
+        assert_eq!(WhatIf::for_reply("Int", "64"), Some(WhatIf::Int(0)));
+        assert_eq!(WhatIf::for_reply("Int", "0"), Some(WhatIf::Int(1)));
+        assert_eq!(
+            WhatIf::for_reply("String", "\"code\""),
+            Some(WhatIf::Str(String::new()))
+        );
+        assert_eq!(
+            WhatIf::for_reply("String", "\"\""),
+            Some(WhatIf::Str("what-if".into()))
+        );
+        assert_eq!(
+            WhatIf::for_reply("Option<String>", "Some(\"x\")"),
+            Some(WhatIf::NoneOption)
+        );
+        assert_eq!(WhatIf::for_reply("Option<String>", "None"), None);
+        assert_eq!(
+            WhatIf::for_reply("List<String>", "[\"a\"]"),
+            Some(WhatIf::EmptyList)
+        );
+        assert_eq!(WhatIf::for_reply("List<String>", "[]"), None);
+        assert_eq!(WhatIf::for_reply("editor.PluginView", "x"), None);
+        assert_eq!(WhatIf::Str(String::new()).label(), "\"\"");
+    }
+
+    #[test]
+    fn divergent_tails_skip_the_shared_prefix() {
+        use super::{clip, divergent_tails};
+        let shared = "x".repeat(100);
+        let (a, b) = divergent_tails(&format!("{shared}AAA"), &format!("{shared}BBB"));
+        assert!(a.starts_with('…') && a.ends_with("AAA"), "{a}");
+        assert!(b.ends_with("BBB"), "{b}");
+        assert_eq!(divergent_tails("one", "two"), ("one".into(), "two".into()));
+        assert_eq!(clip("abcdef", 3), "abc…");
+        assert_eq!(clip("abc", 3), "abc");
     }
 
     #[test]

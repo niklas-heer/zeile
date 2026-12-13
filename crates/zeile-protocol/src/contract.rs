@@ -6,6 +6,12 @@
 //! [`verify_plugin_contract`] checks a compiled plugin against it with
 //! `morrow::verify_contract`, so a plugin built against an older or edited interface is
 //! rejected with precise messages before it ever runs.
+//!
+//! The contract is structural. Morrow erases refined types (`editor.FontSize`) to their
+//! base type and keeps `requires` / `ensures` clauses out of signatures, so the extern
+//! contracts in `editor.mr` leave the digest unchanged. It also names no capability
+//! ceiling: a plugin may declare `pub pure fn init()` and `uses [...]` on `view` and
+//! `update` (every built-in does), and a plugin without them still satisfies it.
 
 use std::sync::OnceLock;
 
@@ -75,6 +81,39 @@ mod tests {
             let module = compile_builtin_plugin(name, false).unwrap();
             assert_eq!(verify_plugin_contract(&module.program), Ok(()), "{name}");
         }
+    }
+
+    #[test]
+    fn capability_ceilings_and_contracts_are_optional_for_plugins() {
+        let annotated = r#"import editor
+pub pure fn init() -> editor.StateEnvelope ensures result.version == 1 { editor.StateEnvelope() }
+pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { state }
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.buffer_path]
+    ensures !result.title.is_empty()
+{
+    editor.PluginView(title: "Path: " + editor.buffer_path())
+}
+"#;
+        for source in [annotated, REFERENCE_PLUGIN_MR] {
+            let module = compile_module(source, false).unwrap();
+            assert_eq!(verify_plugin_contract(&module.program), Ok(()), "{source}");
+        }
+    }
+
+    #[test]
+    fn extern_contracts_and_refined_settings_keep_structural_signatures() {
+        let json = editor_plugin_contract_json().unwrap();
+        for signature in [
+            r#""editor.line_text","signature":"(Int) -> Option<String>""#,
+            r#""editor.line_start_byte","signature":"(Int) -> Int""#,
+            r#""editor.propose_edit","signature":"(Int, Int, Int, String) -> Bool""#,
+            r#""editor.jump_to","signature":"(String, Int) -> Bool""#,
+            r#""editor.set_status","signature":"(String) -> Bool""#,
+        ] {
+            assert!(json.contains(signature), "{signature} in {json}");
+        }
+        assert!(!json.contains("FontSize"), "{json}");
+        assert!(!json.contains("requires"), "{json}");
     }
 
     #[test]

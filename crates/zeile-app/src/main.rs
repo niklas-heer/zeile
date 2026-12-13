@@ -21,6 +21,7 @@ mod session;
 mod settings;
 mod shell;
 mod studio;
+mod templates;
 #[cfg(test)]
 mod tests;
 mod themes;

@@ -45,19 +45,19 @@ record Item {
 
 // --- State ------------------------------------------------------------------------------
 
-fn is_filter(f: String) -> Bool {
+pure fn is_filter(f: String) -> Bool {
     f == "all" || f == "symbols" || f == "tasks"
 }
 
-fn default_state() -> OutlineState {
+pure fn default_state() -> OutlineState {
     OutlineState(filter: "all")
 }
 
-fn encode(st: OutlineState) -> editor.StateEnvelope {
+pure fn encode(st: OutlineState) -> editor.StateEnvelope {
     editor.StateEnvelope(version: 1, json: st.to_json())
 }
 
-fn decode(env: editor.StateEnvelope) -> OutlineState {
+pure fn decode(env: editor.StateEnvelope) -> OutlineState {
     let parsed: Result<OutlineState, String> = env.json.parse_json()
     match parsed {
         Ok(st) => if is_filter(st.filter) { st } else { default_state() },
@@ -65,11 +65,16 @@ fn decode(env: editor.StateEnvelope) -> OutlineState {
     }
 }
 
-pub fn init() -> editor.StateEnvelope {
+pub pure fn init() -> editor.StateEnvelope ensures result.version == 1 {
     encode(default_state())
 }
 
-pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+    editor.buffer_path,
+    editor.jump_to,
+]
+    ensures result.version == 1
+{
     let st = decode(state)
     match ev {
         editor.Event::Action(a) => apply_action(st, a),
@@ -77,7 +82,10 @@ pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnve
     }
 }
 
-fn apply_action(st: OutlineState, a: editor.Action) -> editor.StateEnvelope {
+fn apply_action(st: OutlineState, a: editor.Action) -> editor.StateEnvelope uses [
+    editor.buffer_path,
+    editor.jump_to,
+] {
     if let Some(arg) = a.name.strip_prefix("outline:jump:") {
         if let Some(line) = arg.parse_int() {
             jump(line)
@@ -94,7 +102,7 @@ fn apply_action(st: OutlineState, a: editor.Action) -> editor.StateEnvelope {
     }
 }
 
-fn jump(line: Int) {
+fn jump(line: Int) uses [editor.buffer_path, editor.jump_to] {
     if line >= 0 {
         let _ = editor.jump_to(editor.buffer_path(), line)
     }
@@ -102,7 +110,7 @@ fn jump(line: Int) {
 
 // --- Text helpers -----------------------------------------------------------------------
 
-fn indent(depth: Int) -> String {
+pure fn indent(depth: Int) -> String {
     let mut out = ""
     let mut i = 0
     while i < depth {
@@ -112,7 +120,7 @@ fn indent(depth: Int) -> String {
     out
 }
 
-fn cut_at(s: String, sep: String) -> String {
+pure fn cut_at(s: String, sep: String) -> String {
     match s.find(sep) {
         Some(i) => s.slice(0, i).unwrap_or(s),
         None => s,
@@ -120,7 +128,10 @@ fn cut_at(s: String, sep: String) -> String {
 }
 
 /// A UTF-8-safe byte prefix of `s` of at most `max` bytes (and at least `max - 3`).
-fn byte_prefix(s: String, max: Int) -> String {
+pure fn byte_prefix(s: String, max: Int) -> String
+    requires max >= 0 else "byte_prefix needs a non-negative byte budget"
+    ensures result.byte_len() <= max
+{
     if s.byte_len() <= max {
         return s
     }
@@ -136,11 +147,11 @@ fn byte_prefix(s: String, max: Int) -> String {
 
 /// `s` cut to at most `MAX_LABEL` characters, ending in `…` when it was cut. Never splits a
 /// UTF-8 sequence and never returns unbounded text.
-fn shorten(s: String) -> String {
+pure fn shorten(s: String) -> String {
     stdtext.truncate(byte_prefix(s, LABEL_PRECUT), MAX_LABEL, "…")
 }
 
-fn leading_depth(raw: String, trimmed: String) -> Int {
+pure fn leading_depth(raw: String, trimmed: String) -> Int {
     match raw.find(trimmed) {
         Some(i) => i / 4,
         None => 0,
@@ -149,7 +160,7 @@ fn leading_depth(raw: String, trimmed: String) -> Int {
 
 // --- Symbol extraction ------------------------------------------------------------------
 
-fn host_symbols() -> List<editor.SymbolInfo> {
+fn host_symbols() -> List<editor.SymbolInfo> uses [editor.symbols_json] {
     let raw = editor.symbols_json()
     if raw.trim().is_empty() {
         return []
@@ -161,7 +172,7 @@ fn host_symbols() -> List<editor.SymbolInfo> {
     }
 }
 
-fn code_symbol(trimmed: String, line: Int, depth: Int) -> Option<editor.SymbolInfo> {
+pure fn code_symbol(trimmed: String, line: Int, depth: Int) -> Option<editor.SymbolInfo> {
     let prefixes = [
         "pub fn ",
         "fn ",
@@ -187,7 +198,7 @@ fn code_symbol(trimmed: String, line: Int, depth: Int) -> Option<editor.SymbolIn
     None
 }
 
-fn markdown_heading(trimmed: String, line: Int) -> Option<editor.SymbolInfo> {
+pure fn markdown_heading(trimmed: String, line: Int) -> Option<editor.SymbolInfo> {
     let levels = ["# ", "## ", "### ", "#### ", "##### ", "###### "]
     for level, prefix in levels {
         if let Some(rest) = trimmed.strip_prefix(prefix) {
@@ -198,12 +209,12 @@ fn markdown_heading(trimmed: String, line: Int) -> Option<editor.SymbolInfo> {
 }
 
 /// Host symbol kinds that are tasks, not headings or code symbols.
-fn is_task_kind(kind: String) -> Bool {
+pure fn is_task_kind(kind: String) -> Bool {
     kind == "task" || kind.starts_with("task-")
 }
 
 /// Icon name for a symbol kind as hosts and the fallback scan spell it.
-fn symbol_icon(kind: String) -> String {
+pure fn symbol_icon(kind: String) -> String {
     match kind {
         "fn" => "function",
         "function" => "function",
@@ -225,7 +236,7 @@ fn symbol_icon(kind: String) -> String {
     }
 }
 
-fn symbol_item(s: editor.SymbolInfo) -> Item {
+pure fn symbol_item(s: editor.SymbolInfo) -> Item {
     Item(
         marker: s.kind,
         label: shorten(s.name),
@@ -237,7 +248,7 @@ fn symbol_item(s: editor.SymbolInfo) -> Item {
 }
 
 /// Task marker and face of a line, or `None` when the line is not a task.
-fn task_kind(trimmed: String) -> Option<Item> {
+pure fn task_kind(trimmed: String) -> Option<Item> {
     if trimmed.starts_with("- [ ] ") {
         return Some(Item(marker: "[ ]", label: "", line: 0, depth: 0, face: editor.Face::Warning, icon: "circle"))
     }
@@ -254,7 +265,7 @@ fn task_kind(trimmed: String) -> Option<Item> {
 }
 
 /// The task item for `trimmed` at `line`, with its label shortened.
-fn task_item(trimmed: String, line: Int) -> Option<Item> {
+pure fn task_item(trimmed: String, line: Int) -> Option<Item> {
     match task_kind(trimmed) {
         Some(k) => {
             let label = if k.marker == "[ ]" || k.marker == "[x]" { trimmed.slice(6, trimmed.byte_len()).unwrap_or(trimmed) } else { trimmed }
@@ -270,22 +281,22 @@ record Section {
     total: Int,
 }
 
-fn add(sec: Section, item: Item) -> Section {
+pure fn add(sec: Section, item: Item) -> Section {
     let mut items = sec.items
     items.push(item)
     Section(items: items, total: sec.total + 1)
 }
 
 /// Count an item past the cap without building it.
-fn skip(sec: Section) -> Section {
+pure fn skip(sec: Section) -> Section {
     Section(..sec, total: sec.total + 1)
 }
 
-fn has_room(sec: Section) -> Bool {
+pure fn has_room(sec: Section) -> Bool {
     sec.items.len() < MAX_ITEMS
 }
 
-fn empty_section() -> Section {
+pure fn empty_section() -> Section {
     Section(items: [], total: 0)
 }
 
@@ -299,7 +310,10 @@ record Scan {
 
 /// Walk at most `SCAN_LIMIT` lines once. Symbols are collected only when `want_symbols`
 /// (no host index); tasks only when `want_tasks`. A task line is never also a symbol.
-fn scan_lines(kind: String, want_symbols: Bool, want_tasks: Bool) -> Scan {
+fn scan_lines(kind: String, want_symbols: Bool, want_tasks: Bool) -> Scan uses [
+    editor.line_count,
+    editor.line_text,
+] {
     let mut symbols = empty_section()
     let mut tasks = empty_section()
     if !want_symbols && !want_tasks {
@@ -339,7 +353,7 @@ fn scan_lines(kind: String, want_symbols: Bool, want_tasks: Bool) -> Scan {
 }
 
 /// Host symbols without task entries, capped at `MAX_ITEMS`.
-fn host_symbol_section(list: List<editor.SymbolInfo>) -> Section {
+pure fn host_symbol_section(list: List<editor.SymbolInfo>) -> Section {
     let mut sec = empty_section()
     for s in list {
         if !is_task_kind(s.kind) {
@@ -351,12 +365,14 @@ fn host_symbol_section(list: List<editor.SymbolInfo>) -> Section {
 
 // --- Rendering --------------------------------------------------------------------------
 
-fn styled(text: String, face: editor.Face) -> editor.GenLine {
+pure fn styled(text: String, face: editor.Face) -> editor.GenLine {
     editor.GenLine(text: text, spans: [editor.Span(start: 0, end: text.byte_len(), face: face)])
 }
 
 /// Index of the last item at or above the cursor, or -1 when the cursor precedes them all.
-fn current_index(items: List<Item>, cursor: Int) -> Int {
+pure fn current_index(items: List<Item>, cursor: Int) -> Int
+    ensures result >= -1 && result < items.len()
+{
     let mut found = -1
     for i, item in items {
         if item.line <= cursor {
@@ -366,7 +382,7 @@ fn current_index(items: List<Item>, cursor: Int) -> Int {
     found
 }
 
-fn item_line(item: Item, section: String, current: Bool) -> editor.GenLine {
+pure fn item_line(item: Item, section: String, current: Bool) -> editor.GenLine {
     let prefix = indent(item.depth + 1)
     let marker_start = prefix.byte_len()
     let marker_end = marker_start + item.marker.byte_len()
@@ -388,11 +404,11 @@ fn item_line(item: Item, section: String, current: Bool) -> editor.GenLine {
     )
 }
 
-fn more_line(hidden: Int, section: String) -> editor.GenLine {
+pure fn more_line(hidden: Int, section: String) -> editor.GenLine {
     editor.GenLine(..styled("  … " + hidden.to_string() + " more", editor.Face::Muted), section: section)
 }
 
-fn section_lines(title: String, section: String, sec: Section, cursor: Int) -> List<editor.GenLine> {
+pure fn section_lines(title: String, section: String, sec: Section, cursor: Int) -> List<editor.GenLine> {
     let head = styled(title + " (" + sec.total.to_string() + ")", editor.Face::Heading)
     let mut out = [editor.GenLine(..head, section: section)]
     let current = current_index(sec.items, cursor)
@@ -405,7 +421,7 @@ fn section_lines(title: String, section: String, sec: Section, cursor: Int) -> L
     out
 }
 
-fn filter_button(id: String, label: String, value: String, filter: String) -> editor.UiNode {
+pure fn filter_button(id: String, label: String, value: String, filter: String) -> editor.UiNode {
     editor.UiNode(
         id: id,
         kind: editor.NodeKind::Button,
@@ -416,7 +432,7 @@ fn filter_button(id: String, label: String, value: String, filter: String) -> ed
     )
 }
 
-fn filter_action(value: String) -> editor.Action {
+pure fn filter_action(value: String) -> editor.Action {
     editor.Action(name: "filter", text_arg: value)
 }
 
@@ -428,7 +444,7 @@ record Panel {
     nodes: List<editor.UiNode>,
 }
 
-fn push_root(p: Panel, node: editor.UiNode) -> Panel {
+pure fn push_root(p: Panel, node: editor.UiNode) -> Panel {
     let mut out = p
     out.roots.push(out.nodes.len())
     out.nodes.push(node)
@@ -437,7 +453,9 @@ fn push_root(p: Panel, node: editor.UiNode) -> Panel {
 
 /// Index of the item exactly on the cursor line, or -1. Unlike a symbol, a task does not
 /// contain the lines below it.
-fn index_at(items: List<Item>, cursor: Int) -> Int {
+pure fn index_at(items: List<Item>, cursor: Int) -> Int
+    ensures result >= -1 && result < items.len()
+{
     let mut found = -1
     for i, item in items {
         if item.line == cursor {
@@ -448,7 +466,7 @@ fn index_at(items: List<Item>, cursor: Int) -> Int {
 }
 
 /// One clickable row: icon by kind, `L<line>` on the right, nested by depth.
-fn item_node(id: String, item: Item, active: Bool) -> editor.UiNode {
+pure fn item_node(id: String, item: Item, active: Bool) -> editor.UiNode {
     editor.UiNode(
         id: id,
         kind: editor.NodeKind::ListItem,
@@ -463,7 +481,7 @@ fn item_node(id: String, item: Item, active: Bool) -> editor.UiNode {
 }
 
 /// Append a titled section whose children are the items of `sec`.
-fn push_section(p: Panel, id: String, title: String, item_prefix: String, sec: Section, active: Int) -> Panel {
+pure fn push_section(p: Panel, id: String, title: String, item_prefix: String, sec: Section, active: Int) -> Panel {
     let mut out = p
     let at = out.nodes.len()
     out.roots.push(at)
@@ -486,7 +504,7 @@ fn push_section(p: Panel, id: String, title: String, item_prefix: String, sec: S
     out
 }
 
-fn empty_node(filter: String, markdown: Bool) -> editor.UiNode {
+pure fn empty_node(filter: String, markdown: Bool) -> editor.UiNode {
     let symbols = if markdown { "headings" } else { "symbols" }
     let headline = match filter {
         "tasks" => "No tasks",
@@ -508,7 +526,7 @@ fn empty_node(filter: String, markdown: Bool) -> editor.UiNode {
 }
 
 /// Display name of the language of `path`, or `""` when the extension is not known.
-fn language(path: String, kind: String) -> String {
+pure fn language(path: String, kind: String) -> String {
     let name = path.split("/").last().unwrap_or("")
     let parts = name.split(".")
     let ext = if parts.len() < 2 { "" } else { parts.last().unwrap_or("").to_ascii_lower() }
@@ -542,12 +560,12 @@ fn language(path: String, kind: String) -> String {
     }
 }
 
-fn plural(n: Int, one: String) -> String {
+pure fn plural(n: Int, one: String) -> String {
     n.to_string() + " " + one + (if n == 1 { "" } else { "s" })
 }
 
 /// The one-line summary: `7 symbols · Rust`, `4 headings · 2 tasks · Markdown`, `3 tasks`.
-fn stat_text(symbols: Int, tasks: Int, want_symbols: Bool, want_tasks: Bool, markdown: Bool, lang: String) -> String {
+pure fn stat_text(symbols: Int, tasks: Int, want_symbols: Bool, want_tasks: Bool, markdown: Bool, lang: String) -> String {
     let mut parts: List<String> = []
     if want_symbols {
         parts.push(plural(symbols, if markdown { "heading" } else { "symbol" }))
@@ -561,7 +579,16 @@ fn stat_text(symbols: Int, tasks: Int, want_symbols: Bool, want_tasks: Bool, mar
     parts.join(" · ")
 }
 
-pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [
+    editor.buffer_kind,
+    editor.buffer_path,
+    editor.cursor_line,
+    editor.line_count,
+    editor.line_text,
+    editor.symbols_json,
+]
+    ensures !result.title.is_empty()
+{
     let st = decode(state)
     let kind = editor.buffer_kind()
     let path = editor.buffer_path()
@@ -645,11 +672,11 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
 
 // --- Tests ------------------------------------------------------------------------------
 
-fn state_of(filter: String) -> editor.StateEnvelope {
+pure fn state_of(filter: String) -> editor.StateEnvelope {
     encode(OutlineState(filter: filter))
 }
 
-fn filter_of(env: editor.StateEnvelope) -> String {
+pure fn filter_of(env: editor.StateEnvelope) -> String {
     decode(env).filter
 }
 
@@ -734,20 +761,20 @@ test "view renders host symbols with depth, faces, and jump actions" {
     assert_eq(items[0].spans[1].face, editor.Face::Default)
 }
 
-fn rows(v: editor.PluginView) -> List<editor.UiNode> {
+pure fn rows(v: editor.PluginView) -> List<editor.UiNode> {
     v.panel.nodes.filter(|n| n.kind == editor.NodeKind::ListItem)
 }
 
-fn node(v: editor.PluginView, id: String) -> editor.UiNode {
+pure fn node(v: editor.PluginView, id: String) -> editor.UiNode {
     v.panel.nodes.filter(|n| n.id == id)[0]
 }
 
-fn has_node(v: editor.PluginView, id: String) -> Bool {
+pure fn has_node(v: editor.PluginView, id: String) -> Bool {
     v.panel.nodes.any(|n| n.id == id)
 }
 
 /// Every node is a root or the child of exactly one node.
-fn well_formed(v: editor.PluginView) -> Bool {
+pure fn well_formed(v: editor.PluginView) -> Bool {
     let reached = v.panel.roots.concat(v.panel.nodes.flat_map(|n| n.children))
     let ids = v.panel.nodes.map(|n| n.id)
     reached.len() == v.panel.nodes.len() && reached.unique().len() == reached.len() && ids.unique().len() == ids.len()
@@ -1002,7 +1029,7 @@ test "deep nesting is clamped to the deepest indent a host draws" {
     assert_eq(rows(v).map(|n| n.indent), [8, 0])
 }
 
-fn many_symbols_json(n: Int) -> String {
+pure fn many_symbols_json(n: Int) -> String {
     let mut out: List<editor.SymbolInfo> = []
     for i in 0..n {
         out.push(editor.SymbolInfo(name: "f" + i.to_string(), kind: "fn", line: i, depth: 0))
@@ -1022,4 +1049,47 @@ test "host symbol lists are capped too" {
     assert_eq(symbols[0].text, "Symbols (400)")
     assert_eq(symbols.filter(|l| l.action.is_some()).len(), MAX_ITEMS)
     assert_eq(symbols[symbols.len() - 1].text, "  … 250 more")
+}
+
+// --- Property tests (generated inputs; `assume` discards the ones outside a precondition)
+
+test "byte prefixes stay within budget, lose at most one character, and never split UTF-8"(s: String, max: Int) {
+    assume(max >= 0 && max <= 300)
+    let head = byte_prefix(s, max)
+    assert(head.byte_len() <= max)
+    assert(head.byte_len() >= (max - 3).min(s.byte_len()))
+    assert(s.starts_with(head))
+}
+
+test "shorten bounds every label and keeps short labels whole"(s: String) {
+    let out = shorten(s)
+    assert(out.char_len() <= MAX_LABEL)
+    assume(s.char_len() <= MAX_LABEL)
+    assert_eq(out, s)
+}
+
+test "the current item is the last one at or above the cursor"(lines: List<Int>, cursor: Int) {
+    assume(cursor >= 0)
+    let items = lines.map(|l| Item(marker: "", label: "x", line: l, depth: 0, face: editor.Face::Default, icon: ""))
+    let i = current_index(items, cursor)
+    assert(i >= -1 && i < items.len())
+    for j, item in items {
+        if j > i {
+            assert(item.line > cursor)
+        }
+    }
+    if i >= 0 {
+        assert(items[i].line <= cursor)
+    }
+}
+
+test "jump targets are never negative"(line: Int) {
+    mock editor.buffer_path = || "src/main.rs"
+    mock editor.jump_to = |path, l| {
+        assert(false)
+        true
+    }
+    assume(line < 0)
+    let out = update(init(), editor.Event::Action(editor.Action(name: "jump", int_arg: line)))
+    assert_eq(out.version, 1)
 }

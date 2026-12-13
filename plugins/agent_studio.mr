@@ -70,19 +70,19 @@ record StudioState {
 
 // --- State ------------------------------------------------------------------------------
 
-fn is_tab(t: String) -> Bool {
+pure fn is_tab(t: String) -> Bool {
     t == "live" || t == "tasks" || t == "edits" || t == "log" || t == "providers"
 }
 
-fn default_state() -> StudioState {
+pure fn default_state() -> StudioState {
     StudioState(tab: "live")
 }
 
-fn encode(st: StudioState) -> editor.StateEnvelope {
+pure fn encode(st: StudioState) -> editor.StateEnvelope {
     editor.StateEnvelope(version: 1, json: st.to_json())
 }
 
-fn decode(env: editor.StateEnvelope) -> StudioState {
+pure fn decode(env: editor.StateEnvelope) -> StudioState {
     let parsed: Result<StudioState, String> = env.json.parse_json()
     match parsed {
         Ok(st) => if is_tab(st.tab) { st } else { default_state() },
@@ -90,11 +90,20 @@ fn decode(env: editor.StateEnvelope) -> StudioState {
     }
 }
 
-pub fn init() -> editor.StateEnvelope {
+pub pure fn init() -> editor.StateEnvelope ensures result.version == 1 {
     encode(default_state())
 }
 
-pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+    editor.agent_activity_json,
+    editor.agent_control,
+    editor.agent_threads_json,
+    editor.jump_to,
+    editor.set_status,
+    editor.switch_project,
+]
+    ensures result.version == 1
+{
     let st = decode(state)
     match ev {
         editor.Event::Action(a) => apply_action(st, a),
@@ -102,11 +111,26 @@ pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnve
     }
 }
 
-fn status(msg: String) {
+fn status(msg: String) uses [editor.set_status]
+    requires !msg.is_empty() else "status message cannot be empty"
+{
     let _ = editor.set_status(msg)
 }
 
-fn apply_action(st: StudioState, a: editor.Action) -> editor.StateEnvelope {
+/// `line` clamped to a valid zero-based line index. Action arguments come from key
+/// bindings and host JSON, so a negative one must never reach `editor.jump_to`.
+pure fn line_index(line: Int) -> editor.NonNegative {
+    if line < 0 { 0 } else { line }
+}
+
+fn apply_action(st: StudioState, a: editor.Action) -> editor.StateEnvelope uses [
+    editor.agent_activity_json,
+    editor.agent_control,
+    editor.agent_threads_json,
+    editor.jump_to,
+    editor.set_status,
+    editor.switch_project,
+] {
     if let Some(tab) = a.name.strip_prefix("agent:tab:") {
         return if is_tab(tab) { encode(StudioState(tab: tab)) } else { encode(st) }
     }
@@ -117,7 +141,7 @@ fn apply_action(st: StudioState, a: editor.Action) -> editor.StateEnvelope {
             if a.text_arg.is_empty() {
                 status("Move the cursor to an edit to jump to it")
             } else {
-                let _ = editor.jump_to(a.text_arg, a.int_arg)
+                let _ = editor.jump_to(a.text_arg, line_index(a.int_arg))
             }
         },
         "agent:new_task" => new_task(a.text_arg),
@@ -130,7 +154,7 @@ fn apply_action(st: StudioState, a: editor.Action) -> editor.StateEnvelope {
     encode(st)
 }
 
-fn toggle_follow() {
+fn toggle_follow() uses [editor.agent_activity_json, editor.agent_control, editor.set_status] {
     let on = !host_activity().follow_enabled
     let ok = editor.agent_control("follow", "", if on { "on" } else { "off" })
     if !ok {
@@ -142,14 +166,19 @@ fn toggle_follow() {
     }
 }
 
-fn find_task(id: String) -> Option<editor.AgentTask> {
+fn find_task(id: String) -> Option<editor.AgentTask> uses [editor.agent_activity_json] {
     if id.is_empty() {
         return None
     }
     host_activity().tasks.find(|t| t.id == id)
 }
 
-fn focus(id: String) {
+fn focus(id: String) uses [
+    editor.agent_activity_json,
+    editor.agent_control,
+    editor.set_status,
+    editor.switch_project,
+] {
     let Some(task) = find_task(id) else {
         status("Move the cursor to a task to focus it")
         return
@@ -164,7 +193,7 @@ fn focus(id: String) {
     status("Focused " + short(task.title, MAX_TITLE) + " in " + project_name(task))
 }
 
-fn new_task(prompt: String) {
+fn new_task(prompt: String) uses [editor.agent_control, editor.set_status] {
     let text = prompt.trim()
     if text.is_empty() {
         status("Describe the task for the agent")
@@ -174,7 +203,7 @@ fn new_task(prompt: String) {
     status(if ok { "Starting agent task: " + short(text, MAX_TITLE) } else { "Could not start the agent task" })
 }
 
-fn stop(id: String) {
+fn stop(id: String) uses [editor.agent_activity_json, editor.agent_control, editor.set_status] {
     let Some(task) = find_task(id) else {
         status("Move the cursor to a task to stop it")
         return
@@ -184,7 +213,9 @@ fn stop(id: String) {
 }
 
 /// The pending approval `index` of the thread named by `id` (a thread id or task id).
-fn find_approval(id: String, index: Int) -> Option<ThreadApproval> {
+fn find_approval(id: String, index: Int) -> Option<ThreadApproval> uses [
+    editor.agent_threads_json,
+] {
     let Some(th) = find_thread(host_threads(), id) else {
         return None
     }
@@ -198,7 +229,11 @@ fn find_approval(id: String, index: Int) -> Option<ThreadApproval> {
 /// Prefix of the `text_arg` of every approval action.
 const APPROVAL_PREFIX = "approval:"
 
-fn answer_approval(target: String, index: Int, approve: Bool) {
+fn answer_approval(target: String, index: Int, approve: Bool) uses [
+    editor.agent_control,
+    editor.agent_threads_json,
+    editor.set_status,
+] {
     let Some(id) = target.strip_prefix(APPROVAL_PREFIX) else {
         status("Move the cursor to an approval to answer it")
         return
@@ -217,7 +252,7 @@ fn answer_approval(target: String, index: Int, approve: Bool) {
     }
 }
 
-fn select_approval(target: String, index: Int) {
+fn select_approval(target: String, index: Int) uses [editor.agent_threads_json, editor.set_status] {
     let id = target.strip_prefix(APPROVAL_PREFIX).unwrap_or(target)
     let Some(found) = find_approval(id, index) else {
         status("Nothing is waiting for approval there")
@@ -237,12 +272,12 @@ record ThreadApproval {
     index: Int,
 }
 
-fn no_threads() -> editor.AgentThreads {
+pure fn no_threads() -> editor.AgentThreads {
     editor.AgentThreads(active_thread_id: "", threads: [])
 }
 
 /// The host's threads; an empty, `{}`, or undecodable payload means none.
-fn host_threads() -> editor.AgentThreads {
+fn host_threads() -> editor.AgentThreads uses [editor.agent_threads_json] {
     let raw = editor.agent_threads_json()
     if raw.trim().is_empty() {
         return no_threads()
@@ -252,7 +287,7 @@ fn host_threads() -> editor.AgentThreads {
 }
 
 /// The host's providers; an empty or undecodable payload means none.
-fn host_providers() -> List<editor.AgentProvider> {
+fn host_providers() -> List<editor.AgentProvider> uses [editor.agent_providers_json] {
     let raw = editor.agent_providers_json()
     if raw.trim().is_empty() {
         return []
@@ -262,7 +297,7 @@ fn host_providers() -> List<editor.AgentProvider> {
 }
 
 /// The thread whose id or task id is `id`.
-fn find_thread(th: editor.AgentThreads, id: String) -> Option<editor.AgentThread> {
+pure fn find_thread(th: editor.AgentThreads, id: String) -> Option<editor.AgentThread> {
     if id.is_empty() {
         return None
     }
@@ -273,7 +308,7 @@ fn find_thread(th: editor.AgentThreads, id: String) -> Option<editor.AgentThread
 }
 
 /// The thread of task `t`: the one linked by `task_id`, else one with the same id.
-fn thread_of(th: editor.AgentThreads, t: editor.AgentTask) -> Option<editor.AgentThread> {
+pure fn thread_of(th: editor.AgentThreads, t: editor.AgentTask) -> Option<editor.AgentThread> {
     if t.id.is_empty() {
         return None
     }
@@ -284,12 +319,12 @@ fn thread_of(th: editor.AgentThreads, t: editor.AgentTask) -> Option<editor.Agen
 }
 
 /// The id `editor.agent_control` expects for a thread: its task id when linked.
-fn control_id(x: editor.AgentThread) -> String {
+pure fn control_id(x: editor.AgentThread) -> String {
     if x.task_id.is_empty() { x.id } else { x.task_id }
 }
 
 /// Pending approvals across threads, the focused thread first, at most `MAX_APPROVALS`.
-fn pending_approvals(th: editor.AgentThreads) -> List<ThreadApproval> {
+pure fn pending_approvals(th: editor.AgentThreads) -> List<ThreadApproval> {
     let ordered = th.threads.sort_by_key(|x| if x.id == th.active_thread_id { "0" } else { "1" })
     let mut out: List<ThreadApproval> = []
     for x in ordered {
@@ -302,20 +337,20 @@ fn pending_approvals(th: editor.AgentThreads) -> List<ThreadApproval> {
     out
 }
 
-fn approval_count(th: editor.AgentThreads) -> Int {
+pure fn approval_count(th: editor.AgentThreads) -> Int {
     th.threads.fold(0, |acc, x| acc + x.pending_approvals.len())
 }
 
 /// Lanes a provider may be reached through without breaking its terms of service.
-fn is_safe_lane(lane: String) -> Bool {
+pure fn is_safe_lane(lane: String) -> Bool {
     lane == "Official CLI" || lane == "Open ACP" || lane == "Official API" || lane == "Local"
 }
 
-fn no_activity() -> editor.AgentActivity {
+pure fn no_activity() -> editor.AgentActivity {
     editor.AgentActivity(follow_enabled: false, active_task_id: "", tasks: [])
 }
 
-fn host_activity() -> editor.AgentActivity {
+fn host_activity() -> editor.AgentActivity uses [editor.agent_activity_json] {
     let raw = editor.agent_activity_json()
     if raw.trim().is_empty() {
         return no_activity()
@@ -325,23 +360,23 @@ fn host_activity() -> editor.AgentActivity {
 }
 
 /// The focused task, else the first running one, else none.
-fn active_task(a: editor.AgentActivity) -> Option<editor.AgentTask> {
+pure fn active_task(a: editor.AgentActivity) -> Option<editor.AgentTask> {
     match a.tasks.find(|t| t.id == a.active_task_id && !t.id.is_empty()) {
         Some(t) => Some(t),
         None => a.tasks.find(|t| t.status == "running"),
     }
 }
 
-fn added(t: editor.AgentTask) -> Int {
+pure fn added(t: editor.AgentTask) -> Int {
     t.recent_edits.fold(0, |acc, e| acc + e.added.max(0))
 }
 
-fn removed(t: editor.AgentTask) -> Int {
+pure fn removed(t: editor.AgentTask) -> Int {
     t.recent_edits.fold(0, |acc, e| acc + e.removed.max(0))
 }
 
 /// Running first, then waiting, queued, failed, done; stable by project and title.
-fn status_rank(s: String) -> String {
+pure fn status_rank(s: String) -> String {
     match s {
         "running" => "0",
         "waiting" => "1",
@@ -354,7 +389,10 @@ fn status_rank(s: String) -> String {
 // --- Rendering --------------------------------------------------------------------------
 
 /// A UTF-8-safe byte prefix of `s` of at most `max` bytes.
-fn byte_prefix(s: String, max: Int) -> String {
+pure fn byte_prefix(s: String, max: Int) -> String
+    requires max >= 0 else "byte_prefix needs a non-negative byte budget"
+    ensures result.byte_len() <= max
+{
     if s.byte_len() <= max {
         return s
     }
@@ -368,23 +406,23 @@ fn byte_prefix(s: String, max: Int) -> String {
     ""
 }
 
-fn short(s: String, max: Int) -> String {
+pure fn short(s: String, max: Int) -> String {
     stdtext.truncate(byte_prefix(s, max * 4), max, "…")
 }
 
-fn one_line(s: String, max: Int) -> String {
+pure fn one_line(s: String, max: Int) -> String {
     short(byte_prefix(s, max * 4).replace("\r", "").replace("\n", " ").replace("\t", "  "), max)
 }
 
-fn project_name(t: editor.AgentTask) -> String {
+pure fn project_name(t: editor.AgentTask) -> String {
     short(if t.project.is_empty() { t.project_path } else { t.project }, 24)
 }
 
-fn title_of(t: editor.AgentTask) -> String {
+pure fn title_of(t: editor.AgentTask) -> String {
     one_line(if t.title.trim().is_empty() { "(untitled task)" } else { t.title }, MAX_TITLE)
 }
 
-fn status_face(s: String) -> editor.Face {
+pure fn status_face(s: String) -> editor.Face {
     match s {
         "running" => editor.Face::Accent,
         "waiting" => editor.Face::Warning,
@@ -394,16 +432,19 @@ fn status_face(s: String) -> editor.Face {
     }
 }
 
-fn diffstat(a: Int, r: Int) -> String {
+pure fn diffstat(a: Int, r: Int) -> String {
     "+" + a.to_string() + " −" + r.to_string()
 }
 
-fn location(path: String, line: Int) -> String {
+pure fn location(path: String, line: Int) -> String {
     short(path, MAX_PATH) + ":" + (line + 1).to_string()
 }
 
 /// The last `max` bytes of `s` at a character boundary (never more than `max`).
-fn byte_suffix(s: String, max: Int) -> String {
+pure fn byte_suffix(s: String, max: Int) -> String
+    requires max >= 0 else "byte_suffix needs a non-negative byte budget"
+    ensures result.byte_len() <= max
+{
     let len = s.byte_len()
     if len <= max {
         return s
@@ -420,7 +461,7 @@ fn byte_suffix(s: String, max: Int) -> String {
 
 /// `path` shortened from the front to about `max` bytes, so the file name survives:
 /// `crates/zeile-protocol/src/config.rs` -> `…/src/config.rs`.
-fn tail_path(path: String, max: Int) -> String {
+pure fn tail_path(path: String, max: Int) -> String {
     if path.byte_len() <= max {
         return path
     }
@@ -433,19 +474,19 @@ fn tail_path(path: String, max: Int) -> String {
 
 /// A compact `…/config.rs:32` location for narrow panel rows: cut from the front, never
 /// from the file name or the line.
-fn short_location(path: String, line: Int) -> String {
+pure fn short_location(path: String, line: Int) -> String {
     tail_path(path, MAX_ROW_PATH) + ":" + (line + 1).to_string()
 }
 
-fn focus_action(t: editor.AgentTask) -> editor.Action {
+pure fn focus_action(t: editor.AgentTask) -> editor.Action {
     editor.Action(name: "agent:focus", text_arg: t.id)
 }
 
-fn jump_action(path: String, line: Int) -> editor.Action {
+pure fn jump_action(path: String, line: Int) -> editor.Action {
     editor.Action(name: "agent:jump", int_arg: line, text_arg: path)
 }
 
-fn tab_label(tab: String) -> String {
+pure fn tab_label(tab: String) -> String {
     match tab {
         "tasks" => "Tasks",
         "edits" => "Edits",
@@ -455,7 +496,7 @@ fn tab_label(tab: String) -> String {
     }
 }
 
-fn tab_button(tab: String, active: String) -> editor.UiNode {
+pure fn tab_button(tab: String, active: String) -> editor.UiNode {
     editor.UiNode(
         id: "agent.tab." + tab,
         kind: editor.NodeKind::Button,
@@ -466,21 +507,21 @@ fn tab_button(tab: String, active: String) -> editor.UiNode {
     )
 }
 
-fn badge(id: String, text: String, face: editor.Face) -> editor.UiNode {
+pure fn badge(id: String, text: String, face: editor.Face) -> editor.UiNode {
     editor.UiNode(id: id, kind: editor.NodeKind::Badge, text: text, face: face)
 }
 
-fn muted(id: String, text: String) -> editor.UiNode {
+pure fn muted(id: String, text: String) -> editor.UiNode {
     editor.UiNode(id: id, kind: editor.NodeKind::Text, text: text, face: editor.Face::Muted)
 }
 
 /// The one-line summary: `1 running · 1 waiting · 1 done`.
-fn stat_text(running: Int, waiting: Int, done: Int) -> String {
+pure fn stat_text(running: Int, waiting: Int, done: Int) -> String {
     running.to_string() + " running · " + waiting.to_string() + " waiting · " + done.to_string() + " done"
 }
 
 /// The summary with the pending-approval count appended when there is any.
-fn stat_with_approvals(running: Int, waiting: Int, done: Int, approvals: Int) -> String {
+pure fn stat_with_approvals(running: Int, waiting: Int, done: Int, approvals: Int) -> String {
     let base = stat_text(running, waiting, done)
     if approvals <= 0 {
         base
@@ -489,7 +530,7 @@ fn stat_with_approvals(running: Int, waiting: Int, done: Int, approvals: Int) ->
     }
 }
 
-fn lane_face(lane: String) -> editor.Face {
+pure fn lane_face(lane: String) -> editor.Face {
     match lane {
         "Official CLI" => editor.Face::Accent,
         "Open ACP" => editor.Face::Keyword,
@@ -499,7 +540,7 @@ fn lane_face(lane: String) -> editor.Face {
     }
 }
 
-fn provider_status_label(p: editor.AgentProvider) -> String {
+pure fn provider_status_label(p: editor.AgentProvider) -> String {
     match p.status {
         "ready" => "ready",
         "signed_out" => "signed out",
@@ -510,24 +551,24 @@ fn provider_status_label(p: editor.AgentProvider) -> String {
 }
 
 /// `a, b, c +2` for at most `MAX_MODELS` models, each shortened.
-fn models_text(models: List<String>) -> String {
+pure fn models_text(models: List<String>) -> String {
     let shown = models.slice(0, MAX_MODELS).map(|m| short(m, 28)).join(", ")
     let more = models.len() - MAX_MODELS
     if more > 0 { shown + " +" + more.to_string() } else { shown }
 }
 
-fn turn_text(turn: editor.AgentTurn) -> String {
+pure fn turn_text(turn: editor.AgentTurn) -> String {
     let tools = turn.tool_calls.len()
     let suffix = if tools == 0 { "" } else if tools == 1 { " · 1 tool" } else { " · " + tools.to_string() + " tools" }
     one_line(turn.role + ": " + turn.text, MAX_TURN_TEXT) + suffix
 }
 
-fn approval_action(name: String, x: ThreadApproval) -> editor.Action {
+pure fn approval_action(name: String, x: ThreadApproval) -> editor.Action {
     editor.Action(name: name, int_arg: x.index, text_arg: APPROVAL_PREFIX + x.thread.id)
 }
 
 /// Icon name of a task by its status.
-fn status_icon(s: String) -> String {
+pure fn status_icon(s: String) -> String {
     match s {
         "running" => "circle-dot",
         "waiting" => "clock",
@@ -539,7 +580,7 @@ fn status_icon(s: String) -> String {
 
 /// One entry of the edit timeline: where the agent edited (path cut from the front) and
 /// the diff stat. Clicking it jumps to the edit.
-fn edit_row(id: String, e: editor.AgentEdit) -> editor.UiNode {
+pure fn edit_row(id: String, e: editor.AgentEdit) -> editor.UiNode {
     editor.UiNode(
         id: id,
         kind: editor.NodeKind::ListItem,
@@ -551,11 +592,11 @@ fn edit_row(id: String, e: editor.AgentEdit) -> editor.UiNode {
 }
 
 /// A calm empty state with an optional call to action.
-fn empty(id: String, icon: String, headline: String, hint: String) -> editor.UiNode {
+pure fn empty(id: String, icon: String, headline: String, hint: String) -> editor.UiNode {
     editor.UiNode(id: id, kind: editor.NodeKind::Empty, icon: icon, text: headline, detail: hint, face: editor.Face::Muted)
 }
 
-fn styled(text: String, face: editor.Face) -> editor.GenLine {
+pure fn styled(text: String, face: editor.Face) -> editor.GenLine {
     editor.GenLine(text: text, spans: [editor.Span(start: 0, end: text.byte_len(), face: face)])
 }
 
@@ -566,7 +607,7 @@ record Out {
     lines: List<editor.GenLine>,
 }
 
-fn push_root(o: Out, node: editor.UiNode) -> Out {
+pure fn push_root(o: Out, node: editor.UiNode) -> Out {
     let mut out = o
     out.roots.push(out.nodes.len())
     out.nodes.push(node)
@@ -574,13 +615,13 @@ fn push_root(o: Out, node: editor.UiNode) -> Out {
 }
 
 /// A section root whose children are `kids` (already built after it).
-fn close_section(o: Out, sec: Int, kids: List<Int>) -> Out {
+pure fn close_section(o: Out, sec: Int, kids: List<Int>) -> Out {
     let mut out = o
     out.nodes[sec] = editor.UiNode(..out.nodes[sec], children: kids)
     out
 }
 
-fn live(o: Out, a: editor.AgentActivity, th: editor.AgentThreads) -> Out {
+pure fn live(o: Out, a: editor.AgentActivity, th: editor.AgentThreads) -> Out {
     let mut out = o
     let Some(t) = active_task(a) else {
         out = push_root(out, empty("agent.live.empty", "bot", "No agent is working right now", "Pick a task on the Tasks tab to follow it"))
@@ -690,7 +731,7 @@ fn live(o: Out, a: editor.AgentActivity, th: editor.AgentThreads) -> Out {
 
 /// "Needs approval": each pending approval with Approve and Deny buttons. Clicking the
 /// row only selects it, so nothing is approved by accident.
-fn approvals(o: Out, th: editor.AgentThreads) -> Out {
+pure fn approvals(o: Out, th: editor.AgentThreads) -> Out {
     let mut out = o
     let pending = pending_approvals(th)
     if pending.is_empty() {
@@ -733,7 +774,7 @@ fn approvals(o: Out, th: editor.AgentThreads) -> Out {
 
 /// The providers tab: each detected provider on a terms-of-service-safe lane with its lane
 /// pill, availability, and models.
-fn providers(o: Out, all: List<editor.AgentProvider>) -> Out {
+pure fn providers(o: Out, all: List<editor.AgentProvider>) -> Out {
     let mut out = o
     let safe = all.filter(|p| is_safe_lane(p.lane))
     let hidden = all.len() - safe.len()
@@ -803,7 +844,7 @@ fn providers(o: Out, all: List<editor.AgentProvider>) -> Out {
     out
 }
 
-fn tasks(o: Out, a: editor.AgentActivity, th: editor.AgentThreads, active_id: String) -> Out {
+pure fn tasks(o: Out, a: editor.AgentActivity, th: editor.AgentThreads, active_id: String) -> Out {
     let mut out = o
     let sorted = a.tasks.sort_by_key(|t| project_name(t) + "\u{0}" + status_rank(t.status) + t.title)
     let names = sorted.map(|t| project_name(t))
@@ -861,7 +902,7 @@ fn tasks(o: Out, a: editor.AgentActivity, th: editor.AgentThreads, active_id: St
     out
 }
 
-fn edits(o: Out, a: editor.AgentActivity) -> Out {
+pure fn edits(o: Out, a: editor.AgentActivity) -> Out {
     let mut out = o
     let mut n = 0
     let mut total = 0
@@ -901,7 +942,7 @@ fn edits(o: Out, a: editor.AgentActivity) -> Out {
     closed
 }
 
-fn log(o: Out, a: editor.AgentActivity) -> Out {
+pure fn log(o: Out, a: editor.AgentActivity) -> Out {
     let mut out = o
     let Some(t) = active_task(a) else {
         out = push_root(out, empty("agent.log.empty", "bot", "No active task", ""))
@@ -925,7 +966,13 @@ fn log(o: Out, a: editor.AgentActivity) -> Out {
     close_section(out, sec, kids)
 }
 
-pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [
+    editor.agent_activity_json,
+    editor.agent_providers_json,
+    editor.agent_threads_json,
+]
+    ensures !result.title.is_empty()
+{
     let st = decode(state)
     let a = host_activity()
     let th = host_threads()
@@ -1034,15 +1081,15 @@ const ACTIVITY = r#"{
     ]
 }"#
 
-fn ev(name: String) -> editor.Event {
+pure fn ev(name: String) -> editor.Event {
     editor.Event::Action(editor.Action(name: name))
 }
 
-fn ev_text(name: String, text: String) -> editor.Event {
+pure fn ev_text(name: String, text: String) -> editor.Event {
     editor.Event::Action(editor.Action(name: name, text_arg: text))
 }
 
-fn node(v: editor.PluginView, id: String) -> editor.UiNode {
+pure fn node(v: editor.PluginView, id: String) -> editor.UiNode {
     v.panel.nodes.filter(|n| n.id == id)[0]
 }
 
@@ -1122,7 +1169,7 @@ test "new tasks need a prompt and stop needs a known task" {
 }
 
 /// Every node is a root or the child of exactly one node, and ids are unique.
-fn well_formed(v: editor.PluginView) -> Bool {
+pure fn well_formed(v: editor.PluginView) -> Bool {
     let reached = v.panel.roots.concat(v.panel.nodes.flat_map(|n| n.children))
     let ids = v.panel.nodes.map(|n| n.id)
     reached.len() == v.panel.nodes.len() && reached.unique().len() == reached.len() && ids.unique().len() == ids.len()
@@ -1255,7 +1302,7 @@ test "no tasks renders an empty state and follow ON when enabled" {
     assert(node(v, "agent.follow").active)
 }
 
-fn busy(n: Int) -> String {
+pure fn busy(n: Int) -> String {
     let mut tasks: List<editor.AgentTask> = []
     for i in 0..n {
         let mut edits: List<editor.AgentEdit> = []
@@ -1333,15 +1380,15 @@ const PROVIDERS = r#"[
      "models": ["x"], "default_model": "", "detail": ""}
 ]"#
 
-fn act(name: String, index: Int, text: String) -> editor.Event {
+pure fn act(name: String, index: Int, text: String) -> editor.Event {
     editor.Event::Action(editor.Action(name: name, int_arg: index, text_arg: text))
 }
 
-fn ids(v: editor.PluginView, parent: String) -> List<String> {
+pure fn ids(v: editor.PluginView, parent: String) -> List<String> {
     node(v, parent).children.map(|i| v.panel.nodes[i].id)
 }
 
-fn texts(v: editor.PluginView, parent: String) -> List<String> {
+pure fn texts(v: editor.PluginView, parent: String) -> List<String> {
     node(v, parent).children.map(|i| v.panel.nodes[i].text)
 }
 
@@ -1534,7 +1581,7 @@ test "the tasks tab marks tasks that wait on approvals" {
 }
 
 /// The live view looks exactly as it does without any thread support.
-fn classic(v: editor.PluginView) -> Bool {
+pure fn classic(v: editor.PluginView) -> Bool {
     let card = ids(v, "agent.active") == ["agent.active.file", "agent.live.badges"]
     let stat = node(v, "agent.stat").text == "1 running · 1 waiting · 1 done"
     let quiet = v.panel.nodes.filter(|n| n.id == "agent.approvals").len() == 0
@@ -1558,4 +1605,41 @@ test "an empty thread list keeps the classic panel" {
     mock editor.agent_activity_json = || ACTIVITY
     mock editor.agent_threads_json = || r#"{"active_thread_id":"","threads":[]}"#
     assert(classic(view(init())))
+}
+
+// --- Property tests (generated inputs; `assume` discards the ones outside a precondition)
+
+test "tail paths keep their end and stay near the byte budget"(path: String, max: Int) {
+    assume(max >= 0 && max <= 200)
+    let out = tail_path(path, max)
+    assert(out.byte_len() <= max + "…".byte_len())
+    match out.strip_prefix("…") {
+        Some(rest) => assert(path.ends_with(rest)),
+        None => assert_eq(out, path),
+    }
+}
+
+test "byte suffixes stay within budget and are a suffix"(s: String, max: Int) {
+    assume(max >= 0 && max <= 300)
+    let tail = byte_suffix(s, max)
+    assert(tail.byte_len() <= max)
+    assert(s.ends_with(tail))
+}
+
+test "line indices clamp negatives to the first line and keep the rest"(line: Int) {
+    let clamped = line_index(line)
+    assert(clamped >= 0)
+    assume(line >= 0)
+    assert_eq(clamped, line)
+}
+
+test "a negative edit line jumps to the top of the file, never past it"(line: Int) {
+    mock editor.jump_to = |path, l| {
+        assert_eq(path, "src/lib.rs")
+        assert_eq(l, 0)
+        true
+    }
+    assume(line < 0)
+    let out = update(init(), editor.Event::Action(editor.Action(name: "agent:jump", int_arg: line, text_arg: "src/lib.rs")))
+    assert_eq(out.version, 1)
 }

@@ -1038,3 +1038,466 @@ fn configs_accept_vscode_and_zed_keymaps_and_their_aliases() {
         ["helix", "neovim", "emacs", "doom", "vscode", "zed"]
     );
 }
+
+// --- Morrow 1.0: refined settings, host policies, capability ceilings, and properties ---
+
+/// The compile error a source produces, rendered.
+fn compile_error(source: &str) -> String {
+    match compile_module(source, false) {
+        Err(ProtocolError::Compile(msg)) => msg,
+        Ok(_) => panic!("expected a compile error for:\n{source}"),
+        Err(other) => panic!("expected a compile error, got {other}"),
+    }
+}
+
+fn config_with(fields: &str) -> String {
+    format!(
+        "import editor\npub pure fn config() -> editor.EditorConfig {{\n    editor.EditorConfig({fields})\n}}\n"
+    )
+}
+
+/// The refined `EditorConfig` fields: `(field, setting id, min, max, policy message)`.
+const RANGED_SETTINGS: &[(&str, &str, i64, i64, &str)] = &[
+    (
+        "font_size",
+        "font_size",
+        10,
+        28,
+        "font_size must be between 10 and 28 pt",
+    ),
+    (
+        "line_height_pct",
+        "line_height_pct",
+        115,
+        200,
+        "line_height_pct must be between 115 and 200 percent",
+    ),
+    (
+        "tab_width",
+        "tab_width",
+        1,
+        16,
+        "tab_width must be between 1 and 16 spaces",
+    ),
+    (
+        "zen_width",
+        "zen_width",
+        400,
+        1600,
+        "zen_width must be between 400 and 1600 px",
+    ),
+    (
+        "whichkey_delay_ms",
+        "whichkey_delay_ms",
+        0,
+        5000,
+        "whichkey_delay_ms must be between 0 and 5000 ms",
+    ),
+];
+
+#[test]
+fn out_of_range_config_values_fail_to_compile_with_the_policy_headline() {
+    for (fields, headline) in [
+        ("font_size: 4", "font_size must be between 10 and 28 pt"),
+        ("tab_width: 0", "tab_width must be between 1 and 16 spaces"),
+        (
+            "zen_width: 200",
+            "zen_width must be between 400 and 1600 px",
+        ),
+        (
+            "line_height_pct: 90",
+            "line_height_pct must be between 115 and 200 percent",
+        ),
+        (
+            "whichkey_delay_ms: -1",
+            "whichkey_delay_ms must be between 0 and 5000 ms",
+        ),
+    ] {
+        let source = config_with(fields);
+        let msg = compile_error(&source);
+        assert!(
+            msg.contains(&format!("error[E0412]: {headline}")),
+            "{fields}: {msg}"
+        );
+        // `eval_config` reports the same diagnostic, before anything runs.
+        let Err(ProtocolError::Compile(eval_msg)) = eval_config(&source) else {
+            panic!("{fields}: eval_config accepted an out-of-range value");
+        };
+        assert!(eval_msg.contains(headline), "{fields}: {eval_msg}");
+    }
+
+    // Every broken field is reported at once, each with its own headline.
+    let msg = compile_error(&config_with("font_size: 4, tab_width: 0, zen_width: 200"));
+    for headline in [
+        "font_size must be between 10 and 28 pt",
+        "tab_width must be between 1 and 16 spaces",
+        "zen_width must be between 400 and 1600 px",
+    ] {
+        assert!(msg.contains(headline), "{msg}");
+    }
+}
+
+#[test]
+fn ranged_settings_accept_their_bounds_and_agree_with_the_studio_steppers() {
+    for &(field, id, min, max, headline) in RANGED_SETTINGS {
+        for ok in [min, max] {
+            let config = eval_config(&config_with(&format!("{field}: {ok}")))
+                .unwrap_or_else(|e| panic!("{field}: {ok}: {e}"));
+            let value = match field {
+                "font_size" => i64::from(config.font_size),
+                "line_height_pct" => i64::from(config.line_height_pct),
+                "tab_width" => i64::from(config.tab_width),
+                "zen_width" => i64::from(config.zen_width),
+                _ => i64::from(config.whichkey_delay_ms),
+            };
+            assert_eq!(value, ok, "{field}");
+        }
+        for bad in [min - 1, max + 1] {
+            let msg = compile_error(&config_with(&format!("{field}: {bad}")));
+            assert!(msg.contains(headline), "{field}: {bad}: {msg}");
+        }
+        // The Config Studio stepper never offers a value the config would reject.
+        let Some(descriptor) = zeile_protocol::setting_descriptor(id) else {
+            panic!("no setting `{id}`");
+        };
+        let zeile_protocol::SettingControl::Stepper {
+            min: lo, max: hi, ..
+        } = descriptor.control
+        else {
+            panic!("`{id}` is not a stepper");
+        };
+        assert!(min <= lo && hi <= max, "{id}: stepper {lo}..={hi}");
+    }
+}
+
+#[test]
+fn computed_config_values_go_through_the_refined_smart_constructor() {
+    // A value the compiler cannot prove in range is rejected...
+    let unproven = r#"
+import editor
+pure fn doubled(n: Int) -> Int { n * 2 }
+pub pure fn config() -> editor.EditorConfig {
+    editor.EditorConfig(font_size: doubled(8))
+}
+"#;
+    let msg = compile_error(unproven);
+    assert!(
+        msg.contains("cannot prove value satisfies refined type `editor.FontSize`"),
+        "{msg}"
+    );
+    assert!(msg.contains("editor.FontSize.of"), "{msg}");
+
+    // ...a proven one is accepted, and `FontSize.of` checks the rest at runtime.
+    let checked = r#"
+import editor
+pure fn doubled(n: Int) -> Int { n * 2 }
+pub pure fn config() -> editor.EditorConfig {
+    let base = 7
+    match editor.FontSize.of(doubled(8)) {
+        Some(size) => editor.EditorConfig(font_size: size, tab_width: base - 5),
+        None => editor.EditorConfig(),
+    }
+}
+"#;
+    let config = eval_config(checked).expect("evaluates");
+    assert_eq!((config.font_size, config.tab_width), (16, 2));
+}
+
+#[test]
+fn broken_extern_contracts_fail_to_compile_with_their_message() {
+    for (call, message) in [
+        (
+            "editor.line_text(-1)",
+            "line_text requires a non-negative line index",
+        ),
+        (
+            "editor.line_start_byte(-2)",
+            "line_start_byte requires a non-negative line index",
+        ),
+        (
+            "editor.propose_edit(editor.buffer_id(), 10, 2, \"x\")",
+            "propose_edit requires 0 <= start_byte <= end_byte",
+        ),
+        (
+            "editor.propose_edit(editor.buffer_id(), -1, 2, \"x\")",
+            "propose_edit requires 0 <= start_byte <= end_byte",
+        ),
+        (
+            "editor.jump_to(\"src/main.rs\", -3)",
+            "jump_to requires a non-negative line index",
+        ),
+        ("editor.set_status(\"\")", "status message cannot be empty"),
+    ] {
+        let source = format!("import editor\npub fn go() {{\n    let _ = {call}\n}}\n");
+        let msg = compile_error(&source);
+        assert!(
+            msg.contains(&format!("error[E0420]: {message}")),
+            "{call}: {msg}"
+        );
+    }
+
+    // Calls the compiler can prove valid compile; unknown values stay runtime checks.
+    let fine = r#"
+import editor
+pub fn go(line: Int) -> Bool {
+    let safe = if line < 0 { 0 } else { line }
+    let _ = editor.line_text(safe)
+    let _ = editor.propose_edit(editor.buffer_id(), 0, 4, "x")
+    editor.jump_to("src/main.rs", line)
+}
+"#;
+    assert!(compile_module(fine, false).is_ok());
+}
+
+#[test]
+fn unprovable_extern_arguments_trap_before_reaching_the_host() {
+    let source = r#"
+import editor
+pub fn read(line: Int) -> Option<String> { editor.line_text(line) }
+pub fn edit(start: Int, end: Int) -> Bool { editor.propose_edit(1, start, end, "x") }
+pub fn say(msg: String) -> Bool { editor.set_status(msg) }
+
+test "a negative line traps" {
+    mock editor.line_text = |i| Some("never")
+    let _ = read(-1)
+}
+
+test "an inverted range traps" {
+    mock editor.propose_edit = |id, s, e, text| true
+    let _ = edit(10, 2)
+}
+
+test "an empty status traps" {
+    mock editor.set_status = |msg| true
+    let _ = say("")
+}
+
+test "valid calls reach the host" {
+    mock editor.line_text = |i| Some("ok")
+    mock editor.propose_edit = |id, s, e, text| true
+    mock editor.set_status = |msg| true
+    assert_eq(read(0), Some("ok"))
+    assert(edit(2, 10))
+    assert(say("hi"))
+}
+"#;
+    let module = compile_module(source, true).expect("compiles");
+    let report = run_tests(&module.program, Limits::default());
+    assert_eq!((report.passed, report.failed), (1, 3), "{report:?}");
+    for (name, message) in [
+        (
+            "a negative line traps",
+            "line_text requires a non-negative line index",
+        ),
+        (
+            "an inverted range traps",
+            "propose_edit requires 0 <= start_byte <= end_byte",
+        ),
+        ("an empty status traps", "status message cannot be empty"),
+    ] {
+        let result = report.results.iter().find(|t| t.name == name).unwrap();
+        let trap = result.trap.as_ref().expect("traps");
+        assert_eq!(trap.kind, morrow::TrapKind::AssertionFailed, "{name}");
+        let rendered = trap.render(Some(&module.sources), RenderOptions::plain());
+        assert!(rendered.contains(message), "{name}: {rendered}");
+    }
+}
+
+#[test]
+fn a_pure_init_cannot_call_an_editor_extern() {
+    let source = r#"
+import editor
+pub pure fn init() -> editor.StateEnvelope {
+    let _ = editor.buffer_path()
+    editor.StateEnvelope()
+}
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { state }
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginView(title: "x") }
+"#;
+    let msg = compile_error(source);
+    assert!(
+        msg.contains("error[E0342]: pure function `init` can reach disallowed host extern `editor.buffer_path`"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn a_read_only_view_ceiling_rejects_writes() {
+    for (write, call) in [
+        ("editor.set_status", "editor.set_status(\"busy\")"),
+        (
+            "editor.propose_edit",
+            "editor.propose_edit(editor.buffer_id(), 0, 0, \"x\")",
+        ),
+    ] {
+        let source = format!(
+            r#"
+import editor
+pub pure fn init() -> editor.StateEnvelope {{ editor.StateEnvelope() }}
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {{ state }}
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.buffer_id, editor.buffer_path] {{
+    let _ = {call}
+    editor.PluginView(title: editor.buffer_path())
+}}
+"#
+        );
+        let msg = compile_error(&source);
+        assert!(
+            msg.contains(&format!(
+                "error[E0342]: function `view` can reach disallowed host extern `{write}`"
+            )),
+            "{write}: {msg}"
+        );
+    }
+}
+
+/// The `uses [...]` ceiling written on `pub fn <export>(` in `source`, or `None` when the
+/// export is declared `pub pure fn`.
+fn declared_ceiling(source: &str, export: &str) -> Option<BTreeSet<String>> {
+    if source.contains(&format!("pub pure fn {export}(")) {
+        return None;
+    }
+    let start = source
+        .find(&format!("pub fn {export}("))
+        .unwrap_or_else(|| panic!("no `pub fn {export}(`"));
+    let rest = &source[start..];
+    let body = rest.find('{').expect("export has a body");
+    let uses = rest[..body]
+        .find("uses [")
+        .unwrap_or_else(|| panic!("`{export}` declares no capability ceiling"));
+    let list = &rest[uses + "uses [".len()..];
+    let end = list.find(']').expect("closed ceiling");
+    Some(
+        list[..end]
+            .split(',')
+            .map(str::trim)
+            .filter(|cap| !cap.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+#[test]
+fn builtin_exports_declare_exact_capability_ceilings_and_contracts() {
+    for (name, source) in BUILTIN_PLUGINS {
+        let module = compile_builtin_plugin(name, false).expect("compiles");
+        assert!(
+            source.contains(
+                "pub pure fn init() -> editor.StateEnvelope ensures result.version == 1 {"
+            ),
+            "{name}: init must be `pub pure fn` with its version contract"
+        );
+        for export in ["view", "update"] {
+            let reached = reaches(&module, export);
+            match declared_ceiling(source, export) {
+                // `pure` is only allowed (and required) when the export reaches nothing.
+                None => assert!(reached.is_empty(), "{name}.{export}: {reached:?}"),
+                // The ceiling is exactly what the export reaches: minimal, not just safe.
+                Some(declared) => assert_eq!(declared, reached, "{name}.{export}"),
+            }
+        }
+        let view_ceiling = declared_ceiling(source, "view").unwrap_or_default();
+        let view_caps = CapabilitySummary::from_reaches(view_ceiling);
+        assert!(
+            !view_caps.kinds.iter().any(|k| k.is_write()),
+            "{name}.view declares a write capability: {:?}",
+            view_caps.externs
+        );
+        assert!(
+            source.contains("    ensures !result.title.is_empty()\n{"),
+            "{name}: view must promise a title"
+        );
+        assert!(
+            source.contains("    ensures result.version == 1\n{"),
+            "{name}: update must keep state version 1"
+        );
+    }
+}
+
+#[test]
+fn pure_exports_are_declared_pure() {
+    assert!(DEFAULT_CONFIG_MR.contains("pub pure fn config() -> editor.EditorConfig {"));
+    for (name, source) in BUILTIN_KEYMAP_PRESETS {
+        assert!(
+            source.contains("pub pure fn keybindings() -> Map<String, String> {"),
+            "{name}"
+        );
+    }
+    for (name, source) in EXAMPLE_THEMES {
+        assert!(
+            source.contains("pub pure fn theme() -> editor.ThemeDef {"),
+            "{name}"
+        );
+    }
+    // A `pure` export that calls an extern is a compile error, not a load-time refusal.
+    let msg = compile_error(
+        "import editor\npub pure fn theme() -> editor.ThemeDef {\n    let _ = editor.set_status(\"x\")\n    editor.ThemeDef(name: \"x\")\n}\n",
+    );
+    assert!(msg.contains("error[E0342]"), "{msg}");
+}
+
+#[test]
+fn every_builtin_source_passes_all_morrow_tests_including_properties() {
+    let limits = Limits {
+        fuel: PLUGIN_TOTAL_FUEL,
+        ..Limits::default()
+    };
+    let mut sources: Vec<(String, &str)> = vec![("default_config".to_owned(), DEFAULT_CONFIG_MR)];
+    sources.extend(BUILTIN_PLUGINS.iter().map(|(n, s)| ((*n).to_owned(), *s)));
+    sources.extend(
+        BUILTIN_KEYMAP_PRESETS
+            .iter()
+            .map(|(n, s)| (format!("keymap_{n}"), *s)),
+    );
+    sources.extend(EXAMPLE_THEMES.iter().map(|(n, s)| ((*n).to_owned(), *s)));
+    assert_eq!(sources.len(), 1 + 12 + 6 + 2);
+
+    // Sources with parameterized `assume(...)` property tests, and how many each has.
+    let property_minimum = [
+        ("outline", 4),
+        ("org_mode", 4),
+        ("agent_studio", 4),
+        ("theme_amber_slate", 3),
+    ];
+    let mut total = 0;
+    for (name, source) in &sources {
+        let module = compile_module(source, true).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let report = run_tests(&module.program, limits);
+        let failures: Vec<String> = report
+            .results
+            .iter()
+            .filter(|t| !t.passed)
+            .map(|t| {
+                let trap = t
+                    .trap
+                    .as_ref()
+                    .map(|trap| trap.render(Some(&module.sources), RenderOptions::plain()));
+                format!("{}: {}", t.name, trap.unwrap_or_default())
+            })
+            .collect();
+        assert!(failures.is_empty(), "{name}:\n{}", failures.join("\n"));
+        assert!(report.passed > 0, "{name}: no Morrow tests");
+        total += report.passed;
+
+        let properties: Vec<_> = report
+            .results
+            .iter()
+            .filter_map(|t| t.fuzz.as_ref().map(|f| (t.name.as_str(), f)))
+            .collect();
+        for (test, fuzz) in &properties {
+            assert!(
+                fuzz.cases_run > 0 && fuzz.failure.is_none(),
+                "{name}: property `{test}` checked nothing or failed: {fuzz:?}"
+            );
+        }
+        if let Some((_, minimum)) = property_minimum.iter().find(|(n, _)| n == name) {
+            assert!(
+                properties.len() >= *minimum,
+                "{name}: only {} property tests",
+                properties.len()
+            );
+            assert!(source.contains("assume("), "{name}: properties use assume");
+        }
+    }
+    assert!(total >= 259, "only {total} Morrow tests ran");
+}

@@ -37,10 +37,19 @@ import editor
 /// when it changes on disk; if it fails to load, the previous settings stay active.
 ///
 /// `config()` must stay pure: it builds values and never calls an `editor.*` function.
+/// `pure` makes the compiler check that, and the ranged settings (`font_size`,
+/// `tab_width`, ...) only accept values inside the range their comment names.
 
-pub fn config() -> editor.EditorConfig {
+pub pure fn config() -> editor.EditorConfig {
     editor.EditorConfig(
 ";
+
+/// The export line [`render_config_mr`] wrote before it declared `config()` `pure`. Files
+/// with it still count as rendered, so the Config Studio keeps managing them.
+const LEGACY_EXPORT_LINE: &str = "pub fn config() -> editor.EditorConfig {";
+
+/// The export line [`render_config_mr`] writes today.
+const EXPORT_LINE: &str = "pub pure fn config() -> editor.EditorConfig {";
 
 /// Render `cfg` as a complete, pure `config.mr`.
 ///
@@ -150,12 +159,15 @@ pub fn write_config_mr_atomic(path: &Path, cfg: &EditorConfig) -> Result<String,
 }
 
 /// Whether `source` is exactly what [`render_config_mr`] writes for the config it
-/// evaluates to.
+/// evaluates to, or what it wrote before `config()` was declared `pure`.
 ///
 /// `false` means the file was written or edited by hand (or does not load), so rewriting
 /// it from an `EditorConfig` would discard its comments and helper code.
 pub fn is_rendered_config_mr(source: &str) -> bool {
-    eval_config(source).is_ok_and(|cfg| render_config_mr(&cfg) == source)
+    eval_config(source).is_ok_and(|cfg| {
+        let rendered = render_config_mr(&cfg);
+        rendered == source || rendered.replacen(EXPORT_LINE, LEGACY_EXPORT_LINE, 1) == source
+    })
 }
 
 /// A trailing comment naming the values a setting accepts, when that is not obvious.
@@ -453,7 +465,7 @@ mod tests {
         assert_eq!(eval_config(&source).expect("evaluates"), config);
         assert_eq!(source, render_config_mr(&config), "rendering is stable");
         assert!(source.starts_with("import editor\n"), "{source}");
-        assert!(source.contains("pub fn config() -> editor.EditorConfig {"));
+        assert!(source.contains("pub pure fn config() -> editor.EditorConfig {"));
         // Collections equal to the record defaults are left to those defaults.
         for field in ["plugins:", "keybindings:", "custom_themes:"] {
             assert!(!source.contains(field), "{field} in\n{source}");
@@ -591,6 +603,67 @@ mod tests {
         };
         let error = render_and_verify_config_mr(&bad_theme).unwrap_err();
         assert!(error.contains("custom_themes[0]"), "{error}");
+    }
+
+    #[test]
+    fn files_rendered_before_config_was_pure_still_count_as_rendered() {
+        let current = render_config_mr(&customized());
+        let legacy = current.replacen(EXPORT_LINE, LEGACY_EXPORT_LINE, 1);
+        assert_ne!(legacy, current);
+        assert_eq!(eval_config(&legacy), eval_config(&current));
+        assert!(is_rendered_config_mr(&legacy));
+        // A legacy header on an otherwise edited file is still hand-written.
+        assert!(!is_rendered_config_mr(
+            &legacy.replace("// Typography", "// Fonts")
+        ));
+    }
+
+    #[test]
+    fn out_of_range_settings_are_refused_with_the_range() {
+        for (config, headline) in [
+            (
+                EditorConfig {
+                    font_size: 40,
+                    ..EditorConfig::default()
+                },
+                "font_size must be between 10 and 28 pt",
+            ),
+            (
+                EditorConfig {
+                    tab_width: 0,
+                    ..EditorConfig::default()
+                },
+                "tab_width must be between 1 and 16 spaces",
+            ),
+            (
+                EditorConfig {
+                    zen_width: 200,
+                    ..EditorConfig::default()
+                },
+                "zen_width must be between 400 and 1600 px",
+            ),
+        ] {
+            let error = render_and_verify_config_mr(&config).unwrap_err();
+            assert!(error.contains("does not load"), "{error}");
+            assert!(error.contains(headline), "{error}");
+        }
+    }
+
+    #[test]
+    fn every_stepper_bound_renders_to_a_config_that_loads() {
+        for setting in SETTINGS_CATALOG {
+            let SettingControl::Stepper { min, max, .. } = setting.control else {
+                continue;
+            };
+            for bound in [min, max] {
+                let mut config = EditorConfig::default();
+                config
+                    .apply_setting(setting.id, &crate::SettingValue::Int(bound))
+                    .unwrap_or_else(|e| panic!("{}: {e}", setting.id));
+                render_and_verify_config_mr(&config)
+                    .unwrap_or_else(|e| panic!("{} = {bound}: {e}", setting.id));
+            }
+        }
     }
 
     #[test]

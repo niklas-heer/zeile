@@ -7,7 +7,7 @@
 ///
 /// Your own `keybindings` in `config.mr` are applied after this preset.
 
-pub fn keybindings() -> Map<String, String> {
+pub pure fn keybindings() -> Map<String, String> {
     [
         "space f": "file_picker",
         "space b": "buffer_picker",

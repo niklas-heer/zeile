@@ -50,6 +50,7 @@ pub const SCENES: &[&str] = &[
     "git_workbench",
     "settings",
     "reviews",
+    "time_travel",
 ];
 
 /// The manifest beside the sample parser: a second tab in the code scenes.
@@ -257,6 +258,7 @@ pub fn apply(c: &mut Controller, name: &str) {
         "git_workbench" => git_workbench(c),
         "settings" => settings(c),
         "reviews" => reviews(c),
+        "time_travel" => time_travel(c),
         other => c.ws.set_status(
             zeile_core::Severity::Error,
             format!(
@@ -1105,8 +1107,37 @@ fn themes(c: &mut Controller) {
 }
 
 /// `config.rs` with a populated key trace, every view run recorded, a verified replay, and
-/// the inspector open on its Plugins tab.
+/// the inspector open on its Profile tab: Morrow v1.0 fuel hotspots, a regression replay,
+/// a sealed checkpoint, and the symbolic branch exploration of the outline's `init`.
 fn inspector(c: &mut Controller) {
+    inspector_session(c);
+    // Morrow v0.9: where the outline's fuel goes, the call-level regression verdict, and a
+    // sealed checkpoint of its state, next to the bit-for-bit replay proof above.
+    c.profile_plugin("outline");
+    c.regression_replay("outline");
+    c.seal_plugin_checkpoint("outline");
+    // Morrow v1.0: symbolic exploration proves `init` total over its whole input domain.
+    c.explore_plugin_branches("outline", "init");
+    c.toasts.clear();
+    c.ws.clear_status();
+    c.open_inspector(Some(crate::inspector::InspectorTab::Profile));
+}
+
+/// The inspector's Replays tab after Morrow v1.0 time travel: the recorded host calls of
+/// the outline's newest view run, a what-if fork of its first call replayed offline, and
+/// the run saved as a `.mr` regression test under `scratch/`.
+fn time_travel(c: &mut Controller) {
+    let recorded = inspector_session(c);
+    c.fork_replay(recorded);
+    c.save_regression_test(recorded);
+    c.toasts.clear();
+    c.ws.clear_status();
+    c.open_inspector(Some(crate::inspector::InspectorTab::Replays));
+}
+
+/// The shared inspector setup: `config.rs`, real keystrokes, every view run recorded, the
+/// inspector open, and the newest recorded outline run verified. Returns that run.
+fn inspector_session(c: &mut Controller) -> Option<u64> {
     let lines = SAMPLE_RUST.lines().count() + 1;
     let id = open_highlighted(
         c,
@@ -1156,14 +1187,7 @@ fn inspector(c: &mut Controller) {
     if let Some(id) = recorded {
         c.verify_replay(id);
     }
-    // Morrow v0.9: where the outline's fuel goes, the call-level regression verdict, and a
-    // sealed checkpoint of its state, next to the bit-for-bit replay proof above.
-    c.profile_plugin("outline");
-    c.regression_replay("outline");
-    c.seal_plugin_checkpoint("outline");
-    c.toasts.clear();
-    c.ws.clear_status();
-    c.open_inspector(Some(crate::inspector::InspectorTab::Profile));
+    recorded
 }
 
 /// The Org roadmap: scaled headings, TODO pills, priorities, tags, dates, a progress cookie,

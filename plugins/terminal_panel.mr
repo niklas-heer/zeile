@@ -49,24 +49,32 @@ record TermState {
 
 // --- State ------------------------------------------------------------------------------
 
-fn default_state() -> TermState {
+pure fn default_state() -> TermState {
     TermState(expanded: false)
 }
 
-fn encode(st: TermState) -> editor.StateEnvelope {
+pure fn encode(st: TermState) -> editor.StateEnvelope {
     editor.StateEnvelope(version: 1, json: st.to_json())
 }
 
-fn decode(env: editor.StateEnvelope) -> TermState {
+pure fn decode(env: editor.StateEnvelope) -> TermState {
     let parsed: Result<TermState, String> = env.json.parse_json()
     parsed.unwrap_or(default_state())
 }
 
-pub fn init() -> editor.StateEnvelope {
+pub pure fn init() -> editor.StateEnvelope ensures result.version == 1 {
     encode(default_state())
 }
 
-pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+    editor.jump_to,
+    editor.set_status,
+    editor.terminal_open,
+    editor.terminal_send,
+    editor.terminal_snapshot_json,
+]
+    ensures result.version == 1
+{
     let st = decode(state)
     match ev {
         editor.Event::Action(a) => apply_action(st, a),
@@ -74,11 +82,25 @@ pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnve
     }
 }
 
-fn status(msg: String) {
+fn status(msg: String) uses [editor.set_status]
+    requires !msg.is_empty() else "status message cannot be empty"
+{
     let _ = editor.set_status(msg)
 }
 
-fn apply_action(st: TermState, a: editor.Action) -> editor.StateEnvelope {
+/// `line` clamped to a valid zero-based line index. Action arguments come from key
+/// bindings and host JSON, so a negative one must never reach `editor.jump_to`.
+pure fn line_index(line: Int) -> editor.NonNegative {
+    if line < 0 { 0 } else { line }
+}
+
+fn apply_action(st: TermState, a: editor.Action) -> editor.StateEnvelope uses [
+    editor.jump_to,
+    editor.set_status,
+    editor.terminal_open,
+    editor.terminal_send,
+    editor.terminal_snapshot_json,
+] {
     if let Some(command) = a.name.strip_prefix("term:run:") {
         run(command)
         return encode(st)
@@ -97,7 +119,7 @@ fn apply_action(st: TermState, a: editor.Action) -> editor.StateEnvelope {
             if a.text_arg.is_empty() {
                 status("Move the cursor to an error to jump to it")
             } else {
-                let _ = editor.jump_to(a.text_arg, a.int_arg)
+                let _ = editor.jump_to(a.text_arg, line_index(a.int_arg))
             }
         },
         "term:toggle_output" => {
@@ -109,7 +131,12 @@ fn apply_action(st: TermState, a: editor.Action) -> editor.StateEnvelope {
 }
 
 /// Run `command`: type it into the open terminal, or start a terminal that runs it.
-fn run(command: String) {
+fn run(command: String) uses [
+    editor.set_status,
+    editor.terminal_open,
+    editor.terminal_send,
+    editor.terminal_snapshot_json,
+] {
     let cmd = command.trim()
     if cmd.is_empty() {
         status("Enter a command to run")
@@ -120,7 +147,11 @@ fn run(command: String) {
     status(if ok { "Running `" + short(cmd, 48) + "`…" } else { "Could not run `" + short(cmd, 48) + "`" })
 }
 
-fn send_control(input: String, what: String) {
+fn send_control(input: String, what: String) uses [
+    editor.set_status,
+    editor.terminal_send,
+    editor.terminal_snapshot_json,
+] {
     if host_terminal().cwd.is_empty() {
         status("No terminal is open")
     } else if !editor.terminal_send(input) {
@@ -130,11 +161,11 @@ fn send_control(input: String, what: String) {
 
 // --- Data -------------------------------------------------------------------------------
 
-fn no_terminal() -> editor.TerminalSnapshot {
+pure fn no_terminal() -> editor.TerminalSnapshot {
     editor.TerminalSnapshot(cwd: "", shell: "", running: false, exit_code: None, lines: [], detected_errors: [])
 }
 
-fn host_terminal() -> editor.TerminalSnapshot {
+fn host_terminal() -> editor.TerminalSnapshot uses [editor.terminal_snapshot_json] {
     let raw = editor.terminal_snapshot_json()
     if raw.trim().is_empty() {
         return no_terminal()
@@ -146,7 +177,10 @@ fn host_terminal() -> editor.TerminalSnapshot {
 // --- Rendering --------------------------------------------------------------------------
 
 /// A UTF-8-safe byte prefix of `s` of at most `max` bytes.
-fn byte_prefix(s: String, max: Int) -> String {
+pure fn byte_prefix(s: String, max: Int) -> String
+    requires max >= 0 else "byte_prefix needs a non-negative byte budget"
+    ensures result.byte_len() <= max
+{
     if s.byte_len() <= max {
         return s
     }
@@ -160,14 +194,14 @@ fn byte_prefix(s: String, max: Int) -> String {
     ""
 }
 
-fn short(s: String, max: Int) -> String {
+pure fn short(s: String, max: Int) -> String {
     stdtext.truncate(byte_prefix(s, max * 4), max, "…")
 }
 
 /// A path that fits in `max` chars. A longer one keeps only its last two components, which
 /// name the project (`/home/me/Projects/github.com/me/zeile` -> `…/me/zeile`), instead of
 /// a leading `/home/...` prefix that says nothing.
-fn short_path(p: String, max: Int) -> String {
+pure fn short_path(p: String, max: Int) -> String {
     if p.char_len() <= max {
         return p
     }
@@ -183,7 +217,7 @@ fn short_path(p: String, max: Int) -> String {
 /// The message part of a detected error, without its `path:line:col` location. Locations
 /// on their own line (rustc's `--> src/main.rs:12:5`) take the message from the output
 /// line just above them, so each error row shows its location exactly once.
-fn error_message(e: editor.TerminalError, lines: List<editor.TerminalLine>) -> String {
+pure fn error_message(e: editor.TerminalError, lines: List<editor.TerminalLine>) -> String {
     let own = strip_location(e.text, e)
     if !own.is_empty() {
         return own
@@ -201,7 +235,7 @@ fn error_message(e: editor.TerminalError, lines: List<editor.TerminalLine>) -> S
     ""
 }
 
-fn strip_location(text: String, e: editor.TerminalError) -> String {
+pure fn strip_location(text: String, e: editor.TerminalError) -> String {
     let line = e.path + ":" + (e.line + 1).to_string()
     let rest = text.replace(location(e), "").replace(line, "").trim()
     let no_arrow = match rest.strip_prefix("-->") {
@@ -216,16 +250,16 @@ fn strip_location(text: String, e: editor.TerminalError) -> String {
 }
 
 /// One printable output line: bounded, without carriage returns or tabs.
-fn clean(line: String) -> String {
+pure fn clean(line: String) -> String {
     let cut = byte_prefix(line, LINE_PRECUT).replace("\r", "").replace("\n", " ").replace("\t", "    ")
     stdtext.truncate(cut, MAX_LINE, "…")
 }
 
-fn badge(text: String, face: editor.Face) -> editor.UiNode {
+pure fn badge(text: String, face: editor.Face) -> editor.UiNode {
     editor.UiNode(id: "term.status", kind: editor.NodeKind::Badge, text: text, face: face)
 }
 
-fn status_badge(t: editor.TerminalSnapshot) -> editor.UiNode {
+pure fn status_badge(t: editor.TerminalSnapshot) -> editor.UiNode {
     if t.cwd.is_empty() {
         return badge("No terminal", editor.Face::Muted)
     }
@@ -238,20 +272,23 @@ fn status_badge(t: editor.TerminalSnapshot) -> editor.UiNode {
     }
 }
 
-fn button(id: String, text: String, detail: String, action: editor.Action) -> editor.UiNode {
+pure fn button(id: String, text: String, detail: String, action: editor.Action) -> editor.UiNode {
     editor.UiNode(id: id, kind: editor.NodeKind::Button, text: text, detail: detail, action: Some(action))
 }
 
-fn act(name: String) -> editor.Action {
+pure fn act(name: String) -> editor.Action {
     editor.Action(name: name)
 }
 
-fn location(e: editor.TerminalError) -> String {
+pure fn location(e: editor.TerminalError) -> String {
     e.path + ":" + (e.line + 1).to_string() + ":" + (e.col + 1).to_string()
 }
 
 /// The last `max` bytes of `s` at a character boundary (never more than `max`).
-fn byte_suffix(s: String, max: Int) -> String {
+pure fn byte_suffix(s: String, max: Int) -> String
+    requires max >= 0 else "byte_suffix needs a non-negative byte budget"
+    ensures result.byte_len() <= max
+{
     let len = s.byte_len()
     if len <= max {
         return s
@@ -268,7 +305,7 @@ fn byte_suffix(s: String, max: Int) -> String {
 
 /// `path` shortened from the front to about `max` bytes, so the file name survives:
 /// `crates/zeile-protocol/src/config.rs` -> `…/src/config.rs`.
-fn tail_path(path: String, max: Int) -> String {
+pure fn tail_path(path: String, max: Int) -> String {
     if path.byte_len() <= max {
         return path
     }
@@ -281,32 +318,36 @@ fn tail_path(path: String, max: Int) -> String {
 
 /// A compact `…/config.rs:49` location for narrow panel rows: cut from the front, never
 /// from the file name or the line.
-fn row_location(e: editor.TerminalError) -> String {
+pure fn row_location(e: editor.TerminalError) -> String {
     tail_path(e.path, MAX_ROW_PATH) + ":" + (e.line + 1).to_string()
 }
 
-fn plural(n: Int, one: String) -> String {
+pure fn plural(n: Int, one: String) -> String {
     n.to_string() + " " + one + (if n == 1 { "" } else { "s" })
 }
 
 /// The one-line summary: `128 lines · 2 errors`, or `128 lines · no errors`.
-fn stat_text(lines: Int, errors: Int) -> String {
+pure fn stat_text(lines: Int, errors: Int) -> String {
     plural(lines, "line") + " · " + (if errors == 0 { "no errors" } else { plural(errors, "error") })
 }
 
-fn jump(e: editor.TerminalError) -> editor.Action {
+pure fn jump(e: editor.TerminalError) -> editor.Action {
     editor.Action(name: "term:jump", int_arg: e.line, text_arg: e.path)
 }
 
-fn styled(text: String, face: editor.Face) -> editor.GenLine {
+pure fn styled(text: String, face: editor.Face) -> editor.GenLine {
     editor.GenLine(text: text, spans: [editor.Span(start: 0, end: text.byte_len(), face: face)])
 }
 
-fn tail(lines: List<editor.TerminalLine>, n: Int) -> List<editor.TerminalLine> {
+pure fn tail(lines: List<editor.TerminalLine>, n: Int) -> List<editor.TerminalLine> {
     lines.slice((lines.len() - n).max(0), lines.len())
 }
 
-pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [
+    editor.terminal_snapshot_json,
+]
+    ensures !result.title.is_empty()
+{
     let st = decode(state)
     let t = host_terminal()
     let open = !t.cwd.is_empty()
@@ -470,7 +511,7 @@ const SNAPSHOT = r#"{
 
 const CLOSED = r#"{"cwd":"","shell":"","running":false,"exit_code":null,"lines":[],"detected_errors":[]}"#
 
-fn ev(name: String) -> editor.Event {
+pure fn ev(name: String) -> editor.Event {
     editor.Event::Action(editor.Action(name: name))
 }
 
@@ -567,12 +608,12 @@ test "view shows status, errors, and cleaned output" {
     assert(well_formed(v))
 }
 
-fn node(v: editor.PluginView, id: String) -> editor.UiNode {
+pure fn node(v: editor.PluginView, id: String) -> editor.UiNode {
     v.panel.nodes.filter(|n| n.id == id)[0]
 }
 
 /// Every node is a root or the child of exactly one node, and ids are unique.
-fn well_formed(v: editor.PluginView) -> Bool {
+pure fn well_formed(v: editor.PluginView) -> Bool {
     let reached = v.panel.roots.concat(v.panel.nodes.flat_map(|n| n.children))
     let ids = v.panel.nodes.map(|n| n.id)
     reached.len() == v.panel.nodes.len() && reached.unique().len() == reached.len() && ids.unique().len() == ids.len()
@@ -624,7 +665,7 @@ test "long working directories keep their last two path components" {
     assert_eq(v.lines[0].text, "Terminal: …/example/zeile")
 }
 
-fn arrow_snapshot() -> String {
+pure fn arrow_snapshot() -> String {
     let lines = [
         editor.TerminalLine(text: "error[E0425]: cannot find value `x`"),
         editor.TerminalLine(text: "  --> src/config.rs:49:9"),
@@ -688,7 +729,7 @@ test "a closed terminal renders an empty state" {
     assert(well_formed(v))
 }
 
-fn noisy(n: Int) -> String {
+pure fn noisy(n: Int) -> String {
     let mut lines: List<editor.TerminalLine> = []
     let mut errors: List<editor.TerminalError> = []
     for i in 0..n {

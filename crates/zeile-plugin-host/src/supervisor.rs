@@ -26,8 +26,8 @@ use crate::capabilities::{
 use crate::profiling::{PluginProfileSummary, profile_recorded_run};
 use crate::regression::{RegressionSummary, regression_check};
 use crate::runner::{
-    PluginLimits, REPLAY_RING_CAPACITY, ReplayEntrySummary, ReplayRing, RunOutput, RunTelemetry,
-    TranscriptCapture, now_ms, run_export_with,
+    PluginLimits, REPLAY_RING_CAPACITY, ReplayEntry, ReplayEntrySummary, ReplayRing, RunOutput,
+    RunTelemetry, TranscriptCapture, now_ms, run_export_with,
 };
 use crate::sealed_state::{SealKey, SealStatus, open_state, seal_state};
 
@@ -342,7 +342,8 @@ fn run_recorded(
     } else {
         None
     };
-    let id = replay.record_run(summary, transcript);
+    let program = transcript.as_ref().map(|_| module.program.clone());
+    let id = replay.record_run_with_program(summary, transcript, program);
     (out, id)
 }
 
@@ -440,6 +441,13 @@ impl PluginSupervisor {
 
     pub fn plugin(&self, name: &str) -> Option<&LoadedPlugin> {
         self.plugins.get(name)
+    }
+
+    pub(crate) fn pending_module(&self, name: &str) -> Option<&CompiledModule> {
+        self.plugin(name)?
+            .pending
+            .as_ref()
+            .map(|pending| &pending.module)
     }
 
     /// The last successfully rendered view.
@@ -1183,14 +1191,10 @@ impl PluginSupervisor {
             .collect()
     }
 
-    /// Re-run the recorded transcript of run `entry_id` offline against the plugin's
-    /// program with `morrow::replay_transcript` and check that every host call, the result
-    /// or trap, and the fuel and memory counters reproduce exactly.
-    ///
-    /// Returns a one-line verdict such as `Replay verified bit-for-bit (3 host calls,
-    /// 1,204 fuel)`, or an explanation when the run cannot be checked (no transcript was
-    /// recorded, it was evicted, or the plugin was reloaded or unloaded since).
-    pub fn verify_replay(&self, entry_id: u64) -> Result<String, String> {
+    pub(crate) fn recorded_transcript(
+        &self,
+        entry_id: u64,
+    ) -> Result<(&ReplayEntry, Transcript), String> {
         let entry = match (self.replay.find(entry_id), self.replay.run(entry_id)) {
             (Some(entry), _) => entry,
             (None, Some(run)) if run.has_transcript => {
@@ -1211,6 +1215,18 @@ impl PluginSupervisor {
         };
         let transcript = Transcript::from_json(&entry.transcript_json)
             .map_err(|e| format!("run #{entry_id}: unreadable transcript: {e}"))?;
+        Ok((entry, transcript))
+    }
+
+    /// Re-run the recorded transcript of run `entry_id` offline against the plugin's
+    /// program with `morrow::replay_transcript` and check that every host call, the result
+    /// or trap, and the fuel and memory counters reproduce exactly.
+    ///
+    /// Returns a one-line verdict such as `Replay verified bit-for-bit (3 host calls,
+    /// 1,204 fuel)`, or an explanation when the run cannot be checked (no transcript was
+    /// recorded, it was evicted, or the plugin was reloaded or unloaded since).
+    pub fn verify_replay(&self, entry_id: u64) -> Result<String, String> {
+        let (entry, transcript) = self.recorded_transcript(entry_id)?;
         let plugin = self.plugins.get(&entry.plugin).ok_or_else(|| {
             format!(
                 "run #{entry_id}: plugin `{}` is no longer loaded",
