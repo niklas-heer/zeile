@@ -1,4 +1,4 @@
-//! A Markdown embed is a view of one Rust function. Only visible cards and
+//! A Markdown embed is a view of a function or source range. Only visible cards and
 //! explicit navigation ask the worker for source. The note owns no copy of it.
 
 use std::cell::RefCell;
@@ -9,12 +9,12 @@ use zeile_core::{
     BufferId, BufferKind, CommandId, LanguageId, LineIdx, Mode, PaneId, Revision, Severity,
     TextDocument,
 };
-use zeile_display::{StyledRun, rust_embed_in_line};
+use zeile_display::{StyledRun, code_embed_in_line};
 use zeile_services::{
     RequestId,
-    syntax::{RustSnippet, rust_snippet},
+    syntax::{CodeSnippet, rust_snippet},
 };
-use zeile_ui_rune::{PreviewLine, RustEmbedPreview};
+use zeile_ui_rune::{CodeEmbedPreview, PreviewLine};
 
 use crate::{controller::Controller, convert};
 
@@ -46,7 +46,7 @@ struct Input {
 
 struct Card {
     input: Input,
-    preview: RustEmbedPreview,
+    preview: CodeEmbedPreview,
 }
 
 #[derive(Default)]
@@ -62,7 +62,7 @@ pub(crate) struct LiveNotes {
     tour: Option<(BufferId, BufferId)>,
     // The sample temporarily replaces the current file in the focused pane.
     before_tour: Option<crate::session::Session>,
-    sample_closed: std::cell::OnceCell<RustEmbedPreview>,
+    sample_closed: std::cell::OnceCell<CodeEmbedPreview>,
 }
 
 impl LiveNotes {
@@ -100,16 +100,19 @@ impl LiveNotes {
     }
 }
 
-fn preview(result: Result<RustSnippet, &'static str>, unsaved: bool) -> RustEmbedPreview {
+fn preview(result: Result<CodeSnippet, &'static str>, unsaved: bool) -> CodeEmbedPreview {
     let snippet = match result {
         Ok(snippet) => snippet,
         Err(error) => {
-            return RustEmbedPreview {
+            return CodeEmbedPreview {
                 error: Some(
                     match error {
                         "Rust function name is ambiguous" => {
                             "Rust function name is ambiguous. For a method, try Type::method."
                         }
+                        "Python function name is ambiguous" | "JavaScript function name is ambiguous" => "Function name is ambiguous. Try Class.method or a range like L10-L15.",
+                        "Go function name is ambiguous" => "Go function name is ambiguous. Try Type.Method or a range like L10-L15.",
+                        other if other.ends_with("name is ambiguous") => "Function name is ambiguous. Try a range like L10-L15.",
                         other => other,
                     }
                     .to_owned(),
@@ -119,7 +122,7 @@ fn preview(result: Result<RustSnippet, &'static str>, unsaved: bool) -> RustEmbe
             };
         }
     };
-    RustEmbedPreview {
+    CodeEmbedPreview {
         first_line: snippet.line + 1,
         total_lines: snippet.total_lines,
         lines: snippet
@@ -151,7 +154,7 @@ impl Controller {
             return None;
         }
         let raw = doc.text().line_text_without_newline(LineIdx(line));
-        let (path, symbol) = rust_embed_in_line(&raw)?;
+        let (path, symbol) = code_embed_in_line(&raw)?;
         let target = self.root.join(path);
         let source = if let Some((welcome, sample)) = self.live_notes.tour
             && welcome == note
@@ -184,7 +187,7 @@ impl Controller {
         })
     }
 
-    pub(crate) fn embed_preview(&self, pane: PaneId, line: usize) -> Option<&RustEmbedPreview> {
+    pub(crate) fn embed_preview(&self, pane: PaneId, line: usize) -> Option<&CodeEmbedPreview> {
         let note = self.ws.pane(pane)?.buffer_id;
         let key = (note, line);
         let input = self.embed_input(key)?;
@@ -222,7 +225,7 @@ impl Controller {
         let source = input
             .source
             .and_then(|(id, rev, _)| self.text_doc(id).map(|d| (id, rev, d.text().clone())));
-        let id = self.hub.request_rust_embed(
+        let id = self.hub.request_code_embed(
             (note, input.revision),
             line,
             input.path.clone(),
@@ -237,7 +240,7 @@ impl Controller {
         &mut self,
         key: Location,
         id: RequestId,
-        result: Result<RustSnippet, &'static str>,
+        result: Result<CodeSnippet, &'static str>,
     ) {
         let pending = self.live_notes.pending.get_mut();
         if pending.get(&key).is_none_or(|(current, _)| *current != id) {
@@ -264,7 +267,7 @@ impl Controller {
         &mut self,
         key: Location,
         input: Input,
-        result: Result<RustSnippet, &'static str>,
+        result: Result<CodeSnippet, &'static str>,
     ) {
         let cards = &mut self.live_notes.cards;
         if cards.len() >= MAX_CARDS
@@ -441,7 +444,7 @@ impl Controller {
             .text()
             .to_string()
             .lines()
-            .position(|l| rust_embed_in_line(l).is_some())?;
+            .position(|l| code_embed_in_line(l).is_some())?;
         let input = self.embed_input((note, line))?;
         let result = rust_snippet(&source, &input.symbol);
         self.store_embed((note, line), input, result);

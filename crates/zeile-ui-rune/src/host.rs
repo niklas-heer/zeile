@@ -72,9 +72,9 @@ pub trait EditorHost: std::any::Any {
         None
     }
 
-    /// The live preview of the Rust symbol embedded at source `line` (zero-based, the embed
+    /// The live preview of the code excerpt embedded at source `line` (zero-based, the embed
     /// directive's first line) of the buffer in `pane`. `None` while it is still loading.
-    fn rust_embed(&self, pane: PaneId, line: usize) -> Option<&RustEmbedPreview> {
+    fn code_embed(&self, pane: PaneId, line: usize) -> Option<&CodeEmbedPreview> {
         let _ = (pane, line);
         None
     }
@@ -261,9 +261,9 @@ pub enum UiCommand {
         pane: PaneId,
         start_line: usize,
     },
-    /// Open the Rust symbol a rich-Markdown embed card shows, from its source `line`
+    /// Open the code excerpt a rich-Markdown embed card shows, from its source `line`
     /// (zero-based, the embed directive's first line) in `pane`.
-    OpenRustEmbed {
+    OpenCodeEmbed {
         pane: PaneId,
         line: usize,
     },
@@ -656,9 +656,9 @@ pub struct PreviewLine {
     pub runs: Vec<StyledRun>,
 }
 
-/// The live, read-only source of a Rust symbol embedded in rich Markdown.
+/// The live, read-only source of a code excerpt embedded in rich Markdown.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RustEmbedPreview {
+pub struct CodeEmbedPreview {
     /// One-based number of `lines[0]` in its file.
     pub first_line: usize,
     /// Syntax-highlighted lines of the symbol, possibly cut short of `total_lines`.

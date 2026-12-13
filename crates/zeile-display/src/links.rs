@@ -6,11 +6,11 @@
 
 use zeile_core::{DocumentText, LineIdx};
 
-/// Maximum UTF-8 byte length of the path in a standalone Rust live embed.
-pub const MAX_RUST_EMBED_PATH_BYTES: usize = 1024;
+/// Maximum UTF-8 byte length of the path in a standalone live code embed.
+pub const MAX_CODE_EMBED_PATH_BYTES: usize = 1024;
 
-/// Maximum UTF-8 byte length of the symbol name in a standalone Rust live embed.
-pub const MAX_RUST_EMBED_SYMBOL_BYTES: usize = 256;
+/// Maximum UTF-8 byte length of the symbol name in a standalone live code embed.
+pub const MAX_CODE_EMBED_SYMBOL_BYTES: usize = 256;
 
 /// A `[[target]]`, `[[target|alias]]` (Obsidian), or `[[target][label]]`
 /// (Org) link on one line.
@@ -247,18 +247,18 @@ pub fn link_target_at(doc: &DocumentText, line: usize, col_byte: usize) -> Optio
         .map(|l| l.target)
 }
 
-/// Recognizes a standalone Rust live embed line of the form
+/// Recognizes a standalone live code embed line of the form
 /// `![[path/to/file.rs#symbol]]` (with optional surrounding spaces or tabs
 /// and an optional single trailing `\n` or `\r\n`), returning borrowed
 /// `(path, symbol)` slices.
 ///
-/// Requires an exact lowercase `.rs` extension with a non-empty file stem,
-/// a Rust identifier or `Type::method` (including `r#raw` identifiers), and
-/// bounded path/symbol byte lengths ([`MAX_RUST_EMBED_PATH_BYTES`],
-/// [`MAX_RUST_EMBED_SYMBOL_BYTES`]). Rejects aliases (`|...`), inline prose,
+/// Requires a supported code extension and a line range or
+/// an identifier or `Type::method` (including Rust raw identifiers), and
+/// bounded path/symbol byte lengths ([`MAX_CODE_EMBED_PATH_BYTES`],
+/// [`MAX_CODE_EMBED_SYMBOL_BYTES`]). Rejects aliases (`|...`), inline prose,
 /// and control characters, and performs no path or traversal normalization.
 #[must_use]
-pub fn rust_embed_in_line(line: &str) -> Option<(&str, &str)> {
+pub fn code_embed_in_line(line: &str) -> Option<(&str, &str)> {
     let line = line.strip_suffix('\n').unwrap_or(line);
     let line = line.strip_suffix('\r').unwrap_or(line);
     if line.contains(['\n', '\r']) {
@@ -266,39 +266,44 @@ pub fn rust_embed_in_line(line: &str) -> Option<(&str, &str)> {
     }
     let trimmed = line.trim_matches([' ', '\t']);
     // Fast-fail before scanning huge lines: `![[` (3) + `#` (1) + `]]` (2).
-    if trimmed.len() > MAX_RUST_EMBED_PATH_BYTES + MAX_RUST_EMBED_SYMBOL_BYTES + 6 {
+    if trimmed.len() > MAX_CODE_EMBED_PATH_BYTES + MAX_CODE_EMBED_SYMBOL_BYTES + 6 {
         return None;
     }
     let inner = trimmed.strip_prefix("![[")?.strip_suffix("]]")?;
     let (path, symbol) = inner.split_once('#')?;
-    if !is_valid_rust_embed_path(path) || !is_valid_rust_embed_symbol(symbol) {
+    if !is_valid_code_embed_path(path) || !is_valid_code_embed_symbol(path, symbol) {
         return None;
     }
     Some((path, symbol))
 }
 
-fn is_valid_rust_embed_path(path: &str) -> bool {
-    if path.is_empty() || path.len() > MAX_RUST_EMBED_PATH_BYTES {
+fn is_valid_code_embed_path(path: &str) -> bool {
+    if path.is_empty() || path.len() > MAX_CODE_EMBED_PATH_BYTES {
         return false;
     }
     if path != path.trim() {
         return false;
     }
-    if path
+    !path
         .chars()
         .any(|c| c.is_control() || matches!(c, '[' | ']' | '|'))
-    {
-        return false;
-    }
-    let file_name = path.rsplit(['/', '\\']).next().unwrap_or("");
-    file_name.len() > ".rs".len() && file_name.ends_with(".rs")
 }
 
-fn is_valid_rust_embed_symbol(symbol: &str) -> bool {
-    if symbol.is_empty() || symbol.len() > MAX_RUST_EMBED_SYMBOL_BYTES {
+fn is_valid_code_embed_symbol(path: &str, symbol: &str) -> bool {
+    let Some(lang) = zeile_core::document::code_embed_language(std::path::Path::new(path)) else {
+        return false;
+    };
+    if symbol.is_empty() || symbol.len() > MAX_CODE_EMBED_SYMBOL_BYTES {
         return false;
     }
-    zeile_core::document::rust_symbol_parts(symbol).is_some()
+    if symbol.strip_prefix('L').is_some_and(|s| {
+        s.starts_with(|c: char| c.is_ascii_digit())
+            && s.bytes()
+                .all(|c| c.is_ascii_digit() || c == b'-' || c == b'L')
+    }) {
+        return zeile_core::document::code_line_range(symbol).is_some();
+    }
+    zeile_core::document::code_symbol_parts(lang, symbol).is_some()
 }
 
 #[cfg(test)]
@@ -360,9 +365,49 @@ mod tests {
     }
 
     #[test]
-    fn rust_embed_valid_and_borrowed() {
+    fn supported_code_paths_and_one_based_ranges() {
+        for ext in [
+            "rs", "py", "js", "go", "c", "h", "bash", "sh", "mr", "json", "toml",
+        ] {
+            let path = format!("src/source.{ext}");
+            for fragment in ["L1", "L2-L15"] {
+                let line = format!("![[{path}#{fragment}]]");
+                assert_eq!(code_embed_in_line(&line), Some((path.as_str(), fragment)));
+            }
+        }
+        for target in [
+            "client.py#Client.retry",
+            "view.js#View.#update",
+            "index.jsx#$init",
+            "app.go#(*Handler).Serve",
+            "tool.sh#build-all",
+            "plugin.mr#init",
+        ] {
+            assert!(
+                code_embed_in_line(&format!("![[{target}]]")).is_some(),
+                "{target}"
+            );
+        }
+        for bad in [
+            "L0",
+            "L02",
+            "L6-L3",
+            "L1-L0",
+            "L2-3",
+            "L1-L",
+            "L18446744073709551616",
+        ] {
+            assert!(
+                code_embed_in_line(&format!("![[a.py#{bad}]]")).is_none(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn code_embed_valid_and_borrowed() {
         let line = "  \t![[src/lib.rs#function]]  \r\n";
-        let (path, symbol) = rust_embed_in_line(line).expect("valid embed");
+        let (path, symbol) = code_embed_in_line(line).expect("valid embed");
         assert_eq!((path, symbol), ("src/lib.rs", "function"));
         // Verify both slices borrow directly from `line`.
         let base = line.as_ptr() as usize;
@@ -371,55 +416,55 @@ mod tests {
         assert!((base..end).contains(&(symbol.as_ptr() as usize)));
 
         assert_eq!(
-            rust_embed_in_line("![[src/lib.rs#Client::new]]"),
+            code_embed_in_line("![[src/lib.rs#Client::new]]"),
             Some(("src/lib.rs", "Client::new"))
         );
         // Raw identifiers, underscores, UTF-8, and unnormalized paths.
         assert_eq!(
-            rust_embed_in_line("![[src/lib.rs#r#match]]"),
+            code_embed_in_line("![[src/lib.rs#r#match]]"),
             Some(("src/lib.rs", "r#match"))
         );
         assert_eq!(
-            rust_embed_in_line("![[src/lib.rs#_helper_]]"),
+            code_embed_in_line("![[src/lib.rs#_helper_]]"),
             Some(("src/lib.rs", "_helper_"))
         );
         assert_eq!(
-            rust_embed_in_line("![[src/über/naïve_🦀.rs#berechne_größe]]"),
+            code_embed_in_line("![[src/über/naïve_🦀.rs#berechne_größe]]"),
             Some(("src/über/naïve_🦀.rs", "berechne_größe"))
         );
         assert_eq!(
-            rust_embed_in_line("![[../outside/lib.rs#foo]]"),
+            code_embed_in_line("![[../outside/lib.rs#foo]]"),
             Some(("../outside/lib.rs", "foo"))
         );
         assert_eq!(
-            rust_embed_in_line("![[./src/../src/lib.rs#foo]]"),
+            code_embed_in_line("![[./src/../src/lib.rs#foo]]"),
             Some(("./src/../src/lib.rs", "foo"))
         );
         assert_eq!(
-            rust_embed_in_line("![[/abs/path/lib.rs#foo]]"),
+            code_embed_in_line("![[/abs/path/lib.rs#foo]]"),
             Some(("/abs/path/lib.rs", "foo"))
         );
         assert_eq!(
-            rust_embed_in_line("![[src/lib.rs#foo]]\n"),
+            code_embed_in_line("![[src/lib.rs#foo]]\n"),
             Some(("src/lib.rs", "foo"))
         );
 
         // Exact size bounds.
-        let max_path = format!("{}.rs", "a".repeat(MAX_RUST_EMBED_PATH_BYTES - 3));
-        let max_sym = "b".repeat(MAX_RUST_EMBED_SYMBOL_BYTES);
+        let max_path = format!("{}.rs", "a".repeat(MAX_CODE_EMBED_PATH_BYTES - 3));
+        let max_sym = "b".repeat(MAX_CODE_EMBED_SYMBOL_BYTES);
         let at_limit = format!("![[{max_path}#{max_sym}]]");
         assert_eq!(
-            rust_embed_in_line(&at_limit),
+            code_embed_in_line(&at_limit),
             Some((max_path.as_str(), max_sym.as_str()))
         );
-        let over_path = format!("![[{}.rs#ok]]", "a".repeat(MAX_RUST_EMBED_PATH_BYTES - 2));
-        assert_eq!(rust_embed_in_line(&over_path), None);
-        let over_sym = format!("![[a.rs#{}]]", "b".repeat(MAX_RUST_EMBED_SYMBOL_BYTES + 1));
-        assert_eq!(rust_embed_in_line(&over_sym), None);
+        let over_path = format!("![[{}.rs#ok]]", "a".repeat(MAX_CODE_EMBED_PATH_BYTES - 2));
+        assert_eq!(code_embed_in_line(&over_path), None);
+        let over_sym = format!("![[a.rs#{}]]", "b".repeat(MAX_CODE_EMBED_SYMBOL_BYTES + 1));
+        assert_eq!(code_embed_in_line(&over_sym), None);
     }
 
     #[test]
-    fn rust_embed_rejects_inline_aliases_bad_ext_and_bad_symbols() {
+    fn code_embed_rejects_inline_aliases_bad_ext_and_bad_symbols() {
         for bad in [
             "",
             "   ",
@@ -463,7 +508,7 @@ mod tests {
             "![[src/lib\0.rs#foo]]",
             "![[src/lib.rs#foo\0]]",
         ] {
-            assert_eq!(rust_embed_in_line(bad), None, "{bad:?}");
+            assert_eq!(code_embed_in_line(bad), None, "{bad:?}");
         }
     }
 }

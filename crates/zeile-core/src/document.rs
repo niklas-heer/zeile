@@ -172,6 +172,89 @@ pub enum LanguageId {
     Plain,
 }
 
+/// Parse GitHub-style source fragments. Line numbers are one-based and
+/// inclusive here, and converted to zero-based indices at the document.
+#[must_use]
+pub fn code_line_range(symbol: &str) -> Option<std::ops::RangeInclusive<usize>> {
+    fn number(part: &str) -> Option<usize> {
+        let digits = part.strip_prefix('L')?;
+        if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse().ok()
+    }
+    let (a, b) = symbol.split_once('-').unwrap_or((symbol, symbol));
+    let (start, end) = (number(a)?, number(b)?);
+    (start <= end).then_some(start..=end)
+}
+
+/// The same allowlist governs Markdown, workspace reads and note indexing.
+/// Limit embeds to explicit source extensions, excluding hidden startup files.
+#[must_use]
+pub fn code_embed_language(path: &Path) -> Option<LanguageId> {
+    let ext = path.extension()?.to_str()?;
+    if ext.is_empty() || ext.bytes().any(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    match LanguageId::from_path(path) {
+        LanguageId::Markdown | LanguageId::Org | LanguageId::Plain => None,
+        lang => Some(lang),
+    }
+}
+
+/// Splits `symbol` into an optional owning type and a function name, using
+/// the qualification each language writes.
+#[must_use]
+pub fn code_symbol_parts(language: LanguageId, symbol: &str) -> Option<(Option<&str>, &str)> {
+    fn ident(name: &str, extra: &[char]) -> bool {
+        let mut chars = name.chars();
+        chars
+            .next()
+            .is_some_and(|c| c == '_' || c.is_alphabetic() || extra.contains(&c))
+            && chars.all(|c| c == '_' || c.is_alphanumeric() || extra.contains(&c))
+    }
+    fn dotted<'s>(symbol: &'s str, extra: &[char]) -> Option<(Option<&'s str>, &'s str)> {
+        let (owner, name) = match symbol.split_once('.') {
+            Some((owner, name)) => (Some(owner), name),
+            None => (None, symbol),
+        };
+        (owner.is_none_or(|o| ident(o, extra)) && ident(name, extra)).then_some((owner, name))
+    }
+    match language {
+        LanguageId::Rust => rust_symbol_parts(symbol),
+        LanguageId::Python => dotted(symbol, &[]),
+        LanguageId::JavaScript => {
+            let (owner, name) = match symbol.split_once('.') {
+                Some((owner, name)) => (Some(owner), name),
+                None => (None, symbol),
+            };
+            let bare = name.strip_prefix('#').unwrap_or(name);
+            (owner.is_none_or(|o| ident(o, &['$'])) && ident(bare, &['$'])).then_some((owner, name))
+        }
+        LanguageId::Go => {
+            let unpointered = symbol
+                .strip_prefix("(*")
+                .and_then(|rest| rest.split_once(")."));
+            match unpointered {
+                Some((owner, name)) => {
+                    (ident(owner, &[]) && ident(name, &[])).then_some((Some(owner), name))
+                }
+                None => dotted(symbol, &[]),
+            }
+        }
+        LanguageId::C | LanguageId::Morrow => ident(symbol, &[]).then_some((None, symbol)),
+        LanguageId::Bash => {
+            let ok = !symbol.is_empty()
+                && !symbol.starts_with('-')
+                && symbol
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'));
+            ok.then_some((None, symbol))
+        }
+        _ => None,
+    }
+}
+
 /// Split a Rust function reference into an optional type and the function name.
 /// Both Markdown recognition and Rust lookup use this same small grammar.
 #[must_use]

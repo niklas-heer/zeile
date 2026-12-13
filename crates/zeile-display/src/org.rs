@@ -1527,7 +1527,7 @@ end\n";
     }
 
     #[test]
-    fn org_never_matches_markdown_rust_embeds() {
+    fn org_never_matches_markdown_code_embeds() {
         let src = "* Heading\n![[src/lib.rs#add_one]]\nafter\n";
         let doc = DocumentText::from(src);
         let parsed = parse_org_document(&doc);
@@ -1535,7 +1535,7 @@ end\n";
             !parsed
                 .blocks()
                 .iter()
-                .any(|b| matches!(b.kind, MarkdownBlockKind::RustEmbed { .. }))
+                .any(|b| matches!(b.kind, MarkdownBlockKind::CodeEmbed { .. }))
         );
         let analysis = analyze_parsed_org(&parsed, &doc, &[Touch::point(0)], MarkdownOptions::RICH);
         assert!(analysis.islands.is_empty());

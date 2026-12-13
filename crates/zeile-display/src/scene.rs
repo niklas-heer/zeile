@@ -336,8 +336,8 @@ pub enum IslandKind {
         start_line: usize,
         end_line: usize,
     },
-    /// A standalone Rust live embed (`![[path/to/file.rs#symbol]]`).
-    RustEmbed {
+    /// A standalone live code embed (`![[path/to/file.rs#symbol]]`).
+    CodeEmbed {
         path: String,
         symbol: String,
         start_line: usize,
@@ -371,7 +371,7 @@ impl IslandKind {
                 end_line,
                 ..
             }
-            | Self::RustEmbed {
+            | Self::CodeEmbed {
                 start_line,
                 end_line,
                 ..
@@ -523,7 +523,7 @@ impl RowSpec {
         self.display_map().visible_text(&self.text)
     }
 
-    /// True when the row is an island (Mermaid, table, code block, Rust embed,
+    /// True when the row is an island (Mermaid, table, code block, code embed,
     /// or fold).
     #[must_use]
     pub const fn is_island(&self) -> bool {

@@ -1028,8 +1028,11 @@ impl Controller {
             .as_ref()
             .is_none_or(|p| p.path != path || p.language != language)
         {
-            self.live_notes
-                .track_source(id, path.as_deref().filter(|_| language == LanguageId::Rust));
+            self.live_notes.track_source(
+                id,
+                path.as_deref()
+                    .filter(|p| zeile_core::document::code_embed_language(p).is_some()),
+            );
         }
         if language == LanguageId::Markdown {
             self.live_notes.note_changed(id);
@@ -1278,7 +1281,7 @@ impl Controller {
                         .set_status(Severity::Error, format!("git {op:?}: {e}"));
                 }
             }
-            ServiceReply::RustEmbed {
+            ServiceReply::CodeEmbed {
                 buffer_id,
                 line,
                 request_id,
@@ -2752,7 +2755,7 @@ impl EditorHost for Controller {
         self.toasts.items()
     }
 
-    fn rust_embed(&self, pane: PaneId, line: usize) -> Option<&zeile_ui_rune::RustEmbedPreview> {
+    fn code_embed(&self, pane: PaneId, line: usize) -> Option<&zeile_ui_rune::CodeEmbedPreview> {
         self.embed_preview(pane, line)
     }
 
@@ -3055,7 +3058,7 @@ impl EditorHost for Controller {
             UiCommand::SelectTheme(name) => self.select_theme(&name),
             UiCommand::OpenRecentProject(path) => self.open_recent_project(&path),
             UiCommand::NewNote => self.new_note(),
-            UiCommand::OpenRustEmbed { pane, line } => self.open_embed(pane, line),
+            UiCommand::OpenCodeEmbed { pane, line } => self.open_embed(pane, line),
             UiCommand::StartTour => self.start_tour(),
             UiCommand::CloseStartPage => self.close_start_page(),
             UiCommand::Git(cmd) => self.git_command(cmd),

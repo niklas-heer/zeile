@@ -35,8 +35,8 @@ pub mod themes;
 pub use diff::{WordDiffChange, WordDiffKind, gutter_marks, word_diff_changes, word_diff_line};
 pub use heights::{HeightIndex, ScrollAnchor};
 pub use links::{
-    MAX_RUST_EMBED_PATH_BYTES, MAX_RUST_EMBED_SYMBOL_BYTES, MarkdownLinkSpan, TagSpan,
-    WikiLinkSpan, link_target_at, markdown_links_in_line, rust_embed_in_line, tags_in_line,
+    MAX_CODE_EMBED_PATH_BYTES, MAX_CODE_EMBED_SYMBOL_BYTES, MarkdownLinkSpan, TagSpan,
+    WikiLinkSpan, code_embed_in_line, link_target_at, markdown_links_in_line, tags_in_line,
     wikilink_at, wikilinks_in_line,
 };
 pub use mapping::LineDisplayMap;

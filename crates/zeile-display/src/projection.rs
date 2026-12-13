@@ -22,10 +22,10 @@ use crate::diff::{WordDiffChange, WordDiffKind};
 use crate::heights::{HeightIndex, ScrollAnchor};
 use crate::mapping::LineDisplayMap;
 use crate::markdown::{
-    MarkdownAnalysis, MarkdownOptions, ParsedMarkdown, Touch, analyze_markdown,
-    analyze_parsed_markdown, island_height, leading_ws,
+    MarkdownAnalysis, MarkdownOptions, ParsedMarkdown, Touch, apply_touches, island_height,
+    leading_ws, line_scale, parse_markdown_document, styled_line,
 };
-use crate::org::{CalendarDate, ParsedOrg, analyze_org, analyze_parsed_org, org_line_badges};
+use crate::org::{CalendarDate, ParsedOrg, org_line_badges, parse_org_document};
 use crate::runs::{Layer, TIER_INLINE, TIER_OVERLAY, TIER_SYNTAX, flatten};
 use crate::scene::{
     BgKind, COMPACT_BLANK_SCALE, ConcealRange, DisplayFace, GutterMark, InlineDiagnostic,
@@ -128,6 +128,17 @@ struct Segment {
     body: Body,
 }
 
+/// A caret move changes reveal state and the row map. Inline styles depend
+/// on that state, but only visible rows need them during normal rendering.
+#[derive(Debug, Clone)]
+struct Prose {
+    parsed: ParsedMarkdown,
+    options: MarkdownOptions,
+    touches: Vec<Touch>,
+    touched_lines: Vec<bool>,
+    full: OnceCell<MarkdownAnalysis>,
+}
+
 /// A lazily evaluated view of a buffer as display rows.
 #[derive(Debug, Clone)]
 pub struct Projection<'a> {
@@ -137,7 +148,7 @@ pub struct Projection<'a> {
     segments: Vec<Segment>,
     row_count: usize,
     islands: Vec<IslandKind>,
-    markdown: Option<MarkdownAnalysis>,
+    markdown: Option<Prose>,
     decorations: &'a BufferDecorations,
     word_diff: BTreeMap<usize, Vec<(usize, usize, WordDiffKind)>>,
     /// Absolute caret offsets with their primary flag, sorted.
@@ -333,26 +344,34 @@ impl<'a> Projection<'a> {
                 MarkdownOptions::RAW
             })
         };
-        let markdown = match (mode, source) {
+        let prose = match (mode, source) {
             (Mode::Markdown { rich }, Source::Text(text)) => {
-                let md_options = rich_options(rich);
-                Some(match parsed {
-                    Parsed::Markdown(p) => analyze_parsed_markdown(p, text, &touches, md_options),
-                    _ => analyze_markdown(text, &touches, md_options),
-                })
+                let parse = match parsed {
+                    Parsed::Markdown(p) if p.matches(text) => p.clone(),
+                    _ => parse_markdown_document(text),
+                };
+                Some((parse, rich_options(rich)))
             }
             (Mode::Org { rich }, Source::Text(text)) => {
-                let org_options = rich_options(rich);
-                Some(match parsed {
-                    Parsed::Org(p) => analyze_parsed_org(p, text, &touches, org_options),
-                    _ => analyze_org(text, &touches, org_options),
-                })
+                let parse = match parsed {
+                    Parsed::Org(p) if p.matches(text) => p.as_markdown().clone(),
+                    _ => parse_org_document(text).as_markdown().clone(),
+                };
+                Some((parse, rich_options(rich)))
             }
             _ => None,
         };
-        if let Some(analysis) = &markdown {
-            islands.extend(analysis.islands.iter().cloned());
-        }
+        let markdown = prose.map(|(parsed, options)| {
+            let touched_lines = parsed.touched_lines(&touches);
+            islands = parsed.islands(&touched_lines, options);
+            Prose {
+                parsed,
+                options,
+                touches,
+                touched_lines,
+                full: OnceCell::new(),
+            }
+        });
         for &(start, end) in folds {
             let end = end.min(line_count.saturating_sub(1));
             if end > start {
@@ -521,8 +540,13 @@ impl<'a> Projection<'a> {
     /// The prose analysis, for Markdown and Org projections. Org analyses
     /// use the same row kinds and faces as Markdown.
     #[must_use]
-    pub const fn markdown(&self) -> Option<&MarkdownAnalysis> {
-        self.markdown.as_ref()
+    pub fn markdown(&self) -> Option<&MarkdownAnalysis> {
+        let p = self.markdown.as_ref()?;
+        let text = self.source.text()?;
+        Some(
+            p.full
+                .get_or_init(|| apply_touches(&p.parsed, text, &p.touches, p.options)),
+        )
     }
 
     /// The collapsed islands (Markdown blocks and folds), sorted by line.
@@ -615,14 +639,20 @@ impl<'a> Projection<'a> {
         let with_syntax;
         let kind = match self.mode {
             Mode::Markdown { .. } | Mode::Org { .. } => {
-                let md = self.markdown.as_ref().and_then(|m| m.lines.get(line));
-                let md_kind = md.map_or(RowKind::MarkdownParagraph, |m| m.kind.clone());
-                if let Some(md) = md {
-                    layers.extend(md.runs.iter().map(|&r| Layer::from_run(r, TIER_INLINE)));
-                    conceal.clone_from(&md.conceal);
-                    font_scale = md.font_scale;
-                    content_start = md.content_start;
-                }
+                let p = self.markdown.as_ref().expect("prose projection");
+                let md = styled_line(
+                    &p.parsed,
+                    line,
+                    &line_text,
+                    &p.touches,
+                    &p.touched_lines,
+                    p.options,
+                );
+                let md_kind = md.kind;
+                layers.extend(md.runs.iter().map(|&r| Layer::from_run(r, TIER_INLINE)));
+                conceal = md.conceal;
+                font_scale = md.font_scale;
+                content_start = md.content_start;
                 with_syntax = matches!(md_kind, RowKind::MarkdownCodeLine)
                     || matches!(
                         self.mode,
@@ -838,8 +868,7 @@ impl<'a> Projection<'a> {
                 let scale = self
                     .markdown
                     .as_ref()
-                    .and_then(|m| m.lines.get(line))
-                    .map_or(1.0, |l| l.font_scale);
+                    .map_or(1.0, |m| line_scale(&m.parsed, line, m.options));
                 line_height_px * scale
             }
             Body::Collapsed { island, .. } => island_height(&self.islands[island], line_height_px),
@@ -990,33 +1019,15 @@ fn active_scope(
 
 // ----- rich prose rhythm ----------------------------------------------------
 
-/// True when `line` holds only whitespace.
-fn is_blank_line(text: &DocumentText, line: usize) -> bool {
-    let li = LineIdx(line);
-    let (s, e) = (text.line_start_byte(li).0, text.line_end_byte(li).0);
-    s == e || (e - s <= 256 && text.line_text_without_newline(li).trim().is_empty())
-}
-
 /// Marks blank prose lines that directly follow another blank prose line,
 /// except lines a caret or selection touches.
 fn compact_blank_lines(
     text: &DocumentText,
-    md: &MarkdownAnalysis,
+    md: &Prose,
     carets: &[(usize, bool)],
     selections: &[(usize, usize, bool)],
 ) -> Vec<bool> {
-    let count = text.line_count();
-    let mut out = vec![false; count];
-    let mut prev_blank = false;
-    for (line, slot) in out.iter_mut().enumerate() {
-        let prose = md
-            .lines
-            .get(line)
-            .is_none_or(|m| m.kind == RowKind::MarkdownParagraph);
-        let blank = prose && is_blank_line(text, line);
-        *slot = blank && prev_blank;
-        prev_blank = blank;
-    }
+    let mut out = md.parsed.compact_lines.to_vec();
     for &(p, _) in carets {
         if let Some(slot) = out.get_mut(text.byte_to_line(ByteOffset(p)).0) {
             *slot = false;
@@ -1473,6 +1484,11 @@ mod tests {
                 before,
                 "line {line}: the cached parse is reused"
             );
+            let _ = cached.rows(0..3).count();
+            assert!(
+                cached.markdown.as_ref().unwrap().full.get().is_none(),
+                "viewport projection stays lazy"
+            );
             assert_eq!(fresh.markdown(), cached.markdown(), "line {line}");
             assert_eq!(fresh.islands(), cached.islands(), "line {line}");
             assert_eq!(fresh.row_count(), cached.row_count(), "line {line}");
@@ -1912,7 +1928,7 @@ mod tests {
     }
 
     #[test]
-    fn rust_embed_projection_collapses_and_reveals_on_caret_or_selection() {
+    fn code_embed_projection_collapses_and_reveals_on_caret_or_selection() {
         let src = "intro\n![[src/lib.rs#add_one]]\nafter\n";
         let mut doc = TextDocument::new(DocumentText::from(src));
         doc.set_language(LanguageId::Markdown);
@@ -1920,7 +1936,7 @@ mod tests {
         let deco = BufferDecorations::default();
         let parsed = crate::markdown::parse_markdown_document(buf.text().expect("text"));
 
-        // Untouched in rich Markdown: collapses to RustEmbed island.
+        // Untouched in rich Markdown: collapses to CodeEmbed island.
         let away = Projection::with_parsed_markdown(
             &buf,
             ProjectionKind::MarkdownRich,
@@ -1935,7 +1951,7 @@ mod tests {
         let embed = away.row_spec(1);
         assert_eq!(
             embed.kind,
-            RowKind::Island(IslandKind::RustEmbed {
+            RowKind::Island(IslandKind::CodeEmbed {
                 path: "src/lib.rs".into(),
                 symbol: "add_one".into(),
                 start_line: 1,
@@ -1991,7 +2007,7 @@ mod tests {
         assert!(sel_row.conceal.is_empty());
         assert_eq!(sel_row.visible_text(), "![[src/lib.rs#add_one]]");
 
-        // RawSource, Code, and OrgRich never collapse Rust embeds.
+        // RawSource, Code, and OrgRich never collapse code embeds.
         for kind in [ProjectionKind::RawSource, ProjectionKind::Code] {
             let p = Projection::new(&buf, kind, &caret(0), &[], &deco, None);
             assert!(!p.row_spec(1).is_island(), "{kind:?}");

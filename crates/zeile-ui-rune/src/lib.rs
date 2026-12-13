@@ -39,17 +39,17 @@ pub use agent_studio::{
 pub use chrome::hint_keys;
 pub use git_workbench::{git_key, git_text};
 pub use host::{
-    BUNDLED_UI_FAMILY, BufferTab, CapabilityPrompt, ChromeInfo, CompletionOverlay, CompletionRow,
-    ConflictBanner, EditorHost, FALLBACK_MONO_FAMILY, FALLBACK_UI_FAMILY, FontOption,
-    GitBranchView, GitCheckOutcome, GitCommitComposer, GitCreateReviewComposer, GitDiffHunkView,
-    GitDiffLine, GitDiffLineKind, GitLogView, GitPromptKind, GitPromptState, GitReviewCheckView,
-    GitReviewCommentView, GitReviewDetailView, GitReviewFilter, GitReviewSummaryView,
-    GitSectionKind, GitStashView, GitStatusItem, GitSubmitReviewComposer, GitWorkbenchCmd,
-    GitWorkbenchFocus, GitWorkbenchTab, GitWorkbenchView, HoverCard, KeymapPickerOverlay,
-    KeymapRow, LaunchSpec, PalettePreview, PickerKind, PickerOverlay, PickerRow, PreviewLine,
-    PromptOverlay, QuitConfirm, RecentProject, RustEmbedPreview, SearchOverlay, SearchRow,
-    SettingsCategoryTab, SettingsCmd, SettingsView, SidebarPanel, StartPage, ThemePickerOverlay,
-    ThemeRow, UiCommand, UiOverlay, UiWaker, ViewPrefs, VmTelemetry,
+    BUNDLED_UI_FAMILY, BufferTab, CapabilityPrompt, ChromeInfo, CodeEmbedPreview,
+    CompletionOverlay, CompletionRow, ConflictBanner, EditorHost, FALLBACK_MONO_FAMILY,
+    FALLBACK_UI_FAMILY, FontOption, GitBranchView, GitCheckOutcome, GitCommitComposer,
+    GitCreateReviewComposer, GitDiffHunkView, GitDiffLine, GitDiffLineKind, GitLogView,
+    GitPromptKind, GitPromptState, GitReviewCheckView, GitReviewCommentView, GitReviewDetailView,
+    GitReviewFilter, GitReviewSummaryView, GitSectionKind, GitStashView, GitStatusItem,
+    GitSubmitReviewComposer, GitWorkbenchCmd, GitWorkbenchFocus, GitWorkbenchTab, GitWorkbenchView,
+    HoverCard, KeymapPickerOverlay, KeymapRow, LaunchSpec, PalettePreview, PickerKind,
+    PickerOverlay, PickerRow, PreviewLine, PromptOverlay, QuitConfirm, RecentProject,
+    SearchOverlay, SearchRow, SettingsCategoryTab, SettingsCmd, SettingsView, SidebarPanel,
+    StartPage, ThemePickerOverlay, ThemeRow, UiCommand, UiOverlay, UiWaker, ViewPrefs, VmTelemetry,
 };
 pub use keys::{key_inputs, mac_command_as_ctrl};
 pub use metrics::code_font_features;

@@ -199,19 +199,22 @@ pub(crate) fn read_embed(root: &Path, rel: &str) -> Result<DocumentText, &'stati
 
     let (root, path) = resolve_inside(root, rel).map_err(|_| "Cannot find this workspace file")?;
     // One stable path per card, including when a symlink is retargeted.
-    if path != root.join(rel) || path.extension().is_none_or(|ext| ext != "rs") || !path.is_file() {
-        return Err("Use a direct path to a Rust file in this workspace");
+    if path != root.join(rel)
+        || zeile_core::document::code_embed_language(&path).is_none()
+        || !path.is_file()
+    {
+        return Err("Use a direct path to a supported source file in this workspace");
     }
     let mut bytes = Vec::new();
     fs::File::open(path)
         .and_then(|f| f.take(LIMIT as u64 + 1).read_to_end(&mut bytes))
-        .map_err(|_| "Cannot read this Rust file")?;
+        .map_err(|_| "Cannot read the source file")?;
     if bytes.len() > LIMIT {
-        return Err("Rust source is too large for a snippet");
+        return Err("Source is too large for a snippet");
     }
-    let text = std::str::from_utf8(&bytes).map_err(|_| "Expected UTF-8 Rust source")?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| "Expected UTF-8 source")?;
     if text.contains('\0') {
-        return Err("Expected UTF-8 Rust source");
+        return Err("Expected UTF-8 source");
     }
     Ok(DocumentText::from(text))
 }

@@ -717,13 +717,13 @@ impl Controller {
             .ws
             .active_document()
             .is_some_and(|doc| doc.language() == LanguageId::Markdown)
-            && zeile_display::rust_embed_in_line(&text.line_text_without_newline(LineIdx(line)))
+            && zeile_display::code_embed_in_line(&text.line_text_without_newline(LineIdx(line)))
                 .is_some()
         {
             let parsed = zeile_display::parse_markdown_document(&text);
             if parsed.blocks().iter().any(|b| {
                 b.start_line == line
-                    && matches!(b.kind, zeile_display::MarkdownBlockKind::RustEmbed { .. })
+                    && matches!(b.kind, zeile_display::MarkdownBlockKind::CodeEmbed { .. })
             }) {
                 self.open_embed(pane.id, line);
             } else {

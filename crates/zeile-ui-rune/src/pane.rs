@@ -11,7 +11,7 @@ use zeile_protocol::PanelLayout;
 
 use crate::compose::{CaretStyle, ComposedMap, ComposedText, compose_row};
 use crate::graph::{GRAPH_PLUGIN, graph_pane};
-use crate::host::{BufferTab, RustEmbedPreview, UiCommand};
+use crate::host::{BufferTab, CodeEmbedPreview, UiCommand};
 use crate::icons;
 use crate::metrics::{
     CRUMB_H, CodeMetrics, FOLD_W, MARK_W, MAX_GUIDES, MD_FONT, MD_LINE_H, MD_PAD_X, MERMAID_MAX_W,
@@ -1300,10 +1300,10 @@ fn table_card(t: &Theme, headers: &[String], rows: &[Vec<String>]) -> El {
     grid
 }
 
-/// Most source lines a Rust embed card draws; the rest stay behind "Open".
+/// Most source lines a code embed card draws; the rest stay behind "Open".
 const EMBED_MAX_LINES: usize = 40;
 
-/// A pressable, compact header action of a Rust embed card: an icon with an optional label.
+/// A pressable, compact header action of a code embed card: an icon with an optional label.
 fn embed_action(
     key: String,
     icon: &'static str,
@@ -1345,8 +1345,8 @@ fn embed_spans(t: &Theme, line: &crate::host::PreviewLine, size: f32) -> Vec<run
         .collect()
 }
 
-/// The body of a Rust embed card: numbered, highlighted lines, or the loading or error state.
-fn embed_body(t: &Theme, m: CodeMetrics, key: &str, preview: Option<&RustEmbedPreview>) -> El {
+/// The body of a code embed card: numbered, highlighted lines, or the loading or error state.
+fn embed_body(t: &Theme, m: CodeMetrics, key: &str, preview: Option<&CodeEmbedPreview>) -> El {
     let size = (m.font - 1.0).max(11.0);
     let line_h = (size * 1.6).round();
     let Some(pv) = preview else {
@@ -1473,23 +1473,23 @@ fn embed_body(t: &Theme, m: CodeMetrics, key: &str, preview: Option<&RustEmbedPr
     lines
 }
 
-/// A live, read-only Rust symbol embedded in rich Markdown: the symbol and its file in a
+/// A live, read-only code excerpt embedded in rich Markdown: the symbol and its file in a
 /// header with Edit (reveal the directive's source) and Open (jump to the symbol) actions,
 /// then its highlighted lines under their real line numbers. Pressing the code opens it too.
 #[allow(clippy::too_many_arguments)]
-fn rust_embed_card(
+fn code_embed_card(
     t: &Theme,
     m: CodeMetrics,
     pane_id: PaneId,
     path: &str,
     symbol: &str,
     start_line: usize,
-    preview: Option<&RustEmbedPreview>,
+    preview: Option<&CodeEmbedPreview>,
     enter: impl Fn(&mut UiState) + Copy + 'static,
 ) -> El {
-    let key = format!("rust-embed-{}-{start_line}", pane_id.0);
+    let key = format!("code-embed-{}-{start_line}", pane_id.0);
     let open = move |s: &mut UiState| {
-        s.host.command(UiCommand::OpenRustEmbed {
+        s.host.command(UiCommand::OpenCodeEmbed {
             pane: pane_id,
             line: start_line,
         });
@@ -1499,7 +1499,11 @@ fn rust_embed_card(
     let location = match preview {
         Some(p) if p.error.is_none() && p.total_lines > 0 => {
             let end = p.first_line + p.total_lines - 1;
-            format!("{path}:{}–{end}", p.first_line)
+            if p.total_lines == 1 {
+                format!("{path}:{end}")
+            } else {
+                format!("{path}:{}–{end}", p.first_line)
+            }
         }
         _ => path.to_owned(),
     };
@@ -1534,9 +1538,9 @@ fn rust_embed_card(
                 .fill(t.float)
                 .border(1.0, t.hairline)
                 .child(icons::glyph(
-                    "file-rust",
+                    icons::file_icon(path),
                     13.0,
-                    icons::file_tone(t, "file-rust"),
+                    icons::file_tone(t, icons::file_icon(path)),
                 )),
         )
         .child(names);
@@ -1573,7 +1577,7 @@ fn rust_embed_card(
             format!("{key}-open"),
             "arrow-up-right",
             Some("Open"),
-            "Open symbol",
+            "Open source",
             t.accent,
             open,
         ));
@@ -1581,7 +1585,7 @@ fn rust_embed_card(
         .key(format!("{key}-body"))
         .w_full()
         .min_w(0.0)
-        .label("Open symbol")
+        .label("Open source")
         .on_press(open)
         .child(embed_body(t, m, &key, preview));
     card(t)
@@ -1672,19 +1676,19 @@ fn render_island(
             .py(8.0)
             .on_press(enter)
             .child(table_card(t, headers, rows)),
-        IslandKind::RustEmbed {
+        IslandKind::CodeEmbed {
             path,
             symbol,
             start_line,
             ..
-        } => row().w_full().px(MD_PAD_X).py(6.0).child(rust_embed_card(
+        } => row().w_full().px(MD_PAD_X).py(6.0).child(code_embed_card(
             t,
             s.metrics(),
             pane_id,
             path,
             symbol,
             *start_line,
-            s.host.rust_embed(pane_id, *start_line),
+            s.host.code_embed(pane_id, *start_line),
             enter,
         )),
         IslandKind::CodeBlock { lang, source, .. } => row()

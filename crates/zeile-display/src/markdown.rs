@@ -18,9 +18,10 @@
 //! brackets and target, and tags take [`DisplayFace::Tag`].
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use std::sync::Arc;
 use zeile_core::{ByteOffset, DocumentText, LineIdx};
 
-use crate::links::{rust_embed_in_line, tags_in_line, wikilinks_in_line};
+use crate::links::{code_embed_in_line, tags_in_line, wikilinks_in_line};
 use crate::runs::{Layer, TIER_BLOCK, TIER_INLINE, TIER_MARKER, TIER_SYNTAX, flatten};
 use crate::scene::{
     ConcealRange, DisplayFace, IslandKind, RowKind, StyledRun, UnderlineKind, normalize_conceal,
@@ -31,7 +32,7 @@ use crate::scene::{
 pub struct MarkdownOptions {
     /// Conceal syntax markers on untouched lines and spans.
     pub conceal: bool,
-    /// Collapse untouched Mermaid blocks, tables, and standalone Rust embeds
+    /// Collapse untouched Mermaid blocks, tables, and standalone code embeds
     /// into islands.
     pub islands: bool,
     /// Also collapse other untouched fenced code blocks into islands.
@@ -147,7 +148,7 @@ pub(crate) const PRIO_TABLE: u8 = 5;
 pub(crate) const PRIO_CODE_LINE: u8 = 6;
 pub(crate) const PRIO_CODE_FENCE: u8 = 7;
 
-/// A fenced code block, table, or standalone Rust embed that may collapse into
+/// A fenced code block, table, or standalone code embed that may collapse into
 /// an island.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MarkdownBlock {
@@ -170,8 +171,8 @@ pub enum MarkdownBlockKind {
         headers: Vec<String>,
         rows: Vec<Vec<String>>,
     },
-    /// A standalone Rust live embed (`![[path/to/file.rs#symbol]]`).
-    RustEmbed { path: String, symbol: String },
+    /// A standalone live code embed (`![[path/to/file.rs#symbol]]`).
+    CodeEmbed { path: String, symbol: String },
 }
 
 /// The caret-independent result of parsing a Markdown document: per-line
@@ -183,9 +184,12 @@ pub enum MarkdownBlockKind {
 #[derive(Debug, Clone, Default)]
 pub struct ParsedMarkdown {
     source_len: usize,
-    starts: Vec<usize>,
-    lines: Vec<LineAcc>,
-    blocks: Vec<MarkdownBlock>,
+    // A projection shares the immutable parse, even when the caller's cache
+    // handle goes out of scope before the first row is requested.
+    starts: Arc<[usize]>,
+    lines: Arc<[LineAcc]>,
+    blocks: Arc<[MarkdownBlock]>,
+    pub(crate) compact_lines: Arc<[bool]>,
 }
 
 impl ParsedMarkdown {
@@ -208,7 +212,7 @@ impl ParsedMarkdown {
         self.source_len == text.len_bytes() && self.lines.len() == text.line_count()
     }
 
-    /// Fenced code blocks, tables, and standalone Rust embeds, in source order.
+    /// Fenced code blocks, tables, and standalone code embeds, in source order.
     #[must_use]
     pub fn blocks(&self) -> &[MarkdownBlock] {
         &self.blocks
@@ -240,7 +244,7 @@ impl ParsedMarkdown {
     }
 
     /// One flag per line: whether any touch meets it.
-    fn touched_lines(&self, touches: &[Touch]) -> Vec<bool> {
+    pub(crate) fn touched_lines(&self, touches: &[Touch]) -> Vec<bool> {
         let mut touched = vec![false; self.lines.len()];
         for t in touches {
             let (a, b) = (self.line_of(t.start), self.line_of(t.end));
@@ -252,7 +256,11 @@ impl ParsedMarkdown {
     }
 
     /// The islands for these touches and options, sorted and non-overlapping.
-    fn islands(&self, touched_lines: &[bool], options: MarkdownOptions) -> Vec<IslandKind> {
+    pub(crate) fn islands(
+        &self,
+        touched_lines: &[bool],
+        options: MarkdownOptions,
+    ) -> Vec<IslandKind> {
         if !options.islands {
             return Vec::new();
         }
@@ -260,7 +268,7 @@ impl ParsedMarkdown {
             .blocks
             .iter()
             .filter(|b| {
-                (options.inactive_embeds && matches!(b.kind, MarkdownBlockKind::RustEmbed { .. }))
+                (options.inactive_embeds && matches!(b.kind, MarkdownBlockKind::CodeEmbed { .. }))
                     || !touched_lines
                         .get(b.start_line..=b.end_line)
                         .is_some_and(|ls| ls.iter().any(|&t| t))
@@ -287,7 +295,7 @@ impl ParsedMarkdown {
                         start_line,
                         end_line,
                     }),
-                    MarkdownBlockKind::RustEmbed { path, symbol } => Some(IslandKind::RustEmbed {
+                    MarkdownBlockKind::CodeEmbed { path, symbol } => Some(IslandKind::CodeEmbed {
                         path: path.clone(),
                         symbol: symbol.clone(),
                         start_line,
@@ -318,7 +326,7 @@ pub(crate) fn island_height(island: &IslandKind, line_height_px: f32) -> f32 {
         IslandKind::CodeBlock { source, .. } => {
             line_height_px * source.lines().count().max(1) as f32
         }
-        IslandKind::RustEmbed { .. } => line_height_px * 8.0,
+        IslandKind::CodeEmbed { .. } => line_height_px * 8.0,
         IslandKind::FoldPlaceholder { .. } => line_height_px,
     }
 }
@@ -390,7 +398,7 @@ pub(crate) struct Analyzer<'s> {
     /// Absolute half-open ranges of inline code spans.
     code_spans: Vec<(usize, usize)>,
     /// Absolute half-open ranges (HTML blocks, links/images, multi-line
-    /// inline spans) where standalone Rust embeds must not match.
+    /// inline spans) where standalone code embeds must not match.
     non_embed_spans: Vec<(usize, usize)>,
 }
 
@@ -667,9 +675,9 @@ impl<'s> Analyzer<'s> {
     }
 
     /// Recognizes standalone `![[path/to/file.rs#symbol]]` lines outside code,
-    /// HTML, links/images, and multi-line inline spans as collapsible Rust
+    /// HTML, links/images, and multi-line inline spans as collapsible code
     /// embeds. Returns one flag per line marking recognized embeds.
-    fn rust_embeds(&mut self) -> Vec<bool> {
+    fn code_embeds(&mut self) -> Vec<bool> {
         let mut is_embed = vec![false; self.lines.len()];
         let mut added = false;
         for line in 0..self.lines.len() {
@@ -677,7 +685,7 @@ impl<'s> Analyzer<'s> {
                 continue;
             }
             let text = self.line_text(line);
-            let Some((path, symbol)) = rust_embed_in_line(text) else {
+            let Some((path, symbol)) = code_embed_in_line(text) else {
                 continue;
             };
             let (ls, le) = (self.starts[line], self.ends[line]);
@@ -688,7 +696,7 @@ impl<'s> Analyzer<'s> {
             is_embed[line] = true;
             added = true;
             self.blocks.push(MarkdownBlock {
-                kind: MarkdownBlockKind::RustEmbed {
+                kind: MarkdownBlockKind::CodeEmbed {
                     path: path.to_owned(),
                     symbol: symbol.to_owned(),
                 },
@@ -774,11 +782,29 @@ impl<'s> Analyzer<'s> {
     }
 
     pub(crate) fn finish(self) -> ParsedMarkdown {
+        // Find blank runs while the parser still has direct string slices.
+        // Caret moves only have to exempt touched lines from compaction.
+        let mut previous_blank = false;
+        let compact_lines = self
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| {
+                let text = self.line_text(i);
+                let blank = line.kind == RowKind::MarkdownParagraph
+                    && text.len() <= 256
+                    && text.trim().is_empty();
+                let compact = blank && previous_blank;
+                previous_blank = blank;
+                compact
+            })
+            .collect();
         ParsedMarkdown {
             source_len: self.src.len(),
-            starts: self.starts,
-            lines: self.lines,
-            blocks: self.blocks,
+            starts: self.starts.into(),
+            lines: self.lines.into(),
+            blocks: self.blocks.into(),
+            compact_lines,
         }
     }
 }
@@ -817,6 +843,46 @@ pub fn analyze_parsed_markdown(
     apply_touches(parsed, text, touches, options)
 }
 
+/// Resolve inline styles and conceal ranges for one materialized row.
+pub(crate) fn styled_line(
+    parsed: &ParsedMarkdown,
+    i: usize,
+    text: &str,
+    touches: &[Touch],
+    touched_lines: &[bool],
+    options: MarkdownOptions,
+) -> MarkdownLine {
+    let acc = &parsed.lines[i];
+    let revealed = !options.conceal || touched_lines[i];
+    let mut layers = acc.layers.clone();
+    let mut conceal = Vec::new();
+    for m in &acc.markers {
+        let span_touched = touches.iter().any(|t| t.hits(m.span.0, m.span.1));
+        if revealed || span_touched {
+            layers.push(Layer::face(
+                m.start,
+                m.end,
+                TIER_MARKER,
+                DisplayFace::SyntaxDim,
+            ));
+        } else {
+            conceal.push(ConcealRange::new(m.start, m.end));
+        }
+    }
+    let content_start = acc.content_start.unwrap_or_else(|| leading_ws(text));
+    MarkdownLine {
+        kind: acc.kind.clone(),
+        runs: flatten(text, &layers),
+        conceal: normalize_conceal(text, &conceal),
+        font_scale: if options.scale_headings {
+            acc.font_scale
+        } else {
+            1.0
+        },
+        content_start: content_start.min(text.len()),
+    }
+}
+
 /// Applies carets and options to a parse that matches `text`.
 pub(crate) fn apply_touches(
     parsed: &ParsedMarkdown,
@@ -825,41 +891,10 @@ pub(crate) fn apply_touches(
     options: MarkdownOptions,
 ) -> MarkdownAnalysis {
     let touched_lines = parsed.touched_lines(touches);
-    let lines = parsed
-        .lines
-        .iter()
-        .enumerate()
-        .map(|(i, acc)| {
+    let lines = (0..parsed.line_count())
+        .map(|i| {
             let text = text.line_text_without_newline(LineIdx(i));
-            let text = text.as_ref();
-            let revealed = !options.conceal || touched_lines[i];
-            let mut layers = acc.layers.clone();
-            let mut conceal = Vec::new();
-            for m in &acc.markers {
-                let span_touched = touches.iter().any(|t| t.hits(m.span.0, m.span.1));
-                if revealed || span_touched {
-                    layers.push(Layer::face(
-                        m.start,
-                        m.end,
-                        TIER_MARKER,
-                        DisplayFace::SyntaxDim,
-                    ));
-                } else {
-                    conceal.push(ConcealRange::new(m.start, m.end));
-                }
-            }
-            let content_start = acc.content_start.unwrap_or_else(|| leading_ws(text));
-            MarkdownLine {
-                kind: acc.kind.clone(),
-                runs: flatten(text, &layers),
-                conceal: normalize_conceal(text, &conceal),
-                font_scale: if options.scale_headings {
-                    acc.font_scale
-                } else {
-                    1.0
-                },
-                content_start: content_start.min(text.len()),
-            }
+            styled_line(parsed, i, &text, touches, &touched_lines, options)
         })
         .collect();
     MarkdownAnalysis {
@@ -897,7 +932,7 @@ pub fn markdown_row_estimates(
     out
 }
 
-fn line_scale(parsed: &ParsedMarkdown, line: usize, options: MarkdownOptions) -> f32 {
+pub(crate) fn line_scale(parsed: &ParsedMarkdown, line: usize, options: MarkdownOptions) -> f32 {
     if options.scale_headings {
         parsed.font_scale(line)
     } else {
@@ -1065,7 +1100,7 @@ pub fn parse_markdown_document(text: &DocumentText) -> ParsedMarkdown {
             _ => {}
         }
     }
-    let embed_lines = an.rust_embeds();
+    let embed_lines = an.code_embeds();
     an.wikilinks_and_tags(&embed_lines);
     an.finish()
 }
@@ -1434,7 +1469,7 @@ mod tests {
     }
 
     #[test]
-    fn rust_embed_island_collapses_expands_and_preserves_order() {
+    fn code_embed_island_collapses_expands_and_preserves_order() {
         let src = "\
 intro
 ![[src/lib.rs#add_one]]
@@ -1450,7 +1485,7 @@ after";
             parsed.blocks(),
             &[
                 MarkdownBlock {
-                    kind: MarkdownBlockKind::RustEmbed {
+                    kind: MarkdownBlockKind::CodeEmbed {
                         path: "src/lib.rs".into(),
                         symbol: "add_one".into(),
                     },
@@ -1465,7 +1500,7 @@ after";
                     end_line: 4,
                 },
                 MarkdownBlock {
-                    kind: MarkdownBlockKind::RustEmbed {
+                    kind: MarkdownBlockKind::CodeEmbed {
                         path: "src/über_🦀.rs".into(),
                         symbol: "berechne_größe".into(),
                     },
@@ -1473,7 +1508,7 @@ after";
                     end_line: 5,
                 },
                 MarkdownBlock {
-                    kind: MarkdownBlockKind::RustEmbed {
+                    kind: MarkdownBlockKind::CodeEmbed {
                         path: "src/lib.rs".into(),
                         symbol: "_helper_".into(),
                     },
@@ -1488,7 +1523,7 @@ after";
         assert_eq!(
             away.islands,
             vec![
-                IslandKind::RustEmbed {
+                IslandKind::CodeEmbed {
                     path: "src/lib.rs".into(),
                     symbol: "add_one".into(),
                     start_line: 1,
@@ -1499,13 +1534,13 @@ after";
                     start_line: 2,
                     end_line: 4,
                 },
-                IslandKind::RustEmbed {
+                IslandKind::CodeEmbed {
                     path: "src/über_🦀.rs".into(),
                     symbol: "berechne_größe".into(),
                     start_line: 5,
                     end_line: 5,
                 },
-                IslandKind::RustEmbed {
+                IslandKind::CodeEmbed {
                     path: "src/lib.rs".into(),
                     symbol: "_helper_".into(),
                     start_line: 6,
@@ -1514,7 +1549,7 @@ after";
             ]
         );
 
-        // Estimated heights reflect the collapsed Rust embed islands.
+        // Estimated heights reflect the collapsed code embed islands.
         let est = markdown_row_estimates(&parsed, &[Touch::point(0)], MarkdownOptions::RICH, 20.0);
         assert!(est[1] > 20.0);
 
@@ -1572,7 +1607,7 @@ after";
             inactive
                 .islands
                 .iter()
-                .any(|island| matches!(island, IslandKind::RustEmbed { start_line: 1, .. }))
+                .any(|island| matches!(island, IslandKind::CodeEmbed { start_line: 1, .. }))
         );
 
         // RAW and islands=false never collapse or conceal the embed.
@@ -1593,7 +1628,7 @@ after";
     }
 
     #[test]
-    fn rust_embed_ignores_code_inline_html_quotes_headings_and_refs() {
+    fn code_embed_ignores_code_inline_html_quotes_headings_and_refs() {
         let src = "\
 See ![[src/lib.rs#inline]] here.
 
@@ -1643,8 +1678,8 @@ end**
             !parsed
                 .blocks()
                 .iter()
-                .any(|b| matches!(b.kind, MarkdownBlockKind::RustEmbed { .. })),
-            "unexpected RustEmbed blocks: {:?}",
+                .any(|b| matches!(b.kind, MarkdownBlockKind::CodeEmbed { .. })),
+            "unexpected CodeEmbed blocks: {:?}",
             parsed.blocks()
         );
         let analysis = analyze_parsed_markdown(&parsed, &doc, &[], MarkdownOptions::RICH);
@@ -1652,20 +1687,20 @@ end**
             !analysis
                 .islands
                 .iter()
-                .any(|i| matches!(i, IslandKind::RustEmbed { .. })),
-            "unexpected RustEmbed islands: {:?}",
+                .any(|i| matches!(i, IslandKind::CodeEmbed { .. })),
+            "unexpected CodeEmbed islands: {:?}",
             analysis.islands
         );
     }
 
     #[test]
-    fn rust_embed_handles_crlf_and_utf8_boundaries() {
+    fn code_embed_handles_crlf_and_utf8_boundaries() {
         let src = "中文\r\n![[src/lib.rs#r#match]]\r\nend\r\n";
         let doc = DocumentText::from(src);
         let away = analyze_markdown(&doc, &[Touch::point(0)], MarkdownOptions::RICH);
         assert_eq!(
             away.islands,
-            vec![IslandKind::RustEmbed {
+            vec![IslandKind::CodeEmbed {
                 path: "src/lib.rs".into(),
                 symbol: "r#match".into(),
                 start_line: 1,

@@ -520,7 +520,8 @@ fn extract_links(line: &str, work: &mut String, line_idx: usize, out: &mut Vec<R
             || target.starts_with(['*', '#', '^'])
             || clean_target(target).is_empty()
             || (whole.as_str().starts_with('!')
-                && clean_target(target).ends_with(".rs")
+                && zeile_core::document::code_embed_language(Path::new(clean_target(target)))
+                    .is_some()
                 && target.contains('#'))
             || is_asset(clean_target(target))
         {
@@ -901,9 +902,12 @@ mod tests {
     }
 
     #[test]
-    fn rust_embeds_are_not_broken_note_links() {
+    fn code_embeds_are_not_broken_note_links() {
         let graph = build_vault_graph_from_docs(&docs(&[
-            ("plan.md", "![[src/lib.rs#retry]]\n[[design]]\n[[missing]]"),
+            (
+                "plan.md",
+                "![[src/lib.rs#retry]]\n![[client.py#retry]]\n![[cfg.toml#L2-L3]]\n[[design]]\n[[missing]]",
+            ),
             ("design.md", "# Design"),
         ]));
         assert_eq!(graph.edges.len(), 2);

@@ -19,11 +19,11 @@ use zeile_core::{
 };
 
 mod snippet;
-pub(crate) use snippet::RustSource;
+pub(crate) use snippet::SnippetSource;
 
 pub use snippet::{
-    RUST_SNIPPET_MAX_DOC_BYTES, RUST_SNIPPET_MAX_LINE_BYTES, RUST_SNIPPET_MAX_LINES, RustSnippet,
-    rust_snippet,
+    CodeSnippet, RUST_SNIPPET_MAX_DOC_BYTES, RUST_SNIPPET_MAX_LINE_BYTES, RUST_SNIPPET_MAX_LINES,
+    RustSnippet, code_snippet, rust_snippet,
 };
 
 /// The highlight class of a span.
