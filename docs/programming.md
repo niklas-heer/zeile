@@ -2,7 +2,7 @@
 
 Turn a Markdown checklist into a board, make a command that edits all your selections, or replace a tool you use every day. You can do all three in Morrow. Zeile supplies the native controls, document history and permission prompts.
 
-Start with [Zeile 0.9.0](https://zeile.nheer.com/docs/#installing). The **Customize tools** menu, components, text prompts and typed data helpers need a [build from main](../README.md). These examples use the default Helix keymap. If you extracted the Linux archive, run `./zeile` in that directory wherever the guide says `zeile`.
+Start with [Zeile 0.10.0](https://zeile.nheer.com/docs/#installing). These examples use the default Helix keymap. If you extracted a command-line archive, run `./zeile` in that directory wherever the guide says `zeile`.
 
 ## Try a plugin without installing it
 
@@ -20,7 +20,7 @@ The preview runs `init`, `update` and `view` in a sandbox. It sees one pane with
 
 ![The Morrow draft and its working preview](../site/public/assets/morrow/preview.webp)
 
-## Try the programmable editor on main
+## Try the bundled examples
 
 - Run `zeile --scene pulse` to [turn text into an interactive tracker](projections.md). Set the weekly goal in an installed copy to try [per-project storage](storage.md).
 - Run `zeile --scene structural` and press `+` to expand a selection. The [motions guide](motions.md) explains how to write your own text objects.
@@ -29,6 +29,8 @@ The preview runs `init`, `update` and `view` in a sandbox. It sees one pane with
 
 Reuse functions through [shared modules](modules.md). To find examples in a checkout, run `zeile plugin catalog examples`. The [sharing guide](sharing.md) covers testing, packing and installing an offline bundle.
 
+[![The Pulse demo shows seven clickable days for each habit](../site/public/assets/v010/pulse.webp)](../examples/pulse/)
+
 ## Make the buffer switcher yours
 
 Press `Space b` to see the open files. The [buffer switcher](../plugins/buffers.mr) puts the previous file first. You can change that behavior or build a picker of your own.
@@ -36,11 +38,11 @@ Press `Space b` to see the open files. The [buffer switcher](../plugins/buffers.
 1. Run `:plugin-source buffers`. Find `title: "Buffers"` and change it to `title: "My files"`. The scratch copy leaves the original intact.
 2. Press `Space h m` to check the draft. Choose **Install a copy** and accept the suggested name `my_buffers`. Zeile saves a separate file and opens it. Review its permission to list open files and change focus.
 3. Run `:panel my_buffers`. Type part of a filename and press Enter. Press Escape to cancel. The picker filters locally, so the plugin runs only when it opens and when you choose a row.
-4. On `main`, choose **Customize tools** in the Inspector’s Morrow tab, then **Buffer switcher** and **my_buffers**. Press `Space b` to open **My files**. Zeile loads your copy at startup. To switch back, open **Config** in the Inspector, choose **Buffer switcher** and select **Use default**. Your copy stays installed.
+4. Choose **Customize tools** in the Inspector’s Morrow tab, then **Buffer switcher** and **my_buffers**. Press `Space b` to open **My files**. Zeile loads your copy at startup. To switch back, open **Config** in the Inspector, choose **Buffer switcher** and select **Use default**. Your copy stays installed.
 
-If you wrote your own `config.mr`, Zeile shows the change to make and leaves your file alone. For a handwritten config or v0.9.0, include `"my_buffers"` in `plugins` and add `"buffer_picker": "my_buffers"` to the `replacements` map in `editor.EditorConfig`. Remove that entry to restore the original.
+If you wrote your own `config.mr`, Zeile shows the change to make and leaves your file alone. For a handwritten config, include `"my_buffers"` in `plugins` and add `"buffer_picker": "my_buffers"` to the `replacements` map in `editor.EditorConfig`. Remove that entry to restore the original.
 
-You can also try `:plugin-source files` on `main`. The preview shows no workspace entries. After you approve directory access, your copy can expand folders and follow changes inside the workspace.
+You can also try `:plugin-source files`. The preview shows no workspace entries. After you approve directory access, your copy can expand folders and follow changes inside the workspace.
 
 Each root of a `layout: "picker"` document is a `ListItem`. Set `text`, `detail` and `action` on each row. Set `value` to an open buffer ID for a preview. The selected action reaches `update`. A reload that changes the source invalidates an open picker. The stock switcher falls back to the native list for more than 256 buffers.
 
@@ -56,9 +58,9 @@ Run `:plugin-mode editing` to use these keys. Press `Space i e` or run `:panel e
 | `u`, `l`, `t` | Uppercase, lowercase or toggle case |
 | `s` | Sort selected lines and remove duplicates within each block |
 
-On `main`, the editing plugin uses Morrow 1.1.0. Try `"Straße".to_uppercase()` to get `STRASSE`. Lowercase uses word context, so `"ΟΣ".to_lowercase()` gives `ος`. Toggle treats each character separately, so `"ΟΣ".toggle_case()` gives `οσ`.
+The editing plugin uses Morrow 1.2.0. Try `"Straße".to_uppercase()` to get `STRASSE`. Lowercase uses word context, so `"ΟΣ".to_lowercase()` gives `ος`. Toggle treats each character separately, so `"ΟΣ".toggle_case()` gives `οσ`.
 
-Zeile keeps each selection around its result, even if its byte length changes. Use undo to recover the original spelling, since toggling twice can turn `ß` into `ss`. Case commands accept up to 32 KiB of selected text. In Zeile 0.9.0, case commands only change ASCII letters.
+Zeile keeps each selection around its result, even if its byte length changes. Use undo to recover the original spelling, since toggling twice can turn `ß` into `ss`. Case commands accept up to 32 KiB of selected text.
 
 For a direct shortcut, bind `"space i u": "plugin_command:editing:case.upper"`. The host accepts up to 64 edits per batch. A wrap normally needs two per selection. The plugin refuses work that would exceed its limits and keeps the original text. Read `editor.line_ending(i)` when copying a line to preserve its exact separator.
 
@@ -122,7 +124,7 @@ To change the installed copy, right-click its status item or run `:plugin-source
 
 ## Put the Task Board in your own workspace
 
-Run `zeile plugin install ./examples/task_board` from the repository root or the extracted Linux archive. Add `"task_board"` to your plugins and approve it. Open a Markdown note with a line like `- [ ] Review the parser`. Run `:panel task_board` or choose **task_board · Open panel**.
+Run `zeile plugin install ./examples/task_board` from the repository root or the extracted command-line archive. Add `"task_board"` to your plugins and approve it. Open a Markdown note with a line like `- [ ] Review the parser`. Run `:panel task_board` or choose **task_board · Open panel**.
 
 The [Task Board source](../examples/task_board/src/task_board.mr) defines its own keys. From the note, run `:plugin-mode task_board` and press `s` to start the task, `x` to finish it or `n` to find the next open task. Press `Esc` to leave the mode. The [example guide](../examples/task_board/README.md) lists the filters and scan limits.
 
@@ -151,11 +153,11 @@ Use `open_plugin_buffer:task_board` for a keyboard-driven split. Use `inspect_pl
 
 Zeile evaluates the optional pure `extensions()` export when loading a plugin. Automatic hooks observe changes between frames, so several keystrokes may produce one change event. The action carries the event name in `text_arg` and source buffer ID in `int_arg`. A hook can update the plugin’s state. The broker refuses edits, navigation and background requests from hooks.
 
-A replacement can target `start`, `git`, `agent`, `settings`, `file_picker`, `project_picker`, `buffer_picker`, `global_search`, `theme_picker`, `keymap_picker`, `outline`, `diagnostics`, `file_tree` or `wrapped`. On `main`, you can also replace `git_status`, `org_mode`, `vault_graph`, `agent_studio`, `terminal_panel`, `forge_reviews` and `editing`. These names select plugin panels. Replacing the terminal panel leaves the terminal session running. Replacing a tool leaves commands you bound explicitly to the original plugin intact. A missing, unapproved or failing replacement falls back to the built-in tool. The command palette, Inspector, plugin manager and approval dialogs remain available to recover your configuration.
+A replacement can target `start`, `git`, `agent`, `settings`, `file_picker`, `project_picker`, `buffer_picker`, `global_search`, `theme_picker`, `keymap_picker`, `outline`, `diagnostics`, `file_tree` or `wrapped`. You can also replace `git_status`, `org_mode`, `vault_graph`, `agent_studio`, `terminal_panel`, `forge_reviews` and `editing`. These names select plugin panels. Replacing the terminal panel leaves the terminal session running. Replacing a tool leaves commands you bound explicitly to the original plugin intact. A missing, unapproved or failing replacement falls back to the built-in tool. The command palette, Inspector, plugin manager and approval dialogs remain available to recover your configuration.
 
 ## Ask for text from a command
 
-On `main`, add a prompt to a command in `extensions()`. Use the same action name on a button or a key to ask the same question.
+Add a prompt to a command in `extensions()`. Use the same action name on a button or a key to ask the same question.
 
 ```morrow
 pub pure fn extensions() -> editor.Extensions {
@@ -174,7 +176,7 @@ In the Inspector, the input stays inside the draft preview. An installed plugin 
 
 ## Compose a panel
 
-On `main`, you can move a row from one section to another without counting nodes. Return this document in the `panel` field of your plugin’s view. Handle `previous` and `next` in `update`.
+You can move a row from one section to another without counting nodes. Return this document in the `panel` field of your plugin’s view. Handle `previous` and `next` in `update`.
 
 ```morrow
 pure fn navigation() -> editor.UiDocument {
@@ -201,6 +203,6 @@ Read the primary cursor with `editor.cursor_byte()`. Decode `editor.selections_j
 
 Read `editor.workspace_json()` as `editor.WorkspaceLayout` to find open buffers and panes. Use `split_pane("vertical", -1)` to split the current view, `show_buffer(id)` to show another open buffer and `focus_pane(id)` to return.
 
-On `main`, `editor.workspace()` and `editor.selections()` return typed results. Use `editor.edit(batch)` and `editor.select(change)` to send records directly. For a directory listing, try `editor.directory("src").unwrap_or([])`. Declare `uses [editor.list_dir]` and mock `editor.list_dir` in tests. These helpers handle the JSON conversion. The underlying host calls still determine which permissions Zeile requests.
+`editor.workspace()` and `editor.selections()` return typed results. Use `editor.edit(batch)` and `editor.select(change)` to send records directly. For a directory listing, try `editor.directory("src").unwrap_or([])`. Declare `uses [editor.list_dir]` and mock `editor.list_dir` in tests. These helpers handle the JSON conversion. The underlying host calls still determine which permissions Zeile requests.
 
 The [public API](../plugins/editor.mr) defines the supported controls, records and host calls. The [editing tests](../crates/zeile-plugin-host/tests/live_editing.rs) include a complete plugin that wraps selections and arranges panes. Adding a new native drawing primitive or host operation still requires Rust.

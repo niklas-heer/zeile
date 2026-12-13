@@ -21,7 +21,7 @@
 </div></header>
 <main id="main" class="wrap manual">
   <aside>
-    <div class="kicker">Zeile · v0.9.0</div>
+    <div class="kicker">Zeile · v0.10.0</div>
     <input id="search" hidden type="search" placeholder="Find a guide  /" aria-label="Filter guides by keyword" aria-controls="guides">
     <nav id="guides" aria-label="Guides">
       <a href="#installing">Install Zeile</a>
@@ -44,28 +44,46 @@
     <p>Start with <a href="#plugins">a Morrow plugin</a> or try <a href="#tour">live notes</a> offline. These guides use the default Helix keymap. Press the keys in order and hold Shift for capital letters.</p>
     <section id="installing">
       <h2>Install Zeile</h2>
-      <p>For Linux on Intel or AMD x86-64, use the <a href="https://github.com/niklas-heer/zeile/releases/tag/v0.9.0">v0.9.0 archive</a>. Run <code>ldd --version</code> to check for glibc 2.39 or newer. You also need a graphics driver with Vulkan or OpenGL support.</p>
-      <p>Run these commands in an empty directory to download the archive, check its SHA-256 digest and start Zeile.</p>
-      <pre><code>base=https://github.com/niklas-heer/zeile/releases/download/v0.9.0
-pkg=zeile-v0.9.0-x86_64-unknown-linux-gnu
+      <p>For Linux on Intel or AMD x86-64, download the <a href="https://github.com/niklas-heer/zeile/releases/download/v0.10.0/zeile-v0.10.0-x86_64-unknown-linux-gnu.tar.gz">v0.10.0 archive</a> from the <a href="https://github.com/niklas-heer/zeile/releases/tag/v0.10.0">v0.10.0 release</a>. Run <code>ldd --version</code> to check for glibc 2.39 or newer. You also need a graphics driver with Vulkan or OpenGL support. The archive includes the offline guides and four runnable example plugins.</p>
+      <p>Run these commands in an empty directory to download the Linux archive, verify its SHA-256 digest against the joint <code>SHA256SUMS</code> file, and start Zeile. Pass <code>--ignore-missing</code> so <code>sha256sum</code> skips the macOS archives listed in the same checksum file.</p>
+      <pre><code>base=https://github.com/niklas-heer/zeile/releases/download/v0.10.0
+pkg=zeile-v0.10.0-x86_64-unknown-linux-gnu
 curl -fLO "$base/$pkg.tar.gz" &amp;&amp;
 curl -fLO "$base/SHA256SUMS" &amp;&amp;
-sha256sum -c SHA256SUMS &amp;&amp;
+sha256sum --ignore-missing -c SHA256SUMS &amp;&amp;
 tar -xzf "$pkg.tar.gz" &amp;&amp;
 "./$pkg/zeile"</code></pre>
-      <p>To keep the executable, close Zeile and run the next command in the same shell. Make sure <code>~/.local/bin</code> is on your PATH.</p>
-      <pre><code>install -Dm755 "$pkg/zeile" "$HOME/.local/bin/zeile"</code></pre>
+      <p>Keep the extracted directory so Zeile can find the offline guides and examples. To run <code>zeile</code> from anywhere, close the editor and link the executable from the same shell. Make sure <code>~/.local/bin</code> is on your PATH.</p>
+      <pre><code>mkdir -p "$HOME/.local/bin" &amp;&amp;
+ln -s "$PWD/$pkg/zeile" "$HOME/.local/bin/zeile"</code></pre>
+      <p>When you upgrade, point the existing link at the new directory. Run <code>zeile plugin catalog</code> from an empty directory to see the four bundled examples.</p>
+      <h3>macOS 14 or later on Apple Silicon</h3>
+      <p>For Apple Silicon on macOS 14 or later, v0.10.0 ships a signed and notarized <a href="https://github.com/niklas-heer/zeile/releases/download/v0.10.0/Zeile-0.10.0-1.zip">app bundle (<code>Zeile-0.10.0-1.zip</code>)</a> and a signed and notarized <a href="https://github.com/niklas-heer/zeile/releases/download/v0.10.0/zeile-v0.10.0-aarch64-apple-darwin.tar.gz">standalone CLI (<code>zeile-v0.10.0-aarch64-apple-darwin.tar.gz</code>)</a>. Both are listed in the joint <a href="https://github.com/niklas-heer/zeile/releases/download/v0.10.0/SHA256SUMS"><code>SHA256SUMS</code></a> file.</p>
+      <p>Download and verify the app bundle, then move <code>Zeile.app</code> into <code>/Applications</code>.</p>
+      <pre><code>base=https://github.com/niklas-heer/zeile/releases/download/v0.10.0
+app=Zeile-0.10.0-1.zip
+curl -fLO "$base/$app" &amp;&amp;
+curl -fLO "$base/SHA256SUMS" &amp;&amp;
+grep " $app$" SHA256SUMS | shasum -a 256 -c - &amp;&amp;
+ditto -xk "$app" .</code></pre>
+      <p>Or download and verify the standalone CLI binary.</p>
+      <pre><code>base=https://github.com/niklas-heer/zeile/releases/download/v0.10.0
+cli=zeile-v0.10.0-aarch64-apple-darwin
+curl -fLO "$base/$cli.tar.gz" &amp;&amp;
+curl -fLO "$base/SHA256SUMS" &amp;&amp;
+grep " $cli.tar.gz$" SHA256SUMS | shasum -a 256 -c - &amp;&amp;
+tar -xzf "$cli.tar.gz" &amp;&amp;
+"./$cli/zeile"</code></pre>
+      <p>The Homebrew cask may still serve an earlier release until updated. Check <code>brew info --cask niklas-heer/tap/zeile</code> if you prefer Homebrew.</p>
+      <pre><code>brew install --cask niklas-heer/tap/zeile</code></pre>
       <h3>Arch Linux and Omarchy</h3>
       <p>Enable the signed <a href="https://github.com/niklas-heer/arch-repo">nheer repository</a> once. Check <code>pacman -Si nheer/zeile</code> for the available version. Package updates can take longer than GitHub releases.</p>
       <pre><code>sudo pacman -S nheer/zeile</code></pre>
-      <h3>macOS on Apple Silicon</h3>
-      <p>For v0.9.0, follow the <a href="#source">source build</a> below. Homebrew offers a signed and notarized app from an earlier release. The cask includes the command-line tool.</p>
-      <pre><code>brew install --cask niklas-heer/tap/zeile</code></pre>
     </section>
     <section id="source">
       <h2>Build from source</h2>
       <p>Install Git, Rust with rustup and a C/C++ toolchain. The repository pins Rust 1.100.1. On Linux, install pkg-config and the runtime libraries for xkbcommon and Wayland. On macOS, install the Xcode command line tools.</p>
-      <pre><code>git clone --branch v0.9.0 https://github.com/niklas-heer/zeile.git
+      <pre><code>git clone --branch v0.10.0 https://github.com/niklas-heer/zeile.git
 cd zeile
 cargo build --locked --release -p zeile-app
 ./target/release/zeile README.md</code></pre>
@@ -122,6 +140,9 @@ cargo build --locked --release -p zeile-app
       </table>
       <p>In the palette, start with <code>&gt;</code> for commands, <code>@</code> for symbols, <code>#</code> for workspace text or <code>?</code> for keybindings. Press <kbd>Space T</kbd> to open a terminal. Click a file and line number in a test failure to jump to the source.</p>
       <a href="/assets/v08/terminal.webp"><img loading="lazy" width="1920" height="1200" src="/assets/v08/terminal.webp" alt="The terminal drawer with links back to failing tests"></a>
+      <h3>Unicode editing and custom motions</h3>
+      <p>Zeile 0.10.0 embeds Morrow 1.2.0 for Unicode text operations, bounded text scans, and Unicode cursor movement. In <code>:plugin-mode editing</code>, press <kbd>u</kbd>, <kbd>l</kbd>, or <kbd>t</kbd> for Unicode uppercase, word-aware lowercase, and case toggling. Selections stay wrapped around each result even when byte lengths change (such as <code>Straße</code> to <code>STRASSE</code>). Press <kbd>u</kbd> in Helix mode to undo and restore the original spelling.</p>
+      <p>Run <code>zeile --scene structural</code> to try a full custom motion and text-object layer written in Morrow. Word motions recognize Unicode punctuation and keep joined emoji together. See the <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/motions.md">motions guide</a> to write your own.</p>
       <h3>Pick up where you left off</h3>
       <p>Use <kbd>Space t d</kbd> for compact tabs with the current symbol, or <kbd>Space z</kbd> for a centered writing view. Save before quitting. Zeile restores files, splits, focus, selections, view modes and the top source line. A partly visible table reopens at its top. Folds return when their headings still match. Sessions omit unsaved text and scratch buffers.</p>
     </section>
@@ -176,13 +197,41 @@ zeile plugin test src/my_tool.mr --json</code></pre>
       <p>From the plugin project, run the command below. Add <code>"my_tool"</code> to the <code>plugins</code> list in your configuration. Review the permission prompt before approving. Press <kbd>Esc</kbd> to decline a permission change and keep the previously approved version.</p>
       <pre><code>zeile plugin install .</code></pre>
       <p>For a single file like <code>ship_check.mr</code>, press <kbd>Space h m</kbd> and choose <strong>Install a copy</strong>. Approve the permissions you want to grant. Choose <strong>Load at startup</strong> or add the new name to the <code>plugins</code> list in a handwritten config. Run <code>:panel ship_check</code> to open the panel.</p>
-      <p>Use <kbd>Space h d</kbd> to open the Inspector. Explore recorded runs in <strong>Replays</strong> or start from one of the <a href="https://github.com/niklas-heer/zeile/tree/v0.9.0/plugins">bundled plugins</a>.</p>
+      <p>Use <kbd>Space h d</kbd> to open the Inspector. Explore recorded runs in <strong>Replays</strong> or start from one of the <a href="https://github.com/niklas-heer/zeile/tree/v0.10.0/plugins">bundled plugins</a>.</p>
+      <h3>Catalog, pack, share, and store</h3>
+      <p>List local plugin projects and bundled examples (<code>pulse</code>, <code>structural_editing</code>, <code>drawing</code>, and <code>task_board</code>) with <code>zeile plugin catalog</code>. Pack a self-contained plugin into a portable file and install it offline:</p>
+      <pre><code>zeile plugin pack ./examples/pulse --out pulse.zeile-bundle.json
+zeile plugin install ./pulse.zeile-bundle.json</code></pre>
+      <p>Put reusable helpers in <code>~/.config/zeile/modules/&lt;name&gt;.mr</code> and load them with <code>import shared.&lt;name&gt;</code>. Permission checks trace through shared modules automatically. For per-project preferences, plugins can call <code>editor.storage_get</code>, <code>editor.storage_set</code>, and <code>editor.storage_remove</code> with separate read and write approvals.</p>
+      <ul class="guide-links">
+        <li><a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/programming.md">Programming guide ↗</a></li>
+        <li><a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/projections.md">Source views &amp; Pulse ↗</a></li>
+        <li><a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/motions.md">Motions &amp; text objects ↗</a></li>
+        <li><a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/drawing.md">Vector drawings ↗</a></li>
+        <li><a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/layout.md">Window layout ↗</a></li>
+        <li><a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/modules.md">Shared modules ↗</a></li>
+        <li><a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/storage.md">Plugin storage ↗</a></li>
+        <li><a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/sharing.md">Offline bundles ↗</a></li>
+      </ul>
     </section>
     <section id="programming">
       <h2>Program the editor</h2>
-      <p>Run <code>zeile --scene board</code> to open the Task Board. Choose <strong>Mark done</strong>, press <kbd>Esc</kbd> and undo with <kbd>u</kbd>. The board edits the Markdown checklist directly.</p>
-      <p>Open the buffer switcher with <kbd>Space b</kbd>. Run <code>:plugin-source buffers</code> to edit a copy. The <a href="https://github.com/niklas-heer/zeile/blob/v0.9.0/docs/programming.md">programming guide</a> shows how to replace the switcher or any of 13 other tools.</p>
-      <p>To try the editing commands, select a few lines and run <code>:plugin-mode editing</code>. Press <kbd>s</kbd> to sort and remove duplicates, or <kbd>p</kbd> to wrap each selection in parentheses. Press <kbd>Esc</kbd> to return to your usual keys.</p>
+      <p>Run <code>zeile --scene pulse</code> to turn a plain text tracker into clickable weekday cards. Click <strong>Mon</strong> on the first card, then choose <strong>Show source</strong>. One digit changed from <code>1</code> to <code>0</code> in <code>week.pulse</code>. Press <kbd>u</kbd> in the Helix keymap to undo it. Pulse defines the file type, highlights lines, draws the cards, and saves a weekly goal in <a href="https://github.com/niklas-heer/zeile/tree/v0.10.0/examples/pulse">one Morrow plugin</a>.</p>
+      <a href="/assets/v010/pulse.webp"><img loading="lazy" width="1920" height="1200" src="/assets/v010/pulse.webp" alt="Pulse habit tracker in Zeile showing clickable weekday cards projected over week.pulse"></a>
+      <h3>Runnable scenes</h3>
+      <table>
+        <thead><tr><th>Command</th><th>What it shows</th></tr></thead>
+        <tbody>
+          <tr><td><code>zeile --scene pulse</code></td><td>Interactive controls projected over plain text (<a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/projections.md">source views</a>, <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/storage.md">storage</a>).</td></tr>
+          <tr><td><code>zeile --scene structural</code></td><td>Custom motions, text objects, and Unicode-safe multi-cursor edits (<a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/motions.md">motions guide</a>).</td></tr>
+          <tr><td><code>zeile --scene drawing</code></td><td>Theme-aware GPU bar charts, diagrams, and sketch pad (<a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/drawing.md">drawing guide</a>).</td></tr>
+          <tr><td><code>zeile --scene layout</code></td><td>Left sidebar, top status bar, and bottom tabs configured in <code>config.mr</code> (<a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/layout.md">layout guide</a>).</td></tr>
+          <tr><td><code>zeile --scene board</code></td><td>Three-column Task Board backed by a Markdown checklist (<a href="https://github.com/niklas-heer/zeile/tree/v0.10.0/examples/task_board">Task Board source</a>).</td></tr>
+        </tbody>
+      </table>
+      <h3>Replace any of 21 built-in tools</h3>
+      <p>Open the buffer switcher with <kbd>Space b</kbd> and run <code>:plugin-source buffers</code> to edit a copy. Check it with <kbd>Space h m</kbd>, choose <strong>Install a copy</strong>, then open <strong>Customize tools</strong> in the Inspector to pick your copy under <strong>Buffer switcher</strong>. You can replace 21 built-in tools this way or via <code>replacements</code> in <code>config.mr</code>, including <code>git_status</code>, <code>org_mode</code>, <code>vault_graph</code>, <code>agent_studio</code>, <code>terminal_panel</code>, <code>forge_reviews</code>, and <code>editing</code>. See the <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/programming.md">programming guide</a> for the full list, composable panel helpers (<code>editor.panel</code>, <code>editor.section</code>, <code>editor.row</code>), text prompts (<code>editor.TextPrompt</code>), and typed host helpers.</p>
+      <p>To try the editing commands, select text and run <code>:plugin-mode editing</code>. Press <kbd>s</kbd> to sort and remove duplicates, <kbd>p</kbd> to wrap each selection in parentheses, or <kbd>u</kbd>, <kbd>l</kbd>, and <kbd>t</kbd> for Unicode case changes. Press <kbd>Esc</kbd> to return to your usual keys.</p>
       <a href="/assets/v09/board.webp"><img loading="lazy" width="1920" height="1200" src="/assets/v09/board.webp" alt="Morrow task board with Markdown tasks grouped into three columns"></a>
       <p>Choose <strong>New Morrow plugin from template</strong> in the command palette. Click <strong>Record line count</strong> in the Inspector, then rename the button in the draft. The preview keeps your count across compatible edits. It can read the draft and show proposed changes without installing anything.</p>
       <a href="/assets/morrow/preview.webp"><img loading="lazy" width="1920" height="1200" src="/assets/morrow/preview.webp" alt="A Morrow draft beside its interactive sandbox and passing tests"></a>
@@ -191,14 +240,14 @@ zeile plugin test src/my_tool.mr --json</code></pre>
       <h2>Settings and themes</h2>
       <p>Press <kbd>Space ,</kbd> to open Settings. Search for a font, change the text size or toggle ligatures. Press <kbd>Space t t</kbd> to preview themes and <kbd>Esc</kbd> to go back to your original choice.</p>
       <a href="/assets/v08/settings.webp"><img loading="lazy" width="1920" height="1200" src="/assets/v08/settings.webp" alt="Settings with font and ligature previews"></a>
-      <p>To edit settings in a file, run <code>zeile init config</code> once or press <kbd>Space h c</kbd> to open the source. Zeile reads <code>~/.config/zeile/config.mr</code> on Linux and <code>~/Library/Application Support/zeile/config.mr</code> on macOS by default.</p>
+      <p>To edit settings in a file, run <code>zeile init config</code> once or press <kbd>Space h c</kbd> to open the source. Zeile reads <code>~/.config/zeile/config.mr</code> on Linux and <code>~/Library/Application Support/zeile/config.mr</code> on macOS by default. Set <code>layout: editor.EditorLayout(...)</code> to move the sidebar, toolbar, status line, and tab strips, or to open a plugin panel at startup. See the <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/layout.md">layout guide</a>.</p>
       <p>Keep <code>config()</code> pure. It returns settings and cannot call editor functions that read files or change a buffer. For the names of installed themes, run <code>zeile theme list --json</code>.</p>
       <a href="/assets/v08/light.webp"><img loading="lazy" width="1920" height="1200" src="/assets/v08/light.webp" alt="Rust source in the Zeile Light theme"></a>
     </section>
     <section id="troubleshooting">
       <h2>Troubleshooting</h2>
       <h3>The tour is missing</h3>
-      <p>Run <code>zeile --version</code>. These guides cover 0.9.0. If an earlier package is first on your PATH, run the executable you just downloaded directly. Reopen the Start Page with <kbd>Space h s</kbd>.</p>
+      <p>Run <code>zeile --version</code>. These guides cover 0.10.0 with Morrow 1.2.0. If an earlier package is first on your PATH, run the executable you just downloaded directly. Reopen the Start Page with <kbd>Space h s</kbd>.</p>
       <h3>A card shows its link or an error</h3>
       <p>Move the selection off the entire link line. Check that the view is Rich and the file is Markdown. Start Zeile in the project root and check the exact path and capitalization. Try a range such as <code>#L1</code> to distinguish a path problem from an ambiguous function name.</p>
       <h3>Zeile won’t start or a tool is missing</h3>

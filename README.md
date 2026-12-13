@@ -2,7 +2,15 @@
 
 **Zeile is a native Rust editor you can program in [Morrow](https://github.com/morrow-lang/morrow).** Start with a shortcut. Build a panel when you need more room. Give it a command, a mode and a place in the editor.
 
-[Design a plugin in your browser](https://zeile.nheer.com/#studio) · [What’s new in 0.9.0](docs/releases/v0.9.0.md) · [Downloads](https://github.com/niklas-heer/zeile/releases) · [Read the docs](https://zeile.nheer.com/docs/)
+[Design a plugin in your browser](https://zeile.nheer.com/#studio) · [What’s new in 0.10.0](docs/releases/v0.10.0.md) · [Downloads](https://github.com/niklas-heer/zeile/releases) · [Read the docs](https://zeile.nheer.com/docs/)
+
+## Give a file its own interface
+
+[![Three weekly trackers drawn from plain text with the Pulse plugin](site/public/assets/v010/pulse.webp)](examples/pulse/)
+
+Run `zeile --scene pulse`. Click Monday, then choose **Show source**. One digit changed in the file. Press `u` in the Helix keymap to undo it. [Pulse](examples/pulse/) defines the file type, highlights the text and renders the controls in Morrow.
+
+Try `zeile --scene structural` to [change how selections move](docs/motions.md), `zeile --scene drawing` to build [interactive charts](docs/drawing.md), or `zeile --scene layout` to [rearrange the window](docs/layout.md). Use [shared modules](docs/modules.md) across your tools and [package a plugin](docs/sharing.md) for someone else.
 
 ## One Markdown file, two ways to work
 
@@ -10,7 +18,7 @@
 
 This board is a [Morrow plugin](examples/task_board/src/task_board.mr). Click **Mark done** and it changes `- [ ]` to `- [x]` in the note. Close the board, undo the edit and the task reopens. The same plugin adds gutter marks, a status count and keys for moving between open tasks.
 
-Run the board in memory with Zeile 0.9.0. No project or plugin installation is needed.
+Run the board in memory with Zeile 0.10.0. No project or plugin installation is needed.
 
 ```sh
 zeile --scene board
@@ -18,17 +26,11 @@ zeile --scene board
 
 ## Change the editor while you use it
 
-Press `Space b` in the Helix keymap to switch files. Run `:plugin-source buffers` to see the [Morrow code](plugins/buffers.mr) that decides which files appear first. Change a label, preview it and choose **Install a copy**. On `main`, open **Customize tools** in the Inspector and choose your copy under **Buffer switcher**. In v0.9.0, [set the default in `config.mr`](docs/programming.md#make-the-buffer-switcher-yours).
+Press `Space b` in the Helix keymap to switch files. Run `:plugin-source buffers` to see the [Morrow code](plugins/buffers.mr) that decides which files appear first. Change a label, preview it and choose **Install a copy**. Open **Customize tools** in the Inspector and choose your copy under **Buffer switcher**. You can also [set the default in `config.mr`](docs/programming.md#make-the-buffer-switcher-yours).
 
 Select text and run `:plugin-mode editing`. Press `p` to wrap each selection in parentheses or `s` to sort selected lines and remove duplicates. Press `Esc` and undo with `u`. All [ten editing commands](plugins/editing.mr) use the same public interface available to your plugins.
 
-The [programming guide](docs/programming.md) covers native controls, plugin commands and 21 tools you can replace on `main`. Or [design a panel in the browser](https://zeile.nheer.com/#studio), choose **Save .mr** and open the file in Zeile.
-
-## Give a file its own interface
-
-With a [build from main](#install), run `zeile --scene pulse`. Click Monday, then choose **Show source**. One digit changed in the file. Press `u` in the Helix keymap to undo it. [Pulse](examples/pulse/) defines the file type, highlights the text and renders the controls in Morrow.
-
-Try `zeile --scene structural` to [change how selections move](docs/motions.md), `zeile --scene drawing` to build [interactive charts](docs/drawing.md), or `zeile --scene layout` to [rearrange the window](docs/layout.md). Use [shared modules](docs/modules.md) across your tools and [package a plugin](docs/sharing.md) for someone else.
+The [programming guide](docs/programming.md) covers native controls, plugin commands and 21 tools you can replace. Or [design a panel in the browser](https://zeile.nheer.com/#studio), choose **Save .mr** and open the file in Zeile.
 
 ## Keep code examples up to date
 
@@ -48,9 +50,9 @@ Link functions in Rust, Python, JavaScript, Go, C, Bash and Morrow. For methods 
 
 | Platform | How to get Zeile |
 | --- | --- |
-| Linux x86-64, glibc 2.39+ | Look for `zeile-v0.9.0-x86_64-unknown-linux-gnu.tar.gz` and `SHA256SUMS` under [Releases](https://github.com/niklas-heer/zeile/releases). Run `sha256sum -c SHA256SUMS` before extracting. |
+| Linux x86-64, glibc 2.39+ | [Download the archive](https://github.com/niklas-heer/zeile/releases/download/v0.10.0/zeile-v0.10.0-x86_64-unknown-linux-gnu.tar.gz) and [SHA256SUMS](https://github.com/niklas-heer/zeile/releases/download/v0.10.0/SHA256SUMS). Run `sha256sum --ignore-missing -c SHA256SUMS` before extracting. |
 | Arch Linux and Omarchy | Enable the signed [nheer repository](https://github.com/niklas-heer/arch-repo#quick-start), then run `sudo pacman -S nheer/zeile`. Packages may follow the GitHub release. |
-| macOS on Apple Silicon | Build v0.9.0 from source. For the earlier signed and notarized app, run `brew install --cask niklas-heer/tap/zeile`. |
+| macOS 14+ on Apple Silicon | [Download the signed and notarized app](https://github.com/niklas-heer/zeile/releases/download/v0.10.0/Zeile-0.10.0-1.zip) or [the command-line archive](https://github.com/niklas-heer/zeile/releases/download/v0.10.0/zeile-v0.10.0-aarch64-apple-darwin.tar.gz). [Verify the checksum](docs/releases/v0.10.0.md#install-or-upgrade) before opening it. |
 
 To build the current source, install Git, rustup and a C/C++ toolchain. The repository pins Rust 1.100.1. See the [build guide](https://zeile.nheer.com/docs/#source) for platform dependencies.
 

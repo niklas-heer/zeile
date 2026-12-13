@@ -2,7 +2,7 @@
 
 The Cloudflare Worker `zeile-site` serves [zeile.nheer.com](https://zeile.nheer.com) directly from [public](public/). The [Wrangler configuration](wrangler.jsonc) binds only that hostname. The site has no build step, external fonts or API credentials.
 
-## Prepare a Linux release
+## Prepare the archives
 
 From the repository root, update the workspace version, Cargo.lock, README, homepage and docs together. Check the real versions of the Arch and Homebrew packages before describing their availability. The macOS app has a separate [signing and notarization script](../scripts/release) that runs on a Mac.
 
@@ -37,7 +37,9 @@ Cloudflare serves files under `/assets/` with a one-year immutable cache policy.
 
 ## Publish the release and site
 
-Tag the checked commit with an annotated version tag. Push the branch and tag together, then publish the archive and SHA256SUMS on the corresponding GitHub release. Download both files again and run `sha256sum -c SHA256SUMS` before updating the site.
+Use a GitHub draft to assemble all three archives from the same commit. On Apple Silicon, run `ZEILE_BUILD=1 scripts/release --notarize` from a clean checkout. Check the stapled app and the standalone CLI, then upload the zip and tarball to the draft. A signed dry run alone is insufficient for publication.
+
+Download the Mac files from the draft, compare their SHA-256 digests with the Mac build and combine them with the Linux digest in `SHA256SUMS`. Upload that file and the Linux tarball. Check the draft contents against the build outputs before pushing the annotated version tag and publishing. Download all four files again into an empty folder and run `sha256sum -c SHA256SUMS` before updating the site.
 
 From this directory, review the hostname and authenticate Wrangler with the account that manages the zone. The second command publishes to production.
 
@@ -46,7 +48,7 @@ npx --yes wrangler@4.173.1 deploy --dry-run
 npx --yes wrangler@4.173.1 deploy
 ```
 
-Check the homepage, `/docs/`, both download links and a missing URL. Test the retry limit, gallery and guide search on a phone and desktop. If a deployment fails those checks, inspect `wrangler deployments list` and use `wrangler rollback` with the previous good version ID.
+Check the homepage, `/docs/`, all three downloads and the checksums and a missing URL. Test the retry limit, gallery and guide search on a phone and desktop. If a deployment fails those checks, inspect `wrangler deployments list` and use `wrangler rollback` with the previous good version ID.
 
 ## Use another project subdomain
 

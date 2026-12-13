@@ -219,6 +219,55 @@ function pluginStudio() {
   render('');
 }
 
+function pulseDemo() {
+  const days = [1, 1, 1, 0, 1, 0, 0];
+  const names = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  const history = [];
+  const buttons = [...document.querySelectorAll('[data-pulse-day]')];
+  const digits = [...document.querySelectorAll('[data-pulse-digit]')];
+  const undoBtn = byId('pulse-undo');
+  const countEl = byId('pulse-count');
+  const msgEl = byId('pulse-msg');
+
+  function render(changedIndex, message) {
+    let done = 0;
+    for (let i = 0; i < days.length; i += 1) {
+      const on = days[i] === 1;
+      if (on) done += 1;
+      buttons[i].setAttribute('aria-pressed', String(on));
+      digits[i].textContent = String(days[i]);
+    }
+    countEl.textContent = done + ' / 7 done';
+    undoBtn.disabled = history.length === 0;
+    if (message) msgEl.textContent = message;
+    if (changedIndex >= 0) flash([digits[changedIndex]]);
+  }
+
+  buttons.forEach((btn, index) => {
+    btn.onclick = () => {
+      const prev = days[index];
+      const next = prev ? 0 : 1;
+      history.push({index, prev});
+      days[index] = next;
+      render(index, names[index] + ' changed from ' + prev + ' to ' + next + ' in week.pulse. Press Undo to restore it.');
+    };
+  });
+
+  undoBtn.onclick = () => {
+    const step = history.pop();
+    if (!step) return;
+    days[step.index] = step.prev;
+    render(step.index, 'Undid ' + names[step.index] + ' edit (' + step.prev + ' restored in week.pulse).');
+  };
+
+  byId('pulse-demo').addEventListener('keydown', event => {
+    if (event.key === 'u' && !event.ctrlKey && !event.metaKey && !event.altKey && !event.repeat) {
+      undoBtn.click();
+    }
+  });
+  render(-1, '');
+}
+
 function liveExample() {
   const number = byId('limit');
   function change(delta) {
@@ -283,8 +332,14 @@ function gallery() {
       if (choices.includes(event.target)) choices[current].focus();
     };
   }
-  const morrowIndex = choices.findIndex(button => button.id === 'morrow');
-  show(location.hash === '#morrow' && morrowIndex >= 0 ? morrowIndex : 0);
+  function linkedShot() {
+    return choices.findIndex(button => button.id && '#' + button.id === location.hash);
+  }
+  show(Math.max(0, linkedShot()));
+  window.addEventListener('hashchange', () => {
+    const index = linkedShot();
+    if (index >= 0) show(index);
+  });
 }
 
 function guides() {
@@ -323,6 +378,7 @@ function guides() {
 }
 
 if (byId('studio')) pluginStudio();
+if (byId('pulse-demo')) pulseDemo();
 if (byId('limit')) liveExample();
 if (byId('shot')) gallery();
 if (byId('search')) guides();

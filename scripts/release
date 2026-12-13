@@ -39,6 +39,14 @@ plist="$app/Contents/Info.plist"
   exit 65
 }
 version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
+[[ "$(lipo -archs "$app/Contents/MacOS/zeile")" == arm64 ]] || {
+  echo 'The Apple Silicon release needs an arm64 build.' >&2
+  exit 65
+}
+[[ "$("$app/Contents/MacOS/zeile" --version)" == "zeile $version" ]] || {
+  echo 'The executable version does not match the bundle.' >&2
+  exit 65
+}
 artifact="$artifacts/Zeile-$version-$build.zip"
 tarball="$artifacts/zeile-v$version-aarch64-apple-darwin.tar.gz"
 
@@ -50,7 +58,9 @@ trap 'rm -rf "$temporary"' EXIT
 cli_dir="$temporary/zeile-v$version-aarch64-apple-darwin"
 mkdir -p "$cli_dir"
 cp "$app/Contents/MacOS/zeile" "$cli_dir/zeile"
-cp LICENSE README.md "$cli_dir/"
+cp LICENSE "$cli_dir/"
+cp "docs/releases/v$version.md" "$cli_dir/README.md"
+scripts/install-examples "$cli_dir"
 codesign --force --sign "$identity" --options runtime --timestamp \
   --identifier com.niklasheer.zeile "$cli_dir/zeile"
 codesign --verify --strict "$cli_dir/zeile"
@@ -74,7 +84,7 @@ mkdir -p "$artifacts"
 rm -f "$artifact" "$artifact.sha256" "$tarball" "$tarball.sha256"
 ditto -c -k --sequesterRsrc --keepParent "$app" "$artifact"
 
-tar -C "$temporary" -czf "$tarball" "zeile-v$version-aarch64-apple-darwin"
+COPYFILE_DISABLE=1 tar -C "$temporary" -czf "$tarball" "zeile-v$version-aarch64-apple-darwin"
 
 (cd "$artifacts" && shasum -a 256 "$(basename "$artifact")" > "$(basename "$artifact").sha256")
 (cd "$artifacts" && shasum -a 256 "$(basename "$tarball")" > "$(basename "$tarball").sha256")

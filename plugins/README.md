@@ -4,7 +4,7 @@ Zeile’s [Morrow](https://github.com/morrow-lang/morrow) plugins share the publ
 
 Rust handles native rendering, approvals and document transactions. Some built-in tools also have dedicated Rust views and actions.
 
-On `main`, try [source views and language support](../docs/projections.md), [custom motions](../docs/motions.md), [vector graphics](../docs/drawing.md) or [window layouts](../docs/layout.md). [Shared modules](../docs/modules.md) reuse code across plugins. [Plugin storage](../docs/storage.md) keeps project preferences. The [sharing guide](../docs/sharing.md) covers offline bundles.
+Try [source views and language support](../docs/projections.md), [custom motions](../docs/motions.md), [vector graphics](../docs/drawing.md) or [window layouts](../docs/layout.md). [Shared modules](../docs/modules.md) reuse code across plugins. [Plugin storage](../docs/storage.md) keeps project preferences. The [sharing guide](../docs/sharing.md) covers offline bundles.
 
 ## Built-in plugins
 
@@ -37,14 +37,45 @@ Two more files live here and are not plugins:
 
 Every plugin exports `init`, `update` and `view`. An optional pure `extensions()` export declares commands, hooks and a key layer.
 
+Save this plugin as `navigate.mr` and run `zeile plugin test navigate.mr`. Its button jumps to the first line of the active file. The test checks the action with a mock file.
+
 ```morrow
-pub pure fn init() -> editor.StateEnvelope ensures result.version == 1
+import editor
+
+pub pure fn init() -> editor.StateEnvelope {
+    editor.StateEnvelope()
+}
+
 pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
-    editor.jump_to,
-]
-    ensures result.version == 1
-pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.buffer_path]
-    ensures !result.title.is_empty()
+    editor.buffer_path, editor.jump_to,
+] {
+    if let editor.Event::Action(a) = ev {
+        if a.name == "top" {
+            let _ = editor.jump_to(editor.buffer_path(), 0)
+        }
+    }
+    state
+}
+
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    let top = editor.UiNode(
+        id: "top", kind: editor.NodeKind::Button, text: "Go to first line",
+        action: Some(editor.Action(name: "top")),
+    )
+    editor.PluginView(title: "Navigate", panel: editor.UiDocument(roots: [0], nodes: [top]))
+}
+
+test "the button goes to the first line of this file" {
+    mock editor.buffer_path = || "notes.md"
+    mock editor.jump_to = |path, line| {
+        assert_eq(path, "notes.md")
+        assert_eq(line, 0)
+        true
+    }
+    let action = editor.Action(name: "top")
+    assert_eq(view(init()).panel.nodes[0].action, Some(action))
+    assert_eq(update(init(), editor.Event::Action(action)), init())
+}
 ```
 
 The `pure` and `uses [...]` parts are optional, but every built-in plugin writes them.
@@ -55,8 +86,7 @@ clicked action, a finished background job) and returns the next state. `view` tu
 state into what you see: a panel of typed nodes such as `Section`, `ListItem`, `Button`,
 and `Badge`, plus a plain text buffer with the same content for keyboard use.
 
-The state is a JSON string that Zeile keeps between runs. A plugin has no other memory,
-so the same state and the same editor answers always give the same view.
+Zeile keeps the state as JSON between events. To remember a preference across launches, ask for [project storage](../docs/storage.md).
 
 Morrow checks the types before a plugin runs. A plugin that misspells a field or passes
 a value of the wrong type does not compile, and Zeile never loads it.

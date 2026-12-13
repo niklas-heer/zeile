@@ -32,14 +32,14 @@
     <div class="wrap hero-stack">
       <div class="hero-head">
         <div class="hero-title">
-          <a class="release" href="https://github.com/niklas-heer/zeile/releases/tag/v0.9.0"><b>v0.9.0</b> See what’s new <span aria-hidden="true">→</span></a>
+          <a class="release" href="https://github.com/niklas-heer/zeile/releases/tag/v0.10.0"><b>v0.10.0</b> See what’s new <span aria-hidden="true">→</span></a>
           <h1>The editor you<br>can <em>program.</em></h1>
         </div>
         <div class="pitch hero-copy">
-          <p>Zeile is a native Rust editor built around <a href="https://github.com/morrow-lang/morrow">Morrow</a>. Change how the buffer switcher works. Write a command that edits every selection. Build a native panel like the Task Board below.</p>
+          <p>Zeile is a native Rust editor built around <a href="https://github.com/morrow-lang/morrow">Morrow 1.2.0</a>. Replace 21 built-in tools, write Unicode motions and commands, or turn plain text into interactive controls like <a href="#pulse">Pulse</a> below.</p>
           <div class="actions">
             <a class="btn primary" href="#install"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>Get Zeile</a>
-            <a class="btn" href="https://github.com/niklas-heer/zeile/blob/v0.9.0/docs/programming.md">Programming guide <span aria-hidden="true">↗</span></a>
+            <a class="btn" href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/programming.md">Programming guide <span aria-hidden="true">↗</span></a>
           </div>
           <div class="meta">Open source <i>·</i> MIT license <i>·</i> Linux &amp; macOS</div>
         </div>
@@ -324,9 +324,9 @@
         <div class="studio-foot">
           <p>The browser preview uses sample diagnostics. In Zeile, <code>ship_check.mr</code> reads live workspace diagnostics and registers a status surface and palette command.</p>
           <div class="studio-links">
-            <a href="https://github.com/niklas-heer/zeile/blob/v0.9.0/docs/programming.md">Programming guide ↗</a>
-            <a href="https://github.com/niklas-heer/zeile/blob/v0.9.0/plugins/editor.mr">editor.mr ↗</a>
-            <a href="https://github.com/niklas-heer/zeile/tree/v0.9.0/plugins">Built-in plugins ↗</a>
+            <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/programming.md">Programming guide ↗</a>
+            <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/editor.mr">editor.mr ↗</a>
+            <a href="https://github.com/niklas-heer/zeile/tree/v0.10.0/plugins">Built-in plugins ↗</a>
           </div>
         </div>
       </div>
@@ -335,40 +335,104 @@
 
   <div class="keyline"><div class="wrap"><span>Choose your keymap</span><ul><li>Helix</li><li>Neovim</li><li>Emacs</li><li>Doom Emacs</li><li>VS Code</li><li>Zed</li></ul></div></div>
 
-  <section id="board" class="wrap notes-demo board-showcase">
-    <div class="pitch">
-      <div class="kicker">New in v0.9.0 · Task Board</div>
-      <h2>This board is a Morrow plugin.</h2>
-      <p>Click <strong>Mark done</strong> and the plugin checks a box in your Markdown file. Undo it in the editor and the task reopens. The same plugin adds palette commands, live status and gutter marks, and its own keyboard mode. Run <code>zeile --scene board</code> to try it right away.</p>
-      <div class="actions">
-        <a class="btn" href="https://github.com/niklas-heer/zeile/blob/v0.9.0/docs/programming.md">Programming guide <span aria-hidden="true">↗</span></a>
-        <a class="more" href="https://github.com/niklas-heer/zeile/tree/v0.9.0/examples/task_board">Task Board source ↗</a>
+  <section id="pulse" class="wrap pulse-showcase">
+    <div class="notes-demo">
+      <div class="pitch">
+        <div class="kicker">New in v0.10.0 · Pulse</div>
+        <h2>Give any text file its own controls.</h2>
+        <p>Run <code>zeile --scene pulse</code> and click <strong>Mon</strong> on the first card. Choose <strong>Show source</strong> to see which digit in <code>week.pulse</code> changed from <code>1</code> to <code>0</code>. Press <kbd>u</kbd> in the Helix keymap to undo it. Pulse draws the controls in Morrow. Install the plugin to save a weekly goal for each project.</p>
+        <div class="actions">
+          <a class="btn" href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/projections.md">Source views guide <span aria-hidden="true">↗</span></a>
+          <a class="more" href="https://github.com/niklas-heer/zeile/tree/v0.10.0/examples/pulse">Pulse source ↗</a>
+          <a class="more" href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/storage.md">Plugin storage ↗</a>
+        </div>
+      </div>
+      <div class="pulse-visual">
+        <a class="board-shot" href="/assets/v010/pulse.webp"><img src="/assets/v010/pulse.webp" width="1920" height="1200" loading="lazy" alt="Pulse habit tracker in Zeile showing clickable weekday cards projected over week.pulse"></a>
+        <div id="pulse-demo" class="pulse-widget" role="region" aria-label="Interactive Pulse day toggle and undo example">
+          <div class="pulse-card">
+            <div class="pulse-head">
+              <div>
+                <strong>Morning pages</strong>
+                <span id="pulse-count">4 / 7 done</span>
+              </div>
+              <button type="button" id="pulse-undo" class="mini-btn" aria-keyshortcuts="u" disabled>Undo (u)</button>
+            </div>
+            <div class="pulse-days" role="group" aria-label="Toggle weekdays for Morning pages">
+              <button type="button" data-pulse-day="0" aria-pressed="true">Mon</button>
+              <button type="button" data-pulse-day="1" aria-pressed="true">Tue</button>
+              <button type="button" data-pulse-day="2" aria-pressed="true">Wed</button>
+              <button type="button" data-pulse-day="3" aria-pressed="false">Thu</button>
+              <button type="button" data-pulse-day="4" aria-pressed="true">Fri</button>
+              <button type="button" data-pulse-day="5" aria-pressed="false">Sat</button>
+              <button type="button" data-pulse-day="6" aria-pressed="false">Sun</button>
+            </div>
+          </div>
+          <div class="pulse-source">
+            <div class="pulse-src-line">
+              <span class="pulse-file">week.pulse</span>
+              <code>track <span class="pulse-bits"><span data-pulse-digit="0">1</span><span data-pulse-digit="1">1</span><span data-pulse-digit="2">1</span><span data-pulse-digit="3">0</span><span data-pulse-digit="4">1</span><span data-pulse-digit="5">0</span><span data-pulse-digit="6">0</span></span>  Morning pages</code>
+            </div>
+            <div id="pulse-msg" class="pulse-msg" aria-live="polite">Click a day to edit the digit in week.pulse, then try Undo.</div>
+          </div>
+        </div>
       </div>
     </div>
-    <a class="board-shot" href="/assets/v09/board.webp"><img src="/assets/v09/board.webp" width="1920" height="1200" loading="lazy" alt="Task Board showing three columns of tasks from release.md"></a>
+
+    <div class="scene-grid" aria-label="Three more new scenes in v0.10.0">
+      <div class="scene-card">
+        <code class="scene-cmd">zeile --scene structural</code>
+        <h3>Motions and text objects</h3>
+        <p>Write custom motions, bracket selection, and Unicode-safe multi-cursor edits with Morrow 1.2.0 primitives.</p>
+        <div class="scene-links">
+          <a class="more" href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/motions.md">Motions guide ↗</a>
+          <a class="more" href="https://github.com/niklas-heer/zeile/tree/v0.10.0/examples/structural_editing">Source ↗</a>
+        </div>
+      </div>
+      <div class="scene-card">
+        <code class="scene-cmd">zeile --scene drawing</code>
+        <h3>Vector drawings</h3>
+        <p>Render interactive GPU charts, architecture diagrams, and sketch pads that follow your editor theme.</p>
+        <div class="scene-links">
+          <a class="more" href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/drawing.md">Drawing guide ↗</a>
+          <a class="more" href="https://github.com/niklas-heer/zeile/tree/v0.10.0/examples/drawing">Source ↗</a>
+        </div>
+      </div>
+      <div class="scene-card">
+        <code class="scene-cmd">zeile --scene layout</code>
+        <h3>Window layout</h3>
+        <p>Dock the sidebar on the left, move tabs or the toolbar to the bottom, and open a plugin panel at startup.</p>
+        <div class="scene-links">
+          <a class="more" href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/layout.md">Layout guide ↗</a>
+          <a class="more" href="/docs/#programming">All scenes →</a>
+        </div>
+      </div>
+    </div>
   </section>
 
   <section id="programmable" class="wrap section">
-    <div class="kicker">Built on Morrow</div>
+    <div class="kicker">Built on Morrow 1.2.0</div>
     <h2>What can you build with Morrow?</h2>
     <div class="pillars">
       <div class="pillar">
-        <h3>Extend the whole editor</h3>
-        <p>Add palette commands, custom modes, hooks, live surfaces and native panels. Replace built-in screens or open the source for Task Board, Outline and Org agenda.</p>
+        <h3>Replace 21 built-in tools</h3>
+        <p>Swap the buffer switcher, file tree, Git status, terminal panel, or 17 other tools in the Inspector. Add commands, text prompts, vector drawings, and custom file views.</p>
       </div>
       <div class="pillar">
         <h3>Permissions checked upfront</h3>
-        <p>Plugins cannot open files or touch the network on their own. Zeile inspects every reachable <code>editor.*</code> call before running and asks before granting new permissions.</p>
+        <p>Plugins cannot open files or reach the network on their own. Zeile inspects every reachable <code>editor.*</code> call, including shared modules and per-project storage, before running.</p>
       </div>
       <div class="pillar">
-        <h3>Preview and test before installing</h3>
-        <p>Open a Morrow plugin and press <kbd>Space h m</kbd> for a live sandbox preview in the Inspector. Write <code>mock</code> tests beside your plugin and run <code>zeile plugin test</code>.</p>
+        <h3>Preview, test, and pack</h3>
+        <p>Press <kbd>Space h m</kbd> for a live sandbox preview, run mock tests with <code>zeile plugin test</code>, and share single-file offline bundles with <code>zeile plugin pack</code>.</p>
       </div>
     </div>
     <div class="pillar-links">
-      <a class="more" href="https://github.com/niklas-heer/zeile/blob/v0.9.0/docs/programming.md">Programming guide ↗</a>
+      <a class="more" href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/programming.md">Programming guide ↗</a>
       <a class="more" href="/docs/#plugins">Plugin guide →</a>
-      <a class="more" href="https://github.com/niklas-heer/zeile/blob/v0.9.0/plugins/README.md">Read the plugin source ↗</a>
+      <a class="more" href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/modules.md">Shared modules ↗</a>
+      <a class="more" href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/sharing.md">Offline bundles ↗</a>
+      <a class="more" href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/README.md">Built-in plugins ↗</a>
     </div>
   </section>
 
@@ -378,9 +442,10 @@
       <h2>From your first plugin to the review.</h2>
       <div id="workbench" class="gallery">
         <div class="choices" aria-label="Editor screenshots" role="group">
-          <button id="morrow" data-shot="morrow" data-image="/assets/morrow/preview.webp" data-guide="plugins" aria-pressed="true"><b>Morrow plugins</b><span>Check a plugin as you write it. Read its permission requests and run tests against mocks before you install it.</span></button>
+          <button id="morrow" data-shot="morrow" data-image="/assets/morrow/preview.webp" data-guide="plugins" aria-pressed="true"><b>Morrow plugins</b><span>Check a plugin as you write it, review its permissions, and run mock tests before installing or packing a bundle.</span></button>
+          <button id="board" data-shot="board" data-image="/assets/v09/board.webp" data-guide="programming" aria-pressed="false"><b>Task Board</b><span>Turn a Markdown checklist into a board with <code>zeile --scene board</code>. Move a task to Done and its checkbox changes in the file.</span></button>
           <button data-shot="live_notes" data-guide="live-notes" aria-pressed="false"><b>Live notes</b><span>Follow a function from your notes into a split. Edit it once and every linked example follows.</span></button>
-          <button data-shot="compact" data-guide="editing" aria-pressed="false"><b>Code editor</b><span>Keep the current symbol beside your tabs. Reopen a project with your splits, selections and scroll positions intact.</span></button>
+          <button data-shot="compact" data-guide="editing" aria-pressed="false"><b>Code editor</b><span>Keep the current symbol beside your tabs. Edit with Unicode-safe casing and motions, and restore splits and selections on reopen.</span></button>
           <button data-shot="git_workbench" data-guide="git" aria-pressed="false"><b>Git workbench</b><span>Stage just the hunks you want, check the diff and write a commit. Review pull requests in the same window.</span></button>
           <button data-shot="compare" data-guide="agents" aria-pressed="false"><b>Agent comparisons</b><span>Give two agents the same problem. Compare their replies, errors and changed files side by side.</span></button>
           <button data-shot="org" data-guide="planning" aria-pressed="false"><b>Org agenda</b><span>Fold a project outline, cycle task states and check upcoming deadlines across your Org files.</span></button>
@@ -388,7 +453,7 @@
         <figure>
           <p id="description"></p>
           <a id="zoom" href="/assets/morrow/preview.webp" aria-label="Enlarge screenshot"><img id="shot" width="1920" height="1200" src="/assets/morrow/preview.webp" loading="lazy" alt="Morrow plugins in Zeile"><span aria-hidden="true">⤢</span></a>
-          <figcaption><a id="guide" href="/docs/#plugins">Morrow plugins guide →</a><div><button id="prev" aria-label="Previous screenshot">←</button><span id="position" aria-live="polite">01 / 06</span><button id="next" aria-label="Next screenshot">→</button></div></figcaption>
+          <figcaption><a id="guide" href="/docs/#plugins">Morrow plugins guide →</a><div><button id="prev" aria-label="Previous screenshot">←</button><span id="position" aria-live="polite">01 / 07</span><button id="next" aria-label="Next screenshot">→</button></div></figcaption>
         </figure>
       </div>
     </div>
@@ -429,24 +494,30 @@
 
   <section class="band" id="install"><div class="wrap section install">
     <div>
-      <div class="kicker">Get Zeile · v0.9.0</div>
+      <div class="kicker">Get Zeile · v0.10.0</div>
       <h2>Try it on your machine.</h2>
-      <p>Run <code>zeile --scene board</code> to try the Task Board, or <code>zeile init plugin my_tool</code> to scaffold a plugin with live surfaces and tests.</p>
-      <a class="more" href="/docs/#installing">Installation guide →</a>
+      <p>Run <code>zeile --scene pulse</code> to try Pulse, or <code>zeile init plugin my_tool</code> to create a plugin with a status button and tests.</p>
+      <a class="more" href="/docs/#installing">Installation and checksum guide →</a>
     </div>
     <div class="download">
       <h3>Linux <span>x86-64</span></h3>
-      <p>For Intel and AMD systems with glibc 2.39 or newer.</p>
-      <a class="btn primary" href="https://github.com/niklas-heer/zeile/releases/download/v0.9.0/zeile-v0.9.0-x86_64-unknown-linux-gnu.tar.gz">Download .tar.gz <span aria-hidden="true">↓</span></a>
-      <a class="more" href="https://github.com/niklas-heer/zeile/releases/download/v0.9.0/SHA256SUMS">SHA256SUMS</a>
-      <hr>
-      <h3>Arch Linux &amp; Omarchy</h3>
-      <p>With the <a href="https://github.com/niklas-heer/arch-repo#quick-start">nheer repository</a> enabled. Package updates may follow the release.</p>
-      <pre><code>sudo pacman -S nheer/zeile</code></pre>
+      <p>For Intel and AMD systems with glibc 2.39 or newer. Includes the offline guides and four runnable example plugins.</p>
+      <div class="download-actions">
+        <a class="btn primary" href="https://github.com/niklas-heer/zeile/releases/download/v0.10.0/zeile-v0.10.0-x86_64-unknown-linux-gnu.tar.gz">Download .tar.gz <span aria-hidden="true">↓</span></a>
+        <a class="more" href="https://github.com/niklas-heer/zeile/releases/download/v0.10.0/SHA256SUMS">SHA256SUMS</a>
+      </div>
       <hr>
       <h3>macOS <span>Apple Silicon</span></h3>
-      <p>For v0.9.0, <a href="/docs/#source">build from source</a>. The signed Homebrew cask installs an earlier release.</p>
-      <pre><code>brew install --cask niklas-heer/tap/zeile</code></pre>
+      <p>Signed and notarized app bundle and standalone CLI for macOS 14 or later. The Homebrew cask may still serve an earlier release until updated.</p>
+      <div class="download-actions">
+        <a class="btn primary" href="https://github.com/niklas-heer/zeile/releases/download/v0.10.0/Zeile-0.10.0-1.zip">Download App (.zip) <span aria-hidden="true">↓</span></a>
+        <a class="btn" href="https://github.com/niklas-heer/zeile/releases/download/v0.10.0/zeile-v0.10.0-aarch64-apple-darwin.tar.gz">CLI (.tar.gz) <span aria-hidden="true">↓</span></a>
+        <a class="more" href="https://github.com/niklas-heer/zeile/releases/download/v0.10.0/SHA256SUMS">SHA256SUMS</a>
+      </div>
+      <hr>
+      <h3>Arch Linux &amp; Omarchy</h3>
+      <p>With the <a href="https://github.com/niklas-heer/arch-repo#quick-start">nheer repository</a> enabled. Check <code>pacman -Si nheer/zeile</code>; package updates can follow the GitHub release.</p>
+      <pre><code>sudo pacman -S nheer/zeile</code></pre>
     </div>
   </div></section>
 </main>

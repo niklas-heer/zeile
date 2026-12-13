@@ -10,7 +10,7 @@ The shapes follow your theme. You can also use the keyboard to activate controls
 
 ## Install
 
-From the repository root or the extracted Linux package, install the example with the CLI.
+From the repository root or the extracted command-line package, install the example with the CLI.
 
 ```sh
 zeile plugin install ./examples/drawing

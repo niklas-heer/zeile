@@ -2,7 +2,7 @@
 
 Pulse turns lines in a weekly tracker into buttons you can click. The seven digits after `track` stand for Monday through Sunday. A `1` means done.
 
-Run `zeile --scene pulse` with a build from `main`. Click **Mon** on the first card. Choose **Edit source** to rename the habit. Move the cursor off that line and the card returns. Choose **Show source** to see every line.
+Run `zeile --scene pulse` in Zeile 0.10.0. Click **Mon** on the first card. Choose **Edit source** to rename the habit. Move the cursor off that line and the card returns. Choose **Show source** to see every line.
 
 ## Use it in your project
 

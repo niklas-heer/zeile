@@ -105,7 +105,7 @@ Open the bundle in a text editor to review its JSON. This abbreviated example sh
 {
   "format": "zeile-plugin-bundle",
   "format_version": 1,
-  "zeile_version": "0.9.0",
+  "zeile_version": "0.10.0",
   "manifest": {
     "name": "task_board",
     "kind": "plugin",

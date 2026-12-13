@@ -14,6 +14,9 @@ TAG = f"v{VERSION}"
 ARCHIVE = f"zeile-{TAG}-x86_64-unknown-linux-gnu.tar.gz"
 
 
+DOWNLOADS = (ARCHIVE, f"Zeile-{VERSION}-1.zip", f"zeile-{TAG}-aarch64-apple-darwin.tar.gz", "SHA256SUMS")
+
+
 class Page(HTMLParser):
     def __init__(self, path):
         super().__init__()
@@ -57,7 +60,11 @@ for path, page in pages.items():
         check_link(str(path.relative_to(PUBLIC)), target)
 for target in re.findall(r"url\(([^)]+)\)", (PUBLIC / "style.css").read_text()):
     check_link("style.css", target)
-guides = ["README.md", f"docs/releases/{TAG}.md", "docs/programming.md", "examples/task_board/README.md", "plugins/README.md"]
+guides = [
+    "README.md", f"docs/releases/{TAG}.md", "plugins/README.md",
+    *[str(p.relative_to(ROOT)) for p in (ROOT / "docs").glob("*.md")],
+    *[str(p.relative_to(ROOT)) for p in (ROOT / "examples").glob("*/README.md")],
+]
 for filename in guides:
     source = ROOT / filename
     for target in re.findall(r"\]\(([^)]+)\)", source.read_text()):
@@ -67,7 +74,9 @@ for filename in guides:
             assert (source.parent / local).exists(), f"{filename} links to missing {target}"
 for filename in ["README.md", "site/public/index.html", "site/public/docs/index.html"]:
     content = (ROOT / filename).read_text()
-    assert ARCHIVE.removesuffix(".tar.gz") in content, f"Missing {ARCHIVE} in {filename}"
+    for asset in DOWNLOADS:
+        url = f"https://github.com/niklas-heer/zeile/releases/download/{TAG}/{asset}"
+        assert url in content, f"Missing {asset} in {filename}"
     for ref in re.findall(r"/releases/(?:tag|download)/(v[0-9.]+)", content):
         assert ref == TAG, f"Stale {ref} in {filename}"
 print(f"Verified {len(pages)} pages, {len(guides)} guides, assets and {TAG} release links.")

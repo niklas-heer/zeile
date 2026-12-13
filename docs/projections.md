@@ -1,6 +1,6 @@
 # Give a text file its own interface
 
-Run `zeile --scene pulse` with a build from `main`. Click Monday on the first card, then choose **Show source**. The first digit changed from `1` to `0`. Press `u` in the Helix keymap to undo it. The entire tracker lives in [one Morrow file](../examples/pulse/src/pulse.mr).
+Run `zeile --scene pulse` in Zeile 0.10.0. Click Monday on the first card, then choose **Show source**. The first digit changed from `1` to `0`. Press `u` in the Helix keymap to undo it. The entire tracker lives in [one Morrow file](../examples/pulse/src/pulse.mr).
 
 ```text
 week 14 – 20 December

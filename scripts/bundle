@@ -41,12 +41,12 @@ iconutil -c icns "$iconset" -o "$icns"
 
 app="$staging/Zeile.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/zeile "$app/Contents/MacOS/zeile"
+cp "${CARGO_TARGET_DIR:-target}/release/zeile" "$app/Contents/MacOS/zeile"
 sed -e "s/<string>VERSION</<string>$version</" -e "s/<string>BUILD</<string>$build</" \
   packaging/Info.plist > "$app/Contents/Info.plist"
 cp "$icns" "$app/Contents/Resources/AppIcon.icns"
 cp LICENSE "$app/Contents/Resources/LICENSE"
-cp README.md "$app/Contents/Resources/README.md"
+cp "docs/releases/v$version.md" "$app/Contents/Resources/README.md"
 scripts/install-examples "$app/Contents/Resources"
 plutil -lint -s "$app/Contents/Info.plist"
 
