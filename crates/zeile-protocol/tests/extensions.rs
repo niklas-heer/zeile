@@ -18,6 +18,7 @@ fn metadata_is_optional_pure_bounded_and_validated_at_compile_time() {
     let valid = with(
         r#"pub pure fn extensions() -> editor.Extensions {
         editor.Extensions(commands: ["log:add": "Add entry"], hooks: ["enter": "reset"],
+            prompts: ["log:add": editor.TextPrompt(title: "Add entry", label: "Text")],
             mode: "Log", mode_keys: ["a": "log:add"], live: true)
     }"#,
     )
@@ -25,7 +26,10 @@ fn metadata_is_optional_pure_bounded_and_validated_at_compile_time() {
     assert_eq!(valid.extensions.commands["log:add"], "Add entry");
     assert_eq!(valid.extensions.hooks["enter"], "reset");
     assert!(valid.extensions.live);
+    assert_eq!(valid.extensions.prompts["log:add"].label, "Text");
     for declaration in [
+        r#"pub pure fn extensions() -> editor.Extensions { editor.Extensions(prompts: ["ask": editor.TextPrompt(title: "", label: "Label")]) }"#,
+        r#"pub pure fn extensions() -> editor.Extensions { editor.Extensions(prompts: ["ask": editor.TextPrompt(title: "Name", label: "Label", submit: "bad id")]) }"#,
         r#"pub fn extensions() -> editor.Extensions { editor.Extensions(mode: editor.buffer_path()) }"#,
         r#"pub pure fn extensions() -> String { "wrong shape" }"#,
         r#"pub pure fn extensions() -> editor.Extensions { editor.Extensions(hooks: ["on-fire": "run"]) }"#,

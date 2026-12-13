@@ -89,32 +89,6 @@ pub(crate) struct ViewGate {
     retry_at: Option<Instant>,
 }
 
-/// The `git:commit` action without a message: the host asks for one.
-fn wants_commit_message(action: &Action) -> bool {
-    action.name == "git:commit" && action.text_arg.trim().is_empty()
-}
-
-/// Actions that ask the host for a line of text first (`int_arg: 1`, no `text_arg`), as
-/// `(action to send back, prompt title, input label)`.
-fn wants_text_prompt(
-    plugin: &str,
-    action: &Action,
-) -> Option<(&'static str, &'static str, &'static str)> {
-    let empty = action.text_arg.trim().is_empty();
-    match (plugin, action.name.as_str()) {
-        ("terminal_panel", "term:run") if empty => Some(("term:run", "Run in terminal", "Command")),
-        ("agent_studio", "agent:new_task") if empty => {
-            Some(("agent:new_task", "New agent task", "Task"))
-        }
-        ("plugin_manager", "pm:install_prompt") => Some((
-            "pm:install",
-            "Install plugin or theme from GitHub",
-            "owner/repo",
-        )),
-        _ => None,
-    }
-}
-
 /// Validates one plugin run's edits to a buffer as a single change set: in bounds, on char
 /// boundaries, and non-overlapping, so they apply together against the snapshot.
 pub(crate) fn edit_batch(text: &DocumentText, mut edits: Vec<Edit>) -> Result<ChangeSet, String> {
@@ -609,14 +583,10 @@ impl Controller {
     /// A key pressed in a plugin's generated buffer with the cursor on `line`.
     pub(crate) fn plugin_key(&mut self, plugin: &str, key: &str, line: usize) {
         let resolved = self.resolved_key_action(plugin, key, line);
-        if plugin == "git_status" && resolved.as_ref().is_some_and(wants_commit_message) {
-            self.open_commit_prompt(plugin);
-            return;
-        }
-        if let Some((action, title, label)) =
-            resolved.as_ref().and_then(|a| wants_text_prompt(plugin, a))
+        if resolved
+            .as_ref()
+            .is_some_and(|a| self.prompt_for_action(plugin, a))
         {
-            self.open_plugin_text_prompt(plugin, action, title, label);
             return;
         }
         if resolved.as_ref().is_some_and(|a| a.name == "files:refresh")
@@ -641,12 +611,7 @@ impl Controller {
             self.inspector_action(&action);
             return;
         }
-        if plugin == "git_status" && wants_commit_message(&action) {
-            self.open_commit_prompt(plugin);
-            return;
-        }
-        if let Some((name, title, label)) = wants_text_prompt(plugin, &action) {
-            self.open_plugin_text_prompt(plugin, name, title, label);
+        if self.prompt_for_action(plugin, &action) {
             return;
         }
         if action.name == "files:refresh" && self.reads_directories(plugin) {
@@ -655,6 +620,12 @@ impl Controller {
         if self.forge_host_action(plugin, &action) {
             return;
         }
+        self.dispatch_plugin_action(plugin, action);
+    }
+
+    /// Deliver only to this module. Submissions and palette commands cannot
+    /// invoke host shortcuts by choosing a built-in action name.
+    pub(crate) fn dispatch_plugin_action(&mut self, plugin: &str, action: Action) {
         let snap_rev = self.source_revision();
         let snap = self.plugin_snapshot(plugin);
         let result = self

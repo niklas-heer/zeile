@@ -236,6 +236,15 @@ pub record UiDocument {
     layout: String = "sidebar",
 }
 
+/// Ask for a single line of text on an explicit action with an empty text_arg.
+/// Enter sends the trimmed text back to this plugin with the original int_arg.
+/// Set submit to send a different action. Escape cancels without calling update.
+pub record TextPrompt {
+    title: String,
+    label: String,
+    submit: String = "",
+}
+
 /// Optional public export: pub pure fn extensions() -> editor.Extensions.
 /// Commands map stable action names to palette labels. Bind a command with
 /// "plugin_command:NAME:ACTION" in config.mr. The host scopes names per plugin.
@@ -251,6 +260,7 @@ pub record Extensions {
     mode: String = "",
     mode_keys: Map<String, String> = [:],
     live: Bool = false,
+    prompts: Map<String, TextPrompt> = [:],
 }
 
 /// A named contribution. Use a single leaf with a stable id. For inline and

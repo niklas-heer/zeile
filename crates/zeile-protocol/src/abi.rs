@@ -991,6 +991,24 @@ impl UiDocument {
     }
 }
 
+/// A one-line input requested by a plugin action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextPrompt {
+    pub title: String,
+    pub label: String,
+    pub submit: String,
+}
+record_codec!(TextPrompt, "editor.TextPrompt", [0 => title, 1 => label, 2 => submit]);
+
+impl TextPrompt {
+    pub fn submission(&self, mut action: Action) -> Action {
+        if !self.submit.is_empty() {
+            action.name.clone_from(&self.submit);
+        }
+        action
+    }
+}
+
 /// Static registrations from the optional, pure `extensions()` export.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Extensions {
@@ -999,8 +1017,10 @@ pub struct Extensions {
     pub mode: String,
     pub mode_keys: BTreeMap<String, String>,
     pub live: bool,
+    #[serde(default)]
+    pub prompts: BTreeMap<String, TextPrompt>,
 }
-record_codec!(Extensions, "editor.Extensions", [0 => commands, 1 => hooks, 2 => mode, 3 => mode_keys, 4 => live]);
+record_codec!(Extensions, "editor.Extensions", [0 => commands, 1 => hooks, 2 => mode, 3 => mode_keys, 4 => live, 5 => prompts]);
 
 /// One leaf shown on a native editor surface, scoped by the host to its owner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,6 +1,12 @@
 import editor
 import std.text as stdtext
 
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(prompts: [
+        "agent:new_task": editor.TextPrompt(title: "New agent task", label: "Task"),
+    ])
+}
+
 /// Agent Studio: watch coding agents work across projects, follow the active one live,
 /// jump to their edits, answer their approval requests, see which providers are available,
 /// and start new tasks.

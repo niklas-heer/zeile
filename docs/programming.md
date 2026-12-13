@@ -2,7 +2,7 @@
 
 Turn a Markdown checklist into a board, make a command that edits all your selections, or replace a tool you use every day. You can do all three in Morrow. Zeile supplies the native controls, document history and permission prompts.
 
-Start with [Zeile 0.9.0](https://zeile.nheer.com/docs/#installing). The **Customize tools** menu, components and typed data helpers need a [build from main](../README.md). These examples use the default Helix keymap. If you extracted the Linux archive, run `./zeile` in that directory wherever the guide says `zeile`.
+Start with [Zeile 0.9.0](https://zeile.nheer.com/docs/#installing). The **Customize tools** menu, components, text prompts and typed data helpers need a [build from main](../README.md). These examples use the default Helix keymap. If you extracted the Linux archive, run `./zeile` in that directory wherever the guide says `zeile`.
 
 ## Try a plugin without installing it
 
@@ -141,6 +141,25 @@ Use `open_plugin_buffer:task_board` for a keyboard-driven split. Use `inspect_pl
 Zeile evaluates the optional pure `extensions()` export when loading a plugin. Automatic hooks observe changes between frames, so several keystrokes may produce one change event. The action carries the event name in `text_arg` and source buffer ID in `int_arg`. A hook can update the plugin’s state. The broker refuses edits, navigation and background requests from hooks.
 
 A replacement can target `start`, `git`, `agent`, `settings`, `file_picker`, `project_picker`, `buffer_picker`, `global_search`, `theme_picker`, `keymap_picker`, `outline`, `diagnostics`, `file_tree` or `wrapped`. A missing, unapproved or failing replacement falls back to the built-in tool. The command palette, Inspector, plugin manager and approval dialogs remain available to recover your configuration.
+
+## Ask for text from a command
+
+On `main`, add a prompt to a command in `extensions()`. Use the same action name on a button or a key to ask the same question.
+
+```morrow
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(
+        commands: ["ask": "Name bookmark"],
+        prompts: ["ask": editor.TextPrompt(
+            title: "Add bookmark", label: "Name", submit: "save",
+        )],
+    )
+}
+```
+
+Choose **Name bookmark**. Enter a name and press Enter. Your `update` receives the `save` action with the name in `text_arg`. Leave out `submit` to receive `ask` instead. Zeile keeps `int_arg`, so a button can identify the row you selected. A nonempty `text_arg` skips the question.
+
+In the Inspector, the input stays inside the draft preview. An installed plugin opens a dialog with its name in the title. Escape cancels. If the plugin reloads before you submit, Zeile discards the reply. The [terminal panel](../plugins/terminal_panel.mr) uses this API for its **Run** button.
 
 ## Compose a panel
 

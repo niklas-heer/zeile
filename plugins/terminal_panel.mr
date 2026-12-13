@@ -1,6 +1,12 @@
 import editor
 import std.text as stdtext
 
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(prompts: [
+        "term:run": editor.TextPrompt(title: "Run in terminal", label: "Command"),
+    ])
+}
+
 /// Terminal companion: the focused terminal's status, one-click commands, and clickable
 /// error locations found in its output.
 ///

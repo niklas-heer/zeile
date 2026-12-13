@@ -1,5 +1,11 @@
 import editor
 
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(prompts: [
+        "git:commit": editor.TextPrompt(title: "Commit staged changes", label: "Message"),
+    ])
+}
+
 /// Git status: a mini-Magit generated buffer with staged, unstaged, and untracked
 /// sections, an optional diff preview, and buffer-local key bindings.
 ///

@@ -1,6 +1,12 @@
 import editor
 import std.text as stdtext
 
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(prompts: [
+        "pm:install_prompt": editor.TextPrompt(title: "Install plugin or theme from GitHub", label: "owner/repo", submit: "pm:install"),
+    ])
+}
+
 /// Plugin manager: browse installed plugins, themes, and keymaps; install from GitHub;
 /// update, remove, enable, or disable them.
 ///

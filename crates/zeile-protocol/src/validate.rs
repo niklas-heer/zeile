@@ -528,6 +528,18 @@ impl crate::Extensions {
         {
             return Err("expected up to 128 named commands with single-line labels");
         }
+        if self.prompts.len() > 32
+            || self.prompts.iter().any(|(id, p)| {
+                !action(id)
+                    || !short_label(&p.title, 96)
+                    || !short_label(&p.label, 32)
+                    || (!p.submit.is_empty() && !action(&p.submit))
+            })
+        {
+            return Err(
+                "expected up to 32 prompts with valid actions and single-line titles and labels",
+            );
+        }
         if self.hooks.iter().any(|(event, id)| {
             !matches!(
                 event.as_str(),

@@ -157,11 +157,13 @@ pub(crate) enum PromptAction {
         revision: Revision,
         pos: Utf16Pos,
     },
-    /// Commit staged changes through the plugin's `git:commit` action.
-    GitCommit { plugin: String },
-    /// Send the input back to `plugin` as action `action` with the input as `text_arg`
-    /// (`term:run`, `agent:new_task`, `pm:install`).
-    PluginText { plugin: String, action: String },
+    /// Only the module that opened the prompt may receive the reply.
+    PluginText {
+        plugin: String,
+        hash: String,
+        generation: u64,
+        action: Action,
+    },
 }
 
 /// Keep the action indices paired with their rows across filtering and ranking.
@@ -571,35 +573,38 @@ impl Controller {
         ));
     }
 
-    /// The commit message prompt for the git plugin's `git:commit` action.
-    pub(crate) fn open_commit_prompt(&mut self, plugin: &str) {
-        self.set_overlay(OverlayState::prompt(
-            PromptAction::GitCommit {
-                plugin: plugin.to_owned(),
-            },
-            "Commit staged changes",
-            "Message",
-            String::new(),
-        ));
-    }
-
-    /// A one-line prompt whose input goes back to `plugin` as `action` with `text_arg`.
-    pub(crate) fn open_plugin_text_prompt(
-        &mut self,
-        plugin: &str,
-        action: &str,
-        title: &str,
-        label: &str,
-    ) {
+    /// Only user actions on a running plugin may open a host prompt. Automatic
+    /// hooks and the sandbox never take this path.
+    pub(crate) fn prompt_for_action(&mut self, plugin: &str, action: &Action) -> bool {
+        if !action.text_arg.trim().is_empty() {
+            return false;
+        }
+        let Some(p) = self.plugins.plugin(plugin).filter(|p| p.is_runnable()) else {
+            return false;
+        };
+        let Some(spec) = p
+            .module
+            .as_ref()
+            .and_then(|m| m.extensions.prompts.get(&action.name))
+        else {
+            return false;
+        };
+        if p.has_pending_reload() || self.prompt.is_some() || self.quit_confirm.is_some() {
+            self.status(Severity::Warning, "Finish the pending dialog first");
+            return true;
+        }
         self.set_overlay(OverlayState::prompt(
             PromptAction::PluginText {
                 plugin: plugin.to_owned(),
-                action: action.to_owned(),
+                hash: p.sha256.clone(),
+                generation: p.generation,
+                action: spec.submission(action.clone()),
             },
-            title,
-            label,
+            &format!("{plugin} · {}", spec.title),
+            &spec.label,
             String::new(),
         ));
+        true
     }
 
     pub(crate) fn open_global_search(&mut self) {
@@ -1894,7 +1899,7 @@ impl Controller {
         }
     }
 
-    /// Runs the open prompt with its input and closes it. An empty commit message keeps
+    /// Runs the open prompt with its input and closes it. A blank plugin response keeps
     /// the prompt open.
     fn submit_prompt(&mut self) {
         let Some(state) = self.overlay.as_ref() else {
@@ -1904,10 +1909,6 @@ impl Controller {
         let OverlayData::Prompt(action) = &state.data else {
             return;
         };
-        if matches!(action, PromptAction::GitCommit { .. }) && input.trim().is_empty() {
-            self.status(Severity::Warning, "Enter a commit message");
-            return;
-        }
         if matches!(action, PromptAction::PluginText { .. }) && input.trim().is_empty() {
             self.status(Severity::Warning, "Type something first, or press Esc");
             return;
@@ -1925,13 +1926,22 @@ impl Controller {
                 revision,
                 pos,
             } => self.rename_at(buffer, revision, pos, &input),
-            PromptAction::GitCommit { plugin } => {
-                let action = Action::new("git:commit").with_text(input.trim());
-                self.plugin_action(&plugin, action);
-            }
-            PromptAction::PluginText { plugin, action } => {
-                let action = Action::new(action).with_text(input.trim());
-                self.plugin_action(&plugin, action);
+            PromptAction::PluginText {
+                plugin,
+                hash,
+                generation,
+                action,
+            } => {
+                if self.plugins.plugin(&plugin).is_some_and(|p| {
+                    p.is_runnable()
+                        && !p.has_pending_reload()
+                        && p.generation == generation
+                        && p.sha256 == hash
+                }) {
+                    self.dispatch_plugin_action(&plugin, action.with_text(input.trim()));
+                } else {
+                    self.status(Severity::Warning, "Plugin changed. Input discarded.");
+                }
             }
         }
     }

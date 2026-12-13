@@ -481,11 +481,15 @@ fn prompt(t: &Theme, p: &PromptOverlay) -> El {
                 .center_y()
                 .child(
                     text(p.title.clone())
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate()
                         .font(TextStyle::new(13.5, 650.0))
                         .color(t.text),
                 )
                 .child(
                     text(p.hint.clone())
+                        .shrink_by(0.0)
                         .font(TextStyle::new(11.0, 400.0))
                         .color(t.dim),
                 ),

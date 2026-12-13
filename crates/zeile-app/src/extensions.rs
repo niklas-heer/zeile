@@ -7,7 +7,7 @@ use zeile_core::{
     BufferId, CommandId, KeyInput, LanguageId, LogicalKey, Mode, PaneId, Revision, SelectionSet,
     Severity,
 };
-use zeile_protocol::{Action, Extensions, PluginEvent, UiNode};
+use zeile_protocol::{Action, Extensions, UiNode};
 use zeile_ui_rune::SurfaceItem;
 
 use crate::controller::Controller;
@@ -124,16 +124,10 @@ impl Controller {
     }
 
     fn send_extension_action(&mut self, plugin: &str, action: &str) {
-        // Bypass the legacy, host-interpreted button names. Only the owner
-        // receives the action, even when it shares a name with a built-in.
-        let rev = self.source_revision();
-        let snapshot = self.plugin_snapshot(plugin);
-        let result = self.plugins.dispatch_event(
-            plugin,
-            PluginEvent::Action(Action::new(action)),
-            &snapshot,
-        );
-        self.apply_dispatch(plugin, result, rev);
+        let action = Action::new(action);
+        if !self.prompt_for_action(plugin, &action) {
+            self.dispatch_plugin_action(plugin, action);
+        }
     }
 
     pub(crate) fn toggle_plugin_mode(&mut self, plugin: &str) {

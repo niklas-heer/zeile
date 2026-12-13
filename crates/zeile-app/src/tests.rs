@@ -7650,3 +7650,101 @@ fn morrow_toggle_case_handles_a_full_selection_of_repeated_unicode_letters() {
         c.ws.status()
     );
 }
+
+#[test]
+fn morrow_text_prompts_are_owned_by_the_approved_module_and_previewed_locally() {
+    const SOURCE: &str = r#"
+import editor
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(commands: ["ask": "Name bookmark"],
+        prompts: ["ask": editor.TextPrompt(title: "Add bookmark", label: "Name", submit: "save")])
+}
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope(json: "initial") }
+pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    match ev {
+        editor.Event::Action(a) => editor.StateEnvelope(json: a.name + "/" + a.int_arg.to_string() + "/" + a.text_arg),
+        _ => state,
+    }
+}
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(title: state.json, keys: ["n": editor.Action(name: "ask", int_arg: 3)])
+}
+"#;
+    let dir = test_dir("user-prompts");
+    let path = dir.join("bookmark.mr");
+    std::fs::write(&path, SOURCE).unwrap();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    c.open_scratch("draft.mr", SOURCE, zeile_core::LanguageId::Morrow);
+    c.request_plugin_check(false);
+    let key = c.plugin_draft().unwrap();
+    wait_for(&mut c, "preview", |c| c.authoring.preview(key).is_some());
+    press_inspector_button(&mut c, "Name bookmark");
+    assert!(c.overlay().is_none());
+    let ask = c.sidebar()[0]
+        .document
+        .nodes
+        .iter()
+        .find(|n| n.detail == "Name" && n.kind == zeile_protocol::NodeKind::TextInput)
+        .unwrap();
+    c.inspector_action(&ask.action.clone().unwrap().with_text("draft"));
+    assert!(panel_text(&c, "inspector").contains("save/0/draft"));
+    assert!(c.plugins.plugin("bookmark").is_none());
+
+    c.plugins.load_from_file("bookmark", &path).unwrap();
+    c.run_plugin_command("bookmark", "ask");
+    assert!(c.overlay().is_none());
+    c.plugins.approve_plugin("bookmark").unwrap();
+    c.run_plugin_command("bookmark", "ask");
+    assert!(
+        matches!(c.overlay(),Some(UiOverlay::Prompt(p)) if p.title == "bookmark · Add bookmark" && p.label == "Name")
+    );
+    keys(&mut c, "\n");
+    assert!(c.overlay().is_some());
+    keys(&mut c, "cancel\u{1b}");
+    assert_eq!(c.plugins.plugin("bookmark").unwrap().state.json, "initial");
+    c.plugin_action("bookmark", Action::new("ask").with_int(7));
+    keys(&mut c, " here \n");
+    assert_eq!(
+        c.plugins.plugin("bookmark").unwrap().state.json,
+        "save/7/here"
+    );
+    c.run_plugin_command("bookmark", "ask");
+    keys(&mut c, "old");
+    std::fs::write(&path, SOURCE.replace("Add bookmark", "Renamed")).unwrap();
+    c.plugins.reload_plugin("bookmark").unwrap();
+    keys(&mut c, "\n");
+    assert!(c.overlay().is_none());
+    assert!(
+        !c.plugins
+            .plugin("bookmark")
+            .unwrap()
+            .state
+            .json
+            .contains("old")
+    );
+}
+
+#[test]
+fn copies_keep_their_declared_prompts_without_privileged_names() {
+    let dir = test_dir("copied-prompts");
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    for (name, action, label) in [
+        ("git_status", "git:commit", "Message"),
+        ("terminal_panel", "term:run", "Command"),
+        ("agent_studio", "agent:new_task", "Task"),
+        ("plugin_manager", "pm:install_prompt", "owner/repo"),
+    ] {
+        let copy = format!("my_{name}");
+        let path = dir.join(format!("{copy}.mr"));
+        std::fs::write(&path, zeile_protocol::builtin_plugin_source(name).unwrap()).unwrap();
+        c.plugins.load_from_file(&copy, &path).unwrap();
+        c.plugins.approve_plugin(&copy).unwrap();
+        c.plugin_action(&copy, Action::new(action).with_int(1));
+        assert!(
+            matches!(c.overlay(),Some(UiOverlay::Prompt(p)) if p.title.starts_with(&copy) && p.label == label),
+            "{copy}"
+        );
+        keys(&mut c, "\u{1b}");
+        assert!(c.overlay().is_none());
+    }
+}

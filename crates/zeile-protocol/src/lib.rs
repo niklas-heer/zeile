@@ -39,8 +39,8 @@ pub use abi::{
     MAX_ICON_BYTES, MAX_LINE_HEIGHT_PCT, MAX_LIST_INDENT, MIN_FONT_SIZE, MIN_LINE_HEIGHT_PCT,
     NodeKind, OrgTaskInfo, PanelLayout, PluginEvent, PluginRegistryEntry, PluginView, ProjectInfo,
     ProtoSpan, REPLACEABLE_SURFACES, STATS_PERIODS, StatAmount, StateEnvelope, StatsInfo, Surface,
-    SymbolInfo, TOAST_SEVERITIES, TerminalError, TerminalLine, TerminalSnapshot, ThemeDef,
-    UiDocument, UiNode, UiToast, VaultGraphInfo, VaultLinkInfo, VaultNoteInfo, WorkReply,
+    SymbolInfo, TOAST_SEVERITIES, TerminalError, TerminalLine, TerminalSnapshot, TextPrompt,
+    ThemeDef, UiDocument, UiNode, UiToast, VaultGraphInfo, VaultLinkInfo, VaultNoteInfo, WorkReply,
     WorkRequest, accepted_keymap_presets, canonical_keymap_preset, json_payload,
     tos_safe_providers, type_names,
 };

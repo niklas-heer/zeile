@@ -1282,6 +1282,22 @@ impl Controller {
             UiNode::new("pv-actions", NodeKind::Row),
             vec![reset, refresh],
         ));
+        // Draft prompts stay inside the Inspector. No host dialog or installed
+        // plugin sees the input, even when the submit action names a host verb.
+        if let Some(action) = &preview.pending_input
+            && let Some(prompt) = preview.session.extensions().prompts.get(&action.name)
+        {
+            let (buffer, revision) = preview.key;
+            let input = d.add(UiNode {
+                action: Some(preview_action(action)),
+                ..UiNode::text_input(
+                    format!("pv-input-{}-{}-{}", buffer.0, revision.0, action.name),
+                    "",
+                    &prompt.label,
+                )
+            });
+            children.push(d.parent(section("pv-input", &prompt.title), vec![input]));
+        }
         let card = d.parent(heading_section("pv", title), children);
         d.root(card);
 

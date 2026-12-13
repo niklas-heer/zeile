@@ -48,6 +48,7 @@ pub(crate) struct Preview {
     pub(crate) note: Option<&'static str>,
     /// The last action and what it did inside the sandbox.
     pub(crate) last: Option<(String, PreviewStep)>,
+    pub(crate) pending_input: Option<Action>,
 }
 
 type Started = Result<PreviewSession, String>;
@@ -567,6 +568,7 @@ impl Controller {
             render_error,
             note,
             last: None,
+            pending_input: None,
         });
         self.bump();
     }
@@ -594,6 +596,18 @@ impl Controller {
     /// A button, line, or key of the previewed plugin: runs its `update` in the sandbox.
     pub(crate) fn preview_action(&mut self, action: Action) {
         self.step_preview(|preview, snap, policy| {
+            let mut action = action;
+            let pending = preview.pending_input.take();
+            if let Some(spec) = preview.session.extensions().prompts.get(&action.name) {
+                if action.text_arg.trim().is_empty() {
+                    preview.pending_input = Some(action);
+                    return;
+                }
+                if pending.is_some_and(|p| p.name == action.name && p.int_arg == action.int_arg) {
+                    action.text_arg = action.text_arg.trim().to_owned();
+                    action = spec.submission(action);
+                }
+            }
             let name = action.name.clone();
             let step = preview
                 .session
@@ -608,6 +622,7 @@ impl Controller {
             preview.session.reset();
             preview.note = None;
             preview.last = None;
+            preview.pending_input = None;
         });
     }
 
