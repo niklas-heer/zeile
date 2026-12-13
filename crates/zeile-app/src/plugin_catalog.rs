@@ -274,10 +274,17 @@ fn validate_project_morrow(
         return Ok((Vec::new(), Vec::new(), 0));
     }
 
-    if !zeile_protocol::shared_imports(entry_src).is_empty() {
-        return Err(Failure::Failed("Portable bundles need a self-contained entry file. Move the shared helpers into the plugin before packing it.".into()));
+    // Never consult the author's private modules when building a portable bundle.
+    struct PortableBundle;
+    impl zeile_protocol::ModuleProvider for PortableBundle {
+        fn read_module(&self, name: &str) -> Result<Option<String>, zeile_protocol::ProtocolError> {
+            Err(zeile_protocol::ProtocolError::Compile(format!(
+                "Portable bundles need a self-contained entry file. Move the helpers from shared.{name} into the plugin before packing it."
+            )))
+        }
     }
-    let report = zeile_plugin_host::authoring::check_source(entry_src, true);
+    let report =
+        zeile_plugin_host::authoring::check_source_with_modules(entry_src, true, &PortableBundle);
     if !report.ok {
         let mut details = String::new();
         for msg in report.messages.iter().filter(|m| m.error) {

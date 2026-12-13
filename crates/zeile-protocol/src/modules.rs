@@ -30,8 +30,9 @@
 //!   lockfile asks again whenever the reachable capabilities grow. A plugin with no shared
 //!   imports hashes exactly like its bare source.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use morrow::{CompileOptions, RenderOptions, SourceSet, compile_with_sources};
@@ -209,7 +210,22 @@ impl ModuleProvider for SharedModuleDir {
         if meta.len() > MAX_SHARED_MODULE_BYTES as u64 {
             return Err(too_large(name, meta.len() as usize));
         }
-        std::fs::read_to_string(&path).map(Some).map_err(io)
+        // The file can grow between stat and read. Bound the read itself too.
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        std::fs::File::open(&path)
+            .map_err(io)?
+            .take(MAX_SHARED_MODULE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(io)?;
+        if bytes.len() > MAX_SHARED_MODULE_BYTES {
+            return Err(too_large(name, bytes.len()));
+        }
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|error| ProtocolError::Io {
+                path,
+                message: error.to_string(),
+            })
     }
 }
 
@@ -248,14 +264,18 @@ fn too_large(name: &str, bytes: usize) -> ProtocolError {
 
 /// Module paths a Morrow source imports (`import a.b as c` gives `a.b`), in order.
 ///
-/// A line scan: an `import` must start its line (after indentation). It may over-report an
-/// import inside a multi-line string; that only reads one extra module, and the compiler
-/// still decides what resolves.
+/// Best-effort hints for incomplete sources, e.g. when watching a missing dependency.
+/// Only the compiler's parser can trigger reads in [`resolve_shared_sources`].
 pub fn imported_modules(source: &str) -> Vec<String> {
     source
         .lines()
-        .filter_map(|line| line.trim_start().strip_prefix("import "))
-        .filter_map(|rest| rest.split_whitespace().next())
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            if words.next()? != "import" {
+                return None;
+            }
+            words.next()
+        })
         .map(|path| path.trim_end_matches(';').to_owned())
         .collect()
 }
@@ -280,42 +300,52 @@ pub fn resolve_shared(
     root: &str,
     provider: &dyn ModuleProvider,
 ) -> Result<ResolvedSource, ProtocolError> {
+    let sources = resolve_shared_sources(crate::sources::source_set(root)?, provider)
+        .map_err(|err| ProtocolError::Compile(err.render(RenderOptions::plain())))?;
     let mut resolved = ResolvedSource::bare(root);
-    let mut queue: Vec<String> = shared_imports(root);
-    let mut seen = BTreeSet::new();
-    let mut total = 0usize;
-    while let Some(name) = queue.pop() {
-        if !seen.insert(name.clone()) {
-            continue;
+    for file in sources.files() {
+        if let Some(name) = file.name.strip_prefix("shared.") {
+            resolved.modules.insert(name.to_owned(), file.text.clone());
         }
-        if !is_valid_plugin_name(&name) {
-            return Err(ProtocolError::Compile(format!(
-                "`import {SHARED_NAMESPACE}.{name}`: shared module names are lowercase letters, digits, and `_`"
-            )));
-        }
-        if seen.len() > MAX_SHARED_MODULES {
-            return Err(ProtocolError::Compile(format!(
-                "imports more than {MAX_SHARED_MODULES} shared modules"
-            )));
-        }
-        let text = provider.read_module(&name)?.ok_or_else(|| {
-            ProtocolError::Compile(format!(
-                "no shared module `{SHARED_NAMESPACE}.{name}`; create `{name}.mr` in the shared modules directory"
-            ))
-        })?;
-        if text.len() > MAX_SHARED_MODULE_BYTES {
-            return Err(too_large(&name, text.len()));
-        }
-        total += text.len();
-        if total > MAX_SHARED_TOTAL_BYTES {
-            return Err(ProtocolError::Compile(format!(
-                "shared modules total more than {MAX_SHARED_TOTAL_BYTES} bytes"
-            )));
-        }
-        queue.extend(shared_imports(&text));
-        resolved.modules.insert(name, text);
     }
     Ok(resolved)
+}
+
+/// Resolve imports with Morrow's parser. The editor supplies the root and interface,
+/// and retains diagnostic spans for drafts and the host's limits on module reads.
+pub fn resolve_shared_sources(
+    sources: SourceSet,
+    provider: &dyn ModuleProvider,
+) -> Result<SourceSet, morrow::CompileError> {
+    // Skip the extra parse for the common single-file plugin, including unfinished drafts.
+    if sources
+        .get_by_name(ROOT_MODULE)
+        .is_some_and(|root| !root.text.contains(SHARED_NAMESPACE))
+    {
+        return Ok(sources);
+    }
+    let limits = morrow::ImportLimits {
+        max_modules: MAX_SHARED_MODULES,
+        max_module_bytes: MAX_SHARED_MODULE_BYTES,
+        max_total_bytes: MAX_SHARED_TOTAL_BYTES,
+    };
+    morrow::resolve_imports(sources, ROOT_MODULE, limits, |module, cap| {
+        let Some(name) = module
+            .strip_prefix("shared.")
+            .filter(|name| is_valid_plugin_name(name))
+        else {
+            return Err("expected shared.<name> with lowercase letters, digits, and `_`".into());
+        };
+        let text = provider.read_module(name).map_err(|err| err.to_string())?.ok_or_else(|| {
+            format!("no shared module `{module}` (create `{name}.mr` in the shared modules directory)")
+        })?;
+        if text.len() > cap {
+            return Err(format!(
+                "shared module exceeds the remaining limit of {cap} bytes"
+            ));
+        }
+        Ok(text)
+    })
 }
 
 /// Whether `module` (a full Morrow module name) is reserved for the host: `editor`, `main`,
@@ -381,6 +411,15 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {{
     }
 
     #[test]
+    fn only_parsed_imports_enter_the_approval_hash() {
+        let source = "import editor\nconst SAMPLE = r#\"\nimport shared.private\n\"#\n";
+        let bare = resolve_shared(source, &NoModules).unwrap();
+        assert_eq!(bare, ResolvedSource::bare(source));
+        let with_tab = resolve_shared("import\tshared.text_kit as kit\n", &kits()).unwrap();
+        assert_eq!(with_tab.module_names(), ["shared.text_kit"]);
+    }
+
+    #[test]
     fn bare_sources_hash_like_their_text() {
         let bare = ResolvedSource::bare("import editor\n");
         let direct = morrow::sha256::sha256(b"import editor\n");
@@ -421,7 +460,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {{
             many = many.with(&format!("m{i}"), &next);
         }
         let err = resolve_shared("import shared.m0\n", &many).unwrap_err();
-        assert!(err.to_string().contains("more than"), "{err}");
+        assert!(err.to_string().contains("module count limit"), "{err}");
 
         let big = "x".repeat(MAX_SHARED_MODULE_BYTES + 1);
         let err = resolve_shared(
@@ -469,8 +508,20 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {{
         let shared = SharedModuleDir::new(dir.join("modules"));
 
         assert!(resolve_shared("import shared.ok\n", &shared).is_ok());
-        assert!(resolve_shared("import shared..secret\n", &shared).is_err());
-        assert!(resolve_shared("import shared.../secret\n", &shared).is_err());
+        struct NoReads;
+        impl ModuleProvider for NoReads {
+            fn read_module(&self, name: &str) -> Result<Option<String>, ProtocolError> {
+                panic!("unexpected module read for {name}");
+            }
+        }
+        for path in [
+            "shared..secret",
+            "shared.../secret",
+            "shared.Secret",
+            "shared.a.b",
+        ] {
+            assert!(resolve_shared(&format!("import {path}\n"), &NoReads).is_err());
+        }
         #[cfg(unix)]
         {
             let err = resolve_shared("import shared.linked\n", &shared).unwrap_err();

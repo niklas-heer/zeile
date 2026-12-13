@@ -49,6 +49,7 @@ A second plugin, `todos.mr`, can call `kit.panel("Todos", 12)` the same way. The
 
 ## How it works
 
+- Morrow parses the imports before Zeile reads any helpers. An import inside a comment or a quoted code sample cannot load a file.
 - `import shared.panel_kit` reads `panel_kit.mr` from the shared modules directory. Zeile also reads the modules that file imports.
 - The plugin and its shared modules become one Morrow program. A plugin's `init`, `update` and `view` must still be defined in the plugin file. A shared module can't supply them.
 - Zeile reads only the shared modules a plugin imports. Other files in the directory are ignored.

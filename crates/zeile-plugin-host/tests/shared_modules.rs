@@ -182,8 +182,15 @@ fn imports_cannot_escape_the_shared_directory() {
     ] {
         let source = format!("import editor\nimport {import} as s\n");
         let err = sup.load_from_source("escape", &source).unwrap_err();
+        // Morrow diagnoses malformed paths at the import itself, before the
+        // host can validate the names of syntactically valid modules.
+        let reason = if import.contains("..") {
+            "E0030"
+        } else {
+            "lowercase"
+        };
         assert!(
-            err.contains("shared module") || err.contains("lowercase"),
+            err.contains(reason) && err.contains("main:2:"),
             "{import}: {err}"
         );
     }

@@ -211,13 +211,28 @@ fn check(source: &str, run_tests: bool, modules: &dyn ModuleProvider) -> Authori
             source.len()
         ));
     }
-    let resolved = match resolve_shared(source, modules) {
-        Ok(resolved) => resolved,
-        Err(error) => return failure(&error.to_string()),
-    };
-    let sources = match resolved.source_set() {
+    let sources = match zeile_protocol::source_set(source) {
         Ok(sources) => sources,
         Err(error) => return failure(&error.to_string()),
+    };
+    let sources = match zeile_protocol::modules::resolve_shared_sources(sources, modules) {
+        Ok(sources) => sources,
+        Err(error) => {
+            let messages: Vec<_> = error
+                .diagnostics()
+                .iter()
+                .map(|d| diagnostic_message(d, error.sources(), source))
+                .collect();
+            let summary = messages.iter().find(|m| m.error).map_or_else(
+                || "Could not resolve imports".to_owned(),
+                |m| m.text.clone(),
+            );
+            return AuthoringReport {
+                messages,
+                summary,
+                ..AuthoringReport::default()
+            };
+        }
     };
     let options = CompileOptions {
         include_tests: true,
@@ -237,12 +252,16 @@ fn check(source: &str, run_tests: bool, modules: &dyn ModuleProvider) -> Authori
     }
 
     let mut report = AuthoringReport::default();
-    if !resolved.modules.is_empty() {
+    let mut shared: Vec<_> = sources
+        .files()
+        .iter()
+        .map(|f| f.name.as_str())
+        .filter(|name| name.starts_with("shared."))
+        .collect();
+    shared.sort_unstable();
+    if !shared.is_empty() {
         report.messages.push(note(
-            format!(
-                "uses shared modules: {}",
-                resolved.module_names().join(", ")
-            ),
+            format!("uses shared modules: {}", shared.join(", ")),
             false,
         ));
     }
@@ -1347,6 +1366,10 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { panel.titled() }
 
         let plain = check_source(SHARED_PLUGIN, false);
         assert!(!plain.ok);
+        assert_eq!(
+            errors(&plain)[0].line,
+            Some(row_of(SHARED_PLUGIN, "import shared.panel"))
+        );
         assert!(
             plain.summary.contains("no shared module `shared.panel`"),
             "{plain:?}"
