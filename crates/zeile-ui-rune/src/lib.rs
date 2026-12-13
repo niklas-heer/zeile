@@ -32,9 +32,10 @@ mod toast;
 mod view;
 
 pub use agent_studio::{
-    AgentApprovalView, AgentComposer, AgentFilePill, AgentProjectGroup, AgentProviderView,
-    AgentRole, AgentRuntimeMode, AgentStudioCmd, AgentStudioView, AgentThreadDetail,
-    AgentThreadRow, AgentThreadState, AgentToolCallView, AgentTurnView, agent_key, agent_text,
+    AgentApprovalView, AgentCompareChange, AgentCompareFile, AgentCompareSide, AgentCompareView,
+    AgentComposer, AgentFilePill, AgentProjectGroup, AgentProviderView, AgentRole,
+    AgentRuntimeMode, AgentStudioCmd, AgentStudioView, AgentThreadDetail, AgentThreadRow,
+    AgentThreadState, AgentToolCallView, AgentTurnView, agent_key, agent_text,
 };
 pub use chrome::hint_keys;
 pub use git_workbench::{git_key, git_text};

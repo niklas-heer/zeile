@@ -25,9 +25,9 @@ use zeile_services::{
     ThreadStatus, create_thread_worktree, remove_thread_worktree,
 };
 use zeile_ui_rune::{
-    AgentApprovalView, AgentComposer, AgentFilePill, AgentProjectGroup, AgentProviderView,
-    AgentRole, AgentRuntimeMode, AgentStudioCmd, AgentStudioView, AgentThreadDetail,
-    AgentThreadRow, AgentThreadState, AgentToolCallView, AgentTurnView,
+    AgentApprovalView, AgentCompareView, AgentComposer, AgentFilePill, AgentProjectGroup,
+    AgentProviderView, AgentRole, AgentRuntimeMode, AgentStudioCmd, AgentStudioView,
+    AgentThreadDetail, AgentThreadRow, AgentThreadState, AgentToolCallView, AgentTurnView,
 };
 
 use crate::controller::Controller;
@@ -265,6 +265,9 @@ pub(crate) struct AgentStudio {
     pub(crate) model_menu: bool,
     /// The view the UI reads while the studio is open.
     pub(crate) view: Option<AgentStudioView>,
+    /// The read-only side-by-side comparison: `(baseline id, compared id)`, the compared
+    /// id empty until one is picked. Ids may outlive their threads (shown as deleted).
+    pub(crate) compare: Option<(String, String)>,
     seq: u64,
 }
 
@@ -307,6 +310,7 @@ impl AgentStudio {
             provider_menu: false,
             model_menu: false,
             view: None,
+            compare: None,
             seq: 0,
         };
         studio.active = studio
@@ -391,6 +395,90 @@ impl AgentStudio {
         self.providers.iter().find(|p| p.id == id)
     }
 
+    /// Thread `t` as the conversation shows it.
+    fn detail(&self, t: &AgentThread, root: &Path, branch: &str) -> AgentThreadDetail {
+        let provider = self.provider(&t.provider_id);
+        let compliance = provider.map_or_else(
+            || "Official CLI".to_owned(),
+            |p| lane_label(p.lane).to_owned(),
+        );
+        let last_assistant = t.turns.iter().rposition(|x| x.role == "assistant");
+        AgentThreadDetail {
+            id: t.id.clone(),
+            title: t.title.clone(),
+            project: t.project_name.clone(),
+            branch: t.branch.clone().unwrap_or_else(|| {
+                if t.project_path == root {
+                    branch.to_owned()
+                } else {
+                    String::new()
+                }
+            }),
+            worktree: t.worktree_path.is_some(),
+            provider: provider.map_or_else(|| provider_short(&t.provider_id), |p| p.name.clone()),
+            compliance,
+            model: t.model.clone(),
+            state: state_of(t.status),
+            turns: t
+                .turns
+                .iter()
+                .enumerate()
+                .map(|(i, turn)| AgentTurnView {
+                    role: match turn.role.as_str() {
+                        "user" => AgentRole::User,
+                        "system" => AgentRole::System,
+                        _ => AgentRole::Assistant,
+                    },
+                    text: turn.text.clone(),
+                    tool_calls: turn
+                        .tool_calls
+                        .iter()
+                        .map(|c| AgentToolCallView {
+                            name: c.name.clone(),
+                            summary: c.summary.clone(),
+                            file_path: c.file_path.clone().unwrap_or_default(),
+                            status: c.status.clone(),
+                            duration_ms: c.duration_ms,
+                        })
+                        .collect(),
+                    // A turn waiting on an approval is still in flight.
+                    streaming: matches!(
+                        t.status,
+                        ThreadStatus::Working | ThreadStatus::WaitingApproval
+                    ) && Some(i) == last_assistant,
+                    error: turn.error.clone(),
+                    duration: if turn.duration_ms > 0 {
+                        zeile_duration(turn.duration_ms)
+                    } else {
+                        String::new()
+                    },
+                })
+                .collect(),
+            files: t
+                .touched_files
+                .iter()
+                .map(|f| AgentFilePill {
+                    path: f.path.clone(),
+                    added: f.added,
+                    removed: f.removed,
+                })
+                .collect(),
+            pending_approval: t.pending_approval.as_ref().map(|a| AgentApprovalView {
+                id: a.id.clone(),
+                summary: a.summary.clone(),
+                command_or_path: a.command_or_path.clone(),
+            }),
+        }
+    }
+
+    /// Thread ids in rail order (the open workspace's first, then by project).
+    pub(crate) fn rail_ids(&self, view: Option<&AgentStudioView>) -> Vec<String> {
+        match view {
+            Some(v) => v.thread_ids().into_iter().map(str::to_owned).collect(),
+            None => self.threads.iter().map(|t| t.id.clone()).collect(),
+        }
+    }
+
     /// The studio as the UI draws it.
     pub(crate) fn build_view(
         &self,
@@ -450,80 +538,16 @@ impl AgentStudio {
             }
             add_group(&mut groups, name.clone(), path);
         }
-        let thread = self.thread(&self.active).map(|t| {
-            let provider = self.provider(&t.provider_id);
-            let compliance = provider.map_or_else(
-                || "Official CLI".to_owned(),
-                |p| lane_label(p.lane).to_owned(),
-            );
-            let last_assistant = t.turns.iter().rposition(|x| x.role == "assistant");
-            AgentThreadDetail {
-                id: t.id.clone(),
-                title: t.title.clone(),
-                project: t.project_name.clone(),
-                branch: t.branch.clone().unwrap_or_else(|| {
-                    if t.project_path == root {
-                        branch.to_owned()
-                    } else {
-                        String::new()
-                    }
-                }),
-                worktree: t.worktree_path.is_some(),
-                provider: provider
-                    .map_or_else(|| provider_short(&t.provider_id), |p| p.name.clone()),
-                compliance,
-                model: t.model.clone(),
-                state: state_of(t.status),
-                turns: t
-                    .turns
-                    .iter()
-                    .enumerate()
-                    .map(|(i, turn)| AgentTurnView {
-                        role: match turn.role.as_str() {
-                            "user" => AgentRole::User,
-                            "system" => AgentRole::System,
-                            _ => AgentRole::Assistant,
-                        },
-                        text: turn.text.clone(),
-                        tool_calls: turn
-                            .tool_calls
-                            .iter()
-                            .map(|c| AgentToolCallView {
-                                name: c.name.clone(),
-                                summary: c.summary.clone(),
-                                file_path: c.file_path.clone().unwrap_or_default(),
-                                status: c.status.clone(),
-                                duration_ms: c.duration_ms,
-                            })
-                            .collect(),
-                        // A turn waiting on an approval is still in flight.
-                        streaming: matches!(
-                            t.status,
-                            ThreadStatus::Working | ThreadStatus::WaitingApproval
-                        ) && Some(i) == last_assistant,
-                        error: turn.error.clone(),
-                        duration: if turn.duration_ms > 0 {
-                            zeile_duration(turn.duration_ms)
-                        } else {
-                            String::new()
-                        },
-                    })
-                    .collect(),
-                files: t
-                    .touched_files
-                    .iter()
-                    .map(|f| AgentFilePill {
-                        path: f.path.clone(),
-                        added: f.added,
-                        removed: f.removed,
-                    })
-                    .collect(),
-                pending_approval: t.pending_approval.as_ref().map(|a| AgentApprovalView {
-                    id: a.id.clone(),
-                    summary: a.summary.clone(),
-                    command_or_path: a.command_or_path.clone(),
-                }),
-            }
+        let thread = self
+            .thread(&self.active)
+            .map(|t| self.detail(t, root, branch));
+        let compare = self.compare.as_ref().map(|(base, other)| {
+            let side = |id: &str| {
+                self.thread(id)
+                    .filter(|_| !id.is_empty())
+                    .map(|t| self.detail(t, root, branch))
+            };
+            AgentCompareView::new(base, side(base).as_ref(), other, side(other).as_ref())
         });
         AgentStudioView {
             projects: groups,
@@ -550,6 +574,7 @@ impl AgentStudio {
             show_providers: self.show_providers,
             provider_menu: self.provider_menu,
             model_menu: self.model_menu,
+            compare,
         }
     }
 }
@@ -627,6 +652,7 @@ impl Controller {
             self.agents.open = false;
             self.agents.provider_menu = false;
             self.agents.model_menu = false;
+            self.agents.compare = None;
             self.agents.view = None;
             self.bump();
         }
@@ -675,7 +701,28 @@ impl Controller {
 
     /// An action from the studio.
     pub(crate) fn agent_command(&mut self, cmd: AgentStudioCmd) {
+        // The comparison is read-only: nothing sends, edits the composer, or answers an
+        // approval while it is open, whatever sent the command.
+        if self.agents.compare.is_some()
+            && matches!(
+                cmd,
+                AgentStudioCmd::SendPrompt
+                    | AgentStudioCmd::ComposerEdit(_)
+                    | AgentStudioCmd::Approve
+                    | AgentStudioCmd::Deny
+                    | AgentStudioCmd::StopThread
+                    | AgentStudioCmd::DeleteThread(_)
+            )
+        {
+            return;
+        }
         match cmd {
+            AgentStudioCmd::ToggleCompare
+            | AgentStudioCmd::CompareWith(_)
+            | AgentStudioCmd::CompareMove(_)
+            | AgentStudioCmd::SwapCompare
+            | AgentStudioCmd::CompareOpen(_)
+            | AgentStudioCmd::CloseCompare => self.compare_command(cmd),
             AgentStudioCmd::Close => self.close_agent_studio(),
             AgentStudioCmd::SelectThread(id) => self.select_agent_thread(&id),
             AgentStudioCmd::MoveThread(delta) => {
@@ -692,10 +739,12 @@ impl Controller {
                 }
             }
             AgentStudioCmd::NewThread => {
+                self.agents.compare = None;
                 self.agents.active.clear();
                 self.agents.draft_project = None;
             }
             AgentStudioCmd::NewThreadIn(path) => {
+                self.agents.compare = None;
                 self.agents.active.clear();
                 self.agents.draft_project = Some(PathBuf::from(path));
             }
@@ -763,6 +812,65 @@ impl Controller {
             }
         }
         self.agents_changed();
+    }
+
+    /// The comparison's commands. They only move ids around; no thread changes.
+    fn compare_command(&mut self, cmd: AgentStudioCmd) {
+        let a = &mut self.agents;
+        if !a.open {
+            // Only an open studio shows a comparison.
+            a.compare = None;
+            return;
+        }
+        match cmd {
+            AgentStudioCmd::ToggleCompare if a.compare.is_some() => a.compare = None,
+            AgentStudioCmd::ToggleCompare => {
+                if a.thread(&a.active).is_none() {
+                    self.status(Severity::Info, "agent: select a thread to compare");
+                    return;
+                }
+                a.compare = Some((a.active.clone(), String::new()));
+                a.show_providers = false;
+                a.provider_menu = false;
+                a.model_menu = false;
+            }
+            AgentStudioCmd::CompareWith(id) => {
+                if let Some((base, other)) = &mut a.compare
+                    && *base != id
+                    && a.threads.iter().any(|t| t.id == id)
+                {
+                    *other = id;
+                }
+            }
+            AgentStudioCmd::CompareMove(delta) => {
+                let ids = a.rail_ids(a.view.as_ref());
+                if let Some((base, other)) = &mut a.compare {
+                    let ids: Vec<&String> = ids.iter().filter(|i| *i != base).collect();
+                    if !ids.is_empty() {
+                        let last = ids.len() as i64 - 1;
+                        let next = match ids.iter().position(|i| *i == other) {
+                            Some(i) => (i as i64 + i64::from(delta)).clamp(0, last),
+                            None if delta < 0 => last,
+                            None => 0,
+                        };
+                        other.clone_from(ids[next as usize]);
+                    }
+                }
+            }
+            AgentStudioCmd::SwapCompare => {
+                if let Some((base, other)) = &mut a.compare
+                    && !other.is_empty()
+                {
+                    std::mem::swap(base, other);
+                }
+            }
+            AgentStudioCmd::CompareOpen(id) => {
+                a.compare = None;
+                self.select_agent_thread(&id);
+            }
+            AgentStudioCmd::CloseCompare => a.compare = None,
+            _ => {}
+        }
     }
 
     /// Selects thread `id`; the composer takes over its provider, model, and runtime mode.
@@ -1189,6 +1297,190 @@ mod tests {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             );
             assert!(!slug.starts_with('-') && !slug.ends_with('-'));
+        }
+    }
+
+    mod compare {
+        use zeile_services::{
+            AgentApproval, AgentFileChange, AgentThread, AgentTurn, ThreadStatus,
+        };
+        use zeile_ui_rune::{AgentStudioCmd, AgentThreadState, EditorHost, UiCommand};
+
+        use crate::controller::{Controller, ControllerOptions};
+
+        fn thread(id: &str, status: ThreadStatus, reply: &str, files: &[&str]) -> AgentThread {
+            AgentThread {
+                id: id.into(),
+                title: format!("Thread {id}"),
+                provider_id: "claude".into(),
+                status,
+                turns: vec![
+                    AgentTurn {
+                        role: "user".into(),
+                        text: "Fix it".into(),
+                        ..AgentTurn::default()
+                    },
+                    AgentTurn {
+                        role: "assistant".into(),
+                        text: reply.into(),
+                        ..AgentTurn::default()
+                    },
+                ],
+                touched_files: files
+                    .iter()
+                    .map(|p| AgentFileChange {
+                        path: (*p).into(),
+                        added: 3,
+                        removed: 1,
+                        ..AgentFileChange::default()
+                    })
+                    .collect(),
+                ..AgentThread::default()
+            }
+        }
+
+        fn studio() -> Controller {
+            let dir = crate::test_dir("agent-compare");
+            let mut c = Controller::new(ControllerOptions::isolated(&dir));
+            c.agents.set_providers(crate::scenes::demo_providers());
+            let project = dir.clone();
+            for t in [
+                thread("c", ThreadStatus::Working, "", &[]),
+                thread("b", ThreadStatus::Failed, "It broke.", &["src/b.rs"]),
+                thread("a", ThreadStatus::Done, "All good.", &["src/a.rs"]),
+            ] {
+                c.agents.insert(AgentThread {
+                    project_path: project.clone(),
+                    ..t
+                });
+            }
+            let mut b = c.agents.thread("b").unwrap().clone();
+            b.pending_approval = Some(AgentApproval {
+                id: "ap".into(),
+                ..AgentApproval::default()
+            });
+            c.agents.insert(b);
+            c.agents.active = "a".into();
+            c.open_agent_studio();
+            c
+        }
+
+        fn agent(c: &mut Controller, cmd: AgentStudioCmd) {
+            c.command(UiCommand::Agent(cmd));
+        }
+
+        fn ids(c: &Controller) -> (String, String) {
+            let v = c.agent_studio().expect("studio open");
+            let cmp = v.compare.as_ref().expect("comparing");
+            (cmp.baseline_id.clone(), cmp.other_id.clone())
+        }
+
+        #[test]
+        fn pick_navigate_swap_and_open_threads_side_by_side() {
+            let mut c = studio();
+            agent(&mut c, AgentStudioCmd::ToggleCompare);
+            assert_eq!(
+                ids(&c),
+                ("a".into(), String::new()),
+                "the selection is the baseline"
+            );
+            let v = c.agent_studio().unwrap().compare.clone().unwrap();
+            assert!(v.baseline.is_some() && v.other.is_none());
+
+            // Baseline cannot be compared with itself; unknown ids are ignored.
+            agent(&mut c, AgentStudioCmd::CompareWith("a".into()));
+            agent(&mut c, AgentStudioCmd::CompareWith("nope".into()));
+            assert_eq!(ids(&c).1, "");
+
+            agent(&mut c, AgentStudioCmd::CompareWith("b".into()));
+            let v = c.agent_studio().unwrap().compare.clone().unwrap();
+            assert_eq!(v.other.as_ref().unwrap().reply, "It broke.");
+            assert_eq!(v.baseline.as_ref().unwrap().state, AgentThreadState::Done);
+            assert!(
+                v.differences.iter().any(|d| d == "Status: Done vs Failed"),
+                "{:?}",
+                v.differences
+            );
+            assert_eq!(v.files.len(), 2);
+
+            // j/k step through the rail, skipping the baseline, and stop at the ends.
+            let rail: Vec<String> = c
+                .agent_studio()
+                .unwrap()
+                .thread_ids()
+                .into_iter()
+                .filter(|i| *i != "a")
+                .map(str::to_owned)
+                .collect();
+            let at = rail.iter().position(|i| i == "b").unwrap();
+            agent(&mut c, AgentStudioCmd::CompareMove(1));
+            assert_eq!(ids(&c).1, rail[(at + 1).min(rail.len() - 1)]);
+            agent(&mut c, AgentStudioCmd::CompareMove(-5));
+            assert_eq!(ids(&c).1, rail[0]);
+
+            agent(&mut c, AgentStudioCmd::CompareWith("c".into()));
+            agent(&mut c, AgentStudioCmd::SwapCompare);
+            assert_eq!(ids(&c), ("c".into(), "a".into()));
+            assert_eq!(
+                c.agents.active, "a",
+                "comparing never changes the selection"
+            );
+
+            agent(&mut c, AgentStudioCmd::CompareOpen("c".into()));
+            assert!(c.agent_studio().unwrap().compare.is_none());
+            assert_eq!(c.agents.active, "c");
+
+            agent(&mut c, AgentStudioCmd::ToggleCompare);
+            assert!(c.agent_studio().unwrap().compare.is_some());
+            agent(&mut c, AgentStudioCmd::CloseCompare);
+            assert!(c.agent_studio().unwrap().compare.is_none());
+            agent(&mut c, AgentStudioCmd::ToggleCompare);
+            agent(&mut c, AgentStudioCmd::Close);
+            agent(&mut c, AgentStudioCmd::ToggleCompare);
+            c.open_agent_studio();
+            assert!(
+                c.agent_studio().unwrap().compare.is_none(),
+                "closing the studio ends it"
+            );
+        }
+
+        #[test]
+        fn comparing_is_read_only_and_survives_deletion() {
+            let mut c = studio();
+            agent(&mut c, AgentStudioCmd::ToggleCompare);
+            agent(&mut c, AgentStudioCmd::CompareWith("b".into()));
+            let before = c.agents.threads.clone();
+            agent(&mut c, AgentStudioCmd::ComposerEdit("hello".into()));
+            agent(&mut c, AgentStudioCmd::SendPrompt);
+            agent(&mut c, AgentStudioCmd::Approve);
+            agent(&mut c, AgentStudioCmd::Deny);
+            agent(&mut c, AgentStudioCmd::StopThread);
+            agent(&mut c, AgentStudioCmd::DeleteThread("b".into()));
+            assert_eq!(c.agents.threads, before, "no thread changed");
+            assert!(c.agents.composer.text.is_empty());
+            assert!(c.agents.thread("b").unwrap().pending_approval.is_some());
+
+            // A thread deleted elsewhere (another window, a plugin) reads as deleted.
+            c.agents.threads.retain(|t| t.id != "b");
+            c.agents_changed();
+            let v = c.agent_studio().unwrap().compare.clone().unwrap();
+            assert_eq!(v.other_id, "b");
+            assert!(v.other.is_none() && v.differences.is_empty());
+            agent(&mut c, AgentStudioCmd::SwapCompare);
+            assert_eq!(ids(&c), ("b".into(), "a".into()));
+
+            // Out of the comparison, the composer works again.
+            agent(&mut c, AgentStudioCmd::CloseCompare);
+            agent(&mut c, AgentStudioCmd::ComposerEdit("hello".into()));
+            assert_eq!(c.agents.composer.text, "hello");
+        }
+
+        #[test]
+        fn comparing_needs_a_selected_thread() {
+            let mut c = studio();
+            agent(&mut c, AgentStudioCmd::NewThread);
+            agent(&mut c, AgentStudioCmd::ToggleCompare);
+            assert!(c.agent_studio().unwrap().compare.is_none());
         }
     }
 

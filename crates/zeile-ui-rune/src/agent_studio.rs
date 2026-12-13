@@ -232,9 +232,364 @@ pub struct AgentStudioView {
     pub show_providers: bool,
     pub provider_menu: bool,
     pub model_menu: bool,
+    /// Side-by-side comparison of two threads, replacing the conversation while open.
+    pub compare: Option<AgentCompareView>,
+}
+
+// ----- comparison model ------------------------------------------------------------------
+
+/// One thread as a column of the comparison: read-only facts, no actions on the thread.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentCompareSide {
+    pub id: String,
+    pub title: String,
+    pub project: String,
+    pub branch: String,
+    pub worktree: bool,
+    pub provider: String,
+    pub model: String,
+    pub compliance: String,
+    pub state: AgentThreadState,
+    /// The newest assistant turn's text, empty when the agent has not replied.
+    pub reply: String,
+    /// That reply is still being written, so it may change.
+    pub reply_streaming: bool,
+    /// The newest error any turn reported.
+    pub error: Option<String>,
+    /// The newest assistant turn's duration, e.g. `14s`.
+    pub duration: String,
+    pub turns: usize,
+    pub tool_calls: usize,
+    pub failed_tools: usize,
+    pub files: Vec<AgentFilePill>,
+    pub added: usize,
+    pub removed: usize,
+    /// It waits on an approval (shown only; the comparison never answers it).
+    pub pending_approval: bool,
+}
+
+impl AgentCompareSide {
+    /// The column for `th`.
+    #[must_use]
+    pub fn from_detail(th: &AgentThreadDetail) -> Self {
+        let last = th
+            .turns
+            .iter()
+            .rposition(|x| x.role == AgentRole::Assistant);
+        let reply_turn = last.map(|i| &th.turns[i]);
+        let tool_calls = th.turns.iter().map(|x| x.tool_calls.len()).sum();
+        let failed_tools = th
+            .turns
+            .iter()
+            .flat_map(|x| &x.tool_calls)
+            .filter(|c| c.status == "failed")
+            .count();
+        Self {
+            id: th.id.clone(),
+            title: th.title.clone(),
+            project: th.project.clone(),
+            branch: th.branch.clone(),
+            worktree: th.worktree,
+            provider: th.provider.clone(),
+            model: th.model.clone(),
+            compliance: th.compliance.clone(),
+            state: th.state,
+            reply: reply_turn
+                .map(|x| x.text.trim().to_owned())
+                .unwrap_or_default(),
+            reply_streaming: reply_turn.is_some_and(|x| x.streaming)
+                || matches!(th.state, AgentThreadState::Working),
+            error: th.turns.iter().rev().find_map(|x| x.error.clone()),
+            duration: reply_turn.map(|x| x.duration.clone()).unwrap_or_default(),
+            turns: th.turns.len(),
+            tool_calls,
+            failed_tools,
+            files: th.files.clone(),
+            added: th.files.iter().map(|f| f.added).sum(),
+            removed: th.files.iter().map(|f| f.removed).sum(),
+            pending_approval: th.pending_approval.is_some(),
+        }
+    }
+
+    /// `Claude Code · sonnet`.
+    #[must_use]
+    pub fn provider_label(&self) -> String {
+        if self.model.is_empty() {
+            self.provider.clone()
+        } else {
+            format!("{} · {}", self.provider, self.model)
+        }
+    }
+
+    /// Still running: its reply and changes may move.
+    #[must_use]
+    pub fn in_flight(&self) -> bool {
+        self.reply_streaming
+            || matches!(
+                self.state,
+                AgentThreadState::Working | AgentThreadState::Approval
+            )
+    }
+}
+
+/// How a changed file differs between the two threads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum AgentCompareChange {
+    /// Both changed it by the same line counts.
+    #[default]
+    Same,
+    /// Both changed it, by different line counts.
+    Different,
+    OnlyBaseline,
+    OnlyOther,
+}
+
+impl AgentCompareChange {
+    /// Compare edit counts only. Matching totals do not establish patch equality.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Same => "equal counts",
+            Self::Different => "counts differ",
+            Self::OnlyBaseline => "baseline only",
+            Self::OnlyOther => "other only",
+        }
+    }
+}
+
+/// A file either thread changed, with each side's `(added, removed)` lines.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentCompareFile {
+    pub path: String,
+    pub baseline: Option<(usize, usize)>,
+    pub other: Option<(usize, usize)>,
+    pub change: AgentCompareChange,
+}
+
+/// Two threads side by side: a baseline and the thread compared against it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentCompareView {
+    /// The baseline thread's id; set while its column is `None` it was deleted.
+    pub baseline_id: String,
+    /// The compared thread's id, empty until one is picked; set while its column is `None`
+    /// it was deleted.
+    pub other_id: String,
+    pub baseline: Option<AgentCompareSide>,
+    pub other: Option<AgentCompareSide>,
+    /// Files either side changed, differing ones first, then by path.
+    pub files: Vec<AgentCompareFile>,
+    /// One line per meaningful difference, most important first.
+    pub differences: Vec<String>,
+}
+
+impl AgentCompareView {
+    /// A comparison of `baseline` (id `baseline_id`) and `other` (id `other_id`); a `None`
+    /// detail with a non-empty id reads as a deleted thread.
+    #[must_use]
+    pub fn new(
+        baseline_id: &str,
+        baseline: Option<&AgentThreadDetail>,
+        other_id: &str,
+        other: Option<&AgentThreadDetail>,
+    ) -> Self {
+        let baseline = baseline.map(AgentCompareSide::from_detail);
+        let other = other.map(AgentCompareSide::from_detail);
+        let (files, differences) = match (&baseline, &other) {
+            (Some(a), Some(b)) => {
+                let files = compare_files(a, b);
+                let differences = differences(a, b, &files);
+                (files, differences)
+            }
+            _ => (Vec::new(), Vec::new()),
+        };
+        Self {
+            baseline_id: baseline_id.to_owned(),
+            other_id: other_id.to_owned(),
+            baseline,
+            other,
+            files,
+            differences,
+        }
+    }
+
+    /// Both columns are present.
+    #[must_use]
+    pub fn ready(&self) -> bool {
+        self.baseline.is_some() && self.other.is_some()
+    }
+}
+
+fn compare_files(a: &AgentCompareSide, b: &AgentCompareSide) -> Vec<AgentCompareFile> {
+    let mut counts = std::collections::BTreeMap::new();
+    for file in &a.files {
+        counts.entry(&file.path).or_insert((None, None)).0 = Some((file.added, file.removed));
+    }
+    for file in &b.files {
+        counts.entry(&file.path).or_insert((None, None)).1 = Some((file.added, file.removed));
+    }
+    let mut files: Vec<AgentCompareFile> = counts
+        .into_iter()
+        .map(|(p, (x, y))| {
+            let change = match (x, y) {
+                (Some(x), Some(y)) if x == y => AgentCompareChange::Same,
+                (Some(_), Some(_)) => AgentCompareChange::Different,
+                (Some(_), None) => AgentCompareChange::OnlyBaseline,
+                _ => AgentCompareChange::OnlyOther,
+            };
+            AgentCompareFile {
+                path: p.to_owned(),
+                baseline: x,
+                other: y,
+                change,
+            }
+        })
+        .collect();
+    files.sort_by_key(|f| f.change == AgentCompareChange::Same);
+    files
+}
+
+fn plural(n: usize, one: &str) -> String {
+    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
+}
+
+fn differences(
+    a: &AgentCompareSide,
+    b: &AgentCompareSide,
+    files: &[AgentCompareFile],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if a.state != b.state {
+        out.push(format!(
+            "Status: {} vs {}",
+            a.state.label(),
+            b.state.label()
+        ));
+    }
+    if a.provider_label() != b.provider_label() {
+        out.push(format!(
+            "Provider: {} vs {}",
+            a.provider_label(),
+            b.provider_label()
+        ));
+    }
+    if a.error != b.error {
+        match (&a.error, &b.error) {
+            (Some(e), None) => out.push(format!("Only the baseline failed: {e}")),
+            (None, Some(e)) => out.push(format!("Only the other thread failed: {e}")),
+            _ => out.push("Both failed, with different errors".to_owned()),
+        }
+    }
+    let ra: Vec<&str> = a
+        .reply
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let rb: Vec<&str> = b
+        .reply
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if a.reply.is_empty() != b.reply.is_empty() {
+        out.push(if a.reply.is_empty() {
+            "Only the other thread has a reply".to_owned()
+        } else {
+            "Only the baseline has a reply".to_owned()
+        });
+    } else if a.reply != b.reply {
+        let mut available = std::collections::HashMap::new();
+        for line in &rb {
+            *available.entry(*line).or_insert(0usize) += 1;
+        }
+        let mut shared = 0;
+        for line in &ra {
+            if let Some(count) = available.get_mut(line)
+                && *count > 0
+            {
+                *count -= 1;
+                shared += 1;
+            }
+        }
+        out.push(format!(
+            "Replies differ: {} vs {}, {shared} shared",
+            plural(ra.len(), "line"),
+            plural(rb.len(), "line")
+        ));
+    }
+    let count = |change| files.iter().filter(|f| f.change == change).count();
+    let oa = count(AgentCompareChange::OnlyBaseline);
+    let ob = count(AgentCompareChange::OnlyOther);
+    if count(AgentCompareChange::Different) > 0 && (a.added, a.removed) == (b.added, b.removed) {
+        out.push("Line counts differ by file".into());
+    }
+    if oa > 0 {
+        out.push(format!("Only the baseline changed {}", plural(oa, "file")));
+    }
+    if ob > 0 {
+        out.push(format!(
+            "Only the other thread changed {}",
+            plural(ob, "file")
+        ));
+    }
+    if (a.added, a.removed) != (b.added, b.removed) {
+        out.push(format!(
+            "Lines: +{} -{} vs +{} -{}",
+            a.added, a.removed, b.added, b.removed
+        ));
+    }
+    if a.tool_calls != b.tool_calls {
+        out.push(format!("Tool calls: {} vs {}", a.tool_calls, b.tool_calls));
+    }
+    if a.in_flight() || b.in_flight() {
+        out.push("Still running: these results may change".to_owned());
+    }
+    if out.is_empty() {
+        out.push("Replies and change counts match".to_owned());
+    }
+    out
 }
 
 impl AgentStudioView {
+    /// A studio showing only `baseline` compared with `other`, for scenes and demos.
+    #[must_use]
+    pub fn compare_demo(baseline: AgentThreadDetail, other: AgentThreadDetail) -> Self {
+        let row = |th: &AgentThreadDetail, selected: bool| AgentThreadRow {
+            id: th.id.clone(),
+            title: th.title.clone(),
+            state: th.state,
+            provider: th.provider.split(' ').next().unwrap_or_default().to_owned(),
+            branch: if th.worktree {
+                th.branch.clone()
+            } else {
+                String::new()
+            },
+            when: String::new(),
+            selected,
+        };
+        let project = if baseline.project.is_empty() {
+            "project".to_owned()
+        } else {
+            baseline.project.clone()
+        };
+        Self {
+            projects: vec![AgentProjectGroup {
+                name: project,
+                path: String::new(),
+                active: true,
+                threads: vec![row(&baseline, false), row(&other, true)],
+            }],
+            compare: Some(AgentCompareView::new(
+                &baseline.id,
+                Some(&baseline),
+                &other.id,
+                Some(&other),
+            )),
+            thread: Some(other),
+            ..Self::default()
+        }
+    }
+
     /// The selected thread's turn is in flight (streaming, or waiting on an approval).
     #[must_use]
     pub fn working(&self) -> bool {
@@ -293,6 +648,18 @@ pub enum AgentStudioCmd {
     CloseMenus,
     /// Select the thread `delta` rows away in the rail.
     MoveThread(i32),
+    /// Open the comparison with the selected thread as the baseline, or close it.
+    ToggleCompare,
+    /// Compare this thread against the baseline.
+    CompareWith(String),
+    /// Compare the thread `delta` rows away in the rail (skipping the baseline).
+    CompareMove(i32),
+    /// Make the compared thread the baseline and the baseline the compared one.
+    SwapCompare,
+    /// Close the comparison and open this thread's conversation.
+    CompareOpen(String),
+    /// Close the comparison and go back to the conversation.
+    CloseCompare,
     /// Back to the code.
     Close,
 }
@@ -305,6 +672,9 @@ fn agent(cmd: AgentStudioCmd) -> Option<UiCommand> {
 /// nothing (chords with Ctrl or Super then reach the editor's global commands).
 #[must_use]
 pub fn agent_key(v: &AgentStudioView, key: KeyInput) -> Option<UiCommand> {
+    if let Some(c) = &v.compare {
+        return compare_key(c, key);
+    }
     let menus = v.provider_menu || v.model_menu;
     if key.alt && !key.ctrl && !key.super_key {
         return match key.key {
@@ -315,6 +685,9 @@ pub fn agent_key(v: &AgentStudioView, key: KeyInput) -> Option<UiCommand> {
             LogicalKey::Char('w') => agent(AgentStudioCmd::ToggleWorktree),
             LogicalKey::Char('p') => agent(AgentStudioCmd::ToggleProviders),
             LogicalKey::Char('f') => agent(AgentStudioCmd::ToggleFollow),
+            LogicalKey::Char('c') if !v.show_providers && v.thread.is_some() => {
+                agent(AgentStudioCmd::ToggleCompare)
+            }
             LogicalKey::Char('s') => agent(AgentStudioCmd::StopThread),
             LogicalKey::Char('a') if pending(v) => agent(AgentStudioCmd::Approve),
             LogicalKey::Char('d') if pending(v) => agent(AgentStudioCmd::Deny),
@@ -352,10 +725,46 @@ pub fn agent_key(v: &AgentStudioView, key: KeyInput) -> Option<UiCommand> {
     }
 }
 
-/// Text an input method committed while the Agent Studio is open: it lands in the composer.
+/// Keys while the comparison is open. It is read-only: nothing here edits the composer,
+/// sends a prompt, or answers an approval.
+fn compare_key(c: &AgentCompareView, key: KeyInput) -> Option<UiCommand> {
+    if key.ctrl || key.super_key {
+        return None;
+    }
+    let step = |d| agent(AgentStudioCmd::CompareMove(d));
+    if key.alt {
+        return match key.key {
+            LogicalKey::Up | LogicalKey::Char('k') => step(-1),
+            LogicalKey::Down | LogicalKey::Char('j') => step(1),
+            LogicalKey::Char('c') => agent(AgentStudioCmd::CloseCompare),
+            LogicalKey::Char('x') if c.ready() => agent(AgentStudioCmd::SwapCompare),
+            _ => None,
+        };
+    }
+    match key.key {
+        LogicalKey::Escape | LogicalKey::Char('q') => agent(AgentStudioCmd::CloseCompare),
+        LogicalKey::Up | LogicalKey::Char('k') | LogicalKey::Left | LogicalKey::Char('h') => {
+            step(-1)
+        }
+        LogicalKey::Down | LogicalKey::Char('j') | LogicalKey::Right | LogicalKey::Char('l') => {
+            step(1)
+        }
+        LogicalKey::Char('x' | 's') if c.ready() => agent(AgentStudioCmd::SwapCompare),
+        LogicalKey::Enter | LogicalKey::Char('o') if c.other.is_some() => {
+            agent(AgentStudioCmd::CompareOpen(c.other_id.clone()))
+        }
+        LogicalKey::Char('b') if c.baseline.is_some() => {
+            agent(AgentStudioCmd::CompareOpen(c.baseline_id.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// Text an input method committed while the Agent Studio is open: it lands in the composer
+/// (never while the read-only comparison is open).
 #[must_use]
 pub fn agent_text(v: &AgentStudioView, committed: &str) -> Option<UiCommand> {
-    if committed.is_empty() {
+    if committed.is_empty() || v.compare.is_some() {
         return None;
     }
     agent(AgentStudioCmd::ComposerEdit(format!(
@@ -376,6 +785,8 @@ fn pending(v: &AgentStudioView) -> bool {
 pub(crate) fn agent_studio(t: &Theme, v: &AgentStudioView) -> El {
     let main = if v.show_providers {
         providers_tab(t, v)
+    } else if let Some(c) = &v.compare {
+        compare_canvas(t, c)
     } else {
         conversation(t, v)
     };
@@ -704,7 +1115,7 @@ fn rail(t: &Theme, v: &AgentStudioView) -> El {
     for (i, p) in v.projects.iter().enumerate() {
         list = list.child(project_header(t, i, p));
         for r in &p.threads {
-            list = list.child(thread_row(t, r));
+            list = list.child(thread_row(t, r, v.compare.as_ref()));
         }
     }
     col()
@@ -765,9 +1176,41 @@ fn project_header(t: &Theme, i: usize, p: &AgentProjectGroup) -> El {
         ))
 }
 
-fn thread_row(t: &Theme, r: &AgentThreadRow) -> El {
+/// A rail row. While `compare` is open, pressing it compares the thread against the
+/// baseline (and the baseline row carries a `Base` tag) instead of selecting it.
+fn thread_row(t: &Theme, r: &AgentThreadRow, compare: Option<&AgentCompareView>) -> El {
     let id = r.id.clone();
-    let mut meta = row().gap(5.0).center_y().min_w(0.0).child(
+    let base = compare.is_some_and(|c| c.baseline_id == r.id);
+    let selected = compare.map_or(r.selected, |c| c.other_id == r.id);
+    let r = &AgentThreadRow {
+        selected,
+        ..r.clone()
+    };
+    let cmd = match compare {
+        Some(_) if base => None,
+        Some(_) => Some(AgentStudioCmd::CompareWith(id)),
+        None => Some(AgentStudioCmd::SelectThread(id)),
+    };
+    let mut meta = row().gap(5.0).center_y().min_w(0.0);
+    if base {
+        meta = meta.child(
+            el().key(format!("agent-thread-{}-base", r.id))
+                .px(5.0)
+                .h(15.0)
+                .radius(4.0)
+                .center()
+                .shrink_by(0.0)
+                .fill(t.accent_soft)
+                .help("The comparison's baseline")
+                .child(
+                    text("Base")
+                        .font(TextStyle::new(9.5, 700.0))
+                        .color(t.accent)
+                        .nowrap(),
+                ),
+        );
+    }
+    meta = meta.child(
         el().px(5.0)
             .h(15.0)
             .radius(4.0)
@@ -824,8 +1267,9 @@ fn thread_row(t: &Theme, r: &AgentThreadRow) -> El {
             .hover_fill(if r.selected { t.accent_soft } else { t.raised })
             .label(format!("Thread {} ({})", r.title, r.state.label()))
             .on_press(move |s: &mut UiState| {
-                s.host
-                    .command(UiCommand::Agent(AgentStudioCmd::SelectThread(id.clone())));
+                if let Some(cmd) = &cmd {
+                    s.host.command(UiCommand::Agent(cmd.clone()));
+                }
             })
             .child(
                 el().pt(5.0)
@@ -904,6 +1348,18 @@ fn thread_header(t: &Theme, th: &AgentThreadDetail) -> El {
             if th.worktree { t.caret } else { t.muted },
         ))
         .child(el().grow(1.0))
+        .child(
+            button_pill(
+                t,
+                "agent-compare",
+                Some("split"),
+                "Compare".to_owned(),
+                "Compare this thread side by side with another",
+                false,
+                AgentStudioCmd::ToggleCompare,
+            )
+            .help_keys(vec!["alt".to_owned(), "c".to_owned()]),
+        )
         .child(pill(
             t,
             "agent-provider-badge".into(),
@@ -1497,6 +1953,482 @@ fn model_menu(t: &Theme, v: &AgentStudioView) -> El {
     m
 }
 
+// ----- comparison ------------------------------------------------------------------------
+
+/// A small pressable action in the comparison.
+fn compare_button(
+    t: &Theme,
+    key: &str,
+    icon: Option<&str>,
+    label: &str,
+    help: &str,
+    keys: &[&str],
+    cmd: AgentStudioCmd,
+) -> El {
+    button_pill(t, key, icon, label.to_owned(), help, false, cmd).help_keys(
+        keys.iter()
+            .map(|k| (*k).to_owned())
+            .collect::<Vec<String>>(),
+    )
+}
+
+fn compare_canvas(t: &Theme, c: &AgentCompareView) -> El {
+    let mut actions = row()
+        .key("agent-compare-actions")
+        .gap(6.0)
+        .center_y()
+        .shrink_by(0.0)
+        .child(compare_button(
+            t,
+            "agent-compare-prev",
+            None,
+            "↑ Prev",
+            "Compare the previous thread",
+            &["k"],
+            AgentStudioCmd::CompareMove(-1),
+        ))
+        .child(compare_button(
+            t,
+            "agent-compare-next",
+            None,
+            "↓ Next",
+            "Compare the next thread",
+            &["j"],
+            AgentStudioCmd::CompareMove(1),
+        ));
+    if c.ready() {
+        actions = actions.child(compare_button(
+            t,
+            "agent-compare-swap",
+            Some("refresh-cw"),
+            "Swap",
+            "Make the compared thread the baseline",
+            &["x"],
+            AgentStudioCmd::SwapCompare,
+        ));
+    }
+    actions = actions.child(motion::quick(
+        el().key("agent-compare-close")
+            .size(24.0, 24.0)
+            .radius(6.0)
+            .center()
+            .hover_fill(t.raised)
+            .label("Close comparison")
+            .help("Back to the conversation")
+            .help_keys(vec!["esc".to_owned()])
+            .on_press(|s: &mut UiState| {
+                s.host
+                    .command(UiCommand::Agent(AgentStudioCmd::CloseCompare));
+            })
+            .child(icons::glyph("x", 13.0, t.muted)),
+    ));
+    let header = row()
+        .key("agent-compare-header")
+        .w_full()
+        .h(44.0)
+        .shrink_by(0.0)
+        .px(18.0)
+        .gap(10.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
+        .child(icons::glyph("split", 14.0, t.accent))
+        .child(
+            text("Compare threads")
+                .key("agent-compare-title")
+                .font(TextStyle::new(14.0, 650.0))
+                .color(t.text)
+                .nowrap(),
+        )
+        .child(
+            small("Read-only: nothing here sends, edits, or approves", t.dim)
+                .min_w(0.0)
+                .shrink()
+                .truncate(),
+        )
+        .child(el().grow(1.0))
+        .child(actions);
+
+    let mut body = col()
+        .w_full()
+        .min_w(0.0)
+        .max_w(1200.0)
+        .gap(14.0)
+        .px(24.0)
+        .py(18.0);
+    if c.ready() {
+        body = body.child(differences_card(t, c));
+    }
+    body = body.child(
+        row()
+            .key("agent-compare-columns")
+            .w_full()
+            .min_w(0.0)
+            .gap(14.0)
+            .items_start()
+            .child(compare_column(
+                t,
+                "baseline",
+                "Baseline",
+                &c.baseline_id,
+                c.baseline.as_ref(),
+            ))
+            .child(compare_column(
+                t,
+                "other",
+                "Compared",
+                &c.other_id,
+                c.other.as_ref(),
+            )),
+    );
+    if c.ready() && !c.files.is_empty() {
+        body = body.child(files_table(t, c));
+    }
+    col()
+        .key("agent-compare")
+        .grow(1.0)
+        .w(0.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .child(header)
+        .child(
+            col()
+                .key("agent-compare-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .items_start()
+                .child(row().w_full().justify_center().child(body)),
+        )
+}
+
+fn differences_card(t: &Theme, c: &AgentCompareView) -> El {
+    let mut card = col()
+        .key("agent-compare-diffs")
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(10.0)
+        .gap(5.0)
+        .radius(9.0)
+        .fill(t.raised)
+        .border(1.0, t.hairline)
+        .child(small("Differences", t.dim));
+    for (i, d) in c.differences.iter().enumerate() {
+        card = card.child(
+            row()
+                .key(format!("agent-compare-diff-{i}"))
+                .w_full()
+                .min_w(0.0)
+                .gap(7.0)
+                .center_y()
+                .child(
+                    el().size(4.0, 4.0)
+                        .radius(2.0)
+                        .shrink_by(0.0)
+                        .fill(t.accent),
+                )
+                .child(
+                    text(d.clone())
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(t.text)
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        );
+    }
+    card
+}
+
+/// One side of the comparison, or its empty or deleted state.
+fn compare_column(
+    t: &Theme,
+    slot: &str,
+    heading: &str,
+    id: &str,
+    side: Option<&AgentCompareSide>,
+) -> El {
+    let col_el = col()
+        .key(format!("agent-compare-{slot}"))
+        .grow(1.0)
+        .w(0.0)
+        .min_w(0.0)
+        .px(14.0)
+        .py(12.0)
+        .gap(8.0)
+        .radius(10.0)
+        .fill(t.chrome)
+        .border(
+            1.0,
+            if slot == "baseline" {
+                t.accent.alpha(0.55)
+            } else {
+                t.hairline
+            },
+        );
+    let head = row().gap(6.0).center_y().child(
+        text(heading.to_uppercase())
+            .font(TextStyle::new(10.5, 700.0))
+            .color(if slot == "baseline" {
+                t.accent
+            } else {
+                t.muted
+            })
+            .nowrap(),
+    );
+    let Some(sd) = side else {
+        let (title, hint) = if id.is_empty() {
+            (
+                "Pick a thread to compare",
+                "Press a thread in the rail, or j and k to step through them.",
+            )
+        } else {
+            (
+                "This thread was deleted",
+                "Pick another thread from the rail, or close the comparison.",
+            )
+        };
+        return col_el.child(head).child(
+            col()
+                .key(format!("agent-compare-{slot}-empty"))
+                .w_full()
+                .py(28.0)
+                .gap(6.0)
+                .center()
+                .child(icons::glyph(
+                    if id.is_empty() { "split" } else { "trash" },
+                    22.0,
+                    t.dim,
+                ))
+                .child(text(title).font(TextStyle::new(13.0, 650.0)).color(t.text))
+                .child(
+                    text(hint)
+                        .font(TextStyle::new(11.5, 450.0))
+                        .color(t.muted)
+                        .max_w(320.0)
+                        .wrap(),
+                ),
+        );
+    };
+    let open_id = sd.id.clone();
+    let head = head.child(el().grow(1.0)).child(motion::quick(
+        el().key(format!("agent-compare-{slot}-open"))
+            .h(20.0)
+            .px(8.0)
+            .radius(5.0)
+            .center()
+            .hover_fill(t.raised)
+            .label(format!("Open {}", sd.title))
+            .help("Open this thread's conversation")
+            .help_keys(vec![
+                if slot == "baseline" { "b" } else { "enter" }.to_owned(),
+            ])
+            .on_press(move |s: &mut UiState| {
+                s.host.command(UiCommand::Agent(AgentStudioCmd::CompareOpen(
+                    open_id.clone(),
+                )));
+            })
+            .child(small("Open", t.muted)),
+    ));
+    let title = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(status_dot(t, format!("agent-compare-{slot}-dot"), sd.state))
+        .child(
+            text(if sd.title.is_empty() {
+                "Untitled thread".to_owned()
+            } else {
+                sd.title.clone()
+            })
+            .key(format!("agent-compare-{slot}-title"))
+            .font(TextStyle::new(13.5, 650.0))
+            .color(t.text)
+            .min_w(0.0)
+            .shrink()
+            .truncate(),
+        )
+        .child(small(sd.state.label(), sd.state.tone(t)));
+    let mut badges = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .gaps(6.0, 6.0)
+        .child(pill(
+            t,
+            format!("agent-compare-{slot}-provider"),
+            Some("bot"),
+            sd.provider_label(),
+            t.muted,
+        ));
+    if !sd.compliance.is_empty() {
+        badges = badges.child(compliance_badge(
+            t,
+            &format!("agent-compare-{slot}-lane"),
+            &sd.compliance,
+        ));
+    }
+    if !sd.branch.is_empty() {
+        badges = badges.child(pill(
+            t,
+            format!("agent-compare-{slot}-branch"),
+            Some(if sd.worktree { "git-branch" } else { "folder" }),
+            sd.branch.clone(),
+            if sd.worktree { t.caret } else { t.muted },
+        ));
+    }
+    let mut stats = format!(
+        "{} · {} · +{} -{} in {}",
+        plural(sd.turns, "turn"),
+        plural(sd.tool_calls, "tool call"),
+        sd.added,
+        sd.removed,
+        plural(sd.files.len(), "file")
+    );
+    if sd.failed_tools > 0 {
+        stats.push_str(&format!(" · {} failed", sd.failed_tools));
+    }
+    if !sd.duration.is_empty() {
+        stats.push_str(&format!(" · {}", sd.duration));
+    }
+    let mut out = col_el
+        .child(head)
+        .child(title)
+        .child(badges)
+        .child(small(stats, t.dim).key(format!("agent-compare-{slot}-stats")));
+    if sd.in_flight() {
+        out = out.child(
+            row()
+                .key(format!("agent-compare-{slot}-streaming"))
+                .gap(5.0)
+                .center_y()
+                .child(el().size(5.0, 5.0).radius(2.5).fill(t.caret))
+                .child(small(
+                    if sd.pending_approval {
+                        "Waiting on an approval; answer it in the conversation"
+                    } else {
+                        "Still running; the reply may change"
+                    },
+                    if sd.pending_approval {
+                        t.warning
+                    } else {
+                        t.caret
+                    },
+                )),
+        );
+    }
+    if let Some(e) = &sd.error {
+        out = out.child(
+            text(e.clone())
+                .key(format!("agent-compare-{slot}-error"))
+                .font(TextStyle::new(11.5, 550.0).mono())
+                .color(t.error)
+                .min_w(0.0)
+                .wrap(),
+        );
+    }
+    let reply = if sd.reply.is_empty() {
+        text(if sd.in_flight() {
+            "Waiting for the first reply…"
+        } else {
+            "No reply yet"
+        })
+        .font(TextStyle::new(12.0, 450.0))
+        .color(t.dim)
+    } else {
+        text(sd.reply.clone())
+            .font(TextStyle::new(12.5, 450.0))
+            .color(t.text)
+            .min_w(0.0)
+            .wrap()
+    };
+    out.child(small("Final reply", t.dim)).child(
+        col()
+            .key(format!("agent-compare-{slot}-reply"))
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .py(10.0)
+            .radius(8.0)
+            .fill(t.raised)
+            .border(1.0, t.hairline)
+            .child(reply),
+    )
+}
+
+fn counts_cell(t: &Theme, key: String, counts: Option<(usize, usize)>) -> El {
+    let cell = row().key(key).w(96.0).shrink_by(0.0).gap(6.0).center_y();
+    match counts {
+        Some((a, r)) => cell
+            .child(mono(format!("+{a}"), t.success))
+            .child(mono(format!("-{r}"), t.error)),
+        None => cell.child(mono("—", t.dim)),
+    }
+}
+
+fn files_table(t: &Theme, c: &AgentCompareView) -> El {
+    let mut table = col()
+        .key("agent-compare-files")
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(10.0)
+        .gap(4.0)
+        .radius(9.0)
+        .fill(t.chrome)
+        .border(1.0, t.hairline)
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .child(small("Changed files", t.dim).grow(1.0).min_w(0.0))
+                .child(small("Baseline", t.dim).w(96.0).shrink_by(0.0))
+                .child(small("Compared", t.dim).w(96.0).shrink_by(0.0))
+                .child(small("", t.dim).w(86.0).shrink_by(0.0)),
+        );
+    for (i, f) in c.files.iter().enumerate() {
+        let tone = match f.change {
+            AgentCompareChange::Same => t.dim,
+            AgentCompareChange::Different => t.warning,
+            AgentCompareChange::OnlyBaseline => t.accent,
+            AgentCompareChange::OnlyOther => t.caret,
+        };
+        table = table.child(
+            row()
+                .key(format!("agent-compare-file-{i}"))
+                .w_full()
+                .min_w(0.0)
+                .h(22.0)
+                .gap(10.0)
+                .center_y()
+                .child(icons::glyph(icons::file_icon(&f.path), 11.0, t.accent))
+                .child(
+                    text(f.path.clone())
+                        .font(TextStyle::new(11.0, 550.0).mono())
+                        .color(t.text)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate_head(),
+                )
+                .child(counts_cell(
+                    t,
+                    format!("agent-compare-file-{i}-baseline"),
+                    f.baseline,
+                ))
+                .child(counts_cell(
+                    t,
+                    format!("agent-compare-file-{i}-other"),
+                    f.other,
+                ))
+                .child(small(f.change.label(), tone).w(86.0).shrink_by(0.0)),
+        );
+    }
+    table
+}
+
 // ----- providers tab ---------------------------------------------------------------------
 
 fn providers_tab(t: &Theme, v: &AgentStudioView) -> El {
@@ -1657,6 +2589,187 @@ mod tests {
         assert_eq!(
             agent_key(&menus, KeyInput::new(LogicalKey::Escape)),
             Some(UiCommand::Agent(AgentStudioCmd::CloseMenus))
+        );
+    }
+
+    fn detail(id: &str, provider: &str, state: AgentThreadState, reply: &str) -> AgentThreadDetail {
+        AgentThreadDetail {
+            id: id.into(),
+            title: format!("Thread {id}"),
+            provider: provider.into(),
+            model: "m".into(),
+            state,
+            turns: vec![
+                AgentTurnView {
+                    role: AgentRole::User,
+                    text: "Fix the parser".into(),
+                    ..AgentTurnView::default()
+                },
+                AgentTurnView {
+                    role: AgentRole::Assistant,
+                    text: reply.into(),
+                    streaming: state == AgentThreadState::Working,
+                    tool_calls: vec![AgentToolCallView {
+                        status: "done".into(),
+                        ..AgentToolCallView::default()
+                    }],
+                    ..AgentTurnView::default()
+                },
+            ],
+            ..AgentThreadDetail::default()
+        }
+    }
+
+    fn file(path: &str, added: usize, removed: usize) -> AgentFilePill {
+        AgentFilePill {
+            path: path.into(),
+            added,
+            removed,
+        }
+    }
+
+    #[test]
+    fn comparison_lists_replies_files_and_meaningful_differences() {
+        let mut a = detail(
+            "a",
+            "Claude Code",
+            AgentThreadState::Done,
+            "Split the lexer.\nAll tests pass.",
+        );
+        a.files = vec![file("src/lexer.rs", 40, 12), file("src/lib.rs", 2, 1)];
+        let mut b = detail(
+            "b",
+            "Codex CLI",
+            AgentThreadState::Failed,
+            "Split the lexer.\nTests fail.",
+        );
+        b.files = vec![
+            file("src/lexer.rs", 38, 12),
+            file("src/parse.rs", 9, 0),
+            file("src/lib.rs", 2, 1),
+        ];
+        b.turns[1].error = Some("exit 101".into());
+        let c = AgentCompareView::new("a", Some(&a), "b", Some(&b));
+        assert!(c.ready());
+        let base = c.baseline.as_ref().unwrap();
+        assert_eq!(base.reply, "Split the lexer.\nAll tests pass.");
+        assert_eq!((base.added, base.removed, base.tool_calls), (42, 13, 1));
+        assert_eq!(c.other.as_ref().unwrap().error.as_deref(), Some("exit 101"));
+        let changes: Vec<(&str, AgentCompareChange)> = c
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.change))
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                ("src/lexer.rs", AgentCompareChange::Different),
+                ("src/parse.rs", AgentCompareChange::OnlyOther),
+                ("src/lib.rs", AgentCompareChange::Same),
+            ],
+            "differing files come first"
+        );
+        assert_eq!(c.files[1].baseline, None);
+        assert_eq!(c.files[1].other, Some((9, 0)));
+        let d = c.differences.join("\n");
+        for want in [
+            "Status: Done vs Failed",
+            "Provider: Claude Code · m vs Codex CLI · m",
+            "Only the other thread failed: exit 101",
+            "Replies differ: 2 lines vs 2 lines, 1 shared",
+            "Only the other thread changed 1 file",
+            "Lines: +42 -13 vs +49 -13",
+        ] {
+            assert!(d.contains(want), "{want} in {d}");
+        }
+        assert!(!d.contains("Still running"));
+
+        // The same thread twice has nothing to report.
+        let same = AgentCompareView::new("a", Some(&a), "a2", Some(&a));
+        assert_eq!(same.differences, ["Replies and change counts match"]);
+    }
+
+    #[test]
+    fn comparison_handles_empty_deleted_and_streaming_sides() {
+        let a = detail("a", "Claude Code", AgentThreadState::Done, "Done.");
+        let picking = AgentCompareView::new("a", Some(&a), "", None);
+        assert!(!picking.ready());
+        assert!(picking.differences.is_empty() && picking.files.is_empty());
+        let deleted = AgentCompareView::new("a", Some(&a), "gone", None);
+        assert_eq!(deleted.other_id, "gone");
+        assert!(deleted.other.is_none());
+
+        let mut live = detail("b", "Claude Code", AgentThreadState::Working, "");
+        live.turns.truncate(1);
+        let c = AgentCompareView::new("a", Some(&a), "b", Some(&live));
+        let other = c.other.as_ref().unwrap();
+        assert!(other.in_flight() && other.reply.is_empty());
+        assert!(
+            c.differences
+                .iter()
+                .any(|d| d == "Only the baseline has a reply")
+        );
+        assert!(c.differences.iter().any(|d| d.starts_with("Still running")));
+    }
+
+    #[test]
+    fn comparison_keys_navigate_and_never_write() {
+        let a = detail("a", "Claude Code", AgentThreadState::Done, "x");
+        let mut b = detail("b", "Codex CLI", AgentThreadState::Approval, "y");
+        b.pending_approval = Some(AgentApprovalView::default());
+        let mut v = AgentStudioView::compare_demo(a, b);
+        v.composer.text = "draft".into();
+        let cmd = |v: &AgentStudioView, k: KeyInput| agent_key(v, k);
+        let a = |c| Some(UiCommand::Agent(c));
+        assert_eq!(
+            cmd(&v, KeyInput::new(LogicalKey::Escape)),
+            a(AgentStudioCmd::CloseCompare)
+        );
+        assert_eq!(
+            cmd(&v, KeyInput::char('j')),
+            a(AgentStudioCmd::CompareMove(1))
+        );
+        assert_eq!(
+            cmd(&v, KeyInput::new(LogicalKey::Up)),
+            a(AgentStudioCmd::CompareMove(-1))
+        );
+        assert_eq!(cmd(&v, KeyInput::char('x')), a(AgentStudioCmd::SwapCompare));
+        assert_eq!(
+            cmd(&v, KeyInput::new(LogicalKey::Enter)),
+            a(AgentStudioCmd::CompareOpen("b".into()))
+        );
+        assert_eq!(
+            cmd(&v, KeyInput::char('b')),
+            a(AgentStudioCmd::CompareOpen("a".into()))
+        );
+        let alt = |c: char| KeyInput {
+            alt: true,
+            ..KeyInput::char(c)
+        };
+        assert_eq!(cmd(&v, alt('c')), a(AgentStudioCmd::CloseCompare));
+        // No composer edits, prompts, or approval answers while comparing.
+        assert_eq!(cmd(&v, KeyInput::char('z')), None);
+        assert_eq!(cmd(&v, KeyInput::new(LogicalKey::Backspace)), None);
+        assert_eq!(cmd(&v, alt('a')), None);
+        assert_eq!(cmd(&v, alt('d')), None);
+        assert_eq!(cmd(&v, KeyInput::ctrl('p')), None, "global chords pass");
+        assert_eq!(agent_text(&v, "ü"), None);
+
+        // Picking: no swap or open until a thread is chosen.
+        v.compare = Some(AgentCompareView::new("a", v.thread.as_ref(), "", None));
+        assert_eq!(cmd(&v, KeyInput::char('x')), None);
+        assert_eq!(cmd(&v, KeyInput::new(LogicalKey::Enter)), None);
+
+        // Alt+C opens it from a conversation.
+        let plain = AgentStudioView {
+            thread: Some(AgentThreadDetail::default()),
+            ..view()
+        };
+        assert_eq!(cmd(&plain, alt('c')), a(AgentStudioCmd::ToggleCompare));
+        assert_eq!(
+            cmd(&view(), alt('c')),
+            None,
+            "nothing to compare without a thread"
         );
     }
 
