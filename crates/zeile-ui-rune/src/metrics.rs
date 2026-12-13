@@ -95,12 +95,37 @@ pub(crate) const MD_PAD_X: f32 = 36.0;
 pub(crate) const SIDEBAR_W: f32 = 316.0;
 /// Height of the top command strip.
 pub(crate) const STRIP_H: f32 = 34.0;
+/// Height of the top command strip in compact chrome.
+pub(crate) const COMPACT_STRIP_H: f32 = 26.0;
 /// Height of a pane's tab strip.
 pub(crate) const TAB_H: f32 = 32.0;
+/// Height of a pane's tab strip in compact chrome.
+pub(crate) const COMPACT_TAB_H: f32 = 26.0;
 /// Height of a pane's breadcrumb.
 pub(crate) const CRUMB_H: f32 = 22.0;
 /// Height of the status line.
 pub(crate) const STATUS_H: f32 = 24.0;
+
+/// Height of the top command strip for the active chrome density.
+pub(crate) const fn strip_h(compact: bool) -> f32 {
+    if compact { COMPACT_STRIP_H } else { STRIP_H }
+}
+
+/// Height of a pane's tab strip for the active chrome density.
+pub(crate) const fn tab_h(compact: bool) -> f32 {
+    if compact { COMPACT_TAB_H } else { TAB_H }
+}
+
+/// Total header height above a pane's text body (tab strip plus optional breadcrumb).
+pub(crate) const fn pane_chrome_h(zen: bool, minimal: bool, compact: bool) -> f32 {
+    if zen {
+        0.0
+    } else if minimal || compact {
+        tab_h(compact)
+    } else {
+        TAB_H + CRUMB_H
+    }
+}
 /// Width of a pane's overview ruler.
 pub(crate) const RULER_W: f32 = 10.0;
 /// Hit area of a split divider (it draws as a 1pt hairline).

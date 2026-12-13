@@ -138,6 +138,7 @@ struct PaneCache {
 /// The state Rune owns: the editor host and render caches.
 pub struct UiState {
     pub(crate) host: Box<dyn EditorHost>,
+    workspace_epoch: Cell<u64>,
     pub(crate) scenes: Vec<&'static str>,
     cache: RefCell<HashMap<PaneId, PaneCache>>,
     empty: BufferDecorations,
@@ -203,6 +204,7 @@ impl UiState {
     #[must_use]
     pub fn new(host: Box<dyn EditorHost>) -> Self {
         Self {
+            workspace_epoch: Cell::new(host.workspace_epoch()),
             host,
             scenes: Vec::new(),
             cache: RefCell::new(HashMap::new()),
@@ -726,8 +728,31 @@ impl UiState {
         found
     }
 
+    /// Pane and buffer numbers start over on project switch. Discard the
+    /// previous project's layout before reporting offsets from the new panes.
+    pub(crate) fn sync_workspace_epoch(&self) -> bool {
+        let epoch = self.host.workspace_epoch();
+        if self.workspace_epoch.replace(epoch) == epoch {
+            return false;
+        }
+        self.followed.set(None);
+        self.visible.borrow_mut().clear();
+        self.cache.borrow_mut().clear();
+        self.parsed.borrow_mut().clear();
+        self.parsed_org.borrow_mut().clear();
+        self.pane_widths.borrow_mut().clear();
+        self.pane_heights.borrow_mut().clear();
+        self.pane_bodies.borrow_mut().clear();
+        self.hscroll.borrow_mut().clear();
+        self.ruler_thumbs.borrow_mut().clear();
+        self.scroll_restored.borrow_mut().clear();
+        self.scroll_probes.borrow_mut().clear();
+        true
+    }
+
     /// Drops caches of panes and buffers that no longer exist.
     pub(crate) fn prune(&self) {
+        self.sync_workspace_epoch();
         let ws = self.host.workspace();
         self.cache
             .borrow_mut()

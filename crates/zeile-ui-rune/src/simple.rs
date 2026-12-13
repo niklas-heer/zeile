@@ -36,10 +36,13 @@ pub struct SimpleHost {
     commands: Vec<UiCommand>,
     waker: Option<UiWaker>,
     version: u64,
+    polled_version: u64,
     theme: ThemePalette,
     theme_name: String,
     zen: bool,
     minimal: bool,
+    compact: bool,
+    active_symbol: String,
     terminal: Option<TerminalDrawer>,
     agent: Option<AgentFollowBanner>,
     toasts: Vec<UiToast>,
@@ -121,6 +124,18 @@ impl SimpleHost {
     pub fn set_chrome_modes(&mut self, zen: bool, minimal: bool) {
         self.zen = zen;
         self.minimal = minimal;
+        self.version += 1;
+    }
+
+    /// Turns compact chrome on or off.
+    pub fn set_compact_chrome(&mut self, compact: bool) {
+        self.compact = compact;
+        self.version += 1;
+    }
+
+    /// Sets the active symbol shown in the pane breadcrumb (or compact inline trail).
+    pub fn set_active_symbol(&mut self, symbol: impl Into<String>) {
+        self.active_symbol = symbol.into();
         self.version += 1;
     }
 
@@ -603,11 +618,13 @@ impl EditorHost for SimpleHost {
             },
             zen_mode: self.zen,
             minimal_mode: self.minimal,
+            compact_chrome: self.compact,
             zen_width: 760.0,
             terminal_visible: self.terminal.as_ref().is_some_and(|t| t.visible),
             agent_following: self.agent.as_ref().is_some_and(|a| a.active),
             branch: self.branch.clone(),
             agent_running: self.agent_running,
+            active_symbol: self.active_symbol.clone(),
             ..ChromeInfo::default()
         }
     }
@@ -673,7 +690,12 @@ impl EditorHost for SimpleHost {
     }
 
     fn poll(&mut self, _now_secs: f64) -> bool {
-        false
+        if self.polled_version != self.version {
+            self.polled_version = self.version;
+            true
+        } else {
+            false
+        }
     }
 
     fn handle_key(&mut self, key: KeyInput) -> bool {
@@ -727,6 +749,7 @@ impl EditorHost for SimpleHost {
             }
             UiCommand::ToggleZen => self.zen = !self.zen,
             UiCommand::ToggleMinimal => self.minimal = !self.minimal,
+            UiCommand::ToggleCompactChrome => self.compact = !self.compact,
             UiCommand::OverlayClose | UiCommand::OverlayPick(_) => self.overlay = None,
             UiCommand::CapabilityDecision { .. } => self.capability = None,
             UiCommand::ConflictDecision { .. } => self.conflict = None,

@@ -241,6 +241,7 @@ impl PromptState {
 /// The editor behind the UI.
 pub struct Controller {
     pub(crate) ws: Workspace,
+    pub(crate) workspace_epoch: u64,
     pub(crate) live_notes: crate::live_notes::LiveNotes,
     pub(crate) root: PathBuf,
     pub(crate) opts: ControllerOptions,
@@ -318,6 +319,7 @@ pub struct Controller {
     pub(crate) zen_mode: bool,
     /// Minimal chrome: no top toolbar.
     pub(crate) minimal_mode: bool,
+    pub(crate) compact_chrome: bool,
     /// Width of the zen text column (from `config.mr`, scenes may override it).
     pub(crate) zen_width: u32,
     /// The sidebar plugin shown before zen mode (restored on the way out).
@@ -420,6 +422,7 @@ impl Controller {
         }
         let mut c = Self {
             ws: Workspace::new(),
+            workspace_epoch: 0,
             live_notes: Default::default(),
             root,
             opts,
@@ -472,6 +475,7 @@ impl Controller {
             offline: false,
             zen_mode: false,
             minimal_mode: false,
+            compact_chrome: false,
             zen_width: 780,
             sidebar_before_zen: None,
             vault_disk: VaultGraph::default(),
@@ -1988,6 +1992,7 @@ impl Controller {
             CommandId::Quit => self.save_session(),
             CommandId::ToggleZenMode => self.toggle_zen(),
             CommandId::ToggleMinimalMode => self.toggle_minimal(),
+            CommandId::ToggleCompactChrome => self.toggle_compact(),
             CommandId::FollowLink => self.follow_link(),
             CommandId::ToggleFoldAtCursor => self.toggle_fold_at_cursor(),
             CommandId::CycleGlobalFolds => self.cycle_global_folds(),
@@ -2181,8 +2186,10 @@ impl Controller {
     /// diagnostics, the vault, and pending requests. The keymap and theme stay.
     pub(crate) fn reset_workspace_state(&mut self) {
         let preset = self.ws.keymap().preset();
+        self.workspace_epoch += 1;
         self.ws = Workspace::new();
         self.live_notes = Default::default();
+        self.compact_chrome = false;
         self.set_keymap_preset(preset);
         self.decorations.clear();
         self.symbols.clear();
@@ -2393,6 +2400,7 @@ impl Controller {
 
     /// Re-applies the theme and keymap home picked in an earlier run, when they still exist.
     fn apply_session_preferences(&mut self, session: &Session) {
+        self.compact_chrome = session.compact_chrome;
         if let Some(theme) = &session.theme
             && self.set_theme(theme)
         {
@@ -2410,6 +2418,7 @@ impl Controller {
     /// (or, for sessions without a layout, its active file), and its picked theme and
     /// keymap. Files that moved or no longer exist are skipped and their panes dropped.
     pub fn restore(&mut self, session: &Session) -> usize {
+        self.workspace_epoch += 1;
         self.apply_session_preferences(session);
         let files: Vec<_> = session.existing_files().into_iter().cloned().collect();
         let mut opened: Vec<(PathBuf, BufferId)> = Vec::new();
@@ -2476,6 +2485,7 @@ impl Controller {
             .and_then(TextDocument::path);
         let mut session = Session::capture(&self.ws, &self.root, active);
         self.preserve_tour_session(&mut session);
+        session.compact_chrome = self.compact_chrome;
         session.theme.clone_from(&self.chosen_theme);
         session.keymap = self.chosen_keymap.map(|p| p.id().to_owned());
         session
@@ -2487,7 +2497,10 @@ impl Controller {
             return;
         };
         let session = self.capture_session();
-        let has_preferences = session.theme.is_some() || session.keymap.is_some();
+        let has_preferences = session.theme.is_some()
+            || session.keymap.is_some()
+            || session.compact_chrome
+            || self.last_session.as_ref().is_some_and(|s| s.compact_chrome);
         if (session.files.is_empty() && !has_preferences)
             || self.last_session.as_ref() == Some(&session)
         {
@@ -2697,6 +2710,10 @@ impl Drop for Controller {
 }
 
 impl EditorHost for Controller {
+    fn workspace_epoch(&self) -> u64 {
+        self.workspace_epoch
+    }
+
     fn workspace(&self) -> &Workspace {
         &self.ws
     }
@@ -2733,6 +2750,7 @@ impl EditorHost for Controller {
             theme_name: self.theme_name(),
             zen_mode: self.zen_mode,
             minimal_mode: self.minimal_mode && !self.zen_mode,
+            compact_chrome: self.compact_chrome,
             zen_width: self.zen_width as f32,
             zen_hint: self.zen_hint(),
             terminal_visible: self.studio.drawer.visible,
@@ -3004,6 +3022,7 @@ impl EditorHost for Controller {
             UiCommand::OpenOrgAgenda => self.open_org_agenda(),
             UiCommand::ToggleZen => self.toggle_zen(),
             UiCommand::ToggleMinimal => self.toggle_minimal(),
+            UiCommand::ToggleCompactChrome => self.toggle_compact(),
             UiCommand::ReloadPlugins => self.reload_plugins(),
             UiCommand::ReloadConfig => self.reload_config(),
             UiCommand::PluginAction { plugin, action } => self.plugin_action(&plugin, action),

@@ -469,6 +469,8 @@ pub enum CommandId {
     ToggleZenMode,
     /// Hides secondary chrome but keeps the status line (minimal mode).
     ToggleMinimalMode,
+    /// Keep navigation visible with a smaller strip and tabs.
+    ToggleCompactChrome,
     /// Follows the `[[wikilink]]`, Org link, or Markdown link under the cursor.
     FollowLink,
     /// Folds or unfolds the heading subtree at the cursor.
@@ -760,6 +762,11 @@ static COMMANDS: &[(&str, CommandId, &str)] = &[
         "Keymap home picker",
     ),
     (
+        "toggle_compact_chrome",
+        CommandId::ToggleCompactChrome,
+        "Toggle compact chrome",
+    ),
+    (
         "open_inspector",
         CommandId::OpenInspector,
         "Plugin & config inspector",
@@ -984,6 +991,7 @@ static ALIASES: &[(&str, &str)] = &[
     ("rotate_view_reverse", "focus_prev_pane"),
     ("zen", "toggle_zen_mode"),
     ("minimal", "toggle_minimal_mode"),
+    ("compact", "toggle_compact_chrome"),
     ("org_todo", "org_cycle_todo"),
     ("org_checkbox", "org_toggle_checkbox"),
     ("graph", "open_vault_graph"),
@@ -1072,6 +1080,7 @@ static PALETTE_COMMANDS: &[CommandId] = &[
     CommandId::ToggleMarkdownProjection,
     CommandId::ToggleZenMode,
     CommandId::ToggleMinimalMode,
+    CommandId::ToggleCompactChrome,
     CommandId::ToggleFoldAtCursor,
     CommandId::CycleGlobalFolds,
     CommandId::OpenVaultGraph,
@@ -1314,6 +1323,7 @@ impl CommandId {
             | Self::ToggleSidebar
             | Self::ToggleZenMode
             | Self::ToggleMinimalMode
+            | Self::ToggleCompactChrome
             | Self::ToggleFoldAtCursor
             | Self::CycleGlobalFolds
             | Self::OpenVaultGraph
@@ -1429,6 +1439,7 @@ impl CommandId {
                 | Self::PluginKeyAction(_)
                 | Self::ToggleZenMode
                 | Self::ToggleMinimalMode
+                | Self::ToggleCompactChrome
                 | Self::FollowLink
                 | Self::ToggleFoldAtCursor
                 | Self::CycleGlobalFolds
@@ -1802,6 +1813,7 @@ fn notes_leader_bindings() -> Vec<(&'static str, KeyAction)> {
         ("space z", cmd(C::ToggleZenMode)),
         ("space Z", cmd(C::ToggleMinimalMode)),
         ("space t z", cmd(C::ToggleZenMode)),
+        ("space t d", cmd(C::ToggleCompactChrome)),
         ("space a", cmd(C::OpenOrgAgenda)),
         ("space n a", cmd(C::OpenOrgAgenda)),
         ("space n t", cmd(C::OrgCycleTodo)),
@@ -2543,6 +2555,7 @@ impl Keymap {
             ("C-c F", cmd(C::ToggleAgentFollow)),
             ("C-c W", cmd(C::OpenWrapped)),
             ("C-h p", cmd(C::OpenPluginManager)),
+            ("C-c d", cmd(C::ToggleCompactChrome)),
         ];
         km.bind_table(EMACS_MODES, &chords);
         km.label_table(
@@ -5324,6 +5337,7 @@ impl Workspace {
             | C::PluginKeyAction(_)
             | C::ToggleZenMode
             | C::ToggleMinimalMode
+            | C::ToggleCompactChrome
             | C::FollowLink
             | C::ToggleFoldAtCursor
             | C::CycleGlobalFolds

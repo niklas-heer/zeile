@@ -13,7 +13,7 @@ use crate::graph::{GRAPH_PLUGIN, mini_graph_card};
 use crate::host::{ChromeInfo, UiCommand};
 use crate::icons;
 use crate::metrics::{
-    CRUMB_H, DIVIDER_HIT, RULER_W, SIDEBAR_W, STATUS_H, STRIP_H, TAB_H, ZEN_MAX_W, ZEN_MIN_W,
+    DIVIDER_HIT, RULER_W, SIDEBAR_W, STATUS_H, ZEN_MAX_W, ZEN_MIN_W, pane_chrome_h, strip_h,
 };
 use crate::motion;
 use crate::overlay::{capability_modal, quit_modal, render_overlay, whichkey_sheet};
@@ -58,7 +58,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         let top = if chrome.zen_mode || chrome.minimal_mode {
             0.0
         } else {
-            STRIP_H
+            strip_h(chrome.compact_chrome)
         };
         let status = if chrome.zen_mode { 64.0 } else { STATUS_H };
         let drawer = if !chrome.zen_mode && s.host.terminal_drawer().is_some() {
@@ -66,13 +66,8 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         } else {
             0.0
         };
-        let pane_chrome = if chrome.zen_mode {
-            0.0
-        } else if chrome.minimal_mode {
-            TAB_H
-        } else {
-            TAB_H + CRUMB_H
-        };
+        let pane_chrome =
+            pane_chrome_h(chrome.zen_mode, chrome.minimal_mode, chrome.compact_chrome);
         let ruler = if chrome.zen_mode { 0.0 } else { RULER_W };
         let w = win_w - if sidebar { SIDEBAR_W } else { 0.0 };
         let h = win_h - top - status - drawer;
@@ -625,10 +620,11 @@ fn sidebar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         s.host.sidebar().iter().any(|p| p.plugin == plugin)
             || chrome.open_plugins.iter().any(|p| p == plugin)
     };
+    let compact = chrome.compact_chrome;
     let mut switcher = row()
         .key("sidebar-tabs")
         .w_full()
-        .h(34.0)
+        .h(strip_h(compact))
         .px(6.0)
         .gap(1.0)
         .center_y()
@@ -639,15 +635,19 @@ fn sidebar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         let cmd = v.cmd.clone();
         let mut button = el()
             .key(v.key)
-            .size(28.0, 26.0)
-            .radius(6.0)
+            .size(28.0, if compact { 22.0 } else { 26.0 })
+            .radius(if compact { 5.0 } else { 6.0 })
             .center()
             .fill(if on { t.raised } else { Color::TRANSPARENT })
             .hover_fill(t.raised)
             .label(v.label)
             .help(v.label)
             .on_press(move |s: &mut UiState| s.host.command(cmd.clone()))
-            .child(icons::glyph(v.icon, 15.0, if on { t.text } else { t.dim }));
+            .child(icons::glyph(
+                v.icon,
+                if compact { 13.5 } else { 15.0 },
+                if on { t.text } else { t.dim },
+            ));
         if !v.keys.is_empty() {
             button = button.help_keys(v.keys.iter().copied());
         }
@@ -681,7 +681,7 @@ fn sidebar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
-                    .padding(14.0)
+                    .padding(if compact { 10.0 } else { 14.0 })
                     .scroll(ScrollSpec::default())
                     .child(panels),
             ),

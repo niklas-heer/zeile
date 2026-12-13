@@ -279,8 +279,10 @@ pub fn apply(c: &mut Controller, name: &str) {
 /// Clears the workspace and stops background updates.
 fn reset(c: &mut Controller) {
     c.offline = true;
+    c.workspace_epoch += 1;
     c.ws = Workspace::new();
     c.live_notes = Default::default();
+    c.compact_chrome = false;
     c.decorations.clear();
     c.symbols.clear();
     c.diagnostics.clear();

@@ -967,6 +967,18 @@ impl Controller {
         }
     }
 
+    pub(crate) fn toggle_compact(&mut self) {
+        self.compact_chrome = !self.compact_chrome;
+        self.status(
+            Severity::Info,
+            if self.compact_chrome {
+                "Compact chrome on"
+            } else {
+                "Compact chrome off"
+            },
+        );
+    }
+
     pub(crate) fn toggle_minimal(&mut self) {
         self.minimal_mode = !self.minimal_mode;
         let msg = if self.minimal_mode {

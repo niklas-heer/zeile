@@ -1,15 +1,16 @@
 //! Session persistence and the capability lockfile location.
 //!
 //! A session remembers the open files, the active file, the split layout with its focused
-//! pane, and each pane's view (selections as line and character column, projection, and
-//! scroll line) in `$XDG_DATA_HOME/zeile/session-<hash>.json`, one file per workspace
-//! root. Headless renders (`--snap`, `--scene`) never read or write it.
+//! pane, and each pane's view (selections as line and character column, projection, top
+//! source line, and outline folds) in `$XDG_DATA_HOME/zeile/session-<hash>.json`, one file
+//! per workspace root. Headless renders (`--snap`, `--scene`) never read or write it.
 //!
 //! Only file-backed text buffers that exist on disk are remembered, and only by path and
 //! position: buffer text, scratch buffers, generated and plugin panels, and anything else
-//! virtual never reach the session file. The richer fields are optional and parsed
-//! leniently, so sessions written by older builds still restore (by cursor line) and
-//! older builds still read the files and cursor lines of newer sessions.
+//! virtual never reach the session file (a fold names its heading by a hash, not its
+//! text). The richer fields are optional and parsed leniently, so sessions written by
+//! older builds still restore (by cursor line) and older builds still read the files and
+//! cursor lines of newer sessions.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,7 @@ use zeile_core::{
     BufferId, BufferKind, ByteOffset, DocumentText, LanguageId, LineIdx, Mode, Pane, PaneId,
     ProjectionKind, SelectionRange, SelectionSet, SplitAxis, SplitNode, Workspace,
 };
+use zeile_display::{OutlineSyntax, outline_heading_levels};
 use zeile_plugin_host::CapabilityLockfile;
 
 /// Bumped when the session format changes incompatibly. Optional, additive fields (the
@@ -30,6 +32,8 @@ const SESSION_VERSION: u32 = 1;
 const MAX_PANES: usize = 64;
 /// The most selections a restored pane keeps (the primary is always kept).
 const MAX_SELECTIONS: usize = 256;
+/// The most folds a pane saves or restores.
+const MAX_FOLDS: usize = 4096;
 
 /// One open file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -78,9 +82,29 @@ pub struct SessionView {
         skip_serializing_if = "Option::is_none"
     )]
     pub projection: Option<ProjectionKind>,
-    /// The top source line. Rune restores this for fixed-height rows.
+    /// The source line of the row at the top of the viewport. Code rows map it exactly;
+    /// rich Markdown and Org rows report and restore it from their laid-out heights.
     #[serde(default)]
     pub scroll_top_line: usize,
+    /// Folded outline ranges. Missing in sessions from older builds; each fold is checked
+    /// against the current text on restore and dropped alone when it no longer fits.
+    #[serde(
+        default,
+        deserialize_with = "lenient_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub folds: Vec<SessionFold>,
+}
+
+/// One folded outline range: the heading line and the last hidden line, inclusive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionFold {
+    pub start: usize,
+    pub end: usize,
+    /// FNV-1a hash of the heading line's text, so a fold whose heading changed is dropped
+    /// without the session file holding buffer text. Optional for hand-written files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading: Option<String>,
 }
 
 /// One pane of a saved layout.
@@ -129,6 +153,9 @@ pub struct Session {
     /// The keymap home picked interactively (keymap picker, palette, or `:keymap`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keymap: Option<String>,
+    /// Density is independent of minimal and zen mode.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub compact_chrome: bool,
     /// The split layout and focus. Missing in sessions from older builds, and dropped
     /// (not the whole session) when it does not parse.
     #[serde(
@@ -165,6 +192,7 @@ impl Session {
             active: active.map(absolute).filter(|p| p.to_str().is_some()),
             theme: None,
             keymap: None,
+            compact_chrome: false,
             layout: capture_node(ws, ws.layout().root()),
         }
     }
@@ -223,7 +251,87 @@ fn capture_view(text: &DocumentText, pane: &Pane) -> SessionView {
         primary: primary - skip,
         projection: Some(pane.projection),
         scroll_top_line: pane.scroll_top_line,
+        folds: pane
+            .folds
+            .iter()
+            .filter(|&&(start, end)| start < end && end <= text.last_line().0)
+            .take(MAX_FOLDS)
+            .map(|&(start, end)| SessionFold {
+                start,
+                end,
+                heading: Some(heading_hash(text, start)),
+            })
+            .collect(),
     }
+}
+
+/// `line`'s text without its break, as 16 hex digits of FNV-1a.
+fn heading_hash(text: &DocumentText, line: usize) -> String {
+    format!(
+        "{:016x}",
+        fnv1a(text.line_text_without_newline(LineIdx(line)).as_bytes())
+    )
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// The saved folds that still fit `text`, sorted by heading line. A fold survives only
+/// when its start is still an outline heading (with the same text, when hashed), and its
+/// end is clamped to that heading's subtree and snapped back to an outline boundary (the
+/// line before a heading, or the subtree end), so a changed file can never make a fold
+/// hide lines outside its own section. Folds that collapse to nothing are dropped.
+fn restore_folds(
+    text: &DocumentText,
+    language: LanguageId,
+    saved: &[SessionFold],
+) -> Vec<(usize, usize)> {
+    if saved.is_empty() {
+        return Vec::new();
+    }
+    let Some(syntax) = OutlineSyntax::from_language(language) else {
+        return Vec::new();
+    };
+    let levels = outline_heading_levels(text, syntax);
+    let last = levels.len().saturating_sub(1);
+    let mut folds: Vec<(usize, usize)> = saved
+        .iter()
+        .take(MAX_FOLDS)
+        .filter_map(|f| {
+            let level = (*levels.get(f.start)?)?;
+            if f.heading
+                .as_ref()
+                .is_some_and(|h| *h != heading_hash(text, f.start))
+            {
+                return None;
+            }
+            let subtree_end = levels[f.start + 1..]
+                .iter()
+                .position(|l| l.is_some_and(|l| l <= level))
+                .map_or(last, |i| f.start + i);
+            let end = (f.start + 1..=f.end.min(subtree_end))
+                .rev()
+                .find(|&l| l == subtree_end || levels[l + 1].is_some())?;
+            Some((f.start, end))
+        })
+        .collect();
+    // One fold per heading: the widest saved one.
+    folds.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    let mut previous = None;
+    folds.retain(|&(start, end)| {
+        if previous.is_some_and(|last| start <= last) {
+            return false;
+        }
+        previous = Some(end);
+        true
+    });
+    folds
 }
 
 fn capture_node(ws: &Workspace, node: &SplitNode) -> Option<SessionNode> {
@@ -338,6 +446,7 @@ pub fn apply_view(ws: &mut Workspace, pane: PaneId, view: &SessionView) {
         .collect();
     let selections = SelectionSet::from_ranges(ranges, primary - skip);
     let projection = view.projection.filter(|p| projection_fits(*p, language));
+    let mut folds = restore_folds(&text, language, &view.folds);
     let Some(p) = ws.pane_mut(pane) else {
         return;
     };
@@ -348,6 +457,23 @@ pub fn apply_view(ws: &mut Workspace, pane: PaneId, view: &SessionView) {
         p.projection = projection;
     }
     p.scroll_top_line = view.scroll_top_line.min(text.last_line().0);
+    // No selection end may sit on a hidden line (the file may have changed since).
+    let lines: Vec<usize> = p
+        .selections
+        .ranges()
+        .iter()
+        .flat_map(|r| {
+            let first = text.byte_to_line(r.start()).0;
+            let last = if r.is_empty() {
+                first
+            } else {
+                text.byte_to_line(text.prev_char(r.end())).0.max(first)
+            };
+            [first, last]
+        })
+        .collect();
+    folds.retain(|&(s, e)| !lines.iter().any(|&l| l > s && l <= e));
+    p.folds = folds;
 }
 
 /// Rich projections need their language; source projections fit every buffer.
@@ -484,6 +610,23 @@ where
     Ok(serde_json::from_value(value).ok())
 }
 
+/// Parses an optional list, dropping entries this build does not understand one by one (and
+/// a value that is not a list as a whole) instead of rejecting the session.
+fn lenient_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let serde_json::Value::Array(items) = value else {
+        return Ok(Vec::new());
+    };
+    Ok(items
+        .into_iter()
+        .filter_map(|v| serde_json::from_value(v).ok())
+        .collect())
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -499,11 +642,7 @@ pub fn default_session_path(root: &Path) -> Option<PathBuf> {
 #[must_use]
 pub fn session_file_name(root: &Path) -> String {
     let canonical = absolute(root);
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in canonical.as_os_str().as_encoded_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let hash = fnv1a(canonical.as_os_str().as_encoded_bytes());
     format!("session-{hash:016x}.json")
 }
 
@@ -914,5 +1053,193 @@ mod tests {
             2,
             "the start scratch is gone"
         );
+    }
+
+    const OUTLINE: &str = "# One\nbody\n## One.A\na\n## One.B\nb\n# Two\nsecret body\n";
+
+    fn fold(start: usize, end: usize) -> SessionFold {
+        SessionFold {
+            start,
+            end,
+            heading: None,
+        }
+    }
+
+    #[test]
+    fn folds_round_trip_per_pane() {
+        let root = root_with("session-folds", &[("notes.md", OUTLINE)]);
+        let md = root.join("notes.md");
+        let mut ws = Workspace::new();
+        let left = ws.active_pane_id();
+        ws.open_file(&md).unwrap();
+        // A subtree fold and a Contents-style fold that stops before its first child.
+        ws.pane_mut(left).unwrap().folds = vec![(0, 1), (6, 8)];
+        let right = ws.split_pane(left, SplitAxis::Vertical, 0.5).unwrap();
+        ws.pane_mut(right).unwrap().folds = vec![(2, 3)];
+        ws.pane_mut(right).unwrap().scroll_top_line = 4;
+
+        let session = Session::capture(&ws, &root, Some(&md));
+        let path = root.join("state/session.json");
+        session.save(&path).unwrap();
+        let json = std::fs::read_to_string(&path).unwrap();
+        assert!(json.contains("\"folds\""), "{json}");
+        assert!(
+            !json.contains("One") && !json.contains("secret"),
+            "headings are hashed, never written: {json}"
+        );
+        let loaded = Session::load(&path).unwrap();
+        assert_eq!(loaded, session);
+
+        let (restored, _) = reopen(&loaded);
+        let panes = restored.layout().panes();
+        assert_eq!(panes.len(), 2);
+        assert_eq!(restored.pane(panes[0]).unwrap().folds, vec![(0, 1), (6, 8)]);
+        assert_eq!(restored.pane(panes[1]).unwrap().folds, vec![(2, 3)]);
+        assert_eq!(restored.pane(panes[1]).unwrap().scroll_top_line, 4);
+    }
+
+    #[test]
+    fn sessions_without_or_with_odd_folds_still_load() {
+        let root = root_with("session-folds-compat", &[("n.md", OUTLINE)]);
+        let n = root.join("n.md");
+        let pane = |folds: serde_json::Value| {
+            serde_json::json!({"kind": "pane", "path": n, "view": {
+                "selections": [], "scroll_top_line": 0, "folds": folds,
+            }})
+        };
+        let json = serde_json::json!({
+            "version": 1, "root": root, "active": n,
+            // A view from an older build: no `folds` at all.
+            "files": [{"path": n, "cursor_line": 0,
+                       "view": {"selections": [], "scroll_top_line": 2}}],
+            "layout": {"kind": "split", "axis": "Vertical", "ratio": 0.5,
+                "first": pane(serde_json::json!([
+                    {"start": 0, "end": 1}, "junk", {"start": "x"}, {"start": 2, "end": 3,
+                     "heading": "ffffffffffffffff", "from_a_newer_build": true},
+                ])),
+                "second": pane(serde_json::json!({"not": "a list"}))},
+        });
+        let path = root.join("s.json");
+        std::fs::write(&path, json.to_string()).unwrap();
+        let session = Session::load(&path).expect("old and odd folds never sink the session");
+        assert_eq!(session.files[0].view.as_ref().unwrap().folds, vec![]);
+        let Some(SessionNode::Split { first, second, .. }) = &session.layout else {
+            panic!("the layout survives");
+        };
+        let views = [first, second].map(|n| match &**n {
+            SessionNode::Pane(p) => p.view.clone().unwrap(),
+            SessionNode::Split { .. } => panic!("a pane"),
+        });
+        assert_eq!(views[0].folds.len(), 2, "bad entries drop one by one");
+        assert_eq!(views[1].folds, vec![]);
+        let (restored, _) = reopen(&session);
+        let panes = restored.layout().panes();
+        // The hash-less fold is checked structurally; the one with a stale hash drops.
+        assert_eq!(restored.pane(panes[0]).unwrap().folds, vec![(0, 1)]);
+        assert!(restored.pane(panes[1]).unwrap().folds.is_empty());
+
+        // An older build reading a newer view ignores the field it does not know.
+        #[derive(Deserialize)]
+        struct OldView {
+            #[allow(dead_code)]
+            scroll_top_line: usize,
+        }
+        let newer = serde_json::to_string(&views[0]).unwrap();
+        assert!(serde_json::from_str::<OldView>(&newer).is_ok());
+    }
+
+    #[test]
+    fn restored_folds_fit_the_current_text() {
+        let text = DocumentText::from(OUTLINE);
+        let hashed = |start, end| SessionFold {
+            heading: Some(heading_hash(&text, start)),
+            ..fold(start, end)
+        };
+        // Unchanged file: subtree and Contents-style folds come back as saved.
+        assert_eq!(
+            restore_folds(
+                &text,
+                LanguageId::Markdown,
+                &[hashed(0, 5), hashed(0, 1), hashed(2, 3), hashed(6, 8)]
+            ),
+            vec![(0, 5), (6, 8)],
+            "one fold per heading"
+        );
+        assert!(restore_folds(&text, LanguageId::Python, &[fold(0, 5)]).is_empty());
+        // Not a heading, empty, or out of the file: dropped.
+        assert!(
+            restore_folds(
+                &text,
+                LanguageId::Markdown,
+                &[fold(1, 3), fold(4, 4), fold(99, 120)]
+            )
+            .is_empty()
+        );
+        // Past the subtree: clamped to it, never hiding the next section.
+        assert_eq!(
+            restore_folds(&text, LanguageId::Markdown, &[fold(2, 7)]),
+            vec![(2, 3)]
+        );
+        // Mid-section: snapped back to the last outline boundary inside the range.
+        assert_eq!(
+            restore_folds(&text, LanguageId::Markdown, &[fold(0, 4)]),
+            vec![(0, 3)]
+        );
+
+        // The heading was renamed, and a line was inserted above the second one.
+        let edited = DocumentText::from(
+            "# Uno\nbody\n## One.A\na\n## One.B\nb\nnew line\n# Two\nsecret body\n",
+        );
+        assert!(restore_folds(&edited, LanguageId::Markdown, &[hashed(0, 5)]).is_empty());
+        assert!(
+            restore_folds(&edited, LanguageId::Markdown, &[hashed(6, 8)]).is_empty(),
+            "line 6 is no longer `# Two`"
+        );
+        // A file without any outline keeps no folds.
+        let code = DocumentText::from("fn main() {\n    body();\n}\n");
+        assert!(restore_folds(&code, LanguageId::Rust, &[fold(0, 2)]).is_empty());
+    }
+
+    #[test]
+    fn a_fold_over_a_restored_cursor_is_dropped() {
+        let root = root_with("session-folds-caret", &[("n.md", OUTLINE)]);
+        let n = root.join("n.md");
+        let mut ws = Workspace::new();
+        let pane = ws.active_pane_id();
+        ws.open_file(&n).unwrap();
+        ws.pane_mut(pane).unwrap().folds = vec![(0, 5), (6, 8)];
+        let mut session = Session::capture(&ws, &root, Some(&n));
+        // The caret was saved inside `# Two` (a hand edit, or a fold made by a newer build).
+        let Some(SessionNode::Pane(saved)) = session.layout.as_mut() else {
+            panic!("one pane");
+        };
+        let view = saved.view.as_mut().unwrap();
+        let at = SessionPos { line: 7, col: 2 };
+        view.selections = vec![SessionRange {
+            anchor: at,
+            head: at,
+        }];
+        let (restored, _) = reopen(&session);
+        assert_eq!(restored.active_pane().folds, vec![(0, 5)]);
+    }
+
+    #[test]
+    fn the_controller_restores_folds() {
+        use crate::controller::{Controller, ControllerOptions};
+        let root = root_with("session-controller-folds", &[("n.md", OUTLINE)]);
+        let session_path = root.join("state/session.json");
+        let opts = || ControllerOptions {
+            session_path: Some(session_path.clone()),
+            ..ControllerOptions::isolated(&root)
+        };
+        let mut c = Controller::new(opts());
+        c.open_path(&root.join("n.md")).unwrap();
+        c.toggle_fold_at_cursor();
+        assert_eq!(c.ws.active_pane().folds, vec![(0, 5)]);
+        c.save_session();
+
+        let mut restored = Controller::new(opts());
+        assert_eq!(restored.restore_session(), 1);
+        assert_eq!(restored.ws.active_pane().folds, vec![(0, 5)]);
     }
 }

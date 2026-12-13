@@ -11,11 +11,11 @@ use zeile_protocol::PanelLayout;
 
 use crate::compose::{CaretStyle, ComposedMap, ComposedText, compose_row};
 use crate::graph::{GRAPH_PLUGIN, graph_pane};
-use crate::host::{BufferTab, CodeEmbedPreview, UiCommand};
+use crate::host::{BufferTab, ChromeInfo, CodeEmbedPreview, UiCommand};
 use crate::icons;
 use crate::metrics::{
     CRUMB_H, CodeMetrics, FOLD_W, MARK_W, MAX_GUIDES, MD_FONT, MD_LINE_H, MD_PAD_X, MERMAID_MAX_W,
-    MERMAID_MIN_W, PROSE_MAX_W, TAB_H, TEXT_GAP,
+    MERMAID_MIN_W, PROSE_MAX_W, TEXT_GAP, tab_h,
 };
 use crate::motion;
 use crate::panel::{render_canvas, render_document};
@@ -32,6 +32,16 @@ pub(crate) fn scroll_key(pane: PaneId) -> String {
 
 pub(crate) fn row_key(pane: PaneId, row: usize) -> String {
     format!("p{}r{}", pane.0, row)
+}
+
+/// The row index named by `key`, when it is one of `pane`'s [`row_key`]s.
+pub(crate) fn row_of_key(pane: PaneId, key: &str) -> Option<usize> {
+    key.strip_prefix(&format!("p{}r", pane.0))?.parse().ok()
+}
+
+/// The key of a pane's virtual row list (the element whose scroll anchor names its top row).
+pub(crate) fn rows_key(pane: PaneId) -> String {
+    format!("rows-{}", pane.0)
 }
 
 /// The key of a pane's primary caret, the anchor of hover and completion popups.
@@ -54,12 +64,12 @@ pub(crate) fn styled_text(c: ComposedText, font: TextStyle, color: Color) -> El 
     t
 }
 
-fn segment(t: &Theme, key: String, label: &str, on: bool, cmd: UiCommand) -> El {
+fn segment(t: &Theme, key: String, label: &str, on: bool, compact: bool, cmd: UiCommand) -> El {
     motion::quick(
         el().key(key)
-            .h(20.0)
-            .px(8.0)
-            .radius(5.0)
+            .h(if compact { 18.0 } else { 20.0 })
+            .px(if compact { 6.0 } else { 8.0 })
+            .radius(if compact { 4.0 } else { 5.0 })
             .center()
             .fill(if on { t.bg } else { Color::TRANSPARENT })
             .border(
@@ -74,7 +84,10 @@ fn segment(t: &Theme, key: String, label: &str, on: bool, cmd: UiCommand) -> El 
             .on_press(move |s: &mut UiState| s.host.command(cmd.clone()))
             .child(
                 text(label)
-                    .font(TextStyle::new(11.0, if on { 600.0 } else { 500.0 }))
+                    .font(TextStyle::new(
+                        if compact { 10.5 } else { 11.0 },
+                        if on { 600.0 } else { 500.0 },
+                    ))
                     .color(if on { t.text } else { t.muted }),
             ),
     )
@@ -86,6 +99,7 @@ fn projection_switch(
     pane_id: PaneId,
     lang: LanguageId,
     now: ProjectionKind,
+    compact: bool,
 ) -> Option<El> {
     let rich = match lang {
         LanguageId::Markdown => ProjectionKind::MarkdownRich,
@@ -101,8 +115,8 @@ fn projection_switch(
         row()
             .key(format!("proj-switch-{}", pane_id.0))
             .gap(1.0)
-            .padding(2.0)
-            .radius(7.0)
+            .padding(if compact { 1.0 } else { 2.0 })
+            .radius(if compact { 5.0 } else { 7.0 })
             .fill(t.raised)
             .shrink_by(0.0)
             .child(segment(
@@ -110,6 +124,7 @@ fn projection_switch(
                 format!("proj-code-{}", pane_id.0),
                 "Code",
                 now == ProjectionKind::Code,
+                compact,
                 set(ProjectionKind::Code),
             ))
             .child(segment(
@@ -117,6 +132,7 @@ fn projection_switch(
                 format!("proj-{rich_key}-{}", pane_id.0),
                 "Rich",
                 now == rich,
+                compact,
                 set(rich),
             ))
             .child(segment(
@@ -124,6 +140,7 @@ fn projection_switch(
                 format!("proj-raw-{}", pane_id.0),
                 "Raw",
                 now == ProjectionKind::RawSource,
+                compact,
                 set(ProjectionKind::RawSource),
             )),
     )
@@ -131,7 +148,14 @@ fn projection_switch(
 
 /// One tab: file icon, name, dirty dot (a close × under the pointer), 2pt accent
 /// underline when active. Middle click closes.
-fn tab(s: &UiState, t: &Theme, pane_id: PaneId, tab: &BufferTab, focused: bool) -> El {
+fn tab(
+    s: &UiState,
+    t: &Theme,
+    pane_id: PaneId,
+    tab: &BufferTab,
+    focused: bool,
+    compact: bool,
+) -> El {
     let buffer = tab.buffer;
     let hovered = s.hover_tab == Some((pane_id, buffer));
     let icon_name = icons::file_icon(if tab.path.is_empty() {
@@ -144,32 +168,38 @@ fn tab(s: &UiState, t: &Theme, pane_id: PaneId, tab: &BufferTab, focused: bool) 
         (true, false) => t.muted,
         _ => t.text_inactive,
     };
+    let close_sz = if compact { 14.0 } else { 16.0 };
+    let dot_sz = if compact { 6.0 } else { 7.0 };
     let close = el()
         .key(format!("tab-close-{}-{}", pane_id.0, buffer.0))
-        .size(16.0, 16.0)
+        .size(close_sz, close_sz)
         .radius(4.0)
         .center()
         .hover_fill(t.raised)
         .label("Close tab")
         .on_press(move |s: &mut UiState| s.host.command(UiCommand::CloseBuffer(buffer)));
     let trailing = if hovered {
-        close.child(icons::glyph("x", 11.0, t.muted))
+        close.child(icons::glyph(
+            "x",
+            if compact { 10.0 } else { 11.0 },
+            t.muted,
+        ))
     } else if tab.dirty {
         close.child(
             el().key(format!("tab-dirty-{}-{}", pane_id.0, buffer.0))
-                .size(7.0, 7.0)
-                .radius(3.5)
+                .size(dot_sz, dot_sz)
+                .radius(dot_sz * 0.5)
                 .fill(t.warning),
         )
     } else {
-        el().size(16.0, 16.0)
+        el().size(close_sz, close_sz)
     };
     let mut e = row()
         .key(format!("tab-{}-{}", pane_id.0, buffer.0))
-        .h(TAB_H)
-        .pl(11.0)
-        .pr(6.0)
-        .gap(6.0)
+        .h(tab_h(compact))
+        .pl(if compact { 8.0 } else { 11.0 })
+        .pr(if compact { 4.0 } else { 6.0 })
+        .gap(if compact { 5.0 } else { 6.0 })
         .center_y()
         .shrink_by(0.0)
         .fill(if tab.active { t.bg } else { Color::TRANSPARENT })
@@ -192,7 +222,7 @@ fn tab(s: &UiState, t: &Theme, pane_id: PaneId, tab: &BufferTab, focused: bool) 
         .on_middle_press(move |s: &mut UiState| s.host.command(UiCommand::CloseBuffer(buffer)))
         .child(icons::glyph(
             icon_name,
-            13.0,
+            if compact { 12.0 } else { 13.0 },
             if tab.active {
                 icons::file_tone(t, icon_name)
             } else {
@@ -201,9 +231,12 @@ fn tab(s: &UiState, t: &Theme, pane_id: PaneId, tab: &BufferTab, focused: bool) 
         ))
         .child(
             text(tab.title.clone())
-                .font(TextStyle::new(12.0, if tab.active { 600.0 } else { 480.0 }))
+                .font(TextStyle::new(
+                    if compact { 11.5 } else { 12.0 },
+                    if tab.active { 600.0 } else { 480.0 },
+                ))
                 .color(name_color)
-                .max_w(220.0)
+                .max_w(if compact { 180.0 } else { 220.0 })
                 .truncate_middle()
                 .help_when_truncated(tab.title.clone()),
         )
@@ -223,13 +256,99 @@ fn tab(s: &UiState, t: &Theme, pane_id: PaneId, tab: &BufferTab, focused: bool) 
     motion::quick(e)
 }
 
-/// The tab strip of a pane: its buffers on the left; the projection switch, or the plugin
-/// that generates the buffer, on the right.
-fn tab_strip(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
+/// Up to the last two directory segments of `path` beneath `project`.
+fn breadcrumb_dirs<'a>(path: &'a str, project: &str) -> Vec<&'a str> {
+    let comps: Vec<&str> = path.split(['/', '\\']).filter(|c| !c.is_empty()).collect();
+    let dirs = &comps[..comps.len().saturating_sub(1)];
+    let after_project = dirs
+        .iter()
+        .rposition(|d| *d == project)
+        .map_or(dirs, |idx| &dirs[idx + 1..]);
+    let start = after_project.len().saturating_sub(2);
+    after_project[start..].to_vec()
+}
+
+/// Compact inline path and active-symbol trail folded into the right of the tab strip when
+/// compact chrome collapses the dedicated breadcrumb row. Clicking opens the file picker.
+fn compact_crumb(s: &UiState, t: &Theme, pane_id: PaneId, chrome: &ChromeInfo) -> Option<El> {
+    let ws = s.host.workspace();
+    let doc = ws
+        .pane(pane_id)
+        .and_then(|p| ws.buffer(p.buffer_id))
+        .and_then(BufferKind::as_text_document)?;
+    let focused = pane_id == ws.active_pane_id();
+    let project = crate::view::project_label(&chrome.project).unwrap_or("zeile");
+    let path = doc.path().map(|p| p.to_string_lossy().into_owned());
+    let dirs = path
+        .as_deref()
+        .map(|p| breadcrumb_dirs(p, project))
+        .unwrap_or_default();
+    let dir_label = (!dirs.is_empty()).then(|| dirs.join("/"));
+    let symbol =
+        (focused && !chrome.active_symbol.is_empty()).then_some(chrome.active_symbol.as_str());
+    let help = match (&path, symbol) {
+        (Some(p), Some(sym)) => format!("{p} › {sym}"),
+        (Some(p), None) => p.clone(),
+        (None, Some(sym)) => sym.to_owned(),
+        (None, None) => format!("Switch file ({project})"),
+    };
+    let mut r = row()
+        .key(format!("compact-crumb-{}", pane_id.0))
+        .h(18.0)
+        .px(6.0)
+        .gap(4.0)
+        .radius(4.0)
+        .max_w(260.0)
+        .center_y()
+        .hover_fill(t.raised)
+        .clip_x()
+        .clip_fade_x_edges(0.0, 12.0)
+        .label("Switch file")
+        .help(help)
+        .on_press(move |s: &mut UiState| {
+            s.host.command(UiCommand::FocusPane(pane_id));
+            s.host.command(UiCommand::OpenFilePicker);
+        });
+    if let Some(dir) = &dir_label {
+        r = r.child(
+            text(dir.clone())
+                .font(TextStyle::new(11.0, 450.0))
+                .color(t.dim)
+                .shrink_by(0.0)
+                .nowrap(),
+        );
+    } else if symbol.is_none() {
+        r = r.child(
+            text(project.to_owned())
+                .font(TextStyle::new(11.0, 450.0))
+                .color(t.dim)
+                .shrink_by(0.0)
+                .nowrap(),
+        );
+    }
+    if let Some(sym) = symbol {
+        if dir_label.is_some() {
+            r = r.child(icons::glyph("chevron-right", 9.0, t.dim));
+        }
+        r = r.child(icons::glyph("symbol", 10.0, t.dim)).child(
+            text(sym.to_owned())
+                .font(TextStyle::new(11.0, 550.0))
+                .color(t.muted)
+                .shrink_by(0.0)
+                .nowrap(),
+        );
+    }
+    Some(motion::quick(r))
+}
+
+/// The tab strip of a pane: its buffers on the left; compact inline context (in compact
+/// mode) and the projection switch, or the plugin that generates the buffer, on the right.
+fn tab_strip(s: &UiState, t: &Theme, pane_id: PaneId, chrome: &ChromeInfo) -> El {
     let ws = s.host.workspace();
     let Some(pane) = ws.pane(pane_id) else {
         return el();
     };
+    let compact = chrome.compact_chrome;
     let focused = pane_id == ws.active_pane_id();
     let mut tabs = row()
         .key(format!("tabs-{}", pane_id.0))
@@ -239,12 +358,21 @@ fn tab_strip(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
         .clip_x()
         .clip_fade_x_edges(0.0, 18.0);
     for b in s.host.tabs(pane_id) {
-        tabs = tabs.child(tab(s, t, pane_id, &b, focused));
+        tabs = tabs.child(tab(s, t, pane_id, &b, focused, compact));
     }
-    let mut right = row().gap(8.0).px(8.0).center_y().shrink_by(0.0);
+    let mut right = row()
+        .gap(if compact { 6.0 } else { 8.0 })
+        .px(if compact { 6.0 } else { 8.0 })
+        .center_y()
+        .shrink_by(0.0);
     match ws.buffer(pane.buffer_id) {
         Some(BufferKind::Text(doc)) => {
-            if let Some(sw) = projection_switch(t, pane_id, doc.language(), pane.projection) {
+            if compact && let Some(crumb) = compact_crumb(s, t, pane_id, chrome) {
+                right = right.child(crumb);
+            }
+            if let Some(sw) =
+                projection_switch(t, pane_id, doc.language(), pane.projection, compact)
+            {
                 right = right.child(sw);
             }
         }
@@ -273,7 +401,7 @@ fn tab_strip(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
     row()
         .key(format!("pane-header-{}", pane_id.0))
         .w_full()
-        .h(TAB_H)
+        .h(tab_h(compact))
         .shrink_by(0.0)
         .center_y()
         .fill(t.chrome)
@@ -297,15 +425,8 @@ fn breadcrumb(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
         .and_then(|d| d.path())
         .map(|p| p.to_string_lossy().into_owned());
     if let Some(path) = &path {
-        let comps: Vec<&str> = path.split(['/', '\\']).filter(|c| !c.is_empty()).collect();
-        let dirs = &comps[..comps.len().saturating_sub(1)];
-        let after_project = dirs
-            .iter()
-            .rposition(|d| *d == project)
-            .map_or(dirs, |idx| &dirs[idx + 1..]);
-        let start = after_project.len().saturating_sub(2);
-        for d in &after_project[start..] {
-            parts.push(((*d).to_owned(), None));
+        for d in breadcrumb_dirs(path, project) {
+            parts.push((d.to_owned(), None));
         }
     }
     let title = buffer.map_or_else(|| "[closed]".to_owned(), BufferKind::title);
@@ -450,9 +571,9 @@ pub(crate) fn render_pane(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
     if graph {
         return pane_el.child(body);
     }
-    let minimal = s.host.chrome().minimal_mode;
-    let mut pane_el = pane_el.child(tab_strip(s, t, pane_id));
-    if !minimal {
+    let chrome = s.host.chrome();
+    let mut pane_el = pane_el.child(tab_strip(s, t, pane_id, &chrome));
+    if !chrome.minimal_mode && !chrome.compact_chrome {
         pane_el = pane_el.child(breadcrumb(s, t, pane_id));
     }
     let content = if text_body {
@@ -475,7 +596,7 @@ fn row_surface(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
     let line_h = s.metrics().line_h;
     let estimate = if meta.fixed_height { line_h } else { MD_LINE_H };
     let mut list = col()
-        .key(format!("rows-{}", pane_id.0))
+        .key(rows_key(pane_id))
         .w_full()
         .growth(GrowthSpec::default())
         .virtual_rows(
@@ -493,8 +614,9 @@ fn row_surface(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
             .virtual_row_estimates_version(s.host.version())
     };
     let thumb = s.ruler_thumb(pane_id);
-    // The offset also goes back to the host (see `sync_pane_scroll`), so the pane's saved
-    // scroll follows what is really on screen.
+    // Each offset change wakes `sync_pane_scroll`, which hands the top row's source line back
+    // to the host (by offset for uniform rows, by the list's laid-out anchor for rich rows), so
+    // the pane's saved scroll follows what is really on screen.
     let probe = s.scroll_probe(pane_id);
     let viewport = col()
         .key(scroll_key(pane_id))

@@ -6976,3 +6976,23 @@ fn live_notes_resolve_qualified_python_and_ranges_in_the_same_unsaved_buffer() {
         source
     );
 }
+
+#[test]
+fn compact_chrome_round_trips_even_without_files() {
+    let dir = test_dir("compact-session");
+    let path = dir.join("session.json");
+    let mut opts = ControllerOptions::isolated(&dir);
+    opts.session_path = Some(path.clone());
+    let mut c = Controller::new(opts);
+    assert!(!c.chrome().compact_chrome);
+    keys(&mut c, " td");
+    assert!(c.chrome().compact_chrome);
+    c.save_session();
+    let saved = Session::load(&path).unwrap();
+    assert!(saved.compact_chrome);
+    c.command(UiCommand::ToggleCompactChrome);
+    c.save_session();
+    assert!(!Session::load(&path).unwrap().compact_chrome);
+    c.restore(&saved);
+    assert!(c.chrome().compact_chrome);
+}

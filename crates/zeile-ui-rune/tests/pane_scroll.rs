@@ -20,10 +20,14 @@ const SCROLL: &str = "pane-scroll-1";
 /// [`SimpleHost`] that also keeps and records the scroll the UI reports.
 struct ScrollHost {
     inner: SimpleHost,
+    epoch: u64,
     reported: Vec<(PaneId, usize)>,
 }
 
 impl EditorHost for ScrollHost {
+    fn workspace_epoch(&self) -> u64 {
+        self.epoch
+    }
     fn workspace(&self) -> &Workspace {
         self.inner.workspace()
     }
@@ -95,6 +99,7 @@ fn workspace(lines: usize, name: &str, projection: ProjectionKind, top: usize) -
 fn runtime(ws: Workspace) -> Runtime<UiState> {
     let host = ScrollHost {
         inner: SimpleHost::new(ws),
+        epoch: 0,
         reported: Vec::new(),
     };
     let mut rt = zeile_ui_rune::build_app(Box::new(host), LaunchSpec::default())
@@ -171,18 +176,189 @@ fn saved_scroll_lands_its_line_at_the_top_and_wheel_scroll_is_reported() {
     assert!((offset(&rt) - after).abs() < 0.5);
 }
 
+/// A pane on `text` named `name` (its extension picks the language), showing `projection`
+/// with `top` as its saved scroll.
+fn document(text: &str, name: &str, projection: ProjectionKind, top: usize) -> Workspace {
+    let mut t = DocumentText::from(text);
+    t.set_path(Some(PathBuf::from(name)));
+    let mut ws = Workspace::new();
+    ws.open_document(TextDocument::new(t));
+    let pane = ws.active_pane_mut();
+    pane.projection = projection;
+    pane.scroll_top_line = top;
+    ws
+}
+
+/// Lines of a table that rich Markdown collapses into one island row, after line 1.
+const TABLE_LINES: usize = 4;
+
+/// Rich Markdown whose rows differ in height (headings, compact blank lines, a table card)
+/// and, past the table, sit `TABLE_LINES - 1` rows above their source line.
+fn rich_markdown() -> String {
+    let mut text = String::from("# Title\n\n| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n\n");
+    for i in text.lines().count()..400 {
+        let line = match i % 12 {
+            0 => format!("## Section {i}\n"),
+            5 | 11 => "\n".to_owned(),
+            _ => format!("Paragraph line {i} with a few words of prose.\n"),
+        };
+        text.push_str(&line);
+    }
+    text
+}
+
+/// The rich Markdown row showing source `line` (past the table).
+fn md_row(line: usize) -> usize {
+    line - (TABLE_LINES - 1)
+}
+
+/// Asserts the row keyed `key` starts at the viewport's top edge.
+fn assert_at_top(rt: &Runtime<UiState>, key: &str) {
+    let view = rect(rt, SCROLL).expect("viewport is laid out");
+    let row = rect(rt, key).unwrap_or_else(|| panic!("{key} is mounted"));
+    assert!(
+        (row[1] - view[1]).abs() < 0.5,
+        "{key} sits at the viewport top: row {row:?}, viewport {view:?}"
+    );
+}
+
+/// Scrolls the pane `dy` points down with the wheel and returns the reported top line.
+fn wheel_down(rt: &mut Runtime<UiState>, dy: f32) -> usize {
+    let view = rect(rt, SCROLL).expect("viewport is laid out");
+    let before = offset(rt);
+    rt.wheel(view[0] + view[2] * 0.5, view[1] + view[3] * 0.5, -dy);
+    settle(rt);
+    assert!(offset(rt) > before + 1.0, "the wheel scrolled");
+    let &(pane, top) = host(rt).reported.last().expect("the scroll was reported");
+    assert_eq!(pane, PaneId(1));
+    assert_eq!(host(rt).workspace().active_pane().scroll_top_line, top);
+    top
+}
+
+/// Asserts the row keyed `key` is the one laid out across the viewport's top edge: it starts
+/// at or above the edge and reaches more than half a point below it (a thinner sliver left
+/// above the edge belongs to the row before, which does not count as the top).
+fn assert_crosses_top(rt: &Runtime<UiState>, key: &str) {
+    let view = rect(rt, SCROLL).expect("viewport is laid out");
+    let row = rect(rt, key).unwrap_or_else(|| panic!("{key} is mounted"));
+    let slack = 0.5;
+    assert!(
+        row[1] <= view[1] + slack && row[1] + row[3] > view[1] + slack,
+        "{key} reaches the viewport top: row {row:?}, viewport {view:?}"
+    );
+}
+
 #[test]
-fn rich_markdown_keeps_its_saved_scroll_untouched() {
-    let rt = runtime(workspace(
-        400,
+fn rich_markdown_restores_and_reports_its_real_top_row() {
+    let text = rich_markdown();
+    let mut rt = runtime(document(
+        &text,
         "notes.md",
         ProjectionKind::MarkdownRich,
         150,
     ));
-    assert!(
-        offset(&rt) < 0.5,
-        "estimated rows are not guessed into an offset"
+    // Lines 150..=161 hold paragraphs, a blank line, and a `##` heading.
+    let heights: Vec<f32> = (150..162)
+        .filter_map(|line| rect(&rt, &format!("p1r{}", md_row(line))).map(|r| r[3]))
+        .collect();
+    assert_eq!(
+        heights.len(),
+        12,
+        "the rows below the restored top are mounted"
     );
-    assert!(host(&rt).reported.is_empty());
-    assert_eq!(host(&rt).workspace().active_pane().scroll_top_line, 150);
+    let (lo, hi) = heights
+        .iter()
+        .fold((f32::MAX, 0.0f32), |(lo, hi), &h| (lo.min(h), hi.max(h)));
+    assert!(hi - lo > 4.0, "rows vary in height: {heights:?}");
+    // Line 150 is row 147: the table above folds four lines into one card.
+    assert_at_top(&rt, &format!("p1r{}", md_row(150)));
+    assert!(
+        rect(&rt, "p1r0").is_none_or(|r| r[1] + r[3] <= rect(&rt, SCROLL).unwrap()[1] + 0.5),
+        "the caret's first reveal must not undo the restore"
+    );
+    assert!(
+        host(&rt).reported.iter().all(|&(_, line)| line == 150),
+        "measuring the real rows does not drift the saved line: {:?}",
+        host(&rt).reported
+    );
+
+    let top = wheel_down(&mut rt, 1500.0);
+    assert!(top > 160, "the wheel moved the top line down: {top}");
+    assert_crosses_top(&rt, &format!("p1r{}", md_row(top)));
+    // The new value is never pushed back.
+    let at = offset(&rt);
+    settle(&mut rt);
+    assert!((offset(&rt) - at).abs() < 0.5);
+
+    // A session saved now reopens with that line at the top.
+    let rt = runtime(document(
+        &text,
+        "notes.md",
+        ProjectionKind::MarkdownRich,
+        top,
+    ));
+    assert_at_top(&rt, &format!("p1r{}", md_row(top)));
+    assert!(
+        host(&rt).reported.iter().all(|&(_, line)| line == top),
+        "reopening reports nothing new: top {top}, reported {:?}, offset {}",
+        host(&rt).reported,
+        offset(&rt)
+    );
+}
+
+#[test]
+fn rich_org_restores_and_reports_its_real_top_row() {
+    let mut text = String::new();
+    for i in 0..300 {
+        text.push_str(&match i % 10 {
+            0 => format!("* Heading {i}\n"),
+            4 => format!("** Sub heading {i}\n"),
+            9 => "\n".to_owned(),
+            _ => format!("Body line {i} of the outline.\n"),
+        });
+    }
+    let mut rt = runtime(document(&text, "plan.org", ProjectionKind::OrgRich, 120));
+    assert_at_top(&rt, "p1r120");
+    assert!(host(&rt).reported.iter().all(|&(_, line)| line == 120));
+
+    let top = wheel_down(&mut rt, 900.0);
+    assert!(top > 125, "the wheel moved the top line down: {top}");
+    assert_crosses_top(&rt, &format!("p1r{top}"));
+
+    let rt = runtime(document(&text, "plan.org", ProjectionKind::OrgRich, top));
+    assert_at_top(&rt, &format!("p1r{top}"));
+}
+
+#[test]
+fn a_rich_pane_at_the_top_reports_nothing() {
+    let rt = runtime(document(
+        &rich_markdown(),
+        "notes.md",
+        ProjectionKind::MarkdownRich,
+        0,
+    ));
+    assert!(offset(&rt) < 0.5);
+    assert!(
+        host(&rt).reported.is_empty(),
+        "re-measuring rows at the top is not a scroll: {:?}",
+        host(&rt).reported
+    );
+}
+
+#[test]
+fn switching_projects_reapplies_the_saved_scroll_with_reused_ids() {
+    let mut rt = runtime(workspace(400, "old.rs", ProjectionKind::RawSource, 150));
+    for top in [75, 0, 210] {
+        let next = rt.state.host_as_mut::<ScrollHost>().unwrap();
+        next.epoch += 1;
+        *next.inner.workspace_mut() = workspace(400, "new.md", ProjectionKind::MarkdownRich, top);
+        settle(&mut rt);
+        let view = rect(&rt, SCROLL).unwrap();
+        let row = rect(&rt, &format!("p1r{top}")).expect("new project's saved top row");
+        assert!(
+            (row[1] - view[1]).abs() < 0.5,
+            "row {row:?} viewport {view:?} top {top}"
+        );
+        assert_eq!(host(&rt).workspace().active_pane().scroll_top_line, top);
+    }
 }

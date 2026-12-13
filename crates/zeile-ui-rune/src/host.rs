@@ -32,6 +32,11 @@ pub trait EditorHost: std::any::Any {
     /// The workspace: buffers, panes, split layout, modal state.
     fn workspace(&self) -> &Workspace;
 
+    /// Changes when a project or restored session reuses pane and buffer ids.
+    fn workspace_epoch(&self) -> u64 {
+        0
+    }
+
     /// Syntax, git gutter, and diagnostic decorations of a buffer, when known.
     fn decorations(&self, buffer: BufferId) -> Option<&BufferDecorations>;
 
@@ -206,10 +211,11 @@ pub trait EditorHost: std::any::Any {
         let _ = (pane, lines);
     }
 
-    /// `pane` now shows source `top_line` at the top of its viewport, as laid out. Reported
-    /// only for fixed-height (code) rows, where the offset maps to a line exactly, and only
-    /// after the pane's saved scroll was applied. Hosts keep it as the pane's scroll so a
-    /// saved session reopens where the user was.
+    /// `pane` now shows source `top_line` at the top of its viewport, as laid out: the
+    /// offset of fixed-height (code) rows maps to it exactly, and rich Markdown and Org rows
+    /// report the first row their list laid out in view. Reported only after the pane's saved
+    /// scroll was applied. Hosts keep it as the pane's scroll so a saved session reopens where
+    /// the user was.
     fn pane_scrolled(&mut self, pane: PaneId, top_line: usize) {
         let _ = (pane, top_line);
     }
@@ -287,6 +293,8 @@ pub enum UiCommand {
     ToggleZen,
     /// Toggle minimal chrome (no top toolbar).
     ToggleMinimal,
+    /// Toggle compact chrome (slimmer top strip and tab strip, inline pane context).
+    ToggleCompactChrome,
     ReloadPlugins,
     ReloadConfig,
     /// A plugin panel button or item.
@@ -424,6 +432,9 @@ pub struct ChromeInfo {
     pub zen_mode: bool,
     /// Minimal chrome: no top toolbar, panes and the status bar stay.
     pub minimal_mode: bool,
+    /// Compact chrome: slimmer command strip and tab strip, with the pane breadcrumb folded
+    /// inline into the tab strip to give more vertical room to the editor canvas.
+    pub compact_chrome: bool,
     /// Width of the centered zen text column in points (clamped to 560..=1100 when drawn).
     pub zen_width: f32,
     /// The key sequence that toggles zen mode in the active keymap, e.g. `space z` or

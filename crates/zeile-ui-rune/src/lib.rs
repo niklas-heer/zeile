@@ -63,10 +63,10 @@ pub use terminal::{
 pub use theme::ThemePalette;
 
 use rune::{App, AppSpec, CloseResponse, Ime, KeyEvent, QuitResponse, Tx};
-use zeile_core::{Mode, Workspace};
+use zeile_core::{Mode, PaneId, Workspace};
 
 use crate::metrics::SCROLLOFF_ROWS;
-use crate::pane::{row_key, scroll_key};
+use crate::pane::{row_key, row_of_key, rows_key, scroll_key};
 
 /// Scene slots: `AppSpec::scenes` takes plain function pointers, so each slot applies the
 /// host scene registered at its index.
@@ -150,14 +150,18 @@ fn follow_caret(s: &UiState, tx: &mut Tx) {
     }
 }
 
-/// Connects each code pane's Rune scroll with the pane's `scroll_top_line`, both ways.
+/// Connects each pane's Rune scroll with the pane's `scroll_top_line`, both ways.
 ///
 /// The first time a pane is laid out, its saved scroll (from a restored session) is applied
-/// once by landing the row of that line at the top. Later the core's value is never pushed
-/// again, so caret reveals, buffer switches, and the user's own scrolling stay in charge.
-/// After that, every offset the viewport reports is mapped back to the top line and handed to
-/// the host. Both directions apply only to fixed-height rows, where offset and line map
-/// exactly; rich rows with estimated heights are left alone rather than guessed.
+/// once by landing the row of that line at the top. Rune places that row from its real
+/// layout, mounting it first when it is a virtual row far from the estimated top, so this
+/// holds for variable-height rich rows too. Later the core's value is never pushed again, so
+/// caret reveals, buffer switches, and the user's own scrolling stay in charge.
+///
+/// After that, every time the viewport reports a new offset, the source line of the row at
+/// its top goes back to the host. Fixed-height rows map the offset to a row exactly. Rich
+/// Markdown and Org rows have measured, varying heights, so their top row is read from the
+/// row list's scroll anchor: the first laid-out row that reaches into the viewport.
 fn sync_pane_scroll(s: &mut UiState, tx: &mut Tx) {
     let line_h = s.metrics().line_h;
     let panes: Vec<_> = s
@@ -176,8 +180,7 @@ fn sync_pane_scroll(s: &mut UiState, tx: &mut Tx) {
         if s.mark_scroll_restored(pane) {
             // A report from before the restore describes the default top, not the user.
             s.take_scroll(pane);
-            if meta.fixed_height
-                && meta.row_count > 0
+            if meta.row_count > 0
                 && saved > 0
                 && let Some(row) = s.row_of_line(pane, saved)
             {
@@ -190,7 +193,30 @@ fn sync_pane_scroll(s: &mut UiState, tx: &mut Tx) {
         let Some(offset) = s.take_scroll(pane) else {
             continue;
         };
-        if !meta.fixed_height || meta.row_count == 0 {
+        if meta.row_count == 0 {
+            continue;
+        }
+        if !meta.fixed_height {
+            let epoch = s.host.workspace_epoch();
+            tx.read_anchor(
+                rows_key(pane),
+                move |_: &mut UiState, anchor, tx: &mut Tx| {
+                    let Some((key, start)) = anchor else {
+                        return;
+                    };
+                    let Some(row) = row_of_key(pane, &key) else {
+                        return;
+                    };
+                    // `start` is the row's top relative to the viewport's (negative when cut).
+                    tx.read_layout(key, move |s: &mut UiState, rect, _: &mut Tx| {
+                        if s.host.workspace_epoch() != epoch {
+                            return;
+                        }
+                        let sliver = rect.is_some_and(|r| r[3] + start < TOP_ROW_SLACK);
+                        report_top_row(s, pane, row, sliver);
+                    });
+                },
+            );
             continue;
         }
         let row = top_row(offset, line_h, meta.row_count);
@@ -201,6 +227,27 @@ fn sync_pane_scroll(s: &mut UiState, tx: &mut Tx) {
         }
     }
     for (pane, line) in reports {
+        s.host.pane_scrolled(pane, line);
+    }
+}
+
+/// Points of a rich row that may still show at the viewport's top edge without it counting
+/// as the top row: float error after landing the next row at the top leaves such slivers.
+const TOP_ROW_SLACK: f32 = 0.5;
+
+/// Reports the source line of rich `row` (the row list's laid-out top row, or the one after
+/// it when only a `sliver` of it shows) when it differs from `pane`'s saved scroll.
+fn report_top_row(s: &mut UiState, pane: PaneId, row: usize, sliver: bool) {
+    let row = if sliver && row + 1 < s.pane_meta(pane).row_count {
+        row + 1
+    } else {
+        row
+    };
+    let Some(line) = s.row_spec(pane, row).map(|r| r.source_line) else {
+        return;
+    };
+    let saved = s.host.workspace().pane(pane).map(|p| p.scroll_top_line);
+    if saved.is_some_and(|saved| saved != line) {
         s.host.pane_scrolled(pane, line);
     }
 }
@@ -217,10 +264,12 @@ fn top_row(offset: f32, line_h: f32, row_count: usize) -> usize {
 }
 
 fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
+    let switched = s.sync_workspace_epoch();
     for (pane, lines) in s.take_visible() {
         s.host.visible_lines(pane, lines);
     }
-    let mut changed = s.host.poll(now);
+    let mut changed = s.host.poll(now) || switched;
+    changed |= s.sync_workspace_epoch();
     // A new code or interface font switches Rune's slots live: no restart, one relayout.
     changed |= s.sync_font_families(tx);
     // The focused terminal caret and the following agent's dot blink: repaint on each flip.
