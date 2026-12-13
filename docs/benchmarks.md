@@ -1,0 +1,65 @@
+# Measure editor performance
+
+Run `mise run bench` from the repository root to measure 20 editor workloads in a release build. Each workload checks its results after every warmup and sample. The command exits with an error if a check fails.
+
+## Run the suite
+
+Run `mise run bench-quick` for a smoke test. To keep a report for later comparison, pass `--out` after the separator.
+
+```sh
+mise run bench -- --require-ui --out scratch/bench.json
+mise run bench -- --filter markdown --json
+mise run bench -- --quick --filter rust_snippet
+cargo run --release -p zeile-app --example bench_editor -- --list
+```
+
+The [benchmark runner](../crates/zeile-app/examples/bench_editor.rs) builds its fixtures in memory or in a temporary directory. It removes the directory when the run finishes.
+
+| Mode | Warmups | Samples | UI warmups | UI samples |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 3 | 15 | 5 | 20 |
+| Quick | 1 | 3 | 2 | 6 |
+
+Quick mode keeps the 100,000-line Rust workloads and shrinks the other fixtures. Use `--warmups N` and `--samples N` to override the counts.
+
+By default, the runner skips UI benchmarks if it cannot initialize a graphics adapter. Use `--require-ui` to make that an error or `--no-ui` to mark both UI workloads as skipped.
+
+## Workloads
+
+| Benchmark | Category | What it measures | Default workload |
+| --- | --- | --- | --- |
+| `load_100k_rust` | `load` | Read a 100,000-line Rust file from disk into a rope with UTF-8 decoding and content hashing (`TextDocument::open`). | 100,000 lines (~2.5 MiB), 1 file |
+| `load_utf8_crlf_bom` | `load` | Decode and load a UTF-8 BOM + CRLF multilingual file from disk (`DocumentText::load`). | 20,000 lines (~2.4 MiB), 1 file |
+| `edit_100k_multi_1000` | `edit` | Apply 1,000 non-overlapping length-changing edits across a 100,000-line buffer in one atomic transaction. Includes undo inverse and Tree-sitter edit generation. | 100,000 lines, 1,000 edits |
+| `edit_100k_typing_burst` | `edit` | Apply 200 sequential single-byte typing transactions in the middle of a 100,000-line buffer. | 100,000 lines, 200 edits |
+| `undo_redo_100k` | `history` | Undo 100 multi-edit transactions back to the original content hash, then redo all 100 back to the edited hash. | 100,000 lines, 200 ops |
+| `nav_100k_modal` | `navigation` | Run 260 modal commands (`DocEnd`, `DocStart`, `PageDown`, `PageUp`, line/word motions, `MatchBracket`) through `Workspace::execute_command`. | 100,000 lines, 260 commands |
+| `utf8_grapheme_and_utf16` | `utf8` | Step forward and backward across extended grapheme clusters (CJK, umlauts, combining marks, ZWJ and flag emoji). Also snaps mid-codepoint offsets, round-trips UTF-8/UTF-16 LSP positions, and applies multi-byte edits. | 20,000 lines, 6,450 ops |
+| `markdown_parse_and_viewport` | `markdown` | Cold parse of a large Markdown document (`parse_markdown_document`) plus rich projection (`ProjectionKind::MarkdownRich`) and 60-row viewport materialization. | 10,000 lines, 60 viewport rows |
+| `markdown_viewport_cached` | `markdown` | Five rich Markdown projection rebuilds reusing a cached `ParsedMarkdown`, including moving the caret onto a collapsed table and embed to verify reveal. | 10,000 lines, 5 x 60 rows |
+| `org_parse_and_viewport` | `org` | Cold parse of a large Org-mode outline (`parse_org_document`) plus rich projection (`ProjectionKind::OrgRich`) and 60-row viewport materialization. | 10,000 lines, 60 viewport rows |
+| `org_viewport_cached` | `org` | Four rich Org projection rebuilds reusing a cached `ParsedOrg`, including table reveal and heading verification. | 10,000 lines, 4 x 60 rows |
+| `search_file_index_build` | `search` | Walk and index an isolated directory tree with `FileIndex::build`, respecting `.gitignore` and skipped directories. | 402 indexed files |
+| `search_fuzzy_filter` | `search` | Run 20 `nucleo` fuzzy file-picker queries over the workspace index (`FileIndex::fuzzy_filter`). | 402 paths, 20 queries |
+| `search_workspace_grep` | `search` | Run a regex search across the isolated workspace (`workspace_grep`), skipping binary and ignored files. | 402 files, 80 expected hits |
+| `syntax_parse_rust` | `syntax` | Full Tree-sitter Rust parse from rope chunks (`SyntaxEngine::parse`). | 10,000 lines |
+| `syntax_incremental_edit_rust` | `syntax` | Single-line edit, incremental Tree-sitter reparse (`SyntaxEngine::apply_edits`), and 60-line viewport highlight. | 10,000 lines, 60 viewport rows |
+| `syntax_highlight_viewport_rust` | `syntax` | Query highlight spans across top, middle, and bottom 60-line viewports from a cached syntax tree (`SyntaxEngine::highlight_range`). | 10,000 lines, 180 viewport rows |
+| `rust_snippet` | `snippets` | Extract and syntax-highlight live-note Rust snippets for both a free function and a qualified `Type::method` lookup (`zeile_services::syntax::rust_snippet`). | 4,000 lines, 2 lookups |
+| `ui_layout_code_100k` | `ui_layout` | Drive Rune's headless frame loop (`zeile_ui_rune::try_run`) on a 100,000-line Rust buffer at 1280x800. Steps the viewport each frame and checks row virtualization in the dumped layout tree. | 100,000 lines, 1280x800 frame |
+| `ui_layout_markdown_rich` | `ui_layout` | Drive Rune's headless frame loop on a large rich Markdown buffer at 1280x800. Steps the cursor each frame and checks laid-out rows in the tree. | 10,000 lines, 1280x800 frame |
+
+## Read the report
+
+Use `--json` for standard output or `--out PATH` for a file. Rune writes its own frame diagnostics to standard error. Schema version 1 records the editor version, build profile, operating system, architecture, mode, timestamp and a summary.
+
+Each entry in `benchmarks` gives the workload size, warmups, sample count, correctness checks and status. A skipped benchmark includes a reason. Completed benchmarks report raw durations in `samples_ms` and the minimum, median (`p50`), mean, interpolated 95th percentile (`p95`) and maximum in `timing_ms`. The median determines throughput in operations and MiB per second.
+
+## Compare runs
+
+Use the same release profile, power settings, workload sizes and viewport dimensions. Close other demanding programs. Compare the median and 95th percentile over several runs.
+
+- The runner writes files just before it measures loading and search. Expect a warm OS page cache.
+- Core and service benchmarks measure synchronous work. They exclude queueing and delivery through `ServiceHub`.
+- UI benchmarks measure the interval between consecutive polls in a headless Rune session. This includes view construction, text shaping, layout and painting. It excludes GPU setup and the final layout dump.
+- The UI uses `SimpleHost` with no language servers, file watchers or terminals. A software renderer can give different results from a desktop GPU.

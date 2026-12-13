@@ -36,3 +36,11 @@ depends = ["fmt", "seam-check", "clippy", "test", "decisions"]
 [tasks.build]
 description = "Build release binary"
 run = "cargo build --release -p zeile-app"
+
+[tasks.bench]
+description = "Run release performance benchmark suite (pass flags after --, e.g. --quick or --json)"
+run = "cargo run --release -p zeile-app --example bench_editor --"
+
+[tasks.bench-quick]
+description = "Run quick release benchmark smoke check"
+run = "cargo run --release -p zeile-app --example bench_editor -- --quick"
