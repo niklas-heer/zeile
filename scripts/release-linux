@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Prepare the Linux archive locally. Publishing is a separate step.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+target=x86_64-unknown-linux-gnu
+glibc=2.39
+version=$(awk -F '"' '/^version = "/ {print $2; exit}' Cargo.toml)
+name="zeile-v$version-$target"
+artifacts=build/release
+mkdir -p "$artifacts"
+temporary=$(mktemp -d "$artifacts/.linux.XXXXXXXX")
+trap 'rm -rf "$temporary"' EXIT
+
+mise x zig@0.16.0 github:rust-cross/cargo-zigbuild@0.23.4 -- \
+    cargo zigbuild --release --locked -p zeile-app --target "$target.$glibc"
+install -Dm755 "${CARGO_TARGET_DIR:-target}/$target/release/zeile" "$temporary/$name/zeile"
+install -m644 README.md LICENSE packaging/zeile.{png,desktop} "$temporary/$name/"
+strip --strip-unneeded "$temporary/$name/zeile"
+actual=$("$temporary/$name/zeile" --version)
+if [[ "$actual" != "zeile $version" ]]; then
+    echo "Unexpected binary version: $actual" >&2
+    exit 1
+fi
+required=$(readelf --version-info "$temporary/$name/zeile" |
+    grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+if [[ $(printf '%s\n' "$required" "GLIBC_$glibc" | sort -V | tail -1) != "GLIBC_$glibc" ]]; then
+    echo "Linux binary requires $required, above the glibc $glibc target" >&2
+    exit 1
+fi
+
+epoch=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}
+tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner \
+    -C "$temporary" -czf "$temporary/$name.tar.gz" "$name"
+(
+    cd "$temporary"
+    sha256sum "$name.tar.gz" > SHA256SUMS
+    sha256sum -c SHA256SUMS
+)
+mv "$temporary/$name.tar.gz" "$temporary/SHA256SUMS" "$artifacts/"
+echo "$actual ($required) packaged in $artifacts/$name.tar.gz"
