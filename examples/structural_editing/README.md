@@ -10,9 +10,9 @@ Type a number before a command to repeat it. `3w` moves three words, `2X` select
 
 | Key | Move every cursor |
 | --- | --- |
-| `h` `l` | One character left or right |
+| `h` `l` | One character left or right. An accented letter, an emoji or a flag is one character. |
 | `j` `k` | One line down or up, keeping the column |
-| `w` `b` `e` | Next word start, previous word start, next word end |
+| `w` `b` `e` | Next word start, previous word start, next word end. Punctuation is a word of its own. |
 | `W` `B` `E` | The same for words separated by whitespace only |
 | `H` | First non-blank character, then the line start |
 | `L` | Last character of the line |
@@ -51,7 +51,7 @@ Every command also has a palette entry such as `structural_editing · Grow to th
 
 ## Install
 
-Use a Zeile build from `main`. Run this from the repository root.
+Use Zeile 0.10.0 or later. Run this from the extracted archive or the repository root.
 
 ```sh
 zeile plugin install ./examples/structural_editing
@@ -69,10 +69,13 @@ keybindings: [
 
 ## Limits
 
-- Words follow ASCII rules. Letters, digits and `_` form words, and every non-ASCII character counts as a word character. A dash or a quotation mark outside ASCII is therefore part of a word.
+- Words follow Unicode categories. Letters, digits and `_` form words. Punctuation, symbols and emoji form runs of their own. The scanner treats unspaced text between punctuation marks as one word.
+- Words outside ASCII cost more to find. One motion takes about 320 word steps forwards, 225 to a word end or 150 backwards in such text. Beyond that it changes nothing and asks for a smaller count or fewer selections.
+- A stretch of more than about 1,600 bytes outside ASCII with no space in it is one word, as are the 700 bytes before a cursor that moves backwards.
+- When selecting or growing multiple words, the plugin checks the combined scan cost first. If it asks for fewer selections, it leaves every selection in place.
 - Brackets are matched by counting. A bracket inside a string or a comment counts like any other, and unbalanced brackets select nothing.
 - `q` looks at one line. Strings that span lines are not found.
-- `j` and `k` count characters, not screen columns, so tabs and wide characters shift the column.
+- `j` and `k` count code points, not screen columns, so tabs, wide characters and combining accents shift the column. The cursor still lands on a whole character.
 - A command handles up to 128 selections, and the selecting keys (`s` to `-` above) up to 64. A motion takes up to 320 steps, counted as the count times the number of selections.
 - All selections of one command share its reading budget: 200 lines to match brackets and 4,000 lines to find paragraph ends. With many selections, a far bracket or a long paragraph is out of reach and that selection stays as it is. `n` and `*` search the first 2,000 lines.
 - `Alt-j` and `Alt-k` move by one line and ignore the count.
@@ -87,4 +90,4 @@ zeile plugin check src/structural_editing.mr
 zeile plugin test src/structural_editing.mr
 ```
 
-The tests replace every editor call with a mock. They cover each motion, text object and edit down to its byte range, including multi-byte text, the last line of a buffer and refused writes. The [motions guide](../../docs/motions.md) explains the functions the plugin is built from.
+The tests replace every editor call with a mock. They cover each motion, text object and edit down to its byte range, including combining accents, emoji, punctuation outside ASCII, the last line of a buffer and refused writes. Six tests run the largest commands the plugin accepts on text outside ASCII, so they fail when a change makes a command too costly for Zeile's budget. The [motions guide](../../docs/motions.md) explains the functions the plugin is built from.

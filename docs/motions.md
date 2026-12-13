@@ -2,7 +2,7 @@
 
 You can write your own motions, text objects and multi-selection commands as a Zeile plugin. Morrow is Zeile's plugin language. The [editor interface](../plugins/editor.mr) has a set of functions for this work, called the editing primitives. This guide shows what they do and how to combine them.
 
-The primitives need a Zeile build from `main`. They add no host call, so a plugin that uses them asks for the same permissions as one that calls the host directly. The [Structural Editing example](../examples/structural_editing/) is a full key layer built from them. Read the [programming guide](programming.md) first if you have not written a plugin yet.
+These functions require Zeile 0.10.0 or later. They add no host call, so a plugin that uses them asks for the same permissions as one that calls the host directly. The [Structural Editing example](../examples/structural_editing/) is a full key layer built from them. Read the [programming guide](programming.md) first if you have not written a plugin yet.
 
 ## How selections work
 
@@ -137,7 +137,39 @@ Pass `big: true` to treat punctuation as part of a word. That gives the whitespa
 
 A result of `-1` or the line length means the line has no such place. Continue on the next or previous line, as `word_forward` does in the [example](../examples/structural_editing/src/structural_editing.mr).
 
-Scanners know ASCII only. Letters, digits and `_` are word bytes, and so is every byte of a multi-byte character. A scanner therefore never stops inside a character, but it treats `é`, `…` and `「` alike.
+Scanners know ASCII only. Letters, digits and `_` are word bytes, and so is every byte of a multi-byte character. A scanner therefore never stops inside a code point, but it treats `é`, `…` and `「` alike. The next section shows how to handle text outside ASCII.
+
+## Words and characters outside ASCII
+
+Morrow's `std.unicode` module knows Unicode 18.0. It finds extended grapheme clusters, the characters a reader sees. Examples include `é` written as `e` and a combining accent, an emoji with a skin tone, or a flag. Its word functions put letters and digits of any script in words and put punctuation, symbols and emoji in runs of their own.
+
+```morrow
+import std.text as stdtext
+import std.unicode as unicode
+```
+
+| Function | Result |
+| --- | --- |
+| `unicode.next_grapheme(s, at)`, `unicode.prev_grapheme(s, at)` | The next or previous character boundary, or an end of the string |
+| `unicode.is_grapheme_boundary(s, at)` | True when a character starts at `at` |
+| `unicode.kind_at(s, at)` | `WordKind::Space`, `Word` or `Punct` for the code point at `at` |
+| `unicode.next_word_start(s, at, big)` | Start of the next word, or the string length |
+| `unicode.next_word_end(s, at, big)` | End of the next word, or `-1` |
+| `unicode.prev_word_start(s, at, big)` | Start of the word before `at`, or `-1` |
+| `unicode.word_at(s, at, big)` | The run around `at`, as a `Range` with `start` and `end` |
+
+These functions take the line as a string and use the same byte offsets and the same `-1` results as the scanners, so one can replace the other. Pass the whole line, not a slice of it. A character can depend on text before it: two flags side by side split differently when the slice starts in the middle of the first one.
+
+`editor.char_after`, `editor.char_before` and `editor.put_cursor` step by code point. To step by character, call `unicode.next_grapheme` on the line, as `char_after` and `put_cursor` do in the [example](../examples/structural_editing/src/structural_editing.mr).
+
+The Unicode rules cost far more than the scanners. Measured with the Morrow 1.2.0 release, one letter outside ASCII costs about 760 fuel when a function scans forwards and about 2,300 when it scans backwards. A scanner costs about 95 fuel for each byte. Zeile gives one run 2,000,000 fuel. The example keeps its commands inside that amount with four habits.
+
+- **Run the scanner first.** Keep its answer when every byte it crossed is ASCII, and the code point on each side too. Both sets of rules then agree. `text.slice(start, end)` with `part.byte_len() == part.char_len()` checks this for a few fuel.
+- **Walk forwards to go backwards.** `prev_word_start` with `big: true` on the bytes finds the last ASCII space before the cursor. From there, call `unicode.next_word_start` until it passes the cursor. This costs a third of `unicode.prev_word_start`.
+- **Count what you spend.** Each scan in the example returns its cost with its answer. A motion that spends too much stops and tells the user, instead of running out of fuel without a message.
+- **Skip very long runs.** When the scanner crosses more than about 1,600 bytes outside ASCII, the example keeps the scanner's answer.
+
+A long run of flags is the costly exception for characters. `unicode.prev_grapheme` reads back to the start of the run to pair them up.
 
 ## Lines and commits
 
@@ -188,6 +220,7 @@ To test a command, mock `editor.selections_json` with `editor.SelectionsInfo(...
 Zeile gives each run a fixed amount of work and stops a run that exceeds it. A stopped run changes nothing. These habits help keep a command inside the budget.
 
 - Convert a line to bytes once and scan the list several times.
+- Ask `std.unicode` only about text that is not ASCII. See [Words and characters outside ASCII](#words-and-characters-outside-ascii).
 - Limit how many selections one command handles and how many lines it reads. The example stops at 128 selections and shares 200 lines of bracket matching between them.
 - Check `batch_refusal` before you write, and tell the user what to select instead.
 

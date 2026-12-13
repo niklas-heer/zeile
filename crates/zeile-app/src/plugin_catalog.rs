@@ -458,6 +458,19 @@ mod tests {
     }
 
     #[test]
+    fn bundled_projects_pass_inline_tests_with_the_packaging_limits() {
+        // A scene can render successfully even when a command exceeds the VM budget.
+        for name in ["pulse", "structural_editing", "drawing", "task_board"] {
+            let path = repo_root().join("examples").join(name);
+            let (manifest, source) = inspect_project_source(&path).unwrap();
+            assert_eq!(manifest.name, name);
+            let (_, _, passed) = validate_project_morrow(name, &manifest.kind, &source)
+                .unwrap_or_else(|(Failure::Failed(msg) | Failure::Usage(msg))| panic!("{msg}"));
+            assert!(passed > 0, "no inline tests ran for {name}");
+        }
+    }
+
+    #[test]
     fn cli_catalog_discovers_included_task_board_and_filters_queries() {
         let dir = test_dir("catalog-example");
         let mut env = test_env(&dir);

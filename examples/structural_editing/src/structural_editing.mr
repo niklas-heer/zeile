@@ -10,10 +10,14 @@
 /// the selections once, plans new selections or one batch of edits, and writes once. A
 /// command that cannot finish changes nothing and says why in the status line.
 ///
-/// Offsets are UTF-8 bytes. Words follow `editor.byte_kind`: every non-ASCII character
-/// counts as a word character. Brackets are matched by counting, so a bracket inside a
-/// string or a comment counts like any other.
+/// Offsets are UTF-8 bytes. Cursors rest on whole characters as a reader sees them
+/// (extended grapheme clusters), and words follow `std.unicode`: letters, digits, and `_`
+/// form words, punctuation and symbols form their own runs. A stretch of ASCII takes the
+/// byte scanners of `editor.mr`, which give the same answer for less fuel. Brackets are
+/// matched by counting, so a bracket inside a string or a comment counts like any other.
 import editor
+import std.text as stdtext
+import std.unicode as unicode
 
 /// Selections one command handles, which bounds the fuel of a run.
 const MAX_RANGES = 128
@@ -38,6 +42,21 @@ const MAX_NEEDLE = 256
 const MAX_TEXT_BYTES = 32768
 /// Selection sets `select.shrink` can step back through.
 const MAX_HISTORY = 16
+/// Bytes a backward word motion may walk forwards from the last ASCII space. Walking
+/// forwards costs a third of walking backwards, but it starts further away.
+const NEAR_BYTES = 64
+/// What the word motions of one command may spend on the Unicode rules, in units of
+/// about 100 fuel. It leaves a quarter of a run's fuel for the reads and the write.
+const MAX_UNICODE_COST = 12000
+/// Units one byte costs: scanning forwards, to a word end, backwards by walking forwards
+/// from a nearby space, and backwards one character at a time.
+const COST_FORWARD = 5
+const COST_END = 6
+const COST_WALK = 8
+const COST_BACK = 12
+/// What one scan may spend. A longer run outside ASCII, such as 1,600 bytes without a
+/// space, keeps the answer of the byte scanners.
+const MAX_SCAN_COST = 8000
 
 /// Selections to return to on `select.shrink`.
 record Frame {
@@ -76,6 +95,13 @@ record Place {
 record Reach {
     pair: Int,
     lines: Int,
+}
+
+/// Where a scan or a motion lands, and what it spent on the Unicode rules. A scan over
+/// ASCII costs nothing here.
+record Hop {
+    at: Int,
+    cost: Int = 0,
 }
 
 /// Whole lines that move together.
@@ -198,9 +224,167 @@ fn place(at: Int) -> Option<Place> uses [editor.line_count, editor.line_start_by
     Some(Place(line, bytes: line.text.bytes(), rel))
 }
 
+// ---------------------------------------------------------------------------------------
+// Characters and words of one line
+//
+// Each scanner takes the line twice: `text` for `std.unicode`, which must see the whole
+// line to join accents, emoji, and flags correctly, and `bytes` for the byte scanners.
+// The byte scanners run first. Their answer stands when every byte they crossed, and the
+// character on each side, is ASCII. Only then do both sets of rules agree.
+// ---------------------------------------------------------------------------------------
+
+/// True when bytes `[start, end)` of `text` are whole ASCII characters.
+pure fn ascii(text: String, start: Int, end: Int) -> Bool {
+    match text.slice(start, end) {
+        Some(part) => part.byte_len() == part.char_len(),
+        None => false,
+    }
+}
+
+/// Start of the character that ends at `end`.
+pure fn char_ending_at(text: String, bytes: List<Int>, end: Int) -> Int {
+    if end >= 2 && end <= bytes.len() && bytes[end - 1] < 128 && bytes[end - 2] < 128 {
+        end - 1
+    } else {
+        unicode.prev_grapheme(text, end)
+    }
+}
+
 /// Offset of the last character of a line, where a cursor rests at the line end.
-pure fn last_char(bytes: List<Int>) -> Int {
-    editor.char_start(bytes, bytes.len())
+pure fn last_char(text: String, bytes: List<Int>) -> Int {
+    char_ending_at(text, bytes, bytes.len())
+}
+
+/// Start of the next word after `at`, or the line length when the line has none.
+pure fn next_start(text: String, bytes: List<Int>, at: Int, big: Bool) -> Hop {
+    let quick = editor.next_word_start(bytes, at, big)
+    if COST_FORWARD * (quick - at) > MAX_SCAN_COST || ascii(text, at, stdtext.next_char_boundary(text, quick)) {
+        return Hop(at: quick)
+    }
+    let found = unicode.next_word_start(text, at, big)
+    Hop(at: found, cost: COST_FORWARD * (found - at))
+}
+
+/// End (exclusive) of the first word that ends after the character at `at`, or `-1`.
+pure fn next_end(text: String, bytes: List<Int>, at: Int, big: Bool) -> Hop {
+    let quick = editor.next_word_end(bytes, at, big)
+    if quick < 0 || COST_END * (quick - at) > MAX_SCAN_COST || ascii(text, at, stdtext.next_char_boundary(text, quick)) {
+        return Hop(at: quick)
+    }
+    let found = unicode.next_word_end(text, at, big)
+    Hop(at: found, cost: COST_END * ((if found < 0 { bytes.len() } else { found }) - at))
+}
+
+/// True when a word starts at `at`, the first byte after an ASCII space or of the line.
+pure fn starts_word(text: String, bytes: List<Int>, at: Int) -> Bool {
+    let b = bytes[at]
+    if b < 128 {
+        // A vertical tab and a form feed are spaces to `std.unicode`.
+        return b != 11 && b != 12
+    }
+    unicode.kind_at(text, at) != unicode.WordKind::Space && (at == 0 || unicode.is_grapheme_boundary(text, at))
+}
+
+/// Start of the word that begins before `at`, or `-1` when only spaces come before.
+pure fn prev_start(text: String, bytes: List<Int>, at: Int, big: Bool) -> Hop {
+    let at = at.min(bytes.len())
+    let quick = editor.prev_word_start(bytes, at, big)
+    if quick < 0 || COST_BACK * (at - quick) > MAX_SCAN_COST || ascii(text, stdtext.prev_char_boundary(text, quick), at) {
+        return Hop(at: quick)
+    }
+    let near = editor.prev_word_start(bytes, at, true)
+    if near < 0 || at - near > NEAR_BYTES || !starts_word(text, bytes, near) {
+        let found = unicode.prev_word_start(text, at, big)
+        return Hop(at: found, cost: COST_BACK * (at - found.max(0)))
+    }
+    // Walk the words forwards from `near` and keep the last one that starts before `at`.
+    let mut found = near
+    let mut next = unicode.next_word_start(text, found, big)
+    while next < at {
+        found = next
+        next = unicode.next_word_start(text, found, big)
+    }
+    Hop(at: found, cost: COST_WALK * (at - near))
+}
+
+/// The word, punctuation run, or space run around `at`. Empty on an empty line.
+pure fn word_around(text: String, bytes: List<Int>, at: Int, big: Bool) -> editor.ByteRange {
+    let quick = editor.word_at(bytes, at, big)
+    let cost = COST_BACK * (at - quick.start) + COST_FORWARD * (quick.end - at)
+    if cost > MAX_SCAN_COST || ascii(text, stdtext.prev_char_boundary(text, quick.start), stdtext.next_char_boundary(text, quick.end)) {
+        return quick
+    }
+    let found = unicode.word_at(text, at, big)
+    range(found.start, found.end)
+}
+
+/// Offset of the first character after the indent, or the line length on a blank line.
+pure fn first_word(text: String, bytes: List<Int>) -> Int {
+    let first = editor.first_non_blank(bytes)
+    if first < bytes.len() && bytes[first] >= 128 && unicode.kind_at(text, first) == unicode.WordKind::Space {
+        unicode.next_word_start(text, first, false)
+    } else {
+        first
+    }
+}
+
+/// End of the character at buffer byte `at`. A line break is one character. Answers `at`
+/// at the end of the buffer.
+fn char_after(at: Int) -> Int uses [editor.line_count, editor.line_start_byte, editor.line_text] {
+    let Some(line) = editor.text_line_at(at) else {
+        return at
+    }
+    if at >= line.end {
+        let next = editor.line_start_byte(line.index + 1)
+        return if next < 0 { line.end.max(at) } else { next }
+    }
+    let rel = at - line.start
+    if ascii(line.text, rel, (rel + 2).min(line.text.byte_len())) {
+        return at + 1
+    }
+    line.start + unicode.next_grapheme(line.text, rel)
+}
+
+/// Start of the character that ends at buffer byte `at`. A line break is one character.
+/// Answers `0` at the start of the buffer.
+fn char_before(at: Int) -> Int uses [editor.line_count, editor.line_start_byte, editor.line_text] {
+    if at <= 0 {
+        return 0
+    }
+    let Some(line) = editor.text_line_at(at) else {
+        return at
+    }
+    if at > line.end {
+        return line.end
+    }
+    if at == line.start {
+        return match editor.text_line(line.index - 1) {
+            Some(above) => above.end,
+            None => at,
+        }
+    }
+    let rel = at - line.start
+    if ascii(line.text, (rel - 2).max(0), rel) {
+        return at - 1
+    }
+    line.start + unicode.prev_grapheme(line.text, rel)
+}
+
+/// Move the cursor of `sel` to the character at buffer byte `at`. With `extend` the
+/// anchor character stays selected and the selection flips when the cursor crosses it.
+/// This is `editor.put_cursor` with whole characters instead of code points.
+fn put_cursor(sel: editor.SelectionInfo, at: Int, extend: Bool) -> editor.SelectionSpec uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    if !extend {
+        return editor.caret(at)
+    }
+    let pivot = if sel.head >= sel.anchor {
+        range(sel.anchor, char_after(sel.anchor))
+    } else {
+        range(char_before(sel.anchor), sel.anchor)
+    }
+    editor.extend_to(pivot, range(at, char_after(at)))
 }
 
 fn blank(index: Int) -> Bool uses [editor.line_text] {
@@ -246,58 +430,67 @@ fn line_stop(index: Int) -> Option<Int> uses [editor.line_start_byte, editor.lin
 // Motions: each takes the cursor byte and answers where it goes
 // ---------------------------------------------------------------------------------------
 
-fn word_forward(at: Int, big: Bool, limit: Int) -> Int uses [
+fn word_forward(at: Int, big: Bool, limit: Int) -> Hop uses [
     editor.line_count, editor.line_start_byte, editor.line_text,
 ] {
     let Some(p) = place(at) else {
-        return at
+        return Hop(at)
     }
-    let next = editor.next_word_start(p.bytes, p.rel, big)
-    if next < p.bytes.len() {
-        return p.line.start + next
+    let next = next_start(p.line.text, p.bytes, p.rel, big)
+    if next.at < p.bytes.len() {
+        return Hop(at: p.line.start + next.at, cost: next.cost)
     }
-    match content_line(p.line.index, 1, limit) {
-        Some(line) => line.start + editor.first_non_blank(line.text.bytes()),
-        None => p.line.start + last_char(p.bytes),
+    let to = match content_line(p.line.index, 1, limit) {
+        Some(line) => {
+            let bytes = line.text.bytes()
+            line.start + first_word(line.text, bytes).min(last_char(line.text, bytes))
+        },
+        None => p.line.start + last_char(p.line.text, p.bytes),
     }
+    Hop(at: to, cost: next.cost)
 }
 
-fn word_back(at: Int, big: Bool, limit: Int) -> Int uses [
+fn word_back(at: Int, big: Bool, limit: Int) -> Hop uses [
     editor.line_count, editor.line_start_byte, editor.line_text,
 ] {
     let Some(p) = place(at) else {
-        return at
+        return Hop(at)
     }
-    let prev = editor.prev_word_start(p.bytes, p.rel, big)
-    if prev >= 0 {
-        return p.line.start + prev
+    let prev = prev_start(p.line.text, p.bytes, p.rel, big)
+    if prev.at >= 0 {
+        return Hop(at: p.line.start + prev.at, cost: prev.cost)
     }
     match content_line(p.line.index, -1, limit) {
         Some(line) => {
             let bytes = line.text.bytes()
-            line.start + editor.prev_word_start(bytes, bytes.len(), big).max(0)
+            let above = prev_start(line.text, bytes, bytes.len(), big)
+            Hop(at: line.start + above.at.max(0), cost: prev.cost + above.cost)
         },
-        None => p.line.start,
+        None => Hop(at: p.line.start, cost: prev.cost),
     }
 }
 
-fn word_end(at: Int, big: Bool, limit: Int) -> Int uses [
+fn word_end(at: Int, big: Bool, limit: Int) -> Hop uses [
     editor.line_count, editor.line_start_byte, editor.line_text,
 ] {
     let Some(p) = place(at) else {
-        return at
+        return Hop(at)
     }
-    let end = editor.next_word_end(p.bytes, p.rel, big)
-    if end >= 0 {
-        return p.line.start + editor.char_start(p.bytes, end)
+    let end = next_end(p.line.text, p.bytes, p.rel, big)
+    if end.at >= 0 {
+        return Hop(at: p.line.start + char_ending_at(p.line.text, p.bytes, end.at), cost: end.cost)
     }
     match content_line(p.line.index, 1, limit) {
         Some(line) => {
             let bytes = line.text.bytes()
-            let word = editor.word_at(bytes, editor.first_non_blank(bytes), big)
-            line.start + editor.char_start(bytes, word.end)
+            let first = first_word(line.text, bytes)
+            let word = word_around(line.text, bytes, first, big)
+            Hop(
+                at: line.start + char_ending_at(line.text, bytes, word.end),
+                cost: end.cost + COST_FORWARD * (word.end - first),
+            )
         },
-        None => at,
+        None => Hop(at, cost: end.cost),
     }
 }
 
@@ -318,7 +511,7 @@ fn line_end(at: Int) -> Int uses [editor.line_count, editor.line_start_byte, edi
     let Some(p) = place(at) else {
         return at
     }
-    p.line.start + last_char(p.bytes)
+    p.line.start + last_char(p.line.text, p.bytes)
 }
 
 /// The first line of the next paragraph, or the last line of the buffer. The cursor
@@ -369,7 +562,8 @@ fn paragraph_back(at: Int, limit: Int) -> Int uses [
     editor.line_start_byte(i).max(0)
 }
 
-/// Move `delta` lines and keep the column, counted in characters.
+/// Move `delta` lines and keep the column, counted in code points. The cursor never lands
+/// inside a character, so an accent or a joined emoji can pull it left.
 fn vertical(at: Int, delta: Int) -> Int uses [
     editor.line_count, editor.line_start_byte, editor.line_text,
 ] {
@@ -388,56 +582,62 @@ fn vertical(at: Int, delta: Int) -> Int uses [
         None => 0,
     }
     let bytes = line.text.bytes()
-    let last = last_char(bytes)
+    let last = last_char(line.text, bytes)
     let mut i = 0
     let mut c = 0
     while c < column && i < last {
         i = editor.char_end(bytes, i)
         c = c + 1
     }
+    if i < last && bytes[i] >= 128 && !unicode.is_grapheme_boundary(line.text, i) {
+        i = unicode.prev_grapheme(line.text, i)
+    }
     line.start + i
 }
 
-fn step(name: String, at: Int, limit: Int) -> Int uses [
+fn step(name: String, at: Int, limit: Int) -> Hop uses [
     editor.line_count, editor.line_start_byte, editor.line_text,
 ] {
     match name {
-        "move.left" => editor.char_before(at),
-        "move.right" => editor.char_after(at),
+        "move.left" => Hop(at: char_before(at)),
+        "move.right" => Hop(at: char_after(at)),
         "move.word" => word_forward(at, false, limit),
         "move.word_back" => word_back(at, false, limit),
         "move.word_end" => word_end(at, false, limit),
         "move.big_word" => word_forward(at, true, limit),
         "move.big_word_back" => word_back(at, true, limit),
         "move.big_word_end" => word_end(at, true, limit),
-        "move.line_start" => line_start(at),
-        "move.line_end" => line_end(at),
-        "move.paragraph" => paragraph_forward(at, limit),
-        "move.paragraph_back" => paragraph_back(at, limit),
-        _ => at,
+        "move.line_start" => Hop(at: line_start(at)),
+        "move.line_end" => Hop(at: line_end(at)),
+        "move.paragraph" => Hop(at: paragraph_forward(at, limit)),
+        "move.paragraph_back" => Hop(at: paragraph_back(at, limit)),
+        _ => Hop(at),
     }
 }
 
-fn target_of(name: String, at: Int, count: Int, limit: Int) -> Int uses [
+/// Take `count` steps and stop early once they cost more than `budget`.
+fn target_of(name: String, at: Int, count: Int, limit: Int, budget: Int) -> Hop uses [
     editor.line_count, editor.line_start_byte, editor.line_text,
 ] {
     if name == "move.down" {
-        return vertical(at, count)
+        return Hop(at: vertical(at, count))
     }
     if name == "move.up" {
-        return vertical(at, 0 - count)
+        return Hop(at: vertical(at, 0 - count))
     }
     let mut pos = at
+    let mut cost = 0
     let mut done = 0
-    while done < count {
+    while done < count && cost <= budget {
         let next = step(name, pos, limit)
-        if next == pos {
+        cost = cost + next.cost
+        if next.at == pos {
             break
         }
-        pos = next
+        pos = next.at
         done = done + 1
     }
-    pos
+    Hop(at: pos, cost)
 }
 
 /// Move every cursor. With `extend` each selection keeps its anchor. Cursors that meet
@@ -450,8 +650,14 @@ fn move_all(name: String, info: editor.SelectionsInfo, extend: Bool, count: Int)
     }
     let limit = reach_for(count * info.ranges.len()).lines
     let mut out: List<editor.SelectionSpec> = []
+    let mut left = MAX_UNICODE_COST
     for r in info.ranges {
-        out.push(editor.put_cursor(r, target_of(name, r.cursor, count, limit), extend))
+        let to = target_of(name, r.cursor, count, limit, left)
+        left = left - to.cost
+        if left < 0 {
+            return Err("Too many words outside ASCII for one command: use a smaller count or fewer selections")
+        }
+        out.push(put_cursor(r, to.at, extend))
     }
     Ok(Plan(selections: out, primary: info.primary))
 }
@@ -464,7 +670,7 @@ fn word_object(r: editor.SelectionInfo) -> Option<editor.ByteRange> uses [
     editor.line_count, editor.line_start_byte, editor.line_text,
 ] {
     let p = place(r.cursor)?
-    let word = editor.word_at(p.bytes, p.rel, false)
+    let word = word_around(p.line.text, p.bytes, p.rel, false)
     if word.end == word.start {
         return None
     }
@@ -607,7 +813,7 @@ fn grow_object(r: editor.SelectionInfo, reach: Reach) -> Option<editor.ByteRange
     let mut best: Option<editor.ByteRange> = None
     if let Some(p) = place(r.start) {
         if r.end <= p.line.end {
-            let word = editor.word_at(p.bytes, p.rel, false)
+            let word = word_around(p.line.text, p.bytes, p.rel, false)
             best = tighter(best, Some(range(p.line.start + word.start, p.line.start + word.end)), r)
             let text = range(p.line.start + editor.first_non_blank(p.bytes), p.line.end)
             best = tighter(best, Some(text), r)
@@ -643,6 +849,25 @@ fn object_of(name: String, r: editor.SelectionInfo, count: Int, reach: Reach) ->
     }
 }
 
+/// Check the total work before repeated word scans. Look only as far as the
+/// remaining allowance can cover, even when a line has no spaces at all.
+fn object_cost(at: Int, left: Int) -> Int uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    let Some(p) = place(at) else { return 0 }
+    let limit = left.min(3000)
+    let lo = (p.rel - limit - 1).max(0)
+    let hi = (p.rel + limit + 1).min(p.bytes.len())
+    let w = editor.word_at(p.bytes.slice(lo, hi), p.rel - lo, false)
+    let start = lo + w.start
+    let end = lo + w.end
+    if end - start > limit { return left + 1 }
+    if ascii(p.line.text, stdtext.prev_char_boundary(p.line.text, start), stdtext.next_char_boundary(p.line.text, end)) {
+        return end - start
+    }
+    COST_BACK * (p.rel - start) + COST_FORWARD * (end - p.rel)
+}
+
 /// Select an object around every selection. A selection with no such object stays as it
 /// is. When none has one, nothing is written.
 fn select_objects(name: String, info: editor.SelectionsInfo, count: Int) -> Result<Plan, String> uses [
@@ -652,6 +877,16 @@ fn select_objects(name: String, info: editor.SelectionsInfo, count: Int) -> Resu
         return Err("Selecting structure handles up to " + MAX_OBJECT_RANGES.to_string() + " selections")
     }
     let reach = reach_for(info.ranges.len())
+    if info.ranges.len() > 1 && (name == "select.word" || name == "select.grow") {
+        let mut left = MAX_UNICODE_COST
+        for r in info.ranges {
+            let at = if name == "select.word" { r.cursor } else { r.start }
+            left = left - object_cost(at, left)
+            if left < 0 {
+                return Err("Long words: use fewer selections")
+            }
+        }
+    }
     let mut out: List<editor.SelectionSpec> = []
     let mut changed = 0
     for r in info.ranges {
@@ -1460,19 +1695,19 @@ test "word motions cross lines and treat multi-byte letters as word characters" 
     mock editor.line_text = |i| doc().get(i)
     mock editor.line_start_byte = |i| start_of(doc(), i)
     // "größe" is bytes 66..73 and "über" is 74..79.
-    assert_eq(word_forward(66, false, 400), 74)
-    assert_eq(word_end(66, false, 400), 72)
-    assert_eq(word_end(72, false, 400), 78)
-    assert_eq(word_back(74, false, 400), 66)
+    assert_eq(word_forward(66, false, 400).at, 74)
+    assert_eq(word_end(66, false, 400).at, 72)
+    assert_eq(word_end(72, false, 400).at, 78)
+    assert_eq(word_back(74, false, 400).at, 66)
     // From the last word of a line to the next line with text, skipping the blank one.
-    assert_eq(word_forward(60, false, 400), 63)
-    assert_eq(word_back(63, false, 400), 60)
-    assert_eq(word_end(78, false, 400), 83)
+    assert_eq(word_forward(60, false, 400).at, 63)
+    assert_eq(word_back(63, false, 400).at, 60)
+    assert_eq(word_end(78, false, 400).at, 83)
     // WORD motions stop only at whitespace.
-    assert_eq(word_forward(40, true, 400), 51)
-    assert_eq(word_forward(40, false, 400), 44)
-    assert_eq(word_back(0, false, 400), 0)
-    assert_eq(word_forward(83, false, 400), 83)
+    assert_eq(word_forward(40, true, 400).at, 51)
+    assert_eq(word_forward(40, false, 400).at, 44)
+    assert_eq(word_back(0, false, 400).at, 0)
+    assert_eq(word_forward(83, false, 400).at, 83)
 }
 
 test "extending keeps the anchor character and flips across it" {
@@ -1893,4 +2128,421 @@ test "too many selections or steps are refused before any read" {
         "Too many steps for one command: use a smaller count or fewer selections",
     )
     assert_eq(press(["select.grow"]).status, "Selecting structure handles up to 64 selections")
+}
+
+// ---------------------------------------------------------------------------------------
+// Unicode: characters made of several code points, and words outside ASCII
+// ---------------------------------------------------------------------------------------
+
+/// Line 0 spells its accents as a letter and a combining mark: "é" is bytes 3..6 and "ë"
+/// is 9..12. Line 1 is the same "é" at 0..3, then "中" 3..6, "—" 6..9, and "Δ" 9..11.
+/// Line 2 holds a thumbs-up with a skin tone at 3..11, a family joined by zero-width
+/// joiners at 12..30, and the flags of Germany and France at 31..39 and 39..47.
+/// Line 3 is "«" 0..2, "naïve" 2..8, "»" 8..10, "…" 10..13, "¿" 14..16, "qué" 16..20, "?".
+pure fn uni() -> List<String> {
+    [
+        "cafe\u{301} noe\u{308}l",
+        "e\u{301}中—Δ",
+        "ok 👍🏽 👨\u{200d}👩\u{200d}👧 🇩🇪🇫🇷 go",
+        "«naïve»… ¿qué?",
+    ]
+}
+
+/// Buffer offset of byte `rel` of line `line` of `uni()`. The lines start at 0, 14, 26,
+/// and 77.
+pure fn at(line: Int, rel: Int) -> Int {
+    start_of(uni(), line) + rel
+}
+
+/// A Normal-mode cursor on the character `[start, end)`.
+pure fn wide(start: Int, end: Int) -> editor.SelectionInfo {
+    editor.SelectionInfo(anchor: start, head: end, start: start, end: end, cursor: start)
+}
+
+test "left and right step over a whole character" {
+    mock editor.line_count = || uni().len()
+    mock editor.line_text = |i| uni().get(i)
+    mock editor.line_start_byte = |i| start_of(uni(), i)
+    // A letter with its combining accent.
+    assert_eq(char_after(at(0, 3)), at(0, 6))
+    assert_eq(char_before(at(0, 6)), at(0, 3))
+    assert_eq(char_after(at(0, 9)), at(0, 12))
+    assert_eq(char_before(at(0, 12)), at(0, 9))
+    // An emoji with a skin tone, a family of three, and two flags side by side.
+    assert_eq(char_after(at(2, 3)), at(2, 11))
+    assert_eq(char_after(at(2, 12)), at(2, 30))
+    assert_eq(char_after(at(2, 31)), at(2, 39))
+    assert_eq(char_after(at(2, 39)), at(2, 47))
+    assert_eq(char_before(at(2, 47)), at(2, 39))
+    assert_eq(char_before(at(2, 39)), at(2, 31))
+    assert_eq(char_before(at(2, 30)), at(2, 12))
+    assert_eq(char_before(at(2, 11)), at(2, 3))
+    // A line break is one character in both directions, and the buffer has two ends.
+    assert_eq(char_after(at(0, 12)), at(0, 13))
+    assert_eq(char_after(at(0, 13)), at(1, 0))
+    assert_eq(char_before(at(1, 0)), at(0, 13))
+    assert_eq(char_before(0), 0)
+    assert_eq(char_after(at(3, 21)), at(3, 21))
+    // The line end is the last whole character.
+    assert_eq(line_end(at(0, 0)), at(0, 12))
+    assert_eq(line_end(at(1, 0)), at(1, 9))
+    assert_eq(line_end(at(2, 0)), at(2, 49))
+}
+
+test "word motions stop at words and punctuation outside ASCII" {
+    mock editor.line_count = || uni().len()
+    mock editor.line_text = |i| uni().get(i)
+    mock editor.line_start_byte = |i| start_of(uni(), i)
+    // An accent written as a combining mark stays inside its word.
+    assert_eq(word_forward(at(0, 0), false, 400).at, at(0, 7))
+    assert_eq(word_end(at(0, 0), false, 400).at, at(0, 3))
+    assert_eq(word_end(at(0, 3), false, 400).at, at(0, 12))
+    assert_eq(word_back(at(0, 12), false, 400).at, at(0, 7))
+    assert_eq(word_back(at(0, 7), false, 400).at, at(0, 0))
+    // A dash between letters of two scripts is punctuation, not part of a word.
+    assert_eq(word_forward(at(1, 0), false, 400).at, at(1, 6))
+    assert_eq(word_forward(at(1, 6), false, 400).at, at(1, 9))
+    assert_eq(word_end(at(1, 0), false, 400).at, at(1, 3))
+    assert_eq(word_end(at(1, 3), false, 400).at, at(1, 6))
+    assert_eq(word_back(at(1, 9), false, 400).at, at(1, 6))
+    assert_eq(word_back(at(1, 6), false, 400).at, at(1, 0))
+    // Quotation marks, an ellipsis, and an inverted question mark.
+    assert_eq(word_forward(at(3, 0), false, 400).at, at(3, 2))
+    assert_eq(word_forward(at(3, 2), false, 400).at, at(3, 8))
+    assert_eq(word_forward(at(3, 8), false, 400).at, at(3, 14))
+    assert_eq(word_forward(at(3, 14), false, 400).at, at(3, 16))
+    assert_eq(word_forward(at(3, 16), false, 400).at, at(3, 20))
+    assert_eq(word_end(at(3, 2), false, 400).at, at(3, 7))
+    assert_eq(word_end(at(3, 7), false, 400).at, at(3, 10))
+    assert_eq(word_back(at(3, 20), false, 400).at, at(3, 16))
+    assert_eq(word_back(at(3, 16), false, 400).at, at(3, 14))
+    assert_eq(word_back(at(3, 14), false, 400).at, at(3, 8))
+    assert_eq(word_back(at(3, 8), false, 400).at, at(3, 2))
+    assert_eq(word_back(at(3, 2), false, 400).at, at(3, 0))
+    // WORD motions stop only at whitespace.
+    assert_eq(word_forward(at(3, 0), true, 400).at, at(3, 14))
+    assert_eq(word_end(at(3, 0), true, 400).at, at(3, 10))
+    assert_eq(word_back(at(3, 20), true, 400).at, at(3, 14))
+    assert_eq(word_forward(at(1, 0), true, 400).at, at(2, 0))
+    // Across lines: forwards to the next line, backwards to the last word above.
+    assert_eq(word_forward(at(0, 7), false, 400).at, at(1, 0))
+    assert_eq(word_end(at(0, 12), false, 400).at, at(1, 3))
+    assert_eq(word_back(at(1, 0), false, 400).at, at(0, 7))
+    assert_eq(word_back(at(2, 0), false, 400).at, at(1, 9))
+    assert_eq(word_back(at(3, 0), false, 400).at, at(2, 48))
+}
+
+test "an emoji is one character and a run of them is one piece of punctuation" {
+    mock editor.line_count = || uni().len()
+    mock editor.line_text = |i| uni().get(i)
+    mock editor.line_start_byte = |i| start_of(uni(), i)
+    assert_eq(word_forward(at(2, 0), false, 400).at, at(2, 3))
+    assert_eq(word_forward(at(2, 3), false, 400).at, at(2, 12))
+    assert_eq(word_forward(at(2, 12), false, 400).at, at(2, 31))
+    assert_eq(word_forward(at(2, 31), false, 400).at, at(2, 48))
+    assert_eq(word_end(at(2, 0), false, 400).at, at(2, 1))
+    assert_eq(word_end(at(2, 1), false, 400).at, at(2, 3))
+    assert_eq(word_end(at(2, 12), false, 400).at, at(2, 39))
+    assert_eq(word_end(at(2, 31), false, 400).at, at(2, 39))
+    assert_eq(word_back(at(2, 48), false, 400).at, at(2, 31))
+    assert_eq(word_back(at(2, 39), false, 400).at, at(2, 31))
+    assert_eq(word_back(at(2, 31), false, 400).at, at(2, 12))
+    assert_eq(word_back(at(2, 12), false, 400).at, at(2, 3))
+    assert_eq(word_back(at(2, 3), false, 400).at, at(2, 0))
+}
+
+test "the vertical motions never land inside a character" {
+    mock editor.line_count = || uni().len()
+    mock editor.line_text = |i| uni().get(i)
+    mock editor.line_start_byte = |i| start_of(uni(), i)
+    // Column 1 of line 1 is the combining accent, so the cursor takes the letter before.
+    assert_eq(vertical(at(0, 1), 1), at(1, 0))
+    assert_eq(vertical(at(0, 2), 1), at(1, 3))
+    // A column past the end takes the last character, here a flag and a Greek letter.
+    assert_eq(vertical(at(0, 9), 1), at(1, 9))
+    assert_eq(vertical(at(1, 3), -1), at(0, 2))
+    // Line 2 has the skin tone in column 4, the second person of the family in column 8,
+    // and the second half of the first flag in column 13.
+    assert_eq(vertical(at(3, 6), -1), at(2, 3))
+    assert_eq(vertical(at(3, 13), -1), at(2, 12))
+    assert_eq(vertical(at(3, 20), -1), at(2, 31))
+}
+
+test "the motion keys move and extend over whole characters" {
+    mock editor.line_count = || uni().len()
+    mock editor.line_text = |i| uni().get(i)
+    mock editor.line_start_byte = |i| start_of(uni(), i)
+    mock editor.set_status = |msg| true
+    // Cursors on "é" of line 0, on the thumbs-up, and on the first flag.
+    mock editor.selections_json = || sels([wide(3, 6), wide(at(2, 3), at(2, 11)), wide(at(2, 31), at(2, 39))])
+    mock editor.set_selections = |json, call: Int| {
+        let c = change_of(json)
+        if call == 0 {
+            assert_eq(c.ranges, [editor.caret(6), editor.caret(at(2, 11)), editor.caret(at(2, 39))])
+        } else if call == 1 {
+            assert_eq(c.ranges, [editor.caret(2), editor.caret(at(2, 2)), editor.caret(at(2, 30))])
+        } else if call == 2 {
+            // Extending right keeps the anchor character and takes the next one whole.
+            assert_eq(c.ranges, [fwd(3, 7), fwd(at(2, 3), at(2, 12)), fwd(at(2, 31), at(2, 47))])
+        } else if call == 3 {
+            // Extending left flips: both characters stay selected, accent and skin tone
+            // included.
+            assert_eq(c.ranges, [
+                editor.backward(2, 6),
+                editor.backward(at(2, 2), at(2, 11)),
+                editor.backward(at(2, 30), at(2, 39)),
+            ])
+        } else {
+            // To the word end: of "noël", of the family, and of the two flags.
+            assert_eq(c.ranges, [fwd(3, 13), fwd(at(2, 3), at(2, 30)), fwd(at(2, 31), at(2, 47))])
+        }
+        true
+    }
+    let st = press(["move.right", "move.left", "extend.toggle", "move.right", "move.left", "move.word_end"])
+    assert(st.extend)
+    assert_eq(st.status, "")
+}
+
+test "extending backwards from a backward selection keeps the anchor character" {
+    mock editor.line_count = || uni().len()
+    mock editor.line_text = |i| uni().get(i)
+    mock editor.line_start_byte = |i| start_of(uni(), i)
+    mock editor.set_status = |msg| true
+    // "noël" selected backwards from its end: the cursor is on "n", the anchor after "l".
+    mock editor.selections_json = || sels([sel(13, 7)])
+    mock editor.set_selections = |json, call: Int| {
+        let c = change_of(json)
+        if call == 0 {
+            assert_eq(c.ranges, [editor.backward(0, 13)])
+        } else {
+            // Past the anchor the selection flips and keeps "l", the character before it.
+            // Three word ends on is the dash of line 1.
+            assert_eq(c.ranges, [fwd(12, at(1, 9))])
+        }
+        true
+    }
+    let st = press(["extend.toggle", "move.word_back", "count.3", "move.word_end"])
+    assert_eq(st.last, "move.word_end")
+}
+
+test "the word object and grow select a word with its accents" {
+    mock editor.line_count = || uni().len()
+    mock editor.line_text = |i| uni().get(i)
+    mock editor.line_start_byte = |i| start_of(uni(), i)
+    assert_eq(word_object(wide(3, 6)), Some(range(0, 6)))
+    assert_eq(word_object(wide(9, 12)), Some(range(7, 13)))
+    assert_eq(word_object(wide(at(1, 3), at(1, 6))), Some(range(at(1, 0), at(1, 6))))
+    assert_eq(word_object(wide(at(1, 6), at(1, 9))), Some(range(at(1, 6), at(1, 9))))
+    assert_eq(word_object(wide(at(2, 39), at(2, 47))), Some(range(at(2, 31), at(2, 47))))
+    assert_eq(word_object(wide(at(3, 4), at(3, 6))), Some(range(at(3, 2), at(3, 8))))
+    assert_eq(word_object(wide(at(3, 10), at(3, 13))), Some(range(at(3, 8), at(3, 13))))
+    // Grow takes the word first, then the text of the line.
+    assert_eq(grow_object(wide(at(3, 4), at(3, 6)), reach_for(1)), Some(range(at(3, 2), at(3, 8))))
+    assert_eq(grow_object(sel(at(3, 2), at(3, 8)), reach_for(1)), Some(range(at(3, 0), at(3, 21))))
+}
+
+pure fn prose() -> String {
+    "Привет, мир! größe über naïve café señor Ελληνικά ñandú"
+}
+
+/// 40 lines of `prose()`, 80 bytes each.
+pure fn prose_line(i: Int) -> Option<String> {
+    if i >= 0 && i < 40 { Some(prose()) } else { None }
+}
+
+pure fn prose_start(i: Int) -> Int {
+    if i >= 0 && i < 40 { i * 81 } else { -1 }
+}
+
+/// Five cursors at the start of lines `first`, `first + 7`, and so on.
+pure fn five(first: Int) -> String {
+    let mut ranges: List<editor.SelectionInfo> = []
+    for i in 0..5 {
+        ranges.push(wide(81 * (first + 7 * i), 81 * (first + 7 * i) + 2))
+    }
+    sels(ranges)
+}
+
+test "the most steps one command takes fit the budget on text outside ASCII" {
+    mock editor.line_count = || 40
+    mock editor.line_text = |i| prose_line(i)
+    mock editor.line_start_byte = |i| prose_start(i)
+    mock editor.set_status = |msg| true
+    // Five cursors take 64 steps each, the limit of 320.
+    mock editor.selections_json = || five(2)
+    mock editor.set_selections = |json| {
+        let c = change_of(json)
+        // A line has eleven words and runs of punctuation, so 64 steps are five lines
+        // and nine more stops.
+        assert_eq(c.ranges[0], editor.caret(81 * 7 + 56))
+        assert_eq(c.ranges[4], editor.caret(81 * 35 + 56))
+        true
+    }
+    let st = press(["count.6", "count.4", "move.word"])
+    assert_eq(st.status, "")
+}
+
+test "word steps backwards cost more, so fewer of them fit" {
+    mock editor.line_count = || 40
+    mock editor.line_text = |i| prose_line(i)
+    mock editor.line_start_byte = |i| prose_start(i)
+    mock editor.set_status = |msg| true
+    mock editor.selections_json = || five(9)
+    mock editor.set_selections = |json| {
+        let c = change_of(json)
+        // 25 steps back are two lines and three more stops.
+        assert_eq(c.ranges[0], editor.caret(81 * 6 + 49))
+        assert_eq(c.ranges[4], editor.caret(81 * 34 + 49))
+        true
+    }
+    let st = press(["count.2", "count.5", "move.word_back"])
+    assert_eq(st.status, "")
+}
+
+test "a motion that would spend too much on words outside ASCII is refused" {
+    mock editor.line_count = || 40
+    mock editor.line_text = |i| prose_line(i)
+    mock editor.line_start_byte = |i| prose_start(i)
+    mock editor.set_status = |msg| true
+    mock editor.selections_json = || five(9)
+    mock editor.set_selections = |json| never_written(json)
+    let st = press(["count.6", "count.4", "move.word_back"])
+    assert(st.status.starts_with("Too many words outside ASCII"))
+    assert_eq(st.count, 0)
+}
+
+/// 128 cursors, four to a line: on "ö" of "größe", "b" of "über", "ï" of "naïve", and the
+/// third letter of "Ελληνικά".
+pure fn crowd() -> String {
+    let mut ranges: List<editor.SelectionInfo> = []
+    for i in 0..32 {
+        ranges.push(wide(81 * i + 24, 81 * i + 26))
+        ranges.push(cur(81 * i + 32))
+        ranges.push(wide(81 * i + 38, 81 * i + 40))
+        ranges.push(wide(81 * i + 60, 81 * i + 62))
+    }
+    sels(ranges)
+}
+
+test "the most cursors one command takes fit the budget while they extend back" {
+    mock editor.line_count = || 40
+    mock editor.line_text = |i| prose_line(i)
+    mock editor.line_start_byte = |i| prose_start(i)
+    mock editor.set_status = |msg| true
+    mock editor.selections_json = || crowd()
+    mock editor.set_selections = |json| {
+        let c = change_of(json)
+        assert_eq(c.ranges.len(), 128)
+        assert_eq(c.ranges.slice(0, 4), [
+            editor.backward(22, 26), editor.backward(30, 33), editor.backward(36, 40), editor.backward(56, 62),
+        ])
+        assert_eq(c.ranges[127], editor.backward(81 * 31 + 56, 81 * 31 + 62))
+        true
+    }
+    let st = press(["extend.toggle", "move.word_back"])
+    assert_eq(st.status, "")
+}
+
+test "the most cursors one command takes fit the budget while they extend to a word end" {
+    mock editor.line_count = || 40
+    mock editor.line_text = |i| prose_line(i)
+    mock editor.line_start_byte = |i| prose_start(i)
+    mock editor.set_status = |msg| true
+    mock editor.selections_json = || crowd()
+    mock editor.set_selections = |json| {
+        let c = change_of(json)
+        assert_eq(c.ranges.len(), 128)
+        assert_eq(c.ranges.slice(0, 4), [fwd(24, 29), fwd(32, 35), fwd(38, 42), fwd(60, 72)])
+        assert_eq(c.ranges[127], fwd(81 * 31 + 60, 81 * 31 + 72))
+        true
+    }
+    let st = press(["extend.toggle", "move.word_end"])
+    assert_eq(st.status, "")
+}
+
+test "the most selections the word object takes fit the budget on text outside ASCII" {
+    mock editor.line_count = || 40
+    mock editor.line_text = |i| prose_line(i)
+    mock editor.line_start_byte = |i| prose_start(i)
+    mock editor.set_status = |msg| true
+    mock editor.selections_json = || {
+        // 64 cursors on the last letters of "Привет" and "Ελληνικά", the costly end.
+        let mut ranges: List<editor.SelectionInfo> = []
+        for i in 0..32 {
+            ranges.push(wide(81 * i + 10, 81 * i + 12))
+            ranges.push(wide(81 * i + 70, 81 * i + 72))
+        }
+        sels(ranges)
+    }
+    mock editor.set_selections = |json| {
+        let c = change_of(json)
+        assert_eq(c.ranges.len(), 64)
+        assert_eq(c.ranges.slice(0, 2), [fwd(0, 12), fwd(56, 72)])
+        true
+    }
+    let st = press(["select.word"])
+    assert_eq(st.status, "")
+}
+
+test "a long line of plain text costs no more for the Unicode rules" {
+    // One 36,000-byte ASCII line: the byte scanners answer and `std.unicode` is not asked.
+    mock editor.line_count = || 1
+    mock editor.line_text = |i| if i == 0 { Some(stdtext.repeat("let name = other_name(a, b); ", 1200)) } else { None }
+    mock editor.line_start_byte = |i| if i == 0 { 0 } else { -1 }
+    assert_eq(word_forward(29000, false, 400).at, 29004)
+    assert_eq(word_back(29004, false, 400).at, 29000)
+    assert_eq(word_end(29004, false, 400).at, 29007)
+    assert_eq(char_after(29004), 29005)
+    assert_eq(char_before(29004), 29003)
+}
+
+test "a run outside ASCII too long to classify keeps the byte answer" {
+    // 1,000 letters, a dash, and 100 letters: 2,203 bytes without a space.
+    mock editor.line_count = || 1
+    mock editor.line_text = |i| if i == 0 { Some(stdtext.repeat("ö", 1000) + "—" + stdtext.repeat("ö", 100)) } else { None }
+    mock editor.line_start_byte = |i| if i == 0 { 0 } else { -1 }
+    // From the start the bytes run on for too long, so the line is one word.
+    assert_eq(word_forward(0, false, 400), Hop(at: 2201))
+    assert_eq(word_object(wide(0, 2)), Some(range(0, 2203)))
+    assert_eq(word_back(2003, false, 400), Hop(at: 0))
+    // With 303 bytes left the Unicode rules find the dash.
+    assert_eq(word_forward(1900, false, 400), Hop(at: 2000, cost: 500))
+}
+
+test "a long line outside ASCII reads only the words it crosses" {
+    // 500 copies of `prose()`, 40,500 bytes on one line.
+    mock editor.line_count = || 1
+    mock editor.line_text = |i| if i == 0 { Some(stdtext.repeat(prose() + " ", 500)) } else { None }
+    mock editor.line_start_byte = |i| if i == 0 { 0 } else { -1 }
+    let base = 81 * 400
+    assert_eq(word_forward(base + 22, false, 400).at, base + 30)
+    assert_eq(word_back(base + 30, false, 400).at, base + 22)
+    assert_eq(word_end(base + 22, false, 400).at, base + 28)
+    assert_eq(word_back(base, false, 400).at, base - 81 + 73)
+    assert_eq(char_after(base + 24), base + 26)
+    assert_eq(char_before(base + 26), base + 24)
+}
+
+test "word and grow refuse a dense multi-cursor scan before writing any selection" {
+    mock editor.line_count = || 64
+    mock editor.line_text = |i| if i >= 0 && i < 64 { Some(stdtext.repeat("語", 160)) } else { None }
+    mock editor.line_start_byte = |i| if i >= 0 && i < 64 { i * 481 } else { -1 }
+    mock editor.set_status = |msg| true
+    mock editor.selections_json = || {
+        let mut rs: List<editor.SelectionInfo> = []
+        for i in 0..64 {
+            rs.push(wide(i * 481 + 360, i * 481 + 363))
+        }
+        sels(rs)
+    }
+    mock editor.set_selections = |json| never_written(json)
+    for name in ["select.word", "select.grow"] {
+        assert_eq(press([name]).status, "Long words: use fewer selections")
+    }
+}
+
+test "ASCII scanners count all six whitespace bytes" {
+    for b in [9, 10, 11, 12, 13, 32] {
+        assert_eq(editor.byte_kind(b), editor.CharKind::Space)
+    }
 }
