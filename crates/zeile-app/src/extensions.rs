@@ -127,7 +127,7 @@ impl Controller {
         // Bypass the legacy, host-interpreted button names. Only the owner
         // receives the action, even when it shares a name with a built-in.
         let rev = self.source_revision();
-        let snapshot = self.snapshot();
+        let snapshot = self.plugin_snapshot(plugin);
         let result = self.plugins.dispatch_event(
             plugin,
             PluginEvent::Action(Action::new(action)),
@@ -391,8 +391,14 @@ impl Controller {
                             .map(|action| Action::new(action).with_int(buffer).with_text(event))
                     })
                     .collect::<Vec<_>>();
+                let mut local = None;
+                let shared = if self.reads_directories(&name) {
+                    &mut local
+                } else {
+                    &mut snapshot
+                };
                 for action in actions {
-                    let snapshot = snapshot.get_or_insert_with(|| self.snapshot());
+                    let snapshot = shared.get_or_insert_with(|| self.plugin_snapshot(&name));
                     let result = self.plugins.dispatch_hook(&name, action, snapshot);
                     if let Some(message) = result.error {
                         self.status(Severity::Error, format!("{name} hook: {message}"));

@@ -29,6 +29,7 @@ use zeile_ui_rune::{
 
 use crate::controller::Controller;
 use crate::convert::{self, fuzzy_match, palette_match};
+use crate::replacements::{Surface, ToolChoice};
 
 /// Files listed by the picker.
 const PICKER_LIMIT: usize = 200;
@@ -163,6 +164,31 @@ pub(crate) enum PromptAction {
     PluginText { plugin: String, action: String },
 }
 
+/// Keep the action indices paired with their rows across filtering and ranking.
+fn filter_choices<'a>(
+    query: &str,
+    rows: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
+) -> (Vec<usize>, Vec<PickerRow>) {
+    let mut scored: Vec<_> = rows
+        .enumerate()
+        .filter_map(|(i, (label, detail, category))| {
+            let (score, matched) = fuzzy_match(query, label)?;
+            let row = PickerRow {
+                label: label.into(),
+                detail: detail.into(),
+                category: category.into(),
+                matched,
+                ..PickerRow::default()
+            };
+            Some((score, i, row))
+        })
+        .collect();
+    if !query.is_empty() {
+        scored.sort_by_key(|(score, i, _)| (std::cmp::Reverse(*score), *i));
+    }
+    scored.into_iter().map(|(_, i, row)| (i, row)).unzip()
+}
+
 /// What the selected row of the overlay refers to.
 #[derive(Debug, Clone)]
 enum OverlayData {
@@ -175,6 +201,12 @@ enum OverlayData {
     },
     Search(Vec<SearchHit>),
     Buffers(Vec<BufferId>),
+    ToolPicker {
+        surface: Surface,
+        generation: u64,
+        choices: Vec<ToolChoice>,
+        matches: Vec<usize>,
+    },
     /// The immutable list belongs to a single approved version of the plugin.
     PluginPicker {
         plugin: String,
@@ -702,6 +734,21 @@ impl Controller {
         self.set_theme(&id);
     }
 
+    pub(crate) fn choose_tool(&mut self, surface: Surface) {
+        let data = OverlayData::ToolPicker {
+            surface,
+            generation: self.config.generation(),
+            choices: self.tool_choices(surface),
+            matches: Vec::new(),
+        };
+        self.set_overlay(OverlayState::picker(
+            PickerKind::Choices,
+            surface.label(),
+            data,
+        ));
+        self.requery();
+    }
+
     pub(crate) fn present_picker(
         &mut self,
         plugin: &str,
@@ -986,37 +1033,21 @@ impl Controller {
                     state.data = OverlayData::Themes { ids, original };
                 }
             }
+            OverlayData::ToolPicker { choices, .. } => {
+                let rows = choices.iter().map(|c| {
+                    (
+                        c.label.as_str(),
+                        c.detail.as_str(),
+                        if c.current { "Current" } else { "" },
+                    )
+                });
+                self.set_choice_rows(filter_choices(&query, rows));
+            }
             OverlayData::PluginPicker { items, .. } => {
-                let mut scored: Vec<_> = items
+                let rows = items
                     .iter()
-                    .enumerate()
-                    .filter_map(|(i, n)| {
-                        let (score, matched) = fuzzy_match(&query, &n.text)?;
-                        Some((
-                            score,
-                            i,
-                            PickerRow {
-                                label: n.text.clone(),
-                                detail: n.detail.clone(),
-                                matched,
-                                ..PickerRow::default()
-                            },
-                        ))
-                    })
-                    .collect();
-                if !query.is_empty() {
-                    scored.sort_by_key(|(score, i, _)| (std::cmp::Reverse(*score), *i));
-                }
-                if let Some(OverlayState {
-                    data: OverlayData::PluginPicker { matches, .. },
-                    ui: UiOverlay::Picker(p),
-                    ..
-                }) = &mut self.overlay
-                {
-                    (*matches, p.rows) = scored.into_iter().map(|(_, i, row)| (i, row)).unzip();
-                    p.selected = 0;
-                    p.status = format!("{} items", p.rows.len());
-                }
+                    .map(|n| (n.text.as_str(), n.detail.as_str(), ""));
+                self.set_choice_rows(filter_choices(&query, rows));
                 self.update_preview();
             }
             OverlayData::Buffers(_) => {
@@ -1647,6 +1678,21 @@ impl Controller {
         scored.into_iter().map(|(_, _, r, c)| (r, c)).collect()
     }
 
+    fn set_choice_rows(&mut self, (indices, rows): (Vec<usize>, Vec<PickerRow>)) {
+        if let Some(OverlayState {
+            data:
+                OverlayData::PluginPicker { matches, .. } | OverlayData::ToolPicker { matches, .. },
+            ui: UiOverlay::Picker(p),
+            ..
+        }) = &mut self.overlay
+        {
+            *matches = indices;
+            p.rows = rows;
+            p.selected = 0;
+            p.status = format!("{} items", p.rows.len());
+        }
+    }
+
     fn set_picker_rows(&mut self, rows: Vec<PickerRow>, data: OverlayData) {
         let Some(state) = self.overlay.as_mut() else {
             return;
@@ -1754,6 +1800,16 @@ impl Controller {
                         Ok(_) => self.goto(hit.line, hit.col),
                         Err(e) => self.status(Severity::Error, e),
                     }
+                }
+            }
+            OverlayData::ToolPicker {
+                surface,
+                generation,
+                choices,
+                matches,
+            } => {
+                if let Some(choice) = matches.get(index).and_then(|i| choices.get(*i)) {
+                    self.apply_tool_choice(surface, generation, choice);
                 }
             }
             OverlayData::PluginPicker {

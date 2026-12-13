@@ -18,7 +18,7 @@ zeile --scene board
 
 ## Change the editor while you use it
 
-Press `Space b` in the Helix keymap to switch files. Run `:plugin-source buffers` to see the [Morrow code](plugins/buffers.mr) that decides which files appear first. Change a label, preview it and choose **Install a copy**. You can make your version the default in `config.mr`.
+Press `Space b` in the Helix keymap to switch files. Run `:plugin-source buffers` to see the [Morrow code](plugins/buffers.mr) that decides which files appear first. Change a label, preview it and choose **Install a copy**. On `main`, open **Customize tools** in the Inspector and choose your copy under **Buffer switcher**. In v0.9.0, [set the default in `config.mr`](docs/programming.md#make-the-buffer-switcher-yours).
 
 Select text and run `:plugin-mode editing`. Press `p` to wrap each selection in parentheses or `s` to sort selected lines and remove duplicates. Press `Esc` and undo with `u`. All [ten editing commands](plugins/editing.mr) use the same public interface available to your plugins.
 

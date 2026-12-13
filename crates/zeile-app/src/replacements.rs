@@ -127,6 +127,132 @@ impl Surface {
     }
 }
 
+/// A choice in the host-owned tool picker. Resolve the name against the same
+/// approved source when the user confirms, even if a reload arrived meanwhile.
+#[derive(Clone, Debug)]
+pub(crate) struct ToolChoice {
+    pub(crate) label: String,
+    pub(crate) detail: String,
+    pub(crate) current: bool,
+    plugin: Option<(String, String)>,
+}
+
+impl Surface {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::StartPage => "Start Page",
+            Self::GitWorkbench => "Git Workbench",
+            Self::AgentStudio => "Agent Studio",
+            Self::Settings => "Settings",
+            Self::FilePicker => "File picker",
+            Self::ProjectPicker => "Project picker",
+            Self::BufferPicker => "Buffer switcher",
+            Self::GlobalSearch => "Global search",
+            Self::ThemePicker => "Theme picker",
+            Self::KeymapPicker => "Keymap picker",
+            Self::Outline => "Outline",
+            Self::Diagnostics => "Diagnostics",
+            Self::FileTree => "File tree",
+            Self::Wrapped => "Wrapped",
+        }
+    }
+}
+
+impl Controller {
+    pub(crate) fn tool_choices(&self, surface: Surface) -> Vec<ToolChoice> {
+        let current = self.replacement_for(surface);
+        let mut choices = vec![ToolChoice {
+            label: "Use default".into(),
+            detail: surface.label().into(),
+            current: current.is_none(),
+            plugin: None,
+        }];
+        for p in self.plugins.active_plugins() {
+            if p.has_pending_reload()
+                || (!p.builtin && p.source_path.is_none())
+                || Some(p.name.as_str()) == surface.builtin_plugin()
+                || (surface == Surface::BufferPicker && p.name == "buffers")
+            {
+                continue;
+            }
+            let detail = if p.builtin {
+                "Built-in plugin"
+            } else if self.config.config().plugins.contains(&p.name) {
+                "Installed"
+            } else {
+                "Also load at startup"
+            };
+            choices.push(ToolChoice {
+                label: p.name.clone(),
+                detail: detail.into(),
+                current: current.as_ref() == Some(&p.name),
+                plugin: Some((p.name.clone(), p.sha256.clone())),
+            });
+        }
+        // Keep the current assignment first, followed by the default and the
+        // user's plugins. Enter without moving is a no-op on a running tool.
+        choices[1..].sort_by_key(|c| self.plugins.is_reserved_builtin(&c.label));
+        choices.sort_by_key(|c| !c.current);
+        choices
+    }
+
+    pub(crate) fn apply_tool_choice(
+        &mut self,
+        surface: Surface,
+        generation: u64,
+        choice: &ToolChoice,
+    ) {
+        if choice.current {
+            return;
+        }
+        if self.config.generation() != generation
+            || self.prompt.is_some()
+            || self.quit_confirm.is_some()
+        {
+            self.status(
+                Severity::Warning,
+                "Settings changed. Choose the tool again.",
+            );
+            return;
+        }
+        let mut next = self.config.config().clone();
+        let id = surface.id();
+        let advice = if let Some((name, hash)) = &choice.plugin {
+            let Some(p) = self
+                .plugins
+                .plugin(name)
+                .filter(|p| p.is_runnable() && !p.has_pending_reload() && &p.sha256 == hash)
+            else {
+                self.status(Severity::Warning, "Plugin changed. Choose the tool again.");
+                return;
+            };
+            let mut advice = format!("Add \"{id}\": \"{name}\" to replacements.");
+            if !p.builtin && !next.plugins.contains(name) {
+                next.plugins.push(name.clone());
+                advice.push_str(&format!(" Include \"{name}\" in plugins."));
+            }
+            next.replacements.insert(id.into(), name.clone());
+            advice
+        } else {
+            next.replacements.remove(id);
+            format!("Remove \"{id}\" from replacements.")
+        };
+        if !self.can_update_generated_config() {
+            self.toast("info", "Kept your config.mr", &advice);
+            return;
+        }
+        if self.commit_config(&next) {
+            let tool = surface.label();
+            let message = match &choice.plugin {
+                Some((name, _)) => format!("{tool} now opens {name}"),
+                None => format!("Restored the default for {tool}"),
+            };
+            self.status(Severity::Info, message);
+            self.refresh_inspector();
+        }
+    }
+}
+
 impl Controller {
     /// The plugin configured to replace `surface`, unless it names the surface's own
     /// built-in plugin (which is no replacement at all).
@@ -195,7 +321,7 @@ impl Controller {
             Presentation::Picker => self.close_overlay(),
             Presentation::Panel => {}
         }
-        if matches!(surface.presentation(), Presentation::Picker) && view.panel.layout == "picker" {
+        if view.panel.layout == "picker" {
             return self.present_picker(&plugin, &view);
         }
         self.leave_zen_for_panel();

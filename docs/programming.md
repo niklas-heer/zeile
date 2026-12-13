@@ -2,7 +2,7 @@
 
 Turn a Markdown checklist into a board, make a command that edits all your selections, or replace a tool you use every day. You can do all three in Morrow. Zeile supplies the native controls, document history and permission prompts.
 
-Start with [Zeile 0.9.0](https://zeile.nheer.com/docs/#installing). The component and typed data helpers below need a [build from main](../README.md). These examples use the default Helix keymap. If you extracted the Linux archive, run `./zeile` in that directory wherever the guide says `zeile`.
+Start with [Zeile 0.9.0](https://zeile.nheer.com/docs/#installing). The **Customize tools** menu, components and typed data helpers need a [build from main](../README.md). These examples use the default Helix keymap. If you extracted the Linux archive, run `./zeile` in that directory wherever the guide says `zeile`.
 
 ## Try a plugin without installing it
 
@@ -27,7 +27,11 @@ Press `Space b` to see the open files. The [buffer switcher](../plugins/buffers.
 1. Run `:plugin-source buffers`. Find `title: "Buffers"` and change it to `title: "My files"`. The scratch copy leaves the original intact.
 2. Press `Space h m` to check the draft. Choose **Install a copy** and accept the suggested name `my_buffers`. Zeile saves a separate file and opens it. Review its permission to list open files and change focus.
 3. Run `:panel my_buffers`. Type part of a filename and press Enter. Press Escape to cancel. The picker filters locally, so the plugin runs only when it opens and when you choose a row.
-4. Choose **Load at startup** in the Inspector, or add `"my_buffers"` to the `plugins` list in your handwritten configuration. To make `Space b` open the new picker, set `replacements: ["buffer_picker": "my_buffers"]` in `editor.EditorConfig`. Remove that entry to restore the original.
+4. On `main`, choose **Customize tools** in the Inspector’s Morrow tab, then **Buffer switcher** and **my_buffers**. Press `Space b` to open **My files**. Zeile loads your copy at startup. To switch back, open **Config** in the Inspector, choose **Buffer switcher** and select **Use default**. Your copy stays installed.
+
+If you wrote your own `config.mr`, Zeile shows the change to make and leaves your file alone. For a handwritten config or v0.9.0, include `"my_buffers"` in `plugins` and add `"buffer_picker": "my_buffers"` to the `replacements` map in `editor.EditorConfig`. Remove that entry to restore the original.
+
+You can also try `:plugin-source files` on `main`. The preview shows no workspace entries. After you approve directory access, your copy can expand folders and follow changes inside the workspace.
 
 Each root of a `layout: "picker"` document is a `ListItem`. Set `text`, `detail` and `action` on each row. Set `value` to an open buffer ID for a preview. The selected action reaches `update`. A reload that changes the source invalidates an open picker. The stock switcher falls back to the native list for more than 256 buffers.
 

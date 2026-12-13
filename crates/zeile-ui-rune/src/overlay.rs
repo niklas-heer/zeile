@@ -86,6 +86,8 @@ fn query_line(t: &Theme, prompt: &str, query: &str, status: &str) -> El {
                 .fill(t.accent_soft)
                 .child(
                     text(prompt)
+                        .max_w(220.0)
+                        .truncate()
                         .font(TextStyle::new(12.0, 700.0).mono())
                         .color(t.accent),
                 ),
@@ -173,7 +175,7 @@ fn picker(t: &Theme, p: &PickerOverlay, window_w: f32, features: CodeFeatures) -
     let prompt = match p.kind {
         PickerKind::Files => "files",
         PickerKind::Commands => ">",
-        PickerKind::Buffers => "buffers",
+        PickerKind::Buffers | PickerKind::Choices => p.title.as_str(),
     };
     let preview = p
         .preview
@@ -195,6 +197,7 @@ fn picker(t: &Theme, p: &PickerOverlay, window_w: f32, features: CodeFeatures) -
         let sel = i == p.selected;
         let icon_name = match p.kind {
             PickerKind::Commands => "sparkles",
+            PickerKind::Choices => "layers",
             _ => icons::file_icon(if r.detail.is_empty() {
                 &r.label
             } else {
@@ -235,7 +238,9 @@ fn picker(t: &Theme, p: &PickerOverlay, window_w: f32, features: CodeFeatures) -
         .w_full()
         .gap(8.0)
         .child(query_line(t, prompt, &p.query, &p.status))
-        .child(prefix_hints(t));
+        .children(
+            matches!(p.kind, PickerKind::Commands | PickerKind::Files).then(|| prefix_hints(t)),
+        );
     let width = if preview.is_some() {
         list_w + 420.0
     } else {

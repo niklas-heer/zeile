@@ -207,6 +207,26 @@ impl Controller {
 
     // ----- writing settings ----------------------------------------------------------
 
+    /// Recheck both the open buffer and the file immediately before an
+    /// Inspector action persists a plugin choice. A handwritten configuration
+    /// belongs to the user, including changes the watcher hasn't seen yet.
+    pub(crate) fn can_update_generated_config(&self) -> bool {
+        let Some(path) = self.config.path() else {
+            return false;
+        };
+        let editing = self
+            .buffer_for_path(path)
+            .and_then(|b| self.text_doc(b))
+            .is_some_and(|doc| doc.is_modified());
+        let unchanged = match std::fs::read_to_string(path) {
+            Ok(source) => source == zeile_protocol::render_config_mr(self.config.config()),
+            Err(err) => {
+                err.kind() == std::io::ErrorKind::NotFound && !self.config.has_user_config()
+            }
+        };
+        !editing && unchanged
+    }
+
     /// Copies a hand-written `config.mr` to `config.mr.bak` once, before Zeile rewrites
     /// the file. A backup that cannot be written stops the rewrite.
     fn backup_handwritten_config(&mut self, path: &Path) -> Result<(), String> {

@@ -3,8 +3,8 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::path::{Component, Path};
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use zeile_core::{
@@ -24,7 +24,6 @@ use crate::convert;
 use crate::inspector::INSPECTOR;
 use crate::notes::VAULT_PLUGIN;
 use crate::reviews::FORGE_PLUGIN;
-use crate::shell::FILES_PLUGIN;
 
 /// Work items (`work` runs) one user action may cause in total, across `work` →
 /// `WorkDone` → `work` chains, so a plugin can never fan out without bound.
@@ -35,42 +34,39 @@ const MAX_SIDEBAR_LINES: usize = 300;
 const VIEW_RETRY_BASE: Duration = Duration::from_millis(250);
 /// Longest retry delay after repeated view failures.
 const VIEW_RETRY_MAX: Duration = Duration::from_secs(10);
-/// Folders listed for one render of the file tree: the root plus the expanded ones.
-const MAX_LISTED_DIRS: usize = 48;
+/// Keep the cross-run cache bounded even if plugins visit many different paths.
+const MAX_CACHED_DIRS: usize = 64;
 /// How long a folder listing is reused. Renders come in bursts (an action, its work, the
 /// refresh after it); one read of the disk serves the burst.
 const DIR_LISTING_TTL: Duration = Duration::from_secs(1);
 
-/// Folder listings read for the file tree, by workspace-relative folder.
-#[derive(Debug, Default)]
-pub(crate) struct DirListings {
-    read: HashMap<String, (Instant, Vec<DirEntryInfo>)>,
-}
+/// Short-lived raw entries shared by approved directory readers in this workspace.
+/// Each plugin snapshot separately pins its serialized, Git-badged answers.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DirListings(Arc<Mutex<DirCache>>);
+type DirCache = HashMap<String, (Instant, Vec<DirEntryInfo>)>;
 
 impl DirListings {
-    /// Forgets every listing, so the next render reads the disk again.
-    pub(crate) fn clear(&mut self) {
-        self.read.clear();
+    pub(crate) fn clear(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
-}
 
-/// A folder path the way the plugin broker names it: `/`-separated, without `.` parts;
-/// `None` for a path that climbs out or is absolute.
-fn listing_key(dir: &str) -> Option<String> {
-    let mut parts = Vec::new();
-    for component in Path::new(dir.trim()).components() {
-        match component {
-            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
-            Component::CurDir => {}
-            _ => return None,
+    fn entries(&self, root: &Path, path: &str) -> Vec<DirEntryInfo> {
+        let now = Instant::now();
+        {
+            let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|_, (at, _)| now.duration_since(*at) < DIR_LISTING_TTL);
+            if let Some((_, entries)) = cache.get(path) {
+                return entries.clone();
+            }
         }
+        let entries = zeile_services::list_workspace_dir(root, path).unwrap_or_default();
+        let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() < MAX_CACHED_DIRS {
+            cache.insert(path.to_owned(), (now, entries.clone()));
+        }
+        entries
     }
-    Some(parts.join("/"))
-}
-
-/// The file tree's refresh action: the plugin's state stays as it is, the disk may not.
-fn rereads_file_tree(plugin: &str, action: &Action) -> bool {
-    plugin == FILES_PLUGIN && action.name == "files:refresh"
 }
 
 /// The status word the file tree badges an entry with.
@@ -266,21 +262,22 @@ impl Controller {
             .collect()
     }
 
-    /// The folders the file tree shows, as `editor.list_dir` answers: the workspace root
-    /// and every expanded folder, read through the services (ignore rules apply, nothing
-    /// outside the workspace) and badged with the current git status.
-    fn dir_listings(&self) -> BTreeMap<String, String> {
-        #[derive(serde::Deserialize)]
-        struct FilesState {
-            #[serde(default)]
-            expanded: Vec<String>,
+    pub(crate) fn reads_directories(&self, name: &str) -> bool {
+        self.plugins
+            .plugin(name)
+            .is_some_and(|p| p.is_runnable() && p.capabilities.externs.contains("editor.list_dir"))
+    }
+
+    /// The broker resolves paths and charges the listing budget before calling
+    /// the provider. No dependency on a particular plugin name or state schema.
+    pub(crate) fn plugin_snapshot(&self, name: &str) -> HostSnapshot {
+        let mut snap = self.snapshot();
+        if !self.reads_directories(name) {
+            return snap;
         }
-        let expanded = self
-            .plugins
-            .plugin(FILES_PLUGIN)
-            .and_then(|p| serde_json::from_str::<FilesState>(&p.state.json).ok())
-            .map(|s| s.expanded)
-            .unwrap_or_default();
+        let root = self.root.clone();
+        let cache = self.dir_listings.clone();
+        let pinned = Mutex::new(HashMap::<String, String>::new());
         let status: Vec<GitStatusItem> = self
             .git_status
             .iter()
@@ -291,26 +288,12 @@ impl Controller {
                 status: git_status_word(e.status).to_owned(),
             })
             .collect();
-        let now = Instant::now();
-        let mut cache = self.dir_listings.borrow_mut();
-        cache
-            .read
-            .retain(|_, (at, _)| now.duration_since(*at) < DIR_LISTING_TTL);
-        let mut out = BTreeMap::new();
-        let dirs = std::iter::once(String::new()).chain(expanded);
-        for key in dirs.filter_map(|d| listing_key(&d)).take(MAX_LISTED_DIRS) {
-            if out.contains_key(&key) {
-                continue;
+        snap.directory_reader = Some(Arc::new(move |path| {
+            let mut answers = pinned.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(answer) = answers.get(path) {
+                return answer.clone();
             }
-            let mut entries = match cache.read.get(&key) {
-                Some((_, entries)) => entries.clone(),
-                None => {
-                    // A folder that vanished lists as empty rather than failing the view.
-                    let entries = self.hub.list_dir(&key).unwrap_or_default();
-                    cache.read.insert(key.clone(), (now, entries.clone()));
-                    entries
-                }
-            };
+            let mut entries = cache.entries(&root, path);
             zeile_services::apply_git_status(&mut entries, &status);
             let payload: Vec<DirEntry> = entries
                 .into_iter()
@@ -321,24 +304,25 @@ impl Controller {
                     git_status: e.git_status.unwrap_or_default(),
                 })
                 .collect();
-            if let Ok(json) = json_payload(&payload) {
-                out.insert(key, json);
-            }
-        }
-        out
+            let json = json_payload(&payload).unwrap_or_else(|_| "[]".into());
+            answers.insert(path.to_owned(), json.clone());
+            json
+        }));
+        snap
     }
 
-    /// `r` in the file tree: reads the folders again and redraws.
-    fn reread_file_tree(&mut self) {
-        self.dir_listings.borrow_mut().clear();
-        self.refresh_plugin_now(FILES_PLUGIN);
-    }
-
-    /// The disk changed under the file tree (a file appeared or went away): re-read it.
     pub(crate) fn files_changed(&mut self) {
-        self.dir_listings.borrow_mut().clear();
+        self.dir_listings.clear();
         self.inputs_rev = self.inputs_rev.wrapping_add(1);
-        self.refresh_plugin(FILES_PLUGIN);
+        let readers: Vec<_> = self
+            .plugins
+            .active_plugins()
+            .filter(|p| p.capabilities.externs.contains("editor.list_dir"))
+            .map(|p| p.name.clone())
+            .collect();
+        for name in readers {
+            self.refresh_plugin(&name);
+        }
     }
 
     /// The source buffer and its revision, as a plugin snapshot sees it.
@@ -391,10 +375,7 @@ impl Controller {
     /// Renders the plugin's view and returns it, tracking failures for backoff.
     pub(crate) fn render_view(&mut self, name: &str) -> Option<PluginView> {
         let inputs = self.view_inputs();
-        let mut snap = self.snapshot();
-        if name == FILES_PLUGIN {
-            snap.dir_listings = self.dir_listings();
-        }
+        let snap = self.plugin_snapshot(name);
         let result = self.plugins.refresh_view(name, &snap).cloned();
         self.note_telemetry(name);
         let gate = self.view_gates.entry(name.to_owned()).or_default();
@@ -638,12 +619,10 @@ impl Controller {
             self.open_plugin_text_prompt(plugin, action, title, label);
             return;
         }
-        if resolved
-            .as_ref()
-            .is_some_and(|a| rereads_file_tree(plugin, a))
+        if resolved.as_ref().is_some_and(|a| a.name == "files:refresh")
+            && self.reads_directories(plugin)
         {
-            self.reread_file_tree();
-            return;
+            self.dir_listings.clear();
         }
         if let Some(action) = &resolved
             && self.forge_host_action(plugin, action)
@@ -651,7 +630,7 @@ impl Controller {
             return;
         }
         let snap_rev = self.source_revision();
-        let snap = self.snapshot();
+        let snap = self.plugin_snapshot(plugin);
         let result = self.plugins.dispatch_key(plugin, key, line, &snap);
         self.apply_dispatch(plugin, result, snap_rev);
     }
@@ -670,15 +649,14 @@ impl Controller {
             self.open_plugin_text_prompt(plugin, name, title, label);
             return;
         }
-        if rereads_file_tree(plugin, &action) {
-            self.reread_file_tree();
-            return;
+        if action.name == "files:refresh" && self.reads_directories(plugin) {
+            self.dir_listings.clear();
         }
         if self.forge_host_action(plugin, &action) {
             return;
         }
         let snap_rev = self.source_revision();
-        let snap = self.snapshot();
+        let snap = self.plugin_snapshot(plugin);
         let result = self
             .plugins
             .dispatch_event(plugin, PluginEvent::Action(action), &snap);
@@ -705,12 +683,12 @@ impl Controller {
             }
             ran += 1;
             let snap_rev = self.source_revision();
-            let snap = self.snapshot();
+            let snap = self.plugin_snapshot(plugin);
             let work = self.plugins.dispatch_work(plugin, &req, &snap);
             dirty |= self.apply_result(plugin, work.result, snap_rev, &mut queue);
             if let Some(reply) = work.reply {
                 let snap_rev = self.source_revision();
-                let snap = self.snapshot();
+                let snap = self.plugin_snapshot(plugin);
                 let done = self.plugins.dispatch_event(
                     plugin,
                     PluginEvent::WorkDone {

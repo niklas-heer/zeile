@@ -7383,11 +7383,14 @@ fn morrow_release_copy_install_permissions_and_restart() {
     assert!(path.exists());
     // Follow the programming guide: make the copy distinguishable and bind
     // the normal buffer switcher to it. Reopening must preserve that choice.
-    let mut config = c.config.config().clone();
-    config
-        .replacements
-        .insert("buffer_picker".into(), "my_buffers".into());
-    assert!(c.commit_config(&config));
+    press_inspector_button(&mut c, "Customize tools");
+    press_inspector_button(&mut c, "Buffer switcher");
+    assert_eq!(picker(&c).kind, PickerKind::Choices);
+    keys(&mut c, "my_buffers\n");
+    assert_eq!(
+        c.config.config().replacements["buffer_picker"],
+        "my_buffers"
+    );
     drop(c);
     std::fs::write(
         &file,
@@ -7402,6 +7405,21 @@ fn morrow_release_copy_install_permissions_and_restart() {
     c.close_overlay();
     keys(&mut c, " b");
     assert_eq!(picker(&c).title, "My files");
+    c.close_overlay();
+    c.open_inspector(Some(InspectorTab::Config));
+    press_inspector_button(&mut c, "Buffer switcher");
+    assert_eq!(picker(&c).rows[0].category, "Current");
+    assert_eq!(picker(&c).rows[0].label, "my_buffers");
+    keys(&mut c, "default\n");
+    assert!(c.config.config().replacements.is_empty());
+    assert!(c.config.config().plugins.iter().any(|n| n == "my_buffers"));
+    keys(&mut c, " b");
+    assert_eq!(picker(&c).title, "Buffers");
+    assert!(
+        !std::fs::read_to_string(path)
+            .unwrap()
+            .contains("buffer_picker")
+    );
 }
 
 #[test]
@@ -7449,4 +7467,142 @@ fn morrow_release_multi_selection_command_preserves_utf8_and_undo() {
     assert_eq!(text_of(&c, id), "(é) and (文)\r\n", "{:?}", c.ws.status());
     keys(&mut c, "u");
     assert_eq!(text_of(&c, id), "é and 文\r\n");
+}
+
+#[test]
+fn tool_picker_protects_user_config_and_rejects_stale_or_unapproved_plugins() {
+    let dir = test_dir("tool-choice");
+    let path = dir.join("config.mr");
+    let opts = ControllerOptions {
+        config_path: Some(path.clone()),
+        plugin_dir: Some(dir.join("plugins")),
+        ..ControllerOptions::isolated(&dir)
+    };
+    let mut c = Controller::new(opts);
+    c.offline = true;
+    c.app_command("plugin-source buffers");
+    c.install_copy(c.plugin_draft().unwrap(), "local_copy")
+        .unwrap();
+    assert!(
+        !c.tool_choices(crate::replacements::Surface::StartPage)
+            .iter()
+            .any(|choice| choice.label == "local_copy")
+    );
+    arm_prompt(&mut c);
+    c.decide_capabilities("local_copy", true);
+    c.open_inspector(Some(InspectorTab::Config));
+    for tool in crate::replacements::Surface::ALL {
+        press_inspector_button(&mut c, tool.label());
+        assert_eq!(picker(&c).title, tool.label());
+        keys(&mut c, "local_copy\u{1b}");
+        assert!(!path.exists());
+    }
+    press_inspector_button(&mut c, "Buffer switcher");
+    keys(&mut c, "local_copy");
+    assert_eq!(picker(&c).rows[0].detail, "Also load at startup");
+    std::fs::write(&path, "// config edited outside Zeile").unwrap();
+    keys(&mut c, "\n");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "// config edited outside Zeile"
+    );
+    assert!(c.config.config().replacements.is_empty());
+    std::fs::remove_file(&path).unwrap();
+
+    press_inspector_button(&mut c, "Buffer switcher");
+    keys(&mut c, "local_copy");
+    c.plugins.unload("local_copy");
+    keys(&mut c, "\n");
+    assert!(!path.exists());
+
+    press_inspector_button(&mut c, "Buffer switcher");
+    keys(&mut c, "editing");
+    let mut next = c.config.config().clone();
+    next.font_size = 18;
+    assert!(c.commit_config(&next));
+    keys(&mut c, "\n");
+    assert_eq!(c.config.config(), &next);
+    let id = c.open_path(&path).unwrap();
+    keys(&mut c, "i//draft\u{1b}");
+    assert!(c.text_doc(id).unwrap().is_modified());
+    let saved = std::fs::read_to_string(&path).unwrap();
+    c.open_inspector(Some(InspectorTab::Config));
+    press_inspector_button(&mut c, "Buffer switcher");
+    keys(&mut c, "editing\n");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+    assert_eq!(c.config.config(), &next);
+}
+
+#[test]
+fn copied_file_tree_expands_and_refreshes_only_after_approval() {
+    let (dir, file) = workspace();
+    let opts = ControllerOptions {
+        config_path: Some(dir.join("config.mr")),
+        plugin_dir: Some(dir.join("plugins")),
+        ..ControllerOptions::isolated(&dir)
+    };
+    let mut c = Controller::new(opts);
+    c.offline = true;
+    c.open_path(&file).unwrap();
+    c.app_command("plugin-source files");
+    let key = c.plugin_draft().unwrap();
+    let preview = c.authoring.preview(key).unwrap().session.view().unwrap();
+    assert!(!preview.panel.nodes.iter().any(|n| n.text == "src"));
+    c.install_copy(key, "mine").unwrap();
+    assert!(c.plugin_snapshot("mine").directory_reader.is_none());
+    arm_prompt(&mut c);
+    c.decide_capabilities("mine", true);
+    press_inspector_button(&mut c, "Customize tools");
+    press_inspector_button(&mut c, "File tree");
+    keys(&mut c, "mine\n");
+    assert!(c.config.config().plugins.iter().any(|name| name == "mine"));
+    assert_eq!(c.config.config().replacements["file_tree"], "mine");
+    c.open_path(&file).unwrap();
+    keys(&mut c, " e");
+    assert_eq!(c.sidebar_plugin.as_deref(), Some("mine"));
+    let root = panel_text(&c, "mine");
+    assert!(root.contains("src") && !root.contains("main.rs"), "{root}");
+    c.plugin_action("mine", Action::new("files:toggle:src"));
+    assert!(panel_text(&c, "mine").contains("main.rs"));
+    std::fs::write(dir.join("src/fresh.rs"), "").unwrap();
+    c.plugin_action("mine", Action::new("files:refresh"));
+    assert!(panel_text(&c, "mine").contains("fresh.rs"));
+    std::fs::remove_file(dir.join("src/fresh.rs")).unwrap();
+    c.files_changed();
+    assert!(!panel_text(&c, "mine").contains("fresh.rs"));
+    assert!(c.plugin_snapshot("buffers").directory_reader.is_none());
+}
+
+#[test]
+fn custom_directory_queries_use_the_requested_path_and_pin_results() {
+    use zeile_plugin_host::bridge::HostDataProvider;
+    let (dir, file) = workspace();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    c.open_path(&file).unwrap();
+    let src = r#"
+import editor
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { state }
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.list_dir] {
+    let files = editor.directory("src").unwrap_or([])
+    let bad = editor.directory("../").unwrap_or([])
+    editor.PluginView(title: files[0].name + "/" + bad.len().to_string())
+}
+"#;
+    let path = dir.join("reader.mr");
+    std::fs::write(&path, src).unwrap();
+    c.plugins.load_from_file("reader", &path).unwrap();
+    c.plugins.approve_plugin("reader").unwrap();
+    assert_eq!(c.render_view("reader").unwrap().title, "main.rs/0");
+    let snapshot = c.plugin_snapshot("reader");
+    let before = snapshot.list_dir("src");
+    assert!(before.contains("main.rs"));
+    std::fs::write(dir.join("src/other.rs"), "").unwrap();
+    c.files_changed();
+    assert_eq!(snapshot.list_dir("src"), before);
+    assert!(
+        c.plugin_snapshot("reader")
+            .list_dir("src")
+            .contains("other.rs")
+    );
 }

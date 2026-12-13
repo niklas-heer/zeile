@@ -364,7 +364,7 @@ pub struct Controller {
     /// Highlights palette previews of open buffers.
     pub(crate) preview_syntax: Option<SyntaxEngine>,
     /// Folder listings the file tree last read.
-    pub(crate) dir_listings: RefCell<DirListings>,
+    pub(crate) dir_listings: DirListings,
     /// The full-canvas Git Workbench and what its answers belong to.
     pub(crate) git: GitWorkbench,
     /// What the forge last answered: the Reviews tab and the `forge_reviews` plugin read it.
@@ -508,7 +508,7 @@ impl Controller {
             wrapped_export: None,
             scene_theme: None,
             preview_syntax: None,
-            dir_listings: RefCell::new(DirListings::default()),
+            dir_listings: DirListings::default(),
             git: GitWorkbench::default(),
             forge: ForgeCache::default(),
             config_studio: ConfigStudio::default(),
@@ -2290,7 +2290,7 @@ impl Controller {
         self.last_session = None;
         self.studio.reset_line_counts();
         self.search_marks.borrow_mut().clear();
-        self.dir_listings.borrow_mut().clear();
+        self.dir_listings = DirListings::default();
         // The workbench showed the previous repository.
         self.git = GitWorkbench::default();
         self.forge = ForgeCache::default();

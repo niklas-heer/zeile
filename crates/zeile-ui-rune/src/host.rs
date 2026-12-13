@@ -833,6 +833,7 @@ pub struct PromptOverlay {
 /// What a picker lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PickerKind {
+    Choices,
     Files,
     Commands,
     Buffers,

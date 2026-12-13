@@ -367,7 +367,7 @@ fn reset(c: &mut Controller) {
     // No scene reads the checkout it runs in: the branch is part of the picture.
     c.branch = "main".to_owned();
     c.search_marks.borrow_mut().clear();
-    c.dir_listings.borrow_mut().clear();
+    c.dir_listings = Default::default();
     c.wrapped_export = None;
     c.fold_cycle.clear();
     c.vault_disk = zeile_services::VaultGraph::default();

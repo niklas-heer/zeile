@@ -456,6 +456,14 @@ impl Controller {
             "check_plugin" => self.request_plugin_check(false),
             "test_plugin" => self.request_plugin_check(true),
             "install_copy" => self.prompt_install_copy(),
+            "choose_tool" => {
+                if let Some(surface) = crate::replacements::Surface::ALL
+                    .into_iter()
+                    .find(|s| s.id() == arg)
+                {
+                    self.choose_tool(surface);
+                }
+            }
             "load_at_startup" => self.enable_draft_on_startup(),
             "goto_message" => {
                 if let Ok(index) = arg.parse() {
@@ -586,7 +594,7 @@ impl Controller {
     /// Profiles `name`'s view deterministically: per-function fuel hotspots and an HTML
     /// flame graph, compared with its previous profile.
     pub(crate) fn profile_plugin(&mut self, name: &str) {
-        let snap = self.snapshot();
+        let snap = self.plugin_snapshot(name);
         let result = self.plugins.profile_plugin(name, &snap);
         match &result {
             Ok(p) => {
@@ -1139,6 +1147,15 @@ impl Controller {
                 let startup = d.add(startup);
                 d.root(startup);
             }
+        }
+        if self.config.path().is_some() && self.installed_draft().is_some() {
+            let tools = d.add(button(
+                "mr-tools",
+                "Customize tools…",
+                "inspector:tab:config",
+                false,
+            ));
+            d.root(tools);
         }
         self.inspector_preview(d, key, true);
         let mut rows = vec![];
@@ -1696,6 +1713,29 @@ impl Controller {
         )));
         let s = d.parent(section("cfg", "config.mr"), children);
         d.root(s);
+
+        if self.config.path().is_some() {
+            let help = if self.config_studio.generated {
+                "Choose a plugin for each tool. Select “Use default” to switch back."
+            } else {
+                "Choose a tool and plugin to see what to add to your handwritten config.mr."
+            };
+            let mut tools = vec![d.add(text("tools-hint", help, Face::Muted))];
+            for surface in crate::replacements::Surface::ALL {
+                let mut node = button(
+                    format!("tool-{}", surface.id()),
+                    surface.label(),
+                    &format!("inspector:choose_tool:{}", surface.id()),
+                    false,
+                );
+                node.detail = self
+                    .replacement_for(surface)
+                    .unwrap_or_else(|| "Default".into());
+                tools.push(d.add(node));
+            }
+            let row = d.parent(section("tools", "Customize tools"), tools);
+            d.root(row);
+        }
 
         let preset = self.ws.keymap().preset();
         let active = vec![

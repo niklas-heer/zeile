@@ -3257,3 +3257,32 @@ mod wave2_v060 {
         }
     }
 }
+
+#[test]
+fn tool_and_plugin_pickers_show_their_own_title_without_palette_prefixes() {
+    for kind in [PickerKind::Choices, PickerKind::Buffers] {
+        let mut h = SimpleHost::new(Workspace::with_text(RUST));
+        h.set_overlay(Some(UiOverlay::Picker(PickerOverlay {
+            kind,
+            title: "My files".into(),
+            query: "foo".into(),
+            rows: vec![PickerRow {
+                label: "foo".into(),
+                ..PickerRow::default()
+            }],
+            selected: 0,
+            status: "1 item".into(),
+            preview: None,
+        })));
+        let mut rt = runtime(h);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("My files"))
+        );
+        assert!(rt.find("palette-prefixes").is_none());
+        rt.click("picker-row-0");
+        rt.frame(2.0 / 60.0);
+        assert!(host(&rt).commands().contains(&UiCommand::OverlayPick(0)));
+    }
+}

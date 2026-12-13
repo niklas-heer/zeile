@@ -424,6 +424,10 @@ pub struct EditBatch {
     pub primary: i64,
 }
 
+/// Optional host callback for a normalized directory after broker checks.
+/// The provider pins the first answer per directory for the life of this snapshot.
+pub type DirectoryReader = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
 /// Immutable editor state pinned for one or more plugin runs.
 #[derive(Clone)]
 pub struct HostSnapshot {
@@ -461,6 +465,8 @@ pub struct HostSnapshot {
     /// `workspace-relative directory -> JSON List<DirEntry>` for `editor.list_dir`; the
     /// workspace root is `""`. A missing directory answers `"[]"`.
     pub dir_listings: BTreeMap<String, String>,
+    /// Live runs may resolve a missing key lazily. Drafts and fixtures default to no I/O.
+    pub directory_reader: Option<DirectoryReader>,
     /// JSON `ForgeList` for `editor.forge_list_json`.
     pub forge_list_json: String,
     /// `review number -> JSON ForgeDetail` for `editor.forge_detail_json`; a missing
@@ -500,6 +506,7 @@ impl HostSnapshot {
             stats: BTreeMap::new(),
             plugins_registry_json: "[]".to_owned(),
             dir_listings: BTreeMap::new(),
+            directory_reader: None,
             forge_list_json: EMPTY_FORGE_LIST_JSON.to_owned(),
             forge_details: BTreeMap::new(),
             cursor_byte: 0,
@@ -640,7 +647,9 @@ impl HostDataProvider for HostSnapshot {
     fn list_dir(&self, path: &str) -> String {
         self.dir_listings
             .get(path)
-            .map_or_else(|| EMPTY_DIR_LISTING_JSON.to_owned(), Clone::clone)
+            .cloned()
+            .or_else(|| self.directory_reader.as_ref().map(|read| read(path)))
+            .unwrap_or_else(|| EMPTY_DIR_LISTING_JSON.to_owned())
     }
 
     fn forge_list_json(&self) -> String {

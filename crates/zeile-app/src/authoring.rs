@@ -266,24 +266,11 @@ impl Controller {
         let Some(name) = self.installed_draft() else {
             return;
         };
-        let Some(path) = self.config.path() else {
-            return;
-        };
         let mut next = self.config.config().clone();
         if next.plugins.contains(&name) {
             return;
         }
-        let editing = self
-            .buffer_for_path(path)
-            .and_then(|b| self.text_doc(b))
-            .is_some_and(|doc| doc.is_modified());
-        let unchanged = match std::fs::read_to_string(path) {
-            Ok(source) => source == zeile_protocol::render_config_mr(&next),
-            Err(err) => {
-                err.kind() == std::io::ErrorKind::NotFound && !self.config.has_user_config()
-            }
-        };
-        if editing || !unchanged {
+        if !self.can_update_generated_config() {
             self.toast(
                 "info",
                 "Kept your config.mr",
