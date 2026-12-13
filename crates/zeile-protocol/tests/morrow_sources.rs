@@ -1649,3 +1649,43 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.stora
             .contains("Save data: can save values for this project (editor.storage_set)")
     );
 }
+
+#[test]
+fn structural_scans_keep_depth_and_byte_offsets_across_utf8_windows() {
+    // The inner delimiters are several windows apart. Both the forward and
+    // reverse scans have to skip multibyte text without splitting a scalar.
+    let source = r#"
+import editor
+import std.text as text
+
+pure fn nested() -> String {
+    let pad = text.repeat("a😀", 1800)
+    "(" + pad + "(" + pad + ")" + pad + ")"
+}
+
+test "find the outer pair from either side" {
+    mock editor.line_count = || 1
+    mock editor.line_start_byte = |i| if i == 0 { 0 } else { -1 }
+    mock editor.line_text = |i| Some(nested())
+    let end = nested().byte_len()
+    let outer = Some(editor.ByteRange(start: 0, end))
+    assert_eq(editor.enclosing_pair(1, 1, 2), outer)
+    assert_eq(editor.enclosing_pair(end - 1, end - 1, 2), outer)
+    assert_eq(editor.enclosing_pair(1, 1, 1), None)
+    assert_eq(editor.char_after(2), 6)
+    assert_eq(editor.char_before(6), 2)
+}
+
+test "carry depth through a newline and respect the line budget" {
+    mock editor.line_count = || 2
+    mock editor.line_start_byte = |i| if i == 0 { 0 } else if i == 1 { 4 } else { -1 }
+    mock editor.line_text = |i| if i == 0 { Some("[[") } else { Some("]]") }
+    assert_eq(editor.enclosing_pair(1, 1, 2), None)
+    assert_eq(editor.enclosing_pair(1, 1, 3), Some(editor.ByteRange(start: 0, end: 6)))
+    assert_eq(editor.char_before(4), 2)
+    assert_eq(editor.char_after(2), 4)
+}
+"#;
+    let module = compile_module(source, true).unwrap();
+    assert_eq!(run_morrow_tests("structural", &module), 2);
+}

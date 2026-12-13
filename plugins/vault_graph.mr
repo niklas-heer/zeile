@@ -29,9 +29,6 @@ const MAX_GRAPH_EDGES = 240
 /// Longest title or snippet before truncation, in characters.
 const MAX_LABEL = 48
 
-/// Labels are pre-cut to about this many bytes before character truncation.
-const LABEL_PRECUT = 200
-
 /// Longest right-hand detail of a panel row, in bytes. Longer paths lose leading folders.
 const MAX_DETAIL = 26
 
@@ -157,26 +154,8 @@ pure fn has_tag(n: editor.VaultNoteInfo, tag: String) -> Bool {
     tag.is_empty() || n.tags.contains(tag)
 }
 
-/// A UTF-8-safe byte prefix of `s` of at most `max` bytes.
-pure fn byte_prefix(s: String, max: Int) -> String
-    requires max >= 0 else "byte_prefix needs a non-negative byte budget"
-    ensures result.byte_len() <= max
-{
-    if s.byte_len() <= max {
-        return s
-    }
-    let mut end = max
-    while end > max - 4 {
-        if let Some(head) = s.slice(0, end) {
-            return head
-        }
-        end = end - 1
-    }
-    ""
-}
-
 pure fn shorten(s: String) -> String {
-    stdtext.truncate(byte_prefix(s.trim(), LABEL_PRECUT), MAX_LABEL, "…")
+    stdtext.truncate(s.trim(), MAX_LABEL, "…")
 }
 
 pure fn title_of(n: editor.VaultNoteInfo) -> String {

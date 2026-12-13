@@ -9,6 +9,8 @@
 /// transactional: the host queues them while an export runs and commits them only when
 /// the export finishes without a trap or cancellation.
 
+import std.text as stdtext
+
 /// Version of this interface. Bump on any incompatible change to the declarations below.
 pub const ABI_VERSION = 1
 
@@ -2077,6 +2079,45 @@ pure fn has_bracket(text: String) -> Bool {
         text.contains("{") || text.contains("}")
 }
 
+// Keep byte lists small even on minified lines. Split only at UTF-8 boundaries.
+// Each window inherits unmatched brackets from the previous window or line.
+const SCAN_WINDOW = 512
+
+pure fn scan_left(text: String, from: Int, state: BackScan) -> BackScan {
+    let mut hi = stdtext.floor_char_boundary(text, from)
+    let mut scan = state
+    while hi > 0 {
+        let lo = stdtext.ceil_char_boundary(text, hi - SCAN_WINDOW)
+        let chunk = text.slice(lo, hi).unwrap_or("")
+        if has_bracket(chunk) {
+            scan = scan_back(chunk.bytes(), chunk.byte_len(), scan)
+            if scan.at >= 0 {
+                return BackScan(at: lo + scan.at)
+            }
+        }
+        hi = lo
+    }
+    scan
+}
+
+pure fn scan_right(text: String, from: Int, open: Int, close: Int, depth: Int) -> ForwardScan {
+    let mut lo = stdtext.ceil_char_boundary(text, from)
+    let mut level = depth
+    while lo < text.byte_len() {
+        let hi = stdtext.floor_char_boundary(text, lo + SCAN_WINDOW)
+        let chunk = text.slice(lo, hi).unwrap_or("")
+        if has_bracket(chunk) {
+            let hit = scan_forward(chunk.bytes(), 0, open, close, level)
+            if hit.at >= 0 {
+                return ForwardScan(depth: 0, at: lo + hit.at)
+            }
+            level = hit.depth
+        }
+        lo = hi
+    }
+    ForwardScan(depth: level, at: -1)
+}
+
 /// The closing bracket for the opening bracket byte `open`.
 pub pure fn closing_byte(open: Int) -> Int {
     if open == b'(' {
@@ -2164,13 +2205,7 @@ pub fn char_after(at: Int) -> Int uses [editor.line_count, editor.line_start_byt
         let next = line_start_byte(line.index + 1)
         return if next < 0 { line.end.max(at) } else { next }
     }
-    let rel = at - line.start
-    for n in 1..=4 {
-        if line.text.slice(rel, rel + n).is_some() {
-            return at + n
-        }
-    }
-    line.end
+    line.start + stdtext.next_char_boundary(line.text, at - line.start)
 }
 
 /// Start of the character that ends at buffer byte `at`. A line break is one character.
@@ -2191,13 +2226,7 @@ pub fn char_before(at: Int) -> Int uses [editor.line_count, editor.line_start_by
             None => at,
         }
     }
-    let rel = at - line.start
-    for n in 1..=4 {
-        if n <= rel && line.text.slice(rel - n, rel).is_some() {
-            return at - n
-        }
-    }
-    line.start
+    line.start + stdtext.prev_char_boundary(line.text, at - line.start)
 }
 
 /// Move the cursor of `sel` to the character at buffer byte `at`. With `extend` the
@@ -2236,12 +2265,11 @@ pub fn enclosing_pair(start: Int, end: Int, max_lines: Int) -> Option<ByteRange>
     while index >= 0 && budget > 0 && open_at < 0 {
         let line = text_line(index)?
         if has_bracket(line.text) {
-            let bytes = line.text.bytes()
-            let from = if index == first { start - line.start } else { bytes.len() }
-            scan = scan_back(bytes, from, scan)
+            let from = if index == first { start - line.start } else { line.text.byte_len() }
+            scan = scan_left(line.text, from, scan)
             if scan.at >= 0 {
                 open_at = line.start + scan.at
-                open = bytes[scan.at]
+                open = line.text.slice(scan.at, scan.at + 1)?.bytes()[0]
             }
         }
         index = index - 1
@@ -2258,7 +2286,7 @@ pub fn enclosing_pair(start: Int, end: Int, max_lines: Int) -> Option<ByteRange>
         let line = text_line(index)?
         if has_bracket(line.text) {
             let from = if index == last { end - line.start } else { 0 }
-            let found = scan_forward(line.text.bytes(), from, open, close, depth)
+            let found = scan_right(line.text, from, open, close, depth)
             if found.at >= 0 {
                 return Some(ByteRange(start: open_at, end: line.start + found.at + 1))
             }

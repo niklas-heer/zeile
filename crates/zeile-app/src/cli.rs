@@ -1047,7 +1047,7 @@ impl Level {
 }
 
 /// The Morrow release Zeile embeds (the workspace pins its exact commit).
-pub(crate) const MORROW_VERSION: &str = "1.1.0";
+pub(crate) const MORROW_VERSION: &str = "1.2.0";
 
 /// The `ai-providers` doctor check: how many terms-of-service-safe providers are ready,
 /// and their names. Only names and lanes are reported, never a key or its value.
@@ -1170,7 +1170,7 @@ fn doctor(env: &CliEnv, _a: &Args) -> Report {
         "morrow",
         Level::Ok,
         format!(
-            "v{MORROW_VERSION} embedded · Unicode casing, refined types, host policies, impact, replay forks, explore, profiler, MRSE v1{}",
+            "v{MORROW_VERSION} embedded · Unicode text and motions, refined types, host policies, impact, replay forks, explore, profiler, MRSE v1{}",
             morrow_cli.map_or_else(String::new, |p| format!(" · CLI {}", tilde(&p)))
         ),
     ));

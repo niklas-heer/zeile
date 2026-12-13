@@ -24,11 +24,6 @@ const MAX_ITEMS = 150
 /// Longest label before truncation, in characters (not bytes).
 const MAX_LABEL = 60
 
-/// Labels are pre-cut to about this many bytes before character truncation, so a huge
-/// line never costs more than a bounded amount of fuel. Four bytes per character plus one
-/// spare character guarantees the cut text is still longer than `MAX_LABEL` characters.
-const LABEL_PRECUT = 244
-
 record OutlineState {
     filter: String,
 }
@@ -127,28 +122,10 @@ pure fn cut_at(s: String, sep: String) -> String {
     }
 }
 
-/// A UTF-8-safe byte prefix of `s` of at most `max` bytes (and at least `max - 3`).
-pure fn byte_prefix(s: String, max: Int) -> String
-    requires max >= 0 else "byte_prefix needs a non-negative byte budget"
-    ensures result.byte_len() <= max
-{
-    if s.byte_len() <= max {
-        return s
-    }
-    let mut end = max
-    while end > max - 4 {
-        if let Some(head) = s.slice(0, end) {
-            return head
-        }
-        end = end - 1
-    }
-    ""
-}
-
 /// `s` cut to at most `MAX_LABEL` characters, ending in `…` when it was cut. Never splits a
 /// UTF-8 sequence and never returns unbounded text.
 pure fn shorten(s: String) -> String {
-    stdtext.truncate(byte_prefix(s, LABEL_PRECUT), MAX_LABEL, "…")
+    stdtext.truncate(s, MAX_LABEL, "…")
 }
 
 pure fn leading_depth(raw: String, trimmed: String) -> Int {
@@ -957,11 +934,11 @@ test "shorten cuts by characters and never splits UTF-8" {
     let cut = shorten(wide)
     assert_eq(cut.char_len(), MAX_LABEL)
     assert(cut.ends_with("…"))
-    // A huge line is pre-cut by bytes at a character boundary, then truncated.
+    // Morrow bounds the scan even when the input is much longer than the label.
     let huge = stdtext.repeat("😀", 5000)
     assert_eq(shorten(huge).char_len(), MAX_LABEL)
-    assert_eq(byte_prefix("a😀", 3), "a")
-    assert_eq(byte_prefix("abc", 10), "abc")
+    assert_eq(stdtext.byte_prefix("a😀", 3), "a")
+    assert_eq(stdtext.byte_prefix("abc", 10), "abc")
 }
 
 test "host task symbols appear only under Tasks, never under Headings" {
@@ -1047,7 +1024,7 @@ test "host symbol lists are capped too" {
 
 test "byte prefixes stay within budget, lose at most one character, and never split UTF-8"(s: String, max: Int) {
     assume(max >= 0 && max <= 300)
-    let head = byte_prefix(s, max)
+    let head = stdtext.byte_prefix(s, max)
     assert(head.byte_len() <= max)
     assert(head.byte_len() >= (max - 3).min(s.byte_len()))
     assert(s.starts_with(head))

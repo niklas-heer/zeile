@@ -1,19 +1,18 @@
-//! Morrow v1.0 sources that `zeile init plugin|theme` writes into a new project.
+//! Morrow sources that `zeile init plugin|theme` writes into a new project.
 //!
 //! `zeile_services` scaffolds the project (manifest, README, entry file); these templates
-//! then replace the entry file with idiomatic Morrow v1.0: `pure` exports, `uses [...]`
+//! then replace the entry file with idiomatic Morrow: `pure` exports, `uses [...]`
 //! capability lists, and `ensures` contracts. `zeile init config` writes the embedded
 //! default config, which already exports `pub pure fn config() -> editor.EditorConfig`.
 
 /// The plugin entry file; `{{name}}` and `{{title}}` are substituted.
 const PLUGIN_TEMPLATE: &str = r#"import editor
 
-/// {{title}}: a Zeile plugin written in Morrow v1.0.
+/// {{title}} counts clicks and remembers the line count of the active file.
 ///
-/// Capabilities: `view` reads the active buffer's path and line count, and `update` reads
-/// the line count when you click. Each function that reaches the host lists those calls in
-/// `uses [...]`, so Zeile shows exactly these capabilities and asks again before a new
-/// version gains one. `init` is `pure`: it can never call the host.
+/// Try the button in the Morrow tab of the Inspector. Change the label in
+/// `view`, then click again. The preview keeps the count across compatible edits.
+/// The `uses` lists declare which editor functions each export can call.
 
 record State {
     clicks: Int,
@@ -132,12 +131,10 @@ test "view shows the buffer path and line count" {
 /// The theme entry file; `{{name}}` and `{{title}}` are substituted.
 const THEME_TEMPLATE: &str = r##"import editor
 
-/// {{title}}: a Zeile theme written in Morrow v1.0.
-///
-/// `theme()` is `pure`: the compiler guarantees it builds a value and never calls the host.
-/// Every color is a `#RRGGBB` string, and any field left out keeps Zeile's default.
-/// Install it with `zeile plugin install <owner>/<repo>` (or a local directory path);
-/// themes and plugins share one installer.
+/// {{title}} is a Zeile theme. Set colors with `#RRGGBB` strings.
+/// Omitted fields keep their defaults. The compiler checks that `theme()`
+/// is pure, so it can build a theme without calling the editor.
+/// Run `zeile plugin install .` from the theme directory to install it.
 
 pub pure fn theme() -> editor.ThemeDef ensures !result.name.is_empty() {
     editor.ThemeDef(
@@ -210,14 +207,14 @@ fn title_case(name: &str) -> String {
         .join(" ")
 }
 
-/// The Morrow v1.0 plugin entry source for `name`.
+/// The Morrow plugin entry source for `name`.
 pub(crate) fn plugin_source(name: &str) -> String {
     PLUGIN_TEMPLATE
         .replace("{{name}}", name)
         .replace("{{title}}", &title_case(name))
 }
 
-/// The Morrow v1.0 theme entry source for `name`.
+/// The Morrow theme entry source for `name`.
 pub(crate) fn theme_source(name: &str) -> String {
     THEME_TEMPLATE
         .replace("{{name}}", name)

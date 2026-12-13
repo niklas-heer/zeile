@@ -379,30 +379,12 @@ pure fn status_rank(s: String) -> String {
 
 // --- Rendering --------------------------------------------------------------------------
 
-/// A UTF-8-safe byte prefix of `s` of at most `max` bytes.
-pure fn byte_prefix(s: String, max: Int) -> String
-    requires max >= 0 else "byte_prefix needs a non-negative byte budget"
-    ensures result.byte_len() <= max
-{
-    if s.byte_len() <= max {
-        return s
-    }
-    let mut end = max
-    while end > max - 4 {
-        if let Some(head) = s.slice(0, end) {
-            return head
-        }
-        end = end - 1
-    }
-    ""
-}
-
 pure fn short(s: String, max: Int) -> String {
-    stdtext.truncate(byte_prefix(s, max * 4), max, "…")
+    stdtext.truncate(s, max, "…")
 }
 
 pure fn one_line(s: String, max: Int) -> String {
-    short(byte_prefix(s, max * 4).replace("\r", "").replace("\n", " ").replace("\t", "  "), max)
+    short(stdtext.byte_prefix(s, max * 4).replace("\r", "").replace("\n", " ").replace("\t", "  "), max)
 }
 
 pure fn project_name(t: editor.AgentTask) -> String {

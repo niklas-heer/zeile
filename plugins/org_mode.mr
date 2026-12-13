@@ -43,10 +43,6 @@ const MAX_PANEL_ITEMS = 40
 /// Longest task title before truncation, in characters.
 const MAX_TITLE = 56
 
-/// Titles are pre-cut to about this many bytes before character truncation, so a huge
-/// heading never costs more than a bounded amount of fuel.
-const TITLE_PRECUT = 232
-
 /// How far a checkbox looks up for its heading and down for its siblings.
 const COOKIE_SCAN = 400
 
@@ -645,27 +641,9 @@ pure fn state_face(state: String) -> editor.Face {
     }
 }
 
-/// A UTF-8-safe byte prefix of `s` of at most `max` bytes.
-pure fn byte_prefix(s: String, max: Int) -> String
-    requires max >= 0 else "byte_prefix needs a non-negative byte budget"
-    ensures result.byte_len() <= max
-{
-    if s.byte_len() <= max {
-        return s
-    }
-    let mut end = max
-    while end > max - 4 {
-        if let Some(head) = s.slice(0, end) {
-            return head
-        }
-        end = end - 1
-    }
-    ""
-}
-
 pure fn short_title(s: String) -> String {
     let t = if s.trim().is_empty() { "(untitled)" } else { s.trim() }
-    stdtext.truncate(byte_prefix(t, TITLE_PRECUT), MAX_TITLE, "…")
+    stdtext.truncate(t, MAX_TITLE, "…")
 }
 
 pure fn date_detail(t: editor.OrgTaskInfo) -> String {
@@ -824,12 +802,12 @@ pure fn short_date(iso: String) -> String {
     if parts.len() >= 3 {
         let month = parts[1].parse_int().unwrap_or(0)
         // The day may be followed by a weekday or a time (`10 Thu`, `10T09:00`).
-        let day = byte_prefix(parts[2], 2).trim().parse_int().unwrap_or(0)
+        let day = stdtext.byte_prefix(parts[2], 2).trim().parse_int().unwrap_or(0)
         if month >= 1 && month <= 12 && day >= 1 && day <= 31 {
             return months[month - 1] + " " + day.to_string()
         }
     }
-    byte_prefix(iso.trim(), 10)
+    stdtext.byte_prefix(iso.trim(), 10)
 }
 
 /// Compact date of a task: `due Dec 10` for a deadline, `Dec 12` for a scheduled date. The

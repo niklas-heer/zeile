@@ -177,26 +177,8 @@ fn host_terminal() -> editor.TerminalSnapshot uses [editor.terminal_snapshot_jso
 
 // --- Rendering --------------------------------------------------------------------------
 
-/// A UTF-8-safe byte prefix of `s` of at most `max` bytes.
-pure fn byte_prefix(s: String, max: Int) -> String
-    requires max >= 0 else "byte_prefix needs a non-negative byte budget"
-    ensures result.byte_len() <= max
-{
-    if s.byte_len() <= max {
-        return s
-    }
-    let mut end = max
-    while end > max - 4 {
-        if let Some(head) = s.slice(0, end) {
-            return head
-        }
-        end = end - 1
-    }
-    ""
-}
-
 pure fn short(s: String, max: Int) -> String {
-    stdtext.truncate(byte_prefix(s, max * 4), max, "…")
+    stdtext.truncate(s, max, "…")
 }
 
 /// A path that fits in `max` chars. A longer one keeps only its last two components, which
@@ -252,7 +234,7 @@ pure fn strip_location(text: String, e: editor.TerminalError) -> String {
 
 /// One printable output line: bounded, without carriage returns or tabs.
 pure fn clean(line: String) -> String {
-    let cut = byte_prefix(line, LINE_PRECUT).replace("\r", "").replace("\n", " ").replace("\t", "    ")
+    let cut = stdtext.byte_prefix(line, LINE_PRECUT).replace("\r", "").replace("\n", " ").replace("\t", "    ")
     stdtext.truncate(cut, MAX_LINE, "…")
 }
 

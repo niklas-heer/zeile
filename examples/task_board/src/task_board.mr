@@ -80,7 +80,7 @@ const GUTTER_BEFORE = 150
 /// Saves remembered for the trend chart.
 const MAX_HISTORY = 30
 
-/// Longest title before truncation, in characters, and the byte cut applied first so a
+/// Display at most this many characters. Limit the separate tag scan by bytes so a
 /// huge line never costs more than a bounded amount of fuel.
 const MAX_TITLE = 48
 const TITLE_PRECUT = 200
@@ -295,30 +295,12 @@ pure fn restatus_line(line: String, status: String) -> Option<String> {
     Some(head + mark_of(status) + tail)
 }
 
-/// A UTF-8-safe byte prefix of `s` of at most `max` bytes.
-pure fn byte_prefix(s: String, max: Int) -> String
-    requires max >= 0 else "byte_prefix needs a non-negative byte budget"
-    ensures result.byte_len() <= max
-{
-    if s.byte_len() <= max {
-        return s
-    }
-    let mut end = max
-    while end > max - 4 && end >= 0 {
-        if let Some(head) = s.slice(0, end) {
-            return head
-        }
-        end = end - 1
-    }
-    ""
-}
-
 pure fn short(s: String) -> String {
     let t = s.trim()
     if t.is_empty() {
         return "(untitled)"
     }
-    stdtext.truncate(byte_prefix(t, TITLE_PRECUT), MAX_TITLE, "…")
+    stdtext.truncate(t, MAX_TITLE, "…")
 }
 
 /// Text after the checkbox of `line`.
@@ -344,7 +326,7 @@ pure fn tags_of(title: String) -> List<String> ensures result.len() <= MAX_TASK_
     if !title.contains("#") {
         return out
     }
-    for word in byte_prefix(title, TITLE_PRECUT).split(" ") {
+    for word in stdtext.byte_prefix(title, TITLE_PRECUT).split(" ") {
         if let Some(name) = word.strip_prefix("#") {
             let tag = tag_name(name)
             if !tag.is_empty() && out.len() < MAX_TASK_TAGS && !out.contains("#" + tag) {
@@ -2184,7 +2166,7 @@ test "three cycle steps return to the starting status"(n: Int) {
 
 test "byte prefixes stay within budget and never split UTF-8"(s: String, max: Int) {
     assume(max >= 0 && max <= 300)
-    let head = byte_prefix(s, max)
+    let head = stdtext.byte_prefix(s, max)
     assert(head.byte_len() <= max)
     assert(s.starts_with(head))
 }
