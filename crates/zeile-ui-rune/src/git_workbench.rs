@@ -1,8 +1,9 @@
 //! The full-canvas Git Workbench: a keyboard-first status, log, branch, stash, and forge
 //! review view with a structured, syntax-highlighted, hunk-by-hunk diff.
 //!
-//! Top to bottom: a 44pt strip (branch, ahead/behind, `HEAD`, the five tabs, remote
-//! actions), the list (35%) beside the diff (65%) behind a 1pt hairline, and a 30pt keybar
+//! Top to bottom: a responsive strip (branch, ahead/behind, `HEAD`, the five tabs, remote
+//! actions in one 44pt row on wide and medium windows, two rows on narrow
+//! windows), the list (35%) beside the diff (65%) behind a 1pt hairline, and a 30pt keybar
 //! naming the keys of whatever has focus. Diff lines carry Tree-sitter syntax colors and
 //! intraline emphasis on the exact changed words. The Reviews tab lists the forge's pull or
 //! merge requests and shows the selected one's summary, checks, and comments above its
@@ -28,8 +29,22 @@ use crate::motion;
 use crate::state::UiState;
 use crate::theme::Theme;
 
-/// Height of the top strip.
+/// Height of the single-row top strip.
 pub(crate) const STRIP_H: f32 = 44.0;
+/// Heights of the two rows when the top strip stacks on narrow windows.
+const STACKED_PRIMARY_H: f32 = 38.0;
+const STACKED_TABS_H: f32 = 34.0;
+/// Breakpoints for the responsive top strip.
+const STRIP_WIDE_MIN_W: f32 = 1220.0;
+const STRIP_WIDE_BUSY_HEAD_PILL_MIN_W: f32 = 1280.0;
+const STRIP_COMPACT_MIN_W: f32 = 1000.0;
+const STRIP_COMPACT_HEAD_PILL_MIN_W: f32 = 1040.0;
+const STRIP_STACKED_LABELS_MIN_W: f32 = 680.0;
+const STRIP_STACKED_BUSY_LABELS_MIN_W: f32 = 780.0;
+const STRIP_STACKED_COMPACT_TABS_MAX_W: f32 = 560.0;
+const STRIP_STACKED_COMMIT_LABEL_MIN_W: f32 = 500.0;
+/// Fallback when Rune has yet to report a usable window size.
+const DEFAULT_STRIP_W: f32 = 1280.0;
 /// Height of the bottom keybar.
 pub(crate) const KEYBAR_H: f32 = 30.0;
 /// The scroll container of the list.
@@ -464,8 +479,8 @@ pub fn git_text(g: &GitWorkbenchView, text: &str) -> Option<UiCommand> {
 
 // ----- The canvas --------------------------------------------------------------------------
 
-/// The workbench, filling the body of the window.
-pub(crate) fn git_workbench(s: &UiState, t: &Theme, g: &GitWorkbenchView) -> El {
+/// The workbench, filling the body of a window `window_w` points wide.
+pub(crate) fn git_workbench(s: &UiState, t: &Theme, g: &GitWorkbenchView, window_w: f32) -> El {
     let m = s.metrics();
     let mut root = col()
         .key("git-workbench")
@@ -475,7 +490,7 @@ pub(crate) fn git_workbench(s: &UiState, t: &Theme, g: &GitWorkbenchView) -> El 
         .min_w(0.0)
         .fill(t.bg)
         .transition(Transition::opacity())
-        .child(top_strip(t, g))
+        .child(top_strip(t, g, window_w))
         .child(
             row()
                 .key("git-body")
@@ -514,7 +529,75 @@ pub(crate) fn git_workbench(s: &UiState, t: &Theme, g: &GitWorkbenchView) -> El 
 
 // ----- Top strip ---------------------------------------------------------------------------
 
-fn top_strip(t: &Theme, g: &GitWorkbenchView) -> El {
+/// Responsive layout plan for the Git Workbench top strip at a given window width.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TopStripLayout {
+    /// Stack into two rows: branch + actions on top, centered scrollable tabs underneath.
+    stacked: bool,
+    /// Tighter padding inside each tab segment for narrow single-row or very narrow widths.
+    compact_tabs: bool,
+    /// Show Fetch / Pull / Push as icon-only buttons (tooltips keep labels and shortcuts).
+    compact_remote_actions: bool,
+    /// Show Commit as an icon-only button on ultra-narrow viewports.
+    compact_commit_action: bool,
+    /// Show the short `HEAD` SHA pill beside the branch and ahead/behind indicator.
+    show_head_pill: bool,
+    /// Maximum width of the branch label before ellipsis truncation.
+    branch_max_w: f32,
+    /// Horizontal outer padding of the strip.
+    pad_x: f32,
+    /// Gap between major sections in a row.
+    section_gap: f32,
+}
+
+impl TopStripLayout {
+    fn for_width(window_w: f32, busy: bool) -> Self {
+        let w = if window_w.is_finite() && window_w > 0.0 {
+            window_w
+        } else {
+            DEFAULT_STRIP_W
+        };
+        if w >= STRIP_WIDE_MIN_W {
+            Self {
+                stacked: false,
+                compact_tabs: false,
+                compact_remote_actions: false,
+                compact_commit_action: false,
+                show_head_pill: !busy || w >= STRIP_WIDE_BUSY_HEAD_PILL_MIN_W,
+                branch_max_w: 220.0,
+                pad_x: 14.0,
+                section_gap: 12.0,
+            }
+        } else if w >= STRIP_COMPACT_MIN_W {
+            Self {
+                stacked: false,
+                compact_tabs: true,
+                compact_remote_actions: true,
+                compact_commit_action: false,
+                show_head_pill: !busy && w >= STRIP_COMPACT_HEAD_PILL_MIN_W,
+                branch_max_w: if busy { 130.0 } else { 170.0 },
+                pad_x: 12.0,
+                section_gap: 10.0,
+            }
+        } else {
+            let compact_remote_actions =
+                w < STRIP_STACKED_LABELS_MIN_W || (busy && w < STRIP_STACKED_BUSY_LABELS_MIN_W);
+            Self {
+                stacked: true,
+                compact_tabs: w < STRIP_STACKED_COMPACT_TABS_MAX_W,
+                compact_remote_actions,
+                compact_commit_action: w < STRIP_STACKED_COMMIT_LABEL_MIN_W,
+                show_head_pill: !busy && w >= STRIP_STACKED_LABELS_MIN_W,
+                branch_max_w: 220.0,
+                pad_x: 12.0,
+                section_gap: 10.0,
+            }
+        }
+    }
+}
+
+fn top_strip(t: &Theme, g: &GitWorkbenchView, window_w: f32) -> El {
+    let layout = TopStripLayout::for_width(window_w, g.busy.is_some());
     let branch = if g.branch.is_empty() {
         "detached HEAD".to_owned()
     } else {
@@ -523,9 +606,8 @@ fn top_strip(t: &Theme, g: &GitWorkbenchView) -> El {
     let mut left = row()
         .key("git-head")
         .grow(1.0)
-        .w(0.0)
         .min_w(0.0)
-        .gap(8.0)
+        .gap(if layout.compact_tabs { 6.0 } else { 8.0 })
         .center_y()
         .clip_x()
         .child(
@@ -541,14 +623,15 @@ fn top_strip(t: &Theme, g: &GitWorkbenchView) -> El {
                 .key("git-branch-name")
                 .font(TextStyle::new(14.0, 700.0))
                 .color(t.text)
-                .shrink_by(0.0)
-                .max_w(220.0)
+                .shrink()
+                .min_w(0.0)
+                .max_w(layout.branch_max_w)
                 .truncate(),
         );
     if g.upstream.is_some() || g.ahead > 0 || g.behind > 0 {
         left = left.child(ahead_behind(t, g));
     }
-    if !g.head_short.is_empty() {
+    if layout.show_head_pill && !g.head_short.is_empty() {
         left = left.child(
             row()
                 .key("git-head-pill")
@@ -578,42 +661,53 @@ fn top_strip(t: &Theme, g: &GitWorkbenchView) -> El {
         .shrink_by(0.0)
         .fill(t.raised);
     for tab in GitWorkbenchTab::ALL {
-        tabs = tabs.child(tab_segment(t, g, tab));
+        tabs = tabs.child(tab_segment(t, g, tab, layout.compact_tabs));
     }
-    let mut right = row()
-        .key("git-actions")
-        .grow(1.0)
-        .w(0.0)
-        .min_w(0.0)
-        .gap(3.0)
-        .center_y()
-        .justify_end();
+    let mut right = row().key("git-actions").gap(3.0).center_y().justify_end();
+    if layout.stacked {
+        right = right.shrink_by(0.0);
+    } else {
+        // Grow equally with `git-head` to center `git-tabs` on wide windows while keeping
+        // automatic `min-width` (intrinsic button width) so actions never shrink below
+        // their contents or spill leftward onto the Reviews tab.
+        right = right.grow(1.0);
+    }
     if let Some(busy) = &g.busy {
-        right = right.child(busy_pill(t, busy));
+        right = right.child(busy_pill(t, busy, layout.compact_tabs));
     }
     right = right
         .child(strip_button(
             t,
-            StripButton::new(
-                "git-fetch",
-                "refresh-cw",
-                "Fetch",
-                "f",
-                GitWorkbenchCmd::Fetch,
-            ),
+            StripButton {
+                icon_only: layout.compact_remote_actions,
+                ..StripButton::new(
+                    "git-fetch",
+                    "refresh-cw",
+                    "Fetch",
+                    "f",
+                    GitWorkbenchCmd::Fetch,
+                )
+            },
         ))
         .child(strip_button(
             t,
-            StripButton::new("git-pull", "download", "Pull", "F", GitWorkbenchCmd::Pull),
+            StripButton {
+                icon_only: layout.compact_remote_actions,
+                ..StripButton::new("git-pull", "download", "Pull", "F", GitWorkbenchCmd::Pull)
+            },
         ))
         .child(strip_button(
             t,
-            StripButton::new("git-push", "upload", "Push", "P", GitWorkbenchCmd::Push),
+            StripButton {
+                icon_only: layout.compact_remote_actions,
+                ..StripButton::new("git-push", "upload", "Push", "P", GitWorkbenchCmd::Push)
+            },
         ))
         .child(strip_button(
             t,
             StripButton {
                 primary: true,
+                icon_only: layout.compact_commit_action,
                 ..StripButton::new(
                     "git-commit",
                     "git-commit",
@@ -623,7 +717,7 @@ fn top_strip(t: &Theme, g: &GitWorkbenchView) -> El {
                 )
             },
         ))
-        .child(el().w(6.0).shrink_by(0.0))
+        .child(el().w(1.0).h(14.0).mx(3.0).shrink_by(0.0).fill(t.hairline))
         .child(strip_button(
             t,
             StripButton {
@@ -644,19 +738,59 @@ fn top_strip(t: &Theme, g: &GitWorkbenchView) -> El {
                 ..StripButton::new("git-close", "x", "Close Git", "esc", GitWorkbenchCmd::Close)
             },
         ));
-    row()
-        .key("git-top")
-        .w_full()
-        .h(STRIP_H)
-        .shrink_by(0.0)
-        .px(14.0)
-        .gap(12.0)
-        .center_y()
-        .fill(t.chrome)
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
-        .child(left)
-        .child(tabs)
-        .child(right)
+    if layout.stacked {
+        col()
+            .key("git-top")
+            .w_full()
+            .shrink_by(0.0)
+            .fill(t.chrome)
+            .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
+            .child(
+                row()
+                    .key("git-top-primary")
+                    .w_full()
+                    .h(STACKED_PRIMARY_H)
+                    .shrink_by(0.0)
+                    .px(layout.pad_x)
+                    .gap(layout.section_gap)
+                    .center_y()
+                    .child(left)
+                    .child(right),
+            )
+            .child(
+                row()
+                    .key("git-top-tabs")
+                    .w_full()
+                    .h(STACKED_TABS_H)
+                    .shrink_by(0.0)
+                    .px(layout.pad_x)
+                    .pb(6.0)
+                    .center_y()
+                    .child(
+                        row()
+                            .key("git-tabs-scroll")
+                            .w_full()
+                            .min_w(0.0)
+                            .scroll_x()
+                            .scroll_edge_fade(16.0)
+                            .child(row().w_full().justify_center().child(tabs)),
+                    ),
+            )
+    } else {
+        row()
+            .key("git-top")
+            .w_full()
+            .h(STRIP_H)
+            .shrink_by(0.0)
+            .px(layout.pad_x)
+            .gap(layout.section_gap)
+            .center_y()
+            .fill(t.chrome)
+            .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
+            .child(left)
+            .child(tabs)
+            .child(right)
+    }
 }
 
 /// `↑2 ↓1 origin/main`.
@@ -695,7 +829,7 @@ fn ahead_behind(t: &Theme, g: &GitWorkbenchView) -> El {
 }
 
 /// One tab of the segmented control: its digit key, its title, and a count.
-fn tab_segment(t: &Theme, g: &GitWorkbenchView, tab: GitWorkbenchTab) -> El {
+fn tab_segment(t: &Theme, g: &GitWorkbenchView, tab: GitWorkbenchTab, compact: bool) -> El {
     let on = g.tab == tab;
     let count = match tab {
         GitWorkbenchTab::Status => g.status_items.len(),
@@ -712,10 +846,11 @@ fn tab_segment(t: &Theme, g: &GitWorkbenchView, tab: GitWorkbenchTab) -> El {
     let mut seg = row()
         .key(format!("git-tab-{}", tab.label().to_ascii_lowercase()))
         .h(24.0)
-        .px(9.0)
-        .gap(6.0)
+        .px(if compact { 7.0 } else { 9.0 })
+        .gap(if compact { 4.0 } else { 6.0 })
         .radius(6.0)
         .center_y()
+        .shrink_by(0.0)
         .fill(if on { t.bg } else { Color::TRANSPARENT })
         .border(
             1.0,
@@ -763,13 +898,13 @@ fn tab_segment(t: &Theme, g: &GitWorkbenchView, tab: GitWorkbenchTab) -> El {
 }
 
 /// A running Git operation: a live dot and its label.
-fn busy_pill(t: &Theme, busy: &str) -> El {
+fn busy_pill(t: &Theme, busy: &str, compact: bool) -> El {
     row()
         .key("git-busy")
         .h(22.0)
-        .px(8.0)
-        .gap(6.0)
-        .mr(6.0)
+        .px(if compact { 7.0 } else { 8.0 })
+        .gap(if compact { 5.0 } else { 6.0 })
+        .mr(if compact { 2.0 } else { 4.0 })
         .radius(11.0)
         .center_y()
         .shrink_by(0.0)
@@ -777,6 +912,7 @@ fn busy_pill(t: &Theme, busy: &str) -> El {
         .child(
             el().size(6.0, 6.0)
                 .radius(3.0)
+                .shrink_by(0.0)
                 .fill(t.accent)
                 .shadow(0.0, 6.0, t.accent.alpha(0.6)),
         )
@@ -784,7 +920,8 @@ fn busy_pill(t: &Theme, busy: &str) -> El {
             text(busy.to_owned())
                 .font(TextStyle::new(11.5, 550.0))
                 .color(t.accent)
-                .nowrap(),
+                .max_w(if compact { 84.0 } else { 110.0 })
+                .truncate(),
         )
 }
 
@@ -4864,5 +5001,336 @@ mod tests {
         assert_eq!(split_hunk_header("plain"), ("plain", ""));
         assert_eq!(split_path("src/app/main.rs"), ("src/app/", "main.rs"));
         assert_eq!(split_path("README.md"), ("", "README.md"));
+    }
+
+    fn rich_toolbar_view(noun: &str, branch: &str, busy: Option<&str>) -> GitWorkbenchView {
+        let mut g = view();
+        g.branch = branch.to_owned();
+        g.upstream = Some("origin/main".to_owned());
+        g.ahead = 3;
+        g.behind = 1;
+        g.head_short = "a1b2c3d".to_owned();
+        g.head_subject = "feat(git): responsive top strip".to_owned();
+        g.busy = busy.map(str::to_owned);
+        g.forge_ready = true;
+        g.forge_label = "GitHub (gh)".to_owned();
+        g.forge_review_noun = noun.to_owned();
+        g.stashes = vec![GitStashView {
+            index: 0,
+            selector: "stash@{0}".into(),
+            ..GitStashView::default()
+        }];
+        g.reviews = vec![
+            review(7, "Fix the parser"),
+            review(42, "Add the Reviews tab"),
+            review(99, "Polish toolbar layout"),
+        ];
+        g
+    }
+
+    fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+        let eps = 0.5;
+        a[0] + a[2] > b[0] + eps
+            && b[0] + b[2] > a[0] + eps
+            && a[1] + a[3] > b[1] + eps
+            && b[1] + b[3] > a[1] + eps
+    }
+
+    fn rect_of(rt: &rune::Runtime<UiState>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .map(|e| e.rect)
+            .unwrap_or_else(|| panic!("missing laid-out element {key:?}"))
+    }
+
+    fn workbench_runtime(g: GitWorkbenchView, size: (f32, f32)) -> rune::Runtime<UiState> {
+        let mut ws = zeile_core::Workspace::new();
+        ws.open_document(zeile_core::TextDocument::new(
+            zeile_core::DocumentText::from("fn main() {}\n"),
+        ));
+        let mut host = crate::SimpleHost::new(ws);
+        host.set_branch(&g.branch, false);
+        host.set_git_workbench(Some(g));
+        let mut rt = crate::build_app(Box::new(host), crate::LaunchSpec::default())
+            .headless_runtime(size, rune::Env::new(true, 2.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt
+    }
+
+    fn assert_toolbar_clean(rt: &rune::Runtime<UiState>, width: f32, context: &str) {
+        let top = rect_of(rt, "git-top");
+        assert!(
+            (top[2] - width).abs() < 1.0,
+            "{context}: git-top width {top:?} should match window {width}"
+        );
+        let tab_keys = [
+            "git-tab-status",
+            "git-tab-log",
+            "git-tab-branches",
+            "git-tab-stashes",
+            "git-tab-reviews",
+        ];
+        let action_keys = [
+            "git-fetch",
+            "git-pull",
+            "git-push",
+            "git-commit",
+            "git-help-button",
+            "git-close",
+        ];
+        let head = rect_of(rt, "git-head");
+        let tabs = rect_of(rt, "git-tabs");
+        let actions = rect_of(rt, "git-actions");
+        assert!(
+            !rects_overlap(head, tabs),
+            "{context}: git-head {head:?} overlaps git-tabs {tabs:?}"
+        );
+        assert!(
+            !rects_overlap(head, actions),
+            "{context}: git-head {head:?} overlaps git-actions {actions:?}"
+        );
+        assert!(
+            !rects_overlap(tabs, actions),
+            "{context}: git-tabs {tabs:?} overlaps git-actions {actions:?}"
+        );
+        // Branch text and badges inside `git-head` must remain visible and unclipped.
+        let branch_r = rect_of(rt, "git-branch-name");
+        assert!(
+            branch_r[2] >= 28.0 && branch_r[0] + branch_r[2] <= head[0] + head[2] + 0.5,
+            "{context}: git-branch-name {branch_r:?} squeezed or clipped in git-head {head:?}"
+        );
+        let ab_r = rect_of(rt, "git-ahead-behind");
+        assert!(
+            ab_r[0] + ab_r[2] <= head[0] + head[2] + 0.5,
+            "{context}: git-ahead-behind {ab_r:?} clipped by git-head {head:?}"
+        );
+        if rt.find("git-head-pill").is_some() {
+            let pill_r = rect_of(rt, "git-head-pill");
+            assert!(
+                pill_r[0] + pill_r[2] <= head[0] + head[2] + 0.5,
+                "{context}: git-head-pill {pill_r:?} clipped by git-head {head:?}"
+            );
+        }
+
+        let mut all_controls: Vec<(&str, [f32; 4])> = Vec::new();
+        for key in tab_keys.into_iter().chain(action_keys) {
+            let r = rect_of(rt, key);
+            assert!(
+                r[2] >= 20.0 && r[3] >= 20.0,
+                "{context}: {key} too small: {r:?}"
+            );
+            assert!(
+                r[0] >= top[0] - 0.5 && r[0] + r[2] <= top[0] + top[2] + 0.5,
+                "{context}: {key} {r:?} escapes git-top horizontally {top:?}"
+            );
+            assert!(
+                r[1] >= top[1] - 0.5 && r[1] + r[3] <= top[1] + top[3] + 0.5,
+                "{context}: {key} {r:?} escapes git-top vertically {top:?}"
+            );
+            assert!(
+                !rects_overlap(head, r),
+                "{context}: git-head {head:?} overlaps {key} {r:?}"
+            );
+            for &(other_key, other_rect) in &all_controls {
+                assert!(
+                    !rects_overlap(other_rect, r),
+                    "{context}: {other_key} {other_rect:?} overlaps {key} {r:?}"
+                );
+            }
+            all_controls.push((key, r));
+        }
+    }
+
+    #[test]
+    fn top_strip_layout_steps_across_breakpoints() {
+        let wide = TopStripLayout::for_width(1280.0, false);
+        assert!(!wide.stacked);
+        assert!(!wide.compact_tabs);
+        assert!(!wide.compact_remote_actions);
+        assert!(!wide.compact_commit_action);
+        assert!(wide.show_head_pill);
+
+        let compact = TopStripLayout::for_width(1050.0, false);
+        assert!(!compact.stacked);
+        assert!(compact.compact_tabs);
+        assert!(compact.compact_remote_actions);
+        assert!(!compact.compact_commit_action);
+        assert!(compact.show_head_pill);
+
+        let compact_busy = TopStripLayout::for_width(1050.0, true);
+        assert!(
+            !compact_busy.stacked,
+            "busy state must not cause row-count jitter"
+        );
+        assert!(!compact_busy.show_head_pill);
+
+        let stacked_800 = TopStripLayout::for_width(800.0, false);
+        assert!(stacked_800.stacked);
+        assert!(!stacked_800.compact_remote_actions);
+        assert!(!stacked_800.compact_commit_action);
+        assert!(stacked_800.show_head_pill);
+
+        let stacked_600 = TopStripLayout::for_width(600.0, false);
+        assert!(stacked_600.stacked);
+        assert!(stacked_600.compact_remote_actions);
+        assert!(!stacked_600.compact_commit_action);
+        assert!(!stacked_600.show_head_pill);
+
+        let ultra_narrow = TopStripLayout::for_width(480.0, false);
+        assert!(ultra_narrow.stacked);
+        assert!(ultra_narrow.compact_tabs);
+        assert!(ultra_narrow.compact_remote_actions);
+        assert!(ultra_narrow.compact_commit_action);
+
+        assert_eq!(
+            TopStripLayout::for_width(f32::NAN, false),
+            TopStripLayout::for_width(DEFAULT_STRIP_W, false)
+        );
+        assert_eq!(
+            TopStripLayout::for_width(0.0, false),
+            TopStripLayout::for_width(DEFAULT_STRIP_W, false)
+        );
+    }
+
+    #[test]
+    fn top_strip_never_overlaps_across_laptop_and_wide_widths() {
+        let scenarios = [
+            ("reviews", "Reviews", "main", None),
+            (
+                "pull-requests-long-branch",
+                "Pull Requests",
+                "feat/responsive-git-workbench-toolbar",
+                None,
+            ),
+            (
+                "merge-requests-busy",
+                "Merge Requests",
+                "feat/responsive-git-workbench-toolbar",
+                Some("Fetching origin…"),
+            ),
+        ];
+        for width in [
+            600.0, 800.0, 960.0, 1000.0, 1050.0, 1180.0, 1220.0, 1280.0, 1440.0,
+        ] {
+            for (name, noun, branch, busy) in scenarios {
+                let label = format!("{name}@{width}");
+                let g = rich_toolbar_view(noun, branch, busy);
+                let rt = workbench_runtime(g, (width, 640.0));
+                assert_toolbar_clean(&rt, width, &label);
+            }
+        }
+    }
+
+    #[test]
+    fn top_strip_preserves_single_row_at_1050_and_1280_and_stacks_at_800() {
+        // 1280x800: single 44pt strip with full action labels, HEAD pill, and centered tabs.
+        let rt_1280 = workbench_runtime(
+            rich_toolbar_view("Pull Requests", "main", None),
+            (1280.0, 800.0),
+        );
+        let top_1280 = rect_of(&rt_1280, "git-top");
+        assert!(
+            (top_1280[3] - STRIP_H).abs() < 0.5,
+            "1280 strip is 44pt: {top_1280:?}"
+        );
+        assert!(rt_1280.find("git-head-pill").is_some());
+        assert!(
+            rect_of(&rt_1280, "git-fetch")[2] > 40.0,
+            "1280 keeps labeled Fetch button"
+        );
+        let tabs_1280 = rect_of(&rt_1280, "git-tabs");
+        let tabs_center_1280 = tabs_1280[0] + tabs_1280[2] * 0.5;
+        assert!(
+            (tabs_center_1280 - 640.0).abs() < 8.0,
+            "1280 keeps tabs visually centered: {tabs_1280:?}"
+        );
+
+        // Ultra-narrow 480x640: tabs scroll horizontally without pushing the first tab off the left.
+        let rt_480 = workbench_runtime(
+            rich_toolbar_view("Pull Requests", "main", None),
+            (480.0, 640.0),
+        );
+        let scroll_480 = rect_of(&rt_480, "git-tabs-scroll");
+        let first_tab_480 = rect_of(&rt_480, "git-tab-status");
+        assert!(
+            first_tab_480[0] >= scroll_480[0] - 0.5,
+            "first tab must remain reachable at scroll offset 0: {first_tab_480:?} in {scroll_480:?}"
+        );
+        assert!(
+            !rects_overlap(
+                rect_of(&rt_480, "git-head"),
+                rect_of(&rt_480, "git-actions")
+            ),
+            "480 primary row stays overlap-free"
+        );
+
+        // 1050x640: single 44pt strip; Reviews tab stays strictly left of Fetch and both click.
+        let mut rt_1050 = workbench_runtime(
+            rich_toolbar_view("Pull Requests", "feat/responsive-toolbar", None),
+            (1050.0, 640.0),
+        );
+        let top_1050 = rect_of(&rt_1050, "git-top");
+        assert!(
+            (top_1050[3] - STRIP_H).abs() < 0.5,
+            "1050 strip stays 44pt: {top_1050:?}"
+        );
+        let reviews_1050 = rect_of(&rt_1050, "git-tab-reviews");
+        let fetch_1050 = rect_of(&rt_1050, "git-fetch");
+        assert!(
+            reviews_1050[0] + reviews_1050[2] < fetch_1050[0],
+            "Reviews {reviews_1050:?} must stay strictly left of Fetch {fetch_1050:?}"
+        );
+        assert!(
+            fetch_1050[2] <= 30.0,
+            "1050 compacts Fetch to icon button: {fetch_1050:?}"
+        );
+        assert!(
+            rect_of(&rt_1050, "git-commit")[2] > 50.0,
+            "1050 keeps labeled primary Commit button"
+        );
+        rt_1050.click("git-tab-reviews");
+        rt_1050.click("git-fetch");
+        rt_1050.frame(1.0 / 60.0);
+        let cmds_1050 = rt_1050
+            .state
+            .host_as::<crate::SimpleHost>()
+            .expect("simple host")
+            .commands();
+        assert!(cmds_1050.contains(&git(GitWorkbenchCmd::SwitchTab(GitWorkbenchTab::Reviews))));
+        assert!(cmds_1050.contains(&git(GitWorkbenchCmd::Fetch)));
+
+        // 800x640: clean two-row toolbar with Close pinned top-right and tabs centered below.
+        let mut rt_800 = workbench_runtime(
+            rich_toolbar_view("Pull Requests", "feat/responsive-toolbar", None),
+            (800.0, 640.0),
+        );
+        let primary = rect_of(&rt_800, "git-top-primary");
+        let tab_row = rect_of(&rt_800, "git-top-tabs");
+        let close = rect_of(&rt_800, "git-close");
+        let reviews_800 = rect_of(&rt_800, "git-tab-reviews");
+        assert!(
+            tab_row[1] >= primary[1] + primary[3] - 0.5,
+            "tabs row sits below primary row: {primary:?} vs {tab_row:?}"
+        );
+        assert!(
+            close[1] >= primary[1] && close[1] + close[3] <= primary[1] + primary[3] + 0.5,
+            "close stays in the top-right row: {close:?} vs {primary:?}"
+        );
+        assert!(
+            reviews_800[1] >= tab_row[1] - 0.5,
+            "Reviews tab sits in the tab row: {reviews_800:?} vs {tab_row:?}"
+        );
+        rt_800.click("git-tab-reviews");
+        rt_800.click("git-fetch");
+        rt_800.frame(1.0 / 60.0);
+        let cmds_800 = rt_800
+            .state
+            .host_as::<crate::SimpleHost>()
+            .expect("simple host")
+            .commands();
+        assert!(cmds_800.contains(&git(GitWorkbenchCmd::SwitchTab(GitWorkbenchTab::Reviews))));
+        assert!(cmds_800.contains(&git(GitWorkbenchCmd::Fetch)));
     }
 }

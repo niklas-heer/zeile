@@ -93,7 +93,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let mut full_canvas: Option<El> = if let Some(a) = s.host.agent_studio() {
         Some(agent_studio(&t, a))
     } else if let Some(g) = s.host.git_workbench() {
-        Some(git_workbench(s, &t, g))
+        Some(git_workbench(s, &t, g, cx.window_size().0))
     } else {
         s.host
             .settings_view()
