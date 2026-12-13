@@ -76,8 +76,15 @@ if $notarize; then
   xcrun stapler staple "$app"
   xcrun stapler validate "$app"
   spctl --assess --type execute --verbose "$app"
-  # A bare binary cannot be stapled; check its ticket with Apple instead.
-  codesign --verify --strict --check-notarization -R=notarized "$cli_dir/zeile"
+  # Apple can take a little longer to serve the standalone ticket. Recheck
+  # the same signed binary before retrying an entire notarization.
+  for attempt in 1 2 3 4 5 6 7 8 9; do
+    if codesign --verify --strict --check-notarization -R=notarized "$cli_dir/zeile"; then
+      break
+    fi
+    if [[ "$attempt" == 9 ]]; then exit 1; fi
+    sleep 15
+  done
 fi
 
 mkdir -p "$artifacts"

@@ -15,7 +15,7 @@ scripts/release-linux
 
 The [Linux script](../scripts/release-linux) uses mise to run Zig and cargo-zigbuild on x86-64 Linux. It targets glibc 2.39 and checks the stripped binary’s version and symbol requirements. Use GNU tar, binutils and coreutils. The script writes the archive and checksum file to `build/release/`. It publishes nothing.
 
-Extract the archive into a fresh directory. Run the packaged binary with `--version` and `doctor --json`, try the plugin commands in the README and render a scene. Use a temporary XDG configuration directory for plugin installation tests.
+Extract the archive into a fresh directory. Run `scripts/check-package <extracted-directory> <version>` on each platform with Python 3 available. This checks discovery, tests every plugin, packs all examples and renders the workshop. Run the packaged binary with `--version` and `doctor --json`, try the plugin commands in the README and render a scene. Use a temporary XDG configuration directory for plugin installation tests.
 
 ## Check the plugin builder
 

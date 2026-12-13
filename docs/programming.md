@@ -2,11 +2,11 @@
 
 Turn a Markdown checklist into a board, make a command that edits all your selections, or replace a tool you use every day. You can do all three in Morrow. Zeile supplies the native controls, document history and permission prompts.
 
-Start with [Zeile 0.10.0](https://zeile.nheer.com/docs/#installing). These examples use the default Helix keymap. If you extracted a command-line archive, run `./zeile` in that directory wherever the guide says `zeile`.
+Start with [Zeile 0.11.0](https://zeile.nheer.com/docs/#installing). These examples use the default Helix keymap. If you extracted a command-line archive, run `./zeile` in that directory wherever the guide says `zeile`.
 
-## Try the development build
+## Try the workshop
 
-Build the current checkout with `cargo build --release --locked -p zeile-app`. Run `target/release/zeile` and choose **Make Zeile yours** to [edit the buffer switcher](workshop.md).
+Start Zeile and choose **Make Zeile yours** to [edit the buffer switcher](workshop.md).
 
 - [Inspect a control](inspect.md), [move a panel](layout.md) or [try a complete setup](environments.md).
 - [Turn text into an interactive document](documents.md) or [connect two plugins](events.md).

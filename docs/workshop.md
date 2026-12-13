@@ -7,7 +7,7 @@ On the Start Page, choose **Make Zeile yours**. Zeile opens a copy of the Morrow
 3. Choose **Try picker** again. You should see just `notes.md` and `week.pulse`. Pick one. The Inspector shows the requested navigation and leaves your real tabs alone.
 4. Choose **Run tests**. The tests in the draft check both versions of the filter.
 
-Try it from a checkout with `cargo run -p zeile-app -- --scene workshop`. The scene runs in memory. To install your version, start Zeile normally and use the Start Page.
+Try it with `zeile --scene workshop`. The scene runs in memory. To install your version, start Zeile normally and use the Start Page.
 
 ## Keep your version
 

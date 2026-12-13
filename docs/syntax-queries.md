@@ -1,6 +1,6 @@
 # Query the syntax tree from Morrow
 
-Run `zeile --scene syntax` from a build of `main`. Choose **Grow to the enclosing node** to expand the selection in the sample Rust file. Choose **Select the enclosing function** to take the whole function.
+Run `zeile --scene syntax`. Choose **Grow to the enclosing node** to expand the selection in the sample Rust file. Choose **Select the enclosing function** to take the whole function.
 
 A Zeile plugin can ask about the syntax tree of the open file. It can find the node under a selection, what encloses it, and its children, descendants and siblings, each with exact byte ranges. Zeile answers from the tree it already keeps for syntax highlighting, so asking never parses the file again. Morrow is Zeile's plugin language, and the calls live in the [editor interface](../plugins/editor.mr).
 

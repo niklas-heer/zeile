@@ -26,3 +26,12 @@ for project in config_form csv_dashboard drawing language_tools pulse structural
         stage_file "examples/$project/$file"
     done
 done
+
+# Keep the editable environment sources beside the embedded copies.
+for name in writer engineer research studio minimal; do
+    stage_file "presets/environments/$name/config.mr"
+done
+for file in presets/environments/{research/modules/research_keys,studio/themes/studio-neon,writer/themes/paper-ink}.mr \
+    presets/{theme_amber_slate,theme_example}.mr; do
+    stage_file "$file"
+done

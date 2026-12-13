@@ -4,11 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Zeile Gallery · Plugins, themes, workflows, interactive documents and environments</title>
-  <meta name="description" content="Explore Zeile 0.10.0 Morrow plugins, themes, workflows, interactive documents and editor environments with verified permissions, test counts, screenshots and local install paths.">
+  <meta name="description" content="Explore Zeile 0.11.0 Morrow plugins, themes, workflows, interactive documents and editor environments with verified permissions, test counts, screenshots and local install paths.">
   <link rel="canonical" href="https://zeile.nheer.com/gallery/">
   <meta property="og:url" content="https://zeile.nheer.com/gallery/">
   <meta property="og:title" content="Zeile Gallery · Plugins, themes, workflows and interactive documents">
-  <meta property="og:description" content="Search verified Zeile 0.10.0 Morrow plugins, themes, workflows, interactive documents and layouts. Review permissions and try them before installing.">
+  <meta property="og:description" content="Search verified Zeile 0.11.0 Morrow plugins, themes, workflows, interactive documents and layouts. Review permissions and try them before installing.">
   <meta property="og:type" content="website">
   <meta property="og:image" content="https://zeile.nheer.com/assets/morrow/social.png">
   <meta property="og:image:alt" content="Morrow source beside the native panel it describes in Zeile.">
@@ -35,11 +35,11 @@
     <div class="wrap gal-hero-inner">
       <div class="gal-hero-grid">
         <div>
-          <a class="release" href="https://github.com/niklas-heer/zeile/releases/tag/v0.10.0"><b>v0.10.0</b> Release downloads <span aria-hidden="true">→</span></a>
+          <a class="release" href="https://github.com/niklas-heer/zeile/releases/tag/v0.11.0"><b>v0.11.0</b> Release downloads <span aria-hidden="true">→</span></a>
           <h1>Zeile <em>Gallery</em></h1>
         </div>
         <div class="pitch hero-copy">
-          <p>Pick a tool and try it with sample data. Check what it can read and change before installing it. Items built for unreleased <code>main</code> features are marked explicitly.</p>
+          <p>Pick a tool and try it with sample data. Check what it can read and change before installing it.</p>
           <div class="actions">
             <a class="btn primary" href="#catalog">Browse 41 entries</a>
             <a class="btn" href="#sandbox">Try before installing</a>
@@ -48,9 +48,9 @@
         </div>
       </div>
       <div class="gal-stats" aria-label="Verified gallery summary">
-        <div class="gal-stat"><strong>24 plugins</strong><span>14 built in and 10 examples on main</span></div>
+        <div class="gal-stat"><strong>24 plugins</strong><span>14 built in and 10 examples</span></div>
         <div class="gal-stat"><strong>42 + 4 themes</strong><span>42 built in plus 4 pure Morrow presets</span></div>
-        <div class="gal-stat"><strong>5 environments</strong><span>Engineer, Minimal, Research, Studio, Writer (main)</span></div>
+        <div class="gal-stat"><strong>5 environments</strong><span>Engineer, Minimal, Research, Studio, Writer</span></div>
         <div class="gal-stat"><strong>Local first</strong><span>Install from folder, bundle or Git repo</span></div>
       </div>
     </div>
@@ -61,7 +61,7 @@
       <div>
         <div class="kicker">Try before you install</div>
         <h2>Interactive browser examples</h2>
-        <p>Test four real Zeile 0.10.0 patterns right here before running a command locally. For a custom panel builder or Pulse habit tracker demo, visit the <a class="more" href="/#studio">homepage studio</a> or <a class="more" href="/#pulse">Pulse demo</a>.</p>
+        <p>Test four real Zeile 0.11.0 patterns right here before running a command locally. For a custom panel builder or Pulse habit tracker demo, visit the <a class="more" href="/#studio">homepage studio</a> or <a class="more" href="/#pulse">Pulse demo</a>.</p>
       </div>
     </div>
 
@@ -374,9 +374,9 @@ zeile plugin install ./examples/drawing</code></pre>
   <section id="catalog" class="wrap gal-catalog-wrap" aria-label="Zeile Gallery catalog">
     <div class="gal-section-head">
       <div>
-        <div class="kicker">Verified catalog · Zeile 0.10.0</div>
+        <div class="kicker">Verified catalog · Zeile 0.11.0</div>
         <h2>Search plugins, themes, workflows, documents and environments</h2>
-        <p>Every plugin permission list and test count below comes directly from running <code>zeile plugin check</code>, <code>zeile plugin test</code> and <code>cargo test -p zeile-protocol</code> on v0.10.0. On macOS, replace <code>~/.config/zeile</code> with <code>~/Library/Application Support/zeile</code>.</p>
+        <p>Every plugin permission list and test count below comes directly from running <code>zeile plugin check</code>, <code>zeile plugin test</code> and <code>cargo test -p zeile-protocol</code> on v0.11.0. On macOS, replace <code>~/.config/zeile</code> with <code>~/Library/Application Support/zeile</code>.</p>
       </div>
     </div>
 
@@ -413,10 +413,10 @@ zeile plugin install ./examples/drawing</code></pre>
         </div>
 
         <div class="gal-sub-group" role="group" aria-label="Filter by availability">
-          <span class="gal-sub-label">Availability</span>
+          <span class="gal-sub-label">Collection</span>
           <button type="button" class="gal-filter-btn" data-filter-source="all" aria-pressed="true">All</button>
-          <button type="button" class="gal-filter-btn" data-filter-source="v010" aria-pressed="false">Bundled in v0.10.0</button>
-          <button type="button" class="gal-filter-btn" data-filter-source="main" aria-pressed="false">Repo / main-only</button>
+          <button type="button" class="gal-filter-btn" data-filter-source="classic" aria-pressed="false">Editor and core plugins</button>
+          <button type="button" class="gal-filter-btn" data-filter-source="examples" aria-pressed="false">Examples and presets</button>
         </div>
       </div>
     </div>
@@ -424,12 +424,12 @@ zeile plugin install ./examples/drawing</code></pre>
     <div class="gal-grid">
       <!-- ==================== INTERACTIVE DOCUMENTS (5) ==================== -->
 
-      <article id="item-pulse" class="gal-card" data-category="documents" data-perm="write" data-source="v010" data-search="pulse habit tracker week.pulse projection interactive document storage format bundle examples/pulse">
+      <article id="item-pulse" class="gal-card" data-category="documents" data-perm="write" data-source="examples" data-search="pulse habit tracker week.pulse projection interactive document storage format bundle examples/pulse">
         <a class="gal-shot" data-lightbox href="/assets/v010/pulse.webp"><img src="/assets/v010/pulse.webp" width="1920" height="1200" loading="lazy" alt="Pulse habit tracker projecting clickable weekday cards over week.pulse in Zeile"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Interactive document</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 archive</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 archive</span>
             <span class="gal-badge gal-badge-test">1/1 test passed</span>
           </div>
           <h3>Pulse Habit Tracker</h3>
@@ -453,7 +453,7 @@ zeile plugin install ./examples/drawing</code></pre>
                 <pre><code>zeile --scene pulse</code></pre>
               </div>
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Local install path (bundled in v0.10.0 archive)</span>
+                <span class="gal-detail-label">Local install path (bundled in v0.11.0 archive)</span>
                 <pre><code>zeile plugin install ./examples/pulse
 # Or pack a portable offline bundle:
 zeile plugin pack ./examples/pulse --out pulse.zeile-bundle.json
@@ -471,26 +471,26 @@ zeile plugin install ./pulse.zeile-bundle.json</code></pre>
                 </ul>
               </div>
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <span class="gal-detail-label">Test status (verified on v0.11.0)</span>
                 <pre><code>zeile plugin test examples/pulse/src/pulse.mr --json
 # Result: 1 passed, 0 failed</code></pre>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/tree/v0.10.0/examples/pulse">Source on GitHub ↗</a>
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/projections.md">Source views guide ↗</a>
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/storage.md">Storage guide ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/tree/v0.11.0/examples/pulse">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/docs/projections.md">Source views guide ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/docs/storage.md">Storage guide ↗</a>
               </div>
             </div>
           </details>
         </div>
       </article>
 
-      <article id="item-task-board" class="gal-card" data-category="documents" data-perm="write" data-source="v010" data-search="task_board task board kanban markdown checklist checkboxes interactive document examples/task_board">
+      <article id="item-task-board" class="gal-card" data-category="documents" data-perm="write" data-source="examples" data-search="task_board task board kanban markdown checklist checkboxes interactive document examples/task_board">
         <a class="gal-shot" data-lightbox href="/assets/v09/board.webp"><img src="/assets/v09/board.webp" width="1920" height="1200" loading="lazy" alt="Task Board plugin showing a three-column board backed by a Markdown checklist"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Interactive document</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 archive</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 archive</span>
             <span class="gal-badge gal-badge-test">36/36 tests passed</span>
           </div>
           <h3>Task Board</h3>
@@ -512,7 +512,7 @@ zeile plugin install ./pulse.zeile-bundle.json</code></pre>
                 <pre><code>zeile --scene board</code></pre>
               </div>
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Local install path (bundled in v0.10.0 archive)</span>
+                <span class="gal-detail-label">Local install path (bundled in v0.11.0 archive)</span>
                 <pre><code>zeile plugin install ./examples/task_board</code></pre>
                 <p>Add <code>"task_board"</code> to <code>plugins</code> in <code>~/.config/zeile/config.mr</code>, open a Markdown file, then run <code>:panel task_board</code> or <code>:plugin-mode task_board</code>.</p>
               </div>
@@ -525,26 +525,26 @@ zeile plugin install ./pulse.zeile-bundle.json</code></pre>
                 </ul>
               </div>
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <span class="gal-detail-label">Test status (verified on v0.11.0)</span>
                 <pre><code>zeile plugin test examples/task_board/src/task_board.mr --json
 # Result: 36 passed, 0 failed</code></pre>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/tree/v0.10.0/examples/task_board">Source on GitHub ↗</a>
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/programming.md">Programming guide ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/tree/v0.11.0/examples/task_board">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/docs/programming.md">Programming guide ↗</a>
               </div>
             </div>
           </details>
         </div>
       </article>
 
-      <article id="item-drawing" class="gal-card" data-category="documents" data-perm="pure" data-source="v010" data-search="drawing vector graphics chart diagram sketch nodekind drawing gpu rune pure examples/drawing">
+      <article id="item-drawing" class="gal-card" data-category="documents" data-perm="pure" data-source="examples" data-search="drawing vector graphics chart diagram sketch nodekind drawing gpu rune pure examples/drawing">
         <a class="gal-shot" data-lightbox href="/assets/v010/drawing.webp"><img src="/assets/v010/drawing.webp" width="1920" height="1200" loading="lazy" alt="Vector Graphics example plugin rendering an interactive GPU frame breakdown chart in Zeile"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Interactive document</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 archive</span>
-            <span class="gal-badge gal-badge-test">3/3 tests passed</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 archive</span>
+            <span class="gal-badge gal-badge-test">6/6 tests passed</span>
           </div>
           <h3>Vector Graphics (<code>drawing</code>)</h3>
           <p class="gal-card-summary">Draws theme-aware GPU charts, clickable service diagrams and an interactive sketch pad using <code>NodeKind::Drawing</code> with zero editor permissions.</p>
@@ -563,7 +563,7 @@ zeile plugin install ./pulse.zeile-bundle.json</code></pre>
                 <pre><code>zeile --scene drawing</code></pre>
               </div>
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Local install path (bundled in v0.10.0 archive)</span>
+                <span class="gal-detail-label">Local install path (bundled in v0.11.0 archive)</span>
                 <pre><code>zeile plugin install ./examples/drawing</code></pre>
                 <p>Add <code>"drawing"</code> to <code>plugins</code> in <code>~/.config/zeile/config.mr</code>, then run <code>:panel drawing</code>.</p>
               </div>
@@ -574,25 +574,25 @@ zeile plugin install ./pulse.zeile-bundle.json</code></pre>
                 </ul>
               </div>
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <span class="gal-detail-label">Test status (verified on v0.11.0)</span>
                 <pre><code>zeile plugin test examples/drawing/src/drawing.mr --json
-# Result: 3 passed, 0 failed</code></pre>
+# Result: 6 passed, 0 failed</code></pre>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/tree/v0.10.0/examples/drawing">Source on GitHub ↗</a>
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/drawing.md">Drawing guide ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/tree/v0.11.0/examples/drawing">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/docs/drawing.md">Drawing guide ↗</a>
               </div>
             </div>
           </details>
         </div>
       </article>
 
-      <article id="item-live-notes" class="gal-card" data-category="documents" data-perm="read" data-source="v010" data-search="live notes markdown transclusion symbol embed function rust python go js bash morrow">
+      <article id="item-live-notes" class="gal-card" data-category="documents" data-perm="read" data-source="classic" data-search="live notes markdown transclusion symbol embed function rust python go js bash morrow">
         <a class="gal-shot" data-lightbox href="/assets/v08/live_notes.webp"><img src="/assets/v08/live_notes.webp" width="1920" height="1200" loading="lazy" alt="Live Markdown note displaying an embedded Rust function beside its editable source buffer"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Interactive document</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 built-in</span>
             <span class="gal-badge gal-badge-test">Workspace suite</span>
           </div>
           <h3>Live Markdown Notes</h3>
@@ -613,7 +613,7 @@ zeile plugin install ./pulse.zeile-bundle.json</code></pre>
 # Or open the Start Page (Space h s) and pick "Try live notes"</code></pre>
               </div>
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Use in any project (built into v0.10.0)</span>
+                <span class="gal-detail-label">Use in any project (built into v0.11.0)</span>
                 <pre><code>![[src/retry.rs#should_retry]]
 ![[Cargo.toml#L10-L25]]</code></pre>
                 <p>Place the link on its own line in a Markdown file, switch to <strong>Rich</strong> view and move the cursor off that line. Press <kbd>g f</kbd> to jump to the source.</p>
@@ -636,12 +636,12 @@ zeile plugin install ./pulse.zeile-bundle.json</code></pre>
         </div>
       </article>
 
-      <article id="item-rich-markdown" class="gal-card" data-category="documents" data-perm="pure" data-source="v010" data-search="rich markdown mermaid tables diagrams conceal raw view projection">
+      <article id="item-rich-markdown" class="gal-card" data-category="documents" data-perm="pure" data-source="classic" data-search="rich markdown mermaid tables diagrams conceal raw view projection">
         <a class="gal-shot" data-lightbox href="/assets/v08/markdown.webp"><img src="/assets/v08/markdown.webp" width="1920" height="1200" loading="lazy" alt="Rich Markdown note rendering a Mermaid diagram and formatted prose over plain text"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Interactive document</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 built-in</span>
             <span class="gal-badge gal-badge-test">Workspace suite</span>
           </div>
           <h3>Rich Markdown &amp; Mermaid</h3>
@@ -660,7 +660,7 @@ zeile plugin install ./pulse.zeile-bundle.json</code></pre>
                 <pre><code>zeile --scene markdown</code></pre>
               </div>
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Enable in config (on by default in v0.10.0)</span>
+                <span class="gal-detail-label">Enable in config (on by default in v0.11.0)</span>
                 <pre><code># ~/.config/zeile/config.mr
 markdown_live_conceal: true,</code></pre>
               </div>
@@ -682,12 +682,12 @@ markdown_live_conceal: true,</code></pre>
         </div>
       </article>
 
-      <article id="item-csv-dashboard" class="gal-card" data-category="documents" data-perm="write" data-source="main" data-search="csv_dashboard CSV Dashboard csv">
+      <article id="item-csv-dashboard" class="gal-card" data-category="documents" data-perm="write" data-source="examples" data-search="csv_dashboard CSV Dashboard csv">
         <a class="gal-shot" data-lightbox href="/assets/workshop/csv.webp"><img src="/assets/workshop/csv.webp" width="1920" height="1200" loading="lazy" alt="Eight rows of sales data, with column totals and a revenue chart"></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Interactive document</span>
-            <span class="gal-badge gal-badge-repo">Build from main</span>
+            <span class="gal-badge gal-badge-repo">Included source</span>
             <span class="gal-badge gal-badge-test">16 tests passed</span>
           </div>
           <h3>CSV Dashboard</h3>
@@ -697,22 +697,22 @@ markdown_live_conceal: true,</code></pre>
           <details class="gal-details">
             <summary>Try, check or install</summary>
             <div class="gal-detail-body">
-              <p>Run the scene from a checkout to try the sample in memory. The last command installs a local copy.</p>
-              <pre><code>cargo run --release -p zeile-app -- --scene csv
-target/release/zeile plugin test examples/csv_dashboard/src/csv_dashboard.mr
-target/release/zeile plugin install ./examples/csv_dashboard</code></pre>
-              <div class="gal-card-links"><a href="https://github.com/niklas-heer/zeile/tree/main/examples/csv_dashboard">Source and setup ↗</a></div>
+              <p>Run the scene from the archive to try the sample in memory. The last command installs a local copy.</p>
+              <pre><code>./zeile --scene csv
+./zeile plugin test examples/csv_dashboard/src/csv_dashboard.mr
+./zeile plugin install ./examples/csv_dashboard</code></pre>
+              <div class="gal-card-links"><a href="https://github.com/niklas-heer/zeile/tree/v0.11.0/examples/csv_dashboard">Source and setup ↗</a></div>
             </div>
           </details>
         </div>
       </article>
 
-      <article id="item-table-charts" class="gal-card" data-category="documents" data-perm="read" data-source="main" data-search="table_charts Table Charts charts">
+      <article id="item-table-charts" class="gal-card" data-category="documents" data-perm="read" data-source="examples" data-search="table_charts Table Charts charts">
         <a class="gal-shot" data-lightbox href="/assets/workshop/charts.webp"><img src="/assets/workshop/charts.webp" width="1920" height="1200" loading="lazy" alt="Two inline bar charts in a quarterly Markdown report"></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Interactive document</span>
-            <span class="gal-badge gal-badge-repo">Build from main</span>
+            <span class="gal-badge gal-badge-repo">Included source</span>
             <span class="gal-badge gal-badge-test">14 tests passed</span>
           </div>
           <h3>Table Charts</h3>
@@ -722,22 +722,22 @@ target/release/zeile plugin install ./examples/csv_dashboard</code></pre>
           <details class="gal-details">
             <summary>Try, check or install</summary>
             <div class="gal-detail-body">
-              <p>Run the scene from a checkout to try the sample in memory. The last command installs a local copy.</p>
-              <pre><code>cargo run --release -p zeile-app -- --scene charts
-target/release/zeile plugin test examples/table_charts/src/table_charts.mr
-target/release/zeile plugin install ./examples/table_charts</code></pre>
-              <div class="gal-card-links"><a href="https://github.com/niklas-heer/zeile/tree/main/examples/table_charts">Source and setup ↗</a></div>
+              <p>Run the scene from the archive to try the sample in memory. The last command installs a local copy.</p>
+              <pre><code>./zeile --scene charts
+./zeile plugin test examples/table_charts/src/table_charts.mr
+./zeile plugin install ./examples/table_charts</code></pre>
+              <div class="gal-card-links"><a href="https://github.com/niklas-heer/zeile/tree/v0.11.0/examples/table_charts">Source and setup ↗</a></div>
             </div>
           </details>
         </div>
       </article>
 
-      <article id="item-config-form" class="gal-card" data-category="documents" data-perm="write" data-source="main" data-search="config_form Config Form form">
+      <article id="item-config-form" class="gal-card" data-category="documents" data-perm="write" data-source="examples" data-search="config_form Config Form form">
         <a class="gal-shot" data-lightbox href="/assets/workshop/form.webp"><img src="/assets/workshop/form.webp" width="1920" height="1200" loading="lazy" alt="An INI file with a font size slider and theme choices"></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Interactive document</span>
-            <span class="gal-badge gal-badge-repo">Build from main</span>
+            <span class="gal-badge gal-badge-repo">Included source</span>
             <span class="gal-badge gal-badge-test">14 tests passed</span>
           </div>
           <h3>Config Form</h3>
@@ -747,22 +747,22 @@ target/release/zeile plugin install ./examples/table_charts</code></pre>
           <details class="gal-details">
             <summary>Try, check or install</summary>
             <div class="gal-detail-body">
-              <p>Run the scene from a checkout to try the sample in memory. The last command installs a local copy.</p>
-              <pre><code>cargo run --release -p zeile-app -- --scene form
-target/release/zeile plugin test examples/config_form/src/config_form.mr
-target/release/zeile plugin install ./examples/config_form</code></pre>
-              <div class="gal-card-links"><a href="https://github.com/niklas-heer/zeile/tree/main/examples/config_form">Source and setup ↗</a></div>
+              <p>Run the scene from the archive to try the sample in memory. The last command installs a local copy.</p>
+              <pre><code>./zeile --scene form
+./zeile plugin test examples/config_form/src/config_form.mr
+./zeile plugin install ./examples/config_form</code></pre>
+              <div class="gal-card-links"><a href="https://github.com/niklas-heer/zeile/tree/v0.11.0/examples/config_form">Source and setup ↗</a></div>
             </div>
           </details>
         </div>
       </article>
 
-      <article id="item-worklog" class="gal-card" data-category="documents" data-perm="read" data-source="main" data-search="worklog Worklog worklog">
+      <article id="item-worklog" class="gal-card" data-category="documents" data-perm="read" data-source="examples" data-search="worklog Worklog worklog">
         <a class="gal-shot" data-lightbox href="/assets/workshop/worklog.webp"><img src="/assets/workshop/worklog.webp" width="1920" height="1200" loading="lazy" alt="Four overlapping project phases with a marker for today"></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Interactive document</span>
-            <span class="gal-badge gal-badge-repo">Build from main</span>
+            <span class="gal-badge gal-badge-repo">Included source</span>
             <span class="gal-badge gal-badge-test">14 tests passed</span>
           </div>
           <h3>Worklog</h3>
@@ -772,22 +772,22 @@ target/release/zeile plugin install ./examples/config_form</code></pre>
           <details class="gal-details">
             <summary>Try, check or install</summary>
             <div class="gal-detail-body">
-              <p>Run the scene from a checkout to try the sample in memory. The last command installs a local copy.</p>
-              <pre><code>cargo run --release -p zeile-app -- --scene worklog
-target/release/zeile plugin test examples/worklog/src/worklog.mr
-target/release/zeile plugin install ./examples/worklog</code></pre>
-              <div class="gal-card-links"><a href="https://github.com/niklas-heer/zeile/tree/main/examples/worklog">Source and setup ↗</a></div>
+              <p>Run the scene from the archive to try the sample in memory. The last command installs a local copy.</p>
+              <pre><code>./zeile --scene worklog
+./zeile plugin test examples/worklog/src/worklog.mr
+./zeile plugin install ./examples/worklog</code></pre>
+              <div class="gal-card-links"><a href="https://github.com/niklas-heer/zeile/tree/v0.11.0/examples/worklog">Source and setup ↗</a></div>
             </div>
           </details>
         </div>
       </article>
 
-      <article id="item-structural" class="gal-card" data-category="plugins" data-perm="write" data-source="v010" data-search="structural_editing motions text objects unicode emoji multi cursor selections examples/structural_editing">
+      <article id="item-structural" class="gal-card" data-category="plugins" data-perm="write" data-source="examples" data-search="structural_editing motions text objects unicode emoji multi cursor selections examples/structural_editing">
         <a class="gal-shot" data-lightbox href="/assets/v010/structural.webp"><img src="/assets/v010/structural.webp" width="1920" height="1200" loading="lazy" alt="Structural Editing key layer active in Zeile showing multi-selection motions and sidebar reference"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Plugin</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 archive</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 archive</span>
             <span class="gal-badge gal-badge-test">44/44 tests passed</span>
           </div>
           <h3>Structural Editing</h3>
@@ -808,7 +808,7 @@ target/release/zeile plugin install ./examples/worklog</code></pre>
                 <pre><code>zeile --scene structural</code></pre>
               </div>
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Local install path (bundled in v0.10.0 archive)</span>
+                <span class="gal-detail-label">Local install path (bundled in v0.11.0 archive)</span>
                 <pre><code>zeile plugin install ./examples/structural_editing</code></pre>
                 <p>Add <code>"structural_editing"</code> to <code>plugins</code> in <code>~/.config/zeile/config.mr</code>, then enter the layer with <code>:plugin-mode structural_editing</code>.</p>
               </div>
@@ -821,26 +821,26 @@ target/release/zeile plugin install ./examples/worklog</code></pre>
                 </ul>
               </div>
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <span class="gal-detail-label">Test status (verified on v0.11.0)</span>
                 <pre><code>zeile plugin test examples/structural_editing/src/structural_editing.mr --json
 # Result: 44 passed, 0 failed (includes 6 VM budget tests)</code></pre>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/tree/v0.10.0/examples/structural_editing">Source on GitHub ↗</a>
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/motions.md">Motions guide ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/tree/v0.11.0/examples/structural_editing">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/docs/motions.md">Motions guide ↗</a>
               </div>
             </div>
           </details>
         </div>
       </article>
 
-      <article id="item-editing" class="gal-card" data-category="plugins" data-perm="write" data-source="v010" data-search="editing unicode uppercase lowercase toggle case wrap sort deduplicate duplicate plugins/editing.mr">
+      <article id="item-editing" class="gal-card" data-category="plugins" data-perm="write" data-source="classic" data-search="editing unicode uppercase lowercase toggle case wrap sort deduplicate duplicate plugins/editing.mr">
         <a class="gal-shot" data-lightbox href="/assets/v08/compact.webp"><img src="/assets/v08/compact.webp" width="1920" height="1200" loading="lazy" alt="Zeile code editor supporting built-in Unicode editing commands and selections"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Plugin · replaceable tool</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
-            <span class="gal-badge gal-badge-test">22/22 tests passed</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 built-in</span>
+            <span class="gal-badge gal-badge-test">23/23 tests passed</span>
           </div>
           <h3>Editing Commands (<code>editing</code>)</h3>
           <p class="gal-card-summary">Wraps, duplicates, sorts and deduplicates selections, and runs Morrow 1.2.0 Unicode case transforms (such as <code>Straße</code> to <code>STRASSE</code>) while keeping selections intact.</p>
@@ -873,12 +873,12 @@ target/release/zeile plugin install ./examples/worklog</code></pre>
                 </ul>
               </div>
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <span class="gal-detail-label">Test status (verified on v0.11.0)</span>
                 <pre><code>zeile plugin test plugins/editing.mr --json
-# Result: 22 passed, 0 failed</code></pre>
+# Result: 23 passed, 0 failed</code></pre>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/editing.mr">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/plugins/editing.mr">Source on GitHub ↗</a>
                 <a href="/docs/#editing">Editing guide →</a>
               </div>
             </div>
@@ -886,12 +886,12 @@ target/release/zeile plugin install ./examples/worklog</code></pre>
         </div>
       </article>
 
-      <article id="item-buffers" class="gal-card" data-category="plugins" data-perm="read" data-source="v010" data-search="buffers buffer_picker switcher open files panes picker plugins/buffers.mr">
+      <article id="item-buffers" class="gal-card" data-category="plugins" data-perm="read" data-source="classic" data-search="buffers buffer_picker switcher open files panes picker plugins/buffers.mr">
         <a class="gal-shot" data-lightbox href="/assets/morrow/preview.webp"><img src="/assets/morrow/preview.webp" width="1920" height="1200" loading="lazy" alt="Morrow plugin source beside its interactive sandbox preview in Zeile"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Plugin · replaceable tool</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 built-in</span>
             <span class="gal-badge gal-badge-test">4/4 tests passed</span>
           </div>
           <h3>Buffer Switcher (<code>buffers</code>)</h3>
@@ -922,25 +922,25 @@ replacements: ["buffer_picker": "my_buffers"],</code></pre>
                 </ul>
               </div>
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <span class="gal-detail-label">Test status (verified on v0.11.0)</span>
                 <pre><code>zeile plugin test plugins/buffers.mr --json
 # Result: 4 passed, 0 failed</code></pre>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/buffers.mr">Source on GitHub ↗</a>
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/programming.md">Customize tutorial ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/plugins/buffers.mr">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/docs/programming.md">Customize tutorial ↗</a>
               </div>
             </div>
           </details>
         </div>
       </article>
 
-      <article id="item-outline" class="gal-card" data-category="plugins" data-perm="read" data-source="v010" data-search="outline symbols headings tasks jump sidebar plugins/outline.mr">
+      <article id="item-outline" class="gal-card" data-category="plugins" data-perm="read" data-source="classic" data-search="outline symbols headings tasks jump sidebar plugins/outline.mr">
         <a class="gal-shot" data-lightbox href="/assets/v010/layout.webp"><img src="/assets/v010/layout.webp" width="1920" height="1200" loading="lazy" alt="Outline plugin docked in the left sidebar listing Rust symbols and line numbers"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Plugin · replaceable tool</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 built-in</span>
             <span class="gal-badge gal-badge-test">24/24 tests passed</span>
           </div>
           <h3>Outline (<code>outline</code>)</h3>
@@ -972,24 +972,24 @@ replacements: ["outline": "my_outline"],</code></pre>
                 </ul>
               </div>
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <span class="gal-detail-label">Test status (verified on v0.11.0)</span>
                 <pre><code>zeile plugin test plugins/outline.mr --json
 # Result: 24 passed, 0 failed (includes UTF-8 property tests)</code></pre>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/outline.mr">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/plugins/outline.mr">Source on GitHub ↗</a>
               </div>
             </div>
           </details>
         </div>
       </article>
 
-      <article id="item-diagnostics" class="gal-card" data-category="plugins" data-perm="read" data-source="v010" data-search="diagnostics errors warnings lsp grouped file jump plugins/diagnostics.mr">
+      <article id="item-diagnostics" class="gal-card" data-category="plugins" data-perm="read" data-source="classic" data-search="diagnostics errors warnings lsp grouped file jump plugins/diagnostics.mr">
         <a class="gal-shot" data-lightbox href="/assets/v08/morrow.webp"><img src="/assets/v08/morrow.webp" width="1920" height="1200" loading="lazy" alt="Morrow Inspector showing diagnostics, permission checks and passing tests"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Plugin · replaceable tool</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 built-in</span>
             <span class="gal-badge gal-badge-test">8/8 tests passed</span>
           </div>
           <h3>Diagnostics (<code>diagnostics</code>)</h3>
@@ -1019,24 +1019,24 @@ replacements: ["diagnostics": "my_diagnostics"],</code></pre>
                 </ul>
               </div>
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <span class="gal-detail-label">Test status (verified on v0.11.0)</span>
                 <pre><code>zeile plugin test plugins/diagnostics.mr --json
 # Result: 8 passed, 0 failed</code></pre>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/diagnostics.mr">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/plugins/diagnostics.mr">Source on GitHub ↗</a>
               </div>
             </div>
           </details>
         </div>
       </article>
 
-      <article id="item-files" class="gal-card" data-category="plugins" data-perm="read" data-source="v010" data-search="files file_tree explorer directory folders git badges plugins/files.mr">
+      <article id="item-files" class="gal-card" data-category="plugins" data-perm="read" data-source="classic" data-search="files file_tree explorer directory folders git badges plugins/files.mr">
         <a class="gal-shot" data-lightbox href="/assets/v08/compact.webp"><img src="/assets/v08/compact.webp" width="1920" height="1200" loading="lazy" alt="Zeile workspace file view with tabs and symbol breadcrumb"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Plugin · replaceable tool</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 built-in</span>
             <span class="gal-badge gal-badge-test">17/17 tests passed</span>
           </div>
           <h3>File Tree (<code>files</code>)</h3>
@@ -1068,24 +1068,24 @@ replacements: ["file_tree": "my_files"],</code></pre>
                 </ul>
               </div>
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <span class="gal-detail-label">Test status (verified on v0.11.0)</span>
                 <pre><code>zeile plugin test plugins/files.mr --json
 # Result: 17 passed, 0 failed</code></pre>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/files.mr">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/plugins/files.mr">Source on GitHub ↗</a>
               </div>
             </div>
           </details>
         </div>
       </article>
 
-      <article id="item-plugin-manager" class="gal-card" data-category="plugins" data-perm="write" data-source="v010" data-search="plugin_manager installed plugins themes keymaps manage catalog plugins/plugin_manager.mr">
+      <article id="item-plugin-manager" class="gal-card" data-category="plugins" data-perm="write" data-source="classic" data-search="plugin_manager installed plugins themes keymaps manage catalog plugins/plugin_manager.mr">
         <a class="gal-shot" data-lightbox href="/assets/v08/morrow.webp"><img src="/assets/v08/morrow.webp" width="1920" height="1200" loading="lazy" alt="Zeile Morrow plugin inspection and approval interface"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Plugin</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 built-in</span>
             <span class="gal-badge gal-badge-test">9/9 tests passed</span>
           </div>
           <h3>Plugin Manager (<code>plugin_manager</code>)</h3>
@@ -1116,12 +1116,12 @@ zeile plugin check plugins/plugin_manager.mr</code></pre>
                 </ul>
               </div>
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <span class="gal-detail-label">Test status (verified on v0.11.0)</span>
                 <pre><code>zeile plugin test plugins/plugin_manager.mr --json
 # Result: 9 passed, 0 failed</code></pre>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/plugin_manager.mr">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/plugins/plugin_manager.mr">Source on GitHub ↗</a>
                 <a href="/docs/#plugins">Plugin guide →</a>
               </div>
             </div>
@@ -1129,12 +1129,12 @@ zeile plugin check plugins/plugin_manager.mr</code></pre>
         </div>
       </article>
 
-      <article id="item-wrapped" class="gal-card" data-category="plugins" data-perm="read" data-source="v010" data-search="wrapped stats statistics hours languages streaks read-only canvas plugins/wrapped.mr">
+      <article id="item-wrapped" class="gal-card" data-category="plugins" data-perm="read" data-source="classic" data-search="wrapped stats statistics hours languages streaks read-only canvas plugins/wrapped.mr">
         <a class="gal-shot" data-lightbox href="/assets/screens/wrapped.webp"><img src="/assets/screens/wrapped.webp" width="1920" height="1200" loading="lazy" alt="Wrapped panel showing local coding hours, lines, saves, streak and language breakdown"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Plugin · replaceable tool</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 built-in</span>
             <span class="gal-badge gal-badge-test">8/8 tests passed</span>
           </div>
           <h3>Wrapped Coding Stats (<code>wrapped</code>)</h3>
@@ -1162,24 +1162,24 @@ replacements: ["wrapped": "my_wrapped"],</code></pre>
                 </ul>
               </div>
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <span class="gal-detail-label">Test status (verified on v0.11.0)</span>
                 <pre><code>zeile plugin test plugins/wrapped.mr --json
 # Result: 8 passed, 0 failed</code></pre>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/wrapped.mr">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/plugins/wrapped.mr">Source on GitHub ↗</a>
               </div>
             </div>
           </details>
         </div>
       </article>
 
-      <article id="item-language-tools" class="gal-card" data-category="plugins" data-perm="read" data-source="main" data-search="language_tools Language Tools packing">
+      <article id="item-language-tools" class="gal-card" data-category="plugins" data-perm="read" data-source="examples" data-search="language_tools Language Tools packing">
         <a class="gal-shot" data-lightbox href="/assets/workshop/packing.webp"><img src="/assets/workshop/packing.webp" width="1920" height="1200" loading="lazy" alt="A packing list with two inline diagnostics"></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Plugin</span>
-            <span class="gal-badge gal-badge-repo">Build from main</span>
+            <span class="gal-badge gal-badge-repo">Included source</span>
             <span class="gal-badge gal-badge-test">2 tests passed</span>
           </div>
           <h3>Language Tools</h3>
@@ -1189,22 +1189,22 @@ replacements: ["wrapped": "my_wrapped"],</code></pre>
           <details class="gal-details">
             <summary>Try, check or install</summary>
             <div class="gal-detail-body">
-              <p>Run the scene from a checkout to try the sample in memory. The last command installs a local copy.</p>
-              <pre><code>cargo run --release -p zeile-app -- --scene packing
-target/release/zeile plugin test examples/language_tools/src/language_tools.mr
-target/release/zeile plugin install ./examples/language_tools</code></pre>
-              <div class="gal-card-links"><a href="https://github.com/niklas-heer/zeile/tree/main/examples/language_tools">Source and setup ↗</a></div>
+              <p>Run the scene from the archive to try the sample in memory. The last command installs a local copy.</p>
+              <pre><code>./zeile --scene packing
+./zeile plugin test examples/language_tools/src/language_tools.mr
+./zeile plugin install ./examples/language_tools</code></pre>
+              <div class="gal-card-links"><a href="https://github.com/niklas-heer/zeile/tree/v0.11.0/examples/language_tools">Source and setup ↗</a></div>
             </div>
           </details>
         </div>
       </article>
 
-      <article id="item-syntax-select" class="gal-card" data-category="plugins" data-perm="read" data-source="main" data-search="syntax_select Syntax Select syntax">
+      <article id="item-syntax-select" class="gal-card" data-category="plugins" data-perm="read" data-source="examples" data-search="syntax_select Syntax Select syntax">
         <a class="gal-shot" data-lightbox href="/assets/workshop/syntax.webp"><img src="/assets/workshop/syntax.webp" width="1920" height="1200" loading="lazy" alt="Rust source next to five selection commands"></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Plugin</span>
-            <span class="gal-badge gal-badge-repo">Build from main</span>
+            <span class="gal-badge gal-badge-repo">Included source</span>
             <span class="gal-badge gal-badge-test">7 tests passed</span>
           </div>
           <h3>Syntax Select</h3>
@@ -1214,22 +1214,22 @@ target/release/zeile plugin install ./examples/language_tools</code></pre>
           <details class="gal-details">
             <summary>Try, check or install</summary>
             <div class="gal-detail-body">
-              <p>Run the scene from a checkout to try the sample in memory. The last command installs a local copy.</p>
-              <pre><code>cargo run --release -p zeile-app -- --scene syntax
-target/release/zeile plugin test examples/syntax_select/src/syntax_select.mr
-target/release/zeile plugin install ./examples/syntax_select</code></pre>
-              <div class="gal-card-links"><a href="https://github.com/niklas-heer/zeile/tree/main/examples/syntax_select">Source and setup ↗</a></div>
+              <p>Run the scene from the archive to try the sample in memory. The last command installs a local copy.</p>
+              <pre><code>./zeile --scene syntax
+./zeile plugin test examples/syntax_select/src/syntax_select.mr
+./zeile plugin install ./examples/syntax_select</code></pre>
+              <div class="gal-card-links"><a href="https://github.com/niklas-heer/zeile/tree/v0.11.0/examples/syntax_select">Source and setup ↗</a></div>
             </div>
           </details>
         </div>
       </article>
 
-      <article id="item-git-status" class="gal-card" data-category="workflows" data-perm="write" data-source="v010" data-search="git_status git workbench stage unstage commit diff hunk branch stash plugins/git_status.mr">
+      <article id="item-git-status" class="gal-card" data-category="workflows" data-perm="write" data-source="classic" data-search="git_status git workbench stage unstage commit diff hunk branch stash plugins/git_status.mr">
         <a class="gal-shot" data-lightbox href="/assets/v08/git_workbench.webp"><img src="/assets/v08/git_workbench.webp" width="1920" height="1200" loading="lazy" alt="Git Workbench displaying individual diff hunks, word highlights and commit controls"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Workflow · replaceable tool</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 built-in</span>
             <span class="gal-badge gal-badge-test">20/20 tests passed</span>
           </div>
           <h3>Git Status &amp; Workbench (<code>git_status</code>)</h3>
@@ -1265,12 +1265,12 @@ replacements: ["git_status": "my_git"],</code></pre>
                 </ul>
               </div>
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <span class="gal-detail-label">Test status (verified on v0.11.0)</span>
                 <pre><code>zeile plugin test plugins/git_status.mr --json
 # Result: 20 passed, 0 failed</code></pre>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/git_status.mr">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/plugins/git_status.mr">Source on GitHub ↗</a>
                 <a href="/docs/#git">Git &amp; reviews guide →</a>
               </div>
             </div>
@@ -1278,12 +1278,12 @@ replacements: ["git_status": "my_git"],</code></pre>
         </div>
       </article>
 
-      <article id="item-forge-reviews" class="gal-card" data-category="workflows" data-perm="write" data-source="v010" data-search="forge_reviews pull request merge request github gitlab gitea gh glab tea ci checks review plugins/forge_reviews.mr">
+      <article id="item-forge-reviews" class="gal-card" data-category="workflows" data-perm="write" data-source="classic" data-search="forge_reviews pull request merge request github gitlab gitea gh glab tea ci checks review plugins/forge_reviews.mr">
         <a class="gal-shot" data-lightbox href="/assets/v08/reviews.webp"><img src="/assets/v08/reviews.webp" width="1920" height="1200" loading="lazy" alt="Forge Reviews panel showing pull request CI checks, comments and file diff"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Workflow · replaceable tool</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 built-in</span>
             <span class="gal-badge gal-badge-test">39/39 tests passed</span>
           </div>
           <h3>Forge PR &amp; MR Reviews (<code>forge_reviews</code>)</h3>
@@ -1319,12 +1319,12 @@ replacements: ["forge_reviews": "my_reviews"],</code></pre>
                 </ul>
               </div>
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <span class="gal-detail-label">Test status (verified on v0.11.0)</span>
                 <pre><code>zeile plugin test plugins/forge_reviews.mr --json
 # Result: 39 passed, 0 failed (includes 100-PR fuel budget test)</code></pre>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/forge_reviews.mr">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/plugins/forge_reviews.mr">Source on GitHub ↗</a>
                 <a href="/docs/#git">Review workflow guide →</a>
               </div>
             </div>
@@ -1332,12 +1332,12 @@ replacements: ["forge_reviews": "my_reviews"],</code></pre>
         </div>
       </article>
 
-      <article id="item-agent-studio" class="gal-card" data-category="workflows" data-perm="write" data-source="v010" data-search="agent_studio agent compare threads claude codex ollama worktree providers plugins/agent_studio.mr">
+      <article id="item-agent-studio" class="gal-card" data-category="workflows" data-perm="write" data-source="classic" data-search="agent_studio agent compare threads claude codex ollama worktree providers plugins/agent_studio.mr">
         <a class="gal-shot" data-lightbox href="/assets/v08/compare.webp"><img src="/assets/v08/compare.webp" width="1920" height="1200" loading="lazy" alt="Agent Studio comparing two coding-agent threads side by side with replies and changed files"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Workflow · replaceable tool</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 built-in</span>
             <span class="gal-badge gal-badge-test">34/34 tests passed</span>
           </div>
           <h3>Agent Studio &amp; Compare (<code>agent_studio</code>)</h3>
@@ -1371,12 +1371,12 @@ agent_command: ["claude", "-p"],</code></pre>
                 </ul>
               </div>
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <span class="gal-detail-label">Test status (verified on v0.11.0)</span>
                 <pre><code>zeile plugin test plugins/agent_studio.mr --json
 # Result: 34 passed, 0 failed</code></pre>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/agent_studio.mr">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/plugins/agent_studio.mr">Source on GitHub ↗</a>
                 <a href="/docs/#agents">Compare agents guide →</a>
               </div>
             </div>
@@ -1384,12 +1384,12 @@ agent_command: ["claude", "-p"],</code></pre>
         </div>
       </article>
 
-      <article id="item-org-mode" class="gal-card" data-category="workflows" data-perm="write" data-source="v010" data-search="org_mode org agenda todo deadline schedule checkboxes folding outline plugins/org_mode.mr">
+      <article id="item-org-mode" class="gal-card" data-category="workflows" data-perm="write" data-source="classic" data-search="org_mode org agenda todo deadline schedule checkboxes folding outline plugins/org_mode.mr">
         <a class="gal-shot" data-lightbox href="/assets/v08/org.webp"><img src="/assets/v08/org.webp" width="1920" height="1200" loading="lazy" alt="Org outline and project agenda shown side by side in Zeile"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Workflow · replaceable tool</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 built-in</span>
             <span class="gal-badge gal-badge-test">27/27 tests passed</span>
           </div>
           <h3>Org Mode &amp; Agenda (<code>org_mode</code>)</h3>
@@ -1423,12 +1423,12 @@ agent_command: ["claude", "-p"],</code></pre>
                 </ul>
               </div>
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <span class="gal-detail-label">Test status (verified on v0.11.0)</span>
                 <pre><code>zeile plugin test plugins/org_mode.mr --json
 # Result: 27 passed, 0 failed</code></pre>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/org_mode.mr">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/plugins/org_mode.mr">Source on GitHub ↗</a>
                 <a href="/docs/#planning">Planning &amp; Org guide →</a>
               </div>
             </div>
@@ -1436,12 +1436,12 @@ agent_command: ["claude", "-p"],</code></pre>
         </div>
       </article>
 
-      <article id="item-vault-graph" class="gal-card" data-category="workflows" data-perm="read" data-source="v010" data-search="vault_graph backlinks wikilinks tags orphan notes knowledge graph plugins/vault_graph.mr">
+      <article id="item-vault-graph" class="gal-card" data-category="workflows" data-perm="read" data-source="classic" data-search="vault_graph backlinks wikilinks tags orphan notes knowledge graph plugins/vault_graph.mr">
         <a class="gal-shot" data-lightbox href="/assets/v08/graph.webp"><img src="/assets/v08/graph.webp" width="1920" height="1200" loading="lazy" alt="Knowledge graph showing linked Markdown notes, backlinks and topic clusters"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Workflow · replaceable tool</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 built-in</span>
             <span class="gal-badge gal-badge-test">12/12 tests passed</span>
           </div>
           <h3>Vault Graph &amp; Backlinks (<code>vault_graph</code>)</h3>
@@ -1473,12 +1473,12 @@ replacements: ["vault_graph": "my_graph"],</code></pre>
                 </ul>
               </div>
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <span class="gal-detail-label">Test status (verified on v0.11.0)</span>
                 <pre><code>zeile plugin test plugins/vault_graph.mr --json
 # Result: 12 passed, 0 failed</code></pre>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/vault_graph.mr">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/plugins/vault_graph.mr">Source on GitHub ↗</a>
                 <a href="/docs/#planning">Notes &amp; graph guide →</a>
               </div>
             </div>
@@ -1486,12 +1486,12 @@ replacements: ["vault_graph": "my_graph"],</code></pre>
         </div>
       </article>
 
-      <article id="item-terminal-panel" class="gal-card" data-category="workflows" data-perm="write" data-source="v010" data-search="terminal_panel drawer shell errors clickable test failure textprompt run plugins/terminal_panel.mr">
+      <article id="item-terminal-panel" class="gal-card" data-category="workflows" data-perm="write" data-source="classic" data-search="terminal_panel drawer shell errors clickable test failure textprompt run plugins/terminal_panel.mr">
         <a class="gal-shot" data-lightbox href="/assets/v08/terminal.webp"><img src="/assets/v08/terminal.webp" width="1920" height="1200" loading="lazy" alt="Zeile terminal drawer showing test failures with clickable file and line links"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Workflow · replaceable tool</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 built-in</span>
             <span class="gal-badge gal-badge-test">14/14 tests passed</span>
           </div>
           <h3>Terminal Panel (<code>terminal_panel</code>)</h3>
@@ -1523,12 +1523,12 @@ replacements: ["terminal_panel": "my_terminal"],</code></pre>
                 </ul>
               </div>
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <span class="gal-detail-label">Test status (verified on v0.11.0)</span>
                 <pre><code>zeile plugin test plugins/terminal_panel.mr --json
 # Result: 14 passed, 0 failed</code></pre>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/terminal_panel.mr">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/plugins/terminal_panel.mr">Source on GitHub ↗</a>
                 <a href="/docs/#editing">Terminal guide →</a>
               </div>
             </div>
@@ -1536,12 +1536,12 @@ replacements: ["terminal_panel": "my_terminal"],</code></pre>
         </div>
       </article>
 
-      <article id="item-projects" class="gal-card" data-category="workflows" data-perm="write" data-source="v010" data-search="projects project_picker switcher workspace branches checkouts plugins/projects.mr">
+      <article id="item-projects" class="gal-card" data-category="workflows" data-perm="write" data-source="classic" data-search="projects project_picker switcher workspace branches checkouts plugins/projects.mr">
         <a class="gal-shot" data-lightbox href="/assets/v08/start.webp"><img src="/assets/v08/start.webp" width="1920" height="1200" loading="lazy" alt="Zeile Start Page and project workspace switcher"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Workflow · replaceable tool</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 built-in</span>
             <span class="gal-badge gal-badge-test">8/8 tests passed</span>
           </div>
           <h3>Project Switcher (<code>projects</code>)</h3>
@@ -1573,12 +1573,12 @@ replacements: ["project_picker": "my_projects"],</code></pre>
                 </ul>
               </div>
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Test status (verified on v0.10.0)</span>
+                <span class="gal-detail-label">Test status (verified on v0.11.0)</span>
                 <pre><code>zeile plugin test plugins/projects.mr --json
 # Result: 8 passed, 0 failed</code></pre>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/projects.mr">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/plugins/projects.mr">Source on GitHub ↗</a>
               </div>
             </div>
           </details>
@@ -1587,12 +1587,12 @@ replacements: ["project_picker": "my_projects"],</code></pre>
 
       <!-- ==================== THEMES (4) ==================== -->
 
-      <article id="item-builtin-themes" class="gal-card" data-category="themes" data-perm="pure" data-source="v010" data-search="themes catppuccin tokyo night kanagawa gruvbox rose pine everforest solarized github ayu one flexoki nightfox nord dracula monokai oxocarbon vesper poimandres synthwave omarchy">
+      <article id="item-builtin-themes" class="gal-card" data-category="themes" data-perm="pure" data-source="classic" data-search="themes catppuccin tokyo night kanagawa gruvbox rose pine everforest solarized github ayu one flexoki nightfox nord dracula monokai oxocarbon vesper poimandres synthwave omarchy">
         <a class="gal-shot" data-lightbox href="/assets/screens/themes.webp"><img src="/assets/screens/themes.webp" width="1920" height="1200" loading="lazy" alt="Zeile Theme Picker showing 42 built-in dark and light themes with live code previews"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Themes · 20 families</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 built-in</span>
             <span class="gal-badge gal-badge-test">42 verified IDs</span>
           </div>
           <h3>42 Built-in Themes &amp; Omarchy Sync</h3>
@@ -1626,7 +1626,7 @@ theme: "tokyo-night",</code></pre>
               </div>
               <div class="gal-detail-block">
                 <span class="gal-detail-label">Verification</span>
-                <p>Verified via <code>zeile theme list --json</code> on v0.10.0 (42 built-in palettes across 20 families plus live Omarchy theme slot when present).</p>
+                <p>Verified via <code>zeile theme list --json</code> on v0.11.0 (42 built-in palettes across 20 families plus live Omarchy theme slot when present).</p>
               </div>
               <div class="gal-card-links">
                 <a href="/docs/#configuration">Settings &amp; themes guide →</a>
@@ -1636,12 +1636,12 @@ theme: "tokyo-night",</code></pre>
         </div>
       </article>
 
-      <article id="item-zeile-light" class="gal-card" data-category="themes" data-perm="pure" data-source="v010" data-search="zeile light theme daylight bright high contrast built-in">
+      <article id="item-zeile-light" class="gal-card" data-category="themes" data-perm="pure" data-source="classic" data-search="zeile light theme daylight bright high contrast built-in">
         <a class="gal-shot" data-lightbox href="/assets/v08/light.webp"><img src="/assets/v08/light.webp" width="1920" height="1200" loading="lazy" alt="Rust source code displayed in the built-in Zeile Light theme"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Theme · light</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 built-in</span>
             <span class="gal-badge gal-badge-test">Built-in palette</span>
           </div>
           <h3>Zeile Light (<code>zeile-light</code>)</h3>
@@ -1674,7 +1674,7 @@ theme: "tokyo-night",</code></pre>
         </div>
       </article>
 
-      <article id="item-amber-slate" class="gal-card" data-category="themes" data-perm="pure" data-source="main" data-search="amber-slate amber slate computed theme morrow mix contrast property tests presets/theme_amber_slate.mr">
+      <article id="item-amber-slate" class="gal-card" data-category="themes" data-perm="pure" data-source="examples" data-search="amber-slate amber slate computed theme morrow mix contrast property tests presets/theme_amber_slate.mr">
         <div class="gal-specimen gal-specimen-amber-slate" role="img" aria-label="Amber Slate theme palette specimen with #14181d background, #dde3ea foreground and #f5a623 amber accent">
           <div class="gal-spec-top"><span>presets/theme_amber_slate.mr</span><span>amber-slate · dark</span></div>
           <div class="gal-spec-code">const SLATE = "#14181d"
@@ -1693,7 +1693,7 @@ bg_elevated: mix(SLATE, INK, 6)</div>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Theme · Morrow preset</span>
-            <span class="gal-badge gal-badge-repo">Repo / main</span>
+            <span class="gal-badge gal-badge-repo">Included source</span>
             <span class="gal-badge gal-badge-test">9/9 tests passed</span>
           </div>
           <h3>Amber Slate (<code>amber-slate</code>)</h3>
@@ -1709,11 +1709,11 @@ bg_elevated: mix(SLATE, INK, 6)</div>
             <summary>Install path, permissions &amp; tests</summary>
             <div class="gal-detail-body">
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Local install path (from Git repo; not unpacked in v0.10.0 archive)</span>
+                <span class="gal-detail-label">Local install path (from the archive)</span>
                 <pre><code>mkdir -p ~/.config/zeile/themes
 cp presets/theme_amber_slate.mr ~/.config/zeile/themes/amber-slate.mr
 # Then set theme: "amber-slate" in ~/.config/zeile/config.mr</code></pre>
-                <p>Works on Zeile 0.10.0 once copied from the repository into your local themes folder.</p>
+                <p>Works on Zeile 0.11.0 once copied from the archive into your local themes folder.</p>
               </div>
               <div class="gal-detail-block">
                 <span class="gal-detail-label">Permissions</span>
@@ -1727,15 +1727,15 @@ cp presets/theme_amber_slate.mr ~/.config/zeile/themes/amber-slate.mr
 # Result: 9 passed, 0 failed (includes 3 property tests)</code></pre>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/presets/theme_amber_slate.mr">Source on GitHub ↗</a>
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/presets/README.md">Presets guide ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/presets/theme_amber_slate.mr">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/presets/README.md">Presets guide ↗</a>
               </div>
             </div>
           </details>
         </div>
       </article>
 
-      <article id="item-amber-studio" class="gal-card" data-category="themes" data-perm="pure" data-source="main" data-search="amber-studio amber studio warm dark theme template starter presets/theme_example.mr zeile init theme">
+      <article id="item-amber-studio" class="gal-card" data-category="themes" data-perm="pure" data-source="examples" data-search="amber-studio amber studio warm dark theme template starter presets/theme_example.mr zeile init theme">
         <div class="gal-specimen gal-specimen-amber-studio" role="img" aria-label="Amber Studio theme palette specimen with #16130f background, #f2e6d4 foreground and #ffb454 amber accent">
           <div class="gal-spec-top"><span>presets/theme_example.mr</span><span>amber-studio · dark</span></div>
           <div class="gal-spec-code">editor.ThemeDef(
@@ -1754,7 +1754,7 @@ cp presets/theme_amber_slate.mr ~/.config/zeile/themes/amber-slate.mr
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Theme · Morrow preset</span>
-            <span class="gal-badge gal-badge-repo">Repo / main</span>
+            <span class="gal-badge gal-badge-repo">Included source</span>
             <span class="gal-badge gal-badge-test">4/4 tests passed</span>
           </div>
           <h3>Amber Studio (<code>amber-studio</code>)</h3>
@@ -1770,10 +1770,10 @@ cp presets/theme_amber_slate.mr ~/.config/zeile/themes/amber-slate.mr
             <summary>Install path, permissions &amp; tests</summary>
             <div class="gal-detail-body">
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Local install path (from Git repo; or scaffold your own in v0.10.0)</span>
+                <span class="gal-detail-label">Local install path (from the archive)</span>
                 <pre><code>mkdir -p ~/.config/zeile/themes
 cp presets/theme_example.mr ~/.config/zeile/themes/amber-studio.mr
-# Or scaffold a new theme project in v0.10.0:
+# Or scaffold a new theme project in v0.11.0:
 zeile init theme my-palette</code></pre>
               </div>
               <div class="gal-detail-block">
@@ -1788,15 +1788,15 @@ zeile init theme my-palette</code></pre>
 # Result: 4 passed, 0 failed</code></pre>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/presets/theme_example.mr">Source on GitHub ↗</a>
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/presets/README.md">Presets guide ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/presets/theme_example.mr">Source on GitHub ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/presets/README.md">Presets guide ↗</a>
               </div>
             </div>
           </details>
         </div>
       </article>
 
-      <article id="item-studio-neon" class="gal-card" data-category="themes" data-perm="pure" data-source="main" data-search="studio-neon studio neon violet dark theme morrow preset main-only presets/environments/studio/themes/studio-neon.mr">
+      <article id="item-studio-neon" class="gal-card" data-category="themes" data-perm="pure" data-source="examples" data-search="studio-neon studio neon violet dark theme morrow preset bundled presets/environments/studio/themes/studio-neon.mr">
         <div class="gal-specimen gal-specimen-studio-neon" role="img" aria-label="Studio Neon theme palette specimen with #14111f violet night background, #ece6ff text and #ff5fd2 pink accent">
           <div class="gal-spec-top"><span>presets/environments/studio/themes/studio-neon.mr</span><span>studio-neon · dark</span></div>
           <div class="gal-spec-code">editor.ThemeDef(
@@ -1816,11 +1816,11 @@ zeile init theme my-palette</code></pre>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Theme · Morrow preset</span>
-            <span class="gal-badge gal-badge-repo">main-only</span>
+            <span class="gal-badge gal-badge-repo">Included source</span>
             <span class="gal-badge gal-badge-test">Pure ThemeDef</span>
           </div>
           <h3>Studio Neon (<code>studio-neon</code>)</h3>
-          <p class="gal-card-summary">Deep violet night palette with bright pink and cyan accents, bundled inside the <code>main</code>-only Studio environment preset.</p>
+          <p class="gal-card-summary">Deep violet night palette with bright pink and cyan accents, bundled inside the Studio environment preset.</p>
           <div class="gal-perms" aria-label="Permissions">
             <span class="gal-perm gal-perm-pure">Pure / no editor access</span>
           </div>
@@ -1832,7 +1832,7 @@ zeile init theme my-palette</code></pre>
             <summary>Install path, permissions &amp; tests</summary>
             <div class="gal-detail-body">
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Local install path (from main checkout)</span>
+                <span class="gal-detail-label">Local install path (from the archive)</span>
                 <pre><code>mkdir -p ~/.config/zeile/themes
 cp presets/environments/studio/themes/studio-neon.mr ~/.config/zeile/themes/
 # Set theme: "studio-neon" in ~/.config/zeile/config.mr</code></pre>
@@ -1844,14 +1844,14 @@ cp presets/environments/studio/themes/studio-neon.mr ~/.config/zeile/themes/
                 </ul>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/main/presets/environments/studio/themes/studio-neon.mr">Source on main ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/presets/environments/studio/themes/studio-neon.mr">Source ↗</a>
               </div>
             </div>
           </details>
         </div>
       </article>
 
-      <article id="item-paper-ink" class="gal-card" data-category="themes" data-perm="pure" data-source="main" data-search="paper-ink paper ink warm light reading writing theme morrow preset main-only presets/environments/writer/themes/paper-ink.mr">
+      <article id="item-paper-ink" class="gal-card" data-category="themes" data-perm="pure" data-source="examples" data-search="paper-ink paper ink warm light reading writing theme morrow preset bundled presets/environments/writer/themes/paper-ink.mr">
         <div class="gal-specimen gal-specimen-paper-ink" role="img" aria-label="Paper Ink light theme palette specimen with #f7f3ea off-white paper background, #2f2a24 ink text and #9a4f2c accent">
           <div class="gal-spec-top"><span>presets/environments/writer/themes/paper-ink.mr</span><span>paper-ink · light</span></div>
           <div class="gal-spec-code">editor.ThemeDef(
@@ -1871,11 +1871,11 @@ cp presets/environments/studio/themes/studio-neon.mr ~/.config/zeile/themes/
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Theme · light preset</span>
-            <span class="gal-badge gal-badge-repo">main-only</span>
+            <span class="gal-badge gal-badge-repo">Included source</span>
             <span class="gal-badge gal-badge-test">Pure ThemeDef</span>
           </div>
           <h3>Paper Ink (<code>paper-ink</code>)</h3>
-          <p class="gal-card-summary">Warm off-white paper surface with soft dark ink designed for long-form prose and reading, bundled inside the <code>main</code>-only Writer environment.</p>
+          <p class="gal-card-summary">Warm off-white paper surface with soft dark ink designed for long-form prose and reading, bundled inside the Writer environment.</p>
           <div class="gal-perms" aria-label="Permissions">
             <span class="gal-perm gal-perm-pure">Pure / no editor access</span>
           </div>
@@ -1887,7 +1887,7 @@ cp presets/environments/studio/themes/studio-neon.mr ~/.config/zeile/themes/
             <summary>Install path, permissions &amp; tests</summary>
             <div class="gal-detail-body">
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Local install path (from main checkout)</span>
+                <span class="gal-detail-label">Local install path (from the archive)</span>
                 <pre><code>mkdir -p ~/.config/zeile/themes
 cp presets/environments/writer/themes/paper-ink.mr ~/.config/zeile/themes/
 # Set theme: "paper-ink" in ~/.config/zeile/config.mr</code></pre>
@@ -1899,7 +1899,7 @@ cp presets/environments/writer/themes/paper-ink.mr ~/.config/zeile/themes/
                 </ul>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/main/presets/environments/writer/themes/paper-ink.mr">Source on main ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/presets/environments/writer/themes/paper-ink.mr">Source ↗</a>
               </div>
             </div>
           </details>
@@ -1908,12 +1908,12 @@ cp presets/environments/writer/themes/paper-ink.mr ~/.config/zeile/themes/
 
       <!-- ==================== ENVIRONMENTS (9) ==================== -->
 
-      <article id="item-window-layout" class="gal-card" data-category="environments" data-perm="pure" data-source="v010" data-search="window layout editorlayout sidebar left bottom tabs toolbar status startup panel config.mr">
+      <article id="item-window-layout" class="gal-card" data-category="environments" data-perm="pure" data-source="classic" data-search="window layout editorlayout sidebar left bottom tabs toolbar status startup panel config.mr">
         <a class="gal-shot" data-lightbox href="/assets/v010/layout.webp"><img src="/assets/v010/layout.webp" width="1920" height="1200" loading="lazy" alt="Zeile window layout with a left outline sidebar, top status bar and bottom tabs"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Environment</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 built-in</span>
             <span class="gal-badge gal-badge-test">Workspace suite</span>
           </div>
           <h3>Window Layout (<code>EditorLayout</code>)</h3>
@@ -1950,19 +1950,19 @@ cp presets/environments/writer/themes/paper-ink.mr ~/.config/zeile/themes/
                 </ul>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/layout.md">Layout guide ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/docs/layout.md">Layout guide ↗</a>
               </div>
             </div>
           </details>
         </div>
       </article>
 
-      <article id="item-keymap-homes" class="gal-card" data-category="environments" data-perm="pure" data-source="v010" data-search="keymap homes helix neovim emacs doom vscode zed shortcuts presets keybindings">
+      <article id="item-keymap-homes" class="gal-card" data-category="environments" data-perm="pure" data-source="classic" data-search="keymap homes helix neovim emacs doom vscode zed shortcuts presets keybindings">
         <a class="gal-shot" data-lightbox href="/assets/v08/start.webp"><img src="/assets/v08/start.webp" width="1920" height="1200" loading="lazy" alt="Zeile Start Page with six keymap homes: Helix, Neovim, Emacs, Doom Emacs, VS Code and Zed"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Environment · 6 homes</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 built-in</span>
             <span class="gal-badge gal-badge-test">23/23 tests passed</span>
           </div>
           <h3>Six Keymap Homes</h3>
@@ -1983,7 +1983,7 @@ cp presets/environments/writer/themes/paper-ink.mr ~/.config/zeile/themes/
 :keymap neovim
 # Or persist in ~/.config/zeile/config.mr:
 keymap: "vscode",</code></pre>
-                <p>Compiled into v0.10.0. Readable Morrow sources live in <code>presets/keymap_*.mr</code> in the Git repository (Helix 14, Neovim 37, Emacs 42, Doom 43, VS Code 50, Zed 54 bindings).</p>
+                <p>Compiled into v0.11.0. Readable Morrow sources live in <code>presets/keymap_*.mr</code> in the Git repository (Helix 14, Neovim 37, Emacs 42, Doom 43, VS Code 50, Zed 54 bindings).</p>
               </div>
               <div class="gal-detail-block">
                 <span class="gal-detail-label">Permissions</span>
@@ -1997,7 +1997,7 @@ keymap: "vscode",</code></pre>
 # 23/23 Morrow tests passing across all 6 keymap presets</code></pre>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/tree/v0.10.0/presets">Keymap sources ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/tree/v0.11.0/presets">Keymap sources ↗</a>
                 <a href="/docs/#editing">Keymaps guide →</a>
               </div>
             </div>
@@ -2005,12 +2005,12 @@ keymap: "vscode",</code></pre>
         </div>
       </article>
 
-      <article id="item-config-studio" class="gal-card" data-category="environments" data-perm="pure" data-source="v010" data-search="config studio settings font ligatures default_config.mr config.mr range contracts">
+      <article id="item-config-studio" class="gal-card" data-category="environments" data-perm="pure" data-source="classic" data-search="config studio settings font ligatures default_config.mr config.mr range contracts">
         <a class="gal-shot" data-lightbox href="/assets/v08/settings.webp"><img src="/assets/v08/settings.webp" width="1920" height="1200" loading="lazy" alt="Zeile Settings and Config Studio showing font search, text size and ligature previews"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Environment</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 built-in</span>
             <span class="gal-badge gal-badge-test">3/3 tests passed</span>
           </div>
           <h3>Config Studio &amp; Pure <code>config.mr</code></h3>
@@ -2043,7 +2043,7 @@ keymap: "vscode",</code></pre>
 # plugins/default_config.mr: 3 passed, 0 failed</code></pre>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/plugins/default_config.mr">default_config.mr ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/plugins/default_config.mr">default_config.mr ↗</a>
                 <a href="/docs/#configuration">Settings guide →</a>
               </div>
             </div>
@@ -2051,12 +2051,12 @@ keymap: "vscode",</code></pre>
         </div>
       </article>
 
-      <article id="item-shared-modules" class="gal-card" data-category="environments" data-perm="pure" data-source="v010" data-search="shared modules import shared compact zen chrome modules folder ~/.config/zeile/modules">
+      <article id="item-shared-modules" class="gal-card" data-category="environments" data-perm="pure" data-source="classic" data-search="shared modules import shared compact zen chrome modules folder ~/.config/zeile/modules">
         <a class="gal-shot" data-lightbox href="/assets/v08/compact.webp"><img src="/assets/v08/compact.webp" width="1920" height="1200" loading="lazy" alt="Compact chrome view in Zeile with active symbol beside tabs"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Environment</span>
-            <span class="gal-badge gal-badge-v010">v0.10.0 built-in</span>
+            <span class="gal-badge gal-badge-v010">v0.11.0 built-in</span>
             <span class="gal-badge gal-badge-test">Workspace suite</span>
           </div>
           <h3>Shared Modules &amp; Compact / Zen Modes</h3>
@@ -2072,7 +2072,7 @@ keymap: "vscode",</code></pre>
             <summary>Install path, permissions &amp; tests</summary>
             <div class="gal-detail-body">
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Local module path (v0.10.0)</span>
+                <span class="gal-detail-label">Local module path (v0.11.0)</span>
                 <pre><code>mkdir -p ~/.config/zeile/modules
 # Save helpers to ~/.config/zeile/modules/helpers.mr
 # Then in a plugin or config.mr:
@@ -2086,19 +2086,19 @@ import shared.helpers</code></pre>
                 </ul>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/modules.md">Shared modules guide ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/docs/modules.md">Shared modules guide ↗</a>
                 <a href="/docs/#editing">Compact &amp; Zen guide →</a>
               </div>
             </div>
           </details>
         </div>
       </article>
-      <article id="item-env-engineer" class="gal-card" data-category="environments" data-perm="write" data-source="main" data-search="engineer environment preset helix tokyo-night structural_editing diagnostics dev_stats zeile env main-only presets/environments/engineer">
+      <article id="item-env-engineer" class="gal-card" data-category="environments" data-perm="write" data-source="examples" data-search="engineer environment preset helix tokyo-night structural_editing diagnostics dev_stats zeile env bundled presets/environments/engineer">
         <a class="gal-shot" data-lightbox href="/assets/v010/structural.webp"><img src="/assets/v010/structural.webp" width="1920" height="1200" loading="lazy" alt="Zeile code workbench with Structural Editing and keyboard-first tooling"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Environment preset</span>
-            <span class="gal-badge gal-badge-repo">main-only (unreleased)</span>
+            <span class="gal-badge gal-badge-repo">Included source</span>
             <span class="gal-badge gal-badge-test">Pure config.mr</span>
           </div>
           <h3>Engineer Environment</h3>
@@ -2113,10 +2113,10 @@ import shared.helpers</code></pre>
             <summary>Install path, permissions &amp; tests</summary>
             <div class="gal-detail-body">
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Try in a separate profile on main</span>
+                <span class="gal-detail-label">Try in a separate profile</span>
                 <pre><code>zeile env preview engineer
 zeile env launch engineer</code></pre>
-                <p>Source path: <code>presets/environments/engineer/config.mr</code>. <code>zeile env</code> commands and <code>.zeile-env.json</code> bundles are unreleased <code>main</code>-only features.</p>
+                <p>Source path: <code>presets/environments/engineer/config.mr</code>.</p>
               </div>
               <div class="gal-detail-block">
                 <span class="gal-detail-label">Permissions &amp; isolation</span>
@@ -2126,20 +2126,20 @@ zeile env launch engineer</code></pre>
                 </ul>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/main/docs/environments.md#keep-an-environment">Switch and roll back ↗</a>
-                <a href="https://github.com/niklas-heer/zeile/tree/main/presets/environments/engineer">Source on main ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/docs/environments.md#keep-an-environment">Switch and roll back ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/tree/v0.11.0/presets/environments/engineer">Source ↗</a>
               </div>
             </div>
           </details>
         </div>
       </article>
 
-      <article id="item-env-minimal" class="gal-card" data-category="environments" data-perm="pure" data-source="main" data-search="minimal environment preset neovim nord hidden toolbar tabs breadcrumb minimal_chrome zeile env main-only presets/environments/minimal">
+      <article id="item-env-minimal" class="gal-card" data-category="environments" data-perm="pure" data-source="examples" data-search="minimal environment preset neovim nord hidden toolbar tabs breadcrumb minimal_chrome zeile env bundled presets/environments/minimal">
         <a class="gal-shot" data-lightbox href="/assets/v08/compact.webp"><img src="/assets/v08/compact.webp" width="1920" height="1200" loading="lazy" alt="Minimal distraction-free Zeile editor view"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Environment preset</span>
-            <span class="gal-badge gal-badge-repo">main-only (unreleased)</span>
+            <span class="gal-badge gal-badge-repo">Included source</span>
             <span class="gal-badge gal-badge-test">Pure config.mr</span>
           </div>
           <h3>Minimal Environment</h3>
@@ -2154,7 +2154,7 @@ zeile env launch engineer</code></pre>
             <summary>Install path, permissions &amp; tests</summary>
             <div class="gal-detail-body">
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Try in a separate profile on main</span>
+                <span class="gal-detail-label">Try in a separate profile</span>
                 <pre><code>zeile env preview minimal
 zeile env launch minimal</code></pre>
                 <p>Source path: <code>presets/environments/minimal/config.mr</code>.</p>
@@ -2166,20 +2166,20 @@ zeile env launch minimal</code></pre>
                 </ul>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/main/docs/environments.md#keep-an-environment">Switch and roll back ↗</a>
-                <a href="https://github.com/niklas-heer/zeile/tree/main/presets/environments/minimal">Source on main ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/docs/environments.md#keep-an-environment">Switch and roll back ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/tree/v0.11.0/presets/environments/minimal">Source ↗</a>
               </div>
             </div>
           </details>
         </div>
       </article>
 
-      <article id="item-env-research" class="gal-card" data-category="environments" data-perm="write" data-source="main" data-search="research environment preset emacs flexoki-light vault_graph org_mode task_board shared module research_keys zeile env main-only presets/environments/research">
+      <article id="item-env-research" class="gal-card" data-category="environments" data-perm="write" data-source="examples" data-search="research environment preset emacs flexoki-light vault_graph org_mode task_board shared module research_keys zeile env bundled presets/environments/research">
         <a class="gal-shot" data-lightbox href="/assets/v08/graph.webp"><img src="/assets/v08/graph.webp" width="1920" height="1200" loading="lazy" alt="Zeile knowledge graph and linked Markdown research workspace"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Environment preset</span>
-            <span class="gal-badge gal-badge-repo">main-only (unreleased)</span>
+            <span class="gal-badge gal-badge-repo">Included source</span>
             <span class="gal-badge gal-badge-test">Pure config + module</span>
           </div>
           <h3>Research Environment</h3>
@@ -2194,7 +2194,7 @@ zeile env launch minimal</code></pre>
             <summary>Install path, permissions &amp; tests</summary>
             <div class="gal-detail-body">
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Try in a separate profile on main</span>
+                <span class="gal-detail-label">Try in a separate profile</span>
                 <pre><code>zeile env preview research
 zeile env launch research</code></pre>
                 <p>Source path: <code>presets/environments/research/</code>.</p>
@@ -2207,24 +2207,24 @@ zeile env launch research</code></pre>
                 </ul>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/main/docs/environments.md#keep-an-environment">Switch and roll back ↗</a>
-                <a href="https://github.com/niklas-heer/zeile/tree/main/presets/environments/research">Source on main ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/docs/environments.md#keep-an-environment">Switch and roll back ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/tree/v0.11.0/presets/environments/research">Source ↗</a>
               </div>
             </div>
           </details>
         </div>
       </article>
 
-      <article id="item-env-studio" class="gal-card" data-category="environments" data-perm="pure" data-source="main" data-search="studio environment preset zed studio-neon drawing bottom dock sidebar zeile env main-only presets/environments/studio">
+      <article id="item-env-studio" class="gal-card" data-category="environments" data-perm="pure" data-source="examples" data-search="studio environment preset zed studio-neon drawing bottom dock sidebar zeile env bundled presets/environments/studio">
         <a class="gal-shot" data-lightbox href="/assets/v010/drawing.webp"><img src="/assets/v010/drawing.webp" width="1920" height="1200" loading="lazy" alt="Zeile vector drawing canvas used in the Studio environment"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Environment preset</span>
-            <span class="gal-badge gal-badge-repo">main-only (unreleased)</span>
+            <span class="gal-badge gal-badge-repo">Included source</span>
             <span class="gal-badge gal-badge-test">Pure config + theme</span>
           </div>
           <h3>Studio Environment</h3>
-          <p class="gal-card-summary">Creative coding workspace: Zed keys, custom <code>studio-neon</code> theme, gliding caret and the <code>drawing</code> plugin docked in a bottom strip (<code>SidebarSide::Bottom</code>, <code>main</code>-only docking).</p>
+          <p class="gal-card-summary">Creative coding workspace: Zed keys, custom <code>studio-neon</code> theme, gliding caret and the <code>drawing</code> plugin docked in a bottom strip (<code>SidebarSide::Bottom</code>, docking).</p>
           <div class="gal-perms" aria-label="Permissions">
             <span class="gal-perm gal-perm-pure">Pure config + theme</span>
           </div>
@@ -2236,10 +2236,10 @@ zeile env launch research</code></pre>
             <summary>Install path, permissions &amp; tests</summary>
             <div class="gal-detail-body">
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Try in a separate profile on main</span>
+                <span class="gal-detail-label">Try in a separate profile</span>
                 <pre><code>zeile env preview studio
 zeile env launch studio</code></pre>
-                <p>Source path: <code>presets/environments/studio/</code>. Uses <code>SidebarSide::Bottom</code> docking which is unreleased on <code>main</code>.</p>
+                <p>Source path: <code>presets/environments/studio/</code>. Uses <code>SidebarSide::Bottom</code> docking.</p>
               </div>
               <div class="gal-detail-block">
                 <span class="gal-detail-label">Permissions</span>
@@ -2248,20 +2248,20 @@ zeile env launch studio</code></pre>
                 </ul>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/main/docs/environments.md#keep-an-environment">Switch and roll back ↗</a>
-                <a href="https://github.com/niklas-heer/zeile/tree/main/presets/environments/studio">Source on main ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/docs/environments.md#keep-an-environment">Switch and roll back ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/tree/v0.11.0/presets/environments/studio">Source ↗</a>
               </div>
             </div>
           </details>
         </div>
       </article>
 
-      <article id="item-env-writer" class="gal-card" data-category="environments" data-perm="write" data-source="main" data-search="writer environment preset vscode paper-ink prose pulse outline zen_width zeile env main-only presets/environments/writer">
+      <article id="item-env-writer" class="gal-card" data-category="environments" data-perm="write" data-source="examples" data-search="writer environment preset vscode paper-ink prose pulse outline zen_width zeile env bundled presets/environments/writer">
         <a class="gal-shot" data-lightbox href="/assets/v08/light.webp"><img src="/assets/v08/light.webp" width="1920" height="1200" loading="lazy" alt="Calm light reading and writing layout in Zeile"><span class="gal-shot-zoom" aria-hidden="true">Zoom</span></a>
         <div class="gal-card-body">
           <div class="gal-badges">
             <span class="gal-badge">Environment preset</span>
-            <span class="gal-badge gal-badge-repo">main-only (unreleased)</span>
+            <span class="gal-badge gal-badge-repo">Included source</span>
             <span class="gal-badge gal-badge-test">Pure config + theme</span>
           </div>
           <h3>Writer Environment</h3>
@@ -2277,7 +2277,7 @@ zeile env launch studio</code></pre>
             <summary>Install path, permissions &amp; tests</summary>
             <div class="gal-detail-body">
               <div class="gal-detail-block">
-                <span class="gal-detail-label">Try in a separate profile on main</span>
+                <span class="gal-detail-label">Try in a separate profile</span>
                 <pre><code>zeile env preview writer
 zeile env launch writer</code></pre>
                 <p>Source path: <code>presets/environments/writer/</code>.</p>
@@ -2290,8 +2290,8 @@ zeile env launch writer</code></pre>
                 </ul>
               </div>
               <div class="gal-card-links">
-                <a href="https://github.com/niklas-heer/zeile/blob/main/docs/environments.md#keep-an-environment">Switch and roll back ↗</a>
-                <a href="https://github.com/niklas-heer/zeile/tree/main/presets/environments/writer">Source on main ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/docs/environments.md#keep-an-environment">Switch and roll back ↗</a>
+                <a href="https://github.com/niklas-heer/zeile/tree/v0.11.0/presets/environments/writer">Source ↗</a>
               </div>
             </div>
           </details>
@@ -2348,37 +2348,36 @@ zeile plugin install ./tool.zeile-bundle.json</code></pre>
         </div>
       </div>
 
-      <div class="gal-boundary" aria-label="Release accuracy: Zeile 0.10.0 versus main-only">
+      <div class="gal-boundary" aria-label="Release accuracy: Zeile 0.11.0 installation">
         <div>
-          <h3>What works in Zeile 0.10.0 today</h3>
+          <h3>What works in Zeile 0.11.0 today</h3>
           <ul>
             <li>Local folder installs (<code>zeile plugin install ./examples/pulse</code>) and Git repository installs (<code>zeile plugin install &lt;owner&gt;/&lt;repo&gt;</code>).</li>
             <li>Deterministic offline bundles (<code>zeile plugin pack</code> and <code>zeile plugin install ./file.zeile-bundle.json</code>) with built-in secret and checksum checks.</li>
-            <li>Local discovery with <code>zeile plugin catalog</code> across your workspace and the four bundled examples.</li>
+            <li>Local discovery with <code>zeile plugin catalog</code> across your workspace and the ten bundled examples.</li>
             <li>User themes copied to <code>~/.config/zeile/themes/&lt;name&gt;.mr</code> (macOS: <code>~/Library/Application Support/zeile/themes/</code>) and shared modules in <code>~/.config/zeile/modules/</code>.</li>
           </ul>
         </div>
         <div>
-          <h3>Unreleased <code>main</code>-only features (not in v0.10.0 archives)</h3>
+          <h3>Start with a working setup</h3>
           <ul>
-            <li><strong>Shareable environments (<code>zeile env</code>):</strong> <code>presets/environments/</code> (Engineer, Minimal, Research, Studio, Writer), <code>zeile env launch|switch|rollback|export|import</code>, <code>.zeile-env.json</code> bundles and <code>SidebarSide::Bottom</code> docking are unreleased <code>main</code>-only work.</li>
-            <li>Build from <code>main</code> for the <a href="https://github.com/niklas-heer/zeile/blob/main/docs/workshop.md">Morrow workshop</a>, six new example scenes, draggable drawings and syntax queries.</li>
-            <li><strong>Repository-only theme presets:</strong> <code>presets/theme_amber_slate.mr</code> and <code>presets/theme_example.mr</code> live in the Git repository rather than inside the extracted <code>v0.10.0</code> archives. Copy them to <code>~/.config/zeile/themes/</code> to use them on <code>0.10.0</code>.</li>
-            <li><strong>No hosted gallery server:</strong> there is no remote registry API in <code>0.10.0</code>. Submissions are reviewed on GitHub and installed locally, and Zeile always compiles installed <code>.mr</code> sources locally before prompting for permissions.</li>
+            <li>Use <code>zeile env preview studio</code> to check permissions. Run <code>zeile env launch studio</code> for a separate profile with a drawing panel.</li>
+            <li>Learn how to <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/docs/workshop.md">change the buffer switcher</a> or <a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/docs/environments.md">share your setup</a>.</li>
+            <li>Open the extracted archive to find the Morrow source under <code>presets/</code>, <code>plugins/</code> and <code>examples/</code>.</li>
           </ul>
         </div>
       </div>
 
       <div class="gal-contrib-actions">
         <a class="btn primary" href="https://github.com/niklas-heer/zeile/issues/new">Submit a Gallery listing ↗</a>
-        <a class="btn" href="https://github.com/niklas-heer/zeile/blob/v0.10.0/docs/sharing.md">Read sharing &amp; bundle guide ↗</a>
+        <a class="btn" href="https://github.com/niklas-heer/zeile/blob/v0.11.0/docs/sharing.md">Read sharing &amp; bundle guide ↗</a>
         <a class="more" href="/docs/#plugins">Plugin authoring docs →</a>
       </div>
     </div>
   </section>
 </main>
 
-<footer><div class="wrap"><span>Zeile by <a href="https://nheer.com">Niklas Heer</a></span><a href="/gallery/">Gallery</a><a href="/docs/">Documentation</a><a href="https://github.com/niklas-heer/zeile/releases">Releases</a><a href="https://github.com/niklas-heer/zeile/issues">Report an issue</a><a href="https://github.com/niklas-heer/zeile/blob/main/LICENSE">MIT license</a></div></footer>
+<footer><div class="wrap"><span>Zeile by <a href="https://nheer.com">Niklas Heer</a></span><a href="/gallery/">Gallery</a><a href="/docs/">Documentation</a><a href="https://github.com/niklas-heer/zeile/releases">Releases</a><a href="https://github.com/niklas-heer/zeile/issues">Report an issue</a><a href="https://github.com/niklas-heer/zeile/blob/v0.11.0/LICENSE">MIT license</a></div></footer>
 <dialog id="gallery-lightbox" aria-label="Expanded screenshot"><button type="button" aria-label="Close screenshot">×</button><img alt=""></dialog>
 </body>
 </html>

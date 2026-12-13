@@ -21,11 +21,11 @@ Two earlier examples use the same pattern: [pulse](../examples/pulse/) (a habit 
 
 ## Try a sample in memory
 
-With a build from `main`, run `zeile --scene csv`, `zeile --scene form`, `zeile --scene charts` or `zeile --scene worklog`. The scenes use scratch files. A custom chart that covers the same lines as a Markdown table takes priority in this build. In 0.10.0 the built-in table can take priority.
+Run `zeile --scene csv`, `zeile --scene form`, `zeile --scene charts` or `zeile --scene worklog`. The scenes use scratch files. A custom chart that covers the same lines as a Markdown table takes priority.
 
 ## Install one
 
-From the repository root, with Zeile 0.10.0 or later:
+Run these commands from the extracted archive or the repository root.
 
 ```sh
 zeile plugin install ./examples/csv_dashboard
