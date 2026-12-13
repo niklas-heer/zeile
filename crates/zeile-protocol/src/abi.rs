@@ -306,6 +306,25 @@ pub enum NodeKind {
     /// (optional `values` `[min, step]`, see [`UiNode::slider_bounds`]), dispatches `action`
     /// with `int_arg` set to the new value.
     Slider,
+    /// Bounded declarative vector graphics container whose `children` are drawing primitives
+    /// ([`NodeKind::is_drawing_primitive`]) painted in child order inside a `value × max`
+    /// viewBox (see [`UiNode::drawing_view_box`] and [`UiNode::drawing_height`]).
+    Drawing,
+    /// Rectangle or rounded rectangle primitive inside [`NodeKind::Drawing`]:
+    /// `values = [x, y, w, h]` or `[x, y, w, h, radius]`.
+    DrawRect,
+    /// Circle or ellipse primitive inside [`NodeKind::Drawing`]:
+    /// `values = [cx, cy, r]` or `[cx, cy, rx, ry]`.
+    DrawCircle,
+    /// Line, open polyline, or closed polygon primitive inside [`NodeKind::Drawing`]:
+    /// `values = [x1, y1, x2, y2, ...]`.
+    DrawLine,
+    /// Declarative SVG 2 path primitive inside [`NodeKind::Drawing`]:
+    /// `detail` holds bounded SVG path data (`M/L/H/V/C/S/Q/T/A/Z`), `text` is the label.
+    DrawPath,
+    /// Positioned text annotation inside [`NodeKind::Drawing`]:
+    /// `values = [x, y]` or `[x, y, align]`, `text` is the rendered label.
+    DrawText,
 }
 
 unit_enum!(
@@ -314,7 +333,7 @@ unit_enum!(
     [
         Header, Section, Row, Col, Text, Metric, Button, Badge, Divider, Meter, Sparkline,
         HeroCard, ListItem, StatLine, Empty, Toggle, TextInput, Tabs, Tab, Table, TableRow, Grid,
-        Progress, Slider
+        Progress, Slider, Drawing, DrawRect, DrawCircle, DrawLine, DrawPath, DrawText
     ]
 );
 
@@ -339,6 +358,16 @@ impl NodeKind {
                 | Self::Table
                 | Self::TableRow
                 | Self::Grid
+                | Self::Drawing
+        )
+    }
+
+    /// Whether this kind is a declarative vector primitive valid only inside
+    /// [`NodeKind::Drawing`].
+    pub const fn is_drawing_primitive(self) -> bool {
+        matches!(
+            self,
+            Self::DrawRect | Self::DrawCircle | Self::DrawLine | Self::DrawPath | Self::DrawText
         )
     }
 }
@@ -355,14 +384,18 @@ pub struct UiNode {
     pub active: bool,
     pub action: Option<Action>,
     /// Current amount of a [`NodeKind::Meter`], [`NodeKind::Progress`], or
-    /// [`NodeKind::Slider`], or fixed column count of a [`NodeKind::Grid`].
+    /// [`NodeKind::Slider`], fixed column count of a [`NodeKind::Grid`], viewBox width of a
+    /// [`NodeKind::Drawing`], or stroke width / font size of a `Draw*` primitive.
     pub value: i64,
     /// Full-scale amount of a [`NodeKind::Meter`], [`NodeKind::Progress`], or
     /// [`NodeKind::Slider`], fixed scale of a [`NodeKind::Sparkline`], length cap of a
-    /// [`NodeKind::TextInput`], or minimum column width of an auto-fit [`NodeKind::Grid`].
+    /// [`NodeKind::TextInput`], minimum column width of an auto-fit [`NodeKind::Grid`],
+    /// viewBox height of a [`NodeKind::Drawing`], or fill opacity percent / font weight of a
+    /// `Draw*` primitive.
     pub max: i64,
-    /// Bars of a [`NodeKind::Sparkline`], column weights of a [`NodeKind::Table`], or
-    /// `[min, step]` bounds of a [`NodeKind::Slider`].
+    /// Bars of a [`NodeKind::Sparkline`], column weights of a [`NodeKind::Table`],
+    /// `[min, step]` bounds of a [`NodeKind::Slider`], or geometry / style parameters of a
+    /// `Draw*` primitive.
     pub values: Vec<i64>,
     /// Lucide-style icon name of a [`NodeKind::ListItem`], [`NodeKind::Empty`],
     /// [`NodeKind::Toggle`], [`NodeKind::TextInput`], [`NodeKind::Tab`], or two-column
@@ -370,8 +403,9 @@ pub struct UiNode {
     /// [`UiNode::icon_is_valid`]; draw nothing for a name the host does not know.
     #[serde(default)]
     pub icon: String,
-    /// Nesting depth of a [`NodeKind::ListItem`] as the plugin sent it. Plugin-supplied:
-    /// render with [`UiNode::indent_level`].
+    /// Nesting depth of a [`NodeKind::ListItem`] (render with [`UiNode::indent_level`]),
+    /// optional display height of a [`NodeKind::Drawing`], dash length of a vector primitive,
+    /// or monospace flag of [`NodeKind::DrawText`].
     #[serde(default)]
     pub indent: i64,
 }
@@ -852,6 +886,266 @@ impl UiNode {
                 }
             })
             .collect()
+    }
+
+    // --- Drawing constants & helpers -----------------------------------------------------
+
+    /// Most primitive children a single [`NodeKind::Drawing`] container may hold.
+    pub const MAX_DRAWING_PRIMITIVES: usize = 256;
+    /// Default viewBox width and height when a [`NodeKind::Drawing`] leaves `value`/`max <= 0`.
+    pub const DEFAULT_DRAWING_WIDTH: i64 = 320;
+    pub const DEFAULT_DRAWING_HEIGHT: i64 = 180;
+    /// Bounds for a [`NodeKind::Drawing`]'s viewBox width and height.
+    pub const MIN_DRAWING_VIEWBOX: i64 = 1;
+    pub const MAX_DRAWING_VIEWBOX: i64 = 4096;
+    /// Bounds for a [`NodeKind::Drawing`]'s explicit display height in logical points.
+    pub const MIN_DRAWING_HEIGHT: i64 = 32;
+    pub const MAX_DRAWING_HEIGHT: i64 = 1200;
+    /// Maximum absolute coordinate magnitude honored on any drawing primitive.
+    pub const MAX_DRAW_COORD: i64 = 16_384;
+    /// Maximum stroke width in drawing units for any vector primitive.
+    pub const MAX_DRAW_STROKE: i64 = 64;
+    /// Maximum dash interval in drawing units for any vector primitive.
+    pub const MAX_DRAW_DASH: i64 = 32;
+    /// Longest SVG 2 path data string (`detail`) accepted on [`NodeKind::DrawPath`].
+    pub const MAX_DRAW_PATH_BYTES: usize = 4096;
+    /// Most SVG path command letters accepted in one [`NodeKind::DrawPath`].
+    pub const MAX_DRAW_PATH_COMMANDS: usize = 256;
+    /// Longest label (`text`) accepted on [`NodeKind::DrawText`].
+    pub const MAX_DRAW_TEXT_BYTES: usize = 256;
+
+    /// A [`NodeKind::Drawing`] container with viewBox `width × height`, accessible `title`,
+    /// and primitive `children`.
+    pub fn drawing(
+        id: impl Into<String>,
+        width: i64,
+        height: i64,
+        title: impl Into<String>,
+        children: Vec<usize>,
+    ) -> Self {
+        Self {
+            children,
+            text: title.into(),
+            value: width,
+            max: height,
+            ..Self::new(id, NodeKind::Drawing)
+        }
+    }
+
+    /// A [`NodeKind::DrawRect`] primitive (`[x, y, w, h]` or `[x, y, w, h, radius]`).
+    pub fn draw_rect(
+        id: impl Into<String>,
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+        radius: i64,
+        face: Face,
+    ) -> Self {
+        let values = if radius > 0 {
+            vec![x, y, w, h, radius]
+        } else {
+            vec![x, y, w, h]
+        };
+        Self {
+            face,
+            values,
+            ..Self::new(id, NodeKind::DrawRect)
+        }
+    }
+
+    /// A [`NodeKind::DrawCircle`] primitive centered at `(cx, cy)` with radius `r`.
+    pub fn draw_circle(id: impl Into<String>, cx: i64, cy: i64, r: i64, face: Face) -> Self {
+        Self {
+            face,
+            values: vec![cx, cy, r],
+            ..Self::new(id, NodeKind::DrawCircle)
+        }
+    }
+
+    /// A [`NodeKind::DrawCircle`] ellipse centered at `(cx, cy)` with radii `(rx, ry)`.
+    pub fn draw_ellipse(
+        id: impl Into<String>,
+        cx: i64,
+        cy: i64,
+        rx: i64,
+        ry: i64,
+        face: Face,
+    ) -> Self {
+        Self {
+            face,
+            values: vec![cx, cy, rx, ry],
+            ..Self::new(id, NodeKind::DrawCircle)
+        }
+    }
+
+    /// A [`NodeKind::DrawLine`] polyline through `points` (`[x1, y1, x2, y2, ...]`).
+    pub fn draw_line(id: impl Into<String>, points: Vec<i64>, face: Face, stroke: i64) -> Self {
+        Self {
+            face,
+            value: stroke,
+            values: points,
+            ..Self::new(id, NodeKind::DrawLine)
+        }
+    }
+
+    /// A [`NodeKind::DrawPath`] primitive with SVG 2 path data `d` and accessible `label`.
+    pub fn draw_path(
+        id: impl Into<String>,
+        d: impl Into<String>,
+        label: impl Into<String>,
+        face: Face,
+    ) -> Self {
+        Self {
+            text: label.into(),
+            detail: d.into(),
+            face,
+            ..Self::new(id, NodeKind::DrawPath)
+        }
+    }
+
+    /// A [`NodeKind::DrawText`] annotation at `(x, y)` in drawing coordinates.
+    pub fn draw_text(
+        id: impl Into<String>,
+        x: i64,
+        y: i64,
+        label: impl Into<String>,
+        face: Face,
+    ) -> Self {
+        Self {
+            text: label.into(),
+            face,
+            values: vec![x, y],
+            ..Self::new(id, NodeKind::DrawText)
+        }
+    }
+
+    /// Clamped `(width, height)` viewBox of a [`NodeKind::Drawing`] in drawing units.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn drawing_view_box(&self) -> (f32, f32) {
+        let w = if self.value > 0 {
+            self.value
+                .clamp(Self::MIN_DRAWING_VIEWBOX, Self::MAX_DRAWING_VIEWBOX)
+        } else {
+            Self::DEFAULT_DRAWING_WIDTH
+        };
+        let h = if self.max > 0 {
+            self.max
+                .clamp(Self::MIN_DRAWING_VIEWBOX, Self::MAX_DRAWING_VIEWBOX)
+        } else {
+            Self::DEFAULT_DRAWING_HEIGHT
+        };
+        (w as f32, h as f32)
+    }
+
+    /// Rendered canvas height in logical points for a [`NodeKind::Drawing`]. Uses `indent`
+    /// when positive (clamped to `32..=1200`), else the viewBox height clamped to `64..=480`.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn drawing_height(&self) -> f32 {
+        if self.indent > 0 {
+            self.indent
+                .clamp(Self::MIN_DRAWING_HEIGHT, Self::MAX_DRAWING_HEIGHT) as f32
+        } else {
+            self.drawing_view_box().1.clamp(64.0, 480.0)
+        }
+    }
+
+    /// Clamp a plugin-supplied drawing coordinate into `[-MAX_DRAW_COORD, MAX_DRAW_COORD]`.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn clamp_draw_coord(coord: i64) -> f32 {
+        coord.clamp(-Self::MAX_DRAW_COORD, Self::MAX_DRAW_COORD) as f32
+    }
+
+    /// Effective stroke width of a drawing primitive in viewBox units (`0.0` for no stroke).
+    /// An unfilled [`NodeKind::DrawLine`] with `value <= 0` defaults to `2.0`.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn drawing_stroke_width(&self) -> f32 {
+        if self.kind == NodeKind::DrawLine && self.value <= 0 && self.max <= 0 {
+            return 2.0;
+        }
+        self.value.clamp(0, Self::MAX_DRAW_STROKE) as f32
+    }
+
+    /// Effective fill opacity in `0.01..=1.0`, or `None` when the primitive is not filled.
+    ///
+    /// For [`NodeKind::DrawLine`], only `max > 0` fills (closing the polygon). For
+    /// [`NodeKind::DrawRect`], [`NodeKind::DrawCircle`], and [`NodeKind::DrawPath`]:
+    /// `max > 0` fills at `max%`, `max < 0` disables fill, and `max == 0` fills at 100%
+    /// when `value <= 0` (no stroke) or leaves outline-only when `value > 0`.
+    pub fn drawing_fill_alpha(&self) -> Option<f32> {
+        if self.kind == NodeKind::DrawLine {
+            return (self.max > 0).then(|| self.max.clamp(1, 100) as f32 / 100.0);
+        }
+        if self.max < 0 {
+            None
+        } else if self.max > 0 {
+            Some(self.max.clamp(1, 100) as f32 / 100.0)
+        } else if self.value <= 0 {
+            Some(1.0)
+        } else {
+            None
+        }
+    }
+
+    /// Optional dash length in viewBox units when `indent > 0`, clamped to `1..=32`.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn drawing_dash(&self) -> Option<f32> {
+        (self.indent > 0).then(|| self.indent.clamp(1, Self::MAX_DRAW_DASH) as f32)
+    }
+
+    /// Font size in logical points for [`NodeKind::DrawText`] (`8..=48`, default `11.0`).
+    #[allow(clippy::cast_precision_loss)]
+    pub fn drawing_font_size(&self) -> f32 {
+        if self.value <= 0 {
+            11.0
+        } else {
+            self.value.clamp(8, 48) as f32
+        }
+    }
+
+    /// Font weight for [`NodeKind::DrawText`] (`100..=900`, defaulting to `700` when `active`
+    /// else `550`).
+    #[allow(clippy::cast_precision_loss)]
+    pub fn drawing_font_weight(&self) -> f32 {
+        if self.max <= 0 {
+            if self.active { 700.0 } else { 550.0 }
+        } else {
+            self.max.clamp(100, 900) as f32
+        }
+    }
+
+    /// Check that an SVG 2 path string is bounded and contains only valid SVG path tokens.
+    pub fn validate_draw_path(d: &str) -> Result<(), &'static str> {
+        let trimmed = d.trim();
+        if trimmed.is_empty() {
+            return Err("DrawPath requires non-empty SVG path data in `detail`");
+        }
+        if d.len() > Self::MAX_DRAW_PATH_BYTES {
+            return Err("DrawPath `detail` exceeds 4096 bytes");
+        }
+        let mut first_cmd = None;
+        let mut commands = 0_usize;
+        for b in trimmed.bytes() {
+            match b {
+                b'0'..=b'9' | b'.' | b'+' | b'-' | b',' | b' ' | b'\t' | b'\n' | b'\r' => {}
+                b'e' | b'E' => {}
+                b'M' | b'm' | b'L' | b'l' | b'H' | b'h' | b'V' | b'v' | b'C' | b'c' | b'S'
+                | b's' | b'Q' | b'q' | b'T' | b't' | b'A' | b'a' | b'Z' | b'z' => {
+                    if first_cmd.is_none() {
+                        first_cmd = Some(b);
+                    }
+                    commands += 1;
+                    if commands > Self::MAX_DRAW_PATH_COMMANDS {
+                        return Err("DrawPath exceeds 256 SVG path commands");
+                    }
+                }
+                _ => return Err("DrawPath `detail` contains an unsupported character"),
+            }
+        }
+        if !matches!(first_cmd, Some(b'M' | b'm')) {
+            return Err("DrawPath `detail` must begin with an `M` or `m` move command");
+        }
+        Ok(())
     }
 }
 

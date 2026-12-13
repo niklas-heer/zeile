@@ -1,0 +1,7 @@
+name = "drawing"
+kind = "plugin"
+version = "0.1.0"
+entry = "src/drawing.mr"
+description = "Interactive vector graphics showcase using NodeKind::Drawing and Rune custom painting"
+author = "Niklas Heer"
+repository = "https://github.com/niklas-heer/zeile"

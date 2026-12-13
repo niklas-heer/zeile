@@ -5,6 +5,8 @@
 //! [`PanelInputs`] and renders through [`render_document_with_inputs`] /
 //! [`render_canvas_with_inputs`] (see [`PanelInputs`] docs for `on_key_capture` integration).
 
+mod drawing;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
@@ -47,6 +49,8 @@ pub(crate) struct PanelInputs {
     entries: RefCell<HashMap<String, PanelInputEntry>>,
     mounted: RefCell<HashSet<String>>,
     sliders: RefCell<HashSet<String>>,
+    drawing_sizes: RefCell<HashMap<String, [f32; 2]>>,
+    mounted_drawings: RefCell<HashSet<String>>,
 }
 
 struct PanelInputEntry {
@@ -58,9 +62,27 @@ impl PanelInputs {
     pub(crate) fn begin_frame(&self) {
         self.mounted.borrow_mut().clear();
         self.sliders.borrow_mut().clear();
+        self.mounted_drawings.borrow_mut().clear();
     }
     pub(crate) fn end_frame(&self) {
         self.retain_keys(&self.mounted.borrow());
+        let live_drawings = self.mounted_drawings.borrow();
+        self.drawing_sizes
+            .borrow_mut()
+            .retain(|k, _| live_drawings.contains(k));
+    }
+    pub(crate) fn drawing_size(&self, key: &str) -> Option<[f32; 2]> {
+        self.mounted_drawings.borrow_mut().insert(key.to_owned());
+        self.drawing_sizes.borrow().get(key).copied()
+    }
+    pub(crate) fn set_drawing_size(&mut self, key: &str, size: [f32; 2]) {
+        let sizes = self.drawing_sizes.get_mut();
+        if sizes.get(key).is_some_and(|prev| {
+            (prev[0] - size[0]).abs() <= 0.5 && (prev[1] - size[1]).abs() <= 0.5
+        }) {
+            return;
+        }
+        sizes.insert(key.to_owned(), size);
     }
     pub(crate) fn slider_focused(&self, key: Option<&str>) -> bool {
         key.is_some_and(|k| self.sliders.borrow().contains(k))
@@ -333,6 +355,16 @@ fn render_widget<S: 'static>(
                 inputs.sliders.borrow_mut().insert(key.clone());
             }
             return slider_widget(t, plugin, n, &key, surface, bindings);
+        }
+        NodeKind::Drawing => {
+            return drawing::drawing_widget(t, plugin, doc, idx, budget, surface, bindings);
+        }
+        NodeKind::DrawRect
+        | NodeKind::DrawCircle
+        | NodeKind::DrawLine
+        | NodeKind::DrawPath
+        | NodeKind::DrawText => {
+            return el().key(key);
         }
         _ => {}
     }
@@ -610,7 +642,13 @@ fn render_widget<S: 'static>(
         | NodeKind::Tab
         | NodeKind::Table
         | NodeKind::TableRow
-        | NodeKind::Slider => unreachable!(),
+        | NodeKind::Slider
+        | NodeKind::Drawing
+        | NodeKind::DrawRect
+        | NodeKind::DrawCircle
+        | NodeKind::DrawLine
+        | NodeKind::DrawPath
+        | NodeKind::DrawText => unreachable!(),
     };
     let mut built = built.key(key).motion(motion::SNAPPY);
     if let Some(f) = press {

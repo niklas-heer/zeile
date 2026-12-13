@@ -1,0 +1,495 @@
+import editor
+
+/// Interactive Vector Graphics Showcase (`examples/drawing`).
+///
+/// Pure Morrow plugin (no host calls, still reviewed before activation) demonstrating
+/// `NodeKind::Drawing` and all five declarative primitives:
+///
+/// - `DrawRect`: rounded bars, card frames, service boxes
+/// - `DrawCircle`: data markers, status indicators, ellipses, plotted sketch pins
+/// - `DrawLine`: dashed gridlines, polylines, closed polygons (gateway diamond)
+/// - `DrawPath`: SVG 2 quadratic/cubic Bézier curves, elliptical arcs, and EvenOdd cutouts
+/// - `DrawText`: crisp theme-colored annotations and value labels
+///
+/// Scenes:
+/// - `"chart"`: clickable latency bars + SVG Bézier trend curve + selectable markers
+/// - `"diagram"`: interactive service topology with curved connectors and gateway polygon
+/// - `"sketch"`: click anywhere on the canvas to plot numbered pins connected by a polyline
+///
+/// Every scene adapts to the active Zeile theme via `editor.Face`, provides accessible labels
+/// and keyboard-focusable hit targets, and also populates `PluginView.lines` as a text buffer.
+
+const MAX_PINS = 24
+
+record Pin {
+    x: Int,
+    y: Int,
+}
+
+record DrawingState {
+    scene: String = "chart",
+    selected: Int = 0,
+    face_idx: Int = 0,
+    pins: List<Pin> = [Pin(x: 64, y: 124), Pin(x: 160, y: 68), Pin(x: 256, y: 108)],
+}
+
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(
+        commands: [
+            "scene.chart": "Vector chart scene",
+            "scene.diagram": "Vector diagram scene",
+            "scene.sketch": "Vector sketch pad",
+            "sketch.clear": "Clear sketch pins",
+        ],
+    )
+}
+
+pub pure fn init() -> editor.StateEnvelope {
+    editor.StateEnvelope(version: 1, json: DrawingState().to_json())
+}
+
+pure fn load_state(env: editor.StateEnvelope) -> DrawingState {
+    let parsed: Result<DrawingState, String> = env.json.parse_json()
+    match parsed {
+        Ok(s) => s,
+        Err(_) => DrawingState(),
+    }
+}
+
+pure fn parse_coord_pair(raw: String) -> Option<Pin> {
+    let parts = raw.split(",")
+    if parts.len() != 2 {
+        return None
+    }
+    match parts[0].trim().parse_int() {
+        Some(x) => match parts[1].trim().parse_int() {
+            Some(y) => Some(Pin(
+                x: clamp_int(x, 12, 308),
+                y: clamp_int(y, 12, 168),
+            )),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+pure fn clamp_int(v: Int, lo: Int, hi: Int) -> Int {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+pure fn face_for_index(idx: Int) -> editor.Face {
+    let m = idx % 4
+    if m == 0 {
+        editor.Face::Accent
+    } else if m == 1 {
+        editor.Face::Success
+    } else if m == 2 {
+        editor.Face::Warning
+    } else {
+        editor.Face::Error
+    }
+}
+
+pure fn face_name(idx: Int) -> String {
+    let m = idx % 4
+    if m == 0 {
+        "Accent"
+    } else if m == 1 {
+        "Success"
+    } else if m == 2 {
+        "Warning"
+    } else {
+        "Error"
+    }
+}
+
+pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    let mut s = load_state(state)
+    if let editor.Event::Action(a) = ev {
+        if a.name == "scene" {
+            if a.text_arg == "chart" || a.text_arg == "diagram" || a.text_arg == "sketch" {
+                s = DrawingState(..s, scene: a.text_arg, selected: 0)
+            }
+        } else if a.name == "scene.chart" {
+            s = DrawingState(..s, scene: "chart", selected: 0)
+        } else if a.name == "scene.diagram" {
+            s = DrawingState(..s, scene: "diagram", selected: 0)
+        } else if a.name == "scene.sketch" {
+            s = DrawingState(..s, scene: "sketch", selected: 0)
+        } else if a.name == "select" {
+            s = DrawingState(..s, selected: clamp_int(a.int_arg, 0, 3))
+        } else if a.name == "plot" {
+            if let Some(pin) = parse_coord_pair(a.text_arg) {
+                let mut next_pins = s.pins
+                if next_pins.len() >= MAX_PINS {
+                    let mut trimmed: List<Pin> = []
+                    for i in 1..next_pins.len() { trimmed.push(next_pins[i]) }
+                    next_pins = trimmed
+                }
+                next_pins.push(pin)
+                s = DrawingState(..s, pins: next_pins, selected: next_pins.len() - 1)
+            }
+        } else if a.name == "sketch.undo" {
+            if !s.pins.is_empty() {
+                let mut trimmed: List<Pin> = []
+                for i in 0..(s.pins.len() - 1) { trimmed.push(s.pins[i]) }
+                s = DrawingState(..s, pins: trimmed, selected: 0)
+            }
+        } else if a.name == "sketch.clear" {
+            s = DrawingState(..s, pins: [], selected: 0)
+        } else if a.name == "sketch.cycle_face" {
+            s = DrawingState(..s, face_idx: (s.face_idx + 1) % 4)
+        }
+    }
+    editor.StateEnvelope(version: 1, json: s.to_json())
+}
+
+// --- Scene 1: Interactive Latency Bar & Trend Chart -------------------------------------
+
+pure fn chart_series_name(i: Int) -> String {
+    if i == 0 {
+        "Parse"
+    } else if i == 1 {
+        "Layout"
+    } else if i == 2 {
+        "Paint"
+    } else {
+        "Present"
+    }
+}
+
+pure fn chart_series_ms(i: Int) -> Int {
+    if i == 0 {
+        42
+    } else if i == 1 {
+        68
+    } else if i == 2 {
+        54
+    } else {
+        26
+    }
+}
+
+pure fn chart_series_face(i: Int) -> editor.Face {
+    if i == 0 {
+        editor.Face::Accent
+    } else if i == 1 {
+        editor.Face::Warning
+    } else if i == 2 {
+        editor.Face::Success
+    } else {
+        editor.Face::Keyword
+    }
+}
+
+pure fn build_chart_scene(sel: Int) -> List<editor.Component> {
+    let mut prims: List<editor.Component> = [
+        // Dashed reference gridlines
+        editor.draw_dashed(editor.draw_line("grid-top", [28, 36, 304, 36], editor.Face::Muted, 1), 4),
+        editor.draw_dashed(editor.draw_line("grid-mid", [28, 86, 304, 86], editor.Face::Muted, 1), 4),
+        editor.draw_line("axis-x", [28, 138, 304, 138], editor.Face::Muted, 1),
+        editor.draw_text("y-max", 24, 36, "80", editor.Face::Muted, 9, 2),
+        editor.draw_text("y-mid", 24, 86, "40", editor.Face::Muted, 9, 2),
+        editor.draw_text("y-zero", 24, 138, "0", editor.Face::Muted, 9, 2),
+    ]
+
+    for i in 0..4 {
+        let ms = chart_series_ms(i)
+        let h = clamp_int(ms * 100 / 80, 8, 102)
+        let x = 44 + i * 68
+        let y = 138 - h
+        let active = sel == i
+        let face = chart_series_face(i)
+        let name = chart_series_name(i)
+        let fill = if active { 88 } else { 42 }
+        let stroke = if active { 2 } else { 1 }
+        let bar = editor.draw_rect("bar-" + i.to_string(), x, y, 42, h, 5, face, fill, stroke)
+        let label = name + ": " + ms.to_string() + " us"
+        prims.push(editor.draw_interactive(bar, label, editor.Action(name: "select", int_arg: i), active))
+        prims.push(editor.draw_text("lbl-" + i.to_string(), x + 21, 154, name, if active { face } else { editor.Face::Muted }, 10, 1))
+        prims.push(editor.draw_text("val-" + i.to_string(), x + 21, y - 10, ms.to_string() + "us", face, 9, 1))
+    }
+
+    // Smooth SVG quadratic Bézier trend curve + interactive peak marker
+    prims.push(editor.draw_path(
+        "trend",
+        "M 65 86 Q 100 32 133 53 T 201 70 T 269 105",
+        "Frame budget trend curve",
+        editor.Face::Heading,
+        -1,
+        2,
+    ))
+    let peak = editor.draw_circle("peak-dot", 133, 53, 5, editor.Face::Warning, 100, 1)
+    prims.push(editor.draw_interactive(
+        peak,
+        "Peak stage: Layout (68 us)",
+        editor.Action(name: "select", int_arg: 1),
+        sel == 1,
+    ))
+
+    let name = chart_series_name(sel)
+    let ms = chart_series_ms(sel)
+    let canvas = editor.draw_height(
+        editor.draw_detail(
+            editor.drawing("chart-drawing", 320, 174, "Frame Stage Breakdown", prims),
+            "Selected: " + name + " (" + ms.to_string() + " us)",
+        ),
+        220,
+    )
+
+    [
+        canvas,
+        editor.row("chart-metrics", [
+            editor.leaf(editor.UiNode(id: "m-stage", kind: editor.NodeKind::Metric, text: "Selected Stage", detail: name, face: chart_series_face(sel))),
+            editor.leaf(editor.UiNode(id: "m-cost", kind: editor.NodeKind::Metric, text: "Duration", detail: ms.to_string() + " us", face: editor.Face::Default)),
+            editor.leaf(editor.UiNode(id: "m-total", kind: editor.NodeKind::Metric, text: "Total Frame", detail: "190 us", face: editor.Face::Success)),
+        ]),
+    ]
+}
+
+// --- Scene 2: Interactive Service Topology Diagram --------------------------------------
+
+pure fn node_name(i: Int) -> String {
+    if i == 0 {
+        "Morrow VM"
+    } else if i == 1 {
+        "Protocol"
+    } else if i == 2 {
+        "Rune GPU"
+    } else {
+        "Validator"
+    }
+}
+
+pure fn node_summary(i: Int) -> String {
+    if i == 0 {
+        "Sandboxed plugin execution with fuel limits"
+    } else if i == 1 {
+        "Flat-arena UiDocument + strict HostCodec"
+    } else if i == 2 {
+        "Antialiased vector shapes + AccessKit fallback"
+    } else {
+        "Bounds coordinates, path length, and tree depth"
+    }
+}
+
+pure fn build_diagram_scene(sel: Int) -> List<editor.Component> {
+    let mut prims: List<editor.Component> = [
+        // Curved SVG connectors
+        editor.draw_path("edge-vm-proto", "M 92 56 C 118 56 118 56 138 56", "VM to Protocol", if sel == 0 { editor.Face::Accent } else { editor.Face::Muted }, -1, 2),
+        editor.draw_path("edge-proto-gpu", "M 222 56 C 242 56 242 96 260 116", "Protocol to GPU", if sel == 1 { editor.Face::Success } else { editor.Face::Muted }, -1, 2),
+        editor.draw_dashed(editor.draw_line("edge-proto-val", [180, 78, 180, 108], if sel == 3 { editor.Face::Warning } else { editor.Face::Muted }, 2), 4),
+    ]
+
+    // Node 0: Morrow VM
+    let vm_box = editor.draw_rect("node-vm", 16, 34, 76, 44, 8, editor.Face::Accent, if sel == 0 { 32 } else { 14 }, 2)
+    prims.push(editor.draw_interactive(vm_box, "Morrow VM", editor.Action(name: "select", int_arg: 0), sel == 0))
+    prims.push(editor.draw_circle("dot-vm", 28, 46, 4, editor.Face::Success, 100, 0))
+    prims.push(editor.draw_text("txt-vm", 56, 56, "Morrow", editor.Face::Default, 11, 1))
+
+    // Node 1: Protocol
+    let proto_box = editor.draw_rect("node-proto", 138, 34, 84, 44, 8, editor.Face::Keyword, if sel == 1 { 32 } else { 14 }, 2)
+    prims.push(editor.draw_interactive(proto_box, "Protocol", editor.Action(name: "select", int_arg: 1), sel == 1))
+    prims.push(editor.draw_text("txt-proto", 180, 56, "Protocol", editor.Face::Default, 11, 1))
+
+    // Node 3: Validator diamond (closed polygon)
+    let val_poly = editor.draw_polygon("node-val", [180, 108, 224, 134, 180, 160, 136, 134], editor.Face::Warning, if sel == 3 { 36 } else { 16 }, 2)
+    prims.push(editor.draw_interactive(val_poly, "Validator", editor.Action(name: "select", int_arg: 3), sel == 3))
+    prims.push(editor.draw_text("txt-val", 180, 134, "Check", editor.Face::Warning, 10, 1))
+
+    // Node 2: Rune GPU (circle with EvenOdd ring emblem)
+    let gpu_node = editor.draw_ellipse("node-gpu", 272, 126, 36, 26, editor.Face::Success, if sel == 2 { 34 } else { 16 }, 2)
+    prims.push(editor.draw_interactive(gpu_node, "Rune GPU", editor.Action(name: "select", int_arg: 2), sel == 2))
+    prims.push(editor.draw_text("txt-gpu", 272, 126, "Rune", editor.Face::Success, 11, 1))
+
+    let canvas = editor.draw_height(
+        editor.draw_detail(
+            editor.drawing("diagram-drawing", 320, 176, "Plugin Graphics Pipeline", prims),
+            "Click any stage to inspect",
+        ),
+        220,
+    )
+
+    [
+        canvas,
+        editor.leaf(editor.UiNode(
+            id: "diagram-info",
+            kind: editor.NodeKind::HeroCard,
+            text: node_name(sel),
+            detail: node_summary(sel),
+            face: if sel == 0 { editor.Face::Accent } else if sel == 1 { editor.Face::Keyword } else if sel == 2 { editor.Face::Success } else { editor.Face::Warning },
+        )),
+    ]
+}
+
+// --- Scene 3: Interactive Click-to-Plot Sketch Pad --------------------------------------
+
+pure fn build_sketch_scene(s: DrawingState) -> List<editor.Component> {
+    let face = face_for_index(s.face_idx)
+    let mut prims: List<editor.Component> = [
+        editor.draw_rect("pad-frame", 8, 8, 304, 164, 8, editor.Face::Muted, 6, 1),
+        editor.draw_dashed(editor.draw_line("cross-h", [16, 90, 304, 90], editor.Face::Muted, 1), 4),
+        editor.draw_dashed(editor.draw_line("cross-v", [160, 16, 160, 164], editor.Face::Muted, 1), 4),
+        // Compound EvenOdd target ring in the center using SVG arcs
+        editor.leaf(editor.UiNode(
+            id: "origin-ring",
+            kind: editor.NodeKind::DrawPath,
+            text: "Origin ring",
+            detail: "M 176 90 A 16 16 0 1 0 144 90 A 16 16 0 1 0 176 90 Z M 168 90 A 8 8 0 1 0 152 90 A 8 8 0 1 0 168 90 Z",
+            face: editor.Face::Muted,
+            max: 24,
+            values: [1],
+        )),
+    ]
+
+    if s.pins.len() >= 2 {
+        let mut coords: List<Int> = []
+        for pin in s.pins {
+            coords.push(pin.x)
+            coords.push(pin.y)
+        }
+        prims.push(editor.draw_line("pin-path", coords, face, 2))
+    }
+
+    for i in 0..s.pins.len() {
+        let pin = s.pins[i]
+        let active = s.selected == i
+        let dot = editor.draw_circle("pin-" + i.to_string(), pin.x, pin.y, if active { 8 } else { 6 }, face, 90, 1)
+        let label = "Pin " + (i + 1).to_string() + " (" + pin.x.to_string() + "," + pin.y.to_string() + ")"
+        prims.push(editor.draw_interactive(dot, label, editor.Action(name: "select", int_arg: i), active))
+        prims.push(editor.draw_text("pin-lbl-" + i.to_string(), pin.x, pin.y - 13, (i + 1).to_string(), face, 9, 1))
+    }
+
+    if s.pins.is_empty() {
+        prims.push(editor.draw_text("sketch-hint", 160, 90, "Click anywhere to plot points", editor.Face::Muted, 11, 1))
+    }
+
+    let base = editor.draw_height(
+        editor.draw_detail(
+            editor.drawing("sketch-drawing", 320, 180, "Interactive Sketch Pad", prims),
+            s.pins.len().to_string() + " pins · " + face_name(s.face_idx),
+        ),
+        230,
+    )
+    // Attaching an action with empty `text_arg` to the Drawing receives `"x,y"` on click!
+    let interactive_pad = editor.draw_interactive(base, "", editor.Action(name: "plot"), true)
+
+    [
+        interactive_pad,
+        editor.row("sketch-controls", [
+            editor.button("btn-color", "Color: " + face_name(s.face_idx), editor.Action(name: "sketch.cycle_face")),
+            editor.button("btn-undo", "Undo", editor.Action(name: "sketch.undo")),
+            editor.button("btn-clear", "Clear", editor.Action(name: "sketch.clear")),
+        ]),
+    ]
+}
+
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    let s = load_state(state)
+    let tabs = editor.group(
+        editor.UiNode(id: "scene-tabs", kind: editor.NodeKind::Tabs, text: "Vector Scenes", face: editor.Face::Accent),
+        [
+            editor.leaf(editor.UiNode(id: "tab-chart", kind: editor.NodeKind::Tab, text: "Chart", active: s.scene == "chart", action: Some(editor.Action(name: "scene", text_arg: "chart")))),
+            editor.leaf(editor.UiNode(id: "tab-diagram", kind: editor.NodeKind::Tab, text: "Diagram", active: s.scene == "diagram", action: Some(editor.Action(name: "scene", text_arg: "diagram")))),
+            editor.leaf(editor.UiNode(id: "tab-sketch", kind: editor.NodeKind::Tab, text: "Sketch", active: s.scene == "sketch", action: Some(editor.Action(name: "scene", text_arg: "sketch")))),
+        ],
+    )
+
+    let body = if s.scene == "diagram" {
+        build_diagram_scene(s.selected)
+    } else if s.scene == "sketch" {
+        build_sketch_scene(s)
+    } else {
+        build_chart_scene(s.selected)
+    }
+
+    let mut parts: List<editor.Component> = [
+        editor.leaf(editor.UiNode(
+            id: "hdr",
+            kind: editor.NodeKind::Header,
+            text: "Vector Graphics",
+            detail: "Rune custom painting",
+        )),
+        tabs,
+    ]
+    for item in body { parts.push(item) }
+
+    let mut lines: List<editor.GenLine> = [
+        editor.GenLine(text: "Vector Graphics (" + s.scene + ")"),
+        editor.GenLine(text: "  [1] Chart scene", action: Some(editor.Action(name: "scene", text_arg: "chart"))),
+        editor.GenLine(text: "  [2] Diagram scene", action: Some(editor.Action(name: "scene", text_arg: "diagram"))),
+        editor.GenLine(text: "  [3] Sketch scene (" + s.pins.len().to_string() + " pins)", action: Some(editor.Action(name: "scene", text_arg: "sketch"))),
+    ]
+
+    editor.PluginView(
+        title: "Vector Graphics",
+        mode_name: "drawing",
+        lines,
+        panel: editor.panel("canvas", parts),
+        keys: [
+            "1": editor.Action(name: "scene", text_arg: "chart"),
+            "2": editor.Action(name: "scene", text_arg: "diagram"),
+            "3": editor.Action(name: "scene", text_arg: "sketch"),
+            "c": editor.Action(name: "sketch.clear"),
+        ],
+    )
+}
+
+// --- Built-in Morrow tests --------------------------------------------------------------
+
+test "init starts on chart scene with valid drawing container" {
+    let v = view(init())
+    assert_eq(v.title, "Vector Graphics")
+    let mut found_drawing = false
+    for node in v.panel.nodes {
+        if node.kind == editor.NodeKind::Drawing {
+            found_drawing = true
+            assert(node.children.len() >= 10)
+            assert_eq(node.value, 320)
+        }
+    }
+    assert(found_drawing)
+}
+
+test "selecting a bar updates selection and highlights that primitive" {
+    let s1 = update(init(), editor.Event::Action(editor.Action(name: "select", int_arg: 2)))
+    let v = view(s1)
+    let mut bar2_active = false
+    for node in v.panel.nodes {
+        if node.id == "bar-2" {
+            bar2_active = node.active
+        }
+    }
+    assert(bar2_active)
+}
+
+test "sketch scene plots clicked coordinates and clears cleanly" {
+    let s1 = update(init(), editor.Event::Action(editor.Action(name: "scene", text_arg: "sketch")))
+    let s2 = update(s1, editor.Event::Action(editor.Action(name: "plot", text_arg: "210,45")))
+    let v2 = view(s2)
+    let mut found_pin3 = false
+    for node in v2.panel.nodes {
+        if node.id == "pin-3" {
+            found_pin3 = true
+            assert_eq(node.values[0], 210)
+            assert_eq(node.values[1], 45)
+        }
+    }
+    assert(found_pin3)
+
+    let s3 = update(s2, editor.Event::Action(editor.Action(name: "sketch.clear")))
+    let v3 = view(s3)
+    let mut found_hint = false
+    for node in v3.panel.nodes {
+        if node.id == "sketch-hint" {
+            found_hint = true
+        }
+    }
+    assert(found_hint)
+}

@@ -73,9 +73,9 @@ pub record GenLine {
 }
 
 /// Panel node kinds. Container kinds (`Header`, `Section`, `Row`, `Col`, `Tabs`, `Tab`,
-/// `Table`, `TableRow`, `Grid`) lay out their `children`; the others are leaves and must
-/// not have children. Every kind is available to every plugin: first-party panels use no
-/// node the public interface lacks.
+/// `Table`, `TableRow`, `Grid`, `Drawing`) lay out their `children`; the others are leaves
+/// and must not have children. Every kind is available to every plugin: first-party panels
+/// use no node the public interface lacks.
 pub enum NodeKind {
     /// Panel title (`text`) with a right-aligned `detail`, followed by a rule.
     Header,
@@ -164,22 +164,70 @@ pub enum NodeKind {
     /// (click, drag, keyboard step, or accessibility) dispatches `action` with `int_arg` set
     /// to the new clamped, stepped value.
     Slider,
+    /// Bounded declarative vector drawing container: `children` are drawing primitives
+    /// (`DrawRect`, `DrawCircle`, `DrawLine`, `DrawPath`, `DrawText`, at most 256) painted in
+    /// child order in a uniform-aspect-fit `value × max` viewBox (clamped to `1..=4096`,
+    /// defaulting to `320 × 180`). `text` is the accessible title (and optional card header),
+    /// `detail` is the accessible description (and right header summary), `indent` (when
+    /// positive, clamped to `32..=1200`) overrides the displayed height in points, `active`
+    /// emphasizes the frame in `face`, and optional `action` dispatches on background click
+    /// (populating `text_arg` as `"x,y"` in viewBox units when `text_arg` is empty) or
+    /// keyboard activation.
+    Drawing,
+    /// Rectangle or rounded rectangle primitive inside `Drawing`: `values` is `[x, y, w, h]`
+    /// or `[x, y, w, h, radius]` (`w > 0, h > 0, radius >= 0`). `face` picks the theme color,
+    /// `value` is stroke width (`0..=64`), `max` is fill opacity percent (`1..=100` fills,
+    /// `< 0` disables fill, `0` fills at 100% when `value <= 0` else outline-only), `indent`
+    /// (when positive, `1..=32`) draws a dashed stroke, `active` highlights selection, `text`
+    /// is the accessible label, and optional `action` makes the shape clickable and focusable.
+    DrawRect,
+    /// Circle or ellipse primitive inside `Drawing`: `values` is `[cx, cy, r]` or
+    /// `[cx, cy, rx, ry]` (positive radii). Uses the same `face`, `value` (stroke), `max`
+    /// (fill opacity %), `indent` (dash), `active`, `text`, `detail`, and `action` semantics
+    /// as `DrawRect`.
+    DrawCircle,
+    /// Line, open polyline, or closed polygon primitive inside `Drawing`: `values` is
+    /// `[x1, y1, x2, y2, ...]` (even count, at least 4 ints; at least 6 when filled). `face`
+    /// picks the theme color, `value` is stroke width (`0` defaults to 2 when unfilled),
+    /// `max > 0` closes and fills the polygon at `max%` opacity (`max < 0` closes the stroke
+    /// without fill, `max == 0` draws an open polyline), `indent` (when positive) dashes the
+    /// stroke, `active` highlights it, `text` is the accessible label, and optional `action`
+    /// makes it interactive.
+    DrawLine,
+    /// Declarative SVG 2 path primitive inside `Drawing`: `detail` holds bounded SVG path
+    /// data (`M/L/H/V/C/S/Q/T/A/Z`, at most 4096 bytes and 256 commands), `text` is the
+    /// accessible label, optional `values` configures `[fill_rule, line_cap, line_join]`
+    /// (`fill_rule`: `0` NonZero, `1` EvenOdd; `line_cap`: `0` Round, `1` Butt, `2` Square;
+    /// `line_join`: `0` Round, `1` Miter, `2` Bevel). Uses the same `face`, `value` (stroke),
+    /// `max` (fill opacity %), `indent` (dash), `active`, and `action` semantics as `DrawRect`.
+    DrawPath,
+    /// Positioned text annotation inside `Drawing`: `values` is `[x, y]` or `[x, y, align]`
+    /// (`0` left, `1` center, `2` right), `text` is the single-line label (up to 256 bytes),
+    /// `face` picks the theme color, `value` is font size (`8..=48`, default `11`), `max` is
+    /// optional font weight (`100..=900`), `indent > 0` selects monospace, `active` emphasizes
+    /// the label, and optional `action` makes it clickable and focusable.
+    DrawText,
 }
 
 /// Node of a flat-arena panel. `children` are indices into `UiDocument.nodes`.
 ///
 /// `face` doubles as the tone of `Badge`, `Meter`, `Sparkline`, `HeroCard`, `Toggle`,
-/// `TextInput`, `Tabs`, `Tab`, `Progress`, and `Slider` nodes (`Success`, `Warning`,
-/// `Error`, `Accent`, `Muted`), and `Face::Heading` marks a header `TableRow` or card-title
-/// `Section`. `value` is read by `Meter`, `Progress`, `Slider`, and `Grid` (column count);
-/// `max` by `Meter`, `Sparkline`, `Progress`, `Slider`, `TextInput` (length cap), and `Grid`
-/// (minimum auto-fit column width); `values` by `Sparkline`, `Table` (column weights), and
-/// `Slider` (`[min, step]`).
+/// `TextInput`, `Tabs`, `Tab`, `Progress`, `Slider`, `Drawing`, and `Draw*` primitive nodes
+/// (`Success`, `Warning`, `Error`, `Accent`, `Muted`, `Keyword`, `Heading`, `Code`), and
+/// `Face::Heading` marks a header `TableRow` or card-title `Section`. `value` is read by
+/// `Meter`, `Progress`, `Slider`, `Grid` (column count), `Drawing` (viewBox width), and
+/// `Draw*` primitives (stroke width or font size); `max` by `Meter`, `Sparkline`, `Progress`,
+/// `Slider`, `TextInput` (length cap), `Grid` (minimum auto-fit column width), `Drawing`
+/// (viewBox height), and `Draw*` primitives (fill opacity percent or font weight); `values`
+/// by `Sparkline`, `Table` (column weights), `Slider` (`[min, step]`), and `Draw*`
+/// primitives (coordinates or path style flags).
 ///
 /// `icon` is read by `ListItem`, `Empty`, `Toggle`, `TextInput`, `Tab`, and two-column
 /// `TableRow`: a Lucide-style icon name in lowercase kebab-case (`"folder-open"`,
 /// `"file-rust"`, `"function"`), at most 48 bytes, or `""` for none. Hosts reject any other
-/// spelling and draw nothing for a name they do not know. `indent` is only read by `ListItem`.
+/// spelling and draw nothing for a name they do not know. `indent` is read by `ListItem`
+/// (nesting depth), `Drawing` (optional display height), `DrawRect`/`DrawCircle`/`DrawLine`/
+/// `DrawPath` (optional dash length), and `DrawText` (monospace flag).
 pub record UiNode {
     id: String,
     kind: NodeKind,
@@ -1153,6 +1201,33 @@ pub extern fn show_buffer(buffer_id: Int) -> Bool
 pub extern fn line_ending(line: Int) -> String
     requires line >= 0 else "line_ending requires a non-negative line index"
 
+// ---------------------------------------------------------------------------------------
+// Plugin storage (capabilities: ReadStorage, WriteStorage). Appended so ABI v1 stays
+// backward-compatible.
+//
+// Each plugin gets its own small key-value store per workspace, kept privately under the
+// Zeile data folder. A plugin can never read or change another plugin's store or another
+// workspace's store. Keys are 1 to 128 bytes of ASCII letters, digits, `.`, `_`, `-`, `:`
+// and `/`; values are UTF-8 text up to 64 KiB (encode structured data as JSON). Writes are
+// transactional like every other write: the host commits a run's storage writes together,
+// in call order, only after the run finishes cleanly, and refuses them all when the result
+// would exceed the store's limits (256 keys, 1 MiB). Within a run, `storage_get` already
+// sees the run's own queued writes. Drafts previewed in the Inspector never touch storage.
+// ---------------------------------------------------------------------------------------
+
+/// The value saved under `key` for this plugin and workspace, or `None` when nothing is
+/// saved, the key is invalid, or the host keeps no storage (for example in a preview).
+pub extern fn storage_get(key: String) -> Option<String>
+
+/// Save `value` under `key`, replacing any earlier value. Answers `false` for an invalid
+/// key, a value over 64 KiB, too many storage writes in one run (32 by default), or in
+/// `view`.
+pub extern fn storage_set(key: String, value: String) -> Bool
+
+/// Delete the value saved under `key`. Answers `true` even when nothing was saved, and
+/// `false` for an invalid key, too many storage writes in one run, or in `view`.
+pub extern fn storage_remove(key: String) -> Bool
+
 
 // ---------------------------------------------------------------------------------------
 // Helpers for plugin authors. These call the same externs as hand-written plugins.
@@ -1301,32 +1376,141 @@ pub pure fn list_panel(layout: String, nodes: List<UiNode>) -> UiDocument {
     UiDocument(roots, nodes, layout)
 }
 
-// ---------------------------------------------------------------------------------------
-// Plugin storage (capabilities: ReadStorage, WriteStorage). Appended so ABI v1 stays
-// backward-compatible.
-//
-// Each plugin gets its own small key-value store per workspace, kept privately under the
-// Zeile data folder. A plugin can never read or change another plugin's store or another
-// workspace's store. Keys are 1 to 128 bytes of ASCII letters, digits, `.`, `_`, `-`, `:`
-// and `/`; values are UTF-8 text up to 64 KiB (encode structured data as JSON). Writes are
-// transactional like every other write: the host commits a run's storage writes together,
-// in call order, only after the run finishes cleanly, and refuses them all when the result
-// would exceed the store's limits (256 keys, 1 MiB). Within a run, `storage_get` already
-// sees the run's own queued writes. Drafts previewed in the Inspector never touch storage.
-// ---------------------------------------------------------------------------------------
+/// A vector drawing container (`NodeKind::Drawing`) with viewBox `width × height`.
+pub pure fn drawing(
+    id: String, width: Int, height: Int, title: String, children: List<Component>,
+) -> Component {
+    group(
+        UiNode(id, kind: NodeKind::Drawing, text: title, value: width, max: height),
+        children,
+    )
+}
 
-/// The value saved under `key` for this plugin and workspace, or `None` when nothing is
-/// saved, the key is invalid, or the host keeps no storage (for example in a preview).
-pub extern fn storage_get(key: String) -> Option<String>
+/// A filled or stroked rectangle (`NodeKind::DrawRect`) in drawing coordinates.
+/// Pass `radius > 0` for rounded corners, `fill_pct` in `1..=100` for fill opacity
+/// (`0` fills at 100% when `stroke == 0`, else outline-only; `-1` disables fill), and
+/// `stroke > 0` for an outline.
+pub pure fn draw_rect(
+    id: String, x: Int, y: Int, w: Int, h: Int, radius: Int,
+    face: Face, fill_pct: Int, stroke: Int,
+) -> Component {
+    let coords = if radius > 0 { [x, y, w, h, radius] } else { [x, y, w, h] }
+    leaf(UiNode(
+        id, kind: NodeKind::DrawRect, face, value: stroke, max: fill_pct, values: coords,
+    ))
+}
 
-/// Save `value` under `key`, replacing any earlier value. Answers `false` for an invalid
-/// key, a value over 64 KiB, too many storage writes in one run (32 by default), or in
-/// `view`.
-pub extern fn storage_set(key: String, value: String) -> Bool
+/// A filled or stroked circle (`NodeKind::DrawCircle`) centered at `(cx, cy)` with radius `r`.
+pub pure fn draw_circle(
+    id: String, cx: Int, cy: Int, r: Int,
+    face: Face, fill_pct: Int, stroke: Int,
+) -> Component {
+    leaf(UiNode(
+        id, kind: NodeKind::DrawCircle, face, value: stroke, max: fill_pct,
+        values: [cx, cy, r],
+    ))
+}
 
-/// Delete the value saved under `key`. Answers `true` even when nothing was saved, and
-/// `false` for an invalid key, too many storage writes in one run, or in `view`.
-pub extern fn storage_remove(key: String) -> Bool
+/// A filled or stroked ellipse (`NodeKind::DrawCircle`) centered at `(cx, cy)` with radii `(rx, ry)`.
+pub pure fn draw_ellipse(
+    id: String, cx: Int, cy: Int, rx: Int, ry: Int,
+    face: Face, fill_pct: Int, stroke: Int,
+) -> Component {
+    leaf(UiNode(
+        id, kind: NodeKind::DrawCircle, face, value: stroke, max: fill_pct,
+        values: [cx, cy, rx, ry],
+    ))
+}
+
+/// An open line or polyline (`NodeKind::DrawLine`) through `[x1, y1, x2, y2, ...]`.
+pub pure fn draw_line(id: String, points: List<Int>, face: Face, stroke: Int) -> Component {
+    leaf(UiNode(id, kind: NodeKind::DrawLine, face, value: stroke, values: points))
+}
+
+/// A closed polygon (`NodeKind::DrawLine`) through `[x1, y1, x2, y2, ...]`.
+/// Pass `fill_pct` in `1..=100` to fill (`0` or `-1` draws a closed outline only).
+pub pure fn draw_polygon(
+    id: String, points: List<Int>, face: Face, fill_pct: Int, stroke: Int,
+) -> Component {
+    let fill = if fill_pct <= 0 { -1 } else { fill_pct }
+    leaf(UiNode(
+        id, kind: NodeKind::DrawLine, face, value: stroke, max: fill, values: points,
+    ))
+}
+
+/// A declarative SVG 2 vector path (`NodeKind::DrawPath`) in drawing coordinates.
+/// `d` holds SVG path data (`M/L/H/V/C/S/Q/T/A/Z`); `label` is its accessible name.
+pub pure fn draw_path(
+    id: String, d: String, label: String, face: Face, fill_pct: Int, stroke: Int,
+) -> Component {
+    leaf(UiNode(
+        id, kind: NodeKind::DrawPath, text: label, detail: d, face,
+        value: stroke, max: fill_pct,
+    ))
+}
+
+/// A positioned text annotation (`NodeKind::DrawText`) at `(x, y)` in drawing coordinates.
+/// `size` is in points (`0` for default 11pt); `align` is `0` left, `1` center, or `2` right.
+pub pure fn draw_text(
+    id: String, x: Int, y: Int, label: String, face: Face, size: Int, align: Int,
+) -> Component {
+    leaf(UiNode(
+        id, kind: NodeKind::DrawText, text: label, face, value: size,
+        values: [x, y, align],
+    ))
+}
+
+/// Attach an accessible `label`, click/keyboard `action`, and `active` highlight to a drawing
+/// primitive or `Drawing` container component. An empty `label` preserves the existing text.
+pub pure fn draw_interactive(
+    comp: Component, label: String, action: Action, active: Bool,
+) -> Component {
+    if comp.nodes.is_empty() {
+        comp
+    } else {
+        let root = comp.nodes[0]
+        let next_text = if label == "" { root.text } else { label }
+        let mut nodes = [UiNode(..root, text: next_text, action: Some(action), active)]
+        for i in 1..comp.nodes.len() { nodes.push(comp.nodes[i]) }
+        Component(nodes)
+    }
+}
+
+/// Set a stroke dash length (`1..=32`) on a drawing primitive component.
+pub pure fn draw_dashed(comp: Component, dash: Int) -> Component {
+    if comp.nodes.is_empty() {
+        comp
+    } else {
+        let root = comp.nodes[0]
+        let mut nodes = [UiNode(..root, indent: dash)]
+        for i in 1..comp.nodes.len() { nodes.push(comp.nodes[i]) }
+        Component(nodes)
+    }
+}
+
+/// Set an explicit display height in logical points (`32..=1200`) on a `Drawing` component.
+pub pure fn draw_height(comp: Component, height_px: Int) -> Component {
+    if comp.nodes.is_empty() {
+        comp
+    } else {
+        let root = comp.nodes[0]
+        let mut nodes = [UiNode(..root, indent: height_px)]
+        for i in 1..comp.nodes.len() { nodes.push(comp.nodes[i]) }
+        Component(nodes)
+    }
+}
+
+/// Set an accessible description / subtitle `detail` on a `Drawing` or non-path primitive.
+pub pure fn draw_detail(comp: Component, detail: String) -> Component {
+    if comp.nodes.is_empty() {
+        comp
+    } else {
+        let root = comp.nodes[0]
+        let mut nodes = [UiNode(..root, detail)]
+        for i in 1..comp.nodes.len() { nodes.push(comp.nodes[i]) }
+        Component(nodes)
+    }
+}
 
 
 // ---------------------------------------------------------------------------------------

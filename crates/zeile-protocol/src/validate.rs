@@ -62,11 +62,37 @@ pub enum UiDocumentError {
     },
     /// A leaf kind (`Text`, `Metric`, `Button`, `Badge`, `Divider`, `Meter`, `Sparkline`,
     /// `HeroCard`, `ListItem`, `StatLine`, `Empty`, `Toggle`, `TextInput`, `Progress`,
-    /// `Slider`) lists children; only `Header`, `Section`, `Row`, `Col`, `Tabs`, `Tab`,
-    /// `Table`, `TableRow`, and `Grid` may have them.
+    /// `Slider`, `DrawRect`, `DrawCircle`, `DrawLine`, `DrawPath`, `DrawText`) lists
+    /// children; only `Header`, `Section`, `Row`, `Col`, `Tabs`, `Tab`, `Table`, `TableRow`,
+    /// `Grid`, and `Drawing` may have them.
     LeafWithChildren {
         index: usize,
         kind: NodeKind,
+    },
+    /// A [`NodeKind::Drawing`] holds more than [`crate::UiNode::MAX_DRAWING_PRIMITIVES`]
+    /// primitive children.
+    TooManyDrawingPrimitives {
+        index: usize,
+        count: usize,
+        max: usize,
+    },
+    /// A [`NodeKind::Drawing`] lists a child that is not a drawing primitive
+    /// ([`NodeKind::is_drawing_primitive`]).
+    InvalidDrawingChild {
+        parent: usize,
+        index: usize,
+        kind: NodeKind,
+    },
+    /// A drawing primitive (`DrawRect`, `DrawCircle`, `DrawLine`, `DrawPath`, `DrawText`)
+    /// appears outside a [`NodeKind::Drawing`] container.
+    DrawingPrimitiveOutsideDrawing {
+        index: usize,
+        kind: NodeKind,
+    },
+    /// A drawing primitive carries malformed or out-of-bounds geometry or path data.
+    InvalidDrawingPrimitive {
+        index: usize,
+        reason: &'static str,
     },
     /// A node's `icon` is not empty and not a lowercase kebab-case name of at most
     /// [`crate::MAX_ICON_BYTES`] bytes (see [`crate::UiNode::icon_is_valid`]).
@@ -135,6 +161,27 @@ impl fmt::Display for UiDocumentError {
                 "node {index} is a {} and cannot have children",
                 kind.name()
             ),
+            Self::TooManyDrawingPrimitives { index, count, max } => write!(
+                f,
+                "drawing {index} has {count} primitives; the limit is {max}"
+            ),
+            Self::InvalidDrawingChild {
+                parent,
+                index,
+                kind,
+            } => write!(
+                f,
+                "drawing {parent} lists child {index} of kind {}, which is not a drawing primitive",
+                kind.name()
+            ),
+            Self::DrawingPrimitiveOutsideDrawing { index, kind } => write!(
+                f,
+                "node {index} is a {} and must be a direct child of a Drawing",
+                kind.name()
+            ),
+            Self::InvalidDrawingPrimitive { index, reason } => {
+                write!(f, "drawing primitive {index} is invalid: {reason}")
+            }
             Self::InvalidIcon { index, icon } => write!(
                 f,
                 "node {index} has the icon `{}`; use a lowercase kebab-case name of at most {} bytes",
@@ -252,6 +299,12 @@ impl UiDocument {
             if index >= n {
                 return Err(UiDocumentError::InvalidRoot { position, index });
             }
+            if self.nodes[index].kind.is_drawing_primitive() {
+                return Err(UiDocumentError::DrawingPrimitiveOutsideDrawing {
+                    index,
+                    kind: self.nodes[index].kind,
+                });
+            }
         }
         for (parent, node) in self.nodes.iter().enumerate() {
             if let Some(&index) = node.children.iter().find(|&&c| c >= n) {
@@ -262,6 +315,38 @@ impl UiDocument {
                     index: parent,
                     kind: node.kind,
                 });
+            }
+            if node.kind == NodeKind::Drawing {
+                if node.children.len() > crate::abi::UiNode::MAX_DRAWING_PRIMITIVES {
+                    return Err(UiDocumentError::TooManyDrawingPrimitives {
+                        index: parent,
+                        count: node.children.len(),
+                        max: crate::abi::UiNode::MAX_DRAWING_PRIMITIVES,
+                    });
+                }
+                for &child in &node.children {
+                    let child_kind = self.nodes[child].kind;
+                    if !child_kind.is_drawing_primitive() {
+                        return Err(UiDocumentError::InvalidDrawingChild {
+                            parent,
+                            index: child,
+                            kind: child_kind,
+                        });
+                    }
+                }
+            } else {
+                for &child in &node.children {
+                    let child_kind = self.nodes[child].kind;
+                    if child_kind.is_drawing_primitive() {
+                        return Err(UiDocumentError::DrawingPrimitiveOutsideDrawing {
+                            index: child,
+                            kind: child_kind,
+                        });
+                    }
+                }
+            }
+            if node.kind.is_drawing_primitive() {
+                validate_drawing_primitive(parent, node)?;
             }
             if node.values.len() > MAX_SPARKLINE_VALUES {
                 return Err(UiDocumentError::TooManyValues {
@@ -361,6 +446,75 @@ impl UiDocument {
     pub fn node_by_id(&self, id: &str) -> Option<(usize, &crate::abi::UiNode)> {
         self.nodes.iter().enumerate().find(|(_, n)| n.id == id)
     }
+}
+
+fn validate_drawing_primitive(
+    index: usize,
+    node: &crate::abi::UiNode,
+) -> Result<(), UiDocumentError> {
+    let bad = |reason: &'static str| UiDocumentError::InvalidDrawingPrimitive { index, reason };
+    match node.kind {
+        NodeKind::DrawRect => {
+            if !matches!(node.values.len(), 4 | 5) {
+                return Err(bad(
+                    "DrawRect requires 4 or 5 values: [x, y, w, h] or [x, y, w, h, radius]",
+                ));
+            }
+            if node.values[2] <= 0 || node.values[3] <= 0 {
+                return Err(bad("DrawRect width and height must be positive"));
+            }
+            if node.values.get(4).is_some_and(|&r| r < 0) {
+                return Err(bad("DrawRect corner radius cannot be negative"));
+            }
+        }
+        NodeKind::DrawCircle => {
+            if !matches!(node.values.len(), 3 | 4) {
+                return Err(bad(
+                    "DrawCircle requires 3 or 4 values: [cx, cy, r] or [cx, cy, rx, ry]",
+                ));
+            }
+            if node.values[2] <= 0 || node.values.get(3).is_some_and(|&ry| ry <= 0) {
+                return Err(bad("DrawCircle radii must be positive"));
+            }
+        }
+        NodeKind::DrawLine => {
+            if node.values.len() < 4 || !node.values.len().is_multiple_of(2) {
+                return Err(bad(
+                    "DrawLine requires an even list of at least 4 coordinates [x1, y1, x2, y2, ...]",
+                ));
+            }
+            if node.max > 0 && node.values.len() < 6 {
+                return Err(bad(
+                    "filled DrawLine polygon requires at least 3 points (6 coordinates)",
+                ));
+            }
+        }
+        NodeKind::DrawPath => {
+            if node.values.len() > 3 {
+                return Err(bad(
+                    "DrawPath accepts at most 3 style flags in `values`: [fill_rule, line_cap, line_join]",
+                ));
+            }
+            crate::abi::UiNode::validate_draw_path(&node.detail).map_err(bad)?;
+        }
+        NodeKind::DrawText => {
+            if !matches!(node.values.len(), 2 | 3) {
+                return Err(bad(
+                    "DrawText requires 2 or 3 values: [x, y] or [x, y, align]",
+                ));
+            }
+            if node.text.is_empty()
+                || node.text.len() > crate::abi::UiNode::MAX_DRAW_TEXT_BYTES
+                || node.text.contains(['\n', '\r'])
+            {
+                return Err(bad(
+                    "DrawText requires a non-empty single-line `text` of at most 256 bytes",
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Why a [`ThemeDef`] was rejected.
@@ -590,7 +744,9 @@ impl PluginView {
             if !position {
                 return Err(ViewError::InvalidSurface("invalid slot or source line"));
             }
-            if !short_label(&node.id, 96)
+            if node.kind == NodeKind::Drawing
+                || node.kind.is_drawing_primitive()
+                || !short_label(&node.id, 96)
                 || !ids.insert(&node.id)
                 || !node.children.is_empty()
                 || !node.icon_is_valid()

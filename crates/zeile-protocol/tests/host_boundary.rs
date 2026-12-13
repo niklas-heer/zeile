@@ -59,6 +59,8 @@ pub fn every_kind() -> List<editor.NodeKind> {
         editor.NodeKind::Toggle, editor.NodeKind::TextInput, editor.NodeKind::Tabs,
         editor.NodeKind::Tab, editor.NodeKind::Table, editor.NodeKind::TableRow,
         editor.NodeKind::Grid, editor.NodeKind::Progress, editor.NodeKind::Slider,
+        editor.NodeKind::Drawing, editor.NodeKind::DrawRect, editor.NodeKind::DrawCircle,
+        editor.NodeKind::DrawLine, editor.NodeKind::DrawPath, editor.NodeKind::DrawText,
     ]
 }
 
