@@ -204,6 +204,9 @@ impl ChangeSet {
                 if !text.is_char_boundary(o) {
                     return Err(ChangeSetError::NotCharBoundary(o));
                 }
+                if e.start == e.end {
+                    break;
+                }
             }
         }
         Ok(())
@@ -219,7 +222,11 @@ impl ChangeSet {
             inverse.push(Edit::new(
                 ByteOffset(new_start),
                 ByteOffset(new_start + e.insert.len()),
-                original.slice_str(e.start, e.end).into_owned(),
+                if e.start == e.end {
+                    String::new()
+                } else {
+                    original.slice_str(e.start, e.end).into_owned()
+                },
             ));
         }
         Self::new(inverse)
@@ -228,6 +235,19 @@ impl ChangeSet {
     /// Applies the change set and returns the matching tree-sitter edits.
     pub fn apply(&self, text: &mut DocumentText) -> Result<Vec<TreeSitterEdit>, ChangeSetError> {
         self.validate(text)?;
+        Ok(self.apply_validated(text))
+    }
+
+    /// Build the inverse and apply to the same snapshot with a single validation.
+    pub(crate) fn apply_with_inverse(
+        &self,
+        text: &mut DocumentText,
+    ) -> Result<(Self, Vec<TreeSitterEdit>), ChangeSetError> {
+        let inverse = self.invert(text)?;
+        Ok((inverse, self.apply_validated(text)))
+    }
+
+    fn apply_validated(&self, text: &mut DocumentText) -> Vec<TreeSitterEdit> {
         let point = |t: &DocumentText, b: usize| {
             let (line, col) = t.line_col_bytes(ByteOffset(b));
             TreeSitterPoint {
@@ -240,7 +260,16 @@ impl ChangeSet {
         // edit is then expressed in the document as it is at that moment.
         for e in self.edits.iter().rev() {
             let start_position = point(text, e.start.0);
-            let old_end_position = point(text, e.end.0);
+            let inline = text.edit_stays_on_line(e.start.0, e.end.0, &e.insert);
+            let same_row = |bytes| TreeSitterPoint {
+                row: start_position.row,
+                column: start_position.column + bytes,
+            };
+            let old_end_position = if inline || e.start == e.end {
+                same_row(e.deleted_len())
+            } else {
+                point(text, e.end.0)
+            };
             text.replace_range(e.start.0, e.end.0, &e.insert);
             let new_end_byte = e.start.0 + e.insert.len();
             out.push(TreeSitterEdit {
@@ -249,10 +278,14 @@ impl ChangeSet {
                 new_end_byte,
                 start_position,
                 old_end_position,
-                new_end_position: point(text, new_end_byte),
+                new_end_position: if inline {
+                    same_row(e.insert.len())
+                } else {
+                    point(text, new_end_byte)
+                },
             });
         }
-        Ok(out)
+        out
     }
 
     /// Maps a pre-change offset to the post-change document.
@@ -561,6 +594,29 @@ mod tests {
 
     fn b(n: usize) -> ByteOffset {
         ByteOffset(n)
+    }
+
+    #[test]
+    fn edit_positions_match_the_rope_across_line_breaks_and_chunk_edges() {
+        let source = "a\r\nb\rc\n日\u{85}d\u{2028}e\u{2029}f\u{0b}g\u{0c}h".repeat(90);
+        let original = DocumentText::from(source.as_str());
+        let point = |doc: &DocumentText, byte: usize| {
+            let (line, column) = doc.line_col_bytes(b(byte));
+            TreeSitterPoint {
+                row: line.0,
+                column,
+            }
+        };
+        for (start, ch) in source.char_indices().step_by(7) {
+            for (end, insert) in [(start, "é"), (start + ch.len_utf8(), ""), (start, "\r\n")] {
+                let mut doc = original.clone();
+                let changes = ChangeSet::new(vec![Edit::new(b(start), b(end), insert)]).unwrap();
+                let edit = changes.apply(&mut doc).unwrap()[0];
+                assert_eq!(edit.start_position, point(&original, start));
+                assert_eq!(edit.old_end_position, point(&original, end));
+                assert_eq!(edit.new_end_position, point(&doc, start + insert.len()));
+            }
+        }
     }
 
     #[test]

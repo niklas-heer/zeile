@@ -569,7 +569,10 @@ impl DocumentText {
     #[must_use]
     pub fn snap(&self, offset: ByteOffset) -> ByteOffset {
         let b = offset.0.min(self.rope.len_bytes());
-        ByteOffset(self.rope.char_to_byte(self.rope.byte_to_char(b)))
+        // Rope chunks always start on UTF-8 boundaries. Check the local
+        // bytes instead of walking the tree twice to convert via char indices.
+        let (chunk, start, _, _) = self.rope.chunk_at_byte(b);
+        ByteOffset(start + chunk.floor_char_boundary(b - start))
     }
 
     #[must_use]
@@ -750,6 +753,26 @@ impl DocumentText {
             Some(s) => Cow::Borrowed(s),
             None => Cow::Owned(slice.to_string()),
         }
+    }
+
+    /// Can both edit endpoints be computed from the start row and byte column?
+    /// Stay in one chunk and cap the scan. Use the full line lookup for edits
+    /// adjacent to a CR, since they can split or join a CRLF pair.
+    pub(crate) fn edit_stays_on_line(&self, start: usize, end: usize, insert: &str) -> bool {
+        const BREAKS: [char; 7] = [
+            '\n', '\r', '\u{0b}', '\u{0c}', '\u{85}', '\u{2028}', '\u{2029}',
+        ];
+        if end - start > 256 || insert.len() > 256 || insert.contains(BREAKS) {
+            return false;
+        }
+        let (chunk, base, _, _) = self.rope.chunk_at_byte(start);
+        let at = start - base;
+        if start > 0 && (at == 0 || chunk.as_bytes()[at - 1] == b'\r') {
+            return false;
+        }
+        chunk
+            .get(at..end - base)
+            .is_some_and(|removed| !removed.contains(BREAKS))
     }
 
     /// The bytes from `byte` to the end of the rope chunk that contains it,

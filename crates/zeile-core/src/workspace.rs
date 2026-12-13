@@ -165,8 +165,7 @@ impl TextDocument {
                 actual: self.revision,
             });
         }
-        let inverse = tx.changes.invert(&self.text)?;
-        let syntax_edits = tx.changes.apply(&mut self.text)?;
+        let (inverse, syntax_edits) = tx.changes.apply_with_inverse(&mut self.text)?;
         let mut selection = tx
             .next_selection
             .clone()
