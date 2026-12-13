@@ -2,9 +2,9 @@
 
 Run `zeile --scene drawing` to try the example without installing it. The plugin draws three panels in Morrow.
 
-- **Chart** lets you select a bar or the peak of a curve.
+- **Chart** lets you select a bar, click the curve peak, or drag the red budget handle vertically (or nudge it with `Up`/`Down` arrows).
 - **Diagram** lets you select services and follow their connections.
-- **Sketch** connects the points you place. Click inside the ring to add a point in its hollow center.
+- **Sketch** connects the points you place. Click anywhere (including inside the hollow center of the ring) to add a pin. Drag any pin to reshape the line, press `Escape` mid-drag to revert, or focus a pin and move it with arrow keys.
 
 The shapes follow your theme. You can also use the keyboard to activate controls or open the text version of the panel.
 

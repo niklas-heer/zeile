@@ -50,10 +50,12 @@ pub enum CapabilityKind {
     ReadStorage,
     /// Save or remove values in this plugin's own private storage for this workspace.
     WriteStorage,
+    /// Send small named signals to plugins that opted into receiving them.
+    SignalPlugins,
 }
 
 impl CapabilityKind {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::ReadBuffer,
         Self::ReadWorkspaceMetadata,
         Self::ReadTerminal,
@@ -71,6 +73,7 @@ impl CapabilityKind {
         Self::Projects,
         Self::Agent,
         Self::ManagePlugins,
+        Self::SignalPlugins,
     ];
 
     /// Whether this capability changes editor, repository, or machine state.
@@ -87,6 +90,7 @@ impl CapabilityKind {
                 | Self::ManagePlugins
                 | Self::WriteForge
                 | Self::WriteStorage
+                | Self::SignalPlugins
         )
     }
 
@@ -110,6 +114,7 @@ impl CapabilityKind {
             Self::WriteForge => "Change pull and merge requests",
             Self::ReadStorage => "Read its saved data",
             Self::WriteStorage => "Save data",
+            Self::SignalPlugins => "Signal other plugins",
         }
     }
 
@@ -160,6 +165,9 @@ impl CapabilityKind {
             }
             Self::WriteStorage => {
                 "Can save and delete small values for this project in its own private storage under your Zeile data folder, up to a fixed size limit."
+            }
+            Self::SignalPlugins => {
+                "Can send a few small named messages per run to plugins that chose to receive them. Receivers handle a message without gaining any extra access."
             }
         }
     }
@@ -460,6 +468,16 @@ pub const EDITOR_EXTERNS: &[ExternCapability] = &[
         "editor.storage_remove",
         CapabilityKind::WriteStorage,
         "delete values it saved for this project",
+    ),
+    ext(
+        "editor.emit_signal",
+        CapabilityKind::SignalPlugins,
+        "send small named signals to plugins that subscribed to them",
+    ),
+    ext(
+        "editor.syntax_query",
+        CapabilityKind::ReadBuffer,
+        "read the syntax tree of the open file",
     ),
 ];
 

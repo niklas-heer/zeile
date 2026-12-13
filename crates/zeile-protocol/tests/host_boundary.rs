@@ -167,6 +167,7 @@ fn sample_view() -> PluginView {
             }],
         },
         source: None,
+        language_tools: None,
         surfaces: Vec::new(),
         keys: BTreeMap::from([
             ("s".to_owned(), Action::new("stage")),

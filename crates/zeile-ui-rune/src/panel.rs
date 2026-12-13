@@ -332,6 +332,16 @@ fn render_node<S: 'static>(
 ) -> El {
     let built = render_widget(t, plugin, doc, idx, depth, budget, surface, bindings);
     if let Some(node) = doc.nodes.get(idx) {
+        // Inspect mode finds the owning plugin and node from this marker.
+        let id = if node.id.is_empty() {
+            format!("#{idx}")
+        } else {
+            node.id.clone()
+        };
+        let built = built.data(crate::inspect::InspectNode {
+            plugin: crate::inspect::scope_owner(plugin).to_owned(),
+            node: id,
+        });
         inspectable(built, plugin, node, bindings)
     } else {
         built

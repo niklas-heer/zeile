@@ -4,7 +4,7 @@ Zeile’s [Morrow](https://github.com/morrow-lang/morrow) plugins share the publ
 
 Rust handles native rendering, approvals and document transactions. Some built-in tools also have dedicated Rust views and actions.
 
-Try [source views and language support](../docs/projections.md), [custom motions](../docs/motions.md), [vector graphics](../docs/drawing.md) or [window layouts](../docs/layout.md). [Shared modules](../docs/modules.md) reuse code across plugins. [Plugin storage](../docs/storage.md) keeps project preferences. The [sharing guide](../docs/sharing.md) covers offline bundles.
+Try [source views and language support](../docs/projections.md), [completions, diagnostics and symbols](../docs/language-tools.md), [custom motions](../docs/motions.md), [syntax tree queries](../docs/syntax-queries.md), [vector graphics](../docs/drawing.md) or [window layouts](../docs/layout.md). [Shared modules](../docs/modules.md) reuse code across plugins. [Plugin storage](../docs/storage.md) keeps project preferences. [Events and signals](../docs/events.md) cover hooks, background work and consent-based plugin-to-plugin messages. The [sharing guide](../docs/sharing.md) covers offline bundles.
 
 ## Built-in plugins
 

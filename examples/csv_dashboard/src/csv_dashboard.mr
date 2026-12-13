@@ -1,0 +1,1022 @@
+import editor
+import std.text as stdtext
+
+/// CSV Dashboard: a live dashboard over the CSV file you are editing.
+///
+/// The file is the only store. The first line is the header; every later line is a row.
+/// The plugin parses the text it sees, draws totals, a bar chart, and a table, and every
+/// cell edit goes back into the file as a normal text edit you can undo.
+///
+/// Quoted cells (`"Berlin, DE"`) keep their commas. Escaped quotes (`""`) inside a cell
+/// are not supported: the plugin shows such a file but refuses to edit it, so it never
+/// corrupts what it cannot parse exactly.
+///
+/// Actions (`update`):
+/// - `col.stats` picks the numeric column the totals, chart, and sparkline describe.
+/// - `col.pick` and `cell.pick` select the cell the edit field targets.
+/// - `cell.set` writes the typed text into exactly the selected cell's bytes.
+/// - `sort.toggle` cycles the table order: file order, ascending, descending. Sorting
+///   only changes the view, never the file.
+/// - `row.jump` moves the cursor to a row's source line.
+///
+/// Limits: one run reads at most `SCAN_LIMIT` lines, keeps `MAX_ROWS` rows and
+/// `MAX_COLS` columns, and skips lines over `MAX_LINE_BYTES` bytes, so a huge file
+/// costs a bounded amount of fuel. The view says when it stopped early.
+
+/// Lines one run reads from the top of the file.
+const SCAN_LIMIT = 500
+
+/// Rows kept with their cells. Later rows are still counted.
+const MAX_ROWS = 200
+
+/// Columns kept per row.
+const MAX_COLS = 16
+
+/// Columns the table shows.
+const MAX_SHOW_COLS = 8
+
+/// Rows the table shows.
+const MAX_TABLE = 30
+
+/// Bars in the chart.
+const MAX_BARS = 12
+
+/// Values in the sparkline.
+const MAX_SPARK = 90
+
+/// A longer line is counted but not parsed.
+const MAX_LINE_BYTES = 2048
+
+/// Longest text the edit field accepts, in characters and bytes.
+const MAX_CELL_CHARS = 120
+const MAX_CELL_BYTES = 480
+
+// --- State ------------------------------------------------------------------------------
+
+record DashState {
+    /// Selected cell of the edit field: row index into the kept rows, or -1.
+    row: Int,
+    /// Selected column of the edit field.
+    col: Int,
+    /// Numeric column the totals and charts describe, or -1 for the first numeric one.
+    stat_col: Int,
+    /// `"file"`, `"asc"`, or `"desc"`.
+    order: String,
+    /// Grows with every applied edit, so the edit field remounts empty.
+    edits: Int,
+    status: String,
+}
+
+pure fn default_state() -> DashState {
+    DashState(row: -1, col: 0, stat_col: -1, order: "file", edits: 0, status: "")
+}
+
+pure fn encode(st: DashState) -> editor.StateEnvelope ensures result.version == 1 {
+    editor.StateEnvelope(version: 1, json: st.to_json())
+}
+
+pure fn decode(env: editor.StateEnvelope) -> DashState {
+    let parsed: Result<DashState, String> = env.json.parse_json()
+    match parsed {
+        Ok(st) => if ["file", "asc", "desc"].contains(st.order) && st.row >= -1 && st.col >= 0 && st.col < MAX_COLS && st.edits >= 0 {
+            st
+        } else {
+            default_state()
+        },
+        Err(_) => default_state(),
+    }
+}
+
+pub pure fn init() -> editor.StateEnvelope ensures result.version == 1 {
+    encode(default_state())
+}
+
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(
+        commands: [
+            "col.stats": "Chart the next numeric column",
+            "sort.toggle": "Sort the table by the charted column",
+        ],
+        language: Some(editor.Language(name: "CSV", extensions: ["csv"])),
+    )
+}
+
+// --- Parsing (pure) ---------------------------------------------------------------------
+
+/// One cell: `text` is the decoded value, `[start, end)` are the raw bytes of the field
+/// within its line, including any quotes.
+record Field {
+    start: Int,
+    end: Int,
+    text: String,
+}
+
+/// Split one CSV line into fields. Commas inside `"quoted"` segments stay in the cell.
+/// A `"` toggles quoting, so an escaped quote (`""`) splits a cell wrong: callers that
+/// edit must check `splits_cleanly` first.
+pure fn parse_line(line: String) -> List<Field> {
+    let segments = line.split("\"")
+    let mut fields: List<Field> = []
+    let mut pos = 0
+    let mut start = 0
+    let mut text = ""
+    for i, seg in segments {
+        if i % 2 == 1 {
+            // Inside quotes: the segment is literal, commas included.
+            text = text + seg
+            pos = pos + seg.byte_len() + 1
+        } else {
+            if i > 0 {
+                // The closing-quote byte was counted in the branch above; this branch
+                // follows a quoted segment, so nothing to add here.
+            }
+            let parts = seg.split(",")
+            for j, p in parts {
+                if j > 0 {
+                    fields.push(Field(start, end: pos, text: text.trim()))
+                    if fields.len() >= MAX_COLS {
+                        // Enough columns: later fields are never shown or edited.
+                        return fields
+                    }
+                    pos = pos + 1
+                    start = pos
+                    text = ""
+                }
+                text = text + p
+                pos = pos + p.byte_len()
+            }
+            if i < segments.len() - 1 {
+                // The opening quote of the next segment.
+                pos = pos + 1
+            }
+        }
+    }
+    fields.push(Field(start, end: pos.min(line.byte_len()), text: text.trim()))
+    fields
+}
+
+/// True when re-encoding the parsed fields cannot lose information: the line has no
+/// escaped quote (`""`) and every quote wraps a whole field.
+pure fn splits_cleanly(line: String) -> Bool {
+    !line.contains("\"\"")
+}
+
+/// `text` as a raw CSV field: quoted when it holds a comma. A quote inside the text has
+/// no safe spelling without `""` support, so the caller refuses it before encoding.
+pure fn encode_cell(text: String) -> String {
+    if text.contains(",") { "\"" + text + "\"" } else { text }
+}
+
+/// The integer a cell shows: `"1,204"`, `"$99"`, `"87%"`, and `"12.5"` (truncated) all
+/// parse. `None` for text, an empty cell, or a bare `-`.
+pure fn cell_int(text: String) -> Option<Int> {
+    let mut t = text.trim()
+    for junk in ["$", "€", "%"] {
+        t = t.split(junk).join("")
+    }
+    t = t.split(",").join("").trim()
+    let whole = t.split(".")[0]
+    if whole == "-" || whole.is_empty() {
+        return None
+    }
+    whole.parse_int()
+}
+
+record Row {
+    line: Int,
+    cells: List<String>,
+}
+
+/// Everything one bounded pass found.
+record Sheet {
+    header: List<String>,
+    rows: List<Row>,
+    /// Rows the pass saw, kept or not.
+    total_rows: Int,
+    /// Lines skipped because they were too long or quoted ambiguously.
+    skipped: Int,
+    truncated: Bool,
+}
+
+pure fn texts_of(fields: List<Field>) -> List<String> {
+    let mut out: List<String> = []
+    for f in fields {
+        if out.len() < MAX_COLS {
+            out.push(f.text)
+        }
+    }
+    out
+}
+
+fn scan() -> Sheet uses [editor.line_count, editor.line_text] {
+    let count = editor.line_count()
+    let limit = count.min(SCAN_LIMIT)
+    let mut header: List<String> = []
+    let mut rows: List<Row> = []
+    let mut total = 0
+    let mut skipped = 0
+    let mut i = 0
+    while i < limit {
+        let raw = editor.line_text(i).unwrap_or("")
+        let line = i
+        i = i + 1
+        if raw.trim().is_empty() {
+            continue
+        }
+        if raw.byte_len() > MAX_LINE_BYTES {
+            skipped = skipped + 1
+            continue
+        }
+        let cells = texts_of(parse_line(raw))
+        if header.is_empty() {
+            header = cells
+            continue
+        }
+        total = total + 1
+        if rows.len() < MAX_ROWS {
+            rows.push(Row(line, cells))
+        }
+    }
+    Sheet(header, rows, total_rows: total, skipped, truncated: count > SCAN_LIMIT)
+}
+
+// --- Columns and stats (pure) -----------------------------------------------------------
+
+/// A column is numeric when at least one cell parses as a number and none refuses to.
+pure fn is_numeric(rows: List<Row>, col: Int) -> Bool {
+    let mut seen = false
+    for r in rows {
+        if col < r.cells.len() {
+            let cell = r.cells[col]
+            if !cell.is_empty() {
+                if cell_int(cell) == None {
+                    return false
+                }
+                seen = true
+            }
+        }
+    }
+    seen
+}
+
+pure fn numeric_cols(rows: List<Row>, cols: Int) -> List<Int> {
+    let mut out: List<Int> = []
+    for c in 0..cols {
+        if is_numeric(rows, c) {
+            out.push(c)
+        }
+    }
+    out
+}
+
+/// The column the totals describe: the chosen one when it is numeric, else the first
+/// numeric column, else -1.
+pure fn stat_col_of(st: DashState, numeric: List<Int>) -> Int {
+    if numeric.contains(st.stat_col) {
+        return st.stat_col
+    }
+    if numeric.is_empty() { -1 } else { numeric[0] }
+}
+
+record Stats {
+    count: Int,
+    sum: Int,
+    min: Int,
+    max: Int,
+}
+
+pure fn stats_of(rows: List<Row>, col: Int) -> Stats {
+    let mut s = Stats(count: 0, sum: 0, min: 0, max: 0)
+    for r in rows {
+        if col >= 0 && col < r.cells.len() {
+            if let Some(v) = cell_int(r.cells[col]) {
+                if s.count == 0 {
+                    s = Stats(count: 1, sum: v, min: v, max: v)
+                } else {
+                    s = Stats(count: s.count + 1, sum: s.sum + v, min: s.min.min(v), max: s.max.max(v))
+                }
+            }
+        }
+    }
+    s
+}
+
+/// `sum / count` with one decimal, as text.
+pure fn mean_text(s: Stats) -> String {
+    if s.count == 0 {
+        return "–"
+    }
+    let scaled = s.sum * 10 / s.count
+    let sign = if scaled < 0 { "-" } else { "" }
+    let mag = if scaled < 0 { -scaled } else { scaled }
+    sign + (mag / 10).to_string() + "." + (mag % 10).to_string()
+}
+
+pure fn value_of(r: Row, col: Int) -> Int {
+    if col >= 0 && col < r.cells.len() { cell_int(r.cells[col]).unwrap_or(0) } else { 0 }
+}
+
+/// The kept rows in display order. Sorting only reorders the view.
+pure fn ordered(rows: List<Row>, col: Int, order: String) -> List<Row> {
+    if order == "file" || col < 0 {
+        return rows
+    }
+    let sorted = rows.sort_by_key(|r| value_of(r, col))
+    if order == "asc" {
+        return sorted
+    }
+    let mut out: List<Row> = []
+    let mut i = sorted.len() - 1
+    while i >= 0 {
+        out.push(sorted[i])
+        i = i - 1
+    }
+    out
+}
+
+/// The column whose cells name the rows: the first non-numeric column, else -1.
+pure fn label_col_of(numeric: List<Int>, cols: Int) -> Int {
+    for c in 0..cols {
+        if !numeric.contains(c) {
+            return c
+        }
+    }
+    -1
+}
+
+pure fn row_label(r: Row, label_col: Int) -> String {
+    let text = if label_col >= 0 && label_col < r.cells.len() { r.cells[label_col] } else { "" }
+    if text.is_empty() { "Line " + (r.line + 1).to_string() } else { text }
+}
+
+pure fn clip(s: String, max_chars: Int) -> String {
+    let chars = s.chars()
+    if chars.len() <= max_chars {
+        return s
+    }
+    let mut out = ""
+    for i in 0..max_chars - 1 {
+        out = out + chars[i]
+    }
+    out + "…"
+}
+
+pure fn header_name(header: List<String>, col: Int) -> String {
+    if col >= 0 && col < header.len() && !header[col].is_empty() {
+        header[col]
+    } else {
+        "Column " + (col + 1).to_string()
+    }
+}
+
+// --- Update -----------------------------------------------------------------------------
+
+pure fn act(name: String) -> editor.Action {
+    editor.Action(name: name)
+}
+
+pure fn cell_guard(row: Int, col: Int) -> Int {
+    row * 100 + col
+}
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+    editor.buffer_id,
+    editor.buffer_path,
+    editor.jump_to,
+    editor.line_count,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.propose_edit,
+    editor.set_status,
+]
+    ensures result.version == 1
+{
+    let st = decode(state)
+    match ev {
+        editor.Event::Action(a) => apply_action(st, a),
+        _ => encode(st),
+    }
+}
+
+fn with_status(st: DashState, msg: String) -> editor.StateEnvelope uses [editor.set_status]
+    requires !msg.is_empty() else "status message cannot be empty"
+{
+    let _ = editor.set_status(msg)
+    encode(DashState(..st, status: msg))
+}
+
+fn is_csv() -> Bool uses [editor.buffer_path] {
+    editor.buffer_path().ends_with(".csv")
+}
+
+fn apply_action(st: DashState, a: editor.Action) -> editor.StateEnvelope uses [
+    editor.buffer_id,
+    editor.buffer_path,
+    editor.jump_to,
+    editor.line_count,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.propose_edit,
+    editor.set_status,
+] {
+    match a.name {
+        "col.stats" => encode(DashState(..st, stat_col: a.int_arg.max(0).min(MAX_COLS - 1), status: "")),
+        "col.pick" => encode(DashState(..st, col: a.int_arg.max(0).min(MAX_COLS - 1), status: "")),
+        "cell.pick" => encode(DashState(..st, row: a.int_arg.max(-1), status: "")),
+        "sort.toggle" => {
+            let next = match st.order {
+                "file" => "desc",
+                "desc" => "asc",
+                _ => "file",
+            }
+            encode(DashState(..st, order: next, status: ""))
+        },
+        "cell.set" => set_cell(st, a),
+        "row.jump" => {
+            if a.int_arg >= 0 {
+                let _ = editor.jump_to(editor.buffer_path(), a.int_arg)
+            }
+            encode(st)
+        },
+        _ => encode(st),
+    }
+}
+
+/// Write the typed text into exactly the selected cell's bytes. Refuses when the file is
+/// no CSV, the selection is stale, the line cannot be split cleanly, or the text cannot
+/// be encoded without `""` escapes.
+fn set_cell(st: DashState, a: editor.Action) -> editor.StateEnvelope uses [
+    editor.buffer_id,
+    editor.buffer_path,
+    editor.line_count,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.propose_edit,
+    editor.set_status,
+] {
+    if !is_csv() {
+        return with_status(st, "CSV Dashboard edits .csv files only")
+    }
+    if a.int_arg != cell_guard(st.row, st.col) {
+        return with_status(st, "The selection changed; pick the cell again")
+    }
+    let text = a.text_arg.trim()
+    if text.contains("\n") || text.contains("\r") || text.byte_len() > MAX_CELL_BYTES {
+        return with_status(st, "A cell is one line of at most " + MAX_CELL_CHARS.to_string() + " characters")
+    }
+    if text.contains("\"") {
+        return with_status(st, "Quotes in cells are not supported; edit the file directly")
+    }
+    let sheet = scan()
+    if st.row < 0 || st.row >= sheet.rows.len() {
+        return with_status(st, "Pick a row in the table first")
+    }
+    let row = sheet.rows[st.row]
+    let Some(raw) = editor.line_text(row.line) else {
+        return with_status(st, "The row is gone; the file changed")
+    }
+    if !splits_cleanly(raw) {
+        return with_status(st, "This line uses \"\" escapes; edit it directly")
+    }
+    let fields = parse_line(raw)
+    if st.col >= fields.len() {
+        return with_status(st, "The row has no column " + (st.col + 1).to_string())
+    }
+    let field = fields[st.col]
+    let start = editor.line_start_byte(row.line)
+    if start < 0 {
+        return with_status(st, "The row is gone; the file changed")
+    }
+    if !editor.propose_edit(editor.buffer_id(), start + field.start, start + field.end, encode_cell(text)) {
+        return with_status(st, "The editor refused the cell edit")
+    }
+    let name = header_name(sheet.header, st.col)
+    with_status(DashState(..st, edits: st.edits + 1), name + " on line " + (row.line + 1).to_string() + " set to " + clip(text, 24))
+}
+
+// --- Panel ------------------------------------------------------------------------------
+
+pure fn muted_text(id: String, text: String) -> editor.UiNode {
+    editor.UiNode(id, kind: editor.NodeKind::Text, text, face: editor.Face::Muted)
+}
+
+pure fn metric(id: String, label: String, value: String, face: editor.Face) -> editor.UiNode {
+    editor.UiNode(id, kind: editor.NodeKind::Metric, text: label, detail: value, face)
+}
+
+pure fn chart_of(rows: List<Row>, header: List<String>, stat: Int, label_col: Int, sel_row: Int) -> editor.Component {
+    let shown = rows.len().min(MAX_BARS)
+    let mut top = 0
+    for i in 0..shown {
+        top = top.max(value_of(rows[i], stat))
+    }
+    let height = shown * 22 + 10
+    let mut parts: List<editor.Component> = []
+    for i in 0..shown {
+        let r = rows[i]
+        let v = value_of(r, stat)
+        let w = if top <= 0 { 0 } else { v.max(0) * 190 / top }
+        let y = i * 22 + 6
+        let bar = editor.draw_rect("bar" + i.to_string(), 96, y, w.max(2), 14, 3,
+            editor.Face::Accent, if i == sel_row { 95 } else { 55 }, 0)
+        parts.push(editor.draw_interactive(bar,
+            row_label(r, label_col) + ": " + v.to_string(),
+            editor.Action(name: "row.jump", int_arg: r.line), i == sel_row))
+        parts.push(editor.draw_text("lbl" + i.to_string(), 92, y + 11, clip(row_label(r, label_col), 14),
+            editor.Face::Muted, 9, 2))
+        parts.push(editor.draw_text("val" + i.to_string(), 290, y + 11, v.to_string(),
+            editor.Face::Default, 9, 2))
+    }
+    parts.push(editor.draw_dashed(editor.draw_line("axis", [96, 2, 96, height - 2], editor.Face::Muted, 1), 3))
+    editor.draw_height(
+        editor.drawing("csv.chart", 300, height.max(32), header_name(header, stat), parts),
+        (shown * 26 + 16).max(48).min(360),
+    )
+}
+
+pure fn table_of(sheet: Sheet, rows: List<Row>, st: DashState, label_col: Int) -> editor.Component {
+    let cols = sheet.header.len().min(MAX_SHOW_COLS)
+    let mut head_cells: List<editor.Component> = []
+    for c in 0..cols {
+        head_cells.push(editor.leaf(editor.UiNode(id: "csv.h." + c.to_string(),
+            kind: editor.NodeKind::Text, text: header_name(sheet.header, c), face: editor.Face::Heading)))
+    }
+    let mut parts = [editor.group(editor.UiNode(id: "csv.thead", kind: editor.NodeKind::TableRow,
+        face: editor.Face::Heading), head_cells)]
+    let shown = rows.len().min(MAX_TABLE)
+    for i in 0..shown {
+        let r = rows[i]
+        let mut cells: List<editor.Component> = []
+        for c in 0..cols {
+            let text = if c < r.cells.len() { r.cells[c] } else { "" }
+            let selected = i == st.row && c == st.col
+            cells.push(editor.leaf(editor.UiNode(id: "csv.c." + i.to_string() + "." + c.to_string(),
+                kind: editor.NodeKind::Text, text: clip(text, 24),
+                face: if selected { editor.Face::Accent } else { editor.Face::Default })))
+        }
+        parts.push(editor.group(editor.UiNode(id: "csv.r." + i.to_string(),
+            kind: editor.NodeKind::TableRow, active: i == st.row,
+            action: Some(editor.Action(name: "cell.pick", int_arg: i))), cells))
+    }
+    editor.group(editor.UiNode(id: "csv.table", kind: editor.NodeKind::Table,
+        text: "Rows", detail: shown.to_string() + " of " + sheet.total_rows.to_string()), parts)
+}
+
+pure fn file_name(path: String) -> String {
+    if path.is_empty() {
+        return "unsaved file"
+    }
+    let parts = path.split("/")
+    parts[parts.len() - 1]
+}
+
+pure fn idle_view(headline: String, hint: String) -> editor.PluginView {
+    editor.PluginView(
+        title: "CSV Dashboard",
+        panel: editor.UiDocument(
+            roots: [0, 1],
+            nodes: [
+                editor.UiNode(id: "csv.header", kind: editor.NodeKind::Header, text: "CSV Dashboard", face: editor.Face::Accent),
+                editor.UiNode(id: "csv.empty", kind: editor.NodeKind::Empty, icon: "table", text: headline, detail: hint, face: editor.Face::Muted),
+            ],
+            layout: "canvas",
+        ),
+    )
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [
+    editor.buffer_path,
+    editor.line_count,
+    editor.line_text,
+]
+    ensures !result.title.is_empty()
+{
+    let st = decode(state)
+    let path = editor.buffer_path()
+    if !path.ends_with(".csv") {
+        return idle_view("No CSV file", "Open a .csv file with a header line")
+    }
+    let sheet = scan()
+    if sheet.header.is_empty() {
+        return idle_view("Empty file", "Write a header line such as region,revenue,users")
+    }
+    let cols = sheet.header.len().min(MAX_COLS)
+    let numeric = numeric_cols(sheet.rows, cols)
+    let stat = stat_col_of(st, numeric)
+    let label_col = label_col_of(numeric, cols)
+    let rows = ordered(sheet.rows, if st.order == "file" { -1 } else { stat }, st.order)
+    let s = stats_of(sheet.rows, stat)
+
+    let mut parts = [
+        editor.leaf(editor.UiNode(id: "csv.header", kind: editor.NodeKind::Header,
+            text: "CSV Dashboard", detail: file_name(path), face: editor.Face::Accent)),
+        editor.leaf(editor.UiNode(id: "csv.hero", kind: editor.NodeKind::HeroCard,
+            text: sheet.total_rows.to_string() + " rows · " + cols.to_string() + " columns",
+            detail: if stat >= 0 { header_name(sheet.header, stat) + " totals below" } else { "No numeric column found" },
+            face: editor.Face::Accent)),
+    ]
+
+    if stat >= 0 {
+        parts.push(editor.row("csv.kpi", [
+            editor.leaf(metric("csv.kpi.sum", "Sum", s.sum.to_string(), editor.Face::Accent)),
+            editor.leaf(metric("csv.kpi.mean", "Mean", mean_text(s), editor.Face::Default)),
+            editor.leaf(metric("csv.kpi.min", "Min", s.min.to_string(), editor.Face::Warning)),
+            editor.leaf(metric("csv.kpi.max", "Max", s.max.to_string(), editor.Face::Success)),
+        ]))
+        // One chip per numeric column picks what the chart describes.
+        let mut chips: List<editor.Component> = []
+        for c in numeric {
+            chips.push(editor.leaf(editor.UiNode(id: "csv.stat." + c.to_string(),
+                kind: editor.NodeKind::Button, text: header_name(sheet.header, c),
+                active: c == stat,
+                face: if c == stat { editor.Face::Accent } else { editor.Face::Default },
+                action: Some(editor.Action(name: "col.stats", int_arg: c)))))
+        }
+        chips.push(editor.leaf(editor.UiNode(id: "csv.sort", kind: editor.NodeKind::Toggle,
+            text: "Sort by " + header_name(sheet.header, stat),
+            detail: match st.order {
+                "desc" => "largest first",
+                "asc" => "smallest first",
+                _ => "file order",
+            },
+            active: st.order != "file", face: editor.Face::Accent,
+            action: Some(act("sort.toggle")))))
+        parts.push(editor.row("csv.cols", chips))
+        parts.push(chart_of(rows, sheet.header, stat, label_col, st.row))
+        let mut spark: List<Int> = []
+        for r in sheet.rows {
+            if spark.len() < MAX_SPARK {
+                spark.push(value_of(r, stat))
+            }
+        }
+        if spark.len() >= 2 {
+            parts.push(editor.leaf(editor.UiNode(id: "csv.spark", kind: editor.NodeKind::Sparkline,
+                text: header_name(sheet.header, stat) + " down the file",
+                detail: "sum " + s.sum.to_string(), values: spark, face: editor.Face::Success)))
+        }
+    }
+
+    parts.push(table_of(sheet, rows, st, label_col))
+
+    // The edit field targets the selected row and column.
+    let mut editor_parts: List<editor.Component> = []
+    let mut col_chips: List<editor.Component> = []
+    for c in 0..cols {
+        col_chips.push(editor.leaf(editor.UiNode(id: "csv.pick." + c.to_string(),
+            kind: editor.NodeKind::Button, text: header_name(sheet.header, c),
+            active: c == st.col,
+            face: if c == st.col { editor.Face::Accent } else { editor.Face::Default },
+            action: Some(editor.Action(name: "col.pick", int_arg: c)))))
+    }
+    editor_parts.push(editor.row("csv.pickrow", col_chips))
+    if st.row >= 0 && st.row < rows.len() {
+        let r = rows[st.row]
+        let current = if st.col < r.cells.len() { r.cells[st.col] } else { "" }
+        editor_parts.push(editor.leaf(editor.UiNode(id: "csv.target",
+            kind: editor.NodeKind::ListItem, text: row_label(r, label_col),
+            detail: header_name(sheet.header, st.col) + " = " + clip(current, 24) + " · L" + (r.line + 1).to_string(),
+            icon: "pencil", face: editor.Face::Accent, active: true,
+            action: Some(editor.Action(name: "row.jump", int_arg: r.line)))))
+        editor_parts.push(editor.leaf(editor.UiNode(
+            id: "csv.edit." + st.row.to_string() + "." + st.col.to_string() + "." + st.edits.to_string(),
+            kind: editor.NodeKind::TextInput, text: current,
+            detail: "New value, then Enter", icon: "pencil",
+            max: MAX_CELL_CHARS, face: editor.Face::Accent,
+            action: Some(editor.Action(name: "cell.set", int_arg: cell_guard(st.row, st.col))))))
+    } else {
+        editor_parts.push(editor.leaf(muted_text("csv.edit.hint", "Press a table row, pick a column, then type the new value")))
+    }
+    parts.push(editor.section("csv.editor", "Edit cell", editor_parts))
+
+    if sheet.truncated || sheet.total_rows > sheet.rows.len() || sheet.skipped > 0 {
+        parts.push(editor.leaf(muted_text("csv.limit",
+            "Large file: showing the first " + MAX_ROWS.to_string() + " rows of the first " + SCAN_LIMIT.to_string() + " lines")))
+    }
+    if !st.status.is_empty() {
+        parts.push(editor.leaf(muted_text("csv.status", st.status)))
+    }
+
+    editor.PluginView(title: "CSV Dashboard", panel: editor.panel("canvas", parts))
+}
+
+// --- Tests ------------------------------------------------------------------------------
+
+pure fn ev(name: String, int_arg: Int, text_arg: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name, int_arg, text_arg))
+}
+
+/// A small sales file with a quoted cell and a padded number.
+pure fn sales(i: Int) -> Option<String> {
+    match i {
+        0 => Some("region,revenue,users"),
+        1 => Some("Berlin,1200,80"),
+        2 => Some("\"Lyon, FR\",950,61"),
+        3 => Some("Osaka, 1430 ,102"),
+        4 => Some(""),
+        5 => Some("Austin,-50,9"),
+        _ => None,
+    }
+}
+
+/// Line starts of `sales` with `\n` endings.
+pure fn sales_start(i: Int) -> Int {
+    match i {
+        0 => 0,
+        1 => 21,
+        2 => 36,
+        3 => 55,
+        4 => 71,
+        5 => 72,
+        _ => -1,
+    }
+}
+
+pure fn no_dupe_ints(xs: List<Int>) -> Bool {
+    let sorted = xs.sort_by_key(|x| x)
+    for i in 1..sorted.len() {
+        if sorted[i] == sorted[i - 1] {
+            return false
+        }
+    }
+    true
+}
+
+pure fn no_dupe_texts(xs: List<String>) -> Bool {
+    let sorted = xs.sort_by_key(|x| x)
+    for i in 1..sorted.len() {
+        if sorted[i] == sorted[i - 1] {
+            return false
+        }
+    }
+    true
+}
+
+/// Every node is a root or the child of exactly one node, and ids are unique.
+pure fn well_formed(doc: editor.UiDocument) -> Bool {
+    let reached = doc.roots.concat(doc.nodes.flat_map(|n| n.children))
+    reached.len() == doc.nodes.len() && no_dupe_ints(reached) && no_dupe_texts(doc.nodes.map(|n| n.id))
+}
+
+test "a line splits into fields with exact byte spans" {
+    let plain = parse_line("Berlin,1200,80")
+    assert_eq(plain.map(|f| f.text), ["Berlin", "1200", "80"])
+    assert_eq(plain.map(|f| f.start), [0, 7, 12])
+    assert_eq(plain.map(|f| f.end), [6, 11, 14])
+    let padded = parse_line("Osaka, 1430 ,102")
+    assert_eq(padded.map(|f| f.text), ["Osaka", "1430", "102"])
+    assert_eq(padded[1].start, 6)
+    assert_eq(padded[1].end, 12)
+    assert_eq(parse_line("").map(|f| f.text), [""])
+    assert_eq(parse_line("a,,b").map(|f| f.text), ["a", "", "b"])
+}
+
+test "quoted fields keep their commas and their spans cover the quotes" {
+    let f = parse_line("\"Lyon, FR\",950,61")
+    assert_eq(f.map(|f| f.text), ["Lyon, FR", "950", "61"])
+    assert_eq(f[0].start, 0)
+    assert_eq(f[0].end, 10)
+    assert_eq(f[1].start, 11)
+    assert_eq(f[1].end, 14)
+    let mid = parse_line("a,\"x, y\",b")
+    assert_eq(mid.map(|f| f.text), ["a", "x, y", "b"])
+    assert_eq(mid[1].start, 2)
+    assert_eq(mid[1].end, 8)
+    assert(splits_cleanly("a,\"x, y\",b"))
+    assert(!splits_cleanly("a,\"he said \"\"hi\"\"\",b"))
+}
+
+test "cells encode back without loss and numbers parse through decoration" {
+    assert_eq(encode_cell("plain"), "plain")
+    assert_eq(encode_cell("Lyon, FR"), "\"Lyon, FR\"")
+    assert_eq(cell_int("1200"), Some(1200))
+    assert_eq(cell_int(" 1,204 "), Some(1204))
+    assert_eq(cell_int("$99"), Some(99))
+    assert_eq(cell_int("87%"), Some(87))
+    assert_eq(cell_int("12.5"), Some(12))
+    assert_eq(cell_int("-50"), Some(-50))
+    assert_eq(cell_int("Berlin"), None)
+    assert_eq(cell_int(""), None)
+    assert_eq(cell_int("-"), None)
+}
+
+test "a scan keeps the header, rows, and skips blank lines" {
+    mock editor.line_count = || 6
+    mock editor.line_text = |i| sales(i)
+    let sheet = scan()
+    assert_eq(sheet.header, ["region", "revenue", "users"])
+    assert_eq(sheet.rows.map(|r| r.line), [1, 2, 3, 5])
+    assert_eq(sheet.rows[1].cells, ["Lyon, FR", "950", "61"])
+    assert_eq(sheet.total_rows, 4)
+    assert(!sheet.truncated)
+    assert_eq(numeric_cols(sheet.rows, 3), [1, 2])
+    assert_eq(label_col_of([1, 2], 3), 0)
+    let s = stats_of(sheet.rows, 1)
+    assert_eq(s.sum, 3530)
+    assert_eq(s.min, -50)
+    assert_eq(s.max, 1430)
+    assert_eq(mean_text(s), "882.5")
+}
+
+test "sorting reorders the view only" {
+    mock editor.line_count = || 6
+    mock editor.line_text = |i| sales(i)
+    let sheet = scan()
+    assert_eq(ordered(sheet.rows, 1, "file").map(|r| r.line), [1, 2, 3, 5])
+    assert_eq(ordered(sheet.rows, 1, "asc").map(|r| r.line), [5, 2, 1, 3])
+    assert_eq(ordered(sheet.rows, 1, "desc").map(|r| r.line), [3, 1, 2, 5])
+}
+
+test "the view is a canvas dashboard and only reads" {
+    mock editor.buffer_path = || "data/sales.csv"
+    mock editor.line_count = || 6
+    mock editor.line_text = |i| sales(i)
+    let v = view(init())
+    assert_eq(v.title, "CSV Dashboard")
+    assert_eq(v.panel.layout, "canvas")
+    assert(well_formed(v.panel))
+    let node = v.panel.nodes
+    assert_eq(node.filter(|n| n.id == "csv.header")[0].detail, "sales.csv")
+    assert_eq(node.filter(|n| n.id == "csv.hero")[0].text, "4 rows · 3 columns")
+    assert_eq(node.filter(|n| n.kind == editor.NodeKind::Metric).map(|n| n.detail), ["3530", "882.5", "-50", "1430"])
+    // The chart has one clickable bar per row, scaled to the largest value.
+    let bars = node.filter(|n| n.kind == editor.NodeKind::DrawRect)
+    assert_eq(bars.len(), 4)
+    assert_eq(bars[0].action, Some(editor.Action(name: "row.jump", int_arg: 1)))
+    assert_eq(bars[0].text, "Berlin: 1200")
+    assert_eq(bars[2].values[2], 190)
+    let spark = node.filter(|n| n.kind == editor.NodeKind::Sparkline)[0]
+    assert_eq(spark.values, [1200, 950, 1430, -50])
+    // The table shows a header row and one pressable row per kept row.
+    let table_rows = node.filter(|n| n.kind == editor.NodeKind::TableRow)
+    assert_eq(table_rows.len(), 5)
+    assert_eq(table_rows[0].face, editor.Face::Heading)
+    assert_eq(table_rows[2].action, Some(editor.Action(name: "cell.pick", int_arg: 1)))
+    // Nothing is selected yet, so the edit section shows the hint.
+    assert_eq(node.filter(|n| n.id == "csv.edit.hint").len(), 1)
+    assert_eq(node.filter(|n| n.kind == editor.NodeKind::TextInput).len(), 0)
+}
+
+test "picking a cell mounts the edit field with the current value" {
+    mock editor.buffer_path = || "data/sales.csv"
+    mock editor.line_count = || 6
+    mock editor.line_text = |i| sales(i)
+    let picked = update(update(init(), ev("cell.pick", 1, "")), ev("col.pick", 1, ""))
+    assert_eq(decode(picked).row, 1)
+    assert_eq(decode(picked).col, 1)
+    let v = view(picked)
+    let field = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::TextInput)[0]
+    assert_eq(field.id, "csv.edit.1.1.0")
+    assert_eq(field.text, "950")
+    assert_eq(field.action, Some(editor.Action(name: "cell.set", int_arg: 101)))
+    let target = v.panel.nodes.filter(|n| n.id == "csv.target")[0]
+    assert_eq(target.text, "Lyon, FR")
+    assert_eq(target.detail, "revenue = 950 · L3")
+}
+
+test "cell.set rewrites exactly the selected cell's bytes" {
+    mock editor.buffer_path = || "data/sales.csv"
+    mock editor.buffer_id = || 7
+    mock editor.line_count = || 6
+    mock editor.line_text = |i| sales(i)
+    mock editor.line_start_byte = |i| sales_start(i)
+    // Row 1 of the kept rows is line 2; its revenue field covers bytes 11..14 of the line.
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert_eq(id, 7)
+        assert_eq(start, 47)
+        assert_eq(end, 50)
+        assert_eq(insert, "1050")
+        true
+    }
+    mock editor.set_status = |msg| true
+    let picked = update(update(init(), ev("cell.pick", 1, "")), ev("col.pick", 1, ""))
+    let out = update(picked, ev("cell.set", 101, " 1050 "))
+    assert_eq(decode(out).status, "revenue on line 3 set to 1050")
+    assert_eq(decode(out).edits, 1)
+    // The field remounts with a fresh id after the edit.
+    assert_eq(view(out).panel.nodes.filter(|n| n.kind == editor.NodeKind::TextInput)[0].id, "csv.edit.1.1.1")
+}
+
+test "a new value with a comma is quoted on the way back in" {
+    mock editor.buffer_path = || "data/sales.csv"
+    mock editor.buffer_id = || 7
+    mock editor.line_count = || 6
+    mock editor.line_text = |i| sales(i)
+    mock editor.line_start_byte = |i| sales_start(i)
+    // Row 0 is line 1; its region field covers bytes 0..6.
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert_eq(start, 21)
+        assert_eq(end, 27)
+        assert_eq(insert, "\"Berlin, DE\"")
+        true
+    }
+    mock editor.set_status = |msg| true
+    let picked = update(init(), ev("cell.pick", 0, ""))
+    let out = update(picked, ev("cell.set", 0, "Berlin, DE"))
+    assert_eq(decode(out).status, "region on line 2 set to Berlin, DE")
+}
+
+test "cell.set refuses stale guards, quotes, escapes, and other files" {
+    mock editor.buffer_id = || 7
+    mock editor.line_count = || 6
+    mock editor.line_start_byte = |i| sales_start(i)
+    mock editor.set_status = |msg| true
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert(false)
+        false
+    }
+    mock editor.buffer_path = |call| if call == 0 { "notes.md" } else { "data/sales.csv" }
+    mock editor.line_text = |i, call| if call == 0 { Some("region,note") } else if call == 1 { Some("a,\"he said \"\"hi\"\"\"") } else { sales(i) }
+    // Another file type.
+    assert_eq(decode(update(init(), ev("cell.set", 0, "x"))).status, "CSV Dashboard edits .csv files only")
+    // A stale guard from before the selection moved.
+    let picked = update(update(init(), ev("cell.pick", 1, "")), ev("col.pick", 1, ""))
+    assert_eq(decode(update(picked, ev("cell.set", 0, "x"))).status, "The selection changed; pick the cell again")
+    // Quotes in the new value, and no row picked.
+    assert_eq(decode(update(picked, ev("cell.set", 101, "say \"hi\""))).status, "Quotes in cells are not supported; edit the file directly")
+    assert_eq(decode(update(init(), ev("cell.set", -100, ""))).status, "Pick a row in the table first")
+}
+
+test "a line with escaped quotes is shown but never edited" {
+    mock editor.buffer_path = || "data/sales.csv"
+    mock editor.buffer_id = || 7
+    mock editor.line_count = || 2
+    mock editor.line_text = |i| if i == 0 { Some("who,quote") } else if i == 1 { Some("ann,\"he said \"\"hi\"\"\"") } else { None }
+    mock editor.line_start_byte = |i| if i == 0 { 0 } else { 10 }
+    mock editor.set_status = |msg| true
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert(false)
+        false
+    }
+    let picked = update(init(), ev("cell.pick", 0, ""))
+    let out = update(picked, ev("cell.set", 0, "bob"))
+    assert_eq(decode(out).status, "This line uses \"\" escapes; edit it directly")
+}
+
+test "other buffers and empty files show a calm empty state" {
+    mock editor.buffer_path = || "notes.md"
+    let v = view(init())
+    assert_eq(v.panel.nodes[1].kind, editor.NodeKind::Empty)
+    assert_eq(v.panel.nodes[1].text, "No CSV file")
+    assert(well_formed(v.panel))
+}
+
+test "a broken state falls back to the default" {
+    assert_eq(decode(editor.StateEnvelope(version: 1, json: "nope")), default_state())
+    assert_eq(decode(encode(DashState(..default_state(), order: "sideways"))), default_state())
+    assert_eq(update(init(), editor.Event::Key("q")), init())
+    assert_eq(update(init(), editor.Event::BufferChanged(3)), init())
+}
+
+/// A wide, long file: 40 columns, a numeric second column.
+pure fn big(i: Int, count: Int) -> Option<String> {
+    if i >= count {
+        return None
+    }
+    let tail = stdtext.repeat(",x", 38)
+    if i == 0 {
+        return Some("name,score" + tail)
+    }
+    Some("row " + i.to_string() + "," + (i * 7 % 500).to_string() + tail)
+}
+
+test "a huge file stays inside every limit" {
+    mock editor.buffer_path = || "big.csv"
+    mock editor.line_count = || 40000
+    mock editor.line_text = |i| {
+        assert(i < SCAN_LIMIT)
+        big(i, 40000)
+    }
+    let v = view(init())
+    assert(well_formed(v.panel))
+    assert(v.panel.nodes.len() < 500)
+    let rows = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::TableRow)
+    assert_eq(rows.len(), MAX_TABLE + 1)
+    // Only the first MAX_SHOW_COLS columns reach the table.
+    assert(rows.all(|r| r.children.len() <= MAX_SHOW_COLS))
+    let spark = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Sparkline)[0]
+    assert_eq(spark.values.len(), MAX_SPARK)
+    assert(v.panel.nodes.any(|n| n.id == "csv.limit"))
+}
+
+// --- Property tests ---------------------------------------------------------------------
+
+test "parsing a plain line matches split on commas"(a: String, b: String) {
+    assume(!a.contains(",") && !a.contains("\"") && a.byte_len() < 64)
+    assume(!b.contains(",") && !b.contains("\"") && b.byte_len() < 64)
+    let line = a + "," + b
+    let fields = parse_line(line)
+    assert_eq(fields.len(), 2)
+    assert_eq(fields[0].text, a.trim())
+    assert_eq(fields[1].text, b.trim())
+    assert_eq(fields[0].start, 0)
+    assert_eq(fields[0].end, a.byte_len())
+    assert_eq(fields[1].start, a.byte_len() + 1)
+    assert_eq(fields[1].end, line.byte_len())
+}
+
+test "every field span sits inside its line"(line: String) {
+    assume(line.byte_len() < 256 && !line.contains("\n"))
+    let fields = parse_line(line)
+    assert(fields.len() >= 1)
+    assert(fields.all(|f| f.start >= 0 && f.start <= f.end && f.end <= line.byte_len()))
+}

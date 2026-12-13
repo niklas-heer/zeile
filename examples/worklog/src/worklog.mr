@@ -1,0 +1,847 @@
+import editor
+
+/// Worklog: an interactive project timeline and log view over the plain-text worklog
+/// you are editing.
+///
+/// The file is the only store, and the plugin never writes to it. Three kinds of lines
+/// matter; everything else is ignored:
+///
+/// ```wlog
+/// # Zeile 0.10 release
+/// today 2026-12-14
+/// phase 2026-11-03 .. 2026-11-21  Parser rewrite #core
+/// 2026-11-04 09:12 info  indexing started
+/// 2026-11-05 10:01 error plugin trap in update
+/// ```
+///
+/// - `phase START .. END  Title #tag` draws a bar on the timeline.
+/// - `DATE TIME level message` (level `info`, `warn`, or `error`) feeds the log view.
+/// - `today DATE` draws the dashed today marker, so the view stays deterministic.
+///
+/// The Timeline tab is a Gantt chart: one clickable bar per phase, colored by its first
+/// `#tag`, with the today marker across them. The Log tab counts entries per level,
+/// charts errors per day, and lists the latest entries behind level switches. Every
+/// press jumps to the source line.
+///
+/// Limits: one run reads at most `SCAN_LIMIT` lines and keeps `MAX_PHASES` phases and
+/// `MAX_LOGS` log entries, so a huge file costs a bounded amount of fuel.
+
+/// Lines one run reads from the top of the file.
+const SCAN_LIMIT = 600
+
+/// Phases drawn on the timeline.
+const MAX_PHASES = 16
+
+/// Log entries kept. Later entries are counted but not listed.
+const MAX_LOGS = 400
+
+/// Entries the log list shows.
+const MAX_SHOWN = 30
+
+/// Days the errors-per-day chart covers, newest last.
+const MAX_DAYS = 60
+
+/// Distinct `#tags` that get their own color.
+const MAX_GROUPS = 5
+
+const LEVELS: List<String> = ["info", "warn", "error"]
+
+// --- State ------------------------------------------------------------------------------
+
+record LogState {
+    /// `"timeline"` or `"log"`.
+    tab: String,
+    show_info: Bool,
+    show_warn: Bool,
+    show_error: Bool,
+}
+
+pure fn default_state() -> LogState {
+    LogState(tab: "timeline", show_info: true, show_warn: true, show_error: true)
+}
+
+pure fn encode(st: LogState) -> editor.StateEnvelope ensures result.version == 1 {
+    editor.StateEnvelope(version: 1, json: st.to_json())
+}
+
+pure fn decode(env: editor.StateEnvelope) -> LogState {
+    let parsed: Result<LogState, String> = env.json.parse_json()
+    match parsed {
+        Ok(st) => if st.tab == "timeline" || st.tab == "log" { st } else { default_state() },
+        Err(_) => default_state(),
+    }
+}
+
+pub pure fn init() -> editor.StateEnvelope ensures result.version == 1 {
+    encode(default_state())
+}
+
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(
+        commands: ["tab.flip": "Switch between timeline and log"],
+        language: Some(editor.Language(name: "Worklog", extensions: ["wlog"])),
+    )
+}
+
+// --- Dates (pure) -----------------------------------------------------------------------
+
+/// `"2026-11-03"` as a day ordinal that orders and subtracts like calendar days close
+/// enough for a chart: `year * 372 + (month - 1) * 31 + (day - 1)`.
+pure fn date_ord(text: String) -> Option<Int> {
+    let parts = text.split("-")
+    if parts.len() != 3 {
+        return None
+    }
+    let y = parts[0].parse_int()?
+    let m = parts[1].parse_int()?
+    let d = parts[2].parse_int()?
+    if parts[0].byte_len() != 4 || y < 1970 || m < 1 || m > 12 || d < 1 || d > 31 {
+        return None
+    }
+    Some(y * 372 + (m - 1) * 31 + (d - 1))
+}
+
+/// `"11-03"` of an ordinal, for axis labels.
+pure fn ord_label(ord: Int) -> String {
+    let m = ord % 372 / 31 + 1
+    let d = ord % 31 + 1
+    let mm = if m < 10 { "0" + m.to_string() } else { m.to_string() }
+    let dd = if d < 10 { "0" + d.to_string() } else { d.to_string() }
+    mm + "-" + dd
+}
+
+// --- Parsing (pure) ---------------------------------------------------------------------
+
+record Phase {
+    line: Int,
+    start: Int,
+    end: Int,
+    title: String,
+    tag: String,
+}
+
+record LogEntry {
+    line: Int,
+    ord: Int,
+    time: String,
+    level: String,
+    message: String,
+}
+
+/// First `#tag` of `text`, or `""`.
+pure fn tag_of(text: String) -> String {
+    if !text.contains("#") {
+        return ""
+    }
+    for word in text.split(" ") {
+        if let Some(name) = word.strip_prefix("#") {
+            if !name.is_empty() {
+                return name
+            }
+        }
+    }
+    ""
+}
+
+/// `text` without its `#tags`, tidied.
+pure fn untagged(text: String) -> String {
+    let mut words: List<String> = []
+    for word in text.split(" ") {
+        if !word.starts_with("#") && !word.is_empty() {
+            words.push(word)
+        }
+    }
+    words.join(" ")
+}
+
+/// `phase START .. END  Title #tag`, or `None`.
+pure fn phase_of(line: Int, raw: String) -> Option<Phase> {
+    let rest = raw.trim().strip_prefix("phase ")?
+    let parts = rest.split("..")
+    if parts.len() != 2 {
+        return None
+    }
+    let start = date_ord(parts[0].trim())?
+    let tail = parts[1].trim()
+    let end = date_ord(tail.slice(0, 10)?)?
+    if end < start {
+        return None
+    }
+    let title = untagged(tail.slice(10, tail.byte_len()).unwrap_or("").trim())
+    if title.is_empty() {
+        return None
+    }
+    Some(Phase(line, start, end, title, tag: tag_of(tail)))
+}
+
+/// `DATE TIME level message`, or `None`.
+pure fn log_of(line: Int, raw: String) -> Option<LogEntry> {
+    let t = raw.trim()
+    let ord = date_ord(t.slice(0, 10)?)?
+    let rest = t.slice(10, t.byte_len())?.trim()
+    let time = rest.slice(0, 5)?
+    if time.slice(2, 3) != Some(":") {
+        return None
+    }
+    let after = rest.slice(5, rest.byte_len())?.trim()
+    let space = after.find(" ")?
+    let level = after.slice(0, space)?
+    if !LEVELS.contains(level) {
+        return None
+    }
+    let message = after.slice(space + 1, after.byte_len())?.trim()
+    if message.is_empty() {
+        return None
+    }
+    Some(LogEntry(line, ord, time, level, message))
+}
+
+record Journal {
+    title: String,
+    today: Int,
+    phases: List<Phase>,
+    entries: List<LogEntry>,
+    /// Log lines the scan saw, kept or not.
+    total_logs: Int,
+    truncated: Bool,
+}
+
+fn scan() -> Journal uses [editor.line_count, editor.line_text] {
+    let count = editor.line_count()
+    let limit = count.min(SCAN_LIMIT)
+    let mut title = ""
+    let mut today = -1
+    let mut phases: List<Phase> = []
+    let mut entries: List<LogEntry> = []
+    let mut total_logs = 0
+    let mut i = 0
+    while i < limit {
+        let raw = editor.line_text(i).unwrap_or("")
+        let line = i
+        i = i + 1
+        let t = raw.trim()
+        if t.is_empty() {
+            continue
+        }
+        if t.starts_with("# ") {
+            if title.is_empty() {
+                title = t.slice(2, t.byte_len()).unwrap_or("").trim()
+            }
+            continue
+        }
+        if let Some(date) = t.strip_prefix("today ") {
+            if let Some(ord) = date_ord(date.trim()) {
+                today = ord
+            }
+            continue
+        }
+        if t.starts_with("phase ") {
+            if phases.len() < MAX_PHASES {
+                if let Some(p) = phase_of(line, t) {
+                    phases.push(p)
+                }
+            }
+            continue
+        }
+        if let Some(e) = log_of(line, t) {
+            total_logs = total_logs + 1
+            if entries.len() < MAX_LOGS {
+                entries.push(e)
+            }
+        }
+    }
+    Journal(title, today, phases, entries, total_logs, truncated: count > SCAN_LIMIT)
+}
+
+// --- Update -----------------------------------------------------------------------------
+
+pure fn act(name: String) -> editor.Action {
+    editor.Action(name: name)
+}
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+    editor.buffer_path,
+    editor.jump_to,
+]
+    ensures result.version == 1
+{
+    let st = decode(state)
+    match ev {
+        editor.Event::Action(a) => {
+            match a.name {
+                "tab" => encode(LogState(..st, tab: if a.text_arg == "log" { "log" } else { "timeline" })),
+                "tab.flip" => encode(LogState(..st, tab: if st.tab == "log" { "timeline" } else { "log" })),
+                "lvl" => {
+                    match a.text_arg {
+                        "info" => encode(LogState(..st, show_info: !st.show_info)),
+                        "warn" => encode(LogState(..st, show_warn: !st.show_warn)),
+                        "error" => encode(LogState(..st, show_error: !st.show_error)),
+                        _ => encode(st),
+                    }
+                },
+                "jump" => {
+                    if a.int_arg >= 0 {
+                        let _ = editor.jump_to(editor.buffer_path(), a.int_arg)
+                    }
+                    encode(st)
+                },
+                _ => encode(st),
+            }
+        },
+        _ => encode(st),
+    }
+}
+
+// --- Timeline (pure) --------------------------------------------------------------------
+
+pure fn group_faces() -> List<editor.Face> {
+    [editor.Face::Accent, editor.Face::Success, editor.Face::Warning, editor.Face::Keyword, editor.Face::Code]
+}
+
+/// Distinct phase tags in file order, at most `MAX_GROUPS`.
+pure fn groups_of(phases: List<Phase>) -> List<String> {
+    let mut out: List<String> = []
+    for p in phases {
+        if !p.tag.is_empty() && !out.contains(p.tag) && out.len() < MAX_GROUPS {
+            out.push(p.tag)
+        }
+    }
+    out
+}
+
+pure fn face_of(groups: List<String>, tag: String) -> editor.Face {
+    let faces = group_faces()
+    for i, g in groups {
+        if g == tag {
+            return faces[i % faces.len()]
+        }
+    }
+    editor.Face::Muted
+}
+
+record Span10 {
+    lo: Int,
+    hi: Int,
+}
+
+/// The day span the chart covers: every phase, plus today when set.
+pure fn span_of(j: Journal) -> Span10 {
+    let mut lo = -1
+    let mut hi = -1
+    for p in j.phases {
+        lo = if lo < 0 { p.start } else { lo.min(p.start) }
+        hi = hi.max(p.end)
+    }
+    if j.today >= 0 {
+        lo = if lo < 0 { j.today } else { lo.min(j.today) }
+        hi = hi.max(j.today)
+    }
+    Span10(lo, hi: hi.max(lo + 1))
+}
+
+/// Map a day ordinal onto the chart's x axis.
+pure fn x_of(span: Span10, ord: Int) -> Int {
+    8 + (ord - span.lo) * 288 / (span.hi - span.lo)
+}
+
+pure fn clip(s: String, max_chars: Int) -> String {
+    let chars = s.chars()
+    if chars.len() <= max_chars {
+        return s
+    }
+    let mut out = ""
+    for i in 0..max_chars - 1 {
+        out = out + chars[i]
+    }
+    out + "…"
+}
+
+pure fn gantt_of(j: Journal) -> editor.Component {
+    let span = span_of(j)
+    let groups = groups_of(j.phases)
+    let height = j.phases.len() * 26 + 26
+    let mut parts: List<editor.Component> = []
+    for i, p in j.phases {
+        let y = i * 26 + 6
+        let x1 = x_of(span, p.start)
+        let x2 = x_of(span, p.end + 1)
+        let face = face_of(groups, p.tag)
+        let done = j.today >= 0 && p.end < j.today
+        let bar = editor.draw_rect("bar" + i.to_string(), x1, y + 8, (x2 - x1).max(3), 10, 3,
+            face, if done { 90 } else { 45 }, 0)
+        parts.push(editor.draw_interactive(bar,
+            p.title + ": " + ord_label(p.start) + " to " + ord_label(p.end),
+            editor.Action(name: "jump", int_arg: p.line), false))
+        parts.push(editor.draw_text("ttl" + i.to_string(), x1, y + 6, clip(p.title, 26),
+            editor.Face::Default, 9, 0))
+    }
+    if j.today >= 0 && j.today >= span.lo && j.today <= span.hi {
+        let x = x_of(span, j.today)
+        parts.push(editor.draw_dashed(
+            editor.draw_line("today", [x, 2, x, height - 14], editor.Face::Error, 1), 3))
+        parts.push(editor.draw_text("today.lbl", x, height - 4, "today", editor.Face::Error, 8, 1))
+    }
+    parts.push(editor.draw_text("lo", 8, height - 4, ord_label(span.lo), editor.Face::Muted, 8, 0))
+    parts.push(editor.draw_text("hi", 296, height - 4, ord_label(span.hi), editor.Face::Muted, 8, 2))
+    editor.draw_height(
+        editor.drawing("wl.gantt", 304, height, "Timeline", parts),
+        (j.phases.len() * 30 + 40).max(64).min(560),
+    )
+}
+
+pure fn timeline_parts(j: Journal) -> List<editor.Component> {
+    if j.phases.is_empty() {
+        return [editor.leaf(editor.UiNode(id: "wl.nophase", kind: editor.NodeKind::Empty,
+            icon: "calendar", text: "No phases yet",
+            detail: "Write: phase 2026-11-03 .. 2026-11-21  Title #tag", face: editor.Face::Muted))]
+    }
+    let groups = groups_of(j.phases)
+    let mut parts = [gantt_of(j)]
+    let mut items: List<editor.Component> = []
+    for i, p in j.phases {
+        let days = p.end - p.start + 1
+        items.push(editor.leaf(editor.UiNode(id: "wl.phase." + p.line.to_string(),
+            kind: editor.NodeKind::ListItem, text: p.title,
+            detail: ord_label(p.start) + " · " + days.to_string() + "d · L" + (p.line + 1).to_string(),
+            icon: "calendar-range", face: face_of(groups, p.tag),
+            action: Some(editor.Action(name: "jump", int_arg: p.line)))))
+    }
+    parts.push(editor.section("wl.phases", "Phases", items))
+    parts
+}
+
+// --- Log view (pure) --------------------------------------------------------------------
+
+pure fn level_count(entries: List<LogEntry>, level: String) -> Int {
+    let mut n = 0
+    for e in entries {
+        if e.level == level {
+            n = n + 1
+        }
+    }
+    n
+}
+
+pure fn level_face(level: String) -> editor.Face {
+    match level {
+        "error" => editor.Face::Error,
+        "warn" => editor.Face::Warning,
+        _ => editor.Face::Code,
+    }
+}
+
+pure fn level_icon(level: String) -> String {
+    match level {
+        "error" => "circle-x",
+        "warn" => "triangle-alert",
+        _ => "info",
+    }
+}
+
+pure fn level_shown(st: LogState, level: String) -> Bool {
+    match level {
+        "error" => st.show_error,
+        "warn" => st.show_warn,
+        _ => st.show_info,
+    }
+}
+
+/// Errors per day over the last `MAX_DAYS` days that the log covers, oldest first.
+pure fn errors_per_day(entries: List<LogEntry>) -> List<Int> {
+    let mut lo = -1
+    let mut hi = -1
+    for e in entries {
+        lo = if lo < 0 { e.ord } else { lo.min(e.ord) }
+        hi = hi.max(e.ord)
+    }
+    if hi < 0 {
+        return []
+    }
+    let first = lo.max(hi - MAX_DAYS + 1)
+    let mut days: List<Int> = []
+    for d in first..hi + 1 {
+        days.push(0)
+    }
+    for e in entries {
+        if e.level == "error" && e.ord >= first {
+            let slot = e.ord - first
+            days[slot] = days[slot] + 1
+        }
+    }
+    days
+}
+
+pure fn log_parts(st: LogState, j: Journal) -> List<editor.Component> {
+    if j.entries.is_empty() {
+        return [editor.leaf(editor.UiNode(id: "wl.nolog", kind: editor.NodeKind::Empty,
+            icon: "scroll-text", text: "No log entries yet",
+            detail: "Write: 2026-11-04 09:12 info  what happened", face: editor.Face::Muted))]
+    }
+    let errors = level_count(j.entries, "error")
+    let mut parts = [
+        editor.row("wl.kpi", [
+            editor.leaf(editor.UiNode(id: "wl.kpi.error", kind: editor.NodeKind::Metric,
+                text: "Errors", detail: errors.to_string(), face: editor.Face::Error)),
+            editor.leaf(editor.UiNode(id: "wl.kpi.warn", kind: editor.NodeKind::Metric,
+                text: "Warnings", detail: level_count(j.entries, "warn").to_string(), face: editor.Face::Warning)),
+            editor.leaf(editor.UiNode(id: "wl.kpi.info", kind: editor.NodeKind::Metric,
+                text: "Info", detail: level_count(j.entries, "info").to_string(), face: editor.Face::Code)),
+        ]),
+    ]
+    let days = errors_per_day(j.entries)
+    if days.len() >= 2 {
+        parts.push(editor.leaf(editor.UiNode(id: "wl.trend", kind: editor.NodeKind::Sparkline,
+            text: "Errors per day", detail: errors.to_string() + " total",
+            values: days, face: editor.Face::Error)))
+    }
+    let mut switches: List<editor.Component> = []
+    for level in LEVELS {
+        switches.push(editor.leaf(editor.UiNode(id: "wl.show." + level,
+            kind: editor.NodeKind::Toggle, text: level,
+            detail: level_count(j.entries, level).to_string(),
+            active: level_shown(st, level), face: level_face(level),
+            action: Some(editor.Action(name: "lvl", text_arg: level)))))
+    }
+    parts.push(editor.row("wl.filters", switches))
+    let mut items: List<editor.Component> = []
+    let mut taken = 0
+    let mut i = j.entries.len() - 1
+    while i >= 0 && taken < MAX_SHOWN {
+        let e = j.entries[i]
+        if level_shown(st, e.level) {
+            items.push(editor.leaf(editor.UiNode(id: "wl.log." + e.line.to_string(),
+                kind: editor.NodeKind::ListItem, text: clip(e.message, 48),
+                detail: ord_label(e.ord) + " " + e.time + " · L" + (e.line + 1).to_string(),
+                icon: level_icon(e.level), face: level_face(e.level),
+                action: Some(editor.Action(name: "jump", int_arg: e.line)))))
+            taken = taken + 1
+        }
+        i = i - 1
+    }
+    if items.is_empty() {
+        items.push(editor.leaf(editor.UiNode(id: "wl.hidden", kind: editor.NodeKind::Text,
+            text: "Every level is switched off", face: editor.Face::Muted)))
+    }
+    parts.push(editor.section("wl.list", "Latest entries", items))
+    if j.total_logs > j.entries.len() {
+        parts.push(editor.leaf(editor.UiNode(id: "wl.more", kind: editor.NodeKind::Text,
+            text: (j.total_logs - j.entries.len()).to_string() + " older entries not read",
+            face: editor.Face::Muted)))
+    }
+    parts
+}
+
+// --- View -------------------------------------------------------------------------------
+
+pure fn idle_view(headline: String, hint: String) -> editor.PluginView {
+    editor.PluginView(
+        title: "Worklog",
+        panel: editor.UiDocument(
+            roots: [0, 1],
+            nodes: [
+                editor.UiNode(id: "wl.header", kind: editor.NodeKind::Header, text: "Worklog", face: editor.Face::Accent),
+                editor.UiNode(id: "wl.empty", kind: editor.NodeKind::Empty, icon: "calendar", text: headline, detail: hint, face: editor.Face::Muted),
+            ],
+            layout: "canvas",
+        ),
+    )
+}
+
+pure fn tab_node(id: String, label: String, icon: String, count: Int, active: Bool, key: String) -> editor.UiNode {
+    editor.UiNode(id, kind: editor.NodeKind::Tab, text: label, detail: count.to_string(),
+        icon, active, face: editor.Face::Accent,
+        action: Some(editor.Action(name: "tab", text_arg: key)))
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [
+    editor.buffer_path,
+    editor.line_count,
+    editor.line_text,
+]
+    ensures !result.title.is_empty()
+{
+    let st = decode(state)
+    let path = editor.buffer_path()
+    if !path.ends_with(".wlog") {
+        return idle_view("No worklog", "Open a .wlog file with phase and log lines")
+    }
+    let j = scan()
+    if j.phases.is_empty() && j.entries.is_empty() {
+        return idle_view("Empty worklog", "Write a phase line or a dated log line")
+    }
+    let active = if st.tab == "log" { log_parts(st, j) } else { timeline_parts(j) }
+    let tabs = editor.group(editor.UiNode(id: "wl.tabs", kind: editor.NodeKind::Tabs,
+        text: "Worklog views", face: editor.Face::Accent), [
+        editor.group(tab_node("wl.tab.timeline", "Timeline", "calendar-range",
+            j.phases.len(), st.tab != "log", "timeline"),
+            if st.tab != "log" { active } else { [] }),
+        editor.group(tab_node("wl.tab.log", "Log", "scroll-text",
+            j.total_logs, st.tab == "log", "log"),
+            if st.tab == "log" { active } else { [] }),
+    ])
+    let mut parts = [
+        editor.leaf(editor.UiNode(id: "wl.header", kind: editor.NodeKind::Header,
+            text: if j.title.is_empty() { "Worklog" } else { j.title },
+            detail: if j.today >= 0 { "today " + ord_label(j.today) } else { "" },
+            face: editor.Face::Accent)),
+        tabs,
+    ]
+    if j.truncated {
+        parts.push(editor.leaf(editor.UiNode(id: "wl.limit", kind: editor.NodeKind::Text,
+            text: "Large file: only the first " + SCAN_LIMIT.to_string() + " lines are read",
+            face: editor.Face::Muted)))
+    }
+    editor.PluginView(title: "Worklog", panel: editor.panel("canvas", parts))
+}
+
+// --- Tests ------------------------------------------------------------------------------
+
+pure fn ev(name: String, int_arg: Int, text_arg: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name, int_arg, text_arg))
+}
+
+/// A small release journal.
+pure fn journal(i: Int) -> Option<String> {
+    match i {
+        0 => Some("# Zeile 0.10 release"),
+        1 => Some("today 2026-12-14"),
+        2 => Some(""),
+        3 => Some("phase 2026-11-03 .. 2026-11-21  Parser rewrite #core"),
+        4 => Some("phase 2026-11-10 .. 2026-12-02  Morrow embedding #plugins"),
+        5 => Some("phase 2026-12-01 .. 2026-12-20  Release hardening #core"),
+        6 => Some(""),
+        7 => Some("2026-11-04 09:12 info  indexing started"),
+        8 => Some("2026-11-04 09:13 warn  fuel budget low in view"),
+        9 => Some("2026-11-05 10:01 error plugin trap in update"),
+        10 => Some("2026-11-05 10:07 error stale revision dropped"),
+        11 => Some("2026-11-06 08:30 info  all tests green"),
+        12 => Some("phase broken .. line  Nope"),
+        13 => Some("2026-13-40 09:00 info  bad date"),
+        _ => None,
+    }
+}
+
+pure fn well_formed(doc: editor.UiDocument) -> Bool {
+    let reached = doc.roots.concat(doc.nodes.flat_map(|n| n.children))
+    let sorted = reached.sort_by_key(|x| x)
+    let mut ok = reached.len() == doc.nodes.len()
+    for i in 1..sorted.len() {
+        if sorted[i] == sorted[i - 1] {
+            ok = false
+        }
+    }
+    let ids = doc.nodes.map(|n| n.id).sort_by_key(|x| x)
+    for i in 1..ids.len() {
+        if ids[i] == ids[i - 1] {
+            ok = false
+        }
+    }
+    ok
+}
+
+test "dates order like the calendar and reject nonsense" {
+    let a = date_ord("2026-11-03").unwrap_or(-1)
+    let b = date_ord("2026-11-21").unwrap_or(-1)
+    let c = date_ord("2026-12-01").unwrap_or(-1)
+    assert(a >= 0 && a < b && b < c)
+    assert_eq(b - a, 18)
+    assert_eq(date_ord("2026-13-01"), None)
+    assert_eq(date_ord("2026-00-10"), None)
+    assert_eq(date_ord("2026-01-32"), None)
+    assert_eq(date_ord("26-01-02"), None)
+    assert_eq(date_ord("not-a-date"), None)
+    assert_eq(ord_label(date_ord("2026-11-03").unwrap_or(0)), "11-03")
+    assert_eq(ord_label(date_ord("2026-01-31").unwrap_or(0)), "01-31")
+}
+
+test "phase lines parse with their tag and refuse broken spans" {
+    let p = phase_of(3, "phase 2026-11-03 .. 2026-11-21  Parser rewrite #core").unwrap_or(Phase(line: -1, start: 0, end: 0, title: "", tag: ""))
+    assert_eq(p.title, "Parser rewrite")
+    assert_eq(p.tag, "core")
+    assert_eq(p.end - p.start, 18)
+    assert_eq(phase_of(0, "phase 2026-11-21 .. 2026-11-03  Backwards"), None)
+    assert_eq(phase_of(0, "phase broken .. line  Nope"), None)
+    assert_eq(phase_of(0, "phase 2026-11-03 .. 2026-11-21  "), None)
+    assert_eq(phase_of(0, "not a phase"), None)
+}
+
+test "log lines parse their level and refuse the rest" {
+    let e = log_of(9, "2026-11-05 10:01 error plugin trap in update").unwrap_or(LogEntry(line: -1, ord: 0, time: "", level: "", message: ""))
+    assert_eq(e.level, "error")
+    assert_eq(e.time, "10:01")
+    assert_eq(e.message, "plugin trap in update")
+    assert_eq(log_of(0, "2026-13-40 09:00 info  bad date"), None)
+    assert_eq(log_of(0, "2026-11-05 1001 error no colon"), None)
+    assert_eq(log_of(0, "2026-11-05 10:01 shout no such level"), None)
+    assert_eq(log_of(0, "2026-11-05 10:01 info"), None)
+    assert_eq(log_of(0, "plain prose"), None)
+}
+
+test "a scan collects the title, today, phases, and entries" {
+    mock editor.line_count = || 14
+    mock editor.line_text = |i| journal(i)
+    let j = scan()
+    assert_eq(j.title, "Zeile 0.10 release")
+    assert_eq(j.today, date_ord("2026-12-14").unwrap_or(-1))
+    assert_eq(j.phases.map(|p| p.line), [3, 4, 5])
+    assert_eq(j.entries.len(), 5)
+    assert_eq(j.total_logs, 5)
+    assert_eq(level_count(j.entries, "error"), 2)
+    assert_eq(groups_of(j.phases), ["core", "plugins"])
+}
+
+test "the timeline is a gantt with one clickable bar per phase and a today marker" {
+    mock editor.buffer_path = || "project.wlog"
+    mock editor.line_count = || 14
+    mock editor.line_text = |i| journal(i)
+    let v = view(init())
+    assert_eq(v.panel.layout, "canvas")
+    assert(well_formed(v.panel))
+    let node = v.panel.nodes
+    assert_eq(node.filter(|n| n.id == "wl.header")[0].text, "Zeile 0.10 release")
+    assert_eq(node.filter(|n| n.id == "wl.header")[0].detail, "today 12-14")
+    let bars = node.filter(|n| n.kind == editor.NodeKind::DrawRect)
+    assert_eq(bars.len(), 3)
+    assert_eq(bars[0].action, Some(editor.Action(name: "jump", int_arg: 3)))
+    assert_eq(bars[0].text, "Parser rewrite: 11-03 to 11-21")
+    // The first phase starts at the left edge; a later start sits further right.
+    assert_eq(bars[0].values[0], 8)
+    assert(bars[1].values[0] > bars[0].values[0])
+    // The finished first phase is filled solid; the running last one is lighter.
+    assert_eq(bars[0].max, 90)
+    assert_eq(bars[2].max, 45)
+    // The dashed today line is present inside the span.
+    assert_eq(node.filter(|n| n.id == "today").len(), 1)
+    let items = node.filter(|n| n.kind == editor.NodeKind::ListItem)
+    assert_eq(items.map(|n| n.text), ["Parser rewrite", "Morrow embedding", "Release hardening"])
+    assert(items[0].detail.contains("19d"))
+}
+
+test "the log tab counts levels, charts errors per day, and lists entries newest first" {
+    mock editor.buffer_path = || "project.wlog"
+    mock editor.line_count = || 14
+    mock editor.line_text = |i| journal(i)
+    let st = update(init(), ev("tab", 0, "log"))
+    assert_eq(decode(st).tab, "log")
+    let v = view(st)
+    assert(well_formed(v.panel))
+    let node = v.panel.nodes
+    assert_eq(node.filter(|n| n.kind == editor.NodeKind::Metric).map(|n| n.detail), ["2", "1", "2"])
+    let spark = node.filter(|n| n.kind == editor.NodeKind::Sparkline)[0]
+    // Three covered days: none, two errors, none.
+    assert_eq(spark.values, [0, 2, 0])
+    let items = node.filter(|n| n.kind == editor.NodeKind::ListItem)
+    assert_eq(items[0].text, "all tests green")
+    assert_eq(items[0].action, Some(editor.Action(name: "jump", int_arg: 11)))
+    assert_eq(items.len(), 5)
+    // Both tabs are in the strip; only the log tab carries content.
+    let tabs = node.filter(|n| n.kind == editor.NodeKind::Tab)
+    assert_eq(tabs.map(|n| n.active), [false, true])
+    assert(tabs[0].children.is_empty())
+}
+
+test "level switches hide entries without touching the counts" {
+    mock editor.buffer_path = || "project.wlog"
+    mock editor.line_count = || 14
+    mock editor.line_text = |i| journal(i)
+    let st = update(update(update(init(), ev("tab", 0, "log")), ev("lvl", 0, "info")), ev("lvl", 0, "warn"))
+    assert(!decode(st).show_info)
+    assert(!decode(st).show_warn)
+    let v = view(st)
+    let items = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::ListItem)
+    assert_eq(items.map(|n| n.icon), ["circle-x", "circle-x"])
+    assert_eq(v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Metric).map(|n| n.detail), ["2", "1", "2"])
+    // Switching all levels off leaves a plain notice, never an empty section.
+    let none = update(st, ev("lvl", 0, "error"))
+    assert(view(none).panel.nodes.any(|n| n.id == "wl.hidden"))
+}
+
+test "jumping uses the file path and ignores negative lines" {
+    mock editor.buffer_path = || "project.wlog"
+    mock editor.jump_to = |path, line| {
+        assert_eq(path, "project.wlog")
+        assert_eq(line, 9)
+        true
+    }
+    let _ = update(init(), ev("jump", 9, ""))
+    let _ = update(init(), ev("jump", -1, ""))
+}
+
+test "other files and empty worklogs show a calm empty state" {
+    mock editor.buffer_path = || "notes.md"
+    let v = view(init())
+    assert_eq(v.panel.nodes[1].text, "No worklog")
+    assert(well_formed(v.panel))
+}
+
+test "a worklog with only prose offers the formats" {
+    mock editor.buffer_path = || "project.wlog"
+    mock editor.line_count = || 1
+    mock editor.line_text = |i| if i == 0 { Some("notes only") } else { None }
+    assert_eq(view(init()).panel.nodes[1].text, "Empty worklog")
+}
+
+test "a broken state falls back to the default" {
+    assert_eq(decode(editor.StateEnvelope(version: 1, json: "nope")), default_state())
+    assert_eq(decode(encode(LogState(..default_state(), tab: "sideways"))), default_state())
+    assert_eq(update(init(), editor.Event::Key("q")), init())
+    assert_eq(update(init(), editor.Event::BufferChanged(3)), init())
+    assert_eq(decode(update(init(), ev("tab.flip", 0, ""))).tab, "log")
+}
+
+/// A long log: one entry per line across many days.
+pure fn big(i: Int, count: Int) -> Option<String> {
+    if i >= count {
+        return None
+    }
+    if i == 0 {
+        return Some("# Big log")
+    }
+    if i <= 20 {
+        return Some("phase 2026-01-01 .. 2026-06-30  Phase " + i.to_string() + " #load")
+    }
+    let day = i % 28 + 1
+    let dd = if day < 10 { "0" + day.to_string() } else { day.to_string() }
+    let level = if i % 7 == 0 { "error" } else { "info" }
+    Some("2026-03-" + dd + " 09:00 " + level + " entry " + i.to_string())
+}
+
+test "a huge file stays inside every limit" {
+    mock editor.buffer_path = || "big.wlog"
+    mock editor.line_count = || 50000
+    mock editor.line_text = |i| {
+        assert(i < SCAN_LIMIT)
+        big(i, 50000)
+    }
+    let v = view(update(init(), ev("tab", 0, "log")))
+    assert(well_formed(v.panel))
+    assert(v.panel.nodes.len() < 160)
+    let items = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::ListItem)
+    assert_eq(items.len(), MAX_SHOWN)
+    assert(v.panel.nodes.any(|n| n.id == "wl.limit"))
+    let timeline = view(init())
+    assert(well_formed(timeline.panel))
+    let bars = timeline.panel.nodes.filter(|n| n.kind == editor.NodeKind::DrawRect)
+    assert_eq(bars.len(), MAX_PHASES)
+}
+
+// --- Property tests ---------------------------------------------------------------------
+
+test "any line parses without a trap"(line: String) {
+    assume(line.byte_len() < 256)
+    let _ = phase_of(0, line)
+    let _ = log_of(0, line)
+    let _ = date_ord(line)
+    let _ = tag_of(line)
+}
+
+test "the x axis maps the span edges onto the chart edges"(a: Int, b: Int) {
+    let lo = (a % 100000 + 100000) % 100000
+    let hi = lo + 1 + (b % 3000 + 3000) % 3000
+    let span = Span10(lo, hi)
+    assert_eq(x_of(span, lo), 8)
+    assert_eq(x_of(span, hi), 296)
+    let mid = (lo + hi) / 2
+    let x = x_of(span, mid)
+    assert(x >= 8 && x <= 296)
+}

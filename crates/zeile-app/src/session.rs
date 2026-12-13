@@ -635,7 +635,9 @@ fn is_false(b: &bool) -> bool {
 /// canonical workspace root so each project keeps its own session.
 #[must_use]
 pub fn default_session_path(root: &Path) -> Option<PathBuf> {
-    dirs::data_local_dir().map(|d| d.join("zeile").join(session_file_name(root)))
+    zeile_protocol::environment_data_dir()
+        .or_else(|| dirs::data_local_dir().map(|d| d.join("zeile")))
+        .map(|d| d.join(session_file_name(root)))
 }
 
 /// `session-<16 hex digits>.json`: a stable FNV-1a hash of the canonical root path.
@@ -649,13 +651,19 @@ pub fn session_file_name(root: &Path) -> String {
 /// `$XDG_CONFIG_HOME/zeile/capabilities.json` (or the platform equivalent).
 #[must_use]
 pub fn default_lockfile_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("zeile").join("capabilities.json"))
+    app_config_dir().map(|d| d.join("capabilities.json"))
 }
 
 /// `$XDG_CONFIG_HOME/zeile/plugins`, where user plugins named in `config.mr` live.
 #[must_use]
 pub fn user_plugin_dir() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("zeile").join("plugins"))
+    app_config_dir().map(|d| d.join("plugins"))
+}
+
+/// `$XDG_CONFIG_HOME/zeile` (or the platform equivalent), or the active isolated
+/// environment's `config/` folder.
+fn app_config_dir() -> Option<PathBuf> {
+    zeile_protocol::environment_config_dir().or_else(|| dirs::config_dir().map(|d| d.join("zeile")))
 }
 
 /// Loads the capability lockfile at `path` (a fresh one when missing or unreadable) and

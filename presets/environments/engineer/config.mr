@@ -1,0 +1,54 @@
+import editor
+
+/// Engineer: a dense, keyboard-first code workbench.
+///
+/// Helix keys, compact type with ligatures, relative line numbers and indent guides,
+/// every built-in tool, diagnostics docked on the right, and `structural_editing` for
+/// syntax-aware motions. Developer stats show frame and plugin timings.
+
+pub pure fn config() -> editor.EditorConfig {
+    editor.EditorConfig(
+        theme: "tokyo-night",
+        keymap: "helix",
+        font_size: 13,
+        line_height_pct: 140,
+        relative_numbers: true,
+        indent_guides: true,
+        ligatures: true,
+        nerd_font: true,
+        dev_stats: true,
+        whichkey_delay_ms: 150,
+        plugins: [
+            "outline", "diagnostics", "git_status", "org_mode", "vault_graph",
+            "agent_studio", "projects", "terminal_panel", "wrapped", "plugin_manager", "files",
+            "forge_reviews", "editing", "buffers", "structural_editing",
+        ],
+        keybindings: [
+            "space f": "file_picker",
+            "space /": "global_search",
+            "space o": "plugin.outline",
+            "space d": "plugin.diagnostics",
+            "space g": "plugin.git_status",
+            "space s": "plugin.structural_editing",
+            "space i a": "plugin.agent_studio",
+            "space i f": "plugin.files",
+            "space i p": "plugin.projects",
+            "space i e": "open_plugin_panel:editing",
+            "space i s": "open_plugin_panel:buffers",
+            "space i r": "plugin.forge_reviews",
+            "space i t": "plugin.terminal_panel",
+            "space i w": "plugin.wrapped",
+            "space i m": "plugin.plugin_manager",
+            "space p": "command_palette",
+        ],
+        layout: editor.EditorLayout(
+            toolbar: editor.BarPosition::Top,
+            status: editor.BarPosition::Bottom,
+            tabs: editor.BarPosition::Top,
+            breadcrumb: true,
+            sidebar: editor.SidebarSide::Right,
+            sidebar_width: 340,
+            sidebar_panel: "diagnostics",
+        ),
+    )
+}

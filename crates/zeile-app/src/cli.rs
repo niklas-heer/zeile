@@ -1,4 +1,4 @@
-//! Headless subcommands: `zeile init|plugin|theme|stats|projects|doctor`, including the
+//! Headless subcommands: `zeile init|plugin|theme|stats|projects|doctor|env`, including the
 //! Morrow v1.0 analyses `zeile plugin explore` and `zeile plugin impact`.
 //!
 //! These run before any window or GPU setup, so they work over SSH and in CI. Every
@@ -19,8 +19,9 @@ use crate::studio::{builtin_extensions, local_utc_offset_secs, tilde};
 use crate::themes::{AUTO_THEME, FALLBACK_DARK, OMARCHY_ID, build_catalog};
 
 /// The first words that select a subcommand instead of opening files.
-pub(crate) const SUBCOMMANDS: [&str; 6] =
-    ["init", "plugin", "theme", "stats", "projects", "doctor"];
+pub(crate) const SUBCOMMANDS: [&str; 7] = [
+    "init", "plugin", "theme", "stats", "projects", "doctor", "env",
+];
 
 /// Help for the subcommands, appended to `zeile --help`.
 pub(crate) const SUBCOMMAND_USAGE: &str = "\
@@ -45,6 +46,17 @@ Commands (headless, no display needed; add --json for machine-readable output):
   plugin impact NAME CANDIDATE.mr
                                replay NAME's init and view offline against a candidate
                                and report behavior and capability changes
+  env list                     example environments, your profiles, and the active one
+  env preview NAME|FILE        what an environment sets and which permissions it asks for
+  env launch NAME|FILE [PATH]...
+                               open Zeile in an isolated profile; your own setup is untouched
+  env switch NAME|FILE         make an environment your setup (backed up first)
+  env rollback                 undo the last switch or rollback
+  env export [NAME] [--out FILE] [--force]
+                               share your setup (or profile NAME) as a .zeile-env.json bundle
+  env import FILE [NAME] [--force]
+                               check a bundle and add it as a profile, without running it
+  env remove NAME --force      delete a profile with its sessions and stats
   theme list                   the 42 built-in themes, Omarchy, and custom themes
   theme omarchy                the live Omarchy system theme, if any
   stats [PERIOD]               your Wrapped: week, month, quarter, year (default), all
@@ -239,6 +251,7 @@ pub(crate) fn run_with(
         ["plugin", "test", name] => plugin_check(env, name, true),
         ["plugin", "explore", name] => plugin_explore(env, &a, name),
         ["plugin", "impact", name, candidate] => plugin_impact(env, &a, name, candidate),
+        ["env", rest @ ..] => crate::environments::command(env, rest, a.force, a.out.as_deref()),
         ["theme", "list"] | ["theme"] | ["themes"] => Ok(theme_list(env, &a)),
         ["theme", "omarchy"] => theme_omarchy(env, &a),
         ["stats"] => stats(env, &a, StatsPeriod::default()),

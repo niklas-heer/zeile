@@ -1,0 +1,820 @@
+import editor
+
+/// Config Form: a native settings form over the INI file you are editing.
+///
+/// The file is the only store. Every switch, slider, choice, and text field writes back
+/// into exactly the value bytes of its `key = value` line, as a normal text edit you can
+/// see, undo, and commit. Comments above an entry shape its control:
+///
+/// ```ini
+/// [editor]
+/// # How large the code font is, in points.
+/// # range: 10..28
+/// font_size = 14
+/// ligatures = true
+/// # one of: dark, light, auto
+/// theme = dark
+/// greeting = "Hello, world"
+/// ```
+///
+/// - `true` / `false` becomes a switch.
+/// - An integer with a `# range: A..B` comment becomes a slider; without one, a field.
+/// - A `# one of: a, b, c` comment becomes a row of choices.
+/// - Anything else becomes a text field. A quoted value stays quoted.
+/// - Any other comment above the entry becomes its hint.
+///
+/// Inline comments after a value are not recognized: the whole rest of the line is the
+/// value. Writes re-parse the line first and refuse when it changed shape, so a stale
+/// control can never clobber text it does not understand.
+///
+/// Limits: one run reads at most `SCAN_LIMIT` lines and keeps `MAX_ENTRIES` entries, so
+/// a huge file costs a bounded amount of fuel.
+
+/// Lines one run reads from the top of the file.
+const SCAN_LIMIT = 400
+
+/// Entries kept with a control.
+const MAX_ENTRIES = 64
+
+/// Sections shown.
+const MAX_SECTIONS = 16
+
+/// Options read from a `# one of:` comment.
+const MAX_CHOICES = 8
+
+/// Longest text a field accepts, in characters and bytes.
+const MAX_TEXT_CHARS = 120
+const MAX_TEXT_BYTES = 480
+
+/// A longer line is not parsed.
+const MAX_LINE_BYTES = 1024
+
+// --- State ------------------------------------------------------------------------------
+
+record FormState {
+    /// Grows with every applied edit, so text fields remount with fresh values.
+    edits: Int,
+    status: String,
+}
+
+pure fn default_state() -> FormState {
+    FormState(edits: 0, status: "")
+}
+
+pure fn encode(st: FormState) -> editor.StateEnvelope ensures result.version == 1 {
+    editor.StateEnvelope(version: 1, json: st.to_json())
+}
+
+pure fn decode(env: editor.StateEnvelope) -> FormState {
+    let parsed: Result<FormState, String> = env.json.parse_json()
+    match parsed {
+        Ok(st) => if st.edits >= 0 { st } else { default_state() },
+        Err(_) => default_state(),
+    }
+}
+
+pub pure fn init() -> editor.StateEnvelope ensures result.version == 1 {
+    encode(default_state())
+}
+
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(
+        language: Some(editor.Language(name: "INI", extensions: ["ini", "conf"])),
+    )
+}
+
+// --- Parsing (pure) ---------------------------------------------------------------------
+
+/// What the comments above an entry declared.
+record Notes {
+    hint: String,
+    has_range: Bool,
+    min: Int,
+    max: Int,
+    choices: List<String>,
+}
+
+pure fn no_notes() -> Notes {
+    Notes(hint: "", has_range: false, min: 0, max: 0, choices: [])
+}
+
+/// Fold one `# ...` line into the notes for the next entry.
+pure fn note_of(body: String, notes: Notes) -> Notes {
+    if let Some(range) = body.strip_prefix("range:") {
+        let ends = range.trim().split("..")
+        if ends.len() == 2 {
+            if let Some(lo) = ends[0].trim().parse_int() {
+                if let Some(hi) = ends[1].trim().parse_int() {
+                    if lo < hi {
+                        return Notes(..notes, has_range: true, min: lo, max: hi)
+                    }
+                }
+            }
+        }
+        return notes
+    }
+    if let Some(list) = body.strip_prefix("one of:") {
+        let mut choices: List<String> = []
+        for raw in list.split(",") {
+            let c = raw.trim()
+            if !c.is_empty() && choices.len() < MAX_CHOICES && !choices.contains(c) {
+                choices.push(c)
+            }
+        }
+        if choices.len() >= 2 {
+            return Notes(..notes, choices)
+        }
+        return notes
+    }
+    if notes.hint.is_empty() { Notes(..notes, hint: body.trim()) } else { notes }
+}
+
+/// One `key = value` line. `[val_start, val_end)` are the bytes of the trimmed value
+/// within the line, quotes included.
+record Entry {
+    line: Int,
+    key: String,
+    /// `"bool"`, `"int"`, `"choice"`, or `"text"`.
+    kind: String,
+    /// The value as shown: quotes stripped, `true`/`false` and numbers verbatim.
+    value: String,
+    int_val: Int,
+    quoted: Bool,
+    val_start: Int,
+    val_end: Int,
+    hint: String,
+    has_range: Bool,
+    min: Int,
+    max: Int,
+    choices: List<String>,
+    /// Index into the scan's sections, or -1 above the first `[section]`.
+    section: Int,
+}
+
+/// Parse `line` as `key = value`, or `None`. `notes` come from the comments above it.
+pure fn entry_of(line: Int, raw: String, notes: Notes, section: Int) -> Option<Entry> {
+    if raw.byte_len() > MAX_LINE_BYTES {
+        return None
+    }
+    let eq = raw.find("=")?
+    let key = raw.slice(0, eq)?.trim()
+    if key.is_empty() || key.starts_with("#") || key.starts_with("[") || key.contains(" ") {
+        return None
+    }
+    let after = raw.slice(eq + 1, raw.byte_len())?
+    let token = after.trim()
+    let val_start = eq + 1 + (if token.is_empty() { after.byte_len() } else { after.find(token).unwrap_or(0) })
+    let val_end = val_start + token.byte_len()
+    let quoted = token.byte_len() >= 2 && token.starts_with("\"") && token.ends_with("\"")
+    let value = if quoted { token.slice(1, token.byte_len() - 1).unwrap_or("") } else { token }
+    let kind = if !notes.choices.is_empty() {
+        "choice"
+    } else if value == "true" || value == "false" {
+        "bool"
+    } else if value.parse_int() != None {
+        "int"
+    } else {
+        "text"
+    }
+    Some(Entry(
+        line, key, kind, value,
+        int_val: value.parse_int().unwrap_or(0),
+        quoted, val_start, val_end,
+        hint: notes.hint, has_range: notes.has_range, min: notes.min, max: notes.max,
+        choices: notes.choices, section,
+    ))
+}
+
+record Form {
+    sections: List<String>,
+    entries: List<Entry>,
+    truncated: Bool,
+}
+
+fn scan() -> Form uses [editor.line_count, editor.line_text] {
+    let count = editor.line_count()
+    let limit = count.min(SCAN_LIMIT)
+    let mut sections: List<String> = []
+    let mut entries: List<Entry> = []
+    let mut notes = no_notes()
+    let mut here = -1
+    let mut i = 0
+    while i < limit {
+        let raw = editor.line_text(i).unwrap_or("")
+        let line = i
+        i = i + 1
+        let t = raw.trim()
+        if t.is_empty() {
+            notes = no_notes()
+            continue
+        }
+        if let Some(body) = t.strip_prefix("#") {
+            notes = note_of(body.trim(), notes)
+            continue
+        }
+        if t.starts_with("[") && t.ends_with("]") {
+            notes = no_notes()
+            if sections.len() < MAX_SECTIONS {
+                here = sections.len()
+                sections.push(t.slice(1, t.byte_len() - 1).unwrap_or("").trim())
+            } else {
+                here = -1
+            }
+            continue
+        }
+        if entries.len() < MAX_ENTRIES {
+            if let Some(e) = entry_of(line, raw, notes, here) {
+                entries.push(e)
+            }
+        }
+        notes = no_notes()
+    }
+    Form(sections, entries, truncated: count > SCAN_LIMIT)
+}
+
+// --- Update -----------------------------------------------------------------------------
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+    editor.buffer_id,
+    editor.buffer_path,
+    editor.line_count,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.propose_edit,
+    editor.set_status,
+]
+    ensures result.version == 1
+{
+    let st = decode(state)
+    match ev {
+        editor.Event::Action(a) => apply_action(st, a),
+        _ => encode(st),
+    }
+}
+
+fn with_status(st: FormState, msg: String) -> editor.StateEnvelope uses [editor.set_status]
+    requires !msg.is_empty() else "status message cannot be empty"
+{
+    let _ = editor.set_status(msg)
+    encode(FormState(..st, status: msg))
+}
+
+fn is_ini() -> Bool uses [editor.buffer_path] {
+    let path = editor.buffer_path()
+    path.ends_with(".ini") || path.ends_with(".conf")
+}
+
+/// Re-parse the entry on `line` right before writing, so a stale control is refused.
+fn fresh_entry(line: Int) -> Option<Entry> uses [editor.line_text] {
+    if line < 0 {
+        return None
+    }
+    let raw = editor.line_text(line)?
+    entry_of(line, raw, no_notes(), -1)
+}
+
+fn apply_action(st: FormState, a: editor.Action) -> editor.StateEnvelope uses [
+    editor.buffer_id,
+    editor.buffer_path,
+    editor.line_count,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.propose_edit,
+    editor.set_status,
+] {
+    match a.name {
+        "set.bool" => set_bool(st, a.int_arg),
+        "set.int" => set_int(st, a.text_arg.parse_int().unwrap_or(-1), a.int_arg),
+        "set.choice" => set_value(st, a.int_arg, a.text_arg, true),
+        "set.text" => set_value(st, a.int_arg, a.text_arg, false),
+        _ => encode(st),
+    }
+}
+
+/// Replace exactly the value bytes of `e` with `token`.
+fn write_token(st: FormState, e: Entry, token: String, shown: String) -> editor.StateEnvelope uses [
+    editor.buffer_id,
+    editor.line_start_byte,
+    editor.propose_edit,
+    editor.set_status,
+] {
+    let start = editor.line_start_byte(e.line)
+    if start < 0 {
+        return with_status(st, "The line is gone; the file changed")
+    }
+    if !editor.propose_edit(editor.buffer_id(), start + e.val_start, start + e.val_end, token) {
+        return with_status(st, "The editor refused the edit")
+    }
+    with_status(FormState(..st, edits: st.edits + 1), e.key + " = " + shown)
+}
+
+fn set_bool(st: FormState, line: Int) -> editor.StateEnvelope uses [
+    editor.buffer_id,
+    editor.buffer_path,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.propose_edit,
+    editor.set_status,
+] {
+    if !is_ini() {
+        return with_status(st, "Config Form edits .ini and .conf files only")
+    }
+    let Some(e) = fresh_entry(line) else {
+        return with_status(st, "No setting on this line any more")
+    }
+    if e.value != "true" && e.value != "false" {
+        return with_status(st, e.key + " is not a true/false setting any more")
+    }
+    let next = if e.value == "true" { "false" } else { "true" }
+    write_token(st, e, next, next)
+}
+
+fn set_int(st: FormState, line: Int, value: Int) -> editor.StateEnvelope uses [
+    editor.buffer_id,
+    editor.buffer_path,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.propose_edit,
+    editor.set_status,
+] {
+    if !is_ini() {
+        return with_status(st, "Config Form edits .ini and .conf files only")
+    }
+    let Some(e) = fresh_entry(line) else {
+        return with_status(st, "No setting on this line any more")
+    }
+    if e.value.parse_int() == None {
+        return with_status(st, e.key + " is not a number any more")
+    }
+    let token = value.to_string()
+    write_token(st, e, token, token)
+}
+
+/// Write a choice or free text. A quoted value stays quoted; quotes and line breaks in
+/// the new text are refused.
+fn set_value(st: FormState, line: Int, text: String, must_match: Bool) -> editor.StateEnvelope uses [
+    editor.buffer_id,
+    editor.buffer_path,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.propose_edit,
+    editor.set_status,
+] {
+    if !is_ini() {
+        return with_status(st, "Config Form edits .ini and .conf files only")
+    }
+    let value = text.trim()
+    if value.contains("\n") || value.contains("\r") || value.byte_len() > MAX_TEXT_BYTES {
+        return with_status(st, "A value is one line of at most " + MAX_TEXT_CHARS.to_string() + " characters")
+    }
+    if value.contains("\"") {
+        return with_status(st, "Quotes in values are not supported; edit the file directly")
+    }
+    let Some(e) = fresh_entry(line) else {
+        return with_status(st, "No setting on this line any more")
+    }
+    if must_match && value == e.value {
+        return encode(FormState(..st, status: ""))
+    }
+    if e.kind == "int" && !must_match && value.parse_int() == None {
+        return with_status(st, e.key + " needs a whole number")
+    }
+    let token = if e.quoted { "\"" + value + "\"" } else { value }
+    if !e.quoted && value.is_empty() {
+        return with_status(st, "Type a value first")
+    }
+    write_token(st, e, token, value)
+}
+
+// --- Panel ------------------------------------------------------------------------------
+
+pure fn muted_text(id: String, text: String) -> editor.UiNode {
+    editor.UiNode(id, kind: editor.NodeKind::Text, text, face: editor.Face::Muted)
+}
+
+pure fn control_of(e: Entry, edits: Int) -> editor.Component {
+    let id = "cf." + e.line.to_string()
+    if e.kind == "bool" {
+        return editor.leaf(editor.UiNode(id, kind: editor.NodeKind::Toggle,
+            text: e.key, detail: e.hint, active: e.value == "true",
+            face: editor.Face::Accent,
+            action: Some(editor.Action(name: "set.bool", int_arg: e.line))))
+    }
+    if e.kind == "choice" {
+        let mut chips: List<editor.Component> = []
+        for c in e.choices {
+            chips.push(editor.leaf(editor.UiNode(id: id + "." + c,
+                kind: editor.NodeKind::Button, text: c, active: c == e.value,
+                face: if c == e.value { editor.Face::Accent } else { editor.Face::Default },
+                action: Some(editor.Action(name: "set.choice", int_arg: e.line, text_arg: c)))))
+        }
+        if !e.choices.contains(e.value) {
+            chips.push(editor.leaf(editor.UiNode(id: id + ".other",
+                kind: editor.NodeKind::Badge, text: e.value, detail: "not listed",
+                face: editor.Face::Warning)))
+        }
+        return editor.group(editor.UiNode(id, kind: editor.NodeKind::Section,
+            text: e.key, detail: e.hint), [editor.row(id + ".row", chips)])
+    }
+    if e.kind == "int" && e.has_range {
+        return editor.leaf(editor.UiNode(id, kind: editor.NodeKind::Slider,
+            text: e.key, detail: e.int_val.to_string() + (if e.hint.is_empty() { "" } else { " · " + e.hint }),
+            value: e.int_val.max(e.min).min(e.max), max: e.max, values: [e.min],
+            face: editor.Face::Accent,
+            action: Some(editor.Action(name: "set.int", text_arg: e.line.to_string()))))
+    }
+    // Free text and unranged numbers share a text field. The id changes with every
+    // applied edit, so the field remounts showing the file's current value.
+    editor.leaf(editor.UiNode(id: id + "." + edits.to_string(),
+        kind: editor.NodeKind::TextInput, text: e.value,
+        detail: if e.hint.is_empty() { e.key + ", then Enter" } else { e.hint },
+        icon: if e.kind == "int" { "hash" } else { "text-cursor" },
+        max: MAX_TEXT_CHARS, face: editor.Face::Accent,
+        action: Some(editor.Action(name: "set.text", int_arg: e.line))))
+}
+
+pure fn file_name(path: String) -> String {
+    if path.is_empty() {
+        return "unsaved file"
+    }
+    let parts = path.split("/")
+    parts[parts.len() - 1]
+}
+
+pure fn section_parts(form: Form, section: Int, edits: Int) -> List<editor.Component> {
+    let mut out: List<editor.Component> = []
+    for e in form.entries {
+        if e.section == section {
+            out.push(control_of(e, edits))
+        }
+    }
+    out
+}
+
+pure fn idle_view(headline: String, hint: String) -> editor.PluginView {
+    editor.PluginView(
+        title: "Config Form",
+        panel: editor.UiDocument(
+            roots: [0, 1],
+            nodes: [
+                editor.UiNode(id: "cf.header", kind: editor.NodeKind::Header, text: "Config Form", face: editor.Face::Accent),
+                editor.UiNode(id: "cf.empty", kind: editor.NodeKind::Empty, icon: "settings", text: headline, detail: hint, face: editor.Face::Muted),
+            ],
+            layout: "canvas",
+        ),
+    )
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [
+    editor.buffer_path,
+    editor.line_count,
+    editor.line_text,
+]
+    ensures !result.title.is_empty()
+{
+    let st = decode(state)
+    let path = editor.buffer_path()
+    if !path.ends_with(".ini") && !path.ends_with(".conf") {
+        return idle_view("No config file", "Open a .ini or .conf file with key = value lines")
+    }
+    let form = scan()
+    if form.entries.is_empty() {
+        return idle_view("No settings yet", "Write a line such as font_size = 14")
+    }
+    let mut parts = [
+        editor.leaf(editor.UiNode(id: "cf.header", kind: editor.NodeKind::Header,
+            text: "Config Form", detail: file_name(path), face: editor.Face::Accent)),
+        editor.leaf(editor.UiNode(id: "cf.count", kind: editor.NodeKind::StatLine,
+            text: form.entries.len().to_string() + " settings · every control edits the file in place",
+            face: editor.Face::Muted)),
+    ]
+    let loose = section_parts(form, -1, st.edits)
+    if !loose.is_empty() {
+        parts.push(editor.section("cf.sec.top", "General", loose))
+    }
+    for i, name in form.sections {
+        let controls = section_parts(form, i, st.edits)
+        if !controls.is_empty() {
+            parts.push(editor.section("cf.sec." + i.to_string(),
+                if name.is_empty() { "(unnamed)" } else { name }, controls))
+        }
+    }
+    if form.truncated {
+        parts.push(editor.leaf(muted_text("cf.limit",
+            "Large file: showing settings from the first " + SCAN_LIMIT.to_string() + " lines")))
+    }
+    if !st.status.is_empty() {
+        parts.push(editor.leaf(muted_text("cf.status", st.status)))
+    }
+    editor.PluginView(title: "Config Form", panel: editor.panel("canvas", parts))
+}
+
+// --- Tests ------------------------------------------------------------------------------
+
+pure fn ev(name: String, int_arg: Int, text_arg: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name, int_arg, text_arg))
+}
+
+/// A small config: a loose entry, two sections, annotations, and distractions.
+pure fn conf(i: Int) -> Option<String> {
+    match i {
+        0 => Some("title = \"My setup\""),
+        1 => Some(""),
+        2 => Some("[editor]"),
+        3 => Some("# How large the code font is, in points."),
+        4 => Some("# range: 10..28"),
+        5 => Some("font_size = 14"),
+        6 => Some("ligatures = true"),
+        7 => Some("# one of: dark, light, auto"),
+        8 => Some("theme = dark"),
+        9 => Some("tab_width = 4"),
+        10 => Some("[paths]"),
+        11 => Some("home = /tmp/work"),
+        12 => Some("# not a setting below"),
+        13 => Some("broken line without equals"),
+        _ => None,
+    }
+}
+
+/// Line starts of `conf` with `\n` endings.
+pure fn conf_start(i: Int) -> Int {
+    match i {
+        0 => 0,
+        1 => 19,
+        2 => 20,
+        3 => 29,
+        4 => 71,
+        5 => 87,
+        6 => 102,
+        7 => 119,
+        8 => 147,
+        9 => 160,
+        10 => 174,
+        11 => 182,
+        12 => 199,
+        13 => 222,
+        _ => -1,
+    }
+}
+
+pure fn well_formed(doc: editor.UiDocument) -> Bool {
+    let reached = doc.roots.concat(doc.nodes.flat_map(|n| n.children))
+    let sorted = reached.sort_by_key(|x| x)
+    let mut ok = reached.len() == doc.nodes.len()
+    for i in 1..sorted.len() {
+        if sorted[i] == sorted[i - 1] {
+            ok = false
+        }
+    }
+    let ids = doc.nodes.map(|n| n.id).sort_by_key(|x| x)
+    for i in 1..ids.len() {
+        if ids[i] == ids[i - 1] {
+            ok = false
+        }
+    }
+    ok
+}
+
+test "entries parse with exact value spans" {
+    let e = entry_of(5, "font_size = 14", no_notes(), 0).unwrap_or(entry_of(0, "x = 0", no_notes(), -1).unwrap_or(Entry(line: -1, key: "", kind: "", value: "", int_val: 0, quoted: false, val_start: 0, val_end: 0, hint: "", has_range: false, min: 0, max: 0, choices: [], section: -1)))
+    assert_eq(e.key, "font_size")
+    assert_eq(e.kind, "int")
+    assert_eq(e.int_val, 14)
+    assert_eq(e.val_start, 12)
+    assert_eq(e.val_end, 14)
+    let q = entry_of(0, "title = \"My setup\"", no_notes(), -1)
+    assert_eq(q.map(|e| e.value), Some("My setup"))
+    assert_eq(q.map(|e| e.quoted), Some(true))
+    assert_eq(q.map(|e| e.val_start), Some(8))
+    assert_eq(q.map(|e| e.val_end), Some(18))
+    let b = entry_of(0, "ligatures = true", no_notes(), -1)
+    assert_eq(b.map(|e| e.kind), Some("bool"))
+    assert_eq(entry_of(0, "broken line without equals", no_notes(), -1), None)
+    assert_eq(entry_of(0, "two words = 1", no_notes(), -1), None)
+    assert_eq(entry_of(0, "# comment = 1", no_notes(), -1), None)
+    assert_eq(entry_of(0, "empty =", no_notes(), -1).map(|e| e.value), Some(""))
+}
+
+test "comments above an entry shape its control" {
+    let ranged = note_of("range: 10..28", no_notes())
+    assert(ranged.has_range)
+    assert_eq(ranged.min, 10)
+    assert_eq(ranged.max, 28)
+    assert(!note_of("range: 28..10", no_notes()).has_range)
+    assert(!note_of("range: a..b", no_notes()).has_range)
+    let choices = note_of("one of: dark, light, auto", no_notes())
+    assert_eq(choices.choices, ["dark", "light", "auto"])
+    assert_eq(note_of("one of: alone", no_notes()).choices.len(), 0)
+    let hint = note_of("How large the font is.", no_notes())
+    assert_eq(hint.hint, "How large the font is.")
+    // The first hint wins; later plain comments do not overwrite it.
+    assert_eq(note_of("Second.", hint).hint, "How large the font is.")
+}
+
+test "a scan groups entries by section and resets notes on blanks" {
+    mock editor.line_count = || 14
+    mock editor.line_text = |i| conf(i)
+    let form = scan()
+    assert_eq(form.sections, ["editor", "paths"])
+    assert_eq(form.entries.map(|e| e.key), ["title", "font_size", "ligatures", "theme", "tab_width", "home"])
+    assert_eq(form.entries.map(|e| e.section), [-1, 0, 0, 0, 0, 1])
+    assert_eq(form.entries.map(|e| e.kind), ["text", "int", "bool", "choice", "int", "text"])
+    let font = form.entries[1]
+    assert(font.has_range)
+    assert_eq(font.hint, "How large the code font is, in points.")
+    // tab_width follows ligatures without a new comment: no inherited notes.
+    assert(!form.entries[4].has_range)
+    assert_eq(form.entries[4].hint, "")
+    assert_eq(form.entries[3].choices, ["dark", "light", "auto"])
+}
+
+test "the form shows a switch, a slider, choices, and text fields" {
+    mock editor.buffer_path = || "app.ini"
+    mock editor.line_count = || 14
+    mock editor.line_text = |i| conf(i)
+    let v = view(init())
+    assert_eq(v.panel.layout, "canvas")
+    assert(well_formed(v.panel))
+    let node = v.panel.nodes
+    let toggle = node.filter(|n| n.kind == editor.NodeKind::Toggle)[0]
+    assert_eq(toggle.text, "ligatures")
+    assert(toggle.active)
+    assert_eq(toggle.action, Some(editor.Action(name: "set.bool", int_arg: 6)))
+    let slider = node.filter(|n| n.kind == editor.NodeKind::Slider)[0]
+    assert_eq(slider.text, "font_size")
+    assert_eq(slider.value, 14)
+    assert_eq(slider.max, 28)
+    assert_eq(slider.values, [10])
+    assert_eq(slider.action, Some(editor.Action(name: "set.int", text_arg: "5")))
+    let chips = node.filter(|n| n.kind == editor.NodeKind::Button)
+    assert_eq(chips.map(|n| n.text), ["dark", "light", "auto"])
+    assert_eq(chips.map(|n| n.active), [true, false, false])
+    assert_eq(chips[1].action, Some(editor.Action(name: "set.choice", int_arg: 8, text_arg: "light")))
+    let fields = node.filter(|n| n.kind == editor.NodeKind::TextInput)
+    assert_eq(fields.map(|n| n.text), ["My setup", "4", "/tmp/work"])
+    assert_eq(fields[0].action, Some(editor.Action(name: "set.text", int_arg: 0)))
+    // Sections head their controls.
+    let secs = node.filter(|n| n.kind == editor.NodeKind::Section).map(|n| n.text)
+    assert(secs.contains("General") && secs.contains("editor") && secs.contains("paths"))
+}
+
+test "a switch flips exactly the value bytes" {
+    mock editor.buffer_path = || "app.ini"
+    mock editor.buffer_id = || 3
+    mock editor.line_text = |i| conf(i)
+    mock editor.line_start_byte = |i| conf_start(i)
+    // Line 6 starts at byte 102; "true" covers bytes 12..16 of the line.
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert_eq(id, 3)
+        assert_eq(start, 114)
+        assert_eq(end, 118)
+        assert_eq(insert, "false")
+        true
+    }
+    mock editor.set_status = |msg| true
+    let out = update(init(), ev("set.bool", 6, ""))
+    assert_eq(decode(out).status, "ligatures = false")
+    assert_eq(decode(out).edits, 1)
+}
+
+test "a slider write clamps nothing and lands on the number's bytes" {
+    mock editor.buffer_path = || "app.ini"
+    mock editor.buffer_id = || 3
+    mock editor.line_text = |i| conf(i)
+    mock editor.line_start_byte = |i| conf_start(i)
+    // Line 5 starts at byte 87; "14" covers bytes 12..14 of the line.
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert_eq(start, 99)
+        assert_eq(end, 101)
+        assert_eq(insert, "18")
+        true
+    }
+    mock editor.set_status = |msg| true
+    // The host puts the slider's new value into int_arg; the line travels in text_arg.
+    let out = update(init(), ev("set.int", 18, "5"))
+    assert_eq(decode(out).status, "font_size = 18")
+}
+
+test "a choice press writes the option and a repeat press writes nothing" {
+    mock editor.buffer_path = || "app.ini"
+    mock editor.buffer_id = || 3
+    mock editor.line_text = |i| conf(i)
+    mock editor.line_start_byte = |i| conf_start(i)
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert_eq(start, 155)
+        assert_eq(end, 159)
+        assert_eq(insert, "light")
+        true
+    }
+    mock editor.set_status = |msg| true
+    let out = update(init(), ev("set.choice", 8, "light"))
+    assert_eq(decode(out).status, "theme = light")
+    // Re-selecting the current value is a quiet no-op.
+    let same = update(init(), ev("set.choice", 8, "dark"))
+    assert_eq(decode(same).status, "")
+    assert_eq(decode(same).edits, 0)
+}
+
+test "a quoted value stays quoted on the way back in" {
+    mock editor.buffer_path = || "app.ini"
+    mock editor.buffer_id = || 3
+    mock editor.line_text = |i| conf(i)
+    mock editor.line_start_byte = |i| conf_start(i)
+    // Line 0: the quoted token covers bytes 8..18.
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert_eq(start, 8)
+        assert_eq(end, 18)
+        assert_eq(insert, "\"New name\"")
+        true
+    }
+    mock editor.set_status = |msg| true
+    let out = update(init(), ev("set.text", 0, " New name "))
+    assert_eq(decode(out).status, "title = New name")
+}
+
+test "writes are refused on other files, stale lines, and bad numbers" {
+    mock editor.buffer_id = || 3
+    mock editor.line_start_byte = |i| conf_start(i)
+    mock editor.set_status = |msg| true
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert(false)
+        false
+    }
+    mock editor.buffer_path = |call| if call == 0 { "notes.md" } else { "app.ini" }
+    mock editor.line_text = |i| conf(i)
+    // Another file type.
+    assert_eq(decode(update(init(), ev("set.bool", 6, ""))).status, "Config Form edits .ini and .conf files only")
+    // The line stopped being a setting, or never was one.
+    assert_eq(decode(update(init(), ev("set.bool", 13, ""))).status, "No setting on this line any more")
+    assert_eq(decode(update(init(), ev("set.bool", -2, ""))).status, "No setting on this line any more")
+    // The control type no longer matches the value.
+    assert_eq(decode(update(init(), ev("set.bool", 5, ""))).status, "font_size is not a true/false setting any more")
+    assert_eq(decode(update(init(), ev("set.int", 20, "8"))).status, "theme is not a number any more")
+    // A text write into a number entry needs a whole number.
+    assert_eq(decode(update(init(), ev("set.text", 9, "wide"))).status, "tab_width needs a whole number")
+    // Quotes and multi-line text never reach the file.
+    assert_eq(decode(update(init(), ev("set.text", 0, "say \"hi\""))).status, "Quotes in values are not supported; edit the file directly")
+    assert_eq(decode(update(init(), ev("set.text", 0, "a\nb"))).status, "A value is one line of at most 120 characters")
+}
+
+test "other buffers and empty files show a calm empty state" {
+    mock editor.buffer_path = || "notes.md"
+    let v = view(init())
+    assert_eq(v.panel.nodes[1].text, "No config file")
+    assert(well_formed(v.panel))
+}
+
+test "a broken state falls back to the default" {
+    assert_eq(decode(editor.StateEnvelope(version: 1, json: "nope")), default_state())
+    assert_eq(update(init(), editor.Event::Key("q")), init())
+    assert_eq(update(init(), editor.Event::BufferChanged(3)), init())
+}
+
+/// A long file of sections and ranged numbers.
+pure fn big(i: Int, count: Int) -> Option<String> {
+    if i >= count {
+        return None
+    }
+    match i % 4 {
+        0 => Some("[section_" + (i / 4).to_string() + "]"),
+        1 => Some("# range: 0..100"),
+        2 => Some("knob_" + i.to_string() + " = " + (i % 100).to_string()),
+        _ => Some("flag_" + i.to_string() + " = " + (if i % 8 == 3 { "true" } else { "false" })),
+    }
+}
+
+test "a huge file stays inside every limit" {
+    mock editor.buffer_path = || "big.conf"
+    mock editor.line_count = || 20000
+    mock editor.line_text = |i| {
+        assert(i < SCAN_LIMIT)
+        big(i, 20000)
+    }
+    let v = view(init())
+    assert(well_formed(v.panel))
+    assert(v.panel.nodes.len() < 300)
+    let sliders = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Slider)
+    let toggles = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Toggle)
+    assert_eq(sliders.len() + toggles.len(), MAX_ENTRIES)
+    assert(v.panel.nodes.any(|n| n.id == "cf.limit"))
+}
+
+// --- Property tests ---------------------------------------------------------------------
+
+test "any line parses without a trap and spans stay inside the line"(raw: String) {
+    assume(raw.byte_len() < 256 && !raw.contains("\n"))
+    match entry_of(3, raw, no_notes(), 0) {
+        Some(e) => {
+            assert(e.val_start >= 0 && e.val_start <= e.val_end && e.val_end <= raw.byte_len())
+            assert(!e.key.is_empty())
+        },
+        None => {},
+    }
+    let _ = note_of(raw, no_notes())
+}
+
+test "bool flips round-trip"(flag: Bool) {
+    let token = if flag { "true" } else { "false" }
+    let e = entry_of(0, "x = " + token, no_notes(), -1)
+    assert_eq(e.map(|e| e.kind), Some("bool"))
+}

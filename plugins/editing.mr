@@ -1071,3 +1071,12 @@ test "duplicate keeps a lone CR rather than guessing LF from its length" {
     mock editor.set_status = |msg| true
     assert_eq(status_after("duplicate"), "Duplicated 1 selection")
 }
+
+/// Opt in with :input-filter editing to type straight quotes in source code.
+pub pure fn filter_insert(text: String) -> String {
+    text.replace("“", "\"").replace("”", "\"").replace("‘", "'").replace("’", "'")
+}
+
+test "typing filter keeps accents and code intact" {
+    assert_eq(filter_insert("“café” ‘ö’"), "\"café\" 'ö'")
+}

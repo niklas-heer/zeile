@@ -1,0 +1,7 @@
+name = "csv_dashboard"
+kind = "plugin"
+version = "0.1.0"
+entry = "src/csv_dashboard.mr"
+description = "A live dashboard over the CSV file you are editing, with cell edits that go back into the text"
+author = "Niklas Heer"
+repository = "https://github.com/niklas-heer/zeile"

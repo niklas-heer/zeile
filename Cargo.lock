@@ -5602,6 +5602,7 @@ dependencies = [
  "morrow-lang",
  "serde",
  "serde_json",
+ "toml",
  "zeile-core",
  "zeile-display",
  "zeile-plugin-host",

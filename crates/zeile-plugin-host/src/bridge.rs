@@ -20,8 +20,12 @@ use morrow::{HostError, HostValue};
 use serde::{Deserialize, Serialize};
 use zeile_core::{DocumentText, LineIdx};
 use zeile_protocol::{
+    CheckedSyntaxQuery, MAX_SYNTAX_QUERIES_PER_RUN, SyntaxQuery, SyntaxQueryResult,
+    SyntaxQueryStatus,
+};
+use zeile_protocol::{
     FORGE_REVIEW_VERDICTS, HostCodec, STATS_PERIODS, StatsInfo, TOAST_SEVERITIES, UiToast,
-    WorkRequest,
+    WorkRequest, is_valid_signal_topic,
 };
 
 // ---------------------------------------------------------------------------------------
@@ -239,7 +243,25 @@ pub trait HostDataProvider {
     fn storage_get(&self, _key: &str) -> Option<String> {
         None
     }
+    /// Answer a structural query about the active buffer's syntax tree
+    /// (`editor.syntax_query`). Defaults to [`SyntaxQueryStatus::NoTree`].
+    ///
+    /// The broker already parsed and checked `query`, charged the run's query budget, and
+    /// refused a `revision` other than the run's. Implementations answer from a tree
+    /// pinned for this run, never parse, answer [`SyntaxQueryStatus::Stale`] when that
+    /// tree trails [`Self::buffer_revision`], and list at most `query.limit` nodes.
+    fn syntax_query(&self, _query: &CheckedSyntaxQuery) -> SyntaxQueryResult {
+        SyntaxQueryResult::empty(
+            SyntaxQueryStatus::NoTree,
+            self.buffer_id(),
+            self.buffer_revision().max(0),
+        )
+    }
 }
+
+/// Optional host callback answering `editor.syntax_query` from a syntax tree pinned when
+/// the snapshot was taken. See [`HostDataProvider::syntax_query`].
+pub type SyntaxReader = Arc<dyn Fn(&CheckedSyntaxQuery) -> SyntaxQueryResult + Send + Sync>;
 
 /// Longest `editor.storage_*` key in bytes.
 pub const MAX_STORAGE_KEY_BYTES: usize = 128;
@@ -521,6 +543,9 @@ pub struct HostSnapshot {
     /// Live runs may read committed storage lazily. Drafts and fixtures have none, so
     /// they never read the disk.
     pub storage_reader: Option<StorageReader>,
+    /// Answers `editor.syntax_query` from a tree pinned with this snapshot. `None` (drafts,
+    /// fixtures, buffers without a grammar) answers `no_tree`.
+    pub syntax_reader: Option<SyntaxReader>,
 }
 
 impl HostSnapshot {
@@ -555,6 +580,7 @@ impl HostSnapshot {
             workspace_json: EMPTY_WORKSPACE_LAYOUT_JSON.to_owned(),
             storage: BTreeMap::new(),
             storage_reader: None,
+            syntax_reader: None,
         }
     }
 
@@ -604,6 +630,7 @@ impl fmt::Debug for HostSnapshot {
             .field("workspace_bytes", &self.workspace_json.len())
             .field("storage_keys", &self.storage.len())
             .field("storage_reader", &self.storage_reader.is_some())
+            .field("syntax_reader", &self.syntax_reader.is_some())
             .field(
                 "forge_details",
                 &self.forge_details.keys().collect::<Vec<_>>(),
@@ -733,6 +760,17 @@ impl HostDataProvider for HostSnapshot {
             .cloned()
             .or_else(|| self.storage_reader.as_ref().and_then(|read| read(key)))
     }
+
+    fn syntax_query(&self, query: &CheckedSyntaxQuery) -> SyntaxQueryResult {
+        match &self.syntax_reader {
+            Some(read) => read(query),
+            None => SyntaxQueryResult::empty(
+                SyntaxQueryStatus::NoTree,
+                self.buffer_id,
+                self.buffer_revision.max(0),
+            ),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -848,6 +886,13 @@ pub enum QueuedWrite {
     StorageRemove {
         key: String,
     },
+    /// Emit `payload_json` under `topic` to subscribed plugins (`editor.emit_signal`).
+    /// `topic` passed `zeile_protocol::is_valid_signal_topic`. The app delivers it only
+    /// after the run committed, read-only, to plugins that opted in.
+    EmitSignal {
+        topic: String,
+        payload_json: String,
+    },
 }
 
 /// Actions `editor.agent_control` accepts.
@@ -886,6 +931,7 @@ impl QueuedWrite {
             Self::ShowBuffer { .. } => "editor.show_buffer",
             Self::StorageSet { .. } => "editor.storage_set",
             Self::StorageRemove { .. } => "editor.storage_remove",
+            Self::EmitSignal { .. } => "editor.emit_signal",
         }
     }
 
@@ -905,6 +951,11 @@ impl QueuedWrite {
     /// Whether this write changes the plugin's private storage.
     pub const fn is_storage(&self) -> bool {
         matches!(self, Self::StorageSet { .. } | Self::StorageRemove { .. })
+    }
+
+    /// Whether this write emits a plugin signal (`editor.emit_signal`).
+    pub const fn is_signal(&self) -> bool {
+        matches!(self, Self::EmitSignal { .. })
     }
 
     /// Whether this write runs the forge's command-line tool (`gh`, `glab`).
@@ -1054,6 +1105,14 @@ pub enum PolicyViolation {
     TooManyStorageWrites {
         limit: usize,
     },
+    /// A signal topic outside `zeile_protocol::is_valid_signal_topic`.
+    InvalidSignalTopic {
+        extern_name: String,
+    },
+    /// One run emitted more signals than the policy allows.
+    TooManySignals {
+        limit: usize,
+    },
 }
 
 impl fmt::Display for PolicyViolation {
@@ -1162,6 +1221,14 @@ impl fmt::Display for PolicyViolation {
             Self::TooManyStorageWrites { limit } => {
                 write!(f, "more than {limit} storage writes in one call")
             }
+            Self::InvalidSignalTopic { extern_name } => write!(
+                f,
+                "{extern_name}: signal topics are 1 to {} bytes of letters, digits, `.`, `_`, or `-`",
+                zeile_protocol::MAX_SIGNAL_TOPIC_BYTES
+            ),
+            Self::TooManySignals { limit } => {
+                write!(f, "more than {limit} signals in one call")
+            }
         }
     }
 }
@@ -1255,6 +1322,10 @@ pub struct PluginBrokerPolicy {
     /// Maximum storage writes (`storage_set`, `storage_remove`) queued by one run.
     #[serde(default = "default_max_storage_writes")]
     pub max_storage_writes_per_call: usize,
+    /// Maximum signals (`emit_signal`) one run may emit. Each one fans out to other
+    /// plugins, so one run may only emit a few.
+    #[serde(default = "default_max_signals")]
+    pub max_signals_per_call: usize,
 }
 
 const fn default_max_toasts() -> usize {
@@ -1281,6 +1352,10 @@ const fn default_max_storage_writes() -> usize {
     32
 }
 
+const fn default_max_signals() -> usize {
+    4
+}
+
 impl Default for PluginBrokerPolicy {
     fn default() -> Self {
         Self {
@@ -1298,6 +1373,7 @@ impl Default for PluginBrokerPolicy {
             max_selections: default_max_selections(),
             max_layout_writes_per_call: default_max_layout_writes(),
             max_storage_writes_per_call: default_max_storage_writes(),
+            max_signals_per_call: default_max_signals(),
         }
     }
 }
@@ -1718,6 +1794,14 @@ impl PluginBrokerPolicy {
                 });
             }
         }
+        if write.is_signal() {
+            let signals = queued.iter().filter(|w| w.is_signal()).count();
+            if signals >= self.max_signals_per_call {
+                return Err(PolicyViolation::TooManySignals {
+                    limit: self.max_signals_per_call,
+                });
+            }
+        }
         match &mut write {
             QueuedWrite::ProposeEdit {
                 buffer_id,
@@ -1888,6 +1972,17 @@ impl PluginBrokerPolicy {
                 }
             }
             QueuedWrite::StorageRemove { key } => Self::check_storage_key(name, key)?,
+            QueuedWrite::EmitSignal {
+                topic,
+                payload_json,
+            } => {
+                if !is_valid_signal_topic(topic) {
+                    return Err(PolicyViolation::InvalidSignalTopic {
+                        extern_name: name.to_owned(),
+                    });
+                }
+                self.check_text(name, payload_json, self.max_message_bytes)?;
+            }
         }
         Ok(write)
     }
@@ -1927,6 +2022,8 @@ pub(crate) struct Broker<'a> {
     pub(crate) rejected: Vec<PolicyViolation>,
     /// `editor.list_dir` calls answered from the provider in this run.
     dir_listings: usize,
+    /// `editor.syntax_query` calls made in this run, answered or not.
+    syntax_queries: usize,
 }
 
 fn arg<T: HostCodec>(name: &str, args: &[HostValue], idx: usize) -> Result<T, HostError> {
@@ -1958,6 +2055,7 @@ impl<'a> Broker<'a> {
             toasts: Vec::new(),
             rejected: Vec::new(),
             dir_listings: 0,
+            syntax_queries: 0,
         }
     }
 
@@ -2029,6 +2127,10 @@ impl<'a> Broker<'a> {
                 let path: String = arg(name, args, 0)?;
                 HostValue::String(self.list_dir(name, &path))
             }
+            "editor.syntax_query" => {
+                let query: String = arg(name, args, 0)?;
+                HostValue::String(self.syntax_query(&query).to_json())
+            }
             "editor.forge_list_json" => HostValue::String(s.forge_list_json()),
             "editor.forge_detail_json" => {
                 let number: i64 = arg(name, args, 0)?;
@@ -2052,6 +2154,50 @@ impl<'a> Broker<'a> {
             _ => return self.write(name, args).map(HostValue::Bool),
         };
         Ok(value)
+    }
+
+    /// Answer `editor.syntax_query`: charge the run's query budget, parse and check the
+    /// query against the pinned buffer, and refuse another revision, so the provider only
+    /// sees well-formed questions about the text this run reads. Never a host error: a
+    /// refused query answers its status and reason.
+    fn syntax_query(&mut self, json: &str) -> SyntaxQueryResult {
+        let s = self.snap;
+        let (buffer_id, revision) = (s.buffer_id(), s.buffer_revision().max(0));
+        let refuse =
+            |status, error: String| SyntaxQueryResult::refused(status, buffer_id, revision, error);
+        if self.syntax_queries >= MAX_SYNTAX_QUERIES_PER_RUN {
+            return refuse(
+                SyntaxQueryStatus::Budget,
+                format!("a run may make {MAX_SYNTAX_QUERIES_PER_RUN} syntax queries"),
+            );
+        }
+        self.syntax_queries += 1;
+        let query = match SyntaxQuery::from_json(json) {
+            Ok(query) => query,
+            Err(e) => return refuse(SyntaxQueryStatus::Invalid, e),
+        };
+        if query.revision != 0 && query.revision != revision {
+            return refuse(
+                SyntaxQueryStatus::Stale,
+                format!(
+                    "query is for revision {}, the buffer is at {revision}",
+                    query.revision
+                ),
+            );
+        }
+        // Views without a cheap length (test fixtures) leave the bound to the provider,
+        // which clamps to the text its tree was parsed from.
+        let len = s.buffer().len_bytes().unwrap_or(usize::MAX);
+        let checked = match query.check(len) {
+            Ok(checked) => checked,
+            Err(e) => return refuse(SyntaxQueryStatus::Invalid, e),
+        };
+        let mut result = s.syntax_query(&checked);
+        if result.nodes.len() > checked.limit {
+            result.nodes.truncate(checked.limit);
+            result.truncated = true;
+        }
+        result
     }
 
     /// Answer `editor.list_dir`: `""` and `"."` are the workspace root; any other path
@@ -2242,6 +2388,10 @@ fn decode_write(
             value: string(1)?,
         },
         "editor.storage_remove" => QueuedWrite::StorageRemove { key: string(0)? },
+        "editor.emit_signal" => QueuedWrite::EmitSignal {
+            topic: string(0)?,
+            payload_json: string(1)?,
+        },
         other => return Err(HostError::new(format!("unknown host call `{other}`"))),
     };
     Ok(Ok(write))
@@ -3308,5 +3458,73 @@ mod tests {
         for bad in ["", "a b", "naïve", "tab\t", "nul\0"] {
             assert!(!is_valid_storage_key(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn signals_are_bounded_validated_and_refused_where_writes_are_denied() {
+        let s = |v: &str| HostValue::String(v.to_owned());
+        let snap = HostSnapshot::default();
+        let policy = PluginBrokerPolicy {
+            max_signals_per_call: 2,
+            ..policy()
+        };
+        let emit = |b: &mut Broker<'_>, topic: &str, payload: &str| {
+            b.answer("editor.emit_signal", &[s(topic), s(payload)])
+                .unwrap()
+                == HostValue::Bool(true)
+        };
+
+        let mut b = Broker::new(&snap, &policy, WriteAccess::Transactional);
+        assert!(emit(&mut b, "build.done", r#"{"ok":true}"#));
+        assert_eq!(
+            b.writes.last(),
+            Some(&QueuedWrite::EmitSignal {
+                topic: "build.done".to_owned(),
+                payload_json: r#"{"ok":true}"#.to_owned(),
+            })
+        );
+        assert!(b.writes.iter().all(QueuedWrite::is_signal));
+
+        // Invalid topics and oversized or NUL payloads are refused, not trapped.
+        for bad_topic in ["", "a topic", "a/b", &"x".repeat(65)] {
+            assert!(!emit(&mut b, bad_topic, "{}"), "{bad_topic:?}");
+            assert!(matches!(
+                b.rejected.last(),
+                Some(PolicyViolation::InvalidSignalTopic { .. })
+            ));
+        }
+        assert!(!emit(
+            &mut b,
+            "big",
+            &"x".repeat(policy.max_message_bytes + 1)
+        ));
+        assert!(matches!(
+            b.rejected.last(),
+            Some(PolicyViolation::ArgumentTooLong { .. })
+        ));
+        assert!(!emit(&mut b, "nul", "a\0b"));
+        assert!(matches!(
+            b.rejected.last(),
+            Some(PolicyViolation::ContainsNul { .. })
+        ));
+
+        // A third signal is over the per-run budget.
+        assert!(emit(&mut b, "second", ""));
+        assert!(!emit(&mut b, "third", "{}"));
+        assert_eq!(
+            b.rejected.last(),
+            Some(&PolicyViolation::TooManySignals { limit: 2 })
+        );
+        assert_eq!(b.writes.len(), 2);
+
+        // `view`, hooks, and signal deliveries deny writes, so a receiver can never emit
+        // a signal of its own: no recursion.
+        let mut denied = Broker::new(&snap, &policy, WriteAccess::Denied);
+        assert!(!emit(&mut denied, "build.done", "{}"));
+        assert!(denied.writes.is_empty());
+        assert!(matches!(
+            denied.rejected.last(),
+            Some(PolicyViolation::WritesDenied { .. })
+        ));
     }
 }

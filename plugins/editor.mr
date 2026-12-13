@@ -312,6 +312,11 @@ pub record Language {
 /// A nonempty mode and mode_keys define a user-activated, buffer-local key
 /// layer. Keys use Helix notation. Escape always exits. Set live to true to
 /// publish surfaces outside the plugin panel and refresh them on editor changes.
+/// Signals map a signal topic this plugin agrees to receive to one of its
+/// actions. When another approved plugin emits that topic (see `emit_signal`),
+/// the host dispatches the action like a hook: state may change, every write
+/// is refused. The action's text_arg carries the emitted payload JSON, which
+/// is plain data from another plugin; decode it defensively.
 pub record Extensions {
     commands: Map<String, String> = [:],
     hooks: Map<String, String> = [:],
@@ -320,6 +325,7 @@ pub record Extensions {
     live: Bool = false,
     prompts: Map<String, TextPrompt> = [:],
     language: Option<Language> = None,
+    signals: Map<String, String> = [:],
 }
 
 /// A named contribution. Use a single leaf with a stable id. For inline and
@@ -353,6 +359,40 @@ pub record SourceView {
     blocks: List<SourceBlock> = [],
 }
 
+/// A word the editor may offer when completion is triggered. The host keeps items whose
+/// `label` starts with the identifier before the caret (ignoring ASCII case) and replaces
+/// that identifier with `insert`, or with `label` when `insert` is empty. `kind` is a
+/// short lowercase tag such as `"keyword"`, `"function"` or `"variable"`.
+pub record CompletionItem {
+    label: String,
+    insert: String = "",
+    detail: String = "",
+    kind: String = "",
+}
+
+/// A problem on one zero-based source line. `start` and `end` are UTF-8 byte offsets
+/// within that line; `end = -1` marks the rest of the line. `severity` is `"error"`,
+/// `"warning"`, `"info"` or `"hint"`.
+pub record SourceDiagnostic {
+    line: Int,
+    message: String,
+    severity: String = "error",
+    start: Int = 0,
+    end: Int = -1,
+}
+
+/// Language intelligence for one buffer revision. Zeile shows it only while the buffer
+/// is still at `revision` and drops it as soon as the text changes. `symbols` feed the
+/// breadcrumb, the `@` symbol picker and the outline when Zeile has no symbols of its
+/// own for the file. Build it with `editor.language_tools`.
+pub record LanguageTools {
+    buffer_id: Int,
+    revision: Int,
+    completions: List<CompletionItem> = [],
+    diagnostics: List<SourceDiagnostic> = [],
+    symbols: List<SymbolInfo> = [],
+}
+
 /// Everything a plugin shows: a generated text buffer, an optional structured panel, and
 /// buffer-local key bindings.
 pub record PluginView {
@@ -363,6 +403,7 @@ pub record PluginView {
     keys: Map<String, Action> = [:],
     surfaces: List<Surface> = [],
     source: Option<SourceView> = None,
+    language_tools: Option<LanguageTools> = None,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -785,6 +826,9 @@ pub type WhichKeyDelayMs = Int where self >= 0 && self <= 5000 else "whichkey_de
 /// Width of the sidebar rail in logical pixels.
 pub type SidebarWidth = Int where self >= 220 && self <= 560 else "layout.sidebar_width must be between 220 and 560 px"
 
+/// Height of a top or bottom sidebar strip, or of the floating panel, in logical pixels.
+pub type SidebarHeight = Int where self >= 120 && self <= 720 else "layout.sidebar_height must be between 120 and 720 px"
+
 /// A count, index, or offset that is never negative. Plugins use it as the result type of
 /// clamping helpers, so the line indices they pass to the read externs are provably valid.
 pub type NonNegative = Int where self >= 0 else "value cannot be negative"
@@ -828,10 +872,13 @@ pub enum BarPosition {
     Hidden,
 }
 
-/// The window edge the sidebar rail docks to.
+/// Where the sidebar rail docks: a window edge, or a panel floating over the panes.
 pub enum SidebarSide {
     Right,
     Left,
+    Top,
+    Bottom,
+    Floating,
 }
 
 /// How the editor arranges its chrome around the panes. Every field has a default, so a
@@ -846,8 +893,11 @@ pub enum SidebarSide {
 /// - `tabs` places each pane's tab strip above (`Top`) or below (`Bottom`) its text, or
 ///   hides it (`Hidden`; the buffer picker still switches buffers).
 /// - `breadcrumb` shows the path and symbol row under the tabs.
-/// - `sidebar` docks the plugin panel rail on the `Right` (default) or `Left` edge, and
-///   `sidebar_width` sets its width, 220 through 560 pixels.
+/// - `sidebar` docks the plugin panel rail on the `Right` (default) or `Left` edge, as a
+///   full-width strip at the `Top` or `Bottom` of the panes, or as a `Floating` panel you
+///   drag by its header. `sidebar_width` sets the rail and floating panel width, 220
+///   through 560 pixels; `sidebar_height` sets the strip and floating panel height, 120
+///   through 720 pixels.
 /// - `rail_switcher` shows the icon strip at the top of the rail.
 /// - `sidebar_panel` names a plugin whose `view` panel mounts in the rail when Zeile
 ///   starts, for example `"outline"` or your own plugin. Empty (the default) starts with
@@ -861,6 +911,7 @@ pub record EditorLayout {
     sidebar_width: SidebarWidth = 316,
     rail_switcher: Bool = true,
     sidebar_panel: String = "",
+    sidebar_height: SidebarHeight = 260,
 }
 
 /// What `config()` returns.
@@ -905,7 +956,7 @@ pub record EditorLayout {
 ///   surface opens instead while the plugin is missing, awaits approval, or fails to
 ///   render. Empty (the default) keeps every built-in surface.
 /// - `layout` arranges the chrome: toolbar, status line, and tab positions, the sidebar
-///   side and width, and a plugin panel mounted at startup. See `EditorLayout`.
+///   placement and size, and a plugin panel mounted at startup. See `EditorLayout`.
 pub record EditorConfig {
     theme: String = "dark",
     font_size: FontSize = 14,
@@ -1149,8 +1200,10 @@ pub extern fn set_status(msg: String) -> Bool
 /// every write, it is refused in `view` and discarded when the run fails.
 pub extern fn notify(severity: String, title: String, detail: String, action_cmd: String) -> Bool
 
-/// Queue slow work (git, file I/O) for the plugin's `work` export; the reply arrives later
-/// as `Event::WorkDone`.
+/// Use kind "zeile.compute" to run a pure work(request) export on a worker.
+/// Return the request id and up to 64 KiB of JSON. WorkDone may update the
+/// plugin's own state. The host drops stale replies and refuses writes.
+/// Git and forge requests have dedicated services. Other kinds run inline.
 pub extern fn request_work(req: WorkRequest) -> Bool
 
 /// Stage `path` in the git index.
@@ -1313,6 +1366,110 @@ pub extern fn storage_set(key: String, value: String) -> Bool
 /// `false` for an invalid key, too many storage writes in one run, or in `view`.
 pub extern fn storage_remove(key: String) -> Bool
 
+// ---------------------------------------------------------------------------------------
+// Plugin signals (capability: SignalPlugins). Appended so ABI v1 stays
+// backward-compatible.
+//
+// A plugin the user approved for this capability can emit a named signal. The host
+// delivers it only to approved plugins that opted into the topic through
+// `Extensions.signals`, and delivery never transfers authority: each receiver runs like a
+// hook, with every write refused, so a signal can change the receiver's state but can
+// never borrow its capabilities, emit further signals, or queue work. The payload is
+// data, not instructions. Drafts previewed in the Inspector list emitted signals as
+// proposed effects and never deliver them.
+// ---------------------------------------------------------------------------------------
+
+/// Emit `payload_json` under `topic` to every plugin that subscribed to the topic in
+/// `Extensions.signals`. Topics are 1 to 64 bytes of ASCII letters, digits, `.`, `_`,
+/// and `-`. Answers `false` for an invalid topic, a payload over the host's message
+/// limit, or once a run has emitted its few allowed signals (4 by default). Like every
+/// write, it is refused in `view` and in hook or signal runs, and discarded when the
+/// run fails.
+pub extern fn emit_signal(topic: String, payload_json: String) -> Bool
+
+// ---------------------------------------------------------------------------------------
+// Structural syntax queries (capability: ReadBuffer). Appended so ABI v1 stays
+// backward-compatible.
+//
+// Ask about the Tree-sitter tree of the active buffer: the node under a range, its
+// ancestors, children, descendants, and siblings, with byte ranges. Answers come from
+// the tree Zeile already keeps for highlighting, pinned when the run starts, so a query
+// never parses and never sees another buffer. Languages with a grammar: Rust, Python,
+// JavaScript, Go, C, Bash, JSON, and TOML. See docs/syntax-queries.md.
+// ---------------------------------------------------------------------------------------
+
+/// One question for `syntax_query`. The anchor is the smallest node covering
+/// `[start_byte, end_byte)`; `end_byte = -1` means an empty range at `start_byte`. `op`
+/// picks what to list from it:
+/// - `"node"`: the anchor, or with `kinds` the nearest node of those kinds containing it.
+/// - `"enclosing"`: the smallest node strictly larger than the range that contains it
+///   (with `kinds`, of those kinds). Use it to grow a selection.
+/// - `"parent"`: the anchor's parent (with `kinds`, its nearest ancestor of those kinds).
+/// - `"ancestors"`: every ancestor, innermost first.
+/// - `"children"`: the anchor's children.
+/// - `"descendants"`: the anchor's descendants in source order, `max_depth` levels deep
+///   (`0` for all).
+/// - `"siblings"`: the children of the anchor's parent, the anchor included.
+/// - `"next_sibling"` / `"prev_sibling"`: the nearest sibling after or before it.
+/// `named_only` skips punctuation and keywords. `limit` caps the nodes listed (`0` for
+/// 64, at most 256). `revision = 0` asks about the run's revision; another revision
+/// answers `"stale"`. `with_text` attaches up to 256 bytes of each node's text.
+pub record SyntaxQuery {
+    op: String = "node",
+    start_byte: Int,
+    end_byte: Int = -1,
+    revision: Int = 0,
+    kinds: List<String> = [],
+    named_only: Bool = true,
+    limit: Int = 0,
+    max_depth: Int = 0,
+    with_text: Bool = false,
+}
+
+/// One syntax tree node. Byte offsets are UTF-8 into the active buffer; lines and
+/// columns are zero-based, columns in bytes. `field` is the node's field name in its
+/// parent (`"name"`, `"body"`) or `""`. `index` is its position among the parent's
+/// children (`-1` for the root) and `child_count` counts its children, both counting
+/// only named nodes when the query was `named_only`. `depth` is `0` at the root.
+pub record SyntaxNode {
+    kind: String,
+    named: Bool,
+    field: String,
+    start_byte: Int,
+    end_byte: Int,
+    start_line: Int,
+    start_col: Int,
+    end_line: Int,
+    end_col: Int,
+    depth: Int,
+    index: Int,
+    child_count: Int,
+    has_error: Bool,
+    text: String,
+    text_truncated: Bool,
+}
+
+/// The answer to a `SyntaxQuery`. `status` is `"ok"`, `"no_tree"` (no grammar for this
+/// buffer), `"stale"` (the tree trails the text; ask again next run), `"invalid"` (see
+/// `error`), or `"budget"` (more than 64 queries in one run). `anchor` is the smallest
+/// node covering the range; `nodes` is what `op` lists, and `truncated` says more
+/// matched than were listed.
+pub record SyntaxQueryResult {
+    status: String,
+    error: String,
+    buffer_id: Int,
+    revision: Int,
+    language: String,
+    anchor: Option<SyntaxNode>,
+    nodes: List<SyntaxNode>,
+    truncated: Bool,
+}
+
+/// Answer JSON `SyntaxQuery` with JSON `SyntaxQueryResult`. Read-only and never a trap:
+/// a refused query answers its status and reason. Use `editor.syntax` instead of calling
+/// this directly.
+pub extern fn syntax_query(query_json: String) -> String
+
 
 // ---------------------------------------------------------------------------------------
 // Helpers for plugin authors. These call the same externs as hand-written plugins.
@@ -1324,6 +1481,15 @@ pub fn project(highlights: List<Highlight>, blocks: List<SourceBlock>) -> Source
     editor.buffer_id, editor.buffer_revision,
 ] {
     SourceView(buffer_id: buffer_id(), revision: buffer_revision(), highlights, blocks)
+}
+
+/// Language intelligence for the active buffer at its current revision.
+pub fn language_tools(
+    completions: List<CompletionItem>,
+    diagnostics: List<SourceDiagnostic>,
+    symbols: List<SymbolInfo>,
+) -> LanguageTools uses [editor.buffer_id, editor.buffer_revision] {
+    LanguageTools(buffer_id: buffer_id(), revision: buffer_revision(), completions, diagnostics, symbols)
 }
 
 pub fn workspace() -> Result<WorkspaceLayout, String> uses [editor.workspace_json] {
@@ -1404,6 +1570,34 @@ pub fn agent_providers() -> Result<List<AgentProvider>, String> uses [editor.age
 
 pub fn agent_threads() -> Result<AgentThreads, String> uses [editor.agent_threads_json] {
     agent_threads_json().parse_json()
+}
+
+/// Ask one structural question about the active buffer's syntax tree.
+pub fn syntax(query: SyntaxQuery) -> Result<SyntaxQueryResult, String> uses [editor.syntax_query] {
+    syntax_query(query.to_json()).parse_json()
+}
+
+/// The nodes `query` lists, or why Zeile could not answer, such as `"no_tree"` for a
+/// buffer without a grammar or `"stale"` while the tree catches up with an edit.
+pub fn syntax_nodes(query: SyntaxQuery) -> Result<List<SyntaxNode>, String> uses [editor.syntax_query] {
+    let result = syntax(query)?
+    if result.status != "ok" {
+        return Err(if result.error.is_empty() { result.status } else { result.status + ": " + result.error })
+    }
+    Ok(result.nodes)
+}
+
+/// The first node `query` lists, `None` when it lists none, or why Zeile could not
+/// answer. `editor.syntax_node(editor.SyntaxQuery(op: "enclosing", start_byte: s,
+/// end_byte: e))` is the next larger node around a selection.
+pub fn syntax_node(query: SyntaxQuery) -> Result<Option<SyntaxNode>, String> uses [editor.syntax_query] {
+    let nodes = syntax_nodes(SyntaxQuery(..query, limit: 1))?
+    Ok(nodes.get(0))
+}
+
+/// A selection over `node` with the cursor at its end.
+pub pure fn node_selection(node: SyntaxNode) -> SelectionSpec {
+    forward(node.start_byte, node.end_byte)
 }
 
 /// A self-contained subtree. Its first node is its root, with local child indices.
@@ -1602,6 +1796,95 @@ pub pure fn draw_detail(comp: Component, detail: String) -> Component {
         for i in 1..comp.nodes.len() { nodes.push(comp.nodes[i]) }
         Component(nodes)
     }
+}
+
+/// Decoded pointer or keyboard gesture carried in a drawing action's `text_arg`.
+///
+/// `phase` is `"click"` (plain pointer click `"x,y"`), `"start"`, `"move"`, `"end"`,
+/// `"cancel"` (pointer drag lifecycle), or `"step"` (keyboard arrow/Home/End/Page nudge).
+/// `(x, y)` is the current viewBox position, `(start_x, start_y)` is where the gesture
+/// began, and `(dx, dy)` is `(x - start_x, y - start_y)`.
+pub record DrawGesture {
+    phase: String,
+    x: Int,
+    y: Int,
+    start_x: Int,
+    start_y: Int,
+    dx: Int,
+    dy: Int,
+}
+
+/// Enable opt-in 2D pointer dragging and arrow-key nudging on an interactive `Drawing` or
+/// drawing primitive component (sets `icon` to `"drag"`).
+pub pure fn draw_draggable(comp: Component) -> Component {
+    draw_draggable_axis(comp, "xy")
+}
+
+/// Enable opt-in dragging constrained to `"x"` (horizontal), `"y"` (vertical), or `"xy"`
+/// (free 2D) on an interactive `Drawing` or drawing primitive component.
+pub pure fn draw_draggable_axis(comp: Component, axis: String) -> Component {
+    if comp.nodes.is_empty() {
+        comp
+    } else {
+        let mode = if axis == "x" {
+            "drag-x"
+        } else if axis == "y" {
+            "drag-y"
+        } else {
+            "drag"
+        }
+        let root = comp.nodes[0]
+        let mut nodes = [UiNode(..root, icon: mode)]
+        for i in 1..comp.nodes.len() { nodes.push(comp.nodes[i]) }
+        Component(nodes)
+    }
+}
+
+/// Parse a drawing action's `text_arg` into a `DrawGesture`.
+///
+/// Accepts both plain click coordinates (`"x,y"`, decoded as phase `"click"`) and drag or
+/// keyboard-step payloads (`"<phase>,<x>,<y>,<start_x>,<start_y>"`). Answers `None` for
+/// empty or malformed strings.
+pub pure fn draw_gesture(raw: String) -> Option<DrawGesture> {
+    if raw == "" {
+        return None
+    }
+    let parts = raw.split(",")
+    if parts.len() == 2 {
+        let x = parts[0].trim().parse_int()?
+        let y = parts[1].trim().parse_int()?
+        return Some(DrawGesture(
+            phase: "click",
+            x,
+            y,
+            start_x: x,
+            start_y: y,
+            dx: 0,
+            dy: 0,
+        ))
+    }
+    if parts.len() == 5 {
+        let phase = parts[0].trim()
+        let valid = phase == "start" || phase == "move" || phase == "end" ||
+            phase == "cancel" || phase == "step" || phase == "click"
+        if !valid {
+            return None
+        }
+        let x = parts[1].trim().parse_int()?
+        let y = parts[2].trim().parse_int()?
+        let start_x = parts[3].trim().parse_int()?
+        let start_y = parts[4].trim().parse_int()?
+        return Some(DrawGesture(
+            phase,
+            x,
+            y,
+            start_x,
+            start_y,
+            dx: x - start_x,
+            dy: y - start_y,
+        ))
+    }
+    None
 }
 
 

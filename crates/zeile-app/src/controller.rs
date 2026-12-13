@@ -26,8 +26,9 @@ use zeile_plugin_host::{
 };
 use zeile_protocol::{GitStatusEntry, SymbolInfo, UiDocument, UiToast};
 use zeile_services::{
-    LspDiagnosticItem, LspEvent, LspRequestId, LspTextEdit, OrgAgendaItem, RequestId, ServiceHub,
-    ServiceHubConfig, ServiceReply, SyntaxEngine, VaultGraph, WatchEventKind,
+    LspDiagnosticItem, LspEvent, LspRequestId, LspServerConfig, LspTextEdit, OrgAgendaItem,
+    RequestId, ServiceHub, ServiceHubConfig, ServiceReply, SyntaxEngine, VaultGraph,
+    WatchEventKind,
 };
 use zeile_ui_rune::{
     BufferTab, CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, HoverCard, QuitConfirm,
@@ -38,6 +39,7 @@ use crate::agents::AgentStudio;
 use crate::convert;
 use crate::git_workbench::GitWorkbench;
 use crate::inspector::{INSPECTOR, InspectorState, InspectorTab};
+use crate::languages::{LanguageSettings, ServerChoice};
 use crate::notes::{FoldCycle, Knowledge};
 use crate::overlay::OverlayState;
 use crate::plugins::{DirListings, ViewGate};
@@ -306,6 +308,8 @@ pub struct Controller {
     pub(crate) telemetry: Option<VmTelemetry>,
     lsp_status: Option<String>,
     lsp_started: HashSet<LanguageId>,
+    /// The user's `languages.toml`: extension mappings and language server overrides.
+    pub(crate) languages: LanguageSettings,
     pub(crate) pending_lsp: PendingLsp,
     /// Bumped whenever plugin inputs change (diagnostics, git, symbols), so plugin views
     /// re-render only when something they read changed.
@@ -435,6 +439,7 @@ impl Controller {
             studio.omarchy = zeile_services::load_omarchy_theme();
             studio.omarchy_gen = zeile_services::omarchy_theme_generation();
         }
+        let languages = LanguageSettings::load_beside(opts.config_path.as_deref());
         let mut c = Self {
             ws: Workspace::new(),
             workspace_epoch: 0,
@@ -479,6 +484,7 @@ impl Controller {
             telemetry: None,
             lsp_status: None,
             lsp_started: HashSet::new(),
+            languages,
             pending_lsp: PendingLsp::default(),
             inputs_rev: 0,
             view_gates: HashMap::new(),
@@ -531,6 +537,15 @@ impl Controller {
             if let Err(e) = c.plugins.load_builtin(name) {
                 c.ws.set_status(Severity::Error, format!("plugin {name}: {e}"));
             }
+        }
+        if let Some(first) = c.languages.warnings.first() {
+            let more = c.languages.warnings.len() - 1;
+            let tail = if more > 0 {
+                format!(" (+{more} more)")
+            } else {
+                String::new()
+            };
+            c.ws.set_status(Severity::Warning, format!("languages.toml: {first}{tail}"));
         }
         c.refresh_config_origin();
         c.apply_config();
@@ -697,6 +712,7 @@ impl Controller {
         self.source = Some(id);
         // Opening anything leaves the start page.
         self.start = None;
+        self.apply_extension_mapping(id);
         if let Some(lang) = self.text_doc(id).map(TextDocument::language) {
             self.ensure_lsp(lang);
         }
@@ -704,6 +720,24 @@ impl Controller {
         self.sync();
         self.refresh_open_plugins();
         self.bump();
+    }
+
+    /// Gives a file the parser `languages.toml` maps its extension to. Only a language
+    /// that came from the path itself is replaced, so an explicit choice
+    /// ([`Self::open_text`] with another language, scratch buffers) stays.
+    fn apply_extension_mapping(&mut self, id: BufferId) {
+        let Some(BufferKind::Text(doc)) = self.ws.buffer_mut(id) else {
+            return;
+        };
+        let Some(path) = doc.path().map(Path::to_path_buf) else {
+            return;
+        };
+        if let Some(language) = self.languages.language_for_path(&path)
+            && doc.language() == LanguageId::from_path(&path)
+            && doc.language() != language
+        {
+            doc.set_language(language);
+        }
     }
 
     // ----- config and plugins --------------------------------------------------------
@@ -1039,6 +1073,7 @@ impl Controller {
     /// Sends new buffer revisions to syntax, git, and LSP, and requests highlights. Closed
     /// buffers get `didClose` and lose their caches.
     pub(crate) fn sync(&mut self) {
+        self.expire_input_filter();
         let ids: Vec<BufferId> = self
             .ws
             .buffers()
@@ -1086,6 +1121,19 @@ impl Controller {
     }
 
     fn sync_buffer(&mut self, id: BufferId) {
+        // A scratch buffer can acquire a suffix for the first time on Save As.
+        if let Some(doc) = self.text_doc(id)
+            && doc.path().is_some()
+            && self
+                .synced
+                .get(&id)
+                .is_some_and(|p| p.path.as_deref() != doc.path())
+        {
+            self.apply_extension_mapping(id);
+            if let Some(language) = self.text_doc(id).map(TextDocument::language) {
+                self.ensure_lsp(language);
+            }
+        }
         let Some(BufferKind::Text(doc)) = self.ws.buffer(id) else {
             return;
         };
@@ -1154,7 +1202,7 @@ impl Controller {
             }
             Some(_) => {}
         }
-        if changed {
+        if changed || prev.as_ref().is_some_and(|p| p.language != language) {
             self.hub.request_symbols(id);
         }
         let mut lsp_open = prev.as_ref().and_then(|p| p.lsp_open);
@@ -1546,7 +1594,20 @@ impl Controller {
         if !self.opts.lsp || self.offline || !self.lsp_started.insert(language) {
             return;
         }
-        match self.hub.start_default_lsp(language) {
+        let started = match self.languages.server(language) {
+            None => self.hub.start_default_lsp(language),
+            Some(ServerChoice::Disabled) => Ok(false),
+            Some(ServerChoice::Command { command, args }) => {
+                if self.hub.lsp(language).is_some_and(|c| !c.has_exited()) {
+                    Ok(false)
+                } else {
+                    LspServerConfig::custom(command, args, &self.root)
+                        .and_then(|config| self.hub.start_lsp(language, config))
+                        .map(|_| true)
+                }
+            }
+        };
+        match started {
             Ok(true) => {
                 let name = self
                     .hub
@@ -1907,6 +1968,7 @@ impl Controller {
         {
             self.decorations.entry(id).or_default().diagnostics_by_line =
                 convert::inline_diagnostics(&items, &text);
+            self.merge_plugin_diagnostics(id);
         }
         if items.is_empty() {
             self.diagnostics.remove(&canon);
@@ -1929,6 +1991,7 @@ impl Controller {
         if let Some(items) = self.diagnostics.get(&canon) {
             let by_line = convert::inline_diagnostics(items, doc.text());
             self.decorations.entry(id).or_default().diagnostics_by_line = by_line;
+            self.merge_plugin_diagnostics(id);
         }
     }
 
@@ -2056,7 +2119,9 @@ impl Controller {
             }
             CommandId::ReloadConfig => self.reload_config(),
             CommandId::ReloadPlugins => self.reload_plugins(),
+            CommandId::TriggerCompletion if self.complete_morrow_api() => {}
             CommandId::FormatBuffer if self.format_with_plugin() => {}
+            CommandId::TriggerCompletion if self.complete_with_plugin() => {}
             CommandId::Hover
             | CommandId::GotoDefinition
             | CommandId::TriggerCompletion
@@ -2133,6 +2198,10 @@ impl Controller {
             .split_once(' ')
             .map_or((line, ""), |(n, a)| (n, a.trim()));
         match name {
+            "input-filter" => {
+                self.set_input_filter(arg);
+                true
+            }
             "run" | "plugin-mode" | "plugin-source" | "panel" => {
                 match name {
                     "run" => match arg.split_once(':') {
@@ -2725,6 +2794,7 @@ impl Controller {
             return;
         }
         self.shut_down = true;
+        self.extensions.compute = None;
         self.authoring = Default::default();
         self.save_session();
         self.hub.shutdown();
@@ -2783,6 +2853,7 @@ impl Controller {
             name,
             "stress"
                 | "run"
+                | "input-filter"
                 | "plugin-mode"
                 | "plugin-source"
                 | "panel"
@@ -3030,6 +3101,7 @@ impl EditorHost for Controller {
         self.poll_forge();
         self.poll_fonts();
         self.poll_authoring();
+        self.poll_compute();
         self.sync();
         self.poll_studio(now_secs);
         self.poll_extensions();
@@ -3086,7 +3158,7 @@ impl EditorHost for Controller {
         {
             true
         } else {
-            let out = self.ws.handle_key(key);
+            let out = self.filtered_key(key);
             self.handle_outcome(out)
         };
         // A composition belongs to Insert mode in the buffer; leaving it (or opening an
@@ -3142,9 +3214,8 @@ impl EditorHost for Controller {
                 self.ws.handle_key(KeyInput::char(c));
             }
         } else if self.ws.mode() == Mode::Insert {
-            let out = self
-                .ws
-                .execute_command(CommandId::InsertText(text.to_owned()));
+            let text = self.filtered_commit(text);
+            let out = self.ws.execute_command(CommandId::InsertText(text));
             self.handle_outcome(out);
             self.sync();
         }
@@ -3245,6 +3316,8 @@ impl EditorHost for Controller {
             UiCommand::NewNote => self.new_note(),
             UiCommand::OpenCodeEmbed { pane, line } => self.open_embed(pane, line),
             UiCommand::StartTour => self.start_tour(),
+            UiCommand::MakeZeileYours => self.start_workshop(),
+            UiCommand::InspectElement { target, node } => self.inspect_element(&target, &node),
             UiCommand::CloseStartPage => self.close_start_page(),
             UiCommand::Git(cmd) => self.git_command(cmd),
             UiCommand::Settings(cmd) => self.settings_command(cmd),

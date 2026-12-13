@@ -10,10 +10,12 @@
 mod agent_studio;
 mod chrome;
 mod compose;
+mod dock;
 mod git_workbench;
 mod graph;
 mod host;
 mod icons;
+mod inspect;
 mod keys;
 mod metrics;
 mod motion;
@@ -88,6 +90,8 @@ scene_slots!(
     16 => scene_16, 17 => scene_17, 18 => scene_18, 19 => scene_19,
     20 => scene_20, 21 => scene_21, 22 => scene_22, 23 => scene_23, 24 => scene_24,
     25 => scene_25, 26 => scene_26, 27 => scene_27, 28 => scene_28,
+    29 => scene_29, 30 => scene_30, 31 => scene_31, 32 => scene_32, 33 => scene_33,
+    34 => scene_34, 35 => scene_35, 36 => scene_36, 37 => scene_37, 38 => scene_38,
 );
 
 fn apply_scene_slot(s: &mut UiState, idx: usize) {
@@ -349,6 +353,11 @@ fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if keys.is_empty() {
         return false;
     }
+    // Inspect mode comes first: its toggle works everywhere, and while it is on it owns
+    // plain keys (it never starts or stays on over a trusted prompt).
+    if inspect::on_keys(s, &keys) {
+        return true;
+    }
     // Any key closes the plugin context menu; Escape only closes it.
     if s.surface_menu.take().is_some()
         && keys.iter().all(|k| k.key == zeile_core::LogicalKey::Escape)
@@ -452,6 +461,10 @@ fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn on_ime(s: &mut UiState, ev: &Ime, _tx: &mut Tx) -> bool {
+    // Text typed while inspecting goes nowhere.
+    if s.inspect.active() && matches!(ev, Ime::Commit(_)) {
+        return true;
+    }
     // The full canvases own text input too: committed text goes to their open field and
     // never into the buffer underneath; preedit stays with the input method.
     if s.host.overlay().is_none() && s.host.capability_prompt().is_none() {
@@ -550,7 +563,7 @@ pub fn build_app(host: Box<dyn EditorHost>, launch: LaunchSpec) -> App<UiState> 
         setup: Some(setup),
         poll: Some(poll),
         families: (static_family(&sans), static_family(&mono)),
-        ..AppSpec::new(launch.title, launch.size, fallback_init, view::view)
+        ..AppSpec::new(launch.title, launch.size, fallback_init, inspect::view)
     };
     let mut state = UiState::new(host);
     state.scenes = names;

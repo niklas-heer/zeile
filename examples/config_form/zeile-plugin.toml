@@ -1,0 +1,7 @@
+name = "config_form"
+kind = "plugin"
+version = "0.1.0"
+entry = "src/config_form.mr"
+description = "A native settings form over the INI file you are editing; every control writes back into the text"
+author = "Niklas Heer"
+repository = "https://github.com/niklas-heer/zeile"

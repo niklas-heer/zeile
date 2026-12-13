@@ -426,10 +426,17 @@ impl<'a> Projection<'a> {
                 });
             }
         }
-        // Sort by start; on equal starts keep the widest; drop overlaps.
+        // Earliest, then widest. An approved custom projection of exactly
+        // the same lines replaces the built-in Markdown rendering. Keep folds
+        // ahead of both so an explicit fold can always hide its contents.
         islands.sort_by_key(|k| {
             let (s, e) = k.line_range();
-            (s, std::cmp::Reverse(e))
+            let priority = match k {
+                IslandKind::FoldPlaceholder { .. } => 0,
+                IslandKind::PluginBlock { .. } => 1,
+                _ => 2,
+            };
+            (s, std::cmp::Reverse(e), priority)
         });
         let mut kept: Vec<IslandKind> = Vec::with_capacity(islands.len());
         for island in islands {
@@ -1395,6 +1402,36 @@ mod tests {
         assert!(raw.is_fixed_height());
         assert!(raw.row_spec(0).conceal.is_empty());
         assert!((raw.row_spec(0).font_scale - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn custom_table_chart_wins_an_exact_tie_but_reveals_markdown_at_the_caret() {
+        let src = "intro\n\n| x | y |\n|---|---|\n| a | 1 |\n";
+        let buf = text_buffer(src);
+        let BufferKind::Text(ref doc) = buf else {
+            unreachable!()
+        };
+        let deco = BufferDecorations {
+            plugin: Some(PluginProjection {
+                revision: doc.revision(),
+                blocks: vec![IslandKind::PluginBlock {
+                    plugin: "chart".into(),
+                    id: "data".into(),
+                    start_line: 2,
+                    end_line: 4,
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rich = ProjectionKind::MarkdownRich;
+        let outside = Projection::new(&buf, rich, &caret(0), &[], &deco, None);
+        assert!(matches!(
+            outside.islands(),
+            [IslandKind::PluginBlock { .. }]
+        ));
+        let inside = Projection::new(&buf, rich, &caret(line_start(src, 4)), &[], &deco, None);
+        assert!(inside.islands().is_empty());
     }
 
     #[test]

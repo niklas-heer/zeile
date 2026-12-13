@@ -1,0 +1,26 @@
+import editor
+
+/// Studio Neon: deep violet night with bright, saturated accents.
+
+pub pure fn theme() -> editor.ThemeDef {
+    editor.ThemeDef(
+        name: "studio-neon",
+        is_light: false,
+        bg: "#14111f",
+        bg_elevated: "#1d1830",
+        bg_panel: "#181428",
+        bg_selection: "#3a2a5c",
+        border: "#2c2445",
+        fg: "#ece6ff",
+        fg_muted: "#9089b0",
+        accent: "#ff5fd2",
+        caret: "#5ff2ff",
+        green: "#7dffa8",
+        yellow: "#ffe066",
+        red: "#ff5f7a",
+        blue: "#6aa8ff",
+        purple: "#b38cff",
+        cyan: "#5ff2ff",
+        orange: "#ff9f5f",
+    )
+}

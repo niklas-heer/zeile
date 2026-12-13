@@ -1,0 +1,119 @@
+import editor
+
+// A packing list language. Every line is a `# Section`, an `item COUNT NAME`, a
+// `note TEXT`, or blank. The plugin reports mistakes, completes keywords and item names
+// already on the list, and lists sections as symbols for the breadcrumb and outline.
+
+/// Lines the plugin reads. Longer files stay editable without language tools.
+const MAX_LINES = 400
+
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(language: Some(editor.Language(name: "Packing list", extensions: ["pack"])))
+}
+
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+
+pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { state }
+
+record Split {
+    word: String,
+    rest: String,
+}
+
+/// The first word of a trimmed line and the rest after one space.
+pure fn head(text: String) -> Split {
+    match text.find(" ") {
+        Some(at) => Split(word: text.slice(0, at).unwrap_or(""), rest: text.slice(at + 1, text.byte_len()).unwrap_or("").trim()),
+        None => Split(word: text, rest: ""),
+    }
+}
+
+pure fn problem(i: Int, line: String, word: String, message: String, severity: String) -> editor.SourceDiagnostic {
+    let start = line.find(word).unwrap_or(0)
+    editor.SourceDiagnostic(line: i, message, severity, start, end: start + word.byte_len())
+}
+
+/// Mistakes on line `i`, as zero or one diagnostic.
+pure fn check(i: Int, line: String) -> List<editor.SourceDiagnostic> {
+    let text = line.trim()
+    if text.is_empty() || text.starts_with("#") { return [] }
+    let first = head(text)
+    let word = first.word
+    if word == "note" { return [] }
+    if word != "item" {
+        return [problem(i, line, word, "Unknown keyword `" + word + "`. Use item or note.", "error")]
+    }
+    let second = head(first.rest)
+    let count = second.word
+    let name = second.rest
+    if count.is_empty() {
+        return [problem(i, line, word, "An item needs a count and a name.", "error")]
+    }
+    match count.parse_int() {
+        None => [problem(i, line, count, "Expected a count such as 2.", "error")],
+        Some(n) if n <= 0 => [problem(i, line, count, "Pack at least one.", "warning")],
+        Some(_) if name.is_empty() => [problem(i, line, count, "Name the item after its count.", "error")],
+        Some(_) => [],
+    }
+}
+
+/// `# Clothes` is a top-level symbol.
+pure fn section(i: Int, line: String) -> Option<editor.SymbolInfo> {
+    let name = line.trim().strip_prefix("#")?.trim()
+    if name.is_empty() { return None }
+    Some(editor.SymbolInfo(name, kind: "heading", line: i, depth: 0))
+}
+
+/// The name of an `item` line, offered again as a completion.
+pure fn item_name(line: String) -> Option<String> {
+    let rest = line.trim().strip_prefix("item ")?.trim()
+    let split = head(rest)
+    if split.word.parse_int().is_none() || split.rest.is_empty() || split.rest.byte_len() > 64 { return None }
+    Some(split.rest)
+}
+
+pure fn keywords() -> List<editor.CompletionItem> {
+    [
+        editor.CompletionItem(label: "item", insert: "item 1 ", detail: "Something to pack", kind: "keyword"),
+        editor.CompletionItem(label: "note", insert: "note ", detail: "A reminder", kind: "keyword"),
+    ]
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [
+    editor.buffer_id, editor.buffer_revision, editor.line_count, editor.line_text,
+] {
+    let mut diagnostics: List<editor.SourceDiagnostic> = []
+    let mut symbols: List<editor.SymbolInfo> = []
+    let mut names: List<String> = []
+    for i in 0..editor.line_count().min(MAX_LINES) {
+        let line = editor.line_text(i).unwrap_or("")
+        if line.byte_len() > 512 { continue }
+        diagnostics = diagnostics.concat(check(i, line))
+        if let Some(s) = section(i, line) { symbols.push(s) }
+        if let Some(name) = item_name(line) {
+            if !names.contains(name) && names.len() < 200 { names.push(name) }
+        }
+    }
+    let items = names.map(|n| editor.CompletionItem(label: n, detail: "On this list", kind: "text"))
+    editor.PluginView(title: "Packing list",
+        language_tools: Some(editor.language_tools(keywords().concat(items), diagnostics, symbols)))
+}
+
+test "check reports one problem per line with its byte range" {
+    assert_eq(check(0, "# Clothes"), [])
+    assert_eq(check(1, "item 2 shirts"), [])
+    assert_eq(check(2, "note bring the charger"), [])
+    assert_eq(check(3, "  itme 2 socks"), [editor.SourceDiagnostic(line: 3,
+        message: "Unknown keyword `itme`. Use item or note.", severity: "error", start: 2, end: 6)])
+    assert_eq(check(4, "item two socks"), [editor.SourceDiagnostic(line: 4,
+        message: "Expected a count such as 2.", severity: "error", start: 5, end: 8)])
+    assert_eq(check(5, "item 0 hats")[0].severity, "warning")
+    assert_eq(check(6, "item 2")[0].message, "Name the item after its count.")
+}
+
+test "sections become symbols and item names become completions" {
+    assert_eq(section(4, "# Café"), Some(editor.SymbolInfo(name: "Café", kind: "heading", line: 4, depth: 0)))
+    assert_eq(section(0, "#"), None)
+    assert_eq(item_name("item 1 rain jacket"), Some("rain jacket"))
+    assert_eq(item_name("item x jacket"), None)
+}

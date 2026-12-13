@@ -1,0 +1,32 @@
+import editor
+
+/// Studio: a playful canvas for sketching, diagrams and creative coding.
+///
+/// Zed keys, a neon night theme, gliding caret and ligatures, and the `drawing` plugin
+/// docked in a bottom strip under the panes.
+
+pub pure fn config() -> editor.EditorConfig {
+    editor.EditorConfig(
+        theme: "studio-neon",
+        keymap: "zed",
+        font_size: 15,
+        line_height_pct: 150,
+        caret_glide: true,
+        ligatures: true,
+        plugins: [
+            "outline", "diagnostics", "git_status", "files", "projects", "terminal_panel",
+            "wrapped", "plugin_manager", "editing", "buffers", "drawing",
+        ],
+        keybindings: [
+            "C-k C-d": "plugin.drawing",
+            "C-k C-o": "plugin.outline",
+        ],
+        layout: editor.EditorLayout(
+            toolbar: editor.BarPosition::Top,
+            status: editor.BarPosition::Bottom,
+            tabs: editor.BarPosition::Top,
+            sidebar: editor.SidebarSide::Bottom,
+            sidebar_panel: "drawing",
+        ),
+    )
+}

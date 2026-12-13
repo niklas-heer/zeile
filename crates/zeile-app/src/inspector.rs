@@ -29,6 +29,8 @@ use zeile_ui_rune::SidebarPanel;
 
 use crate::controller::Controller;
 
+mod workshop;
+
 /// The sidebar name of the inspector.
 pub(crate) const INSPECTOR: &str = "inspector";
 
@@ -453,6 +455,7 @@ impl Controller {
                 }
             }
             "new_plugin" => self.new_plugin_example(),
+            "workshop" => self.workshop_action(arg, &action.text_arg),
             "check_plugin" => self.request_plugin_check(false),
             "test_plugin" => self.request_plugin_check(true),
             "install_copy" => self.prompt_install_copy(),
@@ -938,6 +941,10 @@ impl Controller {
         if !self.inspector_open() || key.ctrl || key.super_key {
             return false;
         }
+        if key.key == LogicalKey::Escape && self.authoring.workshop.full.take().is_some() {
+            self.refresh_inspector();
+            return true;
+        }
         let LogicalKey::Char(c @ '1'..='6') = key.key else {
             return false;
         };
@@ -959,6 +966,9 @@ impl Controller {
     }
 
     fn inspector_document(&self) -> UiDocument {
+        if let Some(view) = self.workshop_panel() {
+            return view;
+        }
         let mut d = Doc::default();
         let telemetry = self.plugins.telemetry();
         let replays = self.plugins.recent_replays();
@@ -1077,8 +1087,26 @@ impl Controller {
                 Face::Default,
             ));
             let new = d.add(button("mr-new", "New plugin", "inspector:new_plugin", true));
-            let card = d.parent(section("mr-empty", "Write a plugin"), vec![intro, new]);
+            let tour = d.add(button(
+                "mr-tour",
+                "Make Zeile yours",
+                "inspector:workshop:tour",
+                false,
+            ));
+            let card = d.parent(
+                section("mr-empty", "Write a plugin"),
+                vec![intro, new, tour],
+            );
             d.root(card);
+            self.workshop_console(
+                d,
+                (
+                    self.ws.active_buffer_id(),
+                    self.ws
+                        .active_buffer()
+                        .map_or(zeile_core::Revision(0), |b| b.revision()),
+                ),
+            );
             return;
         };
         let doc = self.ws.active_document().expect("active plugin");
@@ -1087,6 +1115,7 @@ impl Controller {
         } else {
             doc.title()
         };
+        self.workshop_header(d, key);
         let check = d.add(button("mr-check", "Check", "inspector:check_plugin", false));
         let test = d.add(button(
             "mr-test",
@@ -1158,6 +1187,7 @@ impl Controller {
             d.root(tools);
         }
         self.inspector_preview(d, key, true);
+        self.workshop_console(d, key);
         let mut rows = vec![];
         for (i, m) in report.messages.iter().enumerate().take(24) {
             let face = if m.error {
@@ -1693,6 +1723,26 @@ impl Controller {
     }
 
     fn inspector_config(&self, d: &mut Doc) {
+        if let Some(target) = &self.authoring.workshop.layout_target {
+            let about=d.add(text("wi-native",format!("{target} is native. Change the layout in config.mr or adjust the appearance in Settings."),Face::Default));
+            let config = d.add(button(
+                "wi-config",
+                "Edit config.mr",
+                "inspector:workshop:layout",
+                true,
+            ));
+            let settings = d.add(button(
+                "wi-settings",
+                "Settings",
+                "inspector:workshop:settings",
+                false,
+            ));
+            let card = d.parent(
+                heading_section("wi-layout", "Customize this area"),
+                vec![about, config, settings],
+            );
+            d.root(card);
+        }
         let diag = self.config.diagnostics();
         let path = diag.path.as_ref().map_or_else(
             || "built-in defaults".to_owned(),

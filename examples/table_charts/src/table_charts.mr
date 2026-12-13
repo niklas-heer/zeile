@@ -1,0 +1,714 @@
+import editor
+
+/// Table Charts: every Markdown pipe table in the open document becomes a native chart,
+/// drawn in place of the table lines.
+///
+/// The Markdown stays the single source of truth. Zeile shows the chart while you read
+/// and hands the lines back the moment your selection touches them, so editing the table
+/// is always one keystroke away. The plugin never writes to the document.
+///
+/// A table is a header row, a separator row, and data rows:
+///
+/// ```markdown
+/// | Quarter | Revenue | Users |
+/// | ------- | ------- | ----- |
+/// | Q1      | 1200    | 80    |
+/// | Q2      | 1430    | 102   |
+/// ```
+///
+/// The first non-numeric column names the bars. Numbers may wear decoration: `1,204`,
+/// `$99`, `87%`, and `12.5` all count. Tables inside fenced code blocks stay text.
+///
+/// Actions (`update`):
+/// - `chart.pick` switches which numeric column a table charts. The choice is plugin
+///   state, keyed by the table's first line, and survives edits elsewhere.
+/// - `row.jump` moves the cursor to a data row's source line.
+///
+/// Limits: one run reads at most `SCAN_LIMIT` lines and keeps `MAX_TABLES` tables of
+/// `MAX_TBL_ROWS` rows and `MAX_TBL_COLS` columns, so a huge document costs a bounded
+/// amount of fuel.
+
+/// Lines one run reads from the top of the document.
+const SCAN_LIMIT = 800
+
+/// Tables kept per run.
+const MAX_TABLES = 12
+
+/// Data rows kept per table. Later rows are counted but not charted.
+const MAX_TBL_ROWS = 24
+
+/// Columns kept per table.
+const MAX_TBL_COLS = 10
+
+/// Bars drawn per chart.
+const MAX_BARS = 16
+
+/// A longer line is not parsed as a table row.
+const MAX_LINE_BYTES = 1024
+
+// --- State ------------------------------------------------------------------------------
+
+record ChartState {
+    /// Chosen chart column per table, keyed by the table's first line.
+    picks: Map<String, Int>,
+}
+
+pure fn default_state() -> ChartState {
+    ChartState(picks: [:])
+}
+
+pure fn encode(st: ChartState) -> editor.StateEnvelope ensures result.version == 1 {
+    editor.StateEnvelope(version: 1, json: st.to_json())
+}
+
+pure fn decode(env: editor.StateEnvelope) -> ChartState {
+    let parsed: Result<ChartState, String> = env.json.parse_json()
+    match parsed {
+        Ok(st) => if st.picks.len() <= 64 { st } else { default_state() },
+        Err(_) => default_state(),
+    }
+}
+
+pub pure fn init() -> editor.StateEnvelope ensures result.version == 1 {
+    encode(default_state())
+}
+
+/// `live: true` keeps the charts current while the panel is closed.
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(live: true)
+}
+
+// --- Parsing (pure) ---------------------------------------------------------------------
+
+/// The cells of one pipe row. The row must start with `|`; a trailing `|` is optional.
+/// Escaped pipes (`\|`) are not supported, so such a row simply splits more often.
+pure fn parse_row(line: String) -> List<String> {
+    let t = line.trim()
+    let mut cells: List<String> = []
+    let parts = t.split("|")
+    for i, p in parts {
+        if i == 0 {
+            // Text before the first pipe; a pipe row has none.
+            continue
+        }
+        if i == parts.len() - 1 && p.trim().is_empty() {
+            // The closing pipe.
+            continue
+        }
+        if cells.len() < MAX_TBL_COLS {
+            cells.push(p.trim())
+        }
+    }
+    cells
+}
+
+pure fn is_pipe_row(line: String) -> Bool {
+    let t = line.trim()
+    t.starts_with("|") && t.byte_len() <= MAX_LINE_BYTES
+}
+
+/// True for the `| --- | :---: |` row under a table header.
+pure fn is_separator(line: String) -> Bool {
+    if !is_pipe_row(line) {
+        return false
+    }
+    let cells = parse_row(line)
+    if cells.is_empty() {
+        return false
+    }
+    cells.all(|c| {
+        !c.is_empty() && c.contains("-") &&
+            c.chars().all(|ch| ch == "-" || ch == ":" || ch == " ")
+    })
+}
+
+/// The integer a cell shows: `"1,204"`, `"$99"`, `"87%"`, and `"12.5"` (truncated) all
+/// parse. `None` for text, an empty cell, or a bare `-`.
+pure fn cell_int(text: String) -> Option<Int> {
+    let mut t = text.trim()
+    for junk in ["$", "€", "%", "*"] {
+        t = t.split(junk).join("")
+    }
+    t = t.split(",").join("").trim()
+    let whole = t.split(".")[0]
+    if whole == "-" || whole.is_empty() {
+        return None
+    }
+    whole.parse_int()
+}
+
+record Table {
+    /// Zero-based line of the header row.
+    start: Int,
+    /// Zero-based line of the last data row.
+    end: Int,
+    header: List<String>,
+    rows: List<List<String>>,
+    row_lines: List<Int>,
+    /// Data rows the scan saw, kept or not.
+    total_rows: Int,
+}
+
+/// A column is numeric when at least one cell parses as a number and none refuses to.
+pure fn is_numeric(t: Table, col: Int) -> Bool {
+    let mut seen = false
+    for r in t.rows {
+        if col < r.len() && !r[col].is_empty() {
+            if cell_int(r[col]) == None {
+                return false
+            }
+            seen = true
+        }
+    }
+    seen
+}
+
+pure fn numeric_cols(t: Table) -> List<Int> {
+    let mut out: List<Int> = []
+    for c in 0..t.header.len() {
+        if is_numeric(t, c) {
+            out.push(c)
+        }
+    }
+    out
+}
+
+pure fn label_col_of(t: Table, numeric: List<Int>) -> Int {
+    for c in 0..t.header.len() {
+        if !numeric.contains(c) {
+            return c
+        }
+    }
+    -1
+}
+
+pure fn header_name(t: Table, col: Int) -> String {
+    if col >= 0 && col < t.header.len() && !t.header[col].is_empty() {
+        t.header[col]
+    } else {
+        "Column " + (col + 1).to_string()
+    }
+}
+
+pure fn clip(s: String, max_chars: Int) -> String {
+    let chars = s.chars()
+    if chars.len() <= max_chars {
+        return s
+    }
+    let mut out = ""
+    for i in 0..max_chars - 1 {
+        out = out + chars[i]
+    }
+    out + "…"
+}
+
+// --- Scanning ---------------------------------------------------------------------------
+
+fn scan() -> List<Table> uses [editor.line_count, editor.line_text] {
+    let count = editor.line_count()
+    let limit = count.min(SCAN_LIMIT)
+    let mut tables: List<Table> = []
+    let mut fenced = false
+    let mut i = 0
+    while i < limit {
+        let raw = editor.line_text(i).unwrap_or("")
+        if raw.trim().starts_with("```") || raw.trim().starts_with("~~~") {
+            fenced = !fenced
+            i = i + 1
+            continue
+        }
+        if fenced || !is_pipe_row(raw) || tables.len() >= MAX_TABLES {
+            i = i + 1
+            continue
+        }
+        let below = editor.line_text(i + 1).unwrap_or("")
+        if !is_separator(below) {
+            i = i + 1
+            continue
+        }
+        let header = parse_row(raw)
+        let start = i
+        let mut rows: List<List<String>> = []
+        let mut row_lines: List<Int> = []
+        let mut total = 0
+        let mut j = i + 2
+        while j < limit {
+            let row = editor.line_text(j).unwrap_or("")
+            if !is_pipe_row(row) || is_separator(row) {
+                break
+            }
+            total = total + 1
+            if rows.len() < MAX_TBL_ROWS {
+                rows.push(parse_row(row))
+                row_lines.push(j)
+            }
+            j = j + 1
+        }
+        if total > 0 && !header.is_empty() {
+            tables.push(Table(start, end: j - 1, header, rows, row_lines, total_rows: total))
+        }
+        i = j
+    }
+    tables
+}
+
+// --- Update -----------------------------------------------------------------------------
+
+/// Encode a table and a column in one `int_arg`: the table's first line times 100 plus
+/// the column (columns stay below `MAX_TBL_COLS`).
+pure fn pick_arg(start: Int, col: Int) -> Int {
+    start * 100 + col
+}
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+    editor.buffer_path,
+    editor.jump_to,
+]
+    ensures result.version == 1
+{
+    let st = decode(state)
+    match ev {
+        editor.Event::Action(a) => {
+            match a.name {
+                "chart.pick" => {
+                    if a.int_arg < 0 {
+                        return encode(st)
+                    }
+                    let mut picks = st.picks
+                    picks.insert((a.int_arg / 100).to_string(), a.int_arg % 100)
+                    encode(ChartState(picks))
+                },
+                "row.jump" => {
+                    if a.int_arg >= 0 {
+                        let _ = editor.jump_to(editor.buffer_path(), a.int_arg)
+                    }
+                    encode(st)
+                },
+                _ => encode(st),
+            }
+        },
+        _ => encode(st),
+    }
+}
+
+// --- Blocks and panel -------------------------------------------------------------------
+
+/// The column a table charts: the user's pick when it is numeric, else the first numeric.
+pure fn chart_col(st: ChartState, t: Table, numeric: List<Int>) -> Int {
+    if let Some(p) = st.picks.get(t.start.to_string()) {
+        if numeric.contains(p) {
+            return p
+        }
+    }
+    if numeric.is_empty() { -1 } else { numeric[0] }
+}
+
+pure fn value_of(row: List<String>, col: Int) -> Int {
+    if col >= 0 && col < row.len() { cell_int(row[col]).unwrap_or(0) } else { 0 }
+}
+
+pure fn bar_label(t: Table, row: List<String>, label_col: Int, line: Int) -> String {
+    let text = if label_col >= 0 && label_col < row.len() { row[label_col] } else { "" }
+    if text.is_empty() { "Line " + (line + 1).to_string() } else { text }
+}
+
+pure fn chart_of(t: Table, col: Int, label_col: Int) -> editor.Component {
+    let shown = t.rows.len().min(MAX_BARS)
+    let mut top = 0
+    for i in 0..shown {
+        top = top.max(value_of(t.rows[i], col))
+    }
+    let height = shown * 22 + 10
+    let mut parts: List<editor.Component> = []
+    for i in 0..shown {
+        let row = t.rows[i]
+        let line = t.row_lines[i]
+        let v = value_of(row, col)
+        let w = if top <= 0 { 0 } else { v.max(0) * 190 / top }
+        let y = i * 22 + 6
+        let bar = editor.draw_rect("bar" + i.to_string(), 96, y, w.max(2), 14, 3,
+            editor.Face::Accent, 60, 0)
+        parts.push(editor.draw_interactive(bar,
+            bar_label(t, row, label_col, line) + ": " + v.to_string(),
+            editor.Action(name: "row.jump", int_arg: line), false))
+        parts.push(editor.draw_text("lbl" + i.to_string(), 92, y + 11,
+            clip(bar_label(t, row, label_col, line), 14), editor.Face::Muted, 9, 2))
+        parts.push(editor.draw_text("val" + i.to_string(), 290, y + 11, v.to_string(),
+            editor.Face::Default, 9, 2))
+    }
+    parts.push(editor.draw_dashed(editor.draw_line("axis", [96, 2, 96, height - 2], editor.Face::Muted, 1), 3))
+    editor.draw_height(
+        editor.drawing("chart", 300, height.max(32), header_name(t, col) + " per " +
+            (if label_col >= 0 { header_name(t, label_col) } else { "row" }), parts),
+        (shown * 26 + 16).max(48).min(430),
+    )
+}
+
+pure fn sum_of(t: Table, col: Int) -> Int {
+    let mut sum = 0
+    for r in t.rows {
+        sum = sum + value_of(r, col)
+    }
+    sum
+}
+
+/// The native widgets drawn in place of one table's lines.
+pure fn block_of(st: ChartState, t: Table) -> editor.SourceBlock {
+    let numeric = numeric_cols(t)
+    let col = chart_col(st, t, numeric)
+    let label_col = label_col_of(t, numeric)
+    let id = "table-" + t.start.to_string()
+    let mut parts: List<editor.Component> = []
+    if col < 0 {
+        parts.push(editor.leaf(editor.UiNode(id: "none", kind: editor.NodeKind::Empty,
+            icon: "table", text: "No numeric column",
+            detail: "Add a column of numbers to chart this table", face: editor.Face::Muted)))
+    } else {
+        if numeric.len() > 1 {
+            let mut chips: List<editor.Component> = []
+            for c in numeric {
+                chips.push(editor.leaf(editor.UiNode(id: "pick" + c.to_string(),
+                    kind: editor.NodeKind::Button, text: header_name(t, c), active: c == col,
+                    face: if c == col { editor.Face::Accent } else { editor.Face::Default },
+                    action: Some(editor.Action(name: "chart.pick", int_arg: pick_arg(t.start, c))))))
+            }
+            parts.push(editor.row("picks", chips))
+        }
+        parts.push(chart_of(t, col, label_col))
+        let hidden = t.total_rows - t.rows.len().min(MAX_BARS)
+        parts.push(editor.leaf(editor.UiNode(id: "sum", kind: editor.NodeKind::StatLine,
+            text: t.total_rows.to_string() + " rows · " + header_name(t, col) + " sum " + sum_of(t, col).to_string()
+                + (if hidden > 0 { " · " + hidden.to_string() + " rows not drawn" } else { "" })
+                + " · select the lines to edit the table",
+            face: editor.Face::Muted)))
+    }
+    editor.SourceBlock(id, first: t.start, last: t.end, panel: editor.panel("sidebar", parts))
+}
+
+pure fn header_highlight(t: Table) -> editor.Highlight {
+    editor.Highlight(line: t.start, spans: [editor.Span(start: 0, end: 0, face: editor.Face::Heading)])
+}
+
+pure fn idle_view(headline: String, hint: String) -> editor.PluginView {
+    editor.PluginView(
+        title: "Table Charts",
+        panel: editor.UiDocument(
+            roots: [0, 1],
+            nodes: [
+                editor.UiNode(id: "tc.header", kind: editor.NodeKind::Header, text: "Table Charts", face: editor.Face::Accent),
+                editor.UiNode(id: "tc.empty", kind: editor.NodeKind::Empty, icon: "bar-chart", text: headline, detail: hint, face: editor.Face::Muted),
+            ],
+        ),
+    )
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [
+    editor.buffer_id,
+    editor.buffer_kind,
+    editor.buffer_revision,
+    editor.line_count,
+    editor.line_text,
+]
+    ensures !result.title.is_empty()
+{
+    let st = decode(state)
+    if editor.buffer_kind() != "markdown" {
+        return idle_view("No Markdown document", "Open a Markdown file with a pipe table")
+    }
+    let tables = scan()
+    if tables.is_empty() {
+        return idle_view("No tables yet", "Write a | header | row, a | --- | row, and data rows")
+    }
+    let mut blocks: List<editor.SourceBlock> = []
+    let mut items: List<editor.UiNode> = [
+        editor.UiNode(id: "tc.header", kind: editor.NodeKind::Header, text: "Table Charts",
+            detail: tables.len().to_string(), face: editor.Face::Accent),
+    ]
+    for t in tables {
+        blocks.push(block_of(st, t))
+        let numeric = numeric_cols(t)
+        let col = chart_col(st, t, numeric)
+        items.push(editor.UiNode(id: "tc.item." + t.start.to_string(),
+            kind: editor.NodeKind::ListItem,
+            text: if col >= 0 { header_name(t, col) } else { "No numeric column" },
+            detail: t.total_rows.to_string() + " rows · L" + (t.start + 1).to_string(),
+            icon: "bar-chart", face: if col >= 0 { editor.Face::Accent } else { editor.Face::Muted },
+            action: Some(editor.Action(name: "row.jump", int_arg: t.start))))
+    }
+    items.push(editor.UiNode(id: "tc.hint", kind: editor.NodeKind::StatLine,
+        text: "Press a chart bar to jump · select table lines to edit them", face: editor.Face::Muted))
+    editor.PluginView(
+        title: "Table Charts",
+        panel: editor.list_panel("sidebar", items),
+        source: Some(editor.project([], blocks)),
+    )
+}
+
+// --- Tests ------------------------------------------------------------------------------
+
+pure fn ev(name: String, int_arg: Int) -> editor.Event {
+    editor.Event::Action(editor.Action(name, int_arg))
+}
+
+/// A report with two tables, one of them decorated, plus a fenced fake.
+pure fn report(i: Int) -> Option<String> {
+    match i {
+        0 => Some("# Quarterly report"),
+        1 => Some(""),
+        2 => Some("| Quarter | Revenue | Users |"),
+        3 => Some("| ------- | ------: | ----- |"),
+        4 => Some("| Q1      | 1,200   | 80    |"),
+        5 => Some("| Q2      | $1430   | 102   |"),
+        6 => Some("| Q3      | 950     | 61    |"),
+        7 => Some(""),
+        8 => Some("```"),
+        9 => Some("| not | a | table |"),
+        10 => Some("| --- | --- | --- |"),
+        11 => Some("| x | 1 | 2 |"),
+        12 => Some("```"),
+        13 => Some("Costs:"),
+        14 => Some("| Item | Cost |"),
+        15 => Some("|------|------|"),
+        16 => Some("| Rent | 800 |"),
+        17 => Some("| Power | 120 |"),
+        _ => None,
+    }
+}
+
+pure fn well_formed(doc: editor.UiDocument) -> Bool {
+    let reached = doc.roots.concat(doc.nodes.flat_map(|n| n.children))
+    let sorted = reached.sort_by_key(|x| x)
+    let mut ok = reached.len() == doc.nodes.len()
+    for i in 1..sorted.len() {
+        if sorted[i] == sorted[i - 1] {
+            ok = false
+        }
+    }
+    let ids = doc.nodes.map(|n| n.id).sort_by_key(|x| x)
+    for i in 1..ids.len() {
+        if ids[i] == ids[i - 1] {
+            ok = false
+        }
+    }
+    ok
+}
+
+test "pipe rows parse into trimmed cells" {
+    assert_eq(parse_row("| Q1 | 1,200 | 80 |"), ["Q1", "1,200", "80"])
+    assert_eq(parse_row("|a|b"), ["a", "b"])
+    assert_eq(parse_row("  | padded |  "), ["padded"])
+    assert_eq(parse_row("| a | | c |"), ["a", "", "c"])
+    assert(is_pipe_row("| a |"))
+    assert(!is_pipe_row("plain text"))
+    assert(is_separator("| --- | ------: |"))
+    assert(is_separator("|:-:|-|"))
+    assert(!is_separator("| a | b |"))
+    assert(!is_separator("| --- | x |"))
+    assert(!is_separator("plain"))
+}
+
+test "decorated numbers parse and text does not" {
+    assert_eq(cell_int("1,200"), Some(1200))
+    assert_eq(cell_int("$1430"), Some(1430))
+    assert_eq(cell_int("87%"), Some(87))
+    assert_eq(cell_int("**42**"), Some(42))
+    assert_eq(cell_int("12.5"), Some(12))
+    assert_eq(cell_int("-80"), Some(-80))
+    assert_eq(cell_int("Q1"), None)
+    assert_eq(cell_int(""), None)
+    assert_eq(cell_int("-"), None)
+}
+
+test "a scan finds tables and skips fenced look-alikes" {
+    mock editor.line_count = || 18
+    mock editor.line_text = |i| report(i)
+    let tables = scan()
+    assert_eq(tables.len(), 2)
+    let t = tables[0]
+    assert_eq(t.start, 2)
+    assert_eq(t.end, 6)
+    assert_eq(t.header, ["Quarter", "Revenue", "Users"])
+    assert_eq(t.rows.len(), 3)
+    assert_eq(t.row_lines, [4, 5, 6])
+    assert_eq(numeric_cols(t), [1, 2])
+    assert_eq(label_col_of(t, [1, 2]), 0)
+    let costs = tables[1]
+    assert_eq(costs.start, 14)
+    assert_eq(costs.end, 17)
+    assert_eq(costs.rows, [["Rent", "800"], ["Power", "120"]])
+}
+
+test "each table becomes a block over exactly its lines" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_id = || 1
+    mock editor.buffer_revision = || 9
+    mock editor.line_count = || 18
+    mock editor.line_text = |i| report(i)
+    let v = view(init())
+    let src = v.source.unwrap_or(editor.SourceView(buffer_id: -1, revision: -1))
+    assert_eq(src.buffer_id, 1)
+    assert_eq(src.revision, 9)
+    assert_eq(src.blocks.map(|b| b.id), ["table-2", "table-14"])
+    assert_eq(src.blocks.map(|b| b.first), [2, 14])
+    assert_eq(src.blocks.map(|b| b.last), [6, 17])
+    assert(src.blocks.all(|b| well_formed(b.panel)))
+}
+
+test "a chart has one clickable bar per row, scaled to the largest value" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_id = || 1
+    mock editor.buffer_revision = || 9
+    mock editor.line_count = || 18
+    mock editor.line_text = |i| report(i)
+    let v = view(init())
+    let panel = v.source.unwrap_or(editor.SourceView(buffer_id: -1, revision: -1)).blocks[0].panel
+    let bars = panel.nodes.filter(|n| n.kind == editor.NodeKind::DrawRect)
+    assert_eq(bars.len(), 3)
+    assert_eq(bars[0].text, "Q1: 1200")
+    assert_eq(bars[0].action, Some(editor.Action(name: "row.jump", int_arg: 4)))
+    // Q2 holds the largest value, so its bar spans the full width.
+    assert_eq(bars[1].values[2], 190)
+    assert_eq(bars[2].values[2], 950 * 190 / 1430)
+    // Revenue and Users are offered as chips; Revenue is active by default.
+    let chips = panel.nodes.filter(|n| n.kind == editor.NodeKind::Button)
+    assert_eq(chips.map(|n| n.text), ["Revenue", "Users"])
+    assert_eq(chips.map(|n| n.active), [true, false])
+    assert_eq(chips[1].action, Some(editor.Action(name: "chart.pick", int_arg: 202)))
+    let stat = panel.nodes.filter(|n| n.kind == editor.NodeKind::StatLine)[0]
+    assert(stat.text.starts_with("3 rows · Revenue sum 3580"))
+}
+
+test "picking a column reroutes that table's chart only" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_id = || 1
+    mock editor.buffer_revision = || 9
+    mock editor.line_count = || 18
+    mock editor.line_text = |i| report(i)
+    let picked = update(init(), ev("chart.pick", 202))
+    assert_eq(decode(picked).picks.get("2"), Some(2))
+    let v = view(picked)
+    let blocks = v.source.unwrap_or(editor.SourceView(buffer_id: -1, revision: -1)).blocks
+    let chips = blocks[0].panel.nodes.filter(|n| n.kind == editor.NodeKind::Button)
+    assert_eq(chips.map(|n| n.active), [false, true])
+    let bars = blocks[0].panel.nodes.filter(|n| n.kind == editor.NodeKind::DrawRect)
+    assert_eq(bars[0].text, "Q1: 80")
+    // The costs table keeps its own default.
+    let stat = blocks[1].panel.nodes.filter(|n| n.kind == editor.NodeKind::StatLine)[0]
+    assert(stat.text.starts_with("2 rows · Cost sum 920"))
+    // A pick for a column that is not numeric falls back to the default.
+    let bad = update(init(), ev("chart.pick", 200))
+    assert_eq(view(bad).source.unwrap_or(editor.SourceView(buffer_id: -1, revision: -1))
+        .blocks[0].panel.nodes.filter(|n| n.kind == editor.NodeKind::Button)[0].active, true)
+}
+
+test "the sidebar lists every table and jumping uses the document path" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_id = || 1
+    mock editor.buffer_revision = || 9
+    mock editor.line_count = || 18
+    mock editor.line_text = |i| report(i)
+    mock editor.buffer_path = || "report.md"
+    mock editor.jump_to = |path, line| {
+        assert_eq(path, "report.md")
+        assert_eq(line, 14)
+        true
+    }
+    let v = view(init())
+    assert(well_formed(v.panel))
+    let items = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::ListItem)
+    assert_eq(items.map(|n| n.text), ["Revenue", "Cost"])
+    assert_eq(items[1].action, Some(editor.Action(name: "row.jump", int_arg: 14)))
+    let _ = update(init(), ev("row.jump", 14))
+    // A negative line never reaches the host.
+    let _ = update(init(), ev("row.jump", -1))
+}
+
+test "a table without numbers explains itself instead of charting" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_id = || 1
+    mock editor.buffer_revision = || 9
+    mock editor.line_count = || 4
+    mock editor.line_text = |i| match i {
+        0 => Some("| Name | Role |"),
+        1 => Some("| --- | --- |"),
+        2 => Some("| Ann | Lead |"),
+        3 => Some("| Bo | Dev |"),
+        _ => None,
+    }
+    let blocks = view(init()).source.unwrap_or(editor.SourceView(buffer_id: -1, revision: -1)).blocks
+    assert_eq(blocks.len(), 1)
+    assert_eq(blocks[0].panel.nodes[0].kind, editor.NodeKind::Empty)
+    assert_eq(blocks[0].panel.nodes[0].text, "No numeric column")
+}
+
+test "other buffers show a calm empty state" {
+    mock editor.buffer_kind = || "code"
+    let code = view(init())
+    assert_eq(code.panel.nodes[1].text, "No Markdown document")
+    assert_eq(code.source, None)
+}
+
+test "a document without tables shows a calm empty state" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.line_count = || 1
+    mock editor.line_text = |i| if i == 0 { Some("# Notes") } else { None }
+    let md = view(init())
+    assert_eq(md.panel.nodes[1].text, "No tables yet")
+}
+
+test "a broken state falls back to the default" {
+    assert_eq(decode(editor.StateEnvelope(version: 1, json: "nope")), default_state())
+    assert_eq(update(init(), editor.Event::Key("q")), init())
+    assert_eq(update(init(), editor.Event::BufferChanged(3)), init())
+}
+
+/// A long document that is one giant table.
+pure fn big(i: Int, count: Int) -> Option<String> {
+    if i >= count {
+        return None
+    }
+    match i {
+        0 => Some("| n | v |"),
+        1 => Some("| --- | --- |"),
+        _ => Some("| row " + i.to_string() + " | " + (i * 3 % 100).to_string() + " |"),
+    }
+}
+
+test "a huge document stays inside every limit" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_id = || 1
+    mock editor.buffer_revision = || 9
+    mock editor.line_count = || 30000
+    mock editor.line_text = |i| {
+        assert(i <= SCAN_LIMIT)
+        big(i, 30000)
+    }
+    let blocks = view(init()).source.unwrap_or(editor.SourceView(buffer_id: -1, revision: -1)).blocks
+    assert_eq(blocks.len(), 1)
+    let t = blocks[0]
+    assert_eq(t.first, 0)
+    assert_eq(t.last, SCAN_LIMIT - 1)
+    assert(well_formed(t.panel))
+    let bars = t.panel.nodes.filter(|n| n.kind == editor.NodeKind::DrawRect)
+    assert_eq(bars.len(), MAX_BARS)
+    let stat = t.panel.nodes.filter(|n| n.kind == editor.NodeKind::StatLine)[0]
+    assert(stat.text.contains("rows not drawn"))
+}
+
+// --- Property tests ---------------------------------------------------------------------
+
+test "any line parses without a trap"(line: String) {
+    assume(line.byte_len() < 256)
+    let cells = parse_row(line)
+    assert(cells.len() <= MAX_TBL_COLS)
+    let _ = is_separator(line)
+    let _ = cell_int(line)
+}
+
+test "pick arguments round-trip"(a: Int, b: Int) {
+    let start = (a % 100000 + 100000) % 100000
+    let col = (b % MAX_TBL_COLS + MAX_TBL_COLS) % MAX_TBL_COLS
+    let arg = pick_arg(start, col)
+    assert_eq(arg / 100, start)
+    assert_eq(arg % 100, col)
+}

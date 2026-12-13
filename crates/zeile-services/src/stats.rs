@@ -206,10 +206,17 @@ impl std::fmt::Debug for StatsStore {
     }
 }
 
-/// `$XDG_DATA_HOME/zeile/stats.db` (or the platform equivalent).
+/// `$XDG_DATA_HOME/zeile/stats.db` (or the platform equivalent), or `data/stats.db` in the
+/// active isolated environment (`ZEILE_ENVIRONMENT_HOME`, see
+/// `zeile_protocol::ENVIRONMENT_HOME_ENV`).
 #[must_use]
 pub fn default_stats_path() -> Option<PathBuf> {
-    dirs::data_local_dir().map(|d| d.join("zeile").join("stats.db"))
+    std::env::var_os("ZEILE_ENVIRONMENT_HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join("data"))
+        .or_else(|| dirs::data_local_dir().map(|d| d.join("zeile")))
+        .map(|d| d.join("stats.db"))
 }
 
 const SCHEMA: &str = "

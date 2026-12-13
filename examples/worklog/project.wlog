@@ -1,0 +1,18 @@
+# Zeile 0.10 release
+today 2026-12-14
+
+phase 2026-11-03 .. 2026-11-21  Parser rewrite #core
+phase 2026-11-10 .. 2026-12-02  Morrow embedding #plugins
+phase 2026-11-24 .. 2026-12-08  Offline guides #docs
+phase 2026-12-01 .. 2026-12-20  Release hardening #core
+
+2026-11-04 09:12 info  indexing started
+2026-11-04 09:13 warn  fuel budget low in view
+2026-11-05 10:01 error plugin trap in update
+2026-11-05 10:07 error stale revision dropped
+2026-11-06 08:30 info  all tests green
+2026-11-18 14:02 warn  snapshot diff on the org scene
+2026-11-27 11:45 info  guides render offline
+2026-12-03 09:20 error linux build misses libxkbcommon
+2026-12-03 16:40 info  dlopen fallback shipped
+2026-12-10 07:55 info  release notes drafted

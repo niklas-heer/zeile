@@ -3367,7 +3367,7 @@ fn the_shell_scenes_show_what_they_promise() {
     let mut c = Controller::new(ControllerOptions::isolated(&dir));
     assert_eq!(
         crate::scenes::SCENES.len(),
-        29,
+        36,
         "all headless scenes including the programmable editor examples"
     );
 
@@ -7848,4 +7848,242 @@ fn copies_keep_their_declared_prompts_without_privileged_names() {
         keys(&mut c, "\u{1b}");
         assert!(c.overlay().is_none());
     }
+}
+
+#[test]
+fn workshop_edits_the_picker_without_exposing_or_changing_a_real_workspace() {
+    let dir = test_dir("workshop");
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    c.offline = true;
+    c.open_scratch("private.txt", "secret", zeile_core::LanguageId::Plain);
+    c.open_start_page();
+    c.command(UiCommand::MakeZeileYours);
+    let id = c.ws.active_buffer_id();
+    assert_eq!(active_title(&c), "my_buffers.mr");
+    let original = text_of(&c, id);
+    assert!(
+        original
+            .lines()
+            .nth(c.cursor_line(id))
+            .unwrap()
+            .contains("ONLY_UNSAVED = false")
+    );
+    assert!(!panel_text(&c, "inspector").contains("private.txt"));
+    press_inspector_button(&mut c, "Try picker");
+    assert_eq!(picker(&c).rows.len(), 4);
+    assert!(picker(&c).preview.is_none());
+    keys(&mut c, "\x1b");
+    press_inspector_button(&mut c, "Only unsaved files");
+    assert!(text_of(&c, id).contains("ONLY_UNSAVED = true"));
+    press_inspector_button(&mut c, "Try picker");
+    assert_eq!(
+        picker(&c)
+            .rows
+            .iter()
+            .map(|r| r.label.as_str())
+            .collect::<Vec<_>>(),
+        ["notes.md", "week.pulse"]
+    );
+    keys(&mut c, "week\n");
+    assert_eq!(c.ws.active_buffer_id(), id);
+    assert!(
+        c.authoring
+            .preview(c.plugin_draft().unwrap())
+            .unwrap()
+            .last
+            .as_ref()
+            .is_some_and(|(_, s)| !s.effects.is_empty())
+    );
+    press_inspector_button(&mut c, "Evaluate, inspect");
+    press_inspector_button(&mut c, "Restore draft");
+    assert_eq!(text_of(&c, id), original);
+    keys(&mut c, "u");
+    assert!(text_of(&c, id).contains("ONLY_UNSAVED = true"));
+    assert!(!dir.join("my_buffers.mr").exists());
+}
+
+#[test]
+fn workshop_evaluates_the_current_revision_and_rejects_host_calls() {
+    let mut c = Controller::new(ControllerOptions::isolated(test_dir("workshop-eval")));
+    c.apply_scene("workshop");
+    press_inspector_button(&mut c, "Evaluate, inspect");
+    c.workshop_action("eval", "6 * 7");
+    wait_for(&mut c, "pure expression", |c| {
+        !c.authoring.workshop.running()
+    });
+    assert!(panel_text(&c, "inspector").contains("42 : Int"));
+    c.workshop_action("eval", "editor.buffer_path()");
+    wait_for(&mut c, "blocked host call", |c| {
+        !c.authoring.workshop.running()
+    });
+    assert!(c.authoring.workshop.result.as_ref().unwrap().1.is_err());
+    c.workshop_action("api", "cursor_byte");
+    assert!(panel_text(&c, "inspector").contains("editor.cursor_byte"));
+    c.open_scratch(
+        "completion.mr",
+        "editor.cursor_by ",
+        zeile_core::LanguageId::Morrow,
+    );
+    c.goto(0, 16);
+    c.command(UiCommand::RunCommand(CommandId::TriggerCompletion));
+    assert!(
+        matches!(c.overlay(),Some(UiOverlay::Completion(c)) if c.rows[0].label=="editor.cursor_byte")
+    );
+    keys(&mut c, "\n");
+    assert!(text_of(&c, c.ws.active_buffer_id()).starts_with("editor.cursor_byte"));
+}
+
+#[test]
+fn workshop_inspection_finds_generated_ids_and_keeps_native_settings_explicit() {
+    let dir = test_dir("workshop-inspection");
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    c.offline = true;
+    c.command(UiCommand::InspectElement {
+        target: "buffer_picker".into(),
+        node: "buffer.32".into(),
+    });
+    let id = c.ws.active_buffer_id();
+    assert!(
+        text_of(&c, id)
+            .lines()
+            .nth(c.cursor_line(id))
+            .unwrap()
+            .contains("buffer.")
+    );
+    c.command(UiCommand::InspectElement {
+        target: "status".into(),
+        node: "".into(),
+    });
+    assert!(panel_text(&c, "inspector").contains("status is native"));
+    assert!(!dir.join("config.mr").exists());
+    c.command(UiCommand::InspectElement {
+        target: "start".into(),
+        node: "".into(),
+    });
+    assert_eq!(active_title(&c), "my_start.mr");
+    assert!(c.authoring.report(c.plugin_draft().unwrap()).unwrap().ok);
+}
+
+#[test]
+fn workshop_approved_filter_can_show_zero_rows_and_reset_to_the_default() {
+    let dir = test_dir("switch-demo");
+    let opts = ControllerOptions {
+        plugin_dir: Some(dir.join("plugins")),
+        config_path: Some(dir.join("config.mr")),
+        lockfile_path: Some(dir.join("lock.json")),
+        ..ControllerOptions::isolated(&dir)
+    };
+    let mut c = Controller::new(opts.clone());
+    c.offline = true;
+    c.command(UiCommand::MakeZeileYours);
+    press_inspector_button(&mut c, "Only unsaved");
+    press_inspector_button(&mut c, "Install a copy");
+    keys(&mut c, "\n");
+    arm_prompt(&mut c);
+    c.decide_capabilities("my_buffers", true);
+    c.refresh_inspector();
+    press_inspector_button(&mut c, "Choose Buffer switcher");
+    keys(&mut c, "my_buffers\n");
+    assert_eq!(
+        c.config.config().replacements["buffer_picker"],
+        "my_buffers"
+    );
+    drop(c);
+    let mut c = Controller::new(opts);
+    c.open_scratch("clean.rs", "fn main() {}", zeile_core::LanguageId::Rust);
+    c.open_buffer_picker();
+    assert!(picker(&c).rows.is_empty());
+    c.close_overlay();
+    c.choose_tool(crate::replacements::Surface::BufferPicker);
+    keys(&mut c, "default\n");
+    c.open_buffer_picker();
+    assert!(picker(&c).rows.iter().any(|r| r.label == "clean.rs"));
+}
+
+#[test]
+fn workshop_canvas_stays_sandboxed_and_rewinds_state() {
+    let mut c = Controller::new(ControllerOptions::isolated(test_dir("canvas-sandbox")));
+    c.offline = true;
+    let src = r#"import editor
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+pub pure fn update(s: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    editor.StateEnvelope(version: s.version + 1)
+}
+pub pure fn view(s: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(title: "Canvas", panel: editor.list_panel("canvas", [
+        editor.UiNode(id: "counter", kind: editor.NodeKind::Button, text: "Click " + s.version.to_string(),
+            action: Some(editor.Action(name: "inspector:workshop:tour"))),
+    ]))
+}"#;
+    let id = c.open_scratch("test.mr", src, zeile_core::LanguageId::Morrow);
+    c.request_plugin_check(false);
+    c.workshop_checkpoint();
+    press_inspector_button(&mut c, "Try canvas");
+    press_inspector_button(&mut c, "Click 1");
+    assert_eq!(c.ws.active_buffer_id(), id);
+    assert!(panel_text(&c, "inspector").contains("Click 2"));
+    press(&mut c, LogicalKey::Escape);
+    assert!(panel_text(&c, "inspector").contains("Try canvas"));
+    c.workshop_action("restore", "");
+    assert!(panel_text(&c, "inspector").contains("Click 1"));
+    c.command(UiCommand::InspectElement {
+        target: "plugin:inspector".into(),
+        node: "pv:counter".into(),
+    });
+    assert!(
+        src.lines()
+            .nth(c.cursor_line(id))
+            .unwrap()
+            .contains("counter")
+    );
+}
+
+#[test]
+fn workshop_example_documents_write_through_to_source() {
+    let mut c = Controller::new(ControllerOptions::isolated(test_dir("demo-files")));
+    for (scene, title, find) in [
+        ("csv", "csv_dashboard", "8 rows"),
+        ("worklog", "worklog", "Timeline"),
+        ("form", "config_form", "ligatures"),
+    ] {
+        c.apply_scene(scene);
+        let text = panel_text(&c, title);
+        assert!(text.contains(find), "{scene}: {text}");
+    }
+    let id = c.ws.active_buffer_id();
+    let before = text_of(&c, id);
+    let action = sidebar_doc(&c, "config_form")
+        .nodes
+        .iter()
+        .find(|n| n.text == "ligatures")
+        .unwrap()
+        .action
+        .clone()
+        .unwrap();
+    c.plugin_action("config_form", action);
+    assert_eq!(
+        text_of(&c, id),
+        before.replace("ligatures = true", "ligatures = false")
+    );
+    c.command(UiCommand::RunCommand(CommandId::Undo));
+    assert_eq!(text_of(&c, id), before);
+}
+
+#[test]
+fn syntax_scene_selects_real_rust_nodes_through_a_morrow_command() {
+    let mut c = Controller::new(ControllerOptions::isolated(test_dir("syntax-scene")));
+    c.apply_scene("syntax");
+    let selection = c.ws.selections().primary();
+    let text = c.ws.active_document().unwrap().text();
+    let selected = text.slice_str(selection.start(), selection.end());
+    assert!(selected.contains("key"), "{selected:?} {:?}", c.ws.status());
+    c.run_plugin_command("syntax_select", "node.function");
+    let selection = c.ws.selections().primary();
+    let text = c.ws.active_document().unwrap().text();
+    let expanded = text.slice_str(selection.start(), selection.end());
+    assert!(
+        expanded.contains("fn ") && expanded.contains("key.trim()"),
+        "{expanded:?} {:?}",
+        c.ws.status()
+    );
 }

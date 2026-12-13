@@ -1,0 +1,41 @@
+import editor
+
+/// Writer: a calm, paper-like page for long-form prose.
+///
+/// VS Code keys so nothing modal gets in the way, large type with generous line height,
+/// no line numbers, and the document outline docked on the left. `pulse` tracks a
+/// daily writing habit in plain Markdown.
+
+pub pure fn config() -> editor.EditorConfig {
+    editor.EditorConfig(
+        theme: "paper-ink",
+        keymap: "vscode",
+        font_size: 17,
+        line_height_pct: 175,
+        show_line_numbers: false,
+        markdown_live_conceal: true,
+        indent_guides: false,
+        ligatures: false,
+        minimal_chrome: true,
+        zen_width: 720,
+        plugins: [
+            "outline", "files", "projects", "vault_graph", "wrapped", "plugin_manager",
+            "editing", "buffers", "pulse",
+        ],
+        keybindings: [
+            "C-k C-o": "plugin.outline",
+            "C-k C-w": "plugin.pulse",
+            "C-k C-g": "plugin.vault_graph",
+        ],
+        layout: editor.EditorLayout(
+            toolbar: editor.BarPosition::Hidden,
+            status: editor.BarPosition::Bottom,
+            tabs: editor.BarPosition::Top,
+            breadcrumb: false,
+            sidebar: editor.SidebarSide::Left,
+            sidebar_width: 260,
+            rail_switcher: false,
+            sidebar_panel: "outline",
+        ),
+    )
+}

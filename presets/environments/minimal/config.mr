@@ -1,0 +1,33 @@
+import editor
+
+/// Minimal: just the text, a fast picker and Neovim keys.
+///
+/// No toolbar, tabs, breadcrumb or sidebar switcher, three essential plugins, quiet
+/// motion and relative line numbers.
+
+pub pure fn config() -> editor.EditorConfig {
+    editor.EditorConfig(
+        theme: "nord",
+        keymap: "neovim",
+        font_size: 14,
+        relative_numbers: true,
+        indent_guides: false,
+        caret_glide: false,
+        minimal_chrome: true,
+        whichkey_delay_ms: 500,
+        plugins: ["files", "buffers", "editing"],
+        keybindings: [
+            "space f": "file_picker",
+            "space /": "global_search",
+            "space b": "open_plugin_panel:buffers",
+            "space p": "command_palette",
+        ],
+        layout: editor.EditorLayout(
+            toolbar: editor.BarPosition::Hidden,
+            status: editor.BarPosition::Bottom,
+            tabs: editor.BarPosition::Hidden,
+            breadcrumb: false,
+            rail_switcher: false,
+        ),
+    )
+}

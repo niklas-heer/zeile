@@ -12,9 +12,10 @@ import editor
 /// - `DrawText`: crisp theme-colored annotations and value labels
 ///
 /// Scenes:
-/// - `"chart"`: clickable latency bars + SVG Bézier trend curve + selectable markers
+/// - `"chart"`: clickable latency bars + SVG Bézier trend curve + draggable vertical budget handle
 /// - `"diagram"`: interactive service topology with curved connectors and gateway polygon
-/// - `"sketch"`: click anywhere on the canvas to plot numbered pins connected by a polyline
+/// - `"sketch"`: click anywhere on the canvas to plot numbered pins, drag pins live (or nudge
+///   with arrow keys, Escape cancels) to reshape the polyline
 ///
 /// Every scene adapts to the active Zeile theme via `editor.Face`, provides accessible labels
 /// and keyboard-focusable hit targets, and also populates `PluginView.lines` as a text buffer.
@@ -30,6 +31,9 @@ record DrawingState {
     scene: String = "chart",
     selected: Int = 0,
     face_idx: Int = 0,
+    budget_us: Int = 60,
+    drag_origin_x: Int = -1,
+    drag_origin_y: Int = -1,
     pins: List<Pin> = [Pin(x: 64, y: 124), Pin(x: 160, y: 68), Pin(x: 256, y: 108)],
 }
 
@@ -56,21 +60,32 @@ pure fn load_state(env: editor.StateEnvelope) -> DrawingState {
     }
 }
 
-pure fn parse_coord_pair(raw: String) -> Option<Pin> {
-    let parts = raw.split(",")
-    if parts.len() != 2 {
-        return None
+pure fn parse_pin_gesture(raw: String) -> Option<Pin> {
+    let g = editor.draw_gesture(raw)?
+    Some(Pin(
+        x: clamp_int(g.x, 12, 308),
+        y: clamp_int(g.y, 12, 168),
+    ))
+}
+
+pure fn budget_us_to_y(us: Int) -> Int {
+    138 - clamp_int(us * 102 / 80, 12, 102)
+}
+
+pure fn y_to_budget_us(y: Int) -> Int {
+    clamp_int((138 - y) * 80 / 102, 10, 80)
+}
+
+pure fn replace_pin(pins: List<Pin>, idx: Int, pin: Pin) -> List<Pin> {
+    let mut out: List<Pin> = []
+    for i in 0..pins.len() {
+        if i == idx {
+            out.push(pin)
+        } else {
+            out.push(pins[i])
+        }
     }
-    match parts[0].trim().parse_int() {
-        Some(x) => match parts[1].trim().parse_int() {
-            Some(y) => Some(Pin(
-                x: clamp_int(x, 12, 308),
-                y: clamp_int(y, 12, 168),
-            )),
-            None => None,
-        },
-        None => None,
-    }
+    out
 }
 
 pure fn clamp_int(v: Int, lo: Int, hi: Int) -> Int {
@@ -124,8 +139,81 @@ pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.Stat
             s = DrawingState(..s, scene: "sketch", selected: 0)
         } else if a.name == "select" {
             s = DrawingState(..s, selected: clamp_int(a.int_arg, 0, 3))
+        } else if a.name == "budget.drag" {
+            if let Some(g) = editor.draw_gesture(a.text_arg) {
+                if g.phase == "start" {
+                    s = DrawingState(
+                        ..s,
+                        budget_us: y_to_budget_us(g.y),
+                        drag_origin_y: s.budget_us,
+                    )
+                } else if g.phase == "move" || g.phase == "step" {
+                    s = DrawingState(..s, budget_us: y_to_budget_us(g.y))
+                } else if g.phase == "end" {
+                    s = DrawingState(
+                        ..s,
+                        budget_us: y_to_budget_us(g.y),
+                        drag_origin_y: -1,
+                    )
+                } else if g.phase == "cancel" {
+                    let restored = if s.drag_origin_y >= 10 { s.drag_origin_y } else { s.budget_us }
+                    s = DrawingState(..s, budget_us: restored, drag_origin_y: -1)
+                }
+            }
+        } else if a.name == "pin.drag" {
+            let idx = a.int_arg
+            if idx >= 0 && idx < s.pins.len() {
+                match editor.draw_gesture(a.text_arg) {
+                    Some(g) => {
+                        if g.phase == "click" {
+                            s = DrawingState(..s, selected: idx)
+                        } else if g.phase == "start" {
+                            let orig = s.pins[idx]
+                            let moved = Pin(x: clamp_int(g.x, 12, 308), y: clamp_int(g.y, 12, 168))
+                            s = DrawingState(
+                                ..s,
+                                pins: replace_pin(s.pins, idx, moved),
+                                selected: idx,
+                                drag_origin_x: orig.x,
+                                drag_origin_y: orig.y,
+                            )
+                        } else if g.phase == "move" || g.phase == "step" {
+                            let moved = Pin(x: clamp_int(g.x, 12, 308), y: clamp_int(g.y, 12, 168))
+                            s = DrawingState(
+                                ..s,
+                                pins: replace_pin(s.pins, idx, moved),
+                                selected: idx,
+                            )
+                        } else if g.phase == "end" {
+                            let moved = Pin(x: clamp_int(g.x, 12, 308), y: clamp_int(g.y, 12, 168))
+                            s = DrawingState(
+                                ..s,
+                                pins: replace_pin(s.pins, idx, moved),
+                                selected: idx,
+                                drag_origin_x: -1,
+                                drag_origin_y: -1,
+                            )
+                        } else if g.phase == "cancel" {
+                            if s.drag_origin_x >= 0 && s.drag_origin_y >= 0 {
+                                let orig = Pin(x: s.drag_origin_x, y: s.drag_origin_y)
+                                s = DrawingState(
+                                    ..s,
+                                    pins: replace_pin(s.pins, idx, orig),
+                                    drag_origin_x: -1,
+                                    drag_origin_y: -1,
+                                )
+                            } else {
+                                s = DrawingState(..s, drag_origin_x: -1, drag_origin_y: -1)
+                            }
+                        }
+                    }
+                    None => {
+                        s = DrawingState(..s, selected: idx)
+                    }
+                }
+            }
         } else if a.name == "plot" {
-            if let Some(pin) = parse_coord_pair(a.text_arg) {
+            if let Some(pin) = parse_pin_gesture(a.text_arg) {
                 let mut next_pins = s.pins
                 if next_pins.len() >= MAX_PINS {
                     let mut trimmed: List<Pin> = []
@@ -139,10 +227,10 @@ pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.Stat
             if !s.pins.is_empty() {
                 let mut trimmed: List<Pin> = []
                 for i in 0..(s.pins.len() - 1) { trimmed.push(s.pins[i]) }
-                s = DrawingState(..s, pins: trimmed, selected: 0)
+                s = DrawingState(..s, pins: trimmed, selected: 0, drag_origin_x: -1, drag_origin_y: -1)
             }
         } else if a.name == "sketch.clear" {
-            s = DrawingState(..s, pins: [], selected: 0)
+            s = DrawingState(..s, pins: [], selected: 0, drag_origin_x: -1, drag_origin_y: -1)
         } else if a.name == "sketch.cycle_face" {
             s = DrawingState(..s, face_idx: (s.face_idx + 1) % 4)
         }
@@ -188,7 +276,8 @@ pure fn chart_series_face(i: Int) -> editor.Face {
     }
 }
 
-pure fn build_chart_scene(sel: Int) -> List<editor.Component> {
+pure fn build_chart_scene(sel: Int, budget_us: Int) -> List<editor.Component> {
+    let budget_y = budget_us_to_y(budget_us)
     let mut prims: List<editor.Component> = [
         // Dashed reference gridlines
         editor.draw_dashed(editor.draw_line("grid-top", [28, 36, 304, 36], editor.Face::Muted, 1), 4),
@@ -205,7 +294,8 @@ pure fn build_chart_scene(sel: Int) -> List<editor.Component> {
         let x = 44 + i * 68
         let y = 138 - h
         let active = sel == i
-        let face = chart_series_face(i)
+        let over_budget = ms > budget_us
+        let face = if over_budget { editor.Face::Error } else { chart_series_face(i) }
         let name = chart_series_name(i)
         let fill = if active { 88 } else { 42 }
         let stroke = if active { 2 } else { 1 }
@@ -233,12 +323,28 @@ pure fn build_chart_scene(sel: Int) -> List<editor.Component> {
         sel == 1,
     ))
 
+    // Draggable vertical frame-budget threshold line + handle (`icon: "drag-y"`).
+    prims.push(editor.draw_dashed(
+        editor.draw_line("budget-line", [28, budget_y, 298, budget_y], editor.Face::Error, 1),
+        3,
+    ))
+    let budget_handle = editor.draw_circle("budget-handle", 304, budget_y, 6, editor.Face::Error, 90, 2)
+    prims.push(editor.draw_draggable_axis(
+        editor.draw_interactive(
+            budget_handle,
+            "Budget target: " + budget_us.to_string() + " us",
+            editor.Action(name: "budget.drag"),
+            false,
+        ),
+        "y",
+    ))
+
     let name = chart_series_name(sel)
     let ms = chart_series_ms(sel)
     let canvas = editor.draw_height(
         editor.draw_detail(
             editor.drawing("chart-drawing", 320, 174, "Frame Stage Breakdown", prims),
-            "Selected: " + name + " (" + ms.to_string() + " us)",
+            "Selected: " + name + " (" + ms.to_string() + " us) · Target " + budget_us.to_string() + " us",
         ),
         220,
     )
@@ -248,7 +354,7 @@ pure fn build_chart_scene(sel: Int) -> List<editor.Component> {
         editor.row("chart-metrics", [
             editor.leaf(editor.UiNode(id: "m-stage", kind: editor.NodeKind::Metric, text: "Selected Stage", detail: name, face: chart_series_face(sel))),
             editor.leaf(editor.UiNode(id: "m-cost", kind: editor.NodeKind::Metric, text: "Duration", detail: ms.to_string() + " us", face: editor.Face::Default)),
-            editor.leaf(editor.UiNode(id: "m-total", kind: editor.NodeKind::Metric, text: "Total Frame", detail: "190 us", face: editor.Face::Success)),
+            editor.leaf(editor.UiNode(id: "m-budget", kind: editor.NodeKind::Metric, text: "Target Budget", detail: budget_us.to_string() + " us", face: if ms > budget_us { editor.Face::Error } else { editor.Face::Success })),
         ]),
     ]
 }
@@ -362,18 +468,20 @@ pure fn build_sketch_scene(s: DrawingState) -> List<editor.Component> {
         let active = s.selected == i
         let dot = editor.draw_circle("pin-" + i.to_string(), pin.x, pin.y, if active { 8 } else { 6 }, face, 90, 1)
         let label = "Pin " + (i + 1).to_string() + " (" + pin.x.to_string() + "," + pin.y.to_string() + ")"
-        prims.push(editor.draw_interactive(dot, label, editor.Action(name: "select", int_arg: i), active))
+        prims.push(editor.draw_draggable(
+            editor.draw_interactive(dot, label, editor.Action(name: "pin.drag", int_arg: i), active),
+        ))
         prims.push(editor.draw_text("pin-lbl-" + i.to_string(), pin.x, pin.y - 13, (i + 1).to_string(), face, 9, 1))
     }
 
     if s.pins.is_empty() {
-        prims.push(editor.draw_text("sketch-hint", 160, 90, "Click anywhere to plot points", editor.Face::Muted, 11, 1))
+        prims.push(editor.draw_text("sketch-hint", 160, 90, "Click to plot · drag pins to move", editor.Face::Muted, 11, 1))
     }
 
     let base = editor.draw_height(
         editor.draw_detail(
             editor.drawing("sketch-drawing", 320, 180, "Interactive Sketch Pad", prims),
-            s.pins.len().to_string() + " pins · " + face_name(s.face_idx),
+            s.pins.len().to_string() + " pins · drag or arrow-nudge · " + face_name(s.face_idx),
         ),
         230,
     )
@@ -406,7 +514,7 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
     } else if s.scene == "sketch" {
         build_sketch_scene(s)
     } else {
-        build_chart_scene(s.selected)
+        build_chart_scene(s.selected, s.budget_us)
     }
 
     let mut parts: List<editor.Component> = [
@@ -492,4 +600,100 @@ test "sketch scene plots clicked coordinates and clears cleanly" {
         }
     }
     assert(found_hint)
+}
+
+test "draw_gesture parses clicks, drags, steps, and rejects malformed text" {
+    let click = editor.draw_gesture("120,45")
+    assert(click.is_some())
+    if let Some(g) = click {
+        assert_eq(g.phase, "click")
+        assert_eq(g.x, 120)
+        assert_eq(g.y, 45)
+        assert_eq(g.dx, 0)
+        assert_eq(g.dy, 0)
+    }
+
+    let mv = editor.draw_gesture("move,190,82,160,68")
+    assert(mv.is_some())
+    if let Some(g) = mv {
+        assert_eq(g.phase, "move")
+        assert_eq(g.x, 190)
+        assert_eq(g.y, 82)
+        assert_eq(g.start_x, 160)
+        assert_eq(g.start_y, 68)
+        assert_eq(g.dx, 30)
+        assert_eq(g.dy, 14)
+    }
+
+    assert(editor.draw_gesture("").is_none())
+    assert(editor.draw_gesture("bogus,1,2,3,4").is_none())
+    assert(editor.draw_gesture("1,2,3").is_none())
+}
+
+test "dragging a sketch pin updates coordinates and cancel restores origin" {
+    let s1 = update(init(), editor.Event::Action(editor.Action(name: "scene", text_arg: "sketch")))
+    let s2 = update(s1, editor.Event::Action(editor.Action(name: "pin.drag", int_arg: 1, text_arg: "start,180,90,160,68")))
+    let s3 = update(s2, editor.Event::Action(editor.Action(name: "pin.drag", int_arg: 1, text_arg: "move,210,110,160,68")))
+    let v3 = view(s3)
+    let mut moved_ok = false
+    for node in v3.panel.nodes {
+        if node.id == "pin-1" {
+            assert_eq(node.icon, "drag")
+            assert_eq(node.values[0], 210)
+            assert_eq(node.values[1], 110)
+            assert(node.active)
+            moved_ok = true
+        }
+    }
+    assert(moved_ok)
+
+    // Cancel reverts pin-1 back to its saved pre-drag position (160, 68).
+    let s4 = update(s3, editor.Event::Action(editor.Action(name: "pin.drag", int_arg: 1, text_arg: "cancel,160,68,160,68")))
+    let v4 = view(s4)
+    let mut reverted_ok = false
+    for node in v4.panel.nodes {
+        if node.id == "pin-1" {
+            assert_eq(node.values[0], 160)
+            assert_eq(node.values[1], 68)
+            reverted_ok = true
+        }
+    }
+    assert(reverted_ok)
+}
+
+test "keyboard step nudges sketch pins and chart vertical budget handle" {
+    let s1 = update(init(), editor.Event::Action(editor.Action(name: "scene", text_arg: "sketch")))
+    let s2 = update(s1, editor.Event::Action(editor.Action(name: "pin.drag", int_arg: 0, text_arg: "step,68,124,64,124")))
+    let v2 = view(s2)
+    let mut pin_nudged = false
+    for node in v2.panel.nodes {
+        if node.id == "pin-0" {
+            assert_eq(node.values[0], 68)
+            assert_eq(node.values[1], 124)
+            pin_nudged = true
+        }
+    }
+    assert(pin_nudged)
+
+    // Chart vertical budget handle opts into drag-y and responds to keyboard stepping.
+    let c0 = view(init())
+    let mut has_drag_y = false
+    for node in c0.panel.nodes {
+        if node.id == "budget-handle" {
+            assert_eq(node.icon, "drag-y")
+            has_drag_y = true
+        }
+    }
+    assert(has_drag_y)
+
+    let c1 = update(init(), editor.Event::Action(editor.Action(name: "budget.drag", text_arg: "step,304,87,304,61")))
+    let vc1 = view(c1)
+    let mut budget_updated = false
+    for node in vc1.panel.nodes {
+        if node.id == "m-budget" {
+            assert_eq(node.detail, "40 us")
+            budget_updated = true
+        }
+    }
+    assert(budget_updated)
 }

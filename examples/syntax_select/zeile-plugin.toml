@@ -1,0 +1,7 @@
+name = "syntax_select"
+kind = "plugin"
+version = "0.1.0"
+entry = "src/syntax_select.mr"
+description = "Grow, shrink, and step selections along the syntax tree"
+author = "Niklas Heer"
+repository = "https://github.com/niklas-heer/zeile"

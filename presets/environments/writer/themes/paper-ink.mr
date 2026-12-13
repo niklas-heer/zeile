@@ -1,0 +1,26 @@
+import editor
+
+/// Paper Ink: warm off-white paper with soft ink for long reading sessions.
+
+pub pure fn theme() -> editor.ThemeDef {
+    editor.ThemeDef(
+        name: "paper-ink",
+        is_light: true,
+        bg: "#f7f3ea",
+        bg_elevated: "#fffdf7",
+        bg_panel: "#efe9dc",
+        bg_selection: "#e3d9c3",
+        border: "#ddd3bf",
+        fg: "#2f2a24",
+        fg_muted: "#857a6b",
+        accent: "#9a4f2c",
+        caret: "#b5562e",
+        green: "#5f7d3a",
+        yellow: "#a07a1c",
+        red: "#a8402f",
+        blue: "#3f6788",
+        purple: "#7a4f86",
+        cyan: "#3d7a78",
+        orange: "#b8652b",
+    )
+}

@@ -1,6 +1,8 @@
 //! Plugin glue: host snapshots, generated buffers, sidebar panels, and applying the writes
 //! a plugin run queued.
 
+pub(crate) mod compute;
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
@@ -171,14 +173,18 @@ impl Controller {
                 _ => "code",
             }
             .to_owned();
-            // Pathless notes are known to the vault and agenda by their display name.
+            // A named scratch file has no disk path. Notes and registered
+            // language tools use its tab name for type checks and navigation.
             snap.buffer_path = match doc.path() {
                 Some(p) => self.rel_path(p),
-                None if doc.language().is_rich_prose() => doc.title(),
+                None if doc.language().is_rich_prose() || self.language_provider(id).is_some() => {
+                    doc.title()
+                }
                 None => String::new(),
             };
             snap.cursor_line = i64::try_from(self.cursor_line(id)).unwrap_or(0);
-            if let Some(symbols) = self.symbols.get(&id) {
+            let symbols = self.buffer_symbols(id);
+            if self.symbols.contains_key(&id) || !symbols.is_empty() {
                 snap.symbols_json = json_payload(symbols).unwrap_or_else(|_| "[]".into());
             }
         }
@@ -247,6 +253,7 @@ impl Controller {
     pub(crate) fn plugin_snapshot(&self, name: &str) -> HostSnapshot {
         let mut snap = self.snapshot();
         self.fill_storage_snapshot(name, &mut snap);
+        self.fill_syntax_snapshot(&mut snap);
         if !self.reads_directories(name) {
             return snap;
         }
@@ -676,6 +683,10 @@ impl Controller {
                 break;
             }
             ran += 1;
+            if req.kind == "zeile.compute" {
+                self.queue_compute(plugin, req, snap_rev);
+                continue;
+            }
             let snap_rev = self.source_revision();
             let snap = self.plugin_snapshot(plugin);
             let work = self.plugins.dispatch_work(plugin, &req, &snap);
@@ -703,6 +714,8 @@ impl Controller {
                 ),
             );
         }
+        // Signals queued by this chain's runs: deliver only once every write committed.
+        self.deliver_signals();
         if dirty {
             self.refresh_plugin_now(plugin);
         }
@@ -912,6 +925,11 @@ impl Controller {
             | QueuedWrite::ShowBuffer { .. }) => self.apply_editing_write(plugin, write),
             // Committed as one batch by `apply_result` (`plugin_storage.rs`).
             QueuedWrite::StorageSet { .. } | QueuedWrite::StorageRemove { .. } => {}
+            // Delivered read-only after the whole chain committed (`extensions.rs`).
+            QueuedWrite::EmitSignal {
+                topic,
+                payload_json,
+            } => self.queue_signal(plugin, topic, payload_json),
         }
     }
 }

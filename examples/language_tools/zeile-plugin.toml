@@ -1,0 +1,6 @@
+name = "language_tools"
+kind = "plugin"
+version = "0.1.0"
+entry = "src/language_tools.mr"
+description = "Complete, check and outline a packing list written in a tiny language."
+repository = "https://github.com/niklas-heer/zeile"

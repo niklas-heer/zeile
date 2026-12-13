@@ -1,7 +1,15 @@
 //! An extension contributes commands and a key layer through a pure declaration.
 //! Only a user gesture can dispatch a transactional update. Automatic hooks run
 //! once per observed change with a read-only broker and cannot enqueue more work.
-use std::collections::BTreeMap;
+//!
+//! Plugin signals (`editor.emit_signal`) follow the same rule: a committed run of an
+//! approved sender queues them, and after the whole dispatch chain committed, the host
+//! delivers each one to the few plugins that subscribed to its topic through
+//! `Extensions.signals`. Receivers run like hooks, with every write refused, so a signal
+//! can never borrow a receiver's capabilities, emit further signals, or queue work.
+mod filters;
+
+use std::collections::{BTreeMap, VecDeque};
 
 use zeile_core::{
     BufferId, CommandId, KeyInput, LanguageId, LogicalKey, Mode, PaneId, Revision, SelectionSet,
@@ -12,15 +20,34 @@ use zeile_ui_rune::SurfaceItem;
 
 use crate::controller::Controller;
 
+/// Most plugins one signal is delivered to, in plugin-name order.
+const MAX_SIGNAL_RECEIVERS: usize = 8;
+/// Most signals one dispatch chain may leave queued for delivery; later ones are dropped
+/// with a status warning.
+const MAX_PENDING_SIGNALS: usize = 16;
+
+/// One committed `editor.emit_signal` write, waiting for delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PluginSignal {
+    pub(crate) from: String,
+    pub(crate) topic: String,
+    pub(crate) payload_json: String,
+}
+
 #[derive(Default)]
 pub(crate) struct ExtensionState {
+    pub(crate) compute: Option<crate::plugins::compute::Worker>,
+    filter: Option<filters::InputFilter>,
     pub(crate) items: Vec<SurfaceItem>,
     pub(crate) projected: Option<BufferId>,
+    pub(crate) tools: crate::projections::ToolProjection,
     last: Option<EditorInput>,
     inputs_rev: u64,
     // Captures module swaps and manual actions even if they did not edit a file.
     rendered: BTreeMap<String, (u64, u64)>,
     layer: Option<KeyLayer>,
+    /// Signals committed runs emitted, delivered after their dispatch chain finished.
+    pending_signals: VecDeque<PluginSignal>,
 }
 
 struct KeyLayer {
@@ -229,7 +256,12 @@ impl Controller {
         };
         let name = name.to_owned();
         if key.key == LogicalKey::Escape {
-            self.toggle_sidebar_plugin(&name);
+            if name == crate::inspector::INSPECTOR && self.authoring.workshop.full.is_some() {
+                self.workshop_action("back", "");
+                self.refresh_inspector();
+            } else {
+                self.toggle_sidebar_plugin(&name);
+            }
         } else if key.ctrl || key.super_key || key.alt {
             self.global_studio_key(key);
         } else if let Some(ch) = key.printable_char()
@@ -293,10 +325,7 @@ impl Controller {
             .active_document()
             .map(|d| d.text().to_string())
             .unwrap_or_default();
-        let literal = format!("\"{node}\"");
-        let line = (!node.is_empty())
-            .then(|| text.lines().position(|l| l.contains(&literal)))
-            .flatten()
+        let line = zeile_plugin_host::playground::node_line(&text, node)
             .or_else(|| text.lines().position(|l| l.contains("fn view(")))
             .unwrap_or(0);
         self.goto(line, 0);
@@ -437,6 +466,69 @@ impl Controller {
         self.publish_surfaces();
     }
 
+    /// Queue a committed `editor.emit_signal` write for delivery. The queue is bounded;
+    /// a full queue drops the signal and says so once per overflowing signal.
+    pub(crate) fn queue_signal(&mut self, from: &str, topic: String, payload_json: String) {
+        if self.extensions.pending_signals.len() >= MAX_PENDING_SIGNALS {
+            self.status(
+                Severity::Warning,
+                format!("plugin {from}: signal `{topic}` dropped (queue is full)"),
+            );
+            return;
+        }
+        self.extensions.pending_signals.push_back(PluginSignal {
+            from: from.to_owned(),
+            topic,
+            payload_json,
+        });
+    }
+
+    /// Deliver every queued signal to the plugins that subscribed to its topic through
+    /// `Extensions.signals`, at most [`MAX_SIGNAL_RECEIVERS`] per signal, in plugin-name
+    /// order. Each receiver runs read-only, like a hook: its state may change, every
+    /// write is refused, so delivery can never cascade into more signals or work.
+    pub(crate) fn deliver_signals(&mut self) {
+        while let Some(signal) = self.extensions.pending_signals.pop_front() {
+            // `active_plugins` iterates the name-ordered map, so delivery order is
+            // deterministic. The sender never receives its own signal.
+            let receivers: Vec<String> = self
+                .plugins
+                .active_plugins()
+                .filter(|p| p.name != signal.from)
+                .filter(|p| {
+                    p.module
+                        .as_ref()
+                        .is_some_and(|m| m.extensions.signals.contains_key(&signal.topic))
+                })
+                .map(|p| p.name.clone())
+                .take(MAX_SIGNAL_RECEIVERS)
+                .collect();
+            for name in receivers {
+                // Re-check through `extension`: it applies the same runnable and
+                // language gating hooks get, and a receiver may have been unloaded by
+                // an earlier delivery's refresh.
+                let Some(action) = self
+                    .extension(&name)
+                    .and_then(|spec| spec.signals.get(&signal.topic))
+                    .cloned()
+                else {
+                    continue;
+                };
+                let action = Action::new(action).with_text(signal.payload_json.clone());
+                let snap = self.plugin_snapshot(&name);
+                let result = self.plugins.dispatch_hook(&name, action, &snap);
+                if let Some(message) = result.error {
+                    self.status(
+                        Severity::Error,
+                        format!("{name} signal {}: {message}", signal.topic),
+                    );
+                    continue;
+                }
+                self.refresh_plugin_now(&name);
+            }
+        }
+    }
+
     fn publish_surfaces(&mut self) {
         self.publish_source_views();
         let owner = self
@@ -444,6 +536,14 @@ impl Controller {
             .and_then(|id| self.language_provider(id))
             .map(|(name, _)| name);
         let mut items = Vec::new();
+        if let Some(filter) = &self.extensions.filter {
+            items.push(SurfaceItem {
+                plugin: filter.owner.clone(),
+                slot: "status".into(),
+                node: UiNode::stat_line("input-filter", format!("Filter · {}", filter.owner)),
+                line: None,
+            });
+        }
         if let Some(layer) = self.current_layer() {
             items.push(SurfaceItem {
                 plugin: layer.owner.clone(),
@@ -682,6 +782,99 @@ pub pure fn config() -> editor.EditorConfig {
         assert!(c.palette_rows("Mark sentence").is_empty());
         drop(c);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod signal_tests {
+    use crate::{
+        controller::{Controller, ControllerOptions},
+        test_dir,
+    };
+    use zeile_core::LanguageId;
+
+    // The sender needs the user-approved SignalPlugins capability. It also subscribes to
+    // the topic it emits, which must never echo back to it.
+    const SENDER: &str = r#"
+import editor
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(commands: ["ping": "Ping listeners"], signals: ["demo.ping": "on_ping"])
+}
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    match ev {
+        editor.Event::Action(a) => {
+            if a.name == "ping" {
+                let sent = editor.emit_signal("demo.ping", "41")
+                let silent = editor.emit_signal("demo.unheard", "99")
+                editor.StateEnvelope(json: if sent && silent { "sent" } else { "refused" })
+            } else if a.name == "on_ping" {
+                editor.StateEnvelope(json: "echoed")
+            } else { state }
+        },
+        _ => state,
+    }
+}
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(title: "sender")
+}
+"#;
+
+    // The receiver consents to one topic. During delivery it tries to escalate: edit the
+    // buffer and chain a signal of its own. Both must be refused.
+    const RECEIVER: &str = r#"
+import editor
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(signals: ["demo.ping": "on_ping"])
+}
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    match ev {
+        editor.Event::Action(a) => {
+            if a.name == "on_ping" {
+                let edited = editor.propose_edit(editor.buffer_id(), 0, 0, "!")
+                let chained = editor.emit_signal("demo.ping", "42")
+                if edited || chained { editor.StateEnvelope(json: "escalated") }
+                else { editor.StateEnvelope(json: a.text_arg) }
+            } else { state }
+        },
+        _ => state,
+    }
+}
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(title: state.json)
+}
+"#;
+
+    #[test]
+    fn signals_deliver_read_only_to_subscribers_without_echo_or_recursion() {
+        let root = test_dir("plugin-signals");
+        std::fs::write(root.join("sender.mr"), SENDER).unwrap();
+        std::fs::write(root.join("recv.mr"), RECEIVER).unwrap();
+        let mut c = Controller::new(ControllerOptions::isolated(&root));
+        c.open_scratch("note.md", "A note", LanguageId::Markdown);
+        c.plugins
+            .load_from_file("sender", &root.join("sender.mr"))
+            .unwrap();
+        c.plugins
+            .load_from_file("recv", &root.join("recv.mr"))
+            .unwrap();
+        c.plugins.approve_plugin("sender").unwrap();
+        c.plugins.approve_plugin("recv").unwrap();
+
+        // Before any emit, the receiver has only its initial state.
+        assert_eq!(c.plugins.plugin("recv").unwrap().state.json, "{}");
+
+        c.run_plugin_command("sender", "ping");
+        // The sender's run queued both signals; the unheard topic simply had no receiver.
+        assert_eq!(c.plugins.plugin("sender").unwrap().state.json, "sent");
+        // Delivery carried the payload as data; the receiver could neither edit the
+        // buffer nor chain another signal, and the sender got no echo of its own topic.
+        assert_eq!(c.plugins.plugin("recv").unwrap().state.json, "41");
+        assert_eq!(c.ws.active_document().unwrap().text().to_string(), "A note");
+
+        drop(c);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

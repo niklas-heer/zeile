@@ -60,6 +60,13 @@ pub const SCENES: &[&str] = &[
     "layout",
     "drawing",
     "structural",
+    "csv",
+    "charts",
+    "form",
+    "packing",
+    "worklog",
+    "workshop",
+    "syntax",
 ];
 
 /// The manifest beside the sample parser: a second tab in the code scenes.
@@ -296,6 +303,85 @@ pub fn apply(c: &mut Controller, name: &str) {
             c.show_sidebar("structural_editing");
             c.toggle_plugin_mode("structural_editing");
         }
+        "csv" => {
+            c.open_scratch(
+                "sales.csv",
+                include_str!("../../../examples/csv_dashboard/sales.csv"),
+                LanguageId::Plain,
+            );
+            example(
+                c,
+                "csv_dashboard",
+                include_str!("../../../examples/csv_dashboard/src/csv_dashboard.mr"),
+            );
+            c.show_sidebar("csv_dashboard");
+        }
+        "charts" => {
+            c.open_scratch(
+                "report.md",
+                include_str!("../../../examples/table_charts/report.md"),
+                LanguageId::Markdown,
+            );
+            example(
+                c,
+                "table_charts",
+                include_str!("../../../examples/table_charts/src/table_charts.mr"),
+            );
+        }
+        "form" => {
+            c.open_scratch(
+                "app.ini",
+                include_str!("../../../examples/config_form/app.ini"),
+                LanguageId::Plain,
+            );
+            example(
+                c,
+                "config_form",
+                include_str!("../../../examples/config_form/src/config_form.mr"),
+            );
+            c.show_sidebar("config_form");
+        }
+        "packing" => {
+            c.open_scratch(
+                "trip.pack",
+                include_str!("../../../examples/language_tools/trip.pack"),
+                LanguageId::Plain,
+            );
+            example(
+                c,
+                "language_tools",
+                include_str!("../../../examples/language_tools/src/language_tools.mr"),
+            );
+        }
+        "worklog" => {
+            c.open_scratch(
+                "project.wlog",
+                include_str!("../../../examples/worklog/project.wlog"),
+                LanguageId::Plain,
+            );
+            example(
+                c,
+                "worklog",
+                include_str!("../../../examples/worklog/src/worklog.mr"),
+            );
+            c.show_sidebar("worklog");
+        }
+        "syntax" => {
+            code_buffers(c);
+            caret_on(c, "key.trim()");
+            example(
+                c,
+                "syntax_select",
+                include_str!("../../../examples/syntax_select/src/syntax_select.mr"),
+            );
+            c.show_sidebar("syntax_select");
+            c.run_plugin_command("syntax_select", "node.grow");
+        }
+        "workshop" => {
+            c.start_workshop();
+            let id = c.ws.active_buffer_id();
+            highlight_buffer(c, id, LanguageId::Morrow, 0..128);
+        }
         "morrow" => {
             let source = crate::templates::plugin_source("my_plugin");
             open_highlighted(
@@ -387,9 +473,18 @@ fn reset(c: &mut Controller) {
     }
     if c.opts.lockfile_path.is_none() {
         c.plugins.unload("task_board");
+        c.plugins.unload("csv_dashboard");
+        c.plugins.unload("table_charts");
+        c.plugins.unload("config_form");
+        c.plugins.unload("language_tools");
+        c.plugins.unload("worklog");
+        c.plugins.unload("syntax_select");
         c.plugins.unload("pulse");
         c.plugins.unload("drawing");
         c.plugins.unload("structural_editing");
+    }
+    for (id, _) in c.ws.buffers() {
+        c.hub.syntax_trees().remove(id);
     }
     c.extensions = Default::default();
     c.workspace_epoch += 1;
@@ -475,6 +570,9 @@ fn highlight_buffer(c: &mut Controller, id: BufferId, language: LanguageId, line
     let doc_text = doc.text().clone();
     let mut engine = SyntaxEngine::new();
     engine.parse(id, language, doc.revision(), &doc_text);
+    if let Some(tree) = engine.tree_snapshot(id, &doc_text) {
+        c.hub.syntax_trees().publish(tree);
+    }
     let spans = engine.highlight_range(id, &doc_text, lines.clone());
     c.apply_highlights(id, lines, &spans);
     let symbols = engine

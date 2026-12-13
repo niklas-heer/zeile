@@ -24,31 +24,39 @@ pub mod capability;
 pub mod codec;
 pub mod config_codegen;
 pub mod contract;
+pub mod environment;
 pub mod modules;
 pub mod settings;
 pub mod sources;
+pub mod syntax_query;
 pub mod validate;
 
 pub use abi::{
     AGENT_PROVIDER_LANES, AGENT_PROVIDER_STATUSES, Action, AgentActivity, AgentApproval, AgentEdit,
     AgentProvider, AgentTask, AgentThread, AgentThreads, AgentToolCall, AgentTurn, BarPosition,
-    DEFAULT_SIDEBAR_WIDTH, DiagnosticInfo, DiagnosticSeverity, DirEntry, EditorConfig,
-    EditorLayout, Extensions, FONT_FAMILY_AUTO, FORGE_DETAIL_WORK, FORGE_REFRESH_WORK,
-    FORGE_REVIEW_VERDICTS, Face, ForgeCheckInfo, ForgeCommentInfo, ForgeDetailInfo,
-    ForgeDetailRequest, ForgeListInfo, ForgeReviewInfo, GenLine, GitDiff, GitFileStatus,
-    GitStatusEntry, GraphEdge, GraphNode, HOST_KEYMAP_PRESETS, Highlight, KEYMAP_PRESET_ALIASES,
-    KEYMAP_PRESETS, LAYOUT_CANVAS, LAYOUT_SIDEBAR, Language, MAX_AGENT_APPROVALS,
-    MAX_AGENT_PROVIDERS, MAX_AGENT_THREADS, MAX_AGENT_TOOL_CALLS, MAX_AGENT_TURNS, MAX_DIR_ENTRIES,
-    MAX_FONT_SIZE, MAX_FORGE_BODY_BYTES, MAX_FORGE_CHECKS, MAX_FORGE_COMMENTS, MAX_FORGE_REVIEWS,
-    MAX_ICON_BYTES, MAX_LINE_HEIGHT_PCT, MAX_LIST_INDENT, MAX_SIDEBAR_WIDTH, MIN_FONT_SIZE,
-    MIN_LINE_HEIGHT_PCT, MIN_SIDEBAR_WIDTH, NodeKind, OrgTaskInfo, PanelLayout, PluginEvent,
-    PluginRegistryEntry, PluginView, ProjectInfo, ProtoSpan, REPLACEABLE_SURFACES, STATS_PERIODS,
-    SidebarSide, SourceBlock, SourceView, StatAmount, StateEnvelope, StatsInfo, Surface,
-    SymbolInfo, TOAST_SEVERITIES, TerminalError, TerminalLine, TerminalSnapshot, TextPrompt,
-    ThemeDef, UiDocument, UiNode, UiToast, VaultGraphInfo, VaultLinkInfo, VaultNoteInfo, WorkReply,
+    DEFAULT_SIDEBAR_HEIGHT, DEFAULT_SIDEBAR_WIDTH, DiagnosticInfo, DiagnosticSeverity, DirEntry,
+    EditorConfig, EditorLayout, Extensions, FONT_FAMILY_AUTO, FORGE_DETAIL_WORK,
+    FORGE_REFRESH_WORK, FORGE_REVIEW_VERDICTS, Face, ForgeCheckInfo, ForgeCommentInfo,
+    ForgeDetailInfo, ForgeDetailRequest, ForgeListInfo, ForgeReviewInfo, GenLine, GitDiff,
+    GitFileStatus, GitStatusEntry, GraphEdge, GraphNode, HOST_KEYMAP_PRESETS, Highlight,
+    KEYMAP_PRESET_ALIASES, KEYMAP_PRESETS, LAYOUT_CANVAS, LAYOUT_SIDEBAR, Language,
+    MAX_AGENT_APPROVALS, MAX_AGENT_PROVIDERS, MAX_AGENT_THREADS, MAX_AGENT_TOOL_CALLS,
+    MAX_AGENT_TURNS, MAX_DIR_ENTRIES, MAX_FONT_SIZE, MAX_FORGE_BODY_BYTES, MAX_FORGE_CHECKS,
+    MAX_FORGE_COMMENTS, MAX_FORGE_REVIEWS, MAX_ICON_BYTES, MAX_LINE_HEIGHT_PCT, MAX_LIST_INDENT,
+    MAX_SIDEBAR_HEIGHT, MAX_SIDEBAR_WIDTH, MIN_FONT_SIZE, MIN_LINE_HEIGHT_PCT, MIN_SIDEBAR_HEIGHT,
+    MIN_SIDEBAR_WIDTH, NodeKind, OrgTaskInfo, PanelLayout, PluginEvent, PluginRegistryEntry,
+    PluginView, ProjectInfo, ProtoSpan, REPLACEABLE_SURFACES, STATS_PERIODS, SidebarSide,
+    SourceBlock, SourceView, StatAmount, StateEnvelope, StatsInfo, Surface, SymbolInfo,
+    TOAST_SEVERITIES, TerminalError, TerminalLine, TerminalSnapshot, TextPrompt, ThemeDef,
+    UiDocument, UiNode, UiToast, VaultGraphInfo, VaultLinkInfo, VaultNoteInfo, WorkReply,
     WorkRequest, accepted_keymap_presets, canonical_keymap_preset, json_payload,
     tos_safe_providers, type_names,
 };
+pub use abi::{
+    CompletionItem, LanguageTools, MAX_COMPLETIONS, MAX_SOURCE_DIAGNOSTICS, MAX_SOURCE_SYMBOLS,
+    SourceDiagnostic,
+};
+pub use abi::{MAX_SIGNAL_SUBSCRIPTIONS, MAX_SIGNAL_TOPIC_BYTES, is_valid_signal_topic};
 pub use capability::{
     CapabilityKind, CapabilitySummary, EDITOR_EXTERNS, ExternCapability, capability_of,
 };
@@ -57,6 +65,10 @@ pub use config_codegen::{
     is_rendered_config_mr, render_and_verify_config_mr, render_config_mr, write_config_mr_atomic,
 };
 pub use contract::{editor_plugin_contract, editor_plugin_contract_json, verify_plugin_contract};
+pub use environment::{
+    ENVIRONMENT_HOME_ENV, ENVIRONMENT_NAME_ENV, environment_config_dir, environment_data_dir,
+    environment_home,
+};
 pub use modules::{
     InMemoryModules, MAX_SHARED_MODULE_BYTES, MAX_SHARED_MODULES, MAX_SHARED_TOTAL_BYTES,
     ModuleProvider, NoModules, ResolvedSource, SHARED_NAMESPACE, SharedModuleDir, imported_modules,
@@ -78,6 +90,12 @@ pub use sources::{
     compile_module, compile_plugin, decode_view, eval_config, eval_config_with_modules,
     eval_keymap_preset, eval_pure_export, eval_pure_resolved, eval_theme, is_valid_plugin_name,
     read_plugin_source, source_set, validate_config,
+};
+pub use syntax_query::{
+    CheckedSyntaxQuery, DEFAULT_SYNTAX_QUERY_NODES, MAX_SYNTAX_KIND_BYTES,
+    MAX_SYNTAX_NODE_TEXT_BYTES, MAX_SYNTAX_QUERIES_PER_RUN, MAX_SYNTAX_QUERY_BYTES,
+    MAX_SYNTAX_QUERY_KINDS, MAX_SYNTAX_QUERY_NODES, MAX_SYNTAX_QUERY_VISITS, SyntaxNodeInfo,
+    SyntaxQuery, SyntaxQueryResult, SyntaxQueryStatus, SyntaxRelation,
 };
 pub use validate::{
     GenLineError, LayoutError, MAX_GEN_LINES, MAX_GRAPH_EDGES, MAX_GRAPH_NODES, MAX_LINE_DEPTH,

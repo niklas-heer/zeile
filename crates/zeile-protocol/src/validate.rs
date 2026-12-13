@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::abi::{
-    EditorLayout, GenLine, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, NodeKind, PluginView, ThemeDef,
-    UiDocument,
+    EditorLayout, GenLine, MAX_SIDEBAR_HEIGHT, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_HEIGHT,
+    MIN_SIDEBAR_WIDTH, NodeKind, PluginView, ThemeDef, UiDocument,
 };
 
 /// Most nodes a [`UiDocument`] may contain.
@@ -573,6 +573,8 @@ impl ThemeDef {
 pub enum LayoutError {
     /// `sidebar_width` is outside [`MIN_SIDEBAR_WIDTH`]`..=`[`MAX_SIDEBAR_WIDTH`].
     SidebarWidth(u32),
+    /// `sidebar_height` is outside [`MIN_SIDEBAR_HEIGHT`]`..=`[`MAX_SIDEBAR_HEIGHT`].
+    SidebarHeight(u32),
     /// `sidebar_panel` is not empty and not a plugin name (`[a-z0-9_]+`).
     SidebarPanel(String),
 }
@@ -584,6 +586,11 @@ impl fmt::Display for LayoutError {
                 f,
                 "sidebar_width is {width}; it must be between {MIN_SIDEBAR_WIDTH} and \
                  {MAX_SIDEBAR_WIDTH} px"
+            ),
+            Self::SidebarHeight(height) => write!(
+                f,
+                "sidebar_height is {height}; it must be between {MIN_SIDEBAR_HEIGHT} and \
+                 {MAX_SIDEBAR_HEIGHT} px"
             ),
             Self::SidebarPanel(name) => write!(
                 f,
@@ -597,12 +604,15 @@ impl fmt::Display for LayoutError {
 impl std::error::Error for LayoutError {}
 
 impl EditorLayout {
-    /// Check the values the Morrow types cannot: the rail width (a config built outside
+    /// Check the values the Morrow types cannot: the rail width and height (a config built outside
     /// Morrow skips its refined type) and the mounted plugin name. Bar positions are enums,
     /// so every combination is valid; the host keeps the `:` prompt reachable on its own.
     pub fn validate(&self) -> Result<(), LayoutError> {
         if !(MIN_SIDEBAR_WIDTH..=MAX_SIDEBAR_WIDTH).contains(&self.sidebar_width) {
             return Err(LayoutError::SidebarWidth(self.sidebar_width));
+        }
+        if !(MIN_SIDEBAR_HEIGHT..=MAX_SIDEBAR_HEIGHT).contains(&self.sidebar_height) {
+            return Err(LayoutError::SidebarHeight(self.sidebar_height));
         }
         if !self.sidebar_panel.is_empty() && !crate::is_valid_plugin_name(&self.sidebar_panel) {
             return Err(LayoutError::SidebarPanel(self.sidebar_panel.clone()));
@@ -689,6 +699,7 @@ pub enum ViewError {
     Panel(UiDocumentError),
     EmptyKey,
     InvalidSurface(&'static str),
+    LanguageTools(&'static str),
 }
 
 impl fmt::Display for ViewError {
@@ -700,6 +711,7 @@ impl fmt::Display for ViewError {
             Self::Line { index, error } => write!(f, "line {index}: {error}"),
             Self::Panel(error) => write!(f, "panel: {error}"),
             Self::InvalidSurface(msg) => write!(f, "surface: {msg}"),
+            Self::LanguageTools(msg) => write!(f, "language tools: {msg}"),
             Self::EmptyKey => f.write_str("key map contains an empty key"),
         }
     }
@@ -775,6 +787,59 @@ impl crate::Extensions {
         {
             return Err("a mode needs a name and up to 128 key bindings");
         }
+        if self.signals.len() > crate::MAX_SIGNAL_SUBSCRIPTIONS
+            || self
+                .signals
+                .iter()
+                .any(|(topic, id)| !crate::is_valid_signal_topic(topic) || !action(id))
+        {
+            return Err(
+                "expected up to 16 signal subscriptions with short plain topics and valid actions",
+            );
+        }
+        Ok(())
+    }
+}
+
+impl crate::LanguageTools {
+    /// Bounded, well-formed completions, diagnostics and symbols.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.completions.len() > crate::MAX_COMPLETIONS
+            || self.diagnostics.len() > crate::MAX_SOURCE_DIAGNOSTICS
+            || self.symbols.len() > crate::MAX_SOURCE_SYMBOLS
+        {
+            return Err("exceeds the completion, diagnostic or symbol budget");
+        }
+        let kind = |k: &str| {
+            k.len() <= 32
+                && k.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        };
+        if self.completions.iter().any(|c| {
+            !short_label(&c.label, 128)
+                || c.insert.len() > 1024
+                || c.detail.len() > 256
+                || !kind(&c.kind)
+        }) {
+            return Err("expected completions with a short label and lowercase kind");
+        }
+        if self.diagnostics.iter().any(|d| {
+            !matches!(d.severity.as_str(), "error" | "warning" | "info" | "hint")
+                || d.message.trim().is_empty()
+                || d.message.len() > 1024
+                || d.line > i32::MAX as usize
+                || (d.end != -1 && usize::try_from(d.end).map_or(true, |end| end < d.start))
+        }) {
+            return Err("expected diagnostics with a message, a known severity and a valid range");
+        }
+        if self.symbols.iter().any(|s| {
+            !short_label(&s.name, 256)
+                || !kind(&s.kind)
+                || s.depth > 32
+                || s.line > i32::MAX as usize
+        }) {
+            return Err("expected symbols with a short name, lowercase kind and depth up to 32");
+        }
         Ok(())
     }
 }
@@ -842,6 +907,9 @@ impl PluginView {
                 }
             }
         }
+        if let Some(tools) = &self.language_tools {
+            tools.validate().map_err(ViewError::LanguageTools)?;
+        }
         if self.surfaces.len() > 128 {
             return Err(ViewError::InvalidSurface("at most 128 items per plugin"));
         }
@@ -899,6 +967,29 @@ mod tests {
                 }
             }
         }
+        for side in SidebarSide::ALL {
+            let docked = EditorLayout {
+                sidebar: *side,
+                ..EditorLayout::default()
+            };
+            assert_eq!(docked.validate(), Ok(()), "{side:?}");
+        }
+        let tall = EditorLayout {
+            sidebar_height: 9000,
+            ..EditorLayout::default()
+        };
+        assert_eq!(tall.validate(), Err(LayoutError::SidebarHeight(9000)));
+        assert_eq!(tall.clamped_sidebar_height(), 720.0);
+        let low = EditorLayout {
+            sidebar_height: 40,
+            ..EditorLayout::default()
+        };
+        assert!(
+            low.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("sidebar_height")
+        );
         let wide = EditorLayout {
             sidebar_width: 900,
             ..EditorLayout::default()

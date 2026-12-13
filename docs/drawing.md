@@ -97,6 +97,9 @@ Use these pure helpers from `plugins/editor.mr` to build `editor.Component` valu
 - `editor.draw_dashed(comp, dash)` enables a dashed stroke (`1..=32`) on a primitive.
 - `editor.draw_height(comp, height_px)` overrides a `Drawing` container's display height (`32..=1200` logical points).
 - `editor.draw_detail(comp, detail)` sets the subtitle and accessible description on a `Drawing` or non-path primitive.
+- `editor.draw_draggable(comp)` enables opt-in 2D pointer dragging and keyboard arrow nudging on an interactive `Drawing` or primitive (sets `icon` to `"drag"`).
+- `editor.draw_draggable_axis(comp, axis)` enables opt-in dragging restricted to `"x"` (horizontal, `icon: "drag-x"`), `"y"` (vertical, `icon: "drag-y"`), or `"xy"` (free 2D, `icon: "drag"`).
+- `editor.draw_gesture(raw)` parses a drawing action's `text_arg` into `Option<editor.DrawGesture>`, handling both `"x,y"` clicks and `"<phase>,<x>,<y>,<start_x>,<start_y>"` drag or keyboard steps.
 
 ## Theme faces
 
@@ -116,18 +119,25 @@ When the user switches themes (dark, light, Omarchy, or custom `ThemeDef`), ever
 
 ## Interaction and action dispatch
 
-You can attach actions to individual shapes or the drawing itself.
+You can attach click actions or opt-in drag gestures to individual shapes or to the `Drawing` container itself.
 
-1. **Interactive primitives**: set `action: Some(...)` on any `DrawRect`, `DrawCircle`, `DrawLine`, `DrawPath`, or `DrawText`. Clicking the shape, or focusing it with `Tab` and pressing `Enter`, dispatches that exact `editor.Action` (`name`, `int_arg`, and `text_arg`) to `update`. Overlapping shapes hit-test in reverse paint order (topmost wins), and `EvenOdd` path holes let clicks pass through.
-2. **Canvas background action**: set `action: Some(...)` on the `Drawing` container itself. When a pointer click misses all interactive primitives, Zeile dispatches the container's action. If `action.text_arg` is empty, Zeile populates it with `"<x>,<y>"` in integer viewBox coordinates clamped to `0..=width` and `0..=height`. If `action.text_arg` is already set (or the user activates the canvas with `Enter`), Zeile dispatches the action unchanged.
+1. **Interactive primitives**: set `action: Some(...)` on any `DrawRect`, `DrawCircle`, `DrawLine`, `DrawPath`, or `DrawText`. Clicking the shape, or focusing it with `Tab` and pressing `Enter` or `Space`, dispatches that exact `editor.Action` (`name`, `int_arg`, and `text_arg`) to `update`. Overlapping shapes hit-test in reverse paint order (topmost wins). `DrawRect` checks rounded corners, `EvenOdd` path holes let clicks and drags pass through, and shapes outside the viewport clip do not receive pointer clicks.
+2. **Canvas background action**: set `action: Some(...)` on the `Drawing` container itself. When a pointer click misses all interactive primitives, Zeile dispatches the container's action. If `action.text_arg` is empty, Zeile populates it with `"<x>,<y>"` in integer viewBox coordinates clamped to `0..=width` and `0..=height`. If `action.text_arg` is already set (or the user activates the canvas with `Enter` or `Space`), Zeile dispatches the action unchanged.
+3. **Opt-in dragging**: wrap any interactive `Drawing` or primitive in `editor.draw_draggable(comp)` (2D) or `editor.draw_draggable_axis(comp, "x" | "y")`. This reuses `UiNode.icon` (`"drag"`, `"drag-x"`, or `"drag-y"`) with no protocol changes. Leave `action.text_arg` empty and identify the item with `action.name` and `action.int_arg`.
+   - **Short click** (pointer travel below 4 points): dispatches once on release with `"<x>,<y>"`, which `editor.draw_gesture` decodes as `phase: "click"`.
+   - **Drag lifecycle** (pointer travel of at least 4 points): dispatches `"start,<x>,<y>,<start_x>,<start_y>"`, deduplicated `"move,<x>,<y>,<start_x>,<start_y>"` only when the rounded viewBox position changes, and `"end,<x>,<y>,<start_x>,<start_y>"` on release.
+   - **Cancellation** (`Escape` or pointer loss during an active drag): dispatches `"cancel,<start_x>,<start_y>,<start_x>,<start_y>"` so your plugin can restore the pre-drag position.
+   - **Axis locking**: `"drag-x"` locks `y` to `start_y` (`dy == 0`) and `"drag-y"` locks `x` to `start_x` (`dx == 0`).
+   - **Decoding in Morrow**: call `editor.draw_gesture(a.text_arg)` to get a `DrawGesture` record with `phase`, `x`, `y`, `start_x`, `start_y`, `dx`, and `dy`.
 
 ## Accessibility and fallback
 
-Keyboard users can focus each interactive shape.
+Keyboard users can focus, activate, and move interactive shapes.
 
 - The outer card publishes role `"figure"` with `text` as its label.
-- The painted surface publishes role `"img"` with `detail` as its description. When `detail` is empty, Zeile generates a fallback summary listing the viewBox size, shape count, interactive count, and primitive labels.
-- Every primitive with an `action` gets a keyboard-focusable `"button"` target. It carries `text` as its label, optional `detail` as its description, and a visible focus ring.
+- The painted surface publishes role `"img"` with `detail` as its description. When `detail` is empty, Zeile generates a fallback summary listing the viewBox size, shape count, interactive count, drag support, and primitive labels.
+- Every visible primitive with an `action` gets a keyboard-focusable `"button"` target clipped to the viewport. It carries `text` as its label, optional `detail` (or a drag-key hint) as its description, and a visible focus ring.
+- Focused interactive targets activate with `Enter` or `Space`. Focused draggable targets also accept arrow keys (4 viewBox units per step), `Shift+Arrow` and `PageUp`/`PageDown` (16 units), and `Home`/`End` (axis bounds). Each move dispatches `"step,<x>,<y>,<start_x>,<start_y>"` from the target's anchor point, and stops dispatching once clamped at the edge.
 - `DrawText` nodes render as real Rune text elements so labels remain crisp at any DPI and readable in the accessibility tree.
 - Populate `PluginView.lines` with a text version of your panel. For example, bind a key to `open_plugin_buffer:drawing` to open the chart as text.
 

@@ -468,6 +468,16 @@ pub enum UiCommand {
     /// Start-page quick actions.
     NewNote,
     StartTour,
+    MakeZeileYours,
+    /// Inspect mode picked an element: `target` is a replaceable surface id (`start`,
+    /// `git`, `outline`, ...) where one fits, a layout region (`toolbar`, `status`, `tabs`,
+    /// `breadcrumb`, `sidebar`, `editor`, ...) otherwise, or `plugin:<name>` for a plugin's
+    /// own control. `node` is the plugin node id, or the picked element's layout key.
+    /// `docs/inspect.md` lists every target.
+    InspectElement {
+        target: String,
+        node: String,
+    },
     CloseStartPage,
     /// An action in the Git Workbench.
     Git(GitWorkbenchCmd),

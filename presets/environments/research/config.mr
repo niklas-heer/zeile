@@ -1,0 +1,31 @@
+import editor
+import shared.research_keys as keys
+
+/// Research: notes, links and tasks for reading and synthesis.
+///
+/// Emacs keys with a `C-c` research prefix from a shared module, a light reading theme,
+/// rich Markdown, the knowledge graph, the Org agenda, and `task_board` for the checklist
+/// in the open note. The file tree sits on the left.
+
+pub pure fn config() -> editor.EditorConfig {
+    editor.EditorConfig(
+        theme: "flexoki-light",
+        keymap: "emacs",
+        font_size: 15,
+        line_height_pct: 160,
+        markdown_live_conceal: true,
+        plugins: [
+            "outline", "files", "projects", "vault_graph", "org_mode", "wrapped",
+            "plugin_manager", "editing", "buffers", "task_board",
+        ],
+        keybindings: keys.bindings(),
+        layout: editor.EditorLayout(
+            toolbar: editor.BarPosition::Top,
+            status: editor.BarPosition::Bottom,
+            tabs: editor.BarPosition::Top,
+            sidebar: editor.SidebarSide::Left,
+            sidebar_width: 300,
+            sidebar_panel: "files",
+        ),
+    )
+}

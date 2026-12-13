@@ -141,7 +141,7 @@ pub fn render_config_mr(cfg: &EditorConfig) -> String {
     if cfg.layout != EditorLayout::default() {
         section(
             &mut out,
-            "Window layout: bar positions, the sidebar edge and width, a panel mounted at startup",
+            "Window layout: bar positions, where the sidebar docks and its size, a panel mounted at startup",
         );
         render_layout(&mut out, &cfg.layout);
     }
@@ -263,6 +263,9 @@ fn render_layout(out: &mut String, layout: &EditorLayout) {
     }
     if layout.sidebar_panel != defaults.sidebar_panel {
         fields.push(("sidebar_panel", string_literal(&layout.sidebar_panel)));
+    }
+    if layout.sidebar_height != defaults.sidebar_height {
+        fields.push(("sidebar_height", layout.sidebar_height.to_string()));
     }
     out.push_str("        layout: editor.EditorLayout(\n");
     for (field, value) in fields {
@@ -507,10 +510,11 @@ mod tests {
                 status: crate::abi::BarPosition::Top,
                 tabs: crate::abi::BarPosition::Hidden,
                 breadcrumb: false,
-                sidebar: crate::abi::SidebarSide::Left,
+                sidebar: crate::abi::SidebarSide::Floating,
                 sidebar_width: 400,
                 rail_switcher: false,
                 sidebar_panel: "outline".to_owned(),
+                sidebar_height: 300,
             },
             ..EditorConfig::default()
         };
@@ -599,6 +603,26 @@ mod tests {
                       editor.EditorConfig(layout: editor.EditorLayout(sidebar_width: 90))\n}\n";
         let err = eval_config(narrow).expect_err("refined width").to_string();
         assert!(err.contains("sidebar_width"), "{err}");
+        let low = "import editor\n\npub pure fn config() -> editor.EditorConfig {\n    \
+                   editor.EditorConfig(layout: editor.EditorLayout(sidebar_height: 50))\n}\n";
+        let err = eval_config(low).expect_err("refined height").to_string();
+        assert!(err.contains("sidebar_height"), "{err}");
+    }
+
+    #[test]
+    fn every_dock_side_loads_from_a_hand_written_layout() {
+        use crate::abi::SidebarSide;
+        for side in SidebarSide::ALL {
+            let source = format!(
+                "import editor\n\npub pure fn config() -> editor.EditorConfig {{\n    \
+                 editor.EditorConfig(layout: editor.EditorLayout(sidebar: \
+                 editor.SidebarSide::{}, sidebar_height: 400))\n}}\n",
+                side.name()
+            );
+            let config = eval_config(&source).expect("loads");
+            assert_eq!(config.layout.sidebar, *side);
+            assert_eq!(config.layout.sidebar_height, 400);
+        }
     }
 
     #[test]

@@ -317,7 +317,8 @@ fn capability_table_covers_every_interface_extern() {
         .collect();
     let described: BTreeSet<String> = EDITOR_EXTERNS.iter().map(|c| c.name.to_owned()).collect();
     assert_eq!(declared, described);
-    assert_eq!(declared.len(), 54);
+    assert_eq!(declared.len(), 56);
+    assert!(declared.contains("editor.syntax_query"));
 }
 
 #[test]
@@ -1598,7 +1599,7 @@ fn storage_externs_are_appended_last_and_split_reads_from_writes() {
         .collect();
     assert_eq!(declared[50], "line_ending");
     assert_eq!(
-        declared[51..],
+        declared[51..54],
         ["storage_get", "storage_set", "storage_remove"]
     );
     let signatures: Vec<&str> = EDITOR_INTERFACE_MR
@@ -1648,6 +1649,79 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.stora
             .join("\n")
             .contains("Save data: can save values for this project (editor.storage_set)")
     );
+}
+
+#[test]
+fn signal_extern_keeps_its_position_and_subscriptions_validate() {
+    // ABI v1 stays backward-compatible: `emit_signal` comes after every extern that was
+    // there before.
+    let declared: Vec<&str> = EDITOR_INTERFACE_MR
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("pub extern fn "))
+        .map(|rest| rest.split('(').next().unwrap_or_default())
+        .collect();
+    assert_eq!(declared[53], "storage_remove");
+    // Later appends (such as `syntax_query`) may follow it.
+    assert_eq!(declared[54], "emit_signal");
+    assert_eq!(declared[55], "syntax_query");
+    let signatures: Vec<&str> = EDITOR_INTERFACE_MR
+        .lines()
+        .filter(|l| l.starts_with("pub extern fn emit_signal"))
+        .collect();
+    assert_eq!(
+        signatures,
+        ["pub extern fn emit_signal(topic: String, payload_json: String) -> Bool"]
+    );
+    // Emitting fans out to other plugins, so it is write-gated and approval names it.
+    let cap = EDITOR_EXTERNS
+        .iter()
+        .find(|c| c.name == "editor.emit_signal")
+        .unwrap();
+    assert_eq!(cap.kind, CapabilityKind::SignalPlugins);
+    assert!(cap.kind.is_write());
+
+    // Topics are short plain names on both sides of the exchange.
+    for ok in ["build.done", "vault_graph", "a", "0-9._x"] {
+        assert!(zeile_protocol::is_valid_signal_topic(ok), "{ok}");
+    }
+    for bad in ["", " ", "a topic", "a/b", "a\0b", &"x".repeat(65)] {
+        assert!(!zeile_protocol::is_valid_signal_topic(bad), "{bad:?}");
+    }
+
+    // A subscribing plugin declares its topics through the pure `extensions()` export.
+    let source = r#"
+import editor
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(signals: ["build.done": "on_build"])
+}
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    match ev {
+        editor.Event::Action(a) => {
+            if a.name == "on_build" { editor.StateEnvelope(json: a.text_arg) } else { state }
+        },
+        _ => state,
+    }
+}
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(title: state.json)
+}
+"#;
+    let module = compile_plugin(source, false).expect("compiles");
+    assert_eq!(
+        module.extensions.signals,
+        std::collections::BTreeMap::from([("build.done".to_owned(), "on_build".to_owned())])
+    );
+    // Subscribing alone needs no capability: the receiver stays pure.
+    let all = CapabilitySummary::for_exports(&module.program, PLUGIN_EXPORTS);
+    assert!(all.is_pure());
+
+    // Invalid topics and actions are refused when the plugin compiles.
+    let invalid = source.replace("\"build.done\": \"on_build\"", "\"a topic\": \"on_build\"");
+    assert!(matches!(
+        compile_plugin(&invalid, false),
+        Err(ProtocolError::Eval(msg)) if msg.contains("signal subscriptions")
+    ));
 }
 
 #[test]

@@ -1,0 +1,7 @@
+name = "worklog"
+kind = "plugin"
+version = "0.1.0"
+entry = "src/worklog.mr"
+description = "An interactive project timeline and log view over the plain-text worklog you are editing"
+author = "Niklas Heer"
+repository = "https://github.com/niklas-heer/zeile"

@@ -1340,6 +1340,58 @@ pub struct SourceView {
 }
 record_codec!(SourceView, "editor.SourceView", [0 => buffer_id, 1 => revision, 2 => highlights, 3 => blocks]);
 
+/// A completion candidate from a language plugin (`editor.CompletionItem`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CompletionItem {
+    pub label: String,
+    /// Replacement text; empty means `label`.
+    pub insert: String,
+    pub detail: String,
+    pub kind: String,
+}
+record_codec!(CompletionItem, "editor.CompletionItem", [0 => label, 1 => insert, 2 => detail, 3 => kind]);
+
+impl CompletionItem {
+    /// The text that replaces the identifier before the caret.
+    pub fn insert_text(&self) -> &str {
+        if self.insert.is_empty() {
+            &self.label
+        } else {
+            &self.insert
+        }
+    }
+}
+
+/// A plugin diagnostic over one source line (`editor.SourceDiagnostic`). `start` and `end`
+/// are line-local UTF-8 bytes; `end == -1` runs to the end of the line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceDiagnostic {
+    pub line: usize,
+    pub message: String,
+    pub severity: String,
+    pub start: usize,
+    pub end: i64,
+}
+record_codec!(SourceDiagnostic, "editor.SourceDiagnostic", [0 => line, 1 => message, 2 => severity, 3 => start, 4 => end]);
+
+/// Revision-tagged language intelligence from a plugin's `view` (`editor.LanguageTools`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LanguageTools {
+    pub buffer_id: i64,
+    pub revision: i64,
+    pub completions: Vec<CompletionItem>,
+    pub diagnostics: Vec<SourceDiagnostic>,
+    pub symbols: Vec<SymbolInfo>,
+}
+record_codec!(LanguageTools, "editor.LanguageTools", [0 => buffer_id, 1 => revision, 2 => completions, 3 => diagnostics, 4 => symbols]);
+
+/// At most this many completion items per view.
+pub const MAX_COMPLETIONS: usize = 512;
+/// At most this many diagnostics per view.
+pub const MAX_SOURCE_DIAGNOSTICS: usize = 1024;
+/// At most this many symbols per view.
+pub const MAX_SOURCE_SYMBOLS: usize = 4096;
+
 /// Static registrations from the optional, pure `extensions()` export.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Extensions {
@@ -1352,8 +1404,29 @@ pub struct Extensions {
     pub prompts: BTreeMap<String, TextPrompt>,
     #[serde(default)]
     pub language: Option<Language>,
+    /// Signal topics this plugin agrees to receive, mapped to its own actions
+    /// (`editor.emit_signal` on the sending side).
+    #[serde(default)]
+    pub signals: BTreeMap<String, String>,
 }
-record_codec!(Extensions, "editor.Extensions", [0 => commands, 1 => hooks, 2 => mode, 3 => mode_keys, 4 => live, 5 => prompts, 6 => language]);
+record_codec!(Extensions, "editor.Extensions", [0 => commands, 1 => hooks, 2 => mode, 3 => mode_keys, 4 => live, 5 => prompts, 6 => language, 7 => signals]);
+
+/// Longest `editor.emit_signal` topic in bytes.
+pub const MAX_SIGNAL_TOPIC_BYTES: usize = 64;
+
+/// Most signal topics one plugin may subscribe to through `Extensions.signals`.
+pub const MAX_SIGNAL_SUBSCRIPTIONS: usize = 16;
+
+/// Whether `topic` may name a plugin signal: 1 to [`MAX_SIGNAL_TOPIC_BYTES`] bytes of
+/// ASCII letters, digits, `.`, `_`, and `-`. The same rule gates emitting
+/// (`editor.emit_signal`) and subscribing (`Extensions.signals`).
+pub fn is_valid_signal_topic(topic: &str) -> bool {
+    !topic.is_empty()
+        && topic.len() <= MAX_SIGNAL_TOPIC_BYTES
+        && topic
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
 
 /// One leaf shown on a native editor surface, scoped by the host to its owner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1376,12 +1449,14 @@ pub struct PluginView {
     pub surfaces: Vec<Surface>,
     #[serde(default)]
     pub source: Option<SourceView>,
+    #[serde(default)]
+    pub language_tools: Option<LanguageTools>,
 }
 
 record_codec!(
     PluginView,
     type_names::PLUGIN_VIEW,
-    [0 => title, 1 => mode_name, 2 => lines, 3 => panel, 4 => keys, 5 => surfaces, 6 => source]
+    [0 => title, 1 => mode_name, 2 => lines, 3 => panel, 4 => keys, 5 => surfaces, 6 => source, 7 => language_tools]
 );
 
 /// Opaque versioned plugin state (`editor.StateEnvelope`).
@@ -1519,7 +1594,8 @@ impl BarPosition {
     }
 }
 
-/// The window edge the sidebar rail docks to (`editor.SidebarSide`).
+/// Where the sidebar rail docks (`editor.SidebarSide`): a window edge, or a floating
+/// panel over the panes. New variants go last so older configs keep their meaning.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
 )]
@@ -1527,15 +1603,48 @@ pub enum SidebarSide {
     #[default]
     Right,
     Left,
+    /// A full-width strip between the top chrome and the panes.
+    Top,
+    /// A full-width strip between the panes and the bottom chrome.
+    Bottom,
+    /// A movable panel that floats over the panes.
+    Floating,
 }
 
-unit_enum!(SidebarSide, type_names::SIDEBAR_SIDE, [Right, Left]);
+unit_enum!(
+    SidebarSide,
+    type_names::SIDEBAR_SIDE,
+    [Right, Left, Top, Bottom, Floating]
+);
+
+impl SidebarSide {
+    /// Docked to the left or right edge: a column as tall as the panes.
+    pub const fn is_vertical(self) -> bool {
+        matches!(self, Self::Right | Self::Left)
+    }
+
+    /// Docked to the top or bottom edge: a strip as wide as the window.
+    pub const fn is_horizontal(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
+
+    /// Floating over the panes instead of taking space from them.
+    pub const fn is_floating(self) -> bool {
+        matches!(self, Self::Floating)
+    }
+}
 
 /// Narrowest and widest sidebar rail in logical pixels (`editor.SidebarWidth`).
 pub const MIN_SIDEBAR_WIDTH: u32 = 220;
 pub const MAX_SIDEBAR_WIDTH: u32 = 560;
 /// The default sidebar rail width in logical pixels.
 pub const DEFAULT_SIDEBAR_WIDTH: u32 = 316;
+/// Lowest and tallest top or bottom strip, and floating panel, in logical pixels
+/// (`editor.SidebarHeight`).
+pub const MIN_SIDEBAR_HEIGHT: u32 = 120;
+pub const MAX_SIDEBAR_HEIGHT: u32 = 720;
+/// The default strip and floating panel height in logical pixels.
+pub const DEFAULT_SIDEBAR_HEIGHT: u32 = 260;
 
 /// How the editor arranges its chrome (`editor.EditorLayout`). [`Default`] matches the
 /// Morrow field defaults, which reproduce the classic arrangement: toolbar on top, status
@@ -1561,6 +1670,9 @@ pub struct EditorLayout {
     pub rail_switcher: bool,
     /// A plugin whose `view` panel mounts in the rail at startup; empty for none.
     pub sidebar_panel: String,
+    /// Height in logical pixels of a `Top` or `Bottom` strip and of a `Floating` panel;
+    /// read it through [`Self::clamped_sidebar_height`]. Left and right rails ignore it.
+    pub sidebar_height: u32,
 }
 
 record_codec!(
@@ -1575,6 +1687,7 @@ record_codec!(
         5 => sidebar_width,
         6 => rail_switcher,
         7 => sidebar_panel,
+        8 => sidebar_height,
     ]
 );
 
@@ -1589,6 +1702,7 @@ impl Default for EditorLayout {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             rail_switcher: true,
             sidebar_panel: String::new(),
+            sidebar_height: DEFAULT_SIDEBAR_HEIGHT,
         }
     }
 }
@@ -1600,6 +1714,15 @@ impl EditorLayout {
         exact_f32(
             self.sidebar_width
                 .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH),
+        )
+    }
+
+    /// Strip and floating panel height in logical pixels, clamped to
+    /// [`MIN_SIDEBAR_HEIGHT`]`..=`[`MAX_SIDEBAR_HEIGHT`].
+    pub fn clamped_sidebar_height(&self) -> f32 {
+        exact_f32(
+            self.sidebar_height
+                .clamp(MIN_SIDEBAR_HEIGHT, MAX_SIDEBAR_HEIGHT),
         )
     }
 
@@ -1935,6 +2058,7 @@ pub struct SymbolInfo {
     /// Nesting depth, 0 for top level.
     pub depth: usize,
 }
+record_codec!(SymbolInfo, "editor.SymbolInfo", [0 => name, 1 => kind, 2 => line, 3 => depth]);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

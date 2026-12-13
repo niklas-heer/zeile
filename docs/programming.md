@@ -4,6 +4,14 @@ Turn a Markdown checklist into a board, make a command that edits all your selec
 
 Start with [Zeile 0.10.0](https://zeile.nheer.com/docs/#installing). These examples use the default Helix keymap. If you extracted a command-line archive, run `./zeile` in that directory wherever the guide says `zeile`.
 
+## Try the development build
+
+Build the current checkout with `cargo build --release --locked -p zeile-app`. Run `target/release/zeile` and choose **Make Zeile yours** to [edit the buffer switcher](workshop.md).
+
+- [Inspect a control](inspect.md), [move a panel](layout.md) or [try a complete setup](environments.md).
+- [Turn text into an interactive document](documents.md) or [connect two plugins](events.md).
+- [Use the syntax tree](syntax-queries.md), [add completions](language-tools.md) or [configure a language server](languages.md).
+
 ## Try a plugin without installing it
 
 ```sh
@@ -26,6 +34,7 @@ The preview runs `init`, `update` and `view` in a sandbox. It sees one pane with
 - Run `zeile --scene structural` and press `+` to expand a selection. The [motions guide](motions.md) explains how to write your own text objects.
 - Run `zeile --scene drawing` and choose **Sketch** to plot points. [Drawings](drawing.md) work in panels and source blocks.
 - Run `zeile --scene layout` to try [bottom tabs and a left sidebar](layout.md).
+- Install [the packing list example](../examples/language_tools/) to [add completions, diagnostics and symbols](language-tools.md) to your own file type.
 
 Reuse functions through [shared modules](modules.md). To find examples in a checkout, run `zeile plugin catalog examples`. The [sharing guide](sharing.md) covers testing, packing and installing an offline bundle.
 

@@ -687,6 +687,15 @@ impl PreviewSession {
         self.view = None;
     }
 
+    /// Rewind a local draft checkpoint. The host has restored exactly the
+    /// checkpoint's source, so running a migration again would corrupt state.
+    pub fn rewind(&mut self, checkpoint: Option<&StateEnvelope>) {
+        self.reset();
+        if let Some(state) = checkpoint {
+            self.state = state.clone();
+        }
+    }
+
     /// Continue from `previous`, the state of the session this one replaces, the way a hot
     /// reload would: through `migrate(previous)` when the source exports it, unchanged
     /// otherwise. On failure the state stays as it was.

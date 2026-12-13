@@ -102,8 +102,12 @@ impl Default for ConfigManager {
     }
 }
 
-/// `$XDG_CONFIG_HOME/zeile/config.mr`, else `$HOME/.config/zeile/config.mr`.
+/// `$XDG_CONFIG_HOME/zeile/config.mr`, else `$HOME/.config/zeile/config.mr`. Inside an
+/// isolated environment (`zeile env launch`), its own `config/config.mr`.
 pub fn default_config_path() -> Option<PathBuf> {
+    if let Some(dir) = zeile_protocol::environment_config_dir() {
+        return Some(dir.join("config.mr"));
+    }
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)

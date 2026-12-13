@@ -185,9 +185,7 @@ impl Controller {
     /// `impl Editor › fn save`. Empty without symbols or above the first one.
     pub(crate) fn active_symbol(&self) -> String {
         let id = self.ws.active_buffer_id();
-        let Some(symbols) = self.symbols.get(&id) else {
-            return String::new();
-        };
+        let symbols = self.buffer_symbols(id);
         let line = self.cursor_line(id);
         let Some(at) = symbols.iter().rposition(|s| s.line <= line) else {
             return String::new();

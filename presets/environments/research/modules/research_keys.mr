@@ -1,0 +1,15 @@
+/// Research key bindings, shared by `config.mr` with `import shared.research_keys`.
+///
+/// Everything sits under the Emacs `C-c` user prefix, so typing stays untouched.
+
+pub pure fn bindings() -> Map<String, String> {
+    [
+        "C-c f": "file_picker",
+        "C-c s": "global_search",
+        "C-c o": "plugin.outline",
+        "C-c g": "plugin.vault_graph",
+        "C-c a": "plugin.org_mode",
+        "C-c b": "plugin.task_board",
+        "C-c p": "command_palette",
+    ]
+}

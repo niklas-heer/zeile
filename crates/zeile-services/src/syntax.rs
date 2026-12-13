@@ -18,7 +18,11 @@ use zeile_core::{
     BufferId, ByteOffset, DocumentText, LanguageId, LineIdx, Revision, TreeSitterEdit,
 };
 
+mod query;
 mod snippet;
+pub use query::{
+    SyntaxNodeFacts, SyntaxSelect, SyntaxSelection, SyntaxTreeSnapshot, SyntaxTrees, SyntaxWalk,
+};
 pub(crate) use snippet::SnippetSource;
 
 pub use snippet::{

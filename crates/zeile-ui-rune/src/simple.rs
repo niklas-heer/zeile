@@ -10,7 +10,8 @@ use zeile_core::{
 };
 use zeile_display::BufferDecorations;
 use zeile_protocol::{
-    EditorConfig, FONT_FAMILY_AUTO, SettingValue, UiDocument, UiToast, render_config_mr,
+    EditorConfig, EditorLayout, FONT_FAMILY_AUTO, SettingValue, UiDocument, UiToast,
+    render_config_mr,
 };
 
 use crate::agent_studio::{AgentStudioCmd, AgentStudioView};
@@ -44,6 +45,7 @@ pub struct SimpleHost {
     zen: bool,
     minimal: bool,
     compact: bool,
+    layout: EditorLayout,
     active_symbol: String,
     terminal: Option<TerminalDrawer>,
     agent: Option<AgentFollowBanner>,
@@ -156,6 +158,12 @@ impl SimpleHost {
     /// Turns compact chrome on or off.
     pub fn set_compact_chrome(&mut self, compact: bool) {
         self.compact = compact;
+        self.version += 1;
+    }
+
+    /// Sets the window layout: bar positions and where the sidebar docks.
+    pub fn set_layout(&mut self, layout: EditorLayout) {
+        self.layout = layout;
         self.version += 1;
     }
 
@@ -645,6 +653,7 @@ impl EditorHost for SimpleHost {
             zen_mode: self.zen,
             minimal_mode: self.minimal,
             compact_chrome: self.compact,
+            layout: self.layout.clone(),
             zen_width: 760.0,
             terminal_visible: self.terminal.as_ref().is_some_and(|t| t.visible),
             agent_following: self.agent.as_ref().is_some_and(|a| a.active),

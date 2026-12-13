@@ -8,6 +8,7 @@
 //! - [`supervisor`]: plugin lifecycle, hot reload, and event/key/work dispatch.
 //! - [`config`]: pure `config.mr` evaluation with last-known-good fallback.
 //! - [`themes`]: pure standalone theme files (`~/.config/zeile/themes/*.mr`).
+//! - [`playground`]: pure expression evaluation, `editor` API discovery, and node-id jumps.
 //! - [`profiling`]: deterministic profiles, hotspots, and flame graphs of plugin runs.
 //! - [`regression`]: regression replays of recorded runs against changed programs.
 //! - [`impact`]: behavioral and permission impact of candidate reloads.
@@ -23,6 +24,7 @@ pub mod bridge;
 pub mod capabilities;
 pub mod config;
 pub mod impact;
+pub mod playground;
 pub mod profiling;
 pub mod regression;
 pub mod runner;
@@ -32,6 +34,7 @@ pub mod themes;
 pub mod time_travel;
 pub mod verify;
 
+pub use bridge::SyntaxReader;
 pub use bridge::{
     AGENT_CONTROL_ACTIONS, BufferReadView, EMPTY_AGENT_ACTIVITY_JSON, EMPTY_AGENT_PROVIDERS_JSON,
     EMPTY_AGENT_THREADS_JSON, EMPTY_DIR_LISTING_JSON, EMPTY_FORGE_LIST_JSON,

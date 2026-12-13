@@ -1,0 +1,325 @@
+/// Syntax select: grow, shrink, and step selections along the syntax tree.
+///
+/// Every command reads the selections once, asks `editor.syntax_query` one question per
+/// selection, and sets the new selections in one write. Questions name the revision the
+/// selections came from, so a command never acts on offsets from older text: while the
+/// tree catches up with an edit, Zeile answers `stale` and the command changes nothing.
+/// Files without a Tree-sitter grammar (Markdown, plain text) answer `no_tree`.
+import editor
+
+/// Selections one command handles. Each costs one of the run's 64 syntax queries.
+const MAX_SELECTIONS = 16
+
+record Command {
+    name: String,
+    label: String,
+    key: String,
+}
+
+pure fn commands() -> List<Command> {
+    [
+        Command(name: "node.grow", label: "Grow to the enclosing node", key: "A-o"),
+        Command(name: "node.shrink", label: "Shrink to the first child", key: "A-i"),
+        Command(name: "node.next", label: "Select the next sibling", key: "A-n"),
+        Command(name: "node.prev", label: "Select the previous sibling", key: "A-p"),
+        Command(name: "node.function", label: "Select the enclosing function", key: "A-f"),
+    ]
+}
+
+/// Function-like node kinds of the bundled grammars.
+pure fn function_kinds() -> List<String> {
+    [
+        "function_item",
+        "closure_expression",
+        "function_definition",
+        "function_declaration",
+        "method_declaration",
+        "method_definition",
+        "function_expression",
+        "arrow_function",
+    ]
+}
+
+pub pure fn extensions() -> editor.Extensions {
+    let mut labels: Map<String, String> = [:]
+    for c in commands() {
+        labels.insert(c.name, c.label)
+    }
+    editor.Extensions(commands: labels)
+}
+
+pub pure fn init() -> editor.StateEnvelope ensures result.version == 1 {
+    editor.StateEnvelope(version: 1, json: "{}")
+}
+
+/// The question command `name` asks about selection `r` of text at `revision`.
+pure fn query_for(name: String, revision: Int, r: editor.SelectionInfo) -> editor.SyntaxQuery {
+    let base = editor.SyntaxQuery(start_byte: r.start, end_byte: r.end, revision: revision)
+    if name == "node.grow" {
+        editor.SyntaxQuery(..base, op: "enclosing")
+    } else if name == "node.shrink" {
+        editor.SyntaxQuery(..base, op: "children")
+    } else if name == "node.next" {
+        editor.SyntaxQuery(..base, op: "next_sibling")
+    } else if name == "node.prev" {
+        editor.SyntaxQuery(..base, op: "prev_sibling")
+    } else {
+        editor.SyntaxQuery(..base, op: "enclosing", kinds: function_kinds())
+    }
+}
+
+/// What the status line says when no selection moved.
+pure fn nothing(name: String) -> String {
+    if name == "node.grow" {
+        "Already at the whole file"
+    } else if name == "node.shrink" {
+        "No smaller node inside"
+    } else if name == "node.next" {
+        "No next sibling"
+    } else if name == "node.prev" {
+        "No previous sibling"
+    } else {
+        "Not inside a function"
+    }
+}
+
+/// Plain words for a refused query.
+pure fn explain(error: String) -> String {
+    if error.strip_prefix("no_tree").is_some() {
+        "This file has no syntax tree"
+    } else if error.strip_prefix("stale").is_some() {
+        "The syntax tree is catching up with your edit; try again"
+    } else {
+        "Syntax query failed: " + error
+    }
+}
+
+/// `"call_expression · value"`: the node kind and its field in the parent.
+pure fn describe(node: editor.SyntaxNode) -> String {
+    if node.field.is_empty() { node.kind } else { node.kind + " · " + node.field }
+}
+
+/// Run command `name` and say what happened.
+fn run(name: String) -> String uses [
+    editor.selections_json,
+    editor.set_selections,
+    editor.syntax_query,
+] {
+    let Ok(info) = editor.selections() else {
+        return "Cannot read the selections"
+    }
+    if info.ranges.len() > MAX_SELECTIONS {
+        return "Syntax select handles up to 16 selections"
+    }
+    let mut ranges: List<editor.SelectionSpec> = []
+    let mut last = ""
+    for r in info.ranges {
+        match editor.syntax_node(query_for(name, info.revision, r)) {
+            Ok(Some(node)) => {
+                ranges.push(editor.node_selection(node))
+                last = describe(node)
+            },
+            Ok(None) => {
+                ranges.push(editor.spec_of(r))
+            },
+            Err(e) => {
+                return explain(e)
+            },
+        }
+    }
+    if last.is_empty() {
+        return nothing(name)
+    }
+    let change = editor.SelectionChange(buffer_id: info.buffer_id, ranges: ranges, primary: info.primary)
+    if !editor.select(change) {
+        return "Zeile refused the new selections"
+    }
+    last
+}
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+    editor.selections_json,
+    editor.set_selections,
+    editor.set_status,
+    editor.syntax_query,
+] {
+    let editor.Event::Action(a) = ev else {
+        return state
+    }
+    if !commands().any(|c| c.name == a.name) {
+        return state
+    }
+    let _ = editor.set_status(run(a.name))
+    state
+}
+
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView
+    ensures !result.title.is_empty()
+{
+    let mut lines = [editor.GenLine(text: "Syntax select")]
+    let mut keys: Map<String, editor.Action> = [:]
+    for c in commands() {
+        let action = editor.Action(name: c.name)
+        lines.push(editor.GenLine(text: "  " + c.key + "  " + c.label, depth: 1, action: Some(action)))
+        keys.insert(c.key, action)
+    }
+    editor.PluginView(title: "Syntax select", lines: lines, keys: keys)
+}
+
+// ---------------------------------------------------------------------------------------
+// Tests. Every editor call is mocked; the answers have the shape Zeile sends.
+// ---------------------------------------------------------------------------------------
+
+pure fn node(kind: String, field: String, start: Int, end: Int) -> editor.SyntaxNode {
+    editor.SyntaxNode(
+        kind: kind,
+        named: true,
+        field: field,
+        start_byte: start,
+        end_byte: end,
+        start_line: 0,
+        start_col: start,
+        end_line: 0,
+        end_col: end,
+        depth: 2,
+        index: 0,
+        child_count: 0,
+        has_error: false,
+        text: "",
+        text_truncated: false,
+    )
+}
+
+pure fn answer(status: String, nodes: List<editor.SyntaxNode>) -> String {
+    editor.SyntaxQueryResult(
+        status: status,
+        error: "",
+        buffer_id: 3,
+        revision: 7,
+        language: "rust",
+        anchor: None,
+        nodes: nodes,
+        truncated: false,
+    ).to_json()
+}
+
+pure fn sels(ranges: List<editor.SelectionInfo>) -> String {
+    editor.SelectionsInfo(buffer_id: 3, revision: 7, pane_id: 1, primary: 0, ranges: ranges).to_json()
+}
+
+pure fn span(start: Int, end: Int) -> editor.SelectionInfo {
+    editor.SelectionInfo(anchor: start, head: end, start: start, end: end, cursor: end)
+}
+
+pure fn query_of(json: String) -> editor.SyntaxQuery {
+    let parsed: Result<editor.SyntaxQuery, String> = json.parse_json()
+    match parsed {
+        Ok(q) => q,
+        Err(_) => editor.SyntaxQuery(op: "unparsed", start_byte: -1),
+    }
+}
+
+pure fn change_of(json: String) -> editor.SelectionChange {
+    let parsed: Result<editor.SelectionChange, String> = json.parse_json()
+    match parsed {
+        Ok(c) => c,
+        Err(_) => editor.SelectionChange(buffer_id: -1, ranges: []),
+    }
+}
+
+pure fn act(name: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name: name))
+}
+
+test "every command has a palette label and a key in the panel" {
+    let ext = extensions()
+    assert_eq(ext.commands.len(), commands().len())
+    assert_eq(ext.commands.get("node.grow"), Some("Grow to the enclosing node"))
+    let v = view(init())
+    assert_eq(v.keys.get("A-o"), Some(editor.Action(name: "node.grow")))
+    assert_eq(v.lines.len(), commands().len() + 1)
+}
+
+test "each command asks the matching question about each selection at its revision" {
+    let r = span(4, 9)
+    assert_eq(query_for("node.grow", 7, r).op, "enclosing")
+    assert_eq(query_for("node.shrink", 7, r).op, "children")
+    assert_eq(query_for("node.next", 7, r).op, "next_sibling")
+    assert_eq(query_for("node.prev", 7, r).op, "prev_sibling")
+    let f = query_for("node.function", 7, r)
+    assert_eq(f.op, "enclosing")
+    assert(f.kinds.contains("function_item") && f.kinds.contains("function_definition"))
+    assert_eq([f.start_byte, f.end_byte, f.revision], [4, 9, 7])
+}
+
+test "grow selects the enclosing node of every selection in one write" {
+    mock editor.selections_json = || sels([span(4, 5), span(20, 20)])
+    mock editor.syntax_query = |json, call: Int| {
+        let q = query_of(json)
+        assert_eq(q.op, "enclosing")
+        assert_eq(q.limit, 1)
+        assert_eq(q.revision, 7)
+        if call == 0 {
+            assert_eq([q.start_byte, q.end_byte], [4, 5])
+            answer("ok", [node("binary_expression", "value", 4, 9)])
+        } else {
+            answer("ok", [node("arguments", "arguments", 18, 24)])
+        }
+    }
+    mock editor.set_selections = |json| {
+        let c = change_of(json)
+        assert_eq(c.buffer_id, 3)
+        assert_eq(c.ranges, [editor.forward(4, 9), editor.forward(18, 24)])
+        true
+    }
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "arguments · arguments")
+        true
+    }
+    let _ = update(init(), act("node.grow"))
+}
+
+test "a selection without an answer stays where it is" {
+    mock editor.selections_json = || sels([span(0, 3), span(10, 12)])
+    mock editor.syntax_query = |json, call: Int| {
+        if call == 0 { answer("ok", []) } else { answer("ok", [node("identifier", "", 11, 12)]) }
+    }
+    mock editor.set_selections = |json| {
+        assert_eq(change_of(json).ranges, [editor.forward(0, 3), editor.forward(11, 12)])
+        true
+    }
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "identifier")
+        true
+    }
+    let _ = update(init(), act("node.next"))
+}
+
+test "plain words for refused queries" {
+    assert_eq(explain("no_tree"), "This file has no syntax tree")
+    assert_eq(explain("stale: the syntax tree is at revision 6"), "The syntax tree is catching up with your edit; try again")
+    assert_eq(explain("invalid: bad op"), "Syntax query failed: invalid: bad op")
+}
+
+test "no answer at all or a stale tree changes nothing and says why" {
+    mock editor.selections_json = || sels([span(0, 0)])
+    mock editor.syntax_query = |json, call: Int| {
+        if call == 0 { answer("ok", []) } else { answer("stale", []) }
+    }
+    mock editor.set_status = |msg, call: Int| {
+        if call == 0 {
+            assert_eq(msg, "Not inside a function")
+        } else {
+            assert_eq(msg, "The syntax tree is catching up with your edit; try again")
+        }
+        true
+    }
+    let _ = update(init(), act("node.function"))
+    let _ = update(init(), act("node.grow"))
+}
+
+test "other events and unknown actions leave the editor alone" {
+    let env = init()
+    assert_eq(update(env, act("node.unknown")), env)
+    assert_eq(update(env, editor.Event::Key("x")), env)
+}

@@ -300,6 +300,73 @@ pub fn find_on_path(name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+/// The most arguments a user-configured language server may take.
+pub const MAX_SERVER_ARGS: usize = 32;
+
+/// The longest single argument a user-configured language server may take, in bytes.
+pub const MAX_SERVER_ARG_LEN: usize = 4096;
+
+/// Checks that `path` names an executable Zeile may start directly as a language
+/// server: an absolute path (no `PATH` lookup, no shell) to a regular file that is
+/// executable and, on Unix, not writable by group or others. Symlinks are followed,
+/// so the check applies to the file that would actually run.
+pub fn verify_server_executable(path: &Path) -> Result<(), String> {
+    let shown = path.display();
+    if !path.is_absolute() {
+        return Err(format!("{shown}: command must be an absolute path"));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!("{shown}: command must not contain `..`"));
+    }
+    let meta = std::fs::metadata(path).map_err(|e| format!("{shown}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{shown}: not a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if mode & 0o111 == 0 {
+            return Err(format!("{shown}: not executable"));
+        }
+        if mode & 0o022 != 0 {
+            return Err(format!("{shown}: writable by group or others"));
+        }
+    }
+    Ok(())
+}
+
+impl LspServerConfig {
+    /// A user-configured server: `command` is started directly with `args`, never
+    /// through a shell or a `PATH` lookup. Fails unless [`verify_server_executable`]
+    /// accepts `command` and the arguments stay within [`MAX_SERVER_ARGS`] and
+    /// [`MAX_SERVER_ARG_LEN`] without NUL bytes.
+    pub fn custom(command: &Path, args: &[String], root: &Path) -> Result<Self, String> {
+        verify_server_executable(command)?;
+        if args.len() > MAX_SERVER_ARGS {
+            return Err(format!("more than {MAX_SERVER_ARGS} arguments"));
+        }
+        if let Some(bad) = args
+            .iter()
+            .find(|a| a.len() > MAX_SERVER_ARG_LEN || a.contains('\0'))
+        {
+            let head: String = bad.chars().take(24).collect();
+            return Err(format!("argument `{head}` is too long or contains NUL"));
+        }
+        let command = command
+            .to_str()
+            .ok_or_else(|| format!("{}: command is not UTF-8", command.display()))?;
+        Ok(Self {
+            command: command.to_owned(),
+            args: args.to_vec(),
+            root_uri: path_to_uri(root),
+        })
+    }
+}
+
 /// The default language server for `language`, when its executable is on
 /// `PATH`. `root` is the workspace root.
 #[must_use]
@@ -1052,6 +1119,40 @@ impl Drop for LspClient {
 mod tests {
     use super::*;
     use std::io::{BufReader, Cursor};
+
+    #[cfg(unix)]
+    fn write_exe(dir: &Path, name: &str, mode: u32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, "#!/bin/sh\n").expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_server_requires_a_safe_absolute_executable() {
+        let dir = crate::test_support::TempDir::new("lsp-custom");
+        let good = write_exe(dir.path(), "good-ls", 0o755);
+        let config =
+            LspServerConfig::custom(&good, &["--stdio".to_owned()], dir.path()).expect("accepted");
+        assert_eq!(config.command, good.to_str().unwrap());
+        assert_eq!(config.args, ["--stdio"]);
+        assert!(config.root_uri.starts_with("file://"));
+
+        let err = |p: &Path| LspServerConfig::custom(p, &[], dir.path()).unwrap_err();
+        assert!(err(Path::new("good-ls")).contains("absolute"));
+        assert!(err(&dir.path().join("sub/../good-ls")).contains(".."));
+        assert!(err(&dir.path().join("missing")).contains("missing"));
+        assert!(err(dir.path()).contains("regular file"));
+        assert!(err(&write_exe(dir.path(), "plain", 0o644)).contains("not executable"));
+        assert!(err(&write_exe(dir.path(), "shared", 0o777)).contains("writable"));
+
+        let many = vec![String::new(); MAX_SERVER_ARGS + 1];
+        assert!(LspServerConfig::custom(&good, &many, dir.path()).is_err());
+        let nul = vec!["a\0b".to_owned()];
+        assert!(LspServerConfig::custom(&good, &nul, dir.path()).is_err());
+    }
 
     #[test]
     fn framing_round_trip() {

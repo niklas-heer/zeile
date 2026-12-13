@@ -20,10 +20,64 @@ use crate::theme::Theme;
 const CIRCLE_KAPPA: f32 = 0.552_284_8;
 /// Maximum pointer travel (in logical points) still treated as a click on the canvas.
 const CLICK_SLOP: f32 = 8.0;
+/// Minimum pointer travel (in logical points) before an opt-in draggable target enters
+/// active drag mode (`"start"` / `"move"` / `"end"` / `"cancel"`). Smaller releases remain
+/// ordinary clicks.
+const DRAG_START_SLOP: f32 = 4.0;
 /// Minimum hit-target size (in logical points) for accessible interactive overlays.
 const MIN_HIT_TARGET: f32 = 18.0;
 /// Minimum geometric hit-test slop in viewBox units for thin lines and small dots.
 const MIN_HIT_SLOP_VB: f32 = 6.0;
+/// Standard keyboard nudge step in viewBox units for focused draggable drawing controls.
+const KEY_NUDGE_STEP: i64 = 4;
+/// Coarse keyboard nudge step in viewBox units (`Shift+Arrow`, `PageUp`, `PageDown`).
+const KEY_NUDGE_LARGE_STEP: i64 = 16;
+
+/// Opt-in drag behavior parsed from a drawing node's existing `icon` field (`"drag"`,
+/// `"drag-x"`, or `"drag-y"`). Any other value preserves click-only semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DragMode {
+    None,
+    Free,
+    X,
+    Y,
+}
+
+impl DragMode {
+    pub(crate) fn from_icon(icon: &str) -> Self {
+        match icon {
+            "drag" => Self::Free,
+            "drag-x" => Self::X,
+            "drag-y" => Self::Y,
+            _ => Self::None,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_draggable(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    #[inline]
+    const fn cursor(self) -> Cursor {
+        match self {
+            Self::None => Cursor::Pointer,
+            Self::Free => Cursor::Grab,
+            Self::X => Cursor::ResizeEw,
+            Self::Y => Cursor::ResizeNs,
+        }
+    }
+
+    #[inline]
+    const fn a11y_hint(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Free => Some("Draggable; use arrow keys to move, Shift+Arrow for larger steps"),
+            Self::X => Some("Draggable horizontally; use Left and Right arrows to move"),
+            Self::Y => Some("Draggable vertically; use Up and Down arrows to move"),
+        }
+    }
+}
 
 /// Uniform aspect-fit (`meet`, centered) transform between viewBox units and laid-out canvas
 /// logical points.
@@ -144,6 +198,7 @@ struct CompiledPrimitive {
     color: Color,
     active: bool,
     action: Option<Action>,
+    drag_mode: DragMode,
     fill_alpha: Option<f32>,
     stroke_width: f32,
     dash: Option<f32>,
@@ -157,6 +212,7 @@ pub(crate) struct CompiledDrawing {
     pub display_h: f32,
     pub detail: String,
     pub action: Option<Action>,
+    pub drag_mode: DragMode,
     primitives: Vec<CompiledPrimitive>,
 }
 
@@ -199,6 +255,11 @@ pub(crate) fn compile_drawing(t: &Theme, doc: &UiDocument, idx: usize) -> Compil
         display_h,
         detail: n.detail.clone(),
         action: n.action.clone(),
+        drag_mode: if n.action.is_some() {
+            DragMode::from_icon(&n.icon)
+        } else {
+            DragMode::None
+        },
         primitives,
     }
 }
@@ -334,6 +395,11 @@ fn compile_primitive(t: &Theme, node_idx: usize, n: &UiNode) -> Option<CompiledP
         detail,
         color,
         active: n.active,
+        drag_mode: if n.action.is_some() {
+            DragMode::from_icon(&n.icon)
+        } else {
+            DragMode::None
+        },
         action: n.action.clone(),
         fill_alpha,
         stroke_width,
@@ -354,6 +420,11 @@ pub(crate) fn accessible_summary(drawing: &CompiledDrawing) -> String {
         .iter()
         .filter(|p| p.action.is_some())
         .count();
+    let draggable = drawing
+        .primitives
+        .iter()
+        .filter(|p| p.drag_mode.is_draggable())
+        .count();
     let mut labels: Vec<&str> = Vec::new();
     for p in &drawing.primitives {
         if !p.label.is_empty() && !labels.contains(&p.label.as_str()) {
@@ -371,6 +442,9 @@ pub(crate) fn accessible_summary(drawing: &CompiledDrawing) -> String {
     );
     if interactive > 0 {
         out.push_str(&format!(", {interactive} interactive"));
+    }
+    if drawing.drag_mode.is_draggable() || draggable > 0 {
+        out.push_str(", draggable");
     }
     if !labels.is_empty() {
         out.push_str("; ");
@@ -903,46 +977,209 @@ fn extract_svg_contours(d: &str) -> ExtractedContours {
     }
 }
 
-// --- Geometric hit-testing ---------------------------------------------------------------
+// --- Geometric hit-testing & pointer/keyboard gestures -----------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HitTarget {
+    Canvas,
+    Primitive(usize),
+}
+
+#[inline]
+fn is_valid_viewport(size: [f32; 2]) -> bool {
+    size[0].is_finite() && size[1].is_finite() && size[0] > 0.0 && size[1] > 0.0
+}
+
+#[inline]
+fn is_in_viewport(size: [f32; 2], point: [f32; 2]) -> bool {
+    is_valid_viewport(size)
+        && point[0].is_finite()
+        && point[1].is_finite()
+        && point[0] >= 0.0
+        && point[0] <= size[0]
+        && point[1] >= 0.0
+        && point[1] <= size[1]
+}
+
+fn clip_rect_to_viewport(rect: [f32; 4], viewport: [f32; 2]) -> Option<[f32; 4]> {
+    if !is_valid_viewport(viewport) || !rect.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let x0 = rect[0].clamp(0.0, viewport[0]);
+    let y0 = rect[1].clamp(0.0, viewport[1]);
+    let x1 = (rect[0] + rect[2]).clamp(0.0, viewport[0]);
+    let y1 = (rect[1] + rect[3]).clamp(0.0, viewport[1]);
+    let w = x1 - x0;
+    let h = y1 - y0;
+    (w >= 1.0 && h >= 1.0).then_some([x0, y0, w, h])
+}
+
+/// Computes the exact canvas-space rectangle `[left, top, width, height]` and scaled font size
+/// of a `DrawText` primitive, returning `None` if the label lies completely outside `viewport`.
+fn text_canvas_layout(
+    prim: &CompiledPrimitive,
+    vt: ViewTransform,
+    viewport: [f32; 2],
+) -> Option<([f32; 4], f32)> {
+    let PrimitiveGeom::Text {
+        x, y, align, size, ..
+    } = prim.geom
+    else {
+        return None;
+    };
+    if !is_valid_viewport(viewport) {
+        return None;
+    }
+    let [cx, cy] = vt.to_canvas([x, y]);
+    let font_size = (size * vt.scale.clamp(0.75, 1.35)).clamp(8.5, 36.0);
+    let est_w = (prim.label.chars().count().max(1) as f32 * (font_size * 0.62) + 12.0)
+        .clamp(24.0, viewport[0].max(40.0));
+    let est_h = (font_size * 1.45).max(16.0);
+    let raw_left = match align {
+        DrawTextAlign::Left => cx,
+        DrawTextAlign::Center => cx - est_w * 0.5,
+        DrawTextAlign::Right => cx - est_w,
+    };
+    let raw_top = cy - est_h * 0.5;
+    // Skip labels positioned entirely outside the clipped viewport so off-canvas text never
+    // creates phantom interactive targets inside the frame.
+    if raw_left + est_w <= 0.0
+        || raw_left >= viewport[0]
+        || raw_top + est_h <= 0.0
+        || raw_top >= viewport[1]
+    {
+        return None;
+    }
+    let left = raw_left.clamp(0.0, (viewport[0] - est_w).max(0.0));
+    let top = raw_top.clamp(0.0, (viewport[1] - est_h).max(0.0));
+    Some(([left, top, est_w, est_h], font_size))
+}
+
+#[inline]
+fn clamped_vb_point(vt: ViewTransform, vw: f32, vh: f32, vp_point: [f32; 2]) -> [i64; 2] {
+    let vb = vt.to_viewbox(vp_point);
+    [
+        vb[0].clamp(0.0, vw).round() as i64,
+        vb[1].clamp(0.0, vh).round() as i64,
+    ]
+}
+
+#[inline]
+fn constrain_vb_point(curr: [i64; 2], start: [i64; 2], mode: DragMode) -> [i64; 2] {
+    match mode {
+        DragMode::X => [curr[0], start[1]],
+        DragMode::Y => [start[0], curr[1]],
+        DragMode::None | DragMode::Free => curr,
+    }
+}
+
+#[inline]
+fn with_click_coords(mut action: Action, x: i64, y: i64) -> Action {
+    if action.text_arg.is_empty() {
+        action.text_arg = format!("{x},{y}");
+    }
+    action
+}
+
+#[inline]
+fn with_gesture_payload(
+    mut action: Action,
+    phase: &str,
+    x: i64,
+    y: i64,
+    sx: i64,
+    sy: i64,
+) -> Action {
+    if action.text_arg.is_empty() {
+        action.text_arg = format!("{phase},{x},{y},{sx},{sy}");
+    }
+    action
+}
+
+fn hit_test_target(
+    drawing: &CompiledDrawing,
+    size: [f32; 2],
+    point: [f32; 2],
+) -> Option<HitTarget> {
+    if !is_in_viewport(size, point) {
+        return None;
+    }
+    let vt = ViewTransform::from_bounds(drawing.vw, drawing.vh, size);
+    let vb = vt.to_viewbox(point);
+    let slop = (MIN_HIT_SLOP_VB / vt.scale).max(MIN_HIT_SLOP_VB);
+
+    for (idx, prim) in drawing.primitives.iter().enumerate().rev() {
+        if prim.action.is_none() {
+            continue;
+        }
+        if hit_test_primitive(prim, vt, size, point, vb, slop) {
+            return Some(HitTarget::Primitive(idx));
+        }
+    }
+
+    drawing.action.as_ref().map(|_| HitTarget::Canvas)
+}
 
 /// Resolves a canvas-local click `[px, py]` in a box of `size` to the topmost interactive
 /// primitive's [`Action`], falling back to the [`CompiledDrawing`]'s own action (populating
-/// `text_arg` as `"x,y"` in viewBox units when empty).
+/// `text_arg` as `"x,y"` in viewBox units when empty). Points outside `[0..size[0], 0..size[1]]`
+/// are clipped and return `None`.
 pub(crate) fn hit_test_drawing(
     drawing: &CompiledDrawing,
     size: [f32; 2],
     point: [f32; 2],
 ) -> Option<Action> {
+    let target = hit_test_target(drawing, size, point)?;
     let vt = ViewTransform::from_bounds(drawing.vw, drawing.vh, size);
-    let vb = vt.to_viewbox(point);
-    let slop = (MIN_HIT_SLOP_VB / vt.scale).max(MIN_HIT_SLOP_VB);
-
-    for prim in drawing.primitives.iter().rev() {
-        let Some(action) = &prim.action else {
-            continue;
-        };
-        if hit_test_primitive(prim, vb, slop) {
-            return Some(action.clone());
+    let [vx, vy] = clamped_vb_point(vt, drawing.vw, drawing.vh, point);
+    match target {
+        HitTarget::Primitive(idx) => {
+            let prim = &drawing.primitives[idx];
+            let action = prim.action.clone()?;
+            if prim.drag_mode.is_draggable() {
+                Some(with_click_coords(action, vx, vy))
+            } else {
+                Some(action)
+            }
         }
+        HitTarget::Canvas => drawing
+            .action
+            .clone()
+            .map(|action| with_click_coords(action, vx, vy)),
     }
-
-    drawing.action.clone().map(|mut action| {
-        if action.text_arg.is_empty() {
-            let vx = vb[0].clamp(0.0, drawing.vw).round() as i64;
-            let vy = vb[1].clamp(0.0, drawing.vh).round() as i64;
-            action.text_arg = format!("{vx},{vy}");
-        }
-        action
-    })
 }
 
-fn hit_test_primitive(prim: &CompiledPrimitive, p: [f32; 2], slop: f32) -> bool {
-    let pad = (prim.stroke_width * 0.5).max(slop * 0.5);
+fn hit_test_primitive(
+    prim: &CompiledPrimitive,
+    vt: ViewTransform,
+    viewport: [f32; 2],
+    canvas_p: [f32; 2],
+    p: [f32; 2],
+    slop: f32,
+) -> bool {
+    let stroke_half = prim.stroke_width * 0.5;
+    let fill_margin = stroke_half.max((1.5 / vt.scale).clamp(1.0, 3.0));
     match &prim.geom {
-        PrimitiveGeom::Rect { x, y, w, h, .. } => {
-            p[0] >= *x - pad && p[0] <= *x + *w + pad && p[1] >= *y - pad && p[1] <= *y + *h + pad
+        PrimitiveGeom::Rect { x, y, w, h, radius } => {
+            let pad = if w.min(*h) < slop * 2.0 {
+                stroke_half.max(slop * 0.5)
+            } else {
+                fill_margin.min(slop * 0.5)
+            };
+            let r = (*radius).clamp(0.0, w.min(*h) * 0.5);
+            if r <= 0.01 {
+                p[0] >= *x - pad
+                    && p[0] <= *x + *w + pad
+                    && p[1] >= *y - pad
+                    && p[1] <= *y + *h + pad
+            } else {
+                let qx = p[0].clamp(*x + r, *x + *w - r);
+                let qy = p[1].clamp(*y + r, *y + *h - r);
+                (p[0] - qx).hypot(p[1] - qy) <= r + pad
+            }
         }
         PrimitiveGeom::Circle { cx, cy, rx, ry } => {
+            let pad = stroke_half.max(slop * 0.5);
             let rx_h = (*rx + pad).max(slop);
             let ry_h = (*ry + pad).max(slop);
             let dx = (p[0] - *cx) / rx_h;
@@ -950,13 +1187,13 @@ fn hit_test_primitive(prim: &CompiledPrimitive, p: [f32; 2], slop: f32) -> bool 
             dx * dx + dy * dy <= 1.0
         }
         PrimitiveGeom::Line { points, closed } => {
-            let stroke_tol = (prim.stroke_width * 0.5).max(slop);
-            if prim.fill_alpha.is_some()
-                && points.len() >= 3
-                && point_in_polygon(p, points, FillRule::NonZero)
-            {
-                return true;
+            if prim.fill_alpha.is_some() && points.len() >= 3 {
+                if point_in_polygon(p, points, FillRule::NonZero) {
+                    return true;
+                }
+                return point_near_polyline(p, points, *closed, fill_margin);
             }
+            let stroke_tol = stroke_half.max(slop);
             point_near_polyline(p, points, *closed, stroke_tol)
         }
         PrimitiveGeom::Path {
@@ -965,26 +1202,253 @@ fn hit_test_primitive(prim: &CompiledPrimitive, p: [f32; 2], slop: f32) -> bool 
             closed,
             ..
         } => {
-            let stroke_tol = (prim.stroke_width * 0.5).max(slop);
-            if prim.fill_alpha.is_some() && point_in_contours(p, contours, *fill_rule) {
-                return true;
+            if prim.fill_alpha.is_some() {
+                if point_in_contours(p, contours, *fill_rule) {
+                    return true;
+                }
+                return contours
+                    .iter()
+                    .zip(closed.iter())
+                    .any(|(pts, &is_closed)| point_near_polyline(p, pts, is_closed, fill_margin));
             }
+            let stroke_tol = stroke_half.max(slop);
             contours
                 .iter()
                 .zip(closed.iter())
                 .any(|(pts, &is_closed)| point_near_polyline(p, pts, is_closed, stroke_tol))
         }
         PrimitiveGeom::Text { .. } => {
-            if let Some([bx, by, bw, bh]) = primitive_vb_bounds(prim) {
-                p[0] >= bx - 2.0
-                    && p[0] <= bx + bw + 2.0
-                    && p[1] >= by - 2.0
-                    && p[1] <= by + bh + 2.0
+            let Some(([left, top, w, h], _)) = text_canvas_layout(prim, vt, viewport) else {
+                return false;
+            };
+            canvas_p[0] >= left - 2.0
+                && canvas_p[0] <= left + w + 2.0
+                && canvas_p[1] >= top - 2.0
+                && canvas_p[1] <= top + h + 2.0
+        }
+    }
+}
+
+/// Unified pointer click/drag state machine for both the drawing canvas and interactive
+/// primitive overlays.
+///
+/// Gesture state is stored strictly in Rune's per-gesture `Drag` scratch slots (`data`,
+/// `data_xy`, `data_rect`), so moving primitives mid-drag stay jitter-free, draw-order
+/// reordering never retargets an active owner drag, and duplicate rounded viewBox moves
+/// never trigger runaway VM updates.
+#[allow(clippy::too_many_arguments)]
+fn handle_drawing_drag<S: 'static>(
+    scene: &CompiledDrawing,
+    plugin: &str,
+    dispatch: fn(&mut S, String, Action),
+    state: &mut S,
+    d: &mut Drag,
+    elem_offset: [f32; 2],
+    override_vp_size: Option<[f32; 2]>,
+    owner_prim: Option<(&str, DragMode, &Action)>,
+) {
+    if d.phase == Phase::Down {
+        let vp_size = override_vp_size.unwrap_or([d.w, d.h]);
+        let start_vp = [elem_offset[0] + d.start_x, elem_offset[1] + d.start_y];
+        if !is_valid_viewport(vp_size) || !start_vp[0].is_finite() || !start_vp[1].is_finite() {
+            d.data = 0.0;
+            return;
+        }
+        let code = match hit_test_target(scene, vp_size, start_vp) {
+            None => 0.0,
+            Some(HitTarget::Canvas) => 1.0,
+            Some(HitTarget::Primitive(idx)) => {
+                if owner_prim.is_some_and(|(oid, _, _)| scene.primitives[idx].id == oid) {
+                    2.0
+                } else {
+                    (idx + 3) as f32
+                }
+            }
+        };
+        d.data = code;
+        d.set_data_xy(start_vp);
+        // `-1.0` marks no move dispatched yet (valid clamped viewBox coords are always >= 0).
+        d.set_data_rect([vp_size[0], vp_size[1], -1.0, -1.0]);
+        return;
+    }
+
+    let code = d.data;
+    if code == 0.0 {
+        return;
+    }
+    let was_dragging = code < 0.0;
+    let abs_code = code.abs().round() as usize;
+    let (action, drag_mode) = match abs_code {
+        1 => {
+            let Some(a) = &scene.action else {
+                return;
+            };
+            (a.clone(), scene.drag_mode)
+        }
+        2 => {
+            let Some((_, mode, a)) = owner_prim else {
+                return;
+            };
+            (a.clone(), mode)
+        }
+        n if n >= 3 => {
+            let Some(p) = scene.primitives.get(n - 3) else {
+                return;
+            };
+            let Some(a) = &p.action else {
+                return;
+            };
+            (a.clone(), p.drag_mode)
+        }
+        _ => return,
+    };
+
+    let start_vp = d.data_xy();
+    let [vp_w, vp_h, last_x, last_y] = d.data_rect();
+    let vp_size = [vp_w, vp_h];
+    if !is_valid_viewport(vp_size) || !d.dx.is_finite() || !d.dy.is_finite() {
+        return;
+    }
+    let curr_vp = [start_vp[0] + d.dx, start_vp[1] + d.dy];
+    let vt = ViewTransform::from_bounds(scene.vw, scene.vh, vp_size);
+    let [sx, sy] = clamped_vb_point(vt, scene.vw, scene.vh, start_vp);
+    let raw_curr = clamped_vb_point(vt, scene.vw, scene.vh, curr_vp);
+    let [vx, vy] = constrain_vb_point(raw_curr, [sx, sy], drag_mode);
+
+    let axis_travel = match drag_mode {
+        DragMode::X => d.dx.abs(),
+        DragMode::Y => d.dy.abs(),
+        DragMode::Free | DragMode::None => d.dx.hypot(d.dy),
+    };
+
+    match d.phase {
+        Phase::Down => {}
+        Phase::Move => {
+            if !drag_mode.is_draggable() || d.cancelled() {
+                return;
+            }
+            if !was_dragging {
+                if axis_travel < DRAG_START_SLOP {
+                    return;
+                }
+                d.data = -code.abs();
+                d.set_data_rect([vp_w, vp_h, vx as f32, vy as f32]);
+                (dispatch)(
+                    state,
+                    plugin.to_owned(),
+                    with_gesture_payload(action, "start", vx, vy, sx, sy),
+                );
             } else {
-                false
+                if (vx as f32 - last_x).abs() < 0.5 && (vy as f32 - last_y).abs() < 0.5 {
+                    return;
+                }
+                d.set_data_rect([vp_w, vp_h, vx as f32, vy as f32]);
+                (dispatch)(
+                    state,
+                    plugin.to_owned(),
+                    with_gesture_payload(action, "move", vx, vy, sx, sy),
+                );
+            }
+        }
+        Phase::Up => {
+            if d.cancelled() {
+                if was_dragging && drag_mode.is_draggable() {
+                    (dispatch)(
+                        state,
+                        plugin.to_owned(),
+                        with_gesture_payload(action, "cancel", sx, sy, sx, sy),
+                    );
+                }
+                return;
+            }
+            if drag_mode.is_draggable() {
+                if was_dragging || axis_travel >= DRAG_START_SLOP {
+                    (dispatch)(
+                        state,
+                        plugin.to_owned(),
+                        with_gesture_payload(action, "end", vx, vy, sx, sy),
+                    );
+                } else if is_in_viewport(vp_size, curr_vp) {
+                    (dispatch)(state, plugin.to_owned(), with_click_coords(action, vx, vy));
+                }
+            } else {
+                if d.dx.hypot(d.dy) > CLICK_SLOP {
+                    return;
+                }
+                if let Some(picked) = hit_test_drawing(scene, vp_size, curr_vp) {
+                    (dispatch)(state, plugin.to_owned(), picked);
+                }
             }
         }
     }
+}
+
+/// Keyboard parity handler for focused drawing controls (`Enter`/`Space` activation plus
+/// arrow/Home/End/PageUp/PageDown stepping for opt-in draggable controls).
+#[allow(clippy::too_many_arguments)]
+fn handle_drawing_key<S: 'static>(
+    vw: f32,
+    vh: f32,
+    plugin: &str,
+    dispatch: fn(&mut S, String, Action),
+    state: &mut S,
+    ev: &KeyEvent,
+    action: &Action,
+    drag_mode: DragMode,
+    anchor_vb: [i64; 2],
+) -> bool {
+    if ev.mods.ctrl || ev.mods.alt || ev.mods.cmd {
+        return false;
+    }
+    let activate = matches!(ev.key, Key::Enter) || matches!(&ev.key, Key::Text(t) if t == " ");
+    if activate {
+        (dispatch)(state, plugin.to_owned(), action.clone());
+        return true;
+    }
+    if !drag_mode.is_draggable() {
+        return false;
+    }
+    let max_x = vw.round().max(0.0) as i64;
+    let max_y = vh.round().max(0.0) as i64;
+    let sx = anchor_vb[0].clamp(0, max_x);
+    let sy = anchor_vb[1].clamp(0, max_y);
+    let step = if ev.mods.shift {
+        KEY_NUDGE_LARGE_STEP
+    } else {
+        KEY_NUDGE_STEP
+    };
+
+    let next = match (drag_mode, &ev.key) {
+        (DragMode::Free | DragMode::X, Key::Left) => Some([(sx - step).clamp(0, max_x), sy]),
+        (DragMode::Free | DragMode::X, Key::Right) => Some([(sx + step).clamp(0, max_x), sy]),
+        (DragMode::Free | DragMode::Y, Key::Up) => Some([sx, (sy - step).clamp(0, max_y)]),
+        (DragMode::Free | DragMode::Y, Key::Down) => Some([sx, (sy + step).clamp(0, max_y)]),
+        (DragMode::Free | DragMode::Y, Key::PageUp) => {
+            Some([sx, (sy - KEY_NUDGE_LARGE_STEP).clamp(0, max_y)])
+        }
+        (DragMode::Free | DragMode::Y, Key::PageDown) => {
+            Some([sx, (sy + KEY_NUDGE_LARGE_STEP).clamp(0, max_y)])
+        }
+        (DragMode::X, Key::PageUp) => Some([(sx - KEY_NUDGE_LARGE_STEP).clamp(0, max_x), sy]),
+        (DragMode::X, Key::PageDown) => Some([(sx + KEY_NUDGE_LARGE_STEP).clamp(0, max_x), sy]),
+        (DragMode::Free | DragMode::X, Key::Home) => Some([0, sy]),
+        (DragMode::Free | DragMode::X, Key::End) => Some([max_x, sy]),
+        (DragMode::Y, Key::Home) => Some([sx, 0]),
+        (DragMode::Y, Key::End) => Some([sx, max_y]),
+        _ => None,
+    };
+
+    let Some([nx, ny]) = next else {
+        return false;
+    };
+    if nx != sx || ny != sy {
+        (dispatch)(
+            state,
+            plugin.to_owned(),
+            with_gesture_payload(action.clone(), "step", nx, ny, sx, sy),
+        );
+    }
+    true
 }
 
 fn dist_to_segment(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
@@ -1101,6 +1565,7 @@ fn primitive_anchor_point(prim: &CompiledPrimitive) -> Option<[f32; 2]> {
                 Some(first[first.len() / 2])
             }
         }
+        PrimitiveGeom::Text { x, y, .. } => Some([*x, *y]),
         _ => primitive_vb_bounds(prim).map(|[x, y, w, h]| [x + w * 0.5, y + h * 0.5]),
     }
 }
@@ -1108,9 +1573,9 @@ fn primitive_anchor_point(prim: &CompiledPrimitive) -> Option<[f32; 2]> {
 // --- Widget builder ----------------------------------------------------------------------
 
 /// Renders a [`NodeKind::Drawing`] container with Rune custom painting, theme face colors,
-/// pointer hit-testing, positioned `DrawText` overlays, and keyboard-focusable accessible
-/// fallbacks.
-#[allow(clippy::too_many_arguments)]
+/// pointer hit-testing, opt-in dragging, positioned `DrawText` overlays, and keyboard-focusable
+/// accessible fallbacks.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn drawing_widget<S: 'static>(
     t: &Theme,
     plugin: &str,
@@ -1144,9 +1609,10 @@ pub(super) fn drawing_widget<S: 'static>(
         .unwrap_or([fit_width, compiled.display_h]);
     let vt = ViewTransform::from_bounds(compiled.vw, compiled.vh, measured);
 
+    let canvas_key = format!("{key}:canvas");
     let paint_scene = Rc::clone(&compiled);
     let mut canvas_el = canvas_with(move |size, _scale| paint_drawing(&paint_scene, size))
-        .key(format!("{key}:canvas"))
+        .key(canvas_key.clone())
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .role("img")
         .label(label.clone())
@@ -1158,36 +1624,59 @@ pub(super) fn drawing_widget<S: 'static>(
         let hit_scene = Rc::clone(&compiled);
         let dispatch = bindings.dispatch;
         let plugin_drag = plugin.to_owned();
-        canvas_el = canvas_el.cursor(Cursor::Pointer).on_drag(
+        canvas_el = canvas_el.cursor(compiled.drag_mode.cursor()).on_drag(
             move |s: &mut S, d: &mut Drag, _tx: &mut Tx| {
-                if d.phase != Phase::Up || d.cancelled() {
-                    return;
-                }
-                if d.dx.hypot(d.dy) > CLICK_SLOP {
-                    return;
-                }
-                if let Some(action) = hit_test_drawing(&hit_scene, [d.w, d.h], [d.x, d.y]) {
-                    (dispatch)(s, plugin_drag.clone(), action);
-                }
+                handle_drawing_drag(
+                    &hit_scene,
+                    &plugin_drag,
+                    dispatch,
+                    s,
+                    d,
+                    [0.0, 0.0],
+                    None,
+                    None,
+                );
             },
         );
     }
 
     if let Some(bg_action) = compiled.action.clone() {
+        if compiled.drag_mode.is_draggable()
+            && let Some(inputs) = bindings.inputs
+        {
+            inputs.sliders.borrow_mut().insert(canvas_key);
+        }
         let dispatch = bindings.dispatch;
         let plugin_key = plugin.to_owned();
+        let plugin_press = plugin.to_owned();
+        let press_action = bg_action.clone();
+        let vw = compiled.vw;
+        let vh = compiled.vh;
+        let drag_mode = compiled.drag_mode;
+        let center_vb = [(vw * 0.5).round() as i64, (vh * 0.5).round() as i64];
         canvas_el = canvas_el
             .focusable(true)
             .keyboard_focus_only()
             .focus_ring(1.5, 1.0, tone)
             .on_key(move |s: &mut S, ev: &KeyEvent, _tx: &mut Tx| {
-                let activate =
-                    matches!(ev.key, Key::Enter) || matches!(&ev.key, Key::Text(t) if t == " ");
-                if activate && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd {
-                    (dispatch)(s, plugin_key.clone(), bg_action.clone());
-                    return true;
+                handle_drawing_key(
+                    vw,
+                    vh,
+                    &plugin_key,
+                    dispatch,
+                    s,
+                    ev,
+                    &bg_action,
+                    drag_mode,
+                    center_vb,
+                )
+            })
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                // Pointer presses are handled exclusively by `on_drag` to avoid double dispatch;
+                // keep `on_press` for assistive (AccessKit) activation (`press_point() == None`).
+                if tx.press_point().is_none() {
+                    (dispatch)(s, plugin_press.clone(), press_action.clone());
                 }
-                false
             });
     }
 
@@ -1224,25 +1713,16 @@ pub(super) fn drawing_widget<S: 'static>(
     for prim in &compiled.primitives {
         match &prim.geom {
             PrimitiveGeom::Text {
-                x,
-                y,
                 align,
-                size,
                 weight,
                 mono,
+                ..
             } => {
-                let [cx, cy] = vt.to_canvas([*x, *y]);
-                let font_size = (*size * vt.scale.clamp(0.75, 1.35)).clamp(8.5, 36.0);
-                let est_w = (prim.label.chars().count().max(1) as f32 * (font_size * 0.62) + 12.0)
-                    .clamp(24.0, measured[0].max(40.0));
-                let est_h = (font_size * 1.45).max(16.0);
-                let left = match align {
-                    DrawTextAlign::Left => cx,
-                    DrawTextAlign::Center => cx - est_w * 0.5,
-                    DrawTextAlign::Right => cx - est_w,
-                }
-                .clamp(0.0, (measured[0] - est_w).max(0.0));
-                let top = (cy - est_h * 0.5).clamp(0.0, (measured[1] - est_h).max(0.0));
+                let Some(([left, top, est_w, est_h], font_size)) =
+                    text_canvas_layout(prim, vt, measured)
+                else {
+                    continue;
+                };
 
                 let mut style = TextStyle::new(font_size, *weight);
                 if *mono {
@@ -1255,8 +1735,9 @@ pub(super) fn drawing_widget<S: 'static>(
                     .min_w(0.0)
                     .truncate();
 
+                let prim_key = node_key(plugin, &prim.id, prim.node_idx);
                 let mut holder = row()
-                    .key(node_key(plugin, &prim.id, prim.node_idx))
+                    .key(prim_key.clone())
                     .absolute(left, top)
                     .w(est_w)
                     .h(est_h)
@@ -1274,21 +1755,66 @@ pub(super) fn drawing_widget<S: 'static>(
                         .border(1.0, prim.color.alpha(0.55));
                 }
                 if let Some(action) = prim.action.clone() {
+                    if prim.drag_mode.is_draggable()
+                        && let Some(inputs) = bindings.inputs
+                    {
+                        inputs.sliders.borrow_mut().insert(prim_key);
+                    }
                     let dispatch = bindings.dispatch;
-                    let plugin_p = plugin.to_owned();
+                    let plugin_drag = plugin.to_owned();
+                    let plugin_key = plugin.to_owned();
+                    let plugin_press = plugin.to_owned();
+                    let hit_scene = Rc::clone(&compiled);
+                    let owner_id = prim.id.clone();
+                    let owner_mode = prim.drag_mode;
+                    let drag_action = action.clone();
+                    let key_action = action.clone();
+                    let vw = compiled.vw;
+                    let vh = compiled.vh;
+                    let anchor_vb = primitive_anchor_point(prim)
+                        .map(|[ax, ay]| [ax.round() as i64, ay.round() as i64])
+                        .unwrap_or([0, 0]);
                     holder = holder
                         .role("button")
                         .label(a11y_label(&prim.label, &prim.id))
-                        .cursor(Cursor::Pointer)
+                        .cursor(prim.drag_mode.cursor())
                         .focusable(true)
                         .keyboard_focus_only()
-                        .press_on_return()
                         .focus_ring(1.5, 1.0, prim.color)
-                        .on_press(move |s: &mut S| {
-                            (dispatch)(s, plugin_p.clone(), action.clone());
+                        .on_drag(move |s: &mut S, d: &mut Drag, _tx: &mut Tx| {
+                            handle_drawing_drag(
+                                &hit_scene,
+                                &plugin_drag,
+                                dispatch,
+                                s,
+                                d,
+                                [left, top],
+                                Some(measured),
+                                Some((&owner_id, owner_mode, &drag_action)),
+                            );
+                        })
+                        .on_key(move |s: &mut S, ev: &KeyEvent, _tx: &mut Tx| {
+                            handle_drawing_key(
+                                vw,
+                                vh,
+                                &plugin_key,
+                                dispatch,
+                                s,
+                                ev,
+                                &key_action,
+                                owner_mode,
+                                anchor_vb,
+                            )
+                        })
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            if tx.press_point().is_none() {
+                                (dispatch)(s, plugin_press.clone(), action.clone());
+                            }
                         });
                     if !prim.detail.is_empty() {
                         holder = holder.description(prim.detail.clone());
+                    } else if let Some(hint) = prim.drag_mode.a11y_hint() {
+                        holder = holder.description(hint);
                     }
                 }
                 let node_ref = &doc.nodes[prim.node_idx];
@@ -1314,16 +1840,13 @@ pub(super) fn drawing_widget<S: 'static>(
                     PrimitiveGeom::Line { .. } | PrimitiveGeom::Path { .. }
                 ) && (sw_p * sh_p) > canvas_area * 0.4;
 
-                let (left, top, bw, bh, radius) = if is_large_non_box {
+                let (raw_rect, radius) = if is_large_non_box {
                     let anchor = primitive_anchor_point(prim)
                         .map(|p| vt.to_canvas(p))
                         .unwrap_or([sx + sw_p * 0.5, sy + sh_p * 0.5]);
                     let sz = 24.0_f32;
                     (
-                        (anchor[0] - sz * 0.5).clamp(0.0, (measured[0] - sz).max(0.0)),
-                        (anchor[1] - sz * 0.5).clamp(0.0, (measured[1] - sz).max(0.0)),
-                        sz,
-                        sz,
+                        [anchor[0] - sz * 0.5, anchor[1] - sz * 0.5, sz, sz],
                         sz * 0.5,
                     )
                 } else {
@@ -1338,46 +1861,83 @@ pub(super) fn drawing_widget<S: 'static>(
                         }
                         _ => 4.0,
                     };
-                    (
-                        (cx - bw * 0.5).clamp(0.0, (measured[0] - bw).max(0.0)),
-                        (cy - bh * 0.5).clamp(0.0, (measured[1] - bh).max(0.0)),
-                        bw,
-                        bh,
-                        r,
-                    )
+                    ([cx - bw * 0.5, cy - bh * 0.5, bw, bh], r)
                 };
 
+                // Clip overlay geometry to the visible viewport instead of shifting off-canvas
+                // shapes onto screen as phantom interactive buttons.
+                let Some([left, top, bw, bh]) = clip_rect_to_viewport(raw_rect, measured) else {
+                    continue;
+                };
+                let radius = radius.min(bw.min(bh) * 0.5);
+
+                let prim_key = node_key(plugin, &prim.id, prim.node_idx);
+                if prim.drag_mode.is_draggable()
+                    && let Some(inputs) = bindings.inputs
+                {
+                    inputs.sliders.borrow_mut().insert(prim_key.clone());
+                }
                 let dispatch = bindings.dispatch;
-                let plugin_p = plugin.to_owned();
+                let plugin_drag = plugin.to_owned();
+                let plugin_key = plugin.to_owned();
+                let plugin_press = plugin.to_owned();
                 let hit_scene = Rc::clone(&compiled);
+                let owner_id = prim.id.clone();
+                let owner_mode = prim.drag_mode;
+                let drag_action = action.clone();
+                let key_action = action.clone();
+                let vw = compiled.vw;
+                let vh = compiled.vh;
+                let anchor_vb = primitive_anchor_point(prim)
+                    .map(|[ax, ay]| [ax.round() as i64, ay.round() as i64])
+                    .unwrap_or([0, 0]);
                 let mut hit = el()
-                    .key(node_key(plugin, &prim.id, prim.node_idx))
+                    .key(prim_key)
                     .absolute(left, top)
                     .size(bw, bh)
                     .radius(radius)
                     .role("button")
                     .label(a11y_label(&prim.label, &prim.id))
-                    .cursor(Cursor::Pointer)
+                    .cursor(prim.drag_mode.cursor())
                     .focusable(true)
                     .keyboard_focus_only()
-                    .press_on_return()
                     .focus_ring(1.5, 1.0, prim.color)
+                    .on_drag(move |s: &mut S, d: &mut Drag, _tx: &mut Tx| {
+                        handle_drawing_drag(
+                            &hit_scene,
+                            &plugin_drag,
+                            dispatch,
+                            s,
+                            d,
+                            [left, top],
+                            Some(measured),
+                            Some((&owner_id, owner_mode, &drag_action)),
+                        );
+                    })
+                    .on_key(move |s: &mut S, ev: &KeyEvent, _tx: &mut Tx| {
+                        handle_drawing_key(
+                            vw,
+                            vh,
+                            &plugin_key,
+                            dispatch,
+                            s,
+                            ev,
+                            &key_action,
+                            owner_mode,
+                            anchor_vb,
+                        )
+                    })
                     .on_press(move |s: &mut S, tx: &mut Tx| {
-                        // Focus and assistive activation target the whole control.
-                        // A pointer inside its bounding box may be in a hole or
-                        // over a different path, so use the drawing's geometry.
-                        let picked = match tx.press_point() {
-                            Some(p) => {
-                                hit_test_drawing(&hit_scene, measured, [left + p.x, top + p.y])
-                            }
-                            None => Some(action.clone()),
-                        };
-                        if let Some(picked) = picked {
-                            (dispatch)(s, plugin_p.clone(), picked);
+                        // Pointer clicks are dispatched once via `on_drag`; `on_press` handles
+                        // assistive (AccessKit) activation where `press_point()` is `None`.
+                        if tx.press_point().is_none() {
+                            (dispatch)(s, plugin_press.clone(), action.clone());
                         }
                     });
                 if !prim.detail.is_empty() {
                     hit = hit.description(prim.detail.clone());
+                } else if let Some(hint) = prim.drag_mode.a11y_hint() {
+                    hit = hit.description(hint);
                 }
                 let node_ref = &doc.nodes[prim.node_idx];
                 viewport = viewport.child(inspectable(hit, plugin, node_ref, bindings));
@@ -1805,5 +2365,428 @@ mod tests {
                 "on_layout must record measured viewport size"
             );
         }
+    }
+
+    fn draggable_drawing_doc() -> UiDocument {
+        let mut pin = UiNode::draw_circle("pin-0", 80, 90, 8, Face::Accent);
+        pin.value = 1;
+        pin.max = 90;
+        pin.text = "Draggable pin".into();
+        pin.icon = "drag".into();
+        pin.action = Some(Action::new("pin.drag").with_int(0));
+
+        let mut slider_x = UiNode::draw_rect("handle-x", 150, 140, 20, 16, 4, Face::Success);
+        slider_x.value = 1;
+        slider_x.max = 80;
+        slider_x.text = "Horizontal handle".into();
+        slider_x.icon = "drag-x".into();
+        slider_x.action = Some(Action::new("x.drag"));
+
+        let mut slider_y = UiNode::draw_circle("handle-y", 290, 90, 8, Face::Warning);
+        slider_y.value = 1;
+        slider_y.max = 80;
+        slider_y.text = "Vertical handle".into();
+        slider_y.icon = "drag-y".into();
+        slider_y.action = Some(Action::new("y.drag"));
+
+        let mut click_only = UiNode::draw_rect("static-box", 10, 10, 40, 24, 6, Face::Keyword);
+        click_only.value = 1;
+        click_only.max = 60;
+        click_only.text = "Static button".into();
+        click_only.action = Some(Action::new("static.click"));
+
+        let mut ring = UiNode::draw_path(
+            "hole-ring",
+            "M 230 90 A 24 24 0 1 0 182 90 A 24 24 0 1 0 230 90 Z M 218 90 A 12 12 0 1 0 194 90 A 12 12 0 1 0 218 90 Z",
+            "Hollow ring",
+            Face::Heading,
+        );
+        ring.values = vec![1];
+        ring.max = 60;
+        ring.value = 1;
+        ring.action = Some(Action::new("ring.click"));
+
+        let mut partial = UiNode::draw_rect("partial-edge", -20, 120, 50, 24, 0, Face::Error);
+        partial.max = 70;
+        partial.text = "Partial edge".into();
+        partial.action = Some(Action::new("partial.click"));
+
+        let mut off_canvas = UiNode::draw_rect("off-canvas", 400, 40, 30, 30, 0, Face::Muted);
+        off_canvas.max = 70;
+        off_canvas.text = "Off canvas".into();
+        off_canvas.action = Some(Action::new("off.click"));
+
+        let mut drawing = UiNode::drawing("pad", 320, 180, "Drag Pad", vec![1, 2, 3, 4, 5, 6, 7]);
+        drawing.indent = 180;
+        drawing.icon = "drag".into();
+        drawing.action = Some(Action::new("pad.drag"));
+
+        UiDocument {
+            roots: vec![0],
+            nodes: vec![
+                drawing, pin, slider_x, slider_y, click_only, ring, partial, off_canvas,
+            ],
+            layout: LAYOUT_CANVAS.to_owned(),
+            ..UiDocument::default()
+        }
+    }
+
+    fn draggable_runtime() -> Runtime<DrawingHarness> {
+        let harness = DrawingHarness {
+            theme: Theme::from_palette(&ThemePalette::dark()),
+            plugin: "vec".into(),
+            doc: draggable_drawing_doc(),
+            inputs: PanelInputs::default(),
+            actions: Vec::new(),
+            canvas: true,
+        };
+        let spec = AppSpec::new(
+            "drawing-drag-test",
+            (960.0, 640.0),
+            || unreachable!(),
+            harness_view,
+        );
+        let mut rt = App::new(spec)
+            .init(move || harness)
+            .headless_runtime((960.0, 640.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(2.0 / 60.0);
+        rt
+    }
+
+    #[test]
+    fn hit_test_clips_viewport_bounds_and_rounded_rect_corners() {
+        let mut rounded = UiNode::draw_rect("pill", 40, 40, 80, 80, 30, Face::Accent);
+        rounded.max = 80;
+        rounded.action = Some(Action::new("pill"));
+        let mut drawing = UiNode::drawing("d", 320, 180, "Clip", vec![1]);
+        drawing.action = Some(Action::new("bg"));
+        let doc = UiDocument {
+            roots: vec![0],
+            nodes: vec![drawing, rounded],
+            ..UiDocument::default()
+        };
+        let theme = Theme::from_palette(&ThemePalette::dark());
+        let compiled = compile_drawing(&theme, &doc, 0);
+        let size = [320.0, 180.0];
+
+        // Out-of-viewport and non-finite coordinates are clipped cleanly.
+        assert_eq!(hit_test_drawing(&compiled, size, [-1.0, 50.0]), None);
+        assert_eq!(hit_test_drawing(&compiled, size, [321.0, 50.0]), None);
+        assert_eq!(hit_test_drawing(&compiled, size, [50.0, -2.0]), None);
+        assert_eq!(hit_test_drawing(&compiled, size, [f32::NAN, 50.0]), None);
+
+        // Rounded corner outer corner (42, 42) misses the rounded arc (center 70, 70, r=30 -> dist 39.6).
+        assert_eq!(
+            hit_test_drawing(&compiled, size, [42.0, 42.0]),
+            Some(Action::new("bg").with_text("42,42"))
+        );
+        // Inside the rounded arc hits the pill.
+        assert_eq!(
+            hit_test_drawing(&compiled, size, [60.0, 60.0]),
+            Some(Action::new("pill"))
+        );
+    }
+
+    #[test]
+    fn headless_drag_lifecycle_dedup_cancel_axis_lock_and_clips() {
+        let mut rt = draggable_runtime();
+        let vp = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("vec:pad:canvas"))
+            .expect("canvas rect")
+            .rect;
+        let vt = ViewTransform::from_bounds(320.0, 180.0, [vp[2], vp[3]]);
+
+        // Off-canvas interactive primitive must NOT emit a phantom overlay inside the viewport.
+        assert!(
+            rt.elements()
+                .iter()
+                .all(|e| e.key.as_deref() != Some("vec:off-canvas")),
+            "off-canvas primitive must be clipped out rather than shifted on screen"
+        );
+        // Partially off-canvas primitive overlay must be clipped to the viewport's left edge.
+        let partial_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("vec:partial-edge"))
+            .expect("partial-edge overlay")
+            .rect;
+        assert!(
+            (partial_rect[0] - vp[0]).abs() < 1.5 && partial_rect[2] < 35.0 * vt.scale,
+            "partial-edge overlay must clip width instead of shifting: {partial_rect:?} vs vp {vp:?}"
+        );
+
+        // 1. Click-only primitive dragged past CLICK_SLOP keeps click-only semantics (0 dispatches).
+        let before = rt.state.actions.len();
+        let [sx, sy] = vt.to_canvas([30.0, 22.0]);
+        let [ex, ey] = vt.to_canvas([90.0, 22.0]);
+        rt.pointer_down(vp[0] + sx, vp[1] + sy);
+        rt.pointer_move(vp[0] + ex, vp[1] + ey);
+        rt.pointer_up(vp[0] + ex, vp[1] + ey);
+        rt.frame(3.0 / 60.0);
+        assert_eq!(
+            rt.state.actions.len(),
+            before,
+            "dragging a click-only primitive must not dispatch"
+        );
+
+        // 2. Short click on a draggable pin dispatches ONCE with click coordinates (no start/end spam).
+        let [px, py] = vt.to_canvas([80.0, 90.0]);
+        rt.pointer_down(vp[0] + px, vp[1] + py);
+        rt.pointer_move(vp[0] + px + 1.0, vp[1] + py);
+        rt.pointer_up(vp[0] + px + 1.0, vp[1] + py);
+        rt.frame(4.0 / 60.0);
+        assert_eq!(rt.state.actions.len(), before + 1);
+        assert_eq!(
+            rt.state.actions.last(),
+            Some(&(
+                "vec".into(),
+                Action::new("pin.drag").with_int(0).with_text("81,90")
+            ))
+        );
+
+        // 3. Full 2D drag with duplicate sub-unit moves AND live state repositioning mid-drag.
+        let before_drag = rt.state.actions.len();
+        let [m1x, m1y] = vt.to_canvas([120.0, 110.0]);
+        let [m2x, m2y] = vt.to_canvas([150.0, 130.0]);
+        rt.pointer_down(vp[0] + px, vp[1] + py);
+        rt.frame(5.0 / 60.0);
+        assert_eq!(
+            rt.state.actions.len(),
+            before_drag,
+            "Phase::Down must not dispatch before drag movement"
+        );
+        // Move past DRAG_START_SLOP -> emits "start".
+        rt.pointer_move(vp[0] + m1x, vp[1] + m1y);
+        rt.frame(6.0 / 60.0);
+        // Simulate the plugin moving pin-0 to (120, 110) mid-drag (moving the overlay rect!).
+        rt.state.doc.nodes[1].values = vec![120, 110, 8];
+        rt.frame(6.5 / 60.0);
+        // Sub-unit jitter at the same rounded viewBox coord must NOT fire duplicate VM updates.
+        rt.pointer_move(vp[0] + m1x + 0.1, vp[1] + m1y - 0.1);
+        rt.frame(7.0 / 60.0);
+        assert_eq!(
+            rt.state.actions.len(),
+            before_drag + 1,
+            "sub-unit move to same rounded viewBox coord must deduplicate"
+        );
+        // Move to a new viewBox coord -> emits "move" accurately despite overlay having moved!
+        rt.pointer_move(vp[0] + m2x, vp[1] + m2y);
+        rt.frame(8.0 / 60.0);
+        // Release -> emits "end".
+        rt.pointer_up(vp[0] + m2x, vp[1] + m2y);
+        rt.frame(9.0 / 60.0);
+        let drag_seq: Vec<&str> = rt.state.actions[before_drag..]
+            .iter()
+            .map(|(_, a)| a.text_arg.as_str())
+            .collect();
+        assert_eq!(
+            drag_seq,
+            vec![
+                "start,120,110,80,90",
+                "move,150,130,80,90",
+                "end,150,130,80,90",
+            ]
+        );
+
+        // 4. Cancelled drag emits "cancel" at the start point cleanly.
+        rt.state.doc.nodes[1].values = vec![80, 90, 8];
+        rt.frame(9.5 / 60.0);
+        let before_cancel = rt.state.actions.len();
+        rt.pointer_down(vp[0] + px, vp[1] + py);
+        rt.pointer_move(vp[0] + m1x, vp[1] + m1y);
+        rt.frame(10.0 / 60.0);
+        rt.cancel_pointer();
+        rt.frame(11.0 / 60.0);
+        let cancel_seq: Vec<&str> = rt.state.actions[before_cancel..]
+            .iter()
+            .map(|(_, a)| a.text_arg.as_str())
+            .collect();
+        assert_eq!(
+            cancel_seq,
+            vec!["start,120,110,80,90", "cancel,80,90,80,90"]
+        );
+
+        // 5. Axis-locked dragging: drag-x locks y to start_y, drag-y locks x to start_x.
+        let before_axis = rt.state.actions.len();
+        let [hx, hy] = vt.to_canvas([160.0, 148.0]);
+        let [hx2, hy2] = vt.to_canvas([210.0, 60.0]);
+        rt.pointer_down(vp[0] + hx, vp[1] + hy);
+        rt.pointer_move(vp[0] + hx2, vp[1] + hy2);
+        rt.pointer_up(vp[0] + hx2, vp[1] + hy2);
+        rt.frame(12.0 / 60.0);
+        assert_eq!(
+            rt.state.actions[before_axis..].last(),
+            Some(&(
+                "vec".into(),
+                Action::new("x.drag").with_text("end,210,148,160,148")
+            ))
+        );
+
+        let before_y = rt.state.actions.len();
+        let [yx, yy] = vt.to_canvas([290.0, 90.0]);
+        let [yx2, yy2] = vt.to_canvas([120.0, 40.0]);
+        rt.pointer_down(vp[0] + yx, vp[1] + yy);
+        rt.pointer_move(vp[0] + yx2, vp[1] + yy2);
+        rt.pointer_up(vp[0] + yx2, vp[1] + yy2);
+        rt.frame(13.0 / 60.0);
+        assert_eq!(
+            rt.state.actions[before_y..].last(),
+            Some(&(
+                "vec".into(),
+                Action::new("y.drag").with_text("end,290,40,290,90")
+            ))
+        );
+
+        // 6. Drag starting inside an EvenOdd ring hole falls through to the draggable canvas.
+        let before_hole = rt.state.actions.len();
+        let [hole_x, hole_y] = vt.to_canvas([206.0, 90.0]);
+        let [hole_end_x, hole_end_y] = vt.to_canvas([240.0, 110.0]);
+        rt.pointer_down(vp[0] + hole_x, vp[1] + hole_y);
+        rt.pointer_move(vp[0] + hole_end_x, vp[1] + hole_end_y);
+        rt.pointer_up(vp[0] + hole_end_x, vp[1] + hole_end_y);
+        rt.frame(14.0 / 60.0);
+        let hole_actions: Vec<(&str, &str)> = rt.state.actions[before_hole..]
+            .iter()
+            .map(|(_, a)| (a.name.as_str(), a.text_arg.as_str()))
+            .collect();
+        assert_eq!(
+            hole_actions,
+            vec![
+                ("pad.drag", "start,240,110,206,90"),
+                ("pad.drag", "end,240,110,206,90"),
+            ]
+        );
+    }
+
+    #[test]
+    fn headless_keyboard_parity_for_draggable_primitives_and_canvas() {
+        let mut rt = draggable_runtime();
+
+        // Draggable controls register with PanelInputs::slider_focused so `on_key_capture`
+        // lets arrow/Home/End/PageUp/PageDown keys reach them in the live app.
+        assert!(rt.state.inputs.slider_focused(Some("vec:pin-0")));
+        assert!(rt.state.inputs.slider_focused(Some("vec:handle-x")));
+        assert!(rt.state.inputs.slider_focused(Some("vec:handle-y")));
+        assert!(rt.state.inputs.slider_focused(Some("vec:pad:canvas")));
+        assert!(!rt.state.inputs.slider_focused(Some("vec:static-box")));
+
+        // Accessible summary mentions draggable support when detail is empty.
+        let compiled = compile_drawing(&rt.state.theme, &rt.state.doc, 0);
+        assert!(accessible_summary(&compiled).contains("draggable"));
+
+        // Focus pin-0 (at 80, 90): Space activates once, Right steps +4, Shift+Up steps -16.
+        rt.update(|_, tx| tx.focus("vec:pin-0", true));
+        rt.frame(3.0 / 60.0);
+        let before = rt.state.actions.len();
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(4.0 / 60.0);
+        assert_eq!(
+            rt.state.actions.len(),
+            before + 1,
+            "Space must activate focused primitive exactly once"
+        );
+        assert_eq!(
+            rt.state.actions.last(),
+            Some(&("vec".into(), Action::new("pin.drag").with_int(0)))
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods::default(),
+        });
+        rt.frame(5.0 / 60.0);
+        assert_eq!(
+            rt.state.actions.last(),
+            Some(&(
+                "vec".into(),
+                Action::new("pin.drag")
+                    .with_int(0)
+                    .with_text("step,84,90,80,90")
+            ))
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Up,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(6.0 / 60.0);
+        assert_eq!(
+            rt.state.actions.last(),
+            Some(&(
+                "vec".into(),
+                Action::new("pin.drag")
+                    .with_int(0)
+                    .with_text("step,80,74,80,90")
+            ))
+        );
+
+        // Axis-locked handle-x ignores Up/Down and responds to Home/End.
+        rt.update(|_, tx| tx.focus("vec:handle-x", true));
+        rt.frame(7.0 / 60.0);
+        let before_x = rt.state.actions.len();
+        rt.key(KeyEvent {
+            key: Key::Up,
+            mods: Mods::default(),
+        });
+        rt.frame(8.0 / 60.0);
+        assert_eq!(
+            rt.state.actions.len(),
+            before_x,
+            "drag-x must ignore vertical arrow keys"
+        );
+        rt.key(KeyEvent {
+            key: Key::Home,
+            mods: Mods::default(),
+        });
+        rt.frame(9.0 / 60.0);
+        assert_eq!(
+            rt.state.actions.last(),
+            Some(&(
+                "vec".into(),
+                Action::new("x.drag").with_text("step,0,148,160,148")
+            ))
+        );
+
+        // Clamped at boundary (pin at x=0): pressing Left must NOT dispatch a no-op VM update.
+        rt.state.doc.nodes[1].values = vec![0, 90, 8];
+        rt.update(|_, tx| tx.focus("vec:pin-0", true));
+        rt.frame(10.0 / 60.0);
+        let before_edge = rt.state.actions.len();
+        rt.key(KeyEvent {
+            key: Key::Left,
+            mods: Mods::default(),
+        });
+        rt.frame(11.0 / 60.0);
+        assert_eq!(
+            rt.state.actions.len(),
+            before_edge,
+            "clamped edge nudge must not dispatch a no-op update"
+        );
+
+        // Focused draggable canvas steps from viewBox center (160, 90).
+        rt.update(|_, tx| tx.focus("vec:pad:canvas", true));
+        rt.frame(12.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        rt.frame(13.0 / 60.0);
+        assert_eq!(
+            rt.state.actions.last(),
+            Some(&(
+                "vec".into(),
+                Action::new("pad.drag").with_text("step,160,94,160,90")
+            ))
+        );
     }
 }

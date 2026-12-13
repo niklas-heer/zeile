@@ -35,7 +35,7 @@ Return `source: Some(editor.project(marks, blocks))` from `view`. The helper rec
 
 - An `editor.Highlight` names a zero-based line. Its `editor.Span` values use UTF-8 byte offsets from the start of that line. The end is exclusive. Zeile ignores spans that cut through a character.
 - An `editor.SourceBlock` covers whole lines from `first` through `last`, inclusive. Give it a stable ID and a sidebar document. That document can contain buttons, text fields, grids and [drawings](drawing.md).
-- Emit blocks in source order without overlaps. If two views overlap, the earliest starting block wins. A tie favors the longer block. Zeile drops stale views when the document changes.
+- Emit blocks in source order without overlaps. If two views overlap, the earliest starting block wins. A tie favors the longer block. For identical ranges, a fold takes priority, then the plugin, then the built-in Markdown view. Zeile drops stale views when the document changes.
 
 Here is a block for a one-line checklist item. Pass the original line to the action so that `update` can verify it before editing.
 

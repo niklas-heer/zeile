@@ -2,7 +2,7 @@
 //! `zeile [files_or_dir...]`: the Zeile editor.
 //!
 //! With no arguments Zeile restores the last session for the current directory, or opens a
-//! Start Page. `zeile init|plugin|theme|stats|projects|doctor` run headless
+//! Start Page. `zeile init|plugin|theme|stats|projects|doctor|env` run headless
 //! subcommands (see [`cli`]). `--snap PATH --scene NAME` renders a scene headlessly
 //! (Rune's own flags); see [`scenes::SCENES`] for the names.
 
@@ -11,9 +11,11 @@ mod authoring;
 mod cli;
 mod controller;
 mod convert;
+mod environments;
 mod extensions;
 mod git_workbench;
 mod inspector;
+mod languages;
 mod live_notes;
 mod notes;
 mod overlay;
@@ -29,6 +31,7 @@ mod session;
 mod settings;
 mod shell;
 mod studio;
+mod syntax_queries;
 mod templates;
 #[cfg(test)]
 mod tests;
@@ -57,8 +60,15 @@ Options:
                            compact    compact editor with tabs and breadcrumbs
                            compare    two agent results side by side
                            morrow     plugin editor with test results
+                           csv        sort sales and edit a cell in a Morrow dashboard
+                           charts     Markdown tables as clickable charts
+                           form       edit INI settings with native form controls
+                           packing    language diagnostics and completion in Morrow
+                           worklog    project timeline and log filters
+                           workshop   change and try the buffer switcher in a sandbox
                            pulse      interactive weekly tracker written in Morrow
                            drawing    interactive Morrow charts, diagrams and sketch pad
+                           syntax     grow a Rust selection with Tree-sitter and Morrow
                            structural Morrow motions, selections and text objects
                            layout     left sidebar and bottom toolbar
                            board      Morrow task board over a Markdown checklist
@@ -137,7 +147,9 @@ fn main() {
         c.open_start_page();
     }
     let launch = LaunchSpec {
-        title: "Zeile",
+        // Inside `zeile env launch NAME` the title names the environment.
+        title: environments::window_title()
+            .map_or("Zeile", |title| Box::leak(title.into_boxed_str())),
         size: (1440.0, 900.0),
         scenes: scenes::SCENES.to_vec(),
         rune_args: None,

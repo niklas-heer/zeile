@@ -1,6 +1,6 @@
 # Arrange the editor layout
 
-Move the toolbar, the status line and the tab strips, dock the sidebar on the left, or open a plugin panel in the sidebar when Zeile starts. You set all of this in the `layout` field of your `config.mr`. The file stays pure Morrow, so a typo is a compile error, not a broken window.
+Move the toolbar, the status line and the tab strips, dock the sidebar to any window edge or let it float over your code, or open a plugin panel in the sidebar when Zeile starts. You set all of this in the `layout` field of your `config.mr`. The file stays pure Morrow, so a typo is a compile error, not a broken window.
 
 The layout scene lets you try a different arrangement without editing your config.
 
@@ -41,8 +41,9 @@ Save the file. Zeile reloads it and rearranges the window at once.
 | `status` | `Top`, `Bottom`, `Hidden` | `Bottom` | The status line with the mode, the `:` prompt and messages. |
 | `tabs` | `Top`, `Bottom`, `Hidden` | `Top` | Each pane's tab strip, above or below its text. |
 | `breadcrumb` | `true`, `false` | `true` | The path and symbol row above the text. |
-| `sidebar` | `Right`, `Left` | `Right` | The window edge the sidebar docks to. |
-| `sidebar_width` | 220 to 560 | 316 | The sidebar width in pixels. |
+| `sidebar` | `Right`, `Left`, `Top`, `Bottom`, `Floating` | `Right` | Where the sidebar docks. See [Dock the sidebar](#dock-the-sidebar). |
+| `sidebar_width` | 220 to 560 | 316 | The width in pixels of a left or right sidebar and of the floating panel. |
+| `sidebar_height` | 120 to 720 | 260 | The height in pixels of a top or bottom sidebar and of the floating panel. |
 | `rail_switcher` | `true`, `false` | `true` | The row of view icons at the top of the sidebar. |
 | `sidebar_panel` | a plugin name or `""` | `""` | A plugin panel to open in the sidebar at startup. |
 
@@ -53,6 +54,43 @@ When the toolbar and the status line share an edge, the toolbar is the outer bar
 - `minimal_chrome: true` hides the toolbar wherever the layout puts it.
 - Zen mode (`space z` in the Helix keymap) hides all chrome until you leave it.
 - Compact chrome folds the breadcrumb into the tab strip. With `tabs: Hidden` it shows no path.
+
+## Dock the sidebar
+
+`sidebar` decides where the sidebar goes. It shows the same views and panels in every place.
+
+| Value | Where the sidebar goes | Size fields |
+| --- | --- | --- |
+| `Right` | A column on the right of the panes. This is the default. | `sidebar_width` |
+| `Left` | A column on the left of the panes. | `sidebar_width` |
+| `Top` | A strip across the window, between the top bars and the panes. | `sidebar_height` |
+| `Bottom` | A strip across the window, between the panes and the terminal drawer. | `sidebar_height` |
+| `Floating` | A card over the panes. The panes keep the full window width. | `sidebar_width` and `sidebar_height` |
+
+This config floats an outline over the code when Zeile starts:
+
+```morrow
+layout: editor.EditorLayout(
+    sidebar: editor.SidebarSide::Floating,
+    sidebar_width: 300,
+    sidebar_height: 420,
+    sidebar_panel: "outline",
+),
+```
+
+### Move and resize the sidebar
+
+You can change the size and position with the mouse while Zeile runs.
+
+- Drag the edge of a docked sidebar that faces the panes to make it wider or taller.
+- Drag the floating panel's header to move it. Drag its lower-right corner to resize it.
+- Double-click the header to send the floating panel back to the top-right corner. Double-click an edge or the corner to go back to the size in your config.
+- Press `Esc` during a drag to cancel it.
+- The `x` in the floating header closes the sidebar, like `toggle_sidebar`.
+
+These changes last until Zeile quits and never rewrite `config.mr`. If you change `sidebar_width` or `sidebar_height` in your config, the new value replaces the size you dragged. Sizes stay inside the same limits as the config fields.
+
+The floating panel always stays reachable. When you drag it past an edge, Zeile keeps its header and part of the card inside the window. In a small window it shrinks to fit.
 
 ## Open a plugin panel at startup
 
@@ -69,7 +107,8 @@ You can still use commands when the bars are hidden.
 - A hidden status line comes back at the bottom while the `:` or `/` prompt is open, so you always see what you type.
 - Errors still show as toasts when the status line is hidden.
 - Hiding the tabs or the sidebar icons removes no commands. `space b` lists open files, and `:panel NAME` opens any panel.
-- A `config.mr` that fails to compile, such as `sidebar_width: 9000` or `editor.BarPosition::Left`, leaves the previous layout active. The error names the field and its range.
+- A floating sidebar never covers the whole window. Drag it aside, or close it with the `x` in its header.
+- A `config.mr` that fails to compile, such as `sidebar_width: 9000`, `sidebar_height: 50` or `editor.BarPosition::Left`, leaves the previous layout active. The error names the field and its range.
 
 To restore the classic arrangement, delete the `layout` field. You can also set it to `editor.EditorLayout()`.
 

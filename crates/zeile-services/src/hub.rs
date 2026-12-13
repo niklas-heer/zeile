@@ -32,7 +32,9 @@ use crate::lsp::{
 };
 use crate::org::{OrgAgendaItem, scan_org_agenda};
 use crate::search::{FileIndex, PickerCandidate, SearchHit, workspace_grep};
-use crate::syntax::{CodeSnippet, ExtractedSymbol, SnippetSource, SyntaxEngine, SyntaxSpan};
+use crate::syntax::{
+    CodeSnippet, ExtractedSymbol, SnippetSource, SyntaxEngine, SyntaxSpan, SyntaxTrees,
+};
 use crate::vault::{VaultGraph, build_vault_graph};
 use crate::watcher::{DEFAULT_DEBOUNCE, WatchEvent, WorkspaceWatcher};
 
@@ -273,7 +275,7 @@ enum SyntaxJob {
     Symbols(BufferId),
 }
 
-fn syntax_worker(rx: &Receiver<SyntaxJob>, sink: &ReplySink) {
+fn syntax_worker(rx: &Receiver<SyntaxJob>, sink: &ReplySink, trees: &SyntaxTrees) {
     let mut engine = SyntaxEngine::new();
     let mut docs: HashMap<BufferId, DocumentText> = HashMap::new();
     while let Some(batch) = recv_batch(rx) {
@@ -306,6 +308,7 @@ fn syntax_worker(rx: &Receiver<SyntaxJob>, sink: &ReplySink) {
                 SyntaxJob::Close(buffer_id) => {
                     engine.remove(buffer_id);
                     docs.remove(&buffer_id);
+                    trees.remove(buffer_id);
                 }
                 SyntaxJob::Highlight(buffer_id, lines) => {
                     // The latest viewport per buffer wins.
@@ -319,6 +322,14 @@ fn syntax_worker(rx: &Receiver<SyntaxJob>, sink: &ReplySink) {
         for buffer_id in ready.into_iter().rev() {
             if !seen.insert(buffer_id) {
                 continue;
+            }
+            // Pin the new tree for plugin syntax queries: a shared copy, never a reparse.
+            match docs
+                .get(&buffer_id)
+                .and_then(|doc| engine.tree_snapshot(buffer_id, doc))
+            {
+                Some(snapshot) => trees.publish(snapshot),
+                None => trees.remove(buffer_id),
             }
             if let (Some(revision), Some(language)) =
                 (engine.revision(buffer_id), engine.language(buffer_id))
@@ -686,6 +697,8 @@ pub struct ServiceHub {
     sink: ReplySink,
     replies: Receiver<ServiceReply>,
     syntax: Option<Sender<SyntaxJob>>,
+    /// The syntax worker's latest tree per buffer, for plugin syntax queries.
+    syntax_trees: SyntaxTrees,
     search: Option<Sender<SearchJob>>,
     git: Option<Sender<GitJob>>,
     knowledge: Option<Sender<KnowledgeJob>>,
@@ -749,7 +762,11 @@ impl ServiceHub {
         };
         let root = config.workspace_root.clone();
         let mut threads = Vec::new();
-        let syntax = spawn_worker("zeile-syntax", &mut threads, &sink, syntax_worker);
+        let syntax_trees = SyntaxTrees::default();
+        let worker_trees = syntax_trees.clone();
+        let syntax = spawn_worker("zeile-syntax", &mut threads, &sink, move |rx, s| {
+            syntax_worker(rx, s, &worker_trees);
+        });
         let search_root = root.clone();
         let search = spawn_worker("zeile-search", &mut threads, &sink, move |rx, s| {
             search_worker(&search_root, rx, s);
@@ -785,6 +802,7 @@ impl ServiceHub {
             sink,
             replies,
             syntax,
+            syntax_trees,
             search,
             git,
             knowledge,
@@ -878,6 +896,14 @@ impl ServiceHub {
 
     pub fn syntax_close(&self, buffer_id: BufferId) {
         self.send_syntax(SyntaxJob::Close(buffer_id));
+    }
+
+    /// The syntax worker's latest Tree-sitter tree per buffer, published after every
+    /// parse. Reading it never parses; compare the snapshot's revision with the buffer's
+    /// before trusting its offsets.
+    #[must_use]
+    pub fn syntax_trees(&self) -> SyntaxTrees {
+        self.syntax_trees.clone()
     }
 
     /// Requests highlights for zero-based `lines`; only the newest viewport

@@ -36,6 +36,8 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let chrome = s.host.chrome();
     s.zen.set(chrome.zen_mode);
     let ws = s.host.workspace();
+    // The floating rail stays inside the body it was laid out in.
+    s.dock.set_body(cx.layout_size("body"));
     // Row surfaces size their content (horizontal scroll, Mermaid width) from the last layout.
     for pane in ws.panes() {
         if let Some([w, _]) = cx.layout_size(&scroll_key(pane.id)) {
@@ -82,9 +84,13 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             chrome.layout.breadcrumb,
         );
         let ruler = if chrome.zen_mode { 0.0 } else { RULER_W };
-        let rail_w = chrome.layout.clamped_sidebar_width();
-        let w = win_w - if sidebar { rail_w } else { 0.0 };
-        let h = win_h - top - status - drawer;
+        let [rail_w, rail_h] = if sidebar {
+            crate::dock::reserved(&s.dock, &chrome.layout)
+        } else {
+            [0.0, 0.0]
+        };
+        let w = win_w - rail_w;
+        let h = win_h - top - status - drawer - rail_h;
         let mut sizes = Vec::new();
         estimate_panes(ws.layout().root(), w, h, &mut sizes);
         for (pane, [pw, ph]) in sizes {
@@ -178,28 +184,14 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
                     .justify_center()
                     .child(agent_follow_hud(&t, b, s.blink_on()))
             });
+            // The dock sizes the panes along whichever axis the rail takes from them.
             let panes = row()
                 .key("panes")
-                .grow(1.0)
-                .min_w(0.0)
-                .h_full()
                 .animate_layout()
                 .child(center)
                 .children(hud);
             let rail = has_rail(s).then(|| sidebar(s, &t, &chrome));
-            let left = chrome.layout.sidebar_left();
-            let body = row()
-                .key("body")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .animate_layout();
-            let body = if left {
-                body.children(rail).child(panes)
-            } else {
-                body.child(panes).children(rail)
-            };
-            root = root.child(body);
+            root = root.child(crate::dock::body(&chrome.layout, panes, rail));
             if let Some(d) = s.host.terminal_drawer().filter(|d| d.visible) {
                 root = root.child(terminal_drawer(&t, d, s.blink_on(), s.drawer_h));
             }
@@ -677,8 +669,8 @@ fn rail_views() -> [RailView; 10] {
     ]
 }
 
-/// The sidebar rail: a flush chrome column behind a hairline, an icon view switcher on
-/// top, and the plugin panels under it.
+/// The sidebar rail: an icon view switcher on top and the plugin panels under it, in the
+/// shell `layout.sidebar` docks (a column, a strip, or a floating card; see `dock`).
 fn sidebar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
     let ws = s.host.workspace();
     let graph_open = ws.panes().any(|p| {
@@ -689,8 +681,14 @@ fn sidebar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
             || chrome.open_plugins.iter().any(|p| p == plugin)
     };
     let compact = chrome.compact_chrome;
-    let rail_w = chrome.layout.clamped_sidebar_width();
-    let left = chrome.layout.sidebar_left();
+    let rail_w = if chrome.layout.sidebar.is_horizontal() {
+        // A strip is as wide as the window; the graph card keeps its rail size.
+        chrome.layout.clamped_sidebar_width()
+    } else if chrome.layout.sidebar.is_floating() {
+        s.dock.float_size(&chrome.layout)[0]
+    } else {
+        s.dock.width(&chrome.layout)
+    };
     let mut switcher = row()
         .key("sidebar-tabs")
         .w_full()
@@ -742,33 +740,19 @@ fn sidebar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
             &s.panel_inputs,
         )));
     }
-    // The hairline faces the panes, and the rail slides in from its own edge.
-    let (border, slide) = if left {
-        ([0.0, 1.0, 0.0, 0.0], -12.0)
-    } else {
-        ([0.0, 0.0, 0.0, 1.0], 12.0)
-    };
-    motion::reflow(
-        col()
-            .key("sidebar")
-            .w(rail_w)
-            .min_w(rail_w)
-            .h_full()
-            .fill(t.chrome)
-            .border_sides(border, t.hairline)
-            .animate_layout()
-            .transition(Transition::opacity().combined(Transition::offset(slide, 0.0)))
-            .children(chrome.layout.rail_switcher.then_some(switcher))
-            .child(
-                col()
-                    .key("sidebar-scroll")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .padding(if compact { 10.0 } else { 14.0 })
-                    .scroll(ScrollSpec::default())
-                    .child(panels),
-            ),
+    let scroll = col()
+        .key("sidebar-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(if compact { 10.0 } else { 14.0 })
+        .scroll(ScrollSpec::default())
+        .child(panels);
+    crate::dock::rail(
+        s,
+        t,
+        chrome.layout.rail_switcher.then_some(switcher),
+        scroll,
     )
 }
 

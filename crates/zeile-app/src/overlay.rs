@@ -209,6 +209,12 @@ enum OverlayData {
         choices: Vec<ToolChoice>,
         matches: Vec<usize>,
     },
+    /// A preview has no installed owner. Never resolve its row ids against open buffers.
+    SandboxPicker {
+        key: (BufferId, Revision),
+        items: Vec<zeile_protocol::UiNode>,
+        matches: Vec<usize>,
+    },
     /// The immutable list belongs to a single approved version of the plugin.
     PluginPicker {
         plugin: String,
@@ -754,6 +760,40 @@ impl Controller {
         self.requery();
     }
 
+    pub(crate) fn try_draft_picker(
+        &mut self,
+        key: (BufferId, Revision),
+        view: &zeile_protocol::PluginView,
+    ) {
+        let items: Vec<_> = view
+            .panel
+            .roots
+            .iter()
+            .filter_map(|&i| view.panel.nodes.get(i))
+            .filter(|n| {
+                n.kind == zeile_protocol::NodeKind::ListItem
+                    && n.action.is_some()
+                    && !n.text.is_empty()
+            })
+            .cloned()
+            .collect();
+        if items.len() != view.panel.roots.len() {
+            self.status(Severity::Info, "The preview has no selectable rows");
+            return;
+        }
+        let data = OverlayData::SandboxPicker {
+            key,
+            items,
+            matches: Vec::new(),
+        };
+        self.set_overlay(OverlayState::picker(
+            PickerKind::Choices,
+            &format!("Sandbox · {}", view.title),
+            data,
+        ));
+        self.requery();
+    }
+
     pub(crate) fn present_picker(
         &mut self,
         plugin: &str,
@@ -777,10 +817,10 @@ impl Controller {
             })
             .cloned()
             .collect();
-        if items.len() != view.panel.roots.len() || items.is_empty() {
+        if items.len() != view.panel.roots.len() {
             self.status(
                 Severity::Warning,
-                "Picker needs at least one selectable list item",
+                "Every picker row needs a label and an action",
             );
             return false;
         }
@@ -1048,7 +1088,7 @@ impl Controller {
                 });
                 self.set_choice_rows(filter_choices(&query, rows));
             }
-            OverlayData::PluginPicker { items, .. } => {
+            OverlayData::SandboxPicker { items, .. } | OverlayData::PluginPicker { items, .. } => {
                 let rows = items
                     .iter()
                     .map(|n| (n.text.as_str(), n.detail.as_str(), ""));
@@ -1387,7 +1427,7 @@ impl Controller {
         let Some((buffer, name)) = self.palette_buffer() else {
             return (Vec::new(), Vec::new(), "no buffer".to_owned());
         };
-        let symbols = self.symbols.get(&buffer).map_or(&[][..], Vec::as_slice);
+        let symbols = self.buffer_symbols(buffer);
         let mut scored: Vec<(i64, usize, PickerRow, PaletteEntry)> = symbols
             .iter()
             .enumerate()
@@ -1686,7 +1726,9 @@ impl Controller {
     fn set_choice_rows(&mut self, (indices, rows): (Vec<usize>, Vec<PickerRow>)) {
         if let Some(OverlayState {
             data:
-                OverlayData::PluginPicker { matches, .. } | OverlayData::ToolPicker { matches, .. },
+                OverlayData::SandboxPicker { matches, .. }
+                | OverlayData::PluginPicker { matches, .. }
+                | OverlayData::ToolPicker { matches, .. },
             ui: UiOverlay::Picker(p),
             ..
         }) = &mut self.overlay
@@ -1815,6 +1857,23 @@ impl Controller {
             } => {
                 if let Some(choice) = matches.get(index).and_then(|i| choices.get(*i)) {
                     self.apply_tool_choice(surface, generation, choice);
+                }
+            }
+            OverlayData::SandboxPicker {
+                key,
+                items,
+                matches,
+            } => {
+                if self.plugin_draft() == Some(key)
+                    && self.authoring.preview(key).is_some_and(|p| p.key == key)
+                    && let Some(action) = matches
+                        .get(index)
+                        .and_then(|&i| items.get(i))
+                        .and_then(|n| n.action.clone())
+                {
+                    self.preview_action(action);
+                } else {
+                    self.status(Severity::Info, "Preview changed. Try this picker again.");
                 }
             }
             OverlayData::PluginPicker {
@@ -1992,17 +2051,15 @@ impl Controller {
         self.sync();
     }
 
-    /// Replaces the word before the insertion point (the selection head in Insert mode) with
-    /// `insert`.
-    fn insert_completion(&mut self, buffer: BufferId, insert: &str) {
-        let Some(text) = self.text_doc(buffer).map(|d| d.text().clone()) else {
-            return;
-        };
+    /// The identifier before the insertion point (the selection head in Insert mode), as
+    /// its byte range in `buffer` and its text.
+    fn word_before_caret(&self, buffer: BufferId) -> Option<(ByteOffset, ByteOffset, String)> {
+        let text = self.text_doc(buffer)?.text();
         let sel = self.ws.active_pane().selections.primary();
         let cursor = if self.ws.mode() == Mode::Insert {
             sel.head
         } else {
-            sel.cursor(&text)
+            sel.cursor(text)
         };
         let (line, col) = text.line_col_bytes(cursor);
         let line_text = text.line_text_without_newline(line);
@@ -2012,8 +2069,50 @@ impl Controller {
             .rev()
             .take_while(|(_, c)| c.is_alphanumeric() || *c == '_')
             .last()
-            .map_or(col, |(i, _)| i);
+            .map_or(before.len(), |(i, _)| i);
         let start = ByteOffset(cursor.0 - (col - word));
+        Some((start, cursor, before[word..].to_owned()))
+    }
+
+    /// Shows the active language plugin's completions for the identifier before the caret.
+    /// False when no plugin offers a match at the current revision, so the language server
+    /// can answer instead.
+    pub(crate) fn complete_with_plugin(&mut self) -> bool {
+        let buffer = self.ws.active_buffer_id();
+        if self.source != Some(buffer) {
+            return false;
+        }
+        let Some(revision) = self.text_doc(buffer).map(|d| d.revision()) else {
+            return false;
+        };
+        let Some((_, _, prefix)) = self.word_before_caret(buffer) else {
+            return false;
+        };
+        let items: Vec<LspCompletionItem> = self
+            .plugin_completions(buffer, &prefix)
+            .into_iter()
+            .map(|c| LspCompletionItem {
+                insert_text: c.insert_text().to_owned(),
+                label: c.label,
+                detail: (!c.detail.is_empty()).then_some(c.detail),
+                kind: c.kind,
+                text_edit: None,
+                additional_text_edits: Vec::new(),
+            })
+            .collect();
+        if items.is_empty() {
+            return false;
+        }
+        self.set_overlay(OverlayState::completion(items, buffer, revision));
+        true
+    }
+
+    /// Replaces the word before the insertion point (the selection head in Insert mode) with
+    /// `insert`.
+    fn insert_completion(&mut self, buffer: BufferId, insert: &str) {
+        let Some((start, cursor, _)) = self.word_before_caret(buffer) else {
+            return;
+        };
         let Ok(set) = ChangeSet::new(vec![Edit::new(start, cursor, insert)]) else {
             return;
         };

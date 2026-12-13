@@ -27,8 +27,11 @@ use crate::{controller::Controller, inspector::InspectorTab};
 
 type Snapshot = (BufferId, Revision);
 
+mod workshop;
+
 #[derive(Default)]
 pub(crate) struct Authoring {
+    pub(crate) workshop: workshop::Workshop,
     worker: Option<Worker>,
     running: Option<(Snapshot, bool)>,
     queued: Option<(Snapshot, bool)>,
@@ -268,7 +271,8 @@ impl Controller {
         drop(file);
         self.load_plugin_named(name)?;
         self.studio_changed();
-        self.open_path(&path)?;
+        let installed = self.open_path(&path)?;
+        self.authoring.workshop.follow_copy(key.0, installed);
         self.request_plugin_check(false);
         self.toast(
             "info",
@@ -355,6 +359,7 @@ impl Controller {
     }
 
     pub(crate) fn poll_authoring(&mut self) {
+        self.poll_workshop();
         if self.authoring.worker.is_none()
             && self.authoring.queued.is_none()
             && self.authoring.last.is_none()
@@ -554,6 +559,9 @@ impl Controller {
             }],
         }
         .to_json();
+        if self.authoring.workshop.is_tour(id) {
+            snap.workspace_json = workshop::sample_workspace().to_json();
+        }
         if let Some(pane) = self.pane_showing(id).and_then(|p| self.ws.pane(p)) {
             let info = crate::plugin_editing::selections_info(
                 BufferId(1),
@@ -584,7 +592,10 @@ impl Controller {
         let previous = self.authoring.preview.take().filter(|p| p.key.0 == key.0);
         let mut note = None;
         let mut carried = false;
-        if let Some(previous) = previous.filter(|p| p.session.is_modified()) {
+        if self.authoring.workshop.rewind.take() == Some(key) {
+            session.rewind(self.authoring.workshop.state.as_ref());
+            carried = session.is_modified();
+        } else if let Some(previous) = previous.filter(|p| p.session.is_modified()) {
             match session.carry_state(previous.session.state()) {
                 Ok(()) => carried = true,
                 Err(_) => note = Some("State reset: migrate failed on the previous state."),

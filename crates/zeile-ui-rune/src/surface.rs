@@ -142,6 +142,10 @@ fn interactive(e: El, item: &SurfaceItem) -> El {
     let plugin = item.plugin.clone();
     let node = item.node.id.clone();
     let e = e
+        .data(crate::inspect::InspectNode {
+            plugin: item.plugin.clone(),
+            node: item.node.id.clone(),
+        })
         .label(accessible(item))
         .help(provenance(item))
         .on_secondary_press(move |s: &mut UiState, _: PointerPress, _: &mut Tx| {

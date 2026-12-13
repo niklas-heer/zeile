@@ -1849,6 +1849,14 @@ fn write_atomic_unique(path: &Path, contents: &str) -> Result<(), String> {
     })
 }
 
+/// Refuses a shared text file whose path or contents look like a credential, with the
+/// same rules `pack_extension` applies. Errors name the path and secret kind, never the
+/// secret itself.
+pub fn check_shareable_text(rel_path: &str, text: &str) -> Result<(), String> {
+    check_secret_path(rel_path)?;
+    check_secret_content(rel_path, text)
+}
+
 fn check_secret_dir_name(rel_path: &str, name: &str) -> Result<(), String> {
     let lower = name.to_ascii_lowercase();
     if matches!(lower.as_str(), ".ssh" | ".aws" | ".gnupg") {

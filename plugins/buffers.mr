@@ -1,5 +1,8 @@
 import editor
 
+// Change false to true to show only files with unsaved edits.
+const ONLY_UNSAVED = false
+
 /// The buffer switcher. Zeile handles typing, fuzzy matching and the preview.
 /// Change this file to choose which buffers to list, how to label them and
 /// what happens when you press Enter.
@@ -50,6 +53,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.works
         for i in 0..n {
             if i >= 256 { break }
             let b = ws.buffers[(i + 1) % n]
+            if ONLY_UNSAVED && !b.modified { continue }
             let a = target(b, ws.panes)
             nodes.push(editor.UiNode(
                 id: "buffer." + b.id.to_string(), kind: editor.NodeKind::ListItem,
@@ -68,12 +72,16 @@ test "previous comes first and the active file stays available" {
     mock editor.workspace_json = || r#"{"active_pane":2,"source_buffer":9,"panes":[{"id":2,"buffer_id":9,"projection":"code","focused":true}],"buffers":[{"id":9,"title":"active","path":"src/a","kind":"text","visible":true,"modified":false},{"id":1,"title":"prior","path":"src/b","kind":"text","visible":false,"modified":true}]}"#
     let panel = view(init()).panel
     assert_eq(panel.layout, "picker")
-    assert_eq(panel.roots, [0, 1])
+    if ONLY_UNSAVED {
+        assert_eq(panel.roots, [0])
+    } else {
+        assert_eq(panel.roots, [0, 1])
+        assert_eq(panel.nodes[1].action, Some(editor.Action(name: "focus", int_arg: 2)))
+    }
     assert_eq(panel.nodes[0].text, "prior")
     assert_eq(panel.nodes[0].detail, "src/b [+]")
     assert_eq(panel.nodes[0].value, 1)
     assert_eq(panel.nodes[0].action, Some(editor.Action(name: "show", int_arg: 1)))
-    assert_eq(panel.nodes[1].action, Some(editor.Action(name: "focus", int_arg: 2)))
 }
 
 test "an empty workspace produces an empty picker" {

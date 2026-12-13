@@ -132,12 +132,12 @@ pub use plugin_manager::{
     BUNDLE_EXTENSION, BUNDLE_FORMAT, BUNDLE_FORMAT_VERSION, BundleFile, CatalogEntry,
     CatalogEntryFormat, CatalogScanResult, CatalogWarning, InstalledExtension, MANIFEST_FILE,
     PLUGIN_TEMPLATE, PackOptions, PackedBundle, PluginBundle, PluginManifest,
-    RESERVED_BUILTIN_NAMES, THEME_TEMPLATE, default_bundle_filename, discover_local_catalog,
-    inspect_project_source, install_extension_from_git, installed_plugin_entry,
-    is_bundle_file_name, is_reserved_builtin_name, list_installed_extensions, normalize_repo_spec,
-    pack_extension, parse_and_verify_bundle, parse_plugin_manifest, read_and_verify_bundle,
-    remove_extension, scaffold_plugin_project, scaffold_theme_project, sha256_hex,
-    update_extension_from_git, validate_name,
+    RESERVED_BUILTIN_NAMES, THEME_TEMPLATE, check_shareable_text, default_bundle_filename,
+    discover_local_catalog, inspect_project_source, install_extension_from_git,
+    installed_plugin_entry, is_bundle_file_name, is_reserved_builtin_name,
+    list_installed_extensions, normalize_repo_spec, pack_extension, parse_and_verify_bundle,
+    parse_plugin_manifest, read_and_verify_bundle, remove_extension, scaffold_plugin_project,
+    scaffold_theme_project, sha256_hex, update_extension_from_git, validate_name,
 };
 pub use projects::{
     MAX_PROJECTS, ProjectInfo, discover_projects, discover_projects_with, find_git_dir,
@@ -154,6 +154,9 @@ pub use stats::{
 pub use syntax::{
     ExtractedSymbol, SyntaxEngine, SyntaxSpan, SyntaxTokenKind, lex_markdown_line, lex_morrow_line,
     lex_org_line, org_outline, org_symbols,
+};
+pub use syntax::{
+    SyntaxNodeFacts, SyntaxSelect, SyntaxSelection, SyntaxTreeSnapshot, SyntaxTrees, SyntaxWalk,
 };
 pub use terminal::{
     AnsiSpan, KILL_HUP_GRACE, KILL_TERM_GRACE, MAX_TERM_COLS, MAX_TERM_LINE_CHARS,

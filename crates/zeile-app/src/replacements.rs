@@ -111,7 +111,7 @@ impl Surface {
     }
 
     /// The built-in plugin whose sidebar panel this surface is, if it is one.
-    const fn builtin_plugin(self) -> Option<&'static str> {
+    pub(crate) const fn builtin_plugin(self) -> Option<&'static str> {
         match self {
             Self::ProjectPicker => Some("projects"),
             Self::BufferPicker => Some("buffers"),
@@ -131,7 +131,7 @@ impl Surface {
     }
 
     /// The surface the built-in plugin `name` is the panel of.
-    fn for_plugin(name: &str) -> Option<Self> {
+    pub(crate) fn for_plugin(name: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
             .find(|s| s.builtin_plugin() == Some(name))

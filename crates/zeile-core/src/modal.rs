@@ -3712,8 +3712,18 @@ impl Workspace {
     /// Feeds a key press through the keymap and runs the resulting command.
     /// Every key is recorded in [`Workspace::key_trace`].
     pub fn handle_key(&mut self, key: KeyInput) -> CommandOutcome {
+        self.handle_key_with_filter(key, std::convert::identity)
+    }
+
+    /// Transform only unbound printable input in Insert mode. Bound commands,
+    /// prompts and key traces still see the original key.
+    pub fn handle_key_with_filter(
+        &mut self,
+        key: KeyInput,
+        filter: impl FnOnce(String) -> String,
+    ) -> CommandOutcome {
         let mode = self.mode;
-        let (outcome, what) = self.resolve_key(key);
+        let (outcome, what) = self.resolve_key(key, filter);
         let key = self.keymap.preset().format_key(&key.normalized());
         self.key_trace.push(KeyTraceEntry {
             key,
@@ -3834,7 +3844,11 @@ impl Workspace {
     }
 
     /// Resolves and runs one key; returns the outcome and its trace text.
-    fn resolve_key(&mut self, key: KeyInput) -> (CommandOutcome, String) {
+    fn resolve_key(
+        &mut self,
+        key: KeyInput,
+        filter: impl FnOnce(String) -> String,
+    ) -> (CommandOutcome, String) {
         if self.mode == Mode::CommandLine {
             self.last_was_kill = false;
             let outcome = self.command_line_key(key);
@@ -3874,6 +3888,10 @@ impl Workspace {
                 }
                 match self.unbound_key_command(k) {
                     Some(cmd) => {
+                        let cmd = match cmd {
+                            CommandId::InsertText(text) => CommandId::InsertText(filter(text)),
+                            other => other,
+                        };
                         let outcome = self.execute_command(cmd.clone());
                         let what = trace_outcome(&cmd, &outcome);
                         (outcome, what)

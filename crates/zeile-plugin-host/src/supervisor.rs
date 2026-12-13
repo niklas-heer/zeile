@@ -1110,6 +1110,51 @@ impl PluginSupervisor {
         self.dispatch_event(name, event, snap)
     }
 
+    /// Prepare a CPU-only job. The worker receives bytecode and the request,
+    /// never a snapshot or a broker. No UI or filesystem state is shared.
+    pub fn prepare_compute(
+        &self,
+        name: &str,
+        request: WorkRequest,
+    ) -> Option<impl FnOnce() -> Result<WorkReply, String> + Send + 'static + use<>> {
+        let p = self
+            .plugin(name)
+            .filter(|p| p.is_runnable() && !p.has_pending_reload())?;
+        let program = p.module.as_ref()?.program.clone();
+        let limits = self.limits.total_limits;
+        Some(move || {
+            let output =
+                morrow::eval_pure_value(&program, "work", &[request.to_host_value()], limits)
+                    .map_err(|e| e.to_string())?;
+            let reply = WorkReply::from_host_value(&output.value).map_err(|e| e.to_string())?;
+            if !reply.ok || reply.id != request.id || reply.payload_json.len() > 64 * 1024 {
+                return Err(
+                    "Expected a successful reply with the same id and at most 64 KiB".to_owned(),
+                );
+            }
+            Ok(reply)
+        })
+    }
+
+    /// A delayed reply may update private state but cannot issue editor writes
+    /// or queue another job after the initiating gesture has ended.
+    pub fn deliver_compute(
+        &mut self,
+        name: &str,
+        reply: WorkReply,
+        snap: &dyn HostDataProvider,
+    ) -> DispatchResult {
+        self.dispatch_update(
+            name,
+            PluginEvent::WorkDone {
+                id: reply.id,
+                payload_json: reply.payload_json,
+            },
+            snap,
+            WriteAccess::Denied,
+        )
+    }
+
     /// Run the plugin's optional `work(request)` export. Writes are transactional like
     /// `update`. Deliver the reply back with `dispatch_event(PluginEvent::WorkDone { .. })`.
     pub fn dispatch_work(
