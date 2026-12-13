@@ -313,7 +313,7 @@ fn capability_table_covers_every_interface_extern() {
         .collect();
     let described: BTreeSet<String> = EDITOR_EXTERNS.iter().map(|c| c.name.to_owned()).collect();
     assert_eq!(declared, described);
-    assert_eq!(declared.len(), 41);
+    assert_eq!(declared.len(), 50);
 }
 
 #[test]
@@ -969,7 +969,7 @@ fn multi_provider_agent_externs_are_appended_after_the_forge_externs() {
         .collect();
     assert_eq!(declared[38], "forge_checkout");
     assert_eq!(
-        declared[39..],
+        declared[39..41],
         ["agent_providers_json", "agent_threads_json"]
     );
     let signatures: Vec<&str> = EDITOR_INTERFACE_MR
@@ -1500,4 +1500,40 @@ fn every_builtin_source_passes_all_morrow_tests_including_properties() {
         }
     }
     assert!(total >= 259, "only {total} Morrow tests ran");
+}
+
+#[test]
+fn live_editing_externs_are_appended_with_truthful_capabilities() {
+    // ABI v1 stays backward-compatible: the live-editing externs come after the agent
+    // reads, in this order.
+    let declared: Vec<&str> = EDITOR_INTERFACE_MR
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("pub extern fn "))
+        .map(|rest| rest.split('(').next().unwrap_or_default())
+        .collect();
+    let start = declared
+        .iter()
+        .position(|n| *n == "cursor_byte")
+        .expect("cursor_byte is declared");
+    assert_eq!(declared[start - 1], "agent_threads_json");
+    let live = [
+        ("cursor_byte", CapabilityKind::ReadBuffer),
+        ("buffer_revision", CapabilityKind::ReadBuffer),
+        ("selections_json", CapabilityKind::ReadBuffer),
+        ("workspace_json", CapabilityKind::ReadWorkspaceMetadata),
+        ("set_selections", CapabilityKind::Navigate),
+        ("apply_edits", CapabilityKind::EditBuffer),
+        ("split_pane", CapabilityKind::Navigate),
+        ("focus_pane", CapabilityKind::Navigate),
+        ("show_buffer", CapabilityKind::Navigate),
+    ];
+    assert_eq!(
+        declared[start..start + live.len()],
+        live.map(|(name, _)| name)
+    );
+    for (name, kind) in live {
+        let qualified = format!("editor.{name}");
+        let cap = EDITOR_EXTERNS.iter().find(|c| c.name == qualified).unwrap();
+        assert_eq!(cap.kind, kind, "{name}");
+    }
 }

@@ -56,6 +56,9 @@ pub fn every_kind() -> List<editor.NodeKind> {
         editor.NodeKind::Button, editor.NodeKind::Badge, editor.NodeKind::Divider,
         editor.NodeKind::Meter, editor.NodeKind::Sparkline, editor.NodeKind::HeroCard,
         editor.NodeKind::ListItem, editor.NodeKind::StatLine, editor.NodeKind::Empty,
+        editor.NodeKind::Toggle, editor.NodeKind::TextInput, editor.NodeKind::Tabs,
+        editor.NodeKind::Tab, editor.NodeKind::Table, editor.NodeKind::TableRow,
+        editor.NodeKind::Grid, editor.NodeKind::Progress, editor.NodeKind::Slider,
     ]
 }
 
@@ -161,6 +164,7 @@ fn sample_view() -> PluginView {
                 ..GraphEdge::new("notes/a", "missing")
             }],
         },
+        surfaces: Vec::new(),
         keys: BTreeMap::from([
             ("s".to_owned(), Action::new("stage")),
             ("Enter".to_owned(), Action::new("visit")),

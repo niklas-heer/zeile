@@ -14,8 +14,9 @@
 //! }
 //! ```
 //!
-//! [`check_source`] is the whole surface. It takes the buffer text, never a path, so it
-//! works on unsaved edits. It always returns a report and never panics or returns `Err`.
+//! [`check_source`] takes the buffer text, never a path, so it works on unsaved edits. It
+//! always returns a report and never panics or returns `Err`. [`PreviewSession`] runs the
+//! same unsaved text as a live plugin inside a sandbox; see [Sandboxed preview](#sandboxed-preview).
 //!
 //! # What a check does
 //!
@@ -71,6 +72,45 @@
 //!   ([`zeile_protocol::eval_config`], [`crate::themes::load_theme_source`]) and would
 //!   report missing plugin exports here.
 
+//!
+//! # Sandboxed preview
+//!
+//! ```
+//! use zeile_plugin_host::authoring::PreviewSession;
+//! use zeile_plugin_host::{HostSnapshot, PluginBrokerPolicy};
+//! use zeile_protocol::{Action, PluginEvent};
+//!
+//! # let source = zeile_protocol::builtin_plugin_source("outline").unwrap();
+//! let (snap, policy) = (HostSnapshot::default(), PluginBrokerPolicy::default());
+//! let mut preview = PreviewSession::start(source).unwrap();
+//! let _view = preview.render(&snap, &policy).unwrap();
+//! let step = preview.dispatch(PluginEvent::Action(Action::new("click")), &snap, &policy);
+//! // `step.effects` lists what the plugin asked the editor to do. None of it happened.
+//! assert!(step.error.is_none());
+//! ```
+//!
+//! A [`PreviewSession`] is one unsaved source compiled and running against its own private
+//! state. It is the real plugin loop (`init`, `update`, `view`, `work`, `migrate`) with the
+//! real budget and broker, minus everything that leaves the session:
+//!
+//! - It is not registered with a [`crate::PluginSupervisor`]. Nothing is installed,
+//!   activated, hot reloaded, or recorded in the replay ring.
+//! - The capability lockfile is not read, written, or consulted. A preview needs no
+//!   approval because it cannot act: see the next point.
+//! - Every write the plugin makes is answered like an approved write (the plugin sees
+//!   `true` when the broker policy would admit it), captured, and returned as a
+//!   [`PreviewEffect`]. The session never applies one and has no way to. Toasts are
+//!   captured the same way. `editor.request_work` runs the session's own `work` export and
+//!   feeds the reply back as `Event::WorkDone`, as the editor would.
+//! - Reads answer from the [`HostDataProvider`] the caller passes. Pass
+//!   `HostSnapshot::default()` for a preview that sees no editor data at all.
+//! - A trap, a cancelled run, or an undecodable result leaves the state as it was.
+//!
+//! A session is `Send`: compile and start it on a worker, then drive it where the snapshot
+//! lives. When the draft changes, start a new session and call
+//! [`PreviewSession::carry_state`] to keep the user's place.
+
+use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use morrow::{
@@ -78,10 +118,13 @@ use morrow::{
     compile_with_sources,
 };
 use zeile_protocol::{
-    CapabilitySummary, PLUGIN_EXPORTS, REQUIRED_PLUGIN_EXPORTS, ROOT_MODULE, source_set,
+    CapabilitySummary, CompiledModule, HostCodec, PLUGIN_EXPORTS, PluginEvent, PluginView,
+    REQUIRED_PLUGIN_EXPORTS, ROOT_MODULE, StateEnvelope, UiToast, WorkReply, WorkRequest,
+    compile_plugin, decode_view, source_set,
 };
 
-use crate::runner::PluginLimits;
+use crate::bridge::{HostDataProvider, HostSnapshot, PluginBrokerPolicy, QueuedWrite, WriteAccess};
+use crate::runner::{PluginLimits, RunOutput, run_export};
 
 /// Largest source [`check_source`] compiles, in bytes.
 pub const MAX_AUTHORING_SOURCE_BYTES: usize = 1024 * 1024;
@@ -184,6 +227,9 @@ fn check(source: &str, run_tests: bool) -> AuthoringReport {
         && !has_errors(&report)
     {
         let summary = contract_messages(program, &mut report.messages);
+        if let Err(error) = zeile_protocol::sources::plugin_extensions(program) {
+            report.messages.push(note(error.to_string(), true));
+        }
         if run_tests && !has_errors(&report) {
             tests_skipped = run_inline_tests(program, &analysis, source, &mut report);
         }
@@ -444,6 +490,317 @@ fn summarize(
     parts.join(" · ")
 }
 
+// ---------------------------------------------------------------------------------------
+// Sandboxed preview
+// ---------------------------------------------------------------------------------------
+
+/// Most `work` requests one [`PreviewSession::dispatch`] runs before it stops the chain.
+pub const MAX_PREVIEW_WORK_ITEMS: usize = 8;
+
+/// Most captured writes one [`PreviewStep`] lists; the rest are counted in
+/// [`PreviewStep::effects_dropped`].
+pub const MAX_PREVIEW_EFFECTS: usize = 32;
+
+/// A write the previewed plugin asked for. It was captured, never applied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewEffect {
+    /// The host function, such as `editor.git_commit`.
+    pub extern_name: &'static str,
+    /// The decoded call, such as `GitCommit { message: "wip" }`.
+    pub detail: String,
+}
+
+/// What one [`PreviewSession::dispatch`] did inside the sandbox.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PreviewStep {
+    /// The rendered trap or decode error of the run that failed. The state is then the
+    /// one before that run.
+    pub error: Option<String>,
+    /// Writes the plugin made, in call order. None was applied.
+    pub effects: Vec<PreviewEffect>,
+    /// Writes past [`MAX_PREVIEW_EFFECTS`].
+    pub effects_dropped: usize,
+    /// Toasts the plugin emitted. None was shown.
+    pub toasts: Vec<UiToast>,
+    /// Calls the broker policy refused (the plugin saw `false`), and notes about work the
+    /// sandbox did not run.
+    pub refused: Vec<String>,
+    /// Fuel used by every run of this step together.
+    pub fuel_used: u64,
+    /// Exports run: the `update`, plus each `work` and its `update`.
+    pub runs: usize,
+}
+
+/// One unsaved plugin source running in a sandbox. See the
+/// [module documentation](self#sandboxed-preview) for what it can and cannot do.
+#[derive(Clone, Debug)]
+pub struct PreviewSession {
+    module: CompiledModule,
+    capabilities: CapabilitySummary,
+    limits: PluginLimits,
+    initial: StateEnvelope,
+    state: StateEnvelope,
+    view: Option<PluginView>,
+}
+
+impl PreviewSession {
+    /// Compile `source` as a plugin and run its `init` (no editor data, writes refused).
+    ///
+    /// Fails with the rendered compiler diagnostics, a missing required export, a host
+    /// call outside the `editor` interface, or a failed `init`. Never panics.
+    pub fn start(source: &str) -> Result<Self, String> {
+        // A compiler bug must not take the editor down while the user is mid-edit.
+        catch_unwind(AssertUnwindSafe(|| Self::start_checked(source))).unwrap_or_else(|_| {
+            Err("internal error: the Morrow toolchain panicked while starting the preview".into())
+        })
+    }
+
+    fn start_checked(source: &str) -> Result<Self, String> {
+        if source.len() > MAX_AUTHORING_SOURCE_BYTES {
+            return Err(format!(
+                "source is {} bytes; previews accept at most {MAX_AUTHORING_SOURCE_BYTES}",
+                source.len()
+            ));
+        }
+        let module = compile_plugin(source, false).map_err(|error| error.to_string())?;
+        let capabilities = CapabilitySummary::for_exports(&module.program, PLUGIN_EXPORTS);
+        if !capabilities.unknown.is_empty() {
+            let names: Vec<&str> = capabilities.unknown.iter().map(String::as_str).collect();
+            return Err(format!(
+                "plugin calls unknown host functions: {}",
+                names.join(", ")
+            ));
+        }
+        let limits = PluginLimits::default();
+        let out = run_export(
+            &module,
+            "init",
+            &[],
+            &HostSnapshot::default(),
+            &PluginBrokerPolicy::default(),
+            &limits,
+            WriteAccess::Denied,
+        );
+        let initial = decode_state("init", out)?;
+        Ok(Self {
+            module,
+            capabilities,
+            limits,
+            state: initial.clone(),
+            initial,
+            view: None,
+        })
+    }
+
+    /// Declarations available only in the sandbox. Never register the draft.
+    pub fn extensions(&self) -> &zeile_protocol::Extensions {
+        &self.module.extensions
+    }
+
+    /// What the plugin would ask the user to approve if it were installed.
+    pub const fn capabilities(&self) -> &CapabilitySummary {
+        &self.capabilities
+    }
+
+    /// The sandbox state. It lives in this session only.
+    pub const fn state(&self) -> &StateEnvelope {
+        &self.state
+    }
+
+    /// The view of the last successful [`Self::render`].
+    pub const fn view(&self) -> Option<&PluginView> {
+        self.view.as_ref()
+    }
+
+    /// Whether the state differs from the one `init` returned.
+    pub fn is_modified(&self) -> bool {
+        self.state != self.initial
+    }
+
+    /// Go back to the state `init` returned.
+    pub fn reset(&mut self) {
+        self.state = self.initial.clone();
+        self.view = None;
+    }
+
+    /// Continue from `previous`, the state of the session this one replaces, the way a hot
+    /// reload would: through `migrate(previous)` when the source exports it, unchanged
+    /// otherwise. On failure the state stays as it was.
+    pub fn carry_state(&mut self, previous: &StateEnvelope) -> Result<(), String> {
+        let state = if self.module.program.find_export("migrate").is_some() {
+            let out = run_export(
+                &self.module,
+                "migrate",
+                &[previous.to_host_value()],
+                &HostSnapshot::default(),
+                &PluginBrokerPolicy::default(),
+                &self.limits,
+                WriteAccess::Denied,
+            );
+            decode_state("migrate", out)?
+        } else {
+            previous.clone()
+        };
+        self.state = state;
+        self.view = None;
+        Ok(())
+    }
+
+    /// Run `view(state)` against `snap` (writes refused) and keep the result. On failure
+    /// the previous view stays available through [`Self::view`].
+    pub fn render(
+        &mut self,
+        snap: &dyn HostDataProvider,
+        policy: &PluginBrokerPolicy,
+    ) -> Result<&PluginView, String> {
+        let out = run_export(
+            &self.module,
+            "view",
+            &[self.state.to_host_value()],
+            snap,
+            policy,
+            &self.limits,
+            WriteAccess::Denied,
+        );
+        let view = out
+            .result
+            .map_err(|error| error.rendered)
+            .and_then(|value| decode_view(&value).map_err(|error| format!("view: {error}")))?;
+        Ok(self.view.insert(view))
+    }
+
+    /// Run `update(state, event)` and the work it requests, all inside the sandbox.
+    ///
+    /// Writes are checked against `policy` exactly as for an installed plugin, so the
+    /// plugin takes the branch it would really take, and are then returned in the step
+    /// instead of being applied. Call [`Self::render`] afterwards to see the new state.
+    pub fn dispatch(
+        &mut self,
+        event: PluginEvent,
+        snap: &dyn HostDataProvider,
+        policy: &PluginBrokerPolicy,
+    ) -> PreviewStep {
+        let mut step = PreviewStep::default();
+        let mut queue = VecDeque::new();
+        self.update(&event, snap, policy, &mut step, &mut queue);
+        let mut ran = 0;
+        while step.error.is_none()
+            && let Some(request) = queue.pop_front()
+        {
+            if ran >= MAX_PREVIEW_WORK_ITEMS {
+                step.refused.push(format!(
+                    "stopped after {MAX_PREVIEW_WORK_ITEMS} work items ({} not run)",
+                    queue.len() + 1
+                ));
+                break;
+            }
+            ran += 1;
+            if let Some(reply) = self.work(&request, snap, policy, &mut step, &mut queue) {
+                let done = PluginEvent::WorkDone {
+                    id: reply.id,
+                    payload_json: reply.payload_json,
+                };
+                self.update(&done, snap, policy, &mut step, &mut queue);
+            }
+        }
+        step
+    }
+
+    fn update(
+        &mut self,
+        event: &PluginEvent,
+        snap: &dyn HostDataProvider,
+        policy: &PluginBrokerPolicy,
+        step: &mut PreviewStep,
+        queue: &mut VecDeque<WorkRequest>,
+    ) {
+        let args = [self.state.to_host_value(), event.to_host_value()];
+        let out = self.run_capturing("update", &args, snap, policy, step, queue);
+        match decode_state("update", out) {
+            Ok(state) => self.state = state,
+            Err(error) => step.error = Some(error),
+        }
+    }
+
+    fn work(
+        &self,
+        request: &WorkRequest,
+        snap: &dyn HostDataProvider,
+        policy: &PluginBrokerPolicy,
+        step: &mut PreviewStep,
+        queue: &mut VecDeque<WorkRequest>,
+    ) -> Option<WorkReply> {
+        if self.module.program.find_export("work").is_none() {
+            step.refused.push(format!(
+                "work `{}` was requested, but the plugin has no `work` export",
+                request.id
+            ));
+            return None;
+        }
+        let args = [request.to_host_value()];
+        let out = self.run_capturing("work", &args, snap, policy, step, queue);
+        let reply = out
+            .result
+            .map_err(|error| error.rendered)
+            .and_then(|value| {
+                WorkReply::from_host_value(&value).map_err(|error| format!("work: {error}"))
+            });
+        match reply {
+            Ok(reply) => Some(reply),
+            Err(error) => {
+                step.error = Some(error);
+                None
+            }
+        }
+    }
+
+    /// Run a writing export and move what it queued into `step`. Nothing leaves the
+    /// session: writes become [`PreviewEffect`]s and requested work goes to `queue`.
+    fn run_capturing(
+        &self,
+        export: &str,
+        args: &[morrow::HostValue],
+        snap: &dyn HostDataProvider,
+        policy: &PluginBrokerPolicy,
+        step: &mut PreviewStep,
+        queue: &mut VecDeque<WorkRequest>,
+    ) -> RunOutput {
+        let mut out = run_export(
+            &self.module,
+            export,
+            args,
+            snap,
+            policy,
+            &self.limits,
+            WriteAccess::Transactional,
+        );
+        step.runs += 1;
+        step.fuel_used = step.fuel_used.saturating_add(out.telemetry.fuel_used);
+        for write in std::mem::take(&mut out.writes) {
+            match write {
+                QueuedWrite::RequestWork(request) => queue.push_back(request),
+                _ if step.effects.len() >= MAX_PREVIEW_EFFECTS => step.effects_dropped += 1,
+                write => step.effects.push(PreviewEffect {
+                    extern_name: write.extern_name(),
+                    detail: format!("{write:?}"),
+                }),
+            }
+        }
+        step.toasts.append(&mut out.toasts);
+        step.refused
+            .extend(out.rejected.iter().map(ToString::to_string));
+        out
+    }
+}
+
+fn decode_state(export: &str, out: RunOutput) -> Result<StateEnvelope, String> {
+    out.result
+        .map_err(|error| error.rendered)
+        .and_then(|value| {
+            StateEnvelope::from_host_value(&value).map_err(|error| format!("{export}: {error}"))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -692,6 +1049,221 @@ test "needs the host" {
                 }
             }
         }
+    }
+
+    const COUNTER: &str = r#"import editor
+
+fn spin(n: Int) -> Int { spin(n + 1) + 1 }
+
+fn bump(state: editor.StateEnvelope) -> editor.StateEnvelope {
+    editor.StateEnvelope(version: state.version + 1, json: state.json)
+}
+
+pub fn init() -> editor.StateEnvelope { editor.StateEnvelope(version: 1, json: "fresh") }
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    match ev {
+        editor.Event::Action(a) => if a.name == "commit" {
+            let ok = editor.git_commit(a.text_arg)
+            let _ = editor.set_status("committing")
+            let _ = editor.notify("info", "Committed", "", "")
+            editor.StateEnvelope(version: state.version + 1, json: if ok { "accepted" } else { "refused" })
+        } else if a.name == "spin" {
+            let _ = spin(0)
+            bump(state)
+        } else if a.name == "fetch" {
+            let _ = editor.request_work(editor.WorkRequest(id: "job", kind: "fetch"))
+            bump(state)
+        } else {
+            bump(state)
+        },
+        editor.Event::WorkDone(id, payload) => editor.StateEnvelope(version: state.version + 10, json: id + "=" + payload),
+        _ => state,
+    }
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    let _ = editor.set_status("from view")
+    editor.PluginView(
+        title: "v" + state.version.to_string() + " " + state.json + " @" + editor.buffer_path(),
+        mode_name: "counter",
+    )
+}
+"#;
+
+    const WORKER: &str = r#"
+pub fn work(req: editor.WorkRequest) -> editor.WorkReply {
+    let _ = editor.git_stage("notes.md")
+    editor.WorkReply(id: req.id, ok: true, payload_json: req.kind)
+}
+"#;
+
+    fn action(name: &str) -> PluginEvent {
+        PluginEvent::Action(zeile_protocol::Action::new(name).with_text("wip"))
+    }
+
+    fn snapshot(path: &str) -> HostSnapshot {
+        HostSnapshot {
+            buffer_path: path.to_owned(),
+            ..HostSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn a_preview_runs_real_actions_against_its_own_state_and_applies_no_write() {
+        let policy = PluginBrokerPolicy::default();
+        let snap = snapshot("notes.md");
+        let mut preview = PreviewSession::start(COUNTER).unwrap();
+        assert!(!preview.capabilities().is_pure());
+        assert!(!preview.is_modified());
+        // `view` reads the editor through the snapshot, and its write is refused.
+        assert_eq!(
+            preview.render(&snap, &policy).unwrap().title,
+            "v1 fresh @notes.md"
+        );
+
+        let step = preview.dispatch(action("commit"), &snap, &policy);
+
+        assert_eq!(step.error, None, "{step:#?}");
+        // The plugin saw the commit accepted, as it would once approved...
+        assert_eq!(preview.state().json, "accepted");
+        assert!(preview.is_modified());
+        // ...and all it produced is a description of what it asked for.
+        let names: Vec<&str> = step.effects.iter().map(|e| e.extern_name).collect();
+        assert_eq!(names, ["editor.git_commit", "editor.set_status"]);
+        assert!(step.effects[0].detail.contains("wip"), "{step:#?}");
+        assert_eq!(step.toasts.len(), 1);
+        assert_eq!((step.runs, step.effects_dropped), (1, 0));
+        assert!(step.fuel_used > 0);
+        assert_eq!(
+            preview.render(&snap, &policy).unwrap().title,
+            "v2 accepted @notes.md"
+        );
+
+        // A write the broker policy would refuse is refused in the preview too.
+        let refused = preview.dispatch(
+            PluginEvent::Action(zeile_protocol::Action::new("commit")),
+            &snap,
+            &policy,
+        );
+        assert_eq!(preview.state().json, "refused");
+        assert!(!refused.refused.is_empty(), "{refused:#?}");
+        assert!(
+            refused
+                .effects
+                .iter()
+                .all(|e| e.extern_name != "editor.git_commit")
+        );
+
+        preview.reset();
+        assert!(!preview.is_modified());
+        assert!(preview.view().is_none());
+    }
+
+    #[test]
+    fn a_failed_action_keeps_the_state_and_reports_the_trap() {
+        let policy = PluginBrokerPolicy::default();
+        let snap = HostSnapshot::default();
+        let mut preview = PreviewSession::start(COUNTER).unwrap();
+        let _ = preview.dispatch(action("anything"), &snap, &policy);
+        let before = preview.state().clone();
+
+        let step = preview.dispatch(action("spin"), &snap, &policy);
+
+        assert!(step.error.is_some(), "{step:#?}");
+        assert!(step.effects.is_empty() && step.toasts.is_empty());
+        assert_eq!(preview.state(), &before);
+        assert!(preview.render(&snap, &policy).is_ok());
+    }
+
+    #[test]
+    fn requested_work_runs_inside_the_sandbox() {
+        let policy = PluginBrokerPolicy::default();
+        let snap = HostSnapshot::default();
+        let source = format!("{COUNTER}{WORKER}");
+        let mut preview = PreviewSession::start(&source).unwrap();
+
+        let step = preview.dispatch(action("fetch"), &snap, &policy);
+
+        assert_eq!(step.error, None, "{step:#?}");
+        // update, work, update(WorkDone)
+        assert_eq!(step.runs, 3);
+        assert_eq!(preview.state().version, 12);
+        assert_eq!(preview.state().json, "job=fetch");
+        let names: Vec<&str> = step.effects.iter().map(|e| e.extern_name).collect();
+        assert_eq!(names, ["editor.git_stage"]);
+
+        // Without a `work` export the request is reported, not silently dropped.
+        let mut plain = PreviewSession::start(COUNTER).unwrap();
+        let step = plain.dispatch(action("fetch"), &snap, &policy);
+        assert_eq!(step.error, None);
+        assert_eq!(plain.state().version, 2);
+        assert!(step.refused.iter().any(|r| r.contains("no `work` export")));
+    }
+
+    #[test]
+    fn an_edited_draft_continues_from_the_previous_state() {
+        let policy = PluginBrokerPolicy::default();
+        let snap = HostSnapshot::default();
+        let mut old = PreviewSession::start(COUNTER).unwrap();
+        let _ = old.dispatch(action("anything"), &snap, &policy);
+        assert_eq!(old.state().version, 2);
+
+        // Without `migrate` the state is taken over as it is.
+        let edited = COUNTER.replace("mode_name: \"counter\"", "mode_name: \"edited\"");
+        let mut next = PreviewSession::start(&edited).unwrap();
+        next.carry_state(old.state()).unwrap();
+        assert_eq!(next.state(), old.state());
+        assert_eq!(next.render(&snap, &policy).unwrap().mode_name, "edited");
+
+        // With `migrate` the new source decides.
+        let migrating = format!(
+            "{COUNTER}\npub fn migrate(old: editor.StateEnvelope) -> editor.StateEnvelope {{\n    editor.StateEnvelope(version: old.version + 100, json: \"migrated\")\n}}\n"
+        );
+        let mut next = PreviewSession::start(&migrating).unwrap();
+        next.carry_state(old.state()).unwrap();
+        assert_eq!(next.state().version, 102);
+        assert_eq!(next.state().json, "migrated");
+
+        // A failing `migrate` leaves the fresh state in place.
+        let broken = format!(
+            "{COUNTER}\npub fn migrate(old: editor.StateEnvelope) -> editor.StateEnvelope {{\n    let _ = spin(0)\n    old\n}}\n"
+        );
+        let mut next = PreviewSession::start(&broken).unwrap();
+        assert!(next.carry_state(old.state()).is_err());
+        assert!(!next.is_modified());
+    }
+
+    #[test]
+    fn a_draft_that_cannot_run_starts_no_preview() {
+        let oversized = "/".repeat(MAX_AUTHORING_SOURCE_BYTES + 1);
+        let traps_in_init = COUNTER.replace(
+            "editor.StateEnvelope(version: 1, json: \"fresh\") }",
+            "let _ = spin(0)\n    editor.StateEnvelope(version: 1, json: \"fresh\") }",
+        );
+        assert_ne!(traps_in_init, COUNTER);
+        let inputs = [
+            "",
+            "pub fn init( -> {",
+            "import editor\npub fn helper() -> Int { 1 }\n",
+            &PLUGIN[..PLUGIN.len() / 2],
+            oversized.as_str(),
+            traps_in_init.as_str(),
+        ];
+        for input in inputs {
+            let error = PreviewSession::start(input).err();
+            assert!(
+                error.as_ref().is_some_and(|e| !e.is_empty()),
+                "started {:?}",
+                &input[..input.len().min(40)]
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_can_move_to_another_thread() {
+        fn assert_send<T: Send>() {}
+        assert_send::<PreviewSession>();
     }
 
     #[test]

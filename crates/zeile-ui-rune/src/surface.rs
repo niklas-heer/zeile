@@ -1,0 +1,502 @@
+//! Third-party plugin contributions on the editor surfaces: status line, toolbar, tab
+//! strip, gutter, inline line chips, and the editor context menu.
+//!
+//! Every contribution draws from its [`UiNode`] (`text`, `detail`, `icon`, `face`,
+//! `action`), carries a tooltip naming the plugin and node it came from, and stays inside
+//! fixed bounds however long its text is or however many a plugin sends. A press sends
+//! [`UiCommand::PluginAction`]; a secondary press sends [`UiCommand::InspectPlugin`].
+
+use std::collections::HashSet;
+
+use rune::tok::TextStyle;
+use rune::{Color, El, PointerPress, Tx, col, el, row, text};
+use zeile_core::{BufferKind, PaneId};
+use zeile_protocol::{Face, UiNode};
+
+use crate::host::{SurfaceItem, UiCommand};
+use crate::icons;
+use crate::motion;
+use crate::state::UiState;
+use crate::theme::Theme;
+
+/// Most items drawn in the status line.
+pub(crate) const MAX_STATUS: usize = 6;
+/// Most items drawn in the command strip.
+pub(crate) const MAX_TOOLBAR: usize = 6;
+/// Most items drawn in the active tab strip.
+pub(crate) const MAX_TAB: usize = 4;
+/// Most inline chips drawn after one source line.
+pub(crate) const MAX_INLINE: usize = 2;
+/// Most rows in the editor context menu.
+pub(crate) const MAX_CONTEXT: usize = 12;
+/// Characters of `text` or `detail` kept before the layout truncates the rest.
+const MAX_CHARS: usize = 80;
+/// Widest a chip's label draws in the status line, toolbar, and tab strip.
+const CHIP_TEXT_W: f32 = 160.0;
+/// Widest an inline chip's label draws.
+const INLINE_TEXT_W: f32 = 220.0;
+/// Width of the context menu.
+pub(crate) const MENU_W: f32 = 260.0;
+const MENU_ROW_H: f32 = 26.0;
+const MENU_PAD: f32 = 5.0;
+
+/// The context menu the user opened with a secondary click in a source pane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SurfaceMenu {
+    pub pane: PaneId,
+    /// Window point of the click.
+    pub x: f32,
+    pub y: f32,
+}
+
+/// The items of `slot`, first `max` distinct ones (by plugin and node id, and line for
+/// line slots). Items without anything to show (no text, no known icon) are skipped.
+pub(crate) fn slot_items<'a>(
+    items: &'a [SurfaceItem],
+    slot: &str,
+    max: usize,
+) -> Vec<&'a SurfaceItem> {
+    let mut seen = HashSet::new();
+    items
+        .iter()
+        .filter(|i| i.slot == slot && drawable(&i.node))
+        .filter(|i| seen.insert((i.plugin.as_str(), i.node.id.as_str(), i.line)))
+        .take(max)
+        .collect()
+}
+
+/// Whether a node has a label or an icon Zeile can draw.
+fn drawable(n: &UiNode) -> bool {
+    !n.text.trim().is_empty() || icons::lookup(&n.icon).is_some()
+}
+
+/// `s` cut to [`MAX_CHARS`] characters, on one line.
+fn bounded(s: &str) -> String {
+    let one_line = s.split(['\n', '\r']).next().unwrap_or_default().trim();
+    if one_line.chars().count() > MAX_CHARS {
+        let mut out: String = one_line.chars().take(MAX_CHARS - 1).collect();
+        out.push('…');
+        out
+    } else {
+        one_line.to_owned()
+    }
+}
+
+/// Tooltip text: what the item says, then where it came from.
+pub(crate) fn provenance(item: &SurfaceItem) -> String {
+    let n = &item.node;
+    let mut lines = Vec::new();
+    let label = bounded(&n.text);
+    if !label.is_empty() {
+        lines.push(label);
+    }
+    let detail = bounded(&n.detail);
+    if !detail.is_empty() {
+        lines.push(detail);
+    }
+    lines.push(format!(
+        "Plugin {} · node {}",
+        bounded(&item.plugin),
+        bounded(&n.id)
+    ));
+    lines.push(if n.action.is_some() {
+        "Click to run · right-click to inspect".to_owned()
+    } else {
+        "Right-click to inspect".to_owned()
+    });
+    lines.join("\n")
+}
+
+/// The accessible name: the label, or the node id when the item is icon-only.
+fn accessible(item: &SurfaceItem) -> String {
+    let label = bounded(&item.node.text);
+    let name = if label.is_empty() {
+        bounded(&item.node.id)
+    } else {
+        label
+    };
+    format!("{name} ({})", bounded(&item.plugin))
+}
+
+/// A layout key for `item` in `slot`, unique per plugin, node, and line.
+pub(crate) fn item_key(slot: &str, item: &SurfaceItem) -> String {
+    match item.line {
+        Some(line) if matches!(slot, SurfaceItem::GUTTER | SurfaceItem::INLINE) => {
+            format!("surface-{slot}-{}-{}-{line}", item.plugin, item.node.id)
+        }
+        _ => format!("surface-{slot}-{}-{}", item.plugin, item.node.id),
+    }
+}
+
+/// The colour of `face`, with `fallback` for [`Face::Default`].
+fn tone(t: &Theme, face: Face, fallback: Color) -> Color {
+    if face == Face::Default {
+        fallback
+    } else {
+        t.proto_face(face)
+    }
+}
+
+/// Wires a press (the node's action) and a secondary press (inspect) onto `e`.
+fn interactive(e: El, item: &SurfaceItem) -> El {
+    let plugin = item.plugin.clone();
+    let node = item.node.id.clone();
+    let e = e
+        .label(accessible(item))
+        .help(provenance(item))
+        .on_secondary_press(move |s: &mut UiState, _: PointerPress, _: &mut Tx| {
+            s.surface_menu = None;
+            s.host.command(UiCommand::InspectPlugin {
+                plugin: plugin.clone(),
+                node: node.clone(),
+            });
+        });
+    match item.node.action.clone() {
+        Some(action) => {
+            let plugin = item.plugin.clone();
+            e.on_press(move |s: &mut UiState| {
+                s.surface_menu = None;
+                s.host.command(UiCommand::PluginAction {
+                    plugin: plugin.clone(),
+                    action: action.clone(),
+                });
+            })
+        }
+        // Presses on a passive item stop here rather than reaching the pane under it.
+        None => e.on_background_press(|_: &mut UiState| {}),
+    }
+}
+
+/// An icon and label chip for the status line, toolbar, or tab strip.
+fn chip(t: &Theme, slot: &str, item: &SurfaceItem, size: f32, h: f32) -> El {
+    let n = &item.node;
+    let color = tone(t, n.face, t.muted);
+    let mut r = row()
+        .key(item_key(slot, item))
+        .h(h)
+        .px(5.0)
+        .gap(4.0)
+        .radius(5.0)
+        .center_y()
+        .min_w(0.0)
+        .shrink();
+    if n.action.is_some() {
+        r = r.hover_fill(t.raised);
+    }
+    if icons::lookup(&n.icon).is_some() {
+        r = r.child(icons::glyph(&n.icon, size + 1.0, color));
+    }
+    let label = bounded(&n.text);
+    if !label.is_empty() {
+        r = r.child(
+            text(label)
+                .font(TextStyle::new(size, if n.active { 600.0 } else { 500.0 }))
+                .color(if n.active { t.text } else { color })
+                .max_w(CHIP_TEXT_W)
+                .min_w(0.0)
+                .truncate(),
+        );
+    }
+    motion::quick(interactive(r, item))
+}
+
+/// A clipped group of chips that gives way first when its bar runs short of room.
+fn group(key: &str, max_w: f32, chips: Vec<El>) -> Option<El> {
+    if chips.is_empty() {
+        return None;
+    }
+    Some(
+        row()
+            .key(key.to_owned())
+            .gap(2.0)
+            .center_y()
+            .min_w(0.0)
+            .max_w(max_w)
+            .shrink()
+            .clip_x()
+            .clip_fade_x_edges(0.0, 12.0)
+            .children(chips),
+    )
+}
+
+/// Status line contributions.
+pub(crate) fn status_items(s: &UiState, t: &Theme) -> Option<El> {
+    let chips = slot_items(s.host.surface_items(), SurfaceItem::STATUS, MAX_STATUS)
+        .into_iter()
+        .map(|i| chip(t, SurfaceItem::STATUS, i, 11.0, 18.0))
+        .collect();
+    group("surface-status", 420.0, chips)
+}
+
+/// Command strip contributions.
+pub(crate) fn toolbar_items(s: &UiState, t: &Theme, compact: bool) -> Option<El> {
+    let h = if compact { 22.0 } else { 26.0 };
+    let size = if compact { 11.0 } else { 12.0 };
+    let chips = slot_items(s.host.surface_items(), SurfaceItem::TOOLBAR, MAX_TOOLBAR)
+        .into_iter()
+        .map(|i| chip(t, SurfaceItem::TOOLBAR, i, size, h))
+        .collect();
+    group("surface-toolbar", 360.0, chips)
+}
+
+/// Tab strip contributions, drawn on the active pane's strip only.
+pub(crate) fn tab_items(s: &UiState, t: &Theme, pane: PaneId, compact: bool) -> Option<El> {
+    if pane != s.host.workspace().active_pane_id() {
+        return None;
+    }
+    let size = if compact { 10.5 } else { 11.0 };
+    let chips = slot_items(s.host.surface_items(), SurfaceItem::TAB, MAX_TAB)
+        .into_iter()
+        .map(|i| {
+            chip(
+                t,
+                SurfaceItem::TAB,
+                i,
+                size,
+                if compact { 18.0 } else { 20.0 },
+            )
+        })
+        .collect();
+    group(&format!("surface-tab-{}", pane.0), 280.0, chips)
+}
+
+/// Whether `pane` shows line contributions: it is the active pane, outside zen, on a text
+/// buffer.
+pub(crate) fn shows_line_items(s: &UiState, pane: PaneId) -> bool {
+    let ws = s.host.workspace();
+    pane == ws.active_pane_id()
+        && !s.zen.get()
+        && ws
+            .pane(pane)
+            .is_some_and(|p| matches!(ws.buffer(p.buffer_id), Some(BufferKind::Text(_))))
+}
+
+/// The first gutter contribution for source `line`.
+pub(crate) fn gutter_item(s: &UiState, line: usize) -> Option<&SurfaceItem> {
+    s.host
+        .surface_items()
+        .iter()
+        .find(|i| i.slot == SurfaceItem::GUTTER && i.line == Some(line) && drawable(&i.node))
+}
+
+/// A gutter mark `w` × `h`: the node's icon, or the first letter of its text.
+pub(crate) fn gutter_mark(t: &Theme, item: &SurfaceItem, w: f32, h: f32) -> El {
+    let n = &item.node;
+    let color = tone(t, n.face, t.accent);
+    let size = (w - 1.0).clamp(6.0, 12.0);
+    let inner = if icons::lookup(&n.icon).is_some() {
+        icons::glyph(&n.icon, size, color)
+    } else {
+        let letter: String = n.text.trim().chars().take(1).collect();
+        text(letter)
+            .font(TextStyle::new(size, 700.0))
+            .color(color)
+            .nowrap()
+    };
+    let mut e = el()
+        .key(item_key(SurfaceItem::GUTTER, item))
+        .size(w, h)
+        .shrink_by(0.0)
+        .center()
+        .radius(3.0)
+        .child(inner);
+    if n.action.is_some() {
+        e = e.hover_fill(t.raised);
+    }
+    interactive(e, item)
+}
+
+/// Inline chips after source `line`.
+pub(crate) fn inline_chips(s: &UiState, t: &Theme, line: usize) -> Vec<El> {
+    let items = s.host.surface_items();
+    let mut seen = HashSet::new();
+    items
+        .iter()
+        .filter(|i| i.slot == SurfaceItem::INLINE && i.line == Some(line) && drawable(&i.node))
+        .filter(|i| seen.insert((i.plugin.as_str(), i.node.id.as_str())))
+        .take(MAX_INLINE)
+        .map(|i| {
+            let n = &i.node;
+            let color = tone(t, n.face, t.muted);
+            let mut r = row()
+                .key(item_key(SurfaceItem::INLINE, i))
+                .ml(10.0)
+                .px(6.0)
+                .h(17.0)
+                .gap(4.0)
+                .radius(5.0)
+                .center_y()
+                .min_w(0.0)
+                .shrink()
+                .fill(color.alpha(0.1));
+            if n.action.is_some() {
+                r = r.hover_fill(color.alpha(0.18));
+            }
+            if icons::lookup(&n.icon).is_some() {
+                r = r.child(icons::glyph(&n.icon, 11.0, color));
+            }
+            let label = bounded(&n.text);
+            if !label.is_empty() {
+                r = r.child(
+                    text(label)
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(color)
+                        .max_w(INLINE_TEXT_W)
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            }
+            interactive(r, i)
+        })
+        .collect()
+}
+
+/// Opens the context menu at window point `p` over `pane`, when any plugin contributes to
+/// it there.
+pub(crate) fn open_menu(s: &mut UiState, pane: PaneId, p: PointerPress) {
+    let any = !slot_items(s.host.surface_items(), SurfaceItem::CONTEXT, 1).is_empty();
+    s.surface_menu = (any && shows_line_items(s, pane)).then_some(SurfaceMenu {
+        pane,
+        x: p.x,
+        y: p.y,
+    });
+}
+
+/// Height of a menu with `rows` rows.
+fn menu_h(rows: usize) -> f32 {
+    rows as f32 * MENU_ROW_H + MENU_PAD * 2.0
+}
+
+/// The top-left corner of a menu `rows` tall opened at `(x, y)`, kept inside the window.
+pub(crate) fn menu_origin(x: f32, y: f32, rows: usize, window: (f32, f32)) -> (f32, f32) {
+    let (w, h) = window;
+    let mh = menu_h(rows);
+    let x = x.min(w - MENU_W - 6.0).max(6.0);
+    // Flip above the pointer when it would run off the bottom.
+    let y = if y + mh + 6.0 > h { y - mh } else { y };
+    (x, y.min(h - mh - 6.0).max(6.0))
+}
+
+/// The open context menu, over a transparent scrim that closes it.
+pub(crate) fn context_menu(s: &UiState, t: &Theme, window: (f32, f32)) -> Option<El> {
+    let menu = s.surface_menu?;
+    if !shows_line_items(s, menu.pane) {
+        return None;
+    }
+    let items = slot_items(s.host.surface_items(), SurfaceItem::CONTEXT, MAX_CONTEXT);
+    if items.is_empty() {
+        return None;
+    }
+    let (x, y) = menu_origin(menu.x, menu.y, items.len(), window);
+    let mut card = col()
+        .key("surface-context-menu")
+        .absolute(x, y)
+        .w(MENU_W)
+        .padding(MENU_PAD)
+        .radius(8.0)
+        .fill(t.float.alpha(0.96))
+        .backdrop_blur(18.0)
+        .border(1.0, t.hairline_strong)
+        .shadow(12.0, 30.0, t.shadow)
+        .on_background_press(|_: &mut UiState| {});
+    for item in items {
+        let n = &item.node;
+        let color = tone(t, n.face, t.text);
+        let enabled = n.action.is_some();
+        let mut r = row()
+            .key(item_key(SurfaceItem::CONTEXT, item))
+            .w_full()
+            .h(MENU_ROW_H)
+            .px(7.0)
+            .gap(7.0)
+            .radius(5.0)
+            .center_y()
+            .min_w(0.0);
+        if enabled {
+            r = r.hover_fill(t.raised);
+        }
+        r = r.child(icons::glyph(
+            &n.icon,
+            13.0,
+            if enabled { color } else { t.dim },
+        ));
+        r = r.child(
+            text(bounded(&n.text))
+                .font(TextStyle::new(12.0, 500.0))
+                .color(if enabled { color } else { t.dim })
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
+        let detail = bounded(&n.detail);
+        if !detail.is_empty() {
+            r = r.child(
+                text(detail)
+                    .font(TextStyle::new(11.0, 450.0))
+                    .color(t.dim)
+                    .max_w(MENU_W * 0.4)
+                    .min_w(0.0)
+                    .truncate(),
+            );
+        }
+        card = card.child(interactive(r, item));
+    }
+    Some(
+        el().key("surface-context-scrim")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .on_background_press(|s: &mut UiState| s.surface_menu = None)
+            .on_secondary_press(|s: &mut UiState, _: PointerPress, _: &mut Tx| {
+                s.surface_menu = None;
+            })
+            .child(motion::quick(card)),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(slot: &str, id: &str, text: &str) -> SurfaceItem {
+        SurfaceItem {
+            plugin: "acme".into(),
+            slot: slot.into(),
+            node: UiNode::list_item(id, text, ""),
+            line: None,
+        }
+    }
+
+    #[test]
+    fn slots_are_bounded_deduplicated_and_skip_blank_nodes() {
+        let mut items: Vec<_> = (0..20)
+            .map(|i| item(SurfaceItem::STATUS, &format!("n{i}"), "x"))
+            .collect();
+        items.push(item(SurfaceItem::STATUS, "n0", "dup"));
+        items.insert(0, item(SurfaceItem::STATUS, "blank", "  "));
+        items.push(item("nowhere", "other", "x"));
+        let got = slot_items(&items, SurfaceItem::STATUS, MAX_STATUS);
+        assert_eq!(got.len(), MAX_STATUS);
+        assert_eq!(got[0].node.id, "n0");
+        assert!(got.iter().all(|i| i.node.id != "blank"));
+    }
+
+    #[test]
+    fn provenance_names_plugin_and_node_and_bounds_text() {
+        let long = "y".repeat(500);
+        let i = item(SurfaceItem::TAB, "lint-count", &long);
+        let tip = provenance(&i);
+        assert!(tip.contains("Plugin acme · node lint-count"), "{tip}");
+        assert!(tip.contains("Right-click to inspect"), "{tip}");
+        assert!(tip.lines().next().unwrap().chars().count() <= MAX_CHARS);
+        assert_eq!(bounded("one\ntwo"), "one");
+    }
+
+    #[test]
+    fn menu_stays_inside_the_window() {
+        let win = (800.0, 600.0);
+        assert_eq!(menu_origin(100.0, 100.0, 3, win), (100.0, 100.0));
+        let (x, y) = menu_origin(790.0, 590.0, 3, win);
+        assert!(x + MENU_W <= 800.0 && y + menu_h(3) <= 600.0, "{x} {y}");
+        let (x, y) = menu_origin(10.0, 10.0, 40, (300.0, 200.0));
+        assert!(x >= 6.0 && y >= 6.0, "{x} {y}");
+    }
+}

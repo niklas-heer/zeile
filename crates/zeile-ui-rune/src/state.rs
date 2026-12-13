@@ -197,6 +197,9 @@ pub struct UiState {
     pub(crate) followed_setting: RefCell<Option<String>>,
     /// The Config Studio's `config.mr` footer card is expanded.
     pub(crate) settings_source_open: bool,
+    /// The plugin context menu opened by a secondary click in a source pane.
+    pub(crate) panel_inputs: crate::panel::PanelInputs,
+    pub(crate) surface_menu: Option<crate::surface::SurfaceMenu>,
 }
 
 impl UiState {
@@ -240,6 +243,8 @@ impl UiState {
             followed_git: Cell::new(None),
             followed_setting: RefCell::new(None),
             settings_source_open: false,
+            panel_inputs: Default::default(),
+            surface_menu: None,
         }
     }
 
@@ -747,6 +752,7 @@ impl UiState {
         self.ruler_thumbs.borrow_mut().clear();
         self.scroll_restored.borrow_mut().clear();
         self.scroll_probes.borrow_mut().clear();
+        self.panel_inputs.retain_keys(&HashSet::new());
         true
     }
 

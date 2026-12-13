@@ -4,7 +4,9 @@
 //! Its buttons send `PluginAction`s for the pseudo-plugin [`INSPECTOR`] (`inspector:tab:keys`,
 //! `inspector:verify_replay:42`, ...), which the controller handles itself.
 //!
-//! The Morrow tab checks draft plugins and runs their tests with mocks.
+//! The Morrow tab checks draft plugins, runs their tests with mocks, and shows the draft
+//! running in a sandbox: its panel is embedded here with every action renamed to
+//! `inspector:preview:<action>`, so a click runs the draft's `update` and nothing else.
 //! Profile shows fuel hotspots, regression replays, sealed
 //! checkpoints, symbolic branch exploration (`inspector:explore`), and the behavioral impact
 //! of a pending reload (`inspector:impact`). Replays: the recorded host calls of the newest
@@ -16,12 +18,13 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use zeile_core::{CommandId, KeyInput, LogicalKey, Mode, Severity};
+use zeile_plugin_host::authoring::PreviewStep;
 use zeile_plugin_host::{
     ExploreSummary, PluginImpactSummary, PluginProfileSummary, PluginStatus, PluginTelemetry,
     RecordedHostCall, RegressionSummary, ReplayEntrySummary, SEAL_KEY_LEN, SealKey, SealStatus,
     TimeTravelDiff, source_sha256,
 };
-use zeile_protocol::{Action, Face, NodeKind, UiDocument, UiNode};
+use zeile_protocol::{Action, Face, MAX_UI_NODES, NodeKind, PluginView, UiDocument, UiNode};
 use zeile_ui_rune::SidebarPanel;
 
 use crate::controller::Controller;
@@ -38,6 +41,16 @@ const MAX_HOST_CALL_ROWS: usize = 4;
 /// Impact groups the impact card lists, and field changes per group.
 const MAX_IMPACT_GROUPS: usize = 3;
 const MAX_FIELD_CHANGES: usize = 2;
+
+/// View lines and key bindings of a previewed plugin the Morrow tab shows.
+const MAX_PREVIEW_LINES: usize = 300;
+const MAX_PREVIEW_KEYS: usize = 8;
+
+/// Captured writes, toasts, and refusals the Morrow tab lists for the last preview action.
+const MAX_PREVIEW_NOTES: usize = 6;
+
+/// Nodes of the Inspector document kept free for what follows an embedded preview.
+const PREVIEW_NODE_RESERVE: usize = 128;
 
 /// The longest one-line value the sidebar shows before eliding it.
 const MAX_LINE_CHARS: usize = 64;
@@ -447,6 +460,13 @@ impl Controller {
                     self.goto_plugin_message(index);
                 }
             }
+            // An action of the previewed draft: everything after the verb is its name.
+            "preview" => self.preview_action(Action {
+                name: arg.to_owned(),
+                ..action.clone()
+            }),
+            "preview_reset" => self.reset_plugin_preview(),
+            "preview_refresh" => self.refresh_plugin_preview(),
             "reload_plugins" => self.reload_plugins(),
             "reload_config" => self.reload_config(),
             "toggle_record" => {
@@ -1075,6 +1095,7 @@ impl Controller {
             };
             let pending = d.add(text("mr-busy", msg, Face::Muted));
             d.root(pending);
+            self.inspector_preview(d, key, false);
             return;
         };
         let summary = d.add(text(
@@ -1087,6 +1108,7 @@ impl Controller {
             },
         ));
         d.root(summary);
+        self.inspector_preview(d, key, true);
         let mut rows = vec![];
         for (i, m) in report.messages.iter().enumerate().take(24) {
             let face = if m.error {
@@ -1126,7 +1148,127 @@ impl Controller {
         }
         let info = d.add(text(
             "mr-info",
-            "Checks use the current buffer. Tests use mocks and leave installed plugins alone.",
+            "Checks and the preview use the current buffer. Tests use mocks. Nothing here installs, approves, or changes a plugin.",
+            Face::Muted,
+        ));
+        d.root(info);
+    }
+
+    /// The draft running in its sandbox: status, the plugin's own panel with live
+    /// buttons, and what the last action asked the editor to do. `checked`: the draft
+    /// at `key` has a report.
+    fn inspector_preview(
+        &self,
+        d: &mut Doc,
+        key: (zeile_core::BufferId, zeile_core::Revision),
+        checked: bool,
+    ) {
+        let Some(preview) = self.authoring.preview(key) else {
+            let (msg, face) = match self.authoring.preview_error(key) {
+                // The results below already list why a draft does not compile.
+                Some(_) if self.authoring.report(key).is_some_and(|r| !r.ok) => (
+                    "The preview starts when the draft compiles.".to_owned(),
+                    Face::Muted,
+                ),
+                Some(error) => (
+                    format!(
+                        "The preview could not start: {}",
+                        clip(first_line(error), 200)
+                    ),
+                    Face::Error,
+                ),
+                None if checked => return,
+                None => ("Starting preview…".to_owned(), Face::Muted),
+            };
+            let body = d.add(text("pv-none", msg, face));
+            let card = d.parent(heading_section("pv", "Preview"), vec![body]);
+            d.root(card);
+            return;
+        };
+        let current = preview.key == key;
+        let view = preview.session.view();
+        let title = view.map_or_else(
+            || "Preview".to_owned(),
+            |v| format!("Preview · {}", clip(&v.title, MAX_LINE_CHARS)),
+        );
+
+        let mut badges = vec![d.add(UiNode::badge("pv-sandbox", "Sandbox", Face::Accent))];
+        badges.push(if current {
+            d.add(UiNode::badge("pv-live", "Current draft", Face::Success))
+        } else {
+            d.add(UiNode::badge("pv-stale", "Older version", Face::Warning))
+        });
+        let mut children = vec![d.parent(UiNode::new("pv-badges", NodeKind::Row), badges)];
+        if !current {
+            let why = if self.authoring.preview_error(key).is_some() {
+                "The draft does not run yet. This is the last version that did."
+            } else {
+                "Updating to the current draft…"
+            };
+            children.push(d.add(text("pv-stale-why", why, Face::Warning)));
+        }
+        if let Some(note) = preview.note {
+            children.push(d.add(text("pv-note", note, Face::Warning)));
+        }
+        if let Some(error) = &preview.render_error {
+            children.push(d.add(text(
+                "pv-render-error",
+                format!("view failed: {}", clip(first_line(error), 200)),
+                Face::Error,
+            )));
+        }
+        let reset = d.add(button(
+            "pv-reset",
+            "Reset state",
+            "inspector:preview_reset",
+            false,
+        ));
+        let refresh = d.add(button(
+            "pv-refresh",
+            "Refresh",
+            "inspector:preview_refresh",
+            false,
+        ));
+        children.push(d.parent(
+            UiNode::new("pv-actions", NodeKind::Row),
+            vec![reset, refresh],
+        ));
+        let card = d.parent(heading_section("pv", title), children);
+        d.root(card);
+
+        if let Some(view) = view {
+            embed_preview(d, view);
+            let spec = preview.session.extensions();
+            let mut rows = Vec::new();
+            for (i, (action, label)) in spec.commands.iter().take(MAX_PREVIEW_KEYS).enumerate() {
+                rows.push(d.add(UiNode {
+                    text: label.clone(),
+                    action: Some(preview_action(&Action::new(action))),
+                    ..UiNode::new(format!("pv:command.{i}"), NodeKind::Button)
+                }));
+            }
+            if !rows.is_empty() {
+                let card = d.parent(section("pv:commands", "Try a command"), rows);
+                d.root(card);
+            }
+        }
+        if let Some((name, step)) = &preview.last {
+            preview_step_card(d, name, step);
+        }
+
+        let caps = preview.session.capabilities();
+        let needs = if caps.is_pure() {
+            "This plugin needs no editor access.".to_owned()
+        } else {
+            let titles: Vec<&str> = caps.kinds.iter().map(|kind| kind.title()).collect();
+            format!(
+                "Installing it would ask you to approve: {}.",
+                titles.join(", ")
+            )
+        };
+        let info = d.add(text(
+            "pv-info",
+            format!("The preview reads only this draft. Zeile lists proposed changes without applying them. {needs}"),
             Face::Muted,
         ));
         d.root(info);
@@ -1787,6 +1929,192 @@ impl Controller {
 }
 
 /// `#0  buffer_path() → "src/lib.rs"`.
+fn first_line(s: &str) -> &str {
+    s.lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+}
+
+/// An action of the previewed draft as an Inspector action. The sidebar sends every
+/// button of this panel to the Inspector, which runs `preview` ones in the sandbox, so a
+/// draft cannot name its way into an Inspector command or an installed plugin.
+fn preview_action(action: &Action) -> Action {
+    Action {
+        name: format!("inspector:preview:{}", action.name),
+        ..action.clone()
+    }
+}
+
+/// Adds the previewed plugin's panel to the Inspector document as the plugin drew it:
+/// the panel nodes, or its view lines when it draws no panel, then its surfaces and key
+/// bindings.
+/// Node ids get a `pv:` prefix and actions go through [`preview_action`].
+fn embed_preview(d: &mut Doc, view: &PluginView) {
+    let budget = MAX_UI_NODES.saturating_sub(d.nodes.len() + PREVIEW_NODE_RESERVE);
+    let panel = &view.panel;
+    if panel.nodes.len() > budget {
+        let note = d.add(text(
+            "pv-too-large",
+            format!(
+                "The panel has {} nodes, more than the Inspector can embed.",
+                panel.nodes.len()
+            ),
+            Face::Warning,
+        ));
+        d.root(note);
+        return;
+    }
+    let offset = d.nodes.len();
+    for node in &panel.nodes {
+        d.nodes.push(UiNode {
+            id: format!("pv:{}", node.id),
+            children: node.children.iter().map(|c| c + offset).collect(),
+            action: node.action.as_ref().map(preview_action),
+            ..node.clone()
+        });
+    }
+    for root in &panel.roots {
+        d.root(root + offset);
+    }
+    if !panel.graph_nodes.is_empty() {
+        let note = d.add(text(
+            "pv-graph",
+            "The graph of this panel is not drawn in the preview.",
+            Face::Muted,
+        ));
+        d.root(note);
+    }
+
+    // Like the sidebar: a plugin without a panel shows its lines, minus the title line.
+    if panel.nodes.is_empty() {
+        let budget = budget.min(MAX_PREVIEW_LINES);
+        let mut rows = Vec::new();
+        for (i, line) in view.lines.iter().enumerate().skip(1) {
+            let label = line.text.trim();
+            if label.is_empty() {
+                continue;
+            }
+            if rows.len() >= budget {
+                break;
+            }
+            let id = format!("pv:line.{i}");
+            rows.push(d.add(match &line.action {
+                Some(action) => UiNode {
+                    text: format!("{}{label}", "  ".repeat(line.depth.min(8))),
+                    action: Some(preview_action(action)),
+                    ..UiNode::new(id, NodeKind::Button)
+                },
+                None => text(id, label, Face::Default),
+            }));
+        }
+        if !rows.is_empty() {
+            let lines = d.parent(UiNode::new("pv:lines", NodeKind::Col), rows);
+            d.root(lines);
+        }
+    }
+
+    // Status items and other native surfaces stay in the Inspector too, labelled by slot.
+    let mut surfaces = Vec::new();
+    for (i, surface) in view.surfaces.iter().take(MAX_PREVIEW_KEYS).enumerate() {
+        let slot = d.add(UiNode::badge(
+            format!("pv:slot.{i}"),
+            clip(&surface.slot, MAX_LINE_CHARS),
+            Face::Muted,
+        ));
+        let node = d.add(UiNode {
+            id: format!("pv:surface.{i}"),
+            children: Vec::new(),
+            action: surface.node.action.as_ref().map(preview_action),
+            ..surface.node.clone()
+        });
+        surfaces.push(d.parent(
+            UiNode::new(format!("pv:surface-row.{i}"), NodeKind::Row),
+            vec![slot, node],
+        ));
+    }
+    if !surfaces.is_empty() {
+        let card = d.parent(section("pv:surfaces", "Surfaces"), surfaces);
+        d.root(card);
+    }
+
+    let keys: Vec<usize> = view
+        .keys
+        .iter()
+        .take(MAX_PREVIEW_KEYS)
+        .map(|(key, action)| {
+            let binding = preview_action(action);
+            d.add(UiNode {
+                text: key.clone(),
+                action: Some(binding),
+                ..UiNode::new(format!("pv:key.{key}"), NodeKind::Button)
+            })
+        })
+        .collect();
+    if !keys.is_empty() {
+        let row = d.parent(UiNode::new("pv:key-row", NodeKind::Row), keys);
+        let card = d.parent(section("pv:keys", "Keys"), vec![row]);
+        d.root(card);
+    }
+}
+
+/// What the last preview action did: its cost, its error, and what it asked the editor
+/// to do.
+fn preview_step_card(d: &mut Doc, name: &str, step: &PreviewStep) {
+    let mut rows = vec![d.add(text(
+        "pv-step",
+        format!(
+            "{} · {} · {} fuel",
+            clip(name, MAX_LINE_CHARS),
+            if step.runs == 1 {
+                "1 run".to_owned()
+            } else {
+                format!("{} runs", step.runs)
+            },
+            compact(step.fuel_used)
+        ),
+        if step.error.is_some() {
+            Face::Error
+        } else {
+            Face::Default
+        },
+    ))];
+    if let Some(error) = &step.error {
+        rows.push(d.add(text(
+            "pv-step-error",
+            format!("{} The state was kept.", clip(first_line(error), 200)),
+            Face::Error,
+        )));
+    }
+    let notes = step
+        .effects
+        .iter()
+        .map(|e| (format!("Not applied: {}", e.detail), Face::Warning))
+        .chain(
+            step.toasts
+                .iter()
+                .map(|t| (format!("Toast not shown: {}", t.title), Face::Muted)),
+        )
+        .chain(
+            step.refused
+                .iter()
+                .map(|r| (format!("Refused: {r}"), Face::Muted)),
+        );
+    let total = step.effects.len() + step.effects_dropped + step.toasts.len() + step.refused.len();
+    for (i, (note, face)) in notes.take(MAX_PREVIEW_NOTES).enumerate() {
+        rows.push(d.add(text(format!("pv-note-{i}"), clip(&note, 160), face)));
+    }
+    if total > MAX_PREVIEW_NOTES {
+        rows.push(d.add(text(
+            "pv-notes-more",
+            format!("{} more", total - MAX_PREVIEW_NOTES),
+            Face::Muted,
+        )));
+    }
+    let card = d.parent(section("pv-last", "Last action"), rows);
+    d.root(card);
+}
+
 fn host_call_row(d: &mut Doc, c: &RecordedHostCall) -> usize {
     let key = |s: &str| format!("travel-call-{}-{s}", c.index);
     let short = c

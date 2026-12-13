@@ -1303,6 +1303,9 @@ impl Controller {
 
     /// Opens the project switcher (the `projects` plugin), scanning on open.
     pub(crate) fn open_projects(&mut self) {
+        if self.open_replacement(crate::replacements::Surface::ProjectPicker) {
+            return;
+        }
         self.refresh_projects();
         self.show_sidebar("projects");
     }
@@ -1914,7 +1917,7 @@ impl Controller {
     }
 
     /// Closes the sidebar panel and buffer of a plugin going away.
-    fn close_plugin_views(&mut self, name: &str) {
+    pub(crate) fn close_plugin_views(&mut self, name: &str) {
         if self.sidebar_plugin.as_deref() == Some(name) {
             self.sidebar.clear();
             self.sidebar_plugin = None;

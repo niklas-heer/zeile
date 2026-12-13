@@ -450,6 +450,9 @@ impl Controller {
     }
 
     pub(crate) fn open_start_page(&mut self) {
+        if self.open_replacement(crate::replacements::Surface::StartPage) {
+            return;
+        }
         let page = self.start_page_model();
         self.show_start_page(page);
     }
@@ -470,6 +473,9 @@ impl Controller {
     }
 
     pub(crate) fn toggle_start_page(&mut self) {
+        if self.start.is_none() && self.close_replacement(crate::replacements::Surface::StartPage) {
+            return;
+        }
         if self.start.is_some() {
             self.close_start_page();
         } else {
@@ -486,6 +492,9 @@ impl Controller {
     /// `esc` leaves the start page, unless it is finishing something else first (a chord,
     /// Insert mode, the `:` line).
     pub(crate) fn start_page_key(&mut self, key: KeyInput) -> bool {
+        if self.replacement_escape(key) {
+            return true;
+        }
         let plain = !(key.ctrl || key.alt || key.shift || key.super_key);
         if self.start.is_none()
             || key.key != LogicalKey::Escape

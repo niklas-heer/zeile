@@ -18,7 +18,7 @@ use crate::metrics::{
     MERMAID_MIN_W, PROSE_MAX_W, TEXT_GAP, tab_h,
 };
 use crate::motion;
-use crate::panel::{render_canvas, render_document};
+use crate::panel::{render_canvas_with_inputs, render_document_with_inputs};
 use crate::ruler::{follow_scroll, overview_ruler};
 use crate::state::UiState;
 use crate::theme::Theme;
@@ -408,6 +408,7 @@ fn tab_strip(s: &UiState, t: &Theme, pane_id: PaneId, chrome: &ChromeInfo) -> El
         .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
         .on_press(move |s: &mut UiState| s.host.command(UiCommand::FocusPane(pane_id)))
         .child(tabs)
+        .children(crate::surface::tab_items(s, t, pane_id, compact))
         .child(right)
 }
 
@@ -519,7 +520,7 @@ pub(crate) fn render_pane(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .w_full()
-                .child(render_canvas(t, &plugin, &doc))
+                .child(render_canvas_with_inputs(t, &plugin, &doc, &s.panel_inputs))
         }
         Some(BufferKind::Panel(p)) => {
             let doc = s.host.panel_document(pane.buffer_id);
@@ -530,7 +531,7 @@ pub(crate) fn render_pane(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
                         .font(TextStyle::new(12.0, 400.0))
                         .color(t.muted)
                 },
-                |d| render_document(t, &plugin, d),
+                |d| render_document_with_inputs(t, &plugin, d, &s.panel_inputs),
             );
             col()
                 .key(scroll_key(pane_id))
@@ -640,6 +641,9 @@ fn row_surface(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
         .min_h(0.0)
         .min_w(0.0)
         .fill(t.bg)
+        .on_secondary_press(move |s: &mut UiState, p: rune::PointerPress, _: &mut Tx| {
+            crate::surface::open_menu(s, pane_id, p);
+        })
         .child(viewport.child(list))
 }
 
@@ -931,6 +935,8 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
         ));
     }
     let mut r = row().w_full().h(m.line_h).center_y().fill(bg).clip_x();
+    // Plugin gutter marks and inline chips show on the active source pane only.
+    let plugin_lines = crate::surface::shows_line_items(s, pane_id);
     if s.zen.get() {
         r = r.child(el().w(text_x).shrink_by(0.0));
     } else {
@@ -944,6 +950,7 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
             agent_edit,
             prefs.relative_numbers,
             meta.caret_line,
+            plugin_lines,
         ));
     }
     r = r.child(hscrolled(body, sx, under));
@@ -970,6 +977,9 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
                 ),
         );
     }
+    if plugin_lines {
+        r = r.children(crate::surface::inline_chips(s, t, spec.source_line));
+    }
     if focused && let Some(col) = caret_col {
         let x = text_x + col as f32 * m.char_w - sx;
         r = r.child(ime_marker(x, 3.0, (m.line_h - 6.0).max(2.0)));
@@ -994,6 +1004,7 @@ fn gutter(
     agent_edit: bool,
     relative: bool,
     caret_line: usize,
+    plugin_lines: bool,
 ) -> El {
     let line_h = m.line_h;
     let mark = if agent_edit {
@@ -1034,6 +1045,11 @@ fn gutter(
                 });
             })
             .child(icons::glyph("chevron-right", 10.0, t.muted))
+    } else if let Some(item) = plugin_lines
+        .then(|| crate::surface::gutter_item(s, line))
+        .flatten()
+    {
+        crate::surface::gutter_mark(t, item, FOLD_W, line_h)
     } else if let Some(d) = spec.diagnostics.first() {
         el().size(FOLD_W, line_h).center().child(
             el().size(6.0, 6.0)
@@ -1244,6 +1260,10 @@ fn markdown_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused:
         _ => {}
     }
     content = content.child(body);
+    let plugin_lines = crate::surface::shows_line_items(s, pane_id);
+    if plugin_lines {
+        content = content.children(crate::surface::inline_chips(s, t, spec.source_line));
+    }
     let code_like = matches!(
         spec.kind,
         RowKind::MarkdownCodeFence | RowKind::MarkdownCodeLine
@@ -1267,6 +1287,12 @@ fn markdown_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused:
         .pb(pb)
         .fill(bg)
         .child(content);
+    if plugin_lines && let Some(item) = crate::surface::gutter_item(s, spec.source_line) {
+        r = r.child(
+            crate::surface::gutter_mark(t, item, FOLD_W, MD_LINE_H)
+                .absolute(MD_PAD_X - FOLD_W - 6.0, pt),
+        );
+    }
     if spec.is_active && focused {
         r = r.child(
             el().absolute(10.0, pt + 3.0)

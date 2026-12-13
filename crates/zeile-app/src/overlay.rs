@@ -501,6 +501,9 @@ impl Controller {
     }
 
     pub(crate) fn open_file_picker(&mut self) {
+        if self.open_replacement(crate::replacements::Surface::FilePicker) {
+            return;
+        }
         self.open_palette("");
     }
 
@@ -559,6 +562,9 @@ impl Controller {
     }
 
     pub(crate) fn open_global_search(&mut self) {
+        if self.open_replacement(crate::replacements::Surface::GlobalSearch) {
+            return;
+        }
         self.revert_theme_preview();
         self.ws.keymap_mut().reset_pending();
         self.overlay = Some(Self::search_overlay(String::new()));
@@ -583,6 +589,9 @@ impl Controller {
 
     /// The live theme picker, starting on the active theme.
     pub(crate) fn open_theme_picker(&mut self) {
+        if self.open_replacement(crate::replacements::Surface::ThemePicker) {
+            return;
+        }
         let original = self.theme_id.clone();
         let state = OverlayState::new(
             UiOverlay::ThemePicker(ThemePickerOverlay {
@@ -609,6 +618,9 @@ impl Controller {
 
     /// The keymap home picker, starting on the active home.
     pub(crate) fn open_keymap_picker(&mut self) {
+        if self.open_replacement(crate::replacements::Surface::KeymapPicker) {
+            return;
+        }
         let active = self.ws.keymap().preset();
         let presets = KeymapPreset::all().to_vec();
         let rows = presets
@@ -682,6 +694,9 @@ impl Controller {
     }
 
     pub(crate) fn open_buffer_picker(&mut self) {
+        if self.open_replacement(crate::replacements::Surface::BufferPicker) {
+            return;
+        }
         self.set_overlay(OverlayState::picker(
             PickerKind::Buffers,
             "Buffers",
@@ -1504,6 +1519,7 @@ impl Controller {
                 .into_iter()
                 .map(|(c, label)| (c, label.to_owned())),
         );
+        self.extend_palette(&mut entries);
         let mut scored: Vec<(i64, usize, PickerRow, CommandId)> = entries
             .into_iter()
             .enumerate()

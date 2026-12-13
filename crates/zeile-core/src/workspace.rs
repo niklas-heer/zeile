@@ -43,6 +43,7 @@ pub struct TextDocument {
     display_name: Option<String>,
     revision: Revision,
     saved_revision: Revision,
+    successful_saves: u64,
     history: UndoHistory,
     pending_syntax_edits: Vec<TreeSitterEdit>,
 }
@@ -64,6 +65,7 @@ impl TextDocument {
             display_name: None,
             revision: Revision(0),
             saved_revision: Revision(0),
+            successful_saves: 0,
             history: UndoHistory::new(),
             pending_syntax_edits: Vec::new(),
         }
@@ -209,10 +211,16 @@ impl TextDocument {
         std::mem::take(&mut self.pending_syntax_edits)
     }
 
+    /// Successful writes, including a save without edits. Undo and reload never count.
+    pub fn successful_saves(&self) -> u64 {
+        self.successful_saves
+    }
+
     /// Atomically saves to the document's path.
     pub fn save(&mut self) -> Result<SaveReport, SaveError> {
         let report = self.text.save()?;
         self.saved_revision = self.revision;
+        self.successful_saves = self.successful_saves.wrapping_add(1);
         Ok(report)
     }
 
@@ -220,6 +228,7 @@ impl TextDocument {
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<SaveReport, SaveError> {
         let report = self.text.save_as(path)?;
         self.saved_revision = self.revision;
+        self.successful_saves = self.successful_saves.wrapping_add(1);
         if self.language == LanguageId::Plain {
             self.language = self
                 .text

@@ -85,6 +85,23 @@ pure fn decode(env: editor.StateEnvelope) -> OrgState {
     }
 }
 
+/// Optional key layer over the user's current editing home. Escape exits.
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(
+        commands: [
+            "org:cycle_todo": "Cycle task at cursor",
+            "org:toggle_checkbox": "Check or uncheck item",
+            "org:promote": "Promote heading at cursor",
+            "org:demote": "Demote heading at cursor",
+        ],
+        mode: "Org tasks",
+        mode_keys: [
+            "t": "org:cycle_todo", "x": "org:toggle_checkbox",
+            "h": "org:promote", "l": "org:demote",
+        ],
+    )
+}
+
 pub pure fn init() -> editor.StateEnvelope ensures result.version == 1 {
     encode(default_state())
 }

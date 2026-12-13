@@ -284,7 +284,7 @@ impl Controller {
             self.zen_width = zen_width;
         }
         if cfg.plugins != prev.plugins {
-            self.load_user_plugins();
+            self.reconcile_plugins(&prev.plugins);
         }
         self.bump();
     }
@@ -332,7 +332,7 @@ impl Controller {
         self.chosen_theme = None;
         self.chosen_keymap = None;
         self.apply_config();
-        self.load_user_plugins();
+        self.reconcile_plugins(&before.0.plugins);
         self.refresh_settings_view();
         self.status(Severity::Info, "config reloaded");
         self.toast(
@@ -487,6 +487,11 @@ impl Controller {
 
     /// Opens the Config Studio, or closes it when it is open (the rail button toggles).
     pub(crate) fn toggle_settings(&mut self) {
+        if self.config_studio.view.is_none()
+            && self.toggle_replacement(crate::replacements::Surface::Settings)
+        {
+            return;
+        }
         if self.config_studio.view.is_some() {
             self.close_settings();
         } else {

@@ -248,6 +248,7 @@ pub struct Controller {
     pub(crate) hub: ServiceHub,
     pub(crate) waker: Arc<Mutex<Option<UiWaker>>>,
     pub(crate) plugins: PluginSupervisor,
+    pub(crate) extensions: crate::extensions::ExtensionState,
     pub(crate) config: ConfigManager,
     /// The UI palette of [`Controller::theme_id`].
     pub(crate) theme: ThemePalette,
@@ -430,6 +431,7 @@ impl Controller {
             hub,
             waker,
             plugins,
+            extensions: Default::default(),
             theme: ThemePalette::dark(),
             themes: ThemeCatalog::new(),
             theme_id: FALLBACK_DARK.to_owned(),
@@ -760,16 +762,36 @@ impl Controller {
             return;
         }
         self.remember_config_mtime();
+        let previous = self.config.config().plugins.clone();
         match self.config.reload() {
             Ok(_) => {
                 self.refresh_config_origin();
                 self.apply_config();
-                self.load_user_plugins();
+                self.reconcile_plugins(&previous);
                 self.refresh_settings_view();
                 self.status(Severity::Info, "config reloaded");
             }
             Err(e) => self.status(Severity::Error, format!("config: {e}")),
         }
+    }
+
+    /// Drop registrations removed from config without disturbing plugins the
+    /// user enabled separately in the manager.
+    pub(crate) fn reconcile_plugins(&mut self, previous: &[String]) {
+        for name in previous {
+            if self.config.config().plugins.contains(name)
+                || self.plugins.plugin(name).is_none_or(|p| p.builtin)
+            {
+                continue;
+            }
+            if self.prompt.as_ref().is_some_and(|p| p.ui.plugin == *name) {
+                self.prompt = None;
+            }
+            self.close_plugin_views(name);
+            self.plugins.unload(name);
+        }
+        self.load_user_plugins();
+        self.poll_extensions();
     }
 
     /// Loads user plugins named in the config from the plugin directory.
@@ -1943,11 +1965,18 @@ impl Controller {
 
     /// Runs a command the core hands to the host.
     pub(crate) fn handle_host(&mut self, req: &HostRequest) {
+        if self.replace_host_command(&req.command) {
+            self.bump();
+            return;
+        }
         match &req.command {
             CommandId::OpenFilePicker => self.open_file_picker(),
             CommandId::OpenGlobalSearch => self.open_global_search(),
             CommandId::OpenCommandPalette => self.open_command_palette(),
             CommandId::OpenBufferPicker => self.open_buffer_picker(),
+            CommandId::PluginCommand { plugin, action } => self.run_plugin_command(plugin, action),
+            CommandId::PluginMode(name) => self.toggle_plugin_mode(name),
+            CommandId::InspectPlugin(name) => self.inspect_plugin_source(name, ""),
             CommandId::OpenPluginBuffer(name) => self.open_plugin_buffer(&plugin_name(name)),
             CommandId::OpenPluginPanel(name) => self.show_sidebar(&plugin_name(name)),
             CommandId::OpenThemePicker => self.open_theme_picker(),
@@ -2044,6 +2073,18 @@ impl Controller {
             .split_once(' ')
             .map_or((line, ""), |(n, a)| (n, a.trim()));
         match name {
+            "run" | "plugin-mode" | "plugin-source" | "panel" => {
+                match name {
+                    "run" => match arg.split_once(':') {
+                        Some((plugin, action)) => self.run_plugin_command(plugin, action),
+                        None => self.status(Severity::Info, "Usage: :run plugin:action"),
+                    },
+                    "plugin-mode" => self.toggle_plugin_mode(arg),
+                    "plugin-source" => self.inspect_plugin_source(arg, ""),
+                    _ => self.show_sidebar(arg),
+                }
+                true
+            }
             "stress" => {
                 self.open_stress_buffer();
                 true
@@ -2194,6 +2235,7 @@ impl Controller {
         self.workspace_epoch += 1;
         self.ws = Workspace::new();
         self.live_notes = Default::default();
+        self.extensions = Default::default();
         self.compact_chrome = false;
         self.authoring = Default::default();
         self.set_keymap_preset(preset);
@@ -2661,6 +2703,10 @@ impl Controller {
         if !matches!(
             name,
             "stress"
+                | "run"
+                | "plugin-mode"
+                | "plugin-source"
+                | "panel"
                 | "replay"
                 | "rename"
                 | "reload-config"
@@ -2820,6 +2866,10 @@ impl EditorHost for Controller {
         self.overlay_ui()
     }
 
+    fn surface_items(&self) -> &[zeile_ui_rune::SurfaceItem] {
+        &self.extensions.items
+    }
+
     fn sidebar(&self) -> &[SidebarPanel] {
         &self.sidebar
     }
@@ -2883,6 +2933,7 @@ impl EditorHost for Controller {
         self.poll_authoring();
         self.sync();
         self.poll_studio(now_secs);
+        self.poll_extensions();
         self.poll_wrapped_export();
         self.expire_toasts();
         if (now_secs - self.last_branch_check).abs() >= BRANCH_INTERVAL {
@@ -2926,11 +2977,13 @@ impl EditorHost for Controller {
         } else if self.agents.open {
             // Only global chords get here while the Agent Studio is open; nothing edits
             // the buffer hidden underneath.
-            self.agent_studio_key(key)
+            self.global_studio_key(key)
         } else if self.start_page_key(key)
+            || self.canvas_key(key)
             || self.inspector_key(key)
             || self.command_line_enter(key)
             || self.generated_key(key)
+            || self.plugin_mode_key(key)
         {
             true
         } else {
@@ -2955,8 +3008,10 @@ impl EditorHost for Controller {
     }
 
     fn ime_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>) {
-        let in_buffer =
-            self.ws.mode() == Mode::Insert && !self.overlay_takes_text() && self.prompt.is_none();
+        let in_buffer = self.ws.mode() == Mode::Insert
+            && !self.overlay_takes_text()
+            && self.prompt.is_none()
+            && self.canvas_owner().is_none();
         self.ws
             .set_ime_preedit((in_buffer && !text.is_empty()).then(|| ImePreedit {
                 text: text.to_owned(),
@@ -2969,7 +3024,10 @@ impl EditorHost for Controller {
     /// the `:` line, or the buffer in Insert mode.
     fn ime_commit(&mut self, text: &str) {
         self.ws.set_ime_preedit(None);
-        if text.is_empty() || self.prompt.is_some() {
+        if text.is_empty()
+            || self.prompt.is_some()
+            || (self.canvas_owner().is_some() && !self.overlay_takes_text())
+        {
             self.bump();
             return;
         }
@@ -3033,6 +3091,7 @@ impl EditorHost for Controller {
             UiCommand::ToggleCompactChrome => self.toggle_compact(),
             UiCommand::ReloadPlugins => self.reload_plugins(),
             UiCommand::ReloadConfig => self.reload_config(),
+            UiCommand::InspectPlugin { plugin, node } => self.inspect_plugin_source(&plugin, &node),
             UiCommand::PluginAction { plugin, action } => self.plugin_action(&plugin, action),
             UiCommand::OverlayPick(i) => self.overlay_pick(i),
             UiCommand::OverlayClose => self.close_overlay(),

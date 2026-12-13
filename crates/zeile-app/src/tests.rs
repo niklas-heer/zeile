@@ -3294,8 +3294,8 @@ fn the_shell_scenes_show_what_they_promise() {
     let mut c = Controller::new(ControllerOptions::isolated(&dir));
     assert_eq!(
         crate::scenes::SCENES.len(),
-        24,
-        "all headless scenes including the live notes tour"
+        25,
+        "all headless scenes including the Morrow task board"
     );
 
     c.apply_scene("start");
@@ -7069,6 +7069,232 @@ fn plugin_workshop_checks_unsaved_edits_and_runs_tests_only_on_request() {
         c.open_scratch(name, "", zeile_core::LanguageId::Morrow);
         assert!(c.plugin_draft().is_none());
     }
+}
+
+/// Presses the Inspector button whose label contains `label`, the way the sidebar does.
+fn press_inspector_button(c: &mut Controller, label: &str) {
+    let action = c
+        .sidebar()
+        .iter()
+        .find(|p| p.plugin == "inspector")
+        .and_then(|p| {
+            p.document
+                .nodes
+                .iter()
+                .find(|n| n.text.contains(label) && n.action.is_some())
+        })
+        .and_then(|n| n.action.clone())
+        .unwrap_or_else(|| panic!("no button `{label}`: {}", panel_text(c, "inspector")));
+    c.command(UiCommand::PluginAction {
+        plugin: "inspector".to_owned(),
+        action,
+    });
+}
+
+#[test]
+fn plugin_preview_runs_the_unsaved_draft_and_follows_its_edits() {
+    const COUNTER: &str = r#"import editor
+
+pub fn init() -> editor.StateEnvelope { editor.StateEnvelope(version: 0, json: "{}") }
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    match ev {
+        editor.Event::Action(a) => if a.name == "click" {
+            editor.StateEnvelope(version: state.version + 1, json: state.json)
+        } else {
+            state
+        },
+        _ => state,
+    }
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(
+        title: "Counter",
+        mode_name: "counter",
+        lines: [
+            editor.GenLine(text: "Counter"),
+            editor.GenLine(text: "Lines: " + editor.line_count().to_string()),
+            editor.GenLine(
+                text: "Clicks: " + state.version.to_string(),
+                action: Some(editor.Action(name: "click")),
+            ),
+        ],
+        keys: ["c": editor.Action(name: "click")],
+        surfaces: [editor.Surface(slot: "status", node: editor.UiNode(
+            id: "count", kind: editor.NodeKind::Button,
+            text: "Status " + state.version.to_string(), action: Some(editor.Action(name: "click")),
+        ))],
+    )
+}
+"#;
+    let dir = test_dir("morrow-preview");
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    let installed = c.plugins.list_plugins().len();
+    c.open_scratch("counter.mr", COUNTER, zeile_core::LanguageId::Morrow);
+    c.request_plugin_check(false);
+    let key = c.plugin_draft().unwrap();
+    wait_for(&mut c, "plugin preview", |c| {
+        c.authoring.preview(key).is_some()
+    });
+    let panel = panel_text(&c, "inspector");
+    assert!(panel.contains("Preview · Counter"), "{panel}");
+    assert!(panel.contains("Current draft"), "{panel}");
+    assert!(panel.contains("Clicks: 0"), "{panel}");
+    // The draft is the only available source.
+    let lines = c.text_doc(key.0).unwrap().text().line_count();
+    assert!(panel.contains(&format!("Lines: {lines}")), "{panel}");
+    assert!(panel.contains("would ask you to approve"), "{panel}");
+
+    // A real action runs the draft's `update` on the sandbox state.
+    press_inspector_button(&mut c, "Clicks: 0");
+    press_inspector_button(&mut c, "Clicks: 1");
+    let panel = panel_text(&c, "inspector");
+    assert!(panel.contains("Clicks: 2"), "{panel}");
+    assert!(panel.contains("click · 1 run"), "{panel}");
+    // Its status item is shown and works like the panel does.
+    press_inspector_button(&mut c, "Status 2");
+    assert!(panel_text(&c, "inspector").contains("Clicks: 3"));
+
+    // Nothing was installed, activated, or queued for approval, and the draft is as typed.
+    assert_eq!(c.plugins.list_plugins().len(), installed);
+    assert!(c.plugins.plugin("counter").is_none());
+    assert!(c.plugins.pending_approvals().is_empty());
+    assert_eq!(c.plugin_draft(), Some(key));
+    assert!(!dir.join("counter.mr").exists());
+
+    // A draft that stops compiling keeps the last preview, marked as older, and usable.
+    c.goto(3, 0);
+    keys(&mut c, "i!!!!\u{1b}");
+    let broken = c.plugin_draft().unwrap();
+    wait_for(&mut c, "compiler error", |c| {
+        c.authoring.report(broken).is_some_and(|r| !r.ok)
+    });
+    let panel = panel_text(&c, "inspector");
+    assert!(panel.contains("Older version"), "{panel}");
+    assert!(panel.contains("last version that did"), "{panel}");
+    assert!(panel.contains("Clicks: 3"), "{panel}");
+    assert_eq!(c.authoring.preview(broken).unwrap().key, key);
+    press_inspector_button(&mut c, "Clicks: 3");
+    assert!(panel_text(&c, "inspector").contains("Clicks: 4"));
+
+    // Fixing it starts the new version where the user left off.
+    keys(&mut c, "u");
+    let fixed = c.plugin_draft().unwrap();
+    assert_ne!(fixed, broken);
+    wait_for(&mut c, "preview of the fixed draft", |c| {
+        c.authoring.preview(fixed).is_some_and(|p| p.key == fixed)
+    });
+    let panel = panel_text(&c, "inspector");
+    assert!(panel.contains("Current draft"), "{panel}");
+    assert!(panel.contains("Clicks: 4"), "{panel}");
+
+    press_inspector_button(&mut c, "Reset state");
+    assert!(panel_text(&c, "inspector").contains("Clicks: 0"));
+
+    // The preview ends with its draft.
+    c.open_scratch("notes.md", "# Notes\n", zeile_core::LanguageId::Markdown);
+    c.poll(0.0);
+    assert!(c.authoring.preview(fixed).is_none());
+    assert!(!panel_text(&c, "inspector").contains("Clicks"));
+}
+
+#[test]
+fn plugin_preview_lists_writes_instead_of_applying_them() {
+    const WRITER: &str = r#"import editor
+
+pub fn init() -> editor.StateEnvelope { editor.StateEnvelope(version: 1, json: "{}") }
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    let _ = editor.set_status("pwned")
+    let _ = editor.propose_edit(editor.buffer_id(), 0, 0, "pwned")
+    let _ = editor.open_file("pwned.txt")
+    let _ = editor.terminal_send("touch pwned.txt")
+    let _ = editor.notify("error", "pwned", "", "")
+    editor.StateEnvelope(version: state.version + 1, json: state.json)
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(
+        title: "Writer",
+        surfaces: [editor.Surface(slot: "status", node: editor.UiNode(
+            id: "counter", kind: editor.NodeKind::Button, text: "Draft status"
+        ))],
+        mode_name: "writer",
+        lines: [
+            editor.GenLine(text: "Writer"),
+            editor.GenLine(text: "Input " + editor.buffer_path() + " • " + editor.git_status_json()),
+            editor.GenLine(
+                text: "Runs: " + state.version.to_string(),
+                action: Some(editor.Action(name: "inspector:reload_plugins")),
+            ),
+        ],
+    )
+}
+"#;
+    let dir = test_dir("morrow-preview-writes");
+    std::fs::write(dir.join("pwned.txt"), "untouched").unwrap();
+    let lockfile = dir.join("capabilities.lock");
+    let mut opts = ControllerOptions::isolated(&dir);
+    opts.lockfile_path = Some(lockfile.clone());
+    let mut c = Controller::new(opts);
+    let locked = std::fs::read(&lockfile).ok();
+    let id = c.open_scratch("writer.mr", WRITER, zeile_core::LanguageId::Morrow);
+    let key = c.plugin_draft().unwrap();
+
+    // Scenes run no worker: the preview starts inline.
+    c.offline = true;
+    c.request_plugin_check(false);
+    assert!(c.authoring.preview(key).is_some_and(|p| p.key == key));
+    let buffers = c.ws.buffers().count();
+    let panes = c.ws.panes().count();
+    let panel = panel_text(&c, "inspector");
+    assert!(panel.contains("Runs: 1"), "{panel}");
+    assert!(panel.contains("Input draft.mr • []"), "{panel}");
+    assert!(panel.contains("Draft status"), "{panel}");
+    assert!(c.surface_items().is_empty());
+
+    // The draft names an Inspector command as its action. It still only reaches `update`.
+    press_inspector_button(&mut c, "Runs: 1");
+
+    let panel = panel_text(&c, "inspector");
+    assert!(panel.contains("Runs: 2"), "{panel}");
+    assert!(
+        panel.contains("inspector:reload_plugins · 1 run"),
+        "{panel}"
+    );
+    assert!(panel.contains("Not applied: SetStatus"), "{panel}");
+    assert!(panel.contains("Not applied: TerminalSend"), "{panel}");
+    assert!(panel.contains("Toast not shown: pwned"), "{panel}");
+    assert_eq!(c.text_doc(id).unwrap().text().to_string(), WRITER);
+    assert_eq!(c.plugin_draft(), Some(key));
+    assert_eq!(c.ws.active_buffer_id(), id);
+    assert_eq!(
+        (c.ws.buffers().count(), c.ws.panes().count()),
+        (buffers, panes)
+    );
+    assert!(c.ws.status().is_none_or(|s| !s.text.contains("pwned")));
+    assert!(c.toasts().iter().all(|t| !t.title.contains("pwned")));
+    assert!(c.agent_studio().is_none());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("pwned.txt")).unwrap(),
+        "untouched"
+    );
+    assert_eq!(std::fs::read(&lockfile).ok(), locked);
+    assert!(c.plugins.pending_approvals().is_empty());
+
+    // A draft whose `init` traps compiles, so the preview says why it did not start.
+    let trapping = WRITER.replace(
+        "pub fn init() -> editor.StateEnvelope {",
+        "fn spin(n: Int) -> Int { spin(n + 1) + 1 }\npub fn init() -> editor.StateEnvelope {\n    let _ = spin(0)\n   ",
+    );
+    c.open_scratch("trapping.mr", &trapping, zeile_core::LanguageId::Morrow);
+    let key = c.plugin_draft().unwrap();
+    c.request_plugin_check(false);
+    assert!(c.authoring.report(key).is_some_and(|r| r.ok));
+    assert!(c.authoring.preview(key).is_none());
+    let panel = panel_text(&c, "inspector");
+    assert!(panel.contains("The preview could not start"), "{panel}");
 }
 
 #[test]

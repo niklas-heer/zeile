@@ -452,6 +452,15 @@ pub enum CommandId {
     NextDiagnostic,
     PrevDiagnostic,
     PluginKeyAction(String),
+    /// A named action published by an active Morrow plugin.
+    PluginCommand {
+        plugin: String,
+        action: String,
+    },
+    /// Toggle a plugin's user-activated key layer for this text buffer.
+    PluginMode(String),
+    /// Inspect the source of the active plugin.
+    InspectPlugin(String),
     /// Shows a plugin's view in the side panel instead of a window.
     OpenPluginPanel(String),
     OpenThemePicker,
@@ -1208,6 +1217,9 @@ impl CommandId {
             Self::FindChar(c, false) => format!("till_char:{c}"),
             Self::InsertText(s) => format!("insert_text:{s}"),
             Self::OpenPluginBuffer(s) => format!("open_plugin_buffer:{s}"),
+            Self::PluginCommand { plugin, action } => format!("plugin_command:{plugin}:{action}"),
+            Self::PluginMode(plugin) => format!("plugin_mode:{plugin}"),
+            Self::InspectPlugin(plugin) => format!("inspect_plugin:{plugin}"),
             Self::PluginKeyAction(s) => format!("plugin_key_action:{s}"),
             Self::OpenPluginPanel(s) => format!("open_plugin_panel:{s}"),
             other => COMMANDS
@@ -1226,6 +1238,9 @@ impl CommandId {
             Self::FindChar(c, false) => format!("Till '{c}'"),
             Self::InsertText(s) => format!("Insert {s:?}"),
             Self::OpenPluginBuffer(s) => format!("Open {s}"),
+            Self::PluginCommand { plugin, action } => format!("{plugin} · {action}"),
+            Self::PluginMode(plugin) => format!("Toggle {plugin} mode"),
+            Self::InspectPlugin(plugin) => format!("Inspect {plugin} source"),
             Self::PluginKeyAction(s) => format!("Plugin action {s}"),
             Self::OpenPluginPanel(s) => format!("Show {s} panel"),
             other => COMMANDS
@@ -1249,6 +1264,15 @@ impl CommandId {
                 "open_plugin_buffer" if !arg.is_empty() => {
                     Some(Self::OpenPluginBuffer(arg.to_owned()))
                 }
+                "plugin_command" => {
+                    let (plugin, action) = arg.split_once(':')?;
+                    (!plugin.is_empty() && !action.is_empty()).then(|| Self::PluginCommand {
+                        plugin: plugin.to_owned(),
+                        action: action.to_owned(),
+                    })
+                }
+                "plugin_mode" if !arg.is_empty() => Some(Self::PluginMode(arg.to_owned())),
+                "inspect_plugin" if !arg.is_empty() => Some(Self::InspectPlugin(arg.to_owned())),
                 "plugin_key_action" if !arg.is_empty() => {
                     Some(Self::PluginKeyAction(arg.to_owned()))
                 }
@@ -1399,6 +1423,9 @@ impl CommandId {
             Self::OpenPluginBuffer(_)
             | Self::OpenPluginPanel(_)
             | Self::ReloadPlugins
+            | Self::PluginCommand { .. }
+            | Self::PluginMode(_)
+            | Self::InspectPlugin(_)
             | Self::PluginKeyAction(_)
             | Self::ToggleAgentMode
             | Self::ToggleAgentFollow
@@ -1468,6 +1495,9 @@ impl CommandId {
                 | Self::ToggleSidebar
                 | Self::NextDiagnostic
                 | Self::PrevDiagnostic
+                | Self::PluginCommand { .. }
+                | Self::PluginMode(_)
+                | Self::InspectPlugin(_)
                 | Self::PluginKeyAction(_)
                 | Self::ToggleZenMode
                 | Self::ToggleMinimalMode
@@ -5373,6 +5403,9 @@ impl Workspace {
             | C::ToggleSidebar
             | C::NextDiagnostic
             | C::PrevDiagnostic
+            | C::PluginCommand { .. }
+            | C::PluginMode(_)
+            | C::InspectPlugin(_)
             | C::PluginKeyAction(_)
             | C::ToggleZenMode
             | C::ToggleMinimalMode
@@ -5462,6 +5495,12 @@ mod tests {
             CommandId::FindChar(':', false),
             CommandId::InsertText("a b".into()),
             CommandId::OpenPluginBuffer("git.status".into()),
+            CommandId::PluginCommand {
+                plugin: "board".into(),
+                action: "task:add".into(),
+            },
+            CommandId::PluginMode("board".into()),
+            CommandId::InspectPlugin("board".into()),
             CommandId::PluginKeyAction("git.stage".into()),
         ] {
             assert_eq!(CommandId::from_name(&c.name()), Some(c));

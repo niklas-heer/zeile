@@ -55,6 +55,7 @@ pub const SCENES: &[&str] = &[
     "compare",
     "morrow",
     "compact",
+    "board",
 ];
 
 /// The manifest beside the sample parser: a second tab in the code scenes.
@@ -249,6 +250,24 @@ pub fn apply(c: &mut Controller, name: &str) {
             code(c);
         }
         "compare" => compare(c),
+        "board" => {
+            // Only the embedded demo in a scripted, isolated controller receives
+            // this in-memory approval. Never touch the interactive lockfile.
+            assert!(c.opts.lockfile_path.is_none());
+            c.open_scratch("release.md", BOARD_NOTE, LanguageId::Markdown);
+            c.goto(2, 0);
+            c.plugins
+                .load_from_source(
+                    "task_board",
+                    include_str!("../../../examples/task_board/src/task_board.mr"),
+                )
+                .expect("compile the bundled task board");
+            c.plugins
+                .approve_plugin("task_board")
+                .expect("initialize the offline board");
+            c.poll_extensions();
+            c.show_sidebar("task_board");
+        }
         "morrow" => {
             let source = crate::templates::plugin_source("my_plugin");
             open_highlighted(
@@ -296,9 +315,31 @@ pub fn apply(c: &mut Controller, name: &str) {
     }
 }
 
+const BOARD_NOTE: &str = "# Release checklist
+
+- [ ] Record the walkthrough #docs
+- [/] Test on a small screen #ui
+- [x] Package the plugin #build
+- [x] Write the quickstart #docs
+
+## Editor
+- [ ] Check the key bindings #ui
+- [/] Review the color themes #ui
+- [x] Restore cursor positions #editor
+
+## Documentation
+- [ ] Publish the tutorial #docs
+- [/] Update the screenshots #docs
+- [x] Check the examples #build
+";
+
 /// Clears the workspace and stops background updates.
 fn reset(c: &mut Controller) {
     c.offline = true;
+    if c.opts.lockfile_path.is_none() {
+        c.plugins.unload("task_board");
+    }
+    c.extensions = Default::default();
     c.workspace_epoch += 1;
     c.ws = Workspace::new();
     c.live_notes = Default::default();

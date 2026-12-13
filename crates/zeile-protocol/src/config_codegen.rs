@@ -10,9 +10,9 @@
 //! - [`write_config_mr_atomic`] verifies, then replaces the file in one rename.
 //!
 //! The generated file sets every catalog setting ([`crate::SETTINGS_CATALOG`]) explicitly,
-//! grouped by category. `plugins`, `keybindings`, and `custom_themes` appear only when they
-//! differ from the `editor.EditorConfig` defaults, and a custom theme lists only the colors
-//! it changes.
+//! grouped by category. `plugins`, `keybindings`, `custom_themes`, and `replacements`
+//! appear only when they differ from the `editor.EditorConfig` defaults, and a custom theme
+//! lists only the colors it changes.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -117,6 +117,23 @@ pub fn render_config_mr(cfg: &EditorConfig) -> String {
         out.push_str("        custom_themes: [\n");
         for theme in &cfg.custom_themes {
             render_theme(&mut out, theme);
+        }
+        out.push_str("        ],\n");
+    }
+
+    if !cfg.replacements.is_empty() {
+        section(
+            &mut out,
+            "Plugin panels shown in place of built-in surfaces, as surface: plugin",
+        );
+        out.push_str("        replacements: [\n");
+        for (surface, plugin) in &cfg.replacements {
+            let _ = writeln!(
+                out,
+                "            {}: {},",
+                string_literal(surface),
+                string_literal(plugin)
+            );
         }
         out.push_str("        ],\n");
     }
@@ -455,6 +472,10 @@ mod tests {
             ]
             .map(|(keys, command)| (keys.to_owned(), command.to_owned())),
         );
+        config.replacements.extend(
+            [("start", "dashboard"), ("git", "mygit")]
+                .map(|(surface, plugin)| (surface.to_owned(), plugin.to_owned())),
+        );
         config
     }
 
@@ -467,7 +488,12 @@ mod tests {
         assert!(source.starts_with("import editor\n"), "{source}");
         assert!(source.contains("pub pure fn config() -> editor.EditorConfig {"));
         // Collections equal to the record defaults are left to those defaults.
-        for field in ["plugins:", "keybindings:", "custom_themes:"] {
+        for field in [
+            "plugins:",
+            "keybindings:",
+            "custom_themes:",
+            "replacements:",
+        ] {
             assert!(!source.contains(field), "{field} in\n{source}");
         }
     }
@@ -501,6 +527,7 @@ mod tests {
             "            \"\\\\\": \"split \\\"right\\\"\",\n",
             "            \"space n\\tt\": \"line one\\nline two\\r\\n\",\n",
             "            editor.ThemeDef(name: \"plain\"),\n",
+            "        replacements: [\n            \"git\": \"mygit\",\n            \"start\": \"dashboard\",\n        ],\n",
             "                is_light: true,\n",
             "            \"Say \\\"done\\\" when finished; keep C:\\\\paths\\\\ intact.\",\n",
         ] {
@@ -567,6 +594,32 @@ mod tests {
         let source = render_and_verify_config_mr(&config).expect("verifies");
         assert!(source.contains("        plugins: [],\n"), "{source}");
         assert!(eval_config(&source).unwrap().plugins.is_empty());
+    }
+
+    #[test]
+    fn replacements_round_trip_and_unknown_surfaces_are_refused() {
+        let mut config = EditorConfig::default();
+        config
+            .replacements
+            .insert("settings".to_owned(), "my_settings".to_owned());
+        let source = render_and_verify_config_mr(&config).expect("verifies");
+        assert_eq!(eval_config(&source).expect("evaluates"), config);
+
+        config
+            .replacements
+            .insert("command_palette".to_owned(), "palette".to_owned());
+        let error = render_and_verify_config_mr(&config).unwrap_err();
+        assert!(
+            error.contains("unknown surface `command_palette`"),
+            "{error}"
+        );
+
+        config.replacements.remove("command_palette");
+        config
+            .replacements
+            .insert("git".to_owned(), "../escape".to_owned());
+        let error = render_and_verify_config_mr(&config).unwrap_err();
+        assert!(error.contains("is not a plugin name"), "{error}");
     }
 
     #[test]

@@ -29,6 +29,7 @@ pub(crate) fn status_line(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
         .child(status_left(s, t, chrome))
         .child(status_center(s, t))
+        .children(crate::surface::status_items(s, t))
         .child(status_right(s, t, chrome))
 }
 

@@ -41,6 +41,11 @@ pure fn click() -> editor.Action {
     editor.Action(name: "click")
 }
 
+/// The palette command, panel button and status item all send the same action.
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(commands: ["click": "Record line count"], live: true)
+}
+
 pure fn styled(text: String, face: editor.Face) -> editor.GenLine {
     editor.GenLine(text: text, spans: [editor.Span(start: 0, end: text.byte_len(), face: face)])
 }
@@ -84,6 +89,17 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [
             editor.GenLine(text: "  Clicks: " + st.clicks.to_string(), action: Some(click())),
         ],
         keys: ["c": click()],
+        panel: editor.UiDocument(roots: [0, 1, 2], nodes: [
+            editor.UiNode(id: "title", kind: editor.NodeKind::Header, text: "{{title}}", detail: file),
+            editor.UiNode(id: "last", kind: editor.NodeKind::Metric,
+                text: "Lines at last click", detail: st.lines_at_click.to_string()),
+            editor.UiNode(id: "record", kind: editor.NodeKind::Button,
+                text: "Record line count", action: Some(click())),
+        ]),
+        surfaces: [editor.Surface(slot: "status", node: editor.UiNode(
+            id: "count", kind: editor.NodeKind::Button,
+            text: "Clicks " + st.clicks.to_string(), action: Some(click()),
+        ))],
     )
 }
 
@@ -108,6 +124,8 @@ test "view shows the buffer path and line count" {
     assert_eq(v.lines[1].text, "  File: src/lib.rs")
     assert_eq(v.lines[2].text, "  Lines: 42")
     assert_eq(v.keys.get("c"), Some(click()))
+    assert_eq(v.panel.nodes[2].action, Some(click()))
+    assert_eq(v.surfaces[0].node.action, Some(click()))
 }
 "#;
 

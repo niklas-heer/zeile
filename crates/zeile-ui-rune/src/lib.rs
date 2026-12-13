@@ -26,6 +26,7 @@ mod simple;
 mod start;
 mod state;
 mod status;
+mod surface;
 mod terminal;
 mod theme;
 mod toast;
@@ -50,7 +51,8 @@ pub use host::{
     HoverCard, KeymapPickerOverlay, KeymapRow, LaunchSpec, PalettePreview, PickerKind,
     PickerOverlay, PickerRow, PreviewLine, PromptOverlay, QuitConfirm, RecentProject,
     SearchOverlay, SearchRow, SettingsCategoryTab, SettingsCmd, SettingsView, SidebarPanel,
-    StartPage, ThemePickerOverlay, ThemeRow, UiCommand, UiOverlay, UiWaker, ViewPrefs, VmTelemetry,
+    StartPage, SurfaceItem, ThemePickerOverlay, ThemeRow, UiCommand, UiOverlay, UiWaker, ViewPrefs,
+    VmTelemetry,
 };
 pub use keys::{key_inputs, mac_command_as_ctrl};
 pub use metrics::code_font_features;
@@ -84,7 +86,7 @@ scene_slots!(
     8 => scene_8, 9 => scene_9, 10 => scene_10, 11 => scene_11,
     12 => scene_12, 13 => scene_13, 14 => scene_14, 15 => scene_15,
     16 => scene_16, 17 => scene_17, 18 => scene_18, 19 => scene_19,
-    20 => scene_20, 21 => scene_21, 22 => scene_22, 23 => scene_23,
+    20 => scene_20, 21 => scene_21, 22 => scene_22, 23 => scene_23, 24 => scene_24,
 );
 
 fn apply_scene_slot(s: &mut UiState, idx: usize) {
@@ -346,10 +348,31 @@ fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if keys.is_empty() {
         return false;
     }
+    // Any key closes the plugin context menu; Escape only closes it.
+    if s.surface_menu.take().is_some()
+        && keys.iter().all(|k| k.key == zeile_core::LogicalKey::Escape)
+    {
+        return true;
+    }
     // The full-canvas Agent Studio, Git Workbench, and Config Studio own the keyboard while
     // they are open (an overlay above them, such as the theme picker, still gets keys
     // first): nothing typed there reaches the buffer underneath.
     if s.host.overlay().is_none() && s.host.capability_prompt().is_none() {
+        let slider = s.panel_inputs.slider_focused(tx.focused())
+            && matches!(
+                ev.key,
+                rune::Key::Left
+                    | rune::Key::Right
+                    | rune::Key::Up
+                    | rune::Key::Down
+                    | rune::Key::Home
+                    | rune::Key::End
+                    | rune::Key::PageUp
+                    | rune::Key::PageDown
+            );
+        if (tx.text_focused() || slider) && s.host.quit_confirm().is_none() {
+            return false;
+        }
         if s.host.agent_studio().is_some() {
             for k in keys {
                 let routed = s.host.agent_studio().and_then(|v| agent_key(v, k));

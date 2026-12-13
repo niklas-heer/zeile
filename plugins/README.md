@@ -1,11 +1,8 @@
 # Zeile plugins
 
-Every panel Zeile ships is a plugin in this folder. Each one is a single file of
-[Morrow](https://github.com/morrow-lang/morrow), a small statically typed scripting
-language, compiled against one interface file: [`editor.mr`](editor.mr).
+Zeile’s [Morrow](https://github.com/morrow-lang/morrow) plugins share the public [editor interface](editor.mr). Start with the [programming guide](../docs/programming.md) to build a command, preview a panel or replace a tool. The [Task Board](../examples/task_board/) shows how one plugin can own a full screen and add controls to a Markdown note.
 
-The built-in plugins have no private API. A plugin you write can call the same functions,
-runs under the same limits, and is tested the same way.
+Rust handles native rendering, approvals and document transactions. Some built-in tools also have dedicated Rust views and actions.
 
 ## Built-in plugins
 
@@ -34,7 +31,7 @@ Two more files live here and are not plugins:
 
 ## How a plugin works
 
-A plugin exports three functions:
+Every plugin exports `init`, `update` and `view`. An optional pure `extensions()` export declares commands, hooks and a key layer.
 
 ```morrow
 pub pure fn init() -> editor.StateEnvelope ensures result.version == 1

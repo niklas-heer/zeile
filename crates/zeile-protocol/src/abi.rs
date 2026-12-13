@@ -275,6 +275,37 @@ pub enum NodeKind {
     /// Calm empty-state placeholder: optional [`UiNode::icon`], `text` headline, optional
     /// `detail` hint; pressable when `action` is set.
     Empty,
+    /// Interactive boolean switch: `text` label, optional `detail` hint, optional
+    /// [`UiNode::icon`], `active` checked state, tinted by `face`, dispatches `action`.
+    Toggle,
+    /// Single-line native text field: `text` initial/controlled value, `detail` placeholder,
+    /// optional [`UiNode::icon`], optional length cap via `max > 0`, submits `action` with
+    /// `text_arg` set to the field's current text.
+    TextInput,
+    /// Horizontal tab container whose `children` are [`NodeKind::Tab`] nodes.
+    Tabs,
+    /// One tab inside [`NodeKind::Tabs`]: `text` label, optional `detail` badge, optional
+    /// [`UiNode::icon`], `active` selected state, optional `action`, and optional `children`
+    /// rendered as the tab panel while `active`.
+    Tab,
+    /// Column-aligned table whose `children` are [`NodeKind::TableRow`] nodes; optional
+    /// `text` caption, `detail` summary, and `values` column weights.
+    Table,
+    /// One row of a [`NodeKind::Table`]: `children` are cells (or fallback two-column `text`
+    /// and `detail` when empty). `face == Face::Heading` marks a header row; `active` marks
+    /// the selected row; `action` makes the row pressable.
+    TableRow,
+    /// Responsive grid container: `value > 0` fixes equal columns (clamped via
+    /// [`UiNode::grid_columns`]); `value <= 0` auto-fits columns using
+    /// [`UiNode::grid_min_width`] from `max`.
+    Grid,
+    /// Progress indicator: determinate bar when `max > 0` (use [`UiNode::progress_fraction`]),
+    /// indeterminate when `max <= 0` (`active` marks ongoing busy state).
+    Progress,
+    /// Interactive range slider: `text` label, `detail` readout, `value` in `min..=max`
+    /// (optional `values` `[min, step]`, see [`UiNode::slider_bounds`]), dispatches `action`
+    /// with `int_arg` set to the new value.
+    Slider,
 }
 
 unit_enum!(
@@ -282,7 +313,8 @@ unit_enum!(
     type_names::NODE_KIND,
     [
         Header, Section, Row, Col, Text, Metric, Button, Badge, Divider, Meter, Sparkline,
-        HeroCard, ListItem, StatLine, Empty
+        HeroCard, ListItem, StatLine, Empty, Toggle, TextInput, Tabs, Tab, Table, TableRow, Grid,
+        Progress, Slider
     ]
 );
 
@@ -296,7 +328,18 @@ impl NodeKind {
     /// Whether nodes of this kind lay out children. Leaf kinds must have none
     /// ([`crate::UiDocumentError::LeafWithChildren`]).
     pub const fn is_container(self) -> bool {
-        matches!(self, Self::Header | Self::Section | Self::Row | Self::Col)
+        matches!(
+            self,
+            Self::Header
+                | Self::Section
+                | Self::Row
+                | Self::Col
+                | Self::Tabs
+                | Self::Tab
+                | Self::Table
+                | Self::TableRow
+                | Self::Grid
+        )
     }
 }
 
@@ -311,16 +354,20 @@ pub struct UiNode {
     pub face: Face,
     pub active: bool,
     pub action: Option<Action>,
-    /// Current amount of a [`NodeKind::Meter`]; ignored by other kinds.
+    /// Current amount of a [`NodeKind::Meter`], [`NodeKind::Progress`], or
+    /// [`NodeKind::Slider`], or fixed column count of a [`NodeKind::Grid`].
     pub value: i64,
-    /// Full-scale amount of a [`NodeKind::Meter`], or the fixed scale of a
-    /// [`NodeKind::Sparkline`] when positive; ignored by other kinds.
+    /// Full-scale amount of a [`NodeKind::Meter`], [`NodeKind::Progress`], or
+    /// [`NodeKind::Slider`], fixed scale of a [`NodeKind::Sparkline`], length cap of a
+    /// [`NodeKind::TextInput`], or minimum column width of an auto-fit [`NodeKind::Grid`].
     pub max: i64,
-    /// Bars of a [`NodeKind::Sparkline`], oldest first; ignored by other kinds.
+    /// Bars of a [`NodeKind::Sparkline`], column weights of a [`NodeKind::Table`], or
+    /// `[min, step]` bounds of a [`NodeKind::Slider`].
     pub values: Vec<i64>,
-    /// Lucide-style icon name of a [`NodeKind::ListItem`] or [`NodeKind::Empty`] in
-    /// lowercase kebab-case, or `""` for none. Validated by [`UiNode::icon_is_valid`];
-    /// draw nothing for a name the host does not know.
+    /// Lucide-style icon name of a [`NodeKind::ListItem`], [`NodeKind::Empty`],
+    /// [`NodeKind::Toggle`], [`NodeKind::TextInput`], [`NodeKind::Tab`], or two-column
+    /// [`NodeKind::TableRow`] in lowercase kebab-case, or `""` for none. Validated by
+    /// [`UiNode::icon_is_valid`]; draw nothing for a name the host does not know.
     #[serde(default)]
     pub icon: String,
     /// Nesting depth of a [`NodeKind::ListItem`] as the plugin sent it. Plugin-supplied:
@@ -563,6 +610,249 @@ impl UiNode {
         }
         (self.meter_value() as f64 / self.max as f64) as f32
     }
+
+    /// Maximum explicit columns a [`NodeKind::Grid`] is drawn with.
+    pub const MAX_GRID_COLUMNS: usize = 12;
+
+    /// Clamped bounds for a [`NodeKind::Grid`]'s auto-fit minimum column width in points.
+    pub const MIN_GRID_COL_WIDTH: i64 = 60;
+    pub const MAX_GRID_COL_WIDTH: i64 = 480;
+
+    /// Maximum column weight factor a [`NodeKind::Table`] applies to any column.
+    pub const MAX_TABLE_COL_WEIGHT: i64 = 100;
+
+    /// A [`NodeKind::Toggle`]: `label` with `active` checked state. Add a click action with
+    /// [`Self::with_action`] and an optional icon with [`Self::with_icon`].
+    pub fn toggle(id: impl Into<String>, label: impl Into<String>, active: bool) -> Self {
+        Self {
+            text: label.into(),
+            active,
+            ..Self::new(id, NodeKind::Toggle)
+        }
+    }
+
+    /// A [`NodeKind::TextInput`]: initial/controlled `value` with `placeholder`. Attach a
+    /// submit action with [`Self::with_action`]; on submit the host sets `action.text_arg`
+    /// to the field's current text.
+    pub fn text_input(
+        id: impl Into<String>,
+        value: impl Into<String>,
+        placeholder: impl Into<String>,
+    ) -> Self {
+        Self {
+            text: value.into(),
+            detail: placeholder.into(),
+            ..Self::new(id, NodeKind::TextInput)
+        }
+    }
+
+    /// A [`NodeKind::Tabs`] container holding [`NodeKind::Tab`] children.
+    pub fn tabs(id: impl Into<String>, children: Vec<usize>) -> Self {
+        Self {
+            children,
+            ..Self::new(id, NodeKind::Tabs)
+        }
+    }
+
+    /// A [`NodeKind::Tab`] inside [`NodeKind::Tabs`]. Optional `children` hold the tab's
+    /// panel content, shown when `active` is true.
+    pub fn tab(id: impl Into<String>, label: impl Into<String>, active: bool) -> Self {
+        Self {
+            text: label.into(),
+            active,
+            ..Self::new(id, NodeKind::Tab)
+        }
+    }
+
+    /// A [`NodeKind::Table`] container holding [`NodeKind::TableRow`] children.
+    pub fn table(id: impl Into<String>, children: Vec<usize>) -> Self {
+        Self {
+            children,
+            ..Self::new(id, NodeKind::Table)
+        }
+    }
+
+    /// A [`NodeKind::TableRow`] holding cell `children`. Set `face = Face::Heading` for a
+    /// header row, `active = true` for a selected row, and [`Self::with_action`] for clicks.
+    pub fn table_row(id: impl Into<String>, children: Vec<usize>) -> Self {
+        Self {
+            children,
+            ..Self::new(id, NodeKind::TableRow)
+        }
+    }
+
+    /// A [`NodeKind::Grid`] container. `columns > 0` fixes equal columns (clamped to
+    /// `1..=`[`Self::MAX_GRID_COLUMNS`]); `columns <= 0` uses responsive auto-fit columns.
+    pub fn grid(id: impl Into<String>, columns: i64, children: Vec<usize>) -> Self {
+        Self {
+            value: columns,
+            children,
+            ..Self::new(id, NodeKind::Grid)
+        }
+    }
+
+    /// A [`NodeKind::Progress`] bar: determinate when `max > 0`, indeterminate when
+    /// `max <= 0`.
+    pub fn progress(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        value: i64,
+        max: i64,
+        tone: Face,
+    ) -> Self {
+        Self {
+            text: label.into(),
+            value,
+            max,
+            face: tone,
+            ..Self::new(id, NodeKind::Progress)
+        }
+    }
+
+    /// A [`NodeKind::Slider`] from `0..=max` (or `[min, step]` in `values`). Attach a change
+    /// action with [`Self::with_action`]; interaction dispatches `action` with `int_arg` set
+    /// to the new value.
+    pub fn slider(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        value: i64,
+        max: i64,
+        tone: Face,
+    ) -> Self {
+        Self {
+            text: label.into(),
+            value,
+            max,
+            face: tone,
+            ..Self::new(id, NodeKind::Slider)
+        }
+    }
+
+    /// Explicit column count of a [`NodeKind::Grid`] clamped to
+    /// `1..=`[`Self::MAX_GRID_COLUMNS`], or `None` when `value <= 0` (auto-fit).
+    pub fn grid_columns(&self) -> Option<usize> {
+        if self.value <= 0 {
+            return None;
+        }
+        Some(
+            usize::try_from(self.value).map_or(Self::MAX_GRID_COLUMNS, |n| {
+                n.clamp(1, Self::MAX_GRID_COLUMNS)
+            }),
+        )
+    }
+
+    /// Minimum auto-fit column width in points of a [`NodeKind::Grid`], clamped to
+    /// [`Self::MIN_GRID_COL_WIDTH`]..=[`Self::MAX_GRID_COL_WIDTH`], or `default_px` when
+    /// `max <= 0`.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn grid_min_width(&self, default_px: f32) -> f32 {
+        if self.max <= 0 {
+            return default_px;
+        }
+        self.max
+            .clamp(Self::MIN_GRID_COL_WIDTH, Self::MAX_GRID_COL_WIDTH) as f32
+    }
+
+    /// Maximum character budget of a [`NodeKind::TextInput`] when `max > 0`, else `None`.
+    pub fn text_input_max_len(&self) -> Option<usize> {
+        (self.max > 0)
+            .then(|| usize::try_from(self.max).ok())
+            .flatten()
+    }
+
+    /// Determinate fill of a [`NodeKind::Progress`] in `0.0..=1.0`, or `None` when
+    /// indeterminate (`max <= 0`).
+    pub fn progress_fraction(&self) -> Option<f32> {
+        (self.max > 0).then(|| self.meter_fraction())
+    }
+
+    /// `(min, max, step)` bounds of a [`NodeKind::Slider`]: reads optional `[min]` or
+    /// `[min, step]` from `values` (defaulting to `min = 0, step = 1`), ensuring `min <= max`
+    /// and `step >= 1`. Safe for any plugin-supplied numbers.
+    pub fn slider_bounds(&self) -> (i64, i64, i64) {
+        let min = self.values.first().copied().unwrap_or(0);
+        let max = self.max.max(min);
+        let step = self.values.get(1).copied().unwrap_or(1).max(1);
+        (min, max, step)
+    }
+
+    /// Current value of a [`NodeKind::Slider`] clamped into `min..=max`.
+    pub fn slider_value(&self) -> i64 {
+        let (min, max, _) = self.slider_bounds();
+        self.value.clamp(min, max)
+    }
+
+    /// Normalized position of a [`NodeKind::Slider`] in `0.0..=1.0`. Uses `i128` spans so
+    /// even `i64::MIN..=i64::MAX` never overflows.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn slider_fraction(&self) -> f32 {
+        let (min, max, _) = self.slider_bounds();
+        let span = i128::from(max) - i128::from(min);
+        if span <= 0 {
+            return 0.0;
+        }
+        let pos = i128::from(self.slider_value()) - i128::from(min);
+        ((pos as f64) / (span as f64)).clamp(0.0, 1.0) as f32
+    }
+
+    /// Snap an arbitrary float target (from pointer drag or accessibility `SetValue`) to the
+    /// nearest stepped [`NodeKind::Slider`] value in `min..=max`. Non-finite inputs return
+    /// [`Self::slider_value`].
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    pub fn slider_snap(&self, raw: f64) -> i64 {
+        let (min, max, step) = self.slider_bounds();
+        if !raw.is_finite() {
+            return self.slider_value();
+        }
+        let min_f = min as f64;
+        let max_f = max as f64;
+        let clamped = raw.clamp(min_f, max_f);
+        let step_f = step as f64;
+        let k = ((clamped - min_f) / step_f).round();
+        let snapped = (i128::from(min))
+            .saturating_add((k as i128).saturating_mul(i128::from(step)))
+            .clamp(i128::from(min), i128::from(max));
+        snapped as i64
+    }
+
+    /// Snap a normalized `fraction` in `0.0..=1.0` to a stepped [`NodeKind::Slider`] value.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn slider_from_fraction(&self, fraction: f32) -> i64 {
+        if !fraction.is_finite() {
+            return self.slider_value();
+        }
+        let (min, max, _) = self.slider_bounds();
+        let f = f64::from(fraction.clamp(0.0, 1.0));
+        let span = (i128::from(max) - i128::from(min)) as f64;
+        self.slider_snap(min as f64 + span * f)
+    }
+
+    /// Move a [`NodeKind::Slider`] by `delta_steps` steps, clamped into `min..=max`.
+    pub fn slider_step(&self, delta_steps: i32) -> i64 {
+        let (min, max, step) = self.slider_bounds();
+        let cur = i128::from(self.slider_value());
+        let delta = i128::from(delta_steps).saturating_mul(i128::from(step));
+        cur.saturating_add(delta)
+            .clamp(i128::from(min), i128::from(max)) as i64
+    }
+
+    /// Positive relative column weights of a [`NodeKind::Table`] for `col_count` columns,
+    /// clamping plugin-supplied weights into `1..=`[`Self::MAX_TABLE_COL_WEIGHT`] and
+    /// defaulting missing or non-positive entries to `1.0`.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn table_column_weights(&self, col_count: usize) -> Vec<f32> {
+        let cols = col_count.min(Self::MAX_GRID_COLUMNS);
+        (0..cols)
+            .map(|i| {
+                let w = self.values.get(i).copied().unwrap_or(1);
+                if w <= 0 {
+                    1.0
+                } else {
+                    w.min(Self::MAX_TABLE_COL_WEIGHT) as f32
+                }
+            })
+            .collect()
+    }
 }
 
 /// Knowledge-graph node a panel asks the host to draw (`editor.GraphNode`).
@@ -701,6 +991,26 @@ impl UiDocument {
     }
 }
 
+/// Static registrations from the optional, pure `extensions()` export.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Extensions {
+    pub commands: BTreeMap<String, String>,
+    pub hooks: BTreeMap<String, String>,
+    pub mode: String,
+    pub mode_keys: BTreeMap<String, String>,
+    pub live: bool,
+}
+record_codec!(Extensions, "editor.Extensions", [0 => commands, 1 => hooks, 2 => mode, 3 => mode_keys, 4 => live]);
+
+/// One leaf shown on a native editor surface, scoped by the host to its owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Surface {
+    pub slot: String,
+    pub node: UiNode,
+    pub line: i64,
+}
+record_codec!(Surface, "editor.Surface", [0 => slot, 1 => node, 2 => line]);
+
 /// Everything a plugin's `view` export returns (`editor.PluginView`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PluginView {
@@ -709,12 +1019,14 @@ pub struct PluginView {
     pub lines: Vec<GenLine>,
     pub panel: UiDocument,
     pub keys: BTreeMap<String, Action>,
+    #[serde(default)]
+    pub surfaces: Vec<Surface>,
 }
 
 record_codec!(
     PluginView,
     type_names::PLUGIN_VIEW,
-    [0 => title, 1 => mode_name, 2 => lines, 3 => panel, 4 => keys]
+    [0 => title, 1 => mode_name, 2 => lines, 3 => panel, 4 => keys, 5 => surfaces]
 );
 
 /// Opaque versioned plugin state (`editor.StateEnvelope`).
@@ -812,7 +1124,32 @@ pub struct EditorConfig {
     /// Prefer installed Nerd Fonts and their icon glyphs when available.
     #[serde(default = "default_true")]
     pub nerd_font: bool,
+    /// Editor-owned surfaces a plugin's `view` panel stands in for, as surface id (one of
+    /// [`REPLACEABLE_SURFACES`]) to plugin name, e.g. `"start": "dashboard"`. Empty (the
+    /// default) keeps every built-in surface.
+    #[serde(default)]
+    pub replacements: BTreeMap<String, String>,
 }
+
+/// Surface ids `EditorConfig.replacements` accepts. Trusted prompts (capability
+/// approvals, quit confirmation), the command palette, the plugin manager, the inspector,
+/// and the terminal are never replaceable.
+pub const REPLACEABLE_SURFACES: &[&str] = &[
+    "start",
+    "git",
+    "agent",
+    "settings",
+    "file_picker",
+    "project_picker",
+    "buffer_picker",
+    "global_search",
+    "theme_picker",
+    "keymap_picker",
+    "outline",
+    "diagnostics",
+    "file_tree",
+    "wrapped",
+];
 
 const fn default_true() -> bool {
     true
@@ -939,6 +1276,7 @@ record_codec!(
         19 => ui_font_family,
         20 => ligatures,
         21 => nerd_font,
+        22 => replacements,
     ]
 );
 
@@ -980,6 +1318,7 @@ impl Default for EditorConfig {
             ui_font_family: default_font_family(),
             ligatures: true,
             nerd_font: true,
+            replacements: BTreeMap::new(),
         }
     }
 }

@@ -100,12 +100,17 @@ fn wants_commit_message(action: &Action) -> bool {
 
 /// Actions that ask the host for a line of text first (`int_arg: 1`, no `text_arg`), as
 /// `(action to send back, prompt title, input label)`.
-fn wants_text_prompt(action: &Action) -> Option<(&'static str, &'static str, &'static str)> {
+fn wants_text_prompt(
+    plugin: &str,
+    action: &Action,
+) -> Option<(&'static str, &'static str, &'static str)> {
     let empty = action.text_arg.trim().is_empty();
-    match action.name.as_str() {
-        "term:run" if empty => Some(("term:run", "Run in terminal", "Command")),
-        "agent:new_task" if empty => Some(("agent:new_task", "New agent task", "Task")),
-        "pm:install_prompt" => Some((
+    match (plugin, action.name.as_str()) {
+        ("terminal_panel", "term:run") if empty => Some(("term:run", "Run in terminal", "Command")),
+        ("agent_studio", "agent:new_task") if empty => {
+            Some(("agent:new_task", "New agent task", "Task"))
+        }
+        ("plugin_manager", "pm:install_prompt") => Some((
             "pm:install",
             "Install plugin or theme from GitHub",
             "owner/repo",
@@ -116,7 +121,7 @@ fn wants_text_prompt(action: &Action) -> Option<(&'static str, &'static str, &'s
 
 /// Validates one plugin run's edits to a buffer as a single change set: in bounds, on char
 /// boundaries, and non-overlapping, so they apply together against the snapshot.
-fn edit_batch(text: &DocumentText, mut edits: Vec<Edit>) -> Result<ChangeSet, String> {
+pub(crate) fn edit_batch(text: &DocumentText, mut edits: Vec<Edit>) -> Result<ChangeSet, String> {
     let len = text.len_bytes();
     for e in &edits {
         if e.start > e.end || e.end.0 > len {
@@ -231,6 +236,7 @@ impl Controller {
         snap.vault_graph_json.clone_from(&knowledge.graph_json);
         snap.org_agenda_json.clone_from(&knowledge.agenda_json);
         self.fill_studio_snapshot(&mut snap);
+        self.fill_editing_snapshot(&mut snap);
         snap
     }
 
@@ -443,7 +449,12 @@ impl Controller {
             self.refresh_inspector();
             return;
         }
-        if !self.plugin_visible(name) && self.plugin_buffer(name).is_none() {
+        if !self.plugin_visible(name)
+            && self.plugin_buffer(name).is_none()
+            && !self.plugins.plugin(name).is_some_and(|p| {
+                p.is_runnable() && p.module.as_ref().is_some_and(|m| m.extensions.live)
+            })
+        {
             return;
         }
         let Some(view) = self.render_view(name) else {
@@ -473,7 +484,7 @@ impl Controller {
         }
     }
 
-    fn set_sidebar_panel(&mut self, name: &str, view: &PluginView) {
+    pub(crate) fn set_sidebar_panel(&mut self, name: &str, view: &PluginView) {
         // Without a pane showing the plugin's buffer, its lines go into the sidebar too.
         // A plugin that draws a panel already shows its content there, so the plain
         // lines would only repeat it below.
@@ -492,6 +503,9 @@ impl Controller {
 
     /// Shows a plugin's panel in the sidebar.
     pub(crate) fn show_sidebar(&mut self, name: &str) {
+        if self.replace_sidebar_plugin(name) {
+            return;
+        }
         self.leave_zen_for_panel();
         if name == INSPECTOR {
             self.open_inspector(None);
@@ -554,7 +568,12 @@ impl Controller {
             }
             self.ws.show_buffer(id);
         }
-        if !view.panel.nodes.is_empty() {
+        if view.panel.panel_layout() == zeile_protocol::PanelLayout::Canvas {
+            if self.canvas_owner().is_some() {
+                self.sidebar.clear();
+                self.sidebar_plugin = None;
+            }
+        } else if !view.panel.nodes.is_empty() {
             self.set_sidebar_panel(name, &view);
         }
         if name == "git_status" {
@@ -605,11 +624,13 @@ impl Controller {
     /// A key pressed in a plugin's generated buffer with the cursor on `line`.
     pub(crate) fn plugin_key(&mut self, plugin: &str, key: &str, line: usize) {
         let resolved = self.resolved_key_action(plugin, key, line);
-        if resolved.as_ref().is_some_and(wants_commit_message) {
+        if plugin == "git_status" && resolved.as_ref().is_some_and(wants_commit_message) {
             self.open_commit_prompt(plugin);
             return;
         }
-        if let Some((action, title, label)) = resolved.as_ref().and_then(wants_text_prompt) {
+        if let Some((action, title, label)) =
+            resolved.as_ref().and_then(|a| wants_text_prompt(plugin, a))
+        {
             self.open_plugin_text_prompt(plugin, action, title, label);
             return;
         }
@@ -637,11 +658,11 @@ impl Controller {
             self.inspector_action(&action);
             return;
         }
-        if wants_commit_message(&action) {
+        if plugin == "git_status" && wants_commit_message(&action) {
             self.open_commit_prompt(plugin);
             return;
         }
-        if let Some((name, title, label)) = wants_text_prompt(&action) {
+        if let Some((name, title, label)) = wants_text_prompt(plugin, &action) {
             self.open_plugin_text_prompt(plugin, name, title, label);
             return;
         }
@@ -903,6 +924,12 @@ impl Controller {
                     Err(e) => self.status(Severity::Error, format!("plugin {plugin}: {e}")),
                 }
             }
+            // Live editing: selections, edit batches, and panes (`plugin_editing.rs`).
+            write @ (QueuedWrite::SetSelections(_)
+            | QueuedWrite::ApplyEdits(_)
+            | QueuedWrite::SplitPane { .. }
+            | QueuedWrite::FocusPane { .. }
+            | QueuedWrite::ShowBuffer { .. }) => self.apply_editing_write(plugin, write),
         }
     }
 }

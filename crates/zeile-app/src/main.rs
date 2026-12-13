@@ -11,12 +11,15 @@ mod authoring;
 mod cli;
 mod controller;
 mod convert;
+mod extensions;
 mod git_workbench;
 mod inspector;
 mod live_notes;
 mod notes;
 mod overlay;
+mod plugin_editing;
 mod plugins;
+mod replacements;
 mod reviews;
 mod scenes;
 mod session;
@@ -51,6 +54,7 @@ Options:
                            compact    compact editor with tabs and breadcrumbs
                            compare    two agent results side by side
                            morrow     plugin editor with test results
+                           board      Morrow task board over a Markdown checklist
                            time_travel replay a Morrow plugin with a different input
                            git        the Morrow git status buffer with a diff preview
                            palette    the unified palette with a live file preview

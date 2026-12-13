@@ -21,7 +21,8 @@ pub const MAX_FONT_FAMILY_CHARS: usize = 128;
 pub const MAX_THEME_NAME_CHARS: usize = 64;
 
 /// `EditorConfig` fields without a catalog entry: they are edited as `config.mr` source.
-pub const SOURCE_ONLY_FIELDS: &[&str] = &["keybindings", "plugins", "custom_themes"];
+pub const SOURCE_ONLY_FIELDS: &[&str] =
+    &["keybindings", "plugins", "custom_themes", "replacements"];
 
 /// A group of related settings, in the order the Config Studio lists them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

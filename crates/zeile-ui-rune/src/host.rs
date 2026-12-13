@@ -16,7 +16,7 @@ use zeile_display::{
 };
 use zeile_protocol::{
     Action, EditorConfig, FONT_FAMILY_AUTO, MAX_FONT_SIZE, MAX_LINE_HEIGHT_PCT, MIN_FONT_SIZE,
-    MIN_LINE_HEIGHT_PCT, SettingCategory, UiDocument, UiToast,
+    MIN_LINE_HEIGHT_PCT, SettingCategory, UiDocument, UiNode, UiToast,
 };
 
 use crate::agent_studio::{AgentStudioCmd, AgentStudioView};
@@ -140,6 +140,13 @@ pub trait EditorHost: std::any::Any {
         &[]
     }
 
+    /// Plugin contributions to the editor surfaces (status line, toolbar, tab strip,
+    /// gutter, inline, and the editor context menu), in display order. Bump
+    /// [`Self::version`] when they change so cached rows redraw.
+    fn surface_items(&self) -> &[SurfaceItem] {
+        &[]
+    }
+
     /// The start page, shown in place of the panes while it is open.
     fn start_page(&self) -> Option<&StartPage> {
         None
@@ -240,6 +247,43 @@ pub trait EditorHost: std::any::Any {
     fn shutdown(&mut self) {}
 }
 
+/// One plugin contribution to a named editor surface.
+///
+/// `slot` is one of [`SurfaceItem::SLOTS`]; items in other slots are not drawn. The UI
+/// reads `node.text`, `node.detail`, `node.icon`, `node.face`, and `node.action`: a press
+/// sends [`UiCommand::PluginAction`] with the node's action and a secondary press sends
+/// [`UiCommand::InspectPlugin`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceItem {
+    /// The contributing plugin.
+    pub plugin: String,
+    /// The surface: `status`, `toolbar`, `tab`, `gutter`, `inline`, or `context`.
+    pub slot: String,
+    /// What to draw and do.
+    pub node: UiNode,
+    /// Zero-based source line of the active source pane, for `gutter` and `inline` items.
+    /// Items in those slots without a line are not drawn; other slots ignore it.
+    pub line: Option<usize>,
+}
+
+impl SurfaceItem {
+    pub const STATUS: &'static str = "status";
+    pub const TOOLBAR: &'static str = "toolbar";
+    pub const TAB: &'static str = "tab";
+    pub const GUTTER: &'static str = "gutter";
+    pub const INLINE: &'static str = "inline";
+    pub const CONTEXT: &'static str = "context";
+    /// Every slot the UI draws.
+    pub const SLOTS: [&'static str; 6] = [
+        Self::STATUS,
+        Self::TOOLBAR,
+        Self::TAB,
+        Self::GUTTER,
+        Self::INLINE,
+        Self::CONTEXT,
+    ];
+}
+
 /// Pointer-driven actions the UI reports to the host.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiCommand {
@@ -301,6 +345,12 @@ pub enum UiCommand {
     PluginAction {
         plugin: String,
         action: Action,
+    },
+    /// Secondary click on a plugin contribution: show where `plugin` built node `node`
+    /// (open its source).
+    InspectPlugin {
+        plugin: String,
+        node: String,
     },
     /// Choose the overlay row at `index`.
     OverlayPick(usize),

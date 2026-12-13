@@ -279,6 +279,8 @@ pub fn read_plugin_source(dir: &Path, name: &str) -> Result<String, ProtocolErro
 pub struct CompiledModule {
     pub program: Arc<Program>,
     pub sources: SourceSet,
+    /// Validated once when a plugin is compiled. A failed reload never changes registrations.
+    pub extensions: crate::Extensions,
 }
 
 /// `SourceSet` with the interface as `editor` and `root_source` as `main`.
@@ -306,18 +308,51 @@ pub fn compile_module(
     };
     let (program, sources) = compile_with_sources(&sources, ROOT_MODULE, &options)
         .map_err(|e| ProtocolError::Compile(e.render(RenderOptions::plain())))?;
-    Ok(CompiledModule { program, sources })
+    Ok(CompiledModule {
+        program,
+        sources,
+        extensions: Default::default(),
+    })
 }
 
 /// Compile a plugin and check that it defines every required export.
 pub fn compile_plugin(source: &str, include_tests: bool) -> Result<CompiledModule, ProtocolError> {
-    let module = compile_module(source, include_tests)?;
+    let mut module = compile_module(source, include_tests)?;
     for export in REQUIRED_PLUGIN_EXPORTS {
         if module.program.find_export(export).is_none() {
             return Err(ProtocolError::MissingExport((*export).to_owned()));
         }
     }
+    module.extensions = plugin_extensions(&module.program)?;
     Ok(module)
+}
+
+/// Evaluate metadata without host access or an additional compilation.
+pub fn plugin_extensions(program: &Arc<Program>) -> Result<crate::Extensions, ProtocolError> {
+    let Some(reaches) = export_reaches(program, "extensions") else {
+        return Ok(crate::Extensions::default());
+    };
+    if !reaches.is_empty() {
+        return Err(ProtocolError::ImpureExport {
+            export: "extensions".into(),
+            reaches,
+        });
+    }
+    let result = eval_pure_value(
+        program,
+        "extensions",
+        &[],
+        Limits {
+            fuel: 100_000,
+            memory_bytes: 4 * 1024 * 1024,
+            call_depth: 64,
+        },
+    )
+    .map_err(|e| ProtocolError::Eval(format!("extensions: {e}")))?;
+    let spec = crate::Extensions::from_host_value(&result.value)?;
+    spec.validate()
+        .map_err(|msg| ProtocolError::Eval(format!("extensions: {msg}")))?;
+    Ok(spec)
 }
 
 /// Compile a built-in plugin by name.
@@ -395,6 +430,25 @@ pub fn validate_config(config: &EditorConfig) -> Result<(), ProtocolError> {
         theme.validate().map_err(|e| {
             ProtocolError::InvalidConfig(format!("custom_themes[{i}] (`{}`): {e}", theme.name))
         })?;
+    }
+    validate_replacements(&config.replacements)
+}
+
+/// `EditorConfig.replacements` must name known surfaces and plausible plugin names. Whether
+/// the plugin is loaded is the host's concern: it keeps the built-in surface until it is.
+fn validate_replacements(replacements: &BTreeMap<String, String>) -> Result<(), ProtocolError> {
+    for (surface, plugin) in replacements {
+        if !crate::REPLACEABLE_SURFACES.contains(&surface.as_str()) {
+            return Err(ProtocolError::InvalidConfig(format!(
+                "replacements: unknown surface `{surface}`; choose one of: {}",
+                crate::REPLACEABLE_SURFACES.join(", ")
+            )));
+        }
+        if !is_valid_plugin_name(plugin) {
+            return Err(ProtocolError::InvalidConfig(format!(
+                "replacements[\"{surface}\"]: `{plugin}` is not a plugin name"
+            )));
+        }
     }
     Ok(())
 }

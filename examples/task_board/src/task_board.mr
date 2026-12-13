@@ -1,0 +1,2200 @@
+import editor
+import std.text as stdtext
+
+/// Task Board: a project board that lives in the Markdown document you are editing.
+///
+/// The document is the only store. A task is a list item with a checkbox, and its marker
+/// picks the column:
+///
+/// - `- [ ] Write the guide` is to do
+/// - `- [/] Port the parser` is in progress
+/// - `- [x] Pick a name` is done
+///
+/// The nearest heading above a task is its section, and `#words` in its text are tags.
+/// Tasks inside fenced code blocks are ignored.
+///
+/// What the plugin registers (`extensions`):
+/// - Palette commands (`task.*` change the task on the cursor line, `board.*` filter).
+///   The host shows each label after the plugin name, as in `task_board · Add task below`.
+/// - Hooks: `enter` forgets the filters of the previous document, `save` records the
+///   done count for the trend chart. Hooks only change plugin state.
+/// - The `task` mode: a key layer the user turns on to work through tasks from the
+///   source text. `Escape` leaves it.
+/// - `live: true`, so the status item, gutter marks, heading chips, and context menu
+///   rows stay current while the panel is closed.
+///
+/// Actions (`update`):
+/// - `task.toggle`, `task.start`, `task.cycle` rewrite the three marker bytes of one task.
+///   They target the cursor line, or line `int_arg` when `text_arg` is `"card"` (a gutter
+///   mark or a board card).
+/// - `task.add` inserts an empty task below the cursor line and puts the cursor in it.
+/// - `board.new` does the same with `text_arg` as the task text. The panel's text field
+///   sends it when you press `Enter`.
+/// - `task.next`, `task.prev` move to the next or previous open task, wrapping around.
+/// - `board.jump` moves to line `int_arg` of the document.
+/// - `board.card_toggle`, `board.card_start` are the board buffer's `x` and `s`. They
+///   refuse on a line without a card, so they never edit the source cursor line by accident.
+/// - `board.scope`, `board.tag_next`, `board.hide_done`, `board.clear` change the filters.
+/// - `board.entered`, `board.saved` are the hook targets.
+///
+/// Limits: a run reads at most `SCAN_LIMIT` lines and keeps at most `MAX_TASKS` tasks, so
+/// a huge document costs a bounded amount of fuel. The view says when it stopped early.
+///
+/// Capabilities: `view` reads the active buffer. `update` also writes through
+/// `editor.propose_edit`, `editor.jump_to`, `editor.set_selections`, and
+/// `editor.set_status`. Every edit checks that the buffer is Markdown and that the line
+/// still holds a task.
+
+/// Lines one run reads from the top of the document.
+const SCAN_LIMIT = 1000
+
+/// Tasks kept with title and tags. Later tasks are still counted.
+const MAX_TASKS = 200
+
+/// Headings tracked as sections. Tasks under later headings have no section.
+const MAX_SECTIONS = 48
+
+/// Distinct tags offered as filters.
+const MAX_TAGS = 12
+
+/// Tags read from one task.
+const MAX_TASK_TAGS = 4
+
+/// Cards drawn per board column in the panel.
+const MAX_CARDS = 12
+
+/// Task lines per column in the generated buffer.
+const MAX_LINES = 40
+
+/// Section progress bars in the panel.
+const MAX_METERS = 8
+
+/// Gutter marks and heading chips. With the status item and two context rows this stays
+/// under the host limit of 128 surface items.
+const MAX_GUTTER = 96
+const MAX_CHIPS = 20
+
+/// Gutter marks start this many lines above the cursor.
+const GUTTER_BEFORE = 150
+
+/// Saves remembered for the trend chart.
+const MAX_HISTORY = 30
+
+/// Longest title before truncation, in characters, and the byte cut applied first so a
+/// huge line never costs more than a bounded amount of fuel.
+const MAX_TITLE = 48
+const TITLE_PRECUT = 200
+
+/// Longest task text the panel's text field accepts, in characters and in bytes.
+const MAX_NEW_CHARS = 160
+const MAX_NEW_BYTES = 640
+
+/// `text_arg` of an action that names its own line in `int_arg`.
+const CARD = "card"
+
+const TODO = "todo"
+const DOING = "doing"
+const DONE = "done"
+const STATUSES: List<String> = ["todo", "doing", "done"]
+
+// --- State ------------------------------------------------------------------------------
+
+record BoardState {
+    /// `"all"` or `"section"` (only the section the cursor is in).
+    scope: String,
+    /// Tag filter such as `"#docs"`, or `""`.
+    tag: String,
+    hide_done: Bool,
+    /// Buffer the filters and the history belong to.
+    buffer: Int,
+    /// Done count at each save, oldest first.
+    history: List<Int>,
+    /// Tasks added through the panel's text field. It numbers the field, so the host
+    /// shows a fresh, empty one after each add.
+    adds: Int,
+    status: String,
+}
+
+pure fn default_state() -> BoardState {
+    BoardState(scope: "all", tag: "", hide_done: false, buffer: -1, history: [], adds: 0, status: "")
+}
+
+pure fn encode(st: BoardState) -> editor.StateEnvelope ensures result.version == 1 {
+    editor.StateEnvelope(version: 1, json: st.to_json())
+}
+
+pure fn decode(env: editor.StateEnvelope) -> BoardState {
+    let parsed: Result<BoardState, String> = env.json.parse_json()
+    match parsed {
+        Ok(st) => if (st.scope == "all" || st.scope == "section") && st.history.len() <= MAX_HISTORY && st.adds >= 0 {
+            st
+        } else {
+            default_state()
+        },
+        Err(_) => default_state(),
+    }
+}
+
+pub pure fn init() -> editor.StateEnvelope ensures result.version == 1 {
+    encode(default_state())
+}
+
+/// Commands, hooks, the `task` mode, and live surfaces. Every id here is handled in
+/// `apply_action`. Bind a command with `"plugin_command:task_board:task.toggle"` and the
+/// mode with `"plugin_mode:task_board"` in `config.mr`.
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(
+        commands: [
+            "task.toggle": "Mark task done or reopen it",
+            "task.start": "Start or pause task",
+            "task.cycle": "Cycle task status",
+            "task.add": "Add task below",
+            "task.next": "Go to next open task",
+            "task.prev": "Go to previous open task",
+            "board.scope": "Show this section or all sections",
+            "board.tag_next": "Filter by next tag",
+            "board.hide_done": "Show or hide done tasks",
+            "board.clear": "Clear filters",
+        ],
+        hooks: ["enter": "board.entered", "save": "board.saved"],
+        mode: "task",
+        mode_keys: [
+            "x": "task.toggle",
+            "s": "task.start",
+            "c": "task.cycle",
+            "o": "task.add",
+            "n": "task.next",
+            "N": "task.prev",
+            "f": "board.scope",
+            "t": "board.tag_next",
+            "h": "board.hide_done",
+        ],
+        live: true,
+    )
+}
+
+// --- Parsing (pure) ---------------------------------------------------------------------
+
+/// A task checkbox: `indent` bytes of whitespace, a bullet, and `[mark]` at byte `box_at`.
+record Checkbox {
+    indent: Int,
+    box_at: Int,
+    status: String,
+}
+
+record Task {
+    line: Int,
+    status: String,
+    title: String,
+    /// Index into `Scan.sections`, or -1 for a task above the first heading.
+    section: Int,
+    tags: List<String>,
+}
+
+record Section {
+    title: String,
+    line: Int,
+    done: Int,
+    total: Int,
+}
+
+record TagCount {
+    tag: String,
+    count: Int,
+}
+
+pure fn leading_ws(line: String) -> Int ensures result >= 0 && result <= line.byte_len() {
+    let mut n = 0
+    while line.slice(n, n + 1) == Some(" ") || line.slice(n, n + 1) == Some("\t") {
+        n = n + 1
+    }
+    n
+}
+
+pure fn is_digit_at(s: String, i: Int) -> Bool {
+    match s.slice(i, i + 1) {
+        Some(c) => c >= "0" && c <= "9",
+        None => false,
+    }
+}
+
+/// Byte length of the list bullet (with its trailing space) that starts `rest`, or 0:
+/// `- `, `* `, `+ `, or digits followed by `. ` or `) `.
+pure fn bullet_len(rest: String) -> Int ensures result >= 0 {
+    if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ ") {
+        return 2
+    }
+    let mut d = 0
+    while d < 9 && is_digit_at(rest, d) {
+        d = d + 1
+    }
+    if d == 0 {
+        return 0
+    }
+    let sep = rest.slice(d, d + 2)
+    if sep == Some(". ") || sep == Some(") ") { d + 2 } else { 0 }
+}
+
+pure fn status_of_mark(mark: String) -> String {
+    match mark {
+        "[ ]" => TODO,
+        "[/]" => DOING,
+        "[x]" => DONE,
+        "[X]" => DONE,
+        _ => "",
+    }
+}
+
+/// The three marker bytes of `status`. Every mark has the same length, so a status edit
+/// never moves the text after it.
+pure fn mark_of(status: String) -> String ensures result.byte_len() == 3 {
+    match status {
+        "doing" => "[/]",
+        "done" => "[x]",
+        _ => "[ ]",
+    }
+}
+
+/// The checkbox on `line`, or `None`. The box must end the line or be followed by a space.
+pure fn checkbox_of(line: String) -> Option<Checkbox> {
+    let indent = leading_ws(line)
+    let rest = line.slice(indent, line.byte_len()).unwrap_or("")
+    let bullet = bullet_len(rest)
+    if bullet == 0 {
+        return None
+    }
+    let status = status_of_mark(rest.slice(bullet, bullet + 3).unwrap_or(""))
+    if status.is_empty() {
+        return None
+    }
+    let after = rest.slice(bullet + 3, bullet + 4)
+    if rest.byte_len() > bullet + 3 && after != Some(" ") && after != Some("\t") {
+        return None
+    }
+    Some(Checkbox(indent: indent, box_at: indent + bullet, status: status))
+}
+
+/// Status after `step` (`"toggle"`, `"start"`, or `"cycle"`) on a task in `status`.
+pure fn next_status(status: String, step: String) -> String {
+    match step {
+        "toggle" => if status == DONE { TODO } else { DONE },
+        "start" => if status == DOING { TODO } else { DOING },
+        _ => match status {
+            "todo" => DOING,
+            "doing" => DONE,
+            _ => TODO,
+        },
+    }
+}
+
+/// `line` with its checkbox set to `status`, or `None` when it has none.
+pure fn restatus_line(line: String, status: String) -> Option<String> {
+    let cb = checkbox_of(line)?
+    let head = line.slice(0, cb.box_at)?
+    let tail = line.slice(cb.box_at + 3, line.byte_len())?
+    Some(head + mark_of(status) + tail)
+}
+
+/// A UTF-8-safe byte prefix of `s` of at most `max` bytes.
+pure fn byte_prefix(s: String, max: Int) -> String
+    requires max >= 0 else "byte_prefix needs a non-negative byte budget"
+    ensures result.byte_len() <= max
+{
+    if s.byte_len() <= max {
+        return s
+    }
+    let mut end = max
+    while end > max - 4 && end >= 0 {
+        if let Some(head) = s.slice(0, end) {
+            return head
+        }
+        end = end - 1
+    }
+    ""
+}
+
+pure fn short(s: String) -> String {
+    let t = s.trim()
+    if t.is_empty() {
+        return "(untitled)"
+    }
+    stdtext.truncate(byte_prefix(t, TITLE_PRECUT), MAX_TITLE, "…")
+}
+
+/// Text after the checkbox of `line`.
+pure fn title_of(line: String, cb: Checkbox) -> String {
+    line.slice(cb.box_at + 3, line.byte_len()).unwrap_or("").trim()
+}
+
+/// `name` (the text after `#`) without one trailing punctuation mark, or `""` when it is
+/// no tag: empty, a second `#`, or longer than 24 bytes.
+pure fn tag_name(name: String) -> String {
+    let mut n = name
+    for p in [",", ".", ";", ":", ")", "!", "?"] {
+        if let Some(head) = n.strip_suffix(p) {
+            n = head
+        }
+    }
+    if n.is_empty() || n.starts_with("#") || n.byte_len() > 24 { "" } else { n }
+}
+
+/// Up to `MAX_TASK_TAGS` distinct `#tags` of a task title.
+pure fn tags_of(title: String) -> List<String> ensures result.len() <= MAX_TASK_TAGS {
+    let mut out: List<String> = []
+    if !title.contains("#") {
+        return out
+    }
+    for word in byte_prefix(title, TITLE_PRECUT).split(" ") {
+        if let Some(name) = word.strip_prefix("#") {
+            let tag = tag_name(name)
+            if !tag.is_empty() && out.len() < MAX_TASK_TAGS && !out.contains("#" + tag) {
+                out.push("#" + tag)
+            }
+        }
+    }
+    out
+}
+
+/// Title of an ATX heading (`# ` to `###### `) on `line`, or `None`.
+pure fn heading_title(line: String) -> Option<String> {
+    if !line.starts_with("#") {
+        return None
+    }
+    let mut n = 0
+    while n < 7 && line.slice(n, n + 1) == Some("#") {
+        n = n + 1
+    }
+    if n > 6 {
+        return None
+    }
+    if line.byte_len() == n {
+        return Some("")
+    }
+    if line.slice(n, n + 1) != Some(" ") {
+        return None
+    }
+    Some(line.slice(n + 1, line.byte_len()).unwrap_or("").trim())
+}
+
+/// Keep the opener so a different delimiter inside a snippet cannot close it.
+pure fn fence_after(open: String, raw: String) -> String {
+    if !raw.contains("```") && !raw.contains("~~~") { return open }
+    let line = raw.trim()
+    if !open.is_empty() {
+        if !line.starts_with(open) { return open }
+        let mut i = open.byte_len()
+        while i < line.byte_len() {
+            if line.slice(i, i + 1) != open.slice(0, 1) { return open }
+            i = i + 1
+        }
+        return ""
+    }
+    if !line.starts_with("```") && !line.starts_with("~~~") {
+        return ""
+    }
+    let mut end = 3
+    while end < line.byte_len() && line.slice(end, end + 1) == line.slice(0, 1) {
+        end = end + 1
+    }
+    line.slice(0, end).unwrap_or("")
+}
+
+pure fn is_fence(line: String) -> Bool {
+    !fence_after("", line).is_empty()
+}
+
+fn inside_fence(line: Int) -> Bool uses [editor.line_text] {
+    if line >= SCAN_LIMIT {
+        return true
+    }
+    let mut open = ""
+    let mut i = 0
+    while i <= line {
+        open = fence_after(open, editor.line_text(i).unwrap_or(""))
+        i = i + 1
+    }
+    !open.is_empty()
+}
+
+// --- Scanning ---------------------------------------------------------------------------
+
+/// Everything one bounded pass found. The three counts cover every task the pass saw;
+/// `tasks` holds the first `MAX_TASKS` of them.
+record Scan {
+    tasks: List<Task>,
+    sections: List<Section>,
+    tags: List<TagCount>,
+    todo: Int,
+    doing: Int,
+    done: Int,
+    /// The document has more lines than the pass read.
+    truncated: Bool,
+}
+
+pure fn count_tag(tags: List<TagCount>, tag: String) -> List<TagCount> {
+    let mut out = tags
+    let mut i = 0
+    while i < out.len() {
+        if out[i].tag == tag {
+            out[i] = TagCount(tag: tag, count: out[i].count + 1)
+            return out
+        }
+        i = i + 1
+    }
+    if out.len() < MAX_TAGS {
+        out.push(TagCount(tag: tag, count: 1))
+    }
+    out
+}
+
+fn scan() -> Scan uses [editor.line_count, editor.line_text] {
+    let count = editor.line_count()
+    let limit = count.min(SCAN_LIMIT)
+    let mut tasks: List<Task> = []
+    let mut sections: List<Section> = []
+    let mut tags: List<TagCount> = []
+    let mut todo = 0
+    let mut doing = 0
+    let mut done = 0
+    let mut here = -1
+    let mut fence = ""
+    let mut i = 0
+    while i < limit {
+        let raw = editor.line_text(i).unwrap_or("")
+        let line = i
+        i = i + 1
+        if raw.is_empty() {
+            continue
+        }
+        let was_fenced = !fence.is_empty()
+        fence = fence_after(fence, raw)
+        if was_fenced || !fence.is_empty() {
+            continue
+        }
+        if let Some(title) = heading_title(raw) {
+            if sections.len() < MAX_SECTIONS {
+                here = sections.len()
+                sections.push(Section(title: short(title), line: line, done: 0, total: 0))
+            } else {
+                here = -1
+            }
+            continue
+        }
+        let Some(cb) = checkbox_of(raw) else {
+            continue
+        }
+        match cb.status {
+            "todo" => {
+                todo = todo + 1
+            },
+            "doing" => {
+                doing = doing + 1
+            },
+            _ => {
+                done = done + 1
+            },
+        }
+        if here >= 0 {
+            let sec = sections[here]
+            let add = if cb.status == DONE { 1 } else { 0 }
+            sections[here] = Section(..sec, done: sec.done + add, total: sec.total + 1)
+        }
+        if tasks.len() < MAX_TASKS {
+            let title = title_of(raw, cb)
+            let found = tags_of(title)
+            for tag in found {
+                tags = count_tag(tags, tag)
+            }
+            tasks.push(Task(line: line, status: cb.status, title: short(title), section: here, tags: found))
+        }
+    }
+    Scan(
+        tasks: tasks,
+        sections: sections,
+        tags: tags.sort_by_key(|t| t.tag),
+        todo: todo,
+        doing: doing,
+        done: done,
+        truncated: count > SCAN_LIMIT,
+    )
+}
+
+// --- Update -----------------------------------------------------------------------------
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+    editor.buffer_id,
+    editor.buffer_kind,
+    editor.buffer_path,
+    editor.cursor_line,
+    editor.jump_to,
+    editor.line_count,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.propose_edit,
+    editor.set_selections,
+    editor.set_status,
+]
+    ensures result.version == 1
+{
+    let st = decode(state)
+    match ev {
+        editor.Event::Action(a) => apply_action(st, a),
+        _ => encode(st),
+    }
+}
+
+fn with_status(st: BoardState, msg: String) -> editor.StateEnvelope uses [editor.set_status]
+    requires !msg.is_empty() else "status message cannot be empty"
+{
+    let _ = editor.set_status(msg)
+    encode(BoardState(..st, status: msg))
+}
+
+pure fn filtered(st: BoardState) -> editor.StateEnvelope {
+    encode(BoardState(..st, status: ""))
+}
+
+fn apply_action(st: BoardState, a: editor.Action) -> editor.StateEnvelope uses [
+    editor.buffer_id,
+    editor.buffer_kind,
+    editor.buffer_path,
+    editor.cursor_line,
+    editor.jump_to,
+    editor.line_count,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.propose_edit,
+    editor.set_selections,
+    editor.set_status,
+] {
+    match a.name {
+        "task.toggle" => restatus(st, a, "toggle"),
+        "task.start" => restatus(st, a, "start"),
+        "task.cycle" => restatus(st, a, "cycle"),
+        "board.card_toggle" => card_restatus(st, a, "toggle"),
+        "board.card_start" => card_restatus(st, a, "start"),
+        "task.add" => add_task(st, ""),
+        "board.new" => new_task(st, a.text_arg),
+        "task.next" => step_task(st, 1),
+        "task.prev" => step_task(st, -1),
+        "board.jump" => {
+            let _ = go_to(a.int_arg)
+            encode(st)
+        },
+        "board.scope" => filtered(BoardState(..st, scope: if st.scope == "all" { "section" } else { "all" })),
+        "board.hide_done" => filtered(BoardState(..st, hide_done: !st.hide_done)),
+        "board.tag_next" => filtered(BoardState(..st, tag: next_tag(scan().tags, st.tag))),
+        "board.clear" => filtered(BoardState(..st, scope: "all", tag: "", hide_done: false)),
+        "board.entered" => encode(entered(st, a.int_arg)),
+        "board.saved" => saved(entered(st, a.int_arg)),
+        _ => encode(st),
+    }
+}
+
+/// The line a task action targets: the card or gutter mark that sent it, otherwise the
+/// cursor line of the document.
+fn target_line(a: editor.Action) -> Int uses [editor.cursor_line] {
+    if a.text_arg == CARD { a.int_arg } else { editor.cursor_line() }
+}
+
+/// Move the cursor to `line`. A saved document goes through `jump_to`, which also brings
+/// its pane forward; an unsaved one has no path, so the selection is set instead.
+fn go_to(line: Int) -> Bool uses [
+    editor.buffer_id,
+    editor.buffer_path,
+    editor.jump_to,
+    editor.line_start_byte,
+    editor.set_selections,
+] {
+    if line < 0 {
+        return false
+    }
+    let path = editor.buffer_path()
+    if !path.is_empty() {
+        return editor.jump_to(path, line)
+    }
+    let at = editor.line_start_byte(line)
+    if at < 0 {
+        return false
+    }
+    place_cursor(at)
+}
+
+fn place_cursor(at: Int) -> Bool uses [editor.buffer_id, editor.set_selections] {
+    let change = editor.SelectionChange(
+        buffer_id: editor.buffer_id(),
+        ranges: [editor.SelectionSpec(anchor: at, head: at)],
+    )
+    editor.set_selections(change.to_json())
+}
+
+pure fn status_verb(status: String) -> String {
+    match status {
+        "doing" => "Started",
+        "done" => "Done",
+        _ => "To do",
+    }
+}
+
+/// Rewrite the checkbox of the line `a` targets. One edit of exactly three bytes; refuses
+/// outside Markdown, past the end of the buffer, and on a line without a task.
+fn restatus(st: BoardState, a: editor.Action, step: String) -> editor.StateEnvelope uses [
+    editor.buffer_id,
+    editor.buffer_kind,
+    editor.cursor_line,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.propose_edit,
+    editor.set_status,
+] {
+    if editor.buffer_kind() != "markdown" {
+        return with_status(st, "Task Board edits Markdown documents only")
+    }
+    let line = target_line(a)
+    if line < 0 {
+        return with_status(st, "No task on this line")
+    }
+    let Some(old) = editor.line_text(line) else {
+        return with_status(st, "No task on this line")
+    }
+    if inside_fence(line) {
+        return with_status(st, "No task on this line")
+    }
+    let Some(cb) = checkbox_of(old) else {
+        return with_status(st, "No task on this line")
+    }
+    let start = editor.line_start_byte(line)
+    if start < 0 {
+        return with_status(st, "No task on this line")
+    }
+    let status = next_status(cb.status, step)
+    let at = start + cb.box_at
+    if !editor.propose_edit(editor.buffer_id(), at, at + 3, mark_of(status)) {
+        return with_status(st, "The editor refused the task edit")
+    }
+    with_status(st, status_verb(status) + ": " + short(title_of(old, cb)))
+}
+
+fn card_restatus(st: BoardState, a: editor.Action, step: String) -> editor.StateEnvelope uses [
+    editor.buffer_id,
+    editor.buffer_kind,
+    editor.cursor_line,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.propose_edit,
+    editor.set_status,
+] {
+    if a.text_arg != CARD {
+        return with_status(st, "Move the cursor to a task to change it")
+    }
+    restatus(st, a, step)
+}
+
+/// Text typed into the panel's field, as one task: a single line of bounded length.
+fn new_task(st: BoardState, text: String) -> editor.StateEnvelope uses [
+    editor.buffer_id,
+    editor.buffer_kind,
+    editor.cursor_line,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.propose_edit,
+    editor.set_selections,
+    editor.set_status,
+] {
+    let title = text.trim()
+    if title.is_empty() {
+        return with_status(st, "Type a task, then press Enter")
+    }
+    if title.contains("\n") || title.contains("\r") || title.byte_len() > MAX_NEW_BYTES {
+        return with_status(st, "A task is one line of at most " + MAX_NEW_CHARS.to_string() + " characters")
+    }
+    add_task(st, title)
+}
+
+/// Insert a task with `title` (or an empty one) below the cursor line and put the cursor
+/// at its end. A task line passes its indentation and bullet on, so a new subtask stays a
+/// subtask. A task that came with text counts as one add of the panel's field.
+fn add_task(st: BoardState, title: String) -> editor.StateEnvelope uses [
+    editor.buffer_id,
+    editor.buffer_kind,
+    editor.cursor_line,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.propose_edit,
+    editor.set_selections,
+    editor.set_status,
+] {
+    if editor.buffer_kind() != "markdown" {
+        return with_status(st, "Task Board edits Markdown documents only")
+    }
+    let line = editor.cursor_line().max(0)
+    let old = editor.line_text(line).unwrap_or("")
+    let start = editor.line_start_byte(line)
+    if start < 0 {
+        return with_status(st, "The cursor is past the end of the document")
+    }
+    if inside_fence(line) {
+        return with_status(st, "Move to a Markdown line within the board scan limit")
+    }
+    let bullet = match checkbox_of(old) {
+        Some(cb) => old.slice(0, cb.box_at).unwrap_or("- "),
+        None => "- ",
+    }
+    let prefix = bullet + "[ ] " + title
+    let next = editor.line_start_byte(line + 1)
+    let id = editor.buffer_id()
+    if next >= 0 {
+        if !editor.propose_edit(id, next, next, prefix + "\n") {
+            return with_status(st, "The editor refused the new task")
+        }
+        let _ = place_cursor(next + prefix.byte_len())
+    } else {
+        // The cursor is on the last line: append after it.
+        let end = start + old.byte_len()
+        if !editor.propose_edit(id, end, end, "\n" + prefix) {
+            return with_status(st, "The editor refused the new task")
+        }
+        let _ = place_cursor(end + 1 + prefix.byte_len())
+    }
+    let adds = if title.is_empty() { st.adds } else { st.adds + 1 }
+    with_status(BoardState(..st, adds: adds), "New task on line " + (line + 2).to_string())
+}
+
+pure fn is_open(line: String) -> Bool {
+    match checkbox_of(line) {
+        Some(cb) => cb.status != DONE,
+        None => false,
+    }
+}
+
+/// Jump to the nearest open task after (`dir` 1) or before (`dir` -1) the cursor line,
+/// wrapping around the document. Visits at most `SCAN_LIMIT` lines.
+fn step_task(st: BoardState, dir: Int) -> editor.StateEnvelope uses [
+    editor.buffer_id,
+    editor.buffer_kind,
+    editor.buffer_path,
+    editor.cursor_line,
+    editor.jump_to,
+    editor.line_count,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.set_selections,
+    editor.set_status,
+] {
+    if editor.buffer_kind() != "markdown" {
+        return with_status(st, "Task Board reads Markdown documents only")
+    }
+    let count = editor.line_count()
+    if count == 0 {
+        return with_status(st, "No open tasks")
+    }
+    let from = editor.cursor_line().max(0).min(count - 1)
+    let mut best = -1
+    let mut distance = count
+    let mut fence = ""
+    let mut line = 0
+    while line < count.min(SCAN_LIMIT) {
+        let raw = editor.line_text(line).unwrap_or("")
+        fence = fence_after(fence, raw)
+        if fence.is_empty() && line != from && is_open(raw) {
+            let steps = (dir * (line - from) + count) % count
+            if steps < distance {
+                best = line
+                distance = steps
+            }
+        }
+        line = line + 1
+    }
+    if best >= 0 {
+        let _ = go_to(best)
+        return encode(BoardState(..st, status: ""))
+    }
+    with_status(st, if count > SCAN_LIMIT { "No other open task in the first " + SCAN_LIMIT.to_string() + " lines" } else { "No other open task" })
+}
+
+/// The tag after `current` in `tags`, and `""` (no filter) after the last one.
+pure fn next_tag(tags: List<TagCount>, current: String) -> String {
+    if tags.is_empty() {
+        return ""
+    }
+    if current.is_empty() {
+        return tags[0].tag
+    }
+    let mut i = 0
+    while i < tags.len() {
+        if tags[i].tag == current {
+            return if i + 1 < tags.len() { tags[i + 1].tag } else { "" }
+        }
+        i = i + 1
+    }
+    ""
+}
+
+/// State for `buffer`: filters and history belong to one document, so another document
+/// starts clean.
+pure fn entered(st: BoardState, buffer: Int) -> BoardState {
+    if st.buffer == buffer {
+        return st
+    }
+    BoardState(..default_state(), hide_done: st.hide_done, adds: st.adds, buffer: buffer)
+}
+
+/// Remember the done count of this save for the trend chart.
+fn saved(st: BoardState) -> editor.StateEnvelope uses [
+    editor.buffer_kind,
+    editor.line_count,
+    editor.line_text,
+] {
+    if editor.buffer_kind() != "markdown" {
+        return encode(st)
+    }
+    let sc = scan()
+    if sc.todo + sc.doing + sc.done == 0 {
+        return encode(st)
+    }
+    let mut history: List<Int> = []
+    let skip = (st.history.len() + 1 - MAX_HISTORY).max(0)
+    let mut i = skip
+    while i < st.history.len() {
+        history.push(st.history[i])
+        i = i + 1
+    }
+    history.push(sc.done)
+    encode(BoardState(..st, history: history))
+}
+
+// --- Board model (pure) -----------------------------------------------------------------
+
+record Counts {
+    todo: Int,
+    doing: Int,
+    done: Int,
+}
+
+/// What one view draws: the scan, the tasks the filters let through, and their counts.
+record Board {
+    st: BoardState,
+    scan: Scan,
+    visible: List<Task>,
+    counts: Counts,
+    cursor: Int,
+    /// Section the cursor is in, or -1 above the first heading.
+    here: Int,
+    path: String,
+}
+
+pure fn total(c: Counts) -> Int ensures result >= 0 || c.todo < 0 || c.doing < 0 || c.done < 0 {
+    c.todo + c.doing + c.done
+}
+
+pure fn percent(c: Counts) -> Int {
+    let all = total(c)
+    if all <= 0 { 0 } else { c.done * 100 / all }
+}
+
+pure fn count_tasks(tasks: List<Task>) -> Counts {
+    let mut c = Counts(todo: 0, doing: 0, done: 0)
+    for t in tasks {
+        match t.status {
+            "todo" => {
+                c.todo = c.todo + 1
+            },
+            "doing" => {
+                c.doing = c.doing + 1
+            },
+            _ => {
+                c.done = c.done + 1
+            },
+        }
+    }
+    c
+}
+
+/// Index of the last section that starts on or before `cursor`, or -1.
+pure fn section_at(sections: List<Section>, cursor: Int) -> Int ensures result >= -1 && result < sections.len().max(1) {
+    let mut here = -1
+    let mut i = 0
+    while i < sections.len() && sections[i].line <= cursor {
+        here = i
+        i = i + 1
+    }
+    here
+}
+
+pure fn is_filtered(st: BoardState) -> Bool {
+    st.scope == "section" || !st.tag.is_empty()
+}
+
+pure fn board_of(st: BoardState, sc: Scan, cursor: Int, path: String) -> Board {
+    let here = section_at(sc.sections, cursor)
+    let mut visible: List<Task> = []
+    for t in sc.tasks {
+        let in_scope = st.scope != "section" || t.section == here
+        if in_scope && (st.tag.is_empty() || t.tags.contains(st.tag)) {
+            visible.push(t)
+        }
+    }
+    // Unfiltered totals come from the scan, which also counted tasks past `MAX_TASKS`.
+    let counts = if is_filtered(st) { count_tasks(visible) } else { Counts(todo: sc.todo, doing: sc.doing, done: sc.done) }
+    Board(st: st, scan: sc, visible: visible, counts: counts, cursor: cursor, here: here, path: path)
+}
+
+pure fn in_status(tasks: List<Task>, status: String) -> List<Task> {
+    let mut out: List<Task> = []
+    for t in tasks {
+        if t.status == status {
+            out.push(t)
+        }
+    }
+    out
+}
+
+pure fn section_title(b: Board, index: Int) -> String {
+    if index < 0 || index >= b.scan.sections.len() {
+        return "Top of the document"
+    }
+    let title = b.scan.sections[index].title
+    if title.is_empty() { "(untitled section)" } else { title }
+}
+
+/// The active filters in words, or `""`.
+pure fn filter_text(b: Board) -> String {
+    let mut parts: List<String> = []
+    if b.st.scope == "section" {
+        parts.push(section_title(b, b.here))
+    }
+    if !b.st.tag.is_empty() {
+        parts.push(b.st.tag)
+    }
+    if b.st.hide_done {
+        parts.push("done hidden")
+    }
+    parts.join(" · ")
+}
+
+pure fn column_title(status: String) -> String {
+    match status {
+        "todo" => "To do",
+        "doing" => "In progress",
+        _ => "Done",
+    }
+}
+
+/// Column heading of the generated buffer.
+pure fn column_heading(status: String) -> String {
+    match status {
+        "todo" => "TO DO",
+        "doing" => "IN PROGRESS",
+        _ => "DONE",
+    }
+}
+
+pure fn status_icon(status: String) -> String {
+    match status {
+        "todo" => "circle",
+        "doing" => "circle-dot",
+        _ => "circle-check",
+    }
+}
+
+pure fn status_face(status: String) -> editor.Face {
+    match status {
+        "todo" => editor.Face::Warning,
+        "doing" => editor.Face::Accent,
+        _ => editor.Face::Success,
+    }
+}
+
+pure fn status_glyph(status: String) -> String {
+    match status {
+        "todo" => "○",
+        "doing" => "◐",
+        _ => "●",
+    }
+}
+
+pure fn progress_face(c: Counts) -> editor.Face {
+    if total(c) > 0 && c.done == total(c) { editor.Face::Success } else { editor.Face::Accent }
+}
+
+pure fn summary(c: Counts) -> String {
+    c.done.to_string() + "/" + total(c).to_string() + " done · " + c.doing.to_string() + " in progress · " + c.todo.to_string() + " to do"
+}
+
+pure fn act(name: String) -> editor.Action {
+    editor.Action(name: name)
+}
+
+/// An action that names its own task line, so it never depends on where the cursor is.
+pure fn card(name: String, line: Int) -> editor.Action {
+    editor.Action(name: name, int_arg: line, text_arg: CARD)
+}
+
+pure fn file_name(path: String) -> String {
+    if path.is_empty() {
+        return "unsaved document"
+    }
+    match stdtext.rsplit_once(path, "/") {
+        Some(sp) => sp.after,
+        None => path,
+    }
+}
+
+// --- Generated buffer -------------------------------------------------------------------
+
+pure fn styled(text: String, face: editor.Face) -> editor.GenLine {
+    editor.GenLine(text: text, spans: [editor.Span(start: 0, end: text.byte_len(), face: face)])
+}
+
+/// `  ○ Title  L14`: the status glyph, the title, and the one-based source line.
+pure fn task_line(t: Task) -> editor.GenLine {
+    let mut text = "  " + status_glyph(t.status)
+    let mut spans = [editor.Span(start: 2, end: text.byte_len(), face: status_face(t.status))]
+    let title_at = text.byte_len() + 1
+    text = text + " " + t.title
+    let face = if t.status == DONE { editor.Face::Muted } else { editor.Face::Default }
+    spans.push(editor.Span(start: title_at, end: text.byte_len(), face: face))
+    let loc_at = text.byte_len() + 2
+    text = text + "  L" + (t.line + 1).to_string()
+    spans.push(editor.Span(start: loc_at, end: text.byte_len(), face: editor.Face::Muted))
+    editor.GenLine(text: text, spans: spans, depth: 1, section: t.status, action: Some(card("board.jump", t.line)))
+}
+
+pure fn lines_of(b: Board) -> List<editor.GenLine> {
+    let mut lines = [
+        styled("Task Board: " + file_name(b.path), editor.Face::Heading),
+        styled(summary(b.counts), editor.Face::Muted),
+    ]
+    let filters = filter_text(b)
+    if !filters.is_empty() {
+        lines.push(styled("Filter: " + filters, editor.Face::Accent))
+    }
+    for status in STATUSES {
+        let tasks = in_status(b.visible, status)
+        let head = styled(column_heading(status) + " (" + tasks.len().to_string() + ")", editor.Face::Heading)
+        lines.push(editor.GenLine(..head, section: status))
+        if status == DONE && b.st.hide_done {
+            continue
+        }
+        let mut shown = 0
+        for t in tasks {
+            if shown < MAX_LINES {
+                lines.push(task_line(t))
+                shown = shown + 1
+            }
+        }
+        if tasks.len() > shown {
+            lines.push(styled("  … " + (tasks.len() - shown).to_string() + " more", editor.Face::Muted))
+        }
+    }
+    if b.scan.truncated {
+        lines.push(styled("Only the first " + SCAN_LIMIT.to_string() + " lines are shown", editor.Face::Muted))
+    }
+    lines
+}
+
+// --- Panel ------------------------------------------------------------------------------
+
+pure fn button(id: String, label: String, active: Bool, action: editor.Action) -> editor.UiNode {
+    editor.UiNode(
+        id: id,
+        kind: editor.NodeKind::Button,
+        text: label,
+        active: active,
+        face: if active { editor.Face::Accent } else { editor.Face::Default },
+        action: Some(action),
+    )
+}
+
+pure fn metric(id: String, label: String, value: String, face: editor.Face) -> editor.UiNode {
+    editor.UiNode(id: id, kind: editor.NodeKind::Metric, text: label, detail: value, face: face)
+}
+
+pure fn switch(id: String, label: String, hint: String, on: Bool, action: editor.Action) -> editor.UiNode {
+    editor.UiNode(
+        id: id,
+        kind: editor.NodeKind::Toggle,
+        text: label,
+        detail: hint,
+        active: on,
+        face: editor.Face::Accent,
+        action: Some(action),
+    )
+}
+
+pure fn muted_text(id: String, text: String) -> editor.UiNode {
+    editor.UiNode(id: id, kind: editor.NodeKind::Text, text: text, face: editor.Face::Muted)
+}
+
+/// A board card: the title and its source line on the right. A press jumps to
+/// the task; the card on the cursor line is highlighted.
+pure fn card_node(t: Task, cursor: Int) -> editor.UiNode {
+    let loc = "L" + (t.line + 1).to_string()
+    editor.UiNode(
+        id: "tb.card." + t.line.to_string(),
+        kind: editor.NodeKind::ListItem,
+        text: t.title,
+        detail: loc,
+        icon: status_icon(t.status),
+        face: if t.status == DONE { editor.Face::Muted } else { status_face(t.status) },
+        active: t.line == cursor,
+        action: Some(card("board.jump", t.line)),
+    )
+}
+
+pure fn task_on(tasks: List<Task>, line: Int) -> Option<Task> {
+    for t in tasks {
+        if t.line == line {
+            return Some(t)
+        }
+    }
+    None
+}
+
+/// Panel for a Markdown document, laid out for the canvas: a summary, the filters, a field
+/// that adds a task, the task on the cursor line with its buttons, three columns, and
+/// progress per section.
+pure fn panel_of(b: Board) -> editor.UiDocument {
+    let c = b.counts
+    let mut nodes = [
+        editor.UiNode(id: "tb.header", kind: editor.NodeKind::Header, text: "Task Board", detail: file_name(b.path), face: editor.Face::Accent),
+        editor.UiNode(
+            id: "tb.hero",
+            kind: editor.NodeKind::HeroCard,
+            text: c.done.to_string() + " of " + total(c).to_string() + " tasks done",
+            detail: c.doing.to_string() + " in progress · " + c.todo.to_string() + " to do",
+            face: progress_face(c),
+            action: Some(act("task.next")),
+        ),
+        editor.UiNode(id: "tb.kpi", kind: editor.NodeKind::Row, children: [3, 4, 5, 6]),
+        metric("tb.kpi.todo", "To do", c.todo.to_string(), editor.Face::Warning),
+        metric("tb.kpi.doing", "In progress", c.doing.to_string(), editor.Face::Accent),
+        metric("tb.kpi.done", "Done", c.done.to_string(), editor.Face::Success),
+        metric("tb.kpi.pct", "Complete", percent(c).to_string() + "%", progress_face(c)),
+        editor.UiNode(id: "tb.filters", kind: editor.NodeKind::Row, children: [8, 9, 10, 11]),
+        switch("tb.filter.scope", "This section only", section_title(b, b.here), b.st.scope == "section", act("board.scope")),
+        switch("tb.filter.done", "Hide done", c.done.to_string() + " done", b.st.hide_done, act("board.hide_done")),
+        button("tb.filter.tag", if b.st.tag.is_empty() { "Any tag" } else { b.st.tag }, !b.st.tag.is_empty(), act("board.tag_next")),
+        button("tb.filter.clear", "Clear filters", false, act("board.clear")),
+        // The id changes with every add, so the field comes back empty.
+        editor.UiNode(
+            id: "tb.new." + b.st.adds.to_string(),
+            kind: editor.NodeKind::TextInput,
+            detail: "Add a task below the cursor and press Enter",
+            icon: "plus",
+            max: MAX_NEW_CHARS,
+            face: editor.Face::Accent,
+            action: Some(act("board.new")),
+        ),
+    ]
+    let mut roots = [0, 1, 7, 12]
+
+    // Tags with their task counts.
+    if !b.scan.tags.is_empty() {
+        let shelf = nodes.len()
+        roots.push(shelf)
+        nodes.push(editor.UiNode(id: "tb.tags", kind: editor.NodeKind::Row))
+        let mut kids: List<Int> = []
+        for t in b.scan.tags {
+            kids.push(nodes.len())
+            nodes.push(editor.UiNode(
+                id: "tb.tag." + t.tag,
+                kind: editor.NodeKind::Badge,
+                text: t.tag,
+                detail: t.count.to_string(),
+                face: if t.tag == b.st.tag { editor.Face::Accent } else { editor.Face::Muted },
+            ))
+        }
+        nodes[shelf] = editor.UiNode(..nodes[shelf], children: kids)
+    }
+
+    // The task on the cursor line, with buttons that change it.
+    let focus = nodes.len()
+    nodes.push(editor.UiNode(id: "tb.focus", kind: editor.NodeKind::Section, text: "At the cursor"))
+    let mut focus_kids: List<Int> = [nodes.len() + 1, nodes.len()]
+    let actions = nodes.len()
+    nodes.push(editor.UiNode(id: "tb.focus.actions", kind: editor.NodeKind::Row))
+    let mut buttons: List<Int> = []
+    match task_on(b.scan.tasks, b.cursor) {
+        Some(t) => {
+            nodes.push(editor.UiNode(
+                id: "tb.focus.task",
+                kind: editor.NodeKind::ListItem,
+                text: t.title,
+                detail: column_title(t.status),
+                icon: status_icon(t.status),
+                face: status_face(t.status),
+                active: true,
+                action: Some(card("board.jump", t.line)),
+            ))
+            buttons.push(nodes.len())
+            nodes.push(button("tb.focus.toggle", if t.status == DONE { "Reopen" } else { "Mark done" }, false, card("task.toggle", t.line)))
+            buttons.push(nodes.len())
+            nodes.push(button("tb.focus.start", if t.status == DOING { "Pause" } else { "Start" }, false, card("task.start", t.line)))
+        },
+        None => {
+            nodes.push(muted_text("tb.focus.task", "No task on line " + (b.cursor + 1).to_string()))
+        },
+    }
+    buttons.push(nodes.len())
+    nodes.push(button("tb.focus.next", "Next open task", false, act("task.next")))
+    buttons.push(nodes.len())
+    nodes.push(button("tb.focus.add", "Add task below", false, act("task.add")))
+    nodes[actions] = editor.UiNode(..nodes[actions], children: buttons)
+    nodes[focus] = editor.UiNode(..nodes[focus], children: focus_kids)
+
+    // Three columns side by side; the grid stacks them when the panel is narrow.
+    let board = nodes.len()
+    roots.push(board)
+    roots.push(focus)
+    roots.push(2)
+    nodes.push(editor.UiNode(id: "tb.board", kind: editor.NodeKind::Grid, text: "Board", max: 220))
+    let mut columns: List<Int> = []
+    for status in STATUSES {
+        let tasks = in_status(b.visible, status)
+        let column = nodes.len()
+        columns.push(column)
+        nodes.push(editor.UiNode(
+            id: "tb.col." + status,
+            kind: editor.NodeKind::Section,
+            text: column_title(status) + " · " + tasks.len().to_string(),
+            detail: tasks.len().to_string(),
+        ))
+        let mut kids: List<Int> = []
+        if status == DONE && b.st.hide_done {
+            kids.push(nodes.len())
+            nodes.push(muted_text("tb.col.done.hidden", tasks.len().to_string() + " hidden"))
+        } else {
+            for t in tasks {
+                if kids.len() < MAX_CARDS {
+                    kids.push(nodes.len())
+                    nodes.push(card_node(t, b.cursor))
+                }
+            }
+            if tasks.len() > kids.len() {
+                let more = tasks.len() - kids.len()
+                kids.push(nodes.len())
+                nodes.push(muted_text("tb.col." + status + ".more", "… " + more.to_string() + " more"))
+            }
+            if tasks.is_empty() {
+                kids.push(nodes.len())
+                nodes.push(muted_text("tb.col." + status + ".none", "Nothing here"))
+            }
+        }
+        nodes[column] = editor.UiNode(..nodes[column], children: kids)
+    }
+    nodes[board] = editor.UiNode(..nodes[board], children: columns)
+
+    // Progress per section.
+    let mut meters: List<Int> = []
+    let progress = nodes.len()
+    nodes.push(editor.UiNode(id: "tb.sections", kind: editor.NodeKind::Section, text: "Sections"))
+    let mut index = 0
+    for s in b.scan.sections {
+        if s.total > 0 && meters.len() < MAX_METERS {
+            meters.push(nodes.len())
+            nodes.push(editor.UiNode(
+                id: "tb.sec." + s.line.to_string(),
+                kind: editor.NodeKind::Meter,
+                text: section_title(b, index),
+                detail: s.done.to_string() + "/" + s.total.to_string(),
+                value: s.done,
+                max: s.total,
+                face: if s.done == s.total { editor.Face::Success } else { editor.Face::Accent },
+            ))
+        }
+        index = index + 1
+    }
+    if meters.is_empty() {
+        let _ = nodes.pop()
+    } else {
+        roots.push(progress)
+        nodes[progress] = editor.UiNode(..nodes[progress], children: meters)
+    }
+
+    // Done count at each save.
+    if b.st.history.len() >= 2 {
+        roots.push(nodes.len())
+        nodes.push(editor.UiNode(
+            id: "tb.trend",
+            kind: editor.NodeKind::Sparkline,
+            text: "Done at each save",
+            detail: b.st.history[b.st.history.len() - 1].to_string() + " done",
+            values: b.st.history,
+            face: editor.Face::Success,
+        ))
+    }
+
+    roots.push(nodes.len())
+    nodes.push(editor.UiNode(
+        id: "tb.hint",
+        kind: editor.NodeKind::StatLine,
+        text: "Enter jump · x done · s start · f section · t tag · h hide done",
+        face: editor.Face::Muted,
+    ))
+    if b.scan.truncated || b.scan.todo + b.scan.doing + b.scan.done > b.scan.tasks.len() {
+        roots.push(nodes.len())
+        nodes.push(muted_text("tb.limit", "Large document: the board shows the first " + MAX_TASKS.to_string() + " tasks of the first " + SCAN_LIMIT.to_string() + " lines"))
+    }
+    if !b.st.status.is_empty() {
+        roots.push(nodes.len())
+        nodes.push(muted_text("tb.status", b.st.status))
+    }
+    editor.UiDocument(roots: roots, nodes: nodes, layout: "canvas")
+}
+
+// --- Surfaces ---------------------------------------------------------------------------
+
+/// Contributions outside the panel. Titles go into `detail` (the tooltip); `text` stays a
+/// fixed short label, because the host rejects control characters there and a task line
+/// may hold a tab.
+pure fn surfaces_of(b: Board) -> List<editor.Surface> ensures result.len() <= 128 {
+    let all = Counts(todo: b.scan.todo, doing: b.scan.doing, done: b.scan.done)
+    let mut out = [
+        editor.Surface(slot: "context", node: editor.UiNode(
+            id: "tb.ctx.toggle",
+            kind: editor.NodeKind::Button,
+            text: "Mark task done or reopen it",
+            icon: "circle-check",
+            action: Some(act("task.toggle")),
+        )),
+        editor.Surface(slot: "context", node: editor.UiNode(
+            id: "tb.ctx.add",
+            kind: editor.NodeKind::Button,
+            text: "Add task below",
+            icon: "plus",
+            action: Some(act("task.add")),
+        )),
+    ]
+    if total(all) == 0 {
+        return out
+    }
+    out.push(editor.Surface(slot: "status", node: editor.UiNode(
+        id: "tb.status",
+        kind: editor.NodeKind::Badge,
+        text: all.done.to_string() + "/" + total(all).to_string() + " tasks",
+        detail: all.doing.to_string() + " in progress · " + all.todo.to_string() + " to do. Press to go to the next open task.",
+        icon: "circle-check",
+        face: progress_face(all),
+        action: Some(act("task.next")),
+    )))
+
+    // A progress chip after each heading that has tasks.
+    let mut chips = 0
+    let mut index = 0
+    for s in b.scan.sections {
+        if s.total > 0 && chips < MAX_CHIPS && s.line >= b.cursor - SCAN_LIMIT {
+            let complete = s.done == s.total
+            out.push(editor.Surface(slot: "inline", line: s.line, node: editor.UiNode(
+                id: "tb.chip." + s.line.to_string(),
+                kind: editor.NodeKind::Badge,
+                text: s.done.to_string() + "/" + s.total.to_string() + " done",
+                detail: "Tasks done in " + section_title(b, index),
+                icon: if complete { "circle-check" } else { "" },
+                face: if complete { editor.Face::Success } else { editor.Face::Muted },
+            )))
+            chips = chips + 1
+        }
+        index = index + 1
+    }
+
+    // A gutter mark per task near the cursor. A press cycles that task.
+    let mut marks = 0
+    for t in b.scan.tasks {
+        if marks < MAX_GUTTER && t.line >= b.cursor - GUTTER_BEFORE {
+            out.push(editor.Surface(slot: "gutter", line: t.line, node: editor.UiNode(
+                id: "tb.mark." + t.line.to_string(),
+                kind: editor.NodeKind::Badge,
+                text: column_title(t.status),
+                detail: t.title + ". Press to change the status.",
+                icon: status_icon(t.status),
+                face: status_face(t.status),
+                action: Some(card("task.cycle", t.line)),
+            )))
+            marks = marks + 1
+        }
+    }
+    out
+}
+
+// --- View -------------------------------------------------------------------------------
+
+pure fn idle_view(headline: String, hint: String, markdown: Bool) -> editor.PluginView {
+    let add = if markdown { Some(act("task.add")) } else { None }
+    editor.PluginView(
+        title: "Task Board",
+        mode_name: "task-board",
+        lines: [styled("Task Board", editor.Face::Heading), styled("  " + headline, editor.Face::Muted)],
+        panel: editor.UiDocument(
+            roots: [0, 1],
+            nodes: [
+                editor.UiNode(id: "tb.header", kind: editor.NodeKind::Header, text: "Task Board", face: editor.Face::Accent),
+                editor.UiNode(id: "tb.empty", kind: editor.NodeKind::Empty, icon: "circle-check", text: headline, detail: hint, face: editor.Face::Muted, action: add),
+            ],
+            layout: "canvas",
+        ),
+    )
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [
+    editor.buffer_kind,
+    editor.buffer_path,
+    editor.cursor_line,
+    editor.line_count,
+    editor.line_text,
+]
+    ensures !result.title.is_empty()
+{
+    let st = decode(state)
+    if editor.buffer_kind() != "markdown" {
+        return idle_view("No Markdown document", "Open a Markdown file with - [ ] checkbox tasks", false)
+    }
+    let sc = scan()
+    let b = board_of(st, sc, editor.cursor_line(), editor.buffer_path())
+    if sc.todo + sc.doing + sc.done == 0 {
+        let idle = idle_view("No tasks yet", "Write - [ ] and a task in this document, or press here to add one", true)
+        return editor.PluginView(..idle, surfaces: surfaces_of(b))
+    }
+    editor.PluginView(
+        title: "Task Board",
+        mode_name: "task-board",
+        lines: lines_of(b),
+        panel: panel_of(b),
+        keys: [
+            "x": act("board.card_toggle"),
+            "s": act("board.card_start"),
+            "f": act("board.scope"),
+            "t": act("board.tag_next"),
+            "h": act("board.hide_done"),
+            "c": act("board.clear"),
+        ],
+        surfaces: surfaces_of(b),
+    )
+}
+
+// --- Tests ------------------------------------------------------------------------------
+
+pure fn ev(name: String) -> editor.Event {
+    editor.Event::Action(act(name))
+}
+
+pure fn card_ev(name: String, line: Int) -> editor.Event {
+    editor.Event::Action(card(name, line))
+}
+
+pure fn hook(name: String, event: String, buffer: Int) -> editor.Event {
+    editor.Event::Action(editor.Action(name: name, int_arg: buffer, text_arg: event))
+}
+
+/// A small plan: two sections, a subtask, an ordered item, and a fenced block.
+pure fn plan(i: Int) -> Option<String> {
+    match i {
+        0 => Some("# Launch plan"),
+        1 => Some(""),
+        2 => Some("## Docs"),
+        3 => Some("- [x] Write the guide #docs"),
+        4 => Some("- [ ] Record the demo #video #docs"),
+        5 => Some("## Core"),
+        6 => Some("- [/] Port the parser #core"),
+        7 => Some("  - [ ] Fuzz the lexer #core"),
+        8 => Some("```"),
+        9 => Some("- [ ] not a task"),
+        10 => Some("```"),
+        11 => Some("1. [X] Pick a name"),
+        _ => None,
+    }
+}
+
+/// Line starts of `plan` with `\n` line endings.
+pure fn plan_start(i: Int) -> Int {
+    match i {
+        0 => 0,
+        1 => 14,
+        2 => 15,
+        3 => 23,
+        4 => 51,
+        5 => 86,
+        6 => 94,
+        7 => 122,
+        8 => 152,
+        9 => 156,
+        10 => 173,
+        11 => 177,
+        _ => -1,
+    }
+}
+
+/// Every node is a root or the child of exactly one node, and ids are unique.
+pure fn well_formed(doc: editor.UiDocument) -> Bool {
+    let reached = doc.roots.concat(doc.nodes.flat_map(|n| n.children))
+    let ids = doc.nodes.map(|n| n.id)
+    reached.len() == doc.nodes.len() && reached.unique().len() == reached.len() && ids.unique().len() == ids.len()
+}
+
+/// What the host checks on surfaces: a known slot, a line only on line slots, a leaf with
+/// a short single-line label, and unique ids.
+pure fn surfaces_ok(items: List<editor.Surface>) -> Bool {
+    let ids = items.map(|s| s.node.id)
+    let lines_ok = items.all(|s| if s.slot == "inline" || s.slot == "gutter" { s.line >= 0 } else { s.line == -1 })
+    let slots_ok = items.all(|s| ["status", "toolbar", "tab", "context", "inline", "gutter"].contains(s.slot))
+    let leaves = items.all(|s| s.node.children.is_empty() && !s.node.text.trim().is_empty() && s.node.text.byte_len() <= 256 && s.node.detail.byte_len() <= 512 && !s.node.text.contains("\t"))
+    items.len() <= 128 && lines_ok && slots_ok && leaves && ids.unique().len() == ids.len()
+}
+
+test "init is clean and a broken state falls back to it" {
+    let st = decode(init())
+    assert_eq(init().version, 1)
+    assert_eq(st, default_state())
+    assert_eq(decode(editor.StateEnvelope(version: 1, json: "nope")), default_state())
+    let bad = BoardState(..default_state(), scope: "everything")
+    assert_eq(decode(encode(bad)), default_state())
+    assert_eq(update(init(), editor.Event::Key("q")), init())
+    assert_eq(update(init(), editor.Event::BufferChanged(3)), init())
+    assert_eq(update(init(), ev("something.else")), init())
+}
+
+test "extensions register commands, hooks, a mode, and live surfaces" {
+    let x = extensions()
+    assert(x.live)
+    assert_eq(x.mode, "task")
+    assert_eq(x.mode_keys.get("x"), Some("task.toggle"))
+    assert_eq(x.mode_keys.get("o"), Some("task.add"))
+    assert_eq(x.hooks, ["enter": "board.entered", "save": "board.saved"])
+    assert_eq(x.commands.get("task.next"), Some("Go to next open task"))
+    // Every mode key runs a command the palette also offers.
+    assert(x.mode_keys.values().all(|id| extensions().commands.contains_key(id)))
+    assert(x.commands.values().all(|label| !label.trim().is_empty() && label.byte_len() <= 160))
+    assert(x.commands.len() <= 128 && x.mode_keys.len() <= 128)
+}
+
+test "checkboxes are found for every bullet and marker" {
+    assert_eq(checkbox_of("- [ ] milk"), Some(Checkbox(indent: 0, box_at: 2, status: "todo")))
+    assert_eq(checkbox_of("* [/] eggs"), Some(Checkbox(indent: 0, box_at: 2, status: "doing")))
+    assert_eq(checkbox_of("  + [x] flour"), Some(Checkbox(indent: 2, box_at: 4, status: "done")))
+    assert_eq(checkbox_of("\t12) [X] salt"), Some(Checkbox(indent: 1, box_at: 5, status: "done")))
+    assert_eq(checkbox_of("- [ ]"), Some(Checkbox(indent: 0, box_at: 2, status: "todo")))
+    assert_eq(checkbox_of("- [ ]tight"), None)
+    assert_eq(checkbox_of("- [?] unknown marker"), None)
+    assert_eq(checkbox_of("- plain item"), None)
+    assert_eq(checkbox_of("-[ ] no space"), None)
+    assert_eq(checkbox_of("[ ] no bullet"), None)
+    assert_eq(checkbox_of("a. [ ] letter"), None)
+    assert_eq(checkbox_of(""), None)
+}
+
+test "status steps follow the three columns" {
+    assert_eq(next_status("todo", "toggle"), "done")
+    assert_eq(next_status("doing", "toggle"), "done")
+    assert_eq(next_status("done", "toggle"), "todo")
+    assert_eq(next_status("todo", "start"), "doing")
+    assert_eq(next_status("doing", "start"), "todo")
+    assert_eq(next_status("done", "start"), "doing")
+    assert_eq(next_status("todo", "cycle"), "doing")
+    assert_eq(next_status("doing", "cycle"), "done")
+    assert_eq(next_status("done", "cycle"), "todo")
+    assert_eq(restatus_line("  - [ ] Fuzz", "doing"), Some("  - [/] Fuzz"))
+    assert_eq(restatus_line("1. [X] Pick", "todo"), Some("1. [ ] Pick"))
+    assert_eq(restatus_line("plain", "done"), None)
+}
+
+test "headings, fences, and tags are recognized" {
+    assert_eq(heading_title("# Launch plan"), Some("Launch plan"))
+    assert_eq(heading_title("###### Deep  "), Some("Deep"))
+    assert_eq(heading_title("##"), Some(""))
+    assert_eq(heading_title("####### seven"), None)
+    assert_eq(heading_title("#tag not a heading"), None)
+    assert_eq(heading_title(" # indented"), None)
+    assert(is_fence("```rust"))
+    assert(is_fence("  ~~~"))
+    assert(!is_fence("inline ``` fence"))
+    assert_eq(tags_of("Record the demo #video, then #docs."), ["#video", "#docs"])
+    assert_eq(tags_of("Fix #42 and #42 again"), ["#42"])
+    assert_eq(tags_of("No tags: a # alone, a ## pair"), [])
+    assert_eq(tags_of("#a #b #c #d #e").len(), MAX_TASK_TAGS)
+    assert_eq(short("   "), "(untitled)")
+}
+
+test "a scan counts tasks per column and section and skips fenced code" {
+    mock editor.line_count = || 12
+    mock editor.line_text = |i| plan(i)
+    let sc = scan()
+    assert_eq(sc.todo, 2)
+    assert_eq(sc.doing, 1)
+    assert_eq(sc.done, 2)
+    assert(!sc.truncated)
+    assert_eq(sc.tasks.map(|t| t.line), [3, 4, 6, 7, 11])
+    assert_eq(sc.tasks.map(|t| t.status), ["done", "todo", "doing", "todo", "done"])
+    assert_eq(sc.tasks[1].title, "Record the demo #video #docs")
+    assert_eq(sc.tasks[1].tags, ["#video", "#docs"])
+    assert_eq(sc.sections, [
+        Section(title: "Launch plan", line: 0, done: 0, total: 0),
+        Section(title: "Docs", line: 2, done: 1, total: 2),
+        Section(title: "Core", line: 5, done: 1, total: 3),
+    ])
+    assert_eq(sc.tasks.map(|t| t.section), [1, 1, 2, 2, 2])
+    assert_eq(sc.tags, [TagCount(tag: "#core", count: 2), TagCount(tag: "#docs", count: 2), TagCount(tag: "#video", count: 1)])
+}
+
+test "the view is a canvas board with three columns and only reads" {
+    // No write is mocked, so any write `view` attempted would fail this test.
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_path = || "notes/plan.md"
+    mock editor.cursor_line = || 6
+    mock editor.line_count = || 12
+    mock editor.line_text = |i| plan(i)
+    let v = view(init())
+    assert_eq(v.title, "Task Board")
+    assert_eq(v.panel.layout, "canvas")
+    assert(well_formed(v.panel))
+    let node = v.panel.nodes
+    assert_eq(node.filter(|n| n.id == "tb.header")[0].detail, "plan.md")
+    let hero = node.filter(|n| n.id == "tb.hero")[0]
+    assert_eq(hero.kind, editor.NodeKind::HeroCard)
+    assert_eq(hero.text, "2 of 5 tasks done")
+    assert_eq(hero.detail, "1 in progress · 2 to do")
+    assert_eq(node.filter(|n| n.kind == editor.NodeKind::Metric).map(|n| n.detail), ["2", "1", "2", "40%"])
+    let columns = node.filter(|n| n.id.starts_with("tb.col.") && n.kind == editor.NodeKind::Section)
+    assert_eq(columns.map(|n| n.text), ["To do · 2", "In progress · 1", "Done · 2"])
+    let board = node.filter(|n| n.id == "tb.board")[0]
+    assert_eq(board.kind, editor.NodeKind::Grid)
+    assert_eq(board.children.len(), 3)
+    // Native controls: two switches and a text field that sends its text on Enter.
+    let switches = node.filter(|n| n.kind == editor.NodeKind::Toggle)
+    assert_eq(switches.map(|n| n.text), ["This section only", "Hide done"])
+    assert_eq(switches.map(|n| n.detail), ["Core", "2 done"])
+    assert_eq(switches.map(|n| n.active), [false, false])
+    let field = node.filter(|n| n.kind == editor.NodeKind::TextInput)[0]
+    assert_eq(field.id, "tb.new.0")
+    assert_eq(field.text, "")
+    assert_eq(field.max, MAX_NEW_CHARS)
+    assert_eq(field.action, Some(editor.Action(name: "board.new")))
+    let cards = node.filter(|n| n.id.starts_with("tb.card."))
+    assert_eq(cards.map(|n| n.id), ["tb.card.4", "tb.card.7", "tb.card.6", "tb.card.3", "tb.card.11"])
+    assert_eq(cards.map(|n| n.icon), ["circle", "circle", "circle-dot", "circle-check", "circle-check"])
+    assert_eq(cards[0].detail, "L5")
+    assert_eq(cards[4].detail, "L12")
+    assert_eq(cards[2].action, Some(editor.Action(name: "board.jump", int_arg: 6, text_arg: "card")))
+    // The card on the cursor line is highlighted and gets its own buttons.
+    assert_eq(cards.map(|n| n.active), [false, false, true, false, false])
+    let focus = node.filter(|n| n.id == "tb.focus.task")[0]
+    assert_eq(focus.text, "Port the parser #core")
+    assert_eq(focus.detail, "In progress")
+    let buttons = node.filter(|n| n.id.starts_with("tb.focus.") && n.kind == editor.NodeKind::Button)
+    assert_eq(buttons.map(|n| n.text), ["Mark done", "Pause", "Next open task", "Add task below"])
+    assert_eq(buttons[0].action, Some(editor.Action(name: "task.toggle", int_arg: 6, text_arg: "card")))
+    // Progress per section; the heading without tasks has no bar.
+    let meters = node.filter(|n| n.kind == editor.NodeKind::Meter)
+    assert_eq(meters.map(|n| n.text), ["Docs", "Core"])
+    assert_eq(meters.map(|n| n.detail), ["1/2", "1/3"])
+    assert_eq(meters.map(|n| n.max), [2, 3])
+    assert_eq(node.filter(|n| n.kind == editor.NodeKind::Badge).map(|n| n.text + " " + n.detail), ["#core 2", "#docs 2", "#video 1"])
+    assert(!node.any(|n| n.id == "tb.limit" || n.id == "tb.trend"))
+}
+
+test "the generated buffer lists the columns for keyboard use" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_path = || "notes/plan.md"
+    mock editor.cursor_line = || 0
+    mock editor.line_count = || 12
+    mock editor.line_text = |i| plan(i)
+    let v = view(init())
+    assert_eq(v.lines.map(|l| l.text), [
+        "Task Board: plan.md",
+        "2/5 done · 1 in progress · 2 to do",
+        "TO DO (2)",
+        "  ○ Record the demo #video #docs  L5",
+        "  ○ Fuzz the lexer #core  L8",
+        "IN PROGRESS (1)",
+        "  ◐ Port the parser #core  L7",
+        "DONE (2)",
+        "  ● Write the guide #docs  L4",
+        "  ● Pick a name  L12",
+    ])
+    let row = v.lines[3]
+    assert_eq(row.action, Some(editor.Action(name: "board.jump", int_arg: 4, text_arg: "card")))
+    assert_eq(row.section, "todo")
+    // Spans sit on character boundaries: the glyph is three bytes.
+    assert_eq(row.spans[0], editor.Span(start: 2, end: 5, face: editor.Face::Warning))
+    assert_eq(row.spans[1].start, 6)
+    assert(v.lines.all(|l| l.spans.all(|s| s.start >= 0 && s.start <= s.end && s.end <= l.text.byte_len())))
+    assert_eq(v.keys.get("x"), Some(editor.Action(name: "board.card_toggle")))
+    assert_eq(v.keys.get("s"), Some(editor.Action(name: "board.card_start")))
+    assert_eq(v.mode_name, "task-board")
+}
+
+test "surfaces add a status item, heading chips, gutter marks, and context rows" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_path = || "notes/plan.md"
+    mock editor.cursor_line = || 4
+    mock editor.line_count = || 12
+    mock editor.line_text = |i| plan(i)
+    let s = view(init()).surfaces
+    assert(surfaces_ok(s))
+    let status = s.filter(|x| x.slot == "status")
+    assert_eq(status.len(), 1)
+    assert_eq(status[0].node.text, "2/5 tasks")
+    assert_eq(status[0].node.action, Some(editor.Action(name: "task.next")))
+    assert_eq(status[0].line, -1)
+    let chips = s.filter(|x| x.slot == "inline")
+    assert_eq(chips.map(|x| x.line), [2, 5])
+    assert_eq(chips.map(|x| x.node.text), ["1/2 done", "1/3 done"])
+    assert_eq(chips[0].node.detail, "Tasks done in Docs")
+    let marks = s.filter(|x| x.slot == "gutter")
+    assert_eq(marks.map(|x| x.line), [3, 4, 6, 7, 11])
+    assert_eq(marks.map(|x| x.node.icon), ["circle-check", "circle", "circle-dot", "circle", "circle-check"])
+    assert_eq(marks.map(|x| x.node.text), ["Done", "To do", "In progress", "To do", "Done"])
+    // A mark names its own line, so a press changes that task wherever the cursor is.
+    assert_eq(marks[2].node.action, Some(editor.Action(name: "task.cycle", int_arg: 6, text_arg: "card")))
+    assert_eq(s.filter(|x| x.slot == "context").map(|x| x.node.text), ["Mark task done or reopen it", "Add task below"])
+}
+
+test "a tab in a task never reaches a surface label" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_path = || "t.md"
+    mock editor.cursor_line = || 0
+    mock editor.line_count = || 2
+    mock editor.line_text = |i| if i == 0 { Some("# Tabs\there") } else if i == 1 { Some("- [ ] a\ttab and a \u{7} bell") } else { None }
+    let v = view(init())
+    assert(surfaces_ok(v.surfaces))
+    assert(v.surfaces.all(|s| !s.node.text.contains("\u{7}")))
+    assert_eq(v.surfaces.len(), 5)
+}
+
+test "other buffers and empty documents show a calm empty state" {
+    mock editor.buffer_kind = || "code"
+    let code = view(init())
+    assert_eq(code.title, "Task Board")
+    assert_eq(code.panel.nodes[1].kind, editor.NodeKind::Empty)
+    assert_eq(code.panel.nodes[1].text, "No Markdown document")
+    assert_eq(code.panel.nodes[1].action, None)
+    assert(code.surfaces.is_empty())
+    assert(well_formed(code.panel))
+}
+
+test "a Markdown document without tasks offers to add one" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_path = || ""
+    mock editor.cursor_line = || 0
+    mock editor.line_count = || 2
+    mock editor.line_text = |i| if i == 0 { Some("# Notes") } else if i == 1 { Some("- plain item") } else { None }
+    let v = view(init())
+    assert_eq(v.panel.nodes[1].text, "No tasks yet")
+    assert_eq(v.panel.nodes[1].action, Some(editor.Action(name: "task.add")))
+    assert_eq(v.surfaces.map(|s| s.slot), ["context", "context"])
+    assert(v.keys.is_empty())
+}
+
+test "task.toggle rewrites exactly the three marker bytes of the cursor line" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_id = || 7
+    mock editor.cursor_line = || 7
+    mock editor.line_text = |i| plan(i)
+    mock editor.line_start_byte = |i| plan_start(i)
+    // Line 7 starts at byte 122; its box sits after two spaces and "- ".
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert_eq(id, 7)
+        assert_eq(start, 126)
+        assert_eq(end, 129)
+        assert_eq(insert, "[x]")
+        true
+    }
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "Done: Fuzz the lexer #core")
+        true
+    }
+    let out = update(init(), ev("task.toggle"))
+    assert_eq(decode(out).status, "Done: Fuzz the lexer #core")
+}
+
+test "start and cycle write the in-progress marker and reopen done tasks" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_id = || 1
+    mock editor.cursor_line = || 4
+    mock editor.line_text = |i| plan(i)
+    mock editor.line_start_byte = |i| plan_start(i)
+    mock editor.set_status = |msg| true
+    mock editor.propose_edit = |id, start, end, insert| {
+        // Line 4 (to do, byte 51) starts; line 11 (done, byte 177, box after "1. ") reopens.
+        assert(start == 53 && end == 56 && insert == "[/]" || start == 180 && end == 183 && insert == "[ ]")
+        true
+    }
+    assert_eq(decode(update(init(), ev("task.start"))).status, "Started: Record the demo #video #docs")
+    assert_eq(decode(update(init(), ev("task.cycle"))).status, "Started: Record the demo #video #docs")
+    assert_eq(decode(update(init(), card_ev("task.cycle", 11))).status, "To do: Pick a name")
+}
+
+test "a gutter mark or card edits its own line, not the cursor line" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_id = || 1
+    mock editor.cursor_line = || {
+        assert(false)
+        0
+    }
+    mock editor.line_text = |i| plan(i)
+    mock editor.line_start_byte = |i| plan_start(i)
+    mock editor.set_status = |msg| true
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert_eq(start, 96)
+        assert_eq(end, 99)
+        assert_eq(insert, "[x]")
+        true
+    }
+    assert_eq(decode(update(init(), card_ev("task.cycle", 6))).status, "Done: Port the parser #core")
+    assert_eq(decode(update(init(), card_ev("board.card_toggle", 6))).status, "Done: Port the parser #core")
+}
+
+test "edits are refused off a task, outside Markdown, and from a board header line" {
+    mock editor.buffer_id = || 1
+    mock editor.cursor_line = || 2
+    mock editor.line_text = |i| plan(i)
+    mock editor.line_start_byte = |i| plan_start(i)
+    mock editor.set_status = |msg| true
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert(false)
+        false
+    }
+    mock editor.buffer_kind = || "markdown"
+    // The cursor is on a heading.
+    assert_eq(decode(update(init(), ev("task.toggle"))).status, "No task on this line")
+    // A task-looking line in a fenced example is never editable.
+    assert_eq(decode(update(init(), card_ev("task.cycle", 9))).status, "No task on this line")
+    // A stale card whose line is no task any more, a line past the end, a negative line.
+    assert_eq(decode(update(init(), card_ev("task.cycle", 5))).status, "No task on this line")
+    assert_eq(decode(update(init(), card_ev("task.cycle", 400))).status, "No task on this line")
+    assert_eq(decode(update(init(), card_ev("task.toggle", -3))).status, "No task on this line")
+    // `x` in the board buffer on a column heading carries no card.
+    assert_eq(decode(update(init(), ev("board.card_toggle"))).status, "Move the cursor to a task to change it")
+    assert_eq(decode(update(init(), ev("board.card_start"))).status, "Move the cursor to a task to change it")
+}
+
+test "nothing is edited in a buffer that is not Markdown" {
+    mock editor.buffer_kind = || "code"
+    mock editor.set_status = |msg| true
+    assert_eq(decode(update(init(), ev("task.toggle"))).status, "Task Board edits Markdown documents only")
+    assert_eq(decode(update(init(), card_ev("task.cycle", 3))).status, "Task Board edits Markdown documents only")
+    assert_eq(decode(update(init(), ev("task.add"))).status, "Task Board edits Markdown documents only")
+    assert_eq(decode(update(init(), ev("task.next"))).status, "Task Board reads Markdown documents only")
+}
+
+test "a refused edit is reported" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_id = || 1
+    mock editor.cursor_line = || 3
+    mock editor.line_text = |i| plan(i)
+    mock editor.line_start_byte = |i| plan_start(i)
+    mock editor.set_status = |msg| true
+    mock editor.propose_edit = |id, start, end, insert| false
+    assert_eq(decode(update(init(), ev("task.toggle"))).status, "The editor refused the task edit")
+}
+
+test "task.add inserts a sibling below the cursor and puts the cursor in it" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_id = || 4
+    mock editor.cursor_line = || 7
+    mock editor.line_text = |i| plan(i)
+    mock editor.line_start_byte = |i| plan_start(i)
+    mock editor.set_status = |msg| true
+    // The subtask on line 7 passes on its indentation and bullet; line 8 starts at 152.
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert_eq(id, 4)
+        assert_eq(start, 152)
+        assert_eq(end, 152)
+        assert_eq(insert, "  - [ ] \n")
+        true
+    }
+    mock editor.set_selections = |json| {
+        let want = editor.SelectionChange(buffer_id: 4, ranges: [editor.SelectionSpec(anchor: 160, head: 160)])
+        assert_eq(json, want.to_json())
+        true
+    }
+    assert_eq(decode(update(init(), ev("task.add"))).status, "New task on line 9")
+}
+
+test "task.add appends after the last line and starts a plain task off a list" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_id = || 4
+    mock editor.cursor_line = || 1
+    mock editor.line_text = |i| if i == 0 { Some("# Ünï") } else if i == 1 { Some("Notes") } else { None }
+    // "# Ünï\n" is 8 bytes, so "Notes" covers bytes 8..13 and there is no line 2.
+    mock editor.line_start_byte = |i| if i == 0 { 0 } else if i == 1 { 8 } else { -1 }
+    mock editor.set_status = |msg| true
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert_eq(start, 13)
+        assert_eq(end, 13)
+        assert_eq(insert, "\n- [ ] ")
+        true
+    }
+    mock editor.set_selections = |json| {
+        let want = editor.SelectionChange(buffer_id: 4, ranges: [editor.SelectionSpec(anchor: 20, head: 20)])
+        assert_eq(json, want.to_json())
+        true
+    }
+    assert_eq(decode(update(init(), ev("task.add"))).status, "New task on line 3")
+}
+
+test "the text field adds its text as a task and comes back empty" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_id = || 4
+    mock editor.buffer_path = || "notes/plan.md"
+    mock editor.cursor_line = || 4
+    mock editor.line_count = || 12
+    mock editor.line_text = |i| plan(i)
+    mock editor.line_start_byte = |i| plan_start(i)
+    mock editor.set_status = |msg| true
+    // Line 5 starts at byte 86. The cursor lands after "- [ ] Ship it" (13 bytes).
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert_eq(start, 86)
+        assert_eq(end, 86)
+        assert_eq(insert, "- [ ] Ship it\n")
+        true
+    }
+    mock editor.set_selections = |json| {
+        let want = editor.SelectionChange(buffer_id: 4, ranges: [editor.SelectionSpec(anchor: 99, head: 99)])
+        assert_eq(json, want.to_json())
+        true
+    }
+    let typed = editor.Event::Action(editor.Action(name: "board.new", text_arg: "  Ship it "))
+    let out = update(init(), typed)
+    assert_eq(decode(out).status, "New task on line 6")
+    assert_eq(decode(out).adds, 1)
+    // A new id makes the host mount a fresh field.
+    assert_eq(view(out).panel.nodes.filter(|n| n.kind == editor.NodeKind::TextInput)[0].id, "tb.new.1")
+}
+
+test "the text field refuses empty, multi-line, and oversized text" {
+    mock editor.set_status = |msg| true
+    let blank = update(init(), editor.Event::Action(editor.Action(name: "board.new", text_arg: "   ")))
+    assert_eq(decode(blank).status, "Type a task, then press Enter")
+    assert_eq(decode(blank).adds, 0)
+    let two = update(init(), editor.Event::Action(editor.Action(name: "board.new", text_arg: "one\n- [ ] two")))
+    assert_eq(decode(two).status, "A task is one line of at most 160 characters")
+    let long = update(init(), editor.Event::Action(editor.Action(name: "board.new", text_arg: stdtext.repeat("x", 700))))
+    assert_eq(decode(long).status, "A task is one line of at most 160 characters")
+    assert_eq(decode(long).adds, 0)
+}
+
+test "next and previous open task wrap around and skip done tasks" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_path = || "notes/plan.md"
+    mock editor.line_count = || 12
+    mock editor.line_text = |i| plan(i)
+    mock editor.cursor_line = || 7
+    // Open tasks are on lines 4, 6, 7 (and the fenced look-alike on 9).
+    mock editor.jump_to = |path, line| {
+        assert_eq(path, "notes/plan.md")
+        assert(line == 4 || line == 6)
+        true
+    }
+    assert_eq(decode(update(init(), ev("task.next"))).status, "")
+    assert_eq(decode(update(init(), ev("task.prev"))).status, "")
+}
+
+test "next open task wraps past the end of the document" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_path = || "list.md"
+    mock editor.line_count = || 4
+    mock editor.cursor_line = || 3
+    mock editor.line_text = |i| match i {
+        0 => Some("- [x] a"),
+        1 => Some("- [ ] b"),
+        2 => Some("text"),
+        3 => Some("- [/] c"),
+        _ => None,
+    }
+    mock editor.jump_to = |path, line| {
+        assert_eq(line, 1)
+        true
+    }
+    let _ = update(init(), ev("task.next"))
+    let _ = update(init(), ev("task.prev"))
+}
+
+test "stepping reports when no other task is open" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.line_count = || 3
+    mock editor.cursor_line = || 1
+    mock editor.line_text = |i| if i == 1 { Some("- [ ] only one") } else if i < 3 { Some("- [x] done") } else { None }
+    mock editor.set_status = |msg| true
+    assert_eq(decode(update(init(), ev("task.next"))).status, "No other open task")
+}
+
+test "an unsaved document is navigated by selection" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_path = || ""
+    mock editor.buffer_id = || 9
+    mock editor.line_start_byte = |i| if i == 4 { 51 } else { -1 }
+    mock editor.set_selections = |json| {
+        let want = editor.SelectionChange(buffer_id: 9, ranges: [editor.SelectionSpec(anchor: 51, head: 51)])
+        assert_eq(json, want.to_json())
+        true
+    }
+    let _ = update(init(), card_ev("board.jump", 4))
+    // A negative line from a broken binding never reaches the host.
+    let _ = update(init(), card_ev("board.jump", -1))
+}
+
+test "filters narrow the board to a section, a tag, and open tasks" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_path = || "notes/plan.md"
+    mock editor.cursor_line = || 3
+    mock editor.line_count = || 12
+    mock editor.line_text = |i| plan(i)
+    let scoped = update(init(), ev("board.scope"))
+    assert_eq(decode(scoped).scope, "section")
+    let v = view(scoped)
+    // The cursor is in "Docs": its two tasks remain, and the summary counts only them.
+    assert_eq(v.panel.nodes.filter(|n| n.id.starts_with("tb.card.")).map(|n| n.id), ["tb.card.4", "tb.card.3"])
+    assert_eq(v.panel.nodes.filter(|n| n.id == "tb.hero")[0].text, "1 of 2 tasks done")
+    assert_eq(v.panel.nodes.filter(|n| n.id == "tb.filter.scope")[0].detail, "Docs")
+    assert(v.panel.nodes.filter(|n| n.id == "tb.filter.scope")[0].active)
+    assert_eq(v.lines[2].text, "Filter: Docs")
+    // The status item keeps counting the whole document.
+    assert_eq(v.surfaces.filter(|s| s.slot == "status")[0].node.text, "2/5 tasks")
+
+    // Tags cycle in order and end on "no filter".
+    let core = update(init(), ev("board.tag_next"))
+    assert_eq(decode(core).tag, "#core")
+    assert_eq(view(core).panel.nodes.filter(|n| n.id.starts_with("tb.card.")).map(|n| n.id), ["tb.card.7", "tb.card.6"])
+    let docs = update(core, ev("board.tag_next"))
+    assert_eq(decode(docs).tag, "#docs")
+    assert_eq(decode(update(update(docs, ev("board.tag_next")), ev("board.tag_next"))).tag, "")
+
+    let hidden = update(docs, ev("board.hide_done"))
+    let hv = view(hidden)
+    assert_eq(hv.panel.nodes.filter(|n| n.id == "tb.col.done.hidden")[0].text, "1 hidden")
+    assert_eq(hv.panel.nodes.filter(|n| n.id.starts_with("tb.card.")).map(|n| n.id), ["tb.card.4"])
+    assert_eq(hv.lines[2].text, "Filter: #docs · done hidden")
+    assert(well_formed(hv.panel))
+    assert_eq(decode(update(hidden, ev("board.clear"))), default_state())
+}
+
+test "the enter hook gives each document its own filters" {
+    let st = encode(BoardState(scope: "section", tag: "#docs", hide_done: true, buffer: 3, history: [1, 2], adds: 4, status: "x"))
+    // Same buffer: nothing changes.
+    assert_eq(update(st, hook("board.entered", "enter", 3)), st)
+    let other = decode(update(st, hook("board.entered", "enter", 8)))
+    assert_eq(other, BoardState(scope: "all", tag: "", hide_done: true, buffer: 8, history: [], adds: 4, status: ""))
+}
+
+test "the save hook records the done count and keeps a bounded history" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.line_count = || 12
+    mock editor.line_text = |i| plan(i)
+    mock editor.buffer_path = || "notes/plan.md"
+    mock editor.cursor_line = || 0
+    // Hooks never write: no write extern is mocked in this test.
+    let once = update(init(), hook("board.saved", "save", 5))
+    assert_eq(decode(once).buffer, 5)
+    assert_eq(decode(once).history, [2])
+    let twice = update(once, hook("board.saved", "save", 5))
+    assert_eq(decode(twice).history, [2, 2])
+    let mut st = twice
+    for i in 0..40 {
+        st = update(st, hook("board.saved", "save", 5))
+    }
+    assert_eq(decode(st).history.len(), MAX_HISTORY)
+    let trend = view(twice).panel.nodes.filter(|n| n.id == "tb.trend")[0]
+    assert_eq(trend.kind, editor.NodeKind::Sparkline)
+    assert_eq(trend.values, [2, 2])
+    assert_eq(trend.detail, "2 done")
+}
+
+test "saving a buffer that is not a task list records nothing" {
+    mock editor.buffer_kind = || "code"
+    assert_eq(decode(update(init(), hook("board.saved", "save", 2))).history, [])
+}
+
+/// A long document: a heading every 50 lines, a task on every other line.
+pure fn big(i: Int, count: Int) -> Option<String> {
+    if i >= count {
+        return None
+    }
+    if i % 50 == 0 {
+        return Some("## Section " + i.to_string())
+    }
+    if i % 2 == 0 {
+        return Some("prose line " + i.to_string())
+    }
+    let mark = if i % 3 == 0 { "[x]" } else if i % 3 == 1 { "[ ]" } else { "[/]" }
+    Some("- " + mark + " Task number " + i.to_string() + " #t" + (i % 40).to_string())
+}
+
+test "a huge document stays inside every limit" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.buffer_path = || "big.md"
+    mock editor.cursor_line = || 400
+    mock editor.line_count = || 50000
+    mock editor.line_text = |i| {
+        // The scan never reads past its window.
+        assert(i < SCAN_LIMIT)
+        big(i, 50000)
+    }
+    let v = view(init())
+    assert(well_formed(v.panel))
+    assert(surfaces_ok(v.surfaces))
+    assert(v.panel.nodes.len() < 120)
+    assert_eq(v.panel.nodes.filter(|n| n.id.starts_with("tb.card.")).len(), 3 * MAX_CARDS)
+    assert_eq(v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Meter).len(), MAX_METERS)
+    assert_eq(v.panel.nodes.filter(|n| n.kind == editor.NodeKind::Badge).len(), MAX_TAGS)
+    assert(v.panel.nodes.any(|n| n.id == "tb.limit"))
+    assert(v.lines.len() <= 3 * (MAX_LINES + 2) + 4)
+    assert_eq(v.lines[v.lines.len() - 1].text, "Only the first 1000 lines are shown")
+    // 500 tasks were counted, 200 kept; gutter marks start near the cursor.
+    assert_eq(v.surfaces.filter(|s| s.slot == "status")[0].node.text, "167/500 tasks")
+    let marks = v.surfaces.filter(|s| s.slot == "gutter")
+    assert(marks.len() <= MAX_GUTTER)
+    assert(marks.all(|s| s.line >= 250))
+    assert(v.surfaces.filter(|s| s.slot == "inline").len() <= MAX_CHIPS)
+}
+
+test "stepping through a huge document visits a bounded number of lines" {
+    mock editor.buffer_kind = || "markdown"
+    mock editor.line_count = || 50000
+    mock editor.cursor_line = || 20000
+    mock editor.line_text = |i| {
+        assert(i >= 0 && i < SCAN_LIMIT)
+        Some("prose")
+    }
+    mock editor.set_status = |msg| true
+    assert_eq(decode(update(init(), ev("task.next"))).status, "No other open task in the first 1000 lines")
+}
+
+// --- Property tests (generated inputs; `assume` discards the ones outside a precondition)
+
+test "a status edit keeps the line length and only changes the marker"(n: Int, text: String) {
+    assume(n >= 0 && n <= 65536)
+    let bullet = ["- ", "* ", "+ ", "1. ", "12) "][n % 5]
+    let from = STATUSES[n % 3]
+    let to = STATUSES[(n / 3) % 3]
+    let line = stdtext.repeat(" ", n % 7) + bullet + mark_of(from) + " " + text
+    let cb = checkbox_of(line).unwrap_or(Checkbox(indent: -1, box_at: -1, status: ""))
+    assert_eq(cb.status, from)
+    let out = restatus_line(line, to).unwrap_or("")
+    assert_eq(out.byte_len(), line.byte_len())
+    assert_eq(checkbox_of(out).map(|c| c.status), Some(to))
+    assert_eq(restatus_line(out, from), Some(line))
+}
+
+test "three cycle steps return to the starting status"(n: Int) {
+    assume(n >= 0 && n <= 65536)
+    let from = STATUSES[n % 3]
+    assert_eq(next_status(next_status(next_status(from, "cycle"), "cycle"), "cycle"), from)
+    assert_eq(next_status(next_status(from, "toggle"), "toggle") == from, from != DOING)
+}
+
+test "byte prefixes stay within budget and never split UTF-8"(s: String, max: Int) {
+    assume(max >= 0 && max <= 300)
+    let head = byte_prefix(s, max)
+    assert(head.byte_len() <= max)
+    assert(s.starts_with(head))
+}
+
+test "any line parses without a trap and tags stay bounded"(line: String) {
+    let tags = tags_of(line)
+    assert(tags.len() <= MAX_TASK_TAGS)
+    assert(tags.all(|t| t.starts_with("#") && t.byte_len() <= 25))
+    assert(short(line).byte_len() <= TITLE_PRECUT + 3)
+    let _ = heading_title(line)
+    let _ = is_fence(line)
+    assert(checkbox_of(line).map(|c| c.box_at >= 2).unwrap_or(true))
+}

@@ -439,6 +439,11 @@ impl PluginSupervisor {
         self.builtin_dir = dir;
     }
 
+    /// Only approved modules. A pending upgrade keeps its previous registrations.
+    pub fn active_plugins(&self) -> impl Iterator<Item = &LoadedPlugin> {
+        self.plugins.values().filter(|plugin| plugin.is_runnable())
+    }
+
     pub fn plugin(&self, name: &str) -> Option<&LoadedPlugin> {
         self.plugins.get(name)
     }
@@ -887,6 +892,27 @@ impl PluginSupervisor {
         event: PluginEvent,
         snap: &dyn HostDataProvider,
     ) -> DispatchResult {
+        self.dispatch_update(name, event, snap, WriteAccess::Transactional)
+    }
+
+    /// Automatic notifications can only change private plugin state. The broker
+    /// refuses all effects, including work requests, even for an approved writer.
+    pub fn dispatch_hook(
+        &mut self,
+        name: &str,
+        action: Action,
+        snap: &dyn HostDataProvider,
+    ) -> DispatchResult {
+        self.dispatch_update(name, PluginEvent::Action(action), snap, WriteAccess::Denied)
+    }
+
+    fn dispatch_update(
+        &mut self,
+        name: &str,
+        event: PluginEvent,
+        snap: &dyn HostDataProvider,
+        access: WriteAccess,
+    ) -> DispatchResult {
         let Self {
             plugins,
             replay,
@@ -902,16 +928,7 @@ impl PluginSupervisor {
         };
         let args = [plugin.state.to_host_value(), event.to_host_value()];
         let (out, id) = run_recorded(
-            replay,
-            policy,
-            limits,
-            name,
-            module,
-            "update",
-            &args,
-            snap,
-            WriteAccess::Transactional,
-            true,
+            replay, policy, limits, name, module, "update", &args, snap, access, true,
         );
         note_run(plugin, "update", &out, id);
         let decoded = out.result.map_err(|e| e.rendered).and_then(|value| {

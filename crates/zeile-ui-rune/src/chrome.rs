@@ -46,6 +46,7 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         .gap(if compact { 1.0 } else { 2.0 })
         .center_y()
         .justify_end()
+        .children(crate::surface::toolbar_items(s, t, compact))
         .child(icon_button(
             t,
             ws,

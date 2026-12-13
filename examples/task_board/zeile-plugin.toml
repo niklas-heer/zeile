@@ -1,0 +1,7 @@
+name = "task_board"
+kind = "plugin"
+version = "0.1.0"
+entry = "src/task_board.mr"
+description = "A project board for the checkbox tasks of the open Markdown document"
+author = "Niklas Heer"
+repository = "https://github.com/niklas-heer/zeile"

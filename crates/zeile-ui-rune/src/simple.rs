@@ -18,7 +18,7 @@ use crate::host::{
     CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, GitCommitComposer,
     GitCreateReviewComposer, GitPromptKind, GitPromptState, GitSectionKind,
     GitSubmitReviewComposer, GitWorkbenchCmd, GitWorkbenchTab, GitWorkbenchView, SettingsCmd,
-    SettingsView, SidebarPanel, StartPage, UiCommand, UiOverlay, UiWaker, ViewPrefs,
+    SettingsView, SidebarPanel, StartPage, SurfaceItem, UiCommand, UiOverlay, UiWaker, ViewPrefs,
 };
 use crate::terminal::{AgentFollowBanner, TerminalDrawer};
 use crate::theme::ThemePalette;
@@ -53,6 +53,7 @@ pub struct SimpleHost {
     git: Option<GitWorkbenchView>,
     settings: Option<SettingsView>,
     agent_studio: Option<AgentStudioView>,
+    surface_items: Vec<SurfaceItem>,
 }
 
 impl SimpleHost {
@@ -62,6 +63,12 @@ impl SimpleHost {
             ws,
             ..Self::default()
         }
+    }
+
+    /// Plugin contributions to the editor surfaces; bumps the version.
+    pub fn set_surface_items(&mut self, items: Vec<SurfaceItem>) {
+        self.surface_items = items;
+        self.version += 1;
     }
 
     /// The workspace, for setup; bumps the version.
@@ -659,6 +666,10 @@ impl EditorHost for SimpleHost {
 
     fn toasts(&self) -> &[UiToast] {
         &self.toasts
+    }
+
+    fn surface_items(&self) -> &[SurfaceItem] {
+        &self.surface_items
     }
 
     fn start_page(&self) -> Option<&StartPage> {

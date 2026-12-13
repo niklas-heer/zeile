@@ -13,13 +13,13 @@ use serde::{Deserialize, Serialize};
 /// Coarse permission category shown to the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum CapabilityKind {
-    /// Read the active buffer's text, path, kind, and cursor.
+    /// Read the active buffer's text, path, kind, cursors, and selections.
     ReadBuffer,
     /// Read derived workspace data: symbols, diagnostics, git status and diffs, and the
     /// names of files and folders.
     ReadWorkspaceMetadata,
-    /// Move the cursor, open files, switch projections, or show status messages and
-    /// notifications.
+    /// Move the cursor, change selections, open files, split and focus panes, switch
+    /// projections, or show status messages and notifications.
     Navigate,
     /// Change buffer text.
     EditBuffer,
@@ -108,13 +108,13 @@ impl CapabilityKind {
     pub const fn plain_english(self) -> &'static str {
         match self {
             Self::ReadBuffer => {
-                "Can read the text, path, and cursor position of the file you are editing."
+                "Can read the text, path, cursors, and selections of the file you are editing."
             }
             Self::ReadWorkspaceMetadata => {
-                "Can read symbols, diagnostics, git status, diffs, note links, Org tasks, your project list, installed plugins, and the names of files and folders in the workspace."
+                "Can read symbols, diagnostics, git status, diffs, note links, Org tasks, your project list, installed plugins, and the names of files and folders in the workspace, and which files and panes are open."
             }
             Self::Navigate => {
-                "Can move your cursor, open files, switch views, and show status messages and notifications."
+                "Can move your cursors and selections, open files, split and focus panes, switch views, and show status messages and notifications."
             }
             Self::EditBuffer => "Can propose changes to the text of open files.",
             Self::GitMutate => {
@@ -380,6 +380,51 @@ pub const EDITOR_EXTERNS: &[ExternCapability] = &[
         "editor.agent_threads_json",
         CapabilityKind::ReadAgent,
         "read agent threads with their provider, model, worktree branch, turns, and pending approvals",
+    ),
+    ext(
+        "editor.cursor_byte",
+        CapabilityKind::ReadBuffer,
+        "see the exact cursor position in the open file",
+    ),
+    ext(
+        "editor.buffer_revision",
+        CapabilityKind::ReadBuffer,
+        "see when the open file last changed",
+    ),
+    ext(
+        "editor.selections_json",
+        CapabilityKind::ReadBuffer,
+        "read every cursor and selection in the open file",
+    ),
+    ext(
+        "editor.workspace_json",
+        CapabilityKind::ReadWorkspaceMetadata,
+        "list open files and editor panes",
+    ),
+    ext(
+        "editor.set_selections",
+        CapabilityKind::Navigate,
+        "move and change your cursors and selections",
+    ),
+    ext(
+        "editor.apply_edits",
+        CapabilityKind::EditBuffer,
+        "change the text of the open file in one undoable step",
+    ),
+    ext(
+        "editor.split_pane",
+        CapabilityKind::Navigate,
+        "split the editor into panes",
+    ),
+    ext(
+        "editor.focus_pane",
+        CapabilityKind::Navigate,
+        "move focus between panes",
+    ),
+    ext(
+        "editor.show_buffer",
+        CapabilityKind::Navigate,
+        "show files that are already open",
     ),
 ];
 

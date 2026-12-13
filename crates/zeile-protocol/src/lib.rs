@@ -29,7 +29,7 @@ pub mod validate;
 pub use abi::{
     AGENT_PROVIDER_LANES, AGENT_PROVIDER_STATUSES, Action, AgentActivity, AgentApproval, AgentEdit,
     AgentProvider, AgentTask, AgentThread, AgentThreads, AgentToolCall, AgentTurn, DiagnosticInfo,
-    DiagnosticSeverity, DirEntry, EditorConfig, FONT_FAMILY_AUTO, FORGE_DETAIL_WORK,
+    DiagnosticSeverity, DirEntry, EditorConfig, Extensions, FONT_FAMILY_AUTO, FORGE_DETAIL_WORK,
     FORGE_REFRESH_WORK, FORGE_REVIEW_VERDICTS, Face, ForgeCheckInfo, ForgeCommentInfo,
     ForgeDetailInfo, ForgeDetailRequest, ForgeListInfo, ForgeReviewInfo, GenLine, GitDiff,
     GitFileStatus, GitStatusEntry, GraphEdge, GraphNode, HOST_KEYMAP_PRESETS,
@@ -38,10 +38,11 @@ pub use abi::{
     MAX_FONT_SIZE, MAX_FORGE_BODY_BYTES, MAX_FORGE_CHECKS, MAX_FORGE_COMMENTS, MAX_FORGE_REVIEWS,
     MAX_ICON_BYTES, MAX_LINE_HEIGHT_PCT, MAX_LIST_INDENT, MIN_FONT_SIZE, MIN_LINE_HEIGHT_PCT,
     NodeKind, OrgTaskInfo, PanelLayout, PluginEvent, PluginRegistryEntry, PluginView, ProjectInfo,
-    ProtoSpan, STATS_PERIODS, StatAmount, StateEnvelope, StatsInfo, SymbolInfo, TOAST_SEVERITIES,
-    TerminalError, TerminalLine, TerminalSnapshot, ThemeDef, UiDocument, UiNode, UiToast,
-    VaultGraphInfo, VaultLinkInfo, VaultNoteInfo, WorkReply, WorkRequest, accepted_keymap_presets,
-    canonical_keymap_preset, json_payload, tos_safe_providers, type_names,
+    ProtoSpan, REPLACEABLE_SURFACES, STATS_PERIODS, StatAmount, StateEnvelope, StatsInfo, Surface,
+    SymbolInfo, TOAST_SEVERITIES, TerminalError, TerminalLine, TerminalSnapshot, ThemeDef,
+    UiDocument, UiNode, UiToast, VaultGraphInfo, VaultLinkInfo, VaultNoteInfo, WorkReply,
+    WorkRequest, accepted_keymap_presets, canonical_keymap_preset, json_payload,
+    tos_safe_providers, type_names,
 };
 pub use capability::{
     CapabilityKind, CapabilitySummary, EDITOR_EXTERNS, ExternCapability, capability_of,

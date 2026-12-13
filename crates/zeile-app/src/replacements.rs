@@ -1,0 +1,489 @@
+//! Plugin panels in place of editor-owned surfaces (`EditorConfig.replacements`).
+//!
+//! `replacements: ["start": "dashboard", "git": "mygit"]` in `config.mr` makes the entry
+//! points of the Start Page and the Git Workbench show the named plugin's `view` panel in
+//! the sidebar slot instead; a panel with `layout: "canvas"` fills the editor like the
+//! surface it stands in for.
+//!
+//! The built-in surface still opens whenever the replacement cannot: the plugin is not
+//! loaded, waits for capability approval, failed to load, or fails to render, or a trusted
+//! prompt is on screen. The Agent Studio is never replaced while an agent waits for an
+//! approval. A replacement only decides which view a user entry point shows: capability
+//! approvals, the quit confirmation, the command palette, the plugin manager, and every
+//! privileged action keep their own paths, and `Escape`, the toggle that opened a
+//! replacement, or hiding the sidebar closes it again.
+
+use zeile_core::{CommandId, KeyInput, LogicalKey, Severity};
+use zeile_plugin_host::PluginStatus;
+
+use crate::controller::{Controller, plugin_name};
+use crate::shell::{FILES_PLUGIN, WRAPPED_PLUGIN};
+
+/// An editor-owned surface a plugin panel may replace. Ids match
+/// [`zeile_protocol::REPLACEABLE_SURFACES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Surface {
+    StartPage,
+    GitWorkbench,
+    AgentStudio,
+    Settings,
+    FilePicker,
+    ProjectPicker,
+    BufferPicker,
+    GlobalSearch,
+    ThemePicker,
+    KeymapPicker,
+    Outline,
+    Diagnostics,
+    FileTree,
+    Wrapped,
+}
+
+/// How the built-in surface is presented, which decides what a replacement closes on the
+/// way in and whether `Escape` closes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Presentation {
+    /// Takes the place of the panes (Start Page, Git Workbench, Agent Studio, Settings).
+    Page,
+    /// A modal picker overlay.
+    Picker,
+    /// A sidebar plugin panel.
+    Panel,
+}
+
+impl Surface {
+    pub(crate) const ALL: [Self; 14] = [
+        Self::StartPage,
+        Self::GitWorkbench,
+        Self::AgentStudio,
+        Self::Settings,
+        Self::FilePicker,
+        Self::ProjectPicker,
+        Self::BufferPicker,
+        Self::GlobalSearch,
+        Self::ThemePicker,
+        Self::KeymapPicker,
+        Self::Outline,
+        Self::Diagnostics,
+        Self::FileTree,
+        Self::Wrapped,
+    ];
+
+    /// The key `EditorConfig.replacements` names this surface by.
+    pub(crate) const fn id(self) -> &'static str {
+        match self {
+            Self::StartPage => "start",
+            Self::GitWorkbench => "git",
+            Self::AgentStudio => "agent",
+            Self::Settings => "settings",
+            Self::FilePicker => "file_picker",
+            Self::ProjectPicker => "project_picker",
+            Self::BufferPicker => "buffer_picker",
+            Self::GlobalSearch => "global_search",
+            Self::ThemePicker => "theme_picker",
+            Self::KeymapPicker => "keymap_picker",
+            Self::Outline => "outline",
+            Self::Diagnostics => "diagnostics",
+            Self::FileTree => "file_tree",
+            Self::Wrapped => "wrapped",
+        }
+    }
+
+    /// The built-in plugin whose sidebar panel this surface is, if it is one.
+    const fn builtin_plugin(self) -> Option<&'static str> {
+        match self {
+            Self::ProjectPicker => Some("projects"),
+            Self::Outline => Some("outline"),
+            Self::Diagnostics => Some("diagnostics"),
+            Self::FileTree => Some(FILES_PLUGIN),
+            Self::Wrapped => Some(WRAPPED_PLUGIN),
+            _ => None,
+        }
+    }
+
+    /// The surface the built-in plugin `name` is the panel of.
+    fn for_plugin(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|s| s.builtin_plugin() == Some(name))
+    }
+
+    const fn presentation(self) -> Presentation {
+        match self {
+            Self::StartPage | Self::GitWorkbench | Self::AgentStudio | Self::Settings => {
+                Presentation::Page
+            }
+            Self::FilePicker
+            | Self::BufferPicker
+            | Self::GlobalSearch
+            | Self::ThemePicker
+            | Self::KeymapPicker => Presentation::Picker,
+            Self::ProjectPicker | Self::Outline | Self::Diagnostics | Self::FileTree => {
+                Presentation::Panel
+            }
+            // Wrapped is a canvas over the panes, but its built-in closes only by toggling.
+            Self::Wrapped => Presentation::Panel,
+        }
+    }
+}
+
+impl Controller {
+    /// The plugin configured to replace `surface`, unless it names the surface's own
+    /// built-in plugin (which is no replacement at all).
+    pub(crate) fn replacement_for(&self, surface: Surface) -> Option<String> {
+        let plugin = self.config.config().replacements.get(surface.id())?;
+        (surface.builtin_plugin() != Some(plugin.as_str())).then(|| plugin.clone())
+    }
+
+    /// Whether `surface`'s replacement panel is on screen now.
+    pub(crate) fn replacement_shown(&self, surface: Surface) -> bool {
+        self.replacement_for(surface).is_some_and(|plugin| {
+            !self.sidebar.is_empty() && self.sidebar_plugin.as_deref() == Some(plugin.as_str())
+        })
+    }
+
+    /// Shows `surface`'s replacement panel. Returns false when no replacement is
+    /// configured or it cannot be shown now; the caller then opens the built-in surface.
+    pub(crate) fn open_replacement(&mut self, surface: Surface) -> bool {
+        let Some(plugin) = self.replacement_for(surface) else {
+            return false;
+        };
+        // Trusted prompts stay in charge, and agent approvals stay where they are answered.
+        if self.prompt.is_some() || self.quit_confirm.is_some() {
+            return false;
+        }
+        if surface == Surface::AgentStudio
+            && self
+                .agents
+                .threads
+                .iter()
+                .any(|t| t.pending_approval.is_some())
+        {
+            return false;
+        }
+        let why_not = match self.plugins.plugin(&plugin) {
+            None => Some("is not loaded"),
+            Some(p) if p.is_runnable() => None,
+            Some(p) if matches!(p.status, PluginStatus::PendingApproval(_)) => {
+                Some("waits for approval")
+            }
+            Some(_) => Some("failed to load"),
+        };
+        if let Some(why_not) = why_not {
+            self.status(
+                Severity::Warning,
+                format!(
+                    "replacements: plugin `{plugin}` {why_not}; showing the built-in {}",
+                    surface.id()
+                ),
+            );
+            return false;
+        }
+        // `render_view` reports a failing view itself.
+        let Some(view) = self.render_view(&plugin) else {
+            return false;
+        };
+        match surface.presentation() {
+            Presentation::Page => {
+                self.close_overlay();
+                self.close_start_page();
+                self.close_git_workbench();
+                self.close_settings();
+                self.close_agent_studio();
+                self.ws.keymap_mut().reset_pending();
+            }
+            Presentation::Picker => self.close_overlay(),
+            Presentation::Panel => {}
+        }
+        self.leave_zen_for_panel();
+        self.set_sidebar_panel(&plugin, &view);
+        self.bump();
+        true
+    }
+
+    /// Hides `surface`'s replacement panel when it is on screen.
+    pub(crate) fn close_replacement(&mut self, surface: Surface) -> bool {
+        if !self.replacement_shown(surface) {
+            return false;
+        }
+        self.sidebar.clear();
+        self.sidebar_plugin = None;
+        self.bump();
+        true
+    }
+
+    /// Hides `surface`'s replacement when it is shown, otherwise shows it. Returns false
+    /// when the caller should toggle the built-in surface instead.
+    pub(crate) fn toggle_replacement(&mut self, surface: Surface) -> bool {
+        self.close_replacement(surface) || self.open_replacement(surface)
+    }
+
+    /// Entry check of `show_sidebar`: the panel of a replaced built-in plugin toggles its
+    /// replacement instead.
+    pub(crate) fn replace_sidebar_plugin(&mut self, name: &str) -> bool {
+        Surface::for_plugin(name).is_some_and(|surface| self.toggle_replacement(surface))
+    }
+
+    /// Entry check of `handle_host`: "show panel" commands for a replaced built-in panel
+    /// show (never hide) the replacement.
+    pub(crate) fn replace_host_command(&mut self, command: &CommandId) -> bool {
+        match command {
+            CommandId::OpenPluginPanel(name) => Surface::for_plugin(&plugin_name(name))
+                .is_some_and(|surface| {
+                    self.replacement_shown(surface) || self.open_replacement(surface)
+                }),
+            _ => false,
+        }
+    }
+
+    /// A plain `Escape` at rest closes a replacement that stands in for a page or a picker,
+    /// as it would close the built-in.
+    pub(crate) fn replacement_escape(&mut self, key: KeyInput) -> bool {
+        let plain = !(key.ctrl || key.alt || key.shift || key.super_key);
+        if key.key != LogicalKey::Escape
+            || !plain
+            || self.sidebar.is_empty()
+            || self.ws.keymap().is_pending()
+            || self.ws.mode() != self.ws.resting_mode()
+        {
+            return false;
+        }
+        let surface = Surface::ALL
+            .into_iter()
+            .find(|s| s.presentation() != Presentation::Panel && self.replacement_shown(*s));
+        surface.is_some_and(|s| self.close_replacement(s))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use zeile_core::{CommandId, HostRequest, KeyInput, LogicalKey, Revision};
+    use zeile_protocol::REPLACEABLE_SURFACES;
+    use zeile_ui_rune::{EditorHost, UiCommand};
+
+    use super::Surface;
+    use crate::controller::{Controller, ControllerOptions};
+    use crate::test_dir;
+
+    /// A replacement panel that asks for no capabilities and fills the editor.
+    const DASHBOARD: &str = r#"
+import editor
+
+pub fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { state }
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(
+        title: "Dashboard",
+        panel: editor.UiDocument(
+            roots: [0],
+            nodes: [editor.UiNode(id: "title", kind: editor.NodeKind::Header, text: "My dashboard")],
+            layout: "canvas",
+        ),
+    )
+}
+"#;
+
+    /// A replacement that needs a capability, so an update to it waits for approval.
+    const NEEDS_APPROVAL: &str = r#"
+import editor
+
+pub fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    match ev {
+        editor.Event::Action(a) => {
+            let _ = editor.git_stage(a.text_arg)
+            state
+        },
+        _ => state,
+    }
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginView(title: "Git") }
+"#;
+
+    /// A controller whose `config.mr` sets `replacements`, with `plugins` loaded from the
+    /// given sources.
+    fn controller(name: &str, replacements: &str, plugins: &[(&str, &str)]) -> Controller {
+        let dir = test_dir(name);
+        let config = dir.join("config.mr");
+        std::fs::write(
+            &config,
+            format!(
+                "import editor\n\npub pure fn config() -> editor.EditorConfig {{\n    \
+                 editor.EditorConfig(replacements: [{replacements}])\n}}\n"
+            ),
+        )
+        .unwrap();
+        let mut c = Controller::new(ControllerOptions {
+            config_path: Some(config),
+            ..ControllerOptions::isolated(&dir)
+        });
+        assert_eq!(c.config.last_error(), None, "config.mr loads");
+        for (plugin, source) in plugins {
+            let path = write_plugin(&dir, plugin, source);
+            c.plugins.load_from_file(plugin, &path).unwrap();
+            // Every user plugin starts out waiting for approval; `pending_*` ones stay so.
+            if !plugin.starts_with("pending") {
+                c.plugins.approve_plugin(plugin).unwrap();
+            }
+        }
+        c
+    }
+
+    fn write_plugin(dir: &Path, name: &str, source: &str) -> PathBuf {
+        let path = dir.join(format!("{name}.mr"));
+        std::fs::write(&path, source).unwrap();
+        path
+    }
+
+    fn host(c: &mut Controller, command: CommandId) {
+        let pane = c.ws.active_pane();
+        let req = HostRequest {
+            command,
+            pane_id: pane.id,
+            buffer_id: pane.buffer_id,
+            revision: Revision(0),
+            cursor: None,
+        };
+        c.handle_host(&req);
+    }
+
+    fn sidebar_plugin(c: &Controller) -> Option<&str> {
+        c.sidebar().first().map(|p| p.plugin.as_str())
+    }
+
+    #[test]
+    fn surface_ids_match_the_protocol() {
+        let ids: Vec<&str> = Surface::ALL.iter().map(|s| s.id()).collect();
+        assert_eq!(ids, REPLACEABLE_SURFACES);
+    }
+
+    #[test]
+    fn the_start_page_opens_the_replacement_and_escape_closes_it() {
+        let mut c = controller(
+            "replace-start",
+            r#""start": "dashboard""#,
+            &[("dashboard", DASHBOARD)],
+        );
+        c.open_start_page();
+        assert!(c.start.is_none(), "the built-in start page stays closed");
+        assert_eq!(sidebar_plugin(&c), Some("dashboard"));
+
+        c.handle_key(KeyInput::new(LogicalKey::Escape));
+        assert_eq!(sidebar_plugin(&c), None, "Escape closes the replacement");
+
+        // The command toggles it like the built-in.
+        host(&mut c, CommandId::OpenStartPage);
+        assert_eq!(sidebar_plugin(&c), Some("dashboard"));
+        host(&mut c, CommandId::OpenStartPage);
+        assert_eq!(sidebar_plugin(&c), None);
+        assert!(c.start.is_none());
+    }
+
+    #[test]
+    fn a_page_replacement_closes_the_other_pages() {
+        let mut c = controller("replace-git", r#""git": "mygit""#, &[("mygit", DASHBOARD)]);
+        c.open_settings(None);
+        assert!(c.config_studio.view.is_some());
+        host(&mut c, CommandId::OpenGitWorkbench);
+        assert!(c.git.view.is_none(), "the built-in workbench stays closed");
+        assert!(
+            c.config_studio.view.is_none(),
+            "the replacement takes the page"
+        );
+        assert_eq!(sidebar_plugin(&c), Some("mygit"));
+        c.command(UiCommand::OpenProjects);
+        assert_eq!(
+            sidebar_plugin(&c),
+            Some("projects"),
+            "other panels still open"
+        );
+    }
+
+    #[test]
+    fn missing_or_pending_plugins_fall_back_to_the_built_in() {
+        let mut c = controller(
+            "replace-fallback",
+            r#""git": "pending_git", "settings": "missing""#,
+            &[("pending_git", NEEDS_APPROVAL)],
+        );
+        assert!(
+            !c.plugins.plugin("pending_git").unwrap().is_runnable(),
+            "a new plugin with capabilities waits for approval"
+        );
+        host(&mut c, CommandId::OpenGitWorkbench);
+        assert!(c.git.view.is_some(), "the built-in workbench opens");
+        assert!(
+            c.ws.status()
+                .is_some_and(|m| m.text.contains("waits for approval")),
+            "{:?}",
+            c.ws.status()
+        );
+        host(&mut c, CommandId::OpenSettings);
+        assert!(c.config_studio.view.is_some(), "the built-in settings open");
+        assert_ne!(sidebar_plugin(&c), Some("missing"));
+    }
+
+    #[test]
+    fn pickers_and_panels_open_their_replacements() {
+        let mut c = controller(
+            "replace-pickers",
+            r#""file_picker": "finder", "outline": "symbols""#,
+            &[
+                ("finder", DASHBOARD),
+                ("symbols", &DASHBOARD.replace("\"canvas\"", "\"sidebar\"")),
+            ],
+        );
+        host(&mut c, CommandId::OpenFilePicker);
+        assert!(c.overlay.is_none(), "the built-in picker stays closed");
+        assert_eq!(sidebar_plugin(&c), Some("finder"));
+        c.handle_key(KeyInput::new(LogicalKey::Escape));
+        assert_eq!(sidebar_plugin(&c), None);
+
+        // "Show outline" shows, it never hides.
+        host(&mut c, CommandId::OpenPluginPanel("outline".into()));
+        host(&mut c, CommandId::OpenPluginPanel("outline".into()));
+        assert_eq!(sidebar_plugin(&c), Some("symbols"));
+        // Panels do not close on Escape, like the built-in outline.
+        c.handle_key(KeyInput::new(LogicalKey::Escape));
+        assert_eq!(sidebar_plugin(&c), Some("symbols"));
+        // Hiding the sidebar is the way out, and showing it again brings back the outline's
+        // replacement.
+        host(&mut c, CommandId::ToggleSidebar);
+        assert_eq!(sidebar_plugin(&c), None);
+        host(&mut c, CommandId::ToggleSidebar);
+        assert_eq!(sidebar_plugin(&c), Some("symbols"));
+    }
+
+    #[test]
+    fn trusted_prompts_and_unreplaced_surfaces_keep_their_paths() {
+        let mut c = controller(
+            "replace-scope",
+            r#""start": "dashboard""#,
+            &[("dashboard", DASHBOARD)],
+        );
+        host(&mut c, CommandId::OpenCommandPalette);
+        assert!(c.overlay.is_some(), "the palette is never replaced");
+        c.close_overlay();
+        host(&mut c, CommandId::OpenPluginManager);
+        assert_eq!(sidebar_plugin(&c), Some("plugin_manager"));
+
+        // An approved plugin whose update needs more capabilities puts up the trusted
+        // prompt; a replacement never covers it.
+        let dir = test_dir("replace-scope-prompt");
+        let path = write_plugin(&dir, "grow", DASHBOARD);
+        c.plugins.load_from_file("grow", &path).unwrap();
+        c.plugins.approve_plugin("grow").unwrap();
+        write_plugin(&dir, "grow", NEEDS_APPROVAL);
+        c.reload_plugins();
+        assert!(c.capability_prompt().is_some(), "{:?}", c.ws.status());
+        c.open_start_page();
+        assert!(c.start.is_some(), "the built-in opens under the prompt");
+        assert!(c.capability_prompt().is_some(), "the prompt stays");
+    }
+}

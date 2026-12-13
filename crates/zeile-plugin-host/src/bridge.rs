@@ -189,6 +189,27 @@ pub trait HostDataProvider {
     fn forge_detail_json(&self, _number: i64) -> String {
         String::new()
     }
+    /// UTF-8 byte offset of the primary cursor in the active buffer. Defaults to `0`.
+    fn cursor_byte(&self) -> i64 {
+        0
+    }
+    /// Revision of the active buffer. Defaults to `0`.
+    fn buffer_revision(&self) -> i64 {
+        0
+    }
+    /// JSON `SelectionsInfo` ([`SelectionsInfo`]) of the active buffer. Defaults to one
+    /// empty selection at [`Self::cursor_byte`].
+    fn selections_json(&self) -> Cow<'_, str> {
+        Cow::Owned(
+            SelectionsInfo::point(self.buffer_id(), self.buffer_revision(), self.cursor_byte())
+                .to_json(),
+        )
+    }
+    /// JSON `WorkspaceLayout` ([`WorkspaceLayout`]). Defaults to
+    /// [`EMPTY_WORKSPACE_LAYOUT_JSON`].
+    fn workspace_json(&self) -> Cow<'_, str> {
+        Cow::Borrowed(EMPTY_WORKSPACE_LAYOUT_JSON)
+    }
 }
 
 /// `editor.list_dir(path)` answer for an unknown, refused, or empty directory.
@@ -235,6 +256,154 @@ pub fn empty_stats_json(period: &str) -> String {
     serde_json::to_string(&stats).unwrap_or_default()
 }
 
+// ---------------------------------------------------------------------------------------
+// Live editing payloads (records of `editor.mr`, exchanged as JSON)
+// ---------------------------------------------------------------------------------------
+
+/// `editor.workspace_json()` answer of a host that reports no layout.
+pub const EMPTY_WORKSPACE_LAYOUT_JSON: &str =
+    r#"{"active_pane":-1,"source_buffer":-1,"panes":[],"buffers":[]}"#;
+
+/// Axes `editor.split_pane` accepts: `"vertical"` (side by side) and `"horizontal"`
+/// (stacked).
+pub const SPLIT_AXES: &[&str] = &["vertical", "horizontal"];
+
+/// Most panes a plugin may grow the layout to with `editor.split_pane`.
+pub const MAX_PLUGIN_PANES: usize = 16;
+
+/// `editor.SelectionInfo`: one selection as UTF-8 byte offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SelectionInfo {
+    pub anchor: i64,
+    pub head: i64,
+    pub start: i64,
+    pub end: i64,
+    /// Byte offset of the visible (block) cursor.
+    pub cursor: i64,
+}
+
+/// `editor.SelectionsInfo`: the live multi-selection of the active buffer.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SelectionsInfo {
+    pub buffer_id: i64,
+    pub revision: i64,
+    /// Pane whose selections these are, or `-1` when no pane shows the buffer.
+    pub pane_id: i64,
+    pub primary: i64,
+    pub ranges: Vec<SelectionInfo>,
+}
+
+impl SelectionsInfo {
+    /// One empty selection at `cursor`.
+    pub fn point(buffer_id: i64, revision: i64, cursor: i64) -> Self {
+        Self {
+            buffer_id,
+            revision,
+            pane_id: -1,
+            primary: 0,
+            ranges: vec![SelectionInfo {
+                anchor: cursor,
+                head: cursor,
+                start: cursor,
+                end: cursor,
+                cursor,
+            }],
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+}
+
+/// `editor.PaneInfo`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PaneInfo {
+    pub id: i64,
+    pub buffer_id: i64,
+    /// `"code"`, `"markdown"`, `"org"`, `"raw"`, or `"other"`.
+    pub projection: String,
+    pub focused: bool,
+}
+
+/// `editor.OpenBufferInfo`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OpenBufferInfo {
+    pub id: i64,
+    /// `"text"`, `"generated"`, or `"panel"`.
+    pub kind: String,
+    pub title: String,
+    /// Workspace-relative path, or `""`.
+    pub path: String,
+    pub modified: bool,
+    pub visible: bool,
+}
+
+/// `editor.WorkspaceLayout`: panes in layout order and open buffers, most recent first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceLayout {
+    pub active_pane: i64,
+    pub source_buffer: i64,
+    pub panes: Vec<PaneInfo>,
+    pub buffers: Vec<OpenBufferInfo>,
+}
+
+impl Default for WorkspaceLayout {
+    fn default() -> Self {
+        Self {
+            active_pane: -1,
+            source_buffer: -1,
+            panes: Vec::new(),
+            buffers: Vec::new(),
+        }
+    }
+}
+
+impl WorkspaceLayout {
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| EMPTY_WORKSPACE_LAYOUT_JSON.to_owned())
+    }
+}
+
+/// `editor.SelectionSpec`: a selection to set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SelectionSpec {
+    pub anchor: i64,
+    pub head: i64,
+}
+
+/// `editor.SelectionChange`, the payload of `editor.set_selections`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SelectionChange {
+    pub buffer_id: i64,
+    pub ranges: Vec<SelectionSpec>,
+    #[serde(default)]
+    pub primary: i64,
+}
+
+/// `editor.TextEdit`: replace `[start_byte, end_byte)` with `insert`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TextEdit {
+    pub start_byte: i64,
+    pub end_byte: i64,
+    pub insert: String,
+}
+
+/// `editor.EditBatch`, the payload of `editor.apply_edits`. After the broker admits it,
+/// `revision` is the concrete revision the edits apply to (never `0` for "the run's"),
+/// `edits` are sorted and disjoint, and every offset is non-negative.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct EditBatch {
+    pub buffer_id: i64,
+    #[serde(default)]
+    pub revision: i64,
+    pub edits: Vec<TextEdit>,
+    #[serde(default)]
+    pub selections: Vec<SelectionSpec>,
+    #[serde(default)]
+    pub primary: i64,
+}
+
 /// Immutable editor state pinned for one or more plugin runs.
 #[derive(Clone)]
 pub struct HostSnapshot {
@@ -277,6 +446,15 @@ pub struct HostSnapshot {
     /// `review number -> JSON ForgeDetail` for `editor.forge_detail_json`; a missing
     /// number answers `""`.
     pub forge_details: BTreeMap<i64, String>,
+    /// Byte offset of the primary cursor for `editor.cursor_byte`.
+    pub cursor_byte: i64,
+    /// Revision of the active buffer for `editor.buffer_revision`.
+    pub buffer_revision: i64,
+    /// JSON `SelectionsInfo` for `editor.selections_json`; `""` answers one empty
+    /// selection at `cursor_byte`.
+    pub selections_json: String,
+    /// JSON `WorkspaceLayout` for `editor.workspace_json`.
+    pub workspace_json: String,
 }
 
 impl HostSnapshot {
@@ -304,6 +482,10 @@ impl HostSnapshot {
             dir_listings: BTreeMap::new(),
             forge_list_json: EMPTY_FORGE_LIST_JSON.to_owned(),
             forge_details: BTreeMap::new(),
+            cursor_byte: 0,
+            buffer_revision: 0,
+            selections_json: String::new(),
+            workspace_json: EMPTY_WORKSPACE_LAYOUT_JSON.to_owned(),
         }
     }
 
@@ -347,6 +529,10 @@ impl fmt::Debug for HostSnapshot {
                 &self.dir_listings.keys().collect::<Vec<_>>(),
             )
             .field("forge_list_bytes", &self.forge_list_json.len())
+            .field("cursor_byte", &self.cursor_byte)
+            .field("buffer_revision", &self.buffer_revision)
+            .field("selections_bytes", &self.selections_json.len())
+            .field("workspace_bytes", &self.workspace_json.len())
             .field(
                 "forge_details",
                 &self.forge_details.keys().collect::<Vec<_>>(),
@@ -444,6 +630,29 @@ impl HostDataProvider for HostSnapshot {
     fn forge_detail_json(&self, number: i64) -> String {
         self.forge_details.get(&number).cloned().unwrap_or_default()
     }
+
+    fn cursor_byte(&self) -> i64 {
+        self.cursor_byte
+    }
+
+    fn buffer_revision(&self) -> i64 {
+        self.buffer_revision
+    }
+
+    fn selections_json(&self) -> Cow<'_, str> {
+        if self.selections_json.is_empty() {
+            Cow::Owned(
+                SelectionsInfo::point(self.buffer_id, self.buffer_revision, self.cursor_byte)
+                    .to_json(),
+            )
+        } else {
+            Cow::Borrowed(&self.selections_json)
+        }
+    }
+
+    fn workspace_json(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.workspace_json)
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -529,6 +738,26 @@ pub enum QueuedWrite {
     ForgeCheckout {
         number: i64,
     },
+    /// Replace the selections of a buffer (`editor.set_selections`). Offsets are
+    /// non-negative and refer to the text after this run's edits; the app still checks
+    /// them against the buffer end and character boundaries.
+    SetSelections(SelectionChange),
+    /// One atomic edit batch (`editor.apply_edits`), already normalized by the broker.
+    ApplyEdits(EditBatch),
+    /// Split the focused pane along `axis` (one of [`SPLIT_AXES`]) showing `buffer_id`
+    /// (`-1`: the same buffer) in the new, focused pane.
+    SplitPane {
+        axis: String,
+        buffer_id: i64,
+    },
+    /// Focus pane `pane_id`.
+    FocusPane {
+        pane_id: i64,
+    },
+    /// Show the open buffer `buffer_id` in the focused pane.
+    ShowBuffer {
+        buffer_id: i64,
+    },
 }
 
 /// Actions `editor.agent_control` accepts.
@@ -560,7 +789,25 @@ impl QueuedWrite {
             Self::ForgeCreate { .. } => "editor.forge_create",
             Self::ForgeReview { .. } => "editor.forge_review",
             Self::ForgeCheckout { .. } => "editor.forge_checkout",
+            Self::SetSelections(_) => "editor.set_selections",
+            Self::ApplyEdits(_) => "editor.apply_edits",
+            Self::SplitPane { .. } => "editor.split_pane",
+            Self::FocusPane { .. } => "editor.focus_pane",
+            Self::ShowBuffer { .. } => "editor.show_buffer",
         }
+    }
+
+    /// Whether this write changes buffer text (`propose_edit`, `apply_edits`).
+    pub const fn is_edit(&self) -> bool {
+        matches!(self, Self::ProposeEdit { .. } | Self::ApplyEdits(_))
+    }
+
+    /// Whether this write changes the pane layout or focus.
+    pub const fn is_layout(&self) -> bool {
+        matches!(
+            self,
+            Self::SplitPane { .. } | Self::FocusPane { .. } | Self::ShowBuffer { .. }
+        )
     }
 
     /// Whether this write runs the forge's command-line tool (`gh`, `glab`).
@@ -660,6 +907,48 @@ pub enum PolicyViolation {
     TooManyForgeWrites {
         limit: usize,
     },
+    /// A JSON payload argument does not decode as the record the extern expects.
+    MalformedPayload {
+        extern_name: String,
+        detail: String,
+    },
+    /// More selections than the policy allows, or none at all.
+    InvalidSelectionCount {
+        count: usize,
+        limit: usize,
+    },
+    /// A selection offset is negative or past the buffer end.
+    InvalidSelection {
+        anchor: i64,
+        head: i64,
+    },
+    /// An edit batch names a revision other than the one the run saw.
+    StaleRevision {
+        expected: i64,
+        found: i64,
+    },
+    /// Two edits of one batch overlap.
+    OverlappingEdits,
+    /// One run mixed `apply_edits` with `propose_edit`, or used `apply_edits` twice.
+    ConflictingEdits {
+        extern_name: String,
+    },
+    /// A batch inserts more bytes in total than the policy allows.
+    BatchTooLarge {
+        bytes: usize,
+        limit: usize,
+    },
+    /// One run queued more pane or focus changes than the policy allows.
+    TooManyLayoutWrites {
+        limit: usize,
+    },
+    /// `editor.split_pane` got an axis outside [`SPLIT_AXES`].
+    UnknownSplitAxis(String),
+    /// A pane or buffer id that cannot name one.
+    InvalidId {
+        extern_name: String,
+        id: i64,
+    },
 }
 
 impl fmt::Display for PolicyViolation {
@@ -734,6 +1023,33 @@ impl fmt::Display for PolicyViolation {
             Self::TooManyForgeWrites { limit } => {
                 write!(f, "more than {limit} forge writes in one call")
             }
+            Self::MalformedPayload {
+                extern_name,
+                detail,
+            } => write!(f, "{extern_name}: malformed payload: {detail}"),
+            Self::InvalidSelectionCount { count, limit } => {
+                write!(f, "{count} selections, expected 1 to {limit}")
+            }
+            Self::InvalidSelection { anchor, head } => {
+                write!(f, "invalid selection {anchor}..{head}")
+            }
+            Self::StaleRevision { expected, found } => write!(
+                f,
+                "edit batch targets revision {found}, buffer is at revision {expected}"
+            ),
+            Self::OverlappingEdits => write!(f, "edits of one batch overlap"),
+            Self::ConflictingEdits { extern_name } => write!(
+                f,
+                "{extern_name}: one call may use either one apply_edits or propose_edit"
+            ),
+            Self::BatchTooLarge { bytes, limit } => {
+                write!(f, "edit batch inserts {bytes} bytes, limit is {limit}")
+            }
+            Self::TooManyLayoutWrites { limit } => {
+                write!(f, "more than {limit} pane changes in one call")
+            }
+            Self::UnknownSplitAxis(axis) => write!(f, "unknown split axis `{axis}`"),
+            Self::InvalidId { extern_name, id } => write!(f, "{extern_name}: invalid id {id}"),
         }
     }
 }
@@ -818,6 +1134,12 @@ pub struct PluginBrokerPolicy {
     /// only queue a few.
     #[serde(default = "default_max_forge_writes")]
     pub max_forge_writes_per_call: usize,
+    /// Maximum selections one `set_selections` or `apply_edits` may set.
+    #[serde(default = "default_max_selections")]
+    pub max_selections: usize,
+    /// Maximum pane changes (`split_pane`, `focus_pane`, `show_buffer`) queued by one run.
+    #[serde(default = "default_max_layout_writes")]
+    pub max_layout_writes_per_call: usize,
 }
 
 const fn default_max_toasts() -> usize {
@@ -829,6 +1151,14 @@ const fn default_max_dir_listings() -> usize {
 }
 
 const fn default_max_forge_writes() -> usize {
+    8
+}
+
+const fn default_max_selections() -> usize {
+    256
+}
+
+const fn default_max_layout_writes() -> usize {
     8
 }
 
@@ -846,6 +1176,8 @@ impl Default for PluginBrokerPolicy {
             max_toasts_per_call: default_max_toasts(),
             max_dir_listings_per_call: default_max_dir_listings(),
             max_forge_writes_per_call: default_max_forge_writes(),
+            max_selections: default_max_selections(),
+            max_layout_writes_per_call: default_max_layout_writes(),
         }
     }
 }
@@ -933,6 +1265,126 @@ impl PluginBrokerPolicy {
             relative: non_empty(relative),
             canonical: Some(canonical),
         })
+    }
+
+    fn check_buffer(buffer_id: i64, snap: &dyn HostDataProvider) -> Result<(), PolicyViolation> {
+        if buffer_id == snap.buffer_id() {
+            Ok(())
+        } else {
+            Err(PolicyViolation::WrongBuffer {
+                expected: snap.buffer_id(),
+                found: buffer_id,
+            })
+        }
+    }
+
+    /// 1 to `max_selections` ranges with non-negative offsets, at most `len` when known.
+    fn check_selections(
+        &self,
+        ranges: &[SelectionSpec],
+        len: Option<usize>,
+    ) -> Result<(), PolicyViolation> {
+        if ranges.is_empty() || ranges.len() > self.max_selections {
+            return Err(PolicyViolation::InvalidSelectionCount {
+                count: ranges.len(),
+                limit: self.max_selections,
+            });
+        }
+        let in_bounds =
+            |offset: i64| usize::try_from(offset).is_ok_and(|o| len.is_none_or(|len| o <= len));
+        match ranges
+            .iter()
+            .find(|r| !in_bounds(r.anchor) || !in_bounds(r.head))
+        {
+            Some(r) => Err(PolicyViolation::InvalidSelection {
+                anchor: r.anchor,
+                head: r.head,
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Validate an `apply_edits` batch against the run's snapshot and normalize it: pin
+    /// `revision`, sort the edits, and require them disjoint and in bounds.
+    fn check_batch(
+        &self,
+        batch: &mut EditBatch,
+        snap: &dyn HostDataProvider,
+    ) -> Result<(), PolicyViolation> {
+        Self::check_buffer(batch.buffer_id, snap)?;
+        let current = snap.buffer_revision();
+        if batch.revision == 0 {
+            batch.revision = current;
+        } else if batch.revision != current {
+            return Err(PolicyViolation::StaleRevision {
+                expected: current,
+                found: batch.revision,
+            });
+        }
+        if batch.edits.is_empty() || batch.edits.len() > self.max_edits_per_call {
+            return Err(PolicyViolation::TooManyEdits {
+                limit: self.max_edits_per_call,
+            });
+        }
+        let len = snap.buffer().len_bytes();
+        let mut inserted = 0usize;
+        for edit in &batch.edits {
+            let start = usize::try_from(edit.start_byte);
+            let end = usize::try_from(edit.end_byte);
+            let valid = match (start, end) {
+                (Ok(s), Ok(e)) => s <= e && len.is_none_or(|len| e <= len),
+                _ => false,
+            };
+            if !valid {
+                return Err(PolicyViolation::InvalidRange {
+                    start: edit.start_byte,
+                    end: edit.end_byte,
+                });
+            }
+            if edit.insert.len() > self.max_edit_bytes {
+                return Err(PolicyViolation::EditTooLarge {
+                    bytes: edit.insert.len(),
+                    limit: self.max_edit_bytes,
+                });
+            }
+            if edit.insert.contains('\0') {
+                return Err(PolicyViolation::ContainsNul {
+                    extern_name: "editor.apply_edits".to_owned(),
+                });
+            }
+            inserted = inserted.saturating_add(edit.insert.len());
+        }
+        // The whole batch may insert what `max_edits_per_call` single edits could, capped
+        // so one batch cannot balloon the buffer.
+        let limit = self.max_edit_bytes.saturating_mul(4);
+        if inserted > limit {
+            return Err(PolicyViolation::BatchTooLarge {
+                bytes: inserted,
+                limit,
+            });
+        }
+        batch.edits.sort_by_key(|e| (e.start_byte, e.end_byte));
+        // Disjoint: each edit starts at or after the previous end; two inserts at one
+        // offset would have no defined order.
+        let overlapping = batch.edits.windows(2).any(|w| {
+            w[0].end_byte > w[1].start_byte
+                || (w[0].start_byte == w[1].start_byte && w[0].end_byte == w[0].start_byte)
+        });
+        if overlapping {
+            return Err(PolicyViolation::OverlappingEdits);
+        }
+        if !batch.selections.is_empty() {
+            let new_len = len.map(|len| {
+                let removed: usize = batch
+                    .edits
+                    .iter()
+                    .map(|e| usize::try_from(e.end_byte - e.start_byte).unwrap_or(0))
+                    .sum();
+                len.saturating_sub(removed).saturating_add(inserted)
+            });
+            self.check_selections(&batch.selections, new_len)?;
+        }
+        Ok(())
     }
 
     fn check_message(&self, extern_name: &str, msg: &str) -> Result<(), PolicyViolation> {
@@ -1108,6 +1560,28 @@ impl PluginBrokerPolicy {
             });
         }
         let name = write.extern_name();
+        if write.is_layout() {
+            let layout_writes = queued.iter().filter(|w| w.is_layout()).count();
+            if layout_writes >= self.max_layout_writes_per_call {
+                return Err(PolicyViolation::TooManyLayoutWrites {
+                    limit: self.max_layout_writes_per_call,
+                });
+            }
+        }
+        // `apply_edits` is a whole change set: it cannot share a run with another edit.
+        let batch_queued = queued
+            .iter()
+            .any(|w| matches!(w, QueuedWrite::ApplyEdits(_)));
+        let conflicting = match &write {
+            QueuedWrite::ApplyEdits(_) => queued.iter().any(QueuedWrite::is_edit),
+            QueuedWrite::ProposeEdit { .. } => batch_queued,
+            _ => false,
+        };
+        if conflicting {
+            return Err(PolicyViolation::ConflictingEdits {
+                extern_name: name.to_owned(),
+            });
+        }
         if write.is_forge() {
             let forge_writes = queued.iter().filter(|w| w.is_forge()).count();
             if forge_writes >= self.max_forge_writes_per_call {
@@ -1251,6 +1725,30 @@ impl PluginBrokerPolicy {
                 }
             }
             QueuedWrite::ForgeCheckout { number } => Self::check_review_number(name, *number)?,
+            QueuedWrite::SetSelections(change) => {
+                Self::check_buffer(change.buffer_id, snap)?;
+                self.check_selections(&change.ranges, None)?;
+            }
+            QueuedWrite::ApplyEdits(batch) => self.check_batch(batch, snap)?,
+            QueuedWrite::SplitPane { axis, buffer_id } => {
+                if !SPLIT_AXES.contains(&axis.as_str()) {
+                    return Err(PolicyViolation::UnknownSplitAxis(axis.clone()));
+                }
+                if *buffer_id < -1 {
+                    return Err(PolicyViolation::InvalidId {
+                        extern_name: name.to_owned(),
+                        id: *buffer_id,
+                    });
+                }
+            }
+            QueuedWrite::FocusPane { pane_id: id } | QueuedWrite::ShowBuffer { buffer_id: id } => {
+                if *id < 0 {
+                    return Err(PolicyViolation::InvalidId {
+                        extern_name: name.to_owned(),
+                        id: *id,
+                    });
+                }
+            }
         }
         Ok(write)
     }
@@ -1357,6 +1855,10 @@ impl<'a> Broker<'a> {
             "editor.agent_activity_json" => text(s.agent_activity_json()),
             "editor.agent_providers_json" => text(s.agent_providers_json()),
             "editor.agent_threads_json" => text(s.agent_threads_json()),
+            "editor.cursor_byte" => HostValue::Int(s.cursor_byte().max(0)),
+            "editor.buffer_revision" => HostValue::Int(s.buffer_revision().max(0)),
+            "editor.selections_json" => text(s.selections_json()),
+            "editor.workspace_json" => text(s.workspace_json()),
             "editor.stats_json" => {
                 let period: String = arg(name, args, 0)?;
                 text(s.stats_json(stats_period(&period)))
@@ -1538,9 +2040,49 @@ fn decode_write(
         "editor.forge_checkout" => QueuedWrite::ForgeCheckout {
             number: arg(name, args, 0)?,
         },
+        "editor.set_selections" => match decode_payload(name, &string(0)?) {
+            Ok(change) => QueuedWrite::SetSelections(change),
+            Err(violation) => return Ok(Err(violation)),
+        },
+        "editor.apply_edits" => match decode_payload(name, &string(0)?) {
+            Ok(batch) => QueuedWrite::ApplyEdits(batch),
+            Err(violation) => return Ok(Err(violation)),
+        },
+        "editor.split_pane" => QueuedWrite::SplitPane {
+            axis: string(0)?,
+            buffer_id: arg(name, args, 1)?,
+        },
+        "editor.focus_pane" => QueuedWrite::FocusPane {
+            pane_id: arg(name, args, 0)?,
+        },
+        "editor.show_buffer" => QueuedWrite::ShowBuffer {
+            buffer_id: arg(name, args, 0)?,
+        },
         other => return Err(HostError::new(format!("unknown host call `{other}`"))),
     };
     Ok(Ok(write))
+}
+
+/// Largest JSON payload `set_selections` or `apply_edits` decodes.
+const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
+
+/// Decode a JSON record argument; a malformed one is refused, not trapped, because the
+/// plugin may have built it from data.
+fn decode_payload<T: serde::de::DeserializeOwned>(
+    name: &str,
+    json: &str,
+) -> Result<T, PolicyViolation> {
+    if json.len() > MAX_PAYLOAD_BYTES {
+        return Err(PolicyViolation::ArgumentTooLong {
+            extern_name: name.to_owned(),
+            bytes: json.len(),
+            limit: MAX_PAYLOAD_BYTES,
+        });
+    }
+    serde_json::from_str(json).map_err(|e| PolicyViolation::MalformedPayload {
+        extern_name: name.to_owned(),
+        detail: e.to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -2352,6 +2894,118 @@ mod tests {
                 .answer("editor.forge_create", &[text("Add diffs")])
                 .is_err()
         );
+    }
+
+    fn live_answer(broker: &mut Broker<'_>, name: &str, args: &[HostValue]) -> bool {
+        matches!(broker.answer(name, args).unwrap(), HostValue::Bool(true))
+    }
+
+    #[test]
+    fn live_editing_writes_are_budgeted_and_exclusive() {
+        let snap = HostSnapshot::from_lines(["hello world"]);
+        let p = PluginBrokerPolicy {
+            max_layout_writes_per_call: 2,
+            max_selections: 2,
+            ..policy()
+        };
+        let mut b = Broker::new(&snap, &p, WriteAccess::Transactional);
+        let s = |v: &str| HostValue::String(v.to_owned());
+        // Layout writes stop at the budget.
+        assert!(live_answer(
+            &mut b,
+            "editor.focus_pane",
+            &[HostValue::Int(1)]
+        ));
+        assert!(live_answer(
+            &mut b,
+            "editor.split_pane",
+            &[s("horizontal"), HostValue::Int(-1)]
+        ));
+        assert!(!live_answer(
+            &mut b,
+            "editor.show_buffer",
+            &[HostValue::Int(0)]
+        ));
+        assert_eq!(
+            b.rejected.last(),
+            Some(&PolicyViolation::TooManyLayoutWrites { limit: 2 })
+        );
+        // Selections: 1..=max ranges, non-negative.
+        let sel = |json: &str| [s(json)];
+        assert!(live_answer(
+            &mut b,
+            "editor.set_selections",
+            &sel(r#"{"buffer_id":0,"ranges":[{"anchor":0,"head":5},{"anchor":6,"head":6}]}"#)
+        ));
+        assert!(!live_answer(
+            &mut b,
+            "editor.set_selections",
+            &sel(r#"{"buffer_id":0,"ranges":[]}"#)
+        ));
+        assert!(!live_answer(
+            &mut b,
+            "editor.set_selections",
+            &sel(
+                r#"{"buffer_id":0,"ranges":[{"anchor":0,"head":0},{"anchor":1,"head":1},{"anchor":2,"head":2}]}"#
+            )
+        ));
+        assert!(!live_answer(
+            &mut b,
+            "editor.set_selections",
+            &sel(r#"{"buffer_id":0,"ranges":[{"anchor":-1,"head":0}]}"#)
+        ));
+        // One batch per run, and never next to `propose_edit`.
+        let batch = r#"{"buffer_id":0,"edits":[{"start_byte":0,"end_byte":5,"insert":"HELLO"}],"selections":[{"anchor":0,"head":5}]}"#;
+        assert!(live_answer(&mut b, "editor.apply_edits", &[s(batch)]));
+        assert!(!live_answer(&mut b, "editor.apply_edits", &[s(batch)]));
+        assert!(!live_answer(
+            &mut b,
+            "editor.propose_edit",
+            &[
+                HostValue::Int(0),
+                HostValue::Int(0),
+                HostValue::Int(0),
+                s("x")
+            ]
+        ));
+        assert!(matches!(
+            b.rejected.last(),
+            Some(PolicyViolation::ConflictingEdits { .. })
+        ));
+        // An unknown axis and a negative pane id are refused, not trapped.
+        let mut b = Broker::new(&snap, &p, WriteAccess::Transactional);
+        assert!(!live_answer(
+            &mut b,
+            "editor.split_pane",
+            &[s("diagonal"), HostValue::Int(-1)]
+        ));
+        assert!(!live_answer(
+            &mut b,
+            "editor.focus_pane",
+            &[HostValue::Int(-3)]
+        ));
+        // Two inserts at one offset have no defined order.
+        let twin = r#"{"buffer_id":0,"edits":[{"start_byte":1,"end_byte":1,"insert":"a"},{"start_byte":1,"end_byte":1,"insert":"b"}]}"#;
+        assert!(!live_answer(&mut b, "editor.apply_edits", &[s(twin)]));
+        assert_eq!(b.rejected.last(), Some(&PolicyViolation::OverlappingEdits));
+        // `view` may read the live state but never write.
+        let mut v = Broker::new(&snap, &p, WriteAccess::Denied);
+        assert_eq!(
+            v.answer("editor.cursor_byte", &[]).unwrap(),
+            HostValue::Int(0)
+        );
+        assert!(
+            matches!(v.answer("editor.selections_json", &[]).unwrap(), HostValue::String(j) if j.contains("\"ranges\""))
+        );
+        assert!(!live_answer(
+            &mut v,
+            "editor.set_selections",
+            &sel(r#"{"buffer_id":0,"ranges":[{"anchor":0,"head":0}]}"#)
+        ));
+        assert!(matches!(
+            v.rejected.last(),
+            Some(PolicyViolation::WritesDenied { .. })
+        ));
     }
 
     #[test]

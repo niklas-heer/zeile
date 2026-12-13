@@ -72,9 +72,10 @@ pub record GenLine {
     action: Option<Action> = None,
 }
 
-/// Panel node kinds. Container kinds (`Header`, `Section`, `Row`, `Col`) lay out their
-/// `children`; the others are leaves and must not have children. Every kind is available
-/// to every plugin: first-party panels use no node the public interface lacks.
+/// Panel node kinds. Container kinds (`Header`, `Section`, `Row`, `Col`, `Tabs`, `Tab`,
+/// `Table`, `TableRow`, `Grid`) lay out their `children`; the others are leaves and must
+/// not have children. Every kind is available to every plugin: first-party panels use no
+/// node the public interface lacks.
 pub enum NodeKind {
     /// Panel title (`text`) with a right-aligned `detail`, followed by a rule.
     Header,
@@ -119,18 +120,66 @@ pub enum NodeKind {
     /// Calm empty-state placeholder: an optional `icon`, a `text` headline, an optional
     /// `detail` hint, and an optional `action` that makes it pressable.
     Empty,
+    /// Interactive boolean switch: `text` is the label, optional `detail` is a muted hint
+    /// or status below/beside it, optional `icon` leads the label, `active` is the on/off
+    /// state, `face` tints the active track, and clicking or activating dispatches `action`.
+    Toggle,
+    /// Single-line native text input: `text` is the initial/controlled value, `detail` is
+    /// the placeholder, optional `icon` leads inside the field, `face` tints the caret and
+    /// focus border, `active` emphasizes the field border, `max` (when positive) caps the
+    /// character length, and submitting (`Enter`) dispatches `action` with `text_arg` set to
+    /// the field's current text.
+    TextInput,
+    /// Horizontal tab container: `children` are `Tab` nodes (rendered as a tab strip; when
+    /// the active `Tab` itself has children, its children render below as the tab panel).
+    /// `text` is an optional accessible label and `face` tints the active indicator.
+    Tabs,
+    /// One tab inside `Tabs`: `text` is the tab label, optional `detail` is a compact badge
+    /// or count, optional `icon` leads the label, `active` marks the selected tab, `face`
+    /// tints the active state, `action` is dispatched on press, and optional `children` hold
+    /// the tab's panel content (shown only while `active`).
+    Tab,
+    /// Structured column-aligned table: `children` are `TableRow` nodes, optional `text` and
+    /// `detail` show a header caption and right summary, and optional positive `values` set
+    /// relative column weights (equal shares when empty).
+    Table,
+    /// One row of a `Table`: `children` are the cell nodes laid out across the table's
+    /// columns (when `children` is empty, `text` and `detail` form a two-column row with an
+    /// optional `icon`). `face == Face::Heading` marks a column-header row; `active`
+    /// highlights the selected row; `action` makes the row pressable.
+    TableRow,
+    /// Responsive grid container: lays out `children` in `value` equal columns (clamped to
+    /// `1..=12`) when `value > 0`, or auto-fit columns of at least `max` logical points
+    /// (clamped to `60..=480`; host default when `max <= 0`) when `value <= 0`. `text` is an
+    /// optional accessible label.
+    Grid,
+    /// Progress indicator: `text` is the label, `value` out of `max` fills a determinate bar
+    /// (`detail` on the right defaults to the percentage when empty), tinted by `face`. When
+    /// `max <= 0`, renders an indeterminate progress bar (`active` marks ongoing activity).
+    Progress,
+    /// Interactive range slider: `text` is the label, `detail` is the right-aligned readout
+    /// (defaults to `value` when empty), `value` is the current integer position, `max` is
+    /// the upper bound, optional `values` supplies `[min]` or `[min, step]` (defaulting to
+    /// `min = 0, step = 1`), `face` tints the filled track and thumb, and interaction
+    /// (click, drag, keyboard step, or accessibility) dispatches `action` with `int_arg` set
+    /// to the new clamped, stepped value.
+    Slider,
 }
 
 /// Node of a flat-arena panel. `children` are indices into `UiDocument.nodes`.
 ///
-/// `face` doubles as the tone of `Badge`, `Meter`, `Sparkline`, and `HeroCard` nodes
-/// (`Success`, `Warning`, `Error`, `Accent`, `Muted`). `value` is only read by `Meter`,
-/// `max` by `Meter` and `Sparkline`, and `values` only by `Sparkline`.
+/// `face` doubles as the tone of `Badge`, `Meter`, `Sparkline`, `HeroCard`, `Toggle`,
+/// `TextInput`, `Tabs`, `Tab`, `Progress`, and `Slider` nodes (`Success`, `Warning`,
+/// `Error`, `Accent`, `Muted`), and `Face::Heading` marks a header `TableRow` or card-title
+/// `Section`. `value` is read by `Meter`, `Progress`, `Slider`, and `Grid` (column count);
+/// `max` by `Meter`, `Sparkline`, `Progress`, `Slider`, `TextInput` (length cap), and `Grid`
+/// (minimum auto-fit column width); `values` by `Sparkline`, `Table` (column weights), and
+/// `Slider` (`[min, step]`).
 ///
-/// `icon` is read by `ListItem` and `Empty`: a Lucide-style icon name in lowercase
-/// kebab-case (`"folder-open"`, `"file-rust"`, `"function"`), at most 48 bytes, or `""` for
-/// none. Hosts reject any other spelling and draw nothing for a name they do not know.
-/// `indent` is only read by `ListItem`.
+/// `icon` is read by `ListItem`, `Empty`, `Toggle`, `TextInput`, `Tab`, and two-column
+/// `TableRow`: a Lucide-style icon name in lowercase kebab-case (`"folder-open"`,
+/// `"file-rust"`, `"function"`), at most 48 bytes, or `""` for none. Hosts reject any other
+/// spelling and draw nothing for a name they do not know. `indent` is only read by `ListItem`.
 pub record UiNode {
     id: String,
     kind: NodeKind,
@@ -185,6 +234,32 @@ pub record UiDocument {
     layout: String = "sidebar",
 }
 
+/// Optional public export: pub pure fn extensions() -> editor.Extensions.
+/// Commands map stable action names to palette labels. Bind a command with
+/// "plugin_command:NAME:ACTION" in config.mr. The host scopes names per plugin.
+/// Hooks map an editor event (enter, change, selection, save, pane, mode) to
+/// an action. Automatic updates may change plugin state only. The action's
+/// text_arg carries the event name and int_arg carries the source buffer id.
+/// A nonempty mode and mode_keys define a user-activated, buffer-local key
+/// layer. Keys use Helix notation. Escape always exits. Set live to true to
+/// publish surfaces outside the plugin panel and refresh them on editor changes.
+pub record Extensions {
+    commands: Map<String, String> = [:],
+    hooks: Map<String, String> = [:],
+    mode: String = "",
+    mode_keys: Map<String, String> = [:],
+    live: Bool = false,
+}
+
+/// A named contribution. Use a single leaf with a stable id. For inline and
+/// gutter supply the zero-based source line, otherwise leave line at -1.
+/// Other slots: status, toolbar, tab, context.
+pub record Surface {
+    slot: String,
+    node: UiNode,
+    line: Int = -1,
+}
+
 /// Everything a plugin shows: a generated text buffer, an optional structured panel, and
 /// buffer-local key bindings.
 pub record PluginView {
@@ -193,6 +268,7 @@ pub record PluginView {
     lines: List<GenLine> = [],
     panel: UiDocument = UiDocument(),
     keys: Map<String, Action> = [:],
+    surfaces: List<Surface> = [],
 }
 
 // ---------------------------------------------------------------------------------------
@@ -678,6 +754,14 @@ pub record ThemeDef {
 /// - `ui_font_family` is the proportional interface font; `"auto"` lets Zeile pick.
 /// - `ligatures` turns on the OpenType `calt` and `liga` programming ligatures.
 /// - `nerd_font` prefers installed Nerd Fonts and their icon glyphs when available.
+/// - `replacements` shows a plugin's `view` panel in place of an editor-owned surface, as
+///   surface id to plugin name, for example `["start": "dashboard", "git": "mygit"]`.
+///   Surface ids: `"start"`, `"git"`, `"agent"`, `"settings"`, `"file_picker"`,
+///   `"project_picker"`, `"buffer_picker"`, `"global_search"`, `"theme_picker"`,
+///   `"keymap_picker"`, `"outline"`, `"diagnostics"`, `"file_tree"`, `"wrapped"`. A panel
+///   with `layout: "canvas"` fills the editor like the surface it replaces. The built-in
+///   surface opens instead while the plugin is missing, awaits approval, or fails to
+///   render. Empty (the default) keeps every built-in surface.
 pub record EditorConfig {
     theme: String = "dark",
     font_size: FontSize = 14,
@@ -705,6 +789,103 @@ pub record EditorConfig {
     ui_font_family: String = "auto",
     ligatures: Bool = true,
     nerd_font: Bool = true,
+    replacements: Map<String, String> = [:],
+}
+
+// ---------------------------------------------------------------------------------------
+// Selections, panes, and edit batches (JSON payloads of the live-editing externs)
+//
+// Every offset is a UTF-8 byte offset into the buffer text. A selection runs from
+// `anchor` (the end that stays put) to `head` (the end that moves); `start`/`end` are the
+// same range ordered. Plugins build write payloads with `.to_json()` on these records.
+// ---------------------------------------------------------------------------------------
+
+/// One selection of the active buffer, as `editor.selections_json()` reports it.
+pub record SelectionInfo {
+    anchor: Int,
+    head: Int,
+    start: Int,
+    end: Int,
+    /// Byte offset of the visible cursor (the grapheme the block cursor sits on).
+    cursor: Int,
+}
+
+/// JSON `SelectionsInfo` from `editor.selections_json()`: the live multi-selection of
+/// the active buffer in the pane that shows it. `ranges` is sorted and never overlaps.
+pub record SelectionsInfo {
+    buffer_id: Int,
+    revision: Int,
+    pane_id: Int,
+    primary: Int,
+    ranges: List<SelectionInfo>,
+}
+
+/// One pane of the editor layout.
+pub record PaneInfo {
+    id: Int,
+    buffer_id: Int,
+    /// `"code"`, `"markdown"`, `"org"`, `"raw"`, or `"other"`.
+    projection: String,
+    focused: Bool,
+}
+
+/// One open buffer.
+pub record OpenBufferInfo {
+    id: Int,
+    /// `"text"`, `"generated"` (a plugin or tool view), or `"panel"`.
+    kind: String,
+    title: String,
+    /// Workspace-relative path, or `""` for an unsaved or generated buffer.
+    path: String,
+    modified: Bool,
+    /// Shown in at least one pane.
+    visible: Bool,
+}
+
+/// JSON `WorkspaceLayout` from `editor.workspace_json()`: panes in layout order and the
+/// open buffers, most recently used first.
+pub record WorkspaceLayout {
+    active_pane: Int,
+    /// The text buffer plugins describe (`editor.buffer_id()`), or `-1` when none.
+    source_buffer: Int,
+    panes: List<PaneInfo>,
+    buffers: List<OpenBufferInfo>,
+}
+
+/// A selection to set: `anchor` stays put, `head` carries the cursor.
+pub record SelectionSpec {
+    anchor: Int,
+    head: Int,
+}
+
+/// Payload of `editor.set_selections`: the new selections of `buffer_id`, which must be
+/// the active buffer. `primary` indexes `ranges` and is clamped to the last range.
+pub record SelectionChange {
+    buffer_id: Int,
+    ranges: List<SelectionSpec>,
+    primary: Int = 0,
+}
+
+/// Replace bytes `[start_byte, end_byte)` with `insert`.
+pub record TextEdit {
+    start_byte: Int,
+    end_byte: Int,
+    insert: String,
+}
+
+/// Payload of `editor.apply_edits`: one atomic change to `buffer_id`, the active buffer.
+///
+/// `edits` use offsets of the text this run saw and must not overlap. `revision` is `0`
+/// for "the revision this run saw", or a revision from `SelectionsInfo.revision`; the host
+/// refuses the batch when the buffer has moved on. `selections`, when not empty, become
+/// the selections after the edit, in offsets of the new text; otherwise each selection
+/// follows the edit.
+pub record EditBatch {
+    buffer_id: Int,
+    revision: Int = 0,
+    edits: List<TextEdit>,
+    selections: List<SelectionSpec> = [],
+    primary: Int = 0,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -901,6 +1082,57 @@ pub extern fn agent_providers_json() -> String
 /// worktree branch, recent turns and tool calls, and pending approvals, or
 /// `{"active_thread_id":"","threads":[]}` when the host tracks none.
 pub extern fn agent_threads_json() -> String
+
+// ---------------------------------------------------------------------------------------
+// Live editing (capabilities: ReadBuffer, ReadWorkspaceMetadata, Navigate, EditBuffer).
+// Appended so ABI v1 stays backward-compatible.
+//
+// Reads describe the state the run was pinned to. Writes are transactional like every
+// other write: the host applies them in call order after the run finishes, edits first.
+// None of them runs an editor command; custom editing commands are built from
+// `selections_json`, `line_text`, and `apply_edits`.
+// ---------------------------------------------------------------------------------------
+
+/// UTF-8 byte offset of the primary cursor in the active buffer.
+pub extern fn cursor_byte() -> Int
+    ensures result >= 0 else "cursor_byte answers a byte offset"
+
+/// Revision of the active buffer; it changes with every edit.
+pub extern fn buffer_revision() -> Int
+    ensures result >= 0 else "buffer_revision answers a revision"
+
+/// JSON `SelectionsInfo`: every selection of the active buffer.
+pub extern fn selections_json() -> String
+
+/// JSON `WorkspaceLayout`: the panes and the open buffers.
+pub extern fn workspace_json() -> String
+
+/// Replace the selections of the active buffer with JSON `SelectionChange`. Offsets
+/// refer to the text after this run's edits. Answers `false` for malformed JSON, another
+/// buffer, no ranges, or too many ranges (256 by default); the host also refuses ranges
+/// past the end or inside a character when it applies them.
+pub extern fn set_selections(change_json: String) -> Bool
+
+/// Apply JSON `EditBatch` as one undo step: every edit or none. Answers `false` for
+/// malformed JSON, another buffer, a stale `revision`, overlapping or negative ranges,
+/// too many or too large edits, or a run that also uses `propose_edit` or another
+/// `apply_edits`.
+pub extern fn apply_edits(batch_json: String) -> Bool
+
+/// Split the focused pane: `"vertical"` places the new pane beside it, `"horizontal"`
+/// below it. The new pane shows `buffer_id`, an open buffer, or the same buffer when
+/// `buffer_id` is `-1`, and takes focus.
+pub extern fn split_pane(axis: String, buffer_id: Int) -> Bool
+    requires buffer_id >= -1 else "split_pane requires an open buffer id, or -1"
+
+/// Focus the pane `pane_id` from `WorkspaceLayout.panes`.
+pub extern fn focus_pane(pane_id: Int) -> Bool
+    requires pane_id >= 0 else "focus_pane requires a pane id"
+
+/// Show the already open buffer `buffer_id` in the focused pane, or focus a pane that
+/// already shows it. It never opens files; use `open_file` for that.
+pub extern fn show_buffer(buffer_id: Int) -> Bool
+    requires buffer_id >= 0 else "show_buffer requires a buffer id"
 
 // ---------------------------------------------------------------------------------------
 // Plugin contract (checked by `morrow bindgen`; emits no code)

@@ -227,6 +227,11 @@ impl Controller {
 
     /// Opens the Git Workbench, or closes it when it is open (the rail button toggles).
     pub(crate) fn toggle_git_workbench(&mut self) {
+        if self.git.view.is_none()
+            && self.toggle_replacement(crate::replacements::Surface::GitWorkbench)
+        {
+            return;
+        }
         if self.git.view.is_some() {
             self.close_git_workbench();
         } else {

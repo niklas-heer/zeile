@@ -623,6 +623,9 @@ impl Controller {
 
     /// `space A`, `Ctrl+Shift+A`, the strip's Agent button.
     pub(crate) fn toggle_agent_studio(&mut self) {
+        if !self.agents.open && self.toggle_replacement(crate::replacements::Surface::AgentStudio) {
+            return;
+        }
         if self.agents.open {
             self.close_agent_studio();
         } else {
@@ -685,7 +688,7 @@ impl Controller {
     /// Keys reach here while the studio is open only as Ctrl or Super chords the composer
     /// did not claim. Only the editor's global commands run (the palette, pickers, quit,
     /// the studio toggle); nothing edits the buffer hidden underneath.
-    pub(crate) fn agent_studio_key(&mut self, key: zeile_core::KeyInput) -> bool {
+    pub(crate) fn global_studio_key(&mut self, key: zeile_core::KeyInput) -> bool {
         use zeile_core::{CommandId, KeyAction, KeyTrie};
         let found = self.ws.keymap().lookup(self.ws.mode(), &[key]).cloned();
         match found {

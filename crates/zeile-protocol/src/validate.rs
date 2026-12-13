@@ -61,8 +61,9 @@ pub enum UiDocumentError {
         max: usize,
     },
     /// A leaf kind (`Text`, `Metric`, `Button`, `Badge`, `Divider`, `Meter`, `Sparkline`,
-    /// `HeroCard`, `ListItem`, `StatLine`, `Empty`) lists children; only `Header`,
-    /// `Section`, `Row`, and `Col` may have them.
+    /// `HeroCard`, `ListItem`, `StatLine`, `Empty`, `Toggle`, `TextInput`, `Progress`,
+    /// `Slider`) lists children; only `Header`, `Section`, `Row`, `Col`, `Tabs`, `Tab`,
+    /// `Table`, `TableRow`, and `Grid` may have them.
     LeafWithChildren {
         index: usize,
         kind: NodeKind,
@@ -487,6 +488,7 @@ pub enum ViewError {
     Line { index: usize, error: GenLineError },
     Panel(UiDocumentError),
     EmptyKey,
+    InvalidSurface(&'static str),
 }
 
 impl fmt::Display for ViewError {
@@ -497,12 +499,56 @@ impl fmt::Display for ViewError {
             }
             Self::Line { index, error } => write!(f, "line {index}: {error}"),
             Self::Panel(error) => write!(f, "panel: {error}"),
+            Self::InvalidSurface(msg) => write!(f, "surface: {msg}"),
             Self::EmptyKey => f.write_str("key map contains an empty key"),
         }
     }
 }
 
 impl std::error::Error for ViewError {}
+
+fn short_label(s: &str, max: usize) -> bool {
+    !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control)
+}
+
+impl crate::Extensions {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let action = |id: &str| {
+            !id.is_empty()
+                && id.len() <= 96
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+        };
+        if self.commands.len() > 128
+            || self
+                .commands
+                .iter()
+                .any(|(id, label)| !action(id) || !short_label(label, 160))
+        {
+            return Err("expected up to 128 named commands with single-line labels");
+        }
+        if self.hooks.iter().any(|(event, id)| {
+            !matches!(
+                event.as_str(),
+                "enter" | "change" | "selection" | "save" | "pane" | "mode"
+            ) || !action(id)
+        }) {
+            return Err("unknown hook or invalid hook action");
+        }
+        if self.mode_keys.len() > 128
+            || self.mode.is_empty() != self.mode_keys.is_empty()
+            || (!self.mode.is_empty() && !short_label(&self.mode, 48))
+            || self
+                .mode_keys
+                .iter()
+                .any(|(k, id)| !short_label(k, 32) || !action(id))
+        {
+            return Err("a mode needs a name and up to 128 key bindings");
+        }
+        Ok(())
+    }
+}
 
 impl PluginView {
     /// Validate every generated line, the panel, and the key map.
@@ -518,6 +564,33 @@ impl PluginView {
                 .map_err(|error| ViewError::Line { index, error })?;
         }
         self.panel.validate().map_err(ViewError::Panel)?;
+        if self.surfaces.len() > 128 {
+            return Err(ViewError::InvalidSurface("at most 128 items per plugin"));
+        }
+        let mut ids = std::collections::HashSet::new();
+        for item in &self.surfaces {
+            let node = &item.node;
+            let position = match item.slot.as_str() {
+                "inline" | "gutter" => (0..=i32::MAX as i64).contains(&item.line),
+                "status" | "toolbar" | "tab" | "context" => item.line == -1,
+                _ => false,
+            };
+            if !position {
+                return Err(ViewError::InvalidSurface("invalid slot or source line"));
+            }
+            if !short_label(&node.id, 96)
+                || !ids.insert(&node.id)
+                || !node.children.is_empty()
+                || !node.icon_is_valid()
+                || !node.values.is_empty()
+                || !short_label(&node.text, 256)
+                || node.detail.len() > 512
+            {
+                return Err(ViewError::InvalidSurface(
+                    "expected a short labeled leaf with a unique id",
+                ));
+            }
+        }
         if self.keys.contains_key("") {
             return Err(ViewError::EmptyKey);
         }
@@ -819,6 +892,180 @@ mod tests {
         assert!(m(3, -7).meter_fraction().abs() < f32::EPSILON);
         assert_eq!(m(i64::MAX, i64::MAX).meter_value(), i64::MAX);
         assert!((m(i64::MAX, i64::MAX).meter_fraction() - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn interactive_widget_containers_and_leaves_validate() {
+        let toggle = UiNode::toggle("t", "Auto-save", true)
+            .with_icon("check")
+            .with_action(crate::abi::Action::new("toggle_autosave"));
+        let input = UiNode::text_input("q", "hello", "Search...")
+            .with_icon("search")
+            .with_action(crate::abi::Action::new("search"));
+        let progress = UiNode::progress("p", "Indexing", 3, 10, Face::Accent);
+        let slider = UiNode::slider("s", "Opacity", 50, 100, Face::Accent)
+            .with_action(crate::abi::Action::new("set_opacity"));
+        let tab1 = UiNode {
+            children: vec![5],
+            ..UiNode::tab("tab1", "General", true).with_action(crate::abi::Action::new("tab"))
+        };
+        let tab2 = UiNode::tab("tab2", "Advanced", false);
+        let tabs = UiNode::tabs("tabs", vec![1, 2]);
+        let cell_a = UiNode {
+            text: "Name".to_owned(),
+            ..UiNode::new("c1", NodeKind::Text)
+        };
+        let cell_b = UiNode {
+            text: "Status".to_owned(),
+            ..UiNode::new("c2", NodeKind::Text)
+        };
+        let hdr_row = UiNode {
+            face: Face::Heading,
+            ..UiNode::table_row("r0", vec![9, 10])
+        };
+        let table = UiNode::table("tbl", vec![8]);
+        let grid = UiNode::grid("g", 2, vec![3, 4, 6]);
+
+        let valid = doc(
+            &[0, 7, 11],
+            vec![
+                tabs,     // 0
+                tab1,     // 1 -> [5]
+                tab2,     // 2
+                toggle,   // 3
+                input,    // 4
+                progress, // 5
+                slider,   // 6
+                table,    // 7 -> [8]
+                hdr_row,  // 8 -> [9, 10]
+                cell_a,   // 9
+                cell_b,   // 10
+                grid,     // 11 -> [3, 4, 6]
+            ],
+        );
+        assert_eq!(valid.validate(), Ok(()));
+
+        for kind in [
+            NodeKind::Tabs,
+            NodeKind::Tab,
+            NodeKind::Table,
+            NodeKind::TableRow,
+            NodeKind::Grid,
+        ] {
+            assert!(kind.is_container(), "{kind:?} must be a container");
+            assert_eq!(NodeKind::from_name(kind.name()), Some(kind));
+        }
+
+        for kind in [
+            NodeKind::Toggle,
+            NodeKind::TextInput,
+            NodeKind::Progress,
+            NodeKind::Slider,
+        ] {
+            assert!(!kind.is_container(), "{kind:?} must be a leaf");
+            assert_eq!(NodeKind::from_name(kind.name()), Some(kind));
+            let leaf_with_child = doc(
+                &[0],
+                vec![
+                    UiNode {
+                        children: vec![1],
+                        ..UiNode::new("bad", kind)
+                    },
+                    UiNode::divider("child"),
+                ],
+            );
+            assert_eq!(
+                leaf_with_child.validate(),
+                Err(UiDocumentError::LeafWithChildren { index: 0, kind })
+            );
+        }
+    }
+
+    #[test]
+    fn slider_grid_progress_and_table_helpers_clamp_any_plugin_numbers() {
+        let mut s = UiNode::slider("s", "Zoom", 15, 28, Face::Accent);
+        s.values = vec![10, 2];
+        assert_eq!(s.slider_bounds(), (10, 28, 2));
+        assert_eq!(s.slider_value(), 15);
+        assert_eq!(s.slider_step(1), 17);
+        assert_eq!(s.slider_step(-10), 10);
+        assert_eq!(s.slider_step(100), 28);
+        assert_eq!(s.slider_snap(15.2), 16);
+        assert_eq!(s.slider_snap(f64::NAN), 15);
+        assert_eq!(s.slider_snap(f64::INFINITY), 15);
+        assert_eq!(s.slider_from_fraction(0.0), 10);
+        assert_eq!(s.slider_from_fraction(1.0), 28);
+        assert_eq!(s.slider_from_fraction(0.5), 20);
+        assert_eq!(s.slider_from_fraction(f32::NAN), 15);
+
+        // Extreme i64 ranges never overflow.
+        let mut extreme = UiNode::slider("x", "", 0, i64::MAX, Face::Default);
+        extreme.values = vec![i64::MIN, -5];
+        assert_eq!(extreme.slider_bounds(), (i64::MIN, i64::MAX, 1));
+        assert!((extreme.slider_fraction() - 0.5).abs() < 1e-4);
+        assert_eq!(extreme.slider_step(i32::MAX), i64::from(i32::MAX));
+
+        // Inverted bounds collapse cleanly to min..=min.
+        let mut inv = UiNode::slider("inv", "", 50, 5, Face::Default);
+        inv.values = vec![20];
+        assert_eq!(inv.slider_bounds(), (20, 20, 1));
+        assert_eq!(inv.slider_value(), 20);
+        assert!(inv.slider_fraction().abs() < f32::EPSILON);
+
+        // Grid clamping.
+        assert_eq!(UiNode::grid("g", 0, vec![]).grid_columns(), None);
+        assert_eq!(UiNode::grid("g", -3, vec![]).grid_columns(), None);
+        assert_eq!(UiNode::grid("g", 3, vec![]).grid_columns(), Some(3));
+        assert_eq!(
+            UiNode::grid("g", i64::MAX, vec![]).grid_columns(),
+            Some(UiNode::MAX_GRID_COLUMNS)
+        );
+        let mut auto_grid = UiNode::grid("g", 0, vec![]);
+        assert!((auto_grid.grid_min_width(140.0) - 140.0).abs() < f32::EPSILON);
+        auto_grid.max = 10;
+        assert!(
+            (auto_grid.grid_min_width(140.0) - UiNode::MIN_GRID_COL_WIDTH as f32).abs()
+                < f32::EPSILON
+        );
+        auto_grid.max = 9999;
+        assert!(
+            (auto_grid.grid_min_width(140.0) - UiNode::MAX_GRID_COL_WIDTH as f32).abs()
+                < f32::EPSILON
+        );
+
+        // Progress determinate vs indeterminate.
+        assert_eq!(
+            UiNode::progress("p", "", 5, 0, Face::Default).progress_fraction(),
+            None
+        );
+        assert_eq!(
+            UiNode::progress("p", "", 5, -1, Face::Default).progress_fraction(),
+            None
+        );
+        assert!(
+            (UiNode::progress("p", "", 3, 4, Face::Default)
+                .progress_fraction()
+                .unwrap()
+                - 0.75)
+                .abs()
+                < f32::EPSILON
+        );
+
+        // TextInput max_len.
+        let mut inp = UiNode::text_input("q", "", "");
+        assert_eq!(inp.text_input_max_len(), None);
+        inp.max = 128;
+        assert_eq!(inp.text_input_max_len(), Some(128));
+        inp.max = -5;
+        assert_eq!(inp.text_input_max_len(), None);
+
+        // Table column weights.
+        let mut tbl = UiNode::table("t", vec![]);
+        tbl.values = vec![2, 0, -4, 500];
+        assert_eq!(
+            tbl.table_column_weights(5),
+            vec![2.0, 1.0, 1.0, UiNode::MAX_TABLE_COL_WEIGHT as f32, 1.0]
+        );
     }
 
     #[test]

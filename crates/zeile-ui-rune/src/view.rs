@@ -18,7 +18,7 @@ use crate::metrics::{
 use crate::motion;
 use crate::overlay::{capability_modal, quit_modal, render_overlay, whichkey_sheet};
 use crate::pane::{body_key, render_pane, scroll_key};
-use crate::panel::{render_canvas, render_document};
+use crate::panel::{render_canvas_with_inputs, render_document_with_inputs};
 use crate::settings::settings_studio;
 use crate::start::start_page;
 use crate::state::UiState;
@@ -30,6 +30,7 @@ use crate::toast::toast_stack;
 /// Rune's `view` callback.
 pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     s.prune();
+    s.panel_inputs.begin_frame();
     s.refresh_metrics();
     let t = s.theme();
     let chrome = s.host.chrome();
@@ -138,7 +139,54 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             let center: El = if let Some(page) = s.host.start_page() {
                 start_page(&t, page)
             } else if let Some(p) = canvas_panel {
-                render_canvas(&t, &p.plugin, &p.document)
+                let canvas = render_canvas_with_inputs(&t, &p.plugin, &p.document, &s.panel_inputs);
+                if p.plugin == "wrapped" {
+                    canvas
+                } else {
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .min_h(0.0)
+                        .h_full()
+                        .child(
+                            row()
+                                .w_full()
+                                .h(32.0)
+                                .px(14.0)
+                                .center_y()
+                                .gap(10.0)
+                                .child(
+                                    text(p.plugin.clone())
+                                        .font(TextStyle::new(12.0, 500.0))
+                                        .color(t.muted)
+                                        .grow(1.0)
+                                        .truncate(),
+                                )
+                                .child(
+                                    row()
+                                        .key("plugin-canvas-close")
+                                        .role("button")
+                                        .label("Close plugin panel")
+                                        .px(8.0)
+                                        .h(24.0)
+                                        .radius(5.0)
+                                        .center_y()
+                                        .hover_fill(t.surface_alt)
+                                        .cursor(Cursor::Pointer)
+                                        .child(
+                                            text("Close   Esc")
+                                                .font(TextStyle::new(12.0, 500.0))
+                                                .color(t.text),
+                                        )
+                                        .on_press(|s: &mut UiState| {
+                                            s.host.command(UiCommand::RunCommand(
+                                                CommandId::ToggleSidebar,
+                                            ))
+                                        }),
+                                ),
+                        )
+                        .child(canvas)
+                }
             } else {
                 let root_node = match ws.maximized_pane() {
                     Some(p) if ws.layout().panes().contains(&p) => SplitNode::Leaf(p),
@@ -190,6 +238,15 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     if s.whichkey_due(pending, s.host.view_prefs().whichkey_delay_ms) {
         root = root.child(whichkey_sheet(s, &t));
     }
+    // The plugin context menu yields to overlays, modals, and the full-canvas studios.
+    if overlay.is_none()
+        && !modal
+        && !canvas_open
+        && canvas_panel.is_none()
+        && let Some(menu) = crate::surface::context_menu(s, &t, cx.window_size())
+    {
+        root = root.child(menu);
+    }
     if let Some(toasts) = toast_stack(&t, s.host.toasts()) {
         root = root.child(toasts);
     }
@@ -198,6 +255,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     } else if let Some(q) = s.host.quit_confirm() {
         root = root.child(quit_modal(&t, q));
     }
+    s.panel_inputs.end_frame();
     root
 }
 
@@ -662,7 +720,12 @@ fn sidebar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         if p.plugin == GRAPH_PLUGIN && p.document.has_graph() && !graph_open {
             panel = panel.child(mini_graph_card(s, t, &p.document, SIDEBAR_W - 28.0));
         }
-        panels = panels.child(panel.child(render_document(t, &p.plugin, &p.document)));
+        panels = panels.child(panel.child(render_document_with_inputs(
+            t,
+            &p.plugin,
+            &p.document,
+            &s.panel_inputs,
+        )));
     }
     motion::reflow(
         col()
