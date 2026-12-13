@@ -89,12 +89,12 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [
             editor.GenLine(text: "  Clicks: " + st.clicks.to_string(), action: Some(click())),
         ],
         keys: ["c": click()],
-        panel: editor.UiDocument(roots: [0, 1, 2], nodes: [
-            editor.UiNode(id: "title", kind: editor.NodeKind::Header, text: "{{title}}", detail: file),
-            editor.UiNode(id: "last", kind: editor.NodeKind::Metric,
-                text: "Lines at last click", detail: st.lines_at_click.to_string()),
-            editor.UiNode(id: "record", kind: editor.NodeKind::Button,
-                text: "Record line count", action: Some(click())),
+        panel: editor.panel("sidebar", [
+            editor.leaf(editor.UiNode(id: "title", kind: editor.NodeKind::Header,
+                text: "{{title}}", detail: file)),
+            editor.leaf(editor.UiNode(id: "last", kind: editor.NodeKind::Metric,
+                text: "Lines at last click", detail: st.lines_at_click.to_string())),
+            editor.button("record", "Record line count", click()),
         ]),
         surfaces: [editor.Surface(slot: "status", node: editor.UiNode(
             id: "count", kind: editor.NodeKind::Button,

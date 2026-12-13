@@ -553,7 +553,7 @@ fn run(name: String) -> String uses [
     editor.apply_edits, editor.line_count, editor.line_start_byte, editor.line_text,
     editor.selections_json,
 ] {
-    let parsed: Result<editor.SelectionsInfo, String> = editor.selections_json().parse_json()
+    let parsed = editor.selections()
     let Ok(info) = parsed else {
         return "Open a text buffer to use editing commands"
     }
@@ -574,7 +574,7 @@ fn run(name: String) -> String uses [
         selections: plan.selections,
         primary: plan.primary,
     )
-    if editor.apply_edits(batch.to_json()) {
+    if editor.edit(batch) {
         plan.done
     } else {
         "The editor refused the edit; nothing changed"

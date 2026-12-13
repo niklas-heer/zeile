@@ -1542,3 +1542,45 @@ fn live_editing_externs_are_appended_with_truthful_capabilities() {
         assert_eq!(cap.kind, kind, "{name}");
     }
 }
+
+#[test]
+fn typed_reads_and_writes_keep_the_original_capabilities_and_mock_boundary() {
+    let source = r##"
+import editor
+pub fn read() -> Bool uses [editor.workspace_json] {
+    if let Ok(ws) = editor.workspace() { return ws.active_pane == 5 }
+    false
+}
+pub fn select() -> Bool uses [editor.set_selections] {
+    editor.select(editor.SelectionChange(
+        buffer_id: 7, ranges: [editor.SelectionSpec(anchor: 2, head: 4)],
+    ))
+}
+test "read typed data" {
+    mock editor.workspace_json = || r#"{"active_pane":5,"source_buffer":7,"panes":[],"buffers":[]}"#
+    assert(read())
+}
+test "bad input stays an error" {
+    mock editor.workspace_json = || "oops"
+    assert(!read())
+}
+test "the same extern accepts typed selections" {
+    mock editor.set_selections = |json| {
+        let parsed: Result<editor.SelectionChange, String> = json.parse_json()
+        if let Ok(value) = parsed { return value.buffer_id == 7 && value.ranges[0].head == 4 }
+        false
+    }
+    assert(select())
+}
+"##;
+    let module = compile_module(source, true).unwrap();
+    assert_eq!(
+        reaches(&module, "read"),
+        BTreeSet::from(["editor.workspace_json".into()])
+    );
+    assert_eq!(
+        reaches(&module, "select"),
+        BTreeSet::from(["editor.set_selections".into()])
+    );
+    assert_eq!(run_morrow_tests("typed", &module), 3);
+}

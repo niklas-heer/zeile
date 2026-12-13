@@ -1145,6 +1145,154 @@ pub extern fn line_ending(line: Int) -> String
 
 
 // ---------------------------------------------------------------------------------------
+// Helpers for plugin authors. These call the same externs as hand-written plugins.
+// Keep the extern names in uses lists and mocks. Each read preserves decoding errors.
+// ---------------------------------------------------------------------------------------
+
+pub fn workspace() -> Result<WorkspaceLayout, String> uses [editor.workspace_json] {
+    workspace_json().parse_json()
+}
+
+pub fn selections() -> Result<SelectionsInfo, String> uses [editor.selections_json] {
+    selections_json().parse_json()
+}
+
+pub fn select(change: SelectionChange) -> Bool uses [editor.set_selections] {
+    set_selections(change.to_json())
+}
+
+pub fn edit(batch: EditBatch) -> Bool uses [editor.apply_edits] {
+    apply_edits(batch.to_json())
+}
+
+pub fn symbols() -> Result<List<SymbolInfo>, String> uses [editor.symbols_json] {
+    symbols_json().parse_json()
+}
+
+pub fn diagnostics() -> Result<List<DiagnosticInfo>, String> uses [editor.diagnostics_json] {
+    diagnostics_json().parse_json()
+}
+
+pub fn git_status() -> Result<List<GitStatusEntry>, String> uses [editor.git_status_json] {
+    git_status_json().parse_json()
+}
+
+pub fn git_diff(path: String) -> Result<GitDiff, String> uses [editor.git_diff_json] {
+    git_diff_json(path).parse_json()
+}
+
+pub fn vault_graph() -> Result<VaultGraphInfo, String> uses [editor.vault_graph_json] {
+    vault_graph_json().parse_json()
+}
+
+pub fn org_agenda() -> Result<List<OrgTaskInfo>, String> uses [editor.org_agenda_json] {
+    org_agenda_json().parse_json()
+}
+
+pub fn terminal_snapshot() -> Result<TerminalSnapshot, String> uses [editor.terminal_snapshot_json] {
+    terminal_snapshot_json().parse_json()
+}
+
+pub fn projects() -> Result<List<ProjectInfo>, String> uses [editor.projects_json] {
+    projects_json().parse_json()
+}
+
+pub fn agent_activity() -> Result<AgentActivity, String> uses [editor.agent_activity_json] {
+    agent_activity_json().parse_json()
+}
+
+pub fn stats(period: String) -> Result<StatsInfo, String> uses [editor.stats_json] {
+    stats_json(period).parse_json()
+}
+
+pub fn plugins_registry() -> Result<List<PluginRegistryEntry>, String> uses [editor.plugins_registry_json] {
+    plugins_registry_json().parse_json()
+}
+
+pub fn directory(path: String) -> Result<List<DirEntry>, String> uses [editor.list_dir] {
+    list_dir(path).parse_json()
+}
+
+pub fn forge_list() -> Result<ForgeList, String> uses [editor.forge_list_json] {
+    forge_list_json().parse_json()
+}
+
+pub fn forge_detail(number: Int) -> Result<ForgeDetail, String> uses [editor.forge_detail_json] {
+    forge_detail_json(number).parse_json()
+}
+
+pub fn agent_providers() -> Result<List<AgentProvider>, String> uses [editor.agent_providers_json] {
+    agent_providers_json().parse_json()
+}
+
+pub fn agent_threads() -> Result<AgentThreads, String> uses [editor.agent_threads_json] {
+    agent_threads_json().parse_json()
+}
+
+/// A self-contained subtree. Its first node is its root, with local child indices.
+/// Construct components with leaf and group. Give every node a stable, unique id.
+pub record Component {
+    nodes: List<UiNode>,
+}
+
+pub pure fn leaf(node: UiNode) -> Component {
+    Component(nodes: [node])
+}
+
+/// Join subtrees in display order. A group reserves index zero for its parent.
+pure fn assemble(offset: Int, parts: List<Component>) -> UiDocument {
+    let mut roots: List<Int> = []
+    let mut nodes: List<UiNode> = []
+    for part in parts {
+        let start = nodes.len() + offset
+        roots.push(start)
+        for node in part.nodes {
+            if node.children.is_empty() {
+                nodes.push(node)
+            } else {
+                let mut ids: List<Int> = []
+                for i in node.children { ids.push(i + start) }
+                nodes.push(UiNode(..node, children: ids))
+            }
+        }
+    }
+    UiDocument(roots, nodes)
+}
+
+/// Attach children to a container such as a Grid, Tabs or Table.
+pub pure fn group(parent: UiNode, children: List<Component>) -> Component {
+    let body = assemble(1, children)
+    let mut nodes = [UiNode(..parent, children: body.roots)]
+    for node in body.nodes { nodes.push(node) }
+    Component(nodes)
+}
+
+pub pure fn row(id: String, children: List<Component>) -> Component {
+    group(UiNode(id, kind: NodeKind::Row), children)
+}
+
+pub pure fn section(id: String, title: String, children: List<Component>) -> Component {
+    group(UiNode(id, kind: NodeKind::Section, text: title), children)
+}
+
+pub pure fn button(id: String, label: String, action: Action) -> Component {
+    leaf(UiNode(id, kind: NodeKind::Button, text: label, action: Some(action)))
+}
+
+/// Compose a sidebar, canvas or picker. The host still checks the entire document.
+pub pure fn panel(layout: String, parts: List<Component>) -> UiDocument {
+    UiDocument(..assemble(0, parts), layout)
+}
+
+/// A flat list such as a picker needs no nesting or explicit root indices.
+pub pure fn list_panel(layout: String, nodes: List<UiNode>) -> UiDocument {
+    let mut roots: List<Int> = []
+    for i in 0..nodes.len() { roots.push(i) }
+    UiDocument(roots, nodes, layout)
+}
+
+
+// ---------------------------------------------------------------------------------------
 // Plugin contract (checked by `morrow bindgen`; emits no code)
 //
 // The contract carries no capability ceiling, so existing plugins stay compatible. Plugins

@@ -73,15 +73,7 @@ fn apply_action(st: DiagState, a: editor.Action) -> editor.StateEnvelope uses [e
 // --- Data -------------------------------------------------------------------------------
 
 fn host_diagnostics() -> List<editor.DiagnosticInfo> uses [editor.diagnostics_json] {
-    let raw = editor.diagnostics_json()
-    if raw.trim().is_empty() {
-        return []
-    }
-    let parsed: Result<List<editor.DiagnosticInfo>, String> = raw.parse_json()
-    match parsed {
-        Ok(list) => list,
-        Err(_) => [],
-    }
+    editor.diagnostics().unwrap_or([])
 }
 
 pure fn keep(filter: String, d: editor.DiagnosticInfo) -> Bool {
@@ -222,37 +214,29 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [
         lines.push(styled("  No diagnostics", editor.Face::Success))
     }
 
-    let panel = editor.UiDocument(
-        roots: [0, 1, 5],
-        nodes: [
-            editor.UiNode(
-                id: "diagnostics.header",
-                kind: editor.NodeKind::Header,
-                text: "Diagnostics",
-                detail: st.filter,
-                face: editor.Face::Accent,
-            ),
-            editor.UiNode(id: "diagnostics.filters", kind: editor.NodeKind::Row, children: [2, 3, 4]),
-            filter_button("diagnostics.filter.all", "All", "all", st.filter),
-            filter_button("diagnostics.filter.errors", "Errors", "errors", st.filter),
-            filter_button("diagnostics.filter.warnings", "Warnings", "warnings", st.filter),
-            editor.UiNode(id: "diagnostics.counts", kind: editor.NodeKind::Row, children: [6, 7]),
-            editor.UiNode(
-                id: "diagnostics.count.errors",
-                kind: editor.NodeKind::Badge,
-                text: errors.to_string(),
-                detail: "errors",
+    let panel = editor.panel("sidebar", [
+        editor.leaf(editor.UiNode(
+            id: "diagnostics.header", kind: editor.NodeKind::Header,
+            text: "Diagnostics", detail: st.filter, face: editor.Face::Accent,
+        )),
+        editor.row("diagnostics.filters", [
+            editor.leaf(filter_button("diagnostics.filter.all", "All", "all", st.filter)),
+            editor.leaf(filter_button("diagnostics.filter.errors", "Errors", "errors", st.filter)),
+            editor.leaf(filter_button("diagnostics.filter.warnings", "Warnings", "warnings", st.filter)),
+        ]),
+        editor.row("diagnostics.counts", [
+            editor.leaf(editor.UiNode(
+                id: "diagnostics.count.errors", kind: editor.NodeKind::Badge,
+                text: errors.to_string(), detail: "errors",
                 face: if errors > 0 { editor.Face::Error } else { editor.Face::Muted },
-            ),
-            editor.UiNode(
-                id: "diagnostics.count.warnings",
-                kind: editor.NodeKind::Badge,
-                text: warnings.to_string(),
-                detail: "warnings",
+            )),
+            editor.leaf(editor.UiNode(
+                id: "diagnostics.count.warnings", kind: editor.NodeKind::Badge,
+                text: warnings.to_string(), detail: "warnings",
                 face: if warnings > 0 { editor.Face::Warning } else { editor.Face::Muted },
-            ),
-        ],
-    )
+            )),
+        ]),
+    ])
 
     editor.PluginView(
         title: "Diagnostics",

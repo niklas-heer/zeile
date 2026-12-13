@@ -73,7 +73,7 @@ plugin reaches a function the old version could not.
 
 You can also state the limit yourself, and the compiler holds the plugin to it:
 
-- `pure fn` may not call any `editor.*` function.
+- A `pure fn` can call pure helpers such as `editor.row` and `editor.panel`. It cannot reach a host extern. See [Compose a panel](../docs/programming.md#compose-a-panel).
 - `uses [editor.buffer_path, editor.list_dir]` allows exactly those functions and no
   others.
 

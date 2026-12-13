@@ -166,12 +166,7 @@ pure fn no_terminal() -> editor.TerminalSnapshot {
 }
 
 fn host_terminal() -> editor.TerminalSnapshot uses [editor.terminal_snapshot_json] {
-    let raw = editor.terminal_snapshot_json()
-    if raw.trim().is_empty() {
-        return no_terminal()
-    }
-    let parsed: Result<editor.TerminalSnapshot, String> = raw.parse_json()
-    parsed.unwrap_or(no_terminal())
+    editor.terminal_snapshot().unwrap_or(no_terminal())
 }
 
 // --- Rendering --------------------------------------------------------------------------

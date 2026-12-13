@@ -161,15 +161,7 @@ pure fn leading_depth(raw: String, trimmed: String) -> Int {
 // --- Symbol extraction ------------------------------------------------------------------
 
 fn host_symbols() -> List<editor.SymbolInfo> uses [editor.symbols_json] {
-    let raw = editor.symbols_json()
-    if raw.trim().is_empty() {
-        return []
-    }
-    let parsed: Result<List<editor.SymbolInfo>, String> = raw.parse_json()
-    match parsed {
-        Ok(list) => list,
-        Err(_) => [],
-    }
+    editor.symbols().unwrap_or([])
 }
 
 pure fn code_symbol(trimmed: String, line: Int, depth: Int) -> Option<editor.SymbolInfo> {

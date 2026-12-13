@@ -94,12 +94,7 @@ fn switch_to(path: String) uses [editor.set_status, editor.switch_project] {
 // --- Data -------------------------------------------------------------------------------
 
 fn host_projects() -> List<editor.ProjectInfo> uses [editor.projects_json] {
-    let raw = editor.projects_json()
-    if raw.trim().is_empty() {
-        return []
-    }
-    let parsed: Result<List<editor.ProjectInfo>, String> = raw.parse_json()
-    parsed.unwrap_or([])
+    editor.projects().unwrap_or([])
 }
 
 pure fn on_tab(p: editor.ProjectInfo, tab: String) -> Bool {

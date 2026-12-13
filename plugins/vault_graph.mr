@@ -132,12 +132,7 @@ pure fn empty_graph() -> editor.VaultGraphInfo {
 }
 
 fn host_graph() -> editor.VaultGraphInfo uses [editor.vault_graph_json] {
-    let raw = editor.vault_graph_json()
-    if raw.trim().is_empty() {
-        return empty_graph()
-    }
-    let parsed: Result<editor.VaultGraphInfo, String> = raw.parse_json()
-    parsed.unwrap_or(empty_graph())
+    editor.vault_graph().unwrap_or(empty_graph())
 }
 
 /// Id of the note open in the editor: an exact `rel_path` match, else a path-suffix match.

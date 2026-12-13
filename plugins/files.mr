@@ -135,11 +135,7 @@ fn open(path: String) uses [editor.notify, editor.open_file] {
 /// Entries of `path` (`""` is the workspace root): folders first, then by name. Entries
 /// without a name or path are dropped.
 fn list(path: String) -> List<editor.DirEntry> uses [editor.list_dir] {
-    let raw = editor.list_dir(path)
-    if raw.trim().is_empty() {
-        return []
-    }
-    let parsed: Result<List<editor.DirEntry>, String> = raw.parse_json()
+    let parsed = editor.directory(path)
     match parsed {
         Ok(entries) => entries.filter(|e| !e.name.is_empty() && !e.path.is_empty()).sort_by_key(|e| sort_key(e)),
         Err(_) => [],

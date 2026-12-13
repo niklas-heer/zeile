@@ -161,11 +161,7 @@ fn apply_action(st: GitState, a: editor.Action) -> editor.StateEnvelope uses [
 // --- Data -------------------------------------------------------------------------------
 
 fn host_entries() -> List<editor.GitStatusEntry> uses [editor.git_status_json] {
-    let raw = editor.git_status_json()
-    if raw.trim().is_empty() {
-        return []
-    }
-    let parsed: Result<List<editor.GitStatusEntry>, String> = raw.parse_json()
+    let parsed = editor.git_status()
     match parsed {
         Ok(list) => list.sort_by_key(|e| e.path),
         Err(_) => [],
@@ -173,11 +169,7 @@ fn host_entries() -> List<editor.GitStatusEntry> uses [editor.git_status_json] {
 }
 
 fn host_diff(path: String) -> List<String> uses [editor.git_diff_json] {
-    let raw = editor.git_diff_json(path)
-    if raw.trim().is_empty() {
-        return []
-    }
-    let parsed: Result<editor.GitDiff, String> = raw.parse_json()
+    let parsed = editor.git_diff(path)
     match parsed {
         Ok(diff) => diff.lines.slice(0, MAX_DIFF_LINES),
         Err(_) => [],

@@ -278,22 +278,12 @@ pure fn no_threads() -> editor.AgentThreads {
 
 /// The host's threads; an empty, `{}`, or undecodable payload means none.
 fn host_threads() -> editor.AgentThreads uses [editor.agent_threads_json] {
-    let raw = editor.agent_threads_json()
-    if raw.trim().is_empty() {
-        return no_threads()
-    }
-    let parsed: Result<editor.AgentThreads, String> = raw.parse_json()
-    parsed.unwrap_or(no_threads())
+    editor.agent_threads().unwrap_or(no_threads())
 }
 
 /// The host's providers; an empty or undecodable payload means none.
 fn host_providers() -> List<editor.AgentProvider> uses [editor.agent_providers_json] {
-    let raw = editor.agent_providers_json()
-    if raw.trim().is_empty() {
-        return []
-    }
-    let parsed: Result<List<editor.AgentProvider>, String> = raw.parse_json()
-    parsed.unwrap_or([])
+    editor.agent_providers().unwrap_or([])
 }
 
 /// The thread whose id or task id is `id`.
@@ -351,12 +341,7 @@ pure fn no_activity() -> editor.AgentActivity {
 }
 
 fn host_activity() -> editor.AgentActivity uses [editor.agent_activity_json] {
-    let raw = editor.agent_activity_json()
-    if raw.trim().is_empty() {
-        return no_activity()
-    }
-    let parsed: Result<editor.AgentActivity, String> = raw.parse_json()
-    parsed.unwrap_or(no_activity())
+    editor.agent_activity().unwrap_or(no_activity())
 }
 
 /// The focused task, else the first running one, else none.

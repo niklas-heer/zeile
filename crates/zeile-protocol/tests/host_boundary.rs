@@ -1295,3 +1295,40 @@ pub fn probe(threads_json: String, providers_json: String) -> String {
     };
     assert!(error.starts_with("threads: "), "{error}");
 }
+
+#[test]
+fn nested_morrow_components_rebase_local_indices_without_changing_actions() {
+    let source = r#"
+import editor
+pub pure fn build() -> editor.PluginView {
+    let tools = editor.section("section", "Review", [
+        editor.row("actions", [
+            editor.button("accept", "Accept", editor.Action(name: "pick", int_arg: 3)),
+            editor.button("skip", "Skip", editor.Action(name: "skip")),
+        ]),
+        editor.group(editor.UiNode(id: "details", kind: editor.NodeKind::Grid, value: 2), [
+            editor.leaf(editor.UiNode(id: "status", kind: editor.NodeKind::Badge, text: "Ready")),
+        ]),
+    ])
+    editor.PluginView(title: "Review", panel: editor.panel("canvas", [
+        editor.leaf(editor.UiNode(id: "header", kind: editor.NodeKind::Header, text: "Notes")),
+        tools,
+        editor.button("close", "Finish", editor.Action(name: "done")),
+    ]))
+}
+pub pure fn invalid() -> editor.PluginView {
+    let b = editor.button("repeated", "Test", editor.Action(name: "test"))
+    editor.PluginView(title: "Oops", panel: editor.panel("sidebar", [b, b]))
+}
+"#;
+    let module = compile_module(source, false).unwrap();
+    let panel = decode_view(&call(&module, "build", &[])).unwrap().panel;
+    assert_eq!(panel.layout, "canvas");
+    assert_eq!(panel.roots, [0, 1, 7]);
+    assert_eq!(panel.nodes[1].children, [2, 5]);
+    assert_eq!(panel.nodes[2].children, [3, 4]);
+    assert_eq!(panel.nodes[3].action, Some(Action::new("pick").with_int(3)));
+    assert_eq!(panel.nodes[5].children, [6]);
+    assert_eq!(panel.nodes[5].value, 2);
+    assert!(decode_view(&call(&module, "invalid", &[])).is_err());
+}

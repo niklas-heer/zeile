@@ -41,10 +41,9 @@ pure fn detail(b: editor.OpenBufferInfo) -> String {
 pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.workspace_json]
     ensures !result.title.is_empty()
 {
-    let parsed: Result<editor.WorkspaceLayout, String> = editor.workspace_json().parse_json()
+    let parsed = editor.workspace()
     let mut lines = [editor.GenLine(text: "Buffers")]
     let mut nodes: List<editor.UiNode> = []
-    let mut roots: List<Int> = []
     if let Ok(ws) = parsed {
         let n = ws.buffers.len()
         // Move the active buffer to the end. Enter switches back to the previous file.
@@ -52,7 +51,6 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.works
             if i >= 256 { break }
             let b = ws.buffers[(i + 1) % n]
             let a = target(b, ws.panes)
-            roots.push(i)
             nodes.push(editor.UiNode(
                 id: "buffer." + b.id.to_string(), kind: editor.NodeKind::ListItem,
                 text: b.title, detail: detail(b), action: Some(a), value: b.id,
@@ -62,7 +60,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.works
     }
     editor.PluginView(
         title: "Buffers", mode_name: "buffers", lines: lines,
-        panel: editor.UiDocument(roots: roots, nodes: nodes, layout: "picker"),
+        panel: editor.list_panel("picker", nodes),
     )
 }
 

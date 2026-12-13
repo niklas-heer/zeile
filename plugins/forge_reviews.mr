@@ -224,7 +224,7 @@ fn checkout(n: Int) uses [editor.forge_checkout, editor.forge_list_json, editor.
 /// The host's review list, or `None` when the payload is not a `ForgeList`. Reviews
 /// without a positive number and repeated numbers are dropped, so every row has its own id.
 fn host_list() -> Option<editor.ForgeList> uses [editor.forge_list_json] {
-    let parsed: Result<editor.ForgeList, String> = editor.forge_list_json().parse_json()
+    let parsed = editor.forge_list()
     let Ok(list) = parsed else {
         return None
     }
@@ -241,11 +241,7 @@ fn host_list() -> Option<editor.ForgeList> uses [editor.forge_list_json] {
 
 /// The loaded detail of review `n`, or `None` while the host has none.
 fn host_detail(n: Int) -> Option<editor.ForgeDetail> uses [editor.forge_detail_json] {
-    let raw = editor.forge_detail_json(n)
-    if raw.trim().is_empty() {
-        return None
-    }
-    let parsed: Result<editor.ForgeDetail, String> = raw.parse_json()
+    let parsed = editor.forge_detail(n)
     match parsed {
         Ok(d) => Some(d),
         Err(_) => None,

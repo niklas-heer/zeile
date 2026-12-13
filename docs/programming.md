@@ -2,7 +2,7 @@
 
 Turn a Markdown checklist into a board, make a command that edits all your selections, or replace a tool you use every day. You can do all three in Morrow. Zeile supplies the native controls, document history and permission prompts.
 
-Use [Zeile 0.9.0](https://zeile.nheer.com/docs/#installing) or later. These examples use the default Helix keymap. If you extracted the Linux archive, run `./zeile` in that directory wherever the guide says `zeile`.
+Start with [Zeile 0.9.0](https://zeile.nheer.com/docs/#installing). The component and typed data helpers below need a [build from main](../README.md). These examples use the default Helix keymap. If you extracted the Linux archive, run `./zeile` in that directory wherever the guide says `zeile`.
 
 ## Try a plugin without installing it
 
@@ -136,6 +136,27 @@ Zeile evaluates the optional pure `extensions()` export when loading a plugin. A
 
 A replacement can target `start`, `git`, `agent`, `settings`, `file_picker`, `project_picker`, `buffer_picker`, `global_search`, `theme_picker`, `keymap_picker`, `outline`, `diagnostics`, `file_tree` or `wrapped`. A missing, unapproved or failing replacement falls back to the built-in tool. The command palette, Inspector, plugin manager and approval dialogs remain available to recover your configuration.
 
+## Compose a panel
+
+On `main`, you can move a row from one section to another without counting nodes. Return this document in the `panel` field of your plugin’s view. Handle `previous` and `next` in `update`.
+
+```morrow
+pure fn navigation() -> editor.UiDocument {
+    editor.panel("sidebar", [
+        editor.section("matches", "Search results", [
+            editor.row("actions", [
+                editor.button("prev", "Previous", editor.Action(name: "previous")),
+                editor.button("next", "Next", editor.Action(name: "next")),
+            ]),
+        ]),
+    ])
+}
+```
+
+Wrap a single widget in `editor.leaf(node)`. Use `editor.group(parent, children)` for a grid, table or tabs. For a picker, pass a list of rows to `editor.list_panel("picker", rows)`. Give each widget a unique ID and keep it stable between renders.
+
+Morrow rejects recursive records such as a component with `children: List<Component>` (E0110). Each [component](../plugins/editor.mr) stores a flat list of nodes instead. The helpers adjust child indices when you combine components. You can still build a flat document yourself, as in 0.9.0.
+
 ## Build native controls and edit safely
 
 A canvas gives a root `Header` a page title, a `HeroCard` a prominent position and a row of `Metric` nodes individual cards. [Wrapped](../plugins/wrapped.mr) uses the same controls. Use `Grid` for responsive columns, `Tabs` and `Tab` to switch views, and `Table` with `TableRow` to align cells. A `Toggle` sends its action when pressed. A `TextInput` sends its text in `text_arg` on Enter. A `Slider` sends a stepped value in `int_arg`. Use `Progress` for a running job. Give nodes stable IDs so fields keep user input between renders.
@@ -143,5 +164,7 @@ A canvas gives a root `Header` a page title, a `HeroCard` a prominent position a
 Read the primary cursor with `editor.cursor_byte()`. Decode `editor.selections_json()` as `editor.SelectionsInfo`. Send an `editor.EditBatch` with `editor.apply_edits(batch.to_json())` to make several edits in one undo step. Edit offsets refer to the original UTF-8 bytes. Selection offsets refer to the result. Zeile checks the revision, range boundaries and overlaps before committing.
 
 Read `editor.workspace_json()` as `editor.WorkspaceLayout` to find open buffers and panes. Use `split_pane("vertical", -1)` to split the current view, `show_buffer(id)` to show another open buffer and `focus_pane(id)` to return.
+
+On `main`, `editor.workspace()` and `editor.selections()` return typed results. Use `editor.edit(batch)` and `editor.select(change)` to send records directly. For a directory listing, try `editor.directory("src").unwrap_or([])`. Declare `uses [editor.list_dir]` and mock `editor.list_dir` in tests. These helpers handle the JSON conversion. The underlying host calls still determine which permissions Zeile requests.
 
 The [public API](../plugins/editor.mr) defines the supported controls, records and host calls. The [editing tests](../crates/zeile-plugin-host/tests/live_editing.rs) include a complete plugin that wraps selections and arranges panes. Adding a new native drawing primitive or host operation still requires Rust.
