@@ -44,8 +44,10 @@ Run `:plugin-mode editing` to use these keys. Press `Space i e` or run `:panel e
 | `p`, `b`, `c` | Wrap selections in parentheses, brackets or braces |
 | `q`, `k` | Wrap in double quotes or backticks |
 | `d` | Duplicate selections or whole lines |
-| `u`, `l`, `t` | Uppercase, lowercase or toggle ASCII letters |
+| `u`, `l`, `t` | Uppercase, lowercase or toggle case |
 | `s` | Sort selected lines and remove duplicates within each block |
+
+On `main`, uppercasing `Straße` gives `STRASSE` and lowercasing `ΟΣ` gives `ος`. Zeile keeps each selection around its result, even if its byte length changes. Toggle works character by character. Use undo to recover the original spelling, since toggling twice can turn `ß` into `ss`. Case commands accept up to 32 KiB of selected text. In 0.9.0, case commands only change ASCII letters.
 
 For a direct shortcut, bind `"space i u": "plugin_command:editing:case.upper"`. The host accepts up to 64 edits per batch. A wrap normally needs two per selection. The plugin refuses work that would exceed its limits and keeps the original text. Read `editor.line_ending(i)` when copying a line to preserve its exact separator.
 

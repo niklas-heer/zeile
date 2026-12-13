@@ -7606,3 +7606,47 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.list_
             .contains("other.rs")
     );
 }
+
+#[test]
+fn morrow_unicode_casing_keeps_selections_and_undo_across_byte_length_changes() {
+    use zeile_core::{SelectionRange, SelectionSet};
+    let mut c = Controller::new(ControllerOptions::isolated(test_dir("unicode-casing")));
+    c.set_keymap_preset(KeymapPreset::Helix);
+    let id = c.open_scratch("plain.txt", "İ 文 K\r\n", zeile_core::LanguageId::Plain);
+    let ranges = |a, b, d, e| {
+        SelectionSet::from_ranges(
+            vec![
+                SelectionRange::new(ByteOffset(a), ByteOffset(b)),
+                SelectionRange::new(ByteOffset(d), ByteOffset(e)),
+            ],
+            1,
+        )
+        .unwrap()
+    };
+    c.ws.set_selections(ranges(0, 2, 10, 7));
+    c.app_command("plugin-mode editing");
+    keys(&mut c, "l\u{1b}");
+    assert_eq!(text_of(&c, id), "i\u{307} 文 k\r\n", "{:?}", c.ws.status());
+    assert_eq!(c.ws.active_pane().selections, ranges(0, 3, 9, 8));
+    keys(&mut c, "u");
+    assert_eq!(text_of(&c, id), "İ 文 K\r\n");
+    assert_eq!(c.ws.active_pane().selections, ranges(0, 2, 10, 7));
+}
+
+#[test]
+fn morrow_toggle_case_handles_a_full_selection_of_repeated_unicode_letters() {
+    use zeile_core::{SelectionRange, SelectionSet};
+    let mut c = Controller::new(ControllerOptions::isolated(test_dir("unicode-budget")));
+    c.set_keymap_preset(KeymapPreset::Helix);
+    let source = "Ééßa".repeat(32 * 1024 / "Ééßa".len());
+    let id = c.open_scratch("plain.txt", &source, zeile_core::LanguageId::Plain);
+    let range = SelectionRange::new(ByteOffset(0), ByteOffset(source.len()));
+    c.ws.set_selections(SelectionSet::from_ranges(vec![range], 0).unwrap());
+    c.app_command("plugin-mode editing");
+    keys(&mut c, "t\u{1b}");
+    assert!(
+        text_of(&c, id) == "éÉSSA".repeat(32 * 1024 / "Ééßa".len()),
+        "{:?}",
+        c.ws.status()
+    );
+}

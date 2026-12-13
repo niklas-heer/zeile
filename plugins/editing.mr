@@ -1,6 +1,6 @@
 /// Editing: commands that act on every selection at once.
 ///
-/// Wrap selections in a pair, duplicate them, change their ASCII case, or sort the
+/// Wrap selections in a pair, duplicate them, change their case, or sort the
 /// selected lines and drop repeats. Run a command from the palette, bind it with
 /// `plugin_command:editing:NAME`, or enter the key layer with `:plugin-mode editing`.
 ///
@@ -11,7 +11,7 @@
 /// Offsets are UTF-8 bytes and come from `selections_json` and `line_start_byte`, so
 /// multi-byte text and CRLF files stay intact. Case changes and line sorting never touch
 /// a line ending. Duplicating lines preserves the original separators.
-/// Case changes cover ASCII letters only and leave every other character as it is.
+/// Unicode casing can change byte lengths. The new selections follow the converted text.
 import editor
 
 /// Host limit on edits in one batch.
@@ -226,24 +226,38 @@ pure fn wrap(info: editor.SelectionsInfo, open: String, close: String) -> Result
 }
 
 pure fn toggle_case(s: String) -> String {
-    s.chars().map(|c| {
-        let upper = c.to_ascii_upper()
-        if upper == c { c.to_ascii_lower() } else { upper }
-    }).join("")
+    // Toggling works one scalar at a time. Reuse Unicode lookups for repeated
+    // letters so a long line stays within the command's fuel budget.
+    let mut mapped: Map<String, String> = [:]
+    let mut out: List<String> = []
+    for c in s.chars() {
+        if c.byte_len() == 1 {
+            let upper = c.to_ascii_upper()
+            out.push(if upper == c { c.to_ascii_lower() } else { upper })
+        } else if let Some(value) = mapped.get(c) {
+            out.push(value)
+        } else {
+            let upper = c.to_uppercase()
+            let value = if upper == c { c.to_lowercase() } else { upper }
+            mapped.insert(c, value)
+            out.push(value)
+        }
+    }
+    out.join("")
 }
 
 pure fn recase(s: String, mode: String) -> String {
     if mode == "upper" {
-        s.to_ascii_upper()
+        s.to_uppercase()
     } else if mode == "lower" {
-        s.to_ascii_lower()
+        s.to_lowercase()
     } else {
         toggle_case(s)
     }
 }
 
-/// Change case line by line, so no edit ever spans a line ending. ASCII case keeps the
-/// byte length, so the selections stay where they are.
+/// Change case line by line, so no edit ever spans a line ending. Each edit refers to
+/// the original bytes. Only selection offsets include earlier size changes.
 fn change_case(info: editor.SelectionsInfo, mode: String) -> Result<Plan, String> uses [
     editor.line_count, editor.line_start_byte, editor.line_text,
 ] {
@@ -251,8 +265,9 @@ fn change_case(info: editor.SelectionsInfo, mode: String) -> Result<Plan, String
     let mut after: List<editor.SelectionSpec> = []
     let mut lines = 0
     let mut bytes = 0
+    let mut shift = 0
     for r in info.ranges {
-        after.push(editor.SelectionSpec(anchor: r.anchor, head: r.head))
+        let start = r.start + shift
         if r.end > r.start {
             let rows = rows_of(r)
             let mut i = rows.first
@@ -274,15 +289,17 @@ fn change_case(info: editor.SelectionsInfo, mode: String) -> Result<Plan, String
                     }
                     let next = recase(piece, mode)
                     if next != piece {
+                        shift = shift + next.byte_len() - piece.byte_len()
                         edits = add(edits, editor.TextEdit(start_byte: lo, end_byte: hi, insert: next))
                     }
                 }
                 i = i + 1
             }
         }
+        after.push(directed(r, start, r.end + shift))
     }
     if edits.is_empty() {
-        return Err("No ASCII letters to change in the selections")
+        return Err("No letters to change in the selections")
     }
     let verb = if mode == "upper" {
         "Uppercased "
@@ -827,7 +844,7 @@ pure fn crlf_start(i: Int) -> Int {
     }
 }
 
-test "uppercase edits per line, skips the CRLF and keeps non-ASCII text" {
+test "uppercase edits per line, skips the CRLF and expands sharp s" {
     mock editor.line_count = || 4
     mock editor.line_text = |i| crlf_text(i)
     mock editor.line_ending = |i| "\r\n"
@@ -836,7 +853,7 @@ test "uppercase edits per line, skips the CRLF and keeps non-ASCII text" {
     mock editor.selections_json = || sels([sel(0, 15)])
     mock editor.apply_edits = |json| {
         let b = batch_of(json)
-        assert_eq(b.edits, [edit(0, 11, "GRößE = 1"), edit(13, 15, "BE")])
+        assert_eq(b.edits, [edit(0, 11, "GRÖSSE = 1"), edit(13, 15, "BE")])
         assert_eq(b.selections, [at(0, 15)])
         true
     }
@@ -844,7 +861,7 @@ test "uppercase edits per line, skips the CRLF and keeps non-ASCII text" {
     assert_eq(status_after("case.upper"), "Uppercased 1 selection")
 }
 
-test "toggle case swaps each ASCII letter and keeps a backward selection" {
+test "toggle case swaps each letter and keeps a backward selection" {
     mock editor.line_count = || 4
     mock editor.line_text = |i| crlf_text(i)
     mock editor.line_ending = |i| "\r\n"
@@ -858,7 +875,22 @@ test "toggle case swaps each ASCII letter and keeps a backward selection" {
     }
     mock editor.set_status = |msg| true
     assert_eq(status_after("case.toggle"), "Toggled case of 1 selection")
-    assert_eq(toggle_case("Größe 1"), "gRößE 1")
+    assert_eq(toggle_case("Größe 1"), "gRÖSSE 1")
+}
+
+test "case changes rebase later cursors and preserve backward ranges" {
+    mock editor.line_count = || 1
+    mock editor.line_text = |i| Some("İ 文 K ΟΣ")
+    mock editor.line_start_byte = |i| 0
+    mock editor.selections_json = || sels([sel(0, 2), sel(3, 3), sel(10, 7), sel(11, 15)])
+    mock editor.apply_edits = |json| {
+        let b = batch_of(json)
+        assert_eq(b.edits, [edit(0, 2, "i̇"), edit(7, 10, "k"), edit(11, 15, "ος")])
+        assert_eq(b.selections, [at(0, 3), at(4, 4), at(9, 8), at(10, 14)])
+        true
+    }
+    mock editor.set_status = |msg| true
+    assert_eq(status_after("case.lower"), "Lowercased 4 selections")
 }
 
 test "lowercase with nothing to change does not write" {
@@ -869,7 +901,7 @@ test "lowercase with nothing to change does not write" {
     mock editor.selections_json = || sels([sel(13, 17)])
     mock editor.apply_edits = |json| never_written(json)
     mock editor.set_status = |msg| true
-    assert_eq(status_after("case.lower"), "No ASCII letters to change in the selections")
+    assert_eq(status_after("case.lower"), "No letters to change in the selections")
 }
 
 test "one bad selection refuses the whole case change" {

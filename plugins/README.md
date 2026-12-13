@@ -9,7 +9,7 @@ Rust handles native rendering, approvals and document transactions. Some built-i
 | File | Default key | What it shows | What it may change |
 | --- | --- | --- | --- |
 | [`buffers.mr`](buffers.mr) | `space b` | Searchable open files with previews | Which pane or buffer has focus |
-| [`editing.mr`](editing.mr) | `space i e` | Wrap, duplicate, change ASCII case and sort selected lines | Selections and text in one undo step |
+| [`editing.mr`](editing.mr) | `space i e` | Wrap, duplicate, change Unicode case and sort selected lines | Selections and text in one undo step |
 | [`outline.mr`](outline.mr) | `space o` | Symbols, headings, and tasks of the open file | The cursor |
 | [`diagnostics.mr`](diagnostics.mr) | `space d` | Errors and warnings, grouped by file | The cursor |
 | [`git_status.mr`](git_status.mr) | `space g` | Staged, unstaged, and untracked files with a diff preview | The git index and commits |
