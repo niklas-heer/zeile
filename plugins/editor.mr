@@ -1301,6 +1301,33 @@ pub pure fn list_panel(layout: String, nodes: List<UiNode>) -> UiDocument {
     UiDocument(roots, nodes, layout)
 }
 
+// ---------------------------------------------------------------------------------------
+// Plugin storage (capabilities: ReadStorage, WriteStorage). Appended so ABI v1 stays
+// backward-compatible.
+//
+// Each plugin gets its own small key-value store per workspace, kept privately under the
+// Zeile data folder. A plugin can never read or change another plugin's store or another
+// workspace's store. Keys are 1 to 128 bytes of ASCII letters, digits, `.`, `_`, `-`, `:`
+// and `/`; values are UTF-8 text up to 64 KiB (encode structured data as JSON). Writes are
+// transactional like every other write: the host commits a run's storage writes together,
+// in call order, only after the run finishes cleanly, and refuses them all when the result
+// would exceed the store's limits (256 keys, 1 MiB). Within a run, `storage_get` already
+// sees the run's own queued writes. Drafts previewed in the Inspector never touch storage.
+// ---------------------------------------------------------------------------------------
+
+/// The value saved under `key` for this plugin and workspace, or `None` when nothing is
+/// saved, the key is invalid, or the host keeps no storage (for example in a preview).
+pub extern fn storage_get(key: String) -> Option<String>
+
+/// Save `value` under `key`, replacing any earlier value. Answers `false` for an invalid
+/// key, a value over 64 KiB, too many storage writes in one run (32 by default), or in
+/// `view`.
+pub extern fn storage_set(key: String, value: String) -> Bool
+
+/// Delete the value saved under `key`. Answers `true` even when nothing was saved, and
+/// `false` for an invalid key, too many storage writes in one run, or in `view`.
+pub extern fn storage_remove(key: String) -> Bool
+
 
 // ---------------------------------------------------------------------------------------
 // Plugin contract (checked by `morrow bindgen`; emits no code)

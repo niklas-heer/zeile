@@ -2190,8 +2190,36 @@ fn cli_env(dir: &Path) -> crate::cli::CliEnv {
         plugins_dir: Some(config.join("plugins")),
         themes_dir: Some(config.join("themes")),
         stats_path: Some(dir.join("data").join("stats.db")),
+        storage_dir: Some(dir.join("data/plugin-storage")),
         system: false,
     }
+}
+
+#[test]
+fn cli_storage_lists_sizes_without_values_and_clears_one_store() {
+    let dir = test_dir("storage-cli");
+    let env = cli_env(&dir);
+    let store = |name| {
+        crate::plugin_storage::PluginStore::new(env.storage_dir.as_ref().unwrap(), &dir, name)
+            .unwrap()
+    };
+    let write = zeile_plugin_host::QueuedWrite::StorageSet {
+        key: "goal".into(),
+        value: "private".into(),
+    };
+    for name in ["pulse", "other"] {
+        store(name).commit(std::slice::from_ref(&write)).unwrap();
+    }
+    let (code, out, _) = cli(&env, &["plugin", "storage", "pulse", "--json"]);
+    assert_eq!(code, 0);
+    assert!(!out.contains("private"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()["keys"]["goal"],
+        7
+    );
+    assert_eq!(cli(&env, &["plugin", "storage", "pulse", "clear"]).0, 0);
+    assert!(!store("pulse").path.exists());
+    assert_eq!(store("other").load().unwrap()["goal"], "private");
 }
 
 fn cli(env: &crate::cli::CliEnv, args: &[&str]) -> (i32, String, String) {

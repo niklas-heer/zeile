@@ -29,9 +29,15 @@ Commands (headless, no display needed; add --json for machine-readable output):
   init theme NAME [--dir D]    scaffold a Morrow theme project (default ./NAME)
   init config [--force]        write the default config.mr to ~/.config/zeile/
   plugin list                  built-in, installed, and enabled plugins and themes
+  plugin catalog [PATH] [--query Q] [--kind plugin|theme]
+                               discover and search local projects and portable bundles
+  plugin pack [PATH] [--out FILE | --dir D] [--force]
+                               validate and pack a project into a portable bundle
   plugin check NAME            compile a plugin and inspect its capabilities
   plugin test NAME             check a plugin and run its tests with mocked host calls
-  plugin install REPO          install from owner/repo, an https:// URL, or a local dir
+  plugin install REPO          install from owner/repo, an https:// URL, a local dir, or a bundle
+  plugin storage NAME          list saved keys and sizes for this project
+  plugin storage NAME clear    remove just that plugin's saved data here
   plugin remove NAME           remove an installed plugin or theme
   plugin explore NAME [--export FN]
                                symbolic branch coverage of a pure export (default init);
@@ -54,6 +60,7 @@ pub(crate) struct CliEnv {
     pub(crate) plugins_dir: Option<PathBuf>,
     pub(crate) themes_dir: Option<PathBuf>,
     pub(crate) stats_path: Option<PathBuf>,
+    pub(crate) storage_dir: Option<PathBuf>,
     /// Read the machine: Omarchy, `repot`, and tools on `PATH`.
     pub(crate) system: bool,
 }
@@ -81,6 +88,9 @@ impl CliEnv {
             plugins_dir: crate::session::user_plugin_dir(),
             themes_dir: zeile_plugin_host::default_themes_dir(),
             stats_path: zeile_services::default_stats_path(),
+            storage_dir: crate::plugin_storage::storage_root(
+                crate::session::default_session_path(Path::new(".")).as_deref(),
+            ),
             system: true,
         }
     }
@@ -119,6 +129,12 @@ struct Args {
     json: bool,
     force: bool,
     dir: Option<PathBuf>,
+    /// `--out FILE` / `-o FILE` for `plugin pack`.
+    out: Option<PathBuf>,
+    /// `--query TEXT` / `-q TEXT` for `plugin catalog`.
+    query: Option<String>,
+    /// `--kind plugin|theme` for `plugin catalog`.
+    kind: Option<String>,
     /// `--export FN` for `plugin explore`.
     export: Option<String>,
 }
@@ -129,6 +145,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         json: false,
         force: false,
         dir: None,
+        out: None,
+        query: None,
+        kind: None,
         export: None,
     };
     let mut it = args.iter();
@@ -141,6 +160,21 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 parsed.dir = Some(PathBuf::from(d));
             }
             s if s.starts_with("--dir=") => parsed.dir = Some(PathBuf::from(&s[6..])),
+            "--out" | "-o" => {
+                let o = it.next().ok_or("--out needs a file path")?;
+                parsed.out = Some(PathBuf::from(o));
+            }
+            s if s.starts_with("--out=") => parsed.out = Some(PathBuf::from(&s[6..])),
+            "--query" | "-q" => {
+                let q = it.next().ok_or("--query needs search text")?;
+                parsed.query = Some(q.clone());
+            }
+            s if s.starts_with("--query=") => parsed.query = Some(s[8..].to_owned()),
+            "--kind" => {
+                let k = it.next().ok_or("--kind needs plugin or theme")?;
+                parsed.kind = Some(k.clone());
+            }
+            s if s.starts_with("--kind=") => parsed.kind = Some(s[7..].to_owned()),
             "--export" => {
                 let e = it.next().ok_or("--export needs a function name")?;
                 parsed.export = Some(e.clone());
@@ -174,6 +208,31 @@ pub(crate) fn run_with(
         ["init", "theme", name] => init_project(env, &a, name, true),
         ["init", "config"] => init_config(env, &a),
         ["plugin", "list"] | ["plugin"] | ["plugins"] => Ok(plugin_list(env, &a)),
+        ["plugin", "storage", name] => plugin_storage(env, name, false),
+        ["plugin", "storage", name, "clear"] => plugin_storage(env, name, true),
+        ["plugin", "catalog"] => {
+            crate::plugin_catalog::plugin_catalog(env, None, a.query.as_deref(), a.kind.as_deref())
+        }
+        ["plugin", "catalog", path] => crate::plugin_catalog::plugin_catalog(
+            env,
+            Some(path),
+            a.query.as_deref(),
+            a.kind.as_deref(),
+        ),
+        ["plugin", "pack"] => crate::plugin_catalog::plugin_pack(
+            env,
+            None,
+            a.out.as_deref(),
+            a.dir.as_deref(),
+            a.force,
+        ),
+        ["plugin", "pack", path] => crate::plugin_catalog::plugin_pack(
+            env,
+            Some(path),
+            a.out.as_deref(),
+            a.dir.as_deref(),
+            a.force,
+        ),
         ["plugin", "install", spec] => plugin_install(env, &a, spec),
         ["plugin", "remove", name] => plugin_remove(env, &a, name),
         ["plugin", "check", name] => plugin_check(env, name, false),
@@ -224,14 +283,14 @@ pub(crate) fn run_with(
 }
 
 /// What a successful command prints, in both formats.
-struct Report {
-    json: Value,
-    text: String,
-    code: i32,
+pub(crate) struct Report {
+    pub(crate) json: Value,
+    pub(crate) text: String,
+    pub(crate) code: i32,
 }
 
 impl Report {
-    fn ok(json: Value, text: String) -> Self {
+    pub(crate) fn ok(json: Value, text: String) -> Self {
         Self {
             json,
             text,
@@ -240,7 +299,7 @@ impl Report {
     }
 }
 
-enum Failure {
+pub(crate) enum Failure {
     Usage(String),
     Failed(String),
 }
@@ -251,7 +310,7 @@ impl From<String> for Failure {
     }
 }
 
-fn resolve(env: &CliEnv, p: &Path) -> PathBuf {
+pub(crate) fn resolve(env: &CliEnv, p: &Path) -> PathBuf {
     if p.is_absolute() {
         p.to_path_buf()
     } else {
@@ -375,6 +434,39 @@ fn plugin_list(env: &CliEnv, _a: &Args) -> Report {
     )
 }
 
+fn plugin_storage(env: &CliEnv, name: &str, clear: bool) -> Result<Report, Failure> {
+    use crate::plugin_storage::PluginStore;
+    use std::fmt::Write as _;
+    if !zeile_protocol::is_valid_plugin_name(name) {
+        return Err(Failure::Usage("expected a plugin name".into()));
+    }
+    let store = env
+        .storage_dir
+        .as_deref()
+        .and_then(|dir| PluginStore::new(dir, &env.cwd, name))
+        .ok_or_else(|| Failure::Failed("no plugin storage directory for this project".into()))?;
+    if clear {
+        store.clear()?;
+    }
+    let entries = store.load()?;
+    let sizes: std::collections::BTreeMap<_, _> = entries
+        .iter()
+        .map(|(key, value)| (key, value.len()))
+        .collect();
+    let mut text = if clear {
+        format!("Cleared {name} storage for this project.\n")
+    } else {
+        format!("{name} · {} saved keys in this project\n", entries.len())
+    };
+    for (key, size) in &sizes {
+        let _ = writeln!(text, "  {key}  {size} bytes");
+    }
+    Ok(Report::ok(
+        json!({"plugin":name, "cleared":clear, "keys":sizes}),
+        text,
+    ))
+}
+
 fn plugin_dirs(env: &CliEnv) -> Result<(PathBuf, PathBuf), Failure> {
     match (&env.plugins_dir, &env.themes_dir) {
         (Some(p), Some(t)) => Ok((p.clone(), t.clone())),
@@ -386,13 +478,16 @@ fn plugin_dirs(env: &CliEnv) -> Result<(PathBuf, PathBuf), Failure> {
 
 fn plugin_install(env: &CliEnv, _a: &Args, spec: &str) -> Result<Report, Failure> {
     let (plugins, themes) = plugin_dirs(env)?;
-    // `./dir`, `../dir`, and a bare existing directory name are local checkouts relative
-    // to the caller; anything else (`owner/repo`, URLs) goes to the spec parser as is.
+    // `./dir`, `../dir`, a bare existing local path, or a relative bundle file resolve
+    // against the caller's cwd; anything else (`owner/repo`, URLs) goes to the spec
+    // parser as is.
+    let candidate = env.cwd.join(spec);
     let local = spec.starts_with("./")
         || spec.starts_with("../")
-        || (!spec.contains('/') && env.cwd.join(spec).is_dir());
+        || (!spec.contains('/') && (candidate.is_dir() || candidate.is_file()))
+        || (zeile_services::is_bundle_file_name(spec) && candidate.is_file());
     let spec = if local {
-        env.cwd.join(spec).display().to_string()
+        candidate.display().to_string()
     } else {
         spec.to_owned()
     };

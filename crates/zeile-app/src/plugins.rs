@@ -246,6 +246,7 @@ impl Controller {
     /// the provider. No dependency on a particular plugin name or state schema.
     pub(crate) fn plugin_snapshot(&self, name: &str) -> HostSnapshot {
         let mut snap = self.snapshot();
+        self.fill_storage_snapshot(name, &mut snap);
         if !self.reads_directories(name) {
             return snap;
         }
@@ -710,6 +711,7 @@ impl Controller {
             self.push_toast(toast);
         }
         let mut batches: Vec<(BufferId, Vec<Edit>)> = Vec::new();
+        let mut storage = Vec::new();
         let mut rest = Vec::new();
         for write in result.writes {
             match write {
@@ -726,12 +728,15 @@ impl Controller {
                         None => batches.push((id, vec![edit])),
                     }
                 }
+                // `editor.storage_*`: committed together, all or nothing.
+                write if write.is_storage() => storage.push(write),
                 other => rest.push(other),
             }
         }
         if !batches.is_empty() {
             self.apply_edit_batches(plugin, batches, snap_rev);
         }
+        self.commit_plugin_storage(plugin, storage);
         for write in rest {
             self.apply_write(plugin, write, queue);
         }
@@ -883,6 +888,8 @@ impl Controller {
             | QueuedWrite::SplitPane { .. }
             | QueuedWrite::FocusPane { .. }
             | QueuedWrite::ShowBuffer { .. }) => self.apply_editing_write(plugin, write),
+            // Committed as one batch by `apply_result` (`plugin_storage.rs`).
+            QueuedWrite::StorageSet { .. } | QueuedWrite::StorageRemove { .. } => {}
         }
     }
 }

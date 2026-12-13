@@ -317,7 +317,7 @@ fn capability_table_covers_every_interface_extern() {
         .collect();
     let described: BTreeSet<String> = EDITOR_EXTERNS.iter().map(|c| c.name.to_owned()).collect();
     assert_eq!(declared, described);
-    assert_eq!(declared.len(), 51);
+    assert_eq!(declared.len(), 54);
 }
 
 #[test]
@@ -946,6 +946,7 @@ fn every_capability_kind_has_an_extern_and_new_kinds_split_reads_from_writes() {
         CapabilityKind::ReadAgent,
         CapabilityKind::ReadStats,
         CapabilityKind::ReadForge,
+        CapabilityKind::ReadStorage,
     ] {
         assert!(!read.is_write(), "{read:?}");
     }
@@ -955,6 +956,7 @@ fn every_capability_kind_has_an_extern_and_new_kinds_split_reads_from_writes() {
         CapabilityKind::Agent,
         CapabilityKind::ManagePlugins,
         CapabilityKind::WriteForge,
+        CapabilityKind::WriteStorage,
     ] {
         assert!(write.is_write(), "{write:?}");
     }
@@ -1583,4 +1585,67 @@ test "the same extern accepts typed selections" {
         BTreeSet::from(["editor.set_selections".into()])
     );
     assert_eq!(run_morrow_tests("typed", &module), 3);
+}
+
+#[test]
+fn storage_externs_are_appended_last_and_split_reads_from_writes() {
+    // ABI v1 stays backward-compatible: the storage externs come after every extern that
+    // was there before, in this order.
+    let declared: Vec<&str> = EDITOR_INTERFACE_MR
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("pub extern fn "))
+        .map(|rest| rest.split('(').next().unwrap_or_default())
+        .collect();
+    assert_eq!(declared[50], "line_ending");
+    assert_eq!(
+        declared[51..],
+        ["storage_get", "storage_set", "storage_remove"]
+    );
+    let signatures: Vec<&str> = EDITOR_INTERFACE_MR
+        .lines()
+        .filter(|l| l.starts_with("pub extern fn storage_"))
+        .collect();
+    assert_eq!(
+        signatures,
+        [
+            "pub extern fn storage_get(key: String) -> Option<String>",
+            "pub extern fn storage_set(key: String, value: String) -> Bool",
+            "pub extern fn storage_remove(key: String) -> Bool",
+        ]
+    );
+    let kind = |name: &str| EDITOR_EXTERNS.iter().find(|c| c.name == name).unwrap().kind;
+    assert_eq!(kind("editor.storage_get"), CapabilityKind::ReadStorage);
+    assert_eq!(kind("editor.storage_set"), CapabilityKind::WriteStorage);
+    assert_eq!(kind("editor.storage_remove"), CapabilityKind::WriteStorage);
+
+    // A view may read storage; a plugin that starts saving data must be approved again.
+    let source = r#"
+import editor
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [editor.storage_set] {
+    let _ = editor.storage_set("k", "v")
+    state
+}
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.storage_get] {
+    editor.PluginView(title: editor.storage_get("k").unwrap_or(""))
+}
+"#;
+    let module = compile_plugin(source, false).expect("compiles");
+    let view = CapabilitySummary::from_reaches(reaches(&module, "view"));
+    assert_eq!(view.kinds, BTreeSet::from([CapabilityKind::ReadStorage]));
+    let all = CapabilitySummary::from_reaches(
+        ["init", "update", "view"]
+            .into_iter()
+            .flat_map(|export| reaches(&module, export)),
+    );
+    assert!(all.unknown.is_empty());
+    assert_eq!(
+        all.added_since(&view),
+        BTreeSet::from(["editor.storage_set".to_owned()])
+    );
+    assert!(
+        all.describe()
+            .join("\n")
+            .contains("Save data: can save values for this project (editor.storage_set)")
+    );
 }

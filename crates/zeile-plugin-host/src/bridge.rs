@@ -230,7 +230,42 @@ pub trait HostDataProvider {
     fn workspace_json(&self) -> Cow<'_, str> {
         Cow::Borrowed(EMPTY_WORKSPACE_LAYOUT_JSON)
     }
+    /// The value the running plugin saved under `key` for this workspace
+    /// (`editor.storage_get`), or `None`. Defaults to `None`: no storage.
+    ///
+    /// `key` already passed [`is_valid_storage_key`]. The broker answers from the run's own
+    /// queued `storage_set` and `storage_remove` writes first, so implementations only
+    /// describe what was committed before the run started.
+    fn storage_get(&self, _key: &str) -> Option<String> {
+        None
+    }
 }
+
+/// Longest `editor.storage_*` key in bytes.
+pub const MAX_STORAGE_KEY_BYTES: usize = 128;
+/// Longest `editor.storage_set` value in bytes.
+pub const MAX_STORAGE_VALUE_BYTES: usize = 64 * 1024;
+/// Most keys one plugin may keep per workspace.
+pub const MAX_STORAGE_KEYS: usize = 256;
+/// Most bytes (keys plus values) one plugin may keep per workspace.
+pub const MAX_STORAGE_BYTES: usize = 1024 * 1024;
+
+/// Whether `key` may name a storage entry: 1 to [`MAX_STORAGE_KEY_BYTES`] bytes of ASCII
+/// letters, digits, `.`, `_`, `-`, `:`, and `/`.
+///
+/// Keys never become file names (a plugin's whole store is one file), so this is about
+/// keeping stores inspectable and bounded, not about path safety.
+pub fn is_valid_storage_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_STORAGE_KEY_BYTES
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/'))
+}
+
+/// Optional host callback answering `editor.storage_get` for committed values. The
+/// callback receives keys that passed [`is_valid_storage_key`].
+pub type StorageReader = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// `editor.list_dir(path)` answer for an unknown, refused, or empty directory.
 pub const EMPTY_DIR_LISTING_JSON: &str = "[]";
@@ -481,6 +516,11 @@ pub struct HostSnapshot {
     pub selections_json: String,
     /// JSON `WorkspaceLayout` for `editor.workspace_json`.
     pub workspace_json: String,
+    /// Committed `key -> value` entries for `editor.storage_get` (fixtures and tests).
+    pub storage: BTreeMap<String, String>,
+    /// Live runs may read committed storage lazily. Drafts and fixtures have none, so
+    /// they never read the disk.
+    pub storage_reader: Option<StorageReader>,
 }
 
 impl HostSnapshot {
@@ -513,6 +553,8 @@ impl HostSnapshot {
             buffer_revision: 0,
             selections_json: String::new(),
             workspace_json: EMPTY_WORKSPACE_LAYOUT_JSON.to_owned(),
+            storage: BTreeMap::new(),
+            storage_reader: None,
         }
     }
 
@@ -560,6 +602,8 @@ impl fmt::Debug for HostSnapshot {
             .field("buffer_revision", &self.buffer_revision)
             .field("selections_bytes", &self.selections_json.len())
             .field("workspace_bytes", &self.workspace_json.len())
+            .field("storage_keys", &self.storage.len())
+            .field("storage_reader", &self.storage_reader.is_some())
             .field(
                 "forge_details",
                 &self.forge_details.keys().collect::<Vec<_>>(),
@@ -682,6 +726,13 @@ impl HostDataProvider for HostSnapshot {
     fn workspace_json(&self) -> Cow<'_, str> {
         Cow::Borrowed(&self.workspace_json)
     }
+
+    fn storage_get(&self, key: &str) -> Option<String> {
+        self.storage
+            .get(key)
+            .cloned()
+            .or_else(|| self.storage_reader.as_ref().and_then(|read| read(key)))
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -787,6 +838,16 @@ pub enum QueuedWrite {
     ShowBuffer {
         buffer_id: i64,
     },
+    /// Save `value` under `key` in the plugin's private storage for this workspace
+    /// (`editor.storage_set`). `key` passed [`is_valid_storage_key`].
+    StorageSet {
+        key: String,
+        value: String,
+    },
+    /// Delete `key` from the plugin's private storage (`editor.storage_remove`).
+    StorageRemove {
+        key: String,
+    },
 }
 
 /// Actions `editor.agent_control` accepts.
@@ -823,6 +884,8 @@ impl QueuedWrite {
             Self::SplitPane { .. } => "editor.split_pane",
             Self::FocusPane { .. } => "editor.focus_pane",
             Self::ShowBuffer { .. } => "editor.show_buffer",
+            Self::StorageSet { .. } => "editor.storage_set",
+            Self::StorageRemove { .. } => "editor.storage_remove",
         }
     }
 
@@ -837,6 +900,11 @@ impl QueuedWrite {
             self,
             Self::SplitPane { .. } | Self::FocusPane { .. } | Self::ShowBuffer { .. }
         )
+    }
+
+    /// Whether this write changes the plugin's private storage.
+    pub const fn is_storage(&self) -> bool {
+        matches!(self, Self::StorageSet { .. } | Self::StorageRemove { .. })
     }
 
     /// Whether this write runs the forge's command-line tool (`gh`, `glab`).
@@ -978,6 +1046,14 @@ pub enum PolicyViolation {
         extern_name: String,
         id: i64,
     },
+    /// A storage key outside [`is_valid_storage_key`].
+    InvalidStorageKey {
+        extern_name: String,
+    },
+    /// One run queued more storage writes than the policy allows.
+    TooManyStorageWrites {
+        limit: usize,
+    },
 }
 
 impl fmt::Display for PolicyViolation {
@@ -1079,6 +1155,13 @@ impl fmt::Display for PolicyViolation {
             }
             Self::UnknownSplitAxis(axis) => write!(f, "unknown split axis `{axis}`"),
             Self::InvalidId { extern_name, id } => write!(f, "{extern_name}: invalid id {id}"),
+            Self::InvalidStorageKey { extern_name } => write!(
+                f,
+                "{extern_name}: storage keys are 1 to {MAX_STORAGE_KEY_BYTES} bytes of letters, digits, `.`, `_`, `-`, `:`, or `/`"
+            ),
+            Self::TooManyStorageWrites { limit } => {
+                write!(f, "more than {limit} storage writes in one call")
+            }
         }
     }
 }
@@ -1169,6 +1252,9 @@ pub struct PluginBrokerPolicy {
     /// Maximum pane changes (`split_pane`, `focus_pane`, `show_buffer`) queued by one run.
     #[serde(default = "default_max_layout_writes")]
     pub max_layout_writes_per_call: usize,
+    /// Maximum storage writes (`storage_set`, `storage_remove`) queued by one run.
+    #[serde(default = "default_max_storage_writes")]
+    pub max_storage_writes_per_call: usize,
 }
 
 const fn default_max_toasts() -> usize {
@@ -1191,6 +1277,10 @@ const fn default_max_layout_writes() -> usize {
     8
 }
 
+const fn default_max_storage_writes() -> usize {
+    32
+}
+
 impl Default for PluginBrokerPolicy {
     fn default() -> Self {
         Self {
@@ -1207,6 +1297,7 @@ impl Default for PluginBrokerPolicy {
             max_forge_writes_per_call: default_max_forge_writes(),
             max_selections: default_max_selections(),
             max_layout_writes_per_call: default_max_layout_writes(),
+            max_storage_writes_per_call: default_max_storage_writes(),
         }
     }
 }
@@ -1611,6 +1702,14 @@ impl PluginBrokerPolicy {
                 extern_name: name.to_owned(),
             });
         }
+        if write.is_storage() {
+            let storage_writes = queued.iter().filter(|w| w.is_storage()).count();
+            if storage_writes >= self.max_storage_writes_per_call {
+                return Err(PolicyViolation::TooManyStorageWrites {
+                    limit: self.max_storage_writes_per_call,
+                });
+            }
+        }
         if write.is_forge() {
             let forge_writes = queued.iter().filter(|w| w.is_forge()).count();
             if forge_writes >= self.max_forge_writes_per_call {
@@ -1778,8 +1877,29 @@ impl PluginBrokerPolicy {
                     });
                 }
             }
+            QueuedWrite::StorageSet { key, value } => {
+                Self::check_storage_key(name, key)?;
+                if value.len() > MAX_STORAGE_VALUE_BYTES {
+                    return Err(PolicyViolation::ArgumentTooLong {
+                        extern_name: name.to_owned(),
+                        bytes: value.len(),
+                        limit: MAX_STORAGE_VALUE_BYTES,
+                    });
+                }
+            }
+            QueuedWrite::StorageRemove { key } => Self::check_storage_key(name, key)?,
         }
         Ok(write)
+    }
+
+    fn check_storage_key(extern_name: &str, key: &str) -> Result<(), PolicyViolation> {
+        if is_valid_storage_key(key) {
+            Ok(())
+        } else {
+            Err(PolicyViolation::InvalidStorageKey {
+                extern_name: extern_name.to_owned(),
+            })
+        }
     }
 }
 
@@ -1901,6 +2021,10 @@ impl<'a> Broker<'a> {
                 text(s.stats_json(stats_period(&period)))
             }
             "editor.plugins_registry_json" => text(s.plugins_registry_json()),
+            "editor.storage_get" => {
+                let key: String = arg(name, args, 0)?;
+                self.storage_get(&key).to_host_value()
+            }
             "editor.list_dir" => {
                 let path: String = arg(name, args, 0)?;
                 HostValue::String(self.list_dir(name, &path))
@@ -1962,6 +2086,24 @@ impl<'a> Broker<'a> {
         };
         self.dir_listings += 1;
         self.snap.list_dir(&dir)
+    }
+
+    /// Answer `editor.storage_get`: the run's own latest queued write to `key` wins over
+    /// the committed value, so a run reads what it wrote. An invalid key answers `None`.
+    fn storage_get(&self, key: &str) -> Option<String> {
+        if !is_valid_storage_key(key) {
+            return None;
+        }
+        for write in self.writes.iter().rev() {
+            match write {
+                QueuedWrite::StorageSet { key: k, value } if k == key => {
+                    return Some(value.clone());
+                }
+                QueuedWrite::StorageRemove { key: k } if k == key => return None,
+                _ => {}
+            }
+        }
+        self.snap.storage_get(key)
     }
 
     /// Answer `editor.notify`: collect the toast when the export may write and the toast
@@ -2095,6 +2237,11 @@ fn decode_write(
         "editor.show_buffer" => QueuedWrite::ShowBuffer {
             buffer_id: arg(name, args, 0)?,
         },
+        "editor.storage_set" => QueuedWrite::StorageSet {
+            key: string(0)?,
+            value: string(1)?,
+        },
+        "editor.storage_remove" => QueuedWrite::StorageRemove { key: string(0)? },
         other => return Err(HostError::new(format!("unknown host call `{other}`"))),
     };
     Ok(Ok(write))
@@ -3093,6 +3240,73 @@ mod tests {
                     .unwrap(),
                 text(Cow::Borrowed(ending))
             );
+        }
+    }
+
+    #[test]
+    fn storage_reads_see_the_run_and_writes_are_bounded() {
+        let s = |v: &str| HostValue::String(v.to_owned());
+        let get =
+            |b: &mut Broker<'_>, key: &str| b.answer("editor.storage_get", &[s(key)]).unwrap();
+        let mut snap = HostSnapshot::default();
+        snap.storage.insert("kept".into(), "old".into());
+        let policy = PluginBrokerPolicy {
+            max_storage_writes_per_call: 3,
+            ..policy()
+        };
+
+        // Without storage every read answers `None`; invalid keys never reach the host.
+        let mut b = Broker::new(&snap, &policy, WriteAccess::Transactional);
+        assert_eq!(get(&mut b, "kept"), Some("old".to_owned()).to_host_value());
+        assert_eq!(get(&mut b, "missing"), None::<String>.to_host_value());
+        assert_eq!(get(&mut b, "../kept"), None::<String>.to_host_value());
+
+        // A run reads its own queued writes, latest first.
+        let set = |b: &mut Broker<'_>, k: &str, v: &str| {
+            b.answer("editor.storage_set", &[s(k), s(v)]).unwrap() == HostValue::Bool(true)
+        };
+        assert!(set(&mut b, "kept", "new"));
+        assert_eq!(get(&mut b, "kept"), Some("new".to_owned()).to_host_value());
+        assert_eq!(
+            b.answer("editor.storage_remove", &[s("kept")]).unwrap(),
+            HostValue::Bool(true)
+        );
+        assert_eq!(get(&mut b, "kept"), None::<String>.to_host_value());
+        // Invalid keys, oversized values, and a fourth write are refused, not trapped.
+        assert!(!set(&mut b, "has space", "v"));
+        assert!(matches!(
+            b.rejected.last(),
+            Some(PolicyViolation::InvalidStorageKey { .. })
+        ));
+        assert!(!set(&mut b, &"k".repeat(MAX_STORAGE_KEY_BYTES + 1), "v"));
+        assert!(!set(
+            &mut b,
+            "big",
+            &"x".repeat(MAX_STORAGE_VALUE_BYTES + 1)
+        ));
+        assert!(matches!(
+            b.rejected.last(),
+            Some(PolicyViolation::ArgumentTooLong { .. })
+        ));
+        assert!(set(&mut b, "third", "ok"));
+        assert!(!set(&mut b, "fourth", "no"));
+        assert_eq!(
+            b.rejected.last(),
+            Some(&PolicyViolation::TooManyStorageWrites { limit: 3 })
+        );
+        assert_eq!(b.writes.len(), 3);
+        assert!(b.writes.iter().all(QueuedWrite::is_storage));
+
+        // `view` may read storage but never write it.
+        let mut v = Broker::new(&snap, &policy, WriteAccess::Denied);
+        assert_eq!(get(&mut v, "kept"), Some("old".to_owned()).to_host_value());
+        assert!(!set(&mut v, "kept", "new"));
+        assert!(v.writes.is_empty());
+
+        // Keys stay inspectable.
+        assert!(is_valid_storage_key("todo/items:v1.json-x_y"));
+        for bad in ["", "a b", "naïve", "tab\t", "nul\0"] {
+            assert!(!is_valid_storage_key(bad), "{bad:?}");
         }
     }
 }

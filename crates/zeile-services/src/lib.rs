@@ -129,10 +129,15 @@ pub use org::{
     org_agenda_to_json, scan_org_agenda, scan_org_text,
 };
 pub use plugin_manager::{
-    InstalledExtension, MANIFEST_FILE, PLUGIN_TEMPLATE, PluginManifest, RESERVED_BUILTIN_NAMES,
-    THEME_TEMPLATE, install_extension_from_git, installed_plugin_entry, is_reserved_builtin_name,
-    list_installed_extensions, normalize_repo_spec, parse_plugin_manifest, remove_extension,
-    scaffold_plugin_project, scaffold_theme_project, update_extension_from_git, validate_name,
+    BUNDLE_EXTENSION, BUNDLE_FORMAT, BUNDLE_FORMAT_VERSION, BundleFile, CatalogEntry,
+    CatalogEntryFormat, CatalogScanResult, CatalogWarning, InstalledExtension, MANIFEST_FILE,
+    PLUGIN_TEMPLATE, PackOptions, PackedBundle, PluginBundle, PluginManifest,
+    RESERVED_BUILTIN_NAMES, THEME_TEMPLATE, default_bundle_filename, discover_local_catalog,
+    inspect_project_source, install_extension_from_git, installed_plugin_entry,
+    is_bundle_file_name, is_reserved_builtin_name, list_installed_extensions, normalize_repo_spec,
+    pack_extension, parse_and_verify_bundle, parse_plugin_manifest, read_and_verify_bundle,
+    remove_extension, scaffold_plugin_project, scaffold_theme_project, sha256_hex,
+    update_extension_from_git, validate_name,
 };
 pub use projects::{
     MAX_PROJECTS, ProjectInfo, discover_projects, discover_projects_with, find_git_dir,

@@ -46,20 +46,26 @@ pub enum CapabilityKind {
     ReadForge,
     /// Create, review, approve, or merge pull / merge requests via `gh`/`glab`.
     WriteForge,
+    /// Read values this plugin saved in its own private storage for this workspace.
+    ReadStorage,
+    /// Save or remove values in this plugin's own private storage for this workspace.
+    WriteStorage,
 }
 
 impl CapabilityKind {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::ReadBuffer,
         Self::ReadWorkspaceMetadata,
         Self::ReadTerminal,
         Self::ReadAgent,
         Self::ReadStats,
         Self::ReadForge,
+        Self::ReadStorage,
         Self::Navigate,
         Self::EditBuffer,
         Self::GitMutate,
         Self::WriteForge,
+        Self::WriteStorage,
         Self::AsyncWork,
         Self::Terminal,
         Self::Projects,
@@ -80,6 +86,7 @@ impl CapabilityKind {
                 | Self::Agent
                 | Self::ManagePlugins
                 | Self::WriteForge
+                | Self::WriteStorage
         )
     }
 
@@ -101,6 +108,8 @@ impl CapabilityKind {
             Self::ManagePlugins => "Manage plugins",
             Self::ReadForge => "Read pull and merge requests",
             Self::WriteForge => "Change pull and merge requests",
+            Self::ReadStorage => "Read its saved data",
+            Self::WriteStorage => "Save data",
         }
     }
 
@@ -145,6 +154,12 @@ impl CapabilityKind {
             }
             Self::WriteForge => {
                 "Can open pull and merge requests and review them (approve, request changes, or comment) through the gh or glab command-line tool, as the account you are signed in with."
+            }
+            Self::ReadStorage => {
+                "Can read small values it saved earlier for this project. It cannot see other plugins' data or other projects' data."
+            }
+            Self::WriteStorage => {
+                "Can save and delete small values for this project in its own private storage under your Zeile data folder, up to a fixed size limit."
             }
         }
     }
@@ -430,6 +445,21 @@ pub const EDITOR_EXTERNS: &[ExternCapability] = &[
         "editor.line_ending",
         CapabilityKind::ReadBuffer,
         "read the exact line breaks",
+    ),
+    ext(
+        "editor.storage_get",
+        CapabilityKind::ReadStorage,
+        "read values it saved for this project",
+    ),
+    ext(
+        "editor.storage_set",
+        CapabilityKind::WriteStorage,
+        "save values for this project",
+    ),
+    ext(
+        "editor.storage_remove",
+        CapabilityKind::WriteStorage,
+        "delete values it saved for this project",
     ),
 ];
 
