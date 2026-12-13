@@ -87,6 +87,7 @@ scene_slots!(
     12 => scene_12, 13 => scene_13, 14 => scene_14, 15 => scene_15,
     16 => scene_16, 17 => scene_17, 18 => scene_18, 19 => scene_19,
     20 => scene_20, 21 => scene_21, 22 => scene_22, 23 => scene_23, 24 => scene_24,
+    25 => scene_25, 26 => scene_26, 27 => scene_27, 28 => scene_28,
 );
 
 fn apply_scene_slot(s: &mut UiState, idx: usize) {

@@ -343,6 +343,13 @@ pub enum IslandKind {
         start_line: usize,
         end_line: usize,
     },
+    /// An approved Morrow panel anchored to an inclusive source range.
+    PluginBlock {
+        plugin: String,
+        id: String,
+        start_line: usize,
+        end_line: usize,
+    },
     /// Folded lines collapsed into one placeholder row.
     FoldPlaceholder {
         hidden_lines: usize,
@@ -372,6 +379,11 @@ impl IslandKind {
                 ..
             }
             | Self::CodeEmbed {
+                start_line,
+                end_line,
+                ..
+            }
+            | Self::PluginBlock {
                 start_line,
                 end_line,
                 ..

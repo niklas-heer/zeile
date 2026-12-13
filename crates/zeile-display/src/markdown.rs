@@ -327,6 +327,7 @@ pub(crate) fn island_height(island: &IslandKind, line_height_px: f32) -> f32 {
             line_height_px * source.lines().count().max(1) as f32
         }
         IslandKind::CodeEmbed { .. } => line_height_px * 8.0,
+        IslandKind::PluginBlock { .. } => line_height_px * 5.0,
         IslandKind::FoldPlaceholder { .. } => line_height_px,
     }
 }

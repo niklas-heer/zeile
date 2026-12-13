@@ -21,6 +21,7 @@ mod plugin_catalog;
 mod plugin_editing;
 mod plugin_storage;
 mod plugins;
+mod projections;
 mod replacements;
 mod reviews;
 mod scenes;
@@ -56,6 +57,10 @@ Options:
                            compact    compact editor with tabs and breadcrumbs
                            compare    two agent results side by side
                            morrow     plugin editor with test results
+                           pulse      interactive weekly tracker written in Morrow
+                           drawing    interactive Morrow charts, diagrams and sketch pad
+                           structural Morrow motions, selections and text objects
+                           layout     left sidebar and bottom toolbar
                            board      Morrow task board over a Markdown checklist
                            time_travel replay a Morrow plugin with a different input
                            git        the Morrow git status buffer with a diff preview

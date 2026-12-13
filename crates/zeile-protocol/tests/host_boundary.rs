@@ -166,6 +166,7 @@ fn sample_view() -> PluginView {
                 ..GraphEdge::new("notes/a", "missing")
             }],
         },
+        source: None,
         surfaces: Vec::new(),
         keys: BTreeMap::from([
             ("s".to_owned(), Action::new("stage")),

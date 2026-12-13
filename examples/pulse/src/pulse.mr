@@ -1,0 +1,142 @@
+import editor
+
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(
+        language: Some(editor.Language(name: "Pulse", extensions: ["pulse"], formatter: "format")),
+        commands: ["format": "Format weekly tracker", "goal": "Set weekly goal"],
+        prompts: ["goal": editor.TextPrompt(title: "Weekly goal", label: "Days (1–7)")],
+    )
+}
+
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+
+record Track {
+    bits: String,
+    title: String,
+}
+
+pure fn parse(line: String) -> Option<Track> {
+    let tail = line.trim().strip_prefix("track ")?.trim()
+    let bits = tail.slice(0, 7)?
+    if !bits.chars().all(|c| c == "0" || c == "1") { return None }
+    let title = tail.slice(7, tail.byte_len())?.strip_prefix(" ")?.trim()
+    if title.is_empty() { return None }
+    Some(Track(bits, title))
+}
+
+pure fn normal(t: Track) -> String {
+    "track " + t.bits + "  " + t.title
+}
+
+fn format_week() uses [
+    editor.line_count, editor.line_text, editor.line_start_byte, editor.apply_edits,
+    editor.buffer_id, editor.buffer_revision, editor.set_status,
+] {
+    let mut edits: List<editor.TextEdit> = []
+    for i in 0..editor.line_count().min(128) {
+        let line = editor.line_text(i).unwrap_or("")
+        if let Some(t) = parse(line) {
+            let next = normal(t)
+            if line != next {
+                let start = editor.line_start_byte(i)
+                edits.push(editor.TextEdit(start_byte: start, end_byte: start + line.byte_len(), insert: next))
+            }
+        }
+    }
+    if edits.len() > 64 || editor.line_count() > 128 {
+        let _ = editor.set_status("Pulse formats at most 128 lines and 64 changes")
+    } else if !edits.is_empty() {
+        let _ = editor.edit(editor.EditBatch(buffer_id: editor.buffer_id(),
+            revision: editor.buffer_revision(), edits))
+    }
+}
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+    editor.buffer_id, editor.buffer_revision, editor.line_count, editor.line_start_byte,
+    editor.line_text, editor.apply_edits, editor.propose_edit, editor.storage_set, editor.set_status,
+] {
+    if let editor.Event::Action(a) = ev {
+        if a.name == "goal" {
+            let days = a.text_arg.parse_int().unwrap_or(0)
+            if days > 0 && days <= 7 {
+                let _ = editor.storage_set("weekly-goal", days.to_string())
+                return editor.StateEnvelope(json: days.to_string())
+            }
+            let _ = editor.set_status("Choose a goal from 1 to 7")
+        } else if a.name == "format" {
+            format_week()
+        } else if a.name == "day" && a.int_arg >= 0 {
+            let i = a.int_arg / 7
+            let day = a.int_arg % 7
+            let line = editor.line_text(i).unwrap_or("")
+            if let Some(t) = parse(line) {
+                if line == a.text_arg {
+                    let byte = editor.line_start_byte(i) + line.find(t.bits).unwrap_or(0) + day
+                    let next = if t.bits.slice(day, day + 1) == Some("1") { "0" } else { "1" }
+                    let _ = editor.propose_edit(editor.buffer_id(), byte, byte + 1, next)
+                }
+            }
+        }
+    }
+    state
+}
+
+pure fn card(line: String, i: Int, t: Track, goal: Int) -> editor.SourceBlock {
+    let id = "habit-" + i.to_string()
+    let labels = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    let mut buttons: List<editor.Component> = []
+    let mut done = 0
+    for d in 0..7 {
+        let on = t.bits.slice(d, d + 1) == Some("1")
+        if on { done = done + 1 }
+        buttons.push(editor.leaf(editor.UiNode(
+            id: id + d.to_string(), kind: editor.NodeKind::Button,
+            text: (if on { "✓ " } else { "○ " }) + labels[d],
+            active: on, face: if on { editor.Face::Success } else { editor.Face::Muted },
+            action: Some(editor.Action(name: "day", int_arg: i * 7 + d, text_arg: line)),
+        )))
+    }
+    let meter = editor.leaf(editor.UiNode(
+        id: id + ".goal", kind: editor.NodeKind::Progress, text: t.title, value: done, max: goal,
+        detail: done.to_string() + " of " + goal.to_string() + " days",
+        face: if done >= goal { editor.Face::Success } else { editor.Face::Accent },
+    ))
+    let grid = editor.group(editor.UiNode(id: id + ".days", kind: editor.NodeKind::Grid, max: 78), buttons)
+    editor.SourceBlock(id, first: i, last: i, panel: editor.panel("sidebar", [meter, grid]))
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [
+    editor.buffer_id, editor.buffer_revision, editor.line_count, editor.line_text, editor.storage_get,
+] {
+    let goal = editor.storage_get("weekly-goal").unwrap_or(state.json).parse_int().unwrap_or(4).max(1).min(7)
+    let mut blocks: List<editor.SourceBlock> = []
+    let mut marks: List<editor.Highlight> = []
+    for i in 0..editor.line_count().min(128) {
+        let line = editor.line_text(i).unwrap_or("")
+        if line.starts_with("#") || line.starts_with("week ") {
+            let face = if line.starts_with("#") { editor.Face::Muted } else { editor.Face::Heading }
+            marks.push(editor.Highlight(line: i, spans: [editor.Span(start: 0, end: line.byte_len(), face)]))
+        } else if line.byte_len() < 512 {
+            if let Some(t) = parse(line) {
+                if blocks.len() < 64 { blocks.push(card(line, i, t, goal)) }
+                if line.starts_with("track") {
+                    marks.push(editor.Highlight(line: i, spans: [editor.Span(start: 0, end: 5, face: editor.Face::Keyword)]))
+                }
+            }
+        }
+    }
+    let button = editor.UiNode(id: "weekly-goal", kind: editor.NodeKind::Button,
+        text: "Goal · " + goal.to_string() + " days", action: Some(editor.Action(name: "goal")))
+    editor.PluginView(title: "Pulse",
+        panel: editor.list_panel("sidebar", [button]),
+        surfaces: [editor.Surface(slot: "toolbar", node: button)],
+        source: Some(editor.project(marks, blocks)))
+}
+
+test "parse a week and keep Unicode in the title" {
+    let row = Track(bits: "1010100", title: "Café")
+    assert_eq(parse("track    1010100  Café "), Some(row))
+    assert_eq(normal(row), "track 1010100  Café")
+    assert_eq(parse("track 10101000 A"), None)
+    assert_eq(parse("track 11🦀00 A"), None)
+}

@@ -413,3 +413,58 @@ fn native_controls_keep_keystrokes_and_dispatch_inspection_in_the_editor() {
         RUST
     );
 }
+
+#[test]
+fn repeated_source_panels_keep_independent_keys_and_dispatch_to_the_owner() {
+    use zeile_display::{BufferDecorations, IslandKind, PluginProjection};
+    use zeile_protocol::UiDocument;
+    let ws = Workspace::with_text("title\none\ntwo\n");
+    let buffer = ws.active_buffer_id();
+    let revision = ws.active_document().unwrap().revision();
+    let pane = ws.active_pane_id();
+    let mut h = SimpleHost::new(ws);
+    let mut view = PluginProjection {
+        revision,
+        ..Default::default()
+    };
+    for line in 1..=2 {
+        let id = format!("task:{line}");
+        view.blocks.push(IslandKind::PluginBlock {
+            plugin: "tasks".into(),
+            id: id.clone(),
+            start_line: line,
+            end_line: line,
+        });
+        h.set_source_panel(
+            buffer,
+            "tasks",
+            &id,
+            UiDocument {
+                roots: vec![0],
+                nodes: vec![node("go", "Mark done", "", Some(&id))],
+                ..Default::default()
+            },
+        );
+    }
+    h.set_decorations(
+        buffer,
+        BufferDecorations {
+            plugin: Some(view),
+            ..Default::default()
+        },
+    );
+    let mut rt = runtime_sized(h, (750.0, 620.0));
+    for line in 1..=2 {
+        let key = format!("@{}:{}:tasks:6:task:{line}:go", buffer.0, revision.0);
+        let at = center(&el(&rt, &key));
+        rt.click(&key);
+        settle(&mut rt);
+        assert!(ran(&rt, "tasks", &format!("task:{line}")));
+        secondary_click(&mut rt, at);
+        assert!(inspected(&rt, "tasks", "go"));
+    }
+    rt.click(&format!("source-{}-1", pane.0));
+    settle(&mut rt);
+    assert!(find(&rt, &format!("source-{}-1", pane.0)).is_none());
+    assert!(find(&rt, &format!("source-{}-2", pane.0)).is_some());
+}

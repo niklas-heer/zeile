@@ -15,6 +15,7 @@ use crate::controller::Controller;
 #[derive(Default)]
 pub(crate) struct ExtensionState {
     pub(crate) items: Vec<SurfaceItem>,
+    pub(crate) projected: Option<BufferId>,
     last: Option<EditorInput>,
     inputs_rev: u64,
     // Captures module swaps and manual actions even if they did not edit a file.
@@ -66,9 +67,18 @@ impl EditorInput {
 }
 
 impl Controller {
-    fn extension(&self, name: &str) -> Option<&Extensions> {
+    pub(crate) fn extension(&self, name: &str) -> Option<&Extensions> {
         let plugin = self.plugins.plugin(name).filter(|p| p.is_runnable())?;
-        Some(&plugin.module.as_ref()?.extensions)
+        let spec = &plugin.module.as_ref()?.extensions;
+        if spec.language.is_some()
+            && self
+                .language_provider(self.ws.active_buffer_id())
+                .map(|(owner, _)| owner)
+                != Some(name)
+        {
+            return None;
+        }
+        Some(spec)
     }
 
     pub(crate) fn extend_palette(&self, entries: &mut Vec<(CommandId, String)>) {
@@ -199,7 +209,7 @@ impl Controller {
         let layer = self.extensions.layer.as_ref()?;
         let plugin = self.plugins.plugin(&layer.owner)?;
         (layer.buffer == self.ws.active_buffer_id()
-            && plugin.is_runnable()
+            && self.extension(&layer.owner).is_some()
             && plugin.generation == layer.generation)
             .then_some(layer)
     }
@@ -309,12 +319,25 @@ impl Controller {
             self.extensions.layer = None;
             self.publish_surfaces();
         }
-        let registered = self.plugins.active_plugins().filter(|p| {
-            p.module
-                .as_ref()
-                .is_some_and(|m| m.extensions.live || !m.extensions.hooks.is_empty())
-        });
-        let mut subscribers = registered.peekable();
+        let owner = self
+            .source
+            .and_then(|id| self.language_provider(id))
+            .map(|(name, _)| name.to_owned());
+        let subscribed = |p: &zeile_plugin_host::LoadedPlugin| {
+            p.module.as_ref().is_some_and(|m| {
+                let spec = &m.extensions;
+                if spec.language.is_some() {
+                    owner.as_deref() == Some(p.name.as_str())
+                } else {
+                    spec.live || !spec.hooks.is_empty()
+                }
+            })
+        };
+        let mut subscribers = self
+            .plugins
+            .active_plugins()
+            .filter(|p| subscribed(p))
+            .peekable();
         if subscribers.peek().is_none() {
             drop(subscribers);
             if !self.extensions.rendered.is_empty() {
@@ -355,12 +378,9 @@ impl Controller {
             return;
         }
         self.extensions.rendered.retain(|name, _| {
-            self.plugins.plugin(name).is_some_and(|p| {
-                p.is_runnable()
-                    && p.module
-                        .as_ref()
-                        .is_some_and(|m| m.extensions.live || !m.extensions.hooks.is_empty())
-            })
+            self.plugins
+                .plugin(name)
+                .is_some_and(|p| p.is_runnable() && subscribed(p))
         });
         let events = current
             .as_ref()
@@ -373,7 +393,7 @@ impl Controller {
             let Some(spec) = self.extension(&name) else {
                 continue;
             };
-            let live = spec.live;
+            let live = spec.live || spec.language.is_some();
             let mut dispatched = false;
             if let Some(buffer) = buffer {
                 let events: &[&str] = if fresh { &["enter"] } else { &events };
@@ -418,6 +438,11 @@ impl Controller {
     }
 
     fn publish_surfaces(&mut self) {
+        self.publish_source_views();
+        let owner = self
+            .source
+            .and_then(|id| self.language_provider(id))
+            .map(|(name, _)| name);
         let mut items = Vec::new();
         if let Some(layer) = self.current_layer() {
             items.push(SurfaceItem {
@@ -428,8 +453,13 @@ impl Controller {
             });
         }
         for p in self.plugins.active_plugins() {
-            if !p.module.as_ref().is_some_and(|m| m.extensions.live)
-                || p.last_error.is_some()
+            if !p.module.as_ref().is_some_and(|m| {
+                if m.extensions.language.is_some() {
+                    owner == Some(p.name.as_str())
+                } else {
+                    m.extensions.live
+                }
+            }) || p.last_error.is_some()
                 || p.view_dirty
             {
                 continue;

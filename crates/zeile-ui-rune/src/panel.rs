@@ -186,6 +186,60 @@ pub(crate) fn render_document_with_inputs(
     render_document_for(t, plugin, doc, ui_state_bindings(Some(inputs)))
 }
 
+/// Repeated blocks can use identical node ids. Scope Rune's keys and input
+/// state to the block, then resolve the owning plugin at dispatch time.
+/// A queued click on a source revision that has gone away is harmless.
+pub(crate) fn render_source_block(
+    t: &Theme,
+    s: &UiState,
+    plugin: &str,
+    id: &str,
+    doc: &UiDocument,
+) -> El {
+    let ws = s.host.workspace();
+    let Some(text) = ws.active_document() else {
+        return el();
+    };
+    let scope = format!(
+        "@{}:{}:{}:{}:{}",
+        ws.active_buffer_id().0,
+        text.revision().0,
+        plugin,
+        id.len(),
+        id
+    );
+    let mut bindings = ui_state_bindings(Some(&s.panel_inputs));
+    bindings.dispatch = |s, key, action| {
+        if let Some(owner) = source_owner(s, &key) {
+            dispatch_ui_state(s, owner.to_owned(), action);
+        }
+    };
+    bindings.inspect = Some(|s, key, node| {
+        if let Some(plugin) = source_owner(s, &key) {
+            s.host.command(UiCommand::InspectPlugin {
+                plugin: plugin.to_owned(),
+                node,
+            });
+        }
+    });
+    render_document_for(t, &scope, doc, bindings)
+}
+
+fn source_owner<'a>(s: &UiState, scope: &'a str) -> Option<&'a str> {
+    let ws = s.host.workspace();
+    let mut parts = scope.strip_prefix('@')?.splitn(5, ':');
+    let buffer = ws.active_buffer_id();
+    if parts.next()?.parse::<u64>().ok()? != buffer.0
+        || parts.next()?.parse::<u64>().ok()? != ws.active_document()?.revision().0
+    {
+        return None;
+    }
+    let plugin = parts.next()?;
+    let _len = parts.next()?;
+    s.host.source_panel(buffer, plugin, parts.next()?)?;
+    Some(plugin)
+}
+
 fn render_document_for<S: 'static>(
     t: &Theme,
     plugin: &str,

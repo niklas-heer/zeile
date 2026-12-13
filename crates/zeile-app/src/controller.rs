@@ -2056,6 +2056,7 @@ impl Controller {
             }
             CommandId::ReloadConfig => self.reload_config(),
             CommandId::ReloadPlugins => self.reload_plugins(),
+            CommandId::FormatBuffer if self.format_with_plugin() => {}
             CommandId::Hover
             | CommandId::GotoDefinition
             | CommandId::TriggerCompletion
@@ -2427,6 +2428,25 @@ impl Controller {
 
     fn toggle_projection(&mut self) {
         let pane = self.ws.active_pane_id();
+        let id = self.ws.active_buffer_id();
+        if self.rich_projection(id) == ProjectionKind::Code
+            && (self.ws.active_pane().projection == ProjectionKind::RawSource
+                || self
+                    .decorations
+                    .get(&id)
+                    .is_some_and(|d| d.plugin.is_some()))
+        {
+            let raw = self.ws.active_pane().projection == ProjectionKind::RawSource;
+            self.set_projection(
+                pane,
+                if raw {
+                    ProjectionKind::Code
+                } else {
+                    ProjectionKind::RawSource
+                },
+            );
+            return;
+        }
         let rich = match self.rich_projection(self.ws.active_buffer_id()) {
             ProjectionKind::Code => ProjectionKind::MarkdownRich,
             rich => rich,
@@ -2828,6 +2848,20 @@ impl EditorHost for Controller {
 
     fn workspace(&self) -> &Workspace {
         &self.ws
+    }
+
+    fn source_panel(
+        &self,
+        buffer: BufferId,
+        plugin: &str,
+        id: &str,
+    ) -> Option<&zeile_protocol::UiDocument> {
+        self.block_panel(buffer, plugin, id)
+    }
+
+    fn language_name(&self, buffer: BufferId) -> Option<&str> {
+        self.language_provider(buffer)
+            .map(|(_, lang)| lang.name.as_str())
     }
 
     fn decorations(&self, buffer: BufferId) -> Option<&BufferDecorations> {

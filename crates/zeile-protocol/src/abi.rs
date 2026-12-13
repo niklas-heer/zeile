@@ -1306,6 +1306,40 @@ impl TextPrompt {
     }
 }
 
+/// A Morrow language provider. The editor owns the Format gesture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Language {
+    pub name: String,
+    pub extensions: Vec<String>,
+    pub formatter: String,
+}
+record_codec!(Language, "editor.Language", [0 => name, 1 => extensions, 2 => formatter]);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Highlight {
+    pub line: usize,
+    pub spans: Vec<ProtoSpan>,
+}
+record_codec!(Highlight, "editor.Highlight", [0 => line, 1 => spans]);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceBlock {
+    pub id: String,
+    pub first: usize,
+    pub last: usize,
+    pub panel: UiDocument,
+}
+record_codec!(SourceBlock, "editor.SourceBlock", [0 => id, 1 => first, 2 => last, 3 => panel]);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceView {
+    pub buffer_id: i64,
+    pub revision: i64,
+    pub highlights: Vec<Highlight>,
+    pub blocks: Vec<SourceBlock>,
+}
+record_codec!(SourceView, "editor.SourceView", [0 => buffer_id, 1 => revision, 2 => highlights, 3 => blocks]);
+
 /// Static registrations from the optional, pure `extensions()` export.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Extensions {
@@ -1316,8 +1350,10 @@ pub struct Extensions {
     pub live: bool,
     #[serde(default)]
     pub prompts: BTreeMap<String, TextPrompt>,
+    #[serde(default)]
+    pub language: Option<Language>,
 }
-record_codec!(Extensions, "editor.Extensions", [0 => commands, 1 => hooks, 2 => mode, 3 => mode_keys, 4 => live, 5 => prompts]);
+record_codec!(Extensions, "editor.Extensions", [0 => commands, 1 => hooks, 2 => mode, 3 => mode_keys, 4 => live, 5 => prompts, 6 => language]);
 
 /// One leaf shown on a native editor surface, scoped by the host to its owner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1338,12 +1374,14 @@ pub struct PluginView {
     pub keys: BTreeMap<String, Action>,
     #[serde(default)]
     pub surfaces: Vec<Surface>,
+    #[serde(default)]
+    pub source: Option<SourceView>,
 }
 
 record_codec!(
     PluginView,
     type_names::PLUGIN_VIEW,
-    [0 => title, 1 => mode_name, 2 => lines, 3 => panel, 4 => keys, 5 => surfaces]
+    [0 => title, 1 => mode_name, 2 => lines, 3 => panel, 4 => keys, 5 => surfaces, 6 => source]
 );
 
 /// Opaque versioned plugin state (`editor.StateEnvelope`).

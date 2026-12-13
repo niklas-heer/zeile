@@ -293,6 +293,14 @@ pub record TextPrompt {
     submit: String = "",
 }
 
+/// A language plugin owns the file suffixes it declares (without the dot).
+/// A formatter is an action from commands. Only an explicit Format invokes it.
+pub record Language {
+    name: String,
+    extensions: List<String>,
+    formatter: String = "",
+}
+
 /// Optional public export: pub pure fn extensions() -> editor.Extensions.
 /// Commands map stable action names to palette labels. Bind a command with
 /// "plugin_command:NAME:ACTION" in config.mr. The host scopes names per plugin.
@@ -309,6 +317,7 @@ pub record Extensions {
     mode_keys: Map<String, String> = [:],
     live: Bool = false,
     prompts: Map<String, TextPrompt> = [:],
+    language: Option<Language> = None,
 }
 
 /// A named contribution. Use a single leaf with a stable id. For inline and
@@ -320,6 +329,28 @@ pub record Surface {
     line: Int = -1,
 }
 
+/// Line numbers start at zero. Span offsets are UTF-8 bytes within the line.
+pub record Highlight {
+    line: Int,
+    spans: List<Span>,
+}
+
+/// Replace whole source lines with native widgets until a selection touches
+/// them. Both ends are inclusive. Use a unique id for each block.
+pub record SourceBlock {
+    id: String,
+    first: Int,
+    last: Int,
+    panel: UiDocument,
+}
+
+pub record SourceView {
+    buffer_id: Int,
+    revision: Int,
+    highlights: List<Highlight> = [],
+    blocks: List<SourceBlock> = [],
+}
+
 /// Everything a plugin shows: a generated text buffer, an optional structured panel, and
 /// buffer-local key bindings.
 pub record PluginView {
@@ -329,6 +360,7 @@ pub record PluginView {
     panel: UiDocument = UiDocument(),
     keys: Map<String, Action> = [:],
     surfaces: List<Surface> = [],
+    source: Option<SourceView> = None,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1284,6 +1316,13 @@ pub extern fn storage_remove(key: String) -> Bool
 // Helpers for plugin authors. These call the same externs as hand-written plugins.
 // Keep the extern names in uses lists and mocks. Each read preserves decoding errors.
 // ---------------------------------------------------------------------------------------
+
+/// Bind projection output to the snapshot this view read.
+pub fn project(highlights: List<Highlight>, blocks: List<SourceBlock>) -> SourceView uses [
+    editor.buffer_id, editor.buffer_revision,
+] {
+    SourceView(buffer_id: buffer_id(), revision: buffer_revision(), highlights, blocks)
+}
 
 pub fn workspace() -> Result<WorkspaceLayout, String> uses [editor.workspace_json] {
     workspace_json().parse_json()

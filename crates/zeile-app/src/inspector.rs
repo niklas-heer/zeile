@@ -2034,6 +2034,21 @@ fn preview_action(action: &Action) -> Action {
     }
 }
 
+fn embed_preview_panel(d: &mut Doc, panel: &UiDocument, prefix: &str) {
+    let offset = d.nodes.len();
+    for node in &panel.nodes {
+        d.nodes.push(UiNode {
+            id: format!("{prefix}{}", node.id),
+            children: node.children.iter().map(|c| c + offset).collect(),
+            action: node.action.as_ref().map(preview_action),
+            ..node.clone()
+        });
+    }
+    for root in &panel.roots {
+        d.root(root + offset);
+    }
+}
+
 /// Adds the previewed plugin's panel to the Inspector document as the plugin drew it:
 /// the panel nodes, or its view lines when it draws no panel, then its surfaces and key
 /// bindings.
@@ -2053,18 +2068,7 @@ fn embed_preview(d: &mut Doc, view: &PluginView) {
         d.root(note);
         return;
     }
-    let offset = d.nodes.len();
-    for node in &panel.nodes {
-        d.nodes.push(UiNode {
-            id: format!("pv:{}", node.id),
-            children: node.children.iter().map(|c| c + offset).collect(),
-            action: node.action.as_ref().map(preview_action),
-            ..node.clone()
-        });
-    }
-    for root in &panel.roots {
-        d.root(root + offset);
-    }
+    embed_preview_panel(d, panel, "pv:");
     if !panel.graph_nodes.is_empty() {
         let note = d.add(text(
             "pv-graph",
@@ -2099,6 +2103,38 @@ fn embed_preview(d: &mut Doc, view: &PluginView) {
         if !rows.is_empty() {
             let lines = d.parent(UiNode::new("pv:lines", NodeKind::Col), rows);
             d.root(lines);
+        }
+    }
+
+    // A draft may exercise its source widgets, but cannot draw over the actual
+    // text, register a language, or route a click to an installed module.
+    if let Some(source) = &view.source {
+        let header = d.add(text(
+            "pv-source",
+            format!(
+                "Source view · {} blocks · {} highlights",
+                source.blocks.len(),
+                source.highlights.len()
+            ),
+            Face::Muted,
+        ));
+        d.root(header);
+        for (i, block) in source.blocks.iter().take(MAX_PREVIEW_KEYS).enumerate() {
+            if d.nodes.len() + block.panel.nodes.len() + 1 + PREVIEW_NODE_RESERVE > MAX_UI_NODES {
+                break;
+            }
+            let label = d.add(text(
+                format!("pv-range-{i}"),
+                format!(
+                    "{} · lines {}–{}",
+                    block.id,
+                    block.first.saturating_add(1),
+                    block.last.saturating_add(1)
+                ),
+                Face::Muted,
+            ));
+            d.root(label);
+            embed_preview_panel(d, &block.panel, &format!("pv-source-{i}:"));
         }
     }
 

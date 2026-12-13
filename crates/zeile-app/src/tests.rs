@@ -3328,13 +3328,47 @@ fn the_file_tree_lists_folders_with_git_badges() {
 // ----- scenes -----------------------------------------------------------------------
 
 #[test]
+fn the_bundled_morrow_tools_run_in_isolated_scenes() {
+    let dir = test_dir("example-scenes");
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    c.apply_scene("drawing");
+    assert_eq!(c.sidebar()[0].title, "Vector Graphics");
+    c.plugin_action(
+        "drawing",
+        zeile_protocol::Action::new("scene").with_text("sketch"),
+    );
+    assert!(
+        c.sidebar()[0]
+            .document
+            .nodes
+            .iter()
+            .any(|n| n.text.contains("Sketch"))
+    );
+    c.apply_scene("structural");
+    assert!(c.plugins.plugin("drawing").is_none());
+    assert_eq!(c.sidebar()[0].title, "Structural editing");
+    let before = c.ws.active_pane().selections.clone();
+    assert!(
+        c.plugin_mode_key(KeyInput::char('+')),
+        "{:?}",
+        c.ws.status()
+    );
+    assert_ne!(c.ws.active_pane().selections, before);
+    assert!(c.plugin_mode_key(KeyInput::char('-')));
+    assert_eq!(c.ws.active_pane().selections, before);
+    c.apply_scene("code");
+    assert!(c.plugins.plugin("structural_editing").is_none());
+    assert!(!c.plugin_mode_key(KeyInput::char('+')));
+}
+
+#[test]
 fn the_shell_scenes_show_what_they_promise() {
     let dir = test_dir("shell-scenes");
     let mut c = Controller::new(ControllerOptions::isolated(&dir));
     assert_eq!(
         crate::scenes::SCENES.len(),
-        25,
-        "all headless scenes including the Morrow task board"
+        29,
+        "all headless scenes including the programmable editor examples"
     );
 
     c.apply_scene("start");
@@ -7160,6 +7194,12 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
             ),
         ],
         keys: ["c": editor.Action(name: "click")],
+        source: Some(editor.project([], [
+            editor.SourceBlock(id: "weekly", first: 1, last: 2, panel: editor.list_panel("sidebar", [
+                editor.UiNode(id: "click", kind: editor.NodeKind::Button, text: "Source action",
+                    action: Some(editor.Action(name: "click"))),
+            ])),
+        ])),
         surfaces: [editor.Surface(slot: "status", node: editor.UiNode(
             id: "count", kind: editor.NodeKind::Button,
             text: "Status " + state.version.to_string(), action: Some(editor.Action(name: "click")),
@@ -7186,7 +7226,9 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
     assert!(panel.contains("would ask you to approve"), "{panel}");
 
     // A real action runs the draft's `update` on the sandbox state.
-    press_inspector_button(&mut c, "Clicks: 0");
+    assert!(panel.contains("weekly · lines 2–3"));
+    assert!(c.decorations(key.0).is_none_or(|d| d.plugin.is_none()));
+    press_inspector_button(&mut c, "Source action");
     press_inspector_button(&mut c, "Clicks: 1");
     let panel = panel_text(&c, "inspector");
     assert!(panel.contains("Clicks: 2"), "{panel}");

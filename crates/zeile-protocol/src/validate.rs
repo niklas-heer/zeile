@@ -728,6 +728,23 @@ impl crate::Extensions {
         {
             return Err("expected up to 128 named commands with single-line labels");
         }
+        if let Some(lang) = &self.language
+            && (!short_label(&lang.name, 32)
+                || lang.extensions.is_empty()
+                || lang.extensions.len() > 32
+                || lang.extensions.iter().any(|s| {
+                    s.is_empty()
+                        || s.len() > 32
+                        || !s
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                })
+                || (!lang.formatter.is_empty() && !self.commands.contains_key(&lang.formatter)))
+        {
+            return Err(
+                "expected a language name, file extensions without dots and a registered formatter command",
+            );
+        }
         if self.prompts.len() > 32
             || self.prompts.iter().any(|(id, p)| {
                 !action(id)
@@ -776,6 +793,55 @@ impl PluginView {
                 .map_err(|error| ViewError::Line { index, error })?;
         }
         self.panel.validate().map_err(ViewError::Panel)?;
+        if let Some(source) = &self.source {
+            if source.blocks.len() > 128
+                || source.highlights.len() > 4096
+                || source
+                    .highlights
+                    .iter()
+                    .map(|h| h.spans.len())
+                    .sum::<usize>()
+                    > 16384
+                || source
+                    .blocks
+                    .iter()
+                    .map(|b| b.panel.nodes.len())
+                    .sum::<usize>()
+                    > MAX_UI_NODES
+            {
+                return Err(ViewError::InvalidSurface(
+                    "source view exceeds the block, widget or highlight budget",
+                ));
+            }
+            let mut ids = std::collections::HashSet::new();
+            let mut previous = None;
+            for block in &source.blocks {
+                if !short_label(&block.id, 64)
+                    || !ids.insert(&block.id)
+                    || block.first > block.last
+                    || previous.is_some_and(|last| block.first <= last)
+                    || block.panel.roots.is_empty()
+                    || block.panel.has_graph()
+                    || block.panel.layout != crate::LAYOUT_SIDEBAR
+                {
+                    return Err(ViewError::InvalidSurface(
+                        "expected ordered, non-overlapping source blocks with unique ids and sidebar widgets",
+                    ));
+                }
+                block.panel.validate().map_err(ViewError::Panel)?;
+                previous = Some(block.last);
+            }
+            for h in &source.highlights {
+                if h.spans.len() > 256
+                    || h.spans.iter().any(|s| s.end <= s.start)
+                    || h.spans.windows(2).any(|p| p[0].end > p[1].start)
+                {
+                    return Err(ViewError::InvalidSurface(
+                        "expected up to 256 ordered non-overlapping spans per highlight",
+                    ));
+                }
+            }
+        }
         if self.surfaces.len() > 128 {
             return Err(ViewError::InvalidSurface("at most 128 items per plugin"));
         }

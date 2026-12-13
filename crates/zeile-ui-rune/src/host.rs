@@ -61,6 +61,15 @@ pub trait EditorHost: std::any::Any {
     /// The structured view of a [`zeile_core::BufferKind::Panel`] buffer.
     fn panel_document(&self, buffer: BufferId) -> Option<&UiDocument>;
 
+    /// An approved document projection for the current text revision.
+    fn source_panel(&self, _buffer: BufferId, _plugin: &str, _id: &str) -> Option<&UiDocument> {
+        None
+    }
+
+    fn language_name(&self, _buffer: BufferId) -> Option<&str> {
+        None
+    }
+
     /// A plugin waiting for the user to approve its capabilities.
     fn capability_prompt(&self) -> Option<&CapabilityPrompt>;
 

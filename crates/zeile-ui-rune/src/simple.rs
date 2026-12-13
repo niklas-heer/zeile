@@ -29,6 +29,7 @@ pub struct SimpleHost {
     ws: Workspace,
     decorations: HashMap<BufferId, BufferDecorations>,
     panels: HashMap<BufferId, UiDocument>,
+    source_panels: HashMap<(BufferId, String, String), UiDocument>,
     sidebar: Vec<SidebarPanel>,
     canvas_export: Option<UiCommand>,
     overlay: Option<UiOverlay>,
@@ -98,6 +99,18 @@ impl SimpleHost {
     /// Shows (or with `None` hides) the agent-follow HUD.
     pub fn set_agent_follow(&mut self, banner: Option<AgentFollowBanner>) {
         self.agent = banner;
+        self.version += 1;
+    }
+
+    pub fn set_source_panel(
+        &mut self,
+        buffer: BufferId,
+        plugin: &str,
+        id: &str,
+        panel: UiDocument,
+    ) {
+        self.source_panels
+            .insert((buffer, plugin.to_owned(), id.to_owned()), panel);
         self.version += 1;
     }
 
@@ -656,6 +669,11 @@ impl EditorHost for SimpleHost {
 
     fn sidebar(&self) -> &[SidebarPanel] {
         &self.sidebar
+    }
+
+    fn source_panel(&self, buffer: BufferId, plugin: &str, id: &str) -> Option<&UiDocument> {
+        self.source_panels
+            .get(&(buffer, plugin.to_owned(), id.to_owned()))
     }
 
     fn panel_document(&self, buffer: BufferId) -> Option<&UiDocument> {

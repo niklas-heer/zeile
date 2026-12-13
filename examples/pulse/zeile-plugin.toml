@@ -1,0 +1,6 @@
+name = "pulse"
+kind = "plugin"
+version = "0.1.0"
+entry = "src/pulse.mr"
+description = "Edit a weekly habit tracker as plain text or interactive cards."
+repository = "https://github.com/niklas-heer/zeile"

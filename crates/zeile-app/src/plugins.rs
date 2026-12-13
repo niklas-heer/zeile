@@ -408,7 +408,10 @@ impl Controller {
         if !self.plugin_visible(name)
             && self.plugin_buffer(name).is_none()
             && !self.plugins.plugin(name).is_some_and(|p| {
-                p.is_runnable() && p.module.as_ref().is_some_and(|m| m.extensions.live)
+                p.is_runnable()
+                    && p.module
+                        .as_ref()
+                        .is_some_and(|m| m.extensions.live || m.extensions.language.is_some())
             })
         {
             return;
@@ -636,6 +639,16 @@ impl Controller {
     /// Deliver only to this module. Submissions and palette commands cannot
     /// invoke host shortcuts by choosing a built-in action name.
     pub(crate) fn dispatch_plugin_action(&mut self, plugin: &str, action: Action) {
+        // A panel or prompt can outlive the file its language command belongs to.
+        if self.plugins.plugin(plugin).is_some_and(|p| p.is_runnable())
+            && self.extension(plugin).is_none()
+        {
+            self.status(
+                Severity::Warning,
+                format!("{plugin} is inactive for this file"),
+            );
+            return;
+        }
         let snap_rev = self.source_revision();
         let snap = self.plugin_snapshot(plugin);
         let result = self

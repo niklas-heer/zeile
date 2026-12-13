@@ -56,6 +56,10 @@ pub const SCENES: &[&str] = &[
     "morrow",
     "compact",
     "board",
+    "pulse",
+    "layout",
+    "drawing",
+    "structural",
 ];
 
 /// The manifest beside the sample parser: a second tab in the code scenes.
@@ -250,23 +254,47 @@ pub fn apply(c: &mut Controller, name: &str) {
             code(c);
         }
         "compare" => compare(c),
+        "layout" => layout(c),
+        "pulse" => {
+            c.open_scratch(
+                "week.pulse",
+                include_str!("../../../examples/pulse/week.pulse"),
+                LanguageId::Plain,
+            );
+            example(
+                c,
+                "pulse",
+                include_str!("../../../examples/pulse/src/pulse.mr"),
+            );
+        }
         "board" => {
-            // Only the embedded demo in a scripted, isolated controller receives
-            // this in-memory approval. Never touch the interactive lockfile.
-            assert!(c.opts.lockfile_path.is_none());
             c.open_scratch("release.md", BOARD_NOTE, LanguageId::Markdown);
             c.goto(2, 0);
-            c.plugins
-                .load_from_source(
-                    "task_board",
-                    include_str!("../../../examples/task_board/src/task_board.mr"),
-                )
-                .expect("compile the bundled task board");
-            c.plugins
-                .approve_plugin("task_board")
-                .expect("initialize the offline board");
-            c.poll_extensions();
+            example(
+                c,
+                "task_board",
+                include_str!("../../../examples/task_board/src/task_board.mr"),
+            );
             c.show_sidebar("task_board");
+        }
+        "drawing" => {
+            example(
+                c,
+                "drawing",
+                include_str!("../../../examples/drawing/src/drawing.mr"),
+            );
+            c.show_sidebar("drawing");
+        }
+        "structural" => {
+            c.open_scratch("practice.txt", "Try + to grow the selection. Press - to shrink it.\nTry 3w to move three words. Escape leaves this mode.\n\nlet report = weekly.summary(week, [walk, music, writing]);\n", LanguageId::Plain);
+            c.goto(3, 35);
+            example(
+                c,
+                "structural_editing",
+                include_str!("../../../examples/structural_editing/src/structural_editing.mr"),
+            );
+            c.show_sidebar("structural_editing");
+            c.toggle_plugin_mode("structural_editing");
         }
         "morrow" => {
             let source = crate::templates::plugin_source("my_plugin");
@@ -333,11 +361,35 @@ const BOARD_NOTE: &str = "# Release checklist
 - [x] Check the examples #build
 ";
 
+/// Only the embedded demo in a scripted, isolated controller receives this
+/// in-memory approval. Never touch the interactive lockfile.
+fn example(c: &mut Controller, name: &str, source: &'static str) {
+    assert!(c.opts.lockfile_path.is_none());
+    c.plugins
+        .load_from_source(name, source)
+        .expect("compile bundled example");
+    c.plugins
+        .approve_plugin(name)
+        .expect("initialize bundled example");
+    c.poll_extensions();
+}
+
 /// Clears the workspace and stops background updates.
 fn reset(c: &mut Controller) {
     c.offline = true;
+    // The `layout` scene rearranges the chrome; every other scene starts from the classic one.
+    if c.config.config().layout != zeile_protocol::EditorLayout::default() {
+        let mut cfg = c.config.config().clone();
+        cfg.layout = zeile_protocol::EditorLayout::default();
+        let _ = c
+            .config
+            .reload_from_str(&zeile_protocol::render_config_mr(&cfg));
+    }
     if c.opts.lockfile_path.is_none() {
         c.plugins.unload("task_board");
+        c.plugins.unload("pulse");
+        c.plugins.unload("drawing");
+        c.plugins.unload("structural_editing");
     }
     c.extensions = Default::default();
     c.workspace_epoch += 1;
@@ -541,6 +593,24 @@ fn code(c: &mut Controller) {
     c.ws.set_last_search(Some("Entry".to_owned()));
     c.show_sidebar("outline");
     c.note_focus();
+}
+
+/// The code scene in a rearranged layout: rail on the left, status line on top, toolbar at
+/// the bottom, tabs under the text. Built from `config.mr` source, as a user would write it.
+fn layout(c: &mut Controller) {
+    let mut cfg = c.config.config().clone();
+    cfg.layout = zeile_protocol::EditorLayout {
+        toolbar: zeile_protocol::BarPosition::Bottom,
+        status: zeile_protocol::BarPosition::Top,
+        tabs: zeile_protocol::BarPosition::Bottom,
+        sidebar: zeile_protocol::SidebarSide::Left,
+        sidebar_width: 280,
+        ..zeile_protocol::EditorLayout::default()
+    };
+    c.config
+        .reload_from_str(&zeile_protocol::render_config_mr(&cfg))
+        .expect("the layout scene's config.mr loads");
+    code(c);
 }
 
 fn markdown(c: &mut Controller) {

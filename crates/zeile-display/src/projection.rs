@@ -43,10 +43,19 @@ const BRACKET_SCAN_BYTES: usize = 64 * 1024;
 /// How many leading lines indent-width detection samples.
 const INDENT_SAMPLE_LINES: usize = 1000;
 
+/// The display layer only needs source coordinates. Widget documents stay in the host.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginProjection {
+    pub revision: zeile_core::Revision,
+    pub blocks: Vec<IslandKind>,
+    pub highlights: BTreeMap<usize, Vec<(usize, usize, DisplayFace)>>,
+}
+
 /// Decorations computed outside the display crate (Tree-sitter, VCS, LSP).
 /// All byte offsets are line-local.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BufferDecorations {
+    pub plugin: Option<PluginProjection>,
     pub syntax_runs_by_line: BTreeMap<usize, Vec<(usize, usize, DisplayFace)>>,
     pub gutter_by_line: BTreeMap<usize, GutterMark>,
     pub diagnostics_by_line: BTreeMap<usize, Vec<InlineDiagnostic>>,
@@ -150,6 +159,7 @@ pub struct Projection<'a> {
     islands: Vec<IslandKind>,
     markdown: Option<Prose>,
     decorations: &'a BufferDecorations,
+    plugin: Option<&'a PluginProjection>,
     word_diff: BTreeMap<usize, Vec<(usize, usize, WordDiffKind)>>,
     /// Absolute caret offsets with their primary flag, sorted.
     carets: Vec<(usize, bool)>,
@@ -298,7 +308,10 @@ impl<'a> Projection<'a> {
             (Source::Text(_), ProjectionKind::MarkdownRich) => Mode::Markdown { rich: true },
             (Source::Text(_), ProjectionKind::OrgRich) => Mode::Org { rich: true },
             (Source::Text(_), ProjectionKind::RawSource) if is_org => Mode::Org { rich: false },
-            (Source::Text(_), ProjectionKind::RawSource) => Mode::Markdown { rich: false },
+            (Source::Text(_), ProjectionKind::RawSource) if matches!(buffer, BufferKind::Text(doc) if doc.language() == LanguageId::Markdown) => {
+                Mode::Markdown { rich: false }
+            }
+            (Source::Text(_), ProjectionKind::RawSource) => Mode::Code,
         };
         let line_count = source.text().map_or(0, DocumentText::line_count);
 
@@ -372,6 +385,37 @@ impl<'a> Projection<'a> {
                 full: OnceCell::new(),
             }
         });
+        let plugin = decorations.plugin.as_ref().filter(|view| {
+            kind != ProjectionKind::RawSource
+                && matches!(buffer, BufferKind::Text(doc) if doc.revision() == view.revision
+                    && (kind != ProjectionKind::Code || !doc.language().is_rich_prose()))
+        });
+        if let (Some(view), Source::Text(text)) = (plugin, source) {
+            for block in &view.blocks {
+                let (first, last) = block.line_range();
+                if first > last
+                    || last >= line_count
+                    || !matches!(block, IslandKind::PluginBlock { .. })
+                {
+                    continue;
+                }
+                let start = text.line_start_byte(LineIdx(first)).0;
+                let end = if last + 1 == line_count {
+                    usize::MAX
+                } else {
+                    text.line_start_byte(LineIdx(last + 1)).0
+                };
+                // Any caret, including a secondary caret at EOF, reveals source.
+                let caret = carets.partition_point(|&(p, _)| p < start);
+                let selection = sels.partition_point(|&(_, hi, _)| hi <= start);
+                if carets.get(caret).is_some_and(|&(p, _)| p < end)
+                    || sels.get(selection).is_some_and(|&(lo, _, _)| lo < end)
+                {
+                    continue;
+                }
+                islands.push(block.clone());
+            }
+        }
         for &(start, end) in folds {
             let end = end.min(line_count.saturating_sub(1));
             if end > start {
@@ -460,6 +504,7 @@ impl<'a> Projection<'a> {
             islands: kept,
             markdown,
             decorations,
+            plugin,
             word_diff,
             carets,
             selections: sels,
@@ -528,13 +573,13 @@ impl<'a> Projection<'a> {
         self.line_count
     }
 
-    /// True when every row has the same height (Code, raw, and generated).
+    /// Native source widgets can give code panes variable-height rows.
     #[must_use]
     pub const fn is_fixed_height(&self) -> bool {
         !matches!(
             self.mode,
             Mode::Markdown { rich: true } | Mode::Org { rich: true }
-        )
+        ) && !matches!(self.plugin, Some(view) if !view.blocks.is_empty())
     }
 
     /// The prose analysis, for Markdown and Org projections. Org analyses
@@ -690,6 +735,13 @@ impl<'a> Projection<'a> {
                 runs.iter()
                     .map(|&(s, e, face)| Layer::face(s, e, TIER_SYNTAX, face)),
             );
+        }
+        if let Some(spans) = self.plugin.and_then(|v| v.highlights.get(&line)) {
+            layers.extend(spans.iter().filter_map(|&(s, e, face)| {
+                line_text
+                    .get(s..e)
+                    .map(|_| Layer::face(s, e, TIER_INLINE, face))
+            }));
         }
         if let Some(changes) = self.word_diff.get(&line) {
             layers.extend(changes.iter().map(|&(s, e, k)| Layer {
@@ -1075,6 +1127,73 @@ mod tests {
 
     fn line_start(src: &str, line: usize) -> usize {
         src.split_inclusive('\n').take(line).map(str::len).sum()
+    }
+
+    #[test]
+    fn plugin_rows_reveal_selections_ignore_stale_data_and_preserve_byte_boundaries() {
+        let src = "école\none\ntwo\nend";
+        let buf = text_buffer(src);
+        let BufferKind::Text(ref doc) = buf else {
+            unreachable!()
+        };
+        let mut deco = BufferDecorations {
+            plugin: Some(PluginProjection {
+                revision: doc.revision(),
+                blocks: vec![
+                    IslandKind::PluginBlock {
+                        plugin: "p".into(),
+                        id: "a".into(),
+                        start_line: 1,
+                        end_line: 2,
+                    },
+                    IslandKind::PluginBlock {
+                        plugin: "p".into(),
+                        id: "b".into(),
+                        start_line: 3,
+                        end_line: 3,
+                    },
+                ],
+                highlights: BTreeMap::from([(
+                    0,
+                    vec![(1, 3, DisplayFace::Keyword), (2, 6, DisplayFace::Function)],
+                )]),
+            }),
+            ..Default::default()
+        };
+        let select = |a, b| SelectionRange::new(ByteOffset(a), ByteOffset(b));
+        let code = ProjectionKind::Code;
+        let p = Projection::new(&buf, code, &caret(0), &[], &deco, None);
+        assert_eq!(p.row_count(), 3);
+        assert_eq!(p.source_line_to_row(2), 1);
+        assert_eq!(p.row_to_source_line(2), 3);
+        assert!(p.row_spec(1).is_island());
+        assert!(p.row_spec(2).is_island());
+        let title = p.row_spec(0);
+        assert!(title.runs.iter().any(|r| r.face == DisplayFace::Function));
+        assert!(title.runs.iter().all(|r| r.face != DisplayFace::Keyword));
+        let multi =
+            SelectionSet::from_ranges(vec![select(0, 0), select(src.len(), src.len())], 0).unwrap();
+        let p = Projection::new(&buf, code, &multi, &[], &deco, None);
+        assert!(p.row_spec(1).is_island());
+        assert_eq!(p.row_spec(2).text, "end");
+        let spanning = SelectionSet::from_range(select(0, src.len()));
+        let p = Projection::new(&buf, code, &spanning, &[], &deco, None);
+        assert_eq!(p.row_count(), 4);
+        assert_eq!(p.row_spec(2).text, "two");
+        let raw = Projection::new(&buf, ProjectionKind::RawSource, &caret(0), &[], &deco, None);
+        assert!(raw.is_fixed_height());
+        assert_eq!(raw.row_count(), 4);
+        deco.plugin.as_mut().unwrap().revision.0 += 1;
+        let stale = Projection::new(&buf, code, &caret(0), &[], &deco, None);
+        assert_eq!(stale.row_count(), 4);
+        assert!(!stale.row_spec(3).is_island());
+        assert!(
+            stale
+                .row_spec(0)
+                .runs
+                .iter()
+                .all(|r| r.face != DisplayFace::Function)
+        );
     }
 
     #[test]

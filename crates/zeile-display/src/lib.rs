@@ -52,7 +52,9 @@ pub use org::{
     org_timestamps_in_line, org_todo_face, outline_heading_levels, parse_org_document,
     subtree_range,
 };
-pub use projection::{BufferDecorations, DEFAULT_INDENT_WIDTH, Projection, ProjectionOptions};
+pub use projection::{
+    BufferDecorations, DEFAULT_INDENT_WIDTH, PluginProjection, Projection, ProjectionOptions,
+};
 pub use ruler::{RulerMark, RulerMarkKind, RulerSources, collect_ruler_marks};
 pub use scene::{
     BadgeKind, BgKind, COMPACT_BLANK_SCALE, ConcealRange, DiagSeverity, DisplayFace, GutterMark,

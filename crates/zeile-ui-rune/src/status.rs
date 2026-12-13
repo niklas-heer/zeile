@@ -328,7 +328,12 @@ fn status_right(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
             .gap(5.0)
             .center_y()
             .child(icons::glyph(icon, 12.0, icons::file_tone(t, icon)))
-            .child(small(doc.language().display_name(), t.muted));
+            .child(small(
+                s.host
+                    .language_name(pane.buffer_id)
+                    .unwrap_or_else(|| doc.language().display_name()),
+                t.muted,
+            ));
         if let Some(lsp) = &chrome.lsp_status {
             lang = lang.help(lsp.clone());
         }

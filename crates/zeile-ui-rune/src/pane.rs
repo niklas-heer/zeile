@@ -18,7 +18,7 @@ use crate::metrics::{
     MERMAID_MIN_W, PROSE_MAX_W, TEXT_GAP, tab_h,
 };
 use crate::motion;
-use crate::panel::{render_canvas_with_inputs, render_document_with_inputs};
+use crate::panel::{render_canvas_with_inputs, render_document_with_inputs, render_source_block};
 use crate::ruler::{follow_scroll, overview_ruler};
 use crate::state::UiState;
 use crate::theme::Theme;
@@ -374,6 +374,27 @@ fn tab_strip(s: &UiState, t: &Theme, pane_id: PaneId, chrome: &ChromeInfo) -> El
                 projection_switch(t, pane_id, doc.language(), pane.projection, compact)
             {
                 right = right.child(sw);
+            } else if pane.projection == ProjectionKind::RawSource
+                || s.host
+                    .decorations(pane.buffer_id)
+                    .is_some_and(|d| d.plugin.is_some())
+            {
+                let raw = pane.projection == ProjectionKind::RawSource;
+                right = right.child(segment(
+                    t,
+                    format!("proj-plugin-{}", pane_id.0),
+                    if raw { "Show preview" } else { "Show source" },
+                    false,
+                    compact,
+                    UiCommand::SetProjection {
+                        pane: pane_id,
+                        projection: if raw {
+                            ProjectionKind::Code
+                        } else {
+                            ProjectionKind::RawSource
+                        },
+                    },
+                ));
             }
         }
         Some(BufferKind::Generated(g)) => {
@@ -1824,6 +1845,52 @@ fn render_island(
                 .pl(left)
                 .fill(t.bg)
                 .child(pill)
+        }
+        IslandKind::PluginBlock {
+            plugin,
+            id,
+            start_line,
+            end_line,
+        } => {
+            let ws = s.host.workspace();
+            let label = if start_line == end_line {
+                format!("{plugin} · line {}", start_line + 1)
+            } else {
+                format!("{plugin} · lines {}–{}", start_line + 1, end_line + 1)
+            };
+            let header = row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(text(label).font(TextStyle::new(11.0, 550.0)).color(t.muted))
+                .child(
+                    row()
+                        .key(format!("source-{}-{start_line}", pane_id.0))
+                        .gap(4.0)
+                        .center_y()
+                        .px(7.0)
+                        .py(3.0)
+                        .radius(5.0)
+                        .hover_fill(t.accent_soft)
+                        .on_press(enter)
+                        .child(icons::glyph("pencil", 12.0, t.accent))
+                        .child(
+                            text("Edit source")
+                                .font(TextStyle::new(11.0, 600.0))
+                                .color(t.accent),
+                        ),
+                );
+            let mut body = card(t).gap(8.0).px(14.0).py(10.0).child(header);
+            if ws.active_pane_id() == pane_id
+                && let Some(panel) = s.host.source_panel(ws.active_buffer_id(), plugin, id)
+            {
+                body = body.child(render_source_block(t, s, plugin, id, panel));
+            } else {
+                body = body
+                    .on_press(move |s: &mut UiState| s.host.command(UiCommand::FocusPane(pane_id)))
+                    .child(text("Focus this pane to interact").color(t.muted));
+            }
+            row().w_full().px(MD_PAD_X).py(6.0).child(body)
         }
         IslandKind::Mermaid { source, .. } => row()
             .w_full()
