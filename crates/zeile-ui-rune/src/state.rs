@@ -453,7 +453,12 @@ impl UiState {
         let options = ProjectionOptions {
             insert_mode: active && ws.mode() == Mode::Insert,
             char_width_px: self.metrics().char_w,
-            markdown: None,
+            markdown: (!active && pane.projection == ProjectionKind::MarkdownRich).then_some(
+                zeile_display::MarkdownOptions {
+                    inactive_embeds: true,
+                    ..zeile_display::MarkdownOptions::RICH
+                },
+            ),
         };
         let is_org = buffer
             .as_text_document()

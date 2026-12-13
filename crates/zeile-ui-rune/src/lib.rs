@@ -36,6 +36,7 @@ pub use agent_studio::{
     AgentRole, AgentRuntimeMode, AgentStudioCmd, AgentStudioView, AgentThreadDetail,
     AgentThreadRow, AgentThreadState, AgentToolCallView, AgentTurnView, agent_key, agent_text,
 };
+pub use chrome::hint_keys;
 pub use git_workbench::{git_key, git_text};
 pub use host::{
     BUNDLED_UI_FAMILY, BufferTab, CapabilityPrompt, ChromeInfo, CompletionOverlay, CompletionRow,
@@ -46,9 +47,9 @@ pub use host::{
     GitSectionKind, GitStashView, GitStatusItem, GitSubmitReviewComposer, GitWorkbenchCmd,
     GitWorkbenchFocus, GitWorkbenchTab, GitWorkbenchView, HoverCard, KeymapPickerOverlay,
     KeymapRow, LaunchSpec, PalettePreview, PickerKind, PickerOverlay, PickerRow, PreviewLine,
-    PromptOverlay, QuitConfirm, RecentProject, SearchOverlay, SearchRow, SettingsCategoryTab,
-    SettingsCmd, SettingsView, SidebarPanel, StartPage, ThemePickerOverlay, ThemeRow, UiCommand,
-    UiOverlay, UiWaker, ViewPrefs, VmTelemetry,
+    PromptOverlay, QuitConfirm, RecentProject, RustEmbedPreview, SearchOverlay, SearchRow,
+    SettingsCategoryTab, SettingsCmd, SettingsView, SidebarPanel, StartPage, ThemePickerOverlay,
+    ThemeRow, UiCommand, UiOverlay, UiWaker, ViewPrefs, VmTelemetry,
 };
 pub use keys::{key_inputs, mac_command_as_ctrl};
 pub use metrics::code_font_features;

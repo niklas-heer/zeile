@@ -1525,4 +1525,19 @@ end\n";
         assert!(org_tags_in_line("plain :not:tags:").is_empty());
         assert!(org_tags_in_line("* Title only").is_empty());
     }
+
+    #[test]
+    fn org_never_matches_markdown_rust_embeds() {
+        let src = "* Heading\n![[src/lib.rs#add_one]]\nafter\n";
+        let doc = DocumentText::from(src);
+        let parsed = parse_org_document(&doc);
+        assert!(
+            !parsed
+                .blocks()
+                .iter()
+                .any(|b| matches!(b.kind, MarkdownBlockKind::RustEmbed { .. }))
+        );
+        let analysis = analyze_parsed_org(&parsed, &doc, &[Touch::point(0)], MarkdownOptions::RICH);
+        assert!(analysis.islands.is_empty());
+    }
 }

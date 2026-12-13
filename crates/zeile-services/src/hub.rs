@@ -32,7 +32,7 @@ use crate::lsp::{
 };
 use crate::org::{OrgAgendaItem, scan_org_agenda};
 use crate::search::{FileIndex, PickerCandidate, SearchHit, workspace_grep};
-use crate::syntax::{ExtractedSymbol, SyntaxEngine, SyntaxSpan};
+use crate::syntax::{ExtractedSymbol, RustSnippet, RustSource, SyntaxEngine, SyntaxSpan};
 use crate::vault::{VaultGraph, build_vault_graph};
 use crate::watcher::{DEFAULT_DEBOUNCE, WatchEvent, WorkspaceWatcher};
 
@@ -104,6 +104,14 @@ pub enum ServiceReply {
         op: GitOp,
         result: Result<String, String>,
     },
+    /// A Markdown card, tied to the note revision and the exact source request.
+    RustEmbed {
+        buffer_id: BufferId,
+        revision: Revision,
+        request_id: RequestId,
+        line: usize,
+        result: Result<RustSnippet, &'static str>,
+    },
     /// The workspace knowledge graph from [`ServiceHub::request_vault_graph`].
     VaultGraph {
         request_id: RequestId,
@@ -154,6 +162,11 @@ impl ServiceReply {
                 revision,
                 ..
             }
+            | Self::RustEmbed {
+                buffer_id,
+                revision,
+                ..
+            }
             | Self::GitGutter {
                 buffer_id,
                 revision,
@@ -173,6 +186,7 @@ impl ServiceReply {
             | Self::GitStatus { request_id, .. }
             | Self::GitDiff { request_id, .. }
             | Self::GitOp { request_id, .. }
+            | Self::RustEmbed { request_id, .. }
             | Self::VaultGraph { request_id, .. }
             | Self::OrgAgenda { request_id, .. } => Some(*request_id),
             _ => None,
@@ -580,6 +594,14 @@ fn git_worker(workspace_root: &Path, rx: &Receiver<GitJob>, sink: &ReplySink) {
 
 enum KnowledgeJob {
     Vault(RequestId),
+    RustEmbed {
+        request_id: RequestId,
+        note: (BufferId, Revision),
+        line: usize,
+        path: String,
+        symbol: String,
+        source: Option<(BufferId, Revision, DocumentText)>,
+    },
     OrgAgenda(RequestId),
 }
 
@@ -589,8 +611,54 @@ fn knowledge_worker(root: &Path, rx: &Receiver<KnowledgeJob>, sink: &ReplySink) 
     while let Some(batch) = recv_batch(rx) {
         let mut graph: Option<VaultGraph> = None;
         let mut agenda: Option<Vec<OrgAgendaItem>> = None;
-        for job in batch {
+        // Keep only the most recent request per directive. Group by immutable
+        // source so one parse serves every visible card for the same file.
+        let mut seen = HashSet::new();
+        let mut groups = HashMap::new();
+        let mut scans = Vec::new();
+        for job in batch.into_iter().rev() {
+            if let KnowledgeJob::RustEmbed {
+                request_id,
+                note,
+                line,
+                path,
+                symbol,
+                source,
+            } = job
+            {
+                if seen.insert((note.0, line)) {
+                    let key = source.as_ref().map(|(id, rev, _)| (*id, *rev));
+                    let (_, requests) = groups
+                        .entry((path, key))
+                        .or_insert_with(|| (source.map(|(_, _, doc)| doc), Vec::new()));
+                    requests.push((request_id, note, line, symbol));
+                }
+            } else {
+                scans.push(job);
+            }
+        }
+        // Drop the tree after each group to bound memory even for many files.
+        for ((path, _), (source, requests)) in groups {
+            let parsed = source
+                .map_or_else(|| crate::files::read_embed(root, &path), Ok)
+                .and_then(RustSource::parse);
+            for (request_id, (buffer_id, revision), line, symbol) in requests {
+                let result = parsed
+                    .as_ref()
+                    .map_err(|e| *e)
+                    .and_then(|src| src.snippet(&symbol));
+                sink.send(ServiceReply::RustEmbed {
+                    request_id,
+                    buffer_id,
+                    revision,
+                    line,
+                    result,
+                });
+            }
+        }
+        for job in scans.into_iter().rev() {
             match job {
+                KnowledgeJob::RustEmbed { .. } => unreachable!("embeds handled above"),
                 KnowledgeJob::Vault(request_id) => {
                     let graph = graph.get_or_insert_with(|| build_vault_graph(root)).clone();
                     sink.send(ServiceReply::VaultGraph { request_id, graph });
@@ -1121,6 +1189,26 @@ impl ServiceHub {
     /// background thread; the result arrives as [`ServiceReply::OrgAgenda`].
     pub fn request_org_agenda(&self) -> RequestId {
         self.send_knowledge(KnowledgeJob::OrgAgenda)
+    }
+
+    /// Resolve a standalone Rust embed off the UI thread. A snapshot of an
+    /// open buffer always wins over disk, including edits not yet saved.
+    pub fn request_rust_embed(
+        &self,
+        note: (BufferId, Revision),
+        line: usize,
+        path: String,
+        symbol: String,
+        source: Option<(BufferId, Revision, DocumentText)>,
+    ) -> RequestId {
+        self.send_knowledge(|request_id| KnowledgeJob::RustEmbed {
+            request_id,
+            note,
+            line,
+            path,
+            symbol,
+            source,
+        })
     }
 
     // --- files ---

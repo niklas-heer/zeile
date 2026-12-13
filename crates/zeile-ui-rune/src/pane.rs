@@ -11,7 +11,7 @@ use zeile_protocol::PanelLayout;
 
 use crate::compose::{CaretStyle, ComposedMap, ComposedText, compose_row};
 use crate::graph::{GRAPH_PLUGIN, graph_pane};
-use crate::host::{BufferTab, UiCommand};
+use crate::host::{BufferTab, RustEmbedPreview, UiCommand};
 use crate::icons;
 use crate::metrics::{
     CRUMB_H, CodeMetrics, FOLD_W, MARK_W, MAX_GUIDES, MD_FONT, MD_LINE_H, MD_PAD_X, MERMAID_MAX_W,
@@ -1300,6 +1300,301 @@ fn table_card(t: &Theme, headers: &[String], rows: &[Vec<String>]) -> El {
     grid
 }
 
+/// Most source lines a Rust embed card draws; the rest stay behind "Open".
+const EMBED_MAX_LINES: usize = 40;
+
+/// A pressable, compact header action of a Rust embed card: an icon with an optional label.
+fn embed_action(
+    key: String,
+    icon: &'static str,
+    label: Option<&'static str>,
+    help: &'static str,
+    tone: Color,
+    on_press: impl Fn(&mut UiState) + 'static,
+) -> El {
+    let mut b = row()
+        .key(key)
+        .h(22.0)
+        .px(if label.is_some() { 8.0 } else { 5.0 })
+        .gap(5.0)
+        .radius(6.0)
+        .center_y()
+        .shrink_by(0.0)
+        .hover_fill(tone.alpha(0.14))
+        .press_scale(0.95)
+        .label(help)
+        .help(help)
+        .on_press(on_press)
+        .child(icons::glyph(icon, 12.0, tone));
+    if let Some(l) = label {
+        b = b
+            .fill(tone.alpha(0.08))
+            .border(1.0, tone.alpha(0.28))
+            .child(text(l).font(TextStyle::new(11.0, 600.0)).color(tone));
+    }
+    motion::quick(b)
+}
+
+/// The syntax spans of one embedded line, dropping ranges that would split a character.
+fn embed_spans(t: &Theme, line: &crate::host::PreviewLine, size: f32) -> Vec<rune::Span> {
+    line.runs
+        .iter()
+        .filter(|r| r.start < r.end && r.end <= line.text.len())
+        .filter(|r| line.text.is_char_boundary(r.start) && line.text.is_char_boundary(r.end))
+        .filter_map(|r| t.face_span(r.face, r.start, r.end, size))
+        .collect()
+}
+
+/// The body of a Rust embed card: numbered, highlighted lines, or the loading or error state.
+fn embed_body(t: &Theme, m: CodeMetrics, key: &str, preview: Option<&RustEmbedPreview>) -> El {
+    let size = (m.font - 1.0).max(11.0);
+    let line_h = (size * 1.6).round();
+    let Some(pv) = preview else {
+        // Loading: three quiet bars the height of code lines.
+        let mut bars = col().w_full().gap(0.0).py(2.0);
+        for (i, frac) in [0.42_f32, 0.68, 0.30].into_iter().enumerate() {
+            bars = bars.child(
+                row()
+                    .key(format!("{key}-skel-{i}"))
+                    .w_full()
+                    .h(line_h)
+                    .center_y()
+                    .gap(10.0)
+                    .child(el().w(26.0).h(6.0).radius(3.0).fill(t.hairline))
+                    .child(
+                        el().grow(frac)
+                            .h(7.0)
+                            .radius(3.5)
+                            .fill(t.hairline_strong.alpha(0.6)),
+                    )
+                    .child(el().grow(1.0 - frac)),
+            );
+        }
+        return bars;
+    };
+    if let Some(err) = &pv.error {
+        return row()
+            .key(format!("{key}-error"))
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .gap(8.0)
+            .items_start()
+            .radius(7.0)
+            .fill(t.error.alpha(0.08))
+            .border(1.0, t.error.alpha(0.25))
+            .child(icons::glyph("alert", 13.0, t.error))
+            .child(
+                text(err.clone())
+                    .font(TextStyle::new(12.0, 450.0))
+                    .color(t.text)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            );
+    }
+    if pv.lines.is_empty() {
+        return text("No source lines")
+            .font(TextStyle::new(12.0, 450.0))
+            .color(t.dim);
+    }
+    let shown = pv.lines.len().min(EMBED_MAX_LINES);
+    let last = pv.first_line + shown.saturating_sub(1);
+    let digits = last.max(1).to_string().len().max(2);
+    let gutter_w = digits as f32 * size * 0.62 + 4.0;
+    let mut lines = col()
+        .key(format!("{key}-code"))
+        .w_full()
+        .min_w(0.0)
+        .clip_x();
+    for (i, l) in pv.lines.iter().take(shown).enumerate() {
+        let rendered = if l.text.is_empty() {
+            " "
+        } else {
+            l.text.as_str()
+        };
+        lines = lines.child(
+            row()
+                .w_full()
+                .h(line_h)
+                .gap(12.0)
+                .center_y()
+                .child(
+                    text((pv.first_line + i).to_string())
+                        .font(TextStyle::new(size - 1.5, 450.0).mono())
+                        .color(t.dim)
+                        .w(gutter_w)
+                        .shrink_by(0.0)
+                        .align(rune::Align::End),
+                )
+                .child(
+                    crate::metrics::apply_code_ligatures(
+                        text(rendered.to_owned()).font(TextStyle::new(size, 400.0).mono()),
+                        rendered.len(),
+                        m.ligatures,
+                    )
+                    .color(t.code_fg)
+                    .spans(embed_spans(t, l, size))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .nowrap(),
+                ),
+        );
+    }
+    let hidden = pv.total_lines.saturating_sub(shown);
+    if hidden > 0 {
+        lines = lines.child(
+            row()
+                .w_full()
+                .h(line_h)
+                .gap(12.0)
+                .center_y()
+                .child(
+                    text("⋯")
+                        .font(TextStyle::new(size, 500.0).mono())
+                        .color(t.dim)
+                        .w(gutter_w)
+                        .shrink_by(0.0)
+                        .align(rune::Align::End),
+                )
+                .child(
+                    text(format!(
+                        "{hidden} more line{} · open to read the whole symbol",
+                        if hidden == 1 { "" } else { "s" }
+                    ))
+                    .font(TextStyle::new(11.5, 500.0))
+                    .color(t.muted)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+                ),
+        );
+    }
+    lines
+}
+
+/// A live, read-only Rust symbol embedded in rich Markdown: the symbol and its file in a
+/// header with Edit (reveal the directive's source) and Open (jump to the symbol) actions,
+/// then its highlighted lines under their real line numbers. Pressing the code opens it too.
+#[allow(clippy::too_many_arguments)]
+fn rust_embed_card(
+    t: &Theme,
+    m: CodeMetrics,
+    pane_id: PaneId,
+    path: &str,
+    symbol: &str,
+    start_line: usize,
+    preview: Option<&RustEmbedPreview>,
+    enter: impl Fn(&mut UiState) + Copy + 'static,
+) -> El {
+    let key = format!("rust-embed-{}-{start_line}", pane_id.0);
+    let open = move |s: &mut UiState| {
+        s.host.command(UiCommand::OpenRustEmbed {
+            pane: pane_id,
+            line: start_line,
+        });
+    };
+    let failed = preview.is_some_and(|p| p.error.is_some());
+    let symbol_label = if symbol.is_empty() { "symbol" } else { symbol };
+    let location = match preview {
+        Some(p) if p.error.is_none() && p.total_lines > 0 => {
+            let end = p.first_line + p.total_lines - 1;
+            format!("{path}:{}–{end}", p.first_line)
+        }
+        _ => path.to_owned(),
+    };
+    let names = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(1.0)
+        .child(
+            text(symbol_label.to_owned())
+                .font(TextStyle::new(13.0, 650.0).mono())
+                .color(if failed { t.muted } else { t.function })
+                .truncate()
+                .help_when_truncated(symbol_label.to_owned()),
+        )
+        .child(
+            text(location.clone())
+                .font(TextStyle::new(11.0, 450.0))
+                .color(t.muted)
+                .truncate_middle()
+                .help_when_truncated(location),
+        );
+    let mut header = row()
+        .key(format!("{key}-head"))
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            el().size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .shrink_by(0.0)
+                .fill(t.float)
+                .border(1.0, t.hairline)
+                .child(icons::glyph(
+                    "file-rust",
+                    13.0,
+                    icons::file_tone(t, "file-rust"),
+                )),
+        )
+        .child(names);
+    if preview.is_some_and(|p| p.unsaved) {
+        header = header.child(
+            row()
+                .key(format!("{key}-unsaved"))
+                .h(18.0)
+                .px(7.0)
+                .gap(5.0)
+                .radius(9.0)
+                .center_y()
+                .shrink_by(0.0)
+                .fill(t.warning.alpha(0.12))
+                .help("Shows edits not yet saved to disk")
+                .child(el().size(6.0, 6.0).radius(3.0).fill(t.warning))
+                .child(
+                    text("unsaved")
+                        .font(TextStyle::new(10.5, 600.0))
+                        .color(t.warning),
+                ),
+        );
+    }
+    header = header
+        .child(embed_action(
+            format!("{key}-edit"),
+            "pencil",
+            None,
+            "Edit embed source",
+            t.muted,
+            enter,
+        ))
+        .child(embed_action(
+            format!("{key}-open"),
+            "arrow-up-right",
+            Some("Open"),
+            "Open symbol",
+            t.accent,
+            open,
+        ));
+    let body = el()
+        .key(format!("{key}-body"))
+        .w_full()
+        .min_w(0.0)
+        .label("Open symbol")
+        .on_press(open)
+        .child(embed_body(t, m, &key, preview));
+    card(t)
+        .key(key)
+        .padding(10.0)
+        .gap(8.0)
+        .min_w(0.0)
+        .hover_border(t.hairline_strong)
+        .child(header)
+        .child(el().w_full().h(1.0).fill(t.hairline))
+        .child(body)
+}
+
 fn render_island(
     s: &UiState,
     t: &Theme,
@@ -1377,6 +1672,21 @@ fn render_island(
             .py(8.0)
             .on_press(enter)
             .child(table_card(t, headers, rows)),
+        IslandKind::RustEmbed {
+            path,
+            symbol,
+            start_line,
+            ..
+        } => row().w_full().px(MD_PAD_X).py(6.0).child(rust_embed_card(
+            t,
+            s.metrics(),
+            pane_id,
+            path,
+            symbol,
+            *start_line,
+            s.host.rust_embed(pane_id, *start_line),
+            enter,
+        )),
         IslandKind::CodeBlock { lang, source, .. } => row()
             .w_full()
             .px(MD_PAD_X)

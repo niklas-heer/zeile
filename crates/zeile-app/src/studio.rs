@@ -2032,6 +2032,7 @@ impl Controller {
     }
 
     pub(crate) fn note_input(&mut self) {
+        self.live_notes.cancel_jump();
         self.studio.last_input = Some(Instant::now());
     }
 

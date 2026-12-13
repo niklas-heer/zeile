@@ -2,7 +2,7 @@
 //! `zeile [files_or_dir...]`: the Zeile editor.
 //!
 //! With no arguments Zeile restores the last session for the current directory, or opens a
-//! welcome workspace. `zeile init|plugin|theme|stats|projects|doctor` run headless
+//! Start Page. `zeile init|plugin|theme|stats|projects|doctor` run headless
 //! subcommands (see [`cli`]). `--snap PATH --scene NAME` renders a scene headlessly
 //! (Rune's own flags); see [`scenes::SCENES`] for the names.
 
@@ -12,6 +12,7 @@ mod controller;
 mod convert;
 mod git_workbench;
 mod inspector;
+mod live_notes;
 mod notes;
 mod overlay;
 mod plugins;
@@ -36,7 +37,7 @@ usage: zeile [FILE|DIR]...
        zeile COMMAND [ARGS] [--json]
 
 Opens files (or a directory as the workspace root). Without arguments, restores the last
-session for the current directory or opens a welcome workspace. To open a file named like
+session for the current directory or opens the Start Page. To open a file named like
 a command, write `./doctor`.
 
 Options:
@@ -45,6 +46,8 @@ Options:
   --snap PATH --scene S  render scene S headlessly. Scenes:
                            code       Rust with tabs, git gutter, a warning, and the outline
                            markdown   rich Markdown with a live Mermaid diagram
+                           live_notes Markdown and its linked Rust function side by side
+                           time_travel replay a Morrow plugin with a different input
                            git        the Morrow git status buffer with a diff preview
                            palette    the unified palette with a live file preview
                            stress     a 100,000-line buffer
@@ -116,7 +119,6 @@ fn main() {
     } else if launched_from_root || c.restore_session() == 0 {
         // Nothing to come back to (or launched from Finder/launcher at `/`):
         // greet on the start page with recent projects ready to pick.
-        scenes::welcome(&mut c);
         c.open_start_page();
     }
     let launch = LaunchSpec {

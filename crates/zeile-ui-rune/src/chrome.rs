@@ -354,7 +354,7 @@ fn icon_button(t: &Theme, ws: &Workspace, b: IconButton) -> El {
 /// The live chord for `cmd` in the active keymap home's resting mode, as the home writes
 /// it (`space f`, `C-x C-f`, `SPC f f`). Doom prefers its leader tree over `M-x` shortcuts,
 /// and plain letter chords win over punctuation or shifted ones.
-pub(crate) fn hint_keys(ws: &Workspace, cmd: CommandId) -> Option<String> {
+pub fn hint_keys(ws: &Workspace, cmd: CommandId) -> Option<String> {
     let km = ws.keymap();
     let preset = km.preset();
     // VS Code and Zed people read `Ctrl+Shift+P` (or `⇧⌘P`), not `C-S-p`.

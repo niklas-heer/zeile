@@ -192,6 +192,30 @@ pub fn apply_git_status(entries: &mut [DirEntryInfo], status: &[GitStatusItem]) 
     }
 }
 
+/// A preview must see the whole file to detect ambiguous function names.
+/// Refuse oversized input instead of parsing a possibly misleading prefix.
+pub(crate) fn read_embed(root: &Path, rel: &str) -> Result<DocumentText, &'static str> {
+    use crate::syntax::RUST_SNIPPET_MAX_DOC_BYTES as LIMIT;
+
+    let (root, path) = resolve_inside(root, rel).map_err(|_| "Cannot find this workspace file")?;
+    // One stable path per card, including when a symlink is retargeted.
+    if path != root.join(rel) || path.extension().is_none_or(|ext| ext != "rs") || !path.is_file() {
+        return Err("Use a direct path to a Rust file in this workspace");
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(LIMIT as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|_| "Cannot read this Rust file")?;
+    if bytes.len() > LIMIT {
+        return Err("Rust source is too large for a snippet");
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| "Expected UTF-8 Rust source")?;
+    if text.contains('\0') {
+        return Err("Expected UTF-8 Rust source");
+    }
+    Ok(DocumentText::from(text))
+}
+
 /// Loads the first `max_lines` lines (and at most [`MAX_PREVIEW_BYTES`]) of
 /// a workspace file with Tree-sitter (or built-in lexer) highlight spans.
 ///
@@ -401,6 +425,35 @@ mod tests {
 
     use super::*;
     use crate::test_support::TempDir;
+
+    #[test]
+    fn embedded_source_is_confined_and_never_partially_decoded() {
+        let dir = TempDir::new("embed");
+        dir.write("src/lib.rs", "fn café() {}");
+        dir.write("raw.txt", "fn secret() {}");
+        dir.write("binary.rs", "fn invalid() {}\0");
+        assert_eq!(
+            read_embed(dir.path(), "src/lib.rs").unwrap().to_string(),
+            "fn café() {}"
+        );
+        for bad in [
+            "src/../raw.txt",
+            "raw.txt",
+            "binary.rs",
+            "src",
+            "/etc/passwd",
+            "../lib.rs",
+        ] {
+            assert!(read_embed(dir.path(), bad).is_err(), "{bad}");
+        }
+        #[cfg(unix)]
+        {
+            let other = TempDir::new("outside");
+            other.write("private.rs", "fn secret() {}");
+            std::os::unix::fs::symlink(other.path(), dir.path().join("link")).unwrap();
+            assert!(read_embed(dir.path(), "link/private.rs").is_err());
+        }
+    }
 
     fn names(entries: &[DirEntryInfo]) -> Vec<&str> {
         entries.iter().map(|e| e.name.as_str()).collect()

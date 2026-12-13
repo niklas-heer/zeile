@@ -1910,4 +1910,104 @@ mod tests {
         );
         assert!(p.row_spec(1).badges.is_empty());
     }
+
+    #[test]
+    fn rust_embed_projection_collapses_and_reveals_on_caret_or_selection() {
+        let src = "intro\n![[src/lib.rs#add_one]]\nafter\n";
+        let mut doc = TextDocument::new(DocumentText::from(src));
+        doc.set_language(LanguageId::Markdown);
+        let buf = BufferKind::Text(doc);
+        let deco = BufferDecorations::default();
+        let parsed = crate::markdown::parse_markdown_document(buf.text().expect("text"));
+
+        // Untouched in rich Markdown: collapses to RustEmbed island.
+        let away = Projection::with_parsed_markdown(
+            &buf,
+            ProjectionKind::MarkdownRich,
+            &caret(0),
+            &[],
+            &deco,
+            None,
+            ProjectionOptions::default(),
+            &parsed,
+        );
+        assert_eq!(away.row_count(), 4);
+        let embed = away.row_spec(1);
+        assert_eq!(
+            embed.kind,
+            RowKind::Island(IslandKind::RustEmbed {
+                path: "src/lib.rs".into(),
+                symbol: "add_one".into(),
+                start_line: 1,
+                end_line: 1,
+            })
+        );
+        assert_eq!(embed.source_line, 1);
+        assert_eq!(embed.source_byte_start, line_start(src, 1));
+        assert_eq!(
+            embed.source_byte_end,
+            line_start(src, 1) + "![[src/lib.rs#add_one]]".len()
+        );
+        assert_eq!(away.source_line_to_row(1), 1);
+        assert_eq!(away.row_to_source_line(1), 1);
+        let heights = away.height_index(20.0);
+        assert!(heights.height(1) > 20.0);
+
+        // Caret on embed line: reveals original raw text.
+        let on_embed = Projection::with_parsed_markdown(
+            &buf,
+            ProjectionKind::MarkdownRich,
+            &caret(line_start(src, 1) + 5),
+            &[],
+            &deco,
+            None,
+            ProjectionOptions::default(),
+            &parsed,
+        );
+        let raw_row = on_embed.row_spec(1);
+        assert_eq!(raw_row.kind, RowKind::MarkdownParagraph);
+        assert_eq!(raw_row.text, "![[src/lib.rs#add_one]]");
+        assert!(raw_row.conceal.is_empty());
+        assert_eq!(raw_row.visible_text(), "![[src/lib.rs#add_one]]");
+        assert!(raw_row.is_active);
+
+        // Selection spanning across the embed line (caret on line 2): reveals raw text.
+        let spanning = SelectionSet::from_range(SelectionRange::new(
+            ByteOffset(0),
+            ByteOffset(line_start(src, 2) + 3),
+        ));
+        let selected = Projection::with_parsed_markdown(
+            &buf,
+            ProjectionKind::MarkdownRich,
+            &spanning,
+            &[],
+            &deco,
+            None,
+            ProjectionOptions::default(),
+            &parsed,
+        );
+        let sel_row = selected.row_spec(1);
+        assert_eq!(sel_row.kind, RowKind::MarkdownParagraph);
+        assert!(sel_row.conceal.is_empty());
+        assert_eq!(sel_row.visible_text(), "![[src/lib.rs#add_one]]");
+
+        // RawSource, Code, and OrgRich never collapse Rust embeds.
+        for kind in [ProjectionKind::RawSource, ProjectionKind::Code] {
+            let p = Projection::new(&buf, kind, &caret(0), &[], &deco, None);
+            assert!(!p.row_spec(1).is_island(), "{kind:?}");
+            assert_eq!(p.row_spec(1).visible_text(), "![[src/lib.rs#add_one]]");
+        }
+        let mut org_doc = TextDocument::new(DocumentText::from(src));
+        org_doc.set_language(LanguageId::Org);
+        let org_buf = BufferKind::Text(org_doc);
+        let org = Projection::new(
+            &org_buf,
+            ProjectionKind::OrgRich,
+            &caret(0),
+            &[],
+            &deco,
+            None,
+        );
+        assert!(!org.row_spec(1).is_island());
+    }
 }

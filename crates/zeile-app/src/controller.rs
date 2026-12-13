@@ -241,6 +241,7 @@ impl PromptState {
 /// The editor behind the UI.
 pub struct Controller {
     pub(crate) ws: Workspace,
+    pub(crate) live_notes: crate::live_notes::LiveNotes,
     pub(crate) root: PathBuf,
     pub(crate) opts: ControllerOptions,
     pub(crate) hub: ServiceHub,
@@ -419,6 +420,7 @@ impl Controller {
         }
         let mut c = Self {
             ws: Workspace::new(),
+            live_notes: Default::default(),
             root,
             opts,
             hub,
@@ -971,6 +973,7 @@ impl Controller {
             self.decorations.remove(&id);
             self.symbols.remove(&id);
             self.viewports.remove(&id);
+            self.live_notes.forget(id);
             self.forget_search_marks(id);
             self.hub.syntax_close(id);
             if self.source == Some(id) {
@@ -1021,6 +1024,16 @@ impl Controller {
         let Some(BufferKind::Text(doc)) = self.ws.buffer_mut(id) else {
             return;
         };
+        if prev
+            .as_ref()
+            .is_none_or(|p| p.path != path || p.language != language)
+        {
+            self.live_notes
+                .track_source(id, path.as_deref().filter(|_| language == LanguageId::Rust));
+        }
+        if language == LanguageId::Markdown {
+            self.live_notes.note_changed(id);
+        }
         let edits = doc.take_syntax_edits();
         let text = doc.text().clone();
         if self.offline {
@@ -1265,6 +1278,15 @@ impl Controller {
                         .set_status(Severity::Error, format!("git {op:?}: {e}"));
                 }
             }
+            ServiceReply::RustEmbed {
+                buffer_id,
+                line,
+                request_id,
+                result,
+                ..
+            } => {
+                self.receive_embed((buffer_id, line), request_id, result);
+            }
             ServiceReply::VaultGraph { request_id, graph } => {
                 self.on_vault_graph(request_id, graph);
             }
@@ -1342,6 +1364,7 @@ impl Controller {
     }
 
     pub(crate) fn on_file_changed(&mut self, path: &Path, kind: WatchEventKind) {
+        self.live_notes.invalidate_file(&self.root, path);
         let buffer = self.buffer_for_path(path);
         let following = self.studio.agent.follow_enabled && kind != WatchEventKind::Removed;
         // The root is canonical; compare against the canonical path so symlinked
@@ -2156,6 +2179,7 @@ impl Controller {
     pub(crate) fn reset_workspace_state(&mut self) {
         let preset = self.ws.keymap().preset();
         self.ws = Workspace::new();
+        self.live_notes = Default::default();
         self.set_keymap_preset(preset);
         self.decorations.clear();
         self.symbols.clear();
@@ -2448,6 +2472,7 @@ impl Controller {
             .and_then(|s| self.text_doc(s))
             .and_then(TextDocument::path);
         let mut session = Session::capture(&self.ws, &self.root, active);
+        self.preserve_tour_session(&mut session);
         session.theme.clone_from(&self.chosen_theme);
         session.keymap = self.chosen_keymap.map(|p| p.id().to_owned());
         session
@@ -2725,6 +2750,10 @@ impl EditorHost for Controller {
 
     fn toasts(&self) -> &[UiToast] {
         self.toasts.items()
+    }
+
+    fn rust_embed(&self, pane: PaneId, line: usize) -> Option<&zeile_ui_rune::RustEmbedPreview> {
+        self.embed_preview(pane, line)
     }
 
     fn start_page(&self) -> Option<&StartPage> {
@@ -3026,6 +3055,7 @@ impl EditorHost for Controller {
             UiCommand::SelectTheme(name) => self.select_theme(&name),
             UiCommand::OpenRecentProject(path) => self.open_recent_project(&path),
             UiCommand::NewNote => self.new_note(),
+            UiCommand::OpenRustEmbed { pane, line } => self.open_embed(pane, line),
             UiCommand::StartTour => self.start_tour(),
             UiCommand::CloseStartPage => self.close_start_page(),
             UiCommand::Git(cmd) => self.git_command(cmd),

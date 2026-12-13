@@ -336,6 +336,13 @@ pub enum IslandKind {
         start_line: usize,
         end_line: usize,
     },
+    /// A standalone Rust live embed (`![[path/to/file.rs#symbol]]`).
+    RustEmbed {
+        path: String,
+        symbol: String,
+        start_line: usize,
+        end_line: usize,
+    },
     /// Folded lines collapsed into one placeholder row.
     FoldPlaceholder {
         hidden_lines: usize,
@@ -360,6 +367,11 @@ impl IslandKind {
                 ..
             }
             | Self::CodeBlock {
+                start_line,
+                end_line,
+                ..
+            }
+            | Self::RustEmbed {
                 start_line,
                 end_line,
                 ..
@@ -511,7 +523,8 @@ impl RowSpec {
         self.display_map().visible_text(&self.text)
     }
 
-    /// True when the row is an island (Mermaid, table, code block, or fold).
+    /// True when the row is an island (Mermaid, table, code block, Rust embed,
+    /// or fold).
     #[must_use]
     pub const fn is_island(&self) -> bool {
         matches!(self.kind, RowKind::Island(_))

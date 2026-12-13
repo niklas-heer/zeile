@@ -51,6 +51,7 @@ pub const SCENES: &[&str] = &[
     "settings",
     "reviews",
     "time_travel",
+    "live_notes",
 ];
 
 /// The manifest beside the sample parser: a second tab in the code scenes.
@@ -259,6 +260,12 @@ pub fn apply(c: &mut Controller, name: &str) {
         "settings" => settings(c),
         "reviews" => reviews(c),
         "time_travel" => time_travel(c),
+        "live_notes" => {
+            c.start_tour();
+            if let Some(code) = c.prime_tour() {
+                highlight_buffer(c, code, LanguageId::Rust, 0..20);
+            }
+        }
         other => c.ws.set_status(
             zeile_core::Severity::Error,
             format!(
@@ -273,6 +280,7 @@ pub fn apply(c: &mut Controller, name: &str) {
 fn reset(c: &mut Controller) {
     c.offline = true;
     c.ws = Workspace::new();
+    c.live_notes = Default::default();
     c.decorations.clear();
     c.symbols.clear();
     c.diagnostics.clear();
@@ -340,8 +348,13 @@ fn open_highlighted(
         SceneBuffer::Scratch(name) => c.open_scratch(name, text, language),
     };
     c.drop_empty_scratch();
+    highlight_buffer(c, id, language, lines);
+    id
+}
+
+fn highlight_buffer(c: &mut Controller, id: BufferId, language: LanguageId, lines: Range<usize>) {
     let Some(doc) = c.text_doc(id) else {
-        return id;
+        return;
     };
     let doc_text = doc.text().clone();
     let mut engine = SyntaxEngine::new();
@@ -359,7 +372,6 @@ fn open_highlighted(
         })
         .collect();
     c.symbols.insert(id, symbols);
-    id
 }
 
 /// Selects `needle`'s first occurrence (anchor at its start, head on its last byte).
@@ -594,7 +606,7 @@ fn palette(c: &mut Controller) {
     }
 }
 
-/// The start page over a quiet workspace: four keymap homes, the signature themes, and
+/// The start page over a quiet workspace: six keymap homes, the signature themes, and
 /// recent projects.
 fn start(c: &mut Controller) {
     // A clean buffer behind the page: no diff counts or warnings in the status bar.

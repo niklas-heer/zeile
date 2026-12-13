@@ -98,6 +98,34 @@ fn markdown_frame_renders_islands() {
 }
 
 #[test]
+fn rust_card_opens_source_and_the_pencil_reveals_the_directive() {
+    let source = "# Client\n\n![[src/lib.rs#Client::new]]\n";
+    let mut ws = Workspace::new();
+    ws.open_document(doc_with_path(source, "guide.md"));
+    let pane = ws.active_pane_id();
+    let mut rt = runtime(SimpleHost::new(ws));
+    for action in ["open", "body"] {
+        rt.click(&format!("rust-embed-1-2-{action}"));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            host(&rt).commands().last(),
+            Some(&UiCommand::OpenRustEmbed { pane, line: 2 })
+        );
+    }
+    rt.click("rust-embed-1-2-edit");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        host(&rt).commands().last(),
+        Some(&UiCommand::Click {
+            pane,
+            offset: zeile_core::ByteOffset("# Client\n\n".len()),
+        })
+    );
+    assert!(rt.find("rust-embed-1-2").is_none());
+    assert_eq!(active_text(&rt), source);
+}
+
+#[test]
 fn generated_git_buffer_renders() {
     let mut ws = Workspace::new();
     let mut head = GeneratedLine::new("Unstaged changes (1)");

@@ -620,29 +620,6 @@ impl Controller {
         self.status(Severity::Info, format!("New note {name} (unsaved)"));
     }
 
-    /// The guided tour: the welcome note, rendered rich.
-    pub(crate) fn start_tour(&mut self) {
-        let existing = self.ws.buffers().find_map(|(id, b)| {
-            let doc = b.as_text_document()?;
-            (doc.path().is_none() && doc.title() == "welcome.md").then_some(id)
-        });
-        let id = match existing {
-            Some(id) => {
-                self.show_text_buffer(id);
-                id
-            }
-            None => self.open_scratch(
-                "welcome.md",
-                crate::scenes::SAMPLE_MARKDOWN,
-                LanguageId::Markdown,
-            ),
-        };
-        self.drop_empty_scratch();
-        let projection = self.rich_projection(id);
-        self.ws.active_pane_mut().projection = projection;
-        self.close_start_page();
-    }
-
     // ----- pointer -------------------------------------------------------------------
 
     /// A double-click, triple-click, or drag at `offset` of the buffer in `pane`.

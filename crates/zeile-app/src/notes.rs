@@ -338,6 +338,8 @@ impl Controller {
         let doc = self.text_doc(id)?;
         Some(match doc.path() {
             Some(p) => self.rel_path(p),
+            // Scratch examples must never shadow real files or vault entries.
+            None if self.live_notes.is_tour_buffer(id) => return None,
             None => doc.title(),
         })
     }
@@ -711,6 +713,24 @@ impl Controller {
         let at = pane.selections.primary().cursor(&text);
         let line = text.byte_to_line(at).0;
         let col = at.0 - text.line_start_byte(LineIdx(line)).0;
+        if self
+            .ws
+            .active_document()
+            .is_some_and(|doc| doc.language() == LanguageId::Markdown)
+            && zeile_display::rust_embed_in_line(&text.line_text_without_newline(LineIdx(line)))
+                .is_some()
+        {
+            let parsed = zeile_display::parse_markdown_document(&text);
+            if parsed.blocks().iter().any(|b| {
+                b.start_line == line
+                    && matches!(b.kind, zeile_display::MarkdownBlockKind::RustEmbed { .. })
+            }) {
+                self.open_embed(pane.id, line);
+            } else {
+                self.status(Severity::Info, "No live link under the cursor");
+            }
+            return;
+        }
         let Some(target) = zeile_display::link_target_at(&text, line, col) else {
             self.status(Severity::Info, "No link under the cursor");
             return;

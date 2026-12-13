@@ -4,12 +4,27 @@
 
 # Zeile
 
-Zeile is a native, GPU-rendered modal editor written in Rust for people who write code, Markdown notes, and Org-mode plans every day.
+Zeile is a native, GPU-rendered editor for code, Markdown notes and Org plans. It runs on [Rune](https://github.com/anomalyco/rune) and uses [Morrow](https://github.com/morrow-lang/morrow) for [plugins](plugins/), [keymaps and themes](presets/).
 
-If you use Neovim, Helix, or Emacs, you know the tradeoff. Terminal grids make code fast, then flatten Markdown, Org outlines, tables, and diagrams into plain monospace text. You end up juggling a terminal editor for code, Obsidian for linked notes, another tool for planning, and separate windows for coding agents and terminals.
+## Try live notes
 
-Zeile brings those workflows into one native app built on [Morrow v1.0](https://github.com/morrow-lang/morrow) and [Rune](https://github.com/anomalyco/rune). Every built-in feature lives as readable, unit-tested Morrow 1.0 source right at the root of this repository in [`plugins/`](plugins/) (12 built-in plugins with explicit `pure` / `uses [...]` capability ceilings and parameterized `assume(...)` property tests: Files, Outline, Diagnostics, Git Status, Forge Reviews, Org Mode, Vault Graph, Agent Studio, Projects, Terminal Companion, Zeile Wrapped, and Plugin Manager) and [`presets/`](presets/) (6 keymap homes and pure-Morrow themes), using the exact same public refined-type and policy-checked [`editor.mr`](plugins/editor.mr) API available to users.
+On the Start Page, choose **Try live notes**. You can reopen the page with `space h s` in Helix. Change the retry limit from `3` to `5` in the Rust pane. The Markdown note shows your edit before you save. Both files live in memory, so you can try this offline without opening a project.
 
+![Zeile showing the retry function in a Markdown note beside its Rust source](assets/screenshots/live_notes.png)
+
+To use this in your own notes, put a link on its own line in Markdown. Give the path from the workspace root and the function name, as in `![[src/lib.rs#parse]]`. If two types have a method called `new`, use `![[src/lib.rs#Client::new]]`.
+
+Open this README from the Zeile repository root to try the link below. It shows the function that chooses which files to open at launch.
+
+![[crates/zeile-app/src/main.rs#resolve_launch_target]]
+
+Choose **Open** on the card or press `g f` on the link in Helix. Zeile opens the source beside your note. The card shows the first ten lines and marks unsaved edits. Use the pencil to edit the link. If you rename the function, update the link too.
+
+Zeile reads direct paths to UTF-8 Rust files up to 8 MiB inside the workspace. It skips symbolic links and reports missing or ambiguous names on the card.
+
+## More features
+
+- **Session restore.** Reopen a project to return to your splits, focused pane, selections and Markdown view. Code panes also remember their scroll position. Save edits before quitting. Sessions leave out buffer contents.
 - **T3 Code-style Multi-Project AI Agent Studio (`space A`, `Ctrl/Cmd+Shift+A`).** Orchestrate parallel coding-agent threads across all your `repot` projects with optional isolated `git worktree` checkouts, streaming turns, tool-call cards, inline approvals, and Live Edit Follow (`space F`). Integrates **9 TOS-safe official provider lanes** with zero OAuth spoofing or private web scraping: official first-party CLIs (`claude`, `codex`, `gemini`), open ACP harnesses (`pi`, `opencode`, or custom `ZEILE_ACP_ARGV`), official BYOK APIs (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` passed via stdin-only curl config), and local `Ollama`. Threads persist privately in `~/.local/share/zeile/threads.db` (`0600` permissions).
 - **Six built-in keymap homes including VS Code and Zed (`space t k`, `Ctrl/Cmd+K Ctrl/Cmd+S`).** Choose **Helix**, **Neovim**, **Emacs**, **Doom Emacs**, **VS Code**, or **Zed** from the Start Page or Config Studio. VS Code and Zed homes start in modeless editing (typing inserts immediately, `Esc` clears selections without trapping you in Normal mode, and native `Cmd`/`Ctrl` shortcuts work out of the box).
 
@@ -42,7 +57,7 @@ Zeile brings those workflows into one native app built on [Morrow v1.0](https://
 
 ### First-run Start Page and Code editing (Zeile Dark & Zeile Light)
 
-![Zeile first-run Start Page with four keymap homes, themes, and recent projects](assets/screenshots/start.png)
+![Zeile first-run Start Page with six keymap homes, themes, and recent projects](assets/screenshots/start.png)
 
 ![Zeile Code view editing Rust with buffer tabs, breadcrumbs, indent guides, overview ruler, and Outline tree](assets/screenshots/code.png)
 
@@ -116,10 +131,11 @@ cargo build --release -p zeile-app
 
 ## Quick start and CLI
 
-Open a file or try any of the 19 built-in demo scenes (`code`, `light`, `start`, `palette`, `whichkey`, `git_workbench`, `reviews`, `settings`, `markdown`, `git`, `stress`, `themes`, `inspector`, `org`, `graph`, `zen`, `agent`, `terminal`, `wrapped`):
+Open a file or try any of the 21 built-in demo scenes (`code`, `light`, `start`, `live_notes`, `time_travel`, `palette`, `whichkey`, `git_workbench`, `reviews`, `settings`, `markdown`, `git`, `stress`, `themes`, `inspector`, `org`, `graph`, `zen`, `agent`, `terminal`, `wrapped`):
 
 ```sh
 zeile path/to/file.rs
+zeile --scene live_notes --snap live-notes.png --size 1280x800
 zeile --scene agent
 zeile --scene wrapped
 zeile --scene graph --snap preview.png --size 1280x800
@@ -149,6 +165,8 @@ Switch homes at any time with `:keymap <name>`, the Keymap Picker (`space t k` o
 | **Neovim** | Verb-first modal | `dd` / `yy`, `C-p` files, `space g g` Git, `space A` agent, `C-\`` terminal, `space z` Zen |
 | **Emacs** | Chorded, Insert-first | `C-x C-f` files, `M-x` palette, `C-x p` projects, `C-c A` agent, `C-\`` terminal, `C-c z` Zen |
 | **Doom Emacs** | Evil motions + mnemonic `SPC` | `SPC f f` files, `SPC p p` projects, `SPC g g` Git, `SPC A` agent, `SPC W` wrapped, `SPC z` Zen |
+| **VS Code** | Modeless | `Ctrl+P` files, `Ctrl+Shift+P` palette, `Ctrl+Shift+G` Git |
+| **Zed** | Modeless | `Ctrl+P` files, `Ctrl+Shift+P` palette, `Ctrl+J` terminal |
 
 ## Configuration, themes, and plugins
 
@@ -179,10 +197,10 @@ Zeile uses a seven-crate Rust workspace with `#![forbid(unsafe_code)]` and zero 
 
 | Crate | Responsibility |
 | --- | --- |
-| `crates/zeile-core` | Rope document model, fold-safe editing, transactions, 4 keymap homes, key trace, splits |
+| `crates/zeile-core` | Rope document model, fold-safe editing, transactions, 6 keymap homes, key trace, splits |
 | `crates/zeile-display` | Line display maps, cached Markdown and Org projections, wikilinks, 42-theme catalog |
 | `crates/zeile-services` | Tree-sitter, vault graph, Org agenda, PTY terminal, SQLite stats, Omarchy, `repot`, LSP |
-| `crates/zeile-protocol` | Public Morrow ABI (`editor.mr`), 10 built-in plugins, presets, graph and panel validator |
+| `crates/zeile-protocol` | Public Morrow ABI (`editor.mr`), 12 built-in plugins, presets, graph and panel validator |
 | `crates/zeile-plugin-host` | Stepped Morrow VM runner, fuel budgets, pure theme loader, lockfile, replay verifier |
 | `crates/zeile-ui-rune` | GPU UI, 3D HeroCards, frosted overlays, Knowledge Graph, PTY drawer, Zen mode, IME |
 | `crates/zeile-app` | Binary entry point, headless CLI, controller, pickers, Inspector, session restore |

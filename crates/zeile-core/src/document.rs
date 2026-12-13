@@ -172,6 +172,28 @@ pub enum LanguageId {
     Plain,
 }
 
+/// Split a Rust function reference into an optional type and the function name.
+/// Both Markdown recognition and Rust lookup use this same small grammar.
+#[must_use]
+pub fn rust_symbol_parts(symbol: &str) -> Option<(Option<&str>, &str)> {
+    fn identifier(name: &str) -> bool {
+        let bare = name.strip_prefix("r#").unwrap_or(name);
+        let mut chars = bare.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        (first == '_' || first.is_alphabetic())
+            && chars.all(|c| c == '_' || c.is_alphanumeric())
+            && bare != "_"
+    }
+    let (owner, name) = match symbol.split_once("::") {
+        Some((owner, name)) if identifier(owner) => (Some(owner), name),
+        Some(_) => return None,
+        None => (None, symbol),
+    };
+    identifier(name).then_some((owner, name))
+}
+
 impl LanguageId {
     /// Detects the language from a path's extension or file name.
     #[must_use]

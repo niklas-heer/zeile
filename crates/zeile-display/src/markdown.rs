@@ -20,7 +20,7 @@
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use zeile_core::{ByteOffset, DocumentText, LineIdx};
 
-use crate::links::{tags_in_line, wikilinks_in_line};
+use crate::links::{rust_embed_in_line, tags_in_line, wikilinks_in_line};
 use crate::runs::{Layer, TIER_BLOCK, TIER_INLINE, TIER_MARKER, TIER_SYNTAX, flatten};
 use crate::scene::{
     ConcealRange, DisplayFace, IslandKind, RowKind, StyledRun, UnderlineKind, normalize_conceal,
@@ -31,10 +31,13 @@ use crate::scene::{
 pub struct MarkdownOptions {
     /// Conceal syntax markers on untouched lines and spans.
     pub conceal: bool,
-    /// Collapse untouched Mermaid blocks and tables into islands.
+    /// Collapse untouched Mermaid blocks, tables, and standalone Rust embeds
+    /// into islands.
     pub islands: bool,
     /// Also collapse other untouched fenced code blocks into islands.
     pub code_block_islands: bool,
+    /// Keep a linked function visible after following it into another pane.
+    pub inactive_embeds: bool,
     /// Scale heading rows (H1 1.9, H2 1.45, H3 1.2).
     pub scale_headings: bool,
 }
@@ -45,6 +48,7 @@ impl MarkdownOptions {
         conceal: true,
         islands: true,
         code_block_islands: false,
+        inactive_embeds: false,
         scale_headings: true,
     };
 
@@ -53,6 +57,7 @@ impl MarkdownOptions {
         conceal: false,
         islands: false,
         code_block_islands: false,
+        inactive_embeds: false,
         scale_headings: false,
     };
 }
@@ -142,7 +147,8 @@ pub(crate) const PRIO_TABLE: u8 = 5;
 pub(crate) const PRIO_CODE_LINE: u8 = 6;
 pub(crate) const PRIO_CODE_FENCE: u8 = 7;
 
-/// A fenced code block or table that may collapse into an island.
+/// A fenced code block, table, or standalone Rust embed that may collapse into
+/// an island.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MarkdownBlock {
     pub kind: MarkdownBlockKind,
@@ -164,6 +170,8 @@ pub enum MarkdownBlockKind {
         headers: Vec<String>,
         rows: Vec<Vec<String>>,
     },
+    /// A standalone Rust live embed (`![[path/to/file.rs#symbol]]`).
+    RustEmbed { path: String, symbol: String },
 }
 
 /// The caret-independent result of parsing a Markdown document: per-line
@@ -200,7 +208,7 @@ impl ParsedMarkdown {
         self.source_len == text.len_bytes() && self.lines.len() == text.line_count()
     }
 
-    /// Fenced code blocks and tables, in source order.
+    /// Fenced code blocks, tables, and standalone Rust embeds, in source order.
     #[must_use]
     pub fn blocks(&self) -> &[MarkdownBlock] {
         &self.blocks
@@ -252,9 +260,10 @@ impl ParsedMarkdown {
             .blocks
             .iter()
             .filter(|b| {
-                !touched_lines
-                    .get(b.start_line..=b.end_line)
-                    .is_some_and(|ls| ls.iter().any(|&t| t))
+                (options.inactive_embeds && matches!(b.kind, MarkdownBlockKind::RustEmbed { .. }))
+                    || !touched_lines
+                        .get(b.start_line..=b.end_line)
+                        .is_some_and(|ls| ls.iter().any(|&t| t))
             })
             .filter_map(|b| {
                 let (start_line, end_line) = (b.start_line, b.end_line);
@@ -275,6 +284,12 @@ impl ParsedMarkdown {
                     MarkdownBlockKind::Table { headers, rows } => Some(IslandKind::Table {
                         headers: headers.clone(),
                         rows: rows.clone(),
+                        start_line,
+                        end_line,
+                    }),
+                    MarkdownBlockKind::RustEmbed { path, symbol } => Some(IslandKind::RustEmbed {
+                        path: path.clone(),
+                        symbol: symbol.clone(),
                         start_line,
                         end_line,
                     }),
@@ -303,6 +318,7 @@ pub(crate) fn island_height(island: &IslandKind, line_height_px: f32) -> f32 {
         IslandKind::CodeBlock { source, .. } => {
             line_height_px * source.lines().count().max(1) as f32
         }
+        IslandKind::RustEmbed { .. } => line_height_px * 8.0,
         IslandKind::FoldPlaceholder { .. } => line_height_px,
     }
 }
@@ -373,6 +389,9 @@ pub(crate) struct Analyzer<'s> {
     pub(crate) blocks: Vec<MarkdownBlock>,
     /// Absolute half-open ranges of inline code spans.
     code_spans: Vec<(usize, usize)>,
+    /// Absolute half-open ranges (HTML blocks, links/images, multi-line
+    /// inline spans) where standalone Rust embeds must not match.
+    non_embed_spans: Vec<(usize, usize)>,
 }
 
 impl<'s> Analyzer<'s> {
@@ -392,6 +411,7 @@ impl<'s> Analyzer<'s> {
             lines: vec![LineAcc::default(); line_count],
             blocks: Vec::new(),
             code_spans: Vec::new(),
+            non_embed_spans: Vec::new(),
         }
     }
 
@@ -646,23 +666,86 @@ impl<'s> Analyzer<'s> {
         }
     }
 
+    /// Recognizes standalone `![[path/to/file.rs#symbol]]` lines outside code,
+    /// HTML, links/images, and multi-line inline spans as collapsible Rust
+    /// embeds. Returns one flag per line marking recognized embeds.
+    fn rust_embeds(&mut self) -> Vec<bool> {
+        let mut is_embed = vec![false; self.lines.len()];
+        let mut added = false;
+        for line in 0..self.lines.len() {
+            if self.lines[line].kind != RowKind::MarkdownParagraph {
+                continue;
+            }
+            let text = self.line_text(line);
+            let Some((path, symbol)) = rust_embed_in_line(text) else {
+                continue;
+            };
+            let (ls, le) = (self.starts[line], self.ends[line]);
+            if overlaps_any(ls, le, &self.code_spans) || overlaps_any(ls, le, &self.non_embed_spans)
+            {
+                continue;
+            }
+            is_embed[line] = true;
+            added = true;
+            self.blocks.push(MarkdownBlock {
+                kind: MarkdownBlockKind::RustEmbed {
+                    path: path.to_owned(),
+                    symbol: symbol.to_owned(),
+                },
+                start_line: line,
+                end_line: line,
+            });
+            // Clear any accidental intra-line CommonMark emphasis/markers
+            // (e.g. `_helper_` in `![[src/lib.rs#_helper_]]`) so the raw
+            // source reveals cleanly without bogus conceal ranges.
+            self.lines[line].layers.clear();
+            self.lines[line].markers.clear();
+            let lead = text.len() - text.trim_start_matches([' ', '\t']).len();
+            let trail = text.len() - text.trim_end_matches([' ', '\t']).len();
+            let embed_start = ls + lead;
+            let embed_end = ls + text.len() - trail;
+            self.layer(
+                embed_start,
+                embed_start + 3,
+                TIER_SYNTAX,
+                DisplayFace::SyntaxDim,
+            );
+            self.layer(
+                embed_start + 3,
+                embed_end - 2,
+                TIER_INLINE,
+                DisplayFace::WikiLink,
+            );
+            self.layer(
+                embed_end - 2,
+                embed_end,
+                TIER_SYNTAX,
+                DisplayFace::SyntaxDim,
+            );
+        }
+        if added {
+            self.blocks.sort_by_key(|b| b.start_line);
+        }
+        is_embed
+    }
+
     /// Styles Obsidian `[[wikilinks]]` and inline `#tags` outside code.
     /// Wikilinks conceal `[[`, `target|`, and `]]`; tags skip headings.
-    fn wikilinks_and_tags(&mut self) {
+    fn wikilinks_and_tags(&mut self, skip_lines: &[bool]) {
         for line in 0..self.lines.len() {
+            if skip_lines.get(line).copied().unwrap_or(false) {
+                continue;
+            }
             let kind = self.lines[line].kind.clone();
             if matches!(kind, RowKind::MarkdownCodeLine | RowKind::MarkdownCodeFence) {
                 continue;
             }
             let text = self.line_text(line);
             let ls = self.starts[line];
-            let in_code = |a: usize, b: usize, spans: &[(usize, usize)]| {
-                spans.iter().any(|&(s, e)| a < e && b > s)
-            };
             let links = wikilinks_in_line(text);
             for link in &links {
                 let (a, b) = (ls + link.start_byte, ls + link.end_byte);
-                if in_code(a, b, &self.code_spans) {
+                if overlaps_any(a, b, &self.code_spans) {
                     continue;
                 }
                 let span = (a, b);
@@ -683,7 +766,7 @@ impl<'s> Analyzer<'s> {
                 let in_link = links
                     .iter()
                     .any(|l| tag.start_byte < l.end_byte && tag.end_byte > l.start_byte);
-                if !in_link && !in_code(a, b, &self.code_spans) {
+                if !in_link && !overlaps_any(a, b, &self.code_spans) {
                     self.layer(a, b, TIER_INLINE, DisplayFace::Tag);
                 }
             }
@@ -857,18 +940,35 @@ pub fn parse_markdown_document(text: &DocumentText) -> ParsedMarkdown {
                     items.push(start);
                     an.item(start);
                 }
-                Tag::Emphasis => an.delimited(start, end, 1, DisplayFace::Italic),
-                Tag::Strong => an.delimited(start, end, 2, DisplayFace::Bold),
+                Tag::Emphasis => {
+                    if an.line_of(start) != an.line_of(end.saturating_sub(1).max(start)) {
+                        an.non_embed_spans.push((start, end));
+                    }
+                    an.delimited(start, end, 1, DisplayFace::Italic);
+                }
+                Tag::Strong => {
+                    if an.line_of(start) != an.line_of(end.saturating_sub(1).max(start)) {
+                        an.non_embed_spans.push((start, end));
+                    }
+                    an.delimited(start, end, 2, DisplayFace::Bold);
+                }
                 Tag::Strikethrough => {
+                    if an.line_of(start) != an.line_of(end.saturating_sub(1).max(start)) {
+                        an.non_embed_spans.push((start, end));
+                    }
                     let tildes = src[start..end].bytes().take_while(|&b| b == b'~').count();
                     an.delimited(start, end, tildes.min(2), DisplayFace::Strikethrough);
                 }
-                Tag::Link { .. } | Tag::Image { .. } => links.push(LinkCtx {
-                    start,
-                    end,
-                    text_lo: None,
-                    text_hi: 0,
-                }),
+                Tag::Link { .. } | Tag::Image { .. } => {
+                    an.non_embed_spans.push((start, end));
+                    links.push(LinkCtx {
+                        start,
+                        end,
+                        text_lo: None,
+                        text_hi: 0,
+                    });
+                }
+                Tag::HtmlBlock => an.non_embed_spans.push((start, end)),
                 Tag::CodeBlock(kind) => {
                     let (fenced, lang) = match kind {
                         CodeBlockKind::Fenced(info) => (
@@ -961,11 +1061,17 @@ pub fn parse_markdown_document(text: &DocumentText) -> ParsedMarkdown {
             }
             Event::TaskListMarker(checked) => an.task(items.last().copied(), start, end, checked),
             Event::Rule => an.layer(start, end, TIER_SYNTAX, DisplayFace::Muted),
+            Event::Html(_) | Event::InlineHtml(_) => an.non_embed_spans.push((start, end)),
             _ => {}
         }
     }
-    an.wikilinks_and_tags();
+    let embed_lines = an.rust_embeds();
+    an.wikilinks_and_tags(&embed_lines);
     an.finish()
+}
+
+fn overlaps_any(a: usize, b: usize, spans: &[(usize, usize)]) -> bool {
+    spans.iter().any(|&(s, e)| a < e && b > s)
 }
 
 /// Byte length of an ATX heading prefix (`## `), or `None`.
@@ -1325,5 +1431,257 @@ mod tests {
         assert_eq!(atx_closing("## C#", 3), None);
         assert_eq!(quote_prefix("> > x"), 4);
         assert_eq!(list_marker("12) x"), (3, 4));
+    }
+
+    #[test]
+    fn rust_embed_island_collapses_expands_and_preserves_order() {
+        let src = "\
+intro
+![[src/lib.rs#add_one]]
+```mermaid
+graph TD
+```
+![[src/über_🦀.rs#berechne_größe]]
+![[src/lib.rs#_helper_]]
+after";
+        let doc = DocumentText::from(src);
+        let parsed = parse_markdown_document(&doc);
+        assert_eq!(
+            parsed.blocks(),
+            &[
+                MarkdownBlock {
+                    kind: MarkdownBlockKind::RustEmbed {
+                        path: "src/lib.rs".into(),
+                        symbol: "add_one".into(),
+                    },
+                    start_line: 1,
+                    end_line: 1,
+                },
+                MarkdownBlock {
+                    kind: MarkdownBlockKind::Mermaid {
+                        source: "graph TD\n".into(),
+                    },
+                    start_line: 2,
+                    end_line: 4,
+                },
+                MarkdownBlock {
+                    kind: MarkdownBlockKind::RustEmbed {
+                        path: "src/über_🦀.rs".into(),
+                        symbol: "berechne_größe".into(),
+                    },
+                    start_line: 5,
+                    end_line: 5,
+                },
+                MarkdownBlock {
+                    kind: MarkdownBlockKind::RustEmbed {
+                        path: "src/lib.rs".into(),
+                        symbol: "_helper_".into(),
+                    },
+                    start_line: 6,
+                    end_line: 6,
+                },
+            ]
+        );
+
+        let away =
+            analyze_parsed_markdown(&parsed, &doc, &[Touch::point(0)], MarkdownOptions::RICH);
+        assert_eq!(
+            away.islands,
+            vec![
+                IslandKind::RustEmbed {
+                    path: "src/lib.rs".into(),
+                    symbol: "add_one".into(),
+                    start_line: 1,
+                    end_line: 1,
+                },
+                IslandKind::Mermaid {
+                    source: "graph TD\n".into(),
+                    start_line: 2,
+                    end_line: 4,
+                },
+                IslandKind::RustEmbed {
+                    path: "src/über_🦀.rs".into(),
+                    symbol: "berechne_größe".into(),
+                    start_line: 5,
+                    end_line: 5,
+                },
+                IslandKind::RustEmbed {
+                    path: "src/lib.rs".into(),
+                    symbol: "_helper_".into(),
+                    start_line: 6,
+                    end_line: 6,
+                },
+            ]
+        );
+
+        // Estimated heights reflect the collapsed Rust embed islands.
+        let est = markdown_row_estimates(&parsed, &[Touch::point(0)], MarkdownOptions::RICH, 20.0);
+        assert!(est[1] > 20.0);
+
+        // Caret on line 1 expands only line 1 to original raw source.
+        let on_first = analyze_parsed_markdown(
+            &parsed,
+            &doc,
+            &[Touch::point(line_start(src, 1) + 4)],
+            MarkdownOptions::RICH,
+        );
+        assert_eq!(on_first.islands.len(), 3);
+        assert!(on_first.lines[1].conceal.is_empty());
+        assert_eq!(visible(src, &on_first, 1), "![[src/lib.rs#add_one]]");
+
+        // Underscore-delimited symbol reveals raw without bogus italic conceal.
+        let on_helper = analyze_parsed_markdown(
+            &parsed,
+            &doc,
+            &[Touch::point(line_start(src, 6) + 2)],
+            MarkdownOptions::RICH,
+        );
+        assert!(on_helper.lines[6].conceal.is_empty());
+        assert_eq!(visible(src, &on_helper, 6), "![[src/lib.rs#_helper_]]");
+        assert!(
+            on_helper.lines[6]
+                .runs
+                .iter()
+                .all(|r| r.face != DisplayFace::Italic)
+        );
+
+        // Selection spanning lines 5..=6 expands both embeds.
+        let span_sel = analyze_parsed_markdown(
+            &parsed,
+            &doc,
+            &[Touch::range(line_start(src, 5) + 2, line_start(src, 7))],
+            MarkdownOptions::RICH,
+        );
+        assert_eq!(span_sel.islands.len(), 2);
+        assert_eq!(
+            visible(src, &span_sel, 5),
+            "![[src/über_🦀.rs#berechne_größe]]"
+        );
+        assert_eq!(visible(src, &span_sel, 6), "![[src/lib.rs#_helper_]]");
+
+        let inactive = analyze_parsed_markdown(
+            &parsed,
+            &doc,
+            &[Touch::point(doc.line_start_byte(LineIdx(1)).0)],
+            MarkdownOptions {
+                inactive_embeds: true,
+                ..MarkdownOptions::RICH
+            },
+        );
+        assert!(
+            inactive
+                .islands
+                .iter()
+                .any(|island| matches!(island, IslandKind::RustEmbed { start_line: 1, .. }))
+        );
+
+        // RAW and islands=false never collapse or conceal the embed.
+        for opts in [
+            MarkdownOptions::RAW,
+            MarkdownOptions {
+                islands: false,
+                ..MarkdownOptions::RICH
+            },
+        ] {
+            let a = analyze_parsed_markdown(&parsed, &doc, &[Touch::point(0)], opts);
+            assert!(a.islands.is_empty());
+            assert!(a.lines[1].conceal.is_empty());
+            assert_eq!(visible(src, &a, 1), "![[src/lib.rs#add_one]]");
+            assert!(a.lines[5].conceal.is_empty());
+            assert!(a.lines[6].conceal.is_empty());
+        }
+    }
+
+    #[test]
+    fn rust_embed_ignores_code_inline_html_quotes_headings_and_refs() {
+        let src = "\
+See ![[src/lib.rs#inline]] here.
+
+```markdown
+![[src/lib.rs#in_fenced]]
+```
+
+~~~rust
+![[src/lib.rs#in_tilde]]
+~~~
+
+    ![[src/lib.rs#in_indented]]
+
+`code
+![[src/lib.rs#in_code_span]]
+end`
+
+<!--
+![[src/lib.rs#in_html_comment]]
+-->
+
+**bold
+![[src/lib.rs#in_bold]]
+end**
+
+> quote
+![[src/lib.rs#in_quote]]
+
+![[src/lib.rs#in_setext]]
+===
+
+![[src/lib.rs#as_ref_image]]
+
+[src/lib.rs#as_ref_image]: https://example.com/img.png
+
+| ![[src/lib.rs#in_table]] |
+|---|
+
+![[notes.md#heading]]
+![[src/lib.rs#foo|alias]]
+
+```
+![[src/lib.rs#in_unclosed_fence]]";
+        let doc = DocumentText::from(src);
+        let parsed = parse_markdown_document(&doc);
+        assert!(
+            !parsed
+                .blocks()
+                .iter()
+                .any(|b| matches!(b.kind, MarkdownBlockKind::RustEmbed { .. })),
+            "unexpected RustEmbed blocks: {:?}",
+            parsed.blocks()
+        );
+        let analysis = analyze_parsed_markdown(&parsed, &doc, &[], MarkdownOptions::RICH);
+        assert!(
+            !analysis
+                .islands
+                .iter()
+                .any(|i| matches!(i, IslandKind::RustEmbed { .. })),
+            "unexpected RustEmbed islands: {:?}",
+            analysis.islands
+        );
+    }
+
+    #[test]
+    fn rust_embed_handles_crlf_and_utf8_boundaries() {
+        let src = "中文\r\n![[src/lib.rs#r#match]]\r\nend\r\n";
+        let doc = DocumentText::from(src);
+        let away = analyze_markdown(&doc, &[Touch::point(0)], MarkdownOptions::RICH);
+        assert_eq!(
+            away.islands,
+            vec![IslandKind::RustEmbed {
+                path: "src/lib.rs".into(),
+                symbol: "r#match".into(),
+                start_line: 1,
+                end_line: 1,
+            }]
+        );
+        let on = analyze_markdown(
+            &doc,
+            &[Touch::point(line_start(src, 1))],
+            MarkdownOptions::RICH,
+        );
+        assert!(on.islands.is_empty());
+        assert!(on.lines[1].conceal.is_empty());
+        assert_eq!(
+            doc.line_text_without_newline(LineIdx(1)),
+            "![[src/lib.rs#r#match]]"
+        );
     }
 }

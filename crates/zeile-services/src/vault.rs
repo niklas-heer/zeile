@@ -519,6 +519,9 @@ fn extract_links(line: &str, work: &mut String, line_idx: usize, out: &mut Vec<R
             || is_external(target)
             || target.starts_with(['*', '#', '^'])
             || clean_target(target).is_empty()
+            || (whole.as_str().starts_with('!')
+                && clean_target(target).ends_with(".rs")
+                && target.contains('#'))
             || is_asset(clean_target(target))
         {
             continue;
@@ -895,6 +898,16 @@ mod tests {
         list.iter()
             .map(|(p, c)| ((*p).to_owned(), (*c).to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn rust_embeds_are_not_broken_note_links() {
+        let graph = build_vault_graph_from_docs(&docs(&[
+            ("plan.md", "![[src/lib.rs#retry]]\n[[design]]\n[[missing]]"),
+            ("design.md", "# Design"),
+        ]));
+        assert_eq!(graph.edges.len(), 2);
+        assert_eq!(graph.backlinks_for("design.md").len(), 1);
     }
 
     fn demo() -> VaultGraph {

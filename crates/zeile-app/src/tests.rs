@@ -3288,8 +3288,8 @@ fn the_shell_scenes_show_what_they_promise() {
     let mut c = Controller::new(ControllerOptions::isolated(&dir));
     assert_eq!(
         crate::scenes::SCENES.len(),
-        20,
-        "the sixteen shell scenes, the Git Workbench, the Config Studio, Reviews, and Time Travel"
+        21,
+        "all headless scenes including the live notes tour"
     );
 
     c.apply_scene("start");
@@ -6690,4 +6690,237 @@ mod morrow_v1 {
             );
         }
     }
+}
+
+#[test]
+fn live_notes_tour_works_with_every_keymap_and_never_touches_a_real_retry_file() {
+    let dir = test_dir("live-tour");
+    let file = dir.join("retry.rs");
+    std::fs::write(&file, "fn should_retry() { panic!() }").unwrap();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    for home in KeymapPreset::ALL {
+        c.command(UiCommand::SelectKeymap(home.id().into()));
+        c.command(UiCommand::StartTour);
+        let note_pane = c.ws.active_pane_id();
+        let note = c.ws.active_buffer_id();
+        let guide = c.ws.active_text().unwrap().to_string();
+        assert!(guide.contains(home.label()), "{home:?}: {guide}");
+        assert_eq!(guide.contains("Press `i`"), !home.is_modeless());
+        let line = guide.lines().position(|l| l.starts_with("![[")).unwrap();
+        wait_for(&mut c, "tour card", |c| {
+            c.rust_embed(note_pane, line).is_some()
+        });
+        let original = c.rust_embed(note_pane, line).unwrap();
+        assert_eq!(original.first_line, 3, "{home:?}: {original:?}");
+        assert_eq!(original.lines[1].text, "    attempt < 3");
+        assert!(!original.lines[0].runs.is_empty());
+        assert!(!original.unsaved);
+        c.command(UiCommand::OpenRustEmbed {
+            pane: note_pane,
+            line,
+        });
+        let source = c.ws.active_buffer_id();
+        assert_ne!(source, note);
+        assert!(c.text_doc(source).unwrap().path().is_none());
+        assert_eq!(c.cursor_line(source), 2);
+        let at = c.ws.active_text().unwrap().to_string().find('3').unwrap();
+        let code_pane = c.ws.active_pane_id();
+        c.command(UiCommand::Click {
+            pane: code_pane,
+            offset: ByteOffset(at),
+        });
+        if !home.is_modeless() {
+            keys(&mut c, "i");
+        }
+        c.handle_key(KeyInput::new(LogicalKey::Delete));
+        // A result for the edit in progress must not replace the completed edit.
+        assert_eq!(
+            c.rust_embed(note_pane, line).unwrap().lines[1].text,
+            "    attempt < 3"
+        );
+        keys(&mut c, "5");
+        if !home.is_modeless() {
+            keys(&mut c, "\u{1b}");
+        }
+        assert!(
+            c.ws.active_text()
+                .unwrap()
+                .to_string()
+                .contains("attempt < 5\n"),
+            "{home:?}: {}",
+            c.ws.active_text().unwrap()
+        );
+        wait_for(&mut c, "edited source", |c| {
+            c.rust_embed(note_pane, line).is_some_and(|p| {
+                p.unsaved && p.lines.get(1).is_some_and(|l| l.text.ends_with(" < 5"))
+            })
+        });
+        let changed = c.rust_embed(note_pane, line).unwrap().clone();
+        assert!(changed.unsaved, "{home:?}: {changed:?}");
+        assert_eq!(changed.lines[1].text, "    attempt < 5");
+        assert_eq!(c.text_doc(note).unwrap().text().to_string(), guide);
+        c.command(UiCommand::StartTour);
+        assert_eq!(c.ws.panes().count(), 2);
+        assert_eq!(c.ws.active_buffer_id(), note);
+        assert_eq!(c.rust_embed(note_pane, line).unwrap(), &changed);
+        assert!(c.capture_session().files.is_empty());
+
+        assert!(c.buffer_for_note("retry.rs").is_none());
+        assert!(c.buffer_for_note("welcome.md").is_none());
+
+        // Even when the sample closes, do not switch to the real retry.rs.
+        c.ws.close_buffer(source);
+        c.sync();
+        assert!(c.rust_embed(note_pane, line).unwrap().error.is_some());
+        c.ws.focus_pane(code_pane);
+        c.ws.execute_command(CommandId::ClosePane);
+    }
+    assert_eq!(
+        std::fs::read_to_string(file).unwrap(),
+        "fn should_retry() { panic!() }"
+    );
+}
+
+#[test]
+fn live_notes_follow_opens_an_unopened_function_and_rejects_stale_or_ambiguous_source() {
+    let (dir, path) = workspace();
+    let note_path = dir.join("guide.md");
+    let body = "# Parsing\n\n![[src/main.rs#parse_line]]\n";
+    std::fs::write(&note_path, body).unwrap();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    let note = c.open_path(&note_path).unwrap();
+    let pane = c.ws.active_pane_id();
+    // Keyboard navigation can start before the card has ever rendered.
+    c.goto(2, 0);
+    keys(&mut c, "gf");
+    wait_for(&mut c, "follow from Markdown", |c| {
+        c.ws.active_buffer_id() != note
+    });
+    assert_eq!(c.ws.panes().count(), 2);
+    let code = c.ws.active_buffer_id();
+    let line = SAMPLE_RUST
+        .lines()
+        .position(|line| line.starts_with("fn parse_line"))
+        .unwrap();
+    assert_eq!(c.cursor_line(code), line);
+    assert_eq!(c.ws.pane(pane).unwrap().buffer_id, note);
+    wait_for(&mut c, "open preview", |c| c.rust_embed(pane, 2).is_some());
+    assert_eq!(c.rust_embed(pane, 2).unwrap().first_line, line + 1);
+    c.command(UiCommand::OpenRustEmbed { pane, line: 2 });
+    assert_eq!(
+        c.ws.panes().count(),
+        2,
+        "repeat navigation reuses the split"
+    );
+    c.goto(line, 3);
+    keys(&mut c, "iold_\u{1b}");
+    wait_for(&mut c, "renamed function", |c| {
+        c.rust_embed(pane, 2).is_some_and(|p| p.error.is_some())
+    });
+    let missing = c.rust_embed(pane, 2).unwrap();
+    assert!(missing.lines.is_empty() && missing.unsaved);
+    assert!(missing.error.as_deref().unwrap().contains("not found"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), SAMPLE_RUST);
+    assert_eq!(std::fs::read_to_string(&note_path).unwrap(), body);
+
+    c.ws.close_buffer(code);
+    c.sync();
+    std::fs::write(&path, "fn parse_line() {}\nfn parse_line() {}").unwrap();
+    c.on_file_changed(&path, zeile_services::WatchEventKind::Modified);
+    wait_for(&mut c, "duplicate functions", |c| {
+        c.rust_embed(pane, 2).is_some()
+    });
+    assert!(
+        c.rust_embed(pane, 2)
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("ambiguous")
+    );
+    std::fs::write(&path, "fn parse_line() {}").unwrap();
+    c.on_file_changed(&path, zeile_services::WatchEventKind::Modified);
+    wait_for(&mut c, "fixed file", |c| c.rust_embed(pane, 2).is_some());
+    assert_eq!(c.rust_embed(pane, 2).unwrap().first_line, 1);
+}
+
+#[test]
+fn live_notes_late_reply_cannot_steal_focus_or_replace_an_edited_directive() {
+    let (dir, _) = workspace();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    c.open_scratch(
+        "draft.md",
+        "# Draft\n![[src/main.rs#parse]]",
+        zeile_core::LanguageId::Markdown,
+    );
+    let pane = c.ws.active_pane_id();
+    c.command(UiCommand::OpenRustEmbed { pane, line: 1 });
+    keys(&mut c, "j");
+    wait_for(&mut c, "background preview", |c| {
+        c.rust_embed(pane, 1).is_some()
+    });
+    assert_eq!(c.ws.panes().count(), 1);
+    assert_eq!(active_title(&c), "draft.md");
+    c.goto(1, 0);
+    keys(&mut c, "ix\u{1b}");
+    assert!(c.rust_embed(pane, 1).is_none());
+}
+
+#[test]
+fn live_notes_open_different_targets_in_one_split_and_preserve_the_session() {
+    let (dir, path) = workspace();
+    let other = dir.join("other.rs");
+    std::fs::write(&other, "impl A { fn new() {} }\nimpl B { fn new() {} }").unwrap();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    let note_path = dir.join("guide.md");
+    std::fs::write(&note_path, "# Guide\n![[src/main.rs#parse_line]]\n![[other.rs#B::new]]\n```\n![[src/main.rs#parse_line]]\n```").unwrap();
+    let note = c.open_path(&note_path).unwrap();
+    let pane = c.ws.active_pane_id();
+    c.goto(4, 0);
+    keys(&mut c, "gf");
+    assert_eq!(c.ws.panes().count(), 1);
+    assert_eq!(c.ws.active_buffer_id(), note);
+    for (line, file) in [(1, &path), (2, &other), (1, &path)] {
+        c.ws.focus_pane(pane);
+        c.command(UiCommand::OpenRustEmbed { pane, line });
+        wait_for(&mut c, "new target", |c| c.ws.active_buffer_id() != note);
+        assert_eq!(c.ws.active_document().unwrap().path(), Some(file.as_path()));
+        assert_eq!(c.ws.panes().count(), 2);
+        if line == 2 {
+            assert_eq!(c.cursor_line(c.ws.active_buffer_id()), 1);
+        }
+    }
+    let before = c.capture_session();
+    c.command(UiCommand::StartTour);
+    assert_eq!(c.capture_session(), before);
+    c.command(UiCommand::SelectKeymap("zed".into()));
+    c.command(UiCommand::StartTour);
+    assert_eq!(c.ws.panes().count(), 3);
+    assert!(c.ws.active_text().unwrap().to_string().contains("Zed"));
+}
+
+#[cfg(unix)]
+#[test]
+fn live_notes_find_unsaved_source_opened_through_an_alias() {
+    let (dir, path) = workspace();
+    let alias = dir.join("alias.rs");
+    std::os::unix::fs::symlink(&path, &alias).unwrap();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    let source = c.open_path(&alias).unwrap();
+    keys(&mut c, "ifn local_edit() {}\n\u{1b}");
+    c.open_scratch(
+        "note.md",
+        "# Links\n![[src/main.rs#local_edit]]\n![[alias.rs#local_edit]]",
+        zeile_core::LanguageId::Markdown,
+    );
+    let pane = c.ws.active_pane_id();
+    wait_for(&mut c, "alias", |c| {
+        c.rust_embed(pane, 1).is_some() && c.rust_embed(pane, 2).is_some()
+    });
+    let card = c.rust_embed(pane, 1).unwrap();
+    assert!(card.unsaved);
+    assert_eq!(card.lines[0].text, "fn local_edit() {}");
+    assert!(c.rust_embed(pane, 2).unwrap().error.is_some());
+    c.command(UiCommand::OpenRustEmbed { pane, line: 1 });
+    assert_eq!(c.ws.active_buffer_id(), source);
 }

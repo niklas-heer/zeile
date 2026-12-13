@@ -18,6 +18,14 @@ use zeile_core::{
     BufferId, ByteOffset, DocumentText, LanguageId, LineIdx, Revision, TreeSitterEdit,
 };
 
+mod snippet;
+pub(crate) use snippet::RustSource;
+
+pub use snippet::{
+    RUST_SNIPPET_MAX_DOC_BYTES, RUST_SNIPPET_MAX_LINE_BYTES, RUST_SNIPPET_MAX_LINES, RustSnippet,
+    rust_snippet,
+};
+
 /// The highlight class of a span.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SyntaxTokenKind {

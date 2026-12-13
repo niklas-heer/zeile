@@ -72,6 +72,13 @@ pub trait EditorHost: std::any::Any {
         None
     }
 
+    /// The live preview of the Rust symbol embedded at source `line` (zero-based, the embed
+    /// directive's first line) of the buffer in `pane`. `None` while it is still loading.
+    fn rust_embed(&self, pane: PaneId, line: usize) -> Option<&RustEmbedPreview> {
+        let _ = (pane, line);
+        None
+    }
+
     /// The buffers shown as tabs above `pane`, in tab order. The default lists every text
     /// buffer in id order with the pane's own buffer active.
     fn tabs(&self, pane: PaneId) -> Vec<BufferTab> {
@@ -253,6 +260,12 @@ pub enum UiCommand {
     ToggleFold {
         pane: PaneId,
         start_line: usize,
+    },
+    /// Open the Rust symbol a rich-Markdown embed card shows, from its source `line`
+    /// (zero-based, the embed directive's first line) in `pane`.
+    OpenRustEmbed {
+        pane: PaneId,
+        line: usize,
     },
     /// Open or focus a plugin's generated buffer (`outline`, `diagnostics`, `git_status`).
     OpenPluginBuffer(String),
@@ -641,6 +654,21 @@ pub struct PalettePreview {
 pub struct PreviewLine {
     pub text: String,
     pub runs: Vec<StyledRun>,
+}
+
+/// The live, read-only source of a Rust symbol embedded in rich Markdown.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RustEmbedPreview {
+    /// One-based number of `lines[0]` in its file.
+    pub first_line: usize,
+    /// Syntax-highlighted lines of the symbol, possibly cut short of `total_lines`.
+    pub lines: Vec<PreviewLine>,
+    /// How many lines the whole symbol spans.
+    pub total_lines: usize,
+    /// The preview reads an open buffer with edits not yet saved to disk.
+    pub unsaved: bool,
+    /// Why the symbol could not be shown (file missing, symbol not found), when it could not.
+    pub error: Option<String>,
 }
 
 /// Cost of the last Morrow plugin run.
