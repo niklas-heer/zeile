@@ -483,6 +483,12 @@ impl Controller {
 
     /// Opens (or focuses) a plugin's generated buffer in a split and shows its panel.
     pub fn open_plugin_buffer(&mut self, name: &str) {
+        if !self.show_replacement_for_plugin(name) {
+            self.open_default_plugin_buffer(name);
+        }
+    }
+
+    pub(crate) fn open_default_plugin_buffer(&mut self, name: &str) {
         self.leave_zen_for_panel();
         if self.plugins.plugin(name).is_none() {
             self.status(Severity::Error, format!("no plugin named `{name}`"));
@@ -548,11 +554,14 @@ impl Controller {
 
     /// Closes a plugin's pane when it is shown, otherwise opens it.
     pub(crate) fn toggle_plugin_buffer(&mut self, name: &str) {
+        if self.replace_sidebar_plugin(name) {
+            return;
+        }
         let shown = self
             .plugin_buffer(name)
             .and_then(|id| self.pane_showing(id));
         let Some(pane) = shown else {
-            self.open_plugin_buffer(name);
+            self.open_default_plugin_buffer(name);
             return;
         };
         if self.ws.layout().panes().len() > 1 {

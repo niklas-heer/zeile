@@ -405,7 +405,14 @@ fn tab_strip(s: &UiState, t: &Theme, pane_id: PaneId, chrome: &ChromeInfo) -> El
         .shrink_by(0.0)
         .center_y()
         .fill(t.chrome)
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
+        .border_sides(
+            if chrome.layout.tabs.is_bottom() {
+                [1.0, 0.0, 0.0, 0.0]
+            } else {
+                [0.0, 0.0, 1.0, 0.0]
+            },
+            t.hairline,
+        )
         .on_press(move |s: &mut UiState| s.host.command(UiCommand::FocusPane(pane_id)))
         .child(tabs)
         .children(crate::surface::tab_items(s, t, pane_id, compact))
@@ -573,8 +580,14 @@ pub(crate) fn render_pane(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
         return pane_el.child(body);
     }
     let chrome = s.host.chrome();
-    let mut pane_el = pane_el.child(tab_strip(s, t, pane_id, &chrome));
-    if !chrome.minimal_mode && !chrome.compact_chrome {
+    // The layout places the tab strip above the text, below it, or nowhere; the breadcrumb
+    // stays directly above the text either way.
+    let tabs = chrome.layout.tabs;
+    let mut pane_el = pane_el;
+    if tabs.is_top() {
+        pane_el = pane_el.child(tab_strip(s, t, pane_id, &chrome));
+    }
+    if chrome.layout.breadcrumb && !chrome.minimal_mode && !chrome.compact_chrome {
         pane_el = pane_el.child(breadcrumb(s, t, pane_id));
     }
     let content = if text_body {
@@ -588,7 +601,12 @@ pub(crate) fn render_pane(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
     } else {
         row().w_full().grow(1.0).min_h(0.0).child(body.h_full())
     };
-    pane_el.child(content)
+    let pane_el = pane_el.child(content);
+    if tabs.is_bottom() {
+        pane_el.child(tab_strip(s, t, pane_id, &chrome))
+    } else {
+        pane_el
+    }
 }
 
 fn row_surface(s: &UiState, t: &Theme, pane_id: PaneId) -> El {

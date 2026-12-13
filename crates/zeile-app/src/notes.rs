@@ -864,7 +864,10 @@ impl Controller {
 
     /// Opens the Org agenda buffer and shows its panel in the sidebar.
     pub(crate) fn open_org_agenda(&mut self) {
-        self.open_plugin_buffer(ORG_PLUGIN);
+        if self.show_replacement_for_plugin(ORG_PLUGIN) {
+            return;
+        }
+        self.open_default_plugin_buffer(ORG_PLUGIN);
         if self.sidebar_plugin.as_deref() != Some(ORG_PLUGIN) {
             self.show_sidebar(ORG_PLUGIN);
         }
@@ -887,6 +890,9 @@ impl Controller {
 
     /// Toggles the Knowledge Graph pane beside the active note, with the backlinks sidebar.
     pub(crate) fn toggle_vault_graph(&mut self) {
+        if self.replace_sidebar_plugin(VAULT_PLUGIN) {
+            return;
+        }
         self.leave_zen_for_panel();
         if let Some(pane) = self.graph_pane() {
             if self.ws.layout().panes().len() > 1 {

@@ -4,7 +4,7 @@
 use rune::tok::TextStyle;
 use rune::{Color, Cursor, Cx, Drag, El, Phase, ScrollSpec, Transition, Tx, col, el, row, text};
 use zeile_core::{BufferKind, CommandId, Mode, PromptKind, Severity, SplitAxis, SplitNode};
-use zeile_protocol::PanelLayout;
+use zeile_protocol::{BarPosition, PanelLayout};
 
 use crate::agent_studio::agent_studio;
 use crate::chrome::command_strip;
@@ -13,7 +13,7 @@ use crate::graph::{GRAPH_PLUGIN, mini_graph_card};
 use crate::host::{ChromeInfo, UiCommand};
 use crate::icons;
 use crate::metrics::{
-    DIVIDER_HIT, RULER_W, SIDEBAR_W, STATUS_H, ZEN_MAX_W, ZEN_MIN_W, pane_chrome_h, strip_h,
+    DIVIDER_HIT, RULER_W, STATUS_H, ZEN_MAX_W, ZEN_MIN_W, pane_chrome_h, strip_h,
 };
 use crate::motion;
 use crate::overlay::{capability_modal, quit_modal, render_overlay, whichkey_sheet};
@@ -56,21 +56,34 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     if ws.panes().any(|p| s.pane_body(p.id).is_none()) {
         let (win_w, win_h) = cx.window_size();
         let sidebar = !chrome.zen_mode && has_rail(s);
-        let top = if chrome.zen_mode || chrome.minimal_mode {
+        let bars = ChromeBars::of(&chrome, ws.command_line().is_some());
+        let top = if chrome.zen_mode || bars.toolbar.is_none() {
             0.0
         } else {
             strip_h(chrome.compact_chrome)
         };
-        let status = if chrome.zen_mode { 64.0 } else { STATUS_H };
+        let status = if chrome.zen_mode {
+            64.0
+        } else if bars.status.is_some() {
+            STATUS_H
+        } else {
+            0.0
+        };
         let drawer = if !chrome.zen_mode && s.host.terminal_drawer().is_some() {
             s.drawer_h + 6.0
         } else {
             0.0
         };
-        let pane_chrome =
-            pane_chrome_h(chrome.zen_mode, chrome.minimal_mode, chrome.compact_chrome);
+        let pane_chrome = pane_chrome_h(
+            chrome.zen_mode,
+            chrome.minimal_mode,
+            chrome.compact_chrome,
+            !chrome.layout.tabs.is_hidden(),
+            chrome.layout.breadcrumb,
+        );
         let ruler = if chrome.zen_mode { 0.0 } else { RULER_W };
-        let w = win_w - if sidebar { SIDEBAR_W } else { 0.0 };
+        let rail_w = chrome.layout.clamped_sidebar_width();
+        let w = win_w - if sidebar { rail_w } else { 0.0 };
         let h = win_h - top - status - drawer;
         let mut sizes = Vec::new();
         estimate_panes(ws.layout().root(), w, h, &mut sizes);
@@ -115,8 +128,14 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             None => zen_body(s, &t, &chrome),
         });
     } else {
-        if !chrome.minimal_mode {
+        // The layout docks the toolbar and the status line to either edge. On a shared
+        // edge the toolbar is the outer bar.
+        let bars = ChromeBars::of(&chrome, ws.command_line().is_some());
+        if bars.toolbar == Some(BarPosition::Top) {
             root = root.child(command_strip(s, &t, &chrome));
+        }
+        if bars.status == Some(BarPosition::Top) {
+            root = root.child(status_line(s, &t, &chrome));
         }
         if let Some(c) = s.host.conflict() {
             root = root.child(conflict_banner(&t, &c.path));
@@ -134,7 +153,6 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             if let Some(d) = s.host.terminal_drawer().filter(|d| d.visible) {
                 root = root.child(terminal_drawer(&t, d, s.blink_on(), s.drawer_h));
             }
-            root = root.child(status_line(s, &t, &chrome));
         } else {
             let center: El = if let Some(page) = s.host.start_page() {
                 start_page(&t, page)
@@ -168,21 +186,29 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
                 .animate_layout()
                 .child(center)
                 .children(hud);
-            let mut body = row()
+            let rail = has_rail(s).then(|| sidebar(s, &t, &chrome));
+            let left = chrome.layout.sidebar_left();
+            let body = row()
                 .key("body")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .animate_layout()
-                .child(panes);
-            if has_rail(s) {
-                body = body.child(sidebar(s, &t, &chrome));
-            }
+                .animate_layout();
+            let body = if left {
+                body.children(rail).child(panes)
+            } else {
+                body.child(panes).children(rail)
+            };
             root = root.child(body);
             if let Some(d) = s.host.terminal_drawer().filter(|d| d.visible) {
                 root = root.child(terminal_drawer(&t, d, s.blink_on(), s.drawer_h));
             }
+        }
+        if bars.status == Some(BarPosition::Bottom) {
             root = root.child(status_line(s, &t, &chrome));
+        }
+        if bars.toolbar == Some(BarPosition::Bottom) {
+            root = root.child(command_strip(s, &t, &chrome));
         }
     }
     let overlay = s.host.overlay();
@@ -214,6 +240,33 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     }
     s.panel_inputs.end_frame();
     root
+}
+
+/// Where the toolbar and the status line are drawn this frame, after the layout, minimal
+/// chrome, and the prompt guard; `None` means not drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChromeBars {
+    toolbar: Option<BarPosition>,
+    status: Option<BarPosition>,
+}
+
+impl ChromeBars {
+    /// Minimal chrome hides the toolbar wherever the layout puts it. A hidden status line
+    /// comes back at the bottom while the `:` or `/` prompt is open (`prompt_open`), so
+    /// what is typed there is never invisible.
+    fn of(chrome: &ChromeInfo, prompt_open: bool) -> Self {
+        let shown = |p: BarPosition| (!p.is_hidden()).then_some(p);
+        let toolbar = if chrome.minimal_mode {
+            None
+        } else {
+            shown(chrome.layout.toolbar)
+        };
+        let status = match chrome.layout.status {
+            BarPosition::Hidden if prompt_open => Some(BarPosition::Bottom),
+            p => shown(p),
+        };
+        Self { toolbar, status }
+    }
 }
 
 /// Whether the sidebar rail is open: plugin panels to show, other than a canvas showcase.
@@ -636,6 +689,8 @@ fn sidebar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
             || chrome.open_plugins.iter().any(|p| p == plugin)
     };
     let compact = chrome.compact_chrome;
+    let rail_w = chrome.layout.clamped_sidebar_width();
+    let left = chrome.layout.sidebar_left();
     let mut switcher = row()
         .key("sidebar-tabs")
         .w_full()
@@ -644,6 +699,9 @@ fn sidebar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         .gap(1.0)
         .center_y()
         .shrink_by(0.0)
+        // A narrow `layout.sidebar_width` fades the icons that do not fit.
+        .clip_x()
+        .clip_fade_x_edges(0.0, 18.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline);
     for v in rail_views() {
         let on = showing(v.plugin);
@@ -675,7 +733,7 @@ fn sidebar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         }
         let mut panel = col().key(format!("sidebar-{}", p.plugin)).w_full().gap(8.0);
         if p.plugin == GRAPH_PLUGIN && p.document.has_graph() && !graph_open {
-            panel = panel.child(mini_graph_card(s, t, &p.document, SIDEBAR_W - 28.0));
+            panel = panel.child(mini_graph_card(s, t, &p.document, rail_w - 28.0));
         }
         panels = panels.child(panel.child(render_document_with_inputs(
             t,
@@ -684,17 +742,23 @@ fn sidebar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
             &s.panel_inputs,
         )));
     }
+    // The hairline faces the panes, and the rail slides in from its own edge.
+    let (border, slide) = if left {
+        ([0.0, 1.0, 0.0, 0.0], -12.0)
+    } else {
+        ([0.0, 0.0, 0.0, 1.0], 12.0)
+    };
     motion::reflow(
         col()
             .key("sidebar")
-            .w(SIDEBAR_W)
-            .min_w(SIDEBAR_W)
+            .w(rail_w)
+            .min_w(rail_w)
             .h_full()
             .fill(t.chrome)
-            .border_sides([0.0, 0.0, 0.0, 1.0], t.hairline)
+            .border_sides(border, t.hairline)
             .animate_layout()
-            .transition(Transition::opacity().combined(Transition::offset(12.0, 0.0)))
-            .child(switcher)
+            .transition(Transition::opacity().combined(Transition::offset(slide, 0.0)))
+            .children(chrome.layout.rail_switcher.then_some(switcher))
             .child(
                 col()
                     .key("sidebar-scroll")
@@ -716,6 +780,53 @@ pub(crate) fn project_label(project: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use zeile_protocol::{BarPosition, EditorLayout};
+
+    use super::ChromeBars;
+    use crate::host::ChromeInfo;
+
+    fn chrome(toolbar: BarPosition, status: BarPosition, minimal: bool) -> ChromeInfo {
+        ChromeInfo {
+            minimal_mode: minimal,
+            layout: EditorLayout {
+                toolbar,
+                status,
+                ..EditorLayout::default()
+            },
+            ..ChromeInfo::default()
+        }
+    }
+
+    #[test]
+    fn the_layout_docks_bars_and_a_hidden_status_line_returns_for_the_prompt() {
+        use BarPosition::{Bottom, Hidden, Top};
+        let bars = ChromeBars::of(&chrome(Bottom, Top, false), false);
+        assert_eq!((bars.toolbar, bars.status), (Some(Bottom), Some(Top)));
+        let quiet = chrome(Hidden, Hidden, false);
+        let bars = ChromeBars::of(&quiet, false);
+        assert_eq!((bars.toolbar, bars.status), (None, None));
+        // The `:` prompt is typed into the status line, so it must never be invisible.
+        assert_eq!(ChromeBars::of(&quiet, true).status, Some(Bottom));
+        // Minimal chrome hides the toolbar wherever the layout docks it.
+        assert_eq!(
+            ChromeBars::of(&chrome(Bottom, Top, true), false).toolbar,
+            None
+        );
+        // The default layout is the classic arrangement.
+        let classic = ChromeBars::of(&ChromeInfo::default(), false);
+        assert_eq!((classic.toolbar, classic.status), (Some(Top), Some(Bottom)));
+    }
+
+    #[test]
+    fn pane_chrome_height_follows_the_tab_and_breadcrumb_layout() {
+        use crate::metrics::{CRUMB_H, TAB_H, pane_chrome_h};
+        assert!((pane_chrome_h(false, false, false, true, true) - (TAB_H + CRUMB_H)).abs() < 0.01);
+        assert!((pane_chrome_h(false, false, false, false, true) - CRUMB_H).abs() < 0.01);
+        assert!((pane_chrome_h(false, false, false, true, false) - TAB_H).abs() < 0.01);
+        assert!(pane_chrome_h(false, false, false, false, false).abs() < 0.01);
+        assert!(pane_chrome_h(true, false, false, true, true).abs() < 0.01);
+    }
+
     #[test]
     fn the_project_label_never_repeats_the_wordmark() {
         assert_eq!(super::project_label("zeile"), None);

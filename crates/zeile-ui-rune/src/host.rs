@@ -505,6 +505,10 @@ pub struct ChromeInfo {
     pub agent_running: bool,
     /// The symbol around the caret for the breadcrumb, e.g. `impl Editor › fn save`.
     pub active_symbol: String,
+    /// The configured chrome arrangement (`EditorConfig.layout`): where the toolbar, the
+    /// status line, and the tab strips sit, and the sidebar's edge and width. Zen mode and
+    /// [`Self::minimal_mode`] still hide what they hide on top of it.
+    pub layout: zeile_protocol::EditorLayout,
 }
 
 /// One buffer in a pane's tab strip.

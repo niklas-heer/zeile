@@ -182,7 +182,15 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         .gap(if compact { 8.0 } else { 12.0 })
         .center_y()
         .fill(t.chrome)
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
+        // The hairline faces the panes, whichever edge the layout docks the strip to.
+        .border_sides(
+            if chrome.layout.toolbar.is_bottom() {
+                [1.0, 0.0, 0.0, 0.0]
+            } else {
+                [0.0, 0.0, 1.0, 0.0]
+            },
+            t.hairline,
+        )
         .child(left)
         .child(center)
         .child(right)

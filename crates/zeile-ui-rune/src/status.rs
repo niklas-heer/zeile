@@ -26,7 +26,15 @@ pub(crate) fn status_line(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         .gap(10.0)
         .center_y()
         .fill(t.chrome)
-        .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
+        // The hairline faces the panes: above the bar at the bottom, below it on top.
+        .border_sides(
+            if chrome.layout.status.is_top() {
+                [0.0, 0.0, 1.0, 0.0]
+            } else {
+                [1.0, 0.0, 0.0, 0.0]
+            },
+            t.hairline,
+        )
         .child(status_left(s, t, chrome))
         .child(status_center(s, t))
         .children(crate::surface::status_items(s, t))

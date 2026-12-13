@@ -748,6 +748,9 @@ pub type ZenWidth = Int where self >= 400 && self <= 1600 else "zen_width must b
 /// Delay before the which-key popup appears, in milliseconds.
 pub type WhichKeyDelayMs = Int where self >= 0 && self <= 5000 else "whichkey_delay_ms must be between 0 and 5000 ms"
 
+/// Width of the sidebar rail in logical pixels.
+pub type SidebarWidth = Int where self >= 220 && self <= 560 else "layout.sidebar_width must be between 220 and 560 px"
+
 /// A count, index, or offset that is never negative. Plugins use it as the result type of
 /// clamping helpers, so the line indices they pass to the read externs are provably valid.
 pub type NonNegative = Int where self >= 0 else "value cannot be negative"
@@ -781,6 +784,49 @@ pub record ThemeDef {
     purple: String = "#bb9af7",
     cyan: String = "#7dcfff",
     orange: String = "#ff9e64",
+}
+
+/// Where a horizontal bar of the window chrome sits: at the top edge, at the bottom
+/// edge, or nowhere.
+pub enum BarPosition {
+    Top,
+    Bottom,
+    Hidden,
+}
+
+/// The window edge the sidebar rail docks to.
+pub enum SidebarSide {
+    Right,
+    Left,
+}
+
+/// How the editor arranges its chrome around the panes. Every field has a default, so a
+/// layout only names what it changes: `layout: editor.EditorLayout(sidebar: editor.SidebarSide::Left)`.
+///
+/// - `toolbar` is the command strip with the project selector and quick actions (`Top`
+///   by default). `minimal_chrome` and zen mode still hide it.
+/// - `status` is the status line with the mode pill, the `:` prompt, and messages
+///   (`Bottom` by default). When `Hidden`, it still appears while the `:` or `/` prompt is
+///   open, so typed commands always stay visible.
+/// - When the toolbar and the status line share an edge, the toolbar is the outer bar.
+/// - `tabs` places each pane's tab strip above (`Top`) or below (`Bottom`) its text, or
+///   hides it (`Hidden`; the buffer picker still switches buffers).
+/// - `breadcrumb` shows the path and symbol row under the tabs.
+/// - `sidebar` docks the plugin panel rail on the `Right` (default) or `Left` edge, and
+///   `sidebar_width` sets its width, 220 through 560 pixels.
+/// - `rail_switcher` shows the icon strip at the top of the rail.
+/// - `sidebar_panel` names a plugin whose `view` panel mounts in the rail when Zeile
+///   starts, for example `"outline"` or your own plugin. Empty (the default) starts with
+///   the rail closed. A missing or unapproved plugin leaves the rail closed and says why.
+pub record EditorLayout {
+    toolbar: BarPosition = BarPosition::Top,
+    status: BarPosition = BarPosition::Bottom,
+    tabs: BarPosition = BarPosition::Top,
+    breadcrumb: Bool = true,
+    sidebar: SidebarSide = SidebarSide::Right,
+    sidebar_width: SidebarWidth = 316,
+    rail_switcher: Bool = true,
+    sidebar_panel: String = "",
 }
 
 /// What `config()` returns.
@@ -818,10 +864,14 @@ pub record ThemeDef {
 ///   surface id to plugin name, for example `["start": "dashboard", "git": "mygit"]`.
 ///   Surface ids: `"start"`, `"git"`, `"agent"`, `"settings"`, `"file_picker"`,
 ///   `"project_picker"`, `"buffer_picker"`, `"global_search"`, `"theme_picker"`,
-///   `"keymap_picker"`, `"outline"`, `"diagnostics"`, `"file_tree"`, `"wrapped"`. A panel
+///   `"keymap_picker"`, `"outline"`, `"diagnostics"`, `"file_tree"`, `"wrapped"`,
+///   `"git_status"`, `"org_mode"`, `"vault_graph"`, `"agent_studio"`, `"terminal_panel"`,
+///   `"forge_reviews"` and `"editing"`. A panel
 ///   with `layout: "canvas"` fills the editor like the surface it replaces. The built-in
 ///   surface opens instead while the plugin is missing, awaits approval, or fails to
 ///   render. Empty (the default) keeps every built-in surface.
+/// - `layout` arranges the chrome: toolbar, status line, and tab positions, the sidebar
+///   side and width, and a plugin panel mounted at startup. See `EditorLayout`.
 pub record EditorConfig {
     theme: String = "dark",
     font_size: FontSize = 14,
@@ -852,6 +902,7 @@ pub record EditorConfig {
     ligatures: Bool = true,
     nerd_font: Bool = true,
     replacements: Map<String, String> = [:],
+    layout: EditorLayout = EditorLayout(),
 }
 
 // ---------------------------------------------------------------------------------------

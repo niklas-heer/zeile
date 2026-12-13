@@ -535,6 +535,7 @@ impl Controller {
         c.refresh_config_origin();
         c.apply_config();
         c.load_user_plugins();
+        c.mount_layout_panel();
         c.remember_mtimes();
         c.start_font_discovery();
         c.refresh_git_status();
@@ -995,6 +996,9 @@ impl Controller {
                         let _ = self.plugins.lockfile().save(path);
                     }
                     self.refresh_plugin_now(plugin);
+                    if self.config.config().layout.sidebar_panel == plugin {
+                        self.mount_layout_panel();
+                    }
                     self.status(Severity::Info, format!("approved plugin {plugin}"));
                 }
                 Err(ApproveError::Stale { current, .. }) => {
@@ -2866,6 +2870,7 @@ impl EditorHost for Controller {
             branch: self.branch.clone(),
             agent_running: self.agent_running(),
             active_symbol: self.active_symbol(),
+            layout: self.config.config().layout.clone(),
         }
     }
 

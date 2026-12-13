@@ -37,6 +37,13 @@ pub(crate) enum Surface {
     Diagnostics,
     FileTree,
     Wrapped,
+    GitStatus,
+    OrgMode,
+    VaultGraph,
+    AgentPanel,
+    TerminalPanel,
+    ForgeReviews,
+    Editing,
 }
 
 /// How the built-in surface is presented, which decides what a replacement closes on the
@@ -52,7 +59,7 @@ enum Presentation {
 }
 
 impl Surface {
-    pub(crate) const ALL: [Self; 14] = [
+    pub(crate) const ALL: [Self; 21] = [
         Self::StartPage,
         Self::GitWorkbench,
         Self::AgentStudio,
@@ -67,6 +74,13 @@ impl Surface {
         Self::Diagnostics,
         Self::FileTree,
         Self::Wrapped,
+        Self::GitStatus,
+        Self::OrgMode,
+        Self::VaultGraph,
+        Self::AgentPanel,
+        Self::TerminalPanel,
+        Self::ForgeReviews,
+        Self::Editing,
     ];
 
     /// The key `EditorConfig.replacements` names this surface by.
@@ -86,6 +100,13 @@ impl Surface {
             Self::Diagnostics => "diagnostics",
             Self::FileTree => "file_tree",
             Self::Wrapped => "wrapped",
+            Self::GitStatus => "git_status",
+            Self::OrgMode => "org_mode",
+            Self::VaultGraph => "vault_graph",
+            Self::AgentPanel => "agent_studio",
+            Self::TerminalPanel => "terminal_panel",
+            Self::ForgeReviews => "forge_reviews",
+            Self::Editing => "editing",
         }
     }
 
@@ -93,6 +114,14 @@ impl Surface {
     const fn builtin_plugin(self) -> Option<&'static str> {
         match self {
             Self::ProjectPicker => Some("projects"),
+            Self::BufferPicker => Some("buffers"),
+            Self::GitStatus
+            | Self::OrgMode
+            | Self::VaultGraph
+            | Self::AgentPanel
+            | Self::TerminalPanel
+            | Self::ForgeReviews
+            | Self::Editing => Some(self.id()),
             Self::Outline => Some("outline"),
             Self::Diagnostics => Some("diagnostics"),
             Self::FileTree => Some(FILES_PLUGIN),
@@ -122,7 +151,14 @@ impl Surface {
                 Presentation::Panel
             }
             // Wrapped is a canvas over the panes, but its built-in closes only by toggling.
-            Self::Wrapped => Presentation::Panel,
+            Self::Wrapped
+            | Self::GitStatus
+            | Self::OrgMode
+            | Self::VaultGraph
+            | Self::AgentPanel
+            | Self::TerminalPanel
+            | Self::ForgeReviews
+            | Self::Editing => Presentation::Panel,
         }
     }
 }
@@ -154,6 +190,13 @@ impl Surface {
             Self::Diagnostics => "Diagnostics",
             Self::FileTree => "File tree",
             Self::Wrapped => "Wrapped",
+            Self::GitStatus => "Git status",
+            Self::OrgMode => "Org agenda",
+            Self::VaultGraph => "Knowledge graph",
+            Self::AgentPanel => "Agent threads panel",
+            Self::TerminalPanel => "Terminal panel",
+            Self::ForgeReviews => "Forge reviews",
+            Self::Editing => "Editing tools",
         }
     }
 }
@@ -171,7 +214,6 @@ impl Controller {
             if p.has_pending_reload()
                 || (!p.builtin && p.source_path.is_none())
                 || Some(p.name.as_str()) == surface.builtin_plugin()
-                || (surface == Surface::BufferPicker && p.name == "buffers")
             {
                 continue;
             }
@@ -278,7 +320,7 @@ impl Controller {
         if self.prompt.is_some() || self.quit_confirm.is_some() {
             return false;
         }
-        if surface == Surface::AgentStudio
+        if matches!(surface, Surface::AgentStudio | Surface::AgentPanel)
             && self
                 .agents
                 .threads
@@ -347,6 +389,12 @@ impl Controller {
         self.close_replacement(surface) || self.open_replacement(surface)
     }
 
+    /// Generated buffers and the sidebar share a user-selected entry point.
+    pub(crate) fn show_replacement_for_plugin(&mut self, name: &str) -> bool {
+        Surface::for_plugin(name)
+            .is_some_and(|s| self.replacement_shown(s) || self.open_replacement(s))
+    }
+
     /// Entry check of `show_sidebar`: the panel of a replaced built-in plugin toggles its
     /// replacement instead.
     pub(crate) fn replace_sidebar_plugin(&mut self, name: &str) -> bool {
@@ -357,10 +405,9 @@ impl Controller {
     /// show (never hide) the replacement.
     pub(crate) fn replace_host_command(&mut self, command: &CommandId) -> bool {
         match command {
-            CommandId::OpenPluginPanel(name) => Surface::for_plugin(&plugin_name(name))
-                .is_some_and(|surface| {
-                    self.replacement_shown(surface) || self.open_replacement(surface)
-                }),
+            CommandId::OpenPluginPanel(name) => {
+                self.show_replacement_for_plugin(&plugin_name(name))
+            }
             _ => false,
         }
     }
@@ -490,6 +537,34 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
     fn surface_ids_match_the_protocol() {
         let ids: Vec<&str> = Surface::ALL.iter().map(|s| s.id()).collect();
         assert_eq!(ids, REPLACEABLE_SURFACES);
+    }
+
+    #[test]
+    fn all_public_tools_can_open_a_replacement_without_redirecting_trusted_ui() {
+        for (name, _) in zeile_protocol::BUILTIN_PLUGINS {
+            assert_eq!(
+                Surface::for_plugin(name).is_some(),
+                *name != "plugin_manager",
+                "{name}"
+            );
+        }
+        let mut c = controller(
+            "replace-tools",
+            r#""git_status": "dashboard", "org_mode": "dashboard", "vault_graph": "dashboard""#,
+            &[("dashboard", DASHBOARD)],
+        );
+        let count = c.ws.layout().panes().len();
+        c.open_plugin_buffer("git_status");
+        assert_eq!(sidebar_plugin(&c), Some("dashboard"));
+        c.toggle_plugin_buffer("git_status");
+        assert_eq!(sidebar_plugin(&c), None);
+        c.open_org_agenda();
+        assert_eq!(sidebar_plugin(&c), Some("dashboard"));
+        c.toggle_plugin_buffer("org_mode");
+        c.toggle_vault_graph();
+        assert_eq!(sidebar_plugin(&c), Some("dashboard"));
+        assert_eq!(c.ws.layout().panes().len(), count);
+        assert!(c.graph_pane().is_none());
     }
 
     #[test]

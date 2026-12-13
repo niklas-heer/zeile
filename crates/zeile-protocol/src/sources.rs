@@ -471,6 +471,10 @@ pub fn validate_config(config: &EditorConfig) -> Result<(), ProtocolError> {
             ProtocolError::InvalidConfig(format!("custom_themes[{i}] (`{}`): {e}", theme.name))
         })?;
     }
+    config
+        .layout
+        .validate()
+        .map_err(|e| ProtocolError::InvalidConfig(format!("layout: {e}")))?;
     validate_replacements(&config.replacements)
 }
 

@@ -30,6 +30,9 @@ pub mod type_names {
     pub const WORK_REPLY: &str = "editor.WorkReply";
     pub const EDITOR_CONFIG: &str = "editor.EditorConfig";
     pub const THEME_DEF: &str = "editor.ThemeDef";
+    pub const BAR_POSITION: &str = "editor.BarPosition";
+    pub const SIDEBAR_SIDE: &str = "editor.SidebarSide";
+    pub const EDITOR_LAYOUT: &str = "editor.EditorLayout";
 }
 
 /// Implements [`HostCodec`] for a payload-free enum, plus `ALL`, `name`, and `from_name`.
@@ -1443,6 +1446,129 @@ pub struct EditorConfig {
     /// default) keeps every built-in surface.
     #[serde(default)]
     pub replacements: BTreeMap<String, String>,
+    /// How the chrome is arranged around the panes; see [`EditorLayout`].
+    #[serde(default)]
+    pub layout: EditorLayout,
+}
+
+/// Where a horizontal chrome bar sits (`editor.BarPosition`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
+)]
+pub enum BarPosition {
+    #[default]
+    Top,
+    Bottom,
+    Hidden,
+}
+
+unit_enum!(BarPosition, type_names::BAR_POSITION, [Top, Bottom, Hidden]);
+
+impl BarPosition {
+    /// Shown at the top edge.
+    pub const fn is_top(self) -> bool {
+        matches!(self, Self::Top)
+    }
+
+    /// Shown at the bottom edge.
+    pub const fn is_bottom(self) -> bool {
+        matches!(self, Self::Bottom)
+    }
+
+    /// Not shown at all.
+    pub const fn is_hidden(self) -> bool {
+        matches!(self, Self::Hidden)
+    }
+}
+
+/// The window edge the sidebar rail docks to (`editor.SidebarSide`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
+)]
+pub enum SidebarSide {
+    #[default]
+    Right,
+    Left,
+}
+
+unit_enum!(SidebarSide, type_names::SIDEBAR_SIDE, [Right, Left]);
+
+/// Narrowest and widest sidebar rail in logical pixels (`editor.SidebarWidth`).
+pub const MIN_SIDEBAR_WIDTH: u32 = 220;
+pub const MAX_SIDEBAR_WIDTH: u32 = 560;
+/// The default sidebar rail width in logical pixels.
+pub const DEFAULT_SIDEBAR_WIDTH: u32 = 316;
+
+/// How the editor arranges its chrome (`editor.EditorLayout`). [`Default`] matches the
+/// Morrow field defaults, which reproduce the classic arrangement: toolbar on top, status
+/// line at the bottom, tabs above each pane, and the rail on the right.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EditorLayout {
+    /// The command strip (`Top` by default).
+    pub toolbar: BarPosition,
+    /// The status line (`Bottom` by default). The host still shows a hidden status line
+    /// while the `:` or `/` prompt is open.
+    pub status: BarPosition,
+    /// Each pane's tab strip (`Top` by default).
+    pub tabs: BarPosition,
+    /// The path and symbol row under the tabs.
+    pub breadcrumb: bool,
+    /// The edge the sidebar rail docks to.
+    pub sidebar: SidebarSide,
+    /// Sidebar rail width in logical pixels; read it through
+    /// [`Self::clamped_sidebar_width`].
+    pub sidebar_width: u32,
+    /// The icon view switcher at the top of the rail.
+    pub rail_switcher: bool,
+    /// A plugin whose `view` panel mounts in the rail at startup; empty for none.
+    pub sidebar_panel: String,
+}
+
+record_codec!(
+    EditorLayout,
+    type_names::EDITOR_LAYOUT,
+    [
+        0 => toolbar,
+        1 => status,
+        2 => tabs,
+        3 => breadcrumb,
+        4 => sidebar,
+        5 => sidebar_width,
+        6 => rail_switcher,
+        7 => sidebar_panel,
+    ]
+);
+
+impl Default for EditorLayout {
+    fn default() -> Self {
+        Self {
+            toolbar: BarPosition::Top,
+            status: BarPosition::Bottom,
+            tabs: BarPosition::Top,
+            breadcrumb: true,
+            sidebar: SidebarSide::Right,
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            rail_switcher: true,
+            sidebar_panel: String::new(),
+        }
+    }
+}
+
+impl EditorLayout {
+    /// Sidebar width in logical pixels, clamped to
+    /// [`MIN_SIDEBAR_WIDTH`]`..=`[`MAX_SIDEBAR_WIDTH`].
+    pub fn clamped_sidebar_width(&self) -> f32 {
+        exact_f32(
+            self.sidebar_width
+                .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH),
+        )
+    }
+
+    /// The rail docks to the left edge.
+    pub const fn sidebar_left(&self) -> bool {
+        matches!(self.sidebar, SidebarSide::Left)
+    }
 }
 
 /// Surface ids `EditorConfig.replacements` accepts. Trusted prompts (capability
@@ -1463,6 +1589,13 @@ pub const REPLACEABLE_SURFACES: &[&str] = &[
     "diagnostics",
     "file_tree",
     "wrapped",
+    "git_status",
+    "org_mode",
+    "vault_graph",
+    "agent_studio",
+    "terminal_panel",
+    "forge_reviews",
+    "editing",
 ];
 
 const fn default_true() -> bool {
@@ -1591,6 +1724,7 @@ record_codec!(
         20 => ligatures,
         21 => nerd_font,
         22 => replacements,
+        23 => layout,
     ]
 );
 
@@ -1635,6 +1769,7 @@ impl Default for EditorConfig {
             ligatures: true,
             nerd_font: true,
             replacements: BTreeMap::new(),
+            layout: EditorLayout::default(),
         }
     }
 }

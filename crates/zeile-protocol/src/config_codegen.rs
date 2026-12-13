@@ -10,9 +10,9 @@
 //! - [`write_config_mr_atomic`] verifies, then replaces the file in one rename.
 //!
 //! The generated file sets every catalog setting ([`crate::SETTINGS_CATALOG`]) explicitly,
-//! grouped by category. `plugins`, `keybindings`, `custom_themes`, and `replacements`
-//! appear only when they differ from the `editor.EditorConfig` defaults, and a custom theme
-//! lists only the colors it changes.
+//! grouped by category. `plugins`, `keybindings`, `custom_themes`, `replacements`, and
+//! `layout` appear only when they differ from the `editor.EditorConfig` defaults, and a
+//! custom theme or layout lists only the fields it changes.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -20,7 +20,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::abi::{EditorConfig, ThemeDef};
+use crate::abi::{EditorConfig, EditorLayout, ThemeDef};
 use crate::settings::{SettingCategory, SettingControl, Slot, slot};
 use crate::sources::{eval_config, validate_config};
 
@@ -138,6 +138,14 @@ pub fn render_config_mr(cfg: &EditorConfig) -> String {
         out.push_str("        ],\n");
     }
 
+    if cfg.layout != EditorLayout::default() {
+        section(
+            &mut out,
+            "Window layout: bar positions, the sidebar edge and width, a panel mounted at startup",
+        );
+        render_layout(&mut out, &cfg.layout);
+    }
+
     out.push_str("    )\n}\n");
     out
 }
@@ -222,6 +230,45 @@ fn render_theme(out: &mut String, theme: &ThemeDef) {
         let _ = writeln!(out, "                {field}: {value},");
     }
     out.push_str("            ),\n");
+}
+
+/// The `layout: editor.EditorLayout(...)` field, naming only what differs from the defaults.
+fn render_layout(out: &mut String, layout: &EditorLayout) {
+    let defaults = EditorLayout::default();
+    let bar = |p: crate::abi::BarPosition| format!("editor.BarPosition::{}", p.name());
+    let mut fields: Vec<(&str, String)> = Vec::new();
+    if layout.toolbar != defaults.toolbar {
+        fields.push(("toolbar", bar(layout.toolbar)));
+    }
+    if layout.status != defaults.status {
+        fields.push(("status", bar(layout.status)));
+    }
+    if layout.tabs != defaults.tabs {
+        fields.push(("tabs", bar(layout.tabs)));
+    }
+    if layout.breadcrumb != defaults.breadcrumb {
+        fields.push(("breadcrumb", layout.breadcrumb.to_string()));
+    }
+    if layout.sidebar != defaults.sidebar {
+        fields.push((
+            "sidebar",
+            format!("editor.SidebarSide::{}", layout.sidebar.name()),
+        ));
+    }
+    if layout.sidebar_width != defaults.sidebar_width {
+        fields.push(("sidebar_width", layout.sidebar_width.to_string()));
+    }
+    if layout.rail_switcher != defaults.rail_switcher {
+        fields.push(("rail_switcher", layout.rail_switcher.to_string()));
+    }
+    if layout.sidebar_panel != defaults.sidebar_panel {
+        fields.push(("sidebar_panel", string_literal(&layout.sidebar_panel)));
+    }
+    out.push_str("        layout: editor.EditorLayout(\n");
+    for (field, value) in fields {
+        let _ = writeln!(out, "            {field}: {value},");
+    }
+    out.push_str("        ),\n");
 }
 
 /// A `List<String>` literal. It stays on one line when that fits after `prefix_len`
@@ -455,6 +502,16 @@ mod tests {
             ui_font_family: "Inter \"Display\"".to_owned(),
             ligatures: false,
             nerd_font: false,
+            layout: crate::abi::EditorLayout {
+                toolbar: crate::abi::BarPosition::Bottom,
+                status: crate::abi::BarPosition::Top,
+                tabs: crate::abi::BarPosition::Hidden,
+                breadcrumb: false,
+                sidebar: crate::abi::SidebarSide::Left,
+                sidebar_width: 400,
+                rail_switcher: false,
+                sidebar_panel: "outline".to_owned(),
+            },
             ..EditorConfig::default()
         };
         config.keybindings.extend(
@@ -493,9 +550,55 @@ mod tests {
             "keybindings:",
             "custom_themes:",
             "replacements:",
+            "layout:",
         ] {
             assert!(!source.contains(field), "{field} in\n{source}");
         }
+    }
+
+    #[test]
+    fn a_layout_writes_only_the_fields_it_changes_and_round_trips() {
+        let config = EditorConfig {
+            layout: EditorLayout {
+                sidebar: crate::abi::SidebarSide::Left,
+                status: crate::abi::BarPosition::Hidden,
+                ..EditorLayout::default()
+            },
+            ..EditorConfig::default()
+        };
+        let source = render_and_verify_config_mr(&config).expect("verifies");
+        assert!(
+            source.contains(
+                "        layout: editor.EditorLayout(\n            \
+                 status: editor.BarPosition::Hidden,\n            \
+                 sidebar: editor.SidebarSide::Left,\n        ),\n"
+            ),
+            "{source}"
+        );
+        assert!(!source.contains("toolbar:"), "{source}");
+        assert!(is_rendered_config_mr(&source));
+
+        let bad = EditorConfig {
+            layout: EditorLayout {
+                sidebar_panel: "Not A Plugin".to_owned(),
+                ..EditorLayout::default()
+            },
+            ..EditorConfig::default()
+        };
+        let err = render_and_verify_config_mr(&bad).expect_err("rejected before writing");
+        assert!(err.contains("sidebar_panel"), "{err}");
+    }
+
+    #[test]
+    fn a_hand_written_layout_with_an_unknown_position_does_not_compile() {
+        let source = "import editor\n\npub pure fn config() -> editor.EditorConfig {\n    \
+                      editor.EditorConfig(layout: editor.EditorLayout(toolbar: \
+                      editor.BarPosition::Left))\n}\n";
+        assert!(eval_config(source).is_err());
+        let narrow = "import editor\n\npub pure fn config() -> editor.EditorConfig {\n    \
+                      editor.EditorConfig(layout: editor.EditorLayout(sidebar_width: 90))\n}\n";
+        let err = eval_config(narrow).expect_err("refined width").to_string();
+        assert!(err.contains("sidebar_width"), "{err}");
     }
 
     #[test]

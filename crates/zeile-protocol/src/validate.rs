@@ -3,7 +3,10 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use crate::abi::{GenLine, NodeKind, PluginView, ThemeDef, UiDocument};
+use crate::abi::{
+    EditorLayout, GenLine, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, NodeKind, PluginView, ThemeDef,
+    UiDocument,
+};
 
 /// Most nodes a [`UiDocument`] may contain.
 pub const MAX_UI_NODES: usize = 4096;
@@ -565,6 +568,49 @@ impl ThemeDef {
     }
 }
 
+/// Why an [`EditorLayout`] was rejected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayoutError {
+    /// `sidebar_width` is outside [`MIN_SIDEBAR_WIDTH`]`..=`[`MAX_SIDEBAR_WIDTH`].
+    SidebarWidth(u32),
+    /// `sidebar_panel` is not empty and not a plugin name (`[a-z0-9_]+`).
+    SidebarPanel(String),
+}
+
+impl fmt::Display for LayoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SidebarWidth(width) => write!(
+                f,
+                "sidebar_width is {width}; it must be between {MIN_SIDEBAR_WIDTH} and \
+                 {MAX_SIDEBAR_WIDTH} px"
+            ),
+            Self::SidebarPanel(name) => write!(
+                f,
+                "sidebar_panel `{name}` is not a plugin name; use lowercase letters, digits, \
+                 and `_`, or \"\" for none"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LayoutError {}
+
+impl EditorLayout {
+    /// Check the values the Morrow types cannot: the rail width (a config built outside
+    /// Morrow skips its refined type) and the mounted plugin name. Bar positions are enums,
+    /// so every combination is valid; the host keeps the `:` prompt reachable on its own.
+    pub fn validate(&self) -> Result<(), LayoutError> {
+        if !(MIN_SIDEBAR_WIDTH..=MAX_SIDEBAR_WIDTH).contains(&self.sidebar_width) {
+            return Err(LayoutError::SidebarWidth(self.sidebar_width));
+        }
+        if !self.sidebar_panel.is_empty() && !crate::is_valid_plugin_name(&self.sidebar_panel) {
+            return Err(LayoutError::SidebarPanel(self.sidebar_panel.clone()));
+        }
+        Ok(())
+    }
+}
+
 /// Why a [`GenLine`] was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenLineError {
@@ -769,6 +815,41 @@ impl PluginView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layouts_accept_every_bar_arrangement_and_reject_bad_rails() {
+        use crate::abi::{BarPosition, SidebarSide};
+        for toolbar in BarPosition::ALL {
+            for status in BarPosition::ALL {
+                for tabs in BarPosition::ALL {
+                    let layout = EditorLayout {
+                        toolbar: *toolbar,
+                        status: *status,
+                        tabs: *tabs,
+                        sidebar: SidebarSide::Left,
+                        ..EditorLayout::default()
+                    };
+                    assert_eq!(layout.validate(), Ok(()));
+                }
+            }
+        }
+        let wide = EditorLayout {
+            sidebar_width: 900,
+            ..EditorLayout::default()
+        };
+        assert_eq!(wide.validate(), Err(LayoutError::SidebarWidth(900)));
+        assert_eq!(wide.clamped_sidebar_width(), 560.0);
+        let bad = EditorLayout {
+            sidebar_panel: "../etc".to_owned(),
+            ..EditorLayout::default()
+        };
+        assert!(matches!(bad.validate(), Err(LayoutError::SidebarPanel(_))));
+        let mounted = EditorLayout {
+            sidebar_panel: "outline".to_owned(),
+            ..EditorLayout::default()
+        };
+        assert_eq!(mounted.validate(), Ok(()));
+    }
     use crate::abi::{Face, GraphEdge, GraphNode, ProtoSpan, UiNode};
 
     fn node(id: &str, children: &[usize]) -> UiNode {

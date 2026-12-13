@@ -31,21 +31,22 @@ pub mod validate;
 
 pub use abi::{
     AGENT_PROVIDER_LANES, AGENT_PROVIDER_STATUSES, Action, AgentActivity, AgentApproval, AgentEdit,
-    AgentProvider, AgentTask, AgentThread, AgentThreads, AgentToolCall, AgentTurn, DiagnosticInfo,
-    DiagnosticSeverity, DirEntry, EditorConfig, Extensions, FONT_FAMILY_AUTO, FORGE_DETAIL_WORK,
-    FORGE_REFRESH_WORK, FORGE_REVIEW_VERDICTS, Face, ForgeCheckInfo, ForgeCommentInfo,
-    ForgeDetailInfo, ForgeDetailRequest, ForgeListInfo, ForgeReviewInfo, GenLine, GitDiff,
-    GitFileStatus, GitStatusEntry, GraphEdge, GraphNode, HOST_KEYMAP_PRESETS,
-    KEYMAP_PRESET_ALIASES, KEYMAP_PRESETS, LAYOUT_CANVAS, LAYOUT_SIDEBAR, MAX_AGENT_APPROVALS,
-    MAX_AGENT_PROVIDERS, MAX_AGENT_THREADS, MAX_AGENT_TOOL_CALLS, MAX_AGENT_TURNS, MAX_DIR_ENTRIES,
-    MAX_FONT_SIZE, MAX_FORGE_BODY_BYTES, MAX_FORGE_CHECKS, MAX_FORGE_COMMENTS, MAX_FORGE_REVIEWS,
-    MAX_ICON_BYTES, MAX_LINE_HEIGHT_PCT, MAX_LIST_INDENT, MIN_FONT_SIZE, MIN_LINE_HEIGHT_PCT,
-    NodeKind, OrgTaskInfo, PanelLayout, PluginEvent, PluginRegistryEntry, PluginView, ProjectInfo,
-    ProtoSpan, REPLACEABLE_SURFACES, STATS_PERIODS, StatAmount, StateEnvelope, StatsInfo, Surface,
-    SymbolInfo, TOAST_SEVERITIES, TerminalError, TerminalLine, TerminalSnapshot, TextPrompt,
-    ThemeDef, UiDocument, UiNode, UiToast, VaultGraphInfo, VaultLinkInfo, VaultNoteInfo, WorkReply,
-    WorkRequest, accepted_keymap_presets, canonical_keymap_preset, json_payload,
-    tos_safe_providers, type_names,
+    AgentProvider, AgentTask, AgentThread, AgentThreads, AgentToolCall, AgentTurn, BarPosition,
+    DEFAULT_SIDEBAR_WIDTH, DiagnosticInfo, DiagnosticSeverity, DirEntry, EditorConfig,
+    EditorLayout, Extensions, FONT_FAMILY_AUTO, FORGE_DETAIL_WORK, FORGE_REFRESH_WORK,
+    FORGE_REVIEW_VERDICTS, Face, ForgeCheckInfo, ForgeCommentInfo, ForgeDetailInfo,
+    ForgeDetailRequest, ForgeListInfo, ForgeReviewInfo, GenLine, GitDiff, GitFileStatus,
+    GitStatusEntry, GraphEdge, GraphNode, HOST_KEYMAP_PRESETS, KEYMAP_PRESET_ALIASES,
+    KEYMAP_PRESETS, LAYOUT_CANVAS, LAYOUT_SIDEBAR, MAX_AGENT_APPROVALS, MAX_AGENT_PROVIDERS,
+    MAX_AGENT_THREADS, MAX_AGENT_TOOL_CALLS, MAX_AGENT_TURNS, MAX_DIR_ENTRIES, MAX_FONT_SIZE,
+    MAX_FORGE_BODY_BYTES, MAX_FORGE_CHECKS, MAX_FORGE_COMMENTS, MAX_FORGE_REVIEWS, MAX_ICON_BYTES,
+    MAX_LINE_HEIGHT_PCT, MAX_LIST_INDENT, MAX_SIDEBAR_WIDTH, MIN_FONT_SIZE, MIN_LINE_HEIGHT_PCT,
+    MIN_SIDEBAR_WIDTH, NodeKind, OrgTaskInfo, PanelLayout, PluginEvent, PluginRegistryEntry,
+    PluginView, ProjectInfo, ProtoSpan, REPLACEABLE_SURFACES, STATS_PERIODS, SidebarSide,
+    StatAmount, StateEnvelope, StatsInfo, Surface, SymbolInfo, TOAST_SEVERITIES, TerminalError,
+    TerminalLine, TerminalSnapshot, TextPrompt, ThemeDef, UiDocument, UiNode, UiToast,
+    VaultGraphInfo, VaultLinkInfo, VaultNoteInfo, WorkReply, WorkRequest, accepted_keymap_presets,
+    canonical_keymap_preset, json_payload, tos_safe_providers, type_names,
 };
 pub use capability::{
     CapabilityKind, CapabilitySummary, EDITOR_EXTERNS, ExternCapability, capability_of,
@@ -78,6 +79,6 @@ pub use sources::{
     read_plugin_source, source_set, validate_config,
 };
 pub use validate::{
-    GenLineError, MAX_GEN_LINES, MAX_GRAPH_EDGES, MAX_GRAPH_NODES, MAX_LINE_DEPTH,
+    GenLineError, LayoutError, MAX_GEN_LINES, MAX_GRAPH_EDGES, MAX_GRAPH_NODES, MAX_LINE_DEPTH,
     MAX_SPARKLINE_VALUES, MAX_UI_DEPTH, MAX_UI_NODES, ThemeError, UiDocumentError, ViewError,
 };

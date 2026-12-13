@@ -306,7 +306,37 @@ impl Controller {
         if cfg.plugins != prev.plugins {
             self.reconcile_plugins(&prev.plugins);
         }
+        if cfg.layout.sidebar_panel != prev.layout.sidebar_panel {
+            // The panel the old layout mounted makes way for the new one (or for none).
+            let old = prev.layout.sidebar_panel.as_str();
+            if !old.is_empty() && self.sidebar_plugin.as_deref() == Some(old) {
+                self.sidebar.clear();
+                self.sidebar_plugin = None;
+            }
+            self.mount_layout_panel();
+        }
         self.bump();
+    }
+
+    /// Mounts the config's `layout.sidebar_panel` plugin in the sidebar rail, at startup
+    /// and when the setting changes. It never replaces a panel the user opened, and a
+    /// plugin that is not loaded leaves the rail closed with a warning instead of an error,
+    /// so a stale layout never blocks startup.
+    pub(crate) fn mount_layout_panel(&mut self) {
+        let name = self.config.config().layout.sidebar_panel.clone();
+        if name.is_empty() || self.sidebar_plugin.is_some() {
+            return;
+        }
+        if name != crate::inspector::INSPECTOR && self.plugins.plugin(&name).is_none() {
+            self.status(
+                Severity::Warning,
+                format!(
+                    "layout: sidebar_panel `{name}` is not a loaded plugin; the rail stays closed"
+                ),
+            );
+            return;
+        }
+        self.show_sidebar(&name);
     }
 
     /// An open, unmodified `config.mr` buffer shows what was just written.
@@ -710,5 +740,94 @@ fn edit_view(view: &mut SettingsView, cmd: SettingsCmd, draft: String) {
         }
         SettingsCmd::FocusSetting(id) => view.focused_setting_id = id,
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use zeile_protocol::{BarPosition, EditorLayout, SidebarSide};
+    use zeile_ui_rune::EditorHost;
+
+    use crate::controller::{Controller, ControllerOptions};
+    use crate::test_dir;
+
+    /// A controller whose `config.mr` sets `layout` to the given `editor.EditorLayout(...)`
+    /// arguments.
+    fn controller(name: &str, layout: &str) -> Controller {
+        let dir = test_dir(name);
+        let config = dir.join("config.mr");
+        std::fs::write(
+            &config,
+            format!(
+                "import editor\n\npub pure fn config() -> editor.EditorConfig {{\n    \
+                 editor.EditorConfig(layout: editor.EditorLayout({layout}))\n}}\n"
+            ),
+        )
+        .unwrap();
+        Controller::new(ControllerOptions {
+            config_path: Some(config),
+            ..ControllerOptions::isolated(&dir)
+        })
+    }
+
+    #[test]
+    fn config_layout_reaches_the_chrome_and_mounts_its_panel() {
+        let mut c = controller(
+            "layout-mount",
+            "sidebar: editor.SidebarSide::Left, status: editor.BarPosition::Top, \
+             tabs: editor.BarPosition::Bottom, sidebar_width: 400, sidebar_panel: \"outline\"",
+        );
+        assert_eq!(c.config.last_error(), None, "config.mr loads");
+        let layout = c.chrome().layout;
+        assert_eq!(layout.sidebar, SidebarSide::Left);
+        assert_eq!(layout.status, BarPosition::Top);
+        assert_eq!(layout.tabs, BarPosition::Bottom);
+        assert!((layout.clamped_sidebar_width() - 400.0).abs() < f32::EPSILON);
+        assert_eq!(
+            c.sidebar_plugin.as_deref(),
+            Some("outline"),
+            "mounted at startup"
+        );
+
+        // Changing the mounted panel through the Config Studio path swaps it live, and the
+        // written file evaluates back to the same layout.
+        let mut next = c.config.config().clone();
+        next.layout.sidebar_panel = "diagnostics".to_owned();
+        assert!(c.commit_config(&next));
+        assert_eq!(c.sidebar_plugin.as_deref(), Some("diagnostics"));
+        assert_eq!(c.config.config().layout, next.layout);
+
+        next.layout = EditorLayout::default();
+        assert!(c.commit_config(&next));
+        assert_eq!(c.sidebar_plugin, None, "clearing it closes the rail");
+        assert_eq!(c.chrome().layout, EditorLayout::default());
+    }
+
+    #[test]
+    fn a_missing_layout_panel_warns_and_leaves_the_rail_closed() {
+        let c = controller("layout-missing", "sidebar_panel: \"not_installed\"");
+        assert_eq!(c.config.last_error(), None);
+        assert_eq!(c.sidebar_plugin, None);
+        let status = c.ws.status().map(|m| m.text.clone()).unwrap_or_default();
+        assert!(status.contains("not_installed"), "{status}");
+    }
+
+    #[test]
+    fn an_invalid_layout_keeps_the_previous_settings() {
+        let mut c = controller("layout-invalid", "sidebar: editor.SidebarSide::Left");
+        let path = c.config.path().unwrap().to_path_buf();
+        std::fs::write(
+            &path,
+            "import editor\n\npub pure fn config() -> editor.EditorConfig {\n    \
+             editor.EditorConfig(layout: editor.EditorLayout(sidebar_width: 9000))\n}\n",
+        )
+        .unwrap();
+        c.config_file_changed();
+        assert_eq!(
+            c.chrome().layout.sidebar,
+            SidebarSide::Left,
+            "old layout stays"
+        );
+        assert!((c.chrome().layout.clamped_sidebar_width() - 316.0).abs() < f32::EPSILON);
     }
 }

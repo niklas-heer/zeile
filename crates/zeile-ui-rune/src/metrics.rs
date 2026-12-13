@@ -91,8 +91,6 @@ pub(crate) const FOLD_W: f32 = 12.0;
 pub(crate) const TEXT_GAP: f32 = 14.0;
 /// Horizontal padding of rich Markdown rows.
 pub(crate) const MD_PAD_X: f32 = 36.0;
-/// Width of the sidebar rail (its view-switcher strip included).
-pub(crate) const SIDEBAR_W: f32 = 316.0;
 /// Height of the top command strip.
 pub(crate) const STRIP_H: f32 = 34.0;
 /// Height of the top command strip in compact chrome.
@@ -116,15 +114,26 @@ pub(crate) const fn tab_h(compact: bool) -> f32 {
     if compact { COMPACT_TAB_H } else { TAB_H }
 }
 
-/// Total header height above a pane's text body (tab strip plus optional breadcrumb).
-pub(crate) const fn pane_chrome_h(zen: bool, minimal: bool, compact: bool) -> f32 {
+/// Total pane chrome height around a pane's text body: the tab strip (unless the layout
+/// hides it) plus the breadcrumb row (unless minimal or compact chrome folds it, or the
+/// layout turns it off).
+pub(crate) const fn pane_chrome_h(
+    zen: bool,
+    minimal: bool,
+    compact: bool,
+    tabs: bool,
+    breadcrumb: bool,
+) -> f32 {
     if zen {
-        0.0
-    } else if minimal || compact {
-        tab_h(compact)
-    } else {
-        TAB_H + CRUMB_H
+        return 0.0;
     }
+    let tabs = if tabs { tab_h(compact) } else { 0.0 };
+    let crumb = if breadcrumb && !minimal && !compact {
+        CRUMB_H
+    } else {
+        0.0
+    };
+    tabs + crumb
 }
 /// Width of a pane's overview ruler.
 pub(crate) const RULER_W: f32 = 10.0;
