@@ -1,0 +1,70 @@
+"""Check static links, demo assets and release URLs without a network connection."""
+
+import re
+import tomllib
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import urljoin, urlsplit
+
+ROOT = Path(__file__).resolve().parent.parent
+PUBLIC = ROOT / "site/public"
+ORIGIN = "https://zeile.nheer.com/"
+VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+TAG = f"v{VERSION}"
+ARCHIVE = f"zeile-{TAG}-x86_64-unknown-linux-gnu.tar.gz"
+
+
+class Page(HTMLParser):
+    def __init__(self, path):
+        super().__init__()
+        self.ids = set()
+        self.links = []
+        self.feed(path.read_text())
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        if key := values.get("id"):
+            assert key not in self.ids, f"Duplicate id {key}"
+            self.ids.add(key)
+        for key in ["href", "src"]:
+            if target := values.get(key):
+                self.links.append(target)
+        if tag == "img":
+            assert "alt" in values, f"Missing alt text for {values.get('src')}"
+        if values.get("property") == "og:image":
+            self.links.append(values["content"])
+        if shot := values.get("data-shot"):
+            self.links.extend([f"/assets/v08/{shot}.webp", "/docs/#" + values["data-guide"]])
+
+
+def check_link(source, target):
+    url = urlsplit(urljoin(urljoin(ORIGIN, source), target))
+    if url.hostname != urlsplit(ORIGIN).hostname:
+        assert url.scheme == "https", target
+        return
+    path = PUBLIC / url.path.lstrip("/")
+    if path.is_dir():
+        path /= "index.html"
+    assert path.is_file(), f"{source} links to missing {target}"
+    if url.fragment:
+        assert url.fragment in pages[path].ids, f"{source} links to missing {target}"
+
+
+pages = {path: Page(path) for path in PUBLIC.rglob("*.html")}
+for path, page in pages.items():
+    for target in page.links:
+        check_link(str(path.relative_to(PUBLIC)), target)
+for target in re.findall(r"url\(([^)]+)\)", (PUBLIC / "style.css").read_text()):
+    check_link("style.css", target)
+for target in re.findall(r"\]\(([^)]+)\)", (ROOT / "README.md").read_text()):
+    if "://" in target:
+        check_link("/", target)
+    else:
+        assert (ROOT / target).exists(), f"README links to missing {target}"
+for filename in ["README.md", "site/public/index.html", "site/public/docs/index.html"]:
+    content = (ROOT / filename).read_text()
+    assert ARCHIVE.removesuffix(".tar.gz") in content, f"Missing {ARCHIVE} in {filename}"
+    for ref in re.findall(r"/releases/(?:tag|download)/(v[0-9.]+)", content):
+        assert ref == TAG, f"Stale {ref} in {filename}"
+print(f"Verified {len(pages)} pages, README, assets and {TAG} release links.")

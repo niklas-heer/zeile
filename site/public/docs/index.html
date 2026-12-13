@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zeile documentation · Live notes, Git, agents and plugins</title>
+  <meta name="description" content="Install Zeile, link code to Markdown, choose a keymap, review changes and write a Morrow plugin.">
+  <link rel="canonical" href="https://zeile.nheer.com/docs/">
+  <meta property="og:image" content="https://zeile.nheer.com/assets/v08/social.png">
+  <meta name="theme-color" content="#0c0e12">
+  <link rel="icon" href="/assets/brand/zeile.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/site.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header><div class="wrap bar">
+  <a class="brand" href="/" aria-label="Zeile home"><span class="mark">z</span>zeile</a>
+  <nav aria-label="Main"><a href="/#features">Features</a><a href="/docs/" aria-current="page">Docs</a><a href="/#install">Install</a></nav>
+  <a class="github" aria-label="GitHub" href="https://github.com/niklas-heer/zeile"><svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" d="M12 .7a11.5 11.5 0 0 0-3.63 22.42c.58.11.79-.25.79-.56v-2.14c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.12-3.05 0 0 .97-.31 3.17 1.17a11 11 0 0 1 5.76 0c2.2-1.48 3.16-1.17 3.16-1.17.63 1.59.24 2.76.12 3.05a4.45 4.45 0 0 1 1.19 3.09c0 4.42-2.7 5.4-5.26 5.69.42.36.78 1.06.78 2.14v3.13c0 .31.21.67.79.56A11.5 11.5 0 0 0 12 .7"/></svg>GitHub <span aria-hidden="true">↗</span></a>
+</div></header>
+<main id="main" class="wrap manual">
+  <aside>
+    <div class="kicker">Zeile · v0.8.0</div>
+    <input id="search" hidden type="search" placeholder="Find a guide  /" aria-label="Filter guides by keyword" aria-controls="guides">
+    <nav id="guides" aria-label="Guides">
+      <a href="#installing">Install Zeile</a>
+      <a href="#source">Build from source</a>
+      <a href="#tour">First minute</a>
+      <a href="#live-notes">Live notes</a>
+      <a href="#editing">Editing and keymaps</a>
+      <a href="#git">Git and reviews</a>
+      <a href="#agents">Compare agents</a>
+      <a href="#planning">Notes and Org agenda</a>
+      <a href="#plugins">Morrow plugins</a>
+      <a href="#configuration">Settings and themes</a>
+      <a href="#troubleshooting">Troubleshooting</a>
+    </nav>
+    <p hidden id="empty" role="status">No matching guides.</p>
+  </aside>
+  <article>
+    <h1>Zeile docs</h1>
+    <p>Start with the offline tour, then link a note to your own code. These guides use the default Helix keymap. Press the keys in order and hold Shift for capital letters.</p>
+    <section id="installing">
+      <h2>Install Zeile</h2>
+      <p>For Linux on Intel or AMD x86-64, use the <a href="https://github.com/niklas-heer/zeile/releases/tag/v0.8.0">v0.8.0 archive</a>. Run <code>ldd --version</code> to check for glibc 2.39 or newer. You also need a graphics driver with Vulkan or OpenGL support.</p>
+      <p>Run these commands in an empty directory to download the archive, check its SHA-256 digest and start Zeile.</p>
+      <pre><code>base=https://github.com/niklas-heer/zeile/releases/download/v0.8.0
+pkg=zeile-v0.8.0-x86_64-unknown-linux-gnu
+curl -fLO "$base/$pkg.tar.gz" &amp;&amp;
+curl -fLO "$base/SHA256SUMS" &amp;&amp;
+sha256sum -c SHA256SUMS &amp;&amp;
+tar -xzf "$pkg.tar.gz" &amp;&amp;
+"./$pkg/zeile"</code></pre>
+      <p>To keep the executable, close Zeile and run the next command in the same shell. Make sure <code>~/.local/bin</code> is on your PATH.</p>
+      <pre><code>install -Dm755 "$pkg/zeile" "$HOME/.local/bin/zeile"</code></pre>
+      <h3>Arch Linux and Omarchy</h3>
+      <p>Enable the signed <a href="https://github.com/niklas-heer/arch-repo">nheer repository</a> once. Check <code>pacman -Si nheer/zeile</code> for the available version. Package updates can take longer than GitHub releases.</p>
+      <pre><code>sudo pacman -S nheer/zeile</code></pre>
+      <h3>macOS on Apple Silicon</h3>
+      <p>For v0.8.0, follow the <a href="#source">source build</a> below. Homebrew offers a signed and notarized app from an earlier release. The cask includes the command-line tool.</p>
+      <pre><code>brew install --cask niklas-heer/tap/zeile</code></pre>
+    </section>
+    <section id="source">
+      <h2>Build from source</h2>
+      <p>Install Git, Rust with rustup and a C/C++ toolchain. The repository pins Rust 1.100.1. On Linux, install pkg-config and the runtime libraries for xkbcommon and Wayland. On macOS, install the Xcode command line tools.</p>
+      <pre><code>git clone --branch v0.8.0 https://github.com/niklas-heer/zeile.git
+cd zeile
+cargo build --locked --release -p zeile-app
+./target/release/zeile README.md</code></pre>
+      <p>Run the last command from the repository root. The live example in the README will open the Rust function that chooses your workspace at launch.</p>
+    </section>
+    <section id="tour">
+      <h2>First minute</h2>
+      <ol>
+        <li>Run <code>zeile</code>. If Zeile restores an existing project, press <kbd>Space h s</kbd> in Normal mode to reopen the Start Page.</li>
+        <li>Choose a keymap and select <strong>Try live notes</strong>. The tour opens a Markdown note beside a small Rust file. Both files stay in memory.</li>
+        <li>Follow the instructions in the note to change <code>attempt &lt; 3</code> to <code>attempt &lt; 5</code>. The note updates and shows <strong>unsaved</strong>.</li>
+        <li>Look at the test in the Rust pane. Should attempt 3 still stop a retry? Update the test to match your new limit.</li>
+      </ol>
+      <p>These are scratch files. The tour works offline and leaves your project files alone.</p>
+      <a href="/assets/v08/start.webp"><img src="/assets/v08/start.webp" width="1920" height="1200" loading="lazy" alt="Start Page with the tour, six keymaps and three theme choices"></a>
+    </section>
+    <section id="live-notes">
+      <h2>Live notes</h2>
+      <p>Open your project with <code>zeile .</code> from its root. In a Markdown file, put a link on its own line. Use a path relative to the project root, even if the note lives in a subdirectory.</p>
+      <pre><code>![[src/retry.rs#should_retry]]</code></pre>
+      <p>Choose <strong>Rich</strong> above the note and move your cursor off that line. Zeile shows the first ten lines of the function. Choose <strong>Open</strong> or press <kbd>g f</kbd> on the link to edit the source. The pencil lets you change the link. The Markdown file stores only that one line.</p>
+      <a href="/assets/v08/live_notes.webp"><img src="/assets/v08/live_notes.webp" width="1920" height="1200" loading="lazy" alt="The same retry function in a Markdown card and its editable Rust source"></a>
+      <p>Zeile reads your open buffer first, including unsaved edits. Otherwise it reads the file on disk. A renamed or ambiguous function produces an error on the card. Qualify the name when two methods share it.</p>
+      <table>
+        <thead><tr><th>Target</th><th>Markdown</th></tr></thead>
+        <tbody>
+          <tr><td>Rust method</td><td><code>![[src/lib.rs#Client::new]]</code></td></tr>
+          <tr><td>Python method</td><td><code>![[client.py#Client.retry]]</code></td></tr>
+          <tr><td>JavaScript method</td><td><code>![[src/view.js#View.render]]</code></td></tr>
+          <tr><td>Go method</td><td><code>![[server.go#(*Server).Serve]]</code></td></tr>
+          <tr><td>C function</td><td><code>![[main.c#main]]</code></td></tr>
+          <tr><td>Bash function</td><td><code>![[build.sh#build-all]]</code></td></tr>
+          <tr><td>Morrow function</td><td><code>![[plugins/outline.mr#view]]</code></td></tr>
+          <tr><td>One JSON line</td><td><code>![[package.json#L2]]</code></td></tr>
+          <tr><td>TOML range</td><td><code>![[Cargo.toml#L10-L25]]</code></td></tr>
+        </tbody>
+      </table>
+      <p>Line numbers start at 1 and include both ends. They stay at those numbers when you insert lines above them. Use a named function when you want the example to follow edits.</p>
+      <p>Use direct paths to UTF-8 files up to 8 MiB inside the workspace. Zeile skips symbolic links. Keep the link outside code fences, quotes and lists. Other Markdown readers may display it as plain text.</p>
+    </section>
+    <section id="editing">
+      <h2>Editing and keymaps</h2>
+      <p>Choose your keymap on the Start Page or switch with <kbd>Space t k</kbd> in Helix. VS Code and Zed let you type immediately. In Helix, press <kbd>i</kbd> to insert text, <kbd>Esc</kbd> to return to Normal mode and type <code>:w</code> followed by Enter to save.</p>
+      <table>
+        <thead><tr><th>Keymap</th><th>Find a file</th><th>Another useful shortcut</th></tr></thead>
+        <tbody>
+          <tr><td>Helix</td><td>Space f</td><td>Space p for the palette</td></tr>
+          <tr><td>Neovim</td><td>Ctrl+P</td><td>Space g g for Git</td></tr>
+          <tr><td>Emacs</td><td>Ctrl+X Ctrl+F</td><td>Alt+X for the palette</td></tr>
+          <tr><td>Doom Emacs</td><td>Space f f</td><td>Space p p for projects</td></tr>
+          <tr><td>VS Code</td><td>Ctrl+P</td><td>Ctrl+Shift+G for Git</td></tr>
+          <tr><td>Zed</td><td>Ctrl+P</td><td>Ctrl+J for the terminal</td></tr>
+        </tbody>
+      </table>
+      <p>In the palette, start with <code>&gt;</code> for commands, <code>@</code> for symbols, <code>#</code> for workspace text or <code>?</code> for keybindings. Press <kbd>Space T</kbd> to open a terminal. Click a file and line number in a test failure to jump to the source.</p>
+      <a href="/assets/v08/terminal.webp"><img loading="lazy" width="1920" height="1200" src="/assets/v08/terminal.webp" alt="The terminal drawer with links back to failing tests"></a>
+      <h3>Pick up where you left off</h3>
+      <p>Use <kbd>Space t d</kbd> for compact tabs with the current symbol, or <kbd>Space z</kbd> for a centered writing view. Save before quitting. Zeile restores files, splits, focus, selections, view modes and the top source line. A partly visible table reopens at its top. Folds return when their headings still match. Sessions omit unsaved text and scratch buffers.</p>
+    </section>
+    <section id="git">
+      <h2>Git and reviews</h2>
+      <p>Open a checkout with <code>zeile .</code> and press <kbd>Space G</kbd>. Select a file or hunk, press <kbd>s</kbd> to stage or <kbd>u</kbd> to unstage, then <kbd>c</kbd> to compose a commit. Press <kbd>?</kbd> for shortcuts. Use the numbered tabs for the log, branches and stashes.</p>
+      <a href="/assets/v08/git_workbench.webp"><img loading="lazy" width="1920" height="1200" src="/assets/v08/git_workbench.webp" alt="Git Workbench with individual diff hunks and word highlights"></a>
+      <h3>Review a pull request</h3>
+      <p>Sign in with the command-line tool for your remote host. Use <code>gh</code> for GitHub, <code>glab</code> for GitLab or <code>tea</code> for Gitea. Press <kbd>Space R</kbd> to see reviews. Select a request, check the CI results and comments, then inspect each file’s diff. Press <kbd>o</kbd> to check it out locally.</p>
+      <a href="/assets/v08/reviews.webp"><img loading="lazy" width="1920" height="1200" src="/assets/v08/reviews.webp" alt="A pull request in the Reviews tab with checks and a file diff"></a>
+    </section>
+    <section id="agents">
+      <h2>Compare agents</h2>
+      <p>Open Agent Studio with <kbd>Space A</kbd>. Under <strong>Providers</strong>, choose a provider you already use. For example, sign in with the Claude Code or Codex CLI, or run a model locally with Ollama. The demo command <code>zeile --scene compare</code> shows sample results without starting an agent.</p>
+      <ol>
+        <li>Create two threads for the same task. Choose separate Git worktrees if both agents will change files.</li>
+        <li>Select the first thread and press <kbd>Alt+C</kbd> or choose <strong>Compare</strong>. Select the second thread in the list.</li>
+        <li>Compare replies, errors, tool activity and file counts. Press <kbd>j</kbd> or <kbd>k</kbd> to try another result and <kbd>x</kbd> to swap sides.</li>
+        <li>Press <kbd>Enter</kbd> to open the second thread or <kbd>b</kbd> to open the first. Press <kbd>Esc</kbd> to leave the comparison.</li>
+      </ol>
+      <a href="/assets/v08/compare.webp"><img loading="lazy" width="1920" height="1200" src="/assets/v08/compare.webp" alt="Two threads with different answers, tool counts and changed files"></a>
+      <p>Comparison is read-only. Running threads can still change. Open a thread to respond to an approval request. Two edits can have identical line counts, so read the actual diff before accepting a change.</p>
+    </section>
+    <section id="planning">
+      <h2>Notes and Org agenda</h2>
+      <p>Link Markdown notes with <code>[[design]]</code>, <code>[[design|Design notes]]</code> or <code>[[design#Retries]]</code>. Use <kbd>g f</kbd> to follow the link, <kbd>Space v b</kbd> for backlinks and <kbd>Space v g</kbd> to explore connections in the graph.</p>
+      <a href="/assets/v08/graph.webp"><img loading="lazy" width="1920" height="1200" src="/assets/v08/graph.webp" alt="Knowledge graph with linked notes and topic labels"></a>
+      <p>In a Markdown note, choose <strong>Raw</strong> to see every marker. Switch back to <strong>Rich</strong> to read tables and diagrams. Both views edit the same file.</p>
+      <a href="/assets/v08/markdown.webp"><img loading="lazy" width="1920" height="1200" src="/assets/v08/markdown.webp" alt="Markdown note with a rendered Mermaid diagram"></a>
+      <h3>Track a release</h3>
+      <p>Save this outline as <code>release.org</code> in your project. Change the deadline to a date you want to track.</p>
+      <pre><code>* TODO Ship retry policy
+DEADLINE: &lt;2027-01-15 Fri&gt;
+- [ ] Update the boundary test
+- [ ] Review the runbook</code></pre>
+      <p>Use <kbd>Space n c</kbd> on a checkbox and <kbd>Space n t</kbd> on the heading to change its task state. Press <kbd>Tab</kbd> to fold the section or <kbd>Shift+Tab</kbd> to cycle the whole outline. Open the agenda with <kbd>Space a</kbd>.</p>
+      <a href="/assets/v08/org.webp"><img loading="lazy" width="1920" height="1200" src="/assets/v08/org.webp" alt="Org outline and project agenda side by side"></a>
+    </section>
+    <section id="plugins">
+      <h2>Morrow plugins</h2>
+      <p>Start in a directory where you want to create a plugin. The starter project includes a click counter and three tests. Check its permissions and run the tests before you install it.</p>
+      <pre><code>zeile init plugin my_tool
+cd my_tool
+zeile plugin check src/my_tool.mr
+zeile plugin test src/my_tool.mr --json</code></pre>
+      <p>Open <code>src/my_tool.mr</code> in Zeile. Press <kbd>Space h m</kbd> to check the current draft or <kbd>Space h M</kbd> to run its tests. The Inspector’s Morrow tab shows compiler messages, requested permissions and links to failing lines.</p>
+      <a href="/assets/v08/morrow.webp"><img loading="lazy" width="1920" height="1200" src="/assets/v08/morrow.webp" alt="Morrow plugin with its permission report and three passing tests"></a>
+      <p>Tests use mocks for editor calls. A check leaves installed plugins and approvals alone. The authoring tools accept up to 1 MiB of source and run up to 256 tests. Use them on plugins that export <code>init</code>, <code>update</code> and <code>view</code>. Configurations and themes have different exports.</p>
+      <h3>Install locally</h3>
+      <p>From the plugin project, run the command below. Add <code>"my_tool"</code> to the <code>plugins</code> list in your configuration. Review the permission prompt before approving. Press <kbd>Esc</kbd> to decline a permission change and keep the previously approved version.</p>
+      <pre><code>zeile plugin install .</code></pre>
+      <p>Use <kbd>Space h d</kbd> to open the Inspector. Explore recorded runs in <strong>Replays</strong> or start from one of the <a href="https://github.com/niklas-heer/zeile/tree/main/plugins">bundled plugins</a>.</p>
+    </section>
+    <section id="configuration">
+      <h2>Settings and themes</h2>
+      <p>Press <kbd>Space ,</kbd> to open Settings. Search for a font, change the text size or toggle ligatures. Press <kbd>Space t t</kbd> to preview themes and <kbd>Esc</kbd> to go back to your original choice.</p>
+      <a href="/assets/v08/settings.webp"><img loading="lazy" width="1920" height="1200" src="/assets/v08/settings.webp" alt="Settings with font and ligature previews"></a>
+      <p>To edit settings in a file, run <code>zeile init config</code> once or press <kbd>Space h c</kbd> to open the source. Zeile reads <code>~/.config/zeile/config.mr</code> on Linux and <code>~/Library/Application Support/zeile/config.mr</code> on macOS by default.</p>
+      <p>Keep <code>config()</code> pure. It returns settings and cannot call editor functions that read files or change a buffer. For the names of installed themes, run <code>zeile theme list --json</code>.</p>
+      <a href="/assets/v08/light.webp"><img loading="lazy" width="1920" height="1200" src="/assets/v08/light.webp" alt="Rust source in the Zeile Light theme"></a>
+    </section>
+    <section id="troubleshooting">
+      <h2>Troubleshooting</h2>
+      <h3>The tour is missing</h3>
+      <p>Run <code>zeile --version</code>. These guides cover 0.8.0. If an earlier package is first on your PATH, run the executable you just downloaded directly. Reopen the Start Page with <kbd>Space h s</kbd>.</p>
+      <h3>A card shows its link or an error</h3>
+      <p>Move the selection off the entire link line. Check that the view is Rich and the file is Markdown. Start Zeile in the project root and check the exact path and capitalization. Try a range such as <code>#L1</code> to distinguish a path problem from an ambiguous function name.</p>
+      <h3>Zeile won’t start or a tool is missing</h3>
+      <p>Run the checks below. The first checks your configuration and tools without opening a window. The second renders a sample and needs a graphics adapter. On Debian-based Linux systems, check that <code>libxkbcommon0</code> and <code>libwayland-client0</code> are installed.</p>
+      <pre><code>zeile doctor --json
+zeile --scene live_notes --snap live-notes.png --size 1280x800</code></pre>
+      <p>If you <a href="https://github.com/niklas-heer/zeile/issues/new">report an issue</a>, include your Zeile version, operating system, keymap and steps to reproduce it. Remove private paths and project details from any output you share.</p>
+    </section>
+  </article>
+</main>
+<footer><div class="wrap"><span>Zeile by <a href="https://nheer.com">Niklas Heer</a></span><a href="/docs/">Documentation</a><a href="https://github.com/niklas-heer/zeile/releases">Releases</a><a href="https://github.com/niklas-heer/zeile/issues">Report an issue</a><a href="https://github.com/niklas-heer/zeile/blob/main/LICENSE">MIT license</a></div></footer>
+</body>
+</html>

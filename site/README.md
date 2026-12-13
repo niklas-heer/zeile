@@ -1,0 +1,47 @@
+# Publishing Zeile
+
+The Cloudflare Worker `zeile-site` serves [zeile.nheer.com](https://zeile.nheer.com) directly from [public](public/). The [Wrangler configuration](wrangler.jsonc) binds only that hostname. The site has no build step, external fonts or API credentials.
+
+## Prepare a Linux release
+
+From the repository root, update the workspace version, Cargo.lock, README, homepage and docs together. Check the real versions of the Arch and Homebrew packages before describing their availability. The macOS app has a separate [signing and notarization script](../scripts/release) that runs on a Mac.
+
+```sh
+mise run check
+python3 site/check.py
+scripts/release-linux
+(cd build/release && sha256sum -c SHA256SUMS)
+```
+
+The [Linux script](../scripts/release-linux) uses mise to run Zig and cargo-zigbuild on x86-64 Linux. It targets glibc 2.39 and checks the stripped binary’s version and symbol requirements. Use GNU tar, binutils and coreutils. The script writes the archive and checksum file to `build/release/`. It publishes nothing.
+
+Extract the archive into a fresh directory. Run the packaged binary with `--version` and `doctor --json`, try the plugin commands in the README and render a scene. Use a temporary XDG configuration directory for plugin installation tests.
+
+## Refresh the screenshots
+
+Capture the scenes with the release binary. For example, run these commands from the repository root with ImageMagick installed.
+
+```sh
+mkdir -p scratch
+target/x86_64-unknown-linux-gnu/release/zeile --scene live_notes --snap scratch/live_notes.png --size 1280x800
+magick scratch/live_notes.png -resize '1920x>' -quality 91 site/public/assets/v08/live_notes.webp
+```
+
+Cloudflare serves files under `/assets/` with a one-year immutable cache policy. Use a fresh directory for each release that changes the images. Update the HTML, gallery in `site.js`, link checker and README to match. Keep old URLs available for shared links. The Bricolage Grotesque and JetBrains Mono licenses live beside the [font files](public/assets/fonts/).
+
+## Publish the release and site
+
+Tag the checked commit with an annotated version tag. Push the branch and tag together, then publish the archive and SHA256SUMS on the corresponding GitHub release. Download both files again and run `sha256sum -c SHA256SUMS` before updating the site.
+
+From this directory, review the hostname and authenticate Wrangler with the account that manages the zone. The second command publishes to production.
+
+```sh
+npx --yes wrangler@4.173.1 deploy --dry-run
+npx --yes wrangler@4.173.1 deploy
+```
+
+Check the homepage, `/docs/`, both download links and a missing URL. Test the retry limit, gallery and guide search on a phone and desktop. If a deployment fails those checks, inspect `wrangler deployments list` and use `wrangler rollback` with the previous good version ID.
+
+## Use another project subdomain
+
+For a sibling project, give its Worker a distinct name and bind only its own hostname, such as `myproject.nheer.com`, with `custom_domain: true`. First check that the hostname is free. Keep the configuration and assets in that project’s repository. Each project can then deploy separately under the existing domain. Leave the root domain, wildcard records and Zeile’s Worker alone.
