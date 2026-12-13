@@ -24,6 +24,8 @@ function pluginStudio() {
   const preview = byId('mr-preview');
   const codeBox = byId('mr-code');
   const expandBtn = byId('mr-expand');
+  const heroBtn = byId('pv-hero');
+  const statusBtn = byId('pv-status-item');
   const faceButtons = [...document.querySelectorAll('[data-face]')];
   const layoutButtons = [...document.querySelectorAll('[data-layout]')];
   const rows = [...document.querySelectorAll('.pv-row')];
@@ -37,6 +39,7 @@ function pluginStudio() {
     meterValue: 84,
     spark: true,
     list: true,
+    errorsOnly: false,
     row: {file: 'retry.rs', path: 'src/retry.rs', line: 14},
     lastAction: '',
   };
@@ -90,22 +93,36 @@ function pluginStudio() {
     for (const el of document.querySelectorAll('[data-mr-val]')) el.textContent = String(state.meterValue);
     for (const el of document.querySelectorAll('[data-mr-pct]')) el.textContent = '"' + pct + '"';
 
-    byId('mr-row-file').textContent = '"' + state.row.file + '"';
-    byId('mr-row-line').textContent = '"L' + state.row.line + '"';
-    byId('mr-row-idx').textContent = String(state.row.line - 1);
-    byId('mr-row-path').textContent = '"' + state.row.path + '"';
+    const visibleRows = [];
     for (const row of rows) {
-      const active = row.dataset.rowPath === state.row.path && Number(row.dataset.rowLine) === state.row.line;
+      const hidden = state.errorsOnly && row.dataset.severity !== 'error';
+      row.hidden = hidden;
+      if (!hidden) visibleRows.push(row);
+    }
+    if (visibleRows.length && !visibleRows.some(r => r.dataset.rowPath === state.row.path && Number(r.dataset.rowLine) === state.row.line)) {
+      const first = visibleRows[0];
+      state.row = {file: first.dataset.rowFile, path: first.dataset.rowPath, line: Number(first.dataset.rowLine)};
+    }
+    for (const row of rows) {
+      const active = !row.hidden && row.dataset.rowPath === state.row.path && Number(row.dataset.rowLine) === state.row.line;
       row.setAttribute('aria-pressed', String(active));
     }
+
+    const shownCount = visibleRows.length;
+    const summary = shownCount + (state.errorsOnly ? (shownCount === 1 ? ' error' : ' errors') : (shownCount === 1 ? ' issue' : ' issues'));
+    const modeLabel = state.errorsOnly ? 'Errors only' : 'All';
+    byId('pv-hero-detail').textContent = summary + ' · ' + modeLabel;
+    byId('pv-filter-tag').textContent = state.errorsOnly ? 'HeroCard · errors only' : 'HeroCard · toggle';
+    byId('pv-list-count').textContent = String(shownCount);
+    byId('pv-status-label').textContent = cleanTitle + ' · ' + summary;
+    if (heroBtn) heroBtn.setAttribute('aria-pressed', String(state.errorsOnly));
+    if (statusBtn) statusBtn.setAttribute('aria-pressed', String(state.errorsOnly));
 
     let count = 2;
     if (state.meter) count += 1;
     if (state.spark) count += 1;
-    if (state.list) count += 1;
-    const roots = Array.from({length: count}, (_, i) => i);
-    byId('mr-roots').textContent = '[' + roots.join(', ') + ']';
-    byId('pv-stat').textContent = count + ' nodes · ' + state.layout + ' layout';
+    if (state.list) count += shownCount;
+    byId('pv-stat').textContent = count + ' nodes · ' + state.layout + ' layout · live status';
 
     const capNav = byId('pv-cap-nav');
     const capMode = byId('pv-cap-mode');
@@ -114,12 +131,12 @@ function pluginStudio() {
     capMode.classList.toggle('write', state.list);
 
     const status = byId('pv-status');
-    if (!state.list) {
-      status.textContent = 'No navigation permission needed';
-    } else if (state.lastAction) {
+    if (state.lastAction) {
       status.textContent = state.lastAction;
+    } else if (!state.list) {
+      status.textContent = 'No navigation permission needed · click status or card to toggle';
     } else {
-      status.textContent = 'Click a warning row to inspect its jump action';
+      status.textContent = 'Click the status item, hero card or a diagnostic row to test update()';
     }
 
     renumber();
@@ -128,8 +145,15 @@ function pluginStudio() {
     if (changed === 'face') flash(faceTokens);
     if (changed === 'layout') flash([byId('mr-layout')]);
     if (changed === 'meter') flash([...document.querySelectorAll('[data-mr-val], [data-mr-pct]')]);
-    if (changed === 'nodes') flash([byId('mr-roots')]);
-    if (changed === 'row') flash([byId('mr-row-file'), byId('mr-row-line'), byId('mr-row-idx'), byId('mr-row-path')]);
+    if (changed === 'nodes') flash([...document.querySelectorAll('[data-update="jump"], [data-update="pure"]')]);
+    if (changed === 'toggle') flash([...document.querySelectorAll('[data-toggle-lines], [data-surface-lines]')]);
+    if (changed === 'row') flash([...document.querySelectorAll('[data-node-lines="list"]')]);
+  }
+
+  function runToggle() {
+    state.errorsOnly = !state.errorsOnly;
+    state.lastAction = 'update(): toggle -> errors_only = ' + state.errorsOnly;
+    render('toggle');
   }
 
   byId('mr-download').onclick = () => {
@@ -172,9 +196,11 @@ function pluginStudio() {
   };
   listOn.onchange = () => {
     state.list = listOn.checked;
-    if (!state.list) state.lastAction = '';
+    if (!state.list && state.lastAction.includes('jump_to')) state.lastAction = '';
     render('nodes');
   };
+  if (heroBtn) heroBtn.onclick = runToggle;
+  if (statusBtn) statusBtn.onclick = runToggle;
   rows.forEach(row => {
     row.onclick = () => {
       const line = Number(row.dataset.rowLine);
@@ -227,7 +253,7 @@ function gallery() {
     const label = selected.querySelector('b').textContent;
     choices.forEach(button => button.setAttribute('aria-pressed', button === selected));
     byId('description').textContent = selected.querySelector('span').textContent;
-    byId('zoom').href = '/assets/v08/' + selected.dataset.shot + '.webp';
+    byId('zoom').href = selected.dataset.image || '/assets/v08/' + selected.dataset.shot + '.webp';
     byId('shot').src = byId('zoom').href;
     byId('shot').alt = label + ' in Zeile';
     byId('guide').href = '/docs/#' + selected.dataset.guide;

@@ -68,9 +68,9 @@ nav [aria-current] { color: var(--amber) }
 h1 em { font-style: normal; color: var(--amber) }
 .pitch p, .install > div:first-child p { max-width: 47ch; margin: 22px 0 30px; font-size: clamp(17px, 1.4vw, 19px); line-height: 1.6 }
 .hero-copy p { margin: 0 0 24px }
-.hero-copy p a, .pillar code, .install p code { color: var(--amber) }
+.hero-copy p a, .pillar code, .install p code, .board-showcase p code, .studio-try code, .studio-foot code { color: var(--amber) }
 .hero-copy p a { text-decoration: underline; text-underline-offset: 3px }
-.pillar code, .install p code { font-size: .88em }
+.pillar code, .install p code, .board-showcase p code, .studio-try code, .studio-foot code { font-size: .88em }
 .actions { gap: 12px; flex-wrap: wrap }
 .btn { display: inline-flex; gap: 10px; justify-content: center; border: 1px solid #393d46; background: #171a20; padding: 13px 22px; border-radius: 9px; font: 650 17px/1.35 var(--display); letter-spacing: -.015em }
 .btn:hover { background: #222630; color: white }
@@ -171,7 +171,7 @@ h1 em { font-style: normal; color: var(--amber) }
 .file .mr { color: var(--amber); font-weight: 700 }
 .file .ui-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--tone, #7aa2f7) }
 .mini-btn {
-  display: none;
+  display: inline-flex;
   font: 550 11px var(--mono);
   padding: 4px 8px;
   border-radius: 6px;
@@ -182,12 +182,13 @@ h1 em { font-style: normal; color: var(--amber) }
 #mr-download { display: inline-flex; color: var(--amber) }
 #mr-download:hover { border-color: var(--amber) }
 .mr-code {
-  max-height: 640px;
+  max-height: 680px;
   padding: 12px 0 14px;
-  overflow-x: auto;
+  overflow: auto;
   font: 12px/1.54 var(--mono);
   flex: 1;
 }
+.mr-code.expanded { max-height: none }
 .mr-line { display: block; white-space: pre; padding-right: 18px; color: #dbe2ef }
 .mr-line[hidden] { display: none }
 .mr-line i { display: inline-block; width: 3.1em; padding-right: 1em; text-align: right; font-style: normal; color: #5f687a; user-select: none }
@@ -242,13 +243,19 @@ h1 em { font-style: normal; color: var(--amber) }
 .pv-header span { font: 11.5px var(--mono); color: var(--muted) }
 
 .pv-hero {
+  display: block;
+  width: 100%;
+  text-align: left;
   border-radius: 10px;
   padding: 13px 14px;
   border: 1px solid var(--tone-border);
   background: linear-gradient(135deg, var(--tone-soft), #181d27 72%);
   box-shadow: 0 8px 20px #0004;
+  transition: border-color .15s, background .15s;
 }
-.pv-hero-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px }
+.pv-hero:hover { border-color: var(--tone); color: var(--text) }
+.pv-hero[aria-pressed=true] { border-color: var(--tone); box-shadow: 0 0 0 1px var(--tone-border), 0 8px 20px #0005 }
+.pv-hero-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px }
 .pv-badge {
   font: 650 11px var(--mono);
   padding: 2px 8px;
@@ -257,8 +264,8 @@ h1 em { font-style: normal; color: var(--amber) }
   color: #11141a;
 }
 .pv-kind { font: 11px var(--mono); color: var(--muted) }
-.pv-hero h2 { font: 700 20px/1.15 var(--display); letter-spacing: -.025em; color: var(--text) }
-.pv-hero p { margin-top: 4px; font-size: 13px; color: #c5ccd8 }
+.pv-hero-title { display: block; font: 700 20px/1.15 var(--display); letter-spacing: -.025em; color: var(--text) }
+.pv-hero-detail { display: block; margin-top: 4px; font-size: 13px; color: #c5ccd8 }
 
 .pv-widgets { display: grid; gap: 10px }
 .studio-preview[data-layout="canvas"] .pv-widgets { grid-template-columns: repeat(2, minmax(0, 1fr)) }
@@ -270,7 +277,7 @@ h1 em { font-style: normal; color: var(--amber) }
   display: grid;
   gap: 8px;
 }
-.pv-card[hidden], .pv-list[hidden], .cap[hidden] { display: none }
+.pv-card[hidden], .pv-list[hidden], .pv-row[hidden], .cap[hidden] { display: none }
 .pv-card-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 12.5px; color: #c5ccd8 }
 .pv-card-head strong { font: 600 12px var(--mono); color: var(--tone) }
 
@@ -317,6 +324,42 @@ h1 em { font-style: normal; color: var(--amber) }
 
 .pv-stat { font: 11.5px var(--mono); color: var(--muted); padding-top: 2px }
 
+.pv-statusbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 9px 16px;
+  border-top: 1px solid var(--line);
+  background: #10141c;
+}
+.pv-slot-tag {
+  font: 600 10.5px var(--mono);
+  text-transform: uppercase;
+  letter-spacing: .07em;
+  color: var(--muted);
+}
+.pv-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--tone-border);
+  background: var(--tone-soft);
+  color: var(--text);
+  font: 550 12px/1.2 var(--mono);
+  transition: border-color .15s, background .15s;
+}
+.pv-status-pill:hover { border-color: var(--tone); color: var(--text) }
+.pv-status-pill[aria-pressed=true] { border-color: var(--tone); box-shadow: inset 0 0 0 1px var(--tone-border) }
+.pv-status-pill .ui-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--tone); flex: none }
+.pv-palette-tag {
+  margin-left: auto;
+  font: 11px/1.3 var(--mono);
+  color: #98a2b3;
+}
+
 .pv-inspector {
   border-top: 1px solid var(--line);
   background: #171b24;
@@ -339,13 +382,69 @@ h1 em { font-style: normal; color: var(--amber) }
 .cap-write { border-color: #6b5234; background: #261f16; color: var(--amber) }
 .pv-status { font: 11.5px/1.4 var(--mono); color: #98a2b3; padding-top: 2px; overflow-wrap: anywhere }
 
+.studio-try {
+  margin-top: 14px;
+  padding: 13px 18px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: #12161e;
+  display: grid;
+  gap: 10px;
+}
+.studio-try-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+}
+.studio-try-kicker {
+  font: 600 11.5px var(--mono);
+  text-transform: uppercase;
+  letter-spacing: .08em;
+  color: var(--amber);
+}
+.studio-try-hint { font: 12px var(--mono); color: var(--muted) }
+.studio-try-steps {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: try-step;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px 18px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: #c5ccd8;
+}
+.studio-try-steps li {
+  counter-increment: try-step;
+  position: relative;
+  padding-left: 24px;
+}
+.studio-try-steps li::before {
+  content: counter(try-step);
+  position: absolute;
+  left: 0;
+  top: 2px;
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  border: 1px solid #644831;
+  background: #281f17;
+  color: var(--amber);
+  font: 600 11px/15px var(--mono);
+  text-align: center;
+}
+.studio-try-steps strong { color: var(--text); font-weight: 600 }
+
 .studio-foot {
   display: flex;
   justify-content: space-between;
   align-items: center;
   flex-wrap: wrap;
   gap: 10px 20px;
-  margin-top: 14px;
+  margin-top: 12px;
   padding-inline: 4px;
   font-size: 13px;
 }
@@ -356,7 +455,7 @@ h1 em { font-style: normal; color: var(--amber) }
 
 /* Live notes demo (reused lower on page) */
 .notes-demo { display: grid; grid-template-columns: .92fr 1.08fr; align-items: center; gap: 6% }
-.board-showcase { padding-bottom: clamp(68px, 7.5vw, 104px) }
+.board-showcase { padding-block: clamp(68px, 7.5vw, 104px) 0 }
 .board-shot { display: block; min-width: 0 }
 .board-shot img { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 12px }
 .board-shot:hover img { border-color: var(--amber) }
@@ -505,6 +604,8 @@ article + * { min-width: 0 }
   .mr-code { max-height: 196px; overflow: auto; font-size: 11.5px }
   .mr-code.expanded { max-height: none }
   .pv-panel { max-width: 100% }
+  .pv-palette-tag { margin-left: 0; width: 100% }
+  .studio-try-steps { grid-template-columns: minmax(0, 1fr); gap: 8px }
   .hero-stack { padding-block: 38px 52px }
   .pitch p { max-width: 46ch }
   .hero::after { mask-image: radial-gradient(ellipse 80% 44% at 50% 45%, black, transparent) }
@@ -555,6 +656,9 @@ article + * { min-width: 0 }
   .pv-stage { padding: 12px }
   .studio-preview[data-layout="canvas"] .pv-widgets { grid-template-columns: minmax(0, 1fr) }
   .pv-inspector { padding: 11px 12px 13px }
+  .pv-statusbar { padding: 9px 12px }
+  .studio-try { padding: 12px 13px }
+  .studio-try-steps { font-size: 12.5px }
   .studio-foot { font-size: 12px; gap: 8px 14px }
   .studio-links { gap: 12px; font-size: 12px }
   .pillar { padding: 18px }

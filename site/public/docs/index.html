@@ -21,7 +21,7 @@
 </div></header>
 <main id="main" class="wrap manual">
   <aside>
-    <div class="kicker">Zeile · v0.8.0</div>
+    <div class="kicker">Zeile · v0.9.0</div>
     <input id="search" hidden type="search" placeholder="Find a guide  /" aria-label="Filter guides by keyword" aria-controls="guides">
     <nav id="guides" aria-label="Guides">
       <a href="#installing">Install Zeile</a>
@@ -33,7 +33,7 @@
       <a href="#agents">Compare agents</a>
       <a href="#planning">Notes and Org agenda</a>
       <a href="#plugins">Morrow plugins</a>
-      <a href="#programming">In development</a>
+      <a href="#programming">Program the editor</a>
       <a href="#configuration">Settings and themes</a>
       <a href="#troubleshooting">Troubleshooting</a>
     </nav>
@@ -44,10 +44,10 @@
     <p>Start with <a href="#plugins">a Morrow plugin</a> or try <a href="#tour">live notes</a> offline. These guides use the default Helix keymap. Press the keys in order and hold Shift for capital letters.</p>
     <section id="installing">
       <h2>Install Zeile</h2>
-      <p>For Linux on Intel or AMD x86-64, use the <a href="https://github.com/niklas-heer/zeile/releases/tag/v0.8.0">v0.8.0 archive</a>. Run <code>ldd --version</code> to check for glibc 2.39 or newer. You also need a graphics driver with Vulkan or OpenGL support.</p>
+      <p>For Linux on Intel or AMD x86-64, use the <a href="https://github.com/niklas-heer/zeile/releases/tag/v0.9.0">v0.9.0 archive</a>. Run <code>ldd --version</code> to check for glibc 2.39 or newer. You also need a graphics driver with Vulkan or OpenGL support.</p>
       <p>Run these commands in an empty directory to download the archive, check its SHA-256 digest and start Zeile.</p>
-      <pre><code>base=https://github.com/niklas-heer/zeile/releases/download/v0.8.0
-pkg=zeile-v0.8.0-x86_64-unknown-linux-gnu
+      <pre><code>base=https://github.com/niklas-heer/zeile/releases/download/v0.9.0
+pkg=zeile-v0.9.0-x86_64-unknown-linux-gnu
 curl -fLO "$base/$pkg.tar.gz" &amp;&amp;
 curl -fLO "$base/SHA256SUMS" &amp;&amp;
 sha256sum -c SHA256SUMS &amp;&amp;
@@ -59,13 +59,13 @@ tar -xzf "$pkg.tar.gz" &amp;&amp;
       <p>Enable the signed <a href="https://github.com/niklas-heer/arch-repo">nheer repository</a> once. Check <code>pacman -Si nheer/zeile</code> for the available version. Package updates can take longer than GitHub releases.</p>
       <pre><code>sudo pacman -S nheer/zeile</code></pre>
       <h3>macOS on Apple Silicon</h3>
-      <p>For v0.8.0, follow the <a href="#source">source build</a> below. Homebrew offers a signed and notarized app from an earlier release. The cask includes the command-line tool.</p>
+      <p>For v0.9.0, follow the <a href="#source">source build</a> below. Homebrew offers a signed and notarized app from an earlier release. The cask includes the command-line tool.</p>
       <pre><code>brew install --cask niklas-heer/tap/zeile</code></pre>
     </section>
     <section id="source">
       <h2>Build from source</h2>
       <p>Install Git, Rust with rustup and a C/C++ toolchain. The repository pins Rust 1.100.1. On Linux, install pkg-config and the runtime libraries for xkbcommon and Wayland. On macOS, install the Xcode command line tools.</p>
-      <pre><code>git clone --branch v0.8.0 https://github.com/niklas-heer/zeile.git
+      <pre><code>git clone --branch v0.9.0 https://github.com/niklas-heer/zeile.git
 cd zeile
 cargo build --locked --release -p zeile-app
 ./target/release/zeile README.md</code></pre>
@@ -162,7 +162,7 @@ DEADLINE: &lt;2027-01-15 Fri&gt;
     </section>
     <section id="plugins">
       <h2>Morrow plugins</h2>
-      <p>Start in a directory where you want to create a plugin. The starter project includes a click counter and three tests. Check its permissions and run the tests before you install it.</p>
+      <p>Start in a directory where you want to create a plugin. The starter plugin records line counts and includes three tests. Check its permissions and run the tests before you install it.</p>
       <pre><code>zeile init plugin my_tool
 cd my_tool
 zeile plugin check src/my_tool.mr
@@ -171,17 +171,19 @@ zeile plugin test src/my_tool.mr --json</code></pre>
       <a href="/assets/v08/morrow.webp"><img loading="lazy" width="1920" height="1200" src="/assets/v08/morrow.webp" alt="Morrow plugin with its permission report and three passing tests"></a>
       <p>Tests use mocks for editor calls. A check leaves installed plugins and approvals alone. The authoring tools accept up to 1 MiB of source and run up to 256 tests. Use them on plugins that export <code>init</code>, <code>update</code> and <code>view</code>. Configurations and themes have different exports.</p>
       <h3>Try the panel you designed</h3>
-      <p>In the <a href="/#studio">browser demo</a>, choose a title and controls. Choose <strong>Save .mr</strong> and open the downloaded file in Zeile. Run <code>zeile plugin check ship_check.mr</code> to see which permissions it requests. The browser only shows sample data. The plugin reads the active path and counts real diagnostics. Change the sample jump target to a path in your project before you install it.</p>
+      <p>In the <a href="/#studio">browser demo</a>, choose a title and controls. Choose <strong>Save .mr</strong> and open the downloaded file in Zeile. Run <code>zeile plugin check ship_check.mr</code> to see which permissions it requests. The browser only shows sample data. The Inspector can read only the draft. After approval, the installed plugin counts your diagnostics. Click its status item to filter for errors.</p>
       <h3>Install locally</h3>
       <p>From the plugin project, run the command below. Add <code>"my_tool"</code> to the <code>plugins</code> list in your configuration. Review the permission prompt before approving. Press <kbd>Esc</kbd> to decline a permission change and keep the previously approved version.</p>
       <pre><code>zeile plugin install .</code></pre>
-      <p>To install the panel from the demo, create a project with <code>zeile init plugin ship_check</code>. Replace the generated <code>src/ship_check.mr</code> with your download, install from that project and enable <code>ship_check</code>.</p>
-      <p>Use <kbd>Space h d</kbd> to open the Inspector. Explore recorded runs in <strong>Replays</strong> or start from one of the <a href="https://github.com/niklas-heer/zeile/tree/main/plugins">bundled plugins</a>.</p>
+      <p>For a single file like <code>ship_check.mr</code>, press <kbd>Space h m</kbd> and choose <strong>Install a copy</strong>. Approve the permissions you want to grant. Choose <strong>Load at startup</strong> or add the new name to the <code>plugins</code> list in a handwritten config. Run <code>:panel ship_check</code> to open the panel.</p>
+      <p>Use <kbd>Space h d</kbd> to open the Inspector. Explore recorded runs in <strong>Replays</strong> or start from one of the <a href="https://github.com/niklas-heer/zeile/tree/v0.9.0/plugins">bundled plugins</a>.</p>
     </section>
     <section id="programming">
-      <h2>In development</h2>
-      <p>Building from <code>main</code> adds an interactive draft preview, custom modes and commands, and 14 places where you can replace a built-in tool. The <a href="https://github.com/niklas-heer/zeile/blob/main/docs/programming.md">programming guide</a> walks through a task board written in Morrow. These features require a source build newer than v0.8.0.</p>
-      <a href="/assets/morrow/board.webp"><img loading="lazy" width="1920" height="1200" src="/assets/morrow/board.webp" alt="Morrow task board with Markdown tasks grouped into three columns"></a>
+      <h2>Program the editor</h2>
+      <p>Run <code>zeile --scene board</code> to open the Task Board. Choose <strong>Mark done</strong>, press <kbd>Esc</kbd> and undo with <kbd>u</kbd>. The board edits the Markdown checklist directly.</p>
+      <p>Open the buffer switcher with <kbd>Space b</kbd>. Run <code>:plugin-source buffers</code> to edit a copy. The <a href="https://github.com/niklas-heer/zeile/blob/v0.9.0/docs/programming.md">programming guide</a> shows how to replace the switcher or any of 13 other tools.</p>
+      <p>To try the editing commands, select a few lines and run <code>:plugin-mode editing</code>. Press <kbd>s</kbd> to sort and remove duplicates, or <kbd>p</kbd> to wrap each selection in parentheses. Press <kbd>Esc</kbd> to return to your usual keys.</p>
+      <a href="/assets/v09/board.webp"><img loading="lazy" width="1920" height="1200" src="/assets/v09/board.webp" alt="Morrow task board with Markdown tasks grouped into three columns"></a>
       <p>Choose <strong>New Morrow plugin from template</strong> in the command palette. Click <strong>Record line count</strong> in the Inspector, then rename the button in the draft. The preview keeps your count across compatible edits. It can read the draft and show proposed changes without installing anything.</p>
       <a href="/assets/morrow/preview.webp"><img loading="lazy" width="1920" height="1200" src="/assets/morrow/preview.webp" alt="A Morrow draft beside its interactive sandbox and passing tests"></a>
     </section>
@@ -196,7 +198,7 @@ zeile plugin test src/my_tool.mr --json</code></pre>
     <section id="troubleshooting">
       <h2>Troubleshooting</h2>
       <h3>The tour is missing</h3>
-      <p>Run <code>zeile --version</code>. These guides cover 0.8.0. If an earlier package is first on your PATH, run the executable you just downloaded directly. Reopen the Start Page with <kbd>Space h s</kbd>.</p>
+      <p>Run <code>zeile --version</code>. These guides cover 0.9.0. If an earlier package is first on your PATH, run the executable you just downloaded directly. Reopen the Start Page with <kbd>Space h s</kbd>.</p>
       <h3>A card shows its link or an error</h3>
       <p>Move the selection off the entire link line. Check that the view is Rich and the file is Markdown. Start Zeile in the project root and check the exact path and capitalization. Try a range such as <code>#L1</code> to distinguish a path problem from an ambiguous function name.</p>
       <h3>Zeile won’t start or a tool is missing</h3>

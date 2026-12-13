@@ -35,7 +35,7 @@ class Page(HTMLParser):
         if values.get("property") == "og:image":
             self.links.append(values["content"])
         if shot := values.get("data-shot"):
-            self.links.extend([f"/assets/v08/{shot}.webp", "/docs/#" + values["data-guide"]])
+            self.links.extend([values.get("data-image", f"/assets/v08/{shot}.webp"), "/docs/#" + values["data-guide"]])
 
 
 def check_link(source, target):
@@ -57,7 +57,7 @@ for path, page in pages.items():
         check_link(str(path.relative_to(PUBLIC)), target)
 for target in re.findall(r"url\(([^)]+)\)", (PUBLIC / "style.css").read_text()):
     check_link("style.css", target)
-guides = ["README.md", "docs/programming.md", "examples/task_board/README.md", "plugins/README.md"]
+guides = ["README.md", f"docs/releases/{TAG}.md", "docs/programming.md", "examples/task_board/README.md", "plugins/README.md"]
 for filename in guides:
     source = ROOT / filename
     for target in re.findall(r"\]\(([^)]+)\)", source.read_text()):

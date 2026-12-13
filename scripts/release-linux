@@ -15,7 +15,19 @@ trap 'rm -rf "$temporary"' EXIT
 mise x zig@0.16.0 github:rust-cross/cargo-zigbuild@0.23.4 -- \
     cargo zigbuild --release --locked -p zeile-app --target "$target.$glibc"
 install -Dm755 "${CARGO_TARGET_DIR:-target}/$target/release/zeile" "$temporary/$name/zeile"
-install -m644 README.md LICENSE packaging/zeile.{png,desktop} "$temporary/$name/"
+install -m644 "docs/releases/v$version.md" "$temporary/$name/README.md"
+install -m644 LICENSE packaging/zeile.{png,desktop} "$temporary/$name/"
+# Ship the public interface and working examples next to the executable. Keep
+# relative paths so readers can follow the guide and install the board offline.
+git ls-files -z -- 'plugins/*.mr' | while IFS= read -r -d '' file; do
+    install -Dm644 "$file" "$temporary/$name/$file"
+done
+for file in plugins/README.md docs/programming.md \
+    examples/task_board/{README.md,zeile-plugin.toml,src/task_board.mr} \
+    site/public/assets/v09/board.webp site/public/assets/morrow/preview.webp \
+    crates/zeile-plugin-host/tests/live_editing.rs; do
+    install -Dm644 "$file" "$temporary/$name/$file"
+done
 strip --strip-unneeded "$temporary/$name/zeile"
 actual=$("$temporary/$name/zeile" --version)
 if [[ "$actual" != "zeile $version" ]]; then

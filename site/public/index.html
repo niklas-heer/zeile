@@ -32,14 +32,14 @@
     <div class="wrap hero-stack">
       <div class="hero-head">
         <div class="hero-title">
-          <a class="release" href="https://github.com/niklas-heer/zeile/releases/tag/v0.8.0"><b>v0.8.0</b> See what’s new <span aria-hidden="true">→</span></a>
+          <a class="release" href="https://github.com/niklas-heer/zeile/releases/tag/v0.9.0"><b>v0.9.0</b> See what’s new <span aria-hidden="true">→</span></a>
           <h1>The editor you<br>can <em>program.</em></h1>
         </div>
         <div class="pitch hero-copy">
-          <p>Zeile is a native Rust editor built around <a href="https://github.com/morrow-lang/morrow">Morrow</a>. Bind a key, change how you edit text or build a native panel. Start with the same tools Zeile uses for its outline and Org agenda.</p>
+          <p>Zeile is a native Rust editor built around <a href="https://github.com/morrow-lang/morrow">Morrow</a>. Change how the buffer switcher works. Write a command that edits every selection. Build a native panel like the Task Board below.</p>
           <div class="actions">
             <a class="btn primary" href="#install"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>Get Zeile</a>
-            <a class="btn" href="/docs/#plugins">Plugin guide <span aria-hidden="true">→</span></a>
+            <a class="btn" href="https://github.com/niklas-heer/zeile/blob/v0.9.0/docs/programming.md">Programming guide <span aria-hidden="true">↗</span></a>
           </div>
           <div class="meta">Open source <i>·</i> MIT license <i>·</i> Linux &amp; macOS</div>
         </div>
@@ -97,57 +97,119 @@
               <div id="mr-code" class="mr-code" aria-label="Morrow plugin source">
                 <code class="mr-line"><i>1</i><b>import</b> editor</code>
                 <code class="mr-line"><i>2</i></code>
-                <code class="mr-line"><i></i><b>pub pure fn</b> <strong>init</strong>() -&gt; editor.<u>StateEnvelope</u> {</code>
-                <code class="mr-line"><i></i>    editor.<u>StateEnvelope</u>()</code>
-                <code class="mr-line"><i></i>}</code>
-                <code class="mr-line"><i></i></code>
-                <code class="mr-line"><i>3</i><b>pub fn</b> <strong>view</strong>(state: editor.<u>StateEnvelope</u>) <b>-&gt;</b> editor.<u>PluginView</u></code>
-                <code class="mr-line"><i>4</i>    <b>uses</b> [editor.buffer_path, editor.diagnostics_json]</code>
-                <code class="mr-line"><i>5</i>{</code>
-                <code class="mr-line"><i></i>    <b>let</b> raw = editor.diagnostics_json()</code>
-                <code class="mr-line"><i></i>    <b>let</b> parsed: Result&lt;List&lt;editor.<u>DiagnosticInfo</u>&gt;, String&gt; =</code>
-                <code class="mr-line"><i></i>        raw.parse_json()</code>
-                <code class="mr-line"><i></i>    <b>let</b> count = parsed.unwrap_or([]).len()</code>
-                <code class="mr-line"><i>6</i>    <b>let</b> nodes = [</code>
-                <code class="mr-line"><i>7</i>        editor.<u>UiNode</u>(id: <em>"hdr"</em>, kind: editor.<u>NodeKind</u>::Header,</code>
-                <code class="mr-line"><i>8</i>            text: <em data-mr-title>"Ship Check"</em>, detail: editor.buffer_path(),</code>
-                <code class="mr-line"><i>9</i>            face: editor.<u>Face</u>::<span class="mr-face" data-mr-face>Accent</span>),</code>
-                <code class="mr-line"><i>10</i>        editor.<u>UiNode</u>(id: <em>"hero"</em>, kind: editor.<u>NodeKind</u>::HeroCard,</code>
-                <code class="mr-line"><i>11</i>            text: <em data-mr-title>"Ship Check"</em>, detail: count.to_string() + <em>" diagnostics"</em>,</code>
-                <code class="mr-line"><i>12</i>            face: editor.<u>Face</u>::<span class="mr-face" data-mr-face>Accent</span>),</code>
-                <code class="mr-line" data-node-lines="meter"><i>13</i>        editor.<u>UiNode</u>(id: <em>"meter"</em>, kind: editor.<u>NodeKind</u>::Meter,</code>
-                <code class="mr-line" data-node-lines="meter"><i>14</i>            text: <em>"Checks passing"</em>, value: <span class="mr-num" data-mr-val>84</span>, max: <span class="mr-num">100</span>,</code>
-                <code class="mr-line" data-node-lines="meter"><i>15</i>            detail: <em data-mr-pct>"84%"</em>, face: editor.<u>Face</u>::<span class="mr-face" data-mr-face>Accent</span>),</code>
-                <code class="mr-line" data-node-lines="spark"><i>16</i>        editor.<u>UiNode</u>(id: <em>"spark"</em>, kind: editor.<u>NodeKind</u>::Sparkline,</code>
-                <code class="mr-line" data-node-lines="spark"><i>17</i>            text: <em>"Saves / day"</em>, detail: <em>"avg 18"</em>,</code>
-                <code class="mr-line" data-node-lines="spark"><i>18</i>            values: [8, 15, 12, 24, 19, 28, 22], face: editor.<u>Face</u>::<span class="mr-face" data-mr-face>Accent</span>),</code>
-                <code class="mr-line" data-node-lines="list"><i>19</i>        editor.<u>UiNode</u>(id: <em>"row.0"</em>, kind: editor.<u>NodeKind</u>::ListItem,</code>
-                <code class="mr-line" data-node-lines="list"><i>20</i>            text: <em id="mr-row-file">"retry.rs"</em>, detail: <em id="mr-row-line">"L14"</em>, icon: <em>"alert"</em>, active: <b>true</b>,</code>
-                <code class="mr-line" data-node-lines="list"><i>21</i>            action: Some(editor.<u>Action</u>(name: <em>"jump"</em>,</code>
-                <code class="mr-line" data-node-lines="list"><i>22</i>                int_arg: <span class="mr-num" id="mr-row-idx">13</span>, text_arg: <em id="mr-row-path">"src/retry.rs"</em>))),</code>
-                <code class="mr-line"><i>23</i>    ]</code>
-                <code class="mr-line"><i>24</i>    editor.<u>PluginView</u>(</code>
-                <code class="mr-line"><i>25</i>        title: <em data-mr-title>"Ship Check"</em>, mode_name: <em>"ship_check"</em>,</code>
-                <code class="mr-line"><i>26</i>        panel: editor.<u>UiDocument</u>(roots: <span id="mr-roots">[0, 1, 2, 3, 4]</span>,</code>
-                <code class="mr-line"><i>27</i>            nodes: nodes, layout: <em id="mr-layout">"sidebar"</em>),</code>
-                <code class="mr-line"><i>28</i>    )</code>
+                <code class="mr-line"><i>3</i><b>record</b> <u>State</u> {</code>
+                <code class="mr-line"><i>4</i>    errors_only: <u>Bool</u>,</code>
+                <code class="mr-line"><i>5</i>}</code>
+                <code class="mr-line"><i>6</i></code>
+                <code class="mr-line"><i>7</i><b>pure fn</b> <strong>encode</strong>(st: <u>State</u>) <b>-&gt;</b> editor.<u>StateEnvelope</u> {</code>
+                <code class="mr-line"><i>8</i>    editor.<u>StateEnvelope</u>(version: <span class="mr-num">1</span>, json: st.to_json())</code>
+                <code class="mr-line"><i>9</i>}</code>
+                <code class="mr-line"><i>10</i></code>
+                <code class="mr-line"><i>11</i><b>pure fn</b> <strong>decode</strong>(env: editor.<u>StateEnvelope</u>) <b>-&gt;</b> <u>State</u> {</code>
+                <code class="mr-line"><i>12</i>    <b>let</b> parsed: <u>Result</u>&lt;<u>State</u>, <u>String</u>&gt; = env.json.parse_json()</code>
+                <code class="mr-line"><i>13</i>    parsed.unwrap_or(<u>State</u>(errors_only: <b>false</b>))</code>
+                <code class="mr-line"><i>14</i>}</code>
+                <code class="mr-line"><i>15</i></code>
+                <code class="mr-line" data-toggle-lines><i>16</i><b>pure fn</b> <strong>toggle</strong>() <b>-&gt;</b> editor.<u>Action</u> {</code>
+                <code class="mr-line" data-toggle-lines><i>17</i>    editor.<u>Action</u>(name: <em>"toggle"</em>)</code>
+                <code class="mr-line" data-toggle-lines><i>18</i>}</code>
+                <code class="mr-line"><i>19</i></code>
+                <code class="mr-line" data-ext-lines><i>20</i><b>pub pure fn</b> <strong>extensions</strong>() <b>-&gt;</b> editor.<u>Extensions</u> {</code>
+                <code class="mr-line" data-ext-lines><i>21</i>    editor.<u>Extensions</u>(</code>
+                <code class="mr-line" data-ext-lines><i>22</i>        commands: [<em>"toggle"</em>: <em>"Toggle errors-only filter"</em>],</code>
+                <code class="mr-line" data-ext-lines><i>23</i>        live: <b>true</b>,</code>
+                <code class="mr-line" data-ext-lines><i>24</i>    )</code>
+                <code class="mr-line" data-ext-lines><i>25</i>}</code>
+                <code class="mr-line"><i>26</i></code>
+                <code class="mr-line"><i>27</i><b>pub pure fn</b> <strong>init</strong>() <b>-&gt;</b> editor.<u>StateEnvelope</u> {</code>
+                <code class="mr-line"><i>28</i>    encode(<u>State</u>(errors_only: <b>false</b>))</code>
                 <code class="mr-line"><i>29</i>}</code>
                 <code class="mr-line"><i>30</i></code>
-                <code class="mr-line" data-update="jump"><i>31</i><b>pub fn</b> <strong>update</strong>(state: editor.<u>StateEnvelope</u>,</code>
-                <code class="mr-line" data-update="jump"><i>32</i>    ev: editor.<u>Event</u>) <b>-&gt;</b> editor.<u>StateEnvelope</u> <b>uses</b> [editor.jump_to]</code>
-                <code class="mr-line" data-update="jump"><i>33</i>{</code>
-                <code class="mr-line" data-update="jump"><i>34</i>    <b>match</b> ev {</code>
-                <code class="mr-line" data-update="jump"><i>35</i>        editor.<u>Event</u>::Action(a) =&gt; {</code>
-                <code class="mr-line" data-update="jump"><i>36</i>            <b>if</b> a.name == <em>"jump"</em> &amp;&amp; a.int_arg &gt;= 0 {</code>
-                <code class="mr-line" data-update="jump"><i>37</i>                <b>let</b> _ = editor.jump_to(a.text_arg, a.int_arg)</code>
-                <code class="mr-line" data-update="jump"><i>38</i>            }</code>
-                <code class="mr-line" data-update="jump"><i>39</i>            state</code>
-                <code class="mr-line" data-update="jump"><i>40</i>        },</code>
-                <code class="mr-line" data-update="jump"><i>41</i>        _ =&gt; state,</code>
-                <code class="mr-line" data-update="jump"><i>42</i>    }</code>
-                <code class="mr-line" data-update="jump"><i>43</i>}</code>
-                <code class="mr-line" data-update="pure" hidden><i>31</i><b>pub pure fn</b> <strong>update</strong>(state: editor.<u>StateEnvelope</u>,</code>
-                <code class="mr-line" data-update="pure" hidden><i>32</i>    ev: editor.<u>Event</u>) <b>-&gt;</b> editor.<u>StateEnvelope</u> { state }</code>
+                <code class="mr-line"><i>31</i><b>pub fn</b> <strong>view</strong>(state: editor.<u>StateEnvelope</u>) <b>-&gt;</b> editor.<u>PluginView</u></code>
+                <code class="mr-line"><i>32</i>    <b>uses</b> [editor.buffer_path, editor.diagnostics_json]</code>
+                <code class="mr-line"><i>33</i>{</code>
+                <code class="mr-line"><i>34</i>    <b>let</b> st = decode(state)</code>
+                <code class="mr-line"><i>35</i>    <b>let</b> raw = editor.diagnostics_json()</code>
+                <code class="mr-line"><i>36</i>    <b>let</b> parsed: <u>Result</u>&lt;<u>List</u>&lt;editor.<u>DiagnosticInfo</u>&gt;, <u>String</u>&gt; = raw.parse_json()</code>
+                <code class="mr-line"><i>37</i>    <b>let</b> all = parsed.unwrap_or([])</code>
+                <code class="mr-line"><i>38</i>    <b>let</b> shown = <b>if</b> st.errors_only { all.filter(|d| d.severity == <em>"error"</em>) } <b>else</b> { all }</code>
+                <code class="mr-line"><i>39</i>    <b>let</b> label = <b>if</b> st.errors_only { <em>" errors"</em> } <b>else</b> { <em>" issues"</em> }</code>
+                <code class="mr-line"><i>40</i>    <b>let</b> summary = shown.len().to_string() + label</code>
+                <code class="mr-line"><i>41</i>    <b>let</b> mode = <b>if</b> st.errors_only { <em>"Errors only"</em> } <b>else</b> { <em>"All"</em> }</code>
+                <code class="mr-line"><i>42</i>    <b>let mut</b> nodes = [</code>
+                <code class="mr-line"><i>43</i>        editor.<u>UiNode</u>(id: <em>"hdr"</em>, kind: editor.<u>NodeKind</u>::Header,</code>
+                <code class="mr-line"><i>44</i>            text: <em data-mr-title>"Ship Check"</em>, detail: editor.buffer_path(),</code>
+                <code class="mr-line"><i>45</i>            face: editor.<u>Face</u>::<span class="mr-face" data-mr-face>Accent</span>),</code>
+                <code class="mr-line"><i>46</i>        editor.<u>UiNode</u>(id: <em>"hero"</em>, kind: editor.<u>NodeKind</u>::HeroCard,</code>
+                <code class="mr-line"><i>47</i>            text: <em data-mr-title>"Ship Check"</em>, detail: summary + <em>" · "</em> + mode,</code>
+                <code class="mr-line"><i>48</i>            face: editor.<u>Face</u>::<span class="mr-face" data-mr-face>Accent</span>, action: Some(toggle())),</code>
+                <code class="mr-line" data-node-lines="meter"><i>49</i>        editor.<u>UiNode</u>(id: <em>"meter"</em>, kind: editor.<u>NodeKind</u>::Meter,</code>
+                <code class="mr-line" data-node-lines="meter"><i>50</i>            text: <em>"Checks passing"</em>, value: <span class="mr-num" data-mr-val>84</span>, max: <span class="mr-num">100</span>,</code>
+                <code class="mr-line" data-node-lines="meter"><i>51</i>            detail: <em data-mr-pct>"84%"</em>, face: editor.<u>Face</u>::<span class="mr-face" data-mr-face>Accent</span>),</code>
+                <code class="mr-line" data-node-lines="spark"><i>52</i>        editor.<u>UiNode</u>(id: <em>"spark"</em>, kind: editor.<u>NodeKind</u>::Sparkline,</code>
+                <code class="mr-line" data-node-lines="spark"><i>53</i>            text: <em>"Saves / day"</em>, detail: <em>"avg 18"</em>,</code>
+                <code class="mr-line" data-node-lines="spark"><i>54</i>            values: [8, 15, 12, 24, 19, 28, 22], face: editor.<u>Face</u>::<span class="mr-face" data-mr-face>Accent</span>),</code>
+                <code class="mr-line"><i>55</i>    ]</code>
+                <code class="mr-line" data-node-lines="list"><i>56</i>    <b>let mut</b> i = <span class="mr-num">0</span></code>
+                <code class="mr-line" data-node-lines="list"><i>57</i>    <b>while</b> i &lt; shown.len().min(<span class="mr-num">8</span>) {</code>
+                <code class="mr-line" data-node-lines="list"><i>58</i>        <b>let</b> d = shown[i]</code>
+                <code class="mr-line" data-node-lines="list"><i>59</i>        nodes.push(editor.<u>UiNode</u>(id: <em>"row."</em> + i.to_string(),</code>
+                <code class="mr-line" data-node-lines="list"><i>60</i>            kind: editor.<u>NodeKind</u>::ListItem,</code>
+                <code class="mr-line" data-node-lines="list"><i>61</i>            text: d.path + <em>": "</em> + d.message, detail: <em>"L"</em> + (d.line + <span class="mr-num">1</span>).to_string(),</code>
+                <code class="mr-line" data-node-lines="list"><i>62</i>            icon: <b>if</b> d.severity == <em>"error"</em> { <em>"alert"</em> } <b>else</b> { <em>"circle"</em> },</code>
+                <code class="mr-line" data-node-lines="list"><i>63</i>            face: <b>if</b> d.severity == <em>"error"</em> { editor.<u>Face</u>::Error } <b>else</b> { editor.<u>Face</u>::Warning },</code>
+                <code class="mr-line" data-node-lines="list"><i>64</i>            action: Some(editor.<u>Action</u>(name: <em>"jump"</em>, int_arg: d.line, text_arg: d.path))))</code>
+                <code class="mr-line" data-node-lines="list"><i>65</i>        i = i + <span class="mr-num">1</span></code>
+                <code class="mr-line" data-node-lines="list"><i>66</i>    }</code>
+                <code class="mr-line" data-node-lines="list"><i>67</i>    <b>if</b> shown.is_empty() {</code>
+                <code class="mr-line" data-node-lines="list"><i>68</i>        nodes.push(editor.<u>UiNode</u>(id: <em>"empty"</em>, kind: editor.<u>NodeKind</u>::Empty,</code>
+                <code class="mr-line" data-node-lines="list"><i>69</i>            icon: <em>"check"</em>, text: <em>"No"</em> + label,</code>
+                <code class="mr-line" data-node-lines="list"><i>70</i>            detail: <em>"Click status or card to switch filter"</em>, action: Some(toggle())))</code>
+                <code class="mr-line" data-node-lines="list"><i>71</i>    }</code>
+                <code class="mr-line"><i>72</i>    <b>let mut</b> roots: <u>List</u>&lt;<u>Int</u>&gt; = []</code>
+                <code class="mr-line"><i>73</i>    <b>let mut</b> r = <span class="mr-num">0</span></code>
+                <code class="mr-line"><i>74</i>    <b>while</b> r &lt; nodes.len() {</code>
+                <code class="mr-line"><i>75</i>        roots.push(r)</code>
+                <code class="mr-line"><i>76</i>        r = r + <span class="mr-num">1</span></code>
+                <code class="mr-line"><i>77</i>    }</code>
+                <code class="mr-line" data-surface-lines><i>78</i>    <b>let</b> status = editor.<u>UiNode</u>(id: <em>"status"</em>, kind: editor.<u>NodeKind</u>::Button,</code>
+                <code class="mr-line" data-surface-lines><i>79</i>        text: <em data-mr-title>"Ship Check"</em> + <em>" · "</em> + summary, face: editor.<u>Face</u>::<span class="mr-face" data-mr-face>Accent</span>,</code>
+                <code class="mr-line" data-surface-lines><i>80</i>        action: Some(toggle()))</code>
+                <code class="mr-line"><i>81</i>    editor.<u>PluginView</u>(</code>
+                <code class="mr-line"><i>82</i>        title: <em data-mr-title>"Ship Check"</em>, mode_name: <em>"ship_check"</em>,</code>
+                <code class="mr-line"><i>83</i>        panel: editor.<u>UiDocument</u>(roots: roots, nodes: nodes, layout: <em id="mr-layout">"sidebar"</em>),</code>
+                <code class="mr-line" data-surface-lines><i>84</i>        surfaces: [editor.<u>Surface</u>(slot: <em>"status"</em>, node: status)],</code>
+                <code class="mr-line"><i>85</i>    )</code>
+                <code class="mr-line"><i>86</i>}</code>
+                <code class="mr-line"><i>87</i></code>
+                <code class="mr-line" data-update="jump"><i>88</i><b>pub fn</b> <strong>update</strong>(state: editor.<u>StateEnvelope</u>, ev: editor.<u>Event</u>) <b>-&gt;</b> editor.<u>StateEnvelope</u></code>
+                <code class="mr-line" data-update="jump"><i>89</i>    <b>uses</b> [editor.jump_to]</code>
+                <code class="mr-line" data-update="jump"><i>90</i>{</code>
+                <code class="mr-line" data-update="jump"><i>91</i>    <b>let</b> st = decode(state)</code>
+                <code class="mr-line" data-update="jump"><i>92</i>    <b>match</b> ev {</code>
+                <code class="mr-line" data-update="jump"><i>93</i>        editor.<u>Event</u>::Action(a) =&gt; {</code>
+                <code class="mr-line" data-update="jump"><i>94</i>            <b>if</b> a.name == <em>"toggle"</em> {</code>
+                <code class="mr-line" data-update="jump"><i>95</i>                <b>return</b> encode(<u>State</u>(errors_only: !st.errors_only))</code>
+                <code class="mr-line" data-update="jump"><i>96</i>            }</code>
+                <code class="mr-line" data-update="jump"><i>97</i>            <b>if</b> a.name == <em>"jump"</em> &amp;&amp; !a.text_arg.is_empty() &amp;&amp; a.int_arg &gt;= <span class="mr-num">0</span> {</code>
+                <code class="mr-line" data-update="jump"><i>98</i>                <b>let</b> _ = editor.jump_to(a.text_arg, a.int_arg)</code>
+                <code class="mr-line" data-update="jump"><i>99</i>            }</code>
+                <code class="mr-line" data-update="jump"><i>100</i>            encode(st)</code>
+                <code class="mr-line" data-update="jump"><i>101</i>        },</code>
+                <code class="mr-line" data-update="jump"><i>102</i>        _ =&gt; encode(st),</code>
+                <code class="mr-line" data-update="jump"><i>103</i>    }</code>
+                <code class="mr-line" data-update="jump"><i>104</i>}</code>
+                <code class="mr-line" data-update="pure" hidden><i>88</i><b>pub pure fn</b> <strong>update</strong>(state: editor.<u>StateEnvelope</u>, ev: editor.<u>Event</u>) <b>-&gt;</b> editor.<u>StateEnvelope</u> {</code>
+                <code class="mr-line" data-update="pure" hidden><i>89</i>    <b>let</b> st = decode(state)</code>
+                <code class="mr-line" data-update="pure" hidden><i>90</i>    <b>match</b> ev {</code>
+                <code class="mr-line" data-update="pure" hidden><i>91</i>        editor.<u>Event</u>::Action(a) =&gt; <b>if</b> a.name == <em>"toggle"</em> {</code>
+                <code class="mr-line" data-update="pure" hidden><i>92</i>            encode(<u>State</u>(errors_only: !st.errors_only))</code>
+                <code class="mr-line" data-update="pure" hidden><i>93</i>        } <b>else</b> {</code>
+                <code class="mr-line" data-update="pure" hidden><i>94</i>            encode(st)</code>
+                <code class="mr-line" data-update="pure" hidden><i>95</i>        },</code>
+                <code class="mr-line" data-update="pure" hidden><i>96</i>        _ =&gt; encode(st),</code>
+                <code class="mr-line" data-update="pure" hidden><i>97</i>    }</code>
+                <code class="mr-line" data-update="pure" hidden><i>98</i>}</code>
               </div>
             </div>
 
@@ -164,14 +226,14 @@
                     <span>src/retry.rs</span>
                   </div>
 
-                  <div class="pv-hero">
-                    <div class="pv-hero-top">
+                  <button type="button" class="pv-hero" id="pv-hero" aria-pressed="false">
+                    <span class="pv-hero-top">
                       <span class="pv-badge" id="pv-tone-badge">Accent</span>
-                      <span class="pv-kind">HeroCard</span>
-                    </div>
-                    <h2 id="pv-hero-title">Ship Check</h2>
-                    <p>3 diagnostics</p>
-                  </div>
+                      <span class="pv-kind" id="pv-filter-tag">HeroCard · toggle</span>
+                    </span>
+                    <span class="pv-hero-title" id="pv-hero-title">Ship Check</span>
+                    <span class="pv-hero-detail" id="pv-hero-detail">3 issues · All</span>
+                  </button>
 
                   <div class="pv-widgets">
                     <div class="pv-card" id="pv-meter">
@@ -200,26 +262,35 @@
                   </div>
 
                   <div class="pv-list" id="pv-list" role="group" aria-label="Interactive plugin list items">
-                    <div class="pv-list-head"><span>Choose a sample jump target</span><span>3</span></div>
-                    <button type="button" class="pv-row" data-row-file="retry.rs" data-row-path="src/retry.rs" data-row-line="14" aria-pressed="true">
+                    <div class="pv-list-head"><span>Sample diagnostics</span><span id="pv-list-count">3</span></div>
+                    <button type="button" class="pv-row" data-row-file="retry.rs" data-row-path="src/retry.rs" data-row-line="14" data-severity="error" aria-pressed="true">
                       <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2"></circle><path d="M8 5v3.5M8 11.2h.01"></path></svg>
-                      <span class="pv-row-text">retry.rs</span>
+                      <span class="pv-row-text">src/retry.rs: mismatched types</span>
                       <span class="pv-row-detail">L14</span>
                     </button>
-                    <button type="button" class="pv-row" data-row-file="config.mr" data-row-path="config.mr" data-row-line="8" aria-pressed="false">
+                    <button type="button" class="pv-row" data-row-file="config.mr" data-row-path="config.mr" data-row-line="8" data-severity="warning" aria-pressed="false">
                       <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2"></circle><path d="M8 5v3.5M8 11.2h.01"></path></svg>
-                      <span class="pv-row-text">config.mr</span>
+                      <span class="pv-row-text">config.mr: unused binding</span>
                       <span class="pv-row-detail">L8</span>
                     </button>
-                    <button type="button" class="pv-row" data-row-file="parser.rs" data-row-path="src/parser.rs" data-row-line="42" aria-pressed="false">
+                    <button type="button" class="pv-row" data-row-file="parser.rs" data-row-path="src/parser.rs" data-row-line="42" data-severity="warning" aria-pressed="false">
                       <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2"></circle><path d="M8 5v3.5M8 11.2h.01"></path></svg>
-                      <span class="pv-row-text">parser.rs</span>
+                      <span class="pv-row-text">src/parser.rs: unreachable arm</span>
                       <span class="pv-row-detail">L42</span>
                     </button>
                   </div>
 
-                  <div class="pv-stat" id="pv-stat">5 nodes · sidebar layout</div>
+                  <div class="pv-stat" id="pv-stat">7 nodes · sidebar layout · live status</div>
                 </div>
+              </div>
+
+              <div class="pv-statusbar">
+                <span class="pv-slot-tag">Status surface</span>
+                <button type="button" class="pv-status-pill" id="pv-status-item" aria-pressed="false">
+                  <i class="ui-dot" aria-hidden="true"></i>
+                  <span id="pv-status-label">Ship Check · 3 issues</span>
+                </button>
+                <span class="pv-palette-tag">Palette: Toggle errors-only filter</span>
               </div>
 
               <div class="pv-inspector" aria-live="polite">
@@ -232,18 +303,30 @@
                   <span class="cap">Read workspace information</span>
                   <span class="cap cap-write" id="pv-cap-nav">Move around the editor</span>
                 </div>
-                <div class="pv-status" id="pv-status">Click a warning row to inspect its jump action</div>
+                <div class="pv-status" id="pv-status">Click the status item, hero card or a diagnostic row to test update()</div>
               </div>
             </div>
           </div>
         </div>
 
+        <div class="studio-try" aria-label="How to try this plugin in Zeile">
+          <div class="studio-try-head">
+            <span class="studio-try-kicker">Try it in Zeile’s Inspector</span>
+            <span class="studio-try-hint">Sandbox preview · only the draft is visible</span>
+          </div>
+          <ol class="studio-try-steps">
+            <li><strong>Save</strong> <code>ship_check.mr</code> and open it in Zeile.</li>
+            <li><strong>Press</strong> <kbd>Space h m</kbd> to check it and open the Inspector’s Morrow tab.</li>
+            <li><strong>Click</strong> the card to toggle the filter. Choose <strong>Install a copy</strong> to use it in your workspace.</li>
+          </ol>
+        </div>
+
         <div class="studio-foot">
-          <p>This demo uses sample data. Save the source to run it in Zeile. The editor reads your diagnostics. The charts and jump target are examples.</p>
+          <p>The browser preview uses sample diagnostics. In Zeile, <code>ship_check.mr</code> reads live workspace diagnostics and registers a status surface and palette command.</p>
           <div class="studio-links">
-            <a href="/docs/#plugins">Plugin guide →</a>
-            <a href="https://github.com/niklas-heer/zeile/blob/v0.8.0/plugins/editor.mr">editor.mr ↗</a>
-            <a href="https://github.com/niklas-heer/zeile/tree/main/plugins">Built-in plugins ↗</a>
+            <a href="https://github.com/niklas-heer/zeile/blob/v0.9.0/docs/programming.md">Programming guide ↗</a>
+            <a href="https://github.com/niklas-heer/zeile/blob/v0.9.0/plugins/editor.mr">editor.mr ↗</a>
+            <a href="https://github.com/niklas-heer/zeile/tree/v0.9.0/plugins">Built-in plugins ↗</a>
           </div>
         </div>
       </div>
@@ -252,41 +335,41 @@
 
   <div class="keyline"><div class="wrap"><span>Choose your keymap</span><ul><li>Helix</li><li>Neovim</li><li>Emacs</li><li>Doom Emacs</li><li>VS Code</li><li>Zed</li></ul></div></div>
 
+  <section id="board" class="wrap notes-demo board-showcase">
+    <div class="pitch">
+      <div class="kicker">New in v0.9.0 · Task Board</div>
+      <h2>This board is a Morrow plugin.</h2>
+      <p>Click <strong>Mark done</strong> and the plugin checks a box in your Markdown file. Undo it in the editor and the task reopens. The same plugin adds palette commands, live status and gutter marks, and its own keyboard mode. Run <code>zeile --scene board</code> to try it right away.</p>
+      <div class="actions">
+        <a class="btn" href="https://github.com/niklas-heer/zeile/blob/v0.9.0/docs/programming.md">Programming guide <span aria-hidden="true">↗</span></a>
+        <a class="more" href="https://github.com/niklas-heer/zeile/tree/v0.9.0/examples/task_board">Task Board source ↗</a>
+      </div>
+    </div>
+    <a class="board-shot" href="/assets/v09/board.webp"><img src="/assets/v09/board.webp" width="1920" height="1200" loading="lazy" alt="Task Board showing three columns of tasks from release.md"></a>
+  </section>
+
   <section id="programmable" class="wrap section">
     <div class="kicker">Built on Morrow</div>
     <h2>What can you build with Morrow?</h2>
     <div class="pillars">
       <div class="pillar">
-        <h3>Learn from the built-ins</h3>
-        <p>Open the source for Outline or the Org agenda. Both use the same <code>editor.mr</code> functions and panel controls you can use in your plugin.</p>
+        <h3>Extend the whole editor</h3>
+        <p>Add palette commands, custom modes, hooks, live surfaces and native panels. Replace built-in screens or open the source for Task Board, Outline and Org agenda.</p>
       </div>
       <div class="pillar">
         <h3>Permissions checked upfront</h3>
         <p>Plugins cannot open files or touch the network on their own. Zeile inspects every reachable <code>editor.*</code> call before running and asks before granting new permissions.</p>
       </div>
       <div class="pillar">
-        <h3>Test changes before you install</h3>
-        <p>Write a test next to your plugin. Set up sample editor responses with <code>mock</code>, then run <code>zeile plugin test</code> to check your changes.</p>
+        <h3>Preview and test before installing</h3>
+        <p>Open a Morrow plugin and press <kbd>Space h m</kbd> for a live sandbox preview in the Inspector. Write <code>mock</code> tests beside your plugin and run <code>zeile plugin test</code>.</p>
       </div>
     </div>
     <div class="pillar-links">
-      <a class="more" href="/docs/#plugins">Write a Morrow plugin →</a>
-      <a class="more" href="/docs/#configuration">Edit your settings →</a>
-      <a class="more" href="https://github.com/niklas-heer/zeile/blob/main/plugins/README.md">Read the plugin source ↗</a>
+      <a class="more" href="https://github.com/niklas-heer/zeile/blob/v0.9.0/docs/programming.md">Programming guide ↗</a>
+      <a class="more" href="/docs/#plugins">Plugin guide →</a>
+      <a class="more" href="https://github.com/niklas-heer/zeile/blob/v0.9.0/plugins/README.md">Read the plugin source ↗</a>
     </div>
-  </section>
-
-  <section id="board" class="wrap notes-demo board-showcase">
-    <div class="pitch">
-      <div class="kicker">In development · on main</div>
-      <h2>This board is a Morrow plugin.</h2>
-      <p>Click <strong>Mark done</strong> and the plugin checks a box in your Markdown file. Undo it in the editor and the task reopens. The same plugin adds commands, gutter marks and its own keyboard mode.</p>
-      <div class="actions">
-        <a class="btn" href="/docs/#programming">Try the source build →</a>
-        <a class="more" href="https://github.com/niklas-heer/zeile/tree/main/examples/task_board">Read the plugin ↗</a>
-      </div>
-    </div>
-    <a class="board-shot" href="/assets/morrow/board.webp"><img src="/assets/morrow/board.webp" width="1920" height="1200" loading="lazy" alt="Task Board showing three columns of tasks from release.md"></a>
   </section>
 
   <section id="features" class="band">
@@ -295,7 +378,7 @@
       <h2>From your first plugin to the review.</h2>
       <div id="workbench" class="gallery">
         <div class="choices" aria-label="Editor screenshots" role="group">
-          <button id="morrow" data-shot="morrow" data-guide="plugins" aria-pressed="true"><b>Morrow plugins</b><span>Check a plugin as you write it. Read its permission requests and run tests against mocks before you install it.</span></button>
+          <button id="morrow" data-shot="morrow" data-image="/assets/morrow/preview.webp" data-guide="plugins" aria-pressed="true"><b>Morrow plugins</b><span>Check a plugin as you write it. Read its permission requests and run tests against mocks before you install it.</span></button>
           <button data-shot="live_notes" data-guide="live-notes" aria-pressed="false"><b>Live notes</b><span>Follow a function from your notes into a split. Edit it once and every linked example follows.</span></button>
           <button data-shot="compact" data-guide="editing" aria-pressed="false"><b>Code editor</b><span>Keep the current symbol beside your tabs. Reopen a project with your splits, selections and scroll positions intact.</span></button>
           <button data-shot="git_workbench" data-guide="git" aria-pressed="false"><b>Git workbench</b><span>Stage just the hunks you want, check the diff and write a commit. Review pull requests in the same window.</span></button>
@@ -304,7 +387,7 @@
         </div>
         <figure>
           <p id="description"></p>
-          <a id="zoom" href="/assets/v08/morrow.webp" aria-label="Enlarge screenshot"><img id="shot" width="1920" height="1200" src="/assets/v08/morrow.webp" loading="lazy" alt="Morrow plugins in Zeile"><span aria-hidden="true">⤢</span></a>
+          <a id="zoom" href="/assets/morrow/preview.webp" aria-label="Enlarge screenshot"><img id="shot" width="1920" height="1200" src="/assets/morrow/preview.webp" loading="lazy" alt="Morrow plugins in Zeile"><span aria-hidden="true">⤢</span></a>
           <figcaption><a id="guide" href="/docs/#plugins">Morrow plugins guide →</a><div><button id="prev" aria-label="Previous screenshot">←</button><span id="position" aria-live="polite">01 / 06</span><button id="next" aria-label="Next screenshot">→</button></div></figcaption>
         </figure>
       </div>
@@ -346,23 +429,23 @@
 
   <section class="band" id="install"><div class="wrap section install">
     <div>
-      <div class="kicker">Get Zeile · v0.8.0</div>
+      <div class="kicker">Get Zeile · v0.9.0</div>
       <h2>Try it on your machine.</h2>
-      <p>Run <code>zeile init plugin my_tool</code> to scaffold a plugin with tests. Or open the Start Page and choose <strong>Try live notes</strong> for an offline tour.</p>
+      <p>Run <code>zeile --scene board</code> to try the Task Board, or <code>zeile init plugin my_tool</code> to scaffold a plugin with live surfaces and tests.</p>
       <a class="more" href="/docs/#installing">Installation guide →</a>
     </div>
     <div class="download">
       <h3>Linux <span>x86-64</span></h3>
       <p>For Intel and AMD systems with glibc 2.39 or newer.</p>
-      <a class="btn primary" href="https://github.com/niklas-heer/zeile/releases/download/v0.8.0/zeile-v0.8.0-x86_64-unknown-linux-gnu.tar.gz">Download .tar.gz <span aria-hidden="true">↓</span></a>
-      <a class="more" href="https://github.com/niklas-heer/zeile/releases/download/v0.8.0/SHA256SUMS">SHA256SUMS</a>
+      <a class="btn primary" href="https://github.com/niklas-heer/zeile/releases/download/v0.9.0/zeile-v0.9.0-x86_64-unknown-linux-gnu.tar.gz">Download .tar.gz <span aria-hidden="true">↓</span></a>
+      <a class="more" href="https://github.com/niklas-heer/zeile/releases/download/v0.9.0/SHA256SUMS">SHA256SUMS</a>
       <hr>
       <h3>Arch Linux &amp; Omarchy</h3>
       <p>With the <a href="https://github.com/niklas-heer/arch-repo#quick-start">nheer repository</a> enabled. Package updates may follow the release.</p>
       <pre><code>sudo pacman -S nheer/zeile</code></pre>
       <hr>
       <h3>macOS <span>Apple Silicon</span></h3>
-      <p>For v0.8.0, <a href="/docs/#source">build from source</a>. The signed Homebrew cask installs an earlier release.</p>
+      <p>For v0.9.0, <a href="/docs/#source">build from source</a>. The signed Homebrew cask installs an earlier release.</p>
       <pre><code>brew install --cask niklas-heer/tap/zeile</code></pre>
     </div>
   </div></section>

@@ -21,7 +21,7 @@ Extract the archive into a fresh directory. Run the packaged binary with `--vers
 
 Use the binary from the public download to test the [plugin builder](https://zeile.nheer.com/#studio). Try both layouts, change the panel title and toggle the jump list. Choose **Save .mr** and run `zeile plugin check` with the downloaded file. Only the version with jump actions should request permission to move around the editor.
 
-The [programming guide](../docs/programming.md) follows `main`. Use a local build for its `--scene board` and `--scene morrow` screenshots. Keep examples that need newer APIs separate from the downloadable plugin.
+Extract the Linux archive. Run `./zeile --scene board` and `./zeile --scene morrow`. Check the packaged [programming guide](../docs/programming.md) against the bundled plugin sources.
 
 ## Refresh the screenshots
 

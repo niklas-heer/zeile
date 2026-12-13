@@ -2,21 +2,27 @@
 
 **Zeile is a native Rust editor you can program in [Morrow](https://github.com/morrow-lang/morrow).** Start with a shortcut. Build a panel when you need more room. Give it a command, a mode and a place in the editor.
 
-[Design a plugin in your browser](https://zeile.nheer.com/#studio) · [Download v0.8.0](https://github.com/niklas-heer/zeile/releases/tag/v0.8.0) · [Read the docs](https://zeile.nheer.com/docs/)
+[Design a plugin in your browser](https://zeile.nheer.com/#studio) · [What’s new in 0.9.0](docs/releases/v0.9.0.md) · [Downloads](https://github.com/niklas-heer/zeile/releases) · [Read the docs](https://zeile.nheer.com/docs/)
 
 ## One Markdown file, two ways to work
 
-[![A three-column task board built in Morrow from a Markdown checklist](site/public/assets/morrow/board.webp)](examples/task_board/)
+[![A three-column task board built in Morrow from a Markdown checklist](site/public/assets/v09/board.webp)](examples/task_board/)
 
 This board is a [Morrow plugin](examples/task_board/src/task_board.mr). Click **Mark done** and it changes `- [ ]` to `- [x]` in the note. Close the board, undo the edit and the task reopens. The same plugin adds gutter marks, a status count and keys for moving between open tasks.
 
-**On `main`** you can preview unsaved plugins, add commands and editing modes, and replace 14 built-in tools. Run the board from this checkout or follow the [programming guide](docs/programming.md) to make your own plugin.
+Run the board in memory with Zeile 0.9.0. No project or plugin installation is needed.
 
 ```sh
-cargo run --locked --release -p zeile-app -- --scene board
+zeile --scene board
 ```
 
-**The published v0.8.0 build** includes native Morrow panels, plugin checks and tests, six keymaps and live notes. Try the [browser demo](https://zeile.nheer.com/#studio) and choose **Save .mr** to download a plugin that runs on that release.
+## Change the editor while you use it
+
+Press `Space b` in the Helix keymap to switch files. Run `:plugin-source buffers` to see the [Morrow code](plugins/buffers.mr) that decides which files appear first. Change a label, preview it and choose **Install a copy**. You can make your version the default in `config.mr`.
+
+Select text and run `:plugin-mode editing`. Press `p` to wrap each selection in parentheses or `s` to sort selected lines and remove duplicates. Press `Esc` and undo with `u`. All [ten editing commands](plugins/editing.mr) use the same public interface available to your plugins.
+
+The [programming guide](docs/programming.md) covers native controls, plugin commands and 14 built-in tools you can replace. Or [design a panel in the browser](https://zeile.nheer.com/#studio), choose **Save .mr** and open the file in Zeile.
 
 ## Keep code examples up to date
 
@@ -36,14 +42,14 @@ Link functions in Rust, Python, JavaScript, Go, C, Bash and Morrow. For methods 
 
 | Platform | How to get Zeile |
 | --- | --- |
-| Linux x86-64, glibc 2.39+ | [Download v0.8.0](https://github.com/niklas-heer/zeile/releases/download/v0.8.0/zeile-v0.8.0-x86_64-unknown-linux-gnu.tar.gz) and [verify the checksum](https://zeile.nheer.com/docs/#installing). |
+| Linux x86-64, glibc 2.39+ | Look for `zeile-v0.9.0-x86_64-unknown-linux-gnu.tar.gz` and `SHA256SUMS` under [Releases](https://github.com/niklas-heer/zeile/releases). Run `sha256sum -c SHA256SUMS` before extracting. |
 | Arch Linux and Omarchy | Enable the signed [nheer repository](https://github.com/niklas-heer/arch-repo#quick-start), then run `sudo pacman -S nheer/zeile`. Packages may follow the GitHub release. |
-| macOS on Apple Silicon | Build v0.8.0 from source. For the earlier signed and notarized app, run `brew install --cask niklas-heer/tap/zeile`. |
+| macOS on Apple Silicon | Build v0.9.0 from source. For the earlier signed and notarized app, run `brew install --cask niklas-heer/tap/zeile`. |
 
-To build this release, install Git, rustup and a C/C++ toolchain. The repository pins Rust 1.100.1. See the [build guide](https://zeile.nheer.com/docs/#source) for platform dependencies.
+To build the current source, install Git, rustup and a C/C++ toolchain. The repository pins Rust 1.100.1. See the [build guide](https://zeile.nheer.com/docs/#source) for platform dependencies.
 
 ```sh
-git clone --branch v0.8.0 https://github.com/niklas-heer/zeile.git
+git clone https://github.com/niklas-heer/zeile.git
 cd zeile
 cargo build --locked --release -p zeile-app
 ./target/release/zeile README.md
