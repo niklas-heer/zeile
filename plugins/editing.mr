@@ -225,34 +225,13 @@ pure fn wrap(info: editor.SelectionsInfo, open: String, close: String) -> Result
     ))
 }
 
-pure fn toggle_case(s: String) -> String {
-    // Toggling works one scalar at a time. Reuse Unicode lookups for repeated
-    // letters so a long line stays within the command's fuel budget.
-    let mut mapped: Map<String, String> = [:]
-    let mut out: List<String> = []
-    for c in s.chars() {
-        if c.byte_len() == 1 {
-            let upper = c.to_ascii_upper()
-            out.push(if upper == c { c.to_ascii_lower() } else { upper })
-        } else if let Some(value) = mapped.get(c) {
-            out.push(value)
-        } else {
-            let upper = c.to_uppercase()
-            let value = if upper == c { c.to_lowercase() } else { upper }
-            mapped.insert(c, value)
-            out.push(value)
-        }
-    }
-    out.join("")
-}
-
 pure fn recase(s: String, mode: String) -> String {
     if mode == "upper" {
         s.to_uppercase()
     } else if mode == "lower" {
         s.to_lowercase()
     } else {
-        toggle_case(s)
+        s.toggle_case()
     }
 }
 
@@ -875,7 +854,10 @@ test "toggle case swaps each letter and keeps a backward selection" {
     }
     mock editor.set_status = |msg| true
     assert_eq(status_after("case.toggle"), "Toggled case of 1 selection")
-    assert_eq(toggle_case("Größe 1"), "gRÖSSE 1")
+    assert_eq(recase("Größe 1", "toggle"), "gRÖSSE 1")
+    // Toggle maps each scalar in isolation. Lowercase uses word context.
+    assert_eq(recase("ΟΣ", "toggle"), "οσ")
+    assert_eq(recase("ΟΣ", "lower"), "ος")
 }
 
 test "case changes rebase later cursors and preserve backward ranges" {

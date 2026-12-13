@@ -6208,7 +6208,7 @@ mod wave2_v060 {
             .unwrap();
         assert_eq!(morrow["status"], "ok");
         assert!(
-            morrow["detail"].as_str().unwrap().contains("v1.0.0"),
+            morrow["detail"].as_str().unwrap().contains("v1.1.0"),
             "{morrow}"
         );
         assert!(v["ai_providers"].is_array());
@@ -6287,7 +6287,7 @@ mod morrow_v1 {
         assert_eq!(morrow["status"], "ok");
         assert_eq!(
             morrow["detail"],
-            "v1.0.0 embedded · refined types, host policies, impact, replay forks, explore, profiler, MRSE v1"
+            "v1.1.0 embedded · Unicode casing, refined types, host policies, impact, replay forks, explore, profiler, MRSE v1"
         );
         assert!(crate::cli::SUBCOMMAND_USAGE.contains("plugin explore NAME [--export FN]"));
         assert!(crate::cli::SUBCOMMAND_USAGE.contains("plugin impact NAME CANDIDATE.mr"));
@@ -7624,31 +7624,62 @@ fn morrow_unicode_casing_keeps_selections_and_undo_across_byte_length_changes() 
         .unwrap()
     };
     c.ws.set_selections(ranges(0, 2, 10, 7));
-    c.app_command("plugin-mode editing");
-    keys(&mut c, "l\u{1b}");
-    assert_eq!(text_of(&c, id), "i\u{307} 文 k\r\n", "{:?}", c.ws.status());
-    assert_eq!(c.ws.active_pane().selections, ranges(0, 3, 9, 8));
-    keys(&mut c, "u");
-    assert_eq!(text_of(&c, id), "İ 文 K\r\n");
-    assert_eq!(c.ws.active_pane().selections, ranges(0, 2, 10, 7));
+    for command in ["l\u{1b}", "t\u{1b}"] {
+        c.app_command("plugin-mode editing");
+        keys(&mut c, command);
+        assert_eq!(text_of(&c, id), "i\u{307} 文 k\r\n", "{:?}", c.ws.status());
+        assert_eq!(c.ws.active_pane().selections, ranges(0, 3, 9, 8));
+        keys(&mut c, "u");
+        assert_eq!(text_of(&c, id), "İ 文 K\r\n");
+        assert_eq!(c.ws.active_pane().selections, ranges(0, 2, 10, 7));
+    }
 }
 
 #[test]
-fn morrow_toggle_case_handles_a_full_selection_of_repeated_unicode_letters() {
+fn morrow_unicode_commands_fit_the_plugin_budget_at_the_selection_limit() {
     use zeile_core::{SelectionRange, SelectionSet};
+    const LIMIT: usize = 32 * 1024;
     let mut c = Controller::new(ControllerOptions::isolated(test_dir("unicode-budget")));
     c.set_keymap_preset(KeymapPreset::Helix);
-    let source = "Ééßa".repeat(32 * 1024 / "Ééßa".len());
-    let id = c.open_scratch("plain.txt", &source, zeile_core::LanguageId::Plain);
-    let range = SelectionRange::new(ByteOffset(0), ByteOffset(source.len()));
-    c.ws.set_selections(SelectionSet::from_ranges(vec![range], 0).unwrap());
-    c.app_command("plugin-mode editing");
-    keys(&mut c, "t\u{1b}");
-    assert!(
-        text_of(&c, id) == "éÉSSA".repeat(32 * 1024 / "Ééßa".len()),
-        "{:?}",
-        c.ws.status()
+    let select = |len| {
+        let range = SelectionRange::new(ByteOffset(0), ByteOffset(len));
+        SelectionSet::from_ranges(vec![range], 0).unwrap()
+    };
+    let mut check = |name: &str, key: &str, source: String, expected: String| {
+        let id = c.open_scratch(name, &source, zeile_core::LanguageId::Plain);
+        c.ws.set_selections(select(source.len()));
+        c.app_command("plugin-mode editing");
+        keys(&mut c, key);
+        keys(&mut c, "\u{1b}");
+        assert!(text_of(&c, id) == expected, "{name}: {:?}", c.ws.status());
+        assert_eq!(
+            c.ws.active_pane().selections,
+            select(expected.len()),
+            "{name}"
+        );
+        keys(&mut c, "u");
+        assert!(text_of(&c, id) == source, "undo failed for {name}");
+        assert_eq!(
+            c.ws.active_pane().selections,
+            select(source.len()),
+            "{name}"
+        );
+    };
+    let n = LIMIT / "Ééßa".len();
+    check("mixed", "t", "Ééßa".repeat(n), "éÉSSA".repeat(n));
+    let n = LIMIT / "İ".len();
+    check("expansion", "t", "İ".repeat(n), "i\u{307}".repeat(n));
+    check(
+        "sigma",
+        "l",
+        "Σ".repeat(n),
+        format!("{}ς", "σ".repeat(n - 1)),
     );
+
+    // 10,922 different, uncased scalars exhausted the old per-character cache.
+    // Include two letters so a no-op cannot pass as a successful conversion.
+    let han: String = ('一'..='鿿').take(LIMIT / 3).collect();
+    check("distinct", "t", format!("a{han}B"), format!("A{han}b"));
 }
 
 #[test]

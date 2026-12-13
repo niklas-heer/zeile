@@ -1870,16 +1870,16 @@ dependencies = [
 
 [[package]]
 name = "morrow-bytecode"
-version = "1.0.0"
-source = "git+https://github.com/morrow-lang/morrow?rev=2cc29495407d1f9935ac08ee24c5ea73e5dc317c#2cc29495407d1f9935ac08ee24c5ea73e5dc317c"
+version = "1.1.0"
+source = "git+https://github.com/morrow-lang/morrow?rev=2abb9ac6e6bde613af7f6d5cc261ec9b415397ff#2abb9ac6e6bde613af7f6d5cc261ec9b415397ff"
 dependencies = [
  "morrow-core",
 ]
 
 [[package]]
 name = "morrow-compiler"
-version = "1.0.0"
-source = "git+https://github.com/morrow-lang/morrow?rev=2cc29495407d1f9935ac08ee24c5ea73e5dc317c#2cc29495407d1f9935ac08ee24c5ea73e5dc317c"
+version = "1.1.0"
+source = "git+https://github.com/morrow-lang/morrow?rev=2abb9ac6e6bde613af7f6d5cc261ec9b415397ff#2abb9ac6e6bde613af7f6d5cc261ec9b415397ff"
 dependencies = [
  "morrow-bytecode",
  "morrow-core",
@@ -1888,13 +1888,13 @@ dependencies = [
 
 [[package]]
 name = "morrow-core"
-version = "1.0.0"
-source = "git+https://github.com/morrow-lang/morrow?rev=2cc29495407d1f9935ac08ee24c5ea73e5dc317c#2cc29495407d1f9935ac08ee24c5ea73e5dc317c"
+version = "1.1.0"
+source = "git+https://github.com/morrow-lang/morrow?rev=2abb9ac6e6bde613af7f6d5cc261ec9b415397ff#2abb9ac6e6bde613af7f6d5cc261ec9b415397ff"
 
 [[package]]
 name = "morrow-lang"
-version = "1.0.0"
-source = "git+https://github.com/morrow-lang/morrow?rev=2cc29495407d1f9935ac08ee24c5ea73e5dc317c#2cc29495407d1f9935ac08ee24c5ea73e5dc317c"
+version = "1.1.0"
+source = "git+https://github.com/morrow-lang/morrow?rev=2abb9ac6e6bde613af7f6d5cc261ec9b415397ff#2abb9ac6e6bde613af7f6d5cc261ec9b415397ff"
 dependencies = [
  "morrow-bytecode",
  "morrow-compiler",
@@ -1906,24 +1906,24 @@ dependencies = [
 
 [[package]]
 name = "morrow-std"
-version = "1.0.0"
-source = "git+https://github.com/morrow-lang/morrow?rev=2cc29495407d1f9935ac08ee24c5ea73e5dc317c#2cc29495407d1f9935ac08ee24c5ea73e5dc317c"
+version = "1.1.0"
+source = "git+https://github.com/morrow-lang/morrow?rev=2abb9ac6e6bde613af7f6d5cc261ec9b415397ff#2abb9ac6e6bde613af7f6d5cc261ec9b415397ff"
 dependencies = [
  "morrow-core",
 ]
 
 [[package]]
 name = "morrow-syntax"
-version = "1.0.0"
-source = "git+https://github.com/morrow-lang/morrow?rev=2cc29495407d1f9935ac08ee24c5ea73e5dc317c#2cc29495407d1f9935ac08ee24c5ea73e5dc317c"
+version = "1.1.0"
+source = "git+https://github.com/morrow-lang/morrow?rev=2abb9ac6e6bde613af7f6d5cc261ec9b415397ff#2abb9ac6e6bde613af7f6d5cc261ec9b415397ff"
 dependencies = [
  "morrow-core",
 ]
 
 [[package]]
 name = "morrow-vm"
-version = "1.0.0"
-source = "git+https://github.com/morrow-lang/morrow?rev=2cc29495407d1f9935ac08ee24c5ea73e5dc317c#2cc29495407d1f9935ac08ee24c5ea73e5dc317c"
+version = "1.1.0"
+source = "git+https://github.com/morrow-lang/morrow?rev=2abb9ac6e6bde613af7f6d5cc261ec9b415397ff#2abb9ac6e6bde613af7f6d5cc261ec9b415397ff"
 dependencies = [
  "morrow-bytecode",
  "morrow-core",

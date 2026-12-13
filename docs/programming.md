@@ -47,7 +47,9 @@ Run `:plugin-mode editing` to use these keys. Press `Space i e` or run `:panel e
 | `u`, `l`, `t` | Uppercase, lowercase or toggle case |
 | `s` | Sort selected lines and remove duplicates within each block |
 
-On `main`, uppercasing `Straße` gives `STRASSE` and lowercasing `ΟΣ` gives `ος`. Zeile keeps each selection around its result, even if its byte length changes. Toggle works character by character. Use undo to recover the original spelling, since toggling twice can turn `ß` into `ss`. Case commands accept up to 32 KiB of selected text. In 0.9.0, case commands only change ASCII letters.
+On `main`, the editing plugin uses Morrow 1.1.0. Try `"Straße".to_uppercase()` to get `STRASSE`. Lowercase uses word context, so `"ΟΣ".to_lowercase()` gives `ος`. Toggle treats each character separately, so `"ΟΣ".toggle_case()` gives `οσ`.
+
+Zeile keeps each selection around its result, even if its byte length changes. Use undo to recover the original spelling, since toggling twice can turn `ß` into `ss`. Case commands accept up to 32 KiB of selected text. In Zeile 0.9.0, case commands only change ASCII letters.
 
 For a direct shortcut, bind `"space i u": "plugin_command:editing:case.upper"`. The host accepts up to 64 edits per batch. A wrap normally needs two per selection. The plugin refuses work that would exceed its limits and keeps the original text. Read `editor.line_ending(i)` when copying a line to preserve its exact separator.
 
