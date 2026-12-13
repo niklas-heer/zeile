@@ -455,6 +455,8 @@ impl Controller {
             "new_plugin" => self.new_plugin_example(),
             "check_plugin" => self.request_plugin_check(false),
             "test_plugin" => self.request_plugin_check(true),
+            "install_copy" => self.prompt_install_copy(),
+            "load_at_startup" => self.enable_draft_on_startup(),
             "goto_message" => {
                 if let Ok(index) = arg.parse() {
                     self.goto_plugin_message(index);
@@ -1108,6 +1110,36 @@ impl Controller {
             },
         ));
         d.root(summary);
+        if report.ok && self.opts.plugin_dir.is_some() {
+            let install = d.add(button(
+                "mr-install-copy",
+                "Install a copy…",
+                "inspector:install_copy",
+                false,
+            ));
+            d.root(install);
+            if self.config.path().is_some()
+                && let Some(name) = self.installed_draft()
+                && !self.config.config().plugins.contains(&name)
+            {
+                let startup = if self.config_studio.generated {
+                    button(
+                        "mr-startup",
+                        "Load at startup",
+                        "inspector:load_at_startup",
+                        false,
+                    )
+                } else {
+                    text(
+                        "mr-config",
+                        format!("Add \"{name}\" to plugins in config.mr to load it at startup."),
+                        Face::Muted,
+                    )
+                };
+                let startup = d.add(startup);
+                d.root(startup);
+            }
+        }
         self.inspector_preview(d, key, true);
         let mut rows = vec![];
         for (i, m) in report.messages.iter().enumerate().take(24) {

@@ -1,4 +1,4 @@
-//! The twelve first-party plugins run end to end through the supervisor.
+//! The first-party plugins run end to end through the supervisor.
 
 mod common;
 
@@ -26,14 +26,23 @@ fn builtins_load_active_and_render_views() {
         assert_eq!(plugin.generation, 1);
         assert!(!plugin.view_dirty);
         assert!(plugin.telemetry.fuel_used > 0);
-        assert!(plugin.telemetry.host_calls > 0);
+        if *name == "editing" {
+            assert_eq!(
+                plugin.telemetry.host_calls, 0,
+                "editing renders a pure command list"
+            );
+        } else {
+            assert!(plugin.telemetry.host_calls > 0);
+        }
     }
     let names: Vec<String> = sup.list_plugins().into_iter().map(|p| p.name).collect();
     assert_eq!(
         names,
         [
             "agent_studio",
+            "buffers",
             "diagnostics",
+            "editing",
             "files",
             "forge_reviews",
             "git_status",

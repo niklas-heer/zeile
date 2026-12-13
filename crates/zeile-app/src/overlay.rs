@@ -148,6 +148,8 @@ fn setting_score(query: &str, setting: &SettingDescriptor) -> Option<(i64, Range
 /// What a one-line prompt does with its input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PromptAction {
+    /// Save this checked draft as a new user plugin and ask for approval.
+    InstallCopy(BufferId, Revision),
     /// Rename the symbol at `pos` of `buffer` as it was at `revision`.
     Rename {
         buffer: BufferId,
@@ -173,6 +175,13 @@ enum OverlayData {
     },
     Search(Vec<SearchHit>),
     Buffers(Vec<BufferId>),
+    /// The immutable list belongs to a single approved version of the plugin.
+    PluginPicker {
+        plugin: String,
+        hash: String,
+        items: Vec<zeile_protocol::UiNode>,
+        matches: Vec<usize>,
+    },
     /// Completion items for `buffer` at `revision` (the request's revision).
     Completion {
         items: Vec<LspCompletionItem>,
@@ -693,8 +702,62 @@ impl Controller {
         self.set_theme(&id);
     }
 
+    pub(crate) fn present_picker(
+        &mut self,
+        plugin: &str,
+        view: &zeile_protocol::PluginView,
+    ) -> bool {
+        if view.panel.layout != "picker" {
+            return false;
+        }
+        let Some(owner) = self.plugins.plugin(plugin).filter(|p| p.is_runnable()) else {
+            return false;
+        };
+        let items: Vec<_> = view
+            .panel
+            .roots
+            .iter()
+            .filter_map(|&i| view.panel.nodes.get(i))
+            .filter(|n| {
+                n.kind == zeile_protocol::NodeKind::ListItem
+                    && n.action.is_some()
+                    && !n.text.is_empty()
+            })
+            .cloned()
+            .collect();
+        if items.len() != view.panel.roots.len() || items.is_empty() {
+            self.status(
+                Severity::Warning,
+                "Picker needs at least one selectable list item",
+            );
+            return false;
+        }
+        let data = OverlayData::PluginPicker {
+            plugin: plugin.to_owned(),
+            hash: owner.sha256.clone(),
+            items,
+            matches: Vec::new(),
+        };
+        self.set_overlay(OverlayState::picker(PickerKind::Buffers, &view.title, data));
+        self.requery();
+        true
+    }
+
     pub(crate) fn open_buffer_picker(&mut self) {
         if self.open_replacement(crate::replacements::Surface::BufferPicker) {
+            return;
+        }
+        // The native fallback also covers workspaces beyond the plugin's row budget.
+        let count = self.ws.buffers().count();
+        if count <= 256
+            && self
+                .plugins
+                .plugin("buffers")
+                .is_some_and(|p| p.is_runnable())
+            && let Some(view) = self.render_view("buffers")
+            && view.panel.roots.len() == count
+            && self.present_picker("buffers", &view)
+        {
             return;
         }
         self.set_overlay(OverlayState::picker(
@@ -922,6 +985,39 @@ impl Controller {
                     }
                     state.data = OverlayData::Themes { ids, original };
                 }
+            }
+            OverlayData::PluginPicker { items, .. } => {
+                let mut scored: Vec<_> = items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, n)| {
+                        let (score, matched) = fuzzy_match(&query, &n.text)?;
+                        Some((
+                            score,
+                            i,
+                            PickerRow {
+                                label: n.text.clone(),
+                                detail: n.detail.clone(),
+                                matched,
+                                ..PickerRow::default()
+                            },
+                        ))
+                    })
+                    .collect();
+                if !query.is_empty() {
+                    scored.sort_by_key(|(score, i, _)| (std::cmp::Reverse(*score), *i));
+                }
+                if let Some(OverlayState {
+                    data: OverlayData::PluginPicker { matches, .. },
+                    ui: UiOverlay::Picker(p),
+                    ..
+                }) = &mut self.overlay
+                {
+                    (*matches, p.rows) = scored.into_iter().map(|(_, i, row)| (i, row)).unzip();
+                    p.selected = 0;
+                    p.status = format!("{} items", p.rows.len());
+                }
+                self.update_preview();
             }
             OverlayData::Buffers(_) => {
                 // Switcher order: the previous buffer first, the active one last, so
@@ -1373,6 +1469,13 @@ impl Controller {
         };
         let target = match &state.data {
             OverlayData::Palette { entries, .. } => entries.get(state.selected()).cloned(),
+            OverlayData::PluginPicker { items, matches, .. } => matches
+                .get(state.selected())
+                .and_then(|&i| items.get(i))
+                .filter(|n| n.value > 0)
+                .map(|n| BufferId(n.value as u64))
+                .filter(|id| self.ws.buffer(*id).is_some())
+                .map(PaletteEntry::Buffer),
             OverlayData::Buffers(ids) => ids
                 .get(state.selected())
                 .map(|id| PaletteEntry::Buffer(*id)),
@@ -1653,6 +1756,27 @@ impl Controller {
                     }
                 }
             }
+            OverlayData::PluginPicker {
+                plugin,
+                hash,
+                items,
+                matches,
+            } => {
+                if !self
+                    .plugins
+                    .plugin(&plugin)
+                    .is_some_and(|p| p.is_runnable() && p.sha256 == hash)
+                {
+                    self.status(Severity::Warning, "Plugin changed. Open the picker again.");
+                } else if let Some(action) = matches
+                    .get(index)
+                    .and_then(|&i| items.get(i))
+                    .and_then(|n| n.action.clone())
+                {
+                    self.start = None;
+                    self.plugin_action(&plugin, action);
+                }
+            }
             OverlayData::Buffers(ids) => {
                 if let Some(id) = ids.get(index).copied() {
                     if let Some(p) = self.pane_showing(id) {
@@ -1735,6 +1859,11 @@ impl Controller {
         let action = action.clone();
         self.overlay = None;
         match action {
+            PromptAction::InstallCopy(buffer, revision) => {
+                if let Err(message) = self.install_copy((buffer, revision), input.trim()) {
+                    self.status(Severity::Error, message);
+                }
+            }
             PromptAction::Rename {
                 buffer,
                 revision,

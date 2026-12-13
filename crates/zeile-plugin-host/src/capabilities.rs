@@ -208,7 +208,7 @@ impl CapabilityLockfile {
     }
 
     /// First-run seeding: approve each embedded first-party plugin
-    /// ([`zeile_protocol::BUILTIN_PLUGINS`], from `outline` to `forge_reviews`) that has no
+    /// ([`zeile_protocol::BUILTIN_PLUGINS`], including the editing commands) that has no
     /// lockfile entry yet, with exactly the externs its current source reaches. Returns the
     /// names that were seeded.
     ///

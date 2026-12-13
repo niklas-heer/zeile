@@ -515,7 +515,7 @@ impl PluginSupervisor {
         if !is_valid_plugin_name(name) {
             return Err(format!("invalid plugin name `{name}`"));
         }
-        if !builtin && self.is_reserved_builtin(name) {
+        if !builtin && (self.is_reserved_builtin(name) || name == "inspector") {
             return Err(format!(
                 "plugin name `{name}` is reserved for the built-in plugin"
             ));
@@ -537,7 +537,12 @@ impl PluginSupervisor {
         source: &str,
         sha: &str,
     ) -> Result<PluginStatus, String> {
-        let module = compile_plugin(source, false).map_err(|e| e.to_string())?;
+        let module = if plugin.builtin && self.builtin_dir.is_none() {
+            zeile_protocol::compile_builtin_plugin(&plugin.name, false)
+        } else {
+            compile_plugin(source, false)
+        }
+        .map_err(|e| e.to_string())?;
         let caps = summarize(&module);
         plugin.capabilities = caps.clone();
         plugin.module = Some(module);

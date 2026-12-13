@@ -1376,6 +1376,7 @@ fn canvas_layout_panels_fill_the_center() {
         ..UiDocument::default()
     };
     let mut host = SimpleHost::new(Workspace::with_text(RUST));
+    host.set_canvas_export(UiCommand::RunCommand(CommandId::ExportWrappedPng));
     host.set_sidebar(vec![SidebarPanel {
         plugin: "wrapped".into(),
         title: "Wrapped".into(),

@@ -16,6 +16,7 @@ use crate::controller::Controller;
 pub(crate) struct ExtensionState {
     pub(crate) items: Vec<SurfaceItem>,
     last: Option<EditorInput>,
+    inputs_rev: u64,
     // Captures module swaps and manual actions even if they did not edit a file.
     rendered: BTreeMap<String, (u64, u64)>,
     layer: Option<KeyLayer>,
@@ -341,7 +342,11 @@ impl Controller {
                 mode: self.ws.mode(),
             })
         });
-        let changed = current != self.extensions.last;
+        // Worker replies can change the view (e.g. diagnostic counts) without
+        // a text edit. Updating a view must not manufacture a change hook.
+        let changed =
+            current != self.extensions.last || self.extensions.inputs_rev != self.inputs_rev;
+        self.extensions.inputs_rev = self.inputs_rev;
         let mut names = Vec::new();
         let mut count = 0;
         for plugin in subscribers {
@@ -513,6 +518,18 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
     }
     fn text(c: &Controller) -> String {
         c.ws.active_document().unwrap().text().to_string()
+    }
+
+    #[test]
+    fn published_diagnostics_update_live_views_without_firing_edit_hooks() {
+        let (mut c, path) = start("live-diagnostics");
+        let before = c.plugins.plugin("proof").unwrap().run_count;
+        c.set_diagnostics(path, Vec::new());
+        c.poll_extensions();
+        assert_eq!(c.plugins.plugin("proof").unwrap().run_count, before + 1);
+        assert_eq!(label(&c), "enter");
+        c.poll_extensions();
+        assert_eq!(c.plugins.plugin("proof").unwrap().run_count, before + 1);
     }
 
     #[test]

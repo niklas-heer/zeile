@@ -18,7 +18,7 @@ use crate::metrics::{
 use crate::motion;
 use crate::overlay::{capability_modal, quit_modal, render_overlay, whichkey_sheet};
 use crate::pane::{body_key, render_pane, scroll_key};
-use crate::panel::{render_canvas_with_inputs, render_document_with_inputs};
+use crate::panel::{CanvasChrome, render_canvas_with_chrome, render_document_with_inputs};
 use crate::settings::settings_studio;
 use crate::start::start_page;
 use crate::state::UiState;
@@ -139,54 +139,11 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             let center: El = if let Some(page) = s.host.start_page() {
                 start_page(&t, page)
             } else if let Some(p) = canvas_panel {
-                let canvas = render_canvas_with_inputs(&t, &p.plugin, &p.document, &s.panel_inputs);
-                if p.plugin == "wrapped" {
-                    canvas
-                } else {
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .min_h(0.0)
-                        .h_full()
-                        .child(
-                            row()
-                                .w_full()
-                                .h(32.0)
-                                .px(14.0)
-                                .center_y()
-                                .gap(10.0)
-                                .child(
-                                    text(p.plugin.clone())
-                                        .font(TextStyle::new(12.0, 500.0))
-                                        .color(t.muted)
-                                        .grow(1.0)
-                                        .truncate(),
-                                )
-                                .child(
-                                    row()
-                                        .key("plugin-canvas-close")
-                                        .role("button")
-                                        .label("Close plugin panel")
-                                        .px(8.0)
-                                        .h(24.0)
-                                        .radius(5.0)
-                                        .center_y()
-                                        .hover_fill(t.surface_alt)
-                                        .cursor(Cursor::Pointer)
-                                        .child(
-                                            text("Close   Esc")
-                                                .font(TextStyle::new(12.0, 500.0))
-                                                .color(t.text),
-                                        )
-                                        .on_press(|s: &mut UiState| {
-                                            s.host.command(UiCommand::RunCommand(
-                                                CommandId::ToggleSidebar,
-                                            ))
-                                        }),
-                                ),
-                        )
-                        .child(canvas)
-                }
+                let actions = CanvasChrome {
+                    export: s.host.canvas_export(&p.plugin),
+                    close: Some(UiCommand::RunCommand(CommandId::ToggleSidebar)),
+                };
+                render_canvas_with_chrome(&t, &p.plugin, &p.document, &s.panel_inputs, &actions)
             } else {
                 let root_node = match ws.maximized_pane() {
                     Some(p) if ws.layout().panes().contains(&p) => SplitNode::Leaf(p),

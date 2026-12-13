@@ -426,6 +426,11 @@ pub const EDITOR_EXTERNS: &[ExternCapability] = &[
         CapabilityKind::Navigate,
         "show files that are already open",
     ),
+    ext(
+        "editor.line_ending",
+        CapabilityKind::ReadBuffer,
+        "read the exact line breaks",
+    ),
 ];
 
 /// Look up a qualified extern name.

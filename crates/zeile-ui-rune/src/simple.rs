@@ -30,6 +30,7 @@ pub struct SimpleHost {
     decorations: HashMap<BufferId, BufferDecorations>,
     panels: HashMap<BufferId, UiDocument>,
     sidebar: Vec<SidebarPanel>,
+    canvas_export: Option<UiCommand>,
     overlay: Option<UiOverlay>,
     capability: Option<CapabilityPrompt>,
     conflict: Option<ConflictBanner>,
@@ -102,6 +103,11 @@ impl SimpleHost {
 
     pub fn set_panel_document(&mut self, buffer: BufferId, doc: UiDocument) {
         self.panels.insert(buffer, doc);
+        self.version += 1;
+    }
+
+    pub fn set_canvas_export(&mut self, command: UiCommand) {
+        self.canvas_export = Some(command);
         self.version += 1;
     }
 
@@ -642,6 +648,10 @@ impl EditorHost for SimpleHost {
 
     fn overlay(&self) -> Option<&UiOverlay> {
         self.overlay.as_ref()
+    }
+
+    fn canvas_export(&self, _plugin: &str) -> Option<UiCommand> {
+        self.canvas_export.clone()
     }
 
     fn sidebar(&self) -> &[SidebarPanel] {

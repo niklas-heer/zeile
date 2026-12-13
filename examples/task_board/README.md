@@ -34,7 +34,7 @@ In the board's own buffer, `Enter` jumps to a task, `x` and `s` change it, and `
 
 ## Install
 
-Use a build from `main`. The [programming guide](../../docs/programming.md) shows how to try the board in memory with `zeile --scene board`. To use it with your own notes, run this from the repository root.
+Use Zeile 0.9.0 or later. The [programming guide](../../docs/programming.md) shows how to try the board in memory with `zeile --scene board`. To use it with your own notes, run this from the repository root.
 
 ```sh
 zeile plugin install ./examples/task_board

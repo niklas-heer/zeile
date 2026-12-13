@@ -21,5 +21,6 @@ Users need to change editing behavior and build interactive tools without mainta
 - A pure extensions export declares commands, hooks and key layers. The active approved module owns its registrations through reloads.
 - Automatic hooks can change plugin state. Only explicit user actions can request transactional edits or other host effects.
 - Unapproved previews see only the draft as a document. The Inspector displays proposed effects locally and never registers a preview in the editor.
+- Installing a copy gives it a new name and a separate permission review. Loading it at startup can update an unchanged, generated configuration. The user edits handwritten settings.
 - Users choose screen replacements in their own configuration. Approval and recovery controls stay with the host.
 - Every new widget or operation needs a bounded interface and a host implementation before plugins can use it.

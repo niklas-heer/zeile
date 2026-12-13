@@ -13,6 +13,7 @@ use rune::{
     Color, Cursor, Drag, El, GridTrack, Key, KeyEvent, Orientation, Phase, ScrollSpec, TextEdit,
     Tx, col, edit_access_opt, el, row, text, text_input,
 };
+#[cfg(test)]
 use zeile_core::CommandId;
 use zeile_protocol::{Action, Face, MAX_UI_DEPTH, MAX_UI_NODES, NodeKind, UiDocument, UiNode};
 
@@ -23,9 +24,6 @@ use crate::theme::Theme;
 
 /// Indent of one nesting level of a list item.
 const LIST_INDENT: f32 = 14.0;
-
-/// Plugin id whose full-canvas view uses the dedicated Wrapped showcase chrome (Export PNG + Close).
-const WRAPPED_PLUGIN: &str = "wrapped";
 
 /// Presentation surface: tunes spacing, grid column defaults, and header scale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -625,7 +623,7 @@ fn render_widget<S: 'static>(
     built
 }
 
-/// Header node: sidebar style or spacious generic canvas header (without Wrapped chrome).
+/// Header node: sidebar style or spacious generic canvas header (without host title actions).
 #[allow(clippy::too_many_arguments)]
 fn header_widget<S: 'static>(
     t: &Theme,
@@ -2037,25 +2035,63 @@ fn hero_card(t: &Theme, n: &UiNode, pressable: bool) -> El {
     card
 }
 
+/// Host-owned actions shown beside a canvas page's title (the first root `Header`).
+///
+/// The renderer never chooses these from the plugin id: the host passes the commands it
+/// offers for the panel it is presenting (for example a PNG export and a close command).
+/// With no actions, the title row draws without buttons.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct CanvasChrome {
+    /// Primary "Export PNG" button (`canvas-export`).
+    pub export: Option<UiCommand>,
+    /// Secondary "Close" button (`canvas-close`).
+    pub close: Option<UiCommand>,
+}
+
+impl CanvasChrome {
+    fn is_empty(&self) -> bool {
+        self.export.is_none() && self.close.is_none()
+    }
+}
+
 /// A plugin view that asked for the whole canvas ([`zeile_protocol::PanelLayout::Canvas`]).
 ///
-/// For `"wrapped"`, draws the dedicated Wrapped showcase (Export PNG + Close chrome).
-/// For every other plugin, renders the full `UiDocument` generically with spacious canvas
-/// styling and no hardcoded Wrapped actions.
+/// Every plugin gets the same public canvas preset: the first root `Header` becomes the page
+/// title, a `HeroCard` sits under a spotlight, a `Row` of `Metric`s becomes KPI cards, a
+/// `Sparkline` gets day labels and a lit peak, a `Section` of `Meter`s becomes progress bars,
+/// and a `Row` of `Badge`s becomes a chip shelf. Everything else renders through the generic
+/// node renderer. No plugin id changes the layout.
 #[cfg(test)]
 pub(crate) fn render_canvas(t: &Theme, plugin: &str, doc: &UiDocument) -> El {
-    render_canvas_for(t, plugin, doc, ui_state_bindings(None))
+    render_canvas_for(
+        t,
+        plugin,
+        doc,
+        ui_state_bindings(None),
+        &CanvasChrome::default(),
+    )
 }
 
 /// [`render_canvas`] with live [`PanelInputs`] bound to [`UiState`] for interactive
-/// [`NodeKind::TextInput`] editing.
+/// [`NodeKind::TextInput`] editing. Draws no title actions; see [`render_canvas_with_chrome`].
 pub(crate) fn render_canvas_with_inputs(
     t: &Theme,
     plugin: &str,
     doc: &UiDocument,
     inputs: &PanelInputs,
 ) -> El {
-    render_canvas_for(t, plugin, doc, ui_state_bindings(Some(inputs)))
+    render_canvas_with_chrome(t, plugin, doc, inputs, &CanvasChrome::default())
+}
+
+/// [`render_canvas_with_inputs`] plus host-owned title actions ([`CanvasChrome`]).
+pub(crate) fn render_canvas_with_chrome(
+    t: &Theme,
+    plugin: &str,
+    doc: &UiDocument,
+    inputs: &PanelInputs,
+    chrome: &CanvasChrome,
+) -> El {
+    render_canvas_for(t, plugin, doc, ui_state_bindings(Some(inputs)), chrome)
 }
 
 fn render_canvas_for<S: 'static>(
@@ -2063,70 +2099,7 @@ fn render_canvas_for<S: 'static>(
     plugin: &str,
     doc: &UiDocument,
     bindings: PanelBindings<'_, S>,
-) -> El {
-    let is_wrapped = plugin == WRAPPED_PLUGIN;
-    if is_wrapped {
-        return render_wrapped_canvas(t, plugin, doc, bindings);
-    }
-    let mut page = col()
-        .key(format!("canvas-{plugin}"))
-        .w_full()
-        .max_w(960.0)
-        .min_w(0.0)
-        .px(36.0)
-        .py(28.0)
-        .gap(18.0);
-    let mut budget = MAX_UI_NODES.min(doc.nodes.len() * 2 + 1);
-    for &root in &doc.roots {
-        let Some(n) = doc.nodes.get(root) else {
-            continue;
-        };
-        let kinds: Vec<NodeKind> = n
-            .children
-            .iter()
-            .filter_map(|&c| doc.nodes.get(c).map(|k| k.kind))
-            .collect();
-        let built = match n.kind {
-            NodeKind::HeroCard => {
-                budget = budget.saturating_sub(1);
-                inspectable(
-                    canvas_hero_for(t, plugin, n, node_key(plugin, &n.id, root), bindings),
-                    plugin,
-                    n,
-                    bindings,
-                )
-            }
-            NodeKind::Sparkline => {
-                budget = budget.saturating_sub(1);
-                canvas_sparkline(t, n, node_key(plugin, &n.id, root), false)
-            }
-            NodeKind::Row if !kinds.is_empty() && kinds.iter().all(|k| *k == NodeKind::Metric) => {
-                budget = budget.saturating_sub(1);
-                kpi_row(t, plugin, doc, n, false)
-            }
-            _ => render_node(
-                t,
-                plugin,
-                doc,
-                root,
-                0,
-                &mut budget,
-                Surface::Canvas,
-                bindings,
-            ),
-        };
-        page = page.child(built);
-    }
-    canvas_backdrop(t, page)
-}
-
-/// Wrapped's dedicated full-canvas showcase: spotlit hero, KPI cards, day-labeled sparkline,
-/// language bars, and top badges, with Wrapped's Export PNG and Close actions.
-fn render_wrapped_canvas<S: 'static>(
-    t: &Theme,
-    plugin: &str,
-    doc: &UiDocument,
-    bindings: PanelBindings<'_, S>,
+    chrome: &CanvasChrome,
 ) -> El {
     let mut page = col()
         .key(format!("canvas-{plugin}"))
@@ -2137,7 +2110,7 @@ fn render_wrapped_canvas<S: 'static>(
         .py(36.0)
         .gap(22.0);
     let mut budget = MAX_UI_NODES.min(doc.nodes.len() * 2 + 1);
-    let mut titled = false;
+    let (mut titled, mut hero, mut spark, mut kpis) = (false, false, false, false);
     for &root in &doc.roots {
         let Some(n) = doc.nodes.get(root) else {
             continue;
@@ -2147,20 +2120,51 @@ fn render_wrapped_canvas<S: 'static>(
             .iter()
             .filter_map(|&c| doc.nodes.get(c).map(|k| k.kind))
             .collect();
+        let all = |k: NodeKind| !kinds.is_empty() && kinds.iter().all(|x| *x == k);
+        // The first of each showcase block gets a stable page key; repeats use node keys.
         let built = match n.kind {
-            NodeKind::Header if !titled => {
+            NodeKind::Header if !titled && n.children.is_empty() => {
                 titled = true;
-                wrapped_canvas_title(t, n)
+                budget = budget.saturating_sub(1);
+                canvas_title(t, n, chrome)
             }
-            NodeKind::HeroCard => canvas_hero_for(t, plugin, n, "canvas-hero".to_owned(), bindings),
-            NodeKind::Sparkline => canvas_sparkline(t, n, "canvas-spark".to_owned(), true),
-            NodeKind::Row if !kinds.is_empty() && kinds.iter().all(|k| *k == NodeKind::Metric) => {
-                kpi_row(t, plugin, doc, n, true)
+            NodeKind::HeroCard => {
+                budget = budget.saturating_sub(1);
+                let key = if std::mem::replace(&mut hero, true) {
+                    node_key(plugin, &n.id, root)
+                } else {
+                    "canvas-hero".to_owned()
+                };
+                inspectable(
+                    canvas_hero_for(t, plugin, n, key, bindings),
+                    plugin,
+                    n,
+                    bindings,
+                )
             }
-            NodeKind::Row if !kinds.is_empty() && kinds.iter().all(|k| *k == NodeKind::Badge) => {
+            NodeKind::Sparkline => {
+                budget = budget.saturating_sub(1);
+                let first = !std::mem::replace(&mut spark, true);
+                let key = if first {
+                    "canvas-spark".to_owned()
+                } else {
+                    node_key(plugin, &n.id, root)
+                };
+                canvas_sparkline(t, n, key, first)
+            }
+            NodeKind::Row if all(NodeKind::Metric) => {
+                budget = budget.saturating_sub(1 + kinds.len());
+                let first = !std::mem::replace(&mut kpis, true);
+                kpi_row(t, plugin, doc, n, first)
+            }
+            NodeKind::Row if all(NodeKind::Badge) => {
+                budget = budget.saturating_sub(1 + kinds.len());
                 badge_shelf(t, doc, n)
             }
-            NodeKind::Section if kinds.contains(&NodeKind::Meter) => language_bars(t, doc, n),
+            NodeKind::Section if all(NodeKind::Meter) => {
+                budget = budget.saturating_sub(1 + kinds.len());
+                meter_bars(t, doc, n)
+            }
             _ => render_node(
                 t,
                 plugin,
@@ -2174,13 +2178,13 @@ fn render_wrapped_canvas<S: 'static>(
         };
         page = page.child(built);
     }
-    if !titled {
+    if !titled && !chrome.is_empty() {
         page = col()
             .w_full()
             .max_w(880.0)
             .px(40.0)
             .pt(20.0)
-            .child(wrapped_canvas_actions(t))
+            .child(canvas_actions(t, chrome))
             .child(page);
     }
     canvas_backdrop(t, page)
@@ -2206,10 +2210,9 @@ fn canvas_backdrop(t: &Theme, page: El) -> El {
         .child(page)
 }
 
-/// Wrapped-only Export PNG and Close buttons.
-fn wrapped_canvas_actions(t: &Theme) -> El {
-    let button = |key: &str, icon_name: &str, label: &str, primary: bool, cmd: CommandId| {
-        let cmd = UiCommand::RunCommand(cmd);
+/// The host-owned Export PNG and Close buttons of a canvas title row.
+fn canvas_actions(t: &Theme, chrome: &CanvasChrome) -> El {
+    let button = |key: &str, icon_name: &str, label: &str, primary: bool, cmd: UiCommand| {
         row()
             .key(key.to_owned())
             .px(11.0)
@@ -2237,23 +2240,22 @@ fn wrapped_canvas_actions(t: &Theme) -> El {
     row()
         .gap(8.0)
         .center_y()
-        .child(button(
-            "canvas-export",
-            "download",
-            "Export PNG",
-            true,
-            CommandId::ExportWrappedPng,
-        ))
-        .child(button(
-            "canvas-close",
-            "x",
-            "Close",
-            false,
-            CommandId::ToggleWrappedCanvas,
-        ))
+        .children(
+            chrome
+                .export
+                .clone()
+                .map(|c| button("canvas-export", "download", "Export PNG", true, c)),
+        )
+        .children(
+            chrome
+                .close
+                .clone()
+                .map(|c| button("canvas-close", "x", "Close", false, c)),
+        )
 }
 
-fn wrapped_canvas_title(t: &Theme, n: &UiNode) -> El {
+/// The page title: the first root `Header`, large, with any host actions on the right.
+fn canvas_title(t: &Theme, n: &UiNode, chrome: &CanvasChrome) -> El {
     row()
         .w_full()
         .min_w(0.0)
@@ -2277,7 +2279,7 @@ fn wrapped_canvas_title(t: &Theme, n: &UiNode) -> El {
                         .color(t.muted)
                 })),
         )
-        .child(wrapped_canvas_actions(t))
+        .children((!chrome.is_empty()).then(|| canvas_actions(t, chrome)))
 }
 
 /// The hero under a radial spotlight. Preserves `n.action` pressability when set.
@@ -2348,12 +2350,12 @@ fn canvas_hero_for<S: 'static>(
 }
 
 /// Metric tiles as KPI cards on canvas.
-fn kpi_row(t: &Theme, plugin: &str, doc: &UiDocument, n: &UiNode, wrapped_keys: bool) -> El {
+fn kpi_row(t: &Theme, plugin: &str, doc: &UiDocument, n: &UiNode, page_keys: bool) -> El {
     let mut r = row().w_full().min_w(0.0).gap(12.0);
     for (i, &c) in n.children.iter().enumerate() {
         let Some(m) = doc.nodes.get(c) else { continue };
         let tone = accent_tone(t, m.face);
-        let key = if wrapped_keys {
+        let key = if page_keys {
             format!("kpi-{i}")
         } else {
             node_key(plugin, &m.id, c)
@@ -2394,7 +2396,7 @@ const CANVAS_SPARK_H: f32 = 126.0;
 const CANVAS_SPARK_BAR_MAX_H: f32 = 102.0;
 
 /// A day-labeled sparkline: gradient bars, the peak lit and labeled, `Today` at the end.
-fn canvas_sparkline(t: &Theme, n: &UiNode, key: String, wrapped_keys: bool) -> El {
+fn canvas_sparkline(t: &Theme, n: &UiNode, key: String, page_keys: bool) -> El {
     let tone = accent_tone(t, n.face);
     let fractions = n.sparkline_fractions();
     let peak = fractions
@@ -2426,7 +2428,7 @@ fn canvas_sparkline(t: &Theme, n: &UiNode, key: String, wrapped_keys: bool) -> E
                 );
             if is_peak {
                 let b = b.shadow(0.0, 14.0, tone.alpha(0.55));
-                if wrapped_keys { b.key("spark-peak") } else { b }
+                if page_keys { b.key("spark-peak") } else { b }
             } else {
                 b
             }
@@ -2496,8 +2498,8 @@ fn canvas_sparkline(t: &Theme, n: &UiNode, key: String, wrapped_keys: bool) -> E
         .child(labels)
 }
 
-/// A section of meters as language progress bars (Wrapped canvas).
-fn language_bars(t: &Theme, doc: &UiDocument, n: &UiNode) -> El {
+/// A section of meters as labeled progress bars (canvas preset).
+fn meter_bars(t: &Theme, doc: &UiDocument, n: &UiNode) -> El {
     let mut c = col()
         .w_full()
         .min_w(0.0)
@@ -2563,7 +2565,7 @@ fn language_bars(t: &Theme, doc: &UiDocument, n: &UiNode) -> El {
     c
 }
 
-/// The closing badges (top theme, top keymap, peak hour) as large chips (Wrapped canvas).
+/// A row of badges as large chips (canvas preset). The icon follows the badge text.
 fn badge_shelf(t: &Theme, doc: &UiDocument, n: &UiNode) -> El {
     let mut r = row().w_full().min_w(0.0).flex_wrap().gaps(8.0, 8.0);
     for &ci in &n.children {
@@ -2961,7 +2963,7 @@ mod tests {
     }
 
     #[test]
-    fn non_wrapped_canvas_renders_generically_without_wrapped_export_or_close() {
+    fn custom_canvas_can_close_without_requesting_an_export() {
         let mut host = SimpleHost::new(Workspace::with_text("fn main() {}\n"));
         host.set_sidebar(vec![SidebarPanel {
             plugin: "deploy".into(),
@@ -2976,8 +2978,8 @@ mod tests {
             "non-wrapped canvas must not show Wrapped Export PNG button"
         );
         assert!(
-            rt.find("canvas-close").is_none(),
-            "non-wrapped canvas must not show Wrapped Close button"
+            rt.find("canvas-close").is_some(),
+            "the host provides Close for every canvas"
         );
 
         // Interactive widgets work on full canvas too.
@@ -3003,6 +3005,12 @@ mod tests {
             (h_state[0] - c_state[0]).abs() < 2.0,
             "table column 2 aligns: header={h_state:?}, cell={c_state:?}"
         );
+        rt.click("canvas-close");
+        rt.frame(3.0 / 60.0);
+        assert!(matches!(
+            rt.state.host_as::<SimpleHost>().unwrap().commands().last(),
+            Some(UiCommand::RunCommand(CommandId::ToggleSidebar))
+        ));
     }
 
     /// Standalone harness modeling the exact `PanelInputs` + `tx.text_focused()` integration
@@ -3028,7 +3036,13 @@ mod tests {
             },
         };
         let body = if s.canvas {
-            render_canvas_for(&s.theme, &s.plugin, &s.doc, bindings)
+            render_canvas_for(
+                &s.theme,
+                &s.plugin,
+                &s.doc,
+                bindings,
+                &CanvasChrome::default(),
+            )
         } else {
             col()
                 .w(320.0)
@@ -3261,26 +3275,125 @@ mod tests {
         assert_eq!(role_of("deploy:workers-slider"), Some("slider"));
     }
 
-    #[test]
-    fn wrapped_canvas_keeps_export_and_close_while_non_wrapped_omits_them() {
+    /// A showcase document built only from public node kinds, shaped like Wrapped's.
+    fn showcase_doc() -> UiDocument {
+        let metric = |id: &str, label: &str, value: &str| {
+            let mut m = UiNode::new(id, NodeKind::Metric);
+            m.text = label.into();
+            m.detail = value.into();
+            m
+        };
         let mut hdr = UiNode::new("hdr", NodeKind::Header);
-        hdr.text = "Zeile Wrapped".to_owned();
-        let doc = UiDocument {
-            roots: vec![0],
-            nodes: vec![hdr],
+        hdr.text = "Your stats".to_owned();
+        hdr.detail = "this week".to_owned();
+        let mut langs = UiNode::new("langs", NodeKind::Section);
+        langs.text = "Top languages".to_owned();
+        langs.children = vec![6, 7];
+        UiDocument {
+            roots: vec![0, 1, 2, 5, 8],
+            nodes: vec![
+                hdr,
+                UiNode::hero_card("hero", "42h 15m", "Top language: Rust", Face::Accent),
+                UiNode {
+                    children: vec![3, 4],
+                    ..UiNode::new("kpis", NodeKind::Row)
+                },
+                metric("m-lines", "Lines", "18.4k"),
+                metric("m-streak", "Streak", "12d"),
+                langs,
+                UiNode::meter("rust", "Rust", 59, 100, "25h", Face::Accent),
+                UiNode::meter("toml", "TOML", 3, 100, "1h", Face::Accent),
+                UiNode::sparkline(
+                    "spark",
+                    "Last 7 days",
+                    vec![2, 5, 9, 4],
+                    "avg",
+                    Face::Accent,
+                ),
+            ],
             layout: LAYOUT_CANVAS.to_owned(),
             ..UiDocument::default()
+        }
+    }
+
+    fn showcase_keys(plugin: &str) -> Vec<String> {
+        let harness = InteractivePanelHarness {
+            theme: Theme::from_palette(&ThemePalette::dark()),
+            plugin: plugin.to_owned(),
+            doc: showcase_doc(),
+            inputs: PanelInputs::default(),
+            actions: Vec::new(),
+            editor_leaked_keys: Vec::new(),
+            canvas: true,
         };
-        let mut host = SimpleHost::new(Workspace::with_text("fn main() {}\n"));
-        host.set_sidebar(vec![SidebarPanel {
-            plugin: "wrapped".into(),
-            title: "Wrapped".into(),
-            document: doc,
-        }]);
-        let rt = ui_runtime(host);
-        assert!(rt.find("canvas-wrapped").is_some());
-        assert!(rt.find("canvas-export").is_some());
-        assert!(rt.find("canvas-close").is_some());
+        let spec = AppSpec::new(
+            "showcase-test",
+            (960.0, 720.0),
+            || unreachable!(),
+            harness_view,
+        );
+        let mut rt = App::new(spec)
+            .init(move || harness)
+            .headless_runtime((960.0, 720.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let mut keys: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.key)
+            .map(|k| k.replace(plugin, "<plugin>"))
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn canvas_showcase_is_a_public_preset_independent_of_the_plugin_id() {
+        let wrapped = showcase_keys("wrapped");
+        let other = showcase_keys("weekly-stats");
+        assert_eq!(
+            wrapped, other,
+            "the same document lays out the same under any plugin id"
+        );
+        for key in [
+            "canvas",
+            "canvas-<plugin>",
+            "canvas-hero",
+            "kpi-0",
+            "kpi-1",
+            "canvas-spark",
+            "spark-peak",
+        ] {
+            assert!(
+                other.iter().any(|k| k == key),
+                "{key} missing from {other:?}"
+            );
+        }
+        // Title actions are host-owned: without a chrome, no plugin (not even "wrapped") gets them.
+        assert!(
+            !wrapped
+                .iter()
+                .any(|k| k == "canvas-export" || k == "canvas-close")
+        );
+    }
+
+    #[test]
+    fn canvas_chrome_is_host_owned_and_optional() {
+        let none = CanvasChrome::default();
+        assert!(none.is_empty());
+        let chrome = CanvasChrome {
+            export: Some(UiCommand::RunCommand(CommandId::ExportWrappedPng)),
+            close: Some(UiCommand::RunCommand(CommandId::ToggleWrappedCanvas)),
+        };
+        assert!(!chrome.is_empty());
+        let t = Theme::from_palette(&ThemePalette::dark());
+        let doc = showcase_doc();
+        let _ = render_canvas_for(&t, "any", &doc, ui_state_bindings(None), &chrome);
+        let headerless = UiDocument {
+            roots: vec![1],
+            ..doc
+        };
+        let _ = render_canvas_for(&t, "any", &headerless, ui_state_bindings(None), &chrome);
     }
 
     #[test]

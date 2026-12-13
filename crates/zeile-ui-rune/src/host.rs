@@ -53,6 +53,11 @@ pub trait EditorHost: std::any::Any {
     /// Plugin panels shown in the right-hand sidebar.
     fn sidebar(&self) -> &[SidebarPanel];
 
+    /// Only the host can offer a native file export for a canvas.
+    fn canvas_export(&self, _plugin: &str) -> Option<UiCommand> {
+        None
+    }
+
     /// The structured view of a [`zeile_core::BufferKind::Panel`] buffer.
     fn panel_document(&self, buffer: BufferId) -> Option<&UiDocument>;
 

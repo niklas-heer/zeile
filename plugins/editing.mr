@@ -1,0 +1,1059 @@
+/// Editing: commands that act on every selection at once.
+///
+/// Wrap selections in a pair, duplicate them, change their ASCII case, or sort the
+/// selected lines and drop repeats. Run a command from the palette, bind it with
+/// `plugin_command:editing:NAME`, or enter the key layer with `:plugin-mode editing`.
+///
+/// Every command is one `editor.apply_edits` batch: one undo step that the host applies
+/// whole or not at all. A command that cannot finish (too many edits, a line ending it
+/// cannot copy, a refusal from the host) changes nothing and says why in the status line.
+///
+/// Offsets are UTF-8 bytes and come from `selections_json` and `line_start_byte`, so
+/// multi-byte text and CRLF files stay intact. Case changes and line sorting never touch
+/// a line ending. Duplicating lines preserves the original separators.
+/// Case changes cover ASCII letters only and leave every other character as it is.
+import editor
+
+/// Host limit on edits in one batch.
+const MAX_EDITS = 64
+/// Host limit on the bytes one edit may insert.
+const MAX_INSERT_BYTES = 65536
+/// Host limit on the bytes a whole batch may insert.
+const MAX_BATCH_BYTES = 262144
+/// Lines one command may read, which bounds the fuel of a run.
+const MAX_LINES = 2000
+/// Bytes one case command may convert.
+const MAX_CASE_BYTES = 32768
+/// A sorted block with more changed lines than this is rewritten as one edit.
+const SLOT_EDITS = 16
+
+record EditingState {
+    status: String = "",
+}
+
+/// A finished command: the edits, the selections after them, and the status message.
+record Plan {
+    edits: List<editor.TextEdit>,
+    selections: List<editor.SelectionSpec>,
+    primary: Int,
+    done: String,
+}
+
+/// One buffer line: `text` without its ending, covering bytes `[start, end)`.
+record Line {
+    index: Int,
+    start: Int,
+    end: Int,
+    text: String,
+}
+
+/// The whole lines `first..=last` a selection touches, with that selection's ends.
+record Rows {
+    first: Int,
+    last: Int,
+    anchor: Int,
+    head: Int,
+}
+
+record Command {
+    name: String,
+    label: String,
+    key: String,
+}
+
+pure fn commands() -> List<Command> {
+    [
+        Command(name: "wrap.paren", label: "Wrap selections in ( )", key: "p"),
+        Command(name: "wrap.bracket", label: "Wrap selections in [ ]", key: "b"),
+        Command(name: "wrap.brace", label: "Wrap selections in { }", key: "c"),
+        Command(name: "wrap.quote", label: "Wrap selections in quotes", key: "q"),
+        Command(name: "wrap.backtick", label: "Wrap selections in backticks", key: "k"),
+        Command(name: "duplicate", label: "Duplicate selections or lines", key: "d"),
+        Command(name: "case.upper", label: "Uppercase selections", key: "u"),
+        Command(name: "case.lower", label: "Lowercase selections", key: "l"),
+        Command(name: "case.toggle", label: "Toggle case of selections", key: "t"),
+        Command(name: "lines.sort_unique", label: "Sort selected lines, drop repeats", key: "s"),
+    ]
+}
+
+pub pure fn extensions() -> editor.Extensions {
+    let mut labels: Map<String, String> = [:]
+    let mut keys: Map<String, String> = [:]
+    for c in commands() {
+        labels.insert(c.name, c.label)
+        keys.insert(c.key, c.name)
+    }
+    editor.Extensions(commands: labels, mode: "Editing", mode_keys: keys)
+}
+
+pure fn encode(st: EditingState) -> editor.StateEnvelope {
+    editor.StateEnvelope(version: 1, json: st.to_json())
+}
+
+pure fn decode(env: editor.StateEnvelope) -> EditingState {
+    let parsed: Result<EditingState, String> = env.json.parse_json()
+    match parsed {
+        Ok(st) => st,
+        Err(_) => EditingState(),
+    }
+}
+
+pub pure fn init() -> editor.StateEnvelope ensures result.version == 1 {
+    encode(EditingState())
+}
+
+// ---------------------------------------------------------------------------------------
+// Edits and selections
+// ---------------------------------------------------------------------------------------
+
+/// Append `e`, joining it to the previous edit when the two touch, so a batch never
+/// holds two edits at the same offset.
+pure fn add(edits: List<editor.TextEdit>, e: editor.TextEdit) -> List<editor.TextEdit> {
+    let n = edits.len()
+    if n > 0 {
+        let prev = edits[n - 1]
+        if prev.end_byte == e.start_byte {
+            let mut out = edits.slice(0, n - 1)
+            out.push(editor.TextEdit(
+                start_byte: prev.start_byte,
+                end_byte: e.end_byte,
+                insert: prev.insert + e.insert,
+            ))
+            return out
+        }
+    }
+    let mut out = edits
+    out.push(e)
+    out
+}
+
+/// A selection over `[start, end)` that keeps the direction of `r`.
+pure fn directed(r: editor.SelectionInfo, start: Int, end: Int) -> editor.SelectionSpec {
+    if r.head < r.anchor {
+        editor.SelectionSpec(anchor: end, head: start)
+    } else {
+        editor.SelectionSpec(anchor: start, head: end)
+    }
+}
+
+pure fn count(n: Int, noun: String) -> String {
+    n.to_string() + " " + noun + (if n == 1 { "" } else { "s" })
+}
+
+// ---------------------------------------------------------------------------------------
+// Lines
+// ---------------------------------------------------------------------------------------
+
+fn line_at(index: Int) -> Result<Line, String> uses [editor.line_start_byte, editor.line_text] {
+    if index < 0 {
+        return Err("Selection is out of range")
+    }
+    let start = editor.line_start_byte(index)
+    if start < 0 {
+        return Err("Selection is out of range")
+    }
+    match editor.line_text(index) {
+        Some(text) => Ok(Line(index: index, start: start, end: start + text.byte_len(), text: text)),
+        None => Err("Selection is out of range"),
+    }
+}
+
+/// Zero-based line that holds byte offset `byte`.
+fn line_of(byte: Int) -> Int uses [editor.line_count, editor.line_start_byte] {
+    let mut lo = 0
+    let mut hi = editor.line_count() - 1
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if editor.line_start_byte(mid) <= byte {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    lo
+}
+
+/// Lines a selection touches. A selection that ends at the start of a line (a linewise
+/// selection that includes the line ending) does not count that line.
+fn rows_of(r: editor.SelectionInfo) -> Rows uses [editor.line_count, editor.line_start_byte] {
+    let first = line_of(r.start)
+    let mut last = line_of(r.end)
+    if last > first && editor.line_start_byte(last) == r.end {
+        last = last - 1
+    }
+    Rows(first: first, last: last, anchor: r.anchor, head: r.head)
+}
+
+/// Check the reported ending against the byte offsets before copying it.
+fn ending_after(line: Line) -> Result<String, String> uses [editor.line_start_byte, editor.line_ending] {
+    let next = editor.line_start_byte(line.index + 1)
+    if next < 0 { return Ok("") }
+    let ending = editor.line_ending(line.index)
+    if ending.byte_len() == next - line.end {
+        Ok(ending)
+    } else {
+        Err("Inconsistent line ending on line " + (line.index + 1).to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------------------
+
+pure fn wrap(info: editor.SelectionsInfo, open: String, close: String) -> Result<Plan, String> {
+    let grow = open.byte_len() + close.byte_len()
+    let mut edits: List<editor.TextEdit> = []
+    let mut after: List<editor.SelectionSpec> = []
+    let mut shift = 0
+    for r in info.ranges {
+        if r.start == r.end {
+            edits = add(edits, editor.TextEdit(start_byte: r.start, end_byte: r.start, insert: open + close))
+            let at = r.start + shift + open.byte_len()
+            after.push(editor.SelectionSpec(anchor: at, head: at))
+        } else {
+            edits = add(edits, editor.TextEdit(start_byte: r.start, end_byte: r.start, insert: open))
+            edits = add(edits, editor.TextEdit(start_byte: r.end, end_byte: r.end, insert: close))
+            after.push(directed(r, r.start + shift, r.end + shift + grow))
+        }
+        shift = shift + grow
+    }
+    Ok(Plan(
+        edits: edits,
+        selections: after,
+        primary: info.primary,
+        done: "Wrapped " + count(info.ranges.len(), "selection"),
+    ))
+}
+
+pure fn toggle_case(s: String) -> String {
+    s.chars().map(|c| {
+        let upper = c.to_ascii_upper()
+        if upper == c { c.to_ascii_lower() } else { upper }
+    }).join("")
+}
+
+pure fn recase(s: String, mode: String) -> String {
+    if mode == "upper" {
+        s.to_ascii_upper()
+    } else if mode == "lower" {
+        s.to_ascii_lower()
+    } else {
+        toggle_case(s)
+    }
+}
+
+/// Change case line by line, so no edit ever spans a line ending. ASCII case keeps the
+/// byte length, so the selections stay where they are.
+fn change_case(info: editor.SelectionsInfo, mode: String) -> Result<Plan, String> uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    let mut edits: List<editor.TextEdit> = []
+    let mut after: List<editor.SelectionSpec> = []
+    let mut lines = 0
+    let mut bytes = 0
+    for r in info.ranges {
+        after.push(editor.SelectionSpec(anchor: r.anchor, head: r.head))
+        if r.end > r.start {
+            let rows = rows_of(r)
+            let mut i = rows.first
+            while i <= rows.last {
+                lines = lines + 1
+                if lines > MAX_LINES {
+                    return Err("Selections span more than " + MAX_LINES.to_string() + " lines")
+                }
+                let line = line_at(i)?
+                let lo = r.start.max(line.start)
+                let hi = r.end.min(line.end)
+                if hi > lo {
+                    let Some(piece) = line.text.slice(lo - line.start, hi - line.start) else {
+                        return Err("A selection ends inside a character")
+                    }
+                    bytes = bytes + piece.byte_len()
+                    if bytes > MAX_CASE_BYTES {
+                        return Err("Selections are too large to change case in one step")
+                    }
+                    let next = recase(piece, mode)
+                    if next != piece {
+                        edits = add(edits, editor.TextEdit(start_byte: lo, end_byte: hi, insert: next))
+                    }
+                }
+                i = i + 1
+            }
+        }
+    }
+    if edits.is_empty() {
+        return Err("No ASCII letters to change in the selections")
+    }
+    let verb = if mode == "upper" {
+        "Uppercased "
+    } else if mode == "lower" {
+        "Lowercased "
+    } else {
+        "Toggled case of "
+    }
+    Ok(Plan(
+        edits: edits,
+        selections: after,
+        primary: info.primary,
+        done: verb + count(info.ranges.len(), "selection"),
+    ))
+}
+
+/// Text of lines `first..=last` with the endings between them.
+fn block_text(first: Int, last: Int) -> Result<String, String> uses [
+    editor.line_ending,
+    editor.line_start_byte, editor.line_text,
+] {
+    let mut text = ""
+    let mut i = first
+    while i <= last {
+        let line = line_at(i)?
+        text = text + line.text
+        if i < last {
+            let ending = ending_after(line)?
+            text = text + ending
+        }
+        i = i + 1
+    }
+    Ok(text)
+}
+
+/// The ending to put before a copy that goes below `line`. The last line has none, so
+/// it borrows the ending of the line above, or `\n` in a one-line buffer.
+fn ending_below(line: Line) -> Result<String, String> uses [
+    editor.line_ending,
+    editor.line_start_byte, editor.line_text,
+] {
+    let own = ending_after(line)?
+    if !own.is_empty() {
+        return Ok(own)
+    }
+    if line.index == 0 {
+        return Ok("\n")
+    }
+    match line_at(line.index - 1) {
+        Ok(above) => ending_after(above),
+        Err(msg) => Err(msg),
+    }
+}
+
+/// A selection inside one line is copied right after itself. A cursor, or a selection
+/// that reaches across a line ending, copies its whole lines below. The copy ends up
+/// selected, so repeating the command adds another copy.
+fn duplicate(info: editor.SelectionsInfo) -> Result<Plan, String> uses [
+    editor.line_ending,
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    let mut edits: List<editor.TextEdit> = []
+    let mut after: List<editor.SelectionSpec> = []
+    let mut shift = 0
+    let mut lines = 0
+    for r in info.ranges {
+        let rows = rows_of(r)
+        lines = lines + rows.last - rows.first + 1
+        if lines > MAX_LINES {
+            return Err("Selections span more than " + MAX_LINES.to_string() + " lines")
+        }
+        let first = line_at(rows.first)?
+        let mut copy = ""
+        let mut at = r.end
+        if r.end > r.start && r.end <= first.end {
+            let Some(piece) = first.text.slice(r.start - first.start, r.end - first.start) else {
+                return Err("A selection ends inside a character")
+            }
+            copy = piece
+        } else {
+            let last = line_at(rows.last)?
+            let lead = ending_below(last)?
+            let text = block_text(rows.first, rows.last)?
+            copy = lead + text
+            at = last.end
+        }
+        edits = add(edits, editor.TextEdit(start_byte: at, end_byte: at, insert: copy))
+        shift = shift + copy.byte_len()
+        after.push(editor.SelectionSpec(anchor: r.anchor + shift, head: r.head + shift))
+    }
+    Ok(Plan(
+        edits: edits,
+        selections: after,
+        primary: info.primary,
+        done: "Duplicated " + count(info.ranges.len(), "selection"),
+    ))
+}
+
+/// Edits that sort the lines `first..=last` bytewise and drop repeated lines. Each kept
+/// line is replaced in place and the surplus is cut from the end, so every line ending
+/// stays as it was. A block with many changed lines becomes one edit instead, which
+/// needs the block to use one copyable line ending.
+fn sort_block(first: Int, last: Int) -> Result<List<editor.TextEdit>, String> uses [
+    editor.line_ending,
+    editor.line_start_byte, editor.line_text,
+] {
+    let mut lines: List<Line> = []
+    let mut i = first
+    while i <= last {
+        lines.push(line_at(i)?)
+        i = i + 1
+    }
+    let n = lines.len()
+    let sorted = lines.map(|l| l.text).sort().unique()
+    let m = sorted.len()
+    let block_end = lines[n - 1].end
+
+    let mut slots: List<editor.TextEdit> = []
+    let mut j = 0
+    while j < m {
+        if sorted[j] != lines[j].text {
+            slots = add(slots, editor.TextEdit(
+                start_byte: lines[j].start,
+                end_byte: lines[j].end,
+                insert: sorted[j],
+            ))
+        }
+        j = j + 1
+    }
+    if m < n {
+        slots = add(slots, editor.TextEdit(start_byte: lines[m - 1].end, end_byte: block_end, insert: ""))
+    }
+    if slots.len() <= SLOT_EDITS {
+        return Ok(slots)
+    }
+
+    let ending = ending_after(lines[0])?
+    let mut k = 1
+    while k < n - 1 {
+        if ending_after(lines[k])? != ending {
+            return Err("Mixed line endings: sort fewer lines at once")
+        }
+        k = k + 1
+    }
+    Ok([editor.TextEdit(start_byte: lines[0].start, end_byte: block_end, insert: sorted.join(ending))])
+}
+
+/// Sort each run of selected lines on its own. Selections that share a line form one
+/// run; a run of a single line is left alone.
+fn sort_unique(info: editor.SelectionsInfo) -> Result<Plan, String> uses [
+    editor.line_ending,
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    let mut blocks: List<Rows> = []
+    let mut primary = 0
+    let mut index = 0
+    for r in info.ranges {
+        let rows = rows_of(r)
+        let n = blocks.len()
+        if n > 0 && rows.first <= blocks[n - 1].last {
+            let prev = blocks[n - 1]
+            blocks = blocks.slice(0, n - 1)
+            blocks.push(Rows(..prev, last: rows.last.max(prev.last)))
+        } else {
+            blocks.push(rows)
+        }
+        if index == info.primary {
+            primary = blocks.len() - 1
+        }
+        index = index + 1
+    }
+
+    let mut edits: List<editor.TextEdit> = []
+    let mut after: List<editor.SelectionSpec> = []
+    let mut shift = 0
+    let mut total = 0
+    let mut sortable = 0
+    for b in blocks {
+        if b.last == b.first {
+            after.push(editor.SelectionSpec(anchor: b.anchor + shift, head: b.head + shift))
+            continue
+        }
+        sortable = sortable + 1
+        total = total + b.last - b.first + 1
+        if total > MAX_LINES {
+            return Err("Sorting is limited to " + MAX_LINES.to_string() + " lines at once")
+        }
+        let block = sort_block(b.first, b.last)?
+        let start = editor.line_start_byte(b.first)
+        let last = line_at(b.last)?
+        let end = last.end
+        let mut delta = 0
+        for e in block {
+            delta = delta + e.insert.byte_len() - (e.end_byte - e.start_byte)
+            edits.push(e)
+        }
+        after.push(editor.SelectionSpec(anchor: start + shift, head: end + shift + delta))
+        shift = shift + delta
+    }
+    if sortable == 0 {
+        return Err("Select two or more lines to sort")
+    }
+    if edits.is_empty() {
+        return Err("Lines are already sorted and unique")
+    }
+    Ok(Plan(
+        edits: edits,
+        selections: after,
+        primary: primary,
+        done: "Sorted " + count(total, "line") + " in " + count(sortable, "block"),
+    ))
+}
+
+// ---------------------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------------------
+
+fn plan_for(name: String, info: editor.SelectionsInfo) -> Result<Plan, String> uses [
+    editor.line_ending,
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    if info.ranges.is_empty() {
+        return Err("No selection to edit")
+    }
+    if name == "wrap.paren" {
+        wrap(info, "(", ")")
+    } else if name == "wrap.bracket" {
+        wrap(info, "[", "]")
+    } else if name == "wrap.brace" {
+        wrap(info, "{", "}")
+    } else if name == "wrap.quote" {
+        wrap(info, "\"", "\"")
+    } else if name == "wrap.backtick" {
+        wrap(info, "`", "`")
+    } else if name == "duplicate" {
+        duplicate(info)
+    } else if name == "case.upper" {
+        change_case(info, "upper")
+    } else if name == "case.lower" {
+        change_case(info, "lower")
+    } else if name == "case.toggle" {
+        change_case(info, "toggle")
+    } else {
+        sort_unique(info)
+    }
+}
+
+/// Why the host would refuse `plan`, or `""` when it fits the batch limits.
+pure fn over_limit(plan: Plan) -> String {
+    if plan.edits.len() > MAX_EDITS {
+        return "Too many edits for one step (limit " + MAX_EDITS.to_string() + "): select less"
+    }
+    let mut total = 0
+    for e in plan.edits {
+        let size = e.insert.byte_len()
+        total = total + size
+        if size > MAX_INSERT_BYTES || total > MAX_BATCH_BYTES {
+            return "Too much text for one step: select less"
+        }
+    }
+    ""
+}
+
+/// Run one command and answer its status message. The single `apply_edits` call is the
+/// only write, so a refusal leaves the buffer untouched.
+fn run(name: String) -> String uses [
+    editor.line_ending,
+    editor.apply_edits, editor.line_count, editor.line_start_byte, editor.line_text,
+    editor.selections_json,
+] {
+    let parsed: Result<editor.SelectionsInfo, String> = editor.selections_json().parse_json()
+    let Ok(info) = parsed else {
+        return "Open a text buffer to use editing commands"
+    }
+    let plan = match plan_for(name, info) {
+        Ok(p) => p,
+        Err(msg) => {
+            return msg
+        },
+    }
+    let refusal = over_limit(plan)
+    if !refusal.is_empty() {
+        return refusal
+    }
+    let batch = editor.EditBatch(
+        buffer_id: info.buffer_id,
+        revision: info.revision,
+        edits: plan.edits,
+        selections: plan.selections,
+        primary: plan.primary,
+    )
+    if editor.apply_edits(batch.to_json()) {
+        plan.done
+    } else {
+        "The editor refused the edit; nothing changed"
+    }
+}
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+    editor.line_ending,
+    editor.apply_edits,
+    editor.line_count,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.selections_json,
+    editor.set_status,
+]
+    ensures result.version == 1
+{
+    match ev {
+        editor.Event::Action(a) => {
+            if !commands().any(|c| c.name == a.name) {
+                return encode(decode(state))
+            }
+            let msg = run(a.name)
+            let _ = editor.set_status(msg)
+            encode(EditingState(status: msg))
+        },
+        _ => encode(decode(state)),
+    }
+}
+
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView
+    ensures !result.title.is_empty()
+{
+    let st = decode(state)
+    let all = commands()
+    let mut lines = [editor.GenLine(
+        text: "Editing",
+        spans: [editor.Span(start: 0, end: 7, face: editor.Face::Heading)],
+    )]
+    let mut nodes = [editor.UiNode(
+        id: "editing.header",
+        kind: editor.NodeKind::Header,
+        text: "Editing",
+        detail: "all selections",
+        face: editor.Face::Accent,
+    )]
+    let mut roots = [0]
+    let mut keys: Map<String, editor.Action> = [:]
+    for c in all {
+        let action = editor.Action(name: c.name)
+        lines.push(editor.GenLine(text: "  " + c.key + "  " + c.label, action: Some(action)))
+        roots.push(nodes.len())
+        nodes.push(editor.UiNode(
+            id: "editing." + c.name,
+            kind: editor.NodeKind::Button,
+            text: c.label,
+            detail: c.key,
+            action: Some(action),
+        ))
+        keys.insert(c.key, action)
+    }
+    if !st.status.is_empty() {
+        lines.push(editor.GenLine(text: st.status))
+        roots.push(nodes.len())
+        nodes.push(editor.UiNode(
+            id: "editing.status",
+            kind: editor.NodeKind::Text,
+            text: st.status,
+            face: editor.Face::Muted,
+        ))
+    }
+    editor.PluginView(
+        title: "Editing",
+        mode_name: "Editing",
+        lines: lines,
+        panel: editor.UiDocument(roots: roots, nodes: nodes),
+        keys: keys,
+    )
+}
+
+// ---------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------
+
+fn act(name: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name: name))
+}
+
+pure fn sel(anchor: Int, head: Int) -> editor.SelectionInfo {
+    editor.SelectionInfo(
+        anchor: anchor,
+        head: head,
+        start: anchor.min(head),
+        end: anchor.max(head),
+        cursor: head,
+    )
+}
+
+pure fn sels(ranges: List<editor.SelectionInfo>) -> String {
+    editor.SelectionsInfo(buffer_id: 3, revision: 9, pane_id: 1, primary: 0, ranges: ranges).to_json()
+}
+
+pure fn batch_of(json: String) -> editor.EditBatch {
+    let parsed: Result<editor.EditBatch, String> = json.parse_json()
+    match parsed {
+        Ok(b) => b,
+        Err(_) => editor.EditBatch(buffer_id: -1, edits: []),
+    }
+}
+
+pure fn edit(start: Int, end: Int, insert: String) -> editor.TextEdit {
+    editor.TextEdit(start_byte: start, end_byte: end, insert: insert)
+}
+
+pure fn at(anchor: Int, head: Int) -> editor.SelectionSpec {
+    editor.SelectionSpec(anchor: anchor, head: head)
+}
+
+test "every command has one label, one mode key and a button" {
+    let ext = extensions()
+    let all = commands()
+    assert_eq(ext.commands.len(), all.len())
+    assert_eq(ext.mode_keys.len(), all.len())
+    assert_eq(ext.mode, "Editing")
+    assert_eq(ext.commands.get("duplicate"), Some("Duplicate selections or lines"))
+    assert_eq(ext.mode_keys.get("s"), Some("lines.sort_unique"))
+    assert(all.all(|c| c.label.char_len() <= 40))
+    let v = view(init())
+    assert_eq(v.keys.len(), all.len())
+    assert_eq(v.panel.nodes.len(), all.len() + 1)
+    assert_eq(v.panel.roots.len(), v.panel.nodes.len())
+    assert_eq(v.panel.nodes.map(|n| n.id).unique().len(), v.panel.nodes.len())
+    assert_eq(v.lines[1].action, Some(editor.Action(name: "wrap.paren")))
+}
+
+fn never_written(json: String) -> Bool {
+    assert(false)
+    true
+}
+
+fn status_after(name: String) -> String uses [
+    editor.line_ending,
+    editor.apply_edits,
+    editor.line_count,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.selections_json,
+    editor.set_status,
+] {
+    decode(update(init(), act(name))).status
+}
+
+test "wrap surrounds every selection in one batch and keeps direction" {
+    // "let ünï = [a, b]": ünï is bytes 4..10; the second selection runs backwards.
+    mock editor.selections_json = || sels([sel(4, 10), sel(17, 13), sel(20, 20)])
+    mock editor.apply_edits = |json| {
+        let b = batch_of(json)
+        assert_eq(b.buffer_id, 3)
+        assert_eq(b.revision, 9)
+        assert_eq(b.edits, [
+            edit(4, 4, "("), edit(10, 10, ")"),
+            edit(13, 13, "("), edit(17, 17, ")"),
+            edit(20, 20, "()"),
+        ])
+        assert_eq(b.selections, [at(4, 12), at(21, 15), at(25, 25)])
+        true
+    }
+    mock editor.set_status = |msg| {
+        assert_eq(msg, "Wrapped 3 selections")
+        true
+    }
+    assert_eq(status_after("wrap.paren"), "Wrapped 3 selections")
+}
+
+test "wrap joins the edits of touching selections" {
+    mock editor.selections_json = || sels([sel(0, 2), sel(2, 5)])
+    mock editor.apply_edits = |json| {
+        let b = batch_of(json)
+        assert_eq(b.edits, [edit(0, 0, "`"), edit(2, 2, "``"), edit(5, 5, "`")])
+        assert_eq(b.selections, [at(0, 4), at(4, 9)])
+        true
+    }
+    mock editor.set_status = |msg| true
+    assert_eq(status_after("wrap.backtick"), "Wrapped 2 selections")
+}
+
+test "a refused batch changes nothing and says so" {
+    mock editor.selections_json = || sels([sel(1, 2)])
+    mock editor.apply_edits = |json| false
+    mock editor.set_status = |msg| true
+    assert_eq(status_after("wrap.quote"), "The editor refused the edit; nothing changed")
+}
+
+// 33 selections need 66 edits, two more than the host allows.
+pure fn too_many() -> List<editor.SelectionInfo> {
+    let mut many: List<editor.SelectionInfo> = []
+    let mut i = 0
+    while i < 33 {
+        many.push(sel(i * 4, i * 4 + 2))
+        i = i + 1
+    }
+    many
+}
+
+test "a batch over the host limit is never sent" {
+    mock editor.selections_json = || sels(too_many())
+    mock editor.apply_edits = |json| never_written(json)
+    mock editor.set_status = |msg| true
+    assert_eq(status_after("wrap.brace"), "Too many edits for one step (limit 64): select less")
+}
+
+test "unknown actions, other events and unreadable selections never write" {
+    mock editor.selections_json = || "not json"
+    mock editor.apply_edits = |json| never_written(json)
+    mock editor.set_status = |msg| true
+    assert_eq(status_after("nope"), "")
+    assert_eq(decode(update(init(), editor.Event::Key("x"))).status, "")
+    assert_eq(status_after("duplicate"), "Open a text buffer to use editing commands")
+}
+
+test "a buffer without selections is left alone" {
+    mock editor.selections_json = || sels([])
+    mock editor.apply_edits = |json| never_written(json)
+    mock editor.set_status = |msg| true
+    assert_eq(status_after("duplicate"), "No selection to edit")
+}
+
+// A CRLF buffer with multi-byte text:
+//   0: "Größe = 1"  bytes  0..11, then \r\n
+//   1: "beta"       bytes 13..17, then \r\n
+//   2: "Alpha"      bytes 19..24, then \r\n
+//   3: "beta"       bytes 26..30, no ending
+pure fn crlf_text(i: Int) -> Option<String> {
+    match i {
+        0 => Some("Größe = 1"),
+        1 => Some("beta"),
+        2 => Some("Alpha"),
+        3 => Some("beta"),
+        _ => None,
+    }
+}
+
+pure fn crlf_start(i: Int) -> Int {
+    match i {
+        0 => 0,
+        1 => 13,
+        2 => 19,
+        3 => 26,
+        _ => -1,
+    }
+}
+
+test "uppercase edits per line, skips the CRLF and keeps non-ASCII text" {
+    mock editor.line_count = || 4
+    mock editor.line_text = |i| crlf_text(i)
+    mock editor.line_ending = |i| "\r\n"
+    mock editor.line_start_byte = |i| crlf_start(i)
+    // From "Größe" through "be" on the next line, across the CRLF.
+    mock editor.selections_json = || sels([sel(0, 15)])
+    mock editor.apply_edits = |json| {
+        let b = batch_of(json)
+        assert_eq(b.edits, [edit(0, 11, "GRößE = 1"), edit(13, 15, "BE")])
+        assert_eq(b.selections, [at(0, 15)])
+        true
+    }
+    mock editor.set_status = |msg| true
+    assert_eq(status_after("case.upper"), "Uppercased 1 selection")
+}
+
+test "toggle case swaps each ASCII letter and keeps a backward selection" {
+    mock editor.line_count = || 4
+    mock editor.line_text = |i| crlf_text(i)
+    mock editor.line_ending = |i| "\r\n"
+    mock editor.line_start_byte = |i| crlf_start(i)
+    mock editor.selections_json = || sels([sel(24, 19)])
+    mock editor.apply_edits = |json| {
+        let b = batch_of(json)
+        assert_eq(b.edits, [edit(19, 24, "aLPHA")])
+        assert_eq(b.selections, [at(24, 19)])
+        true
+    }
+    mock editor.set_status = |msg| true
+    assert_eq(status_after("case.toggle"), "Toggled case of 1 selection")
+    assert_eq(toggle_case("Größe 1"), "gRößE 1")
+}
+
+test "lowercase with nothing to change does not write" {
+    mock editor.line_count = || 4
+    mock editor.line_text = |i| crlf_text(i)
+    mock editor.line_ending = |i| "\r\n"
+    mock editor.line_start_byte = |i| crlf_start(i)
+    mock editor.selections_json = || sels([sel(13, 17)])
+    mock editor.apply_edits = |json| never_written(json)
+    mock editor.set_status = |msg| true
+    assert_eq(status_after("case.lower"), "No ASCII letters to change in the selections")
+}
+
+test "one bad selection refuses the whole case change" {
+    mock editor.line_count = || 4
+    mock editor.line_text = |i| crlf_text(i)
+    mock editor.line_ending = |i| "\r\n"
+    mock editor.line_start_byte = |i| crlf_start(i)
+    // Byte 3 is inside "ö": the first selection is fine, the second is not.
+    mock editor.selections_json = || sels([sel(0, 2), sel(3, 6)])
+    mock editor.apply_edits = |json| never_written(json)
+    mock editor.set_status = |msg| true
+    assert_eq(status_after("case.upper"), "A selection ends inside a character")
+}
+
+test "duplicate copies a selection in place and whole lines below" {
+    mock editor.line_count = || 4
+    mock editor.line_text = |i| crlf_text(i)
+    mock editor.line_ending = |i| "\r\n"
+    mock editor.line_start_byte = |i| crlf_start(i)
+    // "Größe" inline, a cursor on "beta", and a linewise "Alpha\r\n".
+    mock editor.selections_json = || sels([sel(0, 7), sel(14, 14), sel(19, 26)])
+    mock editor.apply_edits = |json| {
+        let b = batch_of(json)
+        assert_eq(b.edits, [
+            edit(7, 7, "Größe"),
+            edit(17, 17, "\r\nbeta"),
+            edit(24, 24, "\r\nAlpha"),
+        ])
+        assert_eq(b.selections, [at(7, 14), at(27, 27), at(39, 46)])
+        true
+    }
+    mock editor.set_status = |msg| true
+    assert_eq(status_after("duplicate"), "Duplicated 3 selections")
+}
+
+test "duplicating the last line borrows the ending above it" {
+    mock editor.line_count = || 4
+    mock editor.line_text = |i| crlf_text(i)
+    mock editor.line_ending = |i| "\r\n"
+    mock editor.line_start_byte = |i| crlf_start(i)
+    mock editor.selections_json = || sels([sel(28, 28)])
+    mock editor.apply_edits = |json| {
+        let b = batch_of(json)
+        assert_eq(b.edits, [edit(30, 30, "\r\nbeta")])
+        assert_eq(b.selections, [at(34, 34)])
+        true
+    }
+    mock editor.set_status = |msg| true
+    assert_eq(status_after("duplicate"), "Duplicated 1 selection")
+}
+
+test "two cursors on one line duplicate it twice in one edit" {
+    mock editor.line_count = || 4
+    mock editor.line_text = |i| crlf_text(i)
+    mock editor.line_ending = |i| "\r\n"
+    mock editor.line_start_byte = |i| crlf_start(i)
+    mock editor.selections_json = || sels([sel(13, 13), sel(16, 16)])
+    mock editor.apply_edits = |json| {
+        let b = batch_of(json)
+        assert_eq(b.edits, [edit(17, 17, "\r\nbeta\r\nbeta")])
+        assert_eq(b.selections, [at(19, 19), at(28, 28)])
+        true
+    }
+    mock editor.set_status = |msg| true
+    assert_eq(status_after("duplicate"), "Duplicated 2 selections")
+}
+
+test "duplicate refuses an inconsistent line ending" {
+    // A broken provider says LF but reports a three-byte separator.
+    mock editor.line_ending = |i| "\n"
+    mock editor.line_count = || 2
+    mock editor.line_text = |i| match i {
+        0 => Some("a"),
+        1 => Some("b"),
+        _ => None,
+    }
+    mock editor.line_start_byte = |i| match i {
+        0 => 0,
+        1 => 4,
+        _ => -1,
+    }
+    mock editor.selections_json = || sels([sel(0, 0)])
+    mock editor.apply_edits = |json| never_written(json)
+    mock editor.set_status = |msg| true
+    assert_eq(status_after("duplicate"), "Inconsistent line ending on line 1")
+}
+
+test "sort replaces lines in place, drops repeats and keeps every ending" {
+    mock editor.line_count = || 4
+    mock editor.line_text = |i| crlf_text(i)
+    mock editor.line_ending = |i| "\r\n"
+    mock editor.line_start_byte = |i| crlf_start(i)
+    // Lines 1..3 are "beta", "Alpha", "beta": sorted and unique they are "Alpha", "beta".
+    mock editor.selections_json = || sels([sel(15, 28)])
+    mock editor.apply_edits = |json| {
+        let b = batch_of(json)
+        assert_eq(b.edits, [edit(13, 17, "Alpha"), edit(19, 30, "beta")])
+        assert_eq(b.selections, [at(13, 24)])
+        true
+    }
+    mock editor.set_status = |msg| true
+    assert_eq(status_after("lines.sort_unique"), "Sorted 3 lines in 1 block")
+}
+
+test "selections that share a line sort as one block and keep the primary" {
+    mock editor.line_count = || 4
+    mock editor.line_text = |i| crlf_text(i)
+    mock editor.line_ending = |i| "\r\n"
+    mock editor.line_start_byte = |i| crlf_start(i)
+    // A cursor on line 0, then two selections that meet on line 2.
+    mock editor.selections_json = || editor.SelectionsInfo(
+        buffer_id: 3, revision: 9, pane_id: 1, primary: 2,
+        ranges: [sel(2, 2), sel(13, 20), sel(22, 27)],
+    ).to_json()
+    mock editor.apply_edits = |json| {
+        let b = batch_of(json)
+        assert_eq(b.edits, [edit(13, 17, "Alpha"), edit(19, 30, "beta")])
+        assert_eq(b.selections, [at(2, 2), at(13, 24)])
+        assert_eq(b.primary, 1)
+        true
+    }
+    mock editor.set_status = |msg| true
+    assert_eq(status_after("lines.sort_unique"), "Sorted 3 lines in 1 block")
+}
+
+test "sort needs two lines" {
+    mock editor.line_count = || 4
+    mock editor.line_text = |i| crlf_text(i)
+    mock editor.line_ending = |i| "\r\n"
+    mock editor.line_start_byte = |i| crlf_start(i)
+    mock editor.selections_json = || sels([sel(14, 14)])
+    mock editor.apply_edits = |json| never_written(json)
+    mock editor.set_status = |msg| true
+    assert_eq(status_after("lines.sort_unique"), "Select two or more lines to sort")
+}
+
+test "sorting sorted lines does not write" {
+    mock editor.line_count = || 4
+    mock editor.line_text = |i| crlf_text(i)
+    mock editor.line_ending = |i| "\r\n"
+    mock editor.line_start_byte = |i| crlf_start(i)
+    // "Alpha", "beta" is sorted already.
+    mock editor.selections_json = || sels([sel(19, 30)])
+    mock editor.apply_edits = |json| never_written(json)
+    mock editor.set_status = |msg| true
+    assert_eq(status_after("lines.sort_unique"), "Lines are already sorted and unique")
+}
+
+// Forty one-letter LF lines, far more changes than SLOT_EDITS.
+pure fn many_text(i: Int) -> Option<String> {
+    if i >= 0 && i < 40 { "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONM".slice(i, i + 1) } else { None }
+}
+
+test "a large sort becomes one edit that reuses the block's line ending" {
+    mock editor.line_ending = |i| "\n"
+    mock editor.line_count = || 40
+    mock editor.line_text = |i| many_text(i)
+    mock editor.line_start_byte = |i| if i >= 0 && i < 40 { i * 2 } else { -1 }
+    mock editor.selections_json = || sels([sel(0, 79)])
+    mock editor.apply_edits = |json| {
+        let b = batch_of(json)
+        assert_eq(b.edits.len(), 1)
+        assert_eq(b.edits[0].start_byte, 0)
+        assert_eq(b.edits[0].end_byte, 79)
+        assert(b.edits[0].insert.starts_with("M\nN\nO\n"))
+        assert(b.edits[0].insert.ends_with("x\ny\nz"))
+        assert_eq(b.edits[0].insert.byte_len(), 79)
+        assert_eq(b.selections, [at(0, 79)])
+        true
+    }
+    mock editor.set_status = |msg| true
+    assert_eq(status_after("lines.sort_unique"), "Sorted 40 lines in 1 block")
+}
+
+test "duplicate keeps a lone CR rather than guessing LF from its length" {
+    mock editor.line_count = || 2
+    mock editor.line_text = |i| Some("a")
+    mock editor.line_start_byte = |i| if i < 2 { i * 2 } else { -1 }
+    mock editor.line_ending = |i| "\r"
+    mock editor.selections_json = || sels([sel(0, 0)])
+    mock editor.apply_edits = |json| {
+        assert_eq(batch_of(json).edits, [edit(1, 1, "\ra")])
+        true
+    }
+    mock editor.set_status = |msg| true
+    assert_eq(status_after("duplicate"), "Duplicated 1 selection")
+}

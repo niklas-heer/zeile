@@ -224,8 +224,10 @@ pub record GraphEdge {
 /// `icon` that is not a short kebab-case name; and graphs with more than 256 nodes or
 /// 1024 edges, empty or duplicate node ids, or edges whose endpoints name no node.
 ///
-/// `layout` asks where the host presents the panel: `"sidebar"` (the default) or
-/// `"canvas"` for a full-canvas showcase. Hosts treat any other value as `"sidebar"`.
+/// Choose `"sidebar"` (default), `"canvas"` for a full page, or `"picker"` for a
+/// searchable list. Each picker root is a ListItem with text, detail and an action.
+/// Set value to a positive open buffer ID for a local preview beside that row.
+/// Enter sends the selected action to update. Escape dismisses the picker.
 pub record UiDocument {
     roots: List<Int> = [],
     nodes: List<UiNode> = [],
@@ -774,6 +776,8 @@ pub record EditorConfig {
         "outline", "diagnostics", "git_status", "org_mode", "vault_graph",
         "agent_studio", "projects", "terminal_panel", "wrapped", "plugin_manager", "files",
         "forge_reviews",
+        "editing",
+        "buffers",
     ],
     keymap: String = "helix",
     custom_themes: List<ThemeDef> = [],
@@ -1133,6 +1137,12 @@ pub extern fn focus_pane(pane_id: Int) -> Bool
 /// already shows it. It never opens files; use `open_file` for that.
 pub extern fn show_buffer(buffer_id: Int) -> Bool
     requires buffer_id >= 0 else "show_buffer requires a buffer id"
+
+/// Exact line break after this line, including CRLF and Unicode separators.
+/// An unterminated final line or an out-of-range index returns an empty string.
+pub extern fn line_ending(line: Int) -> String
+    requires line >= 0 else "line_ending requires a non-negative line index"
+
 
 // ---------------------------------------------------------------------------------------
 // Plugin contract (checked by `morrow bindgen`; emits no code)

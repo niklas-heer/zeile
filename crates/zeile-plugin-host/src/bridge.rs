@@ -37,6 +37,15 @@ pub trait BufferReadView {
     /// Text of zero-based line `index` without its line ending, or `None` past the end.
     fn line_text(&self, index: usize) -> Option<Cow<'_, str>>;
 
+    /// The separator following this line. Simple in-memory views join lines with LF.
+    fn line_ending(&self, index: usize) -> Cow<'_, str> {
+        Cow::Borrowed(if index.saturating_add(1) < self.line_count() {
+            "\n"
+        } else {
+            ""
+        })
+    }
+
     /// Total length in UTF-8 bytes, when cheap to compute. Used to bound `propose_edit`.
     fn len_bytes(&self) -> Option<usize> {
         None
@@ -88,6 +97,17 @@ impl BufferReadView for DocumentText {
 
     fn line_text(&self, index: usize) -> Option<Cow<'_, str>> {
         (index < Self::line_count(self)).then(|| self.line_text_without_newline(LineIdx(index)))
+    }
+
+    fn line_ending(&self, index: usize) -> Cow<'_, str> {
+        if index >= self.line_count() {
+            return Cow::Borrowed("");
+        }
+        let line = LineIdx(index);
+        self.slice_str(
+            self.line_end_byte(line),
+            self.line_end_byte_with_newline(line),
+        )
     }
 
     fn len_bytes(&self) -> Option<usize> {
@@ -1834,6 +1854,14 @@ impl<'a> Broker<'a> {
                     .map(Cow::into_owned);
                 line.to_host_value()
             }
+            "editor.line_ending" => {
+                let index: i64 = arg(name, args, 0)?;
+                text(
+                    usize::try_from(index)
+                        .map(|i| s.buffer().line_ending(i))
+                        .unwrap_or_default(),
+                )
+            }
             "editor.line_start_byte" => {
                 let index: i64 = arg(name, args, 0)?;
                 let start = usize::try_from(index)
@@ -3049,5 +3077,13 @@ mod tests {
         assert_eq!(ask(3), HostValue::Int(10));
         assert_eq!(ask(5), HostValue::Int(-1));
         assert_eq!(ask(-2), HostValue::Int(-1));
+        for (i, ending) in ["\r\n", "\r", "\u{2028}", "\n", "", ""].iter().enumerate() {
+            assert_eq!(
+                broker
+                    .answer("editor.line_ending", &[HostValue::Int(i as i64)])
+                    .unwrap(),
+                text(Cow::Borrowed(ending))
+            );
+        }
     }
 }

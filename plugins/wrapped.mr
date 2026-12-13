@@ -8,8 +8,12 @@ import std.text as stdtext
 /// Actions (`update`): `wrap:period:week`, `wrap:period:month`, `wrap:period:quarter`,
 /// `wrap:period:year`, and `wrap:period:all` pick the period.
 ///
-/// The panel asks for the `canvas` layout: a wide, centered page instead of the narrow
-/// sidebar column. A host without a canvas shows the same nodes in the sidebar.
+/// The panel asks for the public `canvas` layout preset, the same one any plugin gets: the
+/// first `Header` is the page title, the `HeroCard` sits under a spotlight, the `Row` of
+/// `Metric`s becomes KPI cards, the `Sparkline` gets day labels, each `Section` of `Meter`s
+/// becomes progress bars, and the `Row` of `Badge`s becomes a chip shelf. Export PNG and
+/// Close are host commands the host offers beside the title, not part of this document. A
+/// host without a canvas shows the same nodes in the sidebar.
 ///
 /// Built only on public externs and node kinds: any plugin can read `editor.stats_json` and
 /// draw the same `HeroCard`, `Sparkline`, and `Meter` nodes.

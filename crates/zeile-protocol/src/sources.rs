@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use morrow::{
     CompileOptions, ConfigError, HostValue, Limits, Program, RenderOptions, SourceSet,
@@ -102,6 +102,8 @@ pub const BUILTIN_PLUGINS: &[(&str, &str)] = &[
     ("plugin_manager", PLUGIN_MANAGER_MR),
     ("files", FILES_MR),
     ("forge_reviews", FORGE_REVIEWS_MR),
+    ("editing", include_str!("../../../plugins/editing.mr")),
+    ("buffers", include_str!("../../../plugins/buffers.mr")),
 ];
 
 /// Exports a plugin may define. `init`, `update`, and `view` are required; `work` and
@@ -360,9 +362,22 @@ pub fn compile_builtin_plugin(
     name: &str,
     include_tests: bool,
 ) -> Result<CompiledModule, ProtocolError> {
-    let source =
-        builtin_plugin_source(name).ok_or_else(|| ProtocolError::UnknownPlugin(name.to_owned()))?;
-    compile_plugin(source, include_tests)
+    let index = BUILTIN_PLUGINS
+        .iter()
+        .position(|(id, _)| *id == name)
+        .ok_or_else(|| ProtocolError::UnknownPlugin(name.to_owned()))?;
+    let source = BUILTIN_PLUGINS[index].1;
+    if include_tests {
+        return compile_plugin(source, true);
+    }
+    // Seeding approvals and starting the editor need the exact same program.
+    // Share only the immutable embedded code. Every instance still gets its own
+    // state, capability check, broker, telemetry and VM limits.
+    static MODULES: [OnceLock<Result<CompiledModule, ProtocolError>>; BUILTIN_PLUGINS.len()] =
+        [const { OnceLock::new() }; BUILTIN_PLUGINS.len()];
+    MODULES[index]
+        .get_or_init(|| compile_plugin(source, false))
+        .clone()
 }
 
 /// Compile `source`, require the zero-argument `export` to be pure (no reachable

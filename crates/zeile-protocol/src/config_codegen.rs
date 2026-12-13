@@ -627,10 +627,13 @@ mod tests {
         let mut config = EditorConfig::default();
         config.plugins.reverse();
         let source = render_and_verify_config_mr(&config).expect("verifies");
+        let items: String = config
+            .plugins
+            .iter()
+            .map(|name| format!("            \"{name}\",\n"))
+            .collect();
         assert!(
-            source.contains(
-                "        plugins: [\n            \"forge_reviews\",\n            \"files\",\n"
-            ),
+            source.contains(&format!("        plugins: [\n{items}        ],")),
             "{source}"
         );
         for line in source.lines().filter(|line| !line.contains("//")) {

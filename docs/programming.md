@@ -2,27 +2,48 @@
 
 Turn a Markdown checklist into a board, make a command that edits all your selections, or replace a tool you use every day. You can do all three in Morrow. Zeile supplies the native controls, document history and permission prompts.
 
-**Use a build from `main` for this guide.** The [v0.8.0 plugin guide](https://zeile.nheer.com/docs/#plugins) covers the earlier API in the published download.
+Use [Zeile 0.9.0](https://zeile.nheer.com/docs/#installing) or later. These examples use the default Helix keymap. If you extracted the Linux archive, run `./zeile` in that directory wherever the guide says `zeile`.
 
 ## Try a plugin without installing it
 
-Build from the repository root. The [build guide](https://zeile.nheer.com/docs/#source) lists platform dependencies.
-
 ```sh
-cargo build --locked --release -p zeile-app
-export PATH="$PWD/target/release:$PATH"
 zeile --scene board
 ```
 
 Choose **Mark done**. The card moves to **Done**. Press `Esc` and look at the first checkbox in the Markdown source. Press `u` in the default Helix keymap to undo the change. The board and the file share one undo history. This scene uses an in-memory note and grants the bundled example permission only in the demo.
 
-[![Zeile showing the three columns of a Morrow task board](../site/public/assets/morrow/board.webp)](../examples/task_board/src/task_board.mr)
+[![Zeile showing the three columns of a Morrow task board](../site/public/assets/v09/board.webp)](../examples/task_board/src/task_board.mr)
 
 Open the command palette with `Space p` and choose **New Morrow plugin from template**. In the Inspector, click **Record line count**. Rename the button in the source and watch the preview change. The count survives a compatible edit. A compiler error leaves the previous preview visible with an **Older version** label.
 
-The preview runs `init`, `update` and `view` in a sandbox. Its only document is the draft, named `draft.mr`. The workspace, Git, agent and terminal data are empty. Buttons can change private state. Zeile lists proposed edits and other effects without applying them. The preview keeps commands and status items inside the Inspector. It doesn't install the plugin or grant permissions.
+The preview runs `init`, `update` and `view` in a sandbox. It sees one pane with your draft, named `draft.mr`, and the text you selected in it. Git, agent and terminal data are empty. Buttons can change private state. Zeile lists proposed edits and other effects without applying them. The preview keeps commands and status items inside the Inspector. It doesn't install the plugin or grant permissions.
 
 ![The Morrow draft and its working preview](../site/public/assets/morrow/preview.webp)
+
+## Make the buffer switcher yours
+
+Press `Space b` to see the open files. The [buffer switcher](../plugins/buffers.mr) puts the previous file first. You can change that behavior or build a picker of your own.
+
+1. Run `:plugin-source buffers`. Find `title: "Buffers"` and change it to `title: "My files"`. The scratch copy leaves the original intact.
+2. Press `Space h m` to check the draft. Choose **Install a copy** and accept the suggested name `my_buffers`. Zeile saves a separate file and opens it. Review its permission to list open files and change focus.
+3. Run `:panel my_buffers`. Type part of a filename and press Enter. Press Escape to cancel. The picker filters locally, so the plugin runs only when it opens and when you choose a row.
+4. Choose **Load at startup** in the Inspector, or add `"my_buffers"` to the `plugins` list in your handwritten configuration. To make `Space b` open the new picker, set `replacements: ["buffer_picker": "my_buffers"]` in `editor.EditorConfig`. Remove that entry to restore the original.
+
+Each root of a `layout: "picker"` document is a `ListItem`. Set `text`, `detail` and `action` on each row. Set `value` to an open buffer ID for a preview. The selected action reaches `update`. A reload that changes the source invalidates an open picker. The stock switcher falls back to the native list for more than 256 buffers.
+
+## Edit all selections in one step
+
+Run `:plugin-mode editing` to use these keys. Press `Space i e` or run `:panel editing` for the [command list](../plugins/editing.mr). Press `Esc` to leave the mode.
+
+| Key | Action |
+| --- | --- |
+| `p`, `b`, `c` | Wrap selections in parentheses, brackets or braces |
+| `q`, `k` | Wrap in double quotes or backticks |
+| `d` | Duplicate selections or whole lines |
+| `u`, `l`, `t` | Uppercase, lowercase or toggle ASCII letters |
+| `s` | Sort selected lines and remove duplicates within each block |
+
+For a direct shortcut, bind `"space i u": "plugin_command:editing:case.upper"`. The host accepts up to 64 edits per batch. A wrap normally needs two per selection. The plugin refuses work that would exceed its limits and keeps the original text. Read `editor.line_ending(i)` when copying a line to preserve its exact separator.
 
 ## Make your own command
 
@@ -84,7 +105,7 @@ To change the installed copy, right-click its status item or run `:plugin-source
 
 ## Put the Task Board in your own workspace
 
-Run `zeile plugin install ./examples/task_board` from the repository root. Add `"task_board"` to your plugins and approve it. Open a Markdown note with a line like `- [ ] Review the parser`. Run `:panel task_board` or choose **task_board · Open panel**.
+Run `zeile plugin install ./examples/task_board` from the repository root or the extracted Linux archive. Add `"task_board"` to your plugins and approve it. Open a Markdown note with a line like `- [ ] Review the parser`. Run `:panel task_board` or choose **task_board · Open panel**.
 
 The [Task Board source](../examples/task_board/src/task_board.mr) defines its own keys. From the note, run `:plugin-mode task_board` and press `s` to start the task, `x` to finish it or `n` to find the next open task. Press `Esc` to leave the mode. The [example guide](../examples/task_board/README.md) lists the filters and scan limits.
 
@@ -117,7 +138,7 @@ A replacement can target `start`, `git`, `agent`, `settings`, `file_picker`, `pr
 
 ## Build native controls and edit safely
 
-Use `Grid` for responsive columns, `Tabs` and `Tab` to switch views, and `Table` with `TableRow` to align cells. A `Toggle` sends its action when pressed. A `TextInput` sends its text in `text_arg` on Enter. A `Slider` sends a stepped value in `int_arg`. Use `Progress` for a running job. Give nodes stable IDs so fields keep user input between renders.
+A canvas gives a root `Header` a page title, a `HeroCard` a prominent position and a row of `Metric` nodes individual cards. [Wrapped](../plugins/wrapped.mr) uses the same controls. Use `Grid` for responsive columns, `Tabs` and `Tab` to switch views, and `Table` with `TableRow` to align cells. A `Toggle` sends its action when pressed. A `TextInput` sends its text in `text_arg` on Enter. A `Slider` sends a stepped value in `int_arg`. Use `Progress` for a running job. Give nodes stable IDs so fields keep user input between renders.
 
 Read the primary cursor with `editor.cursor_byte()`. Decode `editor.selections_json()` as `editor.SelectionsInfo`. Send an `editor.EditBatch` with `editor.apply_edits(batch.to_json())` to make several edits in one undo step. Edit offsets refer to the original UTF-8 bytes. Selection offsets refer to the result. Zeile checks the revision, range boundaries and overlaps before committing.
 

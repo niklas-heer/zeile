@@ -1303,6 +1303,8 @@ impl Default for EditorConfig {
                 "plugin_manager".to_owned(),
                 "files".to_owned(),
                 "forge_reviews".to_owned(),
+                "editing".to_owned(),
+                "buffers".to_owned(),
             ],
             keymap: "helix".to_owned(),
             custom_themes: Vec::new(),

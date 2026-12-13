@@ -57,7 +57,7 @@ pub const MAX_INSTALL_FILES: usize = 2000;
 pub const CLONE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Names of Zeile's built-in plugins, which no installed plugin or theme may take.
-pub const RESERVED_BUILTIN_NAMES: [&str; 10] = [
+pub const RESERVED_BUILTIN_NAMES: [&str; 15] = [
     "outline",
     "diagnostics",
     "git_status",
@@ -68,6 +68,11 @@ pub const RESERVED_BUILTIN_NAMES: [&str; 10] = [
     "terminal_panel",
     "wrapped",
     "plugin_manager",
+    "files",
+    "forge_reviews",
+    "buffers",
+    "editing",
+    "inspector",
 ];
 
 /// Whether `name` belongs to a built-in plugin.
@@ -938,6 +943,11 @@ fn write_new_files(target_dir: &Path, files: &[(String, String)]) -> Result<Vec<
 /// `README.md`. Refuses to overwrite existing files.
 pub fn scaffold_plugin_project(target_dir: &Path, name: &str) -> Result<Vec<PathBuf>, String> {
     validate_name(name)?;
+    if is_reserved_builtin_name(name) {
+        return Err(format!(
+            "Choose a different name. Zeile already has a built-in tool named `{name}`."
+        ));
+    }
     if name.contains('-') {
         return Err(format!(
             "plugin name `{name}` may only use a-z, 0-9, and `_`"
@@ -975,6 +985,11 @@ pub fn scaffold_plugin_project(target_dir: &Path, name: &str) -> Result<Vec<Path
 /// `README.md`. Refuses to overwrite existing files.
 pub fn scaffold_theme_project(target_dir: &Path, name: &str) -> Result<Vec<PathBuf>, String> {
     validate_name(name)?;
+    if is_reserved_builtin_name(name) {
+        return Err(format!(
+            "Choose a different name. Zeile already has a built-in tool named `{name}`."
+        ));
+    }
     let title = title_case(name);
     let manifest = format!(
         "name = \"{name}\"\nkind = \"theme\"\nversion = \"0.1.0\"\nentry = \"{name}.mr\"\n\

@@ -2262,6 +2262,17 @@ fn cli_init_scaffolds_plugins_themes_and_config() {
     let dir = test_dir("cli-init");
     let env = cli_env(&dir);
 
+    for name in zeile_protocol::BUILTIN_PLUGINS
+        .iter()
+        .map(|(name, _)| *name)
+        .chain(["inspector"])
+    {
+        assert!(zeile_services::is_reserved_builtin_name(name), "{name}");
+        let (code, _, err) = cli(&env, &["init", "plugin", name]);
+        assert_ne!(code, 0, "{name}");
+        assert!(err.contains("built-in"), "{err}");
+        assert!(!dir.join(name).exists());
+    }
     // A plugin that compiles against the ABI, tests included.
     let v = cli_json(&env, &["init", "plugin", "word_tally", "--json"]);
     assert_eq!(v["files"].as_array().unwrap().len(), 3);
@@ -7322,4 +7333,120 @@ fn cli_plugin_checks_and_test_failures_have_machine_readable_locations() {
         .find(|m| m["error"] == true)
         .unwrap();
     assert!(failure["line"].as_u64().unwrap() > 0 && failure["column"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn morrow_release_copy_install_permissions_and_restart() {
+    let dir = test_dir("local-copy");
+    let path = dir.join("config.mr");
+    let opts = ControllerOptions {
+        plugin_dir: Some(dir.join("plugins")),
+        config_path: Some(path.clone()),
+        lockfile_path: Some(dir.join("lock.json")),
+        ..ControllerOptions::isolated(&dir)
+    };
+    let mut c = Controller::new(opts.clone());
+    c.offline = true;
+    c.open_scratch("private.rs", "private", zeile_core::LanguageId::Rust);
+    c.app_command("plugin-source buffers");
+    let key = c.plugin_draft().unwrap();
+    let preview = c.authoring.preview(key).unwrap().session.view().unwrap();
+    assert_eq!(preview.panel.nodes.len(), 1);
+    assert_eq!(preview.panel.nodes[0].text, "draft.mr");
+    assert_eq!(preview.panel.nodes[0].value, 1);
+    let source = text_of(&c, key.0);
+    assert_eq!(
+        source,
+        zeile_protocol::builtin_plugin_source("buffers").unwrap()
+    );
+    assert!(c.install_copy(key, "buffers").is_err());
+    assert!(c.install_copy(key, "inspector").is_err());
+    assert!(c.install_copy(key, "../outside").is_err());
+    assert!(
+        c.install_copy((key.0, Revision(key.1.0 + 1)), "stale")
+            .is_err()
+    );
+    press_inspector_button(&mut c, "Install a copy");
+    assert!(matches!(c.overlay(),Some(UiOverlay::Prompt(p)) if p.input == "my_buffers"));
+    keys(&mut c, "\n");
+    let file = dir.join("plugins/my_buffers.mr");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), source);
+    assert!(!c.plugins.plugin("my_buffers").unwrap().is_runnable());
+    assert!(!path.exists());
+    arm_prompt(&mut c);
+    c.decide_capabilities("my_buffers", true);
+    std::fs::write(&path, "// user changes").unwrap();
+    press_inspector_button(&mut c, "Load at startup");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "// user changes");
+    std::fs::remove_file(&path).unwrap();
+    press_inspector_button(&mut c, "Load at startup");
+    assert!(path.exists());
+    // Follow the programming guide: make the copy distinguishable and bind
+    // the normal buffer switcher to it. Reopening must preserve that choice.
+    let mut config = c.config.config().clone();
+    config
+        .replacements
+        .insert("buffer_picker".into(), "my_buffers".into());
+    assert!(c.commit_config(&config));
+    drop(c);
+    std::fs::write(
+        &file,
+        source.replace("title: \"Buffers\"", "title: \"My files\""),
+    )
+    .unwrap();
+    let mut c = Controller::new(opts);
+    assert!(c.plugins.plugin("my_buffers").unwrap().is_runnable());
+    c.open_scratch("readme.md", "text", zeile_core::LanguageId::Markdown);
+    c.app_command("panel my_buffers");
+    assert_eq!(picker(&c).title, "My files");
+    c.close_overlay();
+    keys(&mut c, " b");
+    assert_eq!(picker(&c).title, "My files");
+}
+
+#[test]
+fn morrow_release_picker_filters_then_dispatches_only_to_the_displayed_version() {
+    let mut c = Controller::new(ControllerOptions::isolated(test_dir("picker-version")));
+    c.apply_scene("code");
+    let original = c.ws.active_buffer_id();
+    keys(&mut c, " blib");
+    assert_eq!(picker(&c).rows[0].label, "lib.rs");
+    assert_eq!(picker(&c).preview.as_ref().unwrap().title, "src/lib.rs");
+    c.plugins.unload("buffers");
+    keys(&mut c, "\n");
+    assert_eq!(c.ws.active_buffer_id(), original);
+    // Fallback still works without the plugin.
+    keys(&mut c, " blib\n");
+    assert_eq!(active_title(&c), "lib.rs");
+}
+
+#[test]
+fn morrow_release_multi_selection_command_preserves_utf8_and_undo() {
+    use zeile_core::{SelectionRange, SelectionSet};
+    let mut c = Controller::new(ControllerOptions::isolated(test_dir("editing-mode")));
+    for home in [
+        KeymapPreset::Helix,
+        KeymapPreset::Neovim,
+        KeymapPreset::Doom,
+    ] {
+        c.set_keymap_preset(home);
+        keys(&mut c, " ie");
+        assert_eq!(c.sidebar_plugin.as_deref(), Some("editing"));
+        c.command(UiCommand::RunCommand(CommandId::ToggleSidebar));
+        keys(&mut c, " is");
+        assert_eq!(picker(&c).title, "Buffers");
+        c.close_overlay();
+    }
+    c.set_keymap_preset(KeymapPreset::Helix);
+    let id = c.open_scratch("plain.txt", "é and 文\r\n", zeile_core::LanguageId::Plain);
+    let ranges = vec![
+        SelectionRange::new(ByteOffset(0), ByteOffset(2)),
+        SelectionRange::new(ByteOffset(10), ByteOffset(7)),
+    ];
+    c.ws.set_selections(SelectionSet::from_ranges(ranges, 1).unwrap());
+    c.app_command("plugin-mode editing");
+    keys(&mut c, "p\u{1b}");
+    assert_eq!(text_of(&c, id), "(é) and (文)\r\n", "{:?}", c.ws.status());
+    keys(&mut c, "u");
+    assert_eq!(text_of(&c, id), "é and 文\r\n");
 }

@@ -1,0 +1,100 @@
+import editor
+
+/// The buffer switcher. Zeile handles typing, fuzzy matching and the preview.
+/// Change this file to choose which buffers to list, how to label them and
+/// what happens when you press Enter.
+pub pure fn init() -> editor.StateEnvelope ensures result.version == 1 {
+    editor.StateEnvelope()
+}
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+    editor.show_buffer, editor.focus_pane,
+]
+    ensures result.version == 1
+{
+    if let editor.Event::Action(a) = ev {
+        if a.name == "show" {
+            let _ = editor.show_buffer(a.int_arg)
+        }
+        if a.name == "focus" {
+            let _ = editor.focus_pane(a.int_arg)
+        }
+    }
+    state
+}
+
+pure fn target(b: editor.OpenBufferInfo, panes: List<editor.PaneInfo>) -> editor.Action {
+    for p in panes {
+        if p.buffer_id == b.id {
+            return editor.Action(name: "focus", int_arg: p.id)
+        }
+    }
+    editor.Action(name: "show", int_arg: b.id)
+}
+
+pure fn detail(b: editor.OpenBufferInfo) -> String {
+    if b.modified { return b.path + " [+]" }
+    if b.kind != "text" { return "Morrow · " + b.kind }
+    b.path
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.workspace_json]
+    ensures !result.title.is_empty()
+{
+    let parsed: Result<editor.WorkspaceLayout, String> = editor.workspace_json().parse_json()
+    let mut lines = [editor.GenLine(text: "Buffers")]
+    let mut nodes: List<editor.UiNode> = []
+    let mut roots: List<Int> = []
+    if let Ok(ws) = parsed {
+        let n = ws.buffers.len()
+        // Move the active buffer to the end. Enter switches back to the previous file.
+        for i in 0..n {
+            if i >= 256 { break }
+            let b = ws.buffers[(i + 1) % n]
+            let a = target(b, ws.panes)
+            roots.push(i)
+            nodes.push(editor.UiNode(
+                id: "buffer." + b.id.to_string(), kind: editor.NodeKind::ListItem,
+                text: b.title, detail: detail(b), action: Some(a), value: b.id,
+            ))
+            lines.push(editor.GenLine(text: b.title, action: Some(a)))
+        }
+    }
+    editor.PluginView(
+        title: "Buffers", mode_name: "buffers", lines: lines,
+        panel: editor.UiDocument(roots: roots, nodes: nodes, layout: "picker"),
+    )
+}
+
+test "previous comes first and the active file stays available" {
+    mock editor.workspace_json = || r#"{"active_pane":2,"source_buffer":9,"panes":[{"id":2,"buffer_id":9,"projection":"code","focused":true}],"buffers":[{"id":9,"title":"active","path":"src/a","kind":"text","visible":true,"modified":false},{"id":1,"title":"prior","path":"src/b","kind":"text","visible":false,"modified":true}]}"#
+    let panel = view(init()).panel
+    assert_eq(panel.layout, "picker")
+    assert_eq(panel.roots, [0, 1])
+    assert_eq(panel.nodes[0].text, "prior")
+    assert_eq(panel.nodes[0].detail, "src/b [+]")
+    assert_eq(panel.nodes[0].value, 1)
+    assert_eq(panel.nodes[0].action, Some(editor.Action(name: "show", int_arg: 1)))
+    assert_eq(panel.nodes[1].action, Some(editor.Action(name: "focus", int_arg: 2)))
+}
+
+test "an empty workspace produces an empty picker" {
+    mock editor.workspace_json = || r#"{"active_pane":0,"source_buffer":-1,"panes":[],"buffers":[]}"#
+    assert(view(init()).panel.nodes.is_empty())
+}
+
+test "a pane action focuses the existing split" {
+    mock editor.focus_pane = |id| {
+        assert_eq(id, 17)
+        true
+    }
+    let _ = update(init(), editor.Event::Action(editor.Action(name: "focus", int_arg: 17)))
+}
+
+test "a hidden buffer opens in the active split" {
+    mock editor.show_buffer = |id| {
+        assert_eq(id, 42)
+        true
+    }
+    let _ = update(init(), editor.Event::Action(editor.Action(name: "show", int_arg: 42)))
+}

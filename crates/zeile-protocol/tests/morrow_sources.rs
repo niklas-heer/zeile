@@ -71,6 +71,8 @@ fn every_builtin_plugin_passes_its_morrow_tests() {
         ("plugin_manager", 6),
         ("files", 14),
         ("forge_reviews", 35),
+        ("editing", 4),
+        ("buffers", 4),
     ];
     assert_eq!(expected_minimum.len(), BUILTIN_PLUGINS.len());
     for (name, minimum) in expected_minimum {
@@ -143,6 +145,8 @@ fn default_config_is_pure_and_evaluates_to_editor_config() {
             "plugin_manager",
             "files",
             "forge_reviews",
+            "editing",
+            "buffers",
         ]
     );
     assert_eq!(config.plugins, defaults.plugins);
@@ -313,7 +317,7 @@ fn capability_table_covers_every_interface_extern() {
         .collect();
     let described: BTreeSet<String> = EDITOR_EXTERNS.iter().map(|c| c.name.to_owned()).collect();
     assert_eq!(declared, described);
-    assert_eq!(declared.len(), 50);
+    assert_eq!(declared.len(), 51);
 }
 
 #[test]
@@ -1450,7 +1454,7 @@ fn every_builtin_source_passes_all_morrow_tests_including_properties() {
             .map(|(n, s)| (format!("keymap_{n}"), *s)),
     );
     sources.extend(EXAMPLE_THEMES.iter().map(|(n, s)| ((*n).to_owned(), *s)));
-    assert_eq!(sources.len(), 1 + 12 + 6 + 2);
+    assert_eq!(sources.len(), 1 + BUILTIN_PLUGINS.len() + 6 + 2);
 
     // Sources with parameterized `assume(...)` property tests, and how many each has.
     let property_minimum = [
@@ -1526,6 +1530,7 @@ fn live_editing_externs_are_appended_with_truthful_capabilities() {
         ("split_pane", CapabilityKind::Navigate),
         ("focus_pane", CapabilityKind::Navigate),
         ("show_buffer", CapabilityKind::Navigate),
+        ("line_ending", CapabilityKind::ReadBuffer),
     ];
     assert_eq!(
         declared[start..start + live.len()],

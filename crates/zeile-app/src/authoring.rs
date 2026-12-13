@@ -18,6 +18,7 @@ use zeile_display::{DiagSeverity, InlineDiagnostic};
 use zeile_plugin_host::authoring::{
     AuthoringReport, MAX_AUTHORING_SOURCE_BYTES, PreviewSession, PreviewStep, check_source,
 };
+use zeile_plugin_host::bridge::{OpenBufferInfo, PaneInfo, WorkspaceLayout};
 use zeile_plugin_host::{HostSnapshot, PluginBrokerPolicy};
 use zeile_protocol::{Action, PluginEvent};
 
@@ -172,6 +173,136 @@ impl Controller {
             return None;
         }
         Some((self.ws.active_buffer_id(), doc.revision()))
+    }
+
+    /// Installing a copy is a separate host gesture. A preview action cannot
+    /// start it, and confirmation is valid only for the draft the user checked.
+    pub(crate) fn prompt_install_copy(&mut self) {
+        use crate::overlay::{OverlayState, PromptAction};
+        let Some(key) = self.plugin_draft() else {
+            return;
+        };
+        if !self.authoring.report(key).is_some_and(|r| r.ok) {
+            self.status(
+                Severity::Warning,
+                "Check the current draft before installing",
+            );
+            return;
+        }
+        let title = self.ws.active_document().unwrap().title();
+        let base = title.strip_suffix(".mr").unwrap_or(&title);
+        let suggestion = if zeile_protocol::is_valid_plugin_name(base) && base.len() <= 60 {
+            if self.plugins.plugin(base).is_some() {
+                format!("my_{base}")
+            } else {
+                base.to_owned()
+            }
+        } else {
+            "my_plugin".into()
+        };
+        self.set_overlay(OverlayState::prompt(
+            PromptAction::InstallCopy(key.0, key.1),
+            "Install a new local plugin",
+            "Name",
+            suggestion,
+        ));
+    }
+
+    pub(crate) fn install_copy(&mut self, key: Snapshot, name: &str) -> Result<(), String> {
+        use std::{fs, io::Write};
+        if self.plugin_draft() != Some(key) || !self.authoring.report(key).is_some_and(|r| r.ok) {
+            return Err("Draft changed. Check it again before installing.".into());
+        }
+        if name.len() > 64 || !zeile_protocol::is_valid_plugin_name(name) {
+            return Err("Use 1 to 64 lowercase letters, digits or underscores".into());
+        }
+        let dir = self
+            .opts
+            .plugin_dir
+            .clone()
+            .ok_or("No plugin directory in this session")?;
+        let path = dir.join(format!("{name}.mr"));
+        // A new name must not inherit permissions left by a removed plugin.
+        if matches!(name, "config" | "editor" | "theme" | "inspector")
+            || self.plugins.is_reserved_builtin(name)
+            || self.plugins.lockfile().get(name).is_some()
+            || self.plugins.plugin(name).is_some()
+            || dir.join(name).symlink_metadata().is_ok()
+            || self.buffer_for_path(&path).is_some()
+        {
+            return Err(format!(
+                "Choose a new plugin name. {name} is already in use."
+            ));
+        }
+        let source = self.ws.active_document().unwrap().text().to_string();
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let mut file =
+            fs::File::create_new(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Err(e) = file
+            .write_all(source.as_bytes())
+            .and_then(|_| file.sync_all())
+        {
+            let _ = fs::remove_file(&path);
+            return Err(e.to_string());
+        }
+        drop(file);
+        self.load_plugin_named(name)?;
+        self.studio_changed();
+        self.open_path(&path)?;
+        self.request_plugin_check(false);
+        self.toast(
+            "info",
+            format!("Installed {name}"),
+            &format!(
+                "Review permissions. Add \"{name}\" to plugins in config.mr to load it at startup."
+            ),
+        );
+        Ok(())
+    }
+
+    /// A handwritten config remains code. Only update an unchanged, generated
+    /// settings file or create one when the user explicitly requests it.
+    pub(crate) fn enable_draft_on_startup(&mut self) {
+        let Some(name) = self.installed_draft() else {
+            return;
+        };
+        let Some(path) = self.config.path() else {
+            return;
+        };
+        let mut next = self.config.config().clone();
+        if next.plugins.contains(&name) {
+            return;
+        }
+        let editing = self
+            .buffer_for_path(path)
+            .and_then(|b| self.text_doc(b))
+            .is_some_and(|doc| doc.is_modified());
+        let unchanged = match std::fs::read_to_string(path) {
+            Ok(source) => source == zeile_protocol::render_config_mr(&next),
+            Err(err) => {
+                err.kind() == std::io::ErrorKind::NotFound && !self.config.has_user_config()
+            }
+        };
+        if editing || !unchanged {
+            self.toast(
+                "info",
+                "Kept your config.mr",
+                &format!("Add \"{name}\" to plugins to load it at startup."),
+            );
+            return;
+        }
+        next.plugins.push(name.clone());
+        if self.commit_config(&next) {
+            self.status(Severity::Info, format!("Zeile will load {name} at startup"));
+        }
+    }
+
+    pub(crate) fn installed_draft(&self) -> Option<String> {
+        let path = self.ws.active_document()?.path()?;
+        let name = path.file_stem()?.to_str()?;
+        let p = self.plugins.plugin(name)?;
+        (p.is_runnable() && !p.builtin && p.source_path.as_deref() == Some(path))
+            .then(|| name.to_owned())
     }
 
     pub(crate) fn new_plugin_example(&mut self) {
@@ -376,6 +507,38 @@ impl Controller {
         snap.buffer_path = "draft.mr".into();
         snap.cursor_line = self.cursor_line(id) as i64;
         snap.buffer_revision = doc.revision().0 as i64;
+        // A picker can preview its real rows without learning any filenames or
+        // IDs from the user's workspace. The draft always occupies pane 1.
+        snap.workspace_json = WorkspaceLayout {
+            active_pane: 1,
+            source_buffer: 1,
+            panes: vec![PaneInfo {
+                id: 1,
+                buffer_id: 1,
+                projection: "code".into(),
+                focused: true,
+            }],
+            buffers: vec![OpenBufferInfo {
+                id: 1,
+                kind: "text".into(),
+                title: snap.buffer_path.clone(),
+                path: snap.buffer_path.clone(),
+                modified: false,
+                visible: true,
+            }],
+        }
+        .to_json();
+        if let Some(pane) = self.pane_showing(id).and_then(|p| self.ws.pane(p)) {
+            let info = crate::plugin_editing::selections_info(
+                BufferId(1),
+                doc.revision(),
+                Some(zeile_core::PaneId(1)),
+                &pane.selections,
+                doc.text(),
+            );
+            snap.cursor_byte = info.ranges[pane.selections.primary_index()].cursor;
+            snap.selections_json = serde_json::to_string(&info).unwrap_or_default();
+        }
         snap
     }
 

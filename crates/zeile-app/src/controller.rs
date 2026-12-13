@@ -712,6 +712,13 @@ impl Controller {
         self.bump();
     }
 
+    fn binding_target(value: &str) -> String {
+        value.strip_prefix("plugin.").map_or_else(
+            || value.to_owned(),
+            |name| format!("open_plugin_buffer:{name}"),
+        )
+    }
+
     /// The config's keybindings as override entries: `plugin.NAME` becomes
     /// `open_plugin_buffer:NAME`. A hand-written `config.mr` is honored entry by entry.
     /// The embedded default config, and a `config.mr` Zeile rendered from it (the Config
@@ -725,18 +732,32 @@ impl Controller {
             .keybindings
             .iter()
             .filter(|(k, v)| user || self.default_bindings.get(*k) != Some(*v))
-            .map(|(k, v)| {
-                let v = v
-                    .strip_prefix("plugin.")
-                    .map_or_else(|| v.clone(), |name| format!("open_plugin_buffer:{name}"));
-                (k.clone(), v)
-            })
+            .map(|(k, v)| (k.clone(), Self::binding_target(v)))
             .collect()
     }
 
     /// Switches to keymap home `preset` with the user's overrides on top.
     pub(crate) fn set_keymap_preset(&mut self, preset: KeymapPreset) {
         let mut km = Keymap::for_preset(preset);
+        // The plugin group lives in Morrow. Keep the rest of each home intact
+        // and apply user overrides last, including explicit no_op bindings.
+        if matches!(
+            preset,
+            KeymapPreset::Helix | KeymapPreset::Neovim | KeymapPreset::Doom
+        ) {
+            let group = self
+                .default_bindings
+                .iter()
+                .filter(|(k, _)| k.starts_with("space i "))
+                .map(|(k, v)| (k.clone(), Self::binding_target(v)))
+                .collect();
+            if let Err(errors) = km.apply_overrides(&group) {
+                self.ws.set_status(
+                    Severity::Error,
+                    format!("Invalid plugin shortcut: {errors:?}"),
+                );
+            }
+        }
         match km.apply_overrides(&self.keybinding_overrides()) {
             Ok(n) => self.keymap_overrides = n,
             Err(errors) => {
@@ -972,6 +993,7 @@ impl Controller {
                 Err(e) => self.status(Severity::Error, format!("plugin {plugin}: {e}")),
             }
         }
+        self.refresh_inspector();
         self.next_prompt();
     }
 
@@ -2868,6 +2890,11 @@ impl EditorHost for Controller {
 
     fn surface_items(&self) -> &[zeile_ui_rune::SurfaceItem] {
         &self.extensions.items
+    }
+
+    fn canvas_export(&self, plugin: &str) -> Option<UiCommand> {
+        (plugin == crate::shell::WRAPPED_PLUGIN)
+            .then_some(UiCommand::RunCommand(CommandId::ExportWrappedPng))
     }
 
     fn sidebar(&self) -> &[SidebarPanel] {

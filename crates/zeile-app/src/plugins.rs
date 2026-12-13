@@ -516,6 +516,10 @@ impl Controller {
             return;
         }
         if let Some(view) = self.render_view(name) {
+            if view.panel.layout == "picker" {
+                self.present_picker(name, &view);
+                return;
+            }
             self.set_sidebar_panel(name, &view);
             self.bump();
         }

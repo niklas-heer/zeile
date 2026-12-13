@@ -195,6 +195,9 @@ impl Controller {
             Presentation::Picker => self.close_overlay(),
             Presentation::Panel => {}
         }
+        if matches!(surface.presentation(), Presentation::Picker) && view.panel.layout == "picker" {
+            return self.present_picker(&plugin, &view);
+        }
         self.leave_zen_for_panel();
         self.set_sidebar_panel(&plugin, &view);
         self.bump();
