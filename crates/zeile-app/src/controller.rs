@@ -2379,23 +2379,41 @@ impl Controller {
         }
     }
 
-    /// Reopens the files of `session` and its active file, and its picked theme and keymap.
+    /// Reopens the files of `session` with their views, its split layout and focused pane
+    /// (or, for sessions without a layout, its active file), and its picked theme and
+    /// keymap. Files that moved or no longer exist are skipped and their panes dropped.
     pub fn restore(&mut self, session: &Session) -> usize {
         self.apply_session_preferences(session);
-        let mut opened = 0;
         let files: Vec<_> = session.existing_files().into_iter().cloned().collect();
+        let mut opened: Vec<(PathBuf, BufferId)> = Vec::new();
         for f in &files {
-            if self.open_path(&f.path).is_ok() {
-                session::set_cursor_line(&mut self.ws, f.cursor_line);
-                opened += 1;
+            if let Ok(id) = self.open_path(&f.path) {
+                session::restore_file_view(&mut self.ws, f);
+                opened.push((f.path.clone(), id));
             }
         }
-        if let Some(active) = &session.active
-            && let Some(f) = files.iter().find(|f| &f.path == active)
+        let focus = session.layout.as_ref().and_then(|layout| {
+            session::restore_layout(&mut self.ws, layout, session.active.as_deref(), |p| {
+                opened
+                    .iter()
+                    .find(|(q, _)| session::same_file(q, p))
+                    .map(|(_, id)| *id)
+            })
+        });
+        if let Some(pane) = focus {
+            if let Some(buffer) = self.ws.pane(pane).map(|p| p.buffer_id) {
+                self.source = Some(buffer);
+            }
+            self.sync();
+            self.refresh_open_plugins();
+            self.bump();
+        } else if let Some(active) = &session.active
+            && let Some(f) = files.iter().find(|f| session::same_file(&f.path, active))
             && self.open_path(&f.path).is_ok()
         {
-            session::set_cursor_line(&mut self.ws, f.cursor_line);
+            session::restore_file_view(&mut self.ws, f);
         }
+        let opened = opened.len();
         self.drop_empty_scratch();
         self.last_session = Some(self.capture_session());
         opened
@@ -2829,6 +2847,13 @@ impl EditorHost for Controller {
     fn visible_lines(&mut self, pane: PaneId, lines: Range<usize>) {
         if let Some(buffer) = self.ws.pane(pane).map(|p| p.buffer_id) {
             self.viewports.insert(buffer, lines);
+        }
+    }
+
+    fn pane_scrolled(&mut self, pane: PaneId, top_line: usize) {
+        // Only the saved scroll changes; nothing on screen depends on it, so no repaint.
+        if let Some(p) = self.ws.pane_mut(pane) {
+            p.scroll_top_line = top_line;
         }
     }
 

@@ -743,12 +743,32 @@ impl SplitTree {
     /// Splits `target`, placing `new_pane` below (`Horizontal`) or to the
     /// right (`Vertical`). Returns false when `target` is not in the tree.
     pub fn split(&mut self, target: PaneId, new_pane: PaneId, axis: SplitAxis) -> bool {
-        fn go(n: &mut SplitNode, target: PaneId, new_pane: PaneId, axis: SplitAxis) -> bool {
+        self.split_with_ratio(target, new_pane, axis, SPLIT_RATIO_DEFAULT)
+    }
+
+    /// Splits `target` like [`SplitTree::split`], giving `target` a `ratio`
+    /// share of the area. The ratio is clamped to
+    /// [`SPLIT_RATIO_MIN`]`..=`[`SPLIT_RATIO_MAX`]; a non-finite one falls
+    /// back to [`SPLIT_RATIO_DEFAULT`].
+    pub fn split_with_ratio(
+        &mut self,
+        target: PaneId,
+        new_pane: PaneId,
+        axis: SplitAxis,
+        ratio: f32,
+    ) -> bool {
+        fn go(
+            n: &mut SplitNode,
+            target: PaneId,
+            new_pane: PaneId,
+            axis: SplitAxis,
+            r: f32,
+        ) -> bool {
             match n {
                 SplitNode::Leaf(p) if *p == target => {
                     *n = SplitNode::Split {
                         axis,
-                        ratio: SPLIT_RATIO_DEFAULT,
+                        ratio: r,
                         first: Box::new(SplitNode::Leaf(target)),
                         second: Box::new(SplitNode::Leaf(new_pane)),
                     };
@@ -756,11 +776,19 @@ impl SplitTree {
                 }
                 SplitNode::Leaf(_) => false,
                 SplitNode::Split { first, second, .. } => {
-                    go(first, target, new_pane, axis) || go(second, target, new_pane, axis)
+                    go(first, target, new_pane, axis, r) || go(second, target, new_pane, axis, r)
                 }
             }
         }
-        go(&mut self.root, target, new_pane, axis)
+        if target == new_pane || self.contains(new_pane) {
+            return false;
+        }
+        let ratio = if ratio.is_finite() {
+            ratio.clamp(MIN_RATIO, MAX_RATIO)
+        } else {
+            SPLIT_RATIO_DEFAULT
+        };
+        go(&mut self.root, target, new_pane, axis, ratio)
     }
 
     /// Splits `target` top/bottom.
@@ -1658,6 +1686,23 @@ impl Workspace {
         self.quit_requested
     }
 
+    /// Splits `target` along `axis` without moving focus, giving `target` a
+    /// `ratio` share (see [`SplitTree::split_with_ratio`]). The new pane shows
+    /// the same buffer with a copy of `target`'s view. Returns the new pane,
+    /// or `None` when `target` is not in the layout. Session restore rebuilds
+    /// saved layouts with it.
+    pub fn split_pane(&mut self, target: PaneId, axis: SplitAxis, ratio: f32) -> Option<PaneId> {
+        let mut pane = self.panes.get(&target)?.clone();
+        let new_id = self.alloc_pane_id();
+        if !self.layout.split_with_ratio(target, new_id, axis, ratio) {
+            return None;
+        }
+        self.maximized_pane = None;
+        pane.id = new_id;
+        self.panes.insert(new_id, pane);
+        Some(new_id)
+    }
+
     pub(crate) fn alloc_pane_id(&mut self) -> PaneId {
         let id = PaneId(self.next_pane_id);
         self.next_pane_id += 1;
@@ -1820,6 +1865,31 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_pane_keeps_focus_and_clamps_the_ratio() {
+        let mut ws = Workspace::new();
+        let first = ws.active_pane_id();
+        let second = ws
+            .split_pane(first, SplitAxis::Vertical, 0.99)
+            .expect("split the only pane");
+        assert_eq!(ws.active_pane_id(), first, "focus stays put");
+        assert_eq!(ws.layout().panes(), vec![first, second]);
+        assert_eq!(
+            ws.pane(second).map(|p| p.buffer_id),
+            Some(ws.active_buffer_id())
+        );
+        assert_eq!(ws.layout().ratio_for(first), Some(SPLIT_RATIO_MAX));
+        let third = ws
+            .split_pane(second, SplitAxis::Horizontal, f32::NAN)
+            .expect("split the new pane");
+        assert_eq!(ws.layout().ratio_for(second), Some(SPLIT_RATIO_DEFAULT));
+        assert_eq!(ws.layout().panes(), vec![first, second, third]);
+        assert!(
+            ws.split_pane(PaneId(99), SplitAxis::Vertical, 0.5)
+                .is_none()
+        );
+    }
 
     #[test]
     fn split_close_and_focus() {

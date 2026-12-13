@@ -149,6 +149,72 @@ fn follow_caret(s: &UiState, tx: &mut Tx) {
     }
 }
 
+/// Connects each code pane's Rune scroll with the pane's `scroll_top_line`, both ways.
+///
+/// The first time a pane is laid out, its saved scroll (from a restored session) is applied
+/// once by landing the row of that line at the top. Later the core's value is never pushed
+/// again, so caret reveals, buffer switches, and the user's own scrolling stay in charge.
+/// After that, every offset the viewport reports is mapped back to the top line and handed to
+/// the host. Both directions apply only to fixed-height rows, where offset and line map
+/// exactly; rich rows with estimated heights are left alone rather than guessed.
+fn sync_pane_scroll(s: &mut UiState, tx: &mut Tx) {
+    let line_h = s.metrics().line_h;
+    let panes: Vec<_> = s
+        .host
+        .workspace()
+        .panes()
+        .map(|p| (p.id, p.scroll_top_line))
+        .collect();
+    let mut reports = Vec::new();
+    for (pane, saved) in panes {
+        // Not laid out yet: an offset now would be measured against nothing.
+        if s.pane_height(pane).is_none() {
+            continue;
+        }
+        let meta = s.pane_meta(pane);
+        if s.mark_scroll_restored(pane) {
+            // A report from before the restore describes the default top, not the user.
+            s.take_scroll(pane);
+            if meta.fixed_height
+                && meta.row_count > 0
+                && saved > 0
+                && let Some(row) = s.row_of_line(pane, saved)
+            {
+                // Drops a caret reveal queued this poll, so it can't nudge the view.
+                tx.stop_scroll(scroll_key(pane));
+                tx.scroll_key_to(row_key(pane, row), 0.0);
+            }
+            continue;
+        }
+        let Some(offset) = s.take_scroll(pane) else {
+            continue;
+        };
+        if !meta.fixed_height || meta.row_count == 0 {
+            continue;
+        }
+        let row = top_row(offset, line_h, meta.row_count);
+        if let Some(line) = s.row_spec(pane, row).map(|r| r.source_line)
+            && line != saved
+        {
+            reports.push((pane, line));
+        }
+    }
+    for (pane, line) in reports {
+        s.host.pane_scrolled(pane, line);
+    }
+}
+
+/// The fixed-height row at the top of a viewport scrolled `offset` points.
+fn top_row(offset: f32, line_h: f32, row_count: usize) -> usize {
+    if !offset.is_finite() || offset <= 0.0 || line_h <= 0.0 {
+        return 0;
+    }
+    // A hair of slack so float error at an exact row top doesn't fall to the row above.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let row = (offset / line_h + 1e-3).floor() as usize;
+    row.min(row_count.saturating_sub(1))
+}
+
 fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     for (pane, lines) in s.take_visible() {
         s.host.visible_lines(pane, lines);
@@ -172,6 +238,7 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     }
     s.now.set(now);
     follow_caret(s, tx);
+    sync_pane_scroll(s, tx);
     follow_canvas_selection(s, tx);
     if s.host.quit_requested() {
         tx.quit();

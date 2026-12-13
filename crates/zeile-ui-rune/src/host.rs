@@ -199,6 +199,14 @@ pub trait EditorHost: std::any::Any {
         let _ = (pane, lines);
     }
 
+    /// `pane` now shows source `top_line` at the top of its viewport, as laid out. Reported
+    /// only for fixed-height (code) rows, where the offset maps to a line exactly, and only
+    /// after the pane's saved scroll was applied. Hosts keep it as the pane's scroll so a
+    /// saved session reopens where the user was.
+    fn pane_scrolled(&mut self, pane: PaneId, top_line: usize) {
+        let _ = (pane, top_line);
+    }
+
     /// Applies a named headless scene (`--scene NAME`).
     fn apply_scene(&mut self, name: &str);
 

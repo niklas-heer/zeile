@@ -493,12 +493,18 @@ fn row_surface(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
             .virtual_row_estimates_version(s.host.version())
     };
     let thumb = s.ruler_thumb(pane_id);
+    // The offset also goes back to the host (see `sync_pane_scroll`), so the pane's saved
+    // scroll follows what is really on screen.
+    let probe = s.scroll_probe(pane_id);
     let viewport = col()
         .key(scroll_key(pane_id))
         .w_full()
         .fill(t.bg)
         .scroll(ScrollSpec::default())
-        .on_scroll_offset(move |at: ScrollPos| follow_scroll(&thumb, &at, at.viewport[1]));
+        .on_scroll_offset(move |at: ScrollPos| {
+            follow_scroll(&thumb, &at, at.viewport[1]);
+            probe.set(Some(at.offset[1]));
+        });
     // Uniform rows get a viewport exactly a whole number of rows tall, so every reveal (and
     // the end of the buffer) rests on a row top and the first visible line is never sliced
     // under the pane header. The leftover sliver below is plain canvas.

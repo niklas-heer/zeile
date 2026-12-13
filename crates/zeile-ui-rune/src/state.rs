@@ -7,7 +7,7 @@
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use rune::Live;
@@ -178,6 +178,10 @@ pub struct UiState {
     pub(crate) pending_since: Cell<Option<f64>>,
     /// Scroll thumbs of the overview rulers.
     ruler_thumbs: RefCell<HashMap<PaneId, RulerThumb>>,
+    /// The vertical offset each pane's row viewport last reported, until the next poll reads it.
+    scroll_probes: RefCell<HashMap<PaneId, Rc<Cell<Option<f32>>>>>,
+    /// Panes whose saved scroll was already applied (once, when first laid out).
+    scroll_restored: RefCell<HashSet<PaneId>>,
     /// Code typography for the frame being built.
     metrics: Cell<CodeMetrics>,
     /// The measured column width: font size bits, mono slot, font epoch, and the advance.
@@ -222,6 +226,8 @@ impl UiState {
             drawer_h: crate::terminal::TERMINAL_DRAWER_H,
             pending_since: Cell::new(None),
             ruler_thumbs: RefCell::new(HashMap::new()),
+            scroll_probes: RefCell::new(HashMap::new()),
+            scroll_restored: RefCell::new(HashSet::new()),
             metrics: Cell::new(CodeMetrics::default()),
             char_w: RefCell::new(None),
             applied_families: RefCell::new((
@@ -305,6 +311,33 @@ impl UiState {
                 height: Live::new(0.0),
             })
             .clone()
+    }
+
+    /// The cell a pane's row viewport writes its vertical scroll offset into.
+    pub(crate) fn scroll_probe(&self, pane: PaneId) -> Rc<Cell<Option<f32>>> {
+        self.scroll_probes
+            .borrow_mut()
+            .entry(pane)
+            .or_default()
+            .clone()
+    }
+
+    /// The vertical offset `pane` reported since the last call, if it scrolled.
+    pub(crate) fn take_scroll(&self, pane: PaneId) -> Option<f32> {
+        self.scroll_probes
+            .borrow()
+            .get(&pane)
+            .and_then(|c| c.take())
+    }
+
+    /// Marks `pane`'s saved scroll as applied; true only the first time.
+    pub(crate) fn mark_scroll_restored(&self, pane: PaneId) -> bool {
+        self.scroll_restored.borrow_mut().insert(pane)
+    }
+
+    /// The row showing source `line` in `pane`'s current projection.
+    pub(crate) fn row_of_line(&self, pane: PaneId, line: usize) -> Option<usize> {
+        self.with_projection(pane, |p| p.source_line_to_row(line))
     }
 
     /// Whether the which-key sheet should show at `now`: a chord is pending and has waited
@@ -709,6 +742,12 @@ impl UiState {
         self.ruler_thumbs
             .borrow_mut()
             .retain(|pane, _| ws.pane(*pane).is_some());
+        self.scroll_probes
+            .borrow_mut()
+            .retain(|pane, _| ws.pane(*pane).is_some());
+        self.scroll_restored
+            .borrow_mut()
+            .retain(|pane| ws.pane(*pane).is_some());
         self.parsed
             .borrow_mut()
             .retain(|id, _| ws.buffer(*id).is_some());
