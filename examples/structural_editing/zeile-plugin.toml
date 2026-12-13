@@ -1,0 +1,7 @@
+name = "structural_editing"
+kind = "plugin"
+version = "0.1.0"
+entry = "src/structural_editing.mr"
+description = "A key layer of motions, text objects, and commands that act on every selection"
+author = "Niklas Heer"
+repository = "https://github.com/niklas-heer/zeile"

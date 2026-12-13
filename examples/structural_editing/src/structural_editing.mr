@@ -1,0 +1,1896 @@
+/// Structural editing: a key layer for moving, selecting, and reshaping every selection.
+///
+/// Enter it with `:plugin-mode structural_editing`. Motions move every cursor at once.
+/// `v` makes them extend the selections instead, and digits give the next command a
+/// count. `+` grows each selection to the next larger piece of structure (word, string,
+/// brackets, line, paragraph) and `-` steps back. `Escape` leaves the mode, and keys the
+/// mode does not bind keep their normal meaning.
+///
+/// Everything here is built from the editing primitives of `editor.mr`. A command reads
+/// the selections once, plans new selections or one batch of edits, and writes once. A
+/// command that cannot finish changes nothing and says why in the status line.
+///
+/// Offsets are UTF-8 bytes. Words follow `editor.byte_kind`: every non-ASCII character
+/// counts as a word character. Brackets are matched by counting, so a bracket inside a
+/// string or a comment counts like any other.
+import editor
+
+/// Selections one command handles, which bounds the fuel of a run.
+const MAX_RANGES = 128
+/// Selections a text object handles. Objects read more per selection than other commands.
+const MAX_OBJECT_RANGES = 64
+/// Motion steps (count times selections) one command may take.
+const MAX_STEPS = 320
+/// Largest count the digit keys build.
+const MAX_COUNT = 99
+/// Lines one selection may read while it is trimmed or copied.
+const SCAN_LINES = 400
+/// Lines one command may read while it matches brackets, shared by its selections.
+/// Matching looks at every byte, so this is the costly budget.
+const PAIR_LINES = 200
+/// Lines one command may read while it looks for blank lines, shared the same way.
+const NEAR_LINES = 4000
+/// Lines searched for other occurrences of the primary selection.
+const FIND_LINES = 2000
+/// Bytes of selected text an occurrence search accepts.
+const MAX_NEEDLE = 256
+/// Bytes of selected text `edit.rotate` may move.
+const MAX_TEXT_BYTES = 32768
+/// Selection sets `select.shrink` can step back through.
+const MAX_HISTORY = 16
+
+/// Selections to return to on `select.shrink`.
+record Frame {
+    ranges: List<editor.SelectionSpec>,
+    primary: Int,
+}
+
+/// `history` belongs to `buffer_id` at `revision` and is dropped when either changes.
+record State {
+    extend: Bool = false,
+    count: Int = 0,
+    status: String = "",
+    last: String = "",
+    buffer_id: Int = -1,
+    revision: Int = -1,
+    history: List<Frame> = [],
+}
+
+/// A finished command. Without `edits` it only replaces the selections.
+record Plan {
+    edits: List<editor.TextEdit> = [],
+    selections: List<editor.SelectionSpec>,
+    primary: Int,
+    done: String = "",
+}
+
+/// A cursor position inside its line: `rel` counts bytes from the line start.
+record Place {
+    line: editor.TextLine,
+    bytes: List<Int>,
+    rel: Int,
+}
+
+/// Lines one selection, or one motion step, may read: `pair` for bracket matching and
+/// `lines` for blank-line scans.
+record Reach {
+    pair: Int,
+    lines: Int,
+}
+
+/// Whole lines that move together.
+record Block {
+    first: Int,
+    last: Int,
+}
+
+record Command {
+    name: String,
+    label: String,
+    key: String,
+    group: String,
+}
+
+pure fn commands() -> List<Command> {
+    [
+        Command(name: "move.left", label: "Move left", key: "h", group: "Move"),
+        Command(name: "move.right", label: "Move right", key: "l", group: "Move"),
+        Command(name: "move.down", label: "Move down", key: "j", group: "Move"),
+        Command(name: "move.up", label: "Move up", key: "k", group: "Move"),
+        Command(name: "move.word", label: "Next word start", key: "w", group: "Move"),
+        Command(name: "move.word_back", label: "Previous word start", key: "b", group: "Move"),
+        Command(name: "move.word_end", label: "Next word end", key: "e", group: "Move"),
+        Command(name: "move.big_word", label: "Next WORD start", key: "W", group: "Move"),
+        Command(name: "move.big_word_back", label: "Previous WORD start", key: "B", group: "Move"),
+        Command(name: "move.big_word_end", label: "Next WORD end", key: "E", group: "Move"),
+        Command(name: "move.line_start", label: "First non-blank, then line start", key: "H", group: "Move"),
+        Command(name: "move.line_end", label: "Line end", key: "L", group: "Move"),
+        Command(name: "move.paragraph", label: "Next paragraph", key: "}", group: "Move"),
+        Command(name: "move.paragraph_back", label: "Paragraph start", key: "{", group: "Move"),
+        Command(name: "extend.toggle", label: "Toggle extending motions", key: "v", group: "Move"),
+        Command(name: "select.word", label: "Select word", key: "s", group: "Select"),
+        Command(name: "select.quote", label: "Select inside quotes, then with them", key: "q", group: "Select"),
+        Command(name: "select.pair", label: "Select inside brackets, then with them", key: "(", group: "Select"),
+        Command(name: "select.lines", label: "Select whole lines, then one more", key: "X", group: "Select"),
+        Command(name: "select.paragraph", label: "Select paragraph", key: "A-p", group: "Select"),
+        Command(name: "select.grow", label: "Grow to the next structure", key: "+", group: "Select"),
+        Command(name: "select.shrink", label: "Undo the last grow", key: "-", group: "Select"),
+        Command(name: "sel.next_match", label: "Add the next occurrence", key: "n", group: "Selections"),
+        Command(name: "sel.all_matches", label: "Select every occurrence", key: "*", group: "Selections"),
+        Command(name: "sel.collapse", label: "Collapse to cursors", key: ";", group: "Selections"),
+        Command(name: "sel.keep_primary", label: "Keep only the primary", key: ",", group: "Selections"),
+        Command(name: "sel.flip", label: "Flip cursor and anchor", key: "o", group: "Selections"),
+        Command(name: "sel.trim", label: "Trim whitespace", key: "_", group: "Selections"),
+        Command(name: "sel.split_lines", label: "Split into lines", key: "|", group: "Selections"),
+        Command(name: "sel.rotate_primary", label: "Make the next selection primary", key: ")", group: "Selections"),
+        Command(name: "edit.move_down", label: "Move lines down", key: "A-j", group: "Edit"),
+        Command(name: "edit.move_up", label: "Move lines up", key: "A-k", group: "Edit"),
+        Command(name: "edit.rotate", label: "Rotate text between selections", key: "R", group: "Edit"),
+        Command(name: "edit.number", label: "Number the selections", key: "#", group: "Edit"),
+    ]
+}
+
+pure fn groups() -> List<String> {
+    ["Move", "Select", "Selections", "Edit"]
+}
+
+/// The digit keys build a count. They are mode keys only, so they stay out of the palette.
+pub pure fn extensions() -> editor.Extensions {
+    let mut labels: Map<String, String> = [:]
+    let mut keys: Map<String, String> = [:]
+    for c in commands() {
+        labels.insert(c.name, c.label)
+        keys.insert(c.key, c.name)
+    }
+    for d in 0..=9 {
+        keys.insert(d.to_string(), "count." + d.to_string())
+    }
+    editor.Extensions(
+        commands: labels,
+        hooks: ["mode": "state.reset"],
+        mode: "Structural",
+        mode_keys: keys,
+        live: true,
+    )
+}
+
+pure fn encode(st: State) -> editor.StateEnvelope {
+    editor.StateEnvelope(version: 1, json: st.to_json())
+}
+
+pure fn decode(env: editor.StateEnvelope) -> State {
+    let parsed: Result<State, String> = env.json.parse_json()
+    match parsed {
+        Ok(st) => st,
+        Err(_) => State(),
+    }
+}
+
+pub pure fn init() -> editor.StateEnvelope ensures result.version == 1 {
+    encode(State())
+}
+
+pure fn count_of(n: Int, noun: String) -> String {
+    n.to_string() + " " + noun + (if n == 1 { "" } else { "s" })
+}
+
+pure fn range(start: Int, end: Int) -> editor.ByteRange {
+    editor.ByteRange(start, end)
+}
+
+/// Split the command's read budgets between `units` selections or motion steps.
+pure fn reach_for(units: Int) -> Reach {
+    let n = units.max(1)
+    Reach(pair: (PAIR_LINES / n).max(2), lines: (NEAR_LINES / n).max(8))
+}
+
+pure fn all_specs(info: editor.SelectionsInfo) -> List<editor.SelectionSpec> {
+    info.ranges.map(|r| editor.spec_of(r))
+}
+
+// ---------------------------------------------------------------------------------------
+// Lines
+// ---------------------------------------------------------------------------------------
+
+fn place(at: Int) -> Option<Place> uses [editor.line_count, editor.line_start_byte, editor.line_text] {
+    let line = editor.text_line_at(at)?
+    let rel = (at - line.start).max(0).min(line.text.byte_len())
+    Some(Place(line, bytes: line.text.bytes(), rel))
+}
+
+/// Offset of the last character of a line, where a cursor rests at the line end.
+pure fn last_char(bytes: List<Int>) -> Int {
+    editor.char_start(bytes, bytes.len())
+}
+
+fn blank(index: Int) -> Bool uses [editor.line_text] {
+    if index < 0 {
+        return true
+    }
+    match editor.line_text(index) {
+        Some(text) => text.trim().is_empty(),
+        None => true,
+    }
+}
+
+/// The nearest line with text after `index` (`dir` 1) or before it (`dir` -1), within
+/// `limit` lines.
+fn content_line(index: Int, dir: Int, limit: Int) -> Option<editor.TextLine> uses [
+    editor.line_start_byte, editor.line_text,
+] {
+    let mut i = index + dir
+    let mut steps = 0
+    while i >= 0 && steps < limit {
+        let line = editor.text_line(i)?
+        if !line.text.trim().is_empty() {
+            return Some(line)
+        }
+        i = i + dir
+        steps = steps + 1
+    }
+    None
+}
+
+/// Byte after line `index` and its line break: the start of the next line, or the end of
+/// the buffer.
+fn line_stop(index: Int) -> Option<Int> uses [editor.line_start_byte, editor.line_text] {
+    let next = editor.line_start_byte(index + 1)
+    if next >= 0 {
+        return Some(next)
+    }
+    let line = editor.text_line(index)?
+    Some(line.end)
+}
+
+// ---------------------------------------------------------------------------------------
+// Motions: each takes the cursor byte and answers where it goes
+// ---------------------------------------------------------------------------------------
+
+fn word_forward(at: Int, big: Bool, limit: Int) -> Int uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    let Some(p) = place(at) else {
+        return at
+    }
+    let next = editor.next_word_start(p.bytes, p.rel, big)
+    if next < p.bytes.len() {
+        return p.line.start + next
+    }
+    match content_line(p.line.index, 1, limit) {
+        Some(line) => line.start + editor.first_non_blank(line.text.bytes()),
+        None => p.line.start + last_char(p.bytes),
+    }
+}
+
+fn word_back(at: Int, big: Bool, limit: Int) -> Int uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    let Some(p) = place(at) else {
+        return at
+    }
+    let prev = editor.prev_word_start(p.bytes, p.rel, big)
+    if prev >= 0 {
+        return p.line.start + prev
+    }
+    match content_line(p.line.index, -1, limit) {
+        Some(line) => {
+            let bytes = line.text.bytes()
+            line.start + editor.prev_word_start(bytes, bytes.len(), big).max(0)
+        },
+        None => p.line.start,
+    }
+}
+
+fn word_end(at: Int, big: Bool, limit: Int) -> Int uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    let Some(p) = place(at) else {
+        return at
+    }
+    let end = editor.next_word_end(p.bytes, p.rel, big)
+    if end >= 0 {
+        return p.line.start + editor.char_start(p.bytes, end)
+    }
+    match content_line(p.line.index, 1, limit) {
+        Some(line) => {
+            let bytes = line.text.bytes()
+            let word = editor.word_at(bytes, editor.first_non_blank(bytes), big)
+            line.start + editor.char_start(bytes, word.end)
+        },
+        None => at,
+    }
+}
+
+/// The first non-blank character. From there, or on a blank line, the line start.
+fn line_start(at: Int) -> Int uses [editor.line_count, editor.line_start_byte, editor.line_text] {
+    let Some(p) = place(at) else {
+        return at
+    }
+    let first = editor.first_non_blank(p.bytes)
+    if p.rel == first || first == p.bytes.len() {
+        p.line.start
+    } else {
+        p.line.start + first
+    }
+}
+
+fn line_end(at: Int) -> Int uses [editor.line_count, editor.line_start_byte, editor.line_text] {
+    let Some(p) = place(at) else {
+        return at
+    }
+    p.line.start + last_char(p.bytes)
+}
+
+/// The first line of the next paragraph, or the last line of the buffer. The cursor
+/// stays when that is more than `limit` lines away.
+fn paragraph_forward(at: Int, limit: Int) -> Int uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    let total = editor.line_count()
+    let mut i = editor.line_index_at(at)
+    let mut gap = blank(i)
+    let mut steps = 0
+    while i + 1 < total {
+        if steps >= limit {
+            return at
+        }
+        i = i + 1
+        steps = steps + 1
+        if blank(i) {
+            gap = true
+        } else if gap {
+            break
+        }
+    }
+    editor.line_start_byte(i).max(0)
+}
+
+/// The first line of this paragraph. From there, the first line of the one before. The
+/// cursor stays when that is more than `limit` lines away.
+fn paragraph_back(at: Int, limit: Int) -> Int uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    let mut i = editor.line_index_at(at)
+    let mut steps = 0
+    if i > 0 && (blank(i) || (blank(i - 1) && editor.line_start_byte(i) == at)) {
+        i = i - 1
+        while i > 0 && blank(i) && steps < limit {
+            i = i - 1
+            steps = steps + 1
+        }
+    }
+    while i > 0 && !blank(i - 1) && steps < limit {
+        i = i - 1
+        steps = steps + 1
+    }
+    if steps >= limit {
+        return at
+    }
+    editor.line_start_byte(i).max(0)
+}
+
+/// Move `delta` lines and keep the column, counted in characters.
+fn vertical(at: Int, delta: Int) -> Int uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    let Some(p) = place(at) else {
+        return at
+    }
+    let target = (p.line.index + delta).min(editor.line_count() - 1).max(0)
+    if target == p.line.index {
+        return at
+    }
+    let Some(line) = editor.text_line(target) else {
+        return at
+    }
+    let column = match p.line.text.slice(0, p.rel) {
+        Some(before) => before.char_len(),
+        None => 0,
+    }
+    let bytes = line.text.bytes()
+    let last = last_char(bytes)
+    let mut i = 0
+    let mut c = 0
+    while c < column && i < last {
+        i = editor.char_end(bytes, i)
+        c = c + 1
+    }
+    line.start + i
+}
+
+fn step(name: String, at: Int, limit: Int) -> Int uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    match name {
+        "move.left" => editor.char_before(at),
+        "move.right" => editor.char_after(at),
+        "move.word" => word_forward(at, false, limit),
+        "move.word_back" => word_back(at, false, limit),
+        "move.word_end" => word_end(at, false, limit),
+        "move.big_word" => word_forward(at, true, limit),
+        "move.big_word_back" => word_back(at, true, limit),
+        "move.big_word_end" => word_end(at, true, limit),
+        "move.line_start" => line_start(at),
+        "move.line_end" => line_end(at),
+        "move.paragraph" => paragraph_forward(at, limit),
+        "move.paragraph_back" => paragraph_back(at, limit),
+        _ => at,
+    }
+}
+
+fn target_of(name: String, at: Int, count: Int, limit: Int) -> Int uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    if name == "move.down" {
+        return vertical(at, count)
+    }
+    if name == "move.up" {
+        return vertical(at, 0 - count)
+    }
+    let mut pos = at
+    let mut done = 0
+    while done < count {
+        let next = step(name, pos, limit)
+        if next == pos {
+            break
+        }
+        pos = next
+        done = done + 1
+    }
+    pos
+}
+
+/// Move every cursor. With `extend` each selection keeps its anchor. Cursors that meet
+/// merge when the host applies them.
+fn move_all(name: String, info: editor.SelectionsInfo, extend: Bool, count: Int) -> Result<Plan, String> uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    if count * info.ranges.len() > MAX_STEPS {
+        return Err("Too many steps for one command: use a smaller count or fewer selections")
+    }
+    let limit = reach_for(count * info.ranges.len()).lines
+    let mut out: List<editor.SelectionSpec> = []
+    for r in info.ranges {
+        out.push(editor.put_cursor(r, target_of(name, r.cursor, count, limit), extend))
+    }
+    Ok(Plan(selections: out, primary: info.primary))
+}
+
+// ---------------------------------------------------------------------------------------
+// Text objects: each answers the bytes to select around one selection
+// ---------------------------------------------------------------------------------------
+
+fn word_object(r: editor.SelectionInfo) -> Option<editor.ByteRange> uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    let p = place(r.cursor)?
+    let word = editor.word_at(p.bytes, p.rel, false)
+    if word.end == word.start {
+        return None
+    }
+    Some(range(p.line.start + word.start, p.line.start + word.end))
+}
+
+/// The innermost string on the cursor's line with its quotes, for `"`, `'`, and a backtick.
+fn quote_around(r: editor.SelectionInfo) -> Option<editor.ByteRange> uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    let p = place(r.start)?
+    if r.end > p.line.end {
+        return None
+    }
+    let caret = editor.is_caret(r)
+    let start = (if caret { r.cursor } else { r.start }) - p.line.start
+    let end = (if caret { r.cursor } else { r.end }) - p.line.start
+    let mut best: Option<editor.ByteRange> = None
+    for mark in ["\"", "'", "`"] {
+        if !p.line.text.contains(mark) {
+            continue
+        }
+        let quote = mark.bytes()[0]
+        let mut found = editor.enclosing_quote(p.bytes, start, end, quote)
+        if found.is_none() && caret && start < p.bytes.len() && p.bytes[start] == quote {
+            // The cursor sits on a quote: look from just inside it.
+            found = editor.enclosing_quote(p.bytes, start + 1, start + 1, quote)
+        }
+        if let Some(q) = found {
+            let wider = match best {
+                Some(b) => q.end - q.start >= b.end - b.start,
+                None => false,
+            }
+            if !wider {
+                best = Some(range(p.line.start + q.start, p.line.start + q.end))
+            }
+        }
+    }
+    best
+}
+
+/// The innermost bracket pair with its brackets. A cursor on an opening bracket takes
+/// that bracket's pair.
+fn pair_around(r: editor.SelectionInfo, budget: Int) -> Option<editor.ByteRange> uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    if !editor.is_caret(r) {
+        return editor.enclosing_pair(r.start, r.end, budget)
+    }
+    let p = place(r.cursor)?
+    let mut at = r.cursor
+    if p.rel < p.bytes.len() {
+        let b = p.bytes[p.rel]
+        if b == b'(' || b == b'[' || b == b'{' {
+            at = at + 1
+        }
+    }
+    editor.enclosing_pair(at, at, budget)
+}
+
+/// The inside of `around`. A selection that already is the inside, or an empty inside,
+/// takes the delimiters too.
+pure fn inside_first(r: editor.SelectionInfo, around: editor.ByteRange) -> editor.ByteRange {
+    let inner = range(around.start + 1, around.end - 1)
+    if inner.end <= inner.start || (r.start == inner.start && r.end == inner.end) {
+        around
+    } else {
+        inner
+    }
+}
+
+/// The whole lines of `r` with their line breaks, plus `more` lines below.
+fn lines_object(r: editor.SelectionInfo, more: Int) -> Option<editor.ByteRange> uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    let rows = editor.selected_lines(r)
+    let start = editor.line_start_byte(rows.first)
+    if start < 0 {
+        return None
+    }
+    let last = (rows.last + more).min(editor.line_count() - 1)
+    let stop = line_stop(last)?
+    Some(range(start, stop))
+}
+
+/// The run of lines around the cursor that are all blank or all not blank. `None` when
+/// the run is longer than `limit` lines, so a paragraph is never cut short.
+fn paragraph_object(r: editor.SelectionInfo, limit: Int) -> Option<editor.ByteRange> uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    let total = editor.line_count()
+    let index = editor.line_index_at(r.cursor)
+    let kind = blank(index)
+    let mut first = index
+    let mut last = index
+    let mut steps = 0
+    while first > 0 && blank(first - 1) == kind && steps < limit {
+        first = first - 1
+        steps = steps + 1
+    }
+    while last + 1 < total && blank(last + 1) == kind && steps < limit {
+        last = last + 1
+        steps = steps + 1
+    }
+    if steps >= limit {
+        return None
+    }
+    let start = editor.line_start_byte(first)
+    if start < 0 {
+        return None
+    }
+    let stop = line_stop(last)?
+    Some(range(start, stop))
+}
+
+/// `candidate` when it holds `r`, is larger than it, and is smaller than `best`.
+pure fn tighter(
+    best: Option<editor.ByteRange>,
+    candidate: Option<editor.ByteRange>,
+    r: editor.SelectionInfo,
+) -> Option<editor.ByteRange> {
+    let Some(c) = candidate else {
+        return best
+    }
+    if c.start > r.start || c.end < r.end || c.end - c.start <= r.end - r.start {
+        return best
+    }
+    match best {
+        Some(b) => if c.end - c.start < b.end - b.start { Some(c) } else { best },
+        None => Some(c),
+    }
+}
+
+/// The smallest piece of structure that holds `r` and is larger than it: a word, the
+/// inside of a string or bracket pair, the pair itself, the line's text, whole lines, or
+/// the paragraph.
+fn grow_object(r: editor.SelectionInfo, reach: Reach) -> Option<editor.ByteRange> uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    let mut best: Option<editor.ByteRange> = None
+    if let Some(p) = place(r.start) {
+        if r.end <= p.line.end {
+            let word = editor.word_at(p.bytes, p.rel, false)
+            best = tighter(best, Some(range(p.line.start + word.start, p.line.start + word.end)), r)
+            let text = range(p.line.start + editor.first_non_blank(p.bytes), p.line.end)
+            best = tighter(best, Some(text), r)
+        }
+    }
+    for around in [quote_around(r), pair_around(r, reach.pair)] {
+        if let Some(a) = around {
+            best = tighter(best, Some(range(a.start + 1, a.end - 1)), r)
+            best = tighter(best, Some(a), r)
+        }
+    }
+    best = tighter(best, lines_object(r, 0), r)
+    tighter(best, paragraph_object(r, reach.lines), r)
+}
+
+fn object_of(name: String, r: editor.SelectionInfo, count: Int, reach: Reach) -> Option<editor.ByteRange> uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    match name {
+        "select.word" => word_object(r),
+        "select.quote" => quote_around(r).map(|a| inside_first(r, a)),
+        "select.pair" => pair_around(r, reach.pair).map(|a| inside_first(r, a)),
+        "select.lines" => {
+            let whole = lines_object(r, 0)?
+            if whole.start == r.start && whole.end == r.end {
+                lines_object(r, count)
+            } else {
+                lines_object(r, count - 1)
+            }
+        },
+        "select.paragraph" => paragraph_object(r, reach.lines),
+        _ => grow_object(r, reach),
+    }
+}
+
+/// Select an object around every selection. A selection with no such object stays as it
+/// is. When none has one, nothing is written.
+fn select_objects(name: String, info: editor.SelectionsInfo, count: Int) -> Result<Plan, String> uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    if info.ranges.len() > MAX_OBJECT_RANGES {
+        return Err("Selecting structure handles up to " + MAX_OBJECT_RANGES.to_string() + " selections")
+    }
+    let reach = reach_for(info.ranges.len())
+    let mut out: List<editor.SelectionSpec> = []
+    let mut changed = 0
+    for r in info.ranges {
+        match object_of(name, r, count, reach) {
+            Some(o) => {
+                if o.start != r.start || o.end != r.end {
+                    changed = changed + 1
+                }
+                out.push(editor.forward(o.start, o.end))
+            },
+            None => out.push(editor.spec_of(r)),
+        }
+    }
+    if changed == 0 {
+        return Err(match name {
+            "select.quote" => "No quotes around the selection on this line",
+            "select.pair" => "No brackets around the selection within reach",
+            "select.paragraph" => "The paragraph is too long to select: use fewer selections",
+            "select.grow" => "Nothing larger to select",
+            _ => "Nothing to select here",
+        })
+    }
+    Ok(Plan(selections: out, primary: info.primary))
+}
+
+// ---------------------------------------------------------------------------------------
+// Selection commands
+// ---------------------------------------------------------------------------------------
+
+/// The primary selection's text, which must sit inside one line.
+fn needle_of(r: editor.SelectionInfo) -> Result<String, String> uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    let Some(line) = editor.text_line_at(r.start) else {
+        return Err("Selection is out of range")
+    }
+    if r.end > line.end || r.end <= r.start {
+        return Err("Select text inside one line to find its occurrences")
+    }
+    if r.end - r.start > MAX_NEEDLE {
+        return Err("Select less text to find its occurrences")
+    }
+    match line.text.slice(r.start - line.start, r.end - line.start) {
+        Some(text) => Ok(text),
+        None => Err("A selection ends inside a character"),
+    }
+}
+
+/// Start bytes of `needle` in one line at or after `from`, never overlapping.
+pure fn matches_in(line: editor.TextLine, needle: String, from: Int) -> List<Int> {
+    let mut out: List<Int> = []
+    let mut pos = from
+    let size = line.text.byte_len()
+    while pos < size {
+        let Some(rest) = line.text.slice(pos, size) else {
+            break
+        }
+        let Some(hit) = rest.find(needle) else {
+            break
+        }
+        out.push(line.start + pos + hit)
+        pos = pos + hit + needle.byte_len()
+    }
+    out
+}
+
+/// A cursor first selects its word. A selection adds its next occurrence, wrapping at
+/// the end of the buffer, and that occurrence becomes the primary.
+fn next_match(info: editor.SelectionsInfo) -> Result<Plan, String> uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    let primary = info.ranges[info.primary.min(info.ranges.len() - 1).max(0)]
+    let mut out = all_specs(info)
+    if editor.is_caret(primary) {
+        let Some(word) = word_object(primary) else {
+            return Err("No word under the cursor")
+        }
+        out.set(info.primary, editor.forward(word.start, word.end))
+        return Ok(Plan(selections: out, primary: info.primary))
+    }
+    if info.ranges.len() >= MAX_RANGES {
+        return Err("Too many selections to add another")
+    }
+    let needle = needle_of(primary)?
+    let total = editor.line_count()
+    let first = editor.line_index_at(primary.end)
+    let mut k = 0
+    while k <= total && k < FIND_LINES {
+        let Some(line) = editor.text_line((first + k) % total) else {
+            break
+        }
+        let from = if k == 0 { (primary.end - line.start).min(line.text.byte_len()) } else { 0 }
+        for at in matches_in(line, needle, from) {
+            if !info.ranges.any(|r| r.start == at) {
+                out.push(editor.forward(at, at + needle.byte_len()))
+                return Ok(Plan(selections: out, primary: out.len() - 1, done: count_of(out.len(), "selection")))
+            }
+        }
+        k = k + 1
+    }
+    Err("No other occurrence of the selection")
+}
+
+/// Select every occurrence of the primary selection, or of the word under a cursor.
+fn all_matches(info: editor.SelectionsInfo) -> Result<Plan, String> uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    let mut primary = info.ranges[info.primary.min(info.ranges.len() - 1).max(0)]
+    if editor.is_caret(primary) {
+        let Some(word) = word_object(primary) else {
+            return Err("No word under the cursor")
+        }
+        primary = editor.SelectionInfo(..primary, anchor: word.start, head: word.end, start: word.start, end: word.end)
+    }
+    let needle = needle_of(primary)?
+    let total = editor.line_count().min(FIND_LINES)
+    let mut out: List<editor.SelectionSpec> = []
+    let mut index = 0
+    for i in 0..total {
+        let Some(line) = editor.text_line(i) else {
+            break
+        }
+        for at in matches_in(line, needle, 0) {
+            if out.len() >= MAX_RANGES {
+                return Err("More than " + MAX_RANGES.to_string() + " occurrences: select a longer text")
+            }
+            if at == primary.start {
+                index = out.len()
+            }
+            out.push(editor.forward(at, at + needle.byte_len()))
+        }
+    }
+    if out.is_empty() {
+        return Err("No occurrence of the selection")
+    }
+    Ok(Plan(selections: out, primary: index, done: count_of(out.len(), "occurrence")))
+}
+
+/// `r` without the whitespace and line breaks at either end, or `None` when nothing else
+/// is selected.
+fn trimmed(r: editor.SelectionInfo) -> Option<editor.ByteRange> uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    let mut lo = r.start
+    let mut hi = r.end
+    let mut steps = 0
+    while lo < hi && steps < SCAN_LINES {
+        let line = editor.text_line_at(lo)?
+        steps = steps + 1
+        if lo < line.end {
+            let kept = editor.trim_range(line.text.bytes(), lo - line.start, hi.min(line.end) - line.start)
+            if kept.end > kept.start {
+                lo = line.start + kept.start
+                break
+            }
+        }
+        let next = editor.line_start_byte(line.index + 1)
+        if next < 0 || next >= hi {
+            return None
+        }
+        lo = next
+    }
+    steps = 0
+    while hi > lo && steps < SCAN_LINES {
+        let line = editor.text_line_at(hi)?
+        steps = steps + 1
+        if hi <= line.start {
+            hi = editor.char_before(hi)
+        } else if hi > line.end {
+            hi = line.end
+        } else {
+            let kept = editor.trim_range(line.text.bytes(), lo.max(line.start) - line.start, hi - line.start)
+            if kept.end > kept.start {
+                hi = line.start + kept.end
+                break
+            }
+            hi = line.start
+        }
+    }
+    if hi > lo { Some(range(lo, hi)) } else { None }
+}
+
+/// Trim every selection. Selections of only whitespace are dropped, unless that would
+/// leave none.
+fn trim_all(info: editor.SelectionsInfo) -> Result<Plan, String> uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    let mut out: List<editor.SelectionSpec> = []
+    let mut primary = 0
+    let mut changed = false
+    for i, r in info.ranges {
+        match trimmed(r) {
+            Some(t) => {
+                if i == info.primary {
+                    primary = out.len()
+                }
+                if t.start != r.start || t.end != r.end {
+                    changed = true
+                }
+                out.push(editor.redirected(r, t.start, t.end))
+            },
+            None => {
+                changed = true
+            },
+        }
+    }
+    if out.is_empty() || !changed {
+        return Err("No whitespace to trim at the ends of the selections")
+    }
+    Ok(Plan(selections: out, primary: primary))
+}
+
+/// Turn each selection that spans lines into one selection per line, without line breaks.
+fn split_lines(info: editor.SelectionsInfo) -> Result<Plan, String> uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    let mut out: List<editor.SelectionSpec> = []
+    let mut primary = 0
+    let mut split = 0
+    for i, r in info.ranges {
+        if i == info.primary {
+            primary = out.len()
+        }
+        let rows = editor.selected_lines(r)
+        if rows.last == rows.first {
+            out.push(editor.spec_of(r))
+            continue
+        }
+        split = split + 1
+        for index in rows.first..=rows.last {
+            let Some(line) = editor.text_line(index) else {
+                return Err("Selection is out of range")
+            }
+            let start = r.start.max(line.start)
+            let end = r.end.min(line.end)
+            if end > start {
+                if out.len() >= editor.MAX_SELECTIONS {
+                    return Err("Too many lines to split into selections")
+                }
+                out.push(editor.forward(start, end))
+            }
+        }
+    }
+    if split == 0 || out.is_empty() {
+        return Err("No selection spans more than one line")
+    }
+    Ok(Plan(selections: out, primary: primary.min(out.len() - 1), done: count_of(out.len(), "selection")))
+}
+
+// ---------------------------------------------------------------------------------------
+// Edits
+// ---------------------------------------------------------------------------------------
+
+/// Runs of selected lines. Selections on the same or on adjacent lines form one run.
+fn blocks_of(info: editor.SelectionsInfo) -> List<Block> uses [editor.line_count, editor.line_start_byte] {
+    let mut blocks: List<Block> = []
+    for r in info.ranges {
+        let rows = editor.selected_lines(r)
+        let n = blocks.len()
+        if n > 0 && rows.first <= blocks[n - 1].last + 1 {
+            blocks.set(n - 1, Block(first: blocks[n - 1].first, last: rows.last.max(blocks[n - 1].last)))
+        } else {
+            blocks.push(Block(first: rows.first, last: rows.last))
+        }
+    }
+    blocks
+}
+
+/// Move each run of selected lines one line down, or up when `down` is false. The line
+/// on the far side jumps over the run and every line keeps its own line break position.
+/// A run already at the edge of the buffer stays.
+fn move_lines(info: editor.SelectionsInfo, down: Bool) -> Result<Plan, String> uses [
+    editor.line_count, editor.line_ending, editor.line_start_byte, editor.line_text,
+] {
+    let total = editor.line_count()
+    let blocks = blocks_of(info)
+    let mut edits: List<editor.TextEdit> = []
+    let mut shifts: List<Int> = []
+    let mut lines = 0
+    for b in blocks {
+        lines = lines + b.last - b.first + 1
+        if (down && b.last + 1 >= total) || (!down && b.first == 0) {
+            shifts.push(0)
+            continue
+        }
+        let Some(first) = editor.text_line(b.first) else {
+            return Err("Selection is out of range")
+        }
+        let Some(last) = editor.text_line(b.last) else {
+            return Err("Selection is out of range")
+        }
+        if down {
+            let Some(below) = editor.text_line(b.last + 1) else {
+                return Err("Selection is out of range")
+            }
+            let ending = editor.line_break(last)?
+            edits = editor.push_edit(edits, editor.insertion(first.start, below.text + ending))
+            edits = editor.push_edit(edits, editor.deletion(last.end, below.end))
+            shifts.push(below.text.byte_len() + ending.byte_len())
+        } else {
+            let Some(above) = editor.text_line(b.first - 1) else {
+                return Err("Selection is out of range")
+            }
+            let ending = editor.line_break(above)?
+            edits = editor.push_edit(edits, editor.deletion(above.start, first.start))
+            edits = editor.push_edit(edits, editor.insertion(last.end, ending + above.text))
+            shifts.push(above.start - first.start)
+        }
+    }
+    if edits.is_empty() {
+        return Err(if down { "The selected lines are already at the bottom" } else { "The selected lines are already at the top" })
+    }
+    let mut after: List<editor.SelectionSpec> = []
+    let mut block = 0
+    for r in info.ranges {
+        let row = editor.line_index_at(r.start)
+        while block + 1 < blocks.len() && row > blocks[block].last {
+            block = block + 1
+        }
+        after.push(editor.SelectionSpec(anchor: r.anchor + shifts[block], head: r.head + shifts[block]))
+    }
+    Ok(Plan(
+        edits: edits,
+        selections: after,
+        primary: info.primary,
+        done: "Moved " + count_of(lines, "line") + (if down { " down" } else { " up" }),
+    ))
+}
+
+/// The buffer text in `[start, end)`, with exact line breaks.
+fn text_of(start: Int, end: Int) -> Result<String, String> uses [
+    editor.line_count, editor.line_ending, editor.line_start_byte, editor.line_text,
+] {
+    let mut out = ""
+    let mut index = editor.line_index_at(start)
+    let mut steps = 0
+    while steps < SCAN_LINES {
+        let Some(line) = editor.text_line(index) else {
+            return Err("Selection is out of range")
+        }
+        if start > line.end {
+            return Err("A selection starts inside a line break")
+        }
+        let lo = start.max(line.start)
+        let hi = end.min(line.end)
+        if hi > lo {
+            let Some(piece) = line.text.slice(lo - line.start, hi - line.start) else {
+                return Err("A selection ends inside a character")
+            }
+            out = out + piece
+        }
+        if end <= line.end {
+            return Ok(out)
+        }
+        let ending = editor.line_break(line)?
+        if ending.is_empty() {
+            return Ok(out)
+        }
+        if end < line.end + ending.byte_len() {
+            return Err("A selection ends inside a line break")
+        }
+        out = out + ending
+        index = index + 1
+        steps = steps + 1
+    }
+    Err("Selections span more than " + SCAN_LINES.to_string() + " lines")
+}
+
+/// Hand each selection's text to the selection `count` places on, wrapping at the end.
+/// The selections stay where they are and take the size of their new text.
+fn rotate_text(info: editor.SelectionsInfo, count: Int) -> Result<Plan, String> uses [
+    editor.line_count, editor.line_ending, editor.line_start_byte, editor.line_text,
+] {
+    let n = info.ranges.len()
+    if n < 2 {
+        return Err("Select two or more pieces of text to rotate")
+    }
+    let mut texts: List<String> = []
+    let mut bytes = 0
+    for r in info.ranges {
+        let text = text_of(r.start, r.end)?
+        bytes = bytes + text.byte_len()
+        if bytes > MAX_TEXT_BYTES {
+            return Err("Selections are too large to rotate in one step")
+        }
+        texts.push(text)
+    }
+    let mut edits: List<editor.TextEdit> = []
+    let mut after: List<editor.SelectionSpec> = []
+    let mut shift = 0
+    for i, r in info.ranges {
+        let next = texts[((i - count) % n + n) % n]
+        if next != texts[i] {
+            edits = editor.push_edit(edits, editor.replacement(r.start, r.end, next))
+        }
+        let start = r.start + shift
+        after.push(editor.redirected(r, start, start + next.byte_len()))
+        shift = shift + next.byte_len() - (r.end - r.start)
+    }
+    if edits.is_empty() {
+        return Err("The selections already hold the same text")
+    }
+    Ok(Plan(edits: edits, selections: after, primary: info.primary, done: "Rotated " + count_of(n, "selection")))
+}
+
+/// Write a running number over each selection, starting at `first`. A cursor gets its
+/// number inserted in front of it.
+pure fn number_all(info: editor.SelectionsInfo, first: Int) -> Result<Plan, String> {
+    let mut edits: List<editor.TextEdit> = []
+    let mut after: List<editor.SelectionSpec> = []
+    let mut shift = 0
+    for i, r in info.ranges {
+        let text = (first + i).to_string()
+        let end = if editor.is_caret(r) { r.start } else { r.end }
+        edits = editor.push_edit(edits, editor.replacement(r.start, end, text))
+        let start = r.start + shift
+        after.push(editor.forward(start, start + text.byte_len()))
+        shift = shift + text.byte_len() - (end - r.start)
+    }
+    Ok(Plan(
+        edits: edits,
+        selections: after,
+        primary: info.primary,
+        done: "Numbered " + count_of(info.ranges.len(), "selection") + " from " + first.to_string(),
+    ))
+}
+
+// ---------------------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------------------
+
+fn plan_for(name: String, info: editor.SelectionsInfo, st: State) -> Result<Plan, String> uses [
+    editor.line_count, editor.line_ending, editor.line_start_byte, editor.line_text,
+] {
+    let count = st.count.max(1)
+    let n = info.ranges.len()
+    match name {
+        "sel.next_match" => next_match(info),
+        "sel.all_matches" => all_matches(info),
+        "sel.collapse" => Ok(Plan(selections: info.ranges.map(|r| editor.caret(r.cursor)), primary: info.primary)),
+        "sel.keep_primary" => Ok(Plan(
+            selections: [editor.spec_of(info.ranges[info.primary.min(n - 1).max(0)])],
+            primary: 0,
+        )),
+        "sel.flip" => Ok(Plan(selections: info.ranges.map(|r| editor.flipped(r)), primary: info.primary)),
+        "sel.trim" => trim_all(info),
+        "sel.split_lines" => split_lines(info),
+        "sel.rotate_primary" => Ok(Plan(selections: all_specs(info), primary: (info.primary + count) % n)),
+        "edit.move_down" => move_lines(info, true),
+        "edit.move_up" => move_lines(info, false),
+        "edit.rotate" => rotate_text(info, count),
+        "edit.number" => number_all(info, count),
+        _ => if name.starts_with("select.") {
+            select_objects(name, info, count)
+        } else {
+            move_all(name, info, st.extend, count)
+        },
+    }
+}
+
+/// Step back to the selections before the last `select.grow`.
+fn shrink(info: editor.SelectionsInfo, st: State) -> State uses [editor.set_selections] {
+    let n = st.history.len()
+    if n == 0 || st.buffer_id != info.buffer_id || st.revision != info.revision {
+        return State(..st, count: 0, history: [], status: "Nothing to shrink back to")
+    }
+    let frame = st.history[n - 1]
+    if !editor.commit_selections(info, frame.ranges, frame.primary) {
+        return State(..st, count: 0, status: "The editor refused the selection; nothing changed")
+    }
+    State(..st, count: 0, status: "", last: "select.shrink", history: st.history.slice(0, n - 1))
+}
+
+/// Run one command: a single write, so a refusal leaves the buffer and the selections
+/// untouched.
+fn run(name: String, st: State) -> State uses [
+    editor.apply_edits, editor.line_count, editor.line_ending, editor.line_start_byte,
+    editor.line_text, editor.selections_json, editor.set_selections,
+] {
+    let Ok(info) = editor.selections() else {
+        return State(..st, count: 0, status: "Open a text buffer to use structural editing")
+    }
+    if info.ranges.is_empty() {
+        return State(..st, count: 0, status: "No selection to work on")
+    }
+    if info.ranges.len() > MAX_RANGES {
+        return State(..st, count: 0, status: "Structural editing handles up to " + MAX_RANGES.to_string() + " selections")
+    }
+    if name == "select.shrink" {
+        return shrink(info, st)
+    }
+    let plan = match plan_for(name, info, st) {
+        Ok(p) => p,
+        Err(msg) => {
+            return State(..st, count: 0, status: msg)
+        },
+    }
+    let refusal = editor.batch_refusal(plan.edits)
+    if !refusal.is_empty() {
+        return State(..st, count: 0, status: refusal)
+    }
+    let ok = if plan.edits.is_empty() {
+        editor.commit_selections(info, plan.selections, plan.primary)
+    } else {
+        editor.commit_edits(info, plan.edits, plan.selections, plan.primary)
+    }
+    if !ok {
+        return State(..st, count: 0, status: "The editor refused the change; nothing changed")
+    }
+    // Only a chain of grows keeps its history. Any other command starts over.
+    let mut history: List<Frame> = []
+    if name == "select.grow" {
+        if st.buffer_id == info.buffer_id && st.revision == info.revision {
+            history = st.history.slice((st.history.len() - MAX_HISTORY + 1).max(0), st.history.len())
+        }
+        history.push(Frame(ranges: all_specs(info), primary: info.primary))
+    }
+    State(
+        extend: st.extend,
+        count: 0,
+        status: plan.done,
+        last: name,
+        buffer_id: info.buffer_id,
+        revision: info.revision,
+        history: history,
+    )
+}
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+    editor.apply_edits,
+    editor.line_count,
+    editor.line_ending,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.selections_json,
+    editor.set_selections,
+    editor.set_status,
+]
+    ensures result.version == 1
+{
+    let editor.Event::Action(a) = ev else {
+        return encode(decode(state))
+    }
+    let st = decode(state)
+    if a.name == "state.reset" {
+        // The editor changed mode (for example to Insert): start the next command fresh.
+        return encode(State(..st, extend: false, count: 0))
+    }
+    if let Some(digit) = a.name.strip_prefix("count.") {
+        let d = digit.parse_int().unwrap_or(0)
+        return encode(State(..st, count: (st.count * 10 + d).min(MAX_COUNT), status: ""))
+    }
+    if a.name == "extend.toggle" {
+        let status = if st.extend { "Motions move the cursors" } else { "Motions extend the selections" }
+        let _ = editor.set_status(status)
+        return encode(State(..st, extend: !st.extend, count: 0, status: status, last: a.name))
+    }
+    if !commands().any(|c| c.name == a.name) {
+        return encode(st)
+    }
+    let next = run(a.name, st)
+    if !next.status.is_empty() {
+        let _ = editor.set_status(next.status)
+    }
+    encode(next)
+}
+
+// ---------------------------------------------------------------------------------------
+// View
+// ---------------------------------------------------------------------------------------
+
+/// What the next command will do differently: `"extend · 3×"`, or `""`.
+pure fn pending(st: State) -> String {
+    let mut parts: List<String> = []
+    if st.extend {
+        parts.push("extend")
+    }
+    if st.count > 0 {
+        parts.push(st.count.to_string() + "×")
+    }
+    parts.join(" · ")
+}
+
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView
+    ensures !result.title.is_empty()
+{
+    let st = decode(state)
+    let note = pending(st)
+    let mut lines = [editor.GenLine(
+        text: "Structural editing",
+        spans: [editor.Span(start: 0, end: 18, face: editor.Face::Heading)],
+    )]
+    let mut parts = [editor.leaf(editor.UiNode(
+        id: "se.header",
+        kind: editor.NodeKind::Header,
+        text: "Structural editing",
+        detail: if note.is_empty() { "every selection" } else { note },
+        face: editor.Face::Accent,
+    ))]
+    let mut keys: Map<String, editor.Action> = [:]
+    for group in groups() {
+        lines.push(editor.GenLine(text: group, section: group))
+        let mut rows: List<editor.Component> = []
+        for c in commands().filter(|c| c.group == group) {
+            let action = editor.Action(name: c.name)
+            lines.push(editor.GenLine(text: "  " + c.key + "  " + c.label, depth: 1, section: group, action: Some(action)))
+            rows.push(editor.leaf(editor.UiNode(
+                id: "se." + c.name,
+                kind: editor.NodeKind::Button,
+                text: c.label,
+                detail: c.key,
+                active: c.name == "extend.toggle" && st.extend,
+                action: Some(action),
+            )))
+            if c.key.byte_len() == 1 {
+                keys.insert(c.key, action)
+            }
+        }
+        parts.push(editor.section("se.group." + group, group, rows))
+    }
+    if !st.status.is_empty() {
+        lines.push(editor.GenLine(text: st.status))
+        parts.push(editor.leaf(editor.UiNode(
+            id: "se.status",
+            kind: editor.NodeKind::Text,
+            text: st.status,
+            face: editor.Face::Muted,
+        )))
+    }
+    let mut surfaces: List<editor.Surface> = []
+    if !note.is_empty() {
+        surfaces.push(editor.Surface(slot: "status", node: editor.UiNode(
+            id: "se.pending",
+            kind: editor.NodeKind::Badge,
+            text: note,
+            detail: "Structural editing: the next motion extends, or the next command repeats.",
+            face: editor.Face::Accent,
+            action: Some(editor.Action(name: "state.reset")),
+        )))
+    }
+    editor.PluginView(
+        title: "Structural editing",
+        mode_name: "Structural",
+        lines: lines,
+        panel: editor.panel("sidebar", parts),
+        keys: keys,
+        surfaces: surfaces,
+    )
+}
+
+// ---------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------
+
+// An LF buffer with nested brackets, a string, a blank line, and multi-byte text:
+//   0: fn main() {                   bytes  0..11
+//   1:     let name = "zeile";       bytes 12..35
+//   2:     call(name, [a, b]);       bytes 36..59
+//   3: }                             bytes 60..61
+//   4:                               bytes 62..62
+//   5: // größe über                 bytes 63..79
+//   6: last                          bytes 80..84, no line break
+pure fn doc() -> List<String> {
+    ["fn main() {", "    let name = \"zeile\";", "    call(name, [a, b]);", "}", "", "// größe über", "last"]
+}
+
+pure fn start_of(lines: List<String>, index: Int) -> Int {
+    if index >= lines.len() {
+        return -1
+    }
+    let mut at = 0
+    for i in 0..index {
+        at = at + lines[i].byte_len() + 1
+    }
+    at
+}
+
+pure fn ending_of(lines: List<String>, index: Int) -> String {
+    if index + 1 < lines.len() { "\n" } else { "" }
+}
+
+/// A Normal-mode cursor on the one-byte character at `at`.
+pure fn cur(at: Int) -> editor.SelectionInfo {
+    editor.SelectionInfo(anchor: at, head: at + 1, start: at, end: at + 1, cursor: at)
+}
+
+/// A selection whose last character is one byte wide.
+pure fn sel(anchor: Int, head: Int) -> editor.SelectionInfo {
+    editor.SelectionInfo(
+        anchor: anchor,
+        head: head,
+        start: anchor.min(head),
+        end: anchor.max(head),
+        cursor: if head > anchor { head - 1 } else { head },
+    )
+}
+
+pure fn sels(ranges: List<editor.SelectionInfo>) -> String {
+    editor.SelectionsInfo(buffer_id: 3, revision: 9, pane_id: 1, primary: 0, ranges: ranges).to_json()
+}
+
+pure fn change_of(json: String) -> editor.SelectionChange {
+    let parsed: Result<editor.SelectionChange, String> = json.parse_json()
+    match parsed {
+        Ok(c) => c,
+        Err(_) => editor.SelectionChange(buffer_id: -1, ranges: []),
+    }
+}
+
+pure fn batch_of(json: String) -> editor.EditBatch {
+    let parsed: Result<editor.EditBatch, String> = json.parse_json()
+    match parsed {
+        Ok(b) => b,
+        Err(_) => editor.EditBatch(buffer_id: -1, edits: []),
+    }
+}
+
+pure fn fwd(start: Int, end: Int) -> editor.SelectionSpec {
+    editor.forward(start, end)
+}
+
+pure fn act(name: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name: name))
+}
+
+fn never_written(json: String) -> Bool {
+    assert(false)
+    true
+}
+
+/// Run the named actions in order from a fresh state.
+fn press(names: List<String>) -> State uses [
+    editor.apply_edits,
+    editor.line_count,
+    editor.line_ending,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.selections_json,
+    editor.set_selections,
+    editor.set_status,
+] {
+    let mut env = init()
+    for name in names {
+        env = update(env, act(name))
+    }
+    decode(env)
+}
+
+test "every command has a label, a mode key, and a button" {
+    let ext = extensions()
+    let all = commands()
+    assert_eq(ext.commands.len(), all.len())
+    assert_eq(ext.mode_keys.len(), all.len() + 10)
+    assert_eq(all.map(|c| c.key).unique().len(), all.len())
+    assert_eq(ext.mode, "Structural")
+    assert_eq(ext.mode_keys.get("+"), Some("select.grow"))
+    assert_eq(ext.mode_keys.get("7"), Some("count.7"))
+    assert_eq(ext.commands.get("count.7"), None)
+    assert_eq(ext.hooks.get("mode"), Some("state.reset"))
+    assert(all.all(|c| c.label.char_len() <= 40 && groups().contains(c.group)))
+    let v = view(init())
+    assert_eq(v.panel.roots.len(), groups().len() + 1)
+    assert_eq(v.panel.nodes.len(), all.len() + groups().len() + 1)
+    assert_eq(v.panel.nodes.map(|n| n.id).unique().len(), v.panel.nodes.len())
+    assert_eq(v.lines[2].action, Some(editor.Action(name: "move.left")))
+    assert_eq(v.keys.get("w"), Some(editor.Action(name: "move.word")))
+    assert_eq(v.keys.get("A-p"), None)
+    assert(v.surfaces.is_empty())
+}
+
+test "digits build a count, v toggles extend, and both show in the status bar" {
+    mock editor.set_status = |msg| true
+    let st = press(["count.1", "count.2", "extend.toggle", "count.3"])
+    assert(st.extend)
+    assert_eq(st.count, 3)
+    let v = view(encode(st))
+    assert_eq(v.surfaces.len(), 1)
+    assert_eq(v.surfaces[0].node.text, "extend · 3×")
+    assert_eq(decode(update(encode(State(count: 98)), act("count.7"))).count, 99)
+    let reset = decode(update(encode(st), act("state.reset")))
+    assert(!reset.extend)
+    assert_eq(reset.count, 0)
+    assert_eq(decode(update(encode(st), editor.Event::Key("x"))), st)
+}
+
+test "a word motion moves every cursor and the count is used once" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    // Cursors on "fn" and on "let". Two words on: "(" and "=".
+    mock editor.selections_json = || sels([cur(0), cur(16)])
+    mock editor.set_selections = |json| {
+        let c = change_of(json)
+        assert_eq(c.buffer_id, 3)
+        assert_eq(c.ranges, [editor.caret(7), editor.caret(25)])
+        true
+    }
+    let st = press(["count.2", "move.word"])
+    assert_eq(st.last, "move.word")
+    assert_eq(st.count, 0)
+    assert_eq(st.status, "")
+}
+
+test "word motions cross lines and treat multi-byte letters as word characters" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    // "größe" is bytes 66..73 and "über" is 74..79.
+    assert_eq(word_forward(66, false, 400), 74)
+    assert_eq(word_end(66, false, 400), 72)
+    assert_eq(word_end(72, false, 400), 78)
+    assert_eq(word_back(74, false, 400), 66)
+    // From the last word of a line to the next line with text, skipping the blank one.
+    assert_eq(word_forward(60, false, 400), 63)
+    assert_eq(word_back(63, false, 400), 60)
+    assert_eq(word_end(78, false, 400), 83)
+    // WORD motions stop only at whitespace.
+    assert_eq(word_forward(40, true, 400), 51)
+    assert_eq(word_forward(40, false, 400), 44)
+    assert_eq(word_back(0, false, 400), 0)
+    assert_eq(word_forward(83, false, 400), 83)
+}
+
+test "extending keeps the anchor character and flips across it" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    mock editor.set_status = |msg| true
+    // "name" on line 1 is bytes 20..24. Extend from "n" to the end of the word.
+    mock editor.selections_json = || sels([cur(20)])
+    mock editor.set_selections = |json, call: Int| {
+        let c = change_of(json)
+        if call == 0 {
+            assert_eq(c.ranges, [fwd(20, 24)])
+        } else {
+            // Backwards from "n" to "let": the anchor character stays selected.
+            assert_eq(c.ranges, [editor.backward(16, 21)])
+        }
+        true
+    }
+    let st = press(["extend.toggle", "move.word_end"])
+    assert(st.extend)
+    assert_eq(st.last, "move.word_end")
+    assert_eq(decode(update(encode(st), act("move.word_back"))).last, "move.word_back")
+}
+
+test "line and vertical motions keep the character column" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    // First non-blank, then the line start, and the last character of the line.
+    assert_eq(line_start(20), 16)
+    assert_eq(line_start(16), 12)
+    assert_eq(line_end(20), 34)
+    assert_eq(line_end(62), 62)
+    // Column 8 of line 5 is "e" of "größe" (byte 72); one line up is empty.
+    assert_eq(vertical(72, 1), 83)
+    assert_eq(vertical(72, -1), 62)
+    assert_eq(vertical(88 - 4, -1), 67)
+    assert_eq(vertical(20, 1), 44)
+    assert_eq(vertical(20, 99), 83)
+    assert_eq(vertical(20, -99), 8)
+}
+
+test "paragraph motions stop at the first line of a paragraph" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    assert_eq(paragraph_forward(20, 400), 63)
+    assert_eq(paragraph_forward(63, 400), 80)
+    assert_eq(paragraph_back(70, 400), 63)
+    assert_eq(paragraph_back(63, 400), 0)
+    assert_eq(paragraph_back(40, 400), 0)
+    // A paragraph boundary out of reach leaves the cursor where it is.
+    assert_eq(paragraph_forward(0, 2), 0)
+    assert_eq(paragraph_back(59, 1), 59)
+    assert_eq(paragraph_object(cur(40), 3), None)
+    assert_eq(reach_for(128), Reach(pair: 2, lines: 31))
+    assert_eq(reach_for(1), Reach(pair: 200, lines: 4000))
+}
+
+test "cursors that meet after a motion merge into one" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    // Two cursors in the indent of line 1 both land on "let". The third is on the first
+    // non-blank of line 2 already, so it goes to the line start.
+    mock editor.selections_json = || sels([cur(13), cur(14), cur(40)])
+    mock editor.set_selections = |json| {
+        assert_eq(change_of(json).ranges, [editor.caret(16), editor.caret(36)])
+        true
+    }
+    assert_eq(press(["move.line_start"]).last, "move.line_start")
+}
+
+test "the word, quote, and bracket objects select around every cursor" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    // "zeile" is bytes 28..33 inside quotes at 27 and 33. "a" in "[a, b]" is byte 52.
+    assert_eq(word_object(cur(30)), Some(range(28, 33)))
+    assert_eq(object_of("select.quote", cur(30), 1, reach_for(1)), Some(range(28, 33)))
+    assert_eq(object_of("select.quote", sel(28, 33), 1, reach_for(1)), Some(range(27, 34)))
+    assert_eq(object_of("select.quote", cur(27), 1, reach_for(1)), Some(range(28, 33)))
+    assert_eq(object_of("select.quote", cur(20), 1, reach_for(1)), None)
+    assert_eq(object_of("select.pair", cur(52), 1, reach_for(1)), Some(range(52, 56)))
+    assert_eq(object_of("select.pair", sel(52, 56), 1, reach_for(1)), Some(range(51, 57)))
+    assert_eq(object_of("select.pair", sel(51, 57), 1, reach_for(1)), Some(range(45, 57)))
+    assert_eq(object_of("select.pair", sel(44, 58), 1, reach_for(1)), Some(range(11, 60)))
+    // A cursor on an opening bracket takes that bracket's pair.
+    assert_eq(object_of("select.pair", cur(44), 1, reach_for(1)), Some(range(45, 57)))
+    assert_eq(object_of("select.pair", cur(70), 1, reach_for(1)), None)
+}
+
+test "the line and paragraph objects take whole lines with their breaks" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    assert_eq(object_of("select.lines", cur(20), 1, reach_for(1)), Some(range(12, 36)))
+    assert_eq(object_of("select.lines", cur(20), 2, reach_for(1)), Some(range(12, 60)))
+    // Whole lines already: take one more. The last line has no break to take.
+    assert_eq(object_of("select.lines", sel(12, 36), 1, reach_for(1)), Some(range(12, 60)))
+    assert_eq(object_of("select.lines", cur(81), 3, reach_for(1)), Some(range(80, 84)))
+    assert_eq(object_of("select.paragraph", cur(40), 1, reach_for(1)), Some(range(0, 62)))
+    assert_eq(object_of("select.paragraph", cur(62), 1, reach_for(1)), Some(range(62, 63)))
+    assert_eq(object_of("select.paragraph", cur(70), 1, reach_for(1)), Some(range(63, 84)))
+}
+
+test "grow walks outwards through the structure and shrink walks back" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    mock editor.selections_json = |call: Int| if call == 0 { sels([cur(52)]) } else { sels([sel(52, 56)]) }
+    mock editor.set_selections = |json, call: Int| {
+        let c = change_of(json)
+        if call == 0 {
+            assert_eq(c.ranges, [fwd(52, 56)])
+        } else if call == 1 {
+            assert_eq(c.ranges, [fwd(51, 57)])
+        } else if call == 2 {
+            assert_eq(c.ranges, [fwd(52, 56)])
+        } else {
+            assert_eq(c.ranges, [fwd(52, 53)])
+        }
+        true
+    }
+    mock editor.set_status = |msg| true
+    // From "a" in "[a, b]": the bracket's inside, the bracket, the arguments, the call's
+    // parentheses, the line's text, the whole line, the function body.
+    assert_eq(grow_object(cur(52), reach_for(1)), Some(range(52, 56)))
+    assert_eq(grow_object(sel(52, 56), reach_for(1)), Some(range(51, 57)))
+    assert_eq(grow_object(sel(51, 57), reach_for(1)), Some(range(45, 57)))
+    assert_eq(grow_object(sel(45, 57), reach_for(1)), Some(range(44, 58)))
+    assert_eq(grow_object(sel(44, 58), reach_for(1)), Some(range(40, 59)))
+    assert_eq(grow_object(sel(40, 59), reach_for(1)), Some(range(36, 60)))
+    assert_eq(grow_object(sel(36, 60), reach_for(1)), Some(range(11, 60)))
+    // From a letter: the word, then the string's inside, then the string.
+    assert_eq(grow_object(cur(30), reach_for(1)), Some(range(28, 33)))
+    assert_eq(grow_object(sel(28, 33), reach_for(1)), Some(range(27, 34)))
+
+    let grown = press(["select.grow", "select.grow"])
+    assert_eq(grown.history.len(), 2)
+    let back = decode(update(encode(grown), act("select.shrink")))
+    assert_eq(back.history.len(), 1)
+    assert_eq(back.last, "select.shrink")
+    let start = decode(update(encode(back), act("select.shrink")))
+    assert_eq(start.history.len(), 0)
+    assert_eq(decode(update(encode(start), act("select.shrink"))).status, "Nothing to shrink back to")
+}
+
+test "shrink refuses a history from another revision" {
+    mock editor.selections_json = || sels([cur(52)])
+    mock editor.set_selections = |json| never_written(json)
+    mock editor.set_status = |msg| true
+    let stale = State(buffer_id: 3, revision: 8, history: [Frame(ranges: [fwd(1, 2)], primary: 0)])
+    let st = decode(update(encode(stale), act("select.shrink")))
+    assert_eq(st.status, "Nothing to shrink back to")
+    assert(st.history.is_empty())
+}
+
+test "an object that no selection has writes nothing" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    mock editor.selections_json = || sels([cur(70)])
+    mock editor.set_selections = |json| never_written(json)
+    mock editor.set_status = |msg| true
+    assert_eq(press(["select.pair"]).status, "No brackets around the selection within reach")
+    assert_eq(press(["select.quote"]).status, "No quotes around the selection on this line")
+}
+
+test "next match selects the word, then adds occurrences and wraps" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    mock editor.set_status = |msg| true
+    // "name" is at 20..24 and at 45..49.
+    mock editor.selections_json = |call: Int| if call == 0 {
+        sels([cur(46)])
+    } else if call == 1 {
+        sels([sel(45, 49)])
+    } else {
+        sels([sel(20, 24), sel(45, 49)])
+    }
+    mock editor.set_selections = |json, call: Int| {
+        let c = change_of(json)
+        if call == 0 {
+            assert_eq(c.ranges, [fwd(45, 49)])
+        } else {
+            // The search wraps past the end of the buffer and the new match is primary.
+            assert_eq(c.ranges, [fwd(20, 24), fwd(45, 49)])
+            assert_eq(c.primary, 0)
+        }
+        true
+    }
+    assert_eq(press(["sel.next_match", "sel.next_match"]).status, "2 selections")
+    assert_eq(press(["sel.next_match", "sel.next_match", "sel.next_match"]).status, "No other occurrence of the selection")
+}
+
+test "all matches selects every occurrence and keeps the primary in place" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    mock editor.set_status = |msg| true
+    mock editor.selections_json = || sels([cur(46)])
+    mock editor.set_selections = |json| {
+        let c = change_of(json)
+        assert_eq(c.ranges, [fwd(20, 24), fwd(45, 49)])
+        assert_eq(c.primary, 1)
+        true
+    }
+    assert_eq(press(["sel.all_matches"]).status, "2 occurrences")
+    assert_eq(matches_in(editor.TextLine(index: 0, start: 10, end: 15, text: "aaaaa"), "aa", 0), [10, 12])
+}
+
+test "collapse, flip, keep, and rotate reshape the selection set" {
+    mock editor.set_status = |msg| true
+    mock editor.selections_json = || sels([sel(0, 2), sel(9, 4), cur(20)])
+    mock editor.set_selections = |json, call: Int| {
+        let c = change_of(json)
+        if call == 0 {
+            assert_eq(c.ranges, [editor.caret(1), editor.caret(4), editor.caret(20)])
+        } else if call == 1 {
+            assert_eq(c.ranges, [editor.backward(0, 2), fwd(4, 9), editor.backward(20, 21)])
+        } else if call == 2 {
+            assert_eq(c.ranges, [fwd(0, 2)])
+        } else {
+            assert_eq(c.ranges, [fwd(0, 2), editor.backward(4, 9), fwd(20, 21)])
+            assert_eq(c.primary, 2)
+        }
+        true
+    }
+    let st = press(["sel.collapse", "sel.flip", "sel.keep_primary", "count.5", "sel.rotate_primary"])
+    assert_eq(st.last, "sel.rotate_primary")
+}
+
+test "trim drops surrounding whitespace and line breaks, and empty selections" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    mock editor.set_status = |msg| true
+    mock editor.selections_json = || sels([sel(36, 12), sel(61, 63), sel(73, 79)])
+    mock editor.set_selections = |json| {
+        assert_eq(change_of(json).ranges, [editor.backward(16, 35), fwd(74, 79)])
+        true
+    }
+    // The whole of line 1 with its indent and break, the blank line, and " über".
+    assert_eq(trimmed(sel(12, 36)), Some(range(16, 35)))
+    assert_eq(trimmed(sel(61, 63)), None)
+    assert_eq(trimmed(sel(59, 66)), Some(range(60, 65)))
+    assert_eq(press(["sel.trim"]).last, "sel.trim")
+}
+
+test "split turns a selection over several lines into one per line" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    mock editor.set_status = |msg| true
+    // From "name" on line 1 to the start of the comment: the blank line gets nothing.
+    mock editor.selections_json = |call: Int| if call == 0 { sels([cur(2), sel(20, 65)]) } else { sels([cur(2)]) }
+    mock editor.set_selections = |json, call: Int| {
+        assert_eq(call, 0)
+        assert_eq(change_of(json).ranges, [fwd(2, 3), fwd(20, 35), fwd(36, 59), fwd(60, 61), fwd(63, 65)])
+        true
+    }
+    assert_eq(press(["sel.split_lines"]).status, "5 selections")
+    assert_eq(press(["sel.split_lines"]).status, "No selection spans more than one line")
+}
+
+test "moving lines down swaps a block with the line below in one batch" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_ending = |i| ending_of(doc(), i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    mock editor.set_status = |msg| true
+    // Cursors on lines 1 and 2 form one block. Line 3 ("}") jumps above it.
+    mock editor.selections_json = || sels([cur(20), sel(40, 44)])
+    mock editor.apply_edits = |json| {
+        let b = batch_of(json)
+        assert_eq(b.buffer_id, 3)
+        assert_eq(b.revision, 9)
+        assert_eq(b.edits, [editor.insertion(12, "}\n"), editor.deletion(59, 61)])
+        assert_eq(b.selections, [fwd(22, 23), fwd(42, 46)])
+        true
+    }
+    assert_eq(press(["edit.move_down"]).status, "Moved 2 lines down")
+}
+
+test "moving lines up handles the last line and two separate blocks" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_ending = |i| ending_of(doc(), i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    mock editor.set_status = |msg| true
+    // Line 1 moves above line 0. The last line, which has no break, moves above line 5.
+    mock editor.selections_json = || sels([cur(20), cur(81)])
+    mock editor.apply_edits = |json| {
+        let b = batch_of(json)
+        assert_eq(b.edits, [
+            editor.deletion(0, 12),
+            editor.insertion(35, "\nfn main() {"),
+            editor.deletion(63, 80),
+            editor.insertion(84, "\n// größe über"),
+        ])
+        assert_eq(b.selections, [fwd(8, 9), fwd(64, 65)])
+        true
+    }
+    assert_eq(press(["edit.move_up"]).status, "Moved 2 lines up")
+}
+
+test "lines at the edge of the buffer stay and nothing is written" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_ending = |i| ending_of(doc(), i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    mock editor.set_status = |msg| true
+    mock editor.apply_edits = |json| never_written(json)
+    mock editor.selections_json = |call: Int| if call == 0 { sels([cur(81)]) } else { sels([cur(3)]) }
+    assert_eq(press(["edit.move_down"]).status, "The selected lines are already at the bottom")
+    assert_eq(press(["edit.move_up"]).status, "The selected lines are already at the top")
+}
+
+test "an empty line moves as one joined edit" {
+    mock editor.line_count = || 3
+    mock editor.line_text = |i| ["a", "", "b"].get(i)
+    mock editor.line_ending = |i| ending_of(["a", "", "b"], i)
+    mock editor.line_start_byte = |i| start_of(["a", "", "b"], i)
+    mock editor.set_status = |msg| true
+    // The cursor on the empty line 1 (byte 2): "b" moves above it.
+    mock editor.selections_json = || sels([editor.SelectionInfo(anchor: 2, head: 3, start: 2, end: 3, cursor: 2)])
+    mock editor.apply_edits = |json| {
+        let b = batch_of(json)
+        assert_eq(b.edits, [editor.replacement(2, 4, "b\n")])
+        assert_eq(b.selections, [fwd(4, 5)])
+        true
+    }
+    assert_eq(press(["edit.move_down"]).status, "Moved 1 line down")
+}
+
+test "rotate hands each selection's text to the next and resizes the selections" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_ending = |i| ending_of(doc(), i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    mock editor.set_status = |msg| true
+    // "name", "a", and "b" on line 2: call(b, [name, a]).
+    mock editor.selections_json = |call: Int| if call == 0 {
+        sels([sel(45, 49), sel(53, 52), sel(55, 56)])
+    } else {
+        sels([sel(45, 49)])
+    }
+    mock editor.apply_edits = |json, call: Int| {
+        let b = batch_of(json)
+        assert_eq(call, 0)
+        assert_eq(b.edits, [
+            editor.replacement(45, 49, "b"),
+            editor.replacement(52, 53, "name"),
+            editor.replacement(55, 56, "a"),
+        ])
+        assert_eq(b.selections, [fwd(45, 46), editor.backward(49, 53), fwd(55, 56)])
+        true
+    }
+    assert_eq(press(["edit.rotate"]).status, "Rotated 3 selections")
+    assert_eq(text_of(57, 63), Ok(");\n}\n\n"))
+    assert_eq(press(["edit.rotate"]).status, "Select two or more pieces of text to rotate")
+}
+
+test "number writes a running count from the typed start" {
+    mock editor.set_status = |msg| true
+    // A cursor gets its number in front. A selection is replaced.
+    mock editor.selections_json = || sels([cur(4), sel(10, 14), sel(14, 16)])
+    mock editor.apply_edits = |json| {
+        let b = batch_of(json)
+        assert_eq(b.edits, [editor.insertion(4, "9"), editor.replacement(10, 16, "1011")])
+        assert_eq(b.selections, [fwd(4, 5), fwd(11, 13), fwd(13, 15)])
+        true
+    }
+    assert_eq(press(["count.9", "edit.number"]).status, "Numbered 3 selections from 9")
+}
+
+test "refusals leave the buffer alone and say why" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    mock editor.set_status = |msg| true
+    mock editor.apply_edits = |json| false
+    mock editor.set_selections = |json| false
+    mock editor.selections_json = |call: Int| if call == 0 {
+        "not json"
+    } else if call == 1 {
+        sels([])
+    } else {
+        sels([cur(4)])
+    }
+    assert_eq(press(["move.word"]).status, "Open a text buffer to use structural editing")
+    assert_eq(press(["move.word"]).status, "No selection to work on")
+    assert_eq(press(["move.word"]).status, "The editor refused the change; nothing changed")
+    assert_eq(press(["edit.number"]).status, "The editor refused the change; nothing changed")
+    assert_eq(press(["nope"]), State())
+    assert_eq(press(["count.9", "count.9", "move.right"]).status, "The editor refused the change; nothing changed")
+}
+
+// 129 cursors, one more than a command handles.
+pure fn too_many() -> List<editor.SelectionInfo> {
+    let mut many: List<editor.SelectionInfo> = []
+    for i in 0..129 {
+        many.push(cur(i * 2))
+    }
+    many
+}
+
+test "too many selections or steps are refused before any read" {
+    mock editor.set_status = |msg| true
+    mock editor.set_selections = |json| never_written(json)
+    mock editor.selections_json = |call: Int| if call == 0 { sels(too_many()) } else { sels(too_many().slice(0, 100)) }
+    assert_eq(press(["move.word"]).status, "Structural editing handles up to 128 selections")
+    assert_eq(
+        press(["count.9", "move.word"]).status,
+        "Too many steps for one command: use a smaller count or fewer selections",
+    )
+    assert_eq(press(["select.grow"]).status, "Selecting structure handles up to 64 selections")
+}

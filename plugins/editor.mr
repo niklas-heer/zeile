@@ -1330,6 +1330,693 @@ pub extern fn storage_remove(key: String) -> Bool
 
 
 // ---------------------------------------------------------------------------------------
+// Editing primitives: building blocks for motions, text objects, and commands that act
+// on every selection. They add no host call and no capability.
+//
+// There are three groups:
+//   - Selections and edits: pure builders for `SelectionSpec`, `TextEdit`, and batches.
+//   - Scanners: pure functions over the bytes of one line (`line.text.bytes()`). Their
+//     offsets count from the start of that line.
+//   - Lines and commits: typed reads and writes. Each names its externs in `uses`, so
+//     keep those names in your own `uses` lists and mocks.
+//
+// A Normal-mode cursor is a selection one character wide. `SelectionInfo.cursor` is the
+// byte the block cursor sits on, and an empty `SelectionSpec` becomes that one-character
+// selection when the host applies it.
+//
+// The scanners sort bytes into spaces, word bytes, and punctuation. Every byte of a
+// multi-byte character counts as a word byte, so a scanner never stops inside a
+// character. They do not know Unicode spaces or punctuation outside ASCII.
+// ---------------------------------------------------------------------------------------
+
+/// Most edits the host accepts in one `apply_edits` batch.
+pub const MAX_BATCH_EDITS = 64
+/// Most bytes one edit of a batch may insert.
+pub const MAX_EDIT_INSERT_BYTES = 65536
+/// Most bytes all edits of a batch may insert together.
+pub const MAX_BATCH_INSERT_BYTES = 262144
+/// Most selections the host accepts in one write.
+pub const MAX_SELECTIONS = 256
+
+/// Bytes `[start, end)`.
+pub record ByteRange {
+    start: Int,
+    end: Int,
+}
+
+/// Whole lines `first..=last`, zero-based.
+pub record LineRange {
+    first: Int,
+    last: Int,
+}
+
+/// One buffer line: `text` without its line break, covering bytes `[start, end)`.
+pub record TextLine {
+    index: Int,
+    start: Int,
+    end: Int,
+    text: String,
+}
+
+/// A cursor on the character at `at`.
+pub pure fn caret(at: Int) -> SelectionSpec {
+    SelectionSpec(anchor: at, head: at)
+}
+
+/// A selection over `[start, end)` with the cursor at its end.
+pub pure fn forward(start: Int, end: Int) -> SelectionSpec {
+    SelectionSpec(anchor: start, head: end)
+}
+
+/// A selection over `[start, end)` with the cursor at its start.
+pub pure fn backward(start: Int, end: Int) -> SelectionSpec {
+    SelectionSpec(anchor: end, head: start)
+}
+
+/// The selection `sel` as a write payload.
+pub pure fn spec_of(sel: SelectionInfo) -> SelectionSpec {
+    SelectionSpec(anchor: sel.anchor, head: sel.head)
+}
+
+/// A selection over `[start, end)` that keeps the direction of `sel`.
+pub pure fn redirected(sel: SelectionInfo, start: Int, end: Int) -> SelectionSpec {
+    if sel.head < sel.anchor { backward(start, end) } else { forward(start, end) }
+}
+
+/// `sel` with its cursor at the other end.
+pub pure fn flipped(sel: SelectionInfo) -> SelectionSpec {
+    SelectionSpec(anchor: sel.head, head: sel.anchor)
+}
+
+/// True for an empty selection and for a forward selection one character wide. A
+/// backward selection one character wide reads as a selection, not as a cursor.
+pub pure fn is_caret(sel: SelectionInfo) -> Bool {
+    sel.start == sel.end || (sel.head >= sel.anchor && sel.cursor == sel.start)
+}
+
+/// Extend from the anchor character `pivot` to the character `target`. Both stay
+/// selected, and the cursor lands on `target`.
+pub pure fn extend_to(pivot: ByteRange, target: ByteRange) -> SelectionSpec {
+    if target.start >= pivot.start {
+        forward(pivot.start, target.end.max(pivot.end))
+    } else {
+        backward(target.start, pivot.end)
+    }
+}
+
+record SelectionSlot {
+    start: Int,
+    end: Int,
+    reversed: Bool,
+    primary: Bool,
+}
+
+/// Sort `ranges` by position and merge the ones that overlap, as the payload of
+/// `editor.select`. A merged selection keeps the direction of its first part. `primary`
+/// follows the selection it pointed at.
+pub pure fn merge_selections(buffer_id: Int, ranges: List<SelectionSpec>, primary: Int) -> SelectionChange {
+    let mut slots: List<SelectionSlot> = []
+    for i, r in ranges {
+        slots.push(SelectionSlot(
+            start: r.anchor.min(r.head),
+            end: r.anchor.max(r.head),
+            reversed: r.head < r.anchor,
+            primary: i == primary,
+        ))
+    }
+    let mut merged: List<SelectionSlot> = []
+    for s in slots.sort_by_key(|s| s.start) {
+        let n = merged.len()
+        if n > 0 && (s.start < merged[n - 1].end || s.start == merged[n - 1].start) {
+            let prev = merged[n - 1]
+            merged.set(n - 1, SelectionSlot(
+                ..prev,
+                end: prev.end.max(s.end),
+                primary: prev.primary || s.primary,
+            ))
+        } else {
+            merged.push(s)
+        }
+    }
+    let mut out: List<SelectionSpec> = []
+    let mut index = 0
+    for i, s in merged {
+        if s.primary { index = i }
+        out.push(if s.reversed { backward(s.start, s.end) } else { forward(s.start, s.end) })
+    }
+    SelectionChange(buffer_id, ranges: out, primary: index)
+}
+
+/// Insert `text` at `at`.
+pub pure fn insertion(at: Int, text: String) -> TextEdit {
+    TextEdit(start_byte: at, end_byte: at, insert: text)
+}
+
+/// Delete bytes `[start, end)`.
+pub pure fn deletion(start: Int, end: Int) -> TextEdit {
+    TextEdit(start_byte: start, end_byte: end, insert: "")
+}
+
+/// Replace bytes `[start, end)` with `text`.
+pub pure fn replacement(start: Int, end: Int, text: String) -> TextEdit {
+    TextEdit(start_byte: start, end_byte: end, insert: text)
+}
+
+/// Bytes the text grows by when `e` applies. Negative when it shrinks.
+pub pure fn edit_growth(e: TextEdit) -> Int {
+    e.insert.byte_len() - (e.end_byte - e.start_byte)
+}
+
+/// Append `e` to `edits`, which are in ascending order. An edit that touches the previous
+/// one joins it, so a batch never holds two edits at the same offset.
+pub pure fn push_edit(edits: List<TextEdit>, e: TextEdit) -> List<TextEdit> {
+    let n = edits.len()
+    let mut out = edits
+    if n > 0 && edits[n - 1].end_byte == e.start_byte {
+        let prev = edits[n - 1]
+        out.set(n - 1, TextEdit(
+            start_byte: prev.start_byte,
+            end_byte: e.end_byte,
+            insert: prev.insert + e.insert,
+        ))
+    } else {
+        out.push(e)
+    }
+    out
+}
+
+/// Where byte `at` of the old text sits after `edits` (ascending, not overlapping).
+/// Text inserted exactly at `at` lands before the result when `after` is true. An offset
+/// inside replaced text moves to the end of the replacement when `after` is true and to
+/// its start otherwise.
+pub pure fn map_offset(edits: List<TextEdit>, at: Int, after: Bool) -> Int {
+    let mut shift = 0
+    for e in edits {
+        if e.start_byte > at || (e.start_byte == at && !after) {
+            break
+        }
+        if e.end_byte > at {
+            return e.start_byte + shift + (if after { e.insert.byte_len() } else { 0 })
+        }
+        shift = shift + edit_growth(e)
+    }
+    at + shift
+}
+
+/// Why the host would refuse `edits` as one batch, or `""` when they fit its limits.
+pub pure fn batch_refusal(edits: List<TextEdit>) -> String {
+    if edits.len() > MAX_BATCH_EDITS {
+        return "Too many edits for one step (limit " + MAX_BATCH_EDITS.to_string() + "): select less"
+    }
+    let mut total = 0
+    for e in edits {
+        let size = e.insert.byte_len()
+        total = total + size
+        if size > MAX_EDIT_INSERT_BYTES || total > MAX_BATCH_INSERT_BYTES {
+            return "Too much text for one step: select less"
+        }
+    }
+    ""
+}
+
+/// What a byte is to a word motion.
+pub enum CharKind {
+    Space,
+    Word,
+    Punct,
+}
+
+/// Kind of one byte: ASCII letters, digits, `_`, and every byte of a multi-byte
+/// character are `Word`. Spaces, tabs, and line breaks are `Space`.
+pub pure fn byte_kind(b: Int) -> CharKind {
+    if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+        CharKind::Space
+    } else if b >= 128 || b == b'_' || (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') {
+        CharKind::Word
+    } else {
+        CharKind::Punct
+    }
+}
+
+/// Kind of the byte at `at`. Outside the line it is `Space`. With `big`, punctuation
+/// counts as `Word`, which gives motions over whitespace-separated words.
+pub pure fn kind_at(bytes: List<Int>, at: Int, big: Bool) -> CharKind {
+    if at < 0 || at >= bytes.len() {
+        return CharKind::Space
+    }
+    let kind = byte_kind(bytes[at])
+    if big && kind == CharKind::Punct { CharKind::Word } else { kind }
+}
+
+/// End of the character that starts at `at`, at most the line length.
+pub pure fn char_end(bytes: List<Int>, at: Int) -> Int {
+    let n = bytes.len()
+    let mut i = at.max(0) + 1
+    while i < n && bytes[i] >= 128 && bytes[i] < 192 {
+        i = i + 1
+    }
+    i.min(n)
+}
+
+/// Start of the character that ends at `at`, at least `0`.
+pub pure fn char_start(bytes: List<Int>, at: Int) -> Int {
+    let mut i = at.min(bytes.len()) - 1
+    while i > 0 && bytes[i] >= 128 && bytes[i] < 192 {
+        i = i - 1
+    }
+    i.max(0)
+}
+
+/// Start of the next word after `at`, or the line length when the line has none.
+pub pure fn next_word_start(bytes: List<Int>, at: Int, big: Bool) -> Int {
+    let n = bytes.len()
+    let mut i = at.max(0)
+    let kind = kind_at(bytes, i, big)
+    if kind != CharKind::Space {
+        while i < n && kind_at(bytes, i, big) == kind {
+            i = i + 1
+        }
+    }
+    while i < n && kind_at(bytes, i, big) == CharKind::Space {
+        i = i + 1
+    }
+    i.min(n)
+}
+
+/// End (exclusive) of the first word that ends after the character at `at`, or `-1`
+/// when the line has none. The cursor belongs on `char_start(bytes, result)`.
+pub pure fn next_word_end(bytes: List<Int>, at: Int, big: Bool) -> Int {
+    let n = bytes.len()
+    let mut i = char_end(bytes, at)
+    while i < n && kind_at(bytes, i, big) == CharKind::Space {
+        i = i + 1
+    }
+    if i >= n {
+        return -1
+    }
+    let kind = kind_at(bytes, i, big)
+    while i < n && kind_at(bytes, i, big) == kind {
+        i = i + 1
+    }
+    i
+}
+
+/// Start of the word that begins before `at`, or `-1` when only spaces come before.
+pub pure fn prev_word_start(bytes: List<Int>, at: Int, big: Bool) -> Int {
+    let mut i = at.min(bytes.len())
+    while i > 0 && kind_at(bytes, i - 1, big) == CharKind::Space {
+        i = i - 1
+    }
+    if i <= 0 {
+        return -1
+    }
+    let kind = kind_at(bytes, i - 1, big)
+    while i > 0 && kind_at(bytes, i - 1, big) == kind {
+        i = i - 1
+    }
+    i
+}
+
+/// The run of bytes of one kind around `at`: a word, a run of punctuation, or a run of
+/// spaces. An offset at or past the line end reads the last byte. Empty on an empty line.
+pub pure fn word_at(bytes: List<Int>, at: Int, big: Bool) -> ByteRange {
+    let n = bytes.len()
+    if n == 0 {
+        return ByteRange(start: 0, end: 0)
+    }
+    let at = at.max(0).min(n - 1)
+    let kind = kind_at(bytes, at, big)
+    let mut start = at
+    while start > 0 && kind_at(bytes, start - 1, big) == kind {
+        start = start - 1
+    }
+    let mut end = at + 1
+    while end < n && kind_at(bytes, end, big) == kind {
+        end = end + 1
+    }
+    ByteRange(start, end)
+}
+
+/// Offset of the first byte that is not a space, or the line length on a blank line.
+pub pure fn first_non_blank(bytes: List<Int>) -> Int {
+    let n = bytes.len()
+    let mut i = 0
+    while i < n && byte_kind(bytes[i]) == CharKind::Space {
+        i = i + 1
+    }
+    i
+}
+
+/// `[start, end)` without the spaces at either end. Empty at `start` when all are spaces.
+pub pure fn trim_range(bytes: List<Int>, start: Int, end: Int) -> ByteRange {
+    let mut lo = start.max(0)
+    let mut hi = end.min(bytes.len())
+    while lo < hi && byte_kind(bytes[lo]) == CharKind::Space {
+        lo = lo + 1
+    }
+    while hi > lo && byte_kind(bytes[hi - 1]) == CharKind::Space {
+        hi = hi - 1
+    }
+    ByteRange(start: lo, end: hi)
+}
+
+/// First offset at or after `from` that holds byte `b`, or `-1`.
+pub pure fn find_byte(bytes: List<Int>, from: Int, b: Int) -> Int {
+    let n = bytes.len()
+    let mut i = from.max(0)
+    while i < n {
+        if bytes[i] == b {
+            return i
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// Last offset before `before` that holds byte `b`, or `-1`.
+pub pure fn rfind_byte(bytes: List<Int>, before: Int, b: Int) -> Int {
+    let mut i = before.min(bytes.len()) - 1
+    while i >= 0 {
+        if bytes[i] == b {
+            return i
+        }
+        i = i - 1
+    }
+    -1
+}
+
+/// The quoted string on this line around `[start, end)`, with both quote bytes. Quotes
+/// pair up from the left, and a backslash hides the next byte. `None` when `start` is not
+/// after an opening quote.
+pub pure fn enclosing_quote(bytes: List<Int>, start: Int, end: Int, quote: Int) -> Option<ByteRange> {
+    let n = bytes.len()
+    let mut open = -1
+    let mut i = 0
+    while i < n {
+        if bytes[i] == b'\\' {
+            i = i + 2
+            continue
+        }
+        if bytes[i] == quote {
+            if open < 0 {
+                open = i
+            } else {
+                if open < start && i >= end {
+                    return Some(ByteRange(start: open, end: i + 1))
+                }
+                open = -1
+            }
+        }
+        i = i + 1
+    }
+    None
+}
+
+/// Open brackets still unmatched while scanning backwards. `at` is the offset of the
+/// first opener with no closer after it, or `-1`.
+record BackScan {
+    paren: Int = 0,
+    bracket: Int = 0,
+    brace: Int = 0,
+    at: Int = -1,
+}
+
+pure fn scan_back(bytes: List<Int>, from: Int, st: BackScan) -> BackScan {
+    let mut paren = st.paren
+    let mut bracket = st.bracket
+    let mut brace = st.brace
+    let mut i = from.min(bytes.len()) - 1
+    while i >= 0 {
+        let b = bytes[i]
+        // Most bytes are no bracket: letters, digits, and spaces leave here.
+        if (b > b']' && b < b'{') || (b > b')' && b < b'[') || b < b'(' {
+            i = i - 1
+            continue
+        }
+        if b == b')' {
+            paren = paren + 1
+        } else if b == b']' {
+            bracket = bracket + 1
+        } else if b == b'}' {
+            brace = brace + 1
+        } else if b == b'(' {
+            if paren == 0 { return BackScan(paren, bracket, brace, at: i) }
+            paren = paren - 1
+        } else if b == b'[' {
+            if bracket == 0 { return BackScan(paren, bracket, brace, at: i) }
+            bracket = bracket - 1
+        } else if b == b'{' {
+            if brace == 0 { return BackScan(paren, bracket, brace, at: i) }
+            brace = brace - 1
+        }
+        i = i - 1
+    }
+    BackScan(paren, bracket, brace, at: -1)
+}
+
+/// Nesting depth while scanning forwards for `close`. `at` is its offset, or `-1`.
+record ForwardScan {
+    depth: Int,
+    at: Int,
+}
+
+pure fn scan_forward(bytes: List<Int>, from: Int, open: Int, close: Int, depth: Int) -> ForwardScan {
+    let n = bytes.len()
+    let mut level = depth
+    let mut i = from.max(0)
+    while i < n {
+        let b = bytes[i]
+        if b == open {
+            level = level + 1
+        } else if b == close {
+            if level == 0 { return ForwardScan(depth: 0, at: i) }
+            level = level - 1
+        }
+        i = i + 1
+    }
+    ForwardScan(depth: level, at: -1)
+}
+
+/// True when `text` holds any of `()[]{}`. Lines without one skip the byte scan.
+pure fn has_bracket(text: String) -> Bool {
+    text.contains("(") || text.contains(")") || text.contains("[") || text.contains("]") ||
+        text.contains("{") || text.contains("}")
+}
+
+/// The closing bracket for the opening bracket byte `open`.
+pub pure fn closing_byte(open: Int) -> Int {
+    if open == b'(' {
+        b')'
+    } else if open == b'[' {
+        b']'
+    } else if open == b'{' {
+        b'}'
+    } else {
+        open
+    }
+}
+
+/// Line `index` with its byte range, or `None` outside the buffer.
+pub fn text_line(index: Int) -> Option<TextLine> uses [editor.line_start_byte, editor.line_text] {
+    if index < 0 {
+        return None
+    }
+    let start = line_start_byte(index)
+    if start < 0 {
+        return None
+    }
+    let text = line_text(index)?
+    Some(TextLine(index, start, end: start + text.byte_len(), text))
+}
+
+/// Zero-based line that holds byte `at`. A byte inside a line break belongs to the line
+/// before it. Costs about `log2(line_count)` reads.
+pub fn line_index_at(at: Int) -> Int uses [editor.line_count, editor.line_start_byte] {
+    let mut lo = 0
+    let mut hi = line_count() - 1
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if line_start_byte(mid) <= at {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    lo
+}
+
+/// The line that holds byte `at`.
+pub fn text_line_at(at: Int) -> Option<TextLine> uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    text_line(line_index_at(at))
+}
+
+/// The whole lines `sel` touches. A selection that ends at the start of a line, such as
+/// a linewise selection with its line break, does not count that line.
+pub fn selected_lines(sel: SelectionInfo) -> LineRange uses [editor.line_count, editor.line_start_byte] {
+    let first = line_index_at(sel.start)
+    let mut last = line_index_at(sel.end)
+    if last > first && line_start_byte(last) == sel.end {
+        last = last - 1
+    }
+    LineRange(first, last)
+}
+
+/// The exact line break after `line`, or `""` on the last line. An `Err` means the
+/// reported break does not match the byte offsets, so copying it would corrupt the text.
+pub fn line_break(line: TextLine) -> Result<String, String> uses [
+    editor.line_ending, editor.line_start_byte,
+] {
+    let next = line_start_byte(line.index + 1)
+    if next < 0 {
+        return Ok("")
+    }
+    let ending = line_ending(line.index)
+    if ending.byte_len() == next - line.end {
+        Ok(ending)
+    } else {
+        Err("Inconsistent line ending on line " + (line.index + 1).to_string())
+    }
+}
+
+/// End of the character that starts at buffer byte `at`. A line break is one character.
+/// Answers `at` at the end of the buffer.
+pub fn char_after(at: Int) -> Int uses [editor.line_count, editor.line_start_byte, editor.line_text] {
+    let Some(line) = text_line_at(at) else {
+        return at
+    }
+    if at >= line.end {
+        let next = line_start_byte(line.index + 1)
+        return if next < 0 { line.end.max(at) } else { next }
+    }
+    let rel = at - line.start
+    for n in 1..=4 {
+        if line.text.slice(rel, rel + n).is_some() {
+            return at + n
+        }
+    }
+    line.end
+}
+
+/// Start of the character that ends at buffer byte `at`. A line break is one character.
+/// Answers `0` at the start of the buffer.
+pub fn char_before(at: Int) -> Int uses [editor.line_count, editor.line_start_byte, editor.line_text] {
+    if at <= 0 {
+        return 0
+    }
+    let Some(line) = text_line_at(at) else {
+        return at
+    }
+    if at > line.end {
+        return line.end
+    }
+    if at == line.start {
+        return match text_line(line.index - 1) {
+            Some(above) => above.end,
+            None => at,
+        }
+    }
+    let rel = at - line.start
+    for n in 1..=4 {
+        if n <= rel && line.text.slice(rel - n, rel).is_some() {
+            return at - n
+        }
+    }
+    line.start
+}
+
+/// Move the cursor of `sel` to the character at buffer byte `at`. With `extend` the
+/// anchor character stays selected and the selection flips when the cursor crosses it,
+/// the way Helix extends in select mode. Without it the result is a cursor.
+pub fn put_cursor(sel: SelectionInfo, at: Int, extend: Bool) -> SelectionSpec uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    if !extend {
+        return caret(at)
+    }
+    let pivot = if sel.head >= sel.anchor {
+        ByteRange(start: sel.anchor, end: char_after(sel.anchor))
+    } else {
+        ByteRange(start: char_before(sel.anchor), end: sel.anchor)
+    }
+    extend_to(pivot, ByteRange(start: at, end: char_after(at)))
+}
+
+/// The innermost `()`, `[]`, or `{}` pair around buffer bytes `[start, end)`, with both
+/// brackets: the opener is before `start` and the closer is at or after `end`. Pass the
+/// result back in to reach the next pair out.
+///
+/// It reads at most `max_lines` lines and counts brackets in strings and comments like
+/// any other. `None` when no pair is found within the budget or the brackets are
+/// unbalanced.
+pub fn enclosing_pair(start: Int, end: Int, max_lines: Int) -> Option<ByteRange> uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    let first = line_index_at(start)
+    let mut budget = max_lines
+    let mut index = first
+    let mut scan = BackScan()
+    let mut open_at = -1
+    let mut open = 0
+    while index >= 0 && budget > 0 && open_at < 0 {
+        let line = text_line(index)?
+        if has_bracket(line.text) {
+            let bytes = line.text.bytes()
+            let from = if index == first { start - line.start } else { bytes.len() }
+            scan = scan_back(bytes, from, scan)
+            if scan.at >= 0 {
+                open_at = line.start + scan.at
+                open = bytes[scan.at]
+            }
+        }
+        index = index - 1
+        budget = budget - 1
+    }
+    if open_at < 0 {
+        return None
+    }
+    let close = closing_byte(open)
+    let last = line_index_at(end)
+    let mut depth = 0
+    index = last
+    while budget > 0 {
+        let line = text_line(index)?
+        if has_bracket(line.text) {
+            let from = if index == last { end - line.start } else { 0 }
+            let found = scan_forward(line.text.bytes(), from, open, close, depth)
+            if found.at >= 0 {
+                return Some(ByteRange(start: open_at, end: line.start + found.at + 1))
+            }
+            depth = found.depth
+        }
+        index = index + 1
+        budget = budget - 1
+    }
+    None
+}
+
+/// Apply `edits` as one undo step, pinned to the buffer and revision `info` was read at.
+/// `selections` are the selections afterwards in offsets of the new text; pass `[]` to
+/// let each selection follow the edit. Answers `false` when the host refuses the batch.
+pub fn commit_edits(
+    info: SelectionsInfo,
+    edits: List<TextEdit>,
+    selections: List<SelectionSpec>,
+    primary: Int,
+) -> Bool uses [editor.apply_edits] {
+    edit(EditBatch(buffer_id: info.buffer_id, revision: info.revision, edits, selections, primary))
+}
+
+/// Replace the selections of the buffer `info` was read from. Overlapping ranges merge.
+pub fn commit_selections(info: SelectionsInfo, ranges: List<SelectionSpec>, primary: Int) -> Bool uses [
+    editor.set_selections,
+] {
+    select(merge_selections(info.buffer_id, ranges, primary))
+}
+
+
+// ---------------------------------------------------------------------------------------
 // Plugin contract (checked by `morrow bindgen`; emits no code)
 //
 // The contract carries no capability ceiling, so existing plugins stay compatible. Plugins
