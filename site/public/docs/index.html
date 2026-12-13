@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Zeile documentation · Live notes, Git, agents and plugins</title>
+  <title>Zeile documentation · Morrow plugins, live notes, Git and agents</title>
   <meta name="description" content="Install Zeile, link code to Markdown, choose a keymap, review changes and write a Morrow plugin.">
   <link rel="canonical" href="https://zeile.nheer.com/docs/">
-  <meta property="og:image" content="https://zeile.nheer.com/assets/v08/social.png">
+  <meta property="og:image" content="https://zeile.nheer.com/assets/morrow/social.png">
   <meta name="theme-color" content="#0c0e12">
   <link rel="icon" href="/assets/brand/zeile.svg">
   <link rel="stylesheet" href="/style.css">
@@ -33,6 +33,7 @@
       <a href="#agents">Compare agents</a>
       <a href="#planning">Notes and Org agenda</a>
       <a href="#plugins">Morrow plugins</a>
+      <a href="#programming">In development</a>
       <a href="#configuration">Settings and themes</a>
       <a href="#troubleshooting">Troubleshooting</a>
     </nav>
@@ -40,7 +41,7 @@
   </aside>
   <article>
     <h1>Zeile docs</h1>
-    <p>Start with the offline tour, then link a note to your own code. These guides use the default Helix keymap. Press the keys in order and hold Shift for capital letters.</p>
+    <p>Start with <a href="#plugins">a Morrow plugin</a> or try <a href="#tour">live notes</a> offline. These guides use the default Helix keymap. Press the keys in order and hold Shift for capital letters.</p>
     <section id="installing">
       <h2>Install Zeile</h2>
       <p>For Linux on Intel or AMD x86-64, use the <a href="https://github.com/niklas-heer/zeile/releases/tag/v0.8.0">v0.8.0 archive</a>. Run <code>ldd --version</code> to check for glibc 2.39 or newer. You also need a graphics driver with Vulkan or OpenGL support.</p>
@@ -169,10 +170,20 @@ zeile plugin test src/my_tool.mr --json</code></pre>
       <p>Open <code>src/my_tool.mr</code> in Zeile. Press <kbd>Space h m</kbd> to check the current draft or <kbd>Space h M</kbd> to run its tests. The Inspector’s Morrow tab shows compiler messages, requested permissions and links to failing lines.</p>
       <a href="/assets/v08/morrow.webp"><img loading="lazy" width="1920" height="1200" src="/assets/v08/morrow.webp" alt="Morrow plugin with its permission report and three passing tests"></a>
       <p>Tests use mocks for editor calls. A check leaves installed plugins and approvals alone. The authoring tools accept up to 1 MiB of source and run up to 256 tests. Use them on plugins that export <code>init</code>, <code>update</code> and <code>view</code>. Configurations and themes have different exports.</p>
+      <h3>Try the panel you designed</h3>
+      <p>In the <a href="/#studio">browser demo</a>, choose a title and controls. Choose <strong>Save .mr</strong> and open the downloaded file in Zeile. Run <code>zeile plugin check ship_check.mr</code> to see which permissions it requests. The browser only shows sample data. The plugin reads the active path and counts real diagnostics. Change the sample jump target to a path in your project before you install it.</p>
       <h3>Install locally</h3>
       <p>From the plugin project, run the command below. Add <code>"my_tool"</code> to the <code>plugins</code> list in your configuration. Review the permission prompt before approving. Press <kbd>Esc</kbd> to decline a permission change and keep the previously approved version.</p>
       <pre><code>zeile plugin install .</code></pre>
+      <p>To install the panel from the demo, create a project with <code>zeile init plugin ship_check</code>. Replace the generated <code>src/ship_check.mr</code> with your download, install from that project and enable <code>ship_check</code>.</p>
       <p>Use <kbd>Space h d</kbd> to open the Inspector. Explore recorded runs in <strong>Replays</strong> or start from one of the <a href="https://github.com/niklas-heer/zeile/tree/main/plugins">bundled plugins</a>.</p>
+    </section>
+    <section id="programming">
+      <h2>In development</h2>
+      <p>Building from <code>main</code> adds an interactive draft preview, custom modes and commands, and 14 places where you can replace a built-in tool. The <a href="https://github.com/niklas-heer/zeile/blob/main/docs/programming.md">programming guide</a> walks through a task board written in Morrow. These features require a source build newer than v0.8.0.</p>
+      <a href="/assets/morrow/board.webp"><img loading="lazy" width="1920" height="1200" src="/assets/morrow/board.webp" alt="Morrow task board with Markdown tasks grouped into three columns"></a>
+      <p>Choose <strong>New Morrow plugin from template</strong> in the command palette. Click <strong>Record line count</strong> in the Inspector, then rename the button in the draft. The preview keeps your count across compatible edits. It can read the draft and show proposed changes without installing anything.</p>
+      <a href="/assets/morrow/preview.webp"><img loading="lazy" width="1920" height="1200" src="/assets/morrow/preview.webp" alt="A Morrow draft beside its interactive sandbox and passing tests"></a>
     </section>
     <section id="configuration">
       <h2>Settings and themes</h2>

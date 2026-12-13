@@ -1,12 +1,26 @@
 # Zeile
 
-**Zeile is a native Rust editor that keeps the code examples in your Markdown notes up to date.** Link a function once. When you change it, the note shows your edit before you even save.
+**Zeile is a native Rust editor you can program in [Morrow](https://github.com/morrow-lang/morrow).** Start with a shortcut. Build a panel when you need more room. Give it a command, a mode and a place in the editor.
 
-[Try it in your browser](https://zeile.nheer.com/) · [Download v0.8.0](https://github.com/niklas-heer/zeile/releases/tag/v0.8.0) · [Read the docs](https://zeile.nheer.com/docs/)
+[Design a plugin in your browser](https://zeile.nheer.com/#studio) · [Download v0.8.0](https://github.com/niklas-heer/zeile/releases/tag/v0.8.0) · [Read the docs](https://zeile.nheer.com/docs/)
 
-[![Zeile showing a retry function in a Markdown note beside its editable Rust source](site/public/assets/v08/live_notes.webp)](https://zeile.nheer.com/docs/#live-notes)
+## One Markdown file, two ways to work
 
-## Try it in a minute
+[![A three-column task board built in Morrow from a Markdown checklist](site/public/assets/morrow/board.webp)](examples/task_board/)
+
+This board is a [Morrow plugin](examples/task_board/src/task_board.mr). Click **Mark done** and it changes `- [ ]` to `- [x]` in the note. Close the board, undo the edit and the task reopens. The same plugin adds gutter marks, a status count and keys for moving between open tasks.
+
+**On `main`** you can preview unsaved plugins, add commands and editing modes, and replace 14 built-in tools. Run the board from this checkout or follow the [programming guide](docs/programming.md) to make your own plugin.
+
+```sh
+cargo run --locked --release -p zeile-app -- --scene board
+```
+
+**The published v0.8.0 build** includes native Morrow panels, plugin checks and tests, six keymaps and live notes. Try the [browser demo](https://zeile.nheer.com/#studio) and choose **Save .mr** to download a plugin that runs on that release.
+
+## Keep code examples up to date
+
+[![A function in a Markdown note beside its editable Rust source](site/public/assets/v08/live_notes.webp)](https://zeile.nheer.com/docs/#live-notes)
 
 Choose **Try live notes** on the Start Page. Change the retry limit from `3` to `5` in the Rust pane. Watch the example in the note change, then find the test that needs updating. Both files stay in memory. You can try it offline, without opening a project or setting up an account.
 

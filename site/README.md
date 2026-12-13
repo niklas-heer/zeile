@@ -17,6 +17,12 @@ The [Linux script](../scripts/release-linux) uses mise to run Zig and cargo-zigb
 
 Extract the archive into a fresh directory. Run the packaged binary with `--version` and `doctor --json`, try the plugin commands in the README and render a scene. Use a temporary XDG configuration directory for plugin installation tests.
 
+## Check the plugin builder
+
+Use the binary from the public download to test the [plugin builder](https://zeile.nheer.com/#studio). Try both layouts, change the panel title and toggle the jump list. Choose **Save .mr** and run `zeile plugin check` with the downloaded file. Only the version with jump actions should request permission to move around the editor.
+
+The [programming guide](../docs/programming.md) follows `main`. Use a local build for its `--scene board` and `--scene morrow` screenshots. Keep examples that need newer APIs separate from the downloadable plugin.
+
 ## Refresh the screenshots
 
 Capture the scenes with the release binary. For example, run these commands from the repository root with ImageMagick installed.

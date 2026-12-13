@@ -3,15 +3,15 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Zeile · A native code editor with live Markdown notes</title>
-  <meta name="description" content="Link a function in Markdown and watch the note update as you edit. Try Zeile’s live notes, Git workbench and side-by-side agent comparisons.">
+  <title>Zeile · The editor you can program</title>
+  <meta name="description" content="Zeile is a native Rust code editor with Morrow built in. Build native panels with compile-time permission checks, edit live Markdown notes, and review Git changes.">
   <link rel="canonical" href="https://zeile.nheer.com/">
   <meta property="og:url" content="https://zeile.nheer.com/">
-  <meta property="og:title" content="Zeile · Your code, live in Markdown.">
-  <meta property="og:description" content="A native Rust editor for people who write code and the notes that explain it.">
+  <meta property="og:title" content="Zeile · The editor you can program.">
+  <meta property="og:description" content="Write a Morrow plugin, build a native panel and bind it to a key in Zeile.">
   <meta property="og:type" content="website">
-  <meta property="og:image" content="https://zeile.nheer.com/assets/v08/social.png">
-  <meta property="og:image:alt" content="Zeile shows a Rust function and its live Markdown preview.">
+  <meta property="og:image" content="https://zeile.nheer.com/assets/morrow/social.png">
+  <meta property="og:image:alt" content="Morrow source beside the native panel it describes in Zeile.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="theme-color" content="#0c0e12">
   <link rel="icon" href="/assets/brand/zeile.svg">
@@ -29,13 +29,295 @@
 </div></header>
 <main id="main">
   <section class="hero">
-    <div class="wrap intro">
+    <div class="wrap hero-stack">
+      <div class="hero-head">
+        <div class="hero-title">
+          <a class="release" href="https://github.com/niklas-heer/zeile/releases/tag/v0.8.0"><b>v0.8.0</b> See what’s new <span aria-hidden="true">→</span></a>
+          <h1>The editor you<br>can <em>program.</em></h1>
+        </div>
+        <div class="pitch hero-copy">
+          <p>Zeile is a native Rust editor built around <a href="https://github.com/morrow-lang/morrow">Morrow</a>. Bind a key, change how you edit text or build a native panel. Start with the same tools Zeile uses for its outline and Org agenda.</p>
+          <div class="actions">
+            <a class="btn primary" href="#install"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>Get Zeile</a>
+            <a class="btn" href="/docs/#plugins">Plugin guide <span aria-hidden="true">→</span></a>
+          </div>
+          <div class="meta">Open source <i>·</i> MIT license <i>·</i> Linux &amp; macOS</div>
+        </div>
+      </div>
+
+      <div id="studio" class="studio" role="region" aria-label="Interactive Morrow plugin UI demo">
+        <div class="studio-shell">
+          <div class="studio-bar" role="group" aria-label="Plugin builder controls">
+            <label class="ctl ctl-title">
+              <span>Title</span>
+              <input id="mr-title" type="text" value="Ship Check" maxlength="22" spellcheck="false" autocomplete="off">
+            </label>
+
+            <div class="ctl">
+              <span>Face</span>
+              <div class="seg" role="group" aria-label="Panel face tone">
+                <button type="button" data-face="Accent" aria-pressed="true"><i class="dot dot-accent" aria-hidden="true"></i>Accent</button>
+                <button type="button" data-face="Success" aria-pressed="false"><i class="dot dot-success" aria-hidden="true"></i>Success</button>
+                <button type="button" data-face="Warning" aria-pressed="false"><i class="dot dot-warning" aria-hidden="true"></i>Warning</button>
+                <button type="button" data-face="Error" aria-pressed="false"><i class="dot dot-error" aria-hidden="true"></i>Error</button>
+              </div>
+            </div>
+
+            <div class="ctl">
+              <span>Layout</span>
+              <div class="seg" role="group" aria-label="UiDocument layout">
+                <button type="button" data-layout="sidebar" aria-pressed="true">sidebar</button>
+                <button type="button" data-layout="canvas" aria-pressed="false">canvas</button>
+              </div>
+            </div>
+
+            <div class="ctl ctl-nodes">
+              <span>Nodes</span>
+              <div class="toggles">
+                <label class="chip"><input id="mr-meter-on" type="checkbox" checked><span>Meter</span></label>
+                <label class="chip-range" aria-label="Meter value percentage">
+                  <input id="mr-meter-val" type="range" min="10" max="100" step="2" value="84">
+                  <output id="mr-meter-out" for="mr-meter-val">84%</output>
+                </label>
+                <label class="chip"><input id="mr-spark-on" type="checkbox" checked><span>Sparkline</span></label>
+                <label class="chip"><input id="mr-list-on" type="checkbox" checked><span>Jump list</span></label>
+              </div>
+            </div>
+          </div>
+
+          <div class="studio-grid">
+            <div class="studio-pane studio-source">
+              <div class="filebar">
+                <span class="file"><b class="mr">mr</b>ship_check.mr</span>
+                <div class="filebar-meta">
+                  <button type="button" class="mini-btn" id="mr-download">Save .mr</button>
+                  <button type="button" id="mr-expand" class="mini-btn" aria-expanded="false">Expand</button>
+                </div>
+              </div>
+              <div id="mr-code" class="mr-code" aria-label="Morrow plugin source">
+                <code class="mr-line"><i>1</i><b>import</b> editor</code>
+                <code class="mr-line"><i>2</i></code>
+                <code class="mr-line"><i></i><b>pub pure fn</b> <strong>init</strong>() -&gt; editor.<u>StateEnvelope</u> {</code>
+                <code class="mr-line"><i></i>    editor.<u>StateEnvelope</u>()</code>
+                <code class="mr-line"><i></i>}</code>
+                <code class="mr-line"><i></i></code>
+                <code class="mr-line"><i>3</i><b>pub fn</b> <strong>view</strong>(state: editor.<u>StateEnvelope</u>) <b>-&gt;</b> editor.<u>PluginView</u></code>
+                <code class="mr-line"><i>4</i>    <b>uses</b> [editor.buffer_path, editor.diagnostics_json]</code>
+                <code class="mr-line"><i>5</i>{</code>
+                <code class="mr-line"><i></i>    <b>let</b> raw = editor.diagnostics_json()</code>
+                <code class="mr-line"><i></i>    <b>let</b> parsed: Result&lt;List&lt;editor.<u>DiagnosticInfo</u>&gt;, String&gt; =</code>
+                <code class="mr-line"><i></i>        raw.parse_json()</code>
+                <code class="mr-line"><i></i>    <b>let</b> count = parsed.unwrap_or([]).len()</code>
+                <code class="mr-line"><i>6</i>    <b>let</b> nodes = [</code>
+                <code class="mr-line"><i>7</i>        editor.<u>UiNode</u>(id: <em>"hdr"</em>, kind: editor.<u>NodeKind</u>::Header,</code>
+                <code class="mr-line"><i>8</i>            text: <em data-mr-title>"Ship Check"</em>, detail: editor.buffer_path(),</code>
+                <code class="mr-line"><i>9</i>            face: editor.<u>Face</u>::<span class="mr-face" data-mr-face>Accent</span>),</code>
+                <code class="mr-line"><i>10</i>        editor.<u>UiNode</u>(id: <em>"hero"</em>, kind: editor.<u>NodeKind</u>::HeroCard,</code>
+                <code class="mr-line"><i>11</i>            text: <em data-mr-title>"Ship Check"</em>, detail: count.to_string() + <em>" diagnostics"</em>,</code>
+                <code class="mr-line"><i>12</i>            face: editor.<u>Face</u>::<span class="mr-face" data-mr-face>Accent</span>),</code>
+                <code class="mr-line" data-node-lines="meter"><i>13</i>        editor.<u>UiNode</u>(id: <em>"meter"</em>, kind: editor.<u>NodeKind</u>::Meter,</code>
+                <code class="mr-line" data-node-lines="meter"><i>14</i>            text: <em>"Checks passing"</em>, value: <span class="mr-num" data-mr-val>84</span>, max: <span class="mr-num">100</span>,</code>
+                <code class="mr-line" data-node-lines="meter"><i>15</i>            detail: <em data-mr-pct>"84%"</em>, face: editor.<u>Face</u>::<span class="mr-face" data-mr-face>Accent</span>),</code>
+                <code class="mr-line" data-node-lines="spark"><i>16</i>        editor.<u>UiNode</u>(id: <em>"spark"</em>, kind: editor.<u>NodeKind</u>::Sparkline,</code>
+                <code class="mr-line" data-node-lines="spark"><i>17</i>            text: <em>"Saves / day"</em>, detail: <em>"avg 18"</em>,</code>
+                <code class="mr-line" data-node-lines="spark"><i>18</i>            values: [8, 15, 12, 24, 19, 28, 22], face: editor.<u>Face</u>::<span class="mr-face" data-mr-face>Accent</span>),</code>
+                <code class="mr-line" data-node-lines="list"><i>19</i>        editor.<u>UiNode</u>(id: <em>"row.0"</em>, kind: editor.<u>NodeKind</u>::ListItem,</code>
+                <code class="mr-line" data-node-lines="list"><i>20</i>            text: <em id="mr-row-file">"retry.rs"</em>, detail: <em id="mr-row-line">"L14"</em>, icon: <em>"alert"</em>, active: <b>true</b>,</code>
+                <code class="mr-line" data-node-lines="list"><i>21</i>            action: Some(editor.<u>Action</u>(name: <em>"jump"</em>,</code>
+                <code class="mr-line" data-node-lines="list"><i>22</i>                int_arg: <span class="mr-num" id="mr-row-idx">13</span>, text_arg: <em id="mr-row-path">"src/retry.rs"</em>))),</code>
+                <code class="mr-line"><i>23</i>    ]</code>
+                <code class="mr-line"><i>24</i>    editor.<u>PluginView</u>(</code>
+                <code class="mr-line"><i>25</i>        title: <em data-mr-title>"Ship Check"</em>, mode_name: <em>"ship_check"</em>,</code>
+                <code class="mr-line"><i>26</i>        panel: editor.<u>UiDocument</u>(roots: <span id="mr-roots">[0, 1, 2, 3, 4]</span>,</code>
+                <code class="mr-line"><i>27</i>            nodes: nodes, layout: <em id="mr-layout">"sidebar"</em>),</code>
+                <code class="mr-line"><i>28</i>    )</code>
+                <code class="mr-line"><i>29</i>}</code>
+                <code class="mr-line"><i>30</i></code>
+                <code class="mr-line" data-update="jump"><i>31</i><b>pub fn</b> <strong>update</strong>(state: editor.<u>StateEnvelope</u>,</code>
+                <code class="mr-line" data-update="jump"><i>32</i>    ev: editor.<u>Event</u>) <b>-&gt;</b> editor.<u>StateEnvelope</u> <b>uses</b> [editor.jump_to]</code>
+                <code class="mr-line" data-update="jump"><i>33</i>{</code>
+                <code class="mr-line" data-update="jump"><i>34</i>    <b>match</b> ev {</code>
+                <code class="mr-line" data-update="jump"><i>35</i>        editor.<u>Event</u>::Action(a) =&gt; {</code>
+                <code class="mr-line" data-update="jump"><i>36</i>            <b>if</b> a.name == <em>"jump"</em> &amp;&amp; a.int_arg &gt;= 0 {</code>
+                <code class="mr-line" data-update="jump"><i>37</i>                <b>let</b> _ = editor.jump_to(a.text_arg, a.int_arg)</code>
+                <code class="mr-line" data-update="jump"><i>38</i>            }</code>
+                <code class="mr-line" data-update="jump"><i>39</i>            state</code>
+                <code class="mr-line" data-update="jump"><i>40</i>        },</code>
+                <code class="mr-line" data-update="jump"><i>41</i>        _ =&gt; state,</code>
+                <code class="mr-line" data-update="jump"><i>42</i>    }</code>
+                <code class="mr-line" data-update="jump"><i>43</i>}</code>
+                <code class="mr-line" data-update="pure" hidden><i>31</i><b>pub pure fn</b> <strong>update</strong>(state: editor.<u>StateEnvelope</u>,</code>
+                <code class="mr-line" data-update="pure" hidden><i>32</i>    ev: editor.<u>Event</u>) <b>-&gt;</b> editor.<u>StateEnvelope</u> { state }</code>
+              </div>
+            </div>
+
+            <div class="studio-pane studio-preview" id="mr-preview" data-tone="Accent" data-layout="sidebar">
+              <div class="filebar">
+                <span class="file"><b class="ui-dot" aria-hidden="true"></b><span id="pv-tab">Ship Check</span></span>
+                <span class="sub" id="pv-layout-tag">sidebar · Rune UI</span>
+              </div>
+
+              <div class="pv-stage">
+                <div class="pv-panel">
+                  <div class="pv-header">
+                    <strong id="pv-header-title">Ship Check</strong>
+                    <span>src/retry.rs</span>
+                  </div>
+
+                  <div class="pv-hero">
+                    <div class="pv-hero-top">
+                      <span class="pv-badge" id="pv-tone-badge">Accent</span>
+                      <span class="pv-kind">HeroCard</span>
+                    </div>
+                    <h2 id="pv-hero-title">Ship Check</h2>
+                    <p>3 diagnostics</p>
+                  </div>
+
+                  <div class="pv-widgets">
+                    <div class="pv-card" id="pv-meter">
+                      <div class="pv-card-head">
+                        <span>Checks passing</span>
+                        <strong id="pv-meter-label">84%</strong>
+                      </div>
+                      <progress id="pv-meter-bar" class="pv-progress" value="84" max="100" aria-label="Checks passing"></progress>
+                    </div>
+
+                    <div class="pv-card" id="pv-spark">
+                      <div class="pv-card-head">
+                        <span>Saves / day</span>
+                        <strong>avg 18</strong>
+                      </div>
+                      <svg class="pv-spark" viewBox="0 0 140 34" role="img" aria-label="Sparkline of daily saves: 8, 15, 12, 24, 19, 28, 22">
+                        <rect x="2" y="24" width="14" height="10" rx="2.5"></rect>
+                        <rect x="22" y="16" width="14" height="18" rx="2.5"></rect>
+                        <rect x="42" y="19" width="14" height="15" rx="2.5"></rect>
+                        <rect x="62" y="6" width="14" height="28" rx="2.5"></rect>
+                        <rect x="82" y="11" width="14" height="23" rx="2.5"></rect>
+                        <rect x="102" y="2" width="14" height="32" rx="2.5"></rect>
+                        <rect x="122" y="8" width="14" height="26" rx="2.5"></rect>
+                      </svg>
+                    </div>
+                  </div>
+
+                  <div class="pv-list" id="pv-list" role="group" aria-label="Interactive plugin list items">
+                    <div class="pv-list-head"><span>Choose a sample jump target</span><span>3</span></div>
+                    <button type="button" class="pv-row" data-row-file="retry.rs" data-row-path="src/retry.rs" data-row-line="14" aria-pressed="true">
+                      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2"></circle><path d="M8 5v3.5M8 11.2h.01"></path></svg>
+                      <span class="pv-row-text">retry.rs</span>
+                      <span class="pv-row-detail">L14</span>
+                    </button>
+                    <button type="button" class="pv-row" data-row-file="config.mr" data-row-path="config.mr" data-row-line="8" aria-pressed="false">
+                      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2"></circle><path d="M8 5v3.5M8 11.2h.01"></path></svg>
+                      <span class="pv-row-text">config.mr</span>
+                      <span class="pv-row-detail">L8</span>
+                    </button>
+                    <button type="button" class="pv-row" data-row-file="parser.rs" data-row-path="src/parser.rs" data-row-line="42" aria-pressed="false">
+                      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2"></circle><path d="M8 5v3.5M8 11.2h.01"></path></svg>
+                      <span class="pv-row-text">parser.rs</span>
+                      <span class="pv-row-detail">L42</span>
+                    </button>
+                  </div>
+
+                  <div class="pv-stat" id="pv-stat">5 nodes · sidebar layout</div>
+                </div>
+              </div>
+
+              <div class="pv-inspector" aria-live="polite">
+                <div class="pv-insp-head">
+                  <span>Inspector · Permissions</span>
+                  <span id="pv-cap-mode" class="pv-cap-mode">Read + navigate</span>
+                </div>
+                <div class="pv-caps">
+                  <span class="cap">Read the open file</span>
+                  <span class="cap">Read workspace information</span>
+                  <span class="cap cap-write" id="pv-cap-nav">Move around the editor</span>
+                </div>
+                <div class="pv-status" id="pv-status">Click a warning row to inspect its jump action</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="studio-foot">
+          <p>This demo uses sample data. Save the source to run it in Zeile. The editor reads your diagnostics. The charts and jump target are examples.</p>
+          <div class="studio-links">
+            <a href="/docs/#plugins">Plugin guide →</a>
+            <a href="https://github.com/niklas-heer/zeile/blob/v0.8.0/plugins/editor.mr">editor.mr ↗</a>
+            <a href="https://github.com/niklas-heer/zeile/tree/main/plugins">Built-in plugins ↗</a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div class="keyline"><div class="wrap"><span>Choose your keymap</span><ul><li>Helix</li><li>Neovim</li><li>Emacs</li><li>Doom Emacs</li><li>VS Code</li><li>Zed</li></ul></div></div>
+
+  <section id="programmable" class="wrap section">
+    <div class="kicker">Built on Morrow</div>
+    <h2>What can you build with Morrow?</h2>
+    <div class="pillars">
+      <div class="pillar">
+        <h3>Learn from the built-ins</h3>
+        <p>Open the source for Outline or the Org agenda. Both use the same <code>editor.mr</code> functions and panel controls you can use in your plugin.</p>
+      </div>
+      <div class="pillar">
+        <h3>Permissions checked upfront</h3>
+        <p>Plugins cannot open files or touch the network on their own. Zeile inspects every reachable <code>editor.*</code> call before running and asks before granting new permissions.</p>
+      </div>
+      <div class="pillar">
+        <h3>Test changes before you install</h3>
+        <p>Write a test next to your plugin. Set up sample editor responses with <code>mock</code>, then run <code>zeile plugin test</code> to check your changes.</p>
+      </div>
+    </div>
+    <div class="pillar-links">
+      <a class="more" href="/docs/#plugins">Write a Morrow plugin →</a>
+      <a class="more" href="/docs/#configuration">Edit your settings →</a>
+      <a class="more" href="https://github.com/niklas-heer/zeile/blob/main/plugins/README.md">Read the plugin source ↗</a>
+    </div>
+  </section>
+
+  <section id="board" class="wrap notes-demo board-showcase">
+    <div class="pitch">
+      <div class="kicker">In development · on main</div>
+      <h2>This board is a Morrow plugin.</h2>
+      <p>Click <strong>Mark done</strong> and the plugin checks a box in your Markdown file. Undo it in the editor and the task reopens. The same plugin adds commands, gutter marks and its own keyboard mode.</p>
+      <div class="actions">
+        <a class="btn" href="/docs/#programming">Try the source build →</a>
+        <a class="more" href="https://github.com/niklas-heer/zeile/tree/main/examples/task_board">Read the plugin ↗</a>
+      </div>
+    </div>
+    <a class="board-shot" href="/assets/morrow/board.webp"><img src="/assets/morrow/board.webp" width="1920" height="1200" loading="lazy" alt="Task Board showing three columns of tasks from release.md"></a>
+  </section>
+
+  <section id="features" class="band">
+    <div class="wrap section">
+      <div class="kicker">Inside Zeile</div>
+      <h2>From your first plugin to the review.</h2>
+      <div id="workbench" class="gallery">
+        <div class="choices" aria-label="Editor screenshots" role="group">
+          <button id="morrow" data-shot="morrow" data-guide="plugins" aria-pressed="true"><b>Morrow plugins</b><span>Check a plugin as you write it. Read its permission requests and run tests against mocks before you install it.</span></button>
+          <button data-shot="live_notes" data-guide="live-notes" aria-pressed="false"><b>Live notes</b><span>Follow a function from your notes into a split. Edit it once and every linked example follows.</span></button>
+          <button data-shot="compact" data-guide="editing" aria-pressed="false"><b>Code editor</b><span>Keep the current symbol beside your tabs. Reopen a project with your splits, selections and scroll positions intact.</span></button>
+          <button data-shot="git_workbench" data-guide="git" aria-pressed="false"><b>Git workbench</b><span>Stage just the hunks you want, check the diff and write a commit. Review pull requests in the same window.</span></button>
+          <button data-shot="compare" data-guide="agents" aria-pressed="false"><b>Agent comparisons</b><span>Give two agents the same problem. Compare their replies, errors and changed files side by side.</span></button>
+          <button data-shot="org" data-guide="planning" aria-pressed="false"><b>Org agenda</b><span>Fold a project outline, cycle task states and check upcoming deadlines across your Org files.</span></button>
+        </div>
+        <figure>
+          <p id="description"></p>
+          <a id="zoom" href="/assets/v08/morrow.webp" aria-label="Enlarge screenshot"><img id="shot" width="1920" height="1200" src="/assets/v08/morrow.webp" loading="lazy" alt="Morrow plugins in Zeile"><span aria-hidden="true">⤢</span></a>
+          <figcaption><a id="guide" href="/docs/#plugins">Morrow plugins guide →</a><div><button id="prev" aria-label="Previous screenshot">←</button><span id="position" aria-live="polite">01 / 06</span><button id="next" aria-label="Next screenshot">→</button></div></figcaption>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <section id="live-notes" class="wrap section">
+    <div class="notes-demo">
       <div class="pitch">
-        <a class="release" href="https://github.com/niklas-heer/zeile/releases/tag/v0.8.0"><b>v0.8.0</b> See what’s new <span aria-hidden="true">→</span></a>
-        <h1>Your code, live<br><em>in Markdown.</em></h1>
-        <p>Zeile is a native code editor built in Rust. Link a function in Markdown and watch the example update as you type, even before you save.</p>
-        <div class="actions"><a class="btn primary" href="#install"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>Get Zeile</a><a class="btn" href="/docs/">Read the docs <span aria-hidden="true">→</span></a></div>
-        <div class="meta">Open source <i>·</i> MIT license <i>·</i> Linux &amp; macOS</div>
+        <div class="kicker">Live Markdown notes</div>
+        <h2>Your code, live in Markdown.</h2>
+        <p>Link a function in a Markdown note and edit the source in a split. The embedded example updates as you type, even before you save.</p>
+        <a class="more" href="/docs/#live-notes">Live notes guide →</a>
       </div>
       <div class="play" aria-label="Interactive example of live notes" role="group">
         <div class="editor">
@@ -61,28 +343,14 @@
       </div>
     </div>
   </section>
-  <div class="keyline"><div class="wrap"><span>Choose your keymap</span><ul><li>Helix</li><li>Neovim</li><li>Emacs</li><li>Doom Emacs</li><li>VS Code</li><li>Zed</li></ul></div></div>
-  <section id="features" class="wrap section">
-    <div class="kicker">Inside Zeile</div>
-    <h2>From the first edit to the review.</h2>
-    <div id="workbench" class="gallery">
-      <div class="choices" aria-label="Editor screenshots" role="group">
-        <button data-shot="live_notes" data-guide="live-notes" aria-pressed="true"><b>Live notes</b><span>Follow a function from your notes into a split. Edit it once and every linked example follows.</span></button>
-        <button data-shot="compact" data-guide="editing" aria-pressed="false"><b>Code editor</b><span>Keep the current symbol beside your tabs. Reopen a project with your splits, selections and scroll positions intact.</span></button>
-        <button data-shot="git_workbench" data-guide="git" aria-pressed="false"><b>Git workbench</b><span>Stage just the hunks you want, check the diff and write a commit. Review pull requests in the same window.</span></button>
-        <button data-shot="compare" data-guide="agents" aria-pressed="false"><b>Agent comparisons</b><span>Give two agents the same problem. Compare their replies, errors and changed files side by side.</span></button>
-        <button data-shot="org" data-guide="planning" aria-pressed="false"><b>Org agenda</b><span>Fold a project outline, cycle task states and check upcoming deadlines across your Org files.</span></button>
-        <button id="morrow" data-shot="morrow" data-guide="plugins" aria-pressed="false"><b>Morrow plugins</b><span>Check a plugin as you write it. Read its permission requests and run tests against mocks before you install it.</span></button>
-      </div>
-      <figure>
-        <p id="description"></p>
-        <a id="zoom" href="/assets/v08/live_notes.webp" aria-label="Enlarge screenshot"><img id="shot" width="1920" height="1200" src="/assets/v08/live_notes.webp" loading="lazy" alt="Live notes in Zeile"><span aria-hidden="true">⤢</span></a>
-        <figcaption><a id="guide" href="/docs/#live-notes">Live notes guide →</a><div><button id="prev" aria-label="Previous screenshot">←</button><span id="position" aria-live="polite">01 / 06</span><button id="next" aria-label="Next screenshot">→</button></div></figcaption>
-      </figure>
-    </div>
-  </section>
+
   <section class="band" id="install"><div class="wrap section install">
-    <div><div class="kicker">Get Zeile · v0.8.0</div><h2>Try it on your machine.</h2><p>Open the Start Page and choose <strong>Try live notes</strong>. The tour works offline and keeps both sample files in memory.</p><a class="more" href="/docs/#installing">Installation guide →</a></div>
+    <div>
+      <div class="kicker">Get Zeile · v0.8.0</div>
+      <h2>Try it on your machine.</h2>
+      <p>Run <code>zeile init plugin my_tool</code> to scaffold a plugin with tests. Or open the Start Page and choose <strong>Try live notes</strong> for an offline tour.</p>
+      <a class="more" href="/docs/#installing">Installation guide →</a>
+    </div>
     <div class="download">
       <h3>Linux <span>x86-64</span></h3>
       <p>For Intel and AMD systems with glibc 2.39 or newer.</p>

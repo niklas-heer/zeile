@@ -57,14 +57,17 @@ for path, page in pages.items():
         check_link(str(path.relative_to(PUBLIC)), target)
 for target in re.findall(r"url\(([^)]+)\)", (PUBLIC / "style.css").read_text()):
     check_link("style.css", target)
-for target in re.findall(r"\]\(([^)]+)\)", (ROOT / "README.md").read_text()):
-    if "://" in target:
-        check_link("/", target)
-    else:
-        assert (ROOT / target).exists(), f"README links to missing {target}"
+guides = ["README.md", "docs/programming.md", "examples/task_board/README.md", "plugins/README.md"]
+for filename in guides:
+    source = ROOT / filename
+    for target in re.findall(r"\]\(([^)]+)\)", source.read_text()):
+        if "://" in target:
+            check_link("/", target)
+        elif local := urlsplit(target).path:
+            assert (source.parent / local).exists(), f"{filename} links to missing {target}"
 for filename in ["README.md", "site/public/index.html", "site/public/docs/index.html"]:
     content = (ROOT / filename).read_text()
     assert ARCHIVE.removesuffix(".tar.gz") in content, f"Missing {ARCHIVE} in {filename}"
     for ref in re.findall(r"/releases/(?:tag|download)/(v[0-9.]+)", content):
         assert ref == TAG, f"Stale {ref} in {filename}"
-print(f"Verified {len(pages)} pages, README, assets and {TAG} release links.")
+print(f"Verified {len(pages)} pages, {len(guides)} guides, assets and {TAG} release links.")
