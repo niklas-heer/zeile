@@ -48,6 +48,9 @@ Options:
                            code       Rust with tabs, git gutter, a warning, and the outline
                            markdown   rich Markdown with a live Mermaid diagram
                            live_notes Markdown and its linked Rust function side by side
+                           compact    compact editor with tabs and breadcrumbs
+                           compare    two agent results side by side
+                           morrow     plugin editor with test results
                            time_travel replay a Morrow plugin with a different input
                            git        the Morrow git status buffer with a diff preview
                            palette    the unified palette with a live file preview

@@ -52,6 +52,9 @@ pub const SCENES: &[&str] = &[
     "reviews",
     "time_travel",
     "live_notes",
+    "compare",
+    "morrow",
+    "compact",
 ];
 
 /// The manifest beside the sample parser: a second tab in the code scenes.
@@ -241,6 +244,23 @@ pub fn apply(c: &mut Controller, name: &str) {
     reset(c);
     match name {
         "code" => code(c),
+        "compact" => {
+            c.compact_chrome = true;
+            code(c);
+        }
+        "compare" => compare(c),
+        "morrow" => {
+            let source = crate::templates::plugin_source("my_plugin");
+            open_highlighted(
+                c,
+                SceneBuffer::Scratch("my_plugin.mr"),
+                &source,
+                LanguageId::Morrow,
+                0..source.lines().count(),
+            );
+            c.show_authoring_report(zeile_plugin_host::authoring::check_source(&source, true));
+            c.open_inspector(Some(crate::inspector::InspectorTab::Morrow));
+        }
         "markdown" => markdown(c),
         "git" => git(c),
         "palette" => palette(c),
@@ -2017,4 +2037,54 @@ fn wrapped(c: &mut Controller, source: &WrappedSource) {
         c.plugin_action("wrapped", Action::new(format!("wrap:period:{period}")));
     }
     c.ws.clear_status();
+}
+
+/// Compare two offline attempts at the same task.
+fn compare(c: &mut Controller) {
+    use zeile_ui_rune::AgentStudioCmd;
+    seed_agent_threads(c);
+    let mut other = c.agents.threads[0].clone();
+    other.status = ThreadStatus::Done;
+    other.pending_approval = None;
+    other.session_id = None;
+    other.branch = Some("zeile/parser-tests".into());
+    other.worktree_path = Some(c.root.join(".zeile-worktrees/parser-tests"));
+    other.id = "th-parser-tests".to_owned();
+    other.title = "Keep parser errors local".to_owned();
+    other.provider_id = "codex".to_owned();
+    other.model = "gpt-5.4".to_owned();
+    other.turns = vec![
+        c.agents.threads[0].turns[0].clone(),
+        turn(
+            "assistant",
+            "I kept ParseError next to the parser and added regression tests for blank lines, comments and invalid keys. All 18 tests passed.",
+            vec![tool(
+                "test-parser",
+                "Bash",
+                "cargo test -p zeile-config",
+                None,
+                "done",
+                960,
+            )],
+            0,
+        ),
+    ];
+    other.touched_files = vec![
+        AgentFileChange {
+            path: "src/config.rs".into(),
+            added: 21,
+            removed: 5,
+            summary: "Inline ParseError".into(),
+        },
+        AgentFileChange {
+            path: "tests/parser.rs".into(),
+            added: 36,
+            removed: 0,
+            summary: "Regression tests".into(),
+        },
+    ];
+    c.agents.threads.insert(1, other);
+    c.open_agent_studio();
+    c.agent_command(AgentStudioCmd::ToggleCompare);
+    c.agent_command(AgentStudioCmd::CompareWith("th-parser-tests".into()));
 }

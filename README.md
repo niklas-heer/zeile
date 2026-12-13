@@ -20,11 +20,45 @@ Open this README from the Zeile repository root to try the link below. It shows 
 
 Choose **Open** on the card or press `g f` on the link in Helix. Zeile opens the source beside your note. The card shows the first ten lines and marks unsaved edits. Use the pencil to edit the link. If you rename the function, update the link too.
 
-Zeile reads direct paths to UTF-8 Rust files up to 8 MiB inside the workspace. It skips symbolic links and reports missing or ambiguous names on the card.
+You can link to functions in Rust, Python, JavaScript, Go, C, Bash and Morrow. For configuration files or a few specific lines, give a line number or an inclusive range. Line numbers start at 1.
+
+| What to show | Markdown |
+| --- | --- |
+| A Python method | `![[client.py#Client.retry]]` |
+| A JavaScript method | `![[src/view.js#View.render]]` |
+| A Go method | `![[server.go#(*Server).Serve]]` |
+| A plugin’s view | `![[plugins/outline.mr#view]]` |
+| One line of JSON | `![[package.json#L2]]` |
+| Lines 10 through 25 of TOML | `![[Cargo.toml#L10-L25]]` |
+
+Zeile reads UTF-8 files up to 8 MiB inside the workspace. Use direct paths. Zeile skips symbolic links and reports missing or ambiguous names on the card. Line references stay at their numbers when the file changes.
+
+## Compare two agent results
+
+In Agent Studio, select a thread and press `Alt+C` or choose **Compare**. Pick a second thread to see both replies, any errors, tool activity and the files each thread changed. Matching line counts can represent different edits. Open a thread to review its changes or respond to a pending approval.
+
+![Two attempts at the same parser task in Agent Studio](assets/screenshots/compare.png)
+
+Press `j` or `k` to try another thread, `x` to swap sides and `Esc` to leave the comparison.
+
+## Try a Morrow plugin
+
+Choose **New Morrow plugin from template** in the command palette. Zeile opens a scratch plugin and checks it as you edit. In the Inspector, choose **Run tests**. Select **Go to line** on a result to jump to the test or compiler error.
+
+![Morrow plugin with three passing tests and a preview of the editor calls it uses](assets/screenshots/morrow.png)
+
+In Helix, `space h m` checks the current plugin and `space h M` runs its tests. The tests use mocks for editor calls. Checking a draft leaves installed plugins and permissions alone.
+
+## Make room for code
+
+Choose **Compact chrome** beside the Zen button or press `space t d` in Helix. The path moves into the tab strip, freeing 36 points of height in a single pane. The setting follows the project.
+
+![Compact layout with tabs and the current symbol on one row](assets/screenshots/compact.png)
+
+Reopen a project to return to your splits, focused pane, selections, view modes and top source lines. Markdown and Org panes also restore folds whose headings still match. A partially visible table or diagram reopens at the top of its row. Save edits before quitting. Sessions leave out buffer contents.
 
 ## More features
 
-- **Session restore.** Reopen a project to return to your splits, focused pane, selections and Markdown view. Code panes also remember their scroll position. Save edits before quitting. Sessions leave out buffer contents.
 - **T3 Code-style Multi-Project AI Agent Studio (`space A`, `Ctrl/Cmd+Shift+A`).** Orchestrate parallel coding-agent threads across all your `repot` projects with optional isolated `git worktree` checkouts, streaming turns, tool-call cards, inline approvals, and Live Edit Follow (`space F`). Integrates **9 TOS-safe official provider lanes** with zero OAuth spoofing or private web scraping: official first-party CLIs (`claude`, `codex`, `gemini`), open ACP harnesses (`pi`, `opencode`, or custom `ZEILE_ACP_ARGV`), official BYOK APIs (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` passed via stdin-only curl config), and local `Ollama`. Threads persist privately in `~/.local/share/zeile/threads.db` (`0600` permissions).
 - **Six built-in keymap homes including VS Code and Zed (`space t k`, `Ctrl/Cmd+K Ctrl/Cmd+S`).** Choose **Helix**, **Neovim**, **Emacs**, **Doom Emacs**, **VS Code**, or **Zed** from the Start Page or Config Studio. VS Code and Zed homes start in modeless editing (typing inserts immediately, `Esc` clears selections without trapping you in Normal mode, and native `Cmd`/`Ctrl` shortcuts work out of the box).
 
@@ -131,12 +165,14 @@ cargo build --release -p zeile-app
 
 ## Quick start and CLI
 
-Open a file or try any of the 21 built-in demo scenes (`code`, `light`, `start`, `live_notes`, `time_travel`, `palette`, `whichkey`, `git_workbench`, `reviews`, `settings`, `markdown`, `git`, `stress`, `themes`, `inspector`, `org`, `graph`, `zen`, `agent`, `terminal`, `wrapped`):
+Open a file or try one of the 24 demo scenes. Run `zeile --help` for the full list.
 
 ```sh
 zeile path/to/file.rs
 zeile --scene live_notes --snap live-notes.png --size 1280x800
-zeile --scene agent
+zeile --scene compare
+zeile --scene morrow
+zeile --scene compact
 zeile --scene wrapped
 zeile --scene graph --snap preview.png --size 1280x800
 ```
@@ -146,6 +182,8 @@ Headless CLI subcommands support `--json` for scripts and AI workflows:
 ```sh
 zeile doctor --json                # Check config, Omarchy theme, repot, SQLite DB, and plugins
 zeile init plugin my_tool          # Scaffold a Morrow plugin repo with tests
+zeile plugin check my_tool/src/my_tool.mr
+zeile plugin test my_tool/src/my_tool.mr --json
 zeile init theme my-palette        # Scaffold a pure Morrow theme repo
 zeile init config                  # Write a starter ~/.config/zeile/config.mr
 zeile plugin install owner/repo    # Install a plugin or theme from GitHub or a local folder
@@ -209,8 +247,11 @@ Architectural decisions are recorded in [decisions/](decisions/).
 
 ## Development
 
+Run the workspace checks and the [release benchmarks](docs/benchmarks.md) from the repository root.
+
 ```sh
 mise run check
+mise run bench
 ```
 
 ## License

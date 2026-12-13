@@ -3288,7 +3288,7 @@ fn the_shell_scenes_show_what_they_promise() {
     let mut c = Controller::new(ControllerOptions::isolated(&dir));
     assert_eq!(
         crate::scenes::SCENES.len(),
-        21,
+        24,
         "all headless scenes including the live notes tour"
     );
 
@@ -3337,6 +3337,23 @@ fn the_shell_scenes_show_what_they_promise() {
     for heading in ["How it fits together", "Find anything", "Themes"] {
         assert!(outline.contains(heading), "{outline}");
     }
+
+    c.apply_scene("compact");
+    assert!(c.chrome().compact_chrome);
+    c.apply_scene("compare");
+    assert!(!c.chrome().compact_chrome);
+    let comparison = c.agent_studio().unwrap().compare.as_ref().unwrap();
+    assert!(comparison.ready());
+    assert_eq!(comparison.files.len(), 3);
+    c.apply_scene("morrow");
+    assert!(c.agent_studio().is_none());
+    assert_eq!(
+        c.authoring
+            .report(c.plugin_draft().unwrap())
+            .unwrap()
+            .tests_passed,
+        3
+    );
 
     // `--theme NAME` repaints any scene, and an unknown name says so.
     c.scene_theme = Some("tokyo-night".to_owned());
