@@ -22,7 +22,13 @@ Press `Space b` in the Helix keymap to switch files. Run `:plugin-source buffers
 
 Select text and run `:plugin-mode editing`. Press `p` to wrap each selection in parentheses or `s` to sort selected lines and remove duplicates. Press `Esc` and undo with `u`. All [ten editing commands](plugins/editing.mr) use the same public interface available to your plugins.
 
-The [programming guide](docs/programming.md) covers native controls, plugin commands and 14 built-in tools you can replace. Or [design a panel in the browser](https://zeile.nheer.com/#studio), choose **Save .mr** and open the file in Zeile.
+The [programming guide](docs/programming.md) covers native controls, plugin commands and 21 tools you can replace on `main`. Or [design a panel in the browser](https://zeile.nheer.com/#studio), choose **Save .mr** and open the file in Zeile.
+
+## Give a file its own interface
+
+With a [build from main](#install), run `zeile --scene pulse`. Click Monday, then choose **Show source**. One digit changed in the file. Press `u` in the Helix keymap to undo it. [Pulse](examples/pulse/) defines the file type, highlights the text and renders the controls in Morrow.
+
+Try `zeile --scene structural` to [change how selections move](docs/motions.md), `zeile --scene drawing` to build [interactive charts](docs/drawing.md), or `zeile --scene layout` to [rearrange the window](docs/layout.md). Use [shared modules](docs/modules.md) across your tools and [package a plugin](docs/sharing.md) for someone else.
 
 ## Keep code examples up to date
 

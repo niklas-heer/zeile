@@ -20,6 +20,15 @@ The preview runs `init`, `update` and `view` in a sandbox. It sees one pane with
 
 ![The Morrow draft and its working preview](../site/public/assets/morrow/preview.webp)
 
+## Try the programmable editor on main
+
+- Run `zeile --scene pulse` to [turn text into an interactive tracker](projections.md). Set the weekly goal in an installed copy to try [per-project storage](storage.md).
+- Run `zeile --scene structural` and press `+` to expand a selection. The [motions guide](motions.md) explains how to write your own text objects.
+- Run `zeile --scene drawing` and choose **Sketch** to plot points. [Drawings](drawing.md) work in panels and source blocks.
+- Run `zeile --scene layout` to try [bottom tabs and a left sidebar](layout.md).
+
+Reuse functions through [shared modules](modules.md). To find examples in a checkout, run `zeile plugin catalog examples`. The [sharing guide](sharing.md) covers testing, packing and installing an offline bundle.
+
 ## Make the buffer switcher yours
 
 Press `Space b` to see the open files. The [buffer switcher](../plugins/buffers.mr) puts the previous file first. You can change that behavior or build a picker of your own.
@@ -142,7 +151,7 @@ Use `open_plugin_buffer:task_board` for a keyboard-driven split. Use `inspect_pl
 
 Zeile evaluates the optional pure `extensions()` export when loading a plugin. Automatic hooks observe changes between frames, so several keystrokes may produce one change event. The action carries the event name in `text_arg` and source buffer ID in `int_arg`. A hook can update the plugin’s state. The broker refuses edits, navigation and background requests from hooks.
 
-A replacement can target `start`, `git`, `agent`, `settings`, `file_picker`, `project_picker`, `buffer_picker`, `global_search`, `theme_picker`, `keymap_picker`, `outline`, `diagnostics`, `file_tree` or `wrapped`. A missing, unapproved or failing replacement falls back to the built-in tool. The command palette, Inspector, plugin manager and approval dialogs remain available to recover your configuration.
+A replacement can target `start`, `git`, `agent`, `settings`, `file_picker`, `project_picker`, `buffer_picker`, `global_search`, `theme_picker`, `keymap_picker`, `outline`, `diagnostics`, `file_tree` or `wrapped`. On `main`, you can also replace `git_status`, `org_mode`, `vault_graph`, `agent_studio`, `terminal_panel`, `forge_reviews` and `editing`. These names select plugin panels. Replacing the terminal panel leaves the terminal session running. Replacing a tool leaves commands you bound explicitly to the original plugin intact. A missing, unapproved or failing replacement falls back to the built-in tool. The command palette, Inspector, plugin manager and approval dialogs remain available to recover your configuration.
 
 ## Ask for text from a command
 

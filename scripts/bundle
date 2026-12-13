@@ -47,6 +47,7 @@ sed -e "s/<string>VERSION</<string>$version</" -e "s/<string>BUILD</<string>$bui
 cp "$icns" "$app/Contents/Resources/AppIcon.icns"
 cp LICENSE "$app/Contents/Resources/LICENSE"
 cp README.md "$app/Contents/Resources/README.md"
+scripts/install-examples "$app/Contents/Resources"
 plutil -lint -s "$app/Contents/Info.plist"
 
 if [[ -n "$identity" ]]; then

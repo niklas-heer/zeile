@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Stage the same offline programming guide and runnable Morrow projects for both packages.
+set -euo pipefail
+dest=${1:?expected a staging directory}
+
+stage_file() {
+    mkdir -p "$dest/$(dirname "$1")"
+    install -m644 "$1" "$dest/$1"
+}
+
+# Use explicit paths so a local draft cannot slip into a release.
+for file in plugins/{agent_studio,buffers,default_config,diagnostics,editing,editor,files,forge_reviews}.mr \
+    plugins/{git_status,org_mode,outline,plugin_manager,projects,terminal_panel,vault_graph,wrapped}.mr \
+    plugins/README.md docs/{programming,layout,modules,motions,storage,sharing,drawing,projections}.md \
+    examples/pulse/week.pulse \
+    site/public/assets/v09/board.webp site/public/assets/morrow/preview.webp \
+    crates/zeile-plugin-host/tests/live_editing.rs; do
+    stage_file "$file"
+done
+for project in task_board structural_editing pulse drawing; do
+    for file in README.md zeile-plugin.toml "src/$project.mr"; do
+        stage_file "examples/$project/$file"
+    done
+done
