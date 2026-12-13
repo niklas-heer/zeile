@@ -275,11 +275,14 @@ fn init_project(env: &CliEnv, a: &Args, name: &str, theme: bool) -> Result<Repor
             f.strip_prefix(&dir).unwrap_or(f).display()
         ));
     }
-    text.push_str(&format!(
-        "\nNext: push it to a Git repository, then `zeile plugin install <owner>/<repo>`.\n\
-         Local test: `zeile plugin install {}`\n",
-        dir.display()
-    ));
+    if !theme {
+        text.push_str(&format!(
+            "\nFrom the new project directory, check the plugin and run its tests.\n  zeile plugin check src/{name}.mr\n  zeile plugin test src/{name}.mr\n"
+        ));
+    }
+    text.push_str(
+        "\nTo install locally, run `zeile plugin install .` inside the project directory.\n",
+    );
     let files: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
     Ok(Report::ok(
         json!({ "ok": true, "kind": kind, "name": name, "dir": dir.display().to_string(), "files": files }),

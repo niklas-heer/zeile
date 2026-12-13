@@ -952,14 +952,13 @@ pub fn scaffold_plugin_project(target_dir: &Path, name: &str) -> Result<Vec<Path
         .replace("{{name}}", name)
         .replace("{{title}}", &title);
     let readme = format!(
-        "# {title}\n\nA [Zeile](https://github.com/niklas-heer/zeile) plugin written in Morrow.\n\n\
-         ## Install\n\n```sh\nzeile plugin install <owner>/<repo>\n```\n\n\
-         Before publishing, install straight from this directory with \
-         `zeile plugin install ./path/to/{name}`.\n\n\
-         Then add `\"{name}\"` to `plugins` in `config.mr`.\n\n\
-         ## Develop\n\nThe plugin lives in `src/{name}.mr`. It exports `init`, `update`, and `view` \
-         from Zeile's `editor.mr` ABI. Run its `test` blocks with Zeile's plugin test runner \
-         before publishing.\n"
+        "# {title}\n\nA [Zeile](https://zeile.nheer.com/) plugin written in Morrow.\n\n\
+         ## Develop\n\nEdit `src/{name}.mr`. The plugin exports `init`, `update` and `view`. \
+         Run these commands from this directory to check the plugin and run its tests.\n\n\
+         ```sh\nzeile plugin check src/{name}.mr\nzeile plugin test src/{name}.mr\n```\n\n\
+         The tests use mocks for editor calls. In Zeile, open the Morrow tab in the Inspector to check unsaved edits.\n\n\
+         ## Install\n\nRun `zeile plugin install .` here or `zeile plugin install <owner>/<repo>` from a published repository. \
+         Then add `\"{name}\"` to `plugins` in `config.mr`.\n"
     );
     write_new_files(
         target_dir,

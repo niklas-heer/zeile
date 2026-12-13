@@ -2265,6 +2265,12 @@ fn cli_init_scaffolds_plugins_themes_and_config() {
     // A plugin that compiles against the ABI, tests included.
     let v = cli_json(&env, &["init", "plugin", "word_tally", "--json"]);
     assert_eq!(v["files"].as_array().unwrap().len(), 3);
+    let readme = std::fs::read_to_string(dir.join("word_tally/README.md")).unwrap();
+    assert!(readme.contains("zeile plugin test src/word_tally.mr"));
+    let (code, out, err) = cli(&env, &["init", "plugin", "counter"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("zeile plugin check src/counter.mr"));
+    assert!(out.contains("zeile plugin test src/counter.mr"));
     let src = std::fs::read_to_string(dir.join("word_tally/src/word_tally.mr")).unwrap();
     zeile_protocol::compile_plugin(&src, true).expect("the scaffold compiles");
     let (code, _, err) = cli(&env, &["init", "plugin", "word_tally"]);

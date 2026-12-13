@@ -4,7 +4,8 @@
 //! Its buttons send `PluginAction`s for the pseudo-plugin [`INSPECTOR`] (`inspector:tab:keys`,
 //! `inspector:verify_replay:42`, ...), which the controller handles itself.
 //!
-//! Morrow v1.0 tooling lives on two tabs. Profile: fuel hotspots, regression replays, sealed
+//! The Morrow tab checks draft plugins and runs their tests with mocks.
+//! Profile shows fuel hotspots, regression replays, sealed
 //! checkpoints, symbolic branch exploration (`inspector:explore`), and the behavioral impact
 //! of a pending reload (`inspector:impact`). Replays: the recorded host calls of the newest
 //! recorded run, a what-if fork of it (`inspector:fork_replay`), and a `.mr` regression test

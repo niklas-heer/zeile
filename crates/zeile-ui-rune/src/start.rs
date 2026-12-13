@@ -77,7 +77,7 @@ const THEMES: [(&str, &str); 3] = [
 const TOUR_PITCH: &str = "Edit a Rust function and watch it update in a Markdown note.";
 
 /// The reassurance under the pitch: the tour needs nothing from the person.
-const TOUR_NOTE: &str = "Nothing to install or set up. About a minute.";
+const TOUR_NOTE: &str = "Try it offline in a minute. Both files stay in memory.";
 
 /// The page: a short header, the live-notes invitation with every action beside it, then
 /// keymap, theme, and recent projects. Everything that acts sits in the first screenful of a
