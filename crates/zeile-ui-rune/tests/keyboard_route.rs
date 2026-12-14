@@ -57,6 +57,27 @@ fn runtime(side: SidebarSide) -> Runtime<UiState> {
     rt
 }
 
+#[test]
+fn a_read_only_sidebar_still_allows_keyboard_resizing() {
+    let mut host = SimpleHost::new(Workspace::with_text(TEXT));
+    host.set_sidebar(vec![SidebarPanel {
+        plugin: "info".into(),
+        title: "Information".into(),
+        document: UiDocument {
+            roots: vec![0],
+            nodes: vec![UiNode::new("notice", NodeKind::Text)],
+            ..Default::default()
+        },
+    }]);
+    let mut rt = zeile_ui_rune::build_app(Box::new(host), LaunchSpec::default())
+        .headless_runtime(SIZE, Env::new(true, 2.0));
+    settle(&mut rt);
+    press(&mut rt, Key::Function(6));
+    assert_eq!(focused(&rt).as_deref(), Some("sidebar-resize"));
+    press(&mut rt, Key::Function(6));
+    assert_eq!(focused(&rt), None);
+}
+
 fn settle(rt: &mut Runtime<UiState>) {
     for _ in 0..45 {
         rt.frame(1.0 / 60.0);

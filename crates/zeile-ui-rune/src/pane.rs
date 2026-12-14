@@ -528,7 +528,20 @@ pub(crate) fn render_pane(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
         .host
         .panel_document(pane.buffer_id)
         .is_some_and(|doc| doc.nodes.iter().any(|n| n.action.is_some()));
-    let has_blocks=focused && s.host.decorations(pane.buffer_id).and_then(|d|d.plugin.as_ref()).is_some_and(|p|p.blocks.iter().any(|block|matches!(block,IslandKind::PluginBlock{plugin,id,..} if s.host.source_panel(pane.buffer_id,plugin,id).is_some_and(|doc|doc.nodes.iter().any(|n|n.action.is_some())))));
+    let has_blocks = focused
+        && s.host
+            .decorations(pane.buffer_id)
+            .and_then(|d| d.plugin.as_ref())
+            .is_some_and(|p| {
+                p.blocks.iter().any(|block| {
+                    let IslandKind::PluginBlock { plugin, id, .. } = block else {
+                        return false;
+                    };
+                    s.host
+                        .source_panel(pane.buffer_id, plugin, id)
+                        .is_some_and(|doc| doc.nodes.iter().any(|n| n.action.is_some()))
+                })
+            });
     if has_actions
         || has_blocks
         || (focused

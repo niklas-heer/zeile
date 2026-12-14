@@ -193,9 +193,19 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
                 .child(center)
                 .children(hud);
             let rail = has_rail(s).then(|| {
-                s.focus_zones
-                    .borrow_mut()
-                    .extend(["sidebar-scroll".to_owned(), "sidebar-resize".to_owned()]);
+                // Rune cannot focus a group without any focusable children.
+                // Keep its grip reachable even for an empty or read-only panel.
+                if s.host.sidebar().iter().any(|panel| {
+                    panel
+                        .document
+                        .nodes
+                        .iter()
+                        .any(|node| node.action.is_some())
+                        || panel.document.has_graph()
+                }) {
+                    s.focus_zones.borrow_mut().push("sidebar-scroll".into());
+                }
+                s.focus_zones.borrow_mut().push("sidebar-resize".into());
                 sidebar(s, &t, &chrome)
             });
             let panes = crate::dock::with_panels(s, &t, cx, &chrome.layout, panes);
