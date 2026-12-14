@@ -57,7 +57,7 @@ Cloudflare serves files under `/assets/` with a one-year immutable cache policy.
 
 Run `scripts/check-upgrades /path/to/zeile` with the historical release tags in your checkout.
 After downloading the three draft archives into a directory, run
-`scripts/check-release-resources /path/to/downloads 1.4.0 --revision HEAD` from the repository root.
+`scripts/check-release-resources /path/to/downloads 1.5.0 --revision HEAD` from the repository root.
 This check needs Python 3.11 or later. It compares each shared file with the release commit.
 The app icon, Linux launcher and binaries are platform specific. Check signatures and checksums separately.
 
@@ -67,7 +67,7 @@ Use a GitHub draft to assemble all three archives from the same commit. On Apple
 
 The Mac build uses a dedicated Sparkle signing key in the login Keychain under `com.niklasheer.zeile`. Zeile 1.4.0 was the first release to use this key. Both the bundle build and the feed verifier require its public key in `packaging/sparkle-public-key.txt`. If the Keychain entry disappears, stop and restore it from a secure backup. Never put the private key in Git or a workflow.
 
-Run `scripts/check-macos build/Zeile.app` on the Mac. On Linux, run `scripts/check-appcast /path/to/downloads 1.4.0` with OpenSSL 3 to verify the final zip against the feed. Keep the appcast in every stable release. The app reads it from the GitHub latest release URL.
+Run `scripts/check-macos build/Zeile.app` on the Mac. On Linux, run `scripts/check-appcast /path/to/downloads 1.5.0` with OpenSSL 3 to verify the final zip against the feed. Keep the appcast in every stable release. The app reads it from the GitHub latest release URL.
 
 Download the Mac files from the draft, compare their SHA-256 digests with the Mac build and combine them with the Linux digest in `SHA256SUMS`. Upload that file and the Linux tarball. Check the draft contents against the build outputs before pushing the annotated version tag and publishing. Download all five files again into an empty folder and run `sha256sum -c SHA256SUMS` before updating the site.
 

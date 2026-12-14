@@ -5,7 +5,7 @@ cli=$(realpath "${1:?expected a path to the release binary}")
 shift
 cd "$(dirname "$0")/.."
 if [[ $# == 0 ]]; then
-    set -- v0.9.0 v0.10.0 v0.11.0 v0.12.0 v0.13.0 v0.14.0 v1.0.0 v1.1.0 v1.2.0 v1.3.0
+    set -- v0.9.0 v0.10.0 v0.11.0 v0.12.0 v0.13.0 v0.14.0 v1.0.0 v1.1.0 v1.2.0 v1.3.0 v1.4.0
 fi
 d=$(mktemp -d "${TMPDIR:-/tmp}/zeile-upgrades.XXXXXXXX")
 trap 'rm -rf "$d"' EXIT

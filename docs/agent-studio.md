@@ -38,13 +38,11 @@ Zeile includes the current folder, recent roots and projects from `repot list --
 
 ## Finish a task
 
-Choose **Settle** or press `Alt+X` when a thread is finished. A running turn must finish or stop first. Resolve pending approvals before settling. **Settled** holds the history, session and worktree. Choose **Reopen** to move a thread back to **Active** and continue it.
+Choose **Settle** or press `Alt+X` when a thread is finished. A running turn must finish or stop first. Resolve pending approvals before settling. **Settled** holds the history, session and worktree. Choose **Reopen** to move a thread back to **All** and continue it.
 
 Zeile saves threads, settlement, the grouping preference and trusted executable paths in its local thread database. Unsent drafts stay in memory while you switch conversations. Closing Zeile discards them.
 
-## Try the next Agent Studio
-
-These controls and the `zeile agent` commands are in development builds after 1.4.0.
+## Manage conversations
 
 ### Choose a default model
 
