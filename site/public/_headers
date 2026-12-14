@@ -8,5 +8,8 @@
 /assets/*
   Cache-Control: public, max-age=31536000, immutable
 
+/registry/*
+  Cache-Control: public, max-age=60, must-revalidate
+
 /environments/*
   Content-Disposition: attachment

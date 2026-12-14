@@ -1,5 +1,7 @@
 """Check static links, demo assets and release URLs without a network connection."""
 
+import argparse
+import hashlib
 import json
 import re
 from collections import Counter
@@ -7,6 +9,10 @@ import tomllib
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--release", action="store_true", help="also check the generated plugin registry")
+args = parser.parse_args()
 
 ROOT = Path(__file__).resolve().parent.parent
 PUBLIC = ROOT / "site/public"
@@ -99,6 +105,29 @@ for name in ("engineer", "minimal", "research", "studio", "writer"):
                    "studio": ["drawing"], "research": ["task_board"]}.get(name, []):
         files[f"plugins/{plugin}.mr"] = (ROOT / f"examples/{plugin}/src/{plugin}.mr").read_text()
     assert bundle["files"] == files, f"Regenerate {name} with scripts/export-environments"
+
+if args.release:
+    # A missing or stale generated catalog would break clean installs after deploy.
+    entries = json.loads((PUBLIC / "registry/v1.json").read_bytes())
+    projects = {}
+    for path in (ROOT / "examples").glob("*/zeile-plugin.toml"):
+        manifest = tomllib.loads(path.read_text())
+        if manifest.get("kind", "plugin") == "plugin":
+            projects[manifest["name"]] = (path.parent, manifest)
+    assert len(entries) == len(projects) > 0
+    for entry in entries:
+        bundle = entry["bundle"]
+        name = bundle["manifest"]["name"]
+        source, manifest = projects.pop(name)
+        assert bundle["zeile_version"] == VERSION, f"Rebuild {name} with Zeile {VERSION}"
+        assert bundle["manifest"]["version"] == manifest["version"], name
+        assert entry["requires"] == manifest.get("requires", {}), name
+        assert bundle["entry_sha256"] == hashlib.sha256((source / manifest["entry"]).read_bytes()).hexdigest(), name
+        for item in bundle["files"]:
+            path = (source / item["path"]).resolve()
+            assert path.is_relative_to(source.resolve()) and path.is_file(), path
+            assert hashlib.sha256(path.read_bytes()).hexdigest() == item["sha256"], path
+    print(f"Verified {len(entries)} registry projects against the release sources.")
 
 guides = [
     "README.md", f"docs/releases/{TAG}.md", "plugins/README.md",

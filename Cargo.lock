@@ -5603,7 +5603,7 @@ dependencies = [
 
 [[package]]
 name = "zeile-app"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "dirs",
  "morrow-lang",
@@ -5620,7 +5620,7 @@ dependencies = [
 
 [[package]]
 name = "zeile-core"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "encoding_rs",
  "ropey",
@@ -5630,7 +5630,7 @@ dependencies = [
 
 [[package]]
 name = "zeile-display"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "pulldown-cmark",
  "similar",
@@ -5639,7 +5639,7 @@ dependencies = [
 
 [[package]]
 name = "zeile-plugin-host"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "morrow-lang",
  "serde",
@@ -5650,7 +5650,7 @@ dependencies = [
 
 [[package]]
 name = "zeile-protocol"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "morrow-lang",
  "serde",
@@ -5659,7 +5659,7 @@ dependencies = [
 
 [[package]]
 name = "zeile-services"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "base64",
  "dirs",
@@ -5690,7 +5690,7 @@ dependencies = [
 
 [[package]]
 name = "zeile-ui-rune"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "rune",
  "rune-mermaid",

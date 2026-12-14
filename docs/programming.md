@@ -2,7 +2,9 @@
 
 Turn a Markdown checklist into a board, make a command that edits all your selections, or replace a tool you use every day. You can do all three in Morrow. Zeile supplies the native controls, document history and permission prompts.
 
-Start with [Zeile 1.1.0](https://zeile.nheer.com/docs/#installing). These examples use the default Helix keymap. If you extracted a command-line archive, run `./zeile` in that directory wherever the guide says `zeile`.
+Start with [Zeile 1.2.0](https://zeile.nheer.com/docs/#installing). These examples use the default Helix keymap. If you extracted a command-line archive, run `./zeile` in that directory wherever the guide says `zeile`.
+
+Try a [split panel](split-apps.md) with `zeile --scene split_app`. You can also build a [key layer](editing-layers.md), schedule [timers](events.md#timers), request [file and HTTPS access](data-services.md) or install [registry plugins](sharing.md#install-from-the-registry).
 
 ## Try the workshop
 
@@ -207,7 +209,7 @@ Wrap a single widget in `editor.leaf(node)`. Use `editor.group(parent, children)
 
 ### Build a tree of widgets
 
-Zeile 1.1 embeds Morrow 1.3.0. You can give each `editor.UiTree` a widget and a list of child trees. The [Start Page](../plugins/zeile_start.mr) uses this pattern to group its shortcuts and theme choices.
+Zeile 1.2 embeds Morrow 1.3.0. You can give each `editor.UiTree` a widget and a list of child trees. The [Start Page](../plugins/zeile_start.mr) uses this pattern to group its shortcuts and theme choices.
 
 ```morrow
 pure fn shortcuts() -> editor.UiDocument {

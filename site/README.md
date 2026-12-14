@@ -1,6 +1,6 @@
 # Publishing Zeile
 
-The Cloudflare Worker `zeile-site` serves [zeile.nheer.com](https://zeile.nheer.com) directly from [public](public/). The [Wrangler configuration](wrangler.jsonc) binds only that hostname. The site has no build step, external fonts or API credentials.
+The Cloudflare Worker `zeile-site` serves [zeile.nheer.com](https://zeile.nheer.com) directly from [public](public/). The [Wrangler configuration](wrangler.jsonc) binds only that hostname. The site serves static files and a generated registry. It needs no external fonts or API credentials.
 
 ## Prepare the archives
 
@@ -16,6 +16,10 @@ scripts/release-linux
 The [Linux script](../scripts/release-linux) uses mise to run Zig and cargo-zigbuild on x86-64 Linux. It targets glibc 2.39 and checks the stripped binary’s version and symbol requirements. Use GNU tar, binutils and coreutils. The script writes the archive and checksum file to `build/release/`. It publishes nothing.
 
 Extract the archive into a fresh directory. Run `scripts/check-package <extracted-directory> <version>` on each platform with Python 3 available. This checks discovery, tests every plugin, packs all examples and renders the workshop. Run the packaged binary with `--version` and `doctor --json`, try the plugin commands in the README and render a scene. Use a temporary XDG configuration directory for plugin installation tests.
+
+## Build the registry
+
+From the repository root, run `scripts/build-registry /path/to/extracted/zeile` with Python 3.11 or newer before each deployment. It tests and packages each example, then writes `site/public/registry/v1.json`. Git ignores this generated file. Run `python3 site/check.py --release` to compare it with the release sources. Check it with `/path/to/extracted/zeile plugin registry --dir site/public/registry`. After deployment, run the same command without `--dir site/public/registry`.
 
 ## Check the plugin builder
 
@@ -39,7 +43,7 @@ Cloudflare serves files under `/assets/` with a one-year immutable cache policy.
 
 Run `scripts/check-upgrades /path/to/zeile` with the historical release tags in your checkout.
 After downloading the three draft assets into a directory, run
-`scripts/check-release-resources /path/to/downloads 1.1.0 --revision HEAD` from the repository root.
+`scripts/check-release-resources /path/to/downloads 1.2.0 --revision HEAD` from the repository root.
 This check needs Python 3.11 or later. It compares each shared file with the release commit.
 The app icon, Linux launcher and binaries are platform specific. Check signatures and checksums separately.
 
