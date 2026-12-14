@@ -2,9 +2,9 @@
 
 Open **Agent Studio** with `Space A` in the Helix keymap. Try `zeile --scene providers` for a tour with sample data. Open a normal session to use your own agents.
 
-## Try the next Studio build
+## Compare models in Zeile 1.6
 
-These controls are on the development branch after 1.5.0. Run `zeile --scene models` to explore a sample picker. Use a normal window for your own providers.
+Run `zeile --scene models` to explore a sample picker. Use a normal window for your own providers.
 
 ### Choose how much reasoning to use
 
@@ -37,7 +37,7 @@ For a single second opinion, choose **Fork here** or type `/fork claude/sonnet`.
 ### Redirect an agent
 
 - **Queue** or Enter holds one follow-up until the turn succeeds. You can edit or remove it. A failure, stop or permission change pauses it.
-- **Steer** or `Alt+Enter` sends a plain-text instruction during a Pi RPC turn. Pi can use it after its current tools finish. Queue a follow-up instead for an image turn. If Pi never confirms the instruction, check the restored draft before resending.
+- **Steer** or `Alt+Enter` sends a plain-text instruction during a Pi RPC turn. Pi can use it after its current tools finish. Zeile adds confirmed instructions to your original message with a **Steered** label. Queue a follow-up instead for an image turn. If Pi never confirms the instruction, check the restored draft before resending.
 - Other agents offer **Stop + send** on the same shortcut. This interrupts the current turn and starts another. Work the agent already did remains on disk.
 
 ### Copy one block
