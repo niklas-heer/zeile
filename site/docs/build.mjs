@@ -1,13 +1,14 @@
 // Static documentation. Only the current checkout's compiler and keymaps run.
 // Treat every previous tag as text, even when it contains its own build scripts.
 import {execFileSync} from 'node:child_process';
-import {mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
 import {dirname, posix} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import GithubSlugger from 'github-slugger';
 import {JSDOM} from 'jsdom';
 import {marked} from 'marked';
-import {reference} from './reference.mjs';
+import {examples, reference} from './reference.mjs';
+import {gzipSync, gunzipSync} from 'node:zlib';
 
 process.chdir(fileURLToPath(new URL('../..', import.meta.url)));
 const read = file => readFileSync(file, 'utf8');
@@ -16,7 +17,19 @@ const git = (...args) => run('git', ...args);
 const data = JSON.parse(run('cargo', 'run', '--quiet', '--locked', '-p', 'zeile-plugin-host',
     '--example', 'docs_reference'));
 const stable = 'v' + data.version;
-const definitions = new Map(data.api.map(e => [e.name,e.kind]));
+// Preserve the released reference without running an older compiler or using
+// today's API to describe an older release.
+const archive = tag => 'site/docs/archive/' + tag + '.json.gz';
+const extra = {
+    data, examples:[...examples(read)], counter:read('site/docs/counter.mr'),
+    picker:read('plugins/zeile_files.mr'), lesson:read('site/docs/learn.html'), help:read('site/docs/help.html')
+};
+if (process.argv.includes('--archive')) {
+    mkdirSync(dirname(archive(stable)), {recursive:true});
+    writeFileSync(archive(stable), gzipSync(JSON.stringify(extra), {level:9}));
+    console.log('Saved '+archive(stable));
+    process.exit(0);
+}
 const repo = 'https://github.com/niklas-heer/zeile';
 const site = 'https://zeile.nheer.com';
 const template = read('site/docs/manual.html');
@@ -67,7 +80,10 @@ const versions = [stable, ...tags].map(tag => {
     const manual = current ? template : files.includes('site/docs/manual.html') ? load('site/docs/manual.html')
         : files.includes('site/public/docs/index.html') ? load('site/public/docs/index.html') : null;
     const article = manual?.match(/<article[^>]*>(.*?)<\/article>/s)?.[1];
-    return {tag, current, guides, article, load, base:'/docs/' + tag + '/'};
+    const resources = current ? extra : existsSync(archive(tag))
+        ? JSON.parse(gunzipSync(readFileSync(archive(tag)))) : null;
+    if (resources && 'v'+resources.data.version !== tag) throw Error('Wrong reference for '+tag);
+    return {tag, current, guides, article, load, resources, base:'/docs/' + tag + '/'};
 });
 rmSync('site/public/docs', {recursive:true, force:true});
 for (const version of versions) build(version);
@@ -75,7 +91,8 @@ write('/docs/sitemap.xml', '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmln
     sitemap.map(path => `  <url><loc>${site}${path}</loc></url>`).join('\n') + '\n</urlset>\n');
 console.log(`Built ${versions.length} editions, ${versions[0].guides.size} current guides, ${data.api.length} API entries and ${data.keymaps.length} keymaps.`);
 
-function build({tag, current, guides, article, load, base}) {
+function build({tag, current, guides, article, load, resources, base}) {
+    const definitions = new Map(resources?.data.api.map(e => [e.name,e.kind]));
     const index = [];
     const tree = repo + '/tree/' + tag + '/';
     const blob = repo + '/blob/' + tag + '/';
@@ -91,7 +108,7 @@ function build({tag, current, guides, article, load, base}) {
     }
     const catalog = Object.entries(groups).map(([title,keys]) => list(title,keys)).join('') +
         list('More guides',[...guides.keys()].filter(k => !found.has(k)));
-    const mainLinks = current ? [['learn/','First plugin'],['api/','Morrow API'],['keys/','Keyboard shortcuts'],['help/','Troubleshooting']] : [];
+    const mainLinks = resources ? [['learn/','First plugin'],['api/','Morrow API'],['keys/','Keyboard shortcuts'],['help/','Troubleshooting']] : [];
     const navigation = [['','Overview'], ...mainLinks, ...(catalog ? [['#guides','All guides']] : [])];
 
     function page(path, title, body, kind, source, customIndex) {
@@ -132,7 +149,7 @@ function build({tag, current, guides, article, load, base}) {
             table.replaceWith(box);
             box.append(table);
         }
-        if (current) {
+        if (resources) {
             for (const inline of root.querySelectorAll('code')) {
                 if (inline.closest('pre,a')) continue;
                 const name = inline.textContent.replace(/\(\)$/,'');
@@ -158,7 +175,8 @@ function build({tag, current, guides, article, load, base}) {
             }
         }
         const options = versions.map(v => {
-            const match = v.tag === tag || v.guides.has(path.slice(0,-1));
+            const match = v.tag === tag || v.guides.has(path.slice(0,-1))
+                || (v.resources && /^(learn|api|keys|help)\//.test(path));
             return `<option value="${v.base}${match ? path : ''}"${v.tag === tag ? ' selected' : ''}>${v.tag}${v.current?' latest':''}</option>`;
         }).join('');
         const nav = navigation.map(([p,t]) => `<a href="${base}${p}"${path===p?' aria-current="page"':''}>${t}</a>`).join('');
@@ -212,16 +230,15 @@ ${catalog ? '<h2 id="guides">All guides</h2><div class="catalog">'+catalog+'</di
     for (const [key,{title,raw}] of guides) {
         page(key+'/',title,marked.parse(raw),'Guide','docs/'+key+'.md');
     }
-    if (current) {
-        reference({data,base,blob,page,esc,link,read,code});
-        const counter = read('site/docs/counter.mr');
-        const picker = read('plugins/zeile_files.mr');
+    if (resources) {
+        const {data,counter,picker} = resources;
+        reference({data,base,blob,page,esc,link,uses:new Map(resources.examples),code});
         write(base+'learn/counter.mr',counter);
         write(base+'learn/picker.mr',picker);
-        const lesson = read('site/docs/learn.html').replaceAll('@base/',base)
+        const lesson = resources.lesson.replaceAll('@base/',base)
             .replace('@counter',code(counter)).replace('@picker',code(picker));
         page('learn/', 'Build your first plugin',lesson,'Tutorial');
-        page('help/','Troubleshooting',read('site/docs/help.html').replaceAll('@base/',base),'Help');
+        page('help/','Troubleshooting',resources.help.replaceAll('@base/',base),'Help');
     }
     write(base+'search.json',JSON.stringify(index));
 }

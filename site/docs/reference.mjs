@@ -9,7 +9,7 @@ const samples = {
 };
 
 // Show a real single-line use when possible, with a link to the full implementation.
-function examples(read) {
+export function examples(read) {
     const uses = new Map();
     for (const file of globSync(['plugins/*.mr','examples/*/src/*.mr']).sort()) {
         if (file === 'plugins/editor.mr') continue;
@@ -34,8 +34,7 @@ function callPattern(e) {
     return e.name+'('+names.join(', ')+')';
 }
 
-export function reference({data,base,blob,page,esc,link,read,code}) {
-    const uses = examples(read);
+export function reference({data,base,blob,page,esc,link,uses,code}) {
     const entries = data.api.toSorted((a,b) => a.name.localeCompare(b.name,'en'));
     const address = e => 'api/'+e.kind+'/#'+e.name;
     const groups = Object.entries(kinds).map(([id,label]) => {

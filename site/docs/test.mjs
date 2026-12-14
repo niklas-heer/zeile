@@ -50,6 +50,19 @@ test('every release has a self-contained index with valid fragments and local im
     }
 });
 
+test('the first published reference, shortcuts and lesson downloads stay reachable', () => {
+    const archive = '/docs/v1.2.0/';
+    const saved = JSON.parse(read('public'+archive+'search.json'));
+    for (const path of ['api/host/#editor.fetch_https','keys/helix/','learn/','help/']) {
+        assert(saved.some(item => item.href.startsWith(archive+path)), path);
+        assert(read('public'+archive+path.split('#')[0]+'index.html').includes('Archived for v1.2.0'));
+    }
+    for (const name of ['counter','picker']) {
+        assert.match(read('public'+archive+'learn/'+name+'.mr'), /import editor/);
+    }
+    assert(read('public'+base+'keys/helix/index.html').includes(archive+'keys/helix/'));
+});
+
 test('search finds calls, fields, code, shortcuts and matching archive content', async () => {
     const w = open();
     const d = w.document;
