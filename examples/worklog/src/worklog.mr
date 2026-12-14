@@ -3,7 +3,7 @@ import editor
 /// Worklog: an interactive project timeline and log view over the plain-text worklog
 /// you are editing.
 ///
-/// The file is the only store, and the plugin never writes to it. Three kinds of lines
+/// Edits replace one validated line in the open file. Three kinds of lines
 /// matter; everything else is ignored:
 ///
 /// ```wlog
@@ -54,6 +54,10 @@ record LogState {
     show_info: Bool,
     show_warn: Bool,
     show_error: Bool,
+    line: Int = -1,
+    original: String = "",
+    buffer: Int = -1,
+    revision: Int = -1,
 }
 
 pure fn default_state() -> LogState {
@@ -262,6 +266,8 @@ pure fn act(name: String) -> editor.Action {
 pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
     editor.buffer_path,
     editor.jump_to,
+    editor.buffer_id, editor.buffer_revision, editor.line_text, editor.line_start_byte,
+    editor.propose_edit, editor.set_status,
 ]
     ensures result.version == 1
 {
@@ -269,6 +275,39 @@ pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnve
     match ev {
         editor.Event::Action(a) => {
             match a.name {
+                "edit" => {
+                    let raw = editor.line_text(a.int_arg).unwrap_or("")
+                    if !editor.buffer_path().ends_with(".wlog") || raw.byte_len() > 4096 ||
+                        (phase_of(a.int_arg, raw) == None && log_of(a.int_arg, raw) == None) {
+                        let _ = editor.set_status("Choose a phase or log entry up to 4096 bytes")
+                        return encode(st)
+                    }
+                    encode(LogState(..st, line: a.int_arg, original: raw,
+                        buffer: editor.buffer_id(), revision: editor.buffer_revision()))
+                },
+                "cancel" => encode(LogState(..st, line: -1, original: "")),
+                "save" => {
+                    if st.line < 0 || st.line != a.int_arg || st.buffer != editor.buffer_id() ||
+                        st.revision != editor.buffer_revision() || !editor.buffer_path().ends_with(".wlog") ||
+                        editor.line_text(st.line) != Some(st.original) {
+                        let _ = editor.set_status("Entry changed. Choose Edit again")
+                        return encode(LogState(..st, line: -1, original: ""))
+                    }
+                    let raw = a.text_arg
+                    let valid = if phase_of(st.line, st.original) != None {
+                        phase_of(st.line, raw) != None
+                    } else { log_of(st.line, raw) != None }
+                    if !valid || raw.contains("\n") || raw.contains("\r") || raw.byte_len() > 4096 {
+                        let _ = editor.set_status("Keep the same entry format on one line")
+                        return encode(st)
+                    }
+                    let start = editor.line_start_byte(st.line)
+                    if raw != st.original && !editor.propose_edit(st.buffer, start, start + st.original.byte_len(), raw) {
+                        let _ = editor.set_status("Worklog edit refused")
+                        return encode(st)
+                    }
+                    encode(LogState(..st, line: -1, original: ""))
+                },
                 "tab" => encode(LogState(..st, tab: if a.text_arg == "log" { "log" } else { "timeline" })),
                 "tab.flip" => encode(LogState(..st, tab: if st.tab == "log" { "timeline" } else { "log" })),
                 "lvl" => {
@@ -389,6 +428,12 @@ pure fn gantt_of(j: Journal) -> editor.Component {
     )
 }
 
+pure fn edit_button(line: Int) -> editor.Component {
+    editor.leaf(editor.UiNode(id: "wl.edit." + line.to_string(), kind: editor.NodeKind::Button,
+        text: "Edit line " + (line + 1).to_string(), icon: "pencil",
+        action: Some(editor.Action(name: "edit", int_arg: line))))
+}
+
 pure fn timeline_parts(j: Journal) -> List<editor.Component> {
     if j.phases.is_empty() {
         return [editor.leaf(editor.UiNode(id: "wl.nophase", kind: editor.NodeKind::Empty,
@@ -405,6 +450,7 @@ pure fn timeline_parts(j: Journal) -> List<editor.Component> {
             detail: ord_label(p.start) + " · " + days.to_string() + "d · L" + (p.line + 1).to_string(),
             icon: "calendar-range", face: face_of(groups, p.tag),
             action: Some(editor.Action(name: "jump", int_arg: p.line)))))
+        items.push(edit_button(p.line))
     }
     parts.push(editor.section("wl.phases", "Phases", items))
     parts
@@ -514,6 +560,7 @@ pure fn log_parts(st: LogState, j: Journal) -> List<editor.Component> {
                 detail: ord_label(e.ord) + " " + e.time + " · L" + (e.line + 1).to_string(),
                 icon: level_icon(e.level), face: level_face(e.level),
                 action: Some(editor.Action(name: "jump", int_arg: e.line)))))
+            items.push(edit_button(e.line))
             taken = taken + 1
         }
         i = i - 1
@@ -584,8 +631,17 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [
             text: if j.title.is_empty() { "Worklog" } else { j.title },
             detail: if j.today >= 0 { "today " + ord_label(j.today) } else { "" },
             face: editor.Face::Accent)),
-        tabs,
     ]
+    if st.line >= 0 {
+        parts.push(editor.section("wl.editor", "Edit line " + (st.line + 1).to_string() + " · Enter to apply", [
+            editor.leaf(editor.UiNode(id: "wl.input." + st.line.to_string() + "." + st.revision.to_string(),
+                kind: editor.NodeKind::TextInput, text: st.original, max: 4096,
+                action: Some(editor.Action(name: "save", int_arg: st.line)))),
+            editor.leaf(editor.UiNode(id: "wl.cancel", kind: editor.NodeKind::Button,
+                text: "Cancel", action: Some(act("cancel")))),
+        ]))
+    }
+    parts.push(tabs)
     if j.truncated {
         parts.push(editor.leaf(editor.UiNode(id: "wl.limit", kind: editor.NodeKind::Text,
             text: "Large file: only the first " + SCAN_LIMIT.to_string() + " lines are read",
@@ -844,4 +900,38 @@ test "the x axis maps the span edges onto the chart edges"(a: Int, b: Int) {
     let mid = (lo + hi) / 2
     let x = x_of(span, mid)
     assert(x >= 8 && x <= 296)
+}
+
+test "edit phase dates and log messages without touching the newline" {
+    mock editor.buffer_path = || "project.wlog"
+    mock editor.buffer_id = || 8
+    mock editor.buffer_revision = || 11
+    mock editor.line_text = |i| journal(i)
+    mock editor.line_start_byte = |i| 100 * i
+    mock editor.propose_edit = |id, start, end, insert| {
+        assert_eq(id, 8)
+        let line = start / 100
+        assert_eq(end, start + journal(line).unwrap_or("").byte_len())
+        assert(insert.contains("Über"))
+        true
+    }
+    for i in [3, 7] {
+        let st = update(init(), ev("edit", i, ""))
+        assert_eq(decode(st).line, i)
+        let raw = if i == 3 { "phase 2026-11-03 .. 2026-12-01  Über #core" } else { "2026-11-04 09:12 warn Über" }
+        assert_eq(decode(update(st, ev("save", i, raw))).line, -1)
+    }
+}
+
+test "invalid, cancelled and stale worklog edits never write" {
+    mock editor.buffer_path = || "project.wlog"
+    mock editor.buffer_id = || 8
+    mock editor.buffer_revision = || 11
+    mock editor.line_text = |i| journal(i)
+    mock editor.set_status = |msg| true
+    let st = update(init(), ev("edit", 3, ""))
+    assert_eq(update(st, ev("save", 3, "invalid")), st)
+    assert_eq(decode(update(st, ev("cancel", 3, ""))).line, -1)
+    let stale = encode(LogState(..decode(st), revision: 10))
+    assert_eq(decode(update(stale, ev("save", 3, journal(4).unwrap_or("")))).line, -1)
 }

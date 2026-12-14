@@ -15,7 +15,7 @@ zeile plugin test examples/csv_dashboard/src/csv_dashboard.mr
 | [csv_dashboard](../examples/csv_dashboard/) | `sales.csv` | Totals, a clickable bar chart, a sortable table, and cell editing that replaces exactly one field's bytes |
 | [table_charts](../examples/table_charts/) | `report.md` | Markdown pipe tables drawn as charts in place of their lines. Drag a bar to rewrite that one number; select the lines to get the text back |
 | [config_form](../examples/config_form/) | `app.ini` | Switches, sliders, choices, and text fields over `key = value` lines; comments above an entry shape its control |
-| [worklog](../examples/worklog/) | `project.wlog` | A Gantt timeline and a log view with level filters over a plain-text journal, read-only with click-to-jump |
+| [worklog](../examples/worklog/) | `project.wlog` | A Gantt timeline and a log view with level filters over a plain-text journal, with click-to-jump and editable phase and log lines |
 
 Two earlier examples use the same pattern: [pulse](../examples/pulse/) (a habit tracker as cards over its own file format) and [task_board](../examples/task_board/) (a project board over Markdown checkboxes).
 

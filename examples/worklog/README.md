@@ -1,6 +1,6 @@
 # Worklog
 
-A [Zeile](https://zeile.nheer.com/) plugin that turns a plain-text project journal into an interactive timeline and log view. The file stays the only store, and the plugin never writes to it.
+A [Zeile](https://zeile.nheer.com/) plugin that turns a plain-text project journal into an interactive timeline and log view. Click **Edit line** beneath a phase or log entry. Change the dates, title, level or message in the field above the tabs. Enter applies one undoable edit. Cancel leaves the file alone.
 
 ```wlog
 # Zeile 0.10 release
@@ -42,7 +42,7 @@ Run `:panel worklog`. Append a log line or stretch a phase's end date and watch 
 
 ## Safety and limits
 
-- The plugin only reads the file and moves the cursor. It has no edit capability at all.
+- The plugin requests edit permission. It checks the file, revision and original line again before replacing up to 4,096 bytes.
 - Dates map onto the chart through a simple ordinal (`year * 372 + month * 31 + day`), which orders and spaces calendar days closely enough for a bar chart.
 - One run reads the first 600 lines and keeps 16 phases and 400 log entries. The panel says when it stopped early.
 
