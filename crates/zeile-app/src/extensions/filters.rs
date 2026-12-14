@@ -2,13 +2,14 @@
 //! It runs after key resolution, never on a prompt, shortcut, or pasted text.
 use super::{BufferId, Controller, KeyInput, Severity};
 use zeile_core::CommandOutcome;
-use zeile_plugin_host::playground::filter_insert;
+use zeile_plugin_host::playground::TypingFilter;
 
 pub(super) struct InputFilter {
     pub(super) owner: String,
     generation: u64,
     hash: String,
     buffer: BufferId,
+    runner: TypingFilter,
 }
 
 impl Controller {
@@ -18,9 +19,11 @@ impl Controller {
             self.status(Severity::Info, "Typing filter off");
         } else if let Some(plugin) = self.plugins.plugin(name)
             && self.ws.active_document().is_some()
-            && filter_insert(plugin, "a").is_some()
+            && let Some(mut runner) = TypingFilter::new(plugin)
+            && runner.apply(plugin, "a").is_some()
         {
             self.extensions.filter = Some(InputFilter {
+                runner,
                 owner: name.to_owned(),
                 buffer: self.ws.active_buffer_id(),
                 generation: plugin.generation,
@@ -66,17 +69,17 @@ impl Controller {
 
     pub(crate) fn filtered_key(&mut self, key: KeyInput) -> CommandOutcome {
         self.expire_input_filter();
-        let Some(plugin) = self
+        let Some((runner, plugin)) = self
             .extensions
             .filter
-            .as_ref()
-            .and_then(|f| self.plugins.plugin(&f.owner))
+            .as_mut()
+            .and_then(|f| Some((&mut f.runner, self.plugins.plugin(&f.owner)?)))
         else {
             return self.ws.handle_key(key);
         };
         let mut failed = false;
         let outcome = self.ws.handle_key_with_filter(key, |text| {
-            filter_insert(plugin, &text).unwrap_or_else(|| {
+            runner.apply(plugin, &text).unwrap_or_else(|| {
                 failed = true;
                 text
             })
@@ -89,13 +92,13 @@ impl Controller {
 
     pub(crate) fn filtered_commit(&mut self, text: &str) -> String {
         self.expire_input_filter();
-        if let Some(plugin) = self
+        if let Some((runner, plugin)) = self
             .extensions
             .filter
-            .as_ref()
-            .and_then(|f| self.plugins.plugin(&f.owner))
+            .as_mut()
+            .and_then(|f| Some((&mut f.runner, self.plugins.plugin(&f.owner)?)))
         {
-            if let Some(result) = filter_insert(plugin, text) {
+            if let Some(result) = runner.apply(plugin, text) {
                 return result;
             }
             self.filter_failed();

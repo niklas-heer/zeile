@@ -127,7 +127,7 @@ use zeile_protocol::{
 };
 
 use crate::bridge::{HostDataProvider, HostSnapshot, PluginBrokerPolicy, QueuedWrite, WriteAccess};
-use crate::runner::{PluginLimits, RunOutput, run_export};
+use crate::runner::{ExecutionSession, PluginLimits, RunOutput};
 
 /// Largest source [`check_source`] compiles, in bytes.
 pub const MAX_AUTHORING_SOURCE_BYTES: usize = 1024 * 1024;
@@ -585,6 +585,7 @@ pub struct PreviewStep {
 /// [module documentation](self#sandboxed-preview) for what it can and cannot do.
 #[derive(Clone, Debug)]
 pub struct PreviewSession {
+    runner: ExecutionSession,
     module: CompiledModule,
     capabilities: CapabilitySummary,
     limits: PluginLimits,
@@ -636,7 +637,8 @@ impl PreviewSession {
             ));
         }
         let limits = PluginLimits::default();
-        let out = run_export(
+        let mut runner = ExecutionSession::default();
+        let out = runner.run(
             &module,
             "init",
             &[],
@@ -644,9 +646,11 @@ impl PreviewSession {
             &PluginBrokerPolicy::default(),
             &limits,
             WriteAccess::Denied,
+            morrow::TranscriptCapture::Never,
         );
         let initial = decode_state("init", out)?;
         Ok(Self {
+            runner,
             module,
             capabilities,
             limits,
@@ -701,7 +705,7 @@ impl PreviewSession {
     /// otherwise. On failure the state stays as it was.
     pub fn carry_state(&mut self, previous: &StateEnvelope) -> Result<(), String> {
         let state = if self.module.program.find_export("migrate").is_some() {
-            let out = run_export(
+            let out = self.runner.run(
                 &self.module,
                 "migrate",
                 &[previous.to_host_value()],
@@ -709,6 +713,7 @@ impl PreviewSession {
                 &PluginBrokerPolicy::default(),
                 &self.limits,
                 WriteAccess::Denied,
+                morrow::TranscriptCapture::Never,
             );
             decode_state("migrate", out)?
         } else {
@@ -726,7 +731,7 @@ impl PreviewSession {
         snap: &dyn HostDataProvider,
         policy: &PluginBrokerPolicy,
     ) -> Result<&PluginView, String> {
-        let out = run_export(
+        let out = self.runner.run(
             &self.module,
             "view",
             &[self.state.to_host_value()],
@@ -734,6 +739,7 @@ impl PreviewSession {
             policy,
             &self.limits,
             WriteAccess::Denied,
+            morrow::TranscriptCapture::Never,
         );
         let view = out
             .result
@@ -796,7 +802,7 @@ impl PreviewSession {
     }
 
     fn work(
-        &self,
+        &mut self,
         request: &WorkRequest,
         snap: &dyn HostDataProvider,
         policy: &PluginBrokerPolicy,
@@ -830,7 +836,7 @@ impl PreviewSession {
     /// Run a writing export and move what it queued into `step`. Nothing leaves the
     /// session: writes become [`PreviewEffect`]s and requested work goes to `queue`.
     fn run_capturing(
-        &self,
+        &mut self,
         export: &str,
         args: &[morrow::HostValue],
         snap: &dyn HostDataProvider,
@@ -838,7 +844,7 @@ impl PreviewSession {
         step: &mut PreviewStep,
         queue: &mut VecDeque<WorkRequest>,
     ) -> RunOutput {
-        let mut out = run_export(
+        let mut out = self.runner.run(
             &self.module,
             export,
             args,
@@ -846,6 +852,7 @@ impl PreviewSession {
             policy,
             &self.limits,
             WriteAccess::Transactional,
+            morrow::TranscriptCapture::Never,
         );
         step.runs += 1;
         step.fuel_used = step.fuel_used.saturating_add(out.telemetry.fuel_used);

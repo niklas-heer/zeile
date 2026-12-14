@@ -6299,7 +6299,7 @@ mod wave2_v060 {
             .unwrap();
         assert_eq!(morrow["status"], "ok");
         assert!(
-            morrow["detail"].as_str().unwrap().contains("v1.2.0"),
+            morrow["detail"].as_str().unwrap().contains("v1.3.0"),
             "{morrow}"
         );
         assert!(v["ai_providers"].is_array());
@@ -6378,7 +6378,7 @@ mod morrow_v1 {
         assert_eq!(morrow["status"], "ok");
         assert_eq!(
             morrow["detail"],
-            "v1.2.0 embedded · Unicode text and motions, refined types, host policies, impact, replay forks, explore, profiler, MRSE v1"
+            "v1.3.0 embedded · reusable sessions, recursive records, Unicode text and motions, refined types, host policies, impact, replay forks, explore, profiler, MRSE v1"
         );
         assert!(crate::cli::SUBCOMMAND_USAGE.contains("plugin explore NAME [--export FN]"));
         assert!(crate::cli::SUBCOMMAND_USAGE.contains("plugin impact NAME CANDIDATE.mr"));

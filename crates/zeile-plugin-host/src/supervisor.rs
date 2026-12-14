@@ -27,8 +27,8 @@ use crate::capabilities::{
 use crate::profiling::{PluginProfileSummary, profile_recorded_run};
 use crate::regression::{RegressionSummary, regression_check};
 use crate::runner::{
-    PluginLimits, REPLAY_RING_CAPACITY, ReplayEntry, ReplayEntrySummary, ReplayRing, RunOutput,
-    RunTelemetry, TranscriptCapture, now_ms, run_export_with,
+    ExecutionSession, PluginLimits, REPLAY_RING_CAPACITY, ReplayEntry, ReplayEntrySummary,
+    ReplayRing, RunOutput, RunTelemetry, TranscriptCapture, now_ms, run_export_with,
 };
 use crate::sealed_state::{SealKey, SealStatus, open_state, seal_state};
 
@@ -62,6 +62,7 @@ pub struct LoadedPlugin {
     pub source_path: Option<PathBuf>,
     /// The running module; `None` only when the first compile failed.
     pub module: Option<CompiledModule>,
+    session: ExecutionSession,
     /// Source hash for approval. Covers the shared modules the plugin imports
     /// ([`ResolvedSource::sha256`]); equals the plain source hash without them.
     pub sha256: String,
@@ -102,6 +103,7 @@ impl LoadedPlugin {
             builtin,
             source_path,
             module: None,
+            session: ExecutionSession::default(),
             sha256,
             shared_modules: Vec::new(),
             capabilities: CapabilitySummary::default(),
@@ -321,6 +323,7 @@ pub struct PluginSupervisor {
 /// recorded are never serialized. Returns the output and the run's id.
 #[allow(clippy::too_many_arguments)]
 fn run_recorded(
+    session: &mut ExecutionSession,
     replay: &mut ReplayRing,
     policy: &PluginBrokerPolicy,
     limits: &PluginLimits,
@@ -333,11 +336,11 @@ fn run_recorded(
     record_success: bool,
 ) -> (RunOutput, u64) {
     let capture = if record_success {
-        TranscriptCapture::Always
+        morrow::TranscriptCapture::Always
     } else {
-        TranscriptCapture::OnFailure
+        morrow::TranscriptCapture::OnFailure
     };
-    let out = run_export_with(module, export, args, snap, policy, limits, access, capture);
+    let out = session.run(module, export, args, snap, policy, limits, access, capture);
     let keep = record_success || out.result.is_err();
     let summary = ReplayEntrySummary {
         id: 0,
@@ -649,6 +652,7 @@ impl PluginSupervisor {
     fn initialize(&mut self, plugin: &mut LoadedPlugin) -> Result<(), String> {
         let module = plugin.module.as_ref().ok_or("plugin is not compiled")?;
         let (out, id) = run_recorded(
+            &mut plugin.session,
             &mut self.replay,
             &self.policy,
             &self.limits,
@@ -683,8 +687,10 @@ impl PluginSupervisor {
         plugin: &mut LoadedPlugin,
         next: PendingReload,
     ) -> Result<u64, String> {
+        let mut candidate = ExecutionSession::default();
         let state = if next.module.program.find_export("migrate").is_some() {
             let (out, id) = run_recorded(
+                &mut candidate,
                 replay,
                 policy,
                 limits,
@@ -707,6 +713,7 @@ impl PluginSupervisor {
         } else {
             plugin.state.clone()
         };
+        plugin.session = candidate;
         plugin.module = Some(next.module);
         plugin.sha256 = next.sha256;
         plugin.shared_modules = next.shared_modules;
@@ -1040,7 +1047,17 @@ impl PluginSupervisor {
         };
         let args = [plugin.state.to_host_value(), event.to_host_value()];
         let (out, id) = run_recorded(
-            replay, policy, limits, name, module, "update", &args, snap, access, true,
+            &mut plugin.session,
+            replay,
+            policy,
+            limits,
+            name,
+            module,
+            "update",
+            &args,
+            snap,
+            access,
+            true,
         );
         note_run(plugin, "update", &out, id);
         let decoded = out.result.map_err(|e| e.rendered).and_then(|value| {
@@ -1189,6 +1206,7 @@ impl PluginSupervisor {
             };
         }
         let (out, id) = run_recorded(
+            &mut plugin.session,
             replay,
             policy,
             limits,
@@ -1255,6 +1273,7 @@ impl PluginSupervisor {
             return Err(format!("plugin `{name}` is not active"));
         };
         let (out, id) = run_recorded(
+            &mut plugin.session,
             replay,
             policy,
             limits,
@@ -1376,6 +1395,14 @@ impl PluginSupervisor {
                     "run #{entry_id} ({}.{}) was recorded, but its transcript has been evicted; \
                      the ring keeps the last {REPLAY_RING_CAPACITY} transcripts per plugin",
                     run.plugin, run.export
+                ));
+            }
+            (None, Some(run)) if !run.succeeded => {
+                return Err(format!(
+                    "run #{entry_id} ({}.{}) has no complete transcript. {}",
+                    run.plugin,
+                    run.export,
+                    run.error.as_deref().unwrap_or("The run failed.")
                 ));
             }
             (None, Some(run)) => {
@@ -1505,6 +1532,14 @@ impl PluginSupervisor {
             .replay
             .find(entry_id)
             .ok_or_else(|| format!("no recorded transcript for run #{entry_id}"))?;
+        if let Some(program) = self.replay.recorded_program(entry_id) {
+            let report = profile_recorded_run(program, &entry.transcript_json)?;
+            return Ok(PluginProfileSummary::from_report(
+                &entry.plugin,
+                &report,
+                false,
+            ));
+        }
         let plugin = self.plugins.get(&entry.plugin).ok_or_else(|| {
             format!(
                 "run #{entry_id}: plugin `{}` is no longer loaded",

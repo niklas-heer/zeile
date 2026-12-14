@@ -24,6 +24,18 @@ Quick mode keeps the 100,000-line Rust workloads and shrinks the other fixtures.
 
 By default, the runner skips UI benchmarks if it cannot initialize a graphics adapter. Use `--require-ui` to make that an error or `--no-ui` to mark both UI workloads as skipped.
 
+## Measure plugin calls
+
+Run the [session benchmark](../crates/zeile-plugin-host/examples/bench_sessions.rs) separately when changing the Morrow runtime or plugin host.
+
+```sh
+cargo run --release --locked -p zeile-plugin-host --example bench_sessions
+```
+
+It renders a 42-row theme picker, sends a buffer change to the same plugin and converts a curly quote with the editing plugin. The picker records traps only. The buffer change records a full transcript, which the benchmark verifies after timing.
+
+Each workload warms up for 20 calls and reports the median time per call across seven batches of 200 calls. Use the same machine and build profile for both revisions. These numbers include host dispatch and decoding where applicable. They exclude plugin compilation, disk access, layout and painting.
+
 ## Workloads
 
 | Benchmark | Category | What it measures | Default workload |

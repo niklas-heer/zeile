@@ -99,39 +99,81 @@ pub const fn playground_limits() -> Limits {
 /// Apply a user-selected, stateless typing filter. The plugin cannot call any
 /// extern here. A trap or invalid result must leave the original text intact.
 pub fn filter_insert(plugin: &crate::LoadedPlugin, text: &str) -> Option<String> {
-    if !plugin.is_runnable()
-        || plugin.has_pending_reload()
-        || !plugin
-            .capabilities
-            .kinds
-            .contains(&zeile_protocol::CapabilityKind::EditBuffer)
-        || text.is_empty()
-        || text.len() > 4096
-    {
-        return None;
+    TypingFilter::new(plugin)?.apply(plugin, text)
+}
+
+/// A pure export bound to one approved build. Keep its VM only while the
+/// filter is selected. Every key still checks the current plugin grant.
+pub struct TypingFilter(morrow::Session);
+
+impl TypingFilter {
+    fn allowed(plugin: &crate::LoadedPlugin) -> bool {
+        plugin.is_runnable()
+            && !plugin.has_pending_reload()
+            && plugin
+                .capabilities
+                .kinds
+                .contains(&zeile_protocol::CapabilityKind::EditBuffer)
     }
-    let program = &plugin.module.as_ref()?.program;
-    catch_unwind(AssertUnwindSafe(|| {
-        let limits = Limits {
-            fuel: 50_000,
-            memory_bytes: 2 * 1024 * 1024,
-            call_depth: 32,
-        };
-        let outcome = eval_pure_value(
-            program,
-            "filter_insert",
-            &[HostValue::String(text.into())],
-            limits,
-        )
-        .ok()?;
-        let HostValue::String(s) = outcome.value else {
+
+    pub fn new(plugin: &crate::LoadedPlugin) -> Option<Self> {
+        if !Self::allowed(plugin) {
             return None;
-        };
-        (!s.is_empty() && s.len() <= 4096.min(text.len() * 8) && !s.chars().any(char::is_control))
+        }
+        let program = &plugin.module.as_ref()?.program;
+        if !export_reaches(program, "filter_insert")?.is_empty() {
+            return None;
+        }
+        Some(Self(morrow::Session::new(program.clone())))
+    }
+
+    pub fn apply(&mut self, plugin: &crate::LoadedPlugin, text: &str) -> Option<String> {
+        if !Self::allowed(plugin)
+            || text.is_empty()
+            || text.len() > 4096
+            || !std::sync::Arc::ptr_eq(self.0.program(), &plugin.module.as_ref()?.program)
+        {
+            return None;
+        }
+        catch_unwind(AssertUnwindSafe(|| {
+            let limits = Limits {
+                fuel: 50_000,
+                memory_bytes: 2 * 1024 * 1024,
+                call_depth: 32,
+            };
+            // DeferAll rejects synchronous externs even if the purity check regresses.
+            let value = self
+                .0
+                .call(
+                    &mut crate::runner::DeferAll,
+                    "filter_insert",
+                    &[HostValue::String(text.into())],
+                    limits,
+                )
+                .ok()?
+                .value;
+            // Keep the Result<String, ...> form accepted by eval_pure_value.
+            let output = match value {
+                HostValue::Variant {
+                    type_name,
+                    variant_name,
+                    mut fields,
+                } if type_name == "Result" && variant_name == "Ok" && fields.len() == 1 => {
+                    fields.pop()?
+                }
+                value => value,
+            };
+            let HostValue::String(s) = output else {
+                return None;
+            };
+            (!s.is_empty()
+                && s.len() <= 4096.min(text.len() * 8)
+                && !s.chars().any(char::is_control))
             .then_some(s)
-    }))
-    .ok()
-    .flatten()
+        }))
+        .ok()
+        .flatten()
+    }
 }
 
 /// Evaluate a pure Morrow `expression` in the context of the draft `source`. See the

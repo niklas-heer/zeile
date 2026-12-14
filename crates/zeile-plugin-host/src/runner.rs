@@ -1,8 +1,8 @@
 //! Stepped, budgeted plugin execution with transactional writes and a replay ring.
 //!
-//! Each run drives a fresh `Vm` through `start -> resume(slice_fuel) -> Step::HostCall ->
+//! Each invocation drives a plugin-local session through `resume(slice_fuel) -> Step::HostCall ->
 //! provide -> ... -> Step::Done`, answering every host call from a [`HostDataProvider`] and
-//! queueing writes. The run is recorded as a `morrow::Transcript`, so a failure can be
+//! queueing writes. A completed trap has a `morrow::Transcript` so it can be
 //! replayed offline with `morrow replay`. A trap or slice-budget cancellation discards
 //! every queued write.
 //!
@@ -16,8 +16,8 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use morrow::{
-    HostCtx, HostError, HostReply, HostValue, Limits, Program, Recorder, RenderOptions, RunStats,
-    Step, Trap, TrapKind, Vm,
+    HostCtx, HostError, HostReply, HostValue, Limits, Program, RenderOptions, Session, Step, Trap,
+    TrapKind,
 };
 use serde::{Deserialize, Serialize};
 use zeile_protocol::{
@@ -71,7 +71,7 @@ impl PluginLimits {
 /// When a run serializes its `morrow::Transcript` to JSON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TranscriptCapture {
-    /// Only when the run trapped, was cancelled, or failed to start (the default).
+    /// Only when the invocation trapped (the default).
     #[default]
     OnFailure,
     /// After every run, including successful ones (debugging, recording).
@@ -128,13 +128,13 @@ pub struct RunOutput {
     /// Writes the broker refused (the plugin saw `false`). Kept even on failure.
     pub rejected: Vec<PolicyViolation>,
     pub telemetry: RunTelemetry,
-    /// Canonical `morrow::Transcript` JSON. Present when the run trapped or was cancelled,
+    /// Canonical `morrow::Transcript` JSON. Present on traps, absent on cancellation,
     /// and after a successful run only with [`TranscriptCapture::Always`].
     pub transcript_json: Option<String>,
 }
 
 /// Host that defers every call, so each one surfaces as `Step::HostCall`.
-struct DeferAll;
+pub(crate) struct DeferAll;
 
 impl morrow::Host for DeferAll {
     fn call(
@@ -207,64 +207,90 @@ pub fn run_export_with(
     access: WriteAccess,
     capture: TranscriptCapture,
 ) -> RunOutput {
-    let started = Instant::now();
-    let program: &Program = &module.program;
-    let render = |trap: &Trap| trap.render(Some(&module.sources), RenderOptions::plain());
-    let mut broker = Broker::new(snap, policy, access);
-    let mut telemetry = RunTelemetry {
-        slices: 1,
-        ..RunTelemetry::default()
+    let mode = match capture {
+        TranscriptCapture::Always => morrow::TranscriptCapture::Always,
+        TranscriptCapture::OnFailure => morrow::TranscriptCapture::OnFailure,
     };
+    ExecutionSession::default().run(module, export, args, snap, policy, limits, access, mode)
+}
 
-    let mut recorder = match Recorder::new(program, export, args, limits.total_limits) {
-        Ok(recorder) => recorder,
-        Err(e) => {
-            return RunOutput {
-                result: Err(RunError {
-                    kind: RunErrorKind::Call,
-                    rendered: e.render(Some(&module.sources), RenderOptions::plain()),
-                }),
-                writes: Vec::new(),
-                toasts: Vec::new(),
-                rejected: Vec::new(),
-                telemetry,
-                transcript_json: None,
-            };
+/// One plugin generation owns the VM capacity. Snapshots, grants, pending writes
+/// and limits are scoped to a single invocation. A clone starts cold.
+#[derive(Debug, Default)]
+pub(crate) struct ExecutionSession(Option<Session>);
+
+impl Clone for ExecutionSession {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl ExecutionSession {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run(
+        &mut self,
+        module: &CompiledModule,
+        export: &str,
+        args: &[HostValue],
+        snap: &dyn HostDataProvider,
+        policy: &PluginBrokerPolicy,
+        limits: &PluginLimits,
+        access: WriteAccess,
+        capture: morrow::TranscriptCapture,
+    ) -> RunOutput {
+        let started = Instant::now();
+        let program: &Program = &module.program;
+        let render = |trap: &Trap| trap.render(Some(&module.sources), RenderOptions::plain());
+        let mut broker = Broker::new(snap, policy, access);
+        let mut telemetry = RunTelemetry {
+            slices: 1,
+            ..RunTelemetry::default()
+        };
+
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|s| !Arc::ptr_eq(s.program(), &module.program))
+        {
+            self.0 = None;
         }
-    };
+        let session = self
+            .0
+            .get_or_insert_with(|| Session::new(module.program.clone()));
+        let mut run = match session.invoke(export, args, limits.total_limits) {
+            Ok(run) => run.capture(capture),
+            Err(e) => {
+                return RunOutput {
+                    result: Err(RunError {
+                        kind: RunErrorKind::Call,
+                        rendered: e.render(Some(&module.sources), RenderOptions::plain()),
+                    }),
+                    writes: Vec::new(),
+                    toasts: Vec::new(),
+                    rejected: Vec::new(),
+                    telemetry,
+                    transcript_json: None,
+                };
+            }
+        };
 
-    let mut vm = Vm::new();
-    let result: Result<(HostValue, RunStats), RunError> = (|| -> Result<
-        (HostValue, RunStats),
-        (RunStats, RunError),
-    > {
         let as_error = |trap: Trap| RunError {
             kind: RunErrorKind::Trap(trap.kind),
             rendered: render(&trap),
         };
-        recorder.start(&mut vm).map_err(|t| (t.stats, as_error(t)))?;
-        loop {
-            match recorder.resume(&mut vm, &mut DeferAll, limits.slice_fuel) {
-                Ok(Step::Done(outcome)) => return Ok((outcome.value, outcome.stats)),
+        let result = loop {
+            match run.resume(&mut DeferAll, limits.slice_fuel) {
+                Ok(Step::Done(outcome)) => break Ok(outcome.value),
                 Ok(Step::Yielded) => {
                     if telemetry.slices >= limits.max_slices {
-                        vm.cancel();
-                        let slices = u64::try_from(telemetry.slices).unwrap_or(u64::MAX);
-                        let fuel = limits.slice_fuel.saturating_mul(slices);
-                        return Err((
-                            RunStats {
-                                fuel_used: fuel,
-                                mem_peak: 0,
-                            },
-                            RunError {
-                                kind: RunErrorKind::SliceBudgetExhausted,
-                                rendered: format!(
-                                    "error: `{export}` cancelled after {} fuel slices of {} fuel; \
-                                     queued writes were discarded",
-                                    telemetry.slices, limits.slice_fuel
-                                ),
-                            },
-                        ));
+                        break Err(RunError {
+                            kind: RunErrorKind::SliceBudgetExhausted,
+                            rendered: format!(
+                                "error: `{export}` cancelled after {} fuel slices of {} fuel; \
+                                 queued writes were discarded",
+                                telemetry.slices, limits.slice_fuel
+                            ),
+                        });
                     }
                     telemetry.slices += 1;
                 }
@@ -272,55 +298,35 @@ pub fn run_export_with(
                     telemetry.host_calls += 1;
                     let name = extern_name(program, call.extern_idx);
                     let reply = broker.answer(&name, &call.args);
-                    recorder
-                        .provide(&mut vm, reply, 0)
-                        .map_err(|t| (t.stats, as_error(t)))?;
+                    if let Err(trap) = run.provide(reply, 0) {
+                        break Err(as_error(trap));
+                    }
                 }
-                Err(trap) => return Err((trap.stats, as_error(trap))),
+                Err(trap) => break Err(as_error(trap)),
             }
-        }
-    })()
-    .map_err(|(stats, err)| {
+        };
+        let stats = run.stats();
         telemetry.fuel_used = stats.fuel_used;
         telemetry.mem_peak = stats.mem_peak;
-        err
-    });
-
-    telemetry.duration_us = started.elapsed().as_micros();
-    let serialize = result.is_err() || capture == TranscriptCapture::Always;
-    let transcript_json = if serialize {
-        recorder.finish().map(|t| t.to_json())
-    } else {
-        None
-    };
-    let Broker {
-        writes,
-        toasts,
-        rejected,
-        ..
-    } = broker;
-    match result {
-        Ok((value, stats)) => {
-            telemetry.fuel_used = stats.fuel_used;
-            telemetry.mem_peak = stats.mem_peak;
-            RunOutput {
-                result: Ok(value),
-                writes,
-                toasts,
-                rejected,
-                telemetry,
-                transcript_json,
-            }
-        }
-        // Transactional rollback: nothing the run queued survives a failure.
-        Err(err) => RunOutput {
-            result: Err(err),
-            writes: Vec::new(),
-            toasts: Vec::new(),
+        telemetry.duration_us = started.elapsed().as_micros();
+        // Consume the invocation even after a trap. An unfinished invocation
+        // cancels on drop and cannot produce a partial replay.
+        let transcript_json = run.into_transcript().map(|t| t.to_json());
+        let Broker {
+            writes,
+            toasts,
+            rejected,
+            ..
+        } = broker;
+        let committed = result.is_ok();
+        RunOutput {
+            result,
+            writes: if committed { writes } else { Vec::new() },
+            toasts: if committed { toasts } else { Vec::new() },
             rejected,
             telemetry,
             transcript_json,
-        },
+        }
     }
 }
 

@@ -196,6 +196,14 @@ fn verify_replay_explains_unknown_evicted_and_stale_runs() {
     sup2.reload_plugin("flaky").unwrap();
     let why = sup2.verify_replay(old).unwrap_err();
     assert!(why.contains("was reloaded since this run"), "{why}");
+    // Profiling describes the recorded execution, even when verification
+    // against the newly installed program reports a mismatch.
+    sup2.profile_recorded(old)
+        .expect("profile the original program");
+    assert_eq!(
+        sup2.refresh_view("flaky", &snap).unwrap().title,
+        format!("flaky v2 {}", common::BUFFER.len())
+    );
     assert!(sup.verify_replay(latest).is_ok());
 
     // Unloading drops the plugin's runs from the log.

@@ -113,8 +113,30 @@ fn a_runaway_plugin_is_cancelled_after_its_slice_budget() {
     assert!(result.writes.is_empty());
     let error = result.error.unwrap();
     assert!(error.contains("cancelled after 200 fuel slices"), "{error}");
-    assert_eq!(result.telemetry.unwrap().slices, 200);
+    let telemetry = result.telemetry.unwrap();
+    assert_eq!(telemetry.slices, 200);
+    assert!(telemetry.fuel_used > 0);
+    let run = &sup.recent_replays()[0];
+    assert!(!run.has_transcript);
+    assert!(sup.verify_replay(run.id).unwrap_err().contains("cancelled"));
     assert_eq!(sup.plugin("flaky").unwrap().state.version, 1);
+
+    // Reuse the same VM with a different snapshot. Neither the pending
+    // writes nor the exhausted budget may survive the cancellation.
+    let mut next = snapshot();
+    next.buffer_id = 42;
+    let retry = sup.dispatch_event("flaky", key("trap"), &next);
+    assert!(retry.error.is_some() && retry.writes.is_empty());
+    sup.verify_replay(sup.recent_replays()[0].id).unwrap();
+    let ok = sup.dispatch_event("flaky", key("ok"), &next);
+    assert!(ok.error.is_none(), "{:?}", ok.error);
+    assert_eq!(ok.writes.len(), 2);
+    assert!(matches!(
+        ok.writes[0],
+        QueuedWrite::ProposeEdit { buffer_id: 42, .. }
+    ));
+    sup.verify_replay(sup.recent_replays()[0].id).unwrap();
+    assert_eq!(sup.plugin("flaky").unwrap().state.version, 2);
 }
 
 #[test]
@@ -567,4 +589,35 @@ fn hosts_without_a_file_tree_answer_an_empty_listing() {
     assert_eq!(bare.list_dir(""), EMPTY_DIR_LISTING_JSON);
     assert_eq!(bare.list_dir("src"), "[]");
     assert_eq!(HostSnapshot::default().list_dir(""), "[]");
+}
+
+#[test]
+fn typing_filters_require_purity_and_stay_bound_to_one_approved_build() {
+    use zeile_plugin_host::playground::TypingFilter;
+    let mut sup = supervisor();
+    let source = format!(
+        r#"{FLAKY}
+pub pure fn filter_insert(text: String) -> Result<String, String> {{
+    if text == "bad" {{ return Err("invalid") }}
+    Ok(text.to_uppercase())
+}}"#
+    );
+    sup.load_from_source("upper", &source).unwrap();
+    assert!(TypingFilter::new(sup.plugin("upper").unwrap()).is_none());
+    sup.approve_plugin("upper").unwrap();
+    let plugin = sup.plugin("upper").unwrap();
+    let mut filter = TypingFilter::new(plugin).unwrap();
+    assert_eq!(filter.apply(plugin, "ß").as_deref(), Some("SS"));
+    assert_eq!(filter.apply(plugin, "bad"), None);
+    assert_eq!(filter.apply(plugin, "ǆ").as_deref(), Some("Ǆ"));
+    let other = format!(
+        r#"{FLAKY}
+fn helper() -> String {{ editor.buffer_path() }}
+pub fn filter_insert(text: String) -> String {{ helper() + text }}"#
+    );
+    sup.load_from_source("other", &other).unwrap();
+    sup.approve_plugin("other").unwrap();
+    let other = sup.plugin("other").unwrap();
+    assert!(TypingFilter::new(other).is_none());
+    assert_eq!(filter.apply(other, "x"), None);
 }
