@@ -1795,7 +1795,7 @@ impl Controller {
         t.status = ThreadStatus::Working;
         t.updated_ms = now;
         let attachments = zeile_services::AgentAttachment::prepare(&media, &mut prompt);
-        assistant_turn(t).effort.clone_from(&effort);
+        // Resolve the previous session model before inserting the new assistant row.
         let req = AgentRunRequest {
             effort,
             interactive_pi: true,
@@ -1822,7 +1822,9 @@ impl Controller {
             prompt,
             binary_override,
         };
-        assistant_turn(t).model.clone_from(&req.model);
+        let turn = assistant_turn(t);
+        turn.effort.clone_from(&req.effort);
+        turn.model.clone_from(&req.model);
         if live && let Err(e) = self.hub.start_agent_turn(req) {
             self.apply_agent_event(&id, AgentStreamEvent::Failed(e));
         }
@@ -1999,8 +2001,18 @@ impl Controller {
                 .unwrap_or(now);
             match event {
                 AgentStreamEvent::SteerAccepted => {
-                    self.agents.steering.remove(id);
-                    self.agents.notice = "Pi accepted the steering message".into();
+                    if let Some(instruction) = self.agents.steering.remove(id) {
+                        // Keep the original timestamp and one user/assistant pair per turn.
+                        if let Some(prompt) = self.agents.thread_mut(id).and_then(|thread| {
+                            thread.turns.iter_mut().rev().find(|x| x.role == "user")
+                        }) {
+                            prompt.text.push_str("\n\nSteered · ");
+                            prompt.text.push_str(&instruction);
+                        }
+                        if self.agents.active == id {
+                            self.agents.notice = "Pi accepted the steering message".into();
+                        }
+                    }
                 }
                 AgentStreamEvent::Inventory(s) => assistant_turn(t).inventory = s,
                 AgentStreamEvent::Usage(new) => {
@@ -2069,7 +2081,13 @@ impl Controller {
                 AgentStreamEvent::Failed(error) => {
                     t.status = ThreadStatus::Failed;
                     t.pending_approval = None;
-                    assistant_turn(t).error = Some(error);
+                    let turn = assistant_turn(t);
+                    turn.error = Some(error);
+                    for call in &mut turn.tool_calls {
+                        if matches!(call.status.as_str(), "running" | "pending") {
+                            call.status = "failed".into();
+                        }
+                    }
                 }
             }
         }
@@ -2323,6 +2341,49 @@ mod tests {
     }
 
     #[test]
+    fn studio_records_confirmed_steering_once_and_finishes_failed_tool_rows() {
+        let dir = crate::test_dir("agent-steering");
+        let mut c = Controller::new(crate::controller::ControllerOptions::isolated(&dir));
+        c.agents.insert(AgentThread {
+            id: "pi-test".into(),
+            provider_id: "pi".into(),
+            project_path: dir.clone(),
+            ..Default::default()
+        });
+        let id = "pi-test";
+        c.start_studio_turn(id.into(), "Review".into(), vec![]);
+        c.agents.steering.insert(id.into(), "Focus on input".into());
+        c.agents.notice = "Other thread".into();
+        c.agents.active = "elsewhere".into();
+        c.on_agent_stream(id, AgentStreamEvent::SteerAccepted);
+        c.on_agent_stream(id, AgentStreamEvent::SteerAccepted);
+        assert_eq!(c.agents.notice, "Other thread");
+        let t = c.agents.thread_mut(id).unwrap();
+        assert_eq!(t.turns[0].text, "Review\n\nSteered · Focus on input");
+        for status in ["running", "pending", "done"] {
+            assistant_turn(t)
+                .tool_calls
+                .push(zeile_services::AgentToolCall {
+                    status: status.into(),
+                    ..Default::default()
+                });
+        }
+        c.on_agent_stream(id, AgentStreamEvent::Failed("Stopped".into()));
+        let t = c.agents.thread(id).unwrap();
+        assert_eq!(t.turns.len(), 2);
+        assert_eq!(
+            t.turns[1]
+                .tool_calls
+                .iter()
+                .map(|c| c.status.as_str())
+                .collect::<Vec<_>>(),
+            ["failed", "failed", "done"]
+        );
+        assert!(c.agents.drafts.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn studio_pauses_queued_work_after_stop_failure_or_changed_permissions() {
         use AgentStudioCmd::*;
         let dir = crate::test_dir("agent-queue-pause");
@@ -2479,6 +2540,10 @@ mod tests {
         c.agent_command(SelectThread("done".into()));
         c.agent_command(DefaultModel(Some("provider/custom".into())));
         assert_eq!(c.agents.composer.model, "original");
+        c.agent_command(ToggleModelMenu);
+        let view = c.agents.view.as_ref().unwrap();
+        assert_eq!(view.model_choices()[view.catalog.index], "original");
+        c.agent_command(ToggleModelMenu);
         c.agent_command(ToggleFocusOnly);
         let ids = c.agents.view.as_ref().unwrap().thread_ids();
         assert_eq!(ids, ["approval", "working"]);

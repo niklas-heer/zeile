@@ -201,13 +201,17 @@ impl AgentStudio {
         let Some(m) = choices.get(v.catalog.index.min(choices.len().saturating_sub(1))) else {
             return;
         };
-        let name = m.to_ascii_lowercase();
+        let name = m.rsplit('/').next().unwrap_or(m).to_ascii_lowercase();
         let any = |names: &[&str]| names.iter().any(|k| name.contains(k));
         let fit = if any(&["mini", "flash", "haiku", "nano", "lite", "fast"]) {
             "Quick edits and summaries"
         } else if any(&["codex", "coder", "code-"]) {
             "Code changes and review"
-        } else if any(&["opus", "pro", "reason", "thinking", "o3", "o1", "deep"]) {
+        } else if any(&["opus", "reason", "thinking", "o3", "o1", "deep"])
+            || name
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|part| part == "pro")
+        {
             "Planning and complex reasoning"
         } else if any(&["embed"]) {
             "Embeddings"

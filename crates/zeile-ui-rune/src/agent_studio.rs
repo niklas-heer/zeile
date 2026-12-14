@@ -920,7 +920,7 @@ pub(crate) use input::pasted;
 
 #[derive(Default)]
 pub(crate) struct StudioUi {
-    copy_source: Option<String>,
+    copy_source: Option<(String, String)>,
     pub(crate) phase: usize,
     edit: std::cell::RefCell<(String, rune::TextEdit)>,
     expanded: std::collections::BTreeSet<(String, usize, usize)>,
@@ -931,6 +931,12 @@ pub(crate) struct StudioUi {
     away: std::collections::BTreeSet<String>,
     show_peer_list: bool,
     show_rail: Option<bool>,
+}
+
+fn offer_copy(s: &mut UiState, source: &str) {
+    if let Some(thread) = s.host.agent_studio().and_then(|v| v.thread.as_ref()) {
+        s.studio_ui.copy_source = Some((thread.id.clone(), source.to_owned()));
+    }
 }
 
 pub(crate) fn agent_studio(t: &Theme, v: &AgentStudioView, ui: &StudioUi, size: (f32, f32)) -> El {
@@ -2067,9 +2073,7 @@ fn turn_card(
             .child(
                 input::control(t, &format!("agent-copy-as-{i}"), "Copy as…", false)
                     .help("Right-click a single paragraph or block to copy just that part")
-                    .on_press(move |s: &mut UiState| {
-                        s.studio_ui.copy_source = Some(source.clone())
-                    }),
+                    .on_press(move |s: &mut UiState| offer_copy(s, &source)),
             )
             .child(
                 input::control(t, &format!("agent-copy-turn-{i}"), "Copy", false)

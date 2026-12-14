@@ -138,7 +138,9 @@ pub(super) fn field(t: &Theme, v: &AgentStudioView, ui: &StudioUi) -> El {
             tools.child(small("Typing · Shift+Enter for a new line", t.caret).key("agent-typing"));
     }
     let mut outer = col().w_full().min_w(0.).gap(6.).px(10.).py(8.).child(tools);
-    if let Some(raw) = ui.copy_source.as_ref() {
+    if let Some((id, raw)) = ui.copy_source.as_ref()
+        && v.thread.as_ref().is_some_and(|thread| thread.id == *id)
+    {
         let mut choices = row()
             .w_full()
             .flex_wrap()

@@ -23,12 +23,8 @@ impl AgentStudioView {
         let terms: Vec<_> = needle.split_whitespace().collect();
         let mut rows = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
-        for m in self
-            .catalog
-            .defaults
-            .get(id)
-            .into_iter()
-            .chain([&self.composer.model])
+        for m in std::iter::once(&self.composer.model)
+            .chain(self.catalog.defaults.get(id))
             .chain(self.provider(id).into_iter().flat_map(|p| &p.models))
         {
             if !m.is_empty()

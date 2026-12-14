@@ -254,7 +254,7 @@ fn copyable(el: El, raw: String) -> El {
     el.on_secondary_press(
         move |s: &mut UiState, _: rune::PointerPress, _: &mut rune::Tx| {
             if !raw.is_empty() {
-                s.studio_ui.copy_source = Some(raw.clone());
+                super::offer_copy(s, &raw);
             }
         },
     )
