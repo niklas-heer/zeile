@@ -2,6 +2,56 @@
 
 Open **Agent Studio** with `Space A` in the Helix keymap. Try `zeile --scene providers` for a tour with sample data. Open a normal session to use your own agents.
 
+## Try the next Studio build
+
+These controls are on the development branch after 1.5.0. Run `zeile --scene models` to explore a sample picker. Use a normal window for your own providers.
+
+### Choose how much reasoning to use
+
+Press `Alt+L` or click the model name. Use the arrow keys or **Details** to inspect a model without selecting it. Press Enter to choose it. **Suggested use** is a hint based on the model name. The speed figure uses successful turns on your machine, including tool time. The picker also shows the context window when the provider supplies one.
+
+Click **Reasoning** in the picker, use `Alt+R` in the composer, or type `/effort high`. Zeile remembers that choice for future turns with this provider and model across threads. Use `/effort auto` to go back to the provider default. A change pauses a queued message for review.
+
+Codex, Claude Code and Pi accept reasoning options. Zeile uses the levels a model advertises when available. Otherwise the picker offers CLI options, and a particular model may reject one. OpenCode must offer a matching setting through ACP before Zeile sends the prompt. Other providers use their own defaults.
+
+### Compare answers and costs
+
+1. Open a model’s details and click **+ Compare**. Pick two to four models. The list survives a provider switch.
+2. Click **Compare** with the selection count. Check the recipients on the first line. Write your task below it. Press Enter to start the runs.
+3. Zeile opens the first pair side by side. The rail lists every run. Leave comparison with Escape and choose **Tools → Results** or type `/results` to compare timing, output tokens and estimated cost.
+4. To get an independent review, clear the picks and choose one to four judges. Click **Judge**, check the recipients and optionally add a rubric on the next line. Send shares the original task and the first 16 KiB of each completed answer with every judge. Zeile omits model labels and tool logs. An answer can still identify its author or include private information.
+
+Every candidate and judge starts a new session in the same project directory. Zeile requests approval mode. Providers enforce that mode differently. Use a read-only task and avoid approving concurrent edits to the same files. Each run can incur charges. The last trial stays available for judging in this window. Individual threads remain in history.
+
+The same commands work directly in the composer. Replace the model IDs with ones your providers offer. Use Shift+Enter between lines.
+
+```text
+/race claude/sonnet codex/your-model
+Review the parser for missing error cases. Do not edit files.
+```
+
+For a single second opinion, choose **Fork here** or type `/fork claude/sonnet`. Press Enter to prepare a new draft with up to eight recent messages. Review it before sending. The fork uses text only and starts with its own session.
+
+**Usage** estimates the equivalent cost in US dollars. Zeile uses Pi or OpenRouter catalog rates when supplied. For any selected model, `/rate 3 15` sets $3 per million input tokens and $15 per million output tokens. Restore catalog pricing with `/rate reset`. Estimates apply current rates to turns with both counts. They omit discounts, cache adjustments, subscriptions and tool charges. A coverage count shows how many turns contributed.
+
+### Redirect an agent
+
+- **Queue** or Enter holds one follow-up until the turn succeeds. You can edit or remove it. A failure, stop or permission change pauses it.
+- **Steer** or `Alt+Enter` sends a plain-text instruction during a Pi RPC turn. Pi can use it after its current tools finish. Queue a follow-up instead for an image turn. If Pi never confirms the instruction, check the restored draft before resending.
+- Other agents offer **Stop + send** on the same shortcut. This interrupts the current turn and starts another. Work the agent already did remains on disk.
+
+### Copy one block
+
+Right-click a paragraph, heading, list item or code block. Choose **Markdown**, **Slack** or **Email** above the input. **Copy as…** does the same for a whole message. Markdown keeps the source, Slack uses its formatting markers and Email gives you plain text with link destinations. Expand a tool row to copy the command, output or both.
+
+### Check skills and share context
+
+Choose **Tools → Skills & MCP** or type `/access`. The report separates names reported by the provider from names found in local configuration. Claude can report skills, tools and MCP connection states. Pi can report skill commands. Tools actually used appear separately. A configured server may be disabled or disconnected. Discovery reads names and never starts a server.
+
+Use `/note decision Keep the parser synchronous` to save a note on a thread. Read it with `/notes` or `/notes THREAD_ID`. Each thread holds 16 named notes of up to 2 KiB each. Use `/message` to prepare a handoff for review. Agents receive notes only if you share them.
+
+Save a helper from the composer with `/save-fn shout pub pure fn run(input: String) -> String { input.to_uppercase() }`. Zeile tests it locally with an empty string and creates a new file. An existing name is never overwritten. Run it with `/run shout ready`. Review suggested source before saving.
+
 ## Connect an installed agent
 
 Open **Providers** and choose **Rescan**. Zeile checks the application’s search path, Homebrew and common user install folders. Discovery does not start the agents. **Detected** means Zeile found a program or configuration. The provider still handles sign-in and model access.

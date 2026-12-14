@@ -3213,6 +3213,7 @@ impl EditorHost for Controller {
         self.process_replies();
         self.poll_gallery();
         self.poll_agent_models();
+        self.poll_access();
         self.poll_file_preview();
         self.poll_git_workbench();
         self.poll_forge();

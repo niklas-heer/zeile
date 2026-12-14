@@ -138,10 +138,50 @@ pub(super) fn field(t: &Theme, v: &AgentStudioView, ui: &StudioUi) -> El {
             tools.child(small("Typing · Shift+Enter for a new line", t.caret).key("agent-typing"));
     }
     let mut outer = col().w_full().min_w(0.).gap(6.).px(10.).py(8.).child(tools);
+    if let Some(raw) = ui.copy_source.as_ref() {
+        let mut choices = row()
+            .w_full()
+            .flex_wrap()
+            .gap(4.)
+            .center_y()
+            .child(small("Copy as", t.dim));
+        let raw = std::rc::Rc::new(raw.clone());
+        for label in ["Markdown", "Slack", "Email", "Cancel"] {
+            let value = raw.clone();
+            choices = choices.child(
+                control(t, &format!("agent-copy-format-{label}"), label, false).on_press(
+                    move |s: &mut UiState, tx: &mut Tx| {
+                        if label != "Cancel" {
+                            tx.copy(markdown::format_copy(&value, label));
+                        }
+                        s.studio_ui.copy_source = None;
+                    },
+                ),
+            );
+        }
+        outer = outer.child(
+            choices.child(
+                small(
+                    raw.lines()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(50)
+                        .collect::<String>(),
+                    t.muted,
+                )
+                .truncate()
+                .min_w(0.),
+            ),
+        );
+    }
     if ui.tools {
         let mut actions = row().gap(4.).flex_wrap().w_full();
         for (command, label) in [
             ("/system", "System"),
+            ("/access", "Skills & MCP"),
+            ("/results", "Results"),
+            ("/notes", "Notes"),
             ("/threads", "Threads"),
             ("/functions", "Functions"),
             ("/brief", "Brief agent"),

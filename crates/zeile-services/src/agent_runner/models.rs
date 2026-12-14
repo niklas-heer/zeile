@@ -91,7 +91,97 @@ fn response(
     Err(NO_MODELS.into())
 }
 
-fn catalog(id: &str, path: Option<&Path>, deadline: Instant) -> Result<Vec<String>, String> {
+use std::collections::BTreeMap;
+#[derive(Clone, Debug, Default)]
+pub struct ModelInfo {
+    pub window: Option<u64>,
+    pub rates: Option<(f64, f64)>,
+    pub levels: Option<Vec<String>>,
+}
+#[derive(Default)]
+pub struct AgentCatalog {
+    pub models: Vec<String>,
+    pub details: BTreeMap<String, ModelInfo>,
+}
+fn metadata(provider: &str, v: &Value, details: &mut BTreeMap<String, ModelInfo>) {
+    let rows = if v["models"].is_array() {
+        &v["models"]
+    } else {
+        &v["data"]
+    };
+    for row in rows.as_array().into_iter().flatten().take(MAX_MODELS) {
+        let Some(id) = row[match provider {
+            "codex" => "model",
+            "claude" => "value",
+            "gemini-api" => "name",
+            _ => "id",
+        }]
+        .as_str()
+        .or_else(|| row["id"].as_str()) else {
+            continue;
+        };
+        let id = match provider {
+            "pi" => row["provider"]
+                .as_str()
+                .map_or_else(|| id.to_owned(), |p| format!("{p}/{id}")),
+            "gemini-api" => id.trim_start_matches("models/").into(),
+            _ => id.into(),
+        };
+        if !valid_model_id(&id) {
+            continue;
+        }
+        let price = |v: &Value, m: f64| {
+            v.as_f64()
+                .or_else(|| v.as_str()?.parse().ok())
+                .map(|x| x * m)
+                .filter(|x| x.is_finite() && *x >= 0.)
+        };
+        let rates = match provider {
+            "pi" => price(&row["cost"]["input"], 1.).zip(price(&row["cost"]["output"], 1.)),
+            "openrouter" => {
+                price(&row["pricing"]["prompt"], 1e6).zip(price(&row["pricing"]["completion"], 1e6))
+            }
+            _ => None,
+        };
+        let levels = if row["supportsEffort"] == false || row["reasoning"] == false {
+            Some(vec![])
+        } else {
+            row["supportedReasoningEfforts"]
+                .as_array()
+                .or_else(|| row["supportedEffortLevels"].as_array())
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|x| x["reasoningEffort"].as_str().or_else(|| x.as_str()))
+                        .filter(|x| super::reasoning_levels(provider).contains(x))
+                        .take(8)
+                        .map(String::from)
+                        .collect()
+                })
+        };
+        let window = [
+            "contextWindow",
+            "context_length",
+            "inputTokenLimit",
+            "contextWindowSize",
+        ]
+        .iter()
+        .find_map(|k| row[*k].as_u64());
+        details.insert(
+            id,
+            ModelInfo {
+                rates,
+                levels,
+                window,
+            },
+        );
+    }
+}
+fn catalog(
+    id: &str,
+    path: Option<&Path>,
+    deadline: Instant,
+    details: &mut BTreeMap<String, ModelInfo>,
+) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut cursor = None;
     let directory = crate::agent_media::Staged::private_directory()?;
@@ -226,6 +316,7 @@ fn catalog(id: &str, path: Option<&Path>, deadline: Instant) -> Result<Vec<Strin
                 }
             }
         };
+        metadata(id, &v, details);
         out.extend(collect_models(id, &v));
         if out.len() > MAX_MODELS {
             return Err("Too many models".into());
@@ -263,9 +354,18 @@ fn request_codex(
 
 /// Probes exactly one user-selected provider without sending any conversation.
 pub fn discover_agent_models(id: &str, path: Option<&Path>) -> Result<Vec<String>, String> {
+    Ok(discover_agent_catalog(id, path)?.models)
+}
+pub fn discover_agent_catalog(id: &str, path: Option<&Path>) -> Result<AgentCatalog, String> {
+    let mut details = BTreeMap::new();
     let secrets = configured_api_keys();
-    let result = catalog(id, path, Instant::now() + Duration::from_secs(18))
-        .map_err(|_| format!("Model discovery failed. {NO_MODELS}"))?;
+    let result = catalog(
+        id,
+        path,
+        Instant::now() + Duration::from_secs(18),
+        &mut details,
+    )
+    .map_err(|_| format!("Model discovery failed. {NO_MODELS}"))?;
     let ids: BTreeSet<_> = result
         .into_iter()
         .filter(|s| valid_model_id(s) && !secrets.iter().any(|key| s.contains(key)))
@@ -273,7 +373,11 @@ pub fn discover_agent_models(id: &str, path: Option<&Path>) -> Result<Vec<String
     if ids.is_empty() {
         return Err(NO_MODELS.into());
     }
-    Ok(ids.into_iter().collect())
+    details.retain(|k, _| ids.contains(k));
+    Ok(AgentCatalog {
+        models: ids.into_iter().collect(),
+        details,
+    })
 }
 
 #[cfg(test)]
@@ -354,4 +458,28 @@ echo '{"id":2,"result":{"data":[{"model":"beta"},{"model":"alpha"},{"model":"--f
     let result = discover_agent_models("codex", Some(&path));
     std::fs::remove_file(path).unwrap();
     assert_eq!(result.unwrap(), ["alpha", "beta"]);
+}
+
+#[test]
+fn metadata_keeps_only_supported_levels_and_converts_rates() {
+    let mut d = BTreeMap::new();
+    metadata(
+        "codex",
+        &json!({"data":[{"model":"test","supportedReasoningEfforts":[{"reasoningEffort":"high"},{"reasoningEffort":"--untrusted"}]}]}),
+        &mut d,
+    );
+    assert_eq!(d["test"].levels.as_ref().unwrap(), &["high"]);
+    metadata(
+        "openrouter",
+        &json!({"data":[{"id":"test","pricing":{"prompt":"0.000003","completion":"0.000012"}}]}),
+        &mut d,
+    );
+    assert_eq!(d["test"].rates, Some((3., 12.)));
+    metadata(
+        "pi",
+        &json!({"models":[{"provider":"custom","id":"demo","contextWindow":128000,"reasoning":false}]}),
+        &mut d,
+    );
+    assert_eq!(d["custom/demo"].window, Some(128000));
+    assert_eq!(d["custom/demo"].levels, Some(vec![]));
 }

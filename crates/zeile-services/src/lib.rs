@@ -75,7 +75,10 @@ pub use agent_providers::{
     build_acp_request, build_cli_invocation, discover_providers, discover_with_paths,
     parse_acp_line, parse_stream_line, resolve_agent_binary, validate_agent_binary,
 };
-pub use agent_runner::models::{discover_agent_models, valid_model_id};
+pub use agent_runner::models::{
+    AgentCatalog, ModelInfo, discover_agent_catalog, discover_agent_models, valid_model_id,
+};
+pub use agent_runner::reasoning_levels;
 pub use agent_runner::{AgentRunRequest, AgentStreamEvent};
 pub use agent_threads::{
     AgentApproval, AgentFileChange, AgentPreferences, AgentThread, AgentThreadStore,

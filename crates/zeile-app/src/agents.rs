@@ -11,8 +11,10 @@
 //!
 //! [`ServiceReply::AgentStream`]: zeile_services::ServiceReply::AgentStream
 
+mod access;
 mod actions;
 mod catalog;
+mod lab;
 mod stats;
 pub(crate) use stats::usage_report;
 use std::collections::BTreeMap;
@@ -274,6 +276,9 @@ pub(crate) struct AgentStudio {
     pub(crate) model_menu: bool,
     catalog: catalog::Catalog,
     media: Vec<zeile_services::AgentAttachment>,
+    steering: BTreeMap<String, String>,
+    trial: lab::Trial,
+    access: Option<access::Scan>,
     queued: BTreeMap<String, FollowUp>,
     unread: std::collections::BTreeSet<String>,
     last_edit: Option<(String, String)>,
@@ -301,6 +306,8 @@ pub(crate) struct AgentStudio {
 /// One explicitly queued follow-up per thread, kept in memory like a draft.
 /// Never resolve the recipient or permissions from whichever composer is now open.
 struct FollowUp {
+    interrupt: bool,
+    effort: String,
     text: String,
     media: Vec<zeile_services::AgentAttachment>,
     provider: String,
@@ -351,6 +358,9 @@ impl AgentStudio {
             input: String::new(),
             query: String::new(),
             notice: String::new(),
+            steering: Default::default(),
+            trial: Default::default(),
+            access: None,
             queued: BTreeMap::new(),
             unread: Default::default(),
             last_edit: None,
@@ -695,7 +705,7 @@ impl AgentStudio {
             };
             AgentCompareView::new(base, side(base).as_ref(), other, side(other).as_ref())
         });
-        AgentStudioView {
+        let mut view = AgentStudioView {
             unread: self.unread.clone(),
             following_file: self
                 .last_edit
@@ -777,7 +787,9 @@ impl AgentStudio {
             provider_menu: self.provider_menu,
             model_menu: self.model_menu,
             compare,
-        }
+        };
+        self.describe_model(&mut view);
+        view
     }
 }
 
@@ -1138,6 +1150,9 @@ impl Controller {
         if matches!(
             &cmd,
             AgentStudioCmd::SelectModel(_)
+                | AgentStudioCmd::MarkModel(_)
+                | AgentStudioCmd::PrepareTrial(_)
+                | AgentStudioCmd::CycleEffort(_)
                 | AgentStudioCmd::DefaultModel(_)
                 | AgentStudioCmd::EditQueued
                 | AgentStudioCmd::RemoveQueued
@@ -1161,6 +1176,7 @@ impl Controller {
             && matches!(
                 cmd,
                 AgentStudioCmd::SendPrompt
+                    | AgentStudioCmd::Steer
                     | AgentStudioCmd::ComposerEdit(_)
                     | AgentStudioCmd::Approve
                     | AgentStudioCmd::Deny
@@ -1181,6 +1197,7 @@ impl Controller {
                 cmd,
                 AgentStudioCmd::ComposerEdit(_)
                     | AgentStudioCmd::SendPrompt
+                    | AgentStudioCmd::Steer
                     | AgentStudioCmd::CycleRuntimeMode
                     | AgentStudioCmd::ToggleWorktree
                     | AgentStudioCmd::StopThread
@@ -1265,6 +1282,26 @@ impl Controller {
                 self.show_agent_list(false);
             }
             AgentStudioCmd::RefreshModels(all) => self.scan_models(all, true),
+            AgentStudioCmd::MarkModel(id) => {
+                let picks = &mut self.agents.catalog.picks;
+                if id.is_empty() {
+                    picks.clear();
+                } else if picks.contains(&id) {
+                    picks.retain(|v| v != &id);
+                } else if picks.len() < 4 {
+                    picks.push(id);
+                } else {
+                    self.agents.notice = "Compare up to four models".into();
+                }
+            }
+            AgentStudioCmd::PrepareTrial(cmd) => {
+                if self.agents.compare.is_none() {
+                    self.agents.composer.text = format!("{cmd}\n{}", self.agents.composer.text);
+                    self.agents.model_menu = false;
+                    self.agents.notice=if cmd.starts_with("/judge "){"Send shares the last trial task and answers with these judges."}else if cmd.starts_with("/fork "){"Press Enter to prepare the new draft."}else{"Review the recipients and enter a task below the first line. Send starts all candidates."}.into();
+                }
+            }
+            AgentStudioCmd::CycleEffort(m) => self.cycle_effort(&m),
             AgentStudioCmd::DefaultModel(m) => self.update_model_default(m),
             AgentStudioCmd::FilterModels(q) => {
                 self.agents.catalog.query = q.chars().take(256).collect();
@@ -1398,6 +1435,7 @@ impl Controller {
             AgentStudioCmd::NewThreadIn(path) => self.agent_draft(Some(PathBuf::from(path))),
             AgentStudioCmd::DeleteThread(id) => self.delete_agent_thread(&id),
             AgentStudioCmd::SendPrompt => self.send_agent_prompt(),
+            AgentStudioCmd::Steer => self.steer(),
             AgentStudioCmd::StopThread => {
                 let id = self.agents.active.clone();
                 self.stop_agent_thread(&id);
@@ -1692,6 +1730,8 @@ impl Controller {
                 return;
             }
             let next = FollowUp {
+                interrupt: false,
+                effort: a.effort(&t.provider_id, &t.model),
                 text: prompt,
                 provider: t.provider_id.clone(),
                 binary: a.prefs.paths.get(&t.provider_id).cloned(),
@@ -1724,6 +1764,11 @@ impl Controller {
             .thread(&id)
             .and_then(|t| self.agents.prefs.paths.get(&t.provider_id))
             .cloned();
+        let effort = self
+            .agents
+            .thread(&id)
+            .map(|t| self.agents.effort(&t.provider_id, &t.model))
+            .unwrap_or_default();
         let now = now_ms();
         let Some(t) = self.agents.thread_mut(&id) else {
             return;
@@ -1750,7 +1795,10 @@ impl Controller {
         t.status = ThreadStatus::Working;
         t.updated_ms = now;
         let attachments = zeile_services::AgentAttachment::prepare(&media, &mut prompt);
+        assistant_turn(t).effort.clone_from(&effort);
         let req = AgentRunRequest {
+            effort,
+            interactive_pi: true,
             attachments,
             thread_id: id.clone(),
             project_path: t.project_path.clone(),
@@ -1931,6 +1979,7 @@ impl Controller {
     /// Applies one stream event to thread `id`, persisting everything but text deltas.
     pub(crate) fn apply_agent_event(&mut self, id: &str, event: AgentStreamEvent) {
         let delta = matches!(event, AgentStreamEvent::Delta(_));
+        let interrupted = matches!(&event,AgentStreamEvent::Failed(e) if e=="Agent turn cancelled"||e=="Stopped by you");
         let completed = matches!(event, AgentStreamEvent::Completed { .. });
         let terminal = completed || matches!(event, AgentStreamEvent::Failed(_));
         let mut followed: Option<AgentFileChange> = None;
@@ -1949,6 +1998,11 @@ impl Controller {
                 .map(|x| x.ts_ms)
                 .unwrap_or(now);
             match event {
+                AgentStreamEvent::SteerAccepted => {
+                    self.agents.steering.remove(id);
+                    self.agents.notice = "Pi accepted the steering message".into();
+                }
+                AgentStreamEvent::Inventory(s) => assistant_turn(t).inventory = s,
                 AgentStreamEvent::Usage(new) => {
                     let sum = t.provider_id == "pi";
                     let total = &mut assistant_turn(t).usage;
@@ -2047,15 +2101,28 @@ impl Controller {
             if !a.open || a.active != id || a.show_providers || a.compare.is_some() {
                 a.unread.insert(id.into());
             }
+            if let Some(text) = a.steering.remove(id) {
+                let draft = if a.active == id {
+                    &mut a.composer.text
+                } else {
+                    a.drafts.entry(id.into()).or_default()
+                };
+                if !draft.is_empty() {
+                    draft.push_str("\n\n");
+                }
+                draft.push_str(&text);
+                a.notice = "Steering was not confirmed. Check the draft before retrying.".into();
+            }
             if let Some(mut q) = a.queued.remove(id) {
                 let unchanged = a.thread(id).is_some_and(|t| {
                     !t.settled
                         && t.provider_id == q.provider
                         && t.model == q.model
+                        && a.effort(&t.provider_id, &t.model) == q.effort
                         && t.runtime_mode == q.mode
                         && a.prefs.paths.get(&q.provider) == q.binary.as_ref()
                 });
-                if completed && unchanged && !q.paused {
+                if (completed || (interrupted && q.interrupt)) && unchanged && !q.paused {
                     self.start_studio_turn(id.into(), q.text, q.media);
                 } else {
                     q.paused = true;

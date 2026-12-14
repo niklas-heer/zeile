@@ -841,6 +841,44 @@ pub fn parse_stream_line(provider_id: &str, line: &str) -> Option<AgentStreamChu
     };
     match provider_id {
         "claude" => {
+            if v["type"] == "system" && v["subtype"] == "init" {
+                let mut report = Vec::new();
+                for (field, label) in [
+                    ("skills", "Skills"),
+                    ("mcp_servers", "MCP"),
+                    ("tools", "Tools"),
+                ] {
+                    if let Some(list) = v[field].as_array() {
+                        let names = list
+                            .iter()
+                            .filter_map(|x| {
+                                let name = x.as_str().or_else(|| x["name"].as_str())?;
+                                if name.len() > 96
+                                    || !name
+                                        .chars()
+                                        .all(|c| c.is_alphanumeric() || "._-".contains(c))
+                                {
+                                    return None;
+                                }
+                                Some(match x["status"].as_str() {
+                                    Some(
+                                        status @ ("connected" | "failed" | "pending" | "disabled"
+                                        | "needs-auth"),
+                                    ) => format!("{name} ({status})"),
+                                    _ => name.into(),
+                                })
+                            })
+                            .take(80)
+                            .collect::<Vec<String>>();
+                        report.push(format!("{label} · {}", names.join(", ")));
+                    }
+                }
+                if !report.is_empty() {
+                    chunk
+                        .events
+                        .push(AgentStreamEvent::Inventory(report.join("\n")));
+                }
+            }
             parse_claude(&v, &mut chunk);
             let parent = string(&v["parent_tool_use_id"]);
             chunk.text_frame = match string(&v["type"]) {
@@ -1203,7 +1241,28 @@ fn parse_pi(v: &Value, chunk: &mut AgentStreamChunk) {
             }
             chunk.text_frame = Some(TextFrame::Final(String::new()));
             if matches!(string(&msg["stopReason"]), "error" | "aborted") {
-                chunk.fail("Pi could not complete the turn. Check the model and run /login in Pi.");
+                let error = string(&msg["errorMessage"]).to_ascii_lowercase();
+                chunk.fail(if msg["stopReason"] == "aborted" {
+                    "Pi interrupted the turn."
+                } else if ["quota", "429", "rate limit"]
+                    .iter()
+                    .any(|k| error.contains(k))
+                {
+                    "Pi reported a quota or rate limit. Retry later or switch models."
+                } else if ["401", "unauthorized", "api key", "authentication"]
+                    .iter()
+                    .any(|k| error.contains(k))
+                {
+                    "Pi authentication failed. Run /login in Pi."
+                } else if error.contains("context") {
+                    "Pi reported a context error. Try a shorter prompt or a new thread."
+                } else if error.contains("model") {
+                    "Pi reported a model error. Refresh models or select another one."
+                } else if error.contains("network") || error.contains("timeout") {
+                    "Pi lost its connection. Check the network and retry."
+                } else {
+                    "Pi stopped with a provider error. Check the session in Pi."
+                });
             }
         }
         "tool_execution_start" => {

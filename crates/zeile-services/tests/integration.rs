@@ -1715,3 +1715,46 @@ echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
         );
     }
 }
+
+#[test]
+fn studio_pi_steers_before_settle_and_respects_effort() {
+    use zeile_services::{AgentRunRequest, AgentStreamEvent};
+    let dir = TempDir::new("pi-steering");
+    let bin = agent_script(
+        &dir,
+        "pi",
+        r#"
+case "$*" in *"--mode rpc"*"--thinking high"*) ;; *) exit 1 ;; esac
+read -r state
+read -r commands
+read -r prompt
+echo '{"type":"response","id":"state","success":true,"data":{"sessionId":"saved-pi"}}'
+echo '{"type":"response","id":"start","success":true}'
+read -r steer
+case "$steer" in *"change plans"*"steer"*) ;; *) exit 1 ;; esac
+echo '{"id":"instruction","type":"response","success":true}'
+echo '{"type":"agent_end","willRetry":true}'
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Changed"}]}}'
+echo '{"type":"agent_settled"}'
+"#,
+    );
+    let mut hub = ServiceHub::new(ServiceHubConfig::new(dir.path()));
+    hub.start_agent_turn(AgentRunRequest {
+        interactive_pi: true,
+        thread_id: "steer".into(),
+        project_path: dir.path().to_owned(),
+        provider_id: "pi".into(),
+        effort: "high".into(),
+        model: "local/test".into(),
+        prompt: "test".into(),
+        binary_override: Some(bin),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(hub.steer_agent_turn("steer", "change plans".into()));
+    let events = wait_agent_events(&mut hub, |e| e.iter().any(|(_, e)| terminal_event(e)));
+    assert!(
+        matches!(events.as_slice(),[(_,AgentStreamEvent::SessionId(id)),(_,AgentStreamEvent::SteerAccepted),(_,AgentStreamEvent::Delta(text)),(_,AgentStreamEvent::Completed{..})] if id=="saved-pi" && text=="Changed"),
+        "{events:?}"
+    );
+}

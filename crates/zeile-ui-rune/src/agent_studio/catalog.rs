@@ -3,6 +3,12 @@ use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelPicker {
+    pub picks: Vec<String>,
+    pub effort: String,
+    pub detail: String,
+    pub performance: String,
+    pub highlighted_effort: String,
+    pub can_adjust: bool,
     pub query: String,
     pub index: usize,
     pub status: BTreeMap<String, String>,
@@ -141,9 +147,115 @@ pub(super) fn model_menu(t: &Theme, v: &AgentStudioView, height: f32) -> El {
     if !rows.is_empty() {
         let index = picker.index.min(rows.len() - 1);
         let count = rows.len();
+        let mut detail = row().w_full().center_y().gap(6.).child(
+            col()
+                .grow(1.)
+                .min_w(0.)
+                .gap(4.)
+                .child(
+                    text(rows[index].clone())
+                        .font(TextStyle::new(13., 650.))
+                        .color(t.text)
+                        .truncate(),
+                )
+                .child(
+                    small(picker.detail.clone(), t.accent)
+                        .truncate()
+                        .help(picker.detail.clone()),
+                )
+                .child(
+                    small(picker.performance.clone(), t.muted)
+                        .truncate()
+                        .help(picker.performance.clone()),
+                ),
+        );
+        if !picker.highlighted_effort.is_empty() {
+            detail = detail.child(button_pill(
+                t,
+                "agent-model-effort",
+                None,
+                format!("Reasoning · {}", picker.highlighted_effort),
+                "Cycle reasoning for this model across threads. Auto uses the provider default.",
+                false,
+                CycleEffort(rows[index].clone()),
+            ));
+        }
+        let candidate = format!("{id}/{}", rows[index]);
+        let picked = picker.picks.contains(&candidate);
+        detail = detail.child(button_pill(
+            t,
+            "agent-model-pick",
+            None,
+            if picked { "Remove" } else { "+ Compare" }.into(),
+            "Keep up to four models across providers",
+            picked,
+            MarkModel(candidate.clone()),
+        ));
+        m = m.child(
+            detail
+                .key("agent-model-detail")
+                .fill(t.raised)
+                .px(10.)
+                .py(8.)
+                .radius(8.),
+        );
+        let mut actions = row().w_full().gap(5.).center_y().flex_wrap();
+        if v.thread.is_some() {
+            actions = actions.child(button_pill(
+                t,
+                "agent-model-fork",
+                None,
+                "Fork here".into(),
+                "Prepare a new thread with an excerpt for review",
+                false,
+                PrepareTrial(format!("/fork {candidate}")),
+            ));
+        }
+        let count_picked = picker.picks.len();
+        if count_picked > 0 {
+            let targets = picker.picks.join(" ");
+            if count_picked > 1 {
+                actions = actions.child(button_pill(
+                    t,
+                    "agent-model-race",
+                    None,
+                    format!("Compare {count_picked}…"),
+                    "Review the prompt before running candidates",
+                    true,
+                    PrepareTrial(format!("/race {targets}")),
+                ));
+            }
+            actions = actions
+                .child(button_pill(
+                    t,
+                    "agent-model-judge",
+                    None,
+                    format!("Judge × {count_picked}…"),
+                    "Prepare to send the last trial answers to selected models",
+                    false,
+                    PrepareTrial(format!("/judge {targets}")),
+                ))
+                .child(button_pill(
+                    t,
+                    "agent-model-clear",
+                    None,
+                    "Clear".into(),
+                    "Clear comparison models",
+                    false,
+                    MarkModel(String::new()),
+                ))
+                .child(
+                    small(targets.clone(), t.muted)
+                        .min_w(0.)
+                        .truncate()
+                        .help(targets),
+                );
+        }
+        m = m.child(actions);
         let selected_key = format!("agent-model-row-{}", rows[index]);
         let models = std::rc::Rc::new(rows);
         let keys = models.clone();
+        let picked_index = index;
         let current = v.composer.model.clone();
         let default = default.cloned();
         let list = col()
@@ -186,6 +298,15 @@ pub(super) fn model_menu(t: &Theme, v: &AgentStudioView, height: f32) -> El {
                         )
                         .child(button_pill(
                             t,
+                            &format!("agent-model-info-{i}"),
+                            None,
+                            "Details".into(),
+                            "Show reasoning, local speed, task fit and pricing",
+                            i == index,
+                            MoveModel(i as i32 - picked_index as i32),
+                        ))
+                        .child(button_pill(
+                            t,
                             &format!("agent-model-default-{i}"),
                             None,
                             if selected { "Default" } else { "Set default" }.into(),
@@ -202,7 +323,7 @@ pub(super) fn model_menu(t: &Theme, v: &AgentStudioView, height: f32) -> El {
             col()
                 .key("agent-model-scroll")
                 .w_full()
-                .h((31. * count as f32).min((height * 0.52 - 108.).clamp(62., 372.)))
+                .h((31. * count as f32).min((height * 0.58 - 211.).clamp(62., 372.)))
                 .scroll(ScrollSpec::default())
                 .child(list),
         );

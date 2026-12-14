@@ -1,9 +1,11 @@
 use super::*;
 use std::sync::mpsc::{self, Receiver};
 
-type Reply = Result<Vec<String>, String>;
+type Reply = Result<zeile_services::AgentCatalog, String>;
 #[derive(Default)]
 pub(super) struct Catalog {
+    pub(super) picks: Vec<String>,
+    details: BTreeMap<String, BTreeMap<String, zeile_services::ModelInfo>>,
     pending: BTreeMap<String, Receiver<Reply>>,
     status: BTreeMap<String, String>,
     models: BTreeMap<String, Vec<String>>,
@@ -19,6 +21,9 @@ impl AgentStudio {
             status: self.catalog.status.clone(),
             defaults: self.prefs.models.clone(),
             focus_only: self.prefs.focus_only,
+            picks: self.catalog.picks.clone(),
+            effort: self.effort(&self.composer.provider_id, &self.composer.model),
+            ..Default::default()
         }
     }
 }
@@ -52,7 +57,7 @@ impl Controller {
             let _ = std::thread::Builder::new()
                 .name("zeile-models".into())
                 .spawn(move || {
-                    let result = zeile_services::discover_agent_models(&id, path.as_deref());
+                    let result = zeile_services::discover_agent_catalog(&id, path.as_deref());
                     if tx.send(result).is_ok()
                         && let Some(wake) = waker.lock().ok().and_then(|w| w.clone())
                     {
@@ -83,7 +88,9 @@ impl Controller {
         for (id, result) in ready {
             if let Some(provider) = a.providers.iter_mut().find(|p| p.id == id) {
                 let status = match result {
-                    Ok(models) => {
+                    Ok(reply) => {
+                        let models = reply.models;
+                        a.catalog.details.insert(id.clone(), reply.details);
                         let count = models.len();
                         provider.models.clone_from(&models);
                         a.catalog.models.insert(id.clone(), models);
@@ -145,8 +152,170 @@ impl Controller {
                 a.catalog.status.remove(&p.id);
                 a.catalog.pending.remove(&p.id);
                 a.catalog.models.remove(&p.id);
+                a.catalog.details.remove(&p.id);
             }
         }
         a.set_providers(providers);
+    }
+}
+
+impl AgentStudio {
+    fn info(&self, p: &str, m: &str) -> Option<&zeile_services::ModelInfo> {
+        self.catalog.details.get(p)?.get(m)
+    }
+    fn levels(&self, p: &str, m: &str) -> Vec<String> {
+        self.info(p, m)
+            .and_then(|i| i.levels.clone())
+            .unwrap_or_else(|| {
+                zeile_services::reasoning_levels(p)
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            })
+    }
+    pub(super) fn effort(&self, p: &str, m: &str) -> String {
+        self.prefs
+            .efforts
+            .get(&format!("{p}/{m}"))
+            .filter(|e| self.levels(p, m).contains(e))
+            .cloned()
+            .unwrap_or_default()
+    }
+    fn rates(&self, p: &str, m: &str) -> Option<(f64, f64)> {
+        if let Some((a, b)) = self.prefs.rates.get(&format!("{p}/{m}")) {
+            return Some((rate(a)?, rate(b)?));
+        }
+        self.info(p, m)?.rates
+    }
+    pub(super) fn estimate(&self, p: &str, t: &AgentTurn) -> Option<f64> {
+        let (a, b) = self.rates(p, &t.model)?;
+        Some((a * t.usage.input? as f64 + b * t.usage.output? as f64) / 1e6)
+    }
+    pub(super) fn describe_model(&self, v: &mut AgentStudioView) {
+        let p = &v.composer.provider_id;
+        v.catalog.can_adjust = !self.levels(p, &v.composer.model).is_empty();
+        if !v.model_menu {
+            return;
+        }
+        let choices = v.model_choices();
+        let Some(m) = choices.get(v.catalog.index.min(choices.len().saturating_sub(1))) else {
+            return;
+        };
+        let name = m.to_ascii_lowercase();
+        let any = |names: &[&str]| names.iter().any(|k| name.contains(k));
+        let fit = if any(&["mini", "flash", "haiku", "nano", "lite", "fast"]) {
+            "Quick edits and summaries"
+        } else if any(&["codex", "coder", "code-"]) {
+            "Code changes and review"
+        } else if any(&["opus", "pro", "reason", "thinking", "o3", "o1", "deep"]) {
+            "Planning and complex reasoning"
+        } else if any(&["embed"]) {
+            "Embeddings"
+        } else {
+            "General assistance"
+        };
+        let mut detail = format!("Suggested use · {fit}");
+        if let Some(n) = self.info(p, m).and_then(|i| i.window) {
+            detail += &format!("   ·   {n} token window");
+        }
+        v.catalog.detail = detail;
+        let levels = self.levels(p, m);
+        if !levels.is_empty() {
+            v.catalog.highlighted_effort = effort_label(&self.effort(p, m)).into();
+        }
+        let mut metrics = Vec::new();
+        let mut time = 0.;
+        let mut tokens = 0.;
+        let mut runs = 0;
+        for t in self
+            .threads
+            .iter()
+            .filter(|t| t.provider_id == *p)
+            .flat_map(|t| &t.turns)
+            .filter(|t| {
+                t.model == *m && t.role == "assistant" && t.error.is_none() && t.duration_ms > 0
+            })
+        {
+            if let Some(n) = t.usage.output {
+                time += t.duration_ms as f64;
+                tokens += n as f64;
+                runs += 1;
+            }
+        }
+        metrics.push(if runs == 0 {
+            "No local timing yet".into()
+        } else {
+            format!("{:.1} tok/s · {runs} runs", 1000. * tokens / time)
+        });
+        metrics.push(self.rates(p, m).map_or_else(
+            || "Price unknown · set with /rate".into(),
+            |(a, b)| format!("${a} in  /  ${b} out per 1M tokens"),
+        ));
+        v.catalog.performance = metrics.join("    ·    ");
+    }
+}
+fn effort_label(e: &str) -> &str {
+    if e.is_empty() { "Auto" } else { e }
+}
+fn rate(s: &str) -> Option<f64> {
+    s.parse::<f64>()
+        .ok()
+        .filter(|n| (0.0..=1_000_000.).contains(n))
+}
+impl Controller {
+    pub(super) fn cycle_effort(&mut self, m: &str) {
+        let a = &self.agents;
+        let p = &a.composer.provider_id;
+        let levels = a.levels(p, m);
+        if levels.is_empty() {
+            self.agents.notice = "This provider has no reasoning selector".into();
+            return;
+        }
+        let e = a.effort(p, m);
+        let next = levels.iter().position(|v| *v == e).map_or(0, |i| i + 1);
+        let result = self.set_effort(m, levels.get(next).map_or("auto", String::as_str));
+        self.agents.notice = result.unwrap_or_else(|e| e);
+    }
+    pub(super) fn set_effort(&mut self, m: &str, e: &str) -> Result<String, String> {
+        let p = &self.agents.composer.provider_id;
+        let mut prefs = self.agents.prefs.clone();
+        let key = format!("{p}/{m}");
+        let levels = self.agents.levels(p, m);
+        if e == "auto" {
+            prefs.efforts.remove(&key);
+        } else if levels.iter().any(|v| v == e) {
+            prefs.efforts.insert(key, e.into());
+        } else {
+            return Err(format!("Choose auto or one of {}", levels.join(", ")));
+        }
+        self.save_agent_preferences(prefs)?;
+        Ok(format!("Reasoning · {e} for future turns with {m}"))
+    }
+    pub(super) fn model_rate(&mut self, args: &str) -> Result<String, String> {
+        let c = &self.agents.composer;
+        if c.model.is_empty() {
+            return Err("Select a model first".into());
+        }
+        let mut prefs = self.agents.prefs.clone();
+        let key = format!("{}/{}", c.provider_id, c.model);
+        match args.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["reset"] => {
+                prefs.rates.remove(&key);
+            }
+            [a, b] if rate(a).is_some() && rate(b).is_some() => {
+                prefs
+                    .rates
+                    .insert(key.clone(), (a.to_string(), b.to_string()));
+            }
+            _ => {
+                return Err(
+                    "Use /rate INPUT OUTPUT in USD per million tokens, or /rate reset".into(),
+                );
+            }
+        }
+        self.save_agent_preferences(prefs)?;
+        Ok(format!(
+            "Updated {key} · Usage estimates use today's rates without discounts"
+        ))
     }
 }

@@ -25,7 +25,17 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
     ]))
 }"#;
 
-const HELP: &str = "/system     Zeile, operating system and installed providers
+const HELP: &str = "/access     Reported tools, skills and configured MCP servers
+/fork PROVIDER/MODEL     Review a copy in a new draft
+/race P/M P/M     Next line is sent to 2–4 agents
+/judge P/M     Send the task and answers to judges
+/results     Compare the last trial
+/note NAME TEXT     Save a thread note
+/notes [ID]     Read notes on a thread
+/save-fn NAME SOURCE     Save a new pure Morrow function
+/effort LEVEL     Reasoning for this model, or auto
+/rate IN OUT     USD per million tokens, or reset
+/system     Zeile, operating system and installed providers
 /threads     List local thread IDs and projects
 /read ID     Last assistant reply in that thread
 /message ID TEXT     Prepare a message in another thread
@@ -60,7 +70,17 @@ impl Controller {
         let (cmd, args) = split(raw);
         if !matches!(
             cmd,
-            "/system"
+            "/fork"
+                | "/race"
+                | "/judge"
+                | "/results"
+                | "/note"
+                | "/notes"
+                | "/save-fn"
+                | "/access"
+                | "/system"
+                | "/rate"
+                | "/effort"
                 | "/help"
                 | "/new"
                 | "/threads"
@@ -72,6 +92,14 @@ impl Controller {
         ) {
             return false;
         }
+        if !typed
+            && matches!(
+                cmd,
+                "/race" | "/judge" | "/fork" | "/save-fn" | "/note" | "/rate" | "/effort"
+            )
+        {
+            return false;
+        }
         if typed {
             self.agents.composer.text.clear();
         }
@@ -79,6 +107,14 @@ impl Controller {
         match self.run_local(cmd, args) {
             Ok(result) => self.agents.local_result = result,
             Err(e) => {
+                if !typed
+                    && matches!(
+                        cmd,
+                        "/race" | "/judge" | "/fork" | "/save-fn" | "/note" | "/rate" | "/effort"
+                    )
+                {
+                    return false;
+                }
                 if typed {
                     self.agents.composer.text = raw.into();
                 }
@@ -91,6 +127,11 @@ impl Controller {
         let a = &self.agents;
         let current = a.thread(&a.active);
         match cmd {
+            "/access" => self.access_report(),
+            "/fork" | "/race" | "/judge" | "/results" => self.trial_action(cmd, args),
+            "/note" | "/notes" | "/save-fn" => self.saved_action(cmd, args),
+            "/rate" => self.model_rate(args),
+            "/effort" => self.set_effort(&a.composer.model.clone(), args.trim()),
             "/new" => {
                 self.new_studio_draft();
                 Ok(String::new())
@@ -184,7 +225,7 @@ impl Controller {
                 zeile_plugin_host::playground::studio_transform(&source, input, &dir)
             }
             "/brief" => Ok(format!(
-                "You are in Zeile Agent Studio. To suggest a local action, put a single /system, /threads, /read ID, /message ID TEXT or /run NAME INPUT in a fenced zeile block. I review actions and share results manually. Available pure Morrow functions: {}. For an interactive view, return a complete Zeile plugin in a fenced morrow block with import editor and init, update and view exports. I can preview it in a sandbox. Never assume a command ran. Here is a working example to adapt.\n\n```morrow\n{VIEW_EXAMPLE}\n```",
+                "You are in Zeile Agent Studio. To suggest a local action, put a single /system, /threads, /read ID, /message ID TEXT /notes ID, /note NAME TEXT, /save-fn NAME SOURCE or /run NAME INPUT in a fenced zeile block. I review actions and share results manually. Available pure Morrow functions: {}. For an interactive view, return a complete Zeile plugin in a fenced morrow block with import editor and init, update and view exports. I can preview it in a sandbox. Never assume a command ran. Here is a working example to adapt.\n\n```morrow\n{VIEW_EXAMPLE}\n```",
                 self.function_names()
             )),
             _ => Ok(HELP.into()),

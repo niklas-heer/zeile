@@ -64,6 +64,8 @@ pub struct AgentUsage {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentTurn {
+    pub inventory: String,
+    pub effort: String,
     /// Model requested when the turn began. The next-turn selection can change.
     pub model: String,
     pub usage: AgentUsage,
@@ -81,6 +83,9 @@ pub struct AgentTurn {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentPreferences {
+    pub efforts: std::collections::BTreeMap<String, String>,
+    /// USD per million input and output tokens, stored as decimal text.
+    pub rates: std::collections::BTreeMap<String, (String, String)>,
     pub paths: std::collections::BTreeMap<String, PathBuf>,
     pub recent_first: bool,
     pub focus_only: bool,
@@ -92,6 +97,7 @@ pub struct AgentPreferences {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentThread {
+    pub notes: std::collections::BTreeMap<String, String>,
     pub id: String,
     pub project_name: String,
     pub project_path: PathBuf,

@@ -4,6 +4,7 @@ use rune::Span;
 
 #[derive(Default)]
 struct Line {
+    raw: String,
     text: String,
     spans: Vec<Span>,
     bold: bool,
@@ -45,7 +46,8 @@ impl Line {
             } else {
                 TextStyle::new(14., 450.)
             };
-            let line = text(std::mem::take(&mut self.text))
+            let raw = std::mem::take(&mut self.raw);
+            let line = copyable(text(std::mem::take(&mut self.text)), raw)
                 .font(style)
                 .color(if self.quote { t.muted } else { t.text })
                 .spans(std::mem::take(&mut self.spans))
@@ -86,7 +88,33 @@ pub(super) fn render(t: &Theme, source: &str, key: String, complete: bool) -> El
     let mut block = None;
     let mut lists = Vec::new();
     let mut index = 0;
-    for event in Parser::new_ext(source, Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES) {
+    let mut start = None;
+    for (event, span) in Parser::new_ext(source, Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES)
+        .into_offset_iter()
+    {
+        // Container spans may cover the whole list. Start at the current item instead.
+        if matches!(
+            event,
+            Event::Start(
+                Tag::Heading { .. } | Tag::Paragraph | Tag::Item | Tag::TableHead | Tag::TableRow
+            )
+        ) {
+            start.get_or_insert(span.start);
+        }
+        if matches!(
+            event,
+            Event::End(
+                TagEnd::Heading(_)
+                    | TagEnd::Paragraph
+                    | TagEnd::Item
+                    | TagEnd::TableHead
+                    | TagEnd::TableRow
+                    | TagEnd::CodeBlock
+            )
+        ) {
+            let begin = start.take().unwrap_or(span.start);
+            line.raw = source[begin.min(span.end)..span.end].trim_end().to_owned();
+        }
         match event {
             Event::Start(Tag::CodeBlock(kind)) => {
                 body = line.flush(body, t);
@@ -149,12 +177,15 @@ pub(super) fn render(t: &Theme, source: &str, key: String, complete: bool) -> El
                         .border(1., t.hairline)
                         .child(header)
                         .child(
-                            text(code.trim_end().to_owned())
-                                .font(TextStyle::new(13., 450.).mono())
-                                .color(t.text)
-                                .wrap()
-                                .min_w(0.)
-                                .w_full(),
+                            copyable(
+                                text(code.trim_end().to_owned()),
+                                std::mem::take(&mut line.raw),
+                            )
+                            .font(TextStyle::new(13., 450.).mono())
+                            .color(t.text)
+                            .wrap()
+                            .min_w(0.)
+                            .w_full(),
                         ),
                 );
             }
@@ -217,4 +248,89 @@ pub(super) fn render(t: &Theme, source: &str, key: String, complete: bool) -> El
         }
     }
     line.flush(body, t)
+}
+
+fn copyable(el: El, raw: String) -> El {
+    el.on_secondary_press(
+        move |s: &mut UiState, _: rune::PointerPress, _: &mut rune::Tx| {
+            if !raw.is_empty() {
+                s.studio_ui.copy_source = Some(raw.clone());
+            }
+        },
+    )
+}
+
+pub(super) fn format_copy(source: &str, format: &str) -> String {
+    if format == "Markdown" {
+        return source.into();
+    }
+    let slack = format == "Slack";
+    let mut text = String::new();
+    let mut link = None;
+    let mut depth: usize = 0;
+    for event in Parser::new_ext(source, Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES) {
+        match event {
+            Event::Start(Tag::List(_)) => depth += 1,
+            Event::End(TagEnd::List(_)) => depth -= 1,
+            Event::Start(Tag::Item) => {
+                text.push_str(&"  ".repeat(usize::min(depth.saturating_sub(1), 12)));
+                text.push_str("• ");
+            }
+            Event::Start(Tag::Link { dest_url, .. }) => link = Some(dest_url),
+            Event::End(TagEnd::Link) => {
+                if let Some(href) = link.take() {
+                    text.push_str(&format!(" ({href})"));
+                }
+            }
+            Event::Start(Tag::Strong | Tag::Heading { .. }) | Event::End(TagEnd::Strong)
+                if slack =>
+            {
+                text.push('*')
+            }
+            Event::Start(Tag::Emphasis) | Event::End(TagEnd::Emphasis) if slack => text.push('_'),
+            Event::End(TagEnd::Heading(_)) => {
+                if slack {
+                    text.push('*');
+                }
+                text.push_str("\n\n");
+            }
+            Event::Text(s) | Event::Html(s) | Event::InlineHtml(s) => text.push_str(&s),
+            Event::Code(s) => {
+                if slack {
+                    text.push_str(&format!("`{s}`"));
+                } else {
+                    text.push_str(&s);
+                }
+            }
+            Event::Start(Tag::CodeBlock(_)) if slack => text.push_str("```\n"),
+            Event::End(TagEnd::CodeBlock) => {
+                if slack {
+                    text.push_str("```");
+                }
+                text.push('\n');
+            }
+            Event::End(TagEnd::TableCell) => text.push('\t'),
+            Event::End(TagEnd::Paragraph) if depth == 0 => text.push_str("\n\n"),
+            Event::End(TagEnd::Item | TagEnd::TableRow | TagEnd::TableHead)
+            | Event::HardBreak
+            | Event::SoftBreak => text.push('\n'),
+            Event::TaskListMarker(on) => text.push_str(if on { "[x] " } else { "[ ] " }),
+            _ => {}
+        }
+    }
+    text.trim_end().to_owned()
+}
+
+#[test]
+fn copies_keep_code_and_link_destinations() {
+    let raw = "**Review** [diff](https://example.org)\n\n```rs\nlet a = 1;\n```";
+    assert_eq!(format_copy(raw, "Markdown"), raw);
+    assert_eq!(
+        format_copy(raw, "Slack"),
+        "*Review* diff (https://example.org)\n\n```\nlet a = 1;\n```"
+    );
+    assert_eq!(
+        format_copy(raw, "Email"),
+        "Review diff (https://example.org)\n\nlet a = 1;"
+    );
 }

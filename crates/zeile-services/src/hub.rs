@@ -1472,6 +1472,10 @@ impl ServiceHub {
         self.agents.get(thread_id).is_some_and(AgentRun::cancel)
     }
 
+    pub fn steer_agent_turn(&self, id: &str, text: String) -> bool {
+        self.agents.get(id).is_some_and(|run| run.steer(text))
+    }
+
     /// Sends a one-time decision for an ACP approval. The return value reports
     /// delivery to the worker. Stale or mismatched approval IDs are ignored.
     pub fn respond_agent_approval(&self, thread_id: &str, approval_id: &str, allow: bool) -> bool {

@@ -47,6 +47,8 @@ impl AgentStudio {
         let selected = self.thread(&self.active);
         let mut totals = Totals::default();
         let mut last = None;
+        let mut usd = 0.;
+        let mut priced = 0;
         let mut cached = None;
         let mut tools = 0;
         let mut failed = 0;
@@ -57,6 +59,10 @@ impl AgentStudio {
         {
             for turn in thread.turns.iter().filter(completed) {
                 totals.record(turn);
+                if let Some(n) = self.estimate(&thread.provider_id, turn) {
+                    usd += n;
+                    priced += 1;
+                }
                 if last.is_none_or(|t: &AgentTurn| t.ts_ms <= turn.ts_ms) {
                     last = Some(turn);
                 }
@@ -121,6 +127,20 @@ impl AgentStudio {
             if let Some(speed) = totals.speed() {
                 rows.push(("Output / sec".into(), format!("{speed:.1} tok")));
             }
+        }
+        if let Some(t) = last
+            && !t.effort.is_empty()
+        {
+            rows.push(("Reasoning".into(), t.effort.clone()));
+        }
+        if priced > 0 {
+            rows.push(("Est. USD".into(), format!("${usd:.4}")));
+            rows.push((
+                "At current rates".into(),
+                format!("{priced}/{} turns", totals.turns),
+            ));
+        } else {
+            rows.push(("Est. USD".into(), "No priced turns".into()));
         }
         rows
     }

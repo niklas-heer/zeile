@@ -677,6 +677,7 @@ pub enum AgentStudioCmd {
     DeleteThread(String),
     /// Send the composer's text (to the selected thread, or a new one).
     SendPrompt,
+    Steer,
     EditQueued,
     RemoveQueued,
     /// Stop the selected thread's turn.
@@ -684,6 +685,9 @@ pub enum AgentStudioCmd {
     SelectProvider(String),
     SelectModel(String),
     RefreshModels(bool),
+    MarkModel(String),
+    PrepareTrial(String),
+    CycleEffort(String),
     DefaultModel(Option<String>),
     MoveModel(i32),
     FilterModels(String),
@@ -782,6 +786,13 @@ pub fn agent_key(v: &AgentStudioView, key: KeyInput) -> Option<UiCommand> {
             LogicalKey::Char('m' | 'w' | 'a' | 'd' | 's') if v.settled || v.show_providers => None,
             LogicalKey::Up | LogicalKey::Char('k') => agent(AgentStudioCmd::MoveThread(-1)),
             LogicalKey::Down | LogicalKey::Char('j') => agent(AgentStudioCmd::MoveThread(1)),
+            LogicalKey::Char('r') if !v.show_providers && !v.settled => {
+                agent(AgentStudioCmd::CycleEffort(v.composer.model.clone()))
+            }
+            LogicalKey::Char('l') if !v.show_providers && !v.settled => {
+                agent(AgentStudioCmd::ToggleModelMenu)
+            }
+            LogicalKey::Enter if v.working() => agent(AgentStudioCmd::Steer),
             LogicalKey::Char('n') => agent(AgentStudioCmd::NewThread),
             LogicalKey::Char('/') => agent(AgentStudioCmd::BeginField(AgentField::Search)),
             LogicalKey::Char('x') if !v.show_providers => v
@@ -909,6 +920,8 @@ pub(crate) use input::pasted;
 
 #[derive(Default)]
 pub(crate) struct StudioUi {
+    copy_source: Option<String>,
+    pub(crate) phase: usize,
     edit: std::cell::RefCell<(String, rune::TextEdit)>,
     expanded: std::collections::BTreeSet<(String, usize, usize)>,
     stats: bool,
@@ -1964,7 +1977,14 @@ fn turn_stream(t: &Theme, th: &AgentThreadDetail, ui: &StudioUi) -> El {
         .px(24.0)
         .py(18.0);
     for (i, turn) in th.turns.iter().enumerate() {
-        stream = stream.child(turn_card(t, i, turn, &th.id, ui));
+        stream = stream.child(turn_card(
+            t,
+            i,
+            turn,
+            &th.id,
+            ui,
+            th.pending_approval.is_some(),
+        ));
     }
     if !th.files.is_empty() {
         let mut files = row()
@@ -1998,7 +2018,14 @@ fn turn_stream(t: &Theme, th: &AgentThreadDetail, ui: &StudioUi) -> El {
         .child(row().w_full().justify_center().child(stream))
 }
 
-fn turn_card(t: &Theme, i: usize, turn: &AgentTurnView, thread: &str, ui: &StudioUi) -> El {
+fn turn_card(
+    t: &Theme,
+    i: usize,
+    turn: &AgentTurnView,
+    thread: &str,
+    ui: &StudioUi,
+    waiting: bool,
+) -> El {
     let (who, tone) = match turn.role {
         AgentRole::User => ("You", t.caret),
         AgentRole::Assistant => ("Agent", t.agent),
@@ -2015,29 +2042,50 @@ fn turn_card(t: &Theme, i: usize, turn: &AgentTurnView, thread: &str, ui: &Studi
                 .key(format!("agent-turn-{i}-streaming"))
                 .gap(4.0)
                 .center_y()
-                .child(el().size(5.0, 5.0).radius(2.5).fill(t.caret))
-                .child(small("streaming", t.caret)),
+                .children((0..3).map(|i| {
+                    el().size(5., 5.)
+                        .radius(2.5)
+                        .fill(if i == ui.phase { t.caret } else { t.dim })
+                }))
+                .child(small(
+                    if waiting {
+                        "Awaiting approval"
+                    } else {
+                        "Working"
+                    },
+                    t.caret,
+                )),
         );
     } else if !turn.duration.is_empty() {
         head = head.child(small(turn.duration.clone(), t.dim));
     }
     if !turn.streaming && !turn.text.is_empty() {
         let source_key = thread.to_owned();
-        head = head.child(el().grow(1.)).child(
-            input::control(t, &format!("agent-copy-turn-{i}"), "Copy", false)
-                .help("Copy the original Markdown")
-                .on_press(move |s: &mut UiState, tx: &mut rune::Tx| {
-                    if let Some(turn) = s
-                        .host
-                        .agent_studio()
-                        .and_then(|v| v.thread.as_ref())
-                        .filter(|th| th.id == source_key)
-                        .and_then(|th| th.turns.get(i))
-                    {
-                        tx.copy(turn.text.clone());
-                    }
-                }),
-        );
+        let source = turn.text.clone();
+        head = head
+            .child(el().grow(1.))
+            .child(
+                input::control(t, &format!("agent-copy-as-{i}"), "Copy as…", false)
+                    .help("Right-click a single paragraph or block to copy just that part")
+                    .on_press(move |s: &mut UiState| {
+                        s.studio_ui.copy_source = Some(source.clone())
+                    }),
+            )
+            .child(
+                input::control(t, &format!("agent-copy-turn-{i}"), "Copy", false)
+                    .help("Copy the original Markdown")
+                    .on_press(move |s: &mut UiState, tx: &mut rune::Tx| {
+                        if let Some(turn) = s
+                            .host
+                            .agent_studio()
+                            .and_then(|v| v.thread.as_ref())
+                            .filter(|th| th.id == source_key)
+                            .and_then(|th| th.turns.get(i))
+                        {
+                            tx.copy(turn.text.clone());
+                        }
+                    }),
+            );
     }
     let mut body = col()
         .key(format!("agent-turn-{i}"))
@@ -2103,6 +2151,20 @@ fn turn_card(t: &Theme, i: usize, turn: &AgentTurnView, thread: &str, ui: &Studi
     body
 }
 
+fn tool_label(s: &str) -> String {
+    let mut label = String::new();
+    for word in s.split_whitespace() {
+        let left = 240 - label.len();
+        if left <= 1 {
+            break;
+        }
+        if !label.is_empty() {
+            label.push(' ');
+        }
+        label.push_str(&word[..word.floor_char_boundary(word.len().min(left - 1))]);
+    }
+    label
+}
 fn tool_card(
     t: &Theme,
     i: usize,
@@ -2121,6 +2183,8 @@ fn tool_card(
     };
     let mut r = row()
         .key(format!("agent-tool-{i}-{j}"))
+        .clip_rounded(7.)
+        .shrink_by(0.)
         .role("button")
         .label("Show command and output")
         .hover_fill(t.raised)
@@ -2141,9 +2205,10 @@ fn tool_card(
         .fill(t.chrome)
         .border(1.0, t.hairline)
         .child(icons::glyph(icon, 12.0, tone))
-        .child(mono(call.name.clone(), t.text))
+        .child(mono(tool_label(&call.name), t.text).max_w(112.).truncate())
         .child(
-            text(call.summary.clone())
+            text(tool_label(&call.summary))
+                .key(format!("agent-tool-summary-{i}-{j}"))
                 .font(TextStyle::new(11.5, 450.0))
                 .color(t.muted)
                 .grow(1.0)
@@ -2174,7 +2239,7 @@ fn tool_card(
                     t.accent,
                 ))
                 .child(
-                    text(call.file_path.clone())
+                    text(tool_label(&call.file_path))
                         .font(TextStyle::new(10.5, 550.0).mono())
                         .color(t.accent)
                         .min_w(0.0)
@@ -2195,6 +2260,8 @@ fn tool_card(
     };
     let content = format!("{}\n{output}", call.summary);
     let copy = content.clone();
+    let command = call.summary.clone();
+    let result = call.output.clone();
     col().w_full().gap(4.).child(r).child(
         col()
             .key(format!("agent-output-{i}-{j}"))
@@ -2206,11 +2273,43 @@ fn tool_card(
             .px(12.)
             .py(8.)
             .child(
-                input::control(t, &format!("agent-copy-{i}-{j}"), "Copy", false)
-                    .on_press(move |_: &mut UiState, tx: &mut rune::Tx| tx.copy(copy.clone())),
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .gap(5.)
+                    .shrink_by(0.)
+                    .child(
+                        input::control(
+                            t,
+                            &format!("agent-copy-command-{i}-{j}"),
+                            "Copy command",
+                            false,
+                        )
+                        .on_press(
+                            move |_: &mut UiState, tx: &mut rune::Tx| tx.copy(command.clone()),
+                        ),
+                    )
+                    .child(
+                        input::control(
+                            t,
+                            &format!("agent-copy-output-{i}-{j}"),
+                            "Copy output",
+                            false,
+                        )
+                        .on_press(
+                            move |_: &mut UiState, tx: &mut rune::Tx| tx.copy(result.clone()),
+                        ),
+                    )
+                    .child(
+                        input::control(t, &format!("agent-copy-{i}-{j}"), "Copy both", false)
+                            .on_press(move |_: &mut UiState, tx: &mut rune::Tx| {
+                                tx.copy(copy.clone())
+                            }),
+                    ),
             )
             .child(
                 text(content)
+                    .shrink_by(0.)
                     .font(TextStyle::new(12., 450.).mono())
                     .color(t.text)
                     .w_full()
@@ -2347,6 +2446,29 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
     let input = input::field(t, v, ui);
     let mut send = row().gap(6.).center_y();
     if working {
+        if !pending(v)
+            && !c.text.trim().is_empty()
+            && v.attachments.is_empty()
+            && (c.provider_id == "pi" || v.queued.is_none())
+        {
+            let pi = c.provider_id == "pi";
+            send = send.child(
+                input::control(
+                    t,
+                    "agent-steer",
+                    if pi { "Steer" } else { "Stop + send" },
+                    true,
+                )
+                .help(if pi {
+                    "Steer Pi before the next model call · Alt+Enter"
+                } else {
+                    "Interrupt the running turn and send a new one · Alt+Enter"
+                })
+                .on_press(|s: &mut UiState| {
+                    s.host.command(UiCommand::Agent(AgentStudioCmd::Steer))
+                }),
+            );
+        }
         send = send.child(motion::quick(
             row()
                 .key("agent-stop")
@@ -2438,6 +2560,21 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
             v.model_menu,
             AgentStudioCmd::ToggleModelMenu,
         ))
+        .children(v.catalog.can_adjust.then(|| {
+            button_pill(
+                t,
+                "agent-effort",
+                None,
+                if v.catalog.effort.is_empty() {
+                    "Auto".into()
+                } else {
+                    v.catalog.effort.clone()
+                },
+                "Reasoning for future turns with this model · Alt+R",
+                false,
+                AgentStudioCmd::CycleEffort(c.model.clone()),
+            )
+        }))
         .child(button_pill(
             t,
             "agent-runtime-pill",

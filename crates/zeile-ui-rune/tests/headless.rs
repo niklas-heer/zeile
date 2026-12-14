@@ -3357,6 +3357,28 @@ mod wave2_v060 {
     }
 
     #[test]
+    fn multiline_tool_commands_never_escape_the_collapsed_row() {
+        let mut view = studio();
+        let th = view.thread.as_mut().unwrap();
+        th.pending_approval = None;
+        let tool = &mut th.turns[1].tool_calls[0];
+        tool.summary = "async function example() {\n    await step()\n}\n".repeat(90);
+        tool.output = "ok\n".repeat(200);
+        let mut rt = runtime_with(view);
+        let [_, y, _, h] = rect_of(&rt, "agent-tool-1-0");
+        let [_, sy, _, sh] = rect_of(&rt, "agent-tool-summary-1-0");
+        assert!(sh > 0. && sy >= y && sy + sh <= y + h, "{sy} {sh} {y} {h}");
+        click(&mut rt, "agent-tool-1-0");
+        for k in [
+            "agent-copy-command-1-0",
+            "agent-copy-output-1-0",
+            "agent-copy-1-0",
+        ] {
+            assert!(rt.find(k).is_some());
+        }
+        assert!(rect_of(&rt, "agent-output-1-0")[3] <= 231.);
+    }
+    #[test]
     fn agent_editing_and_inspection_are_interactive() {
         let mut view = studio();
         let th = view.thread.as_mut().unwrap();

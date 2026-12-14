@@ -278,6 +278,17 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
         s.host.visible_lines(pane, lines);
     }
     let mut changed = s.host.poll(now) || switched;
+    if s.host.agent_studio().is_some_and(|v| {
+        v.working()
+            && v.thread
+                .as_ref()
+                .is_some_and(|th| th.pending_approval.is_none())
+    }) {
+        let phase = (now * 4.) as usize % 3;
+        changed |= phase != s.studio_ui.phase;
+        s.studio_ui.phase = phase;
+        tx.wake_after(std::time::Duration::from_millis(250));
+    }
     if let Some(deadline) = s.host.next_plugin_tick() {
         tx.wake_after(deadline.saturating_duration_since(std::time::Instant::now()));
     }

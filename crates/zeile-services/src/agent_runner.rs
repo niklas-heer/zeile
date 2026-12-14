@@ -27,6 +27,8 @@ const MAX_FRAME: u64 = 16 * 1024 * 1024;
 /// Selects a project and an existing working directory inside it.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct AgentRunRequest {
+    pub interactive_pi: bool,
+    pub effort: String,
     pub thread_id: String,
     pub project_path: PathBuf,
     pub working_dir: PathBuf,
@@ -46,6 +48,8 @@ pub struct AgentRunRequest {
 #[serde(rename_all = "snake_case")]
 pub enum AgentStreamEvent {
     Delta(String),
+    SteerAccepted,
+    Inventory(String),
     Usage(crate::AgentUsage),
     ToolCall(AgentToolCall),
     FileChanged(AgentFileChange),
@@ -69,6 +73,7 @@ struct ApprovalDecision {
 pub(crate) struct AgentRun {
     cancel: Arc<AtomicBool>,
     decisions: Sender<ApprovalDecision>,
+    steering: Option<mpsc::SyncSender<String>>,
     handle: JoinHandle<()>,
 }
 
@@ -80,6 +85,10 @@ impl AgentRun {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = cancel.clone();
         let (decisions, responses) = mpsc::channel();
+        let (sender, steer) = mpsc::sync_channel(1);
+        let steering =
+            (req.provider_id == "pi" && req.interactive_pi && req.attachments.is_empty())
+                .then_some(sender);
         let handle = thread::Builder::new()
             .name("zeile-agent-turn".into())
             .spawn(move || {
@@ -89,7 +98,7 @@ impl AgentRun {
                     redact_event(&mut event, &secrets);
                     send(event);
                 };
-                let result = run_turn(&req, &cancelled, &responses, &secrets, &emit);
+                let result = run_turn(&req, &cancelled, &responses, &secrets, &emit, &steer);
                 let terminal = if cancelled.load(Ordering::Acquire) {
                     AgentStreamEvent::Failed("Agent turn cancelled".into())
                 } else {
@@ -108,10 +117,20 @@ impl AgentRun {
         Ok(Self {
             cancel,
             decisions,
+            steering,
             handle,
         })
     }
 
+    pub(crate) fn steer(&self, text: String) -> bool {
+        !text.trim().is_empty()
+            && text.len() <= 16384
+            && !configured_api_keys().iter().any(|k| text.contains(k))
+            && self
+                .steering
+                .as_ref()
+                .is_some_and(|s| s.try_send(text).is_ok())
+    }
     pub(crate) fn cancel(&self) -> bool {
         !self.cancel.swap(true, Ordering::AcqRel)
     }
@@ -141,7 +160,8 @@ fn redact_event(event: &mut AgentStreamEvent, keys: &[String]) {
         }
     };
     match event {
-        AgentStreamEvent::Delta(text)
+        AgentStreamEvent::Inventory(text)
+        | AgentStreamEvent::Delta(text)
         | AgentStreamEvent::Failed(text)
         | AgentStreamEvent::SessionId(text) => redact(text),
         AgentStreamEvent::ToolCall(call) => {
@@ -162,7 +182,9 @@ fn redact_event(event: &mut AgentStreamEvent, keys: &[String]) {
             redact(&mut approval.summary);
             redact(&mut approval.command_or_path);
         }
-        AgentStreamEvent::Completed { .. } | AgentStreamEvent::Usage(_) => {}
+        AgentStreamEvent::SteerAccepted
+        | AgentStreamEvent::Completed { .. }
+        | AgentStreamEvent::Usage(_) => {}
     }
 }
 
@@ -209,12 +231,44 @@ fn configure_agent_env(cmd: &mut Command, id: &str) {
     }
 }
 
+pub fn reasoning_levels(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "opencode" => &["low", "medium", "high", "xhigh"],
+        "codex" => &["minimal", "low", "medium", "high", "xhigh"],
+        "claude" => &["low", "medium", "high", "xhigh", "max"],
+        "pi" => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+        _ => &[],
+    }
+}
+fn configure_effort(req: &AgentRunRequest, args: &mut Vec<String>) -> Result<(), String> {
+    let effort = req.effort.as_str();
+    if effort.is_empty() {
+        return Ok(());
+    }
+    if !reasoning_levels(&req.provider_id).contains(&effort) {
+        return Err("Unsupported reasoning level".into());
+    }
+    match req.provider_id.as_str() {
+        "codex" => {
+            args.splice(
+                1..1,
+                ["-c".into(), format!("model_reasoning_effort=\"{effort}\"")],
+            );
+        }
+        "claude" => args.extend(["--effort".into(), effort.into()]),
+        "pi" => args.extend(["--thinking".into(), effort.into()]),
+        _ => return Err("Unsupported provider".into()),
+    }
+    Ok(())
+}
+
 fn run_turn(
     req: &AgentRunRequest,
     cancelled: &AtomicBool,
     decisions: &Receiver<ApprovalDecision>,
     secrets: &[String],
     emit: &impl Fn(AgentStreamEvent),
+    steer: &Receiver<String>,
 ) -> Result<Option<u64>, String> {
     let cwd = working_dir(req)?;
     if secrets.iter().any(|key| req.prompt.contains(key)) {
@@ -223,6 +277,7 @@ fn run_turn(
     crate::AgentAttachment::check(&req.attachments, &req.provider_id)?;
     let _staged;
     let override_path = req.binary_override.as_deref();
+    let rpc = req.provider_id == "pi" && req.interactive_pi && req.attachments.is_empty();
     let mut whole_response = false;
     let mut body = None;
     let acp = matches!(req.provider_id.as_str(), "opencode" | "acp")
@@ -256,6 +311,12 @@ fn run_turn(
                     _ => return Err("Unsupported attachment".into()),
                 }
             }
+            if rpc {
+                invocation
+                    .args
+                    .splice(0..3, ["--mode".into(), "rpc".into()]);
+            }
+            configure_effort(req, &mut invocation.args)?;
             let mut cmd = Command::new(resolve_program(override_path, invocation.program)?);
             if req.provider_id == "codex"
                 && req.session_id.as_ref().is_some_and(|id| !id.is_empty())
@@ -324,6 +385,9 @@ fn run_turn(
         return Err("Agent turn cancelled".into());
     }
     let mut process = AgentProcess::spawn(cmd, true, whole_response)?;
+    if rpc {
+        return run_pi(&mut process, &req.prompt, cancelled, steer, emit);
+    }
     if let Some(input) = body {
         process.send(input)?;
         process.input = None;
@@ -631,6 +695,7 @@ const ACP_INITIALIZE: u64 = 1;
 const ACP_SESSION: u64 = 2;
 const ACP_MODEL: u64 = 3;
 const ACP_PROMPT: u64 = 4;
+const ACP_EFFORT: u64 = 5;
 static NEXT_APPROVAL: AtomicU64 = AtomicU64::new(1);
 
 fn run_acp(
@@ -652,6 +717,7 @@ fn run_acp(
             "clientInfo": {"name": "zeile", "version": env!("CARGO_PKG_VERSION")}}),
     ))?;
     let mut expected = ACP_INITIALIZE;
+    let mut config = Value::Null;
     let mut session = req.session_id.clone().filter(|id| !id.is_empty());
     let mut progress = TurnProgress::default();
     let mut pending = VecDeque::<AcpApproval>::new();
@@ -775,6 +841,7 @@ fn run_acp(
                 process.send(build_acp_request(expected, method, params))?;
             }
             ACP_SESSION => {
+                config = result["configOptions"].clone();
                 if session.is_none() {
                     session = result["sessionId"]
                         .as_str()
@@ -792,8 +859,7 @@ fn run_acp(
                     && models::model_option(result).is_none()
                     && !result["models"]["availableModels"].is_array();
                 if req.model.is_empty() || restored {
-                    expected = ACP_PROMPT;
-                    send_acp_prompt(process, id, req)?;
+                    expected = configure_acp(process, id, req, &config)?;
                 } else {
                     expected = ACP_MODEL;
                     let (method, params) = if let Some(config_id) =
@@ -815,6 +881,17 @@ fn run_acp(
                 }
             }
             ACP_MODEL => {
+                if result["configOptions"].is_array() {
+                    config = result["configOptions"].clone();
+                }
+                expected = configure_acp(
+                    process,
+                    session.as_deref().ok_or("Missing session")?,
+                    req,
+                    &config,
+                )?;
+            }
+            ACP_EFFORT => {
                 expected = ACP_PROMPT;
                 send_acp_prompt(
                     process,
@@ -840,6 +917,38 @@ fn run_acp(
     }
 }
 
+fn configure_acp(
+    process: &AgentProcess,
+    session: &str,
+    req: &AgentRunRequest,
+    config: &Value,
+) -> Result<u64, String> {
+    if req.effort.is_empty() {
+        send_acp_prompt(process, session, req)?;
+        return Ok(ACP_PROMPT);
+    }
+    let option = config
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| {
+            (row["category"] == "thought_level"
+                || matches!(
+                    row["id"].as_str(),
+                    Some("reasoning_effort" | "thinking" | "variant" | "thought_level")
+                ))
+                && row["options"]
+                    .as_array()
+                    .is_some_and(|options| options.iter().any(|o| o["value"] == req.effort))
+        })
+        .ok_or("This adapter does not offer that reasoning level. Choose Auto or another model.")?;
+    process.send(build_acp_request(
+        ACP_EFFORT,
+        "session/set_config_option",
+        json!({"sessionId":session,"configId":option["id"],"value":req.effort}),
+    ))?;
+    Ok(ACP_EFFORT)
+}
 fn send_acp_prompt(
     process: &AgentProcess,
     session: &str,
@@ -917,4 +1026,98 @@ fn send_permission(process: &AgentProcess, id: &Value, option: Option<&str>) -> 
     process.send(acp_frame(
         json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}}),
     ))
+}
+
+// A Pi RPC process lives for one Studio turn, including provider retries.
+// Its session ID, rather than a resident process, connects subsequent turns.
+fn run_pi(
+    process: &mut AgentProcess,
+    prompt: &str,
+    cancelled: &AtomicBool,
+    steer: &Receiver<String>,
+    emit: &impl Fn(AgentStreamEvent),
+) -> Result<Option<u64>, String> {
+    let deadline = Instant::now() + TURN_TIMEOUT;
+    process.send(acp_frame(json!({"type":"get_state","id":"state"})))?;
+    process.send(acp_frame(json!({"type":"get_commands","id":"commands"})))?;
+    process.send(acp_frame(
+        json!({"type":"prompt","id":"start","message":prompt}),
+    ))?;
+    let mut progress = TurnProgress::default();
+    let mut waiting = false;
+    let mut failure = None;
+    loop {
+        if !waiting && let Ok(text) = steer.try_recv() {
+            process.send(acp_frame(
+                json!({"type":"steer","id":"instruction","message":text}),
+            ))?;
+            waiting = true;
+        }
+        let line = match process.poll_frame(deadline, cancelled)? {
+            Frame::Data(s) => s,
+            Frame::Pending => continue,
+            Frame::End => {
+                return Err(failure.unwrap_or_else(|| "Pi closed before the turn settled".into()));
+            }
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        match v["type"].as_str() {
+            Some("response") => match v["id"].as_str() {
+                Some("commands") if v["success"] == true => {
+                    let skills = v["data"]["commands"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|item| item["source"] == "skill")
+                        .filter_map(|item| item["name"].as_str())
+                        .filter(|s| {
+                            s.len() <= 96
+                                && s.chars().all(|c| c.is_alphanumeric() || "_.-:".contains(c))
+                        })
+                        .take(80)
+                        .collect::<Vec<_>>();
+                    emit(AgentStreamEvent::Inventory(format!(
+                        "Pi skills · {}",
+                        skills.join(", ")
+                    )));
+                }
+                Some("state") => {
+                    if let Some(id) = v["data"]["sessionId"].as_str() {
+                        emit(AgentStreamEvent::SessionId(id.into()));
+                    }
+                }
+                Some("start") if v["success"] != true => {
+                    return Err("Pi refused the prompt. Check the selected model.".into());
+                }
+                Some("start") if v["data"]["disposition"] == "handled" => return Ok(None),
+                Some("instruction") if waiting && v["success"] == true => {
+                    waiting = false;
+                    emit(AgentStreamEvent::SteerAccepted);
+                }
+                _ => {}
+            },
+            Some("agent_settled") => {
+                if let Some(e) = failure {
+                    return Err(e);
+                }
+                progress.accept("pi", &line, emit)?;
+                return Ok(None);
+            }
+            Some("extension_ui_request") => {
+                process.send(acp_frame(
+                    json!({"type":"extension_ui_response","id":v["id"],"cancelled":true}),
+                ))?;
+            }
+            _ => {
+                if v["type"] == "message_end" && v["message"]["role"] == "assistant" {
+                    failure = None;
+                }
+                if let Err(e) = progress.accept("pi", &line, emit) {
+                    failure = Some(e);
+                }
+            }
+        }
+    }
 }
