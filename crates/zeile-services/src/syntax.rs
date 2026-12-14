@@ -18,6 +18,8 @@ use zeile_core::{
     BufferId, ByteOffset, DocumentText, LanguageId, LineIdx, Revision, TreeSitterEdit,
 };
 
+mod grammar;
+pub use grammar::LineGrammar;
 mod query;
 mod snippet;
 pub use query::{
@@ -93,6 +95,7 @@ pub fn has_tree_sitter_grammar(language: LanguageId) -> bool {
 }
 
 struct BufferSyntax {
+    grammar: Option<LineGrammar>,
     language: LanguageId,
     revision: Revision,
     tree: Option<Tree>,
@@ -136,6 +139,17 @@ impl SyntaxEngine {
         revision: Revision,
         doc: &DocumentText,
     ) {
+        self.parse_with_grammar(buffer_id, language, revision, doc, None);
+    }
+
+    pub fn parse_with_grammar(
+        &mut self,
+        buffer_id: BufferId,
+        language: LanguageId,
+        revision: Revision,
+        doc: &DocumentText,
+        grammar: Option<LineGrammar>,
+    ) {
         let tree = self.parse_doc(language, doc, None);
         self.buffers.insert(
             buffer_id,
@@ -143,6 +157,7 @@ impl SyntaxEngine {
                 language,
                 revision,
                 tree,
+                grammar,
             },
         );
     }
@@ -248,6 +263,9 @@ impl SyntaxEngine {
         let Some(state) = self.buffers.get(&buffer_id) else {
             return out;
         };
+        if let Some(g) = &state.grammar {
+            return g.highlight(doc, first..last);
+        }
         match (&state.tree, state.language) {
             (Some(tree), _) => highlight_tree(tree, doc, first..last, &mut out),
             (None, LanguageId::Morrow) => {
@@ -279,6 +297,9 @@ impl SyntaxEngine {
         let Some(state) = self.buffers.get(&buffer_id) else {
             return Vec::new();
         };
+        if let Some(grammar) = &state.grammar {
+            return grammar.symbols(doc);
+        }
         match (&state.tree, state.language) {
             (Some(tree), language) => tree_symbols(tree, doc, language),
             (None, LanguageId::Morrow) => morrow_symbols(doc),

@@ -50,6 +50,7 @@ pub(crate) enum ServerChoice {
 pub(crate) struct LanguageSettings {
     /// Lowercase extension (without the dot) to built-in language.
     extensions: HashMap<String, LanguageId>,
+    grammars: HashMap<String, zeile_services::syntax::LineGrammar>,
     servers: HashMap<LanguageId, ServerChoice>,
     /// Problems found while loading; bad entries are skipped, the rest apply.
     pub(crate) warnings: Vec<String>,
@@ -111,6 +112,41 @@ impl LanguageSettings {
         };
         for (key, value) in &table {
             match key.as_str() {
+                "grammars" => {
+                    if let Some(entries) = value.as_table() {
+                        for (ext, rule) in entries {
+                            let Some(key) = normalize_extension(ext) else {
+                                out.warn(format!("invalid grammar extension {ext}"));
+                                continue;
+                            };
+                            let Some(tokens) = rule.get("tokens").and_then(|v| v.as_str()) else {
+                                out.warn(format!("grammar {ext} needs tokens"));
+                                continue;
+                            };
+                            if out.grammars.len() >= 16
+                                || rule.as_table().is_none_or(|t| {
+                                    t.iter().any(|(k, v)| {
+                                        !matches!(k.as_str(), "tokens" | "symbol") || !v.is_str()
+                                    })
+                                })
+                            {
+                                out.warn(format!("invalid grammar {ext} or too many grammars"));
+                                continue;
+                            }
+                            match zeile_services::syntax::LineGrammar::compile(
+                                tokens,
+                                rule.get("symbol").and_then(|v| v.as_str()),
+                            ) {
+                                Ok(g) => {
+                                    out.grammars.insert(key, g);
+                                }
+                                Err(e) => out.warn(format!("grammar {ext}: {e}")),
+                            }
+                        }
+                    } else {
+                        out.warn("expected [grammars] table".into())
+                    }
+                }
                 "extensions" => match value.as_table() {
                     Some(t) => out.parse_extensions(t),
                     None => out.warn("[extensions] must be a table".to_owned()),
@@ -125,6 +161,11 @@ impl LanguageSettings {
         out
     }
 
+    pub(crate) fn grammar(&self, path: &Path) -> Option<zeile_services::syntax::LineGrammar> {
+        self.grammars
+            .get(&normalize_extension(path.extension()?.to_str()?)?)
+            .cloned()
+    }
     fn warn(&mut self, message: String) {
         self.warnings.push(message);
     }
@@ -302,6 +343,14 @@ mod tests {
         assert_eq!(s.language_for_path(Path::new("Makefile")), None);
     }
 
+    #[test]
+    fn grammar_config_is_per_extension() {
+        let settings = LanguageSettings::parse(
+            "[grammars.log]\ntokens='(?<keyword>INFO)'\n[grammars.bad]\ntokens='(?<wrong>oops)'",
+        );
+        assert!(settings.grammar(Path::new("x.LOG")).is_some());
+        assert_eq!(settings.warnings.len(), 1);
+    }
     #[test]
     fn bad_entries_warn_and_the_rest_apply() {
         let s = LanguageSettings::parse(

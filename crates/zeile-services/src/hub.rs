@@ -259,6 +259,7 @@ fn recv_batch<T>(rx: &Receiver<T>) -> Option<Vec<T>> {
 
 enum SyntaxJob {
     Open {
+        grammar: Option<crate::syntax::LineGrammar>,
         buffer_id: BufferId,
         revision: Revision,
         language: LanguageId,
@@ -285,12 +286,13 @@ fn syntax_worker(rx: &Receiver<SyntaxJob>, sink: &ReplySink, trees: &SyntaxTrees
         for job in batch {
             match job {
                 SyntaxJob::Open {
+                    grammar,
                     buffer_id,
                     revision,
                     language,
                     doc,
                 } => {
-                    engine.parse(buffer_id, language, revision, &doc);
+                    engine.parse_with_grammar(buffer_id, language, revision, &doc, grammar);
                     docs.insert(buffer_id, doc);
                     ready.push(buffer_id);
                 }
@@ -869,7 +871,18 @@ impl ServiceHub {
         language: LanguageId,
         doc: &DocumentText,
     ) {
+        self.syntax_open_with_grammar(buffer_id, revision, language, doc, None);
+    }
+    pub fn syntax_open_with_grammar(
+        &self,
+        buffer_id: BufferId,
+        revision: Revision,
+        language: LanguageId,
+        doc: &DocumentText,
+        grammar: Option<crate::syntax::LineGrammar>,
+    ) {
         self.send_syntax(SyntaxJob::Open {
+            grammar,
             buffer_id,
             revision,
             language,

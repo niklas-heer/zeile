@@ -1240,21 +1240,22 @@ impl Controller {
             return;
         }
         let changed = prev.as_ref().is_none_or(|p| p.revision != revision);
-        match &prev {
-            None => self.hub.syntax_open(id, revision, language, &text),
-            Some(p) if p.language != language => {
-                self.hub.syntax_open(id, revision, language, &text);
-            }
-            Some(_) if changed => {
-                if edits.is_empty() {
-                    self.hub.syntax_open(id, revision, language, &text);
-                } else {
-                    self.hub.syntax_edit(id, revision, edits, &text);
-                }
-            }
-            Some(_) => {}
+        let reopened = prev
+            .as_ref()
+            .is_none_or(|p| p.language != language || p.path != path);
+        if reopened || (changed && edits.is_empty()) {
+            self.highlighted.remove(&id);
+            self.hub.syntax_open_with_grammar(
+                id,
+                revision,
+                language,
+                &text,
+                path.as_deref().and_then(|p| self.languages.grammar(p)),
+            );
+        } else if changed {
+            self.hub.syntax_edit(id, revision, edits, &text);
         }
-        if changed || prev.as_ref().is_some_and(|p| p.language != language) {
+        if changed || reopened {
             self.hub.request_symbols(id);
         }
         let mut lsp_open = prev.as_ref().and_then(|p| p.lsp_open);

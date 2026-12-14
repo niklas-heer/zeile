@@ -1,8 +1,9 @@
 # Languages and language servers
 
-Zeile reads an optional `languages.toml` file to change two things:
+Zeile reads an optional `languages.toml` file for these settings.
 
-- which built-in parser a file extension opens with, and
+- A custom line grammar for highlighting and the outline
+- Which built-in parser a file extension opens with, and
 - which language server (LSP) Zeile starts for a built-in language, or whether it starts one at all.
 
 Without the file, Zeile keeps its defaults: it picks the parser from the extension and starts a known server when it finds one on `PATH`.
@@ -38,6 +39,22 @@ command = "/home/me/.cargo/bin/rust-analyzer"
 [servers.c]
 enabled = false
 ```
+
+## Write a grammar
+
+This grammar gives `jobs.plan` colored keywords, numbers and comments. Each task also appears in the outline and symbol picker.
+
+```toml
+[grammars.plan]
+tokens = '(?<comment>#.*)|(?<keyword>\btask\b)|(?<number>[0-9]+)'
+symbol = '^task\s+(?<name>\w+)'
+```
+
+Use Rust regular expressions. The first matching alternative wins. Name each token group `keyword`, `type`, `function`, `string`, `comment`, `number`, `macro`, `attribute` or `operator`. The optional `symbol` pattern captures one `name` per line.
+
+The syntax worker applies these rules in place of the usual colors and outline for that extension. A linked parser still supplies its syntax tree. A new line grammar alone supplies no Tree-sitter nodes or multiline context. Rules are data and cannot run programs.
+
+Zeile accepts up to 16 grammars. It skips lines over 16 KiB and highlights up to 512 matches per line. The outline stops after 4 MiB, 50,000 lines or 4,096 symbols.
 
 ## Language names
 
