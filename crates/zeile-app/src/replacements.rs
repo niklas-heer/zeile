@@ -840,6 +840,14 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
         let text = c.text_doc(draft).unwrap().text().to_string();
         assert!(text.contains("slot: \"status\""), "{text}");
 
+        // A right click on a plugin item reports the owner, not the bar.
+        c.command(UiCommand::InspectPlugin {
+            plugin: "tbar".into(),
+            node: "position".into(),
+        });
+        let (draft, _) = c.plugin_draft().expect("toolbar source opens");
+        assert_eq!(c.authoring.workshop.target(draft), Some(Surface::Toolbar));
+
         // The host-owned Default button restores the built-in line, and only that one.
         let path = c.config.path().unwrap().to_path_buf();
         std::fs::write(&path, zeile_protocol::render_config_mr(c.config.config())).unwrap();

@@ -57,13 +57,13 @@ These targets match `zeile_protocol::REPLACEABLE_SURFACES`, so the host can offe
 | `keymap_picker` | The keymap picker overlay. |
 | `outline`, `diagnostics`, `wrapped`, `git_status`, `org_mode`, `vault_graph`, `agent_studio`, `terminal_panel`, `forge_reviews`, `editing` | The built-in plugin panel of the same name, in the sidebar, as a canvas, or in a pane. Its nodes report their node id. |
 | `file_tree` | The built-in `files` panel. |
-| `status_line`, `toolbar` | Not reported as targets. The host treats the `status` and `toolbar` layout regions as these surfaces, so inspecting either offers a working replacement template. See [Replace the status line and the toolbar](chrome.md). |
+| `status_line`, `toolbar`, `tabs`, `breadcrumb` | Inspect the corresponding region to open the current plugin or a [working replacement template](chrome.md). The status line reports `status`. |
 
 `vault_graph` also covers the knowledge graph card in the sidebar and the graph view (`mini-graph*`, `graph-*`).
 
 ### Plugin controls
 
-`plugin:<name>` is the target for anything a third-party (non-built-in) plugin draws. That covers its sidebar and canvas panel nodes and its chips in the toolbar, status line, and tab strip. It also covers its gutter and inline items, its context menu rows, and its blocks inside a source pane. A plugin that replaces a built-in surface also reports `plugin:<name>`, because the user pointed at the plugin's own view.
+`plugin:<name>` is the target for anything a third-party (non-built-in) plugin draws. That covers its sidebar and canvas panel nodes and its chips in the toolbar, status line, tab strip and breadcrumb. It also covers its gutter and inline items, its context menu rows, and its blocks inside a source pane. A plugin that replaces a built-in surface also reports `plugin:<name>`, because the user pointed at the plugin's own view.
 
 The built-in `inspector` and `plugin_manager` panels report their plain names.
 

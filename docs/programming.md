@@ -8,7 +8,7 @@ Start with [Zeile 1.0.0](https://zeile.nheer.com/docs/#installing). These exampl
 
 Start Zeile and choose **Make Zeile yours** to [edit the buffer switcher](workshop.md).
 
-- [Navigate the sidebar with the keyboard](accessibility.md) or [check an older plugin](compatibility.md).
+- [Navigate plugin controls with the keyboard](accessibility.md) or [check an older plugin](compatibility.md).
 - [Inspect a control](inspect.md), [move a panel](layout.md) or [try a complete setup](environments.md).
 - [Turn text into an interactive document](documents.md) or [connect two plugins](events.md).
 - [Use the syntax tree](syntax-queries.md), [add completions](language-tools.md) or [configure a language server](languages.md).
@@ -25,7 +25,7 @@ Choose **Mark done**. The card moves to **Done**. Press `Esc` and look at the fi
 
 Open the command palette with `Space p` and choose **New Morrow plugin from template**. In the Inspector, click **Record line count**. Rename the button in the source and watch the preview change. The count survives a compatible edit. A compiler error leaves the previous preview visible with an **Older version** label.
 
-The preview runs `init`, `update` and `view` in a sandbox. It sees one pane with your draft, named `draft.mr`, and the text you selected in it. Git, agent and terminal data are empty. Buttons can change private state. Zeile lists proposed edits and other effects without applying them. The preview keeps commands and status items inside the Inspector. It doesn't install the plugin or grant permissions.
+The preview runs `init`, `update` and `view` in a sandbox. It sees one pane with your draft, named `draft.mr`, and the text you selected in it. Git, agent and terminal data are empty. Buttons can change private state. Zeile lists proposed edits and other effects without applying them. Use **Try in place** to see a draft on its bar. The Inspector still handles every preview action. It doesn't install the plugin or grant permissions.
 
 ![The Morrow draft and its working preview](../site/public/assets/morrow/preview.webp)
 
@@ -157,13 +157,13 @@ Use `open_plugin_buffer:task_board` for a keyboard-driven split. Use `inspect_pl
 | Add a palette entry | Map an action name to a label in `Extensions.commands`. |
 | Define a mode | Set `mode` and `mode_keys`. Each key maps to one action. Unbound keys fall through to your keymap. |
 | Follow edits | Map `enter`, `change`, `selection`, `save`, `pane` or `mode` to an action in `hooks`. |
-| Add controls around the document | Set `live: true` and return `surfaces` from `view`. Use `status`, `toolbar`, `tab`, `context`, `gutter` or `inline`. The last two take a zero-based source line. |
+| Add controls around the document | Set `live: true` and return `surfaces` from `view`. Use `status`, `toolbar`, `tab`, `breadcrumb`, `context`, `gutter` or `inline`. The last two take a zero-based source line. |
 | Build a panel | Return an `editor.UiDocument` with `layout: "sidebar"` or `layout: "canvas"`. Child and root indices refer to its flat `nodes` list. |
 | Replace a built-in screen | Choose the plugin in your own `config.mr`, for example `replacements: ["start": "dashboard"]`. |
 
 Zeile evaluates the optional pure `extensions()` export when loading a plugin. Automatic hooks observe changes between frames, so several keystrokes may produce one change event. The action carries the event name in `text_arg` and source buffer ID in `int_arg`. A hook can update the plugin’s state. The broker refuses edits, navigation and background requests from hooks.
 
-A replacement can target `start`, `git`, `agent`, `settings`, `file_picker`, `project_picker`, `buffer_picker`, `global_search`, `theme_picker`, `keymap_picker`, `outline`, `diagnostics`, `file_tree` or `wrapped`. You can also replace `git_status`, `org_mode`, `vault_graph`, `agent_studio`, `terminal_panel`, `forge_reviews` and `editing`. These names select plugin panels. `status_line` and `toolbar` draw a plugin's status or toolbar items in place of the bar; see [Replace the status line and the toolbar](chrome.md). Replacing the terminal panel leaves the terminal session running. Replacing a tool leaves commands you bound explicitly to the original plugin intact. A missing, unapproved or failing replacement falls back to the built-in tool. The command palette, Inspector, plugin manager and approval dialogs remain available to recover your configuration.
+A replacement can target `start`, `git`, `agent`, `settings`, `file_picker`, `project_picker`, `buffer_picker`, `global_search`, `theme_picker`, `keymap_picker`, `outline`, `diagnostics`, `file_tree` or `wrapped`. You can also replace `git_status`, `org_mode`, `vault_graph`, `agent_studio`, `terminal_panel`, `forge_reviews` and `editing`. These names select plugin panels. Use `status_line`, `toolbar`, `tabs` or `breadcrumb` to [replace a bar](chrome.md). Replacing the terminal panel leaves the terminal session running. Replacing a tool leaves commands you bound explicitly to the original plugin intact. A missing, unapproved or failing replacement falls back to the built-in tool. The command palette, Inspector, plugin manager and approval dialogs remain available to recover your configuration.
 
 ## Ask for text from a command
 

@@ -3361,7 +3361,9 @@ impl EditorHost for Controller {
             UiCommand::ToggleCompactChrome => self.toggle_compact(),
             UiCommand::ReloadPlugins => self.reload_plugins(),
             UiCommand::ReloadConfig => self.reload_config(),
-            UiCommand::InspectPlugin { plugin, node } => self.inspect_plugin_source(&plugin, &node),
+            UiCommand::InspectPlugin { plugin, node } => {
+                self.inspect_element(&format!("plugin:{plugin}"), &node)
+            }
             UiCommand::PluginAction { plugin, action } => self.plugin_action(&plugin, action),
             UiCommand::OverlayPick(i) => self.overlay_pick(i),
             UiCommand::OverlayClose => self.close_overlay(),

@@ -7997,6 +7997,14 @@ fn workshop_inspection_finds_generated_ids_and_keeps_native_settings_explicit() 
             action,
         });
         assert_eq!(c.ws.panes().count(), before);
+        let draft = c.plugin_draft().unwrap();
+        c.command(UiCommand::InspectPlugin {
+            plugin: split.plugin.clone(),
+            node: split.node.id.clone(),
+        });
+        assert_eq!(c.plugin_draft(), Some(draft));
+        assert!(c.preview_chips(slot).is_empty());
+        c.workshop_action("place", "");
         c.workshop_action("back", "");
         assert!(c.preview_chips(slot).is_empty());
     }

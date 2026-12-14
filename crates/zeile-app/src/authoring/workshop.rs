@@ -100,6 +100,7 @@ impl Controller {
         self.close_settings();
         self.close_start_page();
         self.authoring.workshop.full = None;
+        self.authoring.workshop.in_place = None;
         self.authoring.workshop.layout_target = None;
         true
     }
@@ -147,7 +148,22 @@ impl Controller {
             .into_iter()
             .find(|s| s.id() == target)
             .or_else(|| Surface::for_region(target))
-            .or_else(|| named.and_then(Surface::for_plugin));
+            .or_else(|| {
+                // A click directly on a chip identifies its plugin, not the
+                // bar. Keep the replacement target when opening its source.
+                let name = named?;
+                Surface::ALL
+                    .into_iter()
+                    .find(|&surface| {
+                        surface.chrome_slot().is_some_and(|slot| {
+                            self.replacement_for(surface).as_deref() == Some(name)
+                                && self.extensions.items.iter().any(|item| {
+                                    item.slot == slot && item.plugin == name && item.node.id == node
+                                })
+                        })
+                    })
+                    .or_else(|| Surface::for_plugin(name))
+            });
         let owner = named.map(str::to_owned).or_else(|| {
             surface.and_then(|s| {
                 self.replacement_for(s)
@@ -401,7 +417,11 @@ impl Controller {
 
     pub(super) fn poll_workshop(&mut self) {
         let key = self.workshop_key();
+        let showing_draft = self.inspector_open() && self.inspector.tab == InspectorTab::Morrow;
         let lab = &mut self.authoring.workshop;
+        if !showing_draft || lab.in_place.is_some_and(|id| id != key.0) {
+            lab.in_place = None;
+        }
         if lab.full.is_some_and(|k| k != key) {
             lab.full = None;
         }
