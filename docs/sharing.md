@@ -6,7 +6,7 @@ Start with a build of Zeile that includes `plugin catalog` and `plugin pack`. If
 
 ## Install from the registry
 
-Zeile 1.2 includes a curated catalog of versioned plugins. Browse the latest releases, install one version and check for a newer one with these commands.
+Zeile includes a curated catalog of versioned plugins. Browse the latest releases, install one version and check for a newer one with these commands.
 
 ```sh
 zeile plugin registry -q triage

@@ -1,7 +1,5 @@
 # Agent Studio
 
-This guide covers the development branch after Zeile 1.2.0.
-
 Open **Agent Studio** with `Space A` in the Helix keymap. Try `zeile --scene providers` for a tour with sample data. Open a normal session to use your own agents.
 
 ## Connect an installed agent

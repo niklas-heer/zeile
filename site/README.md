@@ -10,6 +10,12 @@ Edit the [manual](docs/manual.html), [lessons](docs/learn.html), [help](docs/hel
 
 The current workspace version owns `/docs/` and its versioned URL. Older guides and manuals come from release tags. For releases before the first manual the site shows the tagged README. Search stays within the selected version. Historical builds never execute code from a tag.
 
+### Preserve the reference for each release
+
+Before tagging, run `node site/docs/build.mjs --archive` from the repository root after installing the locked site dependencies. Commit the matching file under `site/docs/archive/` with the release. Repeat the export if the reference, example sources or tutorial changes before publication.
+
+The [reference exporter](../crates/zeile-plugin-host/examples/docs_reference.rs) reads the current compiler and keymaps. A Git tag alone cannot restore the generated API and shortcut pages. The compressed JSON keeps those inputs, examples, help and tutorial downloads with the version they describe. The [site tests](docs/test.mjs) check that links from the first published reference, v1.2.0, still work after an upgrade.
+
 ## Prepare the archives
 
 From the repository root, update the workspace version, Cargo.lock, README, homepage and docs together. Check the real versions of the Arch and Homebrew packages before describing their availability. The macOS app has a separate [signing and notarization script](../scripts/release) that runs on a Mac.
@@ -51,7 +57,7 @@ Cloudflare serves files under `/assets/` with a one-year immutable cache policy.
 
 Run `scripts/check-upgrades /path/to/zeile` with the historical release tags in your checkout.
 After downloading the three draft assets into a directory, run
-`scripts/check-release-resources /path/to/downloads 1.2.0 --revision HEAD` from the repository root.
+`scripts/check-release-resources /path/to/downloads 1.3.0 --revision HEAD` from the repository root.
 This check needs Python 3.11 or later. It compares each shared file with the release commit.
 The app icon, Linux launcher and binaries are platform specific. Check signatures and checksums separately.
 

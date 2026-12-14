@@ -32,7 +32,7 @@
     <div class="wrap hero-stack">
       <div class="hero-head">
         <div class="hero-title">
-          <a class="release" href="https://github.com/niklas-heer/zeile/releases/tag/v1.2.0"><b>v1.2.0</b> What’s new <span aria-hidden="true">→</span></a>
+          <a class="release" href="https://github.com/niklas-heer/zeile/releases/tag/v1.3.0"><b>v1.3.0</b> What’s new <span aria-hidden="true">→</span></a>
           <h1>The editor you<br>can <em>program.</em></h1>
         </div>
         <div class="pitch hero-copy">
@@ -328,9 +328,9 @@
         <div class="studio-foot">
           <p>The browser preview uses sample diagnostics. In Zeile, <code>ship_check.mr</code> reads live workspace diagnostics and registers a status surface and palette command.</p>
           <div class="studio-links">
-            <a href="/docs/v1.2.0/programming/">Programming guide →</a>
-            <a href="https://github.com/niklas-heer/zeile/blob/v1.2.0/plugins/editor.mr">editor.mr ↗</a>
-            <a href="https://github.com/niklas-heer/zeile/tree/v1.2.0/plugins">Built-in plugins ↗</a>
+            <a href="/docs/v1.3.0/programming/">Programming guide →</a>
+            <a href="https://github.com/niklas-heer/zeile/blob/v1.3.0/plugins/editor.mr">editor.mr ↗</a>
+            <a href="https://github.com/niklas-heer/zeile/tree/v1.3.0/plugins">Built-in plugins ↗</a>
           </div>
         </div>
       </div>
@@ -339,14 +339,32 @@
 
   <div class="keyline"><div class="wrap"><span>Choose your keymap</span><ul><li>Helix</li><li>Neovim</li><li>Emacs</li><li>Doom Emacs</li><li>VS Code</li><li>Zed</li></ul></div></div>
 
+  <section id="agents" class="wrap pulse-showcase">
+    <div class="notes-demo">
+      <div class="pitch">
+        <div class="kicker">New in 1.3 · Agent Studio</div>
+        <h2>One place for your coding agents.</h2>
+        <p>Start a thread with OpenCode in one project and Pi in another. See both in <strong>Recent</strong>. Settle a finished task to clear your list, then reopen it when you need the context.</p>
+        <p>Press <kbd>Space A</kbd> in Helix and choose <strong>Providers</strong> to see what Zeile found. Try <code>zeile --scene providers</code> with sample data.</p>
+        <div class="actions">
+          <a class="btn" href="/docs/v1.3.0/agent-studio/">Connect an agent →</a>
+          <a class="more" href="/docs/#agents">Compare two answers</a>
+        </div>
+      </div>
+      <div class="pulse-visual">
+        <a class="board-shot" href="/assets/v13/providers.webp"><img src="/assets/v13/providers.webp" width="1920" height="1200" loading="lazy" alt="Agent Studio with three projects and a list of detected coding agents"></a>
+      </div>
+    </div>
+  </section>
+
   <section id="triage" class="wrap pulse-showcase">
     <div class="notes-demo">
       <div class="pitch">
-        <div class="kicker">New in 1.2 · Resizable panels</div>
+        <div class="kicker">Morrow · Resizable panels</div>
         <h2>Make room for your own tools.</h2>
         <p>Run <code>zeile --scene split_app</code> to open a triage desk. Pick a ticket, drag the divider and add a note. The whole desk runs in Morrow on sample data. It needs no access to your files.</p>
         <div class="actions">
-          <a class="btn" href="/docs/v1.2.0/split-apps/">Build a split panel →</a>
+          <a class="btn" href="/docs/v1.3.0/split-apps/">Build a split panel →</a>
           <a class="more" href="/gallery/?q=triage">Find the plugin</a>
         </div>
       </div>
@@ -363,9 +381,9 @@
         <h2>Give any text file its own controls.</h2>
         <p>Run <code>zeile --scene pulse</code> and click <strong>Mon</strong> on the first card. Choose <strong>Show source</strong> to see which digit in <code>week.pulse</code> changed from <code>1</code> to <code>0</code>. Press <kbd>u</kbd> in the Helix keymap to undo it. Pulse draws the controls in Morrow. Install the plugin to save a weekly goal for each project.</p>
         <div class="actions">
-          <a class="btn" href="/docs/v1.2.0/projections/">Source views guide <span aria-hidden="true">→</span></a>
-          <a class="more" href="https://github.com/niklas-heer/zeile/tree/v1.2.0/examples/pulse">Pulse source ↗</a>
-          <a class="more" href="/docs/v1.2.0/storage/">Plugin storage →</a>
+          <a class="btn" href="/docs/v1.3.0/projections/">Source views guide <span aria-hidden="true">→</span></a>
+          <a class="more" href="https://github.com/niklas-heer/zeile/tree/v1.3.0/examples/pulse">Pulse source ↗</a>
+          <a class="more" href="/docs/v1.3.0/storage/">Plugin storage →</a>
         </div>
       </div>
       <div class="pulse-visual">
@@ -400,14 +418,14 @@
       </div>
     </div>
 
-    <div class="scene-grid" aria-label="Three more scenes in v1.2.0">
+    <div class="scene-grid" aria-label="Three more scenes in v1.3.0">
       <div class="scene-card">
         <code class="scene-cmd">zeile --scene structural</code>
         <h3>Motions and text objects</h3>
         <p>Write custom motions, bracket selection, and Unicode-safe multi-cursor edits with Morrow 1.3.0 primitives.</p>
         <div class="scene-links">
-          <a class="more" href="/docs/v1.2.0/motions/">Motions guide →</a>
-          <a class="more" href="https://github.com/niklas-heer/zeile/tree/v1.2.0/examples/structural_editing">Source ↗</a>
+          <a class="more" href="/docs/v1.3.0/motions/">Motions guide →</a>
+          <a class="more" href="https://github.com/niklas-heer/zeile/tree/v1.3.0/examples/structural_editing">Source ↗</a>
         </div>
       </div>
       <div class="scene-card">
@@ -415,8 +433,8 @@
         <h3>Vector drawings</h3>
         <p>Render interactive GPU charts, architecture diagrams, and sketch pads that follow your editor theme.</p>
         <div class="scene-links">
-          <a class="more" href="/docs/v1.2.0/drawing/">Drawing guide →</a>
-          <a class="more" href="https://github.com/niklas-heer/zeile/tree/v1.2.0/examples/drawing">Source ↗</a>
+          <a class="more" href="/docs/v1.3.0/drawing/">Drawing guide →</a>
+          <a class="more" href="https://github.com/niklas-heer/zeile/tree/v1.3.0/examples/drawing">Source ↗</a>
         </div>
       </div>
       <div class="scene-card">
@@ -424,7 +442,7 @@
         <h3>Window layout</h3>
         <p>Dock the sidebar on the left, move tabs or the toolbar to the bottom, and open a plugin panel at startup.</p>
         <div class="scene-links">
-          <a class="more" href="/docs/v1.2.0/layout/">Layout guide →</a>
+          <a class="more" href="/docs/v1.3.0/layout/">Layout guide →</a>
           <a class="more" href="/docs/#programming">All scenes →</a>
         </div>
       </div>
@@ -449,12 +467,12 @@
       </div>
     </div>
     <div class="pillar-links">
-      <a class="more" href="/docs/v1.2.0/programming/">Programming guide →</a>
-      <a class="more" href="/docs/v1.2.0/learn/">First plugin →</a>
-      <a class="more" href="/docs/v1.2.0/api/">Morrow API →</a>
-      <a class="more" href="/docs/v1.2.0/modules/">Shared modules →</a>
-      <a class="more" href="/docs/v1.2.0/sharing/">Registry and bundles →</a>
-      <a class="more" href="https://github.com/niklas-heer/zeile/blob/v1.2.0/plugins/README.md">Built-in plugins ↗</a>
+      <a class="more" href="/docs/v1.3.0/programming/">Programming guide →</a>
+      <a class="more" href="/docs/v1.3.0/learn/">First plugin →</a>
+      <a class="more" href="/docs/v1.3.0/api/">Morrow API →</a>
+      <a class="more" href="/docs/v1.3.0/modules/">Shared modules →</a>
+      <a class="more" href="/docs/v1.3.0/sharing/">Registry and bundles →</a>
+      <a class="more" href="https://github.com/niklas-heer/zeile/blob/v1.3.0/plugins/README.md">Built-in plugins ↗</a>
     </div>
   </section>
 
@@ -516,7 +534,7 @@
 
   <section class="band" id="install"><div class="wrap section install">
     <div>
-      <div class="kicker">Get Zeile · v1.2.0</div>
+      <div class="kicker">Get Zeile · v1.3.0</div>
       <h2>Try it on your machine.</h2>
       <p>Run <code>zeile --scene pulse</code> to try Pulse, or <code>zeile init plugin my_tool</code> to create a plugin with a status button and tests.</p>
       <a class="more" href="/docs/#installing">Installation and checksum guide →</a>
@@ -525,16 +543,16 @@
       <h3>Linux <span>x86-64</span></h3>
       <p>For Intel and AMD systems with glibc 2.39 or newer. Includes the offline guides and twelve runnable example plugins.</p>
       <div class="download-actions">
-        <a class="btn primary" href="https://github.com/niklas-heer/zeile/releases/download/v1.2.0/zeile-v1.2.0-x86_64-unknown-linux-gnu.tar.gz">Download .tar.gz <span aria-hidden="true">↓</span></a>
-        <a class="more" href="https://github.com/niklas-heer/zeile/releases/download/v1.2.0/SHA256SUMS">SHA256SUMS</a>
+        <a class="btn primary" href="https://github.com/niklas-heer/zeile/releases/download/v1.3.0/zeile-v1.3.0-x86_64-unknown-linux-gnu.tar.gz">Download .tar.gz <span aria-hidden="true">↓</span></a>
+        <a class="more" href="https://github.com/niklas-heer/zeile/releases/download/v1.3.0/SHA256SUMS">SHA256SUMS</a>
       </div>
       <hr>
       <h3>macOS <span>Apple Silicon</span></h3>
       <p>Signed and notarized app bundle and standalone CLI for macOS 14 or later. The Homebrew cask may still serve an earlier release until updated.</p>
       <div class="download-actions">
-        <a class="btn primary" href="https://github.com/niklas-heer/zeile/releases/download/v1.2.0/Zeile-1.2.0-1.zip">Download App (.zip) <span aria-hidden="true">↓</span></a>
-        <a class="btn" href="https://github.com/niklas-heer/zeile/releases/download/v1.2.0/zeile-v1.2.0-aarch64-apple-darwin.tar.gz">CLI (.tar.gz) <span aria-hidden="true">↓</span></a>
-        <a class="more" href="https://github.com/niklas-heer/zeile/releases/download/v1.2.0/SHA256SUMS">SHA256SUMS</a>
+        <a class="btn primary" href="https://github.com/niklas-heer/zeile/releases/download/v1.3.0/Zeile-1.3.0-1.zip">Download App (.zip) <span aria-hidden="true">↓</span></a>
+        <a class="btn" href="https://github.com/niklas-heer/zeile/releases/download/v1.3.0/zeile-v1.3.0-aarch64-apple-darwin.tar.gz">CLI (.tar.gz) <span aria-hidden="true">↓</span></a>
+        <a class="more" href="https://github.com/niklas-heer/zeile/releases/download/v1.3.0/SHA256SUMS">SHA256SUMS</a>
       </div>
       <hr>
       <h3>Arch Linux &amp; Omarchy</h3>
