@@ -21,7 +21,7 @@ Zeile can update a settings file it generated. If you wrote your own `config.mr`
 
 Press `Ctrl+Shift+I` on Linux or `Cmd+Shift+I` on macOS, then click a control. [Inspect mode](inspect.md) opens a built-in plugin as a scratch copy. For an installed plugin it opens the source file, so saving can reload the plugin. Zeile looks for the node ID, including IDs built from strings such as `"buffer." + b.id.to_string()`. When it cannot find the ID, it looks for the view function.
 
-A native screen can offer a starter for its replacement. Inspect the toolbar or tabs to find the layout settings. Permission prompts and recovery controls stay with Zeile.
+A native screen can offer a starter for its replacement. Inspect a tab to find the layout settings. Inspect the toolbar or status line to [edit a working replacement](chrome.md). Permission prompts and recovery controls stay with Zeile.
 
 ## Test an idea before installing
 

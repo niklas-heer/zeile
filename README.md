@@ -2,7 +2,7 @@
 
 **Zeile is a native Rust editor you can program in [Morrow](https://github.com/morrow-lang/morrow).** Start with a shortcut. Build a panel when you need more room. Give it a command, a mode and a place in the editor.
 
-[Design a plugin in your browser](https://zeile.nheer.com/#studio) · [What’s new in 0.11.0](docs/releases/v0.11.0.md) · [Downloads](https://github.com/niklas-heer/zeile/releases) · [Read the docs](https://zeile.nheer.com/docs/)
+[Design a plugin in your browser](https://zeile.nheer.com/#studio) · [What’s new in 0.12.0](docs/releases/v0.12.0.md) · [Downloads](https://github.com/niklas-heer/zeile/releases) · [Read the docs](https://zeile.nheer.com/docs/)
 
 ## Change the buffer switcher
 
@@ -16,7 +16,7 @@ Make the buffer switcher show only unsaved files. You can try the change against
 
 Choose **Only unsaved files**, then **Try picker**. The list shrinks to `notes.md` and `week.pulse`. The [workshop guide](docs/workshop.md) shows how to keep your version or go back to the original.
 
-You can also [inspect a control](docs/inspect.md), [edit a CSV through a dashboard](docs/documents.md), [select code by its syntax](docs/syntax-queries.md) or [try a writing environment](docs/environments.md). [Browse the gallery](https://zeile.nheer.com/gallery/) to try four interactive demos.
+You can also [rewrite the toolbar](docs/chrome.md), [edit a CSV through a dashboard](docs/documents.md), [select code by its syntax](docs/syntax-queries.md) or [try a writing environment](docs/environments.md). [Browse the gallery](https://zeile.nheer.com/gallery/) to try four interactive demos.
 
 ## Give a file its own interface
 
@@ -32,7 +32,7 @@ Try `zeile --scene structural` to [change how selections move](docs/motions.md),
 
 This board is a [Morrow plugin](examples/task_board/src/task_board.mr). Click **Mark done** and it changes `- [ ]` to `- [x]` in the note. Close the board, undo the edit and the task reopens. The same plugin adds gutter marks, a status count and keys for moving between open tasks.
 
-Run the board in memory with Zeile 0.11.0. No project or plugin installation is needed.
+Run the board in memory with Zeile 0.12.0. No project or plugin installation is needed.
 
 ```sh
 zeile --scene board
@@ -44,7 +44,7 @@ Press `Space b` in the Helix keymap to switch files. Run `:plugin-source buffers
 
 Select text and run `:plugin-mode editing`. Press `p` to wrap each selection in parentheses or `s` to sort selected lines and remove duplicates. Press `Esc` and undo with `u`. All [ten editing commands](plugins/editing.mr) use the same public interface available to your plugins.
 
-The [programming guide](docs/programming.md) covers native controls, plugin commands and 21 tools you can replace. Or [design a panel in the browser](https://zeile.nheer.com/#studio), choose **Save .mr** and open the file in Zeile.
+The [programming guide](docs/programming.md) covers native controls, plugin commands and 23 tools you can replace. Or [design a panel in the browser](https://zeile.nheer.com/#studio), choose **Save .mr** and open the file in Zeile.
 
 ## Keep code examples up to date
 
@@ -64,9 +64,9 @@ Link functions in Rust, Python, JavaScript, Go, C, Bash and Morrow. For methods 
 
 | Platform | How to get Zeile |
 | --- | --- |
-| Linux x86-64, glibc 2.39+ | [Download the archive](https://github.com/niklas-heer/zeile/releases/download/v0.11.0/zeile-v0.11.0-x86_64-unknown-linux-gnu.tar.gz) and [SHA256SUMS](https://github.com/niklas-heer/zeile/releases/download/v0.11.0/SHA256SUMS). Run `sha256sum --ignore-missing -c SHA256SUMS` before extracting. |
+| Linux x86-64, glibc 2.39+ | [Download the archive](https://github.com/niklas-heer/zeile/releases/download/v0.12.0/zeile-v0.12.0-x86_64-unknown-linux-gnu.tar.gz) and [SHA256SUMS](https://github.com/niklas-heer/zeile/releases/download/v0.12.0/SHA256SUMS). Run `sha256sum --ignore-missing -c SHA256SUMS` before extracting. |
 | Arch Linux and Omarchy | Enable the signed [nheer repository](https://github.com/niklas-heer/arch-repo#quick-start), then run `sudo pacman -S nheer/zeile`. Packages may follow the GitHub release. |
-| macOS 14+ on Apple Silicon | [Download the signed and notarized app](https://github.com/niklas-heer/zeile/releases/download/v0.11.0/Zeile-0.11.0-1.zip) or [the command-line archive](https://github.com/niklas-heer/zeile/releases/download/v0.11.0/zeile-v0.11.0-aarch64-apple-darwin.tar.gz). [Verify the checksum](docs/releases/v0.11.0.md#install-or-upgrade) before opening it. |
+| macOS 14+ on Apple Silicon | [Download the signed and notarized app](https://github.com/niklas-heer/zeile/releases/download/v0.12.0/Zeile-0.12.0-1.zip) or [the command-line archive](https://github.com/niklas-heer/zeile/releases/download/v0.12.0/zeile-v0.12.0-aarch64-apple-darwin.tar.gz). [Verify the checksum](docs/releases/v0.12.0.md#install-or-upgrade) before opening it. |
 
 To build the current source, install Git, rustup and a C/C++ toolchain. The repository pins Rust 1.100.1. See the [build guide](https://zeile.nheer.com/docs/#source) for platform dependencies.
 
