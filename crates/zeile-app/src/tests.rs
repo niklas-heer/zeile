@@ -7668,12 +7668,32 @@ fn appearance_workshop_installs_a_filtered_picker_and_keeps_drafts_isolated() {
         });
         assert_eq!(active_title(&c), title);
         let id = c.ws.active_buffer_id();
-        if target == "theme_picker" {
-            let src = text_of(&c, id).replace("DARK_ONLY = false", "DARK_ONLY = true");
-            keys(&mut c, "%c");
-            c.ime_commit(&src);
-            keys(&mut c, "\u{1b}");
+        let label = match target {
+            "start" => "Open File first",
+            "keymap_picker" => "Hide current keymap",
+            _ => "Dark themes only",
+        };
+        let saved = text_of(&c, id);
+        let action = c.sidebar()[0]
+            .document
+            .nodes
+            .iter()
+            .find(|n| n.text == label)
+            .unwrap()
+            .action
+            .clone()
+            .unwrap();
+        press_inspector_button(&mut c, label);
+        let edited = text_of(&c, id);
+        assert_eq!(edited, saved.replacen(" = false", " = true", 1));
+        // A delayed click for the preceding revision cannot undo a new edit.
+        c.inspector_action(&action);
+        assert_eq!(text_of(&c, id), edited);
+        if target == "start" {
+            keys(&mut c, "u");
+            assert_eq!(text_of(&c, id), saved);
             c.request_plugin_check(false);
+            press_inspector_button(&mut c, label);
         }
         let before = (c.theme_id.clone(), c.ws.keymap().preset());
         c.workshop_action("try", "");
@@ -7681,12 +7701,17 @@ fn appearance_workshop_installs_a_filtered_picker_and_keeps_drafts_isolated() {
             "start" => {
                 let page = c.start_page().unwrap();
                 assert!(page.sandbox && page.design.is_some() && page.recent.is_empty());
+                let design = page.design.as_ref().unwrap();
+                assert_eq!(
+                    design.nodes[design.nodes[design.roots[0]].children[0]].id,
+                    "open"
+                );
                 press(&mut c, LogicalKey::Escape);
                 assert!(c.start_page().is_none());
             }
             "keymap_picker" => {
                 assert!(
-                    matches!(c.overlay(),Some(UiOverlay::KeymapPicker(p)) if p.sandbox && p.rows.len()==6)
+                    matches!(c.overlay(),Some(UiOverlay::KeymapPicker(p)) if p.sandbox && p.rows.len()==5)
                 );
                 c.overlay_pick(1);
             }

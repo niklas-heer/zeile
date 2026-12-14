@@ -12,6 +12,8 @@ pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.Stat
 }
 
 // Reorder sections in view, change the text or pick a different first action.
+/// @toggle Open File first
+const OPEN_FILE_FIRST = false
 const HEADLINE = "Change the editor itself in one line."
 const FAVORITES = ["zeile-dark", "zeile-light", "tokyo-night"]
 
@@ -21,15 +23,16 @@ pure fn shortcut(id: String, label: String, icon: String, hint: String) -> edito
 }
 
 pure fn welcome() -> editor.UiTree {
+    let workshop = shortcut("workshop", "Make Zeile yours", "sparkles", "Edit a copy of the Morrow buffer switcher and try it on sample files.")
+    let tour = shortcut("tour", "Live Notes", "book-open", "Edit a Rust function and watch it update in a Markdown note. Both files stay in memory.")
+    let open = shortcut("open", "Open File", "file", "Open a file from this workspace")
+    let first = if OPEN_FILE_FIRST { [open, workshop, tour] } else { [workshop, tour, open] }
     editor.UiTree(node: editor.UiNode(id: "welcome", kind: editor.NodeKind::Header,
         text: HEADLINE,
-        detail: "Show only unsaved files in the buffer switcher. Try it on four sample files, then keep your version if you like."), children: [
-        shortcut("workshop", "Make Zeile yours", "sparkles", "Edit a copy of the Morrow buffer switcher and try it on sample files."),
-        shortcut("tour", "Live Notes", "book-open", "Edit a Rust function and watch it update in a Markdown note. Both files stay in memory."),
-        shortcut("open", "Open File", "file", "Open a file from this workspace"),
+        detail: "Show only unsaved files in the buffer switcher. Try it on four sample files, then keep your version if you like."), children: first.concat([
         shortcut("note", "New Note", "file-plus", "Create a new Markdown note"),
         shortcut("environments", "Environments", "layers", "Preview and launch an isolated environment"),
-    ])
+    ]))
 }
 
 pure fn choice(kind: String, item: editor.AppearanceChoice) -> editor.UiTree {

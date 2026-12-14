@@ -147,6 +147,52 @@ pub struct AuthoringMessage {
     pub error: bool,
 }
 
+/// One opt-in switch in the checked draft. The byte range covers only the literal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftToggle {
+    pub label: String,
+    pub value: bool,
+    pub start: usize,
+}
+
+/// Read declarations from the compiler so strings, comments and imports never
+/// become source edits. Only a literal can be replaced without losing code.
+fn draft_toggles(analysis: &Analysis, source: &str) -> Vec<DraftToggle> {
+    let Some(module) = analysis.module_named(ROOT_MODULE) else {
+        return vec![];
+    };
+    module
+        .symbols
+        .iter()
+        .filter(|s| s.kind == morrow::SymbolKind::Const)
+        .filter_map(|s| {
+            let label = s
+                .doc
+                .as_deref()?
+                .lines()
+                .last()?
+                .trim()
+                .strip_prefix("@toggle ")?
+                .trim();
+            if label.is_empty() || label.chars().count() > 48 || label.chars().any(char::is_control)
+            {
+                return None;
+            }
+            let end = usize::try_from(s.full_span.end).ok()?;
+            let decl = source.get(usize::try_from(s.def_span.end).ok()?..end)?;
+            let (_, rhs) = decl.split_once('=')?;
+            let literal = rhs.trim();
+            let value = literal.parse::<bool>().ok()?;
+            Some(DraftToggle {
+                label: label.to_owned(),
+                value,
+                start: end - rhs.trim_start().len(),
+            })
+        })
+        .take(8)
+        .collect()
+}
+
 /// Result of [`check_source`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AuthoringReport {
@@ -160,6 +206,7 @@ pub struct AuthoringReport {
     /// Zero unless tests were requested and the source compiled.
     pub tests_passed: usize,
     pub tests_failed: usize,
+    pub toggles: Vec<DraftToggle>,
 }
 
 /// Check an unsaved plugin source. See the [module documentation](self) for the contract.
@@ -192,6 +239,7 @@ fn failure(text: &str) -> AuthoringReport {
         messages: vec![note(text, true)],
         tests_passed: 0,
         tests_failed: 0,
+        toggles: Vec::new(),
     }
 }
 
@@ -276,6 +324,7 @@ fn check(source: &str, run_tests: bool, modules: &dyn ModuleProvider) -> Authori
     if let Ok((program, _)) = &compiled
         && !has_errors(&report)
     {
+        report.toggles = draft_toggles(&analysis, source);
         let summary = contract_messages(program, &mut report.messages);
         if let Err(error) = zeile_protocol::sources::plugin_extensions(program) {
             report.messages.push(note(error.to_string(), true));
@@ -910,6 +959,37 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView {
 
     fn errors(report: &AuthoringReport) -> Vec<&AuthoringMessage> {
         report.messages.iter().filter(|m| m.error).collect()
+    }
+
+    #[test]
+    fn switches_target_only_annotated_literal_constants() {
+        let src = with_tests(
+            r#"
+// Grüße 日本
+/// @toggle Dark themes only
+const DARK_ONLY: Bool = false // leave this comment
+const OTHER = true
+/// @toggle Text
+const TEXT = "true"
+/// @toggle Next
+const NEXT = true
+"#,
+        )
+        .replace('\n', "\r\n");
+        let report = check_source(&src, false);
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.toggles.len(), 2, "{report:?}");
+        let dark = &report.toggles[0];
+        assert_eq!(dark.label, "Dark themes only");
+        assert!(!dark.value && src[dark.start..].starts_with("false //"));
+        let next = &report.toggles[1];
+        assert!(next.value && src[next.start..].starts_with("true"));
+        let many = (0..10)
+            .map(|i| format!("/// @toggle Option {i}\nconst FLAG_{i} = false\n"))
+            .collect::<String>();
+        let bounded = check_source(&with_tests(&many), false);
+        assert_eq!(bounded.toggles.len(), 8);
+        assert_eq!(bounded.toggles.last().unwrap().label, "Option 7");
     }
 
     #[test]

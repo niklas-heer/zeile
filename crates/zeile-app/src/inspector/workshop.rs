@@ -79,18 +79,30 @@ impl Controller {
                 .filter(|p| p.key == key)
                 .and_then(|p| p.session.view())
                 .map(|v| v.panel.roots.len());
-            let (hint, action) = match rows {
-                Some(2) => (
-                    "Only notes.md and week.pulse have unsaved edits. Try the picker or keep your version.",
-                    "Show all files",
-                ),
-                _ => (
-                    "Four sample files. Change false to true on the highlighted line, or use the button below.",
-                    "Only unsaved files",
-                ),
+            let hint = if rows == Some(2) {
+                "Two sample files have unsaved edits. Try the picker or keep your version."
+            } else {
+                "Four sample files. Change false to true on the highlighted line, or use the switch below."
             };
             children.push(d.add(text("workshop-hint", hint, Face::Default)));
-            children.push(d.add(control("filter", action, true)));
+        }
+        if let Some(report) = self.authoring.report(key) {
+            for (index, option) in report.toggles.iter().enumerate() {
+                let action = Action::new(format!(
+                    "inspector:workshop:toggle:{}:{}:{index}",
+                    key.0.0, key.1.0
+                ));
+                children.push(
+                    d.add(
+                        UiNode::toggle(
+                            format!("draft-option-{index}"),
+                            &option.label,
+                            option.value,
+                        )
+                        .with_action(action),
+                    ),
+                );
+            }
         }
         if let Some(preview) = self
             .authoring

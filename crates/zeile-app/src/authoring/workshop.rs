@@ -265,32 +265,32 @@ impl Controller {
                     }
                 }
             }
-            "filter" => {
-                let Some((id, _)) = self.plugin_draft() else {
+            action if action.starts_with("toggle:") => {
+                let Some(key @ (id, revision)) = self.plugin_draft() else {
                     return;
                 };
-                if !self.authoring.workshop.is_tour(id) {
+                let Some(option) = action
+                    .strip_prefix(&format!("toggle:{}:{}:", id.0, revision.0))
+                    .and_then(|i| i.parse::<usize>().ok())
+                    .and_then(|i| self.authoring.report(key)?.toggles.get(i))
+                else {
+                    return;
+                };
+                let Some(doc) = self.text_doc(id) else { return };
+                let (old, new) = if option.value {
+                    ("true", "false")
+                } else {
+                    ("false", "true")
+                };
+                let start = ByteOffset(option.start);
+                let end = ByteOffset(start.0 + old.len());
+                if end.0 > doc.text().len_bytes() || doc.text().slice_str(start, end) != old {
                     return;
                 }
-                let text = self.text_doc(id).unwrap().text().to_string();
-                if let Some(at) = text.find(FILTER) {
-                    let start = at + FILTER.len();
-                    let value = text[start..].lines().next().unwrap_or_default();
-                    if matches!(value, "true" | "false") {
-                        self.workshop_edit(
-                            start,
-                            start + value.len(),
-                            if value == "false" { "true" } else { "false" },
-                            false,
-                        );
-                        self.goto(text[..at].lines().count(), FILTER.len());
-                        return;
-                    }
-                }
-                self.status(
-                    Severity::Info,
-                    "Restore the checkpoint to try the sample filter",
-                );
+                let line = doc.text().byte_to_line(start);
+                let column = start.0 - doc.text().line_start_byte(line).0;
+                self.workshop_edit(start.0, end.0, new, false);
+                self.goto(line.0, column);
             }
             "place" => {
                 self.authoring.workshop.full = None;

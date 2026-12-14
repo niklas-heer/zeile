@@ -12,6 +12,7 @@ pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.Stat
 }
 
 // Change to true, then use Try picker in the Inspector.
+/// @toggle Dark themes only
 const DARK_ONLY = false
 
 pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.appearance]

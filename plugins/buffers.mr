@@ -1,6 +1,7 @@
 import editor
 
 // Change false to true to show only files with unsaved edits.
+/// @toggle Only unsaved files
 const ONLY_UNSAVED = false
 
 /// The buffer switcher. Zeile handles typing, fuzzy matching and the preview.

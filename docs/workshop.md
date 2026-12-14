@@ -3,7 +3,7 @@
 On the Start Page, choose **Make Zeile yours**. Zeile opens a copy of the Morrow program that lists open files. The Inspector runs the copy against four sample files. Two have unsaved edits.
 
 1. Choose **Try picker**. Type `main` to find the sample Rust file. Press Escape.
-2. In `my_buffers.mr`, change `const ONLY_UNSAVED = false` to `const ONLY_UNSAVED = true`. The **Only unsaved files** button makes the same edit.
+2. In `my_buffers.mr`, change `const ONLY_UNSAVED = false` to `const ONLY_UNSAVED = true`. The **Only unsaved files** switch makes the same edit.
 3. Choose **Try picker** again. You should see just `notes.md` and `week.pulse`. Pick one. The Inspector shows the requested navigation and leaves your real tabs alone.
 4. Choose **Run tests**. The tests in the draft check both versions of the filter.
 
@@ -17,6 +17,19 @@ With the default Helix keys, press `Space b`. A clean workspace gives you an emp
 
 Zeile can update a settings file it generated. If you wrote your own `config.mr`, it shows the change for you to make. See [the configuration example](programming.md#make-the-buffer-switcher-yours).
 
+## Add a switch to your draft
+
+Put a `/// @toggle` comment directly above a Boolean constant in your plugin. Use the constant in `view` to decide what to show.
+
+```morrow
+/// @toggle Show file path
+const SHOW_PATH = true
+```
+
+For example, set a header’s `detail` to `if SHOW_PATH { editor.buffer_path() } else { "" }`. Press `Space h m` in Helix and turn off **Show file path**. The Inspector changes `true` to `false` in your draft and refreshes the preview. Undo restores the previous value. Save the file or install a copy to keep your change.
+
+Zeile shows up to eight switches in source order. Give each a label of up to 48 characters. Use a literal `true` or `false` in the open plugin file. A switch only edits that literal. Your plugin still needs permission for any host functions it calls.
+
 ## Find the code behind a control
 
 Press `Ctrl+Shift+I` on Linux or `Cmd+Shift+I` on macOS, then click a control. [Inspect mode](inspect.md) opens a built-in plugin as a scratch copy. For an installed plugin it opens the source file, so saving can reload the plugin. Zeile looks for the node ID, including IDs built from strings such as `"buffer." + b.id.to_string()`. When it cannot find the ID, it looks for the view function.
@@ -25,15 +38,15 @@ A native screen can offer a starter for its replacement. Inspect the tabs, bread
 
 ## Change the Start Page and pickers
 
-In the development build, inspect one of these screens to open the Morrow source that made it. The shortcuts below use Helix.
+Inspect one of these screens to open the Morrow source that made it. The shortcuts below use Helix.
 
 | Screen | Shortcut | Try this edit |
 | --- | --- | --- |
-| [Start Page](../plugins/zeile_start.mr) | `Space h s` | Change `HEADLINE`. Move the `open` shortcut to the first position in `welcome()` to make Open File the primary button. |
-| [Theme picker](../plugins/zeile_themes.mr) | `Space t t` | Set `DARK_ONLY` to `true`. |
-| [Keymap picker](../plugins/zeile_keymaps.mr) | `Space t k` | Set `HIDE_ACTIVE` to `true`. |
+| [Start Page](../plugins/zeile_start.mr) | `Space h s` | Turn on **Open File first**, then choose **Try Start Page**. |
+| [Theme picker](../plugins/zeile_themes.mr) | `Space t t` | Turn on **Dark themes only**. |
+| [Keymap picker](../plugins/zeile_keymaps.mr) | `Space t k` | Turn on **Hide current keymap**. |
 
-For example, open the theme picker and press `Ctrl+Shift+I` or `Cmd+Shift+I` on macOS. Click a theme. Edit `DARK_ONLY` and choose **Try picker**. Search for `mocha`. The sandbox shows the built-in choices with Zeile Dark and Helix active. It keeps your theme, keymap and recent projects private. Picking a row leaves your settings alone. Use **Try Start Page** for the home screen.
+For example, open the theme picker and press `Ctrl+Shift+I` or `Cmd+Shift+I` on macOS. Click a theme. Turn on **Dark themes only** and choose **Try picker**. Search for `mocha`. The sandbox shows the built-in choices with Zeile Dark and Helix active. It keeps your theme, keymap and recent projects private. Picking a row leaves your settings alone. Use **Try Start Page** for the home screen.
 
 Choose **Install a copy** and name it `night_only`. Review its permission to read workspace information. Under **Customize tools**, choose **Theme picker** and select `night_only`. Press `Space t t` again. You can now preview dark themes with the arrow keys, apply one with Enter or cancel with Escape. Reopen the picker after editing its source.
 
