@@ -32,6 +32,8 @@ pub struct AgentRunRequest {
     pub working_dir: PathBuf,
     pub provider_id: String,
     pub model: String,
+    /// Last confirmed model for a restored session, if known.
+    pub session_model: Option<String>,
     pub runtime_mode: RuntimeMode,
     pub session_id: Option<String>,
     pub prompt: String,
@@ -215,10 +217,12 @@ fn run_turn(
     emit: &impl Fn(AgentStreamEvent),
 ) -> Result<Option<u64>, String> {
     let cwd = working_dir(req)?;
+    if secrets.iter().any(|key| req.prompt.contains(key)) {
+        return Err("The prompt contains a configured provider API key".into());
+    }
     crate::AgentAttachment::check(&req.attachments, &req.provider_id)?;
     let _staged;
     let override_path = req.binary_override.as_deref();
-    let mut pipe_input = false;
     let mut whole_response = false;
     let mut body = None;
     let acp = matches!(req.provider_id.as_str(), "opencode" | "acp")
@@ -230,7 +234,6 @@ fn run_turn(
                 &req.model,
                 req.runtime_mode,
                 req.session_id.as_deref(),
-                &req.prompt,
             )?;
             if !req.attachments.is_empty() {
                 match req.provider_id.as_str() {
@@ -242,11 +245,9 @@ fn run_turn(
                         )?
                     }
                     "claude" => {
-                        invocation.args.truncate(invocation.args.len() - 2);
                         invocation
                             .args
                             .extend(["--input-format".into(), "stream-json".into()]);
-                        pipe_input = true;
                         body = Some(format!(
                             "{}\n",
                             json!({"type":"user","message":{"role":"user","content":crate::agent_media::content("claude",&req.prompt,&req.attachments)}})
@@ -267,14 +268,12 @@ fn run_turn(
             } else {
                 cmd.args(invocation.args);
             }
-            if req.provider_id == "pi" || (req.provider_id == "codex" && req.prompt == "-") {
+            if body.is_none() {
                 body = Some(req.prompt.clone());
-                pipe_input = true;
             }
             cmd
         }
         _ if acp => {
-            pipe_input = true;
             let (program, args) = if req.provider_id == "opencode" {
                 (
                     resolve_program(override_path, "opencode")?,
@@ -303,7 +302,6 @@ fn run_turn(
             let mut cmd = Command::new(resolve_program(override_path, "curl")?);
             cmd.args(invocation.args);
             body = Some(invocation.config);
-            pipe_input = true;
             whole_response = invocation.whole_response;
             cmd
         }
@@ -325,7 +323,7 @@ fn run_turn(
     if cancelled.load(Ordering::Acquire) {
         return Err("Agent turn cancelled".into());
     }
-    let mut process = AgentProcess::spawn(cmd, pipe_input, whole_response)?;
+    let mut process = AgentProcess::spawn(cmd, true, whole_response)?;
     if let Some(input) = body {
         process.send(input)?;
         process.input = None;
@@ -787,7 +785,13 @@ fn run_acp(
                     .as_deref()
                     .ok_or("ACP agent did not return a session ID")?;
                 emit(AgentStreamEvent::SessionId(id.into()));
-                if req.model.is_empty() {
+                // Some adapters return an empty result from session/load. Trust
+                // the restored choice only when the last successful turn used it.
+                let restored = req.session_id.is_some()
+                    && req.session_model.as_deref() == Some(req.model.as_str())
+                    && models::model_option(result).is_none()
+                    && !result["models"]["availableModels"].is_array();
+                if req.model.is_empty() || restored {
                     expected = ACP_PROMPT;
                     send_acp_prompt(process, id, req)?;
                 } else {

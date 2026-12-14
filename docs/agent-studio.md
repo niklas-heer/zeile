@@ -71,7 +71,7 @@ Paste a screenshot, drop files on the studio, or use **Attach** to enter a path.
 | PDF | Claude CLI, Anthropic API or Gemini API |
 | WAV, MP3 with an ID3 header or MP4 | Gemini API |
 
-Attach up to four files totaling 6 MiB. The model must accept the file type. Gemini CLI accepts text attachments here. Codex and Pi receive images through private temporary files that Zeile removes when the turn ends.
+Attach up to four files totaling 6 MiB. The model must accept the file type. Gemini CLI accepts text attachments here. Zeile sends prompt text and text attachments to Codex, Claude, Gemini and Pi over standard input, keeping them out of the command line it starts. Codex and Pi receive images through private temporary files that Zeile removes when the turn ends.
 
 ### Hand off a review
 

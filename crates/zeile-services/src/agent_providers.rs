@@ -494,7 +494,8 @@ pub struct AgentCliInvocation {
     pub args: Vec<String>,
 }
 
-/// Builds a CLI invocation without consulting the environment.
+/// Builds CLI arguments without consulting the environment. The runner must
+/// supply the prompt on stdin, including for resumed conversations.
 /// Headless CLIs apply their own permissions. In Codex exec, approval mode
 /// selects a read-only sandbox because there is no editor approval channel.
 pub fn build_cli_invocation(
@@ -502,7 +503,6 @@ pub fn build_cli_invocation(
     model: &str,
     runtime_mode: RuntimeMode,
     session_id: Option<&str>,
-    prompt: &str,
 ) -> Result<AgentCliInvocation, String> {
     let p = provider(provider_id)?;
     let session_id = session_id.filter(|id| !id.is_empty());
@@ -533,7 +533,6 @@ pub fn build_cli_invocation(
             if let Some(session_id) = session_id {
                 push(&["--resume", session_id]);
             }
-            push(&["--", prompt]);
         }
         "codex" => {
             let sandbox = match runtime_mode {
@@ -554,7 +553,7 @@ pub fn build_cli_invocation(
             if let Some(session_id) = session_id {
                 push(&[session_id]);
             }
-            push(&[prompt]);
+            push(&["-"]);
         }
         "pi" => {
             push(&["--mode", "json", "--print"]);
@@ -587,14 +586,7 @@ pub fn build_cli_invocation(
                 RuntimeMode::AutoAcceptEdits => "auto_edit",
                 RuntimeMode::FullAccess => "yolo",
             };
-            // The equals form protects prompts beginning with '-' from option parsing.
-            push(&[
-                &format!("--prompt={prompt}"),
-                "--output-format",
-                "stream-json",
-                "--approval-mode",
-                mode,
-            ]);
+            push(&["--output-format", "stream-json", "--approval-mode", mode]);
             if !model.is_empty() {
                 push(&["--model", model]);
             }
@@ -1012,6 +1004,7 @@ fn provider_usage(provider: &str, v: &Value) -> Option<crate::AgentUsage> {
             "cachedContentTokenCount",
             "cacheRead",
             "cachedReadTokens",
+            "cached",
         ])
         .or_else(|| u["input_tokens_details"]["cached_tokens"].as_u64())
         .or_else(|| u["prompt_tokens_details"]["cached_tokens"].as_u64()),
@@ -1335,7 +1328,7 @@ mod tests {
 
     #[test]
     fn pi_restricts_tools_and_session_arguments() {
-        let args = build_cli_invocation("pi", "", RuntimeMode::ApprovalRequired, None, "hello")
+        let args = build_cli_invocation("pi", "", RuntimeMode::ApprovalRequired, None)
             .unwrap()
             .args;
         assert!(args.contains(&"read,grep,find,ls".to_owned()));
@@ -1345,14 +1338,7 @@ mod tests {
                 .any(|s| s.contains("bash") || s.contains("write"))
         );
         assert!(
-            build_cli_invocation(
-                "pi",
-                "",
-                RuntimeMode::FullAccess,
-                Some("../../session"),
-                "go"
-            )
-            .is_err()
+            build_cli_invocation("pi", "", RuntimeMode::FullAccess, Some("../../session")).is_err()
         );
         let error = parse_stream_line(
             "pi",
@@ -1426,14 +1412,12 @@ mod tests {
     }
 
     #[test]
-    fn cli_invocations_keep_prompts_in_a_single_arg() {
-        let prompt = "--resume $(touch unwanted)\n\"quoted value\"";
+    fn cli_invocations_read_prompts_from_stdin() {
         let claude = build_cli_invocation(
             "claude",
             "sonnet",
             RuntimeMode::AutoAcceptEdits,
             Some("session"),
-            prompt,
         )
         .unwrap();
         assert_eq!(claude.program, "claude");
@@ -1450,19 +1434,12 @@ mod tests {
                 "--model",
                 "sonnet",
                 "--resume",
-                "session",
-                "--",
-                prompt
+                "session"
             ]
         );
-        let codex = build_cli_invocation(
-            "codex",
-            "",
-            RuntimeMode::ApprovalRequired,
-            Some("thread"),
-            prompt,
-        )
-        .unwrap();
+        let codex =
+            build_cli_invocation("codex", "", RuntimeMode::ApprovalRequired, Some("thread"))
+                .unwrap();
         assert_eq!(
             codex.args,
             [
@@ -1473,17 +1450,11 @@ mod tests {
                 "--json",
                 "--",
                 "thread",
-                prompt
+                "-"
             ]
         );
-        let codex = build_cli_invocation(
-            "codex",
-            "gpt-5.4",
-            RuntimeMode::AutoAcceptEdits,
-            None,
-            prompt,
-        )
-        .unwrap();
+        let codex =
+            build_cli_invocation("codex", "gpt-5.4", RuntimeMode::AutoAcceptEdits, None).unwrap();
         assert_eq!(
             codex.args,
             [
@@ -1494,24 +1465,27 @@ mod tests {
                 "--model",
                 "gpt-5.4",
                 "--",
-                prompt
+                "-"
             ]
         );
-        let gemini =
-            build_cli_invocation("gemini", "", RuntimeMode::FullAccess, None, prompt).unwrap();
+        let gemini = build_cli_invocation("gemini", "", RuntimeMode::FullAccess, None).unwrap();
         assert_eq!(
             gemini.args,
-            [
-                &format!("--prompt={prompt}"),
-                "--output-format",
-                "stream-json",
-                "--approval-mode",
-                "yolo",
-            ]
+            ["--output-format", "stream-json", "--approval-mode", "yolo",]
         );
-        assert!(
-            build_cli_invocation("anthropic-api", "", RuntimeMode::FullAccess, None, prompt)
-                .is_err()
+        assert!(build_cli_invocation("anthropic-api", "", RuntimeMode::FullAccess, None).is_err());
+    }
+
+    #[test]
+    fn gemini_usage_includes_cached_tokens() {
+        let u = provider_usage(
+            "gemini",
+            &serde_json::json!({"stats":{"input_tokens":100,"output_tokens":20,"cached":40}}),
+        )
+        .unwrap();
+        assert_eq!(
+            (u.input, u.output, u.cached),
+            (Some(100), Some(20), Some(40))
         );
     }
 

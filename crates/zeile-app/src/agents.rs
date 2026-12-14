@@ -1618,10 +1618,19 @@ impl Controller {
             model: t.model.clone(),
             runtime_mode: t.runtime_mode,
             session_id: t.session_id.clone(),
+            session_model: t
+                .turns
+                .iter()
+                .rev()
+                .find(|turn| turn.role == "assistant")
+                .filter(|turn| {
+                    turn.error.is_none() && turn.duration_ms > 0 && !turn.model.is_empty()
+                })
+                .map(|turn| turn.model.clone()),
             prompt,
             binary_override,
         };
-        assistant_turn(t);
+        assistant_turn(t).model.clone_from(&req.model);
         if live && let Err(e) = self.hub.start_agent_turn(req) {
             self.apply_agent_event(&id, AgentStreamEvent::Failed(e));
         }

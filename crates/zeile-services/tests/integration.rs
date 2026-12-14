@@ -1158,7 +1158,7 @@ fn service_hub_streams_mock_clis_in_distinct_projects() {
         "fake-claude",
         r#"
 [ -f worktree-marker ]
-for arg do prompt="$arg"; done
+prompt=$(cat)
 [ "$prompt" = 'literal $(touch unexpected)' ]
 printf '%s\n' '{"type":"system","subtype":"init","session_id":"mock-session"}'
 printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"running"}}}'
@@ -1573,7 +1573,7 @@ echo '{"type":"result","subtype":"success","usage":{"input_tokens":88,"output_to
             "codex",
             r#"
 while [ "$1" != --image ]; do shift; done
-[ -s "$2" ] && [ "$3" = -- ] && [ "$4" = "my prompt" ] || exit 1
+[ -s "$2" ] && [ "$3" = -- ] && [ "$4" = "-" ] && [ "$(cat)" = "my prompt" ] || exit 1
 echo "$2" > staged-path
 echo '{"type":"item.completed","item":{"id":"a","type":"command_execution","command":"pwd","exit_code":0,"aggregated_output":"test output"}}'
 echo '{"type":"turn.completed","usage":{"input_tokens":88,"output_tokens":5}}'
@@ -1621,4 +1621,97 @@ echo '{"type":"agent_end"}'
         }
     }
     hub.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_large_text_attachments_stay_off_the_command_line() {
+    use zeile_services::{AgentAttachment, AgentRunRequest, AgentStreamEvent};
+    let dir = TempDir::new("agent-stdin");
+    let file = AgentAttachment::new("private.txt", vec![b'x'; 32768].into()).unwrap();
+    let mut prompt = "private-marker".to_owned();
+    let attachments = AgentAttachment::prepare(
+        &[file.clone(), file.clone(), file.clone(), file],
+        &mut prompt,
+    );
+    assert!(prompt.len() > 131072 && attachments.is_empty());
+    let mut hub = ServiceHub::new(ServiceHubConfig::new(dir.path()));
+    for (provider, response) in [
+        ("claude", r#"{"type":"result","subtype":"success"}"#),
+        ("codex", r#"{"type":"turn.completed"}"#),
+        ("pi", r#"{"type":"agent_end"}"#),
+        ("gemini", r#"{"type":"result","status":"success"}"#),
+    ] {
+        let bin = agent_script(
+            &dir,
+            provider,
+            &format!(
+                r#"
+case "$*" in *private-marker*|*private.txt*) exit 7 ;; esac
+cat > received
+echo '{response}'
+"#
+            ),
+        );
+        hub.start_agent_turn(AgentRunRequest {
+            thread_id: provider.into(),
+            provider_id: provider.into(),
+            project_path: dir.path().to_owned(),
+            prompt: prompt.clone(),
+            binary_override: Some(bin),
+            ..Default::default()
+        })
+        .unwrap();
+        let events = wait_agent_events(&mut hub, |e| e.iter().any(|(_, e)| terminal_event(e)));
+        assert!(
+            matches!(events.last().unwrap().1, AgentStreamEvent::Completed { .. }),
+            "{events:?}"
+        );
+        assert!(
+            std::fs::read_to_string(dir.path().join("received")).unwrap() == prompt,
+            "{provider}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_resumed_acp_without_selectors_requires_the_last_confirmed_model() {
+    use zeile_services::{AgentRunRequest, AgentStreamEvent};
+    let dir = TempDir::new("agent-resume-model");
+    let bin = agent_script(
+        &dir,
+        "adapter",
+        r#"
+read -r request
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+read -r request
+case "$request" in *session/load*) ;; *) exit 2 ;; esac
+echo '{"jsonrpc":"2.0","id":2,"result":{}}'
+read -r request
+case "$request" in *session/prompt*) ;; *) exit 3 ;; esac
+echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+"#,
+    );
+    let mut hub = ServiceHub::new(ServiceHubConfig::new(dir.path()));
+    for model in ["previous", "different"] {
+        hub.start_agent_turn(AgentRunRequest {
+            thread_id: "t".into(),
+            provider_id: "acp".into(),
+            project_path: dir.path().to_owned(),
+            model: model.into(),
+            session_id: Some("saved".into()),
+            session_model: Some("previous".into()),
+            prompt: "next".into(),
+            binary_override: Some(bin.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let events = wait_agent_events(&mut hub, |e| e.iter().any(|(_, e)| terminal_event(e)));
+        assert_eq!(
+            matches!(events.last().unwrap().1, AgentStreamEvent::Completed { .. }),
+            model == "previous",
+            "{events:?}"
+        );
+    }
 }

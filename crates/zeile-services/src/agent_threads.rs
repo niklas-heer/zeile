@@ -64,6 +64,8 @@ pub struct AgentUsage {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentTurn {
+    /// Model requested when the turn began. The next-turn selection can change.
+    pub model: String,
     pub usage: AgentUsage,
     pub first_text_ms: Option<u64>,
     pub id: String,
