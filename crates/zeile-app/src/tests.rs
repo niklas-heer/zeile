@@ -8116,6 +8116,40 @@ fn workshop_example_documents_write_through_to_source() {
 }
 
 #[test]
+fn worklog_canvas_edits_each_kind_of_entry_in_one_undo_step() {
+    let mut c = Controller::new(ControllerOptions::isolated(test_dir("worklog-edit")));
+    c.apply_scene("worklog");
+    let id = c.ws.active_buffer_id();
+    let before = text_of(&c, id);
+    let action = |c: &Controller, name: &str| {
+        sidebar_doc(c, "worklog")
+            .nodes
+            .iter()
+            .filter_map(|node| node.action.as_ref())
+            .find(|a| a.name == name && (name != "tab" || a.text_arg == "log"))
+            .unwrap_or_else(|| panic!("missing {name}: {}", panel_text(c, "worklog")))
+            .clone()
+    };
+    for timeline in [true, false] {
+        if !timeline {
+            let switch = action(&c, "tab");
+            c.plugin_action("worklog", switch);
+        }
+        let edit = action(&c, "edit");
+        let line = before.lines().nth(edit.int_arg as usize).unwrap();
+        assert_eq!(line.starts_with("phase "), timeline);
+        c.plugin_action("worklog", edit);
+        let mut save = action(&c, "save");
+        save.text_arg = format!("{line} revised");
+        let expected = before.replacen(line, &save.text_arg, 1);
+        c.plugin_action("worklog", save);
+        assert_eq!(text_of(&c, id), expected);
+        c.command(UiCommand::RunCommand(CommandId::Undo));
+        assert_eq!(text_of(&c, id), before);
+    }
+}
+
+#[test]
 fn syntax_scene_selects_real_rust_nodes_through_a_morrow_command() {
     let mut c = Controller::new(ControllerOptions::isolated(test_dir("syntax-scene")));
     c.apply_scene("syntax");
