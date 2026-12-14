@@ -56,16 +56,20 @@ Cloudflare serves files under `/assets/` with a one-year immutable cache policy.
 ## Check compatibility and package contents
 
 Run `scripts/check-upgrades /path/to/zeile` with the historical release tags in your checkout.
-After downloading the three draft assets into a directory, run
-`scripts/check-release-resources /path/to/downloads 1.3.0 --revision HEAD` from the repository root.
+After downloading the three draft archives into a directory, run
+`scripts/check-release-resources /path/to/downloads 1.4.0 --revision HEAD` from the repository root.
 This check needs Python 3.11 or later. It compares each shared file with the release commit.
 The app icon, Linux launcher and binaries are platform specific. Check signatures and checksums separately.
 
 ## Publish the release and site
 
-Use a GitHub draft to assemble all three archives from the same commit. On Apple Silicon, run `ZEILE_BUILD=1 scripts/release --notarize` from a clean checkout. Check the stapled app and the standalone CLI, then upload the zip and tarball to the draft. A signed dry run alone is insufficient for publication.
+Use a GitHub draft to assemble all three archives from the same commit. On Apple Silicon, run `ZEILE_BUILD=1 scripts/release --notarize` from a clean checkout. Check the stapled app and the standalone CLI, then upload the zip, tarball and `appcast.xml` to the draft. A signed dry run alone is insufficient for publication.
 
-Download the Mac files from the draft, compare their SHA-256 digests with the Mac build and combine them with the Linux digest in `SHA256SUMS`. Upload that file and the Linux tarball. Check the draft contents against the build outputs before pushing the annotated version tag and publishing. Download all four files again into an empty folder and run `sha256sum -c SHA256SUMS` before updating the site.
+The Mac build uses a dedicated Sparkle signing key in the login Keychain under `com.niklasheer.zeile`. Set `ZEILE_CREATE_SPARKLE_KEY=1` only when bootstrapping 1.4.0. Keep the same key for future updates. If it disappears, stop and restore it from a secure backup. Never put the private key in Git or a workflow. Check the public key in `packaging/sparkle-public-key.txt` against the first signed app.
+
+Run `scripts/check-macos build/Zeile.app` on the Mac. On Linux, run `scripts/check-appcast /path/to/downloads 1.4.0` with OpenSSL 3 to verify the final zip against the feed. Keep the appcast in every stable release. The app reads it from the GitHub latest release URL.
+
+Download the Mac files from the draft, compare their SHA-256 digests with the Mac build and combine them with the Linux digest in `SHA256SUMS`. Upload that file and the Linux tarball. Check the draft contents against the build outputs before pushing the annotated version tag and publishing. Download all five files again into an empty folder and run `sha256sum -c SHA256SUMS` before updating the site.
 
 From this directory, review the hostname and authenticate Wrangler with the account that manages the zone. Wrangler checks the generated docs, release links and registry before uploading. The second command publishes to production.
 
@@ -96,3 +100,8 @@ The live static asset returned the entire film for a two-byte request. [film.js]
 ```sh
 curl -sS -D - -o /dev/null -r 0-1 https://zeile.nheer.com/assets/film-v1/why-i-built-zeile.mp4
 ```
+
+
+## Verify managed packages
+
+The [tap](https://github.com/niklas-heer/homebrew-tap/actions/workflows/zeile.yml) and [Arch repository](https://github.com/niklas-heer/arch-repo/actions/workflows/zeile.yml) check the latest stable release hourly. Trigger both Zeile workflows after publishing to run them immediately. Confirm that the Homebrew formula and cask pass their install checks and that the signed Arch database lists the new version. These workflows use the permissions of their own repositories.
