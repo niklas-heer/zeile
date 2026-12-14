@@ -123,6 +123,13 @@ impl ConfigManager {
     /// Evaluate the embedded `DEFAULT_CONFIG_MR`. Should that ever fail, the Rust
     /// [`EditorConfig::default`] is used and the error recorded.
     pub fn load_default() -> Self {
+        // The embedded config is pure. A caller always gets a fresh manager,
+        // including separate bindings, path, generation and reload history.
+        static DEFAULT: std::sync::OnceLock<ConfigManager> = std::sync::OnceLock::new();
+        DEFAULT.get_or_init(Self::evaluate_defaults).clone()
+    }
+
+    fn evaluate_defaults() -> Self {
         let (config, preset_keybindings, last_error) = match Self::evaluate(DEFAULT_CONFIG_MR, None)
         {
             Ok((config, preset)) => (config, preset, None),
@@ -322,6 +329,20 @@ impl ConfigManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_defaults_do_not_share_user_state() {
+        let pristine = ConfigManager::load_default();
+        let mut edited = ConfigManager::load_default();
+        edited
+            .config
+            .keybindings
+            .insert("custom".into(), "command".into());
+        edited.path = Some("custom.mr".into());
+        edited.generation += 1;
+        assert_ne!(edited, pristine);
+        assert_eq!(ConfigManager::load_default(), pristine);
+    }
 
     fn config_with_keymap(keymap: &str) -> String {
         format!(

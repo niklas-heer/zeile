@@ -418,6 +418,7 @@ impl Controller {
             .config_path
             .as_deref()
             .map_or_else(ConfigManager::load_default, ConfigManager::load_or_default);
+        zeile_protocol::sources::prepare_builtin_plugins();
         let (lockfile, created) = session::load_lockfile(opts.lockfile_path.as_deref());
         if created && let Some(path) = &opts.lockfile_path {
             if let Some(dir) = path.parent() {

@@ -357,6 +357,40 @@ pub fn plugin_extensions(program: &Arc<Program>) -> Result<crate::Extensions, Pr
     Ok(spec)
 }
 
+/// Prepare the embedded modules once per process. The editor loads all of them
+/// at startup. Only compilation runs concurrently. Approval and initialization
+/// still run in manifest order with the current profile's policy.
+pub fn prepare_builtin_plugins() {
+    static PREPARED: OnceLock<()> = OnceLock::new();
+    PREPARED.get_or_init(|| {
+        let count = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4);
+        if count == 1 {
+            return;
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let compile = || {
+                while let Some((name, _)) =
+                    BUILTIN_PLUGINS.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    // Results, including errors, belong to the normal loading path.
+                    let _ = compile_builtin_plugin(name, false);
+                }
+            };
+            for _ in 1..count {
+                // If a worker cannot start, the calling thread drains the queue.
+                let _ = std::thread::Builder::new()
+                    .name("zeile-compile".into())
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, compile);
+            }
+            compile();
+        });
+    });
+}
+
 /// Compile a built-in plugin by name.
 pub fn compile_builtin_plugin(
     name: &str,
