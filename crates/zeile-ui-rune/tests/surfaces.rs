@@ -588,3 +588,21 @@ fn a_replacement_with_nothing_to_draw_keeps_the_built_in_chrome() {
     assert!(find(&rt, "btn-git").is_some());
     assert!(find(&rt, "restore-status_line").is_none());
 }
+
+#[test]
+fn active_pane_bars_can_be_replaced_and_restored() {
+    let mut h = SimpleHost::new(Workspace::with_text(RUST));
+    h.set_pane_replacement("mine");
+    h.set_surface_items(
+        ["tab", "breadcrumb"]
+            .into_iter()
+            .map(|slot| item("mine", slot, node("go", "Go", "", Some("run")), None))
+            .collect(),
+    );
+    let mut rt = runtime_sized(h, (900., 600.));
+    for (slot, target) in [("tab", "tabs"), ("breadcrumb", "breadcrumb")] {
+        assert!(find(&rt, &format!("replacement-{slot}")).is_some());
+        rt.click(&format!("surface-{slot}-mine-go"));
+        rt.click(&format!("restore-{target}"));
+    }
+}

@@ -25,6 +25,49 @@ fn input(id: &str, key: Key, placeholder: &str) -> UiNode {
     }
 }
 impl Controller {
+    pub(crate) fn preview_chrome(&self, slot: &str) -> Option<&zeile_protocol::PluginView> {
+        let id = self.authoring.workshop.in_place?;
+        if !self.inspector_open()
+            || self.inspector.tab != InspectorTab::Morrow
+            || self.prompt.is_some()
+            || self.quit_confirm.is_some()
+            || self.authoring.workshop.target(id)?.chrome_slot()? != slot
+        {
+            return None;
+        }
+        let key = self.plugin_draft()?;
+        if key.0 != id {
+            return None;
+        }
+        let v = self
+            .authoring
+            .preview(key)
+            .filter(|p| p.key == key && p.render_error.is_none())?
+            .session
+            .view()?;
+        v.surfaces.iter().any(|i| i.slot == slot).then_some(v)
+    }
+    pub(crate) fn preview_chips(&self, slot: &str) -> Vec<zeile_ui_rune::SurfaceItem> {
+        let Some(view) = self.preview_chrome(slot) else {
+            return vec![];
+        };
+        view.surfaces
+            .iter()
+            .filter(|i| i.slot == slot)
+            .take(12)
+            .map(|i| {
+                let mut node = i.node.clone();
+                node.id = format!("sandbox:{}", node.id);
+                node.action = node.action.as_ref().map(super::preview_action);
+                zeile_ui_rune::SurfaceItem {
+                    plugin: super::INSPECTOR.into(),
+                    slot: slot.into(),
+                    node,
+                    line: None,
+                }
+            })
+            .collect()
+    }
     pub(super) fn workshop_header(&self, d: &mut Doc, key: Key) {
         let lab = &self.authoring.workshop;
         let tour = lab.is_tour(key.0);
@@ -66,6 +109,19 @@ impl Controller {
         }
         if let Some(surface) = lab.target(key.0) {
             let label = surface.label();
+            if let Some(slot) = surface.chrome_slot() {
+                if lab.in_place == Some(key.0) {
+                    children.push(d.add(control("back", "Stop in-place preview", true)));
+                } else if self
+                    .authoring
+                    .preview(key)
+                    .filter(|p| p.key == key && p.render_error.is_none())
+                    .and_then(|p| p.session.view())
+                    .is_some_and(|v| v.surfaces.iter().any(|i| i.slot == slot))
+                {
+                    children.push(d.add(control("place", &format!("Try {label} in place"), true)));
+                }
+            }
             if self.config.path().is_some() && self.installed_draft().is_some() {
                 children.push(d.add(button(
                     "workshop-tool",

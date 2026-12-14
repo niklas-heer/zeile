@@ -23,6 +23,7 @@ pub(crate) struct Workshop {
     pub(crate) result: Option<(Snapshot, Result<String, String>)>,
     pub(crate) matches: Vec<(String, String)>,
     pub(crate) expanded: bool,
+    pub(crate) in_place: Option<BufferId>,
     pub(crate) full: Option<Snapshot>,
     pub(crate) layout_target: Option<String>,
 }
@@ -275,6 +276,10 @@ impl Controller {
                     "Restore the checkpoint to try the sample filter",
                 );
             }
+            "place" => {
+                self.authoring.workshop.full = None;
+                self.authoring.workshop.in_place = self.plugin_draft().map(|k| k.0);
+            }
             "try" => {
                 let Some(key) = self.plugin_draft() else {
                     return;
@@ -294,7 +299,10 @@ impl Controller {
                     self.authoring.workshop.full = Some(key);
                 }
             }
-            "back" => self.authoring.workshop.full = None,
+            "back" => {
+                self.authoring.workshop.full = None;
+                self.authoring.workshop.in_place = None;
+            }
             "tools" => {
                 if let Some(surface) = self.authoring.workshop.target(self.ws.active_buffer_id()) {
                     self.choose_tool(surface);

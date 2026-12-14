@@ -309,10 +309,10 @@ pub(crate) fn plugin_source(name: &str) -> String {
 /// The Morrow source of a plugin named `name` that fills the `slot` chrome (`status` or
 /// `toolbar`) in place.
 pub(crate) fn chrome_source(name: &str, slot: &str) -> String {
-    let place = if slot == "toolbar" {
-        "toolbar"
-    } else {
-        "status line"
+    let place = match slot {
+        "status" => "status line",
+        "tab" => "tab strip",
+        other => other,
     };
     CHROME_TEMPLATE
         .replace("{{name}}", name)
@@ -361,7 +361,7 @@ mod tests {
 
     #[test]
     fn the_chrome_templates_compile_and_their_tests_pass() {
-        for slot in ["status", "toolbar"] {
+        for slot in ["status", "toolbar", "tab", "breadcrumb"] {
             let src = chrome_source("my_bar", slot);
             assert!(src.contains(&format!("slot: \"{slot}\"")));
             zeile_protocol::compile_plugin(&src, false).expect("the plugin ABI is complete");

@@ -357,8 +357,18 @@ fn tab_strip(s: &UiState, t: &Theme, pane_id: PaneId, chrome: &ChromeInfo) -> El
         .h_full()
         .clip_x()
         .clip_fade_x_edges(0.0, 18.0);
-    for b in s.host.tabs(pane_id) {
-        tabs = tabs.child(tab(s, t, pane_id, &b, focused, compact));
+    if focused
+        && let Some(plugin) = chrome.tabs_replacement.as_deref()
+        && let Some(items) = crate::surface::replacement_items(s, t, "tab", plugin, 11.0, 20.0)
+    {
+        tabs = tabs
+            .center_y()
+            .child(items)
+            .child(crate::surface::restore_default(t, "tabs", 20.0, plugin));
+    } else {
+        for b in s.host.tabs(pane_id) {
+            tabs = tabs.child(tab(s, t, pane_id, &b, focused, compact));
+        }
     }
     let mut right = row()
         .gap(if compact { 6.0 } else { 8.0 })
@@ -476,6 +486,18 @@ fn breadcrumb(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
         .fill(t.bg)
         .clip_x()
         .clip_fade_x_edges(0.0, 18.0);
+    if focused
+        && let Some(plugin) = chrome.breadcrumb_replacement.as_deref()
+        && let Some(items) =
+            crate::surface::replacement_items(s, t, "breadcrumb", plugin, 11.0, 18.0)
+    {
+        return r.child(items).child(crate::surface::restore_default(
+            t,
+            "breadcrumb",
+            18.0,
+            plugin,
+        ));
+    }
     for (i, (label, icon_name)) in parts.into_iter().enumerate() {
         if i > 0 {
             r = r.child(icons::glyph("chevron-right", 10.0, t.dim));

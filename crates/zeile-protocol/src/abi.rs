@@ -1759,6 +1759,8 @@ pub const REPLACEABLE_SURFACES: &[&str] = &[
     "editing",
     "status_line",
     "toolbar",
+    "tabs",
+    "breadcrumb",
 ];
 
 const fn default_true() -> bool {

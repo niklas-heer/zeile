@@ -7958,10 +7958,10 @@ fn workshop_inspection_finds_generated_ids_and_keeps_native_settings_explicit() 
             .contains("buffer.")
     );
     c.command(UiCommand::InspectElement {
-        target: "tabs".into(),
+        target: "split".into(),
         node: "".into(),
     });
-    assert!(panel_text(&c, "inspector").contains("tabs is native"));
+    assert!(panel_text(&c, "inspector").contains("split is native"));
     assert!(!dir.join("config.mr").exists());
     c.command(UiCommand::InspectElement {
         target: "start".into(),
@@ -7973,6 +7973,8 @@ fn workshop_inspection_finds_generated_ids_and_keeps_native_settings_explicit() 
     for (target, title) in [
         ("status", "my_status_line.mr"),
         ("toolbar", "my_toolbar.mr"),
+        ("tabs", "my_tabs.mr"),
+        ("breadcrumb", "my_breadcrumb.mr"),
     ] {
         c.command(UiCommand::InspectElement {
             target: target.into(),
@@ -7980,6 +7982,23 @@ fn workshop_inspection_finds_generated_ids_and_keeps_native_settings_explicit() 
         });
         assert_eq!(active_title(&c), title);
         assert!(c.authoring.report(c.plugin_draft().unwrap()).unwrap().ok);
+        c.workshop_action("place", "");
+        let slot = if target == "tabs" { "tab" } else { target };
+        let chips = c.preview_chips(slot);
+        let split = chips
+            .iter()
+            .find(|i| i.node.id == "sandbox:split")
+            .expect("preview split");
+        let before = c.ws.panes().count();
+        let action = split.node.action.clone().unwrap();
+        assert_eq!(action.name, "inspector:preview:split");
+        c.command(UiCommand::PluginAction {
+            plugin: split.plugin.clone(),
+            action,
+        });
+        assert_eq!(c.ws.panes().count(), before);
+        c.workshop_action("back", "");
+        assert!(c.preview_chips(slot).is_empty());
     }
 }
 

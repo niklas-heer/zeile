@@ -1,4 +1,8 @@
-# Replace the status line and the toolbar
+# Replace the status line, toolbar, tabs or breadcrumb
+
+Inspect any of the four bars. Choose **Try in place** in the Morrow tab to see your draft where it will run. Click Split to see a proposed split in the Inspector. The sandbox leaves your panes and config alone. Use **Stop preview** or Escape to return.
+
+For the active pane, set `"tabs": "my_tabs"` or `"breadcrumb": "my_breadcrumb"` in `replacements`. Use the `tab` slot for tabs and `breadcrumb` for the breadcrumb. Other panes keep their navigation. A hidden bar stays hidden during a preview.
 
 A Morrow plugin can draw the status line or the toolbar in place of the built-in one. Its items sit where the built-in sections were, and clicking one runs the plugin's action. Zeile keeps the parts you need to stay in control, and one click puts the default back.
 

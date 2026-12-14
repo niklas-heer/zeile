@@ -60,6 +60,7 @@ pub struct SimpleHost {
     surface_items: Vec<SurfaceItem>,
     status_replacement: Option<String>,
     toolbar_replacement: Option<String>,
+    pane_replacement: Option<String>,
 }
 
 impl SimpleHost {
@@ -78,6 +79,9 @@ impl SimpleHost {
     }
 
     /// The plugins drawing the status line and the toolbar in place; bumps the version.
+    pub fn set_pane_replacement(&mut self, plugin: &str) {
+        self.pane_replacement = Some(plugin.into());
+    }
     pub fn set_chrome_replacements(&mut self, status: Option<&str>, toolbar: Option<&str>) {
         self.status_replacement = status.map(str::to_owned);
         self.toolbar_replacement = toolbar.map(str::to_owned);
@@ -671,6 +675,8 @@ impl EditorHost for SimpleHost {
             active_symbol: self.active_symbol.clone(),
             status_replacement: self.status_replacement.clone(),
             toolbar_replacement: self.toolbar_replacement.clone(),
+            tabs_replacement: self.pane_replacement.clone(),
+            breadcrumb_replacement: self.pane_replacement.clone(),
             ..ChromeInfo::default()
         }
     }

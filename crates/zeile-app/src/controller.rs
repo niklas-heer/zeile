@@ -3037,6 +3037,9 @@ impl EditorHost for Controller {
             layout: self.config.config().layout.clone(),
             status_replacement: self.chrome_replacement(crate::replacements::Surface::StatusLine),
             toolbar_replacement: self.chrome_replacement(crate::replacements::Surface::Toolbar),
+            tabs_replacement: self.chrome_replacement(crate::replacements::Surface::Tabs),
+            breadcrumb_replacement: self
+                .chrome_replacement(crate::replacements::Surface::Breadcrumb),
         }
     }
 
@@ -3092,6 +3095,9 @@ impl EditorHost for Controller {
         self.overlay_ui()
     }
 
+    fn preview_chips(&self, slot: &str) -> Vec<zeile_ui_rune::SurfaceItem> {
+        Controller::preview_chips(self, slot)
+    }
     fn surface_items(&self) -> &[zeile_ui_rune::SurfaceItem] {
         &self.extensions.items
     }

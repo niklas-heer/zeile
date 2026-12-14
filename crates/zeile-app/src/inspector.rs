@@ -949,7 +949,10 @@ impl Controller {
         if !self.inspector_open() || key.ctrl || key.super_key {
             return false;
         }
-        if key.key == LogicalKey::Escape && self.authoring.workshop.full.take().is_some() {
+        if key.key == LogicalKey::Escape
+            && (self.authoring.workshop.in_place.take().is_some()
+                || self.authoring.workshop.full.take().is_some())
+        {
             self.refresh_inspector();
             return true;
         }

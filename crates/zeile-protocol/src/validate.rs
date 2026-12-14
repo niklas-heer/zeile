@@ -918,7 +918,7 @@ impl PluginView {
             let node = &item.node;
             let position = match item.slot.as_str() {
                 "inline" | "gutter" => (0..=i32::MAX as i64).contains(&item.line),
-                "status" | "toolbar" | "tab" | "context" => item.line == -1,
+                "status" | "toolbar" | "tab" | "breadcrumb" | "context" => item.line == -1,
                 _ => false,
             };
             if !position {

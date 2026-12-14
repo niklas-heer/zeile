@@ -161,6 +161,10 @@ pub trait EditorHost: std::any::Any {
         &[]
     }
 
+    fn preview_chips(&self, _slot: &str) -> Vec<SurfaceItem> {
+        vec![]
+    }
+
     /// The start page, shown in place of the panes while it is open.
     fn start_page(&self) -> Option<&StartPage> {
         None
@@ -283,12 +287,14 @@ pub struct SurfaceItem {
 impl SurfaceItem {
     pub const STATUS: &'static str = "status";
     pub const TOOLBAR: &'static str = "toolbar";
+    pub const BREADCRUMB: &str = "breadcrumb";
     pub const TAB: &'static str = "tab";
     pub const GUTTER: &'static str = "gutter";
     pub const INLINE: &'static str = "inline";
     pub const CONTEXT: &'static str = "context";
     /// Every slot the UI draws.
-    pub const SLOTS: [&'static str; 6] = [
+    pub const SLOTS: [&'static str; 7] = [
+        Self::BREADCRUMB,
         Self::STATUS,
         Self::TOOLBAR,
         Self::TAB,
@@ -546,6 +552,8 @@ pub struct ChromeInfo {
     /// The approved plugin drawing the command strip in place (`"toolbar"`). The brand
     /// mark, the palette launcher and the inspect toggle stay.
     pub toolbar_replacement: Option<String>,
+    pub tabs_replacement: Option<String>,
+    pub breadcrumb_replacement: Option<String>,
 }
 
 /// One buffer in a pane's tab strip.

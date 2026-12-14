@@ -65,7 +65,12 @@ fn status_sections(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> Vec<El> {
             out.push(status_center(s, t));
             out.push(items);
             out.extend(crate::surface::status_items(s, t, Some(plugin)));
-            out.push(crate::surface::restore_default(t, "status_line", 18.0));
+            out.push(crate::surface::restore_default(
+                t,
+                "status_line",
+                18.0,
+                plugin,
+            ));
             out
         }
         None => {

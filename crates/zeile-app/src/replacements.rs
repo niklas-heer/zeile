@@ -48,6 +48,8 @@ pub(crate) enum Surface {
     StatusLine,
     /// The command strip, drawn in place from the plugin's `toolbar` surface items.
     Toolbar,
+    Tabs,
+    Breadcrumb,
 }
 
 /// How the built-in surface is presented, which decides what a replacement closes on the
@@ -65,7 +67,7 @@ enum Presentation {
 }
 
 impl Surface {
-    pub(crate) const ALL: [Self; 23] = [
+    pub(crate) const ALL: [Self; 25] = [
         Self::StartPage,
         Self::GitWorkbench,
         Self::AgentStudio,
@@ -89,6 +91,8 @@ impl Surface {
         Self::Editing,
         Self::StatusLine,
         Self::Toolbar,
+        Self::Tabs,
+        Self::Breadcrumb,
     ];
 
     /// The key `EditorConfig.replacements` names this surface by.
@@ -117,6 +121,8 @@ impl Surface {
             Self::Editing => "editing",
             Self::StatusLine => "status_line",
             Self::Toolbar => "toolbar",
+            Self::Tabs => "tabs",
+            Self::Breadcrumb => "breadcrumb",
         }
     }
 
@@ -157,6 +163,8 @@ impl Surface {
         match self {
             Self::StatusLine => Some("status"),
             Self::Toolbar => Some("toolbar"),
+            Self::Tabs => Some("tab"),
+            Self::Breadcrumb => Some("breadcrumb"),
             _ => None,
         }
     }
@@ -166,6 +174,7 @@ impl Surface {
         match target {
             "status" | "status_line" => Some(Self::StatusLine),
             "toolbar" => Some(Self::Toolbar),
+            "pane-header" => Some(Self::Tabs),
             _ => None,
         }
     }
@@ -192,7 +201,9 @@ impl Surface {
             | Self::TerminalPanel
             | Self::ForgeReviews
             | Self::Editing => Presentation::Panel,
-            Self::StatusLine | Self::Toolbar => Presentation::Chrome,
+            Self::StatusLine | Self::Toolbar | Self::Tabs | Self::Breadcrumb => {
+                Presentation::Chrome
+            }
         }
     }
 }
@@ -233,6 +244,8 @@ impl Surface {
             Self::Editing => "Editing tools",
             Self::StatusLine => "Status line",
             Self::Toolbar => "Toolbar",
+            Self::Tabs => "Tab strip",
+            Self::Breadcrumb => "Breadcrumb",
         }
     }
 }
@@ -361,10 +374,13 @@ impl Controller {
     /// approval, quit confirmation) is on screen.
     pub(crate) fn chrome_replacement(&self, surface: Surface) -> Option<String> {
         let slot = surface.chrome_slot()?;
-        let plugin = self.replacement_for(surface)?;
         if self.prompt.is_some() || self.quit_confirm.is_some() {
             return None;
         }
+        if self.preview_chrome(slot).is_some() {
+            return Some(crate::inspector::INSPECTOR.into());
+        }
+        let plugin = self.replacement_for(surface)?;
         self.plugins.plugin(&plugin).filter(|p| p.is_runnable())?;
         self.extensions
             .items
@@ -856,6 +872,8 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
         for (region, slot, surface) in [
             ("status", "status", Surface::StatusLine),
             ("toolbar", "toolbar", Surface::Toolbar),
+            ("tabs", "tab", Surface::Tabs),
+            ("breadcrumb", "breadcrumb", Surface::Breadcrumb),
         ] {
             c.inspect_element(region, "status-bar");
             let (draft, _) = c.plugin_draft().expect("a template opens");

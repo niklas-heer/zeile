@@ -274,13 +274,16 @@ pub(crate) fn replacement_items(
     size: f32,
     h: f32,
 ) -> Option<El> {
-    let own: Vec<SurfaceItem> = s
-        .host
-        .surface_items()
-        .iter()
-        .filter(|i| i.plugin == plugin)
-        .cloned()
-        .collect();
+    let own: Vec<SurfaceItem> = if plugin == "inspector" {
+        s.host.preview_chips(slot)
+    } else {
+        s.host
+            .surface_items()
+            .iter()
+            .filter(|i| i.plugin == plugin)
+            .cloned()
+            .collect()
+    };
     let chips: Vec<El> = slot_items(&own, slot, MAX_REPLACEMENT)
         .into_iter()
         .map(|i| chip(t, slot, i, size, h))
@@ -304,8 +307,13 @@ pub(crate) fn replacement_items(
 
 /// The host-owned button that puts the built-in `surface` (`status_line` or `toolbar`)
 /// back. It sits outside the plugin's group, so the plugin cannot hide or restyle it.
-pub(crate) fn restore_default(t: &Theme, surface: &str, h: f32) -> El {
-    let action = zeile_protocol::Action::new(format!("inspector:restore_tool:{surface}"));
+pub(crate) fn restore_default(t: &Theme, surface: &str, h: f32, plugin: &str) -> El {
+    let preview = plugin == "inspector";
+    let action = zeile_protocol::Action::new(if preview {
+        "inspector:workshop:back".to_owned()
+    } else {
+        format!("inspector:restore_tool:{surface}")
+    });
     row()
         .key(format!("restore-{surface}"))
         .h(h)
@@ -314,10 +322,18 @@ pub(crate) fn restore_default(t: &Theme, surface: &str, h: f32) -> El {
         .center_y()
         .shrink_by(0.0)
         .hover_fill(t.raised)
-        .label(format!("Restore the default {}", surface.replace('_', " ")))
-        .help("Plugin replacement · click to restore the default")
+        .label(if preview {
+            "Stop sandbox preview".into()
+        } else {
+            format!("Restore the default {}", surface.replace('_', " "))
+        })
+        .help(if preview {
+            "Sandbox · Stop preview"
+        } else {
+            "Restore the default"
+        })
         .child(
-            text("Default")
+            text(if preview { "Stop preview" } else { "Default" })
                 .font(TextStyle::new(10.5, 600.0))
                 .color(t.muted)
                 .nowrap(),
@@ -336,7 +352,11 @@ pub(crate) fn tab_items(s: &UiState, t: &Theme, pane: PaneId, compact: bool) -> 
         return None;
     }
     let size = if compact { 10.5 } else { 11.0 };
-    let chips = slot_items(s.host.surface_items(), SurfaceItem::TAB, MAX_TAB)
+    let items = others(
+        s.host.surface_items(),
+        s.host.chrome().tabs_replacement.as_deref(),
+    );
+    let chips = slot_items(&items, SurfaceItem::TAB, MAX_TAB)
         .into_iter()
         .map(|i| {
             chip(

@@ -201,7 +201,7 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
                 .justify_end()
                 .children(crate::surface::toolbar_items(s, t, compact, Some(plugin)))
                 .child(crate::inspect::toolbar_toggle(s, t, compact))
-                .child(crate::surface::restore_default(t, "toolbar", h)),
+                .child(crate::surface::restore_default(t, "toolbar", h, plugin)),
         ),
         None => (left, right),
     };
