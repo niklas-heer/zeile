@@ -297,6 +297,7 @@ pub struct Controller {
     pub(crate) sidebar_plugin: Option<String>,
     pub(crate) sidebar: Vec<SidebarPanel>,
     pub(crate) overlay: Option<OverlayState>,
+    pub(crate) gallery_job: Option<crate::gallery::GalleryJob>,
     pub(crate) last_env_launch: Option<EnvLaunchRecord>,
     pub(crate) prompt: Option<PromptState>,
     conflict: Option<(BufferId, ConflictBanner)>,
@@ -480,6 +481,7 @@ impl Controller {
             sidebar_plugin: None,
             sidebar: Vec::new(),
             overlay: None,
+            gallery_job: None,
             last_env_launch: None,
             prompt: None,
             conflict: None,
@@ -3183,6 +3185,7 @@ impl EditorHost for Controller {
     fn poll(&mut self, now_secs: f64) -> bool {
         let before = self.version;
         self.process_replies();
+        self.poll_gallery();
         self.poll_file_preview();
         self.poll_git_workbench();
         self.poll_forge();
@@ -3340,9 +3343,13 @@ impl EditorHost for Controller {
             UiCommand::OpenBufferPicker => self.open_buffer_picker(),
             UiCommand::OpenThemePicker => self.open_theme_picker(),
             UiCommand::OpenKeymapPicker => self.open_keymap_picker(),
+            UiCommand::BrowseEnvironments => self.browse_gallery(),
             UiCommand::OpenEnvironments => self.open_environments(),
             UiCommand::EnvironmentSelect(i) => self.select_environment(i),
-            UiCommand::EnvironmentLaunch(i) => self.launch_environment(i),
+            UiCommand::EnvironmentLaunch(i) => self.choose_environment_button(Some(i), None),
+            UiCommand::InstallGalleryProfile(name) => {
+                self.choose_environment_button(None, Some(&name))
+            }
             UiCommand::EnvironmentImportLaunch => self.environment_import_confirm(true),
             UiCommand::EnvironmentImportSave => self.environment_import_confirm(false),
             UiCommand::EnvironmentImportOpenRaw => self.environment_import_open_raw(),

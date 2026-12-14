@@ -18,6 +18,14 @@ You can also browse and launch environments from inside Zeile:
 
 The chooser lists the five built-in presets followed by your saved profiles. Moving through the list previews each environment's theme, keymap, layout and statically proved plugin permissions without running any plugin code. Press `Enter` or click **Launch in isolated window** to open the selected environment in a separate window while leaving your own config untouched.
 
+## Install a gallery profile
+
+Open `:env` and press `g` or click **Gallery**. Select **Review desk** to see a layout with two panels. **Field notes** includes a line counter. Check the permissions beside its name, then click **Install profile**. If the name is taken, choose a new one. Open `:env` again to launch your saved copy in its own window. Zeile asks before a new plugin can use its permissions.
+
+Zeile contacts GitHub only when you open the gallery. It checks the profiles from [the project catalog](../presets/gallery.json) in the background. **Bundled copy** means the network request or validation failed, or you are offline. In both cases Zeile installs the exact copy you reviewed. Installing a profile leaves your default setup alone.
+
+To contribute, export your profile with `zeile env export` and add the resulting object to `presets/gallery.json` in a pull request. Pick a unique name. The catalog holds up to 16 profiles and 2 MiB of JSON. All sources must fit the same rules as local imports.
+
 ## Example environments
 
 | Name | Keymap | Theme | What it is for |

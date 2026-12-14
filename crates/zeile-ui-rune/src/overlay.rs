@@ -1083,7 +1083,8 @@ fn environment_chooser(t: &Theme, p: &EnvironmentChooserOverlay, window_w: f32) 
     };
     let selected = p.selected.min(p.rows.len().saturating_sub(1));
     let selected_row = p.rows.get(selected);
-    let can_launch = selected_row.is_some_and(|r| r.preview.error.is_none());
+    let gallery = selected_row.is_some_and(|r| r.preview.origin == "gallery");
+    let can_launch = !p.gallery_pending && selected_row.is_some_and(|r| r.preview.error.is_none());
 
     let header = row()
         .w_full()
@@ -1101,10 +1102,14 @@ fn environment_chooser(t: &Theme, p: &EnvironmentChooserOverlay, window_w: f32) 
         .children((!p.status.is_empty()).then(|| env_badge(t, &p.status, t.muted)))
         .child(el().grow(1.0).min_w(0.0))
         .child(
-            text("↑↓ preview · ⏎ launch isolated · esc close")
-                .font(TextStyle::new(10.5, 450.0))
-                .color(t.dim)
-                .nowrap(),
+            text(if wide {
+                "↑↓ preview · Enter choose · Esc close"
+            } else {
+                ""
+            })
+            .font(TextStyle::new(10.5, 450.0))
+            .color(t.dim)
+            .nowrap(),
         )
         .child(
             el().key("environment-chooser-close")
@@ -1217,9 +1222,22 @@ fn environment_chooser(t: &Theme, p: &EnvironmentChooserOverlay, window_w: f32) 
         modal_button(
             t,
             "environment-launch",
-            "Launch in isolated window  ⏎",
+            if gallery {
+                if selected_row.is_some_and(|r| r.has_profile) {
+                    "Save as…"
+                } else {
+                    "Install profile  ⏎"
+                }
+            } else if wide {
+                "Launch in isolated window  ⏎"
+            } else {
+                "Launch isolated"
+            },
             Some(t.success),
-            UiCommand::EnvironmentLaunch(selected),
+            match selected_row {
+                Some(r) if gallery => UiCommand::InstallGalleryProfile(r.name.clone()),
+                _ => UiCommand::EnvironmentLaunch(selected),
+            },
         )
     } else {
         el().key("environment-launch")
@@ -1229,9 +1247,13 @@ fn environment_chooser(t: &Theme, p: &EnvironmentChooserOverlay, window_w: f32) 
             .fill(t.raised)
             .border(1.0, t.hairline)
             .child(
-                text("Launch in isolated window")
-                    .font(TextStyle::new(12.5, 600.0))
-                    .color(t.dim),
+                text(if p.gallery_pending {
+                    "Checking…"
+                } else {
+                    "Launch in isolated window"
+                })
+                .font(TextStyle::new(12.5, 600.0))
+                .color(t.dim),
             )
     };
 
@@ -1243,19 +1265,23 @@ fn environment_chooser(t: &Theme, p: &EnvironmentChooserOverlay, window_w: f32) 
         .center_y()
         .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
         .child(
-            text("Opens an isolated window. Your own config stays untouched.")
-                .grow(1.0)
-                .min_w(0.0)
-                .font(TextStyle::new(11.0, 450.0))
-                .color(t.dim)
-                .wrap(),
+            text(if gallery {
+                "Review permissions above. Installing only saves a profile."
+            } else {
+                "Your own config stays untouched."
+            })
+            .grow(1.0)
+            .min_w(0.0)
+            .font(TextStyle::new(11.0, 450.0))
+            .color(t.dim)
+            .wrap(),
         )
         .child(modal_button(
             t,
-            "environment-cancel",
-            "Cancel",
+            "environment-gallery",
+            if gallery { "Presets  G" } else { "Gallery  G" },
             None,
-            UiCommand::OverlayClose,
+            UiCommand::BrowseEnvironments,
         ))
         .child(launch_btn);
 

@@ -97,6 +97,7 @@ fn environment_chooser_renders_presets_saved_profile_and_dispatches_select_and_l
     ];
     let overlay = UiOverlay::EnvironmentChooser(EnvironmentChooserOverlay {
         rows,
+        gallery_pending: false,
         selected: 0,
         status: "5 presets · 1 saved".into(),
     });
@@ -112,6 +113,23 @@ fn environment_chooser_renders_presets_saved_profile_and_dispatches_select_and_l
         assert!(shown.iter().any(|t| t == "pulse"), "{shown:?}");
     }
 
+    let UiOverlay::EnvironmentChooser(mut chooser) = overlay.clone() else {
+        unreachable!()
+    };
+    chooser.gallery_pending = true;
+    let mut rt = runtime_with_overlay(
+        (1100.0, 720.0),
+        UiOverlay::EnvironmentChooser(chooser.clone()),
+    );
+    rt.click("environment-launch");
+    assert!(commands(&rt).is_empty());
+    chooser.gallery_pending = false;
+    chooser.rows[0].preview.origin = "gallery".into();
+    let expected = UiCommand::InstallGalleryProfile(chooser.rows[0].name.clone());
+    let mut rt = runtime_with_overlay((1100.0, 720.0), UiOverlay::EnvironmentChooser(chooser));
+    rt.click("environment-launch");
+    assert!(commands(&rt).contains(&expected));
+
     let mut rt = runtime_with_overlay((1100.0, 720.0), overlay);
     rt.click("environment-row-1");
     rt.frame(1.0 / 60.0);
@@ -122,6 +140,9 @@ fn environment_chooser_renders_presets_saved_profile_and_dispatches_select_and_l
         "preview updates to selected environment"
     );
 
+    rt.click("environment-gallery");
+    rt.frame(1. / 60.);
+    assert!(commands(&rt).contains(&UiCommand::BrowseEnvironments));
     rt.click("environment-launch");
     rt.frame(1.0 / 60.0);
     assert!(commands(&rt).contains(&UiCommand::EnvironmentLaunch(1)));

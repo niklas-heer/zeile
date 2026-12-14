@@ -352,10 +352,12 @@ pub enum UiCommand {
     OpenKeymapPicker,
     /// The native environments chooser (presets + saved profiles).
     OpenEnvironments,
+    BrowseEnvironments,
     /// Select row `index` in the environments chooser to preview its permissions.
     EnvironmentSelect(usize),
     /// Launch row `index` of the environments chooser in an isolated window.
     EnvironmentLaunch(usize),
+    InstallGalleryProfile(String),
     /// Import the previewed `.zeile-env.json` bundle as an isolated profile and launch it.
     EnvironmentImportLaunch,
     /// Import the previewed `.zeile-env.json` bundle as a saved profile without launching.
@@ -882,6 +884,7 @@ pub struct EnvironmentRow {
 /// The native environments chooser overlay: presets and saved profiles with live preview.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnvironmentChooserOverlay {
+    pub gallery_pending: bool,
     pub rows: Vec<EnvironmentRow>,
     pub selected: usize,
     pub status: String,

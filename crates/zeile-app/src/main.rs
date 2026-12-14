@@ -13,6 +13,7 @@ mod controller;
 mod convert;
 mod environments;
 mod extensions;
+mod gallery;
 mod git_workbench;
 mod inspector;
 mod languages;

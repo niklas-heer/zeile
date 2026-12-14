@@ -1,0 +1,23 @@
+[
+  {
+    "format": "zeile-environment",
+    "version": 1,
+    "name": "review-desk",
+    "title": "Review desk",
+    "description": "Read a change with the outline beside it and diagnostics underneath. Helix keys and Tokyo Night.",
+    "files": {
+      "config.mr": "import editor\n\npub pure fn config() -> editor.EditorConfig {\n    editor.EditorConfig(\n        keymap: \"helix\", theme: \"tokyo-night\",\n        plugins: [\"outline\", \"diagnostics\", \"git_status\", \"buffers\"],\n        layout: editor.EditorLayout(\n            panels: [\"outline\": editor.SidebarSide::Left, \"diagnostics\": editor.SidebarSide::Bottom],\n            sidebar_width: 255, sidebar_height: 148,\n        ),\n    )\n}\n"
+    }
+  },
+  {
+    "format": "zeile-environment",
+    "version": 1,
+    "name": "field-notes",
+    "title": "Field notes",
+    "description": "A light writing desk with a live line count in the status bar and room for a floating outline.",
+    "files": {
+      "config.mr": "import editor\n\npub pure fn config() -> editor.EditorConfig {\n    editor.EditorConfig(\n        theme: \"zeile-light\", font_size: 16,\n        plugins: [\"outline\", \"buffers\", \"line_count\"],\n        layout: editor.EditorLayout(\n            toolbar: editor.BarPosition::Hidden,\n            panels: [\"outline\": editor.SidebarSide::Floating],\n        ),\n    )\n}\n",
+      "plugins/line_count.mr": "import editor\n\npub pure fn extensions() -> editor.Extensions { editor.Extensions(live: true) }\npub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }\npub pure fn update(st: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { st }\npub fn view(st: editor.StateEnvelope) -> editor.PluginView uses [editor.line_count] {\n    let count = editor.line_count().to_string() + \" lines\"\n    editor.PluginView(title: \"Line count\", surfaces: [\n        editor.Surface(slot: \"status\", node: editor.UiNode(id: \"count\", kind: editor.NodeKind::Text, text: count))\n    ])\n}\n"
+    }
+  }
+]

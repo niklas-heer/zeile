@@ -1137,6 +1137,7 @@ pub(crate) fn is_bundle_path(path: &Path) -> bool {
 pub(crate) enum ChooserTarget {
     Example(&'static str),
     Profile(String),
+    Gallery(Box<EnvironmentBundle>),
 }
 
 /// Result of preparing an isolated profile for launch or import.
@@ -1347,6 +1348,7 @@ pub(crate) fn prepare_launch_target(
             Source::Example(ex)
         }
         ChooserTarget::Profile(name) => Source::Profile(name.clone()),
+        ChooserTarget::Gallery(_) => return Err("Use the gallery install action first".into()),
     };
     let (name, created) = ensure_profile(paths, &source)?;
     let dir = paths.profile_dir(&name);
@@ -2485,6 +2487,50 @@ mod tests {
         opts.lockfile_path = Some(config_dir.join("capabilities.json"));
         let c = crate::controller::Controller::new(opts);
         (dir, config_file, c)
+    }
+
+    #[test]
+    fn gallery_inspects_before_install_and_never_grants_new_permissions() {
+        use zeile_ui_rune::{EditorHost, UiCommand, UiOverlay};
+        let (_dir, file, mut c) = controller_with_config("ui-env-gallery");
+        let before = std::fs::read(&file).unwrap();
+        let paths = EnvPaths::from_controller(&c.opts).unwrap();
+        c.command(UiCommand::OpenEnvironments);
+        c.handle_key(zeile_core::KeyInput::char('g'));
+        let Some(UiOverlay::EnvironmentChooser(ui)) = c.overlay() else {
+            panic!("gallery")
+        };
+        let i = ui
+            .rows
+            .iter()
+            .position(|r| r.name == "field-notes")
+            .unwrap();
+        assert_eq!(ui.rows[i].preview.plugins[0].name, "line_count");
+        assert!(!ui.rows[i].preview.plugins[0].capabilities.is_empty());
+        let target = paths.profile_dir("field-notes");
+        assert!(!target.exists());
+        c.command(UiCommand::EnvironmentSelect(i));
+        c.command(UiCommand::EnvironmentLaunch(i));
+        c.command(UiCommand::InstallGalleryProfile("review-desk".into()));
+        assert!(!target.exists());
+        c.command(UiCommand::InstallGalleryProfile("field-notes".into()));
+        assert!(target.join("config/plugins/line_count.mr").is_file());
+        assert!(!target.join("config/capabilities.json").exists());
+        assert_eq!(before, std::fs::read(&file).unwrap());
+        assert!(c.last_env_launch.is_none());
+        c.command(UiCommand::OpenEnvironments);
+        c.command(UiCommand::BrowseEnvironments);
+        c.command(UiCommand::EnvironmentSelect(i));
+        c.command(UiCommand::InstallGalleryProfile("field-notes".into()));
+        assert!(matches!(c.overlay(),Some(UiOverlay::EnvironmentImport(p)) if p.name_exists));
+        c.command(UiCommand::EnvironmentImportOpenRaw);
+        assert!(
+            c.ws.active_document()
+                .unwrap()
+                .text()
+                .to_string()
+                .contains("plugins/line_count.mr")
+        );
     }
 
     #[test]

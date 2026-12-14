@@ -832,6 +832,7 @@ impl EditorHost for SimpleHost {
                 }
             }
             UiCommand::EnvironmentLaunch(_)
+            | UiCommand::InstallGalleryProfile(_)
             | UiCommand::EnvironmentImportLaunch
             | UiCommand::EnvironmentImportSave
             | UiCommand::EnvironmentImportOpenRaw => self.overlay = None,

@@ -244,7 +244,7 @@ enum OverlayData {
     Environments(Vec<crate::environments::ChooserTarget>),
     /// Confirmation screen for an opened local `.zeile-env.json` bundle.
     EnvironmentImport {
-        path: PathBuf,
+        path: Option<PathBuf>,
         bundle: Option<crate::environments::EnvironmentBundle>,
     },
 }
@@ -952,6 +952,10 @@ impl Controller {
                 return Some(true);
             }
             OverlayData::Environments(targets) => {
+                if key.printable_char() == Some('g') {
+                    self.browse_gallery();
+                    return Some(true);
+                }
                 let count = targets.len();
                 let digit = key
                     .printable_char()
@@ -2248,6 +2252,7 @@ impl Controller {
         let (rows, targets, status) = crate::environments::chooser_entries(paths.as_ref());
         self.set_overlay(OverlayState::new(
             UiOverlay::EnvironmentChooser(EnvironmentChooserOverlay {
+                gallery_pending: false,
                 rows,
                 selected: 0,
                 status,
@@ -2256,7 +2261,70 @@ impl Controller {
         ));
     }
 
-    /// Moves the selection inside the environments chooser to preview another environment.
+    /// Fetch only on request. Reuse an in-flight check if the chooser reopened.
+    pub(crate) fn browse_gallery(&mut self) {
+        let Some(state) = self.overlay.as_mut() else {
+            return;
+        };
+        let UiOverlay::EnvironmentChooser(ui) = &mut state.ui else {
+            return;
+        };
+        if ui
+            .rows
+            .first()
+            .is_some_and(|r| r.preview.origin == "gallery")
+        {
+            self.open_environments();
+            return;
+        }
+        let online = self.opts.system && !self.offline;
+        if self.gallery_job.is_none() {
+            match crate::gallery::GalleryJob::start(online, self.waker.clone()) {
+                Ok(job) => self.gallery_job = Some(job),
+                Err(e) => return self.status(Severity::Error, e),
+            }
+        }
+        ui.gallery_pending = true;
+        ui.status = "Checking gallery…".into();
+        self.poll_gallery();
+        self.bump();
+    }
+
+    pub(crate) fn poll_gallery(&mut self) {
+        let Some(reply) = self.gallery_job.as_ref().and_then(|job| job.poll()) else {
+            return;
+        };
+        self.gallery_job = None;
+        let Some(state) = self.overlay.as_mut() else {
+            return;
+        };
+        let UiOverlay::EnvironmentChooser(ui) = &mut state.ui else {
+            return;
+        };
+        if !std::mem::take(&mut ui.gallery_pending) {
+            return;
+        }
+        match reply {
+            Ok((entries, origin)) => {
+                let paths = crate::environments::EnvPaths::from_controller(&self.opts);
+                let (mut rows, targets): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
+                for row in &mut rows {
+                    row.has_profile =
+                        crate::environments::profile_exists(paths.as_ref(), &row.name);
+                    if row.has_profile {
+                        row.badge = "Already saved".into();
+                    }
+                }
+                ui.rows = rows;
+                ui.selected = 0;
+                ui.status = origin.into();
+                state.data = OverlayData::Environments(targets);
+            }
+            Err(e) => ui.status = e,
+        }
+        self.bump();
+    }
+
     pub(crate) fn select_environment(&mut self, index: usize) {
         if let Some(state) = self.overlay.as_mut()
             && matches!(state.data, OverlayData::Environments(_))
@@ -2266,9 +2334,35 @@ impl Controller {
         }
     }
 
+    // A delayed click on Launch must never install a profile that replaced that row.
+    pub(crate) fn choose_environment_button(
+        &mut self,
+        launch: Option<usize>,
+        install: Option<&str>,
+    ) {
+        let Some(UiOverlay::EnvironmentChooser(ui)) = self.overlay_ui() else {
+            return;
+        };
+        let Some(row) = ui.rows.get(ui.selected) else {
+            return;
+        };
+        let current = if row.preview.origin == "gallery" {
+            install == Some(row.name.as_str())
+        } else {
+            launch == Some(ui.selected)
+        };
+        if current {
+            self.launch_environment(ui.selected);
+        }
+    }
+
     /// Launches row `index` of the environments chooser in an isolated window without
     /// modifying the user's own configuration.
     pub(crate) fn launch_environment(&mut self, index: usize) {
+        if matches!(self.overlay_ui(),Some(UiOverlay::EnvironmentChooser(ui)) if ui.gallery_pending)
+        {
+            return;
+        }
         let target = match self.overlay.as_ref().map(|s| &s.data) {
             Some(OverlayData::Environments(targets)) => targets.get(index).cloned(),
             _ => None,
@@ -2283,6 +2377,34 @@ impl Controller {
             );
             return;
         };
+        if let crate::environments::ChooserTarget::Gallery(bundle) = target {
+            let Some(UiOverlay::EnvironmentChooser(ui)) = self.overlay_ui() else {
+                return;
+            };
+            let Some(row) = ui.rows.get(index).filter(|r| {
+                r.name == bundle.name && r.preview.error.is_none() && ui.selected == index
+            }) else {
+                return;
+            };
+            let exists = crate::environments::profile_exists(Some(&paths), &bundle.name);
+            self.set_overlay(OverlayState::new(
+                UiOverlay::EnvironmentImport(EnvironmentImportOverlay {
+                    source_path: format!("Zeile gallery · {}", ui.status),
+                    profile_name: bundle.name.clone(),
+                    name_exists: exists,
+                    preview: Some(Box::new(row.preview.clone())),
+                    ..Default::default()
+                }),
+                OverlayData::EnvironmentImport {
+                    path: None,
+                    bundle: Some(*bundle),
+                },
+            ));
+            if !exists {
+                self.environment_import_confirm(false);
+            }
+            return;
+        }
         match crate::environments::prepare_launch_target(&paths, &target).and_then(|prepared| {
             let spawned = crate::environments::spawn_isolated_window(
                 &prepared,
@@ -2331,7 +2453,7 @@ impl Controller {
                         preview: Some(Box::new(preview)),
                     }),
                     OverlayData::EnvironmentImport {
-                        path,
+                        path: Some(path),
                         bundle: Some(bundle),
                     },
                 ));
@@ -2346,7 +2468,10 @@ impl Controller {
                         error: Some(err),
                         preview: None,
                     }),
-                    OverlayData::EnvironmentImport { path, bundle: None },
+                    OverlayData::EnvironmentImport {
+                        path: Some(path),
+                        bundle: None,
+                    },
                 ));
             }
         }
@@ -2460,7 +2585,25 @@ impl Controller {
     pub(crate) fn environment_import_open_raw(&mut self) {
         let path = match self.overlay.take() {
             Some(OverlayState {
-                data: OverlayData::EnvironmentImport { path, .. },
+                data:
+                    OverlayData::EnvironmentImport {
+                        path: None,
+                        bundle: Some(bundle),
+                    },
+                ..
+            }) => {
+                self.open_scratch(
+                    "gallery.zeile-env.json",
+                    &bundle.to_json(),
+                    LanguageId::Json,
+                );
+                return;
+            }
+            Some(OverlayState {
+                data:
+                    OverlayData::EnvironmentImport {
+                        path: Some(path), ..
+                    },
                 ..
             }) => path,
             other => {
