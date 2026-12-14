@@ -77,6 +77,40 @@ fn call(module: &CompiledModule, export: &str, args: &[HostValue]) -> HostValue 
         .value
 }
 
+#[test]
+fn recursive_panels_flatten_before_the_host_boundary() {
+    let source = r#"
+import editor
+
+pub pure fn nested() -> editor.PluginView {
+    let mut branch = editor.UiTree(node: editor.UiNode(id: "deep", kind: editor.NodeKind::Text))
+    for i in 0..22 {
+        branch = editor.UiTree(node: editor.UiNode(id: "group" + i.to_string(),
+            kind: editor.NodeKind::Col, children: [999]), children: [branch])
+    }
+    let close = editor.UiTree(node: editor.UiNode(id: "close", kind: editor.NodeKind::Button))
+    let body = editor.UiTree(node: editor.UiNode(id: "body", kind: editor.NodeKind::Section),
+        children: [branch, close])
+    let help = editor.UiTree(node: editor.UiNode(id: "help", kind: editor.NodeKind::Text))
+    editor.PluginView(title: "Tree", panel: editor.tree_panel("canvas", [body, help]))
+}
+"#;
+    let module = compile_module(source, false).unwrap();
+    let panel = decode_view(&call(&module, "nested", &[])).unwrap().panel;
+    assert_eq!(panel.nodes.len(), 26);
+    assert_eq!(panel.roots, [0, 1]);
+    assert_eq!(panel.nodes[1].id, "help");
+    assert_eq!(panel.nodes[0].children, [2, 3]);
+    assert_eq!(panel.nodes[3].id, "close");
+    let mut i = 2;
+    for depth in (0..22).rev() {
+        assert_eq!(panel.nodes[i].id, format!("group{depth}"));
+        i = panel.nodes[i].children[0];
+    }
+    assert_eq!(panel.nodes[i].id, "deep");
+    assert!(panel.nodes[i].children.is_empty());
+}
+
 fn sample_view() -> PluginView {
     let header = UiNode {
         text: "Git".to_owned(),

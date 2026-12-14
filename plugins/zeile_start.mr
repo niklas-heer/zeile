@@ -13,17 +13,17 @@ pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.Stat
 
 // Reorder sections in view, change the text or pick a different first action.
 const HEADLINE = "Change the editor itself in one line."
-const FAVORITES: List<String> = ["zeile-dark", "zeile-light", "tokyo-night"]
+const FAVORITES = ["zeile-dark", "zeile-light", "tokyo-night"]
 
-pure fn shortcut(id: String, label: String, icon: String, hint: String) -> editor.Component {
-    editor.leaf(editor.UiNode(id: id, kind: editor.NodeKind::Button, text: label,
+pure fn shortcut(id: String, label: String, icon: String, hint: String) -> editor.UiTree {
+    editor.UiTree(node: editor.UiNode(id: id, kind: editor.NodeKind::Button, text: label,
         icon: icon, detail: hint, action: Some(editor.Action(name: id))))
 }
 
-pure fn welcome() -> editor.Component {
-    editor.group(editor.UiNode(id: "welcome", kind: editor.NodeKind::Header,
+pure fn welcome() -> editor.UiTree {
+    editor.UiTree(node: editor.UiNode(id: "welcome", kind: editor.NodeKind::Header,
         text: HEADLINE,
-        detail: "Show only unsaved files in the buffer switcher. Try it on four sample files, then keep your version if you like."), [
+        detail: "Show only unsaved files in the buffer switcher. Try it on four sample files, then keep your version if you like."), children: [
         shortcut("workshop", "Make Zeile yours", "sparkles", "Edit a copy of the Morrow buffer switcher and try it on sample files."),
         shortcut("tour", "Live Notes", "book-open", "Edit a Rust function and watch it update in a Markdown note. Both files stay in memory."),
         shortcut("open", "Open File", "file", "Open a file from this workspace"),
@@ -32,7 +32,7 @@ pure fn welcome() -> editor.Component {
     ])
 }
 
-pure fn choice(kind: String, item: editor.AppearanceChoice) -> editor.Component {
+pure fn choice(kind: String, item: editor.AppearanceChoice) -> editor.UiTree {
     // The full descriptions live in the picker. Keep each card to one line.
     let hint = if kind == "keymap" {
         match item.id {
@@ -45,7 +45,7 @@ pure fn choice(kind: String, item: editor.AppearanceChoice) -> editor.Component 
             _ => item.detail,
         }
     } else { item.detail }
-    editor.leaf(editor.UiNode(id: kind + "." + item.id, kind: editor.NodeKind::ListItem,
+    editor.UiTree(node: editor.UiNode(id: kind + "." + item.id, kind: editor.NodeKind::ListItem,
         text: item.label, detail: hint, active: item.active,
         action: Some(editor.Action(name: kind, text_arg: item.id))))
 }
@@ -53,7 +53,7 @@ pure fn choice(kind: String, item: editor.AppearanceChoice) -> editor.Component 
 pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.appearance]
     ensures !result.title.is_empty()
 {
-    let mut homes: List<editor.Component> = []
+    let mut homes: List<editor.UiTree> = []
     let keys = editor.appearance("keymap")
     for id in ["helix", "neovim", "doom", "emacs", "vscode", "zed"] {
         for item in keys {
@@ -61,7 +61,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.appea
         }
     }
     let available = editor.appearance("theme")
-    let mut colors: List<editor.Component> = []
+    let mut colors: List<editor.UiTree> = []
     for id in FAVORITES {
         for item in available {
             if item.id == id { colors.push(choice("theme", item)) }
@@ -69,13 +69,13 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.appea
     }
     editor.PluginView(title: "Start Page", mode_name: "zeile.start",
         lines: [editor.GenLine(text: HEADLINE)],
-        panel: editor.panel("canvas", [
+        panel: editor.tree_panel("canvas", [
             welcome(),
-            editor.group(editor.UiNode(id: "keymaps", kind: editor.NodeKind::Section,
-                text: "Keymap", detail: "Switch anytime"), homes),
-            editor.group(editor.UiNode(id: "themes", kind: editor.NodeKind::Section,
-                text: "Theme", detail: "Live preview"), colors),
-            editor.section("recent", "Recent projects", []),
+            editor.UiTree(node: editor.UiNode(id: "keymaps", kind: editor.NodeKind::Section,
+                text: "Keymap", detail: "Switch anytime"), children: homes),
+            editor.UiTree(node: editor.UiNode(id: "themes", kind: editor.NodeKind::Section,
+                text: "Theme", detail: "Live preview"), children: colors),
+            editor.UiTree(node: editor.UiNode(id: "recent", kind: editor.NodeKind::Section, text: "Recent projects")),
         ]))
 }
 

@@ -1678,6 +1678,31 @@ pub pure fn panel(layout: String, parts: List<Component>) -> UiDocument {
     UiDocument(..assemble(0, parts), layout)
 }
 
+/// A widget with nested children. tree_panel assigns the child indices itself.
+pub record UiTree {
+    node: UiNode,
+    children: List<UiTree> = [],
+}
+
+/// Flatten in breadth-first order. Each widget enters the queue once, and only
+/// the flat document crosses the host boundary, even for deeply nested panels.
+pub pure fn tree_panel(layout: String, trees: List<UiTree>) -> UiDocument {
+    let mut roots: List<Int> = []
+    for i in 0..trees.len() { roots.push(i) }
+    let mut queue = trees
+    let mut nodes: List<UiNode> = []
+    while nodes.len() < queue.len() {
+        let tree = queue[nodes.len()]
+        let mut ids: List<Int> = []
+        for child in tree.children {
+            ids.push(queue.len())
+            queue.push(child)
+        }
+        nodes.push(UiNode(..tree.node, children: ids))
+    }
+    UiDocument(roots, nodes, layout)
+}
+
 /// A flat list such as a picker needs no nesting or explicit root indices.
 pub pure fn list_panel(layout: String, nodes: List<UiNode>) -> UiDocument {
     let mut roots: List<Int> = []

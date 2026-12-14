@@ -70,7 +70,7 @@ Run `:plugin-mode editing` to use these keys. Press `Space i e` or run `:panel e
 | `u`, `l`, `t` | Uppercase, lowercase or toggle case |
 | `s` | Sort selected lines and remove duplicates within each block |
 
-The editing plugin uses Morrow 1.2.0. Try `"Straße".to_uppercase()` to get `STRASSE`. Lowercase uses word context, so `"ΟΣ".to_lowercase()` gives `ος`. Toggle treats each character separately, so `"ΟΣ".toggle_case()` gives `οσ`.
+Try `"Straße".to_uppercase()` to get `STRASSE`. Lowercase uses word context, so `"ΟΣ".to_lowercase()` gives `ος`. Toggle treats each character separately, so `"ΟΣ".toggle_case()` gives `οσ`.
 
 Zeile keeps each selection around its result, even if its byte length changes. Use undo to recover the original spelling, since toggling twice can turn `ß` into `ss`. Case commands accept up to 32 KiB of selected text.
 
@@ -205,7 +205,25 @@ pure fn navigation() -> editor.UiDocument {
 
 Wrap a single widget in `editor.leaf(node)`. Use `editor.group(parent, children)` for a grid, table or tabs. For a picker, pass a list of rows to `editor.list_panel("picker", rows)`. Give each widget a unique ID and keep it stable between renders.
 
-Morrow rejects recursive records such as a component with `children: List<Component>` (E0110). Each [component](../plugins/editor.mr) stores a flat list of nodes instead. The helpers adjust child indices when you combine components. You can still build a flat document yourself, as in 0.9.0.
+### Build a tree of widgets
+
+The development build embeds Morrow 1.3.0. You can give each `editor.UiTree` a widget and a list of child trees. The [Start Page](../plugins/zeile_start.mr) uses this pattern to group its shortcuts and theme choices.
+
+```morrow
+pure fn shortcuts() -> editor.UiDocument {
+    let open = editor.UiTree(node: editor.UiNode(
+        id: "open", kind: editor.NodeKind::Button, text: "Open file",
+        action: Some(editor.Action(name: "open")),
+    ))
+    let files = editor.UiTree(
+        node: editor.UiNode(id: "files", kind: editor.NodeKind::Section, text: "Files"),
+        children: [open],
+    )
+    editor.tree_panel("sidebar", [files])
+}
+```
+
+Return `shortcuts()` in your view’s `panel` field and handle the `open` action in `update`. Put children on the tree. `tree_panel` assigns the widget indices, so it replaces any `UiNode.children` you set by hand. It sends Zeile the same flat document as `editor.panel`. Both support up to 32 levels. Keep using `editor.panel` if your plugin also targets Zeile 1.0.0.
 
 ## Build native controls and edit safely
 

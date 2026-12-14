@@ -19,10 +19,16 @@ The public interface is the Morrow source in [editor.mr](../plugins/editor.mr). 
 - Zeile 1.0 reads version 1 [plugin bundles](sharing.md), [environment bundles](environments.md) and sessions. Older builds can lack the functions a newer bundle uses. Tell recipients which version you tested.
 - Permission checks and resource limits still apply. A change to a limit or a validation rule can require an update to your plugin. Zeile keeps approval prompts, the command palette and recovery controls under native control.
 
+## Moving to the development build
+
+The development build embeds Morrow 1.3.0. Restart Zeile to rebuild its in-memory plugin cache from source. Keep your approval file. Zeile checks the host functions each plugin reaches when it loads.
+
+Use the matching [editor interface](../plugins/editor.mr) when you check plugins outside Zeile. Older Morrow compilers reject its recursive `UiTree` record. To support Zeile 1.0.0 too, test your plugin with that binary and its own interface before sharing it.
+
 ## Recover a setup
 
 If you replaced the toolbar or status line, choose **Default** on the bar. For other replacements, open **Customize tools** and choose the built-in version. After a `zeile env switch`, close Zeile and run `zeile env rollback` to restore the previous setup. A profile launched in a separate window leaves the default setup alone.
 
 ## Check older plugins from a source checkout
 
-With the release tags available locally, run `scripts/check-upgrades /path/to/zeile`. It extracts the bundled plugins and example projects from 0.9.0 through 0.14.0 into a temporary directory. It compiles each original entry file and runs its inline tests against the new editor. It also previews and imports the gallery environments from 0.14.0 into a temporary profile directory. Test your own integrations and saved state separately.
+With the release tags available locally, run `scripts/check-upgrades /path/to/zeile`. It extracts the bundled plugins and example projects from 0.9.0 through 1.0.0 into a temporary directory. It compiles each original entry file and runs its inline tests against the new editor. It also previews and imports the gallery environments from 0.14.0 and 1.0.0 into a temporary profile directory. Test your own integrations and saved state separately.

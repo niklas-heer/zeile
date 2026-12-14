@@ -183,6 +183,24 @@ fn default_config_is_pure_and_evaluates_to_editor_config() {
 }
 
 #[test]
+fn workshop_config_extends_default_plugins_without_losing_settings() {
+    let source = include_str!("../../../docs/workshop.md")
+        .split("```morrow\n")
+        .find(|block| block.starts_with("import editor\n") && block.contains("night_only"))
+        .unwrap()
+        .split_once("```")
+        .unwrap()
+        .0;
+    let config = eval_config(source).unwrap();
+    let mut expected = EditorConfig::default();
+    expected.plugins.push("night_only".into());
+    expected
+        .replacements
+        .insert("theme_picker".into(), "night_only".into());
+    assert_eq!(config, expected);
+}
+
+#[test]
 fn rust_defaults_match_morrow_record_defaults() {
     let source =
         "import editor\npub fn config() -> editor.EditorConfig { editor.EditorConfig() }\n";

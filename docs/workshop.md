@@ -43,10 +43,9 @@ If you maintain `config.mr` by hand, add `night_only` to your plugin list and se
 import editor
 
 pub pure fn config() -> editor.EditorConfig {
-    let mut plugins = editor.EditorConfig().plugins
-    plugins.push("night_only")
-    editor.EditorConfig(
-        plugins: plugins,
+    let base = editor.EditorConfig()
+    editor.EditorConfig(..base,
+        plugins: base.plugins.concat(["night_only"]),
         replacements: ["theme_picker": "night_only"],
     )
 }
