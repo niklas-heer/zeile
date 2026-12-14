@@ -3367,7 +3367,7 @@ fn the_shell_scenes_show_what_they_promise() {
     let mut c = Controller::new(ControllerOptions::isolated(&dir));
     assert_eq!(
         crate::scenes::SCENES.len(),
-        36,
+        37,
         "all headless scenes including the programmable editor examples"
     );
 
@@ -4705,7 +4705,14 @@ mod wave6c {
         }
         // A query that names no setting lists none, and an empty `>` is commands only.
         c.open_palette(">");
-        assert_eq!(picker(&c).rows.len(), c.palette_rows("").len());
+        // The app provides Choose environment alongside the core commands.
+        let (environment, commands) = picker(&c).rows.split_last().expect("command rows");
+        assert_eq!(environment.detail, "open_environments");
+        assert!(
+            commands
+                .iter()
+                .eq(c.palette_rows("").iter().map(|(row, _)| row))
+        );
         keys(&mut c, "\u{1b}");
         c.open_palette(">split");
         assert!(picker(&c).rows.iter().all(|r| r.detail != "font_size"));

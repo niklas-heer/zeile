@@ -1,5 +1,6 @@
 """Check static links, demo assets and release URLs without a network connection."""
 
+import json
 import re
 from collections import Counter
 import tomllib
@@ -84,6 +85,21 @@ assert f"Browse {len(gallery.cards)} entries" in html, "Update the gallery entry
 for target in gallery.links:
     if local := re.match(r"https://github.com/niklas-heer/zeile/(?:tree|blob)/main/([^?#]+)", target):
         assert (ROOT / local[1]).exists(), f"Missing gallery source for {target}"
+# Every profile offered for download must match the editable sources in the release.
+for name in ("engineer", "minimal", "research", "studio", "writer"):
+    link = f"/environments/{name}.zeile-env.json"
+    assert link in gallery.links, f"Missing environment download for {name}"
+    bundle = json.loads((PUBLIC / link.lstrip("/")).read_text())
+    assert bundle["name"] == name and bundle["version"] == 1
+    assert bundle["format"] == "zeile-environment"
+    assert set(bundle) == {"name", "version", "title", "format", "description", "files"}
+    preset = ROOT / "presets/environments" / name
+    files = {str(p.relative_to(preset)): p.read_text() for p in preset.rglob("*.mr")}
+    for plugin in {"writer": ["pulse"], "engineer": ["structural_editing"],
+                   "studio": ["drawing"], "research": ["task_board"]}.get(name, []):
+        files[f"plugins/{plugin}.mr"] = (ROOT / f"examples/{plugin}/src/{plugin}.mr").read_text()
+    assert bundle["files"] == files, f"Regenerate {name} with scripts/export-environments"
+
 guides = [
     "README.md", f"docs/releases/{TAG}.md", "plugins/README.md",
     *[str(p.relative_to(ROOT)) for p in (ROOT / "docs").glob("*.md")],

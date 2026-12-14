@@ -67,6 +67,7 @@ pub const SCENES: &[&str] = &[
     "worklog",
     "workshop",
     "syntax",
+    "environments",
 ];
 
 /// The manifest beside the sample parser: a second tab in the code scenes.
@@ -407,6 +408,10 @@ pub fn apply(c: &mut Controller, name: &str) {
         "terminal" => terminal(c),
         "wrapped" => wrapped(c, &WrappedSource::from_env()),
         "start" => start(c),
+        "environments" => {
+            start(c);
+            c.open_environments();
+        }
         "whichkey" => whichkey(c),
         "light" => light(c),
         "git_workbench" => git_workbench(c),

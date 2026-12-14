@@ -661,35 +661,87 @@ pub(crate) fn install_profile(
     let config = dir.join("config");
     refuse_symlink(&dir)?;
     refuse_symlink(&config)?;
-    if dir.exists() {
-        if !replace {
-            return Err(format!(
-                "profile `{}` already exists; pass --force to replace its sources",
-                bundle.name
-            ));
-        }
-        if config.exists() {
-            // Keep the approvals this profile already granted.
-            let targets = Targets::in_dir(&config);
-            for item in SWITCH_ITEMS {
-                remove_path(targets.item(item))?;
-            }
-        }
-    }
     let targets = Targets::in_dir(&config);
-    revoke_changed_approvals(&targets.lockfile, &inspection)?;
-    write_bundle_files(&targets, bundle)?;
+    if dir.exists() && !replace {
+        return Err(format!(
+            "profile `{}` already exists; pass --force to replace its sources",
+            bundle.name
+        ));
+    }
     let meta = ProfileMeta {
         name: bundle.name.clone(),
         title: bundle.title.clone(),
         description: bundle.description.clone(),
         origin: origin.to_owned(),
     };
-    write_atomic(
-        &dir.join(PROFILE_META),
-        &serde_json::to_string_pretty(&meta).unwrap_or_default(),
-    )?;
-    Ok(dir)
+    let metadata = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&paths.root).map_err(|e| e.to_string())?;
+    // Stage on the profile filesystem. Even a failed --force must leave the
+    // old sources, local language servers, approvals and session data intact.
+    let staging = paths.root.join(format!(".import-{}", bundle.name));
+    std::fs::create_dir(&staging).map_err(|e| format!("stage {}: {e}", staging.display()))?;
+    let pending = staging.join("new");
+    let previous = staging.join("previous");
+    let staged = Targets::in_dir(&pending.join("config"));
+    let mut undo = Vec::new();
+    let result = (|| -> Result<(), String> {
+        write_bundle_files(&staged, bundle)?;
+        write_atomic(&pending.join(PROFILE_META), &metadata)?;
+        if !dir.exists() {
+            return std::fs::rename(&pending, &dir).map_err(|e| e.to_string());
+        }
+        if !replace {
+            return Err("profile already exists".into());
+        }
+        refuse_symlink(&dir)?;
+        refuse_symlink(&config)?;
+        refuse_symlink(&targets.lockfile)?;
+        let mut files = SWITCH_ITEMS
+            .iter()
+            .map(|name| Path::new("config").join(name))
+            .collect::<Vec<_>>();
+        if targets.lockfile.exists() {
+            std::fs::copy(&targets.lockfile, &staged.lockfile).map_err(|e| e.to_string())?;
+            if !revoke_changed_approvals(&staged.lockfile, &inspection)?.is_empty() {
+                files.push(PathBuf::from("config/capabilities.json"));
+            }
+        }
+        files.push(PathBuf::from(PROFILE_META));
+        for file in files {
+            let path = dir.join(&file);
+            refuse_symlink(&path)?;
+            let old = previous.join(&file);
+            let new = pending.join(&file);
+            let backup = match std::fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    move_path(&path, &old)?;
+                    Some(old)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.to_string()),
+            };
+            undo.push((path.clone(), backup));
+            if new.try_exists().map_err(|e| e.to_string())? {
+                move_path(&new, &path)?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = &result {
+        for (path, old) in undo.into_iter().rev() {
+            remove_path(&path)?;
+            if let Some(old) = old {
+                move_path(&old, &path).map_err(|e| {
+                    format!(
+                        "{error}. Recovery failed: {e}. Original files kept at {}",
+                        staging.display()
+                    )
+                })?;
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&staging);
+    result.map(|()| dir)
 }
 
 fn write_bundle_files(targets: &Targets, bundle: &EnvironmentBundle) -> Result<(), String> {
@@ -1367,7 +1419,13 @@ pub(crate) fn spawn_isolated_window(
     if !spawn {
         return Ok(false);
     }
-    cmd.spawn().map_err(|e| format!("start zeile: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("start zeile: {e}"))?;
+    // Opening another window must neither block the UI nor leave a zombie on exit.
+    let _ = std::thread::Builder::new()
+        .name("zeile-profile".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
     Ok(true)
 }
 
@@ -2189,6 +2247,65 @@ mod tests {
                 .is_empty()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_profile_replacement_keeps_the_old_sources_and_local_data() {
+        let (_dir, _, paths) = setup("profile-replacement");
+        let bundle = example("minimal").unwrap().bundle();
+        let dir = install_profile(&paths, &bundle, "example", false).unwrap();
+        let config = dir.join("config");
+        std::fs::write(config.join("config.mr"), "// local changes").unwrap();
+        std::fs::write(config.join("languages.toml"), "# local server").unwrap();
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::write(dir.join("data/session"), "local session").unwrap();
+        // An unreadable approval file prevents staging the new profile.
+        std::fs::create_dir(config.join("capabilities.json")).unwrap();
+        assert!(install_profile(&paths, &bundle, "import", true).is_err());
+        assert_eq!(
+            std::fs::read_to_string(config.join("config.mr")).unwrap(),
+            "// local changes"
+        );
+        std::fs::remove_dir(config.join("capabilities.json")).unwrap();
+        install_profile(&paths, &bundle, "import", true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(config.join("config.mr")).unwrap(),
+            bundle.config_source()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("data/session")).unwrap(),
+            "local session"
+        );
+        assert_eq!(
+            std::fs::read_to_string(config.join("languages.toml")).unwrap(),
+            "# local server"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_late_profile_conflict_rolls_back_moved_files() {
+        let (_dir, _, paths) = setup("profile-rollback");
+        let bundle = example("minimal").unwrap().bundle();
+        let dir = install_profile(&paths, &bundle, "example", false).unwrap();
+        let config = dir.join("config");
+        std::fs::write(config.join("config.mr"), "// local changes").unwrap();
+        std::fs::create_dir_all(config.join("plugins")).unwrap();
+        std::fs::write(config.join("plugins/mine.mr"), "// private").unwrap();
+        // This conflict occurs after the config and plugins have moved.
+        std::os::unix::fs::symlink(dir.join("elsewhere"), config.join("themes")).unwrap();
+        let err = install_profile(&paths, &bundle, "import", true).unwrap_err();
+        assert!(err.contains("symbolic link"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(config.join("config.mr")).unwrap(),
+            "// local changes"
+        );
+        assert_eq!(
+            std::fs::read_to_string(config.join("plugins/mine.mr")).unwrap(),
+            "// private"
+        );
+        assert!(config.join("themes").is_symlink());
+        assert!(!paths.root.join(".import-minimal").exists());
     }
 
     #[test]

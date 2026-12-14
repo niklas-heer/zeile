@@ -53,3 +53,10 @@ Check the homepage, `/docs/`, all three downloads and the checksums and a missin
 ## Use another project subdomain
 
 For a sibling project, give its Worker a distinct name and bind only its own hostname, such as `myproject.nheer.com`, with `custom_domain: true`. First check that the hostname is free. Keep the configuration and assets in that project’s repository. Each project can then deploy separately under the existing domain. Leave the root domain, wildcard records and Zeile’s Worker alone.
+
+## Update the environment downloads
+
+After changing a preset or one of its bundled plugins, rebuild Zeile and run
+`scripts/export-environments target/release/zeile site/public/environments` from the repository root.
+The script uses a temporary home, previews each download and checks that a second import cannot overwrite it.
+Run `python3 site/check.py` to compare the exported files with their sources.

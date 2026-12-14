@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Export only the five built-in profiles. Keep user configuration out of the site.
+set -euo pipefail
+cli=$(realpath "${1:?expected a release binary}")
+dest=${2:?expected an output directory}
+mkdir -p "$dest"
+dest=$(cd "$dest" && pwd)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/zeile-profiles.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+export HOME="$tmp" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_CACHE_HOME="$tmp/cache"
+unset ZEILE_ENVIRONMENT ZEILE_ENVIRONMENT_HOME
+cd "$tmp"
+for name in writer engineer minimal research studio; do
+    bundle="$name.zeile-env.json"
+    "$cli" env export "$name" --out "$bundle" --json > "$name.json"
+    python3 - "$name" <<'PY'
+import json,sys
+name=sys.argv[1]
+report=json.load(open(name+'.json'))
+bundle=json.load(open(name+'.zeile-env.json'))
+assert bundle['name']==name and bundle['format']=='zeile-environment' and bundle['version']==1
+assert 'config.mr' in bundle['files'] and all(p.endswith('.mr') for p in bundle['files'])
+print(name, sorted(bundle['files']))
+PY
+    "$cli" env preview "$bundle" --json >/dev/null
+    "$cli" env import "$bundle" --json >/dev/null
+    if "$cli" env import "$bundle" --json >/dev/null 2>&1; then
+        echo 'Duplicate import was accepted' >&2
+        exit 1
+    fi
+    install -m644 "$bundle" "$dest/$bundle"
+done

@@ -135,7 +135,11 @@ fn environment_import_confirmation_renders_permissions_conflict_and_raw_open() {
         name_exists: false,
         name_error: None,
         error: None,
-        preview: Some(sample_preview("shared-studio", "Studio", Some("drawing"))),
+        preview: Some(Box::new(sample_preview(
+            "shared-studio",
+            "Studio",
+            Some("drawing"),
+        ))),
     });
     let mut rt = runtime_with_overlay((1100.0, 720.0), valid);
     let shown = texts(&rt);
@@ -158,7 +162,11 @@ fn environment_import_confirmation_renders_permissions_conflict_and_raw_open() {
         name_exists: true,
         name_error: None,
         error: None,
-        preview: Some(sample_preview("shared-studio", "Studio", Some("drawing"))),
+        preview: Some(Box::new(sample_preview(
+            "shared-studio",
+            "Studio",
+            Some("drawing"),
+        ))),
     });
     let mut rt = runtime_with_overlay((1100.0, 720.0), conflict);
     assert!(rt.find("environment-import-conflict").is_some());

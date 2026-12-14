@@ -891,7 +891,7 @@ pub struct EnvironmentImportOverlay {
     /// Static bundle inspection error, if the file is not a valid environment bundle.
     pub error: Option<String>,
     /// Static settings and permission preview when the bundle passed inspection.
-    pub preview: Option<EnvironmentPreview>,
+    pub preview: Option<Box<EnvironmentPreview>>,
 }
 
 /// The live theme picker.

@@ -1,0 +1,10 @@
+{
+  "format": "zeile-environment",
+  "version": 1,
+  "name": "minimal",
+  "title": "Minimal",
+  "description": "Just the text: Neovim keys, Nord, no toolbar, tabs or breadcrumb, and three essential plugins.",
+  "files": {
+    "config.mr": "import editor\n\n/// Minimal: just the text, a fast picker and Neovim keys.\n///\n/// No toolbar, tabs, breadcrumb or sidebar switcher, three essential plugins, quiet\n/// motion and relative line numbers.\n\npub pure fn config() -> editor.EditorConfig {\n    editor.EditorConfig(\n        theme: \"nord\",\n        keymap: \"neovim\",\n        font_size: 14,\n        relative_numbers: true,\n        indent_guides: false,\n        caret_glide: false,\n        minimal_chrome: true,\n        whichkey_delay_ms: 500,\n        plugins: [\"files\", \"buffers\", \"editing\"],\n        keybindings: [\n            \"space f\": \"file_picker\",\n            \"space /\": \"global_search\",\n            \"space b\": \"open_plugin_panel:buffers\",\n            \"space p\": \"command_palette\",\n        ],\n        layout: editor.EditorLayout(\n            toolbar: editor.BarPosition::Hidden,\n            status: editor.BarPosition::Bottom,\n            tabs: editor.BarPosition::Hidden,\n            breadcrumb: false,\n            rail_switcher: false,\n        ),\n    )\n}\n"
+  }
+}

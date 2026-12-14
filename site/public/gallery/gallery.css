@@ -1446,3 +1446,6 @@
   .gal-card-body { padding: 14px 15px 16px }
   .gal-boundary { padding: 16px }
 }
+
+.gal-try-row .gal-download { color: var(--amber); text-decoration: underline; text-underline-offset: 3px; }
+.gal-try-row .gal-download:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }

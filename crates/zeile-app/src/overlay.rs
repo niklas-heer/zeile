@@ -2328,7 +2328,7 @@ impl Controller {
                         name_exists,
                         name_error: None,
                         error: None,
-                        preview: Some(preview),
+                        preview: Some(Box::new(preview)),
                     }),
                     OverlayData::EnvironmentImport {
                         path,
