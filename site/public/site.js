@@ -362,3 +362,63 @@ if (navigator.clipboard) {
     block.append(button);
   }
 }
+
+function usageReport() {
+  const file = byId('usage-file');
+  if (!file) return;
+  const sample = {
+    codex: {turns: 18, reported: 17, input: 51032, output: 9412, timed_output: 9412, timed_ms: 383000, first_count: 18, first_ms: 25200},
+    claude: {turns: 10, reported: 10, input: 28400, output: 6120, timed_output: 6120, timed_ms: 183000, first_count: 10, first_ms: 19000},
+    acp: {turns: 4, reported: 0, input: null, output: null, timed_output: 0, timed_ms: 0, first_count: 4, first_ms: 4420},
+  };
+  const display = (data, label) => {
+    const rows = Object.entries(data);
+    const valid = n => Number.isSafeInteger(n) && n >= 0;
+    if (rows.length > 32 || rows.some(([name, row]) =>
+      !/^[a-z0-9-]{1,32}$/.test(name) ||
+      ![row.turns, row.reported, row.first_count, row.first_ms, row.timed_ms, row.timed_output].every(valid) ||
+      ![row.input, row.output].every(n => n === null || valid(n)))) throw Error();
+    const max = Math.max(1, ...rows.map(([, r]) => r.output ?? 0));
+    const table = byId('usage-rows');
+    table.replaceChildren();
+    for (const [name, r] of rows) {
+      const row = table.insertRow();
+      const values = [name, r.reported + ' / ' + r.turns, r.input, r.output,
+        r.first_count ? (r.first_ms / r.first_count / 1000).toFixed(2) + ' s' : null,
+        r.timed_ms ? (1000 * r.timed_output / r.timed_ms).toFixed(1) + ' tok/s' : null];
+      for (const value of values) row.insertCell().textContent = value?.toLocaleString() ?? '—';
+      if (r.output !== null) {
+        const bar = document.createElement('progress');
+        bar.max = max;
+        bar.value = r.output;
+        bar.setAttribute('aria-label', name + ' output tokens');
+        row.cells[3].append(bar);
+      }
+    }
+    byId('usage-state').textContent = rows.length ? label : 'No saved turns yet.';
+  };
+  let revision = 0;
+  file.addEventListener('change', async () => {
+    const pick = file.files[0];
+    if (!pick) return;
+    const id = ++revision;
+    try {
+      if (pick.size > 65536) throw Error();
+      const report = JSON.parse(await pick.text());
+      if (id !== revision) return;
+      if (report.schema !== 'zeile-agent-usage-v1') throw Error();
+      display(report.providers, 'Your local report');
+    } catch {
+      if (id !== revision) return;
+      byId('usage-rows').replaceChildren();
+      byId('usage-state').textContent = 'Choose a JSON file exported with zeile agent stats --json.';
+    }
+  });
+  byId('usage-reset').addEventListener('click', () => {
+    revision++;
+    file.value = '';
+    display(sample, 'Sample data');
+  });
+  display(sample, 'Sample data');
+}
+usageReport();

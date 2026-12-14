@@ -355,6 +355,20 @@
         <a class="board-shot" href="/assets/v13/providers.webp"><img src="/assets/v13/providers.webp" width="1920" height="1200" loading="lazy" alt="Agent Studio with three projects and a list of detected coding agents"></a>
       </div>
     </div>
+    <details class="agent-report" id="agent-report">
+      <summary>Explore token use and response times <span>Preview in the next release</span></summary>
+      <p>These are sample numbers. To see your own, run <code>zeile agent stats --json &gt; usage.json</code> in a development build and open the file here. Your browser reads it locally. The report leaves out messages, project names and model IDs.</p>
+      <div class="actions">
+        <label>Open a usage report <input type="file" id="usage-file" accept=".json,application/json"></label>
+        <button type="button" class="btn" id="usage-reset">Show sample</button>
+      </div>
+      <p id="usage-state" role="status">Sample data</p>
+      <div class="usage-table"><table>
+        <thead><tr><th>Agent</th><th>Turns reporting</th><th>Input tokens</th><th>Output tokens</th><th>First text</th><th>Output per second</th></tr></thead>
+        <tbody id="usage-rows"></tbody>
+      </table></div>
+      <p>Speed includes time waiting for tools. First text measures the average delay before a reply starts. A dash means the provider or editor didn’t record a value.</p>
+    </details>
   </section>
 
   <section id="triage" class="wrap pulse-showcase">

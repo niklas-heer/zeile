@@ -225,3 +225,29 @@ test('film worker streams a requested slice across chunks without a size header'
     assert.equal(changed.status, 200);
     assert.equal(await changed.text(), '0123456789');
 });
+
+test('Agent Studio usage stays local and reports missing measurements', async () => {
+    const dom = new JSDOM(read('public/index.html'), {runScripts:'outside-only',url:'https://zeile.test/'});
+    const w=dom.window;
+    w.matchMedia=()=>({matches:true, addEventListener() {}});
+    w.fetch=()=>assert.fail('The usage report must never make a request');
+    w.eval(read('public/site.js'));
+    const find=id=>w.document.getElementById(id);
+    const rows=find('usage-rows');
+    assert.equal(rows.rows.length,3);
+    const file=find('usage-file');
+    const load=async data=>{
+        Object.defineProperty(file,'files',{value:[{size:1024,text:async()=>JSON.stringify(data)}],configurable:true});
+        file.dispatchEvent(new w.Event('change'));
+        await new Promise(resolve=>setImmediate(resolve));
+    };
+    const stats={turns:5,reported:2,input:null,output:42,timed_output:40,timed_ms:2000,first_ms:3000,first_count:4};
+    await load({schema:'zeile-agent-usage-v1',providers:{pi:stats}});
+    assert.equal(rows.rows.length,1);
+    assert.deepEqual([...rows.rows[0].cells].map(c=>c.textContent),['pi','2 / 5','—','42','0.75 s','20.0 tok/s']);
+    await load({schema:'zeile-agent-usage-v1',providers:{'<img>':stats}});
+    assert.equal(rows.rows.length,0);
+    find('usage-reset').click();
+    assert.equal(rows.rows.length,3);
+    dom.window.close();
+});
