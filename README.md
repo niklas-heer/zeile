@@ -4,9 +4,9 @@
 
 [Design a plugin in your browser](https://zeile.nheer.com/#studio) · [What’s new in 1.2.0](docs/releases/v1.2.0.md) · [Downloads](https://github.com/niklas-heer/zeile/releases) · [Read the docs](https://zeile.nheer.com/docs/)
 
-<a href="https://zeile.nheer.com/watch/"><img src="site/public/assets/film-v1/watch.webp" width="560" alt="Watch Why I built Zeile, a 4 minute 35 second film by Niklas Heer"></a>
+<a href="https://youtu.be/-THCfU3mV8U"><img src="site/public/assets/film-v1/watch.webp" width="560" alt="Watch Why I built Zeile, a 4 minute 35 second film by Niklas Heer"></a>
 
-[Watch the film](https://zeile.nheer.com/watch/) or skip to [changing the file switcher](https://zeile.nheer.com/watch/?t=40) and [editing Markdown by dragging a chart](https://zeile.nheer.com/watch/?t=160).
+[Watch on YouTube](https://youtu.be/-THCfU3mV8U) · [Watch with the transcript](https://zeile.nheer.com/watch/) · Jump to [changing the file switcher](https://zeile.nheer.com/watch/?t=40) and [editing Markdown by dragging a chart](https://zeile.nheer.com/watch/?t=160).
 
 Upgrading? Keep your settings and plugins. The [compatibility guide](docs/compatibility.md) explains how to check your code against Zeile 1.2.
 
