@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Compare the shared release resources in three archives with one Git revision."""
+import argparse
+import hashlib
+from pathlib import Path
+import subprocess
+import tarfile
+import zipfile
+
+
+def digest(stream):
+    return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def cli_files(path):
+    with tarfile.open(path) as archive:
+        files = {}
+        for member in archive:
+            if not member.isfile() or "/._" in member.name:
+                continue
+            name = member.name.split("/", 1)[1]
+            if name in {"zeile", "zeile.desktop", "zeile.png"}:
+                continue
+            if name in files:
+                raise ValueError(f"{path} contains duplicate entry {name}")
+            with archive.extractfile(member) as stream:
+                files[name] = digest(stream)
+        return files
+
+
+def app_files(path):
+    prefix = "Zeile.app/Contents/Resources/"
+    with zipfile.ZipFile(path) as archive:
+        files = {}
+        for entry in archive.infolist():
+            if entry.is_dir() or not entry.filename.startswith(prefix):
+                continue
+            name = entry.filename[len(prefix):]
+            if name == "AppIcon.icns":
+                continue
+            if name in files:
+                raise ValueError(f"{path} contains duplicate entry {name}")
+            with archive.open(entry) as stream:
+                files[name] = digest(stream)
+        return files
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("version", help="e.g. 1.0.0")
+    parser.add_argument("--revision", default="HEAD")
+    parser.add_argument("--build", default=1, type=int)
+    args = parser.parse_args()
+    version = args.version
+    directory = args.directory
+    linux = cli_files(directory / f"zeile-v{version}-x86_64-unknown-linux-gnu.tar.gz")
+    mac = cli_files(directory / f"zeile-v{version}-aarch64-apple-darwin.tar.gz")
+    app = app_files(directory / f"Zeile-{version}-{args.build}.zip")
+    names = set(linux) | set(mac) | set(app) | {"README.md", "LICENSE", "plugins/editor.mr"}
+    mismatches = []
+    for name in sorted(names):
+        source = f"docs/releases/v{version}.md" if name == "README.md" else name
+        contents = subprocess.check_output(["git", "show", f"{args.revision}:{source}"])
+        expected = hashlib.sha256(contents).hexdigest()
+        for platform, files in [("Linux", linux), ("Mac CLI", mac), ("Mac app", app)]:
+            if files.get(name) != expected:
+                mismatches.append(f"{platform} differs from {args.revision} in {name}")
+    if mismatches:
+        raise SystemExit("\n".join(mismatches))
+    print(f"{version} matches {args.revision} across all three packages ({len(names)} shared files)")
+
+
+if __name__ == "__main__":
+    main()

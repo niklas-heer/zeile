@@ -2,10 +2,11 @@
 # Smoke test an extracted CLI release against an empty home on Linux or macOS.
 set -euo pipefail
 
-package=$(cd "${1:?expected an extracted CLI release directory}" && pwd)
+package=$(cd "${1:?expected an extracted CLI release directory}" && pwd -P)
 version=${2:?expected the version without v}
 temporary=$(mktemp -d "${TMPDIR:-/tmp}/zeile-smoke.XXXXXXXX")
 trap 'rm -rf "$temporary"' EXIT
+unset ZEILE_ENVIRONMENT ZEILE_ENVIRONMENT_HOME
 export HOME="$temporary/home" XDG_CONFIG_HOME="$temporary/config" XDG_DATA_HOME="$temporary/data" XDG_CACHE_HOME="$temporary/cache"
 mkdir "$HOME" "$temporary/work" "$temporary/reports"
 cd "$temporary/work"
@@ -27,9 +28,17 @@ done
 "$cli" --scene workshop --snap "$temporary/workshop.png" --size 1050x640
 test -s "$temporary/workshop.png"
 python3 - "$temporary" "$package" <<'PY'
-import json, sys
+import json, re, sys
 from pathlib import Path
 root, package = map(Path, sys.argv[1:])
+# Follow relative links from the extracted guides. A link can resolve in a
+# checkout while its target is absent from an offline archive.
+for guide in package.rglob("*.md"):
+    for link in re.findall(r"\]\(([^)]+)\)", guide.read_text(encoding="utf-8")):
+        if "://" in link or link.startswith("#"):
+            continue
+        target = (guide.parent / link.split("#", 1)[0]).resolve()
+        assert target.is_relative_to(package) and target.exists(), (guide, link)
 json.loads((root / "doctor.json").read_text())
 count = len(list((package / "examples").glob("*/zeile-plugin.toml")))
 assert count >= 10 and json.loads((root / "catalog.json").read_text())["count"] == count

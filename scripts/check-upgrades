@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Verify older source plugins with the current binary. Local release tags are required.
+set -euo pipefail
+cli=$(realpath "${1:?expected a path to the release binary}")
+shift
+cd "$(dirname "$0")/.."
+if [[ $# == 0 ]]; then
+    set -- v0.9.0 v0.10.0 v0.11.0 v0.12.0 v0.13.0 v0.14.0
+fi
+d=$(mktemp -d "${TMPDIR:-/tmp}/zeile-upgrades.XXXXXXXX")
+trap 'rm -rf "$d"' EXIT
+export XDG_CACHE_HOME="$d/cache"
+unset ZEILE_ENVIRONMENT ZEILE_ENVIRONMENT_HOME
+for tag in "$@"; do
+    [[ $tag =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]] || { echo "Expected a release tag, got $tag" >&2; exit 1; }
+    mkdir "$d/$tag"
+    git archive "refs/tags/$tag" plugins examples | tar -xf - -C "$d/$tag"
+    export HOME="$d/$tag/home" XDG_CONFIG_HOME="$d/$tag/config" XDG_DATA_HOME="$d/$tag/data"
+    mkdir "$HOME"
+    if git cat-file -e "refs/tags/$tag:site/public/environments" 2>/dev/null; then
+        git archive "refs/tags/$tag" site/public/environments | tar -xf - -C "$d/$tag"
+        for bundle in "$d/$tag"/site/public/environments/*.zeile-env.json; do
+            "$cli" env preview "$bundle" --json >/dev/null
+            "$cli" env import "$bundle" --json >/dev/null
+        done
+        echo "$tag: imported the gallery environments"
+    fi
+    (
+        cd "$d/$tag"
+        count=0
+        for file in plugins/*.mr examples/*/src/*.mr; do
+            case "$file" in plugins/editor.mr|plugins/default_config.mr) continue;; esac
+            "$cli" plugin test "$file" --json > "$d/test.json" || { echo "$tag $file failed";head -18 "$d/test.json";exit 1; }
+            count=$((count+1))
+        done
+        test "$count" -gt 0
+        echo "$tag: $count unmodified plugins passed"
+    )
+done

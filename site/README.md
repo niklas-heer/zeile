@@ -35,6 +35,14 @@ magick scratch/live_notes.png -resize '1920x>' -quality 91 site/public/assets/v0
 
 Cloudflare serves files under `/assets/` with a one-year immutable cache policy. Use a fresh directory for each release that changes the images. Update the HTML, gallery in `site.js`, link checker and README to match. Keep old URLs available for shared links. The Bricolage Grotesque and JetBrains Mono licenses live beside the [font files](public/assets/fonts/).
 
+## Check compatibility and package contents
+
+Run `scripts/check-upgrades /path/to/zeile` with the historical release tags in your checkout.
+After downloading the three draft assets into a directory, run
+`scripts/check-release-resources /path/to/downloads 1.0.0 --revision HEAD` from the repository root.
+This check needs Python 3.11 or later. It compares each shared file with the release commit.
+The app icon, Linux launcher and binaries are platform specific. Check signatures and checksums separately.
+
 ## Publish the release and site
 
 Use a GitHub draft to assemble all three archives from the same commit. On Apple Silicon, run `ZEILE_BUILD=1 scripts/release --notarize` from a clean checkout. Check the stapled app and the standalone CLI, then upload the zip and tarball to the draft. A signed dry run alone is insufficient for publication.
