@@ -1124,7 +1124,7 @@ fn agent_studio_shows_threads_and_answers_approvals_through_public_externs() {
     assert_eq!(providers, ["Claude Code", "Ollama"]);
     assert_eq!(
         view.panel.node_by_id("agent.providers").unwrap().1.detail,
-        "1 of 2 ready"
+        "1 of 2 detected"
     );
     assert!(view.lines.iter().all(|l| !l.text.contains("Session Proxy")));
 }

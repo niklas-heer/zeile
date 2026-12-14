@@ -515,11 +515,11 @@ pure fn lane_face(lane: String) -> editor.Face {
 
 pure fn provider_status_label(p: editor.AgentProvider) -> String {
     match p.status {
-        "ready" => "ready",
+        "ready" => "detected",
         "signed_out" => "signed out",
-        "missing" => "not installed",
+        "missing" => "not detected",
         "error" => "error",
-        _ => if p.available { "ready" } else { "unavailable" },
+        _ => if p.available { "detected" } else { "unavailable" },
     }
 }
 
@@ -756,9 +756,9 @@ pure fn providers(o: Out, all: List<editor.AgentProvider>) -> Out {
         out.lines.push(styled("  No agent providers detected", editor.Face::Muted))
     } else {
         let shown = safe.slice(0, MAX_PROVIDERS)
-        let ready = safe.filter(|p| p.available).len()
+        let detected = safe.filter(|p| p.available).len()
         let sec = out.nodes.len()
-        out = push_root(out, editor.UiNode(id: "agent.providers", kind: editor.NodeKind::Section, text: "Providers", detail: ready.to_string() + " of " + safe.len().to_string() + " ready"))
+        out = push_root(out, editor.UiNode(id: "agent.providers", kind: editor.NodeKind::Section, text: "Providers", detail: detected.to_string() + " of " + safe.len().to_string() + " detected"))
         out.lines.push(editor.GenLine(..styled("Providers", editor.Face::Heading), section: "providers"))
         let mut kids: List<Int> = []
         for i, p in shown {
@@ -1388,10 +1388,10 @@ test "the providers tab lists only terms-of-service-safe providers with lane, st
     let v = view(encode(StudioState(tab: "providers")))
     let sec = node(v, "agent.providers")
     assert_eq(sec.kind, editor.NodeKind::Section)
-    assert_eq(sec.detail, "2 of 3 ready")
+    assert_eq(sec.detail, "2 of 3 detected")
     let items = v.panel.nodes.filter(|n| n.kind == editor.NodeKind::ListItem && n.id.starts_with("agent.provider."))
     assert_eq(items.map(|n| n.text), ["Claude Code", "Gemini CLI", "ollama"])
-    assert_eq(items.map(|n| n.detail), ["ready", "signed out", "ready"])
+    assert_eq(items.map(|n| n.detail), ["detected", "signed out", "detected"])
     assert_eq(items.map(|n| n.icon), ["check", "x", "check"])
     assert_eq(items.map(|n| n.face), [editor.Face::Success, editor.Face::Muted, editor.Face::Success])
     let lanes = v.panel.nodes.filter(|n| n.id.ends_with(".lane"))
@@ -1409,7 +1409,7 @@ test "the providers tab lists only terms-of-service-safe providers with lane, st
     assert(!v.panel.nodes.any(|n| n.text.contains("Web Session Proxy") || n.text.contains("Browser session")))
     assert(!v.lines.any(|l| l.text.contains("Web Session Proxy")))
     let lines = v.lines.filter(|l| l.section == "providers").map(|l| l.text)
-    assert_eq(lines[1], "  ✓ Claude Code  [Official CLI]  ready")
+    assert_eq(lines[1], "  ✓ Claude Code  [Official CLI]  detected")
     assert_eq(lines[3], "  ✗ Gemini CLI  [Open ACP]  signed out")
     assert(well_formed(v))
 }
