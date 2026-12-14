@@ -69,6 +69,7 @@ def check_link(source, target):
         assert url.fragment in pages[path].ids, f"{source} links to missing {target}"
 
 
+assert (PUBLIC / "docs" / TAG / "search.json").is_file(), "Generate the docs with mise run site-build"
 pages = {path: Page(path) for path in PUBLIC.rglob("*.html")}
 for path, page in pages.items():
     for target in page.links:

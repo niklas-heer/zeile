@@ -1,0 +1,17 @@
+{
+  "name": "zeile-docs",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
+  },
+  "scripts": {
+    "build": "node docs/build.mjs",
+    "test": "node --test docs/test.mjs"
+  },
+  "devDependencies": {
+    "github-slugger": "2.0.0",
+    "jsdom": "31.3.0",
+    "marked": "18.4.1"
+  }
+}

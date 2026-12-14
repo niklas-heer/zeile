@@ -6,6 +6,30 @@
 
 Upgrading? Keep your settings and plugins. The [compatibility guide](docs/compatibility.md) explains how to check your code against Zeile 1.2.
 
+## Install
+
+| Platform | How to get Zeile |
+| --- | --- |
+| Linux x86-64, glibc 2.39+ | [Download the archive](https://github.com/niklas-heer/zeile/releases/download/v1.2.0/zeile-v1.2.0-x86_64-unknown-linux-gnu.tar.gz) and [SHA256SUMS](https://github.com/niklas-heer/zeile/releases/download/v1.2.0/SHA256SUMS). Run `sha256sum --ignore-missing -c SHA256SUMS` before extracting. |
+| Arch Linux and Omarchy | Enable the signed [nheer repository](https://github.com/niklas-heer/arch-repo#quick-start), then run `sudo pacman -S nheer/zeile`. Packages may follow the GitHub release. |
+| macOS 14+ on Apple Silicon | [Download the signed and notarized app](https://github.com/niklas-heer/zeile/releases/download/v1.2.0/Zeile-1.2.0-1.zip) or [the command-line archive](https://github.com/niklas-heer/zeile/releases/download/v1.2.0/zeile-v1.2.0-aarch64-apple-darwin.tar.gz). [Verify the checksum](docs/releases/v1.2.0.md#install-or-upgrade) before opening it. |
+
+To build the current source, install Git, rustup and a C/C++ toolchain. The repository pins Rust 1.100.1. See the [build guide](https://zeile.nheer.com/docs/#source) for platform dependencies.
+
+```sh
+git clone https://github.com/niklas-heer/zeile.git
+cd zeile
+cargo build --locked --release -p zeile-app
+./target/release/zeile README.md
+```
+
+## Learn Zeile
+
+- [Build your first plugin](https://zeile.nheer.com/docs/v1.2.0/learn/). Choose a step size, download a working counter and run its test in Zeile.
+- [Find a shortcut](https://zeile.nheer.com/docs/v1.2.0/keys/) in any of the six presets.
+- [Search the Morrow API](https://zeile.nheer.com/docs/v1.2.0/api/) for a function, record field or permission.
+- [Troubleshoot a plugin](https://zeile.nheer.com/docs/v1.2.0/help/) or choose an earlier version in the [documentation](https://zeile.nheer.com/docs/).
+
 ## Change the buffer switcher
 
 Make the buffer switcher show only unsaved files. You can try the change against four sample files before you install anything. Choose **Make Zeile yours** on the Start Page or run this command from the extracted archive.
@@ -96,23 +120,6 @@ In your own Markdown, put a link like `![[src/retry.rs#should_retry]]` on a line
 ![[crates/zeile-app/src/main.rs#resolve_launch_target]]
 
 Link functions in Rust, Python, JavaScript, Go, C, Bash and Morrow. For methods with the same name, use a qualified name like `Client::new`. For configuration files, use a range like `![[Cargo.toml#L10-L25]]`. The [live notes guide](https://zeile.nheer.com/docs/#live-notes) covers syntax, limits and missing symbols.
-
-## Install
-
-| Platform | How to get Zeile |
-| --- | --- |
-| Linux x86-64, glibc 2.39+ | [Download the archive](https://github.com/niklas-heer/zeile/releases/download/v1.2.0/zeile-v1.2.0-x86_64-unknown-linux-gnu.tar.gz) and [SHA256SUMS](https://github.com/niklas-heer/zeile/releases/download/v1.2.0/SHA256SUMS). Run `sha256sum --ignore-missing -c SHA256SUMS` before extracting. |
-| Arch Linux and Omarchy | Enable the signed [nheer repository](https://github.com/niklas-heer/arch-repo#quick-start), then run `sudo pacman -S nheer/zeile`. Packages may follow the GitHub release. |
-| macOS 14+ on Apple Silicon | [Download the signed and notarized app](https://github.com/niklas-heer/zeile/releases/download/v1.2.0/Zeile-1.2.0-1.zip) or [the command-line archive](https://github.com/niklas-heer/zeile/releases/download/v1.2.0/zeile-v1.2.0-aarch64-apple-darwin.tar.gz). [Verify the checksum](docs/releases/v1.2.0.md#install-or-upgrade) before opening it. |
-
-To build the current source, install Git, rustup and a C/C++ toolchain. The repository pins Rust 1.100.1. See the [build guide](https://zeile.nheer.com/docs/#source) for platform dependencies.
-
-```sh
-git clone https://github.com/niklas-heer/zeile.git
-cd zeile
-cargo build --locked --release -p zeile-app
-./target/release/zeile README.md
-```
 
 ## Bring your shortcuts
 

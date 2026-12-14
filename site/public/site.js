@@ -342,46 +342,10 @@ function gallery() {
   });
 }
 
-function guides() {
-  const query = byId('search');
-  const links = [...document.querySelectorAll('aside nav a')];
-  const sections = links.map(link => byId(link.hash.slice(1)));
-  query.hidden = false;
-  query.oninput = () => {
-    const terms = query.value.toLowerCase().trim().split(/\s+/);
-    links.forEach((link, index) => {
-      const text = sections[index].textContent.toLowerCase();
-      link.hidden = !terms.every(term => text.includes(term));
-    });
-    byId('empty').hidden = links.some(link => !link.hidden);
-  };
-  query.onkeydown = event => {
-    if (event.key === 'Enter') links.find(link => !link.hidden)?.click();
-  };
-  document.addEventListener('keydown', event => {
-    if (event.key === '/' && !event.ctrlKey && !event.metaKey && event.target !== query) {
-      event.preventDefault();
-      query.focus();
-      query.select();
-    }
-  });
-  let active;
-  function highlight() {
-    const index = sections.findLastIndex(section => section.getBoundingClientRect().top <= 90);
-    if (active === index) return;
-    links[active]?.removeAttribute('aria-current');
-    links[index]?.setAttribute('aria-current', 'location');
-    active = index;
-  }
-  window.addEventListener('scroll', highlight, {passive: true});
-  highlight();
-}
-
 if (byId('studio')) pluginStudio();
 if (byId('pulse-demo')) pulseDemo();
 if (byId('limit')) liveExample();
 if (byId('shot')) gallery();
-if (byId('search')) guides();
 if (navigator.clipboard) {
   for (const block of document.querySelectorAll('pre')) {
     const button = document.createElement('button');

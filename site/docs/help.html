@@ -1,0 +1,20 @@
+<h1>Troubleshooting</h1>
+<p>Start with what you see. These steps use the default Helix keys. For other presets, look up the command in <a href="@base/keys/">keyboard shortcuts</a>.</p>
+<h2>The editor won’t start</h2>
+<p>Run the first two commands in a terminal. The last one checks rendering and writes a screenshot in the current folder.</p>
+<pre><code>zeile --version
+zeile doctor --json
+zeile --scene code --snap zeile-check.png</code></pre>
+<p>If the shell can’t find Zeile, use <code>./zeile</code> inside the extracted command-line archive. On Linux, check the <a href="@base/#installing">glibc and runtime requirements</a>. If the screenshot fails, check whether a graphics adapter is available.</p>
+<h2>The Inspector shows an error</h2>
+<p>Open the plugin’s <code>.mr</code> file and press <kbd>Space h m</kbd>. Fix the first reported line, then press <kbd>Space h M</kbd>. A preview marked <strong>Older version</strong> still shows the last draft that ran. A plugin needs <code>init</code>, <code>update</code> and <code>view</code>. Check <a href="@base/modules/">shared imports</a> if a helper is missing.</p>
+<h2>A button works in preview but nothing changes</h2>
+<p>The preview lists proposed edits and drops them. Install a copy, review the requested calls and open the installed version with <code>:panel</code> followed by its name. For a tool replacement, select the copy under <strong>Customize tools</strong>. If a new call needs permission, approve it only if you trust the change.</p>
+<h2>A file read or web request fails</h2>
+<p>Check both the plugin approval and the matching entry in <code>data-access.toml</code> beside your user configuration. Use the exact plugin name and target. Keep the same buffer open and unchanged until the reply arrives. The host drops stale replies. See <a href="@base/data-services/">data services</a> for limits, redirects and examples.</p>
+<h2>A shortcut seems to do nothing</h2>
+<p>Press Escape to leave the active field or editing layer. Check your preset and mode, then look for an override in <code>config.mr</code>. If focus is in the sidebar, <kbd>F6</kbd> cycles back to the editor. See <a href="@base/accessibility/">keyboard navigation</a>.</p>
+<h2>Restore a built-in tool</h2>
+<p>In <strong>Customize tools</strong> select the tool and choose <strong>Use default</strong>. A replaced bar also has a Default button. If you edited the configuration by hand, remove that tool’s entry from <code>replacements</code>. Keep a copy of your configuration before editing it.</p>
+<h2>Report a problem</h2>
+<p>Include the version, platform, keymap and shortest steps that reproduce the problem. Remove private paths, source text and secrets before sharing any output in a <a href="https://github.com/niklas-heer/zeile/issues/new">GitHub issue</a>.</p>

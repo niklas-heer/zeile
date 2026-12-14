@@ -1,0 +1,38 @@
+<h1>Build your first plugin</h1>
+<p>Make a counter you can click in Zeile’s sidebar. Then change which files the picker shows. Both examples run locally and ask for no editor permissions.</p>
+<h2>1. Open a draft</h2>
+<p><a href="@base/#installing">Install Zeile</a>. On the Start Page choose Helix, then <strong>Make Zeile yours</strong>. Try the <strong>Only unsaved files</strong> switch. Choose <strong>Try picker</strong>. You should see two sample files. Press Escape to return to the draft.</p>
+<p>The switch changes a constant in the source. You’ll use the same idea to change how much the counter adds.</p>
+<h2>2. Set the step</h2>
+<p>The browser simulates the buttons below. It changes the Morrow source you download. Zeile compiles and runs that source in the next step.</p>
+<div class="lab" data-file="counter.mr">
+  <div class="controls" hidden>
+    <label>Add <select id="step"><option>1</option><option>2</option><option>5</option><option>10</option></select> per click</label>
+    <button id="increment" aria-live="polite">Count 0</button><button id="reset">Reset</button>
+  </div>
+  <a download="counter.mr" href="@base/learn/counter.mr">Download counter.mr ↓</a>
+  @counter
+</div>
+<p><code>init</code> starts at zero. Each click sends an <a href="@base/api/records/#editor.Action">Action</a> to <code>update</code>, which saves the new count as text. Zeile calls <code>view</code> to draw both buttons with the updated label. The test checks a click and a reset.</p>
+<h2>3. Run it in Zeile</h2>
+<ol>
+  <li>Open the downloaded <code>counter.mr</code>. Press <kbd>Space h m</kbd> in normal mode. Click the count in the Inspector, then reset it.</li>
+  <li>Change <code>STEP</code> in the editor and try another click. Press <kbd>Space h M</kbd> to run the test. Expect one pass and no editor access.</li>
+  <li>Choose <strong>Install a copy</strong>. Use the name <code>counter</code> if it’s free. Review the permission prompt and choose <strong>Load at startup</strong> to keep the plugin.</li>
+  <li>Type <code>:panel counter</code> and press Enter. If you picked another name, use that name instead. The count belongs to your panel. It resets when the plugin starts fresh.</li>
+</ol>
+<p>With the command-line archive you can also run the test from your download folder.</p>
+<pre><code>zeile plugin test counter.mr</code></pre>
+<h2>4. Change the file picker</h2>
+<p>Here’s the built-in file picker plugin. Try both filters. Only <code>src/main.rs</code> and <code>plugins/outline.mr</code> should remain in this sample.</p>
+<div class="lab" data-file="picker.mr">
+  <div class="controls" hidden>
+    <label><input id="source-only" type="checkbox"> Only Rust and Morrow</label>
+    <label><input id="skip-tests" type="checkbox"> Skip test folders</label>
+    <output id="files"></output>
+  </div>
+  <a download="picker.mr" href="@base/learn/picker.mr">Download picker.mr ↓</a>
+  @picker
+</div>
+<p>Open <code>picker.mr</code> and run its test. Install a copy as <code>my_files</code>. In <strong>Customize tools</strong>, select <strong>File picker</strong> and choose your copy. Open the picker in a project. Zeile applies the rules itself, so the plugin never reads your files.</p>
+<p>To undo the change, choose <strong>Use default</strong> for the file picker. Next, try a <a href="@base/split-apps/">resizable panel</a> or <a href="@base/sharing/">package your plugin</a>.</p>

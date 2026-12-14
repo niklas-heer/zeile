@@ -13,3 +13,6 @@
 .cloudflare/
 
 /site/public/registry/v1.json
+
+/site/node_modules/
+/site/public/docs/

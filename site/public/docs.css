@@ -1,0 +1,100 @@
+/* Shared between the current manual and archived editions. */
+.documentation [hidden] { display: none }
+.documentation :target { scroll-margin-top: 96px }
+.book { width: min(1120px,91%); margin-inline: auto; display: grid; grid-template-columns: minmax(0,218px) minmax(0,1fr); gap: 6% }
+.docs-tools { position: sticky; top: 0; z-index: 2; background: var(--bg); border-bottom: 1px solid var(--line); padding-block: 12px }
+.book input:not([type=checkbox]), .book select { min-width: 0; font: inherit; background: var(--surface); color: var(--text); border: 1px solid #444953; padding: 9px 12px; border-radius: 8px }
+#edition { font: 14px var(--mono); color: var(--amber) }
+#lookup { position: relative; font-size: 15px }
+#docs-search { width: 100%; padding-right: 42px }
+#lookup kbd { position: absolute; right: 12px; top: 9px; pointer-events: none }
+#results { position: absolute; top: calc(100% + 6px); background: var(--surface); border-radius: 10px; border: 1px solid #464955; box-shadow: 0 24px 80px #000b; width: 100%; max-height: 60dvh; overflow-y: auto; overscroll-behavior: contain }
+#results a, #results p { display: block; padding: 12px 16px; overflow-wrap: anywhere }
+#results a { border-top: 1px solid var(--line); font-weight: 600 }
+#results a:hover, #results [aria-selected] { background: #282c36; color: var(--amber) }
+#results small { font: 12px var(--mono); color: var(--amber); margin-right: 10px }
+#results span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 400; color: var(--muted) }
+main.book { padding-block: 44px 100px; align-items: start }
+.book aside { position: sticky; top: 90px; max-height: calc(100dvh - 110px); overflow-y: auto; padding: 6px; scrollbar-width: thin }
+.book aside nav { display: grid; gap: 0; font-size: 15px; color: #c4cbd6 }
+.book aside a { padding: 6px 12px; border-left: 2px solid var(--line); overflow-wrap: anywhere }
+.book aside a:hover, .book aside a[aria-current] { border-color: var(--amber); background: #ffba620c }
+.book aside details { margin-top: 30px }
+.book aside details nav { margin-top: 12px; font-size: 14px; color: var(--muted) }
+.book aside summary, .crumbs { cursor: pointer; font: 13px var(--mono); color: var(--muted) }
+.reader { overflow-wrap: anywhere; min-width: 0 }
+.crumbs { margin-bottom: 20px; cursor: auto }
+.crumbs a:last-child:not(:first-child) { float: right }
+.reader h1 { font-size: clamp(36px,4.6vw,58px) }
+.reader h2 { font-size: clamp(27px,3vw,35px); margin-top: 48px }
+.reader section > h2:first-child { margin-top: 0 }
+.reader section { margin-top: 34px; padding-top: 34px }
+.reader h3 { font-size: 23px }
+.reader article a { color: #ffca87; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: #ffba6266 }
+.reader article a:hover { color: #fff; text-decoration-color: currentColor }
+.reader article img { max-width: 100%; height: auto; border-radius: 10px }
+.reader p { max-width: 76ch }
+.reader ul, .reader ol { padding-left: 24px }
+.reader pre code { min-width: 0; white-space: pre; tab-size: 4 }
+.reader blockquote, .archive { margin: 0 0 28px; padding: 14px 20px; background: var(--surface); border-left: 3px solid var(--amber) }
+.archive a { color: var(--amber) }
+.reader .tiles, .catalog { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px }
+.tiles { margin: 26px 0 }
+.reader .tiles a, .reader .topics a, .reader .symbols a { text-decoration: none }
+.reader .tiles a { padding: 17px 20px; background: var(--surface); border: 1px solid #333842; border-radius: 12px; color: #bbc3d1; font-size: 15px }
+.reader .tiles strong { display: block; font: 650 22px/1.35 var(--display); margin-bottom: 4px; color: var(--amber) }
+.reader .tiles a:hover { border-color: var(--amber) }
+.topics, .symbols { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 22px }
+.reader .topics a, .topics strong, .symbols a { font-size: 14px; padding: 5px 10px; border-radius: 6px; border: 1px solid var(--line); color: #ccd1d9 }
+.reader .topics a:hover, .reader .symbols a:hover { border-color: var(--amber) }
+.symbols a { font: 13px/1.6 var(--mono) }
+.catalog section { margin: 0; padding: 18px 12px 20px 0 }
+.catalog h3 { margin-top: 0 }
+.catalog a { display: block; margin-top: 8px; width: fit-content }
+.table-wrap { overflow-x: auto }
+.bindings h2 { text-transform: capitalize }
+.bindings small { display: block; font: 12px var(--mono); color: var(--muted); margin-top: 3px }
+.bindings tr:target, .definition h2:target { background: #ffba621c }
+.binding-filter label { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 22px }
+.binding-filter input { flex: 1 }
+.binding-filter output { color: var(--muted); font-size: 14px }
+.reader .definition h2 { font-family: var(--mono); font-size: clamp(20px,2.4vw,27px) }
+.definition p { white-space: pre-line }
+.lab { margin-top: 20px; padding: 16px; border-radius: 14px; background: #191c24; border: 1px solid #393f4b }
+.controls { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 14px }
+.controls button { padding: 9px 16px; border-radius: 7px; background: #303541 }
+.controls #increment { color: #18120b; background: var(--amber); font-weight: 600 }
+.controls input { accent-color: var(--amber) }
+.lab pre { margin: 16px 0 0 }
+#files { font: 14px/1.65 var(--mono); width: 100%; white-space: pre-wrap }
+.endlinks { display: flex; justify-content: space-between; padding-top: 24px; margin-top: 48px; border-top: 1px solid var(--line) }
+@media (max-width: 800px) {
+  .book { grid-template-columns: 134px minmax(0,1fr); gap: 10px }
+  main.book { display: block; padding-block: 15px 64px }
+  #edition { font-size: 12px; padding: 6px }
+  #lookup { font-size: 16px }
+  #lookup kbd { display: none }
+  #results { width: 91vw; right: 0 }
+  #docs-search { padding-right: 6px; font-size: 16px }
+  .book aside { position: static; overflow: visible; max-height: none; padding: 0; margin-bottom: 24px }
+  .book aside > nav { display: flex; flex-wrap: wrap; gap: 6px 16px }
+  .book aside a { border: 0; padding: 2px 0 }
+  .book aside details { margin-top: 14px }
+  .book aside details:not(:focus-within) nav { max-height: 140px; overflow-y: auto }
+  .reader p, .reader li { font-size: 16px }
+}
+@media (max-width: 540px) {
+  .reader .tiles, .catalog { grid-template-columns: 1fr }
+  .reader .tiles { gap: 8px; margin-block: 16px }
+  .reader .tiles a { padding: 12px 15px }
+  .reader .tiles strong { font-size: 19px }
+  .reader pre { padding: 10px }
+  .reader article ul, .reader article ol { padding-left: 19px }
+}
+@media (max-width: 430px) {
+  .documentation .bar nav a:first-child { display: none }
+  .documentation .bar { width: 92%; gap: 8px }
+  .docs-tools .book { grid-template-columns: 123px minmax(0,1fr) }
+  .docs-tools #edition { font-size: 11px; padding: 3px }
+  .docs-tools #docs-search { padding-left: 8px }
+}

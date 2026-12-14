@@ -2,13 +2,21 @@
 
 The Cloudflare Worker `zeile-site` serves [zeile.nheer.com](https://zeile.nheer.com) directly from [public](public/). The [Wrangler configuration](wrangler.jsonc) binds only that hostname. The site serves static files and a generated registry. It needs no external fonts or API credentials.
 
+## Build the documentation
+
+From a full checkout, run `git fetch origin --tags` and `mise run site-build`. Use Node 22.22.2 or newer in the 22 series, 24.15 or newer in the 24 series, or Node 26 and npm. The task installs locked build dependencies, generates the pages, tests the site and checks the links. Set `ZEILE_BIN` to an absolute path to the release binary to test each downloadable tutorial variant as well.
+
+Edit the [manual](docs/manual.html), [lessons](docs/learn.html), [help](docs/help.html) and [guides](../docs/) in the repository. The [exporter](../crates/zeile-plugin-host/examples/docs_reference.rs) uses the compiler, permission table and default keymaps. [The generator](docs/build.mjs) writes the site under `public/docs/`. Git ignores this directory. Rebuild before every deployment.
+
+The current workspace version owns `/docs/` and its versioned URL. Older guides and manuals come from release tags. For releases before the first manual the site shows the tagged README. Search stays within the selected version. Historical builds never execute code from a tag.
+
 ## Prepare the archives
 
 From the repository root, update the workspace version, Cargo.lock, README, homepage and docs together. Check the real versions of the Arch and Homebrew packages before describing their availability. The macOS app has a separate [signing and notarization script](../scripts/release) that runs on a Mac.
 
 ```sh
 mise run check
-python3 site/check.py
+mise run site-build
 scripts/release-linux
 (cd build/release && sha256sum -c SHA256SUMS)
 ```
@@ -53,7 +61,7 @@ Use a GitHub draft to assemble all three archives from the same commit. On Apple
 
 Download the Mac files from the draft, compare their SHA-256 digests with the Mac build and combine them with the Linux digest in `SHA256SUMS`. Upload that file and the Linux tarball. Check the draft contents against the build outputs before pushing the annotated version tag and publishing. Download all four files again into an empty folder and run `sha256sum -c SHA256SUMS` before updating the site.
 
-From this directory, review the hostname and authenticate Wrangler with the account that manages the zone. The second command publishes to production.
+From this directory, review the hostname and authenticate Wrangler with the account that manages the zone. Wrangler checks the generated docs, release links and registry before uploading. The second command publishes to production.
 
 ```sh
 npx --yes wrangler@4.173.1 deploy --dry-run

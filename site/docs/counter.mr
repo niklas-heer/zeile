@@ -1,0 +1,37 @@
+import editor
+
+const STEP = 1
+
+pub pure fn init() -> editor.StateEnvelope {
+    editor.StateEnvelope(json: "0")
+}
+
+pub pure fn update(state: editor.StateEnvelope, event: editor.Event) -> editor.StateEnvelope {
+    if let editor.Event::Action(a) = event {
+        if a.name == "reset" { return init() }
+        if a.name == "add" {
+            let Some(n) = state.json.parse_int() else { return init() }
+            return editor.StateEnvelope(json: (n + STEP).to_string())
+        }
+    }
+    state
+}
+
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(
+        title: "Counter",
+        mode_name: "counter",
+        panel: editor.panel("sidebar", [
+            editor.button("total", "Count " + state.json, editor.Action(name: "add")),
+            editor.button("reset", "Reset", editor.Action(name: "reset")),
+        ]),
+    )
+}
+
+test "add one step and reset" {
+    let plus = editor.Event::Action(editor.Action(name: "add"))
+    let reset = editor.Event::Action(editor.Action(name: "reset"))
+    let next = update(init(), plus)
+    assert_eq(next.json, STEP.to_string())
+    assert_eq(update(next, reset), init())
+}
