@@ -2313,6 +2313,10 @@ impl Controller {
                 }
                 true
             }
+            "agent-new" => {
+                self.start_studio_draft();
+                true
+            }
             "env" | "environments" => {
                 self.open_environments();
                 true
@@ -3191,6 +3195,7 @@ impl EditorHost for Controller {
         let before = self.version;
         self.process_replies();
         self.poll_gallery();
+        self.poll_agent_models();
         self.poll_file_preview();
         self.poll_git_workbench();
         self.poll_forge();

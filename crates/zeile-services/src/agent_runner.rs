@@ -35,6 +35,7 @@ pub struct AgentRunRequest {
     pub runtime_mode: RuntimeMode,
     pub session_id: Option<String>,
     pub prompt: String,
+    pub attachments: Vec<crate::AgentAttachment>,
     /// An explicit executable path, primarily for testing against a local stub.
     pub binary_override: Option<PathBuf>,
 }
@@ -43,6 +44,7 @@ pub struct AgentRunRequest {
 #[serde(rename_all = "snake_case")]
 pub enum AgentStreamEvent {
     Delta(String),
+    Usage(crate::AgentUsage),
     ToolCall(AgentToolCall),
     FileChanged(AgentFileChange),
     SessionId(String),
@@ -144,6 +146,7 @@ fn redact_event(event: &mut AgentStreamEvent, keys: &[String]) {
             redact(&mut call.id);
             redact(&mut call.name);
             redact(&mut call.summary);
+            redact(&mut call.output);
             redact(&mut call.status);
             if let Some(path) = &mut call.file_path {
                 redact(path);
@@ -157,7 +160,7 @@ fn redact_event(event: &mut AgentStreamEvent, keys: &[String]) {
             redact(&mut approval.summary);
             redact(&mut approval.command_or_path);
         }
-        AgentStreamEvent::Completed { .. } => {}
+        AgentStreamEvent::Completed { .. } | AgentStreamEvent::Usage(_) => {}
     }
 }
 
@@ -184,6 +187,26 @@ fn resolve_program(override_path: Option<&Path>, name: &str) -> Result<PathBuf, 
     find_program(name).ok_or_else(|| format!("{name} is not on PATH"))
 }
 
+pub mod models;
+
+fn configure_agent_env(cmd: &mut Command, id: &str) {
+    // Only the corresponding official CLI may use its API key from the
+    // environment. BYOK transports authenticate through curl's stdin.
+    for name in api_key_names() {
+        if !matches!(
+            (id, name),
+            ("claude", "ANTHROPIC_API_KEY")
+                | ("codex", "OPENAI_API_KEY")
+                | ("gemini", "GEMINI_API_KEY")
+        ) {
+            cmd.env_remove(name);
+        }
+    }
+    if let Some(path) = crate::agent_providers::agent_path() {
+        cmd.env("PATH", path);
+    }
+}
+
 fn run_turn(
     req: &AgentRunRequest,
     cancelled: &AtomicBool,
@@ -192,6 +215,8 @@ fn run_turn(
     emit: &impl Fn(AgentStreamEvent),
 ) -> Result<Option<u64>, String> {
     let cwd = working_dir(req)?;
+    crate::AgentAttachment::check(&req.attachments, &req.provider_id)?;
+    let _staged;
     let override_path = req.binary_override.as_deref();
     let mut pipe_input = false;
     let mut whole_response = false;
@@ -200,13 +225,36 @@ fn run_turn(
         || req.provider_id.starts_with("acp:");
     let mut cmd = match req.provider_id.as_str() {
         "claude" | "codex" | "gemini" | "pi" => {
-            let invocation = build_cli_invocation(
+            let mut invocation = build_cli_invocation(
                 &req.provider_id,
                 &req.model,
                 req.runtime_mode,
                 req.session_id.as_deref(),
                 &req.prompt,
             )?;
+            if !req.attachments.is_empty() {
+                match req.provider_id.as_str() {
+                    "codex" | "pi" => {
+                        _staged = crate::agent_media::Staged::stage(
+                            &req.attachments,
+                            &req.provider_id,
+                            &mut invocation.args,
+                        )?
+                    }
+                    "claude" => {
+                        invocation.args.truncate(invocation.args.len() - 2);
+                        invocation
+                            .args
+                            .extend(["--input-format".into(), "stream-json".into()]);
+                        pipe_input = true;
+                        body = Some(format!(
+                            "{}\n",
+                            json!({"type":"user","message":{"role":"user","content":crate::agent_media::content("claude",&req.prompt,&req.attachments)}})
+                        ));
+                    }
+                    _ => return Err("Unsupported attachment".into()),
+                }
+            }
             let mut cmd = Command::new(resolve_program(override_path, invocation.program)?);
             if req.provider_id == "codex"
                 && req.session_id.as_ref().is_some_and(|id| !id.is_empty())
@@ -250,6 +298,7 @@ fn run_turn(
                 &req.model,
                 req.session_id.as_deref(),
                 &req.prompt,
+                &req.attachments,
             )?;
             let mut cmd = Command::new(resolve_program(override_path, "curl")?);
             cmd.args(invocation.args);
@@ -271,21 +320,7 @@ fn run_turn(
         return Err("agent command arguments contain a configured provider API key".into());
     }
 
-    // Only the corresponding official CLI may use its API key from the
-    // environment. BYOK transports authenticate through curl's stdin.
-    for name in api_key_names() {
-        if !matches!(
-            (req.provider_id.as_str(), name),
-            ("claude", "ANTHROPIC_API_KEY")
-                | ("codex", "OPENAI_API_KEY")
-                | ("gemini", "GEMINI_API_KEY")
-        ) {
-            cmd.env_remove(name);
-        }
-    }
-    if let Some(path) = crate::agent_providers::agent_path() {
-        cmd.env("PATH", path);
-    }
+    configure_agent_env(&mut cmd, &req.provider_id);
     cmd.current_dir(&cwd);
     if cancelled.load(Ordering::Acquire) {
         return Err("Agent turn cancelled".into());
@@ -393,6 +428,9 @@ impl TurnProgress {
         if let Some(previous) = self.tools.remove(&call.id) {
             if call.name.is_empty() {
                 call.name = previous.name;
+            }
+            if call.output.is_empty() {
+                call.output = previous.output;
             }
             if call.summary.is_empty() {
                 call.summary = previous.summary;
@@ -717,6 +755,11 @@ fn run_acp(
         let result = &v["result"];
         match expected {
             ACP_INITIALIZE => {
+                if !req.attachments.is_empty()
+                    && result["agentCapabilities"]["promptCapabilities"]["image"] != true
+                {
+                    return Err("This ACP adapter does not accept images".into());
+                }
                 if result["protocolVersion"] != 1 {
                     return Err("ACP agent did not negotiate protocol version 1".into());
                 }
@@ -746,21 +789,25 @@ fn run_acp(
                 emit(AgentStreamEvent::SessionId(id.into()));
                 if req.model.is_empty() {
                     expected = ACP_PROMPT;
-                    send_acp_prompt(process, id, &req.prompt)?;
+                    send_acp_prompt(process, id, req)?;
                 } else {
-                    let config_id = result["configOptions"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .find(|o| o["category"] == "model" && o["type"] == "select")
-                        .and_then(|o| o["id"].as_str())
-                        .ok_or("ACP agent does not expose a model selector")?;
                     expected = ACP_MODEL;
-                    process.send(build_acp_request(
-                        expected,
-                        "session/set_config_option",
-                        json!({"sessionId": id, "configId": config_id, "value": req.model}),
-                    ))?;
+                    let (method, params) = if let Some(config_id) =
+                        models::model_option(result).and_then(|o| o["id"].as_str())
+                    {
+                        (
+                            "session/set_config_option",
+                            json!({"sessionId":id,"configId":config_id,"value":req.model}),
+                        )
+                    } else if result["models"]["availableModels"].is_array() {
+                        (
+                            "session/set_model",
+                            json!({"sessionId":id,"modelId":req.model}),
+                        )
+                    } else {
+                        return Err("ACP agent does not expose a model selector".into());
+                    };
+                    process.send(build_acp_request(expected, method, params))?;
                 }
             }
             ACP_MODEL => {
@@ -768,30 +815,37 @@ fn run_acp(
                 send_acp_prompt(
                     process,
                     session.as_deref().ok_or("ACP session ID is missing")?,
-                    &req.prompt,
+                    req,
                 )?;
             }
-            ACP_PROMPT => match result["stopReason"].as_str() {
-                Some("end_turn" | "stop") => return Ok(()),
-                Some("max_tokens") => return Err("ACP agent reached its token limit".into()),
-                Some("max_turn_requests") => {
-                    return Err("ACP agent reached its request limit".into());
+            ACP_PROMPT => {
+                progress.accept("acp", &line, emit)?;
+                match result["stopReason"].as_str() {
+                    Some("end_turn" | "stop") => return Ok(()),
+                    Some("max_tokens") => return Err("ACP agent reached its token limit".into()),
+                    Some("max_turn_requests") => {
+                        return Err("ACP agent reached its request limit".into());
+                    }
+                    Some("refusal") => return Err("ACP agent refused the request".into()),
+                    Some("cancelled") => return Err("Agent turn cancelled".into()),
+                    _ => return Err("ACP agent returned no recognized stop reason".into()),
                 }
-                Some("refusal") => return Err("ACP agent refused the request".into()),
-                Some("cancelled") => return Err("Agent turn cancelled".into()),
-                _ => return Err("ACP agent returned no recognized stop reason".into()),
-            },
+            }
             _ => unreachable!("all sent ACP requests have known ids"),
         }
     }
 }
 
-fn send_acp_prompt(process: &AgentProcess, session: &str, prompt: &str) -> Result<(), String> {
+fn send_acp_prompt(
+    process: &AgentProcess,
+    session: &str,
+    req: &AgentRunRequest,
+) -> Result<(), String> {
     process.send(build_acp_request(
         ACP_PROMPT,
         "session/prompt",
         json!({
-            "sessionId": session, "prompt": [{"type": "text", "text": prompt}],
+            "sessionId": session, "prompt": crate::agent_media::content("acp",&req.prompt,&req.attachments),
         }),
     ))
 }

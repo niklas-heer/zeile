@@ -4736,13 +4736,16 @@ mod wave6c {
         }
         // A query that names no setting lists none, and an empty `>` is commands only.
         c.open_palette(">");
-        // The app provides Choose environment alongside the core commands.
-        let (environment, commands) = picker(&c).rows.split_last().expect("command rows");
-        assert_eq!(environment.detail, "open_environments");
-        assert!(
-            commands
-                .iter()
-                .eq(c.palette_rows("").iter().map(|(row, _)| row))
+        let commands = c.palette_rows("");
+        let (core, native) = picker(&c).rows.split_at(commands.len());
+        assert!(core.iter().eq(commands.iter().map(|(row, _)| row)));
+        let mut expected = vec!["agent-new", "open_environments"];
+        if cfg!(target_os = "macos") {
+            expected.push("install_cli");
+        }
+        assert_eq!(
+            native.iter().map(|r| r.detail.as_str()).collect::<Vec<_>>(),
+            expected
         );
         keys(&mut c, "\u{1b}");
         c.open_palette(">split");
@@ -6175,6 +6178,7 @@ mod wave2_v060 {
             AgentStreamEvent::Delta("Reading ".into()),
             AgentStreamEvent::Delta("the parser.".into()),
             AgentStreamEvent::ToolCall(AgentToolCall {
+                output: String::new(),
                 id: "tc-1".into(),
                 name: "Edit".into(),
                 summary: "src/parser.rs".into(),

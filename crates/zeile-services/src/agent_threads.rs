@@ -26,6 +26,7 @@ pub enum ThreadStatus {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentToolCall {
+    pub output: String,
     pub id: String,
     pub name: String,
     pub summary: String,
@@ -54,7 +55,17 @@ pub struct AgentApproval {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct AgentUsage {
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+    pub cached: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AgentTurn {
+    pub usage: AgentUsage,
+    pub first_text_ms: Option<u64>,
     pub id: String,
     pub role: String,
     pub text: String,
@@ -70,6 +81,7 @@ pub struct AgentTurn {
 pub struct AgentPreferences {
     pub paths: std::collections::BTreeMap<String, PathBuf>,
     pub recent_first: bool,
+    pub focus_only: bool,
     pub hide_repot: bool,
     pub preferred_provider: String,
     pub models: std::collections::BTreeMap<String, String>,
@@ -205,6 +217,13 @@ impl AgentThreadStore {
             )
             .map(|_| ())
             .map_err(|e| e.to_string())
+    }
+
+    /// Read a snapshot for local statistics without creating or migrating a store.
+    pub fn read_threads(path: &Path) -> Result<Vec<AgentThread>, String> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| e.to_string())?;
+        Self { conn }.list_threads()
     }
 
     pub fn list_threads(&self) -> Result<Vec<AgentThread>, String> {

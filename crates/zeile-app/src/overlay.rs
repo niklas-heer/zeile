@@ -104,6 +104,7 @@ enum PaletteEntry {
     Setting(&'static str),
     /// Opens the native environments chooser (presets + saved profiles).
     Environments,
+    NewAgentThread,
     #[cfg(target_os = "macos")]
     InstallCli,
 }
@@ -2177,6 +2178,7 @@ impl Controller {
                     self.start = None;
                 }
                 Some(PaletteEntry::Setting(id)) => self.pick_setting(id),
+                Some(PaletteEntry::NewAgentThread) => self.start_studio_draft(),
                 Some(PaletteEntry::Environments) => self.open_environments(),
                 #[cfg(target_os = "macos")]
                 Some(PaletteEntry::InstallCli) if self.opts.system => zeile_app::install_mac_cli(),
@@ -2866,6 +2868,13 @@ fn mac_cli_installer_is_searchable() {
 /// Native actions that aren't editor key bindings.
 fn application_rows(query: &str) -> impl Iterator<Item = (i64, PickerRow, PaletteEntry)> + '_ {
     [
+        (
+            "New agent thread",
+            "agent-new",
+            "Agent Studio new thread",
+            "Agents",
+            PaletteEntry::NewAgentThread,
+        ),
         (
             "Choose environment",
             "open_environments",

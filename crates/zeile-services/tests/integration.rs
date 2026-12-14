@@ -1178,6 +1178,7 @@ printf '%s\n' '{"type":"result","subtype":"success","session_id":"mock-session",
 
     for (id, dir) in [("a", &a), ("b", &b)] {
         let request = AgentRunRequest {
+            attachments: vec![],
             thread_id: id.into(),
             project_path: dir.path().to_path_buf(),
             working_dir: ".zeile-worktrees/a".into(),
@@ -1250,6 +1251,7 @@ exec sleep 60
     );
     let mut hub = ServiceHub::new(ServiceHubConfig::new(dir.path()));
     let request = AgentRunRequest {
+        attachments: vec![],
         thread_id: "cancel".into(),
         project_path: dir.path().to_path_buf(),
         provider_id: "claude".into(),
@@ -1313,6 +1315,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
     );
     let mut hub = ServiceHub::new(ServiceHubConfig::new(dir.path()));
     hub.start_agent_turn(AgentRunRequest {
+        attachments: vec![],
         thread_id: "acp-thread".into(),
         project_path: dir.path().to_path_buf(),
         provider_id: "acp".into(),
@@ -1404,6 +1407,7 @@ printf '%s\n' 'data: {"type":"response.completed","response":{"id":"safe-id"}}' 
     );
     let mut hub = ServiceHub::new(ServiceHubConfig::new(dir.path()));
     hub.start_agent_turn(AgentRunRequest {
+        attachments: vec![],
         thread_id: "http".into(),
         project_path: dir.path().to_path_buf(),
         provider_id: "openai-api".into(),
@@ -1462,6 +1466,7 @@ JSON
     );
     let mut hub = ServiceHub::new(ServiceHubConfig::new(dir.path()));
     hub.start_agent_turn(AgentRunRequest {
+        attachments: vec![],
         thread_id: "pi".into(),
         project_path: dir.path().to_owned(),
         provider_id: "pi".into(),
@@ -1527,6 +1532,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
         );
         let mut hub = ServiceHub::new(ServiceHubConfig::new(dir.path()));
         hub.start_agent_turn(AgentRunRequest {
+            attachments: vec![],
             thread_id: "thread".into(),
             provider_id: id.into(),
             project_path: dir.path().to_owned(),
@@ -1543,4 +1549,76 @@ printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
     }
     assert!(validate_agent_binary(std::path::Path::new("/bin/sh")).is_err());
     assert!(validate_agent_binary(std::path::Path::new("./my-adapter")).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn studio_images_reach_cli_transports_and_temporary_files_expire() {
+    use zeile_services::{AgentAttachment, AgentRunRequest, AgentStreamEvent};
+    let dir = TempDir::new("agent-images");
+    let mut hub = ServiceHub::new(ServiceHubConfig::new(dir.path()));
+    for (provider, script) in [
+        (
+            "claude",
+            r#"
+case "$*" in *"--input-format stream-json"*) ;; *) exit 1 ;; esac
+case "$*" in *"my prompt"*|*iVBOR*) exit 2 ;; esac
+body=$(cat)
+case "$body" in *'image/png'*) ;; *) exit 3 ;; esac
+case "$body" in *'my prompt'*) ;; *) exit 4 ;; esac
+echo '{"type":"result","subtype":"success","usage":{"input_tokens":88,"output_tokens":5}}'
+"#,
+        ),
+        (
+            "codex",
+            r#"
+while [ "$1" != --image ]; do shift; done
+[ -s "$2" ] && [ "$3" = -- ] && [ "$4" = "my prompt" ] || exit 1
+echo "$2" > staged-path
+echo '{"type":"item.completed","item":{"id":"a","type":"command_execution","command":"pwd","exit_code":0,"aggregated_output":"test output"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":88,"output_tokens":5}}'
+"#,
+        ),
+        (
+            "pi",
+            r#"
+for arg do
+    case "$arg" in @*) image=${arg#@} ;; esac
+done
+[ -s "$image" ]
+echo "$image" > staged-path
+[ "$(cat)" = "my prompt" ]
+echo '{"type":"message_end","message":{"role":"assistant","usage":{"input":88,"output":5}}}'
+echo '{"type":"agent_end"}'
+"#,
+        ),
+    ] {
+        let bin = agent_script(&dir, provider, script);
+        let image =
+            AgentAttachment::new("shot.png", b"\x89PNG\r\n\x1a\n".as_slice().into()).unwrap();
+        hub.start_agent_turn(AgentRunRequest {
+            thread_id: provider.into(),
+            provider_id: provider.into(),
+            project_path: dir.path().to_owned(),
+            prompt: "my prompt".into(),
+            binary_override: Some(bin),
+            attachments: vec![image],
+            ..Default::default()
+        })
+        .unwrap();
+        let events = wait_agent_events(&mut hub, |e| e.iter().any(|(_, e)| terminal_event(e)));
+        assert!(
+            matches!(events.last().unwrap().1, AgentStreamEvent::Completed { .. }),
+            "{provider}: {events:?}"
+        );
+        assert!(events.iter().any(|(_,e)|matches!(e,AgentStreamEvent::Usage(u) if u.input==Some(88) && u.output==Some(5))),"{provider}: {events:?}");
+        if provider == "codex" {
+            assert!(events.iter().any(|(_,e)|matches!(e,AgentStreamEvent::ToolCall(c) if c.output.contains("test output"))));
+        }
+        if provider != "claude" {
+            let path = std::fs::read_to_string(dir.path().join("staged-path")).unwrap();
+            assert!(!std::path::Path::new(path.trim()).exists());
+        }
+    }
+    hub.shutdown();
 }

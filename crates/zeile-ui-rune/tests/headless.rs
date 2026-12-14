@@ -3004,6 +3004,7 @@ mod wave2_v060 {
                             file_path: "src/lexer.rs".into(),
                             status: "done".into(),
                             duration_ms: 120,
+                            output: "File updated".into(),
                         }],
                         streaming: true,
                         ..AgentTurnView::default()
@@ -3249,6 +3250,98 @@ mod wave2_v060 {
                 .is_empty(),
             "sending clears the composer"
         );
+    }
+
+    #[test]
+    fn agent_follow_pauses_during_review_and_resumes_at_latest() {
+        let mut view = studio();
+        view.thread.as_mut().unwrap().turns[1].text = "Long reply.\n\n".repeat(55);
+        let mut rt = runtime_with(view);
+        let area = rect_of(&rt, "agent-turns");
+        let offset = |r: &Runtime<UiState>| r.scroll_offset_f64("agent-turns").unwrap().1;
+        let bottom = offset(&rt);
+        assert!(bottom > 100., "starts at latest {bottom}");
+        rt.wheel(area[0] + 30., area[1] + 50., 280.);
+        settle(&mut rt);
+        assert!(offset(&rt) < bottom - 35.);
+        click(&mut rt, "agent-latest");
+        settle(&mut rt);
+        assert!(offset(&rt) >= bottom - 1.);
+    }
+
+    #[test]
+    fn agent_studio_keeps_approval_and_input_visible_on_small_windows() {
+        for size in [(700., 580.), (1024., 640.), (1440., 900.)] {
+            let mut view = studio();
+            view.peers = vec![("two".into(), "Zeile · Review".into())];
+            let mut h = SimpleHost::new(Workspace::with_text(RUST));
+            h.set_agent_studio(Some(view));
+            let mut rt = zeile_ui_rune::build_app(Box::new(h), LaunchSpec::default())
+                .headless_runtime(size, Env::new(true, 1.));
+            settle(&mut rt);
+            click(&mut rt, "agent-stats");
+            for k in [
+                "agent-usage",
+                "agent-approve",
+                "agent-deny",
+                "agent-composer-text",
+                "agent-stop",
+            ] {
+                let [x, y, w, h] = rect_of(&rt, k);
+                assert!(
+                    x >= 0.
+                        && y >= 0.
+                        && w > 0.
+                        && h > 0.
+                        && x + w <= size.0 + 1.
+                        && y + h <= size.1 + 1.,
+                    "{size:?} {k} at {:?}",
+                    [x, y, w, h]
+                );
+            }
+            click(&mut rt, "agent-stats-close");
+            click(&mut rt, "agent-tools");
+            click(&mut rt, "agent-connect");
+            click(&mut rt, "agent-read-0");
+            assert!(agent_cmds(&rt).contains(&AgentStudioCmd::Local("/read two".into())));
+        }
+    }
+
+    #[test]
+    fn agent_editing_and_inspection_are_interactive() {
+        let mut view = studio();
+        let th = view.thread.as_mut().unwrap();
+        th.pending_approval = None;
+        th.state = AgentThreadState::Done;
+        th.turns[1].text = "## Test **report**\n\n```morrow\nimport editor\n```".into();
+        th.turns[1].streaming = false;
+        let mut rt = runtime_with(view);
+        assert!(rt.find("agent-turn-1-text-preview-0").is_some());
+        click(&mut rt, "agent-tool-1-0");
+        assert!(rt.find("agent-output-1-0").is_some());
+        click(&mut rt, "agent-tool-1-0");
+        assert!(rt.find("agent-output-1-0").is_none());
+        click(&mut rt, "agent-stats");
+        assert!(rt.find("agent-usage").is_some());
+        click(&mut rt, "agent-stats-close");
+        click(&mut rt, "agent-composer-input");
+        type_text(&mut rt, "ab");
+        press(&mut rt, Key::Left);
+        type_text(&mut rt, "c");
+        assert_eq!(host(&rt).agent_studio_view().unwrap().composer.text, "acb");
+        assert!(rt.find("agent-typing").is_some());
+        click(&mut rt, "agent-format-bold");
+        type_text(&mut rt, "é");
+        assert_eq!(
+            host(&rt).agent_studio_view().unwrap().composer.text,
+            "ac**é**b"
+        );
+        click(&mut rt, "agent-preview");
+        assert!(rt.find("agent-draft-preview").is_some());
+        click(&mut rt, "agent-attach");
+        assert!(agent_cmds(&rt).contains(&AgentStudioCmd::BeginField(
+            zeile_ui_rune::AgentField::Attachment
+        )));
     }
 
     #[test]

@@ -5693,6 +5693,7 @@ dependencies = [
 name = "zeile-ui-rune"
 version = "1.4.0"
 dependencies = [
+ "pulldown-cmark",
  "rune",
  "rune-mermaid",
  "zeile-core",

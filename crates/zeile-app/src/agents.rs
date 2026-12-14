@@ -11,6 +11,10 @@
 //!
 //! [`ServiceReply::AgentStream`]: zeile_services::ServiceReply::AgentStream
 
+mod actions;
+mod catalog;
+mod stats;
+pub(crate) use stats::usage_report;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -266,6 +270,10 @@ pub(crate) struct AgentStudio {
     pub(crate) show_providers: bool,
     pub(crate) provider_menu: bool,
     pub(crate) model_menu: bool,
+    catalog: catalog::Catalog,
+    media: Vec<zeile_services::AgentAttachment>,
+    media_drafts: BTreeMap<String, Vec<zeile_services::AgentAttachment>>,
+    local_result: String,
     /// The view the UI reads while the studio is open.
     pub(crate) view: Option<AgentStudioView>,
     /// The read-only side-by-side comparison: `(baseline id, compared id)`, the compared
@@ -337,6 +345,10 @@ impl AgentStudio {
             show_providers: false,
             provider_menu: false,
             model_menu: false,
+            catalog: Default::default(),
+            media: vec![],
+            media_drafts: BTreeMap::new(),
+            local_result: String::new(),
             view: None,
             compare: None,
             seq: 0,
@@ -474,6 +486,7 @@ impl AgentStudio {
                         .tool_calls
                         .iter()
                         .map(|c| AgentToolCallView {
+                            output: c.output.clone(),
                             name: c.name.clone(),
                             summary: c.summary.clone(),
                             file_path: c.file_path.clone().unwrap_or_default(),
@@ -561,8 +574,17 @@ impl AgentStudio {
             .collect();
         let open = threads.len();
         threads.sort_by_key(|t| std::cmp::Reverse(t.updated_ms));
+        let focused = self.prefs.focus_only && !self.settled && !browsing;
+        if focused {
+            threads.retain(|t| {
+                matches!(
+                    t.status,
+                    ThreadStatus::Working | ThreadStatus::WaitingApproval
+                )
+            });
+        }
         let recent = self.prefs.recent_first;
-        if !recent && !self.settled && matches(&root.to_string_lossy()) {
+        if !focused && !recent && !self.settled && matches(&root.to_string_lossy()) {
             add_group(&mut groups, root_name, root);
         }
         for t in threads {
@@ -616,7 +638,7 @@ impl AgentStudio {
         }
         let with_threads = groups.len();
         for (name, path) in projects {
-            if self.settled || (recent && !browsing) {
+            if focused || self.settled || (recent && !browsing) {
                 break;
             }
             if !matches(name) && !matches(&path.to_string_lossy()) {
@@ -640,8 +662,21 @@ impl AgentStudio {
         });
         AgentStudioView {
             recent_first: recent,
+            catalog: self.catalog_view(),
+            stats: self.studio_stats(),
+            peers: self
+                .threads
+                .iter()
+                .filter(|t| !t.settled && t.id != self.active)
+                .take(100)
+                .map(|t| (t.id.clone(), format!("{} · {}", t.project_name, t.title)))
+                .collect(),
+            attachments: self.media.iter().map(|f| f.name.clone()).collect(),
+            local_result: self.local_result.clone(),
             settled: self.settled,
-            active_count: if self.settled {
+            active_count: if focused {
+                groups.iter().map(|g| g.threads.len()).sum()
+            } else if self.settled {
                 self.threads.len() - open
             } else {
                 open
@@ -830,7 +865,7 @@ impl Controller {
 
     fn rescan_agents(&mut self) {
         let providers = zeile_services::discover_with_paths(&self.agents.prefs.paths);
-        self.agents.set_providers(providers);
+        self.replace_discovery(providers);
     }
 
     fn save_agent_preferences(
@@ -849,12 +884,10 @@ impl Controller {
         let input = a.input.trim().to_owned();
         match a.field.clone() {
             None => return Ok(()),
+            Some(AgentField::Attachment) => self.add_files(vec![input.into()])?,
             Some(AgentField::Search) => self.agents.query = input,
             Some(AgentField::Model) => {
-                if input.len() > 200
-                    || input.starts_with('-')
-                    || input.chars().any(char::is_whitespace)
-                {
+                if !input.is_empty() && !zeile_services::valid_model_id(&input) {
                     return Err("Enter a model ID without spaces".into());
                 }
                 self.choose_agent_model(input);
@@ -903,6 +936,12 @@ impl Controller {
         } else {
             a.active.clone()
         };
+        a.local_result.clear();
+        if !a.media.is_empty() {
+            a.media_drafts
+                .insert(key.clone(), std::mem::take(&mut a.media));
+        }
+        a.media = a.media_drafts.remove(&new_key).unwrap_or_default();
         let text = std::mem::take(&mut a.composer.text);
         if !text.is_empty() {
             a.drafts.insert(key, text);
@@ -1010,6 +1049,21 @@ impl Controller {
 
     /// An action from the studio.
     pub(crate) fn agent_command(&mut self, cmd: AgentStudioCmd) {
+        if matches!(
+            &cmd,
+            AgentStudioCmd::AttachFiles(_)
+                | AgentStudioCmd::PasteImage(_)
+                | AgentStudioCmd::RemoveAttachment(_)
+                | AgentStudioCmd::InsertDraft(_)
+                | AgentStudioCmd::PreviewCode(_)
+                | AgentStudioCmd::Local(_)
+        ) && (self.agents.compare.is_some()
+            || self.agents.settled
+            || self.agents.show_providers
+            || self.agents.field.is_some())
+        {
+            return;
+        }
         // The comparison is read-only: nothing sends, edits the composer, or answers an
         // approval while it is open, whatever sent the command.
         if self.agents.compare.is_some()
@@ -1047,6 +1101,74 @@ impl Controller {
         }
         self.agents.notice.clear();
         match cmd {
+            AgentStudioCmd::AttachFiles(paths) => {
+                if let Err(e) = self.add_files(paths) {
+                    self.agents.notice = e;
+                }
+            }
+            AgentStudioCmd::PasteImage(data) => {
+                match zeile_services::AgentAttachment::new("Screenshot.png", data) {
+                    Ok(f) => {
+                        self.agents.media.push(f);
+                        if let Err(e) =
+                            zeile_services::AgentAttachment::check(&self.agents.media, "gemini-api")
+                        {
+                            self.agents.media.pop();
+                            self.agents.notice = e;
+                        }
+                    }
+                    Err(e) => self.agents.notice = e,
+                }
+            }
+            AgentStudioCmd::RemoveAttachment(i) => {
+                if i < self.agents.media.len() {
+                    self.agents.media.remove(i);
+                }
+            }
+            AgentStudioCmd::InsertDraft(text) => {
+                self.insert_agent_text(&text);
+                self.agents.local_result.clear();
+            }
+            AgentStudioCmd::Local(cmd) => {
+                if cmd.is_empty() {
+                    self.agents.local_result.clear();
+                } else {
+                    self.local_action(&cmd, false);
+                }
+            }
+            AgentStudioCmd::PreviewCode(source) => {
+                self.close_agent_studio();
+                self.open_scratch("agent_view.mr", &source, zeile_core::LanguageId::Morrow);
+                self.request_plugin_check(false);
+                return;
+            }
+            AgentStudioCmd::ToggleFocusOnly => {
+                let mut prefs = self.agents.prefs.clone();
+                prefs.focus_only = !prefs.focus_only;
+                if let Err(e) = self.save_agent_preferences(prefs) {
+                    self.agents.notice = e
+                }
+                self.agents.query.clear();
+                self.agents.field = None;
+                self.show_agent_list(false);
+            }
+            AgentStudioCmd::RefreshModels(all) => self.scan_models(all, true),
+            AgentStudioCmd::DefaultModel(m) => self.update_model_default(m),
+            AgentStudioCmd::FilterModels(q) => {
+                self.agents.catalog.query = q.chars().take(256).collect();
+                self.agents.catalog.index = 0;
+            }
+            AgentStudioCmd::MoveModel(step) => {
+                let n = self
+                    .agents
+                    .view
+                    .as_ref()
+                    .map_or(0, |v| v.model_choices().len());
+                let index = &mut self.agents.catalog.index;
+                *index = index
+                    .saturating_add_signed(step as isize)
+                    .min(n.saturating_sub(1));
+            }
             AgentStudioCmd::RefreshProviders => {
                 if self.agents_live() {
                     self.rescan_agents();
@@ -1156,7 +1278,7 @@ impl Controller {
                     self.select_agent_thread(&id);
                 }
             }
-            AgentStudioCmd::NewThread => self.agent_draft(None),
+            AgentStudioCmd::NewThread => self.new_studio_draft(),
             AgentStudioCmd::NewThreadIn(path) => self.agent_draft(Some(PathBuf::from(path))),
             AgentStudioCmd::DeleteThread(id) => self.delete_agent_thread(&id),
             AgentStudioCmd::SendPrompt => self.send_agent_prompt(),
@@ -1239,6 +1361,11 @@ impl Controller {
             }
             AgentStudioCmd::ToggleModelMenu => {
                 self.agents.model_menu = !self.agents.model_menu;
+                self.agents.catalog.query.clear();
+                self.agents.catalog.index = 0;
+                if self.agents.model_menu {
+                    self.scan_models(false, false);
+                }
                 self.agents.provider_menu = false;
             }
             AgentStudioCmd::CloseMenus => {
@@ -1393,6 +1520,15 @@ impl Controller {
         if a.settled || a.thread(&a.active).is_some_and(|t| t.settled) {
             return;
         }
+        let original = a.composer.text.trim().to_owned();
+        if self.local_action(&original, true) {
+            return;
+        }
+        let a = &self.agents;
+        if let Err(e) = zeile_services::AgentAttachment::check(&a.media, &a.composer.provider_id) {
+            self.agents.notice = e;
+            return;
+        }
         // Old ACP sessions used the OpenCode fallback before it had its own entry.
         let legacy_acp = a.thread(&a.active).is_some_and(|t| t.provider_id == "acp")
             && !a.prefs.paths.contains_key("acp");
@@ -1407,7 +1543,7 @@ impl Controller {
             self.agents.show_providers = true;
             return;
         }
-        let prompt = self.agents.composer.text.trim().to_owned();
+        let mut prompt = self.agents.composer.text.trim().to_owned();
         if prompt.is_empty() {
             return;
         }
@@ -1434,6 +1570,8 @@ impl Controller {
             );
             return;
         }
+        let media = std::mem::take(&mut self.agents.media);
+        self.agents.local_result.clear();
         self.agents.composer.text.clear();
         self.agents.query.clear();
         let live = self.agents_live();
@@ -1449,13 +1587,27 @@ impl Controller {
         t.turns.push(AgentTurn {
             id: format!("{id}-u{}", t.turns.len()),
             role: "user".to_owned(),
-            text: prompt.clone(),
+            text: if media.is_empty() {
+                prompt.clone()
+            } else {
+                format!(
+                    "{}\n\nAttached · {}",
+                    prompt,
+                    media
+                        .iter()
+                        .map(|f| f.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            },
             ts_ms: now,
             ..AgentTurn::default()
         });
         t.status = ThreadStatus::Working;
         t.updated_ms = now;
+        let attachments = zeile_services::AgentAttachment::prepare(&media, &mut prompt);
         let req = AgentRunRequest {
+            attachments,
             thread_id: id.clone(),
             project_path: t.project_path.clone(),
             working_dir: t
@@ -1515,6 +1667,7 @@ impl Controller {
             self.show_agent_list(self.agents.settled);
         }
         self.agents.drafts.remove(id);
+        self.agents.media_drafts.remove(id);
     }
 
     /// Answers thread `id`'s pending approval (`approval_id` must match when given).
@@ -1581,8 +1734,37 @@ impl Controller {
                 return;
             };
             t.updated_ms = now;
+            let started = t
+                .turns
+                .iter()
+                .rev()
+                .find(|x| x.role == "user")
+                .map(|x| x.ts_ms)
+                .unwrap_or(now);
             match event {
+                AgentStreamEvent::Usage(new) => {
+                    let sum = t.provider_id == "pi";
+                    let total = &mut assistant_turn(t).usage;
+                    for (field, n) in [
+                        (&mut total.input, new.input),
+                        (&mut total.output, new.output),
+                        (&mut total.cached, new.cached),
+                    ] {
+                        if let Some(n) = n {
+                            *field = Some(if sum {
+                                field.unwrap_or(0).saturating_add(n)
+                            } else {
+                                n
+                            });
+                        }
+                    }
+                }
                 AgentStreamEvent::Delta(text) => {
+                    if !text.is_empty() {
+                        assistant_turn(t)
+                            .first_text_ms
+                            .get_or_insert(now.saturating_sub(started));
+                    }
                     if t.status == ThreadStatus::Idle || t.status == ThreadStatus::Done {
                         t.status = ThreadStatus::Working;
                     }
@@ -1612,7 +1794,11 @@ impl Controller {
                     t.status = ThreadStatus::Done;
                     t.pending_approval = None;
                     let turn = assistant_turn(t);
-                    turn.duration_ms = duration_ms;
+                    turn.duration_ms = if duration_ms == 0 {
+                        now.saturating_sub(started)
+                    } else {
+                        duration_ms
+                    };
                     for c in &mut turn.tool_calls {
                         if c.status == "running" || c.status == "pending" {
                             c.status = "done".to_owned();
@@ -1714,7 +1900,7 @@ impl Controller {
                 Ok(())
             }
             "focus" => {
-                self.agents.active = id.to_owned();
+                self.select_agent_thread(id);
                 Ok(())
             }
             _ => return None,
@@ -1757,6 +1943,48 @@ mod tests {
             );
             assert!(!slug.starts_with('-') && !slug.ends_with('-'));
         }
+    }
+
+    #[test]
+    fn studio_defaults_and_declutter_survive_restart_independently_of_thread_model() {
+        use AgentStudioCmd::*;
+        let dir = crate::test_dir("agent-defaults");
+        let db = dir.join("private/threads.db");
+        let mut opts = crate::controller::ControllerOptions::isolated(&dir);
+        opts.agent_threads_path = Some(db.clone());
+        let mut c = Controller::new(opts);
+        c.agents.set_providers(crate::scenes::demo_providers());
+        for (id, status) in [
+            ("working", ThreadStatus::Working),
+            ("approval", ThreadStatus::WaitingApproval),
+            ("done", ThreadStatus::Done),
+        ] {
+            c.agents.insert(AgentThread {
+                id: id.into(),
+                title: id.into(),
+                project_path: dir.clone(),
+                provider_id: "claude".into(),
+                status,
+                model: "original".into(),
+                ..Default::default()
+            });
+        }
+        c.open_agent_studio();
+        c.agent_command(SelectThread("done".into()));
+        c.agent_command(DefaultModel(Some("provider/custom".into())));
+        assert_eq!(c.agents.composer.model, "original");
+        c.agent_command(ToggleFocusOnly);
+        let ids = c.agents.view.as_ref().unwrap().thread_ids();
+        assert_eq!(ids.len(), 2);
+        assert!(!ids.contains(&"done"));
+        c.agent_command(NewThread);
+        assert_eq!(c.agents.composer.model, "provider/custom");
+        let prefs = AgentThreadStore::read_preferences(&db).unwrap();
+        assert!(prefs.focus_only);
+        assert_eq!(prefs.models["claude"], "provider/custom");
+        c.agent_command(DefaultModel(None));
+        assert_ne!(c.agents.composer.model, "provider/custom");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2080,6 +2308,68 @@ mod tests {
         }
     }
 
+    #[test]
+    fn studio_automations_and_attachments_never_send_or_mix_drafts() {
+        use AgentStudioCmd::*;
+        let dir = crate::test_dir("agent-coordination");
+        let mut opts = crate::controller::ControllerOptions::isolated(&dir);
+        opts.config_path = Some(dir.join("config.mr"));
+        let functions = dir.join("studio");
+        std::fs::create_dir_all(&functions).unwrap();
+        std::fs::write(
+            functions.join("shout.mr"),
+            "pub pure fn run(input: String) -> String { input.to_uppercase() }",
+        )
+        .unwrap();
+        let mut c = Controller::new(opts);
+        for id in ["a", "b"] {
+            c.agents.insert(AgentThread {
+                id: id.into(),
+                project_name: id.into(),
+                project_path: dir.join(id),
+                provider_id: "codex".into(),
+                ..Default::default()
+            });
+        }
+        c.open_agent_studio();
+        c.agent_command(SelectThread("a".into()));
+        c.agent_command(ComposerEdit("in progress".into()));
+        c.agent_command(PasteImage(b"\x89PNG\r\n\x1a\n".as_slice().into()));
+        c.agent_command(SelectThread("b".into()));
+        assert!(c.agents.media.is_empty());
+        c.agent_command(ComposerEdit("/run shout straße".into()));
+        c.agent_command(SendPrompt);
+        assert_eq!(c.agents.local_result, "STRASSE", "{}", c.agents.notice);
+        c.agent_command(ComposerEdit("/message a Ready to review".into()));
+        c.agent_command(SendPrompt);
+        assert_eq!(c.agents.active, "a");
+        assert!(c.agents.composer.text.starts_with("in progress"));
+        assert!(c.agents.composer.text.ends_with("Ready to review"));
+        assert_eq!(c.agents.media.len(), 1);
+        assert!(c.agents.threads.iter().all(|t| t.turns.is_empty()));
+        c.apply_agent_event("b", AgentStreamEvent::Delta("second reply".into()));
+        c.apply_agent_event(
+            "b",
+            AgentStreamEvent::Usage(zeile_services::AgentUsage {
+                input: Some(234),
+                output: Some(10),
+                cached: None,
+            }),
+        );
+        c.apply_agent_event("b", AgentStreamEvent::Completed { duration_ms: 2000 });
+        c.agent_command(Local("/read b".into()));
+        assert!(c.agents.local_result.contains("second reply"));
+        assert!(!c.agents.composer.text.contains("second reply"));
+        c.agent_command(SelectThread("b".into()));
+        assert!(
+            c.agents
+                .studio_stats()
+                .contains(&("Output / sec".into(), "5.0 tok".into()))
+        );
+        c.agent_command(NewThread);
+        assert_eq!(c.agents.draft_project.as_ref(), Some(&dir.join("b")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn ages_read_short() {
         assert_eq!(ago(1_000, 30_000), "now");

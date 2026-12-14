@@ -1868,6 +1868,7 @@ fn tool(
     ms: u64,
 ) -> AgentToolCall {
     AgentToolCall {
+        output: String::new(),
         id: id.to_owned(),
         name: name.to_owned(),
         summary: summary.to_owned(),

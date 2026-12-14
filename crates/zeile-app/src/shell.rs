@@ -731,6 +731,10 @@ impl Controller {
     /// Files dropped on the window open as buffers; one dropped folder becomes the
     /// workspace.
     pub(crate) fn drop_files(&mut self, paths: &[PathBuf]) {
+        if self.agents.open {
+            self.agent_command(zeile_ui_rune::AgentStudioCmd::AttachFiles(paths.to_vec()));
+            return;
+        }
         if let [dir] = paths
             && dir.is_dir()
         {

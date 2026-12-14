@@ -41,3 +41,68 @@ Zeile includes the current folder, recent roots and projects from `repot list --
 Choose **Settle** or press `Alt+X` when a thread is finished. A running turn must finish or stop first. Resolve pending approvals before settling. **Settled** holds the history, session and worktree. Choose **Reopen** to move a thread back to **Active** and continue it.
 
 Zeile saves threads, settlement, the grouping preference and trusted executable paths in its local thread database. Unsent drafts stay in memory while you switch conversations. Closing Zeile discards them.
+
+## Try the next Agent Studio
+
+These controls and the `zeile agent` commands are in development builds after 1.4.0.
+
+### Choose a default model
+
+Open the model button and type part of a name. Use the arrow keys to browse and Enter to choose. **Set default** changes what the provider uses for new threads. The current conversation keeps its model. **Reset** restores the original choice for future threads.
+
+**Find models** asks all detected providers for their catalogs. **Refresh** asks just the selected provider. These checks can start trusted programs and contact their services. An ACP adapter can create a session to list its models, so Zeile waits for an explicit refresh there and for Gemini CLI. No probe sends a chat prompt. A listed model may still require a different plan or sign-in. If the provider returns no list, use **Custom ID**. The terminal equivalent for Codex is `zeile agent models codex --json`.
+
+### Follow a task
+
+Press `Alt+N`, choose **New agent thread** in the palette, or run `:agent-new` to start in the selected project. **In progress** keeps only running threads and pending approvals in the list. Search looks beyond that filter. Use the list icon to hide the rail.
+
+The transcript follows new replies. Scroll up to read older output. Choose **Latest** to catch up. **Follow Agent** (`Alt+F`) separately follows the files agents change. Click a command to read its output and copy it. Zeile saves up to 16 KiB of output per call with local history. Some agents send only a summary.
+
+### Write and attach
+
+Click the composer to place your caret. Press Shift+Enter for another line and Enter to send. Select text and use the formatting buttons, then check **Preview**. Replies render Markdown while they stream. Links open in your usual browser.
+
+Paste a screenshot, drop files on the studio, or use **Attach** to enter a path. Type a message before sending. You can remove a file with the × beside its name. Zeile reads a copy when you attach it. The draft keeps that copy until you remove it, send the message or quit Zeile. The conversation records the filename. A provider may keep its own copy.
+
+| File | Where to send it |
+| --- | --- |
+| UTF-8 text up to 32 KiB per file | Any provider, as part of the prompt |
+| PNG, JPEG or WebP | Codex, Claude, Pi, an image-capable ACP adapter, or a supported API or Ollama model |
+| PDF | Claude CLI, Anthropic API or Gemini API |
+| WAV, MP3 with an ID3 header or MP4 | Gemini API |
+
+Attach up to four files totaling 6 MiB. The model must accept the file type. Gemini CLI accepts text attachments here. Codex and Pi receive images through private temporary files that Zeile removes when the turn ends.
+
+### Hand off a review
+
+Open **Tools → Handoff** and choose **Read reply** beside another thread. Review the result, then choose **Insert into draft** to use it here. To go the other way, write a message and choose **Draft here →** beside the destination. Check the destination and its existing draft before you send. Files stay with the original thread.
+
+| Command | What it does |
+| --- | --- |
+| `/threads` | List local IDs, projects, states and titles |
+| `/read ID` | Show up to 16 KiB of the latest assistant reply |
+| `/message ID TEXT` | Add text to the other thread’s draft |
+| `/system` | Show the Zeile version, OS, CPU count, project name and available providers |
+| `/brief` | Prepare instructions for an agent to suggest actions and Morrow panels |
+| `/new` | Start a draft in this project |
+| `/help` | Show the local command list |
+
+Use **Brief agent** to review what you want the model to know. Insert the brief and send it yourself. A reply can suggest a command in a fenced `zeile` block. **Use in draft** copies it for review. A complete plugin in a fenced `morrow` block has a **Preview in sandbox** button. It opens an unsaved file in the Inspector. Previewing a plugin does not install it or grant permissions.
+
+### Save a Morrow function
+
+Create a `studio` directory beside `config.mr`. Save this as `studio/shout.mr`.
+
+```morrow
+pub pure fn run(input: String) -> String {
+    input.to_uppercase()
+}
+```
+
+Type `/functions` to check the list. Run `/run shout ready for review` to see `READY FOR REVIEW`. Zeile passes the input as a string. Functions can share helpers from this directory. They cannot call editor functions. Input and output each have a 32 KiB limit.
+
+### Read the numbers
+
+Open **Usage** for this thread. Open it on a new draft for totals across threads. The counts come from providers. A dash means no measurement. Providers count cached input differently, so avoid adding cached reads to the input total.
+
+**First text** measures the wait for the first text fragment. Output tokens per second divides the reported output by the whole turn duration, including tools and waits. Run `zeile agent stats` for totals by provider. Add `--json` to save a report without prompts, project names, local adapter names or model IDs.

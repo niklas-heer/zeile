@@ -34,8 +34,10 @@
 use std::sync::Arc;
 
 pub mod agent;
+mod agent_media;
 pub mod agent_providers;
 mod agent_runner;
+pub use agent_media::AgentAttachment;
 pub mod agent_threads;
 pub mod diff_highlight;
 pub mod external_data;
@@ -73,11 +75,12 @@ pub use agent_providers::{
     build_acp_request, build_cli_invocation, discover_providers, discover_with_paths,
     parse_acp_line, parse_stream_line, resolve_agent_binary, validate_agent_binary,
 };
+pub use agent_runner::models::{discover_agent_models, valid_model_id};
 pub use agent_runner::{AgentRunRequest, AgentStreamEvent};
 pub use agent_threads::{
     AgentApproval, AgentFileChange, AgentPreferences, AgentThread, AgentThreadStore,
-    AgentThreadsSnapshot, AgentToolCall, AgentTurn, ThreadStatus, create_thread_worktree,
-    remove_thread_worktree,
+    AgentThreadsSnapshot, AgentToolCall, AgentTurn, AgentUsage, ThreadStatus,
+    create_thread_worktree, remove_thread_worktree,
 };
 pub use diff_highlight::{
     MAX_HIGHLIGHT_SOURCE_BYTES, MAX_INTRALINE_BYTES, compute_intraline_emphasis,

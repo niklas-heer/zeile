@@ -38,7 +38,7 @@ pub use agent_studio::{
     AgentApprovalView, AgentCompareChange, AgentCompareFile, AgentCompareSide, AgentCompareView,
     AgentComposer, AgentField, AgentFilePill, AgentProjectGroup, AgentProviderView, AgentRole,
     AgentRuntimeMode, AgentStudioCmd, AgentStudioView, AgentThreadDetail, AgentThreadRow,
-    AgentThreadState, AgentToolCallView, AgentTurnView, agent_key, agent_text,
+    AgentThreadState, AgentToolCallView, AgentTurnView, ModelPicker, agent_key, agent_text,
 };
 pub use chrome::hint_keys;
 pub use git_workbench::{git_key, git_text};
@@ -408,7 +408,10 @@ fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     | rune::Key::PageUp
                     | rune::Key::PageDown
             );
-        if (tx.text_focused() || slider) && s.host.quit_confirm().is_none() {
+        let studio_shortcut = s.host.agent_studio().is_some_and(|v| {
+            v.field.is_some() || v.model_menu || v.compare.is_some() || keys.iter().any(|k| k.alt)
+        });
+        if (tx.text_focused() || slider) && !studio_shortcut && s.host.quit_confirm().is_none() {
             return false;
         }
         if s.host.agent_studio().is_some() {
@@ -427,7 +430,13 @@ fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     tx.read_clipboard(move |s: &mut UiState, content, _| {
                         if let Some(v) = s.host.agent_studio()
                             && Some(target(v)) == original
-                            && let Some(cmd) = agent_text(v, content.text())
+                            && let Some(cmd) = if v.field.is_none() && !v.model_menu {
+                                agent_studio::pasted(content)
+                                    .map(UiCommand::Agent)
+                                    .or_else(|| agent_text(v, content.text()))
+                            } else {
+                                agent_text(v, content.text())
+                            }
                         {
                             s.host.command(cmd);
                         }
@@ -654,6 +663,9 @@ fn on_ime(s: &mut UiState, ev: &Ime, tx: &mut Tx) -> bool {
     // never into the buffer underneath; preedit stays with the input method.
     if s.host.overlay().is_none() && s.host.capability_prompt().is_none() {
         let routed = if let Some(v) = s.host.agent_studio() {
+            if tx.text_focused() && v.field.is_none() && !v.model_menu {
+                return false;
+            }
             Some(match ev {
                 Ime::Commit(text) => agent_text(v, text),
                 _ => None,

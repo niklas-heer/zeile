@@ -96,6 +96,34 @@ pub const fn playground_limits() -> Limits {
     }
 }
 
+/// Execute a user-owned Studio function with data passed as a typed value.
+/// The compiler checks transitive reachability before the VM sees the input.
+pub fn studio_transform(
+    source: &str,
+    input: &str,
+    modules: &dyn zeile_protocol::ModuleProvider,
+) -> Result<String, String> {
+    if input.len() > 32768 {
+        return Err("Input exceeds 32 KiB".into());
+    }
+    let resolved = zeile_protocol::resolve_shared(source, modules).map_err(|e| e.to_string())?;
+    let module = resolved.compile(false).map_err(|e| e.to_string())?;
+    if !export_reaches(&module.program, "run").is_some_and(|calls| calls.is_empty()) {
+        return Err("Define a pure run(input: String) -> String without editor calls".into());
+    }
+    let result = eval_pure_value(
+        &module.program,
+        "run",
+        &[HostValue::String(input.into())],
+        playground_limits(),
+    )
+    .map_err(|e| e.to_string())?;
+    match result.value {
+        HostValue::String(s) if s.len() <= 32768 => Ok(s),
+        _ => Err("Return a string up to 32 KiB".into()),
+    }
+}
+
 /// Apply a user-selected, stateless typing filter. The plugin cannot call any
 /// extern here. A trap or invalid result must leave the original text intact.
 pub fn filter_insert(plugin: &crate::LoadedPlugin, text: &str) -> Option<String> {
@@ -1237,4 +1265,19 @@ pure fn sections() -> Int { push(\"outline.item.\") }
         let line = node_line(source, "pm.header").unwrap();
         assert!(source.lines().nth(line).unwrap().contains("\"pm.header\""));
     }
+}
+
+#[test]
+fn studio_functions_pass_input_as_data_and_refuse_host_calls() {
+    let input = "\") } pub fn inject() -> Int { 42 }";
+    assert_eq!(
+        studio_transform(
+            "pub pure fn run(input: String) -> String { input }",
+            input,
+            &zeile_protocol::NoModules
+        )
+        .unwrap(),
+        input
+    );
+    assert!(studio_transform("import editor\npub fn run(input: String) -> String uses [editor.buffer_path] { editor.buffer_path() }","",&zeile_protocol::NoModules).is_err());
 }

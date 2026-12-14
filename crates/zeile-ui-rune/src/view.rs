@@ -107,7 +107,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     // The Agent Studio, the Git Workbench, and the Config Studio replace the panes and the
     // sidebar while open.
     let mut full_canvas: Option<El> = if let Some(a) = s.host.agent_studio() {
-        Some(agent_studio(&t, a))
+        Some(agent_studio(&t, a, &s.studio_ui, cx.window_size()))
     } else if let Some(g) = s.host.git_workbench() {
         Some(git_workbench(s, &t, g, cx.window_size().0))
     } else {

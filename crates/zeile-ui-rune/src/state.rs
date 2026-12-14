@@ -188,6 +188,7 @@ pub struct UiState {
     pub(crate) settings_source_open: bool,
     /// The plugin context menu opened by a secondary click in a source pane.
     pub(crate) panel_inputs: crate::panel::PanelInputs,
+    pub(crate) studio_ui: crate::agent_studio::StudioUi,
     pub(crate) surface_menu: Option<crate::surface::SurfaceMenu>,
     /// Inspect mode: the hover highlight and the keyboard's region cursor.
     pub(crate) inspect: crate::inspect::Inspect,
@@ -239,6 +240,7 @@ impl UiState {
             followed_setting: RefCell::new(None),
             settings_source_open: false,
             panel_inputs: Default::default(),
+            studio_ui: Default::default(),
             surface_menu: None,
             inspect: Default::default(),
             dock: crate::dock::DockState::default(),

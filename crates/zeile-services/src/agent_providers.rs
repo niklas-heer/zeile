@@ -622,6 +622,7 @@ pub(crate) fn http_invocation(
     model: &str,
     session_id: Option<&str>,
     prompt: &str,
+    files: &[crate::AgentAttachment],
 ) -> Result<HttpInvocation, String> {
     let p = provider(id)?;
     let key = if p.lane == OfficialApiByok {
@@ -634,7 +635,7 @@ pub(crate) fn http_invocation(
     } else {
         String::new()
     };
-    build_http_invocation(id, model, session_id, prompt, key.as_deref(), &url)
+    build_http_invocation(id, model, session_id, prompt, key.as_deref(), &url, files)
 }
 
 fn ollama_url() -> Result<String, String> {
@@ -651,18 +652,9 @@ fn ollama_url() -> Result<String, String> {
     Ok(url)
 }
 
-fn build_http_invocation(
-    id: &str,
-    model: &str,
-    session_id: Option<&str>,
-    prompt: &str,
-    key: Option<&str>,
-    ollama_url: &str,
-) -> Result<HttpInvocation, String> {
-    let p = provider(id)?;
-    let model = if model.is_empty() { p.model } else { model };
+fn http_headers(id: &str, key: Option<&str>) -> Result<String, String> {
     let mut config = "header = \"Content-Type: application/json\"\n".to_owned();
-    if p.lane == OfficialApiByok {
+    if provider(id)?.lane == OfficialApiByok {
         let key = key
             .filter(|key| !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic()))
             .ok_or("missing or invalid provider API key")?;
@@ -676,7 +668,57 @@ fn build_http_invocation(
         };
         config.push_str(&format!("header = {}\n", curl_quote(&header)));
     }
-    let (url, body) = match id {
+    Ok(config)
+}
+
+pub(crate) fn catalog_config(id: &str, cursor: Option<&str>) -> Result<String, String> {
+    let p = provider(id)?;
+    let mut config = http_headers(id, api_key(p.auth).as_deref())?;
+    let mut url = match id {
+        "anthropic-api" => "https://api.anthropic.com/v1/models?limit=1000".into(),
+        "openai-api" => "https://api.openai.com/v1/models".into(),
+        "gemini-api" => {
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000".into()
+        }
+        "openrouter" => "https://openrouter.ai/api/v1/models".into(),
+        "ollama" => format!(
+            "{}/api/tags",
+            ollama_url()?
+                .strip_suffix("/api/chat")
+                .ok_or("Expected an Ollama chat URL")?
+        ),
+        _ => return Err("Not an HTTP model catalog".into()),
+    };
+    if let Some(c) = cursor {
+        if c.len() > 2048 {
+            return Err("Invalid cursor".into());
+        }
+        url.push_str(if id == "gemini-api" {
+            "&pageToken="
+        } else {
+            "&after_id="
+        });
+        for byte in c.bytes() {
+            url.push_str(&format!("%{byte:02X}"))
+        }
+    }
+    config.push_str(&format!("url = {}\n", curl_quote(&url)));
+    Ok(config)
+}
+
+fn build_http_invocation(
+    id: &str,
+    model: &str,
+    session_id: Option<&str>,
+    prompt: &str,
+    key: Option<&str>,
+    ollama_url: &str,
+    files: &[crate::AgentAttachment],
+) -> Result<HttpInvocation, String> {
+    let p = provider(id)?;
+    let model = if model.is_empty() { p.model } else { model };
+    let mut config = http_headers(id, key)?;
+    let (url, mut body) = match id {
         "anthropic-api" => (
             "https://api.anthropic.com/v1/messages".into(),
             json!({"model": model, "stream": true, "max_tokens": 4096,
@@ -713,6 +755,15 @@ fn build_http_invocation(
         ),
         _ => return Err("provider does not use the HTTP transport".into()),
     };
+    if !files.is_empty() {
+        let parts = crate::agent_media::content(id, prompt, files);
+        match id {
+            "gemini-api" => body["contents"][0]["parts"] = parts,
+            "openai-api" => body["input"] = json!([{"role":"user","content":parts}]),
+            "ollama" => body["messages"][0]["images"] = parts,
+            _ => body["messages"][0]["content"] = parts,
+        }
+    }
     // Keep headers, URLs and request bodies out of the process list.
     config.push_str(&format!(
         "url = {}\ndata-raw = {}\n",
@@ -872,6 +923,9 @@ pub fn parse_stream_line(provider_id: &str, line: &str) -> Option<AgentStreamChu
         }
         _ => return None,
     }
+    if let Some(usage) = provider_usage(provider_id, &v) {
+        chunk.events.push(AgentStreamEvent::Usage(usage));
+    }
     (!chunk.events.is_empty() || chunk.cost_usd.is_some()).then_some(chunk)
 }
 
@@ -921,8 +975,98 @@ fn array(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
 }
 
+// Only token counts from structured provider frames. Context windows are
+// capacities, never a proxy for tokens spent on a request.
+fn provider_usage(provider: &str, v: &Value) -> Option<crate::AgentUsage> {
+    let u = match provider {
+        "ollama" => v,
+        "gemini" => &v["stats"],
+        "gemini-api" => &v["usageMetadata"],
+        "openai-api" => &v["response"]["usage"],
+        "pi" if v["type"] == "message_end" => &v["message"]["usage"],
+        "anthropic-api" if v["type"] == "message_start" => &v["message"]["usage"],
+        "opencode" | "acp" => &v["result"]["usage"],
+        _ => &v["usage"],
+    };
+    let get = |names: &[&str]| names.iter().find_map(|k| u[*k].as_u64());
+    let usage = crate::AgentUsage {
+        input: get(&[
+            "input_tokens",
+            "prompt_tokens",
+            "promptTokenCount",
+            "input",
+            "prompt_eval_count",
+            "inputTokens",
+        ]),
+        output: get(&[
+            "output_tokens",
+            "completion_tokens",
+            "candidatesTokenCount",
+            "output",
+            "eval_count",
+            "outputTokens",
+        ]),
+        cached: get(&[
+            "cached_input_tokens",
+            "cache_read_input_tokens",
+            "cachedContentTokenCount",
+            "cacheRead",
+            "cachedReadTokens",
+        ])
+        .or_else(|| u["input_tokens_details"]["cached_tokens"].as_u64())
+        .or_else(|| u["prompt_tokens_details"]["cached_tokens"].as_u64()),
+    };
+    (usage != Default::default()).then_some(usage)
+}
+
+fn tool_output(v: &Value) -> String {
+    let mut out = String::new();
+    if let Some(code) = v["exit_code"].as_i64() {
+        out = format!("Exit {code}\n");
+    }
+    let mut append = |s: &str| {
+        if out.len() >= 16384 {
+            return;
+        }
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        for c in s.chars() {
+            if out.len() >= 16384 {
+                out.push_str("\n… Output truncated");
+                break;
+            }
+            if matches!(c, '\t' | '\n') || !c.is_control() {
+                out.push(c);
+            }
+        }
+    };
+    for data in [
+        &v["aggregated_output"],
+        &v["output"],
+        &v["result"]["content"],
+        &v["content"],
+        &v["rawOutput"],
+    ] {
+        if let Some(s) = data.as_str() {
+            append(s);
+            break;
+        }
+        for item in array(data) {
+            if let Some(s) = item["text"]
+                .as_str()
+                .or_else(|| item["content"]["text"].as_str())
+            {
+                append(s);
+            }
+        }
+    }
+    out
+}
+
 fn tool_use(v: &Value, id: &Value, input: &Value) -> AgentToolCall {
     AgentToolCall {
+        output: String::new(),
         id: string(id).into(),
         name: v["name"]
             .as_str()
@@ -945,6 +1089,7 @@ fn tool_use(v: &Value, id: &Value, input: &Value) -> AgentToolCall {
 
 fn tool_result(v: &Value, id: &Value) -> AgentToolCall {
     AgentToolCall {
+        output: tool_output(v),
         id: string(id).into(),
         status: if v["is_error"] == true || matches!(string(&v["status"]), "error" | "failed") {
             "failed".into()
@@ -1022,6 +1167,7 @@ fn parse_codex(v: &Value, chunk: &mut AgentStreamChunk) {
                         .first()
                         .and_then(|f| f["path"].as_str());
                     chunk.tool(AgentToolCall {
+                        output: tool_output(item),
                         id: string(&item["id"]).into(),
                         name: item["tool"].as_str().unwrap_or(item_type).into(),
                         summary: item["command"]
@@ -1116,6 +1262,7 @@ fn parse_acp_update(v: &Value, chunk: &mut AgentStreamChunk) {
                 .first()
                 .and_then(|loc| loc["path"].as_str());
             chunk.tool(AgentToolCall {
+                output: tool_output(update),
                 id: call_id.into(),
                 name: string(&update["kind"]).into(),
                 summary: string(&update["title"]).into(),
@@ -1464,7 +1611,13 @@ mod tests {
                 "codex",
                 json!({"type":"turn.completed","usage":{"input_tokens":2}})
             ),
-            [AgentStreamEvent::Completed { duration_ms: 0 }]
+            [
+                AgentStreamEvent::Completed { duration_ms: 0 },
+                AgentStreamEvent::Usage(crate::AgentUsage {
+                    input: Some(2),
+                    ..Default::default()
+                })
+            ]
         );
     }
 
@@ -1559,8 +1712,8 @@ mod tests {
                 "Authorization: Bearer ",
             ),
         ] {
-            let cmd =
-                build_http_invocation(provider, "", Some("prev"), prompt, Some(key), "").unwrap();
+            let cmd = build_http_invocation(provider, "", Some("prev"), prompt, Some(key), "", &[])
+                .unwrap();
             assert_eq!(&cmd.args[..3], ["-q", "-K", "-"]);
             assert!(
                 !cmd.args
@@ -1581,19 +1734,21 @@ mod tests {
             );
             assert!(!cmd.config.contains("\nheader = \"X-Injection"));
             assert!(
-                build_http_invocation(provider, "", None, "test", Some("malformed\nkey"), "")
+                build_http_invocation(provider, "", None, "test", Some("malformed\nkey"), "", &[])
                     .is_err()
             );
         }
         let openai =
-            build_http_invocation("openai-api", "", Some("prev"), prompt, Some(key), "").unwrap();
+            build_http_invocation("openai-api", "", Some("prev"), prompt, Some(key), "", &[])
+                .unwrap();
         assert!(
             openai
                 .config
                 .contains(r#"\"previous_response_id\":\"prev\""#)
         );
         assert!(
-            build_http_invocation("gemini-api", "one/../two", None, prompt, Some(key), "").is_err()
+            build_http_invocation("gemini-api", "one/../two", None, prompt, Some(key), "", &[])
+                .is_err()
         );
     }
 
@@ -1636,5 +1791,45 @@ mod tests {
                 .events,
             [AgentStreamEvent::Completed { duration_ms: 0 }]
         );
+    }
+}
+
+#[cfg(test)]
+mod transcript_tests {
+    use super::*;
+    #[test]
+    fn output_and_usage_are_structured_and_bounded() {
+        for (id, line) in [
+            (
+                "codex",
+                json!({"type":"turn.completed","usage":{"input_tokens":123,"output_tokens":45}}),
+            ),
+            (
+                "claude",
+                json!({"type":"result","usage":{"input_tokens":123,"output_tokens":45}}),
+            ),
+            (
+                "ollama",
+                json!({"done":true,"prompt_eval_count":123,"eval_count":45}),
+            ),
+            (
+                "gemini-api",
+                json!({"usageMetadata":{"promptTokenCount":123,"candidatesTokenCount":45}}),
+            ),
+        ] {
+            let chunk = parse_stream_line(id, &line.to_string()).unwrap();
+            assert!(chunk.events.iter().any(
+                |e| matches!(e,AgentStreamEvent::Usage(u) if u.input==Some(123)&&u.output==Some(45))
+            ));
+        }
+        assert_eq!(
+            tool_output(&json!({"aggregated_output":"ok","exit_code":0})),
+            "Exit 0\nok"
+        );
+        assert_eq!(
+            tool_output(&json!({"content":[{"type":"text","text":"done"}]})),
+            "done"
+        );
+        assert!(tool_output(&json!({"output":"é".repeat(9000)})).ends_with("truncated"));
     }
 }

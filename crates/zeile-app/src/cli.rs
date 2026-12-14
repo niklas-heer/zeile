@@ -19,13 +19,15 @@ use crate::studio::{builtin_extensions, local_utc_offset_secs, tilde};
 use crate::themes::{AUTO_THEME, FALLBACK_DARK, OMARCHY_ID, build_catalog};
 
 /// The first words that select a subcommand instead of opening files.
-pub(crate) const SUBCOMMANDS: [&str; 7] = [
-    "init", "plugin", "theme", "stats", "projects", "doctor", "env",
+pub(crate) const SUBCOMMANDS: [&str; 8] = [
+    "init", "plugin", "theme", "stats", "projects", "doctor", "env", "agent",
 ];
 
 /// Help for the subcommands, appended to `zeile --help`.
 pub(crate) const SUBCOMMAND_USAGE: &str = "\
 Commands (headless, no display needed; add --json for machine-readable output):
+  agent stats                  local token counts and timing by provider
+  agent models PROVIDER       query the trusted provider without sending a chat
   init plugin NAME [--dir D]   scaffold a Morrow plugin project (default ./NAME)
   init theme NAME [--dir D]    scaffold a Morrow theme project (default ./NAME)
   init config [--force]        write the default config.mr to ~/.config/zeile/
@@ -278,6 +280,21 @@ pub(crate) fn run_with(
             ))),
         },
         ["projects"] => Ok(projects(env, &a)),
+        ["agent", "stats"] => {
+            let path = env
+                .stats_path
+                .as_deref()
+                .and_then(Path::parent)
+                .map(|p| p.join("threads.db"));
+            let threads = path
+                .filter(|p| p.exists())
+                .map(|p| zeile_services::AgentThreadStore::read_threads(&p))
+                .transpose();
+            threads
+                .map(|ts| crate::agents::usage_report(&ts.unwrap_or_default()))
+                .map_err(Failure::Failed)
+        }
+        ["agent", "models", id] if env.system => agent_models(env, id),
         ["doctor"] => Ok(doctor(env, &a)),
         _ => Err(Failure::Usage(format!(
             "unknown command `{}`\n\n{SUBCOMMAND_USAGE}",
@@ -1342,4 +1359,29 @@ fn doctor(env: &CliEnv, _a: &Args) -> Report {
         text,
         code: i32::from(!ok),
     }
+}
+
+fn agent_models(env: &CliEnv, id: &str) -> Result<Report, Failure> {
+    let prefs = env
+        .stats_path
+        .as_deref()
+        .and_then(Path::parent)
+        .and_then(|dir| {
+            zeile_services::AgentThreadStore::read_preferences(&dir.join("threads.db")).ok()
+        })
+        .unwrap_or_default();
+    if !zeile_services::discover_with_paths(&prefs.paths)
+        .iter()
+        .any(|p| p.available && p.id == id)
+    {
+        return Err(Failure::Failed(
+            "Choose a detected provider from zeile doctor".into(),
+        ));
+    }
+    let models =
+        zeile_services::discover_agent_models(id, prefs.paths.get(id).map(PathBuf::as_path))?;
+    Ok(Report::ok(
+        json!({"provider":id,"models":models,"default":prefs.models.get(id)}),
+        models.join("\n"),
+    ))
 }
