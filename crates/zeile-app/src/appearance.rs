@@ -45,6 +45,9 @@ pub(crate) fn fill(
 pub(crate) fn design_surface(view: &PluginView) -> Option<Surface> {
     match view.mode_name.as_str() {
         "zeile.start" => Some(Surface::StartPage),
+        "zeile.settings" => Some(Surface::Settings),
+        "zeile.file_picker" => Some(Surface::FilePicker),
+        "zeile.global_search" => Some(Surface::GlobalSearch),
         "zeile.theme_picker" => Some(Surface::ThemePicker),
         "zeile.keymap_picker" => Some(Surface::KeymapPicker),
         _ => None,
@@ -77,7 +80,10 @@ impl Controller {
             return Some(false);
         }
         let sandbox = owner.is_none();
-        if s == Surface::StartPage {
+        if matches!(s, Surface::FilePicker | Surface::GlobalSearch) {
+            return Some(self.present_search_design(s, view, owner));
+        }
+        if matches!(s, Surface::StartPage | Surface::Settings) {
             return Some(self.show_start_design(view, sandbox));
         }
         let Some(rows) = self.appearance_rows(s, view, sandbox) else {

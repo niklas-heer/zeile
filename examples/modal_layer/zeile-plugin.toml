@@ -1,0 +1,7 @@
+name = "modal_layer"
+kind = "plugin"
+version = "0.1.0"
+entry = "src/modal_layer.mr"
+description = "An exclusive key layer: seek to a typed character and add, change or delete surrounding pairs on every selection"
+author = "Niklas Heer"
+repository = "https://github.com/niklas-heer/zeile"

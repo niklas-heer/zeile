@@ -27,6 +27,16 @@ fn metadata_is_optional_pure_bounded_and_validated_at_compile_time() {
     assert_eq!(valid.extensions.hooks["enter"], "reset");
     assert!(valid.extensions.live);
     assert_eq!(valid.extensions.prompts["log:add"].label, "Text");
+    let typing = with(
+        r#"pub pure fn extensions() -> editor.Extensions {
+        editor.Extensions(mode: "Seek", mode_keys: ["g g": "top", "f": "find"],
+            mode_typing: "typed", mode_exit: "reset")
+    }"#,
+    )
+    .unwrap();
+    assert_eq!(typing.extensions.mode_typing, "typed");
+    assert_eq!(typing.extensions.mode_exit, "reset");
+    assert_eq!(typing.extensions.mode_keys["g g"], "top");
     for declaration in [
         r#"pub pure fn extensions() -> editor.Extensions { editor.Extensions(prompts: ["ask": editor.TextPrompt(title: "", label: "Label")]) }"#,
         r#"pub pure fn extensions() -> editor.Extensions { editor.Extensions(prompts: ["ask": editor.TextPrompt(title: "Name", label: "Label", submit: "bad id")]) }"#,
@@ -35,6 +45,9 @@ fn metadata_is_optional_pure_bounded_and_validated_at_compile_time() {
         r#"pub pure fn extensions() -> editor.Extensions { editor.Extensions(hooks: ["on-fire": "run"]) }"#,
         r#"pub pure fn extensions() -> editor.Extensions { editor.Extensions(mode: "Missing keys") }"#,
         r#"pub pure fn extensions() -> editor.Extensions { editor.Extensions(commands: ["bad id": "Bad"]) }"#,
+        r#"pub pure fn extensions() -> editor.Extensions { editor.Extensions(mode_typing: "typed") }"#,
+        r#"pub pure fn extensions() -> editor.Extensions { editor.Extensions(mode: "M", mode_keys: ["a": "x"], mode_exit: "bad id") }"#,
+        r#"pub pure fn extensions() -> editor.Extensions { editor.Extensions(mode: "M", mode_keys: ["a": "x"], mode_typing: "ask", prompts: ["ask": editor.TextPrompt(title: "Ask", label: "Text")]) }"#,
     ] {
         assert!(with(declaration).is_err(), "{declaration}");
     }

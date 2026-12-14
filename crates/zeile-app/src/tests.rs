@@ -3389,7 +3389,7 @@ fn the_shell_scenes_show_what_they_promise() {
     let mut c = Controller::new(ControllerOptions::isolated(&dir));
     assert_eq!(
         crate::scenes::SCENES.len(),
-        37,
+        38,
         "all headless scenes including the programmable editor examples"
     );
 
@@ -3427,6 +3427,15 @@ fn the_shell_scenes_show_what_they_promise() {
     c.apply_scene("light");
     assert_eq!(c.theme_id, "zeile-light");
     assert!(!c.theme().dark);
+
+    c.apply_scene("split_app");
+    let desk = c
+        .sidebar()
+        .iter()
+        .find(|p| p.plugin == "split_app")
+        .unwrap();
+    assert_eq!(desk.document.panel_layout(), PanelLayout::Canvas);
+    assert!(panel_text(&c, "split_app").contains("Triage desk"));
 
     c.apply_scene("wrapped");
     assert_eq!(c.theme_id, "zeile-dark", "the next scene starts over");
@@ -7645,6 +7654,55 @@ fn default_screen_shortcuts_load_the_builtin_views() {
         assert_eq!(view.mode_name, mode);
         press(&mut c, LogicalKey::Escape);
     }
+}
+
+#[test]
+fn workshop_path_filters_keep_queries_private_and_scope_real_file_matches() {
+    let mut c = Controller::new(ControllerOptions::isolated(test_dir("scope-design")));
+    c.offline = true;
+    for target in ["file_picker", "global_search"] {
+        c.inspect_element(target, "");
+        press_inspector_button(&mut c, "Only Rust and Morrow");
+        press_inspector_button(&mut c, "Skip test folders");
+        c.workshop_action("try", "");
+        assert!(
+            matches!(c.overlay(),Some(UiOverlay::Picker(p)) if p.rows.len()==2 && p.rows.iter().all(|r| r.label.ends_with(".mr")||r.label=="src/main.rs"))
+        );
+        press(&mut c, LogicalKey::Escape);
+    }
+    let source = include_str!("../../../plugins/zeile_files.mr")
+        .replace("SOURCE_ONLY = false", "SOURCE_ONLY = true");
+    c.plugins.load_from_source("source_files", &source).unwrap();
+    c.plugins.approve_plugin("source_files").unwrap();
+    let view = c.render_view("source_files").unwrap();
+    assert!(c.present_search_design(
+        crate::replacements::Surface::FilePicker,
+        &view,
+        Some("source_files")
+    ));
+    c.set_palette_files(&["notes.txt", "src/a.rs", "tool.mr"]);
+    assert!(
+        matches!(c.overlay(),Some(UiOverlay::Picker(p)) if !p.rows.iter().any(|r|r.label=="notes.txt") && p.rows.iter().any(|r|r.label=="src/a.rs"))
+    );
+}
+
+#[test]
+fn workshop_native_pages_open_useful_drafts() {
+    let mut c = Controller::new(ControllerOptions::isolated(test_dir("native-design")));
+    c.offline = true;
+    for (target, needle) in [
+        ("git", "editor.git_status_json"),
+        ("agent", "editor.agent_threads_json"),
+        ("settings", "editor.appearance"),
+    ] {
+        c.inspect_element(target, "");
+        let draft = c.plugin_draft().unwrap();
+        let report = c.authoring.report(draft).unwrap();
+        assert!(report.ok, "{target}: {report:?}");
+        assert!(text_of(&c, draft.0).contains(needle));
+    }
+    c.workshop_action("try", "");
+    assert!(c.start_page().unwrap().sandbox);
 }
 
 #[test]

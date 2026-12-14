@@ -6,6 +6,7 @@
 //! [`render_canvas_with_inputs`] (see [`PanelInputs`] docs for `on_key_capture` integration).
 
 mod drawing;
+mod split;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -51,6 +52,8 @@ pub(crate) struct PanelInputs {
     sliders: RefCell<HashSet<String>>,
     drawing_sizes: RefCell<HashMap<String, [f32; 2]>>,
     mounted_drawings: RefCell<HashSet<String>>,
+    splits: RefCell<HashMap<String, split::SplitEntry>>,
+    mounted_splits: RefCell<HashSet<String>>,
 }
 
 struct PanelInputEntry {
@@ -63,6 +66,7 @@ impl PanelInputs {
         self.mounted.borrow_mut().clear();
         self.sliders.borrow_mut().clear();
         self.mounted_drawings.borrow_mut().clear();
+        self.mounted_splits.borrow_mut().clear();
     }
     pub(crate) fn end_frame(&self) {
         self.retain_keys(&self.mounted.borrow());
@@ -70,6 +74,10 @@ impl PanelInputs {
         self.drawing_sizes
             .borrow_mut()
             .retain(|k, _| live_drawings.contains(k));
+        let live_splits = self.mounted_splits.borrow();
+        self.splits
+            .borrow_mut()
+            .retain(|k, _| live_splits.contains(k));
     }
     pub(crate) fn drawing_size(&self, key: &str) -> Option<[f32; 2]> {
         self.mounted_drawings.borrow_mut().insert(key.to_owned());
@@ -349,6 +357,17 @@ fn render_node<S: 'static>(
     bindings: PanelBindings<'_, S>,
 ) -> El {
     let built = render_widget(t, plugin, doc, idx, depth, budget, surface, bindings);
+    mark_node(built, plugin, doc, idx, bindings)
+}
+
+/// Tags a rendered node for inspect mode and its secondary-click inspector.
+fn mark_node<S: 'static>(
+    built: El,
+    plugin: &str,
+    doc: &UiDocument,
+    idx: usize,
+    bindings: PanelBindings<'_, S>,
+) -> El {
     if let Some(node) = doc.nodes.get(idx) {
         // Inspect mode finds the owning plugin and node from this marker.
         let id = if node.id.is_empty() {
@@ -440,6 +459,11 @@ fn render_widget<S: 'static>(
         }
         NodeKind::Drawing => {
             return drawing::drawing_widget(t, plugin, doc, idx, budget, surface, bindings);
+        }
+        NodeKind::Split => {
+            return split::split_widget(
+                t, plugin, doc, idx, depth, budget, surface, bindings, false,
+            );
         }
         NodeKind::DrawRect
         | NodeKind::DrawCircle
@@ -726,6 +750,7 @@ fn render_widget<S: 'static>(
         | NodeKind::TableRow
         | NodeKind::Slider
         | NodeKind::Drawing
+        | NodeKind::Split
         | NodeKind::DrawRect
         | NodeKind::DrawCircle
         | NodeKind::DrawLine

@@ -257,7 +257,7 @@ pub(crate) fn plugin_pack(
 }
 
 /// Compiles and validates the entry `.mr` source before packing.
-fn validate_project_morrow(
+pub(crate) fn validate_project_morrow(
     name: &str,
     kind: &str,
     entry_src: &str,
@@ -468,6 +468,77 @@ mod tests {
                 .unwrap_or_else(|(Failure::Failed(msg) | Failure::Usage(msg))| panic!("{msg}"));
             assert!(passed > 0, "no inline tests ran for {name}");
         }
+    }
+
+    #[test]
+    fn cli_registry_resolves_pins_and_preserves_local_edits() {
+        let dir = test_dir("registry-cli");
+        let env = test_env(&dir);
+        let pack = |name: &str, version: &str| {
+            let project = dir.join(name);
+            std::fs::create_dir_all(project.join("src")).unwrap();
+            std::fs::write(
+                project.join("zeile-plugin.toml"),
+                format!("name = {name:?}\nversion = {version:?}\nentry = \"src/plugin.mr\"\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                project.join("src/plugin.mr"),
+                include_str!("../../../plugins/zeile_files.mr"),
+            )
+            .unwrap();
+            let report = run_cli_json(
+                &env,
+                &["plugin", "pack", name, "--dir", "dist", "--force", "--json"],
+            );
+            serde_json::from_slice::<Value>(
+                &std::fs::read(report["path"].as_str().unwrap()).unwrap(),
+            )
+            .unwrap()
+        };
+        let helper = pack("helper", "0.1.0");
+        let one = pack("panel", "1.2.0");
+        let two = pack("panel", "1.10.0");
+        let index = dir.join("v1.json");
+        let save = |data: Value| std::fs::write(&index, data.to_string()).unwrap();
+        let install = ["plugin", "install", "@panel@1.2.0", "--dir", ".", "--json"];
+        let plugins = env.plugins_dir.as_ref().unwrap();
+        save(
+            json!([{"bundle":one,"requires":{"helper":"0.1.0"}},{"bundle":helper,"requires":{"panel":"1.2.0"}}]),
+        );
+        assert!(run_cli(&env, &install).2.contains("Cyclic"));
+        let mut bad = one.clone();
+        bad["bundle_sha256"] = json!("0".repeat(64));
+        save(json!([{"bundle":bad,"requires":{"helper":"0.1.0"}},{"bundle":helper}]));
+        assert_ne!(run_cli(&env, &install).0, 0);
+        assert!(!plugins.join("helper").exists());
+        save(
+            json!([{"bundle":one,"requires":{"helper":"0.1.0"}},{"bundle":helper},{"bundle":two}]),
+        );
+        let listed = run_cli_json(
+            &env,
+            &["plugin", "registry", "--dir", ".", "-q", "panel", "--json"],
+        );
+        assert_eq!(listed["entries"][0]["version"], "1.10.0");
+        assert_eq!(
+            run_cli_json(&env, &install)["installed"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(run_cli_json(&env, &install)["installed"], json!([]));
+        let update = ["plugin", "update", "panel", "--dir", ".", "--json"];
+        let note = plugins.join("panel/local.txt");
+        std::fs::write(&note, "my changes").unwrap();
+        assert!(run_cli(&env, &update).2.contains("local changes"));
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "my changes");
+        std::fs::remove_file(note).unwrap();
+        assert_eq!(
+            run_cli_json(&env, &update)["installed"][0]["version"],
+            "1.10.0"
+        );
+        assert_ne!(run_cli(&env, &install).0, 0);
     }
 
     #[test]

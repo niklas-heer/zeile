@@ -97,3 +97,11 @@ pub pure fn filter_insert(text: String) -> String {
 ```
 
 The filter receives printable Insert-mode input and committed input-method text. Shortcuts, prompts and paste keep their ordinary behavior. A filter cannot call the host. Each call gets 50,000 fuel. Return nonempty text without control characters. Keep the result within eight times the input size and at most 4 KiB. If it fails, Zeile inserts the original text and stops filtering.
+
+## Change which files Zeile searches
+
+Open the file picker or global search. Turn on Inspect with `Ctrl+Shift+I` on Linux or `Cmd+Shift+I` on macOS and pick the search window. Try **Only Rust and Morrow** or **Skip test folders** in the draft. The preview uses sample paths. Install your copy and choose it in **Customize tools** to use it on your project.
+
+The [file picker](../plugins/zeile_files.mr) and [global search](../plugins/zeile_search.mr) return rules through `editor.search_design`. Suffixes match the ends of paths. Exclusions match anywhere in a path. Both filters are case sensitive. Keep the total to 16 rules, each up to 128 bytes. Zeile applies the rules before limiting results. The design receives neither your query nor the matching paths.
+
+Inspect Git or Agent Studio to start from a working Morrow panel. Inspect Settings for a compact theme and keymap chooser. These templates cover a subset of the native tools. You can restore the built-in version from **Customize tools**.

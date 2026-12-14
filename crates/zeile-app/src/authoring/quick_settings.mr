@@ -1,0 +1,34 @@
+import editor
+
+/// @toggle Show light themes
+const LIGHT_THEMES = true
+/// @toggle Include keymaps
+const KEYMAPS = true
+
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+pub pure fn update(state: editor.StateEnvelope, event: editor.Event) -> editor.StateEnvelope { state }
+
+pure fn choices(kind: String, label: String, items: List<editor.AppearanceChoice>) -> editor.UiTree {
+    let mut children: List<editor.UiTree> = []
+    for item in items {
+        if item.light && !LIGHT_THEMES { continue }
+        children.push(editor.UiTree(node: editor.UiNode(id: kind + "." + item.id,
+            kind: editor.NodeKind::ListItem, text: item.label, detail: item.detail,
+            active: item.active, action: Some(editor.Action(name: kind, text_arg: item.id)))))
+        if children.len() >= 12 { break }
+    }
+    editor.UiTree(node: editor.UiNode(id: kind + "s", kind: editor.NodeKind::Section, text: label), children: children)
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.appearance] {
+    let mut sections: List<editor.UiTree> = []
+    if KEYMAPS { sections.push(choices("keymap", "Keymap", editor.appearance("keymap"))) }
+    sections.push(choices("theme", "Theme", editor.appearance("theme")))
+    editor.PluginView(title: "Quick settings", mode_name: "zeile.settings",
+        panel: editor.tree_panel("canvas", sections))
+}
+
+test "themes are always present" {
+    mock editor.appearance = |kind| []
+    assert(!view(init()).panel.roots.is_empty())
+}

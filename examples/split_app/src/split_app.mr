@@ -1,0 +1,326 @@
+import editor
+
+/// Triage desk (`examples/split_app`): a pure Morrow plugin that lays native widgets out in
+/// nested, user-resizable splits (`NodeKind::Split`).
+///
+/// - `desk` lays the ticket list, the work area and an optional activity pane side by side.
+/// - `work` stacks the ticket details above the notes.
+///
+/// Drag a gutter, or focus it with Tab and press the arrow keys. When a resize ends the
+/// host sends the split's action with per-mille weights in `text_arg`; the plugin stores
+/// them and echoes them back in `values`, so the layout survives reloads and the same
+/// sizes appear in the sidebar, on the canvas and in a detached window.
+
+const MAX_NOTES = 32
+const MAX_NOTE_BYTES = 280
+
+record Ticket {
+    id: String,
+    title: String,
+    area: String,
+    severity: String,
+    progress: Int,
+    summary: String,
+}
+
+record Note {
+    ticket: Int,
+    text: String,
+}
+
+record DeskState {
+    selected: Int = 0,
+    activity: Bool = false,
+    /// Weights of `desk`: two entries, or three while the activity pane is open.
+    desk: List<Int> = [280, 720],
+    /// Weights of `work`.
+    work: List<Int> = [550, 450],
+    notes: List<Note> = [],
+    resizes: Int = 0,
+}
+
+pure fn tickets() -> List<Ticket> {
+    [
+        Ticket(id: "ZEI-142", title: "Panel flickers on theme switch", area: "ui",
+            severity: "high", progress: 60,
+            summary: "Switching themes while a canvas is open repaints the backdrop twice."),
+        Ticket(id: "ZEI-151", title: "Slow outline on 40k-line files", area: "core",
+            severity: "medium", progress: 25,
+            summary: "The outline worker reparses the whole file after every keystroke."),
+        Ticket(id: "ZEI-163", title: "Detached window loses focus ring", area: "ui",
+            severity: "low", progress: 90,
+            summary: "Tab moves focus, but the ring is not drawn after the window is reattached."),
+        Ticket(id: "ZEI-170", title: "LSP rename across symlinks", area: "lsp",
+            severity: "medium", progress: 10,
+            summary: "Renames through a symlinked directory edit the link target twice."),
+    ]
+}
+
+pub pure fn init() -> editor.StateEnvelope {
+    editor.StateEnvelope(version: 1, json: DeskState().to_json())
+}
+
+pure fn load(env: editor.StateEnvelope) -> DeskState {
+    let parsed: Result<DeskState, String> = env.json.parse_json()
+    match parsed {
+        Ok(s) => s,
+        Err(_) => DeskState(),
+    }
+}
+
+pure fn save(s: DeskState) -> editor.StateEnvelope {
+    editor.StateEnvelope(version: 1, json: s.to_json())
+}
+
+/// Default `desk` weights for the current pane count.
+pure fn desk_default(activity: Bool) -> List<Int> {
+    if activity { [240, 500, 260] } else { [280, 720] }
+}
+
+pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    let s = load(state)
+    if let editor.Event::Action(a) = ev {
+        if a.name == "select" {
+            if a.int_arg >= 0 && a.int_arg < tickets().len() {
+                return save(DeskState(..s, selected: a.int_arg))
+            }
+        } else if a.name == "activity" {
+            let open = !s.activity
+            return save(DeskState(..s, activity: open, desk: desk_default(open)))
+        } else if a.name == "desk.resize" {
+            let w = editor.parse_split_weights(a.text_arg)
+            if w.len() == s.desk.len() {
+                return save(DeskState(..s, desk: w, resizes: s.resizes + 1))
+            }
+        } else if a.name == "work.resize" {
+            let w = editor.parse_split_weights(a.text_arg)
+            if w.len() == 2 {
+                return save(DeskState(..s, work: w, resizes: s.resizes + 1))
+            }
+        } else if a.name == "layout.reset" {
+            return save(DeskState(..s, desk: desk_default(s.activity), work: [550, 450]))
+        } else if a.name == "note.add" {
+            let text = a.text_arg.trim()
+            if !text.is_empty() && text.byte_len() <= MAX_NOTE_BYTES {
+                let mut notes: List<Note> = []
+                let start = if s.notes.len() >= MAX_NOTES { 1 } else { 0 }
+                for i in start..s.notes.len() { notes.push(s.notes[i]) }
+                notes.push(Note(ticket: s.selected, text))
+                return save(DeskState(..s, notes))
+            }
+        }
+    }
+    save(s)
+}
+
+pure fn severity_face(severity: String) -> editor.Face {
+    if severity == "high" {
+        editor.Face::Error
+    } else if severity == "medium" {
+        editor.Face::Warning
+    } else {
+        editor.Face::Success
+    }
+}
+
+pure fn ticket_list(s: DeskState) -> editor.Component {
+    let mut items: List<editor.Component> = []
+    let all = tickets()
+    for i in 0..all.len() {
+        let t = all[i]
+        items.push(editor.leaf(editor.UiNode(
+            id: "ticket-" + i.to_string(), kind: editor.NodeKind::ListItem,
+            text: t.title, detail: t.id, icon: "circle-dot",
+            face: severity_face(t.severity), active: i == s.selected,
+            action: Some(editor.Action(name: "select", int_arg: i)),
+        )))
+    }
+    editor.section("tickets", "Tickets", items)
+}
+
+pure fn ticket_detail(s: DeskState) -> editor.Component {
+    let t = tickets()[s.selected]
+    editor.group(editor.UiNode(id: "detail", kind: editor.NodeKind::Col), [
+        editor.leaf(editor.UiNode(id: "detail-title", kind: editor.NodeKind::Section,
+            text: t.id + " · " + t.title, face: editor.Face::Heading)),
+        editor.row("detail-badges", [
+            editor.leaf(editor.UiNode(id: "badge-severity", kind: editor.NodeKind::Badge,
+                text: t.severity, face: severity_face(t.severity))),
+            editor.leaf(editor.UiNode(id: "badge-area", kind: editor.NodeKind::Badge,
+                text: t.area, face: editor.Face::Accent)),
+        ]),
+        editor.leaf(editor.UiNode(id: "detail-progress", kind: editor.NodeKind::Meter,
+            text: "Fix progress", detail: t.progress.to_string() + "%",
+            value: t.progress, max: 100, face: editor.Face::Accent)),
+        editor.leaf(editor.UiNode(id: "detail-summary", kind: editor.NodeKind::Text,
+            text: t.summary)),
+    ])
+}
+
+pure fn notes_pane(s: DeskState) -> editor.Component {
+    let mut parts: List<editor.Component> = [
+        editor.leaf(editor.UiNode(id: "note-input-" + s.notes.len().to_string(),
+            kind: editor.NodeKind::TextInput, detail: "Add a note, then Enter",
+            icon: "pencil", max: MAX_NOTE_BYTES, face: editor.Face::Accent,
+            action: Some(editor.Action(name: "note.add")))),
+    ]
+    let mut shown = 0
+    for i in 0..s.notes.len() {
+        let n = s.notes[s.notes.len() - 1 - i]
+        if n.ticket == s.selected {
+            parts.push(editor.leaf(editor.UiNode(id: "note-" + i.to_string(),
+                kind: editor.NodeKind::ListItem, text: n.text, icon: "message-square")))
+            shown = shown + 1
+        }
+    }
+    if shown == 0 {
+        parts.push(editor.leaf(editor.UiNode(id: "notes-empty", kind: editor.NodeKind::Empty,
+            text: "No notes yet", detail: "Notes stay with this ticket.", icon: "inbox")))
+    }
+    editor.section("notes", "Notes", parts)
+}
+
+pure fn activity_pane(s: DeskState) -> editor.Component {
+    let mut rows: List<editor.Component> = [
+        editor.group(editor.UiNode(id: "act-head", kind: editor.NodeKind::TableRow,
+            face: editor.Face::Heading), [
+            editor.leaf(editor.UiNode(id: "act-h-ticket", kind: editor.NodeKind::Text, text: "Ticket")),
+            editor.leaf(editor.UiNode(id: "act-h-notes", kind: editor.NodeKind::Text, text: "Notes")),
+        ]),
+    ]
+    let all = tickets()
+    for i in 0..all.len() {
+        let mut count = 0
+        for n in s.notes { if n.ticket == i { count = count + 1 } }
+        rows.push(editor.group(editor.UiNode(id: "act-" + i.to_string(),
+            kind: editor.NodeKind::TableRow, active: i == s.selected,
+            action: Some(editor.Action(name: "select", int_arg: i))), [
+            editor.leaf(editor.UiNode(id: "act-id-" + i.to_string(), kind: editor.NodeKind::Text,
+                text: all[i].id)),
+            editor.leaf(editor.UiNode(id: "act-n-" + i.to_string(), kind: editor.NodeKind::Text,
+                text: count.to_string())),
+        ]))
+    }
+    editor.group(editor.UiNode(id: "activity", kind: editor.NodeKind::Table,
+        text: "Activity", values: [3, 1]), rows)
+}
+
+pure fn weights_text(w: List<Int>) -> String {
+    let mut out = ""
+    for i in 0..w.len() {
+        if i > 0 { out = out + " / " }
+        out = out + (w[i] / 10).to_string() + "%"
+    }
+    out
+}
+
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    let s = load(state)
+    let work = editor.split_on_resize(
+        editor.split_weights(
+            editor.split_column("work", [ticket_detail(s), notes_pane(s)]),
+            s.work,
+        ),
+        editor.Action(name: "work.resize"),
+    )
+    let mut panes: List<editor.Component> = [ticket_list(s), work]
+    if s.activity { panes.push(activity_pane(s)) }
+    // The same kind of split built from a raw node: every field in one place.
+    let desk = editor.group(editor.UiNode(
+        id: "desk", kind: editor.NodeKind::Split, text: "Triage desk",
+        value: 0, values: s.desk, indent: 520, max: 120,
+        action: Some(editor.Action(name: "desk.resize")),
+    ), panes)
+
+    let toolbar = editor.row("toolbar", [
+        editor.leaf(editor.UiNode(id: "activity-toggle", kind: editor.NodeKind::Toggle,
+            text: "Activity pane", active: s.activity, face: editor.Face::Accent,
+            action: Some(editor.Action(name: "activity")))),
+        editor.button("reset", "Reset layout", editor.Action(name: "layout.reset")),
+    ])
+    let lines = [
+        editor.GenLine(text: "Triage desk"),
+        editor.GenLine(text: "  layout " + weights_text(s.desk) + " · work " + weights_text(s.work)),
+        editor.GenLine(text: "  selected " + tickets()[s.selected].id),
+    ]
+    editor.PluginView(
+        title: "Triage desk",
+        mode_name: "split-app",
+        lines,
+        panel: editor.panel("canvas", [
+            editor.leaf(editor.UiNode(id: "hdr", kind: editor.NodeKind::Header,
+                text: "Triage desk", detail: weights_text(s.desk))),
+            toolbar,
+            desk,
+        ]),
+        keys: [
+            "a": editor.Action(name: "activity"),
+            "r": editor.Action(name: "layout.reset"),
+        ],
+    )
+}
+
+pure fn find(v: editor.PluginView, id: String) -> Option<editor.UiNode> {
+    for n in v.panel.nodes {
+        if n.id == id { return Some(n) }
+    }
+    None
+}
+
+pure fn act(s: editor.StateEnvelope, name: String, int_arg: Int, text_arg: String) -> editor.StateEnvelope {
+    update(s, editor.Event::Action(editor.Action(name, int_arg, text_arg)))
+}
+
+test "the desk nests a stacked split inside a side-by-side split" {
+    let v = view(init())
+    let desk = find(v, "desk")
+    assert(desk.is_some())
+    if let Some(d) = desk {
+        assert(d.kind == editor.NodeKind::Split)
+        assert_eq(d.value, 0)
+        assert_eq(d.values, [280, 720])
+        assert_eq(d.children.len(), 2)
+        assert_eq(d.indent, 520)
+        assert_eq(d.text, "Triage desk")
+        let work = v.panel.nodes[d.children[1]]
+        assert_eq(work.id, "work")
+        assert_eq(work.value, 1)
+        assert_eq(work.values, [550, 450])
+    }
+}
+
+test "finished resizes are stored and echoed back" {
+    let s1 = act(init(), "desk.resize", 0, "350,650")
+    let s2 = act(s1, "work.resize", 0, "700,300")
+    let v = view(s2)
+    if let Some(d) = find(v, "desk") { assert_eq(d.values, [350, 650]) }
+    if let Some(w) = find(v, "work") { assert_eq(w.values, [700, 300]) }
+    // A malformed or mismatched resize is ignored.
+    let s3 = act(s2, "desk.resize", 0, "100,200,700")
+    if let Some(d) = find(view(s3), "desk") { assert_eq(d.values, [350, 650]) }
+    let s4 = act(s3, "layout.reset", -1, "")
+    if let Some(d) = find(view(s4), "desk") { assert_eq(d.values, [280, 720]) }
+}
+
+test "the activity pane adds a third pane with its own weights" {
+    let s1 = act(init(), "activity", 0, "")
+    let v = view(s1)
+    if let Some(d) = find(v, "desk") {
+        assert_eq(d.children.len(), 3)
+        assert_eq(d.values, [240, 500, 260])
+    }
+    let s2 = act(s1, "desk.resize", 1, "240,400,360")
+    if let Some(d) = find(view(s2), "desk") { assert_eq(d.values, [240, 400, 360]) }
+    let s3 = act(s2, "activity", 0, "")
+    if let Some(d) = find(view(s3), "desk") { assert_eq(d.values, [280, 720]) }
+}
+
+test "notes belong to the selected ticket" {
+    let s1 = act(init(), "note.add", 0, "  Repro on Wayland only  ")
+    let s2 = act(s1, "select", 2, "")
+    let v2 = view(s2)
+    assert(find(v2, "notes-empty").is_some())
+    let v1 = view(s1)
+    assert(find(v1, "notes-empty").is_none())
+    if let Some(n) = find(v1, "note-0") { assert_eq(n.text, "Repro on Wayland only") }
+}

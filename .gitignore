@@ -11,3 +11,5 @@
 .zeile/
 .wrangler/
 .cloudflare/
+
+/site/public/registry/v1.json

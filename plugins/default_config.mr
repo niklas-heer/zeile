@@ -69,6 +69,8 @@ test "defaults match the documented editor settings" {
         "zeile_start",
         "zeile_themes",
         "zeile_keymaps",
+        "zeile_files",
+        "zeile_search",
     ])
     assert_eq(c.keymap, "helix")
     assert(c.custom_themes.is_empty())
@@ -106,7 +108,7 @@ test "panels have leader bindings and screens keep the preset shortcuts" {
         assert(!c.keybindings.contains_key(key))
     }
     for name in c.plugins {
-        if ["zeile_start", "zeile_themes", "zeile_keymaps"].contains(name) { continue }
+        if ["zeile_start", "zeile_themes", "zeile_keymaps", "zeile_files", "zeile_search"].contains(name) { continue }
         let bindings = c.keybindings.values()
         assert(bindings.contains("plugin." + name) || bindings.contains("open_plugin_panel:" + name))
     }

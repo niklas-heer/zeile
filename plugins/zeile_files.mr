@@ -1,0 +1,28 @@
+import editor
+
+/// @toggle Only Rust and Morrow
+const SOURCE_ONLY = false
+/// @toggle Skip test folders
+const SKIP_TESTS = false
+
+pub pure fn init() -> editor.StateEnvelope ensures result.version == 1 { editor.StateEnvelope() }
+pub pure fn update(state: editor.StateEnvelope, event: editor.Event) -> editor.StateEnvelope
+    ensures result.version == 1
+{
+    state
+}
+
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView
+    ensures !result.title.is_empty()
+{
+    let suffixes: List<String> = if SOURCE_ONLY { [".rs", ".mr"] } else { [] }
+    let exclude: List<String> = if SKIP_TESTS { ["tests/"] } else { [] }
+    editor.search_design(false, "Go to anything", suffixes, exclude)
+}
+
+test "each path rule becomes one picker row" {
+    let doc = view(init()).panel
+    let extensions = if SOURCE_ONLY { 2 } else { 0 }
+    let skips = if SKIP_TESTS { 1 } else { 0 }
+    assert_eq(doc.roots.len(), extensions + skips)
+}

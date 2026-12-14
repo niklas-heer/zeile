@@ -71,7 +71,7 @@ pub const MAX_CATALOG_VISITED: usize = 4096;
 pub const CLONE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Names of Zeile's built-in plugins, which no installed plugin or theme may take.
-pub const RESERVED_BUILTIN_NAMES: [&str; 18] = [
+pub const RESERVED_BUILTIN_NAMES: [&str; 20] = [
     "outline",
     "diagnostics",
     "git_status",
@@ -88,6 +88,8 @@ pub const RESERVED_BUILTIN_NAMES: [&str; 18] = [
     "zeile_start",
     "zeile_themes",
     "zeile_keymaps",
+    "zeile_files",
+    "zeile_search",
     "editing",
     "inspector",
 ];
@@ -631,6 +633,11 @@ pub fn update_extension_from_git(
         return write_theme(&staged.manifest, &staged.entry_src, &staged.url, themes_dir);
     }
 
+    swap_plugin(staged, plugins_dir)
+}
+
+fn swap_plugin(staged: Staged, plugins_dir: &Path) -> Result<InstalledExtension, String> {
+    let plugin_dir = plugins_dir.join(&staged.manifest.name);
     let Staged {
         mut staging,
         manifest,
@@ -1586,8 +1593,11 @@ fn extract_bundle_to_staging(bundle_path: &Path, staging_dir: &Path) -> Result<(
         .map_err(|e| format!("not a valid Zeile plugin bundle: {e}"))?;
     let bundle: PluginBundle =
         serde_json::from_str(&raw).map_err(|e| format!("not a valid Zeile plugin bundle: {e}"))?;
-    let decoded = verify_bundle(&bundle)?;
+    extract_verified(&bundle, staging_dir)
+}
 
+fn extract_verified(bundle: &PluginBundle, staging_dir: &Path) -> Result<(), String> {
+    let decoded = verify_bundle(bundle)?;
     std::fs::create_dir(staging_dir)
         .map_err(|e| format!("create {}: {e}", staging_dir.display()))?;
     for (rel, bytes) in decoded {
@@ -1605,6 +1615,171 @@ fn extract_bundle_to_staging(bundle_path: &Path, staging_dir: &Path) -> Result<(
             .map_err(|e| format!("write {}: {e}", dest.display()))?;
     }
     Ok(())
+}
+
+/// A reviewed registry transaction. Validate and compile every source before
+/// installing dependencies. Only the named root may replace an older version.
+pub fn install_registry_plan(
+    plan: &[&PluginBundle],
+    plugins: &Path,
+    update: bool,
+    validate: impl Fn(&str, &str) -> Result<(), String>,
+) -> Result<Vec<InstalledExtension>, String> {
+    let root = *plan.last().ok_or("Empty registry plan")?;
+    std::fs::create_dir_all(plugins).map_err(|e| e.to_string())?;
+    let mut pending = Vec::new();
+    for &bundle in plan {
+        let manifest = &bundle.manifest;
+        let name = &manifest.name;
+        if manifest.kind != "plugin" {
+            return Err("The registry accepts plugin bundles only".into());
+        }
+        let staging = Staging::new(plugins)?;
+        extract_verified(bundle, staging.path())?;
+        let entry_src = read_entry(staging.path(), &manifest.entry)?;
+        validate(name, &entry_src)?;
+        let url = format!(
+            "registry:{name}@{}#{}",
+            manifest.version, bundle.bundle_sha256
+        );
+        let target = plugins.join(name);
+        let replace = update && name == &root.manifest.name;
+        if plugins
+            .join(format!("{name}.mr"))
+            .symlink_metadata()
+            .is_ok()
+        {
+            return Err(format!(
+                "{name} has a standalone source file. Move it before installing."
+            ));
+        }
+        if target.symlink_metadata().is_ok() {
+            if !is_real_dir(&target) {
+                return Err(format!("Invalid target for {name}"));
+            }
+            let old = read_capped(&target.join(SOURCE_FILE), 4096)?;
+            let previous = old.trim();
+            if !previous.starts_with(&format!("registry:{name}@")) {
+                return Err(format!("{name} was installed outside the registry"));
+            }
+            // Hash all installed files, including untracked extras, before a swap.
+            let (origin, fingerprint) =
+                previous.split_once(' ').ok_or("Invalid registry receipt")?;
+            if fingerprint != registry_fingerprint(&target)? {
+                return Err(format!(
+                    "{name} has local changes. Keep a copy and remove it before installing."
+                ));
+            }
+            if origin == url {
+                continue;
+            }
+            if !replace {
+                return Err(format!("{name} has another version. Update it explicitly."));
+            }
+            let old_manifest =
+                read_manifest(&target.join(MANIFEST_FILE)).ok_or("Missing plugin manifest")?;
+            if registry_version(&old_manifest.version)? >= registry_version(&manifest.version)? {
+                return Err(format!("Update requires a newer release of {name}"));
+            }
+        } else if replace {
+            return Err(format!("{name} is not installed"));
+        }
+        let url = format!("{url} {}", registry_fingerprint(staging.path())?);
+        pending.push((
+            replace,
+            Staged {
+                staging,
+                manifest: manifest.clone(),
+                entry_src,
+                url,
+            },
+        ));
+    }
+    let mut installed = Vec::<InstalledExtension>::new();
+    for (replace, staged) in pending {
+        let result = if replace {
+            swap_plugin(staged, plugins)
+        } else {
+            install_plugin(staged, plugins)
+        };
+        match result {
+            Ok(ext) => installed.push(ext),
+            Err(err) => {
+                // A swap can only be the last operation. Earlier steps added
+                // new dependencies. Never delete files changed after install.
+                for ext in &installed {
+                    let path = plugins.join(&ext.name);
+                    if let Ok(hash) = registry_fingerprint(&path)
+                        && ext.source.ends_with(&format!(" {hash}"))
+                    {
+                        let _ = std::fs::remove_dir_all(path);
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(installed)
+}
+
+/// Registry versions use three numeric components so 1.10 sorts after 1.9.
+pub fn registry_version(version: &str) -> Result<[u32; 3], String> {
+    let bad = || "Expected a numeric major.minor.patch version".to_owned();
+    let mut parts = version.split('.');
+    let mut result = [0; 3];
+    for n in &mut result {
+        let part = parts.next().ok_or_else(bad)?;
+        *n = part.parse().map_err(|_| bad())?;
+        if part != n.to_string() {
+            return Err(bad());
+        }
+    }
+    if parts.next().is_some() {
+        return Err(bad());
+    }
+    Ok(result)
+}
+
+fn registry_fingerprint(root: &Path) -> Result<String, String> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut todo = vec![root.to_path_buf()];
+    let mut bytes = 0;
+    while let Some(dir) = todo.pop() {
+        for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let item = entry.map_err(|e| e.to_string())?;
+            let path = item.path();
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| e.to_string())?
+                .to_str()
+                .ok_or("Non-UTF8 file")?;
+            if rel == SOURCE_FILE {
+                continue;
+            }
+            let ty = item.file_type().map_err(|e| e.to_string())?;
+            if ty.is_dir() {
+                todo.push(path.clone());
+                files.insert(rel.to_owned(), String::new());
+            } else if ty.is_file() {
+                let mut data = Vec::new();
+                std::fs::File::open(&path)
+                    .map_err(|e| e.to_string())?
+                    .take(MAX_INSTALL_BYTES + 1)
+                    .read_to_end(&mut data)
+                    .map_err(|e| e.to_string())?;
+                bytes += data.len() as u64;
+                files.insert(rel.to_owned(), sha256_hex(&data));
+            } else {
+                return Err("Unexpected link or special file in plugin".into());
+            }
+            if files.len() > MAX_INSTALL_FILES * 17 || bytes > MAX_INSTALL_BYTES {
+                return Err("Plugin too large".into());
+            }
+        }
+    }
+    Ok(sha256_hex(
+        &serde_json::to_vec(&files).map_err(|e| e.to_string())?,
+    ))
 }
 
 fn validate_manifest_struct(m: &PluginManifest) -> Result<(), String> {

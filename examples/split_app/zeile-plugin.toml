@@ -1,0 +1,6 @@
+name = "split_app"
+kind = "plugin"
+version = "0.1.0"
+entry = "src/split_app.mr"
+description = "Triage desk laid out in nested, user-resizable splits that remember their sizes"
+repository = "https://github.com/niklas-heer/zeile"

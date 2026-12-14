@@ -340,6 +340,14 @@ pub enum NodeKind {
     /// Positioned text annotation inside [`NodeKind::Drawing`]:
     /// `values = [x, y]` or `[x, y, align]`, `text` is the rendered label.
     DrawText,
+    /// User-resizable split layout of 2 to [`UiNode::MAX_SPLIT_PANES`] pane `children`
+    /// separated by draggable, keyboard-focusable gutters. `value` is the axis
+    /// ([`UiNode::split_axis`]), `values` optional pane weights
+    /// ([`UiNode::split_fractions`]), `max` the minimum pane size
+    /// ([`UiNode::split_min_pane`]), `indent` an optional fixed height
+    /// ([`UiNode::split_height`]), and `action` is dispatched when a resize ends with
+    /// `int_arg` = gutter index (`-1` for a reset) and `text_arg` = per-mille weights.
+    Split,
 }
 
 unit_enum!(
@@ -348,9 +356,28 @@ unit_enum!(
     [
         Header, Section, Row, Col, Text, Metric, Button, Badge, Divider, Meter, Sparkline,
         HeroCard, ListItem, StatLine, Empty, Toggle, TextInput, Tabs, Tab, Table, TableRow, Grid,
-        Progress, Slider, Drawing, DrawRect, DrawCircle, DrawLine, DrawPath, DrawText
+        Progress, Slider, Drawing, DrawRect, DrawCircle, DrawLine, DrawPath, DrawText, Split
     ]
 );
+
+/// Layout axis of a [`NodeKind::Split`] (`UiNode::value`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SplitAxis {
+    /// Panes side by side, left to right, with vertical gutters (`value == 0`).
+    Row,
+    /// Panes stacked top to bottom, with horizontal gutters (`value == 1`).
+    Column,
+}
+
+impl SplitAxis {
+    /// The `UiNode::value` that selects this axis.
+    pub const fn value(self) -> i64 {
+        match self {
+            Self::Row => 0,
+            Self::Column => 1,
+        }
+    }
+}
 
 /// Deepest nesting a [`NodeKind::ListItem`] is drawn at; see [`UiNode::indent_level`].
 pub const MAX_LIST_INDENT: usize = 8;
@@ -374,6 +401,7 @@ impl NodeKind {
                 | Self::TableRow
                 | Self::Grid
                 | Self::Drawing
+                | Self::Split
         )
     }
 
@@ -903,6 +931,98 @@ impl UiNode {
             .collect()
     }
 
+    // --- Split constants & helpers -------------------------------------------------------
+
+    /// Fewest pane children a [`NodeKind::Split`] may hold.
+    pub const MIN_SPLIT_PANES: usize = 2;
+    /// Most pane children a [`NodeKind::Split`] may hold.
+    pub const MAX_SPLIT_PANES: usize = 8;
+    /// Largest pane weight a [`NodeKind::Split`] accepts in `values`.
+    pub const MAX_SPLIT_WEIGHT: i64 = 10_000;
+    /// Bounds and default of a split's minimum pane size in points (`max`).
+    pub const MIN_SPLIT_PANE: i64 = 16;
+    pub const MAX_SPLIT_PANE: i64 = 480;
+    pub const DEFAULT_SPLIT_PANE: f32 = 48.0;
+    /// Bounds of a split's explicit height in points (`indent`).
+    pub const MIN_SPLIT_HEIGHT: i64 = 80;
+    pub const MAX_SPLIT_HEIGHT: i64 = 2000;
+
+    /// A [`NodeKind::Split`] laying `children` out along `axis` with equal weights.
+    pub fn split(id: impl Into<String>, axis: SplitAxis, children: Vec<usize>) -> Self {
+        Self {
+            value: axis.value(),
+            children,
+            ..Self::new(id, NodeKind::Split)
+        }
+    }
+
+    /// Axis of a [`NodeKind::Split`]: `value == 1` stacks panes, anything else lays them
+    /// side by side. [`UiDocument::validate`] rejects values other than `0` and `1`.
+    pub const fn split_axis(&self) -> SplitAxis {
+        if self.value == 1 {
+            SplitAxis::Column
+        } else {
+            SplitAxis::Row
+        }
+    }
+
+    /// Normalized pane fractions (summing to `1.0`) of a [`NodeKind::Split`] with `panes`
+    /// children: `values` when it holds one positive weight per pane, equal shares otherwise.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn split_fractions(&self, panes: usize) -> Vec<f32> {
+        if panes == 0 {
+            return Vec::new();
+        }
+        let usable = self.values.len() == panes && self.values.iter().all(|w| *w > 0);
+        if !usable {
+            return vec![1.0 / panes as f32; panes];
+        }
+        let clamped: Vec<f32> = self
+            .values
+            .iter()
+            .map(|w| (*w).min(Self::MAX_SPLIT_WEIGHT) as f32)
+            .collect();
+        let total: f32 = clamped.iter().sum();
+        clamped.into_iter().map(|w| w / total).collect()
+    }
+
+    /// Smallest pane size in points along a [`NodeKind::Split`]'s axis: `max` clamped to
+    /// [`Self::MIN_SPLIT_PANE`]..=[`Self::MAX_SPLIT_PANE`], or
+    /// [`Self::DEFAULT_SPLIT_PANE`] when `max <= 0`.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn split_min_pane(&self) -> f32 {
+        if self.max <= 0 {
+            Self::DEFAULT_SPLIT_PANE
+        } else {
+            self.max.clamp(Self::MIN_SPLIT_PANE, Self::MAX_SPLIT_PANE) as f32
+        }
+    }
+
+    /// Explicit height in points of a [`NodeKind::Split`] (`indent` clamped to
+    /// [`Self::MIN_SPLIT_HEIGHT`]..=[`Self::MAX_SPLIT_HEIGHT`]), or `None` when
+    /// `indent <= 0` and the host picks the height.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn split_height(&self) -> Option<f32> {
+        (self.indent > 0).then(|| {
+            self.indent
+                .clamp(Self::MIN_SPLIT_HEIGHT, Self::MAX_SPLIT_HEIGHT) as f32
+        })
+    }
+
+    /// Encode pane fractions as the per-mille `text_arg` a split resize action carries
+    /// (`"300,700"`). Rounding error goes to the last pane so the weights sum to 1000.
+    pub fn split_weights_text(fractions: &[f32]) -> String {
+        let mut out: Vec<i64> = fractions
+            .iter()
+            .map(|f| ((f.clamp(0.0, 1.0) * 1000.0).round() as i64).max(1))
+            .collect();
+        if let Some(last) = out.len().checked_sub(1) {
+            let rest: i64 = out[..last].iter().sum();
+            out[last] = (1000 - rest).max(1);
+        }
+        out.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
+    }
+
     // --- Drawing constants & helpers -----------------------------------------------------
 
     /// Most primitive children a single [`NodeKind::Drawing`] container may hold.
@@ -1420,8 +1540,15 @@ pub struct Extensions {
     /// (`editor.emit_signal` on the sending side).
     #[serde(default)]
     pub signals: BTreeMap<String, String>,
+    /// Action that receives every key the mode layer does not bind (exclusive typing
+    /// capture). Empty lets unbound keys through.
+    #[serde(default)]
+    pub mode_typing: String,
+    /// Action dispatched when the user leaves the mode (Escape or toggle).
+    #[serde(default)]
+    pub mode_exit: String,
 }
-record_codec!(Extensions, "editor.Extensions", [0 => commands, 1 => hooks, 2 => mode, 3 => mode_keys, 4 => live, 5 => prompts, 6 => language, 7 => signals]);
+record_codec!(Extensions, "editor.Extensions", [0 => commands, 1 => hooks, 2 => mode, 3 => mode_keys, 4 => live, 5 => prompts, 6 => language, 7 => signals, 8 => mode_typing, 9 => mode_exit]);
 
 /// Longest `editor.emit_signal` topic in bytes.
 pub const MAX_SIGNAL_TOPIC_BYTES: usize = 64;
@@ -1936,6 +2063,8 @@ impl Default for EditorConfig {
                 "zeile_start".to_owned(),
                 "zeile_themes".to_owned(),
                 "zeile_keymaps".to_owned(),
+                "zeile_files".to_owned(),
+                "zeile_search".to_owned(),
             ],
             keymap: "helix".to_owned(),
             custom_themes: Vec::new(),

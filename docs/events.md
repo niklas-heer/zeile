@@ -38,6 +38,12 @@ One workspace can have eight outstanding calculations. A reload, a buffer change
 
 Git and forge requests use dedicated services. Other request kinds run the plugin’s `work` export inline. Zeile caps an action at 32 work items.
 
+## Timers
+
+In an action, call `editor.request_work(editor.timer("clock", 1000, 60))`. The plugin receives `WorkDone("clock", "1")` after a second, then `"2"` and so on through `"60"`. Store the number in your state and draw it in `view`. Use `editor.timer("clock", 0, 0)` to stop early. Reusing an ID replaces the previous timer in that plugin.
+
+A timer runs 1 to 3,600 times at intervals of 100 to 3,600,000 milliseconds. Zeile allows four timers per plugin and eight per workspace. Give the ID at most 128 bytes. Missed intervals after sleep count as one tick. Editing or leaving the source document, unloading the plugin or changing the workspace ends the timer. A tick can update private state. Only another user action can start more work.
+
 ## Hooks
 
 A plugin can ask to hear about editor changes by mapping an event name to one of its actions in the pure `extensions()` export:

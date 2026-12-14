@@ -27,6 +27,7 @@ use zeile_protocol::{
     FORGE_REVIEW_VERDICTS, HostCodec, STATS_PERIODS, StatsInfo, TOAST_SEVERITIES, UiToast,
     WorkRequest, is_valid_signal_topic,
 };
+use zeile_protocol::{HttpsUrl, MAX_DATA_REQUESTS_PER_RUN, check_request_id};
 
 // ---------------------------------------------------------------------------------------
 // Read side
@@ -907,6 +908,20 @@ pub enum QueuedWrite {
         topic: String,
         payload_json: String,
     },
+    /// Read workspace file `path` in the background and answer `WorkDone(id, DataReply)`
+    /// (`editor.read_workspace_file`). `path` is the normalized workspace-relative form
+    /// from [`PluginBrokerPolicy::resolve_path`]. The app still checks the user's grant.
+    ReadWorkspaceFile {
+        id: String,
+        path: String,
+    },
+    /// HTTPS GET `url` in the background and answer `WorkDone(id, DataReply)`
+    /// (`editor.fetch_https`). `url` is the canonical form of a URL that passed
+    /// `zeile_protocol::HttpsUrl::parse`. The app still checks the user's grant.
+    FetchHttps {
+        id: String,
+        url: String,
+    },
 }
 
 /// Actions `editor.agent_control` accepts.
@@ -946,6 +961,8 @@ impl QueuedWrite {
             Self::StorageSet { .. } => "editor.storage_set",
             Self::StorageRemove { .. } => "editor.storage_remove",
             Self::EmitSignal { .. } => "editor.emit_signal",
+            Self::ReadWorkspaceFile { .. } => "editor.read_workspace_file",
+            Self::FetchHttps { .. } => "editor.fetch_https",
         }
     }
 
@@ -970,6 +987,14 @@ impl QueuedWrite {
     /// Whether this write emits a plugin signal (`editor.emit_signal`).
     pub const fn is_signal(&self) -> bool {
         matches!(self, Self::EmitSignal { .. })
+    }
+
+    /// Whether this write starts external data I/O (`read_workspace_file`, `fetch_https`).
+    pub const fn is_data(&self) -> bool {
+        matches!(
+            self,
+            Self::ReadWorkspaceFile { .. } | Self::FetchHttps { .. }
+        )
     }
 
     /// Whether this write runs the forge's command-line tool (`gh`, `glab`).
@@ -1127,6 +1152,16 @@ pub enum PolicyViolation {
     TooManySignals {
         limit: usize,
     },
+    /// One run queued more external data requests than
+    /// `zeile_protocol::MAX_DATA_REQUESTS_PER_RUN`.
+    TooManyDataRequests {
+        limit: usize,
+    },
+    /// A data request id or URL that the host cannot accept.
+    InvalidDataRequest {
+        extern_name: String,
+        reason: String,
+    },
 }
 
 impl fmt::Display for PolicyViolation {
@@ -1243,6 +1278,13 @@ impl fmt::Display for PolicyViolation {
             Self::TooManySignals { limit } => {
                 write!(f, "more than {limit} signals in one call")
             }
+            Self::TooManyDataRequests { limit } => {
+                write!(f, "more than {limit} data requests in one call")
+            }
+            Self::InvalidDataRequest {
+                extern_name,
+                reason,
+            } => write!(f, "{extern_name}: {reason}"),
         }
     }
 }
@@ -1808,6 +1850,14 @@ impl PluginBrokerPolicy {
                 });
             }
         }
+        if write.is_data() {
+            let requests = queued.iter().filter(|w| w.is_data()).count();
+            if requests >= MAX_DATA_REQUESTS_PER_RUN {
+                return Err(PolicyViolation::TooManyDataRequests {
+                    limit: MAX_DATA_REQUESTS_PER_RUN,
+                });
+            }
+        }
         if write.is_signal() {
             let signals = queued.iter().filter(|w| w.is_signal()).count();
             if signals >= self.max_signals_per_call {
@@ -1997,8 +2047,36 @@ impl PluginBrokerPolicy {
                 }
                 self.check_text(name, payload_json, self.max_message_bytes)?;
             }
+            QueuedWrite::ReadWorkspaceFile { id, path } => {
+                Self::check_data_id(name, id)?;
+                self.check_text(name, path, self.max_path_bytes)?;
+                let resolved = self.resolve_path(name, path)?;
+                if resolved.relative == Path::new(".") {
+                    return Err(PolicyViolation::PathOutsideWorkspace {
+                        extern_name: name.to_owned(),
+                        path: path.clone(),
+                    });
+                }
+                *path = resolved.relative.to_string_lossy().into_owned();
+            }
+            QueuedWrite::FetchHttps { id, url } => {
+                Self::check_data_id(name, id)?;
+                let parsed =
+                    HttpsUrl::parse(url).map_err(|reason| PolicyViolation::InvalidDataRequest {
+                        extern_name: name.to_owned(),
+                        reason,
+                    })?;
+                *url = parsed.to_url();
+            }
         }
         Ok(write)
+    }
+
+    fn check_data_id(extern_name: &str, id: &str) -> Result<(), PolicyViolation> {
+        check_request_id(id).map_err(|reason| PolicyViolation::InvalidDataRequest {
+            extern_name: extern_name.to_owned(),
+            reason,
+        })
     }
 
     fn check_storage_key(extern_name: &str, key: &str) -> Result<(), PolicyViolation> {
@@ -2414,6 +2492,14 @@ fn decode_write(
         "editor.emit_signal" => QueuedWrite::EmitSignal {
             topic: string(0)?,
             payload_json: string(1)?,
+        },
+        "editor.read_workspace_file" => QueuedWrite::ReadWorkspaceFile {
+            id: string(0)?,
+            path: string(1)?,
+        },
+        "editor.fetch_https" => QueuedWrite::FetchHttps {
+            id: string(0)?,
+            url: string(1)?,
         },
         other => return Err(HostError::new(format!("unknown host call `{other}`"))),
     };
@@ -3544,6 +3630,71 @@ mod tests {
         // a signal of its own: no recursion.
         let mut denied = Broker::new(&snap, &policy, WriteAccess::Denied);
         assert!(!emit(&mut denied, "build.done", "{}"));
+        assert!(denied.writes.is_empty());
+        assert!(matches!(
+            denied.rejected.last(),
+            Some(PolicyViolation::WritesDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn data_requests_are_normalized_bounded_and_refused_where_writes_are_denied() {
+        let s = |v: &str| HostValue::String(v.to_owned());
+        let snap = HostSnapshot::default();
+        let policy = policy();
+        let ask = |b: &mut Broker<'_>, name: &str, id: &str, target: &str| {
+            b.answer(name, &[s(id), s(target)]).unwrap() == HostValue::Bool(true)
+        };
+        let (file, fetch) = ("editor.read_workspace_file", "editor.fetch_https");
+
+        let mut b = Broker::new(&snap, &policy, WriteAccess::Transactional);
+        assert!(!ask(&mut b, file, "a", "./data/../data/x.json"));
+        assert!(ask(&mut b, file, "a", "./data/x.json"));
+        assert!(ask(
+            &mut b,
+            fetch,
+            "b",
+            "https://API.example.com:443/v1?q=1"
+        ));
+        assert_eq!(
+            b.writes,
+            [
+                QueuedWrite::ReadWorkspaceFile {
+                    id: "a".into(),
+                    path: "data/x.json".into()
+                },
+                QueuedWrite::FetchHttps {
+                    id: "b".into(),
+                    url: "https://api.example.com/v1?q=1".into()
+                },
+            ]
+        );
+        for (name, id, target) in [
+            (file, "", "x"),
+            (file, "a\n", "x"),
+            (file, "a", "/etc/passwd"),
+            (file, "a", "."),
+            (fetch, "a", "http://example.com/"),
+            (fetch, "a", "https://user@example.com/"),
+            (fetch, "a", "file:///etc/passwd"),
+        ] {
+            assert!(!ask(&mut b, name, id, target), "{name} {target}");
+        }
+        assert!(ask(&mut b, file, "c", "y"));
+        assert!(ask(&mut b, file, "d", "z"));
+        assert!(!ask(&mut b, file, "e", "w"));
+        assert_eq!(
+            b.rejected.last(),
+            Some(&PolicyViolation::TooManyDataRequests {
+                limit: MAX_DATA_REQUESTS_PER_RUN
+            })
+        );
+        assert_eq!(b.writes.iter().filter(|w| w.is_data()).count(), 4);
+
+        // `view`, hooks, signals, and delivered replies deny writes: they start no I/O.
+        let mut denied = Broker::new(&snap, &policy, WriteAccess::Denied);
+        assert!(!ask(&mut denied, file, "a", "x"));
+        assert!(!ask(&mut denied, fetch, "a", "https://example.com/"));
         assert!(denied.writes.is_empty());
         assert!(matches!(
             denied.rejected.last(),

@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""Build a static catalog of checked plugins from a trusted source tree."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import tomllib
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("zeile", type=Path)
+parser.add_argument("projects", type=Path, default=Path("examples"), nargs="?")
+parser.add_argument("--out", type=Path, default=Path("site/public/registry/v1.json"))
+args = parser.parse_args()
+exe = args.zeile.resolve()
+entries = []
+with tempfile.TemporaryDirectory() as work:
+    for path in sorted(args.projects.glob("*/zeile-plugin.toml")):
+        manifest = tomllib.loads(path.read_text())
+        if manifest.get("kind", "plugin") != "plugin":
+            continue
+        result = subprocess.check_output([exe, "plugin", "pack", path.parent, "--dir", work, "--json"])
+        bundle = json.loads(Path(json.loads(result)["path"]).read_text())
+        entries.append(dict(bundle=bundle, requires=manifest.get("requires", {})))
+    dest = Path(work) / "v1.json"
+    dest.write_text(json.dumps(entries, separators=(",", ":"), sort_keys=True) + "\n")
+    subprocess.run([exe, "plugin", "registry", "--dir", work], check=True)
+    # Exercise the actual resolver, tests and receipt writer on a clean profile
+    # for each published root, including its transitive dependencies.
+    for index, entry in enumerate(entries):
+        name = entry["bundle"]["manifest"]["name"]
+        home = Path(work) / f"home-{index}"
+        home.mkdir()
+        env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / "config"),
+                   XDG_DATA_HOME=str(home / "data"), XDG_CACHE_HOME=str(home / "cache"),
+                   ZEILE_ENVIRONMENT_HOME=str(home / "profile"))
+        env.pop("ZEILE_ENVIRONMENT", None)
+        subprocess.run([exe, "plugin", "install", f"@{name}", "--dir", work],
+                       cwd=home, env=env, stdout=subprocess.DEVNULL, check=True)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_bytes(dest.read_bytes())

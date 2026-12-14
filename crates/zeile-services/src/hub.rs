@@ -31,7 +31,7 @@ use crate::lsp::{
     LspClient, LspEvent, LspRequestId, LspServerConfig, LspTextEdit, default_server_for_language,
 };
 use crate::org::{OrgAgendaItem, scan_org_agenda};
-use crate::search::{FileIndex, PickerCandidate, SearchHit, workspace_grep};
+use crate::search::{FileIndex, PathScope, PickerCandidate, SearchHit, workspace_grep_in};
 use crate::syntax::{
     CodeSnippet, ExtractedSymbol, SnippetSource, SyntaxEngine, SyntaxSpan, SyntaxTrees,
 };
@@ -382,11 +382,13 @@ enum SearchJob {
         request_id: RequestId,
         query: String,
         limit: usize,
+        scope: PathScope,
     },
     Grep {
         request_id: RequestId,
         pattern: String,
         max_hits: usize,
+        scope: PathScope,
     },
 }
 
@@ -412,12 +414,13 @@ fn search_worker(root: &Path, rx: &Receiver<SearchJob>, sink: &ReplySink) {
                     request_id,
                     query,
                     limit,
+                    scope,
                 } => {
                     if Some(i) != last_picker {
                         continue;
                     }
                     let idx = index.get_or_insert_with(|| FileIndex::build(root));
-                    let candidates = idx.fuzzy_filter(&query, limit);
+                    let candidates = idx.fuzzy_filter_in(&query, limit, &scope);
                     sink.send(ServiceReply::Picker {
                         request_id,
                         query,
@@ -428,8 +431,9 @@ fn search_worker(root: &Path, rx: &Receiver<SearchJob>, sink: &ReplySink) {
                     request_id,
                     pattern,
                     max_hits,
+                    scope,
                 } => {
-                    let result = workspace_grep(root, &pattern, max_hits);
+                    let result = workspace_grep_in(root, &pattern, max_hits, &scope);
                     sink.send(ServiceReply::Grep {
                         request_id,
                         pattern,
@@ -939,20 +943,33 @@ impl ServiceHub {
     /// Fuzzy-matches files (indexing first if needed). Superseded queries
     /// that are still queued get no reply.
     pub fn request_picker(&mut self, query: &str, limit: usize) -> RequestId {
+        self.request_picker_in(query, limit, PathScope::default())
+    }
+    pub fn request_picker_in(&mut self, query: &str, limit: usize, scope: PathScope) -> RequestId {
         let query = query.to_owned();
         self.send_search(move |request_id| SearchJob::Picker {
             request_id,
             query,
             limit,
+            scope,
         })
     }
 
     pub fn request_grep(&mut self, pattern: &str, max_hits: usize) -> RequestId {
+        self.request_grep_in(pattern, max_hits, PathScope::default())
+    }
+    pub fn request_grep_in(
+        &mut self,
+        pattern: &str,
+        max_hits: usize,
+        scope: PathScope,
+    ) -> RequestId {
         let pattern = pattern.to_owned();
         self.send_search(move |request_id| SearchJob::Grep {
             request_id,
             pattern,
             max_hits,
+            scope,
         })
     }
 

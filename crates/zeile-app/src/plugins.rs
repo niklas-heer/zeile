@@ -2,6 +2,7 @@
 //! a plugin run queued.
 
 pub(crate) mod compute;
+pub(crate) mod data;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -727,6 +728,10 @@ impl Controller {
                 break;
             }
             ran += 1;
+            if req.kind == "zeile.timer" {
+                self.schedule_timer(plugin, req, snap_rev);
+                continue;
+            }
             if req.kind == "zeile.compute" {
                 self.queue_compute(plugin, req, snap_rev);
                 continue;
@@ -974,6 +979,10 @@ impl Controller {
                 topic,
                 payload_json,
             } => self.queue_signal(plugin, topic, payload_json),
+            // Background reads checked against `data-access.toml` (`plugins/data.rs`).
+            write @ (QueuedWrite::ReadWorkspaceFile { .. } | QueuedWrite::FetchHttps { .. }) => {
+                self.queue_data(plugin, write);
+            }
         }
     }
 }

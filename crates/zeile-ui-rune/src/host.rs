@@ -216,6 +216,11 @@ pub trait EditorHost: std::any::Any {
     /// Called at the start of every frame. Returns true when visible state changed.
     fn poll(&mut self, now_secs: f64) -> bool;
 
+    /// Earliest outstanding plugin deadline. Idle windows sleep when there are no timers.
+    fn next_plugin_tick(&self) -> Option<std::time::Instant> {
+        None
+    }
+
     /// A key press. Returns true when the editor consumed it.
     fn handle_key(&mut self, key: KeyInput) -> bool;
 

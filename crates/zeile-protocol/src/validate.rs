@@ -67,7 +67,7 @@ pub enum UiDocumentError {
     /// `HeroCard`, `ListItem`, `StatLine`, `Empty`, `Toggle`, `TextInput`, `Progress`,
     /// `Slider`, `DrawRect`, `DrawCircle`, `DrawLine`, `DrawPath`, `DrawText`) lists
     /// children; only `Header`, `Section`, `Row`, `Col`, `Tabs`, `Tab`, `Table`, `TableRow`,
-    /// `Grid`, and `Drawing` may have them.
+    /// `Grid`, `Drawing`, and `Split` may have them.
     LeafWithChildren {
         index: usize,
         kind: NodeKind,
@@ -94,6 +94,12 @@ pub enum UiDocumentError {
     },
     /// A drawing primitive carries malformed or out-of-bounds geometry or path data.
     InvalidDrawingPrimitive {
+        index: usize,
+        reason: &'static str,
+    },
+    /// A [`NodeKind::Split`] has the wrong number of panes, an unknown axis, or pane
+    /// weights that do not match its panes.
+    InvalidSplit {
         index: usize,
         reason: &'static str,
     },
@@ -184,6 +190,9 @@ impl fmt::Display for UiDocumentError {
             ),
             Self::InvalidDrawingPrimitive { index, reason } => {
                 write!(f, "drawing primitive {index} is invalid: {reason}")
+            }
+            Self::InvalidSplit { index, reason } => {
+                write!(f, "split {index} is invalid: {reason}")
             }
             Self::InvalidIcon { index, icon } => write!(
                 f,
@@ -351,6 +360,9 @@ impl UiDocument {
             if node.kind.is_drawing_primitive() {
                 validate_drawing_primitive(parent, node)?;
             }
+            if node.kind == NodeKind::Split {
+                validate_split(parent, node)?;
+            }
             if node.values.len() > MAX_SPARKLINE_VALUES {
                 return Err(UiDocumentError::TooManyValues {
                     index: parent,
@@ -449,6 +461,32 @@ impl UiDocument {
     pub fn node_by_id(&self, id: &str) -> Option<(usize, &crate::abi::UiNode)> {
         self.nodes.iter().enumerate().find(|(_, n)| n.id == id)
     }
+}
+
+fn validate_split(index: usize, node: &crate::abi::UiNode) -> Result<(), UiDocumentError> {
+    use crate::abi::UiNode;
+    let bad = |reason: &'static str| UiDocumentError::InvalidSplit { index, reason };
+    let panes = node.children.len();
+    if !(UiNode::MIN_SPLIT_PANES..=UiNode::MAX_SPLIT_PANES).contains(&panes) {
+        return Err(bad("a Split needs 2 to 8 pane children"));
+    }
+    if node.value != 0 && node.value != 1 {
+        return Err(bad(
+            "a Split's `value` must be 0 (side by side) or 1 (stacked)",
+        ));
+    }
+    if !node.values.is_empty()
+        && (node.values.len() != panes
+            || node
+                .values
+                .iter()
+                .any(|w| !(1..=UiNode::MAX_SPLIT_WEIGHT).contains(w)))
+    {
+        return Err(bad(
+            "a Split's `values` must be empty or hold one weight in 1..=10000 per pane",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_drawing_primitive(
@@ -799,6 +837,17 @@ impl crate::Extensions {
                 .any(|(k, id)| !short_label(k, 32) || !action(id))
         {
             return Err("a mode needs a name and up to 128 key bindings");
+        }
+        // Typing and exit actions belong to a mode and never open a prompt: a captured key
+        // or Escape must not start a dialog the user did not ask for.
+        for id in [&self.mode_typing, &self.mode_exit] {
+            if !id.is_empty()
+                && (self.mode.is_empty() || !action(id) || self.prompts.contains_key(id))
+            {
+                return Err(
+                    "mode_typing and mode_exit need a mode and a valid action without a prompt",
+                );
+            }
         }
         if self.signals.len() > crate::MAX_SIGNAL_SUBSCRIPTIONS
             || self
@@ -1685,6 +1734,97 @@ mod tests {
                     max: MAX_LINE_DEPTH
                 }
             })
+        );
+    }
+
+    #[test]
+    fn splits_nest_and_reject_bad_panes_axes_and_weights() {
+        use crate::abi::SplitAxis;
+        let text = |id: &str| UiNode::new(id, NodeKind::Text);
+        // Row split [left, Column split [top, bottom]].
+        let mut outer = UiNode::split("outer", SplitAxis::Row, vec![1, 2]);
+        outer.values = vec![1, 3];
+        let inner = UiNode::split("inner", SplitAxis::Column, vec![3, 4]);
+        let nested = doc(
+            &[0],
+            vec![outer, text("left"), inner, text("top"), text("bottom")],
+        );
+        assert_eq!(nested.validate(), Ok(()));
+        assert!(NodeKind::Split.is_container());
+        assert_eq!(NodeKind::from_name("Split"), Some(NodeKind::Split));
+        assert_eq!(nested.nodes[0].split_axis(), SplitAxis::Row);
+        assert_eq!(nested.nodes[2].split_axis(), SplitAxis::Column);
+        assert_eq!(nested.nodes[0].split_fractions(2), vec![0.25, 0.75]);
+        assert_eq!(nested.nodes[2].split_fractions(2), vec![0.5, 0.5]);
+
+        let invalid = |mut split: UiNode, panes: usize| {
+            split.children = (1..=panes).collect();
+            let mut nodes = vec![split];
+            nodes.extend((0..panes).map(|i| text(&format!("p{i}"))));
+            match doc(&[0], nodes).validate() {
+                Err(UiDocumentError::InvalidSplit { index: 0, reason }) => reason,
+                other => panic!("expected InvalidSplit, got {other:?}"),
+            }
+        };
+        let base = UiNode::split("s", SplitAxis::Row, Vec::new());
+        assert!(invalid(base.clone(), 1).contains("2 to 8"));
+        assert!(invalid(base.clone(), 9).contains("2 to 8"));
+        assert!(
+            invalid(
+                UiNode {
+                    value: 2,
+                    ..base.clone()
+                },
+                2
+            )
+            .contains("value")
+        );
+        let short = UiNode {
+            values: vec![1],
+            ..base.clone()
+        };
+        assert!(invalid(short, 2).contains("values"));
+        let zero = UiNode {
+            values: vec![0, 5],
+            ..base.clone()
+        };
+        assert!(invalid(zero, 2).contains("values"));
+        let huge = UiNode {
+            values: vec![1, 10_001],
+            ..base
+        };
+        assert!(invalid(huge, 2).contains("values"));
+        // A drawing primitive cannot be a pane.
+        let prim = doc(
+            &[0],
+            vec![
+                UiNode::split("s", SplitAxis::Row, vec![1, 2]),
+                text("a"),
+                UiNode::draw_text("t", 1, 1, "x", Face::Default),
+            ],
+        );
+        assert!(matches!(
+            prim.validate(),
+            Err(UiDocumentError::DrawingPrimitiveOutsideDrawing { index: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn split_helpers_clamp_and_encode_weights() {
+        let mut n = UiNode::new("s", NodeKind::Split);
+        assert_eq!(n.split_min_pane(), UiNode::DEFAULT_SPLIT_PANE);
+        assert_eq!(n.split_height(), None);
+        n.max = 4;
+        n.indent = 9000;
+        assert_eq!(n.split_min_pane(), 16.0);
+        assert_eq!(n.split_height(), Some(2000.0));
+        n.values = vec![1, 2, 3];
+        // A weight list that does not match the pane count falls back to equal shares.
+        assert_eq!(n.split_fractions(2), vec![0.5, 0.5]);
+        assert_eq!(UiNode::split_weights_text(&[0.3, 0.7]), "300,700");
+        assert_eq!(
+            UiNode::split_weights_text(&[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]),
+            "333,333,334"
         );
     }
 }

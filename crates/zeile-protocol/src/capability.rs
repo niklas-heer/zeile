@@ -52,10 +52,14 @@ pub enum CapabilityKind {
     WriteStorage,
     /// Send small named signals to plugins that opted into receiving them.
     SignalPlugins,
+    /// Read workspace text files the user listed for this plugin, in the background.
+    ReadWorkspaceFiles,
+    /// Fetch HTTPS addresses the user listed for this plugin, in the background.
+    FetchWeb,
 }
 
 impl CapabilityKind {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 20] = [
         Self::ReadBuffer,
         Self::ReadWorkspaceMetadata,
         Self::ReadTerminal,
@@ -74,9 +78,13 @@ impl CapabilityKind {
         Self::Agent,
         Self::ManagePlugins,
         Self::SignalPlugins,
+        Self::ReadWorkspaceFiles,
+        Self::FetchWeb,
     ];
 
-    /// Whether this capability changes editor, repository, or machine state.
+    /// Whether this capability changes editor, repository, or machine state. The external
+    /// data kinds count as writes: they start background I/O, so only a transactional run
+    /// may use them.
     pub const fn is_write(self) -> bool {
         matches!(
             self,
@@ -91,6 +99,8 @@ impl CapabilityKind {
                 | Self::WriteForge
                 | Self::WriteStorage
                 | Self::SignalPlugins
+                | Self::ReadWorkspaceFiles
+                | Self::FetchWeb
         )
     }
 
@@ -115,6 +125,8 @@ impl CapabilityKind {
             Self::ReadStorage => "Read its saved data",
             Self::WriteStorage => "Save data",
             Self::SignalPlugins => "Signal other plugins",
+            Self::ReadWorkspaceFiles => "Read allowed workspace files",
+            Self::FetchWeb => "Fetch allowed web addresses",
         }
     }
 
@@ -168,6 +180,12 @@ impl CapabilityKind {
             }
             Self::SignalPlugins => {
                 "Can send a few small named messages per run to plugins that chose to receive them. Receivers handle a message without gaining any extra access."
+            }
+            Self::ReadWorkspaceFiles => {
+                "Can read text files of this workspace in the background, but only the files and folders you list for it in data-access.toml."
+            }
+            Self::FetchWeb => {
+                "Can download web pages and data with HTTPS GET, but only from the addresses you list for it in data-access.toml. It sends no cookies or passwords and follows no redirects."
             }
         }
     }
@@ -483,6 +501,16 @@ pub const EDITOR_EXTERNS: &[ExternCapability] = &[
         "editor.appearance",
         CapabilityKind::ReadWorkspaceMetadata,
         "read available themes and keymaps and which are active",
+    ),
+    ext(
+        "editor.read_workspace_file",
+        CapabilityKind::ReadWorkspaceFiles,
+        "read workspace text files you allowed in the background",
+    ),
+    ext(
+        "editor.fetch_https",
+        CapabilityKind::FetchWeb,
+        "fetch HTTPS addresses you allowed in the background",
     ),
 ];
 

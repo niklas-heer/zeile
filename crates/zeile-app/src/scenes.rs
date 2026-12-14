@@ -68,6 +68,7 @@ pub const SCENES: &[&str] = &[
     "workshop",
     "syntax",
     "environments",
+    "split_app",
 ];
 
 /// The manifest beside the sample parser: a second tab in the code scenes.
@@ -285,6 +286,14 @@ pub fn apply(c: &mut Controller, name: &str) {
             );
             c.show_sidebar("task_board");
         }
+        "split_app" => {
+            example(
+                c,
+                "split_app",
+                include_str!("../../../examples/split_app/src/split_app.mr"),
+            );
+            c.show_sidebar("split_app");
+        }
         "drawing" => {
             example(
                 c,
@@ -486,6 +495,7 @@ fn reset(c: &mut Controller) {
         c.plugins.unload("syntax_select");
         c.plugins.unload("pulse");
         c.plugins.unload("drawing");
+        c.plugins.unload("split_app");
         c.plugins.unload("structural_editing");
     }
     for (id, _) in c.ws.buffers() {

@@ -86,6 +86,20 @@ pub struct FileIndex {
     truncated: bool,
 }
 
+/// Relative path filters. The worker applies them before ranking and limiting.
+#[derive(Clone, Debug, Default)]
+pub struct PathScope {
+    pub suffixes: Vec<String>,
+    pub excluded: Vec<String>,
+}
+
+impl PathScope {
+    pub fn allows(&self, path: &str) -> bool {
+        (self.suffixes.is_empty() || self.suffixes.iter().any(|suffix| path.ends_with(suffix)))
+            && !self.excluded.iter().any(|part| path.contains(part))
+    }
+}
+
 impl FileIndex {
     /// Walks `root`, collecting up to [`MAX_INDEXED_FILES`] files.
     #[must_use]
@@ -165,11 +179,21 @@ impl FileIndex {
     /// returns the first `limit` files in walk order.
     #[must_use]
     pub fn fuzzy_filter(&self, query: &str, limit: usize) -> Vec<PickerCandidate> {
+        self.fuzzy_filter_in(query, limit, &PathScope::default())
+    }
+
+    pub fn fuzzy_filter_in(
+        &self,
+        query: &str,
+        limit: usize,
+        scope: &PathScope,
+    ) -> Vec<PickerCandidate> {
         let query = query.trim();
         if query.is_empty() {
             return self
                 .files
                 .iter()
+                .filter(|(_, r)| scope.allows(r))
                 .take(limit)
                 .map(|(p, r)| PickerCandidate {
                     path: p.clone(),
@@ -185,6 +209,7 @@ impl FileIndex {
             .files
             .iter()
             .enumerate()
+            .filter(|(_, (_, rel))| scope.allows(rel))
             .filter_map(|(i, (_, rel))| {
                 pattern
                     .score(Utf32Str::new(rel, &mut buf), &mut matcher)
@@ -287,6 +312,15 @@ pub fn workspace_grep(
     pattern: &str,
     max_hits: usize,
 ) -> Result<Vec<SearchHit>, String> {
+    workspace_grep_in(root, pattern, max_hits, &PathScope::default())
+}
+
+pub fn workspace_grep_in(
+    root: &Path,
+    pattern: &str,
+    max_hits: usize,
+    scope: &PathScope,
+) -> Result<Vec<SearchHit>, String> {
     let re = Regex::new(pattern).map_err(|e| e.to_string())?;
     let mut hits = Vec::new();
     if max_hits == 0 {
@@ -297,6 +331,11 @@ pub fn workspace_grep(
             continue;
         }
         let path = entry.path();
+        if !(scope.excluded.is_empty() && scope.suffixes.is_empty())
+            && !scope.allows(&rel_path_string(root, path))
+        {
+            continue;
+        }
         let Some(text) = read_text_file(path) else {
             continue;
         };
@@ -342,6 +381,22 @@ mod tests {
         dir.write(".config/settings.toml", "hello = true\n");
         std::fs::write(dir.path().join("blob.bin"), b"hello\0\x01\x02").expect("write");
         dir
+    }
+
+    #[test]
+    fn path_rules_apply_before_the_result_limit() {
+        let dir = sample_tree();
+        let scope = PathScope {
+            suffixes: vec![".rs".into()],
+            excluded: vec!["main".into(), "picker".into()],
+        };
+        let idx = FileIndex::build(dir.path());
+        for q in ["", "rs"] {
+            let hits = idx.fuzzy_filter_in(q, 1, &scope);
+            assert_eq!(hits[0].rel_path, "src/search/mod.rs");
+        }
+        let hits = workspace_grep_in(dir.path(), "hello", 1, &scope).unwrap();
+        assert_eq!(hits[0].rel_path, "src/search/mod.rs");
     }
 
     #[test]

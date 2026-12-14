@@ -130,6 +130,8 @@ impl Surface {
     pub(crate) const fn builtin_plugin(self) -> Option<&'static str> {
         match self {
             Self::StartPage => Some("zeile_start"),
+            Self::FilePicker => Some("zeile_files"),
+            Self::GlobalSearch => Some("zeile_search"),
             Self::ThemePicker => Some("zeile_themes"),
             Self::KeymapPicker => Some("zeile_keymaps"),
             Self::ProjectPicker => Some("projects"),

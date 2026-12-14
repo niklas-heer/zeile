@@ -18,6 +18,7 @@ use zeile_display::StyledRun;
 use zeile_protocol::{
     Action, SETTINGS_CATALOG, SettingControl, SettingDescriptor, setting_descriptor,
 };
+use zeile_services::search::PathScope;
 use zeile_services::{
     FilePreview, LspCompletionItem, PickerCandidate, RequestId, SearchHit, SyntaxEngine, SyntaxSpan,
 };
@@ -265,6 +266,8 @@ pub struct OverlayState {
     /// Search opened by typing `#` in the palette: Backspace on an empty query returns.
     from_palette: bool,
     design_owner: Option<(String, String)>,
+    scope: PathScope,
+    scope_title: Option<String>,
 }
 
 impl OverlayState {
@@ -278,6 +281,8 @@ impl OverlayState {
             preview_request: None,
             from_palette: false,
             design_owner: None,
+            scope: PathScope::default(),
+            scope_title: None,
         }
     }
 
@@ -579,6 +584,10 @@ impl Controller {
     /// Opens the unified palette with `input` already typed: `""` for files and open
     /// buffers, `>` for commands, `@` symbols, `:` a line, `?` key bindings, `#` search.
     pub(crate) fn open_palette(&mut self, input: &str) {
+        self.scoped_palette(input, PathScope::default(), None);
+    }
+
+    fn scoped_palette(&mut self, input: &str, scope: PathScope, title: Option<String>) {
         let mut state = OverlayState::picker(
             PickerKind::Files,
             PALETTE_TITLE,
@@ -588,6 +597,8 @@ impl Controller {
                 indexed: false,
             },
         );
+        state.scope = scope;
+        state.scope_title = title;
         input.clone_into(&mut state.input);
         self.set_overlay(state);
         self.requery();
@@ -597,7 +608,83 @@ impl Controller {
         if self.open_replacement(crate::replacements::Surface::FilePicker) {
             return;
         }
-        self.open_palette("");
+        if !self.show_builtin_search(Surface::FilePicker) {
+            self.open_palette("");
+        }
+    }
+
+    fn show_builtin_search(&mut self, surface: Surface) -> bool {
+        self.builtin_design(surface).is_some_and(|view| {
+            self.present_search_design(surface, &view, surface.builtin_plugin())
+        })
+    }
+
+    /// Plugins contribute path rules once per opening. The worker keeps both
+    /// the query and all matches private, even for an installed replacement.
+    pub(crate) fn present_search_design(
+        &mut self,
+        surface: Surface,
+        view: &zeile_protocol::PluginView,
+        owner: Option<&str>,
+    ) -> bool {
+        if view.panel.layout != "picker" || view.panel.roots.len() > 16 {
+            return false;
+        }
+        let mut scope = PathScope::default();
+        for &idx in &view.panel.roots {
+            let Some(row) = view.panel.nodes.get(idx) else {
+                return false;
+            };
+            if row.text.is_empty() || row.text.len() > 128 || row.text.chars().any(char::is_control)
+            {
+                return false;
+            }
+            match row.action.as_ref().map(|a| a.name.as_str()) {
+                Some("suffix") => scope.suffixes.push(row.text.clone()),
+                Some("exclude") => scope.excluded.push(row.text.clone()),
+                _ => return false,
+            }
+        }
+        let Some(name) = owner else {
+            let Some(key) = self.plugin_draft() else {
+                return false;
+            };
+            let mut sample = view.clone();
+            sample.panel.nodes = [
+                "src/main.rs",
+                "tools/panel.mr",
+                "tests/demo.rs",
+                "docs/guide.md",
+                "notes.txt",
+            ]
+            .iter()
+            .filter(|path| scope.allows(path))
+            .enumerate()
+            .map(|(i, path)| {
+                zeile_protocol::UiNode::list_item(format!("demo{i}"), *path, "Sample")
+                    .with_action(Action::new("sample"))
+            })
+            .collect();
+            sample.panel.roots = (0..sample.panel.nodes.len()).collect();
+            self.try_draft_picker(key, &sample);
+            return true;
+        };
+        if surface == Surface::FilePicker {
+            self.scoped_palette("", scope, Some(view.title.clone()));
+        } else {
+            self.revert_theme_preview();
+            self.ws.keymap_mut().reset_pending();
+            let mut state = Self::search_overlay(String::new());
+            state.scope = scope;
+            if !state.scope.excluded.is_empty() || !state.scope.suffixes.is_empty() {
+                state.scope_title = Some(view.title.clone());
+                state.set_status(format!("{} · filtered paths", view.title));
+            }
+            self.overlay = Some(state);
+            self.bump();
+        }
+        self.pin_appearance_picker(name);
+        true
     }
 
     /// `space ?`: every key binding of the active keymap home, searchable.
@@ -658,7 +745,9 @@ impl Controller {
     }
 
     pub(crate) fn open_global_search(&mut self) {
-        if self.open_replacement(crate::replacements::Surface::GlobalSearch) {
+        if self.open_replacement(Surface::GlobalSearch)
+            || self.show_builtin_search(Surface::GlobalSearch)
+        {
             return;
         }
         self.revert_theme_preview();
@@ -1188,8 +1277,10 @@ impl Controller {
                     return;
                 }
                 // Only the unprefixed scope lists workspace files.
-                let request = (palette_scope(&query).0 == PaletteScope::Anything)
-                    .then(|| self.hub.request_picker(&query, PICKER_LIMIT));
+                let request = (palette_scope(&query).0 == PaletteScope::Anything).then(|| {
+                    self.hub
+                        .request_picker_in(&query, PICKER_LIMIT, state.scope.clone())
+                });
                 if let Some(s) = self.overlay.as_mut() {
                     s.request = request;
                 }
@@ -1207,7 +1298,9 @@ impl Controller {
                     }
                     return;
                 }
-                let id = self.hub.request_grep(&query, GREP_LIMIT);
+                let id = self
+                    .hub
+                    .request_grep_in(&query, GREP_LIMIT, state.scope.clone());
                 if let Some(s) = self.overlay.as_mut() {
                     s.request = Some(id);
                     s.set_status("searching…".into());
@@ -1359,9 +1452,9 @@ impl Controller {
         let (kind, title, shown, (rows, found, status)) = match scope {
             PaletteScope::Anything => (
                 PickerKind::Files,
-                PALETTE_TITLE,
+                state.scope_title.as_deref().unwrap_or(PALETTE_TITLE),
                 state.input.clone(),
-                self.anything_rows(query, files, *indexed),
+                self.anything_rows(query, files, *indexed, &state.scope),
             ),
             // The `>` pill already says "commands": the query shows without it.
             PaletteScope::Commands => (
@@ -1433,7 +1526,13 @@ impl Controller {
 
     /// No prefix: open buffers (most recently used first), then workspace files, then the
     /// commands the query matches.
-    fn anything_rows(&self, query: &str, files: &[PickerCandidate], indexed: bool) -> PaletteRows {
+    fn anything_rows(
+        &self,
+        query: &str,
+        files: &[PickerCandidate],
+        indexed: bool,
+        scope: &PathScope,
+    ) -> PaletteRows {
         let mut open: Vec<(i64, usize, PickerRow, BufferId)> = self
             .ws
             .recent_buffers()
@@ -1445,6 +1544,9 @@ impl Controller {
                     return None;
                 }
                 let label = doc.path().map_or_else(|| doc.title(), |p| self.rel_path(p));
+                if !scope.allows(&label) {
+                    return None;
+                }
                 let (score, matched) = fuzzy_match(query, &label)?;
                 let row = PickerRow {
                     label,
@@ -1504,6 +1606,7 @@ impl Controller {
         };
         let listed: Vec<(PickerRow, PathBuf)> = files
             .iter()
+            .filter(|c| scope.allows(&c.rel_path))
             .filter(|c| !open.iter().any(|(_, _, row, _)| row.label == c.rel_path))
             .filter_map(|c| {
                 let (_, matched) = fuzzy_match(query, &c.rel_path)?;
@@ -2020,7 +2123,11 @@ impl Controller {
                     })
                     .collect::<Vec<_>>();
                 if let UiOverlay::Search(s) = &mut state.ui {
-                    s.status = format!("{} matches", rows.len());
+                    s.status = if let Some(title) = &state.scope_title {
+                        format!("{title} · {} matches in filtered paths", rows.len())
+                    } else {
+                        format!("{} matches", rows.len())
+                    };
                     s.rows = rows;
                     s.selected = 0;
                 }

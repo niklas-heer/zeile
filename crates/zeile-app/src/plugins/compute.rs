@@ -3,6 +3,7 @@
 use super::{BufferId, Controller, Revision, Severity, WorkRequest};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use zeile_protocol::WorkReply;
 use zeile_ui_rune::UiWaker;
 
@@ -14,6 +15,36 @@ struct Target {
     generation: u64,
     hash: String,
     source: Option<(BufferId, Revision)>,
+}
+
+/// Only an approved action starts a timer. The frame poll coalesces missed
+/// ticks after sleep. Callbacks run under the same restrictions as compute.
+pub(crate) struct Timer {
+    target: Target,
+    id: String,
+    next: Instant,
+    period: Duration,
+    remaining: u32,
+    tick: u32,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Schedule {
+    delay_ms: u64,
+    count: u32,
+}
+
+impl Target {
+    fn current(&self, c: &Controller) -> bool {
+        self.source == c.source_revision()
+            && c.plugins.plugin(&self.plugin).is_some_and(|p| {
+                p.is_runnable()
+                    && !p.has_pending_reload()
+                    && p.generation == self.generation
+                    && p.sha256 == self.hash
+            })
+    }
 }
 
 pub(crate) struct Worker {
@@ -103,21 +134,105 @@ impl Controller {
         }
     }
 
+    pub(super) fn schedule_timer(
+        &mut self,
+        plugin: &str,
+        req: WorkRequest,
+        source: Option<(BufferId, Revision)>,
+    ) {
+        if source != self.source_revision() {
+            return;
+        }
+        let Some(p) = self
+            .plugins
+            .plugin(plugin)
+            .filter(|p| p.is_runnable() && !p.has_pending_reload())
+        else {
+            return;
+        };
+        let Ok(Schedule { delay_ms, count }) = serde_json::from_str(&req.payload_json) else {
+            self.status(Severity::Warning, "Timer needs delay_ms and count");
+            return;
+        };
+        if req.id.len() > 128
+            || count > 3600
+            || count != 0 && !(100..=3_600_000).contains(&delay_ms)
+        {
+            self.status(Severity::Warning, "Timer exceeds limits");
+            return;
+        }
+        let timers = &mut self.extensions.timers;
+        timers.retain(|t| t.id != req.id || t.target.plugin != plugin);
+        if count == 0 {
+            return;
+        }
+        if timers.len() >= CAPACITY
+            || timers.iter().filter(|t| t.target.plugin == plugin).count() >= 4
+        {
+            self.status(Severity::Warning, "Plugin timer queue full");
+            return;
+        }
+        let period = Duration::from_millis(delay_ms);
+        timers.push(Timer {
+            target: Target {
+                plugin: plugin.into(),
+                generation: p.generation,
+                hash: p.sha256.clone(),
+                source,
+            },
+            id: req.id,
+            period,
+            remaining: count,
+            tick: 0,
+            next: Instant::now() + period,
+        });
+    }
+
+    pub(crate) fn next_timer_deadline(&self) -> Option<Instant> {
+        self.extensions.timers.iter().map(|timer| timer.next).min()
+    }
+
+    fn poll_timers_at(&mut self, now: Instant) {
+        if self.extensions.timers.is_empty() {
+            return;
+        }
+        let mut timers = std::mem::take(&mut self.extensions.timers);
+        let mut budget = 2;
+        timers.sort_by_key(|t| t.next);
+        timers.retain_mut(|timer| {
+            if !timer.target.current(self) {
+                return false;
+            }
+            if now < timer.next || budget == 0 {
+                return true;
+            }
+            budget -= 1;
+            let name = &timer.target.plugin;
+            timer.remaining -= 1;
+            timer.tick += 1;
+            timer.next = now + timer.period;
+            let reply = WorkReply {
+                id: timer.id.clone(),
+                ok: true,
+                payload_json: timer.tick.to_string(),
+            };
+            let snap = self.plugin_snapshot(name);
+            let result = self.plugins.deliver_compute(name, reply, &snap);
+            self.apply_dispatch(name, result, timer.target.source);
+            timer.remaining > 0
+        });
+        self.extensions.timers = timers;
+    }
+
     pub(crate) fn poll_compute(&mut self) {
+        self.poll_timers_at(Instant::now());
         while let Some(worker) = &mut self.extensions.compute {
             let Ok((target, result)) = worker.rx.try_recv() else {
                 break;
             };
             worker.pending -= 1;
             let name = &target.plugin;
-            if target.source != self.source_revision()
-                || !self.plugins.plugin(name).is_some_and(|p| {
-                    p.is_runnable()
-                        && !p.has_pending_reload()
-                        && p.generation == target.generation
-                        && p.sha256 == target.hash
-                })
-            {
+            if !target.current(self) {
                 continue;
             }
             match result {
@@ -163,6 +278,43 @@ pub pure fn work(req: editor.WorkRequest) -> editor.WorkReply {
 }
 pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginView(title: "Worker") }
 "#;
+
+    #[test]
+    fn timers_coalesce_cancel_and_expire_on_revision_change() {
+        let mut c = Controller::new(ControllerOptions::isolated(test_dir("timers")));
+        c.open_scratch("first", "a", LanguageId::Plain);
+        let plugin = PLUGIN.replace(
+            r#"editor.WorkRequest(id: a.name, kind: "zeile.compute")"#,
+            r#"editor.timer("count", 100, a.int_arg)"#,
+        );
+        c.plugins.load_from_source("proof", &plugin).unwrap();
+        c.plugins.approve_plugin("proof").unwrap();
+        let start = |c: &mut Controller, n| {
+            c.dispatch_plugin_action("proof", Action::new("go").with_int(n))
+        };
+        start(&mut c, 3);
+        start(&mut c, 2);
+        assert_eq!(c.extensions.timers.len(), 1);
+        let due = c.extensions.timers[0].next;
+        assert_eq!(zeile_ui_rune::EditorHost::next_plugin_tick(&c), Some(due));
+        c.poll_timers_at(due - Duration::from_millis(1));
+        assert_eq!(c.plugins.plugin("proof").unwrap().state.json, "{}");
+        c.poll_timers_at(due + Duration::from_secs(30));
+        assert_eq!(c.plugins.plugin("proof").unwrap().state.json, "1");
+        assert!(c.ws.status().unwrap().text.contains("write refused"));
+        c.poll_timers_at(due + Duration::from_secs(31));
+        assert_eq!(c.plugins.plugin("proof").unwrap().state.json, "2");
+        assert!(c.extensions.timers.is_empty());
+        assert_eq!(zeile_ui_rune::EditorHost::next_plugin_tick(&c), None);
+        start(&mut c, 1);
+        start(&mut c, 0);
+        assert!(c.extensions.timers.is_empty());
+        start(&mut c, 1);
+        c.open_scratch("other", "b", LanguageId::Plain);
+        c.poll_timers_at(due + Duration::from_secs(32));
+        assert!(c.extensions.timers.is_empty());
+        assert_eq!(c.plugins.plugin("proof").unwrap().state.json, "2");
+    }
 
     #[test]
     fn background_compute_is_read_only_and_discards_stale_results() {

@@ -75,3 +75,9 @@ Use the same release profile, power settings, workload sizes and viewport dimens
 - Core and service benchmarks measure synchronous work. They exclude queueing and delivery through `ServiceHub`.
 - UI benchmarks measure the interval between consecutive polls in a headless Rune session. This includes view construction, text shaping, layout and painting. It excludes GPU setup and the final layout dump.
 - The UI uses `SimpleHost` with no language servers, file watchers or terminals. A software renderer can give different results from a desktop GPU.
+
+## Measure a plugin refresh
+
+Run `cargo run --release --locked -p zeile-plugin-host --example bench_sessions`. The last row measures one change and one panel refresh for each of 32 instances of the same small plugin. They share a snapshot of a 100,000-line file. The result is the median of seven batches of 200 iterations, in nanoseconds per complete iteration.
+
+This measures warm plugin calls. It excludes drawing, disk access, network latency and the cost of opening the file. Use the editor benchmarks above to check layout separately.

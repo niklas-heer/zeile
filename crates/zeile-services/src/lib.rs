@@ -38,6 +38,7 @@ pub mod agent_providers;
 mod agent_runner;
 pub mod agent_threads;
 pub mod diff_highlight;
+pub mod external_data;
 pub mod files;
 pub mod fonts;
 pub mod forge;

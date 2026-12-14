@@ -185,7 +185,16 @@ impl Controller {
             let name = format!("my_{}", surface.id());
             let source = match surface.chrome_slot() {
                 Some(slot) => crate::templates::chrome_source(&name, slot),
-                None => crate::templates::plugin_source(&name),
+                None => match surface {
+                    Surface::Settings => include_str!("quick_settings.mr").into(),
+                    Surface::GitWorkbench => {
+                        include_str!("../../../../plugins/git_status.mr").into()
+                    }
+                    Surface::AgentStudio => {
+                        include_str!("../../../../plugins/agent_studio.mr").into()
+                    }
+                    _ => crate::templates::plugin_source(&name),
+                },
             };
             let id = self.open_scratch(&format!("{name}.mr"), &source, LanguageId::Morrow);
             self.authoring.workshop.target = Some((id, surface));

@@ -278,6 +278,9 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
         s.host.visible_lines(pane, lines);
     }
     let mut changed = s.host.poll(now) || switched;
+    if let Some(deadline) = s.host.next_plugin_tick() {
+        tx.wake_after(deadline.saturating_duration_since(std::time::Instant::now()));
+    }
     changed |= s.sync_workspace_epoch();
     changed |= dock::sync_windows(s, changed);
     if changed {

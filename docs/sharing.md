@@ -4,6 +4,24 @@ You can package a plugin or theme as a single file and share it offline. Anyone 
 
 Start with a build of Zeile that includes `plugin catalog` and `plugin pack`. If you extracted a release archive, run `./zeile` inside that folder wherever this guide says `zeile`.
 
+## Install from the registry
+
+Zeile 1.2 includes a curated catalog of versioned plugins. Browse the latest releases, install one version and check for a newer one with these commands.
+
+```sh
+zeile plugin registry -q triage
+zeile plugin install @split_app@0.1.0
+zeile plugin update split_app
+```
+
+Omit the final `@0.1.0` to install the newest version. Add `--json` to the registry command to see all available versions, required plugins and the latest bundle hash. Enable the plugin in `config.mr` and review its permissions in Zeile.
+
+The commands fetch one [registry file](https://zeile.nheer.com/registry/v1.json) with the system curl. To use a trusted offline copy, save it as `v1.json` and pass `--dir /path/to/its/folder` to each command. A hash checks integrity. It cannot establish who published the file. Only install from a source you trust.
+
+Zeile verifies bundle contents, compiles each plugin and runs its tests before installing the group. It leaves local edits alone and refuses downgrades. Update a companion plugin separately if its installed version differs from the required one. Installation never grants a permission.
+
+To contribute, submit a project under `examples/` for review. The registry builder reads optional companion plugins from a `[requires]` table in `zeile-plugin.toml`, with entries like `helper = "0.1.0"`. Use exact versions. Cycles, conflicting versions and plans above 16 plugins fail. Each companion has its own enablement and permissions. This dependency list applies to registry installs only.
+
 ## Supported project format
 
 Put `zeile-plugin.toml` at the root of your project. Set `entry` to the Morrow file that defines the plugin or theme.

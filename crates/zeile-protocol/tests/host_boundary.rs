@@ -61,6 +61,7 @@ pub fn every_kind() -> List<editor.NodeKind> {
         editor.NodeKind::Grid, editor.NodeKind::Progress, editor.NodeKind::Slider,
         editor.NodeKind::Drawing, editor.NodeKind::DrawRect, editor.NodeKind::DrawCircle,
         editor.NodeKind::DrawLine, editor.NodeKind::DrawPath, editor.NodeKind::DrawText,
+        editor.NodeKind::Split,
     ]
 }
 
@@ -1369,4 +1370,55 @@ pub pure fn invalid() -> editor.PluginView {
     assert_eq!(panel.nodes[5].children, [6]);
     assert_eq!(panel.nodes[5].value, 2);
     assert!(decode_view(&call(&module, "invalid", &[])).is_err());
+}
+
+#[test]
+fn nested_split_helpers_cross_the_boundary_and_parse_resize_weights() {
+    let source = r#"
+import editor
+pub pure fn build() -> editor.PluginView {
+    let side = editor.split_column("side", [
+        editor.leaf(editor.UiNode(id: "files", kind: editor.NodeKind::Text, text: "Files")),
+        editor.leaf(editor.UiNode(id: "outline", kind: editor.NodeKind::Text, text: "Outline")),
+    ])
+    let main = editor.split_row("main", [
+        side,
+        editor.leaf(editor.UiNode(id: "body", kind: editor.NodeKind::Text, text: "Body")),
+    ])
+    let sized = editor.split_size(editor.split_weights(main, [250, 750]), 420, 64)
+    let wired = editor.split_on_resize(sized, editor.Action(name: "resize"))
+    editor.PluginView(title: "Split", panel: editor.panel("canvas", [wired]))
+}
+pub pure fn weights(raw: String) -> List<Int> { editor.parse_split_weights(raw) }
+"#;
+    let module = compile_module(source, false).unwrap();
+    let panel = decode_view(&call(&module, "build", &[])).unwrap().panel;
+    assert_eq!(panel.validate(), Ok(()));
+    let (_, main) = panel.node_by_id("main").unwrap();
+    assert_eq!(main.kind, NodeKind::Split);
+    assert_eq!(main.value, 0);
+    assert_eq!(main.values, [250, 750]);
+    assert_eq!(main.indent, 420);
+    assert_eq!(main.max, 64);
+    assert_eq!(main.action, Some(Action::new("resize")));
+    assert_eq!(main.children.len(), 2);
+    let side = &panel.nodes[main.children[0]];
+    assert_eq!(
+        (side.id.as_str(), side.kind, side.value),
+        ("side", NodeKind::Split, 1)
+    );
+    assert_eq!(side.children.len(), 2);
+
+    let parse = |raw: &str| {
+        let value = call(&module, "weights", &[HostValue::String(raw.to_owned())]);
+        <Vec<i64>>::from_host_value(&value).unwrap()
+    };
+    assert_eq!(parse("300,700"), [300, 700]);
+    assert_eq!(parse(" 200, 300 ,500"), [200, 300, 500]);
+    for bad in ["", "500", "0,1000", "a,b", "1,2,3,4,5,6,7,8,9", "10001,1"] {
+        assert!(parse(bad).is_empty(), "{bad:?}");
+    }
+    // The host's encoding of a resize parses back unchanged.
+    let encoded = UiNode::split_weights_text(&[0.25, 0.75]);
+    assert_eq!(parse(&encoded), [250, 750]);
 }

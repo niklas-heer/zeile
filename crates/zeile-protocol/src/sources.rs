@@ -116,6 +116,14 @@ pub const BUILTIN_PLUGINS: &[(&str, &str)] = &[
         "zeile_keymaps",
         include_str!("../../../plugins/zeile_keymaps.mr"),
     ),
+    (
+        "zeile_files",
+        include_str!("../../../plugins/zeile_files.mr"),
+    ),
+    (
+        "zeile_search",
+        include_str!("../../../plugins/zeile_search.mr"),
+    ),
 ];
 
 /// Exports a plugin may define. `init`, `update`, and `view` are required; `work` and

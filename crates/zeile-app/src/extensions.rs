@@ -15,7 +15,7 @@ use zeile_core::{
     BufferId, CommandId, KeyInput, LanguageId, LogicalKey, Mode, PaneId, Revision, SelectionSet,
     Severity,
 };
-use zeile_protocol::{Action, Extensions, UiNode};
+use zeile_protocol::{Action, Extensions, PluginEvent, UiNode};
 use zeile_ui_rune::SurfaceItem;
 
 use crate::controller::Controller;
@@ -25,6 +25,8 @@ const MAX_SIGNAL_RECEIVERS: usize = 8;
 /// Most signals one dispatch chain may leave queued for delivery; later ones are dropped
 /// with a status warning.
 const MAX_PENDING_SIGNALS: usize = 16;
+/// Longest key chord a plugin mode may bind.
+const MAX_CHORD_KEYS: usize = 4;
 
 /// One committed `editor.emit_signal` write, waiting for delivery.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,7 +38,9 @@ pub(crate) struct PluginSignal {
 
 #[derive(Default)]
 pub(crate) struct ExtensionState {
+    pub(crate) timers: Vec<crate::plugins::compute::Timer>,
     pub(crate) compute: Option<crate::plugins::compute::Worker>,
+    pub(crate) data: Option<crate::plugins::data::Worker>,
     filter: Option<filters::InputFilter>,
     pub(crate) items: Vec<SurfaceItem>,
     pub(crate) projected: Option<BufferId>,
@@ -55,7 +59,64 @@ struct KeyLayer {
     generation: u64,
     buffer: BufferId,
     name: String,
-    keys: Vec<(KeyInput, String)>,
+    /// Each binding is a chord of one or more keys. No chord is a prefix of another.
+    keys: Vec<(Vec<KeyInput>, String)>,
+    /// Receives every key no chord binds (exclusive typing capture).
+    typing: Option<String>,
+    /// Runs when the user leaves the mode.
+    exit: Option<String>,
+    /// Keys of a chord typed so far.
+    pending: Vec<KeyInput>,
+}
+
+/// A key the typing action may receive: the character for typed text (`int_arg` 0), or
+/// the Helix name of a named editing key (`int_arg` 1). Ctrl, Alt, Super and function
+/// keys stay with the editor, and so does `:` so the command line is always reachable.
+fn typed_key(key: KeyInput) -> Option<(String, i64)> {
+    if key.ctrl || key.alt || key.super_key {
+        return None;
+    }
+    match key.key {
+        LogicalKey::Char(':') => None,
+        LogicalKey::Char(c) => Some((c.to_string(), 0)),
+        LogicalKey::Escape | LogicalKey::F(_) => None,
+        _ => Some((key.to_string(), 1)),
+    }
+}
+
+/// Parse a plugin's mode bindings into chords, or say why the layer cannot start.
+fn parse_mode_keys(spec: &Extensions) -> Result<Vec<(Vec<KeyInput>, String)>, String> {
+    let mut keys: Vec<(Vec<KeyInput>, String)> = Vec::new();
+    for (binding, action) in &spec.mode_keys {
+        let chord = KeyInput::parse_sequence(binding)
+            .map_err(|_| format!("Invalid mode key: {binding}"))?
+            .into_iter()
+            .map(KeyInput::normalized)
+            .collect::<Vec<_>>();
+        if chord.len() > MAX_CHORD_KEYS {
+            return Err(format!(
+                "Mode chord longer than {MAX_CHORD_KEYS} keys: {binding}"
+            ));
+        }
+        if chord
+            .iter()
+            .any(|k| k.key == LogicalKey::Escape || k.ctrl || k.super_key)
+        {
+            return Err(format!("Reserved mode key: {binding}"));
+        }
+        if let Some((other, _)) = keys
+            .iter()
+            .find(|(k, _)| k.starts_with(&chord) || chord.starts_with(k))
+        {
+            let other = other.iter().map(ToString::to_string).collect::<Vec<_>>();
+            return Err(format!(
+                "Duplicate or overlapping mode keys: {binding} and {}",
+                other.join(" ")
+            ));
+        }
+        keys.push((chord, action.clone()));
+    }
+    Ok(keys)
 }
 
 #[derive(PartialEq, Eq)]
@@ -174,7 +235,7 @@ impl Controller {
             .as_ref()
             .is_some_and(|layer| layer.owner == plugin)
         {
-            self.exit_plugin_mode();
+            self.leave_plugin_mode("toggle");
             return;
         }
         let Some(spec) = self.extension(plugin).filter(|s| !s.mode_keys.is_empty()) else {
@@ -188,25 +249,15 @@ impl Controller {
             );
             return;
         }
-        let mut keys = Vec::new();
-        for (binding, action) in &spec.mode_keys {
-            let Ok(key) = KeyInput::parse(binding) else {
-                self.status(
-                    Severity::Error,
-                    format!("Invalid {plugin} mode key: {binding}"),
-                );
-                return;
-            };
-            let key = key.normalized();
-            if key.key == LogicalKey::Escape || keys.iter().any(|(k, _)| *k == key) {
-                self.status(
-                    Severity::Error,
-                    format!("Reserved or duplicate mode key: {binding}"),
-                );
+        let keys = match parse_mode_keys(spec) {
+            Ok(keys) => keys,
+            Err(message) => {
+                self.status(Severity::Error, format!("{plugin}: {message}"));
                 return;
             }
-            keys.push((key, action.clone()));
-        }
+        };
+        let optional = |id: &str| (!id.is_empty()).then(|| id.to_owned());
+        let (typing, exit) = (optional(&spec.mode_typing), optional(&spec.mode_exit));
         let name = spec.mode.clone();
         let generation = self
             .plugins
@@ -219,17 +270,28 @@ impl Controller {
             buffer: self.ws.active_buffer_id(),
             name: name.clone(),
             keys,
+            typing,
+            exit,
+            pending: Vec::new(),
         });
         self.ws.keymap_mut().reset_pending();
         self.status(Severity::Info, format!("{name} mode · Esc to leave"));
         self.publish_surfaces();
     }
 
-    fn exit_plugin_mode(&mut self) {
+    /// Leave the mode the user is in. The layer is gone before the plugin's exit action
+    /// runs, so that action can never capture another key.
+    fn leave_plugin_mode(&mut self, reason: &str) {
+        let exit = self
+            .current_layer()
+            .and_then(|l| Some((l.owner.clone(), l.exit.clone()?)));
         self.extensions.layer = None;
         self.ws.keymap_mut().reset_pending();
         self.publish_surfaces();
         self.status(Severity::Info, "Left plugin mode");
+        if let Some((owner, action)) = exit {
+            self.dispatch_plugin_action(&owner, Action::new(&action).with_text(reason));
+        }
     }
 
     fn current_layer(&self) -> Option<&KeyLayer> {
@@ -283,15 +345,81 @@ impl Controller {
         if self.ws.mode() != self.ws.resting_mode() || self.ws.keymap().is_pending() {
             return false;
         }
+        let owner = layer.owner.clone();
+        let name = layer.name.clone();
+        let chording = !layer.pending.is_empty();
         if key.key == LogicalKey::Escape {
-            self.exit_plugin_mode();
+            if chording {
+                self.set_chord(Vec::new());
+                self.status(Severity::Info, format!("{name} · chord cancelled"));
+            } else {
+                self.leave_plugin_mode("escape");
+            }
             return true;
         }
-        let Some((_, action)) = layer.keys.iter().find(|(k, _)| *k == key.normalized()) else {
+        // Editor shortcuts are never captured; they also abandon a half-typed chord.
+        if key.ctrl || key.super_key {
+            self.set_chord(Vec::new());
+            return false;
+        }
+        let mut chord = layer.pending.clone();
+        chord.push(key.normalized());
+        if let Some((_, action)) = layer.keys.iter().find(|(k, _)| *k == chord) {
+            let action = action.clone();
+            self.set_chord(Vec::new());
+            self.send_extension_action(&owner, &action);
+            return true;
+        }
+        if layer.keys.iter().any(|(k, _)| k.starts_with(&chord)) {
+            let typed = chord.iter().map(ToString::to_string).collect::<Vec<_>>();
+            self.status(Severity::Info, format!("{name} · {} …", typed.join(" ")));
+            self.set_chord(chord);
+            return true;
+        }
+        if chording {
+            // A wrong second key ends the chord and does nothing else, so it can never
+            // reach the buffer as a stray edit.
+            let typed = chord.iter().map(ToString::to_string).collect::<Vec<_>>();
+            self.set_chord(Vec::new());
+            self.status(
+                Severity::Warning,
+                format!("{name} · no binding for {}", typed.join(" ")),
+            );
+            return true;
+        }
+        let Some(typing) = layer.typing.clone() else {
             return false;
         };
-        self.send_extension_action(&layer.owner.clone(), &action.clone());
+        let Some((text, named)) = typed_key(key) else {
+            return false;
+        };
+        // Typed keys skip prompts (validation forbids one on this action) and go to
+        // this plugin only. A handler that fails gives the keyboard back to the editor
+        // instead of swallowing every following key.
+        let action = Action::new(&typing).with_text(text).with_int(named);
+        let snap_rev = self.source_revision();
+        let snap = self.plugin_snapshot(&owner);
+        let result = self
+            .plugins
+            .dispatch_event(&owner, PluginEvent::Action(action), &snap);
+        let failure = result.error.clone();
+        self.apply_dispatch(&owner, result, snap_rev);
+        if let Some(message) = failure {
+            self.extensions.layer = None;
+            self.ws.keymap_mut().reset_pending();
+            self.publish_surfaces();
+            self.status(
+                Severity::Error,
+                format!("Left {name} mode, {owner} failed: {message}"),
+            );
+        }
         true
+    }
+
+    fn set_chord(&mut self, chord: Vec<KeyInput>) {
+        if let Some(layer) = self.extensions.layer.as_mut() {
+            layer.pending = chord;
+        }
     }
 
     /// Show the exact source behind an installed UI. Embedded sources open in
@@ -785,6 +913,180 @@ pub pure fn config() -> editor.EditorConfig {
         assert!(c.palette_rows("Mark sentence").is_empty());
         drop(c);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::*;
+    use crate::{controller::ControllerOptions, test_dir};
+    use zeile_ui_rune::EditorHost;
+
+    // Records every action it gets as "name:text_arg:int_arg". `mark` edits the buffer and
+    // `crash` traps, so a failing typing handler can be observed.
+    const SEEK: &str = r#"
+import editor
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(
+        mode: "Seek",
+        mode_keys: ["g g": "top", "m": "mark", "ret": "enter", "A-x": "alt"],
+        mode_typing: "typed",
+        mode_exit: "bye",
+    )
+}
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope(json: "") }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    match ev {
+        editor.Event::Action(a) => {
+            if a.name == "mark" {
+                let _ = editor.propose_edit(editor.buffer_id(), 0, 0, "!")
+            }
+            if a.text_arg == "q" {
+                let crash: List<Int> = []
+                let _ = crash[1]
+            }
+            editor.StateEnvelope(json: a.name + ":" + a.text_arg + ":" + a.int_arg.to_string())
+        },
+        _ => state,
+    }
+}
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginView() }
+"#;
+
+    fn start(name: &str, source: &str) -> (Controller, std::path::PathBuf) {
+        let root = test_dir(name);
+        let path = root.join("seek.mr");
+        std::fs::write(&path, source).unwrap();
+        let mut c = Controller::new(ControllerOptions::isolated(&root));
+        c.open_text(&root.join("notes.md"), "Some text", LanguageId::Markdown);
+        c.plugins.load_from_file("seek", &path).unwrap();
+        c.plugins.approve_plugin("seek").unwrap();
+        c.poll_extensions();
+        (c, root)
+    }
+
+    fn last(c: &Controller) -> String {
+        c.plugins.plugin("seek").unwrap().state.json.clone()
+    }
+
+    fn text(c: &Controller) -> String {
+        c.ws.active_document().unwrap().text().to_string()
+    }
+
+    fn status(c: &Controller) -> String {
+        c.ws.status().map(|s| s.text.clone()).unwrap_or_default()
+    }
+
+    fn named(key: LogicalKey) -> KeyInput {
+        KeyInput::new(key)
+    }
+
+    #[test]
+    fn exclusive_typing_chords_named_keys_and_escape() {
+        let (mut c, root) = start("layer-typing", SEEK);
+        c.run_command(CommandId::PluginMode("seek".into()));
+        assert!(c.current_layer().is_some());
+        // Unbound printable keys go to the typing action and never reach the buffer.
+        for ch in "xi d".chars() {
+            assert!(c.handle_key(KeyInput::char(ch)));
+        }
+        assert_eq!(last(&c), "typed:d:0");
+        assert_eq!(text(&c), "Some text");
+        assert_eq!(c.ws.mode(), c.ws.resting_mode());
+        // Unbound named keys arrive by their Helix name with int_arg 1.
+        assert!(c.handle_key(named(LogicalKey::Tab)));
+        assert_eq!(last(&c), "typed:tab:1");
+        assert!(c.handle_key(named(LogicalKey::Enter)));
+        assert_eq!(last(&c), "enter::0");
+        let mut alt = KeyInput::char('x');
+        alt.alt = true;
+        assert!(c.handle_key(alt));
+        assert_eq!(last(&c), "alt::0");
+        // A chord waits for its second key.
+        assert!(c.handle_key(KeyInput::char('g')));
+        assert_eq!(last(&c), "alt::0");
+        assert!(status(&c).contains("g …"), "{}", status(&c));
+        assert!(c.handle_key(KeyInput::char('g')));
+        assert_eq!(last(&c), "top::0");
+        // A wrong second key ends the chord without typing or editing.
+        c.handle_key(KeyInput::char('g'));
+        assert!(c.handle_key(KeyInput::char('z')));
+        assert_eq!(last(&c), "top::0");
+        assert!(status(&c).contains("no binding for g z"));
+        // Escape first cancels a pending chord, then leaves and runs the exit action.
+        c.handle_key(KeyInput::char('g'));
+        assert!(c.handle_key(named(LogicalKey::Escape)));
+        assert!(c.current_layer().is_some());
+        assert_eq!(last(&c), "top::0");
+        assert!(c.handle_key(KeyInput::char('m')));
+        assert_eq!(text(&c), "!Some text");
+        assert!(c.handle_key(named(LogicalKey::Escape)));
+        assert!(c.current_layer().is_none());
+        assert_eq!(last(&c), "bye:escape:0");
+        // Toggling off also runs it; the next key belongs to the editor again.
+        c.toggle_plugin_mode("seek");
+        c.toggle_plugin_mode("seek");
+        assert_eq!(last(&c), "bye:toggle:0");
+        c.handle_key(KeyInput::char('x'));
+        assert_eq!(last(&c), "bye:toggle:0");
+        drop(c);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reserved_keys_dialogs_and_failures_stay_with_the_editor() {
+        let (mut c, root) = start("layer-reserved", SEEK);
+        c.toggle_plugin_mode("seek");
+        // Ctrl and Super chords, `:` and function keys are never captured.
+        let mut ctrl = KeyInput::char('p');
+        ctrl.ctrl = true;
+        assert!(!c.plugin_mode_key(ctrl));
+        let mut sup = KeyInput::char('s');
+        sup.super_key = true;
+        assert!(!c.plugin_mode_key(sup));
+        assert!(!c.plugin_mode_key(KeyInput::char(':')));
+        assert!(!c.plugin_mode_key(named(LogicalKey::F(2))));
+        assert_eq!(last(&c), "");
+        // A Ctrl key also drops a half-typed chord.
+        c.handle_key(KeyInput::char('g'));
+        assert!(!c.plugin_mode_key(ctrl));
+        c.handle_key(KeyInput::char('x'));
+        assert_eq!(last(&c), "typed:x:0");
+        // An open dialog gets its keys first; the layer never sees them.
+        c.run_command(CommandId::OpenCommandPalette);
+        assert!(c.overlay.is_some());
+        c.handle_key(KeyInput::char('w'));
+        assert_eq!(last(&c), "typed:x:0");
+        c.handle_key(named(LogicalKey::Escape));
+        assert!(c.overlay.is_none());
+        assert!(c.current_layer().is_some());
+        // A typing handler that fails gives the keyboard back.
+        c.handle_key(KeyInput::char('q'));
+        assert!(c.current_layer().is_none());
+        assert!(status(&c).starts_with("Left Seek mode"), "{}", status(&c));
+        drop(c);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reserved_or_ambiguous_bindings_refuse_to_start() {
+        for (dir, keys) in [
+            ("layer-ctrl", r#"["C-s": "top"]"#),
+            ("layer-escape", r#"["esc": "top"]"#),
+            ("layer-prefix", r#"["g": "top", "g g": "mark"]"#),
+            ("layer-long", r#"["a b c d e": "top"]"#),
+        ] {
+            let source = SEEK.replace(
+                r#"["g g": "top", "m": "mark", "ret": "enter", "A-x": "alt"]"#,
+                keys,
+            );
+            let (mut c, root) = start(dir, &source);
+            c.toggle_plugin_mode("seek");
+            assert!(c.current_layer().is_none(), "{keys}");
+            assert!(status(&c).starts_with("seek: "), "{keys}: {}", status(&c));
+            drop(c);
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 }
 

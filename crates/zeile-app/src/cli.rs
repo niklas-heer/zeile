@@ -32,6 +32,9 @@ Commands (headless, no display needed; add --json for machine-readable output):
   plugin list                  built-in, installed, and enabled plugins and themes
   plugin catalog [PATH] [--query Q] [--kind plugin|theme]
                                discover and search local projects and portable bundles
+  plugin registry [-q TEXT]    search the published Zeile plugin catalog
+  plugin install @NAME[@X.Y.Z] install a registry entry and its pinned dependencies
+  plugin update NAME           update a clean registry install to a newer version
   plugin pack [PATH] [--out FILE | --dir D] [--force]
                                validate and pack a project into a portable bundle
   plugin check NAME            compile a plugin and inspect its capabilities
@@ -244,6 +247,19 @@ pub(crate) fn run_with(
             a.out.as_deref(),
             a.dir.as_deref(),
             a.force,
+        ),
+        ["plugin", "registry"] => {
+            crate::registry::command(env, a.dir.as_deref(), a.query.as_deref(), None, false)
+        }
+        ["plugin", "install", spec] if spec.starts_with('@') => {
+            crate::registry::command(env, a.dir.as_deref(), None, Some(&spec[1..]), false)
+        }
+        ["plugin", "update", name] => crate::registry::command(
+            env,
+            a.dir.as_deref(),
+            None,
+            Some(name.trim_start_matches('@')),
+            true,
         ),
         ["plugin", "install", spec] => plugin_install(env, &a, spec),
         ["plugin", "remove", name] => plugin_remove(env, &a, name),

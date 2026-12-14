@@ -1,0 +1,803 @@
+/// Seek & Surround: an exclusive key layer for seeking and for editing pairs.
+///
+/// Enter it with `:plugin-mode modal_layer`. The layer captures every key it does not
+/// bind (`Extensions.mode_typing`), so a stray key can never edit the buffer. Commands
+/// that need a character, such as `f` or the chord `m s`, wait for the next typed key:
+/// `f )` moves every cursor to the next `)` on its line, and `m s (` wraps every
+/// selection in parentheses. `Backspace` cancels a waiting command and `Escape` leaves
+/// the layer; the host then runs `layer.exit` (`Extensions.mode_exit`) to drop it.
+///
+/// Every command reads the selections once and writes once through `set_selections` or
+/// `apply_edits`, so each edit is one undo step. Offsets are UTF-8 bytes. Seeks and pairs
+/// stay on the cursor's line.
+import editor
+import std.text as stdtext
+
+/// Selections one command handles.
+const MAX_RANGES = 128
+/// Selections a pair command handles. Each one scans its line byte by byte.
+const MAX_PAIR_RANGES = 32
+/// Bytes of one line a pair search reads. Longer lines are searched in their first part.
+const MAX_LINE_BYTES = 400
+const LAYER = "Seek & Surround"
+
+/// `pending` names the command waiting for a typed character. `from` keeps the old pair
+/// character while `surround.change` waits for the new one. `seek` and `forward` repeat
+/// the last seek.
+record State {
+    pending: String = "",
+    from: String = "",
+    seek: String = "",
+    forward: Bool = true,
+    extend: Bool = false,
+    status: String = "",
+}
+
+record Command {
+    name: String,
+    label: String,
+    key: String,
+    group: String,
+    /// The command waits for a typed character.
+    takes_char: Bool = false,
+}
+
+pure fn commands() -> List<Command> {
+    [
+        Command(name: "seek.forward", label: "Seek to the next typed character", key: "f", group: "Seek", takes_char: true),
+        Command(name: "seek.backward", label: "Seek back to a typed character", key: "F", group: "Seek", takes_char: true),
+        Command(name: "seek.repeat", label: "Repeat the last seek", key: ";", group: "Seek"),
+        Command(name: "seek.reverse", label: "Repeat the last seek the other way", key: ",", group: "Seek"),
+        Command(name: "extend.toggle", label: "Toggle extending seeks", key: "v", group: "Seek"),
+        Command(name: "sel.collapse", label: "Collapse to cursors", key: "ret", group: "Seek"),
+        Command(name: "surround.add", label: "Surround with a typed pair", key: "m s", group: "Surround", takes_char: true),
+        Command(name: "surround.delete", label: "Delete the surrounding pair", key: "m d", group: "Surround", takes_char: true),
+        Command(name: "surround.change", label: "Change the surrounding pair", key: "m r", group: "Surround", takes_char: true),
+        Command(name: "select.inside", label: "Select inside a pair", key: "m i", group: "Surround", takes_char: true),
+        Command(name: "select.around", label: "Select a pair with its delimiters", key: "m a", group: "Surround", takes_char: true),
+    ]
+}
+
+pure fn groups() -> List<String> {
+    ["Seek", "Surround"]
+}
+
+/// `key.typed` and `layer.exit` are host callbacks, so they stay out of the palette.
+pub pure fn extensions() -> editor.Extensions {
+    let mut labels: Map<String, String> = [:]
+    let mut keys: Map<String, String> = [:]
+    for c in commands() {
+        labels.insert(c.name, c.label)
+        keys.insert(c.key, c.name)
+    }
+    editor.Extensions(
+        commands: labels,
+        mode: LAYER,
+        mode_keys: keys,
+        live: true,
+        mode_typing: "key.typed",
+        mode_exit: "layer.exit",
+    )
+}
+
+pure fn encode(st: State) -> editor.StateEnvelope {
+    editor.StateEnvelope(version: 1, json: st.to_json())
+}
+
+pure fn decode(env: editor.StateEnvelope) -> State {
+    let parsed: Result<State, String> = env.json.parse_json()
+    match parsed {
+        Ok(st) => st,
+        Err(_) => State(),
+    }
+}
+
+pub pure fn init() -> editor.StateEnvelope ensures result.version == 1 {
+    encode(State())
+}
+
+/// What the status line asks for while `pending` waits.
+pure fn ask(pending: String, from: String) -> String {
+    if pending == "seek.forward" { return "Seek to which character?" }
+    if pending == "seek.backward" { return "Seek back to which character?" }
+    if pending == "surround.add" { return "Surround with which pair?" }
+    if pending == "surround.delete" { return "Delete which pair?" }
+    if pending == "surround.change" { return "Change which pair?" }
+    if pending == "surround.change.to" { return "Change " + from + " to which pair?" }
+    if pending == "select.inside" { return "Select inside which pair?" }
+    if pending == "select.around" { return "Select around which pair?" }
+    ""
+}
+
+/// The opening and closing text for a typed character. Brackets pair with their partner,
+/// every other character with itself.
+pure fn pair_of(c: String) -> List<String> {
+    if c == "(" || c == ")" { return ["(", ")"] }
+    if c == "[" || c == "]" { return ["[", "]"] }
+    if c == "{" || c == "}" { return ["{", "}"] }
+    if c == "<" || c == ">" { return ["<", ">"] }
+    [c, c]
+}
+
+// ---------------------------------------------------------------------------------------
+// Seeking
+// ---------------------------------------------------------------------------------------
+
+/// First match of `needle` after the character at `rel`, or `-1`.
+pure fn find_after(text: String, needle: String, rel: Int) -> Int {
+    let from = stdtext.next_char_boundary(text, rel)
+    match stdtext.find_between(text, needle, from, text.byte_len()) {
+        Some(at) => at,
+        None => -1,
+    }
+}
+
+/// Last match of `needle` that ends at or before `rel`, or `-1`.
+pure fn find_before(text: String, needle: String, rel: Int) -> Int {
+    let mut last = -1
+    let mut at = 0
+    let mut searching = !needle.is_empty()
+    while searching {
+        match stdtext.find_between(text, needle, at, rel) {
+            Some(hit) => {
+                last = hit
+                at = hit + needle.byte_len()
+            },
+            None => {
+                searching = false
+            },
+        }
+    }
+    last
+}
+
+fn read() -> Result<editor.SelectionsInfo, String> uses [editor.selections_json] {
+    let info = editor.selections()?
+    if info.ranges.len() > MAX_RANGES {
+        return Err("Use at most " + MAX_RANGES.to_string() + " selections")
+    }
+    Ok(info)
+}
+
+/// Move (or extend) every cursor to the nearest `target` on its line. A cursor without
+/// a match stays. Answers the status message, `""` on success.
+fn seek_all(target: String, forward: Bool, extend: Bool) -> String uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+    editor.selections_json, editor.set_selections,
+] {
+    let info = match read() {
+        Ok(i) => i,
+        Err(e) => { return e },
+    }
+    let mut out: List<editor.SelectionSpec> = []
+    let mut moved = 0
+    for sel in info.ranges {
+        let mut next = editor.spec_of(sel)
+        if let Some(line) = editor.text_line_at(sel.cursor) {
+            let rel = sel.cursor - line.start
+            let hit = if forward { find_after(line.text, target, rel) } else { find_before(line.text, target, rel) }
+            if hit >= 0 {
+                next = editor.put_cursor(sel, line.start + hit, extend)
+                moved = moved + 1
+            }
+        }
+        out.push(next)
+    }
+    if moved == 0 {
+        return "No " + target + (if forward { " after" } else { " before" }) + " the cursor on this line"
+    }
+    if !editor.commit_selections(info, out, info.primary) {
+        return "The editor refused the new selections"
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------------------
+// Pairs
+// ---------------------------------------------------------------------------------------
+
+/// Wrap every selection in the pair for `c`. The selections keep the wrapped text.
+fn surround_all(c: String) -> String uses [editor.apply_edits, editor.selections_json] {
+    let info = match read() {
+        Ok(i) => i,
+        Err(e) => { return e },
+    }
+    let pair = pair_of(c)
+    let open = pair[0]
+    let close = pair[1]
+    let mut edits: List<editor.TextEdit> = []
+    let mut out: List<editor.SelectionSpec> = []
+    let mut shift = 0
+    for sel in info.ranges {
+        edits = editor.push_edit(edits, editor.insertion(sel.start, open))
+        edits = editor.push_edit(edits, editor.insertion(sel.end, close))
+        let at = shift + open.byte_len()
+        out.push(editor.SelectionSpec(anchor: sel.anchor + at, head: sel.head + at))
+        shift = shift + open.byte_len() + close.byte_len()
+    }
+    let refusal = editor.batch_refusal(edits)
+    if !refusal.is_empty() {
+        return refusal
+    }
+    if !editor.commit_edits(info, edits, out, info.primary) {
+        return "The editor refused the edit"
+    }
+    ""
+}
+
+/// The pair around buffer bytes `[start, end)` on one line, with both delimiters, as
+/// `[opener, closer]` offsets in `bytes`. `lo` and `hi` are relative to the line. A
+/// bracket pair is matched by counting nested brackets; a quote-like pair takes the
+/// nearest delimiter on each side.
+pure fn pair_around(bytes: List<Int>, lo: Int, hi: Int, open: Int, close: Int) -> Option<editor.ByteRange> {
+    let n = bytes.len()
+    if open == close {
+        let left = editor.rfind_byte(bytes, lo, open)
+        if left < 0 {
+            return None
+        }
+        let right = editor.find_byte(bytes, hi.max(lo + 1).min(n), close)
+        if right < 0 { None } else { Some(editor.ByteRange(start: left, end: right + 1)) }
+    } else {
+        // Walk left from the cursor; a closer the cursor sits on belongs to the pair.
+        let mut depth = 0
+        let mut i = lo.min(n - 1)
+        let mut left = -1
+        while i >= 0 && left < 0 {
+            let b = bytes[i]
+            if b == close && i != lo {
+                depth = depth + 1
+            } else if b == open {
+                if depth == 0 { left = i } else { depth = depth - 1 }
+            }
+            i = i - 1
+        }
+        if left < 0 {
+            return None
+        }
+        depth = 0
+        let mut j = left + 1
+        while j < n {
+            let b = bytes[j]
+            if b == open {
+                depth = depth + 1
+            } else if b == close {
+                if depth == 0 {
+                    return if j + 1 >= hi { Some(editor.ByteRange(start: left, end: j + 1)) } else { None }
+                }
+                depth = depth - 1
+            }
+            j = j + 1
+        }
+        None
+    }
+}
+
+/// The pair for `c` around every selection, in buffer offsets, sorted and without
+/// duplicates. `Err` says why a selection has none.
+fn pairs_for(info: editor.SelectionsInfo, c: String) -> Result<List<editor.ByteRange>, String> uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+] {
+    if info.ranges.len() > MAX_PAIR_RANGES {
+        return Err("Pair commands take at most " + MAX_PAIR_RANGES.to_string() + " selections")
+    }
+    let pair = pair_of(c)
+    if pair[0].byte_len() != 1 {
+        return Err("Pairs work with one-byte characters such as ( \" or *")
+    }
+    let open = pair[0].bytes()[0]
+    let close = pair[1].bytes()[0]
+    let mut found: List<editor.ByteRange> = []
+    for sel in info.ranges {
+        let Some(line) = editor.text_line_at(sel.cursor) else {
+            return Err("Could not read the cursor line")
+        }
+        let size = line.text.byte_len().min(MAX_LINE_BYTES)
+        let text = line.text.slice(0, stdtext.floor_char_boundary(line.text, size)).unwrap_or("")
+        let lo = (sel.start - line.start).max(0).min(text.byte_len())
+        let hi = (sel.end - line.start).max(lo).min(text.byte_len())
+        let Some(r) = pair_around(text.bytes(), lo, hi, open, close) else {
+            return Err("No " + pair[0] + pair[1] + " pair around a selection on its line")
+        }
+        found.push(editor.ByteRange(start: line.start + r.start, end: line.start + r.end))
+    }
+    let sorted = found.sort_by_key(|r| r.start)
+    let mut out: List<editor.ByteRange> = []
+    for r in sorted {
+        if out.is_empty() || out[out.len() - 1].start != r.start {
+            out.push(r)
+        }
+    }
+    Ok(out)
+}
+
+/// Replace the delimiters of the pair for `c` around every selection with the pair for
+/// `to`, or delete them when `to` is empty.
+fn rewrite_pairs(c: String, to: String) -> String uses [
+    editor.apply_edits, editor.line_count, editor.line_start_byte, editor.line_text,
+    editor.selections_json,
+] {
+    let info = match read() {
+        Ok(i) => i,
+        Err(e) => { return e },
+    }
+    let pairs = match pairs_for(info, c) {
+        Ok(p) => p,
+        Err(e) => { return e },
+    }
+    let next = if to.is_empty() { ["", ""] } else { pair_of(to) }
+    let mut ends: List<editor.TextEdit> = []
+    for p in pairs {
+        ends.push(editor.replacement(p.start, p.start + 1, next[0]))
+        ends.push(editor.replacement(p.end - 1, p.end, next[1]))
+    }
+    let mut edits: List<editor.TextEdit> = []
+    for e in ends.sort_by_key(|e| e.start_byte) {
+        edits = editor.push_edit(edits, e)
+    }
+    let refusal = editor.batch_refusal(edits)
+    if !refusal.is_empty() {
+        return refusal
+    }
+    if !editor.commit_edits(info, edits, [], info.primary) {
+        return "The editor refused the edit"
+    }
+    ""
+}
+
+/// Select inside (or around) the pair for `c` around every selection.
+fn select_pairs(c: String, inside: Bool) -> String uses [
+    editor.line_count, editor.line_start_byte, editor.line_text,
+    editor.selections_json, editor.set_selections,
+] {
+    let info = match read() {
+        Ok(i) => i,
+        Err(e) => { return e },
+    }
+    let pairs = match pairs_for(info, c) {
+        Ok(p) => p,
+        Err(e) => { return e },
+    }
+    let ranges = pairs.map(|p| {
+        if inside && p.end - p.start > 2 {
+            editor.forward(p.start + 1, p.end - 1)
+        } else {
+            editor.forward(p.start, p.end)
+        }
+    })
+    if !editor.commit_selections(info, ranges, 0) {
+        return "The editor refused the new selections"
+    }
+    ""
+}
+
+fn collapse() -> String uses [editor.selections_json, editor.set_selections] {
+    let info = match read() {
+        Ok(i) => i,
+        Err(e) => { return e },
+    }
+    let cursors = info.ranges.map(|s| editor.caret(s.cursor))
+    if !editor.commit_selections(info, cursors, info.primary) {
+        return "The editor refused the new selections"
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------------------------
+
+fn say(st: State, status: String) -> State uses [editor.set_status] {
+    if !status.is_empty() {
+        let _ = editor.set_status(status)
+    }
+    State(..st, status: status)
+}
+
+/// A key the layer does not bind. `named` keys arrive by their Helix name, such as
+/// `backspace` or `tab`; every one of them cancels a waiting command.
+fn typed(st: State, key: String, named: Bool) -> State uses [
+    editor.apply_edits, editor.line_count, editor.line_start_byte, editor.line_text,
+    editor.selections_json, editor.set_selections, editor.set_status,
+] {
+    let idle = State(..st, pending: "", from: "")
+    if st.pending.is_empty() {
+        return say(st, key + " is not bound in " + LAYER + " · Esc leaves")
+    }
+    if named {
+        return say(idle, "Cancelled")
+    }
+    let p = st.pending
+    if p == "seek.forward" || p == "seek.backward" {
+        let forward = p == "seek.forward"
+        return say(State(..idle, seek: key, forward: forward), seek_all(key, forward, st.extend))
+    }
+    if p == "surround.add" {
+        return say(idle, surround_all(key))
+    }
+    if p == "surround.delete" {
+        return say(idle, rewrite_pairs(key, ""))
+    }
+    if p == "surround.change" {
+        let next = State(..st, pending: "surround.change.to", from: key)
+        return say(next, ask(next.pending, key))
+    }
+    if p == "surround.change.to" {
+        return say(idle, rewrite_pairs(st.from, key))
+    }
+    if p == "select.inside" || p == "select.around" {
+        return say(idle, select_pairs(key, p == "select.inside"))
+    }
+    say(idle, "")
+}
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+    editor.apply_edits,
+    editor.line_count,
+    editor.line_start_byte,
+    editor.line_text,
+    editor.selections_json,
+    editor.set_selections,
+    editor.set_status,
+]
+    ensures result.version == 1
+{
+    let editor.Event::Action(a) = ev else {
+        return encode(decode(state))
+    }
+    let st = decode(state)
+    if a.name == "layer.exit" {
+        // Leaving drops a waiting command and extend, but keeps the seek for `;` next time.
+        return encode(State(seek: st.seek, forward: st.forward))
+    }
+    if a.name == "key.typed" {
+        return encode(typed(st, a.text_arg, a.int_arg == 1))
+    }
+    let idle = State(..st, pending: "", from: "")
+    if a.name == "extend.toggle" {
+        let status = if st.extend { "Seeks move the cursors" } else { "Seeks extend the selections" }
+        return encode(say(State(..idle, extend: !st.extend), status))
+    }
+    if a.name == "seek.repeat" || a.name == "seek.reverse" {
+        if st.seek.is_empty() {
+            return encode(say(idle, "Seek with f or F first"))
+        }
+        let forward = if a.name == "seek.repeat" { st.forward } else { !st.forward }
+        return encode(say(idle, seek_all(st.seek, forward, st.extend)))
+    }
+    if a.name == "sel.collapse" {
+        return encode(say(idle, collapse()))
+    }
+    if commands().any(|c| c.name == a.name && c.takes_char) {
+        return encode(say(State(..idle, pending: a.name), ask(a.name, "")))
+    }
+    encode(st)
+}
+
+// ---------------------------------------------------------------------------------------
+// View
+// ---------------------------------------------------------------------------------------
+
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView
+    ensures !result.title.is_empty()
+{
+    let st = decode(state)
+    let mut lines = [editor.GenLine(
+        text: LAYER,
+        spans: [editor.Span(start: 0, end: LAYER.byte_len(), face: editor.Face::Heading)],
+    )]
+    let mut parts = [editor.leaf(editor.UiNode(
+        id: "ml.header",
+        kind: editor.NodeKind::Header,
+        text: LAYER,
+        detail: "Esc leaves · Backspace cancels",
+        face: editor.Face::Accent,
+    ))]
+    for group in groups() {
+        lines.push(editor.GenLine(text: group, section: group))
+        let mut rows: List<editor.Component> = []
+        for c in commands().filter(|c| c.group == group) {
+            let action = editor.Action(name: c.name)
+            lines.push(editor.GenLine(text: "  " + c.key + "  " + c.label, depth: 1, section: group, action: Some(action)))
+            rows.push(editor.leaf(editor.UiNode(
+                id: "ml." + c.name,
+                kind: editor.NodeKind::Button,
+                text: c.label,
+                detail: c.key,
+                active: (c.name == "extend.toggle" && st.extend) || c.name == st.pending,
+                action: Some(action),
+            )))
+        }
+        parts.push(editor.section("ml.group." + group, group, rows))
+    }
+    let note = if st.pending.is_empty() { if st.extend { "extend" } else { "" } } else { ask(st.pending, st.from) }
+    let mut surfaces: List<editor.Surface> = []
+    if !note.is_empty() {
+        surfaces.push(editor.Surface(slot: "status", node: editor.UiNode(
+            id: "ml.pending",
+            kind: editor.NodeKind::Badge,
+            text: note,
+            detail: LAYER + ": type a character, Backspace cancels.",
+            face: editor.Face::Accent,
+        )))
+    }
+    editor.PluginView(
+        title: LAYER,
+        mode_name: LAYER,
+        lines: lines,
+        panel: editor.panel("sidebar", parts),
+        surfaces: surfaces,
+    )
+}
+
+// ---------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------
+
+// An LF buffer:
+//   0: call(name, [a, b]);   bytes  0..19
+//   1: let s = "hi";         bytes 20..33
+//   2: plain words           bytes 34..45, no line break
+pure fn doc() -> List<String> {
+    ["call(name, [a, b]);", "let s = \"hi\";", "plain words"]
+}
+
+pure fn start_of(lines: List<String>, index: Int) -> Int {
+    if index >= lines.len() {
+        return -1
+    }
+    let mut at = 0
+    for i in 0..index {
+        at = at + lines[i].byte_len() + 1
+    }
+    at
+}
+
+/// A Normal-mode cursor on the one-byte character at `at`.
+pure fn cur(at: Int) -> editor.SelectionInfo {
+    editor.SelectionInfo(anchor: at, head: at + 1, start: at, end: at + 1, cursor: at)
+}
+
+pure fn sel(anchor: Int, head: Int) -> editor.SelectionInfo {
+    editor.SelectionInfo(
+        anchor: anchor, head: head,
+        start: anchor.min(head), end: anchor.max(head),
+        cursor: if head > anchor { head - 1 } else { head },
+    )
+}
+
+pure fn sels(ranges: List<editor.SelectionInfo>) -> String {
+    editor.SelectionsInfo(buffer_id: 3, revision: 9, pane_id: 1, primary: 0, ranges: ranges).to_json()
+}
+
+pure fn change_of(json: String) -> editor.SelectionChange {
+    let parsed: Result<editor.SelectionChange, String> = json.parse_json()
+    match parsed {
+        Ok(c) => c,
+        Err(_) => editor.SelectionChange(buffer_id: -1, ranges: []),
+    }
+}
+
+pure fn batch_of(json: String) -> editor.EditBatch {
+    let parsed: Result<editor.EditBatch, String> = json.parse_json()
+    match parsed {
+        Ok(b) => b,
+        Err(_) => editor.EditBatch(buffer_id: -1, edits: []),
+    }
+}
+
+pure fn act(name: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name: name))
+}
+
+pure fn key(text: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name: "key.typed", text_arg: text))
+}
+
+pure fn named(text: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name: "key.typed", int_arg: 1, text_arg: text))
+}
+
+fn run(events: List<editor.Event>) -> State uses [
+    editor.apply_edits, editor.line_count, editor.line_start_byte, editor.line_text,
+    editor.selections_json, editor.set_selections, editor.set_status,
+] {
+    let mut env = init()
+    for ev in events {
+        env = update(env, ev)
+    }
+    decode(env)
+}
+
+test "the layer captures typing, binds chords and named keys, and has an exit action" {
+    let ext = extensions()
+    assert_eq(ext.mode, LAYER)
+    assert_eq(ext.mode_typing, "key.typed")
+    assert_eq(ext.mode_exit, "layer.exit")
+    assert_eq(ext.mode_keys.get("m s"), Some("surround.add"))
+    assert_eq(ext.mode_keys.get("ret"), Some("sel.collapse"))
+    assert_eq(ext.mode_keys.len(), commands().len())
+    assert_eq(ext.commands.get("key.typed"), None)
+    assert(ext.prompts.is_empty())
+    let v = view(init())
+    assert_eq(v.panel.nodes.map(|n| n.id).unique().len(), v.panel.nodes.len())
+    assert(v.surfaces.is_empty())
+}
+
+test "an unbound key only reports, and named keys or exit cancel a waiting command" {
+    mock editor.set_status = |msg| true
+    mock editor.selections_json = || {
+        assert(false)
+        ""
+    }
+    let st = run([key("x")])
+    assert(st.status.contains("not bound"))
+    let waiting = run([act("surround.change"), key("(")])
+    assert_eq(waiting.pending, "surround.change.to")
+    assert_eq(waiting.from, "(")
+    assert_eq(view(encode(waiting)).surfaces[0].node.text, "Change ( to which pair?")
+    let cancelled = decode(update(encode(waiting), named("backspace")))
+    assert_eq(cancelled.pending, "")
+    assert_eq(cancelled.status, "Cancelled")
+    let left = decode(update(encode(State(..waiting, extend: true, seek: "a")), act("layer.exit")))
+    assert_eq(left, State(seek: "a"))
+}
+
+test "f and F move every cursor to the typed character on its line and ; repeats" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    mock editor.set_status = |msg| true
+    mock editor.selections_json = || sels([cur(0), cur(20)])
+    mock editor.set_selections = |json, call: Int| {
+        let c = change_of(json)
+        assert_eq(c.buffer_id, 3)
+        if call == 0 {
+            // "call(name, [a, b]);" has no "s"; "let s" does.
+            assert_eq(c.ranges, [editor.spec_of(cur(0)), editor.caret(24)])
+        } else {
+            assert_eq(c.ranges, [editor.caret(4), editor.spec_of(cur(20))])
+        }
+        true
+    }
+    let st = run([act("seek.forward"), key("s"), act("seek.forward"), key("(")])
+    assert_eq(st.seek, "(")
+    assert(st.forward)
+    assert_eq(st.status, "")
+}
+
+test "a seek with no match anywhere changes nothing and says so" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    mock editor.set_status = |msg| true
+    mock editor.selections_json = || sels([cur(40)])
+    mock editor.set_selections = |json| {
+        assert(false)
+        true
+    }
+    let st = run([act("seek.backward"), key("z")])
+    assert(st.status.starts_with("No z before"))
+    assert_eq(run([act("seek.repeat")]).status, "Seek with f or F first")
+}
+
+test "m s wraps every selection in one undo step and keeps the wrapped text selected" {
+    mock editor.set_status = |msg| true
+    // "name" and "plain".
+    mock editor.selections_json = || sels([sel(5, 9), sel(34, 39)])
+    mock editor.apply_edits = |json| {
+        let b = batch_of(json)
+        assert_eq(b.revision, 9)
+        assert_eq(b.edits, [
+            editor.insertion(5, "("), editor.insertion(9, ")"),
+            editor.insertion(34, "("), editor.insertion(39, ")"),
+        ])
+        assert_eq(b.selections, [editor.forward(6, 10), editor.forward(37, 42)])
+        true
+    }
+    assert_eq(run([act("surround.add"), key(")")]).status, "")
+}
+
+test "m d deletes the nearest pair, counting nested brackets" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    mock editor.set_status = |msg| true
+    // Both cursors are inside [a, b], which is inside call(...).
+    mock editor.selections_json = || sels([cur(12), cur(15)])
+    mock editor.apply_edits = |json| {
+        let b = batch_of(json)
+        assert_eq(b.edits, [editor.deletion(4, 5), editor.deletion(17, 18)])
+        assert(b.selections.is_empty())
+        true
+    }
+    assert_eq(run([act("surround.delete"), key("(")]).status, "")
+}
+
+test "m r changes quotes, and a key that is not a pair yet waits for the new one" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    mock editor.set_status = |msg| true
+    // Inside "hi".
+    mock editor.selections_json = || sels([cur(29)])
+    mock editor.apply_edits = |json| {
+        let b = batch_of(json)
+        assert_eq(b.edits, [editor.replacement(28, 29, "'"), editor.replacement(31, 32, "'")])
+        true
+    }
+    assert_eq(run([act("surround.change"), key("\""), key("'")]).status, "")
+}
+
+test "m i and m a select inside and around a pair" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    mock editor.set_status = |msg| true
+    mock editor.selections_json = || sels([cur(12), cur(15)])
+    mock editor.set_selections = |json, call: Int| {
+        let c = change_of(json)
+        if call == 0 {
+            assert_eq(c.ranges, [editor.forward(12, 16)])
+        } else {
+            assert_eq(c.ranges, [editor.forward(11, 17)])
+        }
+        true
+    }
+    assert_eq(run([act("select.inside"), key("]")]).status, "")
+    assert_eq(run([act("select.around"), key("[")]).status, "")
+}
+
+test "a missing pair changes nothing and says so" {
+    mock editor.line_count = || doc().len()
+    mock editor.line_text = |i| doc().get(i)
+    mock editor.line_start_byte = |i| start_of(doc(), i)
+    mock editor.set_status = |msg| true
+    mock editor.selections_json = || sels([cur(12), cur(36)])
+    mock editor.apply_edits = |json| {
+        assert(false)
+        true
+    }
+    assert(run([act("surround.delete"), key("[")]).status.starts_with("No [] pair"))
+}
+
+test "ret collapses every selection to its cursor" {
+    mock editor.set_status = |msg| true
+    mock editor.selections_json = || sels([sel(0, 4), sel(9, 5)])
+    mock editor.set_selections = |json| {
+        assert_eq(change_of(json).ranges, [editor.caret(3), editor.caret(5)])
+        true
+    }
+    assert_eq(run([act("sel.collapse")]).status, "")
+}
+
+pure fn long_line() -> List<String> {
+    let mut middle = ""
+    for i in 0..39 {
+        middle = middle + "abcdefghi "
+    }
+    ["(" + middle + "xxxxxxxx)"]
+}
+
+pure fn many_cursors() -> List<editor.SelectionInfo> {
+    let mut out: List<editor.SelectionInfo> = []
+    for i in 0..MAX_PAIR_RANGES {
+        out.push(cur(150 + i * 3))
+    }
+    out
+}
+
+test "the largest pair command fits the plugin budget" {
+    mock editor.line_count = || 1
+    mock editor.line_text = |i| long_line().get(i)
+    mock editor.line_start_byte = |i| if i == 0 { 0 } else { -1 }
+    mock editor.set_status = |msg| true
+    // MAX_PAIR_RANGES cursors on a MAX_LINE_BYTES line, each far from both brackets.
+    mock editor.selections_json = || sels(many_cursors())
+    mock editor.apply_edits = |json| {
+        assert_eq(batch_of(json).edits, [editor.deletion(0, 1), editor.deletion(399, 400)])
+        true
+    }
+    assert_eq(long_line()[0].byte_len(), MAX_LINE_BYTES)
+    assert_eq(run([act("surround.delete"), key(")")]).status, "")
+}

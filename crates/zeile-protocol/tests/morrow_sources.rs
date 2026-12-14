@@ -76,6 +76,8 @@ fn every_builtin_plugin_passes_its_morrow_tests() {
         ("zeile_start", 2),
         ("zeile_themes", 2),
         ("zeile_keymaps", 2),
+        ("zeile_files", 1),
+        ("zeile_search", 1),
     ];
     assert_eq!(expected_minimum.len(), BUILTIN_PLUGINS.len());
     for (name, minimum) in expected_minimum {
@@ -153,6 +155,8 @@ fn default_config_is_pure_and_evaluates_to_editor_config() {
             "zeile_start",
             "zeile_themes",
             "zeile_keymaps",
+            "zeile_files",
+            "zeile_search",
         ]
     );
     assert_eq!(config.plugins, defaults.plugins);
@@ -341,7 +345,7 @@ fn capability_table_covers_every_interface_extern() {
         .collect();
     let described: BTreeSet<String> = EDITOR_EXTERNS.iter().map(|c| c.name.to_owned()).collect();
     assert_eq!(declared, described);
-    assert_eq!(declared.len(), 57);
+    assert_eq!(declared.len(), 59);
     assert!(declared.contains("editor.appearance"));
     assert!(declared.contains("editor.syntax_query"));
 }
@@ -1787,4 +1791,68 @@ test "carry depth through a newline and respect the line budget" {
 "#;
     let module = compile_module(source, true).unwrap();
     assert_eq!(run_morrow_tests("structural", &module), 2);
+}
+
+#[test]
+fn data_externs_are_appended_and_need_their_own_approval() {
+    // ABI v1 stays backward-compatible: the data externs come after `appearance`.
+    let declared: Vec<&str> = EDITOR_INTERFACE_MR
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("pub extern fn "))
+        .map(|rest| rest.split('(').next().unwrap_or_default())
+        .collect();
+    let at = declared.iter().position(|n| *n == "appearance").unwrap();
+    assert_eq!(declared[at + 1..], ["read_workspace_file", "fetch_https"]);
+    let kind = |name: &str| EDITOR_EXTERNS.iter().find(|c| c.name == name).unwrap().kind;
+    assert_eq!(
+        kind("editor.read_workspace_file"),
+        CapabilityKind::ReadWorkspaceFiles
+    );
+    assert_eq!(kind("editor.fetch_https"), CapabilityKind::FetchWeb);
+    // Both start I/O, so they are write-gated: views, hooks, and deliveries cannot use them.
+    assert!(CapabilityKind::ReadWorkspaceFiles.is_write());
+    assert!(CapabilityKind::FetchWeb.is_write());
+
+    let source = r#"
+import editor
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [editor.fetch_https] {
+    let _ = editor.fetch_https("w", "https://api.example.com/v1/now")
+    if let editor.Event::WorkDone(id, payload) = ev {
+        let parsed: Result<editor.DataReply, String> = payload.parse_json()
+        if let Ok(reply) = parsed { return editor.StateEnvelope(json: reply.body) }
+    }
+    state
+}
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginView(title: "w") }
+"#;
+    let module = compile_plugin(source, false).expect("compiles");
+    let all = CapabilitySummary::from_reaches(
+        ["init", "update", "view"]
+            .into_iter()
+            .flat_map(|export| reaches(&module, export)),
+    );
+    assert!(all.unknown.is_empty());
+    assert_eq!(all.kinds, BTreeSet::from([CapabilityKind::FetchWeb]));
+    assert!(
+        all.describe()
+            .join("\n")
+            .contains("Fetch allowed web addresses: can fetch HTTPS addresses you allowed in the background (editor.fetch_https)")
+    );
+}
+
+#[test]
+fn data_services_doc_example_compiles() {
+    let doc = include_str!("../../../docs/data-services.md");
+    let example = doc
+        .split("```morrow\n")
+        .filter_map(|block| block.split("```").next())
+        .find(|block| block.contains("pub fn update"))
+        .expect("docs/data-services.md has a plugin example");
+    let module = compile_plugin(example, false).expect("the documented plugin compiles");
+    let summary = CapabilitySummary::from_reaches(reaches(&module, "update"));
+    assert_eq!(
+        summary.kinds,
+        BTreeSet::from([CapabilityKind::ReadWorkspaceFiles, CapabilityKind::FetchWeb])
+    );
 }

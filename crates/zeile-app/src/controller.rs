@@ -2854,6 +2854,7 @@ impl Controller {
         }
         self.shut_down = true;
         self.extensions.compute = None;
+        self.extensions.data = None;
         self.authoring = Default::default();
         self.save_session();
         self.hub.shutdown();
@@ -3182,6 +3183,10 @@ impl EditorHost for Controller {
         }
     }
 
+    fn next_plugin_tick(&self) -> Option<std::time::Instant> {
+        self.next_timer_deadline()
+    }
+
     fn poll(&mut self, now_secs: f64) -> bool {
         let before = self.version;
         self.process_replies();
@@ -3192,6 +3197,7 @@ impl EditorHost for Controller {
         self.poll_fonts();
         self.poll_authoring();
         self.poll_compute();
+        self.poll_data();
         self.sync();
         self.poll_studio(now_secs);
         self.poll_extensions();

@@ -26,11 +26,8 @@ fn builtins_load_active_and_render_views() {
         assert_eq!(plugin.generation, 1);
         assert!(!plugin.view_dirty);
         assert!(plugin.telemetry.fuel_used > 0);
-        if *name == "editing" {
-            assert_eq!(
-                plugin.telemetry.host_calls, 0,
-                "editing renders a pure command list"
-            );
+        if matches!(*name, "editing" | "zeile_files" | "zeile_search") {
+            assert_eq!(plugin.telemetry.host_calls, 0, "{name} renders a pure view");
         } else {
             assert!(plugin.telemetry.host_calls > 0);
         }
@@ -53,7 +50,9 @@ fn builtins_load_active_and_render_views() {
             "terminal_panel",
             "vault_graph",
             "wrapped",
+            "zeile_files",
             "zeile_keymaps",
+            "zeile_search",
             "zeile_start",
             "zeile_themes",
         ]

@@ -75,7 +75,7 @@ pub record GenLine {
 }
 
 /// Panel node kinds. Container kinds (`Header`, `Section`, `Row`, `Col`, `Tabs`, `Tab`,
-/// `Table`, `TableRow`, `Grid`, `Drawing`) lay out their `children`; the others are leaves
+/// `Table`, `TableRow`, `Grid`, `Drawing`, `Split`) lay out their `children`; the others are leaves
 /// and must not have children. Every kind is available to every plugin: first-party panels
 /// use no node the public interface lacks.
 pub enum NodeKind {
@@ -209,6 +209,24 @@ pub enum NodeKind {
     /// optional font weight (`100..=900`), `indent > 0` selects monospace, `active` emphasizes
     /// the label, and optional `action` makes it clickable and focusable.
     DrawText,
+    /// User-resizable split layout: `children` are 2 to 8 panes (any widget, including
+    /// another `Split`, so splits nest to any depth up to the panel depth limit) separated by
+    /// draggable gutters. `value` picks the axis: `0` lays panes side by side (left to right,
+    /// vertical gutters), `1` stacks them top to bottom (horizontal gutters). Optional
+    /// `values` hold one positive weight per pane (`1..=10000`, equal shares when empty);
+    /// the host renders them as proportions. `max` (when positive, clamped to `16..=480`) is
+    /// the smallest pane size in points along the axis (default 48). `indent` (when positive,
+    /// clamped to `80..=2000`) fixes the split's height in points; otherwise a side-by-side
+    /// split takes its tallest pane's height, a stacked split takes 360 points in a sidebar
+    /// or 520 on a canvas, and a split nested in another split's pane fills that pane. Panes
+    /// of a fixed-height split scroll on their own. `text` is the accessible label. Users
+    /// resize by dragging a gutter (Escape cancels, a double-click resets) or by focusing it
+    /// and pressing the arrow keys along the axis (Shift for larger steps, Home resets). The
+    /// host keeps the live sizes; when a resize ends it dispatches the optional `action` with
+    /// `int_arg` set to the moved gutter (`0` between the first two panes, `-1` for a reset)
+    /// and `text_arg` set to the new weights in per-mille, such as `"300,700"`. Echo those
+    /// back into `values` (see `parse_split_weights`) to keep the sizes across reloads.
+    Split,
 }
 
 /// Node of a flat-arena panel. `children` are indices into `UiDocument.nodes`.
@@ -229,7 +247,8 @@ pub enum NodeKind {
 /// `"file-rust"`, `"function"`), at most 48 bytes, or `""` for none. Hosts reject any other
 /// spelling and draw nothing for a name they do not know. `indent` is read by `ListItem`
 /// (nesting depth), `Drawing` (optional display height), `DrawRect`/`DrawCircle`/`DrawLine`/
-/// `DrawPath` (optional dash length), and `DrawText` (monospace flag).
+/// `DrawPath` (optional dash length), and `DrawText` (monospace flag). `Split` reads `value`
+/// (axis), `max` (minimum pane size), `values` (pane weights), and `indent` (fixed height).
 pub record UiNode {
     id: String,
     kind: NodeKind,
@@ -310,7 +329,9 @@ pub record Language {
 /// an action. Automatic updates may change plugin state only. The action's
 /// text_arg carries the event name and int_arg carries the source buffer id.
 /// A nonempty mode and mode_keys define a user-activated, buffer-local key
-/// layer. Keys use Helix notation. Escape always exits. Set live to true to
+/// layer. Keys use Helix notation; separate keys with spaces for a chord
+/// ("g g", "m s"). Escape cancels a pending chord, otherwise it exits. Ctrl and
+/// Super keys are reserved for the editor and cannot be bound. Set live to true to
 /// publish surfaces outside the plugin panel and refresh them on editor changes.
 /// Signals map a signal topic this plugin agrees to receive to one of its
 /// actions. When another approved plugin emits that topic (see `emit_signal`),
@@ -326,6 +347,19 @@ pub record Extensions {
     prompts: Map<String, TextPrompt> = [:],
     language: Option<Language> = None,
     signals: Map<String, String> = [:],
+    /// With a mode, the action that receives every key the layer does not bind, so
+    /// the layer captures typing exclusively. text_arg holds the typed character,
+    /// or the Helix key name for a named key ("ret", "tab", "backspace", "del",
+    /// "left", "right", "up", "down", "home", "end", "pageup", "pagedown");
+    /// int_arg is 0 for typed text and 1 for a named key. Ctrl, Alt and Super
+    /// keys are never captured, and Escape always leaves. Empty means unbound
+    /// keys keep their normal meaning.
+    mode_typing: String = "",
+    /// With a mode, the action the host dispatches when the user leaves it with
+    /// Escape or by toggling it off. text_arg is "escape" or "toggle". Use it to
+    /// drop pending plugin state. It does not run when the mode ends because the
+    /// buffer, plugin, or generation changed.
+    mode_exit: String = "",
 }
 
 /// A named contribution. Use a single leaf with a stable id. For inline and
@@ -423,6 +457,31 @@ pub record WorkRequest {
     id: String,
     kind: String,
     payload_json: String = "{}",
+}
+
+/// Schedule count read-only WorkDone ticks, or cancel the id with count 0.
+/// delay_ms is 100..3600000, count is 1..3600. The payload is the tick number.
+pub pure fn timer(id: String, delay_ms: Int, count: Int) -> WorkRequest {
+    WorkRequest(id: id, kind: "zeile.timer", payload_json: ["delay_ms": delay_ms, "count": count].to_json())
+}
+
+/// A pure file picker or global search design. Zeile filters paths before
+/// applying result limits. The plugin never receives the paths or query.
+pub pure fn search_design(global: Bool, title: String, suffixes: List<String>, exclude: List<String>) -> PluginView {
+    let mut rows: List<UiNode> = []
+    let mut roots: List<Int> = []
+    for suffix in suffixes {
+        roots.push(rows.len())
+        rows.push(UiNode(id: "suffix." + rows.len().to_string(), kind: NodeKind::ListItem,
+            text: suffix, action: Some(Action(name: "suffix"))))
+    }
+    for part in exclude {
+        roots.push(rows.len())
+        rows.push(UiNode(id: "exclude." + rows.len().to_string(), kind: NodeKind::ListItem,
+            text: part, action: Some(Action(name: "exclude"))))
+    }
+    PluginView(title: title, lines: [GenLine(text: title)], mode_name: if global { "zeile.global_search" } else { "zeile.file_picker" },
+        panel: UiDocument(layout: "picker", nodes: rows, roots: roots))
 }
 
 pub record WorkReply {
@@ -979,6 +1038,8 @@ pub record EditorConfig {
         "zeile_start",
         "zeile_themes",
         "zeile_keymaps",
+        "zeile_files",
+        "zeile_search",
     ],
     keymap: String = "helix",
     custom_themes: List<ThemeDef> = [],
@@ -1493,6 +1554,46 @@ pub record AppearanceChoice {
 /// The Inspector supplies a sample without private themes or preferences.
 pub extern fn appearance(kind: String) -> List<AppearanceChoice>
 
+// ---------------------------------------------------------------------------------------
+// External data (capabilities: ReadWorkspaceFiles, FetchWeb). Appended after
+// `appearance` so ABI v1 stays backward-compatible.
+//
+// Both externs only queue a request and return `true` when the host accepted it. The host
+// reads the file or fetches the URL off the input thread and answers with
+// `Event::WorkDone(id, payload_json)`, where the payload is a `DataReply`. The user must
+// approve the capability and also list the path or URL for this plugin in
+// `data-access.toml` beside `config.mr`; anything else answers `ok: false`. Like every
+// write, a request is refused outside `update` and `work`: views, hooks, signals, drafts,
+// and delivered replies cannot start I/O. The host drops a reply when the plugin was
+// reloaded, the open file changed, or the user changed this plugin's grant meanwhile.
+// ---------------------------------------------------------------------------------------
+
+/// JSON answer to `read_workspace_file` or `fetch_https`; decode it with `parse_json()`.
+/// `kind` is `"file"` or `"https"`. `target` is the normalized path or URL the host used.
+/// `status` is the HTTP status (`0` for files and failed connections). `body` holds at
+/// most 128 KiB of UTF-8 text. `error` explains `ok: false`.
+pub record DataReply {
+    id: String,
+    ok: Bool,
+    kind: String,
+    target: String,
+    status: Int = 0,
+    content_type: String = "",
+    body: String = "",
+    error: String = "",
+}
+
+/// Read the workspace-relative text file `path` in the background and answer
+/// `WorkDone(id, DataReply)`. One run may queue at most 4 data requests.
+pub extern fn read_workspace_file(id: String, path: String) -> Bool
+    requires !id.is_empty() else "read_workspace_file needs a request id"
+
+/// HTTPS GET `url` in the background and answer `WorkDone(id, DataReply)`. The host sends
+/// no cookies, credentials, or request body, follows no redirects, and gives up after 10
+/// seconds. One run may queue at most 4 data requests.
+pub extern fn fetch_https(id: String, url: String) -> Bool
+    requires !id.is_empty() else "fetch_https needs a request id"
+
 
 // ---------------------------------------------------------------------------------------
 // Helpers for plugin authors. These call the same externs as hand-written plugins.
@@ -1886,6 +1987,78 @@ pub pure fn draw_draggable_axis(comp: Component, axis: String) -> Component {
         for i in 1..comp.nodes.len() { nodes.push(comp.nodes[i]) }
         Component(nodes)
     }
+}
+
+/// A resizable split (`NodeKind::Split`) with `children` panes laid out side by side, left
+/// to right. Each child becomes one pane; nest another split as a child for deeper layouts.
+pub pure fn split_row(id: String, children: List<Component>) -> Component {
+    group(UiNode(id, kind: NodeKind::Split, value: 0), children)
+}
+
+/// A resizable split (`NodeKind::Split`) with `children` panes stacked top to bottom.
+pub pure fn split_column(id: String, children: List<Component>) -> Component {
+    group(UiNode(id, kind: NodeKind::Split, value: 1), children)
+}
+
+/// Set the root of a split component's pane weights, one positive weight per pane.
+pub pure fn split_weights(comp: Component, weights: List<Int>) -> Component {
+    if comp.nodes.is_empty() {
+        comp
+    } else {
+        let mut nodes = [UiNode(..comp.nodes[0], values: weights)]
+        for i in 1..comp.nodes.len() { nodes.push(comp.nodes[i]) }
+        Component(nodes)
+    }
+}
+
+/// Set the action a split dispatches when the user finishes resizing it. The host fills
+/// `int_arg` with the moved gutter and `text_arg` with per-mille weights.
+pub pure fn split_on_resize(comp: Component, action: Action) -> Component {
+    if comp.nodes.is_empty() {
+        comp
+    } else {
+        let mut nodes = [UiNode(..comp.nodes[0], action: Some(action))]
+        for i in 1..comp.nodes.len() { nodes.push(comp.nodes[i]) }
+        Component(nodes)
+    }
+}
+
+/// Fix a split's height in points (`80..=2000`) and set the smallest pane size in points
+/// along its axis (`16..=480`). Pass `0` for either to keep the host default.
+pub pure fn split_size(comp: Component, height: Int, min_pane: Int) -> Component {
+    if comp.nodes.is_empty() {
+        comp
+    } else {
+        let mut nodes = [UiNode(..comp.nodes[0], indent: height, max: min_pane)]
+        for i in 1..comp.nodes.len() { nodes.push(comp.nodes[i]) }
+        Component(nodes)
+    }
+}
+
+/// Parse a split resize action's `text_arg` (`"300,700"`) into pane weights. Answers an
+/// empty list for empty or malformed text, or for weights outside `1..=10000`.
+pub pure fn parse_split_weights(raw: String) -> List<Int> {
+    let mut out: List<Int> = []
+    if raw.trim() == "" {
+        return out
+    }
+    for part in raw.split(",") {
+        match part.trim().parse_int() {
+            Some(w) => {
+                if w < 1 || w > 10000 {
+                    return []
+                }
+                out.push(w)
+            }
+            None => {
+                return []
+            }
+        }
+    }
+    if out.len() < 2 || out.len() > 8 {
+        return []
+    }
+    out
 }
 
 /// Parse a drawing action's `text_arg` into a `DrawGesture`.

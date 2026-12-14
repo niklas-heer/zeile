@@ -8,6 +8,7 @@
 //! - [`abi`]: Rust mirrors of every interface type, with strict [`HostCodec`] conversion.
 //! - [`validate`]: limits and structural checks for plugin output.
 //! - [`capability`]: plain-English meaning of every `editor.*` extern.
+//! - [`external_data`]: request checks and the reply shape of the external data externs.
 //! - [`contract`]: the canonical `editor` plugin contract (`morrow::verify_contract`).
 //! - [`settings`]: the shared catalog of user-facing settings ([`SETTINGS_CATALOG`]).
 //! - [`modules`]: shared user modules (`import shared.<name>`) resolved from a user-owned
@@ -25,6 +26,7 @@ pub mod codec;
 pub mod config_codegen;
 pub mod contract;
 pub mod environment;
+pub mod external_data;
 pub mod modules;
 pub mod settings;
 pub mod sources;
@@ -68,6 +70,10 @@ pub use contract::{editor_plugin_contract, editor_plugin_contract_json, verify_p
 pub use environment::{
     ENVIRONMENT_HOME_ENV, ENVIRONMENT_NAME_ENV, environment_config_dir, environment_data_dir,
     environment_home,
+};
+pub use external_data::{
+    DATA_KIND_FILE, DATA_KIND_HTTPS, DataReply, HttpsUrl, MAX_DATA_BODY_BYTES,
+    MAX_DATA_REQUESTS_PER_RUN, check_request_id,
 };
 pub use modules::{
     InMemoryModules, MAX_SHARED_MODULE_BYTES, MAX_SHARED_MODULES, MAX_SHARED_TOTAL_BYTES,

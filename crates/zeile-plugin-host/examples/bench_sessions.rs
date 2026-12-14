@@ -2,7 +2,7 @@
 //! Measures the supervisor, broker, view decoder and replay ring with no UI or disk I/O.
 use std::time::Instant;
 use zeile_plugin_host::{CapabilityLockfile, HostSnapshot, PluginBrokerPolicy, PluginSupervisor};
-use zeile_protocol::{AppearanceChoice, PluginEvent};
+use zeile_protocol::{Action, AppearanceChoice, PluginEvent};
 
 fn measure(label: &str, mut call: impl FnMut()) {
     const RUNS: u32 = 200;
@@ -58,4 +58,37 @@ fn main() {
     measure("Typing filter, curly quote", || {
         assert_eq!(filter.apply(plugin, "“").as_deref(), Some("\""));
     });
+
+    let snap = HostSnapshot::from_lines(std::iter::repeat_n("fn test() { let x = 1; }", 100_000));
+    let names: Vec<_> = (0..32).map(|i| format!("observer_{i}")).collect();
+    for name in &names {
+        host.load_from_source(name, OBSERVER).unwrap();
+        host.approve_plugin(name).unwrap();
+    }
+    measure(
+        "32 active plugins, one change and panel refresh each on 100k lines",
+        || {
+            for name in &names {
+                let result = host.dispatch_hook(name, Action::new("changed"), &snap);
+                assert!(result.error.is_none() && result.writes.is_empty());
+                let panel = &host.refresh_view(name, &snap).unwrap().panel;
+                assert_eq!(panel.nodes[0].text, "100000");
+            }
+        },
+    );
 }
+
+const OBSERVER: &str = r#"
+import editor
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(hooks: ["change": "changed"], live: true)
+}
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+pub fn update(state: editor.StateEnvelope, event: editor.Event) -> editor.StateEnvelope uses [editor.line_count] {
+    editor.StateEnvelope(json: editor.line_count().to_string())
+}
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(title: "Line count", panel: editor.UiDocument(roots: [0],
+        nodes: [editor.UiNode(id: "count", kind: editor.NodeKind::Text, text: state.json)]))
+}
+"#;

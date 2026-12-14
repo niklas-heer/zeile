@@ -4,12 +4,14 @@ Zeile’s [Morrow](https://github.com/morrow-lang/morrow) plugins share the publ
 
 Rust handles native rendering, approvals and document transactions. Some built-in tools also have dedicated Rust views and actions.
 
-Try [source views and language support](../docs/projections.md), [completions, diagnostics and symbols](../docs/language-tools.md), [custom motions](../docs/motions.md), [syntax tree queries](../docs/syntax-queries.md), [vector graphics](../docs/drawing.md) or [window layouts](../docs/layout.md). [Shared modules](../docs/modules.md) reuse code across plugins. [Plugin storage](../docs/storage.md) keeps project preferences. [Events and signals](../docs/events.md) cover hooks, background work and consent-based plugin-to-plugin messages. The [sharing guide](../docs/sharing.md) covers offline bundles.
+Try [source views and language support](../docs/projections.md), [completions, diagnostics and symbols](../docs/language-tools.md), [custom motions](../docs/motions.md), [syntax tree queries](../docs/syntax-queries.md), [vector graphics](../docs/drawing.md) or [window layouts](../docs/layout.md). [Shared modules](../docs/modules.md) reuse code across plugins. [Plugin storage](../docs/storage.md) keeps project preferences. [Events and signals](../docs/events.md) cover hooks, background work and consent-based plugin-to-plugin messages. The [sharing guide](../docs/sharing.md) covers the registry and offline bundles. See [editing layers](../docs/editing-layers.md), [split panels](../docs/split-apps.md) and [data services](../docs/data-services.md).
 
 ## Built-in plugins
 
 | File | Default key | What it shows | What it may change |
 | --- | --- | --- | --- |
+| [`zeile_files.mr`](zeile_files.mr) | File picker | File suffixes and paths to skip | Which files appear |
+| [`zeile_search.mr`](zeile_search.mr) | Global search | File suffixes and paths to skip | Which files Zeile searches |
 | [`zeile_start.mr`](zeile_start.mr) | `space h s` | Start Page shortcuts, sections and favorite themes | Only the action you choose |
 | [`zeile_themes.mr`](zeile_themes.mr) | `space t t` | Theme choices | The theme you select |
 | [`zeile_keymaps.mr`](zeile_keymaps.mr) | `space t k` | Keymap choices | The keymap you select |
