@@ -103,6 +103,8 @@ Type `/functions` to check the list. Run `/run shout ready for review` to see `R
 
 ### Read the numbers
 
-Open **Usage** for this thread. Open it on a new draft for totals across threads. The counts come from providers. A dash means no measurement. Providers count cached input differently, so avoid adding cached reads to the input total.
+Open **Usage** for this thread. Open it on a new draft for totals across threads. The totals include successful turns with a recorded duration. Providers report the token counts. A dash means no measurement. Providers count cached input differently, so avoid adding cached reads to the input total.
 
-**First text** measures the wait for the first text fragment. Output tokens per second divides the reported output by the whole turn duration, including tools and waits. Run `zeile agent stats` for totals by provider. Add `--json` to save a report without prompts, project names, local adapter names or model IDs.
+**First text** measures the wait for the first text fragment. Output tokens per second divides the reported output by the whole turn duration, including tools and waits. On a new draft, Zeile averages the recorded waits for first text and divides total output by the time spent on turns that reported output.
+
+Run `zeile agent stats` for totals by provider. Add `--json` to save a report without prompts, project names, local adapter names or model IDs.
