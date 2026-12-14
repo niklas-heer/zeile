@@ -252,6 +252,7 @@ fn detach<const I: usize>(s: &mut UiState, tx: &mut Tx) {
         (460., 570.),
         detached_view::<I>,
     )
+    .chrome(crate::WINDOW_CHROME)
     .on_key_capture(|s, ev, tx| {
         if !window_enabled(s) {
             tx.focus_window("main");

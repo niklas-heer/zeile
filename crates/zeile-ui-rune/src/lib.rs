@@ -708,6 +708,18 @@ fn static_family(family: &str) -> &'static str {
 /// A named scene hook as Rune's `AppSpec` stores it.
 type Scene = (&'static str, fn(&mut UiState));
 
+// AppKit owns the title bar. The toolbar can move or disappear, so a fixed
+// leading spacer cannot protect every screen or detached plugin window.
+const WINDOW_CHROME: rune::Chrome = rune::Chrome {
+    full_size_content: false,
+    ..rune::Chrome::DEFAULT
+};
+
+#[test]
+fn mac_window_controls_stay_out_of_editor_content() {
+    assert!(WINDOW_CHROME.traffic_light_rects().is_none());
+}
+
 /// The configured Rune app for `host`.
 #[must_use]
 pub fn build_app(host: Box<dyn EditorHost>, launch: LaunchSpec) -> App<UiState> {
@@ -733,6 +745,7 @@ pub fn build_app(host: Box<dyn EditorHost>, launch: LaunchSpec) -> App<UiState> 
     state.scenes = names;
     *state.applied_families.get_mut() = (sans, mono);
     let mut app = App::new(spec)
+        .chrome(WINDOW_CHROME)
         .init(move || state)
         .on_key_capture(on_key_capture)
         .on_ime(on_ime)

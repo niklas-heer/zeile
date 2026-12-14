@@ -82,6 +82,45 @@ fn font_option(font: &FontChoice) -> FontOption {
     }
 }
 
+// Keep the first frame and the post-discovery frame on the same fonts on
+// macOS. A file named SFNS.ttf does not imply a family registered as SF Pro.
+fn editor_families(cfg: &EditorConfig, fonts: &SystemFonts, mac: bool) -> (String, String) {
+    let auto = |s: &str| s.trim().is_empty() || s.trim().eq_ignore_ascii_case("auto");
+    let ui = if mac && auto(&cfg.ui_font_family) {
+        zeile_ui_rune::BUNDLED_UI_FAMILY.to_owned()
+    } else {
+        resolve_ui_family(&cfg.ui_font_family, fonts)
+    };
+    let mono =
+        if mac && auto(&cfg.font_family) && !(cfg.nerd_font && fonts.preferred_nerd_font.is_some())
+        {
+            "Menlo".to_owned()
+        } else {
+            resolve_mono_family(&cfg.font_family, cfg.nerd_font, fonts)
+        };
+    (ui, mono)
+}
+
+#[test]
+fn mac_fonts_are_stable_and_explicit_choices_win() {
+    let mut cfg = EditorConfig {
+        font_family: "auto".into(),
+        ui_font_family: "auto".into(),
+        ..Default::default()
+    };
+    let fonts = SystemFonts::default();
+    assert_eq!(
+        editor_families(&cfg, &fonts, true),
+        ("Inter".into(), "Menlo".into())
+    );
+    cfg.font_family = "Fira Code".into();
+    cfg.ui_font_family = "Helvetica Neue".into();
+    assert_eq!(
+        editor_families(&cfg, &fonts, true),
+        ("Helvetica Neue".into(), "Fira Code".into())
+    );
+}
+
 /// Whether the icon glyphs of a Nerd Font draw: the user wants them and the code font is
 /// one. Once the installed fonts are known, the family must also be among them.
 fn nerd_font_active(cfg: &EditorConfig, mono: &str, fonts: &SystemFonts) -> bool {
@@ -182,8 +221,8 @@ impl Controller {
         let cfg = self.config.config();
         let fonts = &self.config_studio.fonts;
         let mut prefs = ViewPrefs::from(cfg);
-        prefs.mono_family = resolve_mono_family(&cfg.font_family, cfg.nerd_font, fonts);
-        prefs.ui_family = resolve_ui_family(&cfg.ui_font_family, fonts);
+        (prefs.ui_family, prefs.mono_family) =
+            editor_families(cfg, fonts, cfg!(target_os = "macos"));
         prefs.nerd_font_active = nerd_font_active(cfg, &prefs.mono_family, fonts);
         self.config_studio.prefs.replace(Some((key, prefs.clone())));
         prefs
