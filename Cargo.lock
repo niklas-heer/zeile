@@ -5605,6 +5605,7 @@ dependencies = [
 name = "zeile-app"
 version = "1.3.0"
 dependencies = [
+ "cc",
  "dirs",
  "morrow-lang",
  "serde",

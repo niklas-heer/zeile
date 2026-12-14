@@ -3184,6 +3184,10 @@ impl EditorHost for Controller {
     }
 
     fn poll(&mut self, now_secs: f64) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.opts.system {
+            zeile_app::poll_mac_menu(self.dirty_buffers() != 0);
+        }
         let before = self.version;
         self.process_replies();
         self.poll_gallery();

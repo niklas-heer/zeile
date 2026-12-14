@@ -27,3 +27,6 @@ morrow.workspace = true
 
 [lints]
 workspace = true
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"

@@ -31,6 +31,12 @@ security find-identity -v -p codesigning | grep -q "$identity" || {
   exit 64
 }
 
+tools="$(scripts/sparkle)/bin"
+account=com.niklasheer.zeile
+if [[ "${ZEILE_CREATE_SPARKLE_KEY:-0}" == 1 ]]; then
+  # First release only. Normal builds must fail if the original key disappears.
+  "$tools/generate_keys" --account "$account"
+fi
 ZEILE_BUILD="$build" scripts/bundle --sign "$identity"
 app="build/Zeile.app"
 plist="$app/Contents/Info.plist"
@@ -96,7 +102,19 @@ COPYFILE_DISABLE=1 tar -C "$temporary" -czf "$tarball" "zeile-v$version-aarch64-
 (cd "$artifacts" && shasum -a 256 "$(basename "$artifact")" > "$(basename "$artifact").sha256")
 (cd "$artifacts" && shasum -a 256 "$(basename "$tarball")" > "$(basename "$tarball").sha256")
 
+# Sign the final stapled zip, never the temporary notarization submission.
+mkdir "$temporary/feed"
+cp "$artifact" "$temporary/feed/"
+"$tools/generate_appcast" --account "$account" \
+  --download-url-prefix "https://github.com/niklas-heer/zeile/releases/download/v$version/" \
+  --link "https://github.com/niklas-heer/zeile/releases/tag/v$version" \
+  -o "$temporary/appcast.xml" "$temporary/feed"
+signature="$(sed -n 's/.*sparkle:edSignature="\([^"]*\)".*/\1/p' "$temporary/appcast.xml" | head -1)"
+test -n "$signature"
+"$tools/sign_update" --account "$account" --verify "$artifact" "$signature"
+mv "$temporary/appcast.xml" "$artifacts/appcast.xml"
 echo "Prepared release artifacts:"
+echo "$artifacts/appcast.xml"
 cat "$artifact.sha256"
 cat "$tarball.sha256"
 if ! $notarize; then

@@ -1,0 +1,20 @@
+#!/bin/bash
+# Smoke test the signed app's embedded framework, menus and CLI in isolation.
+set -euo pipefail
+app="$(cd "${1:?expected a signed Zeile.app}" && pwd -P)"
+root="$(cd "$(dirname "$0")/.." && pwd)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/zeile-menu.XXXXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+clang -fobjc-arc -fblocks -framework AppKit -framework Foundation \
+    "$root/crates/zeile-app/native/menu_test.m" -o "$tmp/menu-test"
+cd "$tmp"
+mkdir home
+export HOME="$tmp/home" HOMEBREW_PREFIX="$tmp"
+"$tmp/menu-test" "$tmp" "$app"
+ln -s "$app/Contents/MacOS/zeile" "$tmp/shell-link"
+if otool -L "$tmp/shell-link" | grep Sparkle; then
+    echo "CLI unexpectedly linked to Sparkle" >&2
+    exit 1
+fi
+cd home
+"$tmp/shell-link" plugin catalog --json | python3 -c 'import json,sys; assert json.load(sys.stdin)["count"] >= 12'

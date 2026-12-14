@@ -1,0 +1,21 @@
+#!/bin/bash
+# Keep the signed app and its release tools on the same verified Sparkle build.
+set -euo pipefail
+version=2.11.0
+checksum=34940e60a4f8a0b1c3bcbb8a6ecc15a0708b55d0b667e9a3bfc732df354bb89e
+root="$(cd "$(dirname "$0")/.." && pwd)"
+dir="$root/build/sparkle/$version"
+mkdir -p "$dir"
+archive="$dir.tar.xz"
+if [[ ! -f "$archive" ]]; then
+  tmp="$(mktemp "$dir.XXXXXXXX")"
+  trap 'rm -f "$tmp"' EXIT
+  curl -fsSL --retry 2 -o "$tmp" "https://github.com/sparkle-project/Sparkle/releases/download/$version/Sparkle-$version.tar.xz"
+  mv "$tmp" "$archive"
+fi
+echo "$checksum  $archive" | shasum -a 256 --check --quiet || { echo "Sparkle checksum mismatch" >&2; exit 65; }
+if [[ ! -f "$dir/.complete" ]]; then
+  tar -xf "$archive" -C "$dir"
+  touch "$dir/.complete"
+fi
+echo "$dir"

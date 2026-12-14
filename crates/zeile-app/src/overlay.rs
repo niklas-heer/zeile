@@ -104,6 +104,8 @@ enum PaletteEntry {
     Setting(&'static str),
     /// Opens the native environments chooser (presets + saved profiles).
     Environments,
+    #[cfg(target_os = "macos")]
+    InstallCli,
 }
 
 /// Rows of one palette scope with what each opens and the status beside the query.
@@ -1565,9 +1567,6 @@ impl Controller {
         if !query.is_empty() {
             open.sort_by_key(|(score, order, ..)| (-score, *order));
         }
-        let env_entry = (query.trim().chars().count() >= MIXED_COMMANDS_MIN_QUERY)
-            .then(|| environments_palette_row(query))
-            .flatten();
         let commands: Vec<(PickerRow, PaletteEntry)> =
             if query.trim().chars().count() >= MIXED_COMMANDS_MIN_QUERY {
                 let mut rows: Vec<(PickerRow, PaletteEntry)> = self
@@ -1575,14 +1574,14 @@ impl Controller {
                     .into_iter()
                     .map(|(r, c)| (r, PaletteEntry::Command(c)))
                     .collect();
-                if let Some((env_score, env_row)) = env_entry {
+                for (score, row, entry) in application_rows(query) {
                     let pos = rows
                         .iter()
                         .position(|(r, _)| {
-                            palette_match(query, &r.label).map_or(0, |(s, _)| s + 1) < env_score
+                            palette_match(query, &r.label).map_or(0, |(s, _)| s + 1) < score
                         })
                         .unwrap_or(rows.len());
-                    rows.insert(pos, (env_row, PaletteEntry::Environments));
+                    rows.insert(pos, (row, entry));
                 }
                 rows.truncate(MIXED_COMMANDS);
                 rows
@@ -1661,18 +1660,16 @@ impl Controller {
             self.palette_rows(query).into_iter().unzip();
         let mut entries: Vec<PaletteEntry> =
             commands.into_iter().map(PaletteEntry::Command).collect();
-        if let Some((env_score, env_row)) = environments_palette_row(query) {
+        for (score, row, entry) in application_rows(query) {
             let pos = if query.trim().is_empty() {
                 rows.len()
             } else {
                 rows.iter()
-                    .position(|r| {
-                        palette_match(query, &r.label).map_or(0, |(s, _)| s + 1) < env_score
-                    })
+                    .position(|r| palette_match(query, &r.label).map_or(0, |(s, _)| s + 1) < score)
                     .unwrap_or(rows.len())
             };
-            rows.insert(pos, env_row);
-            entries.insert(pos, PaletteEntry::Environments);
+            rows.insert(pos, row);
+            entries.insert(pos, entry);
         }
         if query.trim().chars().count() >= MIXED_COMMANDS_MIN_QUERY {
             for (row, id) in self.matching_settings(query, false) {
@@ -1881,10 +1878,7 @@ impl Controller {
             Some(PaletteEntry::Line { buffer, line, .. }) => {
                 Some(format!("line:{}:{}:{line}", buffer.0, revision(buffer)))
             }
-            Some(
-                PaletteEntry::Command(_) | PaletteEntry::Setting(_) | PaletteEntry::Environments,
-            )
-            | None => None,
+            _ => None,
         };
         if key.is_some() && state.preview_key == key {
             return;
@@ -1904,10 +1898,7 @@ impl Controller {
                     request = Some(self.hub.request_file_preview(&rel, PREVIEW_LINES));
                 }
             }
-            Some(
-                PaletteEntry::Command(_) | PaletteEntry::Setting(_) | PaletteEntry::Environments,
-            )
-            | None => {}
+            _ => {}
         }
         let Some(state) = self.overlay.as_mut() else {
             return;
@@ -2187,6 +2178,10 @@ impl Controller {
                 }
                 Some(PaletteEntry::Setting(id)) => self.pick_setting(id),
                 Some(PaletteEntry::Environments) => self.open_environments(),
+                #[cfg(target_os = "macos")]
+                Some(PaletteEntry::InstallCli) if self.opts.system => zeile_app::install_mac_cli(),
+                #[cfg(target_os = "macos")]
+                Some(PaletteEntry::InstallCli) => {}
                 None => {}
             },
             OverlayData::Search(hits) => {
@@ -2858,22 +2853,51 @@ impl Controller {
     }
 }
 
-/// Command palette entry for the native environments chooser.
-fn environments_palette_row(query: &str) -> Option<(i64, PickerRow)> {
-    const LABEL: &str = "Choose environment";
-    const DETAIL: &str = "open_environments";
-    let (score, matched) = palette_match(query, LABEL)
-        .map(|(s, r)| (s + 1, r))
-        .or_else(|| palette_match(query, "environments").map(|(s, _)| (s, Vec::new())))
-        .or_else(|| palette_match(query, DETAIL).map(|(s, _)| (s, Vec::new())))?;
-    Some((
-        score,
-        PickerRow {
-            label: LABEL.to_owned(),
-            detail: DETAIL.to_owned(),
-            hint: String::new(),
-            category: "Environment".to_owned(),
-            matched,
-        },
-    ))
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn mac_cli_installer_is_searchable() {
+    for query in ["install cli", "install zeile", "install_cli"] {
+        assert!(
+            application_rows(query).any(|(_, _, entry)| matches!(entry, PaletteEntry::InstallCli))
+        );
+    }
+}
+
+/// Native actions that aren't editor key bindings.
+fn application_rows(query: &str) -> impl Iterator<Item = (i64, PickerRow, PaletteEntry)> + '_ {
+    [
+        (
+            "Choose environment",
+            "open_environments",
+            "environments",
+            "Environment",
+            PaletteEntry::Environments,
+        ),
+        #[cfg(target_os = "macos")]
+        (
+            "Install zeile Command in PATH…",
+            "install_cli",
+            "install cli shell command",
+            "Application",
+            PaletteEntry::InstallCli,
+        ),
+    ]
+    .into_iter()
+    .filter_map(move |(label, detail, alias, category, entry)| {
+        let (score, matched) = palette_match(query, label)
+            .map(|(s, r)| (s + 1, r))
+            .or_else(|| palette_match(query, alias).map(|(s, _)| (s, Vec::new())))
+            .or_else(|| palette_match(query, detail).map(|(s, _)| (s, Vec::new())))?;
+        Some((
+            score,
+            PickerRow {
+                label: label.to_owned(),
+                detail: detail.to_owned(),
+                category: category.to_owned(),
+                matched,
+                ..PickerRow::default()
+            },
+            entry,
+        ))
+    })
 }

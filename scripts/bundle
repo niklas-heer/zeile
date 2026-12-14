@@ -2,7 +2,7 @@
 # Build Zeile.app into build/Zeile.app on macOS.
 #   --sign IDENTITY      "Developer ID Application: …" for a hardened, timestamped
 #                        signature; without it the app is signed ad hoc.
-#   ZEILE_BUILD          The build number (CFBundleVersion), default 1.
+#   ZEILE_BUILD          Build within this patch release, default 1.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
@@ -21,6 +21,12 @@ build="${ZEILE_BUILD:-1}"
   echo "Invalid version $version ($build)." >&2
   exit 65
 }
+
+# Sparkle compares CFBundleVersion. A build number of 1 in every release
+# would leave the first installed version permanently up to date.
+IFS=. read -r major minor patch <<<"$version"
+(( major <= 99 && minor <= 99 && patch <= 99 && build <= 99 )) || exit 65
+bundle_version="$((major*100+minor)).$patch.$build"
 
 cargo build --release --locked -p zeile-app
 
@@ -42,12 +48,36 @@ iconutil -c icns "$iconset" -o "$icns"
 app="$staging/Zeile.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "${CARGO_TARGET_DIR:-target}/release/zeile" "$app/Contents/MacOS/zeile"
-sed -e "s/<string>VERSION</<string>$version</" -e "s/<string>BUILD</<string>$build</" \
+sed -e "s/<string>VERSION</<string>$version</" -e "s/<string>BUILD</<string>$bundle_version</" \
   packaging/Info.plist > "$app/Contents/Info.plist"
 cp "$icns" "$app/Contents/Resources/AppIcon.icns"
 cp LICENSE "$app/Contents/Resources/LICENSE"
 cp "docs/releases/v$version.md" "$app/Contents/Resources/README.md"
 scripts/install-examples "$app/Contents/Resources"
+if [[ -n "$identity" ]]; then
+  sparkle="$(scripts/sparkle)"
+  public_key="$("$sparkle/bin/generate_keys" --account com.niklasheer.zeile -p)"
+  [[ "$public_key" =~ ^[A-Za-z0-9+/]{43}=$ ]] || { echo "Missing Zeile Sparkle public key" >&2; exit 65; }
+  mkdir -p "$app/Contents/Frameworks" "$app/Contents/SharedSupport"
+  cp "$sparkle/LICENSE" "$app/Contents/SharedSupport/Sparkle-LICENSE"
+  pin=packaging/sparkle-public-key.txt
+  if [[ -f "$pin" && "$(cat "$pin")" != "$public_key" ]]; then
+    echo "The signing key does not match the previous release" >&2
+    exit 65
+  fi
+  framework="$app/Contents/Frameworks/Sparkle.framework"
+  ditto "$sparkle/Sparkle.framework" "$framework"
+  /usr/libexec/PlistBuddy -c "Add :SUPublicEDKey string $public_key" "$app/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Add :SUFeedURL string https://github.com/niklas-heer/zeile/releases/latest/download/appcast.xml" "$app/Contents/Info.plist"
+  # Sign nested code first. The downloader keeps Sparkle's sandbox entitlements.
+  sign=(codesign --force --sign "$identity" --options runtime --timestamp)
+  nested="$framework/Versions/B"
+  "${sign[@]}" "$nested/XPCServices/Installer.xpc"
+  "${sign[@]}" --preserve-metadata=entitlements "$nested/XPCServices/Downloader.xpc"
+  "${sign[@]}" "$nested/Autoupdate"
+  "${sign[@]}" "$nested/Updater.app"
+  "${sign[@]}" "$framework"
+fi
 plutil -lint -s "$app/Contents/Info.plist"
 
 if [[ -n "$identity" ]]; then

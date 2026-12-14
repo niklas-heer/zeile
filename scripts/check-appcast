@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Verify the Sparkle appcast against the release zip with OpenSSL 3."""
+import argparse
+from base64 import b64decode
+from pathlib import Path
+import plistlib
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("version")
+    parser.add_argument("--build", type=int, default=1)
+    args = parser.parse_args()
+    version = args.version
+    major, minor, patch = map(int, version.split("."))
+    build = f"{100 * major + minor}.{patch}.{args.build}"
+    archive = args.directory / f"Zeile-{version}-{args.build}.zip"
+    with zipfile.ZipFile(archive) as app:
+        plist = plistlib.loads(app.read("Zeile.app/Contents/Info.plist"))
+        app.getinfo("Zeile.app/Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle")
+        app.getinfo("Zeile.app/Contents/SharedSupport/Sparkle-LICENSE")
+    base = "https://github.com/niklas-heer/zeile/releases"
+    require(plist["CFBundleIdentifier"] == "com.niklasheer.zeile", "Unexpected app identifier")
+    require(plist["SUFeedURL"] == f"{base}/latest/download/appcast.xml", "Wrong feed URL")
+    items = ET.parse(args.directory / "appcast.xml").findall("./channel/item")
+    require(len(items) == 1, "Expected a single release")
+    item = items[0]
+    ns = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
+    require(item.findtext(ns + "version") == plist["CFBundleVersion"] == build, "Build mismatch")
+    require(item.findtext(ns + "shortVersionString") == plist["CFBundleShortVersionString"] == version,
+            "Release mismatch")
+    enclosure, = item.findall("enclosure")
+    require(enclosure.get("url") == f"{base}/download/v{version}/{archive.name}", "Wrong archive URL")
+    require(int(enclosure.get("length")) == archive.stat().st_size, "Wrong zip length")
+    key = plist["SUPublicEDKey"]
+    pin = Path(__file__).resolve().parents[1] / "packaging/sparkle-public-key.txt"
+    require(pin.exists() or version == "1.4.0", "Missing original signing key pin")
+    if pin.exists():
+        require(key == pin.read_text().strip(), "Unexpected Sparkle key")
+    public = b64decode(key, validate=True)
+    signature = b64decode(enclosure.attrib[ns + "edSignature"], validate=True)
+    require(len(public) == 32 and len(signature) == 64, "Invalid Ed25519 data")
+    with tempfile.TemporaryDirectory() as tmp:
+        key_file = Path(tmp) / "key.der"
+        sig_file = Path(tmp) / "signature"
+        # RFC 8410 SubjectPublicKeyInfo header for a raw Ed25519 public key.
+        key_file.write_bytes(bytes.fromhex("302a300506032b6570032100") + public)
+        sig_file.write_bytes(signature)
+        subprocess.run(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
+                        "-inkey", key_file, "-sigfile", sig_file, "-in", archive], check=True)
+    print(f"Verified the signed Sparkle update for {version} ({build})")
+
+
+if __name__ == "__main__":
+    main()
