@@ -1,0 +1,64 @@
+# Accessibility: reaching the sidebar from the keyboard
+
+You can reach every plugin control in the sidebar, and resize the sidebar, without a mouse.
+The route uses F6, which no keymap preset binds, so Vim, Helix, VS Code and Zed keys all keep
+working in the editor.
+
+## The route
+
+| Key | Where focus goes |
+| --- | --- |
+| F6 | Editor → plugin controls → sidebar resize grip → editor |
+| Shift+F6 | The same cycle, backward |
+| Escape (on a control or the grip) | Back to the editor |
+
+When you return to the editor, the caret and selection are exactly where you left them.
+When you go back to the plugin controls, focus lands on the control you last left with F6 or
+Escape. If that control is gone, focus lands on the first control in the sidebar.
+
+Focused controls and the grip draw a focus ring.
+
+## Using controls
+
+| Key | Action |
+| --- | --- |
+| Tab / Shift+Tab | Next or previous control |
+| Enter | Press a button or flip a switch |
+| Space | Flip a switch |
+| Arrows | Move a focused slider |
+
+Letters, digits and editor keys such as `j`, `dd` or `i` stay with the focused control. They
+never move the caret or change the buffer. Ctrl and Super chords still run the editor's global
+commands, such as the command palette.
+
+A focused text field keeps all typing. Escape or F6 leaves it.
+
+## Resizing the sidebar
+
+Focus the grip with F6 from the controls, or with Shift+F6 from the editor. Then:
+
+| Key | Action |
+| --- | --- |
+| Arrow toward the editor | Grow the sidebar by 16 px |
+| Arrow away from the editor | Shrink it by 16 px |
+| Shift+arrow | Resize by 64 px |
+| Home | Go back to the configured size |
+
+A floating sidebar resizes from its corner: Left and Right change its width, Up and Down its
+height. Like dragging, keyboard resizing lasts for this session and never rewrites
+`config.mr`. The size stays between the `layout.sidebar_width` and `layout.sidebar_height`
+limits.
+
+## Trusted prompts
+
+While a capability approval or quit confirmation is open, focus leaves the sidebar and every
+key goes to the prompt. F6 cannot move focus behind the prompt, so no plugin control can be
+pressed until you have answered it. The same holds while the command palette or another
+overlay is open.
+
+## Limits
+
+- F6 does nothing while the Agent Studio, Git Workbench or Config Studio fills the window.
+  Those canvases have their own keyboard handling.
+- F6 reaches the sidebar only. Source-pane panels and canvas panels are not on the route yet.
+- The floating panel cannot yet be moved from the keyboard, only resized.

@@ -8,7 +8,7 @@
 
 use std::cell::Cell;
 
-use rune::{Cursor, Drag, El, Phase, Transition, Tx, col, el, row};
+use rune::{Cursor, Drag, El, Key, KeyEvent, Phase, Transition, Tx, col, el, row};
 use zeile_core::CommandId;
 use zeile_protocol::{
     EditorLayout, MAX_SIDEBAR_HEIGHT, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_HEIGHT, MIN_SIDEBAR_WIDTH,
@@ -42,6 +42,8 @@ pub(crate) struct DockState {
     float_pos: Option<[f32; 2]>,
     /// The body (panes plus rail) size in the last frame; bounds the floating panel.
     body: Cell<Option<[f32; 2]>>,
+    /// The sidebar control focus last left with F6 or Escape; F6 returns to it.
+    last_control: Option<String>,
 }
 
 impl DockState {
@@ -59,6 +61,31 @@ impl DockState {
         match self.height {
             Some((cfg, h)) if cfg == layout.sidebar_height => h,
             _ => layout.clamped_sidebar_height(),
+        }
+    }
+
+    /// Remembers the focused sidebar control so F6 can come back to it.
+    pub(crate) fn remember_control(&mut self, key: Option<&str>) {
+        if let Some(key) = key {
+            self.last_control = Some(key.to_owned());
+        }
+    }
+
+    /// The sidebar control F6 returns to, if one was left.
+    pub(crate) fn last_control(&self) -> Option<&str> {
+        self.last_control.as_deref()
+    }
+
+    /// Resizes the rail from the keyboard: `grow` pixels wider (or taller for a strip),
+    /// both for a floating panel's `[dw, dh]`.
+    fn nudge(&mut self, layout: &EditorLayout, dw: f32, dh: f32) {
+        if dw != 0.0 {
+            let w = self.width(layout) + dw;
+            self.set_width(layout, w);
+        }
+        if dh != 0.0 {
+            let h = self.height(layout) + dh;
+            self.set_height(layout, h);
         }
     }
 
@@ -209,6 +236,29 @@ fn edge_grip(t: &Theme, side: SidebarSide) -> El {
             Cursor::ResizeRow
         })
         .label("Resize sidebar")
+        .help("Drag, or focus with F6 and use the arrow keys · Home resets")
+        .focusable(true)
+        .focus_fill(t.accent_soft)
+        .focus_ring(1.5, 0.0, t.accent)
+        .on_key(move |s: &mut UiState, ev: &KeyEvent, _tx: &mut Tx| {
+            let Some((dx, dy)) = arrow(ev) else {
+                return reset_key(s, ev);
+            };
+            // Arrows toward the panes grow the rail.
+            let grow = match side {
+                SidebarSide::Left => dx,
+                SidebarSide::Right | SidebarSide::Floating => -dx,
+                SidebarSide::Top => dy,
+                SidebarSide::Bottom => -dy,
+            };
+            let layout = s.host.chrome().layout;
+            if vertical {
+                s.dock.nudge(&layout, grow, 0.0);
+            } else {
+                s.dock.nudge(&layout, 0.0, grow);
+            }
+            true
+        })
         .on_drag(move |s: &mut UiState, d: &mut Drag, _tx: &mut Tx| {
             let layout = s.host.chrome().layout;
             if d.phase == Phase::Down {
@@ -241,6 +291,35 @@ fn edge_grip(t: &Theme, side: SidebarSide) -> El {
                 s.dock.set_height(&layout, d.data + travel);
             }
         })
+}
+
+/// Pixels one arrow press resizes the rail by; Shift moves four times as far.
+const KEY_STEP: f32 = 16.0;
+
+/// The resize an arrow key asks for, as `(dx, dy)` in pixels.
+fn arrow(ev: &KeyEvent) -> Option<(f32, f32)> {
+    let m = ev.mods;
+    if m.ctrl || m.alt || m.cmd || m.logo {
+        return None;
+    }
+    let step = if m.shift { 4.0 * KEY_STEP } else { KEY_STEP };
+    match ev.key {
+        Key::Left => Some((-step, 0.0)),
+        Key::Right => Some((step, 0.0)),
+        Key::Up => Some((0.0, -step)),
+        Key::Down => Some((0.0, step)),
+        _ => None,
+    }
+}
+
+/// Home on a focused grip goes back to the configured size, as a double-click does.
+fn reset_key(s: &mut UiState, ev: &KeyEvent) -> bool {
+    if ev.key == Key::Home && ev.mods == rune::Mods::default() {
+        s.dock.width = None;
+        s.dock.height = None;
+        return true;
+    }
+    false
 }
 
 /// The floating panel: a raised card over the panes, moved by its header and resized by
@@ -304,6 +383,21 @@ fn floating(s: &UiState, t: &Theme, layout: &EditorLayout, switcher: Option<El>,
         .pin(None, None, Some(0.0), Some(0.0))
         .cursor(Cursor::Grab)
         .label("Resize sidebar")
+        .help("Drag, or focus with F6 and use the arrow keys · Home resets")
+        .focusable(true)
+        .radius(4.0)
+        .focus_fill(t.accent_soft)
+        .focus_ring(1.5, 0.0, t.accent)
+        .on_key(
+            |s: &mut UiState, ev: &KeyEvent, _tx: &mut Tx| match arrow(ev) {
+                Some((dx, dy)) => {
+                    let layout = s.host.chrome().layout;
+                    s.dock.nudge(&layout, dx, dy);
+                    true
+                }
+                None => reset_key(s, ev),
+            },
+        )
         .on_drag(|s: &mut UiState, d: &mut Drag, _tx: &mut Tx| {
             let layout = s.host.chrome().layout;
             if d.phase == Phase::Down {

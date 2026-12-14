@@ -365,6 +365,12 @@ fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     {
         return true;
     }
+    if let Some(used) = focus_route(s, ev, &keys, tx) {
+        if s.host.quit_requested() {
+            tx.quit();
+        }
+        return used;
+    }
     // The full-canvas Agent Studio, Git Workbench, and Config Studio own the keyboard while
     // they are open (an overlay above them, such as the theme picker, still gets keys
     // first): nothing typed there reaches the buffer underneath.
@@ -459,6 +465,98 @@ fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.quit();
     }
     used
+}
+
+/// The keyboard route between the editor and the sidebar (see `docs/accessibility.md`).
+///
+/// F6 moves focus forward through editor → plugin controls → resize grip → editor, and
+/// Shift+F6 moves backward. Escape on a sidebar control returns to the editor. F6 is
+/// unbound in every keymap preset, so modal keymaps keep all their keys.
+///
+/// While focus is on a sidebar control, plain keys stay with Rune (Tab, Enter, Space, and
+/// arrows drive the control) and never reach the buffer. While a trusted prompt or an
+/// overlay is open, focus leaves the sidebar and every key goes to the prompt, so a plugin
+/// control behind it can never be activated from the keyboard.
+fn focus_route(
+    s: &mut UiState,
+    ev: &KeyEvent,
+    keys: &[zeile_core::KeyInput],
+    tx: &mut Tx,
+) -> Option<bool> {
+    let in_rail = tx.focus_within("sidebar");
+    let on_grip = tx.focus_within("sidebar-resize");
+    let blocked = s.host.capability_prompt().is_some()
+        || s.host.quit_confirm().is_some()
+        || s.host.overlay().is_some();
+    if blocked {
+        if !in_rail {
+            return None;
+        }
+        tx.blur();
+        for &k in keys {
+            s.host.handle_key(k);
+        }
+        return Some(true);
+    }
+    let canvas_open = s.host.agent_studio().is_some()
+        || s.host.git_workbench().is_some()
+        || s.host.settings_view().is_some();
+    let m = ev.mods;
+    if ev.key == rune::Key::Function(6) && !m.ctrl && !m.alt && !m.cmd && !m.logo && !canvas_open {
+        if in_rail && !on_grip {
+            s.dock.remember_control(tx.focused());
+        }
+        let controls = |s: &UiState| {
+            s.dock
+                .last_control()
+                .filter(|key| sidebar_has_control(s, key))
+                .map_or_else(|| "sidebar-scroll".to_owned(), str::to_owned)
+        };
+        match (in_rail, on_grip, m.shift) {
+            // Editor → controls, or grip → controls going back.
+            (false, _, false) | (true, true, true) => tx.focus(controls(s), true),
+            // Controls → grip, or editor → grip going back.
+            (true, false, false) | (false, _, true) => tx.focus("sidebar-resize", true),
+            // Grip → editor, or controls → editor going back.
+            (true, true, false) | (true, false, true) => tx.blur(),
+        }
+        return Some(true);
+    }
+    if !in_rail || tx.text_focused() {
+        return None;
+    }
+    if ev.key == rune::Key::Escape && m == rune::Mods::default() {
+        if !on_grip {
+            s.dock.remember_control(tx.focused());
+        }
+        tx.blur();
+        return Some(true);
+    }
+    // Ctrl and Super chords still run the editor's global commands (the palette, quit), as
+    // they do over the full canvases; plain keys belong to the focused control.
+    let mut used = false;
+    for &k in keys {
+        if k.ctrl || k.super_key {
+            used |= s.host.handle_key(k);
+        }
+    }
+    Some(used)
+}
+
+/// Whether `key` still names a control in a sidebar panel (`plugin:node` or a part of one).
+fn sidebar_has_control(s: &UiState, key: &str) -> bool {
+    s.host.sidebar().iter().any(|p| {
+        key.strip_prefix(p.plugin.as_str())
+            .and_then(|rest| rest.strip_prefix(':'))
+            .is_some_and(|rest| {
+                p.document.nodes.iter().any(|n| {
+                    rest == n.id
+                        || rest
+                            .strip_prefix(n.id.as_str())
+                            .is_some_and(|tail| tail.starts_with(':'))
+                })
+            })
+    })
 }
 
 fn on_ime(s: &mut UiState, ev: &Ime, _tx: &mut Tx) -> bool {
