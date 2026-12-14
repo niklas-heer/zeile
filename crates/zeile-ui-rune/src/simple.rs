@@ -533,6 +533,12 @@ impl SimpleHost {
         };
         match cmd {
             AgentStudioCmd::Close => self.agent_studio = None,
+            AgentStudioCmd::BeginField(field) => {
+                v.field = Some(field);
+                v.input.clear();
+            }
+            AgentStudioCmd::CancelField | AgentStudioCmd::SubmitField => v.field = None,
+            AgentStudioCmd::EditField(input) => v.input = input,
             AgentStudioCmd::ComposerEdit(text) => v.composer.text = text,
             AgentStudioCmd::SendPrompt => v.composer.text.clear(),
             AgentStudioCmd::CycleRuntimeMode => v.composer.runtime = v.composer.runtime.next(),

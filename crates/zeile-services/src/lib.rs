@@ -70,12 +70,14 @@ pub use agent::{
 };
 pub use agent_providers::{
     AgentCliInvocation, AgentStreamChunk, ProviderLane, ProviderStatus, RuntimeMode,
-    build_acp_request, build_cli_invocation, discover_providers, parse_acp_line, parse_stream_line,
+    build_acp_request, build_cli_invocation, discover_providers, discover_with_paths,
+    parse_acp_line, parse_stream_line, resolve_agent_binary, validate_agent_binary,
 };
 pub use agent_runner::{AgentRunRequest, AgentStreamEvent};
 pub use agent_threads::{
-    AgentApproval, AgentFileChange, AgentThread, AgentThreadStore, AgentThreadsSnapshot,
-    AgentToolCall, AgentTurn, ThreadStatus, create_thread_worktree, remove_thread_worktree,
+    AgentApproval, AgentFileChange, AgentPreferences, AgentThread, AgentThreadStore,
+    AgentThreadsSnapshot, AgentToolCall, AgentTurn, ThreadStatus, create_thread_worktree,
+    remove_thread_worktree,
 };
 pub use diff_highlight::{
     MAX_HIGHLIGHT_SOURCE_BYTES, MAX_INTRALINE_BYTES, compute_intraline_emphasis,

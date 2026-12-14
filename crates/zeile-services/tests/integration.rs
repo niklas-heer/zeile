@@ -1436,3 +1436,111 @@ printf '%s\n' 'data: {"type":"response.completed","response":{"id":"safe-id"}}' 
     assert!(store.list_threads().unwrap().is_empty());
     assert!(!String::from_utf8_lossy(&std::fs::read(db).unwrap()).contains(KEY));
 }
+
+#[cfg(unix)]
+#[test]
+fn agent_pi_resumes_via_stdin_and_streams_each_text_once() {
+    use zeile_services::{AgentRunRequest, AgentStreamEvent, RuntimeMode};
+    let dir = TempDir::new("agent-pi");
+    let bin = agent_script(
+        &dir,
+        "my pi",
+        r#"
+[ "$*" = "--mode json --print --no-extensions --no-mcp --tools read,grep,find,ls,edit,write --model local/test --session saved-id" ]
+[ "$(cat)" = "@file" ]
+cat <<'JSON'
+{"type":"session","id":"saved-id"}
+{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Hi"}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Hi"}]}}
+{"type":"tool_execution_start","toolName":"write","toolCallId":"a","args":{"path":"src/lib.rs"}}
+{"type":"tool_execution_end","toolName":"write","toolCallId":"a","isError":false}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Done"}]}}
+{"type":"agent_end"}
+{"type":"agent_settled"}
+JSON
+"#,
+    );
+    let mut hub = ServiceHub::new(ServiceHubConfig::new(dir.path()));
+    hub.start_agent_turn(AgentRunRequest {
+        thread_id: "pi".into(),
+        project_path: dir.path().to_owned(),
+        provider_id: "pi".into(),
+        model: "local/test".into(),
+        runtime_mode: RuntimeMode::AutoAcceptEdits,
+        session_id: Some("saved-id".into()),
+        prompt: "@file".into(),
+        binary_override: Some(bin),
+        ..Default::default()
+    })
+    .unwrap();
+    let events = wait_agent_events(&mut hub, |e| e.iter().any(|(_, e)| terminal_event(e)));
+    assert!(
+        matches!(events.last().unwrap().1, AgentStreamEvent::Completed { .. }),
+        "{events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter_map(|(_, e)| if let AgentStreamEvent::Delta(text) = e {
+                Some(text.as_str())
+            } else {
+                None
+            })
+            .collect::<Vec<_>>(),
+        ["Hi", "Done"]
+    );
+    assert!(
+        events
+            .iter()
+            .any(|(_, e)| matches!(e,AgentStreamEvent::FileChanged(f) if f.path=="src/lib.rs"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_opencode_and_custom_adapter_get_distinct_arguments() {
+    use zeile_services::{
+        AgentRunRequest, AgentStreamEvent, discover_with_paths, validate_agent_binary,
+    };
+    let dir = TempDir::new("agent-adapters");
+    for (id, args) in [("opencode", "acp"), ("acp:custom", "")] {
+        let bin = agent_script(
+            &dir,
+            "my-adapter",
+            &format!(
+                "[ \"$*\" = \"{args}\" ]\n{}",
+                r#"
+read -r request
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+read -r request
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"new-session"}}'
+read -r request
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+"#
+            ),
+        );
+        let providers = discover_with_paths(&[(id.to_owned(), bin.clone())].into());
+        assert!(
+            providers
+                .iter()
+                .any(|p| p.id == id && p.available && p.detail == bin.display().to_string())
+        );
+        let mut hub = ServiceHub::new(ServiceHubConfig::new(dir.path()));
+        hub.start_agent_turn(AgentRunRequest {
+            thread_id: "thread".into(),
+            provider_id: id.into(),
+            project_path: dir.path().to_owned(),
+            binary_override: Some(bin),
+            prompt: "Hi".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let events = wait_agent_events(&mut hub, |e| e.iter().any(|(_, e)| terminal_event(e)));
+        assert!(
+            matches!(events.last().unwrap().1, AgentStreamEvent::Completed { .. }),
+            "{events:?}"
+        );
+    }
+    assert!(validate_agent_binary(std::path::Path::new("/bin/sh")).is_err());
+    assert!(validate_agent_binary(std::path::Path::new("./my-adapter")).is_err());
+}

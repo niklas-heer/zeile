@@ -131,7 +131,14 @@ pub fn parse_repot_json(src: &str) -> Vec<PathBuf> {
 /// [`REPOT_TIMEOUT`].
 #[must_use]
 pub fn repot_paths() -> Vec<PathBuf> {
-    let Ok(mut child) = Command::new("repot")
+    let Some(program) = crate::agent_providers::find_program("repot") else {
+        return Vec::new();
+    };
+    let mut command = Command::new(program);
+    if let Some(path) = crate::agent_providers::agent_path() {
+        command.env("PATH", path);
+    }
+    let Ok(mut child) = command
         .args(["list", "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

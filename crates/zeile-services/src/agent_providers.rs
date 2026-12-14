@@ -1,6 +1,7 @@
 //! Official provider launch arguments and protocol decoding. Probes are local
 //! and report configuration availability, without authenticating or querying models.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::path::PathBuf;
 
@@ -121,13 +122,31 @@ const PROVIDERS: &[Provider] = &[
         note: "Uses the installed Gemini CLI and its configured Google authentication.",
     },
     Provider {
-        id: "acp",
-        name: "ACP Harness (Pi / OpenCode)",
+        id: "opencode",
+        name: "OpenCode",
         lane: OpenAcp,
         model: "",
         models: &[],
         auth: "",
-        note: "Runs OpenCode or a configured ACP adapter over stdio. The harness manages its own provider authentication.",
+        note: "OpenCode runs its own ACP server and uses its configured provider.",
+    },
+    Provider {
+        id: "pi",
+        name: "Pi",
+        lane: OfficialCli,
+        model: "",
+        models: &[],
+        auth: "",
+        note: "Uses Pi JSON mode. Sign in with pi /login. Restricted modes disable extensions and MCP.",
+    },
+    Provider {
+        id: "acp",
+        name: "Custom ACP",
+        lane: OpenAcp,
+        model: "",
+        models: &[],
+        auth: "",
+        note: "Connect a local Agent Client Protocol executable over standard input and output.",
     },
     Provider {
         id: "anthropic-api",
@@ -188,16 +207,48 @@ fn provider(id: &str) -> Result<&'static Provider, String> {
 /// Reports local CLI/adapter and credential configuration. Empty model lists
 /// defer model selection to the installed harness.
 pub fn discover_providers() -> Vec<ProviderStatus> {
+    discover_with_paths(&BTreeMap::new())
+}
+
+/// Resolve once at setup time, then save the absolute path. Relative paths
+/// must never change meaning when a thread moves to another project.
+pub fn resolve_agent_binary(input: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(input);
+    let path = if path.is_absolute() {
+        path
+    } else if path.file_name() == Some(std::ffi::OsStr::new(input)) {
+        find_program(input).ok_or("Agent not found. Paste its absolute path instead.")?
+    } else {
+        return Err("Enter a command name or an absolute executable path".into());
+    };
+    validate_agent_binary(&path)?;
+    Ok(path)
+}
+
+/// A user-selected executable must run directly. Never interpret a command line.
+pub fn validate_agent_binary(path: &std::path::Path) -> Result<(), String> {
+    if !path.is_absolute() || !is_executable(path) {
+        return Err("Choose an absolute path to an executable file".into());
+    }
+    if is_shell(path) || path.canonicalize().is_ok_and(|p| is_shell(&p)) {
+        return Err("Choose the agent executable itself, not a shell".into());
+    }
+    Ok(())
+}
+
+/// Discovery never launches a provider or inspects its login files.
+pub fn discover_with_paths(paths: &BTreeMap<String, PathBuf>) -> Vec<ProviderStatus> {
     let curl = find_program("curl").is_some();
-    PROVIDERS
+    let mut result: Vec<_> = PROVIDERS
         .iter()
         .map(|p| {
             let (available, detail) = match p.lane {
-                OfficialCli => match find_program(p.id) {
+                OfficialCli | OpenAcp if paths.contains_key(p.id) => binary_status(&paths[p.id]),
+                OfficialCli | OpenAcp if p.id != "acp" => match find_program(p.id) {
                     Some(bin) => (true, bin.display().to_string()),
                     None => (false, format!("Install {} and add it to PATH", p.name)),
                 },
-                OpenAcp => match acp_command() {
+                OfficialCli | OpenAcp => match configured_acp() {
                     Ok((bin, _)) => (true, bin.display().to_string()),
                     Err(detail) => (false, detail),
                 },
@@ -232,12 +283,79 @@ pub fn discover_providers() -> Vec<ProviderStatus> {
                 compliance_note: p.note.into(),
             }
         })
-        .collect()
+        .collect();
+    for (id, path) in paths {
+        let Some(name) = id.strip_prefix("acp:") else {
+            continue;
+        };
+        let (available, detail) = binary_status(path);
+        result.push(ProviderStatus {
+            id: id.clone(),
+            name: name.to_owned(),
+            lane: OpenAcp,
+            lane_label: OpenAcp.label().into(),
+            available,
+            detail,
+            default_model: String::new(),
+            models: Vec::new(),
+            compliance_note: "Local ACP executable. Uses its own sign-in.".into(),
+        });
+    }
+    result
+}
+
+fn binary_status(path: &std::path::Path) -> (bool, String) {
+    match validate_agent_binary(path) {
+        Ok(()) => (true, redact_api_keys(&path.display().to_string())),
+        Err(e) => (false, e),
+    }
+}
+
+// Finder and graphical launchers often supply only the system PATH. Keep existing
+// absolute entries first, never source shell startup files or walk a workspace.
+fn search_dirs(path: &std::ffi::OsStr, home: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut dirs: Vec<_> = env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .collect();
+    if let Some(home) = home.filter(|p| p.is_absolute()) {
+        for suffix in [
+            ".local/bin",
+            ".opencode/bin",
+            ".bun/bin",
+            ".npm-global/bin",
+            ".volta/bin",
+            ".local/share/mise/shims",
+            ".local/share/pnpm",
+            "Library/pnpm",
+            ".cargo/bin",
+            "bin",
+            ".local/state/omarchy/agent-accounts/bin",
+            ".asdf/shims",
+            ".npm/bin",
+            ".nvm/current/bin",
+            ".yarn/bin",
+        ] {
+            dirs.push(home.join(suffix));
+        }
+    }
+    #[cfg(unix)]
+    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|d| seen.insert(d.clone()));
+    dirs
+}
+
+fn program_dirs() -> Vec<PathBuf> {
+    search_dirs(&env::var_os("PATH").unwrap_or_default(), dirs::home_dir())
+}
+
+pub(crate) fn agent_path() -> Option<std::ffi::OsString> {
+    env::join_paths(program_dirs()).ok()
 }
 
 pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
-    env::split_paths(&env::var_os("PATH")?)
-        .filter(|dir| dir.is_absolute())
+    program_dirs()
+        .into_iter()
         .map(|dir| {
             let exe = dir.join(name);
             if cfg!(windows) && exe.extension().is_none() {
@@ -271,8 +389,19 @@ pub(crate) fn is_executable(path: &std::path::Path) -> bool {
 }
 
 /// ACP commands can be configured as a JSON argv array in ZEILE_ACP_ARGV.
-/// Pi's native RPC speaks a separate protocol, so it needs an ACP adapter.
+/// Keep legacy ACP threads resumable without advertising OpenCode twice.
 pub(crate) fn acp_command() -> Result<(PathBuf, Vec<String>), String> {
+    let configured = configured_acp();
+    if configured.is_err()
+        && env::var_os("ZEILE_ACP_ARGV").is_none()
+        && let Some(bin) = find_program("opencode")
+    {
+        return Ok((bin, vec!["acp".into()]));
+    }
+    configured
+}
+
+fn configured_acp() -> Result<(PathBuf, Vec<String>), String> {
     if let Some(raw) = env::var_os("ZEILE_ACP_ARGV") {
         let args = raw
             .to_str()
@@ -293,16 +422,10 @@ pub(crate) fn acp_command() -> Result<(PathBuf, Vec<String>), String> {
         }
         return Ok((bin, args.to_vec()));
     }
-    if let Some(bin) = find_program("opencode") {
-        return Ok((bin, vec!["acp".into()]));
-    }
     if let Some(bin) = find_program("pi-acp") {
         return Ok((bin, Vec::new()));
     }
-    if find_program("pi").is_some() {
-        return Err("Pi detected. Install pi-acp or set ZEILE_ACP_ARGV for an ACP adapter".into());
-    }
-    Err("Install OpenCode or an ACP adapter, or set ZEILE_ACP_ARGV".into())
+    Err("Choose an ACP binary or set ZEILE_ACP_ARGV".into())
 }
 
 fn is_shell(path: &std::path::Path) -> bool {
@@ -432,6 +555,31 @@ pub fn build_cli_invocation(
                 push(&[session_id]);
             }
             push(&[prompt]);
+        }
+        "pi" => {
+            push(&["--mode", "json", "--print"]);
+            // Pi print mode has no permission dialog. Restrict its tool set instead.
+            if runtime_mode != RuntimeMode::FullAccess {
+                let tools = if runtime_mode == RuntimeMode::AutoAcceptEdits {
+                    "read,grep,find,ls,edit,write"
+                } else {
+                    "read,grep,find,ls"
+                };
+                push(&["--no-extensions", "--no-mcp", "--tools", tools]);
+            }
+            if !model.is_empty() {
+                push(&["--model", model]);
+            }
+            if let Some(id) = session_id {
+                if !id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                {
+                    return Err("Invalid Pi session ID".into());
+                }
+                push(&["--session", id]);
+            }
+            // The runner supplies the prompt on stdin. Pi treats @arguments as files.
         }
         "gemini" => {
             let mode = match runtime_mode {
@@ -608,11 +756,11 @@ fn curl_quote(s: &str) -> String {
 pub struct AgentStreamChunk {
     pub events: Vec<AgentStreamEvent>,
     pub cost_usd: Option<f64>,
-    pub(crate) claude_text_frame: Option<ClaudeTextFrame>,
+    pub(crate) text_frame: Option<TextFrame>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ClaudeTextFrame {
+pub(crate) enum TextFrame {
     Partial(String),
     Final(String),
 }
@@ -652,22 +800,23 @@ pub fn parse_stream_line(provider_id: &str, line: &str) -> Option<AgentStreamChu
         "claude" => {
             parse_claude(&v, &mut chunk);
             let parent = string(&v["parent_tool_use_id"]);
-            chunk.claude_text_frame = match string(&v["type"]) {
+            chunk.text_frame = match string(&v["type"]) {
                 "stream_event" | "content_block_delta" | "content_block_start"
                     if chunk
                         .events
                         .iter()
                         .any(|e| matches!(e, AgentStreamEvent::Delta(_))) =>
                 {
-                    Some(ClaudeTextFrame::Partial(parent.into()))
+                    Some(TextFrame::Partial(parent.into()))
                 }
-                "assistant" => Some(ClaudeTextFrame::Final(parent.into())),
+                "assistant" => Some(TextFrame::Final(parent.into())),
                 _ => None,
             };
         }
         "codex" => parse_codex(&v, &mut chunk),
         "gemini" => parse_gemini(&v, &mut chunk),
-        "acp" => parse_acp_update(&v, &mut chunk),
+        "pi" => parse_pi(&v, &mut chunk),
+        "acp" | "opencode" => parse_acp_update(&v, &mut chunk),
         "anthropic-api" => {
             parse_claude(&v, &mut chunk);
             if v["type"] == "message_stop" {
@@ -897,6 +1046,48 @@ fn parse_codex(v: &Value, chunk: &mut AgentStreamChunk) {
     }
 }
 
+fn parse_pi(v: &Value, chunk: &mut AgentStreamChunk) {
+    let msg = &v["message"];
+    match string(&v["type"]) {
+        "session" => chunk.session(&v["id"]),
+        "message_update" if v["assistantMessageEvent"]["type"] == "text_delta" => {
+            chunk.delta(&v["assistantMessageEvent"]["delta"]);
+            if !chunk.events.is_empty() {
+                chunk.text_frame = Some(TextFrame::Partial(String::new()));
+            }
+        }
+        "message_end" if msg["role"] == "assistant" => {
+            for part in array(&msg["content"]) {
+                if part["type"] == "text" {
+                    chunk.delta(&part["text"]);
+                }
+            }
+            chunk.text_frame = Some(TextFrame::Final(String::new()));
+            if matches!(string(&msg["stopReason"]), "error" | "aborted") {
+                chunk.fail("Pi could not complete the turn. Check the model and run /login in Pi.");
+            }
+        }
+        "tool_execution_start" => {
+            let mut call = tool_use(v, &v["toolCallId"], &v["args"]);
+            call.name = string(&v["toolName"]).into();
+            chunk.tool(call);
+        }
+        "tool_execution_end" => {
+            let mut call = tool_result(v, &v["toolCallId"]);
+            call.name = string(&v["toolName"]).into();
+            call.duration_ms = v["durationMs"].as_u64().unwrap_or_default();
+            if v["isError"] == true {
+                call.status = "failed".into();
+            }
+            chunk.tool(call);
+        }
+        "agent_settled" if v["aborted"] == true => chunk.fail("Pi aborted the turn"),
+        "agent_end" if v["willRetry"] != true => chunk.complete(0),
+        "agent_settled" => chunk.complete(0),
+        _ => {}
+    }
+}
+
 fn parse_gemini(v: &Value, chunk: &mut AgentStreamChunk) {
     match string(&v["type"]) {
         "init" => chunk.session(&v["session_id"]),
@@ -968,6 +1159,66 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn finder_discovery_keeps_absolute_precedence_and_no_workspace_entries() {
+        assert!(resolve_agent_binary("./agent").is_err());
+        assert!(resolve_agent_binary("sh").is_err());
+        assert!(resolve_agent_binary("echo").unwrap().is_absolute());
+        let dirs = search_dirs(
+            std::ffi::OsStr::new("/usr/bin:.:/usr/bin::bin"),
+            Some("/Users/demo".into()),
+        );
+        assert!(dirs.iter().all(|p| p.is_absolute()));
+        assert_eq!(dirs[0], std::path::Path::new("/usr/bin"));
+        for dir in [
+            "/usr/bin",
+            "/opt/homebrew/bin",
+            "/Users/demo/.local/bin",
+            "/Users/demo/.opencode/bin",
+            "/Users/demo/.local/share/mise/shims",
+        ] {
+            assert_eq!(
+                dirs.iter()
+                    .filter(|p| p.as_path() == std::path::Path::new(dir))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn pi_restricts_tools_and_session_arguments() {
+        let args = build_cli_invocation("pi", "", RuntimeMode::ApprovalRequired, None, "hello")
+            .unwrap()
+            .args;
+        assert!(args.contains(&"read,grep,find,ls".to_owned()));
+        assert!(
+            !args
+                .iter()
+                .any(|s| s.contains("bash") || s.contains("write"))
+        );
+        assert!(
+            build_cli_invocation(
+                "pi",
+                "",
+                RuntimeMode::FullAccess,
+                Some("../../session"),
+                "go"
+            )
+            .is_err()
+        );
+        let error = parse_stream_line(
+            "pi",
+            r#"{"type":"message_end","message":{"role":"assistant","stopReason":"error"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            error.events.last(),
+            Some(AgentStreamEvent::Failed(_))
+        ));
+    }
+
+    #[test]
     fn provider_registry_reports_each_auth_lane() {
         let providers = discover_providers();
         let registrations: Vec<_> = providers.iter().map(|p| (p.id.as_str(), p.lane)).collect();
@@ -977,6 +1228,8 @@ mod tests {
                 ("claude", OfficialCli),
                 ("codex", OfficialCli),
                 ("gemini", OfficialCli),
+                ("opencode", OpenAcp),
+                ("pi", OfficialCli),
                 ("acp", OpenAcp),
                 ("anthropic-api", OfficialApiByok),
                 ("openai-api", OfficialApiByok),
@@ -993,6 +1246,8 @@ mod tests {
             [
                 "Official CLI",
                 "Official CLI",
+                "Official CLI",
+                "Open ACP",
                 "Official CLI",
                 "Open ACP",
                 "Official API (BYOK)",

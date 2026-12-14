@@ -1096,7 +1096,7 @@ pub(crate) fn ai_providers_check(
         return (
             Level::Info,
             format!(
-                "0 of {} ready · install an official agent CLI, an ACP adapter, or Ollama, or set a provider API key",
+                "0 of {} detected · install an official agent CLI, an ACP adapter, or Ollama, or set a provider API key",
                 providers.len()
             ),
         );
@@ -1104,7 +1104,7 @@ pub(crate) fn ai_providers_check(
     (
         Level::Ok,
         format!(
-            "{} of {} ready: {}",
+            "{} of {} detected: {}",
             ready.len(),
             providers.len(),
             ready.join(", ")
@@ -1205,7 +1205,15 @@ fn doctor(env: &CliEnv, _a: &Args) -> Report {
     ));
 
     let providers = if env.system {
-        zeile_services::discover_providers()
+        let prefs = env
+            .stats_path
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(|dir| {
+                zeile_services::AgentThreadStore::read_preferences(&dir.join("threads.db")).ok()
+            })
+            .unwrap_or_default();
+        zeile_services::discover_with_paths(&prefs.paths)
     } else {
         Vec::new()
     };

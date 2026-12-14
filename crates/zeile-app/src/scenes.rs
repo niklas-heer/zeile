@@ -69,6 +69,7 @@ pub const SCENES: &[&str] = &[
     "syntax",
     "environments",
     "split_app",
+    "providers",
 ];
 
 /// The manifest beside the sample parser: a second tab in the code scenes.
@@ -414,6 +415,10 @@ pub fn apply(c: &mut Controller, name: &str) {
         "graph" => graph(c),
         "zen" => zen(c),
         "agent" => agent(c),
+        "providers" => {
+            agent(c);
+            c.agent_command(zeile_ui_rune::AgentStudioCmd::ToggleProviders);
+        }
         "terminal" => terminal(c),
         "wrapped" => wrapped(c, &WrappedSource::from_env()),
         "start" => start(c),
@@ -1732,7 +1737,7 @@ fn agent(c: &mut Controller) {
     c.ws.clear_status();
 }
 
-/// The nine terms-of-service-safe providers as a scene shows them: no PATH or
+/// The available provider types as a scene shows them: no PATH or
 /// environment is read, so every snapshot is the same.
 pub(crate) fn demo_providers() -> Vec<ProviderStatus> {
     use ProviderLane::{Local, OfficialApiByok, OfficialCli, OpenAcp};
@@ -1765,11 +1770,29 @@ pub(crate) fn demo_providers() -> Vec<ProviderStatus> {
             &[][..],
         ),
         (
-            "acp",
-            "ACP Harness (Pi / OpenCode)",
+            "opencode",
+            "OpenCode",
             OpenAcp,
             true,
             "/usr/local/bin/opencode",
+            "",
+            &[][..],
+        ),
+        (
+            "pi",
+            "Pi",
+            OfficialCli,
+            true,
+            "/usr/local/bin/pi",
+            "",
+            &[][..],
+        ),
+        (
+            "acp",
+            "Custom ACP",
+            OpenAcp,
+            false,
+            "Choose an ACP executable",
             "",
             &[][..],
         ),
@@ -2004,7 +2027,7 @@ pub(crate) fn seed_agent_threads(c: &mut Controller) {
         "th-vtables",
         sibling("morrow"),
         "Lower trait objects to vtables",
-        "acp",
+        "opencode",
         "",
         ThreadStatus::Working,
         2,

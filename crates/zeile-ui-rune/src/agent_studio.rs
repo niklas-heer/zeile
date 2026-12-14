@@ -219,9 +219,31 @@ pub struct AgentComposer {
     pub worktree: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentField {
+    Search,
+    /// Empty id adds a standalone ACP executable.
+    Executable(String),
+    Model,
+    Project,
+}
+
 /// The Agent Studio as the host shows it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgentStudioView {
+    pub recent_first: bool,
+    pub settled: bool,
+    pub settled_count: usize,
+    pub active_count: usize,
+    pub collapsed: Vec<String>,
+    pub hide_repot: bool,
+    pub repot_count: usize,
+    pub overrides: Vec<String>,
+    pub field: Option<AgentField>,
+    pub input: String,
+    pub query: String,
+    pub notice: String,
+    pub draft_path: String,
     pub projects: Vec<AgentProjectGroup>,
     pub thread: Option<AgentThreadDetail>,
     pub providers: Vec<AgentProviderView>,
@@ -618,6 +640,17 @@ impl AgentStudioView {
 /// Actions in the Agent Studio.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentStudioCmd {
+    GroupByProject(bool),
+    ShowSettled(bool),
+    Settle(String),
+    ToggleProject(String),
+    RefreshProviders,
+    ToggleRepot,
+    BeginField(AgentField),
+    EditField(String),
+    SubmitField,
+    CancelField,
+    ResetPath(String),
     SelectThread(String),
     /// A new thread in the active project.
     NewThread,
@@ -675,12 +708,36 @@ pub fn agent_key(v: &AgentStudioView, key: KeyInput) -> Option<UiCommand> {
     if let Some(c) = &v.compare {
         return compare_key(c, key);
     }
+    if v.field.is_some() {
+        let mut input = v.input.clone();
+        return match key.key {
+            LogicalKey::Escape => agent(AgentStudioCmd::CancelField),
+            LogicalKey::Enter => agent(AgentStudioCmd::SubmitField),
+            LogicalKey::Backspace => {
+                input.pop();
+                agent(AgentStudioCmd::EditField(input))
+            }
+            LogicalKey::Char('u' | 'U') if key.ctrl => {
+                agent(AgentStudioCmd::EditField(String::new()))
+            }
+            _ if key.ctrl || key.super_key || key.alt => None,
+            _ => key
+                .printable_char()
+                .and_then(|ch| agent(AgentStudioCmd::EditField(format!("{input}{ch}")))),
+        };
+    }
     let menus = v.provider_menu || v.model_menu;
     if key.alt && !key.ctrl && !key.super_key {
         return match key.key {
+            LogicalKey::Char('m' | 'w' | 'a' | 'd' | 's') if v.settled || v.show_providers => None,
             LogicalKey::Up | LogicalKey::Char('k') => agent(AgentStudioCmd::MoveThread(-1)),
             LogicalKey::Down | LogicalKey::Char('j') => agent(AgentStudioCmd::MoveThread(1)),
             LogicalKey::Char('n') => agent(AgentStudioCmd::NewThread),
+            LogicalKey::Char('/') => agent(AgentStudioCmd::BeginField(AgentField::Search)),
+            LogicalKey::Char('x') if !v.show_providers => v
+                .thread
+                .as_ref()
+                .and_then(|t| agent(AgentStudioCmd::Settle(t.id.clone()))),
             LogicalKey::Char('m') => agent(AgentStudioCmd::CycleRuntimeMode),
             LogicalKey::Char('w') => agent(AgentStudioCmd::ToggleWorktree),
             LogicalKey::Char('p') => agent(AgentStudioCmd::ToggleProviders),
@@ -693,6 +750,9 @@ pub fn agent_key(v: &AgentStudioView, key: KeyInput) -> Option<UiCommand> {
             LogicalKey::Char('d') if pending(v) => agent(AgentStudioCmd::Deny),
             _ => None,
         };
+    }
+    if (v.show_providers || v.settled) && key.key != LogicalKey::Escape {
+        return None;
     }
     let text = &v.composer.text;
     if (key.ctrl || key.super_key) && key.key == LogicalKey::Enter {
@@ -767,6 +827,12 @@ pub fn agent_text(v: &AgentStudioView, committed: &str) -> Option<UiCommand> {
     if committed.is_empty() || v.compare.is_some() {
         return None;
     }
+    if v.field.is_some() {
+        return agent(AgentStudioCmd::EditField(format!("{}{committed}", v.input)));
+    }
+    if v.show_providers || v.settled {
+        return None;
+    }
     agent(AgentStudioCmd::ComposerEdit(format!(
         "{}{committed}",
         v.composer.text
@@ -799,6 +865,7 @@ pub(crate) fn agent_studio(t: &Theme, v: &AgentStudioView) -> El {
         .fill(t.bg)
         .transition(Transition::opacity())
         .child(top_strip(t, v))
+        .child(studio_input(t, v))
         .child(
             row()
                 .key("agent-body")
@@ -809,6 +876,80 @@ pub(crate) fn agent_studio(t: &Theme, v: &AgentStudioView) -> El {
                 .child(hairline_v(t, "agent-split"))
                 .child(main),
         )
+}
+
+fn studio_input(t: &Theme, v: &AgentStudioView) -> El {
+    use AgentStudioCmd::*;
+    let mut bar = col().w_full().shrink_by(0.0).fill(t.chrome);
+    if let Some(field) = &v.field {
+        let (hint, submit) = match field {
+            AgentField::Search => ("Find a project, thread, branch or agent", "Filter"),
+            AgentField::Model => ("Model ID, or leave empty for the default", "Use model"),
+            AgentField::Project => ("Full path to a project folder", "New thread"),
+            AgentField::Executable(id) if id.is_empty() => (
+                "Trusted ACP executable name or full path, without arguments",
+                "Add ACP",
+            ),
+            AgentField::Executable(_) => (
+                "Agent executable name or full path, without arguments",
+                "Save path",
+            ),
+        };
+        bar = bar.child(
+            row()
+                .w_full()
+                .px(14.0)
+                .py(8.0)
+                .center_y()
+                .gap(8.0)
+                .child(
+                    row()
+                        .key("agent-field")
+                        .label(hint)
+                        .role("textbox")
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .h(30.0)
+                        .px(10.0)
+                        .center_y()
+                        .radius(6.0)
+                        .border(1.0, t.accent)
+                        .fill(t.bg)
+                        .child(if v.input.is_empty() {
+                            small(hint, t.muted).truncate()
+                        } else {
+                            mono(format!("{}▏", v.input), t.text).truncate()
+                        }),
+                )
+                .child(button_pill(
+                    t,
+                    "agent-field-submit",
+                    None,
+                    submit.into(),
+                    "Enter to confirm",
+                    true,
+                    SubmitField,
+                ))
+                .child(button_pill(
+                    t,
+                    "agent-field-cancel",
+                    None,
+                    "Cancel".into(),
+                    "Escape to cancel",
+                    false,
+                    CancelField,
+                )),
+        );
+    }
+    if !v.notice.is_empty() {
+        bar = bar.child(
+            small(v.notice.clone(), t.warning)
+                .px(14.0)
+                .py(6.0)
+                .truncate(),
+        );
+    }
+    bar
 }
 
 fn hairline_v(t: &Theme, key: &str) -> El {
@@ -961,13 +1102,17 @@ fn top_strip(t: &Theme, v: &AgentStudioView) -> El {
                 .color(t.text)
                 .nowrap(),
         )
-        .child(small(
-            format!(
-                "{threads} thread{} · {working} working",
-                if threads == 1 { "" } else { "s" }
-            ),
-            t.dim,
-        ));
+        .child(
+            small(
+                format!(
+                    "{threads} thread{} · {working} working",
+                    if threads == 1 { "" } else { "s" }
+                ),
+                t.dim,
+            )
+            .min_w(0.0)
+            .truncate(),
+        );
     let tabs = row()
         .key("agent-tabs")
         .gap(1.0)
@@ -1105,21 +1250,105 @@ fn rail(t: &Theme, v: &AgentStudioView) -> El {
     ));
     if v.projects.is_empty() {
         list = list.child(
-            text("No projects yet")
-                .key("agent-rail-empty")
-                .font(TextStyle::new(11.5, 450.0))
-                .color(t.dim)
-                .py(10.0),
+            text(if v.settled {
+                "No settled threads"
+            } else {
+                "No matching projects or threads"
+            })
+            .key("agent-rail-empty")
+            .font(TextStyle::new(11.5, 450.0))
+            .color(t.dim)
+            .py(10.0),
         );
     }
     for (i, p) in v.projects.iter().enumerate() {
-        list = list.child(project_header(t, i, p));
+        if !v.recent_first || p.threads.is_empty() {
+            list = list.child(project_header(t, i, p, v.collapsed.contains(&p.path)));
+        }
         for r in &p.threads {
             list = list.child(thread_row(t, r, v.compare.as_ref()));
         }
     }
+    use AgentStudioCmd::*;
+    let mut filters = col()
+        .px(8.0)
+        .pt(10.0)
+        .gap(7.0)
+        .shrink_by(0.0)
+        .child(
+            row()
+                .gap(5.0)
+                .child(button_pill(
+                    t,
+                    "agent-group-projects",
+                    Some("folder"),
+                    "Projects".into(),
+                    "Group by project",
+                    !v.recent_first,
+                    GroupByProject(true),
+                ))
+                .child(button_pill(
+                    t,
+                    "agent-group-recent",
+                    None,
+                    "Recent".into(),
+                    "All projects by latest activity",
+                    v.recent_first,
+                    GroupByProject(false),
+                )),
+        )
+        .child(
+            row()
+                .gap(5.0)
+                .child(button_pill(
+                    t,
+                    "agent-active",
+                    None,
+                    format!("Active  {}", v.active_count),
+                    "Show active threads",
+                    !v.settled,
+                    ShowSettled(false),
+                ))
+                .child(button_pill(
+                    t,
+                    "agent-settled",
+                    Some("check"),
+                    format!("Settled  {}", v.settled_count),
+                    "View completed threads",
+                    v.settled,
+                    ShowSettled(true),
+                )),
+        );
+    if v.compare.is_none() {
+        let mut search = row().gap(4.0).center_y().child(button_pill(
+            t,
+            "agent-search",
+            Some("search"),
+            if v.query.is_empty() {
+                "Find project or thread".into()
+            } else {
+                v.query.chars().take(17).collect()
+            },
+            "Search all projects and threads (Alt+/)",
+            v.field == Some(AgentField::Search),
+            BeginField(AgentField::Search),
+        ));
+        if !v.query.is_empty() {
+            search = search.child(button_pill(
+                t,
+                "agent-search-clear",
+                Some("x"),
+                String::new(),
+                "Clear filter",
+                false,
+                CancelField,
+            ));
+        }
+        filters = filters.child(search);
+    }
     col()
         .key("agent-rail")
+        .child(filters)
         .w(RAIL_W)
         .h_full()
         .shrink_by(0.0)
@@ -1136,7 +1365,7 @@ fn rail(t: &Theme, v: &AgentStudioView) -> El {
         )
 }
 
-fn project_header(t: &Theme, i: usize, p: &AgentProjectGroup) -> El {
+fn project_header(t: &Theme, i: usize, p: &AgentProjectGroup, collapsed: bool) -> El {
     let path = p.path.clone();
     row()
         .key(format!("agent-project-{i}"))
@@ -1148,18 +1377,41 @@ fn project_header(t: &Theme, i: usize, p: &AgentProjectGroup) -> El {
         .gap(6.0)
         .center_y()
         .help(p.path.clone())
-        .child(icons::glyph(
-            "folder",
-            12.0,
-            if p.active { t.accent } else { t.dim },
-        ))
         .child(
-            text(p.name.to_uppercase())
-                .font(TextStyle::new(10.5, 700.0))
-                .color(if p.active { t.muted } else { t.dim })
+            row()
                 .grow(1.0)
                 .min_w(0.0)
-                .truncate(),
+                .center_y()
+                .gap(5.0)
+                .h(20.0)
+                .key(format!("agent-project-{i}-toggle"))
+                .label(format!("Toggle {}", p.name))
+                .on_press({
+                    let path = path.clone();
+                    move |s: &mut UiState| {
+                        s.host
+                            .command(UiCommand::Agent(AgentStudioCmd::ToggleProject(
+                                path.clone(),
+                            )))
+                    }
+                })
+                .child(icons::glyph(
+                    if collapsed {
+                        "chevron-right"
+                    } else {
+                        "chevron-down"
+                    },
+                    11.0,
+                    t.dim,
+                ))
+                .child(
+                    text(p.name.clone())
+                        .font(TextStyle::new(12.0, 650.0))
+                        .color(if p.active { t.accent } else { t.muted })
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                ),
         )
         .child(motion::quick(
             el().key(format!("agent-project-{i}-new"))
@@ -1219,6 +1471,8 @@ fn thread_row(t: &Theme, r: &AgentThreadRow, compare: Option<&AgentCompareView>)
             .border(1.0, t.hairline_strong)
             .child(
                 text(r.provider.clone())
+                    .max_w(122.0)
+                    .truncate()
                     .font(TextStyle::new(9.5, 650.0))
                     .color(t.muted)
                     .nowrap(),
@@ -1304,18 +1558,49 @@ fn conversation(t: &Theme, v: &AgentStudioView) -> El {
         .min_h(0.0);
     match &v.thread {
         Some(th) => {
-            main = main.child(thread_header(t, th)).child(turn_stream(t, th));
+            main = main
+                .child(thread_header(t, th, v.settled))
+                .child(turn_stream(t, th));
             if let Some(a) = &th.pending_approval {
                 main = main.child(approval_card(t, a));
             }
         }
-        None => main = main.child(empty_state(t)),
+        None => main = main.child(empty_state(t, v)),
     }
-    main = main.child(composer(t, v));
+    if !v.settled {
+        if v.thread.is_none() {
+            main = main.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .px(18.0)
+                    .py(6.0)
+                    .center_y()
+                    .gap(8.0)
+                    .child(button_pill(
+                        t,
+                        "agent-choose-project",
+                        Some("folder"),
+                        "Project".into(),
+                        "Enter a different project path",
+                        false,
+                        AgentStudioCmd::BeginField(AgentField::Project),
+                    ))
+                    .child(
+                        mono(v.draft_path.clone(), t.muted)
+                            .key("agent-draft-path")
+                            .help(v.draft_path.clone())
+                            .min_w(0.0)
+                            .truncate(),
+                    ),
+            );
+        }
+        main = main.child(composer(t, v));
+    }
     main
 }
 
-fn thread_header(t: &Theme, th: &AgentThreadDetail) -> El {
+fn thread_header(t: &Theme, th: &AgentThreadDetail, settled: bool) -> El {
     let branch = if th.branch.is_empty() {
         th.project.clone()
     } else {
@@ -1324,7 +1609,9 @@ fn thread_header(t: &Theme, th: &AgentThreadDetail) -> El {
     row()
         .key("agent-header")
         .w_full()
-        .h(44.0)
+        .flex_wrap()
+        .min_h(44.0)
+        .py(8.0)
         .shrink_by(0.0)
         .px(18.0)
         .gap(10.0)
@@ -1372,29 +1659,80 @@ fn thread_header(t: &Theme, th: &AgentThreadDetail) -> El {
             t.muted,
         ))
         .child(compliance_badge(t, "agent-compliance", &th.compliance))
+        .child(
+            if matches!(
+                th.state,
+                AgentThreadState::Working | AgentThreadState::Approval
+            ) {
+                el()
+            } else {
+                button_pill(
+                    t,
+                    "agent-settle",
+                    Some("check"),
+                    if settled { "Reopen" } else { "Settle" }.into(),
+                    "Move between active and settled without deleting history (Alt+X)",
+                    settled,
+                    AgentStudioCmd::Settle(th.id.clone()),
+                )
+            },
+        )
 }
 
-fn empty_state(t: &Theme) -> El {
+fn empty_state(t: &Theme, v: &AgentStudioView) -> El {
+    use AgentStudioCmd::*;
+    let (heading, copy, button, action) = if v.settled {
+        (
+            "No settled threads",
+            "Settle a finished conversation to keep it here with its history and worktree.",
+            "Back to active",
+            ShowSettled(false),
+        )
+    } else if !v.providers.iter().any(|p| p.available) {
+        (
+            "Connect a coding agent",
+            "Choose an installed CLI or adapter. You can also use an API key or a local model.",
+            "Set up providers",
+            ToggleProviders,
+        )
+    } else {
+        (
+            "Start a thread",
+            "Describe a task below or choose another project. The editor stays in your current workspace.",
+            "Find a project",
+            BeginField(AgentField::Search),
+        )
+    };
     col()
         .key("agent-empty")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(8.0)
+        .gap(10.0)
         .center()
+        .px(16.0)
         .child(icons::glyph("bot", 28.0, t.dim))
         .child(
-            text("Start a thread")
-                .font(TextStyle::new(15.0, 650.0))
+            text(heading)
+                .font(TextStyle::new(16.0, 650.0))
                 .color(t.text),
         )
         .child(
-            text("Describe the task below. Agents run through official CLIs, open ACP, your own API keys, or local models.")
-                .font(TextStyle::new(12.0, 450.0))
+            text(copy)
+                .font(TextStyle::new(12.5, 450.0))
                 .color(t.muted)
-                .max_w(460.0)
+                .max_w(440.0)
                 .wrap(),
         )
+        .child(button_pill(
+            t,
+            "agent-empty-action",
+            None,
+            button.into(),
+            button,
+            true,
+            action,
+        ))
 }
 
 fn turn_stream(t: &Theme, th: &AgentThreadDetail) -> El {
@@ -1766,6 +2104,7 @@ fn composer(t: &Theme, v: &AgentStudioView) -> El {
     };
     let controls = row()
         .key("agent-composer-controls")
+        .flex_wrap()
         .w_full()
         .min_w(0.0)
         .px(8.0)
@@ -1777,7 +2116,7 @@ fn composer(t: &Theme, v: &AgentStudioView) -> El {
             "agent-provider-pill",
             Some("bot"),
             provider_label,
-            "Provider",
+            "Choose a provider. Switching starts a new thread",
             v.provider_menu,
             AgentStudioCmd::ToggleProviderMenu,
         ))
@@ -1790,7 +2129,11 @@ fn composer(t: &Theme, v: &AgentStudioView) -> El {
             } else {
                 c.model.clone()
             },
-            "Model",
+            if v.thread.is_none() {
+                "Default model for new threads with this provider"
+            } else {
+                "Model for this thread"
+            },
             v.model_menu,
             AgentStudioCmd::ToggleModelMenu,
         ))
@@ -1802,7 +2145,11 @@ fn composer(t: &Theme, v: &AgentStudioView) -> El {
                 AgentRuntimeMode::AutoEdit => "pencil",
                 AgentRuntimeMode::Full => "sparkles",
             }),
-            c.runtime.label().to_owned(),
+            if c.provider_id == "pi" && c.runtime == AgentRuntimeMode::Approval {
+                "Read only".into()
+            } else {
+                c.runtime.label().to_owned()
+            },
             "Runtime mode (Tab)",
             c.runtime == AgentRuntimeMode::Full,
             AgentStudioCmd::CycleRuntimeMode,
@@ -1898,12 +2245,14 @@ fn menu_item(
 fn provider_menu(t: &Theme, v: &AgentStudioView) -> El {
     let mut m = col()
         .key("agent-provider-menu")
+        .max_h(245.0)
+        .scroll(ScrollSpec::default())
         .w_full()
         .px(6.0)
         .pb(6.0)
         .gap(1.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline);
-    for p in &v.providers {
+    for p in ordered_providers(v) {
         m = m.child(menu_item(
             t,
             format!("agent-provider-{}", p.id),
@@ -1925,6 +2274,15 @@ fn model_menu(t: &Theme, v: &AgentStudioView) -> El {
         .pb(6.0)
         .gap(1.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline);
+    m = m.child(menu_item(
+        t,
+        "agent-custom-model".into(),
+        "Enter model ID…".into(),
+        "Leave empty to use the provider default".into(),
+        false,
+        true,
+        AgentStudioCmd::BeginField(AgentField::Model),
+    ));
     let models = v
         .provider(&v.composer.provider_id)
         .map(|p| p.models.clone())
@@ -2431,32 +2789,155 @@ fn files_table(t: &Theme, c: &AgentCompareView) -> El {
 
 // ----- providers tab ---------------------------------------------------------------------
 
+fn ordered_providers(v: &AgentStudioView) -> impl Iterator<Item = &AgentProviderView> {
+    v.providers
+        .iter()
+        .filter(|p| p.available)
+        .chain(v.providers.iter().filter(|p| !p.available))
+}
+
 fn providers_tab(t: &Theme, v: &AgentStudioView) -> El {
+    use AgentStudioCmd::*;
     let ready = v.providers.iter().filter(|p| p.available).count();
-    let mut list = col()
+    let intro = format!(
+        "{ready} of {} detected. Sign in through each CLI before use. Switching agents starts a new thread in the same project.",
+        v.providers.len()
+    );
+    let project_hint = match (v.hide_repot, v.repot_count) {
+        (true, _) => "Current and recent projects only".to_owned(),
+        (false, 0) => "No extra projects yet. Check repot list --json and rescan.".to_owned(),
+        (false, n) => format!("{n} additional projects · Choose Find project or thread to browse"),
+    };
+    let actions = row()
+        .flex_wrap()
         .w_full()
-        .max_w(860.0)
-        .min_w(0.0)
-        .px(24.0)
-        .py(18.0)
-        .gap(8.0)
+        .center_y()
+        .gap(7.0)
         .child(
             text("Providers")
-                .font(TextStyle::new(15.0, 700.0))
+                .font(TextStyle::new(17.0, 700.0))
                 .color(t.text),
         )
+        .child(el().grow(1.0))
+        .child(button_pill(
+            t,
+            "agent-rescan",
+            None,
+            "Rescan".into(),
+            "Check installed agents and projects again",
+            false,
+            RefreshProviders,
+        ))
+        .child(button_pill(
+            t,
+            "agent-add-acp",
+            Some("plus"),
+            "Add ACP".into(),
+            "Add a trusted adapter that speaks ACP over standard input",
+            true,
+            BeginField(AgentField::Executable(String::new())),
+        ));
+    let projects = row()
+        .w_full()
+        .flex_wrap()
+        .gap(8.0)
+        .center_y()
+        .child(button_pill(
+            t,
+            "agent-repot",
+            Some("folder"),
+            if v.hide_repot {
+                "Enable repot"
+            } else {
+                "repot on"
+            }
+            .into(),
+            "Include projects from repot list --json",
+            !v.hide_repot,
+            ToggleRepot,
+        ))
+        .child(small(project_hint, t.muted).min_w(0.0).truncate());
+    let mut list = col()
+        .w_full()
+        .max_w(880.0)
+        .min_w(0.0)
+        .px(20.0)
+        .py(16.0)
+        .gap(8.0)
+        .child(actions)
         .child(
-            text(format!(
-                "{ready} of {} ready. Zeile only drives agents through official CLIs, open ACP adapters, your own API keys, or local models. It never reuses a subscription session outside its own app.",
-                v.providers.len()
-            ))
-            .key("agent-providers-summary")
-            .font(TextStyle::new(12.0, 450.0))
-            .color(t.muted)
-            .min_w(0.0)
-            .wrap(),
-        );
-    for p in &v.providers {
+            text(intro)
+                .key("agent-providers-summary")
+                .font(TextStyle::new(12.0, 450.0))
+                .color(t.muted)
+                .wrap(),
+        )
+        .child(projects);
+    let mut section = None;
+    for p in ordered_providers(v) {
+        if section != Some(p.available) {
+            section = Some(p.available);
+            list = list.child(
+                small(
+                    if p.available {
+                        "DETECTED"
+                    } else {
+                        "SETUP NEEDED"
+                    },
+                    t.dim,
+                )
+                .pt(8.0),
+            );
+        }
+        let mut actions = row().gap(5.0).center_y().flex_wrap();
+        if v.overrides.contains(&p.id) {
+            actions = actions.child(button_pill(
+                t,
+                &format!("agent-reset-{}", p.id),
+                None,
+                if p.id.starts_with("acp:") {
+                    "Remove"
+                } else {
+                    "Reset"
+                }
+                .into(),
+                "Remove saved path",
+                false,
+                ResetPath(p.id.clone()),
+            ));
+        }
+        if matches!(p.compliance.as_str(), "Open ACP" | "Official CLI") {
+            actions = actions.child(button_pill(
+                t,
+                &format!("agent-path-{}", p.id),
+                None,
+                "Set path".into(),
+                "Choose the exact executable",
+                false,
+                BeginField(AgentField::Executable(p.id.clone())),
+            ));
+        }
+        if p.available {
+            actions = actions.child(button_pill(
+                t,
+                &format!("agent-use-{}", p.id),
+                None,
+                if p.id == v.composer.provider_id {
+                    "Selected"
+                } else {
+                    "Use"
+                }
+                .into(),
+                "Use this provider for new threads",
+                p.id == v.composer.provider_id,
+                SelectProvider(p.id.clone()),
+            ));
+        }
+        let detail = match p.id.as_str() {
+            "pi" => format!("{} · Run /login in Pi · Read only by default", p.detail),
+            "opencode" => format!("{} · opencode auth login · ACP", p.detail),
+            _ => p.detail.clone(),
+        };
         list = list.child(
             row()
                 .key(format!("agent-provider-row-{}", p.id))
@@ -2464,9 +2945,9 @@ fn providers_tab(t: &Theme, v: &AgentStudioView) -> El {
                 .min_w(0.0)
                 .px(12.0)
                 .py(9.0)
-                .gap(10.0)
-                .radius(8.0)
+                .gap(9.0)
                 .center_y()
+                .radius(8.0)
                 .fill(t.raised)
                 .border(1.0, t.hairline)
                 .child(
@@ -2476,26 +2957,31 @@ fn providers_tab(t: &Theme, v: &AgentStudioView) -> El {
                         .fill(if p.available { t.success } else { t.dim }),
                 )
                 .child(
-                    text(p.name.clone())
-                        .font(TextStyle::new(12.5, 650.0))
-                        .color(t.text)
-                        .w(150.0)
-                        .shrink_by(0.0)
-                        .truncate(),
-                )
-                .child(compliance_badge(
-                    t,
-                    &format!("agent-provider-row-{}-lane", p.id),
-                    &p.compliance,
-                ))
-                .child(
-                    text(p.detail.clone())
-                        .font(TextStyle::new(11.5, 450.0).mono())
-                        .color(if p.available { t.muted } else { t.warning })
+                    col()
                         .grow(1.0)
                         .min_w(0.0)
-                        .truncate(),
-                ),
+                        .gap(3.0)
+                        .child(
+                            row()
+                                .center_y()
+                                .gap(8.0)
+                                .min_w(0.0)
+                                .child(
+                                    text(p.name.clone())
+                                        .font(TextStyle::new(13.0, 650.0))
+                                        .color(t.text)
+                                        .min_w(0.0)
+                                        .truncate(),
+                                )
+                                .child(compliance_badge(
+                                    t,
+                                    &format!("agent-provider-row-{}-lane", p.id),
+                                    &p.compliance,
+                                )),
+                        )
+                        .child(small(detail.clone(), t.muted).help(detail).truncate()),
+                )
+                .child(actions),
         );
     }
     col()

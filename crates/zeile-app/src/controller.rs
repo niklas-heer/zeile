@@ -439,11 +439,7 @@ impl Controller {
             opts.agent_threads_path
                 .as_deref()
                 .and_then(AgentStudio::open_store),
-            if opts.system {
-                zeile_services::discover_providers()
-            } else {
-                Vec::new()
-            },
+            opts.system,
         );
         let mut studio = Studio::new(opts.stats_path.as_deref());
         if opts.system {

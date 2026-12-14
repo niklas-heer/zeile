@@ -3389,7 +3389,7 @@ fn the_shell_scenes_show_what_they_promise() {
     let mut c = Controller::new(ControllerOptions::isolated(&dir));
     assert_eq!(
         crate::scenes::SCENES.len(),
-        38,
+        39,
         "all headless scenes including the programmable editor examples"
     );
 
@@ -6115,9 +6115,9 @@ mod wave2_v060 {
     #[test]
     fn official_api_byok_projects_to_the_protocol_lane() {
         let providers = crate::scenes::demo_providers();
-        assert_eq!(providers.len(), 9);
+        assert_eq!(providers.len(), 11);
         let payload = crate::agents::providers_payload(&providers);
-        assert_eq!(payload.len(), 9, "every TOS-safe provider is listed");
+        assert_eq!(payload.len(), 11, "every TOS-safe provider is listed");
         let api = payload.iter().find(|p| p.id == "anthropic-api").unwrap();
         assert_eq!(api.lane, "Official API");
         assert!(api.detail.contains("BYOK"), "{}", api.detail);
@@ -6275,7 +6275,7 @@ mod wave2_v060 {
         let (level, detail) = ai_providers_check(&providers, true);
         assert_eq!(level, Level::Ok);
         assert!(
-            detail.starts_with("5 of 9 ready: Claude Code, Codex CLI"),
+            detail.starts_with("6 of 11 detected: Claude Code, Codex CLI"),
             "{detail}"
         );
         assert!(
@@ -6283,9 +6283,9 @@ mod wave2_v060 {
             "never key names or values: {detail}"
         );
         let json = ai_providers_json(&providers);
-        assert_eq!(json.as_array().unwrap().len(), 9);
-        assert_eq!(json[4]["lane"], "Official API");
-        assert!(json[4].get("detail").is_none(), "details are not exported");
+        assert_eq!(json.as_array().unwrap().len(), 11);
+        assert_eq!(json[6]["lane"], "Official API");
+        assert!(json[6].get("detail").is_none(), "details are not exported");
 
         let none: Vec<ProviderStatus> = providers
             .into_iter()
@@ -6320,7 +6320,7 @@ mod wave2_v060 {
         let mut c = Controller::new(ControllerOptions::isolated(&dir));
         c.apply_scene("agent");
         let v = c.agent_studio().expect("the agent scene opens the studio");
-        assert_eq!(v.providers.len(), 9);
+        assert_eq!(v.providers.len(), 11);
         assert!(v.projects.len() >= 3, "{:?}", v.projects.len());
         let t = v.thread.as_ref().unwrap();
         assert_eq!(t.state, AgentThreadState::Approval);

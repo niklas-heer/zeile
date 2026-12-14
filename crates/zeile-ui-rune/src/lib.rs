@@ -36,7 +36,7 @@ mod view;
 
 pub use agent_studio::{
     AgentApprovalView, AgentCompareChange, AgentCompareFile, AgentCompareSide, AgentCompareView,
-    AgentComposer, AgentFilePill, AgentProjectGroup, AgentProviderView, AgentRole,
+    AgentComposer, AgentField, AgentFilePill, AgentProjectGroup, AgentProviderView, AgentRole,
     AgentRuntimeMode, AgentStudioCmd, AgentStudioView, AgentThreadDetail, AgentThreadRow,
     AgentThreadState, AgentToolCallView, AgentTurnView, agent_key, agent_text,
 };
@@ -413,6 +413,27 @@ fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         if s.host.agent_studio().is_some() {
             for k in keys {
+                if (k.ctrl || k.super_key)
+                    && matches!(k.key, zeile_core::LogicalKey::Char('v' | 'V'))
+                {
+                    let target = |v: &AgentStudioView| {
+                        (
+                            v.field.clone(),
+                            v.thread.as_ref().map(|t| t.id.clone()),
+                            v.draft_path.clone(),
+                        )
+                    };
+                    let original = s.host.agent_studio().map(target);
+                    tx.read_clipboard(move |s: &mut UiState, content, _| {
+                        if let Some(v) = s.host.agent_studio()
+                            && Some(target(v)) == original
+                            && let Some(cmd) = agent_text(v, content.text())
+                        {
+                            s.host.command(cmd);
+                        }
+                    });
+                    continue;
+                }
                 let routed = s.host.agent_studio().and_then(|v| agent_key(v, k));
                 match routed {
                     Some(cmd) => s.host.command(cmd),

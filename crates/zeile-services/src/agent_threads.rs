@@ -64,6 +64,17 @@ pub struct AgentTurn {
     pub error: Option<String>,
 }
 
+/// Local preferences only. Executable choices never come from the project.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentPreferences {
+    pub paths: std::collections::BTreeMap<String, PathBuf>,
+    pub recent_first: bool,
+    pub hide_repot: bool,
+    pub preferred_provider: String,
+    pub models: std::collections::BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentThread {
@@ -77,6 +88,8 @@ pub struct AgentThread {
     pub model: String,
     pub runtime_mode: RuntimeMode,
     pub status: ThreadStatus,
+    /// Filing a conversation never changes the run outcome or removes a worktree.
+    pub settled: bool,
     pub session_id: Option<String>,
     pub created_ms: u64,
     pub updated_ms: u64,
@@ -150,10 +163,48 @@ impl AgentThreadStore {
                 updated_ms INTEGER NOT NULL,
                 thread_json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS agent_preferences (id INTEGER PRIMARY KEY, prefs TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS agent_threads_updated ON agent_threads(updated_ms DESC, id);",
         )
         .map_err(|e| e.to_string())?;
         Ok(Self { conn })
+    }
+
+    /// Doctor must not create a database or run a migration.
+    pub fn read_preferences(path: &Path) -> Result<AgentPreferences, String> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| e.to_string())?;
+        Self { conn }.preferences()
+    }
+
+    pub fn preferences(&self) -> Result<AgentPreferences, String> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT prefs FROM agent_preferences WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        json.map(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
+    pub fn save_preferences(&self, prefs: &AgentPreferences) -> Result<(), String> {
+        let settings = serde_json::to_value(prefs).map_err(|e| e.to_string())?;
+        if contains_api_key(&settings) {
+            return Err("Agent settings contain a configured provider API key".into());
+        }
+        let json = settings.to_string();
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO agent_preferences VALUES(1, ?1)",
+                [json],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     pub fn list_threads(&self) -> Result<Vec<AgentThread>, String> {

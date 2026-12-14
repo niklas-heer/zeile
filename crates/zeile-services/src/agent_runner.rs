@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::agent_providers::{
-    ClaudeTextFrame, RuntimeMode, acp_command, acp_frame, api_key_names, build_acp_request,
-    build_cli_invocation, configured_api_keys, find_program, http_invocation, is_executable,
-    parse_acp_line, parse_stream_line, redact_secrets,
+    RuntimeMode, TextFrame, acp_command, acp_frame, api_key_names, build_acp_request,
+    build_cli_invocation, configured_api_keys, find_program, http_invocation, parse_acp_line,
+    parse_stream_line, redact_secrets, validate_agent_binary,
 };
 use crate::agent_threads::{AgentApproval, AgentFileChange, AgentToolCall};
 
@@ -178,11 +178,8 @@ fn working_dir(req: &AgentRunRequest) -> Result<PathBuf, String> {
 
 fn resolve_program(override_path: Option<&Path>, name: &str) -> Result<PathBuf, String> {
     if let Some(path) = override_path {
-        return path
-            .canonicalize()
-            .ok()
-            .filter(|path| is_executable(path))
-            .ok_or_else(|| "agent executable override is missing or cannot run directly".into());
+        validate_agent_binary(path)?;
+        return Ok(path.to_owned());
     }
     find_program(name).ok_or_else(|| format!("{name} is not on PATH"))
 }
@@ -199,8 +196,10 @@ fn run_turn(
     let mut pipe_input = false;
     let mut whole_response = false;
     let mut body = None;
+    let acp = matches!(req.provider_id.as_str(), "opencode" | "acp")
+        || req.provider_id.starts_with("acp:");
     let mut cmd = match req.provider_id.as_str() {
-        "claude" | "codex" | "gemini" => {
+        "claude" | "codex" | "gemini" | "pi" => {
             let invocation = build_cli_invocation(
                 &req.provider_id,
                 &req.model,
@@ -220,17 +219,25 @@ fn run_turn(
             } else {
                 cmd.args(invocation.args);
             }
-            if req.provider_id == "codex" && req.prompt == "-" {
-                body = Some("-".into());
+            if req.provider_id == "pi" || (req.provider_id == "codex" && req.prompt == "-") {
+                body = Some(req.prompt.clone());
                 pipe_input = true;
             }
             cmd
         }
-        "acp" => {
+        _ if acp => {
             pipe_input = true;
-            let (program, args) = if override_path.is_some() {
+            let (program, args) = if req.provider_id == "opencode" {
+                (
+                    resolve_program(override_path, "opencode")?,
+                    vec!["acp".into()],
+                )
+            } else if override_path.is_some() {
                 (resolve_program(override_path, "acp")?, Vec::new())
             } else {
+                if req.provider_id != "acp" {
+                    return Err("Choose the ACP executable in Providers".into());
+                }
                 acp_command()?
             };
             let mut cmd = Command::new(program);
@@ -276,6 +283,9 @@ fn run_turn(
             cmd.env_remove(name);
         }
     }
+    if let Some(path) = crate::agent_providers::agent_path() {
+        cmd.env("PATH", path);
+    }
     cmd.current_dir(&cwd);
     if cancelled.load(Ordering::Acquire) {
         return Err("Agent turn cancelled".into());
@@ -286,7 +296,7 @@ fn run_turn(
         process.input = None;
     }
     let deadline = Instant::now() + TURN_TIMEOUT;
-    if req.provider_id == "acp" {
+    if acp {
         run_acp(
             &mut process,
             req,
@@ -320,7 +330,7 @@ struct TurnProgress {
     duration_ms: Option<u64>,
     session: Option<String>,
     tools: HashMap<String, AgentToolCall>,
-    claude_partial: HashSet<String>,
+    partial_text: HashSet<String>,
 }
 
 impl TurnProgress {
@@ -333,12 +343,12 @@ impl TurnProgress {
         let Some(chunk) = parse_stream_line(provider, line) else {
             return Ok(());
         };
-        let already_streamed = match chunk.claude_text_frame {
-            Some(ClaudeTextFrame::Partial(parent)) => {
-                self.claude_partial.insert(parent);
+        let already_streamed = match chunk.text_frame {
+            Some(TextFrame::Partial(parent)) => {
+                self.partial_text.insert(parent);
                 false
             }
-            Some(ClaudeTextFrame::Final(parent)) => self.claude_partial.remove(&parent),
+            Some(TextFrame::Final(parent)) => self.partial_text.remove(&parent),
             None => false,
         };
         for event in chunk.events {
@@ -358,6 +368,7 @@ impl TurnProgress {
                             (provider, call.name.as_str()),
                             ("claude", "Edit" | "Write" | "MultiEdit" | "NotebookEdit")
                                 | ("gemini", "replace" | "write_file")
+                                | ("pi", "edit" | "write")
                         ) {
                         call.file_path.as_ref().map(|path| AgentFileChange {
                             path: path.clone(),

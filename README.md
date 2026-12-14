@@ -149,7 +149,11 @@ In Helix, press `Space ?` for shortcuts and `Space h s` to reopen the Start Page
 
 [![Zeile’s Git workbench with individual hunks and word-level changes](site/public/assets/v08/git_workbench.webp)](https://zeile.nheer.com/docs/#git)
 
-## Compare two approaches
+## Work across projects
+
+On the development branch, [Agent Studio](docs/agent-studio.md) can find installed agents, including OpenCode and Pi. Browse projects from `repot`, switch to **Recent** for one list across projects, and settle finished threads without losing their history.
+
+### Compare two approaches
 
 Open [Agent Studio](https://zeile.nheer.com/docs/#agents) with `Space A`. Give two threads the same task and choose separate Git worktrees if both will edit files. Select one thread, press `Alt+C` and pick the other.
 

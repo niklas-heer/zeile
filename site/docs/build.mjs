@@ -36,7 +36,7 @@ const write = (url, text) => {
 };
 const groups = {
     'Start here': ['workshop','inspect','accessibility','compatibility'],
-    'Set up your editor': ['environments','layout','chrome','languages'],
+    'Set up your editor': ['environments','layout','chrome','languages','agent-studio'],
     'Write plugins': ['programming','modules','events','storage','data-services','sharing'],
     'Editing and languages': ['editing-layers','motions','syntax-queries','language-tools'],
     'Build interfaces': ['projections','documents','drawing','split-apps'],

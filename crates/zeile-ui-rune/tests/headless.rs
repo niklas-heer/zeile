@@ -2928,7 +2928,9 @@ mod wave2_v060 {
             provider("claude", "Claude Code", "Official CLI", true),
             provider("codex", "Codex CLI", "Official CLI", true),
             provider("gemini", "Gemini CLI", "Official CLI", false),
-            provider("acp", "ACP Harness", "Open ACP", true),
+            provider("opencode", "OpenCode", "Open ACP", true),
+            provider("pi", "Pi", "Official CLI", true),
+            provider("acp", "Custom ACP", "Open ACP", false),
             provider("anthropic-api", "Anthropic API", "Official API", true),
             provider("openai-api", "OpenAI API", "Official API", false),
             provider("gemini-api", "Gemini API", "Official API", false),
@@ -3268,7 +3270,50 @@ mod wave2_v060 {
     }
 
     #[test]
-    fn the_providers_tab_lists_all_nine_tos_safe_providers() {
+    fn agent_setup_and_organization_buttons_reach_the_host() {
+        use AgentStudioCmd::*;
+        let mut v = studio();
+        let t = v.thread.as_mut().unwrap();
+        t.pending_approval = None;
+        t.state = AgentThreadState::Done;
+        let id = t.id.clone();
+        let mut rt = runtime_with(v);
+        for (key, cmd) in [
+            ("agent-group-recent", GroupByProject(false)),
+            ("agent-settle", Settle(id)),
+            ("agent-settled", ShowSettled(true)),
+            ("agent-project-0-toggle", ToggleProject("/src/zeile".into())),
+            ("agent-tab-providers", ToggleProviders),
+            ("agent-rescan", RefreshProviders),
+            ("agent-repot", ToggleRepot),
+            ("agent-use-opencode", SelectProvider("opencode".into())),
+            (
+                "agent-path-pi",
+                BeginField(zeile_ui_rune::AgentField::Executable("pi".into())),
+            ),
+        ] {
+            click(&mut rt, key);
+            settle(&mut rt);
+            assert!(agent_cmds(&rt).contains(&cmd), "{key}");
+        }
+        press(&mut rt, Key::Text("a".into()));
+        settle(&mut rt);
+        assert!(agent_cmds(&rt).contains(&EditField("a".into())));
+        press(&mut rt, Key::Escape);
+        settle(&mut rt);
+        assert!(agent_cmds(&rt).contains(&CancelField));
+        assert!(
+            self::host(&rt)
+                .agent_studio_view()
+                .unwrap()
+                .composer
+                .text
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_providers_tab_lists_all_supported_providers() {
         let mut rt = studio_runtime();
         click(&mut rt, "agent-tab-providers");
         settle(&mut rt);
@@ -3276,6 +3321,8 @@ mod wave2_v060 {
             "claude",
             "codex",
             "gemini",
+            "opencode",
+            "pi",
             "acp",
             "anthropic-api",
             "openai-api",

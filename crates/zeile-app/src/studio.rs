@@ -724,7 +724,7 @@ pub(crate) struct Studio {
     last_terminal_poll: f64,
     /// Discovered projects (newest scan).
     pub(crate) projects: Vec<ProjectInfo>,
-    projects_rx: Option<Receiver<Vec<ProjectInfo>>>,
+    pub(crate) projects_rx: Option<Receiver<Vec<ProjectInfo>>>,
     pub(crate) projects_scanned: bool,
     /// Project roots opened before, most recent first.
     pub(crate) recent_roots: Vec<PathBuf>,
@@ -1260,6 +1260,7 @@ impl Controller {
         }
         let root = self.root.clone();
         let recent = self.studio.recent_roots.clone();
+        let use_repot = !self.agents.prefs.hide_repot;
         if !self.opts.system {
             self.studio.projects = zeile_services::discover_projects_with(&root, &recent, &[]);
             self.studio.projects_scanned = true;
@@ -1274,7 +1275,12 @@ impl Controller {
         let spawned = std::thread::Builder::new()
             .name("zeile-projects".to_owned())
             .spawn(move || {
-                let _ = tx.send(zeile_services::discover_projects(&root, &recent));
+                let projects = if use_repot {
+                    zeile_services::discover_projects(&root, &recent)
+                } else {
+                    zeile_services::discover_projects_with(&root, &recent, &[])
+                };
+                let _ = tx.send(projects);
                 waker();
             });
         if spawned.is_ok() {
@@ -1291,6 +1297,7 @@ impl Controller {
                 self.studio.projects = projects;
                 self.studio.projects_scanned = true;
                 self.studio.projects_rx = None;
+                self.refresh_agent_view();
                 true
             }
             Err(TryRecvError::Empty) => false,

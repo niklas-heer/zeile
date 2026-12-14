@@ -25,9 +25,10 @@ use zeile_services::{
     ThreadStatus, create_thread_worktree, remove_thread_worktree,
 };
 use zeile_ui_rune::{
-    AgentApprovalView, AgentCompareView, AgentComposer, AgentFilePill, AgentProjectGroup,
-    AgentProviderView, AgentRole, AgentRuntimeMode, AgentStudioCmd, AgentStudioView,
-    AgentThreadDetail, AgentThreadRow, AgentThreadState, AgentToolCallView, AgentTurnView,
+    AgentApprovalView, AgentCompareView, AgentComposer, AgentField, AgentFilePill,
+    AgentProjectGroup, AgentProviderView, AgentRole, AgentRuntimeMode, AgentStudioCmd,
+    AgentStudioView, AgentThreadDetail, AgentThreadRow, AgentThreadState, AgentToolCallView,
+    AgentTurnView,
 };
 
 use crate::controller::Controller;
@@ -57,13 +58,15 @@ pub(crate) fn provider_short(id: &str) -> String {
         "claude" => "Claude",
         "codex" => "Codex",
         "gemini" => "Gemini",
+        "opencode" => "OpenCode",
+        "pi" => "Pi",
         "acp" => "ACP",
         "anthropic-api" => "Anthropic",
         "openai-api" => "OpenAI",
         "gemini-api" => "Gemini API",
         "openrouter" => "OpenRouter",
         "ollama" => "Ollama",
-        other => other,
+        other => other.strip_prefix("acp:").unwrap_or(other),
     }
     .to_owned()
 }
@@ -268,6 +271,14 @@ pub(crate) struct AgentStudio {
     /// The read-only side-by-side comparison: `(baseline id, compared id)`, the compared
     /// id empty until one is picked. Ids may outlive their threads (shown as deleted).
     pub(crate) compare: Option<(String, String)>,
+    pub(crate) prefs: zeile_services::AgentPreferences,
+    settled: bool,
+    collapsed: std::collections::BTreeSet<String>,
+    field: Option<AgentField>,
+    input: String,
+    query: String,
+    notice: String,
+    drafts: BTreeMap<String, String>,
     seq: u64,
 }
 
@@ -284,18 +295,35 @@ impl std::fmt::Debug for AgentStudio {
 
 impl Default for AgentStudio {
     fn default() -> Self {
-        Self::new(None, Vec::new())
+        Self::new(None, false)
     }
 }
 
 impl AgentStudio {
-    /// A studio over `store` (threads load from it) and the given providers.
-    pub(crate) fn new(store: Option<AgentThreadStore>, providers: Vec<ProviderStatus>) -> Self {
+    /// Load local preferences before discovery. Isolated controllers skip system probes.
+    pub(crate) fn new(store: Option<AgentThreadStore>, system: bool) -> Self {
         let threads = store
             .as_ref()
             .and_then(|s| s.list_threads().ok())
             .unwrap_or_default();
+        let prefs = store
+            .as_ref()
+            .and_then(|s| s.preferences().ok())
+            .unwrap_or_default();
+        let providers = if system {
+            zeile_services::discover_with_paths(&prefs.paths)
+        } else {
+            Vec::new()
+        };
         let mut studio = Self {
+            prefs,
+            settled: false,
+            collapsed: Default::default(),
+            field: None,
+            input: String::new(),
+            query: String::new(),
+            notice: String::new(),
+            drafts: BTreeMap::new(),
             store,
             threads,
             providers,
@@ -313,12 +341,14 @@ impl AgentStudio {
             compare: None,
             seq: 0,
         };
-        studio.active = studio
-            .threads
-            .first()
-            .map(|t| t.id.clone())
-            .unwrap_or_default();
-        studio.default_provider();
+        if let Some(t) = studio.threads.iter().find(|t| !t.settled) {
+            studio.active = t.id.clone();
+            studio.composer.provider_id = t.provider_id.clone();
+            studio.composer.model = t.model.clone();
+            studio.composer.runtime = runtime_to_ui(t.runtime_mode);
+        } else {
+            studio.default_provider();
+        }
         studio
     }
 
@@ -334,20 +364,30 @@ impl AgentStudio {
 
     /// Picks the first available provider (else Claude Code) for the composer.
     fn default_provider(&mut self) {
-        if self
-            .providers
-            .iter()
-            .any(|p| p.id == self.composer.provider_id)
+        if !self.active.is_empty()
+            || self
+                .providers
+                .iter()
+                .any(|p| p.available && p.id == self.composer.provider_id)
         {
             return;
         }
         let p = self
             .providers
             .iter()
-            .find(|p| p.available)
+            .find(|p| p.available && p.id == self.prefs.preferred_provider)
+            .or_else(|| self.providers.iter().find(|p| p.available))
             .or_else(|| self.providers.first());
         self.composer.provider_id = p.map_or_else(|| "claude".to_owned(), |p| p.id.clone());
-        self.composer.model = p.map(|p| p.default_model.clone()).unwrap_or_default();
+        self.composer.model = p.map(|p| self.preferred_model(p)).unwrap_or_default();
+    }
+
+    fn preferred_model(&self, p: &ProviderStatus) -> String {
+        self.prefs
+            .models
+            .get(&p.id)
+            .unwrap_or(&p.default_model)
+            .clone()
     }
 
     /// Replaces the providers (a fresh discovery, or a scene's fixed list).
@@ -506,8 +546,34 @@ impl AgentStudio {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| root.display().to_string());
-        add_group(&mut groups, root_name, root);
-        for t in &self.threads {
+        let query = if self.field == Some(AgentField::Search) {
+            &self.input
+        } else {
+            &self.query
+        };
+        let needle = query.trim().to_lowercase();
+        let browsing = self.field == Some(AgentField::Search) || !needle.is_empty();
+        let matches = |s: &str| needle.is_empty() || s.to_lowercase().contains(&needle);
+        let mut threads: Vec<_> = self
+            .threads
+            .iter()
+            .filter(|t| t.settled == self.settled)
+            .collect();
+        let open = threads.len();
+        threads.sort_by_key(|t| std::cmp::Reverse(t.updated_ms));
+        let recent = self.prefs.recent_first;
+        if !recent && !self.settled && matches(&root.to_string_lossy()) {
+            add_group(&mut groups, root_name, root);
+        }
+        for t in threads {
+            if !matches(&t.title)
+                && !matches(&t.project_name)
+                && !matches(&t.project_path.to_string_lossy())
+                && !matches(&t.provider_id)
+                && !matches(t.branch.as_deref().unwrap_or_default())
+            {
+                continue;
+            }
             let name = if t.project_name.is_empty() {
                 t.project_path
                     .file_name()
@@ -516,7 +582,20 @@ impl AgentStudio {
             } else {
                 t.project_name.clone()
             };
-            let i = add_group(&mut groups, name, &t.project_path);
+            let i = if recent {
+                groups.push(AgentProjectGroup {
+                    name: name.clone(),
+                    path: t.project_path.display().to_string(),
+                    active: t.project_path == root,
+                    threads: vec![],
+                });
+                groups.len() - 1
+            } else {
+                add_group(&mut groups, name.clone(), &t.project_path)
+            };
+            if !browsing && !recent && self.collapsed.contains(&groups[i].path) {
+                continue;
+            }
             groups[i].threads.push(AgentThreadRow {
                 id: t.id.clone(),
                 title: if t.title.is_empty() {
@@ -525,7 +604,11 @@ impl AgentStudio {
                     t.title.clone()
                 },
                 state: state_of(t.status),
-                provider: provider_short(&t.provider_id),
+                provider: if recent {
+                    format!("{name} · {}", provider_short(&t.provider_id))
+                } else {
+                    provider_short(&t.provider_id)
+                },
                 branch: t.branch.clone().unwrap_or_default(),
                 when: ago(t.updated_ms, now),
                 selected: t.id == self.active,
@@ -533,7 +616,13 @@ impl AgentStudio {
         }
         let with_threads = groups.len();
         for (name, path) in projects {
-            if groups.len() >= with_threads + MAX_IDLE_PROJECTS {
+            if self.settled || (recent && !browsing) {
+                break;
+            }
+            if !matches(name) && !matches(&path.to_string_lossy()) {
+                continue;
+            }
+            if !browsing && groups.len() >= with_threads + MAX_IDLE_PROJECTS {
                 break;
             }
             add_group(&mut groups, name.clone(), path);
@@ -550,6 +639,36 @@ impl AgentStudio {
             AgentCompareView::new(base, side(base).as_ref(), other, side(other).as_ref())
         });
         AgentStudioView {
+            recent_first: recent,
+            settled: self.settled,
+            active_count: if self.settled {
+                self.threads.len() - open
+            } else {
+                open
+            },
+            settled_count: if self.settled {
+                open
+            } else {
+                self.threads.len() - open
+            },
+            collapsed: if browsing {
+                vec![]
+            } else {
+                self.collapsed.iter().cloned().collect()
+            },
+            hide_repot: self.prefs.hide_repot,
+            repot_count: 0,
+            overrides: self.prefs.paths.keys().cloned().collect(),
+            field: self.field.clone(),
+            input: self.input.clone(),
+            query: self.query.clone(),
+            notice: self.notice.clone(),
+            draft_path: self
+                .draft_project
+                .as_deref()
+                .unwrap_or(root)
+                .display()
+                .to_string(),
             projects: groups,
             thread,
             providers: self
@@ -638,9 +757,8 @@ impl Controller {
         self.close_git_workbench();
         self.close_settings();
         self.ws.keymap_mut().reset_pending();
-        if self.agents.providers.is_empty() && self.opts.system {
-            self.agents
-                .set_providers(zeile_services::discover_providers());
+        if self.agents_live() {
+            self.rescan_agents();
         }
         if self.opts.system && !self.studio.projects_scanned {
             self.refresh_projects();
@@ -653,6 +771,8 @@ impl Controller {
     pub(crate) fn close_agent_studio(&mut self) {
         if self.agents.open {
             self.agents.open = false;
+            self.agents.field = None;
+            self.agents.notice.clear();
             self.agents.provider_menu = false;
             self.agents.model_menu = false;
             self.agents.compare = None;
@@ -673,12 +793,18 @@ impl Controller {
             .iter()
             .map(|p| (p.name.clone(), PathBuf::from(&p.path)))
             .collect();
-        let view = self.agents.build_view(
+        let mut view = self.agents.build_view(
             &self.root,
             &self.branch,
             &projects,
             self.studio.agent.follow_enabled,
         );
+        view.repot_count = self
+            .studio
+            .projects
+            .iter()
+            .filter(|p| p.source == "repot")
+            .count();
         if self.agents.view.as_ref() != Some(&view) {
             self.agents.view = Some(view);
             self.bump();
@@ -702,6 +828,186 @@ impl Controller {
         }
     }
 
+    fn rescan_agents(&mut self) {
+        let providers = zeile_services::discover_with_paths(&self.agents.prefs.paths);
+        self.agents.set_providers(providers);
+    }
+
+    fn save_agent_preferences(
+        &mut self,
+        prefs: zeile_services::AgentPreferences,
+    ) -> Result<(), String> {
+        if let Some(store) = &self.agents.store {
+            store.save_preferences(&prefs)?;
+        }
+        self.agents.prefs = prefs;
+        Ok(())
+    }
+
+    fn submit_agent_field(&mut self) -> Result<(), String> {
+        let a = &self.agents;
+        let input = a.input.trim().to_owned();
+        match a.field.clone() {
+            None => return Ok(()),
+            Some(AgentField::Search) => self.agents.query = input,
+            Some(AgentField::Model) => {
+                if input.len() > 200
+                    || input.starts_with('-')
+                    || input.chars().any(char::is_whitespace)
+                {
+                    return Err("Enter a model ID without spaces".into());
+                }
+                self.choose_agent_model(input);
+            }
+            Some(AgentField::Project) => {
+                let path = PathBuf::from(input);
+                if !path.is_absolute() || !path.is_dir() {
+                    return Err("Enter the full path to a project folder".into());
+                }
+                self.agent_draft(Some(path.canonicalize().map_err(|e| e.to_string())?));
+            }
+            Some(AgentField::Executable(mut id)) => {
+                let path = zeile_services::resolve_agent_binary(&input)?;
+                let mut prefs = a.prefs.clone();
+                if id.is_empty() {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    if name.len() > 64
+                        || !name
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || "._- ".contains(c))
+                    {
+                        return Err("Choose an adapter with a short, plain filename".into());
+                    }
+                    id = format!("acp:{name}");
+                    if prefs.paths.contains_key(&id) {
+                        return Err("Adapter already added. Use Set path to change it.".into());
+                    }
+                }
+                prefs.paths.insert(id, path);
+                self.save_agent_preferences(prefs)?;
+                self.rescan_agents();
+            }
+        }
+        self.agents.field = None;
+        Ok(())
+    }
+
+    // Keep unsent text scoped to the conversation or the draft's project.
+    fn swap_agent_draft(&mut self, new_key: String) {
+        let a = &mut self.agents;
+        let key = if a.active.is_empty() {
+            format!(
+                "draft:{}",
+                a.draft_project.as_deref().unwrap_or(&self.root).display()
+            )
+        } else {
+            a.active.clone()
+        };
+        let text = std::mem::take(&mut a.composer.text);
+        if !text.is_empty() {
+            a.drafts.insert(key, text);
+        }
+        a.composer.text = a.drafts.remove(&new_key).unwrap_or_default();
+        a.show_providers = false;
+        a.field = None;
+        a.model_menu = false;
+        a.provider_menu = false;
+    }
+
+    fn agent_draft(&mut self, project: Option<PathBuf>) {
+        let path = project
+            .as_deref()
+            .unwrap_or(&self.root)
+            .display()
+            .to_string();
+        self.swap_agent_draft(format!("draft:{path}"));
+        let a = &mut self.agents;
+        a.compare = None;
+        a.active.clear();
+        a.settled = false;
+        a.query.clear();
+        a.collapsed.remove(&path);
+        a.draft_project = project;
+        a.composer.runtime = AgentRuntimeMode::Approval;
+        a.composer.provider_id.clear();
+        a.default_provider();
+    }
+
+    fn choose_agent_model(&mut self, model: String) {
+        if self.agents.active.is_empty() {
+            let mut prefs = self.agents.prefs.clone();
+            prefs
+                .models
+                .insert(self.agents.composer.provider_id.clone(), model.clone());
+            if let Err(e) = self.save_agent_preferences(prefs) {
+                self.agents.notice = e;
+                return;
+            }
+        }
+        let a = &mut self.agents;
+        let id = a.active.clone();
+        if let Some(t) = a.thread_mut(&id) {
+            let old = std::mem::replace(&mut t.model, model.clone());
+            if let Err(e) = a.persist(&id) {
+                if let Some(t) = a.thread_mut(&id) {
+                    t.model = old;
+                }
+                a.notice = e;
+                return;
+            }
+        }
+        a.composer.model = model;
+        a.model_menu = false;
+    }
+
+    fn show_agent_list(&mut self, settled: bool) {
+        self.agents.query.clear();
+        self.agents.field = None;
+        self.agents.show_providers = false;
+        self.agents.compare = None;
+        self.agents.settled = settled;
+        if let Some(t) = self
+            .agents
+            .threads
+            .iter()
+            .filter(|t| t.settled == settled)
+            .max_by_key(|t| t.updated_ms)
+        {
+            self.select_agent_thread(&t.id.clone());
+        } else {
+            self.agent_draft(None);
+            self.agents.settled = settled;
+        }
+    }
+
+    fn settle_agent(&mut self, id: &str) {
+        let Some(t) = self.agents.thread_mut(id) else {
+            return;
+        };
+        if t.pending_approval.is_some()
+            || matches!(
+                t.status,
+                ThreadStatus::Working | ThreadStatus::WaitingApproval
+            )
+        {
+            self.agents.notice = "Finish or stop the turn before settling this thread.".into();
+            return;
+        }
+        t.settled = !t.settled;
+        let settled = t.settled;
+        if let Err(e) = self.agents.persist(id) {
+            if let Some(t) = self.agents.thread_mut(id) {
+                t.settled = !settled;
+            }
+            self.agents.notice = e;
+        } else if !settled {
+            self.agents.query.clear();
+            self.select_agent_thread(id);
+        } else if self.agents.active == id {
+            self.show_agent_list(false);
+        }
+    }
+
     /// An action from the studio.
     pub(crate) fn agent_command(&mut self, cmd: AgentStudioCmd) {
         // The comparison is read-only: nothing sends, edits the composer, or answers an
@@ -714,12 +1020,121 @@ impl Controller {
                     | AgentStudioCmd::Approve
                     | AgentStudioCmd::Deny
                     | AgentStudioCmd::StopThread
+                    | AgentStudioCmd::Settle(_)
+                    | AgentStudioCmd::SelectProvider(_)
+                    | AgentStudioCmd::SelectModel(_)
+                    | AgentStudioCmd::CycleRuntimeMode
+                    | AgentStudioCmd::ToggleWorktree
+                    | AgentStudioCmd::BeginField(_)
                     | AgentStudioCmd::DeleteThread(_)
             )
         {
             return;
         }
+        if (self.agents.show_providers || self.agents.settled || self.agents.field.is_some())
+            && matches!(
+                cmd,
+                AgentStudioCmd::ComposerEdit(_)
+                    | AgentStudioCmd::SendPrompt
+                    | AgentStudioCmd::CycleRuntimeMode
+                    | AgentStudioCmd::ToggleWorktree
+                    | AgentStudioCmd::StopThread
+                    | AgentStudioCmd::Approve
+                    | AgentStudioCmd::Deny
+            )
+        {
+            return;
+        }
+        self.agents.notice.clear();
         match cmd {
+            AgentStudioCmd::RefreshProviders => {
+                if self.agents_live() {
+                    self.rescan_agents();
+                }
+                self.refresh_projects();
+            }
+            AgentStudioCmd::GroupByProject(grouped) => {
+                let mut prefs = self.agents.prefs.clone();
+                prefs.recent_first = !grouped;
+                if let Err(e) = self.save_agent_preferences(prefs) {
+                    self.agents.notice = e;
+                }
+            }
+            AgentStudioCmd::ToggleRepot => {
+                let mut prefs = self.agents.prefs.clone();
+                prefs.hide_repot = !prefs.hide_repot;
+                if let Err(e) = self.save_agent_preferences(prefs) {
+                    self.agents.notice = e;
+                } else {
+                    self.studio.projects_rx = None;
+                    self.studio.projects.retain(|p| p.source != "repot");
+                    self.refresh_projects();
+                }
+            }
+            AgentStudioCmd::ToggleProject(path) => {
+                self.agents.field = None;
+                self.agents.query.clear();
+                if !self.agents.collapsed.remove(&path) {
+                    self.agents.collapsed.insert(path);
+                }
+            }
+            AgentStudioCmd::ShowSettled(on) => self.show_agent_list(on),
+            AgentStudioCmd::Settle(id) => self.settle_agent(&id),
+            AgentStudioCmd::ResetPath(id) => {
+                self.agents.field = None;
+                let mut prefs = self.agents.prefs.clone();
+                prefs.paths.remove(&id);
+                if id.starts_with("acp:") {
+                    prefs.models.remove(&id);
+                }
+                if let Err(e) = self.save_agent_preferences(prefs) {
+                    self.agents.notice = e;
+                } else {
+                    self.rescan_agents();
+                }
+            }
+            AgentStudioCmd::BeginField(field) => {
+                if field == AgentField::Search {
+                    self.agents.show_providers = false;
+                }
+                self.agents.input = match &field {
+                    AgentField::Search => self.agents.query.clone(),
+                    AgentField::Executable(id) => self
+                        .agents
+                        .prefs
+                        .paths
+                        .get(id)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                self.agents.field = Some(field);
+                self.agents.model_menu = false;
+                self.agents.provider_menu = false;
+            }
+            AgentStudioCmd::EditField(input) => {
+                if self.agents.field.is_some() {
+                    self.agents.input = input
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(4096)
+                        .collect();
+                }
+                self.refresh_agent_view();
+                return;
+            }
+            AgentStudioCmd::SubmitField => {
+                if let Err(e) = self.submit_agent_field() {
+                    self.agents.notice = e;
+                }
+            }
+            AgentStudioCmd::CancelField => {
+                if matches!(self.agents.field, None | Some(AgentField::Search)) {
+                    self.agents.query.clear();
+                }
+                self.agents.field = None;
+            }
+
             AgentStudioCmd::ToggleCompare
             | AgentStudioCmd::CompareWith(_)
             | AgentStudioCmd::CompareMove(_)
@@ -741,16 +1156,8 @@ impl Controller {
                     self.select_agent_thread(&id);
                 }
             }
-            AgentStudioCmd::NewThread => {
-                self.agents.compare = None;
-                self.agents.active.clear();
-                self.agents.draft_project = None;
-            }
-            AgentStudioCmd::NewThreadIn(path) => {
-                self.agents.compare = None;
-                self.agents.active.clear();
-                self.agents.draft_project = Some(PathBuf::from(path));
-            }
+            AgentStudioCmd::NewThread => self.agent_draft(None),
+            AgentStudioCmd::NewThreadIn(path) => self.agent_draft(Some(PathBuf::from(path))),
             AgentStudioCmd::DeleteThread(id) => self.delete_agent_thread(&id),
             AgentStudioCmd::SendPrompt => self.send_agent_prompt(),
             AgentStudioCmd::StopThread => {
@@ -760,8 +1167,24 @@ impl Controller {
             AgentStudioCmd::SelectProvider(id) => {
                 if let Some(p) = self.agents.provider(&id) {
                     if p.available {
-                        self.agents.composer.model = p.default_model.clone();
-                        self.agents.composer.provider_id = id;
+                        let model = self.agents.preferred_model(p);
+                        if let Some(t) = self.agents.thread(&self.agents.active)
+                            && t.provider_id != id
+                        {
+                            self.agent_draft(Some(t.project_path.clone()));
+                        }
+                        if self.agents.active.is_empty() {
+                            self.agents.composer.model = model;
+                            self.agents.composer.runtime = AgentRuntimeMode::Approval;
+                        }
+                        self.agents.composer.provider_id = id.clone();
+                        self.agents.show_providers = false;
+                        self.agents.field = None;
+                        let mut prefs = self.agents.prefs.clone();
+                        prefs.preferred_provider = id;
+                        if let Err(e) = self.save_agent_preferences(prefs) {
+                            self.agents.notice = e;
+                        }
                     } else {
                         let hint = p.detail.clone();
                         self.toast("warning", format!("{} is not ready", p.name), &hint);
@@ -770,8 +1193,7 @@ impl Controller {
                 self.agents.provider_menu = false;
             }
             AgentStudioCmd::SelectModel(model) => {
-                self.agents.composer.model = model;
-                self.agents.model_menu = false;
+                self.choose_agent_model(model);
             }
             AgentStudioCmd::CycleRuntimeMode => {
                 let next = self.agents.composer.runtime.next();
@@ -795,8 +1217,18 @@ impl Controller {
             }
             AgentStudioCmd::OpenFile(path) => self.open_agent_file(&path),
             AgentStudioCmd::ToggleFollow => self.toggle_agent_follow(),
-            AgentStudioCmd::ComposerEdit(text) => self.agents.composer.text = text,
+            AgentStudioCmd::ComposerEdit(text) => {
+                self.agents.composer.text = text;
+                // Typing does not change thread history or any plugin snapshot.
+                if let Some(view) = self.agents.view.as_mut() {
+                    view.composer.text.clone_from(&self.agents.composer.text);
+                    view.notice.clear();
+                    self.bump();
+                }
+                return;
+            }
             AgentStudioCmd::ToggleProviders => {
+                self.agents.field = None;
                 self.agents.show_providers = !self.agents.show_providers;
                 self.agents.provider_menu = false;
                 self.agents.model_menu = false;
@@ -882,6 +1314,10 @@ impl Controller {
             return;
         };
         let (provider, model, runtime) = (t.provider_id.clone(), t.model.clone(), t.runtime_mode);
+        let path = t.project_path.display().to_string();
+        self.agents.settled = t.settled;
+        self.agents.collapsed.remove(&path);
+        self.swap_agent_draft(id.to_owned());
         self.agents.active = id.to_owned();
         self.agents.draft_project = None;
         let c = &mut self.agents.composer;
@@ -953,6 +1389,24 @@ impl Controller {
 
     /// Sends the composer's text: a new thread from a draft, else a follow-up turn.
     pub(crate) fn send_agent_prompt(&mut self) {
+        let a = &self.agents;
+        if a.settled || a.thread(&a.active).is_some_and(|t| t.settled) {
+            return;
+        }
+        // Old ACP sessions used the OpenCode fallback before it had its own entry.
+        let legacy_acp = a.thread(&a.active).is_some_and(|t| t.provider_id == "acp")
+            && !a.prefs.paths.contains_key("acp");
+        if self.agents_live()
+            && !legacy_acp
+            && !a
+                .provider(&a.composer.provider_id)
+                .is_some_and(|p| p.available)
+        {
+            self.agents.notice =
+                "Choose an installed provider before sending. Your draft is saved here.".into();
+            self.agents.show_providers = true;
+            return;
+        }
         let prompt = self.agents.composer.text.trim().to_owned();
         if prompt.is_empty() {
             return;
@@ -981,7 +1435,13 @@ impl Controller {
             return;
         }
         self.agents.composer.text.clear();
+        self.agents.query.clear();
         let live = self.agents_live();
+        let binary_override = self
+            .agents
+            .thread(&id)
+            .and_then(|t| self.agents.prefs.paths.get(&t.provider_id))
+            .cloned();
         let now = now_ms();
         let Some(t) = self.agents.thread_mut(&id) else {
             return;
@@ -1007,7 +1467,7 @@ impl Controller {
             runtime_mode: t.runtime_mode,
             session_id: t.session_id.clone(),
             prompt,
-            binary_override: None,
+            binary_override,
         };
         assistant_turn(t);
         if live && let Err(e) = self.hub.start_agent_turn(req) {
@@ -1052,13 +1512,9 @@ impl Controller {
             self.status(Severity::Warning, format!("agent threads: {e}"));
         }
         if self.agents.active == id {
-            self.agents.active = self
-                .agents
-                .threads
-                .first()
-                .map(|t| t.id.clone())
-                .unwrap_or_default();
+            self.show_agent_list(self.agents.settled);
         }
+        self.agents.drafts.remove(id);
     }
 
     /// Answers thread `id`'s pending approval (`approval_id` must match when given).
@@ -1301,6 +1757,143 @@ mod tests {
             );
             assert!(!slug.starts_with('-') && !slug.ends_with('-'));
         }
+    }
+
+    #[test]
+    fn agent_rail_filters_projects_and_preserves_drafts_and_settlement() {
+        use AgentStudioCmd::*;
+        let dir = crate::test_dir("agent-organize");
+        let db = dir.join("private/threads.db");
+        let mut opts = crate::controller::ControllerOptions::isolated(&dir);
+        opts.agent_threads_path = Some(db.clone());
+        let mut c = Controller::new(opts);
+        c.agents.set_providers(crate::scenes::demo_providers());
+        for (i, id) in ["one", "two", "three"].into_iter().enumerate() {
+            c.agents.insert(AgentThread {
+                id: id.into(),
+                title: id.into(),
+                project_path: dir.join(if i == 1 { "other" } else { "app" }),
+                provider_id: "pi".into(),
+                updated_ms: i as u64,
+                status: ThreadStatus::Done,
+                session_id: Some(id.into()),
+                ..Default::default()
+            });
+            c.agents.persist(id).unwrap();
+        }
+        c.open_agent_studio();
+        c.agent_command(SelectThread("three".into()));
+        c.agent_command(ComposerEdit("private draft".into()));
+        c.agent_command(SelectThread("two".into()));
+        assert!(c.agents.composer.text.is_empty());
+        c.agent_command(SelectThread("three".into()));
+        assert_eq!(c.agents.composer.text, "private draft");
+        assert_eq!(
+            c.agents.view.as_ref().unwrap().thread_ids(),
+            ["three", "one", "two"]
+        );
+        c.agent_command(ToggleProject(dir.join("app").display().to_string()));
+        assert_eq!(c.agents.view.as_ref().unwrap().thread_ids(), ["two"]);
+        c.agent_command(GroupByProject(false));
+        assert_eq!(
+            c.agents.view.as_ref().unwrap().thread_ids(),
+            ["three", "two", "one"]
+        );
+        c.agent_command(BeginField(AgentField::Search));
+        c.agent_command(EditField("OTHER".into()));
+        assert_eq!(c.agents.view.as_ref().unwrap().thread_ids(), ["two"]);
+        c.agent_command(CancelField);
+        c.agent_command(Settle("three".into()));
+        assert_eq!(c.agents.view.as_ref().unwrap().thread_ids(), ["two", "one"]);
+        c.agent_command(ShowSettled(true));
+        assert_eq!(c.agents.view.as_ref().unwrap().thread_ids(), ["three"]);
+        c.agent_command(SendPrompt);
+        let t = c.agents.thread("three").unwrap();
+        assert!(t.turns.is_empty());
+        assert_eq!(t.status, ThreadStatus::Done);
+        c.agent_command(ToggleRepot);
+        let before = c.agents.composer.runtime;
+        c.agent_command(CycleRuntimeMode);
+        assert_eq!(before, c.agents.composer.runtime);
+        let saved = AgentStudio::new(AgentStudio::open_store(&db), false);
+        assert!(saved.prefs.recent_first && saved.prefs.hide_repot);
+        assert!(saved.thread("three").unwrap().settled);
+        assert_eq!(saved.active, "two");
+        c.agent_command(Settle("three".into()));
+        assert_eq!(c.agents.active, "three");
+        assert_eq!(
+            c.agents.thread("three").unwrap().session_id.as_deref(),
+            Some("three")
+        );
+        assert!(!c.agents.settled);
+        for status in [ThreadStatus::WaitingApproval, ThreadStatus::Working] {
+            c.agents.thread_mut("three").unwrap().status = status;
+            c.agent_command(Settle("three".into()));
+            assert!(!c.agents.thread("three").unwrap().settled);
+        }
+    }
+
+    #[test]
+    fn agent_setup_switches_harness_without_reusing_a_session() {
+        use AgentStudioCmd::*;
+        let dir = crate::test_dir("agent-setup");
+        let db = dir.join("private/threads.db");
+        let mut opts = crate::controller::ControllerOptions::isolated(&dir);
+        opts.agent_threads_path = Some(db.clone());
+        let mut c = Controller::new(opts);
+        c.agents.set_providers(crate::scenes::demo_providers());
+        c.open_agent_studio();
+        c.agent_command(NewThreadIn(dir.join("other").display().to_string()));
+        c.agent_command(SelectProvider("pi".into()));
+        c.agent_command(SelectModel("local/default".into()));
+        c.agent_command(NewThreadIn(dir.join("other").display().to_string()));
+        assert_eq!(c.agents.composer.model, "local/default");
+        c.agent_command(ComposerEdit("run".into()));
+        c.agent_command(SendPrompt);
+        let first = c.agents.active.clone();
+        c.agent_command(ComposerEdit("keep this".into()));
+        c.agent_command(SelectProvider("opencode".into()));
+        assert!(c.agents.active.is_empty());
+        assert_eq!(c.agents.draft_project, Some(dir.join("other")));
+        assert!(c.agents.composer.text.is_empty());
+        c.agent_command(SelectThread(first.clone()));
+        assert_eq!(c.agents.composer.text, "keep this");
+        assert_eq!(c.agents.composer.provider_id, "pi");
+        c.agent_command(SelectModel("local/test".into()));
+        assert_eq!(c.agents.thread(&first).unwrap().model, "local/test");
+        assert_eq!(c.agents.prefs.models["pi"], "local/default");
+        c.agent_command(ToggleProviders);
+        c.agent_command(BeginField(AgentField::Executable("pi".into())));
+        c.agent_command(EditField("relative".into()));
+        c.agent_command(SubmitField);
+        assert!(!c.agents.notice.is_empty() && c.agents.prefs.paths.is_empty());
+        let path = std::env::current_exe().unwrap();
+        c.agent_command(EditField(path.display().to_string()));
+        c.agent_command(SubmitField);
+        assert_eq!(c.agents.prefs.paths["pi"], path);
+        let prefs = AgentThreadStore::read_preferences(&db).unwrap();
+        assert_eq!(prefs.paths["pi"], path);
+        assert_eq!(prefs.models["pi"], "local/default");
+        c.agent_command(ResetPath("pi".into()));
+        assert!(c.agents.prefs.paths.is_empty());
+    }
+
+    #[test]
+    fn agent_search_reaches_projects_beyond_the_shortlist() {
+        let projects: Vec<_> = (0..35)
+            .map(|i| (format!("app-{i}"), PathBuf::from(format!("/work/app-{i}"))))
+            .collect();
+        let mut a = AgentStudio::default();
+        let root = Path::new("/work/current");
+        assert_eq!(
+            a.build_view(root, "", &projects, false).projects.len(),
+            MAX_IDLE_PROJECTS + 1
+        );
+        a.query = "app-34".into();
+        assert_eq!(
+            a.build_view(root, "", &projects, false).projects[0].name,
+            "app-34"
+        );
     }
 
     mod compare {
