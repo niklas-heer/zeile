@@ -18,6 +18,17 @@ for preset in writer engineer minimal research studio; do
     "$cli" env preview "$preset" --json > "$temporary/$preset.json"
     test -s "$package/presets/environments/$preset/config.mr"
 done
+# Exercise the exact gallery copy users receive in an offline archive.
+python3 - "$package/presets/gallery.json" "$temporary" <<'PYTHON'
+import json, sys
+from pathlib import Path
+catalog, work = map(Path, sys.argv[1:])
+for index, profile in enumerate(json.loads(catalog.read_text())):
+    (work / f"gallery-{index}.zeile-env.json").write_text(json.dumps(profile))
+PYTHON
+for profile in "$temporary"/gallery-*.zeile-env.json; do
+    "$cli" env preview "$profile" --json >/dev/null
+done
 for file in "$package"/plugins/*.mr "$package"/examples/*/src/*.mr; do
     case "$file" in */plugins/editor.mr|*/plugins/default_config.mr) continue;; esac
     "$cli" plugin test "$file" --json > "$temporary/reports/$(basename "$file").json"
