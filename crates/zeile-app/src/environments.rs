@@ -537,6 +537,50 @@ impl EnvPaths {
         })
     }
 
+    pub(crate) fn from_controller(opts: &crate::controller::ControllerOptions) -> Option<Self> {
+        let config_file = match &opts.config_path {
+            Some(p) => p.clone(),
+            None if opts.system => real_config_dir()?.join("config.mr"),
+            None => return None,
+        };
+        let config_dir = config_file.parent()?.to_path_buf();
+        let (root, inside) = if opts.system {
+            let root = real_config_dir().unwrap_or_else(|| config_dir.clone());
+            (
+                root.join("environments"),
+                zeile_protocol::environment_home(),
+            )
+        } else {
+            (config_dir.join("environments"), None)
+        };
+        let lockfile = opts
+            .lockfile_path
+            .clone()
+            .or_else(|| {
+                (opts.system && inside.is_none())
+                    .then(crate::session::default_lockfile_path)
+                    .flatten()
+            })
+            .unwrap_or_else(|| config_dir.join("capabilities.json"));
+        Some(Self {
+            root,
+            user: Targets {
+                plugins_dir: opts
+                    .plugin_dir
+                    .clone()
+                    .unwrap_or_else(|| config_dir.join("plugins")),
+                themes_dir: opts
+                    .themes_dir
+                    .clone()
+                    .unwrap_or_else(|| config_dir.join("themes")),
+                modules_dir: config_dir.join("modules"),
+                config_file,
+                lockfile,
+            },
+            inside,
+        })
+    }
+
     pub(crate) fn profile_dir(&self, name: &str) -> PathBuf {
         self.root.join(name)
     }
@@ -1025,6 +1069,306 @@ pub(crate) fn window_title() -> Option<String> {
     let name = std::env::var(zeile_protocol::ENVIRONMENT_NAME_ENV).ok()?;
     validate_env_name(&name).ok()?;
     Some(format!("Zeile · {name}"))
+}
+
+// ----- interactive chooser & bundle import helpers -----------------------------------
+
+/// True when `path` names a local `.zeile-env.json` environment bundle.
+pub(crate) fn is_bundle_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(BUNDLE_EXTENSION))
+}
+
+/// Which entry a row in the native environments chooser refers to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChooserTarget {
+    Example(&'static str),
+    Profile(String),
+}
+
+/// Result of preparing an isolated profile for launch or import.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreparedLaunch {
+    pub(crate) name: String,
+    pub(crate) profile_dir: PathBuf,
+    pub(crate) created: bool,
+    pub(crate) seeded: Vec<String>,
+    pub(crate) asks: Vec<String>,
+}
+
+/// True when a saved profile folder for `name` already exists on disk.
+pub(crate) fn profile_exists(paths: Option<&EnvPaths>, name: &str) -> bool {
+    paths.is_some_and(|p| {
+        validate_env_name(name).is_ok()
+            && (read_profile_meta(&p.profile_dir(name)).is_some() || p.profile_dir(name).exists())
+    })
+}
+
+/// Builds a static UI preview (settings + Morrow capability summary) without executing any
+/// plugin code or writing to disk.
+pub(crate) fn preview_bundle(
+    bundle: &EnvironmentBundle,
+    origin: &str,
+    lockfile: Option<&CapabilityLockfile>,
+) -> Result<zeile_ui_rune::EnvironmentPreview, String> {
+    let inspection = inspect(bundle)?;
+    // `config()` was just proved pure by `inspect`: evaluating it reads values and cannot act.
+    let config =
+        zeile_protocol::eval_config_with_modules(bundle.config_source(), &bundle.modules())
+            .map_err(|e| format!("config.mr: {e}"))?;
+    let plugins = inspection
+        .plugins
+        .iter()
+        .map(|p| zeile_ui_rune::EnvironmentPluginSummary {
+            name: p.name.clone(),
+            capabilities: p.capabilities.clone(),
+            approval: approval_state(lockfile, p).to_owned(),
+        })
+        .collect();
+    Ok(zeile_ui_rune::EnvironmentPreview {
+        name: bundle.name.clone(),
+        title: bundle.title.clone(),
+        description: bundle.description.clone(),
+        origin: origin.to_owned(),
+        theme: config.theme.clone(),
+        keymap: config.keymap.clone(),
+        extra_keybindings: config.keybindings.len(),
+        font_size: config.font_size,
+        line_height_pct: config.line_height_pct,
+        layout: layout_line(&config),
+        enabled_plugins: config.plugins,
+        bundled_themes: inspection.themes,
+        shared_modules: inspection.modules,
+        plugins,
+        error: None,
+    })
+}
+
+fn preview_profile(
+    paths: &EnvPaths,
+    name: &str,
+    origin: &str,
+) -> Result<zeile_ui_rune::EnvironmentPreview, String> {
+    let (bundle, _) = source_bundle(paths, &Source::Profile(name.to_owned()))?;
+    let lockfile = CapabilityLockfile::load(
+        &Targets::in_dir(&paths.profile_dir(name).join("config")).lockfile,
+    )
+    .ok();
+    preview_bundle(&bundle, origin, lockfile.as_ref())
+}
+
+fn error_preview(
+    name: &str,
+    title: &str,
+    description: &str,
+    origin: &str,
+    err: String,
+) -> zeile_ui_rune::EnvironmentPreview {
+    zeile_ui_rune::EnvironmentPreview {
+        name: name.to_owned(),
+        title: title.to_owned(),
+        description: description.to_owned(),
+        origin: origin.to_owned(),
+        error: Some(err),
+        ..zeile_ui_rune::EnvironmentPreview::default()
+    }
+}
+
+/// Lists the 5 built-in presets followed by any additional saved profiles, each with its
+/// static permission summary.
+pub(crate) fn chooser_entries(
+    paths: Option<&EnvPaths>,
+) -> (
+    Vec<zeile_ui_rune::EnvironmentRow>,
+    Vec<ChooserTarget>,
+    String,
+) {
+    let profiles = paths.map(list_profiles).unwrap_or_default();
+    let current = paths.map(current_name).unwrap_or_default();
+    let inside_name = paths
+        .and_then(|p| p.inside.as_ref())
+        .and_then(|home| home.file_name())
+        .and_then(|n| n.to_str())
+        .map(str::to_owned);
+    let user_lockfile = paths.and_then(|p| CapabilityLockfile::load(&p.user.lockfile).ok());
+
+    let mut rows = Vec::new();
+    let mut targets = Vec::new();
+
+    for ex in &EXAMPLES {
+        let saved = profiles.iter().find(|p| p.name == ex.name);
+        let (target, badge, preview) = match (paths, saved) {
+            (Some(p), Some(meta)) => {
+                let pv = preview_profile(p, &meta.name, "profile").unwrap_or_else(|e| {
+                    error_preview(&meta.name, &meta.title, &meta.description, "profile", e)
+                });
+                (
+                    ChooserTarget::Profile(meta.name.clone()),
+                    "Preset · saved".to_owned(),
+                    pv,
+                )
+            }
+            _ => {
+                let pv = preview_bundle(&ex.bundle(), "example", user_lockfile.as_ref())
+                    .unwrap_or_else(|e| {
+                        error_preview(ex.name, ex.title, ex.description, "example", e)
+                    });
+                (ChooserTarget::Example(ex.name), "Preset".to_owned(), pv)
+            }
+        };
+        rows.push(zeile_ui_rune::EnvironmentRow {
+            name: ex.name.to_owned(),
+            title: ex.title.to_owned(),
+            description: ex.description.to_owned(),
+            badge,
+            has_profile: saved.is_some(),
+            running_here: inside_name.as_deref() == Some(ex.name),
+            current_setup: current == ex.name,
+            preview,
+        });
+        targets.push(target);
+    }
+
+    let mut extra_profiles = 0usize;
+    if let Some(p) = paths {
+        for meta in &profiles {
+            if example(&meta.name).is_some() {
+                continue;
+            }
+            extra_profiles += 1;
+            let origin_label = if meta.origin == "import" {
+                "Imported"
+            } else {
+                "Profile"
+            };
+            let pv = preview_profile(p, &meta.name, &meta.origin).unwrap_or_else(|e| {
+                error_preview(&meta.name, &meta.title, &meta.description, &meta.origin, e)
+            });
+            rows.push(zeile_ui_rune::EnvironmentRow {
+                name: meta.name.clone(),
+                title: meta.title.clone(),
+                description: if meta.description.is_empty() {
+                    format!("Saved profile `{}`", meta.name)
+                } else {
+                    meta.description.clone()
+                },
+                badge: origin_label.to_owned(),
+                has_profile: true,
+                running_here: inside_name.as_deref() == Some(meta.name.as_str()),
+                current_setup: current == meta.name,
+                preview: pv,
+            });
+            targets.push(ChooserTarget::Profile(meta.name.clone()));
+        }
+    }
+
+    let status = if extra_profiles > 0 {
+        format!("{} presets · {extra_profiles} saved", EXAMPLES.len())
+    } else {
+        format!("{} presets", EXAMPLES.len())
+    };
+    (rows, targets, status)
+}
+
+/// Statically reads, validates, and previews a local `.zeile-env.json` file without running
+/// any bundled plugin code or modifying disk state.
+pub(crate) fn inspect_bundle_file(
+    paths: Option<&EnvPaths>,
+    path: &Path,
+) -> Result<(EnvironmentBundle, zeile_ui_rune::EnvironmentPreview), String> {
+    let bundle = read_bundle_file(path)?;
+    let user_lockfile = paths.and_then(|p| CapabilityLockfile::load(&p.user.lockfile).ok());
+    let preview = preview_bundle(&bundle, "file", user_lockfile.as_ref())?;
+    Ok((bundle, preview))
+}
+
+/// Ensures an isolated profile exists for `target` and seeds approvals for byte-identical
+/// plugins. Never modifies the user's own config.
+pub(crate) fn prepare_launch_target(
+    paths: &EnvPaths,
+    target: &ChooserTarget,
+) -> Result<PreparedLaunch, String> {
+    let source = match target {
+        ChooserTarget::Example(name) => {
+            let ex = example(name).ok_or_else(|| format!("unknown preset `{name}`"))?;
+            Source::Example(ex)
+        }
+        ChooserTarget::Profile(name) => Source::Profile(name.clone()),
+    };
+    let (name, created) = ensure_profile(paths, &source)?;
+    let dir = paths.profile_dir(&name);
+    let targets = Targets::in_dir(&dir.join("config"));
+    let (bundle, _) = source_bundle(paths, &Source::Profile(name.clone()))?;
+    let inspection = inspect(&bundle)?;
+    let seeded = if paths.inside.is_none() {
+        seed_profile_approvals(&paths.user.lockfile, &targets, &inspection)?
+    } else {
+        Vec::new()
+    };
+    let asks = inspection
+        .plugins
+        .iter()
+        .filter(|p| !seeded.contains(&p.name))
+        .map(|p| p.name.clone())
+        .collect();
+    Ok(PreparedLaunch {
+        name,
+        profile_dir: dir,
+        created,
+        seeded,
+        asks,
+    })
+}
+
+/// Imports a validated bundle into a new isolated profile named `profile_name` without
+/// overwriting existing profiles or the user's own config.
+pub(crate) fn import_bundle_profile(
+    paths: &EnvPaths,
+    bundle: &EnvironmentBundle,
+    profile_name: &str,
+) -> Result<PreparedLaunch, String> {
+    let name = profile_name.trim().to_ascii_lowercase();
+    validate_env_name(&name)?;
+    let mut bundle = bundle.clone();
+    bundle.name.clone_from(&name);
+    let inspection = inspect(&bundle)?;
+    let dir = install_profile(paths, &bundle, "import", false)?;
+    let targets = Targets::in_dir(&dir.join("config"));
+    let seeded = if paths.inside.is_none() {
+        seed_profile_approvals(&paths.user.lockfile, &targets, &inspection)?
+    } else {
+        Vec::new()
+    };
+    let asks = inspection
+        .plugins
+        .iter()
+        .filter(|p| !seeded.contains(&p.name))
+        .map(|p| p.name.clone())
+        .collect();
+    Ok(PreparedLaunch {
+        name,
+        profile_dir: dir,
+        created: true,
+        seeded,
+        asks,
+    })
+}
+
+/// Spawns an isolated Zeile window for `prepared` using [`launch_command`]. When `spawn` is
+/// false (isolated tests), verifies command creation without starting an OS child process.
+pub(crate) fn spawn_isolated_window(
+    prepared: &PreparedLaunch,
+    cwd: &Path,
+    spawn: bool,
+) -> Result<bool, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("find the zeile binary: {e}"))?;
+    let mut cmd = launch_command(&exe, &prepared.profile_dir, &prepared.name, cwd, &[]);
+    if !spawn {
+        return Ok(false);
+    }
+    cmd.spawn().map_err(|e| format!("start zeile: {e}"))?;
+    Ok(true)
 }
 
 // ----- CLI ---------------------------------------------------------------------------
@@ -2005,6 +2349,272 @@ mod tests {
         assert!(!paths.root.exists());
         let (code, _, _) = run(&env, &["env", "preview", "nope"]);
         assert_eq!(code, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn controller_with_config(name: &str) -> (PathBuf, PathBuf, crate::controller::Controller) {
+        let dir = crate::test_dir(name);
+        let work = dir.join("work");
+        let config_dir = dir.join("config/zeile");
+        std::fs::create_dir_all(&work).expect("work");
+        std::fs::create_dir_all(&config_dir).expect("config");
+        let config_file = config_dir.join("config.mr");
+        let own = "import editor\npub pure fn config() -> editor.EditorConfig { editor.EditorConfig(theme: \"zeile-dark\") }\n";
+        std::fs::write(&config_file, own).expect("write config");
+        let mut opts = crate::controller::ControllerOptions::isolated(&work);
+        opts.config_path = Some(config_file.clone());
+        opts.plugin_dir = Some(config_dir.join("plugins"));
+        opts.themes_dir = Some(config_dir.join("themes"));
+        opts.lockfile_path = Some(config_dir.join("capabilities.json"));
+        let c = crate::controller::Controller::new(opts);
+        (dir, config_file, c)
+    }
+
+    #[test]
+    fn native_chooser_lists_five_presets_and_saved_profiles_and_launches_isolated() {
+        use zeile_core::{KeyInput, LogicalKey};
+        use zeile_ui_rune::{EditorHost, UiCommand, UiOverlay};
+
+        let (dir, config_file, mut c) = controller_with_config("ui-env-chooser");
+        let before_config = std::fs::read_to_string(&config_file).expect("read config");
+        let paths = EnvPaths::from_controller(&c.opts).expect("env paths");
+
+        // Pre-install one saved profile alongside the 5 built-in presets.
+        let mut custom = example("minimal").expect("minimal").bundle();
+        custom.name = "team-rust".into();
+        custom.title = "Team Rust".into();
+        custom.description = "Shared team profile".into();
+        install_profile(&paths, &custom, "import", false).expect("install");
+
+        // Open via command palette (`>` + `environment` + Enter).
+        c.command(UiCommand::OpenCommandPalette);
+        for ch in "environment".chars() {
+            c.handle_key(KeyInput::char(ch));
+        }
+        let Some(UiOverlay::Picker(p)) = c.overlay() else {
+            panic!("expected command palette");
+        };
+        assert_eq!(
+            p.rows.first().map(|r| r.label.as_str()),
+            Some("Choose environment"),
+            "command palette finds Choose environment: {:?}",
+            p.rows.iter().map(|r| &r.label).collect::<Vec<_>>()
+        );
+        c.handle_key(KeyInput::new(LogicalKey::Enter));
+
+        let Some(UiOverlay::EnvironmentChooser(chooser)) = c.overlay() else {
+            panic!("expected environment chooser overlay");
+        };
+        let names: Vec<&str> = chooser.rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "writer",
+                "engineer",
+                "research",
+                "studio",
+                "minimal",
+                "team-rust"
+            ]
+        );
+        assert_eq!(chooser.rows[0].preview.plugins[0].name, "pulse");
+        assert!(!chooser.rows[0].preview.plugins[0].capabilities.is_empty());
+        assert!(chooser.rows[4].preview.plugins.is_empty());
+        assert_eq!(chooser.rows[5].badge, "Imported");
+
+        // Select Engineer and launch in an isolated profile.
+        c.command(UiCommand::EnvironmentSelect(1));
+        assert!(matches!(
+            c.overlay(),
+            Some(UiOverlay::EnvironmentChooser(ch)) if ch.selected == 1
+        ));
+        c.command(UiCommand::EnvironmentLaunch(1));
+        assert!(c.overlay().is_none(), "chooser closes after launch");
+
+        let launched = c.last_env_launch.as_ref().expect("launch recorded");
+        assert_eq!(launched.prepared.name, "engineer");
+        assert!(!launched.spawned, "isolated test never spawns OS window");
+        assert!(
+            launched
+                .prepared
+                .profile_dir
+                .join("config/config.mr")
+                .is_file()
+        );
+        assert!(
+            launched
+                .prepared
+                .profile_dir
+                .join("config/plugins/structural_editing.mr")
+                .is_file()
+        );
+        assert!(
+            !launched
+                .prepared
+                .profile_dir
+                .join("config/capabilities.json")
+                .exists(),
+            "no plugin pre-approved"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_file).expect("read config"),
+            before_config,
+            "user config stays untouched"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opening_bundle_from_cli_or_file_picker_previews_and_imports_without_overwriting() {
+        use zeile_core::{KeyInput, LogicalKey};
+        use zeile_ui_rune::{EditorHost, UiCommand, UiOverlay};
+
+        let (dir, config_file, mut c) = controller_with_config("ui-env-import");
+        let before_config = std::fs::read_to_string(&config_file).expect("read config");
+        let before_theme = c.theme_id.clone();
+        let before_keymap = c.ws.keymap().preset();
+        let paths = EnvPaths::from_controller(&c.opts).expect("env paths");
+
+        let mut bundle = example("studio").expect("studio").bundle();
+        bundle.name = "shared-studio".into();
+        let bundle_path = c.root.join("shared-studio.zeile-env.json");
+        std::fs::write(&bundle_path, bundle.to_json()).expect("write bundle");
+
+        // 1. CLI path triggers static preview confirmation without running or writing anything.
+        let errs = c.open_cli_paths(std::slice::from_ref(&bundle_path));
+        assert!(errs.is_empty(), "{errs:?}");
+        let Some(UiOverlay::EnvironmentImport(imp)) = c.overlay() else {
+            panic!("expected EnvironmentImport confirmation screen");
+        };
+        assert_eq!(imp.profile_name, "shared-studio");
+        assert!(!imp.name_exists);
+        assert!(imp.error.is_none());
+        let pv = imp.preview.as_ref().expect("preview");
+        assert_eq!(pv.theme, "studio-neon");
+        assert_eq!(pv.plugins.len(), 1);
+        assert_eq!(pv.plugins[0].name, "drawing");
+        assert_eq!(pv.plugins[0].approval, "asks on first launch");
+        assert!(!paths.profile_dir("shared-studio").exists());
+        assert_eq!(c.theme_id, before_theme);
+        assert_eq!(c.ws.keymap().preset(), before_keymap);
+        assert!(c.buffer_for_path(&bundle_path).is_none());
+
+        // Cancel and open via the file picker instead.
+        c.handle_key(KeyInput::new(LogicalKey::Escape));
+        assert!(c.overlay().is_none());
+        c.open_file_picker();
+        c.set_palette_files(&["shared-studio.zeile-env.json"]);
+        c.overlay_pick(0);
+        assert!(matches!(
+            c.overlay(),
+            Some(UiOverlay::EnvironmentImport(imp)) if imp.profile_name == "shared-studio"
+        ));
+
+        // Launch isolated from confirmation screen: creates profile, never touches user config.
+        c.command(UiCommand::EnvironmentImportLaunch);
+        assert!(c.overlay().is_none());
+        let launched = c.last_env_launch.as_ref().expect("launch recorded");
+        assert_eq!(launched.prepared.name, "shared-studio");
+        assert!(
+            paths
+                .profile_dir("shared-studio")
+                .join("config/plugins/drawing.mr")
+                .is_file()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_file).expect("read config"),
+            before_config
+        );
+        assert_eq!(c.theme_id, before_theme);
+        assert_eq!(c.ws.keymap().preset(), before_keymap);
+
+        // Opening the same bundle again flags the existing profile name and refuses overwrite.
+        let opened = c.open_user_path(&bundle_path).expect("open_user_path");
+        assert!(opened.is_none());
+        assert!(matches!(
+            c.overlay(),
+            Some(UiOverlay::EnvironmentImport(imp)) if imp.name_exists
+        ));
+        c.command(UiCommand::EnvironmentImportLaunch);
+        assert!(
+            matches!(c.overlay(), Some(UiOverlay::EnvironmentImport(_))),
+            "overwrite refused while profile name already exists"
+        );
+
+        // Editing the profile name resolves the conflict and imports cleanly into a new profile.
+        c.handle_key(KeyInput::char('-'));
+        c.handle_key(KeyInput::char('2'));
+        assert!(matches!(
+            c.overlay(),
+            Some(UiOverlay::EnvironmentImport(imp))
+                if imp.profile_name == "shared-studio-2" && !imp.name_exists
+        ));
+        c.command(UiCommand::EnvironmentImportSave);
+        assert!(c.overlay().is_none());
+        assert!(
+            paths
+                .profile_dir("shared-studio-2")
+                .join("config/config.mr")
+                .is_file()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_file).expect("read config"),
+            before_config
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn untrusted_bundle_blocks_import_and_keeps_ordinary_file_access_working() {
+        use zeile_ui_rune::{EditorHost, UiCommand, UiOverlay};
+
+        let (dir, config_file, mut c) = controller_with_config("ui-env-untrusted");
+        let before_config = std::fs::read_to_string(&config_file).expect("read config");
+        let paths = EnvPaths::from_controller(&c.opts).expect("env paths");
+
+        // Create a bundle with an impure config() that attempts to call editor.line_count().
+        let mut impure = example("minimal").expect("minimal").bundle();
+        impure.name = "bad-env".into();
+        impure.files.insert(
+            "config.mr".into(),
+            "import editor\npub fn config() -> editor.EditorConfig {\n    let _ = editor.line_count()\n    editor.EditorConfig()\n}\n".into(),
+        );
+        let bad_path = c.root.join("bad.zeile-env.json");
+        std::fs::write(&bad_path, impure.to_json()).expect("write bad bundle");
+
+        let note_path = c.root.join("notes.md");
+        std::fs::write(&note_path, "# Hello\n").expect("write note");
+
+        // Opening both via CLI opens the ordinary file normally and shows the error screen for the bundle.
+        let errs = c.open_cli_paths(&[note_path.clone(), bad_path.clone()]);
+        assert!(errs.is_empty(), "{errs:?}");
+        assert!(
+            c.buffer_for_path(&note_path).is_some(),
+            "ordinary file opened"
+        );
+        let Some(UiOverlay::EnvironmentImport(imp)) = c.overlay() else {
+            panic!("expected confirmation screen with validation error");
+        };
+        assert!(imp.error.is_some());
+        assert!(imp.preview.is_none());
+
+        // Attempting to launch an invalid bundle is refused and nothing is written.
+        c.command(UiCommand::EnvironmentImportLaunch);
+        assert!(matches!(c.overlay(), Some(UiOverlay::EnvironmentImport(_))));
+        assert!(!paths.profile_dir("bad-env").exists());
+        assert!(c.last_env_launch.is_none());
+
+        // Ordinary raw JSON file access remains one action away.
+        c.command(UiCommand::EnvironmentImportOpenRaw);
+        assert!(c.overlay().is_none());
+        assert!(
+            c.buffer_for_path(&bad_path).is_some(),
+            "raw .zeile-env.json opened as ordinary text buffer"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_file).expect("read config"),
+            before_config
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

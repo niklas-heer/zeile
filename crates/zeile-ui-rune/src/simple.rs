@@ -810,6 +810,17 @@ impl EditorHost for SimpleHost {
             UiCommand::ToggleMinimal => self.minimal = !self.minimal,
             UiCommand::ToggleCompactChrome => self.compact = !self.compact,
             UiCommand::OverlayClose | UiCommand::OverlayPick(_) => self.overlay = None,
+            UiCommand::EnvironmentSelect(i) => {
+                if let Some(UiOverlay::EnvironmentChooser(chooser)) = &mut self.overlay
+                    && i < chooser.rows.len()
+                {
+                    chooser.selected = i;
+                }
+            }
+            UiCommand::EnvironmentLaunch(_)
+            | UiCommand::EnvironmentImportLaunch
+            | UiCommand::EnvironmentImportSave
+            | UiCommand::EnvironmentImportOpenRaw => self.overlay = None,
             UiCommand::CapabilityDecision { .. } => self.capability = None,
             UiCommand::ConflictDecision { .. } => self.conflict = None,
             UiCommand::ToggleTerminal => {

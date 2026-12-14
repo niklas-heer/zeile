@@ -686,8 +686,9 @@ impl Controller {
         let mut opened = 0;
         let mut failed = Vec::new();
         for path in paths.iter().filter(|p| !p.is_dir()) {
-            match self.open_path(path) {
-                Ok(_) => opened += 1,
+            match self.open_user_path(path) {
+                Ok(Some(_)) => opened += 1,
+                Ok(None) => {}
                 Err(e) => failed.push(e),
             }
         }

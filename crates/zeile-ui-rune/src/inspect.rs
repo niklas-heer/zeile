@@ -412,6 +412,8 @@ fn overlay_key(o: &UiOverlay) -> &'static str {
         UiOverlay::Prompt(_) => "overlay-prompt",
         UiOverlay::ThemePicker(_) => "overlay-theme-picker",
         UiOverlay::KeymapPicker(_) => "overlay-keymap-picker",
+        UiOverlay::EnvironmentChooser(_) => "overlay-environment-chooser",
+        UiOverlay::EnvironmentImport(_) => "overlay-environment-import",
     }
 }
 
@@ -461,6 +463,8 @@ fn region(s: &UiState, key: &str) -> Option<String> {
         "overlay-search" => return fixed("global_search"),
         "overlay-theme-picker" => return fixed("theme_picker"),
         "overlay-keymap-picker" => return fixed("keymap_picker"),
+        "overlay-environment-chooser" => return fixed("environment_chooser"),
+        "overlay-environment-import" => return fixed("environment_import"),
         "overlay-hover" => return fixed("hover"),
         "overlay-completion" => return fixed("completion"),
         "overlay-prompt" => return fixed("prompt"),

@@ -228,6 +228,14 @@ fn hero(t: &Theme) -> El {
             "New Note",
             "Create a new Markdown note",
             UiCommand::NewNote,
+        ))
+        .child(quiet_action(
+            t,
+            "start-environments",
+            "layers",
+            "Environments",
+            "Preview and launch preset or saved environments in an isolated window",
+            UiCommand::OpenEnvironments,
         ));
     col()
         .key("start-hero")
@@ -788,7 +796,13 @@ mod tests {
     use crate::state::UiState;
     use crate::theme::{Theme, ThemePalette};
 
-    const ACTION_KEYS: [&str; 4] = ["start-make-yours", "start-tour", "start-open", "start-note"];
+    const ACTION_KEYS: [&str; 5] = [
+        "start-make-yours",
+        "start-tour",
+        "start-open",
+        "start-note",
+        "start-environments",
+    ];
 
     const KEYMAP_KEYS: [&str; 6] = [
         "start-keymap-helix",
@@ -1062,10 +1076,13 @@ mod tests {
 
         rt.click("start-open");
         rt.frame(1.0 / 60.0);
+        rt.click("start-environments");
+        rt.frame(1.0 / 60.0);
         rt.click("start-note");
         rt.frame(1.0 / 60.0);
         let cmds = commands(&rt);
         assert!(cmds.contains(&UiCommand::OpenFilePicker), "{cmds:?}");
+        assert!(cmds.contains(&UiCommand::OpenEnvironments), "{cmds:?}");
         assert!(cmds.contains(&UiCommand::NewNote), "{cmds:?}");
     }
 

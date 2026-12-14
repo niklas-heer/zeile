@@ -133,12 +133,9 @@ fn main() {
         c.restore_preferences();
     }
     if !files.is_empty() {
-        for f in &files {
-            if let Err(e) = c.open_path(f) {
-                eprintln!("zeile: {e}");
-            }
+        for e in c.open_cli_paths(&files) {
+            eprintln!("zeile: {e}");
         }
-        c.drop_empty_scratch();
     } else if scripted {
         scenes::welcome(&mut c);
     } else if launched_from_root || c.restore_session() == 0 {

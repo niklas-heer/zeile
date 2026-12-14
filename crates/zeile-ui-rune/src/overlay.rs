@@ -3,13 +3,13 @@
 //! and quit modals.
 
 use rune::tok::TextStyle;
-use rune::{Align, Color, Cx, El, Side, Span, Transition, col, el, row, text};
+use rune::{Align, Color, Cx, El, ScrollSpec, Side, Span, Transition, col, el, row, text};
 
 use crate::chrome::{keycap, keycaps};
 use crate::host::{
-    CapabilityPrompt, CompletionOverlay, HoverCard, KeymapPickerOverlay, PalettePreview,
-    PickerKind, PickerOverlay, PromptOverlay, QuitConfirm, SearchOverlay, ThemePickerOverlay,
-    ThemeRow, UiCommand, UiOverlay,
+    CapabilityPrompt, CompletionOverlay, EnvironmentChooserOverlay, EnvironmentImportOverlay,
+    EnvironmentPreview, HoverCard, KeymapPickerOverlay, PalettePreview, PickerKind, PickerOverlay,
+    PromptOverlay, QuitConfirm, SearchOverlay, ThemePickerOverlay, ThemeRow, UiCommand, UiOverlay,
 };
 use crate::icons;
 use crate::metrics::{PREVIEW_MIN_WINDOW_W, STATUS_H, THEME_SHEET_W};
@@ -509,6 +509,7 @@ fn category_tone(t: &Theme, category: &str) -> Color {
         "Window" | "View" => t.operator,
         "Editing" => t.success,
         "Plugin" => t.macro_,
+        "Environment" => t.accent,
         "File" => t.accent,
         _ => t.muted,
     }
@@ -837,7 +838,664 @@ pub(crate) fn render_overlay(
         UiOverlay::Prompt(p) => prompt(t, p),
         UiOverlay::ThemePicker(p) => theme_picker(s, t, p),
         UiOverlay::KeymapPicker(p) => keymap_picker(t, p),
+        UiOverlay::EnvironmentChooser(p) => environment_chooser(t, p, cx.window_size().0),
+        UiOverlay::EnvironmentImport(p) => environment_import(t, p, cx.window_size().0),
     }
+}
+
+/// Small tonal badge used in environment rows and permission summaries.
+fn env_badge(t: &Theme, label: &str, tone: Color) -> El {
+    el().px(6.0)
+        .h(18.0)
+        .radius(5.0)
+        .center()
+        .shrink_by(0.0)
+        .fill(tone.alpha(if t.dark { 0.15 } else { 0.12 }))
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(10.0, 650.0))
+                .color(tone)
+                .nowrap(),
+        )
+}
+
+/// One labeled metadata line inside an environment preview.
+fn env_meta_row(t: &Theme, label: &str, value: String) -> El {
+    row()
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .items_start()
+        .child(
+            text(label.to_owned())
+                .w(68.0)
+                .shrink_by(0.0)
+                .font(TextStyle::new(11.0, 600.0).mono())
+                .color(t.dim)
+                .nowrap(),
+        )
+        .child(
+            text(value)
+                .grow(1.0)
+                .min_w(0.0)
+                .font(TextStyle::new(11.5, 450.0))
+                .color(t.text)
+                .wrap(),
+        )
+}
+
+/// Shared static preview card: settings summary + statically proved Morrow plugin permissions.
+fn environment_preview_body(t: &Theme, pv: &EnvironmentPreview, key_prefix: &str) -> El {
+    let mut body = col()
+        .key(format!("{key_prefix}-preview"))
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0);
+    if let Some(err) = &pv.error {
+        return body.child(
+            row()
+                .key(format!("{key_prefix}-error"))
+                .w_full()
+                .min_w(0.0)
+                .padding(10.0)
+                .gap(8.0)
+                .radius(8.0)
+                .fill(t.error.alpha(if t.dark { 0.14 } else { 0.10 }))
+                .border(1.0, t.error.alpha(0.45))
+                .items_start()
+                .child(icons::glyph("alert", 14.0, t.error))
+                .child(
+                    text(err.clone())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .font(TextStyle::new(12.0, 450.0))
+                        .color(t.text)
+                        .wrap(),
+                ),
+        );
+    }
+    let title_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(pv.title.clone())
+                .font(TextStyle::new(14.0, 700.0))
+                .color(t.text)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            text(pv.name.clone())
+                .font(TextStyle::new(11.5, 500.0).mono())
+                .color(t.dim)
+                .nowrap(),
+        )
+        .children((!pv.origin.is_empty()).then(|| env_badge(t, &pv.origin, t.muted)));
+    body = body.child(title_row);
+    if !pv.description.is_empty() {
+        body = body.child(
+            text(pv.description.clone())
+                .font(TextStyle::new(12.0, 450.0))
+                .color(t.muted)
+                .min_w(0.0)
+                .wrap(),
+        );
+    }
+    let keymap_val = if pv.extra_keybindings > 0 {
+        format!("{} (+{} bindings)", pv.keymap, pv.extra_keybindings)
+    } else {
+        pv.keymap.clone()
+    };
+    let theme_val = if pv.bundled_themes.is_empty() {
+        pv.theme.clone()
+    } else {
+        format!("{} (bundles: {})", pv.theme, pv.bundled_themes.join(", "))
+    };
+    let mut meta = col()
+        .w_full()
+        .min_w(0.0)
+        .padding(9.0)
+        .gap(4.0)
+        .radius(8.0)
+        .fill(t.bg)
+        .border(1.0, t.hairline)
+        .child(env_meta_row(t, "theme", theme_val))
+        .child(env_meta_row(t, "keymap", keymap_val))
+        .child(env_meta_row(
+            t,
+            "type",
+            format!("{} pt · {}% line height", pv.font_size, pv.line_height_pct),
+        ))
+        .child(env_meta_row(t, "layout", pv.layout.clone()));
+    if !pv.shared_modules.is_empty() {
+        meta = meta.child(env_meta_row(
+            t,
+            "modules",
+            pv.shared_modules
+                .iter()
+                .map(|m| format!("shared.{m}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+    if !pv.enabled_plugins.is_empty() {
+        meta = meta.child(env_meta_row(t, "plugins", pv.enabled_plugins.join(", ")));
+    }
+    body = body.child(meta);
+
+    let mut perms = col()
+        .key(format!("{key_prefix}-permissions"))
+        .w_full()
+        .min_w(0.0)
+        .padding(9.0)
+        .gap(6.0)
+        .radius(8.0)
+        .fill(t.raised)
+        .border(1.0, t.hairline)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .justify_between()
+                .center_y()
+                .child(
+                    text("Plugin permissions")
+                        .font(TextStyle::new(11.5, 700.0))
+                        .color(t.text),
+                )
+                .child(
+                    text("static Morrow check")
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(t.dim),
+                ),
+        );
+    if pv.plugins.is_empty() {
+        perms = perms.child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(icons::glyph("circle-check", 13.0, t.success))
+                .child(
+                    text("No bundled plugins — pure configuration only")
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(t.success)
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        );
+    } else {
+        for plugin in &pv.plugins {
+            let approval_tone = match plugin.approval.as_str() {
+                "approved" => t.success,
+                "changed code: asks again" => t.warning,
+                _ => t.info,
+            };
+            let mut block = col().w_full().min_w(0.0).gap(3.0).child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        text(plugin.name.clone())
+                            .font(TextStyle::new(12.0, 650.0).mono())
+                            .color(t.text)
+                            .nowrap(),
+                    )
+                    .child(env_badge(t, &plugin.approval, approval_tone)),
+            );
+            if plugin.capabilities.is_empty() {
+                block = block.child(
+                    text("• Pure plugin (no editor access)")
+                        .font(TextStyle::new(11.5, 450.0))
+                        .color(t.success)
+                        .min_w(0.0)
+                        .wrap(),
+                );
+            } else {
+                for cap in &plugin.capabilities {
+                    block = block.child(
+                        text(format!("• {cap}"))
+                            .font(TextStyle::new(11.5, 450.0))
+                            .color(t.muted)
+                            .min_w(0.0)
+                            .wrap(),
+                    );
+                }
+            }
+            perms = perms.child(block);
+        }
+    }
+    body.child(perms)
+}
+
+/// Native environments chooser: 5 presets + saved profiles, live permission summary, and
+/// launch in an isolated window without touching the user's own config.
+fn environment_chooser(t: &Theme, p: &EnvironmentChooserOverlay, window_w: f32) -> El {
+    let wide = window_w >= 900.0;
+    let width = if wide {
+        (window_w - 48.0).clamp(620.0, 860.0)
+    } else {
+        (window_w - 32.0).clamp(320.0, 620.0)
+    };
+    let selected = p.selected.min(p.rows.len().saturating_sub(1));
+    let selected_row = p.rows.get(selected);
+    let can_launch = selected_row.is_some_and(|r| r.preview.error.is_none());
+
+    let header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .pb(4.0)
+        .child(icons::glyph("layers", 15.0, t.accent))
+        .child(
+            text("Environments")
+                .font(TextStyle::new(14.5, 700.0))
+                .color(t.text)
+                .nowrap(),
+        )
+        .children((!p.status.is_empty()).then(|| env_badge(t, &p.status, t.muted)))
+        .child(el().grow(1.0).min_w(0.0))
+        .child(
+            text("↑↓ preview · ⏎ launch isolated · esc close")
+                .font(TextStyle::new(10.5, 450.0))
+                .color(t.dim)
+                .nowrap(),
+        )
+        .child(
+            el().key("environment-chooser-close")
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .hover_fill(t.raised)
+                .label("Close")
+                .on_press(|s: &mut UiState| s.host.command(UiCommand::OverlayClose))
+                .child(icons::glyph("x", 13.0, t.dim)),
+        );
+
+    let mut list = col()
+        .key("environment-list")
+        .min_w(0.0)
+        .gap(3.0)
+        .scroll(ScrollSpec::default());
+    if wide {
+        list = list.w(290.0).max_h(440.0);
+    } else {
+        list = list.w_full().max_h(190.0);
+    }
+    for (i, r) in p.rows.iter().enumerate() {
+        let sel = i == selected;
+        let badge_tone = if r.running_here {
+            t.success
+        } else if r.has_profile {
+            t.accent
+        } else {
+            t.muted
+        };
+        let mut head = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .child(
+                text(r.title.clone())
+                    .font(TextStyle::new(13.0, if sel { 700.0 } else { 550.0 }))
+                    .color(t.text)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(env_badge(t, &r.badge, badge_tone));
+        if r.running_here {
+            head = head.child(env_badge(t, "running", t.success));
+        } else if r.current_setup {
+            head = head.child(env_badge(t, "active", t.info));
+        }
+        list = list.child(motion::quick(
+            col()
+                .key(format!("environment-row-{i}"))
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(8.0)
+                .gap(3.0)
+                .radius(8.0)
+                .fill(if sel { t.accent_soft } else { t.raised })
+                .border(1.0, if sel { t.accent } else { t.hairline })
+                .hover_border(if sel { t.accent } else { t.hairline_strong })
+                .on_press(move |s: &mut UiState| {
+                    s.host.command(UiCommand::EnvironmentSelect(i));
+                })
+                .child(head)
+                .child(
+                    text(r.description.clone())
+                        .font(TextStyle::new(11.0, 450.0))
+                        .color(t.muted)
+                        .w_full()
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        ));
+    }
+
+    let mut detail = col()
+        .min_w(0.0)
+        .gap(8.0)
+        .max_h(440.0)
+        .scroll(ScrollSpec::default());
+    if wide {
+        detail = detail.grow(1.0);
+    } else {
+        detail = detail.w_full();
+    }
+    if let Some(r) = selected_row {
+        detail = detail.child(environment_preview_body(t, &r.preview, "environment"));
+    }
+
+    let body = if wide {
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(12.0)
+            .items_start()
+            .child(list)
+            .child(detail)
+    } else {
+        col()
+            .w_full()
+            .min_w(0.0)
+            .gap(10.0)
+            .child(list)
+            .child(detail)
+    };
+
+    let launch_btn = if can_launch {
+        modal_button(
+            t,
+            "environment-launch",
+            "Launch in isolated window  ⏎",
+            Some(t.success),
+            UiCommand::EnvironmentLaunch(selected),
+        )
+    } else {
+        el().key("environment-launch")
+            .px(14.0)
+            .py(7.0)
+            .radius(8.0)
+            .fill(t.raised)
+            .border(1.0, t.hairline)
+            .child(
+                text("Launch in isolated window")
+                    .font(TextStyle::new(12.5, 600.0))
+                    .color(t.dim),
+            )
+    };
+
+    let footer = row()
+        .w_full()
+        .min_w(0.0)
+        .pt(6.0)
+        .gap(10.0)
+        .center_y()
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
+        .child(
+            text("Opens an isolated window. Your own config stays untouched.")
+                .grow(1.0)
+                .min_w(0.0)
+                .font(TextStyle::new(11.0, 450.0))
+                .color(t.dim)
+                .wrap(),
+        )
+        .child(modal_button(
+            t,
+            "environment-cancel",
+            "Cancel",
+            None,
+            UiCommand::OverlayClose,
+        ))
+        .child(launch_btn);
+
+    let card = panel_card(t, "environment-chooser-card", width)
+        .padding(14.0)
+        .gap(10.0)
+        .child(header)
+        .child(body)
+        .child(footer);
+
+    scrim(t, "overlay-environment-chooser", true)
+        .pt(56.0)
+        .child(card)
+}
+
+/// Confirmation screen when opening a local `.zeile-env.json` bundle: shows the profile
+/// name and static permission summary without running any code, and lets the user launch
+/// in an isolated window, import as a profile, or open the raw JSON file.
+fn environment_import(t: &Theme, p: &EnvironmentImportOverlay, window_w: f32) -> El {
+    let width = (window_w - 40.0).clamp(340.0, 640.0);
+    let can_confirm =
+        p.error.is_none() && p.preview.is_some() && !p.name_exists && p.name_error.is_none();
+
+    let header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(icons::glyph("file-json", 16.0, t.accent))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text("Import environment bundle")
+                        .font(TextStyle::new(15.0, 700.0))
+                        .color(t.text),
+                )
+                .child(
+                    text(p.source_path.clone())
+                        .font(TextStyle::new(11.0, 450.0).mono())
+                        .color(t.dim)
+                        .min_w(0.0)
+                        .truncate_head(),
+                ),
+        )
+        .child(env_badge(t, "nothing ran", t.success))
+        .child(
+            el().key("environment-import-close")
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .hover_fill(t.raised)
+                .label("Close")
+                .on_press(|s: &mut UiState| s.host.command(UiCommand::OverlayClose))
+                .child(icons::glyph("x", 13.0, t.dim)),
+        );
+
+    let name_status = if p.name_exists {
+        "name taken"
+    } else if p.name_error.is_some() {
+        "invalid"
+    } else {
+        "isolated profile"
+    };
+    let mut name_section = col()
+        .key("environment-import-name")
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .child(query_line(t, "Profile", &p.profile_name, name_status));
+    if p.name_exists {
+        name_section = name_section.child(
+            row()
+                .key("environment-import-conflict")
+                .w_full()
+                .min_w(0.0)
+                .px(8.0)
+                .py(6.0)
+                .gap(6.0)
+                .radius(6.0)
+                .fill(t.warning.alpha(if t.dark { 0.14 } else { 0.12 }))
+                .border(1.0, t.warning.alpha(0.45))
+                .center_y()
+                .child(icons::glyph("alert", 13.0, t.warning))
+                .child(
+                    text(format!(
+                        "Profile “{}” already exists. Type a different name so existing profiles are not overwritten.",
+                        p.profile_name
+                    ))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .font(TextStyle::new(11.5, 500.0))
+                    .color(t.text)
+                    .wrap(),
+                ),
+        );
+    } else if let Some(err) = &p.name_error {
+        name_section = name_section.child(
+            text(err.clone())
+                .font(TextStyle::new(11.5, 500.0))
+                .color(t.warning)
+                .wrap(),
+        );
+    } else if p.error.is_none() {
+        name_section = name_section.child(
+            text(format!(
+                "Saves into isolated profile “{}”. Your own config is never overwritten.",
+                p.profile_name
+            ))
+            .font(TextStyle::new(11.0, 450.0))
+            .color(t.dim)
+            .wrap(),
+        );
+    }
+
+    let mut content = col()
+        .w_full()
+        .min_w(0.0)
+        .max_h(360.0)
+        .gap(8.0)
+        .scroll(ScrollSpec::default());
+    if let Some(err) = &p.error {
+        content = content.child(
+            col()
+                .key("environment-import-error")
+                .w_full()
+                .min_w(0.0)
+                .padding(10.0)
+                .gap(6.0)
+                .radius(8.0)
+                .fill(t.error.alpha(if t.dark { 0.14 } else { 0.10 }))
+                .border(1.0, t.error.alpha(0.45))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_start()
+                        .child(icons::glyph("alert", 14.0, t.error))
+                        .child(
+                            text(err.clone())
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .font(TextStyle::new(12.0, 500.0))
+                                .color(t.text)
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    text("No code from this file ran. You can still open it as raw JSON to inspect or edit it.")
+                        .font(TextStyle::new(11.0, 450.0))
+                        .color(t.muted)
+                        .wrap(),
+                ),
+        );
+    } else if let Some(pv) = &p.preview {
+        content = content.child(environment_preview_body(t, pv, "environment-import"));
+    }
+
+    let save_btn = if can_confirm {
+        modal_button(
+            t,
+            "environment-import-save",
+            "Import profile",
+            None,
+            UiCommand::EnvironmentImportSave,
+        )
+    } else {
+        el().key("environment-import-save")
+            .px(12.0)
+            .py(7.0)
+            .radius(8.0)
+            .fill(t.raised)
+            .border(1.0, t.hairline)
+            .child(
+                text("Import profile")
+                    .font(TextStyle::new(12.0, 600.0))
+                    .color(t.dim),
+            )
+    };
+    let launch_btn = if can_confirm {
+        modal_button(
+            t,
+            "environment-import-launch",
+            "Launch isolated  ⏎",
+            Some(t.success),
+            UiCommand::EnvironmentImportLaunch,
+        )
+    } else {
+        el().key("environment-import-launch")
+            .px(14.0)
+            .py(7.0)
+            .radius(8.0)
+            .fill(t.raised)
+            .border(1.0, t.hairline)
+            .child(
+                text("Launch isolated")
+                    .font(TextStyle::new(12.5, 600.0))
+                    .color(t.dim),
+            )
+    };
+
+    let footer = row()
+        .w_full()
+        .min_w(0.0)
+        .pt(6.0)
+        .gap(8.0)
+        .flex_wrap()
+        .center_y()
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
+        .child(modal_button(
+            t,
+            "environment-import-open-raw",
+            "Open raw JSON",
+            None,
+            UiCommand::EnvironmentImportOpenRaw,
+        ))
+        .child(el().grow(1.0).min_w(0.0))
+        .child(modal_button(
+            t,
+            "environment-import-cancel",
+            "Cancel",
+            None,
+            UiCommand::OverlayClose,
+        ))
+        .child(save_btn)
+        .child(launch_btn);
+
+    let card = panel_card(t, "environment-import-card", width)
+        .padding(16.0)
+        .gap(10.0)
+        .child(header)
+        .children(p.error.is_none().then_some(name_section))
+        .child(content)
+        .child(footer);
+
+    scrim(t, "overlay-environment-import", true)
+        .justify_center()
+        .child(card)
 }
 
 fn modal_button(t: &Theme, key: &str, label: &str, tone: Option<Color>, cmd: UiCommand) -> El {

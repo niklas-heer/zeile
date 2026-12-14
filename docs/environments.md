@@ -9,6 +9,15 @@ zeile env launch writer
 
 The second command opens a new Zeile window that uses the Writer environment. Your own config, plugins, sessions and stats stay as they are.
 
+## Choose an environment in Zeile
+
+You can also browse and launch environments from inside Zeile:
+
+- Click **Environments** on the Start Page, or
+- Open the command palette and run **Choose environment** (or run `:env` on the command line).
+
+The chooser lists the five built-in presets followed by your saved profiles. Moving through the list previews each environment's theme, keymap, layout and statically proved plugin permissions without running any plugin code. Press `Enter` or click **Launch in isolated window** to open the selected environment in a separate window while leaving your own config untouched.
+
 ## Example environments
 
 | Name | Keymap | Theme | What it is for |
@@ -119,7 +128,17 @@ zeile env launch my-setup
 
 Pass a second name to import under a different name (`zeile env import FILE work`), or `--force` to replace an existing profile's files. Replacing keeps the profile's sessions and stats.
 
-You can also launch or switch to a bundle file directly: `zeile env launch ./my-setup.zeile-env.json`.
+You can also open a local `.zeile-env.json` file directly in Zeile: pass its path on the command line (`zeile ./my-setup.zeile-env.json`), pick it from the file picker, or drop it onto the window.
+
+Zeile validates the bundle statically without running any bundled code and shows a confirmation screen with:
+
+- the profile name (editable so you can pick a new name if a profile with that name already exists),
+- the theme, keymap, layout, bundled themes and shared modules,
+- the static Morrow permission summary for each bundled plugin.
+
+From that screen you can **Launch isolated** (saves the new profile and opens it in an isolated window without touching your own config), **Import profile** (saves it without launching), **Cancel**, or **Open raw JSON** to open the file as an ordinary text buffer.
+
+From the CLI, you can also launch or switch to a bundle file directly: `zeile env launch ./my-setup.zeile-env.json`.
 
 ## Plugin permissions
 

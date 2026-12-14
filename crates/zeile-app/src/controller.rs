@@ -246,6 +246,14 @@ impl PromptState {
     }
 }
 
+/// The last isolated environment launch prepared by this controller (used for diagnostics
+/// and deterministic tests when `ControllerOptions::system` is false).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EnvLaunchRecord {
+    pub(crate) prepared: crate::environments::PreparedLaunch,
+    pub(crate) spawned: bool,
+}
+
 /// The editor behind the UI.
 pub struct Controller {
     pub(crate) ws: Workspace,
@@ -289,6 +297,7 @@ pub struct Controller {
     pub(crate) sidebar_plugin: Option<String>,
     pub(crate) sidebar: Vec<SidebarPanel>,
     pub(crate) overlay: Option<OverlayState>,
+    pub(crate) last_env_launch: Option<EnvLaunchRecord>,
     pub(crate) prompt: Option<PromptState>,
     conflict: Option<(BufferId, ConflictBanner)>,
     /// The unsaved-changes confirmation after a vetoed window close.
@@ -470,6 +479,7 @@ impl Controller {
             sidebar_plugin: None,
             sidebar: Vec::new(),
             overlay: None,
+            last_env_launch: None,
             prompt: None,
             conflict: None,
             quit_confirm: None,
@@ -675,6 +685,47 @@ impl Controller {
             .map_err(|e| format!("{}: {e:?}", path.display()))?;
         self.after_open(id);
         Ok(id)
+    }
+
+    /// Opens a user-chosen path (file picker, CLI argument, or drag-and-drop). Local
+    /// `.zeile-env.json` bundles open in the static confirmation preview instead of running
+    /// anything or overwriting config; ordinary files open normally.
+    pub fn open_user_path(&mut self, path: &Path) -> Result<Option<BufferId>, String> {
+        if crate::environments::is_bundle_path(path) && std::fs::symlink_metadata(path).is_ok() {
+            self.open_environment_import(path);
+            return Ok(None);
+        }
+        self.open_path(path).map(Some)
+    }
+
+    /// Opens CLI file arguments. Ordinary files open as text buffers; a `.zeile-env.json`
+    /// bundle triggers the static confirmation screen without executing any bundled code.
+    pub fn open_cli_paths(&mut self, files: &[PathBuf]) -> Vec<String> {
+        let mut errors = Vec::new();
+        let mut opened_normal = 0usize;
+        let mut bundle_path: Option<PathBuf> = None;
+        for f in files {
+            if crate::environments::is_bundle_path(f) && std::fs::symlink_metadata(f).is_ok() {
+                if bundle_path.is_none() {
+                    bundle_path = Some(f.clone());
+                }
+                continue;
+            }
+            match self.open_path(f) {
+                Ok(_) => opened_normal += 1,
+                Err(e) => errors.push(e),
+            }
+        }
+        if opened_normal > 0 {
+            self.drop_empty_scratch();
+        }
+        if let Some(path) = bundle_path {
+            if opened_normal == 0 && !self.offline {
+                self.open_start_page();
+            }
+            self.open_environment_import(&path);
+        }
+        errors
     }
 
     /// Opens in-memory text as a buffer named `path` (which need not exist).
@@ -2262,6 +2313,10 @@ impl Controller {
                 }
                 true
             }
+            "env" | "environments" => {
+                self.open_environments();
+                true
+            }
             "terminal" | "term" => {
                 if arg.is_empty() {
                     self.toggle_terminal();
@@ -2868,6 +2923,8 @@ impl Controller {
                 | "theme"
                 | "themes"
                 | "keymap"
+                | "env"
+                | "environments"
                 | "terminal"
                 | "term"
                 | "projects"
@@ -3255,6 +3312,12 @@ impl EditorHost for Controller {
             UiCommand::OpenBufferPicker => self.open_buffer_picker(),
             UiCommand::OpenThemePicker => self.open_theme_picker(),
             UiCommand::OpenKeymapPicker => self.open_keymap_picker(),
+            UiCommand::OpenEnvironments => self.open_environments(),
+            UiCommand::EnvironmentSelect(i) => self.select_environment(i),
+            UiCommand::EnvironmentLaunch(i) => self.launch_environment(i),
+            UiCommand::EnvironmentImportLaunch => self.environment_import_confirm(true),
+            UiCommand::EnvironmentImportSave => self.environment_import_confirm(false),
+            UiCommand::EnvironmentImportOpenRaw => self.environment_import_open_raw(),
             UiCommand::OpenInspector => self.toggle_inspector(),
             UiCommand::OpenVaultGraph => self.toggle_vault_graph(),
             UiCommand::OpenOrgAgenda => self.open_org_agenda(),

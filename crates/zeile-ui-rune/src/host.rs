@@ -341,6 +341,18 @@ pub enum UiCommand {
     OpenThemePicker,
     /// The keymap home picker (Helix, Neovim, Emacs, Doom, VS Code, Zed).
     OpenKeymapPicker,
+    /// The native environments chooser (presets + saved profiles).
+    OpenEnvironments,
+    /// Select row `index` in the environments chooser to preview its permissions.
+    EnvironmentSelect(usize),
+    /// Launch row `index` of the environments chooser in an isolated window.
+    EnvironmentLaunch(usize),
+    /// Import the previewed `.zeile-env.json` bundle as an isolated profile and launch it.
+    EnvironmentImportLaunch,
+    /// Import the previewed `.zeile-env.json` bundle as a saved profile without launching.
+    EnvironmentImportSave,
+    /// Open the previewed `.zeile-env.json` file as an ordinary raw JSON buffer.
+    EnvironmentImportOpenRaw,
     /// Toggle the plugin, extension, and config inspector in the sidebar.
     OpenInspector,
     /// Toggle the Knowledge Graph pane (and the vault backlinks sidebar).
@@ -799,6 +811,87 @@ pub enum UiOverlay {
     ThemePicker(ThemePickerOverlay),
     /// The keymap home picker.
     KeymapPicker(KeymapPickerOverlay),
+    /// Native environments chooser: presets + saved profiles with permission summary.
+    EnvironmentChooser(EnvironmentChooserOverlay),
+    /// Confirmation screen when opening a local `.zeile-env.json` environment bundle.
+    EnvironmentImport(EnvironmentImportOverlay),
+}
+
+/// One bundled plugin and its statically proved editor access inside an environment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnvironmentPluginSummary {
+    pub name: String,
+    /// Plain-English capability lines (`CapabilitySummary::describe`).
+    pub capabilities: Vec<String>,
+    /// Approval state on first launch (`approved`, `asks on first launch`, `changed code: asks again`).
+    pub approval: String,
+}
+
+/// Static preview of an environment's settings and bundled plugin permissions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnvironmentPreview {
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    /// `example`, `profile`, `import`, `file`, etc.
+    pub origin: String,
+    pub theme: String,
+    pub keymap: String,
+    pub extra_keybindings: usize,
+    pub font_size: u32,
+    pub line_height_pct: u32,
+    pub layout: String,
+    pub enabled_plugins: Vec<String>,
+    pub bundled_themes: Vec<String>,
+    pub shared_modules: Vec<String>,
+    /// Bundled user plugins and what Morrow proves they can reach.
+    pub plugins: Vec<EnvironmentPluginSummary>,
+    /// Static inspection error if the profile or bundle could not be checked.
+    pub error: Option<String>,
+}
+
+/// One environment listed in the native environments chooser.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnvironmentRow {
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    /// Short kind badge (`Preset`, `Preset · saved`, `Imported`, `Profile`).
+    pub badge: String,
+    /// True when a saved profile folder already exists for this name.
+    pub has_profile: bool,
+    /// True when this process runs inside this environment.
+    pub running_here: bool,
+    /// True when the user's setup was switched to this environment.
+    pub current_setup: bool,
+    /// Static settings and permission preview for this environment.
+    pub preview: EnvironmentPreview,
+}
+
+/// The native environments chooser overlay: presets and saved profiles with live preview.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnvironmentChooserOverlay {
+    pub rows: Vec<EnvironmentRow>,
+    pub selected: usize,
+    pub status: String,
+}
+
+/// Confirmation screen shown when opening a local `.zeile-env.json` bundle.
+/// Nothing in the bundle runs automatically; the user reviews the profile name and
+/// static permission summary, then chooses to launch in an isolated window, import as a
+/// saved profile, open the raw JSON, or cancel.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnvironmentImportOverlay {
+    pub source_path: String,
+    pub profile_name: String,
+    /// True when a saved profile with `profile_name` already exists on disk.
+    pub name_exists: bool,
+    /// Validation error for `profile_name`, if invalid.
+    pub name_error: Option<String>,
+    /// Static bundle inspection error, if the file is not a valid environment bundle.
+    pub error: Option<String>,
+    /// Static settings and permission preview when the bundle passed inspection.
+    pub preview: Option<EnvironmentPreview>,
 }
 
 /// The live theme picker.

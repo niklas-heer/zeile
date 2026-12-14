@@ -7,7 +7,7 @@
 //! into workspace search.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use zeile_core::{
     BufferId, BufferKind, ByteOffset, ChangeSet, CommandId, DocumentText, Edit, KeyInput,
@@ -22,9 +22,10 @@ use zeile_services::{
     FilePreview, LspCompletionItem, PickerCandidate, RequestId, SearchHit, SyntaxEngine, SyntaxSpan,
 };
 use zeile_ui_rune::{
-    CompletionOverlay, CompletionRow, HoverCard, KeymapPickerOverlay, KeymapRow, PalettePreview,
-    PickerKind, PickerOverlay, PickerRow, PreviewLine, PromptOverlay, SearchOverlay, SearchRow,
-    ThemePickerOverlay, ThemeRow, UiOverlay,
+    CompletionOverlay, CompletionRow, EnvironmentChooserOverlay, EnvironmentImportOverlay,
+    HoverCard, KeymapPickerOverlay, KeymapRow, PalettePreview, PickerKind, PickerOverlay,
+    PickerRow, PreviewLine, PromptOverlay, SearchOverlay, SearchRow, ThemePickerOverlay, ThemeRow,
+    UiOverlay,
 };
 
 use crate::controller::Controller;
@@ -100,6 +101,8 @@ enum PaletteEntry {
     /// A setting of the catalog, by id: a toggle flips, anything else opens in the Config
     /// Studio.
     Setting(&'static str),
+    /// Opens the native environments chooser (presets + saved profiles).
+    Environments,
 }
 
 /// Rows of one palette scope with what each opens and the status beside the query.
@@ -237,6 +240,13 @@ enum OverlayData {
     },
     /// Keymap homes by row.
     Keymaps(Vec<KeymapPreset>),
+    /// Native environments chooser: presets + saved profiles by row.
+    Environments(Vec<crate::environments::ChooserTarget>),
+    /// Confirmation screen for an opened local `.zeile-env.json` bundle.
+    EnvironmentImport {
+        path: PathBuf,
+        bundle: Option<crate::environments::EnvironmentBundle>,
+    },
 }
 
 /// The open overlay: what the UI draws plus what its rows mean.
@@ -315,6 +325,7 @@ impl OverlayState {
                 | UiOverlay::Search(_)
                 | UiOverlay::Prompt(_)
                 | UiOverlay::ThemePicker(_)
+                | UiOverlay::EnvironmentImport(_)
         )
     }
 
@@ -344,6 +355,7 @@ impl OverlayState {
             UiOverlay::Search(s) => s.query.clone(),
             UiOverlay::Prompt(p) => p.input.clone(),
             UiOverlay::ThemePicker(p) => p.query.clone(),
+            UiOverlay::EnvironmentImport(p) => p.profile_name.clone(),
             _ => String::new(),
         }
     }
@@ -359,6 +371,7 @@ impl OverlayState {
             UiOverlay::Search(s) => s.query = query,
             UiOverlay::Prompt(p) => p.input = query,
             UiOverlay::ThemePicker(p) => p.query = query,
+            UiOverlay::EnvironmentImport(p) => p.profile_name = query,
             _ => {}
         }
     }
@@ -370,7 +383,8 @@ impl OverlayState {
             UiOverlay::Completion(c) => c.rows.len(),
             UiOverlay::ThemePicker(p) => p.rows.len(),
             UiOverlay::KeymapPicker(p) => p.rows.len(),
-            UiOverlay::Hover(_) | UiOverlay::Prompt(_) => 0,
+            UiOverlay::EnvironmentChooser(p) => p.rows.len(),
+            UiOverlay::Hover(_) | UiOverlay::Prompt(_) | UiOverlay::EnvironmentImport(_) => 0,
         }
     }
 
@@ -381,7 +395,8 @@ impl OverlayState {
             UiOverlay::Completion(c) => c.selected,
             UiOverlay::ThemePicker(p) => p.selected,
             UiOverlay::KeymapPicker(p) => p.selected,
-            UiOverlay::Hover(_) | UiOverlay::Prompt(_) => 0,
+            UiOverlay::EnvironmentChooser(p) => p.selected,
+            UiOverlay::Hover(_) | UiOverlay::Prompt(_) | UiOverlay::EnvironmentImport(_) => 0,
         }
     }
 
@@ -393,7 +408,8 @@ impl OverlayState {
             UiOverlay::Completion(c) => c.selected = index,
             UiOverlay::ThemePicker(p) => p.selected = index,
             UiOverlay::KeymapPicker(p) => p.selected = index,
-            UiOverlay::Hover(_) | UiOverlay::Prompt(_) => {}
+            UiOverlay::EnvironmentChooser(p) => p.selected = index,
+            UiOverlay::Hover(_) | UiOverlay::Prompt(_) | UiOverlay::EnvironmentImport(_) => {}
         }
     }
 
@@ -522,6 +538,14 @@ impl Controller {
         let Some(state) = self.overlay.as_mut() else {
             return;
         };
+        if matches!(state.data, OverlayData::EnvironmentImport { .. }) {
+            let mut q = state.query();
+            q.push_str(text);
+            state.set_query(q);
+            self.sync_environment_import_name();
+            self.bump();
+            return;
+        }
         let mut q = state.query();
         q.push_str(text);
         state.set_query(q);
@@ -927,6 +951,52 @@ impl Controller {
                 self.bump();
                 return Some(true);
             }
+            OverlayData::Environments(targets) => {
+                let count = targets.len();
+                let digit = key
+                    .printable_char()
+                    .and_then(|c| c.to_digit(10))
+                    .and_then(|d| usize::try_from(d).ok())
+                    .filter(|d| (1..=count).contains(d));
+                if key.key == LogicalKey::Escape {
+                    self.overlay = None;
+                } else if key.key == LogicalKey::Enter {
+                    self.launch_environment(selected);
+                } else if let Some(d) = digit {
+                    state.select(d - 1);
+                } else if down || key.printable_char() == Some('j') {
+                    state.select(selected + 1);
+                } else if up || key.printable_char() == Some('k') {
+                    state.select(selected.saturating_sub(1));
+                }
+                self.bump();
+                return Some(true);
+            }
+            OverlayData::EnvironmentImport { .. } => {
+                match key.key {
+                    LogicalKey::Escape => self.overlay = None,
+                    LogicalKey::Enter => self.environment_import_confirm(true),
+                    LogicalKey::Backspace => {
+                        let mut q = state.query();
+                        q.pop();
+                        state.set_query(q);
+                        self.sync_environment_import_name();
+                    }
+                    _ => {
+                        if let Some(c) = key.printable_char()
+                            && !key.ctrl
+                            && !key.alt
+                        {
+                            let mut q = state.query();
+                            q.push(c);
+                            state.set_query(q);
+                            self.sync_environment_import_name();
+                        }
+                    }
+                }
+                self.bump();
+                return Some(true);
+            }
             OverlayData::Completion { .. } => {
                 if key.key == LogicalKey::Escape {
                     self.overlay = None;
@@ -1141,7 +1211,9 @@ impl Controller {
             OverlayData::Completion { .. }
             | OverlayData::Hover
             | OverlayData::Prompt(_)
-            | OverlayData::Keymaps(_) => {}
+            | OverlayData::Keymaps(_)
+            | OverlayData::Environments(_)
+            | OverlayData::EnvironmentImport { .. } => {}
         }
         self.bump();
     }
@@ -1278,9 +1350,25 @@ impl Controller {
         if !query.is_empty() {
             open.sort_by_key(|(score, order, ..)| (-score, *order));
         }
-        let commands: Vec<(PickerRow, CommandId)> =
+        let env_entry = (query.trim().chars().count() >= MIXED_COMMANDS_MIN_QUERY)
+            .then(|| environments_palette_row(query))
+            .flatten();
+        let commands: Vec<(PickerRow, PaletteEntry)> =
             if query.trim().chars().count() >= MIXED_COMMANDS_MIN_QUERY {
-                let mut rows = self.palette_rows(query);
+                let mut rows: Vec<(PickerRow, PaletteEntry)> = self
+                    .palette_rows(query)
+                    .into_iter()
+                    .map(|(r, c)| (r, PaletteEntry::Command(c)))
+                    .collect();
+                if let Some((env_score, env_row)) = env_entry {
+                    let pos = rows
+                        .iter()
+                        .position(|(r, _)| {
+                            palette_match(query, &r.label).map_or(0, |(s, _)| s + 1) < env_score
+                        })
+                        .unwrap_or(rows.len());
+                    rows.insert(pos, (env_row, PaletteEntry::Environments));
+                }
                 rows.truncate(MIXED_COMMANDS);
                 rows
             } else {
@@ -1340,9 +1428,9 @@ impl Controller {
             rows.push(row);
             entries.push(PaletteEntry::File(path));
         }
-        for (row, command) in commands {
+        for (row, entry) in commands {
             rows.push(row);
-            entries.push(PaletteEntry::Command(command));
+            entries.push(entry);
         }
         for (row, id) in settings {
             rows.push(row);
@@ -1357,6 +1445,19 @@ impl Controller {
             self.palette_rows(query).into_iter().unzip();
         let mut entries: Vec<PaletteEntry> =
             commands.into_iter().map(PaletteEntry::Command).collect();
+        if let Some((env_score, env_row)) = environments_palette_row(query) {
+            let pos = if query.trim().is_empty() {
+                rows.len()
+            } else {
+                rows.iter()
+                    .position(|r| {
+                        palette_match(query, &r.label).map_or(0, |(s, _)| s + 1) < env_score
+                    })
+                    .unwrap_or(rows.len())
+            };
+            rows.insert(pos, env_row);
+            entries.insert(pos, PaletteEntry::Environments);
+        }
         if query.trim().chars().count() >= MIXED_COMMANDS_MIN_QUERY {
             for (row, id) in self.matching_settings(query, false) {
                 rows.push(row);
@@ -1564,7 +1665,10 @@ impl Controller {
             Some(PaletteEntry::Line { buffer, line, .. }) => {
                 Some(format!("line:{}:{}:{line}", buffer.0, revision(buffer)))
             }
-            Some(PaletteEntry::Command(_) | PaletteEntry::Setting(_)) | None => None,
+            Some(
+                PaletteEntry::Command(_) | PaletteEntry::Setting(_) | PaletteEntry::Environments,
+            )
+            | None => None,
         };
         if key.is_some() && state.preview_key == key {
             return;
@@ -1584,7 +1688,10 @@ impl Controller {
                     request = Some(self.hub.request_file_preview(&rel, PREVIEW_LINES));
                 }
             }
-            Some(PaletteEntry::Command(_) | PaletteEntry::Setting(_)) | None => {}
+            Some(
+                PaletteEntry::Command(_) | PaletteEntry::Setting(_) | PaletteEntry::Environments,
+            )
+            | None => {}
         }
         let Some(state) = self.overlay.as_mut() else {
             return;
@@ -1821,7 +1928,7 @@ impl Controller {
             OverlayData::Palette { entries, .. } => match entries.get(index) {
                 Some(PaletteEntry::File(path)) => {
                     self.close_canvases();
-                    if let Err(e) = self.open_path(path) {
+                    if let Err(e) = self.open_user_path(path) {
                         self.status(Severity::Error, e);
                     }
                 }
@@ -1838,6 +1945,7 @@ impl Controller {
                     self.start = None;
                 }
                 Some(PaletteEntry::Setting(id)) => self.pick_setting(id),
+                Some(PaletteEntry::Environments) => self.open_environments(),
                 None => {}
             },
             OverlayData::Search(hits) => {
@@ -1940,6 +2048,13 @@ impl Controller {
                 if let Some(p) = presets.get(index) {
                     self.switch_keymap(*p);
                 }
+            }
+            OverlayData::Environments(_) => {
+                self.overlay = Some(state);
+                self.launch_environment(index);
+            }
+            OverlayData::EnvironmentImport { .. } => {
+                self.overlay = Some(state);
             }
         }
         self.note_focus();
@@ -2123,4 +2238,259 @@ impl Controller {
         }
         self.sync();
     }
+
+    // ----- native environments chooser & bundle import -------------------------------
+
+    /// Opens the native environments chooser listing the 5 presets and any saved profiles,
+    /// with a live static permission summary for the selected entry.
+    pub(crate) fn open_environments(&mut self) {
+        let paths = crate::environments::EnvPaths::from_controller(&self.opts);
+        let (rows, targets, status) = crate::environments::chooser_entries(paths.as_ref());
+        self.set_overlay(OverlayState::new(
+            UiOverlay::EnvironmentChooser(EnvironmentChooserOverlay {
+                rows,
+                selected: 0,
+                status,
+            }),
+            OverlayData::Environments(targets),
+        ));
+    }
+
+    /// Moves the selection inside the environments chooser to preview another environment.
+    pub(crate) fn select_environment(&mut self, index: usize) {
+        if let Some(state) = self.overlay.as_mut()
+            && matches!(state.data, OverlayData::Environments(_))
+        {
+            state.select(index);
+            self.bump();
+        }
+    }
+
+    /// Launches row `index` of the environments chooser in an isolated window without
+    /// modifying the user's own configuration.
+    pub(crate) fn launch_environment(&mut self, index: usize) {
+        let target = match self.overlay.as_ref().map(|s| &s.data) {
+            Some(OverlayData::Environments(targets)) => targets.get(index).cloned(),
+            _ => None,
+        };
+        let Some(target) = target else {
+            return;
+        };
+        let Some(paths) = crate::environments::EnvPaths::from_controller(&self.opts) else {
+            self.status(
+                Severity::Warning,
+                "No config directory available to create an isolated environment profile",
+            );
+            return;
+        };
+        match crate::environments::prepare_launch_target(&paths, &target).and_then(|prepared| {
+            let spawned = crate::environments::spawn_isolated_window(
+                &prepared,
+                &self.root,
+                self.opts.system,
+            )?;
+            Ok((prepared, spawned))
+        }) {
+            Ok((prepared, spawned)) => {
+                let msg = format!(
+                    "Launched environment `{}` in an isolated window. Your config is untouched.",
+                    prepared.name
+                );
+                self.last_env_launch =
+                    Some(crate::controller::EnvLaunchRecord { prepared, spawned });
+                self.overlay = None;
+                self.status(Severity::Info, msg);
+            }
+            Err(e) => {
+                self.status(
+                    Severity::Error,
+                    format!("Could not launch environment: {e}"),
+                );
+            }
+        }
+    }
+
+    /// Opens the static confirmation screen for a local `.zeile-env.json` bundle.
+    /// Never executes bundled plugin code or writes to disk.
+    pub(crate) fn open_environment_import(&mut self, path: &Path) {
+        let path = path.to_path_buf();
+        let display = self.rel_path(&path);
+        let paths = crate::environments::EnvPaths::from_controller(&self.opts);
+        match crate::environments::inspect_bundle_file(paths.as_ref(), &path) {
+            Ok((bundle, preview)) => {
+                let profile_name = bundle.name.clone();
+                let name_exists =
+                    crate::environments::profile_exists(paths.as_ref(), &profile_name);
+                self.set_overlay(OverlayState::new(
+                    UiOverlay::EnvironmentImport(EnvironmentImportOverlay {
+                        source_path: display,
+                        profile_name,
+                        name_exists,
+                        name_error: None,
+                        error: None,
+                        preview: Some(preview),
+                    }),
+                    OverlayData::EnvironmentImport {
+                        path,
+                        bundle: Some(bundle),
+                    },
+                ));
+            }
+            Err(err) => {
+                self.set_overlay(OverlayState::new(
+                    UiOverlay::EnvironmentImport(EnvironmentImportOverlay {
+                        source_path: display,
+                        profile_name: String::new(),
+                        name_exists: false,
+                        name_error: None,
+                        error: Some(err),
+                        preview: None,
+                    }),
+                    OverlayData::EnvironmentImport { path, bundle: None },
+                ));
+            }
+        }
+    }
+
+    /// Re-validates the editable profile name in the bundle confirmation screen.
+    fn sync_environment_import_name(&mut self) {
+        let paths = crate::environments::EnvPaths::from_controller(&self.opts);
+        let Some(OverlayState {
+            ui: UiOverlay::EnvironmentImport(ui),
+            ..
+        }) = self.overlay.as_mut()
+        else {
+            return;
+        };
+        let trimmed = ui.profile_name.trim().to_ascii_lowercase();
+        match crate::environments::validate_env_name(&trimmed) {
+            Ok(()) => {
+                ui.name_error = None;
+                ui.name_exists = crate::environments::profile_exists(paths.as_ref(), &trimmed);
+            }
+            Err(e) => {
+                ui.name_error = Some(e);
+                ui.name_exists = false;
+            }
+        }
+    }
+
+    /// Confirms importing the previewed `.zeile-env.json` bundle into an isolated profile,
+    /// optionally launching it in an isolated window. Refuses to overwrite existing profiles
+    /// or the user's own config.
+    pub(crate) fn environment_import_confirm(&mut self, launch: bool) {
+        let (bundle, profile_name) = match self.overlay.as_ref() {
+            Some(OverlayState {
+                ui: UiOverlay::EnvironmentImport(ui),
+                data:
+                    OverlayData::EnvironmentImport {
+                        bundle: Some(b), ..
+                    },
+                ..
+            }) if ui.error.is_none() => (b.clone(), ui.profile_name.trim().to_ascii_lowercase()),
+            _ => return,
+        };
+        if let Err(e) = crate::environments::validate_env_name(&profile_name) {
+            self.sync_environment_import_name();
+            self.status(Severity::Warning, e);
+            return;
+        }
+        let Some(paths) = crate::environments::EnvPaths::from_controller(&self.opts) else {
+            self.status(
+                Severity::Warning,
+                "No config directory available to import this environment profile",
+            );
+            return;
+        };
+        if crate::environments::profile_exists(Some(&paths), &profile_name) {
+            self.sync_environment_import_name();
+            self.status(
+                Severity::Warning,
+                format!("Profile `{profile_name}` already exists; choose a different name"),
+            );
+            return;
+        }
+        let prepared =
+            match crate::environments::import_bundle_profile(&paths, &bundle, &profile_name) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.status(Severity::Error, format!("Import failed: {e}"));
+                    return;
+                }
+            };
+        if launch {
+            match crate::environments::spawn_isolated_window(
+                &prepared,
+                &self.root,
+                self.opts.system,
+            ) {
+                Ok(spawned) => {
+                    let msg = format!(
+                        "Imported and launched `{}` in an isolated window. Your config is untouched.",
+                        prepared.name
+                    );
+                    self.last_env_launch =
+                        Some(crate::controller::EnvLaunchRecord { prepared, spawned });
+                    self.overlay = None;
+                    self.status(Severity::Info, msg);
+                }
+                Err(e) => {
+                    self.overlay = None;
+                    self.status(
+                        Severity::Error,
+                        format!(
+                            "Imported `{}` but could not launch window: {e}",
+                            prepared.name
+                        ),
+                    );
+                }
+            }
+        } else {
+            let name = prepared.name;
+            self.overlay = None;
+            self.status(
+                Severity::Info,
+                format!("Imported profile `{name}`. Nothing ran and your config is untouched."),
+            );
+        }
+    }
+
+    /// Leaves the bundle confirmation screen and opens the `.zeile-env.json` file as an
+    /// ordinary raw JSON buffer.
+    pub(crate) fn environment_import_open_raw(&mut self) {
+        let path = match self.overlay.take() {
+            Some(OverlayState {
+                data: OverlayData::EnvironmentImport { path, .. },
+                ..
+            }) => path,
+            other => {
+                self.overlay = other;
+                return;
+            }
+        };
+        self.close_canvases();
+        if let Err(e) = self.open_path(&path) {
+            self.status(Severity::Error, e);
+        }
+    }
+}
+
+/// Command palette entry for the native environments chooser.
+fn environments_palette_row(query: &str) -> Option<(i64, PickerRow)> {
+    const LABEL: &str = "Choose environment";
+    const DETAIL: &str = "open_environments";
+    let (score, matched) = palette_match(query, LABEL)
+        .map(|(s, r)| (s + 1, r))
+        .or_else(|| palette_match(query, "environments").map(|(s, _)| (s, Vec::new())))
+        .or_else(|| palette_match(query, DETAIL).map(|(s, _)| (s, Vec::new())))?;
+    Some((
+        score,
+        PickerRow {
+            label: LABEL.to_owned(),
+            detail: DETAIL.to_owned(),
+            hint: String::new(),
+            category: "Environment".to_owned(),
+            matched,
+        },
+    ))
 }
