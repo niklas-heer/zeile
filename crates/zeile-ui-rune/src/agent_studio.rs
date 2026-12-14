@@ -233,6 +233,10 @@ pub enum AgentField {
 /// The Agent Studio as the host shows it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgentStudioView {
+    /// Short preview and whether automatic delivery has been paused.
+    pub queued: Option<(String, bool)>,
+    pub unread: std::collections::BTreeSet<String>,
+    pub following_file: Option<String>,
     pub peers: Vec<(String, String)>,
     pub local_result: String,
     pub attachments: Vec<String>,
@@ -651,6 +655,7 @@ pub enum AgentStudioCmd {
     PasteImage(std::sync::Arc<[u8]>),
     RemoveAttachment(usize),
     InsertDraft(String),
+    SuggestAction(String),
     PreviewCode(String),
     Local(String),
     GroupByProject(bool),
@@ -672,6 +677,8 @@ pub enum AgentStudioCmd {
     DeleteThread(String),
     /// Send the composer's text (to the selected thread, or a new one).
     SendPrompt,
+    EditQueued,
+    RemoveQueued,
     /// Stop the selected thread's turn.
     StopThread,
     SelectProvider(String),
@@ -751,10 +758,15 @@ pub fn agent_key(v: &AgentStudioView, key: KeyInput) -> Option<UiCommand> {
             LogicalKey::Escape => agent(CloseMenus),
             LogicalKey::Up => agent(MoveModel(-1)),
             LogicalKey::Down => agent(MoveModel(1)),
-            LogicalKey::Enter => v
-                .model_choices()
-                .get(v.catalog.index)
-                .map(|id| UiCommand::Agent(SelectModel(id.clone()))),
+            LogicalKey::PageUp => agent(MoveModel(-8)),
+            LogicalKey::PageDown => agent(MoveModel(8)),
+            LogicalKey::Home => agent(MoveModel(i32::MIN)),
+            LogicalKey::End => agent(MoveModel(i32::MAX)),
+            LogicalKey::Enter => {
+                let rows = v.model_choices();
+                rows.get(v.catalog.index.min(rows.len().saturating_sub(1)))
+                    .map(|id| UiCommand::Agent(SelectModel(id.clone())))
+            }
             LogicalKey::Backspace => {
                 q.pop();
                 agent(FilterModels(q))
@@ -777,7 +789,7 @@ pub fn agent_key(v: &AgentStudioView, key: KeyInput) -> Option<UiCommand> {
                 .as_ref()
                 .and_then(|t| agent(AgentStudioCmd::Settle(t.id.clone()))),
             LogicalKey::Char('m') => agent(AgentStudioCmd::CycleRuntimeMode),
-            LogicalKey::Char('w') => agent(AgentStudioCmd::ToggleWorktree),
+            LogicalKey::Char('w') if v.thread.is_none() => agent(AgentStudioCmd::ToggleWorktree),
             LogicalKey::Char('p') => agent(AgentStudioCmd::ToggleProviders),
             LogicalKey::Char('f') => agent(AgentStudioCmd::ToggleFollow),
             LogicalKey::Char('c') if !v.show_providers && v.thread.is_some() => {
@@ -900,9 +912,10 @@ pub(crate) struct StudioUi {
     edit: std::cell::RefCell<(String, rune::TextEdit)>,
     expanded: std::collections::BTreeSet<(String, usize, usize)>,
     stats: bool,
+    formatting: bool,
     preview: bool,
     tools: bool,
-    away: bool,
+    away: std::collections::BTreeSet<String>,
     show_peer_list: bool,
     show_rail: Option<bool>,
 }
@@ -1149,6 +1162,20 @@ fn top_strip(t: &Theme, v: &AgentStudioView, rail_visible: bool) -> El {
         .flat_map(|p| &p.threads)
         .filter(|r| r.state == AgentThreadState::Working)
         .count();
+    let approvals = v
+        .projects
+        .iter()
+        .flat_map(|p| &p.threads)
+        .filter(|r| r.state == AgentThreadState::Approval)
+        .count();
+    let activity = if approvals > 0 {
+        format!("{approvals} awaiting approval · {working} working")
+    } else {
+        format!(
+            "{threads} thread{} · {working} working",
+            if threads == 1 { "" } else { "s" }
+        )
+    };
     let left = row()
         .key("agent-head")
         .grow(1.0)
@@ -1176,15 +1203,10 @@ fn top_strip(t: &Theme, v: &AgentStudioView, rail_visible: bool) -> El {
                 .nowrap(),
         )
         .child(
-            small(
-                format!(
-                    "{threads} thread{} · {working} working",
-                    if threads == 1 { "" } else { "s" }
-                ),
-                t.dim,
-            )
-            .min_w(0.0)
-            .truncate(),
+            small(activity, if approvals > 0 { t.warning } else { t.dim })
+                .key("agent-activity")
+                .min_w(0.0)
+                .truncate(),
         );
     let tabs = row()
         .key("agent-tabs")
@@ -1295,7 +1317,7 @@ fn follow_toggle(t: &Theme, on: bool) -> El {
 
 fn rail(t: &Theme, v: &AgentStudioView) -> El {
     let mut list = col().w_full().min_w(0.0).gap(2.0).px(8.0).py(8.0);
-    list = list.child(motion::quick(
+    let new_thread = motion::quick(
         row()
             .key("agent-new-thread")
             .w_full()
@@ -1322,14 +1344,14 @@ fn rail(t: &Theme, v: &AgentStudioView) -> El {
             )
             .child(el().grow(1.))
             .child(small("Alt N", t.dim)),
-    ));
+    );
     if v.projects.is_empty() {
         list = list.child(
             text(if v.settled {
                 "No settled threads"
             } else {
                 if v.catalog.focus_only {
-                    "No agents running. Start a thread or turn off In progress."
+                    "No agents running. Start a thread or choose All."
                 } else {
                     "No matching projects or threads"
                 }
@@ -1345,25 +1367,16 @@ fn rail(t: &Theme, v: &AgentStudioView) -> El {
             list = list.child(project_header(t, i, p, v.collapsed.contains(&p.path)));
         }
         for r in &p.threads {
-            list = list.child(thread_row(t, r, v.compare.as_ref()));
+            list = list.child(thread_row(
+                t,
+                r,
+                v.compare.as_ref(),
+                v.unread.contains(&r.id),
+            ));
         }
     }
     use AgentStudioCmd::*;
     let mut filters = col()
-        .child(button_pill(
-            t,
-            "agent-focus-only",
-            Some("circle-dot"),
-            if v.catalog.focus_only {
-                "In progress only"
-            } else {
-                "In progress"
-            }
-            .into(),
-            "Show running threads and ones waiting for approval",
-            v.catalog.focus_only,
-            ToggleFocusOnly,
-        ))
         .px(8.0)
         .pt(10.0)
         .gap(7.0)
@@ -1388,6 +1401,15 @@ fn rail(t: &Theme, v: &AgentStudioView) -> El {
                     "All projects by latest activity",
                     v.recent_first,
                     GroupByProject(false),
+                ))
+                .child(button_pill(
+                    t,
+                    "agent-search",
+                    Some("search"),
+                    String::new(),
+                    "Find a project or thread (Alt+/)",
+                    v.field == Some(AgentField::Search),
+                    BeginField(AgentField::Search),
                 )),
         )
         .child(
@@ -1397,51 +1419,62 @@ fn rail(t: &Theme, v: &AgentStudioView) -> El {
                     t,
                     "agent-active",
                     None,
-                    format!("Active  {}", v.active_count),
+                    "All".into(),
                     "Show active threads",
-                    !v.settled,
-                    ShowSettled(false),
+                    !v.settled && !v.catalog.focus_only,
+                    if v.catalog.focus_only {
+                        ToggleFocusOnly
+                    } else {
+                        ShowSettled(false)
+                    },
+                ))
+                .child(button_pill(
+                    t,
+                    "agent-focus-only",
+                    None,
+                    "Running".into(),
+                    "Show only running threads and pending approvals",
+                    v.catalog.focus_only && !v.settled,
+                    if v.catalog.focus_only && v.settled {
+                        ShowSettled(false)
+                    } else {
+                        ToggleFocusOnly
+                    },
                 ))
                 .child(button_pill(
                     t,
                     "agent-settled",
-                    Some("check"),
-                    format!("Settled  {}", v.settled_count),
+                    None,
+                    "Settled".into(),
                     "View completed threads",
                     v.settled,
                     ShowSettled(true),
                 )),
         );
-    if v.compare.is_none() {
+    if v.compare.is_none() && !v.query.is_empty() {
         let mut search = row().gap(4.0).center_y().child(button_pill(
             t,
-            "agent-search",
+            "agent-search-query",
             Some("search"),
-            if v.query.is_empty() {
-                "Find project or thread".into()
-            } else {
-                v.query.chars().take(17).collect()
-            },
+            v.query.chars().take(17).collect(),
             "Search all projects and threads (Alt+/)",
             v.field == Some(AgentField::Search),
             BeginField(AgentField::Search),
         ));
-        if !v.query.is_empty() {
-            search = search.child(button_pill(
-                t,
-                "agent-search-clear",
-                Some("x"),
-                String::new(),
-                "Clear filter",
-                false,
-                CancelField,
-            ));
-        }
+        search = search.child(button_pill(
+            t,
+            "agent-search-clear",
+            Some("x"),
+            String::new(),
+            "Clear filter",
+            false,
+            CancelField,
+        ));
         filters = filters.child(search);
     }
     col()
         .key("agent-rail")
-        .child(filters)
+        .child(filters.child(new_thread))
         .w(RAIL_W)
         .h_full()
         .shrink_by(0.0)
@@ -1523,7 +1556,12 @@ fn project_header(t: &Theme, i: usize, p: &AgentProjectGroup, collapsed: bool) -
 
 /// A rail row. While `compare` is open, pressing it compares the thread against the
 /// baseline (and the baseline row carries a `Base` tag) instead of selecting it.
-fn thread_row(t: &Theme, r: &AgentThreadRow, compare: Option<&AgentCompareView>) -> El {
+fn thread_row(
+    t: &Theme,
+    r: &AgentThreadRow,
+    compare: Option<&AgentCompareView>,
+    unread: bool,
+) -> El {
     let id = r.id.clone();
     let base = compare.is_some_and(|c| c.baseline_id == r.id);
     let selected = compare.map_or(r.selected, |c| c.other_id == r.id);
@@ -1537,6 +1575,21 @@ fn thread_row(t: &Theme, r: &AgentThreadRow, compare: Option<&AgentCompareView>)
         None => Some(AgentStudioCmd::SelectThread(id)),
     };
     let mut meta = row().gap(5.0).center_y().min_w(0.0);
+    if !base && (r.state == AgentThreadState::Approval || unread) {
+        let (label, tone) = if r.state == AgentThreadState::Approval {
+            ("Needs approval", t.warning)
+        } else {
+            ("Unread", t.accent)
+        };
+        meta = meta.child(
+            text(label)
+                .key(format!("agent-attention-{}", r.id))
+                .font(TextStyle::new(10., 700.))
+                .color(tone)
+                .nowrap()
+                .shrink_by(0.),
+        );
+    }
     if base {
         meta = meta.child(
             el().key(format!("agent-thread-{}-base", r.id))
@@ -1564,7 +1617,11 @@ fn thread_row(t: &Theme, r: &AgentThreadRow, compare: Option<&AgentCompareView>)
             .border(1.0, t.hairline_strong)
             .child(
                 text(r.provider.clone())
-                    .max_w(122.0)
+                    .max_w(if unread || r.state == AgentThreadState::Approval {
+                        62.
+                    } else {
+                        122.
+                    })
                     .truncate()
                     .font(TextStyle::new(9.5, 650.0))
                     .color(t.muted)
@@ -1593,7 +1650,7 @@ fn thread_row(t: &Theme, r: &AgentThreadRow, compare: Option<&AgentCompareView>)
                 ),
         );
     }
-    if !r.when.is_empty() {
+    if !unread && r.state != AgentThreadState::Approval && !r.when.is_empty() {
         meta = meta.child(small(r.when.clone(), t.dim));
     }
     motion::quick(
@@ -1654,15 +1711,36 @@ fn conversation(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> E
             main = main
                 .child(thread_header(t, th, v.settled))
                 .child(turn_stream(t, th, ui));
-            if ui.away {
+            if ui.away.contains(&th.id) {
+                let id = th.id.clone();
                 main = main.child(row().w_full().justify_center().child(
                     input::control(t, "agent-latest", "↓  Latest", true).on_press(
-                        |s: &mut UiState, tx: &mut rune::Tx| {
-                            tx.scroll_to_bottom(TURNS_SCROLL);
-                            s.studio_ui.away = false;
+                        move |s: &mut UiState, tx: &mut rune::Tx| {
+                            tx.scroll_to_bottom(format!("{TURNS_SCROLL}-{id}"));
+                            s.studio_ui.away.remove(&id);
                         },
                     ),
                 ));
+            }
+            if let Some(path) = &v.following_file {
+                let target = path.clone();
+                main = main.child(
+                    row().w_full().justify_center().child(
+                        input::control(
+                            t,
+                            "agent-follow-file",
+                            &format!("Following {path}  ·  Open file"),
+                            true,
+                        )
+                        .max_w(420.)
+                        .truncate()
+                        .help(path.clone())
+                        .on_press(move |s: &mut UiState| {
+                            s.host
+                                .command(UiCommand::Agent(AgentStudioCmd::OpenFile(target.clone())))
+                        }),
+                    ),
+                );
             }
             if let Some(a) = &th.pending_approval {
                 main = main.child(approval_card(t, a));
@@ -1728,7 +1806,7 @@ fn conversation(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> E
         stats = stats
             .child(
                 small(
-                    "Provider counts only. Speed includes tool time and waits.",
+                    "Completed turns only. Speed includes tool time and waits.",
                     t.dim,
                 )
                 .wrap(),
@@ -1789,17 +1867,17 @@ fn thread_header(t: &Theme, th: &AgentThreadDetail, settled: bool) -> El {
             )
             .help_keys(vec!["alt".to_owned(), "c".to_owned()]),
         )
-        .child(pill(
-            t,
-            "agent-provider-badge".into(),
-            Some("bot"),
-            if th.model.is_empty() {
-                th.provider.clone()
-            } else {
-                format!("{} · {}", th.provider, th.model)
-            },
-            t.muted,
-        ))
+        .child(if settled {
+            pill(
+                t,
+                "agent-provider-badge".into(),
+                Some("bot"),
+                format!("{} · {}", th.provider, th.model),
+                t.muted,
+            )
+        } else {
+            el()
+        })
         .child(compliance_badge(t, "agent-compliance", &th.compliance))
         .child(
             if matches!(
@@ -1902,14 +1980,19 @@ fn turn_stream(t: &Theme, th: &AgentThreadDetail, ui: &StudioUi) -> El {
         }
         stream = stream.child(files);
     }
+    let id = th.id.clone();
     col()
-        .key(TURNS_SCROLL)
+        .key(format!("{TURNS_SCROLL}-{id}"))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: true })
-        .on_scroll_tail_gap_if(36., |s: &mut UiState, away| {
-            std::mem::replace(&mut s.studio_ui.away, away) != away
+        .on_scroll_tail_gap_if(36., move |s: &mut UiState, away| {
+            if away {
+                s.studio_ui.away.insert(id.clone())
+            } else {
+                s.studio_ui.away.remove(&id)
+            }
         })
         .items_start()
         .child(row().w_full().justify_center().child(stream))
@@ -1938,6 +2021,24 @@ fn turn_card(t: &Theme, i: usize, turn: &AgentTurnView, thread: &str, ui: &Studi
     } else if !turn.duration.is_empty() {
         head = head.child(small(turn.duration.clone(), t.dim));
     }
+    if !turn.streaming && !turn.text.is_empty() {
+        let source_key = thread.to_owned();
+        head = head.child(el().grow(1.)).child(
+            input::control(t, &format!("agent-copy-turn-{i}"), "Copy", false)
+                .help("Copy the original Markdown")
+                .on_press(move |s: &mut UiState, tx: &mut rune::Tx| {
+                    if let Some(turn) = s
+                        .host
+                        .agent_studio()
+                        .and_then(|v| v.thread.as_ref())
+                        .filter(|th| th.id == source_key)
+                        .and_then(|th| th.turns.get(i))
+                    {
+                        tx.copy(turn.text.clone());
+                    }
+                }),
+        );
+    }
     let mut body = col()
         .key(format!("agent-turn-{i}"))
         .w_full()
@@ -1945,12 +2046,29 @@ fn turn_card(t: &Theme, i: usize, turn: &AgentTurnView, thread: &str, ui: &Studi
         .gap(8.0)
         .child(head);
     if !turn.text.is_empty() || turn.streaming {
-        let txt = markdown::render(
-            t,
-            &turn.text,
-            format!("agent-turn-{i}-text"),
-            !turn.streaming && turn.role == AgentRole::Assistant,
-        );
+        let render = || {
+            markdown::render(
+                t,
+                &turn.text,
+                format!("agent-turn-{i}-text"),
+                !turn.streaming && turn.error.is_none() && turn.role == AgentRole::Assistant,
+            )
+        };
+        let txt = if turn.streaming {
+            render()
+        } else {
+            // Include the complete source and colors. Equal-length edits and
+            // theme switches must invalidate both the text and action handlers.
+            let colors = [
+                t.text, t.accent, t.caret, t.muted, t.chrome, t.raised, t.hairline, t.dim,
+            ]
+            .map(|c| [c.r, c.g, c.b, c.a].map(f32::to_bits));
+            rune::memo(
+                format!("agent-turn-{i}-text"),
+                (thread, &turn.text, turn.role, turn.error.is_some(), colors),
+                render,
+            )
+        };
         body = body.child(if turn.role == AgentRole::User {
             el().w_full()
                 .px(12.0)
@@ -2166,8 +2284,9 @@ fn approval_card(t: &Theme, a: &AgentApprovalView) -> El {
     row()
         .key("agent-approval")
         .w_full()
+        .justify_center()
         .shrink_by(0.0)
-        .px(18.0)
+        .px(24.0)
         .py(8.0)
         .child(
             row()
@@ -2178,13 +2297,18 @@ fn approval_card(t: &Theme, a: &AgentApprovalView) -> El {
                 .gap(12.0)
                 .radius(9.0)
                 .center_y()
+                .max_w(860.)
                 .fill(t.warning.alpha(0.08))
                 .border(1.0, t.warning)
                 .child(icons::glyph("alert", 15.0, t.warning))
                 .child(
                     col()
+                        .key(format!("agent-approval-text-{}", a.id))
                         .grow(1.0)
+                        .w(0.)
                         .min_w(0.0)
+                        .max_h(94.)
+                        .scroll(ScrollSpec::default())
                         .gap(3.0)
                         .child(
                             text(a.summary.clone())
@@ -2200,7 +2324,9 @@ fn approval_card(t: &Theme, a: &AgentApprovalView) -> El {
                                 .font(TextStyle::new(11.5, 550.0).mono())
                                 .color(t.muted)
                                 .min_w(0.0)
-                                .truncate(),
+                                .w_full()
+                                .wrap()
+                                .help(a.command_or_path.clone()),
                         ),
                 )
                 .child(button("agent-deny", "Deny", false, AgentStudioCmd::Deny))
@@ -2219,8 +2345,9 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
     let provider = v.provider(&c.provider_id);
     let provider_label = provider.map_or_else(|| c.provider_id.clone(), |p| p.name.clone());
     let input = input::field(t, v, ui);
-    let send: El = if working {
-        motion::quick(
+    let mut send = row().gap(6.).center_y();
+    if working {
+        send = send.child(motion::quick(
             row()
                 .key("agent-stop")
                 .h(28.0)
@@ -2238,12 +2365,14 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
                 })
                 .child(icons::glyph("pause", 12.0, t.error))
                 .child(small("Stop", t.error)),
-        )
-    } else {
+        ));
+    }
+    if !working || v.queued.is_none() {
+        let action = if working { "Queue" } else { "Send" };
         let ready = !c.text.trim().is_empty();
-        motion::quick(
+        send = send.child(motion::quick(
             row()
-                .key("agent-send")
+                .key(if working { "agent-queue" } else { "agent-send" })
                 .h(28.0)
                 .px(12.0)
                 .gap(6.0)
@@ -2252,7 +2381,12 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
                 .fill(if ready { t.caret } else { t.raised })
                 .border(1.0, if ready { t.caret } else { t.hairline })
                 .press_scale(0.97)
-                .label("Send")
+                .label(action)
+                .help(if working {
+                    "Send after this turn succeeds"
+                } else {
+                    "Send now"
+                })
                 .help_keys(vec!["enter".to_owned()])
                 .on_press(|s: &mut UiState| {
                     s.host.command(UiCommand::Agent(AgentStudioCmd::SendPrompt));
@@ -2263,12 +2397,12 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
                     if ready { t.on_caret } else { t.dim },
                 ))
                 .child(
-                    text("Send")
+                    text(action)
                         .font(TextStyle::new(12.0, 650.0))
                         .color(if ready { t.on_caret } else { t.dim }),
                 ),
-        )
-    };
+        ));
+    }
     let controls = row()
         .key("agent-composer-controls")
         .flex_wrap()
@@ -2321,15 +2455,19 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
             c.runtime == AgentRuntimeMode::Full,
             AgentStudioCmd::CycleRuntimeMode,
         ))
-        .child(button_pill(
-            t,
-            "agent-worktree-toggle",
-            Some("git-branch"),
-            "Isolated worktree".to_owned(),
-            "Run new threads in their own zeile/… worktree",
-            c.worktree,
-            AgentStudioCmd::ToggleWorktree,
-        ))
+        .child(if v.thread.is_none() {
+            button_pill(
+                t,
+                "agent-worktree-toggle",
+                Some("git-branch"),
+                "Isolated worktree".to_owned(),
+                "Run new threads in their own zeile/… worktree",
+                c.worktree,
+                AgentStudioCmd::ToggleWorktree,
+            )
+        } else {
+            el()
+        })
         .child(el().grow(1.0))
         .child(send);
     let mut box_ = col()
@@ -2342,13 +2480,58 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
         .radius(10.0)
         .fill(t.raised)
         .border(1.0, t.hairline_strong)
-        .focus_within_ring(1.5, 1., t.caret)
-        .child(input)
-        .child(controls);
-    if v.provider_menu {
-        box_ = box_.child(provider_menu(t, v));
-    } else if v.model_menu {
-        box_ = box_.child(model_menu(t, v));
+        .focus_within_ring(1.5, 1., t.caret);
+    if !v.model_menu
+        && let Some((summary, paused)) = &v.queued
+    {
+        box_ = box_.child(
+            row()
+                .key("agent-queued")
+                .w_full()
+                .gap(6.)
+                .center_y()
+                .px(10.)
+                .py(5.)
+                .child(small(
+                    if *paused { "Paused" } else { "Queued" },
+                    if *paused { t.warning } else { t.accent },
+                ))
+                .child(
+                    small(summary.clone(), t.text)
+                        .min_w(0.)
+                        .grow(1.)
+                        .truncate()
+                        .help(if *paused {
+                            "Delivery paused. Edit to review before sending."
+                        } else {
+                            "Sends after this turn succeeds."
+                        }),
+                )
+                .child(
+                    input::control(t, "agent-edit-queued", "Edit", true).on_press(
+                        |s: &mut UiState, tx: &mut rune::Tx| {
+                            s.host.command(UiCommand::Agent(AgentStudioCmd::EditQueued));
+                            tx.focus("agent-composer-text", true);
+                        },
+                    ),
+                )
+                .child(
+                    input::control(t, "agent-remove-queued", "Remove", false).on_press(
+                        |s: &mut UiState| {
+                            s.host
+                                .command(UiCommand::Agent(AgentStudioCmd::RemoveQueued))
+                        },
+                    ),
+                ),
+        );
+    }
+    if v.model_menu {
+        box_ = box_.child(model_menu(t, v, height));
+    } else {
+        box_ = box_.child(input).child(controls);
+        if v.provider_menu {
+            box_ = box_.child(provider_menu(t, v));
+        }
     }
     row()
         .key("agent-composer-dock")

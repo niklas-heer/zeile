@@ -115,7 +115,11 @@ fn both_threads_render_side_by_side_without_the_composer() {
     ] {
         assert!(rt.find(key).is_some(), "{key} is laid out");
     }
-    for key in ["agent-composer-input", "agent-approval", "agent-turns"] {
+    for key in [
+        "agent-composer-input",
+        "agent-approval",
+        "agent-turns-other",
+    ] {
         assert!(rt.find(key).is_none(), "{key} stays hidden while comparing");
     }
     let shown = texts(&rt);

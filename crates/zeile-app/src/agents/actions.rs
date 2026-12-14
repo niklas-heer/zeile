@@ -209,7 +209,7 @@ impl Controller {
         let mut next = self.agents.media.clone();
         for path in paths {
             next.push(zeile_services::AgentAttachment::file(&path)?);
-            zeile_services::AgentAttachment::check(&next, "gemini-api")?;
+            zeile_services::AgentAttachment::check(&next, &self.agents.composer.provider_id)?;
         }
         self.agents.media = next;
         Ok(())

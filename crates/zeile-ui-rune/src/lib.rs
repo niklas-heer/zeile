@@ -445,6 +445,14 @@ fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 }
                 let routed = s.host.agent_studio().and_then(|v| agent_key(v, k));
                 match routed {
+                    Some(
+                        cmd @ UiCommand::Agent(
+                            AgentStudioCmd::ComposerEdit(_) | AgentStudioCmd::NewThread,
+                        ),
+                    ) => {
+                        s.host.command(cmd);
+                        tx.focus("agent-composer-text", true);
+                    }
                     Some(cmd) => s.host.command(cmd),
                     // Unclaimed Ctrl or Super chords reach the editor, which runs only its
                     // global commands (the palette, pickers, quit) while the studio is open.
@@ -683,6 +691,9 @@ fn on_ime(s: &mut UiState, ev: &Ime, tx: &mut Tx) -> bool {
         };
         if let Some(cmd) = routed {
             if let Some(cmd) = cmd {
+                if matches!(cmd, UiCommand::Agent(AgentStudioCmd::ComposerEdit(_))) {
+                    tx.focus("agent-composer-text", true);
+                }
                 s.host.command(cmd);
             }
             return matches!(ev, Ime::Preedit(..) | Ime::Commit(_) | Ime::Disabled);

@@ -48,19 +48,31 @@ These controls and the `zeile agent` commands are in development builds after 1.
 
 ### Choose a default model
 
-Open the model button and type part of a name. Use the arrow keys to browse and Enter to choose. **Set default** changes what the provider uses for new threads. The current conversation keeps its model. **Reset** restores the original choice for future threads.
+Open the model list and type part of a name. Scroll or use the arrow keys, Page Up, Page Down, Home and End. Press Enter to choose the highlighted model.
+
+- In an existing thread, your choice takes effect on the next turn. A running turn keeps its model.
+- In a new draft, your choice becomes the provider’s default for future threads.
+- Use **Set default** to change the default without switching an existing thread. **Reset** restores the provider’s original choice.
 
 **Find models** asks all detected providers for their catalogs. **Refresh** asks just the selected provider. These checks can start trusted programs and contact their services. An ACP adapter can create a session to list its models, so Zeile waits for an explicit refresh there and for Gemini CLI. No probe sends a chat prompt. A listed model may still require a different plan or sign-in. If the provider returns no list, use **Custom ID**. The terminal equivalent for Codex is `zeile agent models codex --json`.
 
 ### Follow a task
 
-Press `Alt+N`, choose **New agent thread** in the palette, or run `:agent-new` to start in the selected project. **In progress** keeps only running threads and pending approvals in the list. Search looks beyond that filter. Use the list icon to hide the rail.
+Press `Alt+N`, choose **New agent thread** in the palette, or run `:agent-new` to start in the selected project. Choose whether to use a separate worktree before sending the first message.
 
-The transcript follows new replies. Scroll up to read older output. Choose **Latest** to catch up. **Follow Agent** (`Alt+F`) separately follows the files agents change. Click a command to read its output and copy it. Zeile saves up to 16 KiB of output per call with local history. Some agents send only a summary.
+Choose **Running** to see agents at work and requests for approval. Search looks beyond that filter. **Needs approval** marks threads waiting for a decision. **Unread** marks background threads that finished while you were elsewhere. Open the thread to clear the badge.
+
+Each transcript follows new replies until you scroll up. Choose **Latest** to catch up in that thread. **Follow Agent** (`Alt+F`) tracks files changed by the selected thread. While you’re in Studio, choose **Open file** to jump to the edit. After you close Studio, Follow still tracks the selected thread. File changes from other threads won’t move your cursor.
+
+Click a command to read its output and copy it. Zeile saves up to 16 KiB of output per call with local history. Some agents send only a summary.
 
 ### Write and attach
 
-Click the composer to place your caret. Press Shift+Enter for another line and Enter to send. Select text and use the formatting buttons, then check **Preview**. Replies render Markdown while they stream. Links open in your usual browser.
+Start typing or click the composer to place the caret. Press Shift+Enter for another line and Enter to send. Escape leaves the field. Open **Format** to style selected text and check **Preview**. Replies render Markdown while they stream. **Copy** keeps the original Markdown. Links open in your usual browser.
+
+While the agent works, press Enter or choose **Queue** to send one follow-up when the turn succeeds. You can switch projects and write another draft. The queued text and attachments stay with the original thread.
+
+If you stop the turn, it fails, or the provider, executable setting, model or permission mode differs at delivery, Zeile pauses the message. Clear the composer before choosing **Edit** to bring it back for review. **Remove** discards it. Quitting Zeile discards queued messages too.
 
 Paste a screenshot, drop files on the studio, or use **Attach** to enter a path. Type a message before sending. You can remove a file with the × beside its name. Zeile reads a copy when you attach it. The draft keeps that copy until you remove it, send the message or quit Zeile. The conversation records the filename. A provider may keep its own copy.
 
@@ -75,7 +87,7 @@ Attach up to four files totaling 6 MiB. The model must accept the file type. Gem
 
 ### Hand off a review
 
-Open **Tools → Handoff** and choose **Read reply** beside another thread. Review the result, then choose **Insert into draft** to use it here. To go the other way, write a message and choose **Draft here →** beside the destination. Check the destination and its existing draft before you send. Files stay with the original thread.
+Open **Tools → Handoff** and choose **Read reply** beside another thread. Review the result, then choose **Insert into draft** to use it here. To go the other way, write a message and choose **Copy draft →** beside the destination. Check the destination and its existing draft before you send. Files stay with the original thread.
 
 | Command | What it does |
 | --- | --- |

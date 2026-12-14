@@ -1604,10 +1604,17 @@ impl Controller {
         match action {
             "follow" => {
                 self.studio.agent.follow_enabled = payload == "on";
-                if self.studio.agent.follow_enabled {
+                self.agents.follow_thread_only =
+                    self.studio.agent.follow_enabled && self.agents.open;
+                if self.studio.agent.follow_enabled && !self.agents.follow_thread_only {
                     self.jump_to_agent();
                 }
-                self.update_agent_banner();
+                if self.agents.follow_thread_only {
+                    // Wait for the selected thread's first edit, not an earlier external task.
+                    self.studio.banner.active = false;
+                } else {
+                    self.update_agent_banner();
+                }
             }
             "focus" => {
                 if self.studio.agent.task_mut(task_id).is_none() {

@@ -14,6 +14,7 @@ impl AgentStudioView {
     pub fn model_choices(&self) -> Vec<String> {
         let id = &self.composer.provider_id;
         let needle = self.catalog.query.to_lowercase();
+        let terms: Vec<_> = needle.split_whitespace().collect();
         let mut rows = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for m in self
@@ -26,9 +27,10 @@ impl AgentStudioView {
         {
             if !m.is_empty()
                 && seen.insert(m)
-                && needle
-                    .split_whitespace()
-                    .all(|q| m.to_lowercase().contains(q))
+                && (terms.is_empty() || {
+                    let name = m.to_lowercase();
+                    terms.iter().all(|q| name.contains(q))
+                })
             {
                 rows.push(m.clone())
             }
@@ -37,12 +39,18 @@ impl AgentStudioView {
     }
 }
 
-pub(super) fn model_menu(t: &Theme, v: &AgentStudioView) -> El {
+pub(super) fn model_menu(t: &Theme, v: &AgentStudioView, height: f32) -> El {
     use AgentStudioCmd::*;
     let id = &v.composer.provider_id;
     let rows = v.model_choices();
     let default = v.catalog.defaults.get(id);
     let picker = &v.catalog;
+    let provider = v.provider(id).map_or(id.as_str(), |p| p.name.as_str());
+    let scope = if v.thread.is_none() {
+        "Default for new threads"
+    } else {
+        "Next turn in this thread"
+    };
     let mut m = col()
         .key("agent-model-menu")
         .w_full()
@@ -50,7 +58,24 @@ pub(super) fn model_menu(t: &Theme, v: &AgentStudioView) -> El {
         .px(8.)
         .py(6.)
         .gap(3.)
-        .border_sides([1., 0., 0., 0.], t.hairline);
+        .child(
+            row()
+                .w_full()
+                .gap(5.)
+                .center_y()
+                .child(
+                    text(format!("{provider}  ·  {scope}"))
+                        .font(TextStyle::new(12., 650.))
+                        .color(t.text)
+                        .min_w(0.)
+                        .truncate()
+                        .grow(1.),
+                )
+                .child(
+                    input::control(t, "agent-model-close", "Close", false)
+                        .on_press(|s: &mut UiState| s.host.command(UiCommand::Agent(CloseMenus))),
+                ),
+        );
     let hint = if picker.query.is_empty() {
         "Type to find a model".into()
     } else {
@@ -106,7 +131,7 @@ pub(super) fn model_menu(t: &Theme, v: &AgentStudioView) -> El {
     m = m.child(
         small(
             format!(
-                "{status}   ·   New threads: {current}   ·   {} matches",
+                "{} matches   ·   {status}   ·   New threads: {current}",
                 rows.len()
             ),
             t.muted,
@@ -115,72 +140,72 @@ pub(super) fn model_menu(t: &Theme, v: &AgentStudioView) -> El {
     );
     if !rows.is_empty() {
         let index = picker.index.min(rows.len() - 1);
-        let start = index.saturating_sub(3).min(rows.len().saturating_sub(5));
-        for (i, model) in rows.iter().enumerate().skip(start).take(5) {
-            let selected = default == Some(model);
-            let line = row()
-                .w_full()
-                .min_w(0.)
-                .center_y()
-                .gap(6.)
-                .child(
-                    el().grow(1.).min_w(0.).child(
-                        menu_item(
-                            t,
-                            format!("agent-model-{model}"),
-                            model.clone(),
-                            if model == &v.composer.model {
-                                "In use".into()
-                            } else {
-                                String::new()
-                            },
-                            i == index,
-                            true,
-                            SelectModel(model.clone()),
+        let count = rows.len();
+        let selected_key = format!("agent-model-row-{}", rows[index]);
+        let models = std::rc::Rc::new(rows);
+        let keys = models.clone();
+        let current = v.composer.model.clone();
+        let default = default.cloned();
+        let list = col()
+            .key("agent-model-list")
+            .w_full()
+            .growth(rune::GrowthSpec::default())
+            .virtual_rows(
+                count,
+                31.,
+                move |_: &UiState, i| {
+                    std::borrow::Cow::Owned(format!("agent-model-row-{}", keys[i]))
+                },
+                move |s: &UiState, i| {
+                    let t = &s.theme();
+                    let model = &models[i];
+                    let selected = default.as_ref() == Some(model);
+                    row()
+                        .w_full()
+                        .min_w(0.)
+                        .h(31.)
+                        .center_y()
+                        .gap(6.)
+                        .child(
+                            el().grow(1.).min_w(0.).child(
+                                menu_item(
+                                    t,
+                                    format!("agent-model-{model}"),
+                                    model.clone(),
+                                    if *model == current {
+                                        "In use".into()
+                                    } else {
+                                        String::new()
+                                    },
+                                    i == index,
+                                    true,
+                                    SelectModel(model.clone()),
+                                )
+                                .help(model.clone()),
+                            ),
                         )
-                        .help(model.clone()),
-                    ),
-                )
-                .child(button_pill(
-                    t,
-                    &format!("agent-model-default-{i}"),
-                    None,
-                    if selected { "Default" } else { "Set default" }.into(),
-                    "Remember for new threads without changing this conversation",
-                    selected,
-                    DefaultModel(Some(model.clone())),
-                ));
-            m = m.child(line);
-        }
-        if rows.len() > 5 {
-            m = m.child(
-                row()
-                    .gap(6.)
-                    .center_y()
-                    .child(button_pill(
-                        t,
-                        "agent-model-prev",
-                        None,
-                        "Previous".into(),
-                        "Previous page",
-                        false,
-                        MoveModel(-5),
-                    ))
-                    .child(small(
-                        format!("{} / {}   ·   ↑ ↓   Enter to select", index + 1, rows.len()),
-                        t.dim,
-                    ))
-                    .child(button_pill(
-                        t,
-                        "agent-model-next",
-                        None,
-                        "Next".into(),
-                        "Next page",
-                        false,
-                        MoveModel(5),
-                    )),
-            );
-        }
+                        .child(button_pill(
+                            t,
+                            &format!("agent-model-default-{i}"),
+                            None,
+                            if selected { "Default" } else { "Set default" }.into(),
+                            "Remember for new threads without changing this conversation",
+                            selected,
+                            DefaultModel(Some(model.clone())),
+                        ))
+                },
+            )
+            .virtual_row_heights(|_: &UiState, _| 31.)
+            .reveal_selected(true)
+            .virtual_selected_row(Some(&selected_key));
+        m = m.child(
+            col()
+                .key("agent-model-scroll")
+                .w_full()
+                .h((31. * count as f32).min((height * 0.52 - 108.).clamp(62., 372.)))
+                .scroll(ScrollSpec::default())
+                .child(list),
+        );
     } else {
         m = m.child(
             small(

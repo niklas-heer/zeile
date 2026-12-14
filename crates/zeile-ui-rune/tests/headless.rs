@@ -3153,7 +3153,6 @@ mod wave2_v060 {
             "agent-provider-pill",
             "agent-model-pill",
             "agent-runtime-pill",
-            "agent-worktree-toggle",
             "agent-stop",
         ] {
             assert!(rt.find(key).is_some(), "{key} is laid out");
@@ -3193,7 +3192,6 @@ mod wave2_v060 {
         for key in [
             "agent-stop",
             "agent-provider-pill",
-            "agent-worktree-toggle",
             "agent-thread-th-3",
             "agent-file-0",
         ] {
@@ -3204,19 +3202,18 @@ mod wave2_v060 {
         for want in [
             AgentStudioCmd::StopThread,
             AgentStudioCmd::ToggleProviderMenu,
-            AgentStudioCmd::ToggleWorktree,
             AgentStudioCmd::SelectThread("th-3".into()),
             AgentStudioCmd::OpenFile("src/lexer.rs".into()),
         ] {
             assert!(cmds.contains(&want), "{want:?} in {cmds:?}");
         }
-        assert!(
-            self::host(&rt)
-                .agent_studio_view()
-                .unwrap()
-                .composer
-                .worktree
-        );
+        assert!(rt.find("agent-worktree-toggle").is_none());
+        let mut draft = studio();
+        draft.thread = None;
+        let mut new_rt = runtime_with(draft);
+        click(&mut new_rt, "agent-worktree-toggle");
+        assert!(agent_cmds(&new_rt).contains(&AgentStudioCmd::ToggleWorktree));
+        assert!(host(&new_rt).agent_studio_view().unwrap().composer.worktree);
 
         // The provider menu lists the ready providers; picking one reaches the host.
         settle(&mut rt);
@@ -3257,8 +3254,8 @@ mod wave2_v060 {
         let mut view = studio();
         view.thread.as_mut().unwrap().turns[1].text = "Long reply.\n\n".repeat(55);
         let mut rt = runtime_with(view);
-        let area = rect_of(&rt, "agent-turns");
-        let offset = |r: &Runtime<UiState>| r.scroll_offset_f64("agent-turns").unwrap().1;
+        let area = rect_of(&rt, "agent-turns-th-1");
+        let offset = |r: &Runtime<UiState>| r.scroll_offset_f64("agent-turns-th-1").unwrap().1;
         let bottom = offset(&rt);
         assert!(bottom > 100., "starts at latest {bottom}");
         rt.wheel(area[0] + 30., area[1] + 50., 280.);
@@ -3308,6 +3305,58 @@ mod wave2_v060 {
     }
 
     #[test]
+    fn agent_picker_reveals_keyboard_selection_and_preserves_a_private_draft() {
+        let mut v = studio();
+        v.composer.text = "private draft".into();
+        v.providers[0].models = (0..1000).map(|i| format!("family/model-{i:03}")).collect();
+        let mut rt = runtime_with(v);
+        click(&mut rt, "agent-model-pill");
+        settle(&mut rt);
+        assert!(rt.find("agent-model-family/model-999").is_none());
+        press(&mut rt, Key::End);
+        settle(&mut rt);
+        let [_, top, _, h] = rect_of(&rt, "agent-model-scroll");
+        let [_, y, _, row_h] = rect_of(&rt, "agent-model-family/model-999");
+        assert!(
+            y >= top - 1. && y + row_h <= top + h + 1.,
+            "{y} in {top}..{}",
+            top + h
+        );
+        type_text(&mut rt, "family 087");
+        settle(&mut rt);
+        assert!(rt.find("agent-model-family/model-087").is_some());
+        press(&mut rt, Key::Enter);
+        let view = host(&rt).agent_studio_view().unwrap();
+        assert_eq!(view.composer.model, "family/model-087");
+        assert_eq!(view.composer.text, "private draft");
+        assert!(!agent_cmds(&rt).contains(&AgentStudioCmd::SendPrompt));
+    }
+
+    #[test]
+    fn agent_queue_controls_and_attention_are_visible() {
+        let mut v = studio();
+        v.unread.insert("th-3".into());
+        v.queued = Some(("Run checks".into(), false));
+        let mut rt = runtime_with(v);
+        for key in [
+            "agent-attention-th-1",
+            "agent-attention-th-3",
+            "agent-queued",
+            "agent-stop",
+        ] {
+            assert!(rt.find(key).is_some(), "{key}");
+        }
+        click(&mut rt, "agent-edit-queued");
+        click(&mut rt, "agent-remove-queued");
+        assert!(agent_cmds(&rt).contains(&AgentStudioCmd::EditQueued));
+        assert!(agent_cmds(&rt).contains(&AgentStudioCmd::RemoveQueued));
+        let mut rt = studio_runtime();
+        type_text(&mut rt, "next");
+        click(&mut rt, "agent-queue");
+        assert!(agent_cmds(&rt).contains(&AgentStudioCmd::SendPrompt));
+    }
+
+    #[test]
     fn agent_editing_and_inspection_are_interactive() {
         let mut view = studio();
         let th = view.thread.as_mut().unwrap();
@@ -3330,6 +3379,7 @@ mod wave2_v060 {
         type_text(&mut rt, "c");
         assert_eq!(host(&rt).agent_studio_view().unwrap().composer.text, "acb");
         assert!(rt.find("agent-typing").is_some());
+        click(&mut rt, "agent-format");
         click(&mut rt, "agent-format-bold");
         type_text(&mut rt, "é");
         assert_eq!(
@@ -3355,7 +3405,17 @@ mod wave2_v060 {
         assert_eq!(active_text(&rt), before, "the buffer is untouched");
         let composer = &self::host(&rt).agent_studio_view().unwrap().composer.text;
         assert_eq!(composer, "ihello worldün");
-        // Escape closes the studio.
+        assert!(rt.find("agent-typing").is_some());
+        press(&mut rt, Key::Left);
+        type_text(&mut rt, "!");
+        assert_eq!(
+            host(&rt).agent_studio_view().unwrap().composer.text,
+            "ihello worldü!n"
+        );
+        // First Escape leaves the field, second closes Studio.
+        press(&mut rt, Key::Escape);
+        settle(&mut rt);
+        assert!(rt.find("agent-studio").is_some());
         press(&mut rt, Key::Escape);
         settle(&mut rt);
         assert!(agent_cmds(&rt).contains(&AgentStudioCmd::Close));

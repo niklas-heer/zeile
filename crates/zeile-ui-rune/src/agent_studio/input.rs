@@ -91,31 +91,39 @@ pub(super) fn field(t: &Theme, v: &AgentStudioView, ui: &StudioUi) -> El {
                 )))
             }),
     );
-    for (key, label, prefix, suffix) in [
-        ("bold", "B", "**", "**"),
-        ("italic", "I", "*", "*"),
-        ("code", "</>", "`", "`"),
-        ("list", "• List", "- ", ""),
-    ] {
+    tools = tools.child(
+        control(t, "agent-format", "Format", ui.formatting)
+            .help("Format Markdown and preview your message")
+            .preserve_focus_on_press(true)
+            .on_press(|s: &mut UiState| s.studio_ui.formatting = !s.studio_ui.formatting),
+    );
+    if ui.formatting {
+        for (key, label, prefix, suffix) in [
+            ("bold", "B", "**", "**"),
+            ("italic", "I", "*", "*"),
+            ("code", "</>", "`", "`"),
+            ("list", "• List", "- ", ""),
+        ] {
+            tools = tools.child(
+                control(t, &format!("agent-format-{key}"), label, false)
+                    .help(key)
+                    .on_press(move |s: &mut UiState, tx: &mut Tx| {
+                        let edit = &mut s.studio_ui.edit.get_mut().1;
+                        let (start, end) = edit.range();
+                        let replacement = format!("{prefix}{}{suffix}", edit.selected());
+                        edit.insert(&replacement);
+                        edit.set_selection(start + prefix.len(), end + prefix.len());
+                        changed(s);
+                        tx.focus("agent-composer-text", true);
+                    }),
+            );
+        }
         tools = tools.child(
-            control(t, &format!("agent-format-{key}"), label, false)
-                .help(key)
-                .on_press(move |s: &mut UiState, tx: &mut Tx| {
-                    let edit = &mut s.studio_ui.edit.get_mut().1;
-                    let (start, end) = edit.range();
-                    let replacement = format!("{prefix}{}{suffix}", edit.selected());
-                    edit.insert(&replacement);
-                    edit.set_selection(start + prefix.len(), end + prefix.len());
-                    changed(s);
-                    tx.focus("agent-composer-text", true);
-                }),
+            control(t, "agent-preview", "Preview", ui.preview)
+                .on_press(|s: &mut UiState| s.studio_ui.preview = !s.studio_ui.preview),
         );
     }
     tools = tools
-        .child(
-            control(t, "agent-preview", "Preview", ui.preview)
-                .on_press(|s: &mut UiState| s.studio_ui.preview = !s.studio_ui.preview),
-        )
         .child(
             control(t, "agent-tools", "Tools", ui.tools)
                 .on_press(|s: &mut UiState| s.studio_ui.tools = !s.studio_ui.tools),
@@ -126,8 +134,8 @@ pub(super) fn field(t: &Theme, v: &AgentStudioView, ui: &StudioUi) -> El {
         )
         .child(el().grow(1.));
     if editing {
-        tools = tools
-            .child(small("Typing · Shift+Enter for a line break", t.caret).key("agent-typing"));
+        tools =
+            tools.child(small("Typing · Shift+Enter for a new line", t.caret).key("agent-typing"));
     }
     let mut outer = col().w_full().min_w(0.).gap(6.).px(10.).py(8.).child(tools);
     if ui.tools {
@@ -172,7 +180,7 @@ pub(super) fn field(t: &Theme, v: &AgentStudioView, ui: &StudioUi) -> El {
                         s.studio_ui.show_peer_list=false;
                         s.host.command(UiCommand::Agent(AgentStudioCmd::Local(read.clone())));
                     }))
-                    .child(control(t,&format!("agent-forward-{i}"),"Draft here →",true).help("Copy your draft text to this thread for review. Attachments stay here.").on_press(move|s:&mut UiState|{
+                    .child(control(t,&format!("agent-forward-{i}"),"Copy draft →",true).help("Copy your draft text to this thread for review. Attachments stay here.").on_press(move|s:&mut UiState|{
                         let Some(v)=s.host.agent_studio() else{return};
                         let message=format!("/message {dest} {}",v.composer.text);
                         s.studio_ui.show_peer_list=false;
@@ -245,7 +253,7 @@ pub(super) fn field(t: &Theme, v: &AgentStudioView, ui: &StudioUi) -> El {
         }
         outer = outer.child(files);
     }
-    if ui.preview && !source.is_empty() {
+    if ui.formatting && ui.preview && !source.is_empty() {
         outer = outer.child(
             col()
                 .w_full()

@@ -128,7 +128,7 @@ pub(super) fn render(t: &Theme, source: &str, key: String, complete: bool) -> El
                         .role("button")
                         .on_press(move |s: &mut UiState| {
                             let cmd = if lang == "zeile" {
-                                AgentStudioCmd::InsertDraft(source.clone())
+                                AgentStudioCmd::SuggestAction(source.clone())
                             } else {
                                 AgentStudioCmd::PreviewCode(source.clone())
                             };

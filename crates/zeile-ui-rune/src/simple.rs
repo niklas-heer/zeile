@@ -561,6 +561,17 @@ impl SimpleHost {
                 v.composer.provider_id = id;
                 v.provider_menu = false;
             }
+            AgentStudioCmd::FilterModels(q) => {
+                v.catalog.query = q;
+                v.catalog.index = 0;
+            }
+            AgentStudioCmd::MoveModel(step) => {
+                v.catalog.index = v
+                    .catalog
+                    .index
+                    .saturating_add_signed(step as isize)
+                    .min(v.model_choices().len().saturating_sub(1));
+            }
             AgentStudioCmd::SelectModel(model) => {
                 v.composer.model = model;
                 v.model_menu = false;

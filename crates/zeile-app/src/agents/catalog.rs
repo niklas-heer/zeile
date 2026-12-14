@@ -130,6 +130,10 @@ impl Controller {
 
     pub(super) fn replace_discovery(&mut self, mut providers: Vec<ProviderStatus>) {
         let a = &mut self.agents;
+        let known = |id: &String| providers.iter().any(|p| p.id == *id);
+        a.catalog.pending.retain(|id, _| known(id));
+        a.catalog.status.retain(|id, _| known(id));
+        a.catalog.models.retain(|id, _| known(id));
         for p in &mut providers {
             if a.provider(&p.id)
                 .is_some_and(|old| old.detail == p.detail && old.available == p.available)

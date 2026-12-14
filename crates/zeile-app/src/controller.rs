@@ -1362,8 +1362,21 @@ impl Controller {
             return false;
         }
         let any = !replies.is_empty();
+        // Preserve the order of service replies, publishing consecutive agent
+        // updates to the UI and Morrow together, once per batch.
+        let mut batch = Vec::new();
         for reply in replies {
-            self.handle_reply(reply);
+            if let ServiceReply::AgentStream { thread_id, event } = reply {
+                batch.push((thread_id, event));
+            } else {
+                if !batch.is_empty() {
+                    self.apply_agent_batch(batch.drain(..));
+                }
+                self.handle_reply(reply);
+            }
+        }
+        if !batch.is_empty() {
+            self.apply_agent_batch(batch);
         }
         if any {
             self.bump();
@@ -1555,7 +1568,11 @@ impl Controller {
     pub(crate) fn on_file_changed(&mut self, path: &Path, kind: WatchEventKind) {
         self.live_notes.invalidate_file(&self.root, path);
         let buffer = self.buffer_for_path(path);
-        let following = self.studio.agent.follow_enabled && kind != WatchEventKind::Removed;
+        // Unattributed watcher events must not navigate away from an agent conversation.
+        let following = self.studio.agent.follow_enabled
+            && !self.agents.open
+            && !self.agents.follow_thread_only
+            && kind != WatchEventKind::Removed;
         // The root is canonical; compare against the canonical path so symlinked
         // locations (macOS `/var` -> `/private/var`) still count as inside it.
         let inside_root = || {
@@ -3221,7 +3238,7 @@ impl EditorHost for Controller {
             self.save_session();
         }
         self.refresh_inspector();
-        self.refresh_agent_view();
+        self.refresh_agent_clock(now_secs);
         self.version != before
     }
 
@@ -3326,6 +3343,10 @@ impl EditorHost for Controller {
 
     fn command(&mut self, command: UiCommand) {
         self.note_input();
+        if let UiCommand::Agent(cmd @ zeile_ui_rune::AgentStudioCmd::ComposerEdit(_)) = command {
+            self.agent_command(cmd);
+            return;
+        }
         match command {
             UiCommand::FocusPane(p) => {
                 self.ws.focus_pane(p);
