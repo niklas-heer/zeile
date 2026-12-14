@@ -70,6 +70,8 @@ pub const SCENES: &[&str] = &[
     "environments",
     "split_app",
     "providers",
+    "models",
+    "shortcuts",
 ];
 
 /// The manifest beside the sample parser: a second tab in the code scenes.
@@ -415,6 +417,14 @@ pub fn apply(c: &mut Controller, name: &str) {
         "graph" => graph(c),
         "zen" => zen(c),
         "agent" => agent(c),
+        "models" => {
+            agent(c);
+            c.agent_command(zeile_ui_rune::AgentStudioCmd::ToggleModelMenu);
+        }
+        "shortcuts" => {
+            code(c);
+            c.shortcuts_requested = true;
+        }
         "providers" => {
             agent(c);
             c.agent_command(zeile_ui_rune::AgentStudioCmd::ToggleProviders);

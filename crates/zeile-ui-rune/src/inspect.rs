@@ -246,7 +246,7 @@ pub(crate) fn toolbar_toggle(s: &UiState, t: &Theme, compact: bool) -> El {
 pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let root = crate::view::view(s, cx);
     if !s.inspect.active() {
-        return root;
+        return crate::shortcuts::draw(s, root, cx.window_size());
     }
     if safety_prompt(s) {
         s.inspect.stop();

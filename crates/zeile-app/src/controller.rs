@@ -332,6 +332,7 @@ pub struct Controller {
     /// The theme and keymap home picked interactively; saved in the session so they
     /// survive restarts, and cleared when `config.mr` is reloaded.
     pub(crate) chosen_theme: Option<String>,
+    pub(crate) shortcuts_requested: bool,
     pub(crate) chosen_keymap: Option<KeymapPreset>,
     /// The cursor line the outline last rendered for.
     outline_cursor: Option<(BufferId, usize)>,
@@ -502,6 +503,7 @@ impl Controller {
             last_session_save: 0.0,
             last_session: None,
             chosen_theme: None,
+            shortcuts_requested: false,
             chosen_keymap: None,
             outline_cursor: None,
             offline: false,
@@ -2996,6 +2998,10 @@ impl EditorHost for Controller {
         self.workspace_epoch
     }
 
+    fn take_shortcuts_request(&mut self) -> bool {
+        std::mem::take(&mut self.shortcuts_requested)
+    }
+
     fn workspace(&self) -> &Workspace {
         &self.ws
     }
@@ -3205,11 +3211,20 @@ impl EditorHost for Controller {
     }
 
     fn poll(&mut self, now_secs: f64) -> bool {
+        let before = self.version;
         #[cfg(target_os = "macos")]
         if self.opts.system {
-            zeile_app::poll_mac_menu(self.dirty_buffers() != 0);
+            let item = zeile_app::poll_mac_menu(self.dirty_buffers() != 0);
+            if self.prompt.is_none() && self.quit_confirm.is_none() {
+                match item {
+                    1 => self.open_settings(None),
+                    2 => self.shortcuts_requested = true,
+                    3 => self.open_command_palette(),
+                    4 => self.open_agent_studio(),
+                    _ => {}
+                }
+            }
         }
-        let before = self.version;
         self.process_replies();
         self.poll_gallery();
         self.poll_agent_models();
@@ -3422,6 +3437,12 @@ impl EditorHost for Controller {
             UiCommand::OpenProjects => self.toggle_sidebar_plugin("projects"),
             UiCommand::OpenWrapped => self.toggle_wrapped(),
             UiCommand::OpenPluginManager => self.toggle_sidebar_plugin("plugin_manager"),
+            #[cfg(target_os = "macos")]
+            UiCommand::CheckUpdates => {
+                if self.opts.system {
+                    zeile_app::check_mac_updates();
+                }
+            }
             UiCommand::RunCommand(cmd) => self.run_command(cmd),
             UiCommand::DoubleClickCell { pane, offset } => {
                 self.pointer_select(pane, offset, PointerSelect::Word);

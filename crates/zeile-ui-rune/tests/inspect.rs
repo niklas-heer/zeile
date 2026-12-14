@@ -374,3 +374,27 @@ fn trusted_prompts_are_never_covered() {
     );
     assert!(inspected(&rt).is_empty());
 }
+
+#[test]
+fn shortcut_guide_takes_search_keys_and_closes_without_editing() {
+    let mut rt = runtime(SimpleHost::new(Workspace::with_text(RUST)));
+    let pos = at(&rt, "btn-shortcuts");
+    click(&mut rt, pos);
+    at(&rt, "guide");
+    for ch in "new thread".chars() {
+        key(&mut rt, Key::Text(ch.to_string()), Mods::default());
+    }
+    at(&rt, "guide-item-0");
+    key(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.find("guide").is_none());
+    key(
+        &mut rt,
+        Key::Function(1),
+        Mods {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    at(&rt, "guide");
+    assert_eq!(active_text(&rt), RUST);
+}

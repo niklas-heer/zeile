@@ -3389,7 +3389,7 @@ fn the_shell_scenes_show_what_they_promise() {
     let mut c = Controller::new(ControllerOptions::isolated(&dir));
     assert_eq!(
         crate::scenes::SCENES.len(),
-        39,
+        41,
         "all headless scenes including the programmable editor examples"
     );
 
@@ -4739,8 +4739,9 @@ mod wave6c {
         let commands = c.palette_rows("");
         let (core, native) = picker(&c).rows.split_at(commands.len());
         assert!(core.iter().eq(commands.iter().map(|(row, _)| row)));
-        let mut expected = vec!["agent-new", "open_environments"];
+        let mut expected = vec!["keyboard_shortcuts", "agent-new", "open_environments"];
         if cfg!(target_os = "macos") {
+            expected.insert(1, "check_updates");
             expected.push("install_cli");
         }
         assert_eq!(

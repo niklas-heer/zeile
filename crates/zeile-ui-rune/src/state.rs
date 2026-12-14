@@ -191,6 +191,7 @@ pub struct UiState {
     pub(crate) studio_ui: crate::agent_studio::StudioUi,
     pub(crate) surface_menu: Option<crate::surface::SurfaceMenu>,
     /// Inspect mode: the hover highlight and the keyboard's region cursor.
+    pub(crate) guide: crate::shortcuts::Guide,
     pub(crate) inspect: crate::inspect::Inspect,
     /// Session rail geometry: a dragged size and the floating panel's position.
     pub(crate) dock: crate::dock::DockState,
@@ -243,6 +244,7 @@ impl UiState {
             studio_ui: Default::default(),
             surface_menu: None,
             inspect: Default::default(),
+            guide: Default::default(),
             dock: crate::dock::DockState::default(),
             extra_docks: Default::default(),
             windows: Default::default(),

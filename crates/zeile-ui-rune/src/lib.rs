@@ -24,6 +24,7 @@ mod pane;
 mod panel;
 mod ruler;
 mod settings;
+mod shortcuts;
 mod simple;
 mod start;
 mod state;
@@ -93,11 +94,16 @@ scene_slots!(
     25 => scene_25, 26 => scene_26, 27 => scene_27, 28 => scene_28,
     29 => scene_29, 30 => scene_30, 31 => scene_31, 32 => scene_32, 33 => scene_33,
     34 => scene_34, 35 => scene_35, 36 => scene_36, 37 => scene_37, 38 => scene_38,
+    39 => scene_39, 40 => scene_40,
 );
 
 fn apply_scene_slot(s: &mut UiState, idx: usize) {
     if let Some(name) = s.scenes.get(idx).copied() {
+        s.guide = Default::default();
         s.host.apply_scene(name);
+        if s.host.take_shortcuts_request() {
+            shortcuts::toggle(s);
+        }
     }
 }
 
@@ -278,6 +284,7 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
         s.host.visible_lines(pane, lines);
     }
     let mut changed = s.host.poll(now) || switched;
+    changed |= shortcuts::poll(s, tx);
     if s.host.agent_studio().is_some_and(|v| {
         v.working()
             && v.thread
@@ -374,6 +381,9 @@ fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     // Inspect mode comes first: its toggle works everywhere, and while it is on it owns
     // plain keys (it never starts or stays on over a trusted prompt).
+    if shortcuts::key(s, keys[0], tx) {
+        return true;
+    }
     if inspect::on_keys(s, &keys) {
         return true;
     }
@@ -674,6 +684,14 @@ fn on_ime(s: &mut UiState, ev: &Ime, tx: &mut Tx) -> bool {
     {
         return !tx.text_focused();
     }
+    if s.guide.open {
+        if let Ime::Commit(text) = ev
+            && s.guide.query.len() + text.len() <= 100
+        {
+            s.guide.query.push_str(text);
+        }
+        return true;
+    }
     // Text typed while inspecting goes nowhere.
     if s.inspect.active() && matches!(ev, Ime::Commit(_)) {
         return true;
@@ -803,6 +821,7 @@ pub fn build_app(host: Box<dyn EditorHost>, launch: LaunchSpec) -> App<UiState> 
         .chrome(WINDOW_CHROME)
         .init(move || state)
         .on_key_capture(on_key_capture)
+        .on_modifiers(shortcuts::modifiers)
         .on_ime(on_ime)
         .on_close_request(on_close_request)
         .on_quit_request(on_quit_request)

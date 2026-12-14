@@ -38,7 +38,34 @@ int main(int argc, const char **argv) {
         NSMenu *brewMenu = [NSMenu new];
         ZEMenu *brew = [ZEMenu new];
         [brew attach:brewMenu bundle:app start:NO];
-        assert(!brew.controller && brewMenu.numberOfItems == 0);
+        assert(!brew.controller && brew.homebrew);
+        assert([brewMenu itemWithTitle:@"Check for Updates…"].target == brew);
+        assert(![brewMenu itemWithTitle:@"Automatically Check for Updates"]);
+        assert(![brewMenu itemWithTitle:@"Install zeile Command in PATH…"]);
+        NSInteger count = brewMenu.numberOfItems;
+        [brew attach:brewMenu bundle:app start:NO];
+        assert(count == brewMenu.numberOfItems);
+        [brewMenu removeItem:[brewMenu itemWithTitle:@"Check for Updates…"]];
+        [brew attach:brewMenu bundle:app start:NO];
+        assert(count == brewMenu.numberOfItems);
+        assert([brewMenu itemWithTitle:@"Check for Updates…"].target == brew);
+        [brew request:[brewMenu itemWithTitle:@"Keyboard Shortcuts…"]];
+        assert(requested == 2);
+        assert([menu itemWithTitle:@"Settings…"].tag == 1);
+        assert([menu itemWithTitle:@"Agent Studio…"].tag == 4);
+        // Exercise the same polling bridge the real Rune event loop calls.
+        NSApp.mainMenu = nil;
+        assert(zeile_menu_poll(false) == 2);
+        NSMenu *created = [NSApp.mainMenu itemAtIndex:0].submenu;
+        assert([created itemWithTitle:@"Check for Updates…"].target);
+        NSMenu *replacement = [[NSMenu alloc] initWithTitle:@"Zeile"];
+        [replacement addItemWithTitle:@"About Zeile" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+        [NSApp.mainMenu itemAtIndex:0].submenu = replacement;
+        assert(zeile_menu_poll(false) == 0);
+        assert([replacement itemWithTitle:@"Check for Updates…"].target);
+        [replacement performActionForItemAtIndex:[replacement indexOfItemWithTitle:@"Agent Studio…"]];
+        assert(zeile_menu_poll(false) == 4);
+        assert(zeile_menu_poll(false) == 0);
         puts("Sparkle loaded. Direct and managed menus and exclusive CLI links passed.");
     }
 }

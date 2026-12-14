@@ -47,6 +47,7 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         .center_y()
         .justify_end()
         .children(crate::surface::toolbar_items(s, t, compact, None))
+        .child(crate::shortcuts::button(s))
         .child(crate::inspect::toolbar_toggle(s, t, compact))
         .child(icon_button(
             t,
@@ -200,6 +201,7 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
                 .center_y()
                 .justify_end()
                 .children(crate::surface::toolbar_items(s, t, compact, Some(plugin)))
+                .child(crate::shortcuts::button(s))
                 .child(crate::inspect::toolbar_toggle(s, t, compact))
                 .child(crate::surface::restore_default(t, "toolbar", h, plugin)),
         ),

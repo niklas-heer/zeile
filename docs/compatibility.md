@@ -62,3 +62,9 @@ If you replaced the toolbar or status line, choose **Default** on the bar. For o
 ## Check older plugins from a source checkout
 
 With the release tags available locally, run `scripts/check-upgrades /path/to/zeile`. It extracts the bundled plugins and example projects from 0.9.0 through 1.3.0 into a temporary directory. It compiles each original entry file and runs its inline tests against the new editor. It also previews and imports the gallery environments from 0.14.0, 1.0.0, 1.1.0, 1.2.0 and 1.3.0 into a temporary profile directory. Test your own integrations and saved state separately.
+
+## Find shortcuts and updates after 1.5.0
+
+In a development build, press Shift+F1 or choose **?** on the toolbar. Search by action, key or mode. Hold Alt (Option on Mac) for a quick look. The editor rows follow the active keymap. Try `zeile --scene shortcuts` to see the guide.
+
+On macOS, choose **Zeile → Check for Updates…**, open **Updates…** in Settings or search for “check for updates” in the command palette. The direct app opens Sparkle. A Homebrew installation offers to copy `brew upgrade --cask zeile`. If Sparkle is unavailable, the menu offers the release link.

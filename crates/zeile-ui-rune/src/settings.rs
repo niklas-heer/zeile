@@ -452,7 +452,21 @@ fn top_bar(t: &Theme, v: &SettingsView) -> El {
         .min_w(0.0)
         .gap(6.0)
         .center_y()
-        .justify_end()
+        .justify_end();
+    #[cfg(target_os = "macos")]
+    let right = right.child(
+        bar_button(
+            t,
+            "settings-updates",
+            "refresh-cw",
+            "Updates…",
+            None,
+            false,
+            UiCommand::CheckUpdates,
+        )
+        .help("Check for Updates…"),
+    );
+    let right = right
         .child(bar_button(
             t,
             "settings-edit-source",

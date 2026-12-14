@@ -105,6 +105,9 @@ enum PaletteEntry {
     /// Opens the native environments chooser (presets + saved profiles).
     Environments,
     NewAgentThread,
+    ShortcutGuide,
+    #[cfg(target_os = "macos")]
+    CheckUpdates,
     #[cfg(target_os = "macos")]
     InstallCli,
 }
@@ -2178,6 +2181,13 @@ impl Controller {
                     self.start = None;
                 }
                 Some(PaletteEntry::Setting(id)) => self.pick_setting(id),
+                Some(PaletteEntry::ShortcutGuide) => self.shortcuts_requested = true,
+                #[cfg(target_os = "macos")]
+                Some(PaletteEntry::CheckUpdates) => {
+                    if self.opts.system {
+                        zeile_app::check_mac_updates();
+                    }
+                }
                 Some(PaletteEntry::NewAgentThread) => self.start_studio_draft(),
                 Some(PaletteEntry::Environments) => self.open_environments(),
                 #[cfg(target_os = "macos")]
@@ -2858,6 +2868,14 @@ impl Controller {
 #[cfg(all(test, target_os = "macos"))]
 #[test]
 fn mac_cli_installer_is_searchable() {
+    assert!(
+        application_rows("check for updates")
+            .any(|(_, _, e)| matches!(e, PaletteEntry::CheckUpdates))
+    );
+    assert!(
+        application_rows("keyboard shortcuts")
+            .any(|(_, _, e)| matches!(e, PaletteEntry::ShortcutGuide))
+    );
     for query in ["install cli", "install zeile", "install_cli"] {
         assert!(
             application_rows(query).any(|(_, _, entry)| matches!(entry, PaletteEntry::InstallCli))
@@ -2868,6 +2886,21 @@ fn mac_cli_installer_is_searchable() {
 /// Native actions that aren't editor key bindings.
 fn application_rows(query: &str) -> impl Iterator<Item = (i64, PickerRow, PaletteEntry)> + '_ {
     [
+        (
+            "Keyboard shortcuts",
+            "keyboard_shortcuts",
+            "shortcut guide cheat sheet learn keys",
+            "Help",
+            PaletteEntry::ShortcutGuide,
+        ),
+        #[cfg(target_os = "macos")]
+        (
+            "Check for Updates…",
+            "check_updates",
+            "check for updates download upgrade homebrew",
+            "Application",
+            PaletteEntry::CheckUpdates,
+        ),
         (
             "New agent thread",
             "agent-new",

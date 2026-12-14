@@ -46,7 +46,7 @@ static void notice(NSString *title, NSString *message, NSString *copy) {
     alert.messageText = title;
     alert.informativeText = message;
     [alert addButtonWithTitle:@"OK"];
-    if (copy) [alert addButtonWithTitle:@"Copy Command"];
+    if (copy) [alert addButtonWithTitle:[copy hasPrefix:@"https://"] ? @"Copy Link" : @"Copy Command"];
     if ([alert runModal] == NSAlertSecondButtonReturn && copy) {
         [NSPasteboard.generalPasteboard clearContents];
         [NSPasteboard.generalPasteboard setString:copy forType:NSPasteboardTypeString];
@@ -89,7 +89,11 @@ void zeile_menu_install_cli(void) {
     });
 }
 
+// AppKit and the Rust poll hook run on the main thread.
+static unsigned char requested;
 @interface ZEMenu : NSObject
+@property BOOL homebrew;
+@property (weak) NSMenu *attached;
 @property (strong) id<ZEController> controller;
 @property (strong) NSMenuItem *automatic;
 @property (copy) void (^resumeInstall)(void);
@@ -98,7 +102,16 @@ void zeile_menu_install_cli(void) {
 
 @implementation ZEMenu
 - (void)installCLI:(id)sender { zeile_menu_install_cli(); }
-- (void)check:(id)sender { [self.controller checkForUpdates:sender]; }
+- (void)check:(id)sender {
+    if (self.homebrew) {
+        notice(@"Homebrew manages Zeile", @"Run brew upgrade --cask zeile in Terminal to check for and install updates.", @"brew upgrade --cask zeile");
+    } else if (self.controller) {
+        [self.controller checkForUpdates:sender];
+    } else {
+        notice(@"Update Zeile manually", @"The built-in updater is unavailable. Download Zeile.app from GitHub or update with the package manager you used to install Zeile.", @"https://github.com/niklas-heer/zeile/releases/latest");
+    }
+}
+- (void)request:(NSMenuItem *)item { requested = (unsigned char)item.tag; }
 - (void)toggle:(id)sender {
     id<ZEUpdater> updater = self.controller.updater;
     updater.automaticallyChecksForUpdates = !updater.automaticallyChecksForUpdates;
@@ -117,18 +130,32 @@ void zeile_menu_install_cli(void) {
     return YES;
 }
 - (void)attach:(NSMenu *)menu bundle:(NSBundle *)bundle start:(BOOL)start {
-    if (managed(bundle.bundlePath)) return;
+    if (self.attached == menu && [menu itemWithTitle:@"Check for Updates…"].target == self) return;
+    // Rune can rebuild either the app submenu or its contents.
+    for (NSMenuItem *old in menu.itemArray) {
+        if (old.target == self || [old.identifier isEqualToString:@"zeile.separator"]) [menu removeItem:old];
+    }
+    self.attached = menu;
+    self.homebrew = managed(bundle.bundlePath);
     NSInteger slot = MIN(1, menu.numberOfItems);
-    [menu insertItem:NSMenuItem.separatorItem atIndex:slot++];
+    { NSMenuItem *line = NSMenuItem.separatorItem; line.identifier = @"zeile.separator"; [menu insertItem:line atIndex:slot++]; }
+    NSArray *titles = @[@"Settings…", @"Keyboard Shortcuts…", @"Command Palette…", @"Agent Studio…"];
+    for (NSInteger i = 0; i < (NSInteger)titles.count; ++i) {
+        NSMenuItem *item = [menu insertItemWithTitle:titles[i] action:@selector(request:) keyEquivalent:i == 0 ? @"," : @"" atIndex:slot++];
+        item.target = self;
+        item.tag = i + 1;
+    }
+    { NSMenuItem *line = NSMenuItem.separatorItem; line.identifier = @"zeile.separator"; [menu insertItem:line atIndex:slot++]; }
+    [menu insertItemWithTitle:@"Check for Updates…" action:@selector(check:) keyEquivalent:@"" atIndex:slot++].target = self;
+    if (self.homebrew) return;
     if ([bundle objectForInfoDictionaryKey:@"SUPublicEDKey"]) {
         NSString *path = [bundle.privateFrameworksPath stringByAppendingPathComponent:@"Sparkle.framework"];
         NSBundle *framework = [NSBundle bundleWithPath:path];
-        if ([framework load]) {
+        if (!self.controller && [framework load]) {
             Class cls = [framework classNamed:@"SPUStandardUpdaterController"];
             self.controller = [(id<ZEController>)[cls alloc] initWithStartingUpdater:start updaterDelegate:self userDriverDelegate:nil];
         }
         if (self.controller) {
-            [menu insertItemWithTitle:@"Check for Updates…" action:@selector(check:) keyEquivalent:@"" atIndex:slot++].target = self;
             self.automatic = [menu insertItemWithTitle:@"Automatically Check for Updates" action:@selector(toggle:) keyEquivalent:@"" atIndex:slot++];
             self.automatic.target = self;
         } else {
@@ -139,23 +166,38 @@ void zeile_menu_install_cli(void) {
 }
 @end
 
-void zeile_menu_poll(bool dirty) {
-    if (!NSThread.isMainThread) return;
-    static ZEMenu *bridge;
-    if (!bridge) {
-        NSMenu *root = NSApp.mainMenu;
-        if (!root.numberOfItems) return;
-        NSMenu *menu = [root itemAtIndex:0].submenu;
-        if (!menu) return;
-        bridge = [ZEMenu new];
-        bridge.dirty = dirty;
-        NSBundle *bundle = NSBundle.mainBundle;
-        if ([bundle.bundleIdentifier isEqualToString:@"com.niklasheer.zeile"])
-            [bridge attach:menu bundle:bundle start:YES];
+static ZEMenu *bridge;
+
+unsigned char zeile_menu_poll(bool dirty) {
+    if (!NSThread.isMainThread) return 0;
+    NSMenu *root = NSApp.mainMenu;
+    if (NSApp && !root.numberOfItems) {
+        if (!root) root = [NSMenu new];
+        NSMenuItem *app = [root addItemWithTitle:@"Zeile" action:NULL keyEquivalent:@""];
+        app.submenu = [[NSMenu alloc] initWithTitle:@"Zeile"];
+        [app.submenu addItemWithTitle:@"About Zeile" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+        [app.submenu addItem:NSMenuItem.separatorItem];
+        [app.submenu addItemWithTitle:@"Hide Zeile" action:@selector(hide:) keyEquivalent:@"h"];
+        [app.submenu addItemWithTitle:@"Quit Zeile" action:@selector(terminate:) keyEquivalent:@"q"];
+        NSApp.mainMenu = root;
     }
+    NSMenu *menu = root.numberOfItems ? [root itemAtIndex:0].submenu : nil;
+    if (!bridge) bridge = [ZEMenu new];
     bridge.dirty = dirty;
+    if (menu && (bridge.attached != menu || [menu itemWithTitle:@"Check for Updates…"].target != bridge)) {
+        [bridge attach:menu bundle:NSBundle.mainBundle start:YES];
+    }
     if (!dirty && bridge.resumeInstall) {
         dispatch_async(dispatch_get_main_queue(), bridge.resumeInstall);
         bridge.resumeInstall = nil;
     }
+    unsigned char action = requested;
+    requested = 0;
+    return action;
+}
+
+void zeile_menu_check_updates(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (bridge) [bridge check:nil];
+    });
 }

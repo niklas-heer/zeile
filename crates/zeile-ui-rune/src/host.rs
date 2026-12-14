@@ -31,6 +31,10 @@ pub type UiWaker = Arc<dyn Fn() + Send + Sync>;
 pub trait EditorHost: std::any::Any {
     /// The workspace: buffers, panes, split layout, modal state.
     fn workspace(&self) -> &Workspace;
+    /// Consume a shortcut guide request from a native menu or the palette.
+    fn take_shortcuts_request(&mut self) -> bool {
+        false
+    }
 
     /// Changes when a project or restored session reuses pane and buffer ids.
     fn workspace_epoch(&self) -> u64 {
@@ -315,6 +319,8 @@ impl SurfaceItem {
 /// Pointer-driven actions the UI reports to the host.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiCommand {
+    #[cfg(target_os = "macos")]
+    CheckUpdates,
     /// Focus a pane without moving its caret.
     FocusPane(PaneId),
     /// Focus `pane` and put its caret at `offset` (absolute buffer bytes).
