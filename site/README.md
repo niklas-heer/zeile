@@ -39,7 +39,7 @@ Cloudflare serves files under `/assets/` with a one-year immutable cache policy.
 
 Run `scripts/check-upgrades /path/to/zeile` with the historical release tags in your checkout.
 After downloading the three draft assets into a directory, run
-`scripts/check-release-resources /path/to/downloads 1.0.0 --revision HEAD` from the repository root.
+`scripts/check-release-resources /path/to/downloads 1.1.0 --revision HEAD` from the repository root.
 This check needs Python 3.11 or later. It compares each shared file with the release commit.
 The app icon, Linux launcher and binaries are platform specific. Check signatures and checksums separately.
 

@@ -2,7 +2,7 @@
 
 Turn a Markdown checklist into a board, make a command that edits all your selections, or replace a tool you use every day. You can do all three in Morrow. Zeile supplies the native controls, document history and permission prompts.
 
-Start with [Zeile 1.0.0](https://zeile.nheer.com/docs/#installing). These examples use the default Helix keymap. If you extracted a command-line archive, run `./zeile` in that directory wherever the guide says `zeile`.
+Start with [Zeile 1.1.0](https://zeile.nheer.com/docs/#installing). These examples use the default Helix keymap. If you extracted a command-line archive, run `./zeile` in that directory wherever the guide says `zeile`.
 
 ## Try the workshop
 
@@ -41,7 +41,7 @@ Reuse functions through [shared modules](modules.md). To find examples in a chec
 
 [![The Pulse demo shows seven clickable days for each habit](../site/public/assets/v010/pulse.webp)](../examples/pulse/)
 
-The development build also lets you [edit the Start Page and the theme and keymap pickers](workshop.md#change-the-start-page-and-pickers). Their Morrow files choose the labels, order and available actions.
+You can [edit the Start Page and the theme and keymap pickers](workshop.md#change-the-start-page-and-pickers). Their Morrow files choose the labels, order and available actions.
 
 ## Make the buffer switcher yours
 
@@ -207,7 +207,7 @@ Wrap a single widget in `editor.leaf(node)`. Use `editor.group(parent, children)
 
 ### Build a tree of widgets
 
-The development build embeds Morrow 1.3.0. You can give each `editor.UiTree` a widget and a list of child trees. The [Start Page](../plugins/zeile_start.mr) uses this pattern to group its shortcuts and theme choices.
+Zeile 1.1 embeds Morrow 1.3.0. You can give each `editor.UiTree` a widget and a list of child trees. The [Start Page](../plugins/zeile_start.mr) uses this pattern to group its shortcuts and theme choices.
 
 ```morrow
 pure fn shortcuts() -> editor.UiDocument {

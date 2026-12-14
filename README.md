@@ -2,9 +2,9 @@
 
 **Zeile is a native Rust editor you can program in [Morrow](https://github.com/morrow-lang/morrow).** Start with a shortcut. Build a panel when you need more room. Give it a command, a mode and a place in the editor.
 
-[Design a plugin in your browser](https://zeile.nheer.com/#studio) · [What’s new in 1.0.0](docs/releases/v1.0.0.md) · [Downloads](https://github.com/niklas-heer/zeile/releases) · [Read the docs](https://zeile.nheer.com/docs/)
+[Design a plugin in your browser](https://zeile.nheer.com/#studio) · [What’s new in 1.1.0](docs/releases/v1.1.0.md) · [Downloads](https://github.com/niklas-heer/zeile/releases) · [Read the docs](https://zeile.nheer.com/docs/)
 
-Upgrading? Keep your settings and plugins. The [compatibility guide](docs/compatibility.md) explains how to check your code against Zeile 1.0.
+Upgrading? Keep your settings and plugins. The [compatibility guide](docs/compatibility.md) explains how to check your code against Zeile 1.1.
 
 ## Change the buffer switcher
 
@@ -14,7 +14,7 @@ Make the buffer switcher show only unsaved files. You can try the change against
 ./zeile --scene workshop
 ```
 
-[![Zeile showing the Morrow source for the buffer switcher and its live preview](site/public/assets/workshop/workshop.webp)](docs/workshop.md)
+[![Zeile showing the Morrow source for the buffer switcher and its live preview](site/public/assets/v11/workshop.webp)](docs/workshop.md)
 
 Choose **Only unsaved files**, then **Try picker**. The list shrinks to `notes.md` and `week.pulse`. The [workshop guide](docs/workshop.md) shows how to keep your version or go back to the original.
 
@@ -26,11 +26,22 @@ Choose **Environments** on the Start Page or run `:env`. Pick Writer to put an o
 
 [Download a setup](https://zeile.nheer.com/gallery/?category=environments) and open the file in Zeile to inspect it. Use [`zeile env export`](docs/environments.md) to share your own. The export leaves out your sessions, approvals and local server commands.
 
-### Try the development build
+### Keep your review tools open
 
-In a [source build](#develop-zeile), press `g` in `:env` to [browse the gallery](docs/environments.md#install-a-gallery-profile). Install **Review desk**, then launch it from `:env`. Drag a grip to resize one panel or [detach it](docs/layout.md#keep-several-tools-open) into its own window. Press F6 to reach the controls.
+Press `g` in `:env` to [browse the gallery](docs/environments.md#install-a-gallery-profile). Install **Review desk**, then launch it from `:env`. Drag a grip to resize one panel or [detach it](docs/layout.md#keep-several-tools-open) into its own window. Press F6 to reach the controls.
 
-Inspect a tab or breadcrumb to [try your own navigation in place](docs/chrome.md). You can also [write a grammar](docs/languages.md#write-a-grammar) or [edit a timeline](examples/worklog/) with `zeile --scene worklog`. These changes are on `main`. The 1.0.0 downloads predate them.
+## Put a switch in your plugin
+
+Press `Ctrl+Shift+I` on Linux or `Cmd+Shift+I` on macOS and click the Start Page. Turn on **Open File first** in the Inspector. Watch `false` change to `true` in the Morrow source. Choose **Try Start Page** to see the new order. Undo the edit to put it back.
+
+To [add your own switch](docs/workshop.md#add-a-switch-to-your-draft), give a Boolean constant a label.
+
+```morrow
+/// @toggle Show file path
+const SHOW_PATH = true
+```
+
+Inspect a tab or breadcrumb to [try your own navigation in place](docs/chrome.md). You can also [write a grammar](docs/languages.md#write-a-grammar) or [edit a timeline](examples/worklog/) with `zeile --scene worklog`.
 
 ## Give a file its own interface
 
@@ -48,7 +59,7 @@ Run `zeile --scene charts` and drag a bar in the quarterly report. Zeile preview
 
 This board is a [Morrow plugin](examples/task_board/src/task_board.mr). Click **Mark done** and it changes `- [ ]` to `- [x]` in the note. Close the board, undo the edit and the task reopens. The same plugin adds gutter marks, a status count and keys for moving between open tasks.
 
-Run the board in memory with Zeile 1.0.0. No project or plugin installation is needed.
+Run the board in memory with Zeile 1.1.0. No project or plugin installation is needed.
 
 ```sh
 zeile --scene board
@@ -60,7 +71,7 @@ Press `Space b` in the Helix keymap to switch files. Run `:plugin-source buffers
 
 Select text and run `:plugin-mode editing`. Press `p` to wrap each selection in parentheses or `s` to sort selected lines and remove duplicates. Press `Esc` and undo with `u`. All [ten editing commands](plugins/editing.mr) use the same public interface available to your plugins.
 
-The [programming guide](docs/programming.md) covers native controls, plugin commands and tool replacements. Zeile 1.0.0 has 23 replaceable tools. The development build has 25. You can [edit the Start Page and pickers](docs/workshop.md#change-the-start-page-and-pickers) in Morrow. Or [design a panel in the browser](https://zeile.nheer.com/#studio), choose **Save .mr** and open the file in Zeile.
+The [programming guide](docs/programming.md) covers native controls, plugin commands and tool replacements. You can replace 25 tools in Zeile 1.1.0. You can [edit the Start Page and pickers](docs/workshop.md#change-the-start-page-and-pickers) in Morrow. Or [design a panel in the browser](https://zeile.nheer.com/#studio), choose **Save .mr** and open the file in Zeile.
 
 [Press F6 to reach the sidebar](docs/accessibility.md). Tab through the controls, press Enter to run one, then press F6 again to resize the panel with the arrow keys. Escape returns to your selection.
 
@@ -82,9 +93,9 @@ Link functions in Rust, Python, JavaScript, Go, C, Bash and Morrow. For methods 
 
 | Platform | How to get Zeile |
 | --- | --- |
-| Linux x86-64, glibc 2.39+ | [Download the archive](https://github.com/niklas-heer/zeile/releases/download/v1.0.0/zeile-v1.0.0-x86_64-unknown-linux-gnu.tar.gz) and [SHA256SUMS](https://github.com/niklas-heer/zeile/releases/download/v1.0.0/SHA256SUMS). Run `sha256sum --ignore-missing -c SHA256SUMS` before extracting. |
+| Linux x86-64, glibc 2.39+ | [Download the archive](https://github.com/niklas-heer/zeile/releases/download/v1.1.0/zeile-v1.1.0-x86_64-unknown-linux-gnu.tar.gz) and [SHA256SUMS](https://github.com/niklas-heer/zeile/releases/download/v1.1.0/SHA256SUMS). Run `sha256sum --ignore-missing -c SHA256SUMS` before extracting. |
 | Arch Linux and Omarchy | Enable the signed [nheer repository](https://github.com/niklas-heer/arch-repo#quick-start), then run `sudo pacman -S nheer/zeile`. Packages may follow the GitHub release. |
-| macOS 14+ on Apple Silicon | [Download the signed and notarized app](https://github.com/niklas-heer/zeile/releases/download/v1.0.0/Zeile-1.0.0-1.zip) or [the command-line archive](https://github.com/niklas-heer/zeile/releases/download/v1.0.0/zeile-v1.0.0-aarch64-apple-darwin.tar.gz). [Verify the checksum](docs/releases/v1.0.0.md#install-or-upgrade) before opening it. |
+| macOS 14+ on Apple Silicon | [Download the signed and notarized app](https://github.com/niklas-heer/zeile/releases/download/v1.1.0/Zeile-1.1.0-1.zip) or [the command-line archive](https://github.com/niklas-heer/zeile/releases/download/v1.1.0/zeile-v1.1.0-aarch64-apple-darwin.tar.gz). [Verify the checksum](docs/releases/v1.1.0.md#install-or-upgrade) before opening it. |
 
 To build the current source, install Git, rustup and a C/C++ toolchain. The repository pins Rust 1.100.1. See the [build guide](https://zeile.nheer.com/docs/#source) for platform dependencies.
 
