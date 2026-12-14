@@ -8099,3 +8099,33 @@ fn syntax_scene_selects_real_rust_nodes_through_a_morrow_command() {
         c.ws.status()
     );
 }
+
+#[test]
+fn dragging_a_table_bar_previews_then_commits_one_undoable_markdown_edit() {
+    let mut c = Controller::new(ControllerOptions::isolated(test_dir("chart-drag")));
+    c.apply_scene("charts");
+    let id = c.ws.active_buffer_id();
+    let before = text_of(&c, id);
+    let bar = c
+        .block_panel(id, "table_charts", "table-4")
+        .expect("chart")
+        .nodes
+        .iter()
+        .find_map(|n| n.action.as_ref().filter(|a| a.name == "bar.drag"))
+        .expect("draggable bar")
+        .clone();
+    let gesture = |c: &mut Controller, phase: &str| {
+        let mut action = bar.clone();
+        action.text_arg = format!("{phase},135,13,116,13");
+        c.plugin_action("table_charts", action);
+    };
+    for phase in ["start", "move", "cancel", "start", "move"] {
+        gesture(&mut c, phase);
+        assert_eq!(text_of(&c, id), before);
+    }
+    gesture(&mut c, "end");
+    // 19 units is one eighth of the 1,610 maximum, rounded to the nearest 10.
+    assert_eq!(text_of(&c, id), before.replacen("1,200", "1,400", 1));
+    c.command(UiCommand::RunCommand(CommandId::Undo));
+    assert_eq!(text_of(&c, id), before);
+}

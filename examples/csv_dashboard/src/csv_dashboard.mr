@@ -7,9 +7,8 @@ import std.text as stdtext
 /// The plugin parses the text it sees, draws totals, a bar chart, and a table, and every
 /// cell edit goes back into the file as a normal text edit you can undo.
 ///
-/// Quoted cells (`"Berlin, DE"`) keep their commas. Escaped quotes (`""`) inside a cell
-/// are not supported: the plugin shows such a file but refuses to edit it, so it never
-/// corrupts what it cannot parse exactly.
+/// Commas and doubled quotes round-trip inside quoted cells. Each record must
+/// fit on a single line.
 ///
 /// Actions (`update`):
 /// - `col.stats` picks the numeric column the totals, chart, and sparkline describe.
@@ -112,8 +111,7 @@ record Field {
 }
 
 /// Split one CSV line into fields. Commas inside `"quoted"` segments stay in the cell.
-/// A `"` toggles quoting, so an escaped quote (`""`) splits a cell wrong: callers that
-/// edit must check `splits_cleanly` first.
+/// Adjacent quotes inside a quoted field represent one literal quote.
 pure fn parse_line(line: String) -> List<Field> {
     let segments = line.split("\"")
     let mut fields: List<Field> = []
@@ -126,9 +124,8 @@ pure fn parse_line(line: String) -> List<Field> {
             text = text + seg
             pos = pos + seg.byte_len() + 1
         } else {
-            if i > 0 {
-                // The closing-quote byte was counted in the branch above; this branch
-                // follows a quoted segment, so nothing to add here.
+            if i > 0 && seg.is_empty() && i < segments.len() - 1 {
+                text = text + "\""
             }
             let parts = seg.split(",")
             for j, p in parts {
@@ -155,16 +152,23 @@ pure fn parse_line(line: String) -> List<Field> {
     fields
 }
 
-/// True when re-encoding the parsed fields cannot lose information: the line has no
-/// escaped quote (`""`) and every quote wraps a whole field.
+/// Outside quoted fields only commas can follow a closing quote. A doubled
+/// quote is an empty segment between two quoted segments.
 pure fn splits_cleanly(line: String) -> Bool {
-    !line.contains("\"\"")
+    let parts = line.split("\"")
+    if parts.len() % 2 == 0 { return false }
+    for i, part in parts {
+        if i % 2 == 1 || part.is_empty() { continue }
+        if i > 0 && !part.starts_with(",") { return false }
+        if i < parts.len() - 1 && !part.ends_with(",") { return false }
+    }
+    true
 }
 
-/// `text` as a raw CSV field: quoted when it holds a comma. A quote inside the text has
-/// no safe spelling without `""` support, so the caller refuses it before encoding.
 pure fn encode_cell(text: String) -> String {
-    if text.contains(",") { "\"" + text + "\"" } else { text }
+    if text.contains(",") || text.contains("\"") {
+        "\"" + text.split("\"").join("\"\"") + "\""
+    } else { text }
 }
 
 /// The integer a cell shows: `"1,204"`, `"$99"`, `"87%"`, and `"12.5"` (truncated) all
@@ -443,8 +447,7 @@ fn apply_action(st: DashState, a: editor.Action) -> editor.StateEnvelope uses [
 }
 
 /// Write the typed text into exactly the selected cell's bytes. Refuses when the file is
-/// no CSV, the selection is stale, the line cannot be split cleanly, or the text cannot
-/// be encoded without `""` escapes.
+/// not a CSV, the selection is stale, or quoting is malformed.
 fn set_cell(st: DashState, a: editor.Action) -> editor.StateEnvelope uses [
     editor.buffer_id,
     editor.buffer_path,
@@ -464,9 +467,6 @@ fn set_cell(st: DashState, a: editor.Action) -> editor.StateEnvelope uses [
     if text.contains("\n") || text.contains("\r") || text.byte_len() > MAX_CELL_BYTES {
         return with_status(st, "A cell is one line of at most " + MAX_CELL_CHARS.to_string() + " characters")
     }
-    if text.contains("\"") {
-        return with_status(st, "Quotes in cells are not supported; edit the file directly")
-    }
     let sheet = scan()
     if st.row < 0 || st.row >= sheet.rows.len() {
         return with_status(st, "Pick a row in the table first")
@@ -476,7 +476,7 @@ fn set_cell(st: DashState, a: editor.Action) -> editor.StateEnvelope uses [
         return with_status(st, "The row is gone; the file changed")
     }
     if !splits_cleanly(raw) {
-        return with_status(st, "This line uses \"\" escapes; edit it directly")
+        return with_status(st, "Check the quotes in this row before editing")
     }
     let fields = parse_line(raw)
     if st.col >= fields.len() {
@@ -782,7 +782,7 @@ test "quoted fields keep their commas and their spans cover the quotes" {
     assert_eq(mid[1].start, 2)
     assert_eq(mid[1].end, 8)
     assert(splits_cleanly("a,\"x, y\",b"))
-    assert(!splits_cleanly("a,\"he said \"\"hi\"\"\",b"))
+    assert(splits_cleanly("a,\"he said \"\"hi\"\"\",b"))
 }
 
 test "cells encode back without loss and numbers parse through decoration" {
@@ -915,7 +915,7 @@ test "a new value with a comma is quoted on the way back in" {
     assert_eq(decode(out).status, "region on line 2 set to Berlin, DE")
 }
 
-test "cell.set refuses stale guards, quotes, escapes, and other files" {
+test "cell.set refuses stale guards, line breaks and other files" {
     mock editor.buffer_id = || 7
     mock editor.line_count = || 6
     mock editor.line_start_byte = |i| sales_start(i)
@@ -931,25 +931,46 @@ test "cell.set refuses stale guards, quotes, escapes, and other files" {
     // A stale guard from before the selection moved.
     let picked = update(update(init(), ev("cell.pick", 1, "")), ev("col.pick", 1, ""))
     assert_eq(decode(update(picked, ev("cell.set", 0, "x"))).status, "The selection changed; pick the cell again")
-    // Quotes in the new value, and no row picked.
-    assert_eq(decode(update(picked, ev("cell.set", 101, "say \"hi\""))).status, "Quotes in cells are not supported; edit the file directly")
+    assert(decode(update(picked, ev("cell.set", 101, "line\nbreak"))).status.starts_with("A cell is one line"))
     assert_eq(decode(update(init(), ev("cell.set", -100, ""))).status, "Pick a row in the table first")
 }
 
-test "a line with escaped quotes is shown but never edited" {
+test "edit a field containing a quoted comma and a doubled quote" {
     mock editor.buffer_path = || "data/sales.csv"
     mock editor.buffer_id = || 7
     mock editor.line_count = || 2
-    mock editor.line_text = |i| if i == 0 { Some("who,quote") } else if i == 1 { Some("ann,\"he said \"\"hi\"\"\"") } else { None }
-    mock editor.line_start_byte = |i| if i == 0 { 0 } else { 10 }
+    mock editor.line_text = |i| if i == 0 { Some("who,quote,n") } else { Some("ann,\"he said \"\"hi\"\"\",9") }
+    mock editor.line_start_byte = |i| if i == 0 { 0 } else { 12 }
     mock editor.set_status = |msg| true
     mock editor.propose_edit = |id, start, end, insert| {
-        assert(false)
-        false
+        assert_eq(start, 16)
+        assert_eq(end, 32)
+        assert_eq(insert, "\"Grüße, \"\"Ann\"\"\"")
+        true
     }
-    let picked = update(init(), ev("cell.pick", 0, ""))
-    let out = update(picked, ev("cell.set", 0, "bob"))
-    assert_eq(decode(out).status, "This line uses \"\" escapes; edit it directly")
+    let line = "ann,\"he said \"\"hi\"\"\",9"
+    let cells = parse_line(line)
+    assert_eq(cells[1].text, "he said \"hi\"")
+    assert_eq(cells[2].text, "9")
+    assert_eq(parse_line("\"\",\"\"\"\"").map(|f| f.text), ["", "\""])
+    let picked = update(update(init(), ev("cell.pick", 0, "")), ev("col.pick", 1, ""))
+    let out = update(picked, ev("cell.set", 1, "Grüße, \"Ann\""))
+    assert_eq(decode(out).edits, 1)
+}
+
+test "malformed quote boundaries block editing" {
+    assert(!splits_cleanly("x,\"abc"))
+    assert(!splits_cleanly("x,a\"b\",c"))
+    assert(!splits_cleanly("x,\"b\"c"))
+    assert(splits_cleanly("\"\",\"a\"\"b\",c,\"x\""))
+}
+
+test "cell quoting round trips"(input: String) {
+    assume(input.byte_len() < 128)
+    let text = input.trim()
+    let encoded = encode_cell(text)
+    assert(splits_cleanly(encoded))
+    assert_eq(parse_line(encoded).map(|f| f.text), [text])
 }
 
 test "other buffers and empty files show a calm empty state" {

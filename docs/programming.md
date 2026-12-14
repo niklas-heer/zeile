@@ -2,7 +2,7 @@
 
 Turn a Markdown checklist into a board, make a command that edits all your selections, or replace a tool you use every day. You can do all three in Morrow. Zeile supplies the native controls, document history and permission prompts.
 
-Start with [Zeile 0.12.0](https://zeile.nheer.com/docs/#installing). These examples use the default Helix keymap. If you extracted a command-line archive, run `./zeile` in that directory wherever the guide says `zeile`.
+Start with [Zeile 0.13.0](https://zeile.nheer.com/docs/#installing). These examples use the default Helix keymap. If you extracted a command-line archive, run `./zeile` in that directory wherever the guide says `zeile`.
 
 ## Try the workshop
 

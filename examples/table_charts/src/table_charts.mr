@@ -411,7 +411,8 @@ fn locate(line: Int, col: Int, guard: Int) -> Option<Drag> uses [
             let v = value_of(t.rows[i], col)
             let text = editor.line_text(line)?
             let span = number_span(text, col)?
-            if v < 0 || v % 1000000 != guard || cell_int(text.slice(span.start, span.end)?) != Some(v) {
+            let raw = text.slice(span.start, span.end)?
+            if raw.starts_with("-") || raw.split(".").len() > 2 || v < 0 || v % 1000000 != guard || cell_int(raw) != Some(v) {
                 return None
             }
             return Some(Drag(line, col, buffer: editor.buffer_id(), revision: editor.buffer_revision(),
@@ -419,6 +420,13 @@ fn locate(line: Int, col: Int, guard: Int) -> Option<Drag> uses [
         }
     }
     None
+}
+
+/// Keep the fractional digits exactly as written. Only the integer part is draggable.
+pure fn replacement_number(raw: String, value: Int, commas: Bool) -> String {
+    let parts = raw.split(".")
+    let whole = if commas { grouped(value) } else { value.to_string() }
+    if parts.len() == 2 { whole + "." + parts[1] } else { whole }
 }
 
 /// Write `value` over exactly the number the drag started on, as one edit. Refuses when
@@ -448,7 +456,8 @@ fn commit(d: Drag, value: Int) -> Bool uses [
         let _ = editor.set_status("The table row changed; nothing was written")
         return false
     }
-    let insert = if span.commas { grouped(value) } else { value.to_string() }
+    let raw = text.slice(span.start, span.end).unwrap_or("")
+    let insert = replacement_number(raw, value, span.commas)
     if !editor.propose_edit(d.buffer, start + span.start, start + span.end, insert) {
         let _ = editor.set_status("The editor refused the edit")
         return false
@@ -1306,4 +1315,10 @@ test "bar arguments round-trip and dragged values stay on the track"(a: Int, b: 
     let scale = value.max(1)
     let moved = drag_value(value, dx % 1000, scale)
     assert(moved >= 0 && moved <= scale * BAR_TRACK / BAR_TOP + drag_step(scale))
+}
+
+test "dragging the integer part preserves fractional digits and grouping" {
+    assert_eq(replacement_number("1,200.40", 1430, true), "1,430.40")
+    assert_eq(replacement_number("12.5", 14, false), "14.5")
+    assert_eq(replacement_number("12", 8, false), "8")
 }

@@ -38,7 +38,7 @@ Run `:panel csv_dashboard`. Edit the file and watch the dashboard follow; edit a
 
 - Opening the dashboard never changes the file. `view` only reads.
 - A cell edit replaces exactly the bytes of one field, checked against a freshly parsed line. A stale selection, a non-CSV buffer, or a line the plugin cannot re-encode losslessly is refused with a message.
-- Escaped quotes (`""`) inside a cell are shown but never edited, so the plugin cannot corrupt a file it does not fully parse.
+- A cell can contain commas or doubled quotes (`""`). Keep each record on one line. The editor refuses edits to rows with malformed quotes.
 - One run reads the first 500 lines, keeps 200 rows and 16 columns, and skips lines over 2 KiB. The dashboard says when it stopped early.
 
 ## Develop

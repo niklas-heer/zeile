@@ -22,7 +22,7 @@ The first non-numeric column names the bars. Decorated numbers (`1,204`, `$99`, 
 
 ## Try it
 
-Run `zeile --scene charts` using a build from `main`. That build gives the plugin priority over the built-in table. To install it from the repository root, run
+Run `zeile --scene charts` to try the sample in memory. To install it from the extracted archive or repository root, run
 
 ```sh
 zeile plugin install ./examples/table_charts
@@ -40,7 +40,7 @@ Run `:panel table_charts`. Drag a bar to change its number, or move your cursor 
 
 - The plugin writes only when a drag ends or a key steps a bar, and only the bytes of that one number. It asks for the "Edit files" permission for this.
 - Before writing, it checks that the buffer, its revision, and the row's text are still what the drag started on. If anything changed, it writes nothing and says so in the status line. A bar drawn from an older value cannot start a drag.
-- Values are whole numbers. Dragging a cell like `12.5` writes a whole number and drops the fraction. Dragged values snap to round steps (1 below 1,000, then 10, 100, and so on) and never go below zero. Negative cells are drawn but cannot be dragged.
+- The chart uses the whole part of a number. Dragging `12.50` up by two writes `14.50`. Dragged values snap to round steps (1 below 1,000, then 10, 100, and so on) and never go below zero. Negative cells are drawn but cannot be dragged.
 - The largest bar leaves a fifth of the track free, so you can drag any value up to 125% of the current maximum in one drag.
 - Escaped pipes (`\|`) inside cells are not supported; such a row splits into more cells.
 - One run reads the first 800 lines and keeps 12 tables of 24 rows and 10 columns. A chart draws at most 16 bars and says how many rows it left out.
