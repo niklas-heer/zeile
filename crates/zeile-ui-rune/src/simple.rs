@@ -32,6 +32,7 @@ pub struct SimpleHost {
     panels: HashMap<BufferId, UiDocument>,
     source_panels: HashMap<(BufferId, String, String), UiDocument>,
     sidebar: Vec<SidebarPanel>,
+    docks: Vec<SidebarPanel>,
     canvas_export: Option<UiCommand>,
     overlay: Option<UiOverlay>,
     capability: Option<CapabilityPrompt>,
@@ -139,6 +140,10 @@ impl SimpleHost {
         self.version += 1;
     }
 
+    pub fn set_docks(&mut self, panels: Vec<SidebarPanel>) {
+        self.docks = panels;
+        self.version += 1;
+    }
     pub fn set_sidebar(&mut self, panels: Vec<SidebarPanel>) {
         self.sidebar = panels;
         self.version += 1;
@@ -693,6 +698,9 @@ impl EditorHost for SimpleHost {
         self.canvas_export.clone()
     }
 
+    fn dock_panel(&self, name: &str) -> Option<SidebarPanel> {
+        self.docks.iter().find(|p| p.plugin == name).cloned()
+    }
     fn sidebar(&self) -> &[SidebarPanel] {
         &self.sidebar
     }

@@ -264,6 +264,21 @@ fn render_layout(out: &mut String, layout: &EditorLayout) {
     if layout.sidebar_panel != defaults.sidebar_panel {
         fields.push(("sidebar_panel", string_literal(&layout.sidebar_panel)));
     }
+    if !layout.panels.is_empty() {
+        let pairs = layout
+            .panels
+            .iter()
+            .map(|(name, side)| {
+                format!(
+                    "{}: editor.SidebarSide::{}",
+                    string_literal(name),
+                    side.name()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        fields.push(("panels", format!("[{pairs}]")));
+    }
     if layout.sidebar_height != defaults.sidebar_height {
         fields.push(("sidebar_height", layout.sidebar_height.to_string()));
     }
@@ -515,6 +530,7 @@ mod tests {
                 rail_switcher: false,
                 sidebar_panel: "outline".to_owned(),
                 sidebar_height: 300,
+                panels: [("diagnostics".into(), crate::abi::SidebarSide::Left)].into(),
             },
             ..EditorConfig::default()
         };

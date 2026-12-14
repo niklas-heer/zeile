@@ -804,6 +804,21 @@ mod layout_tests {
     }
 
     #[test]
+    fn independent_panels_follow_approved_plugins() {
+        let mut c = controller(
+            "layout-extra",
+            r#"panels: ["outline": editor.SidebarSide::Left, "diagnostics": editor.SidebarSide::Floating]"#,
+        );
+        assert_eq!(c.config.last_error(), None);
+        c.refresh_open_plugins();
+        assert!(c.dock_panel("outline").is_some());
+        assert!(c.dock_panel("diagnostics").is_some());
+        c.show_sidebar("outline");
+        assert!(c.dock_panel("outline").is_none());
+        assert!(c.dock_panel("diagnostics").is_some());
+    }
+
+    #[test]
     fn a_missing_layout_panel_warns_and_leaves_the_rail_closed() {
         let c = controller("layout-missing", "sidebar_panel: \"not_installed\"");
         assert_eq!(c.config.last_error(), None);

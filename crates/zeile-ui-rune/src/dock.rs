@@ -44,6 +44,9 @@ pub(crate) struct DockState {
     body: Cell<Option<[f32; 2]>>,
     /// The sidebar control focus last left with F6 or Escape; F6 returns to it.
     last_control: Option<String>,
+    identity: Option<(String, SidebarSide)>,
+    placement: Option<SidebarSide>,
+    offset: Cell<f32>,
 }
 
 impl DockState {
@@ -130,9 +133,10 @@ impl DockState {
     pub(crate) fn float_origin(&self, layout: &EditorLayout) -> Option<[f32; 2]> {
         let [w, _] = self.float_size(layout);
         let [bw, bh] = self.body.get()?;
-        let [x, y] = self
-            .float_pos
-            .unwrap_or([bw - w - FLOAT_INSET, FLOAT_INSET]);
+        let [x, y] = self.float_pos.unwrap_or_else(|| {
+            let offset = self.offset.get();
+            [bw - w - FLOAT_INSET - offset, FLOAT_INSET + offset]
+        });
         Some(clamp_origin([x, y], w, [bw, bh]))
     }
 }
@@ -179,15 +183,265 @@ pub(crate) fn body(layout: &EditorLayout, panes: El, rail: Option<El>) -> El {
     }
 }
 
+/// A stable slot in the sorted config. The main rail has no index.
+#[derive(Clone, Copy)]
+struct Dock(Option<usize>);
+impl Dock {
+    fn state(self, s: &UiState) -> &DockState {
+        match self.0 {
+            Some(i) => &s.extra_docks[i],
+            None => &s.dock,
+        }
+    }
+    fn get(self, s: &mut UiState) -> &mut DockState {
+        match self.0 {
+            Some(i) => &mut s.extra_docks[i],
+            None => &mut s.dock,
+        }
+    }
+    fn key(self, k: &str) -> String {
+        self.0.map_or_else(|| k.into(), |i| format!("dock-{i}-{k}"))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Detached {
+    pub(crate) name: Option<String>,
+    handle: Option<rune::WindowHandle>,
+    pub(crate) inputs: crate::panel::PanelInputs,
+    epoch: u64,
+}
+
+pub(crate) fn window_enabled(s: &UiState) -> bool {
+    s.host.capability_prompt().is_none()
+        && s.host.quit_confirm().is_none()
+        && s.host.overlay().is_none()
+}
+
+fn detached_view<const I: usize>(s: &UiState, _cx: &mut rune::Cx<UiState>) -> El {
+    let t = s.theme();
+    let mut root = col()
+        .key("detached-panel")
+        .w_full()
+        .h_full()
+        .padding(14.)
+        .fill(t.bg)
+        .scroll(rune::ScrollSpec::default());
+    if !window_enabled(s) {
+        return root.child(rune::text("Finish the prompt in the editor").color(t.text));
+    }
+    let Some(name) = &s.windows[I].name else {
+        return root;
+    };
+    if let Some(panel) = s.host.dock_panel(name) {
+        root = root.child(crate::panel::render_detached::<I>(s, name, &panel.document));
+    }
+    root
+}
+
+fn detach<const I: usize>(s: &mut UiState, tx: &mut Tx) {
+    let Some(name) = s.host.chrome().layout.panels.keys().nth(I).cloned() else {
+        return;
+    };
+    if !window_enabled(s) || s.host.dock_panel(&name).is_none() || s.windows[I].name.is_some() {
+        return;
+    }
+    let spec = rune::SharedWindowSpec::new(
+        format!("zeile-panel-{I}"),
+        format!("Zeile · {name}"),
+        (460., 570.),
+        detached_view::<I>,
+    )
+    .on_key_capture(|s, ev, tx| {
+        if !window_enabled(s) {
+            tx.focus_window("main");
+            return true;
+        }
+        if ev.key == Key::Function(6) {
+            tx.focus("detached-panel", true);
+            return true;
+        }
+        if ev.key == Key::Escape && !tx.text_focused() {
+            tx.close_window();
+            return true;
+        }
+        false
+    })
+    .on_close(|s, _| s.windows[I] = Detached::default());
+    s.windows[I] = Detached {
+        name: Some(name),
+        handle: Some(tx.open_shared_window(spec)),
+        epoch: s.host.workspace_epoch(),
+        ..Default::default()
+    };
+}
+
+pub(crate) fn sync_windows(s: &mut UiState, refresh: bool) -> bool {
+    let mut changed = false;
+    for (i, window) in s.windows.iter_mut().enumerate() {
+        let Some(handle) = &window.handle else {
+            continue;
+        };
+        if handle.is_closed() {
+            *window = Detached::default();
+            changed = true;
+        } else if refresh
+            && let Some(name) = window.name.as_ref()
+            && (window.epoch != s.host.workspace_epoch()
+                || s.host.chrome().layout.panels.keys().nth(i) != Some(name)
+                || s.host.dock_panel(name).is_none())
+        {
+            handle.close();
+            window.name = None;
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub(crate) fn sync_docks(s: &mut UiState) {
+    let layout = s.host.chrome().layout;
+    for (i, dock) in s.extra_docks.iter_mut().enumerate() {
+        let next = layout
+            .panels
+            .iter()
+            .nth(i)
+            .map(|(n, side)| (n.clone(), *side));
+        if next != dock.identity {
+            *dock = DockState {
+                identity: next,
+                ..Default::default()
+            };
+        }
+    }
+}
+
+/// Wrap the center independently for each additional plugin. Floating frames
+/// share the outer bounds so a redock never changes another float's coordinates.
+pub(crate) fn with_panels(
+    s: &UiState,
+    t: &Theme,
+    cx: &rune::Cx<UiState>,
+    layout: &EditorLayout,
+    mut center: El,
+) -> El {
+    let mut floats = Vec::new();
+    for (i, (name, &configured)) in layout.panels.iter().take(s.extra_docks.len()).enumerate() {
+        if s.windows[i].name.is_some() {
+            continue;
+        }
+        let Some(p) = s.host.dock_panel(name) else {
+            continue;
+        };
+        let id = Dock(Some(i));
+        let dock = id.state(s);
+        let side = dock.placement.unwrap_or(configured);
+        let local = EditorLayout {
+            sidebar: side,
+            ..layout.clone()
+        };
+        dock.offset.set([26., 52., 78., 104.][i]);
+        dock.set_body(cx.layout_size("body"));
+        let next = match side {
+            SidebarSide::Left => SidebarSide::Bottom,
+            SidebarSide::Bottom => SidebarSide::Right,
+            SidebarSide::Right => SidebarSide::Top,
+            SidebarSide::Top => SidebarSide::Floating,
+            SidebarSide::Floating => SidebarSide::Left,
+        };
+        let title = rune::row()
+            .key(id.key("placement"))
+            .h(26.)
+            .w_full()
+            .center_y()
+            .px(9.)
+            .gap(6.)
+            .shrink_by(0.)
+            .hover_fill(t.raised)
+            .focusable(true)
+            .keyboard_focus_only()
+            .press_on_return()
+            .focus_ring(1.5, 0., t.accent)
+            .help(format!("Move {name} to {}", next.name()))
+            .label(format!("{name} · Move to {}", next.name()))
+            .child(icons::glyph("layers", 12., t.muted))
+            .child(
+                rune::text(format!("{} · {}", name, side.name()))
+                    .color(t.muted)
+                    .truncate(),
+            )
+            .on_press(move |s: &mut UiState| id.get(s).placement = Some(next));
+        let open: [fn(&mut UiState, &mut Tx); 4] =
+            [detach::<0>, detach::<1>, detach::<2>, detach::<3>];
+        let title = row()
+            .w_full()
+            .center_y()
+            .child(title.shrink().min_w(0.))
+            .child(
+                el().key(id.key("detach"))
+                    .size(24., 24.)
+                    .center()
+                    .shrink_by(0.)
+                    .hover_fill(t.raised)
+                    .role("button")
+                    .focusable(true)
+                    .keyboard_focus_only()
+                    .press_on_return()
+                    .focus_ring(1.5, 0., t.accent)
+                    .label(format!("Detach {name}"))
+                    .help("Open in a separate window · close to dock again")
+                    .on_press(open[i])
+                    .child(icons::glyph("external-link", 13., t.muted)),
+            );
+        let key = id.key("scroll");
+        s.focus_zones
+            .borrow_mut()
+            .extend([id.key("sidebar"), id.key("sidebar-resize")]);
+        let scroll = col()
+            .key(key)
+            .w_full()
+            .grow(1.)
+            .min_h(0.)
+            .padding(10.)
+            .scroll(rune::ScrollSpec::default())
+            .child(crate::panel::render_document_with_inputs(
+                t,
+                name,
+                &p.document,
+                &s.panel_inputs,
+            ));
+        let frame = rail_at(s, t, &local, id, Some(title), scroll);
+        if side.is_floating() {
+            floats.push(frame);
+        } else {
+            center = body(&local, center, Some(frame))
+                .key(id.key("body"))
+                .min_w(0.)
+                .min_h(0.);
+        }
+    }
+    center.children(floats)
+}
 /// Wraps the rail's switcher and scroll area in the shell for its placement.
 pub(crate) fn rail(s: &UiState, t: &Theme, switcher: Option<El>, scroll: El) -> El {
-    let layout = &s.host.chrome().layout;
+    rail_at(s, t, &s.host.chrome().layout, Dock(None), switcher, scroll)
+}
+
+fn rail_at(
+    s: &UiState,
+    t: &Theme,
+    layout: &EditorLayout,
+    id: Dock,
+    switcher: Option<El>,
+    scroll: El,
+) -> El {
+    let dock = id.state(s);
     let side = layout.sidebar;
     if side.is_floating() {
-        return floating(s, t, layout, switcher, scroll);
+        return floating(dock, id, t, layout, switcher, scroll);
     }
-    let w = s.dock.width(layout);
-    let h = s.dock.height(layout);
+    let w = dock.width(layout);
+    let h = dock.height(layout);
     // The hairline faces the panes, and the rail slides in from its own edge.
     let (border, slide) = match side {
         SidebarSide::Left => ([0.0, 1.0, 0.0, 0.0], (-12.0, 0.0)),
@@ -195,11 +449,20 @@ pub(crate) fn rail(s: &UiState, t: &Theme, switcher: Option<El>, scroll: El) -> 
         SidebarSide::Bottom => ([1.0, 0.0, 0.0, 0.0], (0.0, 12.0)),
         SidebarSide::Right | SidebarSide::Floating => ([0.0, 0.0, 0.0, 1.0], (12.0, 0.0)),
     };
-    let shell = col().key("sidebar");
+    let shell = col().key(id.key("sidebar"));
     let shell = if side.is_horizontal() {
         shell.w_full().h(h).min_h(h)
     } else {
         shell.w(w).min_w(w).h_full()
+    };
+    let shell = if id.0.is_some() {
+        if side.is_horizontal() {
+            shell.shrink().min_h(50.)
+        } else {
+            shell.shrink().min_w(84.)
+        }
+    } else {
+        shell
     };
     motion::reflow(
         shell
@@ -209,13 +472,13 @@ pub(crate) fn rail(s: &UiState, t: &Theme, switcher: Option<El>, scroll: El) -> 
             .transition(Transition::opacity().combined(Transition::offset(slide.0, slide.1)))
             .children(switcher)
             .child(scroll)
-            .child(edge_grip(t, side)),
+            .child(edge_grip(t, side, id)),
     )
 }
 
 /// The resize grip on the edge of a docked rail that faces the panes. Drag it to resize
 /// the rail for this session; double-click it to go back to the configured size.
-fn edge_grip(t: &Theme, side: SidebarSide) -> El {
+fn edge_grip(t: &Theme, side: SidebarSide, id: Dock) -> El {
     let vertical = side.is_vertical();
     let grip = if vertical {
         el().w(GRIP).h_full()
@@ -228,7 +491,7 @@ fn edge_grip(t: &Theme, side: SidebarSide) -> El {
         SidebarSide::Bottom => grip.pin(Some(0.0), Some(0.0), None, None),
         SidebarSide::Right | SidebarSide::Floating => grip.pin(Some(0.0), Some(0.0), None, None),
     };
-    grip.key("sidebar-resize")
+    grip.key(id.key("sidebar-resize"))
         .hover_fill(t.accent_soft)
         .cursor(if vertical {
             Cursor::ResizeColumn
@@ -242,7 +505,7 @@ fn edge_grip(t: &Theme, side: SidebarSide) -> El {
         .focus_ring(1.5, 0.0, t.accent)
         .on_key(move |s: &mut UiState, ev: &KeyEvent, _tx: &mut Tx| {
             let Some((dx, dy)) = arrow(ev) else {
-                return reset_key(s, ev);
+                return reset_key(id.get(s), ev);
             };
             // Arrows toward the panes grow the rail.
             let grow = match side {
@@ -252,25 +515,27 @@ fn edge_grip(t: &Theme, side: SidebarSide) -> El {
                 SidebarSide::Bottom => -dy,
             };
             let layout = s.host.chrome().layout;
+            let dock = id.get(s);
             if vertical {
-                s.dock.nudge(&layout, grow, 0.0);
+                dock.nudge(&layout, grow, 0.0);
             } else {
-                s.dock.nudge(&layout, 0.0, grow);
+                dock.nudge(&layout, 0.0, grow);
             }
             true
         })
         .on_drag(move |s: &mut UiState, d: &mut Drag, _tx: &mut Tx| {
             let layout = s.host.chrome().layout;
+            let dock = id.get(s);
             if d.phase == Phase::Down {
                 if d.clicks >= 2 {
-                    s.dock.width = None;
-                    s.dock.height = None;
+                    dock.width = None;
+                    dock.height = None;
                     return;
                 }
                 d.data = if vertical {
-                    s.dock.width(&layout)
+                    dock.width(&layout)
                 } else {
-                    s.dock.height(&layout)
+                    dock.height(&layout)
                 };
                 return;
             }
@@ -286,9 +551,9 @@ fn edge_grip(t: &Theme, side: SidebarSide) -> El {
                 }
             };
             if vertical {
-                s.dock.set_width(&layout, d.data + travel);
+                dock.set_width(&layout, d.data + travel);
             } else {
-                s.dock.set_height(&layout, d.data + travel);
+                dock.set_height(&layout, d.data + travel);
             }
         })
 }
@@ -299,7 +564,7 @@ const KEY_STEP: f32 = 16.0;
 /// The resize an arrow key asks for, as `(dx, dy)` in pixels.
 fn arrow(ev: &KeyEvent) -> Option<(f32, f32)> {
     let m = ev.mods;
-    if m.ctrl || m.alt || m.cmd || m.logo {
+    if m.ctrl || m.cmd || m.logo {
         return None;
     }
     let step = if m.shift { 4.0 * KEY_STEP } else { KEY_STEP };
@@ -313,10 +578,10 @@ fn arrow(ev: &KeyEvent) -> Option<(f32, f32)> {
 }
 
 /// Home on a focused grip goes back to the configured size, as a double-click does.
-fn reset_key(s: &mut UiState, ev: &KeyEvent) -> bool {
+fn reset_key(dock: &mut DockState, ev: &KeyEvent) -> bool {
     if ev.key == Key::Home && ev.mods == rune::Mods::default() {
-        s.dock.width = None;
-        s.dock.height = None;
+        dock.width = None;
+        dock.height = None;
         return true;
     }
     false
@@ -324,10 +589,18 @@ fn reset_key(s: &mut UiState, ev: &KeyEvent) -> bool {
 
 /// The floating panel: a raised card over the panes, moved by its header and resized by
 /// its lower-right corner.
-fn floating(s: &UiState, t: &Theme, layout: &EditorLayout, switcher: Option<El>, scroll: El) -> El {
-    let [w, h] = s.dock.float_size(layout);
+fn floating(
+    dock: &DockState,
+    id: Dock,
+    t: &Theme,
+    layout: &EditorLayout,
+    switcher: Option<El>,
+    scroll: El,
+) -> El {
+    let [w, h] = dock.float_size(layout);
+
     let header = row()
-        .key("sidebar-move")
+        .key(id.key("sidebar-move"))
         .w_full()
         .h(FLOAT_HEADER_H)
         .px(6.0)
@@ -336,16 +609,17 @@ fn floating(s: &UiState, t: &Theme, layout: &EditorLayout, switcher: Option<El>,
         .cursor(Cursor::Move)
         .label("Move sidebar")
         .help("Drag to move · double-click to reset")
-        .on_drag(|s: &mut UiState, d: &mut Drag, _tx: &mut Tx| {
+        .on_drag(move |s: &mut UiState, d: &mut Drag, _tx: &mut Tx| {
             let layout = s.host.chrome().layout;
+            let dock = id.get(s);
             if d.phase == Phase::Down {
                 if d.clicks >= 2 {
-                    s.dock.float_pos = None;
+                    dock.float_pos = None;
                     return;
                 }
-                let origin = s.dock.float_origin(&layout).unwrap_or([0.0, 0.0]);
+                let origin = dock.float_origin(&layout).unwrap_or([0.0, 0.0]);
                 d.set_data_xy(origin);
-                s.dock.float_pos = Some(origin);
+                dock.float_pos = Some(origin);
                 return;
             }
             let [x, y] = d.data_xy();
@@ -354,8 +628,8 @@ fn floating(s: &UiState, t: &Theme, layout: &EditorLayout, switcher: Option<El>,
             } else {
                 [x + d.dx, y + d.dy]
             };
-            let [fw, _] = s.dock.float_size(&layout);
-            s.dock.float_pos = Some(match s.dock.body.get() {
+            let [fw, _] = dock.float_size(&layout);
+            dock.float_pos = Some(match dock.body.get() {
                 Some(body) => clamp_origin(pos, fw, body),
                 None => pos,
             });
@@ -364,21 +638,29 @@ fn floating(s: &UiState, t: &Theme, layout: &EditorLayout, switcher: Option<El>,
         .child(el().w(36.0).h(3.0).radius(1.5).fill(t.hairline_strong))
         .child(
             row().grow(1.0).justify_end().child(
-                el().key("sidebar-close")
+                el().key(id.key("sidebar-close"))
                     .size(16.0, 16.0)
                     .radius(4.0)
                     .center()
                     .hover_fill(t.raised)
-                    .label("Close sidebar")
-                    .on_press(|s: &mut UiState| {
-                        s.host
-                            .command(UiCommand::RunCommand(CommandId::ToggleSidebar));
+                    .label(if id.0.is_some() {
+                        "Dock panel on the left"
+                    } else {
+                        "Close sidebar"
+                    })
+                    .on_press(move |s: &mut UiState| {
+                        if id.0.is_some() {
+                            id.get(s).placement = Some(SidebarSide::Left);
+                        } else {
+                            s.host
+                                .command(UiCommand::RunCommand(CommandId::ToggleSidebar));
+                        }
                     })
                     .child(icons::glyph("x", 11.0, t.dim)),
             ),
         );
     let corner = el()
-        .key("sidebar-resize")
+        .key(id.key("sidebar-resize"))
         .size(14.0, 14.0)
         .pin(None, None, Some(0.0), Some(0.0))
         .cursor(Cursor::Grab)
@@ -389,24 +671,32 @@ fn floating(s: &UiState, t: &Theme, layout: &EditorLayout, switcher: Option<El>,
         .focus_fill(t.accent_soft)
         .focus_ring(1.5, 0.0, t.accent)
         .on_key(
-            |s: &mut UiState, ev: &KeyEvent, _tx: &mut Tx| match arrow(ev) {
+            move |s: &mut UiState, ev: &KeyEvent, _tx: &mut Tx| match arrow(ev) {
                 Some((dx, dy)) => {
                     let layout = s.host.chrome().layout;
-                    s.dock.nudge(&layout, dx, dy);
+                    let dock = id.get(s);
+                    if ev.mods.alt {
+                        if let Some([x, y]) = dock.float_origin(&layout) {
+                            dock.float_pos = Some([x + dx, y + dy]);
+                        }
+                    } else {
+                        dock.nudge(&layout, dx, dy);
+                    }
                     true
                 }
-                None => reset_key(s, ev),
+                None => reset_key(id.get(s), ev),
             },
         )
-        .on_drag(|s: &mut UiState, d: &mut Drag, _tx: &mut Tx| {
+        .on_drag(move |s: &mut UiState, d: &mut Drag, _tx: &mut Tx| {
             let layout = s.host.chrome().layout;
+            let dock = id.get(s);
             if d.phase == Phase::Down {
                 if d.clicks >= 2 {
-                    s.dock.width = None;
-                    s.dock.height = None;
+                    dock.width = None;
+                    dock.height = None;
                     return;
                 }
-                d.set_data_xy([s.dock.width(&layout), s.dock.height(&layout)]);
+                d.set_data_xy([dock.width(&layout), dock.height(&layout)]);
                 return;
             }
             let [w0, h0] = d.data_xy();
@@ -415,11 +705,11 @@ fn floating(s: &UiState, t: &Theme, layout: &EditorLayout, switcher: Option<El>,
             } else {
                 (d.dx, d.dy)
             };
-            s.dock.set_width(&layout, w0 + dx);
-            s.dock.set_height(&layout, h0 + dy);
+            dock.set_width(&layout, w0 + dx);
+            dock.set_height(&layout, h0 + dy);
         });
     let card = col()
-        .key("sidebar")
+        .key(id.key("sidebar"))
         .w(w)
         .h(h)
         .radius(10.0)
@@ -433,7 +723,7 @@ fn floating(s: &UiState, t: &Theme, layout: &EditorLayout, switcher: Option<El>,
         .child(scroll)
         .child(corner);
     // Before the first layout the body size is unknown: start in the top-right corner.
-    match s.dock.float_origin(layout) {
+    match dock.float_origin(layout) {
         Some([x, y]) => card.pin(Some(x), Some(y), None, None),
         None => card.pin(None, Some(FLOAT_INSET), Some(FLOAT_INSET), None),
     }

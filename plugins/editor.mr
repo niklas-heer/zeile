@@ -912,6 +912,8 @@ pub record EditorLayout {
     rail_switcher: Bool = true,
     sidebar_panel: String = "",
     sidebar_height: SidebarHeight = 260,
+    /// Up to four additional plugin panels, each with its own dock or floating frame.
+    panels: Map<String, SidebarSide> = [:],
 }
 
 /// What `config()` returns.

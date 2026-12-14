@@ -1,6 +1,6 @@
-# Accessibility: reaching the sidebar from the keyboard
+# Accessibility: reaching plugin controls from the keyboard
 
-You can reach every plugin control in the sidebar, and resize the sidebar, without a mouse.
+Press F6 to reach plugin controls without a mouse.
 The route uses F6, which no keymap preset binds, so Vim, Helix, VS Code and Zed keys all keep
 working in the editor.
 
@@ -8,7 +8,7 @@ working in the editor.
 
 | Key | Where focus goes |
 | --- | --- |
-| F6 | Editor → plugin controls → sidebar resize grip → editor |
+| F6 | Cycle through the visible plugin groups, dock grips and editor |
 | Shift+F6 | The same cycle, backward |
 | Escape (on a control or the grip) | Back to the editor |
 
@@ -56,9 +56,10 @@ key goes to the prompt. F6 cannot move focus behind the prompt, so no plugin con
 pressed until you have answered it. The same holds while the command palette or another
 overlay is open.
 
-## Limits
+## More places to use the keyboard
 
-- F6 does nothing while the Agent Studio, Git Workbench or Config Studio fills the window.
-  Those canvases have their own keyboard handling.
-- F6 reaches the sidebar only. Source-pane panels and canvas panels are not on the route yet.
-- The floating panel cannot yet be moved from the keyboard, only resized.
+F6 reaches canvas panels, source panes with interactive blocks, panel buffers, toolbar and status actions, tab actions and extra docks. Use Tab within a group. Shift+F10 opens the plugin context menu in a source pane. Enter runs the focused action.
+
+On a floating grip, Alt+arrow moves the panel. Focus an extra panel title and press Enter to change its edge. Tab to **Detach** and press Enter for a separate window. F6 focuses its controls. Close the window to dock it again.
+
+Agent Studio, Git Workbench and Config Studio keep their own shortcuts while they fill the window.

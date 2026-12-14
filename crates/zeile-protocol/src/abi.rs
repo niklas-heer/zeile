@@ -1673,6 +1673,7 @@ pub struct EditorLayout {
     /// Height in logical pixels of a `Top` or `Bottom` strip and of a `Floating` panel;
     /// read it through [`Self::clamped_sidebar_height`]. Left and right rails ignore it.
     pub sidebar_height: u32,
+    pub panels: BTreeMap<String, SidebarSide>,
 }
 
 record_codec!(
@@ -1688,6 +1689,7 @@ record_codec!(
         6 => rail_switcher,
         7 => sidebar_panel,
         8 => sidebar_height,
+        9 => panels,
     ]
 );
 
@@ -1703,6 +1705,7 @@ impl Default for EditorLayout {
             rail_switcher: true,
             sidebar_panel: String::new(),
             sidebar_height: DEFAULT_SIDEBAR_HEIGHT,
+            panels: BTreeMap::new(),
         }
     }
 }

@@ -577,6 +577,7 @@ pub enum LayoutError {
     SidebarHeight(u32),
     /// `sidebar_panel` is not empty and not a plugin name (`[a-z0-9_]+`).
     SidebarPanel(String),
+    Panels,
 }
 
 impl fmt::Display for LayoutError {
@@ -591,6 +592,9 @@ impl fmt::Display for LayoutError {
                 f,
                 "sidebar_height is {height}; it must be between {MIN_SIDEBAR_HEIGHT} and \
                  {MAX_SIDEBAR_HEIGHT} px"
+            ),
+            Self::Panels => f.write_str(
+                "panels accepts up to four plugin names, distinct from sidebar_panel and inspector",
             ),
             Self::SidebarPanel(name) => write!(
                 f,
@@ -613,6 +617,15 @@ impl EditorLayout {
         }
         if !(MIN_SIDEBAR_HEIGHT..=MAX_SIDEBAR_HEIGHT).contains(&self.sidebar_height) {
             return Err(LayoutError::SidebarHeight(self.sidebar_height));
+        }
+        if self.panels.len() > 4
+            || self.panels.keys().any(|name| {
+                !crate::is_valid_plugin_name(name)
+                    || name == "inspector"
+                    || name == &self.sidebar_panel
+            })
+        {
+            return Err(LayoutError::Panels);
         }
         if !self.sidebar_panel.is_empty() && !crate::is_valid_plugin_name(&self.sidebar_panel) {
             return Err(LayoutError::SidebarPanel(self.sidebar_panel.clone()));

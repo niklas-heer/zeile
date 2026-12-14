@@ -524,6 +524,21 @@ pub(crate) fn render_pane(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
         return el();
     };
     let focused = pane_id == ws.active_pane_id();
+    let has_actions = s
+        .host
+        .panel_document(pane.buffer_id)
+        .is_some_and(|doc| doc.nodes.iter().any(|n| n.action.is_some()));
+    let has_blocks=focused && s.host.decorations(pane.buffer_id).and_then(|d|d.plugin.as_ref()).is_some_and(|p|p.blocks.iter().any(|block|matches!(block,IslandKind::PluginBlock{plugin,id,..} if s.host.source_panel(pane.buffer_id,plugin,id).is_some_and(|doc|doc.nodes.iter().any(|n|n.action.is_some())))));
+    if has_actions
+        || has_blocks
+        || (focused
+            && s.host
+                .surface_items()
+                .iter()
+                .any(|i| i.node.action.is_some() && i.line.is_some()))
+    {
+        s.focus_zones.borrow_mut().push(scroll_key(pane_id));
+    }
     let mut graph = false;
     let mut text_body = false;
     let body = match ws.buffer(pane.buffer_id) {

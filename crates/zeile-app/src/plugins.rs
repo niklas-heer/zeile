@@ -118,7 +118,7 @@ pub(crate) fn edit_batch(text: &DocumentText, mut edits: Vec<Edit>) -> Result<Ch
 
 /// The plugin's panel, followed by its view lines (actionable lines as buttons) when
 /// `with_lines` is set. Skips the first line, which plugins use as a title.
-fn sidebar_document(plugin: &str, view: &PluginView, with_lines: bool) -> UiDocument {
+pub(crate) fn sidebar_document(plugin: &str, view: &PluginView, with_lines: bool) -> UiDocument {
     let mut doc = view.panel.clone();
     if !with_lines || view.lines.len() < 2 {
         return doc;
@@ -333,7 +333,8 @@ impl Controller {
 
     /// The plugin's buffer is shown in a pane or its panel in the sidebar.
     pub(crate) fn plugin_visible(&self, name: &str) -> bool {
-        (name == VAULT_PLUGIN && self.graph_pane().is_some())
+        self.config.config().layout.panels.contains_key(name)
+            || (name == VAULT_PLUGIN && self.graph_pane().is_some())
             || self.sidebar_plugin.as_deref() == Some(name)
             || self
                 .plugin_buffer(name)
@@ -440,6 +441,15 @@ impl Controller {
     pub(crate) fn refresh_open_plugins(&mut self) {
         let mut names: Vec<String> = self.plugin_buffers.keys().cloned().collect();
         names.extend(self.sidebar_plugin.clone());
+        names.extend(
+            self.config
+                .config()
+                .layout
+                .panels
+                .keys()
+                .filter(|n| self.plugins.plugin(n).is_some_and(|p| p.is_runnable()))
+                .cloned(),
+        );
         if self.graph_pane().is_some() {
             names.push(VAULT_PLUGIN.to_owned());
         }

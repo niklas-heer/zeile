@@ -454,6 +454,14 @@ fn repeated_source_panels_keep_independent_keys_and_dispatch_to_the_owner() {
         },
     );
     let mut rt = runtime_sized(h, (750.0, 620.0));
+    for key in [Key::Function(6), Key::Enter, Key::Escape] {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        settle(&mut rt);
+    }
+    assert!(ran(&rt, "tasks", "task:1"));
     for line in 1..=2 {
         let key = format!("@{}:{}:tasks:6:task:{line}:go", buffer.0, revision.0);
         let at = center(&el(&rt, &key));
@@ -605,4 +613,25 @@ fn active_pane_bars_can_be_replaced_and_restored() {
         rt.click(&format!("surface-{slot}-mine-go"));
         rt.click(&format!("restore-{target}"));
     }
+}
+
+#[test]
+fn keyboard_context_menu_runs_the_focused_action() {
+    let mut rt = runtime_sized(sample_host(Workspace::with_text(RUST)), (1050., 640.));
+    rt.key(KeyEvent {
+        key: Key::Function(10),
+        mods: Mods {
+            shift: true,
+            ..Default::default()
+        },
+    });
+    settle(&mut rt);
+    assert!(el(&rt, "surface-context-acme-explain").focused);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    assert!(ran(&rt, "acme", "ctx.explain"));
+    assert!(find(&rt, "surface-context-menu").is_none());
 }

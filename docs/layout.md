@@ -115,3 +115,18 @@ To restore the classic arrangement, delete the `layout` field. You can also set 
 ## The Config Studio and your layout
 
 You edit `layout` in `config.mr` itself. The Config Studio has no controls for it, but it keeps your layout. When you change another setting there, Zeile rewrites `config.mr` and writes `layout` back with the fields you changed. Before it replaces the file, it checks that the new file loads to the same settings. A hand-written `config.mr` is first copied to `config.mr.bak`.
+
+## Keep several tools open
+
+Add `panels` inside `editor.EditorLayout`. This example keeps the outline on the left and floats diagnostics over the document. The usual sidebar stays free for the Inspector.
+
+```morrow
+editor.EditorLayout(panels: [
+    "outline": editor.SidebarSide::Left,
+    "diagnostics": editor.SidebarSide::Floating,
+])
+```
+
+Choose up to four enabled plugins. Each needs its usual approval. A plugin that already occupies the main sidebar appears there only once. Each panel starts at the configured sidebar dimensions and has its own resize grip.
+
+Click the panel title to cycle through the four edges and floating placement. Drag the floating header to move it. Use the arrow beside the title to open a separate window on the same workspace. Close it to return the panel to its dock. Zeile pauses detached controls during prompts and closes detached windows when you switch projects. Moving a panel leaves `config.mr` untouched.

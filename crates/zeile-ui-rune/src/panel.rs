@@ -155,6 +155,24 @@ impl<S: 'static> Clone for PanelBindings<'_, S> {
 
 impl<S: 'static> Copy for PanelBindings<'_, S> {}
 
+pub(crate) fn render_detached<const I: usize>(s: &UiState, plugin: &str, doc: &UiDocument) -> El {
+    let inputs = &s.windows[I].inputs;
+    inputs.begin_frame();
+    let mut bindings = ui_state_bindings(Some(inputs));
+    bindings.inputs_mut = Some(|s| &mut s.windows[I].inputs);
+    bindings.dispatch = |s, name, action| {
+        if crate::dock::window_enabled(s)
+            && s.windows[I].name.as_deref() == Some(&name)
+            && s.host.dock_panel(&name).is_some()
+        {
+            dispatch_ui_state(s, name, action);
+        }
+    };
+    let panel = render_document_for(&s.theme(), plugin, doc, bindings);
+    inputs.end_frame();
+    panel
+}
+
 fn dispatch_ui_state(s: &mut UiState, plugin: String, action: Action) {
     s.host.command(UiCommand::PluginAction { plugin, action });
 }
@@ -720,7 +738,12 @@ fn render_widget<S: 'static>(
         if !matches!(n.kind, NodeKind::ListItem | NodeKind::Toggle) {
             built = built.press_scale(0.97);
         }
-        built = built.on_press(f);
+        built = built
+            .on_press(f)
+            .focusable(true)
+            .keyboard_focus_only()
+            .press_on_return()
+            .focus_ring(1.5, 1.0, t.accent);
     }
     built
 }

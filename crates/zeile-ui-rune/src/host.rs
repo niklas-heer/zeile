@@ -52,6 +52,9 @@ pub trait EditorHost: std::any::Any {
 
     /// Plugin panels shown in the right-hand sidebar.
     fn sidebar(&self) -> &[SidebarPanel];
+    fn dock_panel(&self, _name: &str) -> Option<SidebarPanel> {
+        None
+    }
 
     /// Only the host can offer a native file export for a canvas.
     fn canvas_export(&self, _plugin: &str) -> Option<UiCommand> {

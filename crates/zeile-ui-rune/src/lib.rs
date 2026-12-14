@@ -279,6 +279,10 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     }
     let mut changed = s.host.poll(now) || switched;
     changed |= s.sync_workspace_epoch();
+    changed |= dock::sync_windows(s, changed);
+    if changed {
+        dock::sync_docks(s);
+    }
     // A new code or interface font switches Rune's slots live: no restart, one relayout.
     changed |= s.sync_font_families(tx);
     // The focused terminal caret and the following agent's dot blink: repaint on each flip.
@@ -359,11 +363,25 @@ fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if inspect::on_keys(s, &keys) {
         return true;
     }
-    // Any key closes the plugin context menu; Escape only closes it.
-    if s.surface_menu.take().is_some()
-        && keys.iter().all(|k| k.key == zeile_core::LogicalKey::Escape)
-    {
-        return true;
+    if s.surface_menu.is_some() {
+        if ev.key == rune::Key::Escape {
+            s.surface_menu = None;
+            tx.blur();
+            return true;
+        }
+        if tx.focus_within("surface-context-menu")
+            && s.host.capability_prompt().is_none()
+            && s.host.quit_confirm().is_none()
+            && s.host.overlay().is_none()
+        {
+            if ev.key == rune::Key::Tab {
+                return false;
+            }
+            if ev.key == rune::Key::Enter || ev.key == rune::Key::Text(" ".into()) {
+                return false;
+            }
+        }
+        s.surface_menu = None;
     }
     if let Some(used) = focus_route(s, ev, &keys, tx) {
         if s.host.quit_requested() {
@@ -483,13 +501,15 @@ fn focus_route(
     keys: &[zeile_core::KeyInput],
     tx: &mut Tx,
 ) -> Option<bool> {
-    let in_rail = tx.focus_within("sidebar");
-    let on_grip = tx.focus_within("sidebar-resize");
+    let zones = s.focus_zones.borrow();
+    let current = zones.iter().rposition(|zone| tx.focus_within(zone));
+    let in_plugin = current.is_some() || plugin_focus(tx);
     let blocked = s.host.capability_prompt().is_some()
         || s.host.quit_confirm().is_some()
         || s.host.overlay().is_some();
     if blocked {
-        if !in_rail {
+        drop(zones);
+        if !in_plugin {
             return None;
         }
         tx.blur();
@@ -498,38 +518,59 @@ fn focus_route(
         }
         return Some(true);
     }
-    let canvas_open = s.host.agent_studio().is_some()
+    let native = s.host.agent_studio().is_some()
         || s.host.git_workbench().is_some()
         || s.host.settings_view().is_some();
     let m = ev.mods;
-    if ev.key == rune::Key::Function(6) && !m.ctrl && !m.alt && !m.cmd && !m.logo && !canvas_open {
-        if !view::has_rail(s) || s.host.chrome().zen_mode {
-            return None;
-        }
-        if in_rail && !on_grip {
+    if !native
+        && ev.key == rune::Key::Function(10)
+        && m.shift
+        && !m.ctrl
+        && !m.alt
+        && !m.cmd
+        && !m.logo
+        && s.host.start_page().is_none()
+        && !zones.iter().any(|k| k == "canvas")
+    {
+        drop(zones);
+        return surface::keyboard_menu(s, tx).then_some(true);
+    }
+    if !native
+        && ev.key == rune::Key::Function(6)
+        && !m.ctrl
+        && !m.alt
+        && !m.cmd
+        && !m.logo
+        && !zones.is_empty()
+    {
+        if tx.focus_within("sidebar-scroll") {
             s.dock.remember_control(tx.focused());
         }
-        let controls = |s: &UiState| {
-            s.dock
-                .last_control()
-                .filter(|key| sidebar_has_control(s, key))
-                .map_or_else(|| "sidebar-scroll".to_owned(), str::to_owned)
+        let n = zones.len() + 1;
+        let pos = current.map_or(0, |i| i + 1);
+        let next = if m.shift {
+            (pos + n - 1) % n
+        } else {
+            (pos + 1) % n
         };
-        match (in_rail, on_grip, m.shift) {
-            // Editor → controls, or grip → controls going back.
-            (false, _, false) | (true, true, true) => tx.focus(controls(s), true),
-            // Controls → grip, or editor → grip going back.
-            (true, false, false) | (false, _, true) => tx.focus("sidebar-resize", true),
-            // Grip → editor, or controls → editor going back.
-            (true, true, false) | (true, false, true) => tx.blur(),
+        if next == 0 {
+            tx.blur()
+        } else {
+            let target = &zones[next - 1];
+            let remembered = (target == "sidebar-scroll")
+                .then(|| s.dock.last_control())
+                .flatten()
+                .filter(|key| sidebar_has_control(s, key));
+            tx.focus(remembered.unwrap_or(target), true);
         }
         return Some(true);
     }
-    if !in_rail || tx.text_focused() {
+    drop(zones);
+    if !in_plugin || tx.text_focused() {
         return None;
     }
     if ev.key == rune::Key::Escape && m == rune::Mods::default() {
-        if !on_grip {
+        if tx.focus_within("sidebar-scroll") {
             s.dock.remember_control(tx.focused());
         }
         tx.blur();
@@ -562,10 +603,23 @@ fn sidebar_has_control(s: &UiState, key: &str) -> bool {
     })
 }
 
+fn plugin_focus(tx: &Tx) -> bool {
+    tx.focus_within("sidebar")
+        || tx.focus_within("canvas")
+        || tx.focused().is_some_and(|k| {
+            k.starts_with("surface-")
+                || k.starts_with("restore-")
+                || k.starts_with('@')
+                || k.starts_with("dock-")
+        })
+}
+
 fn on_ime(s: &mut UiState, ev: &Ime, tx: &mut Tx) -> bool {
     // Compositions on a sidebar button or grip must not edit a document
     // left in Insert mode. A focused text field handles its own input.
-    if tx.focus_within("sidebar") && s.host.overlay().is_none() {
+    if (plugin_focus(tx) || s.focus_zones.borrow().iter().any(|z| tx.focus_within(z)))
+        && s.host.overlay().is_none()
+    {
         return !tx.text_focused();
     }
     // Text typed while inspecting goes nowhere.

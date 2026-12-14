@@ -31,6 +31,7 @@ use crate::toast::toast_stack;
 pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     s.prune();
     s.panel_inputs.begin_frame();
+    s.focus_zones.borrow_mut().clear();
     s.refresh_metrics();
     let t = s.theme();
     let chrome = s.host.chrome();
@@ -167,6 +168,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
                     export: s.host.canvas_export(&p.plugin),
                     close: Some(UiCommand::RunCommand(CommandId::ToggleSidebar)),
                 };
+                s.focus_zones.borrow_mut().push("canvas".into());
                 render_canvas_with_chrome(&t, &p.plugin, &p.document, &s.panel_inputs, &actions)
             } else {
                 let root_node = match ws.maximized_pane() {
@@ -190,7 +192,13 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
                 .animate_layout()
                 .child(center)
                 .children(hud);
-            let rail = has_rail(s).then(|| sidebar(s, &t, &chrome));
+            let rail = has_rail(s).then(|| {
+                s.focus_zones
+                    .borrow_mut()
+                    .extend(["sidebar-scroll".to_owned(), "sidebar-resize".to_owned()]);
+                sidebar(s, &t, &chrome)
+            });
+            let panes = crate::dock::with_panels(s, &t, cx, &chrome.layout, panes);
             root = root.child(crate::dock::body(&chrome.layout, panes, rail));
             if let Some(d) = s.host.terminal_drawer().filter(|d| d.visible) {
                 root = root.child(terminal_drawer(&t, d, s.blink_on(), s.drawer_h));

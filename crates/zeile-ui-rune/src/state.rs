@@ -204,6 +204,9 @@ pub struct UiState {
     pub(crate) inspect: crate::inspect::Inspect,
     /// Session rail geometry: a dragged size and the floating panel's position.
     pub(crate) dock: crate::dock::DockState,
+    pub(crate) windows: [crate::dock::Detached; 4],
+    pub(crate) extra_docks: [crate::dock::DockState; 4],
+    pub(crate) focus_zones: RefCell<Vec<String>>,
 }
 
 impl UiState {
@@ -251,6 +254,9 @@ impl UiState {
             surface_menu: None,
             inspect: Default::default(),
             dock: crate::dock::DockState::default(),
+            extra_docks: Default::default(),
+            windows: Default::default(),
+            focus_zones: Default::default(),
         }
     }
 

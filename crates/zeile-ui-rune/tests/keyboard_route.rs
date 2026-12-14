@@ -267,3 +267,192 @@ fn sidebar_focus_keeps_composed_text_out_of_insert_mode() {
     rt.frame(1.0 / 60.0);
     assert!(text(&rt).contains('か'));
 }
+
+fn action_document() -> UiDocument {
+    UiDocument {
+        roots: vec![0],
+        nodes: vec![UiNode {
+            text: "Run".into(),
+            action: Some(action("run")),
+            ..UiNode::new("run", NodeKind::Button)
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn canvas_and_panel_routes_keep_focus_out_of_the_editor() {
+    for canvas in [true, false] {
+        let mut ws = Workspace::with_text(TEXT);
+        let id = (!canvas).then(|| {
+            ws.open_panel(zeile_core::PanelBuffer {
+                plugin_id: "deploy".into(),
+                title: "Deploy".into(),
+                json_view: String::new(),
+            })
+        });
+        let mut h = SimpleHost::new(ws);
+        let mut doc = action_document();
+        if let Some(id) = id {
+            h.set_panel_document(id, doc)
+        } else {
+            doc.layout = "canvas".into();
+            h.set_sidebar(vec![SidebarPanel {
+                plugin: "deploy".into(),
+                title: "Deploy".into(),
+                document: doc,
+            }]);
+        }
+        let mut rt = zeile_ui_rune::build_app(Box::new(h), LaunchSpec::default())
+            .headless_runtime(SIZE, Env::new(true, 2.));
+        rt.frame(0.);
+        settle(&mut rt);
+        press(&mut rt, Key::Function(6));
+        assert_eq!(
+            focused(&rt).as_deref(),
+            Some("deploy:run"),
+            "canvas={canvas}"
+        );
+        press(&mut rt, Key::Text("i".into()));
+        press(&mut rt, Key::Enter);
+        assert_eq!(actions(&rt), ["run"]);
+        assert_eq!(host(&rt).workspace().mode(), Mode::Normal);
+        press(&mut rt, Key::Escape);
+        assert_eq!(focused(&rt), None);
+    }
+}
+
+#[test]
+fn two_docks_resize_move_and_redock_independently() {
+    let mut h = SimpleHost::new(Workspace::with_text(TEXT));
+    h.set_layout(EditorLayout {
+        panels: [
+            ("deploy".into(), SidebarSide::Left),
+            ("logs".into(), SidebarSide::Floating),
+        ]
+        .into(),
+        ..Default::default()
+    });
+    h.set_docks(
+        ["deploy", "logs"]
+            .map(|p| SidebarPanel {
+                plugin: p.into(),
+                title: p.into(),
+                document: action_document(),
+            })
+            .to_vec(),
+    );
+    let mut rt = zeile_ui_rune::build_app(Box::new(h), LaunchSpec::default())
+        .headless_runtime(SIZE, Env::new(true, 2.));
+    rt.frame(0.);
+    settle(&mut rt);
+    let left = "dock-0-sidebar";
+    let right = "dock-1-sidebar";
+    let a = width_of(&rt, left);
+    let b = width_of(&rt, right);
+    press(&mut rt, Key::Function(6));
+    assert_eq!(focused(&rt).as_deref(), Some("dock-0-placement"));
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused(&rt).as_deref(), Some("dock-0-detach"));
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused(&rt).as_deref(), Some("deploy:run"));
+    press(&mut rt, Key::Enter);
+    assert_eq!(actions(&rt), ["run"]);
+    press(&mut rt, Key::Function(6));
+    assert_eq!(focused(&rt).as_deref(), Some("dock-0-sidebar-resize"));
+    press(&mut rt, Key::Right);
+    assert!((width_of(&rt, left) - a - 16.).abs() < 1.);
+    assert_eq!(width_of(&rt, right), b);
+    press(&mut rt, Key::Function(6));
+    press(&mut rt, Key::Function(6));
+    assert_eq!(focused(&rt).as_deref(), Some("dock-1-sidebar-resize"));
+    let x = |rt: &Runtime<UiState>| {
+        rt.elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some(right))
+            .unwrap()
+            .rect[0]
+    };
+    let last = x(&rt);
+    key(
+        &mut rt,
+        Key::Left,
+        Mods {
+            alt: true,
+            ..Default::default()
+        },
+    );
+    assert!((x(&rt) - last + 16.).abs() < 1.);
+    rt.click("dock-0-placement");
+    settle(&mut rt);
+    assert!(width_of(&rt, left) > 900.);
+    assert_eq!(width_of(&rt, right), b);
+}
+
+#[test]
+fn detached_panel_shares_actions_and_yields_to_approval() {
+    let mut h = SimpleHost::new(Workspace::with_text(TEXT));
+    h.set_layout(EditorLayout {
+        panels: [("deploy".into(), SidebarSide::Right)].into(),
+        ..Default::default()
+    });
+    h.set_docks(vec![SidebarPanel {
+        plugin: "deploy".into(),
+        title: "Deploy".into(),
+        document: action_document(),
+    }]);
+    let mut rt = zeile_ui_rune::build_app(Box::new(h), LaunchSpec::default())
+        .headless_runtime(SIZE, Env::new(true, 2.));
+    rt.frame(0.);
+    settle(&mut rt);
+    rt.click("dock-0-detach");
+    settle(&mut rt);
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("deploy:run"))
+    );
+    rt.with_window("zeile-panel-0", |w| {
+        settle(w);
+        press(w, Key::Function(6));
+        assert_eq!(focused(w).as_deref(), Some("deploy:run"));
+        press(w, Key::Enter);
+    })
+    .expect("shared panel");
+    assert_eq!(actions(&rt), ["run"]);
+    rt.state
+        .host_as_mut::<SimpleHost>()
+        .unwrap()
+        .set_capability_prompt(Some(CapabilityPrompt {
+            plugin: "deploy".into(),
+            ..Default::default()
+        }));
+    settle(&mut rt);
+    rt.with_window("zeile-panel-0", |w| {
+        settle(w);
+        assert!(
+            !w.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("deploy:run"))
+        );
+        press(w, Key::Enter);
+    })
+    .unwrap();
+    assert_eq!(actions(&rt), ["run"]);
+    rt.state
+        .host_as_mut::<SimpleHost>()
+        .unwrap()
+        .set_capability_prompt(None);
+    settle(&mut rt);
+    rt.with_window("zeile-panel-0", |w| {
+        settle(w);
+        press(w, Key::Escape);
+    })
+    .unwrap();
+    settle(&mut rt);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("deploy:run"))
+    );
+}

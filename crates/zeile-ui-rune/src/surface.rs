@@ -138,7 +138,7 @@ fn tone(t: &Theme, face: Face, fallback: Color) -> Color {
 }
 
 /// Wires a press (the node's action) and a secondary press (inspect) onto `e`.
-fn interactive(e: El, item: &SurfaceItem) -> El {
+fn interactive(e: El, item: &SurfaceItem, t: &Theme) -> El {
     let plugin = item.plugin.clone();
     let node = item.node.id.clone();
     let e = e
@@ -158,13 +158,18 @@ fn interactive(e: El, item: &SurfaceItem) -> El {
     match item.node.action.clone() {
         Some(action) => {
             let plugin = item.plugin.clone();
-            e.on_press(move |s: &mut UiState| {
-                s.surface_menu = None;
-                s.host.command(UiCommand::PluginAction {
-                    plugin: plugin.clone(),
-                    action: action.clone(),
-                });
-            })
+            e.role("button")
+                .focusable(true)
+                .keyboard_focus_only()
+                .press_on_return()
+                .focus_ring(1.5, 0., t.accent)
+                .on_press(move |s: &mut UiState| {
+                    s.surface_menu = None;
+                    s.host.command(UiCommand::PluginAction {
+                        plugin: plugin.clone(),
+                        action: action.clone(),
+                    });
+                })
         }
         // Presses on a passive item stop here rather than reaching the pane under it.
         None => e.on_background_press(|_: &mut UiState| {}),
@@ -201,7 +206,7 @@ fn chip(t: &Theme, slot: &str, item: &SurfaceItem, size: f32, h: f32) -> El {
                 .truncate(),
         );
     }
-    motion::quick(interactive(r, item))
+    motion::quick(interactive(r, item, t))
 }
 
 /// A clipped group of chips that gives way first when its bar runs short of room.
@@ -226,7 +231,11 @@ fn group(key: &str, max_w: f32, chips: Vec<El>) -> Option<El> {
 /// Status line contributions of every plugin but `except`, the one replacing the line.
 pub(crate) fn status_items(s: &UiState, t: &Theme, except: Option<&str>) -> Option<El> {
     let items = others(s.host.surface_items(), except);
-    let chips = slot_items(&items, SurfaceItem::STATUS, MAX_STATUS)
+    let selected = slot_items(&items, SurfaceItem::STATUS, MAX_STATUS);
+    if selected.iter().any(|i| i.node.action.is_some()) {
+        s.focus_zones.borrow_mut().push("surface-status".into());
+    }
+    let chips = selected
         .into_iter()
         .map(|i| chip(t, SurfaceItem::STATUS, i, 11.0, 18.0))
         .collect();
@@ -243,7 +252,11 @@ pub(crate) fn toolbar_items(
     let h = if compact { 22.0 } else { 26.0 };
     let size = if compact { 11.0 } else { 12.0 };
     let items = others(s.host.surface_items(), except);
-    let chips = slot_items(&items, SurfaceItem::TOOLBAR, MAX_TOOLBAR)
+    let selected = slot_items(&items, SurfaceItem::TOOLBAR, MAX_TOOLBAR);
+    if selected.iter().any(|i| i.node.action.is_some()) {
+        s.focus_zones.borrow_mut().push("surface-toolbar".into());
+    }
+    let chips = selected
         .into_iter()
         .map(|i| chip(t, SurfaceItem::TOOLBAR, i, size, h))
         .collect();
@@ -284,7 +297,13 @@ pub(crate) fn replacement_items(
             .cloned()
             .collect()
     };
-    let chips: Vec<El> = slot_items(&own, slot, MAX_REPLACEMENT)
+    let selected = slot_items(&own, slot, MAX_REPLACEMENT);
+    if selected.iter().any(|i| i.node.action.is_some()) {
+        s.focus_zones
+            .borrow_mut()
+            .push(format!("replacement-{slot}"));
+    }
+    let chips: Vec<El> = selected
         .into_iter()
         .map(|i| chip(t, slot, i, size, h))
         .collect();
@@ -316,6 +335,11 @@ pub(crate) fn restore_default(t: &Theme, surface: &str, h: f32, plugin: &str) ->
     });
     row()
         .key(format!("restore-{surface}"))
+        .role("button")
+        .focusable(true)
+        .keyboard_focus_only()
+        .press_on_return()
+        .focus_ring(1.5, 0., t.accent)
         .h(h)
         .px(5.0)
         .radius(5.0)
@@ -356,7 +380,13 @@ pub(crate) fn tab_items(s: &UiState, t: &Theme, pane: PaneId, compact: bool) -> 
         s.host.surface_items(),
         s.host.chrome().tabs_replacement.as_deref(),
     );
-    let chips = slot_items(&items, SurfaceItem::TAB, MAX_TAB)
+    let selected = slot_items(&items, SurfaceItem::TAB, MAX_TAB);
+    if selected.iter().any(|i| i.node.action.is_some()) {
+        s.focus_zones
+            .borrow_mut()
+            .push(format!("surface-tab-{}", pane.0));
+    }
+    let chips = selected
         .into_iter()
         .map(|i| {
             chip(
@@ -414,7 +444,7 @@ pub(crate) fn gutter_mark(t: &Theme, item: &SurfaceItem, w: f32, h: f32) -> El {
     if n.action.is_some() {
         e = e.hover_fill(t.raised);
     }
-    interactive(e, item)
+    interactive(e, item, t)
 }
 
 /// Inline chips after source `line`.
@@ -457,7 +487,7 @@ pub(crate) fn inline_chips(s: &UiState, t: &Theme, line: usize) -> Vec<El> {
                         .truncate(),
                 );
             }
-            interactive(r, i)
+            interactive(r, i, t)
         })
         .collect()
 }
@@ -471,6 +501,24 @@ pub(crate) fn open_menu(s: &mut UiState, pane: PaneId, p: PointerPress) {
         x: p.x,
         y: p.y,
     });
+}
+
+pub(crate) fn keyboard_menu(s: &mut UiState, tx: &mut Tx) -> bool {
+    let pane = s.host.workspace().active_pane_id();
+    if !shows_line_items(s, pane)
+        || !slot_items(s.host.surface_items(), SurfaceItem::CONTEXT, MAX_CONTEXT)
+            .iter()
+            .any(|i| i.node.action.is_some())
+    {
+        return false;
+    }
+    s.surface_menu = Some(SurfaceMenu {
+        pane,
+        x: 42.,
+        y: 100.,
+    });
+    tx.focus("surface-context-menu", true);
+    true
 }
 
 /// Height of a menu with `rows` rows.
@@ -550,7 +598,7 @@ pub(crate) fn context_menu(s: &UiState, t: &Theme, window: (f32, f32)) -> Option
                     .truncate(),
             );
         }
-        card = card.child(interactive(r, item));
+        card = card.child(interactive(r, item, t));
     }
     Some(
         el().key("surface-context-scrim")

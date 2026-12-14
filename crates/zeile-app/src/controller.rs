@@ -3107,6 +3107,26 @@ impl EditorHost for Controller {
             .then_some(UiCommand::RunCommand(CommandId::ExportWrappedPng))
     }
 
+    fn dock_panel(&self, name: &str) -> Option<SidebarPanel> {
+        if self.sidebar_plugin.as_deref() == Some(name)
+            || !self.config.config().layout.panels.contains_key(name)
+            || self
+                .plugin_buffer(name)
+                .is_some_and(|id| self.ws.panes().any(|p| p.buffer_id == id))
+        {
+            return None;
+        }
+        let p = self
+            .plugins
+            .plugin(name)
+            .filter(|p| p.is_runnable() && p.last_error.is_none())?;
+        let view = p.view.as_ref()?;
+        Some(SidebarPanel {
+            plugin: name.into(),
+            title: view.title.clone(),
+            document: crate::plugins::sidebar_document(name, view, view.panel.nodes.is_empty()),
+        })
+    }
     fn sidebar(&self) -> &[SidebarPanel] {
         &self.sidebar
     }
