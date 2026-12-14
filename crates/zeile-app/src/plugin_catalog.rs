@@ -323,11 +323,16 @@ pub(crate) fn validate_project_morrow(
 /// running against the real system (extracted release archives, installed packages, or a
 /// source checkout). Overlapping roots are deduplicated.
 pub(crate) fn default_catalog_roots(env: &CliEnv) -> Vec<PathBuf> {
+    let executable = env.system.then(std::env::current_exe).and_then(Result::ok);
+    catalog_roots(env, executable.as_deref())
+}
+
+fn catalog_roots(env: &CliEnv, executable: Option<&Path>) -> Vec<PathBuf> {
     let mut candidates = vec![env.cwd.clone()];
-    if env.system {
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(exe_dir) = exe.parent()
-        {
+    if let Some(exe) = executable {
+        // macOS can return the shell link rather than the app executable.
+        let exe = exe.canonicalize().unwrap_or_else(|_| exe.to_owned());
+        if let Some(exe_dir) = exe.parent() {
             candidates.push(exe_dir.join("examples"));
             if let Some(parent) = exe_dir.parent() {
                 candidates.push(parent.join("share").join("zeile").join("examples"));
@@ -338,11 +343,10 @@ pub(crate) fn default_catalog_roots(env: &CliEnv) -> Vec<PathBuf> {
         }
         // A Cargo build may be under target/<profile> or nested more deeply
         // (test binaries and cross builds). Only look next to its target directory.
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(root) = exe
-                .ancestors()
-                .find(|p| p.ends_with("target"))
-                .and_then(Path::parent)
+        if let Some(root) = exe
+            .ancestors()
+            .find(|p| p.ends_with("target"))
+            .and_then(Path::parent)
             && root.join("crates/zeile-app/Cargo.toml").is_file()
         {
             candidates.push(root.join("examples"));
@@ -430,6 +434,36 @@ mod tests {
             storage_dir: Some(dir.join("data/plugin-storage")),
             system: false,
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cli_links_find_the_bundled_examples() {
+        let dir = test_dir("linked-catalog");
+        let cwd = dir.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let link = dir.join("zeile");
+        for (bin, examples) in [
+            (
+                "Zeile.app/Contents/MacOS",
+                "Zeile.app/Contents/Resources/examples",
+            ),
+            ("bin", "share/zeile/examples"),
+            ("archive", "archive/examples"),
+        ] {
+            let exe = dir.join(bin).join("zeile");
+            let resources = dir.join(examples);
+            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(&resources).unwrap();
+            std::fs::write(&exe, "").unwrap();
+            std::os::unix::fs::symlink(&exe, &link).unwrap();
+            assert!(
+                catalog_roots(&test_env(&cwd), Some(&link))
+                    .contains(&resources.canonicalize().unwrap())
+            );
+            std::fs::remove_file(&link).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn run_cli(env: &CliEnv, args: &[&str]) -> (i32, String, String) {
