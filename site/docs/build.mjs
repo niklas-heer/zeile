@@ -200,7 +200,7 @@ ${root.outerHTML}
     const topics = [...(article || '').matchAll(/<section id="([^"]+)">\s*<h2>(.*?)<\/h2>/gs)]
         .map(([,id,t]) => `<a href="#${id}">${t}</a>`).join('');
     const contents = `<h1>Zeile documentation</h1>
-<p>${current ? 'Start with the <a href="#installing">install steps</a> or <a href="#tour">try the editor</a>. The examples use the Helix keymap unless a guide says otherwise.' : 'You’re reading the manual for Zeile '+tag+'.'}</p>
+<p>${current ? '<a href="/watch/">Watch Why I built Zeile</a> (4:35), follow the <a href="#installing">install steps</a> or <a href="#tour">try the editor</a>. The examples use the Helix keymap unless a guide says otherwise.' : 'You’re reading the manual for Zeile '+tag+'.'}</p>
 ${cards ? '<div class="tiles">'+cards+'</div>' : ''}
 ${topics ? '<div class="topics">'+topics+'</div>' : ''}
 ${catalog ? '<h2 id="guides">All guides</h2><div class="catalog">'+catalog+'</div>' : ''}`;

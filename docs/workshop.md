@@ -1,5 +1,7 @@
 # Change the buffer switcher
 
+[Change the file switcher in the film (0:40)](https://zeile.nheer.com/watch/?t=40)
+
 On the Start Page, choose **Make Zeile yours**. Zeile opens a copy of the Morrow program that lists open files. The Inspector runs the copy against four sample files. Two have unsaved edits.
 
 1. Choose **Try picker**. Type `main` to find the sample Rust file. Press Escape.

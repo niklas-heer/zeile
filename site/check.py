@@ -45,7 +45,7 @@ class Page(HTMLParser):
         if key := values.get("id"):
             assert key not in self.ids, f"Duplicate id {key}"
             self.ids.add(key)
-        for key in ["href", "src"]:
+        for key in ["href", "src", "poster"]:
             if target := values.get(key):
                 self.links.append(target)
         if tag == "img":

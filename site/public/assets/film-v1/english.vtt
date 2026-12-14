@@ -1,0 +1,362 @@
+WEBVTT
+
+00:00.333 --> 00:02.100
+You know what I love about Emacs?
+
+00:02.233 --> 00:04.367
+When something about
+the editor bothers me,
+
+00:04.400 --> 00:05.800
+I can change how it works.
+
+00:06.467 --> 00:08.200
+And I kept thinking, man,
+
+00:08.267 --> 00:10.600
+if I built an editor
+around that idea today,
+
+00:10.700 --> 00:12.300
+would I make the same choices?
+
+00:12.967 --> 00:13.967
+Take Lisp.
+
+00:14.533 --> 00:17.133
+For some people, that's
+half the fun of Emacs.
+
+00:17.433 --> 00:19.300
+For others, that's where they stop.
+
+00:19.867 --> 00:21.767
+I wanted to try something different.
+
+00:22.167 --> 00:24.033
+I'm Niklas, and this is Zeile.
+
+00:24.333 --> 00:25.767
+I wrote the editor in Rust.
+
+00:26.200 --> 00:29.100
+And the language you use to
+change it is called Morrow.
+
+00:29.167 --> 00:30.333
+That's my project too.
+
+00:31.333 --> 00:33.533
+Now, I like the way Rust reads.
+
+00:33.867 --> 00:37.333
+And I really like finding mistakes
+while I'm still writing the code.
+
+00:37.367 --> 00:40.000
+Let me show you what that
+looks like in an editor.
+
+00:40.467 --> 00:41.867
+I've got eight files open.
+
+00:42.100 --> 00:44.800
+I press Space B, and there's the list.
+
+00:45.200 --> 00:46.833
+But I'm about to leave for the day.
+
+00:46.867 --> 00:48.567
+Which two files haven't I saved?
+
+00:49.567 --> 00:52.100
+I could put a checkbox in
+the settings for that.
+
+00:52.167 --> 00:54.567
+But what happens when you
+want a different list?
+
+00:54.600 --> 00:56.467
+Who gets to decide what goes in it?
+
+00:57.233 --> 01:00.000
+On the start page, I
+click Make Zeile yours.
+
+01:00.700 --> 01:03.467
+And here's the actual program
+that builds that list.
+
+01:03.667 --> 01:05.533
+Zeile gives me a copy to play with.
+
+01:06.433 --> 01:08.633
+On the right, I've got
+four sample files.
+
+01:09.200 --> 01:10.333
+I can try the switcher here
+
+01:10.367 --> 01:12.267
+without touching any of my own tabs.
+
+01:13.133 --> 01:14.367
+Let's look at the loop.
+
+01:14.500 --> 01:17.233
+For each open file, it
+asks two questions.
+
+01:17.567 --> 01:18.900
+Did I turn the filter on?
+
+01:19.300 --> 01:21.100
+And is this file already saved?
+
+01:21.400 --> 01:23.067
+If both are true, skip it.
+
+01:24.233 --> 01:25.933
+So I'll change one word.
+
+01:26.533 --> 01:28.000
+False, to true.
+
+01:29.733 --> 01:30.633
+And there we go.
+
+01:30.667 --> 01:32.067
+Four files down to two.
+
+01:32.733 --> 01:35.100
+I'll run the tests that
+came with the switcher.
+
+01:35.133 --> 01:36.133
+All four pass.
+
+01:37.100 --> 01:38.933
+Now, there's one thing I want to know
+
+01:38.967 --> 01:40.967
+before I install somebody else's code.
+
+01:41.500 --> 01:42.767
+What can it actually do?
+
+01:43.567 --> 01:45.733
+See this little list
+after the word uses?
+
+01:46.100 --> 01:48.100
+This function can show an open file,
+
+01:48.400 --> 01:49.800
+or switch to another pane.
+
+01:50.133 --> 01:51.733
+Let's try to sneak in an edit.
+
+01:52.667 --> 01:54.833
+Morrow catches it
+before the plugin runs.
+
+01:55.100 --> 01:58.067
+I didn't declare that this
+function could edit the file.
+
+01:58.100 --> 02:00.167
+Even if I put that call inside a helper,
+
+02:00.200 --> 02:01.467
+the compiler follows it.
+
+02:02.433 --> 02:03.967
+I'll take that line back out.
+
+02:04.100 --> 02:05.333
+When I install my copy,
+
+02:05.467 --> 02:07.967
+Zeile shows me the
+permissions it's asking for.
+
+02:08.067 --> 02:09.600
+I can review them, approve,
+
+02:09.833 --> 02:11.267
+and choose my new switcher.
+
+02:12.467 --> 02:13.467
+Back in my project.
+
+02:13.800 --> 02:15.933
+Same shortcut. Space B.
+
+02:16.500 --> 02:18.033
+Just the two files I changed.
+
+02:19.600 --> 02:20.833
+And that's my shortcut.
+
+02:21.100 --> 02:24.300
+Maybe your fingers go straight
+to Control X, Control F.
+
+02:24.700 --> 02:27.667
+Or maybe you just want to
+open a file with Ctrl P.
+
+02:27.967 --> 02:29.367
+You can start with either.
+
+02:29.833 --> 02:31.833
+You can also make up your own commands.
+
+02:31.867 --> 02:33.867
+Here's a key binding for a task board.
+
+02:34.167 --> 02:35.967
+Space, I, B.
+
+02:36.500 --> 02:39.400
+The cards on that board come
+from a Markdown checklist.
+
+02:40.333 --> 02:41.500
+Which got me thinking.
+
+02:41.767 --> 02:43.867
+If a checkbox can edit a line of text,
+
+02:44.133 --> 02:46.033
+why can't a chart do the same thing?
+
+02:46.633 --> 02:48.867
+This quarterly report
+is a Markdown file.
+
+02:49.233 --> 02:51.367
+Watch what happens when I drag this bar.
+
+02:51.467 --> 02:52.533
+As soon as I let go,
+
+02:52.733 --> 02:54.433
+one number in the table changes.
+
+02:55.600 --> 02:58.100
+There's no separate chart
+file to keep in sync.
+
+02:58.467 --> 03:00.933
+I can undo that whole drag in one go.
+
+03:01.533 --> 03:02.967
+And if I commit the change,
+
+03:03.000 --> 03:04.700
+you can review it as plain text.
+
+03:05.933 --> 03:09.800
+This is where building the language and
+the editor together got interesting.
+
+03:09.833 --> 03:12.800
+Take something as simple as
+changing the case of a word.
+
+03:13.333 --> 03:17.233
+In German, a single sharp S
+can turn into two capital S's.
+
+03:17.767 --> 03:21.100
+I had a whole loop in the editor
+plugin to handle case changes.
+
+03:21.633 --> 03:24.600
+Now I can ask Morrow to
+toggle the case in one call.
+
+03:25.633 --> 03:28.533
+And when I wanted to build
+more complicated interfaces,
+
+03:28.633 --> 03:29.867
+I needed a way to say,
+
+03:30.167 --> 03:32.233
+a panel can contain other panels.
+
+03:32.600 --> 03:34.933
+So we added recursive records to Morrow.
+
+03:36.167 --> 03:37.800
+Here's how far you can take it.
+
+03:38.033 --> 03:39.967
+This little app is a ticket desk.
+
+03:40.233 --> 03:42.933
+I can pick a ticket, give
+the list a bit more room,
+
+03:43.167 --> 03:44.167
+and leave a note.
+
+03:45.733 --> 03:47.267
+The tickets are sample data.
+
+03:47.767 --> 03:49.867
+The whole interface is a Morrow plugin.
+
+03:50.233 --> 03:52.833
+It doesn't even need
+permission to read my files.
+
+03:53.500 --> 03:55.300
+I think of the editor as a canvas.
+
+03:55.400 --> 04:00.300
+But I don't want to spend my first weekend
+building a text editor just to get some work done.
+
+04:01.133 --> 04:05.267
+So you get code navigation, a
+terminal, and a Git workbench.
+
+04:05.567 --> 04:08.067
+You can write notes,
+follow links between them,
+
+04:08.433 --> 04:10.967
+or put a live piece of
+code right in a document.
+
+04:11.933 --> 04:14.067
+And if you like the way it works, great.
+
+04:14.233 --> 04:16.400
+If one little thing
+starts to bother you,
+
+04:16.533 --> 04:17.767
+that's where I'd start.
+
+04:18.533 --> 04:21.267
+Open Zeile, click Make Zeile yours,
+
+04:21.533 --> 04:22.800
+and change the switcher.
+
+04:23.233 --> 04:26.333
+Or try the chart and see what
+one drag does to the file.
+
+04:27.500 --> 04:30.300
+If you could reach into your
+editor and change one thing,
+
+04:30.333 --> 04:31.333
+what would it be?

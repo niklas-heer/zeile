@@ -1,5 +1,7 @@
 # Interactive documents
 
+[Drag a chart bar to edit Markdown in the film (2:40)](https://zeile.nheer.com/watch/?t=160)
+
 A Zeile plugin can turn a plain text file into a dashboard, a form, or a chart while the file stays ordinary text. The text is the only store. Every control the plugin draws either reads the file or writes back into it as a normal edit, so undo, diffs, and version control keep working. This page shows the pattern and the four examples that demonstrate it end to end.
 
 Each example in [`examples/`](../examples/) is a complete, installable plugin: one Morrow source file, a `zeile-plugin.toml` manifest, a sample document, and a README. Each ships with tests you can run against the real plugin runtime:

@@ -140,3 +140,26 @@ test('tutorial previews and downloads use the same source', () => {
         }
     } finally { rmSync(home,{force:true,recursive:true}); }
 });
+
+test('film chapter links seek without autoplay and follow playback', () => {
+    const dom = new JSDOM(read('public/watch/index.html'), {
+        url: 'https://zeile.nheer.com/watch/?t=160', runScripts: 'outside-only',
+    });
+    const w = dom.window;
+    const film = w.document.querySelector('video');
+    let plays = 0;
+    film.play = async () => { plays++; };
+    w.eval(read('public/watch/watch.js'));
+    assert.equal(film.currentTime, 160);
+    assert.equal(plays, 0);
+    const current = () => w.document.querySelector('[aria-current="time"]').textContent;
+    assert.match(current(), /Markdown/);
+    w.document.querySelector('a[href="?t=40"]').click();
+    assert.equal(plays, 1);
+    assert.equal(film.currentTime, 40);
+    assert.equal(w.location.search, '?t=40');
+    film.currentTime = 218;
+    film.dispatchEvent(new w.Event('timeupdate'));
+    assert.match(current(), /ticket desk/);
+    dom.window.close();
+});

@@ -1,5 +1,7 @@
 # Resizable split layouts in Morrow plugins
 
+[Resize the ticket desk and add a note in the film (3:36)](https://zeile.nheer.com/watch/?t=216)
+
 A plugin panel can divide its space into panes that the user resizes. `NodeKind::Split` lays 2 to 8 panes side by side or stacked, with a gutter between each pair. Each pane holds any panel widget, including another split, so you can build a file list next to a preview above a log, or any other nested layout.
 
 Splits work in a sidebar panel, on a full canvas, and in a detached panel window. Zeile keeps the live pane sizes while the panel is open. When a resize ends, Zeile tells the plugin the new sizes so it can store them.

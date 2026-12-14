@@ -1,0 +1,33 @@
+.film { padding-block: clamp(32px, 5vw, 64px) 80px }
+.byline, .screening time { font: 14px/1.5 var(--mono); color: var(--muted) }
+.byline span { color: var(--amber) }
+.film h1 { margin: 10px 0 30px; font-size: clamp(38px, 5vw, 64px) }
+.screening { display: grid; grid-template-columns: minmax(0, 1fr) 326px; gap: 30px; align-items: start }
+.screening video { display: block; width: 100%; height: auto; aspect-ratio: 16/9; border-radius: 12px; background: black; border: 1px solid var(--line); scroll-margin-top: 20px }
+.screening nav { display: block; color: var(--text) }
+.screening h2 { font-size: 24px; margin: 5px 12px 14px }
+.screening ol { list-style: none; margin: 0; padding: 0 }
+.screening a { display: flex; align-items: center; gap: 14px; padding: 11px 12px; font: 550 16px/1.3 var(--display); border-radius: 6px }
+.screening a:hover { background: var(--surface) }
+.screening a[aria-current] { background: #ffba6212; color: var(--amber) }
+.screening a[aria-current] time { color: inherit }
+.follow { display: flex; align-items: center; justify-content: space-between; gap: 24px; margin-block: 36px }
+.follow p, .script { max-width: 64ch; font-size: 18px; line-height: 1.65 }
+.film details { border-block: 1px solid var(--line) }
+.film summary { cursor: pointer; font: 600 21px/1.4 var(--display); padding: 18px 0 }
+.film summary::marker, .credits a { color: var(--amber) }
+.script { padding-bottom: 30px }
+.script h3 { margin: 26px 0 14px; font-size: 25px }
+.script p + p, .credits p + p { margin-top: 14px }
+.credits { color: var(--muted); line-height: 1.6; margin-top: 22px; max-width: 80ch }
+.credits a:hover { text-decoration: underline }
+@media (max-width: 1100px) {
+  .follow { flex-direction: column; align-items: start }
+  .screening { grid-template-columns: 1fr }
+  .screening ol { display: grid; grid-template-columns: repeat(2, 1fr) }
+}
+@media (max-width: 720px) {
+  .screening ol { grid-template-columns: 1fr }
+  .screening a { padding-block: 13px }
+  .byline { font-size: 12px }
+}

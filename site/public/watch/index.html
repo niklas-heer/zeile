@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Why I built Zeile · Niklas Heer</title>
+  <meta name="description" content="What would you keep from Emacs if you built an editor today? Watch Niklas Heer change Zeile’s file switcher in Morrow and edit a Markdown table by dragging a chart.">
+  <link rel="canonical" href="https://zeile.nheer.com/watch/">
+  <meta property="og:type" content="video.other">
+  <meta property="og:title" content="Why I built Zeile">
+  <meta property="og:description" content="I love that I can change how Emacs works. Here’s what I built around that idea with Rust and Morrow.">
+  <meta property="og:url" content="https://zeile.nheer.com/watch/">
+  <meta property="og:image" content="https://zeile.nheer.com/assets/film-v1/poster.jpg">
+  <meta property="og:image:width" content="1600">
+  <meta property="og:image:height" content="900">
+  <meta property="og:image:alt" content="Why I built Zeile, with the Zeile logo and the line const ONLY_UNSAVED = true.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:creator" content="@niklas_heer">
+  <link rel="icon" href="/assets/brand/zeile.png">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/watch/watch.css">
+  <script defer src="/watch/watch.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header><div class="wrap bar">
+  <a class="brand" href="/" aria-label="Zeile home"><span class="mark">z</span>zeile</a>
+  <nav aria-label="Main"><a href="/#features">Features</a><a href="/gallery/">Gallery</a><a href="/docs/">Docs</a><a href="/#install">Install</a></nav>
+  <a class="github" aria-label="GitHub" href="https://github.com/niklas-heer/zeile"><svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" d="M12 .7a11.5 11.5 0 0 0-3.63 22.42c.58.11.79-.25.79-.56v-2.14c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.12-3.05 0 0 .97-.31 3.17 1.17a11 11 0 0 1 5.76 0c2.2-1.48 3.16-1.17 3.16-1.17.63 1.59.24 2.76.12 3.05a4.45 4.45 0 0 1 1.19 3.09c0 4.42-2.7 5.4-5.26 5.69.42.36.78 1.06.78 2.14v3.13c0 .31.21.67.79.56A11.5 11.5 0 0 0 12 .7"/></svg>GitHub <span aria-hidden="true">↗</span></a>
+</div></header>
+<main class="wrap film" id="main">
+  <div class="byline">Niklas Heer <span>·</span> 4:35 <span>·</span> Zeile 1.2</div>
+  <h1>Why I built <em>Zeile</em></h1>
+  <div class="screening">
+    <video id="film" aria-label="Why I built Zeile" controls playsinline preload="none" width="1600" height="900" poster="/assets/film-v1/poster.jpg" src="/assets/film-v1/why-i-built-zeile.mp4">
+      <track kind="captions" label="English" srclang="en" src="/assets/film-v1/english.vtt">
+      <a href="/assets/film-v1/why-i-built-zeile.mp4">Watch the MP4</a>
+    </video>
+    <nav aria-label="Film chapters">
+      <h2>Chapters</h2>
+      <ol>
+          <li><a href="?t=0"><time datetime="PT0S">00:00</time>What I love about Emacs</a></li>
+          <li><a href="?t=40"><time datetime="PT40S">00:40</time>Eight open files, two unsaved</a></li>
+          <li><a href="?t=97"><time datetime="PT97S">01:37</time>What can a plugin do?</a></li>
+          <li><a href="?t=139"><time datetime="PT139S">02:19</time>Your keys and a Task Board</a></li>
+          <li><a href="?t=160"><time datetime="PT160S">02:40</time>Drag a chart to edit Markdown</a></li>
+          <li><a href="?t=186"><time datetime="PT186S">03:06</time>What Zeile needed from Morrow</a></li>
+          <li><a href="?t=216"><time datetime="PT216S">03:36</time>A ticket desk in a plugin</a></li>
+          <li><a href="?t=233"><time datetime="PT233S">03:53</time>What comes with Zeile</a></li>
+          <li><a href="?t=258"><time datetime="PT258S">04:18</time>Try it yourself</a></li>
+      </ol>
+    </nav>
+  </div>
+  <div class="follow">
+    <p>What would you keep from Emacs if you built an editor today? I wanted to change the parts that bother me. I’ll show you how I changed the file switcher, then how dragging a bar in a chart edits a Markdown table.</p>
+    <div class="actions">
+      <a class="btn primary" href="/#install">Get Zeile</a>
+      <a class="btn" href="/docs/v1.2.0/workshop/">Change the switcher →</a>
+    </div>
+  </div>
+  <details>
+    <summary>Read the transcript</summary>
+    <div class="script">
+        <h3>What I love about Emacs</h3>
+        <p>You know what I love about Emacs? When something about the editor bothers me, I can change how it works.</p>
+        <p>And I kept thinking, man, if I built an editor around that idea today, would I make the same choices?</p>
+        <p>Take Lisp. For some people, that's half the fun of Emacs. For others, that's where they stop. I wanted to try something different.</p>
+        <p>I'm Niklas, and this is Zeile. I wrote the editor in Rust. And the language you use to change it is called Morrow. That's my project too.</p>
+        <p>Now, I like the way Rust reads. And I really like finding mistakes while I'm still writing the code. Let me show you what that looks like in an editor.</p>
+        <h3>Eight open files, two unsaved</h3>
+        <p>I've got eight files open. I press Space B, and there's the list. But I'm about to leave for the day. Which two files haven't I saved?</p>
+        <p>I could put a checkbox in the settings for that. But what happens when you want a different list? Who gets to decide what goes in it?</p>
+        <p>On the start page, I click Make Zeile yours. And here's the actual program that builds that list. Zeile gives me a copy to play with.</p>
+        <p>On the right, I've got four sample files. I can try the switcher here without touching any of my own tabs.</p>
+        <p>Let's look at the loop. For each open file, it asks two questions. Did I turn the filter on? And is this file already saved? If both are true, skip it.</p>
+        <p>So I'll change one word. False, to true.</p>
+        <p>And there we go. Four files down to two. I'll run the tests that came with the switcher. All four pass.</p>
+        <h3>What can a plugin do?</h3>
+        <p>Now, there's one thing I want to know before I install somebody else's code. What can it actually do?</p>
+        <p>See this little list after the word uses? This function can show an open file, or switch to another pane. Let's try to sneak in an edit.</p>
+        <p>Morrow catches it before the plugin runs. I didn't declare that this function could edit the file. Even if I put that call inside a helper, the compiler follows it.</p>
+        <p>I'll take that line back out. When I install my copy, Zeile shows me the permissions it's asking for. I can review them, approve, and choose my new switcher.</p>
+        <p>Back in my project. Same shortcut. Space B. Just the two files I changed.</p>
+        <h3>Your keys and a Task Board</h3>
+        <p>And that's my shortcut. Maybe your fingers go straight to Control X, Control F. Or maybe you just want to open a file with Ctrl P. You can start with either.</p>
+        <p>You can also make up your own commands. Here's a key binding for a task board. Space, I, B. The cards on that board come from a Markdown checklist.</p>
+        <p>Which got me thinking. If a checkbox can edit a line of text, why can't a chart do the same thing?</p>
+        <h3>Drag a chart to edit Markdown</h3>
+        <p>This quarterly report is a Markdown file. Watch what happens when I drag this bar. As soon as I let go, one number in the table changes.</p>
+        <p>There's no separate chart file to keep in sync. I can undo that whole drag in one go. And if I commit the change, you can review it as plain text.</p>
+        <h3>What Zeile needed from Morrow</h3>
+        <p>This is where building the language and the editor together got interesting. Take something as simple as changing the case of a word.</p>
+        <p>In German, a single sharp S can turn into two capital S's. I had a whole loop in the editor plugin to handle case changes. Now I can ask Morrow to toggle the case in one call.</p>
+        <p>And when I wanted to build more complicated interfaces, I needed a way to say, a panel can contain other panels. So we added recursive records to Morrow.</p>
+        <h3>A ticket desk in a plugin</h3>
+        <p>Here's how far you can take it. This little app is a ticket desk. I can pick a ticket, give the list a bit more room, and leave a note.</p>
+        <p>The tickets are sample data. The whole interface is a Morrow plugin. It doesn't even need permission to read my files.</p>
+        <h3>What comes with Zeile</h3>
+        <p>I think of the editor as a canvas. But I don't want to spend my first weekend building a text editor just to get some work done.</p>
+        <p>So you get code navigation, a terminal, and a Git workbench. You can write notes, follow links between them, or put a live piece of code right in a document.</p>
+        <p>And if you like the way it works, great. If one little thing starts to bother you, that's where I'd start.</p>
+        <h3>Try it yourself</h3>
+        <p>Open Zeile, click Make Zeile yours, and change the switcher. Or try the chart and see what one drag does to the file.</p>
+        <p>If you could reach into your editor and change one thing, what would it be?</p>
+    </div>
+  </details>
+  <div class="credits">
+    <p>I narrated this film with a clone of my own voice. I used sample projects, cropped and retimed screen recordings, drew the pointer and typeset the code and compiler output. The music and keyboard sounds are synthesized.</p>
+    <p><a download href="/assets/film-v1/why-i-built-zeile.mp4">Download MP4 (24 MB)</a> · <a download href="/assets/film-v1/english.vtt">English captions</a> · <a href="/gallery/">Browse examples</a></p>
+  </div>
+</main>
+</body>
+</html>
