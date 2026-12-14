@@ -129,6 +129,9 @@ impl Surface {
     /// The built-in plugin whose sidebar panel this surface is, if it is one.
     pub(crate) const fn builtin_plugin(self) -> Option<&'static str> {
         match self {
+            Self::StartPage => Some("zeile_start"),
+            Self::ThemePicker => Some("zeile_themes"),
+            Self::KeymapPicker => Some("zeile_keymaps"),
             Self::ProjectPicker => Some("projects"),
             Self::BufferPicker => Some("buffers"),
             Self::GitStatus
@@ -453,6 +456,9 @@ impl Controller {
             Presentation::Picker => self.close_overlay(),
             Presentation::Panel | Presentation::Chrome => {}
         }
+        if let Some(opened) = self.present_design(surface, &view, Some(&plugin)) {
+            return opened;
+        }
         if view.panel.layout == "picker" {
             return self.present_picker(&plugin, &view);
         }
@@ -622,6 +628,54 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
 
     fn sidebar_plugin(c: &Controller) -> Option<&str> {
         c.sidebar().first().map(|p| p.plugin.as_str())
+    }
+
+    #[test]
+    fn appearance_designs_resolve_only_known_roles_and_stable_ids() {
+        use zeile_ui_rune::UiOverlay;
+        let home = include_str!("../../../plugins/zeile_start.mr")
+            .replace("Change the editor itself in one line.", "My home");
+        let maps = include_str!("../../../plugins/zeile_keymaps.mr")
+            .replace("HIDE_ACTIVE = false", "HIDE_ACTIVE = true");
+        let bad = include_str!("../../../plugins/zeile_themes.mr")
+            .replace("text_arg: item.id", "text_arg: \"unknown\"");
+        let mut c = controller(
+            "appearance-copies",
+            r#""start": "home", "keymap_picker": "maps", "theme_picker": "bad""#,
+            &[("home", &home), ("maps", &maps), ("bad", &bad)],
+        );
+        c.open_start_page();
+        let doc = c.start_page().unwrap().design.as_ref().unwrap();
+        assert_eq!(doc.nodes[doc.roots[0]].text, "My home");
+        c.close_start_page();
+        let mut view = c.builtin_design(Surface::StartPage).unwrap();
+        let action = view
+            .panel
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == "open")
+            .unwrap()
+            .action
+            .as_mut()
+            .unwrap();
+        action.name = "run_command".into();
+        assert!(!c.show_start_design(&view, false));
+        assert!(c.start_page().is_none());
+        let current = c.ws.keymap().preset();
+        c.show_sidebar("maps");
+        let Some(UiOverlay::KeymapPicker(p)) = c.overlay() else {
+            panic!("missing picker")
+        };
+        assert_eq!(p.rows.len(), 5);
+        assert!(p.rows.iter().all(|r| !r.active));
+        let next = p.rows[0].label.clone();
+        c.overlay_pick(0);
+        assert_ne!(current, c.ws.keymap().preset());
+        assert_eq!(next, c.ws.keymap().preset().label());
+        c.open_theme_picker();
+        assert!(
+            matches!(c.overlay(),Some(UiOverlay::ThemePicker(p)) if p.rows.len()==c.themes.all().len())
+        );
     }
 
     #[test]

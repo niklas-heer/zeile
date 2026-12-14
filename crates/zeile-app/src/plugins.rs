@@ -251,7 +251,30 @@ impl Controller {
     /// The broker resolves paths and charges the listing budget before calling
     /// the provider. No dependency on a particular plugin name or state schema.
     pub(crate) fn plugin_snapshot(&self, name: &str) -> HostSnapshot {
-        let mut snap = self.snapshot();
+        // These views only need two small catalogs. Avoid collecting buffer,
+        // Git, plugin registry and workspace data just to open a picker.
+        let appearance = self.reads_appearance(name);
+        let appearance_only = appearance
+            && self
+                .plugins
+                .plugin(name)
+                .is_some_and(|p| p.capabilities.externs.len() == 1);
+        let mut snap = if appearance_only {
+            HostSnapshot::default()
+        } else {
+            self.snapshot()
+        };
+        if appearance {
+            crate::appearance::fill(
+                &mut snap,
+                &self.themes,
+                &self.theme_id,
+                self.ws.keymap().preset(),
+            );
+        }
+        if appearance_only {
+            return snap;
+        }
         self.fill_storage_snapshot(name, &mut snap);
         self.fill_syntax_snapshot(&mut snap);
         if !self.reads_directories(name) {
@@ -492,6 +515,17 @@ impl Controller {
             return;
         }
         if let Some(view) = self.render_view(name) {
+            if let Some(surface) = crate::appearance::design_surface(&view)
+                && let Some(opened) = self.present_design(surface, &view, Some(name))
+            {
+                if !opened {
+                    self.status(
+                        Severity::Warning,
+                        "Check the screen's choices and action IDs",
+                    );
+                }
+                return;
+            }
             if view.panel.layout == "picker" {
                 self.present_picker(name, &view);
                 return;

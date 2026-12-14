@@ -121,6 +121,18 @@ unit_enum!(
     ]
 );
 
+/// One available display choice for a Morrow tool.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AppearanceChoice {
+    pub id: String,
+    pub label: String,
+    pub detail: String,
+    pub active: bool,
+    pub light: bool,
+    pub custom: bool,
+}
+record_codec!(AppearanceChoice, "editor.AppearanceChoice", [0 => id, 1 => label, 2 => detail, 3 => active, 4 => light, 5 => custom]);
+
 /// Named plugin command (`editor.Action`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct Action {
@@ -1921,6 +1933,9 @@ impl Default for EditorConfig {
                 "forge_reviews".to_owned(),
                 "editing".to_owned(),
                 "buffers".to_owned(),
+                "zeile_start".to_owned(),
+                "zeile_themes".to_owned(),
+                "zeile_keymaps".to_owned(),
             ],
             keymap: "helix".to_owned(),
             custom_themes: Vec::new(),

@@ -135,9 +135,32 @@ fn pick(s: &mut UiState, hit: Option<Hit>) {
     if hit.node == TOGGLE_KEY {
         return;
     }
+    let node = match hit.target.as_str() {
+        "start" => s.host.start_page().and_then(|p| p.source_node(&hit.node)),
+        "theme_picker" => match s.host.overlay() {
+            Some(UiOverlay::ThemePicker(p)) => hit
+                .node
+                .strip_prefix("theme-row-")
+                .and_then(|i| p.rows.get(i.parse::<usize>().ok()?))
+                .map(|r| r.source_node.as_str()),
+            _ => None,
+        },
+        "keymap_picker" => match s.host.overlay() {
+            Some(UiOverlay::KeymapPicker(p)) => hit
+                .node
+                .strip_prefix("keymap-row-")
+                .and_then(|i| p.rows.get(i.parse::<usize>().ok()?))
+                .map(|r| r.source_node.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+    .filter(|n| !n.is_empty())
+    .map(str::to_owned)
+    .unwrap_or(hit.node);
     s.host.command(UiCommand::InspectElement {
         target: hit.target,
-        node: hit.node,
+        node,
     });
 }
 

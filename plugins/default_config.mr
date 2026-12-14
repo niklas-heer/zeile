@@ -66,6 +66,9 @@ test "defaults match the documented editor settings" {
         "forge_reviews",
         "editing",
         "buffers",
+        "zeile_start",
+        "zeile_themes",
+        "zeile_keymaps",
     ])
     assert_eq(c.keymap, "helix")
     assert(c.custom_themes.is_empty())
@@ -96,9 +99,14 @@ test "plugin bindings never clobber a built-in leader group" {
     }
 }
 
-test "every built-in plugin has a leader binding" {
+test "panels have leader bindings and screens keep the preset shortcuts" {
     let c = config()
+    // These three already have editor commands. Preserve each keymap's own bindings.
+    for key in ["space h s", "space t t", "space t k"] {
+        assert(!c.keybindings.contains_key(key))
+    }
     for name in c.plugins {
+        if ["zeile_start", "zeile_themes", "zeile_keymaps"].contains(name) { continue }
         let bindings = c.keybindings.values()
         assert(bindings.contains("plugin." + name) || bindings.contains("open_plugin_panel:" + name))
     }

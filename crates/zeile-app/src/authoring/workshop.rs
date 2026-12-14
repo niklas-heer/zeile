@@ -308,6 +308,16 @@ impl Controller {
                 else {
                     return;
                 };
+                if let Some(surface) = crate::appearance::design_surface(view) {
+                    let view = view.clone();
+                    if self.present_design(surface, &view, None) == Some(false) {
+                        self.status(
+                            Severity::Warning,
+                            "Check the screen's choices and action IDs",
+                        );
+                    }
+                    return;
+                }
                 if view.panel.layout == "picker" {
                     let view = view.clone();
                     self.try_draft_picker(key, &view);

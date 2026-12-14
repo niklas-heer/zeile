@@ -526,7 +526,10 @@ impl Controller {
 
     /// Draft code has no approval. Build its own input from the source it
     /// already has, never from the workspace, terminal, agents or disk.
-    fn preview_snapshot(&self) -> HostSnapshot {
+    fn preview_snapshot(
+        &self,
+        session: &zeile_plugin_host::authoring::PreviewSession,
+    ) -> HostSnapshot {
         let Some((id, _)) = self.plugin_draft() else {
             return HostSnapshot::default();
         };
@@ -536,6 +539,14 @@ impl Controller {
         let mut snap = HostSnapshot::new(std::sync::Arc::new(doc.text().clone()));
         snap.buffer_id = 1;
         snap.buffer_path = "draft.mr".into();
+        if session.capabilities().externs.contains("editor.appearance") {
+            crate::appearance::fill(
+                &mut snap,
+                crate::appearance::sample_themes(),
+                "zeile-dark",
+                zeile_core::KeymapPreset::Helix,
+            );
+        }
         snap.cursor_line = self.cursor_line(id) as i64;
         snap.buffer_revision = doc.revision().0 as i64;
         // A picker can preview its real rows without learning any filenames or
@@ -601,7 +612,7 @@ impl Controller {
                 Err(_) => note = Some("State reset: migrate failed on the previous state."),
             }
         }
-        let snap = self.preview_snapshot();
+        let snap = self.preview_snapshot(&session);
         let policy = self.plugins.policy();
         let mut render_error = session.render(&snap, policy).err();
         if render_error.is_some() && carried {
@@ -633,7 +644,7 @@ impl Controller {
             self.status(Severity::Info, "No plugin preview is running");
             return;
         };
-        let snap = self.preview_snapshot();
+        let snap = self.preview_snapshot(&preview.session);
         let policy = self.plugins.policy();
         step(&mut preview, &snap, policy);
         preview.render_error = preview.session.render(&snap, policy).err();

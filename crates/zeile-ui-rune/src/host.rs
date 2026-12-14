@@ -391,6 +391,7 @@ pub enum UiCommand {
     },
     /// Choose the overlay row at `index`.
     OverlayPick(usize),
+    FilterThemes(ThemeFilter),
     OverlayClose,
     /// Approve or deny a pending plugin.
     CapabilityDecision {
@@ -502,6 +503,7 @@ pub enum UiCommand {
         node: String,
     },
     CloseStartPage,
+    PreviewStartAction(String),
     /// An action in the Git Workbench.
     Git(GitWorkbenchCmd),
     /// An action in the Config Studio.
@@ -738,6 +740,9 @@ impl ViewPrefs {
 /// The start page: a first-run and empty-window home.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StartPage {
+    pub palettes: std::collections::BTreeMap<String, ThemePalette>,
+    pub design: Option<UiDocument>,
+    pub sandbox: bool,
     /// Recent projects, newest first.
     pub recent: Vec<RecentProject>,
     /// Preset id of the active keymap home (`helix`, `neovim`, `emacs`, `doom`).
@@ -908,9 +913,39 @@ pub struct EnvironmentImportOverlay {
     pub preview: Option<Box<EnvironmentPreview>>,
 }
 
+/// Which themes the theme sheet lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeFilter {
+    #[default]
+    All,
+    Dark,
+    Light,
+}
+
+impl ThemePickerOverlay {
+    /// Keep gesture indices stable while filtering. Keyboard navigation,
+    /// live previews and clicks must all agree on the visible rows.
+    pub fn visible(&self, index: usize) -> bool {
+        self.rows.get(index).is_some_and(|row| match self.filter {
+            ThemeFilter::All => true,
+            ThemeFilter::Light => row.is_light,
+            ThemeFilter::Dark => !row.is_light,
+        })
+    }
+
+    pub fn set_filter(&mut self, filter: ThemeFilter) {
+        self.filter = filter;
+        if !self.visible(self.selected) {
+            self.selected = (0..self.rows.len()).find(|&i| self.visible(i)).unwrap_or(0);
+        }
+    }
+}
+
 /// The live theme picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThemePickerOverlay {
+    pub filter: ThemeFilter,
+    pub sandbox: bool,
     pub query: String,
     pub rows: Vec<ThemeRow>,
     pub selected: usize,
@@ -921,6 +956,8 @@ pub struct ThemePickerOverlay {
 /// One theme in the picker.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ThemeRow {
+    pub source_node: String,
+    pub palette: Option<ThemePalette>,
     pub id: String,
     pub name: String,
     /// Family tag, e.g. `Catppuccin` or `Custom`.
@@ -938,6 +975,7 @@ pub struct ThemeRow {
 /// The keymap home picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeymapPickerOverlay {
+    pub sandbox: bool,
     pub rows: Vec<KeymapRow>,
     pub selected: usize,
 }
@@ -945,6 +983,7 @@ pub struct KeymapPickerOverlay {
 /// One keymap home.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeymapRow {
+    pub source_node: String,
     /// `Helix`, `Neovim`, `Emacs`, `Doom Emacs`.
     pub label: String,
     /// `HELIX`, `NVIM`, `EMACS`, `DOOM`.

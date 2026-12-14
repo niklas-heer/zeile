@@ -237,6 +237,7 @@ enum OverlayData {
     Themes {
         ids: Vec<String>,
         original: String,
+        choices: Vec<ThemeRow>,
     },
     /// Keymap homes by row.
     Keymaps(Vec<KeymapPreset>),
@@ -263,6 +264,7 @@ pub struct OverlayState {
     preview_request: Option<RequestId>,
     /// Search opened by typing `#` in the palette: Backspace on an empty query returns.
     from_palette: bool,
+    design_owner: Option<(String, String)>,
 }
 
 impl OverlayState {
@@ -275,6 +277,7 @@ impl OverlayState {
             preview_key: None,
             preview_request: None,
             from_palette: false,
+            design_owner: None,
         }
     }
 
@@ -344,6 +347,14 @@ impl OverlayState {
         )
     }
 
+    fn sandbox(&self) -> bool {
+        match &self.ui {
+            UiOverlay::ThemePicker(p) => p.sandbox,
+            UiOverlay::KeymapPicker(p) => p.sandbox,
+            _ => false,
+        }
+    }
+
     fn is_palette(&self) -> bool {
         matches!(self.data, OverlayData::Palette { .. })
     }
@@ -406,7 +417,16 @@ impl OverlayState {
             UiOverlay::Picker(p) => p.selected = index,
             UiOverlay::Search(s) => s.selected = index,
             UiOverlay::Completion(c) => c.selected = index,
-            UiOverlay::ThemePicker(p) => p.selected = index,
+            UiOverlay::ThemePicker(p) => {
+                let next = if index < p.selected {
+                    (0..=index).rev().find(|&i| p.visible(i))
+                } else {
+                    (index..p.rows.len()).find(|&i| p.visible(i))
+                };
+                if let Some(i) = next {
+                    p.selected = i;
+                }
+            }
             UiOverlay::KeymapPicker(p) => p.selected = index,
             UiOverlay::EnvironmentChooser(p) => p.selected = index,
             UiOverlay::Hover(_) | UiOverlay::Prompt(_) | UiOverlay::EnvironmentImport(_) => {}
@@ -668,9 +688,55 @@ impl Controller {
         if self.open_replacement(crate::replacements::Surface::ThemePicker) {
             return;
         }
+        let rows = self
+            .builtin_design(Surface::ThemePicker)
+            .filter(|_| self.themes.all().len() <= 256)
+            .and_then(|v| self.appearance_rows(Surface::ThemePicker, &v, false));
+        self.show_theme_choices(rows, false);
+    }
+
+    pub(crate) fn show_theme_choices(
+        &mut self,
+        design: Option<Vec<zeile_protocol::UiNode>>,
+        sandbox: bool,
+    ) {
+        self.revert_theme_preview();
         let original = self.theme_id.clone();
+        // Keep the result of one view call while the user types or previews.
+        let catalog = if sandbox {
+            crate::appearance::sample_themes()
+        } else {
+            &self.themes
+        };
+        let row = |p: &zeile_display::ThemePalette| ThemeRow {
+            source_node: String::new(),
+            palette: Some(zeile_ui_rune::ThemePalette::from_display_palette(p)),
+            id: p.id.clone(),
+            name: p.name.clone(),
+            family: p.family.clone(),
+            is_light: p.is_light,
+            is_custom: catalog.is_custom(&p.id),
+            active: p.id == original,
+            swatches: p.swatches().map(swatch_hex),
+            matched: Vec::new(),
+        };
+        let choices = match design {
+            None => catalog.all().iter().map(row).collect(),
+            Some(nodes) => nodes
+                .into_iter()
+                .filter_map(|n| {
+                    let mut r = row(catalog.get(&n.action?.text_arg)?);
+                    r.source_node = n.id;
+                    r.name = n.text;
+                    r.family = n.detail;
+                    Some(r)
+                })
+                .collect(),
+        };
         let state = OverlayState::new(
             UiOverlay::ThemePicker(ThemePickerOverlay {
+                filter: Default::default(),
+                sandbox,
                 query: String::new(),
                 rows: Vec::new(),
                 selected: 0,
@@ -679,6 +745,7 @@ impl Controller {
             OverlayData::Themes {
                 ids: Vec::new(),
                 original: original.clone(),
+                choices,
             },
         );
         self.set_overlay(state);
@@ -697,14 +764,37 @@ impl Controller {
         if self.open_replacement(crate::replacements::Surface::KeymapPicker) {
             return;
         }
+        let rows = self
+            .builtin_design(Surface::KeymapPicker)
+            .and_then(|v| self.appearance_rows(Surface::KeymapPicker, &v, false));
+        self.show_keymap_choices(rows, false);
+    }
+
+    pub(crate) fn show_keymap_choices(
+        &mut self,
+        design: Option<Vec<zeile_protocol::UiNode>>,
+        sandbox: bool,
+    ) {
         let active = self.ws.keymap().preset();
-        let presets = KeymapPreset::all().to_vec();
+        let presets = match &design {
+            Some(nodes) => nodes
+                .iter()
+                .filter_map(|n| KeymapPreset::parse(&n.action.as_ref()?.text_arg))
+                .collect(),
+            None => KeymapPreset::all().to_vec(),
+        };
         let rows = presets
             .iter()
-            .map(|p| KeymapRow {
-                label: p.label().to_owned(),
+            .enumerate()
+            .map(|(i, p)| KeymapRow {
+                source_node: design.as_ref().map(|d| d[i].id.clone()).unwrap_or_default(),
+                label: design
+                    .as_ref()
+                    .map_or_else(|| p.label().to_owned(), |d| d[i].text.clone()),
                 badge: p.badge().to_owned(),
-                description: p.description().to_owned(),
+                description: design
+                    .as_ref()
+                    .map_or_else(|| p.description().to_owned(), |d| d[i].detail.clone()),
                 chords: signature_chords(*p)
                     .iter()
                     .map(|c| (*c).to_owned())
@@ -713,10 +803,15 @@ impl Controller {
             })
             .collect();
         let selected = presets.iter().position(|p| *p == active).unwrap_or(0);
-        self.set_overlay(OverlayState::new(
-            UiOverlay::KeymapPicker(KeymapPickerOverlay { rows, selected }),
+        let state = OverlayState::new(
+            UiOverlay::KeymapPicker(KeymapPickerOverlay {
+                rows,
+                selected,
+                sandbox,
+            }),
             OverlayData::Keymaps(presets),
-        ));
+        );
+        self.set_overlay(state);
     }
 
     /// Closes the overlay; a theme picker restores the theme it opened with.
@@ -754,16 +849,36 @@ impl Controller {
         }
     }
 
+    pub(crate) fn pin_appearance_picker(&mut self, name: &str) {
+        if let Some(state) = self.overlay.as_mut()
+            && let Some(p) = self.plugins.plugin(name)
+        {
+            state.design_owner = Some((name.to_owned(), p.sha256.clone()));
+        }
+    }
+
+    pub(crate) fn filter_themes(&mut self, filter: zeile_ui_rune::ThemeFilter) {
+        if let Some(UiOverlay::ThemePicker(p)) = self.overlay.as_mut().map(|state| &mut state.ui) {
+            p.set_filter(filter);
+            self.preview_selected_theme();
+            self.bump();
+        }
+    }
+
     /// Paints the theme under the theme picker's selection.
     fn preview_selected_theme(&mut self) {
         let Some(state) = self.overlay.as_ref() else {
             return;
         };
-        let OverlayData::Themes { ids, original } = &state.data else {
+        if state.sandbox() {
+            return;
+        }
+        let OverlayData::Themes { ids, original, .. } = &state.data else {
             return;
         };
         let id = ids
             .get(state.selected())
+            .filter(|_| matches!(&state.ui, UiOverlay::ThemePicker(p) if p.visible(p.selected)))
             .cloned()
             .unwrap_or_else(|| original.clone());
         self.set_theme(&id);
@@ -1098,11 +1213,10 @@ impl Controller {
                     s.set_status("searching…".into());
                 }
             }
-            OverlayData::Themes { original, .. } => {
-                let original = original.clone();
+            OverlayData::Themes { choices, .. } => {
                 let mut scored: Vec<(i64, usize, Ranges)> = Vec::new();
-                for (i, p) in self.themes.all().iter().enumerate() {
-                    let custom = self.themes.is_custom(&p.id);
+                for (i, p) in choices.iter().enumerate() {
+                    let custom = p.is_custom;
                     let tags = format!(
                         "{} {} {} {}",
                         p.id,
@@ -1119,37 +1233,32 @@ impl Controller {
                 if !query.trim().is_empty() {
                     scored.sort_by_key(|(s, i, _)| (-s, *i));
                 }
-                let all = self.themes.all();
                 let rows: Vec<ThemeRow> = scored
-                    .iter()
-                    .map(|(_, i, ranges)| {
-                        let p = &all[*i];
-                        ThemeRow {
-                            id: p.id.clone(),
-                            name: p.name.clone(),
-                            family: p.family.clone(),
-                            is_light: p.is_light,
-                            is_custom: self.themes.is_custom(&p.id),
-                            active: p.id == original,
-                            swatches: p.swatches().map(swatch_hex),
-                            matched: ranges.clone(),
-                        }
+                    .into_iter()
+                    .map(|(_, i, matched)| ThemeRow {
+                        matched,
+                        ..choices[i].clone()
                     })
                     .collect();
-                let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
-                let customs = all.iter().filter(|p| self.themes.is_custom(&p.id)).count();
-                let status = if customs > 0 {
-                    format!("{} of {} themes · {customs} custom", rows.len(), all.len())
-                } else {
-                    format!("{} of {} themes", rows.len(), all.len())
-                };
+                let ids = rows.iter().map(|r| r.id.clone()).collect();
+                let customs = choices.iter().filter(|p| p.is_custom).count();
+                let mut status = format!("{} of {} themes", rows.len(), choices.len());
+                if customs > 0 {
+                    status.push_str(&format!(" · {customs} custom"));
+                }
+                if state.sandbox() {
+                    status.push_str(" · Sandbox");
+                }
                 if let Some(state) = self.overlay.as_mut() {
                     if let UiOverlay::ThemePicker(p) = &mut state.ui {
                         p.rows = rows;
                         p.selected = 0;
+                        p.set_filter(p.filter);
                         p.status = status;
                     }
-                    state.data = OverlayData::Themes { ids, original };
+                    if let OverlayData::Themes { ids: current, .. } = &mut state.data {
+                        *current = ids;
+                    }
                 }
             }
             OverlayData::ToolPicker { choices, .. } => {
@@ -1928,6 +2037,27 @@ impl Controller {
         let Some(state) = self.overlay.take() else {
             return;
         };
+        if let Some((name, hash)) = &state.design_owner
+            && !self
+                .plugins
+                .plugin(name)
+                .is_some_and(|p| p.is_runnable() && p.sha256 == *hash)
+        {
+            if let OverlayData::Themes { original, .. } = &state.data {
+                self.set_theme(original);
+            }
+            self.status(Severity::Warning, "Plugin changed. Open the picker again.");
+            self.bump();
+            return;
+        }
+        if state.sandbox() {
+            self.status(
+                Severity::Info,
+                "Sandbox · selection left your settings unchanged",
+            );
+            self.bump();
+            return;
+        }
         match state.data {
             OverlayData::Palette { entries, .. } => match entries.get(index) {
                 Some(PaletteEntry::File(path)) => {
@@ -2033,7 +2163,10 @@ impl Controller {
                 self.overlay = Some(state);
                 self.submit_prompt();
             }
-            OverlayData::Themes { ids, original } => match ids.get(index) {
+            OverlayData::Themes { ids, original, .. } => match ids
+                .get(index)
+                .filter(|_| matches!(&state.ui, UiOverlay::ThemePicker(p) if p.visible(index)))
+            {
                 // Picked from the Config Studio, the theme is a setting: it goes into
                 // `config.mr` and the studio stays open underneath.
                 Some(id) if self.config_studio.view.is_some() && self.set_theme(id) => {

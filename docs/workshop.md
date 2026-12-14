@@ -23,6 +23,45 @@ Press `Ctrl+Shift+I` on Linux or `Cmd+Shift+I` on macOS, then click a control. [
 
 A native screen can offer a starter for its replacement. Inspect the tabs, breadcrumb, toolbar or status line to [edit a working replacement](chrome.md). Choose **Try in place** to test a button on the bar. Right-click it to return to its source. Permission prompts and recovery controls stay with Zeile.
 
+## Change the Start Page and pickers
+
+In the development build, inspect one of these screens to open the Morrow source that made it. The shortcuts below use Helix.
+
+| Screen | Shortcut | Try this edit |
+| --- | --- | --- |
+| [Start Page](../plugins/zeile_start.mr) | `Space h s` | Change `HEADLINE`. Move the `open` shortcut to the first position in `welcome()` to make Open File the primary button. |
+| [Theme picker](../plugins/zeile_themes.mr) | `Space t t` | Set `DARK_ONLY` to `true`. |
+| [Keymap picker](../plugins/zeile_keymaps.mr) | `Space t k` | Set `HIDE_ACTIVE` to `true`. |
+
+For example, open the theme picker and press `Ctrl+Shift+I` or `Cmd+Shift+I` on macOS. Click a theme. Edit `DARK_ONLY` and choose **Try picker**. Search for `mocha`. The sandbox shows the built-in choices with Zeile Dark and Helix active. It keeps your theme, keymap and recent projects private. Picking a row leaves your settings alone. Use **Try Start Page** for the home screen.
+
+Choose **Install a copy** and name it `night_only`. Review its permission to read workspace information. Under **Customize tools**, choose **Theme picker** and select `night_only`. Press `Space t t` again. You can now preview dark themes with the arrow keys, apply one with Enter or cancel with Escape. Reopen the picker after editing its source.
+
+If you maintain `config.mr` by hand, add `night_only` to your plugin list and set the `theme_picker` replacement. This example keeps all default plugins.
+
+```morrow
+import editor
+
+pub pure fn config() -> editor.EditorConfig {
+    let mut plugins = editor.EditorConfig().plugins
+    plugins.push("night_only")
+    editor.EditorConfig(
+        plugins: plugins,
+        replacements: ["theme_picker": "night_only"],
+    )
+}
+```
+
+To share the result, [export your environment](environments.md) with `zeile env export night-only`. Review the files in the export before sharing. Your approvals stay local.
+
+### How these screens work
+
+`editor.appearance("theme")` returns up to 256 themes. `editor.appearance("keymap")` returns the keymap presets. Each `AppearanceChoice` has a stable `id`, a `label`, a `detail` and three flags called `active`, `light` and `custom`. Unknown catalogs return an empty list.
+
+- Set `PluginView.mode_name` to `"zeile.theme_picker"` or `"zeile.keymap_picker"`. Return a `picker` panel with one `ListItem` root per choice. Set its action name to `"theme"` or `"keymap"` and its `text_arg` to the choice ID. The list needs at least one row and each ID may appear once.
+- Use `"zeile.start"` with a `canvas` panel. Order or omit the `welcome` header and the `keymaps`, `themes` and `recent` sections. The first button in `welcome` gets the accent color. Available button actions are `workshop`, `tour`, `open`, `note`, `environments`, `themes`, `keymaps` and `buffers`. Leave `recent` empty so Zeile can fill it locally.
+- Zeile asks for the rows once when the screen opens. It handles search, keyboard navigation and gestures. These screen actions never run arbitrary commands or call the plugin’s `update`. A missing plugin or invalid replacement falls back to the original screen. Choose **Use default** to restore it.
+
 ## Test an idea before installing
 
 Open the Inspector’s **Morrow** tab and expand **Evaluate, inspect state & rewind**.
@@ -45,4 +84,4 @@ pub pure fn filter_insert(text: String) -> String {
 }
 ```
 
-The filter receives printable Insert-mode input and committed input-method text. Shortcuts, prompts and paste keep their ordinary behavior. A filter cannot call the host. It gets 50,000 fuel per call and must return nonempty text without control characters, up to eight times the input size and at most 4 KiB. If it fails, Zeile inserts the original text and stops filtering.
+The filter receives printable Insert-mode input and committed input-method text. Shortcuts, prompts and paste keep their ordinary behavior. A filter cannot call the host. Each call gets 50,000 fuel. Return nonempty text without control characters. Keep the result within eight times the input size and at most 4 KiB. If it fails, Zeile inserts the original text and stops filtering.

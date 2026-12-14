@@ -101,6 +101,7 @@ impl Controller {
             && view.panel.nodes.len() <= MAX_UI_NODES - 4
         {
             let label = match view.panel.layout.as_str() {
+                "canvas" if view.mode_name == "zeile.start" => "Try Start Page",
                 "picker" => "Try picker",
                 "canvas" => "Try canvas",
                 _ => "Try panel",

@@ -6,6 +6,7 @@ use rune::tok::TextStyle;
 use rune::{Align, Color, Cx, El, ScrollSpec, Side, Span, Transition, col, el, row, text};
 
 use crate::chrome::{keycap, keycaps};
+use crate::host::ThemeFilter;
 use crate::host::{
     CapabilityPrompt, CompletionOverlay, EnvironmentChooserOverlay, EnvironmentImportOverlay,
     EnvironmentPreview, HoverCard, KeymapPickerOverlay, PalettePreview, PickerKind, PickerOverlay,
@@ -15,7 +16,7 @@ use crate::icons;
 use crate::metrics::{PREVIEW_MIN_WINDOW_W, STATUS_H, THEME_SHEET_W};
 use crate::motion;
 use crate::pane::caret_key;
-use crate::state::{ThemeFilter, UiState};
+use crate::state::UiState;
 use crate::theme::{Theme, ThemePalette, lin};
 
 /// Rows shown at once in a list overlay.
@@ -541,21 +542,12 @@ fn swatch(t: &Theme, color: u32, size: f32) -> El {
         .border(1.0, t.text.alpha(0.18))
 }
 
-/// Theme rows shown at once in the sheet (each carries a code preview).
-const THEME_ROWS: usize = 7;
-
 /// The theme picker: a sheet on the right with no scrim, so the editor behind it shows each
 /// theme live. Light / Dark / All pills filter it; themes group by family, and every row
 /// previews three lines of code on the theme's own background.
-fn theme_picker(s: &UiState, t: &Theme, p: &ThemePickerOverlay) -> El {
-    let filter = s.theme_filter;
-    let shown: Vec<usize> = (0..p.rows.len())
-        .filter(|&i| match filter {
-            ThemeFilter::All => true,
-            ThemeFilter::Light => p.rows[i].is_light,
-            ThemeFilter::Dark => !p.rows[i].is_light,
-        })
-        .collect();
+fn theme_picker(t: &Theme, p: &ThemePickerOverlay, height: f32) -> El {
+    let filter = p.filter;
+    let shown: Vec<usize> = (0..p.rows.len()).filter(|&i| p.visible(i)).collect();
     let selected_pos = shown.iter().position(|&i| i == p.selected).unwrap_or(0);
     let pill = |key: &str, label: &str, f: ThemeFilter| {
         let on = filter == f;
@@ -568,7 +560,7 @@ fn theme_picker(s: &UiState, t: &Theme, p: &ThemePickerOverlay) -> El {
                 .fill(if on { t.raised } else { Color::TRANSPARENT })
                 .border(1.0, if on { t.hairline_strong } else { t.hairline })
                 .hover_fill(t.raised)
-                .on_press(move |s: &mut UiState| s.theme_filter = f)
+                .on_press(move |s: &mut UiState| s.host.command(UiCommand::FilterThemes(f)))
                 .child(
                     text(label.to_owned())
                         .font(TextStyle::new(11.0, 600.0))
@@ -625,19 +617,38 @@ fn theme_picker(s: &UiState, t: &Theme, p: &ThemePickerOverlay) -> El {
                 .py(10.0),
         );
     }
-    let mut family = "";
-    for pos in window_of(shown.len(), selected_pos, THEME_ROWS) {
-        let i = shown[pos];
-        let r = &p.rows[i];
-        let fam = if r.is_custom {
+    // Reserve room for the header, search, filters and keyboard hints.
+    // Count family headings too so the last preview stays on screen.
+    let family_of = |i: usize| {
+        let r = &p.rows[shown[i]];
+        if r.is_custom {
             "Custom"
         } else {
             r.family.as_str()
-        };
+        }
+    };
+    let mut count = shown.len().min(7);
+    while count > 1 {
+        let window = window_of(shown.len(), selected_pos, count);
+        let headings = window
+            .clone()
+            .filter(|&i| i == window.start || family_of(i) != family_of(i - 1))
+            .count();
+        if 152. + 102. * count as f32 + 26. * headings as f32 <= height {
+            break;
+        }
+        count -= 1;
+    }
+    let mut family = "";
+    for pos in window_of(shown.len(), selected_pos, count) {
+        let i = shown[pos];
+        let r = &p.rows[i];
+        let fam = family_of(pos);
         if fam != family {
             family = fam;
             sheet = sheet.child(
                 text(fam.to_owned())
+                    .truncate()
                     .font(TextStyle::new(10.5, 650.0))
                     .color(t.dim)
                     .pt(4.0),
@@ -646,10 +657,14 @@ fn theme_picker(s: &UiState, t: &Theme, p: &ThemePickerOverlay) -> El {
         sheet = sheet.child(theme_row(t, r, i, i == p.selected));
     }
     sheet = sheet.child(
-        text("↑↓ live preview · ⏎ apply · esc revert")
-            .font(TextStyle::new(10.5, 450.0))
-            .color(t.dim)
-            .pt(4.0),
+        text(if p.sandbox {
+            "Sandbox · esc return to draft"
+        } else {
+            "↑↓ live preview · ⏎ apply · esc revert"
+        })
+        .font(TextStyle::new(10.5, 450.0))
+        .color(t.dim)
+        .pt(4.0),
     );
     motion::sheet_in(
         row()
@@ -663,7 +678,7 @@ fn theme_picker(s: &UiState, t: &Theme, p: &ThemePickerOverlay) -> El {
 }
 
 fn theme_row(t: &Theme, r: &ThemeRow, i: usize, sel: bool) -> El {
-    let own = Theme::from_palette(&ThemePalette::named(&r.id));
+    let own = Theme::from_palette(&r.palette.unwrap_or_else(|| ThemePalette::named(&r.id)));
     let code = |parts: &[(&str, Color)]| {
         let mut line = row().gap(0.0);
         for (s, c) in parts {
@@ -747,14 +762,22 @@ fn keymap_picker(t: &Theme, p: &KeymapPickerOverlay) -> El {
             .center_y()
             .pb(4.0)
             .child(
-                text("Keymap home")
-                    .font(TextStyle::new(13.5, 650.0))
-                    .color(t.text),
+                text(if p.sandbox {
+                    "Keymap home · Sandbox"
+                } else {
+                    "Keymap home"
+                })
+                .font(TextStyle::new(13.5, 650.0))
+                .color(t.text),
             )
             .child(
-                text("↑↓ select · ⏎ switch · esc close")
-                    .font(TextStyle::new(11.0, 400.0))
-                    .color(t.dim),
+                text(if p.sandbox {
+                    "↑↓ select · esc return to draft"
+                } else {
+                    "↑↓ select · ⏎ switch · esc close"
+                })
+                .font(TextStyle::new(11.0, 400.0))
+                .color(t.dim),
             ),
     );
     for (i, r) in p.rows.iter().enumerate() {
@@ -836,7 +859,7 @@ pub(crate) fn render_overlay(
         UiOverlay::Hover(h) => hover(s, t, h, cx),
         UiOverlay::Completion(c) => completion(s, t, c, cx),
         UiOverlay::Prompt(p) => prompt(t, p),
-        UiOverlay::ThemePicker(p) => theme_picker(s, t, p),
+        UiOverlay::ThemePicker(p) => theme_picker(t, p, cx.window_size().1),
         UiOverlay::KeymapPicker(p) => keymap_picker(t, p),
         UiOverlay::EnvironmentChooser(p) => environment_chooser(t, p, cx.window_size().0),
         UiOverlay::EnvironmentImport(p) => environment_import(t, p, cx.window_size().0),

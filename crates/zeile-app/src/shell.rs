@@ -444,11 +444,65 @@ impl Controller {
             recent: self.recent_projects(),
             keymap: self.ws.keymap().preset().id().to_owned(),
             theme: self.theme_id.clone(),
+            ..Default::default()
         }
+    }
+
+    pub(crate) fn show_start_design(
+        &mut self,
+        view: &zeile_protocol::PluginView,
+        sandbox: bool,
+    ) -> bool {
+        if !StartPage::accepts(&view.panel) {
+            return false;
+        }
+        let mut page = if sandbox {
+            StartPage {
+                sandbox: true,
+                keymap: "helix".into(),
+                theme: "zeile-dark".into(),
+                ..Default::default()
+            }
+        } else {
+            self.start_page_model()
+        };
+        let catalog = if sandbox {
+            crate::appearance::sample_themes()
+        } else {
+            &self.themes
+        };
+        for section in view
+            .panel
+            .roots
+            .iter()
+            .filter_map(|&i| view.panel.nodes.get(i))
+            .filter(|section| section.id == "themes")
+        {
+            for &i in &section.children {
+                let Some(action) = &view.panel.nodes[i].action else {
+                    return false;
+                };
+                let Some(p) = catalog.all().iter().find(|p| p.id == action.text_arg) else {
+                    return false;
+                };
+                page.palettes.insert(
+                    p.id.clone(),
+                    zeile_ui_rune::ThemePalette::from_display_palette(p),
+                );
+            }
+        }
+        page.design = Some(view.panel.clone());
+        self.show_start_page(page);
+        true
     }
 
     pub(crate) fn open_start_page(&mut self) {
         if self.open_replacement(crate::replacements::Surface::StartPage) {
+            return;
+        }
+        if let Some(view) = self.builtin_design(crate::replacements::Surface::StartPage)
+            && self.show_start_design(&view, false)
+        {
             return;
         }
         let page = self.start_page_model();
@@ -521,7 +575,7 @@ impl Controller {
         let Some(page) = self.start.as_mut() else {
             return;
         };
-        if page.keymap == keymap && page.theme == self.theme_id {
+        if page.sandbox || (page.keymap == keymap && page.theme == self.theme_id) {
             return;
         }
         page.keymap = keymap.to_owned();

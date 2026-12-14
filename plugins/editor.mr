@@ -397,6 +397,8 @@ pub record LanguageTools {
 /// buffer-local key bindings.
 pub record PluginView {
     title: String = "",
+    /// Reserved screen designs: zeile.start, zeile.theme_picker, zeile.keymap_picker.
+    /// These use validated choices in the matching screen. See docs/workshop.md.
     mode_name: String = "",
     lines: List<GenLine> = [],
     panel: UiDocument = UiDocument(),
@@ -974,6 +976,9 @@ pub record EditorConfig {
         "forge_reviews",
         "editing",
         "buffers",
+        "zeile_start",
+        "zeile_themes",
+        "zeile_keymaps",
     ],
     keymap: String = "helix",
     custom_themes: List<ThemeDef> = [],
@@ -1472,6 +1477,21 @@ pub record SyntaxQueryResult {
 /// a refused query answers its status and reason. Use `editor.syntax` instead of calling
 /// this directly.
 pub extern fn syntax_query(query_json: String) -> String
+
+/// A display choice, with a stable id for the editor to resolve on selection.
+/// Theme detail is the family. Keymap detail describes its editing style.
+pub record AppearanceChoice {
+    id: String,
+    label: String,
+    detail: String = "",
+    active: Bool = false,
+    light: Bool = false,
+    custom: Bool = false,
+}
+
+/// "theme" or "keymap". Unknown lists are empty. This only reads metadata.
+/// The Inspector supplies a sample without private themes or preferences.
+pub extern fn appearance(kind: String) -> List<AppearanceChoice>
 
 
 // ---------------------------------------------------------------------------------------

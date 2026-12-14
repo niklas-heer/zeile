@@ -1,0 +1,96 @@
+import editor
+
+pub pure fn init() -> editor.StateEnvelope ensures result.version == 1 {
+    editor.StateEnvelope()
+}
+
+// Only an explicit pick in the matching screen can activate a native choice.
+pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope
+    ensures result.version == 1
+{
+    state
+}
+
+// Reorder sections in view, change the text or pick a different first action.
+const HEADLINE = "Change the editor itself in one line."
+const FAVORITES: List<String> = ["zeile-dark", "zeile-light", "tokyo-night"]
+
+pure fn shortcut(id: String, label: String, icon: String, hint: String) -> editor.Component {
+    editor.leaf(editor.UiNode(id: id, kind: editor.NodeKind::Button, text: label,
+        icon: icon, detail: hint, action: Some(editor.Action(name: id))))
+}
+
+pure fn welcome() -> editor.Component {
+    editor.group(editor.UiNode(id: "welcome", kind: editor.NodeKind::Header,
+        text: HEADLINE,
+        detail: "Show only unsaved files in the buffer switcher. Try it on four sample files, then keep your version if you like."), [
+        shortcut("workshop", "Make Zeile yours", "sparkles", "Edit a copy of the Morrow buffer switcher and try it on sample files."),
+        shortcut("tour", "Live Notes", "book-open", "Edit a Rust function and watch it update in a Markdown note. Both files stay in memory."),
+        shortcut("open", "Open File", "file", "Open a file from this workspace"),
+        shortcut("note", "New Note", "file-plus", "Create a new Markdown note"),
+        shortcut("environments", "Environments", "layers", "Preview and launch an isolated environment"),
+    ])
+}
+
+pure fn choice(kind: String, item: editor.AppearanceChoice) -> editor.Component {
+    // The full descriptions live in the picker. Keep each card to one line.
+    let hint = if kind == "keymap" {
+        match item.id {
+            "helix" => "Select first, then act",
+            "neovim" => "Verb-first Vim motions",
+            "doom" => "Vim with a Space leader",
+            "emacs" => "Chords like C-x C-f",
+            "vscode" => "Quick Open · Ctrl/Cmd+P",
+            "zed" => "Terminal · Ctrl/Cmd+J",
+            _ => item.detail,
+        }
+    } else { item.detail }
+    editor.leaf(editor.UiNode(id: kind + "." + item.id, kind: editor.NodeKind::ListItem,
+        text: item.label, detail: hint, active: item.active,
+        action: Some(editor.Action(name: kind, text_arg: item.id))))
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.appearance]
+    ensures !result.title.is_empty()
+{
+    let mut homes: List<editor.Component> = []
+    let keys = editor.appearance("keymap")
+    for id in ["helix", "neovim", "doom", "emacs", "vscode", "zed"] {
+        for item in keys {
+            if item.id == id { homes.push(choice("keymap", item)) }
+        }
+    }
+    let available = editor.appearance("theme")
+    let mut colors: List<editor.Component> = []
+    for id in FAVORITES {
+        for item in available {
+            if item.id == id { colors.push(choice("theme", item)) }
+        }
+    }
+    editor.PluginView(title: "Start Page", mode_name: "zeile.start",
+        lines: [editor.GenLine(text: HEADLINE)],
+        panel: editor.panel("canvas", [
+            welcome(),
+            editor.group(editor.UiNode(id: "keymaps", kind: editor.NodeKind::Section,
+                text: "Keymap", detail: "Switch anytime"), homes),
+            editor.group(editor.UiNode(id: "themes", kind: editor.NodeKind::Section,
+                text: "Theme", detail: "Live preview"), colors),
+            editor.section("recent", "Recent projects", []),
+        ]))
+}
+
+test "a page without installed choices still opens" {
+    mock editor.appearance = |kind| []
+    let p = view(init()).panel
+    assert_eq(p.layout, "canvas")
+    assert(!p.roots.is_empty())
+}
+
+test "only favorites appear in the theme section" {
+    mock editor.appearance = |kind| {
+        if kind == "theme" { [editor.AppearanceChoice(id: "example", label: "Example")] } else { [] }
+    }
+    for n in view(init()).panel.nodes {
+        if n.id == "themes" { assert_eq(n.children.is_empty(), !FAVORITES.contains("example")) }
+    }
+}

@@ -868,7 +868,13 @@ fn start(c: &mut Controller) {
         when: when.to_owned(),
     })
     .to_vec();
+    let design = c
+        .builtin_design(crate::replacements::Surface::StartPage)
+        .map(|v| v.panel);
     c.show_start_page(StartPage {
+        palettes: Default::default(),
+        sandbox: false,
+        design,
         recent,
         keymap: c.ws.keymap().preset().id().to_owned(),
         theme: c.theme_id.clone(),

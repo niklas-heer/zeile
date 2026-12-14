@@ -55,7 +55,7 @@ count = len(list((package / "examples").glob("*/zeile-plugin.toml")))
 assert count >= 10 and json.loads((root / "catalog.json").read_text())["count"] == count
 assert len(list((root / "bundles").glob("*.zeile-bundle.json"))) == count
 reports = [json.loads(p.read_text()) for p in (root / "reports").glob("*.json")]
-assert len(reports) >= 14 + count
+assert len(reports) >= 17 + count
 assert all(r["ok"] and not r["tests_failed"] for r in reports)
 print(count, "examples packed,", sum(r["tests_passed"] for r in reports), "Morrow tests passed")
 PY

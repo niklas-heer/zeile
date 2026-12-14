@@ -41,6 +41,8 @@ Reuse functions through [shared modules](modules.md). To find examples in a chec
 
 [![The Pulse demo shows seven clickable days for each habit](../site/public/assets/v010/pulse.webp)](../examples/pulse/)
 
+The development build also lets you [edit the Start Page and the theme and keymap pickers](workshop.md#change-the-start-page-and-pickers). Their Morrow files choose the labels, order and available actions.
+
 ## Make the buffer switcher yours
 
 Press `Space b` to see the open files. The [buffer switcher](../plugins/buffers.mr) puts the previous file first. You can change that behavior or build a picker of your own.

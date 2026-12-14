@@ -54,8 +54,8 @@ pub use host::{
     GitWorkbenchView, HoverCard, KeymapPickerOverlay, KeymapRow, LaunchSpec, PalettePreview,
     PickerKind, PickerOverlay, PickerRow, PreviewLine, PromptOverlay, QuitConfirm, RecentProject,
     SearchOverlay, SearchRow, SettingsCategoryTab, SettingsCmd, SettingsView, SidebarPanel,
-    StartPage, SurfaceItem, ThemePickerOverlay, ThemeRow, UiCommand, UiOverlay, UiWaker, ViewPrefs,
-    VmTelemetry,
+    StartPage, SurfaceItem, ThemeFilter, ThemePickerOverlay, ThemeRow, UiCommand, UiOverlay,
+    UiWaker, ViewPrefs, VmTelemetry,
 };
 pub use keys::{key_inputs, mac_command_as_ctrl};
 pub use metrics::code_font_features;

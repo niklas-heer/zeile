@@ -436,7 +436,10 @@ impl Controller {
                     .collect::<Vec<_>>();
                 let mut local = None;
                 // Per-plugin readers (directories, private storage) must never be shared.
-                let shared = if self.reads_directories(&name) || self.reads_storage(&name) {
+                let shared = if self.reads_directories(&name)
+                    || self.reads_storage(&name)
+                    || self.reads_appearance(&name)
+                {
                     &mut local
                 } else {
                     &mut snapshot

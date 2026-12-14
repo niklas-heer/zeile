@@ -3366,6 +3366,7 @@ impl EditorHost for Controller {
             }
             UiCommand::PluginAction { plugin, action } => self.plugin_action(&plugin, action),
             UiCommand::OverlayPick(i) => self.overlay_pick(i),
+            UiCommand::FilterThemes(f) => self.filter_themes(f),
             UiCommand::OverlayClose => self.close_overlay(),
             UiCommand::CapabilityDecision { plugin, approve } => {
                 self.decide_capabilities(&plugin, approve);
@@ -3421,6 +3422,9 @@ impl EditorHost for Controller {
             UiCommand::MakeZeileYours => self.start_workshop(),
             UiCommand::InspectElement { target, node } => self.inspect_element(&target, &node),
             UiCommand::CloseStartPage => self.close_start_page(),
+            UiCommand::PreviewStartAction(name) => {
+                self.status(Severity::Info, format!("Sandbox · {name} would open here"));
+            }
             UiCommand::Git(cmd) => self.git_command(cmd),
             UiCommand::Settings(cmd) => self.settings_command(cmd),
             UiCommand::Agent(cmd) => self.agent_command(cmd),

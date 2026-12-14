@@ -60,7 +60,7 @@ Press `Space b` in the Helix keymap to switch files. Run `:plugin-source buffers
 
 Select text and run `:plugin-mode editing`. Press `p` to wrap each selection in parentheses or `s` to sort selected lines and remove duplicates. Press `Esc` and undo with `u`. All [ten editing commands](plugins/editing.mr) use the same public interface available to your plugins.
 
-The [programming guide](docs/programming.md) covers native controls, plugin commands and tool replacements. Zeile 1.0.0 has 23 replaceable tools. The development build has 25. Or [design a panel in the browser](https://zeile.nheer.com/#studio), choose **Save .mr** and open the file in Zeile.
+The [programming guide](docs/programming.md) covers native controls, plugin commands and tool replacements. Zeile 1.0.0 has 23 replaceable tools. The development build has 25. You can [edit the Start Page and pickers](docs/workshop.md#change-the-start-page-and-pickers) in Morrow. Or [design a panel in the browser](https://zeile.nheer.com/#studio), choose **Save .mr** and open the file in Zeile.
 
 [Press F6 to reach the sidebar](docs/accessibility.md). Tab through the controls, press Enter to run one, then press F6 again to resize the panel with the arrow keys. Escape returns to your selection.
 

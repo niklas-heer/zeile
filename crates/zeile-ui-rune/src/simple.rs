@@ -823,6 +823,11 @@ impl EditorHost for SimpleHost {
             UiCommand::ToggleZen => self.zen = !self.zen,
             UiCommand::ToggleMinimal => self.minimal = !self.minimal,
             UiCommand::ToggleCompactChrome => self.compact = !self.compact,
+            UiCommand::FilterThemes(filter) => {
+                if let Some(UiOverlay::ThemePicker(p)) = &mut self.overlay {
+                    p.set_filter(filter);
+                }
+            }
             UiCommand::OverlayClose | UiCommand::OverlayPick(_) => self.overlay = None,
             UiCommand::EnvironmentSelect(i) => {
                 if let Some(UiOverlay::EnvironmentChooser(chooser)) = &mut self.overlay

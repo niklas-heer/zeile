@@ -1,0 +1,46 @@
+import editor
+
+pub pure fn init() -> editor.StateEnvelope ensures result.version == 1 {
+    editor.StateEnvelope()
+}
+
+// Only an explicit pick in the matching screen can activate a native choice.
+pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope
+    ensures result.version == 1
+{
+    state
+}
+
+// Change to true, then use Try picker in the Inspector.
+const DARK_ONLY = false
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.appearance]
+    ensures !result.title.is_empty()
+{
+    let mut rows: List<editor.UiNode> = []
+    for item in editor.appearance("theme") {
+        if DARK_ONLY && item.light { continue }
+        rows.push(editor.UiNode(
+            id: "theme." + rows.len().to_string(), kind: editor.NodeKind::ListItem,
+            text: item.label, detail: item.detail, active: item.active,
+            action: Some(editor.Action(name: "theme", text_arg: item.id)),
+        ))
+    }
+    editor.PluginView(title: "Themes", mode_name: "zeile.theme_picker",
+        lines: [editor.GenLine(text: "Themes")], panel: editor.list_panel("picker", rows))
+}
+
+test "a label keeps its stable id" {
+    mock editor.appearance = |kind| {
+        assert_eq(kind, "theme")
+        [editor.AppearanceChoice(id: "one", label: "One", detail: "Custom")]
+    }
+    let p = view(init()).panel
+    assert_eq(p.nodes[0].action, Some(editor.Action(name: "theme", text_arg: "one")))
+    assert_eq(p.nodes[0].detail, "Custom")
+}
+
+test "filtering is a choice in the source" {
+    mock editor.appearance = |kind| [editor.AppearanceChoice(id: "two", label: "Two", active: true, light: true)]
+    assert_eq(view(init()).panel.roots.is_empty(), DARK_ONLY)
+}

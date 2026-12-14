@@ -10,6 +10,9 @@ Try [source views and language support](../docs/projections.md), [completions, d
 
 | File | Default key | What it shows | What it may change |
 | --- | --- | --- | --- |
+| [`zeile_start.mr`](zeile_start.mr) | `space h s` | Start Page shortcuts, sections and favorite themes | Only the action you choose |
+| [`zeile_themes.mr`](zeile_themes.mr) | `space t t` | Theme choices | The theme you select |
+| [`zeile_keymaps.mr`](zeile_keymaps.mr) | `space t k` | Keymap choices | The keymap you select |
 | [`buffers.mr`](buffers.mr) | `space b` | Searchable open files with previews | Which pane or buffer has focus |
 | [`editing.mr`](editing.mr) | `space i e` | Wrap, duplicate, change Unicode case and sort selected lines | Selections and text in one undo step |
 | [`outline.mr`](outline.mr) | `space o` | Symbols, headings, and tasks of the open file | The cursor |

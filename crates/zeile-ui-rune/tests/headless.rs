@@ -343,6 +343,8 @@ fn theme_rows() -> Vec<ThemeRow> {
         .take(16)
         .enumerate()
         .map(|(i, p)| ThemeRow {
+            source_node: String::new(),
+            palette: None,
             id: p.id.clone(),
             name: p.name.clone(),
             family: p.family.clone(),
@@ -580,6 +582,8 @@ fn theme_picker_overlay_renders_swatches_and_picks_rows() {
     let mut host = SimpleHost::new(Workspace::with_text(RUST));
     host.set_theme(themed("catppuccin-mocha"), "Catppuccin Mocha");
     host.set_overlay(Some(UiOverlay::ThemePicker(ThemePickerOverlay {
+        filter: Default::default(),
+        sandbox: false,
         query: String::new(),
         rows: theme_rows(),
         selected: 2,
@@ -607,6 +611,7 @@ fn keymap_picker_and_palette_pills_render() {
         .iter()
         .enumerate()
         .map(|(i, b)| KeymapRow {
+            source_node: String::new(),
             label: (*b).to_owned(),
             badge: (*b).to_owned(),
             description: "a keymap home".into(),
@@ -616,6 +621,7 @@ fn keymap_picker_and_palette_pills_render() {
         .collect();
     let mut host = SimpleHost::new(Workspace::with_text(RUST));
     host.set_overlay(Some(UiOverlay::KeymapPicker(KeymapPickerOverlay {
+        sandbox: false,
         rows,
         selected: 1,
     })));
@@ -1232,6 +1238,9 @@ fn toasts_stack_bottom_right_and_dismiss() {
 fn start_page_offers_keymaps_themes_and_recents() {
     let mut host = SimpleHost::new(Workspace::with_text(RUST));
     host.set_start_page(Some(StartPage {
+        palettes: Default::default(),
+        design: None,
+        sandbox: false,
         recent: vec![RecentProject {
             name: "zeile".into(),
             path: "/src/zeile".into(),
@@ -1284,10 +1293,35 @@ fn start_page_offers_keymaps_themes_and_recents() {
 }
 
 #[test]
+fn theme_picker_shows_the_last_choice_on_a_laptop() {
+    let mut host = SimpleHost::new(Workspace::with_text(RUST));
+    let mut rows = theme_rows();
+    for row in &mut rows {
+        row.family.clone_from(&row.name);
+    }
+    let selected = rows.len() - 1;
+    host.set_overlay(Some(UiOverlay::ThemePicker(ThemePickerOverlay {
+        filter: Default::default(),
+        sandbox: false,
+        query: String::new(),
+        rows,
+        selected,
+        status: "Themes".into(),
+    })));
+    let mut rt = zeile_ui_rune::build_app(Box::new(host), LaunchSpec::default())
+        .headless_runtime((1050., 640.), Env::new(true, 2.0));
+    settle(&mut rt);
+    let [_, y, _, h] = rect_of(&rt, &format!("theme-row-{selected}"));
+    assert!(y > 0. && y + h <= 610., "row {y} + {h}");
+}
+
+#[test]
 fn theme_sheet_filters_light_and_dark() {
     let rows = theme_rows();
     let mut host = SimpleHost::new(Workspace::with_text(RUST));
     host.set_overlay(Some(UiOverlay::ThemePicker(ThemePickerOverlay {
+        filter: Default::default(),
+        sandbox: false,
         query: String::new(),
         rows: rows.clone(),
         selected: 0,
@@ -3011,6 +3045,9 @@ mod wave2_v060 {
     fn start_page_offers_six_homes_in_a_three_by_two_grid() {
         let mut host = SimpleHost::new(Workspace::with_text(RUST));
         host.set_start_page(Some(StartPage {
+            palettes: Default::default(),
+            design: None,
+            sandbox: false,
             recent: Vec::new(),
             keymap: "helix".into(),
             theme: "zeile-dark".into(),

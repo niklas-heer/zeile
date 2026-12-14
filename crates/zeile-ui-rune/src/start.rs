@@ -10,6 +10,113 @@ use crate::icons;
 use crate::motion;
 use crate::state::UiState;
 use crate::theme::{Theme, ThemePalette};
+use zeile_protocol::{NodeKind, UiDocument, UiNode};
+
+/// Public roles are data, never arbitrary command names. No plugin dispatch
+/// or synthesized keyboard event can invoke this table.
+fn shortcut(name: &str) -> Option<(&'static str, UiCommand)> {
+    Some(match name {
+        "workshop" => ("start-make-yours", UiCommand::MakeZeileYours),
+        "tour" => ("start-tour", UiCommand::StartTour),
+        "open" => ("start-open", UiCommand::OpenFilePicker),
+        "note" => ("start-note", UiCommand::NewNote),
+        "environments" => ("start-environments", UiCommand::OpenEnvironments),
+        "themes" => ("start-choose-theme", UiCommand::OpenThemePicker),
+        "keymaps" => ("start-choose-keymap", UiCommand::OpenKeymapPicker),
+        "buffers" => ("start-buffers", UiCommand::OpenBufferPicker),
+        _ => return None,
+    })
+}
+
+impl StartPage {
+    /// Translate stable Rune keys back to the IDs of the nodes that drew them.
+    pub(crate) fn source_node(&self, key: &str) -> Option<&str> {
+        let doc = self.design.as_ref()?;
+        for n in &doc.nodes {
+            if let Some(action) = &n.action {
+                let found = match action.name.as_str() {
+                    "theme" => key.strip_prefix("start-theme-") == Some(action.text_arg.as_str()),
+                    "keymap" => {
+                        key.trim_end_matches("-tagline")
+                            .strip_prefix("start-keymap-")
+                            == Some(action.text_arg.as_str())
+                    }
+                    name => shortcut(name).is_some_and(|(k, _)| k == key),
+                };
+                if found {
+                    return Some(&n.id);
+                }
+            }
+        }
+        match key {
+            "start-hero" | "start-pitch" | "start-subtitle" | "start-actions" => Some("welcome"),
+            "start-keymaps" => Some("keymaps"),
+            "start-themes" => Some("themes"),
+            k if k.starts_with("start-recent") => Some("recent"),
+            _ => None,
+        }
+    }
+
+    /// A valid design has unique, known roles and IDs. Never partially
+    /// apply a malformed replacement or make duplicate Rune keys.
+    pub fn accepts(doc: &UiDocument) -> bool {
+        let mut sections = std::collections::BTreeSet::new();
+        doc.layout == "canvas"
+            && !doc.roots.is_empty()
+            && doc.roots.iter().all(|&i| {
+                let Some(root) = doc.nodes.get(i) else {
+                    return false;
+                };
+                if !sections.insert(&root.id) || root.text.trim().is_empty() {
+                    return false;
+                }
+                match root.id.as_str() {
+                    "welcome" if root.kind == NodeKind::Header => (),
+                    "keymaps" | "themes" if root.kind == NodeKind::Section => (),
+                    "recent" => return root.kind == NodeKind::Section && root.children.is_empty(),
+                    _ => return false,
+                }
+                let mut used = std::collections::BTreeSet::new();
+                root.children.iter().all(|&j| {
+                    let Some(n) = doc.nodes.get(j) else {
+                        return false;
+                    };
+                    let Some(a) = &n.action else { return false };
+                    if n.text.trim().is_empty() || n.text.chars().count() > 80 {
+                        return false;
+                    }
+                    match root.id.as_str() {
+                        "welcome" => {
+                            n.kind == NodeKind::Button
+                                && shortcut(&a.name).is_some()
+                                && used.insert(&a.name)
+                        }
+                        "keymaps" => {
+                            n.kind == NodeKind::ListItem
+                                && a.name == "keymap"
+                                && KEYMAPS.iter().any(|h| h.id == a.text_arg)
+                                && used.insert(&a.text_arg)
+                        }
+                        "themes" => {
+                            n.kind == NodeKind::ListItem
+                                && a.name == "theme"
+                                && !a.text_arg.is_empty()
+                                && used.insert(&a.text_arg)
+                        }
+                        _ => false,
+                    }
+                })
+            })
+    }
+}
+
+fn sandbox_action(sandbox: bool, name: &str, cmd: UiCommand) -> UiCommand {
+    if sandbox {
+        UiCommand::PreviewStartAction(name.to_owned())
+    } else {
+        cmd
+    }
+}
 
 /// One keymap home on the start page.
 struct Home {
@@ -106,7 +213,7 @@ const PAGE_PAD_X: f32 = 24.0;
 /// Everything that acts sits in the first screenful of a 1050×640 window; the rest reflows
 /// gracefully down to mobile widths and scrolls.
 pub(crate) fn start_page(t: &Theme, page: &StartPage) -> El {
-    let column = col()
+    let mut column = col()
         .key("start-page")
         .role("region")
         .label("Zeile start page")
@@ -117,16 +224,41 @@ pub(crate) fn start_page(t: &Theme, page: &StartPage) -> El {
         .pt(16.0)
         .pb(24.0)
         .gap(15.0)
-        .child(wordmark(t))
-        .child(hero(t))
-        .child(section(
-            t,
-            "Keymap",
-            "Switch anytime",
-            keymaps(t, &page.keymap),
-        ))
-        .child(section(t, "Theme", "Live preview", themes(t, &page.theme)))
-        .child(section(t, "Recent projects", "", recents(t, page)));
+        .child(wordmark(t));
+    if page.sandbox {
+        column = column.child(text("Sandbox · Esc returns to your draft").color(t.accent));
+    }
+    if let Some(doc) = &page.design {
+        for root in doc.roots.iter().filter_map(|&i| doc.nodes.get(i)) {
+            let children: Vec<_> = root
+                .children
+                .iter()
+                .filter_map(|&i| doc.nodes.get(i))
+                .collect();
+            let body = match root.id.as_str() {
+                "welcome" => {
+                    column = column.child(hero(t, Some((root, &children)), page.sandbox));
+                    continue;
+                }
+                "keymaps" => keymaps(t, &page.keymap, Some(&children), page.sandbox),
+                "themes" => themes(t, page, Some(&children)),
+                "recent" => recents(t, page),
+                _ => continue,
+            };
+            column = column.child(section(t, &root.text, &root.detail, body));
+        }
+    } else {
+        column = column
+            .child(hero(t, None, false))
+            .child(section(
+                t,
+                "Keymap",
+                "Switch anytime",
+                keymaps(t, &page.keymap, None, false),
+            ))
+            .child(section(t, "Theme", "Live preview", themes(t, page, None)))
+            .child(section(t, "Recent projects", "", recents(t, page)));
+    }
     row()
         .key("start")
         .w_full()
@@ -203,40 +335,69 @@ fn wordmark(t: &Theme) -> El {
 /// The first-minute invitation: a clear headline and concrete promise, a live Morrow preview
 /// of the one-line buffer-switcher filter and sandbox/install flow, the amber "Make Zeile
 /// yours" primary CTA, and Live Notes plus file actions right beside it.
-fn hero(t: &Theme) -> El {
-    let buttons = row()
+fn hero(t: &Theme, design: Option<(&UiNode, &[&UiNode])>, sandbox: bool) -> El {
+    let (headline, subtitle) = design.map_or((HERO_HEADLINE, HERO_SUBTITLE), |(n, _)| {
+        (n.text.as_str(), n.detail.as_str())
+    });
+    let mut buttons = row()
         .key("start-actions")
         .w_full()
-        .min_w(0.0)
+        .min_w(0.)
         .flex_wrap()
-        .gaps(8.0, 8.0)
-        .center_y()
-        .child(primary_action(t))
-        .child(live_notes_action(t))
-        .child(quiet_action(
-            t,
-            "start-open",
-            "file",
-            "Open File",
-            "Open a file from this workspace",
-            UiCommand::OpenFilePicker,
-        ))
-        .child(quiet_action(
-            t,
-            "start-note",
-            "file-plus",
-            "New Note",
-            "Create a new Markdown note",
-            UiCommand::NewNote,
-        ))
-        .child(quiet_action(
-            t,
-            "start-environments",
-            "layers",
-            "Environments",
-            "Preview and launch preset or saved environments in an isolated window",
-            UiCommand::OpenEnvironments,
-        ));
+        .gaps(8., 8.)
+        .center_y();
+    let mut workshop = false;
+    let mut add = |name: &str, label: &str, icon: &str, help: &str, idx: usize| {
+        let (key, cmd) = shortcut(name)?;
+        workshop |= name == "workshop";
+        let cmd = sandbox_action(sandbox, label, cmd);
+        let mut button = shortcut_button(t, key, icon, label, help, cmd, idx == 0);
+        if idx == 0 {
+            button = button.fill(t.caret).shadow(4., 16., t.caret.alpha(0.35));
+        } else if name == "tour" {
+            button = button.fill(t.accent_soft).border(1., t.accent);
+        }
+        Some(button)
+    };
+    if let Some((_, children)) = design {
+        for (i, n) in children.iter().enumerate() {
+            if let Some(a) = &n.action
+                && let Some(b) = add(&a.name, &n.text, &n.icon, &n.detail, i)
+            {
+                buttons = buttons.child(b);
+            }
+        }
+    } else {
+        for (i, (name, label, icon, help)) in [
+            ("workshop", "Make Zeile yours", "sparkles", WORKSHOP_HELP),
+            ("tour", "Live Notes", "book-open", TOUR_HELP),
+            (
+                "open",
+                "Open File",
+                "file",
+                "Open a file from this workspace",
+            ),
+            (
+                "note",
+                "New Note",
+                "file-plus",
+                "Create a new Markdown note",
+            ),
+            (
+                "environments",
+                "Environments",
+                "layers",
+                "Preview and launch preset or saved environments in an isolated window",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(b) = add(name, label, icon, help, i) {
+                buttons = buttons.child(b);
+            }
+        }
+    }
     col()
         .key("start-hero")
         .role("region")
@@ -263,7 +424,7 @@ fn hero(t: &Theme) -> El {
                 .min_w(0.0)
                 .gap(3.0)
                 .child(
-                    text(HERO_HEADLINE)
+                    text(headline.to_owned())
                         .key("start-pitch")
                         .font(TextStyle::new(19.0, 720.0))
                         .color(t.heading)
@@ -271,7 +432,7 @@ fn hero(t: &Theme) -> El {
                         .wrap(),
                 )
                 .child(
-                    text(HERO_SUBTITLE)
+                    text(subtitle.to_owned())
                         .key("start-subtitle")
                         .font(TextStyle::new(12.5, 450.0))
                         .color(t.muted)
@@ -279,7 +440,7 @@ fn hero(t: &Theme) -> El {
                         .wrap(),
                 ),
         )
-        .child(draft_preview(t))
+        .children(workshop.then(|| draft_preview(t)))
         .child(buttons)
 }
 
@@ -437,71 +598,14 @@ fn draft_line_spans(t: &Theme, line: &str) -> Vec<Span> {
     spans
 }
 
-/// The amber primary call to action: opens the live Morrow buffer switcher draft.
-fn primary_action(t: &Theme) -> El {
-    motion::quick(interactive(
-        row()
-            .key("start-make-yours")
-            .h(36.0)
-            .px(15.0)
-            .gap(8.0)
-            .radius(10.0)
-            .center_y()
-            .fill(t.caret)
-            .shadow(4.0, 16.0, t.caret.alpha(0.35))
-            .press_scale(0.97)
-            .label("Make Zeile yours")
-            .help(WORKSHOP_HELP)
-            .on_press(|s: &mut UiState| s.host.command(UiCommand::MakeZeileYours))
-            .child(icons::glyph("sparkles", 15.0, t.on_caret))
-            .child(
-                text("Make Zeile yours")
-                    .font(TextStyle::new(13.0, 700.0))
-                    .color(t.on_caret)
-                    .nowrap(),
-            )
-            .child(icons::glyph("chevron-right", 14.0, t.on_caret)),
-        t,
-        "button",
-    ))
-}
-
-/// Secondary featured tour action: keeps Live Notes immediately reachable beside the hero CTA.
-fn live_notes_action(t: &Theme) -> El {
-    motion::quick(interactive(
-        row()
-            .key("start-tour")
-            .h(36.0)
-            .px(13.0)
-            .gap(7.0)
-            .radius(10.0)
-            .center_y()
-            .fill(t.accent_soft)
-            .border(1.0, t.accent.alpha(if t.dark { 0.45 } else { 0.5 }))
-            .hover_border(t.accent)
-            .press_scale(0.97)
-            .label("Try Live Notes")
-            .help(TOUR_HELP)
-            .on_press(|s: &mut UiState| s.host.command(UiCommand::StartTour))
-            .child(icons::glyph("book-open", 14.0, t.accent))
-            .child(
-                text("Live Notes")
-                    .font(TextStyle::new(12.5, 650.0))
-                    .color(t.text)
-                    .nowrap(),
-            ),
-        t,
-        "button",
-    ))
-}
-
-fn quiet_action(
+fn shortcut_button(
     t: &Theme,
     key: &str,
     icon_name: &str,
     label: &str,
     help: &str,
     cmd: UiCommand,
+    primary: bool,
 ) -> El {
     motion::quick(interactive(
         row()
@@ -518,11 +622,15 @@ fn quiet_action(
             .label(label.to_owned())
             .help(help.to_owned())
             .on_press(move |s: &mut UiState| s.host.command(cmd.clone()))
-            .child(icons::glyph(icon_name, 14.0, t.muted))
+            .child(icons::glyph(
+                icon_name,
+                14.0,
+                if primary { t.on_caret } else { t.muted },
+            ))
             .child(
                 text(label.to_owned())
                     .font(TextStyle::new(12.5, 600.0))
-                    .color(t.text)
+                    .color(if primary { t.on_caret } else { t.text })
                     .nowrap(),
             ),
         t,
@@ -550,7 +658,7 @@ fn section(t: &Theme, title: &str, note: &str, body: El) -> El {
 
 /// The six homes as compact cards, three to a row while they fit and fewer as the window
 /// narrows. Each card's chords live in its tooltip, so the grid stays two short rows.
-fn keymaps(t: &Theme, active: &str) -> El {
+fn keymaps(t: &Theme, active: &str, nodes: Option<&[&UiNode]>, sandbox: bool) -> El {
     let mut grid = el()
         .key("start-keymaps")
         .role("radiogroup")
@@ -559,8 +667,18 @@ fn keymaps(t: &Theme, active: &str) -> El {
         .min_w(0.0)
         .auto_fit_columns(KEYMAP_MIN_W)
         .gap(8.0);
-    for home in &KEYMAPS {
-        grid = grid.child(home_card(t, home, active));
+    if let Some(nodes) = nodes {
+        for n in nodes {
+            if let Some(a) = &n.action
+                && let Some(home) = KEYMAPS.iter().find(|h| h.id == a.text_arg)
+            {
+                grid = grid.child(home_card(t, home, active, Some(n), sandbox));
+            }
+        }
+    } else {
+        for home in &KEYMAPS {
+            grid = grid.child(home_card(t, home, active, None, false));
+        }
     }
     grid
 }
@@ -568,7 +686,7 @@ fn keymaps(t: &Theme, active: &str) -> El {
 /// A keymap card's narrowest width: below three of these the grid drops a column.
 const KEYMAP_MIN_W: f32 = 200.0;
 
-fn home_card(t: &Theme, home: &Home, active: &str) -> El {
+fn home_card(t: &Theme, home: &Home, active: &str, node: Option<&UiNode>, sandbox: bool) -> El {
     let Home {
         id,
         name,
@@ -576,6 +694,8 @@ fn home_card(t: &Theme, home: &Home, active: &str) -> El {
         tagline,
         chords,
     } = *home;
+    let name = node.map_or(name, |n| n.text.as_str()).to_owned();
+    let tagline = node.map_or(tagline, |n| n.detail.as_str()).to_owned();
     let on = active.eq_ignore_ascii_case(id);
     motion::quick(interactive(
         row()
@@ -595,7 +715,11 @@ fn home_card(t: &Theme, home: &Home, active: &str) -> El {
             .label(format!("Use the {name} keymap"))
             .help(format!("{tagline}. Try {}", chords.join(", ")))
             .on_press(move |s: &mut UiState| {
-                s.host.command(UiCommand::SelectKeymap(id.to_owned()));
+                s.host.command(sandbox_action(
+                    sandbox,
+                    id,
+                    UiCommand::SelectKeymap(id.to_owned()),
+                ));
             })
             .child(
                 el().w(26.0)
@@ -642,7 +766,7 @@ fn home_card(t: &Theme, home: &Home, active: &str) -> El {
     ))
 }
 
-fn themes(t: &Theme, active: &str) -> El {
+fn themes(t: &Theme, page: &StartPage, nodes: Option<&[&UiNode]>) -> El {
     let mut r = row()
         .key("start-themes")
         .role("radiogroup")
@@ -651,9 +775,24 @@ fn themes(t: &Theme, active: &str) -> El {
         .min_w(0.0)
         .flex_wrap()
         .gaps(8.0, 8.0);
-    for (id, name) in THEMES {
-        let p = Theme::from_palette(&ThemePalette::named(id));
-        let on = active.eq_ignore_ascii_case(id);
+    let choices: Vec<_> = match nodes {
+        Some(nodes) => nodes
+            .iter()
+            .filter_map(|n| Some((n.action.as_ref()?.text_arg.as_str(), n.text.as_str())))
+            .collect(),
+        None => THEMES.to_vec(),
+    };
+    for (id, name) in choices {
+        let cmd = sandbox_action(page.sandbox, id, UiCommand::SelectTheme(id.to_owned()));
+        let name = name.to_owned();
+        let p = Theme::from_palette(
+            &page
+                .palettes
+                .get(id)
+                .copied()
+                .unwrap_or_else(|| ThemePalette::named(id)),
+        );
+        let on = page.theme.eq_ignore_ascii_case(id);
         r = r.child(motion::quick(interactive(
             row()
                 .key(format!("start-theme-{id}"))
@@ -677,7 +816,7 @@ fn themes(t: &Theme, active: &str) -> El {
                     format!("Switch to {name}")
                 })
                 .on_press(move |s: &mut UiState| {
-                    s.host.command(UiCommand::SelectTheme(id.to_owned()));
+                    s.host.command(cmd.clone());
                 })
                 .child(
                     row()
@@ -823,6 +962,9 @@ mod tests {
         let mut host = SimpleHost::new(Workspace::with_text("fn main() {}\n"));
         host.set_theme(ThemePalette::named(theme), theme);
         host.set_start_page(Some(StartPage {
+            palettes: Default::default(),
+            design: None,
+            sandbox: false,
             recent: (0..recent)
                 .map(|i| RecentProject {
                     name: format!("project-{i}"),
@@ -1112,6 +1254,47 @@ mod tests {
             for key in KEYMAP_KEYS.into_iter().chain(THEME_KEYS) {
                 assert_eq!(role_of(key), Some("radio"), "{key} in {theme}");
             }
+        }
+    }
+
+    #[test]
+    fn designed_start_actions_stay_in_the_sandbox_until_installed() {
+        use zeile_protocol::{Action, NodeKind, UiDocument, UiNode};
+        let mut header = UiNode::new("welcome", NodeKind::Header);
+        header.text = "My workspace".into();
+        header.children = vec![1];
+        let mut button = UiNode::new("launch", NodeKind::Button).with_action(Action::new("open"));
+        button.text = "Find a file".into();
+        let doc = UiDocument {
+            roots: vec![0],
+            nodes: vec![header, button],
+            layout: "canvas".into(),
+            ..Default::default()
+        };
+        assert!(StartPage::accepts(&doc));
+        for sandbox in [true, false] {
+            let mut host = SimpleHost::new(Workspace::with_text("sample"));
+            let page = StartPage {
+                design: Some(doc.clone()),
+                sandbox,
+                ..Default::default()
+            };
+            assert_eq!(page.source_node("start-open"), Some("launch"));
+            host.set_start_page(Some(page));
+            let mut rt = crate::build_app(Box::new(host), LaunchSpec::default())
+                .headless_runtime((860., 640.), Env::new(true, 2.0));
+            for _ in 0..10 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert!(rt.find("start-tour").is_none());
+            rt.click("start-open");
+            rt.frame(1.0 / 60.0);
+            let cmds = commands(&rt);
+            assert_eq!(cmds.contains(&UiCommand::OpenFilePicker), !sandbox);
+            assert_eq!(
+                cmds.contains(&UiCommand::PreviewStartAction("Find a file".into())),
+                sandbox
+            );
         }
     }
 

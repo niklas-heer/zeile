@@ -934,6 +934,28 @@ pub fn config() -> editor.EditorConfig {
 }
 
 #[test]
+fn theme_picker_never_previews_or_accepts_a_filtered_out_choice() {
+    let mut c = Controller::new(ControllerOptions::isolated(test_dir("theme-filter")));
+    c.open_theme_picker();
+    c.command(UiCommand::FilterThemes(zeile_ui_rune::ThemeFilter::Light));
+    assert!(!c.theme().dark);
+    press(&mut c, LogicalKey::Down);
+    let Some(UiOverlay::ThemePicker(p)) = c.overlay() else {
+        panic!("picker")
+    };
+    assert!(p.visible(p.selected) && p.rows[p.selected].is_light);
+    assert_eq!(c.theme_id, p.rows[p.selected].id);
+    keys(&mut c, "mocha");
+    assert_eq!(c.theme_id, "zeile-dark");
+    press(&mut c, LogicalKey::Enter);
+    assert_eq!(c.theme_id, "zeile-dark");
+    c.open_theme_picker();
+    c.command(UiCommand::FilterThemes(zeile_ui_rune::ThemeFilter::Light));
+    keys(&mut c, "latte\n");
+    assert_eq!(c.theme_id, "catppuccin-latte");
+}
+
+#[test]
 fn theme_picker_previews_live_reverts_on_escape_and_commits_on_enter() {
     let (dir, file) = workspace();
     let mut c = Controller::new(ControllerOptions::isolated(&dir));
@@ -7611,6 +7633,112 @@ fn tool_picker_protects_user_config_and_rejects_stale_or_unapproved_plugins() {
 }
 
 #[test]
+fn default_screen_shortcuts_load_the_builtin_views() {
+    let mut c = Controller::new(ControllerOptions::isolated(test_dir("appearance-keys")));
+    for (binding, name, mode) in [
+        (" hs", "zeile_start", "zeile.start"),
+        (" tt", "zeile_themes", "zeile.theme_picker"),
+        (" tk", "zeile_keymaps", "zeile.keymap_picker"),
+    ] {
+        keys(&mut c, binding);
+        let view = c.plugins.plugin(name).unwrap().view.as_ref().unwrap();
+        assert_eq!(view.mode_name, mode);
+        press(&mut c, LogicalKey::Escape);
+    }
+}
+
+#[test]
+fn appearance_workshop_installs_a_filtered_picker_and_keeps_drafts_isolated() {
+    let dir = test_dir("appearance-workshop");
+    let config = dir.join("config.mr");
+    let mut c = Controller::new(ControllerOptions {
+        config_path: Some(config.clone()),
+        plugin_dir: Some(dir.join("plugins")),
+        ..ControllerOptions::isolated(&dir)
+    });
+    c.offline = true;
+    for (target, title) in [
+        ("start", "zeile_start.mr"),
+        ("keymap_picker", "zeile_keymaps.mr"),
+        ("theme_picker", "zeile_themes.mr"),
+    ] {
+        c.command(UiCommand::InspectElement {
+            target: target.into(),
+            node: "".into(),
+        });
+        assert_eq!(active_title(&c), title);
+        let id = c.ws.active_buffer_id();
+        if target == "theme_picker" {
+            let src = text_of(&c, id).replace("DARK_ONLY = false", "DARK_ONLY = true");
+            keys(&mut c, "%c");
+            c.ime_commit(&src);
+            keys(&mut c, "\u{1b}");
+            c.request_plugin_check(false);
+        }
+        let before = (c.theme_id.clone(), c.ws.keymap().preset());
+        c.workshop_action("try", "");
+        match target {
+            "start" => {
+                let page = c.start_page().unwrap();
+                assert!(page.sandbox && page.design.is_some() && page.recent.is_empty());
+                press(&mut c, LogicalKey::Escape);
+                assert!(c.start_page().is_none());
+            }
+            "keymap_picker" => {
+                assert!(
+                    matches!(c.overlay(),Some(UiOverlay::KeymapPicker(p)) if p.sandbox && p.rows.len()==6)
+                );
+                c.overlay_pick(1);
+            }
+            _ => {
+                let Some(UiOverlay::ThemePicker(p)) = c.overlay() else {
+                    panic!("missing draft picker")
+                };
+                assert!(!p.rows.is_empty() && p.rows.iter().all(|r| !r.is_light));
+                press(&mut c, LogicalKey::Down);
+                assert_eq!(before.0, c.theme_id);
+                c.overlay_pick(1);
+            }
+        }
+        assert_eq!(c.ws.active_buffer_id(), id);
+        assert_eq!(before, (c.theme_id.clone(), c.ws.keymap().preset()));
+        assert!(!config.exists());
+    }
+    c.install_copy(c.plugin_draft().unwrap(), "night_only")
+        .unwrap();
+    arm_prompt(&mut c);
+    c.decide_capabilities("night_only", true);
+    press_inspector_button(&mut c, "Customize tools");
+    press_inspector_button(&mut c, "Theme picker");
+    keys(&mut c, "night_only\n");
+    assert_eq!(c.config.config().replacements["theme_picker"], "night_only");
+    let snap = c.plugin_snapshot("night_only");
+    assert!(!snap.themes.is_empty() && snap.buffer_path.is_empty());
+    c.open_theme_picker();
+    let Some(UiOverlay::ThemePicker(p)) = c.overlay() else {
+        panic!("missing picker")
+    };
+    assert!(!p.rows.is_empty() && p.rows.iter().all(|r| !r.is_light));
+    let before = c.theme_id.clone();
+    keys(&mut c, "mocha");
+    assert_eq!(c.theme_id, "catppuccin-mocha");
+    press(&mut c, LogicalKey::Escape);
+    assert_eq!(c.theme_id, before);
+    c.open_theme_picker();
+    keys(&mut c, "mocha\n");
+    assert_eq!(c.theme_id, "catppuccin-mocha");
+    c.open_theme_picker();
+    press(&mut c, LogicalKey::Down);
+    c.plugins.unload("night_only");
+    c.overlay_pick(0);
+    assert_eq!(c.theme_id, "catppuccin-mocha", "stale picker must revert");
+    c.open_theme_picker();
+    assert!(
+        matches!(c.overlay(), Some(UiOverlay::ThemePicker(p)) if p.rows.iter().any(|r| r.is_light))
+    );
+}
+
+#[test]
 fn copied_file_tree_expands_and_refreshes_only_after_approval() {
     let (dir, file) = workspace();
     let opts = ControllerOptions {
@@ -7967,7 +8095,7 @@ fn workshop_inspection_finds_generated_ids_and_keeps_native_settings_explicit() 
         target: "start".into(),
         node: "".into(),
     });
-    assert_eq!(active_title(&c), "my_start.mr");
+    assert_eq!(active_title(&c), "zeile_start.mr");
     assert!(c.authoring.report(c.plugin_draft().unwrap()).unwrap().ok);
     // The status line and the toolbar open working in-place templates.
     for (target, title) in [

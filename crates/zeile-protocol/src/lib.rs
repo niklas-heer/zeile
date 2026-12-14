@@ -33,12 +33,12 @@ pub mod validate;
 
 pub use abi::{
     AGENT_PROVIDER_LANES, AGENT_PROVIDER_STATUSES, Action, AgentActivity, AgentApproval, AgentEdit,
-    AgentProvider, AgentTask, AgentThread, AgentThreads, AgentToolCall, AgentTurn, BarPosition,
-    DEFAULT_SIDEBAR_HEIGHT, DEFAULT_SIDEBAR_WIDTH, DiagnosticInfo, DiagnosticSeverity, DirEntry,
-    EditorConfig, EditorLayout, Extensions, FONT_FAMILY_AUTO, FORGE_DETAIL_WORK,
-    FORGE_REFRESH_WORK, FORGE_REVIEW_VERDICTS, Face, ForgeCheckInfo, ForgeCommentInfo,
-    ForgeDetailInfo, ForgeDetailRequest, ForgeListInfo, ForgeReviewInfo, GenLine, GitDiff,
-    GitFileStatus, GitStatusEntry, GraphEdge, GraphNode, HOST_KEYMAP_PRESETS, Highlight,
+    AgentProvider, AgentTask, AgentThread, AgentThreads, AgentToolCall, AgentTurn,
+    AppearanceChoice, BarPosition, DEFAULT_SIDEBAR_HEIGHT, DEFAULT_SIDEBAR_WIDTH, DiagnosticInfo,
+    DiagnosticSeverity, DirEntry, EditorConfig, EditorLayout, Extensions, FONT_FAMILY_AUTO,
+    FORGE_DETAIL_WORK, FORGE_REFRESH_WORK, FORGE_REVIEW_VERDICTS, Face, ForgeCheckInfo,
+    ForgeCommentInfo, ForgeDetailInfo, ForgeDetailRequest, ForgeListInfo, ForgeReviewInfo, GenLine,
+    GitDiff, GitFileStatus, GitStatusEntry, GraphEdge, GraphNode, HOST_KEYMAP_PRESETS, Highlight,
     KEYMAP_PRESET_ALIASES, KEYMAP_PRESETS, LAYOUT_CANVAS, LAYOUT_SIDEBAR, Language,
     MAX_AGENT_APPROVALS, MAX_AGENT_PROVIDERS, MAX_AGENT_THREADS, MAX_AGENT_TOOL_CALLS,
     MAX_AGENT_TURNS, MAX_DIR_ENTRIES, MAX_FONT_SIZE, MAX_FORGE_BODY_BYTES, MAX_FORGE_CHECKS,

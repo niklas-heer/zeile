@@ -7,6 +7,7 @@
 //! (Rune's own flags); see [`scenes::SCENES`] for the names.
 
 mod agents;
+mod appearance;
 mod authoring;
 mod cli;
 mod controller;

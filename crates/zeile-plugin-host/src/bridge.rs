@@ -234,6 +234,9 @@ pub trait HostDataProvider {
     fn workspace_json(&self) -> Cow<'_, str> {
         Cow::Borrowed(EMPTY_WORKSPACE_LAYOUT_JSON)
     }
+    fn appearance(&self, _kind: &str) -> &[zeile_protocol::AppearanceChoice] {
+        &[]
+    }
     /// The value the running plugin saved under `key` for this workspace
     /// (`editor.storage_get`), or `None`. Defaults to `None`: no storage.
     ///
@@ -538,6 +541,8 @@ pub struct HostSnapshot {
     pub selections_json: String,
     /// JSON `WorkspaceLayout` for `editor.workspace_json`.
     pub workspace_json: String,
+    pub themes: Vec<zeile_protocol::AppearanceChoice>,
+    pub keymaps: Vec<zeile_protocol::AppearanceChoice>,
     /// Committed `key -> value` entries for `editor.storage_get` (fixtures and tests).
     pub storage: BTreeMap<String, String>,
     /// Live runs may read committed storage lazily. Drafts and fixtures have none, so
@@ -578,6 +583,8 @@ impl HostSnapshot {
             buffer_revision: 0,
             selections_json: String::new(),
             workspace_json: EMPTY_WORKSPACE_LAYOUT_JSON.to_owned(),
+            themes: Vec::new(),
+            keymaps: Vec::new(),
             storage: BTreeMap::new(),
             storage_reader: None,
             syntax_reader: None,
@@ -752,6 +759,13 @@ impl HostDataProvider for HostSnapshot {
 
     fn workspace_json(&self) -> Cow<'_, str> {
         Cow::Borrowed(&self.workspace_json)
+    }
+    fn appearance(&self, kind: &str) -> &[zeile_protocol::AppearanceChoice] {
+        match kind {
+            "theme" => &self.themes,
+            "keymap" => &self.keymaps,
+            _ => &[],
+        }
     }
 
     fn storage_get(&self, key: &str) -> Option<String> {
@@ -2114,6 +2128,15 @@ impl<'a> Broker<'a> {
             "editor.buffer_revision" => HostValue::Int(s.buffer_revision().max(0)),
             "editor.selections_json" => text(s.selections_json()),
             "editor.workspace_json" => text(s.workspace_json()),
+            "editor.appearance" => {
+                let kind: String = arg(name, args, 0)?;
+                HostValue::List(
+                    s.appearance(&kind)
+                        .iter()
+                        .map(HostCodec::to_host_value)
+                        .collect(),
+                )
+            }
             "editor.stats_json" => {
                 let period: String = arg(name, args, 0)?;
                 text(s.stats_json(stats_period(&period)))

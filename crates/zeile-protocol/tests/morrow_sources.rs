@@ -73,6 +73,9 @@ fn every_builtin_plugin_passes_its_morrow_tests() {
         ("forge_reviews", 35),
         ("editing", 4),
         ("buffers", 4),
+        ("zeile_start", 2),
+        ("zeile_themes", 2),
+        ("zeile_keymaps", 2),
     ];
     assert_eq!(expected_minimum.len(), BUILTIN_PLUGINS.len());
     for (name, minimum) in expected_minimum {
@@ -147,6 +150,9 @@ fn default_config_is_pure_and_evaluates_to_editor_config() {
             "forge_reviews",
             "editing",
             "buffers",
+            "zeile_start",
+            "zeile_themes",
+            "zeile_keymaps",
         ]
     );
     assert_eq!(config.plugins, defaults.plugins);
@@ -317,7 +323,8 @@ fn capability_table_covers_every_interface_extern() {
         .collect();
     let described: BTreeSet<String> = EDITOR_EXTERNS.iter().map(|c| c.name.to_owned()).collect();
     assert_eq!(declared, described);
-    assert_eq!(declared.len(), 56);
+    assert_eq!(declared.len(), 57);
+    assert!(declared.contains("editor.appearance"));
     assert!(declared.contains("editor.syntax_query"));
 }
 

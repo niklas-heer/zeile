@@ -71,7 +71,7 @@ pub const MAX_CATALOG_VISITED: usize = 4096;
 pub const CLONE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Names of Zeile's built-in plugins, which no installed plugin or theme may take.
-pub const RESERVED_BUILTIN_NAMES: [&str; 15] = [
+pub const RESERVED_BUILTIN_NAMES: [&str; 18] = [
     "outline",
     "diagnostics",
     "git_status",
@@ -85,6 +85,9 @@ pub const RESERVED_BUILTIN_NAMES: [&str; 15] = [
     "files",
     "forge_reviews",
     "buffers",
+    "zeile_start",
+    "zeile_themes",
+    "zeile_keymaps",
     "editing",
     "inspector",
 ];

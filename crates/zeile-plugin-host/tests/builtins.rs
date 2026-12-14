@@ -53,6 +53,9 @@ fn builtins_load_active_and_render_views() {
             "terminal_panel",
             "vault_graph",
             "wrapped",
+            "zeile_keymaps",
+            "zeile_start",
+            "zeile_themes",
         ]
     );
 

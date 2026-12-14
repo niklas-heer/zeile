@@ -104,6 +104,18 @@ pub const BUILTIN_PLUGINS: &[(&str, &str)] = &[
     ("forge_reviews", FORGE_REVIEWS_MR),
     ("editing", include_str!("../../../plugins/editing.mr")),
     ("buffers", include_str!("../../../plugins/buffers.mr")),
+    (
+        "zeile_start",
+        include_str!("../../../plugins/zeile_start.mr"),
+    ),
+    (
+        "zeile_themes",
+        include_str!("../../../plugins/zeile_themes.mr"),
+    ),
+    (
+        "zeile_keymaps",
+        include_str!("../../../plugins/zeile_keymaps.mr"),
+    ),
 ];
 
 /// Exports a plugin may define. `init`, `update`, and `view` are required; `work` and

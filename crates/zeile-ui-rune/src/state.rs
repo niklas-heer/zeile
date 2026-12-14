@@ -58,15 +58,6 @@ impl PaneMeta {
     };
 }
 
-/// Which themes the theme sheet lists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum ThemeFilter {
-    #[default]
-    All,
-    Dark,
-    Light,
-}
-
 /// Pan and zoom of one graph canvas.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct GraphView {
@@ -171,8 +162,6 @@ pub struct UiState {
     pub(crate) graph_views: HashMap<String, GraphView>,
     /// The graph node under the pointer, as (canvas slot, node id): its neighbourhood lights up.
     pub(crate) graph_hover: Option<(String, String)>,
-    /// The theme sheet's Light / Dark / All filter.
-    pub(crate) theme_filter: ThemeFilter,
     /// Height of the terminal drawer, dragged by its handle.
     pub(crate) drawer_h: f32,
     /// Seconds when the pending chord started (the which-key sheet waits a beat).
@@ -234,7 +223,6 @@ impl UiState {
             hover_tab: None,
             graph_views: HashMap::new(),
             graph_hover: None,
-            theme_filter: ThemeFilter::All,
             drawer_h: crate::terminal::TERMINAL_DRAWER_H,
             pending_since: Cell::new(None),
             ruler_thumbs: RefCell::new(HashMap::new()),

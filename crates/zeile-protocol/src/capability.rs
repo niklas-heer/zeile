@@ -479,6 +479,11 @@ pub const EDITOR_EXTERNS: &[ExternCapability] = &[
         CapabilityKind::ReadBuffer,
         "read the syntax tree of the open file",
     ),
+    ext(
+        "editor.appearance",
+        CapabilityKind::ReadWorkspaceMetadata,
+        "read available themes and keymaps and which are active",
+    ),
 ];
 
 /// Look up a qualified extern name.
