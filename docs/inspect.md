@@ -57,6 +57,7 @@ These targets match `zeile_protocol::REPLACEABLE_SURFACES`, so the host can offe
 | `keymap_picker` | The keymap picker overlay. |
 | `outline`, `diagnostics`, `wrapped`, `git_status`, `org_mode`, `vault_graph`, `agent_studio`, `terminal_panel`, `forge_reviews`, `editing` | The built-in plugin panel of the same name, in the sidebar, as a canvas, or in a pane. Its nodes report their node id. |
 | `file_tree` | The built-in `files` panel. |
+| `status_line`, `toolbar` | Not reported as targets. The host treats the `status` and `toolbar` layout regions as these surfaces, so inspecting either offers a working replacement template. See [Replace the status line and the toolbar](chrome.md). |
 
 `vault_graph` also covers the knowledge graph card in the sidebar and the graph view (`mini-graph*`, `graph-*`).
 

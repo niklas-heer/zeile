@@ -58,6 +58,8 @@ pub struct SimpleHost {
     settings: Option<SettingsView>,
     agent_studio: Option<AgentStudioView>,
     surface_items: Vec<SurfaceItem>,
+    status_replacement: Option<String>,
+    toolbar_replacement: Option<String>,
 }
 
 impl SimpleHost {
@@ -72,6 +74,13 @@ impl SimpleHost {
     /// Plugin contributions to the editor surfaces; bumps the version.
     pub fn set_surface_items(&mut self, items: Vec<SurfaceItem>) {
         self.surface_items = items;
+        self.version += 1;
+    }
+
+    /// The plugins drawing the status line and the toolbar in place; bumps the version.
+    pub fn set_chrome_replacements(&mut self, status: Option<&str>, toolbar: Option<&str>) {
+        self.status_replacement = status.map(str::to_owned);
+        self.toolbar_replacement = toolbar.map(str::to_owned);
         self.version += 1;
     }
 
@@ -660,6 +669,8 @@ impl EditorHost for SimpleHost {
             branch: self.branch.clone(),
             agent_running: self.agent_running,
             active_symbol: self.active_symbol.clone(),
+            status_replacement: self.status_replacement.clone(),
+            toolbar_replacement: self.toolbar_replacement.clone(),
             ..ChromeInfo::default()
         }
     }

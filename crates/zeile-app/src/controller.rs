@@ -2976,6 +2976,8 @@ impl EditorHost for Controller {
             agent_running: self.agent_running(),
             active_symbol: self.active_symbol(),
             layout: self.config.config().layout.clone(),
+            status_replacement: self.chrome_replacement(crate::replacements::Surface::StatusLine),
+            toolbar_replacement: self.chrome_replacement(crate::replacements::Surface::Toolbar),
         }
     }
 

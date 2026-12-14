@@ -951,7 +951,8 @@ pub record EditorLayout {
 ///   `"project_picker"`, `"buffer_picker"`, `"global_search"`, `"theme_picker"`,
 ///   `"keymap_picker"`, `"outline"`, `"diagnostics"`, `"file_tree"`, `"wrapped"`,
 ///   `"git_status"`, `"org_mode"`, `"vault_graph"`, `"agent_studio"`, `"terminal_panel"`,
-///   `"forge_reviews"` and `"editing"`. A panel
+///   `"forge_reviews"`, `"editing"`, `"status_line"` and `"toolbar"`. The last two draw
+///   the plugin's `"status"` or `"toolbar"` surface items in place of the bar. A panel
 ///   with `layout: "canvas"` fills the editor like the surface it replaces. The built-in
 ///   surface opens instead while the plugin is missing, awaits approval, or fails to
 ///   render. Empty (the default) keeps every built-in surface.

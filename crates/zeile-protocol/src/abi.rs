@@ -1757,6 +1757,8 @@ pub const REPLACEABLE_SURFACES: &[&str] = &[
     "terminal_panel",
     "forge_reviews",
     "editing",
+    "status_line",
+    "toolbar",
 ];
 
 const fn default_true() -> bool {

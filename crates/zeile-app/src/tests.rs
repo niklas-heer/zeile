@@ -7951,10 +7951,10 @@ fn workshop_inspection_finds_generated_ids_and_keeps_native_settings_explicit() 
             .contains("buffer.")
     );
     c.command(UiCommand::InspectElement {
-        target: "status".into(),
+        target: "tabs".into(),
         node: "".into(),
     });
-    assert!(panel_text(&c, "inspector").contains("status is native"));
+    assert!(panel_text(&c, "inspector").contains("tabs is native"));
     assert!(!dir.join("config.mr").exists());
     c.command(UiCommand::InspectElement {
         target: "start".into(),
@@ -7962,6 +7962,18 @@ fn workshop_inspection_finds_generated_ids_and_keeps_native_settings_explicit() 
     });
     assert_eq!(active_title(&c), "my_start.mr");
     assert!(c.authoring.report(c.plugin_draft().unwrap()).unwrap().ok);
+    // The status line and the toolbar open working in-place templates.
+    for (target, title) in [
+        ("status", "my_status_line.mr"),
+        ("toolbar", "my_toolbar.mr"),
+    ] {
+        c.command(UiCommand::InspectElement {
+            target: target.into(),
+            node: "".into(),
+        });
+        assert_eq!(active_title(&c), title);
+        assert!(c.authoring.report(c.plugin_draft().unwrap()).unwrap().ok);
+    }
 }
 
 #[test]

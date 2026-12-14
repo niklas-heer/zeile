@@ -44,6 +44,10 @@ pub(crate) enum Surface {
     TerminalPanel,
     ForgeReviews,
     Editing,
+    /// The status line, drawn in place from the plugin's `status` surface items.
+    StatusLine,
+    /// The command strip, drawn in place from the plugin's `toolbar` surface items.
+    Toolbar,
 }
 
 /// How the built-in surface is presented, which decides what a replacement closes on the
@@ -56,10 +60,12 @@ enum Presentation {
     Picker,
     /// A sidebar plugin panel.
     Panel,
+    /// Always-visible editor chrome the plugin's surface items fill in place.
+    Chrome,
 }
 
 impl Surface {
-    pub(crate) const ALL: [Self; 21] = [
+    pub(crate) const ALL: [Self; 23] = [
         Self::StartPage,
         Self::GitWorkbench,
         Self::AgentStudio,
@@ -81,6 +87,8 @@ impl Surface {
         Self::TerminalPanel,
         Self::ForgeReviews,
         Self::Editing,
+        Self::StatusLine,
+        Self::Toolbar,
     ];
 
     /// The key `EditorConfig.replacements` names this surface by.
@@ -107,6 +115,8 @@ impl Surface {
             Self::TerminalPanel => "terminal_panel",
             Self::ForgeReviews => "forge_reviews",
             Self::Editing => "editing",
+            Self::StatusLine => "status_line",
+            Self::Toolbar => "toolbar",
         }
     }
 
@@ -137,6 +147,29 @@ impl Surface {
             .find(|s| s.builtin_plugin() == Some(name))
     }
 
+    /// Whether this surface is chrome a plugin fills in place rather than a view it opens.
+    pub(crate) const fn is_chrome(self) -> bool {
+        matches!(self.presentation(), Presentation::Chrome)
+    }
+
+    /// The surface item slot whose items fill this chrome in place.
+    pub(crate) const fn chrome_slot(self) -> Option<&'static str> {
+        match self {
+            Self::StatusLine => Some("status"),
+            Self::Toolbar => Some("toolbar"),
+            _ => None,
+        }
+    }
+
+    /// The chrome surface an inspect-mode layout region names.
+    pub(crate) fn for_region(target: &str) -> Option<Self> {
+        match target {
+            "status" | "status_line" => Some(Self::StatusLine),
+            "toolbar" => Some(Self::Toolbar),
+            _ => None,
+        }
+    }
+
     const fn presentation(self) -> Presentation {
         match self {
             Self::StartPage | Self::GitWorkbench | Self::AgentStudio | Self::Settings => {
@@ -159,6 +192,7 @@ impl Surface {
             | Self::TerminalPanel
             | Self::ForgeReviews
             | Self::Editing => Presentation::Panel,
+            Self::StatusLine | Self::Toolbar => Presentation::Chrome,
         }
     }
 }
@@ -197,11 +231,27 @@ impl Surface {
             Self::TerminalPanel => "Terminal panel",
             Self::ForgeReviews => "Forge reviews",
             Self::Editing => "Editing tools",
+            Self::StatusLine => "Status line",
+            Self::Toolbar => "Toolbar",
         }
     }
 }
 
 impl Controller {
+    /// Puts the built-in `surface` back, as "Use default" in the tool picker does.
+    pub(crate) fn restore_default_tool(&mut self, surface: Surface) {
+        if self.replacement_for(surface).is_none() {
+            return;
+        }
+        let choice = ToolChoice {
+            label: "Use default".into(),
+            detail: surface.label().into(),
+            current: false,
+            plugin: None,
+        };
+        self.apply_tool_choice(surface, self.config.generation(), &choice);
+    }
+
     pub(crate) fn tool_choices(&self, surface: Surface) -> Vec<ToolChoice> {
         let current = self.replacement_for(surface);
         let mut choices = vec![ToolChoice {
@@ -286,6 +336,7 @@ impl Controller {
         if self.commit_config(&next) {
             let tool = surface.label();
             let message = match &choice.plugin {
+                Some((name, _)) if surface.is_chrome() => format!("{name} now draws the {tool}"),
                 Some((name, _)) => format!("{tool} now opens {name}"),
                 None => format!("Restored the default for {tool}"),
             };
@@ -303,16 +354,39 @@ impl Controller {
         (surface.builtin_plugin() != Some(plugin.as_str())).then(|| plugin.clone())
     }
 
+    /// The plugin drawing `surface` in place now, for the status line and the toolbar.
+    ///
+    /// The built-in chrome comes back whenever the replacement cannot stand in: the plugin
+    /// is not runnable or contributes nothing to the slot, or a trusted prompt (capability
+    /// approval, quit confirmation) is on screen.
+    pub(crate) fn chrome_replacement(&self, surface: Surface) -> Option<String> {
+        let slot = surface.chrome_slot()?;
+        let plugin = self.replacement_for(surface)?;
+        if self.prompt.is_some() || self.quit_confirm.is_some() {
+            return None;
+        }
+        self.plugins.plugin(&plugin).filter(|p| p.is_runnable())?;
+        self.extensions
+            .items
+            .iter()
+            .any(|i| i.plugin == plugin && i.slot == slot)
+            .then_some(plugin)
+    }
+
     /// Whether `surface`'s replacement panel is on screen now.
     pub(crate) fn replacement_shown(&self, surface: Surface) -> bool {
-        self.replacement_for(surface).is_some_and(|plugin| {
-            !self.sidebar.is_empty() && self.sidebar_plugin.as_deref() == Some(plugin.as_str())
-        })
+        !surface.is_chrome()
+            && self.replacement_for(surface).is_some_and(|plugin| {
+                !self.sidebar.is_empty() && self.sidebar_plugin.as_deref() == Some(plugin.as_str())
+            })
     }
 
     /// Shows `surface`'s replacement panel. Returns false when no replacement is
     /// configured or it cannot be shown now; the caller then opens the built-in surface.
     pub(crate) fn open_replacement(&mut self, surface: Surface) -> bool {
+        if surface.is_chrome() {
+            return false;
+        }
         let Some(plugin) = self.replacement_for(surface) else {
             return false;
         };
@@ -361,7 +435,7 @@ impl Controller {
                 self.ws.keymap_mut().reset_pending();
             }
             Presentation::Picker => self.close_overlay(),
-            Presentation::Panel => {}
+            Presentation::Panel | Presentation::Chrome => {}
         }
         if view.panel.layout == "picker" {
             return self.present_picker(&plugin, &view);
@@ -424,9 +498,10 @@ impl Controller {
         {
             return false;
         }
-        let surface = Surface::ALL
-            .into_iter()
-            .find(|s| s.presentation() != Presentation::Panel && self.replacement_shown(*s));
+        let surface = Surface::ALL.into_iter().find(|s| {
+            matches!(s.presentation(), Presentation::Page | Presentation::Picker)
+                && self.replacement_shown(*s)
+        });
         surface.is_some_and(|s| self.close_replacement(s))
     }
 }
@@ -689,5 +764,105 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
         c.open_start_page();
         assert!(c.start.is_some(), "the built-in opens under the prompt");
         assert!(c.capability_prompt().is_some(), "the prompt stays");
+    }
+
+    fn chrome_plugins() -> [(&'static str, String); 2] {
+        [
+            ("bar", crate::templates::chrome_source("bar", "status")),
+            ("tbar", crate::templates::chrome_source("tbar", "toolbar")),
+        ]
+    }
+
+    fn inspector(c: &mut Controller, name: &str) {
+        c.command(UiCommand::PluginAction {
+            plugin: crate::inspector::INSPECTOR.into(),
+            action: zeile_protocol::Action::new(name),
+        });
+    }
+
+    #[test]
+    fn chrome_templates_replace_the_status_line_and_toolbar_in_place_and_restore() {
+        let [(bar, status), (tbar, toolbar)] = chrome_plugins();
+        let mut c = controller(
+            "replace-chrome",
+            r#""status_line": "bar", "toolbar": "tbar""#,
+            &[(bar, &status), (tbar, &toolbar)],
+        );
+        c.poll_extensions();
+        let chrome = c.chrome();
+        assert_eq!(chrome.status_replacement.as_deref(), Some("bar"));
+        assert_eq!(chrome.toolbar_replacement.as_deref(), Some("tbar"));
+        for (plugin, slot) in [("bar", "status"), ("tbar", "toolbar")] {
+            assert!(
+                c.surface_items()
+                    .iter()
+                    .any(|i| i.plugin == plugin && i.slot == slot && i.node.id == "position"),
+                "{plugin} publishes its {slot} items"
+            );
+        }
+        // Chrome is drawn in place: it never takes the sidebar or an entry point.
+        assert!(!c.open_replacement(Surface::StatusLine));
+        assert!(!c.replacement_shown(Surface::Toolbar));
+        assert_eq!(sidebar_plugin(&c), None);
+
+        // A toolbar item's action runs through the plugin's `update`.
+        let panes = c.ws.layout().panes().len();
+        c.command(UiCommand::PluginAction {
+            plugin: "tbar".into(),
+            action: zeile_protocol::Action::new("split"),
+        });
+        assert_eq!(
+            c.ws.layout().panes().len(),
+            panes + 1,
+            "{:?}",
+            c.ws.status()
+        );
+
+        // Inspecting the replaced line opens the replacement's own source.
+        c.inspect_element("status", "status-bar");
+        let (draft, _) = c.plugin_draft().expect("a draft opens");
+        let text = c.text_doc(draft).unwrap().text().to_string();
+        assert!(text.contains("slot: \"status\""), "{text}");
+
+        // The host-owned Default button restores the built-in line, and only that one.
+        let path = c.config.path().unwrap().to_path_buf();
+        std::fs::write(&path, zeile_protocol::render_config_mr(c.config.config())).unwrap();
+        inspector(&mut c, "inspector:restore_tool:status_line");
+        assert!(!c.config.config().replacements.contains_key("status_line"));
+        assert_eq!(c.chrome().status_replacement, None);
+        assert_eq!(c.chrome().toolbar_replacement.as_deref(), Some("tbar"));
+        inspector(&mut c, "inspector:restore_tool:toolbar");
+        assert_eq!(c.chrome().toolbar_replacement, None);
+    }
+
+    #[test]
+    fn chrome_falls_back_to_the_built_in_when_the_replacement_cannot_stand_in() {
+        let [(_, status), _] = chrome_plugins();
+        let silent = DASHBOARD.replace("\"canvas\"", "\"sidebar\"");
+        let mut c = controller(
+            "replace-chrome-fallback",
+            r#""status_line": "pending_bar", "toolbar": "silent""#,
+            &[("pending_bar", &status), ("silent", &silent)],
+        );
+        c.poll_extensions();
+        // Waiting for approval, and contributing nothing to the slot, both keep the default.
+        assert_eq!(c.chrome().status_replacement, None);
+        assert_eq!(c.chrome().toolbar_replacement, None);
+    }
+
+    #[test]
+    fn inspecting_the_built_in_chrome_opens_a_working_template() {
+        let mut c = controller("replace-chrome-inspect", ":", &[]);
+        for (region, slot, surface) in [
+            ("status", "status", Surface::StatusLine),
+            ("toolbar", "toolbar", Surface::Toolbar),
+        ] {
+            c.inspect_element(region, "status-bar");
+            let (draft, _) = c.plugin_draft().expect("a template opens");
+            let text = c.text_doc(draft).unwrap().text().to_string();
+            assert!(text.contains(&format!("slot: \"{slot}\"")), "{text}");
+            assert_eq!(c.authoring.workshop.target(draft), Some(surface));
+            zeile_protocol::compile_plugin(&text, false).expect("the template compiles");
+        }
     }
 }

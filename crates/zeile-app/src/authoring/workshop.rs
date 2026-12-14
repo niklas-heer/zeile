@@ -145,6 +145,7 @@ impl Controller {
         let surface = Surface::ALL
             .into_iter()
             .find(|s| s.id() == target)
+            .or_else(|| Surface::for_region(target))
             .or_else(|| named.and_then(Surface::for_plugin));
         let owner = named.map(str::to_owned).or_else(|| {
             surface.and_then(|s| {
@@ -165,7 +166,10 @@ impl Controller {
             // Native pages do not have a Morrow source file. Start a new draft,
             // never overwrite an installed plugin or silently change the tool.
             let name = format!("my_{}", surface.id());
-            let source = crate::templates::plugin_source(&name);
+            let source = match surface.chrome_slot() {
+                Some(slot) => crate::templates::chrome_source(&name, slot),
+                None => crate::templates::plugin_source(&name),
+            };
             let id = self.open_scratch(&format!("{name}.mr"), &source, LanguageId::Morrow);
             self.authoring.workshop.target = Some((id, surface));
             self.workshop_checkpoint();

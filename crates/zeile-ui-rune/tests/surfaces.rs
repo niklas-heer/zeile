@@ -468,3 +468,123 @@ fn repeated_source_panels_keep_independent_keys_and_dispatch_to_the_owner() {
     assert!(find(&rt, &format!("source-{}-1", pane.0)).is_none());
     assert!(find(&rt, &format!("source-{}-2", pane.0)).is_some());
 }
+
+fn chrome_items() -> Vec<SurfaceItem> {
+    let mut items = vec![
+        item(
+            "bar",
+            SurfaceItem::STATUS,
+            node("pos", "Ln 1", "", Some("bar.pos")),
+            None,
+        ),
+        item(
+            "bar",
+            SurfaceItem::TOOLBAR,
+            node("build", "Build", "terminal", Some("bar.build")),
+            None,
+        ),
+        item(
+            "acme",
+            SurfaceItem::STATUS,
+            node("lint", "2 lint", "alert", Some("lint.open")),
+            None,
+        ),
+    ];
+    // A flood of long labels must stay bounded inside the replaced bars.
+    for i in 0..30 {
+        items.push(item(
+            "bar",
+            SurfaceItem::STATUS,
+            node(&format!("flood-{i}"), &"wide ".repeat(40), "", None),
+            None,
+        ));
+    }
+    items
+}
+
+#[test]
+fn a_replacement_draws_the_status_line_and_toolbar_in_place_and_dispatches() {
+    let mut h = SimpleHost::new(Workspace::with_text(RUST));
+    h.set_surface_items(chrome_items());
+    h.set_chrome_replacements(Some("bar"), Some("bar"));
+    let mut rt = runtime_sized(h, (900.0, 600.0));
+
+    // The plugin's items fill the bars; the built-in sections give way.
+    assert!(find(&rt, "replacement-status").is_some());
+    assert!(find(&rt, "replacement-toolbar").is_some());
+    assert!(find(&rt, "status-left").is_none());
+    assert!(find(&rt, "btn-git").is_none());
+    assert!(find(&rt, "project-selector").is_none());
+    // The host keeps the mode, the palette launcher, the inspect toggle, other plugins'
+    // items, and the restore buttons.
+    assert!(find(&rt, "mode-pill").is_some());
+    assert!(find(&rt, "palette-launcher").is_some());
+    assert!(find(&rt, "surface-status-acme-lint").is_some());
+    assert!(find(&rt, "surface-status-bar-pos").is_some());
+    assert!(find(&rt, "surface-toolbar-bar-build").is_some());
+
+    // Bounded: everything stays inside the bar, and no group collapses to zero width.
+    let [bx, _, bw, _] = el(&rt, "status-bar").rect;
+    for key in [
+        "replacement-status",
+        "restore-status_line",
+        "mode-pill",
+        "surface-status-acme-lint",
+    ] {
+        let [x, _, w, _] = el(&rt, key).rect;
+        assert!(w > 0.0, "{key} has width");
+        assert!(
+            x >= bx - 0.5 && x + w <= bx + bw + 0.5,
+            "{key} inside the bar"
+        );
+    }
+    let [tx, _, tw, _] = el(&rt, "top-bar").rect;
+    for key in ["replacement-toolbar", "restore-toolbar"] {
+        let [x, _, w, _] = el(&rt, key).rect;
+        assert!(w > 0.0, "{key} has width");
+        assert!(
+            x >= tx - 0.5 && x + w <= tx + tw + 0.5,
+            "{key} inside the strip"
+        );
+    }
+
+    // Plugin actions reach the plugin; the restore buttons reach the host.
+    rt.click("surface-status-bar-pos");
+    rt.click("surface-toolbar-bar-build");
+    rt.click("restore-status_line");
+    rt.click("restore-toolbar");
+    settle(&mut rt);
+    let sent: Vec<(String, String)> = host(&rt)
+        .commands()
+        .iter()
+        .filter_map(|c| match c {
+            UiCommand::PluginAction { plugin, action } => {
+                Some((plugin.clone(), action.name.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    for want in [
+        ("bar", "bar.pos"),
+        ("bar", "bar.build"),
+        ("inspector", "inspector:restore_tool:status_line"),
+        ("inspector", "inspector:restore_tool:toolbar"),
+    ] {
+        assert!(
+            sent.iter().any(|(p, a)| p == want.0 && a == want.1),
+            "{want:?} in {sent:?}"
+        );
+    }
+}
+
+#[test]
+fn a_replacement_with_nothing_to_draw_keeps_the_built_in_chrome() {
+    let mut h = SimpleHost::new(Workspace::with_text(RUST));
+    h.set_surface_items(sample_items());
+    h.set_chrome_replacements(Some("silent"), Some("silent"));
+    let rt = runtime_sized(h, (900.0, 600.0));
+    assert!(find(&rt, "replacement-status").is_none());
+    assert!(find(&rt, "status-left").is_some());
+    assert!(find(&rt, "btn-git").is_some());
+    assert!(find(&rt, "restore-status_line").is_none());
+}

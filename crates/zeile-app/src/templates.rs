@@ -128,6 +128,98 @@ test "view shows the buffer path and line count" {
 }
 "#;
 
+/// The entry file of a plugin that draws the status line or the toolbar in place;
+/// `{{name}}`, `{{title}}`, `{{slot}}` and `{{where}}` are substituted.
+const CHROME_TEMPLATE: &str = r#"import editor
+
+/// {{title}} draws the {{where}} in place of the built-in one.
+///
+/// Every `editor.Surface` with slot "{{slot}}" in `view` becomes one item of the
+/// {{where}}, and a click runs its action through `update`. Try it in the Inspector,
+/// install it, and choose it for the {{where}}. Zeile always keeps the mode, the `:`
+/// prompt and messages, and a Default button that restores the built-in {{where}}.
+
+pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(
+        commands: ["top": "Go to the first line", "split": "Split the pane"],
+        live: true,
+    )
+}
+
+pub pure fn init() -> editor.StateEnvelope {
+    editor.StateEnvelope()
+}
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+    editor.buffer_path,
+    editor.jump_to,
+    editor.set_status,
+    editor.split_pane,
+] {
+    match ev {
+        editor.Event::Action(a) => {
+            let path = editor.buffer_path()
+            let _ = if a.name == "top" {
+                if path.is_empty() {
+                    editor.set_status("Save the file to jump in it")
+                } else {
+                    editor.jump_to(path, 0)
+                }
+            } else {
+                if a.name == "split" { editor.split_pane("vertical", -1) } else { false }
+            }
+            state
+        },
+        _ => state,
+    }
+}
+
+pure fn item(id: String, icon: String, text: String, action: Option<editor.Action>) -> editor.Surface {
+    editor.Surface(slot: "{{slot}}", node: editor.UiNode(
+        id: id, kind: editor.NodeKind::Button, icon: icon, text: text, action: action,
+    ))
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [
+    editor.buffer_path,
+    editor.cursor_line,
+    editor.line_count,
+]
+    ensures !result.title.is_empty()
+{
+    let path = editor.buffer_path()
+    let file = if path.is_empty() { "untitled" } else { path }
+    let line = (editor.cursor_line() + 1).to_string()
+    let position = "Ln " + line + " of " + editor.line_count().to_string()
+    editor.PluginView(
+        title: "{{title}}",
+        surfaces: [
+            item("file", "file", file, None),
+            item("position", "", position, Some(editor.Action(name: "top"))),
+            item("split", "split", "Split", Some(editor.Action(name: "split"))),
+        ],
+    )
+}
+
+test "the view draws the {{where}} items" {
+    mock editor.buffer_path = || "src/lib.rs"
+    mock editor.cursor_line = || 4
+    mock editor.line_count = || 42
+    let v = view(init())
+    assert_eq(v.surfaces[0].slot, "{{slot}}")
+    assert_eq(v.surfaces[0].node.text, "src/lib.rs")
+    assert_eq(v.surfaces[1].node.text, "Ln 5 of 42")
+    assert_eq(v.surfaces[2].node.action, Some(editor.Action(name: "split")))
+}
+
+test "an unsaved buffer shows untitled" {
+    mock editor.buffer_path = || ""
+    mock editor.cursor_line = || 0
+    mock editor.line_count = || 1
+    assert_eq(view(init()).surfaces[0].node.text, "untitled")
+}
+"#;
+
 /// The theme entry file; `{{name}}` and `{{title}}` are substituted.
 const THEME_TEMPLATE: &str = r##"import editor
 
@@ -214,6 +306,21 @@ pub(crate) fn plugin_source(name: &str) -> String {
         .replace("{{title}}", &title_case(name))
 }
 
+/// The Morrow source of a plugin named `name` that fills the `slot` chrome (`status` or
+/// `toolbar`) in place.
+pub(crate) fn chrome_source(name: &str, slot: &str) -> String {
+    let place = if slot == "toolbar" {
+        "toolbar"
+    } else {
+        "status line"
+    };
+    CHROME_TEMPLATE
+        .replace("{{name}}", name)
+        .replace("{{title}}", &title_case(name))
+        .replace("{{slot}}", slot)
+        .replace("{{where}}", place)
+}
+
 /// The Morrow theme entry source for `name`.
 pub(crate) fn theme_source(name: &str) -> String {
     THEME_TEMPLATE
@@ -223,7 +330,7 @@ pub(crate) fn theme_source(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{plugin_source, theme_source};
+    use super::{chrome_source, plugin_source, theme_source};
 
     /// Compiles `source` with its test blocks and runs them with `morrow::run_tests`.
     fn run_morrow_tests(source: &str) -> (usize, usize) {
@@ -250,6 +357,16 @@ mod tests {
         }
         zeile_protocol::compile_plugin(&src, false).expect("the plugin ABI is complete");
         assert_eq!(run_morrow_tests(&src), (3, 0));
+    }
+
+    #[test]
+    fn the_chrome_templates_compile_and_their_tests_pass() {
+        for slot in ["status", "toolbar"] {
+            let src = chrome_source("my_bar", slot);
+            assert!(src.contains(&format!("slot: \"{slot}\"")));
+            zeile_protocol::compile_plugin(&src, false).expect("the plugin ABI is complete");
+            assert_eq!(run_morrow_tests(&src), (2, 0));
+        }
     }
 
     #[test]

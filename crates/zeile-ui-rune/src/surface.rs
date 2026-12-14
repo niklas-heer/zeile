@@ -223,24 +223,111 @@ fn group(key: &str, max_w: f32, chips: Vec<El>) -> Option<El> {
     )
 }
 
-/// Status line contributions.
-pub(crate) fn status_items(s: &UiState, t: &Theme) -> Option<El> {
-    let chips = slot_items(s.host.surface_items(), SurfaceItem::STATUS, MAX_STATUS)
+/// Status line contributions of every plugin but `except`, the one replacing the line.
+pub(crate) fn status_items(s: &UiState, t: &Theme, except: Option<&str>) -> Option<El> {
+    let items = others(s.host.surface_items(), except);
+    let chips = slot_items(&items, SurfaceItem::STATUS, MAX_STATUS)
         .into_iter()
         .map(|i| chip(t, SurfaceItem::STATUS, i, 11.0, 18.0))
         .collect();
     group("surface-status", 420.0, chips)
 }
 
-/// Command strip contributions.
-pub(crate) fn toolbar_items(s: &UiState, t: &Theme, compact: bool) -> Option<El> {
+/// Command strip contributions of every plugin but `except`, the one replacing the strip.
+pub(crate) fn toolbar_items(
+    s: &UiState,
+    t: &Theme,
+    compact: bool,
+    except: Option<&str>,
+) -> Option<El> {
     let h = if compact { 22.0 } else { 26.0 };
     let size = if compact { 11.0 } else { 12.0 };
-    let chips = slot_items(s.host.surface_items(), SurfaceItem::TOOLBAR, MAX_TOOLBAR)
+    let items = others(s.host.surface_items(), except);
+    let chips = slot_items(&items, SurfaceItem::TOOLBAR, MAX_TOOLBAR)
         .into_iter()
         .map(|i| chip(t, SurfaceItem::TOOLBAR, i, size, h))
         .collect();
     group("surface-toolbar", 360.0, chips)
+}
+
+fn others(items: &[SurfaceItem], except: Option<&str>) -> Vec<SurfaceItem> {
+    items
+        .iter()
+        .filter(|i| Some(i.plugin.as_str()) != except)
+        .cloned()
+        .collect()
+}
+
+/// Most items a plugin standing in for the status line or toolbar draws.
+pub(crate) const MAX_REPLACEMENT: usize = 12;
+/// Narrowest a replacement group shrinks to, so a crowded bar never clips it to nothing.
+const REPLACEMENT_MIN_W: f32 = 48.0;
+
+/// `plugin`'s `slot` items standing in for the built-in status line or toolbar, in a
+/// bounded group that grows into the room the built-in sections leave. `None` when the
+/// plugin has nothing drawable there, so the caller draws the built-in instead.
+pub(crate) fn replacement_items(
+    s: &UiState,
+    t: &Theme,
+    slot: &str,
+    plugin: &str,
+    size: f32,
+    h: f32,
+) -> Option<El> {
+    let own: Vec<SurfaceItem> = s
+        .host
+        .surface_items()
+        .iter()
+        .filter(|i| i.plugin == plugin)
+        .cloned()
+        .collect();
+    let chips: Vec<El> = slot_items(&own, slot, MAX_REPLACEMENT)
+        .into_iter()
+        .map(|i| chip(t, slot, i, size, h))
+        .collect();
+    if chips.is_empty() {
+        return None;
+    }
+    Some(
+        row()
+            .key(format!("replacement-{slot}"))
+            .gap(4.0)
+            .center_y()
+            .grow(1.0)
+            .w(0.0)
+            .min_w(REPLACEMENT_MIN_W)
+            .clip_x()
+            .clip_fade_x_edges(0.0, 12.0)
+            .children(chips),
+    )
+}
+
+/// The host-owned button that puts the built-in `surface` (`status_line` or `toolbar`)
+/// back. It sits outside the plugin's group, so the plugin cannot hide or restyle it.
+pub(crate) fn restore_default(t: &Theme, surface: &str, h: f32) -> El {
+    let action = zeile_protocol::Action::new(format!("inspector:restore_tool:{surface}"));
+    row()
+        .key(format!("restore-{surface}"))
+        .h(h)
+        .px(5.0)
+        .radius(5.0)
+        .center_y()
+        .shrink_by(0.0)
+        .hover_fill(t.raised)
+        .label(format!("Restore the default {}", surface.replace('_', " ")))
+        .help("Plugin replacement · click to restore the default")
+        .child(
+            text("Default")
+                .font(TextStyle::new(10.5, 600.0))
+                .color(t.muted)
+                .nowrap(),
+        )
+        .on_press(move |s: &mut UiState| {
+            s.host.command(UiCommand::PluginAction {
+                plugin: "inspector".into(),
+                action: action.clone(),
+            });
+        })
 }
 
 /// Tab strip contributions, drawn on the active pane's strip only.

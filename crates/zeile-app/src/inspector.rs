@@ -467,6 +467,14 @@ impl Controller {
                     self.choose_tool(surface);
                 }
             }
+            "restore_tool" => {
+                if let Some(surface) = crate::replacements::Surface::ALL
+                    .into_iter()
+                    .find(|s| s.id() == arg)
+                {
+                    self.restore_default_tool(surface);
+                }
+            }
             "load_at_startup" => self.enable_draft_on_startup(),
             "goto_message" => {
                 if let Ok(index) = arg.parse() {

@@ -528,6 +528,12 @@ pub struct ChromeInfo {
     /// status line, and the tab strips sit, and the sidebar's edge and width. Zen mode and
     /// [`Self::minimal_mode`] still hide what they hide on top of it.
     pub layout: zeile_protocol::EditorLayout,
+    /// The approved plugin drawing the status line in place (`replacements: ["status_line":
+    /// ...]`), when it can stand in right now. The mode, prompts and messages stay.
+    pub status_replacement: Option<String>,
+    /// The approved plugin drawing the command strip in place (`"toolbar"`). The brand
+    /// mark, the palette launcher and the inspect toggle stay.
+    pub toolbar_replacement: Option<String>,
 }
 
 /// One buffer in a pane's tab strip.

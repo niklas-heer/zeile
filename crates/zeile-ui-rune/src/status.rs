@@ -35,10 +35,46 @@ pub(crate) fn status_line(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
             },
             t.hairline,
         )
-        .child(status_left(s, t, chrome))
-        .child(status_center(s, t))
-        .children(crate::surface::status_items(s, t))
-        .child(status_right(s, t, chrome))
+        .children(status_sections(s, t, chrome))
+}
+
+/// The line's sections. A replacement plugin fills the place of the left and right
+/// sections; the mode pill and the center (the `:` prompt and messages) always stay, and
+/// a host-owned button restores the default.
+fn status_sections(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> Vec<El> {
+    let replacement = chrome.status_replacement.as_deref().and_then(|plugin| {
+        crate::surface::replacement_items(
+            s,
+            t,
+            crate::host::SurfaceItem::STATUS,
+            plugin,
+            11.0,
+            18.0,
+        )
+        .map(|items| (plugin, items))
+    });
+    match replacement {
+        Some((plugin, items)) => {
+            let ws = s.host.workspace();
+            let mut out = vec![mode_pill(
+                t,
+                ws.mode(),
+                terminal_focused(s),
+                ws.keymap().preset(),
+            )];
+            out.push(status_center(s, t));
+            out.push(items);
+            out.extend(crate::surface::status_items(s, t, Some(plugin)));
+            out.push(crate::surface::restore_default(t, "status_line", 18.0));
+            out
+        }
+        None => {
+            let mut out = vec![status_left(s, t, chrome), status_center(s, t)];
+            out.extend(crate::surface::status_items(s, t, None));
+            out.push(status_right(s, t, chrome));
+            out
+        }
+    }
 }
 
 /// Whether keys go to the terminal drawer's prompt rather than the editor.

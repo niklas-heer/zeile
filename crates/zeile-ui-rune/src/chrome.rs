@@ -46,7 +46,7 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         .gap(if compact { 1.0 } else { 2.0 })
         .center_y()
         .justify_end()
-        .children(crate::surface::toolbar_items(s, t, compact))
+        .children(crate::surface::toolbar_items(s, t, compact, None))
         .child(crate::inspect::toolbar_toggle(s, t, compact))
         .child(icon_button(
             t,
@@ -174,6 +174,37 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
                 dot: None,
             },
         ));
+    // A replacement plugin fills the place of the project selector, branch badge and icon
+    // buttons. The brand mark, the palette launcher, the inspect toggle and a restore
+    // button stay with the host.
+    let (left, right) = match chrome.toolbar_replacement.as_deref().and_then(|plugin| {
+        let h = if compact { 22.0 } else { 26.0 };
+        let size = if compact { 11.0 } else { 12.0 };
+        crate::surface::replacement_items(s, t, crate::host::SurfaceItem::TOOLBAR, plugin, size, h)
+            .map(|items| (plugin, items, h))
+    }) {
+        Some((plugin, items, h)) => (
+            row()
+                .key("strip-left")
+                .grow(1.0)
+                .w(0.0)
+                .min_w(0.0)
+                .gap(if compact { 5.0 } else { 8.0 })
+                .center_y()
+                .child(brand_mark(t, compact))
+                .child(items),
+            row()
+                .key("strip-right")
+                .shrink_by(0.0)
+                .gap(if compact { 1.0 } else { 2.0 })
+                .center_y()
+                .justify_end()
+                .children(crate::surface::toolbar_items(s, t, compact, Some(plugin)))
+                .child(crate::inspect::toolbar_toggle(s, t, compact))
+                .child(crate::surface::restore_default(t, "toolbar", h)),
+        ),
+        None => (left, right),
+    };
     row()
         .key("top-bar")
         .w_full()
