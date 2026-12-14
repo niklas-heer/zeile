@@ -244,3 +244,26 @@ fn the_floating_panel_resizes_from_its_corner_by_keyboard() {
     assert_eq!(focused(&rt), None);
     assert_eq!(text(&rt), TEXT);
 }
+
+#[test]
+fn sidebar_focus_keeps_composed_text_out_of_insert_mode() {
+    let mut rt = runtime(SidebarSide::Right);
+    press(&mut rt, Key::Text("i".into()));
+    assert_eq!(host(&rt).workspace().mode(), Mode::Insert);
+    for expected in ["deploy:run", "sidebar-resize"] {
+        press(&mut rt, Key::Function(6));
+        assert_eq!(focused(&rt).as_deref(), Some(expected));
+        rt.ime(rune::Ime::Preedit("ka".into(), Some((2, 2)), Vec::new()));
+        rt.frame(1.0 / 60.0);
+        assert!(host(&rt).workspace().ime_preedit().is_none());
+        rt.ime(rune::Ime::Commit("か".into()));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(text(&rt), TEXT);
+    }
+    press(&mut rt, Key::Escape);
+    assert_eq!(focused(&rt), None);
+    assert_eq!(host(&rt).workspace().mode(), Mode::Insert);
+    rt.ime(rune::Ime::Commit("か".into()));
+    rt.frame(1.0 / 60.0);
+    assert!(text(&rt).contains('か'));
+}

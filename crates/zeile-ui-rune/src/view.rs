@@ -262,7 +262,7 @@ impl ChromeBars {
 }
 
 /// Whether the sidebar rail is open: plugin panels to show, other than a canvas showcase.
-fn has_rail(s: &UiState) -> bool {
+pub(crate) fn has_rail(s: &UiState) -> bool {
     s.host
         .sidebar()
         .iter()

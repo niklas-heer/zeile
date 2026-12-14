@@ -503,6 +503,9 @@ fn focus_route(
         || s.host.settings_view().is_some();
     let m = ev.mods;
     if ev.key == rune::Key::Function(6) && !m.ctrl && !m.alt && !m.cmd && !m.logo && !canvas_open {
+        if !view::has_rail(s) || s.host.chrome().zen_mode {
+            return None;
+        }
         if in_rail && !on_grip {
             s.dock.remember_control(tx.focused());
         }
@@ -559,7 +562,12 @@ fn sidebar_has_control(s: &UiState, key: &str) -> bool {
     })
 }
 
-fn on_ime(s: &mut UiState, ev: &Ime, _tx: &mut Tx) -> bool {
+fn on_ime(s: &mut UiState, ev: &Ime, tx: &mut Tx) -> bool {
+    // Compositions on a sidebar button or grip must not edit a document
+    // left in Insert mode. A focused text field handles its own input.
+    if tx.focus_within("sidebar") && s.host.overlay().is_none() {
+        return !tx.text_focused();
+    }
     // Text typed while inspecting goes nowhere.
     if s.inspect.active() && matches!(ev, Ime::Commit(_)) {
         return true;
