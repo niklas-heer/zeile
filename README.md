@@ -26,6 +26,12 @@ Choose **Environments** on the Start Page or run `:env`. Pick Writer to put an o
 
 [Download a setup](https://zeile.nheer.com/gallery/?category=environments) and open the file in Zeile to inspect it. Use [`zeile env export`](docs/environments.md) to share your own. The export leaves out your sessions, approvals and local server commands.
 
+### Try the development build
+
+In a [source build](#develop-zeile), press `g` in `:env` to [browse the gallery](docs/environments.md#install-a-gallery-profile). Install **Review desk**, then launch it from `:env`. Drag a grip to resize one panel or [detach it](docs/layout.md#keep-several-tools-open) into its own window. Press F6 to reach the controls.
+
+Inspect a tab or breadcrumb to [try your own navigation in place](docs/chrome.md). You can also [write a grammar](docs/languages.md#write-a-grammar) or [edit a timeline](examples/worklog/) with `zeile --scene worklog`. These changes are on `main`. The 1.0.0 downloads predate them.
+
 ## Give a file its own interface
 
 [![Three weekly trackers drawn from plain text with the Pulse plugin](site/public/assets/v010/pulse.webp)](examples/pulse/)
@@ -54,7 +60,7 @@ Press `Space b` in the Helix keymap to switch files. Run `:plugin-source buffers
 
 Select text and run `:plugin-mode editing`. Press `p` to wrap each selection in parentheses or `s` to sort selected lines and remove duplicates. Press `Esc` and undo with `u`. All [ten editing commands](plugins/editing.mr) use the same public interface available to your plugins.
 
-The [programming guide](docs/programming.md) covers native controls, plugin commands and 23 tools you can replace. Or [design a panel in the browser](https://zeile.nheer.com/#studio), choose **Save .mr** and open the file in Zeile.
+The [programming guide](docs/programming.md) covers native controls, plugin commands and tool replacements. Zeile 1.0.0 has 23 replaceable tools. The development build has 25. Or [design a panel in the browser](https://zeile.nheer.com/#studio), choose **Save .mr** and open the file in Zeile.
 
 [Press F6 to reach the sidebar](docs/accessibility.md). Tab through the controls, press Enter to run one, then press F6 again to resize the panel with the arrow keys. Escape returns to your selection.
 
