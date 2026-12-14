@@ -65,7 +65,7 @@ The app icon, Linux launcher and binaries are platform specific. Check signature
 
 Use a GitHub draft to assemble all three archives from the same commit. On Apple Silicon, run `ZEILE_BUILD=1 scripts/release --notarize` from a clean checkout. Check the stapled app and the standalone CLI, then upload the zip, tarball and `appcast.xml` to the draft. A signed dry run alone is insufficient for publication.
 
-The Mac build uses a dedicated Sparkle signing key in the login Keychain under `com.niklasheer.zeile`. Set `ZEILE_CREATE_SPARKLE_KEY=1` only when bootstrapping 1.4.0. Keep the same key for future updates. If it disappears, stop and restore it from a secure backup. Never put the private key in Git or a workflow. Check the public key in `packaging/sparkle-public-key.txt` against the first signed app.
+The Mac build uses a dedicated Sparkle signing key in the login Keychain under `com.niklasheer.zeile`. Zeile 1.4.0 was the first release to use this key. Both the bundle build and the feed verifier require its public key in `packaging/sparkle-public-key.txt`. If the Keychain entry disappears, stop and restore it from a secure backup. Never put the private key in Git or a workflow.
 
 Run `scripts/check-macos build/Zeile.app` on the Mac. On Linux, run `scripts/check-appcast /path/to/downloads 1.4.0` with OpenSSL 3 to verify the final zip against the feed. Keep the appcast in every stable release. The app reads it from the GitHub latest release URL.
 

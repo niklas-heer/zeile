@@ -44,9 +44,8 @@ def main():
     require(int(enclosure.get("length")) == archive.stat().st_size, "Wrong zip length")
     key = plist["SUPublicEDKey"]
     pin = Path(__file__).resolve().parents[1] / "packaging/sparkle-public-key.txt"
-    require(pin.exists() or version == "1.4.0", "Missing original signing key pin")
-    if pin.exists():
-        require(key == pin.read_text().strip(), "Unexpected Sparkle key")
+    require(pin.is_file(), "Missing original signing key pin")
+    require(key == pin.read_text().strip(), "Unexpected Sparkle key")
     public = b64decode(key, validate=True)
     signature = b64decode(enclosure.attrib[ns + "edSignature"], validate=True)
     require(len(public) == 32 and len(signature) == 64, "Invalid Ed25519 data")

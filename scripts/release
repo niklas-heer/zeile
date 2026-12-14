@@ -33,10 +33,6 @@ security find-identity -v -p codesigning | grep -q "$identity" || {
 
 tools="$(scripts/sparkle)/bin"
 account=com.niklasheer.zeile
-if [[ "${ZEILE_CREATE_SPARKLE_KEY:-0}" == 1 ]]; then
-  # First release only. Normal builds must fail if the original key disappears.
-  "$tools/generate_keys" --account "$account"
-fi
 ZEILE_BUILD="$build" scripts/bundle --sign "$identity"
 app="build/Zeile.app"
 plist="$app/Contents/Info.plist"

@@ -61,8 +61,8 @@ if [[ -n "$identity" ]]; then
   mkdir -p "$app/Contents/Frameworks" "$app/Contents/SharedSupport"
   cp "$sparkle/LICENSE" "$app/Contents/SharedSupport/Sparkle-LICENSE"
   pin=packaging/sparkle-public-key.txt
-  if [[ -f "$pin" && "$(cat "$pin")" != "$public_key" ]]; then
-    echo "The signing key does not match the previous release" >&2
+  if [[ ! -s "$pin" || "$(cat "$pin")" != "$public_key" ]]; then
+    echo "Missing or mismatched Zeile Sparkle public key pin" >&2
     exit 65
   fi
   framework="$app/Contents/Frameworks/Sparkle.framework"
