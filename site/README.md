@@ -80,3 +80,13 @@ After changing a preset or one of its bundled plugins, rebuild Zeile and run
 `scripts/export-environments target/release/zeile site/public/environments` from the repository root.
 The script uses a temporary home, previews each download and checks that a second import cannot overwrite it.
 Run `python3 site/check.py` to compare the exported files with their sources.
+
+## Check the film
+
+The player at [watch](https://zeile.nheer.com/watch/) uses a local MP4, English WebVTT captions and the chapter links in the guides. Keep the web copy under 25 MiB. The full 1080p YouTube upload stays in the separate film project. Use a new asset directory when you replace the film, and update the route in [wrangler.jsonc](wrangler.jsonc) and the film path and size in [film.js](film.js).
+
+The live static asset returned the entire film for a two-byte request. [film.js](film.js) handles that case so browsers can seek to a chapter. After deployment, run the following request and check for HTTP 206 and a Content-Range starting with `bytes 0-1/`.
+
+```sh
+curl -sS -D - -o /dev/null -r 0-1 https://zeile.nheer.com/assets/film-v1/why-i-built-zeile.mp4
+```

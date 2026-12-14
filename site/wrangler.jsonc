@@ -1,6 +1,7 @@
 // zeile.nheer.com — static launch site on Cloudflare Workers Assets.
 {
   "name": "zeile-site",
+  "main": "film.js",
   "compatibility_date": "2026-11-01",
   "routes": [
     { "pattern": "zeile.nheer.com", "custom_domain": true }
@@ -12,6 +13,8 @@
   },
   "assets": {
     "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/assets/film-v1/why-i-built-zeile.mp4"],
     "html_handling": "auto-trailing-slash",
     "not_found_handling": "404-page"
   }

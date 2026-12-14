@@ -163,3 +163,52 @@ test('film chapter links seek without autoplay and follow playback', () => {
     assert.match(current(), /ticket desk/);
     dom.window.close();
 });
+
+test('film byte ranges include the end byte and support open and suffix ranges', async () => {
+    const {byteRange} = await import('../film.js');
+    assert.deepEqual(byteRange('bytes=0-1', 100), [0, 1]);
+    assert.deepEqual(byteRange('bytes=90-150', 100), [90, 99]);
+    assert.deepEqual(byteRange('bytes=90-', 100), [90, 99]);
+    assert.deepEqual(byteRange('bytes=-20', 100), [80, 99]);
+    assert.deepEqual(byteRange('bytes=100-', 100), []);
+    assert.deepEqual(byteRange('bytes=-0', 100), []);
+    assert.equal(byteRange('bytes=1-2,5-9', 100), null);
+    assert.equal(byteRange(null, 100), null);
+});
+
+test('film route and fallback length match the deployed asset', async () => {
+    const {filmPath, filmBytes} = await import('../film.js');
+    const {statSync} = await import('node:fs');
+    assert.equal(statSync(new URL('../public'+filmPath, import.meta.url)).size, filmBytes);
+    assert.ok(read('wrangler.jsonc').includes(JSON.stringify(filmPath)));
+    assert.ok(read('public/watch/index.html').includes('src="'+filmPath+'"'));
+});
+
+test('film worker streams a requested slice across chunks without a size header', async t => {
+    const {default: worker, filmPath, filmBytes} = await import('../film.js');
+    // Workers use this stream to set Content-Length on the wire.
+    t.after(() => { delete globalThis.FixedLengthStream; });
+    globalThis.FixedLengthStream = class extends TransformStream {
+        constructor(length) {
+            assert.equal(length, 4);
+            super();
+        }
+    };
+    const env = {ASSETS: {fetch: () => new Response(new ReadableStream({
+        start(controller) {
+            for (const text of ['012', '345', '678', '9']) {
+                controller.enqueue(new TextEncoder().encode(text));
+            }
+            controller.close();
+        },
+    }))}};
+    const get = headers => worker.fetch(new Request('https://zeile.nheer.com'+filmPath, {headers}), env);
+    const response = await get({Range: 'bytes=4-7'});
+    assert.equal(response.status, 206);
+    assert.equal(response.headers.get('Content-Range'), 'bytes 4-7/'+filmBytes);
+    assert.equal(await response.text(), '4567');
+    assert.equal((await get({Range: 'bytes='+filmBytes+'-'})).status, 416);
+    const changed = await get({Range: 'bytes=4-7', 'If-Range': '"previous"'});
+    assert.equal(changed.status, 200);
+    assert.equal(await changed.text(), '0123456789');
+});
