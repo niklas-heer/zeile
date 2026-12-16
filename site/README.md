@@ -1,6 +1,6 @@
 # Publishing Zeile
 
-The Cloudflare Worker `zeile-site` serves [zeile.nheer.com](https://zeile.nheer.com) directly from [public](public/). The [Wrangler configuration](wrangler.jsonc) binds only that hostname. The site serves static files and a generated registry. It needs no external fonts or API credentials.
+The Cloudflare Worker `zeile-site` serves [zeile.nheer.io](https://zeile.nheer.io) directly from [public](public/). The [Wrangler configuration](wrangler.jsonc) keeps zeile.nheer.com on the same Worker for [older editors](../decisions/2026-12-16_012332321_keep-the-original-zeile-registry-reachable-without-redirects.md). A redirect rule in the nheer.com zone sends visitors to the new host with the same path and query. It excludes `/registry/v1.json`. Keep that file reachable over HTTPS without redirects on both hosts.
 
 ## Build the documentation
 
@@ -37,7 +37,7 @@ From the repository root, run `scripts/build-registry /path/to/extracted/zeile` 
 
 ## Check the plugin builder
 
-Use the binary from the public download to test the [plugin builder](https://zeile.nheer.com/#studio). Try both layouts, change the panel title and toggle the jump list. Choose **Save .mr** and run `zeile plugin check` with the downloaded file. Only the version with jump actions should request permission to move around the editor.
+Use the binary from the public download to test the [plugin builder](https://zeile.nheer.io/#studio). Try both layouts, change the panel title and toggle the jump list. Choose **Save .mr** and run `zeile plugin check` with the downloaded file. Only the version with jump actions should request permission to move around the editor.
 
 Extract the Linux archive. Run `./zeile --scene board` and `./zeile --scene morrow`. Check the packaged [programming guide](../docs/programming.md) against the bundled plugin sources.
 
@@ -71,18 +71,22 @@ Run `scripts/check-macos build/Zeile.app` on the Mac. On Linux, run `scripts/che
 
 Download the Mac files from the draft, compare their SHA-256 digests with the Mac build and combine them with the Linux digest in `SHA256SUMS`. Upload that file and the Linux tarball. Check the draft contents against the build outputs before pushing the annotated version tag and publishing. Download all five files again into an empty folder and run `sha256sum -c SHA256SUMS` before updating the site.
 
-From this directory, review the hostname and authenticate Wrangler with the account that manages the zone. Wrangler checks the generated docs, release links and registry before uploading. The second command publishes to production.
+From this directory, review the hostname and authenticate Wrangler with the account that manages the zone. Wrangler checks the generated docs, release links and registry before uploading. Set `COUNTER_SERVICE` to the name of the private Worker that exposes `ZeileMetrics`. The second Wrangler command publishes to production.
 
 ```sh
-npx --yes wrangler@4.173.1 deploy --dry-run
-npx --yes wrangler@4.173.1 deploy
+node config.mjs
+npx --yes wrangler@4.173.1 deploy --dry-run -c .wrangler/production.json
+npx --yes wrangler@4.173.1 deploy -c .wrangler/production.json
+node verify.mjs
 ```
 
 Check the homepage, `/docs/`, all three downloads and the checksums and a missing URL. Test the retry limit, gallery and guide search on a phone and desktop. If a deployment fails those checks, inspect `wrangler deployments list` and use `wrangler rollback` with the previous good version ID.
 
-## Use another project subdomain
+## Check links and counters
 
-For a sibling project, give its Worker a distinct name and bind only its own hostname, such as `myproject.nheer.com`, with `custom_domain: true`. First check that the hostname is free. Keep the configuration and assets in that project’s repository. Each project can then deploy separately under the existing domain. Leave the root domain, wildcard records and Zeile’s Worker alone.
+Run `node verify.mjs` from this directory after publishing. Compare both registry responses with the local build. Open [the old studio link](https://zeile.nheer.com/#studio) and check that the browser lands on the plugin builder. To restore the old site, disable only the Zeile redirect rule in the nheer.com zone. Keep both Worker domains attached.
+
+The homepage counts each action once per page load through a private service binding. Deploy the receiver before adding events. Only fixed action names cross the binding. The counter has no access to the plugin text or local report. Test with `npm test` after building the docs. Block `/_events/*` and check that changing the layout and saving a plugin still work.
 
 ## Update the environment downloads
 
@@ -93,12 +97,12 @@ Run `python3 site/check.py` to compare the exported files with their sources.
 
 ## Check the film
 
-The player at [watch](https://zeile.nheer.com/watch/) uses a local MP4, English WebVTT captions and the chapter links in the guides. Keep the web copy under 25 MiB. The full 1080p YouTube upload stays in the separate film project. Use a new asset directory when you replace the film, and update the route in [wrangler.jsonc](wrangler.jsonc) and the film path and size in [film.js](film.js).
+The player at [watch](https://zeile.nheer.io/watch/) uses a local MP4, English WebVTT captions and the chapter links in the guides. Keep the web copy under 25 MiB. The full 1080p YouTube upload stays in the separate film project. Use a new asset directory when you replace the film, and update the route in [wrangler.jsonc](wrangler.jsonc) and the film path and size in [film.js](film.js).
 
 The live static asset returned the entire film for a two-byte request. [film.js](film.js) handles that case so browsers can seek to a chapter. After deployment, run the following request and check for HTTP 206 and a Content-Range starting with `bytes 0-1/`.
 
 ```sh
-curl -sS -D - -o /dev/null -r 0-1 https://zeile.nheer.com/assets/film-v1/why-i-built-zeile.mp4
+curl -sS -D - -o /dev/null -r 0-1 https://zeile.nheer.io/assets/film-v1/why-i-built-zeile.mp4
 ```
 
 

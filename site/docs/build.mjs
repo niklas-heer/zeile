@@ -31,7 +31,7 @@ if (process.argv.includes('--archive')) {
     process.exit(0);
 }
 const repo = 'https://github.com/niklas-heer/zeile';
-const site = 'https://zeile.nheer.com';
+const site = 'https://zeile.nheer.io';
 const template = read('site/docs/manual.html');
 const header = template.match(/<header>.*?<\/header>/s)[0];
 const footer = template.match(/<footer>.*?<\/footer>/s)[0];
@@ -119,7 +119,8 @@ function build({tag, current, guides, article, load, resources, base}) {
         for (const a of root.querySelectorAll('a[href],img[src]')) {
             const attr = a.tagName === 'A' ? 'href' : 'src';
             let target = a.getAttribute(attr);
-            if (target.startsWith(site+'/')) target = target.slice(site.length);
+            // Guides from release tags still use the original hostname.
+            target = target.replace(/^https:\/\/zeile\.nheer\.(?:com|io)\//, '/');
             if (target.startsWith(blob+'docs/')) target = '/'+target.slice(blob.length);
             if (target.startsWith('/docs/#')) target = base + target.slice(6);
             if (!target.startsWith('#') && !target.startsWith('/') && !target.startsWith('https://')) {

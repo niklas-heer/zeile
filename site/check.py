@@ -16,7 +16,7 @@ args = parser.parse_args()
 
 ROOT = Path(__file__).resolve().parent.parent
 PUBLIC = ROOT / "site/public"
-ORIGIN = "https://zeile.nheer.com/"
+ORIGIN = "https://zeile.nheer.io/"
 VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
 TAG = f"v{VERSION}"
 ARCHIVE = f"zeile-{TAG}-x86_64-unknown-linux-gnu.tar.gz"

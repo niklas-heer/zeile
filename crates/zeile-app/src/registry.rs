@@ -13,7 +13,7 @@ use zeile_services::plugin_manager::{
     PluginBundle, install_registry_plan, registry_version, validate_name,
 };
 
-const URL: &str = "https://zeile.nheer.com/registry/v1.json";
+const URL: &str = "https://zeile.nheer.io/registry/v1.json";
 const MAX: u64 = 8 * 1024 * 1024;
 
 #[derive(Deserialize)]

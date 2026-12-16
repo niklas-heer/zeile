@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
-Sitemap: https://zeile.nheer.com/sitemap.xml
-Sitemap: https://zeile.nheer.com/docs/sitemap.xml
+Sitemap: https://zeile.nheer.io/sitemap.xml
+Sitemap: https://zeile.nheer.io/docs/sitemap.xml

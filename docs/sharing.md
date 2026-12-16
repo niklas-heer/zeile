@@ -16,7 +16,7 @@ zeile plugin update split_app
 
 Omit the final `@0.1.0` to install the newest version. Add `--json` to the registry command to see all available versions, required plugins and the latest bundle hash. Enable the plugin in `config.mr` and review its permissions in Zeile.
 
-The commands fetch one [registry file](https://zeile.nheer.com/registry/v1.json) with the system curl. To use a trusted offline copy, save it as `v1.json` and pass `--dir /path/to/its/folder` to each command. A hash checks integrity. It cannot establish who published the file. Only install from a source you trust.
+The commands fetch one [registry file](https://zeile.nheer.io/registry/v1.json) with the system curl. To use a trusted offline copy, save it as `v1.json` and pass `--dir /path/to/its/folder` to each command. A hash checks integrity. It cannot establish who published the file. Only install from a source you trust.
 
 Zeile verifies bundle contents, compiles each plugin and runs its tests before installing the group. It leaves local edits alone and refuses downgrades. Update a companion plugin separately if its installed version differs from the required one. Installation never grants a permission.
 

@@ -11,6 +11,21 @@ const root = read('public/docs/index.html');
 const base = root.match(/data-base="([^"]+)"/)[1];
 const index = JSON.parse(read('public'+base+'search.json'));
 
+test('public pages use the project domain and keep both registry hosts configured', () => {
+    const routes = JSON.parse(read('wrangler.jsonc')).routes;
+    for (const host of ['zeile.nheer.com','zeile.nheer.io'])
+        assert.ok(routes.some(r => r.custom_domain && r.pattern === host));
+    for (const path of ['', 'watch/', 'gallery/', 'docs/', 'docs/v1.2.0/api/']) {
+        const html = read('public/'+path+'index.html');
+        assert.ok(html.includes('<link rel="canonical" href="https://zeile.nheer.io/'+path+'">'), path);
+        assert.equal(html.includes('src="/metrics.js"'), path === '');
+    }
+    for (const file of ['robots.txt','sitemap.xml','docs/sitemap.xml']) {
+        assert.match(read('public/'+file),/https:\/\/zeile\.nheer\.io\//);
+        assert.ok(!read('public/'+file).includes('zeile.nheer.com'));
+    }
+});
+
 function open(path='') {
     const dom = new JSDOM(read('public'+base+path+'index.html'),{
         runScripts:'outside-only',url:'https://zeile.test'+base+path,
@@ -156,7 +171,7 @@ test('tutorial previews and downloads use the same source', () => {
 
 test('film chapter links seek without autoplay and follow playback', () => {
     const dom = new JSDOM(read('public/watch/index.html'), {
-        url: 'https://zeile.nheer.com/watch/?t=160', runScripts: 'outside-only',
+        url: 'https://zeile.nheer.io/watch/?t=160', runScripts: 'outside-only',
     });
     const w = dom.window;
     const film = w.document.querySelector('video');
@@ -215,7 +230,7 @@ test('film worker streams a requested slice across chunks without a size header'
             controller.close();
         },
     }))}};
-    const get = headers => worker.fetch(new Request('https://zeile.nheer.com'+filmPath, {headers}), env);
+    const get = headers => worker.fetch(new Request('https://zeile.nheer.io'+filmPath, {headers}), env);
     const response = await get({Range: 'bytes=4-7'});
     assert.equal(response.status, 206);
     assert.equal(response.headers.get('Content-Range'), 'bytes 4-7/'+filmBytes);
@@ -250,4 +265,65 @@ test('Agent Studio usage stays local and reports missing measurements', async ()
     find('usage-reset').click();
     assert.equal(rows.rows.length,3);
     dom.window.close();
+});
+
+test('homepage reports each fixed action once without user input or referrers', async () => {
+    for (const privacy of [{}, {doNotTrack:'1'}, {globalPrivacyControl:true}, {webdriver:true}, {local:true}]) {
+        const dom = new JSDOM(read('public/index.html'), {
+            runScripts:'outside-only', pretendToBeVisual:true,
+            url:privacy.local ? 'http://localhost/' : 'https://zeile.nheer.io/?private=1#studio',
+        });
+        const w = dom.window;
+        for (const [k,v] of Object.entries(privacy)) Object.defineProperty(w.navigator,k,{value:v});
+        const calls = [];
+        w.fetch = async (path,options) => { calls.push([path,options]); throw Error('offline'); };
+        w.document.addEventListener('click', e => e.preventDefault());
+        w.eval(read('public/metrics.js'));
+        const find = selector => w.document.querySelector(selector);
+        find('#usage-file').dispatchEvent(new w.Event('input',{bubbles:true}));
+        assert.equal(calls.length,Object.keys(privacy).length ? 0 : 1);
+        find('#mr-title').value = 'private title';
+        for (let i=0;i<2;i++) {
+            find('#mr-title').dispatchEvent(new w.Event('input',{bubbles:true}));
+            for (const selector of ['[data-layout="canvas"]','#mr-download','nav a[href="/docs/"]',
+                'a[href="/watch/"]','.download-actions .btn','.github']) find(selector).click();
+        }
+        assert.deepEqual(calls.map(([path])=>path),Object.keys(privacy).length ? [] :
+            ['view','engage','save-plugin','docs','video','download','github'].map(name=>'/_events/'+name));
+        for (const [,options] of calls) {
+            assert.equal(options.body,undefined);
+            assert.equal(options.credentials,'omit');
+            assert.equal(options.referrerPolicy,'no-referrer');
+        }
+        dom.window.close();
+    }
+});
+
+test('only empty same-origin events reach Zeile counters', async () => {
+    const {default:worker} = await import('../worker.mjs');
+    const origin = 'https://zeile.nheer.io';
+    const calls = [];
+    const env = {
+        EVENT_LIMIT:{limit:async()=>({success:true})},
+        COUNTERS:{record:async event => {calls.push(event);return true;}},
+    };
+    const send = async (name, headers={}, options={}) => (await worker.fetch(
+        new Request(origin+'/_events/'+name, {method:'POST',headers:{
+            Origin:origin,'Sec-Fetch-Site':'same-origin','X-Site-Event':'1',...headers,
+        },...options}),env)).status;
+    for (const headers of [{DNT:'1'},{'Sec-GPC':'1'},{Origin:'https://example.org'},
+        {'User-Agent':'HeadlessChrome'},{'X-Site-Event':'0'},{'Sec-Fetch-Site':'same-site'}])
+        assert.equal(await send('view',headers),204);
+    assert.equal(await send('engage',{}, {body:'text'}),204);
+    assert.equal(await send('view?text=test'),404);
+    assert.equal(await send('other'),404);
+    assert.equal(await send('view',{}, {method:'GET'}),405);
+    assert.deepEqual(calls,[]);
+    const actions = ['view','engage','save-plugin','docs','video','download','github'];
+    for (const event of actions) assert.equal(await send(event),204);
+    env.EVENT_LIMIT.limit = async()=>({success:false});
+    assert.equal(await send('view'),204);
+    assert.deepEqual(calls,actions);
+    env.EVENT_LIMIT.limit = async()=>{throw Error('offline');};
+    assert.equal(await send('view'),503);
 });

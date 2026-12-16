@@ -988,7 +988,7 @@ pub fn scaffold_plugin_project(target_dir: &Path, name: &str) -> Result<Vec<Path
         .replace("{{name}}", name)
         .replace("{{title}}", &title);
     let readme = format!(
-        "# {title}\n\nA [Zeile](https://zeile.nheer.com/) plugin written in Morrow.\n\n\
+        "# {title}\n\nA [Zeile](https://zeile.nheer.io/) plugin written in Morrow.\n\n\
          ## Develop\n\nEdit `src/{name}.mr`. The plugin exports `init`, `update` and `view`. \
          Run these commands from this directory to check the plugin and run its tests.\n\n\
          ```sh\nzeile plugin check src/{name}.mr\nzeile plugin test src/{name}.mr\n```\n\n\

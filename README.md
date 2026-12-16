@@ -2,11 +2,11 @@
 
 **Zeile is a native Rust editor you can program in [Morrow](https://github.com/morrow-lang/morrow).** Start with a shortcut. Build a panel when you need more room. Give it a command, a mode and a place in the editor.
 
-[Design a plugin in your browser](https://zeile.nheer.com/#studio) · [What’s new in 1.6.0](docs/releases/v1.6.0.md) · [Downloads](https://github.com/niklas-heer/zeile/releases) · [Read the docs](https://zeile.nheer.com/docs/)
+[Design a plugin in your browser](https://zeile.nheer.io/#studio) · [What’s new in 1.6.0](docs/releases/v1.6.0.md) · [Downloads](https://github.com/niklas-heer/zeile/releases) · [Read the docs](https://zeile.nheer.io/docs/)
 
 <a href="https://youtu.be/-THCfU3mV8U"><img src="site/public/assets/film-v1/watch.webp" width="560" alt="Watch Why I built Zeile, a 4 minute 35 second film by Niklas Heer"></a>
 
-[Watch on YouTube](https://youtu.be/-THCfU3mV8U) · [Watch with the transcript](https://zeile.nheer.com/watch/) · Jump to [changing the file switcher](https://zeile.nheer.com/watch/?t=40) and [editing Markdown by dragging a chart](https://zeile.nheer.com/watch/?t=160).
+[Watch on YouTube](https://youtu.be/-THCfU3mV8U) · [Watch with the transcript](https://zeile.nheer.io/watch/) · Jump to [changing the file switcher](https://zeile.nheer.io/watch/?t=40) and [editing Markdown by dragging a chart](https://zeile.nheer.io/watch/?t=160).
 
 Upgrading? Keep your settings and plugins. The [compatibility guide](docs/compatibility.md) explains how to check your code against Zeile 1.6.
 
@@ -23,7 +23,7 @@ Upgrading? Keep your settings and plugins. The [compatibility guide](docs/compat
 
 **Installed with Homebrew?** Use `brew upgrade --cask zeile` or `brew upgrade --formula zeile` to match your installation. [See the upgrade guide](docs/compatibility.md#moving-from-13).
 
-To build the current source, install Git, rustup and a C/C++ toolchain. The repository pins Rust 1.100.1. See the [build guide](https://zeile.nheer.com/docs/#source) for platform dependencies.
+To build the current source, install Git, rustup and a C/C++ toolchain. The repository pins Rust 1.100.1. See the [build guide](https://zeile.nheer.io/docs/#source) for platform dependencies.
 
 ```sh
 git clone https://github.com/niklas-heer/zeile.git
@@ -34,10 +34,10 @@ cargo build --locked --release -p zeile-app
 
 ## Learn Zeile
 
-- [Build your first plugin](https://zeile.nheer.com/docs/v1.6.0/learn/). Choose a step size, download a working counter and run its test in Zeile.
-- [Find a shortcut](https://zeile.nheer.com/docs/v1.6.0/keys/) in any of the six presets.
-- [Search the Morrow API](https://zeile.nheer.com/docs/v1.6.0/api/) for a function, record field or permission.
-- [Troubleshoot a plugin](https://zeile.nheer.com/docs/v1.6.0/help/) or choose an earlier version in the [documentation](https://zeile.nheer.com/docs/).
+- [Build your first plugin](https://zeile.nheer.io/docs/v1.6.0/learn/). Choose a step size, download a working counter and run its test in Zeile.
+- [Find a shortcut](https://zeile.nheer.io/docs/v1.6.0/keys/) in any of the six presets.
+- [Search the Morrow API](https://zeile.nheer.io/docs/v1.6.0/api/) for a function, record field or permission.
+- [Troubleshoot a plugin](https://zeile.nheer.io/docs/v1.6.0/help/) or choose an earlier version in the [documentation](https://zeile.nheer.io/docs/).
 
 ## Change the buffer switcher
 
@@ -51,7 +51,7 @@ Make the buffer switcher show only unsaved files. You can try the change against
 
 Choose **Only unsaved files**, then **Try picker**. The list shrinks to `notes.md` and `week.pulse`. The [workshop guide](docs/workshop.md) shows how to keep your version or go back to the original.
 
-You can also [rewrite the toolbar](docs/chrome.md), [edit a CSV through a dashboard](docs/documents.md), [select code by its syntax](docs/syntax-queries.md) or [try a writing environment](docs/environments.md). [Browse the gallery](https://zeile.nheer.com/gallery/) to try four interactive demos.
+You can also [rewrite the toolbar](docs/chrome.md), [edit a CSV through a dashboard](docs/documents.md), [select code by its syntax](docs/syntax-queries.md) or [try a writing environment](docs/environments.md). [Browse the gallery](https://zeile.nheer.io/gallery/) to try four interactive demos.
 
 ## Build a tool with several panes
 
@@ -65,7 +65,7 @@ Try `zeile plugin registry` to browse versioned examples. [Seek & Surround](exam
 
 Choose **Environments** on the Start Page or run `:env`. Pick Writer to put an outline beside your prose or Studio to open a drawing canvas below the text. Review the plugins and launch a separate window. Your regular workspace stays open.
 
-[Download a setup](https://zeile.nheer.com/gallery/?category=environments) and open the file in Zeile to inspect it. Use [`zeile env export`](docs/environments.md) to share your own. The export leaves out your sessions, approvals and local server commands.
+[Download a setup](https://zeile.nheer.io/gallery/?category=environments) and open the file in Zeile to inspect it. Use [`zeile env export`](docs/environments.md) to share your own. The export leaves out your sessions, approvals and local server commands.
 
 ### Keep your review tools open
 
@@ -112,13 +112,13 @@ Press `Space b` in the Helix keymap to switch files. Run `:plugin-source buffers
 
 Select text and run `:plugin-mode editing`. Press `p` to wrap each selection in parentheses or `s` to sort selected lines and remove duplicates. Press `Esc` and undo with `u`. All [ten editing commands](plugins/editing.mr) use the same public interface available to your plugins.
 
-The [programming guide](docs/programming.md) covers native controls, plugin commands and tool replacements. You can replace 25 tools in Zeile 1.6.0. You can [edit the Start Page and pickers](docs/workshop.md#change-the-start-page-and-pickers) in Morrow. Or [design a panel in the browser](https://zeile.nheer.com/#studio), choose **Save .mr** and open the file in Zeile.
+The [programming guide](docs/programming.md) covers native controls, plugin commands and tool replacements. You can replace 25 tools in Zeile 1.6.0. You can [edit the Start Page and pickers](docs/workshop.md#change-the-start-page-and-pickers) in Morrow. Or [design a panel in the browser](https://zeile.nheer.io/#studio), choose **Save .mr** and open the file in Zeile.
 
 [Press F6 to reach the sidebar](docs/accessibility.md). Tab through the controls, press Enter to run one, then press F6 again to resize the panel with the arrow keys. Escape returns to your selection.
 
 ## Keep code examples up to date
 
-[![A function in a Markdown note beside its editable Rust source](site/public/assets/v08/live_notes.webp)](https://zeile.nheer.com/docs/#live-notes)
+[![A function in a Markdown note beside its editable Rust source](site/public/assets/v08/live_notes.webp)](https://zeile.nheer.io/docs/#live-notes)
 
 Choose **Live Notes** on the Start Page. Change the retry limit from `3` to `5` in the Rust pane. Watch the example in the note change, then find the test that needs updating. Both files stay in memory. You can try it offline, without opening a project or setting up an account.
 
@@ -128,7 +128,7 @@ In your own Markdown, put a link like `![[src/retry.rs#should_retry]]` on a line
 
 ![[crates/zeile-app/src/main.rs#resolve_launch_target]]
 
-Link functions in Rust, Python, JavaScript, Go, C, Bash and Morrow. For methods with the same name, use a qualified name like `Client::new`. For configuration files, use a range like `![[Cargo.toml#L10-L25]]`. The [live notes guide](https://zeile.nheer.com/docs/#live-notes) covers syntax, limits and missing symbols.
+Link functions in Rust, Python, JavaScript, Go, C, Bash and Morrow. For methods with the same name, use a qualified name like `Client::new`. For configuration files, use a range like `![[Cargo.toml#L10-L25]]`. The [live notes guide](https://zeile.nheer.io/docs/#live-notes) covers syntax, limits and missing symbols.
 
 ## Bring your shortcuts
 
@@ -147,12 +147,12 @@ In Helix, press `Space ?` for shortcuts and `Space h s` to reopen the Start Page
 
 ## Work through a change
 
-- **Write the plan.** Link notes with `[[design#Retries]]`, explore backlinks in the graph and open the [Org agenda](https://zeile.nheer.com/docs/#planning) with `Space a`.
+- **Write the plan.** Link notes with `[[design#Retries]]`, explore backlinks in the graph and open the [Org agenda](https://zeile.nheer.io/docs/#planning) with `Space a`.
 - **Edit and test.** Toggle compact tabs with `Space t d`. Open the terminal with `Space T`, run your tests and click a failure to jump to the line.
-- **Review the patch.** Open the [Git workbench](https://zeile.nheer.com/docs/#git) with `Space G` to stage individual hunks. Press `Space R` to inspect pull requests, comments and CI results on GitHub, GitLab or Gitea.
+- **Review the patch.** Open the [Git workbench](https://zeile.nheer.io/docs/#git) with `Space G` to stage individual hunks. Press `Space R` to inspect pull requests, comments and CI results on GitHub, GitLab or Gitea.
 - **Come back tomorrow.** Save your edits and reopen the project. Zeile restores splits, focus, selections, view modes, scroll positions and matching outline folds. Sessions leave out unsaved text.
 
-[![Zeile’s Git workbench with individual hunks and word-level changes](site/public/assets/v08/git_workbench.webp)](https://zeile.nheer.com/docs/#git)
+[![Zeile’s Git workbench with individual hunks and word-level changes](site/public/assets/v08/git_workbench.webp)](https://zeile.nheer.io/docs/#git)
 
 ## Work across projects
 
@@ -174,7 +174,7 @@ Click **+** beside a project to start a thread there. Zeile can find repositorie
 
 Give two threads the same task and choose separate Git worktrees if both will edit files. Select one thread, press `Alt+C` and pick the other.
 
-[![Two attempts at the same parser task with their replies, errors and changed files](site/public/assets/v08/compare.webp)](https://zeile.nheer.com/docs/#agents)
+[![Two attempts at the same parser task with their replies, errors and changed files](site/public/assets/v08/compare.webp)](https://zeile.nheer.io/docs/#agents)
 
 Press `x` to swap sides. Compare replies, errors, tool calls and line counts, then open a thread to review the actual changes or answer an approval request. To explore the comparison with sample data, run `zeile --scene compare`.
 
@@ -189,7 +189,7 @@ zeile plugin check src/my_tool.mr
 zeile plugin test src/my_tool.mr --json
 ```
 
-In Zeile, open the plugin and press `Space h m` to check unsaved edits or `Space h M` to run tests. The Inspector shows compiler messages and requested permissions. Tests use mocks for editor calls. See the [plugin guide](https://zeile.nheer.com/docs/#plugins) for installation and the [settings guide](https://zeile.nheer.com/docs/#configuration) for `config.mr`.
+In Zeile, open the plugin and press `Space h m` to check unsaved edits or `Space h M` to run tests. The Inspector shows compiler messages and requested permissions. Tests use mocks for editor calls. See the [plugin guide](https://zeile.nheer.io/docs/#plugins) for installation and the [settings guide](https://zeile.nheer.io/docs/#configuration) for `config.mr`.
 
 ## Develop Zeile
 

@@ -1,5 +1,5 @@
 // Some Workers Assets responses ignore Range, which prevents seeking in Safari.
-// Wrangler routes only the film to this handler. Stream it without buffering 24 MB.
+// The site Worker delegates film requests here. Stream it without buffering 24 MB.
 // The asset binding can omit Content-Length even when the edge adds it later.
 export const filmPath = '/assets/film-v1/why-i-built-zeile.mp4';
 export const filmBytes = 24162217;
