@@ -6313,7 +6313,7 @@ mod wave2_v060 {
             .unwrap();
         assert_eq!(morrow["status"], "ok");
         assert!(
-            morrow["detail"].as_str().unwrap().contains("v1.3.0"),
+            morrow["detail"].as_str().unwrap().contains("v1.5.0"),
             "{morrow}"
         );
         assert!(v["ai_providers"].is_array());
@@ -6392,10 +6392,26 @@ mod morrow_v1 {
         assert_eq!(morrow["status"], "ok");
         assert_eq!(
             morrow["detail"],
-            "v1.3.0 embedded · reusable sessions, recursive records, Unicode text and motions, refined types, host policies, impact, replay forks, explore, profiler, MRSE v1"
+            "v1.5.0 embedded · reusable sessions, recursive records, Unicode text and motions, refined types, host policies, impact, replay forks, explore, profiler, MRSE v1"
         );
         assert!(crate::cli::SUBCOMMAND_USAGE.contains("plugin explore NAME [--export FN]"));
         assert!(crate::cli::SUBCOMMAND_USAGE.contains("plugin impact NAME CANDIDATE.mr"));
+    }
+
+    #[test]
+    fn doctor_morrow_version_matches_the_workspace_pin() {
+        // morrow-lang exposes no version constant, so the doctor string is hand-kept.
+        // Fail the next dependency bump instead of reporting a stale version.
+        let manifest = include_str!("../../../Cargo.toml");
+        let pin = manifest
+            .lines()
+            .find(|l| l.starts_with("morrow = ") && l.contains("\"morrow-lang\""))
+            .expect("workspace pins morrow-lang");
+        assert!(
+            pin.contains(&format!("version = \"={}\"", crate::cli::MORROW_VERSION)),
+            "MORROW_VERSION {} does not match `{pin}`",
+            crate::cli::MORROW_VERSION
+        );
     }
 
     #[test]

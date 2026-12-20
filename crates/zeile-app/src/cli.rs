@@ -1093,7 +1093,7 @@ impl Level {
 }
 
 /// The exact morrow-lang version pinned in the workspace manifest.
-pub(crate) const MORROW_VERSION: &str = "1.3.0";
+pub(crate) const MORROW_VERSION: &str = "1.5.0";
 
 /// The `ai-providers` doctor check: how many terms-of-service-safe providers are ready,
 /// and their names. Only names and lanes are reported, never a key or its value.
