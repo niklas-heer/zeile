@@ -13,8 +13,11 @@
 
 mod access;
 mod actions;
+#[cfg(test)]
+mod bench;
 mod catalog;
 mod lab;
+mod saver;
 mod stats;
 pub(crate) use stats::usage_report;
 use std::collections::BTreeMap;
@@ -120,6 +123,9 @@ fn status_payload(status: ThreadStatus) -> &'static str {
         ThreadStatus::Failed => "failed",
     }
 }
+
+/// How long streamed text may wait for a tool call or the turn's end before it is saved.
+const CHECKPOINT_SECS: f64 = 5.;
 
 const PLUGIN_TURN_CHARS: usize = 400;
 
@@ -260,7 +266,10 @@ pub(crate) fn worktree_slug(title: &str, id: &str) -> String {
 pub(crate) struct AgentStudio {
     /// The private thread store; `None` keeps threads in memory (tests, scenes, or a store
     /// that could not open).
-    store: Option<AgentThreadStore>,
+    store: Option<saver::Saver>,
+    /// Threads with streamed text the store has not been given yet.
+    unsaved: std::collections::BTreeSet<String>,
+    last_checkpoint: f64,
     /// Every thread, most recent first.
     pub(crate) threads: Vec<AgentThread>,
     /// The terms-of-service-safe providers found on this machine.
@@ -317,6 +326,13 @@ struct FollowUp {
     paused: bool,
 }
 
+impl Drop for AgentStudio {
+    fn drop(&mut self) {
+        // The saver writes what it was given when it is dropped in turn.
+        self.persist_streamed();
+    }
+}
+
 impl std::fmt::Debug for AgentStudio {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AgentStudio")
@@ -367,7 +383,9 @@ impl AgentStudio {
             follow_thread_only: false,
             last_clock: 0.,
             drafts: BTreeMap::new(),
-            store,
+            store: store.map(saver::Saver::new),
+            unsaved: Default::default(),
+            last_checkpoint: 0.,
             threads,
             providers,
             active: String::new(),
@@ -459,11 +477,38 @@ impl AgentStudio {
             .any(|t| t.status == ThreadStatus::Working)
     }
 
-    /// Writes `id` to the store (no-op in memory). Returns the store's error.
+    /// Writes `id` to the store (no-op in memory) before returning the store's error. For
+    /// changes the caller takes back when they cannot be saved; a turn in progress uses
+    /// [`Self::persist_later`].
     pub(crate) fn persist(&self, id: &str) -> Result<(), String> {
         match (&self.store, self.thread(id)) {
-            (Some(store), Some(t)) => store.upsert_thread(t),
+            (Some(store), Some(t)) => store.save(t),
             _ => Ok(()),
+        }
+    }
+
+    /// Hands a copy of `id` to the store's worker. A failure shows in the status line.
+    fn persist_later(&mut self, id: &str) {
+        self.unsaved.remove(id);
+        if let (Some(store), Some(t)) = (&self.store, self.thread(id)) {
+            store.save_later(t.clone());
+        }
+    }
+
+    /// Hands over text that streamed in since the last tool call or turn end.
+    fn persist_streamed(&mut self) {
+        for id in std::mem::take(&mut self.unsaved) {
+            self.persist_later(&id);
+        }
+    }
+
+    /// Writes every pending change before returning. Must run before the process exits, which
+    /// may happen without running destructors.
+    #[allow(dead_code, reason = "Controller::shutdown_now has yet to call it")]
+    pub(crate) fn flush(&mut self) {
+        self.persist_streamed();
+        if let Some(store) = &self.store {
+            store.flush();
         }
     }
 
@@ -879,6 +924,14 @@ impl Controller {
     // Expensive history and catalog projections change on events. Only the
     // relative timestamps need a periodic refresh when Studio is idle.
     pub(crate) fn refresh_agent_clock(&mut self, now: f64) {
+        if let Some(e) = self.agents.store.as_ref().and_then(|s| s.take_error()) {
+            self.status(Severity::Warning, format!("agent threads: {e}"));
+        }
+        // A long answer without tool calls would otherwise be lost whole in a crash.
+        if (now - self.agents.last_checkpoint).abs() >= CHECKPOINT_SECS {
+            self.agents.last_checkpoint = now;
+            self.agents.persist_streamed();
+        }
         if self.agents.open && (now - self.agents.last_clock).abs() >= 15. {
             self.agents.last_clock = now;
             self.refresh_agent_view();
@@ -1478,7 +1531,7 @@ impl Controller {
                 if let Some(t) = self.agents.thread_mut(&id) {
                     // Applies from the thread's next turn.
                     t.runtime_mode = runtime_from_ui(next);
-                    let _ = self.agents.persist(&id);
+                    self.agents.persist_later(&id);
                 }
             }
             AgentStudioCmd::ToggleWorktree => {
@@ -1828,9 +1881,7 @@ impl Controller {
         if live && let Err(e) = self.hub.start_agent_turn(req) {
             self.apply_agent_event(&id, AgentStreamEvent::Failed(e));
         }
-        if let Err(e) = self.agents.persist(&id) {
-            self.status(Severity::Warning, format!("agent threads: {e}"));
-        }
+        self.agents.persist_later(&id);
         self.record_plugin_activity("agent");
     }
 
@@ -1865,7 +1916,7 @@ impl Controller {
         }
         self.agents.threads.retain(|x| x.id != id);
         if let Some(store) = &self.agents.store
-            && let Err(e) = store.delete_thread(id)
+            && let Err(e) = store.delete(id)
         {
             self.status(Severity::Warning, format!("agent threads: {e}"));
         }
@@ -1874,6 +1925,7 @@ impl Controller {
         }
         self.agents.queued.remove(id);
         self.agents.unread.remove(id);
+        self.agents.unsaved.remove(id);
         self.agents.drafts.remove(id);
         self.agents.media_drafts.remove(id);
     }
@@ -1910,7 +1962,7 @@ impl Controller {
         if live {
             self.hub.respond_agent_approval(id, &pending.id, allow);
         }
-        let _ = self.agents.persist(id);
+        self.agents.persist_later(id);
         self.status(
             Severity::Info,
             if allow {
@@ -1933,6 +1985,7 @@ impl Controller {
     ) {
         let mut rebuild = false;
         let mut notify_plugins = false;
+        let mut changed = std::collections::BTreeSet::new();
         for (id, event) in events {
             let Some(thread) = self.agents.thread(&id) else {
                 continue;
@@ -1967,7 +2020,13 @@ impl Controller {
                 rebuild = true;
                 notify_plugins = true;
             }
-            self.apply_agent_event(&id, event);
+            if self.apply_event(&id, event) {
+                changed.insert(id);
+            }
+        }
+        // One copy per batch, however many tool calls arrived together.
+        for id in changed {
+            self.agents.persist_later(&id);
         }
         if rebuild {
             self.refresh_agent_view();
@@ -1980,6 +2039,13 @@ impl Controller {
 
     /// Applies one stream event to thread `id`, persisting everything but text deltas.
     pub(crate) fn apply_agent_event(&mut self, id: &str, event: AgentStreamEvent) {
+        if self.apply_event(id, event) {
+            self.agents.persist_later(id);
+        }
+    }
+
+    /// Returns whether the thread has to be saved now rather than at the next checkpoint.
+    fn apply_event(&mut self, id: &str, event: AgentStreamEvent) -> bool {
         let delta = matches!(event, AgentStreamEvent::Delta(_));
         let interrupted = matches!(&event,AgentStreamEvent::Failed(e) if e=="Agent turn cancelled"||e=="Stopped by you");
         let completed = matches!(event, AgentStreamEvent::Completed { .. });
@@ -1989,7 +2055,7 @@ impl Controller {
         let now = now_ms();
         {
             let Some(t) = self.agents.thread_mut(id) else {
-                return;
+                return false;
             };
             t.updated_ms = now;
             let started = t
@@ -2091,8 +2157,8 @@ impl Controller {
                 }
             }
         }
-        if !delta && let Err(e) = self.agents.persist(id) {
-            self.status(Severity::Warning, format!("agent threads: {e}"));
+        if delta && self.agents.store.is_some() && !self.agents.unsaved.contains(id) {
+            self.agents.unsaved.insert(id.to_owned());
         }
         if let Some(a) = approval {
             let title = self
@@ -2148,6 +2214,7 @@ impl Controller {
                 }
             }
         }
+        !delta
     }
 
     /// The working directory of thread `id`: its worktree, else its project.
@@ -2380,6 +2447,49 @@ mod tests {
             ["failed", "failed", "done"]
         );
         assert!(c.agents.drafts.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn streamed_turns_reach_the_disk_without_a_wait_and_before_quitting() {
+        let dir = crate::test_dir("agent-durable");
+        let db = dir.join("private/threads.db");
+        let mut opts = crate::controller::ControllerOptions::isolated(&dir);
+        opts.agent_threads_path = Some(db.clone());
+        let mut c = Controller::new(opts);
+        c.agents.insert(AgentThread {
+            id: "t".into(),
+            project_path: dir.clone(),
+            provider_id: "claude".into(),
+            ..Default::default()
+        });
+        c.start_studio_turn("t".into(), "Review".into(), vec![]);
+        let saved = || AgentThreadStore::read_threads(&db).unwrap_or_default();
+        let wait_for = |done: &dyn Fn(&AgentThread) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !saved().first().is_some_and(done) {
+                assert!(std::time::Instant::now() < deadline, "{:?}", saved());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let delta = |s: &str| AgentStreamEvent::Delta(s.into());
+        c.on_agent_stream("t", delta("One"));
+        c.on_agent_stream("t", AgentStreamEvent::Completed { duration_ms: 5 });
+        wait_for(&|t| t.status == ThreadStatus::Done && t.turns[1].text == "One");
+        // Text alone waits for the checkpoint, which a running window reaches by itself.
+        c.start_studio_turn("t".into(), "More".into(), vec![]);
+        c.on_agent_stream("t", delta("Two"));
+        c.refresh_agent_clock(CHECKPOINT_SECS * 2.);
+        wait_for(&|t| t.turns.last().unwrap().text == "Two");
+        c.on_agent_stream("t", delta(" and three"));
+        c.agents.flush();
+        assert_eq!(saved()[0].turns.last().unwrap().text, "Two and three");
+        c.on_agent_stream("t", delta(" and four"));
+        drop(c);
+        assert_eq!(
+            saved()[0].turns.last().unwrap().text,
+            "Two and three and four"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
