@@ -20,6 +20,7 @@ use zeile_protocol::{
 };
 
 use crate::agent_studio::{AgentStudioCmd, AgentStudioView};
+use crate::live::{LiveCmd, LiveModuleLayout, LiveUi};
 use crate::terminal::{AgentFollowBanner, TerminalDrawer};
 use crate::theme::ThemePalette;
 
@@ -34,6 +35,20 @@ pub trait EditorHost: std::any::Any {
     /// Consume a shortcut guide request from a native menu or the palette.
     fn take_shortcuts_request(&mut self) -> bool {
         false
+    }
+    /// Live sessions, or `None` where they are not on offer (then `Ctrl+Alt+Space` and
+    /// `Ctrl+Alt+Escape` stay ordinary keys).
+    fn live(&self) -> Option<&LiveUi> {
+        None
+    }
+    /// Consume a request to open the Ask field, from the palette or a key binding.
+    fn take_live_ask_request(&mut self) -> bool {
+        false
+    }
+    /// Receives the answer to [`LiveUi::layout_request`] `id`: one entry per asked module,
+    /// without rectangles when it draws nothing.
+    fn live_layout(&mut self, id: u64, layout: Vec<LiveModuleLayout>) {
+        let _ = (id, layout);
     }
 
     /// Changes when a project or restored session reuses pane and buffer ids.
@@ -521,6 +536,8 @@ pub enum UiCommand {
     Settings(SettingsCmd),
     /// An action in the Agent Studio.
     Agent(AgentStudioCmd),
+    /// What the person does with live sessions.
+    Live(LiveCmd),
 }
 
 /// Information for the top and bottom bars.

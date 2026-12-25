@@ -3482,6 +3482,7 @@ impl EditorHost for Controller {
             UiCommand::Git(cmd) => self.git_command(cmd),
             UiCommand::Settings(cmd) => self.settings_command(cmd),
             UiCommand::Agent(cmd) => self.agent_command(cmd),
+            UiCommand::Live(_) => {}
         }
         self.note_focus();
         self.sync();
