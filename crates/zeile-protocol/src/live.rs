@@ -144,6 +144,10 @@ pub enum LiveRequest {
         client: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
+        /// A short code the client shows where it runs. The prompt in the window shows it
+        /// too, so the person can tell which program is asking.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
     },
     /// Modules, scope, and the editor's current shape.
     Status,
