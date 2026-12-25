@@ -1,0 +1,1279 @@
+//! Live modules: plugins a person or a coding agent creates and changes while the editor
+//! runs.
+//!
+//! A live module is an ordinary plugin with another [`PluginOrigin`]. It compiles, starts,
+//! runs and renders through the same code; only three things differ:
+//!
+//! - **Approval.** The session's [`LiveScope`] decides. What the scope does not cover waits
+//!   in the usual prompt, and the answer is remembered here, for this module, until it is
+//!   removed. The capability lockfile is neither read nor written.
+//! - **History.** Every replaced generation is kept with its state and place
+//!   ([`MAX_LIVE_HISTORY`]), so undo and automatic rollback restore all three without
+//!   compiling or running anything.
+//! - **Ownership.** Only the session that made a module may change it. The person in front
+//!   of the window, `None` where a session is expected, may undo or remove any of them.
+//!   Never pass `None` on behalf of a request.
+//!
+//! # One change
+//!
+//! ```
+//! use zeile_plugin_host::{HostSnapshot, LiveCommit, PluginSupervisor, prepare};
+//! use zeile_protocol::live::{LivePlace, LiveScope};
+//!
+//! # let source = zeile_protocol::builtin_plugin_source("outline").unwrap().to_owned();
+//! let mut plugins = PluginSupervisor::default();
+//! let snapshot = HostSnapshot::default();
+//! let mut job = plugins
+//!     .live_job("claude", "outline", source, None, false, LiveScope::Interface, snapshot)
+//!     .unwrap();
+//! let module = loop {
+//!     // On a worker thread, with an 8 MiB stack.
+//!     let prepared = prepare(job).unwrap();
+//!     // Back on the UI thread.
+//!     let place = Some(LivePlace::Right);
+//!     match plugins.commit_live(prepared, place, "An outline".into()).unwrap() {
+//!         LiveCommit::Done(module) => break module,
+//!         LiveCommit::Again(next) => job = *next,
+//!     }
+//! };
+//! assert_eq!((module.name.as_str(), module.generation), ("live_outline", 1));
+//! ```
+
+use std::collections::{BTreeSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::{Duration, Instant};
+
+use morrow::export_reaches;
+use zeile_protocol::live::{
+    LiveError, LiveErrorCode, LiveHealth, LiveModule, LiveModuleSummary, LivePlace, LiveRule,
+    LiveScope, MAX_LIVE_HISTORY, MAX_LIVE_MODULES, MAX_LIVE_SOURCE_BYTES, live_plugin_name,
+};
+use zeile_protocol::{
+    Action, CapabilitySummary, CompiledModule, Extensions, HostCodec, InMemoryModules, PluginView,
+    REPLACEABLE_SURFACES, StateEnvelope, capability_of, imported_modules,
+};
+
+use crate::bridge::{
+    HostDataProvider, HostSnapshot, PluginBrokerPolicy, PolicyViolation, WriteAccess,
+};
+use crate::outline::{clip, outline_view};
+use crate::playground::{EXPORT, compile_expression, first_line, playground_limits};
+use crate::prepare::{
+    Approval, Compiled, JobKind, JobSource, LiveTarget, PrepareError, PrepareJob, Prepared, Ready,
+    Start, compiled_shared_modules, live_asks, live_refusal, reported_state, root_source,
+};
+use crate::runner::{ExecutionSession, PluginLimits, run_export};
+use crate::supervisor::{
+    ApprovalRequest, LoadedPlugin, PendingChange, PluginOrigin, PluginStatus, PluginSupervisor,
+    log_prepared_runs,
+};
+
+/// This many failed runs of one generation within [`ROLLBACK_WINDOW`] take it back.
+pub const ROLLBACK_FAILURES: usize = 3;
+pub const ROLLBACK_WINDOW: Duration = Duration::from_secs(5);
+
+/// Longest failure text kept in a module's health and sent to clients.
+const MAX_REASON_BYTES: usize = 2 * 1024;
+
+/// What the host keeps for a live module besides the plugin itself.
+#[derive(Debug, Clone)]
+pub struct LiveOrigin {
+    /// The session that made the module.
+    pub session: String,
+    pub scope: LiveScope,
+    pub place: LivePlace,
+    /// One line about the running generation, for the timeline.
+    pub note: String,
+    health: LiveHealth,
+    /// Externs the person approved for this module, for as long as it exists.
+    granted: BTreeSet<String>,
+    /// Replaced generations, oldest first.
+    history: VecDeque<Generation>,
+    last_generation: u64,
+    /// Order of the running generation among all live changes.
+    change: u64,
+    failures: VecDeque<Instant>,
+    /// The app has not been told about the last rollback yet.
+    rollback_unseen: bool,
+}
+
+/// A replaced generation, as undo restores it.
+#[derive(Debug, Clone)]
+struct Generation {
+    number: u64,
+    compiled: Compiled,
+    state: StateEnvelope,
+    view: Option<PluginView>,
+    place: LivePlace,
+    note: String,
+    change: u64,
+}
+
+/// The part of a waiting change that is not its code.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingLive {
+    generation: u64,
+    scope: LiveScope,
+    place: LivePlace,
+    note: String,
+    reset: bool,
+    change: u64,
+}
+
+impl LiveOrigin {
+    fn new(session: &str, scope: LiveScope, place: LivePlace, change: u64) -> Self {
+        Self {
+            session: session.to_owned(),
+            scope,
+            place,
+            note: String::new(),
+            health: LiveHealth::Running,
+            granted: BTreeSet::new(),
+            history: VecDeque::new(),
+            last_generation: 0,
+            change,
+            failures: VecDeque::new(),
+            rollback_unseen: false,
+        }
+    }
+
+    /// Earlier generations undo can go back to.
+    pub fn undo_depth(&self) -> usize {
+        self.history.len()
+    }
+
+    /// Numbers are never reused, so a client cannot mistake one version for another.
+    const fn next_generation(&mut self) -> u64 {
+        self.last_generation += 1;
+        self.last_generation
+    }
+
+    pub(crate) fn granted_capabilities(&self, reached: &CapabilitySummary) -> Vec<String> {
+        let covered = reached.externs.iter().filter(|name| {
+            capability_of(name).is_some_and(|c| self.scope.rule(c.kind) == LiveRule::Allowed)
+        });
+        let all: BTreeSet<&String> = covered.chain(&self.granted).collect();
+        all.into_iter().cloned().collect()
+    }
+}
+
+impl LoadedPlugin {
+    /// The newest generation, running or waiting: what a client's next change is based on.
+    fn head(&self) -> u64 {
+        self.pending
+            .as_ref()
+            .and_then(|p| p.live.as_ref())
+            .map_or(self.generation, |live| live.generation)
+    }
+
+    /// How a live module is doing.
+    pub fn live_health(&self) -> LiveHealth {
+        let Some(live) = self.live() else {
+            return LiveHealth::default();
+        };
+        match self.waiting() {
+            Some((asks, _)) => LiveHealth::NeedsApproval {
+                permissions: if asks.externs.is_empty() {
+                    Vec::new()
+                } else {
+                    asks.describe()
+                },
+                previous: self.module.is_some().then_some(self.generation),
+            },
+            None => live.health.clone(),
+        }
+    }
+
+    /// The waiting change and what the person has not approved of it yet.
+    fn waiting(&self) -> Option<(CapabilitySummary, &Compiled)> {
+        let pending = self.pending.as_ref()?;
+        let asks = live_asks(
+            pending.live.as_ref()?.scope,
+            &self.live()?.granted,
+            &pending.compiled.capabilities,
+        );
+        Some((asks, &pending.compiled))
+    }
+
+    pub(crate) fn live_approval(&self) -> Option<ApprovalRequest> {
+        let (asks, compiled) = self.waiting()?;
+        (!asks.externs.is_empty()).then(|| {
+            ApprovalRequest::new(
+                &self.name,
+                &compiled.sha256,
+                &compiled.capabilities,
+                asks,
+                self.module.is_some(),
+                &compiled.shared_modules,
+            )
+        })
+    }
+
+    /// Move the running generation into the history. The caller puts another one in its
+    /// place: moving keeps the program's text from being copied on the UI thread.
+    fn archive(&mut self) {
+        let Some(compiled) = self.take_compiled() else {
+            return;
+        };
+        let (number, state, view) = (self.generation, self.state.clone(), self.view.take());
+        let Some(live) = self.live_mut() else {
+            return;
+        };
+        if live.history.len() >= MAX_LIVE_HISTORY {
+            live.history.pop_front();
+        }
+        live.history.push_back(Generation {
+            number,
+            compiled,
+            state,
+            view,
+            place: live.place.clone(),
+            note: live.note.clone(),
+            change: live.change,
+        });
+    }
+
+    /// Go back one generation: source, state and place together, under a new number. Runs
+    /// nothing, `migrate` least of all: the state belongs to exactly this source. Returns
+    /// the number the generation had before.
+    fn step_back(&mut self) -> Option<u64> {
+        let live = self.live_mut()?;
+        let previous = live.history.pop_back()?;
+        live.place = previous.place;
+        live.note = previous.note;
+        live.change = previous.change;
+        live.failures.clear();
+        let number = live.next_generation();
+        // A change waiting for approval stays in front of the person.
+        let waiting = self.pending.take();
+        let status = self.status.clone();
+        let had_view = previous.view.is_some();
+        self.adopt(
+            previous.compiled,
+            ExecutionSession::default(),
+            previous.state,
+            previous.view,
+        );
+        if !had_view {
+            self.view = None;
+        }
+        // The view is the one it had back then; the editor has moved on since.
+        self.view_dirty = true;
+        self.generation = number;
+        if waiting.is_some() {
+            self.pending = waiting;
+            self.status = status;
+        }
+        Some(previous.number)
+    }
+
+    /// Count a failed run of a live generation. At the third within five seconds the
+    /// previous generation takes over, or the module goes down when there is none. Returns
+    /// whether that happened.
+    pub(crate) fn live_failure(&mut self, error: &str, now: Instant) -> bool {
+        let Some(live) = self.live_mut() else {
+            return false;
+        };
+        live.failures
+            .retain(|at| now.saturating_duration_since(*at) < ROLLBACK_WINDOW);
+        live.failures.push_back(now);
+        if live.failures.len() < ROLLBACK_FAILURES {
+            return false;
+        }
+        let failed = self.generation;
+        let restored = self.step_back();
+        if restored.is_none() {
+            self.take_down(error);
+        }
+        if let Some(live) = self.live_mut() {
+            live.rollback_unseen = true;
+            live.health = LiveHealth::RolledBack {
+                reason: clip(
+                    &format!("generation {failed} failed {ROLLBACK_FAILURES} times: {error}"),
+                    MAX_REASON_BYTES,
+                ),
+                restored,
+            };
+        }
+        true
+    }
+
+    /// Stop a module that has nothing to go back to. It stays listed, so its session can
+    /// learn why and send a fix.
+    fn take_down(&mut self, error: &str) {
+        self.module = None;
+        self.session = ExecutionSession::default();
+        self.view = None;
+        self.last_error = Some(error.to_owned());
+        self.basis.edits += 1;
+        if self.pending.is_none() {
+            self.status = PluginStatus::Error(error.to_owned());
+        }
+        if let Some(live) = self.live_mut() {
+            live.failures.clear();
+        }
+    }
+}
+
+/// Result of [`PluginSupervisor::commit_live`].
+#[derive(Debug)]
+pub enum LiveCommit {
+    /// The module runs, or waits for approval while an earlier generation keeps running;
+    /// `health` says which. Ready to send to the client, except for `layout`.
+    Done(Box<LiveModule>),
+    /// Only the module's state moved on, because the person used it meanwhile, or a shared
+    /// module file changed. Nothing happened. Prepare this job, which compiles again only
+    /// for a changed file, and commit it with the same place and note.
+    Again(Box<PrepareJob>),
+}
+
+/// Result of [`PluginSupervisor::undo_live`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveUndo {
+    /// `name` runs what generation `from` was, now numbered `generation`. The two are equal
+    /// when undo only dropped a change that was waiting for approval.
+    Restored {
+        name: String,
+        generation: u64,
+        from: u64,
+    },
+    /// The undone change had created the module, so it is gone.
+    Removed { name: String },
+}
+
+/// An expression to evaluate against the editor on a worker. See [`eval_live`].
+#[derive(Debug, Clone)]
+pub struct EvalJob {
+    expression: String,
+    source: String,
+    shared: InMemoryModules,
+    state: Option<StateEnvelope>,
+    scope: LiveScope,
+    granted: BTreeSet<String>,
+    snapshot: HostSnapshot,
+    policy: PluginBrokerPolicy,
+}
+
+fn error(code: LiveErrorCode, message: impl Into<String>) -> LiveError {
+    LiveError::new(code, message)
+}
+
+fn stale(name: &str, current: u64) -> LiveError {
+    LiveError {
+        current: Some(current),
+        ..error(
+            LiveErrorCode::Stale,
+            format!(
+                "`{name}` is at generation {current}. Read its source, apply your change to \
+                 that, and send it with \"base\": {current}."
+            ),
+        )
+    }
+}
+
+fn plugin_name(name: &str) -> Result<String, LiveError> {
+    live_plugin_name(name).ok_or_else(|| {
+        error(
+            LiveErrorCode::Invalid,
+            "Module names use lowercase letters, digits and `_`, at most 40 of them.",
+        )
+    })
+}
+
+fn check_place(place: &LivePlace) -> Result<(), LiveError> {
+    match place {
+        LivePlace::Replace(surface) if !REPLACEABLE_SURFACES.contains(&surface.as_str()) => {
+            Err(error(
+                LiveErrorCode::NotFound,
+                format!(
+                    "`{}` is not a part of the window a module can replace; use one of: {}",
+                    clip(surface, 80).escape_debug(),
+                    REPLACEABLE_SURFACES.join(", ")
+                ),
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+impl PluginSupervisor {
+    /// The live module `name` (with or without the `live_` prefix) if `session` may change
+    /// it. `None` is the person in front of the window.
+    fn owned_live(&self, session: Option<&str>, name: &str) -> Result<&LoadedPlugin, LiveError> {
+        let name = plugin_name(name)?;
+        let plugin = self
+            .plugins
+            .get(&name)
+            .filter(|p| p.live().is_some())
+            .ok_or_else(|| {
+                error(
+                    LiveErrorCode::NotFound,
+                    format!("There is no live module `{name}`."),
+                )
+            })?;
+        let owner = plugin.live().map(|live| live.session.as_str());
+        if session.is_some() && session != owner {
+            return Err(error(
+                LiveErrorCode::Denied,
+                format!("`{name}` belongs to another session. Create your own under a new name."),
+            ));
+        }
+        Ok(plugin)
+    }
+
+    fn check_module_limit(&self, session: &str) -> Result<(), LiveError> {
+        let count = self
+            .plugins
+            .values()
+            .filter(|p| p.live().is_some_and(|live| live.session == session))
+            .count();
+        if count >= MAX_LIVE_MODULES {
+            return Err(error(
+                LiveErrorCode::Limit,
+                format!(
+                    "This session already has {MAX_LIVE_MODULES} modules. Remove one, or change \
+                     an existing one."
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check a client's change and turn it into work for a worker.
+    ///
+    /// `base` is the generation `source` was written against, required when the module
+    /// exists. With `reset` the module starts from `init` instead of its current state.
+    /// `snapshot` is what the first view reads. Run the job with [`crate::prepare()`], then
+    /// commit it with [`Self::commit_live`], or for a dry run answer with
+    /// [`Prepared::dry_run_report`] and drop it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn live_job(
+        &self,
+        session: &str,
+        name: &str,
+        source: String,
+        base: Option<u64>,
+        reset: bool,
+        scope: LiveScope,
+        snapshot: HostSnapshot,
+    ) -> Result<PrepareJob, LiveError> {
+        let name = plugin_name(name)?;
+        if source.len() > MAX_LIVE_SOURCE_BYTES {
+            return Err(error(
+                LiveErrorCode::Invalid,
+                format!(
+                    "The source is {} bytes; a live module may have {MAX_LIVE_SOURCE_BYTES}.",
+                    source.len()
+                ),
+            ));
+        }
+        match self.plugins.get(&name) {
+            None if base.is_some() => {
+                return Err(error(
+                    LiveErrorCode::NotFound,
+                    format!("`{name}` is not running any more. Leave out `base` to create it."),
+                ));
+            }
+            None => self.check_module_limit(session)?,
+            Some(plugin) => {
+                if plugin.live().is_none() {
+                    return Err(name_taken(&name));
+                }
+                self.owned_live(Some(session), &name)?;
+                if base != Some(plugin.head()) {
+                    return Err(stale(&name, plugin.head()));
+                }
+            }
+        }
+        let target = LiveTarget {
+            session: session.to_owned(),
+            scope,
+            base,
+            approved: false,
+        };
+        Ok(self.live_job_from(name, target, JobSource::Text(source), reset, snapshot))
+    }
+
+    fn live_job_from(
+        &self,
+        name: String,
+        target: LiveTarget,
+        source: JobSource,
+        reset: bool,
+        snapshot: HostSnapshot,
+    ) -> PrepareJob {
+        let plugin = self.plugins.get(&name);
+        PrepareJob {
+            approval: self.live_grant(&name, target.scope),
+            kind: JobKind::Live(target),
+            source,
+            shared: self.shared_modules.clone(),
+            start: match plugin {
+                Some(plugin) if !reset => plugin.carry(),
+                _ => Start::Init,
+            },
+            basis: plugin.map(|p| p.basis),
+            snapshot: Some(snapshot),
+            policy: self.policy.clone(),
+            limits: self.limits,
+            record_all_runs: self.record_all_runs,
+            name,
+        }
+    }
+
+    fn live_grant(&self, name: &str, scope: LiveScope) -> Approval {
+        let granted = self
+            .plugins
+            .get(name)
+            .and_then(LoadedPlugin::live)
+            .map(|live| live.granted.clone())
+            .unwrap_or_default();
+        Approval::Live { scope, granted }
+    }
+
+    /// The person approved what the waiting change of `name` reaches.
+    pub(crate) fn grant_live(&mut self, name: &str) {
+        let Some(plugin) = self.plugins.get_mut(name) else {
+            return;
+        };
+        let Some((asks, _)) = plugin.waiting() else {
+            return;
+        };
+        if let Some(live) = plugin.live_mut() {
+            live.granted.extend(asks.externs);
+        }
+    }
+
+    /// The job that starts a live change the person approved with
+    /// [`Self::approve_pending_checked`]. `None` while something still needs approval, and
+    /// when nothing waits. Commit it with [`Self::commit_live`]; the place and note given
+    /// with the change are used unless the commit names others.
+    pub fn live_start_job(&self, name: &str, snapshot: HostSnapshot) -> Option<PrepareJob> {
+        let plugin = self.plugins.get(name)?;
+        let session = plugin.live()?.session.clone();
+        let (asks, compiled) = plugin.waiting()?;
+        if !asks.externs.is_empty() {
+            return None;
+        }
+        let waiting = plugin.pending.as_ref()?.live.as_ref()?;
+        let target = LiveTarget {
+            session,
+            scope: waiting.scope,
+            base: Some(waiting.generation),
+            approved: true,
+        };
+        let source = JobSource::Ready(Box::new(Ready {
+            compiled: compiled.clone(),
+            // The person approved this text, whatever its files say now.
+            files: Vec::new(),
+            diagnostics: Vec::new(),
+            compile_us: 0,
+        }));
+        Some(self.live_job_from(name.to_owned(), target, source, waiting.reset, snapshot))
+    }
+
+    /// Put a prepared live change into service.
+    ///
+    /// Compiles and runs nothing: it checks that the module is still the one the change was
+    /// written against, then swaps. `place: None` keeps the current place. An error means
+    /// nothing changed, and [`LiveCommit::Again`] means it needs one more round.
+    pub fn commit_live(
+        &mut self,
+        prepared: Prepared,
+        place: Option<LivePlace>,
+        note: String,
+    ) -> Result<LiveCommit, LiveError> {
+        let begun = Instant::now();
+        let JobKind::Live(target) = prepared.job.kind.clone() else {
+            return Err(error(
+                LiveErrorCode::Invalid,
+                "This is an installed plugin; use commit_reload.",
+            ));
+        };
+        if let Some(place) = &place {
+            check_place(place)?;
+        }
+        let name = prepared.job.name.clone();
+        let Some(ready) = &prepared.ready else {
+            return Err(error(LiveErrorCode::Invalid, "Nothing was prepared."));
+        };
+        let files_changed = !ready.files.iter().all(|file| file.is_current());
+        let resets = matches!(prepared.job.start, Start::Init);
+
+        // Is this still the module the change was written against?
+        let mut moved = false;
+        match (self.plugins.get(&name), prepared.job.basis) {
+            (None, None) => self.check_module_limit(&target.session)?,
+            (None, Some(_)) => {
+                return Err(error(
+                    LiveErrorCode::NotFound,
+                    format!("`{name}` was removed while this change was being prepared."),
+                ));
+            }
+            (Some(plugin), basis) => {
+                if plugin.live().is_none() {
+                    return Err(name_taken(&name));
+                }
+                self.owned_live(Some(&target.session), &name)?;
+                let head = plugin.head();
+                match basis {
+                    Some(basis)
+                        if basis.instance == plugin.basis.instance && target.base == Some(head) =>
+                    {
+                        moved = basis.edits != plugin.basis.edits
+                            || (!resets && basis.state_rev != plugin.basis.state_rev);
+                    }
+                    _ => return Err(stale(&name, head)),
+                }
+            }
+        }
+
+        let approval = self.live_grant(&name, target.scope);
+        let Approval::Live { granted, .. } = &approval else {
+            return Err(error(LiveErrorCode::Invalid, "Not a live change."));
+        };
+        let caps = &ready.compiled.capabilities;
+        let asks = live_asks(target.scope, granted, caps);
+        let may_run = asks.externs.is_empty();
+        let approved_since = may_run && prepared.started.is_none();
+        if files_changed || moved || approved_since {
+            return Ok(LiveCommit::Again(Box::new(self.live_again(
+                prepared,
+                approval,
+                files_changed,
+                resets,
+            ))));
+        }
+        if !may_run
+            && self
+                .live_denied
+                .get(&target.session)
+                .is_some_and(|denied| denied.contains(&ready.compiled.sha256))
+        {
+            return Err(error(
+                LiveErrorCode::Denied,
+                format!(
+                    "The person already said no to exactly this source. Work without: {}",
+                    asks.describe().join("; ")
+                ),
+            ));
+        }
+
+        self.live_changes += 1;
+        let change = self.live_changes;
+        if !self.plugins.contains_key(&name) {
+            let origin = LiveOrigin::new(
+                &target.session,
+                target.scope,
+                place.clone().unwrap_or_default(),
+                change,
+            );
+            let instance = self.next_instance();
+            let origin = PluginOrigin::Live(Box::new(origin));
+            let mut plugin = LoadedPlugin::new(&name, origin, false, None, instance);
+            plugin.generation = 0;
+            self.plugins.insert(name.clone(), plugin);
+        }
+        let Self {
+            plugins, replay, ..
+        } = self;
+        let vanished = || error(LiveErrorCode::NotFound, format!("`{name}` is gone."));
+        let plugin = plugins.get_mut(&name).ok_or_else(vanished)?;
+        let mut report = prepared.report(0, LiveHealth::Running, LivePlace::default(), 0);
+        let (Some(ready), started) = (prepared.ready, prepared.started) else {
+            return Err(vanished());
+        };
+        let compiled = ready.compiled;
+
+        match started.filter(|_| may_run) {
+            None => {
+                let live = plugin.live_mut().ok_or_else(vanished)?;
+                let generation = live.next_generation();
+                let pending = PendingLive {
+                    generation,
+                    scope: target.scope,
+                    place: place.unwrap_or_else(|| live.place.clone()),
+                    note,
+                    reset: resets && plugin.is_runnable(),
+                    change,
+                };
+                report.place = pending.place.clone();
+                // Nothing of the new version ran, so show what keeps running.
+                report.view = plugin.view.as_ref().map(outline_view).unwrap_or_default();
+                report.state = reported_state(&plugin.state);
+                plugin.status = PluginStatus::PendingApproval(asks);
+                plugin.pending = Some(PendingChange {
+                    compiled,
+                    live: Some(pending),
+                });
+                plugin.basis.edits += 1;
+                if plugin.module.is_none() {
+                    plugin.generation = generation;
+                }
+            }
+            Some(started) => {
+                let running = plugin.module.is_some();
+                let waiting = plugin.pending.take().and_then(|p| p.live);
+                let waiting = waiting.filter(|_| target.approved);
+                let live = plugin.live_mut().ok_or_else(vanished)?;
+                let place = place
+                    .or_else(|| waiting.as_ref().map(|w| w.place.clone()))
+                    .unwrap_or_else(|| live.place.clone());
+                let same = running
+                    && !resets
+                    && waiting.is_none()
+                    && place == live.place
+                    && compiled.sha256 == plugin.sha256;
+                if running && !same {
+                    plugin.archive();
+                }
+                log_prepared_runs(replay, plugin, started.runs);
+                let reloads = plugin.reload_count;
+                plugin.adopt(compiled, started.session, started.state, started.view);
+                plugin.reload_count = reloads + usize::from(running && !same);
+                let live = plugin.live_mut().ok_or_else(vanished)?;
+                live.scope = target.scope;
+                live.failures.clear();
+                live.rollback_unseen = false;
+                live.health = LiveHealth::Running;
+                // Sending the running source again is not a change anybody could undo.
+                if !same {
+                    live.place = place;
+                    let (number, change, waiting_note) = match waiting {
+                        Some(w) => (w.generation, w.change, w.note),
+                        None => (live.next_generation(), change, String::new()),
+                    };
+                    live.note = if note.is_empty() { waiting_note } else { note };
+                    live.change = change;
+                    plugin.generation = number;
+                }
+                report.place = plugin
+                    .live()
+                    .map(|live| live.place.clone())
+                    .unwrap_or_default();
+            }
+        }
+        report.generation = plugin.head();
+        report.health = plugin.live_health();
+        report.timing.swap_us = u64::try_from(begun.elapsed().as_micros()).unwrap_or(u64::MAX);
+        Ok(LiveCommit::Done(Box::new(report)))
+    }
+
+    /// The same change once more, against what the module and its files are now.
+    fn live_again(
+        &self,
+        prepared: Prepared,
+        approval: Approval,
+        files_changed: bool,
+        resets: bool,
+    ) -> PrepareJob {
+        let plugin = self.plugins.get(&prepared.job.name);
+        let start = match plugin {
+            Some(plugin) if !resets => plugin.carry(),
+            _ => Start::Init,
+        };
+        let source = prepared
+            .ready
+            .as_ref()
+            .filter(|_| files_changed)
+            .map(|ready| ready.compiled.source().to_owned());
+        let mut job = prepared.into_job(start, plugin.map(|p| p.basis), approval);
+        if let Some(source) = source {
+            job.source = JobSource::Text(source);
+        }
+        job
+    }
+
+    /// An approved change failed to start: the person is done with it, so it must not wait
+    /// forever, and its session must learn why.
+    pub(crate) fn live_start_failed(&mut self, failed: PrepareError) {
+        if !matches!(&failed.kind, JobKind::Live(target) if target.approved) {
+            return;
+        }
+        let Some(plugin) = self.plugins.get_mut(&failed.name) else {
+            return;
+        };
+        let running = plugin.module.is_some();
+        plugin.pending = None;
+        plugin.basis.edits += 1;
+        if running {
+            plugin.status = PluginStatus::Active;
+        } else {
+            plugin.take_down(&failed.message);
+        }
+        let restored = running.then_some(plugin.generation);
+        if let Some(live) = plugin.live_mut() {
+            live.rollback_unseen = true;
+            live.health = LiveHealth::RolledBack {
+                reason: clip(
+                    &format!("the approved change did not start: {}", failed.message),
+                    MAX_REASON_BYTES,
+                ),
+                restored,
+            };
+        }
+    }
+
+    /// Take back the latest change of `name`, or of the whole session without a name.
+    ///
+    /// Restores source, state and place together under a new generation number, without
+    /// compiling or running anything; refresh the view afterwards. A change still waiting
+    /// for approval is dropped, and undoing the change that created a module removes it.
+    /// `session: None` is the person, who may undo anybody's change.
+    pub fn undo_live(
+        &mut self,
+        session: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<LiveUndo, LiveError> {
+        let name = match name {
+            Some(name) => self.owned_live(session, name)?.name.clone(),
+            None => self.latest_live_change(session).ok_or_else(|| {
+                error(
+                    LiveErrorCode::NotFound,
+                    "There is no live change left to undo.",
+                )
+            })?,
+        };
+        let gone = || error(LiveErrorCode::NotFound, format!("`{name}` is gone."));
+        let plugin = self.plugins.get_mut(&name).ok_or_else(gone)?;
+        let running = plugin.module.is_some();
+        if running && plugin.pending.take().is_some() {
+            plugin.status = PluginStatus::Active;
+            plugin.basis.edits += 1;
+            let generation = plugin.generation;
+            return Ok(LiveUndo::Restored {
+                name,
+                generation,
+                from: generation,
+            });
+        }
+        let live = plugin.live().ok_or_else(gone)?;
+        if let Some(previous) = live.history.back() {
+            // The scope may be narrower than when that generation ran.
+            let caps = &previous.compiled.capabilities;
+            let asks = live_asks(live.scope, &live.granted, caps);
+            if live_refusal(live.scope, caps).is_some() || !asks.externs.is_empty() {
+                return Err(error(
+                    LiveErrorCode::Denied,
+                    format!(
+                        "Generation {} needs more than this session may do now: {}",
+                        previous.number,
+                        asks.describe().join("; ")
+                    ),
+                ));
+            }
+        }
+        match plugin.step_back() {
+            Some(from) => {
+                let generation = plugin.generation;
+                if let Some(live) = plugin.live_mut() {
+                    live.health = LiveHealth::Running;
+                    live.rollback_unseen = false;
+                }
+                Ok(LiveUndo::Restored {
+                    name,
+                    generation,
+                    from,
+                })
+            }
+            None => {
+                self.unload(&name);
+                Ok(LiveUndo::Removed { name })
+            }
+        }
+    }
+
+    fn latest_live_change(&self, session: Option<&str>) -> Option<String> {
+        self.plugins
+            .values()
+            .filter_map(|plugin| {
+                let live = plugin.live()?;
+                let waiting = plugin.pending.as_ref().and_then(|p| p.live.as_ref());
+                let change = waiting.map_or(live.change, |w| w.change);
+                session
+                    .is_none_or(|s| s == live.session)
+                    .then_some((change, &plugin.name))
+            })
+            .max()
+            .map(|(_, name)| name.clone())
+    }
+
+    /// Stop a live module and forget it, its state and its approvals. Returns the plugin
+    /// name it ran under. `session: None` is the person.
+    pub fn remove_live(&mut self, session: Option<&str>, name: &str) -> Result<String, LiveError> {
+        let name = self.owned_live(session, name)?.name.clone();
+        self.unload(&name);
+        Ok(name)
+    }
+
+    /// Remove every module of a session that ended. Returns their plugin names.
+    pub fn end_live_session(&mut self, session: &str) -> Vec<String> {
+        self.live_denied.remove(session);
+        let names: Vec<String> = self
+            .plugins
+            .values()
+            .filter(|p| p.live().is_some_and(|live| live.session == session))
+            .map(|p| p.name.clone())
+            .collect();
+        for name in &names {
+            self.unload(name);
+        }
+        names
+    }
+
+    /// Every live module of every session, in name order.
+    pub fn live_modules(&self) -> Vec<LiveModuleSummary> {
+        self.plugins
+            .values()
+            .filter_map(|plugin| {
+                let live = plugin.live()?;
+                Some(LiveModuleSummary {
+                    name: plugin.name.clone(),
+                    generation: plugin.head(),
+                    health: plugin.live_health(),
+                    place: live.place.clone(),
+                    session: live.session.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// What a live module shows right now: its cached view and state. `layout`, `effects`
+    /// and compile results are not known here.
+    pub fn live_module(&self, name: &str) -> Option<LiveModule> {
+        let plugin = self.plugins.get(&live_plugin_name(name)?)?;
+        let live = plugin.live()?;
+        Some(LiveModule {
+            name: plugin.name.clone(),
+            generation: plugin.head(),
+            health: plugin.live_health(),
+            place: live.place.clone(),
+            view: plugin.view.as_ref().map(outline_view).unwrap_or_default(),
+            state: reported_state(&plugin.state),
+            ..LiveModule::default()
+        })
+    }
+
+    /// The newest source of a live module, running or waiting, with its generation: the
+    /// text to edit and the `base` to send it back with.
+    pub fn live_source(&self, name: &str) -> Option<(u64, &str)> {
+        let plugin = self.plugins.get(&live_plugin_name(name)?)?;
+        plugin.live()?;
+        let source = match &plugin.pending {
+            Some(pending) => pending.compiled.source(),
+            None => root_source(plugin.module.as_ref()?),
+        };
+        Some((plugin.head(), source))
+    }
+
+    /// Modules that went back or down on their own since the last call. Their views and
+    /// places changed; [`LoadedPlugin::live_health`] has the reason for their session.
+    pub fn take_live_rollbacks(&mut self) -> Vec<String> {
+        self.plugins
+            .values_mut()
+            .filter_map(|plugin| {
+                let live = plugin.live_mut()?;
+                std::mem::take(&mut live.rollback_unseen).then(|| plugin.name.clone())
+            })
+            .collect()
+    }
+
+    /// Press one of the session's own controls, without write access.
+    ///
+    /// `action` must be one the module's view, keys or commands declare. The module's own
+    /// state changes; everything else a real click would do is refused and returned in
+    /// plain words. The module sees those calls answer `false`. Refresh the view afterwards.
+    pub fn send_live(
+        &mut self,
+        session: &str,
+        name: &str,
+        action: Action,
+        snap: &dyn HostDataProvider,
+    ) -> Result<Vec<String>, LiveError> {
+        let plugin = self.owned_live(Some(session), name)?;
+        let name = plugin.name.clone();
+        let controls = declared_actions(plugin);
+        if !controls.contains(action.name.as_str()) {
+            let known: Vec<&str> = controls.into_iter().take(40).collect();
+            return Err(error(
+                LiveErrorCode::NotFound,
+                format!(
+                    "`{name}` has no control with the action `{}`. It has: {}",
+                    clip(&action.name, 80).escape_debug(),
+                    known.join(", ")
+                ),
+            ));
+        }
+        let result = self.dispatch_hook(&name, action, snap);
+        match result.error {
+            Some(message) => Err(error(
+                LiveErrorCode::Runtime,
+                clip(&message, MAX_REASON_BYTES),
+            )),
+            None => Ok(refused_effects(&result.rejected)),
+        }
+    }
+
+    /// Check what an expression may look at and turn it into work for [`eval_live`]. With
+    /// `module`, one of the session's own, its functions are in scope and `state` is its
+    /// current state.
+    pub fn eval_job(
+        &self,
+        session: &str,
+        scope: LiveScope,
+        module: Option<&str>,
+        expression: &str,
+        snapshot: HostSnapshot,
+    ) -> Result<EvalJob, LiveError> {
+        let mut job = EvalJob {
+            expression: expression.to_owned(),
+            source: String::new(),
+            shared: InMemoryModules::default(),
+            state: None,
+            scope,
+            granted: BTreeSet::new(),
+            snapshot,
+            policy: self.policy.clone(),
+        };
+        if let Some(name) = module {
+            // Another session's module may hold what only that session was allowed to read.
+            let plugin = self.owned_live(Some(session), name)?;
+            let running = plugin.module.as_ref().ok_or_else(|| {
+                error(
+                    LiveErrorCode::NotFound,
+                    format!("`{}` is not running yet.", plugin.name),
+                )
+            })?;
+            root_source(running).clone_into(&mut job.source);
+            job.shared = compiled_shared_modules(running);
+            job.state = Some(plugin.state.clone());
+            job.granted = plugin
+                .live()
+                .map(|live| live.granted.clone())
+                .unwrap_or_default();
+        }
+        Ok(job)
+    }
+}
+
+fn name_taken(name: &str) -> LiveError {
+    error(
+        LiveErrorCode::Denied,
+        format!("`{name}` is an installed plugin. Choose another name."),
+    )
+}
+
+/// Action names a click, a key or a command can send to `plugin`.
+fn declared_actions(plugin: &LoadedPlugin) -> BTreeSet<&str> {
+    let view = plugin.view.iter().flat_map(|view| {
+        let nodes = view.panel.nodes.iter();
+        let nodes = nodes.chain(view.surfaces.iter().map(|surface| &surface.node));
+        nodes
+            .filter_map(|node| node.action.as_ref())
+            .chain(view.lines.iter().filter_map(|line| line.action.as_ref()))
+            .chain(view.keys.values())
+            .map(|action| action.name.as_str())
+    });
+    let registered = plugin.module.iter().flat_map(|module| {
+        let Extensions {
+            commands,
+            hooks,
+            mode_keys,
+            signals,
+            mode_typing,
+            mode_exit,
+            ..
+        } = &module.extensions;
+        [commands, hooks, mode_keys, signals]
+            .into_iter()
+            .flat_map(|map| map.values())
+            .chain([mode_typing, mode_exit])
+            .map(String::as_str)
+            .filter(|name| !name.is_empty())
+    });
+    view.chain(registered).collect()
+}
+
+/// Refused calls in plain words, each once.
+fn refused_effects(rejected: &[PolicyViolation]) -> Vec<String> {
+    let mut effects = Vec::new();
+    for violation in rejected {
+        let text = match violation {
+            PolicyViolation::WritesDenied { extern_name } => match capability_of(extern_name) {
+                Some(cap) => format!("would {} ({extern_name})", cap.description),
+                None => format!("would call {extern_name}"),
+            },
+            other => clip(&other.to_string(), 400),
+        };
+        if !effects.contains(&text) {
+            effects.push(text);
+        }
+    }
+    effects
+}
+
+/// Evaluate an expression against the job's snapshot, on a worker.
+///
+/// Reads the session's scope covers, or the person approved for the module, answer from the
+/// snapshot; an expression that can reach any other read is refused before it runs, so
+/// evaluating is no way around the prompt. Writes answer `false` and are listed after the
+/// value. Bounded like the playground. Never panics.
+///
+/// Returns `<value> : <Type>`.
+pub fn eval_live(job: &EvalJob) -> Result<String, LiveError> {
+    catch_unwind(AssertUnwindSafe(|| evaluate(job))).unwrap_or_else(|_| {
+        Err(error(
+            LiveErrorCode::Compile,
+            "internal error: the Morrow toolchain panicked while evaluating",
+        ))
+    })
+}
+
+fn evaluate(job: &EvalJob) -> Result<String, LiveError> {
+    let params = match &job.state {
+        Some(_) => format!("state: {}.StateEnvelope", editor_alias(&job.source)),
+        None => String::new(),
+    };
+    let compiled = compile_expression(&job.source, &job.expression, &params, &job.shared)
+        .map_err(|message| error(LiveErrorCode::Compile, message))?;
+    let reaches = export_reaches(&compiled.program, EXPORT).unwrap_or_default();
+    let blocked: Vec<&str> = reaches
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !job.may_reach(name))
+        .collect();
+    if !blocked.is_empty() {
+        return Err(error(
+            LiveErrorCode::Refused,
+            format!(
+                "This session may not evaluate {}. A module that uses it asks the person first.",
+                blocked.join(", ")
+            ),
+        ));
+    }
+    let module = CompiledModule {
+        program: compiled.program.clone(),
+        sources: compiled.sources.clone(),
+        extensions: Extensions::default(),
+    };
+    let args: Vec<_> = job.state.iter().map(HostCodec::to_host_value).collect();
+    let limits = PluginLimits {
+        total_limits: playground_limits(),
+        ..PluginLimits::default()
+    };
+    let out = run_export(
+        &module,
+        EXPORT,
+        &args,
+        &job.snapshot,
+        &job.policy,
+        &limits,
+        WriteAccess::Denied,
+    );
+    let value = out
+        .result
+        .map_err(|e| error(LiveErrorCode::Runtime, first_line(&e.rendered)))?;
+    let mut text = compiled.render(&value);
+    for effect in refused_effects(&out.rejected) {
+        text.push_str("\nnot applied: ");
+        text.push_str(&effect);
+    }
+    Ok(text)
+}
+
+impl EvalJob {
+    /// Writes are safe to reach, because they are refused when called. Reads are not.
+    fn may_reach(&self, name: &str) -> bool {
+        capability_of(name).is_some_and(|cap| match self.scope.rule(cap.kind) {
+            LiveRule::Allowed => true,
+            LiveRule::Ask => cap.kind.is_write() || self.granted.contains(name),
+            LiveRule::Refused => false,
+        })
+    }
+}
+
+/// The name `source` knows the editor interface under.
+fn editor_alias(source: &str) -> &str {
+    source
+        .lines()
+        .filter(|line| imported_modules(line) == ["editor"])
+        .find_map(|line| {
+            let mut words = line.split_whitespace().skip(2);
+            (words.next() == Some("as")).then(|| words.next())?
+        })
+        .map_or("editor", |alias| alias.trim_end_matches(';'))
+}
+
+#[cfg(test)]
+mod tests {
+    use morrow::program_sha256;
+
+    use super::*;
+
+    const SOURCE: &str = r#"import editor
+pub fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { state }
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginView(title: "t") }
+"#;
+
+    fn put(sup: &mut PluginSupervisor, source: String, base: Option<u64>) {
+        let snapshot = HostSnapshot::default();
+        let job = sup
+            .live_job(
+                "s",
+                "m",
+                source,
+                base,
+                false,
+                LiveScope::Interface,
+                snapshot,
+            )
+            .unwrap();
+        let prepared = crate::prepare(job).unwrap();
+        let done = sup.commit_live(prepared, None, String::new()).unwrap();
+        assert!(matches!(done, LiveCommit::Done(_)));
+    }
+
+    fn two_generations() -> PluginSupervisor {
+        let mut sup = PluginSupervisor::default();
+        put(&mut sup, SOURCE.to_owned(), None);
+        put(&mut sup, SOURCE.replace("\"t\"", "\"u\""), Some(1));
+        sup
+    }
+
+    #[test]
+    fn only_failures_close_together_roll_back() {
+        let mut sup = two_generations();
+        let plugin = sup.plugins.get_mut("live_m").unwrap();
+        let start = Instant::now();
+        // One failure every 2.5 s never makes three within five.
+        for n in 0..10 {
+            let at = start + ROLLBACK_WINDOW / 2 * n;
+            assert!(!plugin.live_failure("x", at), "failure {n}");
+        }
+        assert_eq!(plugin.generation, 2);
+        let last = start + ROLLBACK_WINDOW / 2 * 9;
+        assert!(plugin.live_failure("x", last + ROLLBACK_WINDOW / 4));
+        assert_eq!(plugin.generation, 3);
+        // The generation that came back starts with a clean record.
+        assert!(!plugin.live_failure("x", last + ROLLBACK_WINDOW / 4));
+    }
+
+    #[test]
+    fn compiling_with_inline_tests_included_yields_the_same_program() {
+        let program = |sup: &PluginSupervisor, name: &str| {
+            let module = sup.plugin(name).unwrap().module.as_ref().unwrap();
+            program_sha256(&module.program)
+        };
+        // Without a test block the checking compile is reused, with one it is not.
+        for tests in ["", "test \"t\" { assert(true) }\n"] {
+            let source = format!("{SOURCE}{tests}");
+            let mut live = PluginSupervisor::default();
+            put(&mut live, source.clone(), None);
+            let mut installed = PluginSupervisor::default();
+            installed.load_from_source("m", &source).unwrap();
+            installed.approve_plugin("m").unwrap();
+            assert_eq!(program(&live, "live_m"), program(&installed, "m"));
+        }
+    }
+}

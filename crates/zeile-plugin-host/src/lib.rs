@@ -6,6 +6,9 @@
 //! - [`capabilities`]: the user's approvals ([`CapabilityLockfile`]).
 //! - [`runner`]: budgeted stepped runs with transactional writes and recorded transcripts.
 //! - [`supervisor`]: plugin lifecycle, hot reload, and event/key/work dispatch.
+//! - [`prepare`](mod@prepare): compiling, starting and first rendering of a change on a worker.
+//! - [`live`]: modules a live session creates and changes while the editor runs.
+//! - [`outline`]: a plugin view as bounded text.
 //! - [`config`]: pure `config.mr` evaluation with last-known-good fallback.
 //! - [`themes`]: pure standalone theme files (`~/.config/zeile/themes/*.mr`).
 //! - [`playground`]: pure expression evaluation, `editor` API discovery, and node-id jumps.
@@ -24,7 +27,10 @@ pub mod bridge;
 pub mod capabilities;
 pub mod config;
 pub mod impact;
+pub mod live;
+pub mod outline;
 pub mod playground;
+pub mod prepare;
 pub mod profiling;
 pub mod regression;
 pub mod runner;
@@ -51,6 +57,11 @@ pub use config::{
     normalize_keymap_name,
 };
 pub use impact::{ImpactGroupSummary, PluginImpactSummary, analyze_source_impact};
+pub use live::{
+    EvalJob, LiveCommit, LiveOrigin, LiveUndo, ROLLBACK_FAILURES, ROLLBACK_WINDOW, eval_live,
+};
+pub use outline::{MAX_OUTLINE_BYTES, MAX_OUTLINE_NODES, outline_view};
+pub use prepare::{PrepareError, PrepareJob, Prepared, prepare};
 pub use profiling::{
     FunctionHotspot, MAX_PROFILE_HOTSPOTS, PROFILE_FUEL_REGRESSION_PCT, PluginProfileSummary,
     ProfileBaseline, profile_recorded_run,
@@ -66,8 +77,9 @@ pub use sealed_state::{
     SealStatus, inspect_sealed_state, open_state, open_state_with_keys, seal_state,
 };
 pub use supervisor::{
-    ApprovalRequest, ApproveError, DenyOutcome, DispatchResult, LoadedPlugin, PluginStatus,
-    PluginSummary, PluginSupervisor, PluginTelemetry, ReloadOutcome, WorkDispatch,
+    ApprovalRequest, ApproveError, DenyOutcome, DispatchResult, LoadedPlugin, PluginOrigin,
+    PluginStatus, PluginSummary, PluginSupervisor, PluginTelemetry, ReloadCommit, ReloadOutcome,
+    WorkDispatch,
 };
 pub use themes::{
     LoadedTheme, MAX_THEME_DIR_ENTRIES, MAX_THEME_FILE_BYTES, MAX_THEME_FILES,

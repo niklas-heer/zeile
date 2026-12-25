@@ -7,28 +7,34 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use morrow::{
     HostValue, ProfileReport, ReplayError, Transcript, program_sha256, replay_transcript,
 };
+use zeile_protocol::live::LiveError;
 use zeile_protocol::{
-    Action, BUILTIN_PLUGINS, CapabilitySummary, CompiledModule, HostCodec, NoModules,
-    PLUGIN_EXPORTS, PluginEvent, PluginView, ResolvedSource, SharedModuleDir, StateEnvelope,
-    UiToast, WorkReply, WorkRequest, builtin_plugin_source, decode_view, is_valid_plugin_name,
-    read_plugin_source, resolve_shared, shared_imports,
+    Action, BUILTIN_PLUGINS, CapabilitySummary, CompiledModule, HostCodec, NoModules, PluginEvent,
+    PluginView, ResolvedSource, SharedModuleDir, StateEnvelope, UiToast, WorkReply, WorkRequest,
+    decode_view, is_valid_plugin_name, resolve_shared,
 };
 
 use crate::bridge::{
     HostDataProvider, HostSnapshot, PluginBrokerPolicy, PolicyViolation, QueuedWrite, WriteAccess,
 };
 use crate::capabilities::{
-    ApprovalStatus, CapabilityDiffSummary, CapabilityLockfile, diff_plugin_programs, source_sha256,
+    ApprovalStatus, CapabilityDiffSummary, CapabilityLockfile, diff_plugin_programs,
+};
+use crate::live::{LiveOrigin, PendingLive};
+use crate::prepare::{
+    Approval, Basis, Compiled, JobKind, JobSource, PrepareError, PrepareJob, Prepared, Ready,
+    Stage, Start, Started, prepare,
 };
 use crate::profiling::{PluginProfileSummary, profile_recorded_run};
 use crate::regression::{RegressionSummary, regression_check};
 use crate::runner::{
-    ExecutionSession, PluginLimits, REPLAY_RING_CAPACITY, ReplayEntry, ReplayEntrySummary,
-    ReplayRing, RunOutput, RunTelemetry, TranscriptCapture, now_ms, run_export_with,
+    ExecutionSession, LoggedRun, PluginLimits, REPLAY_RING_CAPACITY, ReplayEntry,
+    ReplayEntrySummary, ReplayRing, RunOutput, RunTelemetry, TranscriptCapture, run_export_with,
 };
 use crate::sealed_state::{SealKey, SealStatus, open_state, seal_state};
 
@@ -43,26 +49,37 @@ pub enum PluginStatus {
     Error(String),
 }
 
-/// A compiled reload waiting for capability approval.
+/// A compiled change waiting for capability approval.
 #[derive(Debug, Clone)]
-struct PendingReload {
-    module: CompiledModule,
-    sha256: String,
-    capabilities: CapabilitySummary,
-    shared_modules: Vec<String>,
+pub(crate) struct PendingChange {
+    pub(crate) compiled: Compiled,
+    /// What a live change becomes once it is approved.
+    pub(crate) live: Option<PendingLive>,
+}
+
+/// Where a loaded plugin came from.
+#[derive(Debug, Clone, Default)]
+pub enum PluginOrigin {
+    /// A built-in, or a plugin the person installed. The capability lockfile decides.
+    #[default]
+    Installed,
+    /// Part of a live session. Its scope decides, the lockfile is never consulted, and it
+    /// is gone when the editor closes.
+    Live(Box<LiveOrigin>),
 }
 
 /// One plugin and everything the host keeps for it.
 #[derive(Debug, Clone)]
 pub struct LoadedPlugin {
     pub name: String,
+    pub origin: PluginOrigin,
     /// Embedded first-party plugin (reloads from the built-in dir when one is set).
     pub builtin: bool,
     /// Source file for disk hot reload.
     pub source_path: Option<PathBuf>,
     /// The running module; `None` only when the first compile failed.
     pub module: Option<CompiledModule>,
-    session: ExecutionSession,
+    pub(crate) session: ExecutionSession,
     /// Source hash for approval. Covers the shared modules the plugin imports
     /// ([`ResolvedSource::sha256`]); equals the plain source hash without them.
     pub sha256: String,
@@ -90,21 +107,30 @@ pub struct LoadedPlugin {
     pub last_export: Option<String>,
     /// Replay-log id of the most recent run ([`PluginSupervisor::recent_replays`]).
     pub last_run_id: Option<u64>,
-    pending: Option<PendingReload>,
+    pub(crate) pending: Option<PendingChange>,
+    /// What prepared changes were based on; see [`Basis`].
+    pub(crate) basis: Basis,
     /// Source hash of a reload the user denied; reloading the same source again keeps the
     /// running version instead of prompting again.
     denied_sha256: Option<String>,
 }
 
 impl LoadedPlugin {
-    fn new(name: &str, builtin: bool, source_path: Option<PathBuf>, sha256: String) -> Self {
+    pub(crate) fn new(
+        name: &str,
+        origin: PluginOrigin,
+        builtin: bool,
+        source_path: Option<PathBuf>,
+        instance: u64,
+    ) -> Self {
         Self {
             name: name.to_owned(),
+            origin,
             builtin,
             source_path,
             module: None,
             session: ExecutionSession::default(),
-            sha256,
+            sha256: String::new(),
             shared_modules: Vec::new(),
             capabilities: CapabilitySummary::default(),
             state: StateEnvelope::default(),
@@ -120,7 +146,95 @@ impl LoadedPlugin {
             last_export: None,
             last_run_id: None,
             pending: None,
+            basis: Basis {
+                instance,
+                edits: 0,
+                state_rev: 0,
+            },
             denied_sha256: None,
+        }
+    }
+
+    /// The live session's bookkeeping, for a live module.
+    pub fn live(&self) -> Option<&LiveOrigin> {
+        match &self.origin {
+            PluginOrigin::Live(live) => Some(live),
+            PluginOrigin::Installed => None,
+        }
+    }
+
+    pub(crate) fn live_mut(&mut self) -> Option<&mut LiveOrigin> {
+        match &mut self.origin {
+            PluginOrigin::Live(live) => Some(live),
+            PluginOrigin::Installed => None,
+        }
+    }
+
+    pub(crate) fn set_state(&mut self, state: StateEnvelope) {
+        if self.state != state {
+            self.basis.state_rev += 1;
+            self.state = state;
+        }
+    }
+
+    /// Replace the running version. The caller numbers the generation.
+    pub(crate) fn adopt(
+        &mut self,
+        next: Compiled,
+        session: ExecutionSession,
+        state: StateEnvelope,
+        view: Option<PluginView>,
+    ) {
+        self.session = session;
+        self.set_compiled(next);
+        self.set_state(state);
+        self.view_dirty = view.is_none();
+        if view.is_some() {
+            self.view = view;
+        }
+        self.reload_count += 1;
+        self.status = PluginStatus::Active;
+        self.last_error = None;
+        self.pending = None;
+        self.denied_sha256 = None;
+        self.basis.edits += 1;
+    }
+
+    fn set_compiled(&mut self, compiled: Compiled) {
+        self.module = Some(compiled.module);
+        self.sha256 = compiled.sha256;
+        self.shared_modules = compiled.shared_modules;
+        self.capabilities = compiled.capabilities;
+    }
+
+    /// The compiled version in `module`, which may still wait for its first approval.
+    pub(crate) fn compiled(&self) -> Option<Compiled> {
+        Some(Compiled {
+            module: self.module.clone()?,
+            sha256: self.sha256.clone(),
+            capabilities: self.capabilities.clone(),
+            shared_modules: self.shared_modules.clone(),
+        })
+    }
+
+    pub(crate) fn take_compiled(&mut self) -> Option<Compiled> {
+        Some(Compiled {
+            module: self.module.take()?,
+            sha256: std::mem::take(&mut self.sha256),
+            capabilities: std::mem::take(&mut self.capabilities),
+            shared_modules: std::mem::take(&mut self.shared_modules),
+        })
+    }
+
+    /// Continue from the running state, or start fresh when nothing approved runs.
+    pub(crate) fn carry(&self) -> Start {
+        if self.is_runnable() {
+            Start::Carry {
+                state: self.state.clone(),
+                sha256: self.sha256.clone(),
+            }
+        } else {
+            Start::Init
         }
     }
 
@@ -174,6 +288,33 @@ pub struct ApprovalRequest {
     /// Shared modules (`shared.<name>`) compiled into the waiting source. Their text is
     /// part of `source_hash`, and their reachable externs are part of `capabilities`.
     pub shared_modules: Vec<String>,
+}
+
+impl ApprovalRequest {
+    pub(crate) fn new(
+        name: &str,
+        sha256: &str,
+        capabilities: &CapabilitySummary,
+        added: CapabilitySummary,
+        expanded: bool,
+        shared_modules: &[String],
+    ) -> Self {
+        Self {
+            name: name.to_owned(),
+            builtin: false,
+            source_hash: sha256.to_owned(),
+            added_capabilities: added
+                .externs
+                .iter()
+                .chain(&added.unknown)
+                .cloned()
+                .collect(),
+            added,
+            capabilities: capabilities.clone(),
+            expanded,
+            shared_modules: shared_modules.to_vec(),
+        }
+    }
 }
 
 /// Why [`PluginSupervisor::approve_pending_checked`] refused an approval.
@@ -233,6 +374,16 @@ pub enum ReloadOutcome {
     /// any) keeps running until [`PluginSupervisor::approve_pending_checked`] or
     /// [`PluginSupervisor::deny_pending`].
     PendingApproval(CapabilitySummary),
+}
+
+/// Result of [`PluginSupervisor::commit_reload`].
+#[derive(Debug)]
+pub enum ReloadCommit {
+    Done(ReloadOutcome),
+    /// The plugin, its files or its state changed while the worker was busy. Nothing
+    /// happened; prepare this job and commit again. When only the state moved on, it does
+    /// not compile again.
+    Again(Box<PrepareJob>),
 }
 
 /// Result of one dispatch. `writes` and `toasts` are empty whenever `error` is set.
@@ -303,17 +454,23 @@ pub struct PluginTelemetry {
 #[derive(Debug)]
 pub struct PluginSupervisor {
     lockfile: CapabilityLockfile,
-    policy: PluginBrokerPolicy,
-    limits: PluginLimits,
-    plugins: BTreeMap<String, LoadedPlugin>,
-    replay: ReplayRing,
+    pub(crate) policy: PluginBrokerPolicy,
+    pub(crate) limits: PluginLimits,
+    pub(crate) plugins: BTreeMap<String, LoadedPlugin>,
+    pub(crate) replay: ReplayRing,
     builtin_dir: Option<PathBuf>,
     /// User-owned directory of shared modules user plugins may `import shared.<name>` from.
-    shared_modules: Option<SharedModuleDir>,
+    pub(crate) shared_modules: Option<SharedModuleDir>,
     /// Names only [`PluginSupervisor::load_builtin`] may install.
     reserved_builtins: BTreeSet<String>,
     /// Debug recording: also keep transcripts of successful `view` runs.
-    record_all_runs: bool,
+    pub(crate) record_all_runs: bool,
+    /// Tells a plugin apart from an earlier one of the same name.
+    last_instance: u64,
+    /// Counts live changes, so undo finds the latest one across modules.
+    pub(crate) live_changes: u64,
+    /// Source hashes the person denied, by live session.
+    pub(crate) live_denied: BTreeMap<String, BTreeSet<String>>,
     /// The latest deterministic profile of each plugin, the baseline for the next one.
     profiles: BTreeMap<String, ProfileReport>,
 }
@@ -322,7 +479,7 @@ pub struct PluginSupervisor {
 /// failed, or when it succeeded and `record_success` is set. Successful runs that are not
 /// recorded are never serialized. Returns the output and the run's id.
 #[allow(clippy::too_many_arguments)]
-fn run_recorded(
+pub(crate) fn run_recorded(
     session: &mut ExecutionSession,
     replay: &mut ReplayRing,
     policy: &PluginBrokerPolicy,
@@ -335,32 +492,18 @@ fn run_recorded(
     access: WriteAccess,
     record_success: bool,
 ) -> (RunOutput, u64) {
-    let capture = if record_success {
-        morrow::TranscriptCapture::Always
-    } else {
-        morrow::TranscriptCapture::OnFailure
-    };
-    let out = session.run(module, export, args, snap, policy, limits, access, capture);
-    let keep = record_success || out.result.is_err();
-    let summary = ReplayEntrySummary {
-        id: 0,
-        timestamp_ms: now_ms(),
-        plugin: plugin.to_owned(),
-        export: export.to_owned(),
-        succeeded: out.result.is_ok(),
-        fuel_used: out.telemetry.fuel_used,
-        duration_us: u64::try_from(out.telemetry.duration_us).unwrap_or(u64::MAX),
-        error: out.result.as_ref().err().map(|e| e.rendered.clone()),
-        has_transcript: false,
-    };
-    let transcript = if keep {
-        out.transcript_json.clone()
-    } else {
-        None
-    };
-    let program = transcript.as_ref().map(|_| module.program.clone());
-    let id = replay.record_run_with_program(summary, transcript, program);
-    (out, id)
+    let (out, logged) = session.run_logged(
+        plugin,
+        module,
+        export,
+        args,
+        snap,
+        policy,
+        limits,
+        access,
+        record_success,
+    );
+    (out, replay.log(logged))
 }
 
 /// Update a plugin's counters and telemetry after run `id`.
@@ -372,20 +515,37 @@ fn note_run(plugin: &mut LoadedPlugin, export: &str, out: &RunOutput, id: u64) {
 }
 
 /// Count a failed run (trap or decode error) and record the final error in the run log.
-fn note_failure(replay: &mut ReplayRing, plugin: &mut LoadedPlugin, id: u64, msg: &str) {
+/// A live generation that keeps failing is replaced here; returns whether it was.
+fn note_failure(replay: &mut ReplayRing, plugin: &mut LoadedPlugin, id: u64, msg: &str) -> bool {
     plugin.failed_runs += 1;
     replay.mark_failed(id, msg);
+    let rolled_back = plugin.live_failure(msg, Instant::now());
+    if !rolled_back {
+        plugin.last_error = Some(msg.to_owned());
+    }
+    rolled_back
 }
 
-fn summarize(module: &CompiledModule) -> CapabilitySummary {
-    CapabilitySummary::for_exports(&module.program, PLUGIN_EXPORTS)
+/// Log the runs a worker made for `plugin`.
+pub(crate) fn log_prepared_runs(
+    replay: &mut ReplayRing,
+    plugin: &mut LoadedPlugin,
+    runs: Vec<LoggedRun>,
+) {
+    for run in runs {
+        plugin.telemetry = run.telemetry;
+        plugin.run_count += 1;
+        plugin.failed_runs += u64::from(!run.succeeded());
+        plugin.last_export = Some(run.export().to_owned());
+        plugin.last_run_id = Some(replay.log(run));
+    }
 }
 
-fn unknown_error(caps: &CapabilitySummary) -> Option<String> {
-    (!caps.unknown.is_empty()).then(|| {
-        let names: Vec<&str> = caps.unknown.iter().map(String::as_str).collect();
-        format!("plugin calls unknown host functions: {}", names.join(", "))
-    })
+impl Default for PluginSupervisor {
+    /// No plugins, no approvals, and the default policy.
+    fn default() -> Self {
+        Self::new(CapabilityLockfile::new(), PluginBrokerPolicy::default())
+    }
 }
 
 impl PluginSupervisor {
@@ -403,6 +563,9 @@ impl PluginSupervisor {
                 .map(|(name, _)| (*name).to_owned())
                 .collect(),
             record_all_runs: false,
+            last_instance: 0,
+            live_changes: 0,
+            live_denied: BTreeMap::new(),
             profiles: BTreeMap::new(),
         }
     }
@@ -490,7 +653,7 @@ impl PluginSupervisor {
                 p.shared_modules.contains(&full)
                     || p.pending
                         .as_ref()
-                        .is_some_and(|pending| pending.shared_modules.contains(&full))
+                        .is_some_and(|pending| pending.compiled.shared_modules.contains(&full))
             })
             .map(|p| p.name.clone())
             .collect()
@@ -525,7 +688,7 @@ impl PluginSupervisor {
         self.plugin(name)?
             .pending
             .as_ref()
-            .map(|pending| &pending.module)
+            .map(|pending| &pending.compiled.module)
     }
 
     /// The last successfully rendered view.
@@ -543,13 +706,7 @@ impl PluginSupervisor {
         if !self.is_reserved_builtin(name) {
             return Err(format!("no built-in plugin named `{name}`"));
         }
-        let source = match &self.builtin_dir {
-            Some(dir) => read_plugin_source(dir, name).map_err(|e| e.to_string())?,
-            None => builtin_plugin_source(name)
-                .ok_or_else(|| format!("no built-in plugin named `{name}`"))?
-                .to_owned(),
-        };
-        self.install(name, &source, true, None)
+        self.install(name, self.builtin_source(name), true, None)
     }
 
     /// Load a user plugin from a `.mr` file; [`Self::reload_plugin`] re-reads it. Names
@@ -560,13 +717,13 @@ impl PluginSupervisor {
         }
         let source =
             std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        self.install(name, &source, false, Some(path.to_owned()))
+        self.install(name, JobSource::Text(source), false, Some(path.to_owned()))
     }
 
     /// Load a user plugin from source text (no hot reload). Names reserved for built-ins
     /// are refused.
     pub fn load_from_source(&mut self, name: &str, source: &str) -> Result<PluginStatus, String> {
-        self.install(name, source, false, None)
+        self.install(name, JobSource::Text(source.to_owned()), false, None)
     }
 
     /// Remove a plugin. Its lockfile entry is kept.
@@ -575,13 +732,62 @@ impl PluginSupervisor {
         self.plugins.remove(name).is_some()
     }
 
+    fn builtin_source(&self, name: &str) -> JobSource {
+        match &self.builtin_dir {
+            Some(dir) => JobSource::File(dir.join(format!("{name}.mr"))),
+            None => JobSource::Embedded(name.to_owned()),
+        }
+    }
+
+    pub(crate) const fn next_instance(&mut self) -> u64 {
+        self.last_instance += 1;
+        self.last_instance
+    }
+
+    /// A job for an installed plugin, decided by the lockfile. `running` is what it changes;
+    /// without one it is a fresh start.
+    fn installed_job(
+        &self,
+        name: &str,
+        builtin: bool,
+        source: JobSource,
+        running: Option<&LoadedPlugin>,
+    ) -> PrepareJob {
+        let serving = running.filter(|p| p.is_runnable());
+        PrepareJob {
+            name: name.to_owned(),
+            kind: JobKind::Installed {
+                builtin,
+                // With an update waiting, going back to the running source must drop it.
+                settled: serving
+                    .filter(|p| p.pending.is_none())
+                    .map(|p| {
+                        std::iter::once(&p.sha256)
+                            .chain(&p.denied_sha256)
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            },
+            source,
+            shared: self.shared_modules.clone().filter(|_| !builtin),
+            approval: Approval::Lockfile(self.lockfile.get(name).cloned()),
+            start: serving.map_or(Start::Init, LoadedPlugin::carry),
+            basis: running.map(|p| p.basis),
+            snapshot: None,
+            policy: self.policy.clone(),
+            limits: self.limits,
+            record_all_runs: self.record_all_runs,
+        }
+    }
+
     /// Compile, check capabilities, and (when approved) initialize a plugin, replacing any
     /// plugin of the same name. Returns `Err` when the final status is `Error`. A user
     /// plugin (`builtin == false`) can never take a reserved built-in name.
     fn install(
         &mut self,
         name: &str,
-        source: &str,
+        source: JobSource,
         builtin: bool,
         source_path: Option<PathBuf>,
     ) -> Result<PluginStatus, String> {
@@ -593,151 +799,103 @@ impl PluginSupervisor {
                 "plugin name `{name}` is reserved for the built-in plugin"
             ));
         }
-        let resolved = self.resolve_source(source, builtin);
-        let sha = match &resolved {
-            Ok(resolved) => resolved.sha256(),
-            Err(_) => source_sha256(source),
-        };
-        let mut plugin = LoadedPlugin::new(name, builtin, source_path, sha.clone());
-        let result = match resolved {
-            Ok(resolved) => {
-                plugin.shared_modules = resolved.module_names();
-                self.prepare(&mut plugin, &resolved, &sha)
-            }
-            Err(msg) => {
-                plugin.shared_modules = direct_shared_modules(source);
-                Err(msg)
-            }
-        };
-        if let Err(msg) = &result {
-            plugin.status = PluginStatus::Error(msg.clone());
-            plugin.last_error = Some(msg.clone());
+        if self.plugins.get(name).is_some_and(|p| p.live().is_some()) {
+            return Err(format!(
+                "a live module named `{name}` is running; end it or rename the plugin"
+            ));
         }
-        self.plugins.insert(name.to_owned(), plugin);
-        result
+        let result = prepare(self.installed_job(name, builtin, source, None));
+        if let Err(error) = &result
+            && error.stage == Stage::Read
+        {
+            return Err(error.message.clone());
+        }
+        self.finish_install(name, builtin, source_path, result)
     }
 
-    fn prepare(
+    /// Register a freshly started plugin, running, waiting for approval, or failed.
+    fn finish_install(
         &mut self,
-        plugin: &mut LoadedPlugin,
-        source: &ResolvedSource,
-        sha: &str,
+        name: &str,
+        builtin: bool,
+        source_path: Option<PathBuf>,
+        result: Result<Prepared, Box<PrepareError>>,
     ) -> Result<PluginStatus, String> {
-        let module = if plugin.builtin && self.builtin_dir.is_none() {
-            zeile_protocol::compile_builtin_plugin(&plugin.name, false)
-        } else {
-            source.compile_plugin(false)
-        }
-        .map_err(|e| e.to_string())?;
-        let caps = summarize(&module);
-        plugin.capabilities = caps.clone();
-        plugin.module = Some(module);
-        if let Some(msg) = unknown_error(&caps) {
-            return Err(msg);
-        }
-        match self.lockfile.check(&plugin.name, sha, &caps) {
-            ApprovalStatus::Approved => {
-                self.lockfile.refresh_sha(&plugin.name, sha);
-                self.initialize(plugin)?;
-            }
-            other => {
-                let need = other.needs_approval().cloned().unwrap_or_default();
-                plugin.status = PluginStatus::PendingApproval(need);
-            }
-        }
-        Ok(plugin.status.clone())
-    }
-
-    /// Run `init` (no writes) and mark the plugin active.
-    fn initialize(&mut self, plugin: &mut LoadedPlugin) -> Result<(), String> {
-        let module = plugin.module.as_ref().ok_or("plugin is not compiled")?;
-        let (out, id) = run_recorded(
-            &mut plugin.session,
-            &mut self.replay,
-            &self.policy,
-            &self.limits,
-            &plugin.name,
-            module,
-            "init",
-            &[],
-            &HostSnapshot::default(),
-            WriteAccess::Denied,
-            true,
+        let instance = self.next_instance();
+        let mut plugin = LoadedPlugin::new(
+            name,
+            PluginOrigin::Installed,
+            builtin,
+            source_path,
+            instance,
         );
-        note_run(plugin, "init", &out, id);
-        let decoded = out.result.map_err(|e| e.rendered).and_then(|value| {
-            StateEnvelope::from_host_value(&value).map_err(|e| format!("init: {e}"))
-        });
-        if let Err(msg) = &decoded {
-            note_failure(&mut self.replay, plugin, id, msg);
-        }
-        plugin.state = decoded?;
-        plugin.status = PluginStatus::Active;
-        plugin.view_dirty = true;
-        plugin.last_error = None;
-        Ok(())
+        let outcome = match result {
+            Ok(Prepared { ready, started, .. }) => {
+                let Ready { compiled, .. } = ready.ok_or("nothing to install")?;
+                // The worker decided with a copy of the lockfile; this one is current.
+                match self
+                    .lockfile
+                    .check(name, &compiled.sha256, &compiled.capabilities)
+                {
+                    ApprovalStatus::Approved => {
+                        self.lockfile.refresh_sha(name, &compiled.sha256);
+                        plugin.set_compiled(compiled);
+                        match started {
+                            Some(started) => {
+                                Self::activate(&mut self.replay, &mut plugin, started);
+                            }
+                            None => return Err(format!("approval of `{name}` changed; reload it")),
+                        }
+                    }
+                    other => {
+                        let need = other.needs_approval().cloned().unwrap_or_default();
+                        plugin.set_compiled(compiled);
+                        plugin.status = PluginStatus::PendingApproval(need);
+                    }
+                }
+                Ok(plugin.status.clone())
+            }
+            Err(error) => {
+                let error = *error;
+                plugin.sha256 = error.sha256;
+                plugin.shared_modules = error.shared_modules;
+                if let Some(compiled) = error.compiled {
+                    plugin.set_compiled(compiled);
+                }
+                log_prepared_runs(&mut self.replay, &mut plugin, error.runs);
+                plugin.status = PluginStatus::Error(error.message.clone());
+                plugin.last_error = Some(error.message.clone());
+                Err(error.message)
+            }
+        };
+        self.plugins.insert(name.to_owned(), plugin);
+        outcome
     }
 
-    /// Run `migrate(old_state)` when the new module exports it, then swap the module in.
-    /// Leaves `plugin` untouched on failure.
-    fn swap_in(
-        replay: &mut ReplayRing,
-        policy: &PluginBrokerPolicy,
-        limits: &PluginLimits,
-        plugin: &mut LoadedPlugin,
-        next: PendingReload,
-    ) -> Result<u64, String> {
-        let mut candidate = ExecutionSession::default();
-        let state = if next.module.program.find_export("migrate").is_some() {
-            let (out, id) = run_recorded(
-                &mut candidate,
-                replay,
-                policy,
-                limits,
-                &plugin.name,
-                &next.module,
-                "migrate",
-                &[plugin.state.to_host_value()],
-                &HostSnapshot::default(),
-                WriteAccess::Denied,
-                true,
-            );
-            note_run(plugin, "migrate", &out, id);
-            let decoded = out.result.map_err(|e| e.rendered).and_then(|value| {
-                StateEnvelope::from_host_value(&value).map_err(|e| format!("migrate: {e}"))
-            });
-            if let Err(msg) = &decoded {
-                note_failure(replay, plugin, id, msg);
-            }
-            decoded?
-        } else {
-            plugin.state.clone()
-        };
-        plugin.session = candidate;
-        plugin.module = Some(next.module);
-        plugin.sha256 = next.sha256;
-        plugin.shared_modules = next.shared_modules;
-        plugin.capabilities = next.capabilities;
-        plugin.state = state;
-        plugin.generation += 1;
-        plugin.reload_count += 1;
-        plugin.view_dirty = true;
+    /// Start the version already in `plugin.module`.
+    fn activate(replay: &mut ReplayRing, plugin: &mut LoadedPlugin, started: Started) {
+        log_prepared_runs(replay, plugin, started.runs);
+        plugin.session = started.session;
+        plugin.set_state(started.state);
+        plugin.view_dirty = started.view.is_none();
+        plugin.view = started.view;
         plugin.status = PluginStatus::Active;
         plugin.last_error = None;
-        plugin.pending = None;
-        plugin.denied_sha256 = None;
-        Ok(plugin.generation)
+        plugin.basis.edits += 1;
     }
 
     /// The approval `name` waits for, computed against the current lockfile.
     pub fn pending_approval(&self, name: &str) -> Option<ApprovalRequest> {
         let plugin = self.plugins.get(name)?;
+        if plugin.live().is_some() {
+            return plugin.live_approval();
+        }
         let (sha, caps, expanded, shared) = match &plugin.pending {
-            Some(pending) => (
-                &pending.sha256,
-                &pending.capabilities,
+            Some(PendingChange { compiled, .. }) => (
+                &compiled.sha256,
+                &compiled.capabilities,
                 true,
-                &pending.shared_modules,
+                &compiled.shared_modules,
             ),
             None if matches!(plugin.status, PluginStatus::PendingApproval(_)) => (
                 &plugin.sha256,
@@ -754,19 +912,8 @@ impl PluginSupervisor {
             .cloned()
             .unwrap_or_default();
         Some(ApprovalRequest {
-            name: name.to_owned(),
             builtin: plugin.builtin,
-            source_hash: sha.clone(),
-            added_capabilities: added
-                .externs
-                .iter()
-                .chain(&added.unknown)
-                .cloned()
-                .collect(),
-            added,
-            capabilities: caps.clone(),
-            expanded,
-            shared_modules: shared.clone(),
+            ..ApprovalRequest::new(name, sha, caps, added, expanded, shared)
         })
     }
 
@@ -785,8 +932,45 @@ impl PluginSupervisor {
     /// `expected_caps`, nothing is granted and [`ApproveError::Stale`] carries the current
     /// request to show instead. On success the lockfile records the approval; save it
     /// afterwards with `lockfile().save(path)`.
+    ///
+    /// For an installed plugin this runs `init` or `migrate` right here; use
+    /// [`Self::approve_pending_job`] to keep that off the calling thread. A live module is
+    /// never started here and never reaches the lockfile: the approval is remembered for
+    /// the session, and [`Self::live_start_job`] gives the job that starts it.
     pub fn approve_pending_checked(
         &mut self,
+        name: &str,
+        expected_hash: &str,
+        expected_caps: &BTreeSet<String>,
+    ) -> Result<(), ApproveError> {
+        self.check_prompt(name, expected_hash, expected_caps)?;
+        self.approve_plugin(name).map_err(ApproveError::Failed)
+    }
+
+    /// [`Self::approve_pending_checked`] without running anything here: the job starts the
+    /// approved version on a worker. Commit it with [`Self::commit_reload`], or with
+    /// [`Self::commit_live`] when [`PrepareJob::is_live`]. An installed plugin is recorded
+    /// in the lockfile by that commit, a live module in no file at all.
+    ///
+    /// `snapshot` is what a live module's first view reads.
+    pub fn approve_pending_job(
+        &mut self,
+        name: &str,
+        expected_hash: &str,
+        expected_caps: &BTreeSet<String>,
+        snapshot: HostSnapshot,
+    ) -> Result<PrepareJob, ApproveError> {
+        self.check_prompt(name, expected_hash, expected_caps)?;
+        let not_pending = || ApproveError::NotPending(name.to_owned());
+        if self.plugins.get(name).is_some_and(|p| p.live().is_some()) {
+            self.grant_live(name);
+            return self.live_start_job(name, snapshot).ok_or_else(not_pending);
+        }
+        self.approved_job(name).ok_or_else(not_pending)
+    }
+
+    fn check_prompt(
+        &self,
         name: &str,
         expected_hash: &str,
         expected_caps: &BTreeSet<String>,
@@ -805,7 +989,29 @@ impl PluginSupervisor {
                 current: Box::new(current),
             });
         }
-        self.approve_plugin(name).map_err(ApproveError::Failed)
+        Ok(())
+    }
+
+    /// Start the waiting version of an installed plugin because the person said so.
+    fn approved_job(&self, name: &str) -> Option<PrepareJob> {
+        let plugin = self.plugins.get(name)?;
+        let compiled = match &plugin.pending {
+            Some(pending) => pending.compiled.clone(),
+            None if matches!(plugin.status, PluginStatus::PendingApproval(_)) => {
+                plugin.compiled()?
+            }
+            None => return None,
+        };
+        let source = JobSource::Ready(Box::new(Ready {
+            compiled,
+            files: Vec::new(),
+            diagnostics: Vec::new(),
+            compile_us: 0,
+        }));
+        Some(PrepareJob {
+            approval: Approval::Person,
+            ..self.installed_job(name, plugin.builtin, source, Some(plugin))
+        })
     }
 
     /// Deny the approval `name` waits for.
@@ -813,15 +1019,23 @@ impl PluginSupervisor {
     /// A pending update of an approved plugin is dropped and the previously approved
     /// version keeps running; reloading the same denied source does not prompt again. A
     /// plugin with nothing approved running is unloaded. The lockfile is never changed.
+    /// A live session cannot ask for the same denied source again.
     pub fn deny_pending(&mut self, name: &str) -> Result<DenyOutcome, String> {
         let plugin = self
             .plugins
             .get_mut(name)
             .ok_or_else(|| format!("no plugin named `{name}`"))?;
-        if let Some(pending) = plugin.pending.take() {
-            plugin.denied_sha256 = Some(pending.sha256);
+        if let (Some(live), Some(pending)) = (plugin.live(), &plugin.pending) {
+            let denied = pending.compiled.sha256.clone();
+            let session = live.session.clone();
+            self.live_denied.entry(session).or_default().insert(denied);
+        }
+        let running = plugin.module.is_some();
+        if let Some(pending) = plugin.pending.take_if(|_| running) {
+            plugin.denied_sha256 = Some(pending.compiled.sha256);
             plugin.status = PluginStatus::Active;
             plugin.last_error = None;
+            plugin.basis.edits += 1;
             return Ok(DenyOutcome::KeptPrevious {
                 generation: plugin.generation,
             });
@@ -838,162 +1052,259 @@ impl PluginSupervisor {
     /// [`Self::approve_pending_checked`] for prompts. Save the lockfile afterwards with
     /// `lockfile().save(path)`.
     pub fn approve_plugin(&mut self, name: &str) -> Result<(), String> {
-        let Self {
-            plugins,
-            lockfile,
-            replay,
-            policy,
-            limits,
-            ..
-        } = self;
-        let plugin = plugins
-            .get_mut(name)
+        let plugin = self
+            .plugins
+            .get(name)
             .ok_or_else(|| format!("no plugin named `{name}`"))?;
-        if let Some(pending) = plugin.pending.clone() {
-            let (sha, caps) = (pending.sha256.clone(), pending.capabilities.clone());
-            match Self::swap_in(replay, policy, limits, plugin, pending) {
-                Ok(_) => {
-                    lockfile.approve(name, &sha, &caps);
-                    return Ok(());
-                }
-                Err(msg) => {
-                    plugin.last_error = Some(msg.clone());
-                    return Err(msg);
-                }
-            }
+        if plugin.live().is_some() {
+            self.grant_live(name);
+            return Ok(());
         }
-        match &plugin.status {
-            PluginStatus::Active => {
-                lockfile.approve(name, &plugin.sha256, &plugin.capabilities);
-                Ok(())
-            }
-            PluginStatus::Error(msg) => Err(msg.clone()),
-            PluginStatus::PendingApproval(_) => {
-                let (sha, caps) = (plugin.sha256.clone(), plugin.capabilities.clone());
-                let mut taken = plugins.remove(name).ok_or("plugin vanished")?;
-                let result = self.initialize(&mut taken);
-                if let Err(msg) = &result {
-                    taken.status = PluginStatus::Error(msg.clone());
-                    taken.last_error = Some(msg.clone());
-                } else {
+        let Some(job) = self.approved_job(name) else {
+            return match &plugin.status {
+                PluginStatus::Error(msg) => Err(msg.clone()),
+                _ => {
+                    let (sha, caps) = (plugin.sha256.clone(), plugin.capabilities.clone());
                     self.lockfile.approve(name, &sha, &caps);
+                    Ok(())
                 }
-                self.plugins.insert(name.to_owned(), taken);
-                result
-            }
-        }
+            };
+        };
+        self.reload_here(job).map(|_| ())
     }
 
-    fn read_source(&self, plugin: &LoadedPlugin) -> Result<String, String> {
-        if let Some(path) = &plugin.source_path {
-            return std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()));
-        }
-        if plugin.builtin {
-            return match &self.builtin_dir {
-                Some(dir) => read_plugin_source(dir, &plugin.name).map_err(|e| e.to_string()),
-                None => builtin_plugin_source(&plugin.name)
-                    .map(str::to_owned)
-                    .ok_or_else(|| format!("no built-in plugin named `{}`", plugin.name)),
-            };
-        }
-        Err(format!("plugin `{}` has no source to reload", plugin.name))
+    /// The job that re-reads and restarts `plugin`, or why there is none.
+    fn file_job(&self, plugin: &LoadedPlugin) -> Result<PrepareJob, String> {
+        let source = match &plugin.source_path {
+            Some(path) => JobSource::File(path.clone()),
+            None if plugin.builtin => self.builtin_source(&plugin.name),
+            None => return Err(format!("plugin `{}` has no source to reload", plugin.name)),
+        };
+        Ok(self.installed_job(&plugin.name, plugin.builtin, source, Some(plugin)))
+    }
+
+    /// The job that reloads `name` from its file on a worker: read, compile, capability
+    /// check, then `migrate`. Nothing is read here. `None` for live modules, plugins loaded
+    /// from text, and embedded built-ins that already run.
+    ///
+    /// Add [`PrepareJob::with_snapshot`] to have the worker render the first view too.
+    /// Commit the result with [`Self::commit_reload`]; hand a failure to
+    /// [`Self::prepare_failed`].
+    pub fn reload_job(&self, name: &str) -> Option<PrepareJob> {
+        let plugin = self.plugins.get(name).filter(|p| p.live().is_none())?;
+        let job = self.file_job(plugin).ok()?;
+        let settled = plugin.is_runnable() && plugin.pending.is_none();
+        (!settled || !matches!(job.source, JobSource::Embedded(_))).then_some(job)
     }
 
     /// Re-read, compile, and capability-check a plugin's source, then swap it in only if
     /// everything succeeds. On any error the previous module, state, and view stay live and
     /// the error is stored in `last_error`.
+    ///
+    /// This is [`Self::reload_job`], [`prepare`] and [`Self::commit_reload`] in one call on
+    /// the calling thread. A live module has no file, so it is always unchanged.
     pub fn reload_plugin(&mut self, name: &str) -> Result<ReloadOutcome, String> {
         let plugin = self
             .plugins
             .get(name)
             .ok_or_else(|| format!("no plugin named `{name}`"))?;
-        let source = match self.read_source(plugin) {
-            Ok(source) => source,
-            Err(msg) => return Err(self.record_error(name, msg)),
-        };
-        let resolved = match self.resolve_source(&source, plugin.builtin) {
-            Ok(resolved) => resolved,
-            Err(msg) => {
-                // The running version (if any) stays live. Remember what the new source
-                // imports so creating the missing module reloads it.
-                if let Some(plugin) = self.plugins.get_mut(name)
-                    && !plugin.is_runnable()
-                {
-                    plugin.shared_modules = direct_shared_modules(&source);
-                }
-                return Err(self.record_error(name, msg));
-            }
-        };
-        let sha = resolved.sha256();
-        let serving = plugin.module.is_some()
-            && (plugin.status == PluginStatus::Active || plugin.pending.is_some());
+        if plugin.live().is_some() {
+            return Ok(ReloadOutcome::Unchanged);
+        }
+        match self.file_job(plugin) {
+            Ok(job) => self.reload_here(job),
+            Err(msg) => Err(self.record_error(name, msg)),
+        }
+    }
 
+    fn reload_here(&mut self, mut job: PrepareJob) -> Result<ReloadOutcome, String> {
+        // Nothing else runs meanwhile, so only a file that is being written repeats this.
+        for _ in 0..4 {
+            match prepare(job) {
+                Ok(prepared) => match self.commit_reload(prepared)? {
+                    ReloadCommit::Done(outcome) => return Ok(outcome),
+                    ReloadCommit::Again(next) => job = *next,
+                },
+                Err(error) => return Err(self.prepare_failed(error).message),
+            }
+        }
+        Err("the plugin's files keep changing; reload it again".to_owned())
+    }
+
+    /// Put a prepared installed plugin into service: from [`Self::reload_job`] or
+    /// [`Self::approve_pending_job`].
+    ///
+    /// Compiles and runs nothing. When the plugin, its files, its approval or its state
+    /// changed since the job was made, nothing happens and [`ReloadCommit::Again`] carries
+    /// the job to run instead. `Err` means the plugin is gone or the approval is void.
+    pub fn commit_reload(&mut self, prepared: Prepared) -> Result<ReloadCommit, String> {
+        let name = prepared.job.name.clone();
+        let plugin = self
+            .plugins
+            .get(&name)
+            .ok_or_else(|| format!("no plugin named `{name}`"))?;
+        let JobKind::Installed { builtin, .. } = prepared.job.kind else {
+            return Err(format!("`{name}` is a live module; use commit_live"));
+        };
+        let by_person = matches!(prepared.job.approval, Approval::Person);
+        let same_plugin = prepared.job.basis.is_some_and(|basis| {
+            basis.instance == plugin.basis.instance && basis.edits == plugin.basis.edits
+        });
+        if by_person && !same_plugin {
+            // The person approved something that no longer waits.
+            return Err(format!(
+                "plugin `{name}` changed while it was starting; review it again"
+            ));
+        }
+        // An approval covers exactly the text that was shown, whatever the file says now.
+        let same_files = by_person
+            || prepared
+                .ready
+                .as_ref()
+                .is_none_or(|ready| ready.files.iter().all(|file| file.is_current()));
+        if !same_plugin || !same_files {
+            return Ok(ReloadCommit::Again(Box::new(self.file_job(plugin)?)));
+        }
+        let Some(ready) = &prepared.ready else {
+            return Ok(ReloadCommit::Done(self.settle(&name)));
+        };
+
+        let (sha, caps) = (
+            ready.compiled.sha256.clone(),
+            ready.compiled.capabilities.clone(),
+        );
+        let approval = self.lockfile.check(&name, &sha, &caps);
+        let approved = by_person || approval.is_approved();
+        let serving = plugin.is_runnable();
+        let state_moved = serving
+            && prepared
+                .job
+                .basis
+                .is_some_and(|basis| basis.state_rev != plugin.basis.state_rev);
+        if approved && (prepared.started.is_none() || state_moved) {
+            let approval = if by_person {
+                Approval::Person
+            } else {
+                Approval::Lockfile(self.lockfile.get(&name).cloned())
+            };
+            let (start, basis) = (plugin.carry(), Some(plugin.basis));
+            return Ok(ReloadCommit::Again(Box::new(
+                prepared.into_job(start, basis, approval),
+            )));
+        }
+        if by_person {
+            self.lockfile.approve(&name, &sha, &caps);
+        }
         if !serving {
-            // Nothing approved is running: reload is a fresh install that keeps counters.
-            let (builtin, path) = (plugin.builtin, plugin.source_path.clone());
-            let (generation, reloads) = (plugin.generation, plugin.reload_count);
-            let status = self.install(name, &source, builtin, path)?;
-            let plugin = self.plugins.get_mut(name).ok_or("plugin vanished")?;
-            plugin.generation = generation + 1;
-            plugin.reload_count = reloads + 1;
-            return Ok(match status {
+            // Nothing approved is running: a fresh install that keeps the counters.
+            let (path, generation, reloads) = (
+                plugin.source_path.clone(),
+                plugin.generation,
+                plugin.reload_count,
+            );
+            let status = self.finish_install(&name, builtin, path, Ok(prepared))?;
+            let plugin = self.plugins.get_mut(&name).ok_or("plugin vanished")?;
+            // Approving a first install starts its generation, it does not replace one.
+            let step = u64::from(!by_person);
+            plugin.generation = generation + step;
+            plugin.reload_count = reloads + usize::from(!by_person);
+            return Ok(ReloadCommit::Done(match status {
                 PluginStatus::PendingApproval(caps) => ReloadOutcome::PendingApproval(caps),
                 _ => ReloadOutcome::Swapped {
                     generation: plugin.generation,
                 },
-            });
+            }));
         }
 
-        let denied = plugin.denied_sha256.as_deref() == Some(sha.as_str());
-        if (plugin.sha256 == sha || denied) && plugin.pending.is_none() {
-            // Unchanged, or the user already denied exactly this source.
-            if let Some(p) = self.plugins.get_mut(name) {
-                p.last_error = None;
-            }
-            return Ok(ReloadOutcome::Unchanged);
-        }
-
-        let module = match resolved.compile_plugin(false) {
-            Ok(module) => module,
-            Err(e) => return Err(self.record_error(name, e.to_string())),
-        };
-        let caps = summarize(&module);
-        if let Some(msg) = unknown_error(&caps) {
-            return Err(self.record_error(name, msg));
-        }
-        let next = PendingReload {
-            module,
-            sha256: sha.clone(),
-            capabilities: caps.clone(),
-            shared_modules: resolved.module_names(),
-        };
+        let Prepared { ready, started, .. } = prepared;
         let Self {
             plugins,
             lockfile,
             replay,
-            policy,
-            limits,
             ..
         } = self;
-        let plugin = plugins.get_mut(name).ok_or("plugin vanished")?;
-        match lockfile.check(name, &sha, &caps) {
-            ApprovalStatus::Approved => match Self::swap_in(replay, policy, limits, plugin, next) {
-                Ok(generation) => {
-                    lockfile.refresh_sha(name, &sha);
-                    Ok(ReloadOutcome::Swapped { generation })
-                }
-                Err(msg) => {
-                    plugin.last_error = Some(msg.clone());
-                    Err(msg)
-                }
-            },
-            other => {
-                let need = other.needs_approval().cloned().unwrap_or_default();
-                plugin.pending = Some(next);
-                plugin.status = PluginStatus::PendingApproval(need.clone());
-                Ok(ReloadOutcome::PendingApproval(need))
-            }
+        let plugin = plugins.get_mut(&name).ok_or("plugin vanished")?;
+        let Some(Ready { compiled, .. }) = ready else {
+            return Ok(ReloadCommit::Done(ReloadOutcome::Unchanged));
+        };
+        let Some(started) = started.filter(|_| approved) else {
+            let need = approval.needs_approval().cloned().unwrap_or_default();
+            plugin.pending = Some(PendingChange {
+                compiled,
+                live: None,
+            });
+            plugin.status = PluginStatus::PendingApproval(need.clone());
+            plugin.basis.edits += 1;
+            return Ok(ReloadCommit::Done(ReloadOutcome::PendingApproval(need)));
+        };
+        log_prepared_runs(replay, plugin, started.runs);
+        plugin.adopt(compiled, started.session, started.state, started.view);
+        plugin.generation += 1;
+        lockfile.refresh_sha(&name, &sha);
+        Ok(ReloadCommit::Done(ReloadOutcome::Swapped {
+            generation: plugin.generation,
+        }))
+    }
+
+    /// The source is the running one, or one the person already denied.
+    fn settle(&mut self, name: &str) -> ReloadOutcome {
+        if let Some(plugin) = self.plugins.get_mut(name) {
+            plugin.last_error = None;
         }
+        ReloadOutcome::Unchanged
+    }
+
+    /// Account for a change that could not be prepared and get the error to report.
+    ///
+    /// The running version of any plugin keeps its module, state and view. An installed
+    /// plugin records the error in `last_error` as [`Self::reload_plugin`] does; a failed
+    /// live `put` leaves no trace; an approved live module that failed to start stops
+    /// waiting and says why in its health.
+    pub fn prepare_failed(&mut self, error: Box<PrepareError>) -> LiveError {
+        let report = error.to_live_error();
+        let same_plugin = self.plugins.get(&error.name).is_some_and(|plugin| {
+            error.basis.is_some_and(|basis| {
+                basis.instance == plugin.basis.instance && basis.edits == plugin.basis.edits
+            })
+        });
+        if !same_plugin {
+            // It failed for a version that is history.
+            return report;
+        }
+        if error.is_live() {
+            self.live_start_failed(*error);
+            return report;
+        }
+        let Some(plugin) = self.plugins.get_mut(&error.name) else {
+            return report;
+        };
+        // The report is clipped for a client; the app always showed the whole error.
+        let report = LiveError {
+            message: error.message.clone(),
+            ..report
+        };
+        if plugin.is_runnable() || error.stage == Stage::Read {
+            log_prepared_runs(&mut self.replay, plugin, error.runs);
+            plugin.last_error = Some(error.message);
+            return report;
+        }
+        if error.stage == Stage::Resolve {
+            // Remember what the new source imports so creating the missing module reloads it.
+            plugin.shared_modules = error.shared_modules;
+            plugin.last_error = Some(error.message);
+            return report;
+        }
+        let (name, builtin) = (error.name.clone(), plugin.builtin);
+        let (path, generation, reloads) = (
+            plugin.source_path.clone(),
+            plugin.generation,
+            plugin.reload_count,
+        );
+        let _ = self.finish_install(&name, builtin, path, Err(error));
+        if let Some(plugin) = self.plugins.get_mut(&name) {
+            (plugin.generation, plugin.reload_count) = (generation, reloads);
+        }
+        report
     }
 
     fn record_error(&mut self, name: &str, msg: String) -> String {
@@ -1065,7 +1376,7 @@ impl PluginSupervisor {
         });
         match decoded {
             Ok(state) => {
-                plugin.state = state;
+                plugin.set_state(state);
                 plugin.view_dirty = true;
                 plugin.last_error = None;
                 DispatchResult {
@@ -1078,13 +1389,12 @@ impl PluginSupervisor {
                 }
             }
             Err(msg) => {
-                note_failure(replay, plugin, id, &msg);
-                plugin.last_error = Some(msg.clone());
+                let rolled_back = note_failure(replay, plugin, id, &msg);
                 DispatchResult {
                     writes: Vec::new(),
                     toasts: Vec::new(),
                     rejected: out.rejected,
-                    view_dirty: false,
+                    view_dirty: rolled_back,
                     telemetry: Some(out.telemetry),
                     error: Some(msg),
                 }
@@ -1236,12 +1546,12 @@ impl PluginSupervisor {
                 },
             },
             Err(msg) => {
-                note_failure(replay, plugin, id, &msg);
-                plugin.last_error = Some(msg.clone());
+                let rolled_back = note_failure(replay, plugin, id, &msg);
                 WorkDispatch {
                     reply: None,
                     result: DispatchResult {
                         rejected: out.rejected,
+                        view_dirty: rolled_back,
                         telemetry: Some(out.telemetry),
                         error: Some(msg),
                         ..DispatchResult::default()
@@ -1298,7 +1608,6 @@ impl PluginSupervisor {
             }
             Err(msg) => {
                 note_failure(replay, plugin, id, &msg);
-                plugin.last_error = Some(msg.clone());
                 Err(msg)
             }
         }
@@ -1351,11 +1660,14 @@ impl PluginSupervisor {
                 last_host_calls: p.telemetry.host_calls,
                 last_slices: p.telemetry.slices,
                 last_error: p.last_error.clone(),
-                granted_capabilities: self
-                    .lockfile
-                    .get(&p.name)
-                    .map(|a| a.externs.iter().cloned().collect())
-                    .unwrap_or_default(),
+                granted_capabilities: match p.live() {
+                    Some(live) => live.granted_capabilities(&p.capabilities),
+                    None => self
+                        .lockfile
+                        .get(&p.name)
+                        .map(|a| a.externs.iter().cloned().collect())
+                        .unwrap_or_default(),
+                },
                 requested_capabilities: p
                     .capabilities
                     .externs
@@ -1439,7 +1751,7 @@ impl PluginSupervisor {
         let candidates = plugin
             .module
             .iter()
-            .chain(plugin.pending.as_ref().map(|p| &p.module));
+            .chain(plugin.pending.as_ref().map(|p| &p.compiled.module));
         let mut last = None;
         for module in candidates {
             match replay_transcript(&module.program, &transcript) {
@@ -1550,7 +1862,7 @@ impl PluginSupervisor {
         let candidates = plugin
             .module
             .iter()
-            .chain(plugin.pending.as_ref().map(|p| &p.module));
+            .chain(plugin.pending.as_ref().map(|p| &p.compiled.module));
         for module in candidates {
             match profile_recorded_run(&module.program, &entry.transcript_json) {
                 Ok(report) => {
@@ -1573,7 +1885,7 @@ impl PluginSupervisor {
     /// one awaits approval), else its running module.
     fn regression_target(plugin: &LoadedPlugin) -> Option<(&'static str, &CompiledModule)> {
         match (&plugin.pending, &plugin.module) {
-            (Some(pending), _) => Some(("pending", &pending.module)),
+            (Some(pending), _) => Some(("pending", &pending.compiled.module)),
             (None, Some(module)) => Some(("running", module)),
             (None, None) => None,
         }
@@ -1693,24 +2005,13 @@ impl PluginSupervisor {
             .get_mut(name)
             .ok_or_else(|| format!("no plugin named `{name}`"))?;
         let (state, status) = open_state(name, sealed, key).map_err(|e| e.to_string())?;
-        plugin.state = state;
+        plugin.set_state(state);
         plugin.view_dirty = true;
         Ok(status)
     }
 }
 
 /// `1234567` as `1,234,567`.
-/// `shared.<name>` modules `source` imports directly, for plugins that failed to resolve.
-fn direct_shared_modules(source: &str) -> Vec<String> {
-    let mut names: Vec<String> = shared_imports(source)
-        .into_iter()
-        .map(|name| format!("{}.{name}", zeile_protocol::SHARED_NAMESPACE))
-        .collect();
-    names.sort();
-    names.dedup();
-    names
-}
-
 fn group_digits(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
