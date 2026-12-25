@@ -22,7 +22,7 @@ use crate::theme::{Theme, ThemePalette, lin};
 /// Rows shown at once in a list overlay.
 const VISIBLE_ROWS: usize = 14;
 
-fn scrim(t: &Theme, key: &str, dismiss: bool) -> El {
+pub(crate) fn scrim(t: &Theme, key: &str, dismiss: bool) -> El {
     let mut s = col()
         .key(key.to_owned())
         .absolute(0.0, 0.0)
@@ -38,7 +38,7 @@ fn scrim(t: &Theme, key: &str, dismiss: bool) -> El {
 }
 
 /// A frosted floating card: the editor shows through, blurred, under a mostly opaque tint.
-fn panel_card(t: &Theme, key: &str, width: f32) -> El {
+pub(crate) fn panel_card(t: &Theme, key: &str, width: f32) -> El {
     motion::morph_in(
         col()
             .key(key.to_owned())

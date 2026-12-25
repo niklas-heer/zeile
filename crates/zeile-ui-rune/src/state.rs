@@ -198,6 +198,7 @@ pub struct UiState {
     pub(crate) windows: [crate::dock::Detached; 4],
     pub(crate) extra_docks: [crate::dock::DockState; 4],
     pub(crate) focus_zones: RefCell<Vec<String>>,
+    pub(crate) live: crate::live::LiveState,
 }
 
 impl UiState {
@@ -249,7 +250,16 @@ impl UiState {
             extra_docks: Default::default(),
             windows: Default::default(),
             focus_zones: Default::default(),
+            live: Default::default(),
         }
+    }
+
+    /// One of Zeile's own questions (capability approval, quit confirmation, a client
+    /// asking to connect) is on screen. Nothing may cover it or take its keys.
+    pub(crate) fn trusted_prompt(&self) -> bool {
+        self.host.capability_prompt().is_some()
+            || self.host.quit_confirm().is_some()
+            || self.live.asks_to_connect()
     }
 
     /// Code typography for the frame being built.

@@ -14,7 +14,7 @@ pub(crate) struct Guide {
     peek: bool,
 }
 fn blocked(s: &UiState) -> bool {
-    s.host.quit_confirm().is_some() || s.host.capability_prompt().is_some() || s.inspect.active()
+    s.trusted_prompt() || s.inspect.active()
 }
 pub fn toggle(s: &mut UiState) {
     if !blocked(s) {
@@ -217,6 +217,15 @@ fn rows(s: &UiState) -> Vec<Row> {
             ("Shift+F6", "Previous focus area"),
         ],
     );
+    if s.host.live().is_some() {
+        add(
+            "Zeile",
+            &[
+                ("Ctrl+Alt+Space", "Change Zeile while it runs"),
+                ("Ctrl+Alt+Esc", "Stop and hide live changes"),
+            ],
+        );
+    }
     let add_studio = s.host.agent_studio().is_none();
     let ws = s.host.workspace();
     let mut modes = vec![Mode::Normal, Mode::Insert, Mode::Select];

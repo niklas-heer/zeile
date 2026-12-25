@@ -213,9 +213,7 @@ pub(crate) struct Detached {
 }
 
 pub(crate) fn window_enabled(s: &UiState) -> bool {
-    s.host.capability_prompt().is_none()
-        && s.host.quit_confirm().is_none()
-        && s.host.overlay().is_none()
+    !s.trusted_prompt() && s.host.overlay().is_none()
 }
 
 fn detached_view<const I: usize>(s: &UiState, _cx: &mut rune::Cx<UiState>) -> El {
@@ -234,7 +232,12 @@ fn detached_view<const I: usize>(s: &UiState, _cx: &mut rune::Cx<UiState>) -> El
         return root;
     };
     if let Some(panel) = s.host.dock_panel(name) {
-        root = root.child(crate::panel::render_detached::<I>(s, name, &panel.document));
+        root = root.child(crate::live::attributed(
+            s,
+            &t,
+            name,
+            crate::panel::render_detached::<I>(s, name, &panel.document),
+        ));
     }
     root
 }
@@ -254,6 +257,9 @@ fn detach<const I: usize>(s: &mut UiState, tx: &mut Tx) {
     )
     .chrome(crate::WINDOW_CHROME)
     .on_key_capture(|s, ev, tx| {
+        if crate::live::way_out(s, ev) {
+            return true;
+        }
         if !window_enabled(s) {
             tx.focus_window("main");
             return true;
@@ -405,11 +411,11 @@ pub(crate) fn with_panels(
             .min_h(0.)
             .padding(10.)
             .scroll(rune::ScrollSpec::default())
-            .child(crate::panel::render_document_with_inputs(
+            .child(crate::live::attributed(
+                s,
                 t,
                 name,
-                &p.document,
-                &s.panel_inputs,
+                crate::panel::render_document_with_inputs(t, name, &p.document, &s.panel_inputs),
             ));
         let frame = rail_at(s, t, &local, id, Some(title), scroll);
         if side.is_floating() {

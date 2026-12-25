@@ -13,21 +13,28 @@ use crate::theme::Theme;
 
 /// Toasts beyond this many wait their turn.
 const MAX_SHOWN: usize = 4;
+pub(crate) const TOAST_W: f32 = 340.0;
 
 /// The stack, newest at the bottom, or `None` with nothing to say.
-pub(crate) fn toast_stack(t: &Theme, toasts: &[UiToast]) -> Option<El> {
+/// `lift` raises it over whatever floats in the same corner.
+pub(crate) fn toast_stack(t: &Theme, toasts: &[UiToast], lift: f32) -> Option<El> {
     if toasts.is_empty() {
         return None;
     }
     let skip = toasts.len().saturating_sub(MAX_SHOWN);
-    let mut stack = col().key("toasts").w(340.0).gap(8.0).items_end();
+    let mut stack = col().key("toasts").w(TOAST_W).gap(8.0).items_end();
     for (i, toast) in toasts.iter().enumerate().skip(skip) {
         stack = stack.child(toast_card(t, i, toast));
     }
     Some(
         col()
             .key("toast-dock")
-            .pin(None, None, Some(16.0), Some(STATUS_H + 14.0))
+            .pin(
+                None,
+                None,
+                Some(16.0),
+                Some((STATUS_H + 14.0).max(lift + 10.0)),
+            )
             .child(stack),
     )
 }

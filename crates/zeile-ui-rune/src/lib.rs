@@ -290,6 +290,7 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     }
     let mut changed = s.host.poll(now) || switched;
     changed |= shortcuts::poll(s, tx);
+    changed |= live::poll(s, now, tx);
     if s.host.agent_studio().is_some_and(|v| {
         v.working()
             && v.thread
@@ -375,6 +376,9 @@ fn follow_canvas_selection(s: &UiState, tx: &mut Tx) {
 }
 
 fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if let Some(used) = live::on_key(s, ev, tx) {
+        return used;
+    }
     let preset = s.host.workspace().keymap().preset();
     let mac = cfg!(target_os = "macos");
     let keys: Vec<_> = key_inputs(ev)
@@ -571,9 +575,7 @@ fn focus_route(
     let zones = s.focus_zones.borrow();
     let current = zones.iter().rposition(|zone| tx.focus_within(zone));
     let in_plugin = current.is_some() || plugin_focus(tx);
-    let blocked = s.host.capability_prompt().is_some()
-        || s.host.quit_confirm().is_some()
-        || s.host.overlay().is_some();
+    let blocked = s.trusted_prompt() || s.host.overlay().is_some();
     if blocked {
         drop(zones);
         if !in_plugin {
@@ -682,6 +684,9 @@ fn plugin_focus(tx: &Tx) -> bool {
 }
 
 fn on_ime(s: &mut UiState, ev: &Ime, tx: &mut Tx) -> bool {
+    if let Some(used) = live::on_ime(s, ev, tx) {
+        return used;
+    }
     // Compositions on a sidebar button or grip must not edit a document
     // left in Insert mode. A focused text field handles its own input.
     if (plugin_focus(tx) || s.focus_zones.borrow().iter().any(|z| tx.focus_within(z)))

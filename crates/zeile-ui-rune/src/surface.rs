@@ -95,8 +95,9 @@ pub(crate) fn provenance(item: &SurfaceItem) -> String {
         lines.push(detail);
     }
     lines.push(format!(
-        "Plugin {} · node {}",
-        bounded(&item.plugin),
+        "{} · node {}",
+        crate::live::origin(&item.plugin)
+            .unwrap_or_else(|| format!("Plugin {}", bounded(&item.plugin))),
         bounded(&n.id)
     ));
     lines.push(if n.action.is_some() {
@@ -115,7 +116,8 @@ fn accessible(item: &SurfaceItem) -> String {
     } else {
         label
     };
-    format!("{name} ({})", bounded(&item.plugin))
+    let owner = crate::live::origin(&item.plugin).unwrap_or_else(|| bounded(&item.plugin));
+    format!("{name} ({owner})")
 }
 
 /// A layout key for `item` in `slot`, unique per plugin, node, and line.
@@ -192,6 +194,7 @@ fn chip(t: &Theme, slot: &str, item: &SurfaceItem, size: f32, h: f32) -> El {
     if n.action.is_some() {
         r = r.hover_fill(t.raised);
     }
+    r = r.children(crate::live::mark(t, &item.plugin, size - 2.0));
     if icons::lookup(&n.icon).is_some() {
         r = r.child(icons::glyph(&n.icon, size + 1.0, color));
     }
@@ -440,7 +443,14 @@ pub(crate) fn gutter_mark(t: &Theme, item: &SurfaceItem, w: f32, h: f32) -> El {
         .shrink_by(0.0)
         .center()
         .radius(3.0)
-        .child(inner);
+        .child(inner)
+        // Too narrow for the bolt: a live mark carries a corner dot instead.
+        .children(crate::live::origin(&item.plugin).map(|_| {
+            el().absolute(0.0, 1.0)
+                .size(3.0, 3.0)
+                .radius(1.5)
+                .fill(t.agent)
+        }));
     if n.action.is_some() {
         e = e.hover_fill(t.raised);
     }
@@ -473,6 +483,7 @@ pub(crate) fn inline_chips(s: &UiState, t: &Theme, line: usize) -> Vec<El> {
             if n.action.is_some() {
                 r = r.hover_fill(color.alpha(0.18));
             }
+            r = r.children(crate::live::mark(t, &i.plugin, 9.0));
             if icons::lookup(&n.icon).is_some() {
                 r = r.child(icons::glyph(&n.icon, 11.0, color));
             }
@@ -598,6 +609,7 @@ pub(crate) fn context_menu(s: &UiState, t: &Theme, window: (f32, f32)) -> Option
                     .truncate(),
             );
         }
+        r = r.children(crate::live::mark(t, &item.plugin, 10.0));
         card = card.child(interactive(r, item, t));
     }
     Some(

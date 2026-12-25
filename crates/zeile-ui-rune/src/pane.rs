@@ -598,6 +598,7 @@ pub(crate) fn render_pane(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .w_full()
+                .children(crate::live::byline(s, t, &plugin).map(|b| b.px(18.0).mt(8.0)))
                 .child(render_canvas_with_inputs(t, &plugin, &doc, &s.panel_inputs))
         }
         Some(BufferKind::Panel(p)) => {
@@ -609,7 +610,10 @@ pub(crate) fn render_pane(s: &UiState, t: &Theme, pane_id: PaneId) -> El {
                         .font(TextStyle::new(12.0, 400.0))
                         .color(t.muted)
                 },
-                |d| render_document_with_inputs(t, &plugin, d, &s.panel_inputs),
+                |d| {
+                    let panel = render_document_with_inputs(t, &plugin, d, &s.panel_inputs);
+                    crate::live::attributed(s, t, &plugin, panel)
+                },
             );
             col()
                 .key(scroll_key(pane_id))
@@ -1903,16 +1907,24 @@ fn render_island(
             end_line,
         } => {
             let ws = s.host.workspace();
+            let origin = crate::live::origin(plugin);
+            let owner = origin.as_ref().unwrap_or(plugin);
             let label = if start_line == end_line {
-                format!("{plugin} · line {}", start_line + 1)
+                format!("{owner} · line {}", start_line + 1)
             } else {
-                format!("{plugin} · lines {}–{}", start_line + 1, end_line + 1)
+                format!("{owner} · lines {}–{}", start_line + 1, end_line + 1)
             };
             let header = row()
                 .w_full()
                 .center_y()
                 .justify_between()
-                .child(text(label).font(TextStyle::new(11.0, 550.0)).color(t.muted))
+                .child(
+                    row()
+                        .gap(5.0)
+                        .center_y()
+                        .children(crate::live::mark(t, plugin, 11.0))
+                        .child(text(label).font(TextStyle::new(11.0, 550.0)).color(t.muted)),
+                )
                 .child(
                     row()
                         .key(format!("source-{}-{start_line}", pane_id.0))

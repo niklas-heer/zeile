@@ -21,6 +21,7 @@ use crate::host::{
     GitSubmitReviewComposer, GitWorkbenchCmd, GitWorkbenchTab, GitWorkbenchView, SettingsCmd,
     SettingsView, SidebarPanel, StartPage, SurfaceItem, UiCommand, UiOverlay, UiWaker, ViewPrefs,
 };
+use crate::live::{LiveCmd, LiveModuleLayout, LiveUi};
 use crate::terminal::{AgentFollowBanner, TerminalDrawer};
 use crate::theme::ThemePalette;
 
@@ -62,6 +63,9 @@ pub struct SimpleHost {
     status_replacement: Option<String>,
     toolbar_replacement: Option<String>,
     pane_replacement: Option<String>,
+    live: Option<LiveUi>,
+    live_ask: bool,
+    live_layouts: Vec<(u64, Vec<LiveModuleLayout>)>,
 }
 
 impl SimpleHost {
@@ -83,6 +87,48 @@ impl SimpleHost {
     pub fn set_pane_replacement(&mut self, plugin: &str) {
         self.pane_replacement = Some(plugin.into());
     }
+    /// Shows live sessions, or takes them off offer.
+    pub fn set_live(&mut self, live: Option<LiveUi>) {
+        self.live = live;
+        self.version += 1;
+    }
+
+    /// Asks the UI to open the Ask field, as the palette command does.
+    pub fn request_live_ask(&mut self) {
+        self.live_ask = true;
+        self.version += 1;
+    }
+
+    /// Every layout the UI reported, with the id of its request.
+    pub fn live_layouts(&self) -> &[(u64, Vec<LiveModuleLayout>)] {
+        &self.live_layouts
+    }
+
+    /// Does to the view what a live manager would, without running anything.
+    fn live_command(&mut self, cmd: &LiveCmd) {
+        let Some(live) = &mut self.live else {
+            return;
+        };
+        match cmd {
+            LiveCmd::Pause => live.paused = true,
+            LiveCmd::Resume => live.paused = false,
+            LiveCmd::Undo { to: None } => {
+                live.changes.pop();
+            }
+            LiveCmd::Undo { to: Some(id) } => live.changes.retain(|c| c.id <= *id),
+            LiveCmd::Keep { module } => live
+                .changes
+                .retain(|c| module.as_ref().is_some_and(|m| *m != c.module)),
+            LiveCmd::End { .. } => {
+                live.clients.clear();
+                live.changes.clear();
+                live.paused = false;
+            }
+            LiveCmd::Grant { .. } | LiveCmd::Deny { .. } => live.grant = None,
+            LiveCmd::Ask(_) | LiveCmd::Eval(_) => {}
+        }
+    }
+
     pub fn set_chrome_replacements(&mut self, status: Option<&str>, toolbar: Option<&str>) {
         self.status_replacement = status.map(str::to_owned);
         self.toolbar_replacement = toolbar.map(str::to_owned);
@@ -812,6 +858,18 @@ impl EditorHost for SimpleHost {
         self.version += 1;
     }
 
+    fn live(&self) -> Option<&LiveUi> {
+        self.live.as_ref()
+    }
+
+    fn take_live_ask_request(&mut self) -> bool {
+        std::mem::take(&mut self.live_ask)
+    }
+
+    fn live_layout(&mut self, id: u64, layout: Vec<LiveModuleLayout>) {
+        self.live_layouts.push((id, layout));
+    }
+
     fn command(&mut self, command: UiCommand) {
         self.commands.push(command.clone());
         match command {
@@ -940,6 +998,7 @@ impl EditorHost for SimpleHost {
             }
             UiCommand::Git(cmd) => self.git_command(cmd),
             UiCommand::Agent(cmd) => self.agent_command(cmd),
+            UiCommand::Live(cmd) => self.live_command(&cmd),
             UiCommand::ToggleAgentMode => {
                 self.agent_studio = match self.agent_studio.take() {
                     Some(_) => None,

@@ -1,0 +1,419 @@
+//! The prompt that lets a client into the window.
+//!
+//! It is Zeile's own: drawn last, over a scrim that covers every plugin, with a shield no
+//! plugin can name. It waits until the person stops typing, and ignores keys and clicks
+//! until it has been on screen, undisturbed, for [`ARM_SECS`]. Typing that was meant for
+//! the document can therefore never answer it. No answer but Deny starts out focused.
+
+use rune::tok::TextStyle;
+use rune::{El, Icon, Key, KeyEvent, Mods, Tx, col, el, icon, row, text};
+use zeile_protocol::live::LiveScope;
+
+use super::{LiveCmd, LiveGrantPrompt, plain, send};
+use crate::chrome::keycap;
+use crate::motion;
+use crate::overlay::{panel_card, scrim};
+use crate::state::UiState;
+use crate::theme::Theme;
+
+/// Quiet time before the prompt takes an answer.
+pub(super) const ARM_SECS: f64 = 0.5;
+/// How long the person must have stopped typing before the prompt appears.
+const PAUSE_SECS: f64 = 0.8;
+/// How long focus must rest on a button before a key presses it.
+const REST_SECS: f64 = 0.25;
+const CARD_W: f32 = 460.0;
+
+const DENY: &str = "live-grant-deny";
+const INTERFACE: &str = "live-grant-interface";
+const EDIT: &str = "live-grant-edit";
+/// Focus order. Deny comes first and has focus when the prompt opens.
+const CHOICES: [&str; 3] = [DENY, INTERFACE, EDIT];
+
+/// Not in the icon table plugins draw from.
+static SHIELD: Icon = Icon {
+    name: "zeile-trusted-shield",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></g>"#,
+};
+
+/// The prompt on screen.
+pub(super) struct Shown {
+    pub prompt: LiveGrantPrompt,
+    armed_at: f64,
+    /// Drawn as ready. Follows `armed_at` a frame behind.
+    ready: bool,
+    focus: usize,
+    /// When focus last moved. A Tab typed in passing must not aim the Enter after it.
+    moved_at: f64,
+}
+
+#[derive(Default)]
+pub(super) struct Grant {
+    pub shown: Option<Shown>,
+    /// The person asked to see it now instead of at the next pause.
+    pub review: bool,
+    answered: Option<u64>,
+}
+
+/// Shows, updates, or takes down the prompt. Returns whether the window must repaint.
+pub(super) fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
+    // Approval and quit prompts are answered first; one trusted question at a time.
+    let blocked = s.host.capability_prompt().is_some() || s.host.quit_confirm().is_some();
+    let wanted = s
+        .host
+        .live()
+        .and_then(|l| l.grant.clone())
+        .filter(|p| !blocked && s.live.grant.answered != Some(p.id));
+    let Some(prompt) = wanted else {
+        if !blocked {
+            s.live.grant.review = false;
+        }
+        return s.live.grant.shown.take().is_some();
+    };
+    if let Some(shown) = &mut s.live.grant.shown
+        && shown.prompt == prompt
+    {
+        let left = shown.armed_at - now;
+        if left > 0.0 {
+            tx.wake_after(std::time::Duration::from_secs_f64(left));
+        }
+        let ready = left <= 0.0;
+        return std::mem::replace(&mut shown.ready, ready) != ready;
+    }
+    let typed = s.live.typed_at.map_or(f64::INFINITY, |t| now - t);
+    if s.live.ask.open && !s.live.grant.review {
+        return true;
+    }
+    if typed < PAUSE_SECS && !s.live.grant.review {
+        tx.wake_after(std::time::Duration::from_secs_f64(PAUSE_SECS - typed));
+        return true;
+    }
+    s.inspect.stop();
+    s.guide = Default::default();
+    s.surface_menu = None;
+    s.live.card = None;
+    s.live.grant.shown = Some(Shown {
+        prompt,
+        armed_at: now + ARM_SECS,
+        ready: false,
+        focus: 0,
+        moved_at: now,
+    });
+    tx.focus(DENY, true);
+    tx.wake_after(std::time::Duration::from_secs_f64(ARM_SECS));
+    true
+}
+
+/// Every key while the prompt is up. Nothing gets past it.
+pub(super) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) {
+    let now = tx.clock();
+    let Some(shown) = &mut s.live.grant.shown else {
+        return;
+    };
+    let armed = now >= shown.armed_at.max(shown.moved_at + REST_SECS) && !tx.key_repeat();
+    let plain_key = ev.mods == Mods::default();
+    let step = match ev.key {
+        Key::Tab if ev.mods.shift => Some(CHOICES.len() - 1),
+        Key::Tab | Key::Right | Key::Down => Some(1),
+        Key::Left | Key::Up => Some(CHOICES.len() - 1),
+        _ => None,
+    };
+    if let Some(step) = step {
+        shown.focus = (shown.focus + step) % CHOICES.len();
+        shown.moved_at = now;
+        tx.focus(CHOICES[shown.focus], true);
+        return;
+    }
+    let press = matches!(&ev.key, Key::Enter) || ev.key == Key::Text(" ".into());
+    let choice = shown.focus;
+    if armed && plain_key && press {
+        answer(s, choice);
+    } else if armed && plain_key && ev.key == Key::Escape {
+        answer(s, 0);
+    } else {
+        // Someone is typing: this is not an answer, and neither is what follows at once.
+        shown.armed_at = now + ARM_SECS;
+        tx.wake_after(std::time::Duration::from_secs_f64(ARM_SECS));
+    }
+}
+
+fn answer(s: &mut UiState, choice: usize) {
+    let Some(shown) = s.live.grant.shown.take() else {
+        return;
+    };
+    let id = shown.prompt.id;
+    s.live.grant.answered = Some(id);
+    s.live.grant.review = false;
+    send(
+        s,
+        match choice {
+            1 => LiveCmd::Grant {
+                id,
+                scope: LiveScope::Interface,
+            },
+            2 => LiveCmd::Grant {
+                id,
+                scope: LiveScope::Edit,
+            },
+            _ => LiveCmd::Deny { id },
+        },
+    );
+}
+
+/// Turns the client away when its prompt is up, as part of the way out.
+pub(super) fn refuse(s: &mut UiState) {
+    answer(s, 0);
+}
+
+/// The client that waits for a pause in typing before its prompt appears.
+pub(super) fn waiting(s: &UiState) -> Option<&LiveGrantPrompt> {
+    let grant = &s.live.grant;
+    s.host
+        .live()?
+        .grant
+        .as_ref()
+        .filter(|p| grant.shown.is_none() && grant.answered != Some(p.id))
+}
+
+/// Draws the prompt, or nothing.
+pub(super) fn modal(s: &UiState, t: &Theme, window: (f32, f32)) -> Option<El> {
+    let shown = s.live.grant.shown.as_ref()?;
+    let name = plain(&shown.prompt.client, 40);
+    let quiet = |line: &str| {
+        text(line.to_owned())
+            .font(TextStyle::new(12.0, 400.0))
+            .color(t.muted)
+            .min_w(0.0)
+            .wrap()
+    };
+    let head = row()
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(
+            el().size(36.0, 36.0)
+                .radius(10.0)
+                .center()
+                .shrink_by(0.0)
+                .fill(t.agent.alpha(0.16))
+                .child(icon(&SHIELD, 20.0).color(t.agent)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text("Let this client change Zeile?")
+                        .font(TextStyle::new(16.0, 700.0))
+                        .color(t.text)
+                        .wrap(),
+                )
+                .child(quiet("It can change this window while you work.")),
+        );
+    let field = |label: &str, value: El| {
+        col()
+            .grow(1.0)
+            .w(0.0)
+            .min_w(0.0)
+            .gap(3.0)
+            .child(
+                text(label.to_owned())
+                    .font(TextStyle::new(10.5, 600.0))
+                    .color(t.dim)
+                    .nowrap(),
+            )
+            .child(value)
+    };
+    let who = row()
+        .key("live-grant-who")
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(12.0)
+        .radius(8.0)
+        .fill(t.raised)
+        .border(1.0, t.hairline)
+        .child(field(
+            "It calls itself",
+            text(if name.is_empty() {
+                "(no name)".to_owned()
+            } else {
+                name.clone()
+            })
+            .key("live-grant-client")
+            .font(TextStyle::new(15.0, 650.0))
+            .color(t.text)
+            .h(22.0)
+            .min_w(0.0)
+            .truncate(),
+        ))
+        .child(field(
+            "Check that it shows this code",
+            text(plain(&shown.prompt.code, 16))
+                .key("live-grant-code")
+                .font(TextStyle::new(15.5, 700.0).mono())
+                .color(t.text)
+                .h(22.0)
+                .nowrap(),
+        ));
+    let fact = |mark: &'static str, tone, line: &str| {
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_start()
+            .child(
+                el().h(17.0)
+                    .center()
+                    .shrink_by(0.0)
+                    .child(crate::icons::glyph(mark, 12.0, tone)),
+            )
+            .child(
+                text(line.to_owned())
+                    .font(TextStyle::new(12.5, 450.0))
+                    .color(t.text)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+    };
+    let facts = col()
+        .w_full()
+        .gap(6.0)
+        .px(2.0)
+        .child(fact(
+            "check",
+            t.success,
+            "It can add and restyle panels, buttons and commands, move around, and read the open file and its folder’s file names.",
+        ))
+        .child(fact(
+            "circle-help",
+            t.warning,
+            "It must ask you first to run commands, read other files, use Git, or go online.",
+        ))
+        .child(fact(
+            "x",
+            t.error,
+            "It can never approve its own requests or save a change for next time. Only you can.",
+        ));
+    let choice = |index: usize, title: &str, detail: &str| {
+        let key = CHOICES[index];
+        motion::quick(
+            row()
+                .key(key)
+                .w_full()
+                .px(12.0)
+                .py(9.0)
+                .gap(10.0)
+                .radius(9.0)
+                .center_y()
+                .fill(t.raised)
+                .border(1.0, t.hairline_strong)
+                .hover_fill(t.agent.alpha(0.12))
+                .hover_border(t.agent.alpha(0.6))
+                .role("button")
+                .label(format!("{title}. {detail}"))
+                .focusable(true)
+                .keyboard_focus_only()
+                .focus_ring(2.0, 1.0, t.accent)
+                .on_press(move |s: &mut UiState, tx: &mut Tx| click(s, index, tx))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            text(title.to_owned())
+                                .font(TextStyle::new(13.0, 650.0))
+                                .color(t.text),
+                        )
+                        .child(quiet(detail)),
+                )
+                .child(crate::icons::glyph("chevron-right", 13.0, t.muted)),
+        )
+    };
+    let choices = col()
+        .w_full()
+        .gap(6.0)
+        .child(choice(
+            1,
+            "Allow the interface only",
+            "Your text stays as it is.",
+        ))
+        .child(choice(
+            2,
+            "Allow the interface and text edits",
+            "Its buttons may also edit open files, when you press them.",
+        ));
+    let foot = row()
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .center_y()
+                .child(keycap(t, "ctrl"))
+                .child(keycap(t, "alt"))
+                .child(keycap(t, "esc"))
+                .child(quiet("pauses it at any time.").pl(3.0)),
+        )
+        .child(motion::quick(
+            row()
+                .key(DENY)
+                .h(32.0)
+                .px(16.0)
+                .gap(8.0)
+                .radius(8.0)
+                .center_y()
+                .shrink_by(0.0)
+                .fill(t.raised)
+                .border(1.0, t.hairline_strong)
+                .hover_fill(t.surface_alt)
+                .role("button")
+                .label("Deny")
+                .focusable(true)
+                .keyboard_focus_only()
+                .focus_ring(2.0, 1.0, t.accent)
+                .on_press(|s: &mut UiState, tx: &mut Tx| click(s, 0, tx))
+                .child(
+                    text("Deny")
+                        .font(TextStyle::new(13.0, 650.0))
+                        .color(t.text)
+                        .nowrap(),
+                )
+                .child(keycap(t, "esc")),
+        ));
+    let card = panel_card(t, "live-grant-card", CARD_W.min(window.0 - 24.0))
+        .padding(18.0)
+        .gap(14.0)
+        .child(head)
+        .child(who)
+        .child(facts)
+        // Dim until it takes an answer, so an early click is no surprise.
+        .child(choices.opacity(if shown.ready { 1.0 } else { 0.55 }))
+        .child(foot);
+    Some(
+        scrim(t, "overlay-live-grant", false)
+            .justify_center()
+            .role("alertdialog")
+            .label(format!("{name} wants to change Zeile"))
+            .modal_trap()
+            .child(card),
+    )
+}
+
+fn click(s: &mut UiState, choice: usize, tx: &mut Tx) {
+    let armed = s
+        .live
+        .grant
+        .shown
+        .as_ref()
+        .is_some_and(|g| tx.clock() >= g.armed_at);
+    if armed {
+        answer(s, choice);
+    }
+}
