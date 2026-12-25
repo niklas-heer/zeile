@@ -931,6 +931,58 @@ pub(crate) struct StudioUi {
     away: std::collections::BTreeSet<String>,
     show_peer_list: bool,
     show_rail: Option<bool>,
+    replies: std::cell::RefCell<Replies>,
+}
+
+/// The parsed messages of the thread on screen, by turn.
+#[derive(Default)]
+struct Replies {
+    thread: String,
+    turns: std::collections::BTreeMap<usize, markdown::Stream>,
+}
+
+/// Rows that take their place at once, unlike Rune's default easing.
+fn still_rows() -> rune::GrowthSpec {
+    rune::GrowthSpec {
+        spring: rune::Spring::NONE,
+        ..Default::default()
+    }
+}
+
+impl Replies {
+    /// The message of turn `i`. Rune asks for its groups as they come near the viewport.
+    fn message(&mut self, t: &Theme, thread: &str, i: usize, source: &str, complete: bool) -> El {
+        if self.thread != thread {
+            self.thread = thread.to_owned();
+            self.turns.clear();
+        }
+        let groups = self.turns.entry(i).or_default().groups(source);
+        let key = format!("agent-turn-{i}-text");
+        let (t, id) = (*t, key.clone());
+        let rows: std::rc::Rc<[(usize, f32)]> = groups.into();
+        let (names, heights) = (rows.clone(), rows.clone());
+        col()
+            .key(key.clone())
+            .w_full()
+            .min_w(0.)
+            .gap(7.)
+            .growth(still_rows())
+            .virtual_rows(
+                rows.len(),
+                120.,
+                move |_: &UiState, n| format!("{id}-{}", names[n].0).into(),
+                move |s: &UiState, n| {
+                    let replies = s.studio_ui.replies.borrow();
+                    match replies.turns.get(&i) {
+                        Some(stream) => stream.group(&t, rows[n].0, &key, complete),
+                        None => el(),
+                    }
+                    .arrives_whole()
+                },
+            )
+            .virtual_row_estimates(move |_: &UiState, n| heights[n].1)
+            .virtual_overscan(1.0, 0.5)
+    }
 }
 
 fn offer_copy(s: &mut UiState, source: &str) {
@@ -1729,7 +1781,7 @@ fn conversation(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> E
         Some(th) => {
             main = main
                 .child(thread_header(t, th, v.settled))
-                .child(turn_stream(t, th, ui));
+                .child(turn_stream(t, th));
             if ui.away.contains(&th.id) {
                 let id = th.id.clone();
                 main = main.child(row().w_full().justify_center().child(
@@ -1974,7 +2026,22 @@ fn empty_state(t: &Theme, v: &AgentStudioView) -> El {
         ))
 }
 
-fn turn_stream(t: &Theme, th: &AgentThreadDetail, ui: &StudioUi) -> El {
+fn shown_turn<'a>(
+    s: &'a UiState,
+    thread: &str,
+    i: usize,
+) -> Option<(&'a AgentThreadDetail, &'a AgentTurnView)> {
+    let th = s.host.agent_studio()?.thread.as_ref()?;
+    (th.id == thread).then_some(())?;
+    Some((th, th.turns.get(i)?))
+}
+
+/// A low guess at a turn's height until it is laid out, for the scrollbar.
+fn turn_height(turn: &AgentTurnView) -> f32 {
+    40.0 + (turn.text.len() / 120) as f32 * 20.0 + turn.tool_calls.len() as f32 * 38.0
+}
+
+fn turn_stream(t: &Theme, th: &AgentThreadDetail) -> El {
     let mut stream = col()
         .w_full()
         .min_w(0.0)
@@ -1982,16 +2049,37 @@ fn turn_stream(t: &Theme, th: &AgentThreadDetail, ui: &StudioUi) -> El {
         .gap(14.0)
         .px(24.0)
         .py(18.0);
-    for (i, turn) in th.turns.iter().enumerate() {
-        stream = stream.child(turn_card(
-            t,
-            i,
-            turn,
-            &th.id,
-            ui,
-            th.pending_approval.is_some(),
-        ));
-    }
+    // Only the turns near the viewport are built, so a long history costs a frame nothing.
+    let t = *t;
+    let shown = th.id.clone();
+    let estimated = th.id.clone();
+    stream = stream.child(
+        col()
+            .key("agent-turn-rows")
+            .w_full()
+            .min_w(0.0)
+            .gap(14.0)
+            .growth(still_rows())
+            .virtual_rows(
+                th.turns.len(),
+                80.0,
+                |_: &UiState, i| format!("agent-turn-{i}").into(),
+                move |s: &UiState, i| match shown_turn(s, &shown, i) {
+                    Some((th, turn)) => {
+                        let waiting = th.pending_approval.is_some();
+                        turn_card(&t, i, turn, &th.id, &s.studio_ui, waiting).arrives_whole()
+                    }
+                    None => el(),
+                },
+            )
+            .virtual_rows_append_only()
+            .virtual_row_estimates(move |s: &UiState, i| {
+                shown_turn(s, &estimated, i).map_or(80.0, |(_, turn)| turn_height(turn))
+            })
+            .virtual_row_estimates_version(th.turns.len())
+            // The default also keeps at least 32 rows, and one reply can be very long.
+            .virtual_overscan(1.0, 0.5),
+    );
     if !th.files.is_empty() {
         let mut files = row()
             .key("agent-files")
@@ -2002,7 +2090,7 @@ fn turn_stream(t: &Theme, th: &AgentThreadDetail, ui: &StudioUi) -> El {
             .gaps(6.0, 6.0)
             .child(small("Changed", t.dim));
         for (k, f) in th.files.iter().enumerate() {
-            files = files.child(file_pill(t, k, f));
+            files = files.child(file_pill(&t, k, f));
         }
         stream = stream.child(files);
     }
@@ -2098,29 +2186,13 @@ fn turn_card(
         .gap(8.0)
         .child(head);
     if !turn.text.is_empty() || turn.streaming {
-        let render = || {
-            markdown::render(
-                t,
-                &turn.text,
-                format!("agent-turn-{i}-text"),
-                !turn.streaming && turn.error.is_none() && turn.role == AgentRole::Assistant,
-            )
-        };
-        let txt = if turn.streaming {
-            render()
-        } else {
-            // Include the complete source and colors. Equal-length edits and
-            // theme switches must invalidate both the text and action handlers.
-            let colors = [
-                t.text, t.accent, t.caret, t.muted, t.chrome, t.raised, t.hairline, t.dim,
-            ]
-            .map(|c| [c.r, c.g, c.b, c.a].map(f32::to_bits));
-            rune::memo(
-                format!("agent-turn-{i}-text"),
-                (thread, &turn.text, turn.role, turn.error.is_some(), colors),
-                render,
-            )
-        };
+        let txt = ui.replies.borrow_mut().message(
+            t,
+            thread,
+            i,
+            &turn.text,
+            !turn.streaming && turn.error.is_none() && turn.role == AgentRole::Assistant,
+        );
         body = body.child(if turn.role == AgentRole::User {
             el().w_full()
                 .px(12.0)
@@ -3590,6 +3662,103 @@ mod tests {
             added,
             removed,
         }
+    }
+
+    #[test]
+    fn a_long_thread_follows_the_reply_and_scrolls_back_to_every_turn() {
+        const SCROLL: &str = "agent-turns-long";
+        let mut th = detail("long", "Claude", AgentThreadState::Working, "");
+        let turn = |n: usize| AgentTurnView {
+            text: format!("Turn {n}\n\n{}", "A paragraph.\n\n".repeat(10 + n % 3 * 30)),
+            ..AgentTurnView::default()
+        };
+        th.turns = (0..12).map(turn).collect();
+        th.turns.push(AgentTurnView {
+            text: "Newest".into(),
+            streaming: true,
+            ..AgentTurnView::default()
+        });
+        let mut host = crate::SimpleHost::new(zeile_core::Workspace::new());
+        host.set_agent_studio(Some(AgentStudioView {
+            thread: Some(th.clone()),
+            ..view()
+        }));
+        let mut rt = crate::build_app(Box::new(host), crate::LaunchSpec::default())
+            .headless_runtime((1280., 800.), rune::Env::new(true, 1.));
+        let settle = |rt: &mut rune::Runtime<UiState>| {
+            for _ in 0..5 {
+                rt.frame(1. / 60.);
+            }
+        };
+        settle(&mut rt);
+        let offset = |rt: &rune::Runtime<UiState>| rt.scroll_offset_f64(SCROLL).unwrap().1;
+        // The bottom of the text, if it is inside the transcript.
+        let shown = |rt: &rune::Runtime<UiState>, want: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.text.as_deref() == Some(want) && e.visible[3] > 0.)
+                .map(|e| e.rect[1])
+        };
+        let stream = |rt: &mut rune::Runtime<UiState>, th: &mut AgentThreadDetail, more: &str| {
+            th.turns.last_mut().unwrap().text.push_str(more);
+            let studio = AgentStudioView {
+                thread: Some(th.clone()),
+                ..view()
+            };
+            rt.update(|s, _| {
+                let host = s.host_as_mut::<crate::SimpleHost>().unwrap();
+                host.set_agent_studio(Some(studio));
+            });
+            settle(rt);
+        };
+        assert!(shown(&rt, "Newest").is_some(), "opens at the newest text");
+        let paragraphs = |e: &rune::ElementInfo| e.text.as_deref() == Some("A paragraph.");
+        let mounted = rt.elements().into_iter().filter(paragraphs).count();
+        assert!(mounted < 200, "{mounted} of 480 paragraphs laid out");
+        let before = offset(&rt);
+        for n in 0..15 {
+            stream(
+                &mut rt,
+                &mut th,
+                &format!("\n\nReply {n}\n\n```\nlet n = {n};\n```"),
+            );
+            assert!(shown(&rt, &format!("Reply {n}")).is_some(), "follows {n}");
+        }
+        assert!(offset(&rt) > before + 600.);
+
+        // A reader further up keeps their place while the reply goes on.
+        let mut seen = std::collections::BTreeSet::new();
+        for step in 0..400 {
+            rt.wheel(700., 400., 500.);
+            settle(&mut rt);
+            for n in 0..12 {
+                if shown(&rt, &format!("Turn {n}")).is_some() {
+                    seen.insert(n);
+                }
+            }
+            if step == 10 {
+                let held = rt
+                    .elements()
+                    .into_iter()
+                    .find_map(|e| {
+                        let text = e.text.filter(|t| t.starts_with("Turn "))?;
+                        Some((text, e.rect[1]))
+                    })
+                    .expect("a turn is mounted");
+                stream(&mut rt, &mut th, "\n\nMore below");
+                let place = |rt: &rune::Runtime<UiState>| {
+                    let mut all = rt.elements().into_iter();
+                    all.find(|e| e.text.as_ref() == Some(&held.0))
+                        .map(|e| e.rect[1])
+                };
+                assert_eq!(place(&rt), Some(held.1));
+            }
+            if offset(&rt) <= 0. {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 12, "every turn can be read: {seen:?}");
+        assert!(shown(&rt, "Turn 0").is_some_and(|y| y < 300.));
     }
 
     #[test]
