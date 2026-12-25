@@ -2083,6 +2083,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases 0.1.1",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -5666,6 +5667,7 @@ dependencies = [
  "dirs",
  "ignore",
  "lsp-types",
+ "nix",
  "notify",
  "nucleo-matcher",
  "portable-pty",
@@ -5687,6 +5689,7 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-toml-ng",
  "zeile-core",
+ "zeile-protocol",
 ]
 
 [[package]]

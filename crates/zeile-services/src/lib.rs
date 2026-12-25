@@ -16,6 +16,7 @@
 //! - [`files`]: workspace-confined directory listings and latest-wins,
 //!   syntax-highlighted file previews.
 //! - [`watcher`]: debounced recursive file watching.
+//! - [`live`]: the local socket through which people and agents change the running editor.
 //! - [`lsp`]: a stdio Language Server Protocol client.
 //! - [`vault`]: an Obsidian-style knowledge graph over Markdown and Org notes.
 //! - [`org`]: an Org-mode agenda scanner.
@@ -47,6 +48,7 @@ pub mod forge;
 pub mod git;
 pub mod git_workbench;
 pub mod hub;
+pub mod live;
 pub mod lsp;
 pub mod omarchy;
 pub mod org;

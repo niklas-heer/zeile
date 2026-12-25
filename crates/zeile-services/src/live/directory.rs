@@ -1,0 +1,165 @@
+//! Where running editors publish their sockets, and how clients find them.
+
+use std::fs::{self, DirBuilder, Permissions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use super::LiveInstance;
+
+/// The user this process acts as.
+pub(super) fn own_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+/// The private directory that holds the sockets, created on first use.
+///
+/// Fails when someone else owns it or could write to it.
+pub fn live_runtime_dir() -> io::Result<PathBuf> {
+    let uid = own_uid();
+    let ours = |dir: &PathBuf| fs::metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == uid);
+    // Agents often start tools with a trimmed environment. Without the second guess such a
+    // client would look in another place than the editor.
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .into_iter()
+        .chain(cfg!(target_os = "linux").then(|| PathBuf::from(format!("/run/user/{uid}"))))
+        .find(ours);
+    let dir = runtime.map_or_else(
+        || std::env::temp_dir().join(format!("zeile-live-{uid}")),
+        |dir| dir.join("zeile").join("live"),
+    );
+    private_dir(&dir)?;
+    Ok(dir)
+}
+
+/// Creates `dir` for this user only, or checks that it already is.
+pub(super) fn private_dir(dir: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    // Not `metadata`: a link planted in a shared temp directory must not count.
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.uid() != own_uid() {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("{} belongs to someone else", dir.display()),
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+pub(super) fn socket_path(dir: &Path, pid: u32) -> PathBuf {
+    dir.join(format!("{pid}.sock"))
+}
+
+pub(super) fn sidecar_path(dir: &Path, pid: u32) -> PathBuf {
+    dir.join(format!("{pid}.json"))
+}
+
+/// Writes the sidecar in one step, readable by this user only.
+pub(super) fn write_sidecar(dir: &Path, instance: &LiveInstance) -> io::Result<()> {
+    let draft = dir.join(format!("{}.json.new", instance.pid));
+    let _ = fs::remove_file(&draft);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&draft)?;
+    file.write_all(&serde_json::to_vec(instance)?)?;
+    fs::rename(&draft, sidecar_path(dir, instance.pid))
+}
+
+/// Whether `path` is a socket this user owns.
+pub(super) fn is_own_socket(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket() && m.uid() == own_uid())
+}
+
+/// The editors in `dir` that accept connections, by process id. Removes what crashed
+/// editors left behind.
+pub fn live_instances(dir: &Path) -> Vec<LiveInstance> {
+    scan(dir, None)
+}
+
+/// [`live_instances`] without `skip`. An editor clears up around itself this way: asking
+/// its own socket would take one of the places for clients.
+pub(super) fn scan(dir: &Path, skip: Option<u32>) -> Vec<LiveInstance> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|n| n.strip_suffix(".sock"))
+            .and_then(|n| n.parse::<u32>().ok())
+            .filter(|pid| Some(*pid) != skip)
+        else {
+            continue;
+        };
+        let socket = socket_path(dir, pid);
+        // A socket only gets this name once it accepts connections, so a refusal means its
+        // editor is gone.
+        if UnixStream::connect(&socket)
+            .is_err_and(|e| matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound))
+        {
+            let _ = fs::remove_file(&socket);
+            let _ = fs::remove_file(sidecar_path(dir, pid));
+            continue;
+        }
+        let instance = fs::read(sidecar_path(dir, pid))
+            .ok()
+            .and_then(|text| serde_json::from_slice::<LiveInstance>(&text).ok());
+        if let Some(mut instance) = instance
+            && instance.pid == pid
+        {
+            instance.socket = socket;
+            found.push(instance);
+        }
+    }
+    found.sort_by_key(|i| i.pid);
+    found
+}
+
+/// A random token for an agent this editor starts: 32 bytes as hex.
+pub fn live_secret() -> io::Result<String> {
+    let mut bytes = [0u8; 32];
+    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The process at the other end of a connection.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Peer {
+    pub uid: u32,
+    /// Unknown outside Linux.
+    pub pid: Option<u32>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) fn peer(stream: &UnixStream) -> io::Result<Peer> {
+    let cred = rustix::net::sockopt::socket_peercred(stream)?;
+    Ok(Peer {
+        uid: cred.uid.as_raw(),
+        pid: u32::try_from(cred.pid.as_raw_nonzero().get()).ok(),
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(super) fn peer(stream: &UnixStream) -> io::Result<Peer> {
+    let (uid, _) = nix::unistd::getpeereid(stream)?;
+    Ok(Peer {
+        uid: uid.as_raw(),
+        pid: None,
+    })
+}
+
+/// `set_read_timeout` rejects zero.
+pub(super) fn at_least_a_moment(left: Duration) -> Duration {
+    left.max(Duration::from_millis(1))
+}
