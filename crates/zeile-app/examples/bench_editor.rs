@@ -5,7 +5,8 @@
 //! UTF-8/grapheme/UTF-16 operations, on-disk document load, large Markdown and
 //! Org parsing and viewport projection, workspace indexing/fuzzy/grep search,
 //! Tree-sitter parsing/incremental edits/highlights, live `rust_snippet`
-//! extraction, and headless Rune UI layout.
+//! extraction, headless Rune UI layout, and what one frame of the assembled editor
+//! costs with plugins, diagnostics, diffs and agent threads loaded.
 //!
 //! Run with:
 //!   cargo run --release -p zeile-app --example bench_editor
@@ -39,6 +40,48 @@ use zeile_ui_rune::{
     CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, LaunchSpec, SidebarPanel, SimpleHost,
     UiCommand, UiOverlay, UiWaker,
 };
+
+/// The editor binary's own modules, so the frame benchmarks drive the real `Controller`.
+/// The binary has no library to link against: a module added to `src/main.rs` and used by
+/// the controller belongs in this list too.
+#[allow(dead_code, unused_imports)]
+#[path = "../src"]
+mod app {
+    pub(crate) mod agents;
+    pub(crate) mod appearance;
+    pub(crate) mod authoring;
+    pub(crate) mod cli;
+    pub(crate) mod controller;
+    pub(crate) mod convert;
+    pub(crate) mod data_access;
+    pub(crate) mod environments;
+    pub(crate) mod extensions;
+    pub(crate) mod gallery;
+    pub(crate) mod git_workbench;
+    pub(crate) mod inspector;
+    pub(crate) mod languages;
+    pub(crate) mod live_notes;
+    pub(crate) mod notes;
+    pub(crate) mod overlay;
+    pub(crate) mod plugin_catalog;
+    pub(crate) mod plugin_editing;
+    pub(crate) mod plugin_storage;
+    pub(crate) mod plugins;
+    pub(crate) mod projections;
+    pub(crate) mod registry;
+    pub(crate) mod replacements;
+    pub(crate) mod reviews;
+    pub(crate) mod scenes;
+    pub(crate) mod session;
+    pub(crate) mod settings;
+    pub(crate) mod shell;
+    pub(crate) mod studio;
+    pub(crate) mod syntax_queries;
+    pub(crate) mod templates;
+    pub(crate) mod themes;
+}
+// Their `crate::` paths resolve here.
+use app::*;
 
 const SCHEMA_VERSION: u32 = 1;
 const LINES_100K: usize = 100_000;
@@ -2171,6 +2214,466 @@ fn bench_rust_snippet(scale: ScaleConfig) -> BenchResult {
     )
 }
 
+// ----- Whole-editor frames --------------------------------------------------
+
+const FRAME_BUFFERS: usize = 20;
+const FRAME_DIAGNOSTICS: usize = 50;
+const FRAME_DIFFS: usize = 36;
+const FRAME_THREADS: usize = 12;
+/// Frames per sample, so one sample is long enough to time.
+const FRAMES: usize = 50;
+
+/// What one group of installed plugins reads, as the body of its `label()`.
+const FRAME_PLUGINS: &[(&str, usize, &str, &str)] = &[
+    (
+        "ruler",
+        6,
+        "editor.line_count, editor.cursor_line",
+        "editor.cursor_line().to_string() + \"/\" + editor.line_count().to_string()",
+    ),
+    (
+        "problems",
+        4,
+        "editor.diagnostics_json",
+        "\"problems \" + editor.diagnostics_json().byte_len().to_string()",
+    ),
+    (
+        "changes",
+        4,
+        "editor.git_status_json, editor.git_diff_json",
+        "\"changes \" + (editor.git_status_json().byte_len() + editor.git_diff_json(\"src/file_0.rs\").byte_len()).to_string()",
+    ),
+    (
+        "crew",
+        3,
+        "editor.agent_threads_json",
+        "\"crew \" + editor.agent_threads_json().byte_len().to_string()",
+    ),
+    ("badge", 3, "", "\"ready\""),
+];
+
+fn frame_plugin(id: &str, uses: &str, label: &str) -> String {
+    let (kind, uses) = match uses {
+        "" => ("pure fn", String::new()),
+        some => ("fn", format!(" uses [{some}]")),
+    };
+    format!(
+        r#"import editor
+pub pure fn extensions() -> editor.Extensions {{ editor.Extensions(live: true) }}
+pub pure fn init() -> editor.StateEnvelope {{ editor.StateEnvelope() }}
+pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {{ state }}
+pub {kind} view(state: editor.StateEnvelope) -> editor.PluginView{uses} {{
+    editor.PluginView(title: "{id}", surfaces: [
+        editor.Surface(slot: "status", node: editor.UiNode(
+            id: "{id}", kind: editor.NodeKind::Badge, text: {label},
+        )),
+    ])
+}}
+"#
+    )
+}
+
+/// The assembled editor with a working day's load. The services run as in the real editor,
+/// but [`FrameEditor::settle`] waits for their first replies before anything is timed.
+struct FrameEditor {
+    c: app::controller::Controller,
+    dir: TempDir,
+    plugins: Vec<String>,
+    /// Advances the caret so a "moved" frame really differs from the one before.
+    step: usize,
+}
+
+impl FrameEditor {
+    fn new(label: &str) -> Self {
+        let dir = TempDir::new(label);
+        let root = fs::canonicalize(dir.path()).expect("canonical bench root");
+        for sub in ["src", "plugins", "themes"] {
+            fs::create_dir_all(root.join(sub)).expect("create bench dirs");
+        }
+        let mut c = app::controller::Controller::new(app::controller::ControllerOptions {
+            plugin_dir: Some(root.join("plugins")),
+            themes_dir: Some(root.join("themes")),
+            ..app::controller::ControllerOptions::isolated(&root)
+        });
+        let source = generate_rust_source(400);
+        for i in 0..FRAME_BUFFERS {
+            let path = root.join(format!("src/file_{i}.rs"));
+            fs::write(&path, &source).expect("write bench source");
+            c.open_path(&path).expect("open bench source");
+        }
+        let mut plugins = Vec::new();
+        for (group, count, uses, label) in FRAME_PLUGINS {
+            for i in 0..*count {
+                let name = format!("{group}_{i}");
+                let path = root.join(format!("plugins/{name}.mr"));
+                fs::write(&path, frame_plugin(&name, uses, label)).expect("write bench plugin");
+                c.plugins
+                    .load_from_file(&name, &path)
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                if !c.plugins.plugin(&name).is_some_and(|p| p.is_runnable()) {
+                    c.plugins.approve_plugin(&name).expect("approve plugin");
+                }
+                plugins.push(name);
+            }
+        }
+        let mut editor = Self {
+            c,
+            dir,
+            plugins,
+            step: 0,
+        };
+        editor.settle();
+        editor.load_host_data(&root);
+        // The panels someone keeps open next to the code.
+        for name in ["diagnostics", "git_status", "agent_studio"] {
+            editor.c.open_plugin_buffer(name);
+        }
+        let first = root.join("src/file_0.rs");
+        editor.c.open_path(&first).expect("focus the first file");
+        editor.settle();
+        editor
+    }
+
+    fn load_host_data(&mut self, root: &Path) {
+        let files = 10;
+        for f in 0..files {
+            self.publish_diagnostics(root, f, FRAME_DIAGNOSTICS / files);
+        }
+        for i in 0..FRAME_DIFFS {
+            let path = format!("src/file_{i}.rs");
+            self.c.git_status.push(zeile_protocol::GitStatusEntry {
+                path: path.clone(),
+                staged: false,
+                unstaged: true,
+                status: zeile_protocol::GitFileStatus::Modified,
+            });
+            let lines = (0..40).map(|l| format!("+    let changed_{l} = compute({i}, {l});"));
+            self.c.git_diffs.insert((path, false), lines.collect());
+        }
+        for t in 0..FRAME_THREADS {
+            self.c.agents.insert(zeile_services::AgentThread {
+                id: format!("thread-{t}"),
+                title: format!("Task {t}"),
+                project_path: root.to_path_buf(),
+                provider_id: "claude".into(),
+                status: zeile_services::ThreadStatus::Working,
+                turns: (0..16)
+                    .map(|n| zeile_services::AgentTurn {
+                        id: format!("turn-{n}"),
+                        role: if n % 2 == 0 { "user" } else { "assistant" }.into(),
+                        text: "The parser keeps the last good tree and retries. ".repeat(20),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+        }
+        self.c.parts_changed(&app::plugins::Part::ALL);
+    }
+
+    fn publish_diagnostics(&mut self, root: &Path, file: usize, count: usize) {
+        let (path, items) = Self::diagnostics(root, file, count);
+        self.c.set_diagnostics(path, items);
+    }
+
+    fn diagnostics(
+        root: &Path,
+        file: usize,
+        count: usize,
+    ) -> (PathBuf, Vec<zeile_services::LspDiagnosticItem>) {
+        let path = root.join(format!("src/file_{file}.rs"));
+        let items = (0..count)
+            .map(|line| zeile_services::LspDiagnosticItem {
+                path: path.display().to_string(),
+                line,
+                col: 0,
+                end_line: line,
+                end_col: 4,
+                severity: "warning".into(),
+                message: format!("unused variable: `value_{line}`"),
+                source: "rustc".into(),
+            })
+            .collect();
+        (path, items)
+    }
+
+    /// Polls until no service answered for a while.
+    fn settle(&mut self) {
+        let mut quiet = 0;
+        for _ in 0..2_000 {
+            quiet = if self.frame() { 0 } else { quiet + 1 };
+            if quiet > 60 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// One frame. Time stands still, so the once-a-second chores never fall into a sample.
+    fn frame(&mut self) -> bool {
+        self.c.poll(1.0)
+    }
+
+    fn move_caret(&mut self) {
+        self.step += 1;
+        self.c.goto(self.step % 300, 0);
+    }
+
+    fn runs(&self, group: &str) -> u64 {
+        self.plugins
+            .iter()
+            .filter(|n| n.starts_with(group))
+            .filter_map(|n| self.c.plugins.plugin(n))
+            .map(|p| p.run_count)
+            .sum()
+    }
+
+    fn label(&self, plugin: &str) -> String {
+        self.c
+            .surface_items()
+            .iter()
+            .find(|i| i.node.id == plugin)
+            .map(|i| i.node.text.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// Times `FRAMES` calls of `step` per sample on one long-lived editor.
+fn frame_bench(
+    scale: ScaleConfig,
+    editor: &mut FrameEditor,
+    name: &str,
+    description: &str,
+    assertion: &str,
+    mut step: impl FnMut(&mut FrameEditor),
+) -> BenchResult {
+    measure_samples(
+        BenchMeta {
+            name,
+            category: "frame",
+            description,
+            warmups: scale.warmups,
+            samples: scale.samples,
+            workload: WorkloadSize {
+                ops: Some(FRAMES),
+                files: Some(FRAME_BUFFERS),
+                detail: format!(
+                    "{FRAMES} frames, {FRAME_BUFFERS} buffers, {} plugins, {FRAME_DIAGNOSTICS} diagnostics, {FRAME_DIFFS} diffs, {FRAME_THREADS} agent threads",
+                    editor.plugins.len()
+                ),
+                ..WorkloadSize::default()
+            },
+            assertions: vec![assertion.to_owned()],
+        },
+        || (),
+        |()| {
+            for _ in 0..FRAMES {
+                step(editor);
+            }
+        },
+        |()| {},
+    )
+}
+
+const FRAME_BENCHMARKS: &[&str] = &[
+    "frame_idle",
+    "frame_idle_inspector",
+    "frame_cursor_move",
+    "frame_diagnostics_reply",
+    "frame_diagnostics_burst",
+    "frame_agent_delta",
+    "plugin_snapshots",
+    "extension_listing",
+    "hot_reload_touched_file",
+];
+
+fn bench_frame_suite(cli: &CliConfig, scale: ScaleConfig) -> Vec<BenchResult> {
+    let mut out = Vec::new();
+    let mut e = FrameEditor::new("frame");
+    let root = fs::canonicalize(e.dir.path()).expect("canonical bench root");
+    assert!(
+        e.label("problems_0").len() > "problems 0".len(),
+        "plugins see the diagnostics"
+    );
+
+    if matches_filter(cli, "frame_idle") {
+        let before = e.runs("");
+        out.push(frame_bench(
+            scale,
+            &mut e,
+            "frame_idle",
+            "Poll the editor while nothing happens",
+            "no plugin runs on an unchanged frame",
+            |e| {
+                black_box(e.frame());
+            },
+        ));
+        assert_eq!(e.runs(""), before, "an idle frame ran a plugin");
+    }
+    if matches_filter(cli, "frame_cursor_move") {
+        out.push(frame_bench(
+            scale,
+            &mut e,
+            "frame_cursor_move",
+            "Move the caret one line, then poll",
+            "the ruler plugins show the new line after every move",
+            |e| {
+                e.move_caret();
+                e.frame();
+                let line = e.step % 300;
+                assert!(e.label("ruler_0").starts_with(&format!("{line}/")));
+            },
+        ));
+    }
+    if matches_filter(cli, "frame_diagnostics_reply") {
+        let mut n = 0;
+        out.push(frame_bench(
+            scale,
+            &mut e,
+            "frame_diagnostics_reply",
+            "The language server publishes one file's diagnostics, then poll",
+            "the problems plugins show the new diagnostics after every reply",
+            |e| {
+                let before = e.label("problems_0");
+                n += 1;
+                e.publish_diagnostics(&root, 3, 5 + n % 2);
+                e.frame();
+                assert_ne!(e.label("problems_0"), before);
+            },
+        ));
+    }
+    if matches_filter(cli, "frame_diagnostics_burst") {
+        let mut n = 0;
+        out.push(frame_bench(
+            scale,
+            &mut e,
+            "frame_diagnostics_burst",
+            "The language server publishes ten files at once, then poll",
+            "the open diagnostics panel shows the new count after every burst",
+            |e| {
+                n += 1;
+                let replies = (0..10)
+                    .map(|file| {
+                        let (path, items) = FrameEditor::diagnostics(&root, file, 4 + n % 2);
+                        zeile_services::ServiceReply::Lsp {
+                            language: LanguageId::Rust,
+                            server_gen: 0,
+                            event: zeile_services::LspEvent::Diagnostics {
+                                path: path.display().to_string(),
+                                items,
+                            },
+                        }
+                    })
+                    .collect();
+                e.c.apply_replies(replies);
+                e.frame();
+                let title = &e.c.plugins.view("diagnostics").expect("panel").lines[0].text;
+                assert!(
+                    title.contains(&format!("{} warnings", 10 * (4 + n % 2))),
+                    "{title}"
+                );
+            },
+        ));
+    }
+    if matches_filter(cli, "frame_agent_delta") {
+        out.push(frame_bench(
+            scale,
+            &mut e,
+            "frame_agent_delta",
+            "One streamed piece of agent text, then poll",
+            "the crew plugins show the longer turn after every piece",
+            |e| {
+                let before = e.label("crew_0");
+                // Streams go to a turn of bounded length, or late samples measure a longer text.
+                if let Some(turn) = e.c.agents.threads[0].turns.last_mut() {
+                    turn.text.truncate(100);
+                }
+                let piece = "word ".repeat(1 + e.step % 7);
+                e.step += 1;
+                e.c.on_agent_stream("thread-11", zeile_services::AgentStreamEvent::Delta(piece));
+                e.frame();
+                assert_ne!(e.label("crew_0"), before);
+            },
+        ));
+    }
+    if matches_filter(cli, "plugin_snapshots") {
+        let names = e.plugins.clone();
+        let mut i = 0;
+        out.push(frame_bench(
+            scale,
+            &mut e,
+            "plugin_snapshots",
+            "Build the host data one plugin run reads, in turn for each installed plugin",
+            "a plugin's snapshot holds what it can read",
+            |e| {
+                let name = &names[i % names.len()];
+                i += 1;
+                let snap = black_box(e.c.plugin_snapshot(name));
+                if name.starts_with("problems") {
+                    assert!(snap.diagnostics_json.len() > 2);
+                }
+            },
+        ));
+    }
+    if matches_filter(cli, "extension_listing") {
+        out.push(frame_bench(
+            scale,
+            &mut e,
+            "extension_listing",
+            "List installed plugins and themes for the plugin manager",
+            "every installed plugin is listed",
+            |e| assert!(e.c.plugin_registry().len() >= e.plugins.len()),
+        ));
+    }
+    if matches_filter(cli, "frame_idle_inspector") {
+        e.c.open_inspector(None);
+        out.push(frame_bench(
+            scale,
+            &mut e,
+            "frame_idle_inspector",
+            "Poll the editor while nothing happens and the inspector is open",
+            "the inspector stays open",
+            |e| {
+                e.frame();
+                assert!(e.c.inspector_open());
+            },
+        ));
+    }
+    if matches_filter(cli, "hot_reload_touched_file") {
+        let path = root.join("plugins/ruler_0.mr");
+        let source = fs::read_to_string(&path).expect("read bench plugin");
+        let mut n = 0;
+        e.c.check_hot_reload();
+        let mut result = frame_bench(
+            ScaleConfig {
+                samples: scale.samples.min(5),
+                warmups: 1,
+                ..scale
+            },
+            &mut e,
+            "hot_reload_touched_file",
+            "Notice that one plugin's source changed on disk and reload it",
+            "the changed plugin runs its new source, the others keep theirs",
+            |e| {
+                n += 1;
+                fs::write(&path, format!("{source}// {n}\n")).expect("change bench plugin");
+                let before = e.c.plugins.plugin("ruler_0").expect("plugin").generation;
+                let other = e.c.plugins.plugin("ruler_1").expect("plugin").generation;
+                e.c.check_hot_reload();
+                let after = e.c.plugins.plugin("ruler_0").expect("plugin").generation;
+                assert_eq!(after, before + 1);
+                assert_eq!(
+                    e.c.plugins.plugin("ruler_1").expect("plugin").generation,
+                    other
+                );
+            },
+        );
+        result.warmups = 1;
+        out.push(result);
+    }
+    out
+}
+
 // ----- Display helper for human output --------------------------------------
 
 fn format_workload_short(w: &WorkloadSize) -> String {
@@ -2259,6 +2762,15 @@ const ALL_BENCHMARKS: &[(&str, &str)] = &[
     ("syntax_incremental_edit_rust", "syntax"),
     ("syntax_highlight_viewport_rust", "syntax"),
     ("rust_snippet", "snippets"),
+    ("frame_idle", "frame"),
+    ("frame_idle_inspector", "frame"),
+    ("frame_cursor_move", "frame"),
+    ("frame_diagnostics_reply", "frame"),
+    ("frame_diagnostics_burst", "frame"),
+    ("frame_agent_delta", "frame"),
+    ("plugin_snapshots", "frame"),
+    ("extension_listing", "frame"),
+    ("hot_reload_touched_file", "frame"),
     ("ui_layout_code_100k", "ui_layout"),
     ("ui_layout_markdown_rich", "ui_layout"),
 ];
@@ -2420,6 +2932,10 @@ fn main() {
 
     if matches_filter(&cli, "rust_snippet") {
         results.push(bench_rust_snippet(scale));
+    }
+
+    if FRAME_BENCHMARKS.iter().any(|n| matches_filter(&cli, n)) {
+        results.extend(bench_frame_suite(&cli, scale));
     }
 
     if matches_filter(&cli, "ui_layout_code_100k") {
