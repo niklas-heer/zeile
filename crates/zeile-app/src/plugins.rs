@@ -4,7 +4,7 @@
 pub(crate) mod compute;
 pub(crate) mod data;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -259,6 +259,25 @@ impl Reads {
         Part::Syntax,
         Part::Appearance,
     ]);
+    /// What a live module may read without asking, and so what its first view may need.
+    const LIVE: Self = Self::of(&[
+        Part::Source,
+        Part::Text,
+        Part::CursorLine,
+        Part::Selections,
+        Part::Workspace,
+        Part::Syntax,
+        Part::Appearance,
+        Part::Folders,
+        Part::Storage,
+        Part::Symbols,
+        Part::Diagnostics,
+        Part::GitStatus,
+        Part::GitDiffs,
+        Part::Vault,
+        Part::Agenda,
+        Part::Projects,
+    ]);
 
     const fn of(parts: &[Part]) -> Self {
         let mut bits = 0;
@@ -346,6 +365,17 @@ impl Reads {
             _ => return Self::ALL,
         };
         Self::of(parts)
+    }
+}
+
+/// What the parts of a snapshot were when it was taken, to tell later whether a view made
+/// from it still shows the editor as it is.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PartStates(Vec<(Part, u64)>);
+
+impl PartStates {
+    fn of(&self, part: Part) -> Option<u64> {
+        self.0.iter().find(|(p, _)| *p == part).map(|(_, s)| *s)
     }
 }
 
@@ -718,6 +748,16 @@ impl Controller {
         h.finish()
     }
 
+    fn state_of(&self, part: Part) -> u64 {
+        let mut h = std::hash::DefaultHasher::new();
+        self.part_state(part, &mut h);
+        h.finish()
+    }
+
+    fn part_states(&self, reads: Reads) -> PartStates {
+        PartStates(reads.parts().map(|p| (p, self.state_of(p))).collect())
+    }
+
     fn diagnostics_payload(&self) -> String {
         let mut paths = self.paths.borrow_mut();
         let mut texts: HashMap<PathBuf, &DocumentText> = HashMap::new();
@@ -798,19 +838,58 @@ impl Controller {
     fn snapshot_for(&self, name: &str, fresh: bool) -> HostSnapshot {
         let mut snap = self.host_snapshot(self.reads(name), fresh);
         if self.reads_appearance(name) {
-            crate::appearance::fill(
-                &mut snap,
-                &self.themes,
-                &self.theme_id,
-                self.ws.keymap().preset(),
-            );
+            self.fill_appearance_snapshot(&mut snap);
         }
         if self.reads_storage(name) {
             self.fill_storage_snapshot(name, &mut snap);
         }
-        if !self.reads_directories(name) {
-            return snap;
+        if self.reads_directories(name) {
+            self.fill_folder_snapshot(&mut snap);
         }
+        snap
+    }
+
+    fn fill_appearance_snapshot(&self, snap: &mut HostSnapshot) {
+        crate::appearance::fill(
+            snap,
+            &self.themes,
+            &self.theme_id,
+            self.ws.keymap().preset(),
+        );
+    }
+
+    /// The state the next version of installed plugin `name` starts against on a worker,
+    /// as far as the running version reads it.
+    pub(crate) fn pinned_snapshot(&self, name: &str) -> (HostSnapshot, PartStates) {
+        let states = self.part_states(self.reads(name));
+        (self.view_snapshot(name), states)
+    }
+
+    /// The state a live change starts against. Nobody knows yet what `source` reads, so it
+    /// holds what any live module may, what the person allowed this one (`reaches`), and
+    /// the parts that take a trip to the disk only when the source names them.
+    pub(crate) fn live_snapshot(
+        &self,
+        name: &str,
+        source: &str,
+        reaches: &BTreeSet<String>,
+    ) -> (HostSnapshot, PartStates) {
+        let named = ["stats_json", "plugins_registry_json"]
+            .into_iter()
+            .filter(|word| source.contains(word));
+        let reads = named
+            .chain(reaches.iter().map(String::as_str))
+            .map(Reads::of_extern)
+            .fold(Reads::LIVE.or(self.reads(name)), Reads::or);
+        let states = self.part_states(reads);
+        let mut snap = self.host_snapshot(reads, false);
+        self.fill_appearance_snapshot(&mut snap);
+        self.fill_live_storage(name, &mut snap);
+        self.fill_folder_snapshot(&mut snap);
+        (snap, states)
+    }
+
+    fn fill_folder_snapshot(&self, snap: &mut HostSnapshot) {
         let root = self.root.clone();
         let cache = self.dir_listings.clone();
         let pinned = Mutex::new(HashMap::<String, String>::new());
@@ -844,7 +923,6 @@ impl Controller {
             answers.insert(path.to_owned(), json.clone());
             json
         }));
-        snap
     }
 
     pub(crate) fn files_changed(&mut self) {
@@ -888,7 +966,8 @@ impl Controller {
 
     /// The plugin's buffer is shown in a pane or its panel in the sidebar.
     pub(crate) fn plugin_visible(&self, name: &str) -> bool {
-        self.config.config().layout.panels.contains_key(name)
+        self.live_docked(name)
+            || self.config.config().layout.panels.contains_key(name)
             || (name == VAULT_PLUGIN && self.graph_pane().is_some())
             || self.sidebar_plugin.as_deref() == Some(name)
             || self.plugin_pane_shown(name)
@@ -916,6 +995,11 @@ impl Controller {
                 .get(name)
                 .and_then(|gate| gate.inputs)
                 .is_some_and(|inputs| inputs == self.view_inputs(name))
+    }
+
+    /// When a view that failed renders again.
+    pub(crate) fn view_retry_at(&self, name: &str) -> Option<Instant> {
+        self.view_gates.get(name)?.retry_at
     }
 
     /// The plugin's generated buffer is open in a pane.
@@ -951,9 +1035,19 @@ impl Controller {
                     .saturating_mul(1 << gate.failures.min(6).saturating_sub(1))
                     .min(VIEW_RETRY_MAX);
                 gate.retry_at = Some(Instant::now() + backoff);
-                self.status(Severity::Error, format!("plugin {name}: {e}"));
+                self.plugin_failed(name, &format!("plugin {name}: {e}"));
                 None
             }
+        }
+    }
+
+    /// Reports a failed run. An agent tries things out, and a live module that keeps
+    /// failing goes back on its own, so its failures do not interrupt the person.
+    pub(crate) fn plugin_failed(&mut self, name: &str, message: &str) {
+        if self.is_live(name) {
+            self.bump();
+        } else {
+            self.status(Severity::Error, message);
         }
     }
 
@@ -987,6 +1081,9 @@ impl Controller {
             self.refresh_inspector();
             return;
         }
+        if self.live_held(name) {
+            return;
+        }
         if !self.plugin_visible(name)
             && self.plugin_buffer(name).is_none()
             && !self.plugins.plugin(name).is_some_and(|p| {
@@ -998,15 +1095,53 @@ impl Controller {
         {
             return;
         }
-        let Some(view) = self.render_view(name) else {
+        if let Some(view) = self.render_view(name) {
+            self.present_view(name, &view);
+        }
+    }
+
+    /// Shows the view a worker rendered for a version that just went into service, or
+    /// renders it again when something it reads moved on meanwhile.
+    pub(crate) fn show_prepared_view(&mut self, name: &str, seen: &PartStates) {
+        let current = self
+            .reads(name)
+            .parts()
+            .all(|part| seen.of(part) == Some(self.state_of(part)));
+        let view = self
+            .plugins
+            .plugin(name)
+            .filter(|p| current && !p.view_dirty)
+            .and_then(|p| p.view.clone());
+        let Some(view) = view else {
+            self.view_gates.remove(name);
+            self.refresh_plugin_now(name);
             return;
         };
+        let inputs = Some(self.view_inputs(name));
+        let gate = ViewGate {
+            inputs,
+            ..ViewGate::default()
+        };
+        self.view_gates.insert(name.to_owned(), gate);
+        self.present_view(name, &view);
+    }
+
+    /// Puts a rendered view where the plugin is shown.
+    fn present_view(&mut self, name: &str, view: &PluginView) {
         if let Some(id) = self.plugin_buffer(name) {
             let lines = view.lines.iter().map(convert::generated_line).collect();
             self.ws.update_generated(id, lines);
         }
         if self.sidebar_plugin.as_deref() == Some(name) {
-            self.set_sidebar_panel(name, &view);
+            let canvas = self.canvas_owner().is_some();
+            self.set_sidebar_panel(name, view);
+            // A canvas takes the keyboard, so a live module gets one when the person opens
+            // it and not by changing.
+            if !canvas && self.is_live(name) {
+                for panel in &mut self.sidebar {
+                    panel.document.layout = "sidebar".into();
+                }
+            }
         }
         self.bump();
     }
@@ -1024,6 +1159,7 @@ impl Controller {
                 .filter(|n| self.plugins.plugin(n).is_some_and(|p| p.is_runnable()))
                 .cloned(),
         );
+        names.extend(self.live_dock_names());
         if self.graph_pane().is_some() {
             names.push(VAULT_PLUGIN.to_owned());
         }
@@ -1062,6 +1198,9 @@ impl Controller {
             self.status(Severity::Error, format!("no plugin named `{name}`"));
             return;
         }
+        if self.say_live_held(name) {
+            return;
+        }
         if let Some(view) = self.render_view(name) {
             if let Some(surface) = crate::appearance::design_surface(&view)
                 && let Some(opened) = self.present_design(surface, &view, Some(name))
@@ -1094,6 +1233,9 @@ impl Controller {
         self.leave_zen_for_panel();
         if self.plugins.plugin(name).is_none() {
             self.status(Severity::Error, format!("no plugin named `{name}`"));
+            return;
+        }
+        if self.say_live_held(name) {
             return;
         }
         if self.source.is_none() {
@@ -1266,7 +1408,10 @@ impl Controller {
         snap_rev: Option<(BufferId, Revision)>,
     ) {
         let mut queue: VecDeque<WorkRequest> = VecDeque::new();
-        self.record_plugin_activity(plugin);
+        // Statistics are written to disk, and nothing about a live module is.
+        if !self.is_live(plugin) {
+            self.record_plugin_activity(plugin);
+        }
         let mut dirty = self.apply_result(plugin, result, snap_rev, &mut queue);
         let mut ran = 0;
         while let Some(req) = queue.pop_front() {
@@ -1338,7 +1483,13 @@ impl Controller {
             );
         }
         // `editor.notify`: the broker already bounded and checked these.
-        for toast in result.toasts {
+        let live = self.is_live(plugin);
+        for mut toast in result.toasts {
+            if live {
+                // Toasts outlive a pause and speak with the editor's voice.
+                toast.title = format!("{plugin}: {}", toast.title);
+                toast.action_cmd.clear();
+            }
             self.push_toast(toast);
         }
         let mut batches: Vec<(BufferId, Vec<Edit>)> = Vec::new();
@@ -1452,10 +1603,22 @@ impl Controller {
                     p.projection = projection;
                 }
             }
+            QueuedWrite::SetStatus { message } if self.is_live(plugin) => {
+                self.status(Severity::Info, format!("{plugin}: {message}"));
+            }
             QueuedWrite::SetStatus { message } => self.status(Severity::Info, message),
             // Git and the forge answer through the services, not through a `work` run.
             QueuedWrite::RequestWork(req) => match req.kind.as_str() {
                 "git.status" => self.refresh_git_status(),
+                // These call the forge, so a live module needs the person's yes to read it.
+                FORGE_REFRESH_WORK | FORGE_DETAIL_WORK
+                    if self.is_live(plugin) && !self.reads(plugin).has(Part::Forge) =>
+                {
+                    self.status(
+                        Severity::Warning,
+                        format!("{plugin} may not read the forge"),
+                    );
+                }
                 FORGE_REFRESH_WORK => self.forge_refresh_work(),
                 FORGE_DETAIL_WORK => self.forge_detail_work(plugin, &req.payload_json),
                 _ => queue.push_back(req),

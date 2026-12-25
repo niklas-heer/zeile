@@ -1,0 +1,1354 @@
+//! End to end: clients on a real socket, a real editor behind it, and a stand-in for the
+//! window that polls, says where things are painted, and presses what a person would.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use zeile_core::{KeyInput, LanguageId, LogicalKey};
+use zeile_protocol::live::{
+    LIVE_PROTOCOL, LiveAnswer, LiveError, LiveErrorCode, LiveHealth, LiveModule, LivePlace,
+    LiveRect, LiveRequest, LiveScope, LiveStatus,
+};
+use zeile_protocol::{Action, BarPosition};
+use zeile_services::live::{LiveClient, LiveClientError};
+use zeile_ui_rune::{
+    EditorHost as _, LiveChangeState, LiveCmd, LiveModuleLayout, LivePulseTarget, LiveUi, UiCommand,
+};
+
+use crate::controller::{Controller, ControllerOptions};
+
+/// A panel with a counter. `label` tells versions apart, `step` is what one press adds.
+fn tally(label: &str, step: u32) -> String {
+    format!(
+        r#"import editor
+
+record Tally {{ count: Int }}
+
+pure fn read(state: editor.StateEnvelope) -> Tally {{
+    let parsed: Result<Tally, String> = state.json.parse_json()
+    parsed.unwrap_or(Tally(count: 0))
+}}
+
+pub pure fn init() -> editor.StateEnvelope {{ editor.StateEnvelope(json: Tally(count: 0).to_json()) }}
+
+pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {{
+    match ev {{
+        editor.Event::Action(a) => if a.name == "add" {{
+            editor.StateEnvelope(json: Tally(count: read(state).count + {step}).to_json())
+        }} else {{ state }},
+        _ => state,
+    }}
+}}
+
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {{
+    editor.PluginView(title: "{label}", panel: editor.panel("sidebar", [
+        editor.leaf(editor.UiNode(id: "total", kind: editor.NodeKind::Metric,
+            text: "{label}", detail: read(state).count.to_string())),
+        editor.button("add", "Add", editor.Action(name: "add")),
+    ]))
+}}
+"#
+    )
+}
+
+/// An item in `slot`, drawn by a `live` module that reads the open file.
+fn item(slot: &str, text: &str) -> String {
+    format!(
+        r#"import editor
+pub pure fn extensions() -> editor.Extensions {{ editor.Extensions(live: true) }}
+pub pure fn init() -> editor.StateEnvelope {{ editor.StateEnvelope() }}
+pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {{ state }}
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.line_count] {{
+    editor.PluginView(title: "Item", surfaces: [
+        editor.Surface(slot: "{slot}", node: editor.UiNode(id: "item", kind: editor.NodeKind::Badge,
+            text: "{text} " + editor.line_count().to_string())),
+    ])
+}}
+"#
+    )
+}
+
+/// A panel whose press runs `body`, with `uses` as its effects.
+fn acting(uses: &str, body: &str) -> String {
+    format!(
+        r#"import editor
+pub pure fn init() -> editor.StateEnvelope {{ editor.StateEnvelope() }}
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [{uses}] {{
+    if let editor.Event::Action(a) = ev {{
+        if a.name == "go" {{ {body} }}
+    }}
+    state
+}}
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {{
+    editor.PluginView(title: "Acting", panel: editor.panel("sidebar", [
+        editor.button("go", "Go", editor.Action(name: "go")),
+    ]))
+}}
+"#
+    )
+}
+
+fn put(name: &str, source: &str, base: Option<u64>, place: LivePlace) -> LiveRequest {
+    LiveRequest::Put {
+        name: name.into(),
+        source: source.into(),
+        base,
+        place: Some(place),
+        reset: false,
+        dry_run: false,
+        note: format!("a change to {name}"),
+    }
+}
+
+/// The same without naming a place.
+fn change(name: &str, source: &str, base: u64) -> LiveRequest {
+    LiveRequest::Put {
+        name: name.into(),
+        source: source.into(),
+        base: Some(base),
+        place: None,
+        reset: false,
+        dry_run: false,
+        note: String::new(),
+    }
+}
+
+fn hello(name: &str, token: Option<String>) -> LiveRequest {
+    LiveRequest::Hello {
+        protocol: LIVE_PROTOCOL,
+        client: name.into(),
+        token,
+        code: Some("GR7K".into()),
+    }
+}
+
+struct Window {
+    c: Controller,
+    dir: PathBuf,
+    /// Whether it answers where things are painted, as a hidden window does not.
+    paints: bool,
+}
+
+impl Window {
+    /// An editor with every file it could write in its own directory, and one open note.
+    fn open(name: &str) -> Self {
+        let dir = crate::test_dir(name);
+        let config = dir.join("config");
+        std::fs::create_dir_all(config.join("plugins")).unwrap();
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        std::fs::create_dir_all(dir.join("run")).unwrap();
+        let mut c = Controller::new(ControllerOptions {
+            session_path: Some(dir.join("state/session.json")),
+            lockfile_path: Some(config.join("capabilities.json")),
+            config_path: Some(config.join("config.mr")),
+            plugin_dir: Some(config.join("plugins")),
+            ..ControllerOptions::isolated(dir.join("work"))
+        });
+        c.start_live(&dir.join("run")).unwrap();
+        let note = dir.join("work/note.txt");
+        std::fs::write(&note, "one\ntwo\nthree\n").unwrap();
+        c.open_path(&note).unwrap();
+        let mut window = Self {
+            c,
+            dir,
+            paints: true,
+        };
+        window.frame();
+        window
+    }
+
+    fn frame(&mut self) {
+        self.c.poll(0.0);
+        let Some(request) = self.ui().layout_request.clone().filter(|_| self.paints) else {
+            return;
+        };
+        let rect = |node: &str| LiveRect {
+            node: node.into(),
+            w: 10.0,
+            h: 10.0,
+            ..LiveRect::default()
+        };
+        let layout = if request.modules.is_empty() {
+            vec![LiveModuleLayout {
+                module: String::new(),
+                rects: vec![rect("window")],
+            }]
+        } else {
+            let shown = |name: &str| self.c.dock_panel(name).is_some() || self.in_sidebar(name);
+            request
+                .modules
+                .iter()
+                .map(|name| LiveModuleLayout {
+                    module: name.clone(),
+                    rects: shown(name).then(|| rect("total")).into_iter().collect(),
+                })
+                .collect()
+        };
+        self.c.live_layout(request.id, layout);
+    }
+
+    fn ui(&self) -> &LiveUi {
+        self.c.live().expect("live sessions are on")
+    }
+
+    fn in_sidebar(&self, name: &str) -> bool {
+        self.c.sidebar().iter().any(|p| p.plugin == name)
+    }
+
+    fn press(&mut self, cmd: LiveCmd) {
+        self.c.command(UiCommand::Live(cmd));
+        self.frame();
+    }
+
+    fn until(&mut self, what: &str, mut done: impl FnMut(&Self) -> bool) {
+        let begun = Instant::now();
+        while !done(self) {
+            assert!(
+                begun.elapsed() < Duration::from_secs(20),
+                "waiting for {what}"
+            );
+            self.frame();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn client(&self) -> LiveClient {
+        LiveClient::connect(self.c.live_socket().unwrap()).unwrap()
+    }
+
+    /// A client the person let in.
+    fn granted(&mut self, name: &str, scope: LiveScope) -> LiveClient {
+        let mut client = self.client();
+        let id = client.send(hello(name, None)).unwrap();
+        self.until("the grant prompt", |w| w.ui().grant.is_some());
+        let prompt = self.ui().grant.clone().unwrap();
+        assert_eq!(
+            (prompt.client.as_str(), prompt.code.as_str()),
+            (name, "GR7K")
+        );
+        self.press(LiveCmd::Grant {
+            id: prompt.id,
+            scope,
+        });
+        let answer = self.wait(&mut client, id).unwrap();
+        assert!(matches!(answer, LiveAnswer::Welcome { scope: s, .. } if s == scope));
+        client
+    }
+
+    fn wait(&mut self, client: &mut LiveClient, id: u64) -> Result<LiveAnswer, LiveError> {
+        let begun = Instant::now();
+        loop {
+            self.frame();
+            match client.wait(id, Duration::from_millis(2)) {
+                Ok(answer) => return Ok(answer),
+                Err(LiveClientError::Refused(e)) => return Err(*e),
+                Err(LiveClientError::TimedOut) => {}
+                Err(e) => panic!("{e}"),
+            }
+            assert!(
+                begun.elapsed() < Duration::from_secs(20),
+                "no answer to {id}"
+            );
+        }
+    }
+
+    fn call(
+        &mut self,
+        client: &mut LiveClient,
+        request: LiveRequest,
+    ) -> Result<LiveAnswer, LiveError> {
+        let id = client.send(request).unwrap();
+        self.wait(client, id)
+    }
+
+    fn module(&mut self, client: &mut LiveClient, request: LiveRequest) -> LiveModule {
+        match self.call(client, request).unwrap() {
+            LiveAnswer::Module(module) => *module,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn refused(&mut self, client: &mut LiveClient, request: LiveRequest) -> LiveError {
+        self.call(client, request)
+            .expect_err("it should be refused")
+    }
+
+    fn status(&mut self, client: &mut LiveClient) -> LiveStatus {
+        match self.call(client, LiveRequest::Status).unwrap() {
+            LiveAnswer::Status(status) => status,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn style(&mut self, client: &mut LiveClient, settings: Value) -> Result<LiveAnswer, LiveError> {
+        let settings: BTreeMap<String, Value> = serde_json::from_value(settings).unwrap();
+        self.call(client, LiveRequest::Style { settings })
+    }
+
+    fn title(&self, name: &str) -> Option<String> {
+        self.c.plugins.view(name).map(|v| v.title.clone())
+    }
+
+    fn state(&self, name: &str) -> String {
+        self.c.plugins.plugin(name).unwrap().state.json.clone()
+    }
+
+    fn docked(&self, name: &str) -> bool {
+        self.c.chrome().layout.panels.contains_key(name) && self.c.dock_panel(name).is_some()
+    }
+
+    /// Says yes to the prompt for the installed copy `name`.
+    fn approve(&mut self, name: &str) {
+        self.until("the prompt", |w| w.c.capability_prompt().is_some());
+        assert_eq!(self.c.capability_prompt().unwrap().plugin, name);
+        self.rest();
+        self.key(KeyInput::char('a'));
+        self.frame();
+        assert!(self.c.plugins.plugin(name).unwrap().is_runnable());
+    }
+
+    fn click(&mut self, plugin: &str, action: &str) {
+        self.c.command(UiCommand::PluginAction {
+            plugin: plugin.into(),
+            action: Action::new(action),
+        });
+    }
+
+    fn key(&mut self, key: KeyInput) {
+        self.c.handle_key(key);
+    }
+
+    fn text(&self) -> String {
+        let id = self.c.source.unwrap();
+        self.c.text_doc(id).unwrap().text().to_string()
+    }
+
+    /// Lets the pause in typing and the time a prompt ignores keys pass.
+    fn rest(&mut self) {
+        let ago = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        self.c.studio.last_input = Some(ago);
+        self.frame();
+        if let Some(prompt) = &mut self.c.prompt {
+            prompt.opened_at = ago;
+        }
+    }
+
+    /// Everything on disk under the config, state and run directories.
+    fn files(&self) -> BTreeMap<PathBuf, String> {
+        fn walk(dir: &std::path::Path, found: &mut BTreeMap<PathBuf, String>) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if let Ok(text) = std::fs::read_to_string(&path) {
+                    found.insert(path, text);
+                }
+            }
+        }
+        let mut found = BTreeMap::new();
+        for part in ["config", "state", "run"] {
+            walk(&self.dir.join(part), &mut found);
+        }
+        found
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.c.shutdown_now();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn a_panel_appears_changes_with_its_state_and_goes_back() {
+    let mut w = Window::open("live-panel");
+    let mut agent = w.granted("Claude Code", LiveScope::Interface);
+    let caret = w.c.ws.active_pane_id();
+
+    let first = w.module(
+        &mut agent,
+        put("tally", &tally("One", 1), None, LivePlace::Right),
+    );
+    assert_eq!((first.name.as_str(), first.generation), ("live_tally", 1));
+    assert_eq!(first.health, LiveHealth::Running);
+    assert!(first.view.contains("One"), "{}", first.view);
+    assert_eq!(first.layout.len(), 1, "it says where it was painted");
+    assert!(w.docked("live_tally"));
+
+    w.click("live_tally", "add");
+    w.click("live_tally", "add");
+    assert_eq!(w.state("live_tally"), r#"{"count":2}"#);
+
+    // The person types while the next version compiles.
+    let id = agent.send(change("tally", &tally("Two", 10), 1)).unwrap();
+    w.key(KeyInput::char('i'));
+    let before = w.text();
+    for c in "typed while it compiles ".chars() {
+        w.key(KeyInput::char(c));
+        w.frame();
+    }
+    let LiveAnswer::Module(second) = w.wait(&mut agent, id).unwrap() else {
+        panic!("expected a module");
+    };
+    assert_eq!(second.generation, 2);
+    assert_eq!(second.state, r#"{"count":2}"#, "state is carried over");
+    assert_eq!(w.text(), format!("typed while it compiles {before}"));
+    assert_eq!(w.c.ws.active_pane_id(), caret, "focus stays");
+    assert_eq!(w.title("live_tally").as_deref(), Some("Two"));
+    w.click("live_tally", "add");
+    assert_eq!(w.state("live_tally"), r#"{"count":12}"#);
+
+    // A broken change leaves everything as it is.
+    for (source, code) in [
+        ("import editor\npub fn view(", LiveErrorCode::Compile),
+        (
+            &*format!("{}\ntest \"no\" {{ assert_eq(1, 2) }}\n", tally("Bad", 1)),
+            LiveErrorCode::Compile,
+        ),
+        (
+            &*tally("Bad", 1).replace("pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {",
+                "pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {\n    let bad = [1][5]\n"),
+            LiveErrorCode::Runtime,
+        ),
+    ] {
+        let e = w.refused(&mut agent, change("tally", source, 2));
+        assert_eq!(e.code, code, "{e:?}");
+        assert_eq!(w.title("live_tally").as_deref(), Some("Two"));
+        assert_eq!(w.state("live_tally"), r#"{"count":12}"#);
+        assert!(w.docked("live_tally"));
+    }
+    // One written against an old version is refused with the current one.
+    let e = w.refused(&mut agent, change("tally", &tally("Old", 1), 1));
+    assert_eq!((e.code, e.current), (LiveErrorCode::Stale, Some(2)));
+
+    // Undo brings source and state back together.
+    let back = w.module(&mut agent, LiveRequest::Undo { name: None });
+    assert!(back.generation > 2 && back.view.contains("One"));
+    assert_eq!(w.state("live_tally"), r#"{"count":2}"#);
+    // Undoing the first change removes the module.
+    assert!(matches!(
+        w.call(&mut agent, LiveRequest::Undo { name: None }),
+        Ok(LiveAnswer::Text { .. })
+    ));
+    assert!(w.c.plugins.plugin("live_tally").is_none() && !w.docked("live_tally"));
+    assert!(w.ui().changes.is_empty());
+    let e = w.refused(&mut agent, LiveRequest::Undo { name: None });
+    assert_eq!(e.code, LiveErrorCode::NotFound);
+}
+
+#[test]
+fn a_dry_run_shows_and_changes_nothing() {
+    let mut w = Window::open("live-dry");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let LiveRequest::Put {
+        name,
+        source,
+        base,
+        place,
+        reset,
+        note,
+        ..
+    } = put("tally", &tally("Dry", 1), None, LivePlace::Right)
+    else {
+        unreachable!();
+    };
+    let report = w.module(
+        &mut agent,
+        LiveRequest::Put {
+            name,
+            source,
+            base,
+            place,
+            reset,
+            note,
+            dry_run: true,
+        },
+    );
+    assert_eq!(report.health, LiveHealth::Checked);
+    assert!(report.view.contains("Dry"));
+    assert!(w.c.plugins.plugin("live_tally").is_none());
+    assert!(w.ui().changes.is_empty() && w.ui().pulses.is_empty());
+}
+
+#[test]
+fn a_version_that_keeps_failing_goes_back_and_its_agent_learns_why() {
+    let mut w = Window::open("live-rollback");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.module(
+        &mut agent,
+        put("lines", &item("status", "good"), None, LivePlace::Surfaces),
+    );
+    // It works for the open file and fails once the file grows.
+    let fragile = item("status", "fragile").replace(
+        "    editor.PluginView(title: \"Item\"",
+        "    let _ = [1, 2, 3, 4, 5][editor.line_count()]\n    editor.PluginView(title: \"Item\"",
+    );
+    let bad = w.module(&mut agent, change("lines", &fragile, 1));
+    assert_eq!(bad.generation, 2);
+    w.key(KeyInput::char('i'));
+    w.key(KeyInput::new(LogicalKey::Enter));
+    w.key(KeyInput::new(LogicalKey::Enter));
+    w.until("the rollback", |w| {
+        matches!(
+            w.ui().changes.last().unwrap().state,
+            LiveChangeState::RolledBack(_)
+        )
+    });
+    w.frame();
+    let shown: Vec<_> =
+        w.c.surface_items()
+            .iter()
+            .map(|i| i.node.text.clone())
+            .collect();
+    assert!(shown.iter().any(|t| t.starts_with("good")), "{shown:?}");
+    let status = w.status(&mut agent);
+    let LiveHealth::RolledBack { reason, restored } = &status.modules[0].health else {
+        panic!("{:?}", status.modules[0].health);
+    };
+    assert!(
+        !reason.is_empty() && *restored == Some(1),
+        "{reason} {restored:?}"
+    );
+    assert!(w.c.toasts().iter().any(|t| t.title.contains("lines")));
+    // The person's undo now takes the version that is left, not the one already gone.
+    w.press(LiveCmd::Undo { to: None });
+    assert!(w.c.plugins.plugin("live_lines").is_none());
+}
+
+#[test]
+fn a_live_status_line_stands_in_and_gives_way() {
+    let mut w = Window::open("live-replace");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let place = LivePlace::Replace("status_line".into());
+    assert_eq!(w.c.chrome().status_replacement, None);
+    w.module(
+        &mut agent,
+        put("first", &item("status", "first"), None, place.clone()),
+    );
+    w.frame();
+    assert_eq!(
+        w.c.chrome().status_replacement.as_deref(),
+        Some("live_first")
+    );
+    w.module(
+        &mut agent,
+        put("second", &item("status", "second"), None, place),
+    );
+    w.frame();
+    assert_eq!(
+        w.c.chrome().status_replacement.as_deref(),
+        Some("live_second")
+    );
+    // Changing the older one does not push the newer one aside.
+    w.module(&mut agent, change("first", &item("status", "again"), 1));
+    w.frame();
+    assert_eq!(
+        w.c.chrome().status_replacement.as_deref(),
+        Some("live_second")
+    );
+    let gone = LiveRequest::Remove {
+        name: "second".into(),
+    };
+    w.call(&mut agent, gone).unwrap();
+    w.frame();
+    assert_eq!(
+        w.c.chrome().status_replacement.as_deref(),
+        Some("live_first")
+    );
+    // A trusted prompt always has the built-in status line.
+    w.c.quit_confirm = Some(zeile_ui_rune::QuitConfirm { dirty: 1 });
+    assert_eq!(w.c.chrome().status_replacement, None);
+    w.c.quit_confirm = None;
+    w.press(LiveCmd::End { session: None });
+    assert_eq!(w.c.chrome().status_replacement, None);
+
+    // The places where the person answers agents cannot be replaced.
+    let mut agent = w.granted("Agent", LiveScope::Edit);
+    for surface in ["agent", "agent_studio"] {
+        let e = w.refused(
+            &mut agent,
+            put(
+                "x",
+                &tally("x", 1),
+                None,
+                LivePlace::Replace(surface.into()),
+            ),
+        );
+        assert_eq!(e.code, LiveErrorCode::Refused);
+    }
+    let e = w.refused(
+        &mut agent,
+        put(
+            "x",
+            &tally("x", 1),
+            None,
+            LivePlace::Replace("prompt".into()),
+        ),
+    );
+    assert_eq!(e.code, LiveErrorCode::NotFound);
+}
+
+#[test]
+fn an_open_panel_is_replaced_in_place_and_comes_back() {
+    let mut w = Window::open("live-panel-replace");
+    w.c.show_sidebar("outline");
+    assert!(w.in_sidebar("outline"));
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let place = LivePlace::Replace("outline".into());
+    w.module(&mut agent, put("tree", &tally("Mine", 1), None, place));
+    assert!(w.in_sidebar("live_tree"));
+    w.press(LiveCmd::Pause);
+    assert!(w.in_sidebar("outline"), "a pause brings the original back");
+    w.press(LiveCmd::Resume);
+    assert!(w.in_sidebar("live_tree"));
+    w.press(LiveCmd::Undo { to: None });
+    assert!(w.in_sidebar("outline"));
+}
+
+#[test]
+fn style_lies_over_the_config_and_never_in_it() {
+    let mut w = Window::open("live-style");
+    let mut agent = w.granted("Agent", LiveScope::Edit);
+    let (theme, size) = (w.c.theme_id.clone(), w.c.view_prefs().font_size);
+    w.c.save_session();
+    let before = w.files();
+    w.style(
+        &mut agent,
+        json!({"font_size": 22, "theme": "zeile-light", "layout.status": "top", "zen_width": 900}),
+    )
+    .unwrap();
+    assert!((w.c.view_prefs().font_size - 22.0).abs() < f32::EPSILON);
+    assert_eq!(w.c.theme_id, "zeile-light");
+    assert_eq!(w.c.chrome().layout.status, BarPosition::Top);
+    assert!((w.c.chrome().zen_width - 900.0).abs() < f32::EPSILON);
+    assert!(matches!(
+        w.ui().pulses.last().unwrap().target,
+        LivePulseTarget::Window
+    ));
+    w.c.save_session();
+    assert_eq!(w.files(), before, "nothing was written");
+
+    // Nothing that names a program, a plugin or a key.
+    for id in [
+        "agent_command",
+        "keymap",
+        "plugins",
+        "keybindings",
+        "layout.panels",
+        "x",
+    ] {
+        let e = w.style(&mut agent, json!({ id: "sh" })).unwrap_err();
+        assert_eq!(e.code, LiveErrorCode::NotFound, "{id}");
+    }
+    // One bad value refuses all of them.
+    let e = w
+        .style(
+            &mut agent,
+            json!({"font_size": 30, "theme": "no-such-theme"}),
+        )
+        .unwrap_err();
+    assert_eq!(e.code, LiveErrorCode::NotFound);
+    assert!((w.c.view_prefs().font_size - 22.0).abs() < f32::EPSILON);
+
+    // Null gives one setting back, undo brings the override back.
+    w.style(&mut agent, json!({ "font_size": null })).unwrap();
+    assert!((w.c.view_prefs().font_size - size).abs() < f32::EPSILON);
+    w.call(&mut agent, LiveRequest::Undo { name: None })
+        .unwrap();
+    assert!((w.c.view_prefs().font_size - 22.0).abs() < f32::EPSILON);
+
+    // The person's own later choice wins and stays.
+    assert!(w.c.app_command("theme catppuccin-mocha"));
+    w.frame();
+    assert_eq!(w.c.theme_id, "catppuccin-mocha");
+    let mut status = w.status(&mut agent);
+    assert!(status.style.remove("theme").is_none() && status.style.len() == 3);
+
+    w.press(LiveCmd::End { session: None });
+    assert_eq!(w.c.theme_id, "catppuccin-mocha");
+    assert!((w.c.view_prefs().font_size - size).abs() < f32::EPSILON);
+    assert_eq!(w.c.chrome().layout.status, BarPosition::Bottom);
+    assert_ne!(w.c.theme_id, theme);
+}
+
+#[test]
+fn a_theme_from_a_session_goes_when_it_ends() {
+    let mut w = Window::open("live-theme");
+    let theme = w.c.theme_id.clone();
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.style(&mut agent, json!({"theme": "zeile-light"}))
+        .unwrap();
+    w.style(&mut agent, json!({"theme": "catppuccin-mocha"}))
+        .unwrap();
+    w.press(LiveCmd::Pause);
+    assert_eq!(w.c.theme_id, theme);
+    w.press(LiveCmd::Resume);
+    assert_eq!(w.c.theme_id, "catppuccin-mocha");
+    w.press(LiveCmd::Undo { to: None });
+    assert_eq!(w.c.theme_id, "zeile-light");
+    w.press(LiveCmd::Undo { to: None });
+    assert_eq!(w.c.theme_id, theme);
+}
+
+#[test]
+fn pause_takes_everything_away_and_resume_brings_it_back() {
+    let mut w = Window::open("live-pause");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.module(
+        &mut agent,
+        put("tally", &tally("Panel", 1), None, LivePlace::Right),
+    );
+    w.module(
+        &mut agent,
+        put("lines", &item("status", "item"), None, LivePlace::Surfaces),
+    );
+    let moded = tally("Moded", 1).replace(
+        "record Tally",
+        "pub pure fn extensions() -> editor.Extensions {\n    editor.Extensions(commands: [\"add\": \"Add\"], mode: \"Tally\", mode_keys: [\"x\": \"add\"])\n}\n\nrecord Tally",
+    );
+    w.module(&mut agent, put("moded", &moded, None, LivePlace::Surfaces));
+    w.style(&mut agent, json!({"font_size": 25})).unwrap();
+    w.click("live_tally", "add");
+    w.c.toggle_plugin_mode("live_moded");
+    w.key(KeyInput::char('x'));
+    assert_eq!(w.state("live_moded"), r#"{"count":1}"#);
+    w.frame();
+    assert!(w.docked("live_tally") && !w.c.surface_items().is_empty());
+
+    // One change is on its way when the person says stop.
+    let late = agent.send(change("tally", &tally("Late", 1), 1)).unwrap();
+    w.press(LiveCmd::Pause);
+    assert!(w.ui().paused);
+    assert!(!w.docked("live_tally"));
+    assert!(w.c.surface_items().is_empty(), "{:?}", w.c.surface_items());
+    assert!((w.c.view_prefs().font_size - 25.0).abs() > f32::EPSILON);
+    let text = w.text();
+    w.key(KeyInput::char('x'));
+    assert_eq!(
+        w.state("live_moded"),
+        r#"{"count":1}"#,
+        "its keys are the editor's"
+    );
+    w.key(KeyInput::char('u'));
+    assert_eq!(w.text(), text);
+    let mut palette = Vec::new();
+    w.c.extend_palette(&mut palette);
+    assert!(!palette.iter().any(|(_, label)| label.contains("live_")));
+    w.click("live_tally", "add");
+    w.c.run_plugin_command("live_moded", "add");
+    w.c.show_sidebar("live_tally");
+    w.c.open_plugin_buffer("live_tally");
+    assert!(!w.in_sidebar("live_tally"));
+    assert_eq!(w.state("live_tally"), r#"{"count":1}"#);
+
+    let e = w.wait(&mut agent, late).unwrap_err();
+    assert_eq!(e.code, LiveErrorCode::Paused);
+    for request in [
+        put("new", &tally("New", 1), None, LivePlace::Right),
+        LiveRequest::Undo { name: None },
+        LiveRequest::Remove {
+            name: "tally".into(),
+        },
+        LiveRequest::Send {
+            name: "tally".into(),
+            action: Action::new("add"),
+        },
+        LiveRequest::Style {
+            settings: BTreeMap::from([("font_size".into(), json!(30))]),
+        },
+    ] {
+        assert_eq!(w.refused(&mut agent, request).code, LiveErrorCode::Paused);
+    }
+    assert!(w.status(&mut agent).paused);
+
+    w.press(LiveCmd::Resume);
+    w.frame();
+    assert!(w.docked("live_tally") && !w.c.surface_items().is_empty());
+    assert_eq!(w.title("live_tally").as_deref(), Some("Panel"));
+    assert_eq!(w.state("live_tally"), r#"{"count":1}"#);
+    assert!((w.c.view_prefs().font_size - 25.0).abs() < f32::EPSILON);
+}
+
+#[test]
+fn sessions_cannot_touch_each_other() {
+    let mut w = Window::open("live-two");
+    let mut one = w.granted("One", LiveScope::Interface);
+    let mut two = w.granted("Two", LiveScope::Edit);
+    w.module(
+        &mut one,
+        put("tally", &tally("Mine", 1), None, LivePlace::Right),
+    );
+    let name = || "tally".to_owned();
+    for request in [
+        change("tally", &tally("Theirs", 1), 1),
+        LiveRequest::Undo { name: Some(name()) },
+        LiveRequest::Remove { name: name() },
+        LiveRequest::Source { name: name() },
+        LiveRequest::Look { name: Some(name()) },
+        LiveRequest::Eval {
+            expression: "state.json".into(),
+            module: Some(name()),
+        },
+        LiveRequest::Send {
+            name: name(),
+            action: Action::new("add"),
+        },
+        // Nor a control of an installed plugin.
+        LiveRequest::Send {
+            name: "outline".into(),
+            action: Action::new("open"),
+        },
+        LiveRequest::Remove {
+            name: "outline".into(),
+        },
+    ] {
+        let e = w.refused(&mut two, request.clone());
+        assert!(
+            matches!(e.code, LiveErrorCode::Denied | LiveErrorCode::NotFound),
+            "{request:?}: {e:?}"
+        );
+    }
+    let e = w.refused(&mut two, LiveRequest::Undo { name: None });
+    assert_eq!(e.code, LiveErrorCode::NotFound);
+    assert_eq!(w.title("live_tally").as_deref(), Some("Mine"));
+    assert_eq!(w.state("live_tally"), r#"{"count":0}"#);
+    // It does see that the module is there.
+    assert_eq!(w.status(&mut two).modules.len(), 1);
+
+    // Ending one leaves the other.
+    w.module(
+        &mut two,
+        put("other", &tally("Other", 1), None, LivePlace::Left),
+    );
+    let id = w.ui().clients.iter().find(|c| c.name == "One").unwrap();
+    let end = LiveCmd::End {
+        session: Some(id.session.clone()),
+    };
+    w.press(end);
+    assert!(w.c.plugins.plugin("live_tally").is_none() && w.docked("live_other"));
+    assert!(
+        one.call(LiveRequest::Status, Duration::from_secs(1))
+            .is_err()
+    );
+    assert_eq!(w.status(&mut two).modules.len(), 1);
+}
+
+#[test]
+fn a_client_that_vanishes_leaves_what_it_made_and_nothing_else() {
+    let mut w = Window::open("live-vanish");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.module(
+        &mut agent,
+        put("tally", &tally("Kept", 1), None, LivePlace::Right),
+    );
+    agent.send(change("tally", &tally("Unseen", 1), 1)).unwrap();
+    agent
+        .send(put("late", &tally("Late", 1), None, LivePlace::Left))
+        .unwrap();
+    // Let the first one start before the line goes dead.
+    w.until("the put", |w| w.ui().clients.iter().any(|c| c.working));
+    drop(agent);
+    w.until("the goodbye", |w| w.ui().clients.is_empty());
+    for _ in 0..300 {
+        w.frame();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(w.title("live_tally").as_deref(), Some("Kept"));
+    assert!(w.c.plugins.plugin("live_late").is_none());
+    assert!(w.docked("live_tally"), "what was there stays");
+    assert_eq!(w.ui().changes.last().unwrap().client, "Agent");
+
+    // Back under its name, it continues where it was.
+    let mut again = w.granted("Agent", LiveScope::Interface);
+    let next = w.module(&mut again, change("tally", &tally("Next", 1), 1));
+    assert_eq!(next.generation, 2);
+    drop(again);
+    w.until("the goodbye", |w| w.ui().clients.is_empty());
+    w.press(LiveCmd::Undo { to: Some(0) });
+    assert!(w.c.plugins.plugin("live_tally").is_none());
+}
+
+#[test]
+fn a_prompt_nobody_waits_for_is_withdrawn_and_a_no_holds() {
+    let mut w = Window::open("live-knock");
+    let mut shy = w.client();
+    shy.send(hello("Shy", None)).unwrap();
+    w.until("the prompt", |w| w.ui().grant.is_some());
+    // Without an answer it can do nothing at all.
+    let id = shy.send(LiveRequest::Status).unwrap();
+    assert!(w.wait(&mut shy, id).is_err());
+    let old = w.ui().grant.clone().unwrap().id;
+    drop(shy);
+    w.until("the withdrawal", |w| w.ui().grant.is_none());
+    w.press(LiveCmd::Grant {
+        id: old,
+        scope: LiveScope::Edit,
+    });
+    assert!(w.ui().clients.is_empty());
+
+    let mut pest = w.client();
+    let id = pest.send(hello("Pest", None)).unwrap();
+    w.until("the prompt", |w| w.ui().grant.is_some());
+    let id2 = w.ui().grant.clone().unwrap().id;
+    w.press(LiveCmd::Deny { id: id2 });
+    assert_eq!(
+        w.wait(&mut pest, id).unwrap_err().code,
+        LiveErrorCode::Denied
+    );
+    let mut pest = w.client();
+    let e = w.refused(&mut pest, hello("Pest", None));
+    assert_eq!(e.code, LiveErrorCode::Denied);
+    assert!(w.ui().grant.is_none());
+
+    let mut thief = w.client();
+    let e = w.refused(&mut thief, hello("Thief", Some("0".repeat(32))));
+    assert_eq!(e.code, LiveErrorCode::Denied);
+}
+
+#[test]
+fn a_link_lets_one_thread_in_until_it_is_revoked() {
+    let mut w = Window::open("live-link");
+    let old = w.c.live_link("t1", LiveScope::Interface).unwrap();
+    let link = w.c.live_link("t1", LiveScope::Edit).unwrap();
+    assert_eq!(Some(link.socket.as_path()), w.c.live_socket());
+    let mut agent = w.client();
+    let e = w.refused(&mut agent, hello("Old", Some(old.token)));
+    assert_eq!(e.code, LiveErrorCode::Denied);
+    let mut agent = w.client();
+    let answer = w.call(&mut agent, hello("Codex", Some(link.token.clone())));
+    assert!(
+        matches!(
+            answer,
+            Ok(LiveAnswer::Welcome {
+                scope: LiveScope::Edit,
+                ..
+            })
+        ),
+        "{answer:?}"
+    );
+    assert!(w.ui().grant.is_none(), "nobody was asked again");
+    w.module(
+        &mut agent,
+        put("tally", &tally("Mine", 1), None, LivePlace::Right),
+    );
+    w.c.revoke_live_link("t1");
+    w.frame();
+    assert!(w.ui().clients.is_empty());
+    assert!(
+        w.docked("live_tally"),
+        "its work stays until the person ends it"
+    );
+    let mut agent = w.client();
+    let e = w.refused(&mut agent, hello("Codex", Some(link.token)));
+    assert_eq!(e.code, LiveErrorCode::Denied);
+    // The thread's next turn continues with its modules.
+    let link = w.c.live_link("t1", LiveScope::Interface).unwrap();
+    let mut agent = w.client();
+    w.call(&mut agent, hello("Codex", Some(link.token.clone())))
+        .unwrap();
+    w.module(&mut agent, change("tally", &tally("More", 1), 1));
+    w.press(LiveCmd::End { session: None });
+    assert!(w.c.plugins.plugin("live_tally").is_none());
+    let mut agent = w.client();
+    let e = w.refused(&mut agent, hello("Codex", Some(link.token)));
+    assert_eq!(e.code, LiveErrorCode::Denied);
+}
+
+#[test]
+fn a_permission_is_asked_once_and_never_answered_by_typing() {
+    let mut w = Window::open("live-ask");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let edits = acting(
+        "editor.propose_edit, editor.buffer_id",
+        "let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")",
+    );
+    w.key(KeyInput::char('i'));
+    let locked = w.files();
+    let asked = w.module(&mut agent, put("mark", &edits, None, LivePlace::Right));
+    assert!(
+        matches!(
+            &asked.health,
+            LiveHealth::NeedsApproval { previous: None, .. }
+        ),
+        "{asked:?}"
+    );
+    assert_eq!(
+        w.ui().changes.last().unwrap().state,
+        LiveChangeState::Waiting
+    );
+    assert!(w.c.capability_prompt().is_none(), "the person is typing");
+    assert!(!w.docked("live_mark"));
+    // It cannot be pressed, looked behind, or talked past the prompt.
+    let send = LiveRequest::Send {
+        name: "mark".into(),
+        action: Action::new("go"),
+    };
+    assert!(w.call(&mut agent, send.clone()).is_err());
+
+    w.rest();
+    let prompt = w.c.capability_prompt().unwrap().clone();
+    assert_eq!(prompt.plugin, "live_mark");
+    assert!(
+        prompt.lines.last().unwrap().contains("Agent"),
+        "{:?}",
+        prompt.lines
+    );
+    // Whoever types on when it appears does not say yes by accident.
+    w.c.prompt.as_mut().unwrap().opened_at = Instant::now();
+    for _ in 0..3 {
+        w.key(KeyInput::char('a'));
+    }
+    assert!(w.c.capability_prompt().is_some());
+    w.rest();
+    w.key(KeyInput::char('a'));
+    w.until("the start", |w| w.docked("live_mark"));
+    assert_eq!(
+        w.ui().changes.last().unwrap().state,
+        LiveChangeState::Applied
+    );
+    assert_eq!(w.ui().changes.len(), 1);
+    assert_eq!(w.files(), locked, "a live approval is not remembered");
+
+    // A click by the person edits; the same press by the agent only says what it would do.
+    let text = w.text();
+    let tried = w.module(&mut agent, send);
+    assert!(!tried.effects.is_empty());
+    assert_eq!(w.text(), text);
+    w.click("live_mark", "go");
+    assert_eq!(w.text(), format!("!{text}"));
+
+    // More of the same kind needs no second prompt, another kind does and may be denied.
+    let more = edits.replace("\"!\"", "\"?\"");
+    let next = w.module(&mut agent, change("mark", &more, asked.generation));
+    assert_eq!(next.health, LiveHealth::Running);
+    let commits = acting("editor.git_commit", "let _ = editor.git_commit(\"x\")");
+    let asked = w.module(&mut agent, change("mark", &commits, next.generation));
+    assert!(matches!(
+        asked.health,
+        LiveHealth::NeedsApproval {
+            previous: Some(_),
+            ..
+        }
+    ));
+    w.rest();
+    w.key(KeyInput::new(LogicalKey::Escape));
+    assert!(w.c.capability_prompt().is_none());
+    assert!(w.docked("live_mark"), "the version before keeps running");
+    let e = w.refused(&mut agent, change("mark", &commits, next.generation));
+    assert_eq!(e.code, LiveErrorCode::Denied, "a no is not asked again");
+
+    // Some things are never on offer.
+    let manage = acting(
+        "editor.plugin_manage",
+        "let _ = editor.plugin_manage(\"enable\", \"x\")",
+    );
+    let e = w.refused(&mut agent, put("boss", &manage, None, LivePlace::Right));
+    assert_eq!(e.code, LiveErrorCode::Refused, "{e:?}");
+}
+
+#[test]
+fn a_prompt_goes_when_its_change_does() {
+    let mut w = Window::open("live-prompt-gone");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let edits = acting(
+        "editor.propose_edit, editor.buffer_id",
+        "let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")",
+    );
+    w.module(&mut agent, put("mark", &edits, None, LivePlace::Right));
+    w.rest();
+    assert!(w.c.capability_prompt().is_some());
+    w.press(LiveCmd::Pause);
+    assert!(
+        w.c.capability_prompt().is_none(),
+        "the way out clears it too"
+    );
+    w.press(LiveCmd::Resume);
+    w.rest();
+    assert!(w.c.capability_prompt().is_some());
+    // Another source under an open prompt cannot be approved through it.
+    let asked = w.module(&mut agent, change("mark", &edits.replace('!', "#"), 1));
+    w.rest();
+    let hash = &w.c.prompt.as_ref().unwrap().request.source_hash;
+    let waiting = w.c.plugins.pending_approval("live_mark").unwrap();
+    assert_eq!(*hash, waiting.source_hash);
+    assert_eq!(asked.generation, 2);
+    w.press(LiveCmd::Undo { to: Some(0) });
+    assert!(w.c.capability_prompt().is_none());
+    assert!(w.c.plugins.plugin("live_mark").is_none());
+}
+
+#[test]
+fn floating_panels_never_lie_over_a_question() {
+    let mut w = Window::open("live-float");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.module(
+        &mut agent,
+        put("tally", &tally("Float", 1), None, LivePlace::Floating),
+    );
+    assert!(w.docked("live_tally"));
+    let mut other = w.client();
+    other.send(hello("Other", None)).unwrap();
+    w.until("the prompt", |w| w.ui().grant.is_some());
+    assert!(!w.docked("live_tally"));
+    let id = w.ui().grant.clone().unwrap().id;
+    w.press(LiveCmd::Deny { id });
+    assert!(w.docked("live_tally"));
+    w.c.quit_confirm = Some(zeile_ui_rune::QuitConfirm { dirty: 1 });
+    assert!(!w.docked("live_tally"));
+}
+
+#[test]
+fn an_agent_cannot_turn_a_panel_into_a_page() {
+    let mut w = Window::open("live-canvas");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.module(
+        &mut agent,
+        put("tally", &tally("Side", 1), None, LivePlace::Surfaces),
+    );
+    w.c.show_sidebar("live_tally");
+    assert!(w.in_sidebar("live_tally") && w.c.canvas_owner().is_none());
+    let page = tally("Page", 1).replace("editor.panel(\"sidebar\"", "editor.panel(\"canvas\"");
+    w.module(&mut agent, change("tally", &page, 1));
+    assert_eq!(w.title("live_tally").as_deref(), Some("Page"));
+    assert!(w.c.canvas_owner().is_none(), "a page takes the keyboard");
+    // The person can still open it as one.
+    w.c.show_sidebar("live_tally");
+    assert_eq!(w.c.canvas_owner(), Some("live_tally"));
+}
+
+#[test]
+fn storage_of_a_live_module_stays_in_memory() {
+    let mut w = Window::open("live-storage");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let source = r#"import editor
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [editor.storage_set] {
+    if let editor.Event::Action(a) = ev { let _ = editor.storage_set("name", "saved") }
+    state
+}
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.storage_get] {
+    editor.PluginView(title: editor.storage_get("name").unwrap_or("nothing"),
+        panel: editor.panel("sidebar", [editor.button("go", "Go", editor.Action(name: "go"))]))
+}
+"#;
+    let before = w.files();
+    w.module(&mut agent, put("memo", source, None, LivePlace::Right));
+    assert_eq!(w.title("live_memo").as_deref(), Some("nothing"));
+    let send = LiveRequest::Send {
+        name: "memo".into(),
+        action: Action::new("go"),
+    };
+    w.module(&mut agent, send);
+    assert_eq!(w.title("live_memo").as_deref(), Some("nothing"));
+    w.click("live_memo", "go");
+    w.c.refresh_plugin_now("live_memo");
+    assert_eq!(w.title("live_memo").as_deref(), Some("saved"));
+    let changed = source.replace("\"Go\"", "\"Save\"");
+    w.module(&mut agent, change("memo", &changed, 1));
+    assert_eq!(w.title("live_memo").as_deref(), Some("saved"));
+    assert_eq!(w.files(), before);
+    // Keeping it takes what it saved along.
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("memo");
+    assert!(w.c.plugins.plugin("live_memo").is_none());
+    w.c.refresh_plugin_now("memo");
+    assert_eq!(w.title("memo").as_deref(), Some("saved"));
+}
+
+#[test]
+fn keep_installs_a_module_the_usual_way() {
+    let mut w = Window::open("live-keep");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let source = tally("Keeper", 1);
+    w.module(&mut agent, put("tally", &source, None, LivePlace::Left));
+    w.press(LiveCmd::Keep {
+        module: Some("live_tally".into()),
+    });
+    w.approve("tally");
+    assert!(w.c.plugins.plugin("live_tally").is_none());
+    assert!(w.docked("tally"));
+    let file = w.dir.join("config/plugins/tally.mr");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), source);
+    let config = std::fs::read_to_string(w.dir.join("config/config.mr")).unwrap();
+    assert!(
+        config.contains("tally") && !config.contains("live_tally"),
+        "{config}"
+    );
+    // It is the person's now: the agent cannot change it any more, and it outlives it.
+    assert!(
+        w.call(&mut agent, change("tally", &tally("x", 1), 1))
+            .is_err()
+    );
+    w.press(LiveCmd::End { session: None });
+    assert!(w.docked("tally"));
+
+    // The name is taken the next time.
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.module(&mut agent, put("tally", &source, None, LivePlace::Left));
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("tally_2");
+}
+
+#[test]
+fn keep_asks_for_permissions_and_a_no_leaves_no_file() {
+    let mut w = Window::open("live-keep-ask");
+    let mut agent = w.granted("Agent", LiveScope::Edit);
+    let edits = acting(
+        "editor.propose_edit, editor.buffer_id",
+        "let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")",
+    );
+    w.module(&mut agent, put("mark", &edits, None, LivePlace::Right));
+    let before = w.files();
+    for (key, kept) in [
+        (KeyInput::new(LogicalKey::Escape), false),
+        (KeyInput::char('a'), true),
+    ] {
+        w.press(LiveCmd::Keep { module: None });
+        w.until("the prompt", |w| w.c.capability_prompt().is_some());
+        assert_eq!(w.c.capability_prompt().unwrap().plugin, "mark");
+        assert!(w.docked("live_mark"), "it runs until the copy may");
+        w.rest();
+        w.key(key);
+        w.frame();
+        assert_eq!(w.c.plugins.plugin("mark").is_some(), kept);
+        assert_eq!(w.c.plugins.plugin("live_mark").is_some(), !kept);
+        if !kept {
+            assert_eq!(w.files(), before);
+        }
+    }
+    let lock = std::fs::read_to_string(w.dir.join("config/capabilities.json")).unwrap();
+    assert!(lock.contains("mark") && !lock.contains("live_mark"));
+}
+
+#[test]
+fn keep_writes_a_style_and_respects_a_handwritten_config() {
+    let mut w = Window::open("live-keep-style");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.style(&mut agent, json!({"font_size": 21, "theme": "zeile-light"}))
+        .unwrap();
+    w.press(LiveCmd::Keep { module: None });
+    assert_eq!(w.c.config.config().font_size, 21);
+    assert!(w.ui().changes.is_empty());
+    assert!(w.status(&mut agent).style.is_empty());
+    w.press(LiveCmd::End { session: None });
+    assert_eq!(w.c.theme_id, "zeile-light");
+    assert!((w.c.view_prefs().font_size - 21.0).abs() < f32::EPSILON);
+
+    let config = w.dir.join("config/config.mr");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str("\n// my own line\n");
+    std::fs::write(&config, &text).unwrap();
+    w.c.reload_config();
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.module(
+        &mut agent,
+        put("tally", &tally("Hand", 1), None, LivePlace::Right),
+    );
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("tally");
+    assert!(w.dir.join("config/plugins/tally.mr").is_file());
+    assert!(w.c.toasts().iter().any(|t| t.title.contains("tally")));
+    assert!(
+        w.docked("live_tally"),
+        "the live one stays until the restart"
+    );
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+}
+
+#[test]
+fn look_eval_and_a_hidden_window() {
+    let mut w = Window::open("live-look");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.module(
+        &mut agent,
+        put("tally", &tally("Seen", 1), None, LivePlace::Right),
+    );
+    let LiveAnswer::Text { text } = w
+        .call(&mut agent, LiveRequest::Look { name: None })
+        .unwrap()
+    else {
+        panic!("expected text");
+    };
+    assert!(text.contains("window") && text.contains("note.txt") && text.contains("live_tally"));
+    let eval = |expression: &str, module: Option<&str>| LiveRequest::Eval {
+        expression: expression.into(),
+        module: module.map(str::to_owned),
+    };
+    for (expression, module, want) in [
+        ("1 + 2", None, "3 : Int"),
+        ("editor.line_count()", None, "4 : Int"),
+        ("read(state).count", Some("tally"), "0 : Int"),
+    ] {
+        match w.call(&mut agent, eval(expression, module)) {
+            Ok(LiveAnswer::Text { text }) => assert_eq!(text, want, "{expression}"),
+            other => panic!("{expression}: {other:?}"),
+        }
+    }
+    let writes = eval("editor.propose_edit(editor.buffer_id(), 0, 0, \"x\")", None);
+    let (text, answer) = (w.text(), w.call(&mut agent, writes).unwrap());
+    assert!(matches!(answer, LiveAnswer::Text { text } if text.contains("not applied")));
+    assert_eq!(w.text(), text);
+    for expression in [
+        "editor.terminal_snapshot_json()",
+        "editor.agent_threads_json()",
+    ] {
+        let e = w.refused(&mut agent, eval(expression, None));
+        assert_eq!(e.code, LiveErrorCode::Refused, "{expression}: {e:?}");
+    }
+    w.press(LiveCmd::Eval("20 + 1".into()));
+    w.until("the result", |w| {
+        w.ui()
+            .eval
+            .as_ref()
+            .is_some_and(|e| e.result == Some(Ok("21 : Int".into())))
+    });
+
+    // A window that does not paint still answers, without rectangles.
+    w.paints = false;
+    let begun = Instant::now();
+    let module = w.module(&mut agent, change("tally", &tally("Unseen", 1), 1));
+    assert!(module.layout.is_empty() && begun.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn saving_a_plugin_compiles_off_the_ui_thread() {
+    let mut w = Window::open("live-reload");
+    w.c.live.work.reload_in_place = false;
+    let file = w.dir.join("config/plugins/mine.mr");
+    std::fs::write(&file, tally("Before", 1)).unwrap();
+    w.c.plugins.load_from_file("mine", &file).unwrap();
+    w.c.plugins.approve_plugin("mine").unwrap();
+    w.c.show_sidebar("mine");
+    std::fs::write(&file, tally("After", 1)).unwrap();
+    w.c.reload_plugins();
+    assert_eq!(
+        w.title("mine").as_deref(),
+        Some("Before"),
+        "not here and now"
+    );
+    w.until("the reload", |w| {
+        w.title("mine").as_deref() == Some("After")
+    });
+    assert!(
+        w.c.ws
+            .status()
+            .unwrap()
+            .text
+            .contains("plugins reloaded (1 changed)")
+    );
+    assert_eq!(w.c.sidebar()[0].title, "After");
+}
+
+#[test]
+fn only_a_window_offers_live_sessions() {
+    let c = Controller::new(ControllerOptions::isolated(crate::test_dir("live-off")));
+    assert!(c.live().is_none() && c.live_socket().is_none());
+    let mut w = Window::open("live-scratch");
+    w.c.open_scratch("other", "text", LanguageId::Plain);
+    let socket = w.c.live_socket().unwrap().to_owned();
+    w.c.shutdown_now();
+    assert!(LiveClient::connect(&socket).is_err());
+}

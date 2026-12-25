@@ -19,6 +19,7 @@ mod gallery;
 mod git_workbench;
 mod inspector;
 mod languages;
+mod live;
 mod live_notes;
 mod notes;
 mod overlay;
@@ -146,6 +147,12 @@ fn main() {
         // Nothing to come back to (or launched from Finder/launcher at `/`):
         // greet on the start page with recent projects ready to pick.
         c.open_start_page();
+    }
+    // Coding agents can only join a window with a person in front of it.
+    if !scripted
+        && let Err(e) = zeile_services::live::live_runtime_dir().and_then(|dir| c.start_live(&dir))
+    {
+        eprintln!("zeile: live sessions are off: {e}");
     }
     let launch = LaunchSpec {
         // Inside `zeile env launch NAME` the title names the environment.

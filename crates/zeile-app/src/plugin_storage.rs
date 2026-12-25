@@ -96,6 +96,40 @@ fn plugin_file_name(plugin: &str) -> String {
     format!("{readable}-{:016x}.json", fnv1a(plugin.as_bytes()))
 }
 
+/// `entries` after `writes`, or why the result would break the limits.
+fn apply_writes(entries: &Entries, writes: &[QueuedWrite]) -> Result<Entries, String> {
+    let mut entries = entries.clone();
+    for write in writes {
+        match write {
+            QueuedWrite::StorageSet { key, value } => {
+                // The broker checked these; check again so the file never holds
+                // anything the broker would refuse.
+                if !is_valid_storage_key(key) || value.len() > MAX_STORAGE_VALUE_BYTES {
+                    return Err(format!("invalid storage entry `{key}`"));
+                }
+                entries.insert(key.clone(), value.clone());
+            }
+            QueuedWrite::StorageRemove { key } => {
+                entries.remove(key);
+            }
+            _ => {}
+        }
+    }
+    if entries.len() > MAX_STORAGE_KEYS {
+        return Err(format!(
+            "storage would hold {} keys, limit is {MAX_STORAGE_KEYS}",
+            entries.len()
+        ));
+    }
+    let bytes: usize = entries.iter().map(|(k, v)| k.len() + v.len()).sum();
+    if bytes > MAX_STORAGE_BYTES {
+        return Err(format!(
+            "storage would hold {bytes} bytes, limit is {MAX_STORAGE_BYTES}"
+        ));
+    }
+    Ok(entries)
+}
+
 impl PluginStore {
     /// The store of `plugin` for the workspace at `root`, under `base`. `None` for an
     /// empty plugin name.
@@ -184,35 +218,7 @@ impl PluginStore {
     /// Apply `writes` (storage writes of one run, in call order) all or nothing and
     /// persist the result atomically. Returns the number of keys afterwards.
     pub(crate) fn commit(&self, writes: &[QueuedWrite]) -> Result<usize, String> {
-        let mut entries = (*self.load()?).clone();
-        for write in writes {
-            match write {
-                QueuedWrite::StorageSet { key, value } => {
-                    // The broker checked these; check again so the file never holds
-                    // anything the broker would refuse.
-                    if !is_valid_storage_key(key) || value.len() > MAX_STORAGE_VALUE_BYTES {
-                        return Err(format!("invalid storage entry `{key}`"));
-                    }
-                    entries.insert(key.clone(), value.clone());
-                }
-                QueuedWrite::StorageRemove { key } => {
-                    entries.remove(key);
-                }
-                _ => {}
-            }
-        }
-        if entries.len() > MAX_STORAGE_KEYS {
-            return Err(format!(
-                "storage would hold {} keys, limit is {MAX_STORAGE_KEYS}",
-                entries.len()
-            ));
-        }
-        let bytes: usize = entries.iter().map(|(k, v)| k.len() + v.len()).sum();
-        if bytes > MAX_STORAGE_BYTES {
-            return Err(format!(
-                "storage would hold {bytes} bytes, limit is {MAX_STORAGE_BYTES}"
-            ));
-        }
+        let entries = apply_writes(&*self.load()?, writes)?;
         let count = entries.len();
         let file = StoreFile {
             version: STORE_VERSION,
@@ -333,12 +339,31 @@ impl Controller {
     /// Whether `plugin`'s snapshots carry its private storage reader, so callers must not
     /// share them with other plugins.
     pub(crate) fn reads_storage(&self, plugin: &str) -> bool {
-        self.plugin_store(plugin, "editor.storage_get").is_some()
+        self.live_storage_allowed(plugin, "editor.storage_get")
+            || self.plugin_store(plugin, "editor.storage_get").is_some()
+    }
+
+    /// Whether `plugin` is a live module that reaches `extern_name`. What it saves stays in
+    /// memory, so it never gets a [`PluginStore`].
+    fn live_storage_allowed(&self, plugin: &str, extern_name: &str) -> bool {
+        self.plugins.plugin(plugin).is_some_and(|p| {
+            p.live().is_some() && p.is_runnable() && p.capabilities.externs.contains(extern_name)
+        })
+    }
+
+    /// Give `snap` a reader over what live module `name` saved.
+    pub(crate) fn fill_live_storage(&self, name: &str, snap: &mut HostSnapshot) {
+        let entries = self.live.storage(name);
+        snap.storage_reader = Some(Arc::new(move |key| entries.get(key).cloned()));
     }
 
     /// Give `snap` a lazy reader over `plugin`'s committed storage. The first
     /// `storage_get` of a run loads the store; the run then sees that pinned copy.
     pub(crate) fn fill_storage_snapshot(&self, plugin: &str, snap: &mut HostSnapshot) {
+        if self.is_live(plugin) {
+            self.fill_live_storage(plugin, snap);
+            return;
+        }
         let Some(store) = self.plugin_store(plugin, "editor.storage_get") else {
             return;
         };
@@ -355,6 +380,24 @@ impl Controller {
     /// leave the store unchanged.
     pub(crate) fn commit_plugin_storage(&mut self, plugin: &str, writes: Vec<QueuedWrite>) {
         if writes.is_empty() || self.offline {
+            return;
+        }
+        if self.is_live(plugin) {
+            let allowed = writes
+                .iter()
+                .all(|w| self.live_storage_allowed(plugin, w.extern_name()));
+            let saved = if allowed {
+                apply_writes(&self.live.storage(plugin), &writes)
+            } else {
+                Err("not allowed".into())
+            };
+            match saved {
+                Ok(entries) => self.live.set_storage(plugin, entries),
+                Err(e) => self.status(
+                    Severity::Warning,
+                    format!("{plugin}: storage write refused: {e}"),
+                ),
+            }
             return;
         }
         // Every write must come from an extern this plugin was approved for.

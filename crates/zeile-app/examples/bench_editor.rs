@@ -60,6 +60,7 @@ mod app {
     pub(crate) mod git_workbench;
     pub(crate) mod inspector;
     pub(crate) mod languages;
+    pub(crate) mod live;
     pub(crate) mod live_notes;
     pub(crate) mod notes;
     pub(crate) mod overlay;

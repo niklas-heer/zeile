@@ -3,7 +3,7 @@
 
 use std::sync::LazyLock;
 
-use zeile_protocol::{EDITOR_INTERFACE_MR, SETTINGS_CATALOG, SettingControl};
+use zeile_protocol::EDITOR_INTERFACE_MR;
 
 /// The whole guide. The editor sends it with `Welcome`, and `api` without words shows it.
 pub(crate) const GUIDE: &str = include_str!("guide.md");
@@ -139,29 +139,10 @@ fn case_items(name: &str, body: &[&str]) -> Vec<Item> {
 
 /// The settings `zeile_style` can change.
 fn setting_items() -> impl Iterator<Item = Item> {
-    SETTINGS_CATALOG
-        .iter()
-        // A command line is not a matter of style, and Zeile would run it.
-        .filter(|s| s.control != SettingControl::Text)
-        .map(|s| {
-            let values = match s.control {
-                SettingControl::Toggle => "true or false".to_owned(),
-                SettingControl::Stepper { min, max, unit, .. } => format!("{min} to {max} {unit}"),
-                SettingControl::Choice(names) => names.join(", "),
-                SettingControl::ThemePicker => "a theme name, such as \"tokyo-night\"".to_owned(),
-                SettingControl::FontPicker => "a font family, or \"auto\"".to_owned(),
-                SettingControl::Text => String::new(),
-            };
-            Item {
-                name: s.id.to_owned(),
-                text: format!(
-                    "Setting `{}`: {}\nValues: {}",
-                    s.id,
-                    s.description,
-                    values.trim_end()
-                ),
-            }
-        })
+    super::style::catalog().map(|(id, what, values)| Item {
+        name: id.to_owned(),
+        text: format!("Setting `{id}`: {what}\nValues: {values}"),
+    })
 }
 
 /// Answers `LiveRequest::Api`: the guide without a query, otherwise the declarations that

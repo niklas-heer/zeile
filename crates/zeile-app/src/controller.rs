@@ -31,8 +31,9 @@ use zeile_services::{
     WatchEventKind,
 };
 use zeile_ui_rune::{
-    BufferTab, CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, HoverCard, QuitConfirm,
-    SidebarPanel, StartPage, ThemePalette, UiCommand, UiOverlay, UiWaker, ViewPrefs, VmTelemetry,
+    BufferTab, CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, HoverCard,
+    LiveModuleLayout, LiveUi, QuitConfirm, SidebarPanel, StartPage, ThemePalette, UiCommand,
+    UiOverlay, UiWaker, ViewPrefs, VmTelemetry,
 };
 
 use crate::agents::AgentStudio;
@@ -40,6 +41,7 @@ use crate::convert;
 use crate::git_workbench::GitWorkbench;
 use crate::inspector::{INSPECTOR, InspectorState, InspectorTab};
 use crate::languages::{LanguageSettings, ServerChoice};
+use crate::live::LiveState;
 use crate::notes::{FoldCycle, Knowledge};
 use crate::overlay::OverlayState;
 use crate::plugins::{DirListings, HostPayloads, Part, PathCache, ViewGate};
@@ -403,6 +405,8 @@ pub struct Controller {
     pub(crate) config_studio: ConfigStudio,
     /// The full-canvas Agent Studio: threads, providers, and the composer.
     pub(crate) agents: AgentStudio,
+    /// Live sessions and the worker that prepares plugin versions.
+    pub(crate) live: LiveState,
 }
 
 impl Controller {
@@ -558,7 +562,9 @@ impl Controller {
             forge: ForgeCache::default(),
             config_studio: ConfigStudio::default(),
             agents,
+            live: LiveState::default(),
         };
+        c.live.work.reload_in_place = !c.opts.system;
         for (name, _) in zeile_protocol::BUILTIN_PLUGINS {
             if let Err(e) = c.plugins.load_builtin(name) {
                 c.ws.set_status(Severity::Error, format!("plugin {name}: {e}"));
@@ -962,30 +968,6 @@ impl Controller {
         self.reload_plugins_named(names);
     }
 
-    fn reload_plugins_named(&mut self, names: Vec<String>) {
-        let mut swapped = 0;
-        let mut errors = Vec::new();
-        for name in names {
-            match self.plugins.reload_plugin(&name) {
-                Ok(zeile_plugin_host::ReloadOutcome::Swapped { .. }) => swapped += 1,
-                Ok(_) => {}
-                Err(e) => errors.push(format!("{name}: {e}")),
-            }
-        }
-        self.next_prompt();
-        // A verdict about a run of the previous generation is stale now.
-        self.inspector.verify = None;
-        self.refresh_open_plugins();
-        if errors.is_empty() {
-            self.status(
-                Severity::Info,
-                format!("plugins reloaded ({swapped} changed)"),
-            );
-        } else {
-            self.status(Severity::Error, errors.join("; "));
-        }
-    }
-
     fn watched_files(&self) -> Vec<PathBuf> {
         let mut files: Vec<PathBuf> = self
             .plugins
@@ -1082,12 +1064,19 @@ impl Controller {
             .plugins
             .pending_approvals()
             .into_iter()
-            .next()
-            .map(PromptState::new);
+            .find(|request| self.may_prompt_for(&request.name))
+            .map(|request| self.prompt_state(request));
         if self.prompt.is_some() {
             self.ws.keymap_mut().reset_pending();
         }
         self.bump();
+    }
+
+    fn prompt_state(&self, request: ApprovalRequest) -> PromptState {
+        let asked_by = self.live_prompt_line(&request.name);
+        let mut state = PromptState::new(request);
+        state.ui.lines.extend(asked_by);
+        state
     }
 
     /// Approves (only what the prompt showed) or denies (keeping any approved version).
@@ -1109,6 +1098,11 @@ impl Controller {
                 &req.added_capabilities,
             );
             match result {
+                Ok(()) if self.is_live(plugin) => {
+                    self.prompt = None;
+                    self.start_approved_live(plugin, req.capabilities.externs);
+                    self.status(Severity::Info, format!("approved {plugin}"));
+                }
                 Ok(()) => {
                     self.prompt = None;
                     if let Some(path) = &self.opts.lockfile_path {
@@ -1119,10 +1113,11 @@ impl Controller {
                         self.mount_layout_panel();
                     }
                     self.status(Severity::Info, format!("approved plugin {plugin}"));
+                    self.kept_decided(plugin);
                 }
                 Err(ApproveError::Stale { current, .. }) => {
                     // A hot reload changed what is waiting: show that instead, re-armed.
-                    self.prompt = Some(PromptState::new(*current));
+                    self.prompt = Some(self.prompt_state(*current));
                     self.status(
                         Severity::Warning,
                         "Plugin changed on disk; review updated capabilities",
@@ -1137,13 +1132,19 @@ impl Controller {
             }
         } else {
             self.prompt = None;
+            let live = self.is_live(plugin);
             match self.plugins.deny_pending(plugin) {
+                Ok(_) if live => {
+                    self.live_denied(plugin);
+                    self.status(Severity::Info, format!("{plugin}: change not allowed"));
+                }
                 Ok(DenyOutcome::KeptPrevious { .. }) => self.status(
                     Severity::Warning,
                     format!("plugin {plugin}: update denied; the approved version keeps running"),
                 ),
                 Ok(DenyOutcome::Unloaded) => {
                     self.status(Severity::Warning, format!("plugin {plugin} not approved"));
+                    self.kept_decided(plugin);
                 }
                 Ok(DenyOutcome::NothingPending) => {}
                 Err(e) => self.status(Severity::Error, format!("plugin {plugin}: {e}")),
@@ -1397,8 +1398,12 @@ impl Controller {
             return false;
         }
         let any = !replies.is_empty();
+        // A batch of agent updates repaints only when it changed what is on screen.
+        let visible = replies
+            .iter()
+            .any(|r| !matches!(r, ServiceReply::AgentStream { .. }));
         self.apply_replies(replies);
-        if any {
+        if visible {
             self.bump();
         }
         any
@@ -2403,6 +2408,14 @@ impl Controller {
                 }
                 true
             }
+            "live" => {
+                self.live_line(arg);
+                true
+            }
+            "ask" => {
+                self.live_line(format!("ask {arg}").trim());
+                true
+            }
             "agent" => {
                 match arg {
                     "" => self.toggle_sidebar_plugin("agent_studio"),
@@ -2852,10 +2865,19 @@ impl Controller {
     /// deny (keeping any approved version). Every key is swallowed, and keys within
     /// [`PROMPT_GUARD`] of the prompt appearing are ignored.
     fn prompt_key(&mut self, key: KeyInput) -> bool {
-        let Some(state) = self.prompt.as_ref() else {
+        let Some(state) = self.prompt.as_mut() else {
             return false;
         };
         if !state.armed() {
+            // An agent decides when its prompt appears, so whoever is typing then must
+            // stop before a key can answer it.
+            if self
+                .plugins
+                .plugin(&state.ui.plugin)
+                .is_some_and(|p| p.live().is_some())
+            {
+                state.opened_at = Instant::now();
+            }
             return true;
         }
         let plugin = state.ui.plugin.clone();
@@ -2917,6 +2939,7 @@ impl Controller {
             return;
         }
         self.shut_down = true;
+        self.stop_live();
         self.extensions.compute = None;
         self.extensions.data = None;
         self.authoring = Default::default();
@@ -3000,6 +3023,8 @@ impl Controller {
                 | "projects"
                 | "project"
                 | "agent"
+                | "live"
+                | "ask"
                 | "wrapped"
                 | "stats"
                 | "plugins"
@@ -3097,16 +3122,16 @@ impl EditorHost for Controller {
                 .collect(),
             theme_name: self.theme_name(),
             zen_mode: self.zen_mode,
-            minimal_mode: self.minimal_mode && !self.zen_mode,
+            minimal_mode: self.shown_minimal() && !self.zen_mode,
             compact_chrome: self.compact_chrome,
-            zen_width: self.zen_width as f32,
+            zen_width: self.shown_zen_width() as f32,
             zen_hint: self.zen_hint(),
             terminal_visible: self.studio.drawer.visible,
             agent_following: self.studio.agent.follow_enabled,
             branch: self.branch.clone(),
             agent_running: self.agent_running(),
             active_symbol: self.active_symbol(),
-            layout: self.config.config().layout.clone(),
+            layout: self.shown_layout(),
             status_replacement: self.chrome_replacement(crate::replacements::Surface::StatusLine),
             toolbar_replacement: self.chrome_replacement(crate::replacements::Surface::Toolbar),
             tabs_replacement: self.chrome_replacement(crate::replacements::Surface::Tabs),
@@ -3181,17 +3206,18 @@ impl EditorHost for Controller {
 
     fn dock_panel(&self, name: &str) -> Option<SidebarPanel> {
         if self.sidebar_plugin.as_deref() == Some(name)
-            || !self.config.config().layout.panels.contains_key(name)
+            || !(self.config.config().layout.panels.contains_key(name) || self.live_docked(name))
             || self
                 .plugin_buffer(name)
                 .is_some_and(|id| self.ws.panes().any(|p| p.buffer_id == id))
         {
             return None;
         }
+        // A live module that fails keeps its last view until it recovers or goes back.
         let p = self
             .plugins
             .plugin(name)
-            .filter(|p| p.is_runnable() && p.last_error.is_none())?;
+            .filter(|p| p.is_runnable() && (p.last_error.is_none() || p.live().is_some()))?;
         let view = p.view.as_ref()?;
         Some(SidebarPanel {
             plugin: name.into(),
@@ -3252,8 +3278,23 @@ impl EditorHost for Controller {
         }
     }
 
+    fn live(&self) -> Option<&LiveUi> {
+        self.live_ui()
+    }
+
+    fn take_live_ask_request(&mut self) -> bool {
+        std::mem::take(&mut self.live.ask_requested)
+    }
+
+    fn live_layout(&mut self, id: u64, layout: Vec<LiveModuleLayout>) {
+        self.take_live_layout(id, &layout);
+    }
+
     fn next_plugin_tick(&self) -> Option<std::time::Instant> {
         self.next_timer_deadline()
+            .into_iter()
+            .chain(self.next_live_tick())
+            .min()
     }
 
     fn poll(&mut self, now_secs: f64) -> bool {
@@ -3284,6 +3325,7 @@ impl EditorHost for Controller {
         self.poll_data();
         self.sync();
         self.poll_studio(now_secs);
+        self.poll_live();
         self.poll_extensions();
         self.poll_wrapped_export();
         self.expire_toasts();
@@ -3528,7 +3570,7 @@ impl EditorHost for Controller {
             UiCommand::Git(cmd) => self.git_command(cmd),
             UiCommand::Settings(cmd) => self.settings_command(cmd),
             UiCommand::Agent(cmd) => self.agent_command(cmd),
-            UiCommand::Live(_) => {}
+            UiCommand::Live(cmd) => self.live_command(cmd),
         }
         self.note_focus();
         self.sync();

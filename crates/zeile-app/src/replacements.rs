@@ -258,7 +258,8 @@ impl Surface {
 impl Controller {
     /// Puts the built-in `surface` back, as "Use default" in the tool picker does.
     pub(crate) fn restore_default_tool(&mut self, surface: Surface) {
-        if self.replacement_for(surface).is_none() {
+        if self.configured_replacement(surface).is_none() {
+            self.say_live_replaces(surface);
             return;
         }
         let choice = ToolChoice {
@@ -271,7 +272,7 @@ impl Controller {
     }
 
     pub(crate) fn tool_choices(&self, surface: Surface) -> Vec<ToolChoice> {
-        let current = self.replacement_for(surface);
+        let current = self.configured_replacement(surface);
         let mut choices = vec![ToolChoice {
             label: "Use default".into(),
             detail: surface.label().into(),
@@ -359,15 +360,36 @@ impl Controller {
                 None => format!("Restored the default for {tool}"),
             };
             self.status(Severity::Info, message);
+            self.say_live_replaces(surface);
             self.refresh_inspector();
+        }
+    }
+
+    /// Explains why a choice of tool does not show: a live session replaced it on top.
+    fn say_live_replaces(&mut self, surface: Surface) {
+        if let Some(live) = self.live_replacement(surface) {
+            self.status(
+                Severity::Info,
+                format!(
+                    "{live} stands in for the {} until you undo it or end its session",
+                    surface.label()
+                ),
+            );
         }
     }
 }
 
 impl Controller {
+    /// The plugin that stands in for `surface`: the latest live module, else the
+    /// configured one.
+    pub(crate) fn replacement_for(&self, surface: Surface) -> Option<String> {
+        self.live_replacement(surface)
+            .or_else(|| self.configured_replacement(surface))
+    }
+
     /// The plugin configured to replace `surface`, unless it names the surface's own
     /// built-in plugin (which is no replacement at all).
-    pub(crate) fn replacement_for(&self, surface: Surface) -> Option<String> {
+    fn configured_replacement(&self, surface: Surface) -> Option<String> {
         let plugin = self.config.config().replacements.get(surface.id())?;
         (surface.builtin_plugin() != Some(plugin.as_str())).then(|| plugin.clone())
     }

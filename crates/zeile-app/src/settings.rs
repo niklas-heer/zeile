@@ -29,6 +29,10 @@ const FONT_WAIT: Duration = Duration::from_secs(2);
 /// The toast title after a hand-written `config.mr` was copied aside.
 pub(crate) const BACKUP_TOAST: &str = "Backed up custom config.mr to config.mr.bak";
 
+/// What the resolved preferences follow: the config, the installed fonts, and what live
+/// sessions lay over both.
+type PrefsKey = (u64, u64, u64);
+
 /// Installed fonts, the resolved typography, and the Config Studio while it is open.
 #[derive(Debug, Default)]
 pub(crate) struct ConfigStudio {
@@ -43,7 +47,7 @@ pub(crate) struct ConfigStudio {
     /// The machine's fonts while a scene shows its own set.
     real_fonts: Option<SystemFonts>,
     /// The resolved preferences for one config generation and font set.
-    prefs: RefCell<Option<((u64, u64), ViewPrefs)>>,
+    prefs: RefCell<Option<(PrefsKey, ViewPrefs)>>,
     /// `config.mr` on disk is a file Zeile rendered (or there is none): its key bindings
     /// equal to the built-in defaults came from Zeile, not from the user.
     pub(crate) generated: bool,
@@ -212,13 +216,17 @@ impl Controller {
     /// installed. Cached per config generation and font set, since the canvas asks every
     /// frame.
     pub(crate) fn resolved_view_prefs(&self) -> ViewPrefs {
-        let key = (self.config.generation(), self.config_studio.fonts_rev);
+        let key = (
+            self.config.generation(),
+            self.config_studio.fonts_rev,
+            self.live_style_rev(),
+        );
         if let Some((cached, prefs)) = &*self.config_studio.prefs.borrow()
             && *cached == key
         {
             return prefs.clone();
         }
-        let cfg = self.config.config();
+        let cfg = self.shown_config();
         let fonts = &self.config_studio.fonts;
         let mut prefs = ViewPrefs::from(cfg);
         (prefs.ui_family, prefs.mono_family) =

@@ -1,0 +1,192 @@
+//! Keeping live changes: a module becomes an ordinary installed plugin.
+//!
+//! The file, the approval prompt and the config entry are the ones every installed plugin
+//! has. The live module keeps running until its copy may run, so nothing disappears while
+//! the person reads the prompt.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::io::Write as _;
+
+use zeile_core::Severity;
+use zeile_plugin_host::PluginStatus;
+use zeile_protocol::live::LivePlace;
+
+use super::side_of;
+use super::work::bare;
+use crate::controller::Controller;
+
+impl Controller {
+    /// Keeps `module`, or everything without a name.
+    pub(super) fn keep_live(&mut self, module: Option<&str>) {
+        let names: Vec<String> = match module {
+            Some("") => Vec::new(),
+            Some(name) => vec![name.to_owned()],
+            None => self
+                .plugins
+                .live_modules()
+                .into_iter()
+                .map(|m| m.name)
+                .collect(),
+        };
+        if module.is_none_or(str::is_empty) && self.keep_live_style() {
+            self.toast("success", "Kept the look", "It is in your config.mr now.");
+        }
+        for name in names {
+            if self.live.keeping.values().any(|live| *live == name) {
+                continue;
+            }
+            if let Err(e) = self.install_live(&name) {
+                self.toast("warning", format!("Could not keep {}", bare(&name)), &e);
+            }
+        }
+    }
+
+    /// Writes the running version of `live` next to the person's other plugins and loads
+    /// it from there.
+    fn install_live(&mut self, live: &str) -> Result<(), String> {
+        let source = self
+            .plugins
+            .plugin(live)
+            .filter(|p| p.live().is_some())
+            .and_then(|p| p.module.as_ref())
+            .and_then(|m| m.sources.get_by_name("main"))
+            .map(|file| file.text.clone())
+            .ok_or("It is not running.")?;
+        let dir = self
+            .opts
+            .plugin_dir
+            .clone()
+            .ok_or("This window has no plugins directory.")?;
+        let name = self.free_plugin_name(bare(live))?;
+        let path = dir.join(format!("{name}.mr"));
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let mut file =
+            fs::File::create_new(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Err(e) = file
+            .write_all(source.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            let _ = fs::remove_file(&path);
+            return Err(e.to_string());
+        }
+        drop(file);
+        let job = match self.plugins.load_job(&name, &path) {
+            Ok(job) => job,
+            Err(e) => {
+                let _ = fs::remove_file(&path);
+                return Err(e);
+            }
+        };
+        self.live.keeping.insert(name.clone(), live.to_owned());
+        self.queue_load(&name, job);
+        Ok(())
+    }
+
+    /// `name`, or the first of `name_2`, `name_3`, ... nobody uses. A name that was used
+    /// before would inherit its permissions.
+    fn free_plugin_name(&self, name: &str) -> Result<String, String> {
+        let dir = self.opts.plugin_dir.clone().unwrap_or_default();
+        let taken = |name: &str| {
+            matches!(name, "config" | "editor" | "theme" | "inspector")
+                || self.plugins.is_reserved_builtin(name)
+                || self.plugins.lockfile().get(name).is_some()
+                || self.plugins.plugin(name).is_some()
+                || dir.join(name).symlink_metadata().is_ok()
+                || dir.join(format!("{name}.mr")).symlink_metadata().is_ok()
+        };
+        std::iter::once(name.to_owned())
+            .chain((2..100).map(|n| format!("{name}_{n}")))
+            .find(|name| !taken(name))
+            .ok_or_else(|| format!("There are already many plugins named {name}."))
+    }
+
+    /// The installed copy is loaded: it runs now, or waits in the usual prompt.
+    pub(super) fn kept_file_loaded(&mut self, name: &str) {
+        self.studio_changed();
+        match self.plugins.plugin(name).map(|p| p.status.clone()) {
+            Some(PluginStatus::Active) => self.finish_keep(name),
+            Some(PluginStatus::PendingApproval(_)) => self.next_prompt(),
+            _ => self.keep_failed(name, "It did not load."),
+        }
+    }
+
+    pub(super) fn keep_failed(&mut self, name: &str, why: &str) {
+        if self.live.keeping.remove(name).is_none() {
+            return;
+        }
+        self.remove_kept_file(name);
+        self.plugins.unload(name);
+        self.toast("warning", format!("Could not keep {name}"), why);
+    }
+
+    /// Removes the file [`Self::install_live`] wrote.
+    fn remove_kept_file(&self, name: &str) {
+        if let Some(dir) = &self.opts.plugin_dir {
+            let _ = fs::remove_file(dir.join(format!("{name}.mr")));
+        }
+    }
+
+    /// The person answered the prompt for `name`. Finishes keeping it, or forgets the copy.
+    pub(crate) fn kept_decided(&mut self, name: &str) {
+        if !self.live.keeping.contains_key(name) {
+            return;
+        }
+        if self.plugins.plugin(name).is_some_and(|p| p.is_runnable()) {
+            self.finish_keep(name);
+        } else {
+            self.live.keeping.remove(name);
+            self.plugins.unload(name);
+            self.remove_kept_file(name);
+        }
+    }
+
+    /// The installed copy may run. It takes the live module's place and what it had saved.
+    fn finish_keep(&mut self, name: &str) {
+        let Some(live) = self.live.keeping.remove(name) else {
+            return;
+        };
+        let place = self.place_of(&live);
+        let saved = self.live.storage(&live);
+        let writes = saved
+            .iter()
+            .map(|(key, value)| zeile_plugin_host::QueuedWrite::StorageSet {
+                key: key.clone(),
+                value: value.clone(),
+            })
+            .collect::<Vec<_>>();
+        self.commit_plugin_storage(name, writes);
+
+        let mut next = self.config.config().clone();
+        next.plugins.push(name.to_owned());
+        let mut entry = format!("Add \"{name}\" to plugins");
+        if let Some(side) = side_of(&place) {
+            next.layout.panels.insert(name.to_owned(), side);
+            let _ = write!(entry, " and \"{name}\": {side:?} to layout.panels");
+        } else if let LivePlace::Replace(surface) = &place {
+            next.replacements.insert(surface.clone(), name.to_owned());
+            let _ = write!(entry, " and \"{surface}\": \"{name}\" to replacements");
+        }
+        if self.config.path().is_some() && !self.can_update_generated_config() {
+            // The live one keeps its place until the restart; the file is theirs to edit.
+            self.toast(
+                "info",
+                format!("Installed {name}"),
+                &format!("{entry} in config.mr to load it at startup."),
+            );
+            return;
+        }
+        if !self.commit_config(&next) {
+            return;
+        }
+        if self.plugins.remove_live(None, &live).is_ok() {
+            self.live.changes.retain(|c| c.module != live);
+            self.live_module_gone(&live);
+            self.sweep_sessions();
+        }
+        self.refresh_plugin_now(name);
+        self.arrange_live_modules();
+        self.status(Severity::Info, format!("Kept {name}. It loads at startup."));
+        self.live.changed();
+    }
+}

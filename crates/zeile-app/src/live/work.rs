@@ -1,0 +1,584 @@
+//! Compiling and starting modules off the UI thread, one change per module at a time.
+//!
+//! Live changes and plugin files take the same way: the UI thread pins a snapshot and makes
+//! a job, the worker compiles, tests, starts and renders it, and the UI thread swaps the
+//! result in. A job is made when its turn comes, not when it is asked for, so a change
+//! written against an old generation is recognised.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use zeile_core::Severity;
+use zeile_plugin_host::{
+    EvalJob, LiveCommit, PrepareError, PrepareJob, Prepared, ReloadCommit, ReloadOutcome,
+    eval_live, prepare,
+};
+use zeile_protocol::live::{LiveAnswer, LiveError, LiveErrorCode, LivePlace, live_plugin_name};
+use zeile_ui_rune::UiWaker;
+
+use super::{Caller, Committed, PERSON};
+use crate::controller::Controller;
+use crate::plugins::PartStates;
+
+/// Rounds a change gets when the module's state or files move while it is prepared. Only
+/// the first one compiles.
+const MAX_ROUNDS: usize = 8;
+/// Matches the interpreter's need for deep recursion; see `zeile_plugin_host::prepare`.
+const WORKER_STACK: usize = 8 * 1024 * 1024;
+
+enum Job {
+    Prepare(Box<PrepareJob>),
+    Eval(Box<EvalJob>),
+}
+
+enum Done {
+    Prepared(Result<Box<Prepared>, Box<PrepareError>>),
+    Evaluated(Result<String, LiveError>),
+    /// The toolchain panicked. It never should, and it must not take the editor along.
+    Panicked,
+}
+
+struct Worker {
+    jobs: Sender<(u64, Job)>,
+    done: Receiver<(u64, Done)>,
+}
+
+impl Worker {
+    fn start(waker: Arc<Mutex<Option<UiWaker>>>) -> std::io::Result<Self> {
+        let (jobs, next) = channel::<(u64, Job)>();
+        let (out, done) = channel();
+        std::thread::Builder::new()
+            .name("zeile-live".into())
+            .stack_size(WORKER_STACK)
+            .spawn(move || {
+                while let Ok((ticket, job)) = next.recv() {
+                    let work = std::panic::AssertUnwindSafe(|| match job {
+                        Job::Prepare(job) => Done::Prepared(prepare(*job).map(Box::new)),
+                        Job::Eval(job) => Done::Evaluated(eval_live(&job)),
+                    });
+                    let done = std::panic::catch_unwind(work).unwrap_or(Done::Panicked);
+                    if out.send((ticket, done)).is_err() {
+                        break;
+                    }
+                    if let Some(wake) = waker.lock().ok().and_then(|w| w.clone()) {
+                        wake();
+                    }
+                }
+            })?;
+        Ok(Self { jobs, done })
+    }
+}
+
+/// One change waiting for its turn.
+pub(super) enum Task {
+    Put(Box<Put>),
+    /// Start the version the person just approved, which reaches these externs.
+    Start(BTreeSet<String>),
+    /// Read a plugin's file again.
+    Reload(u64),
+    /// Load a file the editor just installed.
+    Load(Box<PrepareJob>),
+}
+
+pub(super) struct Put {
+    pub(super) caller: Caller,
+    pub(super) session: String,
+    pub(super) source: String,
+    pub(super) base: Option<u64>,
+    pub(super) place: Option<LivePlace>,
+    pub(super) reset: bool,
+    pub(super) dry_run: bool,
+    pub(super) note: String,
+}
+
+struct Running {
+    /// The plugin the change is for.
+    name: String,
+    task: Task,
+    rounds: usize,
+    /// What the job's snapshot showed, to tell whether its view is still the current one.
+    seen: PartStates,
+    /// Time this change has cost the UI thread so far.
+    ui_time: Duration,
+}
+
+/// Files being reloaded together, reported together.
+#[derive(Default)]
+struct Batch {
+    left: usize,
+    swapped: usize,
+    errors: Vec<String>,
+}
+
+/// Whose question an evaluation answers.
+enum Asked {
+    Client(Caller),
+    Person(String),
+}
+
+#[derive(Default)]
+pub(crate) struct Work {
+    worker: Option<Worker>,
+    last_ticket: u64,
+    waiting: BTreeMap<String, VecDeque<Task>>,
+    running: BTreeMap<u64, Running>,
+    evals: BTreeMap<u64, Asked>,
+    batches: BTreeMap<u64, Batch>,
+    /// Finish reloads before returning, for runs without a window to come back to: tests
+    /// and headless commands.
+    pub(crate) reload_in_place: bool,
+}
+
+impl Work {
+    fn ticket(&mut self) -> u64 {
+        self.last_ticket += 1;
+        self.last_ticket
+    }
+
+    /// Whether `session` has a change under way.
+    pub(super) fn busy(&self, session: &str) -> bool {
+        let of_session = |task: &Task| matches!(task, Task::Put(put) if put.session == session);
+        self.running.values().any(|r| of_session(&r.task))
+            || self.waiting.values().flatten().any(of_session)
+    }
+
+    /// Forget what waits for a client that is gone. What already runs is dropped when it
+    /// is done, because nobody is left to answer.
+    pub(super) fn forget_caller(&mut self, gone: impl Fn(&Caller) -> bool) {
+        for tasks in self.waiting.values_mut() {
+            tasks.retain(|task| !matches!(task, Task::Put(put) if gone(&put.caller)));
+        }
+    }
+}
+
+fn error(code: LiveErrorCode, message: impl Into<String>) -> LiveError {
+    LiveError::new(code, message)
+}
+
+impl Controller {
+    fn submit(&mut self, ticket: u64, job: Job) -> Result<(), String> {
+        if self.live.work.worker.is_none() {
+            let worker = Worker::start(self.waker.clone())
+                .map_err(|e| format!("could not start the live worker: {e}"))?;
+            self.live.work.worker = Some(worker);
+        }
+        let worker = self.live.work.worker.as_ref().ok_or("no live worker")?;
+        worker.jobs.send((ticket, job)).map_err(|_| {
+            self.live.work.worker = None;
+            "the live worker stopped".to_owned()
+        })
+    }
+
+    pub(super) fn queue_put(&mut self, name: &str, put: Put) {
+        let Some(name) = live_plugin_name(name) else {
+            let answer = error(
+                LiveErrorCode::Invalid,
+                "Module names use lowercase letters, digits and `_`, at most 40 of them.",
+            );
+            self.answer(put.caller, Err(answer));
+            return;
+        };
+        self.queue(name, Task::Put(Box::new(put)));
+    }
+
+    /// Starts the live change of `name` the person approved. `reaches` is what they saw.
+    pub(crate) fn start_approved_live(&mut self, name: &str, reaches: BTreeSet<String>) {
+        self.queue(name.to_owned(), Task::Start(reaches));
+    }
+
+    pub(super) fn queue_load(&mut self, name: &str, job: PrepareJob) {
+        self.queue(name.to_owned(), Task::Load(Box::new(job)));
+    }
+
+    fn queue(&mut self, name: String, task: Task) {
+        self.live
+            .work
+            .waiting
+            .entry(name.clone())
+            .or_default()
+            .push_back(task);
+        self.start_next(&name);
+    }
+
+    /// Reads the files of `names` again on the worker. The status says how it went once
+    /// all of them are done.
+    pub(crate) fn reload_plugins_named(&mut self, names: Vec<String>) {
+        let ticket = self.live.work.ticket();
+        let names: Vec<String> = names
+            .into_iter()
+            .filter(|name| self.plugins.reload_job(name).is_some())
+            .collect();
+        let batch = Batch {
+            left: names.len(),
+            ..Batch::default()
+        };
+        self.live.work.batches.insert(ticket, batch);
+        if names.is_empty() {
+            self.finish_batch(ticket);
+        }
+        for name in names {
+            self.queue(name, Task::Reload(ticket));
+        }
+        if self.live.work.reload_in_place {
+            self.finish_reloads();
+        }
+    }
+
+    /// Waits until no reload is under way.
+    pub(crate) fn finish_reloads(&mut self) {
+        while !self.live.work.batches.is_empty() {
+            let Some(worker) = &self.live.work.worker else {
+                return;
+            };
+            let Ok((ticket, done)) = worker.done.recv() else {
+                return;
+            };
+            self.finish(ticket, done);
+        }
+    }
+
+    fn reload_done(&mut self, batch: u64, result: Result<ReloadOutcome, String>) {
+        let Some(b) = self.live.work.batches.get_mut(&batch) else {
+            return;
+        };
+        b.left = b.left.saturating_sub(1);
+        match result {
+            Ok(ReloadOutcome::Swapped { .. }) => b.swapped += 1,
+            Ok(_) => {}
+            Err(e) => b.errors.push(e),
+        }
+        if b.left == 0 {
+            self.finish_batch(batch);
+        }
+    }
+
+    fn finish_batch(&mut self, batch: u64) {
+        let Some(batch) = self.live.work.batches.remove(&batch) else {
+            return;
+        };
+        self.next_prompt();
+        // A verdict about a run of the previous generation is stale now.
+        self.inspector.verify = None;
+        self.refresh_open_plugins();
+        if batch.errors.is_empty() {
+            self.status(
+                Severity::Info,
+                format!("plugins reloaded ({} changed)", batch.swapped),
+            );
+        } else {
+            self.status(Severity::Error, batch.errors.join("; "));
+        }
+    }
+
+    /// Hands the next change of `name` to the worker unless one is under way.
+    fn start_next(&mut self, name: &str) {
+        while !self.live.work.running.values().any(|r| r.name == name) {
+            let Some(tasks) = self.live.work.waiting.get_mut(name) else {
+                return;
+            };
+            let Some(task) = tasks.pop_front() else {
+                self.live.work.waiting.remove(name);
+                return;
+            };
+            self.start(name.to_owned(), task);
+        }
+    }
+
+    fn start(&mut self, name: String, mut task: Task) {
+        let begun = Instant::now();
+        let mut seen = PartStates::default();
+        let job = match &mut task {
+            Task::Put(put) => {
+                let (snapshot, parts) = self.live_snapshot(&name, &put.source, &BTreeSet::new());
+                seen = parts;
+                let scope = self.live.sessions.scope(&put.session);
+                self.plugins.live_job(
+                    &put.session,
+                    &name,
+                    std::mem::take(&mut put.source),
+                    put.base,
+                    put.reset,
+                    scope,
+                    snapshot,
+                )
+            }
+            Task::Start(reaches) => {
+                let (snapshot, parts) = self.live_snapshot(&name, "", reaches);
+                seen = parts;
+                // Nothing waits any more when it was undone or replaced meanwhile.
+                let Some(job) = self.plugins.live_start_job(&name, snapshot) else {
+                    return;
+                };
+                Ok(job)
+            }
+            Task::Reload(batch) => {
+                let Some(job) = self.plugins.reload_job(&name) else {
+                    let batch = *batch;
+                    self.reload_done(batch, Ok(ReloadOutcome::Unchanged));
+                    return;
+                };
+                if self.plugin_visible(&name) {
+                    let (snapshot, parts) = self.pinned_snapshot(&name);
+                    seen = parts;
+                    Ok(job.with_snapshot(snapshot))
+                } else {
+                    Ok(job)
+                }
+            }
+            Task::Load(job) => Ok((**job).clone()),
+        };
+        let run = Running {
+            name,
+            task,
+            rounds: 1,
+            seen,
+            ui_time: begun.elapsed(),
+        };
+        match job {
+            Ok(job) => self.run(run, job),
+            Err(e) => self.failed(run, e),
+        }
+    }
+
+    fn run(&mut self, run: Running, job: PrepareJob) {
+        let ticket = self.live.work.ticket();
+        match self.submit(ticket, Job::Prepare(Box::new(job))) {
+            Ok(()) => {
+                self.live.work.running.insert(ticket, run);
+            }
+            Err(e) => self.failed(run, error(LiveErrorCode::Runtime, e)),
+        }
+    }
+
+    pub(super) fn evaluate_for(&mut self, caller: Caller, job: EvalJob) {
+        self.evaluate(Asked::Client(caller), job);
+    }
+
+    pub(super) fn evaluate_for_person(&mut self, expression: String, job: EvalJob) {
+        self.evaluate(Asked::Person(expression), job);
+    }
+
+    fn evaluate(&mut self, asked: Asked, job: EvalJob) {
+        let ticket = self.live.work.ticket();
+        match self.submit(ticket, Job::Eval(Box::new(job))) {
+            Ok(()) => {
+                self.live.work.evals.insert(ticket, asked);
+            }
+            Err(e) => self.evaluated(asked, Err(error(LiveErrorCode::Runtime, e))),
+        }
+    }
+
+    fn evaluated(&mut self, asked: Asked, result: Result<String, LiveError>) {
+        match asked {
+            Asked::Client(caller) => {
+                self.answer(caller, result.map(|text| LiveAnswer::Text { text }));
+            }
+            Asked::Person(expression) => {
+                self.live
+                    .show_eval(&expression, result.map_err(|e| e.message));
+            }
+        }
+    }
+
+    /// Takes in what the worker finished.
+    pub(super) fn finish_work(&mut self) {
+        while let Some((ticket, done)) = self
+            .live
+            .work
+            .worker
+            .as_ref()
+            .and_then(|worker| worker.done.try_recv().ok())
+        {
+            self.finish(ticket, done);
+        }
+    }
+
+    fn finish(&mut self, ticket: u64, done: Done) {
+        if let Some(asked) = self.live.work.evals.remove(&ticket) {
+            let result = match done {
+                Done::Evaluated(result) => result,
+                _ => Err(error(LiveErrorCode::Runtime, "The evaluation stopped.")),
+            };
+            self.evaluated(asked, result);
+            return;
+        }
+        let Some(run) = self.live.work.running.remove(&ticket) else {
+            return;
+        };
+        let name = run.name.clone();
+        match done {
+            Done::Prepared(Ok(prepared)) => self.commit(run, *prepared),
+            Done::Prepared(Err(e)) => {
+                let e = self.plugins.prepare_failed(e);
+                self.failed(run, e);
+            }
+            _ => self.failed(
+                run,
+                error(LiveErrorCode::Runtime, "Preparing the module stopped."),
+            ),
+        }
+        self.start_next(&name);
+    }
+
+    fn failed(&mut self, run: Running, e: LiveError) {
+        let name = run.name;
+        match run.task {
+            Task::Put(put) => {
+                self.live
+                    .sessions
+                    .acted(&put.session, format!("could not change {}", bare(&name)));
+                self.answer(put.caller, Err(e));
+            }
+            // The module's health has the reason, and its rollback is shown from there.
+            Task::Start(_) => {}
+            Task::Reload(batch) => {
+                self.reload_done(batch, Err(format!("{name}: {}", e.message)));
+            }
+            Task::Load(_) => self.keep_failed(&name, &e.message),
+        }
+        self.live.changed();
+    }
+
+    fn commit(&mut self, mut run: Running, prepared: Prepared) {
+        let begun = Instant::now();
+        let name = run.name.clone();
+        let (place, note, caller) = match &run.task {
+            Task::Reload(_) | Task::Load(_) => return self.commit_file(run, prepared),
+            Task::Put(put) => {
+                if !self.live.sessions.connected(put.caller.conn) {
+                    // The client vanished, so nobody asked for this any more.
+                    return;
+                }
+                if self.live.paused {
+                    let e = super::paused_error();
+                    return self.failed(run, e);
+                }
+                if put.dry_run {
+                    let mut report = prepared.dry_run_report();
+                    report.place = put.place.clone().unwrap_or_else(|| self.place_of(&name));
+                    let view = prepared.view().cloned();
+                    report.diagnostics.extend(self.place_advice(
+                        &name,
+                        &report.place,
+                        view.as_ref(),
+                    ));
+                    let caller = put.caller;
+                    self.live
+                        .sessions
+                        .acted(&put.session, format!("checked {}", bare(&name)));
+                    self.answer(caller, Ok(LiveAnswer::Module(Box::new(report))));
+                    return;
+                }
+                (put.place.clone(), put.note.clone(), Some(put.caller))
+            }
+            Task::Start(_) => {
+                if self.live.paused {
+                    // It still waits; resuming starts it.
+                    self.live.held.push((name, run.task));
+                    return;
+                }
+                (None, String::new(), None)
+            }
+        };
+        let before = self.plugins.live_source(&name).map(|(n, _)| n);
+        let was = before.map(|_| self.place_of(&name));
+        match self.plugins.commit_live(prepared, place, note.clone()) {
+            Ok(LiveCommit::Done(mut module)) => {
+                let change = Committed {
+                    new: before != Some(module.generation) || caller.is_none(),
+                    caller,
+                    note,
+                    place: was,
+                };
+                // What the person could have felt: every step on this thread.
+                module.timing.swap_us =
+                    u64::try_from((run.ui_time + begun.elapsed()).as_micros()).unwrap_or(u64::MAX);
+                self.live_committed(&name, module, change, &run.seen);
+            }
+            Ok(LiveCommit::Again(job)) if run.rounds < MAX_ROUNDS => {
+                run.rounds += 1;
+                let reaches = match &run.task {
+                    Task::Start(reaches) => reaches.clone(),
+                    _ => BTreeSet::new(),
+                };
+                let (snapshot, seen) = self.live_snapshot(&name, "", &reaches);
+                run.seen = seen;
+                run.ui_time += begun.elapsed();
+                self.run(run, job.with_snapshot(snapshot));
+            }
+            Ok(LiveCommit::Again(_)) => {
+                let e = LiveError {
+                    current: before,
+                    ..error(
+                        LiveErrorCode::Stale,
+                        format!(
+                            "`{name}` kept changing while your change was prepared. Send it again."
+                        ),
+                    )
+                };
+                self.failed(run, e);
+            }
+            Err(e) => self.failed(run, e),
+        }
+    }
+
+    fn commit_file(&mut self, mut run: Running, prepared: Prepared) {
+        let name = run.name.clone();
+        match self.plugins.commit_reload(prepared) {
+            Ok(ReloadCommit::Done(outcome)) => {
+                if matches!(outcome, ReloadOutcome::Swapped { .. }) {
+                    self.show_prepared_view(&name, &run.seen);
+                }
+                match run.task {
+                    Task::Reload(batch) => self.reload_done(batch, Ok(outcome)),
+                    _ => self.kept_file_loaded(&name),
+                }
+            }
+            Ok(ReloadCommit::Again(job)) if run.rounds < MAX_ROUNDS => {
+                run.rounds += 1;
+                run.seen = PartStates::default();
+                self.run(run, *job);
+            }
+            Ok(ReloadCommit::Again(_)) => self.failed(
+                run,
+                error(
+                    LiveErrorCode::Runtime,
+                    "the plugin's files keep changing; reload it again",
+                ),
+            ),
+            Err(e) => self.failed(run, error(LiveErrorCode::Runtime, e)),
+        }
+    }
+
+    /// Continues what a pause held back.
+    pub(super) fn release_held(&mut self) {
+        for (name, task) in std::mem::take(&mut self.live.held) {
+            self.queue(name, task);
+        }
+    }
+
+    /// The person's own expression, against what an interface session may read.
+    pub(super) fn evaluate_line(&mut self, expression: String) {
+        let (snapshot, _) = self.live_snapshot("", &expression, &BTreeSet::new());
+        self.live.start_eval(&expression);
+        let job = self.plugins.eval_job(
+            PERSON,
+            zeile_protocol::live::LiveScope::Interface,
+            None,
+            &expression,
+            snapshot,
+        );
+        match job {
+            Ok(job) => self.evaluate_for_person(expression, job),
+            Err(e) => self.live.show_eval(&expression, Err(e.message)),
+        }
+    }
+}
+
+/// `live_timer` as people call it.
+pub(super) fn bare(name: &str) -> &str {
+    name.strip_prefix(zeile_protocol::live::LIVE_PREFIX)
+        .unwrap_or(name)
+}

@@ -830,6 +830,10 @@ fn an_undecided_person_is_explained_and_not_asked_twice() {
     let mut link = mcp::Editor::new(editor.env(None), None);
     link.consent_wait = Duration::from_millis(50);
     let error = link.call("Agent", "zeile_status", json!({})).unwrap_err();
+    // On a busy machine the client may give up before the editor has read its hello.
+    while editor.requests().is_empty() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let LiveRequest::Hello { code, .. } = &editor.requests()[0] else {
         panic!("no hello");
     };

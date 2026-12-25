@@ -23,10 +23,8 @@ use zeile_services::live::{
     live_runtime_dir, live_secret,
 };
 
-// The running editor answers with the guide and the search. Until it does, only the tests
-// call them.
-#[allow(dead_code)]
-pub(crate) mod guide;
+use crate::live::guide;
+
 mod mcp;
 mod prompt;
 #[cfg(all(test, unix))]

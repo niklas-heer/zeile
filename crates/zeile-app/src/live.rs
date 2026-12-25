@@ -1,0 +1,1424 @@
+//! Live sessions: a person or a coding agent changes the editor while it runs.
+//!
+//! Every client sends the same requests over the local socket ([`zeile_protocol::live`]),
+//! and this is the one place that answers them. The rules it keeps:
+//!
+//! - A session is let in once, by the person in front of the window ([`session`]). What a
+//!   module may do is decided when it is prepared, by scope and the usual prompt.
+//! - The UI thread never compiles. [`work`] prepares a change on a worker against a pinned
+//!   snapshot, and the swap here is a few assignments.
+//! - Appearance changes are laid over the person's config and never written ([`style`]).
+//! - No request can approve, answer a prompt, write a file, run an editor command or touch
+//!   what another session made. Only `LiveCmd`, which the window's own controls send, can
+//!   undo anybody's change, keep it ([`keep`]) or end a session.
+//! - A change never moves focus, the caret or the scroll position. Panels come and go; the
+//!   keyboard stays where the person left it.
+
+pub(crate) mod guide;
+mod keep;
+mod session;
+mod style;
+#[cfg(all(test, unix))]
+mod tests;
+mod work;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use zeile_core::Severity;
+use zeile_plugin_host::LiveUndo;
+use zeile_protocol::live::{
+    LiveAnswer, LiveDiagnostic, LiveError, LiveErrorCode, LiveHealth, LiveModule, LiveOutcome,
+    LivePlace, LiveReply, LiveRequest, LiveStatus, live_plugin_name,
+};
+use zeile_protocol::{PanelLayout, PluginView, REPLACEABLE_SURFACES, SidebarSide};
+use zeile_services::live::{LiveConn, LiveEvent, LiveServer};
+use zeile_ui_rune::{
+    LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView, LiveLayoutRequest,
+    LiveModuleLayout, LivePulse, LivePulseTarget, LiveUi,
+};
+
+use self::style::Before;
+use self::work::{Put, Task, bare};
+use crate::controller::Controller;
+use crate::plugin_storage::Entries;
+use crate::plugins::PartStates;
+use crate::replacements::Surface;
+
+/// The session name of the person in front of the window. No client can get it: theirs
+/// are numbered.
+pub(crate) const PERSON: &str = "you";
+/// Time one frame spends on requests before it lets the window paint.
+const CALL_BUDGET: Duration = Duration::from_millis(2);
+/// How long an answer waits to learn where its module was painted.
+const LAYOUT_WAIT: Duration = Duration::from_millis(450);
+/// A prompt that a live change raises waits for this pause in typing.
+const PROMPT_QUIET: Duration = Duration::from_millis(800);
+/// Changes listed in the timeline.
+const MAX_CHANGES: usize = 200;
+/// Outlines kept for the window to draw.
+const MAX_PULSES: usize = 8;
+/// Panels the window docks besides the sidebar.
+const MAX_DOCKS: usize = 4;
+
+/// Where an answer goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Caller {
+    conn: LiveConn,
+    id: u64,
+}
+
+/// One change in the timeline.
+struct Change {
+    id: u64,
+    session: String,
+    client: String,
+    /// The plugin name, or empty for a change of style.
+    module: String,
+    note: String,
+    generation: u64,
+    state: LiveChangeState,
+    /// For a change of style: what the session's overrides were.
+    before: Before,
+}
+
+/// What committing a change means besides the module itself.
+struct Committed {
+    /// The module did not run this version before.
+    new: bool,
+    /// Who sent it; `None` when the person's approval started it.
+    caller: Option<Caller>,
+    note: String,
+    /// Where the module was before, if it existed.
+    place: Option<LivePlace>,
+}
+
+/// An answer that is complete but for the painted rectangles.
+struct LayoutWait {
+    caller: Caller,
+    /// `None` asks about the window.
+    module: Option<Box<LiveModule>>,
+    /// The layout request it is part of.
+    request: Option<u64>,
+    until: Instant,
+}
+
+/// Live sessions, their changes, and the worker that prepares modules.
+#[derive(Default)]
+pub(crate) struct LiveState {
+    server: Option<LiveServer>,
+    /// What the window shows, once live sessions are on offer.
+    ui: Option<LiveUi>,
+    dirty: bool,
+    paused: bool,
+    pub(crate) ask_requested: bool,
+    sessions: session::Sessions,
+    pub(crate) work: work::Work,
+    /// Approved changes that wait for the end of a pause.
+    held: Vec<(String, Task)>,
+    style: style::Overlay,
+    /// Oldest first.
+    changes: Vec<Change>,
+    pulses: Vec<LivePulse>,
+    waits: Vec<LayoutWait>,
+    last_id: u64,
+    /// What live modules saved. Never on disk.
+    storage: BTreeMap<String, Arc<Entries>>,
+    /// Live modules in the order they took their place, the latest last.
+    placed: Vec<String>,
+    /// A live module shown in the sidebar for the panel it replaces, and that panel.
+    stands_in: Option<(String, String)>,
+    /// The live panel a pause took out of the sidebar.
+    paused_panel: Option<String>,
+    /// Installed copies that wait for approval, and the live module each came from.
+    keeping: BTreeMap<String, String>,
+}
+
+impl LiveState {
+    fn id(&mut self) -> u64 {
+        self.last_id += 1;
+        self.last_id
+    }
+
+    /// The window has to hear about something.
+    fn changed(&mut self) {
+        self.dirty = true;
+    }
+
+    fn pulse(&mut self, target: LivePulseTarget, client: String) {
+        let id = self.id();
+        self.pulses.push(LivePulse { id, target, client });
+        let extra = self.pulses.len().saturating_sub(MAX_PULSES);
+        self.pulses.drain(..extra);
+        self.dirty = true;
+    }
+
+    fn start_eval(&mut self, expression: &str) {
+        if let Some(ui) = &mut self.ui {
+            ui.eval = Some(LiveEvalView {
+                expression: expression.to_owned(),
+                result: None,
+            });
+        }
+        self.dirty = true;
+    }
+
+    /// Shows a result unless the person has asked something else since.
+    fn show_eval(&mut self, expression: &str, result: Result<String, String>) {
+        if let Some(eval) = self.ui.as_mut().and_then(|ui| ui.eval.as_mut())
+            && eval.expression == expression
+        {
+            eval.result = Some(result);
+        }
+        self.dirty = true;
+    }
+
+    fn record(&mut self, change: Change) {
+        self.changes.push(change);
+        let extra = self.changes.len().saturating_sub(MAX_CHANGES);
+        self.changes.drain(..extra);
+        self.dirty = true;
+    }
+
+    /// The change that made the running (or waiting) version of `module`.
+    fn latest(&mut self, module: &str) -> Option<&mut Change> {
+        self.changes.iter_mut().rev().find(|c| c.module == module)
+    }
+
+    pub(crate) fn storage(&self, module: &str) -> Arc<Entries> {
+        self.storage.get(module).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn set_storage(&mut self, module: &str, entries: Entries) {
+        self.storage.insert(module.to_owned(), Arc::new(entries));
+    }
+}
+
+fn paused_error() -> LiveError {
+    LiveError::new(
+        LiveErrorCode::Paused,
+        "The person paused live changes. Nothing can change until they resume in the Zeile \
+         window.",
+    )
+}
+
+fn warning(message: impl Into<String>) -> LiveDiagnostic {
+    LiveDiagnostic {
+        severity: "warning".into(),
+        message: message.into(),
+        ..LiveDiagnostic::default()
+    }
+}
+
+const fn side_of(place: &LivePlace) -> Option<SidebarSide> {
+    match place {
+        LivePlace::Left => Some(SidebarSide::Left),
+        LivePlace::Right => Some(SidebarSide::Right),
+        LivePlace::Top => Some(SidebarSide::Top),
+        LivePlace::Bottom => Some(SidebarSide::Bottom),
+        LivePlace::Floating => Some(SidebarSide::Floating),
+        LivePlace::Surfaces | LivePlace::Replace(_) => None,
+    }
+}
+
+/// Refuses parts of the window that decide what agents may do.
+fn check_place(place: Option<&LivePlace>) -> Result<(), LiveError> {
+    let Some(LivePlace::Replace(id)) = place else {
+        return Ok(());
+    };
+    let own = [Surface::AgentStudio.id(), Surface::AgentPanel.id()];
+    if own.contains(&id.as_str()) {
+        return Err(LiveError::new(
+            LiveErrorCode::Refused,
+            format!(
+                "`{id}` cannot be replaced: the person answers agents there. Use `right` instead."
+            ),
+        ));
+    }
+    if REPLACEABLE_SURFACES.contains(&id.as_str()) {
+        return Ok(());
+    }
+    let known: Vec<&str> = REPLACEABLE_SURFACES
+        .iter()
+        .copied()
+        .filter(|s| !own.contains(s))
+        .collect();
+    Err(LiveError::new(
+        LiveErrorCode::NotFound,
+        format!(
+            "There is no part of the window with that name. A module can replace: {}",
+            known.join(", ")
+        ),
+    ))
+}
+
+impl Controller {
+    /// Offers live sessions on a socket in `dir`. Only a window with a person in front of
+    /// it does this.
+    pub fn start_live(&mut self, dir: &Path) -> std::io::Result<()> {
+        let slot = self.waker.clone();
+        let waker = Arc::new(move || {
+            if let Some(wake) = slot.lock().ok().and_then(|w| w.clone()) {
+                wake();
+            }
+        });
+        let server = LiveServer::start(dir, &self.root, env!("CARGO_PKG_VERSION"), waker)?;
+        self.live.server = Some(server);
+        self.live.ui = Some(LiveUi::default());
+        self.live.changed();
+        Ok(())
+    }
+
+    /// The socket clients connect to, while live sessions are on offer.
+    #[cfg(test)]
+    pub(crate) fn live_socket(&self) -> Option<&Path> {
+        self.live.server.as_ref().map(LiveServer::socket)
+    }
+
+    /// Closes the socket, so no client can start anything during shutdown.
+    pub(crate) fn stop_live(&mut self) {
+        self.live.server = None;
+        self.live.ui = None;
+    }
+
+    pub(crate) const fn live_ui(&self) -> Option<&LiveUi> {
+        self.live.ui.as_ref()
+    }
+
+    /// Whether `name` belongs to a live session. Names do not tell: an installed plugin
+    /// may start with the same letters.
+    pub(crate) fn is_live(&self, name: &str) -> bool {
+        self.plugins
+            .plugin(name)
+            .is_some_and(|p| p.live().is_some())
+    }
+
+    /// Whether a pause holds plugin `name` back.
+    pub(crate) fn live_held(&self, name: &str) -> bool {
+        self.live.paused && self.is_live(name)
+    }
+
+    /// Tells the person who opens `name` that a pause holds it back.
+    pub(crate) fn say_live_held(&mut self, name: &str) -> bool {
+        let held = self.live_held(name);
+        if held {
+            self.status(
+                Severity::Info,
+                format!("{name} is paused. Resume live changes to open it."),
+            );
+        }
+        held
+    }
+
+    // ----- the loop --------------------------------------------------------------------
+
+    pub(crate) fn poll_live(&mut self) {
+        self.finish_work();
+        if self.live.ui.is_none() {
+            return;
+        }
+        self.receive_live_events();
+        self.settle_live_style();
+        self.retry_failing_modules();
+        self.show_rollbacks();
+        self.review_live_prompt();
+        self.expire_layout_waits(Instant::now());
+        self.request_layout();
+        self.publish_live();
+    }
+
+    /// When [`Self::poll_live`] has something to do without anybody calling.
+    pub(crate) fn next_live_tick(&self) -> Option<Instant> {
+        self.live.ui.as_ref()?;
+        let layout = self.live.waits.iter().map(|w| w.until);
+        let retry = self
+            .plugins
+            .active_plugins()
+            .filter(|p| p.live().is_some())
+            .filter_map(|p| self.view_retry_at(&p.name));
+        let prompt = (self.prompt.is_none() && self.live_prompt_waits())
+            .then(|| self.studio.last_input.map(|at| at + PROMPT_QUIET))
+            .flatten();
+        layout.chain(retry).chain(prompt).min()
+    }
+
+    fn receive_live_events(&mut self) {
+        let begun = Instant::now();
+        while let Some(event) = self.live.server.as_ref().and_then(LiveServer::try_recv) {
+            match event {
+                LiveEvent::Call(call) => {
+                    let caller = Caller {
+                        conn: call.conn,
+                        id: call.id,
+                    };
+                    self.live_call(caller, call.request);
+                }
+                LiveEvent::Closed(conn) => self.live_closed(conn),
+            }
+            if begun.elapsed() > CALL_BUDGET {
+                // The rest can wait for the next frame, which must come.
+                if let Some(wake) = self.waker.lock().ok().and_then(|w| w.clone()) {
+                    wake();
+                }
+                return;
+            }
+        }
+    }
+
+    fn live_closed(&mut self, conn: LiveConn) {
+        self.live.sessions.hung_up(conn);
+        self.live.work.forget_caller(|c| c.conn == conn);
+        self.live.waits.retain(|w| w.caller.conn != conn);
+        self.sweep_sessions();
+        self.live.changed();
+    }
+
+    fn sweep_sessions(&mut self) {
+        let owners: BTreeSet<String> = self
+            .plugins
+            .live_modules()
+            .into_iter()
+            .map(|m| m.session)
+            .collect();
+        self.live.sessions.sweep(|id| owners.contains(id));
+    }
+
+    fn answer(&self, to: Caller, result: Result<LiveAnswer, LiveError>) {
+        if let Some(server) = &self.live.server {
+            let outcome = match result {
+                Ok(answer) => LiveOutcome::Ok(answer),
+                Err(e) => LiveOutcome::Error(e),
+            };
+            server.reply(to.conn, LiveReply { id: to.id, outcome });
+        }
+    }
+
+    // ----- requests --------------------------------------------------------------------
+
+    fn live_call(&mut self, caller: Caller, request: LiveRequest) {
+        if matches!(request, LiveRequest::Hello { .. }) {
+            self.hello(caller, request);
+            return;
+        }
+        let Some(session) = self
+            .live
+            .sessions
+            .of_conn(caller.conn)
+            .map(|s| s.id.clone())
+        else {
+            let e = LiveError::new(LiveErrorCode::Denied, "This session has ended.");
+            self.answer(caller, Err(e));
+            return;
+        };
+        let changes = matches!(
+            request,
+            LiveRequest::Put { .. }
+                | LiveRequest::Style { .. }
+                | LiveRequest::Send { .. }
+                | LiveRequest::Undo { .. }
+                | LiveRequest::Remove { .. }
+        );
+        if changes && self.live.paused {
+            self.answer(caller, Err(paused_error()));
+            return;
+        }
+        self.live.changed();
+        let result = match request {
+            LiveRequest::Hello { .. } => return,
+            LiveRequest::Status => Ok(self.live_status(&session)),
+            LiveRequest::Api { query } => Ok(LiveAnswer::Text {
+                text: guide::api(&query),
+            }),
+            LiveRequest::Source { name } => self.live_source_text(&session, &name),
+            LiveRequest::Put {
+                name,
+                source,
+                base,
+                place,
+                reset,
+                dry_run,
+                note,
+            } => match check_place(place.as_ref()) {
+                Ok(()) => {
+                    let doing = if dry_run { "checking" } else { "changing" };
+                    let shown = live_plugin_name(&name).unwrap_or_default();
+                    self.live
+                        .sessions
+                        .acted(&session, format!("is {doing} {}", bare(&shown)));
+                    let put = Put {
+                        caller,
+                        session,
+                        source,
+                        base,
+                        place,
+                        reset,
+                        dry_run,
+                        note: one_line(&note),
+                    };
+                    self.queue_put(&name, put);
+                    return;
+                }
+                Err(e) => Err(e),
+            },
+            LiveRequest::Style { settings } => self
+                .change_live_style(&session, settings)
+                .map(|()| self.live_status(&session)),
+            LiveRequest::Eval { expression, module } => {
+                let name = module.as_deref().and_then(live_plugin_name);
+                let (snapshot, _) = self.live_snapshot(
+                    name.as_deref().unwrap_or_default(),
+                    &expression,
+                    &BTreeSet::new(),
+                );
+                let scope = self.live.sessions.scope(&session);
+                let job = self.plugins.eval_job(
+                    &session,
+                    scope,
+                    module.as_deref(),
+                    &expression,
+                    snapshot,
+                );
+                match job {
+                    Ok(job) => {
+                        self.evaluate_for(caller, job);
+                        return;
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            LiveRequest::Look { name: None } => {
+                self.wait_for_layout(caller, None);
+                return;
+            }
+            LiveRequest::Look { name: Some(name) } => match self.look(&session, &name) {
+                Ok(module) => {
+                    self.wait_for_layout(caller, Some(module));
+                    return;
+                }
+                Err(e) => Err(e),
+            },
+            LiveRequest::Send { name, action } => {
+                let name = live_plugin_name(&name).unwrap_or(name);
+                let snapshot = self.plugin_snapshot(&name);
+                self.plugins
+                    .send_live(&session, &name, action, &snapshot)
+                    .and_then(|effects| {
+                        self.refresh_plugin_now(&name);
+                        self.live
+                            .sessions
+                            .acted(&session, format!("tried {}", bare(&name)));
+                        let mut module = self.look(&session, &name)?;
+                        module.effects = effects;
+                        Ok(LiveAnswer::Module(module))
+                    })
+            }
+            LiveRequest::Undo { name } => {
+                let name = name.map(|n| live_plugin_name(&n).unwrap_or(n));
+                self.undo_for_session(&session, name.as_deref())
+            }
+            LiveRequest::Remove { name } => {
+                self.plugins.remove_live(Some(&session), &name).map(|name| {
+                    self.live.changes.retain(|c| c.module != name);
+                    self.live_module_gone(&name);
+                    self.arrange_live_modules();
+                    self.live
+                        .sessions
+                        .acted(&session, format!("removed {}", bare(&name)));
+                    LiveAnswer::Text {
+                        text: format!("Removed {name}."),
+                    }
+                })
+            }
+        };
+        self.answer(caller, result);
+    }
+
+    fn live_status(&self, session: &str) -> LiveAnswer {
+        let own = self.live.sessions.get(session);
+        LiveAnswer::Status(LiveStatus {
+            scope: self.live.sessions.scope(session),
+            modules: self.plugins.live_modules(),
+            style: own.map(|s| s.style.clone()).unwrap_or_default(),
+            paused: self.live.paused,
+        })
+    }
+
+    /// The person's or another session's module may hold what only they were allowed to
+    /// read, so a session sees its own.
+    fn own_module(&self, session: &str, name: &str) -> Result<String, LiveError> {
+        let missing = || {
+            LiveError::new(
+                LiveErrorCode::NotFound,
+                "There is no live module with that name.",
+            )
+        };
+        let name = live_plugin_name(name).ok_or_else(missing)?;
+        let owner = self
+            .plugins
+            .plugin(&name)
+            .and_then(|p| p.live())
+            .ok_or_else(missing)?;
+        if owner.session != session {
+            return Err(LiveError::new(
+                LiveErrorCode::Denied,
+                format!("`{name}` belongs to another session."),
+            ));
+        }
+        Ok(name)
+    }
+
+    fn live_source_text(&self, session: &str, name: &str) -> Result<LiveAnswer, LiveError> {
+        let text = match self.own_module(session, name) {
+            Ok(name) => self
+                .plugins
+                .live_source(&name)
+                .map(|(_, text)| text.to_owned())
+                .ok_or_else(|| {
+                    LiveError::new(LiveErrorCode::NotFound, format!("`{name}` has no source."))
+                })?,
+            Err(e) => zeile_protocol::builtin_plugin_source(name).ok_or(e)?.into(),
+        };
+        Ok(LiveAnswer::Text { text })
+    }
+
+    fn look(&self, session: &str, name: &str) -> Result<Box<LiveModule>, LiveError> {
+        let name = self.own_module(session, name)?;
+        let plugin = self.plugins.plugin(&name);
+        let mut module = self
+            .plugins
+            .live_module(&name)
+            .ok_or_else(|| LiveError::new(LiveErrorCode::NotFound, format!("`{name}` is gone.")))?;
+        if let Some(e) = plugin.and_then(|p| p.last_error.clone()) {
+            module.diagnostics.push(LiveDiagnostic {
+                severity: "error".into(),
+                message: format!("Its last run failed: {e}"),
+                ..LiveDiagnostic::default()
+            });
+        }
+        let view = plugin.and_then(|p| p.view.as_ref());
+        module
+            .diagnostics
+            .extend(self.place_advice(&name, &module.place, view));
+        Ok(Box::new(module))
+    }
+
+    // ----- changes ---------------------------------------------------------------------
+
+    fn place_of(&self, name: &str) -> LivePlace {
+        self.plugins
+            .plugin(name)
+            .and_then(|p| p.live())
+            .map(|live| live.place.clone())
+            .unwrap_or_default()
+    }
+
+    /// Puts a committed change in front of the person: its view, its place, the timeline,
+    /// and last the answer to who sent it.
+    fn live_committed(
+        &mut self,
+        name: &str,
+        mut module: Box<LiveModule>,
+        change: Committed,
+        seen: &PartStates,
+    ) {
+        let Committed {
+            new,
+            caller,
+            note,
+            place: before,
+        } = change;
+        let begun = Instant::now();
+        let waiting = matches!(module.health, LiveHealth::NeedsApproval { .. });
+        let session = self
+            .plugins
+            .plugin(name)
+            .and_then(|p| p.live())
+            .map(|live| live.session.clone())
+            .unwrap_or_default();
+        let client = self.live.sessions.client(&session);
+        // Whatever waited before was replaced by this change or started with it.
+        let started = self
+            .live
+            .changes
+            .iter()
+            .position(|c| c.module == name && c.state == LiveChangeState::Waiting)
+            .map(|i| self.live.changes.remove(i));
+        if new {
+            let id = self.live.id();
+            let note = match started {
+                Some(old) if caller.is_none() => old.note,
+                _ => note,
+            };
+            self.live.record(Change {
+                id,
+                session: session.clone(),
+                client: client.clone(),
+                module: name.to_owned(),
+                note,
+                generation: module.generation,
+                state: if waiting {
+                    LiveChangeState::Waiting
+                } else {
+                    LiveChangeState::Applied
+                },
+                before: Before::new(),
+            });
+        }
+        self.live.sessions.acted(
+            &session,
+            if waiting {
+                format!("needs your permission for {}", bare(name))
+            } else {
+                format!("changed {}", bare(name))
+            },
+        );
+        if waiting {
+            self.live.changed();
+            if let Some(caller) = caller {
+                self.answer(caller, Ok(LiveAnswer::Module(module)));
+            }
+            return;
+        }
+        self.note_place(name, before.as_ref());
+        self.show_prepared_view(name, seen);
+        self.arrange_live_modules();
+        self.live
+            .pulse(LivePulseTarget::Module(name.to_owned()), client);
+        module.timing.swap_us += u64::try_from(begun.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let view = self.plugins.view(name);
+        let advice = self.place_advice(name, &module.place, view);
+        module.diagnostics.extend(advice);
+        if let Some(caller) = caller {
+            self.wait_for_layout(caller, Some(module));
+        }
+    }
+
+    /// Remembers that `name` took a new place last. Changing what a module draws does not
+    /// push another one aside.
+    fn note_place(&mut self, name: &str, before: Option<&LivePlace>) {
+        if before != Some(&self.place_of(name)) || !self.live.placed.iter().any(|n| n == name) {
+            self.live.placed.retain(|n| n != name);
+            self.live.placed.push(name.to_owned());
+        }
+    }
+
+    /// Why a module that works may still not be on screen, for a client that cannot look.
+    fn place_advice(
+        &self,
+        name: &str,
+        place: &LivePlace,
+        view: Option<&PluginView>,
+    ) -> Vec<LiveDiagnostic> {
+        let mut advice = Vec::new();
+        let Some(view) = view else {
+            return advice;
+        };
+        let live = self
+            .plugins
+            .plugin(name)
+            .and_then(|p| p.module.as_ref())
+            .is_none_or(|m| m.extensions.live || m.extensions.language.is_some());
+        if !view.surfaces.is_empty() && !live {
+            advice.push(warning(
+                "Its `surfaces` stay hidden: return `editor.Extensions(live: true)` from \
+                 `extensions`.",
+            ));
+        }
+        match place {
+            LivePlace::Surfaces if !view.panel.nodes.is_empty() => advice.push(warning(
+                "It draws a panel, but its place is `surfaces`, so the panel is not shown. Put \
+                 it with place `right`.",
+            )),
+            LivePlace::Replace(id) => {
+                let surface = Surface::ALL.into_iter().find(|s| s.id() == id);
+                if let Some(slot) = surface.and_then(Surface::chrome_slot) {
+                    if !view.surfaces.iter().any(|s| s.slot == slot) {
+                        advice.push(warning(format!(
+                            "It has no item in slot `{slot}`, so the built-in {id} stays."
+                        )));
+                    }
+                } else if self.sidebar_plugin.as_deref() != Some(name) {
+                    advice.push(warning(format!(
+                        "It shows the next time the person opens {id}."
+                    )));
+                }
+            }
+            place if side_of(place).is_some() => {
+                let known = self.plugins.plugin(name).is_some();
+                if known && !self.live.paused && !self.live_docks().iter().any(|(n, _)| n == name) {
+                    advice.push(warning(format!(
+                        "There is no room for it: the window docks {MAX_DOCKS} panels. Remove one."
+                    )));
+                }
+            }
+            _ => {}
+        }
+        advice
+    }
+
+    /// Whether live module `name` belongs at an edge of the window.
+    pub(crate) fn live_docked(&self, name: &str) -> bool {
+        self.plugins
+            .plugin(name)
+            .filter(|p| p.is_runnable())
+            .and_then(|p| p.live())
+            .is_some_and(|live| side_of(&live.place).is_some())
+    }
+
+    pub(crate) fn live_dock_names(&self) -> Vec<String> {
+        let docked = |name: &&String| self.live_docked(name);
+        self.live.placed.iter().filter(docked).cloned().collect()
+    }
+
+    /// Live modules docked at an edge, the latest first as far as there is room. The
+    /// person's own panels always keep theirs.
+    pub(crate) fn live_docks(&self) -> Vec<(String, SidebarSide)> {
+        if self.live.paused {
+            return Vec::new();
+        }
+        let room = MAX_DOCKS.saturating_sub(self.config.config().layout.panels.len());
+        // A floating panel must never lie over a question the person has to answer.
+        let asked = self.prompt.is_some()
+            || self.quit_confirm.is_some()
+            || self.agents.open
+            || self.live.sessions.grant_prompt().is_some();
+        self.live
+            .placed
+            .iter()
+            .rev()
+            .filter_map(|name| {
+                let plugin = self.plugins.plugin(name).filter(|p| p.is_runnable())?;
+                Some((name.clone(), side_of(&plugin.live()?.place)?))
+            })
+            .take(room)
+            .filter(|(_, side)| !asked || *side != SidebarSide::Floating)
+            .collect()
+    }
+
+    /// The live module that stands in for `surface`: the one put there last.
+    pub(crate) fn live_replacement(&self, surface: Surface) -> Option<String> {
+        self.live
+            .placed
+            .iter()
+            .rev()
+            .find(|name| {
+                self.plugins
+                    .plugin(name)
+                    .filter(|p| p.is_runnable())
+                    .and_then(|p| p.live())
+                    .is_some_and(
+                        |live| matches!(&live.place, LivePlace::Replace(id) if id == surface.id()),
+                    )
+            })
+            .cloned()
+    }
+
+    /// Makes the sidebar agree with where live modules belong now. It holds one panel, so
+    /// a module that replaces an open panel is swapped in here and out again later.
+    fn arrange_live_modules(&mut self) {
+        if let Some((live, original)) = self.live.stands_in.clone() {
+            let still = Surface::for_plugin(&original)
+                .and_then(|s| self.live_replacement(s))
+                .is_some_and(|name| name == live);
+            if self.sidebar_plugin.as_deref() != Some(&live) {
+                self.live.stands_in = None;
+            } else if !still {
+                self.live.stands_in = None;
+                self.sidebar.clear();
+                self.sidebar_plugin = None;
+                if self
+                    .plugins
+                    .plugin(&original)
+                    .is_some_and(|p| p.is_runnable())
+                    && let Some(view) = self.render_view(&original)
+                {
+                    self.set_sidebar_panel(&original, &view);
+                }
+            }
+        }
+        if let Some(shown) = self.sidebar_plugin.clone() {
+            let gone = match self.plugins.plugin(&shown) {
+                Some(p) => p.live().is_some() && !p.is_runnable(),
+                None => shown != crate::inspector::INSPECTOR,
+            };
+            if gone {
+                self.sidebar.clear();
+                self.sidebar_plugin = None;
+            } else if let Some(live) =
+                Surface::for_plugin(&shown).and_then(|s| self.live_replacement(s))
+                && let Some(view) = self.plugins.view(&live).cloned()
+                // A page would take the keyboard, and a picker opens on request only.
+                && view.panel.panel_layout() != PanelLayout::Canvas
+                && view.panel.layout != "picker"
+            {
+                self.set_sidebar_panel(&live, &view);
+                self.live.stands_in = Some((live, shown));
+            }
+        }
+        self.publish_surfaces();
+        self.live.changed();
+        self.bump();
+    }
+
+    /// Cleans up after a module that no longer exists.
+    fn live_module_gone(&mut self, name: &str) {
+        self.live.storage.remove(name);
+        self.live.placed.retain(|n| n != name);
+        self.live.keeping.retain(|_, live| live != name);
+        if self.live.paused_panel.as_deref() == Some(name) {
+            self.live.paused_panel = None;
+        }
+        self.view_gates.remove(name);
+        self.retire_prompt_of(name);
+        if self.plugin_buffer(name).is_some() {
+            // Closing its pane walks the focus there; the person was somewhere else.
+            let pane = self.ws.active_pane_id();
+            let sidebar = (
+                self.sidebar_plugin.clone(),
+                std::mem::take(&mut self.sidebar),
+            );
+            self.sidebar_plugin = None;
+            self.close_plugin_views(name);
+            (self.sidebar_plugin, self.sidebar) = sidebar;
+            if self.ws.pane(pane).is_some() {
+                self.ws.focus_pane(pane);
+            }
+        }
+        self.live.changed();
+        self.bump();
+    }
+
+    // ----- failures --------------------------------------------------------------------
+
+    /// Renders a failing module again without waiting for the person to touch something
+    /// it reads, so one that keeps failing goes back within seconds.
+    fn retry_failing_modules(&mut self) {
+        let now = Instant::now();
+        let due: Vec<String> = self
+            .plugins
+            .active_plugins()
+            .filter(|p| p.live().is_some())
+            .filter(|p| self.view_retry_at(&p.name).is_some_and(|at| at <= now))
+            .map(|p| p.name.clone())
+            .collect();
+        for name in due {
+            self.refresh_plugin_now(&name);
+        }
+    }
+
+    /// Tells the person about modules Zeile took back on its own. Their session finds the
+    /// reason in the module's health.
+    fn show_rollbacks(&mut self) {
+        for name in self.plugins.take_live_rollbacks() {
+            let Some(LiveHealth::RolledBack { reason, restored }) =
+                self.plugins.plugin(&name).map(|p| p.live_health())
+            else {
+                continue;
+            };
+            let mut client = String::new();
+            if let Some(change) = self.live.latest(&name) {
+                change.state = LiveChangeState::RolledBack(reason.clone());
+                client.clone_from(&change.client);
+            }
+            self.view_gates.remove(&name);
+            let detail = match restored {
+                Some(_) => "The change kept failing, so Zeile went back to the one before.",
+                None => "It kept failing, so Zeile took it down.",
+            };
+            self.toast("warning", format!("Took back {}", bare(&name)), detail);
+            if restored.is_some() {
+                self.refresh_plugin_now(&name);
+                self.live.pulse(LivePulseTarget::Module(name), client);
+            }
+            self.arrange_live_modules();
+        }
+    }
+
+    // ----- undo, pause, keep -----------------------------------------------------------
+
+    /// Takes back the latest change of a session, or of one of its modules.
+    fn undo_for_session(
+        &mut self,
+        session: &str,
+        name: Option<&str>,
+    ) -> Result<LiveAnswer, LiveError> {
+        if let Some(name) = name {
+            self.own_module(session, name)?;
+        }
+        let found = self.live.changes.iter().rposition(|c| {
+            c.session == session
+                && name.is_none_or(|n| c.module == n)
+                && !matches!(c.state, LiveChangeState::RolledBack(_))
+        });
+        let Some(i) = found else {
+            return Err(LiveError::new(
+                LiveErrorCode::NotFound,
+                "There is no live change left to undo.",
+            ));
+        };
+        let module = self.live.changes[i].module.clone();
+        self.undo_change(i, Some(session))?;
+        self.live.sessions.acted(session, "undid a change".into());
+        if module.is_empty() {
+            return Ok(self.live_status(session));
+        }
+        match self.look(session, &module) {
+            Ok(module) => Ok(LiveAnswer::Module(module)),
+            Err(_) => Ok(LiveAnswer::Text {
+                text: format!("Removed {module}: that was its first change."),
+            }),
+        }
+    }
+
+    /// Takes back change `i`, the latest of its module.
+    fn undo_change(&mut self, i: usize, session: Option<&str>) -> Result<(), LiveError> {
+        let change = &self.live.changes[i];
+        let (name, client) = (change.module.clone(), change.client.clone());
+        if name.is_empty() {
+            let change = self.live.changes.remove(i);
+            self.restore_live_style(&change.session, change.before);
+            self.live.pulse(LivePulseTarget::Window, client);
+            return Ok(());
+        }
+        let before = self.place_of(&name);
+        let undone = self.plugins.undo_live(session, Some(&name))?;
+        self.live.changes.remove(i);
+        self.retire_prompt_of(&name);
+        match undone {
+            LiveUndo::Restored { .. } => {
+                self.view_gates.remove(&name);
+                self.note_place(&name, Some(&before));
+                if self.plugins.plugin(&name).is_some_and(|p| p.is_runnable()) {
+                    self.refresh_plugin_now(&name);
+                }
+                self.live.pulse(LivePulseTarget::Module(name), client);
+            }
+            LiveUndo::Removed { .. } => {
+                self.live.changes.retain(|c| c.module != name);
+                self.live_module_gone(&name);
+            }
+        }
+        self.arrange_live_modules();
+        self.sweep_sessions();
+        Ok(())
+    }
+
+    /// The person takes back the latest change, or every change after `to`.
+    fn undo_live_changes(&mut self, to: Option<u64>) {
+        let mut undone = 0;
+        while let Some(i) = self.live.changes.len().checked_sub(1) {
+            let change = &self.live.changes[i];
+            if to.is_some_and(|to| change.id <= to) || (to.is_none() && undone > 0) {
+                break;
+            }
+            if matches!(change.state, LiveChangeState::RolledBack(_)) {
+                // Zeile undid this one. A module it took down goes with it.
+                let name = self.live.changes.remove(i).module;
+                let down = self
+                    .plugins
+                    .plugin(&name)
+                    .is_some_and(|p| p.live().is_some() && p.module.is_none());
+                if down && self.plugins.remove_live(None, &name).is_ok() {
+                    self.live.changes.retain(|c| c.module != name);
+                    self.live_module_gone(&name);
+                    self.arrange_live_modules();
+                    undone += 1;
+                }
+                continue;
+            }
+            if let Err(e) = self.undo_change(i, None) {
+                self.status(Severity::Warning, format!("Could not undo: {}", e.message));
+                break;
+            }
+            undone += 1;
+        }
+        self.live.changed();
+    }
+
+    /// The way out: everything live stops and leaves the window, and nothing can change
+    /// until the person resumes. What the modules knew is kept.
+    fn pause_live(&mut self) {
+        if self.live.paused {
+            return;
+        }
+        self.live.paused = true;
+        self.live.paused_panel = self
+            .sidebar_plugin
+            .clone()
+            .filter(|name| self.is_live(name) && self.live.stands_in.is_none());
+        self.plugins.suspend_live(true);
+        self.expire_input_filter();
+        self.drop_stale_layer();
+        // A picker may have come from a live module, and a way out leaves nothing open.
+        self.close_overlay();
+        if let Some(name) = self.prompt.as_ref().map(|p| p.ui.plugin.clone())
+            && self.is_live(&name)
+        {
+            self.prompt = None;
+            self.next_prompt();
+        }
+        let buffers: Vec<_> = self
+            .plugin_buffers
+            .iter()
+            .filter(|(name, _)| self.is_live(name))
+            .map(|(_, id)| *id)
+            .collect();
+        for id in buffers {
+            self.ws.update_generated(id, Vec::new());
+        }
+        self.apply_live_style();
+        self.arrange_live_modules();
+        self.status(Severity::Info, "Live changes paused");
+    }
+
+    fn resume_live(&mut self) {
+        if !self.live.paused {
+            return;
+        }
+        self.live.paused = false;
+        self.plugins.suspend_live(false);
+        self.apply_live_style();
+        if let Some(name) = self.live.paused_panel.take()
+            && self.sidebar_plugin.is_none()
+            && let Some(view) = self.plugins.view(&name).cloned()
+        {
+            self.set_sidebar_panel(&name, &view);
+        }
+        self.arrange_live_modules();
+        // The editor has moved on while they were stopped.
+        let names: Vec<String> = self
+            .plugins
+            .active_plugins()
+            .filter(|p| p.live().is_some())
+            .map(|p| p.name.clone())
+            .collect();
+        for name in names {
+            self.view_gates.remove(&name);
+            self.refresh_plugin_now(&name);
+        }
+        self.release_held();
+        self.status(Severity::Info, "Live changes are on again");
+    }
+
+    /// What the window's own controls ask for. Nothing a plugin draws can send these.
+    pub(crate) fn live_command(&mut self, cmd: LiveCmd) {
+        if self.live.ui.is_none() {
+            return;
+        }
+        match cmd {
+            LiveCmd::Ask(text) => {
+                if let Err(e) = self.ask_live_agent(text) {
+                    self.toast("warning", "Could not ask", &e);
+                }
+            }
+            LiveCmd::Eval(expression) => self.evaluate_line(expression),
+            LiveCmd::Undo { to } => self.undo_live_changes(to),
+            LiveCmd::Pause => self.pause_live(),
+            LiveCmd::Resume => self.resume_live(),
+            LiveCmd::Keep { module } => self.keep_live(module.as_deref()),
+            LiveCmd::End { session } => self.end_live(session.as_deref()),
+            LiveCmd::Grant { id, scope } => self.answer_knock(id, Some(scope)),
+            LiveCmd::Deny { id } => self.answer_knock(id, None),
+        }
+        self.publish_live();
+    }
+
+    /// `:live pause` and friends.
+    pub(crate) fn live_line(&mut self, arg: &str) {
+        if self.live.ui.is_none() {
+            self.status(Severity::Info, "Live sessions are off in this window");
+            return;
+        }
+        let (verb, rest) = arg.split_once(' ').unwrap_or((arg, ""));
+        match verb {
+            "" | "ask" if rest.trim().is_empty() => self.live.ask_requested = true,
+            "ask" => self.live_command(LiveCmd::Ask(rest.trim().to_owned())),
+            "undo" => self.live_command(LiveCmd::Undo { to: None }),
+            "pause" => self.live_command(LiveCmd::Pause),
+            "resume" => self.live_command(LiveCmd::Resume),
+            "keep" => self.live_command(LiveCmd::Keep { module: None }),
+            "end" => self.live_command(LiveCmd::End { session: None }),
+            _ => self.status(
+                Severity::Info,
+                "Usage: :live [ask TEXT|undo|pause|resume|keep|end]",
+            ),
+        }
+    }
+
+    // ----- prompts ---------------------------------------------------------------------
+
+    /// Whether the person has stopped typing long enough to be asked something.
+    fn typing_paused(&self) -> bool {
+        self.studio
+            .last_input
+            .is_none_or(|at| at.elapsed() >= PROMPT_QUIET)
+    }
+
+    fn live_prompt_waits(&self) -> bool {
+        !self.live.paused
+            && self.live.changes.iter().any(|c| {
+                c.state == LiveChangeState::Waiting
+                    && self.plugins.pending_approval(&c.module).is_some()
+            })
+    }
+
+    /// Whether the prompt for `plugin` may open now. Files the person changed themselves
+    /// ask at once; an agent's change waits until nobody is typing.
+    pub(crate) fn may_prompt_for(&self, plugin: &str) -> bool {
+        !self.is_live(plugin) || (!self.live.paused && self.typing_paused())
+    }
+
+    /// Who wants what a live module asks for, as a line of its prompt.
+    pub(crate) fn live_prompt_line(&self, plugin: &str) -> Option<String> {
+        let live = self.plugins.plugin(plugin)?.live()?;
+        Some(format!(
+            "Asked by “{}” in a live session. Your answer holds until the module is removed.",
+            self.live.sessions.client(&live.session)
+        ))
+    }
+
+    /// Takes a prompt down when what it asks about is gone or was replaced, and opens the
+    /// next one that waited for a pause in typing.
+    fn review_live_prompt(&mut self) {
+        if let Some(state) = &self.prompt
+            && self.is_live(&state.ui.plugin)
+            && self
+                .plugins
+                .pending_approval(&state.ui.plugin)
+                .is_none_or(|r| r.source_hash != state.request.source_hash)
+        {
+            self.prompt = None;
+            self.bump();
+        }
+        if self.prompt.is_none() && self.live_prompt_waits() && self.typing_paused() {
+            self.next_prompt();
+        }
+    }
+
+    fn retire_prompt_of(&mut self, name: &str) {
+        if self.prompt.as_ref().is_some_and(|p| p.ui.plugin == name)
+            && self.plugins.pending_approval(name).is_none()
+        {
+            self.prompt = None;
+            self.next_prompt();
+        }
+    }
+
+    /// The person said no to what waited for `name`.
+    pub(crate) fn live_denied(&mut self, name: &str) {
+        self.live
+            .changes
+            .retain(|c| c.module != name || c.state != LiveChangeState::Waiting);
+        if self.plugins.plugin(name).is_none() {
+            self.live_module_gone(name);
+        }
+        self.live.changed();
+    }
+
+    // ----- layout ----------------------------------------------------------------------
+
+    /// Answers `caller` once the window has said where things are, or after
+    /// [`LAYOUT_WAIT`] without that.
+    fn wait_for_layout(&mut self, caller: Caller, module: Option<Box<LiveModule>>) {
+        self.live.waits.push(LayoutWait {
+            caller,
+            module,
+            request: None,
+            until: Instant::now() + LAYOUT_WAIT,
+        });
+        self.request_layout();
+    }
+
+    /// Asks for one layout at a time: the window's, or that of every module that waits.
+    fn request_layout(&mut self) {
+        let Some(open) = self.live.ui.as_ref().map(|ui| ui.layout_request.is_some()) else {
+            return;
+        };
+        if open || self.live.waits.is_empty() {
+            return;
+        }
+        let window = self.live.waits[0].module.is_none();
+        let id = self.live.id();
+        let mut modules = Vec::new();
+        for wait in &mut self.live.waits {
+            if wait.module.is_none() == window {
+                wait.request = Some(id);
+                modules.extend(wait.module.iter().map(|m| m.name.clone()));
+            }
+        }
+        modules.sort();
+        modules.dedup();
+        if let Some(ui) = &mut self.live.ui {
+            ui.layout_request = Some(LiveLayoutRequest { id, modules });
+        }
+        self.bump();
+    }
+
+    pub(crate) fn take_live_layout(&mut self, id: u64, layout: &[LiveModuleLayout]) {
+        self.close_layout_request(id);
+        let waits = std::mem::take(&mut self.live.waits);
+        let (answered, rest) = waits
+            .into_iter()
+            .partition::<Vec<_>, _>(|w| w.request == Some(id));
+        self.live.waits = rest;
+        for wait in answered {
+            self.answer_looked(wait, layout);
+        }
+        self.request_layout();
+    }
+
+    fn close_layout_request(&mut self, id: u64) {
+        if let Some(ui) = &mut self.live.ui
+            && ui.layout_request.as_ref().is_some_and(|r| r.id == id)
+        {
+            ui.layout_request = None;
+        }
+    }
+
+    fn answer_looked(&self, wait: LayoutWait, layout: &[LiveModuleLayout]) {
+        let answer = match wait.module {
+            Some(mut module) => {
+                if let Some(found) = layout.iter().find(|l| l.module == module.name) {
+                    module.layout.clone_from(&found.rects);
+                }
+                LiveAnswer::Module(module)
+            }
+            None => LiveAnswer::Text {
+                text: self.window_outline(layout),
+            },
+        };
+        self.answer(wait.caller, Ok(answer));
+    }
+
+    fn expire_layout_waits(&mut self, now: Instant) {
+        if self.live.waits.iter().all(|w| w.until > now) {
+            return;
+        }
+        let waits = std::mem::take(&mut self.live.waits);
+        let (late, rest) = waits.into_iter().partition::<Vec<_>, _>(|w| w.until <= now);
+        self.live.waits = rest;
+        for wait in late {
+            if let Some(id) = wait.request
+                && !self.live.waits.iter().any(|w| w.request == Some(id))
+            {
+                self.close_layout_request(id);
+            }
+            self.answer_looked(wait, &[]);
+        }
+    }
+
+    /// The window in words: its regions, panes and modules.
+    fn window_outline(&self, layout: &[LiveModuleLayout]) -> String {
+        let mut text = String::from("Regions (x, y, width, height):\n");
+        for r in layout.iter().flat_map(|l| &l.rects) {
+            let _ = writeln!(
+                text,
+                "  {} {:.0} {:.0} {:.0} {:.0}",
+                r.node, r.x, r.y, r.w, r.h
+            );
+        }
+        if layout.iter().all(|l| l.rects.is_empty()) {
+            text.push_str("  unknown, the window is not painting right now\n");
+        }
+        text.push_str("Panes:\n");
+        for id in self.ws.layout().panes() {
+            let Some(buffer) = self.ws.pane(id).and_then(|p| self.ws.buffer(p.buffer_id)) else {
+                continue;
+            };
+            let title = match buffer.as_text_document().and_then(|d| d.path()) {
+                Some(path) => self.rel_path(path),
+                None => buffer.title(),
+            };
+            let focused = if id == self.ws.active_pane_id() {
+                " (focused)"
+            } else {
+                ""
+            };
+            let _ = writeln!(text, "  {title:?}{focused}");
+        }
+        if let Some(name) = &self.sidebar_plugin {
+            let _ = writeln!(text, "Sidebar: {name}");
+        }
+        for (name, side) in &self.config.config().layout.panels {
+            let _ = writeln!(text, "Docked {side:?}: {name}");
+        }
+        let modules = self.plugins.live_modules();
+        if !modules.is_empty() {
+            text.push_str("Live modules:\n");
+        }
+        for m in modules {
+            let _ = writeln!(
+                text,
+                "  {} generation {} at {:?}",
+                m.name, m.generation, m.place
+            );
+        }
+        let _ = write!(text, "Theme: {}", self.theme_id);
+        text
+    }
+
+    // ----- what the window shows -------------------------------------------------------
+
+    fn publish_live(&mut self) {
+        if !std::mem::take(&mut self.live.dirty) {
+            return;
+        }
+        let live = &self.live;
+        let Some(old) = &live.ui else {
+            return;
+        };
+        let mut sessions: Vec<_> = live
+            .sessions
+            .list
+            .iter()
+            .filter(|s| s.is_connected())
+            .collect();
+        sessions.sort_by_key(|s| std::cmp::Reverse(s.acted));
+        let next = LiveUi {
+            clients: sessions
+                .into_iter()
+                .map(|s| LiveClientView {
+                    session: s.id.clone(),
+                    name: s.client.clone(),
+                    activity: s.activity.clone(),
+                    working: live.work.busy(&s.id),
+                })
+                .collect(),
+            changes: live
+                .changes
+                .iter()
+                .map(|c| LiveChangeView {
+                    id: c.id,
+                    module: c.module.clone(),
+                    client: c.client.clone(),
+                    note: c.note.clone(),
+                    generation: c.generation,
+                    state: c.state.clone(),
+                })
+                .collect(),
+            paused: live.paused,
+            grant: live.sessions.grant_prompt(),
+            eval: old.eval.clone(),
+            pulses: live.pulses.clone(),
+            layout_request: old.layout_request.clone(),
+        };
+        if live.ui.as_ref() != Some(&next) {
+            self.live.ui = Some(next);
+            self.bump();
+        }
+    }
+}
+
+/// A note as one short line without control characters.
+fn one_line(note: &str) -> String {
+    note.split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(120)
+        .collect()
+}

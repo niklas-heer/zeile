@@ -200,6 +200,10 @@ impl Controller {
         let mut budget = 2;
         timers.sort_by_key(|t| t.next);
         timers.retain_mut(|timer| {
+            if self.live_held(&timer.target.plugin) {
+                timer.next = timer.next.max(now + timer.period);
+                return true;
+            }
             if !timer.target.current(self) {
                 return false;
             }

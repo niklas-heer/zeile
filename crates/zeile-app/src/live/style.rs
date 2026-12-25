@@ -1,0 +1,555 @@
+//! Appearance a session changes: a layer over the person's config that is never written.
+//!
+//! Only what the window looks like is on offer. Anything that names a program, a plugin or
+//! a key stays out, because a changed command or shortcut would act for the session long
+//! after a glance at the window.
+
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+use zeile_protocol::live::{LiveError, LiveErrorCode};
+use zeile_protocol::{
+    BarPosition, EditorConfig, EditorLayout, SETTINGS_CATALOG, SettingControl, SettingValue,
+    SidebarSide,
+};
+use zeile_ui_rune::{LiveChangeState, LivePulseTarget};
+
+use super::Change;
+use crate::controller::Controller;
+use crate::settings::refined_bounds;
+
+/// The settings of the catalog a session may change. A new setting stays out until someone
+/// decides that it is only about looks.
+const SETTINGS: [&str; 14] = [
+    "theme",
+    "minimal_chrome",
+    "zen_width",
+    "caret_glide",
+    "font_family",
+    "ui_font_family",
+    "font_size",
+    "line_height_pct",
+    "ligatures",
+    "nerd_font",
+    "line_numbers",
+    "relative_numbers",
+    "indent_guides",
+    "markdown_live_conceal",
+];
+
+/// What a layout setting accepts.
+#[derive(Clone, Copy)]
+enum LayoutValue {
+    Bar(fn(&mut EditorLayout) -> &mut BarPosition),
+    Side(fn(&mut EditorLayout) -> &mut SidebarSide),
+    Switch(fn(&mut EditorLayout) -> &mut bool),
+    Size(fn(&mut EditorLayout) -> &mut u32, u32, u32),
+}
+
+/// The parts of `EditorConfig.layout` a session may change, with what they do.
+const LAYOUT: [(&str, &str, LayoutValue); 8] = [
+    (
+        "layout.toolbar",
+        "Where the command strip sits.",
+        LayoutValue::Bar(|l| &mut l.toolbar),
+    ),
+    (
+        "layout.status",
+        "Where the status line sits.",
+        LayoutValue::Bar(|l| &mut l.status),
+    ),
+    (
+        "layout.tabs",
+        "Where each pane's tabs sit.",
+        LayoutValue::Bar(|l| &mut l.tabs),
+    ),
+    (
+        "layout.breadcrumb",
+        "The path and symbol row under the tabs.",
+        LayoutValue::Switch(|l| &mut l.breadcrumb),
+    ),
+    (
+        "layout.sidebar",
+        "The edge the sidebar docks to.",
+        LayoutValue::Side(|l| &mut l.sidebar),
+    ),
+    (
+        "layout.sidebar_width",
+        "Sidebar width.",
+        LayoutValue::Size(|l| &mut l.sidebar_width, 220, 560),
+    ),
+    (
+        "layout.sidebar_height",
+        "Height of a sidebar at the top or bottom, and of a floating one.",
+        LayoutValue::Size(|l| &mut l.sidebar_height, 120, 720),
+    ),
+    (
+        "layout.rail_switcher",
+        "The icons that switch views at the top of the sidebar.",
+        LayoutValue::Switch(|l| &mut l.rail_switcher),
+    ),
+];
+
+const BARS: [(&str, BarPosition); 3] = [
+    ("top", BarPosition::Top),
+    ("bottom", BarPosition::Bottom),
+    ("hidden", BarPosition::Hidden),
+];
+const SIDES: [(&str, SidebarSide); 5] = [
+    ("left", SidebarSide::Left),
+    ("right", SidebarSide::Right),
+    ("top", SidebarSide::Top),
+    ("bottom", SidebarSide::Bottom),
+    ("floating", SidebarSide::Floating),
+];
+
+fn names<T>(values: &[(&str, T)]) -> String {
+    let names: Vec<&str> = values.iter().map(|(name, _)| *name).collect();
+    names.join(", ")
+}
+
+/// Every setting a session may change: id, what it does, and what it accepts.
+pub(super) fn catalog() -> impl Iterator<Item = (&'static str, &'static str, String)> {
+    let settings = SETTINGS_CATALOG
+        .iter()
+        .filter(|s| SETTINGS.contains(&s.id))
+        .map(|s| {
+            let values = match s.control {
+                SettingControl::Toggle => "true or false".to_owned(),
+                SettingControl::Stepper { min, max, unit, .. } => {
+                    let (min, max) = refined_bounds(s.id).unwrap_or((min, max));
+                    format!("{min} to {max} {unit}").trim_end().to_owned()
+                }
+                SettingControl::Choice(names) => names.join(", "),
+                SettingControl::ThemePicker => "a theme name, such as \"tokyo-night\"".to_owned(),
+                SettingControl::FontPicker => "a font family, or \"auto\"".to_owned(),
+                SettingControl::Text => String::new(),
+            };
+            (s.id, s.description, values)
+        });
+    let layout = LAYOUT.iter().map(|(id, what, value)| {
+        let values = match value {
+            LayoutValue::Bar(_) => names(&BARS),
+            LayoutValue::Side(_) => names(&SIDES),
+            LayoutValue::Switch(_) => "true or false".to_owned(),
+            LayoutValue::Size(_, min, max) => format!("{min} to {max}"),
+        };
+        (*id, *what, values)
+    });
+    settings.chain(layout)
+}
+
+/// Sets `id` in `cfg`, or says what it accepts.
+fn apply(cfg: &mut EditorConfig, id: &str, value: &Value) -> Result<(), String> {
+    if SETTINGS.contains(&id) {
+        let value = match value {
+            Value::Bool(on) => SettingValue::Bool(*on),
+            Value::String(text) => SettingValue::Str(text.clone()),
+            Value::Number(n) => {
+                let n = n
+                    .as_i64()
+                    .ok_or_else(|| format!("`{id}` expects a whole number"))?;
+                let (min, max) = refined_bounds(id).unwrap_or((i64::MIN, i64::MAX));
+                SettingValue::Int(n.clamp(min, max))
+            }
+            _ => return Err(format!("`{id}` expects a plain value")),
+        };
+        return cfg.apply_setting(id, &value);
+    }
+    let Some((_, _, slot)) = LAYOUT.iter().find(|(name, _, _)| *name == id) else {
+        return Err(format!("`{id}` is not a setting a session can change"));
+    };
+    let layout = &mut cfg.layout;
+    match (slot, value) {
+        (LayoutValue::Switch(slot), Value::Bool(on)) => *slot(layout) = *on,
+        (LayoutValue::Bar(slot), Value::String(text)) => {
+            let found = BARS.iter().find(|(name, _)| name == text);
+            *slot(layout) = found
+                .ok_or_else(|| format!("`{id}` accepts: {}", names(&BARS)))?
+                .1;
+        }
+        (LayoutValue::Side(slot), Value::String(text)) => {
+            let found = SIDES.iter().find(|(name, _)| name == text);
+            *slot(layout) = found
+                .ok_or_else(|| format!("`{id}` accepts: {}", names(&SIDES)))?
+                .1;
+        }
+        (LayoutValue::Size(slot, min, max), Value::Number(n)) => {
+            let n = n.as_i64().unwrap_or_default();
+            let n = n.clamp(i64::from(*min), i64::from(*max));
+            *slot(layout) = u32::try_from(n).unwrap_or(*min);
+        }
+        (LayoutValue::Switch(_), _) => return Err(format!("`{id}` expects true or false")),
+        (LayoutValue::Size(..), _) => return Err(format!("`{id}` expects a whole number")),
+        (_, _) => return Err(format!("`{id}` expects a word")),
+    }
+    Ok(())
+}
+
+/// Overrides of one session before a change: `None` for a setting it did not override.
+pub(super) type Before = BTreeMap<String, Option<Value>>;
+
+/// The theme on screen in place of the person's.
+struct ThemeOver {
+    shown: String,
+    person: String,
+}
+
+/// All sessions' overrides applied to the person's config.
+#[derive(Default)]
+pub(super) struct Overlay {
+    config: Option<Box<EditorConfig>>,
+    /// Counts recomputations, for caches.
+    rev: u64,
+    theme: Option<ThemeOver>,
+    /// The person's config generation the overlay was computed from.
+    based_on: u64,
+    /// The person's own value of every overridden setting, to notice when they change it.
+    own: BTreeMap<String, String>,
+}
+
+impl Controller {
+    /// The config on screen: the person's, with what live sessions lay over it.
+    pub(crate) fn shown_config(&self) -> &EditorConfig {
+        self.live
+            .style
+            .config
+            .as_deref()
+            .unwrap_or_else(|| self.config.config())
+    }
+
+    /// Changes whenever [`Self::shown_config`] does without the config itself changing.
+    pub(crate) const fn live_style_rev(&self) -> u64 {
+        self.live.style.rev
+    }
+
+    fn overridden(&self, id: &str) -> bool {
+        self.live.style.config.is_some() && self.live.style.own.contains_key(id)
+    }
+
+    /// The toolbar and the zen column follow keys the person presses, unless a session
+    /// overrides them.
+    pub(crate) fn shown_minimal(&self) -> bool {
+        if self.overridden("minimal_chrome") {
+            self.shown_config().minimal_chrome
+        } else {
+            self.minimal_mode
+        }
+    }
+
+    pub(crate) fn shown_zen_width(&self) -> u32 {
+        if self.overridden("zen_width") {
+            self.shown_config().zen_width
+        } else {
+            self.zen_width
+        }
+    }
+
+    /// The layout on screen, with the panels of live modules docked in it.
+    pub(crate) fn shown_layout(&self) -> EditorLayout {
+        let mut layout = self.shown_config().layout.clone();
+        layout.panels.extend(self.live_docks());
+        layout
+    }
+
+    pub(super) fn change_live_style(
+        &mut self,
+        session: &str,
+        settings: BTreeMap<String, Value>,
+    ) -> Result<(), LiveError> {
+        let invalid = |message: String| LiveError::new(LiveErrorCode::Invalid, message);
+        let mut trial = EditorConfig::default();
+        for (id, value) in &settings {
+            if !SETTINGS.contains(&id.as_str()) && !LAYOUT.iter().any(|(name, _, _)| name == id) {
+                let known: Vec<&str> = catalog().map(|(id, _, _)| id).collect();
+                return Err(LiveError::new(
+                    LiveErrorCode::NotFound,
+                    format!(
+                        "A session can only change how the window looks: {}",
+                        known.join(", ")
+                    ),
+                ));
+            }
+            if value.is_null() {
+                continue;
+            }
+            apply(&mut trial, id, value).map_err(invalid)?;
+            if id == "theme" && self.themes.get(&trial.theme).is_none() {
+                let some: Vec<&str> = self.themes.all().iter().map(|t| t.id.as_str()).collect();
+                return Err(LiveError::new(
+                    LiveErrorCode::NotFound,
+                    format!("No theme has that name. These exist: {}", some.join(", ")),
+                ));
+            }
+        }
+        let order = self.live.sessions.style_order();
+        let Some(own) = self.live.sessions.get_mut(session) else {
+            return Ok(());
+        };
+        let mut before = Before::new();
+        for (id, value) in settings {
+            let new = (!value.is_null()).then_some(value);
+            let old = own.style.get(&id).cloned();
+            if old == new {
+                continue;
+            }
+            match new {
+                Some(value) => own.style.insert(id.clone(), value),
+                None => own.style.remove(&id),
+            };
+            before.insert(id, old);
+        }
+        if before.is_empty() {
+            return Ok(());
+        }
+        own.styled = order;
+        let client = own.client.clone();
+        let ids: Vec<&str> = before.keys().map(String::as_str).collect();
+        let note = match ids.as_slice() {
+            [id] => match own.style.get(*id) {
+                Some(value) => format!("{id}: {}", value.to_string().trim_matches('"')),
+                None => format!("{id} as before"),
+            },
+            ids => super::one_line(&ids.join(", ")),
+        };
+        let id = self.live.id();
+        self.live.record(Change {
+            id,
+            session: session.to_owned(),
+            client: client.clone(),
+            module: String::new(),
+            note,
+            generation: 0,
+            state: LiveChangeState::Applied,
+            before,
+        });
+        self.live
+            .sessions
+            .acted(session, "changed how the window looks".into());
+        self.live.pulse(LivePulseTarget::Window, client);
+        self.apply_live_style();
+        Ok(())
+    }
+
+    /// Puts a session's overrides back to what they were before a change.
+    pub(super) fn restore_live_style(&mut self, session: &str, before: Before) {
+        if let Some(own) = self.live.sessions.get_mut(session) {
+            for (id, value) in before {
+                match value {
+                    Some(value) => own.style.insert(id, value),
+                    None => own.style.remove(&id),
+                };
+            }
+        }
+        self.apply_live_style();
+    }
+
+    /// Every override in force, the session that changed something last on top.
+    pub(super) fn live_style(&self) -> BTreeMap<String, Value> {
+        if self.live.paused {
+            return BTreeMap::new();
+        }
+        let mut sessions: Vec<_> = self.live.sessions.list.iter().collect();
+        sessions.sort_by_key(|s| s.styled);
+        sessions.into_iter().flat_map(|s| s.style.clone()).collect()
+    }
+
+    /// The person's own choice for `id`, wherever they made it.
+    fn own_value(&self, id: &str) -> String {
+        let cfg = self.config.config();
+        match id {
+            "theme" => format!("{} {:?}", cfg.theme, self.chosen_theme),
+            "minimal_chrome" => format!("{} {}", cfg.minimal_chrome, self.minimal_mode),
+            "zen_width" => format!("{} {}", cfg.zen_width, self.zen_width),
+            _ if id.starts_with("layout.") => {
+                let mut layout = cfg.layout.clone();
+                let slot = LAYOUT.iter().find(|(name, _, _)| *name == id);
+                slot.map_or_else(String::new, |(_, _, slot)| match slot {
+                    LayoutValue::Bar(slot) => format!("{:?}", slot(&mut layout)),
+                    LayoutValue::Side(slot) => format!("{:?}", slot(&mut layout)),
+                    LayoutValue::Switch(slot) => format!("{:?}", slot(&mut layout)),
+                    LayoutValue::Size(slot, ..) => format!("{:?}", slot(&mut layout)),
+                })
+            }
+            _ => cfg.get_setting_display(id),
+        }
+    }
+
+    /// Computes what the window shows from the person's config and the sessions' overrides.
+    pub(super) fn apply_live_style(&mut self) {
+        let style = self.live_style();
+        if style.is_empty() && self.live.style.config.is_none() {
+            return;
+        }
+        let own = style
+            .keys()
+            .map(|id| (id.clone(), self.own_value(id)))
+            .collect();
+        let mut cfg = self.config.config().clone();
+        for (id, value) in &style {
+            // Checked when the session sent it.
+            let _ = apply(&mut cfg, id, value);
+        }
+        let theme = style.contains_key("theme").then(|| cfg.theme.clone());
+        self.live.style.config = (!style.is_empty()).then(|| Box::new(cfg));
+        self.live.style.own = own;
+        self.live.style.based_on = self.config.generation();
+        self.live.style.rev += 1;
+        self.show_live_theme(theme);
+        self.bump();
+    }
+
+    fn show_live_theme(&mut self, theme: Option<String>) {
+        // The picker shows a preview and puts back what it found; do not swap that under it.
+        if self.overlay.is_some() {
+            return;
+        }
+        match (theme, self.live.style.theme.take()) {
+            (Some(theme), over) => {
+                let person = over.map_or_else(|| self.theme_id.clone(), |o| o.person);
+                self.set_theme(&theme);
+                self.live.style.theme = Some(ThemeOver {
+                    shown: self.theme_id.clone(),
+                    person,
+                });
+            }
+            (None, Some(over)) => {
+                if !self.set_theme(&over.person) {
+                    self.set_theme(crate::themes::FALLBACK_DARK);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// Follows what the person changed themselves. Their newer choice wins: the session's
+    /// override of that setting is dropped, not hidden, so it cannot come back later.
+    pub(super) fn settle_live_style(&mut self) {
+        if self.live.style.config.is_none() && self.live.style.theme.is_none() {
+            return;
+        }
+        let taken: Vec<String> = self
+            .live
+            .style
+            .own
+            .iter()
+            .filter(|(id, value)| self.own_value(id) != **value)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if !taken.is_empty() {
+            if taken.iter().any(|id| id == "theme") {
+                // Already theirs on screen.
+                self.live.style.theme = None;
+            }
+            for session in &mut self.live.sessions.list {
+                session.style.retain(|id, _| !taken.contains(id));
+            }
+            self.live.changed();
+            self.apply_live_style();
+            return;
+        }
+        let theme_moved = self.overlay.is_none()
+            && match &self.live.style.theme {
+                Some(over) => over.shown != self.theme_id || !self.overridden("theme"),
+                None => self.overridden("theme"),
+            };
+        if theme_moved
+            && let Some(over) = &mut self.live.style.theme
+            && over.shown != self.theme_id
+        {
+            // The catalog was rebuilt with the person's theme.
+            over.person.clone_from(&self.theme_id);
+        }
+        if theme_moved || self.live.style.based_on != self.config.generation() {
+            self.apply_live_style();
+        }
+    }
+
+    /// Writes the overrides into the person's config, because the person said so.
+    pub(super) fn keep_live_style(&mut self) -> bool {
+        let style = self.live_style();
+        if style.is_empty() {
+            return false;
+        }
+        let mut next = self.config.config().clone();
+        for (id, value) in &style {
+            let _ = apply(&mut next, id, value);
+        }
+        if !self.commit_config(&next) {
+            return false;
+        }
+        // Their earlier choices for this run would hide what they just kept.
+        if style.contains_key("theme") {
+            self.chosen_theme = None;
+            self.live.style.theme = None;
+            self.set_theme(&next.theme);
+        }
+        if style.contains_key("minimal_chrome") {
+            self.minimal_mode = next.minimal_chrome;
+        }
+        if style.contains_key("zen_width") {
+            self.zen_width = next.zen_width;
+        }
+        for session in &mut self.live.sessions.list {
+            session.style.clear();
+        }
+        self.live.changes.retain(|c| !c.module.is_empty());
+        self.apply_live_style();
+        self.live.changed();
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_settings_about_looks_are_on_offer() {
+        let offered: Vec<&str> = catalog().map(|(id, _, _)| id).collect();
+        for setting in SETTINGS_CATALOG {
+            let looks = !matches!(
+                setting.id,
+                "keymap" | "whichkey_delay_ms" | "agent_command" | "dev_stats" | "tab_width"
+            );
+            assert_eq!(offered.contains(&setting.id), looks, "{}", setting.id);
+        }
+        for id in [
+            "agent_command",
+            "keymap",
+            "plugins",
+            "keybindings",
+            "layout.panels",
+            "layout.sidebar_panel",
+        ] {
+            let before = EditorConfig::default();
+            let mut cfg = before.clone();
+            assert!(apply(&mut cfg, id, &json!("x")).is_err(), "{id}");
+            assert_eq!(cfg, before);
+        }
+    }
+
+    #[test]
+    fn every_offered_setting_changes_the_config() {
+        for (id, _, values) in catalog() {
+            let defaults = EditorConfig::default();
+            let candidates: Vec<Value> = if values.starts_with("true") {
+                vec![json!(true), json!(false)]
+            } else if values.contains(" to ") {
+                vec![json!(1), json!(100_000)]
+            } else if values.contains("such as") || values.contains("family") {
+                vec![json!("tokyo-night")]
+            } else {
+                values.split(", ").map(|v| json!(v)).collect()
+            };
+            let changed = candidates.iter().any(|value| {
+                let mut cfg = defaults.clone();
+                apply(&mut cfg, id, value).unwrap();
+                cfg != defaults
+            });
+            assert!(changed, "{id} accepts {values}");
+            assert!(apply(&mut defaults.clone(), id, &json!([1])).is_err());
+        }
+    }
+}
