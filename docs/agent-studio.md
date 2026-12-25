@@ -76,7 +76,27 @@ Run `zeile doctor --json` to see which providers Zeile detects without printing 
 
 Only run trusted agents in projects you trust. They run on your machine with your user account. A worktree separates Git changes but does not isolate a process from your computer.
 
-The approval button handles requests an ACP agent sends to Zeile. Each CLI also has its own configuration. Pi’s print mode has no interactive approvals. In **Read only**, Zeile gives Pi only the read, grep, find and list tools. **Auto-Edit** adds editing and writing. Both modes disable extensions and MCP. **Full** allows Pi’s configured tools, including the shell.
+The approval button handles requests an ACP agent sends to Zeile. Each CLI also has its own configuration. Pi’s print mode has no interactive approvals. In **Read only**, Zeile gives Pi only the read, grep, find and list tools. **Auto-Edit** adds editing and writing. Both modes disable extensions and MCP. [Live](#let-an-agent-change-the-window) adds only Zeile’s own tools. **Full** allows Pi’s configured tools, including the shell.
+
+## Let an agent change the window
+
+An agent can change Zeile while you keep working: add a panel, a status item or a command, or restyle the window. Press `Ctrl+Alt+Space`, type what you want in one line, such as “Show a timer in the status bar”, and press Enter. The agent works in the background and tells you in a notification when it is done.
+
+The first request starts a new thread with your default provider and lets that thread change the window. Later requests go to the same thread. If its agent is busy, Pi gets the request during its turn. Other agents get it after their turn.
+
+To allow it for a thread in Agent Studio, click **Live off** below the message field, or press `Alt+E` to step through the choices.
+
+| Choice | What the agent may do |
+| --- | --- |
+| Off | Work on your project. This is the default for every thread. |
+| Window | Add and restyle panels, buttons and commands, move around, and read the open file and its folder’s file names. Your text stays as it is. |
+| Window and text | The same, and its buttons may edit open files when you press them. |
+
+A line above the message field shows the choice for as long as it is on. It ends when you turn it off, settle or delete the thread, or quit. If you turn it on during a turn, it starts with your next message.
+
+Live is separate from the permission mode. A read-only agent stays read-only in your project and gains only Zeile’s own tools. Your own MCP servers work as before.
+
+Live works with Claude Code, Codex, Pi, OpenCode and other ACP agents. Gemini CLI, API providers and Ollama cannot use it, and Zeile says so when you try.
 
 ## Work across projects
 
