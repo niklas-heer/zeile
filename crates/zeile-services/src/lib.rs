@@ -82,7 +82,7 @@ pub use agent_runner::models::{
     AgentCatalog, ModelInfo, discover_agent_catalog, discover_agent_models, valid_model_id,
 };
 pub use agent_runner::reasoning_levels;
-pub use agent_runner::{AgentRunRequest, AgentStreamEvent};
+pub use agent_runner::{AgentRunRequest, AgentStreamEvent, live_agent_support};
 pub use agent_threads::{
     AgentApproval, AgentFileChange, AgentPreferences, AgentThread, AgentThreadStore,
     AgentThreadsSnapshot, AgentToolCall, AgentTurn, AgentUsage, ThreadStatus,

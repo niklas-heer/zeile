@@ -1874,6 +1874,7 @@ impl Controller {
                 .map(|turn| turn.model.clone()),
             prompt,
             binary_override,
+            live: None,
         };
         let turn = assistant_turn(t);
         turn.effort.clone_from(&req.effort);

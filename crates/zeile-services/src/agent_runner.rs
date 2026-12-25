@@ -42,6 +42,8 @@ pub struct AgentRunRequest {
     pub attachments: Vec<crate::AgentAttachment>,
     /// An explicit executable path, primarily for testing against a local stub.
     pub binary_override: Option<PathBuf>,
+    /// Lets the agent change the running editor during this turn.
+    pub live: Option<crate::LiveLink>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,7 +95,9 @@ impl AgentRun {
             .name("zeile-agent-turn".into())
             .spawn(move || {
                 let started = Instant::now();
-                let secrets = configured_api_keys();
+                let mut secrets = configured_api_keys();
+                // An agent that looks for the token must not leave it in the history.
+                secrets.extend(req.live.as_ref().map(|link| link.token.clone()));
                 let emit = |mut event| {
                     redact_event(&mut event, &secrets);
                     send(event);
@@ -211,7 +215,9 @@ fn resolve_program(override_path: Option<&Path>, name: &str) -> Result<PathBuf, 
     find_program(name).ok_or_else(|| format!("{name} is not on PATH"))
 }
 
+mod live;
 pub mod models;
+pub use live::live_agent_support;
 
 fn configure_agent_env(cmd: &mut Command, id: &str) {
     // Only the corresponding official CLI may use its API key from the
@@ -274,8 +280,12 @@ fn run_turn(
     if secrets.iter().any(|key| req.prompt.contains(key)) {
         return Err("The prompt contains a configured provider API key".into());
     }
+    if req.live.is_some() {
+        live_agent_support(&req.provider_id)?;
+    }
     crate::AgentAttachment::check(&req.attachments, &req.provider_id)?;
     let _staged;
+    let _connected;
     let override_path = req.binary_override.as_deref();
     let rpc = req.provider_id == "pi" && req.interactive_pi && req.attachments.is_empty();
     let mut whole_response = false;
@@ -317,6 +327,14 @@ fn run_turn(
                     .splice(0..3, ["--mode".into(), "rpc".into()]);
             }
             configure_effort(req, &mut invocation.args)?;
+            if let Some(link) = &req.live {
+                _connected = live::connect(
+                    link,
+                    &req.provider_id,
+                    req.runtime_mode,
+                    &mut invocation.args,
+                )?;
+            }
             let mut cmd = Command::new(resolve_program(override_path, invocation.program)?);
             if req.provider_id == "codex"
                 && req.session_id.as_ref().is_some_and(|id| !id.is_empty())
@@ -380,6 +398,7 @@ fn run_turn(
     }
 
     configure_agent_env(&mut cmd, &req.provider_id);
+    live::configure_env(&mut cmd, &req.provider_id, req.live.as_ref());
     cmd.current_dir(&cwd);
     if cancelled.load(Ordering::Acquire) {
         return Err("Agent turn cancelled".into());
@@ -787,6 +806,7 @@ fn run_acp(
                     } else if req.runtime_mode == RuntimeMode::FullAccess
                         || (req.runtime_mode == RuntimeMode::AutoAcceptEdits
                             && params["toolCall"]["kind"] == "edit")
+                        || (req.live.is_some() && live::is_live_call(&params["toolCall"]))
                     {
                         approval.respond(process, true)?;
                     } else {
@@ -827,7 +847,8 @@ fn run_acp(
                 if result["protocolVersion"] != 1 {
                     return Err("ACP agent did not negotiate protocol version 1".into());
                 }
-                let mut params = json!({"cwd": cwd, "mcpServers": []});
+                let mut params =
+                    json!({"cwd": cwd, "mcpServers": live::acp_servers(req.live.as_ref())?});
                 let method = if let Some(id) = &session {
                     if result["agentCapabilities"]["loadSession"] != true {
                         return Err("ACP agent cannot restore this session".into());
