@@ -147,8 +147,9 @@ impl Controller {
         }
     }
 
-    /// Ends the grant of thread `id`, also for a turn that is running.
-    pub(super) fn end_agent_live(&mut self, id: &str) {
+    /// Ends the grant of thread `id`, also for a turn that is running. The window's End
+    /// button comes here too, or the thread's next message would connect it again.
+    pub(crate) fn end_agent_live(&mut self, id: &str) {
         if self.agents.live.threads.remove(id).is_some() {
             self.revoke_live_link(id);
         }
