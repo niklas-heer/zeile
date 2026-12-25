@@ -366,7 +366,9 @@ fn changes(t: &Theme, live: &LiveUi, open: Option<u64>, fit: &Fit) -> El {
         .shrink();
     if from > 0 {
         let newest = live.changes.last().map_or(0, |c| c.id);
-        let label = if fit.chips == 0 {
+        // The narrowest bar says it like the wide one does next to its chips.
+        let count = fit.chips > 0 || fit.status_w <= 150.0;
+        let label = if !count {
             match from {
                 1 => "1 change".to_owned(),
                 n => format!("{n} changes"),
@@ -381,7 +383,7 @@ fn changes(t: &Theme, live: &LiveUi, open: Option<u64>, fit: &Fit) -> El {
                 .label("Show live changes")
                 .help("Show live changes")
                 .on_press(move |s: &mut UiState, tx: &mut Tx| toggle_card(s, newest, tx))
-                .children((fit.chips > 0).then(|| icons::glyph("history", 11.0, t.muted)))
+                .children(count.then(|| icons::glyph("history", 11.0, t.muted)))
                 .child(
                     text(label)
                         .font(TextStyle::new(11.0, 600.0))

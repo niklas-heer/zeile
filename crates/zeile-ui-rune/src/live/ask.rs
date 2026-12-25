@@ -365,7 +365,10 @@ pub(super) fn field(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
                 .shrink_by(0.0)
                 .nowrap()
         }))
-        .children(expr.is_none().then(|| point_button(t)))
+        .children(
+            // A narrow field needs the room for the wish. The keys still point.
+            (expr.is_none() && !(about.is_some() && width < 420.0)).then(|| point_button(t)),
+        )
         .child(keycap(
             t,
             if ask.edit.text.trim().is_empty() {

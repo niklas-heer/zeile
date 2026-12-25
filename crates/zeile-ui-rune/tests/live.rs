@@ -2,7 +2,7 @@
 //! prompt can only be answered on purpose, and the way out always works.
 
 use rune::{ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
-use zeile_core::{DocumentText, Mode, TextDocument, Workspace};
+use zeile_core::{DocumentText, Mode, PaneId, SplitAxis, TextDocument, Workspace};
 use zeile_protocol::live::LiveScope;
 use zeile_protocol::{Action, EditorLayout, NodeKind, SidebarSide, UiDocument, UiNode};
 use zeile_ui_rune::{
@@ -222,6 +222,10 @@ fn the_bar_fits_a_narrow_window() {
             end[0] + end[2] <= bar[0] + bar[2] + 0.5,
             "buttons stay in the bar at {width}"
         );
+        let undo = el(&rt, "live-bar-undo").rect;
+        let changes = find(&rt, "live-chip-4").or_else(|| find(&rt, "live-bar-history"));
+        let [x, _, w, _] = changes.expect("the changes").rect;
+        assert!(x + w <= undo[0], "nothing overlaps at {width}");
         click(&mut rt, "live-bar-end");
         wait(&mut rt, 0.4);
         let bar = el(&rt, "live-bar").rect;
@@ -844,7 +848,7 @@ fn the_ask_field_opens_clear_of_the_caret_and_stays_put() {
 #[test]
 fn a_wrapped_paragraph_counts_only_around_the_caret() {
     let mut ws = Workspace::new();
-    let mut text = DocumentText::from(format!("# Notes\n\n{}\n", "word ".repeat(1200)));
+    let mut text = DocumentText::from("word ".repeat(455));
     text.set_path(Some("notes.md".into()));
     ws.open_document(TextDocument::new(text));
     let mut host = SimpleHost::new(ws);
@@ -853,12 +857,19 @@ fn a_wrapped_paragraph_counts_only_around_the_caret() {
         .headless_runtime(SIZE, Env::new(true, 2.0));
     rt.frame(0.0);
     wait(&mut rt, 0.6);
-    press(&mut rt, Key::Down);
-    press(&mut rt, Key::Down);
+    // One row, from the top of the pane to under the bar.
+    let bar = el(&rt, "live-bar").rect;
+    let row = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref().is_some_and(|k| k.ends_with("r0")))
+        .expect("the paragraph")
+        .rect;
+    assert!(row[1] < 200.0 && row[1] + row[3] > bar[1] + 10.0, "{row:?}");
+    assert!(!at_top(&rt), "the caret is on its first line");
+    press(&mut rt, Key::End);
     wait(&mut rt, 0.6);
-    let row = el(&rt, "p1r2").rect;
-    assert!(row[1] + row[3] > SIZE.1, "it runs on under the bar: {row:?}");
-    assert!(!at_top(&rt), "the caret is on the first line of a tall row");
+    assert!(at_top(&rt), "the caret is on its last line");
 }
 
 fn chord_inspect(rt: &mut Runtime<UiState>) {
@@ -1048,4 +1059,84 @@ fn the_way_out_works_in_a_detached_window() {
     .expect("still open");
     let sent = live_commands(&rt);
     assert_eq!(sent[1..], [LiveCmd::Deny { id: 7 }, LiveCmd::Pause]);
+}
+
+#[test]
+fn zen_mode_keeps_the_line_free_too() {
+    let mut rt = long_runtime(connected(1), SIZE);
+    rt.state
+        .host_as_mut::<SimpleHost>()
+        .unwrap()
+        .set_chrome_modes(true, false);
+    press(&mut rt, Key::Text("g".into()));
+    press(&mut rt, Key::Text("e".into()));
+    wait(&mut rt, 1.0);
+    assert!(!covers_caret(&rt, "live-bar"));
+}
+
+#[test]
+fn the_bar_leaves_a_focused_text_field_free() {
+    // In a narrow window the bar reaches over the sidebar.
+    let size = (520.0, 700.0);
+    let mut search = UiNode::new("search", NodeKind::TextInput).with_action(Action::new("find"));
+    search.text = "Search".into();
+    let spacer = |i: usize| {
+        let mut n = UiNode::new(format!("t{i}"), NodeKind::Text);
+        n.text = format!("Row {i}");
+        n
+    };
+    // Enough rows above it to put the field under the bar.
+    let mut covered = false;
+    for rows in 10..40 {
+        let mut nodes: Vec<UiNode> = (0..rows).map(spacer).collect();
+        nodes.push(search.clone());
+        let mut p = panel();
+        p.document = UiDocument {
+            roots: (0..nodes.len()).collect(),
+            nodes,
+            ..UiDocument::default()
+        };
+        let mut rt = runtime_at(connected(1), size, |h| h.set_sidebar(vec![p]));
+        let over = |rt: &Runtime<UiState>, key: &str| {
+            let bar = el(rt, "live-bar").rect;
+            let field = el(rt, key).rect;
+            field[1] < bar[1] + bar[3] && field[1] + field[3] > bar[1]
+        };
+        press(&mut rt, Key::Function(6));
+        wait(&mut rt, 0.02);
+        let field = focused(&rt).expect("the field has focus");
+        if !over(&rt, &field) {
+            continue;
+        }
+        covered = true;
+        wait(&mut rt, 0.5);
+        assert!(!over(&rt, &field), "{field} is free");
+        break;
+    }
+    assert!(covered, "some panel put the field under the bar");
+}
+
+#[test]
+fn another_pane_under_the_bar_is_not_the_one_being_edited() {
+    let mut ws = Workspace::new();
+    let text: String = (0..200).map(|i| format!("line {i}\n")).collect();
+    ws.open_document(TextDocument::new(text.as_str().into()));
+    let upper = ws.active_pane_id();
+    let lower = ws
+        .split_pane(upper, SplitAxis::Horizontal, 0.5)
+        .expect("split");
+    ws.focus_pane(upper);
+    let mut host = SimpleHost::new(ws);
+    host.set_live(Some(connected(1)));
+    let mut rt = zeile_ui_rune::build_app(Box::new(host), LaunchSpec::default())
+        .headless_runtime(SIZE, Env::new(true, 2.0));
+    rt.frame(0.0);
+    wait(&mut rt, 0.4);
+    let of = |rt: &Runtime<UiState>, pane: PaneId| el(rt, &format!("pane-{}", pane.0)).rect;
+    assert!(of(&rt, upper)[1] < of(&rt, lower)[1], "one above the other");
+    for keys in ["ge", "gg", "ge"] {
+        type_text(&mut rt, keys);
+        wait(&mut rt, 1.0);
+        assert!(!at_top(&rt), "the lower pane keeps the bar");
+    }
 }
