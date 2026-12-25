@@ -5,7 +5,7 @@
 //! that no longer match the buffer or the open request are dropped.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -42,7 +42,7 @@ use crate::inspector::{INSPECTOR, InspectorState, InspectorTab};
 use crate::languages::{LanguageSettings, ServerChoice};
 use crate::notes::{FoldCycle, Knowledge};
 use crate::overlay::OverlayState;
-use crate::plugins::{DirListings, ViewGate};
+use crate::plugins::{DirListings, HostPayloads, Part, PathCache, ViewGate};
 use crate::reviews::ForgeCache;
 use crate::session::{self, Session};
 use crate::settings::ConfigStudio;
@@ -276,6 +276,8 @@ pub struct Controller {
     pub(crate) custom_themes: CustomThemes,
     /// The inspector's tab and last replay verdict.
     pub(crate) inspector: InspectorState,
+    /// The version, plugin runs and time the shown inspector was last built for.
+    pub(crate) inspector_seen: (u64, u64, f64),
     pub(crate) authoring: crate::authoring::Authoring,
     /// `config.mr` keybindings applied on top of the keymap home.
     pub(crate) keymap_overrides: usize,
@@ -324,6 +326,13 @@ pub struct Controller {
     /// Bumped whenever plugin inputs change (diagnostics, git, symbols), so plugin views
     /// re-render only when something they read changed.
     pub(crate) inputs_rev: u64,
+    /// The same for the parts that say so themselves; see [`Controller::part_changed`].
+    pub(crate) part_revs: [u64; Part::ALL.len()],
+    /// Plugins to refresh once the service replies at hand are all applied.
+    pub(crate) deferred_refresh: Option<BTreeSet<String>>,
+    pub(crate) payloads: RefCell<HostPayloads>,
+    pub(crate) paths: RefCell<PathCache>,
+    pub(crate) started: Instant,
     pub(crate) view_gates: HashMap<String, ViewGate>,
     mtimes: HashMap<PathBuf, Option<SystemTime>>,
     last_reload_check: f64,
@@ -463,6 +472,7 @@ impl Controller {
             theme_id: FALLBACK_DARK.to_owned(),
             custom_themes: CustomThemes::default(),
             inspector: InspectorState::default(),
+            inspector_seen: (0, 0, 0.0),
             authoring: Default::default(),
             keymap_overrides: 0,
             default_bindings: ConfigManager::load_default().config().keybindings.clone(),
@@ -497,6 +507,11 @@ impl Controller {
             languages,
             pending_lsp: PendingLsp::default(),
             inputs_rev: 0,
+            part_revs: [0; Part::ALL.len()],
+            deferred_refresh: None,
+            payloads: RefCell::default(),
+            paths: RefCell::default(),
+            started: Instant::now(),
             view_gates: HashMap::new(),
             mtimes: HashMap::new(),
             last_reload_check: 0.0,
@@ -603,7 +618,7 @@ impl Controller {
     }
 
     pub(crate) fn rel_path(&self, path: &Path) -> String {
-        convert::relative(&self.root, path)
+        self.paths.borrow_mut().relative(&self.root, path)
     }
 
     pub(crate) fn text_doc(&self, id: BufferId) -> Option<&TextDocument> {
@@ -944,6 +959,10 @@ impl Controller {
             .into_iter()
             .map(|p| p.name)
             .collect();
+        self.reload_plugins_named(names);
+    }
+
+    fn reload_plugins_named(&mut self, names: Vec<String>) {
         let mut swapped = 0;
         let mut errors = Vec::new();
         for name in names {
@@ -1008,11 +1027,11 @@ impl Controller {
     }
 
     /// Reloads config or plugins whose files changed on disk.
-    fn check_hot_reload(&mut self) {
+    pub(crate) fn check_hot_reload(&mut self) {
         let config_path = self.config.path().map(Path::to_path_buf);
         let mut config_changed = false;
-        let mut plugins_changed = false;
         let mut modules_changed = false;
+        let mut changed = HashSet::new();
         for path in self.watched_files() {
             let now = mtime(&path);
             let before = self.mtimes.insert(path.clone(), now);
@@ -1020,11 +1039,11 @@ impl Controller {
                 if Some(&path) == config_path.as_ref() {
                     config_changed = true;
                 } else {
-                    plugins_changed = true;
                     modules_changed |= self
                         .plugins
                         .shared_modules_dir()
                         .is_some_and(|dir| path.starts_with(dir));
+                    changed.insert(path);
                 }
             }
         }
@@ -1035,9 +1054,23 @@ impl Controller {
         if config_changed {
             self.config_file_changed();
         }
-        if plugins_changed {
-            self.reload_plugins();
+        if changed.is_empty() {
+            return;
         }
+        // A plugin's own file concerns that plugin only. A shared module may be what any
+        // plugin's failed update was waiting for, so everything read from disk tries again.
+        let names = self
+            .plugins
+            .list_plugins()
+            .into_iter()
+            .filter(|p| {
+                p.source_path
+                    .as_ref()
+                    .is_some_and(|path| modules_changed || changed.contains(path))
+            })
+            .map(|p| p.name)
+            .collect();
+        self.reload_plugins_named(names);
     }
 
     /// Shows the next plugin waiting for capability approval.
@@ -1364,6 +1397,17 @@ impl Controller {
             return false;
         }
         let any = !replies.is_empty();
+        self.apply_replies(replies);
+        if any {
+            self.bump();
+        }
+        any
+    }
+
+    /// Applies replies in order. A language server or Git answers file by file, so the
+    /// plugins they concern refresh once, after the last one.
+    pub(crate) fn apply_replies(&mut self, replies: Vec<ServiceReply>) {
+        self.deferred_refresh = Some(BTreeSet::new());
         // Preserve the order of service replies, publishing consecutive agent
         // updates to the UI and Morrow together, once per batch.
         let mut batch = Vec::new();
@@ -1380,10 +1424,9 @@ impl Controller {
         if !batch.is_empty() {
             self.apply_agent_batch(batch);
         }
-        if any {
-            self.bump();
+        for name in self.deferred_refresh.take().unwrap_or_default() {
+            self.refresh_plugin(&name);
         }
-        any
     }
 
     fn is_current(&self, buffer: BufferId, revision: Revision) -> bool {
@@ -1421,7 +1464,7 @@ impl Controller {
                     })
                     .collect();
                 self.symbols.insert(buffer_id, infos);
-                self.inputs_rev += 1;
+                self.part_changed(Part::Symbols);
                 if self.source == Some(buffer_id) {
                     self.refresh_plugin("outline");
                 }
@@ -1450,8 +1493,9 @@ impl Controller {
                 match result {
                     Ok(items) => {
                         self.git_status = items.iter().map(convert::git_entry).collect();
-                        self.inputs_rev += 1;
+                        self.part_changed(Part::GitStatus);
                         self.prefetch_diffs();
+                        self.part_changed(Part::GitDiffs);
                         self.refresh_plugin("git_status");
                         // The file tree badges its rows with the same status.
                         self.refresh_plugin(FILES_PLUGIN);
@@ -1470,7 +1514,7 @@ impl Controller {
                 if let Ok(diff) = result {
                     // The reply names its side; trust it over the request bookkeeping.
                     self.git_diffs.insert((key.0, diff.staged), diff.lines);
-                    self.inputs_rev += 1;
+                    self.part_changed(Part::GitDiffs);
                     if self.git_diff_requests.is_empty() {
                         self.refresh_plugin("git_status");
                     }
@@ -2045,7 +2089,7 @@ impl Controller {
         } else {
             self.diagnostics.insert(canon, items);
         }
-        self.inputs_rev += 1;
+        self.part_changed(Part::Diagnostics);
         self.refresh_plugin("diagnostics");
     }
 
@@ -2476,11 +2520,12 @@ impl Controller {
         self.studio.reset_line_counts();
         self.search_marks.borrow_mut().clear();
         self.dir_listings = DirListings::default();
+        self.paths.take();
         // The workbench showed the previous repository.
         self.git = GitWorkbench::default();
         self.forge = ForgeCache::default();
         self.refresh_branch();
-        self.inputs_rev = self.inputs_rev.wrapping_add(1);
+        self.parts_changed(&Part::ALL);
         self.bump();
     }
 
@@ -3253,7 +3298,7 @@ impl EditorHost for Controller {
             self.last_session_save = now_secs;
             self.save_session();
         }
-        self.refresh_inspector();
+        self.poll_inspector(now_secs);
         self.refresh_agent_clock(now_secs);
         self.version != before
     }
@@ -3590,5 +3635,623 @@ pub pure fn view(s: editor.StateEnvelope) -> editor.PluginView {
         c.check_hot_reload();
         assert_eq!(c.config.config().font_size, 18);
         assert_eq!(c.render_view("weekly").unwrap().title, "18");
+    }
+}
+
+/// A plugin re-renders only when something it reads changed, so a change nobody announces
+/// would leave it showing old state. These tests change every part of the editor the way
+/// the editor does and compare each plugin with what it would show if it ran now.
+#[cfg(test)]
+mod plugin_refresh_tests {
+    use super::*;
+    use crate::plugins::Reads;
+    use crate::test_dir;
+    use zeile_protocol::EDITOR_EXTERNS;
+    use zeile_services::{ExtractedSymbol, GitDiffOutput, GitStatusItem, VaultNode};
+
+    /// Every extern that reads, and a Morrow expression that shows what it answers.
+    const PROBES: &[(&str, &str)] = &[
+        ("buffer_id", "editor.buffer_id().to_string()"),
+        ("buffer_kind", "editor.buffer_kind()"),
+        ("buffer_path", "editor.buffer_path()"),
+        ("buffer_revision", "editor.buffer_revision().to_string()"),
+        ("line_count", "editor.line_count().to_string()"),
+        (
+            "line_text",
+            "match editor.line_text(0) { Some(t) => t, None => \"\" }",
+        ),
+        ("line_ending", "editor.line_ending(0)"),
+        ("line_start_byte", "editor.line_start_byte(1).to_string()"),
+        ("cursor_line", "editor.cursor_line().to_string()"),
+        ("cursor_byte", "editor.cursor_byte().to_string()"),
+        ("selections_json", "editor.selections_json()"),
+        ("workspace_json", "editor.workspace_json()"),
+        (
+            "syntax_query",
+            "editor.syntax_query(\"{\\\"op\\\":\\\"node\\\",\\\"start_byte\\\":0}\")",
+        ),
+        ("symbols_json", "editor.symbols_json()"),
+        ("diagnostics_json", "editor.diagnostics_json()"),
+        ("git_status_json", "editor.git_status_json()"),
+        ("git_diff_json", "editor.git_diff_json(\"notes.txt\")"),
+        ("vault_graph_json", "editor.vault_graph_json()"),
+        ("org_agenda_json", "editor.org_agenda_json()"),
+        ("terminal_snapshot_json", "editor.terminal_snapshot_json()"),
+        ("projects_json", "editor.projects_json()"),
+        ("agent_activity_json", "editor.agent_activity_json()"),
+        ("agent_providers_json", "editor.agent_providers_json()"),
+        ("agent_threads_json", "editor.agent_threads_json()"),
+        ("stats_json", "editor.stats_json(\"year\")"),
+        ("plugins_registry_json", "editor.plugins_registry_json()"),
+        ("list_dir", "editor.list_dir(\"\")"),
+        ("forge_list_json", "editor.forge_list_json()"),
+        ("forge_detail_json", "editor.forge_detail_json(42)"),
+        (
+            "storage_get",
+            "match editor.storage_get(\"count\") { Some(v) => v, None => \"\" }",
+        ),
+        ("appearance", "active_theme()"),
+    ];
+
+    /// A reply id no request of the test controller reaches.
+    const REPLY: RequestId = RequestId(1_000_000);
+
+    fn probe_source(extern_name: &str, shows: &str) -> String {
+        let extra = match extern_name {
+            "appearance" => {
+                "fn active_theme() -> String {\n    let mut out = \"\"\n    for t in editor.appearance(\"theme\") { if t.active { out = t.id } }\n    out\n}\n"
+            }
+            _ => "",
+        };
+        let (commands, action) = match extern_name {
+            "storage_get" => (
+                "commands: [\"poke\": \"Poke storage\"], ",
+                "    match ev {\n        editor.Event::Action(a) => { let _ = editor.storage_set(\"count\", a.name) },\n        _ => {},\n    }\n",
+            ),
+            _ => ("", ""),
+        };
+        format!(
+            "import editor\n{extra}\
+             pub pure fn extensions() -> editor.Extensions {{ editor.Extensions({commands}live: true) }}\n\
+             pub pure fn init() -> editor.StateEnvelope {{ editor.StateEnvelope() }}\n\
+             pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {{\n{action}    state\n}}\n\
+             pub fn view(state: editor.StateEnvelope) -> editor.PluginView {{\n    \
+             editor.PluginView(title: {shows})\n}}\n"
+        )
+    }
+
+    struct Bench {
+        c: Controller,
+        root: PathBuf,
+        rust: BufferId,
+    }
+
+    impl Bench {
+        /// An editor with one plugin per entry of [`PROBES`], all settled.
+        fn new(name: &str) -> Self {
+            let dir = std::fs::canonicalize(test_dir(name)).unwrap();
+            let root = dir.join("work");
+            let plugins = dir.join("probes");
+            for d in [&root, &plugins] {
+                std::fs::create_dir(d).unwrap();
+            }
+            std::fs::write(root.join("notes.txt"), "one\n").unwrap();
+            let mut c = Controller::new(ControllerOptions {
+                session_path: Some(dir.join("state").join("session.json")),
+                ..ControllerOptions::isolated(&root)
+            });
+            let rust = c.open_text(
+                &root.join("main.rs"),
+                "fn main() {}\nfn other() {}\n",
+                LanguageId::Rust,
+            );
+            for (name, shows) in PROBES {
+                let path = plugins.join(format!("{name}.mr"));
+                std::fs::write(&path, probe_source(name, shows)).unwrap();
+                c.plugins.load_from_file(name, &path).unwrap();
+                c.plugins.approve_plugin(name).unwrap();
+            }
+            c.prompt = None;
+            let mut bench = Self { c, root, rust };
+            bench.parsed();
+            bench.c.poll_extensions();
+            bench
+        }
+
+        /// Waits for the syntax tree of the open file, which arrives on its own.
+        fn parsed(&mut self) {
+            let (id, revision) = self.c.source_revision().unwrap();
+            self.c.sync();
+            let start = Instant::now();
+            while self
+                .c
+                .hub
+                .syntax_trees()
+                .get(id)
+                .is_none_or(|t| t.revision() != revision)
+            {
+                assert!(start.elapsed() < Duration::from_secs(20), "no syntax tree");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn shown(&self, name: &str) -> String {
+            self.c.plugins.view(name).unwrap().title.clone()
+        }
+
+        fn runs(&self, name: &str) -> u64 {
+            self.c.plugins.plugin(name).unwrap().run_count
+        }
+
+        fn keys(&mut self, text: &str) {
+            for ch in text.chars() {
+                self.c.handle_key(match ch {
+                    '\u{1b}' => KeyInput::new(LogicalKey::Escape),
+                    '\n' => KeyInput::new(LogicalKey::Enter),
+                    ch => KeyInput::char(ch),
+                });
+            }
+        }
+
+        /// Makes one change, lets the editor refresh, and checks that every plugin shows
+        /// what it reads now and that the change reached `changed`.
+        fn change(
+            &mut self,
+            what: &str,
+            changed: &[&'static str],
+            seen: &mut BTreeSet<&'static str>,
+            change: impl FnOnce(&mut Self),
+        ) {
+            let before: Vec<String> = PROBES.iter().map(|(n, _)| self.shown(n)).collect();
+            change(self);
+            self.c.poll_extensions();
+            for ((name, _), before) in PROBES.iter().zip(before) {
+                let shown = self.shown(name);
+                let now = self.c.plugin_snapshot(name);
+                let truth = self
+                    .c
+                    .plugins
+                    .refresh_view(name, &now)
+                    .unwrap()
+                    .title
+                    .clone();
+                assert_eq!(shown, truth, "{what}: `{name}` was not refreshed");
+                if changed.contains(name) {
+                    assert_ne!(shown, before, "{what}: `{name}` should have changed");
+                }
+            }
+            seen.extend(changed);
+        }
+    }
+
+    #[test]
+    fn every_reading_extern_has_a_probe() {
+        for ext in EDITOR_EXTERNS {
+            let name = ext.name.strip_prefix("editor.").unwrap();
+            let reads = Reads::of_extern(ext.name);
+            assert_ne!(
+                reads,
+                Reads::ALL,
+                "`{name}` is unknown to Reads::of_extern: every change re-renders its plugins"
+            );
+            assert_eq!(
+                reads != Reads::NONE,
+                PROBES.iter().any(|(probe, _)| *probe == name),
+                "`{name}` needs a probe here if and only if it reads editor state"
+            );
+        }
+    }
+
+    #[test]
+    fn plugins_show_every_change_to_what_they_read() {
+        let mut b = Bench::new("plugin-refresh");
+        let mut seen = BTreeSet::new();
+        let s = &mut seen;
+
+        b.change(
+            "moving the caret",
+            &["cursor_line", "cursor_byte", "selections_json"],
+            s,
+            |b| {
+                b.c.goto(1, 3);
+            },
+        );
+        b.change(
+            "typing",
+            &[
+                "line_text",
+                "line_count",
+                "line_start_byte",
+                "buffer_revision",
+                "cursor_byte",
+                "workspace_json",
+            ],
+            s,
+            |b| {
+                b.c.goto(0, 0);
+                b.keys("i// top\n\u{1b}");
+                b.parsed();
+            },
+        );
+        b.change("a syntax tree that goes away", &["syntax_query"], s, |b| {
+            b.c.hub.syntax_trees().remove(b.rust);
+        });
+        b.change(
+            "a syntax tree that arrives late",
+            &["syntax_query"],
+            s,
+            |b| {
+                let doc = b.c.text_doc(b.rust).unwrap();
+                let mut engine = SyntaxEngine::new();
+                engine.parse(b.rust, LanguageId::Rust, doc.revision(), doc.text());
+                let tree = engine.tree_snapshot(b.rust, doc.text()).unwrap();
+                b.c.hub.syntax_trees().publish(tree);
+            },
+        );
+        b.change("symbols", &["symbols_json"], s, |b| {
+            let revision = b.c.text_doc(b.rust).unwrap().revision();
+            b.c.apply_replies(vec![ServiceReply::Symbols {
+                buffer_id: b.rust,
+                revision,
+                symbols: vec![ExtractedSymbol {
+                    name: "main".into(),
+                    kind: "function".into(),
+                    line: 1,
+                    depth: 0,
+                }],
+            }]);
+        });
+        let diagnostic = |root: &Path, message: &str| LspDiagnosticItem {
+            path: root.join("main.rs").display().to_string(),
+            line: 0,
+            col: 5,
+            end_line: 0,
+            end_col: 6,
+            severity: "error".into(),
+            message: message.into(),
+            source: "test".into(),
+        };
+        b.change("diagnostics", &["diagnostics_json"], s, |b| {
+            let item = diagnostic(&b.root, "first");
+            b.c.set_diagnostics(b.root.join("main.rs"), vec![item]);
+        });
+        b.change(
+            "text before a diagnostic",
+            &["diagnostics_json", "line_text"],
+            s,
+            |b| {
+                b.c.goto(0, 0);
+                b.keys("ié\u{1b}");
+                b.parsed();
+            },
+        );
+        b.change("diagnostics that are gone", &["diagnostics_json"], s, |b| {
+            b.c.set_diagnostics(b.root.join("main.rs"), Vec::new());
+        });
+        b.change("Git status", &["git_status_json", "list_dir"], s, |b| {
+            b.c.apply_replies(vec![ServiceReply::GitStatus {
+                request_id: REPLY,
+                result: Ok(vec![GitStatusItem {
+                    path: "notes.txt".into(),
+                    staged: false,
+                    unstaged: true,
+                    status: "modified".into(),
+                }]),
+            }]);
+        });
+        b.change("a Git diff", &["git_diff_json"], s, |b| {
+            b.c.git_diff_requests
+                .insert(REPLY, ("notes.txt".into(), false));
+            b.c.apply_replies(vec![ServiceReply::GitDiff {
+                request_id: REPLY,
+                result: Ok(GitDiffOutput {
+                    path: "notes.txt".into(),
+                    staged: false,
+                    lines: vec!["-one".into(), "+two".into()],
+                }),
+            }]);
+        });
+        b.change("a file that appears", &["list_dir"], s, |b| {
+            std::fs::write(b.root.join("new.txt"), "new\n").unwrap();
+            b.c.files_changed();
+        });
+        b.change("a scan of the notes", &["vault_graph_json"], s, |b| {
+            b.c.apply_replies(vec![ServiceReply::VaultGraph {
+                request_id: REPLY,
+                graph: VaultGraph {
+                    nodes: vec![VaultNode {
+                        id: "notes/a.md".into(),
+                        rel_path: "notes/a.md".into(),
+                        title: "A".into(),
+                        kind: "markdown".into(),
+                        ..VaultNode::default()
+                    }],
+                    edges: Vec::new(),
+                },
+            }]);
+        });
+        b.change("a scan of the agenda", &["org_agenda_json"], s, |b| {
+            b.c.apply_replies(vec![ServiceReply::OrgAgenda {
+                request_id: REPLY,
+                items: vec![OrgAgendaItem {
+                    path: "notes/plan.org".into(),
+                    state: "TODO".into(),
+                    title: "Plan".into(),
+                    level: 1,
+                    line: 0,
+                    priority: None,
+                    tags: Vec::new(),
+                    scheduled: None,
+                    deadline: None,
+                }],
+            }]);
+        });
+        b.change("terminal output", &["terminal_snapshot_json"], s, |b| {
+            b.c.studio.terminal_mock = Some(zeile_services::TerminalSnapshot {
+                cwd: "/tmp".into(),
+                lines: vec![zeile_services::TerminalLine {
+                    text: "$ ls".into(),
+                    spans: Vec::new(),
+                }],
+                ..Default::default()
+            });
+            b.c.poll_studio(100.0);
+        });
+        b.change("a closed terminal", &["terminal_snapshot_json"], s, |b| {
+            b.c.close_terminal_session();
+        });
+        b.change("a project scan", &["projects_json"], s, |b| {
+            b.c.refresh_projects();
+        });
+        b.change("following agents", &["agent_activity_json"], s, |b| {
+            b.c.agent_control("follow", "", "on").unwrap();
+            b.c.agent_control("follow", "", "off").unwrap();
+            b.c.agent_control("follow", "", "on").unwrap();
+        });
+        b.change(
+            "agent providers",
+            &["agent_providers_json", "agent_threads_json"],
+            s,
+            |b| {
+                b.c.agents.set_providers(crate::scenes::demo_providers());
+                b.c.agents.insert(zeile_services::AgentThread {
+                    id: "one".into(),
+                    project_path: b.root.clone(),
+                    provider_id: "claude".into(),
+                    status: zeile_services::ThreadStatus::Working,
+                    ..Default::default()
+                });
+                b.c.agents_changed();
+            },
+        );
+        b.change("a streamed agent reply", &["agent_threads_json"], s, |b| {
+            b.c.apply_replies(vec![ServiceReply::AgentStream {
+                thread_id: "one".into(),
+                event: zeile_services::AgentStreamEvent::Delta("Hello".into()),
+            }]);
+        });
+        b.change(
+            "a plugin that is switched off",
+            &["plugins_registry_json"],
+            s,
+            |b| {
+                b.c.plugin_manage("disable", "outline").unwrap();
+            },
+        );
+        b.change("a forge list", &["forge_list_json"], s, |b| {
+            let review = zeile_services::ReviewSummary {
+                number: 42,
+                title: "Refresh".into(),
+                state: "open".into(),
+                ..Default::default()
+            };
+            b.c.on_forge_reply(zeile_services::ForgeReply::List {
+                request_id: REPLY,
+                result: Ok((Default::default(), vec![review])),
+            });
+        });
+        b.change("a forge detail", &["forge_detail_json"], s, |b| {
+            b.c.on_forge_reply(zeile_services::ForgeReply::Detail {
+                request_id: REPLY,
+                number: 42,
+                result: Ok(Box::default()),
+            });
+        });
+        b.change("a saved value", &["storage_get"], s, |b| {
+            let (_, poke) = b.c.palette_rows("Poke storage").remove(0);
+            b.c.run_command(poke);
+        });
+        b.change("a theme", &["appearance"], s, |b| {
+            assert!(b.c.set_theme("tokyo-night"));
+        });
+        // The usage database has its own clock: other activity makes plugins look at it.
+        b.change("usage statistics", &["stats_json"], s, |b| {
+            let now = i64::try_from(crate::studio::now_ms()).unwrap();
+            crate::scenes::seed_stats(b.c.studio.stats.as_ref().unwrap(), now);
+            b.c.studio.invalidate_stats();
+            b.c.goto(2, 0);
+        });
+        b.change("a split", &["workspace_json"], s, |b| {
+            b.c.run_command(CommandId::SplitVertical);
+        });
+        b.change(
+            "another file",
+            &[
+                "buffer_id",
+                "buffer_path",
+                "buffer_kind",
+                "line_text",
+                "workspace_json",
+                "vault_graph_json",
+                "line_ending",
+            ],
+            s,
+            |b| {
+                b.c.open_text(
+                    &b.root.join("today.md"),
+                    "# Today\r\n[[main]]\r\n",
+                    LanguageId::Markdown,
+                );
+            },
+        );
+        b.change("an open note", &["vault_graph_json"], s, |b| {
+            b.keys("O[[other]]\u{1b}");
+        });
+        b.change(
+            "a file saved in the background",
+            &["workspace_json"],
+            s,
+            |b| {
+                b.keys(":w\n");
+            },
+        );
+
+        let all: BTreeSet<_> = PROBES.iter().map(|(n, _)| *n).collect();
+        assert_eq!(seen, all, "every extern needs a change that reaches it");
+    }
+
+    #[test]
+    fn plugins_do_not_run_for_changes_they_cannot_read() {
+        let mut b = Bench::new("plugin-quiet");
+        let runs = |b: &Bench| -> BTreeMap<&'static str, u64> {
+            PROBES.iter().map(|(n, _)| (*n, b.runs(n))).collect()
+        };
+        let ran = |before: &BTreeMap<&'static str, u64>, b: &Bench| -> Vec<&'static str> {
+            before
+                .iter()
+                .filter(|(n, runs)| b.runs(n) != **runs)
+                .map(|(n, _)| *n)
+                .collect()
+        };
+        let publish = |b: &mut Bench, message: &str| {
+            let path = b.root.join("main.rs");
+            let item = LspDiagnosticItem {
+                path: path.display().to_string(),
+                line: 0,
+                col: 0,
+                end_line: 0,
+                end_col: 2,
+                severity: "error".into(),
+                message: message.into(),
+                source: "test".into(),
+            };
+            b.c.set_diagnostics(path, vec![item]);
+            b.c.poll_extensions();
+        };
+
+        let before = runs(&b);
+        publish(&mut b, "first");
+        assert_eq!(ran(&before, &b), ["diagnostics_json"]);
+        // A server that repeats itself runs nobody.
+        let before = runs(&b);
+        publish(&mut b, "first");
+        assert_eq!(ran(&before, &b), [""; 0]);
+
+        let before = runs(&b);
+        b.c.goto(1, 0);
+        b.c.poll_extensions();
+        assert_eq!(
+            ran(&before, &b),
+            ["cursor_byte", "cursor_line", "selections_json"]
+        );
+
+        let before = runs(&b);
+        b.c.studio_changed();
+        for _ in 0..3 {
+            b.c.poll_extensions();
+        }
+        assert_eq!(ran(&before, &b), [""; 0], "nothing in the studio changed");
+    }
+
+    #[test]
+    fn a_batch_of_replies_refreshes_its_plugins_once() {
+        let dir = std::fs::canonicalize(test_dir("plugin-batch")).unwrap();
+        let mut c = Controller::new(ControllerOptions::isolated(&dir));
+        let id = c.open_text(&dir.join("main.rs"), "fn main() {}\n", LanguageId::Rust);
+        c.show_sidebar("outline");
+        let runs = c.plugins.plugin("outline").unwrap().run_count;
+        let revision = c.text_doc(id).unwrap().revision();
+        let symbols = |name: &str| ServiceReply::Symbols {
+            buffer_id: id,
+            revision,
+            symbols: vec![ExtractedSymbol {
+                name: name.into(),
+                kind: "function".into(),
+                line: 0,
+                depth: 0,
+            }],
+        };
+        c.apply_replies(vec![symbols("a"), symbols("b"), symbols("newest")]);
+        assert_eq!(c.plugins.plugin("outline").unwrap().run_count, runs + 1);
+        let shown = format!("{:?}", c.plugins.view("outline").unwrap());
+        assert!(shown.contains("newest"), "{shown}");
+        assert!(c.deferred_refresh.is_none());
+        // Outside a batch a refresh runs at once.
+        c.handle_reply(symbols("later"));
+        assert_eq!(c.plugins.plugin("outline").unwrap().run_count, runs + 2);
+    }
+
+    #[test]
+    fn saving_a_plugin_reloads_that_plugin_only() {
+        let dir = std::fs::canonicalize(test_dir("plugin-reload")).unwrap();
+        let modules = dir.join("modules");
+        std::fs::create_dir(&modules).unwrap();
+        std::fs::write(
+            dir.join("config.mr"),
+            "import editor\npub pure fn config() -> editor.EditorConfig { editor.EditorConfig() }\n",
+        )
+        .unwrap();
+        let source = |title: &str| {
+            format!(
+                "import editor\n\
+                 pub pure fn init() -> editor.StateEnvelope {{ editor.StateEnvelope() }}\n\
+                 pub pure fn update(s: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {{ s }}\n\
+                 pub pure fn view(s: editor.StateEnvelope) -> editor.PluginView {{ editor.PluginView(title: {title}) }}\n"
+            )
+        };
+        let mut c = Controller::new(ControllerOptions {
+            config_path: Some(dir.join("config.mr")),
+            ..ControllerOptions::isolated(&dir)
+        });
+        for name in ["one", "two"] {
+            let path = dir.join(format!("{name}.mr"));
+            std::fs::write(&path, source("\"old\"")).unwrap();
+            c.plugins.load_from_file(name, &path).unwrap();
+            c.plugins.approve_plugin(name).unwrap();
+        }
+        c.check_hot_reload();
+        // Whole seconds apart, whatever the file system's clock can tell apart.
+        let mut stamp = SystemTime::now();
+        let mut save = |path: &Path, text: &str| {
+            std::fs::write(path, text).unwrap();
+            stamp += Duration::from_secs(2);
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap();
+        };
+        let title = |c: &mut Controller, name: &str| c.render_view(name).unwrap().title;
+
+        save(&dir.join("one.mr"), &source("\"new\""));
+        c.check_hot_reload();
+        assert_eq!(title(&mut c, "one"), "new");
+        assert_eq!(c.plugins.plugin("two").unwrap().reload_count, 0);
+
+        // A reload that fails for want of a module works once the module is there.
+        let user = source("words.title()").replace(
+            "import editor\n",
+            "import editor\nimport shared.words as words\n",
+        );
+        save(&dir.join("two.mr"), &user);
+        c.check_hot_reload();
+        assert_eq!(title(&mut c, "two"), "old");
+        save(
+            &modules.join("words.mr"),
+            "import editor\npub pure fn title() -> String { \"shared\" }\n",
+        );
+        c.check_hot_reload();
+        assert_eq!(title(&mut c, "two"), "shared");
     }
 }

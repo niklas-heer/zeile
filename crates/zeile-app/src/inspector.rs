@@ -34,6 +34,9 @@ mod workshop;
 /// The sidebar name of the inspector.
 pub(crate) const INSPECTOR: &str = "inspector";
 
+/// Seconds between rebuilds of a shown inspector while nothing it watches changed.
+const INSPECTOR_RECHECK: f64 = 0.25;
+
 /// Replay rows listed at once.
 const MAX_REPLAY_ROWS: usize = 14;
 
@@ -439,6 +442,22 @@ impl Controller {
             document,
         }];
         self.bump();
+    }
+
+    /// Keeps the shown inspector current between frames. Its document covers every plugin
+    /// and replay, so it is rebuilt when a plugin ran or anything on screen changed, and
+    /// otherwise only every [`INSPECTOR_RECHECK`].
+    pub(crate) fn poll_inspector(&mut self, now: f64) {
+        if !self.inspector_open() {
+            return;
+        }
+        let runs = self.plugins.active_plugins().map(|p| p.run_count).sum();
+        let (version, seen_runs, at) = self.inspector_seen;
+        if (version, seen_runs) == (self.version, runs) && (now - at).abs() < INSPECTOR_RECHECK {
+            return;
+        }
+        self.refresh_inspector();
+        self.inspector_seen = (self.version, runs, now);
     }
 
     /// Runs an inspector button.

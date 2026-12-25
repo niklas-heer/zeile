@@ -14,7 +14,7 @@ use zeile_protocol::{
     UiDocument,
 };
 
-use crate::{controller::Controller, convert};
+use crate::{controller::Controller, convert, plugins::Part};
 
 /// The live plugin output, only if it is fresh and describes `buffer` at `revision`.
 fn fresh_view(plugin: &LoadedPlugin) -> Option<&zeile_protocol::PluginView> {
@@ -265,7 +265,7 @@ impl Controller {
         if old.symbols != self.extensions.tools.symbols
             || (!old.symbols.is_empty() && old.buffer != self.extensions.tools.buffer)
         {
-            self.inputs_rev += 1;
+            self.part_changed(Part::Symbols);
             self.refresh_plugin("outline");
             self.bump();
         }
