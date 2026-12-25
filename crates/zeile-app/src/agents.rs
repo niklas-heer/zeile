@@ -17,6 +17,7 @@ mod actions;
 mod bench;
 mod catalog;
 mod lab;
+mod live;
 mod saver;
 mod stats;
 pub(crate) use stats::usage_report;

@@ -70,7 +70,8 @@ mod test_support;
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 pub use agent::{
-    AgentActivitySnapshot, AgentEdit, AgentTask, MAX_LOG_LINES, MAX_RECENT_EDITS, diff_line_summary,
+    AgentActivitySnapshot, AgentEdit, AgentTask, LiveLink, MAX_LOG_LINES, MAX_RECENT_EDITS,
+    diff_line_summary,
 };
 pub use agent_providers::{
     AgentCliInvocation, AgentStreamChunk, ProviderLane, ProviderStatus, RuntimeMode,

@@ -4,6 +4,9 @@
 //! [`AgentEdit::from_texts`] (built on [`diff_line_summary`]) turns the old and new text
 //! into an edit event that Zeile can jump to.
 
+use std::fmt;
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
 
@@ -12,6 +15,26 @@ pub const MAX_RECENT_EDITS: usize = 50;
 
 /// Most log lines kept per task in [`AgentTask::log`].
 pub const MAX_LOG_LINES: usize = 200;
+
+/// What an agent needs to reach the running editor with `zeile mcp`. The person grants it
+/// per thread, and the editor revokes the token when that grant ends.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LiveLink {
+    /// Absolute path of the `zeile` that belongs to the running editor.
+    pub program: PathBuf,
+    pub socket: PathBuf,
+    /// Lets the holder in without a prompt. Never an argument, a log line or a stored value.
+    pub token: String,
+}
+
+impl fmt::Debug for LiveLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LiveLink")
+            .field("program", &self.program)
+            .field("socket", &self.socket)
+            .finish_non_exhaustive()
+    }
+}
 
 /// One change an agent made to a file.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
@@ -167,6 +190,20 @@ pub fn diff_line_summary(old: &str, new: &str) -> (usize, usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_live_link_never_prints_its_token() {
+        let link = LiveLink {
+            program: "/opt/zeile".into(),
+            socket: "/run/zeile/1.sock".into(),
+            token: "s3cret-token".into(),
+        };
+        let text = format!("{link:?}");
+        assert!(
+            text.contains("/opt/zeile") && !text.contains("s3cret"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn diff_summary_counts_lines() {
