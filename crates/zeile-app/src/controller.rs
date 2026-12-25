@@ -2921,6 +2921,7 @@ impl Controller {
         self.extensions.data = None;
         self.authoring = Default::default();
         self.save_session();
+        self.agents.flush();
         self.hub.shutdown();
     }
 

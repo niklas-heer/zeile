@@ -504,7 +504,6 @@ impl AgentStudio {
 
     /// Writes every pending change before returning. Must run before the process exits, which
     /// may happen without running destructors.
-    #[allow(dead_code, reason = "Controller::shutdown_now has yet to call it")]
     pub(crate) fn flush(&mut self) {
         self.persist_streamed();
         if let Some(store) = &self.store {
