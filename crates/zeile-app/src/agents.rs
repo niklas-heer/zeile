@@ -35,7 +35,7 @@ use zeile_services::{
     ThreadStatus, create_thread_worktree, remove_thread_worktree,
 };
 use zeile_ui_rune::{
-    AgentApprovalView, AgentCompareView, AgentComposer, AgentField, AgentFilePill,
+    AgentApprovalView, AgentCompareView, AgentComposer, AgentField, AgentFilePill, AgentLive,
     AgentProjectGroup, AgentProviderView, AgentRole, AgentRuntimeMode, AgentStudioCmd,
     AgentStudioView, AgentThreadDetail, AgentThreadRow, AgentThreadState, AgentToolCallView,
     AgentTurnView,
@@ -286,6 +286,7 @@ pub(crate) struct AgentStudio {
     pub(crate) model_menu: bool,
     catalog: catalog::Catalog,
     media: Vec<zeile_services::AgentAttachment>,
+    live: live::Live,
     steering: BTreeMap<String, String>,
     trial: lab::Trial,
     access: Option<access::Scan>,
@@ -317,6 +318,9 @@ pub(crate) struct AgentStudio {
 /// Never resolve the recipient or permissions from whichever composer is now open.
 struct FollowUp {
     interrupt: bool,
+    /// Typed into the Ask field.
+    ask: bool,
+    live: Option<zeile_protocol::live::LiveScope>,
     effort: String,
     text: String,
     media: Vec<zeile_services::AgentAttachment>,
@@ -375,6 +379,7 @@ impl AgentStudio {
             input: String::new(),
             query: String::new(),
             notice: String::new(),
+            live: Default::default(),
             steering: Default::default(),
             trial: Default::default(),
             access: None,
@@ -517,6 +522,30 @@ impl AgentStudio {
         self.active.clone_from(&thread.id);
         self.threads.retain(|t| t.id != thread.id);
         self.threads.insert(0, thread);
+    }
+
+    /// `text` for thread `id` once its running turn is over, `None` without that thread.
+    fn follow_up(
+        &self,
+        id: &str,
+        text: String,
+        media: Vec<zeile_services::AgentAttachment>,
+        ask: bool,
+    ) -> Option<FollowUp> {
+        let t = self.thread(id)?;
+        Some(FollowUp {
+            interrupt: false,
+            ask,
+            live: self.live.scope(id),
+            effort: self.effort(&t.provider_id, &t.model),
+            text,
+            provider: t.provider_id.clone(),
+            binary: self.prefs.paths.get(&t.provider_id).cloned(),
+            model: t.model.clone(),
+            mode: t.runtime_mode,
+            media,
+            paused: false,
+        })
     }
 
     fn next_id(&mut self) -> String {
@@ -831,6 +860,7 @@ impl AgentStudio {
             show_providers: self.show_providers,
             provider_menu: self.provider_menu,
             model_menu: self.model_menu,
+            live: self.live_view(),
             compare,
         };
         self.describe_model(&mut view);
@@ -915,6 +945,7 @@ impl Controller {
             self.agents.notice.clear();
             self.agents.provider_menu = false;
             self.agents.model_menu = false;
+            self.agents.live.menu = false;
             self.agents.compare = None;
             self.agents.view = None;
             self.bump();
@@ -1076,6 +1107,7 @@ impl Controller {
         a.field = None;
         a.model_menu = false;
         a.provider_menu = false;
+        a.live.drop_draft();
     }
 
     fn agent_draft(&mut self, project: Option<PathBuf>) {
@@ -1193,8 +1225,11 @@ impl Controller {
         } else if !settled {
             self.agents.query.clear();
             self.select_agent_thread(id);
-        } else if self.agents.active == id {
-            self.show_agent_list(false);
+        } else {
+            self.end_agent_live(id);
+            if self.agents.active == id {
+                self.show_agent_list(false);
+            }
         }
     }
 
@@ -1238,6 +1273,8 @@ impl Controller {
                     | AgentStudioCmd::SelectProvider(_)
                     | AgentStudioCmd::SelectModel(_)
                     | AgentStudioCmd::CycleRuntimeMode
+                    | AgentStudioCmd::SetLive(_)
+                    | AgentStudioCmd::ToggleLiveMenu
                     | AgentStudioCmd::ToggleWorktree
                     | AgentStudioCmd::BeginField(_)
                     | AgentStudioCmd::DeleteThread(_)
@@ -1252,6 +1289,8 @@ impl Controller {
                     | AgentStudioCmd::SendPrompt
                     | AgentStudioCmd::Steer
                     | AgentStudioCmd::CycleRuntimeMode
+                    | AgentStudioCmd::SetLive(_)
+                    | AgentStudioCmd::ToggleLiveMenu
                     | AgentStudioCmd::ToggleWorktree
                     | AgentStudioCmd::StopThread
                     | AgentStudioCmd::Approve
@@ -1505,6 +1544,7 @@ impl Controller {
                         if self.agents.active.is_empty() {
                             self.agents.composer.model = model;
                             self.agents.composer.runtime = AgentRuntimeMode::Approval;
+                            self.agents.live.drop_draft();
                         }
                         self.agents.composer.provider_id = id.clone();
                         self.agents.show_providers = false;
@@ -1533,6 +1573,12 @@ impl Controller {
                     t.runtime_mode = runtime_from_ui(next);
                     self.agents.persist_later(&id);
                 }
+            }
+            AgentStudioCmd::SetLive(scope) => self.set_agent_live(scope),
+            AgentStudioCmd::ToggleLiveMenu => {
+                self.agents.live.menu = !self.agents.live.menu;
+                self.agents.provider_menu = false;
+                self.agents.model_menu = false;
             }
             AgentStudioCmd::ToggleWorktree => {
                 if self.agents.active.is_empty() {
@@ -1570,6 +1616,7 @@ impl Controller {
             AgentStudioCmd::ToggleProviderMenu => {
                 self.agents.provider_menu = !self.agents.provider_menu;
                 self.agents.model_menu = false;
+                self.agents.live.menu = false;
             }
             AgentStudioCmd::ToggleModelMenu => {
                 self.agents.model_menu = !self.agents.model_menu;
@@ -1579,10 +1626,12 @@ impl Controller {
                     self.scan_models(false, false);
                 }
                 self.agents.provider_menu = false;
+                self.agents.live.menu = false;
             }
             AgentStudioCmd::CloseMenus => {
                 self.agents.provider_menu = false;
                 self.agents.model_menu = false;
+                self.agents.live.menu = false;
             }
         }
         self.agents_changed();
@@ -1724,6 +1773,7 @@ impl Controller {
             ..AgentThread::default()
         });
         self.agents.draft_project = None;
+        self.agents.live.adopt_draft(&id);
         Ok(id)
     }
 
@@ -1782,18 +1832,10 @@ impl Controller {
                 a.notice = "One message is already queued. This draft stays here.".into();
                 return;
             }
-            let next = FollowUp {
-                interrupt: false,
-                effort: a.effort(&t.provider_id, &t.model),
-                text: prompt,
-                provider: t.provider_id.clone(),
-                binary: a.prefs.paths.get(&t.provider_id).cloned(),
-                model: t.model.clone(),
-                mode: t.runtime_mode,
-                media: std::mem::take(&mut a.media),
-                paused: false,
-            };
-            a.queued.insert(id, next);
+            let media = std::mem::take(&mut a.media);
+            if let Some(next) = a.follow_up(&id, prompt, media, false) {
+                a.queued.insert(id, next);
+            }
             a.composer.text.clear();
             a.local_result.clear();
             return;
@@ -1808,10 +1850,22 @@ impl Controller {
     fn start_studio_turn(
         &mut self,
         id: String,
-        mut prompt: String,
+        prompt: String,
         media: Vec<zeile_services::AgentAttachment>,
     ) {
+        self.start_turn(id, prompt, media, false);
+    }
+
+    /// `ask` marks a wish from the Ask field.
+    fn start_turn(
+        &mut self,
+        id: String,
+        mut prompt: String,
+        media: Vec<zeile_services::AgentAttachment>,
+        ask: bool,
+    ) {
         let live = self.agents_live();
+        let link = self.connect_agent(&id);
         let binary_override = self
             .agents
             .thread(&id)
@@ -1848,6 +1902,13 @@ impl Controller {
         t.status = ThreadStatus::Working;
         t.updated_ms = now;
         let attachments = zeile_services::AgentAttachment::prepare(&media, &mut prompt);
+        if ask {
+            prompt = live::with_ask_note(&prompt);
+        }
+        let (link, unconnected) = match link {
+            Ok(link) => (link, None),
+            Err(why) => (None, Some(why)),
+        };
         // Resolve the previous session model before inserting the new assistant row.
         let req = AgentRunRequest {
             effort,
@@ -1874,12 +1935,17 @@ impl Controller {
                 .map(|turn| turn.model.clone()),
             prompt,
             binary_override,
-            live: None,
+            live: link,
         };
         let turn = assistant_turn(t);
         turn.effort.clone_from(&req.effort);
         turn.model.clone_from(&req.model);
-        if live && let Err(e) = self.hub.start_agent_turn(req) {
+        let started = match unconnected {
+            Some(why) => Err(why),
+            None if live => self.hub.start_agent_turn(req),
+            None => Ok(()),
+        };
+        if let Err(e) = started {
             self.apply_agent_event(&id, AgentStreamEvent::Failed(e));
         }
         self.agents.persist_later(&id);
@@ -1915,6 +1981,7 @@ impl Controller {
                 self.toast("warning", "Worktree kept", &e);
             }
         }
+        self.end_agent_live(id);
         self.agents.threads.retain(|x| x.id != id);
         if let Some(store) = &self.agents.store
             && let Err(e) = store.delete(id)
@@ -2182,6 +2249,8 @@ impl Controller {
             }
         }
         if terminal {
+            self.agents.live.turn_ended(id);
+            self.report_asked_turn(id, interrupted);
             let a = &mut self.agents;
             if !a.open || a.active != id || a.show_providers || a.compare.is_some() {
                 a.unread.insert(id.into());
@@ -2205,10 +2274,14 @@ impl Controller {
                         && t.model == q.model
                         && a.effort(&t.provider_id, &t.model) == q.effort
                         && t.runtime_mode == q.mode
+                        && a.live.scope(id) == q.live
                         && a.prefs.paths.get(&q.provider) == q.binary.as_ref()
                 });
                 if (completed || (interrupted && q.interrupt)) && unchanged && !q.paused {
-                    self.start_studio_turn(id.into(), q.text, q.media);
+                    if q.ask {
+                        self.agents.live.ask(id);
+                    }
+                    self.start_turn(id.into(), q.text, q.media, q.ask);
                 } else {
                     q.paused = true;
                     a.queued.insert(id.into(), q);

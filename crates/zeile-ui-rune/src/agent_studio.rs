@@ -265,6 +265,8 @@ pub struct AgentStudioView {
     pub show_providers: bool,
     pub provider_menu: bool,
     pub model_menu: bool,
+    /// Whether the agent of this thread, or of the next one, may change the window.
+    pub live: AgentLive,
     /// Side-by-side comparison of two threads, replacing the conversation while open.
     pub compare: Option<AgentCompareView>,
 }
@@ -706,7 +708,10 @@ pub enum AgentStudioCmd {
     ToggleProviders,
     ToggleProviderMenu,
     ToggleModelMenu,
-    /// Close the provider and model menus.
+    /// Let the agent of this thread, or of the next one, change the window, or stop it.
+    SetLive(Option<zeile_protocol::live::LiveScope>),
+    ToggleLiveMenu,
+    /// Close the provider, model and Live menus.
     CloseMenus,
     /// Select the thread `delta` rows away in the rail.
     MoveThread(i32),
@@ -780,10 +785,14 @@ pub fn agent_key(v: &AgentStudioView, key: KeyInput) -> Option<UiCommand> {
                 .and_then(|c| agent(FilterModels(format!("{q}{c}")))),
         };
     }
-    let menus = v.provider_menu || v.model_menu;
+    let menus = v.provider_menu || v.model_menu || v.live.menu;
     if key.alt && !key.ctrl && !key.super_key {
         return match key.key {
-            LogicalKey::Char('m' | 'w' | 'a' | 'd' | 's') if v.settled || v.show_providers => None,
+            LogicalKey::Char('m' | 'w' | 'a' | 'd' | 's' | 'e')
+                if v.settled || v.show_providers =>
+            {
+                None
+            }
             LogicalKey::Up | LogicalKey::Char('k') => agent(AgentStudioCmd::MoveThread(-1)),
             LogicalKey::Down | LogicalKey::Char('j') => agent(AgentStudioCmd::MoveThread(1)),
             LogicalKey::Char('r') if !v.show_providers && !v.settled => {
@@ -800,6 +809,11 @@ pub fn agent_key(v: &AgentStudioView, key: KeyInput) -> Option<UiCommand> {
                 .as_ref()
                 .and_then(|t| agent(AgentStudioCmd::Settle(t.id.clone()))),
             LogicalKey::Char('m') => agent(AgentStudioCmd::CycleRuntimeMode),
+            LogicalKey::Char('e') if v.live.unavailable.is_empty() => {
+                agent(AgentStudioCmd::SetLive(live::next(v.live.scope)))
+            }
+            // Opens the explanation.
+            LogicalKey::Char('e') => agent(AgentStudioCmd::ToggleLiveMenu),
             LogicalKey::Char('w') if v.thread.is_none() => agent(AgentStudioCmd::ToggleWorktree),
             LogicalKey::Char('p') => agent(AgentStudioCmd::ToggleProviders),
             LogicalKey::Char('f') => agent(AgentStudioCmd::ToggleFollow),
@@ -915,8 +929,10 @@ fn pending(v: &AgentStudioView) -> bool {
 // ----- view ----------------------------------------------------------------------------
 
 mod input;
+mod live;
 mod markdown;
 pub(crate) use input::pasted;
+pub use live::AgentLive;
 
 #[derive(Default)]
 pub(crate) struct StudioUi {
@@ -2668,6 +2684,7 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
             c.runtime == AgentRuntimeMode::Full,
             AgentStudioCmd::CycleRuntimeMode,
         ))
+        .child(live::switch(t, v))
         .child(if v.thread.is_none() {
             button_pill(
                 t,
@@ -2741,9 +2758,15 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
     if v.model_menu {
         box_ = box_.child(model_menu(t, v, height));
     } else {
-        box_ = box_.child(input).child(controls);
+        box_ = box_
+            .children(live::reminder(t, v))
+            .child(input)
+            .child(controls);
         if v.provider_menu {
             box_ = box_.child(provider_menu(t, v));
+        }
+        if v.live.menu {
+            box_ = box_.child(live::menu(t, v));
         }
     }
     row()
