@@ -343,14 +343,17 @@ impl Controller {
     }
 }
 
-// Until the live sessions of the app provide them.
-impl Controller {
+/// Stands in until the app's live sessions land. Their methods of the same names win.
+#[allow(dead_code)]
+trait LiveLinks {
     fn live_link(&mut self, _thread: &str, _scope: LiveScope) -> Option<LiveLink> {
         None
     }
 
     fn revoke_live_link(&mut self, _thread: &str) {}
 }
+
+impl LiveLinks for Controller {}
 
 #[cfg(test)]
 mod tests {
