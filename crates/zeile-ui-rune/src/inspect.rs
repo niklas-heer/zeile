@@ -153,10 +153,19 @@ fn pick(s: &mut UiState, hit: Option<Hit>) {
     .filter(|n| !n.is_empty())
     .map(str::to_owned)
     .unwrap_or(hit.node);
+    if crate::live::pointed_at(s, &hit.target, &node) {
+        return;
+    }
     s.host.command(UiCommand::InspectElement {
         target: hit.target,
         node,
     });
+}
+
+/// Picks the highlighted element, as `Enter` does.
+pub(crate) fn pick_highlighted(s: &mut UiState) {
+    let hit = s.inspect.hover();
+    pick(s, hit);
 }
 
 /// `Ctrl+Shift+I`, or `Cmd+Shift+I` on macOS.

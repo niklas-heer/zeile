@@ -6,6 +6,7 @@
 use rune::tok::TextStyle;
 use rune::{Color, Cx, El, Icon, Tx, col, el, icon, row, text};
 
+use super::place::{Anchor, Place, floating};
 use super::{LiveChangeState, LiveChangeView, LiveCmd, LiveUi, grant, mark, plain, send};
 use crate::icons;
 use crate::motion;
@@ -35,7 +36,7 @@ pub(super) fn shown(s: &UiState) -> bool {
         && (s.host.live().is_some_and(LiveUi::has_bar) || grant::waiting(s).is_some())
 }
 
-/// Height the bar and the agent's pill take at the bottom, for what floats above them.
+/// Height the bar and the agent's pill take at their edge, for what floats next to them.
 pub(super) fn height(s: &UiState) -> f32 {
     if !shown(s) {
         return 0.0;
@@ -55,28 +56,41 @@ fn hud_shown(s: &UiState) -> bool {
         && s.host.settings_view().is_none()
 }
 
-pub(super) fn dock(s: &UiState, t: &Theme, cx: &Cx<UiState>, hud: Option<El>) -> Option<El> {
+pub(super) fn dock(
+    s: &UiState,
+    t: &Theme,
+    cx: &Cx<UiState>,
+    a: &Anchor,
+    hud: Option<El>,
+) -> Option<El> {
     if !shown(s) {
         return None;
     }
     let live = s.host.live()?;
-    let a = super::anchor(s, cx);
     let window_w = cx.window_size().0;
-    let mut stack = col().key(DOCK).gap(GAP).items_center();
+    let place = s.live.place.now();
+    let mut parts = Vec::new();
     if !s.live.ask.open
         && let Some(open) = s.live.card
         && !live.changes.is_empty()
     {
         s.focus_zones.borrow_mut().push(CARD.to_owned());
-        stack = stack.child(card(t, live, open, CARD_W.min(window_w - 24.0)));
+        parts.push(card(t, live, open, CARD_W.min(window_w - 24.0)));
     }
     s.focus_zones.borrow_mut().push(BAR.to_owned());
-    Some(super::floating(
+    parts.extend(hud);
+    parts.push(bar(s, t, live, a.width));
+    // The bar is always nearest to its edge, and the card opens away from it.
+    if place == Place::Top {
+        parts.reverse();
+    }
+    Some(floating(
         "live-bar-dock",
-        &a,
+        a,
+        place,
         0.0,
         window_w,
-        stack.children(hud).child(bar(s, t, live, a.width)),
+        col().key(DOCK).gap(GAP).items_center().children(parts),
     ))
 }
 
@@ -454,7 +468,7 @@ fn chip_shell(t: &Theme, key: String, tone: Color, on: bool) -> El {
 }
 
 /// A control that clicks without taking focus, and that the keyboard can reach.
-fn pressable(e: El, t: &Theme) -> El {
+pub(super) fn pressable(e: El, t: &Theme) -> El {
     e.role("button")
         .focusable(true)
         .keyboard_focus_only()

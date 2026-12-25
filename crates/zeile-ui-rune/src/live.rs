@@ -11,6 +11,7 @@ mod grant;
 mod layout;
 mod mark;
 mod model;
+mod place;
 mod pulse;
 
 use rune::{Cx, El, Ime, Key, KeyEvent, Mods, Tx, el};
@@ -38,6 +39,7 @@ pub(crate) struct LiveState {
     end_until: Option<f64>,
     pulses: pulse::Pulses,
     layout: layout::Layout,
+    place: place::Placement,
 }
 
 impl LiveState {
@@ -83,6 +85,7 @@ fn send(s: &mut UiState, cmd: LiveCmd) {
 fn pause(s: &mut UiState) {
     s.live.card = None;
     grant::refuse(s);
+    ask::stop_pointing(s);
     if s.host.live().is_some_and(|l| !l.paused) {
         send(s, LiveCmd::Pause);
     }
@@ -120,12 +123,18 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> Option<bool
         return Some(true);
     }
     s.live.typed_at = Some(tx.clock());
+    // A click may just have ended pointing. This key is for the field already.
+    ask::after_pointing(s, tx);
     // Approval and quit prompts own the keyboard.
     if s.trusted_prompt() {
         return None;
     }
     if is_ask_chord(ev, tx) {
-        ask::toggle(s, tx);
+        if s.inspect.active() {
+            ask::from_inspect(s, tx);
+        } else {
+            ask::toggle(s, tx);
+        }
         return Some(true);
     }
     if let Some(used) = ask::on_key(s, ev, tx) {
@@ -190,6 +199,7 @@ pub(crate) fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed |= ask::poll(s, now, tx);
+    changed |= place::poll(s, now, tx);
     changed |= pulse::poll(s, now, tx);
     changed |= layout::poll(s, now, tx);
     if let Some(until) = s.live.end_until {
@@ -203,6 +213,11 @@ pub(crate) fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Inspect mode is about to report an element. `true` when the Ask field wanted it instead.
+pub(crate) fn pointed_at(s: &mut UiState, target: &str, node: &str) -> bool {
+    ask::pointed_at(s, target, node)
+}
+
 /// Whether the bar is up, and so takes in the agent's pill.
 pub(crate) fn bar_shown(s: &UiState) -> bool {
     bar::shown(s)
@@ -214,16 +229,19 @@ pub(crate) fn bar_layer(s: &UiState, t: &Theme, cx: &Cx<UiState>, hud: Option<El
     s.live
         .layout
         .note_drawn(s.host.live().and_then(|l| l.layout_request.as_ref()));
-    bar::dock(s, t, cx, hud)
+    let anchor = place::anchor(s, cx);
+    place::settle(s, cx, &anchor);
+    bar::dock(s, t, cx, &anchor, hud)
 }
 
-/// The Ask field and the outlines around what just changed.
+/// The Ask field, how to point at something for it, and the outlines around what just changed.
 pub(crate) fn top_layer(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Vec<El> {
     if s.trusted_prompt() || s.host.live().is_none() {
         return Vec::new();
     }
     let mut out = pulse::outlines(s, t, cx);
     out.extend(ask::field(s, t, cx));
+    out.extend(ask::pointing_hint(s, t));
     out
 }
 
@@ -234,98 +252,13 @@ pub(crate) fn prompt(s: &UiState, t: &Theme, window: (f32, f32)) -> Option<El> {
 
 /// Keeps a toast clear of the bar: how far to lift the stack in the bottom right corner.
 pub(crate) fn toast_lift(s: &UiState, cx: &Cx<UiState>, toast_w: f32) -> f32 {
-    if !bar::shown(s) {
+    if !bar::shown(s) || s.live.place.now() != place::Place::Bottom {
         return 0.0;
     }
     let (w, h) = cx.window_size();
     cx.window_layout(bar::DOCK)
         .filter(|[x, _, bw, _]| x + bw + 12.0 > w - toast_w)
         .map_or(0.0, |[_, y, ..]| (h - y).max(0.0))
-}
-
-/// Where floating live controls sit: the horizontal centre and the gap below them.
-struct Anchor {
-    center: f32,
-    bottom: f32,
-    /// Room for a control centred there.
-    width: f32,
-}
-
-fn anchor(s: &UiState, cx: &Cx<UiState>) -> Anchor {
-    const GAP: f32 = 18.0;
-    /// Panes narrower than this leave the middle of the window as the better place.
-    const MIN_PANES_W: f32 = 560.0;
-    let (w, h) = cx.window_size();
-    let whole = |bottom: f32| Anchor {
-        center: w * 0.5,
-        bottom,
-        width: w - 24.0,
-    };
-    if s.zen.get() {
-        // Clear of the pill that shows the `:` line.
-        return whole(56.0);
-    }
-    if s.host.agent_studio().is_some() {
-        return match cx.window_layout("agent-composer-dock") {
-            Some([x, y, cw, _]) if cw > 0.0 => {
-                let mut top = y;
-                if let Some([_, ay, aw, _]) = cx.window_layout("agent-approval")
-                    && aw > 0.0
-                {
-                    top = top.min(ay);
-                }
-                Anchor {
-                    center: if cw >= MIN_PANES_W {
-                        x + cw * 0.5
-                    } else {
-                        w * 0.5
-                    },
-                    bottom: h - top + 10.0,
-                    width: if cw >= MIN_PANES_W {
-                        cw - 24.0
-                    } else {
-                        w - 24.0
-                    },
-                }
-            }
-            _ => whole(crate::metrics::STATUS_H + GAP),
-        };
-    }
-    let area = cx
-        .window_layout("panes")
-        .filter(|r| r[2] > 0.0 && r[3] > 0.0)
-        .or_else(|| cx.window_layout("body"));
-    match area {
-        Some([x, y, aw, ah]) if ah > 0.0 => {
-            let bottom = (h - (y + ah)).max(0.0) + GAP;
-            if aw >= MIN_PANES_W {
-                Anchor {
-                    center: x + aw * 0.5,
-                    bottom,
-                    width: aw - 24.0,
-                }
-            } else {
-                whole(bottom)
-            }
-        }
-        _ => whole(crate::metrics::STATUS_H + GAP),
-    }
-}
-
-/// A full-width strip that centres `child` on the anchor and lets presses beside it through.
-fn floating(key: &str, a: &Anchor, lift: f32, window_w: f32, child: El) -> El {
-    // The strip is as wide as twice the nearer edge distance, so its middle is the anchor.
-    let half = a.center.min(window_w - a.center).max(0.0);
-    rune::row()
-        .key(key.to_owned())
-        .pin(
-            Some(a.center - half),
-            None,
-            Some(window_w - a.center - half),
-            Some(a.bottom + lift),
-        )
-        .justify_center()
-        .child(child)
 }
 
 /// The violet dot of someone at work, or its outline while they wait.
