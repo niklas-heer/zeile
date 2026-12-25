@@ -1,0 +1,745 @@
+//! `zeile mcp`: the live session as tools for a coding agent, over standard input and
+//! output (Model Context Protocol, JSON-RPC 2.0, one message per line).
+//!
+//! The main thread reads and answers what needs no editor. A second thread works through
+//! the tool calls in order, so a slow one never keeps the agent from getting a `ping`
+//! back. It connects on the first call: an agent that has these tools and does not use
+//! them never bothers the person.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::sync::mpsc::{self, TrySendError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use zeile_protocol::Action;
+use zeile_protocol::live::{LiveErrorCode, LiveRequest, MAX_LIVE_LINE_BYTES, live_plugin_name};
+use zeile_services::live::{Line, LineReader, LiveClientError, MAX_LIVE_CLIENT_NAME};
+
+use super::{Knock, LiveEnv, Paint, Session, answer_text, client_error_text, guide, parse_place};
+
+/// Versions this server can speak, newest first. They do not differ in what it uses.
+/// Agents that know the version of 2026 first try `server/discover`, get "method not
+/// found" and go on with `initialize`.
+const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// How long one call waits for the person to let the agent in. Shorter than the time
+/// after which agents give up on a tool, so the agent gets to explain what is going on.
+const CONSENT_WAIT: Duration = Duration::from_secs(25);
+/// Time to finish the calls in progress after the agent hung up.
+const GOODBYE_WAIT: Duration = Duration::from_secs(5);
+const MAX_WAITING_CALLS: usize = 32;
+
+/// JSON-RPC error codes.
+const PARSE_ERROR: i64 = -32700;
+const INVALID_REQUEST: i64 = -32600;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+const BUSY: i64 = -32000;
+
+struct ToolCall {
+    id: Value,
+    name: String,
+    arguments: Value,
+}
+
+/// Serves until `input` ends.
+pub(super) fn serve<R, W>(input: R, output: W, env: LiveEnv, instance: Option<u32>)
+where
+    R: Read,
+    W: Write + Send + 'static,
+{
+    let output = Arc::new(Mutex::new(output));
+    let client = Arc::new(Mutex::new("A coding agent".to_owned()));
+    let (calls, waiting) = mpsc::sync_channel::<ToolCall>(MAX_WAITING_CALLS);
+    let (done, finished) = mpsc::channel::<()>();
+    let worker = {
+        let (output, client) = (Arc::clone(&output), Arc::clone(&client));
+        std::thread::Builder::new()
+            .name("mcp-calls".into())
+            .spawn(move || {
+                let _done = done;
+                let mut editor = Editor::new(env, instance);
+                while let Ok(call) = waiting.recv() {
+                    let name = client
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    let (text, failed) = match editor.call(&name, &call.name, call.arguments) {
+                        Ok(text) => (text, false),
+                        Err(text) => (text, true),
+                    };
+                    send(
+                        &output,
+                        &json!({ "jsonrpc": "2.0", "id": call.id, "result": {
+                            "content": [{ "type": "text", "text": text }],
+                            "isError": failed,
+                        }}),
+                    );
+                }
+            })
+    };
+    if worker.is_err() {
+        return;
+    }
+
+    // Sources arrive with JSON escapes on top of the escapes of the socket's messages.
+    let mut lines = LineReader::new(input, MAX_LIVE_LINE_BYTES * 2);
+    loop {
+        let line = match lines.next_line() {
+            Ok(Line::Text(line)) => line,
+            Ok(Line::TooLong) => {
+                send(
+                    &output,
+                    &failure(Value::Null, INVALID_REQUEST, "message too long"),
+                );
+                continue;
+            }
+            Ok(Line::End) | Err(_) => break,
+        };
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let answer = match serde_json::from_slice::<Value>(&line) {
+            Ok(message) => handle(&message, &client, &calls),
+            Err(e) => Some(failure(Value::Null, PARSE_ERROR, &e.to_string())),
+        };
+        if let Some(answer) = answer {
+            send(&output, &answer);
+        }
+    }
+    drop(calls);
+    let _ = finished.recv_timeout(GOODBYE_WAIT);
+}
+
+fn send<W: Write>(output: &Mutex<W>, message: &Value) {
+    let mut output = output.lock().unwrap_or_else(PoisonError::into_inner);
+    let _ = writeln!(output, "{message}");
+    let _ = output.flush();
+}
+
+fn failure(id: Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+/// Answers a message, or queues it when it needs the editor.
+fn handle(
+    message: &Value,
+    client: &Mutex<String>,
+    calls: &mpsc::SyncSender<ToolCall>,
+) -> Option<Value> {
+    let Some(method) = message.get("method").and_then(Value::as_str) else {
+        // An answer to a request this server never made is nothing to complain about.
+        let is_answer = message.get("result").is_some() || message.get("error").is_some();
+        return (!is_answer).then(|| failure(Value::Null, INVALID_REQUEST, "no method"));
+    };
+    // Notifications get no answer, not even when they are unknown.
+    let id = message.get("id").filter(|id| !id.is_null())?.clone();
+    let params = message.get("params").unwrap_or(&Value::Null);
+    let result = match method {
+        "initialize" => {
+            if let Some(info) = params.get("clientInfo") {
+                *client.lock().unwrap_or_else(PoisonError::into_inner) = client_name(info);
+            }
+            let wanted = params.get("protocolVersion").and_then(Value::as_str);
+            let version = VERSIONS
+                .into_iter()
+                .find(|v| Some(*v) == wanted)
+                .unwrap_or(VERSIONS[0]);
+            json!({
+                "protocolVersion": version,
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": "zeile",
+                    "title": "Zeile",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "instructions": guide::INSTRUCTIONS,
+            })
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({ "tools": tools() }),
+        "tools/call" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            if !tools().iter().any(|tool| tool["name"] == name) {
+                return Some(failure(id, INVALID_PARAMS, "unknown tool"));
+            }
+            let call = ToolCall {
+                id: id.clone(),
+                name: name.to_owned(),
+                arguments: params.get("arguments").cloned().unwrap_or(json!({})),
+            };
+            return match calls.try_send(call) {
+                Ok(()) => None,
+                Err(TrySendError::Full(_)) => Some(failure(
+                    id,
+                    BUSY,
+                    "too many calls at once, wait for an answer",
+                )),
+                Err(TrySendError::Disconnected(_)) => Some(failure(id, BUSY, "shutting down")),
+            };
+        }
+        _ => return Some(failure(id, METHOD_NOT_FOUND, "method not found")),
+    };
+    Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+/// What to call the agent in the window.
+fn client_name(info: &Value) -> String {
+    let field = |key| info.get(key).and_then(Value::as_str).unwrap_or("");
+    let name = match field("name") {
+        "claude-code" => "Claude Code",
+        "codex-mcp-client" => "Codex",
+        name if field("title").is_empty() => name,
+        _ => field("title"),
+    };
+    let name: String = name
+        .chars()
+        .filter(|c| c.is_alphanumeric() || " -_.()/".contains(*c))
+        .take(MAX_LIVE_CLIENT_NAME)
+        .collect();
+    if name.trim().is_empty() {
+        "A coding agent".into()
+    } else {
+        name
+    }
+}
+
+/// The connection to the editor, as far as it got.
+enum Link {
+    None,
+    /// The person has not answered yet.
+    Asked(Knock),
+    Open(Session),
+    /// The person said no. Asking again on the next call would wear them down.
+    Denied(String),
+}
+
+pub(super) struct Editor {
+    env: LiveEnv,
+    instance: Option<u32>,
+    link: Link,
+    pub(super) consent_wait: Duration,
+}
+
+impl Editor {
+    pub(super) fn new(env: LiveEnv, instance: Option<u32>) -> Self {
+        Self {
+            env,
+            instance,
+            link: Link::None,
+            consent_wait: CONSENT_WAIT,
+        }
+    }
+
+    /// Runs one tool. Both results are text for the agent.
+    pub(super) fn call(
+        &mut self,
+        client: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<String, String> {
+        let mut request = request(tool, arguments)?;
+        let session = self.session(client)?;
+        // An agent that goes on from its own last put need not repeat the generation. If
+        // someone else changed the module since, the editor still refuses.
+        if let LiveRequest::Put { name, base, .. } = &mut request
+            && base.is_none()
+        {
+            *base = live_plugin_name(name).and_then(|n| session.generations.get(&n).copied());
+        }
+        match session.call(request) {
+            Ok(answer) => Ok(answer_text(&answer, Paint(false))),
+            Err(LiveClientError::Closed) => {
+                self.link = Link::None;
+                Err(
+                    "Zeile closed the connection: the person quit it or ended the session. \
+                     Its live modules are gone. Ask before you call another tool, which would \
+                     ask to connect again."
+                        .into(),
+                )
+            }
+            Err(LiveClientError::Refused(error)) => {
+                if error.code == LiveErrorCode::Stale {
+                    // Its source is out of date, so the next put has to name its base.
+                    session.generations.clear();
+                }
+                Err(client_error_text(
+                    &LiveClientError::Refused(error),
+                    Paint(false),
+                ))
+            }
+            Err(LiveClientError::TimedOut) => Err(
+                "Zeile has not answered in time. The change may still arrive, so check with \
+                 zeile_status before you repeat it."
+                    .into(),
+            ),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// The open session, after connecting and waiting for the person if need be.
+    fn session(&mut self, client: &str) -> Result<&mut Session, String> {
+        if matches!(self.link, Link::None) {
+            let knock = Knock::new(&self.env, self.instance, client).map_err(|e| e.to_string())?;
+            self.link = Link::Asked(knock);
+        }
+        if let Link::Asked(knock) = &mut self.link {
+            match knock.wait(self.consent_wait) {
+                Ok(_) => {
+                    if let Link::Asked(knock) = std::mem::replace(&mut self.link, Link::None) {
+                        self.link = Link::Open(Session::new(knock.client));
+                    }
+                }
+                Err(LiveClientError::TimedOut) => {
+                    let code = knock.code.as_deref().unwrap_or("none");
+                    return Err(format!(
+                        "Zeile is asking the person to allow this session and has no answer \
+                         yet. Its prompt shows the code {code}. Tell them to look at the Zeile \
+                         window and compare the code, then call this tool again."
+                    ));
+                }
+                Err(LiveClientError::Refused(error)) if error.code == LiveErrorCode::Denied => {
+                    self.link = Link::Denied(format!(
+                        "The person did not allow this session ({}). Do not try again. They can \
+                         restart you if they change their mind.",
+                        error.message
+                    ));
+                }
+                Err(e) => {
+                    self.link = Link::None;
+                    return Err(client_error_text(&e, Paint(false)));
+                }
+            }
+        }
+        match &mut self.link {
+            Link::Open(session) => Ok(session),
+            Link::Denied(why) => Err(why.clone()),
+            Link::None | Link::Asked(_) => Err("no session".into()),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoArguments {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApiArguments {
+    #[serde(default)]
+    query: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NameArguments {
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MaybeNameArguments {
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PutArguments {
+    name: String,
+    source: String,
+    base: Option<u64>,
+    place: Option<String>,
+    #[serde(default)]
+    reset: bool,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    note: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EvalArguments {
+    expression: String,
+    module: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SendArguments {
+    name: String,
+    action: String,
+    #[serde(default)]
+    int_arg: i64,
+    #[serde(default)]
+    text_arg: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StyleArguments {
+    settings: BTreeMap<String, Value>,
+}
+
+/// Turns a tool call into the request for the editor.
+fn request(tool: &str, arguments: Value) -> Result<LiveRequest, String> {
+    fn read<T: DeserializeOwned>(arguments: Value) -> Result<T, String> {
+        // Some agents send null for "no arguments".
+        let arguments = if arguments.is_null() {
+            json!({})
+        } else {
+            arguments
+        };
+        serde_json::from_value(arguments).map_err(|e| format!("wrong arguments: {e}"))
+    }
+    Ok(match tool {
+        "zeile_status" => {
+            let NoArguments {} = read(arguments)?;
+            LiveRequest::Status
+        }
+        "zeile_api" => {
+            let ApiArguments { query } = read(arguments)?;
+            LiveRequest::Api { query }
+        }
+        "zeile_source" => {
+            let NameArguments { name } = read(arguments)?;
+            LiveRequest::Source { name }
+        }
+        "zeile_put" => {
+            let put: PutArguments = read(arguments)?;
+            LiveRequest::Put {
+                name: put.name,
+                source: put.source,
+                base: put.base,
+                place: put.place.as_deref().map(parse_place).transpose()?,
+                reset: put.reset,
+                dry_run: put.dry_run,
+                note: put.note,
+            }
+        }
+        "zeile_eval" => {
+            let EvalArguments { expression, module } = read(arguments)?;
+            LiveRequest::Eval { expression, module }
+        }
+        "zeile_look" => {
+            let MaybeNameArguments { name } = read(arguments)?;
+            LiveRequest::Look { name }
+        }
+        "zeile_send" => {
+            let send: SendArguments = read(arguments)?;
+            LiveRequest::Send {
+                name: send.name,
+                action: Action {
+                    name: send.action,
+                    int_arg: send.int_arg,
+                    text_arg: send.text_arg,
+                },
+            }
+        }
+        "zeile_undo" => {
+            let MaybeNameArguments { name } = read(arguments)?;
+            LiveRequest::Undo { name }
+        }
+        "zeile_remove" => {
+            let NameArguments { name } = read(arguments)?;
+            LiveRequest::Remove { name }
+        }
+        "zeile_style" => {
+            let StyleArguments { settings } = read(arguments)?;
+            LiveRequest::Style { settings }
+        }
+        _ => return Err(format!("unknown tool `{tool}`")),
+    })
+}
+
+/// One tool as `tools/list` describes it. `reads` marks tools that change nothing. The hints
+/// matter: `codex exec` cannot ask anyone and turns down tools it would have to ask about.
+/// Nothing here destroys work, since the person can undo every change.
+fn tool(name: &str, title: &str, reads: bool, description: &str, input: (Value, &[&str])) -> Value {
+    let (properties, required) = input;
+    json!({
+        "name": name,
+        "title": title,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false,
+        },
+        "annotations": {
+            "title": title,
+            "readOnlyHint": reads,
+            "destructiveHint": false,
+            "openWorldHint": false,
+        },
+    })
+}
+
+fn tools() -> Vec<Value> {
+    let text = |about: &str| json!({ "type": "string", "description": about });
+    let module = || text("Module name: lowercase letters, digits and `_`, such as `timer`.");
+    vec![
+        tool(
+            "zeile_status",
+            "Zeile: status",
+            true,
+            "Your scope, all live modules with their generations and health, the settings you \
+             changed, and whether the person paused changes.",
+            (json!({}), &[]),
+        ),
+        tool(
+            "zeile_api",
+            "Zeile: look up the plugin interface",
+            true,
+            "Without a query: the guide to writing modules, with complete working modules. Read \
+             it once before your first zeile_put. With a query: the types, functions, widgets \
+             and settings that fit, with their documentation. Search instead of guessing.",
+            (
+                json!({ "query": text("A few words or an exact name, such as `slider`, `git diff` or `UiNode`.") }),
+                &[],
+            ),
+        ),
+        tool(
+            "zeile_source",
+            "Zeile: read a module's source",
+            true,
+            "The Morrow source of a live module, or of a tool that ships with Zeile as an \
+             example to learn from: outline, diagnostics, git_status, files, buffers, projects, \
+             wrapped, terminal_panel.",
+            (
+                json!({ "name": text("Name of the live module or built-in tool.") }),
+                &["name"],
+            ),
+        ),
+        tool(
+            "zeile_put",
+            "Zeile: create or change a module",
+            false,
+            "Send the complete source of a module. Zeile compiles it, runs its `test` blocks and \
+             draws it, then swaps it in without disturbing the person. State carries over. The \
+             answer has the new generation, the view as an outline, the state and warnings: \
+             check them. If anything fails, the running version stays and you get the errors \
+             with line and column. Fix them and put again.",
+            (
+                json!({
+                    "name": module(),
+                    "source": text("The whole Morrow source, starting with `import editor`."),
+                    "place": text(
+                        "Where the panel goes: right, left, top, bottom, floating, or surfaces \
+                         for modules that only add bar items, marks or commands. \
+                         `replace:SURFACE` stands in for a part of the window, such as \
+                         `replace:status_line`. Leave out to keep the current place."),
+                    "note": text("One line about this change for the person, such as `Bigger timer digits`."),
+                    "base": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "The generation your source is based on. Only needed after \
+                                        someone else changed the module; the error tells you.",
+                    },
+                    "reset": { "type": "boolean", "description": "Start from `init` instead of carrying the state over." },
+                    "dry_run": { "type": "boolean", "description": "Compile, test and draw without showing it." },
+                }),
+                &["name", "source", "note"],
+            ),
+        ),
+        tool(
+            "zeile_eval",
+            "Zeile: evaluate Morrow",
+            true,
+            "Evaluate one Morrow expression in the running editor and get its value. It can read \
+             but not change anything. Examples: `editor.buffer_path()`, \
+             `editor.diagnostics().unwrap_or([]).len()`. With `module`, its functions are in \
+             scope and `state` is its current state: `view(state).panel.nodes.len()`.",
+            (
+                json!({ "expression": text("The expression."), "module": text("A live module to evaluate in.") }),
+                &["expression"],
+            ),
+        ),
+        tool(
+            "zeile_look",
+            "Zeile: see what is on screen",
+            true,
+            "What a module shows right now: its view as an outline, the rectangles of its nodes \
+             on screen, and its state. Without a name, the layout of the whole window.",
+            (json!({ "name": module() }), &[]),
+        ),
+        tool(
+            "zeile_send",
+            "Zeile: press a control",
+            false,
+            "Press a control of one of your modules and get the module after it. State changes \
+             for real. Effects on the editor, such as opening a file, are listed and not done.",
+            (
+                json!({
+                    "name": module(),
+                    "action": text("The `name` of the editor.Action of that control."),
+                    "int_arg": { "type": "integer", "description": "Its `int_arg`, 0 by default." },
+                    "text_arg": text("Its `text_arg`, empty by default. For a TextInput, the text entered."),
+                }),
+                &["name", "action"],
+            ),
+        ),
+        tool(
+            "zeile_undo",
+            "Zeile: undo a change",
+            false,
+            "Go back one generation, source and state together. Without a name, undoes your \
+             latest change.",
+            (json!({ "name": module() }), &[]),
+        ),
+        tool(
+            "zeile_remove",
+            "Zeile: remove a module",
+            false,
+            "Stop one of your modules and take it off the screen.",
+            (json!({ "name": module() }), &["name"]),
+        ),
+        tool(
+            "zeile_style",
+            "Zeile: change the look",
+            false,
+            "Change appearance settings for this session, such as \
+             {\"theme\": \"tokyo-night\", \"font_size\": 16}. `null` restores the person's own \
+             value. zeile_api with `setting` and a word lists settings and their values.",
+            (
+                json!({ "settings": {
+                    "type": "object",
+                    "description": "Setting names and their new values.",
+                    "additionalProperties": true,
+                } }),
+                &["settings"],
+            ),
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tools_are_described_for_agents_that_cut_long_texts() {
+        let tools = tools();
+        assert_eq!(tools.len(), 10);
+        for tool in &tools {
+            let name = tool["name"].as_str().unwrap();
+            let text = tool["description"].as_str().unwrap();
+            assert!((40..1024).contains(&text.len()), "{name}");
+            for required in tool["inputSchema"]["required"].as_array().unwrap() {
+                let known = &tool["inputSchema"]["properties"][required.as_str().unwrap()];
+                assert!(known.is_object(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_descriptions_mention_exists() {
+        let tools = tools();
+        let text = |name: &str| {
+            tools.iter().find(|t| t["name"] == name).unwrap()["description"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let source = text("zeile_source");
+        let names = source.split("from: ").nth(1).unwrap().trim_end_matches('.');
+        for name in names.split(", ") {
+            assert!(
+                zeile_protocol::builtin_plugin_source(name).is_some(),
+                "{name}"
+            );
+        }
+        let eval = text("zeile_eval");
+        for (expression, ty) in [
+            ("editor.buffer_path()", "String"),
+            ("editor.diagnostics().unwrap_or([]).len()", "Int"),
+            ("view(state).panel.nodes.len()", "Int"),
+        ] {
+            assert!(eval.contains(&format!("`{expression}`")));
+            let module = format!(
+                "import editor\npub fn view(state: editor.StateEnvelope) -> editor.PluginView {{ \
+                 editor.PluginView() }}\npub fn it(state: editor.StateEnvelope) -> {ty} {{ {expression} }}\n"
+            );
+            if let Err(e) = zeile_protocol::compile_module(&module, false) {
+                panic!("{e}");
+            }
+        }
+        let style = text("zeile_style");
+        let object = &style[style.find('{').unwrap()..=style.find('}').unwrap()];
+        let mut config = zeile_protocol::EditorConfig::default();
+        for (id, value) in serde_json::from_str::<BTreeMap<String, Value>>(object).unwrap() {
+            let value = match value {
+                Value::Number(n) => zeile_protocol::SettingValue::Int(n.as_i64().unwrap()),
+                Value::String(s) => zeile_protocol::SettingValue::Str(s),
+                other => panic!("{other}"),
+            };
+            config.apply_setting(&id, &value).unwrap();
+        }
+    }
+
+    #[test]
+    fn arguments_become_requests_and_mistakes_are_named() {
+        let put = request(
+            "zeile_put",
+            json!({"name":"bar","source":"x","place":"replace:status_line","note":"n","base":3}),
+        );
+        let Ok(LiveRequest::Put { base, place, .. }) = put else {
+            panic!("{put:?}");
+        };
+        assert_eq!(base, Some(3));
+        assert_eq!(
+            place,
+            Some(zeile_protocol::live::LivePlace::Replace(
+                "status_line".into()
+            ))
+        );
+        for (tool, arguments, hint) in [
+            ("zeile_put", json!({"name":"x"}), "source"),
+            (
+                "zeile_put",
+                json!({"name":"x","source":"","position":"left"}),
+                "position",
+            ),
+            (
+                "zeile_put",
+                json!({"name":"x","source":"","place":"middle"}),
+                "floating",
+            ),
+            (
+                "zeile_put",
+                json!({"name":"x","source":"","place":"replace:palette"}),
+                "status_line",
+            ),
+            (
+                "zeile_send",
+                json!({"name":"x","action":"a","int_arg":"1"}),
+                "expected i64",
+            ),
+        ] {
+            let error = request(tool, arguments).unwrap_err();
+            assert!(error.contains(hint), "{error}");
+        }
+        assert_eq!(
+            request("zeile_status", Value::Null),
+            Ok(LiveRequest::Status)
+        );
+    }
+
+    #[test]
+    fn agents_get_a_name_people_know() {
+        for (info, name) in [
+            (json!({"name":"claude-code","version":"2"}), "Claude Code"),
+            (json!({"name":"codex-mcp-client","title":"Codex"}), "Codex"),
+            (json!({"name":"x","title":"My\u{202e} Agent\n"}), "My Agent"),
+            (json!({"name":"\u{1b}[31m"}), "31m"),
+            (json!({}), "A coding agent"),
+        ] {
+            assert_eq!(client_name(&info), name);
+        }
+    }
+}

@@ -3,7 +3,7 @@
 //!
 //! With no arguments Zeile restores the last session for the current directory, or opens a
 //! Start Page. `zeile init|plugin|theme|stats|projects|doctor|env` run headless
-//! subcommands (see [`cli`]). `--snap PATH --scene NAME` renders a scene headlessly
+//! subcommands, and `zeile live|mcp` change a running editor (see [`cli`]). `--snap PATH --scene NAME` renders a scene headlessly
 //! (Rune's own flags); see [`scenes::SCENES`] for the names.
 
 mod agents;

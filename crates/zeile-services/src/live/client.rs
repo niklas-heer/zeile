@@ -22,13 +22,13 @@ impl LiveClient {
     pub fn connect(socket: &Path) -> Result<Self, LiveClientError> {
         // The first message may carry a token, so make sure who gets it.
         if socket.exists() && !is_own_socket(socket) {
-            return Err(LiveClientError::NoEditor(format!(
-                "{} is not a socket of yours",
-                socket.display()
-            )));
+            return Err(LiveClientError::NoEditor(
+                "the live socket belongs to someone else".into(),
+            ));
         }
+        // Without the path: this ends up in the transcripts of agents.
         let gone = |e: &dyn std::fmt::Display| {
-            LiveClientError::NoEditor(format!("no Zeile answers at {} ({e})", socket.display()))
+            LiveClientError::NoEditor(format!("the Zeile to talk to is not running ({e})"))
         };
         let stream = UnixStream::connect(socket).map_err(|e| gone(&e))?;
         let peer = peer(&stream).map_err(|e| gone(&e))?;
