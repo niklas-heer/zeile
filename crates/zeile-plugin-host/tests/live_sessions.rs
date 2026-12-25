@@ -1071,3 +1071,51 @@ fn a_first_approval_can_start_on_a_worker_too() {
     assert!(sup.lockfile().get("fresh").is_some());
     assert_eq!(click(&mut sup, "fresh"), None);
 }
+
+#[test]
+fn suspended_modules_stop_where_they_are() {
+    let mut sup = supervisor();
+    put(&mut sup, "counter", &plain("One"), None);
+    let source = plain("Installed");
+    sup.load_from_source("installed", &source).unwrap();
+    sup.approve_plugin("installed").unwrap();
+    click(&mut sup, "live_counter");
+    let before = version(&sup, "live_counter");
+
+    sup.suspend_live(true);
+    assert!(!sup.plugin("live_counter").unwrap().is_runnable());
+    assert!(sup.active_plugins().all(|p| p.live().is_none()));
+    click(&mut sup, "live_counter");
+    assert_eq!(version(&sup, "live_counter"), before);
+    assert_eq!(click(&mut sup, "installed"), None, "others keep running");
+    assert_eq!(version(&sup, "installed"), 2);
+
+    sup.suspend_live(false);
+    assert_eq!(title(&sup, "live_counter"), "One");
+    assert_eq!(click(&mut sup, "live_counter"), None);
+    assert_eq!(version(&sup, "live_counter"), before + 1);
+}
+
+#[test]
+fn a_new_file_loads_on_a_worker_and_asks_like_any_other() {
+    let dir = TempDir::new("load-job");
+    let path = dir.write("fresh.mr", &plain("Fresh"));
+    let mut sup = supervisor();
+    assert!(sup.load_job("outline", &path).is_err());
+    let job = sup.load_job("fresh", &path).unwrap();
+    assert!(sup.load_job("fresh", &path).is_err(), "it is on its way");
+    assert!(!sup.plugin("fresh").unwrap().is_runnable());
+    let prepared = on_worker(job).unwrap();
+    assert!(matches!(
+        sup.commit_reload(prepared).unwrap(),
+        ReloadCommit::Done(ReloadOutcome::PendingApproval(_))
+    ));
+    sup.approve_plugin("fresh").unwrap();
+    assert_eq!(click(&mut sup, "fresh"), None);
+    // From here on it is the file's plugin.
+    std::fs::write(&path, plain("Newer")).unwrap();
+    assert!(matches!(
+        sup.reload_plugin("fresh"),
+        Ok(ReloadOutcome::Swapped { .. })
+    ));
+}

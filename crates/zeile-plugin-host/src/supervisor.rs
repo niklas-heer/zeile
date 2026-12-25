@@ -113,6 +113,8 @@ pub struct LoadedPlugin {
     /// Source hash of a reload the user denied; reloading the same source again keeps the
     /// running version instead of prompting again.
     denied_sha256: Option<String>,
+    /// The person paused live modules: nothing of this one runs or shows.
+    suspended: bool,
 }
 
 impl LoadedPlugin {
@@ -152,6 +154,7 @@ impl LoadedPlugin {
                 state_rev: 0,
             },
             denied_sha256: None,
+            suspended: false,
         }
     }
 
@@ -228,7 +231,7 @@ impl LoadedPlugin {
 
     /// Continue from the running state, or start fresh when nothing approved runs.
     pub(crate) fn carry(&self) -> Start {
-        if self.is_runnable() {
+        if self.has_approved_version() {
             Start::Carry {
                 state: self.state.clone(),
                 sha256: self.sha256.clone(),
@@ -240,6 +243,10 @@ impl LoadedPlugin {
 
     /// An approved version is loaded and may run (possibly while a reload awaits approval).
     pub fn is_runnable(&self) -> bool {
+        !self.suspended && self.has_approved_version()
+    }
+
+    fn has_approved_version(&self) -> bool {
         self.module.is_some() && (self.status == PluginStatus::Active || self.pending.is_some())
     }
 
@@ -684,6 +691,15 @@ impl PluginSupervisor {
         self.plugins.get(name)
     }
 
+    /// Stop every live module where it is, or let all of them continue. A suspended module
+    /// is not runnable, so nothing calls it and it contributes nothing to the window. Its
+    /// state, view and history stay.
+    pub fn suspend_live(&mut self, suspended: bool) {
+        for plugin in self.plugins.values_mut().filter(|p| p.live().is_some()) {
+            plugin.suspended = suspended;
+        }
+    }
+
     pub(crate) fn pending_module(&self, name: &str) -> Option<&CompiledModule> {
         self.plugin(name)?
             .pending
@@ -718,6 +734,28 @@ impl PluginSupervisor {
         let source =
             std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         self.install(name, JobSource::Text(source), false, Some(path.to_owned()))
+    }
+
+    /// [`Self::load_from_file`] without reading or compiling here: the plugin is listed as
+    /// not loaded, and the job loads it on a worker. Commit it with [`Self::commit_reload`].
+    pub fn load_job(&mut self, name: &str, path: &Path) -> Result<PrepareJob, String> {
+        if !is_valid_plugin_name(name) {
+            return Err(format!("invalid plugin name `{name}`"));
+        }
+        if self.is_reserved_builtin(name) || self.plugins.contains_key(name) {
+            return Err(format!("`{name}` is already in use"));
+        }
+        let instance = self.next_instance();
+        let plugin = LoadedPlugin::new(
+            name,
+            PluginOrigin::Installed,
+            false,
+            Some(path.to_owned()),
+            instance,
+        );
+        let job = self.file_job(&plugin)?;
+        self.plugins.insert(name.to_owned(), plugin);
+        Ok(job)
     }
 
     /// Load a user plugin from source text (no hot reload). Names reserved for built-ins
