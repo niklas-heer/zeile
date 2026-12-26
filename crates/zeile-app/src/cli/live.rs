@@ -66,6 +66,21 @@ PLACE is left, right, top, bottom, floating, surfaces or replace:SURFACE.
 Exit status: 0 done, 1 refused or failed, 2 wrong usage, 3 no editor or not allowed.
 ";
 
+const MCP_HELP: &str = "\
+usage: zeile mcp [--instance PID]
+
+An MCP server on standard input and output. It gives a coding agent tools to add panels,
+status items and marks to the running Zeile window, and to change its look. Agents that you
+start in Agent Studio have them once you turn Live on. To add them to others:
+
+  claude mcp add zeile -- zeile mcp
+  codex mcp add zeile -- zeile mcp
+
+Zeile asks you in its window before an agent can use them.
+
+--instance PID chooses a window. `zeile live list` shows them.
+";
+
 /// Where to find the editor and how to introduce this process to it.
 pub(crate) struct LiveEnv {
     /// From [`LIVE_SOCKET_ENV`].
@@ -221,18 +236,35 @@ impl Session {
     }
 
     fn call(&mut self, request: LiveRequest) -> Result<LiveAnswer, LiveClientError> {
-        let changes = matches!(
-            request,
-            LiveRequest::Put { dry_run: false, .. } | LiveRequest::Undo { .. }
-        );
-        let answer = self.client.call(request, ANSWER_WAIT)?;
-        if let LiveAnswer::Module(module) = &answer
-            && changes
-        {
-            self.generations
-                .insert(module.name.clone(), module.generation);
+        // Whose generation the answer tells, `None` if it can be any module's.
+        let changed = match &request {
+            LiveRequest::Put { name, dry_run, .. } => (!dry_run).then(|| Some(name.clone())),
+            LiveRequest::Undo { name } => Some(name.clone()),
+            LiveRequest::Remove { name } => Some(Some(name.clone())),
+            _ => None,
+        };
+        let result = self.client.call(request, ANSWER_WAIT);
+        let gone = match &result {
+            Ok(LiveAnswer::Module(module)) if changed.is_some() => {
+                self.generations
+                    .insert(module.name.clone(), module.generation);
+                false
+            }
+            // Undone to before its first version, or removed, here or by the person.
+            Ok(LiveAnswer::Text { .. }) => true,
+            Err(LiveClientError::Refused(error)) => error.code == LiveErrorCode::NotFound,
+            _ => false,
+        };
+        if let Some(name) = changed.filter(|_| gone) {
+            match name {
+                Some(name) => {
+                    self.generations
+                        .remove(&live_plugin_name(&name).unwrap_or(name));
+                }
+                None => self.generations.clear(),
+            }
         }
-        Ok(answer)
+        result
     }
 
     /// Puts a file. A person who puts a file wants it on screen, so without an explicit
@@ -373,6 +405,11 @@ struct Options {
 impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut o = Self::default();
+        // Only as the first word: later it can be an expression.
+        if args.first().is_some_and(|arg| arg == "-h") {
+            o.words.push("help".into());
+            return Ok(o);
+        }
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             // A single dash starts an expression such as `-1`.
@@ -398,6 +435,10 @@ impl Options {
                 "" => {
                     o.words.extend(args.cloned());
                     break;
+                }
+                "help" => {
+                    o.words = vec!["help".into()];
+                    return Ok(o);
                 }
                 "json" => o.json = true,
                 "reset" => o.reset = true,
@@ -783,18 +824,20 @@ pub(super) fn run(args: &[String]) -> i32 {
     let env = LiveEnv::from_system();
     let (command, rest) = args.split_first().map_or(("live", args), |(c, r)| (c, r));
     if command == "mcp" {
-        let options = Options::parse(rest);
-        return match options {
+        let message = match Options::parse(rest) {
             Ok(o) if o.words.is_empty() => {
                 mcp::serve(std::io::stdin(), std::io::stdout(), env, o.instance);
-                OK
+                return OK;
             }
-            Ok(_) => usage(
-                &mut std::io::stderr(),
-                "`zeile mcp` takes only --instance PID",
-            ),
-            Err(e) => usage(&mut std::io::stderr(), &e),
+            Ok(o) if o.words == ["help"] => {
+                print!("{MCP_HELP}");
+                return OK;
+            }
+            Ok(_) => "`zeile mcp` takes only --instance PID".to_owned(),
+            Err(e) => e,
         };
+        eprint!("zeile: {message}\n\n{MCP_HELP}");
+        return USAGE;
     }
     live(&env, rest, &mut std::io::stdout(), &mut std::io::stderr())
 }

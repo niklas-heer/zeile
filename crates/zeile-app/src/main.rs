@@ -105,7 +105,7 @@ fn main() {
         println!("zeile {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    if raw.iter().any(|a| a == "-h" || a == "--help") {
+    if !cli::has_own_help(&raw) && raw.iter().any(|a| a == "-h" || a == "--help") {
         print!("{USAGE}\n{}", cli::SUBCOMMAND_USAGE);
         return;
     }

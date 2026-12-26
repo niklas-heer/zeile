@@ -89,6 +89,9 @@ impl Model {
                     return err(LiveErrorCode::Invalid, "not a module name");
                 };
                 let current = self.modules.get(&name).map(|m| m.generation);
+                if current.is_none() && base.is_some() {
+                    return err(LiveErrorCode::NotFound, "not running any more");
+                }
                 if current != base {
                     return Err(LiveError {
                         current,
@@ -153,7 +156,13 @@ impl Model {
                         }
                         self.show(&name, Vec::new())
                     }
-                    _ => err(LiveErrorCode::NotFound, "nothing to undo"),
+                    Some(_) => {
+                        self.modules.remove(&name);
+                        Ok(LiveAnswer::Text {
+                            text: format!("removed {name}"),
+                        })
+                    }
+                    None => err(LiveErrorCode::NotFound, "nothing to undo"),
                 }
             }
             LiveRequest::Remove { name } => {
@@ -582,6 +591,61 @@ fn a_person_who_undid_a_change_is_overruled_only_on_purpose() {
     };
     assert_eq!((error.code, error.current), (LiveErrorCode::Stale, Some(2)));
     mine.put_file(&put).unwrap();
+}
+
+#[test]
+fn a_module_that_is_gone_can_be_put_again() {
+    let editor = FakeEditor::start(Person::Allows);
+    let env = editor.env(None);
+    let counter = file(&editor, "counter.mr", COUNTER);
+    let (session, _) = open(&env, None, &mut Vec::new()).unwrap();
+    let (printer, lines) = collecting();
+    let mut prompt = prompt::Prompt::new(session, printer, Paint(false));
+    let mut say = |line: &str| {
+        lines.lock().unwrap().clear();
+        assert_eq!(prompt.line(line), None);
+        lines.lock().unwrap().join("\n")
+    };
+    let put = format!(":put \"{counter}\"");
+    for gone in [":undo", ":undo counter", ":remove counter"] {
+        assert!(say(&put).contains("generation 1"), "{gone}");
+        assert!(say(gone).contains("removed"), "{gone}");
+    }
+    assert!(say(&put).contains("generation 1"));
+    // Taken away by someone else: that is said once.
+    assert_eq!(cli(&env, &["remove", "counter"]).0, OK);
+    assert!(say(&put).contains("not running any more"));
+    assert!(say(&put).contains("generation 1"));
+
+    let mut agent = Agent::start(editor.env(Some(TOKEN)));
+    let mut source = json!({"name":"other","source":COUNTER,"place":"right","note":"n"});
+    for _ in 0..2 {
+        let (text, failed) = agent.tool("zeile_put", source.clone());
+        assert!(!failed && text.contains("generation 1"), "{text}");
+        assert!(!agent.tool("zeile_undo", json!({"name":"other"})).1);
+    }
+    source["base"] = json!(1);
+    assert!(agent.tool("zeile_put", source).1, "an explicit base counts");
+}
+
+#[test]
+fn each_command_explains_itself() {
+    let nobody = LiveEnv {
+        socket: None,
+        token: None,
+        dir: None,
+        cwd: PathBuf::from("/"),
+    };
+    for args in [&["--help"][..], &["-h"], &["help"], &["put", "--help"]] {
+        assert_eq!(cli(&nobody, args), (OK, HELP.into(), String::new()));
+    }
+    for command in ["live", "mcp"] {
+        let asked = [command, "--help"].map(str::to_owned);
+        assert!(crate::cli::has_own_help(&asked));
+        assert_eq!(run(&asked), OK);
+    }
+    assert!(MCP_HELP.starts_with("usage: zeile mcp"));
+    assert!(!crate::cli::has_own_help(&["--help".to_owned()]));
 }
 
 /// Lines that a prompt printed.

@@ -133,6 +133,11 @@ impl CliEnv {
     }
 }
 
+/// Whether `--help` among `args` belongs to a subcommand that explains itself.
+pub(crate) fn has_own_help(args: &[String]) -> bool {
+    matches!(args.first().map(String::as_str), Some("live" | "mcp"))
+}
+
 /// Runs `args` as a subcommand when the first word is one. `None` means "not a
 /// subcommand: start the editor".
 pub(crate) fn run(args: &[String]) -> Option<i32> {
@@ -141,7 +146,7 @@ pub(crate) fn run(args: &[String]) -> Option<i32> {
         return None;
     }
     // These read input and write from several threads, so they cannot hold the locks below.
-    if matches!(first.as_str(), "live" | "mcp") {
+    if has_own_help(args) {
         return Some(live::run(args));
     }
     let env = CliEnv::from_system();
