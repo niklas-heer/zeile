@@ -3,7 +3,7 @@ schema_version = 1
 id = "01MAQWYMD8ZW0QKZ7325RNG4EW"
 title = "Grant live changes per session"
 date = "2026-12-26"
-status = "proposed"
+status = "accepted"
 tags = ["morrow", "plugins", "agents", "architecture"]
 related_to = ["01M9R9BZ64MCC250JBQ9AVAX4X", "01M9RW4CFV17ZC8S5KXW1G9W8P", "01M9TKMNHFE6ARJTECWP8R2045"]
 +++
