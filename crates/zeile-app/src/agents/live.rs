@@ -246,6 +246,9 @@ impl Controller {
                 "Zeile could not open the connection this agent needs to change the window. \
                  Turn Live off to send this message without it.",
             )?;
+            let provider = self.agents.thread(id).map(|t| t.provider_id.clone());
+            let name = self.agents.agent_name(&provider.unwrap_or_default());
+            self.name_live_agent(id, name);
             Some(link)
         } else {
             None
@@ -772,6 +775,41 @@ exit "$(cat end-$n)"
         t.settled(ThreadStatus::Failed);
         let id = t.id.clone();
         assert!(!t.c.has_live_link(&id), "it never started");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_bar_says_who_works_before_the_agent_has_connected() {
+        let mut t = Turns::new("live-turns-bar");
+        let bar = |c: &Controller| {
+            let clients = &c.live_ui().unwrap().clients;
+            clients
+                .iter()
+                .map(|a| (a.name.clone(), a.activity.clone(), a.working))
+                .collect::<Vec<_>>()
+        };
+        let working = vec![(
+            "Claude Code".to_owned(),
+            "is working on it".to_owned(),
+            true,
+        )];
+        t.c.poll(0.0);
+        assert_eq!(bar(&t.c), working);
+        let token = t.token();
+        let agent = t.connect(&token).unwrap();
+        t.c.poll(0.0);
+        assert_eq!(bar(&t.c), working, "connecting is no news");
+        t.end(0);
+        t.settled(ThreadStatus::Done);
+        t.until("an empty bar", |t| bar(&t.c).is_empty().then_some(()));
+        drop(agent);
+        // A wish shows the same at once.
+        t.c.ask_live_agent("Show a timer".into()).unwrap();
+        t.c.poll(0.0);
+        assert_eq!(bar(&t.c), working);
+        t.token();
+        t.end(0);
+        t.settled(ThreadStatus::Done);
     }
 
     #[cfg(unix)]

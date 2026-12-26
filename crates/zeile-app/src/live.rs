@@ -1445,7 +1445,7 @@ impl Controller {
             .sessions
             .list
             .iter()
-            .filter(|s| s.is_connected())
+            .filter(|s| s.is_connected() || live.sessions.is_working(s))
             .collect();
         sessions.sort_by_key(|s| std::cmp::Reverse(s.acted));
         let next = LiveUi {
@@ -1455,7 +1455,7 @@ impl Controller {
                     session: s.id.clone(),
                     name: s.client.clone(),
                     activity: s.activity.clone(),
-                    working: live.work.busy(&s.id),
+                    working: live.work.busy(&s.id) || live.sessions.is_working(s),
                 })
                 .collect(),
             changes: live

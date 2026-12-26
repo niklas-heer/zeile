@@ -96,6 +96,16 @@ impl Sessions {
         self.get(id).map(|s| s.client.clone()).unwrap_or_default()
     }
 
+    /// Whether an agent of Agent Studio works on a turn that may use `session`. It counts
+    /// before it has connected, or a slow start would look like nothing happens.
+    pub(super) fn is_working(&self, session: &Session) -> bool {
+        session.thread.is_some()
+            && self
+                .links
+                .iter()
+                .any(|l| Some(&l.thread) == session.thread.as_ref())
+    }
+
     /// Records what `session` is doing, or did.
     pub(super) fn acted(&mut self, session: &str, activity: String) {
         let at = self.next();
@@ -311,7 +321,9 @@ impl Controller {
     fn welcome(&mut self, caller: Caller, session: usize) {
         let session = &mut self.live.sessions.list[session];
         session.conns.insert(caller.conn);
-        session.activity.clear();
+        if session.thread.is_none() {
+            session.activity.clear();
+        }
         let answer = LiveAnswer::Welcome {
             session: session.id.clone(),
             scope: session.scope,
@@ -361,6 +373,7 @@ impl Controller {
             .position(|s| s.thread.as_deref() == Some(thread))
             .unwrap_or_else(|| sessions.add("Agent", Some(thread)));
         sessions.list[i].scope = scope;
+        sessions.list[i].activity = "is working on it".into();
         sessions.links.push(Link {
             thread: thread.to_owned(),
             token: token.clone(),
@@ -370,6 +383,15 @@ impl Controller {
             socket,
             token,
         })
+    }
+
+    /// Shows the agent of `thread` under `name` until it says its own.
+    pub(crate) fn name_live_agent(&mut self, thread: &str, name: String) {
+        let mut sessions = self.live.sessions.list.iter_mut();
+        if let Some(session) = sessions.find(|s| s.thread.as_deref() == Some(thread)) {
+            session.client = name;
+        }
+        self.live.changed();
     }
 
     /// Ends the grant of `thread` and hangs up on its agent. What it made stays until the
