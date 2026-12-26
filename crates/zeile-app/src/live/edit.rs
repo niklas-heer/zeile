@@ -616,8 +616,8 @@ impl Controller {
             return;
         }
         let failed = |d: &&LiveDiagnostic| matches!(&*d.severity, "error" | "test_failed");
-        let mut errors = e.diagnostics.iter().filter(failed);
-        let first = errors.clone().find(|d| d.line > 0).or(errors.next());
+        // The host puts the cause before what follows from it.
+        let first = e.diagnostics.iter().find(failed);
         if let Some(d) = first {
             tab.broken = Some(d.severity == "test_failed");
         }

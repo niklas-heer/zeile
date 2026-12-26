@@ -226,6 +226,24 @@ fn a_version_that_does_not_work_changes_nothing_and_shows_where() {
 }
 
 #[test]
+fn the_error_behind_the_others_is_the_one_that_is_named() {
+    let (mut w, mut agent, tab) = Window::editing("live-edit-cause", &tally("One", 1));
+    let source = w.code(tab);
+    let line = 1 + source.lines().position(|l| l.contains("\"Add\"")).unwrap();
+    w.retype(tab, "\"Add\", ", "\"Add\", ), ");
+    w.line(":w");
+    w.until("the error", |w| w.toasted("Tally was not changed"));
+    // The compiler also complains about the function around it, which begins earlier.
+    assert!(w.marks(tab).len() > 1 && w.marks(tab)[0] < line);
+    let named = format!("Line {line}: expected");
+    assert!(w.toasted(&named), "{:?}", w.c.toasts());
+    let e = w.refused(&mut agent, change("tally", &w.code(tab), 1));
+    let first = &e.diagnostics[0];
+    assert_eq!(first.line, u32::try_from(line).unwrap());
+    assert!(e.message.contains(&first.message), "{e:?}");
+}
+
+#[test]
 fn nothing_replaces_unsaved_text_but_the_person() {
     let (mut w, mut agent, tab) = Window::editing("live-edit-both", &tally("One", 1));
     let (mine, theirs) = (tally("Mine", 1), tally("Theirs", 1));
