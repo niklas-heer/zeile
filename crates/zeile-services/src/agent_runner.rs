@@ -285,7 +285,7 @@ fn run_turn(
     }
     crate::AgentAttachment::check(&req.attachments, &req.provider_id)?;
     let _staged;
-    let _connected;
+    let connection = req.live.as_ref().map(live::Connection::open).transpose()?;
     let override_path = req.binary_override.as_deref();
     let rpc = req.provider_id == "pi" && req.interactive_pi && req.attachments.is_empty();
     let mut whole_response = false;
@@ -327,13 +327,8 @@ fn run_turn(
                     .splice(0..3, ["--mode".into(), "rpc".into()]);
             }
             configure_effort(req, &mut invocation.args)?;
-            if let Some(link) = &req.live {
-                _connected = live::connect(
-                    link,
-                    &req.provider_id,
-                    req.runtime_mode,
-                    &mut invocation.args,
-                )?;
+            if let Some(connection) = &connection {
+                connection.connect(&req.provider_id, req.runtime_mode, &mut invocation.args)?;
             }
             let mut cmd = Command::new(resolve_program(override_path, invocation.program)?);
             if req.provider_id == "codex"
@@ -398,7 +393,7 @@ fn run_turn(
     }
 
     configure_agent_env(&mut cmd, &req.provider_id);
-    live::configure_env(&mut cmd, &req.provider_id, req.live.as_ref());
+    live::configure_env(&mut cmd);
     cmd.current_dir(&cwd);
     if cancelled.load(Ordering::Acquire) {
         return Err("Agent turn cancelled".into());
@@ -411,13 +406,11 @@ fn run_turn(
         process.send(input)?;
         process.input = None;
     }
-    let deadline = Instant::now() + TURN_TIMEOUT;
     if acp {
         run_acp(
             &mut process,
             req,
             &cwd,
-            deadline,
             cancelled,
             decisions,
             emit,
@@ -519,6 +512,7 @@ impl TurnProgress {
             if call.file_path.is_none() {
                 call.file_path = previous.file_path;
             }
+            &live::acp_servers(connection.as_ref()),
             if call.status.is_empty() {
                 call.status = previous.status;
             }
@@ -528,6 +522,7 @@ impl TurnProgress {
         }
         call
     }
+    let deadline = Instant::now() + TURN_TIMEOUT;
 }
 
 struct AgentProcess {
@@ -721,7 +716,6 @@ fn run_acp(
     process: &mut AgentProcess,
     req: &AgentRunRequest,
     cwd: &Path,
-    deadline: Instant,
     cancelled: &AtomicBool,
     decisions: &Receiver<ApprovalDecision>,
     emit: &impl Fn(AgentStreamEvent),
@@ -823,12 +817,14 @@ fn run_acp(
             continue;
         }
         if v["id"].as_u64() != Some(expected) {
+    servers: &Value,
             continue;
         }
         if !v["error"].is_null() {
             return Err(match expected {
                 ACP_INITIALIZE => "ACP initialization failed",
                 ACP_SESSION => {
+    let deadline = Instant::now() + TURN_TIMEOUT;
                     "ACP could not open a session. Check the harness login and session ID"
                 }
                 ACP_MODEL => "ACP could not select the requested model",
@@ -847,8 +843,7 @@ fn run_acp(
                 if result["protocolVersion"] != 1 {
                     return Err("ACP agent did not negotiate protocol version 1".into());
                 }
-                let mut params =
-                    json!({"cwd": cwd, "mcpServers": live::acp_servers(req.live.as_ref())?});
+                let mut params = json!({"cwd": cwd, "mcpServers": servers});
                 let method = if let Some(id) = &session {
                     if result["agentCapabilities"]["loadSession"] != true {
                         return Err("ACP agent cannot restore this session".into());

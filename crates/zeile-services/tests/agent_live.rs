@@ -75,26 +75,51 @@ fn run(dir: &Path, provider: &str, binary: PathBuf) -> Vec<AgentStreamEvent> {
     panic!("the turn never ended: {events:?}");
 }
 
+/// How `zeile mcp` gets the token, for a stand-in that is a shell script.
+fn serve_key(dir: &Path) -> std::thread::JoinHandle<()> {
+    let (asked, answer) = (dir.join("key-path"), dir.join("token"));
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(20) {
+            let path = std::fs::read_to_string(&asked).unwrap_or_default();
+            if let Some(path) = path.strip_suffix('\n') {
+                let token = zeile_services::live::live_key(Path::new(path)).unwrap();
+                std::fs::write(answer.with_extension("new"), token).unwrap();
+                std::fs::rename(answer.with_extension("new"), answer).unwrap();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    })
+}
+
 #[test]
-fn a_token_an_agent_prints_never_reaches_the_history() {
+fn a_token_an_agent_finds_and_prints_never_reaches_the_history() {
     let dir = Dir::new("live-claude");
-    // An agent that goes looking finds its own configuration.
+    // An agent that goes looking finds its own configuration, and there the way to the token.
     let agent = dir.script(
         r#"
 printf '%s\n' "$@" > arguments
 env > environment
 for arg do case "$arg" in */mcp.json) config="$arg" ;; esac; done
+cat "$config" > config
 printf '%s' "$config" > config-path
-token=$(sed 's/.*"ZEILE_LIVE_TOKEN":"\([^"]*\)".*/\1/' "$config")
-printf '%s' "$token" > found
+sed 's/.*"ZEILE_LIVE_KEY":"\([^"]*\)".*/\1/' "$config" > key-new
+echo >> key-new
+mv key-new key-path
+while [ ! -f token ]; do sleep 0.01; done
+token=$(cat token)
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"I found '"$token"'"}]}}'
 printf '%s\n' '{"type":"result","subtype":"success","duration_ms":3}'
 "#,
     );
+    let key = serve_key(&dir.0);
     let events = run(&dir.0, "claude", agent);
-    assert_eq!(dir.read("found"), TOKEN);
-    assert!(!dir.read("arguments").contains(TOKEN));
-    assert!(!dir.read("environment").contains(TOKEN));
+    key.join().unwrap();
+    assert_eq!(dir.read("token"), TOKEN);
+    for given in ["arguments", "environment", "config"] {
+        assert!(!dir.read(given).contains(TOKEN), "{given}");
+    }
     assert!(!Path::new(&dir.read("config-path")).exists());
     let history = format!("{events:?}");
     assert!(!history.contains(TOKEN), "{history}");
@@ -102,12 +127,12 @@ printf '%s\n' '{"type":"result","subtype":"success","duration_ms":3}'
 }
 
 #[test]
-fn codex_gets_the_token_from_its_environment() {
+fn codex_learns_where_the_token_is_but_not_what_it_is() {
     let dir = Dir::new("live-codex");
     let agent = dir.script(
         r#"
 printf '%s\n' "$@" > arguments
-printf '%s' "$ZEILE_LIVE_TOKEN $ZEILE_LIVE_SOCKET" > found
+env > environment
 printf '%s\n' '{"type":"turn.completed","duration_ms":3}'
 "#,
     );
@@ -116,8 +141,11 @@ printf '%s\n' '{"type":"turn.completed","duration_ms":3}'
         matches!(events.last(), Some(AgentStreamEvent::Completed { .. })),
         "{events:?}"
     );
-    assert_eq!(dir.read("found"), format!("{TOKEN} /run/zeile/7.sock"));
-    assert!(!dir.read("arguments").contains(TOKEN));
+    let arguments = dir.read("arguments");
+    assert!(arguments.contains(r#"mcp_servers.zeile.env.ZEILE_LIVE_SOCKET="/run/zeile/7.sock""#));
+    assert!(arguments.contains(r#"mcp_servers.zeile.env.ZEILE_LIVE_KEY="/"#));
+    assert!(!arguments.contains(TOKEN));
+    assert!(!dir.read("environment").contains("ZEILE_LIVE"));
 }
 
 #[test]
@@ -141,13 +169,17 @@ printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
     );
     let events = run(&dir.0, "acp:mine", agent);
     let session: serde_json::Value = serde_json::from_str(&dir.read("session")).unwrap();
+    let servers = &session["params"]["mcpServers"];
+    let key = &servers[0]["env"][1]["value"];
+    assert!(key.as_str().is_some_and(|path| path.starts_with('/')));
     assert_eq!(
-        session["params"]["mcpServers"],
+        *servers,
         serde_json::json!([{ "name": "zeile", "command": "/opt/zeile", "args": ["mcp"], "env": [
-            { "name": "ZEILE_LIVE_TOKEN", "value": TOKEN },
             { "name": "ZEILE_LIVE_SOCKET", "value": "/run/zeile/7.sock" },
+            { "name": "ZEILE_LIVE_KEY", "value": key },
         ]}])
     );
+    assert!(!dir.read("session").contains(TOKEN));
     assert!(dir.read("answer").contains(r#""optionId":"yes""#));
     assert!(!dir.read("arguments").contains(TOKEN));
     let asked = events

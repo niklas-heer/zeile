@@ -1,9 +1,15 @@
 //! Gives an agent the tools of the running editor (`zeile mcp`) for one turn.
 //!
 //! Whatever permission mode the person chose stays as it is. Each provider gets exactly
-//! one more server, allowed by name, next to the ones the person configured. The token
-//! travels in a private file or in the environment, never as an argument, because every
-//! process of the machine can read those.
+//! one more server, allowed by name, next to the ones the person configured.
+//!
+//! No provider gets the token. Agents keep records of their own on disk: Claude Code saves
+//! what `env` prints, and adapters pass a server's environment on as an argument. So their
+//! configuration only names a socket, where `zeile mcp` fetches the token from this process
+//! while the turn runs. What remains: a program of the same user that looks for that socket
+//! can fetch the token too, or read it from the memory of `zeile mcp`. An agent's own
+//! commands are such programs. The token then opens this one thread's session, which the
+//! agent has anyway, and ends with the turn.
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -15,7 +21,7 @@ use serde_json::{Value, json};
 use crate::LiveLink;
 use crate::agent_media::Staged;
 use crate::agent_providers::RuntimeMode;
-use crate::live::{LIVE_SOCKET_ENV, LIVE_TOKEN_ENV};
+use crate::live::{KeySocket, LIVE_KEY_ENV, LIVE_SOCKET_ENV};
 
 /// The server's name, which every provider puts in front of its tools.
 const SERVER: &str = "zeile";
@@ -52,103 +58,134 @@ pub fn live_agent_support(provider: &str) -> Result<(), &'static str> {
     }
 }
 
-/// Files a turn needs until it ends.
-pub(super) struct Connected {
-    _files: Option<Staged>,
+/// The server as one turn may start it, until this is dropped.
+pub(super) struct Connection {
+    program: String,
+    /// Not secret, unlike what the second one hands out.
+    env: [(&'static str, String); 2],
+    // Fields drop in order: no more tokens first, then the directory of the socket.
+    _key: KeySocket,
+    files: Staged,
 }
 
-/// Adds the server to a CLI's arguments. [`super::run_acp`] does it for ACP agents.
-pub(super) fn connect(
-    link: &LiveLink,
-    provider: &str,
-    mode: RuntimeMode,
-    args: &mut Vec<String>,
-) -> Result<Connected, String> {
-    live_agent_support(provider)?;
-    let files = match provider {
-        "claude" => {
-            let files = Staged::private_directory()?;
-            let config = write_config(link, files.path())?;
+impl Connection {
+    pub(super) fn open(link: &LiveLink) -> Result<Self, String> {
+        let files = Staged::private_directory()?;
+        let key = files.path().join("key");
+        Ok(Self {
+            program: utf8(&link.program)?.into(),
+            env: [
+                (LIVE_SOCKET_ENV, utf8(&link.socket)?.into()),
+                (LIVE_KEY_ENV, utf8(&key)?.into()),
+            ],
+            _key: KeySocket::open(&key, link.token.clone()).map_err(|e| unprepared(&e))?,
+            files,
+        })
+    }
+
+    /// Adds the server to a CLI's arguments. [`super::run_acp`] does it for ACP agents.
+    pub(super) fn connect(
+        &self,
+        provider: &str,
+        mode: RuntimeMode,
+        args: &mut Vec<String>,
+    ) -> Result<(), String> {
+        live_agent_support(provider)?;
+        match provider {
             // Without `--strict-mcp-config`, which would drop the person's own servers.
-            args.extend([
+            "claude" => args.extend([
                 "--mcp-config".into(),
-                config,
+                self.write_config()?,
                 "--allowedTools".into(),
                 format!("mcp__{SERVER}"),
-            ]);
-            Some(files)
-        }
-        "pi" => {
-            let files = Staged::private_directory()?;
-            let config = write_config(link, files.path())?;
-            let restricted = mode != RuntimeMode::FullAccess;
-            let source = PI_EXTENSION
-                .replace("CONFIG", &json!(config).to_string())
-                .replace("RESTRICTED", if restricted { "true" } else { "false" });
-            let extension = write_private(&files.path().join("zeile-live.ts"), &source)?;
-            args.extend(["--extension".into(), extension]);
-            if restricted {
-                let tools = args
-                    .iter()
-                    .position(|arg| arg == "--tools")
-                    .and_then(|at| args.get_mut(at + 1))
-                    .ok_or("Pi’s tool list is missing")?;
-                tools.push_str(&format!(",mcp__{SERVER}__*"));
+            ]),
+            "pi" => {
+                let config = self.write_config()?;
+                let restricted = mode != RuntimeMode::FullAccess;
+                let source = PI_EXTENSION
+                    .replace("CONFIG", &json!(config).to_string())
+                    .replace("RESTRICTED", if restricted { "true" } else { "false" });
+                let extension = self.write("zeile-live.ts", &source)?;
+                args.extend(["--extension".into(), extension]);
+                if restricted {
+                    let tools = args
+                        .iter()
+                        .position(|arg| arg == "--tools")
+                        .and_then(|at| args.get_mut(at + 1))
+                        .ok_or("Pi’s tool list is missing")?;
+                    tools.push_str(&format!(",mcp__{SERVER}__*"));
+                }
             }
-            Some(files)
+            "codex" => {
+                // JSON strings and arrays of them are valid TOML. Dotted keys add to the
+                // person's configuration, while a whole table or list would replace theirs.
+                let mut set = |key: &str, value: Value| {
+                    let flag = format!("mcp_servers.{SERVER}.{key}={value}");
+                    args.splice(1..1, ["-c".to_owned(), flag]);
+                };
+                set("command", json!(self.program));
+                set("args", json!(["mcp"]));
+                for (name, value) in &self.env {
+                    set(&format!("env.{name}"), json!(value));
+                }
+                set("default_tools_approval_mode", json!("approve"));
+            }
+            _ => {}
         }
-        "codex" => {
-            let set = |key: &str, value: Value| ["-c".to_owned(), format!("{key}={value}")];
-            let server = |key: &str| format!("mcp_servers.{SERVER}.{key}");
-            // JSON strings and arrays of them are valid TOML. Dotted keys add to the
-            // person's configuration, while a whole table or list would replace theirs.
-            let flags = [
-                set(&server("command"), json!(utf8(&link.program)?)),
-                set(&server("args"), json!(["mcp"])),
-                set(
-                    &server("env_vars"),
-                    json!([LIVE_TOKEN_ENV, LIVE_SOCKET_ENV]),
-                ),
-                set(&server("default_tools_approval_mode"), json!("approve")),
-                // Commands the agent runs do not need the token. An empty value counts
-                // as none.
-                set(
-                    &format!("shell_environment_policy.set.{LIVE_TOKEN_ENV}"),
-                    json!(""),
-                ),
-            ];
-            args.splice(1..1, flags.into_iter().flatten());
-            None
-        }
-        _ => None,
-    };
-    Ok(Connected { _files: files })
-}
+        Ok(())
+    }
 
-/// Sets what `provider` hands on to the server from its own environment, and hides a
-/// session Zeile itself may have been started from.
-pub(super) fn configure_env(cmd: &mut Command, provider: &str, link: Option<&LiveLink>) {
-    cmd.env_remove(LIVE_TOKEN_ENV).env_remove(LIVE_SOCKET_ENV);
-    if let Some(link) = link.filter(|_| provider == "codex") {
-        cmd.env(LIVE_TOKEN_ENV, &link.token)
-            .env(LIVE_SOCKET_ENV, &link.socket);
+    /// The configuration format Claude Code and Pi share.
+    fn write_config(&self) -> Result<String, String> {
+        let env: Value = self.env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let config = json!({ "mcpServers": { SERVER: {
+            "command": self.program,
+            "args": ["mcp"],
+            "env": env,
+        }}});
+        self.write("mcp.json", &config.to_string())
+    }
+
+    fn write(&self, name: &str, text: &str) -> Result<String, String> {
+        let path = self.files.path().join(name);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
+            .open(&path)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
+            .map_err(|e| unprepared(&e))?;
+        Ok(utf8(&path)?.to_owned())
     }
 }
 
+fn unprepared(e: &std::io::Error) -> String {
+    format!("cannot prepare Zeile’s tools for the agent: {e}")
+}
+
+/// Hides a session Zeile itself may have been started from.
+pub(super) fn configure_env(cmd: &mut Command) {
+    cmd.env_remove(LIVE_KEY_ENV).env_remove(LIVE_SOCKET_ENV);
+}
+
 /// The `mcpServers` of an ACP session.
-pub(super) fn acp_servers(link: Option<&LiveLink>) -> Result<Value, String> {
-    let Some(link) = link else {
-        return Ok(json!([]));
-    };
-    Ok(json!([{
-        "name": SERVER,
-        "command": utf8(&link.program)?,
-        "args": ["mcp"],
-        "env": [
-            { "name": LIVE_TOKEN_ENV, "value": link.token },
-            { "name": LIVE_SOCKET_ENV, "value": utf8(&link.socket)? },
-        ],
-    }]))
+pub(super) fn acp_servers(connection: Option<&Connection>) -> Value {
+    connection.map_or_else(
+        || json!([]),
+        |c| {
+            let env = c.env.iter().map(|(k, v)| json!({"name": k, "value": v}));
+            json!([{
+                "name": SERVER,
+                "command": c.program,
+                "args": ["mcp"],
+                "env": env.collect::<Vec<_>>(),
+            }])
+        },
+    )
 }
 
 /// Whether an ACP permission request is for one of the editor's own tools, which the person
@@ -196,31 +233,6 @@ fn utf8(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| "Zeile’s path is not UTF-8, so agents cannot start its tools".into())
 }
 
-/// The configuration format Claude Code and Pi share.
-fn write_config(link: &LiveLink, dir: &Path) -> Result<String, String> {
-    let config = json!({ "mcpServers": { SERVER: {
-        "command": utf8(&link.program)?,
-        "args": ["mcp"],
-        "env": { LIVE_TOKEN_ENV: link.token, LIVE_SOCKET_ENV: utf8(&link.socket)? },
-    }}});
-    write_private(&dir.join("mcp.json"), &config.to_string())
-}
-
-fn write_private(path: &Path, text: &str) -> Result<String, String> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options
-        .open(path)
-        .and_then(|mut file| file.write_all(text.as_bytes()))
-        .map_err(|e| format!("cannot prepare Zeile’s tools for the agent: {e}"))?;
-    Ok(utf8(path)?.to_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,12 +240,13 @@ mod tests {
 
     const TOKEN: &str = "0123456789abcdef";
 
-    fn link() -> LiveLink {
-        LiveLink {
+    fn open() -> Connection {
+        Connection::open(&LiveLink {
             program: "/opt/my zeile/bin/zeile".into(),
             socket: "/run/user/1/zeile/7.sock".into(),
             token: TOKEN.into(),
-        }
+        })
+        .unwrap()
     }
 
     const MODES: [RuntimeMode; 3] = [
@@ -243,18 +256,62 @@ mod tests {
     ];
 
     /// The arguments without and with the editor's tools.
-    fn both(provider: &str, mode: RuntimeMode) -> (Vec<String>, Vec<String>, Connected) {
+    fn both(provider: &str, mode: RuntimeMode) -> (Vec<String>, Vec<String>, Connection) {
         let before = build_cli_invocation(provider, "m", mode, Some("abc")).unwrap();
         let mut after = before.args.clone();
-        let connected = connect(&link(), provider, mode, &mut after).unwrap();
-        assert!(!after.iter().any(|arg| arg.contains(TOKEN)), "{after:?}");
-        (before.args, after, connected)
+        let connection = open();
+        connection.connect(provider, mode, &mut after).unwrap();
+        (before.args, after, connection)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_provider_is_handed_the_token() {
+        use std::os::unix::fs::PermissionsExt;
+        for provider in ["claude", "codex", "pi"] {
+            for mode in MODES {
+                let (_, args, connection) = both(provider, mode);
+                assert!(!format!("{args:?}").contains(TOKEN), "{provider}: {args:?}");
+                let mut sockets = 0;
+                for entry in std::fs::read_dir(connection.files.path()).unwrap() {
+                    let path = entry.unwrap().path();
+                    let meta = path.metadata().unwrap();
+                    if !meta.is_file() {
+                        sockets += 1;
+                        continue;
+                    }
+                    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    assert!(!text.contains(TOKEN), "{provider}: {text}");
+                }
+                assert_eq!(sockets, 1);
+            }
+        }
+        let connection = open();
+        let servers = acp_servers(Some(&connection)).to_string();
+        assert!(!servers.contains(TOKEN), "{servers}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_token_waits_for_the_editors_tools_until_the_turn_ends() {
+        let connection = open();
+        let key = Path::new(&connection.env[1].1).to_owned();
+        for _ in 0..2 {
+            assert_eq!(crate::live::live_key(&key).unwrap(), TOKEN);
+        }
+        // One that connects and says nothing keeps nobody else out.
+        let _idle = std::os::unix::net::UnixStream::connect(&key).unwrap();
+        assert_eq!(crate::live::live_key(&key).unwrap(), TOKEN);
+        drop(connection);
+        assert!(crate::live::live_key(&key).is_err());
+        assert!(!key.parent().unwrap().exists());
     }
 
     #[test]
     fn claude_keeps_its_mode_and_allows_one_more_server() {
         for mode in MODES {
-            let (before, after, connected) = both("claude", mode);
+            let (before, after, connection) = both("claude", mode);
             let (kept, added) = after.split_at(before.len());
             assert_eq!(kept, before);
             assert_eq!(added[0], "--mcp-config");
@@ -264,15 +321,8 @@ mod tests {
             assert_eq!(config["mcpServers"].as_object().unwrap().len(), 1);
             let server = &config["mcpServers"]["zeile"];
             assert_eq!(server["command"], "/opt/my zeile/bin/zeile");
-            assert_eq!(server["env"][LIVE_TOKEN_ENV], TOKEN);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = std::fs::metadata(&added[1]).unwrap().permissions().mode();
-                assert_eq!(mode & 0o777, 0o600);
-            }
-            drop(connected);
-            assert!(!Path::new(&added[1]).exists());
+            assert_eq!(server["env"][LIVE_KEY_ENV], connection.env[1].1);
+            assert_eq!(server["env"][LIVE_SOCKET_ENV], "/run/user/1/zeile/7.sock");
         }
     }
 
@@ -286,26 +336,16 @@ mod tests {
             for pair in added.chunks(2) {
                 assert_eq!(pair[0], "-c");
                 let (key, value) = pair[1].split_once('=').unwrap();
-                assert!(
-                    key.starts_with("mcp_servers.zeile.")
-                        || key == "shell_environment_policy.set.ZEILE_LIVE_TOKEN",
-                    "{key}"
-                );
+                assert!(key.starts_with("mcp_servers.zeile."), "{key}");
                 assert!(!value.starts_with('{'), "{value}");
             }
         }
-        let mut cmd = Command::new("codex");
-        configure_env(&mut cmd, "codex", Some(&link()));
-        assert!(cmd.get_envs().any(|(_, v)| v == Some(TOKEN.as_ref())));
-        let mut cmd = Command::new("claude");
-        configure_env(&mut cmd, "claude", Some(&link()));
-        assert!(cmd.get_envs().all(|(_, value)| value.is_none()));
     }
 
     #[test]
     fn pi_stays_restricted_and_gets_only_the_editors_tools() {
         for mode in MODES {
-            let (before, after, connected) = both("pi", mode);
+            let (before, after, _connection) = both("pi", mode);
             let restricted = mode != RuntimeMode::FullAccess;
             let mut expected = before.clone();
             if let Some(at) = expected.iter().position(|arg| arg == "--tools") {
@@ -315,11 +355,8 @@ mod tests {
             assert_eq!(after.contains(&"--no-mcp".into()), restricted);
             assert_eq!(after[before.len()], "--extension");
             let extension = std::fs::read_to_string(&after[before.len() + 1]).unwrap();
-            assert!(!extension.contains(TOKEN));
             assert!(extension.contains(&format!("if ({restricted})")));
             assert!(!extension.contains("CONFIG"), "{extension}");
-            drop(connected);
-            assert!(!Path::new(&after[before.len() + 1]).exists());
         }
     }
 

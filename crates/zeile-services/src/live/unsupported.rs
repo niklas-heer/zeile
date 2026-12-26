@@ -29,6 +29,18 @@ pub fn live_secret() -> io::Result<String> {
     unsupported()
 }
 
+pub fn live_key(_path: &Path) -> io::Result<String> {
+    unsupported()
+}
+
+pub(crate) struct KeySocket(Infallible);
+
+impl KeySocket {
+    pub(crate) fn open(_path: &Path, _token: String) -> io::Result<Self> {
+        unsupported()
+    }
+}
+
 pub struct LiveServer(Infallible);
 
 impl LiveServer {

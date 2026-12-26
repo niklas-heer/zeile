@@ -746,6 +746,33 @@ impl Agent {
 }
 
 #[test]
+fn an_agents_tools_fetch_their_token_and_never_ask_the_person_without_it() {
+    let editor = FakeEditor::start(Person::Allows);
+    let key = editor.dir.join("key");
+    let door = std::os::unix::net::UnixListener::bind(&key).unwrap();
+    let turn = std::thread::spawn(move || {
+        door.accept()
+            .unwrap()
+            .0
+            .write_all(TOKEN.as_bytes())
+            .unwrap();
+    });
+    let env = || {
+        LiveEnv::from_vars(|name| match name {
+            LIVE_SOCKET_ENV => Some(editor.socket.clone().into()),
+            LIVE_KEY_ENV => Some(key.clone().into()),
+            _ => None,
+        })
+    };
+    let (code, _, err) = cli(&env(), &["status"]);
+    assert_eq!(code, OK, "{err}");
+    turn.join().unwrap();
+    // The turn is over. The person would let anyone in who asked them.
+    let (code, _, _) = cli(&env(), &["status"]);
+    assert_eq!(code, NO_SESSION);
+}
+
+#[test]
 fn an_agent_builds_something_with_the_tools() {
     let editor = FakeEditor::start(Person::Denies);
     // With a token nobody is asked.

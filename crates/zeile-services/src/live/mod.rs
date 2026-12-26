@@ -24,27 +24,38 @@ mod client;
 #[cfg(unix)]
 mod directory;
 #[cfg(unix)]
+mod key;
+#[cfg(unix)]
 mod server;
 #[cfg(unix)]
 pub use client::LiveClient;
 #[cfg(unix)]
 pub use directory::{live_instances, live_runtime_dir, live_secret};
 #[cfg(unix)]
+pub(crate) use key::KeySocket;
+#[cfg(unix)]
+pub use key::live_key;
+#[cfg(unix)]
 pub use server::LiveServer;
 
 #[cfg(not(unix))]
 mod unsupported;
 #[cfg(not(unix))]
-pub use unsupported::{LiveClient, LiveServer, live_instances, live_runtime_dir, live_secret};
+pub(crate) use unsupported::KeySocket;
+#[cfg(not(unix))]
+pub use unsupported::{
+    LiveClient, LiveServer, live_instances, live_key, live_runtime_dir, live_secret,
+};
 
 #[cfg(all(test, unix))]
 mod tests;
 
 /// Names the socket of the editor that started an agent.
 pub const LIVE_SOCKET_ENV: &str = "ZEILE_LIVE_SOCKET";
-/// Carries the token of an agent that Agent Studio started. Never pass it as an argument:
-/// other processes can read those.
-pub const LIVE_TOKEN_ENV: &str = "ZEILE_LIVE_TOKEN";
+/// Names the socket where a program of an agent that Agent Studio started fetches its
+/// token. Never the token itself: agents save what their commands print, and `env` prints
+/// this.
+pub const LIVE_KEY_ENV: &str = "ZEILE_LIVE_KEY";
 
 /// Clients connected to one editor at a time.
 pub const MAX_LIVE_CONNECTIONS: usize = 8;

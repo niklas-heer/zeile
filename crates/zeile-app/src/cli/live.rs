@@ -6,6 +6,7 @@
 //! one-shot commands. [`prompt`] is the interactive prompt and [`mcp`] the MCP server.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -19,8 +20,8 @@ use zeile_protocol::live::{
     live_plugin_name,
 };
 use zeile_services::live::{
-    LIVE_SOCKET_ENV, LIVE_TOKEN_ENV, LiveClient, LiveClientError, LiveInstance, live_instances,
-    live_runtime_dir, live_secret,
+    LIVE_KEY_ENV, LIVE_SOCKET_ENV, LiveClient, LiveClientError, LiveInstance, live_instances,
+    live_key, live_runtime_dir, live_secret,
 };
 
 use crate::live::guide;
@@ -69,7 +70,7 @@ Exit status: 0 done, 1 refused or failed, 2 wrong usage, 3 no editor or not allo
 pub(crate) struct LiveEnv {
     /// From [`LIVE_SOCKET_ENV`].
     socket: Option<PathBuf>,
-    /// From [`LIVE_TOKEN_ENV`]. Never shown.
+    /// From the socket [`LIVE_KEY_ENV`] names. Never shown.
     token: Option<String>,
     /// Where running editors publish their sockets.
     dir: Option<PathBuf>,
@@ -78,10 +79,16 @@ pub(crate) struct LiveEnv {
 
 impl LiveEnv {
     fn from_system() -> Self {
-        let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+        Self::from_vars(|name| std::env::var_os(name))
+    }
+
+    fn from_vars(var: impl Fn(&str) -> Option<OsString>) -> Self {
+        let var = |name| var(name).filter(|v| !v.is_empty());
         Self {
             socket: var(LIVE_SOCKET_ENV).map(PathBuf::from),
-            token: var(LIVE_TOKEN_ENV).and_then(|v| v.into_string().ok()),
+            // Without its key the turn is over. An empty token makes the editor say so,
+            // while none would ask the person about an agent they never let in.
+            token: var(LIVE_KEY_ENV).map(|path| live_key(path.as_ref()).unwrap_or_default()),
             dir: live_runtime_dir().ok(),
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         }
