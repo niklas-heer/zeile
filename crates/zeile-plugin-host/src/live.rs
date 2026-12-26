@@ -57,13 +57,14 @@ use zeile_protocol::{
 use crate::bridge::{
     HostDataProvider, HostSnapshot, PluginBrokerPolicy, PolicyViolation, WriteAccess,
 };
+use crate::kept::Kept;
 use crate::outline::{clip, outline_view};
 use crate::playground::{
     EXPORT, MAX_PLAYGROUND_EXPRESSION_BYTES, compile_expression, first_line, playground_limits,
 };
 use crate::prepare::{
-    Approval, Compiled, JobKind, JobSource, LiveTarget, PrepareError, PrepareJob, Prepared, Ready,
-    Start, compiled_shared_modules, live_asks, live_refusal, reported_state, root_source,
+    Approval, Basis, Compiled, JobKind, JobSource, LiveTarget, PrepareError, PrepareJob, Prepared,
+    Ready, Start, compiled_shared_modules, live_asks, live_refusal, reported_state, root_source,
 };
 use crate::runner::{ExecutionSession, PluginLimits, run_export};
 use crate::supervisor::{
@@ -107,8 +108,10 @@ pub struct LiveOrigin {
     /// The change to the running generation began at `init` and not at the state before.
     pub from_init: bool,
     health: LiveHealth,
+    /// The installed plugin this module stands in for; see [`crate::kept`].
+    pub(crate) over: Option<Kept>,
     /// Externs the person approved for this module, for as long as it exists.
-    granted: BTreeSet<String>,
+    pub(crate) granted: BTreeSet<String>,
     /// Replaced generations, oldest first.
     history: VecDeque<Generation>,
     /// Older generations were dropped, so the history no longer reaches the creation.
@@ -184,6 +187,7 @@ impl LiveOrigin {
             note: String::new(),
             from_init: true,
             health: LiveHealth::Running,
+            over: None,
             granted: BTreeSet::new(),
             history: VecDeque::new(),
             history_cut: false,
@@ -193,6 +197,11 @@ impl LiveOrigin {
             failures: VecDeque::new(),
             rollbacks: Vec::new(),
         }
+    }
+
+    /// The kept plugin this module stands in for, if there is one.
+    pub fn stands_in_for(&self) -> Option<&str> {
+        self.over.as_ref().map(|over| over.name.as_str())
     }
 
     /// Earlier generations undo can go back to.
@@ -541,6 +550,19 @@ fn check_size(source: &str) -> Result<(), LiveError> {
 }
 
 impl PluginSupervisor {
+    /// Why there is no live module `name`.
+    pub fn no_live_module(&self, name: &str) -> LiveError {
+        let message = match self.kept_behind(name) {
+            Some(kept) => format!(
+                "`{}` is a plugin the person kept, and no change of it runs. Read its source and \
+                 put your change.",
+                kept.name
+            ),
+            None => "There is no live module with that name.".to_owned(),
+        };
+        error(LiveErrorCode::NotFound, message)
+    }
+
     /// The live module `name` (with or without the `live_` prefix) if `session` may change
     /// it. `None` is the person in front of the window.
     fn owned_live(&self, session: Option<&str>, name: &str) -> Result<&LoadedPlugin, LiveError> {
@@ -549,12 +571,7 @@ impl PluginSupervisor {
             .plugins
             .get(&name)
             .filter(|p| p.live().is_some())
-            .ok_or_else(|| {
-                error(
-                    LiveErrorCode::NotFound,
-                    format!("There is no live module `{name}`."),
-                )
-            })?;
+            .ok_or_else(|| self.no_live_module(&name))?;
         let owner = plugin.live().map(|live| live.session.as_str());
         if session.is_some() && session != owner {
             return Err(error(
@@ -586,7 +603,10 @@ impl PluginSupervisor {
     /// Check a client's change and turn it into work for a worker.
     ///
     /// `base` is the generation `source` was written against, required when the module
-    /// exists. One the person wrote counts only after [`Self::read_live_source`]. With `reset` the module starts from `init` instead of its current state.
+    /// exists, or when the person kept a plugin with this name. One the person wrote counts
+    /// only after [`Self::read_live_source`], and a kept one after
+    /// [`Self::read_kept_source`]. With `reset` the module starts from `init` instead of its
+    /// current state.
     /// `snapshot` is what the first view reads. Run the job with [`crate::prepare()`], then
     /// commit it with [`Self::commit_live`], or for a dry run answer with
     /// [`Prepared::dry_run_report`] and drop it.
@@ -603,7 +623,12 @@ impl PluginSupervisor {
     ) -> Result<PrepareJob, LiveError> {
         let name = plugin_name(name)?;
         check_size(&source)?;
+        let mut over = None;
         match self.plugins.get(&name) {
+            None if let Some(kept) = self.kept_behind(&name) => {
+                over = Some(self.check_kept_base(session, kept, base)?);
+                self.check_module_limit(session)?;
+            }
             None if base.is_some() => {
                 return Err(error(
                     LiveErrorCode::NotFound,
@@ -628,6 +653,7 @@ impl PluginSupervisor {
             base,
             approved: false,
             by_person: false,
+            over,
         };
         Ok(self.live_job_from(name, target, JobSource::Text(source), reset, snapshot))
     }
@@ -658,6 +684,7 @@ impl PluginSupervisor {
             base: Some(base),
             approved: false,
             by_person: true,
+            over: None,
         };
         let name = plugin.name.clone();
         Ok(self.live_job_from(name, target, JobSource::Text(source), false, snapshot))
@@ -671,23 +698,26 @@ impl PluginSupervisor {
         reset: bool,
         snapshot: HostSnapshot,
     ) -> PrepareJob {
-        let plugin = self.plugins.get(&name);
         PrepareJob {
             approval: self.live_grant(&name, target.scope),
+            start: self.live_start(&name, target.scope, reset),
+            basis: self.live_basis(&name, &target),
             kind: JobKind::Live(target),
             source,
             shared: self.shared_modules.clone(),
-            start: match plugin {
-                Some(plugin) if !reset => plugin.carry(),
-                _ => Start::Init,
-            },
-            basis: plugin.map(|p| p.basis),
             snapshot: Some(snapshot),
             policy: self.policy.clone(),
             limits: self.limits,
             record_all_runs: self.record_all_runs,
             name,
         }
+    }
+
+    /// Where the next version of live module `name` goes on from.
+    fn live_start(&self, name: &str, scope: LiveScope, reset: bool) -> Start {
+        let from = self.takes_over(name, scope).or(self.plugins.get(name));
+        from.filter(|_| !reset)
+            .map_or(Start::Init, LoadedPlugin::carry)
     }
 
     fn live_grant(&self, name: &str, scope: LiveScope) -> Approval {
@@ -731,6 +761,7 @@ impl PluginSupervisor {
             base: Some(waiting.generation),
             approved: true,
             by_person: false,
+            over: None,
         };
         let source = JobSource::Ready(Box::new(Ready {
             compiled: compiled.clone(),
@@ -773,6 +804,16 @@ impl PluginSupervisor {
         // Is this still the module the change was written against?
         let mut moved = false;
         match (self.plugins.get(&name), prepared.job.basis) {
+            (None, basis) if let Some(file) = &target.over => {
+                self.check_module_limit(&target.session)?;
+                let current = self.live_basis(&name, &target).zip(basis);
+                let (now, basis) = current.ok_or_else(|| self.no_live_module(&name))?;
+                let kept = self.kept_behind(&name);
+                if kept.is_none_or(|kept| Some(kept.generation) != target.base) {
+                    return Err(error(LiveErrorCode::Refused, file.changed()));
+                }
+                moved = moved_on(now, basis, resets);
+            }
             (None, None) => self.check_module_limit(&target.session)?,
             (None, Some(_)) => {
                 return Err(error(
@@ -785,13 +826,12 @@ impl PluginSupervisor {
                     return Err(name_taken(&name));
                 }
                 self.owned_live(Some(&target.session), &name)?;
-                let head = plugin.head();
+                let now = self.live_basis(&name, &target).unwrap_or(plugin.basis);
                 match basis {
                     Some(basis)
-                        if basis.instance == plugin.basis.instance && target.base == Some(head) =>
+                        if basis.instance == now.instance && target.base == Some(plugin.head()) =>
                     {
-                        moved = basis.edits != plugin.basis.edits
-                            || (!resets && basis.state_rev != plugin.basis.state_rev);
+                        moved = moved_on(now, basis, resets);
                     }
                     _ => return Err(plugin.stale()),
                 }
@@ -835,12 +875,16 @@ impl PluginSupervisor {
         self.live_changes += 1;
         let change = self.live_changes;
         if !self.plugins.contains_key(&name) {
-            let origin = LiveOrigin::new(
+            let mut origin = LiveOrigin::new(
                 &target.session,
                 target.scope,
                 place.clone().unwrap_or_default(),
                 change,
             );
+            if let Some(file) = &target.over {
+                origin.over = Some(file.plugin.clone());
+                origin.last_generation = target.base.unwrap_or_default();
+            }
             let instance = self.next_instance();
             let origin = PluginOrigin::Live(Box::new(origin));
             let mut plugin = LoadedPlugin::new(&name, origin, false, None, instance);
@@ -884,6 +928,7 @@ impl PluginSupervisor {
                 plugin.pending = Some(PendingChange {
                     compiled,
                     live: Some(pending),
+                    offer: None,
                 });
                 plugin.basis.edits += 1;
                 if plugin.module.is_none() {
@@ -948,17 +993,20 @@ impl PluginSupervisor {
         files_changed: bool,
         resets: bool,
     ) -> PrepareJob {
-        let plugin = self.plugins.get(&prepared.job.name);
-        let start = match plugin {
-            Some(plugin) if !resets => plugin.carry(),
-            _ => Start::Init,
+        let name = &prepared.job.name;
+        let (start, basis) = match &prepared.job.kind {
+            JobKind::Live(target) => (
+                self.live_start(name, target.scope, resets),
+                self.live_basis(name, target),
+            ),
+            JobKind::Installed { .. } => (Start::Init, None),
         };
         let source = prepared
             .ready
             .as_ref()
             .filter(|_| files_changed)
             .map(|ready| ready.compiled.source().to_owned());
-        let mut job = prepared.into_job(start, plugin.map(|p| p.basis), approval);
+        let mut job = prepared.into_job(start, basis, approval);
         if let Some(source) = source {
             job.source = JobSource::Text(source);
         }
@@ -1324,6 +1372,13 @@ impl PluginSupervisor {
         }
         Ok(job)
     }
+}
+
+/// Whether the state, or the version itself, changed since `then`.
+const fn moved_on(now: Basis, then: Basis, resets: bool) -> bool {
+    now.instance != then.instance
+        || now.edits != then.edits
+        || (!resets && now.state_rev != then.state_rev)
 }
 
 fn name_taken(name: &str) -> LiveError {

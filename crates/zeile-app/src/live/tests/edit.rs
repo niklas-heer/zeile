@@ -27,11 +27,11 @@ impl Window {
         self.c.text_doc(id).unwrap()
     }
 
-    fn code(&self, id: BufferId) -> String {
+    pub(super) fn code(&self, id: BufferId) -> String {
         self.tab(id).text().to_string()
     }
 
-    fn unsaved(&self, id: BufferId) -> bool {
+    pub(super) fn unsaved(&self, id: BufferId) -> bool {
         self.tab(id).is_modified()
     }
 
@@ -79,7 +79,7 @@ impl Window {
         toasts.any(|t| format!("{}: {}", t.title, t.detail).contains(text))
     }
 
-    fn status_text(&self) -> String {
+    pub(super) fn status_text(&self) -> String {
         let status = self.c.ws.status().map(|s| s.text.clone());
         status.unwrap_or_default()
     }
@@ -356,13 +356,13 @@ fn a_tab_outlives_its_module_and_a_kept_one_becomes_its_file() {
 
     // End: nothing else has the person's version now, so the window asks before it goes.
     let other = tally("Other", 1);
-    w.module(&mut agent, put("tally", &other, None, LivePlace::Left));
-    w.line(":live edit tally");
+    w.module(&mut agent, put("other", &other, None, LivePlace::Left));
+    w.line(":live edit other");
     let tab = w.c.ws.active_buffer_id();
     w.retype(tab, "\"Other\"", "\"Kept safe\"");
     w.save(tab);
     w.press(LiveCmd::End { session: None });
-    assert_eq!(w.tab(tab).title(), "tally.mr");
+    assert_eq!(w.tab(tab).title(), "other.mr");
     assert!(w.unsaved(tab) && w.code(tab).contains("\"Kept safe\""));
     assert!(!w.c.on_close_request());
     w.key(KeyInput::new(LogicalKey::Escape));

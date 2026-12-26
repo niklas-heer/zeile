@@ -66,7 +66,8 @@ fn spoken(module: &str) -> String {
 
 impl Controller {
     /// Opens the source of live module `name`, or of the one that changed last, and gives
-    /// it the keyboard. Returns whether it did.
+    /// it the keyboard. For a plugin the person kept, and no live change of, that is its
+    /// file. Returns whether it did.
     pub(crate) fn edit_live(&mut self, name: Option<&str>) -> bool {
         let found = match name {
             Some(name) => live_plugin_name(name).filter(|name| self.is_live(name)),
@@ -75,6 +76,15 @@ impl Controller {
                 changed.into_iter().find(|m| self.is_live(m)).cloned()
             }
         };
+        let kept = name.filter(|_| found.is_none());
+        let kept = kept.and_then(|name| self.plugins.kept_behind(name));
+        if let Some(path) = kept.and_then(|p| p.source_path.clone()) {
+            let opened = self.open_path(&path);
+            if let Err(message) = &opened {
+                self.status(Severity::Error, message.clone());
+            }
+            return opened.is_ok();
+        }
         let Some(module) = found else {
             let text = match name {
                 Some(name) => format!("There is no live module named {name}"),
@@ -357,13 +367,13 @@ impl Controller {
         let theirs = tab.mine || doc.is_modified();
         if theirs {
             doc.mark_unsaved();
-            self.status(
-                Severity::Info,
-                format!(
-                    "{} is gone. Your code stays in its tab: save it with :w PATH.",
-                    spoken(&tab.module)
-                ),
-            );
+            let now = if self.is_kept_alone(name) {
+                format!("The {} you kept is back", spoken(&tab.module))
+            } else {
+                format!("{} is gone", spoken(&tab.module))
+            };
+            let text = format!("{now}. Your code stays in its tab: save it with :w PATH.");
+            self.status(Severity::Info, text);
         }
         self.forget_conflict(id);
         self.bump();

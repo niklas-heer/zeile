@@ -65,6 +65,14 @@ fn reaches(asks: &CapabilitySummary) -> Vec<String> {
         .collect()
 }
 
+const fn may(lines: &[String]) -> &'static str {
+    if lines.is_empty() {
+        "It reads and changes nothing in the editor."
+    } else {
+        "From then on it may:"
+    }
+}
+
 impl Controller {
     /// How to ask about `request` when an agent wrote it: a live module, or the copy of
     /// one the person keeps. The lines say exactly what a yes allows.
@@ -72,20 +80,43 @@ impl Controller {
         &self,
         request: &ApprovalRequest,
     ) -> Option<(CapabilityAsk, Vec<String>)> {
-        let mut lines = reaches(&request.added);
+        let offered = self.plugins.has_offer(&request.name);
+        // Replacing something means all of it, not only what is new.
+        let mut lines = reaches(if offered {
+            &request.capabilities
+        } else {
+            &request.added
+        });
         if !request.shared_modules.is_empty() {
             lines.push(format!("Uses {}", request.shared_modules.join(", ")));
         }
-        if let Some(kept) = self.live.keeping.get(&request.name) {
-            let thing = thing(&kept.live, &kept.place);
-            let may = if lines.is_empty() {
-                "It reads and changes nothing in the editor."
-            } else {
-                "From then on it may:"
+        let kept = self.live.keeping.get(&request.name);
+        if let Some(kept) = kept.filter(|kept| kept.replaces()) {
+            if !offered {
+                return None;
+            }
+            let ask = CapabilityAsk {
+                title: format!(
+                    "Replace the {} you kept?",
+                    thing(&request.name, &kept.place)
+                ),
+                detail: format!(
+                    "The live version takes its place, also next time. {}",
+                    may(&lines)
+                ),
+                yes: "Replace".into(),
+                ..CapabilityAsk::default()
             };
+            return Some((ask, lines));
+        }
+        if let Some(kept) = kept {
+            let thing = thing(&kept.live, &kept.place);
             let ask = CapabilityAsk {
                 title: format!("Keep the {thing}?"),
-                detail: format!("Zeile installs it, so it is there next time. {may}"),
+                detail: format!(
+                    "Zeile installs it, so it is there next time. {}",
+                    may(&lines)
+                ),
                 yes: "Keep".into(),
                 ..CapabilityAsk::default()
             };

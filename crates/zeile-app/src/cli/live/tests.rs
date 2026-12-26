@@ -1131,3 +1131,19 @@ fn fake_editor_for_real_agents() {
     eprintln!("socket {}\ntest token {TOKEN}", editor.socket.display());
     std::thread::sleep(Duration::from_secs(seconds));
 }
+
+#[test]
+fn a_status_names_what_the_person_kept() {
+    let status = LiveStatus {
+        kept: vec![zeile_protocol::live::LiveKept {
+            name: "timer".into(),
+            generation: 2,
+        }],
+        ..LiveStatus::default()
+    };
+    let text = status_text(&status, Paint(false));
+    assert!(
+        text.contains("timer · generation 2 · the person kept it"),
+        "{text}"
+    );
+}

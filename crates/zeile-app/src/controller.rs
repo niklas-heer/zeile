@@ -1014,9 +1014,13 @@ impl Controller {
     /// not answer a write (or reload) Zeile just made itself.
     pub(crate) fn remember_config_mtime(&mut self) {
         if let Some(path) = self.config.path().map(Path::to_path_buf) {
-            let m = mtime(&path);
-            self.mtimes.insert(path, m);
+            self.remember_mtime(&path);
         }
+    }
+
+    /// The same for another watched file Zeile just wrote.
+    pub(crate) fn remember_mtime(&mut self, path: &Path) {
+        self.mtimes.insert(path.to_path_buf(), mtime(path));
     }
 
     /// Reloads config or plugins whose files changed on disk.
@@ -1120,9 +1124,13 @@ impl Controller {
                     }
                     Err(e) => self.approval_refused(plugin, e),
                 }
+            } else if self.plugins.has_offer(plugin) {
+                self.replace_kept(&req);
             } else {
                 self.start_approved(req);
             }
+        } else if self.refuse_kept(plugin) {
+            self.prompt = None;
         } else {
             self.prompt = None;
             let live = self.is_live(plugin);

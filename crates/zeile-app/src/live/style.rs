@@ -312,6 +312,7 @@ impl Controller {
     /// The layout on screen, with the panels of live modules docked in it.
     pub(crate) fn shown_layout(&self) -> EditorLayout {
         let mut layout = self.shown_config().layout.clone();
+        layout.panels.retain(|name, _| !self.plugins.rests(name));
         layout.panels.extend(self.live_docks());
         layout
     }

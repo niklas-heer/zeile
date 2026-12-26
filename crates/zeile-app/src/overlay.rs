@@ -1700,7 +1700,19 @@ impl Controller {
                 PaletteEntry::EditLive(m.name.clone()),
             )
         });
-        application_rows(query).chain(live).collect()
+        let kept = self.plugins.active_plugins();
+        let kept = kept.filter(|p| p.live().is_none() && self.plugins.lockfile().is_kept(&p.name));
+        let kept = kept.filter_map(|p| {
+            application_row(
+                query,
+                &format!("Edit kept module: {}", p.name),
+                &format!("live edit {}", p.name),
+                "live module plugin code source",
+                "Plugin",
+                PaletteEntry::EditLive(p.name.clone()),
+            )
+        });
+        application_rows(query).chain(live).chain(kept).collect()
     }
 
     /// `,`: every setting of the catalog with its live value, best match first.

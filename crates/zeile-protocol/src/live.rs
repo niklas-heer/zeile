@@ -252,6 +252,17 @@ pub struct LiveStatus {
     /// The person paused live changes. Calls that change something are refused until they
     /// resume.
     pub paused: bool,
+    /// Plugins the person kept from a live session. A session may change them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<LiveKept>,
+}
+
+/// A plugin the person kept. Putting a change under its name, with `generation` as the
+/// base, makes a live module that stands in for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveKept {
+    pub name: String,
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

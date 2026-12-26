@@ -22,6 +22,7 @@ use super::work::{MAX_CLIENT_JOBS, MAX_SESSION_JOBS};
 use crate::controller::{Controller, ControllerOptions};
 
 mod edit;
+mod kept;
 
 /// A panel with a counter. `label` tells versions apart, `step` is what one press adds.
 fn tally(label: &str, step: u32) -> String {
@@ -1609,19 +1610,16 @@ fn keep_installs_a_module_the_usual_way() {
         config.contains("tally") && !config.contains("live_tally"),
         "{config}"
     );
-    // It is the person's now: the agent cannot change it any more, and it outlives it.
-    assert!(
-        w.call(&mut agent, change("tally", &tally("x", 1), 1))
-            .is_err()
-    );
+    // It is the person's now, and outlives its agent.
     w.press(LiveCmd::End { session: None });
     assert!(w.docked("tally"));
 
-    // The name is taken the next time.
+    // A name that is taken gets a number.
+    std::fs::write(w.dir.join("config/plugins/mine.mr"), &source).unwrap();
     let mut agent = w.granted("Agent", LiveScope::Interface);
-    w.module(&mut agent, put("tally", &source, None, LivePlace::Left));
+    w.module(&mut agent, put("mine", &source, None, LivePlace::Left));
     w.press(LiveCmd::Keep { module: None });
-    w.approve("tally_2");
+    w.approve("mine_2");
 }
 
 #[test]

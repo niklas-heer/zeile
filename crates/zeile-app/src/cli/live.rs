@@ -733,6 +733,14 @@ fn status_text(status: &LiveStatus, paint: Paint) -> String {
             health_text(&m.health)
         );
     }
+    for k in &status.kept {
+        let _ = writeln!(
+            out,
+            "{} · generation {} · the person kept it as a plugin; you can change it",
+            paint.bold(&plain(&k.name)),
+            k.generation
+        );
+    }
     for (id, value) in &status.style {
         let _ = writeln!(out, "style {} = {value}", plain(id));
     }

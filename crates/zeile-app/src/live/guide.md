@@ -11,6 +11,8 @@ Zeile is a text editor. You add to its window by sending *modules* written in Mo
 5. `zeile_look` with the module's name shows you a picture of it. Look once after the first version of a panel. Fix what is cut off, crowded, empty or hard to read, and look again if you changed the layout. When words are enough, `picture: false` saves tokens.
 6. `zeile_send` presses one of your buttons. Check that it does what the person asked. A press that would have an effect, such as starting a timer, is undone after the test.
 
+If the person asks for a change to a module they kept, change that one. Do not build a second. `zeile_status` lists it with its generation. Read it with `zeile_source`, then put your version under the same name with that generation as `base`. It takes the place and the state of the kept one. If the person edited the file of the module, Zeile refuses and names the file: change that file instead.
+
 Start small, get something on screen, then grow it. Write one short `note` per change: the person sees it. `zeile_undo` goes back one step, source and state together.
 
 When you are done, start your last message with one short sentence: what is new and where it is. Zeile shows the person that sentence next to their text. If you need an answer, end with one question.

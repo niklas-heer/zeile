@@ -272,6 +272,16 @@ const fn side_of(place: &LivePlace) -> Option<SidebarSide> {
     }
 }
 
+const fn place_at(side: SidebarSide) -> LivePlace {
+    match side {
+        SidebarSide::Left => LivePlace::Left,
+        SidebarSide::Right => LivePlace::Right,
+        SidebarSide::Top => LivePlace::Top,
+        SidebarSide::Bottom => LivePlace::Bottom,
+        SidebarSide::Floating => LivePlace::Floating,
+    }
+}
+
 /// Names of icons that do not exist draw nothing, so whoever sent them has to hear it.
 fn icon_advice(view: &PluginView) -> Vec<LiveDiagnostic> {
     let nodes = view.panel.nodes.iter();
@@ -743,31 +753,33 @@ impl Controller {
             modules,
             style: own.map(|s| s.style.clone()).unwrap_or_default(),
             paused: self.live.paused,
+            kept: self.plugins.kept_plugins(),
         })
     }
 
     /// The person's or another session's module may hold what only they were allowed to
     /// read, so a session sees its own.
     fn own_module(&self, session: &str, name: &str) -> Result<String, LiveError> {
-        let missing = || {
-            LiveError::new(
-                LiveErrorCode::NotFound,
-                "There is no live module with that name.",
-            )
-        };
-        let name = live_plugin_name(name).ok_or_else(missing)?;
+        let missing = || self.plugins.no_live_module(name);
+        let live = live_plugin_name(name).ok_or_else(missing)?;
         let owner = self
             .plugins
-            .plugin(&name)
+            .plugin(&live)
             .and_then(|p| p.live())
             .ok_or_else(missing)?;
         if owner.session != session {
             return Err(LiveError::new(
                 LiveErrorCode::Denied,
-                format!("`{name}` belongs to another session."),
+                format!("`{live}` belongs to another session."),
             ));
         }
-        Ok(name)
+        Ok(live)
+    }
+
+    /// Whether `name` is a plugin the person kept and no live module stands in for.
+    pub(crate) fn is_kept_alone(&self, name: &str) -> bool {
+        let module = live_plugin_name(name).and_then(|name| self.plugins.plugin(&name));
+        module.is_none() && self.plugins.kept_behind(name).is_some()
     }
 
     fn live_source_text(&mut self, session: &str, name: &str) -> Result<LiveAnswer, LiveError> {
@@ -779,12 +791,19 @@ impl Controller {
                 .ok_or_else(|| {
                     LiveError::new(LiveErrorCode::NotFound, format!("`{name}` has no source."))
                 })?,
+            Err(_) if self.is_kept_alone(name) => self.plugins.read_kept_source(session, name)?,
             Err(e) => zeile_protocol::builtin_plugin_source(name).ok_or(e)?.into(),
         };
         Ok(LiveAnswer::Text { text })
     }
 
     fn look(&self, session: &str, name: &str) -> Result<Box<LiveModule>, LiveError> {
+        if self.is_kept_alone(name) {
+            let scope = self.live.sessions.scope(session);
+            let mut module = self.plugins.kept_module(name, scope)?;
+            module.place = self.place_of(name);
+            return Ok(Box::new(module));
+        }
         let name = self.own_module(session, name)?;
         let plugin = self.plugins.plugin(&name);
         let mut module = self
@@ -807,12 +826,50 @@ impl Controller {
 
     // ----- changes ---------------------------------------------------------------------
 
+    /// Where live module `name` is. Before there is one, where the kept plugin is that it
+    /// will stand in for.
     fn place_of(&self, name: &str) -> LivePlace {
-        self.plugins
-            .plugin(name)
-            .and_then(|p| p.live())
-            .map(|live| live.place.clone())
-            .unwrap_or_default()
+        if let Some(live) = self.plugins.plugin(name).and_then(|p| p.live()) {
+            return live.place.clone();
+        }
+        let Some(kept) = self.plugins.kept_behind(name) else {
+            return LivePlace::default();
+        };
+        let config = self.config.config();
+        let replaced = config.replacements.iter().find(|(_, by)| **by == kept.name);
+        let replaced = replaced.map(|(id, _)| LivePlace::Replace(id.clone()));
+        if let Some(side) = config.layout.panels.get(&kept.name) {
+            place_at(*side)
+        } else if let Some(place) = replaced.filter(|place| check_place(Some(place)).is_ok()) {
+            place
+        } else if kept.view.iter().any(|view| !view.panel.nodes.is_empty()) {
+            LivePlace::Right
+        } else {
+            LivePlace::Surfaces
+        }
+    }
+
+    /// Lets kept plugins rest or go on, as live modules come and go in their place.
+    fn settle_kept(&mut self) {
+        for (name, rests) in self.plugins.settle_kept() {
+            self.view_gates.remove(&name);
+            if rests {
+                self.rest_timers(&name);
+                self.expire_input_filter();
+                self.drop_stale_layer();
+                if let Some(id) = self.plugin_buffer(&name) {
+                    self.ws.update_generated(id, Vec::new());
+                }
+            } else {
+                if let Some(from) = self.plugins.plugin(&name).map(|p| p.generation)
+                    && self.extensions.earlier_timers.contains_key(&name)
+                {
+                    self.restore_timers(&name, from);
+                    self.extensions.earlier_timers.remove(&name);
+                }
+                self.refresh_plugin_now(&name);
+            }
+        }
     }
 
     /// Puts a committed change in front of the person: its view, its place, the timeline,
@@ -952,7 +1009,8 @@ impl Controller {
 
     /// Live panels the window has room for. The person's own always keep theirs.
     fn dock_room(&self) -> usize {
-        MAX_DOCKS.saturating_sub(self.config.config().layout.panels.len())
+        let own = self.config.config().layout.panels.keys();
+        MAX_DOCKS.saturating_sub(own.filter(|name| !self.plugins.rests(name)).count())
     }
 
     /// Every live module that belongs at an edge, the latest first.
@@ -1072,12 +1130,20 @@ impl Controller {
             .cloned()
     }
 
-    /// Makes the sidebar agree with where live modules belong now. It holds one panel, so
-    /// a module that replaces an open panel is swapped in here and out again later.
+    /// The live module that belongs where the panel of `plugin` is open.
+    fn stand_in_for(&self, plugin: &str) -> Option<String> {
+        Surface::for_plugin(plugin)
+            .and_then(|surface| self.live_replacement(surface))
+            .or_else(|| live_plugin_name(plugin).filter(|_| self.plugins.rests(plugin)))
+    }
+
+    /// Makes the window agree with the live modules there are now. The sidebar holds one
+    /// panel, so a module that replaces an open panel is swapped in here and out again later.
     fn arrange_live_modules(&mut self) {
+        self.settle_kept();
         if let Some((live, original)) = self.live.stands_in.clone() {
-            let still = Surface::for_plugin(&original)
-                .and_then(|s| self.live_replacement(s))
+            let still = self
+                .stand_in_for(&original)
                 .is_some_and(|name| name == live);
             if self.sidebar_plugin.as_deref() != Some(&live) {
                 self.live.stands_in = None;
@@ -1103,8 +1169,7 @@ impl Controller {
             if gone {
                 self.sidebar.clear();
                 self.sidebar_plugin = None;
-            } else if let Some(live) =
-                Surface::for_plugin(&shown).and_then(|s| self.live_replacement(s))
+            } else if let Some(live) = self.stand_in_for(&shown)
                 && let Some(view) = self.plugins.view(&live).cloned()
                 // A page would take the keyboard, and a picker opens on request only.
                 && view.panel.panel_layout() != PanelLayout::Canvas
@@ -1112,6 +1177,9 @@ impl Controller {
             {
                 self.set_sidebar_panel(&live, &view);
                 self.live.stands_in = Some((live, shown));
+            } else if self.plugins.rests(&shown) {
+                self.sidebar.clear();
+                self.sidebar_plugin = None;
             }
         }
         self.publish_surfaces();
@@ -1209,6 +1277,9 @@ impl Controller {
                 "Could not start"
             };
             let detail = match (started, restored) {
+                (_, None) if self.plugins.kept_behind(&name).is_some() => {
+                    "The change failed, so the version you kept runs again."
+                }
                 (true, Some(_)) => "The change kept failing, so Zeile went back to the one before.",
                 (true, None) => "It kept failing, so Zeile took it down.",
                 (false, Some(_)) => "The change you allowed failed. The one before keeps running.",
@@ -1258,7 +1329,12 @@ impl Controller {
         match self.look(session, &module) {
             Ok(module) => Ok(LiveAnswer::Module(module)),
             Err(_) => Ok(LiveAnswer::Text {
-                text: format!("Removed {module}: that was its first change."),
+                text: match self.plugins.kept_behind(&module) {
+                    Some(kept) => {
+                        format!("`{}` runs again as the person kept it.", kept.name)
+                    }
+                    None => format!("Removed {module}: that was its first change."),
+                },
             }),
         }
     }
@@ -1734,7 +1810,8 @@ impl Controller {
         if let Some(name) = &self.sidebar_plugin {
             let _ = writeln!(text, "Sidebar: {name}");
         }
-        for (name, side) in &self.config.config().layout.panels {
+        let own = self.config.config().layout.panels.iter();
+        for (name, side) in own.filter(|(name, _)| !self.plugins.rests(name)) {
             let _ = writeln!(text, "Docked {side:?}: {name}");
         }
         let modules = self.plugins.live_modules();

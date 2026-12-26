@@ -3,7 +3,7 @@
 //! `cargo run -p zeile-ui-rune --example live_ui -- SCENE [light] [RUNE FLAGS...]`, for
 //! example `... -- card light --snap card.png --size 1280x800 --scale 2 --settle`. Scenes:
 //! `bar`, `idle`, `card`, `paused`, `ask`, `eval`, `grant`, `waiting`, `approve`, `keep`,
-//! `pulse`, `follow`, `edit`, `conflict`, `quit`, `first`, `nobody`, `working`, `news`,
+//! `replace`, `pulse`, `follow`, `edit`, `conflict`, `quit`, `first`, `nobody`, `working`, `news`,
 //! `question`, `failed`.
 
 use std::path::PathBuf;
@@ -326,6 +326,19 @@ fn stage(host: &mut SimpleHost, scene: &str) {
                          nothing in the editor."
                     .to_owned(),
                 yes: "Keep".to_owned(),
+                on_yes: true,
+                ready: true,
+            }),
+            ..CapabilityPrompt::default()
+        })),
+        "replace" => host.set_capability_prompt(Some(CapabilityPrompt {
+            plugin: "timer".to_owned(),
+            lines: vec!["Store data of its own".to_owned()],
+            ask: Some(CapabilityAsk {
+                title: "Replace the timer panel you kept?".to_owned(),
+                detail: "The live version takes its place, also next time. From then on it may:"
+                    .to_owned(),
+                yes: "Replace".to_owned(),
                 on_yes: true,
                 ready: true,
             }),

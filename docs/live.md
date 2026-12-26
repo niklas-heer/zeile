@@ -194,6 +194,16 @@ If you wrote `config.mr` yourself, Zeile does not edit it. **Keep** then shows y
 
 A live module stays when its client disconnects. You can still undo, keep or end it.
 
+## Change something you kept
+
+Ask an agent for the change as before, such as “make the timer 15 minutes”. The new version takes the place of the one you kept and goes on with its state. Your plugin rests meanwhile. **Undo**, **Pause** and **End** bring it back, and so does a version that keeps failing.
+
+Choose **Keep** to have the new version next time too. Zeile asks before it replaces the file of the plugin.
+
+This works for plugins that you kept from a live session, in this version of Zeile or a later one, as long as nobody changed their file. If you edited the file yourself, a client cannot take the place of the plugin. The agent then has to change the file. Clients cannot change any other plugin.
+
+To change it yourself, type `:live edit todos`, or search for “Edit kept module” in the command palette. That opens the file of the plugin.
+
 ## Edit the code yourself
 
 You do not need an agent for a small change to a module. Click its change in the bar and choose **Edit code**. You can also type `:live edit todos`, or search for “Edit live module” in the command palette. `:live edit` without a name opens the module that changed last.
@@ -230,7 +240,7 @@ The permission window for a live module waits until you stop typing, and is made
 
 If you deny this, the agent cannot send the same code again on its own. Ask the agent for it again if you change your mind, and Zeile shows the question once more.
 
-A client can never answer such a question, save your files, keep its own changes, control agents or plugins, or change a module that belongs to someone else. It cannot replace Agent Studio either.
+A client can never answer such a question, save your files, keep its own changes, control agents, or change a module that belongs to someone else. The only plugins it can change are [those you kept](#change-something-you-kept). It cannot replace Agent Studio either.
 
 It can change the theme, the fonts and their size, the line numbers and indent guides, and where the bars and the sidebar sit. These changes apply until the session ends. If you change the same setting yourself, yours wins.
 

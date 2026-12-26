@@ -325,15 +325,24 @@ impl Controller {
     /// The store of an approved, runnable plugin whose capabilities reach `extern_name`,
     /// or `None` (no session, unknown or unapproved plugin, capability not granted).
     fn plugin_store(&self, plugin: &str, extern_name: &str) -> Option<PluginStore> {
-        let granted = self
-            .plugins
-            .plugin(plugin)
-            .is_some_and(|p| p.is_runnable() && p.capabilities.externs.contains(extern_name));
+        let granted = self.plugins.plugin(plugin).is_some_and(|p| {
+            (p.is_runnable() || self.plugins.rests(plugin))
+                && p.capabilities.externs.contains(extern_name)
+        });
         if !granted || self.offline {
             return None;
         }
         let base = storage_root(self.opts.session_path.as_deref())?;
         PluginStore::new(&base, &self.root, plugin)
+    }
+
+    /// What installed `plugin` has saved.
+    pub(crate) fn stored(&self, plugin: &str) -> Arc<Entries> {
+        ["editor.storage_get", "editor.storage_set"]
+            .iter()
+            .find_map(|name| self.plugin_store(plugin, name))
+            .and_then(|store| store.load().ok())
+            .unwrap_or_default()
     }
 
     /// Whether `plugin`'s snapshots carry its private storage reader, so callers must not

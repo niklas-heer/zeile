@@ -200,19 +200,62 @@ impl Controller {
         }
     }
 
+    /// Live module `name` runs in place of kept plugin `kept` from now on, and went on from its
+    /// state. The plugin's own timers are left to [`Self::rest_timers`].
+    pub(crate) fn copy_timers(&mut self, kept: &str, name: &str) {
+        let version = |name: &str| self.plugins.plugin(name).map(|p| p.version());
+        let (Some(old), Some(new)) = (version(kept), version(name)) else {
+            return;
+        };
+        if !self.timers_go_on(name) {
+            return;
+        }
+        let timers = &mut self.extensions.timers;
+        let room = CAPACITY.saturating_sub(timers.len());
+        let had = timers.iter();
+        let had = had.filter(|t| t.plugin == kept && t.version == old);
+        let copies = had.take(room).map(|timer| Timer {
+            plugin: name.to_owned(),
+            version: new,
+            ..timer.clone()
+        });
+        let copies: Vec<_> = copies.collect();
+        timers.extend(copies);
+    }
+
+    /// Puts the timers of plugin `name` aside while it rests.
+    pub(crate) fn rest_timers(&mut self, name: &str) {
+        let Some(version) = self.plugins.plugin(name).map(|p| p.version()) else {
+            return;
+        };
+        let timers = std::mem::take(&mut self.extensions.timers);
+        let (own, others): (Vec<_>, _) = timers.into_iter().partition(|t| t.plugin == name);
+        self.extensions.timers = others;
+        let had = own.into_iter().filter(|t| t.version == version).collect();
+        let earlier = &mut self.extensions.earlier_timers;
+        earlier.insert(name.to_owned(), vec![(version.generation(), had)]);
+    }
+
+    /// Whether the running version of live module `name` keeps the timers of the version it
+    /// went on from: it asks for timers, and did not begin at `init`.
+    fn timers_go_on(&self, name: &str) -> bool {
+        self.plugins.plugin(name).is_some_and(|p| {
+            p.capabilities.externs.contains("editor.request_work")
+                && p.live().is_some_and(|live| !live.from_init)
+        })
+    }
+
     /// Another version of live module `name` took over from `old`, and its state with it. That
     /// state may say that timers run, so they go on. A version that never asks for any is
     /// not told about them, and neither is one that began at `init`.
     pub(crate) fn carry_timers(&mut self, name: &str, old: PluginVersion) {
-        let Some(plugin) = self.plugins.plugin(name) else {
+        let Some(new) = self.plugins.plugin(name).map(|p| p.version()) else {
             return;
         };
-        let new = plugin.version();
         if old == new {
             return;
         }
-        let asks = plugin.capabilities.externs.contains("editor.request_work");
-        let carried = asks && plugin.live().is_some_and(|live| !live.from_init);
+        let carried = self.timers_go_on(name);
         let of_old = |t: &Timer| t.plugin == name && t.version == old;
         let timers = &mut self.extensions.timers;
         let had = timers.iter().filter(|t| of_old(t)).cloned().collect();
@@ -227,8 +270,8 @@ impl Controller {
         earlier.drain(..extra);
     }
 
-    /// Live module `name` went back to the version that was generation `from`, with the
-    /// state it had then. Its timers go on from there too.
+    /// Plugin `name` went back to the version that was generation `from`, with the state it
+    /// had then. Its timers go on from there too.
     pub(crate) fn restore_timers(&mut self, name: &str, from: u64) {
         let Some(version) = self.plugins.plugin(name).map(|p| p.version()) else {
             return;

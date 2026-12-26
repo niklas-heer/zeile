@@ -3,14 +3,16 @@
 //! The file, the approval prompt and the config entry are the ones every installed plugin
 //! has. The live module keeps running until its copy may run, so nothing disappears while
 //! the person reads the prompt.
+//!
+//! A module that stands in for a plugin the person kept before becomes that plugin's next
+//! version, as long as nobody changed the file since.
 
-use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::sync::Arc;
 
 use zeile_core::Severity;
-use zeile_plugin_host::{PluginStatus, PluginVersion};
+use zeile_plugin_host::{ApprovalRequest, PluginStatus, PluginVersion, QueuedWrite, source_sha256};
 use zeile_protocol::UiToast;
 use zeile_protocol::live::LivePlace;
 
@@ -27,6 +29,14 @@ pub(super) struct Keeping {
     version: PluginVersion,
     pub(super) place: LivePlace,
     saved: Arc<Entries>,
+    /// It takes the place of the plugin's file instead of making a new one.
+    replaces: bool,
+}
+
+impl Keeping {
+    pub(super) const fn replaces(&self) -> bool {
+        self.replaces
+    }
 }
 
 impl Controller {
@@ -60,12 +70,12 @@ impl Controller {
         };
         for name in names {
             let version = self.plugins.plugin(&name).map(|p| p.version());
-            if self
-                .live
-                .keeping
-                .values()
-                .any(|k| k.live == name && Some(k.version) == version)
-            {
+            let asked = self.live.keeping.iter().any(|(plugin, k)| {
+                k.live == name
+                    && Some(k.version) == version
+                    && (!k.replaces || self.plugins.has_offer(plugin))
+            });
+            if asked {
                 continue;
             }
             if let Err(e) = self.install_live(&name) {
@@ -84,6 +94,27 @@ impl Controller {
                 Some((p.version(), main.text.clone()))
             })
             .ok_or("It is not running.")?;
+        let mut keeping = Keeping {
+            live: live.to_owned(),
+            source,
+            version,
+            place: self.place_of(live),
+            saved: self.live.storage(live),
+            replaces: false,
+        };
+        let over = self.plugins.kept_behind(live).map(|p| p.name.clone());
+        if let Some(over) = &over
+            && self.kept_text_is_there(over)
+            && let Some(name) = self.plugins.offer_kept(live)
+        {
+            keeping.replaces = true;
+            self.live.keeping.insert(name.clone(), keeping);
+            // It may still ask about the version before.
+            self.prompt.take_if(|p| p.ui.plugin == name);
+            self.studio_changed();
+            self.next_prompt();
+            return Ok(());
+        }
         let dir = self
             .opts
             .plugin_dir
@@ -95,7 +126,7 @@ impl Controller {
         let mut file =
             fs::File::create_new(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         if let Err(e) = file
-            .write_all(source.as_bytes())
+            .write_all(keeping.source.as_bytes())
             .and_then(|()| file.sync_all())
         {
             let _ = fs::remove_file(&path);
@@ -109,16 +140,71 @@ impl Controller {
                 return Err(e);
             }
         };
-        let keeping = Keeping {
-            live: live.to_owned(),
-            source,
-            version,
-            place: self.place_of(live),
-            saved: self.live.storage(live),
-        };
         self.live.keeping.insert(name.clone(), keeping);
         self.queue_load(&name, job);
+        if let Some(over) = over {
+            self.toast(
+                "info",
+                format!("Keeping it as {name}"),
+                &format!("The file of {over} was changed since you kept it, so it stays."),
+            );
+        }
         Ok(())
+    }
+
+    /// Whether the file of `plugin` still has the text the person kept.
+    fn kept_text_is_there(&self, plugin: &str) -> bool {
+        let path = self
+            .plugins
+            .plugin(plugin)
+            .and_then(|p| p.source_path.as_ref());
+        let kept = self.plugins.lockfile().get(plugin);
+        let text = path.and_then(|path| fs::read_to_string(path).ok());
+        text.zip(kept.and_then(|entry| entry.kept.as_ref()))
+            .is_some_and(|(text, kept)| source_sha256(&text) == *kept)
+    }
+
+    /// The person said yes to the live version of a plugin they kept before. Its file gets
+    /// the new text first, so what runs is never something the next start would not load.
+    pub(crate) fn replace_kept(&mut self, request: &ApprovalRequest) {
+        let name = &request.name;
+        let (hash, caps) = (&request.source_hash, &request.added_capabilities);
+        if let Err(e) = self.plugins.check_prompt(name, hash, caps) {
+            return self.approval_refused(name, e);
+        }
+        let path = self
+            .plugins
+            .plugin(name)
+            .and_then(|p| p.source_path.clone());
+        let keeping = self.live.keeping.get(name);
+        let (Some(path), Some(keeping)) = (path, keeping) else {
+            return self.keep_failed(name, "It is gone.");
+        };
+        if !self.kept_text_is_there(name) {
+            let why = "Its file was changed meanwhile, so it stays. Keep the change again to \
+                       install it under another name.";
+            return self.keep_failed(name, why);
+        }
+        if let Err(e) = zeile_protocol::write_file_atomic(&path, keeping.source.as_bytes()) {
+            return self.keep_failed(name, &e.to_string());
+        }
+        self.remember_mtime(&path);
+        if let Err(e) = self.plugins.accept_offer(name, hash, caps) {
+            return self.approval_refused(name, e);
+        }
+        self.finish_keep(name);
+    }
+
+    /// The person said no to the live version of plugin `name`. Returns whether that is what
+    /// they were asked about.
+    pub(crate) fn refuse_kept(&mut self, name: &str) -> bool {
+        let had = self.plugins.withdraw_offer(name);
+        if had {
+            self.live.keeping.remove(name);
+            let text = format!("{name} was not replaced. The live version still runs.");
+            self.status(Severity::Info, text);
+        }
+        had
     }
 
     /// `name`, or the first of `name_2`, `name_3`, ... nobody uses. A name that was used
@@ -150,11 +236,15 @@ impl Controller {
     }
 
     pub(super) fn keep_failed(&mut self, name: &str, why: &str) {
-        if self.live.keeping.remove(name).is_none() {
+        let Some(keeping) = self.live.keeping.remove(name) else {
             return;
+        };
+        if keeping.replaces {
+            self.plugins.withdraw_offer(name);
+        } else {
+            self.remove_kept_file(name);
+            self.plugins.unload(name);
         }
-        self.remove_kept_file(name);
-        self.plugins.unload(name);
         self.toast("warning", format!("Could not keep {name}"), why);
     }
 
@@ -189,6 +279,7 @@ impl Controller {
             version,
             place,
             mut saved,
+            replaces,
         }) = self.live.keeping.remove(name)
         else {
             return;
@@ -201,32 +292,49 @@ impl Controller {
         if unchanged {
             saved = self.live.storage(&live);
         }
-        let writes = saved
-            .iter()
-            .map(|(key, value)| zeile_plugin_host::QueuedWrite::StorageSet {
-                key: key.clone(),
-                value: value.clone(),
-            })
-            .collect::<Vec<_>>();
+        let set = saved.iter().map(|(key, value)| QueuedWrite::StorageSet {
+            key: key.clone(),
+            value: value.clone(),
+        });
+        let before = self.stored(name);
+        let gone = before.keys().filter(|key| !saved.contains_key(*key));
+        let removed = gone.map(|key| QueuedWrite::StorageRemove { key: key.clone() });
+        let writes = set.chain(removed).collect();
         self.commit_plugin_storage(name, writes);
+        if replaces {
+            // The ones it had when it came to rest belong to the state it had then.
+            self.extensions.earlier_timers.remove(name);
+        }
         if unchanged {
             let snapshot = self.view_snapshot(name);
-            if self.plugins.hand_over_state(&live, name, &snapshot) {
+            if replaces || self.plugins.hand_over_state(&live, name, &snapshot) {
                 self.hand_over_timers(&live, name);
             }
         }
 
-        let mut next = self.config.config().clone();
-        next.plugins.push(name.to_owned());
-        let mut entry = format!("Add \"{name}\" to plugins");
+        let now = self.config.config();
+        let mut next = now.clone();
+        next.layout.panels.remove(name);
+        next.replacements.retain(|_, by| by != name);
+        let mut adds = Vec::new();
+        if !next.plugins.iter().any(|plugin| plugin == name) {
+            next.plugins.push(name.to_owned());
+            adds.push(format!("\"{name}\" to plugins"));
+        }
         if let Some(side) = side_of(&place) {
             next.layout.panels.insert(name.to_owned(), side);
-            let _ = write!(entry, " and \"{name}\": {side:?} to layout.panels");
+            adds.push(format!("\"{name}\": {side:?} to layout.panels"));
         } else if let LivePlace::Replace(surface) = &place {
             next.replacements.insert(surface.clone(), name.to_owned());
-            let _ = write!(entry, " and \"{surface}\": \"{name}\" to replacements");
+            adds.push(format!("\"{surface}\": \"{name}\" to replacements"));
         }
-        let written = !self.config_is_handwritten() && self.commit_config(&next);
+        let entry = if adds.is_empty() {
+            format!("Take \"{name}\" out of layout.panels and replacements")
+        } else {
+            format!("Add {}", adds.join(" and "))
+        };
+        let same = next == *now;
+        let written = same || (!self.config_is_handwritten() && self.commit_config(&next));
         if !written {
             // The file is theirs to edit, so the copy takes its place in this window only.
             self.use_config(&next);

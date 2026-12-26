@@ -34,6 +34,7 @@ use zeile_protocol::{
 use crate::authoring::{AuthoringReport, MessageKind, check_and_compile};
 use crate::bridge::{HostSnapshot, PluginBrokerPolicy, WriteAccess};
 use crate::capabilities::{ApprovedPlugin, CapabilityLockfile, source_sha256};
+use crate::kept::KeptFile;
 use crate::outline::{clip, outline_view};
 use crate::runner::{ExecutionSession, LoggedRun, PluginLimits};
 
@@ -160,6 +161,8 @@ pub(crate) struct LiveTarget {
     pub(crate) approved: bool,
     /// The person wrote it, so an earlier no of theirs does not refuse it unasked.
     pub(crate) by_person: bool,
+    /// The kept plugin the module will stand in for. Set while there is no such module.
+    pub(crate) over: Option<KeptFile>,
 }
 
 /// A plugin change to compile, check, start and render. Built by the supervisor, run by
@@ -550,6 +553,17 @@ fn compile_job(job: &PrepareJob, source: JobSource) -> Result<Option<Ready>, Box
         dir: job.shared.as_ref(),
         files: RefCell::default(),
     };
+    if let JobKind::Live(LiveTarget {
+        over: Some(kept), ..
+    }) = &job.kind
+    {
+        let stamp = FileStamp::of(kept.path.clone());
+        modules.files.borrow_mut().push(stamp);
+        if !read_text(&kept.path).is_ok_and(|text| source_sha256(&text) == kept.sha256) {
+            let e = Failure::new(Stage::Read, LiveErrorCode::Refused, kept.changed());
+            return Err(Box::new(e));
+        }
+    }
     let embedded = matches!(source, JobSource::Embedded(_));
     let text = match source {
         JobSource::Text(text) => text,
