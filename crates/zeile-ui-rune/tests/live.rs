@@ -2013,6 +2013,29 @@ fn a_question_in_the_bar_fits_every_width() {
 }
 
 #[test]
+fn a_card_whose_change_waits_offers_the_question() {
+    let wants = "Claude wants its timer panel to change your text";
+    let mut rt = runtime(LiveUi {
+        news: Some(LiveNews {
+            needs: Some(wants.into()),
+            asks: true,
+            ..news("Should I keep waiting for your allow?")
+        }),
+        ..connected(1)
+    });
+    let shown = el(&rt, "live-news-text").text;
+    assert_eq!(shown.as_deref(), Some(wants));
+    let label = el(&rt, "live-news").label.unwrap();
+    assert_eq!(label, "Claude needs your permission");
+    assert!(find(&rt, "live-news-ask").is_none());
+    click(&mut rt, "live-news-review");
+    assert_eq!(live_commands(&rt), [LiveCmd::Review]);
+    change_live(&mut rt, |l| l.news.as_mut().unwrap().needs = None);
+    wait(&mut rt, 0.2);
+    assert!(find(&rt, "live-news-ask").is_some());
+}
+
+#[test]
 fn an_answer_stays_clear_of_the_field_in_a_narrow_window() {
     let live = LiveUi {
         news: Some(news("A timer is there.")),

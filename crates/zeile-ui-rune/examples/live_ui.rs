@@ -269,6 +269,7 @@ fn stage(host: &mut SimpleHost, scene: &str) {
                 } else {
                     vec![format!("{LIVE_PREFIX}timer")]
                 },
+                ..LiveNews::default()
             });
         }
         "edit" | "conflict" => {
@@ -290,6 +291,14 @@ fn stage(host: &mut SimpleHost, scene: &str) {
             live.changes[3].state = LiveChangeState::Waiting;
             live.permission = Some(LivePermission {
                 client: "Claude Code".to_owned(),
+            });
+            live.news = Some(LiveNews {
+                id: 1,
+                thread: "t1".to_owned(),
+                client: "Claude Code".to_owned(),
+                needs: Some("Claude Code wants its timer panel to change your text".to_owned()),
+                modules: vec![format!("{LIVE_PREFIX}timer")],
+                ..LiveNews::default()
             });
         }
         "start" => {

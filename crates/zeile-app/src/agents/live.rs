@@ -1015,6 +1015,100 @@ exit "$(cat end-$n)"
         t.settled(ThreadStatus::Done);
     }
 
+    /// The card and the prompt must not say different things.
+    #[cfg(unix)]
+    #[test]
+    fn the_answer_of_an_agent_follows_its_permission() {
+        let put = |source: &str, base| LiveRequest::Put {
+            name: "mark".into(),
+            source: source.into(),
+            base,
+            place: Some(LivePlace::Right),
+            reset: false,
+            dry_run: false,
+            note: String::new(),
+        };
+        let asks_for = |uses: &str, body: &str| {
+            EMPTY.replace(
+                "-> editor.StateEnvelope { state }",
+                &format!(
+                    "-> editor.StateEnvelope uses [{uses}] {{\n    let _ = {body}\n    state\n}}"
+                ),
+            )
+        };
+        let commits = asks_for("editor.git_commit", "editor.git_commit(\"x\")");
+        let types = asks_for("editor.terminal_send", "editor.terminal_send(\"x\")");
+        let news = |text: &str, asks| LiveNews {
+            text: text.into(),
+            asks,
+            ..LiveNews::default()
+        };
+        let ago = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(9));
+        for (name, yes) in [("live-card-yes", true), ("live-card-no", false)] {
+            let mut t = Turns::new(name);
+            let id = t.id.clone();
+            let token = t.token();
+            let mut agent = t.connect(&token).unwrap();
+            t.call(&mut agent, put(EMPTY, None)).unwrap();
+            t.c.close_agent_studio();
+            t.c.studio.last_input = Some(std::time::Instant::now());
+            t.call(&mut agent, put(&commits, Some(1))).unwrap();
+            let stale = "Should I keep waiting for your allow?";
+            t.c.show_live_news(&id, 0, news(stale, true));
+            t.c.poll(0.0);
+            let card = |t: &Turns| t.c.live_ui().unwrap().news.clone().unwrap();
+            let needs = card(&t).needs;
+            let wants = "Claude Code wants its mark panel to change your Git repository";
+            assert_eq!(needs.as_deref(), Some(wants));
+
+            let answer = |t: &mut Turns| {
+                t.c.live_command(LiveCmd::Review);
+                let prompt = t.c.prompt.as_mut().unwrap();
+                prompt.opened_at = ago.unwrap();
+                let plugin = prompt.ui.plugin.clone();
+                t.c.decide_capabilities(&plugin, yes);
+                t.c.poll(0.0);
+            };
+            let result = if yes {
+                "The mark panel may change your Git repository now."
+            } else {
+                "You did not allow this change. The mark panel stays as it was."
+            };
+            answer(&mut t);
+            let now = card(&t);
+            assert_eq!(
+                (now.text.as_str(), now.asks, now.needs),
+                (result, false, None)
+            );
+
+            // Without a call since the answer, an agent does not know it.
+            t.c.live_command(LiveCmd::DismissNews { id: now.id });
+            t.until("its start", |t| {
+                let plugin = t.c.plugins.plugin("live_mark")?;
+                (plugin.is_runnable() && t.c.live_ui()?.news.is_none()).then_some(())
+            });
+            let base = if yes { 2 } else { 1 };
+            t.call(&mut agent, put(&types, Some(base))).unwrap();
+            answer(&mut t);
+            let mut result =
+                result.replace("change your Git repository", "run commands in a terminal");
+            if !yes {
+                t.call(&mut agent, LiveRequest::Status).unwrap();
+                result = "It works without that too.".into();
+            }
+            let says = if yes {
+                "Zeile is waiting for you."
+            } else {
+                &result
+            };
+            t.c.show_live_news(&id, 0, news(says, false));
+            t.c.poll(0.0);
+            assert_eq!(card(&t).text, result);
+            t.end(0);
+            t.settled(ThreadStatus::Done);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn opening_another_project_ends_turns_and_their_links() {

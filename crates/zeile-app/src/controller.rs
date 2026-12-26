@@ -1105,8 +1105,9 @@ impl Controller {
         if (approve || state.ui.ask.is_some()) && !state.armed() {
             return;
         }
+        let req = state.request.clone();
+        let answered = self.answer_words(&req, approve);
         if approve {
-            let req = state.request.clone();
             self.prompt = None;
             if self.is_live(plugin) {
                 let result = self.plugins.approve_pending_checked(
@@ -1116,6 +1117,9 @@ impl Controller {
                 );
                 match result {
                     Ok(()) => {
+                        if let Some(answered) = answered {
+                            self.permission_answered(answered);
+                        }
                         self.start_approved_live(plugin, req.capabilities.externs);
                         self.status(Severity::Info, format!("approved {plugin}"));
                     }
@@ -1136,6 +1140,9 @@ impl Controller {
             match self.plugins.deny_pending(plugin) {
                 Ok(_) if live => {
                     self.live_denied(plugin);
+                    if let Some(answered) = answered {
+                        self.permission_answered(answered);
+                    }
                     self.status(Severity::Info, format!("{plugin}: change not allowed"));
                 }
                 Ok(DenyOutcome::KeptPrevious { .. }) => self.status(

@@ -23,7 +23,7 @@ Press `Ctrl+Alt+Space`, or `Cmd+I` on a Mac. Type what you want and press Enter.
 
 An empty field has a few ideas that fit the open file. Choose one with `Down` and Enter, or click it. It goes into the field, so you can change it first. Press Enter again to send it. `Up` brings back what you asked before in this window, and `Down` returns to what you were writing.
 
-The agent works in the background. The bar at the bottom shows what it does, and **Stop** ends its work. What it changed until then stays. When it is done, a message says what is new. **Show** takes you to the new panel, and **Ask for more** opens the field again.
+The agent works in the background. The bar at the bottom shows what it does, and **Stop** ends its work. What it changed until then stays. When it is done, a message says what is new. **Show** takes you to the new panel, and **Ask for more** opens the field again. If the change still needs your permission, the message says so instead, and shows the result after your answer.
 
 You need Claude Code, Codex or Pi for this. If none is installed, the field says so and looks again each time you open it.
 

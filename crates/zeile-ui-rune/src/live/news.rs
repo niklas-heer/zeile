@@ -77,11 +77,12 @@ pub(super) fn card(s: &UiState, t: &Theme, cx: &Cx<UiState>, layout: &EditorLayo
         client
     };
     let head = match news {
+        LiveNews { needs: Some(_), .. } => format!("{client} needs your permission"),
         LiveNews { failed: true, .. } => format!("{client} could not finish"),
         LiveNews { asks: true, .. } => format!("{client} asks"),
         _ => format!("{client} is done"),
     };
-    let said = plain(&news.text, 320);
+    let said = plain(news.needs.as_ref().unwrap_or(&news.text), 320);
     // Only what is on screen can be shown.
     let slots = crate::dock::slots(s, layout);
     let there = news.modules.iter().find(|plugin| {
@@ -106,11 +107,19 @@ pub(super) fn card(s: &UiState, t: &Theme, cx: &Cx<UiState>, layout: &EditorLayo
         thread: news.thread.clone(),
         name: client.clone(),
     };
-    next = next.child(button(t, "live-news-ask", label, move |s, tx| {
-        ask::open_again(s, &again, to.clone(), tx);
-    }));
+    next = next.child(if news.needs.is_some() {
+        button(t, "live-news-review", "Review", |s, _| {
+            send(s, LiveCmd::Review);
+        })
+    } else {
+        button(t, "live-news-ask", label, move |s, tx| {
+            ask::open_again(s, &again, to.clone(), tx);
+        })
+    });
     let (icon, tone) = if news.failed {
         (icons::glyph("alert", 12.0, t.on_warning), t.warning)
+    } else if news.needs.is_some() {
+        (icons::glyph("bell", 11.0, t.on_warning), t.warning)
     } else {
         (mark::bolt(11.0, t.on_agent), t.agent)
     };

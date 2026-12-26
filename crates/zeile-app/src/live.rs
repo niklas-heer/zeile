@@ -166,6 +166,8 @@ pub(crate) struct LiveState {
     tabs: BTreeMap<BufferId, edit::Tab>,
     /// When the person last said no to a change.
     denied_at: Option<Instant>,
+    /// What came of the last permission, until its agent has looked again.
+    answered: Option<prompt::Answered>,
     /// Wishes that reached no agent, for the field to give them back.
     refused_asks: u64,
     news: Option<News>,
@@ -183,7 +185,7 @@ impl News {
     /// A question and a failure wait for the person.
     fn until(&self) -> Option<Instant> {
         self.met
-            .filter(|_| !self.view.asks && !self.view.failed)
+            .filter(|_| !self.view.asks && !self.view.failed && self.view.needs.is_none())
             .map(|met| met + NEWS_FOR)
     }
 }
@@ -459,6 +461,11 @@ impl Controller {
                 view.modules.push(c.module.clone());
             }
         }
+        if let Some(answered) = self.live.answered.take()
+            && session.as_ref() == Some(&answered.session)
+        {
+            answered.replace(&mut view);
+        }
         view.id = self.live.id();
         thread.clone_into(&mut view.thread);
         self.live.news = Some(News {
@@ -588,6 +595,7 @@ impl Controller {
             self.answer(caller, Err(paused_error()));
             return;
         }
+        self.live.answered.take_if(|a| a.session == session);
         let work = matches!(request, LiveRequest::Put { .. } | LiveRequest::Eval { .. });
         if work && self.live.work.is_full(&session) {
             let e = LiveError::new(
@@ -1192,10 +1200,12 @@ impl Controller {
                 reason,
             } = rollback;
             let mut client = String::new();
+            let mut session = String::new();
             for change in self.live.changes.iter_mut().filter(|c| c.module == name) {
                 if change.generation == failed {
                     change.state = LiveChangeState::RolledBack(reason.clone());
                     client.clone_from(&change.client);
+                    session.clone_from(&change.session);
                 } else if Some(change.generation) == restored {
                     change.generation = generation;
                 }
@@ -1214,6 +1224,13 @@ impl Controller {
                 (false, None) => "The change you allowed failed, so there is nothing to show.",
             };
             self.toast("warning", format!("{what} {}", bare(&name)), detail);
+            if !started {
+                self.permission_answered(prompt::Answered {
+                    session,
+                    text: format!("Could not start {}. {detail}", bare(&name)),
+                    failed: true,
+                });
+            }
             self.forget_activity(&name);
             if restored.is_some() {
                 self.refresh_plugin_now(&name);
@@ -1574,7 +1591,11 @@ impl Controller {
 
     /// The person wants to see the question now.
     fn review_permission(&mut self) {
-        if self.waiting_permission().is_some()
+        if self.live.paused {
+            let how = "Live changes are paused. Resume them to answer.";
+            self.status(Severity::Info, how);
+        } else if self.prompt.is_none()
+            && self.live_prompt_waits()
             && let Some(request) = self.next_live_request()
         {
             self.open_prompt(request);
@@ -1833,6 +1854,7 @@ impl Controller {
     // ----- what the window shows -------------------------------------------------------
 
     fn publish_live(&mut self) {
+        self.settle_news();
         let Some(ui) = &self.live.ui else {
             return;
         };

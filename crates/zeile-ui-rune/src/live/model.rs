@@ -83,6 +83,9 @@ pub struct LiveNews {
     pub wish: String,
     /// `text` asks the person something.
     pub asks: bool,
+    /// Something it made waits for this permission, in one sentence. Until there is an
+    /// answer, that matters more than `text`.
+    pub needs: Option<String>,
     /// `text` is the reason why it could not finish.
     pub failed: bool,
     /// The modules it changed for this wish, by plugin name, the latest first.
