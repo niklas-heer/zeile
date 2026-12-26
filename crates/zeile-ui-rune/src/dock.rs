@@ -251,7 +251,7 @@ fn detach<const I: usize>(s: &mut UiState, tx: &mut Tx) {
     }
     let spec = rune::SharedWindowSpec::new(
         format!("zeile-panel-{I}"),
-        format!("Zeile · {name}"),
+        format!("Zeile · {}", crate::live::panel_name(&name)),
         (460., 570.),
         detached_view::<I>,
     )
@@ -373,6 +373,7 @@ pub(crate) fn with_panels(
             SidebarSide::Top => SidebarSide::Floating,
             SidebarSide::Floating => SidebarSide::Left,
         };
+        let shown = crate::live::panel_name(name);
         let title = rune::row()
             .key(id.key("placement"))
             .h(26.)
@@ -386,11 +387,11 @@ pub(crate) fn with_panels(
             .keyboard_focus_only()
             .press_on_return()
             .focus_ring(1.5, 0., t.accent)
-            .help(format!("Move {name} to {}", next.name()))
-            .label(format!("{name} · Move to {}", next.name()))
+            .help(format!("Move {shown} to {}", next.name()))
+            .label(format!("{shown} · Move to {}", next.name()))
             .child(icons::glyph("layers", 12., t.muted))
             .child(
-                rune::text(format!("{} · {}", name, side.name()))
+                rune::text(format!("{shown} · {}", side.name()))
                     .color(t.muted)
                     .truncate(),
             )
@@ -412,7 +413,7 @@ pub(crate) fn with_panels(
                     .keyboard_focus_only()
                     .press_on_return()
                     .focus_ring(1.5, 0., t.accent)
-                    .label(format!("Detach {name}"))
+                    .label(format!("Detach {shown}"))
                     .help("Open in a separate window · close to dock again")
                     .on_press(open[i])
                     .child(icons::glyph("external-link", 13., t.muted)),

@@ -36,6 +36,15 @@ pub(super) fn module_name(plugin: &str) -> String {
     )
 }
 
+/// How a panel is titled: a live one by its short name, others by their plugin name.
+pub(crate) fn panel_name(plugin: &str) -> String {
+    if is_live_plugin(plugin) {
+        module_name(plugin)
+    } else {
+        plugin.to_owned()
+    }
+}
+
 /// How tooltips and accessible names call the owner of a control.
 pub(crate) fn origin(plugin: &str) -> Option<String> {
     is_live_plugin(plugin).then(|| format!("Live change “{}”", module_name(plugin)))
