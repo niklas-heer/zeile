@@ -1492,7 +1492,7 @@ JSON
                 None
             })
             .collect::<Vec<_>>(),
-        ["Hi", "Done"]
+        ["Hi", "\n\nDone"]
     );
     assert!(
         events

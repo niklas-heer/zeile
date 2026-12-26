@@ -545,6 +545,10 @@ struct TurnProgress {
     session: Option<String>,
     tools: HashMap<String, AgentToolCall>,
     partial_text: HashSet<String>,
+    /// There is an answer already, so another message needs a gap before it.
+    answered: bool,
+    /// The next text starts another message.
+    new_message: bool,
 }
 
 impl TurnProgress {
@@ -568,6 +572,17 @@ impl TurnProgress {
         for event in chunk.events {
             match event {
                 AgentStreamEvent::Delta(_) if already_streamed => {}
+                AgentStreamEvent::Delta(text) if !text.is_empty() => {
+                    let gap = self.answered && self.new_message;
+                    self.answered = true;
+                    // Codex sends messages whole.
+                    self.new_message = provider == "codex";
+                    emit(AgentStreamEvent::Delta(if gap {
+                        format!("\n\n{text}")
+                    } else {
+                        text
+                    }));
+                }
                 AgentStreamEvent::Completed { duration_ms } => self.duration_ms = Some(duration_ms),
                 AgentStreamEvent::Failed(error) => return Err(error),
                 AgentStreamEvent::SessionId(id) if self.session.as_ref() == Some(&id) => {}
@@ -576,6 +591,8 @@ impl TurnProgress {
                     emit(AgentStreamEvent::SessionId(id));
                 }
                 AgentStreamEvent::ToolCall(call) if !call.id.is_empty() => {
+                    // News of a tool that runs already can come in the middle of a message.
+                    self.new_message |= !self.tools.contains_key(&call.id);
                     let call = self.merge_tool(call);
                     let file = if call.status == "completed"
                         && matches!(
@@ -1244,6 +1261,44 @@ fn run_pi(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn messages_of_one_turn_do_not_run_together() {
+        let events = RefCell::new(String::new());
+        let emit = |event| {
+            if let AgentStreamEvent::Delta(text) = event {
+                events.borrow_mut().push_str(&text);
+            }
+        };
+        let turn = |provider: &str, lines: &[Value]| {
+            let mut progress = TurnProgress::default();
+            for line in lines {
+                progress.accept(provider, &line.to_string(), &emit).unwrap();
+            }
+            events.take()
+        };
+        let say = |text: &str| json!({"type":"assistant","message":{"content":[{"type":"text","text":text}]}});
+        let tool = json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"t","name":"Read","input":{}}]}});
+        let done = json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"t","content":"ok"}]}});
+        assert_eq!(
+            turn(
+                "claude",
+                &[
+                    tool.clone(),
+                    say("Writ"),
+                    done,
+                    say("ing."),
+                    tool,
+                    say("Done.")
+                ]
+            ),
+            "Writing.\n\nDone."
+        );
+        let say = |text: &str| json!({"type":"item.completed","item":{"type":"agent_message","text":text}});
+        assert_eq!(turn("codex", &[say("One."), say("Two.")]), "One.\n\nTwo.");
+    }
 
     const TOKEN: &str = "5ecre7-5ecre8-0f-0ne-turn";
 
