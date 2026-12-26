@@ -4569,6 +4569,17 @@ impl Workspace {
         let Some(BufferKind::Text(doc)) = self.buffers.get_mut(&id) else {
             return self.fail("buffer is read-only");
         };
+        if doc.host_saves() {
+            let revision = doc.revision();
+            return match self.host(CommandId::Save) {
+                CommandOutcome::Host(request) => CommandOutcome::Host(HostRequest {
+                    buffer_id: id,
+                    revision,
+                    ..request
+                }),
+                other => other,
+            };
+        }
         if doc.path().is_none() {
             return self.fail("No file path; use :w <path>");
         }
@@ -4649,12 +4660,17 @@ impl Workspace {
                 failures.push(m);
             }
         }
-        if failures.is_empty() {
+        let outcome = if failures.is_empty() {
             self.set_status(Severity::Info, format!("written {} buffers", ids.len()));
             CommandOutcome::Handled
         } else {
             self.fail(failures.join("; "))
+        };
+        let mut docs = self.buffers.values().filter_map(|b| b.as_text_document());
+        if docs.any(|d| d.host_saves() && d.is_modified()) {
+            return self.host(CommandId::SaveAll);
         }
+        outcome
     }
 
     fn reload_active(&mut self) -> CommandOutcome {

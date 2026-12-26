@@ -433,6 +433,7 @@ impl Controller {
             return;
         };
         let path = plugin.source_path.clone();
+        let live = plugin.live().is_some();
         let Some(source) = plugin
             .module
             .as_ref()
@@ -446,6 +447,10 @@ impl Controller {
         if let Some(path) = path {
             if let Err(message) = self.open_path(&path) {
                 self.status(Severity::Error, message);
+                return;
+            }
+        } else if live {
+            if !self.edit_live(Some(name)) {
                 return;
             }
         } else {

@@ -1158,7 +1158,10 @@ impl QuitConfirm {
 /// An external change that conflicts with unsaved edits.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConflictBanner {
+    /// The file, or the live module.
     pub path: String,
+    /// Set for a live module: who changed it, or nothing when that is not known.
+    pub live: Option<String>,
 }
 
 /// How the window starts.

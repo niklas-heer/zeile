@@ -20,6 +20,8 @@ use zeile_ui_rune::{
 use super::work::{MAX_CLIENT_JOBS, MAX_SESSION_JOBS};
 use crate::controller::{Controller, ControllerOptions};
 
+mod edit;
+
 /// A panel with a counter. `label` tells versions apart, `step` is what one press adds.
 fn tally(label: &str, step: u32) -> String {
     format!(

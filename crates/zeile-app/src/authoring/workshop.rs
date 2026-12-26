@@ -79,7 +79,7 @@ pub(super) fn sample_workspace() -> WorkspaceLayout {
 }
 
 impl Controller {
-    fn leave_for_workshop(&mut self) -> bool {
+    pub(crate) fn leave_for_workshop(&mut self) -> bool {
         if self.prompt.is_some()
             || self.quit_confirm.is_some()
             || self
@@ -88,10 +88,7 @@ impl Controller {
                 .iter()
                 .any(|t| t.pending_approval.is_some())
         {
-            self.status(
-                Severity::Info,
-                "Finish the pending decision before inspecting a tool",
-            );
+            self.status(Severity::Info, "Finish the pending decision first");
             return false;
         }
         self.close_overlay();

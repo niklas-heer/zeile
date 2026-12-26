@@ -145,6 +145,12 @@ impl Authoring {
             .map(|(_, r)| r)
     }
 
+    /// Whether errors of the draft in `buffer` are marked in its text.
+    pub(crate) fn marks(&self, buffer: BufferId) -> bool {
+        let last = self.last.as_ref();
+        last.is_some_and(|((id, _), report)| *id == buffer && !report.ok)
+    }
+
     pub(crate) fn testing(&self, key: Snapshot) -> bool {
         self.queued == Some((key, true))
             || self
@@ -213,7 +219,8 @@ impl Controller {
             return;
         }
         let title = self.ws.active_document().unwrap().title();
-        let base = title.strip_suffix(".mr").unwrap_or(&title);
+        let base = title.trim_end_matches(" (live)");
+        let base = base.strip_suffix(".mr").unwrap_or(base);
         let suggestion = if zeile_protocol::is_valid_plugin_name(base) && base.len() <= 60 {
             if self.plugins.plugin(base).is_some() {
                 format!("my_{base}")
@@ -346,7 +353,7 @@ impl Controller {
         }
     }
 
-    fn clear_authoring_result(&mut self) {
+    pub(crate) fn clear_authoring_result(&mut self) {
         if let Some(((id, _), _)) = self.authoring.last.take() {
             if let Some(d) = self.decorations.get_mut(&id) {
                 d.diagnostics_by_line.retain(|_, items| {
@@ -360,10 +367,12 @@ impl Controller {
 
     pub(crate) fn poll_authoring(&mut self) {
         self.poll_workshop();
+        let live = self.live_recheck(self.ws.active_buffer_id());
         if self.authoring.worker.is_none()
             && self.authoring.queued.is_none()
             && self.authoring.last.is_none()
             && self.authoring.preview.is_none()
+            && live.is_none()
             && !(self.inspector_open() && self.inspector.tab == InspectorTab::Morrow)
         {
             return;
@@ -419,12 +428,12 @@ impl Controller {
         };
         let tests = match request {
             Some((_, tests)) => tests,
-            None if self.inspector_open()
-                && self.inspector.tab == InspectorTab::Morrow
+            None if (live.is_some()
+                || (self.inspector_open() && self.inspector.tab == InspectorTab::Morrow))
                 && self.authoring.running.is_none_or(|(k, _)| k != key)
                 && self.authoring.report(key).is_none() =>
             {
-                false
+                live.unwrap_or(false)
             }
             None => return,
         };

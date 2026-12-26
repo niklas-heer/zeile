@@ -452,6 +452,19 @@ fn check_place(place: &LivePlace) -> Result<(), LiveError> {
     }
 }
 
+fn check_size(source: &str) -> Result<(), LiveError> {
+    if source.len() > MAX_LIVE_SOURCE_BYTES {
+        return Err(error(
+            LiveErrorCode::Invalid,
+            format!(
+                "The source is {} bytes; a live module may have {MAX_LIVE_SOURCE_BYTES}.",
+                source.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 impl PluginSupervisor {
     /// The live module `name` (with or without the `live_` prefix) if `session` may change
     /// it. `None` is the person in front of the window.
@@ -514,15 +527,7 @@ impl PluginSupervisor {
         snapshot: HostSnapshot,
     ) -> Result<PrepareJob, LiveError> {
         let name = plugin_name(name)?;
-        if source.len() > MAX_LIVE_SOURCE_BYTES {
-            return Err(error(
-                LiveErrorCode::Invalid,
-                format!(
-                    "The source is {} bytes; a live module may have {MAX_LIVE_SOURCE_BYTES}.",
-                    source.len()
-                ),
-            ));
-        }
+        check_size(&source)?;
         match self.plugins.get(&name) {
             None if base.is_some() => {
                 return Err(error(
@@ -546,8 +551,40 @@ impl PluginSupervisor {
             scope,
             base,
             approved: false,
+            by_person: false,
         };
         Ok(self.live_job_from(name, target, JobSource::Text(source), reset, snapshot))
+    }
+
+    /// The person's own version of live module `name`, written against generation `base`.
+    ///
+    /// The module stays with its session and may do what it could do before; anything more
+    /// waits for approval like an agent's change. Only the person's own hands may lead
+    /// here, never a request.
+    pub fn live_edit_job(
+        &self,
+        name: &str,
+        source: String,
+        base: u64,
+        snapshot: HostSnapshot,
+    ) -> Result<PrepareJob, LiveError> {
+        check_size(&source)?;
+        let plugin = self.owned_live(None, name)?;
+        if base != plugin.head() {
+            return Err(stale(&plugin.name, plugin.head()));
+        }
+        let gone = || error(LiveErrorCode::NotFound, format!("`{name}` is gone."));
+        let live = plugin.live().ok_or_else(gone)?;
+        let waiting = plugin.pending.as_ref().and_then(|p| p.live.as_ref());
+        let target = LiveTarget {
+            session: live.session.clone(),
+            scope: waiting.map_or(live.scope, |w| w.scope),
+            base: Some(base),
+            approved: false,
+            by_person: true,
+        };
+        let name = plugin.name.clone();
+        Ok(self.live_job_from(name, target, JobSource::Text(source), false, snapshot))
     }
 
     fn live_job_from(
@@ -617,6 +654,7 @@ impl PluginSupervisor {
             scope: waiting.scope,
             base: Some(waiting.generation),
             approved: true,
+            by_person: false,
         };
         let source = JobSource::Ready(Box::new(Ready {
             compiled: compiled.clone(),
@@ -701,6 +739,7 @@ impl PluginSupervisor {
             ))));
         }
         if !may_run
+            && !target.by_person
             && self
                 .live_denied
                 .get(&target.session)

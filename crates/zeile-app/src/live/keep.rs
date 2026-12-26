@@ -230,6 +230,9 @@ impl Controller {
                 &format!("{entry} in config.mr to load it at startup."),
             );
         }
+        if unchanged && let Some(dir) = self.opts.plugin_dir.clone() {
+            self.live_tab_kept(&live, &dir.join(format!("{name}.mr")));
+        }
         if unchanged && self.plugins.remove_live(None, &live).is_ok() {
             self.live.changes.retain(|c| c.module != live);
             self.live_module_gone(&live);

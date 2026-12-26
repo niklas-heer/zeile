@@ -32,7 +32,9 @@ mod runs;
 pub mod scene;
 pub mod themes;
 
-pub use diff::{WordDiffChange, WordDiffKind, gutter_marks, word_diff_changes, word_diff_line};
+pub use diff::{
+    WordDiffChange, WordDiffKind, gutter_marks, line_edits, word_diff_changes, word_diff_line,
+};
 pub use heights::{HeightIndex, ScrollAnchor};
 pub use links::{
     MAX_CODE_EMBED_PATH_BYTES, MAX_CODE_EMBED_SYMBOL_BYTES, MarkdownLinkSpan, TagSpan,
