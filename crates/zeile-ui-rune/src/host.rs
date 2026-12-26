@@ -75,6 +75,7 @@ pub trait EditorHost: std::any::Any {
 
     /// Plugin panels shown in the right-hand sidebar.
     fn sidebar(&self) -> &[SidebarPanel];
+    /// The panel of plugin `name` for a dock. Its title is what the dock is called.
     fn dock_panel(&self, _name: &str) -> Option<SidebarPanel> {
         None
     }

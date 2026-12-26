@@ -36,11 +36,8 @@ pub(super) fn module_name(plugin: &str) -> String {
     )
 }
 
-/// How a dock is titled: a live panel by its own title, others by their plugin name.
+/// How a dock is titled. An agent may have written `title`.
 pub(crate) fn panel_name(plugin: &str, title: &str) -> String {
-    if !is_live_plugin(plugin) {
-        return plugin.to_owned();
-    }
     let title = plain(title, 40);
     if title.is_empty() {
         module_name(plugin)

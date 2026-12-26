@@ -246,10 +246,7 @@ fn detach<const I: usize>(s: &mut UiState, tx: &mut Tx) {
     let Some((name, _)) = slots(s, &s.host.chrome().layout)[I].clone() else {
         return;
     };
-    let Some(panel) = s.host.dock_panel(&name) else {
-        return;
-    };
-    if !window_enabled(s) || s.windows[I].name.is_some() {
+    if s.host.dock_panel(&name).is_none() || !window_enabled(s) || s.windows[I].name.is_some() {
         return;
     }
     let spec = rune::SharedWindowSpec::new(
@@ -257,8 +254,7 @@ fn detach<const I: usize>(s: &mut UiState, tx: &mut Tx) {
         // The byline is inside. The system shows only this, and an agent may write the title.
         format!(
             "Zeile · {}",
-            crate::live::origin(&name)
-                .unwrap_or_else(|| crate::live::panel_name(&name, &panel.title))
+            crate::live::origin(&name).unwrap_or_else(|| name.clone())
         ),
         (460., 570.),
         detached_view::<I>,

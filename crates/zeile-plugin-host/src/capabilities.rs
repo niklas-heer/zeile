@@ -31,6 +31,10 @@ pub struct ApprovedPlugin {
     pub sha256: String,
     /// Qualified externs the user approved, such as `editor.git_stage`.
     pub externs: BTreeSet<String>,
+    /// Hex SHA-256 of the text the person kept from a live session, for a plugin that came
+    /// from one. Its file may have changed since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<String>,
 }
 
 impl ApprovedPlugin {
@@ -176,6 +180,7 @@ impl CapabilityLockfile {
                 name: name.to_owned(),
                 sha256: String::new(),
                 externs: BTreeSet::new(),
+                kept: None,
             });
         entry.sha256 = sha256.to_owned();
         entry
@@ -209,6 +214,18 @@ impl CapabilityLockfile {
         if let Some(entry) = self.plugins.get_mut(name) {
             sha256.clone_into(&mut entry.sha256);
         }
+    }
+
+    /// Record that the person kept approved plugin `name` with `source` from a live session.
+    pub fn mark_kept(&mut self, name: &str, source: &str) {
+        if let Some(entry) = self.plugins.get_mut(name) {
+            entry.kept = Some(source_sha256(source));
+        }
+    }
+
+    /// Whether plugin `name` came from a live session.
+    pub fn is_kept(&self, name: &str) -> bool {
+        self.plugins.get(name).is_some_and(|e| e.kept.is_some())
     }
 
     pub fn revoke(&mut self, name: &str) -> Option<ApprovedPlugin> {

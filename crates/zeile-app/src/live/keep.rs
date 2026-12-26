@@ -23,6 +23,7 @@ use crate::plugin_storage::Entries;
 pub(super) struct Keeping {
     /// The module it came from, which may have changed or gone since.
     pub(super) live: String,
+    source: String,
     version: PluginVersion,
     pub(super) place: LivePlace,
     saved: Arc<Entries>,
@@ -110,6 +111,7 @@ impl Controller {
         };
         let keeping = Keeping {
             live: live.to_owned(),
+            source,
             version,
             place: self.place_of(live),
             saved: self.live.storage(live),
@@ -183,6 +185,7 @@ impl Controller {
     fn finish_keep(&mut self, name: &str) {
         let Some(Keeping {
             live,
+            source,
             version,
             place,
             mut saved,
@@ -190,6 +193,8 @@ impl Controller {
         else {
             return;
         };
+        self.plugins.lockfile_mut().mark_kept(name, &source);
+        self.save_lockfile();
         let now = self.plugins.plugin(&live);
         let unchanged = now.is_some_and(|p| p.version() == version && !p.has_pending_reload());
         let newer = !unchanged && now.is_some_and(|p| p.version().is_of_same_plugin(version));

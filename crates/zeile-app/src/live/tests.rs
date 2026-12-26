@@ -1624,6 +1624,32 @@ fn keep_installs_a_module_the_usual_way() {
     w.approve("tally_2");
 }
 
+#[test]
+fn a_kept_panel_keeps_the_title_its_module_gives() {
+    let mut w = Window::open("live-keep-title");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let source = tally("Focus", 1);
+    let module = put("focus_timer", &source, None, LivePlace::Right);
+    w.module(&mut agent, module);
+    let title = |w: &Window, name: &str| w.c.dock_panel(name).unwrap().title;
+    assert_eq!(title(&w, "live_focus_timer"), "Focus");
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("focus_timer");
+    assert_eq!(title(&w, "focus_timer"), "Focus");
+
+    // A plugin that came another way goes by its name.
+    w.c.plugins.load_from_source("other", &source).unwrap();
+    w.c.plugins.approve_plugin("other").unwrap();
+    let mut config = w.c.config.config().clone();
+    config
+        .layout
+        .panels
+        .insert("other".into(), SidebarSide::Left);
+    w.c.use_config(&config);
+    w.c.refresh_plugin_now("other");
+    assert_eq!(title(&w, "other"), "other");
+}
+
 /// Counts the ticks of a clock its button starts.
 const CLOCK: &str = r#"import editor
 pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope(json: "0") }

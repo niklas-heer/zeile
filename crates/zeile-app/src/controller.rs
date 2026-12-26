@@ -1171,11 +1171,15 @@ impl Controller {
         }
     }
 
-    /// The version of installed `plugin` the person approved runs now.
-    pub(crate) fn plugin_approved(&mut self, plugin: &str) {
+    pub(crate) fn save_lockfile(&self) {
         if let Some(path) = &self.opts.lockfile_path {
             let _ = self.plugins.lockfile().save(path);
         }
+    }
+
+    /// The version of installed `plugin` the person approved runs now.
+    pub(crate) fn plugin_approved(&mut self, plugin: &str) {
+        self.save_lockfile();
         if self.config.config().layout.sidebar_panel == plugin {
             self.mount_layout_panel();
         }
@@ -3297,9 +3301,15 @@ impl EditorHost for Controller {
             .plugin(name)
             .filter(|p| p.is_runnable() && (p.last_error.is_none() || p.live().is_some()))?;
         let view = p.view.as_ref()?;
+        // What came from a live session goes on under the title it had there.
+        let titled = p.live().is_some() || self.plugins.lockfile().is_kept(name);
         Some(SidebarPanel {
             plugin: name.into(),
-            title: view.title.clone(),
+            title: if titled {
+                view.title.clone()
+            } else {
+                name.into()
+            },
             document: crate::plugins::sidebar_document(name, view, view.panel.nodes.is_empty()),
         })
     }
