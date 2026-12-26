@@ -8,7 +8,7 @@ Zeile is a text editor. You add to its window by sending *modules* written in Mo
 2. `zeile_api` with a few words finds the types and functions you need. Look up what you are not sure about.
 3. `zeile_put` sends the whole module source. The answer shows the view as an outline, the state, and warnings.
 4. Read that answer. On an error nothing changed: fix the source and put it again. `base` is the generation you started from.
-5. `zeile_send` presses one of your buttons, `zeile_look` shows the module now. Check that it does what the person asked.
+5. `zeile_send` presses one of your buttons, `zeile_look` shows the module now. Check that it does what the person asked. A press that would have an effect, such as starting a timer, is undone after the test.
 
 Start small, get something on screen, then grow it. Write one short `note` per change: the person sees it. `zeile_undo` goes back one step, source and state together.
 
@@ -85,7 +85,7 @@ test "it counts, stops and goes on from there" {
 
 Put it with the place `right`. The word `sidebar` in the source is the shape, a narrow panel; `canvas` is a full page. `title` is the heading above the panel, so do not repeat it inside.
 
-`timer(id, delay_ms, count)` sends `WorkDone(id, tick)` up to `count` times. The tick starts at 1 again with every start, so count in your own state as above. Only a press can start a timer. It ends without a word when the person edits or opens another file, or when you put a new version, so keep the start button in reach.
+`timer(id, delay_ms, count)` sends `WorkDone(id, tick)` up to `count` times. The tick starts at 1 again with every start, so count in your own state as above. Only a press can start a timer. It runs on while the person edits. It ends without a word when you put a new version, so keep the start button in reach.
 
 Tests run on every put, and a failing test refuses the change. All `mock` lines come first in a test, before any `let` or `assert`. Mock every function of the editor that the test reaches.
 

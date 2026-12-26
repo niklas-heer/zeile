@@ -18,9 +18,11 @@ struct Target {
 }
 
 /// Only an approved action starts a timer. The frame poll coalesces missed
-/// ticks after sleep. Callbacks run under the same restrictions as compute.
+/// ticks after sleep. Callbacks run under the same restrictions as compute, but a tick says
+/// nothing about a document, so unlike a computed reply it outlives edits.
 pub(crate) struct Timer {
-    target: Target,
+    plugin: String,
+    version: PluginVersion,
     id: String,
     next: Instant,
     period: Duration,
@@ -35,13 +37,16 @@ struct Schedule {
     count: u32,
 }
 
+/// The version that asked still runs, whatever waits for approval next to it.
+fn still_runs(c: &Controller, plugin: &str, version: PluginVersion) -> bool {
+    c.plugins
+        .plugin(plugin)
+        .is_some_and(|p| p.is_runnable() && p.version() == version)
+}
+
 impl Target {
-    /// The version that asked still runs, whatever waits for approval next to it.
     fn current(&self, c: &Controller) -> bool {
-        self.source == c.source_revision()
-            && c.plugins
-                .plugin(&self.plugin)
-                .is_some_and(|p| p.is_runnable() && p.version() == self.version)
+        self.source == c.source_revision() && still_runs(c, &self.plugin, self.version)
     }
 }
 
@@ -155,23 +160,18 @@ impl Controller {
             return;
         }
         let timers = &mut self.extensions.timers;
-        timers.retain(|t| t.id != req.id || t.target.plugin != plugin);
+        timers.retain(|t| t.id != req.id || t.plugin != plugin);
         if count == 0 {
             return;
         }
-        if timers.len() >= CAPACITY
-            || timers.iter().filter(|t| t.target.plugin == plugin).count() >= 4
-        {
+        if timers.len() >= CAPACITY || timers.iter().filter(|t| t.plugin == plugin).count() >= 4 {
             self.status(Severity::Warning, "Plugin timer queue full");
             return;
         }
         let period = Duration::from_millis(delay_ms);
         timers.push(Timer {
-            target: Target {
-                plugin: plugin.into(),
-                version: p.version(),
-                source,
-            },
+            plugin: plugin.into(),
+            version: p.version(),
             id: req.id,
             period,
             remaining: count,
@@ -185,7 +185,7 @@ impl Controller {
         self.extensions
             .timers
             .iter()
-            .filter(|timer| !self.live_held(&timer.target.plugin))
+            .filter(|timer| !self.live_held(&timer.plugin))
             .map(|timer| timer.next)
             .min()
     }
@@ -198,18 +198,18 @@ impl Controller {
         let mut budget = 2;
         timers.sort_by_key(|t| t.next);
         timers.retain_mut(|timer| {
-            if self.live_held(&timer.target.plugin) {
+            if self.live_held(&timer.plugin) {
                 timer.next = timer.next.max(now + timer.period);
                 return true;
             }
-            if !timer.target.current(self) {
+            if !still_runs(self, &timer.plugin, timer.version) {
                 return false;
             }
             if now < timer.next || budget == 0 {
                 return true;
             }
             budget -= 1;
-            let name = &timer.target.plugin;
+            let name = &timer.plugin;
             timer.remaining -= 1;
             timer.tick += 1;
             timer.next = now + timer.period;
@@ -220,7 +220,7 @@ impl Controller {
             };
             let snap = self.plugin_snapshot(name);
             let result = self.plugins.deliver_compute(name, reply, &snap);
-            self.apply_dispatch(name, result, timer.target.source);
+            self.apply_dispatch(name, result, self.source_revision());
             timer.remaining > 0
         });
         self.extensions.timers = timers;
@@ -282,7 +282,7 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.Plug
 "#;
 
     #[test]
-    fn timers_coalesce_cancel_and_expire_on_revision_change() {
+    fn timers_coalesce_cancel_and_outlive_edits_but_not_their_plugin() {
         let mut c = Controller::new(ControllerOptions::isolated(test_dir("timers")));
         c.open_scratch("first", "a", LanguageId::Plain);
         let plugin = PLUGIN.replace(
@@ -314,8 +314,14 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.Plug
         start(&mut c, 1);
         c.open_scratch("other", "b", LanguageId::Plain);
         c.poll_timers_at(due + Duration::from_secs(32));
-        assert!(c.extensions.timers.is_empty());
-        assert_eq!(c.plugins.plugin("proof").unwrap().state.json, "2");
+        assert!(c.extensions.timers.is_empty(), "it was the last tick");
+        assert_eq!(c.plugins.plugin("proof").unwrap().state.json, "1");
+        start(&mut c, 5);
+        c.plugins
+            .load_from_source("proof", &format!("{plugin}\n// newer"))
+            .unwrap();
+        c.poll_timers_at(due + Duration::from_secs(64));
+        assert!(c.extensions.timers.is_empty(), "nobody left to tell");
     }
 
     #[test]

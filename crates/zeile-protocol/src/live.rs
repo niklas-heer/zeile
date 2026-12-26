@@ -195,7 +195,8 @@ pub enum LiveRequest {
         name: Option<String>,
     },
     /// Press one of the session's own controls. Runs without write access: effects a real
-    /// click would have are reported, never applied.
+    /// click would have are reported, never applied, and the state before the press comes
+    /// back when there were any.
     Send { name: String, action: Action },
     /// Step a module (or the latest change of the session) back one generation, source and
     /// state together.

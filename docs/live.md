@@ -223,5 +223,5 @@ Clients connect through a socket in a private folder that only your user account
 - **Keep** installs the code and copies what the module stored with `editor.storage_set`. Its state starts again from `init`.
 - A client can run 16 modules at a time, each with up to 256 KiB of source. Up to four modules can sit at the edges of the window.
 - Undo goes back up to 20 versions of a module.
-- A [timer](events.md#timers) ends when you edit the file it started in.
+- A new version of a module ends its [timers](events.md#timers). Start them again with its button.
 - It works on Linux and macOS. On Windows, Zeile says that live sessions are not supported.
