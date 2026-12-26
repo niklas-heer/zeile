@@ -57,7 +57,7 @@ use zeile_protocol::{
 use crate::bridge::{
     HostDataProvider, HostSnapshot, PluginBrokerPolicy, PolicyViolation, WriteAccess,
 };
-use crate::kept::Kept;
+use crate::kept::KeptFile;
 use crate::outline::{clip, outline_view};
 use crate::playground::{
     EXPORT, MAX_PLAYGROUND_EXPRESSION_BYTES, compile_expression, first_line, playground_limits,
@@ -109,7 +109,7 @@ pub struct LiveOrigin {
     pub from_init: bool,
     health: LiveHealth,
     /// The installed plugin this module stands in for; see [`crate::kept`].
-    pub(crate) over: Option<Kept>,
+    pub(crate) over: Option<KeptFile>,
     /// Externs the person approved for this module, for as long as it exists.
     pub(crate) granted: BTreeSet<String>,
     /// Replaced generations, oldest first.
@@ -201,7 +201,7 @@ impl LiveOrigin {
 
     /// The kept plugin this module stands in for, if there is one.
     pub fn stands_in_for(&self) -> Option<&str> {
-        self.over.as_ref().map(|over| over.name.as_str())
+        self.over.as_ref().map(|over| over.plugin.name.as_str())
     }
 
     /// Earlier generations undo can go back to.
@@ -693,11 +693,15 @@ impl PluginSupervisor {
     fn live_job_from(
         &self,
         name: String,
-        target: LiveTarget,
+        mut target: LiveTarget,
         source: JobSource,
         reset: bool,
         snapshot: HostSnapshot,
     ) -> PrepareJob {
+        // A module that runs nothing yet, or any more, is about to stand in for its plugin.
+        if let Some(module) = self.plugins.get(&name).filter(|p| p.module.is_none()) {
+            target.over = module.live().and_then(|live| live.over.clone());
+        }
         PrepareJob {
             approval: self.live_grant(&name, target.scope),
             start: self.live_start(&name, target.scope, reset),
@@ -767,6 +771,7 @@ impl PluginSupervisor {
             compiled: compiled.clone(),
             // The person approved this text, whatever its files say now.
             files: Vec::new(),
+            kept: None,
             diagnostics: Vec::new(),
             compile_us: 0,
         }));
@@ -799,19 +804,29 @@ impl PluginSupervisor {
             return Err(error(LiveErrorCode::Invalid, "Nothing was prepared."));
         };
         let files_changed = !ready.files.iter().all(|file| file.is_current());
+        let kept_moved = ready.kept.as_ref().is_some_and(|file| !file.is_current());
         let resets = matches!(prepared.job.start, Start::Init);
+
+        if let Some(file) = &target.over
+            && !self.still_kept(file)
+        {
+            let e = error(LiveErrorCode::Refused, file.changed());
+            if target.approved {
+                self.approved_start_failed(&name, &e.message);
+            }
+            return Err(e);
+        }
 
         // Is this still the module the change was written against?
         let mut moved = false;
         match (self.plugins.get(&name), prepared.job.basis) {
-            (None, basis) if let Some(file) = &target.over => {
+            (None, basis)
+                if let Some(file) = &target.over
+                    && target.base == Some(file.generation) =>
+            {
                 self.check_module_limit(&target.session)?;
                 let current = self.live_basis(&name, &target).zip(basis);
                 let (now, basis) = current.ok_or_else(|| self.no_live_module(&name))?;
-                let kept = self.kept_behind(&name);
-                if kept.is_none_or(|kept| Some(kept.generation) != target.base) {
-                    return Err(error(LiveErrorCode::Refused, file.changed()));
-                }
                 moved = moved_on(now, basis, resets);
             }
             (None, None) => self.check_module_limit(&target.session)?,
@@ -846,7 +861,7 @@ impl PluginSupervisor {
         let asks = live_asks(target.scope, granted, caps);
         let may_run = asks.externs.is_empty();
         let approved_since = may_run && prepared.started.is_none();
-        if files_changed || moved || approved_since {
+        if files_changed || kept_moved || moved || approved_since {
             return Ok(LiveCommit::Again(Box::new(self.live_again(
                 prepared,
                 approval,
@@ -882,7 +897,7 @@ impl PluginSupervisor {
                 change,
             );
             if let Some(file) = &target.over {
-                origin.over = Some(file.plugin.clone());
+                origin.over = Some(file.clone());
                 origin.last_generation = target.base.unwrap_or_default();
             }
             let instance = self.next_instance();
@@ -1019,7 +1034,11 @@ impl PluginSupervisor {
         if !matches!(&failed.kind, JobKind::Live(target) if target.approved) {
             return;
         }
-        let Some(plugin) = self.plugins.get_mut(&failed.name) else {
+        self.approved_start_failed(&failed.name, &failed.message);
+    }
+
+    fn approved_start_failed(&mut self, name: &str, message: &str) {
+        let Some(plugin) = self.plugins.get_mut(name) else {
             return;
         };
         let running = plugin.module.is_some();
@@ -1028,13 +1047,13 @@ impl PluginSupervisor {
         if running {
             plugin.status = PluginStatus::Active;
         } else {
-            plugin.take_down(&failed.message);
+            plugin.take_down(message);
         }
         plugin.report_rollback(
             waiting.map_or(plugin.generation, |w| w.generation),
             running.then_some(plugin.generation),
             false,
-            &format!("the approved change did not start: {}", failed.message),
+            &format!("the approved change did not start: {message}"),
         );
     }
 

@@ -1097,6 +1097,7 @@ impl PluginSupervisor {
         let source = JobSource::Ready(Box::new(Ready {
             compiled,
             files: Vec::new(),
+            kept: None,
             diagnostics: Vec::new(),
             compile_us: 0,
         }));

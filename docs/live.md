@@ -204,7 +204,7 @@ Choose **Keep** to have the new version next time too. Zeile asks before it repl
 
 What the new version stored is only added to your plugin when you choose **Keep**, in the project where it was stored. If your plugin stored something else there meanwhile, for example during a pause, your plugin's value stays and Zeile tells you.
 
-This works for plugins that you kept from a live session, in this version of Zeile or a later one, as long as nobody changed their file. If you edited the file yourself, a client cannot take the place of the plugin. The agent then has to change the file. Clients cannot change any other plugin.
+This works for plugins that you kept from a live session, in this version of Zeile or a later one, as long as nobody changed their file. If you edited the file yourself, a client cannot take the place of the plugin. The agent then has to change the file. If you edit it while a change runs or waits for your answer, your plugin comes back with your edit, next to the change. **Keep** then installs the change under another name. Clients cannot change any other plugin.
 
 To change it yourself, type `:live edit todos`, or search for “Edit kept module” in the command palette. That opens the file of the plugin.
 

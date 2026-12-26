@@ -757,8 +757,13 @@ impl Controller {
 
     fn commit_file(&mut self, mut run: Running, prepared: Prepared) {
         let name = run.name.clone();
+        let rested = self.plugins.rests(&name);
         match self.plugins.commit_reload(prepared) {
             Ok(ReloadCommit::Done(outcome)) => {
+                if rested {
+                    // Nothing stands in for the text the person wrote themselves.
+                    self.arrange_live_modules();
+                }
                 if matches!(outcome, ReloadOutcome::Swapped { .. }) {
                     self.show_prepared_view(&name, &run.seen);
                 }

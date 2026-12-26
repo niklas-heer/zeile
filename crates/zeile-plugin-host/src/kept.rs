@@ -31,10 +31,12 @@ pub(crate) struct Kept {
     instance: u64,
 }
 
-/// What the worker checks before a module may stand in for a plugin.
+/// The version of a plugin that a module stands in for, or is about to. Another version, or
+/// another text in its file, is not replaced.
 #[derive(Debug, Clone)]
 pub(crate) struct KeptFile {
     pub(crate) plugin: Kept,
+    pub(crate) generation: u64,
     pub(crate) path: PathBuf,
     /// Hash of the text the person kept.
     pub(crate) sha256: String,
@@ -72,7 +74,7 @@ impl PluginSupervisor {
     pub fn kept_behind(&self, name: &str) -> Option<&LoadedPlugin> {
         let live = live_plugin_name(name)?;
         if let Some(module) = self.plugins.get(&live) {
-            return self.kept(module.live()?.over.as_ref()?);
+            return self.kept(&module.live()?.over.as_ref()?.plugin);
         }
         let name = live.strip_prefix(LIVE_PREFIX)?;
         let plugin = self.plugins.get(name).filter(|p| p.live().is_none())?;
@@ -97,6 +99,7 @@ impl PluginSupervisor {
                 name: name.clone(),
                 instance: plugin.basis.instance,
             },
+            generation: plugin.generation,
             path,
             sha256,
         };
@@ -108,6 +111,16 @@ impl PluginSupervisor {
             return Err(refused("does not run, so there is nothing to change."));
         }
         Ok(file)
+    }
+
+    /// Whether `file` is still what its plugin runs.
+    pub(crate) fn still_kept(&self, file: &KeptFile) -> bool {
+        self.kept(&file.plugin).is_some_and(|plugin| {
+            plugin.generation == file.generation
+                && self
+                    .kept_file(plugin)
+                    .is_ok_and(|now| now.sha256 == file.sha256)
+        })
     }
 
     /// Check that `session` may change `plugin`: it has to know the text it replaces.
@@ -205,18 +218,21 @@ impl PluginSupervisor {
     }
 
     /// Let each plugin rest while the live module that stands in for it runs, and wake it
-    /// when that is over. Call it after anything that starts or stops a live module. Returns
-    /// the names of those that changed, and whether they rest now.
+    /// when that is over, or when the plugin got another version meanwhile. Call it after
+    /// anything that starts or stops a live module. Returns the names of those that changed,
+    /// and whether they rest now.
     pub fn settle_kept(&mut self) -> Vec<(String, bool)> {
-        let resting: Vec<Kept> = self
+        let resting: Vec<KeptFile> = self
             .active_plugins()
             .filter_map(|p| p.live()?.over.clone())
             .collect();
         let mut changed = Vec::new();
         for plugin in self.plugins.values_mut().filter(|p| p.live().is_none()) {
-            let rests = resting
-                .iter()
-                .any(|over| over.name == plugin.name && over.instance == plugin.basis.instance);
+            let rests = resting.iter().any(|over| {
+                over.plugin.name == plugin.name
+                    && over.plugin.instance == plugin.basis.instance
+                    && over.generation == plugin.generation
+            });
             if plugin.suspended != rests {
                 plugin.suspended = rests;
                 changed.push((plugin.name.clone(), rests));
@@ -321,6 +337,14 @@ impl PluginSupervisor {
         plugin.adopt(compiled, ExecutionSession::default(), state, view);
         plugin.generation += 1;
         plugin.view_dirty = true;
+        // A module that goes on stands in for the version it became.
+        let file = self.plugins.get(name).and_then(|p| self.kept_file(p).ok());
+        let from = self.plugins.get_mut(&offer.from);
+        if let Some(from) = from.filter(|p| p.version().is_of_same_plugin(offer.version))
+            && let (Some(live), Some(file)) = (from.live_mut(), file)
+        {
+            live.over = Some(file);
+        }
         Ok(())
     }
 

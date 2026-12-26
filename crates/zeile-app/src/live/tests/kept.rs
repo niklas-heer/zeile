@@ -505,3 +505,29 @@ fn a_store_that_cannot_be_read_is_not_an_empty_one() {
     assert_eq!(std::fs::read_to_string(&store).unwrap(), "{ half");
     assert!(w.told().contains("could not be saved"), "{}", w.told());
 }
+
+#[test]
+fn a_waiting_change_does_not_take_over_a_file_edited_since() {
+    let (mut w, mut agent) = kept("live-kept-waited", "tally", &tally("Kept", 1));
+    let reads = acting(
+        "editor.terminal_snapshot_json",
+        "let _ = editor.terminal_snapshot_json()",
+    );
+    w.change_kept(&mut agent, "tally", &reads);
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    let mine = tally("Mine", 1);
+    std::fs::write(w.file("tally"), &mine).unwrap();
+    w.c.reload_plugins();
+    w.until("the reload", |w| {
+        w.title("tally").as_deref() == Some("Mine")
+    });
+    w.say_yes();
+    w.until("the answer", |w| !w.c.toasts().is_empty());
+    assert!(w.docked("tally") && !w.docked("live_tally"));
+    // Nor does the next version that needs nobody's yes.
+    let status = w.status(&mut agent);
+    let base = status.modules[0].generation;
+    let e = w.refused(&mut agent, change("tally", &tally("Next", 1), base));
+    assert!(e.message.contains("Change the file itself"), "{e:?}");
+    assert!(w.docked("tally") && w.on_disk("tally") == mine);
+}
