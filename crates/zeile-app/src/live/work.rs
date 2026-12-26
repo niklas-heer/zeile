@@ -21,7 +21,7 @@ use zeile_ui_rune::UiWaker;
 
 use super::{Caller, Committed, PERSON};
 use crate::controller::Controller;
-use crate::plugins::PartStates;
+use crate::plugins::{PartStates, named_reads};
 
 /// Rounds a change gets when the module's state or files move while it is prepared. Only
 /// the first one compiles.
@@ -146,6 +146,8 @@ struct Running {
     name: String,
     task: Task,
     rounds: usize,
+    /// Externs its snapshot has to answer beyond the usual ones, also in another round.
+    reaches: BTreeSet<String>,
     /// What the job's snapshot showed, to tell whether its view is still the current one.
     seen: PartStates,
     /// Time this change has cost the UI thread so far.
@@ -403,9 +405,11 @@ impl Controller {
     fn start(&mut self, name: String, mut task: Task) {
         let begun = Instant::now();
         let mut seen = PartStates::default();
+        let mut reaches = BTreeSet::new();
         let job = match &mut task {
             Task::Put(put) => {
-                let (snapshot, parts) = self.live_snapshot(&name, &put.source, &BTreeSet::new());
+                reaches = named_reads(&put.source).map(str::to_owned).collect();
+                let (snapshot, parts) = self.live_snapshot(&name, "", &reaches);
                 seen = parts;
                 let scope = self.live.sessions.scope(&put.session);
                 self.plugins.live_job(
@@ -418,8 +422,9 @@ impl Controller {
                     snapshot,
                 )
             }
-            Task::Start(reaches) => {
-                let (snapshot, parts) = self.live_snapshot(&name, "", reaches);
+            Task::Start(approved) => {
+                reaches.clone_from(approved);
+                let (snapshot, parts) = self.live_snapshot(&name, "", &reaches);
                 seen = parts;
                 // Nothing waits any more when it was undone or replaced meanwhile.
                 let Some(job) = self.plugins.live_start_job(&name, snapshot) else {
@@ -460,6 +465,7 @@ impl Controller {
             name,
             task,
             rounds: 1,
+            reaches,
             seen,
             ui_time: begun.elapsed(),
             abandoned: Abandoned::default(),
@@ -658,11 +664,7 @@ impl Controller {
             }
             Ok(LiveCommit::Again(job)) if run.rounds < MAX_ROUNDS => {
                 run.rounds += 1;
-                let reaches = match &run.task {
-                    Task::Start(reaches) => reaches.clone(),
-                    _ => BTreeSet::new(),
-                };
-                let (snapshot, seen) = self.live_snapshot(&name, "", &reaches);
+                let (snapshot, seen) = self.live_snapshot(&name, "", &run.reaches);
                 run.seen = seen;
                 run.ui_time += begun.elapsed();
                 self.run(run, job.with_snapshot(snapshot));

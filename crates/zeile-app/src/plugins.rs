@@ -396,6 +396,13 @@ pub(crate) struct HostPayloads {
     built: [Built; Part::ALL.len()],
 }
 
+/// The parts [`Reads::LIVE`] leaves out that `source` may read, by the names it calls.
+pub(crate) fn named_reads(source: &str) -> impl Iterator<Item = &'static str> {
+    ["stats_json", "plugins_registry_json"]
+        .into_iter()
+        .filter(move |word| source.contains(word))
+}
+
 /// Replaces `slot` and says whether that changed anything.
 fn replace<T: PartialEq>(slot: &mut T, next: T) -> bool {
     let changed = *slot != next;
@@ -874,12 +881,9 @@ impl Controller {
         source: &str,
         reaches: &BTreeSet<String>,
     ) -> (HostSnapshot, PartStates) {
-        let named = ["stats_json", "plugins_registry_json"]
-            .into_iter()
-            .filter(|word| source.contains(word));
-        let reads = named
-            .chain(reaches.iter().map(String::as_str))
+        let reads = named_reads(source)
             .map(Reads::of_extern)
+            .chain(reaches.iter().map(|name| Reads::of_extern(name)))
             .fold(Reads::LIVE.or(self.reads(name)), Reads::or);
         let states = self.part_states(reads);
         let mut snap = self.host_snapshot(reads, false);

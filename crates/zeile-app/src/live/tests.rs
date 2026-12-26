@@ -2040,3 +2040,31 @@ fn a_paused_window_sleeps_whatever_timers_wait() {
     w.press(LiveCmd::Resume);
     assert!(w.c.next_timer_deadline().is_some());
 }
+
+#[test]
+fn a_second_round_reads_what_the_first_one_did() {
+    let mut w = Window::open("live-again-reads");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let plain = tally("Plain", 1);
+    let reads = plain.replace(
+        "pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {",
+        "pub fn view(state: editor.StateEnvelope) -> editor.PluginView {\n    \
+         let _ = [1][if editor.plugins_registry_json() == \"[]\" { 9 } else { 0 }]\n",
+    );
+    // The person allows it once, and the version after that does without.
+    w.module(&mut agent, put("tally", &reads, None, LivePlace::Right));
+    if w.c.plugins.pending_approval("live_tally").is_some() {
+        w.until("the prompt", |w| w.c.capability_prompt().is_some());
+        w.say_yes();
+        w.until("the start", |w| w.docked("live_tally"));
+    }
+    w.module(&mut agent, change("tally", &plain, 1));
+    let busy = w.c.hold_worker(true);
+    let id = agent.send(change("tally", &reads, 2)).unwrap();
+    w.until("the change", |w| w.c.live.work.awaited() > 0);
+    // A press meanwhile means one more round.
+    w.click("live_tally", "add");
+    drop(busy);
+    w.wait(&mut agent, id).unwrap();
+    assert_eq!(w.state("live_tally"), r#"{"count":1}"#);
+}
