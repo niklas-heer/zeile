@@ -7,6 +7,7 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
+use std::sync::Arc;
 
 use zeile_core::Severity;
 use zeile_plugin_host::PluginStatus;
@@ -15,6 +16,15 @@ use zeile_protocol::live::LivePlace;
 use super::side_of;
 use super::work::bare;
 use crate::controller::Controller;
+use crate::plugin_storage::Entries;
+
+/// A copy on its way in, and what it takes over once it may run.
+pub(super) struct Keeping {
+    /// The module it came from, until that is removed.
+    pub(super) live: Option<String>,
+    place: LivePlace,
+    saved: Arc<Entries>,
+}
 
 impl Controller {
     /// Keeps `module`, or everything without a name.
@@ -33,7 +43,12 @@ impl Controller {
             self.toast("success", "Kept the look", "It is in your config.mr now.");
         }
         for name in names {
-            if self.live.keeping.values().any(|live| *live == name) {
+            if self
+                .live
+                .keeping
+                .values()
+                .any(|k| k.live.as_ref() == Some(&name))
+            {
                 continue;
             }
             if let Err(e) = self.install_live(&name) {
@@ -78,7 +93,12 @@ impl Controller {
                 return Err(e);
             }
         };
-        self.live.keeping.insert(name.clone(), live.to_owned());
+        let keeping = Keeping {
+            live: Some(live.to_owned()),
+            place: self.place_of(live),
+            saved: self.live.storage(live),
+        };
+        self.live.keeping.insert(name.clone(), keeping);
         self.queue_load(&name, job);
         Ok(())
     }
@@ -143,11 +163,18 @@ impl Controller {
 
     /// The installed copy may run. It takes the live module's place and what it had saved.
     fn finish_keep(&mut self, name: &str) {
-        let Some(live) = self.live.keeping.remove(name) else {
+        let Some(Keeping {
+            live,
+            mut place,
+            mut saved,
+        }) = self.live.keeping.remove(name)
+        else {
             return;
         };
-        let place = self.place_of(&live);
-        let saved = self.live.storage(&live);
+        if let Some(live) = &live {
+            place = self.place_of(live);
+            saved = self.live.storage(live);
+        }
         let writes = saved
             .iter()
             .map(|(key, value)| zeile_plugin_host::QueuedWrite::StorageSet {
@@ -179,7 +206,9 @@ impl Controller {
         if !self.commit_config(&next) {
             return;
         }
-        if self.plugins.remove_live(None, &live).is_ok() {
+        if let Some(live) = live
+            && self.plugins.remove_live(None, &live).is_ok()
+        {
             self.live.changes.retain(|c| c.module != live);
             self.live_module_gone(&live);
             self.sweep_sessions();

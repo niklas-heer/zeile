@@ -133,8 +133,10 @@ pub(crate) struct LiveState {
     stands_in: Option<(String, String)>,
     /// The live panel a pause took out of the sidebar.
     paused_panel: Option<String>,
-    /// Installed copies that wait for approval, and the live module each came from.
-    keeping: BTreeMap<String, String>,
+    /// Installed copies that wait for approval.
+    keeping: BTreeMap<String, keep::Keeping>,
+    /// When the person last said no to a change.
+    denied_at: Option<Instant>,
 }
 
 impl LiveState {
@@ -339,8 +341,10 @@ impl Controller {
             .active_plugins()
             .filter(|p| p.live().is_some())
             .filter_map(|p| self.view_retry_at(&p.name));
+        let quiet = self.studio.last_input.map(|at| at + PROMPT_QUIET);
+        let denied = self.live.denied_at.map(|at| at + session::DENIED_FOR);
         let prompt = (self.prompt.is_none() && self.live_prompt_waits())
-            .then(|| self.studio.last_input.map(|at| at + PROMPT_QUIET))
+            .then(|| quiet.max(denied))
             .flatten();
         layout.chain(retry).chain(prompt).min()
     }
@@ -867,7 +871,10 @@ impl Controller {
     fn live_module_gone(&mut self, name: &str) {
         self.live.storage.remove(name);
         self.live.placed.retain(|n| n != name);
-        self.live.keeping.retain(|_, live| live != name);
+        for kept in self.live.keeping.values_mut() {
+            // The person asked for it: that its agent removed it changes nothing.
+            kept.live.take_if(|live| live == name);
+        }
         if self.live.paused_panel.as_deref() == Some(name) {
             self.live.paused_panel = None;
         }
@@ -906,6 +913,10 @@ impl Controller {
             .collect();
         for name in due {
             self.refresh_plugin_now(&name);
+            // One that is out of sight is not rendered. It tries again when it shows.
+            if let Some(gate) = self.view_gates.get_mut(&name) {
+                gate.retry_at.take_if(|at| *at <= now);
+            }
         }
     }
 
@@ -1168,7 +1179,16 @@ impl Controller {
     /// Whether the prompt for `plugin` may open now. Files the person changed themselves
     /// ask at once; an agent's change waits until nobody is typing.
     pub(crate) fn may_prompt_for(&self, plugin: &str) -> bool {
-        !self.is_live(plugin) || (!self.live.paused && self.typing_paused())
+        !self.is_live(plugin)
+            || (!self.live.paused && self.typing_paused() && !self.live_denied_lately())
+    }
+
+    /// An agent told no could send the same thing in other words. It waits before the
+    /// person is asked again.
+    fn live_denied_lately(&self) -> bool {
+        self.live
+            .denied_at
+            .is_some_and(|at| at.elapsed() < session::DENIED_FOR)
     }
 
     /// Who wants what a live module asks for, as a line of its prompt.
@@ -1193,7 +1213,11 @@ impl Controller {
             self.prompt = None;
             self.bump();
         }
-        if self.prompt.is_none() && self.live_prompt_waits() && self.typing_paused() {
+        if self.prompt.is_none()
+            && self.live_prompt_waits()
+            && self.typing_paused()
+            && !self.live_denied_lately()
+        {
             self.next_prompt();
         }
     }
@@ -1209,6 +1233,7 @@ impl Controller {
 
     /// The person said no to what waited for `name`.
     pub(crate) fn live_denied(&mut self, name: &str) {
+        self.live.denied_at = Some(Instant::now());
         self.live
             .changes
             .retain(|c| c.module != name || c.state != LiveChangeState::Waiting);

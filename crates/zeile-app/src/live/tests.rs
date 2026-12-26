@@ -589,6 +589,34 @@ fn a_live_status_line_stands_in_and_gives_way() {
         ),
     );
     assert_eq!(e.code, LiveErrorCode::NotFound);
+
+    // Nor does one stand next to the question whether to let somebody in.
+    let place = LivePlace::Replace("status_line".into());
+    w.module(
+        &mut agent,
+        put("third", &item("status", "third"), None, place),
+    );
+    assert!(w.c.chrome().status_replacement.is_some());
+    let mut other = w.client();
+    other.send(hello("Other", None)).unwrap();
+    w.until("the prompt", |w| w.ui().grant.is_some());
+    assert_eq!(w.c.chrome().status_replacement, None);
+    let id = w.ui().grant.clone().unwrap().id;
+    w.press(LiveCmd::Deny { id });
+    assert!(w.c.chrome().status_replacement.is_some());
+}
+
+#[test]
+fn a_failing_module_out_of_sight_lets_the_window_sleep() {
+    let mut w = Window::open("live-idle");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let source = tally("Hidden", 1);
+    w.module(&mut agent, put("tally", &source, None, LivePlace::Surfaces));
+    let gate = w.c.view_gates.entry("live_tally".into()).or_default();
+    gate.retry_at = Some(Instant::now());
+    assert!(w.c.next_live_tick().is_some());
+    w.frame();
+    assert_eq!(w.c.next_live_tick(), None);
 }
 
 #[test]
@@ -1040,6 +1068,16 @@ fn a_permission_is_asked_once_and_never_answered_by_typing() {
     let e = w.refused(&mut agent, change("mark", &commits, next.generation));
     assert_eq!(e.code, LiveErrorCode::Denied, "a no is not asked again");
 
+    // Nor is it in other words: the person has some peace first.
+    let again = commits.replace("\"x\"", "\"y\"");
+    w.module(&mut agent, change("mark", &again, next.generation));
+    w.rest();
+    assert!(w.c.capability_prompt().is_none());
+    assert!(w.c.next_live_tick().unwrap() > Instant::now());
+    w.c.live.denied_at = None;
+    w.rest();
+    assert!(w.c.capability_prompt().is_some());
+
     // Some things are never on offer.
     let manage = acting(
         "editor.plugin_manage",
@@ -1190,6 +1228,28 @@ fn keep_installs_a_module_the_usual_way() {
     w.module(&mut agent, put("tally", &source, None, LivePlace::Left));
     w.press(LiveCmd::Keep { module: None });
     w.approve("tally_2");
+}
+
+#[test]
+fn keep_finishes_after_the_agent_took_the_module_away() {
+    let mut w = Window::open("live-keep-gone");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let source = tally("Keeper", 1);
+    w.module(&mut agent, put("tally", &source, None, LivePlace::Right));
+    w.press(LiveCmd::Keep { module: None });
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    let gone = LiveRequest::Remove {
+        name: "tally".into(),
+    };
+    w.call(&mut agent, gone).unwrap();
+    // One that takes its name meanwhile has nothing to do with it.
+    let other = tally("Other", 1);
+    w.module(&mut agent, put("tally", &other, None, LivePlace::Left));
+    w.approve("tally");
+    assert!(w.docked("tally") && w.docked("live_tally"));
+    assert_eq!(w.title("tally").as_deref(), Some("Keeper"));
+    let config = std::fs::read_to_string(w.dir.join("config/config.mr")).unwrap();
+    assert!(config.contains("tally"), "{config}");
 }
 
 #[test]

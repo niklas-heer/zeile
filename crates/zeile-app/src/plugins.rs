@@ -90,7 +90,7 @@ pub(crate) struct ViewGate {
     /// Fingerprint of the inputs of the last successful render.
     inputs: Option<u64>,
     failures: u32,
-    retry_at: Option<Instant>,
+    pub(crate) retry_at: Option<Instant>,
 }
 
 /// Validates one plugin run's edits to a buffer as a single change set: in bounds, on char

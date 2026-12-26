@@ -15,7 +15,7 @@ use crate::controller::Controller;
 
 /// A client the person just turned away is not asked about again for this long, so a
 /// program that keeps knocking cannot wear them down.
-const DENIED_FOR: Duration = Duration::from_secs(20);
+pub(super) const DENIED_FOR: Duration = Duration::from_secs(20);
 
 /// One session: the grant of the person, and everything done under it.
 #[derive(Default)]

@@ -409,6 +409,9 @@ impl Controller {
         }
         let plugin = self.replacement_for(surface)?;
         self.plugins.plugin(&plugin).filter(|p| p.is_runnable())?;
+        if self.is_live(&plugin) && self.live_ui().is_some_and(|ui| ui.grant.is_some()) {
+            return None;
+        }
         self.extensions
             .items
             .iter()
