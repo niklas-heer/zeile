@@ -2036,6 +2036,116 @@ fn a_card_whose_change_waits_offers_the_question() {
 }
 
 #[test]
+fn a_click_beside_the_words_leaves_the_field_open() {
+    let mut rt = runtime(LiveUi {
+        ask_to: Some("Claude Code".into()),
+        ..connected(1)
+    });
+    open_ask(&mut rt);
+    wait(&mut rt, 0.3);
+    type_text(&mut rt, "bigger");
+    wait(&mut rt, 0.1);
+    let shown = el(&rt, "live-ask-hint");
+    assert_eq!(shown.text.as_deref(), Some("to Claude Code"));
+    click(&mut rt, "live-ask-hint");
+    let [x, y, ..] = el(&rt, "live-ask").rect;
+    rt.pointer_move(x + 4.0, y + 4.0);
+    rt.pointer_down(x + 4.0, y + 4.0);
+    rt.pointer_up(x + 4.0, y + 4.0);
+    wait(&mut rt, 0.3);
+    type_text(&mut rt, " digits");
+    assert_eq!(field(&rt), "bigger digits");
+}
+
+#[test]
+fn a_long_wish_grows_the_field_and_keeps_its_place() {
+    let long = "A focus timer with start and reset buttons on the right, which rings \
+                when it ends and counts how many times I did that today and this week";
+    for size in [(1440.0, 900.0), (420.0, 800.0)] {
+        let mut rt = runtime_at(connected(1), size, |_| {});
+        open_ask(&mut rt);
+        type_text(&mut rt, "first");
+        press(&mut rt, Key::Enter);
+        open_ask(&mut rt);
+        wait(&mut rt, 0.4);
+        let [_, top, _, one] = el(&rt, "live-ask-field").rect;
+        type_text(&mut rt, long);
+        wait(&mut rt, 0.4);
+        let grown = el(&rt, "live-ask-field").rect;
+        assert!(grown[3] > one * 1.8, "{size:?}: {grown:?} after {one}");
+        assert!((grown[1] - top).abs() < 1.0, "it stays where it was");
+        let card = el(&rt, "live-ask").rect;
+        let bar = el(&rt, "live-bar").rect;
+        assert!(grown[1] + grown[3] <= card[1] + card[3]);
+        assert!(
+            card[1] + card[3] <= bar[1],
+            "{size:?}: {card:?} over {bar:?}"
+        );
+
+        // Up goes through the lines first, then to the wishes before.
+        press(&mut rt, Key::Up);
+        assert_eq!(field(&rt), long);
+        for _ in 0..8 {
+            press(&mut rt, Key::Up);
+        }
+        assert_eq!(field(&rt), "first");
+        press(&mut rt, Key::Down);
+        assert_eq!(field(&rt), long);
+
+        let shift = Mods {
+            shift: true,
+            ..NO_MODS
+        };
+        chord(&mut rt, Key::Enter, shift);
+        assert_eq!(field(&rt), format!("{long}\n"));
+        // However much it is, it does not cover the bar.
+        type_text(&mut rt, &" and more of it".repeat(20));
+        wait(&mut rt, 0.4);
+        let card = el(&rt, "live-ask").rect;
+        assert!(
+            card[1] + card[3] <= bar[1],
+            "{size:?}: {card:?} over {bar:?}"
+        );
+        press(&mut rt, Key::Enter);
+        assert!(matches!(live_commands(&rt).last(), Some(LiveCmd::Ask(w)) if w.len() > 400));
+    }
+}
+
+#[test]
+fn a_question_stands_over_the_field_that_answers_it() {
+    let question = "The timer is in the sidebar. Should it ring when it ends?";
+    for size in [SIZE, (420.0, 800.0)] {
+        let mut rt = runtime_at(
+            LiveUi {
+                news: Some(LiveNews {
+                    asks: true,
+                    ..news(question)
+                }),
+                ..connected(1)
+            },
+            size,
+            |_| {},
+        );
+        click(&mut rt, "live-news-ask");
+        wait(&mut rt, 0.4);
+        let shown = el(&rt, "live-ask-question");
+        assert_eq!(shown.text.as_deref(), Some(question));
+        let input = el(&rt, "live-ask-field").rect;
+        assert!(shown.rect[1] + shown.rect[3] <= input[1] + 0.5);
+        assert!(idea(&rt, 0).is_none(), "ideas answer nothing");
+        let card = el(&rt, "live-ask").rect;
+        assert!(shown.rect[1] >= card[1] && card[1] + card[3] <= el(&rt, "live-bar").rect[1]);
+        type_text(&mut rt, "Yes");
+        press(&mut rt, Key::Enter);
+        wait(&mut rt, 0.2);
+        change_live(&mut rt, |l| l.news = None);
+        open_ask(&mut rt);
+        wait(&mut rt, 0.2);
+        assert!(find(&rt, "live-ask-question").is_none());
+    }
+}
+
+#[test]
 fn an_answer_stays_clear_of_the_field_in_a_narrow_window() {
     let live = LiveUi {
         news: Some(news("A timer is there.")),

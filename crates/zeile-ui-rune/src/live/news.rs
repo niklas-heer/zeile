@@ -106,6 +106,7 @@ pub(super) fn card(s: &UiState, t: &Theme, cx: &Cx<UiState>, layout: &EditorLayo
     let to = ask::Recipient {
         thread: news.thread.clone(),
         name: client.clone(),
+        question: news.asks.then(|| news.text.clone()),
     };
     next = next.child(if news.needs.is_some() {
         button(t, "live-news-review", "Review", |s, _| {
