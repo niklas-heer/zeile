@@ -1568,7 +1568,7 @@ impl Controller {
             let applied = edit_batch(doc.text(), edits).and_then(|set| {
                 let tx = Transaction::new(set).with_expected_revision(expected);
                 self.ws
-                    .apply_transaction(id, &tx)
+                    .apply_own_step(id, &tx)
                     .map(|_| ())
                     .map_err(|e| format!("{e:?}"))
             });

@@ -1808,6 +1808,25 @@ impl Workspace {
         Ok(applied)
     }
 
+    /// Like [`Self::apply_transaction`], but never undone together with what the person
+    /// types before and after it.
+    pub fn apply_own_step(
+        &mut self,
+        buffer_id: BufferId,
+        tx: &Transaction,
+    ) -> Result<AppliedTransaction, TransactionError> {
+        let Some(BufferKind::Text(doc)) = self.buffers.get_mut(&buffer_id) else {
+            return Err(TransactionError::ReadOnly);
+        };
+        let typing = doc.history.is_group_open();
+        doc.end_undo_group();
+        let applied = self.apply_transaction(buffer_id, tx);
+        if typing && let Some(BufferKind::Text(doc)) = self.buffers.get_mut(&buffer_id) {
+            doc.begin_undo_group();
+        }
+        applied
+    }
+
     /// Applies a change made outside the editor as one step of undo, and counts the text as
     /// saved. Every view of the buffer keeps its caret and its first line where they were
     /// in the text.
@@ -1830,17 +1849,10 @@ impl Workspace {
                 (p.id, doc.text.line_start_byte(LineIdx(line)))
             })
             .collect();
-        // What the person types next must not be undone together with it.
-        let typing = doc.history.is_group_open();
-        doc.end_undo_group();
-        let applied = self.apply_transaction(buffer_id, &Transaction::new(changes));
+        let applied = self.apply_own_step(buffer_id, &Transaction::new(changes))?;
         let Some(BufferKind::Text(doc)) = self.buffers.get_mut(&buffer_id) else {
             return Err(TransactionError::ReadOnly);
         };
-        if typing {
-            doc.begin_undo_group();
-        }
-        let applied = applied?;
         doc.saved_revision = doc.revision;
         for (id, top) in tops {
             let top = applied.changes.map_offset(top, Affinity::After);

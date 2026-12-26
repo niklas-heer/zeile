@@ -257,7 +257,7 @@ impl Controller {
             );
         }
         self.ws
-            .apply_transaction(id, &tx)
+            .apply_own_step(id, &tx)
             .map_err(|e| refused(format!("{e:?}")))?;
         self.sync();
         Ok(())

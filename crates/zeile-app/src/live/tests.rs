@@ -1287,6 +1287,44 @@ fn a_link_lets_one_thread_in_until_it_is_revoked() {
 }
 
 #[test]
+fn a_plugins_edit_is_undone_apart_from_the_typing_around_it() {
+    let mut w = Window::open("live-undo-step");
+    let mut agent = w.granted("Agent", LiveScope::Edit);
+    for (name, effect, edit) in [
+        (
+            "one",
+            "editor.propose_edit, editor.buffer_id",
+            "let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")",
+        ),
+        (
+            "many",
+            "editor.apply_edits, editor.buffer_id, editor.buffer_revision",
+            "let _ = editor.apply_edits(editor.EditBatch(
+                buffer_id: editor.buffer_id(), revision: editor.buffer_revision(),
+                edits: [editor.TextEdit(start_byte: 0, end_byte: 0, insert: \"!\")]).to_json())",
+        ),
+    ] {
+        let source = acting(effect, edit);
+        w.module(&mut agent, put(name, &source, None, LivePlace::Right));
+        let before = w.text();
+        let typing = |w: &mut Window, text: &str| {
+            text.chars().for_each(|c| w.key(KeyInput::char(c)));
+        };
+        w.key(KeyInput::char('i'));
+        typing(&mut w, "ab");
+        w.click(&format!("live_{name}"), "go");
+        w.until("the edit", |w| w.text().starts_with('!'));
+        typing(&mut w, "cd");
+        assert_eq!(w.text(), format!("!abcd{before}"), "{name}");
+        w.key(KeyInput::new(LogicalKey::Escape));
+        for left in [format!("!ab{before}"), format!("ab{before}"), before] {
+            w.key(KeyInput::char('u'));
+            assert_eq!(w.text(), left, "{name}");
+        }
+    }
+}
+
+#[test]
 fn a_permission_is_asked_once_and_never_answered_by_typing() {
     let mut w = Window::open("live-ask");
     let mut agent = w.granted("Agent", LiveScope::Interface);
