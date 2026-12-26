@@ -879,8 +879,14 @@ fn sessions_cannot_touch_each_other() {
     assert_eq!(e.code, LiveErrorCode::NotFound);
     assert_eq!(w.title("live_tally").as_deref(), Some("Mine"));
     assert_eq!(w.state("live_tally"), r#"{"count":0}"#);
-    // It does see that the module is there.
-    assert_eq!(w.status(&mut two).modules.len(), 1);
+    // It learns that the name is taken, and nothing about the module.
+    assert!(w.status(&mut two).modules.is_empty());
+    assert_eq!(w.status(&mut one).modules.len(), 1);
+    let look = LiveRequest::Look { name: None };
+    let LiveAnswer::Text { text } = w.call(&mut two, look).unwrap() else {
+        panic!("an outline");
+    };
+    assert!(text.contains("live_tally of another session"), "{text}");
 
     // Ending one leaves the other.
     w.module(

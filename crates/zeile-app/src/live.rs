@@ -611,11 +611,15 @@ impl Controller {
         self.answer(caller, result);
     }
 
+    /// A session hears about its own modules only. What another one built, and why it
+    /// failed, may hold what only that session was allowed to read.
     fn live_status(&self, session: &str) -> LiveAnswer {
         let own = self.live.sessions.get(session);
+        let mut modules = self.plugins.live_modules();
+        modules.retain(|m| m.session == session);
         LiveAnswer::Status(LiveStatus {
             scope: self.live.sessions.scope(session),
-            modules: self.plugins.live_modules(),
+            modules,
             style: own.map(|s| s.style.clone()).unwrap_or_default(),
             paused: self.live.paused,
         })
@@ -1493,7 +1497,7 @@ impl Controller {
                 LiveAnswer::Module(module)
             }
             None => LiveAnswer::Text {
-                text: self.window_outline(layout),
+                text: self.window_outline(wait.caller, layout),
             },
         };
         self.answer(wait.caller, Ok(answer));
@@ -1516,8 +1520,9 @@ impl Controller {
         }
     }
 
-    /// The window in words: its regions, panes and modules.
-    fn window_outline(&self, layout: &[LiveModuleLayout]) -> String {
+    /// The window in words: its regions, panes and modules. Modules of other sessions are
+    /// only names.
+    fn window_outline(&self, caller: Caller, layout: &[LiveModuleLayout]) -> String {
         let mut text = String::from("Regions (x, y, width, height):\n");
         for r in layout.iter().flat_map(|l| &l.rects) {
             let _ = writeln!(
@@ -1555,12 +1560,17 @@ impl Controller {
         if !modules.is_empty() {
             text.push_str("Live modules:\n");
         }
+        let session = self.live.sessions.of_conn(caller.conn).map(|s| &s.id);
         for m in modules {
-            let _ = writeln!(
-                text,
-                "  {} generation {} at {:?}",
-                m.name, m.generation, m.place
-            );
+            let _ = if session == Some(&m.session) {
+                writeln!(
+                    text,
+                    "  {} generation {} at {:?}",
+                    m.name, m.generation, m.place
+                )
+            } else {
+                writeln!(text, "  {} of another session", m.name)
+            };
         }
         let _ = write!(text, "Theme: {}", self.theme_id);
         text
