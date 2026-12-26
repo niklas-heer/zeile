@@ -1595,7 +1595,7 @@ impl Controller {
             LiveCmd::Undo { to } => self.undo_live_changes(to),
             LiveCmd::Pause => self.pause_live(),
             LiveCmd::Resume => self.resume_live(),
-            LiveCmd::Review => self.review_permission(),
+            LiveCmd::Review { module } => self.review_permission(&module),
             LiveCmd::PutAside => self.put_prompt_aside(),
             LiveCmd::Keep { module } => self.keep_live(module.as_deref()),
             LiveCmd::End { session } => {
@@ -1674,7 +1674,10 @@ impl Controller {
         } else {
             self.live.sessions.client(&live.session)
         };
-        Some(LivePermission { client })
+        Some(LivePermission {
+            module: request.name,
+            client,
+        })
     }
 
     /// What waits for the person's permission in live modules.
@@ -1688,14 +1691,14 @@ impl Controller {
         self.live_requests().next()
     }
 
-    /// The person wants to see the question now.
-    fn review_permission(&mut self) {
+    /// The person wants to see the question about `module` now.
+    fn review_permission(&mut self, module: &str) {
+        let request = self.live_requests().find(|r| r.name == module);
         if self.live.paused {
             let how = "Live changes are paused. Resume them to answer.";
             self.status(Severity::Info, how);
         } else if self.prompt.is_none()
-            && self.live_prompt_waits()
-            && let Some(request) = self.next_live_request()
+            && let Some(request) = request
         {
             self.open_prompt(request);
         }

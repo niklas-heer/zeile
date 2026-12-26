@@ -14,9 +14,9 @@ use zeile_protocol::live::LIVE_PREFIX;
 use zeile_protocol::{Action, Face, NodeKind, UiDocument, UiNode, UiToast};
 use zeile_ui_rune::{
     AgentFollowBanner, CapabilityAsk, CapabilityPrompt, ConflictBanner, LaunchSpec,
-    LiveChangeState, LiveChangeView, LiveClientView, LiveEvalView, LiveGrantPrompt, LiveNews,
-    LivePermission, LivePulse, LivePulseTarget, LiveUi, QuitConfirm, SidebarPanel, SimpleHost,
-    StartPage, SurfaceItem, ThemePalette,
+    LiveChangeState, LiveChangeView, LiveClientView, LiveEvalView, LiveGrantPrompt, LiveNeed,
+    LiveNews, LivePermission, LivePulse, LivePulseTarget, LiveUi, QuitConfirm, SidebarPanel,
+    SimpleHost, StartPage, SurfaceItem, ThemePalette,
 };
 
 const SOURCE: &str = r#"//! Session bookkeeping for the focus timer.
@@ -307,13 +307,17 @@ fn stage(host: &mut SimpleHost, scene: &str) {
         "permission" => {
             live.changes[3].state = LiveChangeState::Waiting;
             live.permission = Some(LivePermission {
+                module: format!("{LIVE_PREFIX}timer"),
                 client: "Claude Code".to_owned(),
             });
             live.news = Some(LiveNews {
                 id: 1,
                 thread: "t1".to_owned(),
                 client: "Claude Code".to_owned(),
-                needs: Some("Claude Code wants its timer panel to change your text".to_owned()),
+                needs: Some(LiveNeed {
+                    module: format!("{LIVE_PREFIX}timer"),
+                    question: "Claude Code wants its timer panel to change your text".to_owned(),
+                }),
                 modules: vec![format!("{LIVE_PREFIX}timer")],
                 ..LiveNews::default()
             });

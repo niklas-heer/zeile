@@ -25,8 +25,8 @@ pub(crate) use grant::SHIELD;
 pub(crate) use mark::{attributed, byline, mark, origin, panel_name};
 pub use model::{
     LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView, LiveGrantPrompt,
-    LiveLayoutRequest, LiveModuleLayout, LiveNews, LivePermission, LivePulse, LivePulseTarget,
-    LiveUi,
+    LiveLayoutRequest, LiveModuleLayout, LiveNeed, LiveNews, LivePermission, LivePulse,
+    LivePulseTarget, LiveUi,
 };
 
 pub use picture::{Painter, Picture, PictureLook};

@@ -1500,6 +1500,9 @@ fn a_question_waits_in_the_bar_while_the_person_types() {
         w.frame();
     };
     let asks = |w: &Window| w.ui().permission.clone().map(|p| p.client);
+    let review = || LiveCmd::Review {
+        module: "live_mark".into(),
+    };
     typed(&mut w, 0);
     w.module(&mut agent, put("mark", &edits, None, LivePlace::Right));
     typed(&mut w, 2000);
@@ -1530,7 +1533,7 @@ fn a_question_waits_in_the_bar_while_the_person_types() {
     assert_eq!(asks(&w).as_deref(), Some("Agent"));
     typed(&mut w, 2000);
     assert!(w.c.capability_prompt().is_none());
-    w.press(LiveCmd::Review);
+    w.press(review());
     let prompt = w.c.capability_prompt().unwrap().ask.clone().unwrap();
     assert!(!prompt.on_yes && !prompt.ready);
     w.press(LiveCmd::PutAside);
@@ -1539,7 +1542,7 @@ fn a_question_waits_in_the_bar_while_the_person_types() {
     w.until("the start", |w| w.docked("live_mark"));
     assert_eq!(asks(&w), None);
     // With nothing to ask there is nothing to see.
-    w.press(LiveCmd::Review);
+    w.press(review());
     assert!(w.c.capability_prompt().is_none());
 }
 

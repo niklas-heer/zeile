@@ -140,14 +140,18 @@ impl SimpleHost {
             LiveCmd::Stop { session } => live.clients.retain(|c| c.session != *session),
             LiveCmd::DismissNews { .. } => live.news = None,
             LiveCmd::PutAside => {
-                self.capability = None;
-                live.permission = Some(crate::live::LivePermission::default());
+                if let Some(prompt) = self.capability.take() {
+                    live.permission = Some(crate::live::LivePermission {
+                        module: prompt.plugin,
+                        ..Default::default()
+                    });
+                }
             }
             LiveCmd::Ask(_)
             | LiveCmd::Answer { .. }
             | LiveCmd::Eval(_)
             | LiveCmd::FindAgents
-            | LiveCmd::Review
+            | LiveCmd::Review { .. }
             | LiveCmd::Edit { .. } => {}
         }
     }

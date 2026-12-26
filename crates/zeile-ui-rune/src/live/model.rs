@@ -85,15 +85,24 @@ pub struct LiveNews {
     pub asks: bool,
     /// What came of a permission it needed, to be read before the question in `text`.
     pub answered: Option<String>,
-    /// Something it made waits for this permission, in one sentence. Until there is an
-    /// answer, that matters more than `text`.
-    pub needs: Option<String>,
+    /// Something it made waits for this permission. Until there is an answer, that matters
+    /// more than `text`.
+    pub needs: Option<LiveNeed>,
     /// `text` is the reason why it could not finish.
     pub failed: bool,
     /// The person stopped it before it got to `wish`.
     pub stopped: bool,
     /// The modules it changed for this wish, by plugin name, the latest first.
     pub modules: Vec<String>,
+}
+
+/// What an agent needs the person's permission for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveNeed {
+    /// The plugin name of what waits, for [`LiveCmd::Review`].
+    pub module: String,
+    /// The question, as one sentence.
+    pub question: String,
 }
 
 /// One change in the timeline.
@@ -137,6 +146,8 @@ pub struct LiveGrantPrompt {
 /// Something that has to wait for the person's permission.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LivePermission {
+    /// The plugin name of what waits, for [`LiveCmd::Review`].
+    pub module: String,
     /// Who made it. Empty when the person did.
     pub client: String,
 }
@@ -222,8 +233,10 @@ pub enum LiveCmd {
     /// Stop and hide every live module and style. Also `Ctrl+Alt+Escape`.
     Pause,
     Resume,
-    /// Show the question behind [`LiveUi::permission`] now.
-    Review,
+    /// Show the question about this module now.
+    Review {
+        module: String,
+    },
     /// The person types on: take the open question down, and keep it in
     /// [`LiveUi::permission`] until the next pause.
     PutAside,

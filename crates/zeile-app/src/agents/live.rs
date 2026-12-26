@@ -1084,10 +1084,11 @@ exit "$(cat end-$n)"
             let card = |t: &Turns| t.c.live_ui().unwrap().news.clone().unwrap();
             let needs = card(&t).needs;
             let wants = "Claude Code wants its mark panel to change your Git repository";
-            assert_eq!(needs.as_deref(), Some(wants));
+            assert_eq!(needs.unwrap().question, wants);
 
             let answer = |t: &mut Turns| {
-                t.c.live_command(LiveCmd::Review);
+                let module = "live_mark".to_owned();
+                t.c.live_command(LiveCmd::Review { module });
                 let prompt = t.c.prompt.as_mut().unwrap();
                 prompt.opened_at = ago.unwrap();
                 let plugin = prompt.ui.plugin.clone();
@@ -1134,6 +1135,51 @@ exit "$(cat end-$n)"
             t.end(0);
             t.settled(ThreadStatus::Done);
         }
+    }
+
+    /// Somebody else's change waits too, and comes first.
+    #[cfg(unix)]
+    #[test]
+    fn review_on_the_card_opens_the_question_it_names() {
+        let commits = EMPTY.replace(
+            "-> editor.StateEnvelope { state }",
+            "-> editor.StateEnvelope uses [editor.git_commit] {
+    let _ = editor.git_commit(\"x\")
+    state
+}",
+        );
+        let put = |name: &str| LiveRequest::Put {
+            name: name.into(),
+            source: commits.clone(),
+            base: None,
+            place: Some(LivePlace::Right),
+            reset: false,
+            dry_run: false,
+            note: String::new(),
+        };
+        let mut t = Turns::new("live-card-names");
+        t.c.close_agent_studio();
+        t.c.studio.last_input = Some(std::time::Instant::now());
+        let token = t.token();
+        let mut agent = t.connect(&token).unwrap();
+        t.call(&mut agent, put("zebra")).unwrap();
+        let other = t.c.live_link("other", LiveScope::Interface).unwrap();
+        let mut other = t.connect(&other.token).unwrap();
+        t.call(&mut other, put("ant")).unwrap();
+        let id = t.id.clone();
+        t.c.show_live_news(&id, 0, LiveNews::default());
+        t.c.poll(0.0);
+        let ui = t.c.live_ui().unwrap();
+        assert_eq!(ui.permission.as_ref().unwrap().module, "live_ant");
+        let needs = ui.news.as_ref().unwrap().needs.clone().unwrap();
+        assert_eq!(
+            needs.question,
+            "Claude Code wants its zebra panel to change your Git repository"
+        );
+        t.c.live_command(LiveCmd::Review {
+            module: needs.module,
+        });
+        assert_eq!(t.c.capability_prompt().unwrap().plugin, "live_zebra");
     }
 
     #[cfg(unix)]

@@ -8,8 +8,8 @@ use zeile_protocol::{Action, EditorLayout, NodeKind, SidebarSide, UiDocument, Ui
 use zeile_ui_rune::{
     AgentStudioView, CapabilityAsk, CapabilityPrompt, ConflictBanner, EditorHost, LaunchSpec,
     LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView, LiveGrantPrompt,
-    LiveLayoutRequest, LiveNews, LivePermission, LivePulse, LivePulseTarget, LiveUi, SidebarPanel,
-    SimpleHost, SurfaceItem, ThemePalette, UiCommand, UiState,
+    LiveLayoutRequest, LiveNeed, LiveNews, LivePermission, LivePulse, LivePulseTarget, LiveUi,
+    SidebarPanel, SimpleHost, SurfaceItem, ThemePalette, UiCommand, UiState,
 };
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
@@ -2015,7 +2015,15 @@ fn typing_puts_a_question_aside_and_reaches_the_document() {
     assert_eq!(el(&rt, "live-bar-review").role, "button");
     tab_to(&mut rt, "live-bar-review");
     press(&mut rt, Key::Enter);
-    assert_eq!(live_commands(&rt), [LiveCmd::PutAside, LiveCmd::Review]);
+    assert_eq!(
+        live_commands(&rt),
+        [
+            LiveCmd::PutAside,
+            LiveCmd::Review {
+                module: "live_timer".into()
+            }
+        ]
+    );
     // Keys that could be an answer do not put it aside.
     open(&mut rt, &ask);
     for key in [Key::Tab, Key::Enter, Key::Escape, Key::Down] {
@@ -2033,6 +2041,7 @@ fn a_question_in_the_bar_fits_every_width() {
     for (w, h) in [(1440.0, 900.0), (900.0, 700.0), (420.0, 800.0)] {
         let live = LiveUi {
             permission: Some(LivePermission {
+                module: "live_timer".into(),
                 client: "Claude Code".into(),
             }),
             ..connected(2)
@@ -2055,7 +2064,10 @@ fn a_card_whose_change_waits_offers_the_question() {
     let wants = "Claude wants its timer panel to change your text";
     let mut rt = runtime(LiveUi {
         news: Some(LiveNews {
-            needs: Some(wants.into()),
+            needs: Some(LiveNeed {
+                module: "live_timer".into(),
+                question: wants.into(),
+            }),
             asks: true,
             ..news("Should it ring?")
         }),
@@ -2067,7 +2079,10 @@ fn a_card_whose_change_waits_offers_the_question() {
     assert_eq!(label, "Claude needs your permission");
     assert!(find(&rt, "live-news-ask").is_none());
     click(&mut rt, "live-news-review");
-    assert_eq!(live_commands(&rt), [LiveCmd::Review]);
+    let review = LiveCmd::Review {
+        module: "live_timer".into(),
+    };
+    assert_eq!(live_commands(&rt), [review]);
     // The answer to it comes before what the agent asks, which can still be answered.
     change_live(&mut rt, |l| {
         let news = l.news.as_mut().unwrap();

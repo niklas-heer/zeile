@@ -9,7 +9,7 @@ use std::time::Instant;
 use zeile_plugin_host::ApprovalRequest;
 use zeile_protocol::live::LivePlace;
 use zeile_protocol::{CapabilityKind, CapabilitySummary, capability_of};
-use zeile_ui_rune::{CapabilityAsk, LiveNews};
+use zeile_ui_rune::{CapabilityAsk, LiveNeed, LiveNews};
 
 use super::side_of;
 use super::work::bare;
@@ -145,7 +145,7 @@ impl Controller {
     }
 
     /// What the agent whose card is up needs a yes for.
-    fn news_needs(&self) -> Option<String> {
+    fn news_needs(&self) -> Option<LiveNeed> {
         let news = &self.live.news.as_ref()?.view;
         if news.failed || news.stopped {
             // The bar has the question. What went wrong is said only here.
@@ -157,7 +157,11 @@ impl Controller {
             live.is_some_and(|l| l.session == *session) && !self.head_is_yours(&r.name)
         };
         let request = self.live_requests().find(theirs)?;
-        Some(self.live_ask(&request)?.0.title)
+        let question = self.live_ask(&request)?.0.title;
+        Some(LiveNeed {
+            module: request.name,
+            question,
+        })
     }
 
     pub(super) fn settle_news(&mut self) {

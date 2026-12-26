@@ -91,7 +91,7 @@ pub(super) fn card(s: &UiState, t: &Theme, cx: &Cx<UiState>, layout: &EditorLayo
         _ => format!("{client} is done"),
     };
     let said = match (&news.needs, &news.answered) {
-        (Some(needs), _) => plain(needs, 320),
+        (Some(needs), _) => plain(&needs.question, 320),
         (None, Some(answered)) => plain(&format!("{answered} {}", news.text), 400),
         (None, None) => plain(&news.text, 320),
     };
@@ -124,9 +124,11 @@ pub(super) fn card(s: &UiState, t: &Theme, cx: &Cx<UiState>, layout: &EditorLayo
         name: client.clone(),
         question: news.asks.then(|| news.text.clone()),
     };
-    next = next.child(if news.needs.is_some() {
-        button(t, "live-news-review", "Review", |s, _| {
-            send(s, LiveCmd::Review);
+    next = next.child(if let Some(needs) = &news.needs {
+        let module = needs.module.clone();
+        button(t, "live-news-review", "Review", move |s, _| {
+            let module = module.clone();
+            send(s, LiveCmd::Review { module });
         })
     } else {
         button(t, "live-news-ask", label, move |s, tx| {
