@@ -14,7 +14,8 @@ struct Play {
     w: Window,
     agent: Option<LiveClient>,
     scope: LiveScope,
-    sent: BTreeMap<String, String>,
+    /// What was sent last, and where to.
+    sent: Option<(String, LivePlace)>,
     allowed: BTreeSet<String>,
 }
 
@@ -26,13 +27,14 @@ impl Play {
             w,
             agent,
             scope: LiveScope::Edit,
-            sent: BTreeMap::new(),
+            sent: None,
             allowed: BTreeSet::new(),
         }
     }
 
     /// Sends version `note`. Its first letter says what it needs: to edit, the terminal, both
-    /// or nothing. One with an x fails at every press.
+    /// or nothing. One with an x fails at every press. An `=` is the last one once more, at the
+    /// other side.
     fn send(&mut self, note: &str) {
         let edits = (
             "editor.propose_edit, editor.buffer_id",
@@ -51,10 +53,15 @@ impl Play {
         }
         let source = acting(&uses.join(", "), &body).replace("Acting", note);
         let source = source.replace(" uses []", "");
-        self.sent.insert(note.into(), source.clone());
+        let (source, place) = match self.sent.take().filter(|_| note.starts_with('=')) {
+            Some((last, LivePlace::Right)) => (last, LivePlace::Left),
+            Some((last, _)) => (last, LivePlace::Right),
+            None => (source, LivePlace::Right),
+        };
+        self.sent = Some((source.clone(), place.clone()));
         let agent = self.agent.as_mut().unwrap();
         let base = self.w.status(agent).modules.first().map(|m| m.generation);
-        let mut put = put("mark", &source, base, LivePlace::Right);
+        let mut put = put("mark", &source, base, place);
         if let LiveRequest::Put { note: said, .. } = &mut put {
             *said = note.into();
         }
@@ -105,22 +112,24 @@ impl Play {
         self.w.say_no();
         self.w.frame();
         let after = self.versions();
-        for (note, state) in before {
-            let gone = !after.iter().any(|(left, _)| *left == note);
-            let meant = source_sha256(&self.sent[&note]) == asked.source_hash;
+        for (note, generation, state) in before {
+            let gone = !after.iter().any(|(left, ..)| *left == note);
+            let meant = generation == asked.generation;
             let failed = matches!(state, LiveChangeState::RolledBack(_));
             assert!(!gone || meant || failed, "it took {note} away: {after:?}");
         }
     }
 
-    fn versions(&self) -> Vec<(String, LiveChangeState)> {
+    fn versions(&self) -> Vec<(String, u64, LiveChangeState)> {
         let changes = self.w.c.live.changes.iter();
-        changes.map(|c| (c.note.clone(), c.state.clone())).collect()
+        changes
+            .map(|c| (c.note.clone(), c.generation, c.state.clone()))
+            .collect()
     }
 
     /// The timeline in one line: `e1 t2?` when the second version waits.
     fn timeline(&self) -> String {
-        let versions = self.versions().into_iter().map(|(note, state)| {
+        let versions = self.versions().into_iter().map(|(note, _, state)| {
             let mark = match state {
                 LiveChangeState::Applied => "",
                 LiveChangeState::Waiting => "?",
@@ -198,6 +207,12 @@ fn an_answer_is_about_the_version_that_was_shown() {
         ("e1 px2 t3 Interface press no", "e1? px2!"),
         ("e1 px2 t3 Interface press no no", ""),
         ("e1 px2 t3 Interface press yes", "e1 px2! t3"),
+        ("e1 =2 Interface no", "e1?"),
+        ("e1 =2 Interface no yes", "e1"),
+        ("e1 =2 Interface no no", ""),
+        ("e1 Interface =2 no", "e1?"),
+        ("e1 Interface =2 yes", "e1 =2"),
+        ("p1 e2 =3 Interface no no", "p1"),
     ];
     let mut wrong = Vec::new();
     for (steps, expected) in table {
@@ -216,13 +231,15 @@ fn an_answer_is_about_the_version_that_was_shown() {
 /// Any order of these steps keeps what [`Play::check`] and [`Play::answer`] demand.
 #[test]
 fn no_order_of_answers_and_grants_breaks_the_rules() {
-    const STEPS: [&str; 16] = [
+    const STEPS: [&str; 18] = [
         "p",
         "e",
         "t",
         "b",
         "px",
         "ex",
+        "=",
+        "=",
         "press",
         "press",
         "yes",
@@ -247,7 +264,7 @@ fn no_order_of_answers_and_grants_breaks_the_rules() {
             let step = match step {
                 // Nobody gets in and no version goes out while live changes are paused.
                 _ if paused && step != "undo" => "resume".to_owned(),
-                "p" | "e" | "t" | "b" | "px" | "ex" => format!("{step}{n}"),
+                "p" | "e" | "t" | "b" | "px" | "ex" | "=" => format!("{step}{n}"),
                 step => step.to_owned(),
             };
             taken.push(step.clone());
@@ -255,6 +272,31 @@ fn no_order_of_answers_and_grants_breaks_the_rules() {
             play.step(&step);
         }
     }
+}
+
+#[test]
+fn a_no_leaves_the_same_code_at_another_place_alone() {
+    let mut w = Window::open("live-held-same-code");
+    let mut agent = w.granted("Agent", LiveScope::Edit);
+    let edits = "let _ = editor.propose_edit(1, 0, 0, \"!\")\n\
+                 return editor.StateEnvelope(json: a.name + \"!\")";
+    let source = acting(EDIT, edits);
+    w.module(&mut agent, put("mark", &source, None, LivePlace::Right));
+    w.click(MARK, "go");
+    w.module(&mut agent, put("mark", &source, Some(1), LivePlace::Left));
+    drop(agent);
+    w.until("the goodbye", |w| w.ui().clients.is_empty());
+    let _agent = w.granted("Agent", LiveScope::Interface);
+    w.until("the question", |w| w.c.capability_prompt().is_some());
+    w.say_no();
+    w.frame();
+    let module = w.c.plugins.plugin(MARK).expect("the first one is left");
+    assert!(module.is_held());
+    assert_eq!(module.live().unwrap().place, LivePlace::Right);
+    assert_eq!(w.state(MARK), "go!");
+    // Its own question opens later, as after every no.
+    w.c.live.denied_at = None;
+    asks_to_edit(&mut w);
 }
 
 #[test]

@@ -135,20 +135,20 @@ impl Controller {
         })
     }
 
-    /// What the person allowed live module `name` before, for whoever takes it over.
-    pub(super) fn keeps(&self, name: &str) -> Option<String> {
-        let live = self.plugins.plugin(name)?.live()?;
-        let mut wishes: Vec<_> = live.granted().kinds.into_iter().map(wish).collect();
-        let last = wishes.pop()?;
-        let all = if wishes.is_empty() {
-            last.to_owned()
-        } else {
-            format!("{} and {last}", wishes.join(", "))
+    /// Everything the person allowed live `modules` before, for whoever takes them over.
+    pub(super) fn keeps(&self, modules: &[String]) -> Vec<(String, Vec<String>)> {
+        let allowed = |name: &String, kind| {
+            let live = self.plugins.plugin(name).and_then(|p| p.live());
+            live.is_some_and(|live| live.granted().kinds.contains(&kind))
         };
-        Some(format!(
-            "Its {} may already {all}.",
-            thing(name, &live.place)
-        ))
+        CapabilityKind::ALL
+            .into_iter()
+            .map(|kind| {
+                let those = modules.iter().filter(|name| allowed(name, kind));
+                (wish(kind).to_owned(), those.cloned().collect::<Vec<_>>())
+            })
+            .filter(|(_, those)| !those.is_empty())
+            .collect()
     }
 
     pub(crate) fn permission_answered(&mut self, answered: Answered) {
