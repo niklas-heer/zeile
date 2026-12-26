@@ -373,6 +373,7 @@ impl Controller {
             return Err("The live thread is gone".into());
         };
         if self.agents.can_steer(t) && self.hub.steer_agent_turn(id, with_ask_note(wish)) {
+            self.forgive_live(id);
             self.agents.steering.insert(id.to_owned(), wish.to_owned());
             return Ok(format!("Told {name}"));
         }
@@ -525,7 +526,11 @@ mod tests {
     use super::*;
     use AgentStudioCmd::*;
     #[cfg(unix)]
-    use zeile_protocol::live::{LIVE_PROTOCOL, LiveAnswer, LiveError, LiveRequest};
+    use zeile_core::{KeyInput, LogicalKey};
+    #[cfg(unix)]
+    use zeile_protocol::live::{
+        LIVE_PROTOCOL, LiveAnswer, LiveError, LiveErrorCode, LiveHealth, LivePlace, LiveRequest,
+    };
     #[cfg(unix)]
     use zeile_services::live::{LiveClient, LiveClientError};
     use zeile_ui_rune::EditorHost as _;
@@ -808,6 +813,68 @@ exit "$(cat end-$n)"
         t.c.poll(0.0);
         assert_eq!(bar(&t.c), working);
         t.token();
+        t.end(0);
+        t.settled(ThreadStatus::Done);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_wish_lets_the_agent_ask_again_for_what_was_denied() {
+        const PLAIN: &str = "import editor
+pub fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { state }
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginView() }
+";
+        let put = |source: &str, base| LiveRequest::Put {
+            name: "mark".into(),
+            source: source.into(),
+            base,
+            place: Some(LivePlace::Right),
+            reset: false,
+            dry_run: false,
+            note: String::new(),
+        };
+        let commits = PLAIN.replace(
+            "ev: editor.Event) -> editor.StateEnvelope { state }",
+            "ev: editor.Event) -> editor.StateEnvelope uses [editor.git_commit] {
+    let _ = editor.git_commit(\"x\")
+    state
+}",
+        );
+        let mut t = Turns::new("live-turns-denied");
+        let token = t.token();
+        let mut agent = t.connect(&token).unwrap();
+        t.call(&mut agent, put(PLAIN, None)).unwrap();
+        let waits = |answer: Result<LiveAnswer, LiveError>| match answer.unwrap() {
+            LiveAnswer::Module(m) => matches!(m.health, LiveHealth::NeedsApproval { .. }),
+            other => panic!("{other:?}"),
+        };
+        assert!(waits(t.call(&mut agent, put(&commits, Some(1)))));
+        t.c.close_agent_studio();
+        let ago = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(5))
+            .unwrap();
+        t.c.studio.last_input = Some(ago);
+        t.until("the prompt", |t| {
+            t.c.prompt.as_mut().map(|p| p.opened_at = ago)
+        });
+        t.c.handle_key(KeyInput::new(LogicalKey::Escape));
+        assert!(t.c.capability_prompt().is_none());
+        let denied = |answer: Result<LiveAnswer, LiveError>| {
+            answer.is_err_and(|e| e.code == LiveErrorCode::Denied)
+        };
+        assert!(denied(t.call(&mut agent, put(&commits, Some(1)))));
+        // Coming back in the same turn changes nothing.
+        let mut again = t.connect(&token).unwrap();
+        assert!(denied(t.call(&mut again, put(&commits, Some(1)))));
+
+        t.end(0);
+        t.settled(ThreadStatus::Done);
+        t.c.open_agent_studio();
+        t.send("Commit it after all");
+        let token = t.token();
+        let mut agent = t.connect(&token).unwrap();
+        assert!(waits(t.call(&mut agent, put(&commits, Some(1)))));
         t.end(0);
         t.settled(ThreadStatus::Done);
     }

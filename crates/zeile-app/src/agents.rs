@@ -1857,7 +1857,7 @@ impl Controller {
         self.start_turn(id, prompt, media, false);
     }
 
-    /// `ask` marks a wish from the Ask field.
+    /// Starts a turn with words of the person. `ask` marks a wish from the Ask field.
     fn start_turn(
         &mut self,
         id: String,
@@ -1865,6 +1865,7 @@ impl Controller {
         media: Vec<zeile_services::AgentAttachment>,
         ask: bool,
     ) {
+        self.forgive_live(&id);
         let live = self.agents_live();
         let link = self.connect_agent(&id);
         let binary_override = self

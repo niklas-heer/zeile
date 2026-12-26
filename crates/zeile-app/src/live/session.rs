@@ -401,6 +401,15 @@ impl Controller {
         self.sweep_sessions();
     }
 
+    /// The person asked the agent of `thread` for something, so what they said no to before
+    /// may be sent again. It still asks them.
+    pub(crate) fn forgive_live(&mut self, thread: &str) {
+        let list = &self.live.sessions.list;
+        if let Some(s) = list.iter().find(|s| s.thread.as_deref() == Some(thread)) {
+            self.plugins.forgive_live_session(&s.id);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn has_live_link(&self, thread: &str) -> bool {
         self.live.sessions.links.iter().any(|l| l.thread == thread)
