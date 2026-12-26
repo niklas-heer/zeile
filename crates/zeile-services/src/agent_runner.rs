@@ -235,6 +235,15 @@ impl<'a> TextRedactor<'a> {
 
     /// Returns what may be sent now that `delta` arrived.
     fn push(&mut self, delta: String) -> String {
+        self.take(delta, false)
+    }
+
+    /// Returns what was held back, now that the text is over.
+    fn flush(&mut self) -> String {
+        self.take(String::new(), true)
+    }
+
+    fn take(&mut self, delta: String, last: bool) -> String {
         let text = if self.open.is_empty() {
             delta
         } else {
@@ -244,7 +253,8 @@ impl<'a> TextRedactor<'a> {
         let mut from = 0;
         loop {
             let rest = &text[from..];
-            let open = text.len() - self.start_at_end(rest);
+            let held = if last { 0 } else { self.start_at_end(rest) };
+            let open = text.len() - held;
             let found = self
                 .secrets
                 .iter()
@@ -282,16 +292,6 @@ impl<'a> TextRedactor<'a> {
             })
             .max()
             .unwrap_or(0)
-    }
-
-    /// Returns what was held back, now that the text is over.
-    fn flush(&mut self) -> String {
-        if self.secrets.iter().any(|secret| self.open.contains(secret)) {
-            self.open.clear();
-            self.sent = 0;
-            return "[redacted]".into();
-        }
-        std::mem::take(&mut self.open).split_off(std::mem::take(&mut self.sent))
     }
 }
 
@@ -1353,6 +1353,7 @@ mod tests {
             ("a key-12-longer b", "a [redacted] b"),
             ("a key-12-lost b", "a [redacted]-lost b"),
             ("a key-12", "a [redacted]"),
+            ("a key-12-lo", "a [redacted]-lo"),
             ("key-12key-12", "[redacted][redacted]"),
         ] {
             assert_eq!(joined(&secrets, &[text]), expected);

@@ -127,7 +127,8 @@ pub(super) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) {
         tx.focus(CHOICES[shown.focus], true);
         return;
     }
-    let press = matches!(&ev.key, Key::Enter) || ev.key == Key::Text(" ".into());
+    // Not the space bar, which someone who types on is likely to press.
+    let press = ev.key == Key::Enter;
     let choice = shown.focus;
     if armed && plain_key && press {
         answer(s, choice);
@@ -135,10 +136,8 @@ pub(super) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) {
         answer(s, 0);
     } else {
         // Someone is typing: this is not an answer, and neither is what follows at once.
-        if !press {
-            shown.focus = 0;
-            tx.focus(DENY, true);
-        }
+        shown.focus = 0;
+        tx.focus(DENY, true);
         shown.armed_at = now + ARM_SECS;
         tx.wake_after(std::time::Duration::from_secs_f64(ARM_SECS));
     }

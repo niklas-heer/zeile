@@ -472,11 +472,6 @@ fn each_scope_has_its_own_button() {
     let mut rt = runtime(asking());
     wait(&mut rt, 0.7);
     press(&mut rt, Key::Tab);
-    press(&mut rt, Key::Enter);
-    assert!(
-        live_commands(&rt).is_empty(),
-        "Tab and Enter typed in passing"
-    );
     wait(&mut rt, 0.7);
     press(&mut rt, Key::Enter);
     let granted = LiveCmd::Grant {
@@ -484,14 +479,22 @@ fn each_scope_has_its_own_button() {
         scope: LiveScope::Interface,
     };
     assert_eq!(live_commands(&rt), [granted]);
-    // Typing on takes an aim back.
-    let mut rt = runtime(asking());
-    wait(&mut rt, 0.7);
-    press(&mut rt, Key::Down);
-    press(&mut rt, Key::Text("j".into()));
-    wait(&mut rt, 0.7);
-    press(&mut rt, Key::Enter);
-    assert_eq!(live_commands(&rt), [LiveCmd::Deny { id: 7 }]);
+    // Typing on takes an aim back, also with the keys that press buttons elsewhere.
+    for (typed, pause) in [
+        (Key::Text("j".into()), 0.0),
+        (Key::Text(" ".into()), 0.7),
+        (Key::Enter, 0.0),
+    ] {
+        let mut rt = runtime(asking());
+        wait(&mut rt, 0.7);
+        press(&mut rt, Key::Right);
+        wait(&mut rt, pause);
+        press(&mut rt, typed);
+        assert!(live_commands(&rt).is_empty());
+        wait(&mut rt, 0.7);
+        press(&mut rt, Key::Enter);
+        assert_eq!(live_commands(&rt), [LiveCmd::Deny { id: 7 }]);
+    }
 }
 
 #[test]

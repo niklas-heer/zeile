@@ -1289,12 +1289,19 @@ fn a_permission_is_asked_once_and_never_answered_by_typing() {
     assert!(aimed(&w));
     w.key(KeyInput::char('j'));
     assert!(!aimed(&w));
-    // A key typed in passing neither aims nor fires the one after it.
+    for typed in [KeyInput::char(' '), KeyInput::new(LogicalKey::Enter)] {
+        w.rest();
+        w.key(KeyInput::new(LogicalKey::Tab));
+        if typed == KeyInput::char(' ') {
+            w.rest();
+        }
+        w.key(typed);
+        assert!(!aimed(&w), "{typed:?}");
+    }
     w.rest();
     w.key(KeyInput::new(LogicalKey::Tab));
-    w.key(KeyInput::new(LogicalKey::Enter));
-    w.key(KeyInput::new(LogicalKey::Enter));
     assert!(aimed(&w));
+    w.c.prompt.as_mut().unwrap().opened_at = Instant::now();
     w.c.decide_capabilities("live_mark", true);
     assert!(
         w.c.capability_prompt().is_some(),

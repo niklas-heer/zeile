@@ -2913,10 +2913,11 @@ impl Controller {
                     self.bump();
                     return true;
                 }
-                (LogicalKey::Enter, _) | (_, Some(' ')) => state
-                    .moved_at
-                    .is_none_or(|at| at.elapsed() >= CHOICE_REST)
-                    .then_some(ask.on_yes),
+                (LogicalKey::Enter, _)
+                    if armed && state.moved_at.is_none_or(|at| at.elapsed() >= CHOICE_REST) =>
+                {
+                    Some(ask.on_yes)
+                }
                 (LogicalKey::Escape, _) => Some(false),
                 _ => {
                     ask.on_yes = false;
