@@ -21,7 +21,7 @@ for file in plugins/{agent_studio,buffers,default_config,diagnostics,editing,edi
     crates/zeile-plugin-host/tests/live_editing.rs; do
     stage_file "$file"
 done
-for project in config_form csv_dashboard drawing language_tools modal_layer pulse split_app structural_editing syntax_select table_charts task_board worklog; do
+for project in config_form csv_dashboard drawing function_map language_tools modal_layer pulse split_app structural_editing syntax_select table_charts task_board worklog; do
     for file in README.md zeile-plugin.toml "src/$project.mr"; do
         stage_file "examples/$project/$file"
     done
