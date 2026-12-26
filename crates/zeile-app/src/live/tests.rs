@@ -11,7 +11,7 @@ use zeile_protocol::live::{
     LIVE_PROTOCOL, LiveAnswer, LiveError, LiveErrorCode, LiveHealth, LiveModule, LivePlace,
     LiveRect, LiveRequest, LiveScope, LiveStatus,
 };
-use zeile_protocol::{Action, BarPosition};
+use zeile_protocol::{Action, BarPosition, SettingValue};
 use zeile_services::live::{LiveClient, LiveClientError};
 use zeile_ui_rune::{
     EditorHost as _, LiveChangeState, LiveCmd, LiveModuleLayout, LivePulseTarget, LiveUi, UiCommand,
@@ -680,11 +680,15 @@ fn style_lies_over_the_config_and_never_in_it() {
         let e = w.style(&mut agent, json!({ id: "sh" })).unwrap_err();
         assert_eq!(e.code, LiveErrorCode::NotFound, "{id}");
     }
+    // A size the window would not show is refused with the ones it does.
+    let e = w.style(&mut agent, json!({"font_size": 200})).unwrap_err();
+    assert_eq!(e.code, LiveErrorCode::Invalid);
+    assert!(e.message.contains("10 to 28"), "{}", e.message);
     // One bad value refuses all of them.
     let e = w
         .style(
             &mut agent,
-            json!({"font_size": 30, "theme": "no-such-theme"}),
+            json!({"font_size": 25, "theme": "no-such-theme"}),
         )
         .unwrap_err();
     assert_eq!(e.code, LiveErrorCode::NotFound);
@@ -1680,4 +1684,58 @@ fn a_yes_starts_the_kept_copy_off_the_ui_thread() {
     assert!(w.c.plugins.plugin("live_tally").is_none());
     let config = std::fs::read_to_string(w.dir.join("config/config.mr")).unwrap();
     assert!(config.contains("tally"), "{config}");
+}
+
+#[test]
+fn a_theme_goes_when_its_session_takes_it_back_under_an_open_picker() {
+    let mut w = Window::open("live-theme-picker");
+    let theme = w.c.theme_id.clone();
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    for undo in [false, true] {
+        w.style(&mut agent, json!({"theme": "zeile-light"}))
+            .unwrap();
+        w.c.open_theme_picker();
+        w.frame();
+        assert!(w.c.overlay.is_some());
+        if undo {
+            w.call(&mut agent, LiveRequest::Undo { name: None })
+                .unwrap();
+        } else {
+            w.style(&mut agent, json!({ "theme": null })).unwrap();
+        }
+        w.c.close_overlay();
+        w.frame();
+        assert_eq!(w.c.theme_id, theme, "undone: {undo}");
+    }
+}
+
+#[test]
+fn undo_never_brings_back_what_the_person_changed_since() {
+    let mut w = Window::open("live-style-taken");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let size = |w: &Window| w.c.view_prefs().font_size.round();
+    w.style(&mut agent, json!({"font_size": 20})).unwrap();
+    w.style(&mut agent, json!({"font_size": 22, "zen_width": 900}))
+        .unwrap();
+    assert!(w.c.set_setting("font_size", &SettingValue::Int(17)));
+    w.frame();
+    assert_eq!(w.ui().changes.len(), 1, "one had nothing else in it");
+    w.press(LiveCmd::Undo { to: None });
+    assert_eq!((size(&w), w.ui().changes.len()), (17.0, 0));
+
+    // The same when nothing overrides it at that moment.
+    w.style(&mut agent, json!({"font_size": 20})).unwrap();
+    w.style(&mut agent, json!({ "font_size": null })).unwrap();
+    assert!(w.c.set_setting("font_size", &SettingValue::Int(15)));
+    w.frame();
+    w.press(LiveCmd::Undo { to: None });
+    assert_eq!(size(&w), 15.0);
+
+    // And while everything is paused.
+    w.style(&mut agent, json!({"font_size": 20})).unwrap();
+    w.press(LiveCmd::Pause);
+    assert!(w.c.set_setting("font_size", &SettingValue::Int(16)));
+    w.frame();
+    w.press(LiveCmd::Resume);
+    assert_eq!(size(&w), 16.0);
 }

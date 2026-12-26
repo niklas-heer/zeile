@@ -4,7 +4,7 @@
 //! a key stays out, because a changed command or shortcut would act for the session long
 //! after a glance at the window.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 use zeile_protocol::live::{LiveError, LiveErrorCode};
@@ -139,6 +139,15 @@ pub(super) fn catalog() -> impl Iterator<Item = (&'static str, &'static str, Str
     settings.chain(layout)
 }
 
+/// Refuses a number the window would not show as it is.
+fn within(id: &str, n: i64, min: i64, max: i64) -> Result<(), String> {
+    if (min..=max).contains(&n) {
+        Ok(())
+    } else {
+        Err(format!("`{id}` accepts {min} to {max}, not {n}"))
+    }
+}
+
 /// Sets `id` in `cfg`, or says what it accepts.
 fn apply(cfg: &mut EditorConfig, id: &str, value: &Value) -> Result<(), String> {
     if SETTINGS.contains(&id) {
@@ -149,8 +158,10 @@ fn apply(cfg: &mut EditorConfig, id: &str, value: &Value) -> Result<(), String> 
                 let n = n
                     .as_i64()
                     .ok_or_else(|| format!("`{id}` expects a whole number"))?;
-                let (min, max) = refined_bounds(id).unwrap_or((i64::MIN, i64::MAX));
-                SettingValue::Int(n.clamp(min, max))
+                if let Some((min, max)) = refined_bounds(id) {
+                    within(id, n, min, max)?;
+                }
+                SettingValue::Int(n)
             }
             _ => return Err(format!("`{id}` expects a plain value")),
         };
@@ -175,8 +186,10 @@ fn apply(cfg: &mut EditorConfig, id: &str, value: &Value) -> Result<(), String> 
                 .1;
         }
         (LayoutValue::Size(slot, min, max), Value::Number(n)) => {
-            let n = n.as_i64().unwrap_or_default();
-            let n = n.clamp(i64::from(*min), i64::from(*max));
+            let n = n
+                .as_i64()
+                .ok_or_else(|| format!("`{id}` expects a whole number"))?;
+            within(id, n, i64::from(*min), i64::from(*max))?;
             *slot(layout) = u32::try_from(n).unwrap_or(*min);
         }
         (LayoutValue::Switch(_), _) => return Err(format!("`{id}` expects true or false")),
@@ -210,7 +223,10 @@ pub(super) struct Overlay {
     theme: Option<ThemeOver>,
     /// The person's config generation the overlay was computed from.
     based_on: u64,
-    /// The person's own value of every overridden setting, to notice when they change it.
+    /// The settings overridden now.
+    over: BTreeSet<String>,
+    /// The person's own value of every setting that is overridden or that an undo could
+    /// override again, to notice when they change it.
     own: BTreeMap<String, String>,
 }
 
@@ -230,7 +246,7 @@ impl Controller {
     }
 
     fn overridden(&self, id: &str) -> bool {
-        self.live.style.config.is_some() && self.live.style.own.contains_key(id)
+        self.live.style.over.contains(id)
     }
 
     /// The toolbar and the zen column follow keys the person presses, unless a session
@@ -389,13 +405,20 @@ impl Controller {
     /// Computes what the window shows from the person's config and the sessions' overrides.
     pub(super) fn apply_live_style(&mut self) {
         let style = self.live_style();
-        if style.is_empty() && self.live.style.config.is_none() {
-            return;
-        }
-        let own = style
+        let undoable = self
+            .live
+            .changes
+            .iter()
+            .flat_map(|c| c.before.settings.keys());
+        self.live.style.own = style
             .keys()
+            .chain(undoable)
             .map(|id| (id.clone(), self.own_value(id)))
             .collect();
+        let shown = &self.live.style;
+        if style.is_empty() && shown.config.is_none() && shown.theme.is_none() {
+            return;
+        }
         let mut cfg = self.config.config().clone();
         for (id, value) in &style {
             // Checked when the session sent it.
@@ -403,7 +426,7 @@ impl Controller {
         }
         let theme = style.contains_key("theme").then(|| cfg.theme.clone());
         self.live.style.config = (!style.is_empty()).then(|| Box::new(cfg));
-        self.live.style.own = own;
+        self.live.style.over = style.into_keys().collect();
         self.live.style.based_on = self.config.generation();
         self.live.style.rev += 1;
         self.show_live_theme(theme);
@@ -434,9 +457,10 @@ impl Controller {
     }
 
     /// Follows what the person changed themselves. Their newer choice wins: the session's
-    /// override of that setting is dropped, not hidden, so it cannot come back later.
+    /// override of that setting is dropped, not hidden, so it cannot come back later. An
+    /// undo does not bring it back either.
     pub(super) fn settle_live_style(&mut self) {
-        if self.live.style.config.is_none() && self.live.style.theme.is_none() {
+        if self.live.style.own.is_empty() && self.live.style.theme.is_none() {
             return;
         }
         let taken: Vec<String> = self
@@ -455,6 +479,10 @@ impl Controller {
             for session in &mut self.live.sessions.list {
                 session.style.retain(|id, _| !taken.contains(id));
             }
+            self.live.changes.retain_mut(|c| {
+                c.before.settings.retain(|id, _| !taken.contains(id));
+                !c.module.is_empty() || !c.before.settings.is_empty()
+            });
             self.live.changed();
             self.apply_live_style();
             return;
@@ -547,8 +575,15 @@ mod tests {
             let defaults = EditorConfig::default();
             let candidates: Vec<Value> = if values.starts_with("true") {
                 vec![json!(true), json!(false)]
-            } else if values.contains(" to ") {
-                vec![json!(1), json!(100_000)]
+            } else if let Some((min, rest)) = values.split_once(" to ") {
+                let max = rest.split(' ').next().unwrap();
+                let (min, max): (i64, i64) = (min.parse().unwrap(), max.parse().unwrap());
+                for n in [min - 1, max + 1] {
+                    let e = apply(&mut defaults.clone(), id, &json!(n)).unwrap_err();
+                    assert!(e.contains(&format!("{min} to {max}")), "{e}");
+                }
+                assert!(apply(&mut defaults.clone(), id, &json!(300.5)).is_err());
+                vec![json!(min), json!(max)]
             } else if values.contains("such as") || values.contains("family") {
                 vec![json!("tokyo-night")]
             } else {
