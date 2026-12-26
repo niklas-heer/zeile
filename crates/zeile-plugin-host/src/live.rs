@@ -57,7 +57,9 @@ use crate::bridge::{
     HostDataProvider, HostSnapshot, PluginBrokerPolicy, PolicyViolation, WriteAccess,
 };
 use crate::outline::{clip, outline_view};
-use crate::playground::{EXPORT, compile_expression, first_line, playground_limits};
+use crate::playground::{
+    EXPORT, MAX_PLAYGROUND_EXPRESSION_BYTES, compile_expression, first_line, playground_limits,
+};
 use crate::prepare::{
     Approval, Compiled, JobKind, JobSource, LiveTarget, PrepareError, PrepareJob, Prepared, Ready,
     Start, compiled_shared_modules, live_asks, live_refusal, reported_state, root_source,
@@ -1067,6 +1069,15 @@ impl PluginSupervisor {
         expression: &str,
         snapshot: HostSnapshot,
     ) -> Result<EvalJob, LiveError> {
+        if expression.len() > MAX_PLAYGROUND_EXPRESSION_BYTES {
+            return Err(error(
+                LiveErrorCode::Invalid,
+                format!(
+                    "The expression is {} bytes; it may have {MAX_PLAYGROUND_EXPRESSION_BYTES}.",
+                    expression.len()
+                ),
+            ));
+        }
         let mut job = EvalJob {
             expression: expression.to_owned(),
             source: String::new(),

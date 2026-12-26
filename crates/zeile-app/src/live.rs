@@ -425,6 +425,15 @@ impl Controller {
             self.answer(caller, Err(paused_error()));
             return;
         }
+        let work = matches!(request, LiveRequest::Put { .. } | LiveRequest::Eval { .. });
+        if work && self.live.work.is_full(&session) {
+            let e = LiveError::new(
+                LiveErrorCode::Limit,
+                "Zeile is still busy with earlier requests. Wait a moment and send this again.",
+            );
+            self.answer(caller, Err(e));
+            return;
+        }
         self.live.changed();
         let result = match request {
             LiveRequest::Hello { .. } => return,
@@ -483,7 +492,7 @@ impl Controller {
                 );
                 match job {
                     Ok(job) => {
-                        self.evaluate_for(caller, job);
+                        self.evaluate_for(caller, session, job);
                         return;
                     }
                     Err(e) => Err(e),
@@ -880,10 +889,6 @@ impl Controller {
     fn live_module_gone(&mut self, name: &str) {
         self.live.storage.remove(name);
         self.live.placed.retain(|n| n != name);
-        for kept in self.live.keeping.values_mut() {
-            // The person asked for it: that its agent removed it changes nothing.
-            kept.live.take_if(|live| live == name);
-        }
         if self.live.paused_panel.as_deref() == Some(name) {
             self.live.paused_panel = None;
         }

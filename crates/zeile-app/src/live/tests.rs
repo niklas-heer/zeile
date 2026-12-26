@@ -17,6 +17,7 @@ use zeile_ui_rune::{
     EditorHost as _, LiveChangeState, LiveCmd, LiveModuleLayout, LivePulseTarget, LiveUi, UiCommand,
 };
 
+use super::work::{MAX_CLIENT_JOBS, MAX_SESSION_JOBS};
 use crate::controller::{Controller, ControllerOptions};
 
 /// A panel with a counter. `label` tells versions apart, `step` is what one press adds.
@@ -1528,4 +1529,69 @@ fn undo_puts_the_session_back_under_the_other() {
     assert_eq!(w.c.theme_id, "zeile-light");
     w.call(&mut one, LiveRequest::Undo { name: None }).unwrap();
     assert_eq!(w.c.theme_id, "catppuccin-mocha");
+}
+
+#[test]
+fn a_flood_of_requests_leaves_the_others_their_turn() {
+    let mut w = Window::open("live-flood");
+    w.c.live.work.reload_in_place = false;
+    let file = w.dir.join("config/plugins/mine.mr");
+    std::fs::write(&file, tally("Before", 1)).unwrap();
+    w.c.plugins.load_from_file("mine", &file).unwrap();
+    w.c.plugins.approve_plugin("mine").unwrap();
+    w.c.show_sidebar("mine");
+
+    let eval = || LiveRequest::Eval {
+        expression: "1 + 2".into(),
+        module: None,
+    };
+    let busy = w.c.hold_worker(true);
+    let mut agents = Vec::new();
+    for n in 0..MAX_CLIENT_JOBS / MAX_SESSION_JOBS {
+        let mut agent = w.granted(&format!("Agent {n}"), LiveScope::Interface);
+        for i in 0..MAX_SESSION_JOBS {
+            // New modules count as much as questions do.
+            let request = if i % 2 == 0 {
+                eval()
+            } else {
+                put(
+                    &format!("m{n}_{i}"),
+                    &tally("x", 1),
+                    None,
+                    LivePlace::Surfaces,
+                )
+            };
+            agent.send(request).unwrap();
+        }
+        let e = w.refused(&mut agent, eval());
+        assert_eq!(e.code, LiveErrorCode::Limit);
+        agents.push(agent);
+    }
+    let mut last = w.granted("Last", LiveScope::Interface);
+    assert_eq!(w.refused(&mut last, eval()).code, LiveErrorCode::Limit);
+    assert_eq!(w.c.live.work.awaited(), MAX_CLIENT_JOBS);
+
+    // What the person does goes first, even when the clients never finish.
+    let stuck = w.c.hold_worker(false);
+    std::fs::write(&file, tally("After", 1)).unwrap();
+    w.c.reload_plugins();
+    // Everybody who hangs up makes room at once.
+    let id = agents[1].send(LiveRequest::Status).unwrap();
+    w.wait(&mut agents[1], id).unwrap();
+    agents.truncate(1);
+    w.until("the goodbyes", |w| w.ui().clients.len() == 2);
+    assert_eq!(w.c.live.work.awaited(), MAX_SESSION_JOBS + 1);
+    drop(busy);
+    w.until("the reload", |w| {
+        w.title("mine").as_deref() == Some("After")
+    });
+    drop(stuck);
+    w.until("the clients", |w| w.c.live.work.awaited() == 0);
+    w.call(&mut last, eval()).unwrap();
+
+    let long = LiveRequest::Eval {
+        expression: "1 + ".repeat(10_000) + "1",
+        module: None,
+    };
+    assert_eq!(w.refused(&mut last, long).code, LiveErrorCode::Invalid);
 }

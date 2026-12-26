@@ -6,6 +6,7 @@
 //! written against an old generation is recognised.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,36 +28,81 @@ use crate::plugins::PartStates;
 const MAX_ROUNDS: usize = 8;
 /// Matches the interpreter's need for deep recursion; see `zeile_plugin_host::prepare`.
 const WORKER_STACK: usize = 8 * 1024 * 1024;
+/// Changes and evaluations of all clients together that wait or are under way. Each one
+/// holds its source and a snapshot of the editor. What the person asks for is not counted.
+pub(super) const MAX_CLIENT_JOBS: usize = 32;
+/// The share of one session, so that the others get their turn.
+pub(super) const MAX_SESSION_JOBS: usize = 8;
 
 enum Job {
     Prepare(Box<PrepareJob>),
     Eval(Box<EvalJob>),
+    /// Keeps the worker busy until the other end is dropped.
+    #[cfg(test)]
+    Hold(Receiver<()>),
+}
+
+/// Set once nobody waits for a job any more. It stays counted until the worker has let go
+/// of it.
+type Abandoned = Arc<AtomicBool>;
+
+/// A job on its way to the worker.
+struct Sent {
+    ticket: u64,
+    /// The person waits for it, so it goes before everything clients sent.
+    person: bool,
+    abandoned: Abandoned,
+    job: Job,
 }
 
 enum Done {
     Prepared(Result<Box<Prepared>, Box<PrepareError>>),
     Evaluated(Result<String, LiveError>),
+    /// Nobody waited for it any more when its turn came.
+    Skipped,
     /// The toolchain panicked. It never should, and it must not take the editor along.
     Panicked,
 }
 
 struct Worker {
-    jobs: Sender<(u64, Job)>,
+    jobs: Sender<Sent>,
     done: Receiver<(u64, Done)>,
 }
 
 impl Worker {
     fn start(waker: Arc<Mutex<Option<UiWaker>>>) -> std::io::Result<Self> {
-        let (jobs, next) = channel::<(u64, Job)>();
+        let (jobs, next) = channel::<Sent>();
         let (out, done) = channel();
         std::thread::Builder::new()
             .name("zeile-live".into())
             .stack_size(WORKER_STACK)
             .spawn(move || {
-                while let Ok((ticket, job)) = next.recv() {
+                let mut waiting = VecDeque::new();
+                loop {
+                    waiting.extend(next.try_iter());
+                    let first = waiting.iter().position(|sent: &Sent| sent.person);
+                    let Some(Sent {
+                        ticket,
+                        abandoned,
+                        job,
+                        ..
+                    }) = waiting.remove(first.unwrap_or(0))
+                    else {
+                        match next.recv() {
+                            Ok(sent) => waiting.push_back(sent),
+                            Err(_) => break,
+                        }
+                        continue;
+                    };
                     let work = std::panic::AssertUnwindSafe(|| match job {
+                        _ if abandoned.load(Ordering::Relaxed) => Done::Skipped,
                         Job::Prepare(job) => Done::Prepared(prepare(*job).map(Box::new)),
                         Job::Eval(job) => Done::Evaluated(eval_live(&job)),
+                        #[cfg(test)]
+                        Job::Hold(until) => {
+                            let _ = until.recv();
+                            Done::Skipped
+                        }
                     });
                     let done = std::panic::catch_unwind(work).unwrap_or(Done::Panicked);
                     if out.send((ticket, done)).is_err() {
@@ -102,6 +148,7 @@ struct Running {
     seen: PartStates,
     /// Time this change has cost the UI thread so far.
     ui_time: Duration,
+    abandoned: Abandoned,
 }
 
 /// Files being reloaded together, reported together.
@@ -114,7 +161,8 @@ struct Batch {
 
 /// Whose question an evaluation answers.
 enum Asked {
-    Client(Caller),
+    /// A client of this session.
+    Client(Caller, String),
     Person(String),
 }
 
@@ -124,7 +172,7 @@ pub(crate) struct Work {
     last_ticket: u64,
     waiting: BTreeMap<String, VecDeque<Task>>,
     running: BTreeMap<u64, Running>,
-    evals: BTreeMap<u64, Asked>,
+    evals: BTreeMap<u64, (Asked, Abandoned)>,
     batches: BTreeMap<u64, Batch>,
     /// Finish reloads before returning, for runs without a window to come back to: tests
     /// and headless commands.
@@ -144,11 +192,52 @@ impl Work {
             || self.waiting.values().flatten().any(of_session)
     }
 
-    /// Forget what waits for a client that is gone. What already runs is dropped when it
-    /// is done, because nobody is left to answer.
+    /// Whether `session` has to wait before it sends more.
+    pub(super) fn is_full(&self, session: &str) -> bool {
+        let running = self.running.values().map(|run| &run.task);
+        let puts = running
+            .chain(self.waiting.values().flatten())
+            .filter_map(|task| match task {
+                Task::Put(put) => Some(&put.session),
+                _ => None,
+            });
+        let evals = self.evals.values().filter_map(|(asked, _)| match asked {
+            Asked::Client(_, session) => Some(session),
+            Asked::Person(_) => None,
+        });
+        let (mut all, mut own) = (0, 0);
+        for of in puts.chain(evals) {
+            all += 1;
+            own += usize::from(of == session);
+        }
+        all >= MAX_CLIENT_JOBS || own >= MAX_SESSION_JOBS
+    }
+
+    /// Jobs on the worker that somebody waits for.
+    #[cfg(test)]
+    pub(super) fn awaited(&self) -> usize {
+        let running = self.running.values().map(|run| &run.abandoned);
+        let evals = self.evals.values().map(|(_, abandoned)| abandoned);
+        running
+            .chain(evals)
+            .filter(|abandoned| !abandoned.load(Ordering::Relaxed))
+            .count()
+    }
+
+    /// Forget what a client that is gone asked for. The worker passes over what it has not
+    /// begun, and what it is doing is dropped when it is done: nobody is left to answer.
     pub(super) fn forget_caller(&mut self, gone: impl Fn(&Caller) -> bool) {
+        let of_gone = |task: &Task| matches!(task, Task::Put(put) if gone(&put.caller));
         for tasks in self.waiting.values_mut() {
-            tasks.retain(|task| !matches!(task, Task::Put(put) if gone(&put.caller)));
+            tasks.retain(|task| !of_gone(task));
+        }
+        for run in self.running.values().filter(|run| of_gone(&run.task)) {
+            run.abandoned.store(true, Ordering::Relaxed);
+        }
+        for (asked, abandoned) in self.evals.values() {
+            if matches!(asked, Asked::Client(caller, _) if gone(caller)) {
+                abandoned.store(true, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -158,14 +247,14 @@ fn error(code: LiveErrorCode, message: impl Into<String>) -> LiveError {
 }
 
 impl Controller {
-    fn submit(&mut self, ticket: u64, job: Job) -> Result<(), String> {
+    fn submit(&mut self, sent: Sent) -> Result<(), String> {
         if self.live.work.worker.is_none() {
             let worker = Worker::start(self.waker.clone())
                 .map_err(|e| format!("could not start the live worker: {e}"))?;
             self.live.work.worker = Some(worker);
         }
         let worker = self.live.work.worker.as_ref().ok_or("no live worker")?;
-        worker.jobs.send((ticket, job)).map_err(|_| {
+        worker.jobs.send(sent).map_err(|_| {
             self.live.work.worker = None;
             "the live worker stopped".to_owned()
         })
@@ -335,6 +424,7 @@ impl Controller {
             rounds: 1,
             seen,
             ui_time: begun.elapsed(),
+            abandoned: Abandoned::default(),
         };
         match job {
             Ok(job) => self.run(run, job),
@@ -344,7 +434,13 @@ impl Controller {
 
     fn run(&mut self, run: Running, job: PrepareJob) {
         let ticket = self.live.work.ticket();
-        match self.submit(ticket, Job::Prepare(Box::new(job))) {
+        let sent = Sent {
+            ticket,
+            person: !matches!(run.task, Task::Put(_)),
+            abandoned: run.abandoned.clone(),
+            job: Job::Prepare(Box::new(job)),
+        };
+        match self.submit(sent) {
             Ok(()) => {
                 self.live.work.running.insert(ticket, run);
             }
@@ -352,8 +448,8 @@ impl Controller {
         }
     }
 
-    pub(super) fn evaluate_for(&mut self, caller: Caller, job: EvalJob) {
-        self.evaluate(Asked::Client(caller), job);
+    pub(super) fn evaluate_for(&mut self, caller: Caller, session: String, job: EvalJob) {
+        self.evaluate(Asked::Client(caller, session), job);
     }
 
     pub(super) fn evaluate_for_person(&mut self, expression: String, job: EvalJob) {
@@ -362,9 +458,16 @@ impl Controller {
 
     fn evaluate(&mut self, asked: Asked, job: EvalJob) {
         let ticket = self.live.work.ticket();
-        match self.submit(ticket, Job::Eval(Box::new(job))) {
+        let abandoned = Abandoned::default();
+        let sent = Sent {
+            ticket,
+            person: matches!(asked, Asked::Person(_)),
+            abandoned: abandoned.clone(),
+            job: Job::Eval(Box::new(job)),
+        };
+        match self.submit(sent) {
             Ok(()) => {
-                self.live.work.evals.insert(ticket, asked);
+                self.live.work.evals.insert(ticket, (asked, abandoned));
             }
             Err(e) => self.evaluated(asked, Err(error(LiveErrorCode::Runtime, e))),
         }
@@ -372,7 +475,7 @@ impl Controller {
 
     fn evaluated(&mut self, asked: Asked, result: Result<String, LiveError>) {
         match asked {
-            Asked::Client(caller) => {
+            Asked::Client(caller, _) => {
                 self.answer(caller, result.map(|text| LiveAnswer::Text { text }));
             }
             Asked::Person(expression) => {
@@ -396,9 +499,10 @@ impl Controller {
     }
 
     fn finish(&mut self, ticket: u64, done: Done) {
-        if let Some(asked) = self.live.work.evals.remove(&ticket) {
+        if let Some((asked, _)) = self.live.work.evals.remove(&ticket) {
             let result = match done {
                 Done::Evaluated(result) => result,
+                Done::Skipped => return,
                 _ => Err(error(LiveErrorCode::Runtime, "The evaluation stopped.")),
             };
             self.evaluated(asked, result);
@@ -409,6 +513,7 @@ impl Controller {
         };
         let name = run.name.clone();
         match done {
+            Done::Skipped => {}
             Done::Prepared(Ok(prepared)) => self.commit(run, *prepared),
             Done::Prepared(Err(e)) => {
                 let e = self.plugins.prepare_failed(e);
@@ -559,6 +664,21 @@ impl Controller {
         }
     }
 
+    /// Keeps the worker busy until the sender it returns is dropped.
+    #[cfg(test)]
+    pub(super) fn hold_worker(&mut self, person: bool) -> Sender<()> {
+        let (release, until) = channel();
+        let ticket = self.live.work.ticket();
+        self.submit(Sent {
+            ticket,
+            person,
+            abandoned: Abandoned::default(),
+            job: Job::Hold(until),
+        })
+        .unwrap();
+        release
+    }
+
     /// The person's own expression, against what an interface session may read.
     pub(super) fn evaluate_line(&mut self, expression: String) {
         let (snapshot, _) = self.live_snapshot("", &expression, &BTreeSet::new());
@@ -581,4 +701,26 @@ impl Controller {
 pub(super) fn bare(name: &str) -> &str {
     name.strip_prefix(zeile_protocol::live::LIVE_PREFIX)
         .unwrap_or(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_worker_passes_over_what_nobody_waits_for() {
+        let worker = Worker::start(Arc::default()).unwrap();
+        let (_never, until) = channel();
+        worker
+            .jobs
+            .send(Sent {
+                ticket: 1,
+                person: false,
+                abandoned: Arc::new(AtomicBool::new(true)),
+                job: Job::Hold(until),
+            })
+            .unwrap();
+        let (ticket, done) = worker.done.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(ticket == 1 && matches!(done, Done::Skipped));
+    }
 }
