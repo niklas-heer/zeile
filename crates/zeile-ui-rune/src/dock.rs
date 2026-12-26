@@ -10,6 +10,7 @@ use std::cell::Cell;
 
 use rune::{Cursor, Drag, El, Key, KeyEvent, Phase, Transition, Tx, col, el, row};
 use zeile_core::CommandId;
+use zeile_protocol::live::LIVE_PREFIX;
 use zeile_protocol::{
     EditorLayout, MAX_SIDEBAR_HEIGHT, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_HEIGHT, MIN_SIDEBAR_WIDTH,
     SidebarSide,
@@ -312,11 +313,24 @@ pub(crate) fn sync_windows(s: &mut UiState, refresh: bool) -> bool {
 
 /// The panel in each slot. A panel stays in its slot while others come and go, so a live
 /// panel never takes the size or the place of one that was there. New ones fill free slots
-/// by name.
+/// by name. A live change of a plugin takes over its slot, and gives it back.
 pub(crate) fn slots(s: &UiState, layout: &EditorLayout) -> [Option<(String, SidebarSide)>; 4] {
+    let docked = |name: &str| {
+        s.extra_docks
+            .iter()
+            .any(|dock| dock.identity.as_ref().is_some_and(|(n, _)| n == name))
+    };
     let mut out = s.extra_docks.each_ref().map(|dock| {
         let (name, _) = dock.identity.as_ref()?;
-        layout.panels.get(name).map(|&side| (name.clone(), side))
+        if let Some(&side) = layout.panels.get(name) {
+            return Some((name.clone(), side));
+        }
+        let other = match name.strip_prefix(LIVE_PREFIX) {
+            Some(plugin) => plugin.to_owned(),
+            None => format!("{LIVE_PREFIX}{name}"),
+        };
+        let &side = layout.panels.get(&other).filter(|_| !docked(&other))?;
+        Some((other, side))
     });
     for (name, &side) in &layout.panels {
         if !out.iter().flatten().any(|(n, _)| n == name)
@@ -331,7 +345,17 @@ pub(crate) fn slots(s: &UiState, layout: &EditorLayout) -> [Option<(String, Side
 pub(crate) fn sync_docks(s: &mut UiState) {
     let slots = slots(s, &s.host.chrome().layout);
     for (dock, next) in s.extra_docks.iter_mut().zip(slots) {
-        if next != dock.identity {
+        if next == dock.identity {
+            continue;
+        }
+        let plugin = |of: &Option<(String, SidebarSide)>| {
+            let (name, side) = of.as_ref()?;
+            let name = name.strip_prefix(LIVE_PREFIX).unwrap_or(name);
+            Some((name.to_owned(), *side))
+        };
+        if next.is_some() && plugin(&next) == plugin(&dock.identity) {
+            dock.identity = next;
+        } else {
             *dock = DockState {
                 identity: next,
                 ..Default::default()

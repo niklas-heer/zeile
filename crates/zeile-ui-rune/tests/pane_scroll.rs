@@ -418,6 +418,12 @@ fn a_dock_that_comes_and_goes_leaves_the_text_and_the_other_docks_alone() {
     assert!(rect(&rt, "dock-1-sidebar").is_none());
     assert_eq!(rect(&rt, "dock-0-sidebar").unwrap(), logs);
     assert!((offset(&rt) - before).abs() < 0.5);
+
+    // A live change of it takes its place and its size, and gives them back.
+    for name in ["live_logs", "logs"] {
+        docks(&mut rt, &[(name, SidebarSide::Left)]);
+        assert_eq!(rect(&rt, "dock-0-sidebar").unwrap(), logs, "{name}");
+    }
 }
 
 fn keys(ws: &mut Workspace, keys: &str) {
