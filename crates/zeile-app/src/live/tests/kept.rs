@@ -420,6 +420,113 @@ impl Window {
 }
 
 #[test]
+fn an_update_from_disk_that_takes_the_place_of_the_offer_costs_nothing() {
+    for paused in [false, true] {
+        let (mut w, mut agent) = kept("live-kept-displaced", "tally", &tally("Kept", 1));
+        w.change_kept(&mut agent, "tally", &tally("Next", 1));
+        w.press(LiveCmd::Keep { module: None });
+        w.until("the prompt", |w| w.c.capability_prompt().is_some());
+        if paused {
+            // The installed one runs meanwhile, so an approval of it finds it running.
+            w.press(LiveCmd::Pause);
+        }
+        let mine = acting(
+            "editor.terminal_snapshot_json",
+            "let _ = editor.terminal_snapshot_json()",
+        );
+        std::fs::write(w.file("tally"), &mine).unwrap();
+        w.c.reload_plugins();
+        w.until("the usual prompt", |w| {
+            w.c.capability_prompt().is_some_and(|p| p.ask.is_none())
+        });
+        w.rest();
+        w.c.decide_capabilities("tally", true);
+        w.until("the update", |w| {
+            w.c.plugins.pending_approval("tally").is_none() && !w.c.live.work.approving("tally")
+        });
+        w.frame();
+        assert_eq!(w.on_disk("tally"), mine);
+        let installed = w.c.plugins.plugin("tally").expect("it is still there");
+        assert_eq!(
+            installed
+                .module
+                .as_ref()
+                .unwrap()
+                .sources
+                .get_by_name("main")
+                .unwrap()
+                .text,
+            mine
+        );
+        assert!(w.c.plugins.plugin("live_tally").is_some(), "nobody kept it");
+        assert!(!w.status_text().contains("Kept"), "{}", w.status_text());
+        assert!(w.told().contains("Could not keep tally"), "{}", w.told());
+    }
+}
+
+#[test]
+fn reading_the_same_file_again_leaves_the_question_open() {
+    let (mut w, mut agent) = kept("live-kept-same", "tally", &tally("Kept", 1));
+    let next = tally("Next", 1);
+    w.change_kept(&mut agent, "tally", &next);
+    w.press(LiveCmd::Keep { module: None });
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    w.c.reload_plugins();
+    w.approve("tally");
+    assert_eq!(w.on_disk("tally"), next);
+}
+
+#[test]
+fn nothing_is_in_the_plugins_folder_before_the_yes() {
+    let mut w = Window::open("live-keep-staged");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let source = tally("Keeper", 1);
+    w.module(&mut agent, put("tally", &source, None, LivePlace::Right));
+    w.press(LiveCmd::Keep { module: None });
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    assert!(!w.file("tally").exists());
+    // A file that appears there belongs to somebody else, whatever the answer is.
+    std::fs::write(w.file("tally"), "mine").unwrap();
+    w.rest();
+    w.key(KeyInput::new(LogicalKey::Escape));
+    assert_eq!(w.on_disk("tally"), "mine");
+    std::fs::remove_file(w.file("tally")).unwrap();
+
+    w.press(LiveCmd::Keep { module: None });
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    std::fs::write(w.file("tally"), "mine").unwrap();
+    w.say_yes();
+    w.frame();
+    assert_eq!(w.on_disk("tally"), "mine");
+    assert!(w.docked("live_tally") && w.c.plugins.plugin("tally").is_none());
+    assert!(w.c.plugins.lockfile().get("tally").is_none());
+    assert!(w.told().contains("Could not keep tally"), "{}", w.told());
+
+    // The next one gets a free name, and its file and its approval come together.
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("tally_2");
+    assert_eq!(w.on_disk("tally_2"), source);
+    // Its own file is the one that is watched from now on.
+    std::fs::write(w.file("tally_2"), tally("Mine", 1)).unwrap();
+    w.c.reload_plugins();
+    w.until("the reload", |w| {
+        w.title("tally_2").as_deref() == Some("Mine")
+    });
+}
+
+#[test]
+fn closing_the_window_before_the_answer_leaves_no_file() {
+    let mut w = Window::open("live-keep-quit");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let source = tally("Keeper", 1);
+    w.module(&mut agent, put("tally", &source, None, LivePlace::Right));
+    w.press(LiveCmd::Keep { module: None });
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    w.c.shutdown_now();
+    assert!(!w.file("tally").exists());
+}
+
+#[test]
 fn what_a_change_saves_stays_in_its_project() {
     let (mut w, mut agent) = kept("live-kept-projects", "memo", MEMO);
     w.click("memo", "in-a");
@@ -465,6 +572,25 @@ fn what_the_installed_version_saved_meanwhile_stays() {
     w.approve("memo");
     assert_eq!(w.saved("memo").as_deref(), Some("fourth"));
     assert!(w.told().contains("saved something else"), "{}", w.told());
+}
+
+#[test]
+fn a_change_installed_under_another_name_takes_all_it_knows_along() {
+    let (mut w, mut agent) = kept("live-kept-second", "memo", MEMO);
+    w.click("memo", "first");
+    w.change_kept(&mut agent, "memo", &MEMO.replace("\"Go\"", "\"One\""));
+    let mine = MEMO.replace("\"Go\"", "\"Mine\"");
+    std::fs::write(w.file("memo"), &mine).unwrap();
+    w.c.reload_plugins();
+    // The person sees what they wrote, next to the change.
+    w.until("the reload", |w| w.docked("memo") && w.docked("live_memo"));
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("memo_2");
+    assert_eq!(w.saved("memo_2").as_deref(), Some("first"));
+    assert_eq!(
+        (w.saved("memo").as_deref(), w.on_disk("memo")),
+        (Some("first"), mine)
+    );
 }
 
 #[test]

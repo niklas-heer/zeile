@@ -8,7 +8,7 @@
 //! version, as long as nobody changed the file since.
 
 use std::fs;
-use std::io::Write as _;
+use std::io::{ErrorKind, Write as _};
 
 use zeile_core::Severity;
 use zeile_plugin_host::{ApprovalRequest, PluginStatus, PluginVersion, source_sha256};
@@ -83,8 +83,8 @@ impl Controller {
         }
     }
 
-    /// Writes the running version of `live` next to the person's other plugins and loads
-    /// it from there.
+    /// Offers the running version of `live` to the plugin it stands in for, or loads it as a
+    /// plugin of its own. Nothing is written before the person says yes.
     fn install_live(&mut self, live: &str) -> Result<(), String> {
         let running = self.plugins.plugin(live).filter(|p| p.live().is_some());
         let (version, source) = running
@@ -114,31 +114,11 @@ impl Controller {
             self.next_prompt();
             return Ok(());
         }
-        let dir = self
-            .opts
-            .plugin_dir
-            .clone()
-            .ok_or("This window has no plugins directory.")?;
-        let name = self.free_plugin_name(bare(live))?;
-        let path = dir.join(format!("{name}.mr"));
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let mut file =
-            fs::File::create_new(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if let Err(e) = file
-            .write_all(keeping.source.as_bytes())
-            .and_then(|()| file.sync_all())
-        {
-            let _ = fs::remove_file(&path);
-            return Err(e.to_string());
+        if self.opts.plugin_dir.is_none() {
+            return Err("This window has no plugins directory.".into());
         }
-        drop(file);
-        let job = match self.plugins.load_job(&name, &path) {
-            Ok(job) => job,
-            Err(e) => {
-                let _ = fs::remove_file(&path);
-                return Err(e);
-            }
-        };
+        let name = self.free_plugin_name(bare(live))?;
+        let job = self.plugins.load_text_job(&name, keeping.source.clone())?;
         self.live.keeping.insert(name.clone(), keeping);
         self.queue_load(&name, job);
         if let Some(over) = over {
@@ -240,31 +220,86 @@ impl Controller {
         };
         if keeping.replaces {
             self.plugins.withdraw_offer(name);
-        } else {
-            self.remove_kept_file(name);
+        } else if self.is_staged(name) {
             self.plugins.unload(name);
         }
         self.toast("warning", format!("Could not keep {name}"), why);
     }
 
-    /// Removes the file [`Self::install_live`] wrote.
-    fn remove_kept_file(&self, name: &str) {
-        if let Some(dir) = &self.opts.plugin_dir {
-            let _ = fs::remove_file(dir.join(format!("{name}.mr")));
+    /// Writes the file of the kept copy `name`, which runs by now. A file that is there
+    /// already belongs to somebody else.
+    fn write_kept_file(&mut self, name: &str, source: &str) -> Result<(), String> {
+        let dir = self.opts.plugin_dir.clone();
+        let dir = dir.ok_or("This window has no plugins directory.")?;
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("{name}.mr"));
+        let mut file = match fs::File::create_new(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                return Err(
+                    "There is a file with that name by now. Keep it again to install it \
+                            under another name."
+                        .into(),
+                );
+            }
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let written = file.write_all(source.as_bytes());
+        if let Err(e) = written.and_then(|()| file.sync_all()) {
+            drop(file);
+            // Half of the text is no use, unless it is not ours any more.
+            if fs::read(&path).is_ok_and(|text| source.as_bytes().starts_with(&text)) {
+                let _ = fs::remove_file(&path);
+            }
+            return Err(e.to_string());
         }
+        self.plugins.set_source_path(name, &path);
+        self.remember_mtime(&path);
+        Ok(())
     }
 
-    /// The person answered the prompt for `name`. Finishes keeping it, or forgets the copy.
-    pub(crate) fn kept_decided(&mut self, name: &str) {
-        if !self.live.keeping.contains_key(name) {
+    /// Forgets that `name` was to be kept once something else took the place of what the
+    /// person was asked about, such as another version of its file.
+    pub(super) fn drop_lost_keep(&mut self, name: &str) {
+        let Some(keeping) = self.live.keeping.get(name) else {
+            return;
+        };
+        let lost = if keeping.replaces {
+            !self.plugins.has_offer(name)
+        } else {
+            !self.is_staged(name)
+        };
+        if !lost {
             return;
         }
-        if self.plugins.plugin(name).is_some_and(|p| p.is_runnable()) {
+        self.live.keeping.remove(name);
+        self.prompt.take_if(|p| p.ui.plugin == name);
+        let why = "Its file was changed meanwhile, so it stays. The live version was not kept. \
+                   Keep it again to install it under another name.";
+        self.toast("warning", format!("Could not keep {name}"), why);
+        self.next_prompt();
+    }
+
+    /// Whether plugin `name` is a copy that has no file yet.
+    fn is_staged(&self, name: &str) -> bool {
+        let plugin = self.plugins.plugin(name);
+        plugin.is_some_and(|p| p.live().is_none() && !p.builtin && p.source_path.is_none())
+    }
+
+    /// The person answered the usual prompt for `name`. Finishes keeping a new copy, or
+    /// forgets it. A plugin that has a file is never touched here.
+    pub(crate) fn kept_decided(&mut self, name: &str) {
+        let keeping = self.live.keeping.get(name);
+        if keeping.is_none_or(|keeping| keeping.replaces) {
+            return;
+        }
+        if !self.is_staged(name) {
+            self.live.keeping.remove(name);
+        } else if self.plugins.plugin(name).is_some_and(|p| p.is_runnable()) {
             self.finish_keep(name);
         } else {
             self.live.keeping.remove(name);
             self.plugins.unload(name);
-            self.remove_kept_file(name);
         }
     }
 
@@ -327,6 +362,13 @@ impl Controller {
         else {
             return;
         };
+        if !replaces && let Err(e) = self.write_kept_file(name, &source) {
+            self.plugins.unload(name);
+            self.plugins.lockfile_mut().revoke(name);
+            self.save_lockfile();
+            self.toast("warning", format!("Could not keep {name}"), &e);
+            return;
+        }
         let closed = self.is_closed(&live);
         self.plugins.lockfile_mut().mark_kept(name, &source);
         self.save_lockfile();

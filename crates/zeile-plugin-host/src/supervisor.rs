@@ -774,6 +774,28 @@ impl PluginSupervisor {
     /// [`Self::load_from_file`] without reading or compiling here: the plugin is listed as
     /// not loaded, and the job loads it on a worker. Commit it with [`Self::commit_reload`].
     pub fn load_job(&mut self, name: &str, path: &Path) -> Result<PrepareJob, String> {
+        self.add_job(name, Some(path), JobSource::File(path.to_owned()))
+    }
+
+    /// [`Self::load_job`] for a plugin that has no file yet. Once it runs and its file is
+    /// written, [`Self::set_source_path`] says where.
+    pub fn load_text_job(&mut self, name: &str, source: String) -> Result<PrepareJob, String> {
+        self.add_job(name, None, JobSource::Text(source))
+    }
+
+    /// Where the text of `name` is from now on, for [`Self::reload_plugin`].
+    pub fn set_source_path(&mut self, name: &str, path: &Path) {
+        if let Some(plugin) = self.plugins.get_mut(name) {
+            plugin.source_path = Some(path.to_owned());
+        }
+    }
+
+    fn add_job(
+        &mut self,
+        name: &str,
+        path: Option<&Path>,
+        source: JobSource,
+    ) -> Result<PrepareJob, String> {
         if !is_valid_plugin_name(name) {
             return Err(format!("invalid plugin name `{name}`"));
         }
@@ -785,10 +807,10 @@ impl PluginSupervisor {
             name,
             PluginOrigin::Installed,
             false,
-            Some(path.to_owned()),
+            path.map(Path::to_owned),
             instance,
         );
-        let job = self.file_job(&plugin)?;
+        let job = self.installed_job(name, false, source, Some(&plugin));
         self.plugins.insert(name.to_owned(), plugin);
         Ok(job)
     }
@@ -831,9 +853,10 @@ impl PluginSupervisor {
             name: name.to_owned(),
             kind: JobKind::Installed {
                 builtin,
-                // With an update waiting, going back to the running source must drop it.
+                // With an update waiting, going back to the running source must drop it. What
+                // the person keeps did not come from the file.
                 settled: serving
-                    .filter(|p| p.pending.is_none())
+                    .filter(|p| p.pending.as_ref().is_none_or(|w| w.offer.is_some()))
                     .map(|p| {
                         std::iter::once(&p.sha256)
                             .chain(&p.denied_sha256)

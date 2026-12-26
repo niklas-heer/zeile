@@ -760,6 +760,7 @@ impl Controller {
         let rested = self.plugins.rests(&name);
         match self.plugins.commit_reload(prepared) {
             Ok(ReloadCommit::Done(outcome)) => {
+                self.drop_lost_keep(&name);
                 if rested {
                     // Nothing stands in for the text the person wrote themselves.
                     self.arrange_live_modules();
