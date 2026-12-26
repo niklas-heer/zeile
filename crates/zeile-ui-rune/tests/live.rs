@@ -1813,6 +1813,32 @@ fn down_keeps_a_wish_that_was_changed_after_up() {
 }
 
 #[test]
+fn stop_is_there_for_an_agent_while_someone_else_did_something() {
+    let mut live = connected(1);
+    live.clients.push(LiveClientView {
+        session: "s2".into(),
+        name: "Codex".into(),
+        activity: "is working on “A timer”".into(),
+        working: true,
+        can_stop: true,
+    });
+    let mut rt = runtime(live);
+    // The words of the button say who, because the bar names the other one.
+    let stop = el(&rt, "live-bar-stop");
+    assert_eq!(stop.label.as_deref(), Some("Stop Codex"));
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Stop Codex"))
+    );
+    click(&mut rt, "live-bar-stop");
+    let stop = LiveCmd::Stop {
+        session: "s2".into(),
+    };
+    assert_eq!(live_commands(&rt), [stop]);
+}
+
+#[test]
 fn an_answer_stays_clear_of_the_field_in_a_narrow_window() {
     let live = LiveUi {
         news: Some(news("A timer is there.")),

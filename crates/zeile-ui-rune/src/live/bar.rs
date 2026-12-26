@@ -246,14 +246,17 @@ fn is_look(c: &LiveChangeView) -> bool {
     c.module.is_empty() && c.state == LiveChangeState::Applied
 }
 
-/// Stops the agent named in the status, right beside what it does.
+/// Stops an agent, right beside the status. Says whom, unless the status just named them.
 fn stop_button(t: &Theme, live: &LiveUi, fit: &Fit) -> Option<El> {
-    let c = live
-        .clients
-        .first()
-        .filter(|c| c.can_stop && !live.paused)?;
+    let i = live.clients.iter().position(|c| c.can_stop)?;
+    let c = &live.clients[i];
     let session = c.session.clone();
     let name = plain(&c.name, 24);
+    let shown = if i == 0 && !live.paused {
+        "Stop".to_owned()
+    } else {
+        format!("Stop {}", plain(&c.name, 14))
+    };
     Some(motion::quick(
         pressable(row().key("live-bar-stop"), t)
             .h(24.0)
@@ -273,7 +276,7 @@ fn stop_button(t: &Theme, live: &LiveUi, fit: &Fit) -> Option<El> {
             })
             .child(icon(&STOP, 10.0).color(t.error).shrink_by(0.0))
             .children(fit.words.then(|| {
-                text("Stop")
+                text(shown)
                     .font(TextStyle::new(11.0, 650.0))
                     .color(t.text)
                     .nowrap()
