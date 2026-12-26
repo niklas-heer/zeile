@@ -190,6 +190,8 @@ impl Question {
 /// What an agent said when it was done.
 struct News {
     view: LiveNews,
+    /// The changes it is about.
+    about: Vec<u64>,
     since: Instant,
     /// When the person typed again, and so may have seen it.
     met: Option<Instant>,
@@ -490,7 +492,9 @@ impl Controller {
         let session = self.live.sessions.of_thread(thread).map(|s| s.id.clone());
         let changes = self.live.changes.iter().rev();
         let made = |c: &&Change| c.id > mark && !c.yours && session.as_ref() == Some(&c.session);
+        let mut about = Vec::new();
         for c in changes.filter(made) {
+            about.push(c.id);
             if !c.module.is_empty() && !view.modules.contains(&c.module) {
                 view.modules.push(c.module.clone());
             }
@@ -504,6 +508,7 @@ impl Controller {
         thread.clone_into(&mut view.thread);
         self.live.news = Some(News {
             view,
+            about,
             since: Instant::now(),
             met: None,
         });
@@ -518,6 +523,24 @@ impl Controller {
     fn drop_news(&mut self) {
         if self.live.news.take().is_some() {
             self.live.changed();
+        }
+    }
+
+    /// Change `id` was taken back, so what its agent said about it is no longer true.
+    fn drop_news_of(&mut self, id: u64) {
+        let news = self.live.news.as_ref();
+        if news.is_some_and(|n| n.about.contains(&id)) {
+            self.drop_news();
+        }
+    }
+
+    /// Module `name` is gone, and with it every change of it.
+    fn forget_changes(&mut self, name: &str) {
+        let changes = std::mem::take(&mut self.live.changes).into_iter();
+        let (gone, left): (Vec<_>, _) = changes.partition(|c| c.module == name);
+        self.live.changes = left;
+        for change in gone {
+            self.drop_news_of(change.id);
         }
     }
 
@@ -772,7 +795,7 @@ impl Controller {
                 let own = self.own_module(&session, &name);
                 own.and_then(|name| self.plugins.remove_live(Some(&session), &name))
                     .map(|name| {
-                        self.live.changes.retain(|c| c.module != name);
+                        self.forget_changes(&name);
                         self.live_module_gone(&name);
                         self.arrange_live_modules();
                         self.live
@@ -1319,11 +1342,13 @@ impl Controller {
             } = rollback;
             let mut client = String::new();
             let mut session = String::new();
+            let mut taken_back = None;
             for change in self.live.changes.iter_mut().filter(|c| c.module == name) {
                 if change.generation == failed {
                     change.state = LiveChangeState::RolledBack(reason.clone());
                     client.clone_from(&change.client);
                     session.clone_from(&change.session);
+                    taken_back = Some(change.id);
                 } else if Some(change.generation) == restored {
                     change.generation = generation;
                 }
@@ -1351,6 +1376,8 @@ impl Controller {
                     text: format!("Could not start {}. {detail}", bare(&name)),
                     failed: true,
                 });
+            } else if let Some(id) = taken_back {
+                self.drop_news_of(id);
             }
             self.forget_activity(&name);
             if let Some(from) = restored {
@@ -1408,8 +1435,9 @@ impl Controller {
     /// Takes back change `i`, the latest of its module.
     fn undo_change(&mut self, i: usize, session: Option<&str>) -> Result<(), LiveError> {
         let change = &self.live.changes[i];
-        let (name, client) = (change.module.clone(), change.client.clone());
+        let (id, name, client) = (change.id, change.module.clone(), change.client.clone());
         if name.is_empty() {
+            self.drop_news_of(id);
             let change = self.live.changes.remove(i);
             if let Some(session) = self.live.sessions.get_mut(&change.session)
                 && session.activity == CHANGED_LOOK
@@ -1427,6 +1455,7 @@ impl Controller {
         let before = self.place_of(&name);
         let undone = self.plugins.undo_live(session, Some(&name))?;
         self.live.changes.remove(i);
+        self.drop_news_of(id);
         self.forget_activity(&name);
         self.retire_prompt_of(&name);
         match undone {
@@ -1451,7 +1480,7 @@ impl Controller {
                 self.live.pulse(LivePulseTarget::Module(name), client);
             }
             LiveUndo::Removed { .. } => {
-                self.live.changes.retain(|c| c.module != name);
+                self.forget_changes(&name);
                 self.live_module_gone(&name);
             }
         }
@@ -1471,7 +1500,7 @@ impl Controller {
             .plugin(name)
             .is_some_and(|p| p.live().is_some() && p.module.is_none() && !p.has_pending_reload());
         if down && self.plugins.remove_live(None, name).is_ok() {
-            self.live.changes.retain(|c| c.module != name);
+            self.forget_changes(name);
             self.live_module_gone(name);
             self.arrange_live_modules();
             self.sweep_sessions();
