@@ -2,8 +2,8 @@
 //!
 //! `cargo run -p zeile-ui-rune --example live_ui -- SCENE [light] [RUNE FLAGS...]`, for
 //! example `... -- card light --snap card.png --size 1280x800 --scale 2 --settle`. Scenes:
-//! `bar`, `idle`, `card`, `paused`, `ask`, `eval`, `grant`, `waiting`, `approve`, `keep`,
-//! `replace`, `pulse`, `follow`, `edit`, `conflict`, `quit`, `first`, `nobody`, `working`,
+//! `bar`, `idle`, `card`, `paused`, `ask`, `eval`, `grant`, `waiting`, `approve`,
+//! `answering`, `keep`, `replace`, `pulse`, `follow`, `edit`, `conflict`, `quit`, `first`, `nobody`, `working`,
 //! `news`, `question`, `failed`, `start`, `permission`, `stopped`.
 
 use std::path::PathBuf;
@@ -13,10 +13,10 @@ use zeile_display::{BufferDecorations, DisplayFace};
 use zeile_protocol::live::LIVE_PREFIX;
 use zeile_protocol::{Action, Face, NodeKind, UiDocument, UiNode, UiToast};
 use zeile_ui_rune::{
-    AgentFollowBanner, CapabilityAsk, CapabilityPrompt, ConflictBanner, LaunchSpec,
-    LiveChangeState, LiveChangeView, LiveClientView, LiveEvalView, LiveGrantPrompt, LiveNews,
-    LivePermission, LivePulse, LivePulseTarget, LiveUi, QuitConfirm, SidebarPanel, SimpleHost,
-    StartPage, SurfaceItem, ThemePalette,
+    AgentFollowBanner, CapabilityAsk, CapabilityPrompt, ConflictBanner, LaunchSpec, LiveAgent,
+    LiveChangeState, LiveChangeView, LiveClientView, LiveEvalView, LiveGrantPrompt, LiveNeed,
+    LiveNews, LivePermission, LivePulse, LivePulseTarget, LiveUi, QuitConfirm, SidebarPanel,
+    SimpleHost, StartPage, SurfaceItem, ThemePalette,
 };
 
 const SOURCE: &str = r#"//! Session bookkeeping for the focus timer.
@@ -218,6 +218,13 @@ fn stage(host: &mut SimpleHost, scene: &str) {
             ),
         ],
         ask_to: Some("Claude".to_owned()),
+        ask_agents: ["Claude", "Codex", "Pi"]
+            .map(|name| LiveAgent {
+                id: name.to_lowercase(),
+                name: name.to_owned(),
+                next: name == "Claude",
+            })
+            .to_vec(),
         ..LiveUi::default()
     };
     match scene {
@@ -236,6 +243,7 @@ fn stage(host: &mut SimpleHost, scene: &str) {
             live.changes.clear();
             if scene == "nobody" {
                 live.ask_to = None;
+                live.ask_agents.clear();
                 live.ask_refusal = Some(
                     "Install Claude Code, Codex or Pi, and Zeile can ask it for changes".into(),
                 );
@@ -307,13 +315,17 @@ fn stage(host: &mut SimpleHost, scene: &str) {
         "permission" => {
             live.changes[3].state = LiveChangeState::Waiting;
             live.permission = Some(LivePermission {
+                module: format!("{LIVE_PREFIX}timer"),
                 client: "Claude Code".to_owned(),
             });
             live.news = Some(LiveNews {
                 id: 1,
                 thread: "t1".to_owned(),
                 client: "Claude Code".to_owned(),
-                needs: Some("Claude Code wants its timer panel to change your text".to_owned()),
+                needs: Some(LiveNeed {
+                    module: format!("{LIVE_PREFIX}timer"),
+                    question: "Claude Code wants its timer panel to change your text".to_owned(),
+                }),
                 modules: vec![format!("{LIVE_PREFIX}timer")],
                 ..LiveNews::default()
             });
@@ -347,7 +359,7 @@ fn stage(host: &mut SimpleHost, scene: &str) {
                 continues: vec![format!("{LIVE_PREFIX}timer")],
             });
         }
-        "approve" => host.set_capability_prompt(Some(CapabilityPrompt {
+        "approve" | "answering" => host.set_capability_prompt(Some(CapabilityPrompt {
             plugin: format!("{LIVE_PREFIX}timer"),
             lines: vec!["Change the text of the open file in one undoable step".to_owned()],
             ask: Some(CapabilityAsk {
@@ -356,6 +368,7 @@ fn stage(host: &mut SimpleHost, scene: &str) {
                 yes: "Allow".to_owned(),
                 ready: true,
                 can_wait: true,
+                entered: scene == "answering",
                 ..CapabilityAsk::default()
             }),
             ..CapabilityPrompt::default()

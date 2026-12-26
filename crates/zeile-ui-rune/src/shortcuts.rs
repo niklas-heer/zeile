@@ -259,6 +259,7 @@ fn rows(s: &UiState) -> Vec<Row> {
                     "Change Zeile live: ask an agent to customize it",
                 ),
                 ("Ctrl+Alt+Esc", "Pause: stop and hide live changes"),
+                ("F6", "Answer a question of an agent with the keyboard"),
             ],
         );
     }

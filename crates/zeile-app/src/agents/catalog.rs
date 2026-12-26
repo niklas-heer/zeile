@@ -183,6 +183,7 @@ impl Controller {
             self.agents.notice = e;
             return;
         }
+        self.agents.ask_next(&id);
         if self.agents.active.is_empty()
             && let Some(p) = self.agents.provider(&id)
         {

@@ -787,6 +787,9 @@ fn a_running_version_stops_when_its_session_may_do_less() {
     // A pause and its end do not start it either.
     w.press(LiveCmd::Pause);
     w.press(LiveCmd::Resume);
+    w.press(LiveCmd::Review {
+        module: "live_mark".into(),
+    });
     asks_to_edit(&mut w);
     w.say_yes();
     w.until("the panel", |w| w.docked("live_mark"));
@@ -818,8 +821,7 @@ fn a_no_to_a_version_that_stopped_goes_back_to_one_that_may_run() {
         w.until("the goodbye", |w| w.ui().clients.is_empty());
         let mut agent = w.granted("Agent", LiveScope::Interface);
         asks_to_edit(&mut w);
-        w.rest();
-        w.key(KeyInput::new(LogicalKey::Escape));
+        w.say_no();
         w.frame();
         if first {
             assert!(w.c.plugins.plugin("live_mark").is_none() && w.ui().changes.is_empty());

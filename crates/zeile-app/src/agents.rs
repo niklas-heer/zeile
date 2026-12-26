@@ -1553,6 +1553,7 @@ impl Controller {
                         self.agents.show_providers = false;
                         self.agents.field = None;
                         let mut prefs = self.agents.prefs.clone();
+                        self.agents.ask_next(&id);
                         prefs.preferred_provider = id;
                         if let Err(e) = self.save_agent_preferences(prefs) {
                             self.agents.notice = e;

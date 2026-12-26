@@ -17,21 +17,22 @@ mod picture;
 mod place;
 mod pulse;
 
-use rune::{Cx, El, Ime, Key, KeyEvent, Mods, Tx, el};
+use rune::tok::TextStyle;
+use rune::{Cx, El, Ime, Key, KeyEvent, Mods, Tx, el, row, text};
 use zeile_protocol::EditorLayout;
 
 pub(crate) use bar::pressable;
 pub(crate) use grant::SHIELD;
 pub(crate) use mark::{attributed, byline, mark, origin, panel_name};
 pub use model::{
-    LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView, LiveGrantPrompt,
-    LiveLayoutRequest, LiveModuleLayout, LiveNews, LivePermission, LivePulse, LivePulseTarget,
-    LiveUi,
+    LiveAgent, LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView,
+    LiveGrantPrompt, LiveLayoutRequest, LiveModuleLayout, LiveNeed, LiveNews, LivePermission,
+    LivePulse, LivePulseTarget, LiveUi,
 };
 
 pub use picture::{Painter, Picture, PictureLook};
 
-use crate::host::UiCommand;
+use crate::host::{CapabilityAsk, UiCommand};
 use crate::state::UiState;
 use crate::theme::Theme;
 
@@ -75,8 +76,8 @@ pub(crate) struct LiveState {
     /// Until when a second press on End discards the changes.
     end_until: Option<f64>,
     still: bar::Still,
-    /// What the host knows about the Ask field being open.
-    asking: bool,
+    /// The host was told to hold back its questions.
+    held: bool,
     /// Focus is in the bar, its card, or an agent's answer.
     focused: bool,
     pulses: pulse::Pulses,
@@ -169,20 +170,30 @@ fn is_ask_chord(ev: &KeyEvent, tx: &Tx) -> bool {
     space && ev.mods.ctrl && ev.mods.alt && !tx.key_modifier_state().alt_graph()
 }
 
-/// A key someone presses who has not noticed a question, or has no time for it.
-fn goes_on_typing(ev: &KeyEvent) -> bool {
-    let m = ev.mods;
-    // AltGr is Ctrl and Alt.
-    let types = matches!(ev.key, Key::Text(_)) && m.ctrl == m.alt;
-    (types || matches!(ev.key, Key::Backspace | Key::Delete)) && !m.cmd && !m.logo
+/// A question of an agent that opened on its own, over whatever the person was doing. It
+/// takes no key and no text: those go where they went before.
+pub(crate) fn uninvited(s: &UiState) -> bool {
+    match s.host.capability_prompt() {
+        Some(p) => p.ask.as_ref().is_some_and(CapabilityAsk::is_uninvited),
+        None => s.live.grant.is_uninvited(),
+    }
 }
 
-/// Takes the question about an agent's change down. It stays in the bar, and what was typed
-/// goes where it was meant to.
-fn put_aside(s: &mut UiState) {
-    let prompt = s.host.capability_prompt();
-    if prompt.is_some_and(|p| p.ask.as_ref().is_some_and(|ask| ask.can_wait)) {
+/// F6 on such a question: the person wants to answer it with the keyboard.
+fn enter(s: &mut UiState, tx: &mut Tx) {
+    if s.host.capability_prompt().is_some() {
+        send(s, LiveCmd::EnterPrompt);
+    } else {
+        grant::enter(s, tx);
+    }
+}
+
+/// Takes the open question down without an answer. It waits in the bar.
+fn step_back(s: &mut UiState) {
+    if s.host.capability_prompt().is_some() {
         send(s, LiveCmd::PutAside);
+    } else {
+        grant::step_back(s);
     }
 }
 
@@ -192,6 +203,17 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> Option<bool
     if way_out(s, ev) {
         return Some(true);
     }
+    if uninvited(s) {
+        let m = Mods {
+            shift: false,
+            ..ev.mods
+        };
+        if ev.key == Key::Function(6) && m == Mods::default() && !tx.key_repeat() {
+            enter(s, tx);
+            return Some(true);
+        }
+        step_back(s);
+    }
     if s.live.asks_to_connect() {
         grant::on_key(s, ev, tx);
         return Some(true);
@@ -199,9 +221,6 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> Option<bool
     s.live.typed_at = Some(tx.clock());
     s.live.still.let_go();
     s.host.typed();
-    if goes_on_typing(ev) && !tx.key_repeat() {
-        put_aside(s);
-    }
     // A click may just have ended pointing. This key is for the field already.
     ask::after_pointing(s, tx);
     // Approval and quit prompts own the keyboard.
@@ -267,16 +286,22 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> Option<bool
 /// Composed text. `Some(used)` ends its route.
 pub(crate) fn on_ime(s: &mut UiState, ev: &Ime, tx: &mut Tx) -> Option<bool> {
     s.host.live()?;
-    if s.live.asks_to_connect() {
+    let writes = matches!(ev, Ime::Commit(typed) | Ime::Preedit(typed, ..) if !typed.is_empty());
+    if writes && uninvited(s) {
+        step_back(s);
+    }
+    if s.live.asks_to_connect() && !uninvited(s) {
         return Some(true);
     }
     s.live.typed_at = Some(tx.clock());
     s.live.still.let_go();
     s.host.typed();
-    if matches!(ev, Ime::Commit(typed) | Ime::Preedit(typed, ..) if !typed.is_empty()) {
-        put_aside(s);
-    }
     ask::on_ime(s, ev, tx)
+}
+
+/// Something is open that a question would cover, and that takes keys of its own.
+fn occupied(s: &UiState) -> bool {
+    s.live.ask.open || s.guide.open || s.inspect.active() || s.surface_menu.is_some()
 }
 
 /// Runs with the app's poll. Returns whether the window must repaint.
@@ -296,9 +321,10 @@ pub(crate) fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed |= ask::poll(s, now, tx);
-    if s.live.ask.open != s.live.asking {
-        s.live.asking = s.live.ask.open;
-        s.host.hold_questions(s.live.asking);
+    let held = occupied(s) || s.live.asks_to_connect();
+    if s.live.held != held {
+        s.live.held = held;
+        s.host.hold_questions(held);
     }
     changed |= place::poll(s, now, tx);
     changed |= pulse::poll(s, now, tx);
@@ -366,6 +392,48 @@ pub(crate) fn top_layer(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Vec<El> {
 /// The connection prompt, over everything else.
 pub(crate) fn prompt(s: &UiState, t: &Theme, window: (f32, f32)) -> Option<El> {
     grant::modal(s, t, window)
+}
+
+/// Puts the `scrim` of a question over the window, with its card clear of the line being
+/// edited. A press beside the card puts the question aside.
+pub(crate) fn question(s: &UiState, cx: &Cx<UiState>, scrim: Option<El>) -> Option<El> {
+    let Some(scrim) = scrim else {
+        s.live.place.forget_question();
+        return None;
+    };
+    let aside = scrim.on_background_press(|s: &mut UiState| step_back(s));
+    Some(place::clear_of_line(s, cx, aside))
+}
+
+/// Which keys answer a question, or how to get to it with one.
+pub(crate) fn question_hint(t: &Theme, entered: bool) -> El {
+    let steps: &[(&str, &str)] = if entered {
+        &[
+            ("tab", "to choose,"),
+            ("enter", "to answer,"),
+            ("esc", "to decide later."),
+        ]
+    } else {
+        &[("F6", "to answer with the keyboard.")]
+    };
+    let words = |words: &str| {
+        text(words.to_owned())
+            .font(TextStyle::new(12.5, 400.0))
+            .color(t.muted)
+            .nowrap()
+    };
+    row()
+        .key("live-question-hint")
+        .w_full()
+        .gaps(5.0, 4.0)
+        .flex_wrap()
+        .center_y()
+        .children((!entered).then(|| words("Press")))
+        .children(
+            steps
+                .iter()
+                .flat_map(|(key, then)| [crate::chrome::keycap(t, key), words(then)]),
+        )
 }
 
 /// Keeps a toast clear of the bar and the Ask field: how far to lift the stack in the bottom

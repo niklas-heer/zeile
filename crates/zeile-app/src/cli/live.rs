@@ -783,16 +783,26 @@ fn health_text(health: &LiveHealth) -> String {
 }
 
 fn module_text(m: &LiveModule, paint: Paint) -> String {
-    let mut out = format!(
-        "{} · generation {} · {} · {}\n",
+    let mut out = String::new();
+    // A press that was only a test. What did not happen comes before what would have.
+    let tested = !m.effects.is_empty();
+    let mut diagnostics = &m.diagnostics[..];
+    if tested && let [told, rest @ ..] = diagnostics {
+        let _ = writeln!(out, "{}", paint.bold(&plain(&told.message)));
+        diagnostics = rest;
+    }
+    let after = if tested { " after a real press" } else { "" };
+    let _ = writeln!(
+        out,
+        "{} · generation {} · {} · {}",
         paint.bold(&plain(&m.name)),
         m.generation,
         place_name(&m.place),
         health_text(&m.health)
     );
-    out.push_str(&diagnostics_text(&m.diagnostics, paint));
+    out.push_str(&diagnostics_text(diagnostics, paint));
     if !m.view.is_empty() {
-        out.push_str(&paint.dim("view\n"));
+        out.push_str(&paint.dim(&format!("view{after}\n")));
         out.push_str(&indent(&plain(&shorten(&m.view, 16 * 1024))));
     }
     if !m.layout.is_empty() {
@@ -811,7 +821,7 @@ fn module_text(m: &LiveModule, paint: Paint) -> String {
         }
     }
     if !m.state.is_empty() {
-        out.push_str(&paint.dim("state\n"));
+        out.push_str(&paint.dim(&format!("state{after}\n")));
         out.push_str(&indent(&plain(&shorten(&m.state, 4 * 1024))));
     }
     if !m.effects.is_empty() {

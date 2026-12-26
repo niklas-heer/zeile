@@ -7,8 +7,8 @@ use zeile_core::{KeyInput, Keymap, KeymapPreset, Mode, TextDocument, Workspace};
 use zeile_protocol::live::LiveScope;
 use zeile_ui_rune::{
     AgentApprovalView, AgentComposer, AgentStudioCmd, AgentStudioView, AgentThreadDetail,
-    AgentThreadState, EditorHost as _, GitCommitComposer, GitWorkbenchCmd, GitWorkbenchView,
-    LaunchSpec, LiveUi, SimpleHost, UiCommand, UiState,
+    AgentThreadState, CapabilityAsk, CapabilityPrompt, EditorHost as _, GitCommitComposer,
+    GitWorkbenchCmd, GitWorkbenchView, LaunchSpec, LiveUi, SimpleHost, UiCommand, UiState,
 };
 
 const OPTION: Mods = Mods {
@@ -346,5 +346,34 @@ fn typing_with_option_in_the_ask_field_opens_no_shortcut_look() {
         assert_eq!(rt.find("guide-close").is_some(), !typed);
         rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
         frames(&mut rt);
+    }
+}
+
+/// The characters of a German keyboard, for a question that opened while someone types.
+#[test]
+fn a_question_of_an_agent_leaves_option_characters_to_the_text() {
+    for (base, typed) in [('l', '@'), ('5', '[')] {
+        let mut rt = runtime(|_| {}, KeymapPreset::Helix);
+        press(&mut rt, Key::Text("i".into()), Mods::default(), Some('i'));
+        rt.state
+            .host_as_mut::<SimpleHost>()
+            .unwrap()
+            .set_capability_prompt(Some(CapabilityPrompt {
+                plugin: "live_timer".into(),
+                ask: Some(CapabilityAsk {
+                    can_wait: true,
+                    ..CapabilityAsk::default()
+                }),
+                ..CapabilityPrompt::default()
+            }));
+        frames(&mut rt);
+        option(&mut rt, base, typed);
+        assert!(host(&rt).capability_prompt().is_none());
+        let ws = host(&rt).workspace();
+        let pane = ws.pane(ws.active_pane_id()).unwrap();
+        let Some(zeile_core::BufferKind::Text(doc)) = ws.buffer(pane.buffer_id) else {
+            panic!("a text buffer");
+        };
+        assert!(doc.text().to_string().starts_with(typed));
     }
 }

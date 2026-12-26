@@ -1,9 +1,10 @@
 //! The prompt that lets a client into the window.
 //!
 //! It is Zeile's own: drawn last, over a scrim that covers every plugin, with a shield no
-//! plugin can name. It waits until the person stops typing, and ignores keys and clicks
-//! until it has been on screen, undisturbed, for [`ARM_SECS`]. Typing that was meant for
-//! the document can therefore never answer it. No answer but Deny starts out focused.
+//! plugin can name. It opens on its own once the person has stopped typing, but then it
+//! takes no key: whoever types on goes on where they were, and it waits in the bar. Its
+//! buttons take clicks, and keys after F6 or Review, once it has been on screen,
+//! undisturbed, for [`ARM_SECS`]. No answer but Deny starts out focused.
 
 use rune::tok::TextStyle;
 use rune::{El, Icon, Key, KeyEvent, Mods, Tx, col, el, icon, row, text};
@@ -19,7 +20,7 @@ use crate::theme::Theme;
 /// Quiet time before the prompt takes an answer.
 pub(super) const ARM_SECS: f64 = 0.5;
 /// How long the person must have stopped typing before the prompt appears.
-const PAUSE_SECS: f64 = 0.8;
+const PAUSE_SECS: f64 = 3.0;
 /// How long focus must rest on a button before a key presses it.
 const REST_SECS: f64 = ARM_SECS;
 const CARD_W: f32 = 460.0;
@@ -41,6 +42,8 @@ pub(crate) static SHIELD: Icon = Icon {
 pub(super) struct Shown {
     pub prompt: LiveGrantPrompt,
     armed_at: f64,
+    /// The person went to it, so it has the keyboard.
+    entered: bool,
     /// Drawn as ready. Follows `armed_at` a frame behind.
     ready: bool,
     focus: usize,
@@ -54,6 +57,39 @@ pub(super) struct Grant {
     /// The person asked to see it now instead of at the next pause.
     pub review: bool,
     answered: Option<u64>,
+    /// This one went back into the bar, and stays there until the person asks for it.
+    aside: Option<u64>,
+}
+
+impl Grant {
+    pub(super) fn is_uninvited(&self) -> bool {
+        self.shown.as_ref().is_some_and(|shown| !shown.entered)
+    }
+}
+
+/// The person goes to the open prompt. Deny is chosen, and nothing counts for a moment.
+pub(super) fn enter(s: &mut UiState, tx: &mut Tx) {
+    let now = tx.clock();
+    let Some(shown) = &mut s.live.grant.shown else {
+        return;
+    };
+    shown.entered = true;
+    shown.ready = false;
+    shown.focus = 0;
+    shown.moved_at = now;
+    shown.armed_at = now + ARM_SECS;
+    // The key this came from may do nothing else in the window.
+    s.live.grant.review = true;
+    s.live.card = None;
+    tx.focus_when_shown(DENY.to_owned(), true);
+    tx.wake_after(std::time::Duration::from_secs_f64(ARM_SECS));
+}
+
+/// Takes the prompt down without an answer.
+pub(super) fn step_back(s: &mut UiState) {
+    let grant = &mut s.live.grant;
+    grant.review = false;
+    grant.aside = grant.shown.take().map(|shown| shown.prompt.id);
 }
 
 /// Shows, updates, or takes down the prompt. Returns whether the window must repaint.
@@ -82,38 +118,41 @@ pub(super) fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
         return std::mem::replace(&mut shown.ready, ready) != ready;
     }
     let typed = s.live.typed_at.map_or(f64::INFINITY, |t| now - t);
+    let entered = s.live.grant.review;
     // The bar already says that someone waits, so waiting itself repaints nothing.
-    if s.live.ask.open && !s.live.grant.review {
+    if !entered && (super::occupied(s) || s.live.grant.aside == Some(prompt.id)) {
         return s.live.grant.shown.take().is_some();
     }
-    if typed < PAUSE_SECS && !s.live.grant.review {
+    if typed < PAUSE_SECS && !entered {
         tx.wake_after(std::time::Duration::from_secs_f64(PAUSE_SECS - typed));
         return s.live.grant.shown.take().is_some();
     }
-    s.inspect.stop();
-    s.guide = Default::default();
-    s.surface_menu = None;
-    s.live.card = None;
     s.live.grant.shown = Some(Shown {
         prompt,
+        entered,
         armed_at: now + ARM_SECS,
         ready: false,
         focus: 0,
         moved_at: now,
     });
-    tx.focus(DENY, true);
+    if entered {
+        s.inspect.stop();
+        s.guide = Default::default();
+        s.surface_menu = None;
+        enter(s, tx);
+    }
     tx.wake_after(std::time::Duration::from_secs_f64(ARM_SECS));
     true
 }
 
-/// Every key while the prompt is up. Nothing gets past it.
+/// Every key once the person went to the prompt. Nothing gets past it.
 pub(super) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) {
     let now = tx.clock();
     let Some(shown) = &mut s.live.grant.shown else {
         return;
     };
-    let aims = now >= shown.armed_at && !tx.key_repeat();
-    let armed = aims && now >= shown.moved_at + REST_SECS;
+    let aims = !tx.key_repeat();
+    let armed = aims && now >= shown.armed_at && now >= shown.moved_at + REST_SECS;
     let plain_key = ev.mods == Mods::default();
     let step = match ev.key {
         Key::Tab if ev.mods.shift => Some(CHOICES.len() - 1),
@@ -132,8 +171,8 @@ pub(super) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) {
     let choice = shown.focus;
     if armed && plain_key && press {
         answer(s, choice);
-    } else if armed && plain_key && ev.key == Key::Escape {
-        answer(s, 0);
+    } else if plain_key && ev.key == Key::Escape {
+        step_back(s);
     } else {
         // Someone is typing: this is not an answer, and neither is what follows at once.
         shown.focus = 0;
@@ -409,8 +448,7 @@ pub(super) fn modal(s: &UiState, t: &Theme, window: (f32, f32)) -> Option<El> {
                         .font(TextStyle::new(13.0, 650.0))
                         .color(t.text)
                         .nowrap(),
-                )
-                .child(keycap(t, "esc")),
+                ),
         ));
     let card = panel_card(t, "live-grant-card", CARD_W.min(window.0 - 24.0))
         .padding(18.0)
@@ -420,15 +458,17 @@ pub(super) fn modal(s: &UiState, t: &Theme, window: (f32, f32)) -> Option<El> {
         .child(facts)
         // Dim until it takes an answer, so an early click is no surprise.
         .child(choices.opacity(if shown.ready { 1.0 } else { 0.55 }))
+        .child(super::question_hint(t, shown.entered))
         .child(foot);
-    Some(
-        scrim(t, "overlay-live-grant", false)
-            .justify_center()
-            .role("alertdialog")
-            .label(format!("{name} wants to change Zeile"))
-            .modal_trap()
-            .child(card),
-    )
+    let scrim = scrim(t, "overlay-live-grant", false)
+        .role("alertdialog")
+        .label(format!("{name} wants to change Zeile"))
+        .child(card);
+    Some(if shown.entered {
+        scrim.modal_trap()
+    } else {
+        scrim
+    })
 }
 
 fn click(s: &mut UiState, choice: usize, tx: &mut Tx) {

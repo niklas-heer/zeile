@@ -355,7 +355,7 @@ pub(crate) struct Detached {
 }
 
 pub(crate) fn window_enabled(s: &UiState) -> bool {
-    !s.trusted_prompt() && s.host.overlay().is_none()
+    (!s.trusted_prompt() || crate::live::uninvited(s)) && s.host.overlay().is_none()
 }
 
 fn detached_view<const I: usize>(s: &UiState, _cx: &mut rune::Cx<UiState>) -> El {

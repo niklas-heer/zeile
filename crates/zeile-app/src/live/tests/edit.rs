@@ -94,6 +94,67 @@ impl Window {
 }
 
 #[test]
+fn what_an_agent_said_goes_with_the_change_it_is_about() {
+    let mut w = Window::open("live-news-undone");
+    let link = w.c.live_link("t1", LiveScope::Interface).unwrap();
+    let mut agent = w.client();
+    w.call(&mut agent, hello("Codex", Some(link.token)))
+        .unwrap();
+    let says = |w: &mut Window, mark| {
+        let text = "It counts 15 minutes. Shall it beep?".into();
+        let news = LiveNews {
+            text,
+            asks: true,
+            ..LiveNews::default()
+        };
+        w.c.show_live_news("t1", mark, news);
+    };
+    let one = put("tally", &tally("One", 1), None, LivePlace::Right);
+    w.module(&mut agent, one);
+    let mark = w.c.live_mark();
+    w.module(&mut agent, change("tally", &tally("Two", 1), 1));
+    says(&mut w, mark);
+    w.press(LiveCmd::Undo { to: None });
+    assert!(w.c.live_news().is_none(), "the person took it back");
+
+    // What the agent takes back itself is no news either.
+    says(&mut w, 0);
+    w.call(&mut agent, LiveRequest::Undo { name: None })
+        .unwrap();
+    assert!(w.c.live_news().is_none());
+
+    // Nor is what Zeile took down.
+    let bad = item("status", "bad").replace(
+        "    editor.PluginView(",
+        "    let _ = [1, 2, 3, 4, 5][editor.line_count()]\n    editor.PluginView(",
+    );
+    w.module(&mut agent, put("lines", &bad, None, LivePlace::Surfaces));
+    says(&mut w, 0);
+    let news = w.c.live_news().cloned();
+    w.key(KeyInput::char('i'));
+    w.key(KeyInput::new(LogicalKey::Enter));
+    w.key(KeyInput::new(LogicalKey::Enter));
+    assert_eq!(w.c.live_news().cloned(), news, "nothing was taken back yet");
+    w.until("the rollback", |w| w.toasted("Took back lines"));
+    assert!(w.c.live_news().is_none());
+
+    // One about something else stays.
+    let two = put("two", &tally("Two", 1), None, LivePlace::Right);
+    w.module(&mut agent, two);
+    let mark = w.c.live_mark();
+    let three = put("three", &tally("Three", 1), None, LivePlace::Right);
+    w.module(&mut agent, three);
+    says(&mut w, mark);
+    let two = Some("two".to_owned());
+    w.call(&mut agent, LiveRequest::Undo { name: two }).unwrap();
+    assert!(w.c.live_news().is_some());
+    let three = "three".to_owned();
+    w.call(&mut agent, LiveRequest::Remove { name: three })
+        .unwrap();
+    assert!(w.c.live_news().is_none());
+}
+
+#[test]
 fn news_from_an_agent_leaves_out_what_the_person_changed() {
     let mut w = Window::open("live-edit-news");
     let link = w.c.live_link("t1", LiveScope::Interface).unwrap();
@@ -205,8 +266,11 @@ fn a_version_that_does_not_work_changes_nothing_and_shows_where() {
     // The marks follow the text until it works, without another save.
     w.retype(tab, "import editor\n", "import editor\n\n");
     w.until("the mark one line down", |w| w.marks(tab) == [line + 1]);
+    assert!(w.status_text().starts_with("tally was not changed: "));
     w.retype(tab, "Ad,", "\"Plus\",");
-    w.until("a clean text", |w| w.marks(tab).is_empty());
+    // What it said was wrong is no longer wrong.
+    w.until("a clean text", |w| w.status_text().is_empty());
+    assert!(w.marks(tab).is_empty());
     assert!(w.unsaved(tab), "checking is not saving");
     w.save(tab);
     assert_eq!(w.state(TALLY), r#"{"count":1}"#);
@@ -422,7 +486,7 @@ fn more_than_the_module_may_do_asks_and_a_no_keeps_the_text() {
             w.say_yes();
         } else {
             w.rest();
-            w.key(KeyInput::new(LogicalKey::Escape));
+            w.say_no();
         }
         w.until("the answer", |w| {
             w.c.plugins.pending_approvals().is_empty() && (w.shown() == "Acting") == allowed

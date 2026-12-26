@@ -252,7 +252,7 @@ impl Controller {
             Ok(name) => ui.ask_to.as_ref() == Some(&name),
             Err(why) => ui.ask_refusal.as_ref() == Some(&why),
         };
-        if !known {
+        if !known || ui.ask_agents != self.live_ask_agents() {
             self.live.changed();
         }
     }
@@ -462,6 +462,15 @@ impl Controller {
         self.live.changed();
     }
 
+    /// What the agent of thread `from` made belongs to the one of `to` from now on, who has
+    /// nothing of its own yet. The person asked it to go on.
+    pub(crate) fn hand_over_live(&mut self, from: &str, to: &str) {
+        let mut sessions = self.live.sessions.list.iter_mut();
+        if let Some(session) = sessions.find(|s| s.thread.as_deref() == Some(from)) {
+            session.thread = Some(to.to_owned());
+        }
+    }
+
     /// The person asked the agent of `thread` for something, so what they said no to before
     /// may be sent again. It still asks them.
     pub(crate) fn forgive_live(&mut self, thread: &str) {
@@ -500,7 +509,7 @@ impl Controller {
             if let Some(thread) = thread {
                 self.live.sessions.links.retain(|l| l.thread != thread);
                 // Its next message would connect it again.
-                self.end_agent_live(&thread);
+                self.end_agent_work(&thread);
             }
             let conns: Vec<_> = self
                 .live

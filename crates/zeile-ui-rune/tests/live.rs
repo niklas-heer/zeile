@@ -1,15 +1,16 @@
 //! Headless tests for the live session controls: they never disturb typing, the connection
 //! prompt can only be answered on purpose, and the way out always works.
 
-use rune::{ElementInfo, Env, Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode, Runtime};
+use rune::{ElementInfo, Env, Ime, Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode, Runtime};
 use zeile_core::{DocumentText, Mode, PaneId, SplitAxis, TextDocument, Workspace};
 use zeile_protocol::live::LiveScope;
 use zeile_protocol::{Action, EditorLayout, NodeKind, SidebarSide, UiDocument, UiNode};
 use zeile_ui_rune::{
     AgentStudioView, CapabilityAsk, CapabilityPrompt, ConflictBanner, EditorHost, LaunchSpec,
-    LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView, LiveGrantPrompt,
-    LiveLayoutRequest, LiveNews, LivePermission, LivePulse, LivePulseTarget, LiveUi, SidebarPanel,
-    SimpleHost, SurfaceItem, ThemePalette, UiCommand, UiState,
+    LiveAgent, LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView,
+    LiveGrantPrompt, LiveLayoutRequest, LiveNeed, LiveNews, LivePermission, LivePulse,
+    LivePulseTarget, LiveUi, SidebarPanel, SimpleHost, SurfaceItem, ThemePalette, UiCommand,
+    UiState,
 };
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
@@ -441,7 +442,17 @@ fn the_connection_prompt_waits_for_a_pause_in_typing() {
         );
     }
     assert!(text(&rt).starts_with("ab \nb \n"));
-    wait(&mut rt, 1.0);
+    wait(&mut rt, 3.1);
+    assert!(find(&rt, "live-grant-card").is_some());
+    // It is there to be seen, and whoever goes on does not notice it.
+    assert_eq!(focused(&rt), None);
+    let before = text(&rt);
+    type_text(&mut rt, "c");
+    wait(&mut rt, 5.0);
+    assert_eq!(text(&rt).len(), before.len() + 1);
+    assert!(find(&rt, "live-grant-card").is_none(), "it opens once");
+    click(&mut rt, "live-bar-review");
+    wait(&mut rt, 0.2);
     assert!(find(&rt, "live-grant-card").is_some());
     assert_eq!(focused(&rt).as_deref(), Some("live-grant-deny"));
 }
@@ -451,6 +462,7 @@ fn stray_typing_can_not_answer_the_connection_prompt() {
     let mut rt = runtime(asking());
     wait(&mut rt, 0.2);
     assert!(find(&rt, "live-grant-card").is_some());
+    press(&mut rt, Key::Function(6));
     press(&mut rt, Key::Text("i".into()));
     type_text(&mut rt, "some words, \u{20}and more ");
     press(&mut rt, Key::Enter);
@@ -486,6 +498,7 @@ fn each_scope_has_its_own_button() {
     }
     // The keyboard gets there too.
     let mut rt = runtime(asking());
+    press(&mut rt, Key::Function(6));
     wait(&mut rt, 0.7);
     press(&mut rt, Key::Tab);
     wait(&mut rt, 0.7);
@@ -495,6 +508,13 @@ fn each_scope_has_its_own_button() {
         scope: LiveScope::Interface,
     };
     assert_eq!(live_commands(&rt), [granted]);
+    // Tab moves the choice at once. Only Enter has to wait.
+    let mut rt = runtime(asking());
+    press(&mut rt, Key::Function(6));
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused(&rt).as_deref(), Some("live-grant-interface"));
+    press(&mut rt, Key::Enter);
+    assert!(live_commands(&rt).is_empty());
     // Typing on takes an aim back, also with the keys that press buttons elsewhere.
     for (typed, pause) in [
         (Key::Text("j".into()), 0.0),
@@ -502,6 +522,7 @@ fn each_scope_has_its_own_button() {
         (Key::Enter, 0.0),
     ] {
         let mut rt = runtime(asking());
+        press(&mut rt, Key::Function(6));
         wait(&mut rt, 0.7);
         press(&mut rt, Key::Right);
         wait(&mut rt, pause);
@@ -526,6 +547,7 @@ fn typing_a_wish_counts_as_typing() {
 fn a_held_key_never_answers() {
     // Down since before the prompt could take an answer.
     let mut rt = runtime(asking());
+    press(&mut rt, Key::Function(6));
     press(&mut rt, Key::Tab);
     for _ in 0..60 {
         press(&mut rt, Key::Enter);
@@ -548,6 +570,7 @@ fn nothing_covers_the_connection_prompt() {
     let name = el(&rt, "live-grant-client").text.unwrap_or_default();
     assert_eq!(name, "Claude Code", "no direction tricks in the name");
     // Inspect mode, the guide, the Ask field, and plugin controls all stay away.
+    press(&mut rt, Key::Function(6));
     let shift = Mods {
         ctrl: true,
         shift: true,
@@ -1656,6 +1679,146 @@ fn without_an_agent_the_field_says_so_and_keeps_the_wish() {
     assert!(idea(&rt, 0).is_some());
 }
 
+fn two_agents() -> LiveUi {
+    let agent = |id: &str, name: &str, next| LiveAgent {
+        id: id.into(),
+        name: name.into(),
+        next,
+    };
+    LiveUi {
+        ask_to: Some("Claude".into()),
+        ask_agents: vec![
+            agent("claude", "Claude", true),
+            agent("codex", "Codex", false),
+        ],
+        ..connected(1)
+    }
+}
+
+fn ask_of(provider: &str) -> LiveCmd {
+    LiveCmd::AskOf {
+        provider: provider.into(),
+    }
+}
+
+#[test]
+fn the_field_lets_the_person_choose_who_gets_the_wish() {
+    let mut rt = runtime(two_agents());
+    open_ask(&mut rt);
+    wait(&mut rt, 0.5);
+    type_text(&mut rt, "A timer");
+    let to = |rt: &Runtime<UiState>| el(rt, "live-ask-hint").text.unwrap_or_default();
+    let list = |rt: &Runtime<UiState>| find(rt, "live-ask-agents").is_some();
+    assert_eq!(to(&rt), "to Claude");
+    let before = el(&rt, "live-ask-field").rect;
+    press(&mut rt, Key::Tab);
+    wait(&mut rt, 0.4);
+    assert!(list(&rt));
+    let label = |i: usize| el(&rt, &format!("live-ask-agent-{i}")).label;
+    assert_eq!(
+        [label(0), label(1)],
+        [Some("Claude".into()), Some("Codex".into())]
+    );
+    let after = el(&rt, "live-ask-field").rect;
+    assert!((before[1] - after[1]).abs() < 0.5, "{before:?} {after:?}");
+    // Escape and typing only leave the list.
+    press(&mut rt, Key::Escape);
+    assert!(!list(&rt) && find(&rt, "live-ask-field").is_some());
+    press(&mut rt, Key::Tab);
+    type_text(&mut rt, "!");
+    assert!(!list(&rt));
+    assert_eq!(field(&rt), "A timer!");
+    // The one it starts on is the one that has it.
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Enter);
+    assert!(live_commands(&rt).is_empty() && !list(&rt));
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Enter);
+    assert_eq!(live_commands(&rt), [ask_of("codex")]);
+    assert_eq!(to(&rt), "to Codex");
+    // The mouse does the same, and focus stays in the field.
+    click(&mut rt, "live-ask-agent");
+    wait(&mut rt, 0.3);
+    click(&mut rt, "live-ask-agent-0");
+    wait(&mut rt, 0.3);
+    assert_eq!(to(&rt), "to Claude");
+    assert_eq!(focused(&rt).as_deref(), Some("live-ask-field"));
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Enter);
+    press(&mut rt, Key::Enter);
+    assert_eq!(asks(&rt), [LiveCmd::Ask("A timer!".into())]);
+    assert_eq!(to_last_agent(&rt), Some(ask_of("codex")));
+    assert_eq!(text(&rt), "one\ntwo\nthree\n");
+}
+
+fn to_last_agent(rt: &Runtime<UiState>) -> Option<LiveCmd> {
+    let mut cmds = live_commands(rt);
+    cmds.retain(|c| matches!(c, LiveCmd::AskOf { .. }));
+    cmds.pop()
+}
+
+#[test]
+fn a_reply_can_go_to_another_agent_as_a_new_wish() {
+    let mut rt = runtime(LiveUi {
+        news: Some(LiveNews {
+            asks: true,
+            ..news("Which side?")
+        }),
+        ..two_agents()
+    });
+    click(&mut rt, "live-news-ask");
+    wait(&mut rt, 0.4);
+    assert!(find(&rt, "live-ask-question").is_some());
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Enter);
+    wait(&mut rt, 0.2);
+    assert!(
+        find(&rt, "live-ask-question").is_none(),
+        "Codex did not ask"
+    );
+    type_text(&mut rt, "Left");
+    press(&mut rt, Key::Enter);
+    assert_eq!(
+        live_commands(&rt),
+        [ask_of("codex"), LiveCmd::Ask("Left".into())]
+    );
+}
+
+#[test]
+fn an_agent_that_takes_no_wish_leaves_the_others_to_choose() {
+    let why = "Claude still works on this window. Stop it or let it finish, and Codex can go on";
+    let mut live = two_agents();
+    live.ask_agents.reverse();
+    live.ask_agents[0].next = true;
+    live.ask_agents[1].next = false;
+    (live.ask_to, live.ask_refusal) = (None, Some(why.into()));
+    let mut rt = runtime(live);
+    open_ask(&mut rt);
+    wait(&mut rt, 0.4);
+    assert_eq!(el(&rt, "live-ask-hint").text.as_deref(), Some("to Codex"));
+    assert!(find(&rt, "live-ask-nobody").is_some());
+    type_text(&mut rt, "Bigger");
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Enter);
+    wait(&mut rt, 0.3);
+    assert!(find(&rt, "live-ask-nobody").is_none());
+    press(&mut rt, Key::Enter);
+    assert_eq!(asks(&rt), [LiveCmd::Ask("Bigger".into())]);
+    // With one agent there is nothing to choose, and Tab goes nowhere.
+    let mut live = two_agents();
+    live.ask_agents.pop();
+    let mut rt = runtime(live);
+    open_ask(&mut rt);
+    wait(&mut rt, 0.4);
+    press(&mut rt, Key::Tab);
+    assert!(find(&rt, "live-ask-agents").is_none() && find(&rt, "live-ask-agent").is_none());
+    assert_eq!(focused(&rt).as_deref(), Some("live-ask-field"));
+}
+
 #[test]
 fn stop_names_its_session_and_shows_only_for_agents_of_this_window() {
     let mut rt = runtime(connected(1));
@@ -1695,6 +1858,15 @@ fn an_answer_shows_the_way_to_the_panel_and_to_the_next_wish() {
     assert_eq!(text(&rt), "xone\ntwo\nthree\n", "it takes no focus");
     let said = el(&rt, "live-news-text");
     assert_eq!(said.text.as_deref(), Some("A timer is there."));
+    let head = |rt: &Runtime<UiState>| el(rt, "live-news").label.unwrap_or_default();
+    assert_eq!(head(&rt), "Claude is done");
+    let unchanged = |rt: &mut Runtime<UiState>, on| {
+        change_live(rt, |l| l.news.as_mut().unwrap().unchanged = on);
+        wait(rt, 0.1);
+    };
+    unchanged(&mut rt, true);
+    assert_eq!(head(&rt), "Claude changed nothing");
+    unchanged(&mut rt, false);
     // The panel that is gone is not offered.
     assert_eq!(
         el(&rt, "live-news-show").label.as_deref(),
@@ -1989,24 +2161,32 @@ fn the_buttons_stay_put_while_the_pointer_is_on_the_bar() {
     }
 }
 
-#[test]
-fn typing_puts_a_question_aside_and_reaches_the_document() {
-    let ask = CapabilityAsk {
+/// The question about something an agent made, as it opens on its own.
+fn uninvited() -> CapabilityPrompt {
+    permission(CapabilityAsk {
+        title: "Claude wants its timer panel to change your text".into(),
+        yes: "Allow".into(),
         ready: true,
         can_wait: true,
         ..CapabilityAsk::default()
-    };
-    let open = |rt: &mut Runtime<UiState>, ask: &CapabilityAsk| {
-        rt.state
-            .host_as_mut::<SimpleHost>()
-            .unwrap()
-            .set_capability_prompt(Some(permission(ask.clone())));
-        wait(rt, 0.3);
-        assert!(find(rt, "capability-title").is_some());
-    };
+    })
+}
+
+fn open_question(rt: &mut Runtime<UiState>, question: CapabilityPrompt) {
+    rt.state
+        .host_as_mut::<SimpleHost>()
+        .unwrap()
+        .set_capability_prompt(Some(question));
+    wait(rt, 0.3);
+    assert!(find(rt, "capability-title").is_some());
+}
+
+#[test]
+fn a_question_that_opens_on_its_own_takes_no_key() {
     let mut rt = runtime(connected(1));
     press(&mut rt, Key::Text("i".into()));
-    open(&mut rt, &ask);
+    open_question(&mut rt, uninvited());
+    assert_eq!(focused(&rt), None);
     type_text(&mut rt, "one more");
     assert!(text(&rt).starts_with("one more"), "{}", text(&rt));
     wait(&mut rt, 0.3);
@@ -2015,17 +2195,212 @@ fn typing_puts_a_question_aside_and_reaches_the_document() {
     assert_eq!(el(&rt, "live-bar-review").role, "button");
     tab_to(&mut rt, "live-bar-review");
     press(&mut rt, Key::Enter);
-    assert_eq!(live_commands(&rt), [LiveCmd::PutAside, LiveCmd::Review]);
-    // Keys that could be an answer do not put it aside.
-    open(&mut rt, &ask);
-    for key in [Key::Tab, Key::Enter, Key::Escape, Key::Down] {
-        press(&mut rt, key);
+    let review = LiveCmd::Review {
+        module: "live_timer".into(),
+    };
+    assert_eq!(live_commands(&rt), [LiveCmd::PutAside, review]);
+
+    // That goes for every key, also those that would choose or answer, and for characters
+    // that need Option, AltGr or an input method.
+    let alt = Mods {
+        alt: true,
+        ..NO_MODS
+    };
+    let keys = [
+        (Key::Tab, NO_MODS),
+        (Key::Right, NO_MODS),
+        (Key::Enter, NO_MODS),
+        (Key::Escape, NO_MODS),
+        (Key::Text("@".into()), alt),
+        (Key::Text("[".into()), alt),
+        (Key::Text("@".into()), CTRL_ALT),
+        (Key::Backspace, NO_MODS),
+        (Key::Command('z'), CTRL_ALT),
+    ];
+    for (key, mods) in keys {
+        let mut rt = runtime(connected(1));
+        press(&mut rt, Key::Text("i".into()));
+        open_question(&mut rt, uninvited());
+        let before = host(&rt).typed_keys();
+        chord(&mut rt, key.clone(), mods);
+        assert_eq!(live_commands(&rt), [LiveCmd::PutAside], "{key:?}");
+        assert!(host(&rt).typed_keys() > before, "{key:?}");
     }
-    assert_eq!(live_commands(&rt).len(), 2);
-    // Nor does anything where the person asked for the question.
-    open(&mut rt, &CapabilityAsk::default());
-    press(&mut rt, Key::Text("x".into()));
-    assert_eq!(live_commands(&rt).len(), 2);
+    for ev in [
+        Ime::Preedit("ni".into(), None, Vec::new()),
+        Ime::Commit("你".into()),
+    ] {
+        let mut rt = runtime(connected(1));
+        press(&mut rt, Key::Text("i".into()));
+        open_question(&mut rt, uninvited());
+        rt.ime(ev);
+        rt.ime(Ime::Commit("你".into()));
+        rt.frame(DT);
+        assert_eq!(live_commands(&rt), [LiveCmd::PutAside]);
+        assert!(text(&rt).contains('你'));
+    }
+}
+
+#[test]
+fn text_for_a_field_gets_there_past_a_question() {
+    let mut search = UiNode::new("search", NodeKind::TextInput).with_action(Action::new("find"));
+    search.text = "Search".into();
+    let mut p = panel();
+    p.document = UiDocument {
+        roots: vec![0],
+        nodes: vec![search],
+        ..UiDocument::default()
+    };
+    let mut rt = runtime_at(connected(1), SIZE, |h| h.set_sidebar(vec![p]));
+    press(&mut rt, Key::Function(6));
+    wait(&mut rt, 0.1);
+    let field = focused(&rt).expect("the field has focus");
+    open_question(&mut rt, uninvited());
+    assert_eq!(focused(&rt).as_deref(), Some(&*field));
+    type_text(&mut rt, "ab");
+    rt.ime(Ime::Commit("你".into()));
+    rt.frame(DT);
+    assert_eq!(el(&rt, &field).text.as_deref(), Some("Searchab你"));
+    assert_eq!(text(&rt), "one\ntwo\nthree\n");
+
+    // Once the person went to the question, nothing gets past it.
+    open_question(&mut rt, uninvited());
+    press(&mut rt, Key::Function(6));
+    rt.ime(Ime::Commit("不".into()));
+    type_text(&mut rt, "c");
+    rt.frame(DT);
+    assert_eq!(el(&rt, &field).text.as_deref(), Some("Searchab你"));
+    assert!(find(&rt, "capability-title").is_some());
+}
+
+#[test]
+fn f6_gives_a_question_the_keyboard_and_says_how_to_answer() {
+    let hint = |rt: &Runtime<UiState>| {
+        let [x, y, w, h] = el(rt, "live-question-hint").rect;
+        let inside = |r: [f32; 4]| r[0] >= x && r[1] >= y && r[0] < x + w && r[1] < y + h;
+        let words = rt.elements().into_iter();
+        let words = words.filter(|e| !e.exiting && inside(e.rect));
+        words.filter_map(|e| e.text).collect::<Vec<_>>().join(" ")
+    };
+    for size in [SIZE, (420.0, 700.0)] {
+        let mut rt = runtime_at(connected(1), size, |_| {});
+        open_question(&mut rt, uninvited());
+        assert_eq!(hint(&rt), "Press F6 to answer with the keyboard.");
+        press(&mut rt, Key::Function(6));
+        wait(&mut rt, 0.3);
+        assert_eq!(live_commands(&rt), [LiveCmd::EnterPrompt]);
+        assert_eq!(
+            hint(&rt),
+            "tab to choose, enter to answer, esc to decide later."
+        );
+        // The host has the keys now, and letters are its to swallow.
+        press(&mut rt, Key::Text("x".into()));
+        assert_eq!(live_commands(&rt).len(), 1);
+        let mut rt = runtime_at(asking(), size, |_| {});
+        wait(&mut rt, 0.2);
+        assert_eq!(hint(&rt), "Press F6 to answer with the keyboard.");
+        press(&mut rt, Key::Function(6));
+        wait(&mut rt, 0.3);
+        assert!(hint(&rt).starts_with("tab to choose"));
+        let card = el(&rt, "live-grant-card").rect;
+        assert!(card[1] >= 0.0 && card[1] + card[3] <= size.1, "{card:?}");
+    }
+    // A click beside the card puts the question aside too.
+    let mut rt = runtime(connected(1));
+    open_question(&mut rt, uninvited());
+    rt.pointer_move(4.0, 400.0);
+    rt.pointer_down(4.0, 400.0);
+    rt.pointer_up(4.0, 400.0);
+    wait(&mut rt, 0.1);
+    assert_eq!(live_commands(&rt), [LiveCmd::PutAside]);
+}
+
+#[test]
+fn a_connection_prompt_takes_keys_only_from_who_went_to_it() {
+    let keys = [
+        Key::Tab,
+        Key::Enter,
+        Key::Escape,
+        Key::Text("x".into()),
+        Key::Down,
+    ];
+    for key in keys {
+        let mut rt = runtime(LiveUi::default());
+        press(&mut rt, Key::Text("i".into()));
+        change_live(&mut rt, |l| *l = asking());
+        wait(&mut rt, 3.2);
+        assert!(find(&rt, "live-grant-card").is_some());
+        let before = host(&rt).typed_keys();
+        press(&mut rt, key.clone());
+        assert!(host(&rt).typed_keys() > before, "{key:?} went on");
+        press(&mut rt, Key::Enter);
+        wait(&mut rt, 0.7);
+        press(&mut rt, Key::Enter);
+        assert!(live_commands(&rt).is_empty(), "{key:?} answered");
+        assert!(find(&rt, "live-bar-review").is_some());
+    }
+    // Escape goes back to the bar and to where the person was, and denies nobody.
+    let mut rt = runtime_at(asking(), SIZE, |h| h.set_sidebar(vec![panel()]));
+    press(&mut rt, Key::Function(6));
+    press(&mut rt, Key::Escape);
+    wait(&mut rt, 0.3);
+    assert!(find(&rt, "live-grant-card").is_none());
+    assert!(live_commands(&rt).is_empty());
+    assert!(find(&rt, "live-bar-review").is_some());
+    press(&mut rt, Key::Function(6));
+    wait(&mut rt, 0.1);
+    let at = focused(&rt).expect("a control");
+    click(&mut rt, "live-bar-review");
+    wait(&mut rt, 0.2);
+    assert_eq!(focused(&rt).as_deref(), Some("live-grant-deny"));
+    press(&mut rt, Key::Escape);
+    wait(&mut rt, 0.3);
+    assert_eq!(focused(&rt), Some(at));
+}
+
+/// Guide, inspect mode and the Ask field take keys of their own, and a question would
+/// close them.
+#[test]
+fn a_question_waits_for_what_is_open() {
+    let mut rt = runtime(connected(1));
+    let shift = Mods {
+        shift: true,
+        ..NO_MODS
+    };
+    chord(&mut rt, Key::Function(1), shift);
+    change_live(&mut rt, |l| l.grant = asking().grant);
+    wait(&mut rt, 4.0);
+    assert!(find(&rt, "live-grant-card").is_none());
+    chord(&mut rt, Key::Function(1), shift);
+    wait(&mut rt, 3.2);
+    assert!(find(&rt, "live-grant-card").is_some());
+}
+
+#[test]
+fn a_question_leaves_the_edited_line_free_and_never_moves() {
+    for end in [false, true] {
+        let mut rt = long_runtime(connected(1), (1280.0, 900.0));
+        if end {
+            press(&mut rt, Key::Text("g".into()));
+            press(&mut rt, Key::Text("e".into()));
+            wait(&mut rt, 0.5);
+        }
+        open_question(&mut rt, uninvited());
+        assert!(!covers_caret(&rt, "capability-card"), "{end}");
+        let card = el(&rt, "capability-card").rect;
+        // An agent may move the text meanwhile. The buttons stay under the pointer.
+        let ws = rt
+            .state
+            .host_as_mut::<SimpleHost>()
+            .unwrap()
+            .workspace_mut();
+        let go = |c| zeile_core::KeyInput::char(c);
+        for c in if end { ['g', 'g'] } else { ['g', 'e'] } {
+            ws.handle_key(go(c));
+        }
+        wait(&mut rt, 0.5);
+        assert_eq!(el(&rt, "capability-card").rect, card);
+    }
 }
 
 #[test]
@@ -2033,6 +2408,7 @@ fn a_question_in_the_bar_fits_every_width() {
     for (w, h) in [(1440.0, 900.0), (900.0, 700.0), (420.0, 800.0)] {
         let live = LiveUi {
             permission: Some(LivePermission {
+                module: "live_timer".into(),
                 client: "Claude Code".into(),
             }),
             ..connected(2)
@@ -2055,9 +2431,12 @@ fn a_card_whose_change_waits_offers_the_question() {
     let wants = "Claude wants its timer panel to change your text";
     let mut rt = runtime(LiveUi {
         news: Some(LiveNews {
-            needs: Some(wants.into()),
+            needs: Some(LiveNeed {
+                module: "live_timer".into(),
+                question: wants.into(),
+            }),
             asks: true,
-            ..news("Should I keep waiting for your allow?")
+            ..news("Should it ring?")
         }),
         ..connected(1)
     });
@@ -2067,10 +2446,24 @@ fn a_card_whose_change_waits_offers_the_question() {
     assert_eq!(label, "Claude needs your permission");
     assert!(find(&rt, "live-news-ask").is_none());
     click(&mut rt, "live-news-review");
-    assert_eq!(live_commands(&rt), [LiveCmd::Review]);
-    change_live(&mut rt, |l| l.news.as_mut().unwrap().needs = None);
+    let review = LiveCmd::Review {
+        module: "live_timer".into(),
+    };
+    assert_eq!(live_commands(&rt), [review]);
+    // The answer to it comes before what the agent asks, which can still be answered.
+    change_live(&mut rt, |l| {
+        let news = l.news.as_mut().unwrap();
+        news.needs = None;
+        news.answered = Some("The timer panel may change your text now.".into());
+    });
     wait(&mut rt, 0.2);
-    assert!(find(&rt, "live-news-ask").is_some());
+    let shown = el(&rt, "live-news-text").text.unwrap();
+    assert_eq!(
+        shown,
+        "The timer panel may change your text now. Should it ring?"
+    );
+    assert_eq!(el(&rt, "live-news").label.unwrap(), "Claude asks");
+    assert_eq!(el(&rt, "live-news-ask").label.unwrap(), "Answer");
 }
 
 #[test]

@@ -1150,6 +1150,7 @@ pub struct CapabilityPrompt {
 
 /// A permission question in the person's words.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct CapabilityAsk {
     /// Who wants what, as one sentence.
     pub title: String,
@@ -1157,13 +1158,24 @@ pub struct CapabilityAsk {
     pub detail: String,
     /// The button that says yes.
     pub yes: String,
-    /// Enter and Space press yes. They press Deny until the person moves the choice.
+    /// Enter presses yes. It presses Deny until the person moves the choice.
     pub on_yes: bool,
     /// It has been on screen undisturbed for long enough to take an answer.
     pub ready: bool,
-    /// Typing puts it aside instead of being swallowed. See
+    /// It may open on its own, and can go back to the live bar without an answer. See
     /// [`LiveCmd::PutAside`](crate::LiveCmd::PutAside).
     pub can_wait: bool,
+    /// The person went to it with F6 or Review, so it has the keyboard. Until then one that
+    /// [can wait](Self::can_wait) must not take a key.
+    pub entered: bool,
+}
+
+impl CapabilityAsk {
+    /// It opened on its own, over whatever the person was doing, and has no claim to a key.
+    #[must_use]
+    pub const fn is_uninvited(&self) -> bool {
+        self.can_wait && !self.entered
+    }
 }
 
 /// Unsaved buffers and live code nobody kept block closing the window until the user decides.

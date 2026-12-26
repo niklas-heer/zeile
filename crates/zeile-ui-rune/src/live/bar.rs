@@ -249,8 +249,10 @@ fn bar(s: &UiState, t: &Theme, cx: &Cx<UiState>, live: &LiveUi, width: f32) -> E
             1 => "Needs your permission",
             _ => &says,
         };
-        pill = pill.child(notice(t, &says, shown, &fit, |s| {
-            send(s, LiveCmd::Review);
+        let module = waiting.module.clone();
+        pill = pill.child(notice(t, &says, shown, &fit, move |s| {
+            let module = module.clone();
+            send(s, LiveCmd::Review { module });
         }));
     } else if !live.changes.is_empty() && (fit.chips > 0 || s.live.end_until.is_none()) {
         // A narrow bar gives this room to the question End asks.

@@ -9,13 +9,13 @@ Zeile is a text editor. You add to its window by sending *modules* written in Mo
 3. `zeile_put` sends the whole module source. The answer shows the view as an outline, the state, and warnings.
 4. Read that answer. On an error nothing changed: fix the source and put it again. `base` is the generation you started from. The person can edit your module too. If your `base` is refused as old, read the source again and keep what they changed.
 5. `zeile_look` with the module's name shows you a picture of it. Look once after the first version of a panel. Fix what is cut off, crowded, empty or hard to read, and look again if you changed the layout. When words are enough, `picture: false` saves tokens.
-6. `zeile_send` presses one of your buttons. Check that it does what the person asked. A press that would have an effect, such as starting a timer, is undone after the test.
+6. `zeile_send` presses one of your buttons. Check that it does what the person asked. A press that would have an effect, such as starting or stopping a timer, is only a test: the answer starts with "Test only", and the window stays as it was. So never tell the person that a timer runs, stopped or was reset because you pressed. Say which button does it.
 
 If the person asks for a change to a module they kept, change that one. Do not build a second. `zeile_status` lists it with its generation. Read it with `zeile_source`, then put your version under the same name with that generation as `base`. It takes the place and the state of the kept one. If the person edited the file of the module, Zeile refuses and names the file: change that file instead.
 
 Start small, get something on screen, then grow it. Write one short `note` per change: the person sees it. `zeile_undo` goes back one step, source and state together.
 
-When you are done, start your last message with one short sentence: what is new and where it is. Zeile shows the person that sentence next to their text. If you need an answer, end with one question.
+When you are done, start your last message with one short sentence: what is new and where it is. If something does not work or nothing changed, say so in the second one. Zeile shows the person only the first two or three short sentences, next to their text. If you need an answer, end with one question.
 
 ## A complete module
 

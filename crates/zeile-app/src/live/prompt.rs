@@ -9,10 +9,10 @@ use std::time::Instant;
 use zeile_plugin_host::ApprovalRequest;
 use zeile_protocol::live::LivePlace;
 use zeile_protocol::{CapabilityKind, CapabilitySummary, capability_of};
-use zeile_ui_rune::{CapabilityAsk, LiveChangeState, LiveNews};
+use zeile_ui_rune::{CapabilityAsk, LiveNeed, LiveNews};
 
+use super::side_of;
 use super::work::bare;
-use super::{Change, side_of};
 use crate::controller::Controller;
 
 /// A capability after "wants to".
@@ -30,7 +30,7 @@ const fn wish(kind: CapabilityKind) -> &'static str {
         CapabilityKind::GitMutate => "change your Git repository",
         CapabilityKind::WriteForge => "change pull and merge requests",
         CapabilityKind::WriteStorage => "save its own data",
-        CapabilityKind::AsyncWork => "run work in the background",
+        CapabilityKind::AsyncWork => "run timers and tasks in the background",
         CapabilityKind::Terminal => "run commands in a terminal",
         CapabilityKind::Projects => "switch to another project",
         CapabilityKind::Agent => "control your agents",
@@ -51,7 +51,7 @@ fn wishes(request: &ApprovalRequest) -> &'static str {
 }
 
 /// `todos panel`, or `lines item` for what sits in a bar or in the text.
-fn thing(module: &str, place: &LivePlace) -> String {
+pub(super) fn thing(module: &str, place: &LivePlace) -> String {
     let panel = side_of(place).is_some() || matches!(place, LivePlace::Replace(_));
     format!(
         "{} {}",
@@ -92,15 +92,19 @@ pub(crate) struct Answered {
 }
 
 impl Answered {
-    /// Takes the place of what the agent said before it could know.
-    pub(super) fn replace(self, news: &mut LiveNews) {
+    /// Takes the place of what the agent said before it could know. A question it asked
+    /// still wants its answer.
+    pub(super) fn tell(self, news: &mut LiveNews) {
         if news.failed || news.stopped {
+            return;
+        }
+        news.needs = None;
+        if news.asks {
+            news.answered = Some(self.text);
             return;
         }
         news.text = self.text;
         news.failed = self.failed;
-        news.asks = false;
-        news.needs = None;
     }
 }
 
@@ -131,7 +135,7 @@ impl Controller {
         if let Some(news) = &mut self.live.news
             && self.live.sessions.thread(&answered.session) == Some(&news.view.thread)
         {
-            answered.replace(&mut news.view);
+            answered.tell(&mut news.view);
             news.since = Instant::now();
             news.met = None;
             self.live.changed();
@@ -141,18 +145,23 @@ impl Controller {
     }
 
     /// What the agent whose card is up needs a yes for.
-    fn news_needs(&self) -> Option<String> {
+    fn news_needs(&self) -> Option<LiveNeed> {
         let news = &self.live.news.as_ref()?.view;
         if news.failed || news.stopped {
             // The bar has the question. What went wrong is said only here.
             return None;
         }
         let session = &self.live.sessions.of_thread(&news.thread)?.id;
-        let waits =
-            |c: &&Change| c.session == *session && !c.yours && c.state == LiveChangeState::Waiting;
-        let mut waiting = self.live.changes.iter().rev().filter(waits);
-        let request = waiting.find_map(|c| self.plugins.pending_approval(&c.module))?;
-        Some(self.live_ask(&request)?.0.title)
+        let theirs = |r: &ApprovalRequest| {
+            let live = self.plugins.plugin(&r.name).and_then(|p| p.live());
+            live.is_some_and(|l| l.session == *session) && !self.head_is_yours(&r.name)
+        };
+        let request = self.live_requests().find(theirs)?;
+        let question = self.live_ask(&request)?.0.title;
+        Some(LiveNeed {
+            module: request.name,
+            question,
+        })
     }
 
     pub(super) fn settle_news(&mut self) {
@@ -160,7 +169,7 @@ impl Controller {
         let Some(news) = self.live.news.as_mut().filter(|n| n.view.needs != needs) else {
             return;
         };
-        if needs.is_some() {
+        if needs.is_some() || news.view.asks {
             news.view.needs = needs;
         } else {
             // The change is gone, and what its agent said about it is old.
