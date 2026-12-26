@@ -88,6 +88,8 @@ test "it counts, stops and goes on from there" {
 }
 ```
 
+Panels share the edges of the window, so yours may be only about 170 px high or sit behind a tab. Put the important part on top.
+
 Put it with the place `right`. The word `sidebar` in the source is the shape, a narrow panel; `canvas` is a full page. `title` is the heading above the panel, so do not repeat it inside.
 
 `timer(id, delay_ms, count)` sends `WorkDone(id, tick)` up to `count` times. The tick starts at 1 again with every start, so count in your own state as above. Only a press can start a timer. It runs on while the person edits and when you put the next version, so keep its `id` and what `update` does with the tick. It ends if you put with `reset`, or if the new version never calls `request_work`. An undo brings back the state and the timers of that version.
