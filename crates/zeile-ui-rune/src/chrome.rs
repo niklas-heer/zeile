@@ -23,7 +23,7 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         .key("strip-left")
         .grow(1.0)
         .w(0.0)
-        .min_w(0.0)
+        .min_w(if compact { 90.0 } else { 110.0 })
         .gap(if compact { 5.0 } else { 8.0 })
         .center_y()
         .child(brand_mark(t, compact))
@@ -38,15 +38,20 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
     let palette_open = matches!(s.host.overlay(), Some(UiOverlay::Picker(_)));
     let center = palette_launcher(t, ws, palette_open, compact);
     let agent_live = chrome.agent_running || chrome.agent_following;
+    let plugin_items = crate::surface::toolbar_items(s, t, compact, None);
+    // Both sides are equally wide, which centres the search field. In a narrow window the
+    // buttons keep their room and the field gives way.
+    let button = if compact { 23.0 } else { 28.0 };
+    let extra = if plugin_items.is_some() { 90.0 } else { 0.0 };
     let right = row()
         .key("strip-right")
         .grow(1.0)
         .w(0.0)
-        .min_w(0.0)
+        .min_w(10.0 * button + extra)
         .gap(if compact { 1.0 } else { 2.0 })
         .center_y()
         .justify_end()
-        .children(crate::surface::toolbar_items(s, t, compact, None))
+        .children(plugin_items)
         .child(crate::shortcuts::button(s))
         .child(crate::inspect::toolbar_toggle(s, t, compact))
         .child(icon_button(

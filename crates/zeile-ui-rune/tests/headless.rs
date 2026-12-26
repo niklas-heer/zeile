@@ -1021,6 +1021,31 @@ fn key_with_prefix(rt: &Runtime<UiState>, prefix: &str) -> Option<String> {
 }
 
 #[test]
+fn the_search_field_makes_room_for_the_buttons() {
+    for width in [1440.0, 1000.0, 900.0, 700.0] {
+        let mut host = SimpleHost::new(Workspace::with_text(RUST));
+        host.set_branch("main", true);
+        let mut rt = zeile_ui_rune::build_app(Box::new(host), LaunchSpec::default())
+            .headless_runtime((width, 700.0), Env::new(true, 2.0));
+        rt.frame(1.0 / 60.0);
+        let field = rect_of(&rt, "palette-launcher");
+        let badge = rect_of(&rt, "project-selector");
+        for button in ["btn-shortcuts", "btn-split", "btn-settings"] {
+            let b = rect_of(&rt, button);
+            assert!(
+                field[0] + field[2] <= b[0],
+                "{button} at {width}: {field:?} {b:?}"
+            );
+            assert!(b[0] + b[2] <= width, "{button} at {width}: {b:?}");
+        }
+        assert!(
+            badge[0] + badge[2] <= field[0],
+            "at {width}: {badge:?} {field:?}"
+        );
+    }
+}
+
+#[test]
 fn command_strip_buttons_reach_the_host() {
     let mut host = SimpleHost::new(Workspace::with_text(RUST));
     host.set_branch("main", true);
