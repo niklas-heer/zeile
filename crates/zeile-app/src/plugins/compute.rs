@@ -180,8 +180,14 @@ impl Controller {
         });
     }
 
+    /// A paused module waits for the person, so its timers wake nobody.
     pub(crate) fn next_timer_deadline(&self) -> Option<Instant> {
-        self.extensions.timers.iter().map(|timer| timer.next).min()
+        self.extensions
+            .timers
+            .iter()
+            .filter(|timer| !self.live_held(&timer.target.plugin))
+            .map(|timer| timer.next)
+            .min()
     }
 
     fn poll_timers_at(&mut self, now: Instant) {

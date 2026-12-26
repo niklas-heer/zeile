@@ -2023,3 +2023,20 @@ fn a_yes_starts_the_kept_copy_off_the_ui_thread() {
     let config = std::fs::read_to_string(w.dir.join("config/config.mr")).unwrap();
     assert!(config.contains("tally"), "{config}");
 }
+
+#[test]
+fn a_paused_window_sleeps_whatever_timers_wait() {
+    let mut w = Window::open("live-timer-pause");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let clock = acting(
+        "editor.request_work",
+        "let _ = editor.request_work(editor.timer(\"clock\", 1000, 60))",
+    );
+    w.module(&mut agent, put("clock", &clock, None, LivePlace::Right));
+    w.click("live_clock", "go");
+    assert!(w.c.next_timer_deadline().is_some());
+    w.press(LiveCmd::Pause);
+    assert_eq!(w.c.next_plugin_tick(), None);
+    w.press(LiveCmd::Resume);
+    assert!(w.c.next_timer_deadline().is_some());
+}
