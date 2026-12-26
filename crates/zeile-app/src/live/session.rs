@@ -481,7 +481,7 @@ impl Controller {
             if let Some(thread) = thread {
                 self.live.sessions.links.retain(|l| l.thread != thread);
                 // Its next message would connect it again.
-                self.end_agent_live(&thread);
+                self.end_agent_work(&thread);
             }
             let conns: Vec<_> = self
                 .live

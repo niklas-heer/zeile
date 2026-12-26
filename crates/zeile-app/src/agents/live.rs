@@ -262,20 +262,34 @@ impl Controller {
         }
     }
 
-    /// Ends the grant of thread `id`, also for a turn that is running. The window's End
-    /// button comes here too, or the thread's next message would connect it again.
+    /// The person pressed End, so nothing of what they asked thread `id` for in this window
+    /// matters any more.
+    pub(crate) fn end_agent_work(&mut self, id: &str) {
+        self.agents.live.drop_wish(id);
+        if self.agents.queued.get(id).is_some_and(|q| q.ask) {
+            self.agents.queued.remove(id);
+        }
+        // A turn that never got the window works on something else.
+        let grant = self.agents.live.threads.get(id);
+        if grant.is_some_and(|grant| grant.connected.is_some()) {
+            self.stop_agent_thread(id);
+        }
+        self.end_agent_live(id);
+    }
+
+    /// Ends the grant of thread `id`, also for a turn that is running.
     pub(crate) fn end_agent_live(&mut self, id: &str) {
         if self.agents.live.threads.remove(id).is_some() {
             self.revoke_live_link(id);
         }
     }
 
-    /// Ends every thread's grant, also of those whose agent never reached the window.
+    /// Ends the work and the grant of every thread, also of those whose agent never reached the window.
     pub(crate) fn end_all_agent_live(&mut self) {
         self.agents.live.draft = None;
         let ids: Vec<_> = self.agents.live.threads.keys().cloned().collect();
         for id in ids {
-            self.end_agent_live(&id);
+            self.end_agent_work(&id);
         }
         self.agents_changed();
     }
@@ -1398,6 +1412,51 @@ exit "$(cat end-$n)"
             text: "Smaller".into(),
         });
         assert_eq!(t.c.agents.threads.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn end_stops_the_agents_too_and_leaves_no_card() {
+        for (name, all) in [("live-end-turn", true), ("live-end-session", false)] {
+            let mut t = Turns::new(name);
+            t.c.close_agent_studio();
+            t.token();
+            t.end(0);
+            t.settled(ThreadStatus::Done);
+            t.c.ask_live_agent("Show a timer").unwrap();
+            let token = t.token();
+            let _agent = t.connect(&token).unwrap();
+            t.c.ask_live_agent("Bigger").unwrap();
+            t.c.poll(0.0);
+            let session = t.c.live_ui().unwrap().clients[0].session.clone();
+            t.c.live_command(LiveCmd::End {
+                session: (!all).then_some(session),
+            });
+            assert!(!t.opens(&token));
+            assert!(t.c.agents.queued.is_empty(), "nothing is left to do");
+            // The stand-in would work on for as long as nobody stops it.
+            t.settled(ThreadStatus::Failed);
+            t.c.poll(0.0);
+            assert_eq!(t.c.live_ui().unwrap().news, None);
+            assert_eq!(t.c.agents.live.scope(&t.id), None);
+        }
+    }
+
+    /// Live came on while an ordinary turn ran, which has nothing to do with the window.
+    #[cfg(unix)]
+    #[test]
+    fn end_leaves_a_turn_alone_that_never_had_the_window() {
+        let mut t = Turns::new("live-end-other");
+        t.token();
+        t.end(0);
+        t.settled(ThreadStatus::Done);
+        t.c.agent_command(SetLive(None));
+        t.send("Run the tests");
+        t.c.agent_command(SetLive(Some(LiveScope::Interface)));
+        t.c.live_command(LiveCmd::End { session: None });
+        t.n += 1;
+        t.end(0);
+        t.settled(ThreadStatus::Done);
     }
 
     #[cfg(unix)]
