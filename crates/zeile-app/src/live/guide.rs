@@ -41,8 +41,39 @@ struct Item {
 static ITEMS: LazyLock<Vec<Item>> = LazyLock::new(|| {
     let mut items = interface_items(EDITOR_INTERFACE_MR);
     items.extend(setting_items());
+    items.push(Item {
+        name: "tests".into(),
+        text: TESTS.into(),
+    });
     items
 });
+
+/// Nothing in the interface says how a test stands in for the editor.
+const TESTS: &str = "\
+/// Tests run on every put. `mock` lines come first in a test, before any `let` or `assert`.
+/// Mock every function of the editor that the test reaches, with the arguments it takes.
+test \"without problems it says so\" {
+    mock editor.diagnostics_json = || \"[]\"
+    mock editor.line_text = |i| if i == 0 { Some(\"one\") } else { None }
+    mock editor.request_work = |req| req.id == \"clock\"
+    assert_eq(view(init()).panel.nodes[0].text, \"No problems\")
+}";
+
+/// Words for things that have another name here.
+const MEANT: &[(&str, &[&str])] = &[
+    ("chart", &["Meter", "Sparkline", "Drawing"]),
+    ("graph", &["Sparkline", "Drawing"]),
+    ("plot", &["Sparkline", "Drawing"]),
+    ("insert", &["apply_edits", "EditBatch", "insertion"]),
+    ("replace", &["apply_edits", "EditBatch", "replacement"]),
+    ("mock", &["tests"]),
+    ("click", &["Action", "button"]),
+    ("tick", &["timer"]),
+    ("interval", &["timer"]),
+    ("caret", &["cursor_byte"]),
+    ("error", &["diagnostics"]),
+    ("status", &["Surface", "set_status"]),
+];
 
 /// The public declarations of the interface with their comments, without function bodies.
 fn interface_items(source: &str) -> Vec<Item> {
@@ -160,20 +191,14 @@ pub(crate) fn api(query: &str) -> String {
     if words.is_empty() {
         return GUIDE.to_owned();
     }
-    let mut hits: Vec<(usize, &Item)> = ITEMS
-        .iter()
-        .map(|item| (score(item, &words), item))
-        .filter(|(score, _)| *score > 0)
-        .collect();
-    // Stable, so equal hits stay in the order of the interface.
-    hits.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    let hits = search(&words);
     if hits.is_empty() {
         let names: Vec<&str> = ITEMS.iter().map(|item| item.name.as_str()).collect();
         return format!("Nothing fits. These names exist:\n{}", names.join(", "));
     }
     let mut text = String::new();
     let mut rest = Vec::new();
-    for (_, item) in hits {
+    for item in hits {
         if text.is_empty() || (rest.is_empty() && text.len() + item.text.len() < MAX_ANSWER) {
             text.push_str(&item.text);
             text.push_str("\n\n");
@@ -188,31 +213,48 @@ pub(crate) fn api(query: &str) -> String {
     text.trim_end().to_owned()
 }
 
-/// How well an item fits. A word in the name counts far more than one in a comment, and
-/// covering more of the words beats covering one of them well.
+/// The items that fit `words`, best first.
+fn search(words: &[&str]) -> Vec<&'static Item> {
+    let mut hits: Vec<(usize, &Item)> = ITEMS
+        .iter()
+        .map(|item| (score(item, words), item))
+        .filter(|(score, _)| *score > 0)
+        .collect();
+    // Stable, so equal hits stay in the order of the interface.
+    hits.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    hits.into_iter().map(|(_, item)| item).collect()
+}
+
+/// How well an item fits. Its exact name comes first, also when written as several words.
+/// Then a word in the name counts far more than one in a comment, and covering more of the
+/// words beats covering one of them well.
 fn score(item: &Item, words: &[&str]) -> usize {
     let name = item.name.to_lowercase();
     let case = name.rsplit("::").next().unwrap_or(&name);
     let text = item.text.to_lowercase();
-    words
+    let exact = [case, name.as_str()]
         .iter()
-        .map(|word| {
-            // "timers" should find `timer`.
-            let word = word
-                .strip_suffix('s')
-                .filter(|w| w.len() > 2)
-                .unwrap_or(word);
-            if case == word || case.strip_suffix('s') == Some(word) {
-                1000
-            } else if name.contains(word) {
-                300
-            } else if text.contains(word) {
-                100
-            } else {
-                0
-            }
-        })
-        .sum()
+        .any(|n| n.replace("::", "_").replace('_', "") == words.concat().replace('_', ""));
+    let words = words.iter().map(|said| {
+        // "timers" should find `timer`.
+        let word = said
+            .strip_suffix('s')
+            .filter(|w| w.len() > 2)
+            .unwrap_or(said);
+        let meant = MEANT.iter().any(|(other, names)| {
+            (other == said || *other == word) && names.iter().any(|n| n.eq_ignore_ascii_case(case))
+        });
+        if meant || case == word || case.strip_suffix('s') == Some(word) {
+            1000
+        } else if name.contains(word) {
+            300
+        } else if text.contains(word) {
+            100
+        } else {
+            0
+        }
+    });
+    words.sum::<usize>() + if exact { 10_000 } else { 0 }
 }
 
 #[cfg(test)]
@@ -268,6 +310,16 @@ mod tests {
         for icon in named.chain(listed) {
             assert!(zeile_ui_rune::icon_exists(icon), "{icon}");
         }
+    }
+
+    #[test]
+    fn the_test_a_search_shows_passes_in_a_module_of_the_guide() {
+        let list = snippets()[1];
+        let source = format!("{}{TESTS}", &list[..list.find("\ntest ").unwrap() + 1]);
+        let module =
+            zeile_protocol::compile_plugin(&source, true).unwrap_or_else(|e| panic!("{e}"));
+        let report = morrow::run_tests(&module.program, morrow::Limits::default());
+        assert_eq!((report.passed, report.failed), (1, 0), "{report:#?}");
     }
 
     /// The short claims under "Morrow in a minute".
@@ -343,6 +395,51 @@ test "syntax" {
         for query in ["a", "e", "node", "editor list string"] {
             assert!(api(query).len() < MAX_ANSWER + 4096, "{query}");
         }
+    }
+
+    #[test]
+    fn a_search_understands_what_an_agent_would_say() {
+        let found = |query: &str| -> Vec<&str> {
+            let words: Vec<&str> = query.split([' ', ':']).filter(|w| !w.is_empty()).collect();
+            search(&words)
+                .iter()
+                .take(6)
+                .map(|item| item.name.as_str())
+                .collect()
+        };
+        for (query, names) in [
+            (
+                "bar chart",
+                &[
+                    "NodeKind::Meter",
+                    "NodeKind::Sparkline",
+                    "NodeKind::Drawing",
+                ][..],
+            ),
+            ("mock test", &["tests"]),
+            ("insert text", &["apply_edits", "EditBatch"]),
+            ("status item", &["Surface", "set_status"]),
+            ("click", &["Action", "NodeKind::Button"]),
+        ] {
+            let found = found(query);
+            for name in names {
+                assert!(found.contains(name), "{query}: {found:?}");
+            }
+        }
+        // An exact name comes first, however it is written.
+        for (query, name) in [
+            ("jump to", "jump_to"),
+            ("text edit", "TextEdit"),
+            ("NodeKind::Text", "NodeKind::Text"),
+            ("node kind", "NodeKind"),
+            ("edit", "edit"),
+            ("timer", "timer"),
+            ("test", "tests"),
+        ] {
+            let words = query.to_lowercase();
+            assert_eq!(found(&words)[0], name, "{query}");
+        }
+        assert!(api("mock test").starts_with("/// Tests run on every put."));
     }
 
     #[test]
