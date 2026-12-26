@@ -30,7 +30,7 @@ const fn wish(kind: CapabilityKind) -> &'static str {
         CapabilityKind::GitMutate => "change your Git repository",
         CapabilityKind::WriteForge => "change pull and merge requests",
         CapabilityKind::WriteStorage => "save its own data",
-        CapabilityKind::AsyncWork => "run work in the background",
+        CapabilityKind::AsyncWork => "run timers and tasks in the background",
         CapabilityKind::Terminal => "run commands in a terminal",
         CapabilityKind::Projects => "switch to another project",
         CapabilityKind::Agent => "control your agents",

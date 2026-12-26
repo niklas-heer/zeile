@@ -761,6 +761,9 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
         said.contains("did not change; its timer still runs. "),
         "{said}"
     );
+    // In the words that the person gets to read when they are asked for it.
+    let would = "would run timers and tasks in the background (editor.request_work)";
+    assert_eq!(tested.effects, [would]);
     let tested = w.module(&mut agent, press("label"));
     assert!(tested.effects.is_empty() && tested.diagnostics.is_empty());
     assert_eq!(w.state("live_clock"), "labelled", "nothing was withheld");

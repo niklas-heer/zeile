@@ -26,7 +26,7 @@ pub enum CapabilityKind {
     /// Change the git index, create commits, or check out the branch of a pull or merge
     /// request.
     GitMutate,
-    /// Queue slow background work.
+    /// Run timers and slow tasks in the background.
     AsyncWork,
     /// Read terminal output, its working directory, and detected errors.
     ReadTerminal,
@@ -112,7 +112,7 @@ impl CapabilityKind {
             Self::Navigate => "Move around the editor",
             Self::EditBuffer => "Edit files",
             Self::GitMutate => "Change git",
-            Self::AsyncWork => "Run background work",
+            Self::AsyncWork => "Run timers and tasks in the background",
             Self::ReadTerminal => "Read the terminal",
             Self::ReadAgent => "Read coding-agent activity",
             Self::ReadStats => "Read your usage statistics",
@@ -147,7 +147,7 @@ impl CapabilityKind {
                 "Can stage, unstage, and commit changes in your git repository, and check out the branch of a pull or merge request."
             }
             Self::AsyncWork => {
-                "Can ask Zeile to run slow work, such as refreshing git status, in the background."
+                "Can run timers and slow tasks in the background, such as a countdown or a long calculation."
             }
             Self::ReadTerminal => {
                 "Can read recent terminal output, which may include anything a command printed."
@@ -345,7 +345,7 @@ pub const EDITOR_EXTERNS: &[ExternCapability] = &[
     ext(
         "editor.request_work",
         CapabilityKind::AsyncWork,
-        "queue background work",
+        "run timers and tasks in the background",
     ),
     ext(
         "editor.git_stage",
