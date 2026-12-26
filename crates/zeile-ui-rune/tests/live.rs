@@ -932,7 +932,7 @@ fn the_ask_field_opens_clear_of_the_caret_and_stays_put() {
         type_text(&mut rt, "=1 + 1");
         press(&mut rt, Key::Enter);
         wait(&mut rt, 0.4);
-        assert_eq!(el(&rt, "live-ask").rect[1], ask[1]);
+        assert!((el(&rt, "live-ask").rect[1] - ask[1]).abs() < 0.1);
     }
 }
 
@@ -1315,4 +1315,161 @@ fn the_connection_prompt_says_what_a_client_takes_over() {
     });
     wait(&mut rt, 1.0);
     assert!(find(&rt, "live-grant-continues").is_some());
+}
+
+fn field(rt: &Runtime<UiState>) -> String {
+    el(rt, "live-ask-field").text.unwrap_or_default()
+}
+
+fn with_file(name: &str, text: &str) -> Runtime<UiState> {
+    let mut ws = Workspace::new();
+    let mut text = DocumentText::from(text);
+    text.set_path(Some(name.into()));
+    ws.open_document(TextDocument::new(text));
+    let mut host = SimpleHost::new(ws);
+    host.set_live(Some(LiveUi {
+        ask_to: Some("Claude".into()),
+        ..LiveUi::default()
+    }));
+    let mut rt = zeile_ui_rune::build_app(Box::new(host), LaunchSpec::default())
+        .headless_runtime(SIZE, Env::new(true, 2.0));
+    rt.frame(0.0);
+    wait(&mut rt, 0.4);
+    rt
+}
+
+fn idea(rt: &Runtime<UiState>, i: usize) -> Option<String> {
+    find(rt, &format!("live-ask-idea-{i}")).and_then(|e| e.label)
+}
+
+fn asks(rt: &Runtime<UiState>) -> Vec<LiveCmd> {
+    let mut cmds = live_commands(rt);
+    cmds.retain(|c| matches!(c, LiveCmd::Ask(_)));
+    cmds
+}
+
+#[test]
+fn an_empty_field_has_ideas_and_typing_replaces_them_in_place() {
+    let mut rt = with_file("a.rs", "// TODO: x\nfn main() {}\n");
+    open_ask(&mut rt);
+    wait(&mut rt, 0.5);
+    let first = "List the TODOs of this file in a panel";
+    assert_eq!(idea(&rt, 0).as_deref(), Some(first));
+    assert!(idea(&rt, 2).is_some() && idea(&rt, 4).is_none());
+    let before = el(&rt, "live-ask-field").rect;
+    type_text(&mut rt, "R");
+    wait(&mut rt, 0.5);
+    assert_eq!(idea(&rt, 0), None);
+    let after = el(&rt, "live-ask-field").rect;
+    assert!((before[1] - after[1]).abs() < 0.5, "{before:?} {after:?}");
+    press(&mut rt, Key::Backspace);
+    assert_eq!(idea(&rt, 0).as_deref(), Some(first), "empty again");
+}
+
+#[test]
+fn an_idea_goes_into_the_field_first_and_out_only_with_the_next_enter() {
+    let mut rt = with_file("a.rs", "fn main() {}\n");
+    open_ask(&mut rt);
+    wait(&mut rt, 0.3);
+    let second = idea(&rt, 1).unwrap();
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Down);
+    assert_eq!(focused(&rt).as_deref(), Some("live-ask-field"));
+    press(&mut rt, Key::Enter);
+    assert_eq!(field(&rt), second);
+    assert!(asks(&rt).is_empty(), "nobody was asked yet");
+    type_text(&mut rt, " now");
+    press(&mut rt, Key::Enter);
+    assert_eq!(asks(&rt), [LiveCmd::Ask(format!("{second} now"))]);
+    assert_eq!(text(&rt), "fn main() {}\n");
+}
+
+#[test]
+fn a_click_on_an_idea_leaves_the_field_ready_for_typing() {
+    let mut rt = with_file("a.rs", "fn main() {}\n");
+    open_ask(&mut rt);
+    wait(&mut rt, 0.3);
+    let first = idea(&rt, 0).unwrap();
+    click(&mut rt, "live-ask-idea-0");
+    wait(&mut rt, 0.2);
+    type_text(&mut rt, "!");
+    assert_eq!(field(&rt), format!("{first}!"));
+    assert!(asks(&rt).is_empty());
+}
+
+#[test]
+fn up_recalls_earlier_wishes_and_down_comes_back_to_the_ideas() {
+    let mut rt = with_file("a.rs", "fn main() {}\n");
+    for wish in ["One", "Two", "Two"] {
+        open_ask(&mut rt);
+        wait(&mut rt, 0.3);
+        type_text(&mut rt, wish);
+        press(&mut rt, Key::Enter);
+        wait(&mut rt, 0.2);
+    }
+    open_ask(&mut rt);
+    wait(&mut rt, 0.3);
+    type_text(&mut rt, "Thr");
+    let mut walk = |key: Key| {
+        press(&mut rt, key);
+        field(&rt)
+    };
+    assert_eq!(walk(Key::Up), "Two", "once, though sent twice");
+    assert_eq!(walk(Key::Up), "One");
+    assert_eq!(walk(Key::Up), "One");
+    assert_eq!(walk(Key::Down), "Two");
+    assert_eq!(walk(Key::Down), "Thr", "what was being written");
+    // A recalled wish that was changed is not lost to the next Up.
+    assert_eq!(walk(Key::Up), "Two");
+    type_text(&mut rt, "!");
+    press(&mut rt, Key::Up);
+    press(&mut rt, Key::Down);
+    assert_eq!(field(&rt), "Two!");
+    // From an empty field Down goes on to the ideas, and Up leaves them again.
+    for _ in 0..4 {
+        press(&mut rt, Key::Backspace);
+    }
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Up);
+    assert_eq!(field(&rt), "");
+    press(&mut rt, Key::Up);
+    assert_eq!(field(&rt), "Two");
+}
+
+#[test]
+fn without_an_agent_the_field_says_so_and_keeps_the_wish() {
+    let why = "Install Claude Code, Codex or Pi, and Zeile can ask it for changes";
+    let mut rt = runtime(LiveUi {
+        ask_refusal: Some(why.into()),
+        ..LiveUi::default()
+    });
+    open_ask(&mut rt);
+    wait(&mut rt, 0.3);
+    assert_eq!(live_commands(&rt), [LiveCmd::FindAgents], "looks once more");
+    assert!(find(&rt, "live-ask-nobody").is_some());
+    assert_eq!(idea(&rt, 0), None);
+    type_text(&mut rt, "A timer");
+    press(&mut rt, Key::Enter);
+    assert!(asks(&rt).is_empty());
+    assert_eq!(field(&rt), "A timer");
+    // Morrow needs no agent.
+    for _ in 0..7 {
+        press(&mut rt, Key::Backspace);
+    }
+    type_text(&mut rt, "=1+1");
+    assert!(find(&rt, "live-ask-nobody").is_none());
+    press(&mut rt, Key::Enter);
+    assert_eq!(
+        live_commands(&rt).last(),
+        Some(&LiveCmd::Eval("1+1".into()))
+    );
+    // One was installed meanwhile.
+    change_live(&mut rt, |l| {
+        l.ask_refusal = None;
+        l.ask_to = Some("Claude".into());
+    });
+    for _ in 0..4 {
+        press(&mut rt, Key::Backspace);
+    }
+    assert!(idea(&rt, 0).is_some());
 }

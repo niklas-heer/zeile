@@ -8,6 +8,7 @@
 mod ask;
 mod bar;
 mod grant;
+mod ideas;
 mod layout;
 mod mark;
 mod model;
@@ -26,6 +27,23 @@ pub use model::{
 use crate::host::UiCommand;
 use crate::state::UiState;
 use crate::theme::Theme;
+
+const MAC: bool = cfg!(target_os = "macos");
+const ASK_KEYS: [&str; 3] = if MAC {
+    ["⌃", "⌥", "Space"]
+} else {
+    ["Ctrl", "Alt", "Space"]
+};
+const PAUSE_KEYS: [&str; 3] = if MAC {
+    ["⌃", "⌥", "Esc"]
+} else {
+    ["Ctrl", "Alt", "Esc"]
+};
+pub(crate) const POINT_KEYS: [&str; 3] = if MAC {
+    ["⇧", "⌘", "I"]
+} else {
+    ["Ctrl", "Shift", "I"]
+};
 
 /// The window's own state for live sessions. What is happening comes from the host.
 #[derive(Default)]
@@ -262,15 +280,22 @@ pub(crate) fn prompt(s: &UiState, t: &Theme, window: (f32, f32)) -> Option<El> {
     grant::modal(s, t, window)
 }
 
-/// Keeps a toast clear of the bar: how far to lift the stack in the bottom right corner.
+/// Keeps a toast clear of the bar and the Ask field: how far to lift the stack in the bottom
+/// right corner.
 pub(crate) fn toast_lift(s: &UiState, cx: &Cx<UiState>, toast_w: f32) -> f32 {
-    if !bar::shown(s) || s.live.place.now() != place::Place::Bottom {
+    if s.live.place.now() != place::Place::Bottom {
         return 0.0;
     }
     let (w, h) = cx.window_size();
-    cx.window_layout(bar::DOCK)
-        .filter(|[x, _, bw, _]| x + bw + 12.0 > w - toast_w)
-        .map_or(0.0, |[_, y, ..]| (h - y).max(0.0))
+    [
+        bar::shown(s).then_some(bar::DOCK),
+        s.live.ask.open.then_some(ask::BOX),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|key| cx.window_layout(key))
+    .filter(|[x, _, bw, _]| x + bw + 12.0 > w - toast_w)
+    .fold(0.0, |lift, [_, y, ..]| lift.max(h - y))
 }
 
 /// The violet dot of someone at work, or its outline while they wait.

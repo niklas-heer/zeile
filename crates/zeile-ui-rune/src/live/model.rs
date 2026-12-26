@@ -26,6 +26,8 @@ pub struct LiveUi {
     pub layout_request: Option<LiveLayoutRequest>,
     /// The agent that gets the next [`LiveCmd::Ask`], if one would.
     pub ask_to: Option<String>,
+    /// Why nobody would get it, and what to do about that. One sentence.
+    pub ask_refusal: Option<String>,
     /// Grows with every [`LiveCmd::Ask`] that reached nobody. The field then gives the
     /// wish back.
     pub refused_asks: u64,
@@ -148,6 +150,8 @@ pub struct LiveModuleLayout {
 pub enum LiveCmd {
     /// Hand this wish to the agent.
     Ask(String),
+    /// Look again for agents on this computer: there was none to ask.
+    FindAgents,
     /// Evaluate a Morrow expression, without the leading `=`, and report it in
     /// [`LiveUi::eval`].
     Eval(String),

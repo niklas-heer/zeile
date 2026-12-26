@@ -19,7 +19,13 @@ A *live module* is one such addition: a small Morrow program with the same inter
 
 ### Ask field
 
-Press `Ctrl+Alt+Space`, type what you want and press Enter. The agent works in the background, and a notification tells you when it is done. The field shows which agent gets your request. The first one starts a new thread with your default provider. That thread may change the window but not your text.
+Press `Ctrl+Alt+Space`, type what you want and press Enter. The field shows which agent gets your request. The first one starts a new thread with your default provider. That thread may change the window but not your text.
+
+An empty field has a few ideas that fit the open file. Choose one with `Down` and Enter, or click it. It goes into the field, so you can change it first. Press Enter again to send it. `Up` brings back what you asked before in this window, and `Down` returns to what you were writing.
+
+The agent works in the background, and a notification tells you when it is done.
+
+You need Claude Code, Codex or Pi for this. If none is installed, the field says so and looks again each time you open it.
 
 To talk about something you see, press `Ctrl+Shift+I` in the field and click it. Your request then names that control.
 

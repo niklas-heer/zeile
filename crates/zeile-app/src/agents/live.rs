@@ -125,7 +125,7 @@ impl AgentStudio {
                     .filter(ready)
                     .find(|p| live_agent_support(&p.id).is_ok())
             })
-            .ok_or("Install Claude Code, Codex or Pi first, so that Zeile has an agent to ask")?;
+            .ok_or("Install Claude Code, Codex or Pi, and Zeile can ask it for changes")?;
         // Someone else's agent must not get the wish instead, so this is not a fallback.
         live_agent_support(&provider.id)
             .map_err(|why| format!("{why}. Choose Claude Code, Codex or Pi in Agent Studio"))?;
@@ -260,14 +260,14 @@ impl Controller {
         Ok(link)
     }
 
-    /// The name of the agent [`Self::ask_live_agent`] would hand the next wish to, `None`
-    /// if it would refuse.
-    pub(crate) fn live_ask_target(&self) -> Option<String> {
-        let provider = match self.agents.ask_target(&self.root).ok()? {
+    /// The name of the agent [`Self::ask_live_agent`] would hand the next wish to, or why it
+    /// would refuse.
+    pub(crate) fn live_ask_target(&self) -> Result<String, String> {
+        let provider = match self.agents.ask_target(&self.root)? {
             AskTarget::Thread(t) => &t.provider_id,
             AskTarget::New(provider) => &provider.id,
         };
-        Some(self.agents.agent_name(provider))
+        Ok(self.agents.agent_name(provider))
     }
 
     /// Hands a wish from the Ask field to the live agent, or to a new thread with the
@@ -915,8 +915,8 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
             let named = c.live_ask_target();
             let before = c.agents.threads.len();
             let told = c.ask_live_agent("Show a timer".into());
-            assert_eq!(named.is_some(), told.is_ok(), "{told:?}");
-            (named, c.agents.threads.len() - before)
+            assert_eq!(named.is_ok(), told.is_ok(), "{told:?}");
+            (named.ok(), c.agents.threads.len() - before)
         };
         let (named, new) = asked(&mut c);
         assert_eq!((named.as_deref(), new), (Some("Codex CLI"), 1));
@@ -1053,6 +1053,37 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
         );
         let endless = last_words(&"é".repeat(500));
         assert_eq!(endless.chars().count(), ANSWER_CHARS + 1);
+    }
+
+    #[test]
+    fn without_an_agent_the_field_knows_why_and_nothing_is_searched_in_tests() {
+        let (dir, mut c) = studio("live-ask-nobody");
+        c.agents.providers.clear();
+        let why = c.live_ask_target().unwrap_err();
+        assert!(why.starts_with("Install Claude Code, Codex or Pi"), "{why}");
+        c.find_agents();
+        c.poll_agent_models();
+        assert!(c.live_ask_target().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Looking for agents runs away from the window, and what it finds can be asked.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_installed_later_is_found_without_a_restart() {
+        let mut t = Turns::new("live-find-agents");
+        t.token();
+        t.end(0);
+        t.settled(ThreadStatus::Done);
+        let id = t.id.clone();
+        t.c.end_agent_live(&id);
+        t.c.agents.providers.clear();
+        t.c.agents_changed();
+        t.until("the reason", |t| t.c.live_ui()?.ask_refusal.clone());
+        t.c.live_command(zeile_ui_rune::LiveCmd::FindAgents);
+        assert!(t.c.live_ask_target().is_err(), "nothing waited for it");
+        t.until("Claude Code", |t| t.c.live_ui()?.ask_to.clone());
+        assert_eq!(t.c.live_ui().unwrap().ask_refusal, None);
     }
 
     #[test]

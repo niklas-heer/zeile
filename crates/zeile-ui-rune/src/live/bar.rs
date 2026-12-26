@@ -193,7 +193,7 @@ fn bar(s: &UiState, t: &Theme, live: &LiveUi, width: f32) -> El {
             &fit,
             Button {
                 help: "Stop and hide live changes",
-                keys: &["Ctrl", "Alt", "Esc"],
+                keys: &super::PAUSE_KEYS,
                 ..Button::new("pause", "pause", "Pause")
             },
             |s, _| super::pause(s),
@@ -525,10 +525,7 @@ fn button(t: &Theme, fit: &Fit, b: Button, press: impl Fn(&mut UiState, &mut Tx)
         icons::glyph(b.icon, 12.0, color)
     };
     let (help, keys) = if b.id == "ask" {
-        (
-            "Say what should change",
-            ["Ctrl", "Alt", "Space"].as_slice(),
-        )
+        ("Say what should change", super::ASK_KEYS.as_slice())
     } else {
         (help, b.keys)
     };

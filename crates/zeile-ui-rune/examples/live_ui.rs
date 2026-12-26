@@ -3,7 +3,7 @@
 //! `cargo run -p zeile-ui-rune --example live_ui -- SCENE [light] [RUNE FLAGS...]`, for
 //! example `... -- card light --snap card.png --size 1280x800 --scale 2 --settle`. Scenes:
 //! `bar`, `idle`, `card`, `paused`, `ask`, `eval`, `grant`, `waiting`, `approve`, `keep`,
-//! `pulse`, `follow`.
+//! `pulse`, `follow`, `first`, `nobody`.
 
 use std::path::PathBuf;
 
@@ -226,6 +226,16 @@ fn stage(host: &mut SimpleHost, scene: &str) {
             live.changes[1].state = LiveChangeState::RolledBack("it failed five times".into());
             live.changes[2].state = LiveChangeState::Waiting;
         }
+        "first" | "nobody" => {
+            live.clients.clear();
+            live.changes.clear();
+            if scene == "nobody" {
+                live.ask_to = None;
+                live.ask_refusal = Some(
+                    "Install Claude Code, Codex or Pi, and Zeile can ask it for changes".into(),
+                );
+            }
+        }
         "paused" => live.paused = true,
         "eval" => {
             live.eval = Some(LiveEvalView {
@@ -303,7 +313,7 @@ fn stage(host: &mut SimpleHost, scene: &str) {
         }
         _ => {}
     }
-    if matches!(scene, "ask" | "eval") {
+    if matches!(scene, "ask" | "eval" | "first" | "nobody") {
         host.request_live_ask();
     }
     host.set_live(Some(live));

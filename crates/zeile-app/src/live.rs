@@ -1307,6 +1307,7 @@ impl Controller {
                 }
             }
             LiveCmd::Eval(expression) => self.evaluate_line(expression),
+            LiveCmd::FindAgents => self.find_agents(),
             LiveCmd::Undo { to } => self.undo_live_changes(to),
             LiveCmd::Pause => self.pause_live(),
             LiveCmd::Resume => self.resume_live(),
@@ -1612,6 +1613,10 @@ impl Controller {
             .filter(|s| s.is_connected() || live.sessions.is_working(s))
             .collect();
         sessions.sort_by_key(|s| std::cmp::Reverse(s.acted));
+        let (ask_to, ask_refusal) = match self.live_ask_target() {
+            Ok(name) => (Some(name), None),
+            Err(why) => (None, Some(why)),
+        };
         let next = LiveUi {
             clients: sessions
                 .into_iter()
@@ -1639,7 +1644,8 @@ impl Controller {
             eval: old.eval.clone(),
             pulses: live.pulses.clone(),
             layout_request: old.layout_request.clone(),
-            ask_to: self.live_ask_target(),
+            ask_to,
+            ask_refusal,
             refused_asks: live.refused_asks,
         };
         if live.ui.as_ref() != Some(&next) {

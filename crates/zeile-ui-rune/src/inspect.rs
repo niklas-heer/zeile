@@ -236,7 +236,7 @@ pub(crate) fn toolbar_toggle(s: &UiState, t: &Theme, compact: bool) -> El {
             } else {
                 "Inspect element"
             })
-            .help_keys(["Ctrl", "Shift", "I"])
+            .help_keys(crate::live::POINT_KEYS)
             .on_press(|s: &mut UiState| toggle(s))
             .child(icons::glyph(
                 "zoom-in",

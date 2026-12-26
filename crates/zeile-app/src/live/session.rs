@@ -222,9 +222,14 @@ impl Controller {
     /// The Ask field names the agent that gets the next wish, also while Agent Studio is
     /// closed, so it has to follow when that is another one.
     pub(crate) fn check_ask_target(&mut self) {
-        if let Some(ui) = self.live_ui()
-            && ui.ask_to != self.live_ask_target()
-        {
+        let Some(ui) = self.live_ui() else {
+            return;
+        };
+        let known = match self.live_ask_target() {
+            Ok(name) => ui.ask_to.as_ref() == Some(&name),
+            Err(why) => ui.ask_refusal.as_ref() == Some(&why),
+        };
+        if !known {
             self.live.changed();
         }
     }
