@@ -147,7 +147,7 @@ impl LiveState {
     }
 
     /// The window has to hear about something.
-    fn changed(&mut self) {
+    pub(crate) fn changed(&mut self) {
         self.dirty = true;
     }
 
@@ -1426,10 +1426,12 @@ impl Controller {
                 })
                 .collect(),
             paused: live.paused,
-            grant: live.sessions.grant_prompt(),
+            grant: self.live_grant_prompt(),
             eval: old.eval.clone(),
             pulses: live.pulses.clone(),
             layout_request: old.layout_request.clone(),
+            ask_to: self.live_ask_target(),
+            refused_asks: 0,
         };
         if live.ui.as_ref() != Some(&next) {
             self.live.ui = Some(next);
