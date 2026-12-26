@@ -527,6 +527,8 @@ fn reset(c: &mut Controller) {
     c.ws = Workspace::new();
     c.live_notes = Default::default();
     c.compact_chrome = false;
+    c.closed_panels.clear();
+    c.panel_request = None;
     c.authoring = Default::default();
     c.decorations.clear();
     c.symbols.clear();

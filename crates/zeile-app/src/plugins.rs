@@ -986,7 +986,8 @@ impl Controller {
     /// The plugin's buffer is shown in a pane or its panel in the sidebar.
     pub(crate) fn plugin_visible(&self, name: &str) -> bool {
         self.live_docked(name)
-            || self.config.config().layout.panels.contains_key(name)
+            || (self.config.config().layout.panels.contains_key(name)
+                && !self.closed_panels.contains(name))
             || (name == VAULT_PLUGIN && self.graph_pane().is_some())
             || self.sidebar_plugin.as_deref() == Some(name)
             || self.plugin_pane_shown(name)
@@ -1176,6 +1177,7 @@ impl Controller {
                 .panels
                 .keys()
                 .filter(|n| self.plugins.plugin(n).is_some_and(|p| p.is_runnable()))
+                .filter(|n| !self.closed_panels.contains(*n))
                 .cloned(),
         );
         names.extend(self.live_dock_names());
@@ -1205,6 +1207,9 @@ impl Controller {
 
     /// Shows a plugin's panel in the sidebar.
     pub(crate) fn show_sidebar(&mut self, name: &str) {
+        if self.open_closed_panel(name) {
+            return;
+        }
         if self.replace_sidebar_plugin(name) {
             return;
         }

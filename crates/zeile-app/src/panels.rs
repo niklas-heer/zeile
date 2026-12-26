@@ -1,0 +1,210 @@
+//! Closing docked plugin panels and opening them again.
+//!
+//! A closed panel is off this window only. The plugin stays installed, a live module keeps
+//! running, and `config.mr` stays as it is, so nothing is lost and nothing has to be asked.
+
+use zeile_core::Severity;
+use zeile_protocol::live::live_plugin_name;
+
+use crate::controller::Controller;
+use crate::live::{MAX_DOCKS, bare};
+
+impl Controller {
+    /// The plugins whose panels are open, in the sidebar or docked beside it.
+    pub(crate) fn open_panels(&self) -> Vec<String> {
+        use zeile_ui_rune::EditorHost;
+        let sidebar = self.sidebar.iter().map(|p| p.plugin.clone());
+        let docked = self.shown_layout().panels.into_keys();
+        sidebar
+            .chain(docked.filter(|name| self.dock_panel(name).is_some()))
+            .collect()
+    }
+
+    /// Takes the panel of `name` off the window.
+    pub(crate) fn close_panel(&mut self, name: &str) {
+        if !self.open_panels().iter().any(|open| open == name) {
+            self.status(Severity::Warning, format!("No open panel is named {name}"));
+            return;
+        }
+        if self.sidebar_plugin.as_deref() == Some(name) {
+            self.sidebar.clear();
+            self.sidebar_plugin = None;
+        }
+        let shown = bare(name).to_owned();
+        if self.config.config().layout.panels.contains_key(name) || self.live_docked(name) {
+            self.closed_panels.insert(name.to_owned());
+        }
+        let still = if self.is_live(name) {
+            " It keeps running."
+        } else {
+            ""
+        };
+        self.status(
+            Severity::Info,
+            format!("Closed {shown}.{still} :panel {shown} opens it again."),
+        );
+        self.bump();
+    }
+
+    /// Puts the closed panel of `name` back where it docks. Returns `false` when it is not
+    /// closed.
+    pub(crate) fn open_closed_panel(&mut self, name: &str) -> bool {
+        if !self.closed_panels.contains(name) {
+            return false;
+        }
+        if self.say_live_held(name) {
+            return true;
+        }
+        if self.shown_layout().panels.len() >= MAX_DOCKS {
+            self.status(
+                Severity::Warning,
+                format!("The window docks {MAX_DOCKS} panels. Close one of them first."),
+            );
+            return true;
+        }
+        self.closed_panels.remove(name);
+        self.leave_zen_for_panel();
+        self.refresh_plugin_now(name);
+        self.panel_request = Some(name.to_owned());
+        self.bump();
+        true
+    }
+
+    /// `:panel NAME` and `:panel close NAME`.
+    pub(crate) fn panel_line(&mut self, arg: &str) {
+        let (close, name) = match arg.split_once(' ') {
+            Some(("close", name)) => (true, name.trim()),
+            _ => (
+                arg == "close" && self.plugins.plugin("close").is_none(),
+                arg,
+            ),
+        };
+        if !close {
+            let live = live_plugin_name(name).filter(|live| self.closed_panels.contains(live));
+            let name = live.unwrap_or_else(|| name.to_owned());
+            self.show_sidebar(&name);
+            return;
+        }
+        let open = self.open_panels();
+        let named = |n: &&String| n.as_str() == name || bare(n) == name;
+        match (open.iter().find(named), open.as_slice()) {
+            (Some(plugin), _) => self.close_panel(&plugin.clone()),
+            (None, [only]) if arg == "close" => self.close_panel(&only.clone()),
+            (None, _) if arg == "close" => {
+                self.status(Severity::Info, "Usage: :panel close NAME");
+            }
+            _ => self.close_panel(name),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zeile_core::{KeyInput, LogicalKey};
+    use zeile_ui_rune::{EditorHost, UiCommand, UiOverlay};
+
+    use crate::controller::{Controller, ControllerOptions};
+
+    fn controller(name: &str) -> Controller {
+        let dir = crate::test_dir(name);
+        let config = dir.join("config.mr");
+        std::fs::write(
+            &config,
+            "import editor\n\npub pure fn config() -> editor.EditorConfig {\n    \
+             editor.EditorConfig(layout: editor.EditorLayout(panels: [\n        \
+             \"outline\": editor.SidebarSide::Right,\n        \
+             \"diagnostics\": editor.SidebarSide::Right,\n    ]))\n}\n",
+        )
+        .unwrap();
+        let mut c = Controller::new(ControllerOptions {
+            config_path: Some(config),
+            ..ControllerOptions::isolated(&dir)
+        });
+        assert_eq!(c.config.last_error(), None);
+        c.refresh_open_plugins();
+        assert_eq!(c.open_panels(), ["diagnostics", "outline"]);
+        c
+    }
+
+    fn status(c: &Controller) -> String {
+        c.ws.status().map(|m| m.text.clone()).unwrap_or_default()
+    }
+
+    /// The rows of the command palette for `query`, and picks the first.
+    fn pick(c: &mut Controller, query: &str) -> Vec<String> {
+        c.command(UiCommand::OpenCommandPalette);
+        for ch in query.chars() {
+            c.handle_key(KeyInput::char(ch));
+        }
+        let Some(UiOverlay::Picker(p)) = c.overlay() else {
+            panic!("the palette is open");
+        };
+        let rows = p.rows.iter().map(|r| r.label.clone()).collect();
+        c.handle_key(KeyInput::new(LogicalKey::Enter));
+        rows
+    }
+
+    #[test]
+    fn the_palette_closes_a_panel_and_opens_it_again() {
+        let mut c = controller("panels-palette");
+        let before = c.config.config().clone();
+        let rows = pick(&mut c, "close panel");
+        assert_eq!(
+            rows[..2],
+            ["Close panel: diagnostics", "Close panel: outline"]
+        );
+        assert_eq!(c.open_panels(), ["outline"]);
+        assert!(c.panel_closed("diagnostics"));
+        assert!(!c.chrome().layout.panels.contains_key("diagnostics"));
+        // The plugin stays, and so does the file.
+        assert!(c.plugins.plugin("diagnostics").is_some());
+        assert_eq!(*c.config.config(), before);
+        assert!(status(&c).contains(":panel diagnostics"), "{}", status(&c));
+
+        let rows = pick(&mut c, "open panel");
+        assert_eq!(rows[0], "Open panel: diagnostics");
+        assert_eq!(c.open_panels(), ["diagnostics", "outline"]);
+        // The window brings it to the front of its column.
+        assert_eq!(c.take_panel_request().as_deref(), Some("diagnostics"));
+        assert_eq!(c.take_panel_request(), None);
+    }
+
+    #[test]
+    fn the_command_line_closes_by_name_and_opens_where_it_docked() {
+        let mut c = controller("panels-line");
+        c.panel_line("close");
+        assert!(status(&c).contains("Usage"), "which one is not clear");
+        c.panel_line("close nothing");
+        assert!(status(&c).contains("No open panel"), "{}", status(&c));
+        c.panel_line("close outline");
+        assert_eq!(c.open_panels(), ["diagnostics"]);
+        c.panel_line("outline");
+        assert_eq!(
+            c.sidebar_plugin, None,
+            "back at its edge, not in the sidebar"
+        );
+        assert_eq!(c.open_panels(), ["diagnostics", "outline"]);
+        // A panel in the sidebar closes the same way.
+        c.panel_line("git_status");
+        assert_eq!(c.sidebar_plugin.as_deref(), Some("git_status"));
+        c.panel_line("close git_status");
+        assert_eq!(c.sidebar_plugin, None);
+        assert!(!c.panel_closed("git_status"), "it has no edge to return to");
+    }
+
+    #[test]
+    fn a_panel_added_to_the_layout_again_shows() {
+        let mut c = controller("panels-config");
+        c.close_panel("outline");
+        let mut next = c.config.config().clone();
+        next.font_size += 1;
+        assert!(c.use_config(&next));
+        assert!(c.panel_closed("outline"), "another setting changes nothing");
+        let side = next.layout.panels.remove("outline").unwrap();
+        assert!(c.use_config(&next));
+        next.layout.panels.insert("outline".into(), side);
+        assert!(c.use_config(&next));
+        c.refresh_open_plugins();
+        assert_eq!(c.open_panels(), ["diagnostics", "outline"]);
+    }
+}

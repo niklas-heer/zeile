@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use zeile_core::{DocumentText, Mode, TextDocument, Workspace};
 use zeile_protocol::{Action, EditorLayout, NodeKind, SidebarSide, UiDocument, UiNode};
-use zeile_ui_rune::{EditorHost, LaunchSpec, SidebarPanel, SimpleHost, UiState};
+use zeile_ui_rune::{EditorHost, LaunchSpec, SidebarPanel, SimpleHost, UiCommand, UiState};
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
 
@@ -251,6 +251,10 @@ fn press(rt: &mut Runtime<UiState>, key: Key) {
     settle(rt);
 }
 
+fn commands(rt: &Runtime<UiState>) -> &[UiCommand] {
+    rt.state.host_as::<SimpleHost>().unwrap().commands()
+}
+
 fn ask_for(rt: &mut Runtime<UiState>, plugin: &str) {
     let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
     host.request_panel(plugin);
@@ -343,6 +347,11 @@ fn panels_stack_in_one_column_and_become_tabs_with_the_newest_in_front() {
     assert_eq!(front(&rt), [0]);
     ask_for(&mut rt, "c");
     assert_eq!(front(&rt), [2]);
+    // One that comes back is the newest.
+    rt.click("dock-2-close");
+    settle(&mut rt);
+    ask_for(&mut rt, "c");
+    assert_eq!(front(&rt), [2]);
 }
 
 #[test]
@@ -364,6 +373,42 @@ fn what_someone_typed_survives_behind_a_tab_and_in_the_bar() {
         let second = text(&mut rt);
         assert_eq!(second.matches('!').count(), 2, "{first} {second}");
     }
+}
+
+#[test]
+fn a_panel_closes_with_the_mouse_and_the_keyboard() {
+    let close = |rt: &Runtime<UiState>, name: &str| {
+        let closed = UiCommand::ClosePanel(name.to_owned());
+        commands(rt).contains(&closed)
+    };
+    let mut rt = window((900.0, 600.0), &RIGHT[..2], None);
+    rt.click("dock-1-close");
+    settle(&mut rt);
+    assert!(close(&rt, "b") && !shows(&rt, "dock-1-sidebar"));
+    assert!(shows(&rt, "dock-0-sidebar"), "the other one stays");
+
+    press(&mut rt, Key::Function(6));
+    for _ in 0..2 {
+        press(&mut rt, Key::Tab);
+    }
+    assert_eq!(focused(&rt).as_deref(), Some("dock-0-close"));
+    press(&mut rt, Key::Enter);
+    assert!(close(&rt, "a") && !shows(&rt, "dock-0-sidebar"));
+    assert_eq!(focused(&rt), None, "the keyboard is back in the text");
+    assert!(near(rect_of(&rt, "panes")[2], 900.0));
+
+    // So does one that floats, and one in the bar.
+    let mut rt = window((900.0, 600.0), &[("a", SidebarSide::Floating)], None);
+    rt.click("dock-0-close");
+    settle(&mut rt);
+    assert!(close(&rt, "a") && !shows(&rt, "dock-0-sidebar"));
+    let mut rt = window((420.0, 400.0), &RIGHT[..2], None);
+    rt.click("dock-0-folded");
+    settle(&mut rt);
+    rt.click("dock-0-close");
+    settle(&mut rt);
+    assert!(close(&rt, "a") && !shows(&rt, "dock-0-folded"));
+    assert!(shows(&rt, "dock-1-folded"));
 }
 
 #[test]

@@ -3507,6 +3507,11 @@ fn the_shell_scenes_show_what_they_promise() {
     assert!(c.ws.keymap().is_pending());
     assert!(c.overlay().is_none());
 
+    c.apply_scene("panels");
+    c.close_panel("outline");
+    c.apply_scene("panels");
+    assert_eq!(c.open_panels(), ["diagnostics", "git_status", "outline"]);
+
     c.apply_scene("light");
     assert_eq!(c.theme_id, "zeile-light");
     assert!(!c.theme().dark);

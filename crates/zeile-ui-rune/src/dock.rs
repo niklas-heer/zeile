@@ -718,7 +718,7 @@ impl Frame<'_> {
                 name,
                 crate::panel::render_document_with_inputs(t, name, &p.document, &s.panel_inputs),
             ));
-        (Some(header(t, id, &self.name(id), side)), scroll)
+        (Some(header(t, id, name, &self.name(id), side)), scroll)
     }
 
     /// Panel `id` as one of several in a column, a strip or the drawer.
@@ -1029,7 +1029,7 @@ fn chip_text(t: &Theme, name: String, on: bool) -> El {
 }
 
 /// The title of a docked panel: a press moves it on, and buttons detach and close it.
-fn header(t: &Theme, id: Dock, shown: &str, side: SidebarSide) -> El {
+fn header(t: &Theme, id: Dock, plugin: &str, shown: &str, side: SidebarSide) -> El {
     let next = match side {
         SidebarSide::Left => SidebarSide::Bottom,
         SidebarSide::Bottom => SidebarSide::Right,
@@ -1079,12 +1079,29 @@ fn header(t: &Theme, id: Dock, shown: &str, side: SidebarSide) -> El {
         Some(2) => detach::<2>,
         _ => detach::<3>,
     };
-    row().w_full().center_y().shrink_by(0.).child(title).child(
-        button("detach", "external-link")
-            .label(format!("Detach {shown}"))
-            .help("Open in a separate window · close to dock again")
-            .on_press(detach),
-    )
+    let plugin = plugin.to_owned();
+    row()
+        .w_full()
+        .center_y()
+        .shrink_by(0.)
+        .child(title)
+        .child(
+            button("detach", "external-link")
+                .label(format!("Detach {shown}"))
+                .help("Open in a separate window · close to dock again")
+                .on_press(detach),
+        )
+        .child(
+            button("close", "x")
+                .label(format!("Close {shown}"))
+                .help("Close this panel · “Open panel” in the command palette brings it back")
+                .on_press(move |s: &mut UiState, tx: &mut Tx| {
+                    if tx.focus_within(&id.key("sidebar")) {
+                        tx.blur();
+                    }
+                    s.host.command(UiCommand::ClosePanel(plugin.clone()));
+                }),
+        )
 }
 
 /// The resize grip on the edge of a column or strip that faces the panes. Drag it to resize

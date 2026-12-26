@@ -1635,6 +1635,42 @@ fn a_kept_module_goes_on_where_it_was() {
 }
 
 #[test]
+fn a_closed_live_panel_keeps_running_and_opens_where_it_was() {
+    let mut w = Window::open("live-close-panel");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let place = || LivePlace::Right;
+    w.module(&mut agent, put("tally", &tally("A", 1), None, place()));
+    w.click("live_tally", "add");
+    w.c.command(UiCommand::ClosePanel("live_tally".into()));
+    w.frame();
+    assert!(!w.docked("live_tally"));
+    // Nothing is lost: it runs, its state is there, and Undo still knows the change.
+    assert_eq!(w.state("live_tally"), r#"{"count":1}"#);
+    assert_eq!(w.c.live.changes.len(), 1);
+
+    // The agent learns of it and cannot open it over the person's choice.
+    let seen = w.module(&mut agent, put("tally", &tally("B", 1), Some(1), place()));
+    let told = format!("{:?}", seen.diagnostics);
+    assert!(told.contains("The person closed its panel"), "{told}");
+    assert!(!w.docked("live_tally"));
+
+    w.c.panel_line("tally");
+    w.frame();
+    assert!(w.docked("live_tally"));
+    assert_eq!(w.title("live_tally").as_deref(), Some("B"));
+
+    // Kept while it is closed, it stays closed here and docks in the next window.
+    w.c.command(UiCommand::ClosePanel("live_tally".into()));
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("tally");
+    assert!(!w.docked("tally") && w.c.panel_closed("tally"));
+    let config = std::fs::read_to_string(w.dir.join("config/config.mr")).unwrap();
+    assert!(config.contains("\"tally\": "), "{config}");
+    w.c.command(UiCommand::OpenPanel("tally".into()));
+    assert!(w.docked("tally"));
+}
+
+#[test]
 fn keep_finishes_after_the_agent_took_the_module_away() {
     let mut w = Window::open("live-keep-gone");
     let mut agent = w.granted("Agent", LiveScope::Interface);

@@ -75,7 +75,7 @@ const CHANGED_LOOK: &str = "changed how the window looks";
 /// How long an answer stays once the person is back at the keyboard.
 const NEWS_FOR: Duration = Duration::from_secs(20);
 /// Panels the window docks besides the sidebar.
-const MAX_DOCKS: usize = 4;
+pub(crate) const MAX_DOCKS: usize = 4;
 
 /// Where an answer goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -948,7 +948,9 @@ impl Controller {
 
     /// Live panels the window has room for. The person's own always keep theirs.
     fn dock_room(&self) -> usize {
-        MAX_DOCKS.saturating_sub(self.config.config().layout.panels.len())
+        let own = &self.config.config().layout.panels;
+        let shown = own.keys().filter(|n| !self.closed_panels.contains(*n));
+        MAX_DOCKS.saturating_sub(shown.count())
     }
 
     /// Every live module that belongs at an edge, the latest first.
@@ -957,6 +959,7 @@ impl Controller {
             .placed
             .iter()
             .rev()
+            .filter(|name| !self.closed_panels.contains(*name))
             .filter_map(|name| {
                 let plugin = self.plugins.plugin(name).filter(|p| p.is_runnable())?;
                 Some((name.clone(), side_of(&plugin.live()?.place)?))
@@ -1005,6 +1008,11 @@ impl Controller {
                         "It shows the next time the person opens {id}."
                     )));
                 }
+            }
+            place if side_of(place).is_some() && self.closed_panels.contains(name) => {
+                advice.push(warning(
+                    "The person closed its panel. It keeps running, and they can open it again.",
+                ));
             }
             place if side_of(place).is_some() => {
                 let known = self.plugins.plugin(name).is_some();
@@ -1128,6 +1136,7 @@ impl Controller {
     /// Cleans up after a module that no longer exists.
     fn live_module_gone(&mut self, name: &str) {
         self.forget_activity(name);
+        self.closed_panels.remove(name);
         self.live.storage.remove(name);
         self.live.placed.retain(|n| n != name);
         if self.live.paused_panel.as_deref() == Some(name) {
@@ -1747,7 +1756,12 @@ impl Controller {
             let _ = writeln!(text, "Sidebar: {name}");
         }
         for (name, side) in &self.config.config().layout.panels {
-            let _ = writeln!(text, "Docked {side:?}: {name}");
+            let closed = if self.closed_panels.contains(name) {
+                " (closed by the person)"
+            } else {
+                ""
+            };
+            let _ = writeln!(text, "Docked {side:?}: {name}{closed}");
         }
         let modules = self.plugins.live_modules();
         if !modules.is_empty() {

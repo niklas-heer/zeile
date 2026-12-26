@@ -79,6 +79,11 @@ pub trait EditorHost: std::any::Any {
         None
     }
 
+    /// The person closed the docked panel of this plugin and can open it again.
+    fn panel_closed(&self, _name: &str) -> bool {
+        false
+    }
+
     /// Consume a request to bring the panel of a plugin into view.
     fn take_panel_request(&mut self) -> Option<String> {
         None
@@ -382,6 +387,10 @@ pub enum UiCommand {
         pane: PaneId,
         line: usize,
     },
+    /// Take the docked panel of a plugin off the window. The plugin keeps running.
+    ClosePanel(String),
+    /// Put a closed panel back where it docks.
+    OpenPanel(String),
     /// Open or focus a plugin's generated buffer (`outline`, `diagnostics`, `git_status`).
     OpenPluginBuffer(String),
     OpenFilePicker,

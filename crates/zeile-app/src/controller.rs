@@ -308,6 +308,10 @@ pub struct Controller {
     /// Plugin shown in the sidebar.
     pub(crate) sidebar_plugin: Option<String>,
     pub(crate) sidebar: Vec<SidebarPanel>,
+    /// Docked panels the person closed in this window.
+    pub(crate) closed_panels: BTreeSet<String>,
+    /// The panel the window should bring into view.
+    pub(crate) panel_request: Option<String>,
     pub(crate) overlay: Option<OverlayState>,
     pub(crate) gallery_job: Option<crate::gallery::GalleryJob>,
     pub(crate) last_env_launch: Option<EnvLaunchRecord>,
@@ -501,6 +505,8 @@ impl Controller {
             plugin_buffers: BTreeMap::new(),
             sidebar_plugin: None,
             sidebar: Vec::new(),
+            closed_panels: BTreeSet::new(),
+            panel_request: None,
             overlay: None,
             gallery_job: None,
             last_env_launch: None,
@@ -2364,7 +2370,7 @@ impl Controller {
                     },
                     "plugin-mode" => self.toggle_plugin_mode(arg),
                     "plugin-source" => self.inspect_plugin_source(arg, ""),
-                    _ => self.show_sidebar(arg),
+                    _ => self.panel_line(arg),
                 }
                 true
             }
@@ -3263,8 +3269,17 @@ impl EditorHost for Controller {
             .then_some(UiCommand::RunCommand(CommandId::ExportWrappedPng))
     }
 
+    fn panel_closed(&self, name: &str) -> bool {
+        self.closed_panels.contains(name)
+    }
+
+    fn take_panel_request(&mut self) -> Option<String> {
+        self.panel_request.take()
+    }
+
     fn dock_panel(&self, name: &str) -> Option<SidebarPanel> {
         if self.sidebar_plugin.as_deref() == Some(name)
+            || self.closed_panels.contains(name)
             || !(self.config.config().layout.panels.contains_key(name) || self.live_docked(name))
             || self
                 .plugin_buffer(name)
@@ -3546,6 +3561,10 @@ impl EditorHost for Controller {
                     p.folds
                         .retain(|&(s, _)| s + 1 != start_line && s != start_line);
                 }
+            }
+            UiCommand::ClosePanel(name) => self.close_panel(&name),
+            UiCommand::OpenPanel(name) => {
+                self.open_closed_panel(&name);
             }
             UiCommand::OpenPluginBuffer(name) => self.toggle_plugin_buffer(&plugin_name(&name)),
             UiCommand::OpenFilePicker => self.open_file_picker(),

@@ -233,6 +233,9 @@ impl Controller {
         if unchanged && let Some(dir) = self.opts.plugin_dir.clone() {
             self.live_tab_kept(&live, &dir.join(format!("{name}.mr")));
         }
+        if self.closed_panels.contains(&live) {
+            self.closed_panels.insert(name.to_owned());
+        }
         if unchanged && self.plugins.remove_live(None, &live).is_ok() {
             self.live.changes.retain(|c| c.module != live);
             self.live_module_gone(&live);

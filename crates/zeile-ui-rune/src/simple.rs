@@ -34,7 +34,8 @@ pub struct SimpleHost {
     source_panels: HashMap<(BufferId, String, String), UiDocument>,
     sidebar: Vec<SidebarPanel>,
     docks: Vec<SidebarPanel>,
-    /// The docked panel to bring into view.
+    /// Docked panels the person closed, and the one to bring into view.
+    closed: std::collections::BTreeSet<String>,
     panel_request: Option<String>,
     canvas_export: Option<UiCommand>,
     overlay: Option<UiOverlay>,
@@ -199,6 +200,7 @@ impl SimpleHost {
 
     /// Asks for the panel of `plugin` to come into view, as the palette does.
     pub fn request_panel(&mut self, plugin: &str) {
+        self.closed.remove(plugin);
         self.panel_request = Some(plugin.to_owned());
         self.version += 1;
     }
@@ -751,7 +753,11 @@ impl EditorHost for SimpleHost {
             zen_mode: self.zen,
             minimal_mode: self.minimal,
             compact_chrome: self.compact,
-            layout: self.layout.clone(),
+            layout: {
+                let mut layout = self.layout.clone();
+                layout.panels.retain(|name, _| !self.closed.contains(name));
+                layout
+            },
             zen_width: 760.0,
             terminal_visible: self.terminal.as_ref().is_some_and(|t| t.visible),
             agent_following: self.agent.as_ref().is_some_and(|a| a.active),
@@ -779,7 +785,11 @@ impl EditorHost for SimpleHost {
     }
 
     fn dock_panel(&self, name: &str) -> Option<SidebarPanel> {
-        self.docks.iter().find(|p| p.plugin == name).cloned()
+        let open = |p: &&SidebarPanel| p.plugin == name && !self.panel_closed(name);
+        self.docks.iter().find(open).cloned()
+    }
+    fn panel_closed(&self, name: &str) -> bool {
+        self.closed.contains(name)
     }
     fn take_panel_request(&mut self) -> Option<String> {
         self.panel_request.take()
@@ -919,6 +929,10 @@ impl EditorHost for SimpleHost {
                         .retain(|&(s, _)| s + 1 != start_line && s != start_line);
                 }
             }
+            UiCommand::ClosePanel(plugin) => {
+                self.closed.insert(plugin);
+            }
+            UiCommand::OpenPanel(plugin) => self.request_panel(&plugin),
             UiCommand::ToggleZen => self.zen = !self.zen,
             UiCommand::ToggleMinimal => self.minimal = !self.minimal,
             UiCommand::ToggleCompactChrome => self.compact = !self.compact,

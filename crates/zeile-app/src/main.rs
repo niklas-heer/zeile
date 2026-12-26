@@ -23,6 +23,7 @@ mod live;
 mod live_notes;
 mod notes;
 mod overlay;
+mod panels;
 mod plugin_catalog;
 mod plugin_editing;
 mod plugin_storage;

@@ -26,7 +26,7 @@ fn panel_key(s: &UiState, plugin: &str) -> Option<String> {
             format!("sidebar-{plugin}")
         });
     }
-    // It can also be behind a tab or folded, and comes up when they ask for it.
+    // It can also be behind a tab, folded or closed, and comes up when they ask for it.
     let slots = crate::dock::slots(s, &s.host.chrome().layout);
     if let Some(i) = slots
         .iter()
@@ -48,6 +48,11 @@ fn pane_of(s: &UiState, plugin: &str) -> Option<zeile_core::PaneId> {
 
 /// Goes to the panel of `plugin`, because the person asked to.
 fn show(s: &mut UiState, plugin: &str, client: &str, tx: &mut Tx) {
+    if s.host.panel_closed(plugin) {
+        s.host.command(UiCommand::OpenPanel(plugin.to_owned()));
+        pulse::point_out(s, plugin, client, tx);
+        return;
+    }
     let Some(key) = panel_key(s, plugin) else {
         return;
     };
@@ -80,7 +85,8 @@ pub(super) fn card(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
     let said = plain(&news.text, 320);
     // Only what has a place in the window can be shown.
     let there = news.modules.iter().find(|plugin| {
-        crate::dock::holds(s, plugin)
+        s.host.panel_closed(plugin)
+            || crate::dock::holds(s, plugin)
             || panel_key(s, plugin)
                 .and_then(|key| cx.window_layout(&key))
                 .is_some_and(|[_, _, w, h]| w > 1.0 && h > 1.0)

@@ -309,9 +309,11 @@ impl Controller {
         }
     }
 
-    /// The layout on screen, with the panels of live modules docked in it.
+    /// The layout on screen, with the panels of live modules docked in it and without those
+    /// the person closed.
     pub(crate) fn shown_layout(&self) -> EditorLayout {
         let mut layout = self.shown_config().layout.clone();
+        layout.panels.retain(|n, _| !self.closed_panels.contains(n));
         layout.panels.extend(self.live_docks());
         layout
     }
