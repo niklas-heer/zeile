@@ -632,6 +632,164 @@ fn a_store_that_cannot_be_read_is_not_an_empty_one() {
     assert!(w.told().contains("could not be saved"), "{}", w.told());
 }
 
+/// A module that edits text and then one that does not, by a client that comes back with
+/// `now` as its scope.
+fn narrowed(test: &str, second: &str) -> (Window, LiveClient) {
+    let mut w = Window::open(test);
+    let mut agent = w.granted("Agent", LiveScope::Edit);
+    let edits = acting(
+        "editor.propose_edit, editor.buffer_id",
+        "let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")",
+    );
+    w.module(&mut agent, put("mark", &edits, None, LivePlace::Right));
+    if !second.is_empty() {
+        w.module(&mut agent, change("mark", second, 1));
+    }
+    drop(agent);
+    w.until("the goodbye", |w| w.ui().clients.is_empty());
+    let agent = w.granted("Agent", LiveScope::Interface);
+    (w, agent)
+}
+
+#[test]
+fn undo_does_not_bring_back_what_the_session_may_no_longer_do() {
+    let (mut w, mut agent) = narrowed("live-narrow-undo", &tally("Plain", 1));
+    let undo = LiveRequest::Undo {
+        name: Some("mark".into()),
+    };
+    let e = w.refused(&mut agent, undo);
+    assert_eq!(e.code, LiveErrorCode::Denied);
+    w.undo();
+    assert_eq!(w.title("live_mark").as_deref(), Some("Plain"));
+}
+
+/// Module `mark` stopped, and only the person's yes to editing starts it again.
+fn asks_to_edit(w: &mut Window) {
+    let module = w.c.plugins.plugin("live_mark").unwrap();
+    assert!(!module.is_runnable(), "{:?}", module.capabilities);
+    assert!(!w.docked("live_mark"));
+    w.until("the question", |w| w.c.capability_prompt().is_some());
+    let request = w.c.plugins.pending_approval("live_mark").unwrap();
+    assert!(request.added.reaches("editor.propose_edit"), "{request:?}");
+}
+
+#[test]
+fn a_failing_version_does_not_bring_back_what_the_session_may_no_longer_do() {
+    let failing = tally("Plain", 1).replace(
+        "detail: read(state).count.to_string()",
+        "detail: (1 / (1 - read(state).count)).to_string()",
+    );
+    let (mut w, _agent) = narrowed("live-narrow-fails", &failing);
+    w.click("live_mark", "add");
+    w.until("the rollback", |w| !w.c.toasts().is_empty());
+    asks_to_edit(&mut w);
+}
+
+#[test]
+fn a_running_version_stops_when_its_session_may_do_less() {
+    let (mut w, mut agent) = narrowed("live-narrow-runs", "");
+    let text = w.text();
+    w.click("live_mark", "go");
+    assert_eq!(w.text(), text);
+    asks_to_edit(&mut w);
+    assert_eq!(w.ui().changes[0].state, LiveChangeState::Waiting);
+    // A pause and its end do not start it either.
+    w.press(LiveCmd::Pause);
+    w.press(LiveCmd::Resume);
+    asks_to_edit(&mut w);
+    w.say_yes();
+    w.until("the panel", |w| w.docked("live_mark"));
+    w.frame();
+    assert_eq!(w.ui().changes[0].state, LiveChangeState::Applied);
+    w.click("live_mark", "go");
+    assert_ne!(w.text(), text);
+    assert_eq!(w.status(&mut agent).modules[0].health, LiveHealth::Running);
+}
+
+#[test]
+fn a_no_to_a_version_that_stopped_goes_back_to_one_that_may_run() {
+    for first in [false, true] {
+        let mut w = Window::open("live-narrow-no");
+        let mut agent = w.granted("Agent", LiveScope::Edit);
+        let edits = acting(
+            "editor.propose_edit, editor.buffer_id",
+            "let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")",
+        );
+        let plain = tally("Plain", 1);
+        let base = if first {
+            None
+        } else {
+            w.module(&mut agent, put("mark", &plain, None, LivePlace::Right));
+            Some(1)
+        };
+        w.module(&mut agent, put("mark", &edits, base, LivePlace::Right));
+        drop(agent);
+        w.until("the goodbye", |w| w.ui().clients.is_empty());
+        let mut agent = w.granted("Agent", LiveScope::Interface);
+        asks_to_edit(&mut w);
+        w.rest();
+        w.key(KeyInput::new(LogicalKey::Escape));
+        w.frame();
+        if first {
+            assert!(w.c.plugins.plugin("live_mark").is_none() && w.ui().changes.is_empty());
+        } else {
+            assert!(w.docked("live_mark"));
+            assert_eq!(w.title("live_mark").as_deref(), Some("Plain"));
+            assert_eq!(w.ui().changes.len(), 1);
+            let base = w.status(&mut agent).modules[0].generation;
+            let e = w.refused(&mut agent, change("mark", &edits, base));
+            assert_eq!(e.code, LiveErrorCode::Denied);
+        }
+    }
+}
+
+#[test]
+fn a_waiting_change_asks_for_what_its_session_may_no_longer_do() {
+    let mut w = Window::open("live-narrow-waits");
+    let mut agent = w.granted("Agent", LiveScope::Edit);
+    let both = acting(
+        "editor.propose_edit, editor.buffer_id, editor.git_commit",
+        "let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")\n let _ = editor.git_commit(\"x\")",
+    );
+    w.module(&mut agent, put("mark", &both, None, LivePlace::Right));
+    w.until("the question", |w| w.c.capability_prompt().is_some());
+    let asked = w.c.plugins.pending_approval("live_mark").unwrap();
+    assert!(!asked.added.reaches("editor.propose_edit"));
+    drop(agent);
+    w.until("the goodbye", |w| w.ui().clients.is_empty());
+    let _agent = w.granted("Agent", LiveScope::Interface);
+    let asked = w.c.plugins.pending_approval("live_mark").unwrap();
+    assert!(asked.added.reaches("editor.propose_edit"), "{asked:?}");
+    // The old question goes, because a yes to it would not cover that.
+    w.until("the new question", |w| {
+        let asks = w.c.prompt.as_ref().map(|p| &p.request.added);
+        asks.is_some_and(|added| added.reaches("editor.propose_edit"))
+    });
+    w.say_yes();
+    w.until("the panel", |w| w.docked("live_mark"));
+}
+
+#[test]
+fn a_thread_that_may_only_change_the_window_stops_editing_text() {
+    let mut w = Window::open("live-narrow-thread");
+    let link = w.c.live_link("t1", LiveScope::Edit).unwrap();
+    let mut agent = w.client();
+    w.call(&mut agent, hello("Agent", Some(link.token.clone())))
+        .unwrap();
+    let edits = acting(
+        "editor.propose_edit, editor.buffer_id",
+        "let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")",
+    );
+    w.module(&mut agent, put("mark", &edits, None, LivePlace::Right));
+    w.c.live_link("t1", LiveScope::Interface).unwrap();
+    w.frame();
+    asks_to_edit(&mut w);
+    // The other way round nobody has to answer again.
+    w.c.live_link("t1", LiveScope::Edit).unwrap();
+    w.frame();
+    assert!(w.docked("live_mark"));
+}
+
 #[test]
 fn a_waiting_change_does_not_take_over_a_file_edited_since() {
     let (mut w, mut agent) = kept("live-kept-waited", "tally", &tally("Kept", 1));

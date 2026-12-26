@@ -278,7 +278,7 @@ impl LoadedPlugin {
 
     /// An approved version is loaded and may run (possibly while a reload awaits approval).
     pub fn is_runnable(&self) -> bool {
-        !self.suspended && self.has_approved_version()
+        !self.suspended && self.has_approved_version() && !self.is_held()
     }
 
     pub(crate) fn has_approved_version(&self) -> bool {
@@ -1141,8 +1141,10 @@ impl PluginSupervisor {
             .plugins
             .get_mut(name)
             .ok_or_else(|| format!("no plugin named `{name}`"))?;
-        if let (Some(live), Some(pending)) = (plugin.live(), &plugin.pending) {
-            let denied = pending.compiled.sha256.clone();
+        let waits = plugin.pending.as_ref().map(|p| &p.compiled.sha256);
+        let waits = waits.or_else(|| plugin.is_held().then_some(&plugin.sha256));
+        if let (Some(live), Some(denied)) = (plugin.live(), waits) {
+            let denied = denied.clone();
             let session = live.session.clone();
             self.live_denied.entry(session).or_default().insert(denied);
         }

@@ -233,6 +233,15 @@ impl Prepared {
         self.job.is_live()
     }
 
+    /// Hold a live change to `scope`, which its session has by now.
+    #[must_use]
+    pub fn under(mut self, scope: LiveScope) -> Self {
+        if let JobKind::Live(target) = &mut self.job.kind {
+            target.scope = scope;
+        }
+        self
+    }
+
     /// The module compiled but may not run until the person approves what it reaches.
     pub const fn needs_approval(&self) -> bool {
         self.ready.is_some() && self.started.is_none()

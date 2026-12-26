@@ -230,6 +230,7 @@ impl Controller {
         if scope == LiveScope::Interface && connected != Some(LiveScope::Interface) {
             self.disconnect_agent(&id);
         }
+        self.narrow_live_thread(&id, scope);
     }
 
     /// The running turn of thread `id` can no longer reach the window, or there is none
@@ -919,6 +920,51 @@ exit "$(cat end-$n)"
         t.settled(ThreadStatus::Failed);
         let id = t.id.clone();
         assert!(!t.c.has_live_link(&id), "it never started");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_thread_made_follows_the_switch_at_once() {
+        let mut t = Turns::new("live-turns-less");
+        let token = t.token();
+        let mut agent = t.connect(&token).unwrap();
+        let source = EMPTY
+            .replace(
+                "ev: editor.Event) -> editor.StateEnvelope {",
+                "ev: editor.Event) -> editor.StateEnvelope uses [editor.propose_edit] {",
+            )
+            .replace(
+                "{ state }",
+                "{ let _ = editor.propose_edit(1, 0, 0, \"x\")\n state }",
+            );
+        let put = LiveRequest::Put {
+            name: "mark".into(),
+            source,
+            base: None,
+            place: Some(LivePlace::Right),
+            reset: false,
+            dry_run: false,
+            note: String::new(),
+        };
+        let answer = t.call(&mut agent, put);
+        assert!(
+            matches!(&answer, Ok(LiveAnswer::Module(m)) if m.health == LiveHealth::Running),
+            "{answer:?}"
+        );
+        let runs = |t: &Turns| t.c.plugins.plugin("live_mark").unwrap().is_runnable();
+        // Between two turns, too.
+        t.end(0);
+        t.settled(ThreadStatus::Done);
+        assert!(runs(&t));
+        t.c.agent_command(SetLive(Some(LiveScope::Interface)));
+        assert!(!runs(&t));
+        t.c.agent_command(SetLive(Some(LiveScope::Edit)));
+        assert!(!runs(&t), "more counts from the next turn on");
+        t.send("Two");
+        t.token();
+        assert!(runs(&t));
+        t.end(0);
+        t.settled(ThreadStatus::Done);
     }
 
     #[cfg(unix)]

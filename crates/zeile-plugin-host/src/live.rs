@@ -112,6 +112,9 @@ pub struct LiveOrigin {
     pub(crate) over: Option<KeptFile>,
     /// Externs the person approved for this module, for as long as it exists.
     pub(crate) granted: BTreeSet<String>,
+    /// What the running version reaches beyond `scope` and `granted`. It is held back, and
+    /// asks like a new one, until this is empty. See [`LoadedPlugin::weigh`].
+    lacks: CapabilitySummary,
     /// Replaced generations, oldest first.
     history: VecDeque<Generation>,
     /// Older generations were dropped, so the history no longer reaches the creation.
@@ -189,6 +192,7 @@ impl LiveOrigin {
             health: LiveHealth::Running,
             over: None,
             granted: BTreeSet::new(),
+            lacks: CapabilitySummary::default(),
             history: VecDeque::new(),
             history_cut: false,
             last_generation: 0,
@@ -314,9 +318,30 @@ impl LoadedPlugin {
                 } else {
                     asks.describe()
                 },
-                previous: self.module.is_some().then_some(self.generation),
+                previous: (self.module.is_some() && !self.is_held()).then_some(self.generation),
+            },
+            None if self.is_held() => LiveHealth::NeedsApproval {
+                permissions: live.lacks.describe(),
+                previous: None,
             },
             None => live.health.clone(),
+        }
+    }
+
+    /// Whether the running version of a live module may do more than its session by now, so
+    /// that it stopped until the person answers.
+    pub fn is_held(&self) -> bool {
+        self.live()
+            .is_some_and(|live| !live.lacks.externs.is_empty())
+    }
+
+    /// Compare the running version with what the session and the person allow. Call it after
+    /// anything that changes one of them.
+    fn weigh(&mut self) {
+        let running = self.module.is_some().then(|| self.capabilities.clone());
+        if let Some(live) = self.live_mut() {
+            let running = running.unwrap_or_default();
+            live.lacks = live_asks(live.scope, &live.granted, &running);
         }
     }
 
@@ -332,15 +357,23 @@ impl LoadedPlugin {
     }
 
     pub(crate) fn live_approval(&self) -> Option<ApprovalRequest> {
-        let (asks, compiled) = self.waiting()?;
+        let (asks, sha256, capabilities, shared_modules) = match self.waiting() {
+            Some((asks, new)) => (asks, &new.sha256, &new.capabilities, &new.shared_modules),
+            None => (
+                self.live()?.lacks.clone(),
+                &self.sha256,
+                &self.capabilities,
+                &self.shared_modules,
+            ),
+        };
         (!asks.externs.is_empty()).then(|| {
             ApprovalRequest::new(
                 &self.name,
-                &compiled.sha256,
-                &compiled.capabilities,
+                sha256,
+                capabilities,
                 asks,
-                self.module.is_some(),
-                &compiled.shared_modules,
+                self.module.is_some() && !self.is_held(),
+                shared_modules,
             )
         })
     }
@@ -403,6 +436,7 @@ impl LoadedPlugin {
             self.pending = waiting;
             self.status = status;
         }
+        self.weigh();
         Some(previous.number)
     }
 
@@ -465,6 +499,7 @@ impl LoadedPlugin {
         if let Some(live) = self.live_mut() {
             live.failures.clear();
         }
+        self.weigh();
     }
 }
 
@@ -739,12 +774,34 @@ impl PluginSupervisor {
         let Some(plugin) = self.plugins.get_mut(name) else {
             return;
         };
-        let Some((asks, _)) = plugin.waiting() else {
-            return;
-        };
+        let asks = plugin.waiting().map(|(asks, _)| asks);
         if let Some(live) = plugin.live_mut() {
+            let asks = asks.unwrap_or_else(|| live.lacks.clone());
             live.granted.extend(asks.externs);
         }
+        plugin.weigh();
+    }
+
+    /// `session` has `scope` from now on. What runs or waits and needs more asks the person
+    /// again, and does not run until they answer. Returns the modules that stopped or go on.
+    pub fn set_live_scope(&mut self, session: &str, scope: LiveScope) -> Vec<String> {
+        let mut changed = Vec::new();
+        for plugin in self.plugins.values_mut() {
+            let held = plugin.is_held();
+            let Some(live) = plugin.live_mut().filter(|live| live.session == session) else {
+                continue;
+            };
+            live.scope = scope;
+            if let Some(waiting) = plugin.pending.as_mut().and_then(|p| p.live.as_mut()) {
+                // Allowing more starts nothing on its own.
+                waiting.scope = waiting.scope.min(scope);
+            }
+            plugin.weigh();
+            if plugin.is_held() != held {
+                changed.push(plugin.name.clone());
+            }
+        }
+        changed
     }
 
     /// The job that starts a live change the person approved with
@@ -988,6 +1045,7 @@ impl PluginSupervisor {
                     live.writer = writer;
                     plugin.generation = number;
                 }
+                plugin.weigh();
                 report.place = plugin
                     .live()
                     .map(|live| live.place.clone())

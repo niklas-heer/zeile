@@ -302,6 +302,14 @@ impl Controller {
 
     /// Starts the live change of `name` the person approved. `reaches` is what they saw.
     pub(crate) fn start_approved_live(&mut self, name: &str, reaches: BTreeSet<String>) {
+        let running = self.plugins.plugin(name).filter(|p| p.is_runnable());
+        if running.is_some_and(|p| !p.has_pending_reload()) {
+            // It ran before, so it goes on where it was.
+            self.view_gates.remove(name);
+            self.arrange_live_modules();
+            self.refresh_plugin_now(name);
+            return;
+        }
         self.queue(name.to_owned(), Task::Start(reaches));
     }
 
@@ -705,6 +713,11 @@ impl Controller {
             _ => None,
         };
         self.take_over_storage(&name, session);
+        // The person may have given the session another scope since the change was sent.
+        let owner = self.plugins.plugin(&name).and_then(|p| p.live());
+        let owner = owner.map(|live| &*live.session).or(session);
+        let scope = self.live.sessions.scope(owner.unwrap_or_default());
+        let prepared = prepared.under(scope);
         match self.plugins.commit_live(prepared, place, note.clone()) {
             Ok(LiveCommit::Done(mut module)) => {
                 let change = Committed {

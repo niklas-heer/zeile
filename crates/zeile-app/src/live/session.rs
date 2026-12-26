@@ -368,7 +368,9 @@ impl Controller {
         let knock = sessions.knocks.remove(i);
         if let Some(scope) = scope {
             let i = sessions.admit(&knock.client, scope);
+            let id = sessions.list[i].id.clone();
             self.welcome(knock.caller, i);
+            self.live_scope_changed(&id);
         } else {
             sessions
                 .denied
@@ -403,11 +405,24 @@ impl Controller {
             thread: thread.to_owned(),
             token: token.clone(),
         });
+        let id = sessions.list[i].id.clone();
+        self.live_scope_changed(&id);
         Some(zeile_services::LiveLink {
             program,
             socket,
             token,
         })
+    }
+
+    /// The person allows the agent of `thread` no more than `scope`, starting now.
+    pub(crate) fn narrow_live_thread(&mut self, thread: &str, scope: LiveScope) {
+        let mut sessions = self.live.sessions.list.iter_mut();
+        let session = sessions.find(|s| s.thread.as_deref() == Some(thread));
+        if let Some(session) = session.filter(|s| scope < s.scope) {
+            session.scope = scope;
+            let id = session.id.clone();
+            self.live_scope_changed(&id);
+        }
     }
 
     /// Shows the agent of `thread` under `name` until it says its own.

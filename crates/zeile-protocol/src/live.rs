@@ -31,7 +31,9 @@ pub const MAX_LIVE_HISTORY: usize = 20;
 pub const LIVE_PREFIX: &str = "live_";
 
 /// What the person allowed when the session started.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum LiveScope {
     /// Build UI, read the open file and workspace, move around, restyle the window.

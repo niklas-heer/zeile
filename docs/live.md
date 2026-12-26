@@ -231,6 +231,8 @@ You choose one of two answers when a client connects.
 - **Allow the interface only.** The client can add panels, items, marks and commands. It can change the look, move the cursor, and read the open file. It also sees the file names, Git status and problems of your project and your usage statistics. It can store data of its own. It cannot change your text.
 - **Allow the interface and text edits.** The same, and its buttons may edit open files when you press them.
 
+You can allow a client less when it connects again, or switch a thread in Agent Studio to **Window**. That also counts for what it made before. A module that edits text then stops, and Zeile asks you whether it may go on. If you say no, the version before it comes back, or the module goes if none may run.
+
 If you choose **Deny**, Zeile refuses that client for 20 seconds without asking you again. An agent that you started outside Zeile has to be restarted before it can ask once more.
 
 Some things need another answer from you for each module:
@@ -257,7 +259,7 @@ Clients connect through a socket in a private folder that only your user account
 ## When something goes wrong
 
 - **The code has an error or one of its tests fails.** Nothing changes. The client gets the message with the line and column, and an agent usually fixes it on its own.
-- **A module fails while it runs.** After three failures in five seconds, Zeile goes back to the last version that worked and shows a message.
+- **A module fails while it runs.** After three failures in five seconds, Zeile goes back to the last version that worked and shows a message. If that version may no longer run, Zeile asks you first.
 - **Two changes overlap.** Your unsaved edits stay, and Zeile asks which version you want. A client that started from an older version is refused, so it cannot overwrite a newer one.
 - **“no running Zeile accepts live sessions”.** Open a Zeile window first. `zeile live list` shows it when it is ready. The terminal must belong to the same user account.
 
