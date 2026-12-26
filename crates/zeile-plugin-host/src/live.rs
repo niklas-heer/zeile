@@ -50,8 +50,9 @@ use zeile_protocol::live::{
     LiveScope, MAX_LIVE_HISTORY, MAX_LIVE_MODULES, MAX_LIVE_SOURCE_BYTES, live_plugin_name,
 };
 use zeile_protocol::{
-    Action, CapabilitySummary, CompiledModule, Extensions, HostCodec, InMemoryModules, PluginView,
-    REPLACEABLE_SURFACES, StateEnvelope, capability_of, imported_modules,
+    Action, CapabilityKind, CapabilitySummary, CompiledModule, Extensions, HostCodec,
+    InMemoryModules, PluginView, REPLACEABLE_SURFACES, StateEnvelope, capability_of,
+    imported_modules,
 };
 
 use crate::bridge::{
@@ -64,7 +65,7 @@ use crate::playground::{
 };
 use crate::prepare::{
     Approval, Basis, Compiled, JobKind, JobSource, LiveTarget, PrepareError, PrepareJob, Prepared,
-    Ready, Start, compiled_shared_modules, live_asks, reported_state, root_source,
+    Ready, Start, compiled_shared_modules, live_asks, not_for_session, reported_state, root_source,
 };
 use crate::runner::{ExecutionSession, PluginLimits, run_export};
 use crate::supervisor::{
@@ -359,6 +360,39 @@ impl LoadedPlugin {
             live.lacks = live_asks(live.scope, &live.granted, &running);
             live.knows.extend(running.externs);
         }
+    }
+
+    /// What the state and the saved data may come from and the session may not read. Editing
+    /// text is not reading: such a call only answers whether it worked.
+    fn unread(&self) -> CapabilitySummary {
+        let Some(live) = self.live() else {
+            return CapabilitySummary::default();
+        };
+        let edits = |name: &String| {
+            capability_of(name).is_some_and(|c| c.kind == CapabilityKind::EditBuffer)
+        };
+        let read = live.knows.iter().filter(|name| !edits(name));
+        live_asks(
+            live.scope,
+            &live.granted,
+            &CapabilitySummary::from_reaches(read),
+        )
+    }
+
+    /// Why the session may not see what the module shows, stores or reports now: it could
+    /// not do itself what the running version does, or read what an earlier one read.
+    fn open_to_session(&self) -> Result<(), LiveError> {
+        let mut unseen = self.unread().externs;
+        unseen.extend(
+            self.live()
+                .into_iter()
+                .flat_map(|l| l.lacks.externs.clone()),
+        );
+        if unseen.is_empty() {
+            return Ok(());
+        }
+        let unseen = CapabilitySummary::from_reaches(&unseen);
+        Err(not_for_session(&self.name, &unseen))
     }
 
     /// The waiting change and what the person has not approved of it yet.
@@ -675,7 +709,7 @@ impl PluginSupervisor {
     ) -> Result<PrepareJob, LiveError> {
         let name = plugin_name(name)?;
         check_size(&source)?;
-        let mut over = None;
+        let (mut over, mut read_more) = (None, CapabilitySummary::default());
         match self.plugins.get(&name) {
             None if let Some(kept) = self.kept_behind(&name) => {
                 over = Some(self.check_kept_base(session, kept, base)?);
@@ -697,6 +731,7 @@ impl PluginSupervisor {
                 if base != Some(plugin.head()) || unread {
                     return Err(plugin.stale());
                 }
+                read_more = plugin.unread();
             }
         }
         let target = LiveTarget {
@@ -705,6 +740,7 @@ impl PluginSupervisor {
             base,
             approved: false,
             by_person: false,
+            unread: read_more,
             over,
         };
         Ok(self.live_job_from(name, target, JobSource::Text(source), reset, snapshot))
@@ -736,6 +772,7 @@ impl PluginSupervisor {
             base: Some(base),
             approved: false,
             by_person: true,
+            unread: CapabilitySummary::default(),
             over: None,
         };
         let name = plugin.name.clone();
@@ -869,6 +906,7 @@ impl PluginSupervisor {
             base: Some(waiting.generation),
             approved: true,
             by_person: false,
+            unread: CapabilitySummary::default(),
             over: None,
         };
         let source = JobSource::Ready(Box::new(Ready {
@@ -1048,8 +1086,10 @@ impl PluginSupervisor {
                 };
                 report.place = pending.place.clone();
                 // Nothing of the new version ran, so show what keeps running.
-                report.view = plugin.view.as_ref().map(outline_view).unwrap_or_default();
-                report.state = reported_state(&plugin.state);
+                if plugin.open_to_session().is_ok() {
+                    report.view = plugin.view.as_ref().map(outline_view).unwrap_or_default();
+                    report.state = reported_state(&plugin.state);
+                }
                 plugin.status = PluginStatus::PendingApproval(asks);
                 plugin.pending = Some(PendingChange {
                     compiled,
@@ -1346,6 +1386,13 @@ impl PluginSupervisor {
             .collect()
     }
 
+    /// Whether `session` may see what its live module `name` shows, stores and reports. Ask
+    /// before each answer about more than its name, its place and its source: the module may
+    /// know something from a time when the session was allowed more.
+    pub fn may_see_live(&self, session: &str, name: &str) -> Result<(), LiveError> {
+        self.owned_live(Some(session), name)?.open_to_session()
+    }
+
     /// What a live module shows right now: its cached view and state. `layout`, `effects`
     /// and compile results are not known here.
     pub fn live_module(&self, name: &str) -> Option<LiveModule> {
@@ -1413,6 +1460,7 @@ impl PluginSupervisor {
         snap: &dyn HostDataProvider,
     ) -> Result<LivePress, LiveError> {
         let plugin = self.owned_live(Some(session), name)?;
+        plugin.open_to_session()?;
         let name = plugin.name.clone();
         let controls = declared_actions(plugin);
         if !controls.contains(action.name.as_str()) {
@@ -1490,6 +1538,7 @@ impl PluginSupervisor {
         if let Some(name) = module {
             // Another session's module may hold what only that session was allowed to read.
             let plugin = self.owned_live(Some(session), name)?;
+            plugin.open_to_session()?;
             let running = plugin.module.as_ref().ok_or_else(|| {
                 error(
                     LiveErrorCode::NotFound,

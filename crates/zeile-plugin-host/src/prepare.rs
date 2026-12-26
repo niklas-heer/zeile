@@ -163,6 +163,9 @@ pub(crate) struct LiveTarget {
     pub(crate) approved: bool,
     /// The person wrote it, so an earlier no of theirs does not refuse it unasked.
     pub(crate) by_person: bool,
+    /// What the module read before and `session` may not read. Only a version that uses all
+    /// of it, and so asks the person, goes on from there.
+    pub(crate) unread: CapabilitySummary,
     /// The kept plugin the module will stand in for. Set while the module runs nothing.
     pub(crate) over: Option<KeptFile>,
 }
@@ -454,6 +457,18 @@ pub(crate) fn live_asks(
     }))
 }
 
+/// Refuses what module `name` shows and knows to a session that may not do `unseen` itself.
+pub(crate) fn not_for_session(name: &str, unseen: &CapabilitySummary) -> LiveError {
+    let message = format!(
+        "What `{name}` shows, stores and reports is not for you yet, because it needs or needed a \
+         permission this session does not have. {}. You can read its source. To see more, ask \
+         the person for that permission first: put a version that uses it, and wait for their \
+         yes. Or make a new module under another name.",
+        unseen.describe().join("; ")
+    );
+    LiveError::new(LiveErrorCode::Refused, message)
+}
+
 /// Failure of one step, before the job's identity is attached.
 struct Failure {
     stage: Stage,
@@ -544,6 +559,17 @@ fn run_job(mut job: PrepareJob) -> Result<Prepared, Box<Failure>> {
         },
     };
     ready.kept = kept;
+    if let JobKind::Live(target) = &job.kind
+        && !ready
+            .compiled
+            .capabilities
+            .externs
+            .is_superset(&target.unread.externs)
+    {
+        let e = not_for_session(&job.name, &target.unread);
+        let failure = Failure::new(Stage::Compile, e.code, e.message);
+        return Err(Box::new(failure.of_compiled(&ready.compiled)));
+    }
     if !may_run(&job.approval, &ready.compiled)? {
         return Ok(Prepared {
             job,

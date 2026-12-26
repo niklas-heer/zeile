@@ -1165,3 +1165,161 @@ fn another_agent_gets_none_of_the_permissions_of_the_last_one() {
     w.frame();
     asks_to_edit(&mut w);
 }
+
+fn undo_term() -> LiveRequest {
+    LiveRequest::Undo {
+        name: Some("term".into()),
+    }
+}
+
+impl Window {
+    /// An agent of thread `thread` with its own link.
+    fn linked(&mut self, thread: &str) -> LiveClient {
+        let link = self.c.live_link(thread, LiveScope::Interface).unwrap();
+        let mut agent = self.client();
+        self.call(&mut agent, hello(thread, Some(link.token)))
+            .unwrap();
+        agent
+    }
+
+    fn hand_over(&mut self, from: &str, to: &str) -> LiveClient {
+        self.c.revoke_live_link(from);
+        self.c.hand_over_live(from, to);
+        self.linked(to)
+    }
+
+    /// Everything a session can ask about its module `term`, and that no answer tells it.
+    fn hides_term(&mut self, agent: &mut LiveClient) {
+        let eval = LiveRequest::Eval {
+            expression: "state.json".into(),
+            module: Some("term".into()),
+        };
+        let picture = LiveRequest::Picture {
+            name: "term".into(),
+        };
+        let press = LiveRequest::Send {
+            name: "term".into(),
+            action: Action::new("go"),
+        };
+        let base = self.status(agent).modules[0].generation;
+        let next = change("term", &harmless("Next"), base);
+        let mut dry = next.clone();
+        if let LiveRequest::Put { dry_run, .. } = &mut dry {
+            *dry_run = true;
+        }
+        let mut fresh = next.clone();
+        if let LiveRequest::Put { reset, .. } = &mut fresh {
+            *reset = true;
+        }
+        for request in [look("term"), picture, press, eval, dry, fresh, next] {
+            let e = self.refused(agent, request.clone());
+            assert_eq!(e.code, LiveErrorCode::Refused, "{request:?}: {e:?}");
+            assert!(e.message.contains("editor.terminal_snapshot_json"), "{e:?}");
+            assert!(!e.message.contains("secret"), "{e:?}");
+        }
+        let status = format!("{:?}", self.status(agent));
+        assert!(!status.contains("secret"), "{status}");
+        let source = self.call(agent, ask_source("term")).unwrap();
+        assert!(matches!(source, LiveAnswer::Text { text } if text.contains("import editor")));
+    }
+}
+
+#[test]
+fn the_next_agent_does_not_see_what_a_panel_read_for_the_last_one() {
+    let mut w = Window::open("live-hand-over-hidden");
+    let mut agent = w.linked("t1");
+    w.module(&mut agent, put("term", TERMINAL, None, LivePlace::Right));
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    w.say_yes();
+    w.until("the panel", |w| w.docked("live_term"));
+    w.click("live_term", "secret");
+    let mut agent = w.hand_over("t1", "t2");
+    // It stopped. What it read is in its state, and in that of a version without the call.
+    w.hides_term(&mut agent);
+    let mut agent = w.hand_over("t2", "t1");
+    w.until("the question", |w| w.c.capability_prompt().is_some());
+    w.say_yes();
+    assert!(w.module(&mut agent, look("term")).state.contains("secret"));
+    let base = w.status(&mut agent).modules[0].generation;
+    w.module(&mut agent, change("term", &harmless("Plain"), base));
+    w.module(&mut agent, change("term", &harmless("Plainer"), base + 1));
+    let mut agent = w.hand_over("t1", "t2");
+    assert!(w.c.plugins.plugin("live_term").unwrap().is_runnable());
+    w.hides_term(&mut agent);
+    // An undo works, and tells as little.
+    let undone = w.call(&mut agent, undo_term()).unwrap();
+    let LiveAnswer::Text { text } = undone else {
+        panic!("{undone:?}");
+    };
+    assert!(
+        !text.contains("secret") && !text.contains("Removed"),
+        "{text}"
+    );
+    assert_eq!(w.title("live_term").as_deref(), Some("Plain"));
+    // It may ask the person, whose yes opens it.
+    let base = w.status(&mut agent).modules[0].generation;
+    let asks = w.module(&mut agent, change("term", TERMINAL, base));
+    assert!(matches!(asks.health, LiveHealth::NeedsApproval { .. }));
+    assert_eq!((asks.state.as_str(), asks.view.as_str()), ("", ""));
+    w.until("the question", |w| w.c.capability_prompt().is_some());
+    w.say_yes();
+    w.until("the version", |w| {
+        w.title("live_term").as_deref() == Some("Terminal")
+    });
+    assert!(w.module(&mut agent, look("term")).state.contains("secret"));
+}
+
+#[test]
+fn the_next_agent_does_not_hear_why_a_version_failed_with_what_it_read() {
+    let mut w = Window::open("live-hand-over-failed");
+    let mut agent = w.linked("t1");
+    w.module(&mut agent, put("term", TERMINAL, None, LivePlace::Right));
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    w.say_yes();
+    w.until("the panel", |w| w.docked("live_term"));
+    let fails = acting("", "let _ = [1][5]").replace(" uses []", "");
+    w.module(&mut agent, change("term", &fails, 1));
+    let reason =
+        |w: &mut Window, agent: &mut LiveClient| match w.status(agent).modules.remove(0).health {
+            LiveHealth::RolledBack { reason, .. } => reason,
+            LiveHealth::NeedsApproval { .. } => String::new(),
+            health => panic!("{health:?}"),
+        };
+    (0..3).for_each(|_| w.click("live_term", "go"));
+    w.frame();
+    assert!(reason(&mut w, &mut agent).contains("failed 3 times"));
+    // The version with the call is back. One without it hides the reason all the same.
+    let base = w.status(&mut agent).modules[0].generation;
+    w.module(&mut agent, change("term", &harmless("Plain"), base));
+    let fails = fails.replace("Acting", "Again");
+    w.module(&mut agent, change("term", &fails, base + 1));
+    (0..3).for_each(|_| w.click("live_term", "go"));
+    w.frame();
+    assert!(reason(&mut w, &mut agent).contains("failed 3 times"));
+    let mut agent = w.hand_over("t1", "t2");
+    let told = reason(&mut w, &mut agent);
+    assert!(
+        !told.is_empty() && !told.contains("failed 3 times"),
+        "{told}"
+    );
+}
+
+#[test]
+fn a_session_that_may_do_less_sees_a_stopped_module_again_after_a_yes() {
+    let mut w = Window::open("live-narrowed-hidden");
+    let mut agent = w.granted("Agent", LiveScope::Edit);
+    let edits = acting(
+        "editor.propose_edit",
+        "let _ = editor.propose_edit(1, 0, 0, \"!\")",
+    );
+    w.module(&mut agent, put("mark", &edits, None, LivePlace::Right));
+    drop(agent);
+    w.until("the goodbye", |w| w.ui().clients.is_empty());
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let e = w.refused(&mut agent, look("mark"));
+    assert_eq!(e.code, LiveErrorCode::Refused);
+    assert!(e.message.contains("editor.propose_edit"), "{e:?}");
+    w.until("the question", |w| w.c.capability_prompt().is_some());
+    w.say_yes();
+    assert!(!w.module(&mut agent, look("mark")).view.is_empty());
+}

@@ -838,6 +838,13 @@ impl Controller {
         let own = self.live.sessions.get(session);
         let mut modules = self.plugins.live_modules();
         modules.retain(|m| m.session == session);
+        for module in &mut modules {
+            if let LiveHealth::RolledBack { reason, .. } = &mut module.health
+                && let Err(e) = self.plugins.may_see_live(session, &module.name)
+            {
+                *reason = e.message;
+            }
+        }
         LiveAnswer::Status(LiveStatus {
             scope: self.live.sessions.scope(session),
             modules,
@@ -895,6 +902,7 @@ impl Controller {
             return Ok(Box::new(module));
         }
         let name = self.own_module(session, name)?;
+        self.plugins.may_see_live(session, &name)?;
         let plugin = self.plugins.plugin(&name);
         let mut module = self
             .plugins
@@ -1502,6 +1510,9 @@ impl Controller {
         }
         match self.look(session, &module) {
             Ok(module) => Ok(LiveAnswer::Module(module)),
+            Err(e) if self.is_live(&module) => Ok(LiveAnswer::Text {
+                text: format!("`{module}` went back to the version before. {}", e.message),
+            }),
             Err(_) => Ok(LiveAnswer::Text {
                 text: match self.plugins.kept_behind(&module) {
                     Some(kept) => {
