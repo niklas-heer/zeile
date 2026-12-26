@@ -423,7 +423,11 @@ impl Controller {
             let name = &timer.plugin;
             timer.remaining -= 1;
             timer.tick += 1;
-            timer.next = now + timer.period;
+            // A tick that comes a little late does not make the next one late. After a
+            // longer gap, such as sleep, the missed ones count as one.
+            let late = now.duration_since(timer.next);
+            let from = if late < timer.period { timer.next } else { now };
+            timer.next = from + timer.period;
             let reply = WorkReply {
                 id: timer.id.clone(),
                 ok: true,
@@ -505,6 +509,21 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.Plug
         let start = |c: &mut Controller, n| {
             c.dispatch_plugin_action("proof", Action::new("go").with_int(n))
         };
+        // A late tick does not put off the ones after it.
+        start(&mut c, 3);
+        let first = c.extensions.timers[0].next;
+        c.poll_timers_at(first + Duration::from_millis(60));
+        let second = first + Duration::from_millis(100);
+        assert_eq!(c.extensions.timers[0].next, second);
+        c.poll_timers_at(second + Duration::from_millis(100));
+        assert_eq!(
+            c.extensions.timers[0].next,
+            second + Duration::from_millis(200)
+        );
+        start(&mut c, 0);
+        c.plugins.unload("proof");
+        c.plugins.load_from_source("proof", &plugin).unwrap();
+        c.plugins.approve_plugin("proof").unwrap();
         start(&mut c, 3);
         start(&mut c, 2);
         assert_eq!(c.extensions.timers.len(), 1);
