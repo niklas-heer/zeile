@@ -530,6 +530,14 @@ fn a_client_with_another_environment_looks_where_the_editor_does() {
 }
 
 #[test]
+fn a_key_arrives_even_if_the_other_end_has_hung_up() {
+    let (ours, mut theirs) = UnixStream::pair().unwrap();
+    theirs.write_all(b"token").unwrap();
+    drop(theirs);
+    assert_eq!(super::key::read_key(ours).unwrap(), "token");
+}
+
+#[test]
 fn secrets_are_long_and_differ() {
     let (a, b) = (live_secret().unwrap(), live_secret().unwrap());
     assert_eq!(a.len(), 64);

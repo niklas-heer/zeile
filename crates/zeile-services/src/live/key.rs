@@ -74,7 +74,16 @@ pub fn live_key(path: &Path) -> io::Result<String> {
     if peer(&stream)?.uid != own_uid() {
         return Err(stranger());
     }
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    read_key(stream)
+}
+
+pub(super) fn read_key(stream: UnixStream) -> io::Result<String> {
+    match stream.set_read_timeout(Some(Duration::from_secs(5))) {
+        // macOS says this when the other end has already written the token and hung up.
+        // Nothing is left to wait for then.
+        Err(e) if e.kind() == ErrorKind::InvalidInput => {}
+        set => set?,
+    }
     let mut token = String::new();
     stream.take(MAX_KEY_BYTES).read_to_string(&mut token)?;
     if token.is_empty() {
