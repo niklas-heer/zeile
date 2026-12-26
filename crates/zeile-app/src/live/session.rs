@@ -114,6 +114,7 @@ impl Sessions {
             id: k.id,
             client: k.client.clone(),
             code: k.code.clone(),
+            continues: Vec::new(),
         })
     }
 
@@ -128,13 +129,17 @@ impl Sessions {
     /// The session of a client let in without a token. One that comes back under its name
     /// continues where it was, or its own modules would be out of its reach.
     fn admit(&mut self, client: &str, scope: LiveScope) -> usize {
-        let known = self
-            .list
-            .iter()
-            .position(|s| s.thread.is_none() && !s.is_connected() && s.client == client);
+        let known = self.left_behind(client);
         let i = known.unwrap_or_else(|| self.add(client, None));
         self.list[i].scope = scope;
         i
+    }
+
+    /// The session a client that calls itself `client` would take over.
+    fn left_behind(&self, client: &str) -> Option<usize> {
+        self.list
+            .iter()
+            .position(|s| s.thread.is_none() && !s.is_connected() && s.client == client)
     }
 
     fn add(&mut self, client: &str, thread: Option<&str>) -> usize {
@@ -186,6 +191,33 @@ fn same_secret(a: &str, b: &str) -> bool {
 }
 
 impl Controller {
+    /// The client waiting longest, and what a yes would hand it. Anyone can use the name of
+    /// a client that left, so the person has to see that.
+    pub(super) fn live_grant_prompt(&self) -> Option<LiveGrantPrompt> {
+        let sessions = &self.live.sessions;
+        let knock = sessions.knocks.first()?;
+        let session = sessions.left_behind(&knock.client);
+        let modules = session.map(|i| {
+            let id = &sessions.list[i].id;
+            let mine = self.plugins.live_modules().into_iter();
+            mine.filter(|m| m.session == *id).map(|m| m.name).collect()
+        });
+        Some(LiveGrantPrompt {
+            id: knock.id,
+            client: knock.client.clone(),
+            code: knock.code.clone(),
+            continues: modules.unwrap_or_default(),
+        })
+    }
+
+    /// Clients that look for the window of a project find this one under its new root.
+    pub(crate) fn live_root_changed(&mut self) {
+        if let Some(server) = &self.live.server {
+            server.set_root(&self.root);
+        }
+        self.live.changed();
+    }
+
     pub(super) fn hello(&mut self, caller: Caller, request: LiveRequest) {
         let LiveRequest::Hello {
             protocol,
@@ -410,5 +442,75 @@ mod tests {
     fn secrets_match_only_as_a_whole() {
         assert!(same_secret("abc", "abc"));
         assert!(!same_secret("abc", "abd") && !same_secret("abc", "ab") && !same_secret("", "a"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_prompt_says_whose_modules_a_known_name_would_take_over() {
+        use zeile_protocol::live::{LiveAnswer, LivePlace};
+        use zeile_services::live::{LiveClient, LiveClientError};
+        use zeile_ui_rune::{EditorHost as _, LiveCmd};
+
+        const MODULE: &str = r#"import editor
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { state }
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(title: "Timer", panel: editor.panel("sidebar", []))
+}
+"#;
+        let dir = crate::test_dir("live-continues");
+        let mut c = Controller::new(crate::controller::ControllerOptions::isolated(&dir));
+        c.start_live(&dir).unwrap();
+        fn until(c: &mut Controller, mut done: impl FnMut(&Controller) -> bool) {
+            let begun = Instant::now();
+            while !done(c) {
+                assert!(begun.elapsed() < Duration::from_secs(20));
+                c.poll(0.0);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let connect = |c: &Controller| LiveClient::connect(c.live_socket().unwrap()).unwrap();
+        let hello = |name: &str| LiveRequest::Hello {
+            protocol: LIVE_PROTOCOL,
+            client: name.into(),
+            token: None,
+            code: None,
+        };
+        let mut agent = connect(&c);
+        agent.send(hello("Agent")).unwrap();
+        until(&mut c, |c| c.live_grant_prompt().is_some());
+        let prompt = c.live_grant_prompt().unwrap();
+        assert!(prompt.continues.is_empty());
+        c.answer_knock(prompt.id, Some(LiveScope::Interface));
+        let id = agent
+            .send(LiveRequest::Put {
+                name: "timer".into(),
+                source: MODULE.into(),
+                base: None,
+                place: Some(LivePlace::Right),
+                reset: false,
+                dry_run: false,
+                note: String::new(),
+            })
+            .unwrap();
+        until(&mut c, |_| match agent.wait(id, Duration::from_millis(1)) {
+            Ok(LiveAnswer::Module(_)) => true,
+            Err(LiveClientError::TimedOut) => false,
+            other => panic!("{other:?}"),
+        });
+
+        // While it is there, nobody can take over from it.
+        let mut other = connect(&c);
+        other.send(hello("Agent")).unwrap();
+        until(&mut c, |c| c.live_grant_prompt().is_some());
+        assert!(c.live_grant_prompt().unwrap().continues.is_empty());
+        // It leaves, and the person takes its module down, while the prompt waits.
+        drop(agent);
+        until(&mut c, |c| {
+            c.live_grant_prompt().unwrap().continues == ["live_timer"]
+        });
+        c.live_command(LiveCmd::Undo { to: Some(0) });
+        assert!(c.live_grant_prompt().unwrap().continues.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

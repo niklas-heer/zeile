@@ -1366,6 +1366,7 @@ impl Controller {
             self.opts.session_path = crate::session::default_session_path(&target);
         }
         self.rebuild_services();
+        self.live_root_changed();
         self.plugins
             .set_policy(PluginBrokerPolicy::for_workspace(&target));
         self.reset_workspace_state();
