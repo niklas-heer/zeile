@@ -18,13 +18,15 @@ mod place;
 mod pulse;
 
 use rune::{Cx, El, Ime, Key, KeyEvent, Mods, Tx, el};
+use zeile_protocol::EditorLayout;
 
 pub(crate) use bar::pressable;
 pub(crate) use grant::SHIELD;
 pub(crate) use mark::{attributed, byline, mark, origin, panel_name};
 pub use model::{
     LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView, LiveGrantPrompt,
-    LiveLayoutRequest, LiveModuleLayout, LiveNews, LivePulse, LivePulseTarget, LiveUi,
+    LiveLayoutRequest, LiveModuleLayout, LiveNews, LivePermission, LivePulse, LivePulseTarget,
+    LiveUi,
 };
 
 pub use picture::{Painter, Picture, PictureLook};
@@ -34,7 +36,7 @@ use crate::state::UiState;
 use crate::theme::Theme;
 
 /// How the window names [`is_ask_chord`].
-const ASK_KEYS: &[&str] = if cfg!(target_os = "macos") {
+pub(crate) const ASK_KEYS: &[&str] = if cfg!(target_os = "macos") {
     &["⌘", "I"]
 } else {
     &["Ctrl", "Alt", "Space"]
@@ -72,6 +74,11 @@ pub(crate) struct LiveState {
     card: Option<u64>,
     /// Until when a second press on End discards the changes.
     end_until: Option<f64>,
+    still: bar::Still,
+    /// What the host knows about the Ask field being open.
+    asking: bool,
+    /// Focus is in the bar, its card, or an agent's answer.
+    focused: bool,
     pulses: pulse::Pulses,
     layout: layout::Layout,
     place: place::Placement,
@@ -81,6 +88,11 @@ pub(crate) struct LiveState {
 }
 
 impl LiveState {
+    /// This draws a picture of a module, not the window.
+    pub(crate) fn is_picture(&self) -> bool {
+        self.picture_width > 0.0
+    }
+
     /// The connection prompt is up.
     pub(crate) fn asks_to_connect(&self) -> bool {
         self.grant.shown.is_some()
@@ -157,6 +169,23 @@ fn is_ask_chord(ev: &KeyEvent, tx: &Tx) -> bool {
     space && ev.mods.ctrl && ev.mods.alt && !tx.key_modifier_state().alt_graph()
 }
 
+/// A key someone presses who has not noticed a question, or has no time for it.
+fn goes_on_typing(ev: &KeyEvent) -> bool {
+    let m = ev.mods;
+    // AltGr is Ctrl and Alt.
+    let types = matches!(ev.key, Key::Text(_)) && m.ctrl == m.alt;
+    (types || matches!(ev.key, Key::Backspace | Key::Delete)) && !m.cmd && !m.logo
+}
+
+/// Takes the question about an agent's change down. It stays in the bar, and what was typed
+/// goes where it was meant to.
+fn put_aside(s: &mut UiState) {
+    let prompt = s.host.capability_prompt();
+    if prompt.is_some_and(|p| p.ask.as_ref().is_some_and(|ask| ask.can_wait)) {
+        send(s, LiveCmd::PutAside);
+    }
+}
+
 /// Live keys, before anything else sees them. `Some(used)` ends the key's route.
 pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
     s.host.live()?;
@@ -168,7 +197,11 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> Option<bool
         return Some(true);
     }
     s.live.typed_at = Some(tx.clock());
+    s.live.still.let_go();
     s.host.typed();
+    if goes_on_typing(ev) && !tx.key_repeat() {
+        put_aside(s);
+    }
     // A click may just have ended pointing. This key is for the field already.
     ask::after_pointing(s, tx);
     // Approval and quit prompts own the keyboard.
@@ -209,14 +242,24 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> Option<bool
         && ev.key == Key::Function(6)
         && ev.mods == Mods::default()
         && s.host.overlay().is_none()
-        && bar::shown(s)
     {
-        if in_bar || in_card {
-            tx.blur();
+        let bar = bar::shown(s).then_some(bar::BAR);
+        let news = news::shown(s).then_some(news::CARD);
+        let next = if tx.focus_within(news::CARD) {
+            None
+        } else if in_bar || in_card {
+            news
         } else {
-            tx.focus(bar::BAR, true);
+            bar.or(news)
+        };
+        if let Some(next) = next {
+            tx.focus(next, true);
+            return Some(true);
         }
-        return Some(true);
+        if bar.or(news).is_some() {
+            tx.blur();
+            return Some(true);
+        }
     }
     None
 }
@@ -228,7 +271,11 @@ pub(crate) fn on_ime(s: &mut UiState, ev: &Ime, tx: &mut Tx) -> Option<bool> {
         return Some(true);
     }
     s.live.typed_at = Some(tx.clock());
+    s.live.still.let_go();
     s.host.typed();
+    if matches!(ev, Ime::Commit(typed) | Ime::Preedit(typed, ..) if !typed.is_empty()) {
+        put_aside(s);
+    }
     ask::on_ime(s, ev, tx)
 }
 
@@ -240,12 +287,19 @@ pub(crate) fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
         s.live = LiveState::default();
         return was_up;
     }
+    s.live.focused = [bar::BAR, bar::CARD, news::CARD]
+        .iter()
+        .any(|key| tx.focus_within(key));
     let mut changed = grant::poll(s, now, tx);
     if wants_ask && !s.trusted_prompt() {
         ask::open(s, tx);
         changed = true;
     }
     changed |= ask::poll(s, now, tx);
+    if s.live.ask.open != s.live.asking {
+        s.live.asking = s.live.ask.open;
+        s.host.hold_questions(s.live.asking);
+    }
     changed |= place::poll(s, now, tx);
     changed |= pulse::poll(s, now, tx);
     changed |= layout::poll(s, now, tx);
@@ -263,6 +317,14 @@ pub(crate) fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
 /// Inspect mode is about to report an element. `true` when the Ask field wanted it instead.
 pub(crate) fn pointed_at(s: &mut UiState, target: &str, node: &str) -> bool {
     ask::pointed_at(s, target, node)
+}
+
+/// When the live button with focus goes, the keyboard goes back to the document. On the button
+/// beside it, the next Enter would do something nobody asked for.
+pub(crate) fn keep_focus(s: &UiState, cx: &mut Cx<UiState>) {
+    if s.live.focused {
+        cx.no_focus_rescue();
+    }
 }
 
 /// How much of a scrolling page the bar covers at its end.
@@ -325,8 +387,8 @@ pub(crate) fn toast_lift(s: &UiState, cx: &Cx<UiState>, toast_w: f32) -> f32 {
 }
 
 /// What an agent said when it was done, to go with the toasts.
-pub(crate) fn news(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
-    news::card(s, t, cx)
+pub(crate) fn news(s: &UiState, t: &Theme, cx: &Cx<UiState>, layout: &EditorLayout) -> Option<El> {
+    news::card(s, t, cx, layout)
 }
 
 /// The violet dot of someone at work, or its outline while they wait.

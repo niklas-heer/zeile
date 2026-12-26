@@ -1,0 +1,393 @@
+//! An agent changes a plugin the person kept from a live session.
+
+use super::*;
+
+fn ask_source(name: &str) -> LiveRequest {
+    LiveRequest::Source { name: name.into() }
+}
+
+fn look(name: &str) -> LiveRequest {
+    LiveRequest::Look {
+        name: Some(name.into()),
+    }
+}
+
+/// A window where the person kept `source` as `name`, at the right.
+fn kept(test: &str, name: &str, source: &str) -> (Window, LiveClient) {
+    let mut w = Window::open(test);
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.module(&mut agent, put(name, source, None, LivePlace::Right));
+    w.press(LiveCmd::Keep { module: None });
+    w.approve(name);
+    assert!(w.docked(name));
+    (w, agent)
+}
+
+impl Window {
+    /// The agent finds the kept plugin, reads it and sends the next version, as the guide
+    /// says.
+    fn change_kept(&mut self, agent: &mut LiveClient, name: &str, source: &str) -> LiveModule {
+        let status = self.status(agent);
+        let known = status.kept.iter().find(|k| k.name == name);
+        let base = known.expect("the status lists it").generation;
+        self.call(agent, ask_source(name)).unwrap();
+        self.module(agent, change(name, source, base))
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.dir.join(format!("config/plugins/{name}.mr"))
+    }
+
+    fn on_disk(&self, name: &str) -> String {
+        std::fs::read_to_string(self.file(name)).unwrap()
+    }
+
+    fn undo(&mut self) {
+        self.press(LiveCmd::Undo { to: None });
+    }
+}
+
+#[test]
+fn a_wish_about_a_kept_panel_changes_that_panel() {
+    let source = tally("Kept", 1);
+    let (mut w, mut agent) = kept("live-kept", "tally", &source);
+    w.click("tally", "add");
+    // It is neither replaced unread nor built a second time by accident.
+    let next = tally("Next", 5);
+    let e = w.refused(&mut agent, put("tally", &next, None, LivePlace::Right));
+    let base = e.current.expect("the generation to build on");
+    assert_eq!(e.code, LiveErrorCode::Stale);
+    assert!(e.message.contains("read its source"), "{e:?}");
+    w.refused(&mut agent, change("tally", &next, base));
+    assert!(w.docked("tally") && w.state("tally") == r#"{"count":1}"#);
+    let read = w.call(&mut agent, ask_source("tally")).unwrap();
+    assert!(matches!(read, LiveAnswer::Text { text } if text == source));
+
+    let module = w.module(&mut agent, change("tally", &next, base));
+    assert_eq!(
+        (module.name.as_str(), module.generation, &module.place),
+        ("live_tally", base + 1, &LivePlace::Right)
+    );
+    // One panel, in its place, with its state.
+    assert!(w.docked("live_tally") && !w.docked("tally"));
+    assert_eq!(w.c.chrome().layout.panels.len(), 1);
+    assert!(w.status(&mut agent).kept.is_empty());
+    w.click("live_tally", "add");
+    assert_eq!(w.state("live_tally"), r#"{"count":6}"#);
+
+    let undo = LiveRequest::Undo { name: None };
+    let back = w.module(&mut agent, undo);
+    assert_eq!((back.name.as_str(), back.generation), ("tally", base));
+    assert!(w.docked("tally") && !w.docked("live_tally"));
+    w.click("tally", "add");
+    assert_eq!(w.state("tally"), r#"{"count":2}"#);
+
+    // The end of the session brings it back too.
+    w.change_kept(&mut agent, "tally", &next);
+    assert_eq!(w.state("live_tally"), r#"{"count":2}"#);
+    w.press(LiveCmd::End { session: None });
+    assert!(w.docked("tally") && w.on_disk("tally") == source);
+}
+
+#[test]
+fn timers_and_saved_data_go_on_under_a_change_and_after_it() {
+    let (mut w, mut agent) = kept("live-kept-goes-on", "clock", CLOCK);
+    let ticks = |w: &Window, name: &str| w.state(name).parse::<u32>().unwrap();
+    let goes_on = |w: &mut Window, name: &str| {
+        let now = ticks(w, name);
+        w.until(name, |w| ticks(w, name) > now);
+    };
+    w.click("clock", "go");
+    goes_on(&mut w, "clock");
+    let next = CLOCK.replace("\"Go\"", "\"Start\"");
+    w.change_kept(&mut agent, "clock", &next);
+    goes_on(&mut w, "live_clock");
+    let rested = ticks(&w, "clock");
+    goes_on(&mut w, "live_clock");
+    assert_eq!(ticks(&w, "clock"), rested, "it rests");
+    w.undo();
+    goes_on(&mut w, "clock");
+    // The same when it becomes the next version of the plugin.
+    w.change_kept(&mut agent, "clock", &next);
+    w.press(LiveCmd::Keep { module: None });
+    let kept = ticks(&w, "live_clock");
+    w.approve("clock");
+    assert!(ticks(&w, "clock") >= kept);
+    goes_on(&mut w, "clock");
+}
+
+#[test]
+fn what_a_kept_plugin_saved_is_there_for_its_next_version() {
+    let (mut w, mut agent) = kept("live-kept-storage", "memo", MEMO);
+    w.click("memo", "first");
+    assert_eq!(w.title("memo").as_deref(), Some("first"));
+    let next = MEMO.replace("\"sidebar\"", "\"sidebar \"");
+    w.change_kept(&mut agent, "memo", &next);
+    assert_eq!(w.title("live_memo").as_deref(), Some("first"));
+    // What the change saves is not the plugin's until the person keeps it.
+    w.click("live_memo", "second");
+    assert_eq!(w.title("live_memo").as_deref(), Some("second"));
+    w.undo();
+    assert_eq!(w.title("memo").as_deref(), Some("first"));
+    w.change_kept(&mut agent, "memo", &next);
+    w.click("live_memo", "third");
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("memo");
+    assert_eq!(w.title("memo").as_deref(), Some("third"));
+}
+
+#[test]
+fn keeping_the_change_replaces_the_plugin_once_the_person_agrees() {
+    let source = tally("Kept", 1);
+    let (mut w, mut agent) = kept("live-kept-replace", "tally", &source);
+    let next = tally("Next", 5);
+    w.change_kept(&mut agent, "tally", &next);
+    let config = std::fs::read_to_string(w.dir.join("config/config.mr")).unwrap();
+
+    w.press(LiveCmd::Keep { module: None });
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    let ask = w.c.capability_prompt().unwrap().ask.clone().unwrap();
+    assert_eq!(ask.title, "Replace the tally panel you kept?");
+    assert_eq!(ask.yes, "Replace");
+    // A no changes nothing: Enter presses Deny until the person moves the choice.
+    w.rest();
+    w.key(KeyInput::new(LogicalKey::Enter));
+    assert!(w.c.capability_prompt().is_none());
+    assert!(w.docked("live_tally") && w.on_disk("tally") == source);
+
+    w.click("live_tally", "add");
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("tally");
+    assert!(w.c.plugins.plugin("live_tally").is_none());
+    assert_eq!(w.on_disk("tally"), next);
+    assert!(w.docked("tally") && w.c.dock_panel("tally").unwrap().title == "Next");
+    assert_eq!(w.state("tally"), r#"{"count":5}"#);
+    let after = std::fs::read_to_string(w.dir.join("config/config.mr")).unwrap();
+    assert_eq!(after, config, "it is there once, where it was");
+    assert!(!w.file("tally_2").exists() && w.ui().changes.is_empty());
+
+    // The lockfile knows, so the next session can go on from here.
+    let lock = std::fs::read_to_string(w.dir.join("config/capabilities.json")).unwrap();
+    assert!(lock.contains(&zeile_plugin_host::source_sha256(&next)));
+    let third = tally("Third", 1);
+    w.change_kept(&mut agent, "tally", &third);
+    w.press(LiveCmd::Keep { module: None });
+    // The agent goes on while the person reads. They get what they were asked about.
+    let head = w.c.plugins.plugin("live_tally").unwrap().generation;
+    w.module(&mut agent, change("tally", &tally("Fourth", 1), head));
+    w.say_yes();
+    assert_eq!(w.on_disk("tally"), third);
+    assert!(w.docked("live_tally") && !w.docked("tally"));
+    w.press(LiveCmd::End { session: None });
+    assert_eq!(w.c.dock_panel("tally").unwrap().title, "Third");
+}
+
+#[test]
+fn a_file_the_person_changed_is_never_replaced() {
+    let (mut w, mut agent) = kept("live-kept-file", "tally", &tally("Kept", 1));
+    let (next, mine) = (tally("Next", 1), tally("Mine", 1));
+    w.change_kept(&mut agent, "tally", &next);
+    w.press(LiveCmd::Keep { module: None });
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    // It changes while they read the question.
+    std::fs::write(w.file("tally"), &mine).unwrap();
+    w.say_yes();
+    assert_eq!(w.on_disk("tally"), mine);
+    assert!(w.docked("live_tally"));
+    // Keep makes a second one then, and says so.
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("tally_2");
+    assert_eq!((w.on_disk("tally"), w.on_disk("tally_2")), (mine, next));
+
+    // The agent hears where to work.
+    w.c.reload_plugins();
+    w.until("the reload", |w| {
+        w.title("tally").as_deref() == Some("Mine")
+    });
+    assert!(
+        w.status(&mut agent)
+            .kept
+            .iter()
+            .all(|k| k.name == "tally_2")
+    );
+    let e = w.refused(&mut agent, ask_source("tally"));
+    let path = w.file("tally").display().to_string();
+    assert!(e.message.contains(&path), "{e:?}");
+}
+
+#[test]
+fn a_pause_shows_what_is_installed() {
+    let (mut w, mut agent) = kept("live-kept-pause", "tally", &tally("Kept", 1));
+    w.change_kept(&mut agent, "tally", &tally("Next", 1));
+    w.click("live_tally", "add");
+    w.press(LiveCmd::Pause);
+    assert!(w.docked("tally") && !w.docked("live_tally"));
+    assert_eq!(w.state("tally"), r#"{"count":0}"#);
+    w.press(LiveCmd::Resume);
+    assert!(w.docked("live_tally") && !w.docked("tally"));
+    assert_eq!(w.state("live_tally"), r#"{"count":1}"#);
+}
+
+#[test]
+fn a_change_that_keeps_failing_brings_the_kept_one_back() {
+    let (mut w, mut agent) = kept("live-kept-fails", "tally", &tally("Kept", 1));
+    let failing = tally("Next", 1).replace(
+        "detail: read(state).count.to_string()",
+        "detail: (1 / (1 - read(state).count)).to_string()",
+    );
+    w.change_kept(&mut agent, "tally", &failing);
+    w.click("live_tally", "add");
+    w.until("the kept one", |w| w.docked("tally"));
+    assert!(!w.docked("live_tally"));
+    let toast = w.c.toasts().last().unwrap().detail.clone();
+    assert!(toast.contains("the version you kept"), "{toast}");
+}
+
+#[test]
+fn a_kept_plugin_is_looked_at_and_edited_by_name() {
+    let source = tally("Kept", 1);
+    let (mut w, mut agent) = kept("live-kept-look", "tally", &source);
+    let module = w.module(&mut agent, look("tally"));
+    assert_eq!((&*module.name, &module.place), ("tally", &LivePlace::Right));
+    assert!(module.view.contains("Kept") && !module.layout.is_empty());
+    let picture = LiveRequest::Picture {
+        name: "tally".into(),
+    };
+    assert!(w.module(&mut agent, picture).picture.is_some());
+    // The person edits its file: nothing live is needed for that.
+    w.line(":live edit tally");
+    let open = w.c.ws.active_document().and_then(|d| d.path());
+    assert_eq!(open, Some(&*w.file("tally")));
+    // The palette knows it too.
+    w.line(":enew");
+    w.c.open_command_palette();
+    for c in "edit kept tally".chars() {
+        w.key(KeyInput::char(c));
+    }
+    w.key(KeyInput::new(LogicalKey::Enter));
+    let open = w.c.ws.active_document().and_then(|d| d.path());
+    assert_eq!(open, Some(&*w.file("tally")));
+}
+
+#[test]
+fn ending_a_change_says_that_the_kept_version_is_back() {
+    let (mut w, mut agent) = kept("live-kept-tab", "tally", &tally("Kept", 1));
+    w.change_kept(&mut agent, "tally", &tally("Next", 1));
+    w.line(":live edit tally");
+    let tab = w.c.ws.active_buffer_id();
+    w.retype(tab, "\"Next\"", "\"Mine\"");
+    w.save(tab);
+    w.press(LiveCmd::End { session: None });
+    assert!(w.docked("tally"));
+    let said = w.status_text();
+    assert!(said.contains("The tally you kept is back"), "{said}");
+    assert!(w.unsaved(tab) && w.code(tab).contains("Mine"));
+}
+
+#[test]
+fn a_kept_plugin_in_the_sidebar_changes_there() {
+    let mut w = Window::open("live-kept-sidebar");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let source = tally("Kept", 1);
+    w.module(&mut agent, put("tally", &source, None, LivePlace::Surfaces));
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("tally");
+    w.c.show_sidebar("tally");
+    let open = |w: &Window| w.c.sidebar_plugin.clone().unwrap_or_default();
+    assert_eq!(open(&w), "tally");
+    w.change_kept(&mut agent, "tally", &tally("Next", 1));
+    assert_eq!(open(&w), "live_tally");
+    assert!(!w.docked("live_tally"));
+    w.undo();
+    assert_eq!(open(&w), "tally");
+}
+
+#[test]
+fn a_closed_kept_panel_stays_closed_under_a_change_and_after_it() {
+    let (mut w, mut agent) = kept("live-kept-closed", "tally", &tally("Kept", 1));
+    let open = |w: &Window| {
+        let names = w.c.open_panels();
+        let ours = names.into_iter().filter(|n| n.ends_with("tally"));
+        ours.collect::<Vec<_>>()
+    };
+    let close = |w: &mut Window, name: &str| {
+        w.c.command(UiCommand::ClosePanel(name.into()));
+        w.frame();
+    };
+    close(&mut w, "tally");
+    let seen = w.change_kept(&mut agent, "tally", &tally("Next", 1));
+    assert!(open(&w).is_empty(), "{:?}", open(&w));
+    let told = format!("{:?}", seen.diagnostics);
+    assert!(told.contains("The person closed its panel"), "{told}");
+    // Its name opens the version that runs, at the edge and not in the sidebar.
+    w.c.panel_line("tally");
+    assert_eq!(open(&w), ["live_tally"]);
+    assert!(w.docked("live_tally") && w.c.sidebar_plugin.is_none());
+    w.undo();
+    assert_eq!(open(&w), ["tally"]);
+
+    // Closed while it changes, it is closed after an undo and after End.
+    w.change_kept(&mut agent, "tally", &tally("Next", 1));
+    close(&mut w, "live_tally");
+    w.undo();
+    assert!(open(&w).is_empty(), "{:?}", open(&w));
+    w.change_kept(&mut agent, "tally", &tally("Next", 1));
+    w.press(LiveCmd::Pause);
+    assert!(open(&w).is_empty(), "{:?}", open(&w));
+    w.press(LiveCmd::Resume);
+    // So is the kept change.
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("tally");
+    assert!(open(&w).is_empty(), "{:?}", open(&w));
+    w.c.command(UiCommand::OpenPanel("tally".into()));
+    assert_eq!(open(&w), ["tally"]);
+    assert_eq!(w.title("tally").as_deref(), Some("Next"));
+}
+
+#[test]
+fn a_no_to_a_change_does_not_say_that_the_kept_panel_is_gone() {
+    let (mut w, mut agent) = kept("live-kept-no", "tally", &tally("Kept", 1));
+    let reads = acting(
+        "editor.terminal_snapshot_json",
+        "let _ = editor.terminal_snapshot_json()",
+    );
+    w.change_kept(&mut agent, "tally", &reads);
+    assert!(w.docked("tally") && !w.docked("live_tally"));
+    let request = w.c.plugins.pending_approvals().remove(0);
+    let said = w.c.answer_words(&request, false).unwrap().text;
+    assert!(said.contains("stays as it was"), "{said}");
+}
+
+#[test]
+fn a_change_of_a_kept_panel_needs_no_room_of_its_own() {
+    let mut w = Window::open("live-kept-room");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let names = ["a", "b", "c", "d"];
+    for name in names {
+        let source = tally(name, 1);
+        w.module(&mut agent, put(name, &source, None, LivePlace::Right));
+        w.press(LiveCmd::Keep { module: None });
+        w.approve(name);
+    }
+    w.change_kept(&mut agent, "c", &tally("Next", 1));
+    assert_eq!(w.c.open_panels(), ["a", "b", "d", "live_c"]);
+    // Asking for the kept one by name gives the one that runs.
+    w.c.show_sidebar("c");
+    assert_eq!(w.c.sidebar_plugin.as_deref(), Some("live_c"));
+    w.c.close_panel("live_c");
+    w.press(LiveCmd::End { session: None });
+    w.c.panel_line("c");
+    assert_eq!(w.c.open_panels(), names);
+}
+
+#[test]
+fn a_kept_plugin_belongs_to_the_person_and_not_to_one_session() {
+    let (mut w, mut agent) = kept("live-kept-other", "tally", &tally("Kept", 1));
+    let mut other = w.granted("Other", LiveScope::Interface);
+    w.change_kept(&mut other, "tally", &tally("Next", 1));
+    // While it changes, it is the module of whoever changes it.
+    assert!(w.status(&mut agent).kept.is_empty());
+    let next = tally("Late", 1);
+    w.refused(&mut agent, put("tally", &next, None, LivePlace::Right));
+    assert_eq!(w.title("live_tally").as_deref(), Some("Next"));
+}

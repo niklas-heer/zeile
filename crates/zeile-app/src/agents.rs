@@ -317,6 +317,7 @@ pub(crate) struct AgentStudio {
 /// One explicitly queued follow-up per thread, kept in memory like a draft.
 /// Never resolve the recipient or permissions from whichever composer is now open.
 struct FollowUp {
+    /// Goes out also when the turn before it was stopped.
     interrupt: bool,
     /// Typed into the Ask field.
     ask: bool,
@@ -534,7 +535,8 @@ impl AgentStudio {
     ) -> Option<FollowUp> {
         let t = self.thread(id)?;
         Some(FollowUp {
-            interrupt: false,
+            // Stopping holds back what waits already, so a wish that waits then came after.
+            interrupt: ask,
             ask,
             live: self.live.scope(id),
             effort: self.effort(&t.provider_id, &t.model),
@@ -1961,6 +1963,8 @@ impl Controller {
         if let Some(q) = self.agents.queued.get_mut(id) {
             q.paused = true;
         }
+        // At once: until the agent is gone it may still finish a change.
+        self.disconnect_agent(id);
         let live = self.agents_live() && self.hub.cancel_agent_turn(id);
         if !live
             && self.agents.thread(id).is_some_and(|t| {
@@ -1987,6 +1991,8 @@ impl Controller {
             }
         }
         self.end_agent_live(id);
+        self.agents.live.drop_wish(id);
+        self.forget_asked(id);
         self.agents.threads.retain(|x| x.id != id);
         if let Some(store) = &self.agents.store
             && let Err(e) = store.delete(id)

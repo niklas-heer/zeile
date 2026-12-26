@@ -570,8 +570,8 @@ fn tools() -> Vec<Value> {
             "zeile_status",
             "Zeile: status",
             true,
-            "Your scope, all live modules with their generations and health, the settings you \
-             changed, and whether the person paused changes.",
+            "Your scope, all live modules with their generations and health, the ones the \
+             person kept as plugins, the settings you changed, and whether the person paused changes.",
             (json!({}), &[]),
         ),
         tool(
@@ -590,11 +590,11 @@ fn tools() -> Vec<Value> {
             "zeile_source",
             "Zeile: read a module's source",
             true,
-            "The Morrow source of a live module, or of a tool that ships with Zeile as an \
-             example to learn from: outline, diagnostics, git_status, files, buffers, projects, \
+            "The Morrow source of a live module, of one the person kept, or of a tool that \
+             ships with Zeile as an example to learn from: outline, diagnostics, git_status, files, buffers, projects, \
              wrapped, terminal_panel.",
             (
-                json!({ "name": text("Name of the live module or built-in tool.") }),
+                json!({ "name": text("Name of the module or built-in tool.") }),
                 &["name"],
             ),
         ),
@@ -606,7 +606,8 @@ fn tools() -> Vec<Value> {
              draws it, then swaps it in without disturbing the person. State carries over. The \
              answer has the new generation, the view as an outline, the state and warnings: \
              check them. If anything fails, the running version stays and you get the errors \
-             with line and column. Fix them and put again.",
+             with line and column. Fix them and put again. To change a module the person \
+             kept, read its source and put the next version under the same name.",
             (
                 json!({
                     "name": module(),
@@ -620,8 +621,9 @@ fn tools() -> Vec<Value> {
                     "base": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "The generation your source is based on. Only needed after \
-                                        someone else changed the module; the error tells you.",
+                        "description": "The generation your source is based on. Only needed for a \
+                                        module the person kept, or after someone else changed \
+                                        yours; the error tells you.",
                     },
                     "reset": { "type": "boolean", "description": "Start from `init` instead of carrying the state over." },
                     "dry_run": { "type": "boolean", "description": "Compile, test and draw without showing it." },

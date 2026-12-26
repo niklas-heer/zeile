@@ -3,8 +3,8 @@
 //! `cargo run -p zeile-ui-rune --example live_ui -- SCENE [light] [RUNE FLAGS...]`, for
 //! example `... -- card light --snap card.png --size 1280x800 --scale 2 --settle`. Scenes:
 //! `bar`, `idle`, `card`, `paused`, `ask`, `eval`, `grant`, `waiting`, `approve`, `keep`,
-//! `pulse`, `follow`, `edit`, `conflict`, `first`, `nobody`, `working`, `news`,
-//! `question`, `failed`.
+//! `replace`, `pulse`, `follow`, `edit`, `conflict`, `quit`, `first`, `nobody`, `working`,
+//! `news`, `question`, `failed`, `start`, `permission`, `stopped`.
 
 use std::path::PathBuf;
 
@@ -15,7 +15,8 @@ use zeile_protocol::{Action, Face, NodeKind, UiDocument, UiNode, UiToast};
 use zeile_ui_rune::{
     AgentFollowBanner, CapabilityAsk, CapabilityPrompt, ConflictBanner, LaunchSpec,
     LiveChangeState, LiveChangeView, LiveClientView, LiveEvalView, LiveGrantPrompt, LiveNews,
-    LivePulse, LivePulseTarget, LiveUi, SidebarPanel, SimpleHost, SurfaceItem, ThemePalette,
+    LivePermission, LivePulse, LivePulseTarget, LiveUi, QuitConfirm, SidebarPanel, SimpleHost,
+    StartPage, SurfaceItem, ThemePalette,
 };
 
 const SOURCE: &str = r#"//! Session bookkeeping for the focus timer.
@@ -250,6 +251,7 @@ fn stage(host: &mut SimpleHost, scene: &str) {
             let (asks, failed) = (scene == "question", scene == "failed");
             live.news = Some(LiveNews {
                 id: 1,
+                thread: "t1".to_owned(),
                 client: "Claude".to_owned(),
                 text: if asks {
                     "The timer is in the sidebar. Should it ring when it ends?"
@@ -259,6 +261,7 @@ fn stage(host: &mut SimpleHost, scene: &str) {
                     "A focus timer is in the sidebar on the right, with Start and Pause."
                 }
                 .to_owned(),
+                wish: "Add a focus timer".to_owned(),
                 asks,
                 failed,
                 modules: if failed {
@@ -266,9 +269,10 @@ fn stage(host: &mut SimpleHost, scene: &str) {
                 } else {
                     vec![format!("{LIVE_PREFIX}timer")]
                 },
+                ..LiveNews::default()
             });
         }
-        "edit" | "conflict" => {
+        "edit" | "conflict" | "quit" => {
             let mine = change(5, "timer", "You edited the code");
             live.changes.push(LiveChangeView {
                 client: "You".to_owned(),
@@ -281,8 +285,52 @@ fn stage(host: &mut SimpleHost, scene: &str) {
                     live: Some("Claude".to_owned()),
                 }));
             }
+            if scene == "quit" {
+                host.set_quit_confirm(Some(QuitConfirm {
+                    dirty: 0,
+                    live: vec!["timer".to_owned()],
+                }));
+            }
         }
         "paused" => live.paused = true,
+        "stopped" => {
+            live.news = Some(LiveNews {
+                id: 1,
+                thread: "t1".to_owned(),
+                client: "Claude".to_owned(),
+                text: "It did not get to “Make the digits bigger”.".to_owned(),
+                wish: "Make the digits bigger".to_owned(),
+                stopped: true,
+                ..LiveNews::default()
+            });
+        }
+        "permission" => {
+            live.changes[3].state = LiveChangeState::Waiting;
+            live.permission = Some(LivePermission {
+                client: "Claude Code".to_owned(),
+            });
+            live.news = Some(LiveNews {
+                id: 1,
+                thread: "t1".to_owned(),
+                client: "Claude Code".to_owned(),
+                needs: Some("Claude Code wants its timer panel to change your text".to_owned()),
+                modules: vec![format!("{LIVE_PREFIX}timer")],
+                ..LiveNews::default()
+            });
+        }
+        "start" => {
+            live.clients.clear();
+            live.changes.clear();
+            host.set_sidebar(Vec::new());
+            host.set_start_page(Some(StartPage {
+                palettes: Default::default(),
+                design: None,
+                sandbox: false,
+                recent: Vec::new(),
+                keymap: "helix".to_owned(),
+                theme: "zeile-dark".to_owned(),
+            }));
+        }
         "eval" => {
             live.eval = Some(LiveEvalView {
                 expression: "ctx.buffer.lines |> list.length".to_owned(),
@@ -307,6 +355,7 @@ fn stage(host: &mut SimpleHost, scene: &str) {
                 detail: "Your yes holds until you remove it. It may then:".to_owned(),
                 yes: "Allow".to_owned(),
                 ready: true,
+                can_wait: true,
                 ..CapabilityAsk::default()
             }),
             ..CapabilityPrompt::default()
@@ -321,6 +370,21 @@ fn stage(host: &mut SimpleHost, scene: &str) {
                 yes: "Keep".to_owned(),
                 on_yes: true,
                 ready: true,
+                ..CapabilityAsk::default()
+            }),
+            ..CapabilityPrompt::default()
+        })),
+        "replace" => host.set_capability_prompt(Some(CapabilityPrompt {
+            plugin: "timer".to_owned(),
+            lines: vec!["Store data of its own".to_owned()],
+            ask: Some(CapabilityAsk {
+                title: "Replace the timer panel you kept?".to_owned(),
+                detail: "The live version takes its place, also next time. From then on it may:"
+                    .to_owned(),
+                yes: "Replace".to_owned(),
+                on_yes: true,
+                ready: true,
+                ..CapabilityAsk::default()
             }),
             ..CapabilityPrompt::default()
         })),

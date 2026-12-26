@@ -40,6 +40,9 @@ pub(crate) struct PluginSignal {
 #[derive(Default)]
 pub(crate) struct ExtensionState {
     pub(crate) timers: Vec<crate::plugins::compute::Timer>,
+    /// The timers each earlier version of a live module had when the next one took over.
+    pub(crate) earlier_timers:
+        std::collections::BTreeMap<String, Vec<(u64, Vec<crate::plugins::compute::Timer>)>>,
     pub(crate) compute: Option<crate::plugins::compute::Worker>,
     pub(crate) data: Option<crate::plugins::data::Worker>,
     filter: Option<filters::InputFilter>,

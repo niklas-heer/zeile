@@ -6,6 +6,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use zeile_plugin_host::PluginVersion;
 use zeile_protocol::WorkReply;
+use zeile_protocol::live::MAX_LIVE_HISTORY;
 use zeile_ui_rune::UiWaker;
 
 const CAPACITY: usize = 8;
@@ -20,6 +21,7 @@ struct Target {
 /// Only an approved action starts a timer. The frame poll coalesces missed
 /// ticks after sleep. Callbacks run under the same restrictions as compute, but a tick says
 /// nothing about a document, so unlike a computed reply it outlives edits.
+#[derive(Clone)]
 pub(crate) struct Timer {
     plugin: String,
     version: PluginVersion,
@@ -196,6 +198,100 @@ impl Controller {
                 timer.version = new;
             }
         }
+    }
+
+    /// Live module `name` runs in place of kept plugin `kept` from now on, and went on from its
+    /// state. The plugin's own timers are left to [`Self::rest_timers`].
+    pub(crate) fn copy_timers(&mut self, kept: &str, name: &str) {
+        let version = |name: &str| self.plugins.plugin(name).map(|p| p.version());
+        let (Some(old), Some(new)) = (version(kept), version(name)) else {
+            return;
+        };
+        if !self.timers_go_on(name) {
+            return;
+        }
+        let timers = &mut self.extensions.timers;
+        let room = CAPACITY.saturating_sub(timers.len());
+        let had = timers.iter();
+        let had = had.filter(|t| t.plugin == kept && t.version == old);
+        let copies = had.take(room).map(|timer| Timer {
+            plugin: name.to_owned(),
+            version: new,
+            ..timer.clone()
+        });
+        let copies: Vec<_> = copies.collect();
+        timers.extend(copies);
+    }
+
+    /// Puts the timers of plugin `name` aside while it rests.
+    pub(crate) fn rest_timers(&mut self, name: &str) {
+        let Some(version) = self.plugins.plugin(name).map(|p| p.version()) else {
+            return;
+        };
+        let timers = std::mem::take(&mut self.extensions.timers);
+        let (own, others): (Vec<_>, _) = timers.into_iter().partition(|t| t.plugin == name);
+        self.extensions.timers = others;
+        let had = own.into_iter().filter(|t| t.version == version).collect();
+        let earlier = &mut self.extensions.earlier_timers;
+        earlier.insert(name.to_owned(), vec![(version.generation(), had)]);
+    }
+
+    /// Whether the running version of live module `name` keeps the timers of the version it
+    /// went on from: it asks for timers, and did not begin at `init`.
+    fn timers_go_on(&self, name: &str) -> bool {
+        self.plugins.plugin(name).is_some_and(|p| {
+            p.capabilities.externs.contains("editor.request_work")
+                && p.live().is_some_and(|live| !live.from_init)
+        })
+    }
+
+    /// Another version of live module `name` took over from `old`, and its state with it. That
+    /// state may say that timers run, so they go on. A version that never asks for any is
+    /// not told about them, and neither is one that began at `init`.
+    pub(crate) fn carry_timers(&mut self, name: &str, old: PluginVersion) {
+        let Some(new) = self.plugins.plugin(name).map(|p| p.version()) else {
+            return;
+        };
+        if old == new {
+            return;
+        }
+        let carried = self.timers_go_on(name);
+        let of_old = |t: &Timer| t.plugin == name && t.version == old;
+        let timers = &mut self.extensions.timers;
+        let had = timers.iter().filter(|t| of_old(t)).cloned().collect();
+        timers.retain(|t| carried || !of_old(t));
+        for timer in timers.iter_mut().filter(|t| of_old(t)) {
+            timer.version = new;
+        }
+        let earlier = &mut self.extensions.earlier_timers;
+        let earlier = earlier.entry(name.to_owned()).or_default();
+        earlier.push((old.generation(), had));
+        let extra = earlier.len().saturating_sub(MAX_LIVE_HISTORY);
+        earlier.drain(..extra);
+    }
+
+    /// Plugin `name` went back to the version that was generation `from`, with the state it
+    /// had then. Its timers go on from there too.
+    pub(crate) fn restore_timers(&mut self, name: &str, from: u64) {
+        let Some(version) = self.plugins.plugin(name).map(|p| p.version()) else {
+            return;
+        };
+        self.extensions.timers.retain(|t| t.plugin != name);
+        let Some(earlier) = self.extensions.earlier_timers.get_mut(name) else {
+            return;
+        };
+        let Some(at) = earlier.iter().rposition(|(number, _)| *number == from) else {
+            return;
+        };
+        let had = earlier.drain(at..).next().map(|(_, had)| had);
+        let now = Instant::now();
+        let room = CAPACITY.saturating_sub(self.extensions.timers.len());
+        let had = had.into_iter().flatten().take(room);
+        self.extensions.timers.extend(had.map(|timer| Timer {
+            version,
+            next: now + timer.period,
+            ..timer
+        }));
     }
 
     /// A paused module waits for the person, so its timers wake nobody.

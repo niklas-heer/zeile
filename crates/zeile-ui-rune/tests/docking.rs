@@ -4,10 +4,10 @@
 
 use std::path::PathBuf;
 
-use rune::{Env, Runtime};
-use zeile_core::{DocumentText, TextDocument, Workspace};
-use zeile_protocol::{EditorLayout, NodeKind, SidebarSide, UiDocument, UiNode};
-use zeile_ui_rune::{LaunchSpec, SidebarPanel, SimpleHost, UiState};
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
+use zeile_core::{DocumentText, Mode, TextDocument, Workspace};
+use zeile_protocol::{Action, EditorLayout, NodeKind, SidebarSide, UiDocument, UiNode};
+use zeile_ui_rune::{EditorHost, LaunchSpec, SidebarPanel, SimpleHost, UiCommand, UiState};
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
 
@@ -180,4 +180,376 @@ fn resize_grips_change_the_rail_size_within_its_limits() {
         near(w, 266.0) && near(h, 300.0),
         "the corner resizes both: {w}x{h}"
     );
+}
+
+/// A panel with a field to type into and a button.
+fn panel(name: &str) -> SidebarPanel {
+    let mut field = UiNode::new("field", NodeKind::TextInput).with_action(Action::new("typed"));
+    field.text = "Search".to_owned();
+    let mut run = UiNode::new("run", NodeKind::Button).with_action(Action::new("run"));
+    run.text = "Run".to_owned();
+    SidebarPanel {
+        plugin: name.to_owned(),
+        title: name.to_owned(),
+        document: UiDocument {
+            roots: vec![0, 1],
+            nodes: vec![field, run],
+            ..UiDocument::default()
+        },
+    }
+}
+
+/// Few long frames, for a test that lays out many windows.
+fn relax(rt: &mut Runtime<UiState>) {
+    for _ in 0..4 {
+        rt.frame(0.2);
+    }
+}
+
+/// A window with a long file, `panels` at their edges and the sidebar when `rail`.
+fn window(
+    size: (f32, f32),
+    panels: &[(&str, SidebarSide)],
+    rail: Option<SidebarSide>,
+) -> Runtime<UiState> {
+    let line = "0123456789".repeat(8) + "\n";
+    let mut ws = Workspace::new();
+    ws.open_document(TextDocument::new(line.repeat(60).as_str().into()));
+    let mut host = SimpleHost::new(ws);
+    host.set_layout(EditorLayout {
+        sidebar: rail.unwrap_or_default(),
+        panels: panels.iter().map(|&(n, s)| (n.to_owned(), s)).collect(),
+        ..EditorLayout::default()
+    });
+    host.set_docks(panels.iter().map(|(n, _)| panel(n)).collect());
+    if rail.is_some() {
+        host.set_sidebar(vec![panel("files")]);
+    }
+    let mut rt = zeile_ui_rune::build_app(Box::new(host), LaunchSpec::default())
+        .headless_runtime(size, Env::new(true, 1.0));
+    rt.frame(0.0);
+    relax(&mut rt);
+    rt
+}
+
+fn shows(rt: &Runtime<UiState>, key: &str) -> bool {
+    rt.elements()
+        .iter()
+        .any(|e| !e.exiting && e.key.as_deref() == Some(key))
+}
+
+fn focused(rt: &Runtime<UiState>) -> Option<String> {
+    let all = rt.elements();
+    all.iter().find(|e| e.focused).and_then(|e| e.key.clone())
+}
+
+fn press(rt: &mut Runtime<UiState>, key: Key) {
+    rt.key(KeyEvent {
+        key,
+        mods: Mods::default(),
+    });
+    settle(rt);
+}
+
+fn commands(rt: &Runtime<UiState>) -> &[UiCommand] {
+    rt.state.host_as::<SimpleHost>().unwrap().commands()
+}
+
+fn ask_for(rt: &mut Runtime<UiState>, plugin: &str) {
+    let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+    host.request_panel(plugin);
+    settle(rt);
+}
+
+const RIGHT: [(&str, SidebarSide); 4] = [
+    ("a", SidebarSide::Right),
+    ("b", SidebarSide::Right),
+    ("c", SidebarSide::Right),
+    ("d", SidebarSide::Right),
+];
+
+#[test]
+fn the_code_stays_readable_at_every_size() {
+    use SidebarSide::{Bottom, Left, Right, Top};
+    let mixed = [("a", Left), ("b", Right), ("c", Bottom), ("d", Top)];
+    let sizes = [
+        (420.0, 400.0),
+        (700.0, 500.0),
+        (900.0, 600.0),
+        (1100.0, 420.0),
+        (1440.0, 900.0),
+    ];
+    for n in 0..=4 {
+        for (panels, rail) in [
+            (&RIGHT[..n], None),
+            (&RIGHT[..n], Some(Right)),
+            (&mixed[..n], Some(Left)),
+        ] {
+            // One window that someone resizes.
+            let mut rt = window(sizes[0], panels, rail);
+            for size in sizes {
+                rt.set_viewport(size, 1.0);
+                relax(&mut rt);
+                let what = format!("{size:?} {panels:?} {rail:?}");
+                let [x, y, w, h] = rect_of(&rt, "panes");
+                assert!(w >= size.0.min(500.0) - 0.5, "{what}: {w} wide");
+                assert!(h >= 200.0, "{what}: {h} high");
+                assert!(x >= 0.0 && x + w <= size.0 + 0.5, "{what}");
+                assert!(y >= 0.0 && y + h <= size.1 + 0.5, "{what}");
+                // Each panel is in view, has a tab, or waits in the bar.
+                let ids = (0..n).map(|i| format!("dock-{i}-"));
+                for id in ids {
+                    let parts = ["sidebar", "tab", "folded"];
+                    let found = parts.iter().any(|part| shows(&rt, &format!("{id}{part}")));
+                    assert!(found, "{what}: {id}");
+                }
+                let parts = ["sidebar", "dock-sidebar-tab", "dock-sidebar-folded"];
+                assert!(
+                    rail.is_none() || parts.iter().any(|k| shows(&rt, k)),
+                    "{what}"
+                );
+                // Whatever is on screen is inside the window.
+                for e in rt.elements() {
+                    let key = e.key.as_deref().unwrap_or_default();
+                    if key.starts_with("dock-") || key == "sidebar" {
+                        let [x, y, w, h] = e.rect;
+                        assert!(x >= -0.5 && x + w <= size.0 + 0.5, "{what}: {key}");
+                        assert!(y >= -0.5 && y + h <= size.1 + 0.5, "{what}: {key}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn panels_stack_in_one_column_and_become_tabs_with_the_newest_in_front() {
+    let rt = window((900.0, 600.0), &RIGHT[..3], None);
+    let rects = [0, 1, 2].map(|i| rect_of(&rt, &format!("dock-{i}-sidebar")));
+    for pair in rects.windows(2) {
+        assert!(near(pair[0][0], pair[1][0]), "one column: {rects:?}");
+        assert!(pair[0][1] + pair[0][3] <= pair[1][1] + 0.5, "{rects:?}");
+    }
+
+    let mut rt = window((900.0, 600.0), &RIGHT, None);
+    let front = |rt: &Runtime<UiState>| {
+        let shown = |i: &i32| shows(rt, &format!("dock-{i}-sidebar"));
+        (0..4).filter(shown).collect::<Vec<_>>()
+    };
+    assert_eq!(front(&rt), [3]);
+    rt.click("dock-1-tab");
+    settle(&mut rt);
+    assert_eq!(front(&rt), [1]);
+    // The keyboard walks the tabs too.
+    press(&mut rt, Key::Function(6));
+    assert_eq!(focused(&rt).as_deref(), Some("dock-0-tab"));
+    press(&mut rt, Key::Enter);
+    assert_eq!(front(&rt), [0]);
+    ask_for(&mut rt, "c");
+    assert_eq!(front(&rt), [2]);
+    // One that comes back is the newest.
+    rt.click("dock-2-close");
+    settle(&mut rt);
+    ask_for(&mut rt, "c");
+    assert_eq!(front(&rt), [2]);
+}
+
+#[test]
+fn what_someone_typed_survives_behind_a_tab_and_in_the_bar() {
+    let text = |rt: &mut Runtime<UiState>| {
+        rt.click("c:field");
+        settle(rt);
+        press(rt, Key::Text("!".into()));
+        let shown = rt.elements().into_iter().filter_map(|e| e.text);
+        shown.filter(|t| t.contains('!')).collect::<String>()
+    };
+    for size in [(900.0, 600.0), (600.0, 600.0)] {
+        let mut rt = window(size, &RIGHT, None);
+        ask_for(&mut rt, "c");
+        let first = text(&mut rt);
+        ask_for(&mut rt, "a");
+        assert!(!shows(&rt, "c:field"));
+        ask_for(&mut rt, "c");
+        let second = text(&mut rt);
+        assert_eq!(second.matches('!').count(), 2, "{first} {second}");
+    }
+}
+
+#[test]
+fn a_panel_closes_with_the_mouse_and_the_keyboard() {
+    let close = |rt: &Runtime<UiState>, name: &str| {
+        let closed = UiCommand::ClosePanel(name.to_owned());
+        commands(rt).contains(&closed)
+    };
+    let mut rt = window((900.0, 600.0), &RIGHT[..2], None);
+    rt.click("dock-1-close");
+    settle(&mut rt);
+    assert!(close(&rt, "b") && !shows(&rt, "dock-1-sidebar"));
+    assert!(shows(&rt, "dock-0-sidebar"), "the other one stays");
+
+    press(&mut rt, Key::Function(6));
+    for _ in 0..2 {
+        press(&mut rt, Key::Tab);
+    }
+    assert_eq!(focused(&rt).as_deref(), Some("dock-0-close"));
+    press(&mut rt, Key::Enter);
+    assert!(close(&rt, "a") && !shows(&rt, "dock-0-sidebar"));
+    assert_eq!(focused(&rt), None, "the keyboard is back in the text");
+    assert!(near(rect_of(&rt, "panes")[2], 900.0));
+
+    // So does one that floats, and one in the bar.
+    let mut rt = window((900.0, 600.0), &[("a", SidebarSide::Floating)], None);
+    rt.click("dock-0-close");
+    settle(&mut rt);
+    assert!(close(&rt, "a") && !shows(&rt, "dock-0-sidebar"));
+    let mut rt = window((420.0, 400.0), &RIGHT[..2], None);
+    rt.click("dock-0-folded");
+    settle(&mut rt);
+    rt.click("dock-0-close");
+    settle(&mut rt);
+    assert!(close(&rt, "a") && !shows(&rt, "dock-0-folded"));
+    assert!(shows(&rt, "dock-1-folded"));
+}
+
+#[test]
+fn a_folded_panel_opens_over_the_code_and_folds_again() {
+    let mut rt = window((420.0, 400.0), &RIGHT[..2], None);
+    let panes = rect_of(&rt, "panes");
+    assert!(near(panes[2], 420.0));
+    assert!(!shows(&rt, "dock-0-sidebar"));
+
+    // By mouse: the bar opens it, a click beside it folds it.
+    rt.click("dock-0-folded");
+    settle(&mut rt);
+    let [x, _, w, _] = rect_of(&rt, "dock-0-sidebar");
+    assert!(
+        x >= 48.0 && near(x + w, 420.0),
+        "some code shows beside it: {x}"
+    );
+    assert_eq!(rect_of(&rt, "panes"), panes, "the editor stays as it is");
+    rt.pointer_move(20.0, 200.0);
+    rt.pointer_down(20.0, 200.0);
+    rt.pointer_up(20.0, 200.0);
+    settle(&mut rt);
+    assert!(!shows(&rt, "dock-0-sidebar"));
+
+    // By keyboard: F6, Enter, and Escape goes back to the text.
+    press(&mut rt, Key::Function(6));
+    assert_eq!(focused(&rt).as_deref(), Some("dock-0-folded"));
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Enter);
+    assert!(shows(&rt, "dock-1-sidebar"));
+    assert_eq!(focused(&rt).as_deref(), Some("dock-1-placement"));
+    press(&mut rt, Key::Escape);
+    assert!(!shows(&rt, "dock-1-sidebar"));
+    assert_eq!(focused(&rt), None);
+
+    // Nobody types into a file they cannot see.
+    rt.click("dock-0-folded");
+    settle(&mut rt);
+    press(&mut rt, Key::Text("i".into()));
+    assert!(!shows(&rt, "dock-0-sidebar"));
+    let host = rt.state.host_as::<SimpleHost>().unwrap();
+    assert_eq!(host.workspace().mode(), Mode::Insert, "the key arrived");
+}
+
+#[test]
+fn a_sidebar_that_someone_opens_in_a_narrow_window_comes_over_the_code() {
+    let mut rt = window((600.0, 500.0), &RIGHT[..1], None);
+    let sidebar = |rt: &mut Runtime<UiState>, panels| {
+        let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+        host.set_sidebar(panels);
+        settle(rt);
+    };
+    sidebar(&mut rt, vec![panel("files")]);
+    assert!(shows(&rt, "sidebar"));
+    press(&mut rt, Key::Escape);
+    assert!(!shows(&rt, "sidebar") && shows(&rt, "dock-sidebar-folded"));
+    // What an agent puts there does not cover the code.
+    sidebar(&mut rt, vec![panel("live_files")]);
+    assert!(!shows(&rt, "sidebar"));
+    sidebar(&mut rt, Vec::new());
+    assert!(!shows(&rt, "dock-sidebar-folded") && shows(&rt, "dock-0-folded"));
+}
+
+/// The next version of `plugin` runs in its place as `other`, or the plugin is back.
+fn stand_in(rt: &mut Runtime<UiState>, panels: &[(&str, SidebarSide)]) {
+    let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+    host.set_layout(EditorLayout {
+        panels: panels.iter().map(|&(n, s)| (n.to_owned(), s)).collect(),
+        ..EditorLayout::default()
+    });
+    host.set_docks(panels.iter().map(|(n, _)| panel(n)).collect());
+    settle(rt);
+}
+
+fn count(rt: &Runtime<UiState>, what: &str) -> usize {
+    let keys = |i: &i32| shows(rt, &format!("dock-{i}-{what}"));
+    (0..4).filter(keys).count()
+}
+
+#[test]
+fn a_live_change_of_a_kept_panel_has_its_tab_and_its_place_in_the_bar() {
+    let right = |names: [&'static str; 4]| names.map(|n| (n, SidebarSide::Right));
+    let kept = right(["a", "b", "c", "d"]);
+    let mut rt = window((900.0, 600.0), &kept, None);
+    assert!(shows(&rt, "d:field"));
+    // Behind a tab it stays there, and in front it stays in front.
+    for (panels, front) in [
+        (right(["a", "live_b", "c", "d"]), "d:field"),
+        (kept, "d:field"),
+        (right(["a", "b", "c", "live_d"]), "live_d:field"),
+        (kept, "d:field"),
+    ] {
+        stand_in(&mut rt, &panels);
+        assert!(shows(&rt, front), "{panels:?}");
+        assert_eq!((count(&rt, "tab"), count(&rt, "sidebar")), (4, 1));
+    }
+
+    // One that is open over the code stays open, and one in the bar stays there.
+    let two = [("a", SidebarSide::Right), ("b", SidebarSide::Right)];
+    let live = [("live_a", SidebarSide::Right), ("b", SidebarSide::Right)];
+    let mut rt = window((420.0, 400.0), &two, None);
+    rt.click("dock-0-folded");
+    settle(&mut rt);
+    for (panels, front) in [(live, "live_a:field"), (two, "a:field")] {
+        stand_in(&mut rt, &panels);
+        assert!(shows(&rt, front), "{panels:?}");
+        assert_eq!((count(&rt, "folded"), count(&rt, "sidebar")), (2, 1));
+    }
+    press(&mut rt, Key::Escape);
+    for panels in [live, two] {
+        stand_in(&mut rt, &panels);
+        assert_eq!((count(&rt, "folded"), count(&rt, "sidebar")), (2, 0));
+    }
+}
+
+#[test]
+fn a_kept_sidebar_that_comes_back_does_not_cover_the_code() {
+    let mut rt = window((600.0, 500.0), &[], Some(SidebarSide::Right));
+    assert!(!shows(&rt, "sidebar"));
+    for name in ["live_files", "files"] {
+        let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+        host.set_sidebar(vec![panel(name)]);
+        settle(&mut rt);
+        assert!(!shows(&rt, "sidebar"), "{name}");
+    }
+}
+
+#[test]
+fn typing_in_a_kept_panel_goes_on_when_a_change_takes_its_place() {
+    let kept = [("a", SidebarSide::Right)];
+    let live = [("live_a", SidebarSide::Right)];
+    let mut rt = window((900.0, 600.0), &kept, None);
+    rt.click("a:field");
+    settle(&mut rt);
+    for (panels, key) in [(live, "live_a:field:input"), (kept, "a:field:input")] {
+        press(&mut rt, Key::Text("!".into()));
+        stand_in(&mut rt, &panels);
+        assert_eq!(focused(&rt).as_deref(), Some(key));
+    }
+    press(&mut rt, Key::Text("!".into()));
+    let shown = rt.elements().into_iter().filter_map(|e| e.text);
+    let marks: usize = shown.map(|t| t.matches('!').count()).sum();
+    assert_eq!(marks, 3, "nothing typed is lost");
 }

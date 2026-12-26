@@ -1,22 +1,36 @@
 //! Where the sidebar rail docks (`layout.sidebar`): a column on the left or right edge, a
-//! full-width strip above or below the panes, or a panel floating over them.
+//! full-width strip above or below the panes, or a panel floating over them. The plugin
+//! panels of `layout.panels` dock the same way.
+//!
+//! [`arrange()`] shares the window out each frame. The editor comes first and keeps room for
+//! some fifty characters. Panels at the same edge share a column or strip: one above the
+//! other while there is room, else as tabs. What finds no room at all folds into a bar
+//! below the editor, and opens from there over the code.
 //!
 //! The config sets the placement and the starting size. Dragging a grip resizes the rail
 //! for this session, and dragging the floating panel's header moves it. Those changes
 //! live only in [`DockState`]: they never rewrite `config.mr`, and a new config value for
 //! the same field replaces them.
 
-use std::cell::Cell;
+mod arrange;
 
-use rune::{Cursor, Drag, El, Key, KeyEvent, Phase, Transition, Tx, col, el, row};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use rune::tok::TextStyle;
+use rune::{Cursor, Drag, El, Key, KeyEvent, Phase, Transition, Tx, col, el, row, text};
 use zeile_core::CommandId;
+use zeile_protocol::live::LIVE_PREFIX;
 use zeile_protocol::{
     EditorLayout, MAX_SIDEBAR_HEIGHT, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_HEIGHT, MIN_SIDEBAR_WIDTH,
-    SidebarSide,
+    PanelLayout, SidebarSide,
 };
 
-use crate::host::UiCommand;
+use arrange::{FOLDED_H, Group, Item, Plan, Room, arrange};
+
+use crate::host::{SidebarPanel, UiCommand};
 use crate::icons;
+use crate::metrics::{CRUMB_H, CodeMetrics, RULER_W, TAB_H};
 use crate::motion;
 use crate::state::UiState;
 use crate::theme::Theme;
@@ -30,6 +44,13 @@ const FLOAT_HEADER_H: f32 = 20.0;
 const GRIP: f32 = 6.0;
 /// The part of a floating panel kept inside the body when dragged past an edge.
 const FLOAT_KEEP: f32 = 48.0;
+/// What docked panels always leave the editor, in columns and rows of code.
+const EDITOR_COLUMNS: f32 = 50.0;
+const EDITOR_ROWS: f32 = 8.0;
+/// The focus group of the bar that holds folded panels.
+const FOLDED: &str = "dock-folded";
+/// How much of the code a folded panel leaves in view when it opens.
+const DRAWER_KEEP: f32 = 48.0;
 
 /// Session-only rail geometry: a dragged size and the floating panel's position.
 #[derive(Debug, Clone, Default)]
@@ -47,24 +68,34 @@ pub(crate) struct DockState {
     identity: Option<(String, SidebarSide)>,
     placement: Option<SidebarSide>,
     offset: Cell<f32>,
+    /// What docks above and right of the panes, where a floating panel starts.
+    beside: Cell<[f32; 2]>,
+    /// When the panel last came to the front, counted in [`Docking::clock`].
+    used: u64,
 }
 
 impl DockState {
     /// The rail (and floating panel) width: the dragged width while the config keeps the
     /// value it replaced, else the configured width.
     pub(crate) fn width(&self, layout: &EditorLayout) -> f32 {
-        match self.width {
-            Some((cfg, w)) if cfg == layout.sidebar_width => w,
-            _ => layout.clamped_sidebar_width(),
-        }
+        self.dragged_width(layout)
+            .unwrap_or_else(|| layout.clamped_sidebar_width())
+    }
+
+    fn dragged_width(&self, layout: &EditorLayout) -> Option<f32> {
+        let (cfg, w) = self.width?;
+        (cfg == layout.sidebar_width).then_some(w)
     }
 
     /// The strip (and floating panel) height, as [`Self::width`] for `sidebar_height`.
     pub(crate) fn height(&self, layout: &EditorLayout) -> f32 {
-        match self.height {
-            Some((cfg, h)) if cfg == layout.sidebar_height => h,
-            _ => layout.clamped_sidebar_height(),
-        }
+        self.dragged_height(layout)
+            .unwrap_or_else(|| layout.clamped_sidebar_height())
+    }
+
+    fn dragged_height(&self, layout: &EditorLayout) -> Option<f32> {
+        let (cfg, h) = self.height?;
+        (cfg == layout.sidebar_height).then_some(h)
     }
 
     /// Remembers the focused sidebar control so F6 can come back to it.
@@ -135,7 +166,11 @@ impl DockState {
         let [bw, bh] = self.body.get()?;
         let [x, y] = self.float_pos.unwrap_or_else(|| {
             let offset = self.offset.get();
-            [bw - w - FLOAT_INSET - offset, FLOAT_INSET + offset]
+            let [right, top] = self.beside.get();
+            [
+                (bw - right - w - FLOAT_INSET - offset).max(0.0),
+                top + FLOAT_INSET + offset,
+            ]
         });
         Some(clamp_origin([x, y], w, [bw, bh]))
     }
@@ -150,42 +185,144 @@ fn clamp_origin([x, y]: [f32; 2], w: f32, [bw, bh]: [f32; 2]) -> [f32; 2] {
     [x.clamp(x_min, x_max), y.clamp(0.0, y_max)]
 }
 
-/// The pixels the docked rail takes from the panes: `[width, height]`. A floating panel
-/// takes none.
-pub(crate) fn reserved(dock: &DockState, layout: &EditorLayout) -> [f32; 2] {
-    match layout.sidebar {
-        SidebarSide::Left | SidebarSide::Right => [dock.width(layout), 0.0],
-        SidebarSide::Top | SidebarSide::Bottom => [0.0, dock.height(layout)],
-        SidebarSide::Floating => [0.0, 0.0],
+/// What the window remembers about docking as a whole.
+#[derive(Default)]
+pub(crate) struct Docking {
+    /// How the last frame was arranged.
+    plan: RefCell<Plan>,
+    /// The folded panel that is open over the code. A frame that has room for it docks it
+    /// instead and clears this.
+    drawer: Cell<Option<Dock>>,
+    clock: u64,
+    /// The sidebar the window started with is known. One that comes later was asked for.
+    started: bool,
+}
+
+/// One frame's [`Plan`] with the panels it places.
+pub(crate) struct Docks {
+    plan: Plan,
+    panels: [Option<(String, SidebarPanel)>; 4],
+    body: [f32; 2],
+}
+
+impl Docks {
+    pub(crate) fn reserved(&self) -> [f32; 2] {
+        self.plan.reserved()
+    }
+
+    fn panel(&self, id: Dock) -> Option<&(String, SidebarPanel)> {
+        self.panels[id.0?].as_ref()
     }
 }
 
-/// The body: the panes with the rail docked beside, above, or below them, or floating
-/// over them.
-pub(crate) fn body(layout: &EditorLayout, panes: El, rail: Option<El>) -> El {
-    let side = layout.sidebar;
-    let body = if side.is_horizontal() { col() } else { row() }
-        .key("body")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .animate_layout();
-    let panes = if side.is_horizontal() {
-        panes.w_full().grow(1.0).min_h(0.0)
-    } else {
-        panes.grow(1.0).min_w(0.0).h_full()
-    };
-    match side {
-        SidebarSide::Left | SidebarSide::Top => body.children(rail).child(panes),
-        SidebarSide::Right | SidebarSide::Bottom | SidebarSide::Floating => {
-            body.child(panes).children(rail)
-        }
-    }
+/// What the editor keeps free of docked panels.
+fn editor_room(m: CodeMetrics) -> [f32; 2] {
+    [
+        (m.code_text_x() + EDITOR_COLUMNS * m.char_w + RULER_W).ceil(),
+        TAB_H + CRUMB_H + EDITOR_ROWS * m.line_h,
+    ]
 }
+
+/// Arranges the `body` for this frame, with the `rail` when it is open.
+pub(crate) fn plan(s: &UiState, layout: &EditorLayout, body: [f32; 2], rail: bool) -> Docks {
+    let slots = slots(s, layout);
+    let mut sides = [None; 4];
+    let mut panels = [const { None }; 4];
+    let mut items = Vec::new();
+    let dragged = |dock: &DockState, side: SidebarSide| {
+        if side.is_horizontal() {
+            dock.dragged_height(layout)
+        } else {
+            dock.dragged_width(layout)
+        }
+    };
+    if rail {
+        items.push(Item {
+            dock: Dock(None),
+            side: layout.sidebar,
+            dragged: dragged(&s.dock, layout.sidebar),
+            used: s.dock.used,
+        });
+    }
+    for (i, slot) in slots.into_iter().enumerate() {
+        let dock = &s.extra_docks[i];
+        let known = dock.identity == slot;
+        let Some((name, side)) = slot.filter(|_| s.windows[i].name.is_none()) else {
+            continue;
+        };
+        let Some(panel) = s.host.dock_panel(&name) else {
+            continue;
+        };
+        let side = dock.placement.unwrap_or(side);
+        sides[i] = Some(side);
+        panels[i] = Some((name, panel));
+        items.push(Item {
+            dock: Dock(Some(i)),
+            side,
+            dragged: dragged(dock, side),
+            // One that just came has no turn yet, and is the newest.
+            used: if known { dock.used } else { u64::MAX },
+        });
+    }
+    let room = Room {
+        body,
+        // A picture of a panel has no editor beside it.
+        editor: if s.live.is_picture() {
+            [0.0; 2]
+        } else {
+            editor_room(s.metrics())
+        },
+        size: [
+            layout.clamped_sidebar_width(),
+            layout.clamped_sidebar_height(),
+        ],
+    };
+    let plan = arrange(&room, &items);
+    let stage = [body[0], body[1] - plan.bar_h()];
+    let beside = [plan.at(SidebarSide::Right), plan.at(SidebarSide::Top)];
+    for (i, dock) in s.extra_docks.iter().chain([&s.dock]).enumerate() {
+        dock.set_body(Some(stage));
+        dock.beside.set(beside);
+        dock.offset
+            .set([26., 52., 78., 104., 0.].get(i).copied().unwrap_or(0.));
+    }
+    let drawer = &s.docking.drawer;
+    drawer.set(drawer.get().filter(|id| plan.folded.contains(id)));
+    s.docking.plan.replace(plan.clone());
+    Docks { plan, panels, body }
+}
+
+/// The width or height panel `id` has on screen.
+fn shown_size(s: &UiState, id: Dock) -> Option<f32> {
+    let plan = s.docking.plan.borrow();
+    let group = plan.groups.iter().find(|g| g.members.contains(&id))?;
+    Some(group.size)
+}
+
+/// The width of the sidebar rail when it is a column or floats.
+pub(crate) fn rail_width(s: &UiState, layout: &EditorLayout) -> f32 {
+    if layout.sidebar.is_floating() {
+        return s.dock.float_size(layout)[0];
+    }
+    let in_strip = s
+        .docking
+        .plan
+        .borrow()
+        .groups
+        .iter()
+        .any(|g| g.holds_rail() && g.side.is_horizontal());
+    // A strip is as wide as the window; what the rail draws keeps its usual size there.
+    shown_size(s, Dock(None))
+        .filter(|_| !in_strip)
+        .unwrap_or_else(|| layout.clamped_sidebar_width())
+}
+
+/// The switcher and the scroll area of the sidebar rail.
+pub(crate) type Rail = (Option<El>, El);
 
 /// A slot a docked panel keeps while it is there, see [`slots`]. The main rail has no index.
-#[derive(Clone, Copy)]
-struct Dock(Option<usize>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Dock(Option<usize>);
 impl Dock {
     fn state(self, s: &UiState) -> &DockState {
         match self.0 {
@@ -201,6 +338,11 @@ impl Dock {
     }
     fn key(self, k: &str) -> String {
         self.0.map_or_else(|| k.into(), |i| format!("dock-{i}-{k}"))
+    }
+    /// The key of its tab, or of its name in the folded bar.
+    fn chip_key(self, k: &str) -> String {
+        self.0
+            .map_or_else(|| format!("dock-sidebar-{k}"), |_| self.key(k))
     }
 }
 
@@ -246,10 +388,7 @@ fn detach<const I: usize>(s: &mut UiState, tx: &mut Tx) {
     let Some((name, _)) = slots(s, &s.host.chrome().layout)[I].clone() else {
         return;
     };
-    let Some(panel) = s.host.dock_panel(&name) else {
-        return;
-    };
-    if !window_enabled(s) || s.windows[I].name.is_some() {
+    if s.host.dock_panel(&name).is_none() || !window_enabled(s) || s.windows[I].name.is_some() {
         return;
     }
     let spec = rune::SharedWindowSpec::new(
@@ -257,8 +396,7 @@ fn detach<const I: usize>(s: &mut UiState, tx: &mut Tx) {
         // The byline is inside. The system shows only this, and an agent may write the title.
         format!(
             "Zeile · {}",
-            crate::live::origin(&name)
-                .unwrap_or_else(|| crate::live::panel_name(&name, &panel.title))
+            crate::live::origin(&name).unwrap_or_else(|| name.clone())
         ),
         (460., 570.),
         detached_view::<I>,
@@ -300,27 +438,56 @@ pub(crate) fn sync_windows(s: &mut UiState, refresh: bool) -> bool {
         if handle.is_closed() {
             *window = Detached::default();
             changed = true;
-        } else if refresh
-            && let Some(name) = window.name.as_ref()
-            && (window.epoch != s.host.workspace_epoch()
-                || !s.host.chrome().layout.panels.contains_key(name)
-                || s.host.dock_panel(name).is_none())
-        {
-            handle.close();
-            window.name = None;
-            changed = true;
+        } else if refresh && let Some(name) = window.name.as_ref() {
+            let panels = &s.host.chrome().layout.panels;
+            let other = counterpart(name);
+            let next = if !panels.contains_key(name) && panels.contains_key(&other) {
+                other
+            } else {
+                name.clone()
+            };
+            if window.epoch != s.host.workspace_epoch()
+                || !panels.contains_key(&next)
+                || s.host.dock_panel(&next).is_none()
+            {
+                handle.close();
+                window.name = None;
+                changed = true;
+            } else if next != *name {
+                window.inputs.rename(name, &next);
+                window.name = Some(next);
+                changed = true;
+            }
         }
     }
     changed
 }
 
+/// The live module that runs in place of `plugin`, or the plugin that live module replaces.
+fn counterpart(plugin: &str) -> String {
+    match plugin.strip_prefix(LIVE_PREFIX) {
+        Some(kept) => kept.to_owned(),
+        None => format!("{LIVE_PREFIX}{plugin}"),
+    }
+}
+
 /// The panel in each slot. A panel stays in its slot while others come and go, so a live
 /// panel never takes the size or the place of one that was there. New ones fill free slots
-/// by name.
+/// by name. A live change of a plugin takes over its slot, and gives it back.
 pub(crate) fn slots(s: &UiState, layout: &EditorLayout) -> [Option<(String, SidebarSide)>; 4] {
+    let docked = |name: &str| {
+        s.extra_docks
+            .iter()
+            .any(|dock| dock.identity.as_ref().is_some_and(|(n, _)| n == name))
+    };
     let mut out = s.extra_docks.each_ref().map(|dock| {
         let (name, _) = dock.identity.as_ref()?;
-        layout.panels.get(name).map(|&side| (name.clone(), side))
+        if let Some(&side) = layout.panels.get(name) {
+            return Some((name.clone(), side));
+        }
+        let other = counterpart(name);
+        let &side = layout.panels.get(&other).filter(|_| !docked(&other))?;
+        Some((other, side))
     });
     for (name, &side) in &layout.panels {
         if !out.iter().flatten().any(|(n, _)| n == name)
@@ -332,106 +499,274 @@ pub(crate) fn slots(s: &UiState, layout: &EditorLayout) -> [Option<(String, Side
     out
 }
 
-pub(crate) fn sync_docks(s: &mut UiState) {
+/// Notes which panels came, went or moved, and which one is the newest. Returns the panels
+/// that another version took over, with its name.
+pub(crate) fn sync_docks(s: &mut UiState) -> Vec<(String, String)> {
+    let mut taken_over = Vec::new();
+    let mut took_over = |old: &DockState, next: &Option<(String, SidebarSide)>| {
+        let pair = old.identity.as_ref().zip(next.as_ref());
+        let pair = pair.filter(|((old, _), (new, _))| counterpart(old) == *new);
+        let Some(((old, was), (new, side))) = pair else {
+            return false;
+        };
+        taken_over.push((old.clone(), new.clone()));
+        was == side
+    };
     let slots = slots(s, &s.host.chrome().layout);
+    let mut clock = s.docking.clock;
+    let mut turn = || {
+        clock += 1;
+        clock
+    };
     for (dock, next) in s.extra_docks.iter_mut().zip(slots) {
-        if next != dock.identity {
+        if next == dock.identity {
+            continue;
+        }
+        if took_over(dock, &next) {
+            dock.identity = next;
+        } else {
             *dock = DockState {
+                used: if next.is_some() { turn() } else { 0 },
                 identity: next,
                 ..Default::default()
             };
         }
     }
+    // Zen mode only puts the sidebar aside.
+    if !s.host.chrome().zen_mode {
+        let next = rail_panel(s).map(|p| (p.plugin.clone(), SidebarSide::default()));
+        if took_over(&s.dock, &next) {
+            s.dock.identity = next;
+        } else if next != s.dock.identity {
+            // Nobody but the person opens the sidebar, so it may come over the code.
+            // A live module only stands in for what they opened.
+            let asked = s.docking.started
+                && next
+                    .as_ref()
+                    .is_some_and(|(plugin, _)| crate::live::origin(plugin).is_none());
+            if next.is_some() {
+                s.dock.used = turn();
+            }
+            s.dock.identity = next;
+            if asked {
+                s.docking.drawer.set(Some(Dock(None)));
+            }
+        }
+    }
+    s.docking.started = true;
+    s.docking.clock = clock;
+    for (old, new) in &taken_over {
+        s.panel_inputs.rename(old, new);
+        for dock in s.extra_docks.iter_mut().chain([&mut s.dock]) {
+            let control = dock.last_control.as_mut();
+            if let Some((key, renamed)) = control.and_then(|k| Some((renamed(k, old, new)?, k))) {
+                *renamed = key;
+            }
+        }
+    }
+    taken_over
 }
 
-/// Wrap the center independently for each additional plugin. Floating frames
-/// share the outer bounds so a redock never changes another float's coordinates.
-pub(crate) fn with_panels(
+/// The key of the same control in the panel of `new`, if `key` is one in that of `old`.
+pub(crate) fn renamed(key: &str, old: &str, new: &str) -> Option<String> {
+    let rest = key.strip_prefix(old).filter(|rest| rest.starts_with(':'))?;
+    Some(format!("{new}{rest}"))
+}
+
+/// The panel in the sidebar rail.
+fn rail_panel(s: &UiState) -> Option<&SidebarPanel> {
+    let rail = |p: &&SidebarPanel| p.document.panel_layout() != PanelLayout::Canvas;
+    s.host.sidebar().iter().find(rail)
+}
+
+/// Where the panel of `plugin` docks, if it does.
+fn dock_of(s: &UiState, plugin: &str) -> Option<Dock> {
+    if rail_panel(s).is_some_and(|p| p.plugin == plugin) {
+        return Some(Dock(None));
+    }
+    slots(s, &s.host.chrome().layout)
+        .iter()
+        .position(|slot| slot.as_ref().is_some_and(|(name, _)| name == plugin))
+        .map(|i| Dock(Some(i)))
+}
+
+/// Whether the panel of `plugin` is in this window, in front or not.
+pub(crate) fn holds(s: &UiState, plugin: &str) -> bool {
+    let plan = s.docking.plan.borrow();
+    dock_of(s, plugin).is_some_and(|id| {
+        plan.folded.contains(&id)
+            || plan.floats.contains(&id)
+            || plan.groups.iter().any(|g| g.members.contains(&id))
+    })
+}
+
+/// Brings the panel of `plugin` into view: to the front of its column, or over the code when
+/// it is folded.
+pub(crate) fn bring_up(s: &mut UiState, plugin: &str) {
+    if let Some(id) = dock_of(s, plugin) {
+        to_front(s, id);
+        s.docking.drawer.set(Some(id));
+    }
+}
+
+fn to_front(s: &mut UiState, id: Dock) {
+    s.docking.clock += 1;
+    id.get(s).used = s.docking.clock;
+}
+
+/// Whether a folded panel is open over the code.
+pub(crate) fn drawer_open(s: &UiState) -> bool {
+    s.docking.drawer.get().is_some()
+}
+
+/// Folds the panel that is open over the code. Returns whether there was one.
+pub(crate) fn fold(s: &UiState) -> bool {
+    s.docking.drawer.take().is_some()
+}
+
+/// The body: `panes` with everything that docks around them, and what floats over them.
+pub(crate) fn body(
     s: &UiState,
     t: &Theme,
-    cx: &rune::Cx<UiState>,
-    layout: &EditorLayout,
-    mut center: El,
+    docks: &Docks,
+    panes: El,
+    rail: &dyn Fn() -> Rail,
 ) -> El {
-    let mut floats = Vec::new();
-    // Every slot wraps the center, filled or not: a wrapper that came and went would give
-    // the panes another path, and their scroll position is kept by path.
-    for (i, slot) in slots(s, layout).iter().enumerate() {
-        let id = Dock(Some(i));
-        let slot = slot
-            .as_ref()
-            .filter(|_| s.windows[i].name.is_none())
-            .and_then(|(name, side)| Some((name, *side, s.host.dock_panel(name)?)));
-        let Some((name, configured, p)) = slot else {
-            center = wrap(id, layout, center, None);
+    let layout = s.host.chrome().layout;
+    let plan = &docks.plan;
+    let frame = Frame {
+        s,
+        t,
+        layout: &layout,
+        docks,
+        rail,
+    };
+    let mut outer = None;
+    let mut around = [None, None, None, None];
+    for g in &plan.groups {
+        let shell = frame.group(g);
+        if g.is_rail() {
+            outer = Some((g.side, shell));
             continue;
+        }
+        let i = match g.side {
+            SidebarSide::Left => 0,
+            SidebarSide::Right | SidebarSide::Floating => 1,
+            SidebarSide::Top => 2,
+            SidebarSide::Bottom => 3,
         };
-        let dock = id.state(s);
-        let side = dock.placement.unwrap_or(configured);
-        let local = EditorLayout {
-            sidebar: side,
-            ..layout.clone()
+        around[i] = Some(shell);
+    }
+    let [left, right, top, bottom] = around;
+    // The panes stay inside the same elements whatever docks: another path would lose their
+    // scroll position.
+    let strips = beside("dock-strips", true, top, panes, bottom);
+    let columns = beside("dock-columns", false, left, strips, right);
+    let (side, shell) = outer.map_or((SidebarSide::Right, None), |(side, e)| (side, Some(e)));
+    let (before, after) = match side {
+        SidebarSide::Left | SidebarSide::Top => (shell, None),
+        _ => (None, shell),
+    };
+    let stage = beside("dock-stage", side.is_horizontal(), before, columns, after)
+        .children(
+            plan.floats
+                .iter()
+                .map(|&id| frame.float(id))
+                .collect::<Vec<_>>(),
+        )
+        .children(frame.drawer());
+    col()
+        .key("body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .animate_layout()
+        .child(stage)
+        .children(frame.folded())
+}
+
+/// `center` between what docks before and after it, in a column when `vertical`.
+fn beside(key: &str, vertical: bool, before: Option<El>, center: El, after: Option<El>) -> El {
+    let center = if vertical {
+        center.w_full().grow(1.0).min_h(0.0)
+    } else {
+        center.grow(1.0).min_w(0.0).h_full()
+    };
+    if vertical { col() } else { row() }
+        .key(key.to_owned())
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .animate_layout()
+        .children(before)
+        .child(center)
+        .children(after)
+}
+
+/// What building the docks of one frame needs.
+struct Frame<'a> {
+    s: &'a UiState,
+    t: &'a Theme,
+    layout: &'a EditorLayout,
+    docks: &'a Docks,
+    rail: &'a dyn Fn() -> Rail,
+}
+
+impl Frame<'_> {
+    fn zone(&self, key: String) {
+        self.s.focus_zones.borrow_mut().push(key);
+    }
+
+    /// Makes panel `id` a stop of F6.
+    fn panel_zone(&self, id: Dock) {
+        if id.0.is_some() {
+            self.zone(id.key("sidebar"));
+        } else if rail_has_controls(self.s) {
+            self.zone("sidebar-scroll".into());
+        }
+    }
+
+    /// What people call panel `id`.
+    fn name(&self, id: Dock) -> String {
+        match self.docks.panel(id) {
+            Some((name, p)) => crate::live::panel_name(name, &p.title),
+            None => {
+                let title = rail_panel(self.s).map(|p| crate::live::plain(&p.title, 40));
+                title
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| "Sidebar".into())
+            }
+        }
+    }
+
+    /// The icon of panel `id` on a tab or in the folded bar. With `many` beside it, only a
+    /// live module keeps its mark and the names get the room.
+    fn mark(&self, id: Dock, on: bool, many: bool) -> Option<El> {
+        let plugin = match self.docks.panel(id) {
+            Some((name, _)) => Some(name.as_str()),
+            None => rail_panel(self.s).map(|p| p.plugin.as_str()),
         };
-        dock.offset.set([26., 52., 78., 104.][i]);
-        dock.set_body(cx.layout_size("body"));
-        let next = match side {
-            SidebarSide::Left => SidebarSide::Bottom,
-            SidebarSide::Bottom => SidebarSide::Right,
-            SidebarSide::Right => SidebarSide::Top,
-            SidebarSide::Top => SidebarSide::Floating,
-            SidebarSide::Floating => SidebarSide::Left,
+        let live = plugin.and_then(|p| crate::live::mark(self.t, p, 11.0));
+        live.or_else(|| {
+            let icon = if id.0.is_some() {
+                "layers"
+            } else {
+                "panel-right"
+            };
+            let color = if on { self.t.text } else { self.t.muted };
+            (!many).then(|| icons::glyph(icon, 11.0, color))
+        })
+    }
+
+    /// The header and the scroll area of panel `id`, docked at `side`.
+    fn parts(&self, id: Dock, side: SidebarSide) -> Rail {
+        let (s, t) = (self.s, self.t);
+        let Some((name, p)) = self.docks.panel(id) else {
+            return (self.rail)();
         };
-        let shown = crate::live::panel_name(name, &p.title);
-        let title = rune::row()
-            .key(id.key("placement"))
-            .h(26.)
-            .w_full()
-            .center_y()
-            .px(9.)
-            .gap(6.)
-            .shrink_by(0.)
-            .hover_fill(t.raised)
-            .focusable(true)
-            .keyboard_focus_only()
-            .press_on_return()
-            .focus_ring(1.5, 0., t.accent)
-            .help(format!("Move {shown} to {}", next.name()))
-            .label(format!("{shown} · Move to {}", next.name()))
-            .child(icons::glyph("layers", 12., t.muted))
-            .child(
-                rune::text(format!("{shown} · {}", side.name()))
-                    .color(t.muted)
-                    .truncate(),
-            )
-            .on_press(move |s: &mut UiState| id.get(s).placement = Some(next));
-        let open: [fn(&mut UiState, &mut Tx); 4] =
-            [detach::<0>, detach::<1>, detach::<2>, detach::<3>];
-        let title = row()
-            .w_full()
-            .center_y()
-            .child(title.shrink().min_w(0.))
-            .child(
-                el().key(id.key("detach"))
-                    .size(24., 24.)
-                    .center()
-                    .shrink_by(0.)
-                    .hover_fill(t.raised)
-                    .role("button")
-                    .focusable(true)
-                    .keyboard_focus_only()
-                    .press_on_return()
-                    .focus_ring(1.5, 0., t.accent)
-                    .label(format!("Detach {shown}"))
-                    .help("Open in a separate window · close to dock again")
-                    .on_press(open[i])
-                    .child(icons::glyph("external-link", 13., t.muted)),
-            );
-        let key = id.key("scroll");
-        s.focus_zones
-            .borrow_mut()
-            .extend([id.key("sidebar"), id.key("sidebar-resize")]);
         let scroll = col()
-            .key(key)
+            .key(id.key("scroll"))
             .w_full()
             .grow(1.)
             .min_h(0.)
@@ -443,82 +778,395 @@ pub(crate) fn with_panels(
                 name,
                 crate::panel::render_document_with_inputs(t, name, &p.document, &s.panel_inputs),
             ));
-        let frame = rail_at(s, t, &local, id, Some(title), scroll);
-        let docked = if side.is_floating() {
-            floats.push(frame);
-            None
-        } else {
-            Some(frame)
-        };
-        center = wrap(id, &local, center, docked);
+        (Some(header(t, id, name, &self.name(id), side)), scroll)
     }
-    center.children(floats)
-}
 
-/// The center and what docks to it in slot `id`.
-fn wrap(id: Dock, layout: &EditorLayout, center: El, docked: Option<El>) -> El {
-    body(layout, center, docked)
-        .key(id.key("body"))
-        .min_w(0.)
-        .min_h(0.)
-}
-/// Wraps the rail's switcher and scroll area in the shell for its placement.
-pub(crate) fn rail(s: &UiState, t: &Theme, switcher: Option<El>, scroll: El) -> El {
-    rail_at(s, t, &s.host.chrome().layout, Dock(None), switcher, scroll)
-}
-
-fn rail_at(
-    s: &UiState,
-    t: &Theme,
-    layout: &EditorLayout,
-    id: Dock,
-    switcher: Option<El>,
-    scroll: El,
-) -> El {
-    let dock = id.state(s);
-    let side = layout.sidebar;
-    if side.is_floating() {
-        return floating(dock, id, t, layout, switcher, scroll);
-    }
-    let w = dock.width(layout);
-    let h = dock.height(layout);
-    // The hairline faces the panes, and the rail slides in from its own edge.
-    let (border, slide) = match side {
-        SidebarSide::Left => ([0.0, 1.0, 0.0, 0.0], (-12.0, 0.0)),
-        SidebarSide::Top => ([0.0, 0.0, 1.0, 0.0], (0.0, -12.0)),
-        SidebarSide::Bottom => ([1.0, 0.0, 0.0, 0.0], (0.0, 12.0)),
-        SidebarSide::Right | SidebarSide::Floating => ([0.0, 0.0, 0.0, 1.0], (12.0, 0.0)),
-    };
-    let shell = col().key(id.key("sidebar"));
-    let shell = if side.is_horizontal() {
-        shell.w_full().h(h).min_h(h)
-    } else {
-        shell.w(w).min_w(w).h_full()
-    };
-    let shell = if id.0.is_some() {
-        if side.is_horizontal() {
-            shell.shrink().min_h(50.)
-        } else {
-            shell.shrink().min_w(84.)
-        }
-    } else {
-        shell
-    };
-    motion::reflow(
-        shell
-            .fill(t.chrome)
-            .border_sides(border, t.hairline)
+    /// Panel `id` as one of several in a column, a strip or the drawer.
+    fn member(&self, id: Dock, side: SidebarSide) -> El {
+        self.panel_zone(id);
+        let (header, scroll) = self.parts(id, side);
+        col()
+            .key(id.key("sidebar"))
+            .w_full()
+            .h_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
             .animate_layout()
-            .transition(Transition::opacity().combined(Transition::offset(slide.0, slide.1)))
-            .children(switcher)
+            .children(header)
             .child(scroll)
-            .child(edge_grip(t, side, id)),
+    }
+
+    /// The shell of a column or strip, with its hairline toward the panes.
+    fn shell(&self, key: String, side: SidebarSide, size: f32) -> El {
+        // The hairline faces the panes, and the shell slides in from its own edge.
+        let (border, slide) = match side {
+            SidebarSide::Left => ([0.0, 1.0, 0.0, 0.0], (-12.0, 0.0)),
+            SidebarSide::Top => ([0.0, 0.0, 1.0, 0.0], (0.0, -12.0)),
+            SidebarSide::Bottom => ([1.0, 0.0, 0.0, 0.0], (0.0, 12.0)),
+            SidebarSide::Right | SidebarSide::Floating => ([0.0, 0.0, 0.0, 1.0], (12.0, 0.0)),
+        };
+        let shell = col().key(key);
+        let shell = if side.is_horizontal() {
+            shell.w_full().h(size).min_h(size)
+        } else {
+            shell.w(size).min_w(size).h_full()
+        };
+        motion::reflow(
+            shell
+                .fill(self.t.chrome)
+                .border_sides(border, self.t.hairline)
+                .animate_layout()
+                .transition(Transition::opacity().combined(Transition::offset(slide.0, slide.1))),
+        )
+    }
+
+    fn group(&self, g: &Group) -> El {
+        let grip = || {
+            let Some(&first) = g.members.first() else {
+                return el();
+            };
+            self.zone(first.key("sidebar-resize"));
+            edge_grip(self.t, g.side, first, g.members.clone())
+        };
+        if g.is_rail() {
+            self.panel_zone(Dock(None));
+            let (switcher, scroll) = (self.rail)();
+            return self
+                .shell("sidebar".into(), g.side, g.size)
+                .children(switcher)
+                .child(scroll)
+                .child(grip());
+        }
+        let key = format!("dock-{}", g.side.name().to_lowercase());
+        let shell = self.shell(key.clone(), g.side, g.size);
+        let shell = if let Some(front) = g.front {
+            for &id in g.members.iter().filter(|&&id| id != front) {
+                self.keep_drafts(id);
+            }
+            shell
+                .child(self.tabs(format!("{key}-tabs"), &g.members, front))
+                .child(self.member(front, g.side))
+        } else {
+            let line = if g.side.is_horizontal() {
+                [0.0, 0.0, 0.0, 1.0]
+            } else {
+                [1.0, 0.0, 0.0, 0.0]
+            };
+            let members = g.members.iter().enumerate().map(|(i, &id)| {
+                let member = self.member(id, g.side);
+                if i == 0 {
+                    member
+                } else {
+                    member.border_sides(line, self.t.hairline)
+                }
+            });
+            let share = if g.side.is_horizontal() { row() } else { col() };
+            shell.child(
+                share
+                    .key(format!("{key}-panels"))
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .animate_layout()
+                    .children(members.collect::<Vec<_>>()),
+            )
+        };
+        shell.child(grip())
+    }
+
+    /// What someone typed into a panel that is out of sight stays there.
+    fn keep_drafts(&self, id: Dock) {
+        let inputs = &self.s.panel_inputs;
+        match self.docks.panel(id) {
+            Some((name, _)) => inputs.keep(name),
+            None => self
+                .s
+                .host
+                .sidebar()
+                .iter()
+                .for_each(|p| inputs.keep(&p.plugin)),
+        }
+    }
+
+    fn tabs(&self, key: String, members: &[Dock], front: Dock) -> El {
+        let t = self.t;
+        self.zone(key.clone());
+        let tabs = members.iter().enumerate().map(|(i, &id)| {
+            let name = self.name(id);
+            let on = id == front;
+            chip(t, id.chip_key("tab"), on)
+                .role("tab")
+                .label(name.clone())
+                .help(format!("Show {name}"))
+                .checked(on)
+                .position_in_set(i + 1, members.len())
+                .on_press(move |s: &mut UiState| to_front(s, id))
+                .children(self.mark(id, on, members.len() > 3))
+                .child(chip_text(t, name, on))
+        });
+        row()
+            .key(key)
+            .w_full()
+            .h(FOLDED_H)
+            .px(6.0)
+            .gap(2.0)
+            .center_y()
+            .shrink_by(0.0)
+            .clip_x()
+            .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
+            .role("tablist")
+            .label("Panels")
+            .children(tabs.collect::<Vec<_>>())
+    }
+
+    fn float(&self, id: Dock) -> El {
+        self.panel_zone(id);
+        self.zone(id.key("sidebar-resize"));
+        let (title, scroll) = self.parts(id, SidebarSide::Floating);
+        floating(id.state(self.s), id, self.t, self.layout, title, scroll)
+    }
+
+    /// The bar with every folded panel. Each opens over the code from here.
+    fn folded(&self) -> Option<El> {
+        let t = self.t;
+        let folded = &self.docks.plan.folded;
+        if folded.is_empty() {
+            return None;
+        }
+        let open = self.s.docking.drawer.get();
+        for &id in folded.iter().filter(|&&id| Some(id) != open) {
+            self.keep_drafts(id);
+        }
+        self.zone(FOLDED.into());
+        let chips = folded.iter().map(|&id| {
+            let name = self.name(id);
+            let on = open == Some(id);
+            let verb = if on { "Fold" } else { "Open" };
+            chip(t, id.chip_key("folded"), on)
+                .role("button")
+                .label(format!("{verb} {name}"))
+                .help(if on {
+                    format!("Fold {name} again")
+                } else {
+                    format!("Open {name} over the code. A wider window has room beside it.")
+                })
+                .expanded(on)
+                .on_press(move |s: &mut UiState, tx: &mut Tx| {
+                    if s.docking.drawer.get() == Some(id) {
+                        fold(s);
+                        return;
+                    }
+                    to_front(s, id);
+                    s.docking.drawer.set(Some(id));
+                    if tx.focus_within(FOLDED) {
+                        tx.focus_when_shown(panel_focus(s, id), true);
+                    }
+                })
+                .children(self.mark(id, on, folded.len() > 3))
+                .child(chip_text(t, name, on))
+        });
+        Some(
+            row()
+                .key(FOLDED)
+                .w_full()
+                .h(FOLDED_H)
+                .px(6.0)
+                .gap(2.0)
+                .center_y()
+                .shrink_by(0.0)
+                .clip_x()
+                .fill(t.chrome)
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
+                .role("toolbar")
+                .label("Folded panels")
+                .children(chips.collect::<Vec<_>>()),
+        )
+    }
+
+    /// The folded panel that is open, over the code at its own edge. Part of the code stays
+    /// in view, and a click there folds the panel again.
+    fn drawer(&self) -> Vec<El> {
+        let (s, t) = (self.s, self.t);
+        let Some(id) = s.docking.drawer.get() else {
+            return Vec::new();
+        };
+        let side = match id.0 {
+            Some(i) => {
+                let dock = &s.extra_docks[i];
+                dock.placement.or_else(|| {
+                    let name = &self.docks.panel(id)?.0;
+                    self.layout.panels.get(name).copied()
+                })
+            }
+            None => Some(self.layout.sidebar),
+        }
+        .unwrap_or_default();
+        let dock = id.state(s);
+        let [bw, bh] = [self.docks.body[0], self.docks.body[1] - FOLDED_H];
+        let size = if side.is_horizontal() {
+            dock.height(self.layout).min(bh - DRAWER_KEEP)
+        } else {
+            dock.width(self.layout).min(bw - DRAWER_KEEP)
+        };
+        let shell = self.shell("dock-drawer".into(), side, size.max(0.0));
+        let edge = Some(0.0);
+        let shell = match side {
+            SidebarSide::Left => shell.pin(edge, edge, None, edge),
+            SidebarSide::Top => shell.pin(edge, edge, edge, None),
+            SidebarSide::Bottom => shell.pin(edge, None, edge, edge),
+            SidebarSide::Right | SidebarSide::Floating => shell.pin(None, edge, edge, edge),
+        };
+        let behind = el()
+            .key("dock-behind")
+            .pin(edge, edge, edge, edge)
+            .fill(t.scrim.alpha(if t.dark { 0.35 } else { 0.14 }))
+            .transition(Transition::opacity())
+            .on_background_press(|s: &mut UiState| {
+                fold(s);
+            });
+        vec![
+            behind,
+            shell
+                .shadow(0.0, 24.0, t.shadow)
+                .on_background_press(|_: &mut UiState| {})
+                .child(self.member(id, side)),
+        ]
+    }
+}
+
+/// Rune cannot focus a group without any focusable children. The grip of an empty or
+/// read-only sidebar stays reachable.
+fn rail_has_controls(s: &UiState) -> bool {
+    s.host.sidebar().iter().any(|panel| {
+        panel
+            .document
+            .nodes
+            .iter()
+            .any(|node| node.action.is_some())
+            || panel.document.has_graph()
+    })
+}
+
+/// Where the keyboard goes in panel `id`.
+fn panel_focus(s: &UiState, id: Dock) -> String {
+    if id.0.is_none() && rail_has_controls(s) {
+        "sidebar-scroll".into()
+    } else {
+        id.key("sidebar")
+    }
+}
+
+/// A tab of a shared column, or a folded panel.
+fn chip(t: &Theme, key: String, on: bool) -> El {
+    motion::quick(
+        crate::live::pressable(row().key(key), t)
+            .h(22.0)
+            .px(7.0)
+            .gap(5.0)
+            .radius(6.0)
+            .center_y()
+            .min_w(24.0)
+            .max_w(150.0)
+            // The name of the one that shows stays whole.
+            .shrink_by(if on { 0.0 } else { 1.0 })
+            .clip_x()
+            .fill(if on {
+                t.raised
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .hover_fill(t.raised),
     )
 }
 
-/// The resize grip on the edge of a docked rail that faces the panes. Drag it to resize
-/// the rail for this session; double-click it to go back to the configured size.
-fn edge_grip(t: &Theme, side: SidebarSide, id: Dock) -> El {
+fn chip_text(t: &Theme, name: String, on: bool) -> El {
+    text(name)
+        .font(TextStyle::new(11.5, if on { 600.0 } else { 500.0 }))
+        .color(if on { t.text } else { t.muted })
+        .min_w(0.0)
+        .truncate()
+}
+
+/// The title of a docked panel: a press moves it on, and buttons detach and close it.
+fn header(t: &Theme, id: Dock, plugin: &str, shown: &str, side: SidebarSide) -> El {
+    let next = match side {
+        SidebarSide::Left => SidebarSide::Bottom,
+        SidebarSide::Bottom => SidebarSide::Right,
+        SidebarSide::Right => SidebarSide::Top,
+        SidebarSide::Top => SidebarSide::Floating,
+        SidebarSide::Floating => SidebarSide::Left,
+    };
+    let title = rune::row()
+        .key(id.key("placement"))
+        .h(26.)
+        .w_full()
+        .center_y()
+        .px(9.)
+        .gap(6.)
+        .hover_fill(t.raised)
+        .focusable(true)
+        .keyboard_focus_only()
+        .press_on_return()
+        .focus_ring(1.5, 0., t.accent)
+        .help(format!("Move {shown} to {}", next.name()))
+        .label(format!("{shown} · Move to {}", next.name()))
+        .child(icons::glyph("layers", 12., t.muted))
+        .child(
+            rune::text(format!("{shown} · {}", side.name()))
+                .color(t.muted)
+                .truncate(),
+        )
+        .on_press(move |s: &mut UiState| id.get(s).placement = Some(next))
+        .shrink()
+        .min_w(0.);
+    let button = |key: &str, icon: &str| {
+        el().key(id.key(key))
+            .size(24., 24.)
+            .center()
+            .shrink_by(0.)
+            .hover_fill(t.raised)
+            .role("button")
+            .focusable(true)
+            .keyboard_focus_only()
+            .press_on_return()
+            .focus_ring(1.5, 0., t.accent)
+            .child(icons::glyph(icon, 13., t.muted))
+    };
+    let detach: fn(&mut UiState, &mut Tx) = match id.0 {
+        Some(0) => detach::<0>,
+        Some(1) => detach::<1>,
+        Some(2) => detach::<2>,
+        _ => detach::<3>,
+    };
+    let plugin = plugin.to_owned();
+    row()
+        .w_full()
+        .center_y()
+        .shrink_by(0.)
+        .child(title)
+        .child(
+            button("detach", "external-link")
+                .label(format!("Detach {shown}"))
+                .help("Open in a separate window · close to dock again")
+                .on_press(detach),
+        )
+        .child(
+            button("close", "x")
+                .label(format!("Close {shown}"))
+                .help("Close this panel · “Open panel” in the command palette brings it back")
+                .on_press(move |s: &mut UiState, tx: &mut Tx| {
+                    if tx.focus_within(&id.key("sidebar")) {
+                        tx.blur();
+                    }
+                    s.host.command(UiCommand::ClosePanel(plugin.clone()));
+                }),
+        )
+}
+
+/// The resize grip on the edge of a column or strip that faces the panes. Drag it to resize
+/// everything in it for this session; double-click it to go back to the configured size.
+fn edge_grip(t: &Theme, side: SidebarSide, id: Dock, members: Rc<[Dock]>) -> El {
     let vertical = side.is_vertical();
     let grip = if vertical {
         el().w(GRIP).h_full()
@@ -531,6 +1179,25 @@ fn edge_grip(t: &Theme, side: SidebarSide, id: Dock) -> El {
         SidebarSide::Bottom => grip.pin(Some(0.0), Some(0.0), None, None),
         SidebarSide::Right | SidebarSide::Floating => grip.pin(Some(0.0), Some(0.0), None, None),
     };
+    let set = move |s: &mut UiState, members: &[Dock], size: Option<f32>| {
+        let layout = s.host.chrome().layout;
+        for &id in members {
+            let dock = id.get(s);
+            match size {
+                Some(size) if vertical => dock.set_width(&layout, size),
+                Some(size) => dock.set_height(&layout, size),
+                None => (dock.width, dock.height) = (None, None),
+            }
+        }
+    };
+    // The way toward the panes grows it.
+    let grow = move |dx: f32, dy: f32| match side {
+        SidebarSide::Left => dx,
+        SidebarSide::Right | SidebarSide::Floating => -dx,
+        SidebarSide::Top => dy,
+        SidebarSide::Bottom => -dy,
+    };
+    let dragged = members.clone();
     grip.key(id.key("sidebar-resize"))
         .hover_fill(t.accent_soft)
         .cursor(if vertical {
@@ -545,56 +1212,29 @@ fn edge_grip(t: &Theme, side: SidebarSide, id: Dock) -> El {
         .focus_ring(1.5, 0.0, t.accent)
         .on_key(move |s: &mut UiState, ev: &KeyEvent, _tx: &mut Tx| {
             let Some((dx, dy)) = arrow(ev) else {
-                return reset_key(id.get(s), ev);
+                let reset = ev.key == Key::Home && ev.mods == rune::Mods::default();
+                if reset {
+                    set(s, &members, None);
+                }
+                return reset;
             };
-            // Arrows toward the panes grow the rail.
-            let grow = match side {
-                SidebarSide::Left => dx,
-                SidebarSide::Right | SidebarSide::Floating => -dx,
-                SidebarSide::Top => dy,
-                SidebarSide::Bottom => -dy,
-            };
-            let layout = s.host.chrome().layout;
-            let dock = id.get(s);
-            if vertical {
-                dock.nudge(&layout, grow, 0.0);
-            } else {
-                dock.nudge(&layout, 0.0, grow);
+            if let Some(size) = shown_size(s, id) {
+                set(s, &members, Some(size + grow(dx, dy)));
             }
             true
         })
         .on_drag(move |s: &mut UiState, d: &mut Drag, _tx: &mut Tx| {
-            let layout = s.host.chrome().layout;
-            let dock = id.get(s);
             if d.phase == Phase::Down {
                 if d.clicks >= 2 {
-                    dock.width = None;
-                    dock.height = None;
-                    return;
-                }
-                d.data = if vertical {
-                    dock.width(&layout)
+                    set(s, &dragged, None);
                 } else {
-                    dock.height(&layout)
-                };
+                    d.data = shown_size(s, id).unwrap_or_default();
+                }
                 return;
             }
             // Escape restores the size the drag started from.
-            let travel = if d.cancelled() {
-                0.0
-            } else {
-                match side {
-                    SidebarSide::Left => d.dx,
-                    SidebarSide::Right | SidebarSide::Floating => -d.dx,
-                    SidebarSide::Top => d.dy,
-                    SidebarSide::Bottom => -d.dy,
-                }
-            };
-            if vertical {
-                dock.set_width(&layout, d.data + travel);
-            } else {
-                dock.set_height(&layout, d.data + travel);
-            }
+            let travel = if d.cancelled() { 0.0 } else { grow(d.dx, d.dy) };
+            set(s, &dragged, Some(d.data + travel));
         })
 }
 
@@ -676,28 +1316,24 @@ fn floating(
         })
         .child(el().grow(1.0))
         .child(el().w(36.0).h(3.0).radius(1.5).fill(t.hairline_strong))
+        // A plugin panel has its close button in the title below.
         .child(
-            row().grow(1.0).justify_end().child(
-                el().key(id.key("sidebar-close"))
-                    .size(16.0, 16.0)
-                    .radius(4.0)
-                    .center()
-                    .hover_fill(t.raised)
-                    .label(if id.0.is_some() {
-                        "Dock panel on the left"
-                    } else {
-                        "Close sidebar"
-                    })
-                    .on_press(move |s: &mut UiState| {
-                        if id.0.is_some() {
-                            id.get(s).placement = Some(SidebarSide::Left);
-                        } else {
+            row()
+                .grow(1.0)
+                .justify_end()
+                .children(id.0.is_none().then(|| {
+                    el().key("sidebar-close")
+                        .size(16.0, 16.0)
+                        .radius(4.0)
+                        .center()
+                        .hover_fill(t.raised)
+                        .label("Close sidebar")
+                        .on_press(|s: &mut UiState| {
                             s.host
                                 .command(UiCommand::RunCommand(CommandId::ToggleSidebar));
-                        }
-                    })
-                    .child(icons::glyph("x", 11.0, t.dim)),
-            ),
+                        })
+                        .child(icons::glyph("x", 11.0, t.dim))
+                })),
         );
     let corner = el()
         .key(id.key("sidebar-resize"))
@@ -773,23 +1409,13 @@ fn floating(
 mod tests {
     use zeile_protocol::{EditorLayout, SidebarSide};
 
-    use super::{DockState, FLOAT_HEADER_H, FLOAT_INSET, clamp_origin, reserved};
+    use super::{DockState, FLOAT_HEADER_H, FLOAT_INSET, clamp_origin};
 
     fn layout(side: SidebarSide) -> EditorLayout {
         EditorLayout {
             sidebar: side,
             ..EditorLayout::default()
         }
-    }
-
-    #[test]
-    fn docked_rails_reserve_width_or_height_and_floating_reserves_none() {
-        let dock = DockState::default();
-        assert_eq!(reserved(&dock, &layout(SidebarSide::Right)), [316.0, 0.0]);
-        assert_eq!(reserved(&dock, &layout(SidebarSide::Left)), [316.0, 0.0]);
-        assert_eq!(reserved(&dock, &layout(SidebarSide::Top)), [0.0, 260.0]);
-        assert_eq!(reserved(&dock, &layout(SidebarSide::Bottom)), [0.0, 260.0]);
-        assert_eq!(reserved(&dock, &layout(SidebarSide::Floating)), [0.0, 0.0]);
     }
 
     #[test]

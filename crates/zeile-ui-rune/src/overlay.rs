@@ -1572,13 +1572,13 @@ fn modal_button(t: &Theme, key: &str, label: &str, tone: Option<Color>, cmd: UiC
 }
 
 /// Confirmation after a vetoed window close while buffers have unsaved changes.
-pub(crate) fn quit_modal(t: &Theme, q: &QuitConfirm) -> El {
-    let card = panel_card(t, "quit-card", 520.0)
+pub(crate) fn quit_modal(t: &Theme, q: &QuitConfirm, window: (f32, f32)) -> El {
+    let card = panel_card(t, "quit-card", 520.0_f32.min(window.0 - 24.0))
         .padding(18.0)
         .gap(10.0)
         .border(1.0, t.warning.alpha(0.7))
         .child(
-            text("Quit with unsaved changes?")
+            text(q.title())
                 .font(TextStyle::new(16.0, 700.0))
                 .color(t.text),
         )
@@ -1793,22 +1793,27 @@ fn ask_modal(t: &Theme, p: &CapabilityPrompt, ask: &CapabilityAsk, window: (f32,
                     .nowrap(),
             )
     };
+    let hint = row()
+        .key("capability-hint")
+        .min_w(0.0)
+        .gap(4.0)
+        .center_y()
+        .child(keycap(t, "tab"))
+        .child(quiet("to choose,").pl(3.0).pr(3.0))
+        .child(keycap(t, "enter"))
+        .child(quiet("to answer.").pl(3.0));
+    // In a narrow window the hint has a line of its own above the buttons.
+    let (above, beside) = if window.0 < 484.0 {
+        (Some(hint), None)
+    } else {
+        (None, Some(hint.grow(1.0)))
+    };
     let foot = row()
         .w_full()
         .gap(10.0)
         .justify_end()
         .center_y()
-        .child(
-            row()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(4.0)
-                .center_y()
-                .child(keycap(t, "tab"))
-                .child(quiet("to choose,").pl(3.0).pr(3.0))
-                .child(keycap(t, "enter"))
-                .child(quiet("to answer.").pl(3.0)),
-        )
+        .children(beside)
         .child(button("capability-deny", "Deny", false).child(keycap(t, "esc")))
         .child(button("capability-approve", &ask.yes, true))
         // Dim until it takes an answer, so an early key or click is no surprise.
@@ -1818,6 +1823,7 @@ fn ask_modal(t: &Theme, p: &CapabilityPrompt, ask: &CapabilityAsk, window: (f32,
         .gap(14.0)
         .child(head)
         .children(lines)
+        .children(above)
         .child(foot);
     scrim(t, "overlay-capability", false)
         .justify_center()

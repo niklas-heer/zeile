@@ -107,6 +107,9 @@ enum PaletteEntry {
     NewAgentThread,
     /// Opens the code of a live module.
     EditLive(String),
+    /// Takes a panel off the window, or puts it back.
+    ClosePanel(String),
+    OpenPanel(String),
     ShortcutGuide,
     #[cfg(target_os = "macos")]
     CheckUpdates,
@@ -1687,7 +1690,8 @@ impl Controller {
         (rows, entries, status)
     }
 
-    /// [`application_rows`], and one row for each live module whose code can be edited.
+    /// [`application_rows`], one row for each live module whose code can be edited, and one
+    /// for each panel that can be closed or opened again.
     fn application_rows(&self, query: &str) -> Vec<(i64, PickerRow, PaletteEntry)> {
         let live = self.plugins.live_modules().into_iter().filter_map(|m| {
             let name = crate::live::bare(&m.name);
@@ -1700,7 +1704,46 @@ impl Controller {
                 PaletteEntry::EditLive(m.name.clone()),
             )
         });
-        application_rows(query).chain(live).collect()
+        let kept = self.plugins.active_plugins();
+        let kept = kept.filter(|p| p.live().is_none() && self.plugins.lockfile().is_kept(&p.name));
+        let kept = kept.filter_map(|p| {
+            application_row(
+                query,
+                &format!("Edit kept module: {}", p.name),
+                &format!("live edit {}", p.name),
+                "live module plugin code source",
+                "Plugin",
+                PaletteEntry::EditLive(p.name.clone()),
+            )
+        });
+        let closing = self.open_panels().into_iter().filter_map(|plugin| {
+            let name = crate::live::bare(&plugin);
+            application_row(
+                query,
+                &format!("Close panel: {name}"),
+                &format!("panel close {name}"),
+                "close hide panel dock",
+                "Panels",
+                PaletteEntry::ClosePanel(plugin.clone()),
+            )
+        });
+        let opening = self.closed_panels.iter().filter_map(|plugin| {
+            let name = crate::live::bare(plugin);
+            application_row(
+                query,
+                &format!("Open panel: {name}"),
+                &format!("panel {name}"),
+                "open show closed panel dock",
+                "Panels",
+                PaletteEntry::OpenPanel(plugin.clone()),
+            )
+        });
+        application_rows(query)
+            .chain(live)
+            .chain(kept)
+            .chain(closing)
+            .chain(opening)
+            .collect()
     }
 
     /// `,`: every setting of the catalog with its live value, best match first.
@@ -2214,6 +2257,10 @@ impl Controller {
                 Some(PaletteEntry::NewAgentThread) => self.start_studio_draft(),
                 Some(PaletteEntry::EditLive(name)) => {
                     self.edit_live(Some(name));
+                }
+                Some(PaletteEntry::ClosePanel(name)) => self.close_panel(name),
+                Some(PaletteEntry::OpenPanel(name)) => {
+                    self.open_closed_panel(name);
                 }
                 Some(PaletteEntry::Environments) => self.open_environments(),
                 #[cfg(target_os = "macos")]

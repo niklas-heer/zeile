@@ -391,7 +391,8 @@ impl Controller {
     /// built-in plugin (which is no replacement at all).
     fn configured_replacement(&self, surface: Surface) -> Option<String> {
         let plugin = self.config.config().replacements.get(surface.id())?;
-        (surface.builtin_plugin() != Some(plugin.as_str())).then(|| plugin.clone())
+        (surface.builtin_plugin() != Some(plugin.as_str()) && !self.plugins.rests(plugin))
+            .then(|| plugin.clone())
     }
 
     /// The plugin drawing `surface` in place now, for the status line and the toolbar.

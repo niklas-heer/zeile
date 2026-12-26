@@ -22,6 +22,7 @@ use super::work::{MAX_CLIENT_JOBS, MAX_SESSION_JOBS};
 use crate::controller::{Controller, ControllerOptions};
 
 mod edit;
+mod kept;
 
 /// A panel with a counter. `label` tells versions apart, `step` is what one press adds.
 fn tally(label: &str, step: u32) -> String {
@@ -634,6 +635,11 @@ fn an_answer_waits_for_the_person_and_a_question_for_an_answer() {
     assert!(w.c.live_news().is_some());
     // The next wish is the answer.
     w.c.agents.set_providers(crate::scenes::demo_providers());
+    w.press(LiveCmd::Pause);
+    w.press(LiveCmd::Ask("Yes".into()));
+    assert_eq!(w.ui().refused_asks, 1, "nothing it does would arrive");
+    assert!(w.c.live_news().is_some());
+    w.press(LiveCmd::Resume);
     w.c.live_command(LiveCmd::Ask("Yes".into()));
     assert!(w.c.live_news().is_none());
 }
@@ -846,7 +852,10 @@ fn a_live_status_line_stands_in_and_gives_way() {
         Some("live_first")
     );
     // A trusted prompt always has the built-in status line.
-    w.c.quit_confirm = Some(zeile_ui_rune::QuitConfirm { dirty: 1 });
+    w.c.quit_confirm = Some(zeile_ui_rune::QuitConfirm {
+        dirty: 1,
+        live: Vec::new(),
+    });
     assert_eq!(w.c.chrome().status_replacement, None);
     w.c.quit_confirm = None;
     w.press(LiveCmd::End { session: None });
@@ -1284,6 +1293,44 @@ fn a_link_lets_one_thread_in_until_it_is_revoked() {
 }
 
 #[test]
+fn a_plugins_edit_is_undone_apart_from_the_typing_around_it() {
+    let mut w = Window::open("live-undo-step");
+    let mut agent = w.granted("Agent", LiveScope::Edit);
+    for (name, effect, edit) in [
+        (
+            "one",
+            "editor.propose_edit, editor.buffer_id",
+            "let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")",
+        ),
+        (
+            "many",
+            "editor.apply_edits, editor.buffer_id, editor.buffer_revision",
+            "let _ = editor.apply_edits(editor.EditBatch(
+                buffer_id: editor.buffer_id(), revision: editor.buffer_revision(),
+                edits: [editor.TextEdit(start_byte: 0, end_byte: 0, insert: \"!\")]).to_json())",
+        ),
+    ] {
+        let source = acting(effect, edit);
+        w.module(&mut agent, put(name, &source, None, LivePlace::Right));
+        let before = w.text();
+        let typing = |w: &mut Window, text: &str| {
+            text.chars().for_each(|c| w.key(KeyInput::char(c)));
+        };
+        w.key(KeyInput::char('i'));
+        typing(&mut w, "ab");
+        w.click(&format!("live_{name}"), "go");
+        w.until("the edit", |w| w.text().starts_with('!'));
+        typing(&mut w, "cd");
+        assert_eq!(w.text(), format!("!abcd{before}"), "{name}");
+        w.key(KeyInput::new(LogicalKey::Escape));
+        for left in [format!("!ab{before}"), format!("ab{before}"), before] {
+            w.key(KeyInput::char('u'));
+            assert_eq!(w.text(), left, "{name}");
+        }
+    }
+}
+
+#[test]
 fn a_permission_is_asked_once_and_never_answered_by_typing() {
     let mut w = Window::open("live-ask");
     let mut agent = w.granted("Agent", LiveScope::Interface);
@@ -1346,18 +1393,19 @@ fn a_permission_is_asked_once_and_never_answered_by_typing() {
     assert!(aimed(&w));
     w.key(KeyInput::char('j'));
     assert!(!aimed(&w));
-    for typed in [KeyInput::char(' '), KeyInput::new(LogicalKey::Enter)] {
-        w.rest();
-        w.key(KeyInput::new(LogicalKey::Tab));
-        if typed == KeyInput::char(' ') {
-            w.rest();
-        }
-        w.key(typed);
-        assert!(!aimed(&w), "{typed:?}");
-    }
     w.rest();
     w.key(KeyInput::new(LogicalKey::Tab));
-    assert!(aimed(&w));
+    w.rest();
+    w.key(KeyInput::char(' '));
+    assert!(!aimed(&w));
+    // An early Enter answers nothing and keeps the choice, and the wait starts anew.
+    w.rest();
+    w.key(KeyInput::new(LogicalKey::Tab));
+    for _ in 0..3 {
+        w.key(KeyInput::new(LogicalKey::Enter));
+        assert!(aimed(&w));
+        assert!(!w.c.prompt.as_ref().unwrap().armed());
+    }
     w.c.prompt.as_mut().unwrap().opened_at = Instant::now();
     w.c.decide_capabilities("live_mark", true);
     assert!(
@@ -1438,6 +1486,63 @@ fn a_permission_is_asked_once_and_never_answered_by_typing() {
 }
 
 #[test]
+fn a_question_waits_in_the_bar_while_the_person_types() {
+    let mut w = Window::open("live-calm-ask");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let edits = acting(
+        "editor.propose_edit, editor.buffer_id",
+        "let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")",
+    );
+    let typed = |w: &mut Window, ago: u64| {
+        let at = Instant::now().checked_sub(Duration::from_millis(ago));
+        w.c.studio.last_input = at;
+        w.frame();
+    };
+    let asks = |w: &Window| w.ui().permission.clone().map(|p| p.client);
+    typed(&mut w, 0);
+    w.module(&mut agent, put("mark", &edits, None, LivePlace::Right));
+    typed(&mut w, 2000);
+    assert!(
+        w.c.capability_prompt().is_none(),
+        "two seconds are a thought"
+    );
+    assert_eq!(asks(&w).as_deref(), Some("Agent"));
+    assert!(w.c.next_live_tick().is_some());
+
+    // The Ask field would close under a prompt.
+    w.c.hold_questions(true);
+    typed(&mut w, 9000);
+    assert!(w.c.capability_prompt().is_none());
+    w.c.hold_questions(false);
+    w.frame();
+    assert!(
+        w.c.capability_prompt().is_none(),
+        "not the moment it closes"
+    );
+    typed(&mut w, 3100);
+    assert!(w.c.capability_prompt().is_some());
+    assert_eq!(asks(&w), None);
+
+    // Whoever types on has it back in the bar, also after they asked to see it.
+    w.press(LiveCmd::PutAside);
+    assert!(w.c.capability_prompt().is_none());
+    assert_eq!(asks(&w).as_deref(), Some("Agent"));
+    typed(&mut w, 2000);
+    assert!(w.c.capability_prompt().is_none());
+    w.press(LiveCmd::Review);
+    let prompt = w.c.capability_prompt().unwrap().ask.clone().unwrap();
+    assert!(!prompt.on_yes && !prompt.ready);
+    w.press(LiveCmd::PutAside);
+    typed(&mut w, 3100);
+    w.say_yes();
+    w.until("the start", |w| w.docked("live_mark"));
+    assert_eq!(asks(&w), None);
+    // With nothing to ask there is nothing to see.
+    w.press(LiveCmd::Review);
+    assert!(w.c.capability_prompt().is_none());
+}
+
+#[test]
 fn a_prompt_goes_when_its_change_does() {
     let mut w = Window::open("live-prompt-gone");
     let mut agent = w.granted("Agent", LiveScope::Interface);
@@ -1484,7 +1589,10 @@ fn floating_panels_never_lie_over_a_question() {
     let id = w.ui().grant.clone().unwrap().id;
     w.press(LiveCmd::Deny { id });
     assert!(w.docked("live_tally"));
-    w.c.quit_confirm = Some(zeile_ui_rune::QuitConfirm { dirty: 1 });
+    w.c.quit_confirm = Some(zeile_ui_rune::QuitConfirm {
+        dirty: 1,
+        live: Vec::new(),
+    });
     assert!(!w.docked("live_tally"));
 }
 
@@ -1565,19 +1673,42 @@ fn keep_installs_a_module_the_usual_way() {
         config.contains("tally") && !config.contains("live_tally"),
         "{config}"
     );
-    // It is the person's now: the agent cannot change it any more, and it outlives it.
-    assert!(
-        w.call(&mut agent, change("tally", &tally("x", 1), 1))
-            .is_err()
-    );
+    // It is the person's now, and outlives its agent.
     w.press(LiveCmd::End { session: None });
     assert!(w.docked("tally"));
 
-    // The name is taken the next time.
+    // A name that is taken gets a number.
+    std::fs::write(w.dir.join("config/plugins/mine.mr"), &source).unwrap();
     let mut agent = w.granted("Agent", LiveScope::Interface);
-    w.module(&mut agent, put("tally", &source, None, LivePlace::Left));
+    w.module(&mut agent, put("mine", &source, None, LivePlace::Left));
     w.press(LiveCmd::Keep { module: None });
-    w.approve("tally_2");
+    w.approve("mine_2");
+}
+
+#[test]
+fn a_kept_panel_keeps_the_title_its_module_gives() {
+    let mut w = Window::open("live-keep-title");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let source = tally("Focus", 1);
+    let module = put("focus_timer", &source, None, LivePlace::Right);
+    w.module(&mut agent, module);
+    let title = |w: &Window, name: &str| w.c.dock_panel(name).unwrap().title;
+    assert_eq!(title(&w, "live_focus_timer"), "Focus");
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("focus_timer");
+    assert_eq!(title(&w, "focus_timer"), "Focus");
+
+    // A plugin that came another way goes by its name.
+    w.c.plugins.load_from_source("other", &source).unwrap();
+    w.c.plugins.approve_plugin("other").unwrap();
+    let mut config = w.c.config.config().clone();
+    config
+        .layout
+        .panels
+        .insert("other".into(), SidebarSide::Left);
+    w.c.use_config(&config);
+    w.c.refresh_plugin_now("other");
+    assert_eq!(title(&w, "other"), "other");
 }
 
 /// Counts the ticks of a clock its button starts.
@@ -1632,6 +1763,98 @@ fn a_kept_module_goes_on_where_it_was() {
     w.until("the next tick", |w| ticks(w, "clock") > kept);
     let on_disk = w.files();
     assert!(!on_disk.values().any(|text| text.contains(r#""count":"#)));
+}
+
+#[test]
+fn timers_go_on_in_the_next_version_and_come_back_with_an_undo() {
+    let mut w = Window::open("live-timers");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.module(&mut agent, put("clock", CLOCK, None, LivePlace::Right));
+    let ticks = |w: &Window| w.state("live_clock").parse::<u32>().unwrap();
+    let goes_on = |w: &mut Window, what: &str| {
+        let now = ticks(w);
+        w.until(what, |w| ticks(w) > now);
+    };
+    w.click("live_clock", "go");
+    goes_on(&mut w, "a tick");
+
+    // The next version of the agent, and one of the person.
+    let next = CLOCK.replace("\"Go\"", "\"Start\"");
+    w.module(&mut agent, change("clock", &next, 1));
+    let first = ticks(&w);
+    goes_on(&mut w, "a tick after a put");
+    w.line(":live edit clock");
+    let tab = w.c.ws.active_buffer_id();
+    w.retype(tab, "\"Start\"", "\"Begin\"");
+    w.save(tab);
+    goes_on(&mut w, "a tick after an edit");
+
+    // One that cannot have started it does not hear from it.
+    let source = w.source(&mut agent, "clock");
+    let deaf = source.replace(" uses [editor.request_work]", "").replace(
+        "            let _ = editor.request_work(editor.timer(\"clock\", 100, 3000))\n",
+        "",
+    );
+    w.module(&mut agent, change("clock", &deaf, 3));
+    let now = ticks(&w);
+    let quiet = Instant::now();
+    w.until("nothing", |_| quiet.elapsed() > Duration::from_millis(300));
+    assert_eq!(ticks(&w), now);
+
+    // Undo brings the state back, and what ran then goes on from there.
+    w.press(LiveCmd::Undo { to: None });
+    goes_on(&mut w, "a tick after an undo");
+    w.press(LiveCmd::Undo { to: None });
+    w.press(LiveCmd::Undo { to: None });
+    assert!(ticks(&w) <= first + 1, "from where it was then");
+    goes_on(&mut w, "a tick of the first version");
+
+    // From `init` nothing runs.
+    let base = w.status(&mut agent).modules[0].generation;
+    let mut again = change("clock", &next, base);
+    if let LiveRequest::Put { reset, .. } = &mut again {
+        *reset = true;
+    }
+    w.module(&mut agent, again);
+    let quiet = Instant::now();
+    w.until("nothing", |_| quiet.elapsed() > Duration::from_millis(300));
+    assert_eq!(ticks(&w), 0);
+}
+
+#[test]
+fn a_closed_live_panel_keeps_running_and_opens_where_it_was() {
+    let mut w = Window::open("live-close-panel");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let place = || LivePlace::Right;
+    w.module(&mut agent, put("tally", &tally("A", 1), None, place()));
+    w.click("live_tally", "add");
+    w.c.command(UiCommand::ClosePanel("live_tally".into()));
+    w.frame();
+    assert!(!w.docked("live_tally"));
+    // Nothing is lost: it runs, its state is there, and Undo still knows the change.
+    assert_eq!(w.state("live_tally"), r#"{"count":1}"#);
+    assert_eq!(w.c.live.changes.len(), 1);
+
+    // The agent learns of it and cannot open it over the person's choice.
+    let seen = w.module(&mut agent, put("tally", &tally("B", 1), Some(1), place()));
+    let told = format!("{:?}", seen.diagnostics);
+    assert!(told.contains("The person closed its panel"), "{told}");
+    assert!(!w.docked("live_tally"));
+
+    w.c.panel_line("tally");
+    w.frame();
+    assert!(w.docked("live_tally"));
+    assert_eq!(w.title("live_tally").as_deref(), Some("B"));
+
+    // Kept while it is closed, it stays closed here and docks in the next window.
+    w.c.command(UiCommand::ClosePanel("live_tally".into()));
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("tally");
+    assert!(!w.docked("tally") && w.c.panel_closed("tally"));
+    let config = std::fs::read_to_string(w.dir.join("config/config.mr")).unwrap();
+    assert!(config.contains("\"tally\": "), "{config}");
+    w.c.command(UiCommand::OpenPanel("tally".into()));
+    assert!(w.docked("tally"));
 }
 
 #[test]

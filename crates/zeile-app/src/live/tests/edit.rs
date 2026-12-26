@@ -2,6 +2,7 @@
 
 use zeile_core::{BufferId, ByteOffset, ChangeSet, Edit, Transaction};
 use zeile_core::{LogicalKey, TextDocument};
+use zeile_protocol::live::MAX_LIVE_SOURCE_BYTES;
 use zeile_ui_rune::ConflictBanner;
 
 use super::*;
@@ -26,24 +27,29 @@ impl Window {
         self.c.text_doc(id).unwrap()
     }
 
-    fn code(&self, id: BufferId) -> String {
+    pub(super) fn code(&self, id: BufferId) -> String {
         self.tab(id).text().to_string()
     }
 
-    fn unsaved(&self, id: BufferId) -> bool {
+    pub(super) fn unsaved(&self, id: BufferId) -> bool {
         self.tab(id).is_modified()
     }
 
     /// Edits the text as typing does.
-    fn retype(&mut self, id: BufferId, old: &str, new: &str) {
+    pub(super) fn retype(&mut self, id: BufferId, old: &str, new: &str) {
+        self.retype_quietly(id, old, new);
+        self.frame();
+    }
+
+    /// The same before the window polls again.
+    fn retype_quietly(&mut self, id: BufferId, old: &str, new: &str) {
         let at = self.code(id).find(old).unwrap();
         let edit = Edit::new(ByteOffset(at), ByteOffset(at + old.len()), new);
         let change = Transaction::new(ChangeSet::new(vec![edit]).unwrap());
         self.c.ws.apply_transaction(id, &change).unwrap();
-        self.frame();
     }
 
-    fn line(&mut self, line: &str) {
+    pub(super) fn line(&mut self, line: &str) {
         self.key(KeyInput::new(LogicalKey::Escape));
         for c in line.chars() {
             self.key(KeyInput::char(c));
@@ -52,7 +58,7 @@ impl Window {
         self.frame();
     }
 
-    fn save(&mut self, id: BufferId) {
+    pub(super) fn save(&mut self, id: BufferId) {
         self.line(":w");
         self.until("the save", |w| !w.unsaved(id));
     }
@@ -73,15 +79,13 @@ impl Window {
         toasts.any(|t| format!("{}: {}", t.title, t.detail).contains(text))
     }
 
-    fn status_text(&self) -> String {
+    pub(super) fn status_text(&self) -> String {
         let status = self.c.ws.status().map(|s| s.text.clone());
         status.unwrap_or_default()
     }
 
-    fn source(&mut self, client: &mut LiveClient) -> String {
-        let source = LiveRequest::Source {
-            name: "tally".into(),
-        };
+    pub(super) fn source(&mut self, client: &mut LiveClient, name: &str) -> String {
+        let source = LiveRequest::Source { name: name.into() };
         match self.call(client, source).unwrap() {
             LiveAnswer::Text { text } => text,
             other => panic!("{other:?}"),
@@ -147,7 +151,7 @@ fn the_person_saves_their_own_version_and_the_agent_builds_on_it() {
     // An agent that has not seen it cannot replace it.
     let e = w.refused(&mut agent, change("tally", &tally("Old", 1), 1));
     assert_eq!((e.code, e.current), (LiveErrorCode::Stale, Some(3)));
-    assert!(e.message.contains("person edited it"), "{}", e.message);
+    assert!(e.message.contains("the person wrote"), "{}", e.message);
     for request in [
         LiveRequest::Undo {
             name: Some("tally".into()),
@@ -159,7 +163,7 @@ fn the_person_saves_their_own_version_and_the_agent_builds_on_it() {
         assert_eq!(w.refused(&mut agent, request).code, LiveErrorCode::Denied);
     }
     assert_eq!(w.shown(), "Next");
-    let source = w.source(&mut agent);
+    let source = w.source(&mut agent, "tally");
     assert!(source.contains("\"Next\""), "it gets the person's text");
 
     // The tab goes along with what it makes of it, and nothing moves under the caret.
@@ -222,11 +226,30 @@ fn a_version_that_does_not_work_changes_nothing_and_shows_where() {
 }
 
 #[test]
+fn the_error_behind_the_others_is_the_one_that_is_named() {
+    let (mut w, mut agent, tab) = Window::editing("live-edit-cause", &tally("One", 1));
+    let source = w.code(tab);
+    let line = 1 + source.lines().position(|l| l.contains("\"Add\"")).unwrap();
+    w.retype(tab, "\"Add\", ", "\"Add\", ), ");
+    w.line(":w");
+    w.until("the error", |w| w.toasted("Tally was not changed"));
+    // The compiler also complains about the function around it, which begins earlier.
+    assert!(w.marks(tab).len() > 1 && w.marks(tab)[0] < line);
+    let named = format!("Line {line}: expected");
+    assert!(w.toasted(&named), "{:?}", w.c.toasts());
+    let e = w.refused(&mut agent, change("tally", &w.code(tab), 1));
+    let first = &e.diagnostics[0];
+    assert_eq!(first.line, u32::try_from(line).unwrap());
+    assert!(e.message.contains(&first.message), "{e:?}");
+}
+
+#[test]
 fn nothing_replaces_unsaved_text_but_the_person() {
     let (mut w, mut agent, tab) = Window::editing("live-edit-both", &tally("One", 1));
     let (mine, theirs) = (tally("Mine", 1), tally("Theirs", 1));
     let both = |w: &mut Window, agent: &mut LiveClient| {
         let base = w.status(agent).modules[0].generation;
+        w.source(agent, "tally");
         w.module(agent, change("tally", &tally("Theirs", 1), base));
         w.frame();
     };
@@ -333,14 +356,13 @@ fn a_tab_outlives_its_module_and_a_kept_one_becomes_its_file() {
 
     // End: nothing else has the person's version now, so the window asks before it goes.
     let other = tally("Other", 1);
-    w.module(&mut agent, put("tally", &other, None, LivePlace::Left));
-    w.line(":live edit tally");
+    w.module(&mut agent, put("other", &other, None, LivePlace::Left));
+    w.line(":live edit other");
     let tab = w.c.ws.active_buffer_id();
     w.retype(tab, "\"Other\"", "\"Kept safe\"");
     w.save(tab);
-    assert!(w.c.on_close_request());
     w.press(LiveCmd::End { session: None });
-    assert_eq!(w.tab(tab).title(), "tally.mr");
+    assert_eq!(w.tab(tab).title(), "other.mr");
     assert!(w.unsaved(tab) && w.code(tab).contains("\"Kept safe\""));
     assert!(!w.c.on_close_request());
     w.key(KeyInput::new(LogicalKey::Escape));
@@ -388,8 +410,9 @@ fn more_than_the_module_may_do_asks_and_a_no_keeps_the_text() {
         if old != reads {
             w.retype(tab, &old, &reads);
         }
-        w.save(tab);
-        assert!(w.status_text().contains("your permission"));
+        w.line(":w");
+        w.until("the question", |w| w.status_text().contains("permission"));
+        assert!(w.unsaved(tab), "nothing runs it yet");
         w.rest();
         let ask = w.c.capability_prompt().expect("it asks").ask.clone();
         let ask = ask.unwrap();
@@ -483,4 +506,362 @@ fn the_code_is_reached_from_the_palette_and_a_command() {
     w.retype(tab, "\"both\"", "\"lost\"");
     w.c.close_buffer(tab);
     assert!(w.c.text_doc(tab).is_some() && w.toasted("has unsaved changes"));
+}
+
+#[test]
+fn a_save_that_finishes_late_leaves_a_copy_that_is_saved() {
+    let (mut w, _agent, tab) = Window::editing("live-edit-copy", &tally("One", 1));
+    w.retype(tab, "\"One\"", "\"Mine\"");
+    let release = w.c.hold_worker(true);
+    w.line(":w");
+    w.retype(tab, "\"Mine\"", "\"More\"");
+    let path = w.dir.join("work/copy.mr");
+    w.line(&format!(":w {}", path.display()));
+    assert!(!w.unsaved(tab));
+    drop(release);
+    w.until("the version of the person", |w| w.shown() == "Mine");
+    w.frame();
+    assert!(!w.unsaved(tab), "the file has this text");
+}
+
+#[test]
+fn a_save_that_finishes_late_marks_only_its_own_tab() {
+    for switch in [false, true] {
+        let (mut w, _agent, tab) = Window::editing("live-edit-late", &tally("One", 1));
+        w.retype(tab, "\"One\"", "\"Mine\"");
+        let sent = w.tab(tab).revision();
+        let release = w.c.hold_worker(true);
+        w.line(":w");
+        let path = w.dir.join("work/mine.mr");
+        w.line(&format!(":w {}", path.display()));
+        let other = if switch {
+            let next = w.dir.join("next");
+            std::fs::create_dir_all(&next).unwrap();
+            // The session of the next project would go to the state directory of the user.
+            w.c.opts.session_path = None;
+            w.c.open_recent_project(&next.display().to_string());
+            let note = next.join("note.txt");
+            std::fs::write(&note, "text").unwrap();
+            // The buffers of the next project get the same ids again.
+            while w.c.text_doc(tab).is_none() {
+                w.c.open_scratch("filler", "", LanguageId::Plain);
+            }
+            tab
+        } else {
+            tab
+        };
+        while w.tab(other).revision() < sent || !w.unsaved(other) {
+            let end = w.code(other).len();
+            let edit = Edit::new(ByteOffset(end), ByteOffset(end), "!");
+            let change = Transaction::new(ChangeSet::new(vec![edit]).unwrap());
+            w.c.ws.apply_transaction(other, &change).unwrap();
+        }
+        assert_eq!(w.tab(other).revision() == sent, switch);
+        drop(release);
+        w.until("the version of the person", |w| w.shown() == "Mine");
+        w.frame();
+        assert!(w.unsaved(other), "switched: {switch}");
+        // The code is still there for a tab of its own.
+        w.line(":live edit tally");
+        assert!(w.text().contains("\"Mine\""));
+    }
+}
+
+#[test]
+fn keep_leaves_unsaved_edits_in_the_file_of_the_plugin() {
+    for newer in [false, true] {
+        let (mut w, mut agent, tab) = Window::editing("live-edit-unsaved", &tally("One", 1));
+        w.retype(tab, "\"One\"", "\"Mine\"");
+        if newer {
+            w.module(&mut agent, change("tally", &tally("Theirs", 1), 1));
+        }
+        let runs = w.shown();
+        w.press(LiveCmd::Keep { module: None });
+        w.approve("tally");
+        let file = w.dir.join("config/plugins/tally.mr");
+        let written = || std::fs::read_to_string(&file).unwrap();
+        assert_eq!(w.tab(tab).path(), Some(file.as_path()));
+        assert!(w.unsaved(tab) && w.code(tab).contains("\"Mine\""));
+        assert_eq!(written(), tally(&runs, 1));
+        assert_eq!(w.title("tally"), Some(runs.clone()));
+        assert!(w.toasted("Kept tally: This is the version that ran."));
+
+        // What the agent wrote since the person began is not replaced without a question.
+        w.line(":w");
+        assert_eq!(w.c.conflict().is_some(), newer);
+        if newer {
+            assert_eq!(written(), tally("Theirs", 1));
+            w.line(":w!");
+        }
+        assert_eq!(written(), w.code(tab));
+        assert!(!w.unsaved(tab));
+        w.c.reload_plugins();
+        w.until("the saved version", |w| {
+            w.title("tally").as_deref() == Some("Mine")
+        });
+    }
+}
+
+#[test]
+fn keep_never_takes_a_file_somebody_changed_for_the_kept_code() {
+    for edited in [false, true] {
+        let (mut w, _agent, tab) = Window::editing("live-edit-kept", &tally("One", 1));
+        w.press(LiveCmd::Keep { module: None });
+        w.until("the prompt", |w| w.c.capability_prompt().is_some());
+        if edited {
+            w.retype(tab, "\"One\"", "\"Mine\"");
+        }
+        let file = w.dir.join("config/plugins/tally.mr");
+        let outside = tally("Outside", 1);
+        std::fs::write(&file, &outside).unwrap();
+        w.approve("tally");
+        assert_eq!(w.tab(tab).path(), Some(file.as_path()));
+        if edited {
+            assert!(w.c.conflict().is_some_and(|b| b.live.is_none()));
+            assert!(w.unsaved(tab) && w.code(tab).contains("\"Mine\""));
+            w.line(":w");
+        } else {
+            assert_eq!(w.code(tab), outside);
+            assert!(!w.unsaved(tab));
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), outside);
+    }
+}
+
+#[test]
+fn text_that_waits_for_a_yes_is_not_saved_yet() {
+    let (mut w, _agent, tab) = Window::editing("live-edit-waits", &tally("One", 1));
+    let reads = acting(
+        "editor.terminal_snapshot_json",
+        "let _ = editor.terminal_snapshot_json()",
+    );
+    w.retype(tab, &tally("One", 1), &reads);
+    w.line(":w");
+    w.until("the question", |w| w.status_text().contains("permission"));
+    // Closing it now would leave the text to an answer that may be no.
+    w.c.close_buffer(tab);
+    assert!(w.c.text_doc(tab).is_some() && w.toasted("has unsaved changes"));
+    assert!(!w.c.on_close_request());
+    w.key(KeyInput::new(LogicalKey::Escape));
+    // Saving again reminds them and sends nothing.
+    w.line(":w");
+    assert_eq!(w.ui().changes.len(), 2);
+    // Taking it back keeps the text, written against what runs.
+    w.press(LiveCmd::Undo { to: None });
+    assert!(w.unsaved(tab) && w.code(tab) == reads);
+    w.line(":w");
+    w.until("the question", |w| w.status_text().contains("permission"));
+    assert!(w.c.conflict().is_none());
+    // What they type while it waits is not part of what they allow.
+    w.retype(tab, "\"Go\"", "\"Now\"");
+    w.say_yes();
+    w.until("the yes", |w| w.shown() == "Acting");
+    w.frame();
+    assert!(w.unsaved(tab));
+    w.save(tab);
+}
+
+#[test]
+fn an_agent_cannot_take_the_persons_version_away_behind_a_question() {
+    let (mut w, mut agent, tab) = Window::editing("live-edit-behind", &tally("One", 1));
+    w.retype(tab, "\"One\"", "\"Mine\"");
+    w.save(tab);
+    let base = 2;
+    let reads = acting(
+        "editor.terminal_snapshot_json",
+        "let _ = editor.terminal_snapshot_json()",
+    );
+    w.source(&mut agent, "tally");
+    w.module(&mut agent, change("tally", &reads, base));
+    let remove = LiveRequest::Remove {
+        name: "tally".into(),
+    };
+    let e = w.refused(&mut agent, remove.clone());
+    assert_eq!(e.code, LiveErrorCode::Denied, "{}", e.message);
+    // Its own change it can take back, and only that.
+    let undo = LiveRequest::Undo {
+        name: Some("tally".into()),
+    };
+    w.call(&mut agent, undo.clone()).unwrap();
+    assert!(w.c.plugins.pending_approvals().is_empty());
+    for request in [undo, remove] {
+        assert_eq!(w.refused(&mut agent, request).code, LiveErrorCode::Denied);
+    }
+    assert_eq!(w.shown(), "Mine");
+}
+
+#[test]
+fn who_wrote_a_version_outlasts_the_timeline() {
+    let (mut w, mut agent, tab) = Window::editing("live-edit-long", &tally("One", 1));
+    w.retype(tab, "\"One\"", "\"Mine\"");
+    w.save(tab);
+    for n in 0..super::super::MAX_CHANGES {
+        let shown = json!({ "line_numbers": n % 2 == 0 });
+        w.style(&mut agent, shown).unwrap();
+    }
+    assert!(w.ui().changes.iter().all(|c| !c.yours));
+    let remove = LiveRequest::Remove {
+        name: "tally".into(),
+    };
+    assert_eq!(w.refused(&mut agent, remove).code, LiveErrorCode::Denied);
+    assert_eq!(w.shown(), "Mine");
+}
+
+#[test]
+fn the_persons_version_may_do_what_the_session_may_do_now() {
+    let mut w = Window::open("live-edit-scope");
+    let mut agent = w.granted("Agent", LiveScope::Edit);
+    let source = tally("One", 1);
+    w.module(&mut agent, put("tally", &source, None, LivePlace::Right));
+    drop(agent);
+    w.until("the goodbye", |w| {
+        w.ui().clients.iter().all(|c| c.name != "Agent")
+    });
+    let _agent = w.granted("Agent", LiveScope::Interface);
+    w.line(":live edit tally");
+    let tab = w.c.ws.active_buffer_id();
+    let edits = acting(
+        "editor.propose_edit, editor.buffer_id",
+        "let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")",
+    );
+    w.retype(tab, &source, &edits);
+    w.line(":w");
+    w.until("the answer", |w| !w.status_text().contains("Checking"));
+    assert!(w.status_text().contains("your permission"));
+    assert_eq!(w.shown(), "One");
+}
+
+#[test]
+fn an_agent_has_to_read_what_the_person_wrote() {
+    let (mut w, mut agent, tab) = Window::editing("live-edit-read", &tally("One", 1));
+    w.retype(tab, "\"One\"", "\"Mine\"");
+    w.save(tab);
+    let old = tally("Old", 1);
+    // The number of the current version does not make up for not knowing it.
+    for base in [1, 2, 2] {
+        let e = w.refused(&mut agent, change("tally", &old, base));
+        assert_eq!((e.code, e.current), (LiveErrorCode::Stale, Some(2)));
+        assert!(e.message.contains("the person wrote"), "{}", e.message);
+    }
+    assert_eq!(w.shown(), "Mine");
+    w.source(&mut agent, "tally");
+    w.module(&mut agent, change("tally", &old, 2));
+    // A version it has read stays read when it comes back, and one it has not does not.
+    w.press(LiveCmd::Undo { to: None });
+    assert_eq!(w.shown(), "Mine");
+    w.retype(tab, "\"Mine\"", "\"Next\"");
+    w.save(tab);
+    let e = w.refused(&mut agent, change("tally", &old, 5));
+    assert_eq!((e.code, e.current), (LiveErrorCode::Stale, Some(5)));
+    w.press(LiveCmd::Undo { to: None });
+    w.module(&mut agent, change("tally", &old, 6));
+}
+
+#[test]
+fn saving_everything_tells_what_was_not_written() {
+    let (mut w, _agent, tab) = Window::editing("live-edit-all", &tally("One", 1));
+    let note = w.dir.join("work/note.txt");
+    let id = w.c.buffer_for_path(&note).unwrap();
+    w.retype(id, "one", "mine");
+    std::fs::write(&note, "somebody else").unwrap();
+    w.retype(tab, "\"One\"", "\"Mine\"");
+    w.line(":wa");
+    w.until("the save", |w| !w.unsaved(tab));
+    assert!(w.toasted("file changed on disk"), "{:?}", w.c.toasts());
+    assert!(w.unsaved(id));
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "somebody else");
+}
+
+#[test]
+fn a_question_about_a_live_tab_goes_when_it_becomes_a_file() {
+    let (mut w, mut agent, tab) = Window::editing("live-edit-detach", &tally("One", 1));
+    for polled in [false, true] {
+        w.line(":live edit tally");
+        let tab = if polled {
+            w.c.ws.active_buffer_id()
+        } else {
+            tab
+        };
+        w.retype(tab, "    ]))", "    ])) // Mine.");
+        let source = w.source(&mut agent, "tally");
+        let base = w.status(&mut agent).modules[0].generation;
+        let newer = source.replace("import editor\n", "import editor\n// Theirs.\n");
+        w.module(&mut agent, change("tally", &newer, base));
+        w.line(":w");
+        assert!(w.c.conflict().is_some());
+        let path = w.dir.join(format!("work/mine_{polled}.mr"));
+        w.c.ws
+            .execute_command_line(&format!("w {}", path.display()));
+        w.retype_quietly(tab, "// Mine.", "// Mine, later.");
+        if polled {
+            w.frame();
+            assert!(w.c.conflict().is_none());
+        }
+        w.c.command(UiCommand::ConflictDecision {
+            reload_from_disk: true,
+        });
+        assert!(w.code(tab).contains("// Mine, later."));
+        w.frame();
+    }
+}
+
+#[test]
+fn quitting_asks_for_code_that_only_this_window_has() {
+    let (mut w, mut agent, tab) = Window::editing("live-edit-quit", &tally("One", 1));
+    assert!(w.c.on_close_request(), "the agent wrote it");
+    w.retype(tab, "\"One\"", "\"Mine\"");
+    w.save(tab);
+    let asked = |w: &mut Window| {
+        let asked = w.c.quit_confirm().cloned();
+        w.key(KeyInput::new(LogicalKey::Escape));
+        assert!(!w.c.quit_requested());
+        asked.is_some_and(|q| q.dirty == 0 && q.live == ["tally"] && q.message().contains("Keep"))
+    };
+    assert!(!w.c.on_close_request() && asked(&mut w));
+    for line in [":q", ":qa"] {
+        w.line(line);
+        assert!(asked(&mut w), "{line}");
+    }
+    // The code outlives its tab, and so does the question.
+    w.c.close_buffer(tab);
+    assert!(w.c.text_doc(tab).is_none());
+    assert!(!w.c.on_close_request() && asked(&mut w));
+
+    // What the agent made of it since is not the person's any more.
+    let theirs = w
+        .source(&mut agent, "tally")
+        .replace("\"Mine\"", "\"Theirs\"");
+    w.module(&mut agent, change("tally", &theirs, 2));
+    assert!(w.c.on_close_request());
+    w.press(LiveCmd::Undo { to: None });
+    assert!(!w.c.on_close_request() && asked(&mut w));
+
+    // Kept, it is safe.
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("tally");
+    assert!(w.c.on_close_request());
+    w.line(":q");
+    assert!(w.c.quit_requested());
+}
+
+#[test]
+fn a_forced_quit_asks_nothing() {
+    let (mut w, _agent, tab) = Window::editing("live-edit-force", &tally("One", 1));
+    w.retype(tab, "\"One\"", "\"Mine\"");
+    w.save(tab);
+    w.line(":q!");
+    assert!(w.c.quit_requested() && w.c.quit_confirm().is_none());
+}
+
+#[test]
+fn code_that_is_too_long_is_not_sent() {
+    let (mut w, _agent, tab) = Window::editing("live-edit-size", &tally("One", 1));
+    let end = w.code(tab);
+    let long = format!("{end}// {}\n", "x".repeat(MAX_LIVE_SOURCE_BYTES));
+    w.retype(tab, &end, &long);
+    w.line(":w");
+    let limit = format!("{} KiB is the most", MAX_LIVE_SOURCE_BYTES / 1024);
+    assert!(w.status_text().contains(&limit), "{}", w.status_text());
+    assert_eq!(w.c.live.work.awaited(), 0);
+    assert!(w.unsaved(tab));
 }

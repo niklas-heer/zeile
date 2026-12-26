@@ -8,8 +8,8 @@ use zeile_protocol::{Action, EditorLayout, NodeKind, SidebarSide, UiDocument, Ui
 use zeile_ui_rune::{
     AgentStudioView, CapabilityAsk, CapabilityPrompt, ConflictBanner, EditorHost, LaunchSpec,
     LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView, LiveGrantPrompt,
-    LiveLayoutRequest, LiveNews, LivePulse, LivePulseTarget, LiveUi, SidebarPanel, SimpleHost,
-    SurfaceItem, ThemePalette, UiCommand, UiState,
+    LiveLayoutRequest, LiveNews, LivePermission, LivePulse, LivePulseTarget, LiveUi, SidebarPanel,
+    SimpleHost, SurfaceItem, ThemePalette, UiCommand, UiState,
 };
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
@@ -315,7 +315,7 @@ fn the_way_out_pauses_and_never_resumes() {
     assert_eq!(live_commands(&rt), [LiveCmd::Pause]);
     assert_eq!(text(&rt), "one\ntwo\nthree\n");
     wait(&mut rt, 0.3);
-    click(&mut rt, "live-bar-resume");
+    click(&mut rt, "live-bar-pause");
     assert_eq!(live_commands(&rt).last(), Some(&LiveCmd::Resume));
 }
 
@@ -623,6 +623,13 @@ fn a_permission_for_a_live_module_shows_its_question_and_no_letters() {
         );
         assert!(deny[0] >= 0.0 && deny[0] + deny[2] <= yes[0] + 0.5);
         assert!(yes[0] + yes[2] <= size.0);
+        let hint = el(&rt, "capability-hint").rect;
+        let apart = hint[0] + hint[2] <= deny[0] || hint[1] + hint[3] <= deny[1];
+        assert!(apart, "{hint:?} {deny:?}");
+        let words = rt.elements().into_iter();
+        let last = words.filter(|e| e.text.as_deref() == Some("to answer."));
+        let right = last.map(|e| e.rect[0] + e.rect[2]).next().unwrap();
+        assert!(right <= hint[0] + hint[2] + 0.5, "the hint is whole");
         click(&mut rt, "capability-approve");
         assert!(host(&rt).commands().iter().any(|c| matches!(
             c,
@@ -1297,6 +1304,34 @@ fn the_way_out_works_in_a_detached_window() {
 }
 
 #[test]
+fn a_change_of_a_kept_panel_goes_on_in_the_window_of_the_panel() {
+    let show = |h: &mut SimpleHost, name: &str| {
+        h.set_layout(EditorLayout {
+            panels: [(name.into(), SidebarSide::Right)].into(),
+            ..EditorLayout::default()
+        });
+        let mut panel = panel();
+        panel.plugin = name.into();
+        h.set_docks(vec![panel]);
+    };
+    let mut rt = runtime_at(connected(1), SIZE, |h| show(h, "timer"));
+    rt.click("dock-0-detach");
+    wait(&mut rt, 0.4);
+    for name in ["live_timer", "timer"] {
+        show(rt.state.host_as_mut().unwrap(), name);
+        wait(&mut rt, 0.4);
+        assert!(find(&rt, "dock-0-sidebar").is_none(), "{name} shows once");
+        rt.with_window("zeile-panel-0", |w| {
+            wait(w, 0.4);
+            assert!(find(w, &format!("{name}:go")).is_some());
+            let marked = find(w, "live-byline-live_timer").is_some();
+            assert_eq!(marked, name == "live_timer");
+        })
+        .expect("the window stays");
+    }
+}
+
+#[test]
 fn zen_mode_keeps_the_line_free_too() {
     let mut rt = long_runtime(connected(1), SIZE);
     rt.state
@@ -1311,7 +1346,7 @@ fn zen_mode_keeps_the_line_free_too() {
 
 #[test]
 fn the_bar_leaves_a_focused_text_field_free() {
-    // In a narrow window the bar reaches over the sidebar.
+    // In a narrow window the sidebar opens over the code, and the bar reaches over both.
     let size = (520.0, 700.0);
     let mut search = UiNode::new("search", NodeKind::TextInput).with_action(Action::new("find"));
     search.text = "Search".into();
@@ -1331,7 +1366,10 @@ fn the_bar_leaves_a_focused_text_field_free() {
             nodes,
             ..UiDocument::default()
         };
-        let mut rt = runtime_at(connected(1), size, |h| h.set_sidebar(vec![p]));
+        let mut rt = runtime_at(connected(1), size, |h| {
+            h.request_panel(&p.plugin);
+            h.set_sidebar(vec![p]);
+        });
         let over = |rt: &Runtime<UiState>, key: &str| {
             let bar = el(rt, "live-bar").rect;
             let field = el(rt, key).rect;
@@ -1637,6 +1675,7 @@ fn stop_names_its_session_and_shows_only_for_agents_of_this_window() {
 fn news(text: &str) -> LiveNews {
     LiveNews {
         id: 3,
+        thread: "t1".into(),
         client: "Claude".into(),
         text: text.into(),
         modules: vec!["live_gone".into(), "live_timer".into()],
@@ -1684,9 +1723,18 @@ fn after_a_failure_the_wish_can_be_sent_again_as_it_was() {
     wait(&mut rt, 0.3);
     type_text(&mut rt, "A timer");
     press(&mut rt, Key::Enter);
+    open_ask(&mut rt);
+    wait(&mut rt, 0.3);
+    type_text(&mut rt, "=1+1");
+    press(&mut rt, Key::Enter);
+    for _ in 0..4 {
+        press(&mut rt, Key::Backspace);
+    }
+    press(&mut rt, Key::Escape);
     change_live(&mut rt, |l| {
         l.news = Some(LiveNews {
             failed: true,
+            wish: "A timer\n\nThis is about the node `go`.".into(),
             ..news("Out of credit")
         });
     });
@@ -1697,7 +1745,461 @@ fn after_a_failure_the_wish_can_be_sent_again_as_it_was() {
     );
     click(&mut rt, "live-news-ask");
     wait(&mut rt, 0.4);
+    assert_eq!(field(&rt), "A timer\n\nThis is about the node `go`.");
+}
+
+#[test]
+fn a_reply_goes_to_who_the_card_is_from() {
+    let mut rt = runtime(LiveUi {
+        news: Some(LiveNews {
+            asks: true,
+            ..news("Which side?")
+        }),
+        ask_to: Some("Codex".into()),
+        ask_refusal: Some("Codex is busy".into()),
+        ..connected(1)
+    });
+    let reply = |text: &str| LiveCmd::Answer {
+        thread: "t1".into(),
+        text: text.into(),
+    };
+    click(&mut rt, "live-news-ask");
+    wait(&mut rt, 0.4);
+    let label = el(&rt, "live-ask-field").label.unwrap_or_default();
+    assert_eq!(label, "Reply to Claude");
+    assert!(
+        find(&rt, "live-ask-nobody").is_none(),
+        "Codex is not meant here"
+    );
+    type_text(&mut rt, "Left");
+    press(&mut rt, Key::Escape);
+    wait(&mut rt, 0.3);
+    // What was begun for one agent stays for that one, also when it had no room.
+    for _ in 0..2 {
+        open_ask(&mut rt);
+        wait(&mut rt, 0.4);
+        assert_eq!(el(&rt, "live-ask-hint").text.as_deref(), Some("to Claude"));
+        press(&mut rt, Key::Enter);
+        change_live(&mut rt, |l| l.refused_asks += 1);
+        wait(&mut rt, 0.4);
+    }
+    assert_eq!(live_commands(&rt), [reply("Left"), reply("Left")]);
+    // Once it is gone, the field says who gets it instead.
+    change_live(&mut rt, |l| {
+        l.ask_refusal = None;
+    });
+    open_ask(&mut rt);
+    wait(&mut rt, 0.4);
+    press(&mut rt, Key::Enter);
+    change_live(&mut rt, |l| {
+        l.refused_asks += 1;
+        l.news = None;
+    });
+    wait(&mut rt, 0.4);
+    open_ask(&mut rt);
+    wait(&mut rt, 0.4);
+    assert_eq!(el(&rt, "live-ask-hint").text.as_deref(), Some("to Codex"));
+    press(&mut rt, Key::Enter);
+    assert_eq!(
+        live_commands(&rt).last(),
+        Some(&LiveCmd::Ask("Left".into()))
+    );
+}
+
+#[test]
+fn f6_reaches_an_answer_over_every_full_view() {
+    let full: [fn(&mut SimpleHost); 3] = [
+        |h| h.set_agent_studio(Some(AgentStudioView::default())),
+        |h| h.set_git_workbench(Some(Default::default())),
+        |h| h.set_settings_view(Some(Default::default())),
+    ];
+    for open in full {
+        for bar in [false, true] {
+            let live = LiveUi {
+                news: Some(news("A timer is there.")),
+                ..if bar { connected(1) } else { LiveUi::default() }
+            };
+            let mut rt = runtime_at(live, SIZE, open);
+            let mut seen = Vec::new();
+            for _ in 0..=usize::from(bar) {
+                press(&mut rt, Key::Function(6));
+                wait(&mut rt, 0.1);
+                seen.push(focused(&rt).unwrap_or_default());
+            }
+            assert_eq!(
+                seen.last().map(String::as_str),
+                Some("live-news-ask"),
+                "{seen:?}"
+            );
+            press(&mut rt, Key::Function(6));
+            wait(&mut rt, 0.1);
+            assert_eq!(focused(&rt), None);
+        }
+    }
+}
+
+#[test]
+fn down_keeps_a_wish_that_was_changed_after_up() {
+    let mut rt = runtime(connected(1));
+    asked(&mut rt, "A timer", 0);
+    open_ask(&mut rt);
+    wait(&mut rt, 0.2);
+    press(&mut rt, Key::Up);
+    type_text(&mut rt, "!");
+    press(&mut rt, Key::Down);
+    assert_eq!(field(&rt), "A timer!");
+}
+
+#[test]
+fn stop_is_there_for_an_agent_while_someone_else_did_something() {
+    let mut live = connected(1);
+    live.clients.push(LiveClientView {
+        session: "s2".into(),
+        name: "Codex".into(),
+        activity: "is working on “A timer”".into(),
+        working: true,
+        can_stop: true,
+    });
+    let mut rt = runtime(live);
+    // The words of the button say who, because the bar names the other one.
+    let stop = el(&rt, "live-bar-stop");
+    assert_eq!(stop.label.as_deref(), Some("Stop Codex"));
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Stop Codex"))
+    );
+    click(&mut rt, "live-bar-stop");
+    let stop = LiveCmd::Stop {
+        session: "s2".into(),
+    };
+    assert_eq!(live_commands(&rt), [stop]);
+}
+
+#[test]
+fn while_paused_an_agent_can_be_stopped_and_a_wish_waits_for_resume() {
+    let mut live = connected(2);
+    live.clients[0].can_stop = true;
+    live.paused = true;
+    for width in [360.0, 420.0, 900.0, 1440.0] {
+        let rt = runtime_at(live.clone(), (width, 700.0), |_| {});
+        let bar = el(&rt, "live-bar").rect;
+        let mut free = bar[0];
+        for key in [
+            "live-bar-activity",
+            "live-bar-stop",
+            "live-bar-changes",
+            "live-bar-end",
+        ] {
+            let [x, _, w, _] = el(&rt, key).rect;
+            assert!(x >= free && w > 20.0, "{key} at {width}");
+            free = x + w;
+        }
+        assert!(free <= bar[0] + bar[2] + 0.5, "at {width}");
+    }
+    let mut rt = runtime(live);
+    open_ask(&mut rt);
+    wait(&mut rt, 0.3);
+    assert!(find(&rt, "live-ask-paused").is_some());
+    type_text(&mut rt, "A timer");
+    press(&mut rt, Key::Enter);
+    assert_eq!(live_commands(&rt), [LiveCmd::Resume]);
+    wait(&mut rt, 0.3);
     assert_eq!(field(&rt), "A timer");
+    assert!(find(&rt, "live-ask-paused").is_none());
+    press(&mut rt, Key::Enter);
+    assert_eq!(asks(&rt), [LiveCmd::Ask("A timer".into())]);
+}
+
+/// F6, then Tab until `key` has focus.
+fn tab_to(rt: &mut Runtime<UiState>, key: &str) {
+    press(rt, Key::Function(6));
+    wait(rt, 0.1);
+    for _ in 0..8 {
+        if focused(rt).as_deref() == Some(key) {
+            return;
+        }
+        press(rt, Key::Tab);
+        wait(rt, 0.1);
+    }
+    panic!("{key} has focus: {:?}", focused(rt));
+}
+
+#[test]
+fn a_button_that_goes_never_hands_its_focus_to_another() {
+    let mut rt = runtime(connected(1));
+    tab_to(&mut rt, "live-bar-pause");
+    for paused in [true, false] {
+        press(&mut rt, Key::Enter);
+        change_live(&mut rt, |l| l.paused = paused);
+        wait(&mut rt, 0.3);
+        assert_eq!(focused(&rt).as_deref(), Some("live-bar-pause"));
+    }
+    assert_eq!(live_commands(&rt), [LiveCmd::Pause, LiveCmd::Resume]);
+    for key in ["live-bar-undo", "live-bar-keep"] {
+        let mut rt = runtime(connected(1));
+        tab_to(&mut rt, key);
+        press(&mut rt, Key::Enter);
+        change_live(&mut rt, |l| l.changes.clear());
+        wait(&mut rt, 0.3);
+        assert_eq!(focused(&rt), None, "{key}");
+        type_text(&mut rt, "ix");
+        assert_eq!(text(&rt), "xone\ntwo\nthree\n");
+    }
+}
+
+#[test]
+fn the_buttons_stay_put_while_the_pointer_is_on_the_bar() {
+    for size in [(1440.0, 900.0), (900.0, 700.0), (420.0, 800.0)] {
+        let mut rt = runtime_at(connected(3), size, |_| {});
+        let place = |rt: &Runtime<UiState>, key: &str| {
+            let [x, y, w, h] = el(rt, key).rect;
+            (x + w * 0.5, y + h * 0.5)
+        };
+        let (x, y) = place(&rt, "live-bar-undo");
+        let end = el(&rt, "live-bar-end").rect;
+        for left in [2, 1, 0] {
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(DT);
+            change_live(&mut rt, |l| {
+                l.changes.truncate(left);
+                l.clients[0].activity = "removed the latest of its changes".into();
+            });
+            wait(&mut rt, 0.3);
+            assert_eq!(el(&rt, "live-bar-end").rect, end, "{size:?}, {left} left");
+        }
+        for _ in 0..2 {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            wait(&mut rt, 0.3);
+        }
+        let undone = [(); 3].map(|()| LiveCmd::Undo { to: None });
+        assert_eq!(live_commands(&rt), undone, "{size:?}");
+        // The next change belongs to whoever waits for it, not to the pointer left behind.
+        change_live(&mut rt, |l| l.changes = connected(1).changes);
+        press(&mut rt, Key::Text("i".into()));
+        wait(&mut rt, 0.1);
+        assert!(find(&rt, "live-bar-undo").is_some());
+        change_live(&mut rt, |l| l.changes.clear());
+        rt.pointer_move(5.0, 5.0);
+        wait(&mut rt, 0.3);
+        assert!(find(&rt, "live-bar-undo").is_none());
+    }
+}
+
+#[test]
+fn typing_puts_a_question_aside_and_reaches_the_document() {
+    let ask = CapabilityAsk {
+        ready: true,
+        can_wait: true,
+        ..CapabilityAsk::default()
+    };
+    let open = |rt: &mut Runtime<UiState>, ask: &CapabilityAsk| {
+        rt.state
+            .host_as_mut::<SimpleHost>()
+            .unwrap()
+            .set_capability_prompt(Some(permission(ask.clone())));
+        wait(rt, 0.3);
+        assert!(find(rt, "capability-title").is_some());
+    };
+    let mut rt = runtime(connected(1));
+    press(&mut rt, Key::Text("i".into()));
+    open(&mut rt, &ask);
+    type_text(&mut rt, "one more");
+    assert!(text(&rt).starts_with("one more"), "{}", text(&rt));
+    wait(&mut rt, 0.3);
+    assert!(find(&rt, "capability-title").is_none());
+    // The bar asks instead, and F6 gets there.
+    assert_eq!(el(&rt, "live-bar-review").role, "button");
+    tab_to(&mut rt, "live-bar-review");
+    press(&mut rt, Key::Enter);
+    assert_eq!(live_commands(&rt), [LiveCmd::PutAside, LiveCmd::Review]);
+    // Keys that could be an answer do not put it aside.
+    open(&mut rt, &ask);
+    for key in [Key::Tab, Key::Enter, Key::Escape, Key::Down] {
+        press(&mut rt, key);
+    }
+    assert_eq!(live_commands(&rt).len(), 2);
+    // Nor does anything where the person asked for the question.
+    open(&mut rt, &CapabilityAsk::default());
+    press(&mut rt, Key::Text("x".into()));
+    assert_eq!(live_commands(&rt).len(), 2);
+}
+
+#[test]
+fn a_question_in_the_bar_fits_every_width() {
+    for (w, h) in [(1440.0, 900.0), (900.0, 700.0), (420.0, 800.0)] {
+        let live = LiveUi {
+            permission: Some(LivePermission {
+                client: "Claude Code".into(),
+            }),
+            ..connected(2)
+        };
+        let rt = runtime_at(live, (w, h), |_| {});
+        let bar = el(&rt, "live-bar").rect;
+        let chip = el(&rt, "live-bar-review");
+        assert!(chip.rect[0] > bar[0] && chip.rect[0] + chip.rect[2] < bar[0] + bar[2]);
+        assert!(bar[0] >= 0.0 && bar[0] + bar[2] <= w);
+        assert!(
+            chip.label
+                .unwrap()
+                .starts_with("Claude Code needs your permission")
+        );
+    }
+}
+
+#[test]
+fn a_card_whose_change_waits_offers_the_question() {
+    let wants = "Claude wants its timer panel to change your text";
+    let mut rt = runtime(LiveUi {
+        news: Some(LiveNews {
+            needs: Some(wants.into()),
+            asks: true,
+            ..news("Should I keep waiting for your allow?")
+        }),
+        ..connected(1)
+    });
+    let shown = el(&rt, "live-news-text").text;
+    assert_eq!(shown.as_deref(), Some(wants));
+    let label = el(&rt, "live-news").label.unwrap();
+    assert_eq!(label, "Claude needs your permission");
+    assert!(find(&rt, "live-news-ask").is_none());
+    click(&mut rt, "live-news-review");
+    assert_eq!(live_commands(&rt), [LiveCmd::Review]);
+    change_live(&mut rt, |l| l.news.as_mut().unwrap().needs = None);
+    wait(&mut rt, 0.2);
+    assert!(find(&rt, "live-news-ask").is_some());
+}
+
+#[test]
+fn a_click_beside_the_words_leaves_the_field_open() {
+    let mut rt = runtime(LiveUi {
+        ask_to: Some("Claude Code".into()),
+        ..connected(1)
+    });
+    open_ask(&mut rt);
+    wait(&mut rt, 0.3);
+    type_text(&mut rt, "bigger");
+    wait(&mut rt, 0.1);
+    let shown = el(&rt, "live-ask-hint");
+    assert_eq!(shown.text.as_deref(), Some("to Claude Code"));
+    click(&mut rt, "live-ask-hint");
+    let [x, y, ..] = el(&rt, "live-ask").rect;
+    rt.pointer_move(x + 4.0, y + 4.0);
+    rt.pointer_down(x + 4.0, y + 4.0);
+    rt.pointer_up(x + 4.0, y + 4.0);
+    wait(&mut rt, 0.3);
+    type_text(&mut rt, " digits");
+    assert_eq!(field(&rt), "bigger digits");
+}
+
+#[test]
+fn a_long_wish_grows_the_field_and_keeps_its_place() {
+    let long = "A focus timer with start and reset buttons on the right, which rings \
+                when it ends and counts how many times I did that today and this week";
+    for size in [(1440.0, 900.0), (420.0, 800.0)] {
+        let mut rt = runtime_at(connected(1), size, |_| {});
+        open_ask(&mut rt);
+        type_text(&mut rt, "first");
+        press(&mut rt, Key::Enter);
+        open_ask(&mut rt);
+        wait(&mut rt, 0.4);
+        let [_, top, _, one] = el(&rt, "live-ask-field").rect;
+        type_text(&mut rt, long);
+        wait(&mut rt, 0.4);
+        let grown = el(&rt, "live-ask-field").rect;
+        assert!(grown[3] > one * 1.8, "{size:?}: {grown:?} after {one}");
+        assert!((grown[1] - top).abs() < 1.0, "it stays where it was");
+        let card = el(&rt, "live-ask").rect;
+        let bar = el(&rt, "live-bar").rect;
+        assert!(grown[1] + grown[3] <= card[1] + card[3]);
+        assert!(
+            card[1] + card[3] <= bar[1],
+            "{size:?}: {card:?} over {bar:?}"
+        );
+
+        // Up goes through the lines first, then to the wishes before.
+        press(&mut rt, Key::Up);
+        assert_eq!(field(&rt), long);
+        for _ in 0..8 {
+            press(&mut rt, Key::Up);
+        }
+        assert_eq!(field(&rt), "first");
+        press(&mut rt, Key::Down);
+        assert_eq!(field(&rt), long);
+
+        let shift = Mods {
+            shift: true,
+            ..NO_MODS
+        };
+        chord(&mut rt, Key::Enter, shift);
+        assert_eq!(field(&rt), format!("{long}\n"));
+        // However much it is, it does not cover the bar.
+        type_text(&mut rt, &" and more of it".repeat(20));
+        wait(&mut rt, 0.4);
+        let card = el(&rt, "live-ask").rect;
+        assert!(
+            card[1] + card[3] <= bar[1],
+            "{size:?}: {card:?} over {bar:?}"
+        );
+        press(&mut rt, Key::Enter);
+        assert!(matches!(live_commands(&rt).last(), Some(LiveCmd::Ask(w)) if w.len() > 400));
+    }
+}
+
+#[test]
+fn a_question_stands_over_the_field_that_answers_it() {
+    let question = "The timer is in the sidebar. Should it ring when it ends?";
+    for size in [SIZE, (420.0, 800.0)] {
+        let mut rt = runtime_at(
+            LiveUi {
+                news: Some(LiveNews {
+                    asks: true,
+                    ..news(question)
+                }),
+                ..connected(1)
+            },
+            size,
+            |_| {},
+        );
+        click(&mut rt, "live-news-ask");
+        wait(&mut rt, 0.4);
+        let shown = el(&rt, "live-ask-question");
+        assert_eq!(shown.text.as_deref(), Some(question));
+        let input = el(&rt, "live-ask-field").rect;
+        assert!(shown.rect[1] + shown.rect[3] <= input[1] + 0.5);
+        assert!(idea(&rt, 0).is_none(), "ideas answer nothing");
+        let card = el(&rt, "live-ask").rect;
+        assert!(shown.rect[1] >= card[1] && card[1] + card[3] <= el(&rt, "live-bar").rect[1]);
+        type_text(&mut rt, "Yes");
+        press(&mut rt, Key::Enter);
+        wait(&mut rt, 0.2);
+        change_live(&mut rt, |l| l.news = None);
+        open_ask(&mut rt);
+        wait(&mut rt, 0.2);
+        assert!(find(&rt, "live-ask-question").is_none());
+    }
+}
+
+#[test]
+fn a_wish_that_stop_dropped_can_be_asked_again() {
+    let mut rt = runtime(LiveUi {
+        news: Some(LiveNews {
+            stopped: true,
+            wish: "Bigger".into(),
+            ..news("It did not get to “Bigger”.")
+        }),
+        ..connected(1)
+    });
+    assert_eq!(
+        el(&rt, "live-news").label.as_deref(),
+        Some("Claude stopped")
+    );
+    click(&mut rt, "live-news-ask");
+    wait(&mut rt, 0.3);
+    assert_eq!(field(&rt), "Bigger");
 }
 
 #[test]

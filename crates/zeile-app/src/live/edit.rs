@@ -3,23 +3,27 @@
 //! Saving the tab sends its text the way an agent's change goes: the worker compiles, tests
 //! and starts it, and a version that fails changes nothing. The tab always knows which
 //! version its text was written against. While it has no unsaved edits it follows the
-//! module, and with unsaved edits nothing replaces its text but the person.
+//! module, and with unsaved edits nothing replaces its text but the person. What waits for
+//! their permission is unsaved too: a no would leave the tab as the only place that has it.
 
 use zeile_core::{
     BufferId, BufferKind, ByteOffset, ChangeSet, Edit as TextEdit, KeyInput, LanguageId,
     LogicalKey, Revision, Severity,
 };
-use zeile_plugin_host::PluginVersion;
 use zeile_plugin_host::authoring::{AuthoringMessage, AuthoringReport, MessageKind};
-use zeile_protocol::live::{LiveDiagnostic, LiveError, LiveErrorCode, live_plugin_name};
-use zeile_ui_rune::{ConflictBanner, LiveChangeState};
+use zeile_plugin_host::{LoadedPlugin, PluginVersion};
+use zeile_protocol::live::{
+    LiveDiagnostic, LiveError, LiveErrorCode, MAX_LIVE_SOURCE_BYTES, live_plugin_name,
+};
+use zeile_ui_rune::ConflictBanner;
 
-use super::Change;
 use super::work::bare;
 use crate::controller::Controller;
 
 /// A tab with the source of a live module.
 pub(super) struct Tab {
+    /// Tells the tab from another one that got its buffer id later.
+    key: u64,
     module: String,
     /// Tells the module from a later one with the same name.
     plugin: PluginVersion,
@@ -30,6 +34,8 @@ pub(super) struct Tab {
     mine: bool,
     /// The text on its way to the worker.
     saving: Option<Revision>,
+    /// The generation that waits for the person's permission, and the text it has.
+    waits: Option<(u64, Revision)>,
     /// The latest save failed, and whether a test did. The text is checked as it changes
     /// until one works.
     broken: Option<bool>,
@@ -44,6 +50,7 @@ pub(super) struct Tab {
 /// A version of the person on its way in.
 pub(super) struct Edit {
     pub(super) tab: BufferId,
+    key: u64,
     revision: Revision,
     pub(super) source: String,
 }
@@ -59,7 +66,8 @@ fn spoken(module: &str) -> String {
 
 impl Controller {
     /// Opens the source of live module `name`, or of the one that changed last, and gives
-    /// it the keyboard. Returns whether it did.
+    /// it the keyboard. For a plugin the person kept, and no live change of, that is its
+    /// file. Returns whether it did.
     pub(crate) fn edit_live(&mut self, name: Option<&str>) -> bool {
         let found = match name {
             Some(name) => live_plugin_name(name).filter(|name| self.is_live(name)),
@@ -68,6 +76,15 @@ impl Controller {
                 changed.into_iter().find(|m| self.is_live(m)).cloned()
             }
         };
+        let kept = name.filter(|_| found.is_none());
+        let kept = kept.and_then(|name| self.plugins.kept_behind(name));
+        if let Some(path) = kept.and_then(|p| p.source_path.clone()) {
+            let opened = self.open_path(&path);
+            if let Err(message) = &opened {
+                self.status(Severity::Error, message.clone());
+            }
+            return opened.is_ok();
+        }
         let Some(module) = found else {
             let text = match name {
                 Some(name) => format!("There is no live module named {name}"),
@@ -102,86 +119,154 @@ impl Controller {
             doc.set_host_saves(true);
         }
         let mine = self.head_is_yours(&module);
+        let key = self.live.id();
         self.live.tabs.insert(
             id,
             Tab {
+                key,
                 module,
                 plugin,
                 base,
                 from,
                 mine,
                 saving: None,
+                waits: None,
                 broken: None,
                 told: base,
                 told_by: None,
                 undone: false,
             },
         );
+        self.note_waiting(id);
         self.bump();
         true
     }
 
-    /// The change that led to the newest version of `module`.
-    fn newest_change(&self, module: &str) -> Option<&Change> {
-        let mut changes = self.live.changes.iter().rev();
-        changes.find(|c| c.module == module && !matches!(c.state, LiveChangeState::RolledBack(_)))
-    }
-
-    /// Whether the person wrote the newest version of `module`.
+    /// Whether the person wrote the newest version of `module`, running or waiting.
     pub(super) fn head_is_yours(&self, module: &str) -> bool {
-        self.newest_change(module).is_some_and(|c| c.yours)
+        let plugin = self.plugins.plugin(module);
+        plugin.is_some_and(LoadedPlugin::person_wrote_head)
     }
 
-    /// The generation the text of tab `id` was written against.
-    pub(super) fn live_tab_base(&self, id: BufferId) -> Option<u64> {
-        self.live.tabs.get(&id).map(|tab| tab.base)
+    /// Modules whose code only the person has written and only this window has, as people
+    /// call them. A tab that is open says itself that its text still waits.
+    pub(crate) fn unkept_code(&self) -> Vec<String> {
+        let edited = |name: &str| self.live.tabs.values().any(|tab| tab.module == name);
+        let modules = self.plugins.live_modules().into_iter();
+        modules
+            .filter_map(|module| self.plugins.plugin(&module.name))
+            .filter(|p| p.person_wrote_running() || (p.person_wrote_head() && !edited(&p.name)))
+            .map(|p| spoken(&p.name))
+            .collect()
+    }
+
+    /// The tab `edit` was sent from, unless it closed or became something else.
+    fn sent_from(&self, edit: &Edit) -> Option<&Tab> {
+        let attached = self.text_doc(edit.tab)?.host_saves();
+        let tab = self.live.tabs.get(&edit.tab)?;
+        (attached && tab.key == edit.key).then_some(tab)
+    }
+
+    /// The generation the text of `edit` was written against.
+    pub(super) fn live_edit_base(&self, edit: &Edit) -> Option<u64> {
+        self.sent_from(edit).map(|tab| tab.base)
     }
 
     // ----- following the module --------------------------------------------------------
 
     /// Brings every tab up to date with its module.
     pub(super) fn follow_live_modules(&mut self) {
-        if self.live.tabs.is_empty() {
-            return;
+        if !self.live.tabs.is_empty() {
+            // A version that went back on its own must not take the person's text along.
+            self.show_rollbacks();
+            self.follow_live_tabs();
         }
-        // A version of the person that went back on its own must not take their text along.
-        self.show_rollbacks();
-        let ids: Vec<BufferId> = self.live.tabs.keys().copied().collect();
-        for id in ids {
-            if self.text_doc(id).is_none_or(|doc| !doc.host_saves()) {
-                // Closed, or saved under a path of the person's own.
-                self.live.tabs.remove(&id);
-            } else {
-                self.follow_live_module(id);
-            }
+    }
+
+    /// The same when the rollbacks were just shown. Runs in every poll, so it only looks
+    /// while there is no news.
+    pub(super) fn follow_live_tabs(&mut self) {
+        let tabs = self.live.tabs.iter();
+        let behind: Vec<BufferId> = tabs
+            .filter(|(id, tab)| !self.is_up_to_date(**id, tab))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in behind {
+            self.follow_live_module(id);
         }
+    }
+
+    /// The module of `tab`, while it is the one the tab was opened for.
+    fn module_of(&self, tab: &Tab) -> Option<&LoadedPlugin> {
+        self.plugins
+            .plugin(&tab.module)
+            .filter(|p| p.live().is_some() && p.version().is_of_same_plugin(tab.plugin))
+    }
+
+    fn is_up_to_date(&self, id: BufferId, tab: &Tab) -> bool {
+        let attached = self.text_doc(id).is_some_and(|doc| doc.host_saves());
+        let Some(plugin) = self.module_of(tab).filter(|_| attached) else {
+            return false;
+        };
+        // When it is down there is nothing to follow. A fix is written against the version
+        // that failed.
+        plugin.live_head().is_none_or(|head| {
+            let waiting = plugin.has_pending_reload().then_some(head);
+            let answered = tab.waits.is_some_and(|(number, _)| Some(number) != waiting);
+            !answered && (head == tab.base || head == tab.told)
+        })
     }
 
     fn follow_live_module(&mut self, id: BufferId) {
         let Some(tab) = self.live.tabs.get(&id) else {
             return;
         };
-        let module = tab.module.clone();
-        let same = |p: &zeile_plugin_host::LoadedPlugin| p.version().is_of_same_plugin(tab.plugin);
-        if !self.is_live(&module) || !self.plugins.plugin(&module).is_some_and(same) {
+        let Some(doc) = self.text_doc(id).filter(|doc| doc.host_saves()) else {
+            // Closed, or saved under a path of the person's own.
+            self.live.tabs.remove(&id);
+            self.forget_conflict(id);
+            return;
+        };
+        let Some(plugin) = self.module_of(tab) else {
             self.leave_live_tab(id);
             return;
+        };
+        let Some((head, source)) = self.plugins.live_source(&tab.module) else {
+            return;
+        };
+        let (module, source) = (tab.module.clone(), source.to_owned());
+        let running = plugin.generation;
+        let revision = doc.revision();
+        let same_text = doc.text().len_bytes() == source.len() && doc.text().to_string() == source;
+        let mine = plugin.person_wrote_head();
+        let waiting = plugin.has_pending_reload().then_some(head);
+        let answered = tab.waits.filter(|(number, _)| Some(*number) != waiting);
+        if let Some((number, sent)) = answered {
+            if let Some(tab) = self.live.tabs.get_mut(&id) {
+                tab.waits = None;
+            }
+            if number == running {
+                // The person said yes, and it started.
+                self.mark_live_tab(id, sent);
+            } else if head < number {
+                // They said no or took it back, so their text goes on from what runs.
+                self.set_tab_base(id, head, &source, mine);
+                if same_text {
+                    self.mark_live_tab(id, revision);
+                }
+                self.forget_conflict(id);
+                self.bump();
+                return;
+            }
         }
-        let Some((head, source)) = self.plugins.live_source(&module) else {
-            // It is down. A fix is written against the version that failed.
+        let modified = self.ws.is_buffer_modified(id);
+        let Some(tab) = self.live.tabs.get(&id) else {
             return;
         };
         if head == tab.base || head == tab.told {
             return;
         }
-        let Some(doc) = self.text_doc(id) else {
-            return;
-        };
-        let (modified, revision) = (doc.is_modified(), doc.revision());
-        let same_text = doc.text().to_string() == source;
-        let moved = source != tab.from;
-        let source = source.to_owned();
-        if modified && moved && !same_text {
+        if modified && source != tab.from && !same_text {
             let by = self.last_author(&module).filter(|_| !tab.undone);
             let name = spoken(&module);
             let what = match &by {
@@ -195,26 +280,50 @@ impl Controller {
             self.status(Severity::Info, text);
             return;
         }
-        let mine = self.head_is_yours(&module);
-        if let Some(tab) = self.live.tabs.get_mut(&id) {
-            (tab.base, tab.told, tab.mine, tab.undone) = (head, head, mine, false);
-            tab.from.clone_from(&source);
-        }
+        self.set_tab_base(id, head, &source, mine);
         if same_text {
-            if let Some(BufferKind::Text(doc)) = self.ws.buffer_mut(id) {
-                doc.mark_saved(revision);
-            }
+            self.mark_live_tab(id, revision);
         } else if !modified {
             self.replace_tab_text(id, &source);
         }
+        self.note_waiting(id);
         self.forget_conflict(id);
         self.bump();
     }
 
+    /// The text of tab `id` goes on from generation `head`.
+    fn set_tab_base(&mut self, id: BufferId, head: u64, source: &str, mine: bool) {
+        if let Some(tab) = self.live.tabs.get_mut(&id) {
+            (tab.base, tab.told, tab.mine, tab.undone) = (head, head, mine, false);
+            source.clone_into(&mut tab.from);
+        }
+    }
+
+    fn mark_live_tab(&mut self, id: BufferId, revision: Revision) {
+        if let Some(BufferKind::Text(doc)) = self.ws.buffer_mut(id) {
+            doc.mark_saved(revision);
+        }
+    }
+
+    /// Counts the text of tab `id`, which is the newest version, as unsaved while it waits
+    /// for permission and the person wrote it.
+    fn note_waiting(&mut self, id: BufferId) {
+        let Some(tab) = self.live.tabs.get_mut(&id) else {
+            return;
+        };
+        let plugin = self.plugins.plugin(&tab.module);
+        let waits = plugin.is_some_and(|p| p.has_pending_reload() && p.person_wrote_head());
+        if let Some(BufferKind::Text(doc)) = self.ws.buffer_mut(id).filter(|_| waits) {
+            tab.waits = Some((tab.base, doc.revision()));
+            doc.mark_unsaved();
+        }
+    }
+
     /// Who made the newest version of `module`, unless it was the person.
     fn last_author(&self, module: &str) -> Option<String> {
-        let change = self.newest_change(module)?;
-        (!change.yours && !change.client.is_empty()).then(|| change.client.clone())
+        let plugin = self.plugins.plugin(module)?;
+        let live = plugin.live().filter(|_| !plugin.person_wrote_head())?;
+        Some(self.live.sessions.client(&live.session)).filter(|client| !client.is_empty())
     }
 
     /// Replaces the lines that differ, so the caret and the view stay where they are.
@@ -258,20 +367,22 @@ impl Controller {
         let theirs = tab.mine || doc.is_modified();
         if theirs {
             doc.mark_unsaved();
-            self.status(
-                Severity::Info,
-                format!(
-                    "{} is gone. Your code stays in its tab: save it with :w PATH.",
-                    spoken(&tab.module)
-                ),
-            );
+            let now = if self.is_kept_alone(name) {
+                format!("The {} you kept is back", spoken(&tab.module))
+            } else {
+                format!("{} is gone", spoken(&tab.module))
+            };
+            let text = format!("{now}. Your code stays in its tab: save it with :w PATH.");
+            self.status(Severity::Info, text);
         }
         self.forget_conflict(id);
         self.bump();
     }
 
+    /// Takes the question which version of a live module is meant away.
     fn forget_conflict(&mut self, id: BufferId) {
-        self.conflict.take_if(|(of, _)| *of == id);
+        self.conflict
+            .take_if(|(of, banner)| *of == id && banner.live.is_some());
     }
 
     /// A change of `module` was taken back, and its tab goes along.
@@ -281,45 +392,50 @@ impl Controller {
         }
     }
 
-    /// The version the person wrote does not run: it failed or was not allowed. Their text
-    /// stays as unsaved edits on what runs now.
-    pub(super) fn live_edit_refused(&mut self, module: &str, generation: Option<u64>) {
+    /// The version the person wrote failed and does not run. Their text stays as unsaved
+    /// edits on what runs now.
+    pub(super) fn live_edit_refused(&mut self, module: &str, failed: u64) {
         let head = self.plugins.live_source(module);
         let head = head.map(|(head, source)| (head, source.to_owned()));
-        let mut unsaved = Vec::new();
-        for (id, tab) in &mut self.live.tabs {
-            if tab.module != module || !tab.mine || generation.is_some_and(|g| g != tab.base) {
-                continue;
-            }
+        let of = self.live.tabs.iter();
+        let refused = of.filter(|(_, t)| t.module == module && t.mine && t.base == failed);
+        for id in refused.map(|(id, _)| *id).collect::<Vec<_>>() {
             if let Some((head, source)) = &head {
-                (tab.base, tab.told) = (*head, *head);
-                tab.from.clone_from(source);
-                tab.mine = false;
+                self.set_tab_base(id, *head, source, false);
             }
-            unsaved.push(*id);
-        }
-        for id in unsaved {
+            if let Some(tab) = self.live.tabs.get_mut(&id) {
+                tab.waits = None;
+            }
             if let Some(BufferKind::Text(doc)) = self.ws.buffer_mut(id) {
                 doc.mark_unsaved();
             }
         }
     }
 
-    /// `module` lives on as the plugin in `path`, and its tab with it.
-    pub(super) fn live_tab_kept(&mut self, module: &str, path: &std::path::Path) {
+    /// `module` lives on as the plugin in `path`, and its tab with it. When the text was
+    /// written against an earlier version, the file counts as changed since. Returns
+    /// whether the tab has unsaved edits.
+    pub(super) fn live_tab_kept(&mut self, module: &str, path: &std::path::Path) -> bool {
         self.follow_live_modules();
-        let head = self.plugins.live_source(module).map(|(head, _)| head);
+        let mut unsaved = false;
         let of = self.live.tabs.iter();
-        let tabs = of.filter(|(_, tab)| tab.module == module && Some(tab.base) == head);
-        for id in tabs.map(|(id, _)| *id).collect::<Vec<_>>() {
-            let Some(BufferKind::Text(doc)) = self.ws.buffer_mut(id) else {
+        let kept = of.filter(|(_, tab)| tab.module == module);
+        for id in kept.map(|(id, _)| *id).collect::<Vec<_>>() {
+            let Some((BufferKind::Text(doc), tab)) =
+                self.ws.buffer_mut(id).zip(self.live.tabs.get(&id))
+            else {
                 continue;
             };
-            if doc.continue_in_file(path).is_ok() {
-                self.live.tabs.remove(&id);
-                self.forget_conflict(id);
+            if doc.continue_in_file(path, &tab.from).is_err() {
+                continue;
             }
+            unsaved |= doc.is_modified();
+            let disk = doc.check_disk_conflict();
+            self.live.tabs.remove(&id);
+            self.forget_conflict(id);
+            self.disk_changed(id, path, disk);
         }
+        unsaved
     }
 
     // ----- saving ----------------------------------------------------------------------
@@ -360,7 +476,7 @@ impl Controller {
         let Some((tab, doc)) = self.live.tabs.get(&id).zip(self.text_doc(id)) else {
             return;
         };
-        let (module, revision) = (tab.module.clone(), doc.revision());
+        let (module, key, revision) = (tab.module.clone(), tab.key, doc.revision());
         let name = spoken(&module);
         if self.live.paused {
             let text = format!("Live changes are paused. Resume them to save {name}.");
@@ -370,7 +486,8 @@ impl Controller {
         if tab.saving == Some(revision) {
             return;
         }
-        if !doc.is_modified() {
+        let asked = tab.waits.is_some_and(|(_, sent)| sent == revision);
+        if asked || !doc.is_modified() {
             let waits = self.plugins.pending_approval(&module).is_some();
             let text = if waits {
                 // They want it, so an earlier no does not keep the question away.
@@ -382,6 +499,17 @@ impl Controller {
             self.status(Severity::Info, text);
             return;
         }
+        let bytes = doc.text().len_bytes();
+        if bytes > MAX_LIVE_SOURCE_BYTES {
+            let (has, may) = (bytes.div_ceil(1024), MAX_LIVE_SOURCE_BYTES / 1024);
+            self.status(
+                Severity::Warning,
+                format!(
+                    "{name} was not changed: your code has {has} KiB, and {may} KiB is the most."
+                ),
+            );
+            return;
+        }
         let source = doc.text().to_string();
         if let Some((head, running)) = self.plugins.live_source(&module)
             && head != tab.base
@@ -390,10 +518,8 @@ impl Controller {
                 self.ask_which_version(id);
                 return;
             }
-            let running = running.to_owned();
-            if let Some(tab) = self.live.tabs.get_mut(&id) {
-                (tab.base, tab.told, tab.from) = (head, head, running);
-            }
+            let (running, mine) = (running.to_owned(), tab.mine);
+            self.set_tab_base(id, head, &running, mine);
         }
         self.forget_conflict(id);
         if let Some(tab) = self.live.tabs.get_mut(&id) {
@@ -402,6 +528,7 @@ impl Controller {
         self.status(Severity::Info, format!("Checking {name}"));
         let edit = Edit {
             tab: id,
+            key,
             revision,
             source,
         };
@@ -420,17 +547,15 @@ impl Controller {
         self.bump();
     }
 
-    /// The person's answer to [`Self::ask_which_version`]. Returns whether it was one.
-    pub(crate) fn decide_live_conflict(&mut self, id: BufferId, theirs: bool) -> bool {
-        if !self.live.tabs.contains_key(&id) {
-            return false;
-        }
+    /// The person's answer to [`Self::ask_which_version`].
+    pub(crate) fn decide_live_conflict(&mut self, id: BufferId, theirs: bool) {
+        // It means nothing to a tab that has become a file since.
+        self.follow_live_modules();
         if theirs {
             self.take_live_version(id);
         } else {
             self.save_live_tab(id, true);
         }
-        true
     }
 
     /// Shows what the module runs, or waits to run, in place of the text of the tab.
@@ -444,9 +569,8 @@ impl Controller {
         };
         let mine = self.head_is_yours(&module);
         self.replace_tab_text(id, &source);
-        if let Some(tab) = self.live.tabs.get_mut(&id) {
-            (tab.base, tab.told, tab.from, tab.mine) = (head, head, source, mine);
-        }
+        self.set_tab_base(id, head, &source, mine);
+        self.note_waiting(id);
         self.forget_conflict(id);
         self.clear_live_marks(id);
         self.status(
@@ -460,19 +584,21 @@ impl Controller {
 
     /// The version the person sent is in: it runs, or waits for their permission.
     pub(super) fn live_edit_done(&mut self, name: &str, edit: &Edit, waits: bool) {
-        let mine = self.head_is_yours(name);
-        if let Some(tab) = self.live.tabs.get_mut(&edit.tab)
+        if self.sent_from(edit).is_some()
             && let Some((head, source)) = self.plugins.live_source(name)
         {
-            (tab.base, tab.told) = (head, head);
-            source.clone_into(&mut tab.from);
-            (tab.mine, tab.broken) = (mine, None);
-            tab.saving.take_if(|sent| *sent == edit.revision);
+            let (source, mine) = (source.to_owned(), self.head_is_yours(name));
+            self.set_tab_base(edit.tab, head, &source, mine);
+            if let Some(tab) = self.live.tabs.get_mut(&edit.tab) {
+                tab.waits = waits.then_some((head, edit.revision));
+                tab.broken = None;
+                tab.saving.take_if(|sent| *sent == edit.revision);
+            }
+            if !waits {
+                self.mark_live_tab(edit.tab, edit.revision);
+            }
+            self.clear_live_marks(edit.tab);
         }
-        if let Some(BufferKind::Text(doc)) = self.ws.buffer_mut(edit.tab) {
-            doc.mark_saved(edit.revision);
-        }
-        self.clear_live_marks(edit.tab);
         let name = spoken(name);
         let text = if waits {
             self.live.denied_at = None;
@@ -486,9 +612,12 @@ impl Controller {
     /// The version the person sent changed nothing. Their text stays unsaved.
     pub(super) fn live_edit_failed(&mut self, name: &str, edit: &Edit, e: &LiveError) {
         self.follow_live_modules();
+        if self.sent_from(edit).is_none() {
+            // Its module went meanwhile, and the tab has said so.
+            return;
+        }
         let shown = self.plugin_draft() == Some((edit.tab, edit.revision));
         let Some(tab) = self.live.tabs.get_mut(&edit.tab) else {
-            // Its module went meanwhile, and the tab has said so.
             return;
         };
         tab.saving.take_if(|sent| *sent == edit.revision);
@@ -497,8 +626,8 @@ impl Controller {
             return;
         }
         let failed = |d: &&LiveDiagnostic| matches!(&*d.severity, "error" | "test_failed");
-        let mut errors = e.diagnostics.iter().filter(failed);
-        let first = errors.clone().find(|d| d.line > 0).or(errors.next());
+        // The host puts the cause before what follows from it.
+        let first = e.diagnostics.iter().find(failed);
         if let Some(d) = first {
             tab.broken = Some(d.severity == "test_failed");
         }

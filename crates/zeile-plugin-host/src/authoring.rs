@@ -321,13 +321,14 @@ pub(crate) fn check_and_compile(
 
     // `analyze` keeps warnings and test spans, which a successful compile drops.
     let analysis = morrow::analyze(&sources, ROOT_MODULE, &options);
-    let mut diagnostics = analysis.diagnostics.clone();
     let compiled = compile_with_sources(&sources, ROOT_MODULE, &options);
-    if let Err(error) = &compiled {
-        for diagnostic in error.diagnostics() {
-            if !diagnostics.contains(diagnostic) {
-                diagnostics.push(diagnostic.clone());
-            }
+    // A compile stops at the errors that cause the others, and `analyze` goes on. Both sort
+    // by position, so what the compile says goes first.
+    let causes = compiled.as_ref().err().map_or(&[][..], |e| e.diagnostics());
+    let mut diagnostics = causes.to_vec();
+    for diagnostic in &analysis.diagnostics {
+        if !causes.contains(diagnostic) {
+            diagnostics.push(diagnostic.clone());
         }
     }
 

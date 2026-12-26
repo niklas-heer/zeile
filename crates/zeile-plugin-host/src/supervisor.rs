@@ -25,6 +25,7 @@ use crate::bridge::{
 use crate::capabilities::{
     ApprovalStatus, CapabilityDiffSummary, CapabilityLockfile, diff_plugin_programs,
 };
+use crate::kept::Offer;
 use crate::live::{LiveOrigin, PendingLive};
 use crate::prepare::{
     Approval, Basis, Compiled, JobKind, JobSource, PrepareError, PrepareJob, Prepared, Ready,
@@ -55,6 +56,8 @@ pub(crate) struct PendingChange {
     pub(crate) compiled: Compiled,
     /// What a live change becomes once it is approved.
     pub(crate) live: Option<PendingLive>,
+    /// Set for what the person keeps from a live module over the plugin it stands in for.
+    pub(crate) offer: Option<Offer>,
 }
 
 /// Where a loaded plugin came from.
@@ -80,6 +83,10 @@ impl PluginVersion {
     /// Whether both are versions of one plugin that was never unloaded in between.
     pub const fn is_of_same_plugin(self, other: Self) -> bool {
         self.instance == other.instance
+    }
+
+    pub const fn generation(self) -> u64 {
+        self.generation
     }
 }
 
@@ -128,8 +135,11 @@ pub struct LoadedPlugin {
     /// Source hash of a reload the user denied; reloading the same source again keeps the
     /// running version instead of prompting again.
     denied_sha256: Option<String>,
-    /// The person paused live modules: nothing of this one runs or shows.
-    suspended: bool,
+    /// Nothing of this plugin runs or shows: the person paused live modules, or one of them
+    /// stands in for it.
+    pub(crate) suspended: bool,
+    /// Live sessions that know the text of the running version.
+    pub(crate) read_by: BTreeSet<String>,
 }
 
 impl LoadedPlugin {
@@ -170,6 +180,7 @@ impl LoadedPlugin {
             },
             denied_sha256: None,
             suspended: false,
+            read_by: BTreeSet::new(),
         }
     }
 
@@ -223,6 +234,7 @@ impl LoadedPlugin {
         self.last_error = None;
         self.pending = None;
         self.denied_sha256 = None;
+        self.read_by.clear();
         self.basis.edits += 1;
     }
 
@@ -269,7 +281,7 @@ impl LoadedPlugin {
         !self.suspended && self.has_approved_version()
     }
 
-    fn has_approved_version(&self) -> bool {
+    pub(crate) fn has_approved_version(&self) -> bool {
         self.module.is_some() && (self.status == PluginStatus::Active || self.pending.is_some())
     }
 
@@ -814,7 +826,7 @@ impl PluginSupervisor {
         source: JobSource,
         running: Option<&LoadedPlugin>,
     ) -> PrepareJob {
-        let serving = running.filter(|p| p.is_runnable());
+        let serving = running.filter(|p| p.has_approved_version());
         PrepareJob {
             name: name.to_owned(),
             kind: JobKind::Installed {
@@ -1047,7 +1059,9 @@ impl PluginSupervisor {
         self.approved_job(name).ok_or_else(not_pending)
     }
 
-    fn check_prompt(
+    /// Whether an approval for what the prompt showed still counts. See
+    /// [`Self::approve_pending_checked`].
+    pub fn check_prompt(
         &self,
         name: &str,
         expected_hash: &str,
@@ -1171,7 +1185,7 @@ impl PluginSupervisor {
     pub fn reload_job(&self, name: &str) -> Option<PrepareJob> {
         let plugin = self.plugins.get(name).filter(|p| p.live().is_none())?;
         let job = self.file_job(plugin).ok()?;
-        let settled = plugin.is_runnable() && plugin.pending.is_none();
+        let settled = plugin.has_approved_version() && plugin.pending.is_none();
         (!settled || !matches!(job.source, JobSource::Embedded(_))).then_some(job)
     }
 
@@ -1253,7 +1267,7 @@ impl PluginSupervisor {
         );
         let approval = self.lockfile.check(&name, &sha, &caps);
         let approved = by_person || approval.is_approved();
-        let serving = plugin.is_runnable();
+        let serving = plugin.has_approved_version();
         let state_moved = serving
             && prepared
                 .job
@@ -1310,6 +1324,7 @@ impl PluginSupervisor {
             plugin.pending = Some(PendingChange {
                 compiled,
                 live: None,
+                offer: None,
             });
             plugin.status = PluginStatus::PendingApproval(need.clone());
             plugin.basis.edits += 1;
@@ -1361,7 +1376,7 @@ impl PluginSupervisor {
             message: error.message.clone(),
             ..report
         };
-        if plugin.is_runnable() || error.stage == Stage::Read {
+        if plugin.has_approved_version() || error.stage == Stage::Read {
             log_prepared_runs(&mut self.replay, plugin, error.runs);
             plugin.last_error = Some(error.message);
             return report;

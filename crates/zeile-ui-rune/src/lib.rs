@@ -65,8 +65,8 @@ pub use icons::{icon_exists, icon_names};
 pub use keys::{key_inputs, mac_command_as_ctrl};
 pub use live::{
     LIVE_ASK_KEYS, LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView,
-    LiveGrantPrompt, LiveLayoutRequest, LiveModuleLayout, LiveNews, LivePulse, LivePulseTarget,
-    LiveUi, Painter, Picture, PictureLook,
+    LiveGrantPrompt, LiveLayoutRequest, LiveModuleLayout, LiveNews, LivePermission, LivePulse,
+    LivePulseTarget, LiveUi, Painter, Picture, PictureLook,
 };
 pub use metrics::code_font_features;
 pub use settings::{settings_key, settings_text, visible_settings};
@@ -104,7 +104,7 @@ scene_slots!(
     25 => scene_25, 26 => scene_26, 27 => scene_27, 28 => scene_28,
     29 => scene_29, 30 => scene_30, 31 => scene_31, 32 => scene_32, 33 => scene_33,
     34 => scene_34, 35 => scene_35, 36 => scene_36, 37 => scene_37, 38 => scene_38,
-    39 => scene_39, 40 => scene_40, 41 => scene_41,
+    39 => scene_39, 40 => scene_40, 41 => scene_41, 42 => scene_42,
 );
 
 fn apply_scene_slot(s: &mut UiState, idx: usize) {
@@ -336,7 +336,18 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.sync_workspace_epoch();
     changed |= dock::sync_windows(s, changed);
     if changed {
+        for (old, new) in dock::sync_docks(s) {
+            // Whoever types in a panel goes on in the version that took it over.
+            let focused = tx.focused().and_then(|key| dock::renamed(key, &old, &new));
+            if let Some(key) = focused {
+                tx.focus_when_shown(key, tx.focus_visible());
+            }
+        }
+    }
+    if let Some(plugin) = s.host.take_panel_request() {
         dock::sync_docks(s);
+        dock::bring_up(s, &plugin);
+        changed = true;
     }
     // A new code or interface font switches Rune's slots live: no restart, one relayout.
     changed |= s.sync_font_families(tx);
@@ -455,6 +466,9 @@ fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
         }
         s.surface_menu = None;
+    }
+    if fold_drawer(s, ev, tx) {
+        return true;
     }
     if let Some(used) = focus_route(s, ev, &keys, tx) {
         if s.host.quit_requested() {
@@ -726,6 +740,27 @@ fn focus_route(
     Some(used)
 }
 
+/// A panel that lies over the code folds when someone goes back to the code: with Escape, or
+/// by typing into it. Returns whether that used up the key.
+fn fold_drawer(s: &UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if !dock::drawer_open(s) || s.trusted_prompt() || s.host.overlay().is_some() {
+        return false;
+    }
+    let m = ev.mods;
+    let inside = plugin_focus(tx);
+    if ev.key == rune::Key::Escape && m == rune::Mods::default() && !tx.text_focused() {
+        if inside {
+            tx.blur();
+        }
+        return dock::fold(s);
+    }
+    let types = !matches!(ev.key, rune::Key::Function(_)) && !(m.ctrl || m.cmd || m.logo);
+    if types && !inside && !tx.text_focused() {
+        dock::fold(s);
+    }
+    false
+}
+
 /// Whether `key` still names a control in a sidebar panel (`plugin:node` or a part of one).
 fn sidebar_has_control(s: &UiState, key: &str) -> bool {
     s.host.sidebar().iter().any(|p| {
@@ -814,6 +849,7 @@ fn on_ime(s: &mut UiState, ev: &Ime, tx: &mut Tx) -> bool {
             true
         }
         Ime::Commit(text) => {
+            dock::fold(s);
             s.host.ime_commit(text);
             true
         }

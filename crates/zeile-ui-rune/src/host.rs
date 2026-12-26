@@ -45,6 +45,8 @@ pub trait EditorHost: std::any::Any {
     /// The person pressed a key, wherever it goes. What an agent wants to ask them waits for
     /// a pause.
     fn typed(&mut self) {}
+    /// Whether the person writes a wish, which a question of an agent would cover.
+    fn hold_questions(&mut self, _hold: bool) {}
     /// Consume a request to open the Ask field, from the palette or a key binding.
     fn take_live_ask_request(&mut self) -> bool {
         false
@@ -75,7 +77,18 @@ pub trait EditorHost: std::any::Any {
 
     /// Plugin panels shown in the right-hand sidebar.
     fn sidebar(&self) -> &[SidebarPanel];
+    /// The panel of plugin `name` for a dock. Its title is what the dock is called.
     fn dock_panel(&self, _name: &str) -> Option<SidebarPanel> {
+        None
+    }
+
+    /// The person closed the docked panel of this plugin and can open it again.
+    fn panel_closed(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// Consume a request to bring the panel of a plugin into view.
+    fn take_panel_request(&mut self) -> Option<String> {
         None
     }
 
@@ -377,6 +390,10 @@ pub enum UiCommand {
         pane: PaneId,
         line: usize,
     },
+    /// Take the docked panel of a plugin off the window. The plugin keeps running.
+    ClosePanel(String),
+    /// Put a closed panel back where it docks.
+    OpenPanel(String),
     /// Open or focus a plugin's generated buffer (`outline`, `diagnostics`, `git_status`).
     OpenPluginBuffer(String),
     OpenFilePicker,
@@ -1144,23 +1161,48 @@ pub struct CapabilityAsk {
     pub on_yes: bool,
     /// It has been on screen undisturbed for long enough to take an answer.
     pub ready: bool,
+    /// Typing puts it aside instead of being swallowed. See
+    /// [`LiveCmd::PutAside`](crate::LiveCmd::PutAside).
+    pub can_wait: bool,
 }
 
-/// Unsaved buffers block closing the window until the user decides.
+/// Unsaved buffers and live code nobody kept block closing the window until the user decides.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QuitConfirm {
     /// Number of text buffers with unsaved changes.
     pub dirty: usize,
+    /// Live modules whose code the person wrote, which ends with the window.
+    pub live: Vec<String>,
 }
 
 impl QuitConfirm {
+    #[must_use]
+    pub const fn title(&self) -> &'static str {
+        if self.dirty == 0 {
+            "Quit without keeping your code?"
+        } else {
+            "Quit with unsaved changes?"
+        }
+    }
+
     /// The banner text.
     #[must_use]
     pub fn message(&self) -> String {
-        format!(
-            "Unsaved changes in {} buffer(s). Press [q] to discard & quit, [Esc] to cancel, or save with :w",
-            self.dirty
-        )
+        let unsaved = format!("Unsaved changes in {} buffer(s).", self.dirty);
+        if self.live.is_empty() {
+            return format!(
+                "{unsaved} Press [q] to discard & quit, [Esc] to cancel, or save with :w"
+            );
+        }
+        let live = format!(
+            "Your code for {} is gone when Zeile closes. To have it next time, cancel and choose Keep in the bar at the bottom, or type :live keep.",
+            self.live.join(", ")
+        );
+        if self.dirty == 0 {
+            live
+        } else {
+            format!("{unsaved} Save them with :w. {live}")
+        }
     }
 }
 

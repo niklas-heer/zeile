@@ -11,6 +11,8 @@ Zeile is a text editor. You add to its window by sending *modules* written in Mo
 5. `zeile_look` with the module's name shows you a picture of it. Look once after the first version of a panel. Fix what is cut off, crowded, empty or hard to read, and look again if you changed the layout. When words are enough, `picture: false` saves tokens.
 6. `zeile_send` presses one of your buttons. Check that it does what the person asked. A press that would have an effect, such as starting a timer, is undone after the test.
 
+If the person asks for a change to a module they kept, change that one. Do not build a second. `zeile_status` lists it with its generation. Read it with `zeile_source`, then put your version under the same name with that generation as `base`. It takes the place and the state of the kept one. If the person edited the file of the module, Zeile refuses and names the file: change that file instead.
+
 Start small, get something on screen, then grow it. Write one short `note` per change: the person sees it. `zeile_undo` goes back one step, source and state together.
 
 When you are done, start your last message with one short sentence: what is new and where it is. Zeile shows the person that sentence next to their text. If you need an answer, end with one question.
@@ -86,9 +88,11 @@ test "it counts, stops and goes on from there" {
 }
 ```
 
+Panels share the edges of the window, so yours may be only about 170 px high or sit behind a tab. Put the important part on top.
+
 Put it with the place `right`. The word `sidebar` in the source is the shape, a narrow panel; `canvas` is a full page. `title` is the heading above the panel, so do not repeat it inside.
 
-`timer(id, delay_ms, count)` sends `WorkDone(id, tick)` up to `count` times. The tick starts at 1 again with every start, so count in your own state as above. Only a press can start a timer. It runs on while the person edits. It ends without a word when another version takes over, be it a new one or an undo, so keep the start button in reach.
+`timer(id, delay_ms, count)` sends `WorkDone(id, tick)` up to `count` times. The tick starts at 1 again with every start, so count in your own state as above. Only a press can start a timer. It runs on while the person edits and when you put the next version, so keep its `id` and what `update` does with the tick. It ends if you put with `reset`, or if the new version never calls `request_work`. An undo brings back the state and the timers of that version.
 
 Tests run on every put, and a failing test refuses the change. All `mock` lines come first in a test, before any `let` or `assert`. Mock every function of the editor that the test reaches.
 

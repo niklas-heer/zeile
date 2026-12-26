@@ -12,7 +12,8 @@
 //!   compiling or running anything.
 //! - **Ownership.** Only the session that made a module may change it. The person in front
 //!   of the window, `None` where a session is expected, may undo or remove any of them.
-//!   Never pass `None` on behalf of a request.
+//!   Never pass `None` on behalf of a request. The person can also write a generation. Its
+//!   session has to read that one before it may build on it, and cannot take it away.
 //!
 //! # One change
 //!
@@ -56,13 +57,14 @@ use zeile_protocol::{
 use crate::bridge::{
     HostDataProvider, HostSnapshot, PluginBrokerPolicy, PolicyViolation, WriteAccess,
 };
+use crate::kept::Kept;
 use crate::outline::{clip, outline_view};
 use crate::playground::{
     EXPORT, MAX_PLAYGROUND_EXPRESSION_BYTES, compile_expression, first_line, playground_limits,
 };
 use crate::prepare::{
-    Approval, Compiled, JobKind, JobSource, LiveTarget, PrepareError, PrepareJob, Prepared, Ready,
-    Start, compiled_shared_modules, live_asks, live_refusal, reported_state, root_source,
+    Approval, Basis, Compiled, JobKind, JobSource, LiveTarget, PrepareError, PrepareJob, Prepared,
+    Ready, Start, compiled_shared_modules, live_asks, live_refusal, reported_state, root_source,
 };
 use crate::runner::{ExecutionSession, PluginLimits, run_export};
 use crate::supervisor::{
@@ -77,6 +79,23 @@ pub const ROLLBACK_WINDOW: Duration = Duration::from_secs(5);
 /// Longest failure text kept in a module's health and sent to clients.
 const MAX_REASON_BYTES: usize = 2 * 1024;
 
+/// Who wrote a generation. It goes wherever the generation goes: from waiting to running,
+/// into the history and back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Writer {
+    Session,
+    /// The person, and whether the session has read it since.
+    Person {
+        read: bool,
+    },
+}
+
+impl Writer {
+    const fn is_person(self) -> bool {
+        matches!(self, Self::Person { .. })
+    }
+}
+
 /// What the host keeps for a live module besides the plugin itself.
 #[derive(Debug, Clone)]
 pub struct LiveOrigin {
@@ -86,9 +105,13 @@ pub struct LiveOrigin {
     pub place: LivePlace,
     /// One line about the running generation, for the timeline.
     pub note: String,
+    /// The change to the running generation began at `init` and not at the state before.
+    pub from_init: bool,
     health: LiveHealth,
+    /// The installed plugin this module stands in for; see [`crate::kept`].
+    pub(crate) over: Option<Kept>,
     /// Externs the person approved for this module, for as long as it exists.
-    granted: BTreeSet<String>,
+    pub(crate) granted: BTreeSet<String>,
     /// Replaced generations, oldest first.
     history: VecDeque<Generation>,
     /// Older generations were dropped, so the history no longer reaches the creation.
@@ -96,6 +119,7 @@ pub struct LiveOrigin {
     last_generation: u64,
     /// Order of the running generation among all live changes.
     change: u64,
+    writer: Writer,
     failures: VecDeque<Instant>,
     /// Rollbacks the app has not been told about yet.
     rollbacks: Vec<LiveRollback>,
@@ -139,6 +163,7 @@ struct Generation {
     place: LivePlace,
     note: String,
     change: u64,
+    writer: Writer,
 }
 
 /// The part of a waiting change that is not its code.
@@ -150,6 +175,7 @@ pub(crate) struct PendingLive {
     note: String,
     reset: bool,
     change: u64,
+    writer: Writer,
 }
 
 impl LiveOrigin {
@@ -159,15 +185,23 @@ impl LiveOrigin {
             scope,
             place,
             note: String::new(),
+            from_init: true,
             health: LiveHealth::Running,
+            over: None,
             granted: BTreeSet::new(),
             history: VecDeque::new(),
             history_cut: false,
             last_generation: 0,
             change,
+            writer: Writer::Session,
             failures: VecDeque::new(),
             rollbacks: Vec::new(),
         }
+    }
+
+    /// The kept plugin this module stands in for, if there is one.
+    pub fn stands_in_for(&self) -> Option<&str> {
+        self.over.as_ref().map(|over| over.name.as_str())
     }
 
     /// Earlier generations undo can go back to.
@@ -197,6 +231,67 @@ impl LoadedPlugin {
             .as_ref()
             .and_then(|p| p.live.as_ref())
             .map_or(self.generation, |live| live.generation)
+    }
+
+    /// The generation [`PluginSupervisor::live_source`] tells. `None` when there is no
+    /// source: this is no live module, or it is down.
+    pub fn live_head(&self) -> Option<u64> {
+        self.head_writer().map(|_| self.head())
+    }
+
+    /// Who wrote the newest generation, running or waiting, if there is one.
+    fn head_writer(&self) -> Option<Writer> {
+        match &self.pending {
+            Some(pending) => pending.live.as_ref().map(|live| live.writer),
+            None => self.running_writer(),
+        }
+    }
+
+    fn running_writer(&self) -> Option<Writer> {
+        self.module.as_ref()?;
+        self.live().map(|live| live.writer)
+    }
+
+    /// Whether the person wrote the newest generation, running or waiting.
+    pub fn person_wrote_head(&self) -> bool {
+        self.head_writer().is_some_and(Writer::is_person)
+    }
+
+    /// Whether the person wrote the running generation.
+    pub fn person_wrote_running(&self) -> bool {
+        self.running_writer().is_some_and(Writer::is_person)
+    }
+
+    /// Refuses a change that was not written against the newest generation.
+    fn stale(&self) -> LiveError {
+        let (name, current) = (&self.name, self.head());
+        let (by, keep) = if self.person_wrote_head() {
+            (", which the person wrote", "keep what they changed, ")
+        } else {
+            ("", "")
+        };
+        LiveError {
+            current: Some(current),
+            ..error(
+                LiveErrorCode::Stale,
+                format!(
+                    "`{name}` is at generation {current}{by}. Read its source, {keep}apply your \
+                     change to that, and send it with \"base\": {current}."
+                ),
+            )
+        }
+    }
+
+    /// Refuses a session that would take a generation of the person away.
+    fn keep_from_session(&self) -> LiveError {
+        error(
+            LiveErrorCode::Denied,
+            format!(
+                "The person edited `{}` themselves, so only they can take that back: with Undo \
+                 in the bar at the bottom. To change it, read its source and build on that.",
+                self.name
+            ),
+        )
     }
 
     /// The oldest generation of a live module that is left, running or in its history, once
@@ -272,6 +367,7 @@ impl LoadedPlugin {
             place: live.place.clone(),
             note: live.note.clone(),
             change: live.change,
+            writer: live.writer,
         });
     }
 
@@ -284,6 +380,7 @@ impl LoadedPlugin {
         live.place = previous.place;
         live.note = previous.note;
         live.change = previous.change;
+        live.writer = previous.writer;
         live.failures.clear();
         let number = live.next_generation();
         // A change waiting for approval stays in front of the person.
@@ -414,19 +511,6 @@ fn error(code: LiveErrorCode, message: impl Into<String>) -> LiveError {
     LiveError::new(code, message)
 }
 
-fn stale(name: &str, current: u64) -> LiveError {
-    LiveError {
-        current: Some(current),
-        ..error(
-            LiveErrorCode::Stale,
-            format!(
-                "`{name}` is at generation {current}. Read its source, apply your change to \
-                 that, and send it with \"base\": {current}."
-            ),
-        )
-    }
-}
-
 fn plugin_name(name: &str) -> Result<String, LiveError> {
     live_plugin_name(name).ok_or_else(|| {
         error(
@@ -466,6 +550,19 @@ fn check_size(source: &str) -> Result<(), LiveError> {
 }
 
 impl PluginSupervisor {
+    /// Why there is no live module `name`.
+    pub fn no_live_module(&self, name: &str) -> LiveError {
+        let message = match self.kept_behind(name) {
+            Some(kept) => format!(
+                "`{}` is a plugin the person kept, and no change of it runs. Read its source and \
+                 put your change.",
+                kept.name
+            ),
+            None => "There is no live module with that name.".to_owned(),
+        };
+        error(LiveErrorCode::NotFound, message)
+    }
+
     /// The live module `name` (with or without the `live_` prefix) if `session` may change
     /// it. `None` is the person in front of the window.
     fn owned_live(&self, session: Option<&str>, name: &str) -> Result<&LoadedPlugin, LiveError> {
@@ -474,12 +571,7 @@ impl PluginSupervisor {
             .plugins
             .get(&name)
             .filter(|p| p.live().is_some())
-            .ok_or_else(|| {
-                error(
-                    LiveErrorCode::NotFound,
-                    format!("There is no live module `{name}`."),
-                )
-            })?;
+            .ok_or_else(|| self.no_live_module(&name))?;
         let owner = plugin.live().map(|live| live.session.as_str());
         if session.is_some() && session != owner {
             return Err(error(
@@ -511,7 +603,10 @@ impl PluginSupervisor {
     /// Check a client's change and turn it into work for a worker.
     ///
     /// `base` is the generation `source` was written against, required when the module
-    /// exists. With `reset` the module starts from `init` instead of its current state.
+    /// exists, or when the person kept a plugin with this name. One the person wrote counts
+    /// only after [`Self::read_live_source`], and a kept one after
+    /// [`Self::read_kept_source`]. With `reset` the module starts from `init` instead of its
+    /// current state.
     /// `snapshot` is what the first view reads. Run the job with [`crate::prepare()`], then
     /// commit it with [`Self::commit_live`], or for a dry run answer with
     /// [`Prepared::dry_run_report`] and drop it.
@@ -528,7 +623,12 @@ impl PluginSupervisor {
     ) -> Result<PrepareJob, LiveError> {
         let name = plugin_name(name)?;
         check_size(&source)?;
+        let mut over = None;
         match self.plugins.get(&name) {
+            None if let Some(kept) = self.kept_behind(&name) => {
+                over = Some(self.check_kept_base(session, kept, base)?);
+                self.check_module_limit(session)?;
+            }
             None if base.is_some() => {
                 return Err(error(
                     LiveErrorCode::NotFound,
@@ -541,8 +641,9 @@ impl PluginSupervisor {
                     return Err(name_taken(&name));
                 }
                 self.owned_live(Some(session), &name)?;
-                if base != Some(plugin.head()) {
-                    return Err(stale(&name, plugin.head()));
+                let unread = plugin.head_writer() == Some(Writer::Person { read: false });
+                if base != Some(plugin.head()) || unread {
+                    return Err(plugin.stale());
                 }
             }
         }
@@ -552,36 +653,38 @@ impl PluginSupervisor {
             base,
             approved: false,
             by_person: false,
+            over,
         };
         Ok(self.live_job_from(name, target, JobSource::Text(source), reset, snapshot))
     }
 
     /// The person's own version of live module `name`, written against generation `base`.
     ///
-    /// The module stays with its session and may do what it could do before; anything more
-    /// waits for approval like an agent's change. Only the person's own hands may lead
-    /// here, never a request.
+    /// The module stays with its session and may do what `scope`, the one the session has
+    /// now, and earlier approvals allow; anything more waits for approval like an agent's
+    /// change. Only the person's own hands may lead here, never a request.
     pub fn live_edit_job(
         &self,
         name: &str,
         source: String,
         base: u64,
+        scope: LiveScope,
         snapshot: HostSnapshot,
     ) -> Result<PrepareJob, LiveError> {
         check_size(&source)?;
         let plugin = self.owned_live(None, name)?;
         if base != plugin.head() {
-            return Err(stale(&plugin.name, plugin.head()));
+            return Err(plugin.stale());
         }
         let gone = || error(LiveErrorCode::NotFound, format!("`{name}` is gone."));
         let live = plugin.live().ok_or_else(gone)?;
-        let waiting = plugin.pending.as_ref().and_then(|p| p.live.as_ref());
         let target = LiveTarget {
             session: live.session.clone(),
-            scope: waiting.map_or(live.scope, |w| w.scope),
+            scope,
             base: Some(base),
             approved: false,
             by_person: true,
+            over: None,
         };
         let name = plugin.name.clone();
         Ok(self.live_job_from(name, target, JobSource::Text(source), false, snapshot))
@@ -595,23 +698,26 @@ impl PluginSupervisor {
         reset: bool,
         snapshot: HostSnapshot,
     ) -> PrepareJob {
-        let plugin = self.plugins.get(&name);
         PrepareJob {
             approval: self.live_grant(&name, target.scope),
+            start: self.live_start(&name, target.scope, reset),
+            basis: self.live_basis(&name, &target),
             kind: JobKind::Live(target),
             source,
             shared: self.shared_modules.clone(),
-            start: match plugin {
-                Some(plugin) if !reset => plugin.carry(),
-                _ => Start::Init,
-            },
-            basis: plugin.map(|p| p.basis),
             snapshot: Some(snapshot),
             policy: self.policy.clone(),
             limits: self.limits,
             record_all_runs: self.record_all_runs,
             name,
         }
+    }
+
+    /// Where the next version of live module `name` goes on from.
+    fn live_start(&self, name: &str, scope: LiveScope, reset: bool) -> Start {
+        let from = self.takes_over(name, scope).or(self.plugins.get(name));
+        from.filter(|_| !reset)
+            .map_or(Start::Init, LoadedPlugin::carry)
     }
 
     fn live_grant(&self, name: &str, scope: LiveScope) -> Approval {
@@ -655,6 +761,7 @@ impl PluginSupervisor {
             base: Some(waiting.generation),
             approved: true,
             by_person: false,
+            over: None,
         };
         let source = JobSource::Ready(Box::new(Ready {
             compiled: compiled.clone(),
@@ -697,6 +804,16 @@ impl PluginSupervisor {
         // Is this still the module the change was written against?
         let mut moved = false;
         match (self.plugins.get(&name), prepared.job.basis) {
+            (None, basis) if let Some(file) = &target.over => {
+                self.check_module_limit(&target.session)?;
+                let current = self.live_basis(&name, &target).zip(basis);
+                let (now, basis) = current.ok_or_else(|| self.no_live_module(&name))?;
+                let kept = self.kept_behind(&name);
+                if kept.is_none_or(|kept| Some(kept.generation) != target.base) {
+                    return Err(error(LiveErrorCode::Refused, file.changed()));
+                }
+                moved = moved_on(now, basis, resets);
+            }
             (None, None) => self.check_module_limit(&target.session)?,
             (None, Some(_)) => {
                 return Err(error(
@@ -709,15 +826,14 @@ impl PluginSupervisor {
                     return Err(name_taken(&name));
                 }
                 self.owned_live(Some(&target.session), &name)?;
-                let head = plugin.head();
+                let now = self.live_basis(&name, &target).unwrap_or(plugin.basis);
                 match basis {
                     Some(basis)
-                        if basis.instance == plugin.basis.instance && target.base == Some(head) =>
+                        if basis.instance == now.instance && target.base == Some(plugin.head()) =>
                     {
-                        moved = basis.edits != plugin.basis.edits
-                            || (!resets && basis.state_rev != plugin.basis.state_rev);
+                        moved = moved_on(now, basis, resets);
                     }
-                    _ => return Err(stale(&name, head)),
+                    _ => return Err(plugin.stale()),
                 }
             }
         }
@@ -759,12 +875,16 @@ impl PluginSupervisor {
         self.live_changes += 1;
         let change = self.live_changes;
         if !self.plugins.contains_key(&name) {
-            let origin = LiveOrigin::new(
+            let mut origin = LiveOrigin::new(
                 &target.session,
                 target.scope,
                 place.clone().unwrap_or_default(),
                 change,
             );
+            if let Some(file) = &target.over {
+                origin.over = Some(file.plugin.clone());
+                origin.last_generation = target.base.unwrap_or_default();
+            }
             let instance = self.next_instance();
             let origin = PluginOrigin::Live(Box::new(origin));
             let mut plugin = LoadedPlugin::new(&name, origin, false, None, instance);
@@ -774,6 +894,11 @@ impl PluginSupervisor {
         let Self {
             plugins, replay, ..
         } = self;
+        let writer = if target.by_person {
+            Writer::Person { read: false }
+        } else {
+            Writer::Session
+        };
         let vanished = || error(LiveErrorCode::NotFound, format!("`{name}` is gone."));
         let plugin = plugins.get_mut(&name).ok_or_else(vanished)?;
         let mut report = prepared.report(0, LiveHealth::Running, LivePlace::default(), 0);
@@ -793,6 +918,7 @@ impl PluginSupervisor {
                     note,
                     reset: resets && plugin.is_runnable(),
                     change,
+                    writer,
                 };
                 report.place = pending.place.clone();
                 // Nothing of the new version ran, so show what keeps running.
@@ -802,6 +928,7 @@ impl PluginSupervisor {
                 plugin.pending = Some(PendingChange {
                     compiled,
                     live: Some(pending),
+                    offer: None,
                 });
                 plugin.basis.edits += 1;
                 if plugin.module.is_none() {
@@ -835,13 +962,15 @@ impl PluginSupervisor {
                 // does it clear the failures, or a client could put off the rollback forever.
                 if !same {
                     live.failures.clear();
+                    live.from_init = resets;
                     live.place = place;
-                    let (number, change, waiting_note) = match waiting {
-                        Some(w) => (w.generation, w.change, w.note),
-                        None => (live.next_generation(), change, String::new()),
+                    let (number, change, waiting_note, writer) = match waiting {
+                        Some(w) => (w.generation, w.change, w.note, w.writer),
+                        None => (live.next_generation(), change, String::new(), writer),
                     };
                     live.note = if note.is_empty() { waiting_note } else { note };
                     live.change = change;
+                    live.writer = writer;
                     plugin.generation = number;
                 }
                 report.place = plugin
@@ -864,17 +993,20 @@ impl PluginSupervisor {
         files_changed: bool,
         resets: bool,
     ) -> PrepareJob {
-        let plugin = self.plugins.get(&prepared.job.name);
-        let start = match plugin {
-            Some(plugin) if !resets => plugin.carry(),
-            _ => Start::Init,
+        let name = &prepared.job.name;
+        let (start, basis) = match &prepared.job.kind {
+            JobKind::Live(target) => (
+                self.live_start(name, target.scope, resets),
+                self.live_basis(name, target),
+            ),
+            JobKind::Installed { .. } => (Start::Init, None),
         };
         let source = prepared
             .ready
             .as_ref()
             .filter(|_| files_changed)
             .map(|ready| ready.compiled.source().to_owned());
-        let mut job = prepared.into_job(start, plugin.map(|p| p.basis), approval);
+        let mut job = prepared.into_job(start, basis, approval);
         if let Some(source) = source {
             job.source = JobSource::Text(source);
         }
@@ -940,7 +1072,7 @@ impl PluginSupervisor {
     /// for approval is dropped, and undoing the change that created a module removes it.
     /// At the oldest generation still kept, undo is refused instead: the change before it
     /// did not create the module. `session: None` is the person, who may undo anybody's
-    /// change.
+    /// change. A session may not undo what the person wrote.
     pub fn undo_live(
         &mut self,
         session: Option<&str>,
@@ -957,6 +1089,9 @@ impl PluginSupervisor {
         };
         let gone = || error(LiveErrorCode::NotFound, format!("`{name}` is gone."));
         let plugin = self.plugins.get_mut(&name).ok_or_else(gone)?;
+        if session.is_some() && plugin.person_wrote_head() {
+            return Err(plugin.keep_from_session());
+        }
         let running = plugin.module.is_some();
         if running && plugin.pending.take().is_some() {
             plugin.status = PluginStatus::Active;
@@ -1027,9 +1162,14 @@ impl PluginSupervisor {
     }
 
     /// Stop a live module and forget it, its state and its approvals. Returns the plugin
-    /// name it ran under. `session: None` is the person.
+    /// name it ran under. `session: None` is the person. A session may not remove a module
+    /// that runs what the person wrote, whatever waits in front of it.
     pub fn remove_live(&mut self, session: Option<&str>, name: &str) -> Result<String, LiveError> {
-        let name = self.owned_live(session, name)?.name.clone();
+        let plugin = self.owned_live(session, name)?;
+        if session.is_some() && (plugin.person_wrote_running() || plugin.person_wrote_head()) {
+            return Err(plugin.keep_from_session());
+        }
+        let name = plugin.name.clone();
         self.unload(&name);
         Ok(name)
     }
@@ -1098,6 +1238,20 @@ impl PluginSupervisor {
             None => root_source(plugin.module.as_ref()?),
         };
         Some((plugin.head(), source))
+    }
+
+    /// [`Self::live_source`] for the session of the module, which may build on a version of
+    /// the person from now on. Only call this to send it the text.
+    pub fn read_live_source(&mut self, name: &str) -> Option<&str> {
+        let plugin = self.plugins.get_mut(&live_plugin_name(name)?)?;
+        let writer = match &mut plugin.pending {
+            Some(pending) => pending.live.as_mut().map(|live| &mut live.writer),
+            None => plugin.live_mut().map(|live| &mut live.writer),
+        };
+        if let Some(Writer::Person { read }) = writer {
+            *read = true;
+        }
+        self.live_source(name).map(|(_, source)| source)
     }
 
     /// Modules that went back or down on their own since the last call, whatever else waits
@@ -1218,6 +1372,13 @@ impl PluginSupervisor {
         }
         Ok(job)
     }
+}
+
+/// Whether the state, or the version itself, changed since `then`.
+const fn moved_on(now: Basis, then: Basis, resets: bool) -> bool {
+    now.instance != then.instance
+        || now.edits != then.edits
+        || (!resets && now.state_rev != then.state_rev)
 }
 
 fn name_taken(name: &str) -> LiveError {

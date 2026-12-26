@@ -6,7 +6,7 @@
 use rune::tok::TextStyle;
 use rune::{Cx, El, Tx, col, el, row, text};
 use zeile_core::BufferKind;
-use zeile_protocol::PanelLayout;
+use zeile_protocol::{EditorLayout, PanelLayout, SidebarSide};
 
 use super::{LiveCmd, LiveNews, ask, bar, mark, plain, pulse, send};
 use crate::host::UiCommand;
@@ -15,10 +15,12 @@ use crate::motion;
 use crate::state::UiState;
 use crate::theme::Theme;
 
-const CARD: &str = "live-news";
+pub(super) const CARD: &str = "live-news";
+
+type Slots = [Option<(String, SidebarSide)>; 4];
 
 /// Where the module `plugin` draws a panel, by its layout key.
-fn panel_key(s: &UiState, plugin: &str) -> Option<String> {
+fn panel_key(s: &UiState, slots: &Slots, plugin: &str) -> Option<String> {
     if let Some(p) = s.host.sidebar().iter().find(|p| p.plugin == plugin) {
         return Some(if p.document.panel_layout() == PanelLayout::Canvas {
             "canvas".to_owned()
@@ -26,7 +28,7 @@ fn panel_key(s: &UiState, plugin: &str) -> Option<String> {
             format!("sidebar-{plugin}")
         });
     }
-    let slots = crate::dock::slots(s, &s.host.chrome().layout);
+    // It can also be behind a tab, folded or closed, and comes up when they ask for it.
     if let Some(i) = slots
         .iter()
         .position(|slot| slot.as_ref().is_some_and(|(name, _)| name == plugin))
@@ -47,20 +49,31 @@ fn pane_of(s: &UiState, plugin: &str) -> Option<zeile_core::PaneId> {
 
 /// Goes to the panel of `plugin`, because the person asked to.
 fn show(s: &mut UiState, plugin: &str, client: &str, tx: &mut Tx) {
-    let Some(key) = panel_key(s, plugin) else {
+    if s.host.panel_closed(plugin) {
+        s.host.command(UiCommand::OpenPanel(plugin.to_owned()));
+        pulse::point_out(s, plugin, client, tx);
+        return;
+    }
+    let slots = crate::dock::slots(s, &s.host.chrome().layout);
+    let Some(key) = panel_key(s, &slots, plugin) else {
         return;
     };
+    crate::dock::bring_up(s, plugin);
     if let Some(pane) = pane_of(s, plugin) {
         s.host.command(UiCommand::FocusPane(pane));
         tx.blur();
     } else {
         tx.scroll_into_view(key.clone());
-        tx.focus(key, true);
+        tx.focus_when_shown(key, true);
     }
     pulse::point_out(s, plugin, client, tx);
 }
 
-pub(super) fn card(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
+pub(super) fn shown(s: &UiState) -> bool {
+    s.host.live().is_some_and(|live| live.news.is_some())
+}
+
+pub(super) fn card(s: &UiState, t: &Theme, cx: &Cx<UiState>, layout: &EditorLayout) -> Option<El> {
     let news = s.host.live()?.news.as_ref()?;
     s.focus_zones.borrow_mut().push(CARD.to_owned());
     let id = news.id;
@@ -71,16 +84,21 @@ pub(super) fn card(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
         client
     };
     let head = match news {
+        LiveNews { needs: Some(_), .. } => format!("{client} needs your permission"),
         LiveNews { failed: true, .. } => format!("{client} could not finish"),
+        LiveNews { stopped: true, .. } => format!("{client} stopped"),
         LiveNews { asks: true, .. } => format!("{client} asks"),
         _ => format!("{client} is done"),
     };
-    let said = plain(&news.text, 320);
-    // Only what is on screen can be shown.
+    let said = plain(news.needs.as_ref().unwrap_or(&news.text), 320);
+    // Only what has a place in the window can be shown.
+    let slots = crate::dock::slots(s, layout);
     let there = news.modules.iter().find(|plugin| {
-        panel_key(s, plugin)
-            .and_then(|key| cx.window_layout(&key))
-            .is_some_and(|[_, _, w, h]| w > 1.0 && h > 1.0)
+        s.host.panel_closed(plugin)
+            || crate::dock::holds(s, plugin)
+            || panel_key(s, &slots, plugin)
+                .and_then(|key| cx.window_layout(&key))
+                .is_some_and(|[_, _, w, h]| w > 1.0 && h > 1.0)
     });
     let mut next = row().gap(6.0).mt(5.0).flex_wrap();
     if let Some(plugin) = there {
@@ -91,15 +109,30 @@ pub(super) fn card(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
         }));
     }
     let (label, again) = match news {
-        LiveNews { failed: true, .. } => ("Ask again", true),
-        LiveNews { asks: true, .. } => ("Answer", false),
-        _ => ("Ask for more", false),
+        LiveNews { failed: true, .. } | LiveNews { stopped: true, .. } => {
+            ("Ask again", news.wish.clone())
+        }
+        LiveNews { asks: true, .. } => ("Answer", String::new()),
+        _ => ("Ask for more", String::new()),
     };
-    next = next.child(button(t, "live-news-ask", label, move |s, tx| {
-        ask::open_again(s, again, tx);
-    }));
+    let to = ask::Recipient {
+        thread: news.thread.clone(),
+        name: client.clone(),
+        question: news.asks.then(|| news.text.clone()),
+    };
+    next = next.child(if news.needs.is_some() {
+        button(t, "live-news-review", "Review", |s, _| {
+            send(s, LiveCmd::Review);
+        })
+    } else {
+        button(t, "live-news-ask", label, move |s, tx| {
+            ask::open_again(s, &again, to.clone(), tx);
+        })
+    });
     let (icon, tone) = if news.failed {
         (icons::glyph("alert", 12.0, t.on_warning), t.warning)
+    } else if news.needs.is_some() {
+        (icons::glyph("bell", 11.0, t.on_warning), t.warning)
     } else {
         (mark::bolt(11.0, t.on_agent), t.agent)
     };

@@ -161,10 +161,16 @@ impl TextDocument {
         self.saved_revision = Revision(u64::MAX);
     }
 
-    /// Turns a buffer the host saved into the file at `path`, which has the text that was
-    /// saved last. Edits since then stay unsaved.
-    pub fn continue_in_file(&mut self, path: impl AsRef<Path>) -> Result<(), LoadError> {
-        self.text.adopt_file_state(&DocumentText::load(path)?);
+    /// Turns a buffer the host saved into the file at `path`, where the host wrote `saved`,
+    /// the text it had last. Edits since then stay unsaved. When somebody else has changed
+    /// the file meanwhile, [`Self::check_disk_conflict`] says so.
+    pub fn continue_in_file(
+        &mut self,
+        path: impl AsRef<Path>,
+        saved: &str,
+    ) -> Result<(), LoadError> {
+        self.text
+            .adopt_file_state(&DocumentText::load_written(path, saved)?);
         self.host_saves = false;
         self.display_name = None;
         Ok(())
@@ -1166,6 +1172,8 @@ pub struct Workspace {
     pub(crate) viewport_lines: usize,
     pub(crate) indent_unit: String,
     pub(crate) quit_requested: bool,
+    /// The person said to quit whatever is lost.
+    pub(crate) quit_forced: bool,
     /// Buffers from most to least recently shown in the active pane.
     pub(crate) mru: Vec<BufferId>,
     /// The pane shown alone while the others are hidden, if any.
@@ -1208,6 +1216,7 @@ impl Workspace {
             viewport_lines: 40,
             indent_unit: "    ".to_owned(),
             quit_requested: false,
+            quit_forced: false,
             mru: vec![buffer_id],
             maximized_pane: None,
             next_buffer_id: 2,
@@ -1728,6 +1737,14 @@ impl Workspace {
         self.quit_requested
     }
 
+    /// Takes a quit back, because the host has something to ask first. One that was forced
+    /// stands. Returns whether it was taken back.
+    pub fn take_back_quit(&mut self) -> bool {
+        let back = self.quit_requested && !self.quit_forced;
+        self.quit_requested &= self.quit_forced;
+        back
+    }
+
     /// Splits `target` along `axis` without moving focus, giving `target` a
     /// `ratio` share (see [`SplitTree::split_with_ratio`]). The new pane shows
     /// the same buffer with a copy of `target`'s view. Returns the new pane,
@@ -1791,6 +1808,25 @@ impl Workspace {
         Ok(applied)
     }
 
+    /// Like [`Self::apply_transaction`], but never undone together with what the person
+    /// types before and after it.
+    pub fn apply_own_step(
+        &mut self,
+        buffer_id: BufferId,
+        tx: &Transaction,
+    ) -> Result<AppliedTransaction, TransactionError> {
+        let Some(BufferKind::Text(doc)) = self.buffers.get_mut(&buffer_id) else {
+            return Err(TransactionError::ReadOnly);
+        };
+        let typing = doc.history.is_group_open();
+        doc.end_undo_group();
+        let applied = self.apply_transaction(buffer_id, tx);
+        if typing && let Some(BufferKind::Text(doc)) = self.buffers.get_mut(&buffer_id) {
+            doc.begin_undo_group();
+        }
+        applied
+    }
+
     /// Applies a change made outside the editor as one step of undo, and counts the text as
     /// saved. Every view of the buffer keeps its caret and its first line where they were
     /// in the text.
@@ -1813,17 +1849,10 @@ impl Workspace {
                 (p.id, doc.text.line_start_byte(LineIdx(line)))
             })
             .collect();
-        // What the person types next must not be undone together with it.
-        let typing = doc.history.is_group_open();
-        doc.end_undo_group();
-        let applied = self.apply_transaction(buffer_id, &Transaction::new(changes));
+        let applied = self.apply_own_step(buffer_id, &Transaction::new(changes))?;
         let Some(BufferKind::Text(doc)) = self.buffers.get_mut(&buffer_id) else {
             return Err(TransactionError::ReadOnly);
         };
-        if typing {
-            doc.begin_undo_group();
-        }
-        let applied = applied?;
         doc.saved_revision = doc.revision;
         for (id, top) in tops {
             let top = applied.changes.map_offset(top, Affinity::After);
@@ -2005,6 +2034,7 @@ mod tests {
             assert_eq!((request.command, request.buffer_id), (command, id));
         }
         assert!(ws.is_buffer_modified(id), "only the host says it is saved");
+        assert!(!ws.take_back_quit(), "there is none");
         let Some(BufferKind::Text(doc)) = ws.buffer_mut(id) else {
             panic!("a text buffer");
         };
@@ -2021,6 +2051,27 @@ mod tests {
         let doc = ws.active_document().unwrap();
         assert!(!doc.host_saves(), "it is an ordinary file now");
         assert_eq!(doc.path(), Some(path.as_path()));
+        ws.execute_command_line("q");
+        assert!(ws.quit_requested() && ws.take_back_quit());
+        assert!(!ws.quit_requested());
+        ws.execute_command_line("q!");
+        assert!(!ws.take_back_quit() && ws.quit_requested());
+
+        // The host wrote `kept`, and somebody else may have written since.
+        for (disk, edit, state) in [
+            ("kept", "", DiskState::Clean),
+            ("kept", "!", DiskState::Clean),
+            ("other", "", DiskState::ExternallyModified),
+            ("other", "!", DiskState::Conflict),
+        ] {
+            std::fs::write(&path, disk).unwrap();
+            let text = format!("kept{edit}");
+            let mut doc = TextDocument::scratch("a.mr (live)", text, LanguageId::Morrow);
+            doc.set_host_saves(true);
+            doc.continue_in_file(&path, "kept").unwrap();
+            assert!(!doc.host_saves());
+            assert_eq!(doc.check_disk_conflict(), state, "{disk}{edit}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

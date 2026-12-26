@@ -584,7 +584,13 @@ fn the_persons_own_version_keeps_the_owner_and_makes_older_changes_stale() {
     put(&mut sup, "c", &plain("agent"), None);
     click(&mut sup, "live_c");
     let edit = |sup: &PluginSupervisor, source: &str, base| {
-        sup.live_edit_job("live_c", source.to_owned(), base, snapshot())
+        sup.live_edit_job(
+            "live_c",
+            source.to_owned(),
+            base,
+            LiveScope::Interface,
+            snapshot(),
+        )
     };
     let commit = |sup: &mut PluginSupervisor, job| {
         let prepared = on_worker(job).unwrap();
@@ -621,9 +627,61 @@ fn the_persons_own_version_keeps_the_owner_and_makes_older_changes_stale() {
     assert_eq!(title(&sup, "live_c"), "mine");
     assert!(edit(&sup, &"x".repeat(2 * 1024 * 1024), 2).is_err());
     assert!(
-        sup.live_edit_job("live_other", plain("x"), 1, snapshot())
+        sup.live_edit_job("live_other", plain("x"), 1, LiveScope::Edit, snapshot())
             .is_err()
     );
+}
+
+#[test]
+fn what_the_person_wrote_stays_theirs_wherever_the_generation_goes() {
+    let mut sup = supervisor();
+    put(&mut sup, "c", &plain("agent"), None);
+    let edit = |sup: &mut PluginSupervisor, source: &str| {
+        let base = sup.live_source("c").unwrap().0;
+        let scope = LiveScope::Interface;
+        let job = sup.live_edit_job("live_c", source.to_owned(), base, scope, snapshot());
+        let prepared = on_worker(job.unwrap()).unwrap();
+        done(sup.commit_live(prepared, None, String::new()).unwrap()).generation
+    };
+    let next = |sup: &PluginSupervisor, base| job(sup, A, "c", &plain("next"), Some(base));
+    let denied = |sup: &mut PluginSupervisor| {
+        let undo = sup.undo_live(Some(A), Some("c")).unwrap_err();
+        let remove = sup.remove_live(Some(A), "c").unwrap_err();
+        assert_eq!(undo.code, LiveErrorCode::Denied);
+        assert_eq!(remove.code, LiveErrorCode::Denied);
+    };
+
+    // It waits, it runs, and its session has read neither.
+    let base = edit(&mut sup, &counter("asks", 1, READS_TERMINAL, ""));
+    denied(&mut sup);
+    assert_eq!(next(&sup, base).unwrap_err().code, LiveErrorCode::Stale);
+    let shown = sup.pending_approval("live_c").unwrap();
+    sup.approve_pending_checked("live_c", &shown.source_hash, &shown.added_capabilities)
+        .unwrap();
+    let start = sup.live_start_job("live_c", snapshot()).unwrap();
+    sup.commit_live(on_worker(start).unwrap(), None, String::new())
+        .unwrap();
+    assert!(sup.plugin("live_c").unwrap().person_wrote_running());
+    denied(&mut sup);
+    let e = next(&sup, base).unwrap_err();
+    assert!(e.message.contains("the person wrote"), "{}", e.message);
+
+    // Looking at it for the person is not reading it for the session.
+    assert!(sup.live_source("c").is_some());
+    assert!(next(&sup, base).is_err());
+    assert!(sup.read_live_source("c").unwrap().contains("asks"));
+    assert!(next(&sup, base).is_ok());
+
+    // Into the history and back, each generation with its own answer.
+    let unread = edit(&mut sup, &plain("mine"));
+    assert!(next(&sup, unread).is_err());
+    sup.undo_live(None, Some("c")).unwrap();
+    let head = sup.plugin("live_c").unwrap().live_head().unwrap();
+    assert!(next(&sup, head).is_ok());
+    denied(&mut sup);
+    sup.undo_live(None, Some("c")).unwrap();
+    assert!(!sup.plugin("live_c").unwrap().person_wrote_head());
+    sup.remove_live(Some(A), "c").unwrap();
 }
 
 #[test]
@@ -1315,4 +1373,215 @@ fn a_new_file_loads_on_a_worker_and_asks_like_any_other() {
         sup.reload_plugin("fresh"),
         Ok(ReloadOutcome::Swapped { .. })
     ));
+}
+
+// ----- changing a plugin the person kept ------------------------------------------------
+
+/// Plugin `c` as Keep leaves it, one click later.
+fn kept(dir: &TempDir, source: &str) -> (PluginSupervisor, std::path::PathBuf) {
+    let (mut sup, path) = installed(dir, source);
+    sup.lockfile_mut().mark_kept("c", source);
+    click(&mut sup, "c");
+    sup.refresh_view("c", &snapshot()).unwrap();
+    (sup, path)
+}
+
+#[test]
+fn a_change_of_a_kept_plugin_stands_in_for_it() {
+    let dir = TempDir::new("live-kept");
+    let (mut sup, _) = kept(&dir, &plain("kept"));
+    let names = |sup: &PluginSupervisor| sup.kept_plugins().len();
+    assert_eq!((names(&sup), sup.kept_plugins()[0].generation), (1, 1));
+    // Every session has to read it itself.
+    sup.read_kept_source(B, "c").unwrap();
+    for base in [None, Some(1)] {
+        let e = job(&sup, A, "c", &plain("next"), base).unwrap_err();
+        assert_eq!((e.code, e.current), (LiveErrorCode::Stale, Some(1)));
+    }
+    assert_eq!(sup.read_kept_source(A, "c").unwrap(), plain("kept"));
+
+    // What fails, or is only tried, changes nothing.
+    let before = fingerprint(&sup, "c");
+    assert!(
+        on_worker(job(&sup, A, "c", "import editor\npub fn init( {", Some(1)).unwrap()).is_err()
+    );
+    let tried = on_worker(job(&sup, A, "c", &migrating("next"), Some(1)).unwrap()).unwrap();
+    assert_eq!(tried.dry_run_report().state, "migrated");
+    assert_eq!(
+        (fingerprint(&sup, "c"), sup.settle_kept()),
+        (before, vec![])
+    );
+
+    // A click while it is prepared is not lost.
+    let prepared = on_worker(job(&sup, A, "c", &migrating("next"), Some(1)).unwrap()).unwrap();
+    click(&mut sup, "c");
+    let LiveCommit::Again(again) = sup.commit_live(prepared, None, String::new()).unwrap() else {
+        panic!("the state moved on");
+    };
+    let module = done(
+        sup.commit_live(on_worker(*again).unwrap(), None, String::new())
+            .unwrap(),
+    );
+    assert_eq!((module.name.as_str(), module.generation), ("live_c", 2));
+    assert_eq!(
+        version(&sup, "live_c"),
+        300,
+        "one, two clicks, migrated once"
+    );
+    assert_eq!(sup.settle_kept(), [("c".to_owned(), true)]);
+    assert!(sup.rests("c") && !sup.plugin("c").unwrap().is_runnable());
+    assert_eq!((names(&sup), sup.settle_kept()), (0, vec![]));
+
+    // The next change is an ordinary one, and the first undone brings the plugin back.
+    put(&mut sup, "c", &plain("later"), Some(2));
+    sup.undo_live(Some(A), None).unwrap();
+    assert_eq!(title(&sup, "live_c"), "next");
+    let undone = sup.undo_live(Some(A), None).unwrap();
+    assert!(matches!(undone, LiveUndo::Removed { .. }), "{undone:?}");
+    assert_eq!(sup.settle_kept(), [("c".to_owned(), false)]);
+    assert_eq!((version(&sup, "c"), title(&sup, "c")), (3, "kept".into()));
+}
+
+#[test]
+fn a_kept_plugin_wakes_however_the_change_ends() {
+    let dir = TempDir::new("live-kept-wakes");
+    let (mut sup, _) = kept(&dir, &plain("kept"));
+    let start = |sup: &mut PluginSupervisor, source: &str| {
+        sup.read_kept_source(A, "c").unwrap();
+        put(sup, "c", source, Some(1));
+        sup.settle_kept();
+        assert!(sup.rests("c"));
+    };
+    start(&mut sup, &plain("next"));
+    sup.suspend_live(true);
+    sup.settle_kept();
+    assert!(!sup.rests("c"), "a pause shows what is installed");
+    sup.suspend_live(false);
+    sup.settle_kept();
+    assert!(sup.rests("c"));
+    sup.remove_live(Some(A), "c").unwrap();
+    sup.settle_kept();
+    assert!(!sup.rests("c"));
+
+    start(&mut sup, &plain("next"));
+    sup.end_live_session(A);
+    sup.settle_kept();
+    assert!(!sup.rests("c"));
+
+    start(&mut sup, &fails_later("next"));
+    click(&mut sup, "live_c");
+    for _ in 0..3 {
+        let _ = sup.refresh_view("live_c", &snapshot());
+    }
+    sup.settle_kept();
+    assert!(sup.plugin("live_c").unwrap().module.is_none());
+    assert!(!sup.rests("c"), "one that is down stands in for nothing");
+    // The fix goes on from the plugin again.
+    click(&mut sup, "c");
+    let head = sup.plugin("live_c").unwrap().live_health();
+    assert!(matches!(head, LiveHealth::RolledBack { .. }), "{head:?}");
+    put(&mut sup, "c", &plain("fixed"), Some(2));
+    assert_eq!(version(&sup, "live_c"), 3);
+}
+
+#[test]
+fn a_session_gets_no_more_from_a_kept_plugin_than_it_may_have_itself() {
+    let dir = TempDir::new("live-kept-scope");
+    let source = counter("kept", 1, READS_TERMINAL, "");
+    let (mut sup, _) = kept(&dir, &source);
+    assert_eq!(
+        sup.kept_module("c", LiveScope::Interface).unwrap_err().code,
+        LiveErrorCode::Refused
+    );
+    assert!(sup.takes_over("c", LiveScope::Interface).is_none());
+    sup.read_kept_source(A, "c").unwrap();
+    // What it knows stays with it.
+    let module = put(&mut sup, "c", &plain("next"), Some(1));
+    assert_eq!(module.state, "0");
+    assert_eq!(version(&sup, "live_c"), 1);
+    sup.remove_live(None, "c").unwrap();
+    // Its permission is not inherited, and it runs until the person says yes.
+    let asks = put(&mut sup, "c", &source, Some(1));
+    assert!(matches!(asks.health, LiveHealth::NeedsApproval { .. }));
+    assert!(sup.settle_kept().is_empty());
+    let request = sup.pending_approval("live_c").unwrap();
+    let start = sup
+        .approve_pending_job(
+            "live_c",
+            &request.source_hash,
+            &request.added_capabilities,
+            snapshot(),
+        )
+        .unwrap();
+    let prepared = on_worker(start).unwrap();
+    done(sup.commit_live(prepared, None, String::new()).unwrap());
+    assert_eq!(version(&sup, "live_c"), 2, "with the permission it goes on");
+    assert_eq!(sup.settle_kept(), [("c".to_owned(), true)]);
+}
+
+#[test]
+fn only_what_the_person_kept_unchanged_can_be_changed() {
+    let dir = TempDir::new("live-kept-limits");
+    let (mut sup, path) = installed(&dir, &plain("mine"));
+    // Not from a live session: a module of that name stays beside it, as ever.
+    assert!(sup.kept_plugins().is_empty() && sup.read_kept_source(A, "c").is_err());
+    put(&mut sup, "c", &plain("x"), None);
+    assert!(sup.settle_kept().is_empty());
+    sup.remove_live(None, "c").unwrap();
+
+    // Changed on disk while the plugin still runs the kept text.
+    sup.lockfile_mut().mark_kept("c", &plain("mine"));
+    sup.read_kept_source(A, "c").unwrap();
+    let late = on_worker(job(&sup, A, "c", &plain("next"), Some(1)).unwrap()).unwrap();
+    dir.write("c.mr", &plain("edited"));
+    let e = on_worker(job(&sup, A, "c", &plain("next"), Some(1)).unwrap()).unwrap_err();
+    assert!(e.message().contains(&*path.to_string_lossy()), "{e}");
+    // The same when it changes after the worker looked.
+    let LiveCommit::Again(again) = sup.commit_live(late, None, String::new()).unwrap() else {
+        panic!("the file changed");
+    };
+    assert!(
+        on_worker(*again)
+            .unwrap_err()
+            .message()
+            .contains("Change the file")
+    );
+    // And once the plugin runs the new text.
+    sup.reload_plugin("c").unwrap();
+    let e = job(&sup, A, "c", &plain("next"), Some(2)).unwrap_err();
+    assert!(e.message.contains("Change the file"), "{e:?}");
+    assert!(sup.kept_plugins().is_empty() && sup.live_modules().is_empty());
+}
+
+#[test]
+fn a_kept_plugin_takes_the_version_the_person_said_yes_to() {
+    let dir = TempDir::new("live-kept-offer");
+    let (mut sup, _) = kept(&dir, &plain("kept"));
+    sup.read_kept_source(A, "c").unwrap();
+    put(&mut sup, "c", &plain("next"), Some(1));
+    sup.settle_kept();
+    // It needs nothing new, and still asks.
+    assert_eq!(sup.offer_kept("live_c").as_deref(), Some("c"));
+    assert!(sup.withdraw_offer("c") && !sup.withdraw_offer("c"));
+    assert_eq!(
+        (title(&sup, "c"), sup.pending_approval("c")),
+        ("kept".into(), None)
+    );
+
+    sup.offer_kept("live_c").unwrap();
+    let request = sup.pending_approval("c").unwrap();
+    let (hash, caps) = (request.source_hash, request.added_capabilities);
+    assert!(sup.accept_offer("c", "other", &caps).is_err());
+    click(&mut sup, "live_c");
+    sup.accept_offer("c", &hash, &caps).unwrap();
+    assert_eq!((title(&sup, "c"), version(&sup, "c")), ("next".into(), 3));
+    let entry = sup.lockfile().get("c").unwrap();
+    assert_eq!(
+        entry.kept,
+        Some(zeile_plugin_host::source_sha256(&plain("next")))
+    );
+    assert!(sup.rests("c"), "until the module goes");
+    sup.remove_live(None, "c").unwrap();
+    sup.settle_kept();
+    assert_eq!(click(&mut sup, "c"), None);
 }

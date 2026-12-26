@@ -425,6 +425,7 @@ impl Controller {
         let job = match &mut task {
             Task::Put(put) => {
                 reaches = named_reads(&put.source).map(str::to_owned).collect();
+                self.take_over_storage(&name, Some(&put.session));
                 let (snapshot, parts) = self.live_snapshot(&name, "", &reaches);
                 seen = parts;
                 let scope = self.live.sessions.scope(&put.session);
@@ -441,16 +442,22 @@ impl Controller {
             Task::Edit(edit) => {
                 self.follow_live_modules();
                 // The module or the tab may have gone while the text waited.
-                let Some(base) = self.live_tab_base(edit.tab) else {
+                let Some(base) = self.live_edit_base(edit) else {
                     return;
                 };
+                let live = self.plugins.plugin(&name).and_then(|p| p.live());
+                let session = live.map(|live| live.session.as_str()).unwrap_or_default();
+                let scope = self.live.sessions.scope(session);
+                self.take_over_storage(&name, None);
                 reaches = named_reads(&edit.source).map(str::to_owned).collect();
                 let (snapshot, parts) = self.live_snapshot(&name, "", &reaches);
                 seen = parts;
                 let source = std::mem::take(&mut edit.source);
-                self.plugins.live_edit_job(&name, source, base, snapshot)
+                self.plugins
+                    .live_edit_job(&name, source, base, scope, snapshot)
             }
             Task::Start(approved) => {
+                self.take_over_storage(&name, None);
                 reaches.clone_from(approved);
                 let (snapshot, parts) = self.live_snapshot(&name, "", &reaches);
                 seen = parts;
@@ -615,10 +622,6 @@ impl Controller {
                 self.live
                     .sessions
                     .acted(&put.session, format!("{did} {}", bare(&name)));
-                let mut e = e;
-                if e.code == LiveErrorCode::Stale && self.head_is_yours(&name) {
-                    e.message += " The person edited it themselves: keep what they wrote.";
-                }
                 self.answer(put.caller, Err(e));
             }
             // The module's health has the reason, and its rollback is shown from there.
@@ -669,8 +672,9 @@ impl Controller {
                     self.answer(caller, Ok(LiveAnswer::Module(Box::new(report))));
                     return;
                 }
+                let place = put.place.clone();
                 (
-                    put.place.clone(),
+                    place.or_else(|| (!self.is_live(&name)).then(|| self.place_of(&name))),
                     put.note.clone(),
                     Author::Client(put.caller),
                 )
@@ -693,6 +697,13 @@ impl Controller {
         };
         let before = self.plugins.live_source(&name).map(|(n, _)| n);
         let was = before.map(|_| self.place_of(&name));
+        let old = self.plugins.plugin(&name).map(|p| p.version());
+        let first = self.runs_nothing(&name);
+        let session = match &run.task {
+            Task::Put(put) => Some(&*put.session),
+            _ => None,
+        };
+        self.take_over_storage(&name, session);
         match self.plugins.commit_live(prepared, place, note.clone()) {
             Ok(LiveCommit::Done(mut module)) => {
                 let change = Committed {
@@ -705,6 +716,16 @@ impl Controller {
                 module.timing.swap_us =
                     u64::try_from((run.ui_time + begun.elapsed()).as_micros()).unwrap_or(u64::MAX);
                 let waits = matches!(module.health, LiveHealth::NeedsApproval { .. });
+                if let Some(old) = old {
+                    self.carry_timers(&name, old);
+                }
+                if first && !waits {
+                    let kept = self.plugins.kept_behind(&name).map(|p| p.name.clone());
+                    if let Some(kept) = kept {
+                        self.copy_timers(&kept, &name);
+                    }
+                }
+                self.settle_kept();
                 self.live_committed(&name, module, change, &run.seen);
                 if let Task::Edit(edit) = &run.task {
                     self.live_edit_done(&name, edit, waits);
@@ -762,6 +783,33 @@ impl Controller {
         }
     }
 
+    fn runs_nothing(&self, module: &str) -> bool {
+        self.plugins
+            .plugin(module)
+            .is_none_or(|p| p.module.is_none())
+    }
+
+    /// Before the first version of live module `name` runs: what the kept plugin it will
+    /// stand in for has saved is there for it, if its session may see that. `session` is who
+    /// sent the change, when a client did.
+    fn take_over_storage(&mut self, name: &str, session: Option<&str>) {
+        let module = self.plugins.plugin(name);
+        let owner = module.and_then(|p| p.live()).map(|live| &*live.session);
+        let Some(session) = owner.or(session) else {
+            return;
+        };
+        if !self.runs_nothing(name) {
+            return;
+        }
+        let scope = self.live.sessions.scope(session);
+        if let Some(kept) = self.plugins.takes_over(name, scope) {
+            let saved = self.stored(&kept.name);
+            self.live.storage.insert(name.to_owned(), saved);
+        } else if module.is_none() {
+            self.live.storage.remove(name);
+        }
+    }
+
     /// Continues what a pause held back.
     pub(super) fn release_held(&mut self) {
         for (name, task) in std::mem::take(&mut self.live.held) {
@@ -771,7 +819,7 @@ impl Controller {
 
     /// Keeps the worker busy until the sender it returns is dropped.
     #[cfg(test)]
-    pub(super) fn hold_worker(&mut self, person: bool) -> Sender<()> {
+    pub(crate) fn hold_worker(&mut self, person: bool) -> Sender<()> {
         let (release, until) = channel();
         let ticket = self.live.work.ticket();
         self.submit(Sent {

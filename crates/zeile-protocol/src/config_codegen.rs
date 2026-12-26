@@ -362,7 +362,7 @@ fn differing_fields(a: &EditorConfig, b: &EditorConfig) -> String {
 }
 
 /// Replace `path` with `contents` through a temporary sibling file and one rename.
-fn write_file_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+pub fn write_file_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     // Replace what a symlink points at, not the link, so a linked config stays linked.
     let target = match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {

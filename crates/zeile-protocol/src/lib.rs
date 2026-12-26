@@ -67,6 +67,7 @@ pub use capability::{
 pub use codec::{DecodeError, HostCodec, from_host_value, to_host_value};
 pub use config_codegen::{
     is_rendered_config_mr, render_and_verify_config_mr, render_config_mr, write_config_mr_atomic,
+    write_file_atomic,
 };
 pub use contract::{editor_plugin_contract, editor_plugin_contract_json, verify_plugin_contract};
 pub use environment::{

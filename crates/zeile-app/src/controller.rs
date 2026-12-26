@@ -308,6 +308,10 @@ pub struct Controller {
     /// Plugin shown in the sidebar.
     pub(crate) sidebar_plugin: Option<String>,
     pub(crate) sidebar: Vec<SidebarPanel>,
+    /// Docked panels the person closed in this window, see [`Self::is_closed`].
+    pub(crate) closed_panels: BTreeSet<String>,
+    /// The panel the window should bring into view.
+    pub(crate) panel_request: Option<String>,
     pub(crate) overlay: Option<OverlayState>,
     pub(crate) gallery_job: Option<crate::gallery::GalleryJob>,
     pub(crate) last_env_launch: Option<EnvLaunchRecord>,
@@ -501,6 +505,8 @@ impl Controller {
             plugin_buffers: BTreeMap::new(),
             sidebar_plugin: None,
             sidebar: Vec::new(),
+            closed_panels: BTreeSet::new(),
+            panel_request: None,
             overlay: None,
             gallery_job: None,
             last_env_launch: None,
@@ -1014,9 +1020,13 @@ impl Controller {
     /// not answer a write (or reload) Zeile just made itself.
     pub(crate) fn remember_config_mtime(&mut self) {
         if let Some(path) = self.config.path().map(Path::to_path_buf) {
-            let m = mtime(&path);
-            self.mtimes.insert(path, m);
+            self.remember_mtime(&path);
         }
+    }
+
+    /// The same for another watched file Zeile just wrote.
+    pub(crate) fn remember_mtime(&mut self, path: &Path) {
+        self.mtimes.insert(path.to_path_buf(), mtime(path));
     }
 
     /// Reloads config or plugins whose files changed on disk.
@@ -1071,15 +1081,16 @@ impl Controller {
         if self.prompt.is_some() {
             return;
         }
-        self.prompt = self
-            .plugins
-            .pending_approvals()
-            .into_iter()
-            .find(|request| self.may_prompt_for(&request.name))
-            .map(|request| self.prompt_state(request));
-        if self.prompt.is_some() {
-            self.ws.keymap_mut().reset_pending();
+        let mut waiting = self.plugins.pending_approvals().into_iter();
+        if let Some(request) = waiting.find(|r| self.may_prompt_for(&r.name)) {
+            self.open_prompt(request);
         }
+        self.bump();
+    }
+
+    pub(crate) fn open_prompt(&mut self, request: ApprovalRequest) {
+        self.prompt = Some(self.prompt_state(request));
+        self.ws.keymap_mut().reset_pending();
         self.bump();
     }
 
@@ -1104,8 +1115,9 @@ impl Controller {
         if (approve || state.ui.ask.is_some()) && !state.armed() {
             return;
         }
+        let req = state.request.clone();
+        let answered = self.answer_words(&req, approve);
         if approve {
-            let req = state.request.clone();
             self.prompt = None;
             if self.is_live(plugin) {
                 let result = self.plugins.approve_pending_checked(
@@ -1115,14 +1127,21 @@ impl Controller {
                 );
                 match result {
                     Ok(()) => {
+                        if let Some(answered) = answered {
+                            self.permission_answered(answered);
+                        }
                         self.start_approved_live(plugin, req.capabilities.externs);
                         self.status(Severity::Info, format!("approved {plugin}"));
                     }
                     Err(e) => self.approval_refused(plugin, e),
                 }
+            } else if self.plugins.has_offer(plugin) {
+                self.replace_kept(&req);
             } else {
                 self.start_approved(req);
             }
+        } else if self.refuse_kept(plugin) {
+            self.prompt = None;
         } else {
             self.prompt = None;
             let live = self.is_live(plugin);
@@ -1135,6 +1154,9 @@ impl Controller {
             match self.plugins.deny_pending(plugin) {
                 Ok(_) if live => {
                     self.live_denied(plugin);
+                    if let Some(answered) = answered {
+                        self.permission_answered(answered);
+                    }
                     self.status(Severity::Info, format!("{plugin}: change not allowed"));
                 }
                 Ok(DenyOutcome::KeptPrevious { .. }) => self.status(
@@ -1171,11 +1193,15 @@ impl Controller {
         }
     }
 
-    /// The version of installed `plugin` the person approved runs now.
-    pub(crate) fn plugin_approved(&mut self, plugin: &str) {
+    pub(crate) fn save_lockfile(&self) {
         if let Some(path) = &self.opts.lockfile_path {
             let _ = self.plugins.lockfile().save(path);
         }
+    }
+
+    /// The version of installed `plugin` the person approved runs now.
+    pub(crate) fn plugin_approved(&mut self, plugin: &str) {
+        self.save_lockfile();
         if self.config.config().layout.sidebar_panel == plugin {
             self.mount_layout_panel();
         }
@@ -1673,28 +1699,35 @@ impl Controller {
                     self.reload_buffer(id);
                     self.follow_external_edit(path, old.as_deref());
                 }
-                Some(DiskState::ExternallyModified) => self.reload_buffer(id),
-                Some(DiskState::Conflict) => {
-                    self.conflict = Some((
-                        id,
-                        ConflictBanner {
-                            path: self.rel_path(path),
-                            live: None,
-                        },
-                    ));
-                }
                 Some(DiskState::Missing) if kind == WatchEventKind::Removed => {
                     self.ws.set_status(
                         Severity::Warning,
                         format!("{} was deleted on disk", self.rel_path(path)),
                     );
                 }
-                _ => {}
+                Some(state) => self.disk_changed(id, path, state),
+                None => {}
             }
         }
         if self.git_status_request.is_none() || self.plugin_buffers.contains_key("git_status") {
             self.hub.git_refresh();
             self.refresh_git_status();
+        }
+    }
+
+    /// Shows what somebody else wrote to the file of buffer `id`, or asks when there are
+    /// unsaved edits.
+    pub(crate) fn disk_changed(&mut self, id: BufferId, path: &Path, state: DiskState) {
+        match state {
+            DiskState::ExternallyModified => self.reload_buffer(id),
+            DiskState::Conflict => {
+                let banner = ConflictBanner {
+                    path: self.rel_path(path),
+                    live: None,
+                };
+                self.conflict = Some((id, banner));
+            }
+            DiskState::Clean | DiskState::Missing => {}
         }
     }
 
@@ -2244,7 +2277,14 @@ impl Controller {
         }
         match &req.command {
             CommandId::Save => self.save_live_tab(req.buffer_id, false),
-            CommandId::SaveAll => self.save_live_tabs(),
+            CommandId::SaveAll => {
+                // The files were written first, and saving the tabs has news of its own.
+                let failed = self.ws.status().filter(|s| s.severity == Severity::Error);
+                if let Some(why) = failed.map(|s| s.text.clone()) {
+                    self.toast("error", "Some files were not saved", &why);
+                }
+                self.save_live_tabs();
+            }
             CommandId::OpenFilePicker => self.open_file_picker(),
             CommandId::OpenGlobalSearch => self.open_global_search(),
             CommandId::OpenCommandPalette => self.open_command_palette(),
@@ -2301,7 +2341,13 @@ impl Controller {
                     self.plugin_key(&plugin, "Enter", line);
                 }
             }
-            CommandId::Quit => self.save_session(),
+            CommandId::Quit => {
+                if self.unkept_code().is_empty() || !self.ws.take_back_quit() {
+                    self.save_session();
+                } else {
+                    self.on_close_request();
+                }
+            }
             CommandId::ToggleZenMode => self.toggle_zen(),
             CommandId::ToggleMinimalMode => self.toggle_minimal(),
             CommandId::ToggleCompactChrome => self.toggle_compact(),
@@ -2364,7 +2410,7 @@ impl Controller {
                     },
                     "plugin-mode" => self.toggle_plugin_mode(arg),
                     "plugin-source" => self.inspect_plugin_source(arg, ""),
-                    _ => self.show_sidebar(arg),
+                    _ => self.panel_line(arg),
                 }
                 true
             }
@@ -2885,10 +2931,9 @@ impl Controller {
         let Some((id, banner)) = self.conflict.take() else {
             return;
         };
-        if self.decide_live_conflict(id, reload) {
-            return;
-        }
-        if reload {
+        if banner.live.is_some() {
+            self.decide_live_conflict(id, reload);
+        } else if reload {
             self.reload_buffer(id);
         } else {
             self.status(
@@ -2921,10 +2966,10 @@ impl Controller {
                     self.bump();
                     return true;
                 }
-                (LogicalKey::Enter, _)
-                    if armed && state.moved_at.is_none_or(|at| at.elapsed() >= CHOICE_REST) =>
-                {
-                    Some(ask.on_yes)
+                // Too early it is no answer, but it is no typing either: the choice stays.
+                (LogicalKey::Enter, _) if plain => {
+                    let rested = state.moved_at.is_none_or(|at| at.elapsed() >= CHOICE_REST);
+                    (armed && rested).then_some(ask.on_yes)
                 }
                 (LogicalKey::Escape, _) => Some(false),
                 _ => {
@@ -3263,8 +3308,17 @@ impl EditorHost for Controller {
             .then_some(UiCommand::RunCommand(CommandId::ExportWrappedPng))
     }
 
+    fn panel_closed(&self, name: &str) -> bool {
+        self.is_closed(name)
+    }
+
+    fn take_panel_request(&mut self) -> Option<String> {
+        self.panel_request.take()
+    }
+
     fn dock_panel(&self, name: &str) -> Option<SidebarPanel> {
         if self.sidebar_plugin.as_deref() == Some(name)
+            || self.is_closed(name)
             || !(self.config.config().layout.panels.contains_key(name) || self.live_docked(name))
             || self
                 .plugin_buffer(name)
@@ -3278,9 +3332,15 @@ impl EditorHost for Controller {
             .plugin(name)
             .filter(|p| p.is_runnable() && (p.last_error.is_none() || p.live().is_some()))?;
         let view = p.view.as_ref()?;
+        // What came from a live session goes on under the title it had there.
+        let titled = p.live().is_some() || self.plugins.lockfile().is_kept(name);
         Some(SidebarPanel {
             plugin: name.into(),
-            title: view.title.clone(),
+            title: if titled {
+                view.title.clone()
+            } else {
+                name.into()
+            },
             document: crate::plugins::sidebar_document(name, view, view.panel.nodes.is_empty()),
         })
     }
@@ -3308,13 +3368,13 @@ impl EditorHost for Controller {
         if self.force_quit {
             return true;
         }
-        let dirty = self.dirty_buffers();
-        if dirty == 0 {
+        let (dirty, live) = (self.dirty_buffers(), self.unkept_code());
+        if dirty == 0 && live.is_empty() {
             return true;
         }
         self.close_overlay();
         self.ws.keymap_mut().reset_pending();
-        self.quit_confirm = Some(QuitConfirm { dirty });
+        self.quit_confirm = Some(QuitConfirm { dirty, live });
         self.bump();
         false
     }
@@ -3343,6 +3403,10 @@ impl EditorHost for Controller {
 
     fn typed(&mut self) {
         self.studio.last_input = Some(Instant::now());
+    }
+
+    fn hold_questions(&mut self, hold: bool) {
+        self.hold_live_questions(hold);
     }
 
     fn take_live_ask_request(&mut self) -> bool {
@@ -3546,6 +3610,10 @@ impl EditorHost for Controller {
                     p.folds
                         .retain(|&(s, _)| s + 1 != start_line && s != start_line);
                 }
+            }
+            UiCommand::ClosePanel(name) => self.close_panel(&name),
+            UiCommand::OpenPanel(name) => {
+                self.open_closed_panel(&name);
             }
             UiCommand::OpenPluginBuffer(name) => self.toggle_plugin_buffer(&plugin_name(&name)),
             UiCommand::OpenFilePicker => self.open_file_picker(),

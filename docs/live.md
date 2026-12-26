@@ -19,11 +19,11 @@ A *live module* is one such addition: a small Morrow program with the same inter
 
 ### Ask field
 
-Press `Ctrl+Alt+Space`, or `Cmd+I` on a Mac. Type what you want and press Enter. You can also find it in the command palette: search for “change” or “ask”. The field shows which agent gets your request. The first one starts a new thread with your default provider. That thread may change the window but not your text.
+Press `Ctrl+Alt+Space`, or `Cmd+I` on a Mac. Type what you want and press Enter. You can also find it in the command palette: search for “change” or “ask”. A longer request wraps, and `Shift+Enter` starts a new line. The field shows which agent gets your request. The first one starts a new thread with your default provider. That thread may change the window but not your text.
 
 An empty field has a few ideas that fit the open file. Choose one with `Down` and Enter, or click it. It goes into the field, so you can change it first. Press Enter again to send it. `Up` brings back what you asked before in this window, and `Down` returns to what you were writing.
 
-The agent works in the background. The bar at the bottom shows what it does, and **Stop** ends its work. What it changed until then stays. When it is done, a message says what is new. **Show** takes you to the new panel, and **Ask for more** opens the field again.
+The agent works in the background. The bar at the bottom shows what it does, and **Stop** ends its work. What it changed until then stays. If another request of yours was waiting, a message offers it again. When it is done, a message says what is new. **Show** takes you to the new panel, and **Ask for more** opens the field again. If the agent asks you something, choose **Answer**. The question then stands above the field. If the change still needs your permission, the message says so instead, and shows the result after your answer.
 
 You need Claude Code, Codex or Pi for this. If none is installed, the field says so and looks again each time you open it.
 
@@ -121,7 +121,7 @@ This panel lists the lines with `TODO` in the open file. Click one to go there.
    live_todos · generation 1 · running · 11.3 ms
    ```
 
-   The panel appears on the right. Click a line in it. The cursor goes there.
+   The panel appears on the right. In a narrow window it folds into a bar above the status line, and a click on its name opens it. Click a line in it. The cursor goes there.
 
 5. Type a new `TODO` comment in your file. The panel does not show it yet, because a module draws again only when you use it. Add this line below `import editor` in `todos.mr` and save:
 
@@ -186,13 +186,25 @@ While a client is connected or a live module runs, a bar at the bottom of the wi
 | **Keep the look** | Writes look changes to `config.mr`. Click a look change in the bar to find this button. | `:live keep look` |
 | **End** | Disconnects the clients and removes everything you did not keep. The button asks for a second click if there is something to lose. | `:live end` |
 
-`Ctrl+Alt+Escape` (`Ctrl+Option+Escape` on a Mac) pauses at any time, also while Zeile asks you something. Use it when a module gets in your way. If a client is just asking to connect, this also denies it. Resuming takes a click or the command.
+`Ctrl+Alt+Escape` (`Ctrl+Option+Escape` on a Mac) pauses at any time, also while Zeile asks you something. Use it when a module gets in your way. If a client is just asking to connect, this also denies it. Resuming takes a click, the command, or Enter in the Ask field once you typed a wish.
 
 `:live end` ends at once, without a second question.
 
 If you wrote `config.mr` yourself, Zeile does not edit it. **Keep** then shows you the line to add.
 
+To put a panel aside without removing it, [close it](layout.md#close-a-panel-and-open-it-again) with the `x` in its header or with “Close panel” in the command palette. The module keeps running, and its changes stay in the bar. Search for “Open panel” to get it back. New versions of the module do not open it. Zeile tells the agent that you closed it.
+
 A live module stays when its client disconnects. You can still undo, keep or end it.
+
+## Change something you kept
+
+Ask an agent for the change as before, such as “make the timer 15 minutes”. The new version takes the place and the size of the one you kept and goes on with its state. A panel you closed stays closed. Your plugin rests meanwhile. **Undo**, **Pause** and **End** bring it back, and so does a version that keeps failing.
+
+Choose **Keep** to have the new version next time too. Zeile asks before it replaces the file of the plugin.
+
+This works for plugins that you kept from a live session, in this version of Zeile or a later one, as long as nobody changed their file. If you edited the file yourself, a client cannot take the place of the plugin. The agent then has to change the file. Clients cannot change any other plugin.
+
+To change it yourself, type `:live edit todos`, or search for “Edit kept module” in the command palette. That opens the file of the plugin.
 
 ## Edit the code yourself
 
@@ -200,7 +212,7 @@ You do not need an agent for a small change to a module. Click its change in the
 
 The code opens in a tab such as `todos.mr (live)`. Save it as you save a file, and Zeile checks it, runs its tests and replaces the running version. The state stays. The timeline lists the change as yours, and **Undo** takes it back.
 
-If the code has an error or a test fails, the running version stays. Zeile marks the line and checks again while you type. If your code needs another permission, Zeile asks you, as it does for an agent.
+If the code has an error or a test fails, the running version stays. Zeile marks the line and checks again while you type. If your code needs another permission, Zeile asks you, as it does for an agent. Your text counts as unsaved until you say yes.
 
 An agent may change the same module while you edit it:
 
@@ -208,7 +220,7 @@ An agent may change the same module while you edit it:
 - With unsaved edits, your text stays. When you save, choose **Use Mine** to replace the agent's version, or **Use Theirs** to show it in the tab. You can undo both.
 - An agent that has not seen your version cannot replace it. It has to read your code first. It cannot undo your version or remove the module while your version runs.
 
-Your edits last as long as the module. To have them next time, choose **Keep**. The tab then becomes the file of the plugin. If the module goes away, your code stays in the tab as unsaved text.
+Your edits last as long as the module. To have them next time, choose **Keep**. The tab then becomes the file of the plugin. Edits you have not saved are not part of the kept version: they stay in the tab until you save it. If the module goes away, your code stays in the tab as unsaved text. Zeile asks before it closes while a module runs your version and you have not kept it.
 
 ## What a client may do
 
@@ -226,11 +238,13 @@ Some things need another answer from you for each module:
 - run something in a terminal, change Git or a pull request, or switch the project
 - send a signal to an installed plugin
 
-The permission window for a live module waits until you stop typing, and is made so that typing on does not allow anything. **Deny** is selected first. Choose with `Tab` or the left and right arrow keys, wait half a second and press Enter. Any other key goes back to **Deny**.
+While you type, a question about a live module waits in the live bar. Choose **Review** there, or press `F6` to reach it. Without typing for three seconds, and with the Ask field closed, the permission window opens on its own. If you type on, the window goes away, your text goes where you were typing, and the question is back in the bar.
+
+**Deny** is selected first. Choose with `Tab` or the left and right arrow keys, wait half a second and press Enter. If you press Enter too early, your choice stays and the half second starts again. Typing never allows anything.
 
 If you deny this, the agent cannot send the same code again on its own. Ask the agent for it again if you change your mind, and Zeile shows the question once more.
 
-A client can never answer such a question, save your files, keep its own changes, control agents or plugins, or change a module that belongs to someone else. It cannot replace Agent Studio either.
+A client can never answer such a question, save your files, keep its own changes, control agents, or change a module that belongs to someone else. The only plugins it can change are [those you kept](#change-something-you-kept). It cannot replace Agent Studio either.
 
 It can change the theme, the fonts and their size, the line numbers and indent guides, and where the bars and the sidebar sit. These changes apply until the session ends. If you change the same setting yourself, yours wins.
 
@@ -248,8 +262,7 @@ Clients connect through a socket in a private folder that only your user account
 ## Limits
 
 - Live changes are lost when you quit Zeile, unless you keep them.
-- After **Keep**, the plugin goes on where the live module was. It takes over the state, running timers and what the module stored with `editor.storage_set`. The state itself is not saved, so after a restart the plugin starts from `init` with what it stored. It also starts from `init` if the module changed before you approved the plugin.
-- A client can run 16 modules at a time, each with up to 256 KiB of source. Up to four modules can sit at the edges of the window.
+- After **Keep**, the plugin goes on where the live module was, under the same title. It takes over the state, running timers and what the module stored with `editor.storage_set`. The state itself is not saved, so after a restart the plugin starts from `init` with what it stored. It also starts from `init` if the module changed before you approved the plugin.
+- A client can run 16 modules at a time, each with up to 256 KiB of source. Up to four panels can sit at the edges of the window, your own included. Panels at the same edge [share a column](layout.md#keep-several-tools-open), and in a small window they fold into a bar.
 - Undo goes back up to 20 versions of a module.
-- A new version of a module ends its [timers](events.md#timers). Start them again with its button.
 - It works on Linux and macOS. On Windows, Zeile says that live sessions are not supported.

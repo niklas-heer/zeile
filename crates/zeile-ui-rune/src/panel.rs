@@ -79,6 +79,41 @@ impl PanelInputs {
             .borrow_mut()
             .retain(|k, _| live_splits.contains(k));
     }
+    /// Keeps the edits in `plugin`'s panel while it is out of sight, behind a tab say.
+    pub(crate) fn keep(&self, plugin: &str) {
+        let of = |key: &str| {
+            key.strip_prefix(plugin)
+                .is_some_and(|rest| rest.starts_with(':'))
+        };
+        let mut mounted = self.mounted.borrow_mut();
+        for (key, entry) in self.entries.borrow_mut().iter_mut() {
+            if of(key) {
+                entry.edit.focused = false;
+                mounted.insert(key.clone());
+            }
+        }
+        let splits = self.splits.borrow();
+        let kept = splits.keys().filter(|key| of(key)).cloned();
+        self.mounted_splits.borrow_mut().extend(kept);
+    }
+    /// Hands the edits in the panel of `old` to that of `new`, which runs in its place.
+    pub(crate) fn rename(&self, old: &str, new: &str) {
+        fn all<V>(map: &RefCell<HashMap<String, V>>, old: &str, new: &str) {
+            let mut map = map.borrow_mut();
+            let keys = map.keys().filter_map(|key| {
+                let renamed = crate::dock::renamed(key, old, new)?;
+                Some((key.clone(), renamed))
+            });
+            for (key, renamed) in keys.collect::<Vec<_>>() {
+                if let Some(value) = map.remove(&key) {
+                    map.insert(renamed, value);
+                }
+            }
+        }
+        all(&self.entries, old, new);
+        all(&self.splits, old, new);
+        all(&self.drawing_sizes, old, new);
+    }
     pub(crate) fn drawing_size(&self, key: &str) -> Option<[f32; 2]> {
         self.mounted_drawings.borrow_mut().insert(key.to_owned());
         self.drawing_sizes.borrow().get(key).copied()
