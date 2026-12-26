@@ -86,6 +86,24 @@ impl Controller {
         self.bump();
     }
 
+    /// Shows the panel of `name`: in front where it docks, or in the sidebar if it has no
+    /// edge of its own.
+    pub(crate) fn open_panel(&mut self, name: &str) {
+        let running = self.running_name(name);
+        if self.docked_view(&running).is_some() {
+            self.status(Severity::Info, format!("{} is open", bare(&running)));
+            self.bring_forward(&running);
+        } else {
+            self.show_sidebar(name);
+        }
+    }
+
+    fn bring_forward(&mut self, name: &str) {
+        self.leave_zen_for_panel();
+        self.panel_request = Some(name.to_owned());
+        self.bump();
+    }
+
     /// Puts the closed panel of `name` back where it docks. Returns `false` when it is not
     /// closed.
     pub(crate) fn open_closed_panel(&mut self, name: &str) -> bool {
@@ -105,10 +123,10 @@ impl Controller {
         }
         let owner = self.panel_owner(name).to_owned();
         self.closed_panels.remove(&owner);
-        self.leave_zen_for_panel();
         self.refresh_plugin_now(name);
-        self.panel_request = Some(name.to_owned());
-        self.bump();
+        // The line that said how to open it is out of date.
+        self.status(Severity::Info, format!("Opened {}", bare(name)));
+        self.bring_forward(name);
         true
     }
 
@@ -124,7 +142,7 @@ impl Controller {
         if !close {
             let live = live_plugin_name(name).filter(|live| self.is_closed(live));
             let name = live.unwrap_or_else(|| name.to_owned());
-            self.show_sidebar(&name);
+            self.open_panel(&name);
             return;
         }
         let open = self.open_panels();
@@ -206,9 +224,70 @@ mod tests {
         let rows = pick(&mut c, "open panel");
         assert_eq!(rows[0], "Open panel: diagnostics");
         assert_eq!(c.open_panels(), ["diagnostics", "outline"]);
+        assert_eq!(status(&c), "Opened diagnostics", "not that it is closed");
         // The window brings it to the front of its column.
         assert_eq!(c.take_panel_request().as_deref(), Some("diagnostics"));
         assert_eq!(c.take_panel_request(), None);
+    }
+
+    #[test]
+    fn the_palette_has_one_row_to_open_a_panel_and_closed_ones_come_first() {
+        let mut c = controller("panels-one-row");
+        let dir = crate::test_dir("panels-one-row-plugins");
+        for name in ["alpha", "beta", "gamma"] {
+            let path = dir.join(format!("{name}.mr"));
+            let source = "import editor\n\
+                pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }\n\
+                pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { state }\n\
+                pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {\n\
+                    editor.PluginView(title: \"Mine\", panel: editor.list_panel(\"sidebar\", []))\n\
+                }\n";
+            std::fs::write(&path, source).unwrap();
+            c.plugins.load_from_file(name, &path).unwrap();
+            if !c.plugins.plugin(name).unwrap().is_runnable() {
+                c.plugins.approve_plugin(name).unwrap();
+            }
+        }
+        let mut next = c.config.config().clone();
+        next.layout.panels.clear();
+        for name in ["beta", "gamma"] {
+            let side = zeile_protocol::SidebarSide::Right;
+            next.layout.panels.insert(name.into(), side);
+        }
+        assert!(c.use_config(&next));
+        c.refresh_open_plugins();
+        assert_eq!(c.open_panels(), ["beta", "gamma"]);
+        c.close_panel("gamma");
+
+        // Alpha has no edge of its own and beta is open already.
+        let rows = pick(&mut c, "open panel");
+        assert_eq!(status(&c), "Opened gamma");
+        let ours = rows.iter().filter(|r| {
+            let opens = r.contains("Open panel") || r.contains("Show panel");
+            opens && ["alpha", "beta", "gamma"].iter().any(|n| r.contains(n))
+        });
+        let expected = ["Open panel: gamma", "Open panel: alpha", "Show panel: beta"];
+        assert_eq!(ours.collect::<Vec<_>>(), expected);
+        c.close_panel("gamma");
+        // The name finds it too, before and after the words.
+        for query in ["gamma open", "open gamma", "gamma"] {
+            assert!(
+                pick(&mut c, query).contains(&"Open panel: gamma".to_owned()),
+                "{query}"
+            );
+            c.close_panel("gamma");
+        }
+
+        // One that is open comes to the front where it is.
+        c.take_panel_request();
+        assert_eq!(pick(&mut c, "beta show")[0], "Show panel: beta");
+        assert_eq!(c.take_panel_request().as_deref(), Some("beta"));
+        assert_eq!(c.sidebar_plugin, None, "and does not go to the sidebar");
+        c.panel_line("beta");
+        assert_eq!(c.take_panel_request().as_deref(), Some("beta"));
+        assert_eq!(c.sidebar_plugin, None);
+        c.panel_line("alpha");
+        assert_eq!(c.sidebar_plugin.as_deref(), Some("alpha"));
     }
 
     #[test]
@@ -222,6 +301,7 @@ mod tests {
         assert_eq!(c.stands_in_for("live_outline"), Some("outline"));
         assert_eq!(c.stands_in_for("outline"), None);
     }
+
     #[test]
     fn the_command_line_closes_by_name_and_opens_where_it_docked() {
         let mut c = controller("panels-line");

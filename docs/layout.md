@@ -161,4 +161,6 @@ You can close a docked or floating panel in four ways:
 
 To open the panel again, search for “Open panel” in the command palette or type `:panel outline`. It returns to its edge.
 
+“Show panel” in the command palette, or `:panel NAME`, also brings a docked panel to the front that is behind a tab or in the bar.
+
 Closing only hides the panel in this window. The plugin stays installed, and `config.mr` stays as it is, so the panel is back when you start Zeile again. To remove it for good, delete its line from `panels`.

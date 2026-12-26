@@ -1578,20 +1578,7 @@ impl Controller {
         }
         let commands: Vec<(PickerRow, PaletteEntry)> =
             if query.trim().chars().count() >= MIXED_COMMANDS_MIN_QUERY {
-                let mut rows: Vec<(PickerRow, PaletteEntry)> = self
-                    .palette_rows(query)
-                    .into_iter()
-                    .map(|(r, c)| (r, PaletteEntry::Command(c)))
-                    .collect();
-                for (score, row, entry) in self.application_rows(query) {
-                    let pos = rows
-                        .iter()
-                        .position(|(r, _)| {
-                            palette_match(query, &r.label).map_or(0, |(s, _)| s + 1) < score
-                        })
-                        .unwrap_or(rows.len());
-                    rows.insert(pos, (row, entry));
-                }
+                let mut rows = self.every_command_row(query);
                 rows.truncate(MIXED_COMMANDS);
                 rows
             } else {
@@ -1663,23 +1650,27 @@ impl Controller {
         (rows, entries, status.join(" · "))
     }
 
+    /// [`Self::palette_rows`] and [`Self::application_rows`], best match first.
+    fn every_command_row(&self, query: &str) -> Vec<(PickerRow, PaletteEntry)> {
+        let commands = self.palette_rows(query).into_iter().map(|(row, command)| {
+            let score = palette_match(query, &row.label).map_or(0, |(s, _)| s + 1);
+            (score, row, PaletteEntry::Command(command))
+        });
+        let mut rows: Vec<_> = commands.collect();
+        for new in self.application_rows(query) {
+            let better = rows.iter().position(|(score, ..)| *score < new.0);
+            let at = better.filter(|_| !query.trim().is_empty());
+            rows.insert(at.unwrap_or(rows.len()), new);
+        }
+        rows.into_iter()
+            .map(|(_, row, entry)| (row, entry))
+            .collect()
+    }
+
     /// `>`: every palette command, best match first, then the settings the query names.
     fn command_rows(&self, query: &str) -> PaletteRows {
-        let (mut rows, commands): (Vec<PickerRow>, Vec<CommandId>) =
-            self.palette_rows(query).into_iter().unzip();
-        let mut entries: Vec<PaletteEntry> =
-            commands.into_iter().map(PaletteEntry::Command).collect();
-        for (score, row, entry) in self.application_rows(query) {
-            let pos = if query.trim().is_empty() {
-                rows.len()
-            } else {
-                rows.iter()
-                    .position(|r| palette_match(query, &r.label).map_or(0, |(s, _)| s + 1) < score)
-                    .unwrap_or(rows.len())
-            };
-            rows.insert(pos, row);
-            entries.insert(pos, entry);
-        }
+        let (mut rows, mut entries): (Vec<PickerRow>, Vec<PaletteEntry>) =
+            self.every_command_row(query).into_iter().unzip();
         if query.trim().chars().count() >= MIXED_COMMANDS_MIN_QUERY {
             for (row, id) in self.matching_settings(query, false) {
                 rows.push(row);
@@ -1690,8 +1681,8 @@ impl Controller {
         (rows, entries, status)
     }
 
-    /// [`application_rows`], one row for each live module whose code can be edited, and one
-    /// for each panel that can be closed or opened again.
+    /// [`application_rows`], one row for each live module whose code can be edited, and the
+    /// [`Self::panel_rows`].
     fn application_rows(&self, query: &str) -> Vec<(i64, PickerRow, PaletteEntry)> {
         let live = self.plugins.live_modules().into_iter().filter_map(|m| {
             let name = crate::live::bare(&m.name);
@@ -1716,34 +1707,73 @@ impl Controller {
                 PaletteEntry::EditLive(p.name.clone()),
             )
         });
-        let closing = self.open_panels().into_iter().filter_map(|plugin| {
-            let name = crate::live::bare(&plugin);
-            application_row(
-                query,
-                &format!("Close panel: {name}"),
-                &format!("panel close {name}"),
-                "close hide panel dock",
-                "Panels",
-                PaletteEntry::ClosePanel(plugin.clone()),
-            )
-        });
-        let opening = self.closed_panels.iter().filter_map(|plugin| {
-            let name = crate::live::bare(plugin);
-            application_row(
-                query,
-                &format!("Open panel: {name}"),
-                &format!("panel {name}"),
-                "open show closed panel dock",
-                "Panels",
-                PaletteEntry::OpenPanel(plugin.clone()),
-            )
-        });
         application_rows(query)
             .chain(live)
             .chain(kept)
-            .chain(closing)
-            .chain(opening)
+            .chain(self.panel_rows(query))
             .collect()
+    }
+
+    /// One row for each panel: what can be done with it now. Closed ones come before other
+    /// plugins that have a panel to open.
+    fn panel_rows(&self, query: &str) -> Vec<(i64, PickerRow, PaletteEntry)> {
+        let row = |verb: &str, detail: &str, words: &str, entry| {
+            let (PaletteEntry::OpenPanel(plugin) | PaletteEntry::ClosePanel(plugin)) = &entry
+            else {
+                return None;
+            };
+            let name = crate::live::bare(plugin);
+            let command = CommandId::OpenPluginPanel(plugin.clone());
+            let opens = matches!(entry, PaletteEntry::OpenPanel(_));
+            let hint = opens.then(|| self.shortcut_for(&command)).flatten();
+            // The name can also come before the words.
+            let (score, mut row, entry) = application_row(
+                query,
+                &format!("{verb} panel: {name}"),
+                &format!("{detail} {name}"),
+                &format!("{name} {words}"),
+                "Panels",
+                entry,
+            )?;
+            row.hint = hint.unwrap_or_default();
+            Some((score, row, entry))
+        };
+        let open = self.open_panels();
+        let closing = open.iter().cloned().filter_map(|plugin| {
+            let words = "close hide panel dock";
+            row(
+                "Close",
+                "panel close",
+                words,
+                PaletteEntry::ClosePanel(plugin),
+            )
+        });
+        let words = "open show closed panel dock";
+        let closed: Vec<_> = self
+            .closed_panels
+            .iter()
+            .filter_map(|p| row("Open", "panel", words, PaletteEntry::OpenPanel(p.clone())))
+            .collect();
+        let least = closed.iter().map(|(score, ..)| *score).min();
+        let others = self.plugins.active_plugins().filter(|p| {
+            let shown = open.contains(&p.name) || self.is_closed(&p.name);
+            !p.builtin && !shown && self.extension(&p.name).is_some()
+        });
+        let others = others.filter_map(|p| {
+            let name = p.name.clone();
+            let (score, row, entry) = row("Open", "panel", words, PaletteEntry::OpenPanel(name))?;
+            Some((least.map_or(score, |least| score.min(least)), row, entry))
+        });
+        // Not every open panel is in view.
+        let docked = open.iter().filter(|name| self.docked_view(name).is_some());
+        let docked = docked.filter_map(|p| {
+            let words = "show open panel tab front";
+            row("Show", "panel", words, PaletteEntry::OpenPanel(p.clone()))
+        });
+        let docked = docked
+            .map(|(score, row, entry)| (least.map_or(score, |least| score.min(least)), row, entry));
+        let rows = closing.chain(closed.iter().cloned());
+        rows.chain(others).chain(docked).collect()
     }
 
     /// `,`: every setting of the catalog with its live value, best match first.
@@ -2259,9 +2289,7 @@ impl Controller {
                     self.edit_live(Some(name));
                 }
                 Some(PaletteEntry::ClosePanel(name)) => self.close_panel(name),
-                Some(PaletteEntry::OpenPanel(name)) => {
-                    self.open_closed_panel(name);
-                }
+                Some(PaletteEntry::OpenPanel(name)) => self.open_panel(name),
                 Some(PaletteEntry::Environments) => self.open_environments(),
                 #[cfg(target_os = "macos")]
                 Some(PaletteEntry::InstallCli) if self.opts.system => zeile_app::install_mac_cli(),

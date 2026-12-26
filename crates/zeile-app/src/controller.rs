@@ -2293,7 +2293,7 @@ impl Controller {
             CommandId::PluginMode(name) => self.toggle_plugin_mode(name),
             CommandId::InspectPlugin(name) => self.inspect_plugin_source(name, ""),
             CommandId::OpenPluginBuffer(name) => self.open_plugin_buffer(&plugin_name(name)),
-            CommandId::OpenPluginPanel(name) => self.show_sidebar(&plugin_name(name)),
+            CommandId::OpenPluginPanel(name) => self.open_panel(&plugin_name(name)),
             CommandId::OpenThemePicker => self.open_theme_picker(),
             CommandId::OpenKeymapPicker => self.open_keymap_picker(),
             CommandId::OpenInspector => self.toggle_inspector(),
@@ -3603,9 +3603,7 @@ impl EditorHost for Controller {
                 }
             }
             UiCommand::ClosePanel(name) => self.close_panel(&name),
-            UiCommand::OpenPanel(name) => {
-                self.open_closed_panel(&name);
-            }
+            UiCommand::OpenPanel(name) => self.open_panel(&name),
             UiCommand::OpenPluginBuffer(name) => self.toggle_plugin_buffer(&plugin_name(&name)),
             UiCommand::OpenFilePicker => self.open_file_picker(),
             UiCommand::OpenGlobalSearch => self.open_global_search(),
