@@ -362,8 +362,8 @@ impl Controller {
             self.live_module_gone(&live);
             self.sweep_sessions();
         }
-        self.refresh_plugin_now(name);
         self.arrange_live_modules();
+        self.refresh_plugin_now(name);
         if written {
             self.status(Severity::Info, format!("Kept {name}. It loads at startup."));
         }

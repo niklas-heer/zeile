@@ -42,6 +42,14 @@ impl Window {
         std::fs::read_to_string(self.file(name)).unwrap()
     }
 
+    fn told(&self) -> String {
+        let toasts = self.c.toasts();
+        let told = toasts
+            .iter()
+            .map(|t| format!("{}: {}\n", t.title, t.detail));
+        told.collect()
+    }
+
     fn undo(&mut self) {
         self.press(LiveCmd::Undo { to: None });
     }
@@ -114,6 +122,7 @@ fn timers_and_saved_data_go_on_under_a_change_and_after_it() {
     w.approve("clock");
     assert!(ticks(&w, "clock") >= kept);
     goes_on(&mut w, "clock");
+    assert_eq!(w.told(), "");
 }
 
 #[test]
