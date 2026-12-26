@@ -875,7 +875,7 @@ pub(crate) fn text_key(pane: PaneId, row: usize) -> String {
 
 /// A clip box for monospace text scrolled `sx` points to the left. Long lines fade out at
 /// the right edge, and at the left once scrolled. `under` paints beneath the text (indent
-/// guides and the caret layer), positioned in unscrolled text coordinates.
+/// guides and the caret layer), already shifted by `sx`.
 fn hscrolled(body: El, sx: f32, under: Vec<El>) -> El {
     row()
         .grow(1.0)
@@ -914,7 +914,7 @@ fn caret_layer(
     let key = caret_key(pane);
     let mut e = el()
         .key(key.clone())
-        .absolute(x.max(0.0), y)
+        .absolute(x, y)
         .size(w, h)
         .radius(if shape == CaretShape::Block { 2.5 } else { 1.0 })
         .fill(color);
@@ -936,13 +936,19 @@ fn caret_rect(m: CodeMetrics, shape: CaretShape) -> (f32, f32, f32) {
 }
 
 /// 1pt indent guides at each indent stop; the caret's block draws in `guide_active`.
-fn indent_guides(t: &Theme, m: CodeMetrics, spec: &RowSpec, indent_width: usize) -> Vec<El> {
+fn indent_guides(
+    t: &Theme,
+    m: CodeMetrics,
+    spec: &RowSpec,
+    indent_width: usize,
+    sx: f32,
+) -> Vec<El> {
     let levels = spec.indent_levels.min(MAX_GUIDES);
     let step = indent_width.max(1) as f32 * m.char_w;
     (0..levels)
         .map(|l| {
             let active = spec.active_indent_level == Some(l);
-            el().absolute((f32::from(l) * step).round() + 0.5, 0.0)
+            el().absolute((f32::from(l) * step - sx).round() + 0.5, 0.0)
                 .w(1.0)
                 .h(m.line_h)
                 .fill(if active { t.guide_active } else { t.guide })
@@ -1006,7 +1012,7 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
     let text_x = s.code_text_x();
     let mut under = Vec::new();
     if prefs.indent_guides && !s.zen.get() {
-        under.extend(indent_guides(t, m, &spec, meta.indent_width));
+        under.extend(indent_guides(t, m, &spec, meta.indent_width, sx));
     }
     let caret_col = caret.and_then(|_| caret_column(&spec));
     if let (Some(c), Some(col)) = (caret, caret_col) {
@@ -1021,7 +1027,7 @@ fn code_row(s: &UiState, t: &Theme, pane_id: PaneId, spec: RowSpec, focused: boo
             t,
             m,
             pane_id,
-            col as f32 * m.char_w,
+            col as f32 * m.char_w - sx,
             shape,
             focused,
             prefs.caret_glide,
