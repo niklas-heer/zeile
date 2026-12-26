@@ -29,6 +29,9 @@ const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-
 /// How long one call waits for the person to let the agent in. Shorter than the time
 /// after which agents give up on a tool, so the agent gets to explain what is going on.
 const CONSENT_WAIT: Duration = Duration::from_secs(25);
+/// How long the first call waits. It only catches answers that need no person, because the
+/// person needs to hear the code from the agent.
+const FIRST_WAIT: Duration = Duration::from_millis(300);
 /// Time to finish the calls in progress after the agent hung up.
 const GOODBYE_WAIT: Duration = Duration::from_secs(5);
 const MAX_WAITING_CALLS: usize = 32;
@@ -283,12 +286,16 @@ impl Editor {
 
     /// The open session, after connecting and waiting for the person if need be.
     fn session(&mut self, client: &str) -> Result<&mut Session, String> {
+        let mut wait = self.consent_wait;
         if matches!(self.link, Link::None) {
             let knock = Knock::new(&self.env, self.instance, client).map_err(|e| e.to_string())?;
+            if knock.code.is_some() {
+                wait = wait.min(FIRST_WAIT);
+            }
             self.link = Link::Asked(knock);
         }
         if let Link::Asked(knock) = &mut self.link {
-            match knock.wait(self.consent_wait) {
+            match knock.wait(wait) {
                 Ok(_) => {
                     if let Link::Asked(knock) = std::mem::replace(&mut self.link, Link::None) {
                         self.link = Link::Open(Session::new(knock.client));
@@ -297,9 +304,10 @@ impl Editor {
                 Err(LiveClientError::TimedOut) => {
                     let code = knock.code.as_deref().unwrap_or("none");
                     return Err(format!(
-                        "Zeile is asking the person to allow this session and has no answer \
-                         yet. Its prompt shows the code {code}. Tell them to look at the Zeile \
-                         window and compare the code, then call this tool again."
+                        "Not done yet: the person has to allow this session first. Tell them \
+                         now: \"Zeile asks in its window whether I may change it. Allow it if \
+                         the code there is {code}.\" Then call this tool again right away. \
+                         That call waits for their answer, so do not give up or end your turn."
                     ));
                 }
                 Err(LiveClientError::Refused(error)) if error.code == LiveErrorCode::Denied => {

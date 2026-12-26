@@ -25,7 +25,8 @@ with zeile_send to check that they work.
 
 Start with something small that shows, then improve it step by step. The person watches the \
 window, so tell them briefly what to look at. If a tool says that the person has to allow \
-the session, ask them to do so in the Zeile window and call the tool again.";
+the session, tell them the code it gives you and call the tool again at once: it waits for \
+their answer.";
 
 /// Most bytes of declarations in one answer of [`api`].
 const MAX_ANSWER: usize = 12 * 1024;

@@ -820,9 +820,10 @@ fn an_agent_builds_something_with_the_tools() {
 
 #[test]
 fn an_agent_from_outside_waits_for_the_person() {
-    // Slower than a ping, faster than the wait of one call.
-    let editor = FakeEditor::start(Person::Hesitates(Duration::from_millis(300)));
+    // Slower than the first call and a ping, faster than the wait of the second.
+    let editor = FakeEditor::start(Person::Hesitates(Duration::from_secs(2)));
     let mut agent = Agent::start(editor.env(None));
+    assert!(agent.tool("zeile_status", json!({})).1);
     agent.write(
         r#"{"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"name":"zeile_status"}}"#,
     );
@@ -859,10 +860,12 @@ fn an_agent_learns_why_there_is_no_session() {
 
 #[test]
 fn an_undecided_person_is_explained_and_not_asked_twice() {
-    let editor = FakeEditor::start(Person::Hesitates(Duration::from_millis(400)));
+    let editor = FakeEditor::start(Person::Hesitates(Duration::from_secs(3)));
     let mut link = mcp::Editor::new(editor.env(None), None);
-    link.consent_wait = Duration::from_millis(50);
+    // The first call comes back at once, so the agent can tell the person the code.
+    let started = Instant::now();
     let error = link.call("Agent", "zeile_status", json!({})).unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(2));
     // On a busy machine the client may give up before the editor has read its hello.
     while editor.requests().is_empty() {
         std::thread::sleep(Duration::from_millis(1));
@@ -871,7 +874,8 @@ fn an_undecided_person_is_explained_and_not_asked_twice() {
         panic!("no hello");
     };
     assert!(error.contains(code.as_deref().unwrap()), "{error}");
-    link.consent_wait = Duration::from_secs(10);
+    assert!(error.contains("call this tool again"), "{error}");
+    // The next one waits for the answer.
     link.call("Agent", "zeile_status", json!({})).unwrap();
     assert_eq!(editor.requests().len(), 2);
 }
