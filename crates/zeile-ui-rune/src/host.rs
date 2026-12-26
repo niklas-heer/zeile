@@ -79,6 +79,11 @@ pub trait EditorHost: std::any::Any {
         None
     }
 
+    /// Consume a request to bring the panel of a plugin into view.
+    fn take_panel_request(&mut self) -> Option<String> {
+        None
+    }
+
     /// Only the host can offer a native file export for a canvas.
     fn canvas_export(&self, _plugin: &str) -> Option<UiCommand> {
         None

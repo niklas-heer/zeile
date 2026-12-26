@@ -1311,7 +1311,7 @@ fn zen_mode_keeps_the_line_free_too() {
 
 #[test]
 fn the_bar_leaves_a_focused_text_field_free() {
-    // In a narrow window the bar reaches over the sidebar.
+    // In a narrow window the sidebar opens over the code, and the bar reaches over both.
     let size = (520.0, 700.0);
     let mut search = UiNode::new("search", NodeKind::TextInput).with_action(Action::new("find"));
     search.text = "Search".into();
@@ -1331,7 +1331,10 @@ fn the_bar_leaves_a_focused_text_field_free() {
             nodes,
             ..UiDocument::default()
         };
-        let mut rt = runtime_at(connected(1), size, |h| h.set_sidebar(vec![p]));
+        let mut rt = runtime_at(connected(1), size, |h| {
+            h.request_panel(&p.plugin);
+            h.set_sidebar(vec![p]);
+        });
         let over = |rt: &Runtime<UiState>, key: &str| {
             let bar = el(rt, "live-bar").rect;
             let field = el(rt, key).rect;

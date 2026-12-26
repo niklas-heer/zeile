@@ -199,6 +199,7 @@ pub struct UiState {
     pub(crate) dock: crate::dock::DockState,
     pub(crate) windows: [crate::dock::Detached; 4],
     pub(crate) extra_docks: [crate::dock::DockState; 4],
+    pub(crate) docking: crate::dock::Docking,
     pub(crate) focus_zones: RefCell<Vec<String>>,
     pub(crate) live: crate::live::LiveState,
 }
@@ -252,6 +253,7 @@ impl UiState {
             dock: crate::dock::DockState::default(),
             extra_docks: Default::default(),
             windows: Default::default(),
+            docking: Default::default(),
             focus_zones: Default::default(),
             live: Default::default(),
         }

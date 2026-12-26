@@ -34,6 +34,8 @@ pub struct SimpleHost {
     source_panels: HashMap<(BufferId, String, String), UiDocument>,
     sidebar: Vec<SidebarPanel>,
     docks: Vec<SidebarPanel>,
+    /// The docked panel to bring into view.
+    panel_request: Option<String>,
     canvas_export: Option<UiCommand>,
     overlay: Option<UiOverlay>,
     capability: Option<CapabilityPrompt>,
@@ -192,6 +194,12 @@ impl SimpleHost {
 
     pub fn set_canvas_export(&mut self, command: UiCommand) {
         self.canvas_export = Some(command);
+        self.version += 1;
+    }
+
+    /// Asks for the panel of `plugin` to come into view, as the palette does.
+    pub fn request_panel(&mut self, plugin: &str) {
+        self.panel_request = Some(plugin.to_owned());
         self.version += 1;
     }
 
@@ -772,6 +780,9 @@ impl EditorHost for SimpleHost {
 
     fn dock_panel(&self, name: &str) -> Option<SidebarPanel> {
         self.docks.iter().find(|p| p.plugin == name).cloned()
+    }
+    fn take_panel_request(&mut self) -> Option<String> {
+        self.panel_request.take()
     }
     fn sidebar(&self) -> &[SidebarPanel] {
         &self.sidebar

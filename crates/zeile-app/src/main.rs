@@ -96,6 +96,7 @@ Options:
                            settings   the Config Studio with the live typography card
                            reviews    the Git Workbench's Reviews tab on a pull request
                            live       a panel and a status item an agent added to the window
+                           panels     three plugin panels that share the right edge
   --theme NAME           paint the scene in theme NAME, such as tokyo-night
 ";
 

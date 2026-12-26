@@ -26,6 +26,7 @@ fn panel_key(s: &UiState, plugin: &str) -> Option<String> {
             format!("sidebar-{plugin}")
         });
     }
+    // It can also be behind a tab or folded, and comes up when they ask for it.
     let slots = crate::dock::slots(s, &s.host.chrome().layout);
     if let Some(i) = slots
         .iter()
@@ -50,12 +51,13 @@ fn show(s: &mut UiState, plugin: &str, client: &str, tx: &mut Tx) {
     let Some(key) = panel_key(s, plugin) else {
         return;
     };
+    crate::dock::bring_up(s, plugin);
     if let Some(pane) = pane_of(s, plugin) {
         s.host.command(UiCommand::FocusPane(pane));
         tx.blur();
     } else {
         tx.scroll_into_view(key.clone());
-        tx.focus(key, true);
+        tx.focus_when_shown(key, true);
     }
     pulse::point_out(s, plugin, client, tx);
 }
@@ -76,11 +78,12 @@ pub(super) fn card(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
         _ => format!("{client} is done"),
     };
     let said = plain(&news.text, 320);
-    // Only what is on screen can be shown.
+    // Only what has a place in the window can be shown.
     let there = news.modules.iter().find(|plugin| {
-        panel_key(s, plugin)
-            .and_then(|key| cx.window_layout(&key))
-            .is_some_and(|[_, _, w, h]| w > 1.0 && h > 1.0)
+        crate::dock::holds(s, plugin)
+            || panel_key(s, plugin)
+                .and_then(|key| cx.window_layout(&key))
+                .is_some_and(|[_, _, w, h]| w > 1.0 && h > 1.0)
     });
     let mut next = row().gap(6.0).mt(5.0).flex_wrap();
     if let Some(plugin) = there {
