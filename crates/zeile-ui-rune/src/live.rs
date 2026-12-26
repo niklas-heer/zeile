@@ -45,6 +45,10 @@ pub(crate) const POINT_KEYS: [&str; 3] = if MAC {
 } else {
     ["Ctrl", "Shift", "I"]
 };
+/// The chord that opens the Ask field, in one word.
+pub const LIVE_ASK_KEYS: &str = if MAC { "⌃⌥Space" } else { "Ctrl+Alt+Space" };
+/// The chord that stops and hides live changes, in one word.
+pub(crate) const PAUSE_CHORD: &str = if MAC { "⌃⌥Esc" } else { "Ctrl+Alt+Esc" };
 
 /// The window's own state for live sessions. What is happening comes from the host.
 #[derive(Default)]

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use zeile_core::{KeyInput, LanguageId, LogicalKey};
+use zeile_core::{CommandId, KeyInput, LanguageId, LogicalKey};
 use zeile_protocol::live::{
     LIVE_PROTOCOL, LiveAnswer, LiveError, LiveErrorCode, LiveHealth, LiveModule, LivePlace,
     LiveRect, LiveRequest, LiveScope, LiveStatus,
@@ -581,6 +581,22 @@ fn a_wish_that_reaches_nobody_goes_back_to_the_field() {
         w.press(LiveCmd::Ask(" ".into()));
         assert_eq!(w.ui().refused_asks, n);
     }
+}
+
+#[test]
+fn the_palette_finds_the_ask_field_by_the_words_people_look_for() {
+    let mut w = Window::open("live-palette");
+    for word in ["change", "ask", "live", "customize"] {
+        let rows = w.c.palette_rows(word);
+        let row = rows.iter().find(|(_, cmd)| *cmd == CommandId::ChangeZeile);
+        let (row, _) = row.unwrap_or_else(|| panic!("nothing for {word}"));
+        assert_eq!(row.hint, zeile_ui_rune::LIVE_ASK_KEYS);
+    }
+    w.c.command(UiCommand::RunCommand(CommandId::ChangeZeile));
+    assert!(w.c.take_live_ask_request());
+    w.c.stop_live();
+    let rows = w.c.palette_rows("change");
+    assert!(rows.iter().all(|(_, cmd)| *cmd != CommandId::ChangeZeile));
 }
 
 #[test]

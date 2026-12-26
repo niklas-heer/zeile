@@ -530,6 +530,8 @@ pub enum CommandId {
     ToggleMaximizePane,
     /// Opens the start page (host-handled).
     OpenStartPage,
+    /// Opens the Ask field, to change the running window (host-handled).
+    ChangeZeile,
     /// Shows or hides the workspace file tree (host-handled).
     ToggleFileTree,
     /// Switches Zeile Wrapped between its panel and the full canvas
@@ -910,6 +912,12 @@ static COMMANDS: &[(&str, CommandId, &str)] = &[
     ),
     ("open_start_page", CommandId::OpenStartPage, "Start page"),
     (
+        "change_zeile",
+        CommandId::ChangeZeile,
+        // Every word here is one that people search for.
+        "Change Zeile live: ask an agent to customize it",
+    ),
+    (
         "toggle_file_tree",
         CommandId::ToggleFileTree,
         "Toggle file tree",
@@ -1107,6 +1115,7 @@ static PALETTE_COMMANDS: &[CommandId] = &[
     CommandId::OpenGitWorkbench,
     CommandId::OpenReviews,
     CommandId::OpenSettings,
+    CommandId::ChangeZeile,
     CommandId::ToggleFileTree,
     CommandId::ToggleSidebar,
     CommandId::ToggleMarkdownProjection,
@@ -1386,6 +1395,7 @@ impl CommandId {
             | Self::OpenCheatsheet
             | Self::OpenGitWorkbench
             | Self::OpenReviews
+            | Self::ChangeZeile
             | Self::OpenSettings => "View",
             Self::ClosePane
             | Self::SplitHorizontal
@@ -1524,6 +1534,7 @@ impl CommandId {
                 | Self::OpenCheatsheet
                 | Self::OpenGitWorkbench
                 | Self::OpenReviews
+                | Self::ChangeZeile
                 | Self::OpenSettings
                 | Self::EditConfigSource
                 | Self::ToggleLigatures
@@ -5444,6 +5455,7 @@ impl Workspace {
             | C::OpenWrapped
             | C::OpenPluginManager
             | C::OpenStartPage
+            | C::ChangeZeile
             | C::ToggleFileTree
             | C::ToggleWrappedCanvas
             | C::ExportWrappedPng

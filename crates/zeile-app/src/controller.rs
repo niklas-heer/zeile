@@ -2318,6 +2318,7 @@ impl Controller {
             CommandId::OpenWrapped | CommandId::ToggleWrappedCanvas => self.toggle_wrapped(),
             CommandId::OpenPluginManager => self.toggle_sidebar_plugin("plugin_manager"),
             CommandId::OpenStartPage => self.toggle_start_page(),
+            CommandId::ChangeZeile => self.live_line("ask"),
             CommandId::ToggleFileTree => self.toggle_sidebar_plugin(FILES_PLUGIN),
             CommandId::ExportWrappedPng => self.export_wrapped_png(),
             CommandId::OpenCheatsheet => self.open_cheatsheet(),

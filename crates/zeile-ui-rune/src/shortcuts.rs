@@ -221,8 +221,14 @@ fn rows(s: &UiState) -> Vec<Row> {
         add(
             "Zeile",
             &[
-                ("Ctrl+Alt+Space", "Change Zeile while it runs"),
-                ("Ctrl+Alt+Esc", "Stop and hide live changes"),
+                (
+                    crate::live::LIVE_ASK_KEYS,
+                    "Change Zeile live: ask an agent to customize it",
+                ),
+                (
+                    crate::live::PAUSE_CHORD,
+                    "Pause: stop and hide live changes",
+                ),
             ],
         );
     }
