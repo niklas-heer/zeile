@@ -520,13 +520,21 @@ impl Controller {
                 let snapshot = self.plugin_snapshot(&name);
                 self.plugins
                     .send_live(&session, &name, action, &snapshot)
-                    .and_then(|effects| {
+                    .and_then(|press| {
                         self.refresh_plugin_now(&name);
                         self.live
                             .sessions
                             .acted(&session, format!("tried {}", bare(&name)));
                         let mut module = self.look(&session, &name)?;
-                        module.effects = effects;
+                        module.effects = press.effects;
+                        if let Some((view, state)) = press.taken_back {
+                            (module.view, module.state) = (view, state);
+                            module.diagnostics.push(warning(
+                                "This answer shows what a real press leads to. A test does not \
+                                 do what `effects` lists, so the module is back to how it was \
+                                 before the press.",
+                            ));
+                        }
                         Ok(LiveAnswer::Module(module))
                     })
             }

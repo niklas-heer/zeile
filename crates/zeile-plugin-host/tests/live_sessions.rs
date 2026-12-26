@@ -7,9 +7,9 @@ use std::collections::BTreeSet;
 
 use common::{TempDir, snapshot, supervisor};
 use zeile_plugin_host::{
-    ApproveError, DenyOutcome, EvalJob, HostSnapshot, LiveCommit, LiveUndo, PluginStatus,
-    PluginSupervisor, PrepareError, PrepareJob, Prepared, QueuedWrite, ReloadCommit, ReloadOutcome,
-    eval_live, prepare,
+    ApproveError, DenyOutcome, EvalJob, HostSnapshot, LiveCommit, LivePress, LiveUndo,
+    PluginStatus, PluginSupervisor, PrepareError, PrepareJob, Prepared, QueuedWrite, ReloadCommit,
+    ReloadOutcome, eval_live, prepare,
 };
 use zeile_protocol::live::{
     LiveError, LiveErrorCode, LiveHealth, LiveModule, LivePlace, LiveScope, MAX_LIVE_HISTORY,
@@ -913,12 +913,24 @@ fn send_presses_only_the_modules_own_controls_and_applies_nothing() {
         "",
     );
     put(&mut sup, "c", &source, None);
-    let effects = sup
+    let press = sup
         .send_live(A, "c", Action::new("add"), &snapshot())
         .unwrap();
-    assert_eq!(effects.len(), 2, "{effects:?}");
-    assert!(effects[0].contains("editor.set_status"));
-    assert_eq!(version(&sup, "live_c"), 2, "its own state changed");
+    assert_eq!(press.effects.len(), 2, "{press:?}");
+    assert!(press.effects[0].contains("editor.set_status"));
+    // It shows what a real press leads to, and leaves the module as it was.
+    let (view, state) = press.taken_back.unwrap();
+    assert!(
+        view.contains("\"2\"") && !state.is_empty(),
+        "{state} {view}"
+    );
+    assert_eq!(version(&sup, "live_c"), 1);
+    put(&mut sup, "d", &counter("d", 1, "", ""), None);
+    let press = sup
+        .send_live(A, "d", Action::new("add"), &snapshot())
+        .unwrap();
+    assert_eq!(press, LivePress::default());
+    assert_eq!(version(&sup, "live_d"), 2, "nothing was withheld");
     let error = sup
         .send_live(A, "c", Action::new("quit"), &snapshot())
         .unwrap_err();

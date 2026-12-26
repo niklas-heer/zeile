@@ -1795,3 +1795,52 @@ fn a_yes_starts_the_kept_copy_off_the_ui_thread() {
     let config = std::fs::read_to_string(w.dir.join("config/config.mr")).unwrap();
     assert!(config.contains("tally"), "{config}");
 }
+
+#[test]
+fn a_tested_press_leaves_no_state_of_what_never_happened() {
+    let mut w = Window::open("live-send-back");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let press = |name: &str| LiveRequest::Send {
+        name: "clock".into(),
+        action: Action::new(name),
+    };
+    let source = r#"import editor
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope(json: "stopped") }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [editor.request_work, editor.storage_set] {
+    if let editor.Event::Action(a) = ev {
+        if a.name == "start" {
+            let _ = editor.request_work(editor.timer("clock", 1000, 60))
+            return editor.StateEnvelope(json: "running")
+        }
+        if a.name == "save" {
+            let _ = editor.storage_set("a", "b")
+            return editor.StateEnvelope(json: "saved")
+        }
+        if a.name == "label" { return editor.StateEnvelope(json: "labelled") }
+    }
+    state
+}
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(title: state.json, panel: editor.panel("sidebar", [
+        editor.button("start", state.json, editor.Action(name: "start")),
+        editor.button("save", "Save", editor.Action(name: "save")),
+        editor.button("label", "Label", editor.Action(name: "label")),
+    ]))
+}
+"#;
+    w.module(&mut agent, put("clock", source, None, LivePlace::Right));
+    for (name, led_to) in [("start", "running"), ("save", "saved")] {
+        let tested = w.module(&mut agent, press(name));
+        assert_eq!(tested.effects.len(), 1, "{:?}", tested.effects);
+        assert_eq!(tested.state, led_to, "what it would have led to");
+        assert!(tested.view.contains(led_to), "{}", tested.view);
+        let said = &tested.diagnostics.last().unwrap().message;
+        assert!(said.contains("back to how it was"), "{said}");
+        assert_eq!(w.state("live_clock"), "stopped");
+        assert_eq!(w.title("live_clock").as_deref(), Some("stopped"));
+    }
+    let tested = w.module(&mut agent, press("label"));
+    assert!(tested.effects.is_empty() && tested.diagnostics.is_empty());
+    assert_eq!(w.state("live_clock"), "labelled", "nothing was withheld");
+    assert_eq!(w.title("live_clock").as_deref(), Some("labelled"));
+}

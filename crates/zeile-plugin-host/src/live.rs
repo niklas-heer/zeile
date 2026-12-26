@@ -116,6 +116,17 @@ pub struct LiveRollback {
     pub reason: String,
 }
 
+/// What a tested press did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LivePress {
+    /// What a real press would have done besides, in plain words. None of it happened.
+    pub effects: Vec<String>,
+    /// The view and the state the press led to, when there are such effects. The module is
+    /// back to what it had before, because its new state would tell of things that never
+    /// happened, such as a timer that runs.
+    pub taken_back: Option<(String, String)>,
+}
+
 /// A replaced generation, as undo restores it.
 #[derive(Debug, Clone)]
 struct Generation {
@@ -1034,14 +1045,15 @@ impl PluginSupervisor {
     ///
     /// `action` must be one the module's view, keys or commands declare. The module's own
     /// state changes; everything else a real click would do is refused and returned in
-    /// plain words. The module sees those calls answer `false`. Refresh the view afterwards.
+    /// plain words. The module sees those calls answer `false`, and goes back to the state
+    /// it had when there were any. Refresh the view afterwards.
     pub fn send_live(
         &mut self,
         session: &str,
         name: &str,
         action: Action,
         snap: &dyn HostDataProvider,
-    ) -> Result<Vec<String>, LiveError> {
+    ) -> Result<LivePress, LiveError> {
         let plugin = self.owned_live(Some(session), name)?;
         let name = plugin.name.clone();
         let controls = declared_actions(plugin);
@@ -1056,13 +1068,37 @@ impl PluginSupervisor {
                 ),
             ));
         }
-        let result = self.dispatch_hook(&name, action, snap);
-        match result.error {
-            Some(message) => Err(error(
+        let before = (plugin.state.clone(), plugin.view.clone(), plugin.view_dirty);
+        let generation = plugin.generation;
+        let failed = |message: &str| {
+            Err(error(
                 LiveErrorCode::Runtime,
-                clip(&message, MAX_REASON_BYTES),
-            )),
-            None => Ok(refused_effects(&result.rejected)),
+                clip(message, MAX_REASON_BYTES),
+            ))
+        };
+        let result = self.dispatch_hook(&name, action, snap);
+        if let Some(message) = result.error {
+            return failed(&message);
+        }
+        let effects = refused_effects(&result.rejected);
+        if effects.is_empty() {
+            return Ok(LivePress::default());
+        }
+        let view = self.refresh_view(&name, snap).map(outline_view);
+        let gone = || error(LiveErrorCode::NotFound, format!("`{name}` is gone."));
+        let plugin = self.plugins.get_mut(&name).ok_or_else(gone)?;
+        let state = reported_state(&plugin.state);
+        // Drawing may have failed for the third time and brought back another version.
+        if plugin.generation == generation && plugin.module.is_some() {
+            plugin.set_state(before.0);
+            (plugin.view, plugin.view_dirty) = (before.1, before.2);
+        }
+        match view {
+            Ok(view) => Ok(LivePress {
+                effects,
+                taken_back: Some((view, state)),
+            }),
+            Err(message) => failed(&message),
         }
     }
 
