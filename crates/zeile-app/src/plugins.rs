@@ -1427,6 +1427,7 @@ impl Controller {
         snap_rev: Option<(BufferId, Revision)>,
     ) {
         let mut queue: VecDeque<WorkRequest> = VecDeque::new();
+        let epoch = self.workspace_epoch;
         // Statistics are written to disk, and nothing about a live module is.
         if !self.is_live(plugin) {
             self.record_plugin_activity(plugin);
@@ -1440,7 +1441,7 @@ impl Controller {
             }
             ran += 1;
             if req.kind == "zeile.timer" {
-                self.schedule_timer(plugin, req, snap_rev);
+                self.schedule_timer(plugin, req, epoch);
                 continue;
             }
             if req.kind == "zeile.compute" {

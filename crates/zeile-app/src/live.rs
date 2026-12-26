@@ -32,6 +32,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use zeile_core::Severity;
+use zeile_plugin_host::playground::MAX_PLAYGROUND_EXPRESSION_BYTES;
 use zeile_plugin_host::{LiveRollback, LiveUndo};
 use zeile_protocol::live::{
     LiveAnswer, LiveDiagnostic, LiveError, LiveErrorCode, LiveHealth, LiveModule, LiveOutcome,
@@ -537,9 +538,11 @@ impl Controller {
                 .map(|()| self.live_status(&session)),
             LiveRequest::Eval { expression, module } => {
                 let name = module.as_deref().and_then(live_plugin_name);
+                // One that is too long is refused below, whatever it could see.
+                let short = expression.len() <= MAX_PLAYGROUND_EXPRESSION_BYTES;
                 let (snapshot, _) = self.live_snapshot(
                     name.as_deref().unwrap_or_default(),
-                    &expression,
+                    if short { &expression } else { "" },
                     &BTreeSet::new(),
                 );
                 let scope = self.live.sessions.scope(&session);

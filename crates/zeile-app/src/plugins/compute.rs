@@ -136,13 +136,10 @@ impl Controller {
         }
     }
 
-    pub(super) fn schedule_timer(
-        &mut self,
-        plugin: &str,
-        req: WorkRequest,
-        source: Option<(BufferId, Revision)>,
-    ) {
-        if source != self.source_revision() {
+    /// Starts or ends a timer. The action that asks may edit or open a file too, but none
+    /// follows into another workspace than the one of `epoch`.
+    pub(super) fn schedule_timer(&mut self, plugin: &str, req: WorkRequest, epoch: u64) {
+        if epoch != self.workspace_epoch {
             return;
         }
         let Some(p) = self.plugins.plugin(plugin).filter(|p| p.is_runnable()) else {
@@ -159,11 +156,17 @@ impl Controller {
             self.status(Severity::Warning, "Timer exceeds limits");
             return;
         }
-        let timers = &mut self.extensions.timers;
-        timers.retain(|t| t.id != req.id || t.plugin != plugin);
+        let version = p.version();
+        let mut timers = std::mem::take(&mut self.extensions.timers);
+        // Those of a version that is gone take nobody's place.
+        timers.retain(|t| {
+            (t.id != req.id || t.plugin != plugin) && still_runs(self, &t.plugin, t.version)
+        });
+        self.extensions.timers = timers;
         if count == 0 {
             return;
         }
+        let timers = &mut self.extensions.timers;
         if timers.len() >= CAPACITY || timers.iter().filter(|t| t.plugin == plugin).count() >= 4 {
             self.status(Severity::Warning, "Plugin timer queue full");
             return;
@@ -171,7 +174,7 @@ impl Controller {
         let period = Duration::from_millis(delay_ms);
         timers.push(Timer {
             plugin: plugin.into(),
-            version: p.version(),
+            version,
             id: req.id,
             period,
             remaining: count,
@@ -185,7 +188,9 @@ impl Controller {
         self.extensions
             .timers
             .iter()
-            .filter(|timer| !self.live_held(&timer.plugin))
+            .filter(|timer| {
+                !self.live_held(&timer.plugin) && still_runs(self, &timer.plugin, timer.version)
+            })
             .map(|timer| timer.next)
             .min()
     }
@@ -320,8 +325,35 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.Plug
         c.plugins
             .load_from_source("proof", &format!("{plugin}\n// newer"))
             .unwrap();
+        assert_eq!(c.next_timer_deadline(), None, "nobody left to wake");
         c.poll_timers_at(due + Duration::from_secs(64));
         assert!(c.extensions.timers.is_empty(), "nobody left to tell");
+    }
+
+    #[test]
+    fn an_action_that_edits_starts_and_ends_its_timer() {
+        let mut c = Controller::new(ControllerOptions::isolated(test_dir("timer-edits")));
+        c.open_scratch("first", "a", LanguageId::Plain);
+        let plugin = PLUGIN
+            .replace(
+                r#"editor.WorkRequest(id: a.name, kind: "zeile.compute")"#,
+                r#"editor.timer("count", 60000, a.int_arg)"#,
+            )
+            .replace(
+                "uses [editor.request_work",
+                "uses [editor.propose_edit, editor.buffer_id, editor.request_work",
+            )
+            .replace(
+                "    state\n}",
+                "    let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")\n    state\n}",
+            );
+        c.plugins.load_from_source("proof", &plugin).unwrap();
+        c.plugins.approve_plugin("proof").unwrap();
+        for (count, text, timers) in [(5, "!a", 1), (0, "!!a", 0)] {
+            c.dispatch_plugin_action("proof", Action::new("go").with_int(count));
+            assert_eq!(c.ws.active_text().unwrap().to_string(), text);
+            assert_eq!(c.extensions.timers.len(), timers);
+        }
     }
 
     #[test]

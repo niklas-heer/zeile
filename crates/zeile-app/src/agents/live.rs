@@ -99,11 +99,12 @@ impl AgentStudio {
     /// the open one or else the one used last. Without any, a new thread with the person's
     /// default provider.
     fn ask_target(&self, root: &Path) -> Result<AskTarget<'_>, String> {
-        let live = self
-            .threads
-            .iter()
-            .filter(|t| !t.settled && t.project_path == root)
+        // Asked again with every key, and few threads are live among many.
+        let any = !self.live.threads.is_empty();
+        let threads = any.then_some(&self.threads).into_iter().flatten();
+        let live = threads
             .filter(|t| self.live.threads.contains_key(&t.id))
+            .filter(|t| !t.settled && t.project_path == root)
             .max_by_key(|t| (t.id == self.active, t.updated_ms));
         if let Some(t) = live {
             let waits = self.queued.get(&t.id).is_some_and(|q| !q.ask || q.paused);

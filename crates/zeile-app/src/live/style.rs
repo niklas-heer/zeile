@@ -459,6 +459,7 @@ impl Controller {
             .collect();
         let shown = &self.live.style;
         if style.is_empty() && shown.config.is_none() && shown.theme.is_none() {
+            self.live.style.based_on = self.config.generation();
             return;
         }
         let mut cfg = self.config.config().clone();
