@@ -345,6 +345,20 @@ fn a_closed_kept_panel_stays_closed_under_a_change_and_after_it() {
 }
 
 #[test]
+fn a_no_to_a_change_does_not_say_that_the_kept_panel_is_gone() {
+    let (mut w, mut agent) = kept("live-kept-no", "tally", &tally("Kept", 1));
+    let reads = acting(
+        "editor.terminal_snapshot_json",
+        "let _ = editor.terminal_snapshot_json()",
+    );
+    w.change_kept(&mut agent, "tally", &reads);
+    assert!(w.docked("tally") && !w.docked("live_tally"));
+    let request = w.c.plugins.pending_approvals().remove(0);
+    let said = w.c.answer_words(&request, false).unwrap().text;
+    assert!(said.contains("stays as it was"), "{said}");
+}
+
+#[test]
 fn a_change_of_a_kept_panel_needs_no_room_of_its_own() {
     let mut w = Window::open("live-kept-room");
     let mut agent = w.granted("Agent", LiveScope::Interface);

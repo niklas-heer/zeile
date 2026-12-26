@@ -36,11 +36,16 @@ impl AgentStudio {
 }
 
 impl Controller {
-    /// Looks for an agent once more after there was none, away from the window.
+    /// Looks for an agent that can change the window once more after there was none, on a
+    /// thread of its own.
     pub(crate) fn find_agents(&mut self) {
         let real = self.agents_live();
         let a = &mut self.agents;
-        if !real || a.catalog.scan.is_some() || a.providers.iter().any(|p| p.available) {
+        let mut ready = a.providers.iter().filter(|p| p.available);
+        if !real
+            || a.catalog.scan.is_some()
+            || ready.any(|p| zeile_services::live_agent_support(&p.id).is_ok())
+        {
             return;
         }
         let paths = a.prefs.paths.clone();

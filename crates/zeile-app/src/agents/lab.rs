@@ -330,6 +330,7 @@ impl Controller {
                 if !self.agents_live() {
                     self.apply_agent_event(&id, AgentStreamEvent::Failed("Stopped by you".into()));
                 } else {
+                    self.disconnect_agent(&id);
                     self.hub.cancel_agent_turn(&id);
                 }
             }

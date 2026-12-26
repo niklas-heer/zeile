@@ -60,6 +60,11 @@ impl Live {
         self.asked.insert(thread.to_owned(), asked);
     }
 
+    /// `thread` is gone, and whatever its turn had to say.
+    pub(super) fn drop_wish(&mut self, thread: &str) {
+        self.asked.remove(thread);
+    }
+
     /// `thread` took another step after `said` bytes of text.
     pub(super) fn worked(&mut self, thread: &str, said: usize) {
         if let Some(asked) = self.asked.get_mut(thread) {
@@ -123,14 +128,10 @@ impl AgentStudio {
         let any = !self.live.threads.is_empty();
         let threads = any.then_some(&self.threads).into_iter().flatten();
         let live = threads
-            .filter(|t| self.live.threads.contains_key(&t.id))
-            .filter(|t| !t.settled && t.project_path == root)
+            .filter(|t| self.is_live(t, root))
             .max_by_key(|t| (t.id == self.active, t.updated_ms));
         if let Some(t) = live {
-            let waits = self.queued.get(&t.id).is_some_and(|q| !q.ask || q.paused);
-            if busy(t) && waits && !self.can_steer(t) {
-                return Err(QUEUE_FULL.into());
-            }
+            self.has_room(t)?;
             return Ok(AskTarget::Thread(t));
         }
         let ready = |p: &&ProviderStatus| p.available;
@@ -150,6 +151,20 @@ impl AgentStudio {
         live_agent_support(&provider.id)
             .map_err(|why| format!("{why}. Choose Claude Code, Codex or Pi in Agent Studio"))?;
         Ok(AskTarget::New(provider))
+    }
+
+    /// Whether the agent of `t` may change a window on the project in `root`.
+    fn is_live(&self, t: &AgentThread, root: &Path) -> bool {
+        self.live.threads.contains_key(&t.id) && !t.settled && t.project_path == root
+    }
+
+    /// Whether `t` takes a wish, now or after its turn.
+    fn has_room(&self, t: &AgentThread) -> Result<(), String> {
+        let waits = self.queued.get(&t.id).is_some_and(|q| !q.ask || q.paused);
+        if busy(t) && waits && !self.can_steer(t) {
+            return Err(QUEUE_FULL.into());
+        }
+        Ok(())
     }
 
     /// Whether the running turn of `t` takes a wish at once.
@@ -178,6 +193,14 @@ fn busy(t: &AgentThread) -> bool {
         t.status,
         ThreadStatus::Working | ThreadStatus::WaitingApproval
     )
+}
+
+fn checked(wish: &str) -> Result<&str, String> {
+    let wish = wish.trim();
+    if wish.is_empty() {
+        return Err("Write what should change".into());
+    }
+    Ok(wish)
 }
 
 pub(super) fn with_ask_note(wish: &str) -> String {
@@ -291,11 +314,10 @@ impl Controller {
     }
 
     /// The person pressed Stop in the bar. A wish that waited behind this turn goes too: out
-    /// of sight it would only be in the way. The field still remembers it.
+    /// of sight it would only be in the way. The card offers it again.
     pub(crate) fn stop_live_agent(&mut self, id: &str) {
-        if self.agents.queued.get(id).is_some_and(|q| q.ask) {
-            self.agents.queued.remove(id);
-        }
+        let waits = self.agents.queued.get(id).is_some_and(|q| q.ask);
+        let dropped = waits.then(|| self.agents.queued.remove(id)).flatten();
         let provider = self.agents.thread(id).map(|t| t.provider_id.clone());
         let name = self.agents.agent_name(&provider.unwrap_or_default());
         self.stop_agent_thread(id);
@@ -303,32 +325,70 @@ impl Controller {
             Severity::Info,
             format!("Stopped {name}. What it changed so far stays."),
         );
+        if let Some(dropped) = dropped {
+            let first = dropped.text.lines().next().unwrap_or_default();
+            let news = LiveNews {
+                client: name,
+                text: format!("It did not get to “{}”.", cut(first, ANSWER_CHARS / 2)),
+                wish: dropped.text,
+                stopped: true,
+                ..LiveNews::default()
+            };
+            let mark = self.live_mark();
+            self.show_live_news(id, mark, news);
+        }
         self.agents_changed();
     }
 
     /// Hands a wish from the Ask field to the live agent, or to a new thread with the
     /// person's default provider. Never opens the Studio, moves focus or touches a draft.
-    pub(crate) fn ask_live_agent(&mut self, text: String) -> Result<(), String> {
-        let wish = text.trim();
-        if wish.is_empty() {
-            return Err("Write what should change".into());
-        }
-        let t = match self.agents.ask_target(&self.root)? {
-            AskTarget::Thread(t) => t,
+    pub(crate) fn ask_live_agent(&mut self, text: &str) -> Result<(), String> {
+        let wish = checked(text)?;
+        match self.agents.ask_target(&self.root)? {
+            AskTarget::Thread(t) => {
+                let id = t.id.clone();
+                self.ask_agent_of(&id, wish)
+            }
             AskTarget::New(provider) => {
                 let provider = provider.clone();
                 self.ask_new_agent(wish, &provider);
-                return Ok(());
+                Ok(())
             }
+        }
+    }
+
+    /// Hands a wish to the agent of thread `id` and to no other: it answers what that one
+    /// said.
+    pub(crate) fn answer_live_agent(&mut self, id: &str, text: &str) -> Result<(), String> {
+        let wish = checked(text)?;
+        let t = self.agents.thread(id);
+        let Some(t) = t.filter(|t| self.agents.is_live(t, &self.root)) else {
+            return Err(
+                "That agent can no longer change this window. Your text is still in the Ask \
+                 field, and another agent can get it."
+                    .into(),
+            );
         };
-        let (id, name) = (t.id.clone(), self.agents.agent_name(&t.provider_id));
+        self.agents.has_room(t)?;
+        self.ask_agent_of(id, wish)
+    }
+
+    /// Whether [`Self::answer_live_agent`] can still reach the agent of thread `id`.
+    pub(crate) fn can_answer(&self, id: &str) -> bool {
+        let t = self.agents.thread(id);
+        t.is_some_and(|t| self.agents.is_live(t, &self.root))
+    }
+
+    fn ask_agent_of(&mut self, id: &str, wish: &str) -> Result<(), String> {
+        let t = self.agents.thread(id).ok_or("The live thread is gone")?;
+        let name = self.agents.agent_name(&t.provider_id);
         let told = if busy(t) {
-            self.ask_busy_agent(&id, wish, &name)?
+            self.ask_busy_agent(id, wish, &name)?
         } else {
-            self.start_asked_turn(&id, wish);
+            self.start_asked_turn(id, wish);
             format!("Asked {name}")
         };
-        self.tell_asked(&id, told);
+        self.tell_asked(id, told);
         self.agents_changed();
         Ok(())
     }
@@ -459,8 +519,10 @@ impl Controller {
                 first_words(if whole { &turn.text } else { answer }, whole)
             }
         };
+        let wish = t.turns.iter().rfind(|turn| turn.role == "user");
         let news = LiveNews {
             client: self.agents.agent_name(&t.provider_id),
+            wish: wish.map(|turn| turn.text.clone()).unwrap_or_default(),
             text,
             asks,
             failed,
@@ -675,6 +737,13 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
+    const EMPTY: &str = "import editor
+pub fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { state }
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginView() }
+";
+
     /// Real turns of a stand-in for Claude Code, which connects when a test does.
     #[cfg(unix)]
     struct Turns {
@@ -879,7 +948,7 @@ exit "$(cat end-$n)"
         t.until("an empty bar", |t| bar(&t.c).is_empty().then_some(()));
         drop(agent);
         // A wish shows at once.
-        t.c.ask_live_agent("Show a timer".into()).unwrap();
+        t.c.ask_live_agent("Show a timer").unwrap();
         t.c.poll(0.0);
         let wish = vec![(
             "Claude Code".to_owned(),
@@ -903,11 +972,6 @@ exit "$(cat end-$n)"
     #[cfg(unix)]
     #[test]
     fn a_new_wish_lets_the_agent_ask_again_for_what_was_denied() {
-        const PLAIN: &str = "import editor
-pub fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
-pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { state }
-pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginView() }
-";
         let put = |source: &str, base| LiveRequest::Put {
             name: "mark".into(),
             source: source.into(),
@@ -917,7 +981,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
             dry_run: false,
             note: String::new(),
         };
-        let commits = PLAIN.replace(
+        let commits = EMPTY.replace(
             "ev: editor.Event) -> editor.StateEnvelope { state }",
             "ev: editor.Event) -> editor.StateEnvelope uses [editor.git_commit] {
     let _ = editor.git_commit(\"x\")
@@ -927,7 +991,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
         let mut t = Turns::new("live-turns-denied");
         let token = t.token();
         let mut agent = t.connect(&token).unwrap();
-        t.call(&mut agent, put(PLAIN, None)).unwrap();
+        t.call(&mut agent, put(EMPTY, None)).unwrap();
         let waits = |answer: Result<LiveAnswer, LiveError>| match answer.unwrap() {
             LiveAnswer::Module(m) => matches!(m.health, LiveHealth::NeedsApproval { .. }),
             other => panic!("{other:?}"),
@@ -962,6 +1026,100 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
         t.settled(ThreadStatus::Done);
     }
 
+    /// The card and the prompt must not say different things.
+    #[cfg(unix)]
+    #[test]
+    fn the_answer_of_an_agent_follows_its_permission() {
+        let put = |source: &str, base| LiveRequest::Put {
+            name: "mark".into(),
+            source: source.into(),
+            base,
+            place: Some(LivePlace::Right),
+            reset: false,
+            dry_run: false,
+            note: String::new(),
+        };
+        let asks_for = |uses: &str, body: &str| {
+            EMPTY.replace(
+                "-> editor.StateEnvelope { state }",
+                &format!(
+                    "-> editor.StateEnvelope uses [{uses}] {{\n    let _ = {body}\n    state\n}}"
+                ),
+            )
+        };
+        let commits = asks_for("editor.git_commit", "editor.git_commit(\"x\")");
+        let types = asks_for("editor.terminal_send", "editor.terminal_send(\"x\")");
+        let news = |text: &str, asks| LiveNews {
+            text: text.into(),
+            asks,
+            ..LiveNews::default()
+        };
+        let ago = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(9));
+        for (name, yes) in [("live-card-yes", true), ("live-card-no", false)] {
+            let mut t = Turns::new(name);
+            let id = t.id.clone();
+            let token = t.token();
+            let mut agent = t.connect(&token).unwrap();
+            t.call(&mut agent, put(EMPTY, None)).unwrap();
+            t.c.close_agent_studio();
+            t.c.studio.last_input = Some(std::time::Instant::now());
+            t.call(&mut agent, put(&commits, Some(1))).unwrap();
+            let stale = "Should I keep waiting for your allow?";
+            t.c.show_live_news(&id, 0, news(stale, true));
+            t.c.poll(0.0);
+            let card = |t: &Turns| t.c.live_ui().unwrap().news.clone().unwrap();
+            let needs = card(&t).needs;
+            let wants = "Claude Code wants its mark panel to change your Git repository";
+            assert_eq!(needs.as_deref(), Some(wants));
+
+            let answer = |t: &mut Turns| {
+                t.c.live_command(LiveCmd::Review);
+                let prompt = t.c.prompt.as_mut().unwrap();
+                prompt.opened_at = ago.unwrap();
+                let plugin = prompt.ui.plugin.clone();
+                t.c.decide_capabilities(&plugin, yes);
+                t.c.poll(0.0);
+            };
+            let result = if yes {
+                "The mark panel may change your Git repository now."
+            } else {
+                "You did not allow this change. The mark panel stays as it was."
+            };
+            answer(&mut t);
+            let now = card(&t);
+            assert_eq!(
+                (now.text.as_str(), now.asks, now.needs),
+                (result, false, None)
+            );
+
+            // Without a call since the answer, an agent does not know it.
+            t.c.live_command(LiveCmd::DismissNews { id: now.id });
+            t.until("its start", |t| {
+                let plugin = t.c.plugins.plugin("live_mark")?;
+                (plugin.is_runnable() && t.c.live_ui()?.news.is_none()).then_some(())
+            });
+            let base = if yes { 2 } else { 1 };
+            t.call(&mut agent, put(&types, Some(base))).unwrap();
+            answer(&mut t);
+            let mut result =
+                result.replace("change your Git repository", "run commands in a terminal");
+            if !yes {
+                t.call(&mut agent, LiveRequest::Status).unwrap();
+                result = "It works without that too.".into();
+            }
+            let says = if yes {
+                "Zeile is waiting for you."
+            } else {
+                &result
+            };
+            t.c.show_live_news(&id, 0, news(says, false));
+            t.c.poll(0.0);
+            assert_eq!(card(&t).text, result);
+            t.end(0);
+            t.settled(ThreadStatus::Done);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn opening_another_project_ends_turns_and_their_links() {
@@ -988,7 +1146,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
         let asked = |c: &mut Controller| {
             let named = c.live_ask_target();
             let before = c.agents.threads.len();
-            let told = c.ask_live_agent("Show a timer".into());
+            let told = c.ask_live_agent("Show a timer");
             assert_eq!(named.is_ok(), told.is_ok(), "{told:?}");
             (named.ok(), c.agents.threads.len() - before)
         };
@@ -1060,8 +1218,8 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
             c.agents.composer.provider_id.clone(),
             c.agents.active.clone(),
         );
-        assert!(c.ask_live_agent("  ".into()).is_err());
-        c.ask_live_agent("Show a timer\nat the top".into()).unwrap();
+        assert!(c.ask_live_agent("  ").is_err());
+        c.ask_live_agent("Show a timer\nat the top").unwrap();
         assert!(!c.agents.open);
         assert_eq!(c.agents.active, active);
         assert_eq!(c.agents.composer.provider_id, provider);
@@ -1079,8 +1237,8 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
         assert_eq!(t.turns[1].text, "Show a timer\nat the top");
 
         // Wishes typed while it works wait together and go out as one turn.
-        c.ask_live_agent("Bigger".into()).unwrap();
-        c.ask_live_agent("And blue".into()).unwrap();
+        c.ask_live_agent("Bigger").unwrap();
+        c.ask_live_agent("And blue").unwrap();
         assert_eq!(c.agents.threads.len(), 1);
         c.on_agent_stream(&t.id, AgentStreamEvent::Delta("Let me look first.".into()));
         c.on_agent_stream(&t.id, AgentStreamEvent::ToolCall(AgentToolCall::default()));
@@ -1094,9 +1252,10 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
         c.on_agent_stream(&t.id, AgentStreamEvent::Failed("Out of credit".into()));
         let failed = c.live_news().unwrap();
         assert_eq!(failed.text, "Out of credit");
+        assert_eq!(failed.wish, "Bigger\n\nAnd blue");
         assert!(failed.failed && failed.id > news.id);
         // Idle again: the same thread takes the next one at once.
-        c.ask_live_agent("Red after all".into()).unwrap();
+        c.ask_live_agent("Red after all").unwrap();
         assert_eq!(c.agents.threads.len(), 1);
         assert!(busy(c.agents.thread(&t.id).unwrap()));
         std::fs::remove_dir_all(dir).unwrap();
@@ -1173,7 +1332,9 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
         t.settled(ThreadStatus::Done);
         let id = t.id.clone();
         t.c.end_agent_live(&id);
-        t.c.agents.providers.clear();
+        // One that cannot change the window does not help.
+        t.c.agents.providers.retain(|p| p.id == "gemini");
+        t.c.agents.providers[0].available = true;
         t.c.agents_changed();
         t.until("the reason", |t| t.c.live_ui()?.ask_refusal.clone());
         t.c.live_command(LiveCmd::FindAgents);
@@ -1185,17 +1346,11 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
     #[cfg(unix)]
     #[test]
     fn stop_in_the_bar_ends_the_turn_and_keeps_what_was_made() {
-        const MODULE: &str = "import editor
-pub fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
-pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { state }
-pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginView() }
-";
         let mut t = Turns::new("live-bar-stop");
         t.token();
         t.end(0);
         t.settled(ThreadStatus::Done);
-        t.c.ask_live_agent("Show a timer\non the right".into())
-            .unwrap();
+        t.c.ask_live_agent("Show a timer\non the right").unwrap();
         t.c.poll(0.0);
         let shown = |t: &Turns| t.c.live_ui().unwrap().clients[0].clone();
         assert_eq!(shown(&t).activity, "is working on “Show a timer”");
@@ -1213,7 +1368,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
         assert_eq!(shown(&t).activity, "is looking something up");
         let put = LiveRequest::Put {
             name: "timer".into(),
-            source: MODULE.into(),
+            source: EMPTY.into(),
             base: None,
             place: Some(LivePlace::Right),
             reset: false,
@@ -1221,22 +1376,99 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
             note: String::new(),
         };
         t.call(&mut agent, put).unwrap();
-        // A wish that waits behind the turn goes with it.
-        t.c.ask_live_agent("Bigger".into()).unwrap();
+        // A wish that waits behind the turn goes with it, but not without a word.
+        t.c.ask_live_agent("Bigger").unwrap();
         let session = shown(&t).session;
         t.c.live_command(LiveCmd::Stop { session });
-        assert_eq!(shown(&t).activity, "is stopping");
+        assert!(!t.opens(&token), "at once");
         t.settled(ThreadStatus::Failed);
         t.c.poll(0.0);
-        assert!(!t.opens(&token));
         let ui = t.c.live_ui().unwrap();
         assert!(ui.clients.is_empty(), "{:?}", ui.clients);
         assert_eq!(ui.changes.len(), 1, "what it made stays");
-        assert_eq!(ui.news, None, "the person knows");
+        let news = ui.news.clone().unwrap();
+        assert!(news.stopped && !news.failed);
+        assert_eq!(news.wish, "Bigger");
+        assert_eq!(news.text, "It did not get to “Bigger”.");
         assert!(t.c.agents.queued.is_empty());
         // The next wish goes to the same thread.
-        t.c.ask_live_agent("Smaller".into()).unwrap();
+        let thread = news.thread;
+        t.c.live_command(LiveCmd::Answer {
+            thread,
+            text: "Smaller".into(),
+        });
         assert_eq!(t.c.agents.threads.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_change_that_is_ready_after_stop_does_not_appear() {
+        let put = |name: &str| LiveRequest::Put {
+            name: name.into(),
+            source: EMPTY.into(),
+            base: None,
+            place: Some(LivePlace::Right),
+            reset: false,
+            dry_run: false,
+            note: String::new(),
+        };
+        let api = || LiveRequest::Api {
+            query: "timer".into(),
+        };
+        // Stop in the bar, and Stop + send in Agent Studio.
+        for (name, bar) in [("live-late-put", true), ("live-late-put-send", false)] {
+            let mut t = Turns::new(name);
+            let id = t.id.clone();
+            let token = t.token();
+            let mut agent = t.connect(&token).unwrap();
+            let release = t.c.hold_worker(true);
+            agent.send(put("late")).unwrap();
+            // Answers come in order, so the window has the change by then.
+            t.call(&mut agent, api()).unwrap();
+            t.c.poll(0.0);
+            if bar {
+                let session = t.c.live_ui().unwrap().clients[0].session.clone();
+                t.c.live_command(LiveCmd::Stop { session });
+            } else {
+                t.c.agent_command(ComposerEdit("Something else".into()));
+                t.c.agent_command(Steer);
+            }
+            assert!(!t.c.has_live_link(&id), "at once, not when it is gone");
+            drop(release);
+            if bar {
+                t.settled(ThreadStatus::Failed);
+            } else {
+                t.token();
+            }
+            for _ in 0..50 {
+                t.c.poll(0.0);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(t.c.live_ui().unwrap().changes.is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wish_right_after_stop_is_done_once_the_agent_has_stopped() {
+        let mut t = Turns::new("live-wish-after-stop");
+        t.token();
+        t.end(0);
+        t.settled(ThreadStatus::Done);
+        t.c.ask_live_agent("Show a timer").unwrap();
+        t.token();
+        t.c.poll(0.0);
+        let session = t.c.live_ui().unwrap().clients[0].session.clone();
+        t.c.live_command(LiveCmd::Stop { session });
+        assert!(busy(t.c.agents.thread(&t.id).unwrap()), "still going away");
+        t.c.ask_live_agent("Show a clock").unwrap();
+        t.c.ask_live_agent("A big one").unwrap();
+        let token = t.token();
+        assert!(t.opens(&token));
+        assert!(t.c.agents.queued.is_empty());
+        let turns = &t.c.agents.thread(&t.id).unwrap().turns;
+        let asked = turns.iter().rfind(|turn| turn.role == "user").unwrap();
+        assert_eq!(asked.text, "Show a clock\n\nA big one");
     }
 
     #[cfg(unix)]
@@ -1249,12 +1481,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
         t.settled(ThreadStatus::Done);
         let put = |name: &str| LiveRequest::Put {
             name: name.into(),
-            source: "import editor
-pub fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
-pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { state }
-pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginView() }
-"
-            .into(),
+            source: EMPTY.into(),
             base: None,
             place: Some(LivePlace::Right),
             reset: false,
@@ -1262,7 +1489,7 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
             note: String::new(),
         };
         for name in ["first", "second"] {
-            t.c.ask_live_agent(format!("Show {name}")).unwrap();
+            t.c.ask_live_agent(&format!("Show {name}")).unwrap();
             let token = t.token();
             let mut agent = t.connect(&token).unwrap();
             t.call(&mut agent, put(name)).unwrap();
@@ -1282,15 +1509,15 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
     fn the_status_line_forgets_a_wish_once_its_turn_moves_on() {
         let (dir, mut c) = studio("live-ask-status");
         let status = |c: &Controller| c.ws.status().map(|s| s.text.clone()).unwrap_or_default();
-        c.ask_live_agent("Show a timer".into()).unwrap();
+        c.ask_live_agent("Show a timer").unwrap();
         assert!(status(&c).starts_with("Asked "), "{}", status(&c));
         let id = c.agents.threads[0].id.clone();
-        c.ask_live_agent("Bigger".into()).unwrap();
+        c.ask_live_agent("Bigger").unwrap();
         assert!(status(&c).contains("after its current turn"));
         done(&mut c, &id, "Done.");
         assert_eq!(status(&c), "", "the second turn runs now");
         c.on_agent_stream(&id, AgentStreamEvent::Completed { duration_ms: 5 });
-        c.ask_live_agent("Red".into()).unwrap();
+        c.ask_live_agent("Red").unwrap();
         // What someone else said meanwhile stays.
         c.status(Severity::Info, "Saved");
         done(&mut c, &id, "Done.");
@@ -1312,12 +1539,68 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
         c.agent_command(SelectThread(first.clone()));
         c.agent_command(ComposerEdit("Then run the tests".into()));
         c.agent_command(SendPrompt);
-        let error = c.ask_live_agent("Bigger digits".into()).unwrap_err();
+        let error = c.ask_live_agent("Bigger digits").unwrap_err();
         assert!(error.contains("already waits"), "{error}");
         assert_eq!(c.agents.queued[&first].text, "Then run the tests");
         c.agent_command(RemoveQueued);
-        c.ask_live_agent("Bigger digits".into()).unwrap();
+        c.ask_live_agent("Bigger digits").unwrap();
         assert_eq!(c.agents.queued[&first].text, "Bigger digits");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_answer_goes_to_who_asked_or_to_nobody() {
+        let (dir, mut c) = studio("live-answer");
+        c.start_live(&dir).unwrap();
+        c.ask_live_agent("Show a timer").unwrap();
+        let a = c.agents.threads[0].id.clone();
+        c.open_agent_studio();
+        c.agent_command(NewThread);
+        c.agent_command(SetLive(Some(LiveScope::Interface)));
+        c.agent_command(ComposerEdit("Restyle the tabs".into()));
+        c.agent_command(SendPrompt);
+        let b = c.agents.active.clone();
+        c.close_agent_studio();
+        done(&mut c, &b, "They are blue.");
+        done(&mut c, &a, "Which side?");
+        let answer = |c: &mut Controller, text: &str| {
+            let thread = c.live_news().unwrap().thread.clone();
+            assert_eq!(thread, a);
+            let text = text.to_owned();
+            c.live_command(LiveCmd::Answer { thread, text });
+        };
+        let asked = |c: &Controller, id: &str| {
+            let turns = &c.agents.thread(id).unwrap().turns;
+            let user = turns.iter().rfind(|t| t.role == "user").unwrap();
+            user.text.clone()
+        };
+        answer(&mut c, "Left");
+        assert!(c.live_news().is_none(), "answered");
+        assert_eq!(asked(&c, &a), "Left");
+        assert_eq!(asked(&c, &b), "Restyle the tabs");
+
+        // Without its grant nobody else gets what was meant for it.
+        done(&mut c, &a, "How wide?");
+        c.end_agent_live(&a);
+        answer(&mut c, "Very");
+        let ui = c.live_ui().unwrap();
+        assert_eq!(ui.refused_asks, 1, "the field keeps the text");
+        assert_eq!(ui.news, None, "it cannot be answered any more");
+        assert_eq!(asked(&c, &a), "Left");
+        assert_eq!(asked(&c, &b), "Restyle the tabs");
+        assert_eq!(c.agents.threads.len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn deleting_a_thread_forgets_the_wish_it_worked_on() {
+        let (dir, mut c) = studio("live-ask-delete");
+        c.ask_live_agent("Show a timer").unwrap();
+        let id = c.agents.threads[0].id.clone();
+        c.agent_command(DeleteThread(id));
+        assert!(c.agents.live.asked.is_empty());
+        assert!(c.agents.live.told.is_none());
+        assert!(c.ws.status().is_none_or(|s| !s.text.starts_with("Asked")));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1328,10 +1611,10 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
         for p in &mut c.agents.providers {
             p.available = true;
         }
-        let error = c.ask_live_agent("Show a timer".into()).unwrap_err();
+        let error = c.ask_live_agent("Show a timer").unwrap_err();
         assert!(error.contains("Gemini CLI"), "{error}");
         c.agents.providers.clear();
-        assert!(c.ask_live_agent("Show a timer".into()).is_err());
+        assert!(c.ask_live_agent("Show a timer").is_err());
         assert!(c.agents.threads.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }

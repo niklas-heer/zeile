@@ -635,6 +635,11 @@ fn an_answer_waits_for_the_person_and_a_question_for_an_answer() {
     assert!(w.c.live_news().is_some());
     // The next wish is the answer.
     w.c.agents.set_providers(crate::scenes::demo_providers());
+    w.press(LiveCmd::Pause);
+    w.press(LiveCmd::Ask("Yes".into()));
+    assert_eq!(w.ui().refused_asks, 1, "nothing it does would arrive");
+    assert!(w.c.live_news().is_some());
+    w.press(LiveCmd::Resume);
     w.c.live_command(LiveCmd::Ask("Yes".into()));
     assert!(w.c.live_news().is_none());
 }
@@ -1388,18 +1393,19 @@ fn a_permission_is_asked_once_and_never_answered_by_typing() {
     assert!(aimed(&w));
     w.key(KeyInput::char('j'));
     assert!(!aimed(&w));
-    for typed in [KeyInput::char(' '), KeyInput::new(LogicalKey::Enter)] {
-        w.rest();
-        w.key(KeyInput::new(LogicalKey::Tab));
-        if typed == KeyInput::char(' ') {
-            w.rest();
-        }
-        w.key(typed);
-        assert!(!aimed(&w), "{typed:?}");
-    }
     w.rest();
     w.key(KeyInput::new(LogicalKey::Tab));
-    assert!(aimed(&w));
+    w.rest();
+    w.key(KeyInput::char(' '));
+    assert!(!aimed(&w));
+    // An early Enter answers nothing and keeps the choice, and the wait starts anew.
+    w.rest();
+    w.key(KeyInput::new(LogicalKey::Tab));
+    for _ in 0..3 {
+        w.key(KeyInput::new(LogicalKey::Enter));
+        assert!(aimed(&w));
+        assert!(!w.c.prompt.as_ref().unwrap().armed());
+    }
     w.c.prompt.as_mut().unwrap().opened_at = Instant::now();
     w.c.decide_capabilities("live_mark", true);
     assert!(
@@ -1477,6 +1483,63 @@ fn a_permission_is_asked_once_and_never_answered_by_typing() {
     );
     let e = w.refused(&mut agent, put("boss", &manage, None, LivePlace::Right));
     assert_eq!(e.code, LiveErrorCode::Refused, "{e:?}");
+}
+
+#[test]
+fn a_question_waits_in_the_bar_while_the_person_types() {
+    let mut w = Window::open("live-calm-ask");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let edits = acting(
+        "editor.propose_edit, editor.buffer_id",
+        "let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")",
+    );
+    let typed = |w: &mut Window, ago: u64| {
+        let at = Instant::now().checked_sub(Duration::from_millis(ago));
+        w.c.studio.last_input = at;
+        w.frame();
+    };
+    let asks = |w: &Window| w.ui().permission.clone().map(|p| p.client);
+    typed(&mut w, 0);
+    w.module(&mut agent, put("mark", &edits, None, LivePlace::Right));
+    typed(&mut w, 2000);
+    assert!(
+        w.c.capability_prompt().is_none(),
+        "two seconds are a thought"
+    );
+    assert_eq!(asks(&w).as_deref(), Some("Agent"));
+    assert!(w.c.next_live_tick().is_some());
+
+    // The Ask field would close under a prompt.
+    w.c.hold_questions(true);
+    typed(&mut w, 9000);
+    assert!(w.c.capability_prompt().is_none());
+    w.c.hold_questions(false);
+    w.frame();
+    assert!(
+        w.c.capability_prompt().is_none(),
+        "not the moment it closes"
+    );
+    typed(&mut w, 3100);
+    assert!(w.c.capability_prompt().is_some());
+    assert_eq!(asks(&w), None);
+
+    // Whoever types on has it back in the bar, also after they asked to see it.
+    w.press(LiveCmd::PutAside);
+    assert!(w.c.capability_prompt().is_none());
+    assert_eq!(asks(&w).as_deref(), Some("Agent"));
+    typed(&mut w, 2000);
+    assert!(w.c.capability_prompt().is_none());
+    w.press(LiveCmd::Review);
+    let prompt = w.c.capability_prompt().unwrap().ask.clone().unwrap();
+    assert!(!prompt.on_yes && !prompt.ready);
+    w.press(LiveCmd::PutAside);
+    typed(&mut w, 3100);
+    w.say_yes();
+    w.until("the start", |w| w.docked("live_mark"));
+    assert_eq!(asks(&w), None);
+    // With nothing to ask there is nothing to see.
+    w.press(LiveCmd::Review);
+    assert!(w.c.capability_prompt().is_none());
 }
 
 #[test]

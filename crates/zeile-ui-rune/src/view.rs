@@ -34,6 +34,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     s.panel_inputs.begin_frame();
     s.focus_zones.borrow_mut().clear();
     s.refresh_metrics();
+    crate::live::keep_focus(s, cx);
     let t = s.theme();
     let chrome = s.host.chrome();
     s.zen.set(chrome.zen_mode);
@@ -164,7 +165,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             }
         } else {
             let center: El = if let Some(page) = s.host.start_page() {
-                start_page(&t, page)
+                start_page(&t, page, s.host.live().is_some())
             } else if let Some(p) = canvas_panel {
                 let actions = CanvasChrome {
                     export: s.host.canvas_export(&p.plugin),
@@ -252,7 +253,8 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         root = root.child(menu);
     }
     let lift = crate::live::toast_lift(s, cx, crate::toast::TOAST_W + 16.0);
-    if let Some(toasts) = toast_stack(&t, s.host.toasts(), lift, crate::live::news(s, &t, cx)) {
+    let news = crate::live::news(s, &t, cx, &chrome.layout);
+    if let Some(toasts) = toast_stack(&t, s.host.toasts(), lift, news) {
         root = root.child(toasts);
     }
     root = root.children(crate::live::top_layer(s, &t, cx));
