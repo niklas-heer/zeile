@@ -19,11 +19,19 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
     let compact = chrome.compact_chrome;
     let open = |name: &str| chrome.open_plugins.iter().any(|p| p == name);
     let sidebar_open = !s.host.sidebar().is_empty();
+    let plugin_items = crate::surface::toolbar_items(s, t, compact, None);
+    // Both sides are equally wide, which centres the search field. In a narrow window the
+    // names and buttons keep their room and the field gives way.
+    let names = match (plugin_items.is_some(), compact) {
+        (true, _) => 60.0,
+        (false, true) => 130.0,
+        (false, false) => 156.0,
+    };
     let left = row()
         .key("strip-left")
         .grow(1.0)
         .w(0.0)
-        .min_w(if compact { 50.0 } else { 60.0 })
+        .min_w(names)
         .clip_x()
         .gap(if compact { 5.0 } else { 8.0 })
         .center_y()
@@ -39,9 +47,6 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
     let palette_open = matches!(s.host.overlay(), Some(UiOverlay::Picker(_)));
     let center = palette_launcher(t, ws, palette_open, compact);
     let agent_live = chrome.agent_running || chrome.agent_following;
-    let plugin_items = crate::surface::toolbar_items(s, t, compact, None);
-    // Both sides are equally wide, which centres the search field. In a narrow window the
-    // buttons keep their room and the field gives way.
     let button = if compact { 23.0 } else { 28.0 };
     let extra = if plugin_items.is_some() { 60.0 } else { 0.0 };
     let right = row()
@@ -337,7 +342,7 @@ fn palette_launcher(t: &Theme, ws: &Workspace, open: bool, compact: bool) -> El 
     let mut r = row()
         .key("palette-launcher")
         .w(if compact { 360.0 } else { 440.0 })
-        .min_w(if compact { 90.0 } else { 110.0 })
+        .min_w(80.0)
         .shrink()
         .h(if compact { 20.0 } else { 24.0 })
         .pl(if compact { 7.0 } else { 9.0 })
