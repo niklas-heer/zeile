@@ -2251,6 +2251,7 @@ impl Controller {
         }
         if terminal {
             self.disconnect_agent(id);
+            self.forget_asked(id);
             self.report_asked_turn(id, interrupted);
             let a = &mut self.agents;
             if !a.open || a.active != id || a.show_providers || a.compare.is_some() {

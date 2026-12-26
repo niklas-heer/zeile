@@ -27,6 +27,8 @@ pub(super) struct Live {
     pub(super) menu: bool,
     /// Threads whose running turn answers the Ask field.
     asked: std::collections::BTreeSet<String>,
+    /// What the status line said about the last wish, and the thread that got it.
+    told: Option<(String, String)>,
 }
 
 struct Grant {
@@ -286,9 +288,27 @@ impl Controller {
             self.start_asked_turn(&id, wish);
             format!("Asked {name}")
         };
-        self.status(Severity::Info, told);
+        self.tell_asked(&id, told);
         self.agents_changed();
         Ok(())
+    }
+
+    /// Says what became of a wish until something newer is there to say.
+    fn tell_asked(&mut self, id: &str, told: String) {
+        self.agents.live.told = Some((id.to_owned(), told.clone()));
+        self.status(Severity::Info, told);
+    }
+
+    /// A turn of thread `id` ended, so what the status line said about a wish for it is old.
+    pub(super) fn forget_asked(&mut self, id: &str) {
+        let live = &mut self.agents.live;
+        let Some((_, told)) = live.told.take_if(|(thread, _)| thread == id) else {
+            return;
+        };
+        if self.ws.status().is_some_and(|s| s.text == told) {
+            self.ws.clear_status();
+            self.bump();
+        }
     }
 
     fn start_asked_turn(&mut self, id: &str, wish: &str) {
@@ -340,7 +360,7 @@ impl Controller {
         );
         self.agents.live.allow(&id, LiveScope::Interface);
         self.start_asked_turn(&id, wish);
-        self.status(Severity::Info, format!("Asked {name}"));
+        self.tell_asked(&id, format!("Asked {name}"));
         self.agents_changed();
     }
 
@@ -392,22 +412,119 @@ impl Controller {
             self.toast("error", format!("{name} could not finish"), &error);
             return;
         }
-        let text = turn.text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if text.is_empty() {
-            return;
+        let answer = last_words(&turn.text);
+        if !answer.is_empty() {
+            self.toast("info", name, &answer);
         }
-        let mut answer: String = text.chars().take(ANSWER_CHARS).collect();
-        if answer.len() < text.len() {
-            answer.push('…');
-        }
-        self.toast("info", name, &answer);
     }
+}
+
+/// What a person needs to read of `answer`, as plain text: its last paragraph, or what it
+/// asks them, in whole sentences as far as they fit.
+fn last_words(answer: &str) -> String {
+    let mut paragraphs = vec![String::new()];
+    let mut code = false;
+    for line in answer.lines().map(str::trim) {
+        let fence = line.starts_with("```");
+        code ^= fence;
+        if line.is_empty() {
+            paragraphs.push(String::new());
+        } else if !code && !fence {
+            let last = paragraphs.last_mut().expect("starts with one");
+            if !last.is_empty() {
+                last.push(' ');
+            }
+            last.push_str(&without_marks(line));
+        }
+    }
+    paragraphs.retain(|p| !p.is_empty());
+    let mut end = paragraphs.iter().rev();
+    let Some(last) = end.next() else {
+        return String::new();
+    };
+    let sentences = |text: &str| {
+        let mut found: Vec<String> = vec![String::new()];
+        for word in text.split_whitespace() {
+            let sentence = found.last_mut().expect("starts with one");
+            if !sentence.is_empty() {
+                sentence.push(' ');
+            }
+            sentence.push_str(word);
+            if word
+                .trim_end_matches([')', '"', '”', '’'])
+                .ends_with(['.', '!', '?', ':'])
+            {
+                found.push(String::new());
+            }
+        }
+        found.retain(|s| !s.is_empty());
+        found
+    };
+    let asks = |sentence: &String| sentence.ends_with('?');
+    let mut shown = sentences(last);
+    // The choices or a closing line can follow the question.
+    if !shown.iter().any(asks)
+        && let Some(before) = end.next().map(|p| sentences(p))
+        && before.last().is_some_and(asks)
+    {
+        shown = before;
+    }
+    if let Some(question) = shown.iter().position(asks) {
+        shown.drain(..question);
+    }
+    let mut text = String::new();
+    for sentence in shown {
+        let more = text.chars().count() + sentence.chars().count() + 1;
+        if !text.is_empty() && more > ANSWER_CHARS {
+            break;
+        }
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(&sentence);
+    }
+    if text.chars().count() > ANSWER_CHARS {
+        text = text.chars().take(ANSWER_CHARS).collect();
+        text.push('…');
+    }
+    text
+}
+
+/// A line of Markdown without the marks that mean nothing in plain text.
+fn without_marks(line: &str) -> String {
+    let line = line.trim_start_matches(['#', '>', ' ']);
+    let line = ["- ", "* ", "+ "]
+        .iter()
+        .find_map(|mark| line.strip_prefix(mark))
+        .unwrap_or(line)
+        .replace(['`', '*'], "");
+    // `[text](target)` keeps its text.
+    let mut out = String::new();
+    let mut rest = line.as_str();
+    while let Some((before, link)) = rest.split_once('[') {
+        out.push_str(before);
+        rest = link;
+        if let Some((text, target)) = link.split_once("](")
+            && let Some((_, after)) = target.split_once(')')
+            && !text.contains('[')
+        {
+            out.push_str(text);
+            rest = after;
+        } else {
+            out.push('[');
+        }
+    }
+    out + rest
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use AgentStudioCmd::*;
+    #[cfg(unix)]
+    use zeile_protocol::live::{LIVE_PROTOCOL, LiveAnswer, LiveError, LiveRequest};
+    #[cfg(unix)]
+    use zeile_services::live::{LiveClient, LiveClientError};
     use zeile_ui_rune::EditorHost as _;
 
     fn studio(name: &str) -> (PathBuf, Controller) {
@@ -564,21 +681,32 @@ exit "$(cat end-$n)"
 
         /// Whether the window lets someone in who knows `token`.
         fn opens(&mut self, token: &str) -> bool {
-            use zeile_protocol::live::{LIVE_PROTOCOL, LiveRequest};
-            use zeile_services::live::{LiveClient, LiveClientError};
+            self.connect(token).is_ok()
+        }
+
+        /// The agent, let in by `token`.
+        fn connect(&mut self, token: &str) -> Result<LiveClient, LiveError> {
             let mut client = LiveClient::connect(self.c.live_socket().unwrap()).unwrap();
-            let hello = client
-                .send(LiveRequest::Hello {
-                    protocol: LIVE_PROTOCOL,
-                    client: "Claude Code".into(),
-                    token: Some(token.into()),
-                    code: None,
-                })
-                .unwrap();
+            let hello = LiveRequest::Hello {
+                protocol: LIVE_PROTOCOL,
+                client: "Claude Code".into(),
+                token: Some(token.into()),
+                code: None,
+            };
+            self.call(&mut client, hello)?;
+            Ok(client)
+        }
+
+        fn call(
+            &mut self,
+            client: &mut LiveClient,
+            request: LiveRequest,
+        ) -> Result<LiveAnswer, LiveError> {
+            let id = client.send(request).unwrap();
             let moment = std::time::Duration::from_millis(2);
-            self.until("an answer", |_| match client.wait(hello, moment) {
-                Ok(_) => Some(true),
-                Err(LiveClientError::Refused(_)) => Some(false),
+            self.until("an answer", |_| match client.wait(id, moment) {
+                Ok(answer) => Some(Ok(answer)),
+                Err(LiveClientError::Refused(e)) => Some(Err(*e)),
                 Err(LiveClientError::TimedOut) => None,
                 Err(e) => panic!("{e}"),
             })
@@ -777,6 +905,59 @@ exit "$(cat end-$n)"
         c.ask_live_agent("Red after all".into()).unwrap();
         assert_eq!(c.agents.threads.len(), 1);
         assert!(busy(c.agents.thread(&t.id).unwrap()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_answer_to_a_wish_is_its_end_in_plain_text() {
+        for (answer, shown) in [
+            (
+                "I am writing the module.\n\nThe **timer** takes `25` minutes. See [it](x.md).",
+                "The timer takes 25 minutes. See it.",
+            ),
+            ("Done.\n\n```morrow\nlet x = 1?\n\nlet y = 2\n```", "Done."),
+            (
+                "It ticks now. Should it make a sound? I can add one.",
+                "Should it make a sound? I can add one.",
+            ),
+            ("Which side?\n\n- left\n- right", "Which side?"),
+            ("Is it blue? Yes.\n\nIt is blue now.", "It is blue now."),
+            ("- one [a\n- two", "one [a two"),
+            ("  \n", ""),
+        ] {
+            assert_eq!(last_words(answer), shown);
+        }
+        let long = format!(
+            "{} It works. {}",
+            "Word ".repeat(30).trim(),
+            "x".repeat(300)
+        );
+        assert!(
+            last_words(&long).ends_with("It works."),
+            "{}",
+            last_words(&long)
+        );
+        let endless = last_words(&"é".repeat(500));
+        assert_eq!(endless.chars().count(), ANSWER_CHARS + 1);
+    }
+
+    #[test]
+    fn the_status_line_forgets_a_wish_once_its_turn_moves_on() {
+        let (dir, mut c) = studio("live-ask-status");
+        let status = |c: &Controller| c.ws.status().map(|s| s.text.clone()).unwrap_or_default();
+        c.ask_live_agent("Show a timer".into()).unwrap();
+        assert!(status(&c).starts_with("Asked "), "{}", status(&c));
+        let id = c.agents.threads[0].id.clone();
+        c.ask_live_agent("Bigger".into()).unwrap();
+        assert!(status(&c).contains("after its current turn"));
+        done(&mut c, &id, "Done.");
+        assert_eq!(status(&c), "", "the second turn runs now");
+        c.on_agent_stream(&id, AgentStreamEvent::Completed { duration_ms: 5 });
+        c.ask_live_agent("Red".into()).unwrap();
+        // What someone else said meanwhile stays.
+        c.status(Severity::Info, "Saved");
+        done(&mut c, &id, "Done.");
+        assert_eq!(status(&c), "Saved");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
