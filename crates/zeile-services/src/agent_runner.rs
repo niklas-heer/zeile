@@ -109,9 +109,12 @@ impl AgentRun {
                         }
                         return;
                     }
-                    let held = text.borrow_mut().flush();
-                    if !held.is_empty() {
-                        send(AgentStreamEvent::Delta(held));
+                    // Other events do not end the text: a secret may go on after them.
+                    if event.is_terminal() {
+                        let held = text.borrow_mut().flush();
+                        if !held.is_empty() {
+                            send(AgentStreamEvent::Delta(held));
+                        }
                     }
                     redact_event(&mut event, &secrets);
                     send(event);
@@ -281,17 +284,14 @@ impl<'a> TextRedactor<'a> {
             .unwrap_or(0)
     }
 
-    /// Returns what was held back, before something else happens. A secret that goes on
-    /// after it still loses its rest.
+    /// Returns what was held back, now that the text is over.
     fn flush(&mut self) -> String {
         if self.secrets.iter().any(|secret| self.open.contains(secret)) {
             self.open.clear();
             self.sent = 0;
             return "[redacted]".into();
         }
-        let held = self.open[self.sent..].to_owned();
-        self.sent = self.open.len();
-        held
+        std::mem::take(&mut self.open).split_off(std::mem::take(&mut self.sent))
     }
 }
 
@@ -1302,16 +1302,13 @@ mod tests {
 
     const TOKEN: &str = "5ecre7-5ecre8-0f-0ne-turn";
 
-    /// What the history joins together. `None` is an event of another kind.
-    fn joined(secrets: &[&str], deltas: &[Option<&str>]) -> String {
+    /// What the history joins together.
+    fn joined(secrets: &[&str], deltas: &[&str]) -> String {
         let secrets: Vec<String> = secrets.iter().map(|s| (*s).into()).collect();
         let mut redactor = TextRedactor::new(&secrets);
         let mut out = String::new();
         for delta in deltas {
-            out += &match delta {
-                Some(delta) => redactor.push((*delta).into()),
-                None => redactor.flush(),
-            };
+            out += &redactor.push((*delta).into());
         }
         out + &redactor.flush()
     }
@@ -1322,22 +1319,13 @@ mod tests {
         for at in (0..=text.len()).filter(|&at| text.is_char_boundary(at)) {
             let (a, b) = text.split_at(at);
             let inside = at.saturating_sub("I found ".len());
-            for between in [&[Some(a), Some(b)][..], &[Some(a), None, Some(b)]] {
-                let out = joined(&[TOKEN], between);
-                assert!(!out.contains(TOKEN), "{at}: {out}");
-                // Nothing of the secret remains but a start too short to matter, unless
-                // something else happened in its middle.
-                if between.len() == 2 {
-                    let start = if inside <= HARMLESS_START { inside } else { 0 };
-                    let expected = format!("I found {}[redacted], é.", &TOKEN[..start]);
-                    assert_eq!(out, expected, "{at}");
-                } else {
-                    assert!(out.ends_with("[redacted], é."), "{at}: {out}");
-                }
-            }
+            // Nothing of the secret remains but a start too short to matter.
+            let start = if inside <= HARMLESS_START { inside } else { 0 };
+            let expected = format!("I found {}[redacted], é.", &TOKEN[..start]);
+            assert_eq!(joined(&[TOKEN], &[a, b]), expected, "{at}");
         }
         let letters: Vec<String> = text.chars().map(String::from).collect();
-        let letters: Vec<_> = letters.iter().map(|s| Some(s.as_str())).collect();
+        let letters: Vec<_> = letters.iter().map(String::as_str).collect();
         assert_eq!(joined(&[TOKEN], &letters), "I found 5ec[redacted], é.");
     }
 
@@ -1346,7 +1334,7 @@ mod tests {
         let text = "5ecre7-5ecre7-5ecre8-0f-0nE 5ecre7-5ecre8-0f-0ne-tur";
         for at in 0..=text.len() {
             for end in at..=text.len() {
-                let parts = [&text[..at], &text[at..end], &text[end..]].map(Some);
+                let parts = [&text[..at], &text[at..end], &text[end..]];
                 assert_eq!(joined(&[TOKEN], &parts), text);
             }
         }
@@ -1367,12 +1355,10 @@ mod tests {
             ("a key-12", "a [redacted]"),
             ("key-12key-12", "[redacted][redacted]"),
         ] {
-            assert_eq!(joined(&secrets, &[Some(text)]), expected);
+            assert_eq!(joined(&secrets, &[text]), expected);
             for at in 0..=text.len() {
                 let (a, b) = text.split_at(at);
-                let out = joined(&secrets, &[Some(a), Some(b)]);
-                assert!(!out.contains("key-12"), "{at}: {out}");
-                let out = joined(&secrets, &[Some(a), None, Some(b)]);
+                let out = joined(&secrets, &[a, b]);
                 assert!(!out.contains("key-12"), "{at}: {out}");
             }
         }
