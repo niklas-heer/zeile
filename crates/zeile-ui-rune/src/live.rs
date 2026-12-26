@@ -73,6 +73,7 @@ pub(crate) struct LiveState {
     card: Option<u64>,
     /// Until when a second press on End discards the changes.
     end_until: Option<f64>,
+    still: bar::Still,
     /// Focus is in the bar, its card, or an agent's answer.
     focused: bool,
     pulses: pulse::Pulses,
@@ -171,6 +172,7 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> Option<bool
         return Some(true);
     }
     s.live.typed_at = Some(tx.clock());
+    s.live.still.let_go();
     s.host.typed();
     // A click may just have ended pointing. This key is for the field already.
     ask::after_pointing(s, tx);
@@ -241,6 +243,7 @@ pub(crate) fn on_ime(s: &mut UiState, ev: &Ime, tx: &mut Tx) -> Option<bool> {
         return Some(true);
     }
     s.live.typed_at = Some(tx.clock());
+    s.live.still.let_go();
     s.host.typed();
     ask::on_ime(s, ev, tx)
 }

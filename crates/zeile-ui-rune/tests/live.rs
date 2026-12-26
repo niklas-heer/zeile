@@ -1911,6 +1911,47 @@ fn a_button_that_goes_never_hands_its_focus_to_another() {
 }
 
 #[test]
+fn the_buttons_stay_put_while_the_pointer_is_on_the_bar() {
+    for size in [(1440.0, 900.0), (900.0, 700.0), (420.0, 800.0)] {
+        let mut rt = runtime_at(connected(3), size, |_| {});
+        let place = |rt: &Runtime<UiState>, key: &str| {
+            let [x, y, w, h] = el(rt, key).rect;
+            (x + w * 0.5, y + h * 0.5)
+        };
+        let (x, y) = place(&rt, "live-bar-undo");
+        let end = el(&rt, "live-bar-end").rect;
+        for left in [2, 1, 0] {
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(DT);
+            change_live(&mut rt, |l| {
+                l.changes.truncate(left);
+                l.clients[0].activity = "removed the latest of its changes".into();
+            });
+            wait(&mut rt, 0.3);
+            assert_eq!(el(&rt, "live-bar-end").rect, end, "{size:?}, {left} left");
+        }
+        for _ in 0..2 {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            wait(&mut rt, 0.3);
+        }
+        let undone = [(); 3].map(|()| LiveCmd::Undo { to: None });
+        assert_eq!(live_commands(&rt), undone, "{size:?}");
+        // The next change belongs to whoever waits for it, not to the pointer left behind.
+        change_live(&mut rt, |l| l.changes = connected(1).changes);
+        press(&mut rt, Key::Text("i".into()));
+        wait(&mut rt, 0.1);
+        assert!(find(&rt, "live-bar-undo").is_some());
+        change_live(&mut rt, |l| l.changes.clear());
+        rt.pointer_move(5.0, 5.0);
+        wait(&mut rt, 0.3);
+        assert!(find(&rt, "live-bar-undo").is_none());
+    }
+}
+
+#[test]
 fn an_answer_stays_clear_of_the_field_in_a_narrow_window() {
     let live = LiveUi {
         news: Some(news("A timer is there.")),

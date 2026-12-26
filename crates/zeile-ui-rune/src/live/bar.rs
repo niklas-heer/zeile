@@ -3,6 +3,8 @@
 //! It floats over the bottom of the panes like the agent's follow pill. Its buttons never
 //! take focus from the document on a click; the keyboard reaches them with F6.
 
+use std::cell::Cell;
+
 use rune::tok::TextStyle;
 use rune::{Color, Cx, El, Icon, Tx, col, el, icon, row, text};
 
@@ -16,6 +18,7 @@ use crate::theme::Theme;
 pub(super) const DOCK: &str = "live-dock";
 pub(super) const BAR: &str = "live-bar";
 pub(super) const CARD: &str = "live-card";
+const ACTIVITY: &str = "live-bar-activity";
 const BAR_H: f32 = 34.0;
 const GAP: f32 = 8.0;
 const CARD_W: f32 = 360.0;
@@ -35,6 +38,62 @@ static STOP: Icon = Icon {
     view: 24.0,
     body: r#"<rect x="5" y="5" width="14" height="14" rx="3" fill="currentColor"/>"#,
 };
+
+/// Which of the buttons that come and go are in the bar.
+#[derive(Clone, Copy)]
+struct Slots {
+    undo: bool,
+    keep: bool,
+}
+
+/// The bar as it was when the pointer came to it.
+#[derive(Clone, Copy)]
+struct Held {
+    slots: Slots,
+    width: f32,
+    status_w: f32,
+}
+
+/// Keeps the buttons where they are while the pointer is on the bar. Someone who clicks Undo
+/// twice must not hit what moved there after the first click.
+///
+/// Cells, because only the view knows what it drew.
+#[derive(Default)]
+pub(super) struct Still {
+    hover: Cell<bool>,
+    /// What was drawn last, and in how much room.
+    drawn: Cell<Option<(f32, Slots)>>,
+    held: Cell<Option<Held>>,
+}
+
+impl Still {
+    /// Lays the bar out anew: whoever types has left the pointer behind.
+    pub(super) fn let_go(&self) {
+        self.held.take();
+        self.drawn.take();
+    }
+
+    fn hold(&self, cx: &Cx<UiState>, room: f32, now: Slots) -> Option<Held> {
+        // Asked for in every frame: a size is known only once something wanted it.
+        let sizes = cx.layout_size(BAR).zip(cx.layout_size(ACTIVITY));
+        let drawn = self.drawn.get().filter(|(r, _)| r.total_cmp(&room).is_eq());
+        let (true, Some((_, slots))) = (self.hover.get(), drawn) else {
+            self.held.take();
+            self.drawn.set(Some((room, now)));
+            return None;
+        };
+        if self.held.get().is_none()
+            && let Some(([width, _], [status_w, _])) = sizes
+        {
+            self.held.set(Some(Held {
+                slots,
+                width,
+                status_w,
+            }));
+        }
+        self.held.get()
+    }
+}
 
 pub(super) fn shown(s: &UiState) -> bool {
     // Inspect mode puts its own hint in this place.
@@ -70,6 +129,8 @@ pub(super) fn dock(
     hud: Option<El>,
 ) -> Option<El> {
     if !shown(s) {
+        s.live.still.let_go();
+        s.live.still.hover.set(false);
         return None;
     }
     let live = s.host.live()?;
@@ -85,7 +146,7 @@ pub(super) fn dock(
     }
     s.focus_zones.borrow_mut().push(BAR.to_owned());
     parts.extend(hud);
-    parts.push(bar(s, t, live, a.width));
+    parts.push(bar(s, t, cx, live, a.width));
     // The bar is always nearest to its edge, and the card opens away from it.
     if place == Place::Top {
         parts.reverse();
@@ -129,12 +190,21 @@ impl Fit {
     }
 }
 
-fn bar(s: &UiState, t: &Theme, live: &LiveUi, width: f32) -> El {
+fn bar(s: &UiState, t: &Theme, cx: &Cx<UiState>, live: &LiveUi, width: f32) -> El {
     let mut fit = Fit::at(width);
     if live.changes.is_empty() && fit.words {
         // No chips yet, so what someone works on can stand there in more words.
         fit.status_w += 110.0;
     }
+    // With modules to keep, the look has its own button on its change.
+    let modules = live.changes.iter().any(keepable);
+    let now = Slots {
+        undo: !live.changes.is_empty() && !live.paused,
+        keep: (modules || live.changes.iter().any(is_look)) && !live.paused,
+    };
+    let held = s.live.still.hold(cx, width, now);
+    let slots = held.map_or(now, |h| h.slots);
+    let asks_to_end = s.live.end_until.is_some() && !live.changes.is_empty();
     let tone = if live.paused { t.warning } else { t.agent };
     let mut pill = motion::pop_in(
         row()
@@ -153,9 +223,10 @@ fn bar(s: &UiState, t: &Theme, live: &LiveUi, width: f32) -> El {
             .shadow(0.0, 18.0, tone.alpha(0.14))
             .role("toolbar")
             .label("Live changes")
+            .on_hover_change(|s: &mut UiState, inside, _: &mut Tx| s.live.still.hover.set(inside))
             .on_background_press(|_: &mut UiState| {}),
     )
-    .child(status(t, live, &fit))
+    .child(status(t, live, &fit, held.map(|h| h.status_w)))
     .children(stop_button(t, live, &fit));
     if let Some(waiting) = grant::waiting(s) {
         pill = pill.child(notice(t, &waiting.client, &fit));
@@ -163,7 +234,14 @@ fn bar(s: &UiState, t: &Theme, live: &LiveUi, width: f32) -> El {
         // A narrow bar gives this room to the question End asks.
         pill = pill.child(changes(t, live, s.live.card, &fit));
     }
-    let any = !live.changes.is_empty();
+    if let Some(held) = held {
+        pill = pill.child(el().grow(1.0).min_w(0.0));
+        pill = if asks_to_end {
+            pill.min_w(held.width)
+        } else {
+            pill.w(held.width)
+        };
+    }
     let mut buttons = row()
         .key("live-bar-buttons")
         .gap(2.0)
@@ -179,12 +257,13 @@ fn bar(s: &UiState, t: &Theme, live: &LiveUi, width: f32) -> El {
             },
         ));
     }
-    if any && !live.paused {
+    if slots.undo {
         buttons = buttons.child(button(
             t,
             &fit,
             Button {
                 help: "Undo the latest change",
+                on: now.undo,
                 ..Button::new("undo", "undo", "Undo")
             },
             |s, _| send(s, LiveCmd::Undo { to: None }),
@@ -214,9 +293,7 @@ fn bar(s: &UiState, t: &Theme, live: &LiveUi, width: f32) -> El {
             |s, _| super::pause(s),
         )
     });
-    // With modules to keep, the look has its own button on its change.
-    let modules = live.changes.iter().any(keepable);
-    if (modules || live.changes.iter().any(is_look)) && !live.paused {
+    if slots.keep {
         buttons = buttons.child(button(
             t,
             &fit,
@@ -226,6 +303,7 @@ fn bar(s: &UiState, t: &Theme, live: &LiveUi, width: f32) -> El {
                 } else {
                     "Write the look to config.mr, so it stays"
                 },
+                on: now.keep,
                 ..Button::new("keep", "check", "Keep")
             },
             move |s, _| {
@@ -285,7 +363,7 @@ fn stop_button(t: &Theme, live: &LiveUi, fit: &Fit) -> Option<El> {
     ))
 }
 
-fn status(t: &Theme, live: &LiveUi, fit: &Fit) -> El {
+fn status(t: &Theme, live: &LiveUi, fit: &Fit, held: Option<f32>) -> El {
     let strong = |s: String| {
         text(s)
             .font(TextStyle::new(11.5, 700.0))
@@ -363,8 +441,8 @@ fn status(t: &Theme, live: &LiveUi, fit: &Fit) -> El {
         .children(lead)
         .child(
             // As wide as its text up to a limit, so a long activity never moves the buttons.
-            row()
-                .key("live-bar-activity")
+            held.map_or_else(row, |w| row().w(w))
+                .key(ACTIVITY)
                 .gap(4.0)
                 .center_y()
                 .min_w(0.0)
@@ -554,6 +632,8 @@ struct Button {
     help: &'static str,
     keys: &'static [&'static str],
     strong: bool,
+    /// Off only while the bar holds a place for it.
+    on: bool,
 }
 
 impl Button {
@@ -565,6 +645,7 @@ impl Button {
             help: "",
             keys: &[],
             strong: false,
+            on: true,
         }
     }
 }
@@ -585,18 +666,31 @@ fn button(t: &Theme, fit: &Fit, b: Button, press: impl Fn(&mut UiState, &mut Tx)
     let mut e = pressable(row().key(format!("live-bar-{}", b.id)), t)
         .h(24.0)
         .px(if fit.words { 8.0 } else { 7.0 })
+        // Pause and Resume take the same room.
+        .min_w(if b.id == "pause" && fit.words {
+            76.0
+        } else {
+            0.0
+        })
+        .justify_center()
         .gap(5.0)
         .radius(12.0)
         .center_y()
         .shrink_by(0.0)
         .label(b.label)
+        .disabled(!b.on)
+        .opacity(if b.on { 1.0 } else { 0.4 })
         .help(help)
-        .on_press(press)
         .child(glyph);
+    if b.on {
+        e = e.on_press(press);
+    }
     e = if b.strong {
         e.fill(t.warning).hover_fill(t.warning.alpha(0.85))
-    } else {
+    } else if b.on {
         e.hover_fill(t.raised)
+    } else {
+        e
     };
     if !keys.is_empty() {
         e = e.help_keys(keys.iter().copied());
