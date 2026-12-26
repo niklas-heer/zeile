@@ -7,10 +7,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
+use zeile_core::Severity;
 use zeile_protocol::live::{LiveError, LiveErrorCode};
 use zeile_protocol::{
     BarPosition, EditorConfig, EditorLayout, SETTINGS_CATALOG, SettingControl, SettingValue,
-    SidebarSide,
+    SidebarSide, setting_descriptor,
 };
 use zeile_ui_rune::{LiveChangeState, LivePulseTarget};
 
@@ -197,6 +198,47 @@ fn apply(cfg: &mut EditorConfig, id: &str, value: &Value) -> Result<(), String> 
         (_, _) => return Err(format!("`{id}` expects a word")),
     }
     Ok(())
+}
+
+/// The lines of a `config.mr` that give the settings in `style` the values of `cfg`.
+fn config_lines(cfg: &EditorConfig, style: &BTreeMap<String, Value>) -> String {
+    let rendered = zeile_protocol::render_config_mr(cfg);
+    let fields = style.keys().filter_map(|id| setting_descriptor(id));
+    let mut lines: Vec<String> = fields
+        .filter_map(|s| {
+            let field = format!("{}: ", s.mr_field);
+            let line = rendered
+                .lines()
+                .map(str::trim)
+                .find(|l| l.starts_with(&field))?;
+            // Without the comment that says what the setting accepts.
+            Some(
+                line.rsplit_once(", // ")
+                    .map_or_else(|| line.to_owned(), |(value, _)| format!("{value},")),
+            )
+        })
+        .collect();
+    let mut layout = cfg.layout.clone();
+    let parts: Vec<String> = LAYOUT
+        .iter()
+        .filter(|(id, _, _)| style.contains_key(*id))
+        .map(|(id, _, slot)| {
+            let value = match slot {
+                LayoutValue::Bar(slot) => format!("editor.BarPosition::{:?}", slot(&mut layout)),
+                LayoutValue::Side(slot) => format!("editor.SidebarSide::{:?}", slot(&mut layout)),
+                LayoutValue::Switch(slot) => slot(&mut layout).to_string(),
+                LayoutValue::Size(slot, ..) => slot(&mut layout).to_string(),
+            };
+            format!("{}: {value}", id.trim_start_matches("layout."))
+        })
+        .collect();
+    if !parts.is_empty() {
+        lines.push(format!(
+            "layout: editor.EditorLayout({}),",
+            parts.join(", ")
+        ));
+    }
+    lines.join("\n")
 }
 
 /// What a session's style was before a change.
@@ -504,18 +546,30 @@ impl Controller {
         }
     }
 
-    /// Writes the overrides into the person's config, because the person said so.
-    pub(super) fn keep_live_style(&mut self) -> bool {
+    /// Writes the overrides into the person's config, because the person said so. One they
+    /// wrote themselves stays as it is, and they learn what to add.
+    pub(super) fn keep_live_style(&mut self) {
         let style = self.live_style();
         if style.is_empty() {
-            return false;
+            let why = if self.live.paused {
+                "Resume live changes to keep the look"
+            } else {
+                "No session changed the look"
+            };
+            self.status(Severity::Info, why);
+            return;
         }
         let mut next = self.config.config().clone();
         for (id, value) in &style {
             let _ = apply(&mut next, id, value);
         }
+        if self.config_is_handwritten() {
+            let lines = config_lines(&next, &style);
+            self.toast_config_lines("Add this to config.mr to keep the look", &lines);
+            return;
+        }
         if !self.commit_config(&next) {
-            return false;
+            return;
         }
         // Their earlier choices for this run would hide what they just kept.
         if style.contains_key("theme") {
@@ -535,7 +589,7 @@ impl Controller {
         self.live.changes.retain(|c| !c.module.is_empty());
         self.apply_live_style();
         self.live.changed();
-        true
+        self.toast("success", "Kept the look", "It is in your config.mr now.");
     }
 }
 

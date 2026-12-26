@@ -302,10 +302,7 @@ impl Controller {
             Some(path) => self
                 .backup_handwritten_config(&path)
                 .and_then(|()| self.config.save(next).map(|_| ())),
-            None => self
-                .config
-                .reload_from_str(&render_config_mr(next))
-                .map(|_| ()),
+            None => return self.use_config(next),
         };
         if let Err(e) = written {
             self.toast("error", "Could not save config.mr", &e);
@@ -316,6 +313,19 @@ impl Controller {
         self.remember_config_mtime();
         self.apply_config_live(&prev);
         self.reload_config_buffer();
+        self.refresh_settings_view();
+        true
+    }
+
+    /// Makes `next` the config of this window and writes nothing. The next change of
+    /// `config.mr` replaces it.
+    pub(crate) fn use_config(&mut self, next: &EditorConfig) -> bool {
+        let prev = self.config.config().clone();
+        if let Err(e) = self.config.reload_from_str(&render_config_mr(next)) {
+            self.toast("error", "Could not apply the config", &e);
+            return false;
+        }
+        self.apply_config_live(&prev);
         self.refresh_settings_view();
         true
     }

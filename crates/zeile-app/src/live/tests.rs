@@ -11,7 +11,7 @@ use zeile_protocol::live::{
     LIVE_PROTOCOL, LiveAnswer, LiveError, LiveErrorCode, LiveHealth, LiveModule, LivePlace,
     LiveRect, LiveRequest, LiveScope, LiveStatus,
 };
-use zeile_protocol::{Action, BarPosition, SettingValue};
+use zeile_protocol::{Action, BarPosition, SettingValue, SidebarSide};
 use zeile_services::live::{LiveClient, LiveClientError};
 use zeile_ui_rune::{
     EditorHost as _, LiveChangeState, LiveCmd, LiveModuleLayout, LivePulseTarget, LiveUi, UiCommand,
@@ -1323,9 +1323,19 @@ fn keep_asks_for_permissions_and_a_no_leaves_no_file() {
 fn keep_writes_a_style_and_respects_a_handwritten_config() {
     let mut w = Window::open("live-keep-style");
     let mut agent = w.granted("Agent", LiveScope::Interface);
+    let look = || LiveCmd::Keep {
+        module: Some(String::new()),
+    };
     w.style(&mut agent, json!({"font_size": 21, "theme": "zeile-light"}))
         .unwrap();
+    // Keeping what was built does not touch the config on the side.
+    let before = w.files();
     w.press(LiveCmd::Keep { module: None });
+    w.c.live_line("keep");
+    assert_eq!(w.files(), before);
+    let how = w.c.toasts().last().unwrap().detail.clone();
+    assert!(how.contains(":live keep look"), "{how}");
+    w.c.live_line("keep look");
     assert_eq!(w.c.config.config().font_size, 21);
     assert!(w.ui().changes.is_empty());
     assert!(w.status(&mut agent).style.is_empty());
@@ -1346,12 +1356,112 @@ fn keep_writes_a_style_and_respects_a_handwritten_config() {
     w.press(LiveCmd::Keep { module: None });
     w.approve("tally");
     assert!(w.dir.join("config/plugins/tally.mr").is_file());
-    assert!(w.c.toasts().iter().any(|t| t.title.contains("tally")));
-    assert!(
-        w.docked("live_tally"),
-        "the live one stays until the restart"
-    );
+    let told = w.c.toasts().last().unwrap().clone();
+    assert!(told.title.contains("tally") && told.detail.contains("layout.panels"));
+    assert_eq!(told.action_cmd, "edit_config");
+    // One copy runs, and keeping again does not write it again.
+    assert!(w.docked("tally") && w.c.plugins.plugin("live_tally").is_none());
+    let before = w.files();
+    w.press(LiveCmd::Keep { module: None });
+    w.frame();
+    assert_eq!(w.files(), before);
     assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+
+    // The look is theirs to add as well, and what they are told to add is what they see.
+    w.style(
+        &mut agent,
+        json!({"font_size": 24, "ui_font_family": "Inter", "layout.status": "top",
+            "layout.sidebar": "right", "layout.sidebar_width": 300}),
+    )
+    .unwrap();
+    w.press(look());
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+    assert!((w.c.view_prefs().font_size - 24.0).abs() < f32::EPSILON);
+    let lines = w.c.toasts().last().unwrap().detail.clone();
+    assert_eq!(lines.lines().count(), 3, "{lines}");
+    let own = format!(
+        "import editor\npub pure fn config() -> editor.EditorConfig {{\n    editor.EditorConfig(\n{lines}\n)\n}}\n"
+    );
+    std::fs::write(&config, own).unwrap();
+    w.press(LiveCmd::End { session: None });
+    w.c.config_file_changed();
+    assert!((w.c.view_prefs().font_size - 24.0).abs() < f32::EPSILON);
+    let layout = w.c.chrome().layout.clone();
+    assert_eq!(
+        (layout.status, layout.sidebar, layout.sidebar_width),
+        (BarPosition::Top, SidebarSide::Right, 300)
+    );
+}
+
+#[test]
+fn keep_runs_one_copy_when_the_config_cannot_be_written() {
+    let mut w = Window::open("live-keep-unwritable");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.module(
+        &mut agent,
+        put("tally", &tally("Keeper", 1), None, LivePlace::Right),
+    );
+    w.press(LiveCmd::Keep { module: None });
+    // Nothing can be saved where a directory is.
+    std::fs::create_dir_all(w.dir.join("config/config.mr/x")).unwrap();
+    w.approve("tally");
+    assert!(w.docked("tally") && w.c.plugins.plugin("live_tally").is_none());
+    let told = w.c.toasts().last().unwrap().clone();
+    assert!(told.detail.contains("config.mr"), "{told:?}");
+}
+
+#[test]
+fn a_theme_goes_when_its_session_takes_it_back_under_an_open_picker() {
+    let mut w = Window::open("live-theme-picker");
+    let theme = w.c.theme_id.clone();
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    for undo in [false, true] {
+        w.style(&mut agent, json!({"theme": "zeile-light"}))
+            .unwrap();
+        w.c.open_theme_picker();
+        w.frame();
+        assert!(w.c.overlay.is_some());
+        if undo {
+            w.call(&mut agent, LiveRequest::Undo { name: None })
+                .unwrap();
+        } else {
+            w.style(&mut agent, json!({ "theme": null })).unwrap();
+        }
+        w.c.close_overlay();
+        w.frame();
+        assert_eq!(w.c.theme_id, theme, "undone: {undo}");
+    }
+}
+
+#[test]
+fn undo_never_brings_back_what_the_person_changed_since() {
+    let mut w = Window::open("live-style-taken");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let size = |w: &Window| w.c.view_prefs().font_size.round();
+    w.style(&mut agent, json!({"font_size": 20})).unwrap();
+    w.style(&mut agent, json!({"font_size": 22, "zen_width": 900}))
+        .unwrap();
+    assert!(w.c.set_setting("font_size", &SettingValue::Int(17)));
+    w.frame();
+    assert_eq!(w.ui().changes.len(), 1, "one had nothing else in it");
+    w.press(LiveCmd::Undo { to: None });
+    assert_eq!((size(&w), w.ui().changes.len()), (17.0, 0));
+
+    // The same when nothing overrides it at that moment.
+    w.style(&mut agent, json!({"font_size": 20})).unwrap();
+    w.style(&mut agent, json!({ "font_size": null })).unwrap();
+    assert!(w.c.set_setting("font_size", &SettingValue::Int(15)));
+    w.frame();
+    w.press(LiveCmd::Undo { to: None });
+    assert_eq!(size(&w), 15.0);
+
+    // And while everything is paused.
+    w.style(&mut agent, json!({"font_size": 20})).unwrap();
+    w.press(LiveCmd::Pause);
+    assert!(w.c.set_setting("font_size", &SettingValue::Int(16)));
+    w.frame();
+    w.press(LiveCmd::Resume);
+    assert_eq!(size(&w), 16.0);
 }
 
 #[test]
@@ -1684,58 +1794,4 @@ fn a_yes_starts_the_kept_copy_off_the_ui_thread() {
     assert!(w.c.plugins.plugin("live_tally").is_none());
     let config = std::fs::read_to_string(w.dir.join("config/config.mr")).unwrap();
     assert!(config.contains("tally"), "{config}");
-}
-
-#[test]
-fn a_theme_goes_when_its_session_takes_it_back_under_an_open_picker() {
-    let mut w = Window::open("live-theme-picker");
-    let theme = w.c.theme_id.clone();
-    let mut agent = w.granted("Agent", LiveScope::Interface);
-    for undo in [false, true] {
-        w.style(&mut agent, json!({"theme": "zeile-light"}))
-            .unwrap();
-        w.c.open_theme_picker();
-        w.frame();
-        assert!(w.c.overlay.is_some());
-        if undo {
-            w.call(&mut agent, LiveRequest::Undo { name: None })
-                .unwrap();
-        } else {
-            w.style(&mut agent, json!({ "theme": null })).unwrap();
-        }
-        w.c.close_overlay();
-        w.frame();
-        assert_eq!(w.c.theme_id, theme, "undone: {undo}");
-    }
-}
-
-#[test]
-fn undo_never_brings_back_what_the_person_changed_since() {
-    let mut w = Window::open("live-style-taken");
-    let mut agent = w.granted("Agent", LiveScope::Interface);
-    let size = |w: &Window| w.c.view_prefs().font_size.round();
-    w.style(&mut agent, json!({"font_size": 20})).unwrap();
-    w.style(&mut agent, json!({"font_size": 22, "zen_width": 900}))
-        .unwrap();
-    assert!(w.c.set_setting("font_size", &SettingValue::Int(17)));
-    w.frame();
-    assert_eq!(w.ui().changes.len(), 1, "one had nothing else in it");
-    w.press(LiveCmd::Undo { to: None });
-    assert_eq!((size(&w), w.ui().changes.len()), (17.0, 0));
-
-    // The same when nothing overrides it at that moment.
-    w.style(&mut agent, json!({"font_size": 20})).unwrap();
-    w.style(&mut agent, json!({ "font_size": null })).unwrap();
-    assert!(w.c.set_setting("font_size", &SettingValue::Int(15)));
-    w.frame();
-    w.press(LiveCmd::Undo { to: None });
-    assert_eq!(size(&w), 15.0);
-
-    // And while everything is paused.
-    w.style(&mut agent, json!({"font_size": 20})).unwrap();
-    w.press(LiveCmd::Pause);
-    assert!(w.c.set_setting("font_size", &SettingValue::Int(16)));
-    w.frame();
-    w.press(LiveCmd::Resume);
-    assert_eq!(size(&w), 16.0);
 }

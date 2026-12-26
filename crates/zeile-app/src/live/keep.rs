@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use zeile_core::Severity;
 use zeile_plugin_host::{PluginStatus, PluginVersion};
+use zeile_protocol::UiToast;
 use zeile_protocol::live::LivePlace;
 
 use super::side_of;
@@ -28,10 +29,26 @@ pub(super) struct Keeping {
 }
 
 impl Controller {
-    /// Keeps `module`, or everything without a name.
+    /// Whether the person writes `config.mr` themselves, so that nothing else may.
+    pub(super) fn config_is_handwritten(&self) -> bool {
+        self.config.path().is_some() && !self.can_update_generated_config()
+    }
+
+    /// Says what the person has to write into `config.mr`, with a button that opens it.
+    pub(super) fn toast_config_lines(&mut self, title: &str, detail: &str) {
+        self.push_toast(UiToast {
+            severity: "info".into(),
+            title: title.into(),
+            detail: detail.into(),
+            action_cmd: "edit_config".into(),
+        });
+    }
+
+    /// Keeps `module`, or every module without a name. An empty name is the look, which
+    /// changes the person's config, so it is only kept when they ask for it.
     pub(super) fn keep_live(&mut self, module: Option<&str>) {
         let names: Vec<String> = match module {
-            Some("") => Vec::new(),
+            Some("") => return self.keep_live_style(),
             Some(name) => vec![name.to_owned()],
             None => self
                 .plugins
@@ -40,9 +57,6 @@ impl Controller {
                 .map(|m| m.name)
                 .collect(),
         };
-        if module.is_none_or(str::is_empty) && self.keep_live_style() {
-            self.toast("success", "Kept the look", "It is in your config.mr now.");
-        }
         for name in names {
             let version = self.plugins.plugin(&name).map(|p| p.version());
             if self
@@ -200,17 +214,14 @@ impl Controller {
             next.replacements.insert(surface.clone(), name.to_owned());
             let _ = write!(entry, " and \"{surface}\": \"{name}\" to replacements");
         }
-        if self.config.path().is_some() && !self.can_update_generated_config() {
-            // The live one keeps its place until the restart; the file is theirs to edit.
-            self.toast(
-                "info",
-                format!("Installed {name}"),
+        let written = !self.config_is_handwritten() && self.commit_config(&next);
+        if !written {
+            // The file is theirs to edit, so the copy takes its place in this window only.
+            self.use_config(&next);
+            self.toast_config_lines(
+                &format!("Installed {name}"),
                 &format!("{entry} in config.mr to load it at startup."),
             );
-            return;
-        }
-        if !self.commit_config(&next) {
-            return;
         }
         if unchanged && self.plugins.remove_live(None, &live).is_ok() {
             self.live.changes.retain(|c| c.module != live);
@@ -219,7 +230,9 @@ impl Controller {
         }
         self.refresh_plugin_now(name);
         self.arrange_live_modules();
-        self.status(Severity::Info, format!("Kept {name}. It loads at startup."));
+        if written {
+            self.status(Severity::Info, format!("Kept {name}. It loads at startup."));
+        }
         if newer {
             self.toast(
                 "info",

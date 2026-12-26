@@ -1186,11 +1186,20 @@ impl Controller {
             "undo" => self.live_command(LiveCmd::Undo { to: None }),
             "pause" => self.live_command(LiveCmd::Pause),
             "resume" => self.live_command(LiveCmd::Resume),
-            "keep" => self.live_command(LiveCmd::Keep { module: None }),
+            "keep" if rest.trim() == "look" => self.live_command(LiveCmd::Keep {
+                module: Some(String::new()),
+            }),
+            "keep" => {
+                self.live_command(LiveCmd::Keep { module: None });
+                if !self.live_style().is_empty() {
+                    let how = "Type :live keep look to write it to config.mr.";
+                    self.toast("info", "The look is not kept", how);
+                }
+            }
             "end" => self.live_command(LiveCmd::End { session: None }),
             _ => self.status(
                 Severity::Info,
-                "Usage: :live [ask TEXT|undo|pause|resume|keep|end]",
+                "Usage: :live [ask TEXT|undo|pause|resume|keep|keep look|end]",
             ),
         }
     }
