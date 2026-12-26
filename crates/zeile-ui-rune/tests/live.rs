@@ -7,9 +7,10 @@ use zeile_protocol::live::LiveScope;
 use zeile_protocol::{Action, EditorLayout, NodeKind, SidebarSide, UiDocument, UiNode};
 use zeile_ui_rune::{
     AgentStudioView, CapabilityAsk, CapabilityPrompt, ConflictBanner, EditorHost, LaunchSpec,
-    LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView, LiveGrantPrompt,
-    LiveLayoutRequest, LiveNeed, LiveNews, LivePermission, LivePulse, LivePulseTarget, LiveUi,
-    SidebarPanel, SimpleHost, SurfaceItem, ThemePalette, UiCommand, UiState,
+    LiveAgent, LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView,
+    LiveGrantPrompt, LiveLayoutRequest, LiveNeed, LiveNews, LivePermission, LivePulse,
+    LivePulseTarget, LiveUi, SidebarPanel, SimpleHost, SurfaceItem, ThemePalette, UiCommand,
+    UiState,
 };
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
@@ -1676,6 +1677,146 @@ fn without_an_agent_the_field_says_so_and_keeps_the_wish() {
         press(&mut rt, Key::Backspace);
     }
     assert!(idea(&rt, 0).is_some());
+}
+
+fn two_agents() -> LiveUi {
+    let agent = |id: &str, name: &str, next| LiveAgent {
+        id: id.into(),
+        name: name.into(),
+        next,
+    };
+    LiveUi {
+        ask_to: Some("Claude".into()),
+        ask_agents: vec![
+            agent("claude", "Claude", true),
+            agent("codex", "Codex", false),
+        ],
+        ..connected(1)
+    }
+}
+
+fn ask_of(provider: &str) -> LiveCmd {
+    LiveCmd::AskOf {
+        provider: provider.into(),
+    }
+}
+
+#[test]
+fn the_field_lets_the_person_choose_who_gets_the_wish() {
+    let mut rt = runtime(two_agents());
+    open_ask(&mut rt);
+    wait(&mut rt, 0.5);
+    type_text(&mut rt, "A timer");
+    let to = |rt: &Runtime<UiState>| el(rt, "live-ask-hint").text.unwrap_or_default();
+    let list = |rt: &Runtime<UiState>| find(rt, "live-ask-agents").is_some();
+    assert_eq!(to(&rt), "to Claude");
+    let before = el(&rt, "live-ask-field").rect;
+    press(&mut rt, Key::Tab);
+    wait(&mut rt, 0.4);
+    assert!(list(&rt));
+    let label = |i: usize| el(&rt, &format!("live-ask-agent-{i}")).label;
+    assert_eq!(
+        [label(0), label(1)],
+        [Some("Claude".into()), Some("Codex".into())]
+    );
+    let after = el(&rt, "live-ask-field").rect;
+    assert!((before[1] - after[1]).abs() < 0.5, "{before:?} {after:?}");
+    // Escape and typing only leave the list.
+    press(&mut rt, Key::Escape);
+    assert!(!list(&rt) && find(&rt, "live-ask-field").is_some());
+    press(&mut rt, Key::Tab);
+    type_text(&mut rt, "!");
+    assert!(!list(&rt));
+    assert_eq!(field(&rt), "A timer!");
+    // The one it starts on is the one that has it.
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Enter);
+    assert!(live_commands(&rt).is_empty() && !list(&rt));
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Enter);
+    assert_eq!(live_commands(&rt), [ask_of("codex")]);
+    assert_eq!(to(&rt), "to Codex");
+    // The mouse does the same, and focus stays in the field.
+    click(&mut rt, "live-ask-agent");
+    wait(&mut rt, 0.3);
+    click(&mut rt, "live-ask-agent-0");
+    wait(&mut rt, 0.3);
+    assert_eq!(to(&rt), "to Claude");
+    assert_eq!(focused(&rt).as_deref(), Some("live-ask-field"));
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Enter);
+    press(&mut rt, Key::Enter);
+    assert_eq!(asks(&rt), [LiveCmd::Ask("A timer!".into())]);
+    assert_eq!(to_last_agent(&rt), Some(ask_of("codex")));
+    assert_eq!(text(&rt), "one\ntwo\nthree\n");
+}
+
+fn to_last_agent(rt: &Runtime<UiState>) -> Option<LiveCmd> {
+    let mut cmds = live_commands(rt);
+    cmds.retain(|c| matches!(c, LiveCmd::AskOf { .. }));
+    cmds.pop()
+}
+
+#[test]
+fn a_reply_can_go_to_another_agent_as_a_new_wish() {
+    let mut rt = runtime(LiveUi {
+        news: Some(LiveNews {
+            asks: true,
+            ..news("Which side?")
+        }),
+        ..two_agents()
+    });
+    click(&mut rt, "live-news-ask");
+    wait(&mut rt, 0.4);
+    assert!(find(&rt, "live-ask-question").is_some());
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Enter);
+    wait(&mut rt, 0.2);
+    assert!(
+        find(&rt, "live-ask-question").is_none(),
+        "Codex did not ask"
+    );
+    type_text(&mut rt, "Left");
+    press(&mut rt, Key::Enter);
+    assert_eq!(
+        live_commands(&rt),
+        [ask_of("codex"), LiveCmd::Ask("Left".into())]
+    );
+}
+
+#[test]
+fn an_agent_that_takes_no_wish_leaves_the_others_to_choose() {
+    let why = "Claude still works on this window. Stop it or let it finish, and Codex can go on";
+    let mut live = two_agents();
+    live.ask_agents.reverse();
+    live.ask_agents[0].next = true;
+    live.ask_agents[1].next = false;
+    (live.ask_to, live.ask_refusal) = (None, Some(why.into()));
+    let mut rt = runtime(live);
+    open_ask(&mut rt);
+    wait(&mut rt, 0.4);
+    assert_eq!(el(&rt, "live-ask-hint").text.as_deref(), Some("to Codex"));
+    assert!(find(&rt, "live-ask-nobody").is_some());
+    type_text(&mut rt, "Bigger");
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Enter);
+    wait(&mut rt, 0.3);
+    assert!(find(&rt, "live-ask-nobody").is_none());
+    press(&mut rt, Key::Enter);
+    assert_eq!(asks(&rt), [LiveCmd::Ask("Bigger".into())]);
+    // With one agent there is nothing to choose, and Tab goes nowhere.
+    let mut live = two_agents();
+    live.ask_agents.pop();
+    let mut rt = runtime(live);
+    open_ask(&mut rt);
+    wait(&mut rt, 0.4);
+    press(&mut rt, Key::Tab);
+    assert!(find(&rt, "live-ask-agents").is_none() && find(&rt, "live-ask-agent").is_none());
+    assert_eq!(focused(&rt).as_deref(), Some("live-ask-field"));
 }
 
 #[test]

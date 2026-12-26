@@ -152,6 +152,14 @@ impl SimpleHost {
                     });
                 }
             }
+            LiveCmd::AskOf { provider } => {
+                for agent in &mut live.ask_agents {
+                    agent.next = agent.id == *provider;
+                }
+                let next = live.ask_agents.iter().find(|a| a.next);
+                live.ask_to = next.map(|a| a.name.clone());
+                live.ask_refusal = None;
+            }
             LiveCmd::Ask(_)
             | LiveCmd::Answer { .. }
             | LiveCmd::Eval(_)

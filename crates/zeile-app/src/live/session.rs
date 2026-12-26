@@ -248,7 +248,7 @@ impl Controller {
             Ok(name) => ui.ask_to.as_ref() == Some(&name),
             Err(why) => ui.ask_refusal.as_ref() == Some(&why),
         };
-        if !known {
+        if !known || ui.ask_agents != self.live_ask_agents() {
             self.live.changed();
         }
     }
@@ -441,6 +441,15 @@ impl Controller {
         self.sweep_sessions();
         // Without a connection nothing else says that nobody works any more.
         self.live.changed();
+    }
+
+    /// What the agent of thread `from` made belongs to the one of `to` from now on, who has
+    /// nothing of its own yet. The person asked it to go on.
+    pub(crate) fn hand_over_live(&mut self, from: &str, to: &str) {
+        let mut sessions = self.live.sessions.list.iter_mut();
+        if let Some(session) = sessions.find(|s| s.thread.as_deref() == Some(from)) {
+            session.thread = Some(to.to_owned());
+        }
     }
 
     /// The person asked the agent of `thread` for something, so what they said no to before

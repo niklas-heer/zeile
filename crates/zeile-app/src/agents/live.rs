@@ -7,14 +7,15 @@
 use super::*;
 use zeile_protocol::live::LiveScope;
 use zeile_services::{LiveLink, live_agent_support};
-use zeile_ui_rune::LiveNews;
+use zeile_ui_rune::{LiveAgent, LiveNews};
 
 /// What an agent gets to read before a wish from the Ask field, which rarely says that it
 /// is about the editor.
 const ASK_NOTE: &str = "The person typed this into the Ask field of Zeile, the text editor \
 in front of them. They want the running Zeile window changed, so use the tools of the \
 `zeile` MCP server and show a small first version soon. To change a module from an earlier \
-turn, send the generation you last saw as `base`. Leave the files of this project alone \
+turn, send the generation you last saw as `base`. `zeile_status` also lists what another agent \
+made before you: it is yours now, so read it with `zeile_source` and change it. Leave the files of this project alone \
 unless they ask you to change them. When you are done, start your last message with one short \
 sentence that says what is new and where it is, in words for someone who does not read code: \
 Zeile shows them that sentence.";
@@ -32,6 +33,8 @@ pub(super) struct Live {
     asked: BTreeMap<String, Asked>,
     /// What the status line said about the last wish, and the thread that got it.
     told: Option<(String, String)>,
+    /// The provider the person chose for the next wish, in the Ask field or as a new default.
+    next: Option<String>,
 }
 
 /// A turn that answers the Ask field.
@@ -120,37 +123,69 @@ impl AgentStudio {
             .map_or_else(|| provider_short(provider), |p| p.name.clone())
     }
 
-    /// Who gets a wish from the Ask field: of the live threads of the project in `root`,
-    /// the open one or else the one used last. Without any, a new thread with the person's
-    /// default provider.
-    fn ask_target(&self, root: &Path) -> Result<AskTarget<'_>, String> {
+    /// The live thread of the project in `root` that is open, or else the one used last.
+    fn live_thread(&self, root: &Path) -> Option<&AgentThread> {
         // Asked again with every key, and few threads are live among many.
         let any = !self.live.threads.is_empty();
         let threads = any.then_some(&self.threads).into_iter().flatten();
-        let live = threads
+        threads
             .filter(|t| self.is_live(t, root))
-            .max_by_key(|t| (t.id == self.active, t.updated_ms));
-        if let Some(t) = live {
+            .max_by_key(|t| (t.id == self.active, t.updated_ms))
+    }
+
+    /// Whose agent gets the next wish: the one the person chose for it, the one they asked
+    /// last, or their default.
+    fn ask_provider(&self, root: &Path) -> Option<&str> {
+        let ready = |id: &str| self.providers.iter().any(|p| p.available && p.id == id);
+        let chosen = self.live.next.as_deref().filter(|id| ready(id));
+        let live = || Some(self.live_thread(root)?.provider_id.as_str());
+        let default = || Some(&*self.prefs.preferred_provider).filter(|id| ready(id));
+        let any = || self.live_providers().next().map(|p| p.id.as_str());
+        chosen.or_else(live).or_else(default).or_else(any)
+    }
+
+    /// The installed ones that can change the window.
+    fn live_providers(&self) -> impl Iterator<Item = &ProviderStatus> {
+        let all = self.providers.iter();
+        all.filter(|p| p.available && live_agent_support(&p.id).is_ok())
+    }
+
+    /// Who gets a wish from the Ask field: the live thread, or a new one of
+    /// [`Self::ask_provider`].
+    fn ask_target(&self, root: &Path) -> Result<AskTarget<'_>, String> {
+        let id = self
+            .ask_provider(root)
+            .ok_or("Install Claude Code, Codex or Pi, and Zeile can ask it for changes")?;
+        let live = self.live_thread(root);
+        if let Some(t) = live.filter(|t| t.provider_id == id) {
             self.has_room(t)?;
             return Ok(AskTarget::Thread(t));
         }
-        let ready = |p: &&ProviderStatus| p.available;
-        let provider = self
-            .providers
-            .iter()
-            .filter(ready)
-            .find(|p| p.id == self.prefs.preferred_provider)
-            .or_else(|| {
-                self.providers
-                    .iter()
-                    .filter(ready)
-                    .find(|p| live_agent_support(&p.id).is_ok())
-            })
-            .ok_or("Install Claude Code, Codex or Pi, and Zeile can ask it for changes")?;
         // Someone else's agent must not get the wish instead, so this is not a fallback.
-        live_agent_support(&provider.id)
+        live_agent_support(id)
             .map_err(|why| format!("{why}. Choose Claude Code, Codex or Pi in Agent Studio"))?;
-        Ok(AskTarget::New(provider))
+        let at_work = |t: &&AgentThread| {
+            let grant = self.live.threads.get(&t.id);
+            busy(t) && grant.is_some_and(|grant| grant.connected.is_some())
+        };
+        if let Some(t) = live.filter(at_work) {
+            return Err(format!(
+                "{} still works on this window. Stop it or let it finish, and {} can go on",
+                self.agent_name(&t.provider_id),
+                self.agent_name(id)
+            ));
+        }
+        let provider = self.provider(id).ok_or("That agent is gone")?;
+        Ok(AskTarget::New {
+            provider,
+            after: live,
+        })
+    }
+
+    /// The person made `provider` their default, so it gets the next wish too.
+    pub(super) fn ask_next(&mut self, provider: &str) {
+        let able = live_agent_support(provider).is_ok();
+        self.live.next = able.then(|| provider.to_owned());
     }
 
     /// Whether the agent of `t` may change a window on the project in `root`.
@@ -182,7 +217,11 @@ impl AgentStudio {
 
 enum AskTarget<'a> {
     Thread(&'a AgentThread),
-    New(&'a ProviderStatus),
+    /// A new thread of `provider`, which goes on with what thread `after` made.
+    New {
+        provider: &'a ProviderStatus,
+        after: Option<&'a AgentThread>,
+    },
 }
 
 const QUEUE_FULL: &str =
@@ -322,9 +361,28 @@ impl Controller {
     pub(crate) fn live_ask_target(&self) -> Result<String, String> {
         let provider = match self.agents.ask_target(&self.root)? {
             AskTarget::Thread(t) => &t.provider_id,
-            AskTarget::New(provider) => &provider.id,
+            AskTarget::New { provider, .. } => &provider.id,
         };
         Ok(self.agents.agent_name(provider))
+    }
+
+    /// The agents the person can choose from for the next wish.
+    pub(crate) fn live_ask_agents(&self) -> Vec<LiveAgent> {
+        let next = self.agents.ask_provider(&self.root);
+        let able = self.agents.live_providers();
+        able.map(|p| LiveAgent {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            next: next == Some(&*p.id),
+        })
+        .collect()
+    }
+
+    /// The person chose who gets the next wish.
+    pub(crate) fn choose_live_agent(&mut self, provider: &str) {
+        if self.agents.live_providers().any(|p| p.id == provider) {
+            self.agents.ask_next(provider);
+        }
     }
 
     /// The person pressed Stop in the bar. A wish that waited behind this turn goes too: out
@@ -361,14 +419,15 @@ impl Controller {
         match self.agents.ask_target(&self.root)? {
             AskTarget::Thread(t) => {
                 let id = t.id.clone();
-                self.ask_agent_of(&id, wish)
+                self.ask_agent_of(&id, wish)?;
             }
-            AskTarget::New(provider) => {
-                let provider = provider.clone();
-                self.ask_new_agent(wish, &provider);
-                Ok(())
+            AskTarget::New { provider, after } => {
+                let (provider, after) = (provider.clone(), after.cloned());
+                self.ask_new_agent(wish, &provider, after.as_ref());
             }
         }
+        self.agents.live.next = None;
+        Ok(())
     }
 
     /// Hands a wish to the agent of thread `id` and to no other: it answers what that one
@@ -431,7 +490,19 @@ impl Controller {
         self.start_turn(id.to_owned(), wish.to_owned(), Vec::new(), true);
     }
 
-    fn ask_new_agent(&mut self, wish: &str, provider: &ProviderStatus) {
+    fn ask_new_agent(
+        &mut self,
+        wish: &str,
+        provider: &ProviderStatus,
+        after: Option<&AgentThread>,
+    ) {
+        let goes_on = after.map(|t| {
+            let last = self.agents.agent_name(&t.provider_id);
+            format!(
+                " It goes on with what {last} made here. {last} can no longer change this window."
+            )
+        });
+        let goes_on = goes_on.unwrap_or_default();
         let (name, model) = (provider.name.clone(), self.agents.preferred_model(provider));
         let id = self.agents.next_id();
         let now = now_ms();
@@ -462,7 +533,7 @@ impl Controller {
                     role: "system".into(),
                     text: format!(
                         "You asked from the Ask field, so Live is on for this thread: {name} may \
-                         change this window. Your text stays as it is, and edits to your project \
+                         change this window.{goes_on} Your text stays as it is, and edits to your project \
                          still need the usual permission. Zeile tells the agent that the wish is \
                          about the window. Live ends when you turn it off below, settle the \
                          thread or quit."
@@ -474,6 +545,10 @@ impl Controller {
             },
         );
         self.agents.live.allow(&id, LiveScope::Interface);
+        if let Some(after) = after {
+            self.end_agent_live(&after.id);
+            self.hand_over_live(&after.id, &id);
+        }
         self.start_asked_turn(&id, wish);
         self.tell_asked(&id, format!("Asked {name}"));
         self.agents_changed();
@@ -1381,6 +1456,94 @@ exit "$(cat end-$n)"
         c.find_agents();
         c.poll_agent_models();
         assert!(c.live_ask_target().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Whoever the person asks next can go on with the panel, and only that one.
+    #[cfg(unix)]
+    #[test]
+    fn another_agent_goes_on_with_what_the_last_one_made() {
+        let mut t = Turns::new("live-hand-over");
+        let paths = &mut t.c.agents.prefs.paths;
+        let agent = paths["claude"].clone();
+        paths.insert("codex".into(), agent);
+        t.c.close_agent_studio();
+        let put = |base: Option<u64>| LiveRequest::Put {
+            name: "timer".into(),
+            source: EMPTY.into(),
+            base,
+            place: Some(LivePlace::Right),
+            reset: false,
+            dry_run: false,
+            note: String::new(),
+        };
+        let token = t.token();
+        let mut claude = t.connect(&token).unwrap();
+        t.call(&mut claude, put(None)).unwrap();
+
+        // The one at work is not cut off, and the person can still choose it.
+        let to = |t: &mut Turns| {
+            t.c.poll(0.0);
+            let ui = t.c.live_ui().unwrap();
+            let next = ui.ask_agents.iter().find(|a| a.next).unwrap();
+            (next.id.clone(), ui.ask_to.clone())
+        };
+        t.c.agent_command(SelectProvider("codex".into()));
+        assert_eq!(to(&mut t), ("codex".into(), None));
+        let why = t.c.ask_live_agent("Bigger").unwrap_err();
+        assert!(why.starts_with("Claude Code still works"), "{why}");
+        let ask = |provider: &str| LiveCmd::AskOf {
+            provider: provider.into(),
+        };
+        t.c.live_command(ask("claude"));
+        assert_eq!(to(&mut t), ("claude".into(), Some("Claude Code".into())));
+        // Only this wish: a chosen agent is the one asked last from then on.
+        t.end(0);
+        t.settled(ThreadStatus::Done);
+        t.c.live_command(ask("nobody"));
+        assert_eq!(to(&mut t).0, "claude");
+        t.c.live_command(ask("codex"));
+        assert_eq!(to(&mut t), ("codex".into(), Some("Codex CLI".into())));
+        let threads = t.c.agents.threads.len();
+        t.c.live_command(LiveCmd::Ask("Bigger".into()));
+        assert_eq!(t.c.agents.threads.len(), threads + 1);
+        let codex = t.c.agents.threads[0].clone();
+        assert_eq!(codex.provider_id, "codex");
+        let said = &codex.turns[0].text;
+        assert!(said.contains("what Claude Code made"), "{said}");
+        assert_eq!(t.c.agents.live.scope(&t.id), None, "one owner at a time");
+        assert_eq!(to(&mut t), ("codex".into(), Some("Codex CLI".into())));
+
+        // The same session, so its changes, grants and limits go on too.
+        let link = t.c.live_link(&codex.id, LiveScope::Interface).unwrap();
+        let mut agent = t.connect(&link.token).unwrap();
+        let mut second = put(Some(1));
+        if let LiveRequest::Put { source, .. } = &mut second {
+            source.push_str("// Bigger\n");
+        }
+        t.call(&mut agent, second).unwrap();
+        t.c.poll(0.0);
+        let ui = t.c.live_ui().unwrap();
+        assert_eq!((ui.clients.len(), ui.changes.len()), (1, 2));
+    }
+
+    #[test]
+    fn a_new_default_gets_the_next_wish() {
+        let (dir, mut c) = studio("live-new-default");
+        c.ask_live_agent("Show a timer").unwrap();
+        let id = c.agents.threads[0].id.clone();
+        done(&mut c, &id, "Done");
+        c.open_agent_studio();
+        c.agent_command(SelectProvider("codex".into()));
+        assert_eq!(c.live_ask_target().as_deref(), Ok("Codex CLI"));
+        c.ask_live_agent("Count the TODOs").unwrap();
+        assert_eq!(c.agents.threads[0].provider_id, "codex");
+        // One that cannot change the window leaves the live agent where it is.
+        for p in &mut c.agents.providers {
+            p.available = true;
+        }
+        c.agent_command(SelectProvider("gemini".into()));
+        assert_eq!(c.live_ask_target().as_deref(), Ok("Codex CLI"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

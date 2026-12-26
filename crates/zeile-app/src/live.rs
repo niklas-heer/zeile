@@ -1625,6 +1625,10 @@ impl Controller {
         match cmd {
             LiveCmd::Ask(text) => self.wish_of_field(None, &text),
             LiveCmd::Answer { thread, text } => self.wish_of_field(Some(&thread), &text),
+            LiveCmd::AskOf { provider } => {
+                self.choose_live_agent(&provider);
+                self.live.changed();
+            }
             LiveCmd::FindAgents => self.find_agents(),
             LiveCmd::Stop { session } => {
                 let thread = self.live.sessions.thread(&session).map(str::to_owned);
@@ -2094,6 +2098,7 @@ impl Controller {
             layout_request: old.layout_request.clone(),
             ask_to,
             ask_refusal,
+            ask_agents: self.live_ask_agents(),
             news: live.news.as_ref().map(|n| n.view.clone()),
             refused_asks: live.refused_asks,
         };

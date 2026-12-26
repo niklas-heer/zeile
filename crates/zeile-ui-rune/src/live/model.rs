@@ -30,6 +30,8 @@ pub struct LiveUi {
     pub ask_to: Option<String>,
     /// Why nobody would get it, and what to do about that. One sentence.
     pub ask_refusal: Option<String>,
+    /// The installed agents that could get it.
+    pub ask_agents: Vec<LiveAgent>,
     /// What an agent had to say when it was done with a wish.
     pub news: Option<LiveNews>,
     /// Grows with every [`LiveCmd::Ask`] and [`LiveCmd::Answer`] that reached nobody. The field then gives the
@@ -53,6 +55,15 @@ impl LiveUi {
             .find(|c| c.module == module)
             .map(|c| if c.yours { "you" } else { &c.client })
     }
+}
+
+/// An installed agent that can change the window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveAgent {
+    pub id: String,
+    pub name: String,
+    /// The next [`LiveCmd::Ask`] is for this one.
+    pub next: bool,
 }
 
 /// One connected session.
@@ -208,6 +219,10 @@ pub enum LiveCmd {
     Answer {
         thread: String,
         text: String,
+    },
+    /// Choose the agent for the next [`Self::Ask`], by the id of a [`LiveAgent`].
+    AskOf {
+        provider: String,
     },
     /// Look again for agents on this computer: there was none to ask.
     FindAgents,

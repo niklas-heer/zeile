@@ -13,7 +13,7 @@ use zeile_display::{BufferDecorations, DisplayFace};
 use zeile_protocol::live::LIVE_PREFIX;
 use zeile_protocol::{Action, Face, NodeKind, UiDocument, UiNode, UiToast};
 use zeile_ui_rune::{
-    AgentFollowBanner, CapabilityAsk, CapabilityPrompt, ConflictBanner, LaunchSpec,
+    AgentFollowBanner, CapabilityAsk, CapabilityPrompt, ConflictBanner, LaunchSpec, LiveAgent,
     LiveChangeState, LiveChangeView, LiveClientView, LiveEvalView, LiveGrantPrompt, LiveNeed,
     LiveNews, LivePermission, LivePulse, LivePulseTarget, LiveUi, QuitConfirm, SidebarPanel,
     SimpleHost, StartPage, SurfaceItem, ThemePalette,
@@ -218,6 +218,13 @@ fn stage(host: &mut SimpleHost, scene: &str) {
             ),
         ],
         ask_to: Some("Claude".to_owned()),
+        ask_agents: ["Claude", "Codex", "Pi"]
+            .map(|name| LiveAgent {
+                id: name.to_lowercase(),
+                name: name.to_owned(),
+                next: name == "Claude",
+            })
+            .to_vec(),
         ..LiveUi::default()
     };
     match scene {
@@ -236,6 +243,7 @@ fn stage(host: &mut SimpleHost, scene: &str) {
             live.changes.clear();
             if scene == "nobody" {
                 live.ask_to = None;
+                live.ask_agents.clear();
                 live.ask_refusal = Some(
                     "Install Claude Code, Codex or Pi, and Zeile can ask it for changes".into(),
                 );
