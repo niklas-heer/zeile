@@ -19,26 +19,38 @@ Start small, get something on screen, then grow it. Write one short `note` per c
 ```morrow
 import editor
 
-record Tally { count: Int }
+record Timer { left: Int = 1500, running: Bool = false }
 
-pure fn read(state: editor.StateEnvelope) -> Tally {
-    let parsed: Result<Tally, String> = state.json.parse_json()
-    parsed.unwrap_or(Tally(count: 0))
+pure fn read(state: editor.StateEnvelope) -> Timer {
+    let parsed: Result<Timer, String> = state.json.parse_json()
+    parsed.unwrap_or(Timer())
 }
 
-pure fn write(t: Tally) -> editor.StateEnvelope {
+pure fn write(t: Timer) -> editor.StateEnvelope {
     editor.StateEnvelope(json: t.to_json())
 }
 
-pub pure fn init() -> editor.StateEnvelope { write(Tally(count: 0)) }
+pub pure fn init() -> editor.StateEnvelope { write(Timer()) }
 
-pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [editor.request_work] {
     let t = read(state)
     match ev {
         editor.Event::Action(a) => match a.name {
-            "add" => write(Tally(count: t.count + a.int_arg)),
-            "reset" => init(),
+            "start" => {
+                let left = if t.left == 0 { a.int_arg } else { t.left }
+                let _ = editor.request_work(editor.timer("clock", 1000, left))
+                write(Timer(left: left, running: true))
+            },
+            "stop" => {
+                let _ = editor.request_work(editor.timer("clock", 1000, 0))
+                write(Timer(..t, running: false))
+            },
             _ => state,
+        },
+        editor.Event::WorkDone(id, _) => if id == "clock" && t.running {
+            write(Timer(left: t.left - 1, running: t.left > 1))
+        } else {
+            state
         },
         _ => state,
     }
@@ -46,28 +58,42 @@ pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.Stat
 
 pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
     let t = read(state)
-    editor.PluginView(title: "Tally", panel: editor.panel("sidebar", [
-        editor.leaf(editor.UiNode(id: "total", kind: editor.NodeKind::Metric,
-            text: "Total", detail: t.count.to_string())),
+    let seconds = t.left % 60
+    let clock = (t.left / 60).to_string() + (if seconds < 10 { ":0" } else { ":" }) + seconds.to_string()
+    editor.PluginView(title: "Timer", panel: editor.panel("sidebar", [
+        editor.leaf(editor.UiNode(id: "left", kind: editor.NodeKind::Metric, text: "Left", detail: clock)),
         editor.row("buttons", [
-            editor.button("add", "Add one", editor.Action(name: "add", int_arg: 1)),
-            editor.button("reset", "Reset", editor.Action(name: "reset")),
+            editor.button("start", "Start", editor.Action(name: "start", int_arg: 1500)),
+            editor.button("stop", "Stop", editor.Action(name: "stop")),
         ]),
     ]))
 }
 
-test "adding and resetting" {
-    let one = update(init(), editor.Event::Action(editor.Action(name: "add", int_arg: 1)))
-    assert_eq(read(one).count, 1)
-    assert_eq(update(one, editor.Event::Action(editor.Action(name: "reset"))), init())
+pure fn press(name: String) -> editor.Event {
+    editor.Event::Action(editor.Action(name: name, int_arg: 1500))
+}
+
+test "it counts, stops and goes on from there" {
+    mock editor.request_work = |req| req.id == "clock"
+    let one = update(update(init(), press("start")), editor.Event::WorkDone("clock", "1"))
+    assert_eq(read(one).left, 1499)
+    let stopped = update(one, press("stop"))
+    assert_eq(update(stopped, editor.Event::WorkDone("clock", "2")), stopped)
+    assert_eq(read(update(stopped, press("start"))), Timer(left: 1499, running: true))
 }
 ```
 
-Put it with the place `right`. The word `sidebar` in the source is the shape, a narrow panel; `canvas` is a full page. Tests run on every put, and a failing test refuses the change.
+Put it with the place `right`. The word `sidebar` in the source is the shape, a narrow panel; `canvas` is a full page. `title` is the heading above the panel, so do not repeat it inside.
+
+`timer(id, delay_ms, count)` sends `WorkDone(id, tick)` up to `count` times. The tick starts at 1 again with every start, so count in your own state as above. Only a press can start a timer. It ends without a word when the person edits or opens another file, or when you put a new version, so keep the start button in reach.
+
+Tests run on every put, and a failing test refuses the change. All `mock` lines come first in a test, before any `let` or `assert`. Mock every function of the editor that the test reaches.
 
 ## Following the editor
 
-Functions that read or change the editor list what they call in `uses [...]`. `live: true` redraws the module while the person edits. This one shows the number of words in the status line and needs no panel, so put it with place `surfaces`.
+Functions that read or change the editor list what they call in `uses [...]`. For a helper, name what it calls: `editor.diagnostics()` needs `editor.diagnostics_json`, `editor.edit()` needs `editor.apply_edits`.
+
+A module that reads the editor needs `live: true`, or it keeps showing what it read when it was last drawn. This one lists the problems of the open project and counts them in the status line. To read the text use `line_count()` and `line_text(i)`, an `Option`.
 
 ```morrow
 import editor
@@ -76,46 +102,9 @@ pub pure fn extensions() -> editor.Extensions { editor.Extensions(live: true) }
 
 pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
 
-pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { state }
-
-pure fn words(line: String) -> Int {
-    line.split(" ").filter(|w| !w.trim().is_empty()).len()
-}
-
-pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.line_count, editor.line_text] {
-    let mut total = 0
-    for i in 0..editor.line_count().min(2000) {
-        total = total + words(editor.line_text(i).unwrap_or(""))
-    }
-    editor.PluginView(title: "Words", surfaces: [
-        editor.Surface(slot: "status", node: editor.UiNode(id: "words", kind: editor.NodeKind::Badge,
-            text: total.to_string() + " words", icon: "text")),
-    ])
-}
-
-test "count words in every line" {
-    mock editor.line_count = || 2
-    mock editor.line_text = |i| if i == 0 { Some("one two") } else { Some("") }
-    assert_eq(view(init()).surfaces[0].node.text, "2 words")
-}
-```
-
-Slots: `status`, `toolbar`, `tab`, `breadcrumb`, `context`, and `inline` or `gutter` with a zero-based `line`.
-
-## Acting on a click
-
-Reads work anywhere. Writes such as `jump_to`, `set_status` and `edit` work only in `update`, when the person presses something. `zeile_send` reports them without doing them.
-
-```morrow
-import editor
-
-pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
-
 pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [editor.jump_to] {
     if let editor.Event::Action(a) = ev {
-        if a.name == "open" && a.int_arg >= 0 {
-            let _ = editor.jump_to(a.text_arg, a.int_arg)
-        }
+        let _ = editor.jump_to(a.text_arg, a.int_arg)
     }
     state
 }
@@ -132,7 +121,10 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.diagn
     if rows.is_empty() {
         rows.push(editor.UiNode(id: "none", kind: editor.NodeKind::Empty, text: "No problems", icon: "circle-check"))
     }
-    editor.PluginView(title: "Problems", panel: editor.list_panel("sidebar", rows))
+    editor.PluginView(title: "Problems", panel: editor.list_panel("sidebar", rows), surfaces: [
+        editor.Surface(slot: "status", node: editor.UiNode(id: "count", kind: editor.NodeKind::Badge,
+            text: found.len().to_string() + " problems")),
+    ])
 }
 
 test "without problems it says so" {
@@ -141,19 +133,55 @@ test "without problems it says so" {
 }
 ```
 
-## Ticking
+Other slots: `toolbar`, `tab`, `breadcrumb`, `context`, and `inline` or `gutter` with a zero-based `line`. A module without a panel goes to the place `surfaces`.
 
-`editor.request_work(editor.timer("clock", 1000, 60))` in `update` sends `Event::WorkDone("clock", "1")` a second later, then `"2"` up to `"60"`. Only a press can start a timer, and editing the document ends it.
+## Changing the text
+
+Reads work anywhere. Writes such as `jump_to`, `set_status` and `apply_edits` work only in `update`, when the person presses something. `zeile_send` reports them without doing them.
+
+This one inserts at the caret.
+
+```morrow
+import editor
+
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
+    editor.buffer_id, editor.cursor_byte, editor.apply_edits,
+] {
+    if let editor.Event::Action(a) = ev {
+        let insert = editor.insertion(editor.cursor_byte(), a.text_arg)
+        let done = editor.edit(editor.EditBatch(buffer_id: editor.buffer_id(), edits: [insert]))
+        return editor.StateEnvelope(json: done.to_string())
+    }
+    state
+}
+
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(title: "Snippets", panel: editor.panel("sidebar", [
+        editor.button("todo", "Insert TODO", editor.Action(name: "insert", text_arg: "TODO: ")),
+    ]))
+}
+
+test "a press inserts at the caret" {
+    mock editor.buffer_id = || 1
+    mock editor.cursor_byte = || 7
+    mock editor.apply_edits = |batch| batch.contains("\"start_byte\":7") && batch.contains("TODO: ")
+    let press = editor.Event::Action(editor.Action(name: "insert", text_arg: "TODO: "))
+    assert_eq(update(init(), press).json, "true")
+}
+```
 
 ## Morrow in a minute
 
 - `let x = 1`, `let mut xs: List<Int> = []`, `xs.push(1)`, `x.to_string()`, `"a" + "b"`. There is no string interpolation.
 - The last expression is the result. `if` and `match` are expressions. Loops: `for x in xs`, `for i in 0..n`.
-- Records: `Tally(count: 1)`, copy with a change: `Tally(..t, count: 2)`. Enums: `editor.Face::Muted`.
+- Records: `Timer(left: 60)`, copy with a change: `Timer(..t, left: 59)`. Enums: `editor.Face::Muted`.
 - `Option` and `Result`: `if let Some(x) = o`, `.unwrap_or(d)`, `?`.
 - Lists have `map`, `filter`, `fold`, `any`, `all`, `sort_by_key`, `slice(start, end)`, `join(", ")`. Closures look like `|x| x + 1`.
 - Strings have `trim`, `split`, `lines`, `starts_with`, `contains` and `replace`. `parse_int()` and `slice(start, end)` give an `Option`.
 - Every node needs a unique, stable `id`. Colors come from `face`, never from hex values.
+- Icons: `check`, `x`, `plus`, `minus`, `play`, `pause`, `refresh-cw`, `search`, `info`, `triangle-alert`, `circle-check`, `clock`, `timer`, `calendar`, `file`, `folder`, `text`, `list-todo`, `bar-chart`, `git-branch`, `star`, `trash`, `settings`, `link`. Other names draw nothing.
 
 ## What you cannot do
 

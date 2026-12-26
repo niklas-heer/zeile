@@ -253,7 +253,24 @@ mod tests {
         }
     }
 
-    /// The short claims under "Morrow in a minute" and "Ticking".
+    #[test]
+    fn every_icon_in_the_guide_draws() {
+        let named = GUIDE
+            .split("icon: \"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next());
+        let list = GUIDE
+            .lines()
+            .find_map(|line| line.strip_prefix("- Icons: "))
+            .unwrap();
+        let listed: Vec<&str> = list.split('`').skip(1).step_by(2).collect();
+        assert!(listed.len() > 20);
+        for icon in named.chain(listed) {
+            assert!(zeile_ui_rune::icon_exists(icon), "{icon}");
+        }
+    }
+
+    /// The short claims under "Morrow in a minute".
     #[test]
     fn the_syntax_the_guide_mentions_is_real() {
         let source = r##"
