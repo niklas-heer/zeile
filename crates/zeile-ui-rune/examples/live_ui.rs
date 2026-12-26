@@ -212,6 +212,7 @@ fn stage(host: &mut SimpleHost, scene: &str) {
                 "Bigger digits, so they read from across the room",
             ),
         ],
+        ask_to: Some("Claude".to_owned()),
         ..LiveUi::default()
     };
     match scene {
@@ -238,6 +239,7 @@ fn stage(host: &mut SimpleHost, scene: &str) {
                 id: 1,
                 client: "Claude Code".to_owned(),
                 code: "K7-WREN".to_owned(),
+                continues: vec![format!("{LIVE_PREFIX}timer")],
             });
         }
         "pulse" => {

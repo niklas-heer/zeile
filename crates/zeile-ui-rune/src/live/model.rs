@@ -24,6 +24,11 @@ pub struct LiveUi {
     /// Asks for painted rectangles; see
     /// [`EditorHost::live_layout`](crate::EditorHost::live_layout).
     pub layout_request: Option<LiveLayoutRequest>,
+    /// The agent that gets the next [`LiveCmd::Ask`], if one would.
+    pub ask_to: Option<String>,
+    /// Grows with every [`LiveCmd::Ask`] that reached nobody. The field then gives the
+    /// wish back.
+    pub refused_asks: u64,
 }
 
 impl LiveUi {
@@ -89,6 +94,8 @@ pub struct LiveGrantPrompt {
     pub client: String,
     /// The code the client shows on its side too.
     pub code: String,
+    /// Plugin names of modules it takes over from a client with the same name that left.
+    pub continues: Vec<String>,
 }
 
 /// An expression evaluated from the Ask field.
@@ -151,7 +158,8 @@ pub enum LiveCmd {
     /// Stop and hide every live module and style. Also `Ctrl+Alt+Escape`.
     Pause,
     Resume,
-    /// Keep one module, or all of them, by installing it the usual way.
+    /// Keep one module, or all of them, by installing it the usual way. An empty name
+    /// keeps the live look instead, by writing it to `config.mr`.
     Keep {
         module: Option<String>,
     },

@@ -45,6 +45,15 @@ pub(super) struct Ask {
     about: Option<Reference>,
     /// Inspect mode is on to choose [`Self::about`]. The field is away until then.
     pointing: bool,
+    sent: Option<Sent>,
+}
+
+/// A wish on its way, until the host has said whether it reached an agent.
+struct Sent {
+    draft: String,
+    about: Option<Reference>,
+    /// [`LiveUi::refused_asks`](super::LiveUi::refused_asks) before it left.
+    refused: u64,
 }
 
 /// An element of the window, by the names inspect mode gives it.
@@ -98,6 +107,8 @@ impl Ask {
 }
 
 pub(super) fn open(s: &mut UiState, tx: &mut Tx) {
+    take_back(s);
+    s.live.ask.sent = None;
     s.inspect.stop();
     s.guide = Default::default();
     s.surface_menu = None;
@@ -110,7 +121,9 @@ pub(super) fn open(s: &mut UiState, tx: &mut Tx) {
         ask.return_to = tx.focused().map(str::to_owned);
         ask.open = true;
         ask.evaluated = None;
-        ask.about = None;
+        if ask.edit.text.is_empty() {
+            ask.about = None;
+        }
         // A draft left behind is still there, and typing replaces it.
         let len = ask.edit.text.len();
         ask.edit.set_selection(0, len);
@@ -222,10 +235,16 @@ fn submit(s: &mut UiState, tx: &mut Tx) {
         return;
     }
     if !wish.is_empty() {
-        let wish = match s.live.ask.about.take() {
+        let about = s.live.ask.about.take();
+        let wish = match &about {
             Some(about) => format!("{wish}\n\n{}", about.sentence()),
             None => wish.to_owned(),
         };
+        s.live.ask.sent = Some(Sent {
+            draft,
+            about,
+            refused: s.host.live().map_or(0, |l| l.refused_asks),
+        });
         send(s, LiveCmd::Ask(wish));
         s.live.ask.edit = TextEdit::new("");
     }
@@ -269,7 +288,21 @@ pub(super) fn on_ime(s: &mut UiState, ev: &Ime, tx: &mut Tx) -> Option<bool> {
     Some(true)
 }
 
+/// Gives a wish back that reached nobody, for the next time the field opens.
+fn take_back(s: &mut UiState) {
+    let refused = s.host.live().map_or(0, |l| l.refused_asks);
+    let ask = &mut s.live.ask;
+    let Some(sent) = ask.sent.take_if(|sent| refused > sent.refused) else {
+        return;
+    };
+    if ask.edit.text.is_empty() {
+        ask.edit = TextEdit::new(sent.draft);
+        ask.about = sent.about;
+    }
+}
+
 pub(super) fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
+    take_back(s);
     if after_pointing(s, tx) {
         return true;
     }
@@ -333,7 +366,7 @@ pub(super) fn field(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
         })
         .grow(1.0)
         .min_w(0.0);
-    let to = live.clients.first().map(|c| plain(&c.name, 24));
+    let to = live.ask_to.as_ref().map(|name| plain(name, 24));
     let about = ask.about.as_ref().filter(|_| expr.is_none());
     let hint = if expr.is_some() || width < 420.0 || (about.is_some() && ask.edit.text.is_empty()) {
         None

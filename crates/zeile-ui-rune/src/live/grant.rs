@@ -82,12 +82,13 @@ pub(super) fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
         return std::mem::replace(&mut shown.ready, ready) != ready;
     }
     let typed = s.live.typed_at.map_or(f64::INFINITY, |t| now - t);
+    // The bar already says that someone waits, so waiting itself repaints nothing.
     if s.live.ask.open && !s.live.grant.review {
-        return true;
+        return s.live.grant.shown.take().is_some();
     }
     if typed < PAUSE_SECS && !s.live.grant.review {
         tx.wake_after(std::time::Duration::from_secs_f64(PAUSE_SECS - typed));
-        return true;
+        return s.live.grant.shown.take().is_some();
     }
     s.inspect.stop();
     s.guide = Default::default();
@@ -278,10 +279,32 @@ pub(super) fn modal(s: &UiState, t: &Theme, window: (f32, f32)) -> Option<El> {
                     .wrap(),
             )
     };
+    let continues = (!shown.prompt.continues.is_empty()).then(|| {
+        const SHOWN: usize = 4;
+        let all = &shown.prompt.continues;
+        let mut names: Vec<_> = all
+            .iter()
+            .take(SHOWN)
+            .map(|m| plain(&super::mark::module_name(m), 24))
+            .collect();
+        if all.len() > SHOWN {
+            names.push(format!("{} more", all.len() - SHOWN));
+        }
+        fact(
+            "history",
+            t.warning,
+            &format!(
+                "It takes over what a client with this name left here: {}.",
+                names.join(", ")
+            ),
+        )
+        .key("live-grant-continues")
+    });
     let facts = col()
         .w_full()
         .gap(6.0)
         .px(2.0)
+        .children(continues)
         .child(fact(
             "check",
             t.success,
@@ -339,7 +362,7 @@ pub(super) fn modal(s: &UiState, t: &Theme, window: (f32, f32)) -> Option<El> {
         .child(choice(
             1,
             "Allow the interface only",
-            "Your text stays as it is.",
+            "It must ask you before a button may edit your text.",
         ))
         .child(choice(
             2,

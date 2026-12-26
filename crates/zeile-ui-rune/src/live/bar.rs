@@ -199,23 +199,37 @@ fn bar(s: &UiState, t: &Theme, live: &LiveUi, width: f32) -> El {
             |s, _| super::pause(s),
         )
     });
-    if live.changes.iter().any(keepable) && !live.paused {
+    // With modules to keep, the look has its own button on its change.
+    let modules = live.changes.iter().any(keepable);
+    if (modules || live.changes.iter().any(is_look)) && !live.paused {
         buttons = buttons.child(button(
             t,
             &fit,
             Button {
-                help: "Install what was built, so it stays",
+                help: if modules {
+                    "Install what was built, so it stays"
+                } else {
+                    "Write the look to config.mr, so it stays"
+                },
                 ..Button::new("keep", "check", "Keep")
             },
-            |s, _| send(s, LiveCmd::Keep { module: None }),
+            move |s, _| {
+                let module = (!modules).then(String::new);
+                send(s, LiveCmd::Keep { module });
+            },
         ));
     }
     pill.child(buttons.child(end_button(s, t, live, &fit)))
 }
 
-/// A module that could be installed. Style changes are kept through the config instead.
+/// A module that could be installed.
 fn keepable(c: &LiveChangeView) -> bool {
     !c.module.is_empty() && c.state == LiveChangeState::Applied
+}
+
+/// A change to the look, which is kept in the config.
+fn is_look(c: &LiveChangeView) -> bool {
+    c.module.is_empty() && c.state == LiveChangeState::Applied
 }
 
 fn status(t: &Theme, live: &LiveUi, fit: &Fit) -> El {
@@ -718,8 +732,12 @@ fn change_row(t: &Theme, live: &LiveUi, i: usize, open: bool) -> El {
             format!("live-change-{id}-undo"),
             "undo",
             "Undo this change",
-            |s| {
-                send(s, LiveCmd::Undo { to: None });
+            move |s| {
+                // Another change may have landed since this was drawn.
+                let newest = s.host.live().and_then(|l| l.changes.last());
+                if newest.is_some_and(|c| c.id == id) {
+                    send(s, LiveCmd::Undo { to: None });
+                }
             },
         ),
         n => {
@@ -730,7 +748,9 @@ fn change_row(t: &Theme, live: &LiveUi, i: usize, open: bool) -> El {
             };
             small(
                 t,
-                format!("live-change-{id}-undo"),
+                // Another key than the button above: a press that began on one must not end
+                // on the other.
+                format!("live-change-{id}-undo-newer"),
                 "undo",
                 &label,
                 move |s| {
@@ -741,13 +761,18 @@ fn change_row(t: &Theme, live: &LiveUi, i: usize, open: bool) -> El {
         }
     };
     let mut actions = row().w_full().gap(6.0).pt(3.0).child(undo);
-    if keepable(c) {
+    if keepable(c) || is_look(c) {
         let module = c.module.clone();
+        let label = if is_look(c) {
+            "Keep the look".to_owned()
+        } else {
+            format!("Keep {}", mark::module_name(&c.module))
+        };
         actions = actions.child(small(
             t,
             format!("live-change-{id}-keep"),
             "check",
-            &format!("Keep {}", mark::module_name(&c.module)),
+            &label,
             move |s| {
                 send(
                     s,

@@ -167,6 +167,7 @@ fn asking() -> LiveUi {
             id: 7,
             client: "Claude\u{202e} Code".into(),
             code: "K7-WREN".into(),
+            continues: Vec::new(),
         }),
         ..LiveUi::default()
     }
@@ -263,7 +264,7 @@ fn a_change_offers_to_undo_what_came_after_it() {
     let mut rt = runtime(connected(3));
     click(&mut rt, "live-chip-1");
     wait(&mut rt, 0.3);
-    click(&mut rt, "live-change-1-undo");
+    click(&mut rt, "live-change-1-undo-newer");
     assert_eq!(live_commands(&rt), [LiveCmd::Undo { to: Some(1) }]);
     click(&mut rt, "live-chip-1");
     wait(&mut rt, 0.3);
@@ -1139,4 +1140,89 @@ fn another_pane_under_the_bar_is_not_the_one_being_edited() {
         wait(&mut rt, 1.0);
         assert!(!at_top(&rt), "the lower pane keeps the bar");
     }
+}
+
+fn asked(rt: &mut Runtime<UiState>, wish: &str, refused: u64) {
+    open_ask(rt);
+    wait(rt, 0.2);
+    type_text(rt, wish);
+    press(rt, Key::Enter);
+    change_live(rt, |l| l.refused_asks += refused);
+    wait(rt, 0.4);
+}
+
+#[test]
+fn a_wish_that_reached_nobody_is_still_there() {
+    let mut rt = runtime(connected(1));
+    asked(&mut rt, "A clock", 1);
+    assert!(find(&rt, "live-ask").is_none(), "it closed");
+    // The same words again, without typing them.
+    open_ask(&mut rt);
+    wait(&mut rt, 0.2);
+    press(&mut rt, Key::Enter);
+    wait(&mut rt, 0.4);
+    assert_eq!(
+        live_commands(&rt),
+        [
+            LiveCmd::Ask("A clock".into()),
+            LiveCmd::Ask("A clock".into())
+        ]
+    );
+    // That one arrived, so the field is empty and Enter only closes it.
+    open_ask(&mut rt);
+    wait(&mut rt, 0.2);
+    press(&mut rt, Key::Enter);
+    assert_eq!(live_commands(&rt).len(), 2);
+}
+
+#[test]
+fn undo_this_change_never_takes_back_another() {
+    let mut rt = runtime(connected(2));
+    click(&mut rt, "live-chip-2");
+    wait(&mut rt, 0.4);
+    let [x, y, w, h] = el(&rt, "live-change-2-undo").rect;
+    let (x, y) = (x + w * 0.5, y + h * 0.5);
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    // Lands in the middle of the click.
+    let mut other = change(3);
+    other.module = "live_other".into();
+    change_live(&mut rt, |l| l.changes.push(other));
+    rt.pointer_up(x, y);
+    rt.frame(DT);
+    assert!(live_commands(&rt).is_empty());
+}
+
+#[test]
+fn the_look_is_kept_only_when_asked_to() {
+    let mut mixed = connected(2);
+    mixed.changes[0].module.clear();
+    let mut rt = runtime(mixed);
+    click(&mut rt, "live-bar-keep");
+    assert_eq!(live_commands(&rt), [LiveCmd::Keep { module: None }]);
+
+    let mut look = connected(1);
+    look.changes[0].module.clear();
+    for button in ["live-bar-keep", "live-change-1-keep"] {
+        let mut rt = runtime(look.clone());
+        click(&mut rt, "live-chip-1");
+        wait(&mut rt, 0.4);
+        click(&mut rt, button);
+        let kept = LiveCmd::Keep {
+            module: Some(String::new()),
+        };
+        assert_eq!(live_commands(&rt), [kept]);
+    }
+}
+
+#[test]
+fn the_connection_prompt_says_what_a_client_takes_over() {
+    let mut rt = runtime(asking());
+    wait(&mut rt, 1.0);
+    assert!(find(&rt, "live-grant-continues").is_none());
+    change_live(&mut rt, |l| {
+        l.grant.as_mut().unwrap().continues = vec!["live_timer".into()];
+    });
+    wait(&mut rt, 1.0);
+    assert!(find(&rt, "live-grant-continues").is_some());
 }

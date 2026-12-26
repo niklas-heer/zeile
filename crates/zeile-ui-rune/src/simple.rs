@@ -116,9 +116,10 @@ impl SimpleHost {
                 live.changes.pop();
             }
             LiveCmd::Undo { to: Some(id) } => live.changes.retain(|c| c.id <= *id),
-            LiveCmd::Keep { module } => live
-                .changes
-                .retain(|c| module.as_ref().is_some_and(|m| *m != c.module)),
+            LiveCmd::Keep { module } => live.changes.retain(|c| match module {
+                Some(module) => *module != c.module,
+                None => c.module.is_empty(),
+            }),
             LiveCmd::End { .. } => {
                 live.clients.clear();
                 live.changes.clear();
