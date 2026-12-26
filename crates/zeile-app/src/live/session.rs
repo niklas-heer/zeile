@@ -405,6 +405,8 @@ impl Controller {
             .collect::<Vec<_>>();
         self.hang_up(&conns);
         self.sweep_sessions();
+        // Without a connection nothing else says that nobody works any more.
+        self.live.changed();
     }
 
     /// The person asked the agent of `thread` for something, so what they said no to before

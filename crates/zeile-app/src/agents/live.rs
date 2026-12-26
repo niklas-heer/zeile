@@ -813,9 +813,17 @@ exit "$(cat end-$n)"
         t.c.ask_live_agent("Show a timer".into()).unwrap();
         t.c.poll(0.0);
         assert_eq!(bar(&t.c), working);
-        t.token();
+        // Agents hang up before their turn is over, and the bar must not wait for more.
+        let token = t.token();
+        drop(t.connect(&token).unwrap());
+        for _ in 0..20 {
+            t.c.poll(0.0);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(bar(&t.c), working);
         t.end(0);
         t.settled(ThreadStatus::Done);
+        t.until("an empty bar", |t| bar(&t.c).is_empty().then_some(()));
     }
 
     #[cfg(unix)]
