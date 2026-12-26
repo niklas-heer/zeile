@@ -638,6 +638,36 @@ fn what_a_newer_change_saves_after_a_keep_is_kept_too() {
 }
 
 #[test]
+fn a_change_never_sees_what_the_plugin_saves_with_new_permissions() {
+    let (mut w, mut agent) = kept("live-kept-grew", "memo", MEMO);
+    w.click("memo", "first");
+    let next = MEMO.replace("\"Go\"", "\"Next\"");
+    w.change_kept(&mut agent, "memo", &next);
+    // The person gives the installed one the terminal, and it saves what it reads there.
+    let reads = MEMO.replace(
+        "[editor.storage_set]",
+        "[editor.storage_set, editor.terminal_snapshot_json]",
+    );
+    let reads = reads.replace("a.name)", "a.name + editor.terminal_snapshot_json())");
+    std::fs::write(w.file("memo"), &reads).unwrap();
+    w.c.reload_plugins();
+    w.until("the question", |w| w.c.capability_prompt().is_some());
+    w.rest();
+    w.c.decide_capabilities("memo", true);
+    w.until("the reload", |w| {
+        !w.c.plugins.rests("memo")
+            && w.on_disk("memo") == reads
+            && !w.c.plugins.plugin("memo").unwrap().has_pending_reload()
+    });
+    w.click("memo", "secret");
+    assert!(w.saved("memo").unwrap().starts_with("secret"));
+    w.work_in("other");
+    w.work_in("work");
+    let sees = w.c.live.storage("live_memo", &w.c.root);
+    assert_eq!(sees.get("name").map(String::as_str), Some("first"));
+}
+
+#[test]
 fn data_a_session_may_not_see_is_not_lost_when_its_change_is_kept() {
     let mut w = Window::open("live-kept-unseen");
     let mut agent = w.granted("Agent", LiveScope::Interface);
