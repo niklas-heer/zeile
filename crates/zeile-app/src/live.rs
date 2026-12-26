@@ -16,6 +16,7 @@
 
 pub(crate) mod guide;
 mod keep;
+mod picture;
 mod prompt;
 mod scene;
 mod session;
@@ -567,6 +568,14 @@ impl Controller {
             }
             LiveRequest::Look { name: Some(name) } => match self.look(&session, &name) {
                 Ok(module) => {
+                    self.wait_for_layout(caller, Some(module));
+                    return;
+                }
+                Err(e) => Err(e),
+            },
+            LiveRequest::Picture { name } => match self.look(&session, &name) {
+                Ok(mut module) => {
+                    module.picture = self.picture_of(&module);
                     self.wait_for_layout(caller, Some(module));
                     return;
                 }
@@ -1512,6 +1521,7 @@ impl Controller {
             Some(mut module) => {
                 if let Some(found) = layout.iter().find(|l| l.module == module.name) {
                     module.layout.clone_from(&found.rects);
+                    picture::measured(&mut module, found);
                 }
                 LiveAnswer::Module(module)
             }

@@ -147,6 +147,8 @@ Type `:quit` to leave the prompt. To remove the plugin later, run `zeile plugin 
 
 Type `:help` at the prompt for all commands. `:api` followed by a word searches the plugin interface, such as `:api Meter`. `:look todos` prints what the panel shows, and `:send todos open 13` tries the button of line 14. This is only a test press: Zeile reports what a real one would do, such as moving the cursor, and does not do it.
 
+`:look todos --image todos.png` also saves a picture of the panel. A coding agent gets the same picture when it looks at its module, so it can fix the layout before it says it is done. The picture shows the module and what it draws, never the rest of your window. Your agent's program draws it, not Zeile, so your window stays as fast as before.
+
 ## Use it in scripts
 
 Each command also works on its own:
@@ -154,6 +156,7 @@ Each command also works on its own:
 ```sh
 zeile live eval 'editor.buffer_path()'
 zeile live put todos.mr --at right --note "List open work"
+zeile live look todos --image todos.png
 zeile live api timer
 ```
 

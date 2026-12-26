@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use rune::{ElementInfo, Tx};
+use zeile_protocol::PanelLayout;
 use zeile_protocol::live::LiveRect;
 
 use super::{LiveLayoutRequest, LiveModuleLayout};
@@ -133,9 +134,29 @@ fn modules(
         .map(|(module, rects)| LiveModuleLayout {
             module: module.to_owned(),
             rects,
+            size: panel_size(s, module, elements),
         })
         .collect();
     (found, moving)
+}
+
+/// The size of the frame around the module's panel.
+fn panel_size(s: &UiState, module: &str, elements: &[ElementInfo]) -> Option<[f32; 2]> {
+    let layout = s.host.chrome().layout;
+    let slot = crate::dock::slots(s, &layout)
+        .iter()
+        .position(|slot| slot.as_ref().is_some_and(|(name, _)| name == module));
+    let key = match (slot, s.host.sidebar().iter().find(|p| p.plugin == module)) {
+        (Some(i), _) => format!("dock-{i}-sidebar"),
+        (None, Some(p)) if p.document.panel_layout() == PanelLayout::Canvas => "panes".into(),
+        (None, Some(_)) => "sidebar-scroll".into(),
+        (None, None) => return None,
+    };
+    let frame = elements
+        .iter()
+        .find(|e| !e.exiting && e.key.as_ref() == Some(&key))?;
+    let [_, _, w, h] = frame.rect;
+    (w > 0.0 && h > 0.0).then_some([w, h])
 }
 
 /// The window's regions, named as inspect mode names them.
@@ -152,6 +173,7 @@ fn regions(s: &UiState, elements: &[ElementInfo]) -> Vec<LiveModuleLayout> {
     vec![LiveModuleLayout {
         module: String::new(),
         rects,
+        size: None,
     }]
 }
 

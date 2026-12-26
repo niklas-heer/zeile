@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use zeile_protocol::live::{
-    LiveAnswer, LiveError, LiveErrorCode, LiveOutcome, LiveReply, LiveRequest, LiveScope,
-    LiveStatus, MAX_LIVE_LINE_BYTES,
+    LiveAnswer, LiveError, LiveErrorCode, LiveModule, LiveOutcome, LivePicture, LiveReply,
+    LiveRequest, LiveScope, LiveStatus, MAX_LIVE_LINE_BYTES,
 };
 
 use super::server::Patience;
@@ -393,6 +393,29 @@ fn an_answer_over_the_limit_becomes_an_error() {
     );
     let reply = raw.hear();
     assert_eq!((reply["id"].as_u64(), code(&reply)), (Some(2), "limit"));
+}
+
+#[test]
+fn a_picture_over_the_limit_costs_only_the_picture() {
+    let editor = editor(Patience::default());
+    let (mut raw, _) = editor.guest();
+    raw.say(r#"{"id":2,"op":"picture","name":"timer"}"#);
+    let call = editor.call();
+    let module = LiveModule {
+        view: "the outline".into(),
+        picture: Some(Box::new(LivePicture {
+            title: "x".repeat(MAX_LIVE_LINE_BYTES),
+            ..LivePicture::default()
+        })),
+        ..LiveModule::default()
+    };
+    let outcome = LiveOutcome::Ok(LiveAnswer::Module(Box::new(module)));
+    editor.server.reply(call.conn, LiveReply { id: 2, outcome });
+    let module = &raw.hear()["ok"];
+    assert_eq!(module["view"], "the outline", "{module}");
+    assert!(module.get("picture").is_none());
+    let why = module["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(why.contains("too much"), "{why}");
 }
 
 #[test]

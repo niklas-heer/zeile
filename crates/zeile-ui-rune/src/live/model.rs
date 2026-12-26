@@ -141,6 +141,8 @@ pub struct LiveLayoutRequest {
 pub struct LiveModuleLayout {
     pub module: String,
     pub rects: Vec<LiveRect>,
+    /// Width and height of its panel, while that is on screen.
+    pub size: Option<[f32; 2]>,
 }
 
 /// What the person does with live sessions.

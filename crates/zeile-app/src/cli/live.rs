@@ -27,6 +27,7 @@ use zeile_services::live::{
 use crate::live::guide;
 
 mod mcp;
+mod picture;
 mod prompt;
 #[cfg(all(test, unix))]
 mod tests;
@@ -55,7 +56,8 @@ Commands:
   eval EXPRESSION [--module NAME]    evaluate Morrow in the running editor
   put FILE.mr [--at PLACE] [--name NAME] [--note TEXT] [--base N] [--reset] [--dry-run] [--watch]
                                      show or update a module; --watch does so on every save
-  look [NAME]                        what a module, or the window, shows now
+  look [NAME] [--image FILE.png]     what a module, or the window, shows now; --image saves
+                                     a picture of the module
   send NAME ACTION [INT] [TEXT]      press a control of a module
   undo [NAME]                        go back one change
   remove NAME                        take a module away
@@ -413,6 +415,7 @@ struct Options {
     reset: bool,
     dry_run: bool,
     watch: bool,
+    image: Option<PathBuf>,
 }
 
 impl Options {
@@ -461,6 +464,7 @@ impl Options {
                 "name" => o.name = Some(value()?),
                 "module" => o.module = Some(value()?),
                 "note" => o.note = value()?,
+                "image" => o.image = Some(value()?.into()),
                 "base" => o.base = Some(number(value()?)?),
                 "instance" => {
                     let pid = number(value()?)?;
@@ -478,6 +482,11 @@ impl Options {
 enum Ask {
     Request(LiveRequest),
     Put(PutFile),
+    /// Look at a module and save a picture of it.
+    Picture {
+        name: String,
+        file: PathBuf,
+    },
 }
 
 impl Ask {
@@ -513,6 +522,18 @@ impl Ask {
                     note: o.note.clone(),
                 }));
             }
+            ["look", name] if o.image.is_some() => {
+                let file = o.image.clone().unwrap_or_default();
+                if !file
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+                {
+                    return Err("--image needs a file name that ends in .png".into());
+                }
+                let name = module(name)?;
+                return Ok(Self::Picture { name, file });
+            }
+            _ if o.image.is_some() => return Err("--image belongs to `look NAME`".into()),
             ["look"] | ["look", _] => LiveRequest::Look {
                 name: named(words.get(1))?,
             },
@@ -551,8 +572,36 @@ impl Ask {
         match self {
             Self::Request(request) => session.call(request),
             Self::Put(put) => session.put_file(&put),
+            Self::Picture { name, file } => {
+                let mut answer = session.call(LiveRequest::Picture { name })?;
+                if let LiveAnswer::Module(module) = &mut answer {
+                    save_picture(module, &file).map_err(LiveClientError::Invalid)?;
+                }
+                Ok(answer)
+            }
         }
     }
+}
+
+/// Draws `module` into `file` and notes that in place of what it was drawn from.
+fn save_picture(module: &mut LiveModule, file: &Path) -> Result<(), String> {
+    let drawn = picture::Studio::default()
+        .draw(module)
+        .map_err(|why| format!("There is no picture: {why}"))?;
+    std::fs::write(file, &drawn.png).map_err(|e| format!("{}: {e}", file.display()))?;
+    let caption = module.picture.take().map(|p| picture::caption(&drawn, &p));
+    module.diagnostics.push(LiveDiagnostic {
+        severity: "note".into(),
+        message: format!(
+            "Saved the picture to {}, {} × {} pixels. {}",
+            file.display(),
+            drawn.width,
+            drawn.height,
+            caption.unwrap_or_default()
+        ),
+        ..LiveDiagnostic::default()
+    });
+    Ok(())
 }
 
 /// What is wrong with a command that did not fit: its line of the help, if it has one.

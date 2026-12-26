@@ -11,6 +11,7 @@ mod grant;
 mod layout;
 mod mark;
 mod model;
+mod picture;
 mod place;
 mod pulse;
 
@@ -22,6 +23,8 @@ pub use model::{
     LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView, LiveGrantPrompt,
     LiveLayoutRequest, LiveModuleLayout, LivePulse, LivePulseTarget, LiveUi,
 };
+
+pub use picture::{Painter, Picture, PictureLook};
 
 use crate::host::UiCommand;
 use crate::state::UiState;
@@ -41,6 +44,9 @@ pub(crate) struct LiveState {
     pulses: pulse::Pulses,
     layout: layout::Layout,
     place: place::Placement,
+    /// While drawing a picture: the slot whose bar the module fills.
+    picture: Option<&'static str>,
+    picture_width: f32,
 }
 
 impl LiveState {
