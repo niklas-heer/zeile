@@ -1844,3 +1844,90 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
     assert_eq!(w.state("live_clock"), "labelled", "nothing was withheld");
     assert_eq!(w.title("live_clock").as_deref(), Some("labelled"));
 }
+
+#[test]
+fn whoever_loses_their_place_is_named() {
+    let mut w = Window::open("live-fifth");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let mut add = |w: &mut Window, name: &str| {
+        w.module(
+            &mut agent,
+            put(name, &tally(name, 1), None, LivePlace::Right),
+        )
+    };
+    for name in ["one", "two", "three", "four"] {
+        let module = add(&mut w, name);
+        assert!(module.diagnostics.is_empty(), "{:?}", module.diagnostics);
+    }
+    let fifth = add(&mut w, "five");
+    let said = &fifth.diagnostics.last().unwrap().message;
+    assert!(said.contains("`live_one` is off screen"), "{said}");
+    let status = w.c.ws.status().unwrap().text.clone();
+    assert_eq!(status, "one made way for five");
+    assert!(!w.docked("live_one") && w.docked("live_five"));
+    // A new version of a panel that is there already moves nothing.
+    let again = change("five", &tally("again", 1), 1);
+    let again = w.module(&mut agent, again);
+    assert!(again.diagnostics.is_empty(), "{:?}", again.diagnostics);
+    // One that comes back in takes the place of the oldest there.
+    let back = LiveRequest::Put {
+        name: "one".into(),
+        source: tally("one", 1),
+        base: Some(1),
+        place: Some(LivePlace::Left),
+        reset: false,
+        dry_run: false,
+        note: String::new(),
+    };
+    let back = w.module(&mut agent, back);
+    let said = &back.diagnostics.last().unwrap().message;
+    assert!(said.contains("`live_two` is off screen"), "{said}");
+    // So does one that leaves the bars for an edge.
+    let badge = item("status", "x");
+    w.module(&mut agent, put("bar", &badge, None, LivePlace::Surfaces));
+    let edge = w.module(&mut agent, put("bar", &badge, Some(1), LivePlace::Right));
+    let said = &edge.diagnostics.last().unwrap().message;
+    assert!(said.contains("`live_three` is off screen"), "{said}");
+}
+
+#[test]
+fn an_icon_that_does_not_exist_is_named_with_ones_that_do() {
+    let mut w = Window::open("live-icons");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let source = |icon: &str| {
+        format!(
+            r#"import editor
+pub pure fn init() -> editor.StateEnvelope {{ editor.StateEnvelope() }}
+pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {{ state }}
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {{
+    editor.PluginView(title: "Icons", panel: editor.panel("sidebar", [
+        editor.leaf(editor.UiNode(id: "a", kind: editor.NodeKind::ListItem, text: "A", icon: "{icon}")),
+    ]))
+}}
+"#
+        )
+    };
+    for (n, (icon, close)) in [
+        ("check-circle", Some("circle-check")),
+        ("fodler", Some("folder")),
+        ("folder", None),
+        ("drag-x", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let base = n.checked_sub(1).map(|_| n as u64);
+        let module = w.module(
+            &mut agent,
+            put("icons", &source(icon), base, LivePlace::Right),
+        );
+        match close {
+            Some(close) => {
+                let said = &module.diagnostics[0].message;
+                assert!(said.contains(&format!("no icon `{icon}`")), "{said}");
+                assert!(said.contains(close), "{said}");
+            }
+            None => assert!(module.diagnostics.is_empty(), "{:?}", module.diagnostics),
+        }
+    }
+}

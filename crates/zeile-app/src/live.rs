@@ -24,6 +24,7 @@ mod style;
 mod tests;
 mod work;
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -221,6 +222,55 @@ const fn side_of(place: &LivePlace) -> Option<SidebarSide> {
         LivePlace::Floating => Some(SidebarSide::Floating),
         LivePlace::Surfaces | LivePlace::Replace(_) => None,
     }
+}
+
+/// Names of icons that do not exist draw nothing, so whoever sent them has to hear it.
+fn icon_advice(view: &PluginView) -> Vec<LiveDiagnostic> {
+    let nodes = view.panel.nodes.iter();
+    let icons: BTreeSet<&str> = nodes
+        .chain(view.surfaces.iter().map(|s| &s.node))
+        .map(|node| node.icon.as_str())
+        // A drawing says there how it may be dragged.
+        .filter(|icon| !icon.is_empty() && !icon.starts_with("drag"))
+        .filter(|icon| !zeile_ui_rune::icon_exists(icon))
+        .collect();
+    let unknown = icons.into_iter().take(8);
+    unknown
+        .map(|icon| {
+            warning(format!(
+                "There is no icon `{icon}`, so nothing is drawn there. Close ones: {}.",
+                close_icons(icon).join(", ")
+            ))
+        })
+        .collect()
+}
+
+/// The three existing icon names that share most words with `name`, or most letters.
+fn close_icons(name: &str) -> Vec<&'static str> {
+    let words: Vec<&str> = name.split('-').collect();
+    let mut icons: Vec<_> = zeile_ui_rune::icon_names()
+        .map(|icon| {
+            let shared = icon.split('-').filter(|w| words.contains(w)).count();
+            ((Reverse(shared), edits(name, icon)), icon)
+        })
+        .collect();
+    icons.sort_unstable();
+    icons.into_iter().take(3).map(|(_, icon)| icon).collect()
+}
+
+/// How many letters to add, drop or replace to get from `a` to `b`.
+fn edits(a: &str, b: &str) -> usize {
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.bytes().enumerate() {
+        let mut corner = std::mem::replace(&mut row[0], i + 1);
+        for (j, y) in b.bytes().enumerate() {
+            let next = (corner + usize::from(x != y))
+                .min(row[j] + 1)
+                .min(row[j + 1] + 1);
+            corner = std::mem::replace(&mut row[j + 1], next);
+        }
+    }
+    row[b.len()]
 }
 
 /// Refuses parts of the window that decide what agents may do.
@@ -708,7 +758,7 @@ impl Controller {
             }
             return;
         }
-        self.note_place(name, before.as_ref());
+        let aside = self.note_place(name, before.as_ref());
         self.show_prepared_view(name, seen);
         self.arrange_live_modules();
         self.live
@@ -717,6 +767,12 @@ impl Controller {
         let view = self.plugins.view(name);
         let advice = self.place_advice(name, &module.place, view);
         module.diagnostics.extend(advice);
+        module.diagnostics.extend(aside.map(|other| {
+            warning(format!(
+                "`{other}` is off screen now: the window docks {MAX_DOCKS} panels, the latest \
+                 first. Tell the person, or remove one."
+            ))
+        }));
         if let Some(caller) = caller {
             self.wait_for_layout(caller, Some(module));
         }
@@ -733,25 +789,59 @@ impl Controller {
     }
 
     /// Remembers that `name` took a new place last. Changing what a module draws does not
-    /// push another one aside.
-    fn note_place(&mut self, name: &str, before: Option<&LivePlace>) {
-        if before != Some(&self.place_of(name)) || !self.live.placed.iter().any(|n| n == name) {
-            self.live.placed.retain(|n| n != name);
-            self.live.placed.push(name.to_owned());
+    /// push another one aside. Returns the panel that has no room any more, after telling
+    /// the person.
+    fn note_place(&mut self, name: &str, before: Option<&LivePlace>) -> Option<String> {
+        let placed = self.live.placed.iter().any(|n| n == name);
+        if placed && before == Some(&self.place_of(name)) {
+            return None;
         }
+        let was_docked = placed && before.is_some_and(|place| side_of(place).is_some());
+        let mut had_room = self.dock_order();
+        had_room.retain(|(n, _)| n != name || was_docked);
+        had_room.truncate(self.dock_room());
+        self.live.placed.retain(|n| n != name);
+        self.live.placed.push(name.to_owned());
+        let has_room = self.dock_order();
+        let has_room = &has_room[..has_room.len().min(self.dock_room())];
+        let (aside, _) = had_room.into_iter().find(|had| !has_room.contains(had))?;
+        self.status(
+            Severity::Info,
+            format!("{} made way for {}", bare(&aside), bare(name)),
+        );
+        Some(aside)
     }
 
-    /// Why a module that works may still not be on screen, for a client that cannot look.
+    /// Live panels the window has room for. The person's own always keep theirs.
+    fn dock_room(&self) -> usize {
+        MAX_DOCKS.saturating_sub(self.config.config().layout.panels.len())
+    }
+
+    /// Every live module that belongs at an edge, the latest first.
+    fn dock_order(&self) -> Vec<(String, SidebarSide)> {
+        self.live
+            .placed
+            .iter()
+            .rev()
+            .filter_map(|name| {
+                let plugin = self.plugins.plugin(name).filter(|p| p.is_runnable())?;
+                Some((name.clone(), side_of(&plugin.live()?.place)?))
+            })
+            .collect()
+    }
+
+    /// Why a module that works may still not be on screen, or draw less than it asked for,
+    /// for a client that cannot look.
     fn place_advice(
         &self,
         name: &str,
         place: &LivePlace,
         view: Option<&PluginView>,
     ) -> Vec<LiveDiagnostic> {
-        let mut advice = Vec::new();
         let Some(view) = view else {
-            return advice;
+            return Vec::new();
         };
+        let mut advice = icon_advice(view);
         let live = self
             .plugins
             .plugin(name)
@@ -809,27 +899,19 @@ impl Controller {
         self.live.placed.iter().filter(docked).cloned().collect()
     }
 
-    /// Live modules docked at an edge, the latest first as far as there is room. The
-    /// person's own panels always keep theirs.
+    /// Live modules docked at an edge, the latest first as far as there is room.
     pub(crate) fn live_docks(&self) -> Vec<(String, SidebarSide)> {
         if self.live.paused {
             return Vec::new();
         }
-        let room = MAX_DOCKS.saturating_sub(self.config.config().layout.panels.len());
         // A floating panel must never lie over a question the person has to answer.
         let asked = self.prompt.is_some()
             || self.quit_confirm.is_some()
             || self.agents.open
             || self.live_grant_prompt().is_some();
-        self.live
-            .placed
-            .iter()
-            .rev()
-            .filter_map(|name| {
-                let plugin = self.plugins.plugin(name).filter(|p| p.is_runnable())?;
-                Some((name.clone(), side_of(&plugin.live()?.place)?))
-            })
-            .take(room)
+        self.dock_order()
+            .into_iter()
+            .take(self.dock_room())
             .filter(|(_, side)| !asked || *side != SidebarSide::Floating)
             .collect()
     }
