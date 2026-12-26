@@ -12,8 +12,9 @@ use zeile_services::{LiveLink, live_agent_support};
 /// is about the editor.
 const ASK_NOTE: &str = "The person typed this into the Ask field of Zeile, the text editor \
 in front of them. They want the running Zeile window changed, so use the tools of the \
-`zeile` MCP server and show a small first version soon. Leave the files of this project \
-alone unless they ask you to change them.";
+`zeile` MCP server and show a small first version soon. To change a module from an earlier \
+turn, send the generation you last saw as `base`. Leave the files of this project alone \
+unless they ask you to change them.";
 
 /// Characters of an agent's answer shown while its thread is out of sight.
 const ANSWER_CHARS: usize = 240;
@@ -343,18 +344,6 @@ impl Controller {
         self.toast("info", name, &answer);
     }
 }
-
-/// Stands in until the app's live sessions land. Their methods of the same names win.
-#[allow(dead_code)]
-trait LiveLinks {
-    fn live_link(&mut self, _thread: &str, _scope: LiveScope) -> Option<LiveLink> {
-        None
-    }
-
-    fn revoke_live_link(&mut self, _thread: &str) {}
-}
-
-impl LiveLinks for Controller {}
 
 #[cfg(test)]
 mod tests {
