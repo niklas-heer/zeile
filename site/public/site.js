@@ -434,7 +434,8 @@ function liveClip() {
     leaving = false;
   });
   clip.addEventListener('play', () => { paused = false; });
-  new IntersectionObserver(([entry]) => {
+  new IntersectionObserver(entries => {
+    const entry = entries.at(-1);
     if (entry.isIntersecting) {
       if (!paused && !reducedMotion()) clip.play().catch(() => {});
     } else if (!clip.paused || !paused) {
