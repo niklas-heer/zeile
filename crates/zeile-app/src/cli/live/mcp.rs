@@ -664,8 +664,10 @@ fn tools() -> Vec<Value> {
             "zeile_send",
             "Zeile: press a control",
             false,
-            "Press a control of one of your modules and get the module after it. State changes \
-             for real. Effects on the editor, such as opening a file, are listed and not done.",
+            "Press a control of one of your modules and get the module after it. A press that \
+             would do more than change the state, such as start or stop a timer or open a file, \
+             is only a test: the answer starts with \"Test only\" and the window stays as it was. \
+             Do not tell the person that it happened.",
             (
                 json!({
                     "name": module(),

@@ -8,7 +8,8 @@
 //!
 //! An empty field has [ideas](super::ideas) under it. For the keyboard, everything the field
 //! can hold is one list: older wishes above what is being written, ideas below it. Up and
-//! Down walk through it, and focus never leaves the field.
+//! Down walk through it, and focus never leaves the field. Tab does the same for the agents
+//! that could get the wish.
 
 use std::cell::Cell;
 
@@ -19,7 +20,7 @@ use zeile_protocol::live::is_live_plugin;
 
 use super::ideas::{self, Idea};
 use super::place::{self, floating};
-use super::{ASK_KEYS, LiveCmd, POINT_KEYS, bar, mark, plain, send};
+use super::{ASK_KEYS, LiveAgent, LiveCmd, POINT_KEYS, bar, mark, plain, send};
 use crate::chrome::keycap;
 use crate::icons;
 use crate::motion;
@@ -80,6 +81,8 @@ pub(super) struct Ask {
     no_room: Cell<bool>,
     /// The idea Down and Up are on.
     pick: Option<usize>,
+    /// The agent that Tab is on, while their list shows.
+    choosing: Option<usize>,
     /// What was sent or evaluated here, oldest first. It ends with the window.
     earlier: Vec<String>,
     /// The entry of [`Self::earlier`] in the field, and what was being written before it.
@@ -153,6 +156,7 @@ impl Ask {
         if self.question().is_none()
             && self.edit.text.is_empty()
             && self.recalled.is_none()
+            && self.choosing.is_none()
             && !self.no_room.get()
         {
             &self.ideas
@@ -268,6 +272,7 @@ fn open_for(s: &mut UiState, to: Option<Recipient>, tx: &mut Tx) {
         ask.edit.set_selection(0, len);
     }
     ask.to = to.or(ask.to.take());
+    ask.choosing = None;
     ask.settling = Some(tx.clock());
     tx.focus_when_shown(FIELD, false);
     find_ideas(s);
@@ -314,6 +319,7 @@ fn close(s: &mut UiState, tx: &mut Tx) {
     ask.open = false;
     ask.settling = None;
     ask.pick = None;
+    ask.choosing = None;
     match ask.return_to.take() {
         Some(key) => tx.focus(key, true),
         None => tx.blur(),
@@ -446,6 +452,43 @@ fn submit(s: &mut UiState, tx: &mut Tx) {
     close(s, tx);
 }
 
+/// The agents to choose from: none while that would change nothing.
+fn agents(s: &UiState) -> &[LiveAgent] {
+    let all = s.host.live().map_or(&[][..], |live| &live.ask_agents);
+    let other = all.iter().any(|a| !gets_it(s, a));
+    if other { all } else { &[] }
+}
+
+/// Whether `agent` gets what is in the field, as things are.
+fn gets_it(s: &UiState, agent: &LiveAgent) -> bool {
+    let to = s.live.ask.to.as_ref();
+    to.map_or(agent.next, |to| to.name == agent.name)
+}
+
+/// Opens the list of agents, or goes `step` further in it and around its end.
+fn walk_agents(s: &mut UiState, step: isize) {
+    let agents = agents(s);
+    let now = agents.iter().position(|a| gets_it(s, a)).unwrap_or(0);
+    let next = s.live.ask.choosing.map_or(now, |at| {
+        let n = agents.len().max(1) as isize;
+        (at as isize + step).rem_euclid(n) as usize
+    });
+    let next = (!agents.is_empty()).then_some(next);
+    let ask = &mut s.live.ask;
+    ask.choosing = next;
+    ask.pick = None;
+}
+
+fn choose_agent(s: &mut UiState, at: usize) {
+    let chosen = agents(s).get(at).cloned();
+    s.live.ask.choosing = None;
+    if let Some(agent) = chosen.filter(|agent| !gets_it(s, agent)) {
+        // It has not heard the question that another one asked.
+        s.live.ask.to = None;
+        send(s, LiveCmd::AskOf { provider: agent.id });
+    }
+}
+
 pub(super) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
     if !s.live.ask.open {
         return None;
@@ -458,10 +501,27 @@ pub(super) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> Option<bool
     let edge = |top| tx.input_at_visual_edge(FIELD, top).unwrap_or(true);
     let (first, last) = (edge(true), edge(false));
     let recalled = s.live.ask.is_recalled();
+    let evaluates = expression(&s.live.ask.edit.text).is_some();
+    if let Some(at) = s.live.ask.choosing.filter(|_| ev.mods == Mods::default()) {
+        match &ev.key {
+            Key::Up => walk_agents(s, -1),
+            Key::Down => walk_agents(s, 1),
+            Key::Enter => choose_agent(s, at),
+            Key::Escape => s.live.ask.choosing = None,
+            _ => {}
+        }
+        if matches!(ev.key, Key::Up | Key::Down | Key::Enter | Key::Escape) {
+            return Some(true);
+        }
+    }
+    if ev.key != Key::Tab {
+        s.live.ask.choosing = None;
+    }
     match &ev.key {
         Key::Escape => close(s, tx),
-        // One field: there is nowhere to go.
-        Key::Tab => {}
+        // One field: there is nowhere else to go.
+        Key::Tab if evaluates => {}
+        Key::Tab => walk_agents(s, if ev.mods.shift { -1 } else { 1 }),
         _ if is_point_chord(ev) => point(s, tx),
         Key::Up if ev.mods == Mods::default() && (recalled || first) && s.live.ask.up() => {}
         Key::Down if ev.mods == Mods::default() && (recalled || last) && s.live.ask.down() => {}
@@ -551,8 +611,11 @@ pub(super) fn field(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
     let width = WIDTH.min(window_w - 24.0);
     let narrow = width < NARROW;
     let expr = expression(&ask.edit.text);
-    let refusal = refusal(s).filter(|_| expr.is_none());
-    let paused = live.paused && refusal.is_none() && expr.is_none();
+    let agents = if expr.is_some() { &[] } else { agents(s) };
+    let choosing = ask.choosing.filter(|at| *at < agents.len());
+    let quiet = expr.is_none() && choosing.is_none();
+    let refusal = refusal(s).filter(|_| quiet);
+    let paused = live.paused && refusal.is_none() && quiet;
     let offered = if refusal.is_some() || paused {
         &[]
     } else {
@@ -579,7 +642,12 @@ pub(super) fn field(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
             || "What should change in Zeile".to_owned(),
             |name| format!("Reply to {name}"),
         ))
-        .active_descendant(ask.pick.map_or_else(String::new, idea_key))
+        .active_descendant(
+            choosing
+                .map(agent_key)
+                .or_else(|| ask.pick.map(idea_key))
+                .unwrap_or_default(),
+        )
         .on_edit(rune::edit_access(|s: &mut UiState| &mut s.live.ask.edit))
         .on_submit(submit)
         .on_focus_change(|s: &mut UiState, focused, _: &mut Tx| {
@@ -601,11 +669,19 @@ pub(super) fn field(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
         .py((26.0 - LINE_H) * 0.5)
         .child(rune::auto_grow(input, 1, MAX_LINES));
     let answers = to.is_some();
-    let to = to.or_else(|| live.ask_to.as_ref().map(|name| plain(name, 24)));
+    let next = live.ask_agents.iter().find(|a| a.next).map(|a| &a.name);
+    let to = to.or_else(|| live.ask_to.as_ref().or(next).map(|name| plain(name, 24)));
     let about = ask.about.as_ref().filter(|_| expr.is_none());
     let hint = if expr.is_some() || narrow || (about.is_some() && ask.edit.text.is_empty()) {
         None
-    } else if ask.edit.text.is_empty() && offered.is_empty() && refusal.is_none() && !answers {
+    } else if !agents.is_empty() {
+        Some(to.map_or_else(|| "Choose an agent".to_owned(), |n| format!("to {n}")))
+    } else if ask.edit.text.is_empty()
+        && offered.is_empty()
+        && refusal.is_none()
+        && !answers
+        && choosing.is_none()
+    {
         Some("= evaluates Morrow".to_owned())
     } else {
         to.filter(|n| !n.is_empty()).map(|n| format!("to {n}"))
@@ -633,11 +709,16 @@ pub(super) fn field(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
         .child(
             beside()
                 .children(hint.map(|h| {
-                    text(h)
+                    let hint = text(h.clone())
                         .key("live-ask-hint")
                         .font(TextStyle::new(11.5, 450.0))
                         .color(t.dim)
-                        .nowrap()
+                        .nowrap();
+                    if agents.is_empty() {
+                        hint
+                    } else {
+                        agent_button(t, &h, hint, choosing.is_some())
+                    }
                 }))
                 .children(
                     // A narrow field needs the room for the wish. The keys still point.
@@ -645,7 +726,9 @@ pub(super) fn field(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
                 )
                 .child(keycap(
                     t,
-                    if ask.pick.is_none() && (ask.edit.text.trim().is_empty() || refusal.is_some())
+                    if ask.pick.is_none()
+                        && choosing.is_none()
+                        && (ask.edit.text.trim().is_empty() || refusal.is_some())
                     {
                         "esc"
                     } else {
@@ -671,9 +754,10 @@ pub(super) fn field(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
         .children(ask.question().map(|q| question(t, q)))
         .child(line)
         .children(expr.map(|e| answer(s, t, e)))
-        .children(refusal.map(|why| nobody(t, why)))
+        .children(choosing.map(|at| agent_list(s, t, agents, at)))
+        .children(refusal.map(|why| nobody(t, why, !agents.is_empty())))
         .children(paused.then(|| paused_note(t, !ask.edit.text.trim().is_empty())))
-        .children((!offered.is_empty()).then(|| ideas_list(t, ask, offered)));
+        .children((!offered.is_empty()).then(|| ideas_list(t, ask, offered, !agents.is_empty())));
     // What stands under the field comes and goes, and the field must not move for it.
     let card = col()
         .key(BOX)
@@ -702,6 +786,7 @@ pub(super) fn height(s: &UiState) -> f32 {
     } else {
         ask.ideas.len() as f32 * IDEA_H + KEYS_H + 12.0
     };
+    let under = under.max(agents(s).len() as f32 * IDEA_H + 12.0);
     let over = if ask.question().is_some() {
         QUESTION_H
     } else {
@@ -733,7 +818,90 @@ fn idea_key(i: usize) -> String {
     format!("live-ask-idea-{i}")
 }
 
-fn ideas_list(t: &Theme, ask: &Ask, offered: &[Idea]) -> El {
+fn agent_key(i: usize) -> String {
+    format!("live-ask-agent-{i}")
+}
+
+/// Says who gets the wish, and shows who else could.
+fn agent_button(t: &Theme, says: &str, hint: El, open: bool) -> El {
+    motion::quick(
+        bar::pressable(row().key("live-ask-agent"), t)
+            .h(24.0)
+            .px(7.0)
+            .gap(4.0)
+            .radius(12.0)
+            .center_y()
+            .shrink_by(0.0)
+            .hover_fill(t.raised)
+            .label(format!("The wish goes {says}"))
+            .expanded(open)
+            .help("Choose another agent")
+            .help_keys(["Tab"])
+            .on_press(|s: &mut UiState| match s.live.ask.choosing {
+                Some(_) => s.live.ask.choosing = None,
+                None => walk_agents(s, 1),
+            })
+            .child(hint)
+            .child(icons::glyph("chevron-down", 11.0, t.dim)),
+    )
+}
+
+fn agent_list(s: &UiState, t: &Theme, agents: &[LiveAgent], at: usize) -> El {
+    let mut list = col()
+        .key("live-ask-agents")
+        .w_full()
+        .role("listbox")
+        .label("Agents");
+    for (i, agent) in agents.iter().enumerate() {
+        let now = gets_it(s, agent);
+        let name = plain(&agent.name, 40);
+        list = list.child(
+            choice(t, agent_key(i), &name, i == at)
+                .checked(now)
+                .position_in_set(i + 1, agents.len())
+                .on_press(move |s: &mut UiState| choose_agent(s, i))
+                .child(icons::glyph(
+                    if now { "check" } else { "bot" },
+                    14.0,
+                    if now || i == at { t.agent } else { t.muted },
+                ))
+                .child(
+                    text(name)
+                        .font(TextStyle::new(12.5, 500.0))
+                        .color(t.text)
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        );
+    }
+    list
+}
+
+/// A line of a list under the field. The keyboard is `on` one of them.
+fn choice(t: &Theme, key: String, label: &str, on: bool) -> El {
+    let fill = if on {
+        t.agent.alpha(0.18)
+    } else {
+        rune::Color::TRANSPARENT
+    };
+    row()
+        .key(key)
+        .w_full()
+        .h(IDEA_H)
+        .px(9.0)
+        .gap(12.0)
+        .radius(8.0)
+        .center_y()
+        .shrink_by(0.0)
+        .fill(fill)
+        .hover_fill(t.agent.alpha(if on { 0.18 } else { 0.1 }))
+        .role("option")
+        .checked(on)
+        .label(label)
+        .preserve_focus_on_press(true)
+}
+
+fn ideas_list(t: &Theme, ask: &Ask, offered: &[Idea], agents: bool) -> El {
     let mut list = col()
         .key("live-ask-ideas")
         .w_full()
@@ -743,26 +911,8 @@ fn ideas_list(t: &Theme, ask: &Ask, offered: &[Idea]) -> El {
         let on = ask.pick == Some(i);
         let wish = idea.wish;
         list = list.child(
-            row()
-                .key(idea_key(i))
-                .w_full()
-                .h(IDEA_H)
-                .px(9.0)
-                .gap(12.0)
-                .radius(8.0)
-                .center_y()
-                .shrink_by(0.0)
-                .fill(if on {
-                    t.agent.alpha(0.18)
-                } else {
-                    rune::Color::TRANSPARENT
-                })
-                .hover_fill(t.agent.alpha(if on { 0.18 } else { 0.1 }))
-                .role("option")
-                .checked(on)
+            choice(t, idea_key(i), wish, on)
                 .position_in_set(i + 1, offered.len())
-                .label(wish)
-                .preserve_focus_on_press(true)
                 .on_press(move |s: &mut UiState| s.live.ask.fill(wish))
                 .child(icons::glyph(
                     idea.icon,
@@ -782,6 +932,9 @@ fn ideas_list(t: &Theme, ask: &Ask, offered: &[Idea]) -> El {
     if !ask.earlier.is_empty() {
         keys.push("↑ brings back a wish");
     }
+    if agents {
+        keys.push("tab picks an agent");
+    }
     keys.push("= evaluates Morrow");
     list.child(
         text(keys.join("   ·   "))
@@ -796,7 +949,7 @@ fn ideas_list(t: &Theme, ask: &Ask, offered: &[Idea]) -> El {
 }
 
 /// Why there is nobody to ask, and what works without an agent.
-fn nobody(t: &Theme, why: &str) -> El {
+fn nobody(t: &Theme, why: &str, others: bool) -> El {
     let say = |s: String, color| {
         text(s)
             .font(TextStyle::new(12.0, 500.0))
@@ -820,7 +973,7 @@ fn nobody(t: &Theme, why: &str) -> El {
     };
     let why = plain(why, 240);
     let why = why.strip_suffix('.').unwrap_or(&why);
-    col()
+    let nobody = col()
         .key("live-ask-nobody")
         .w_full()
         .pl(35.0)
@@ -828,7 +981,11 @@ fn nobody(t: &Theme, why: &str) -> El {
         .pb(4.0)
         .gap(5.0)
         .live_region(rune::LiveRegion::Polite)
-        .child(say(format!("{why}."), t.text).mb(2.0))
+        .child(say(format!("{why}."), t.text).mb(2.0));
+    if others {
+        return nobody.child(say("Press Tab to choose another agent.".into(), t.muted));
+    }
+    nobody
         .child(instead("=", "evaluates a line of Morrow right here"))
         .child(instead(
             "zeile live",

@@ -22,6 +22,7 @@ use zeile_protocol::live::{
 use zeile_ui_rune::UiWaker;
 
 use super::edit::Edit;
+use super::saved::Saved;
 use super::{Author, Caller, Committed, PERSON};
 use crate::controller::Controller;
 use crate::plugins::{PartStates, named_reads};
@@ -301,6 +302,14 @@ impl Controller {
 
     /// Starts the live change of `name` the person approved. `reaches` is what they saw.
     pub(crate) fn start_approved_live(&mut self, name: &str, reaches: BTreeSet<String>) {
+        let running = self.plugins.plugin(name).filter(|p| p.is_runnable());
+        if running.is_some_and(|p| !p.has_pending_reload()) {
+            // It ran before, so it goes on where it was.
+            self.view_gates.remove(name);
+            self.arrange_live_modules();
+            self.refresh_plugin_now(name);
+            return;
+        }
         self.queue(name.to_owned(), Task::Start(reaches));
     }
 
@@ -704,6 +713,11 @@ impl Controller {
             _ => None,
         };
         self.take_over_storage(&name, session);
+        // The person may have given the session another scope since the change was sent.
+        let owner = self.plugins.plugin(&name).and_then(|p| p.live());
+        let owner = owner.map(|live| &*live.session).or(session);
+        let scope = self.live.sessions.scope(owner.unwrap_or_default());
+        let prepared = prepared.under(scope);
         match self.plugins.commit_live(prepared, place, note.clone()) {
             Ok(LiveCommit::Done(mut module)) => {
                 let change = Committed {
@@ -719,13 +733,13 @@ impl Controller {
                 if let Some(old) = old {
                     self.carry_timers(&name, old);
                 }
+                self.settle_kept();
                 if first && !waits {
                     let kept = self.plugins.kept_behind(&name).map(|p| p.name.clone());
                     if let Some(kept) = kept {
-                        self.copy_timers(&kept, &name);
+                        self.take_timers(&kept, &name);
                     }
                 }
-                self.settle_kept();
                 self.live_committed(&name, module, change, &run.seen);
                 if let Task::Edit(edit) = &run.task {
                     self.live_edit_done(&name, edit, waits);
@@ -756,8 +770,18 @@ impl Controller {
 
     fn commit_file(&mut self, mut run: Running, prepared: Prepared) {
         let name = run.name.clone();
+        let rested = self.plugins.rests(&name);
+        let old = self.plugins.plugin(&name).map(|p| p.version());
         match self.plugins.commit_reload(prepared) {
             Ok(ReloadCommit::Done(outcome)) => {
+                self.drop_lost_keep(&name);
+                if let Some(old) = old {
+                    self.reload_timers(&name, old);
+                }
+                if rested {
+                    // Nothing stands in for the text the person wrote themselves.
+                    self.arrange_live_modules();
+                }
                 if matches!(outcome, ReloadOutcome::Swapped { .. }) {
                     self.show_prepared_view(&name, &run.seen);
                 }
@@ -803,11 +827,28 @@ impl Controller {
         }
         let scope = self.live.sessions.scope(session);
         if let Some(kept) = self.plugins.takes_over(name, scope) {
-            let saved = self.stored(&kept.name);
-            self.live.storage.insert(name.to_owned(), saved);
+            let entries = self.stored(&kept.name).unwrap_or_default();
+            let saved = Saved::over(&self.root, entries);
+            self.live.saved.insert(name.to_owned(), saved);
         } else if module.is_none() {
-            self.live.storage.remove(name);
+            self.live.saved.remove(name);
         }
+    }
+
+    /// Shows live module `name` what the kept plugin it stands in for has saved by now in
+    /// this project, under what the module saved itself.
+    pub(super) fn see_kept(&mut self, name: &str) {
+        if !self.live.saved.get(name).is_some_and(Saved::sees_kept) {
+            return;
+        }
+        let kept = self.plugins.kept_behind(name);
+        let Some(entries) = kept.and_then(|kept| self.stored(&kept.name)) else {
+            return;
+        };
+        if let Some(saved) = self.live.saved.get_mut(name) {
+            saved.see(&self.root, &entries);
+        }
+        self.storage_saved(name);
     }
 
     /// Continues what a pause held back.

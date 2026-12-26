@@ -42,6 +42,14 @@ impl Window {
         std::fs::read_to_string(self.file(name)).unwrap()
     }
 
+    fn told(&self) -> String {
+        let toasts = self.c.toasts();
+        let told = toasts
+            .iter()
+            .map(|t| format!("{}: {}\n", t.title, t.detail));
+        told.collect()
+    }
+
     fn undo(&mut self) {
         self.press(LiveCmd::Undo { to: None });
     }
@@ -114,6 +122,7 @@ fn timers_and_saved_data_go_on_under_a_change_and_after_it() {
     w.approve("clock");
     assert!(ticks(&w, "clock") >= kept);
     goes_on(&mut w, "clock");
+    assert_eq!(w.told(), "");
 }
 
 #[test]
@@ -390,4 +399,618 @@ fn a_kept_plugin_belongs_to_the_person_and_not_to_one_session() {
     let next = tally("Late", 1);
     w.refused(&mut agent, put("tally", &next, None, LivePlace::Right));
     assert_eq!(w.title("live_tally").as_deref(), Some("Next"));
+}
+
+/// A panel that reads the terminal and keeps what it read in its state on a press.
+const TERMINAL: &str = r#"import editor
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope(json: "nothing") }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [editor.terminal_snapshot_json] {
+    if let editor.Event::Action(a) = ev {
+        return editor.StateEnvelope(json: a.name + editor.terminal_snapshot_json())
+    }
+    state
+}
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(title: "Terminal", panel: editor.panel("sidebar", []))
+}
+"#;
+
+/// The panel the code of [`TERMINAL`] becomes once it no longer reads anything.
+fn harmless(title: &str) -> String {
+    let (head, _) = TERMINAL.split_once("pub fn update").unwrap();
+    let (_, view) = TERMINAL.split_once("pub pure fn view").unwrap();
+    let update = "pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> \
+                  editor.StateEnvelope { state }\npub pure fn view";
+    format!("{head}{update}{view}").replace("\"Terminal\"", &format!("\"{title}\""))
+}
+
+impl Window {
+    /// What installed `name` has on disk under the key `name`, in this project.
+    fn saved(&self, name: &str) -> Option<String> {
+        self.c.stored(name)?.get("name").cloned()
+    }
+
+    /// Goes to another project, without touching the sessions of whoever runs the test.
+    fn work_in(&mut self, folder: &str) {
+        let dir = self.dir.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = self.c.opts.session_path.take();
+        self.c.switch_project(dir.to_str().unwrap()).unwrap();
+        self.c.opts.session_path = session;
+        self.c.live_root_changed();
+        self.frame();
+    }
+}
+
+#[test]
+fn an_update_from_disk_that_takes_the_place_of_the_offer_costs_nothing() {
+    for paused in [false, true] {
+        let (mut w, mut agent) = kept("live-kept-displaced", "tally", &tally("Kept", 1));
+        w.change_kept(&mut agent, "tally", &tally("Next", 1));
+        w.press(LiveCmd::Keep { module: None });
+        w.until("the prompt", |w| w.c.capability_prompt().is_some());
+        if paused {
+            // The installed one runs meanwhile, so an approval of it finds it running.
+            w.press(LiveCmd::Pause);
+        }
+        let mine = acting(
+            "editor.terminal_snapshot_json",
+            "let _ = editor.terminal_snapshot_json()",
+        );
+        std::fs::write(w.file("tally"), &mine).unwrap();
+        w.c.reload_plugins();
+        w.until("the usual prompt", |w| {
+            w.c.capability_prompt().is_some_and(|p| p.ask.is_none())
+        });
+        w.rest();
+        w.c.decide_capabilities("tally", true);
+        w.until("the update", |w| {
+            w.c.plugins.pending_approval("tally").is_none() && !w.c.live.work.approving("tally")
+        });
+        w.frame();
+        assert_eq!(w.on_disk("tally"), mine);
+        let installed = w.c.plugins.plugin("tally").expect("it is still there");
+        assert_eq!(
+            installed
+                .module
+                .as_ref()
+                .unwrap()
+                .sources
+                .get_by_name("main")
+                .unwrap()
+                .text,
+            mine
+        );
+        assert!(w.c.plugins.plugin("live_tally").is_some(), "nobody kept it");
+        assert!(!w.status_text().contains("Kept"), "{}", w.status_text());
+        assert!(w.told().contains("Could not keep tally"), "{}", w.told());
+    }
+}
+
+#[test]
+fn reading_the_same_file_again_leaves_the_question_open() {
+    let (mut w, mut agent) = kept("live-kept-same", "tally", &tally("Kept", 1));
+    let next = tally("Next", 1);
+    w.change_kept(&mut agent, "tally", &next);
+    w.press(LiveCmd::Keep { module: None });
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    w.c.reload_plugins();
+    w.approve("tally");
+    assert_eq!(w.on_disk("tally"), next);
+}
+
+#[test]
+fn nothing_is_in_the_plugins_folder_before_the_yes() {
+    let mut w = Window::open("live-keep-staged");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let source = tally("Keeper", 1);
+    w.module(&mut agent, put("tally", &source, None, LivePlace::Right));
+    w.press(LiveCmd::Keep { module: None });
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    assert!(!w.file("tally").exists());
+    // A file that appears there belongs to somebody else, whatever the answer is.
+    std::fs::write(w.file("tally"), "mine").unwrap();
+    w.rest();
+    w.key(KeyInput::new(LogicalKey::Escape));
+    assert_eq!(w.on_disk("tally"), "mine");
+    std::fs::remove_file(w.file("tally")).unwrap();
+
+    w.press(LiveCmd::Keep { module: None });
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    std::fs::write(w.file("tally"), "mine").unwrap();
+    w.say_yes();
+    w.frame();
+    assert_eq!(w.on_disk("tally"), "mine");
+    assert!(w.docked("live_tally") && w.c.plugins.plugin("tally").is_none());
+    assert!(w.c.plugins.lockfile().get("tally").is_none());
+    assert!(w.told().contains("Could not keep tally"), "{}", w.told());
+
+    // The next one gets a free name, and its file and its approval come together.
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("tally_2");
+    assert_eq!(w.on_disk("tally_2"), source);
+    // Its own file is the one that is watched from now on.
+    std::fs::write(w.file("tally_2"), tally("Mine", 1)).unwrap();
+    w.c.reload_plugins();
+    w.until("the reload", |w| {
+        w.title("tally_2").as_deref() == Some("Mine")
+    });
+}
+
+#[test]
+fn closing_the_window_before_the_answer_leaves_no_file() {
+    let mut w = Window::open("live-keep-quit");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let source = tally("Keeper", 1);
+    w.module(&mut agent, put("tally", &source, None, LivePlace::Right));
+    w.press(LiveCmd::Keep { module: None });
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    w.c.shutdown_now();
+    assert!(!w.file("tally").exists());
+}
+
+#[test]
+fn what_a_change_saves_stays_in_its_project() {
+    let (mut w, mut agent) = kept("live-kept-projects", "memo", MEMO);
+    w.click("memo", "in-a");
+    w.work_in("other");
+    w.click("memo", "in-b");
+    w.work_in("work");
+    assert_eq!(w.saved("memo").as_deref(), Some("in-a"));
+    w.change_kept(&mut agent, "memo", &MEMO.replace("\"Go\"", "\"Save\""));
+    w.click("live_memo", "changed-in-a");
+    w.work_in("other");
+    w.c.refresh_plugin_now("live_memo");
+    assert_eq!(w.title("live_memo").as_deref(), Some("in-b"));
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("memo");
+    assert_eq!(w.saved("memo").as_deref(), Some("in-b"));
+    w.work_in("work");
+    assert_eq!(w.saved("memo").as_deref(), Some("changed-in-a"));
+}
+
+#[test]
+fn what_the_installed_version_saved_meanwhile_stays() {
+    let (mut w, mut agent) = kept("live-kept-meanwhile", "memo", MEMO);
+    let next = |n: &str| MEMO.replace("\"Go\"", &format!("\"{n}\""));
+    w.click("memo", "first");
+    w.change_kept(&mut agent, "memo", &next("One"));
+    w.press(LiveCmd::Pause);
+    w.click("memo", "second");
+    w.press(LiveCmd::Resume);
+    assert_eq!(w.title("live_memo").as_deref(), Some("second"));
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("memo");
+    assert_eq!(w.saved("memo").as_deref(), Some("second"));
+    assert_eq!(w.told(), "");
+
+    // Both wrote: what is installed wins, and the person hears about it.
+    w.change_kept(&mut agent, "memo", &next("Two"));
+    w.click("live_memo", "third");
+    w.press(LiveCmd::Pause);
+    w.click("memo", "fourth");
+    w.press(LiveCmd::Resume);
+    assert_eq!(w.title("live_memo").as_deref(), Some("third"));
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("memo");
+    assert_eq!(w.saved("memo").as_deref(), Some("fourth"));
+    assert!(w.told().contains("saved something else"), "{}", w.told());
+}
+
+#[test]
+fn a_change_installed_under_another_name_takes_all_it_knows_along() {
+    let (mut w, mut agent) = kept("live-kept-second", "memo", MEMO);
+    w.click("memo", "first");
+    w.change_kept(&mut agent, "memo", &MEMO.replace("\"Go\"", "\"One\""));
+    let mine = MEMO.replace("\"Go\"", "\"Mine\"");
+    std::fs::write(w.file("memo"), &mine).unwrap();
+    w.c.reload_plugins();
+    // The person sees what they wrote, next to the change.
+    w.until("the reload", |w| w.docked("memo") && w.docked("live_memo"));
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("memo_2");
+    assert_eq!(w.saved("memo_2").as_deref(), Some("first"));
+    assert_eq!(
+        (w.saved("memo").as_deref(), w.on_disk("memo")),
+        (Some("first"), mine)
+    );
+}
+
+#[test]
+fn what_a_newer_change_saves_after_a_keep_is_kept_too() {
+    let (mut w, mut agent) = kept("live-kept-twice", "memo", MEMO);
+    w.click("memo", "first");
+    let base = w.change_kept(&mut agent, "memo", &MEMO.replace("\"Go\"", "\"One\""));
+    w.click("live_memo", "second");
+    w.press(LiveCmd::Keep { module: None });
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    let next = MEMO.replace("\"Go\"", "\"Two\"");
+    w.module(&mut agent, change("memo", &next, base.generation));
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    w.say_yes();
+    w.frame();
+    assert_eq!(w.saved("memo").as_deref(), Some("second"));
+    w.click("live_memo", "third");
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("memo");
+    assert_eq!(w.saved("memo").as_deref(), Some("third"));
+    assert!(!w.told().contains("saved something else"), "{}", w.told());
+}
+
+#[test]
+fn data_a_session_may_not_see_is_not_lost_when_its_change_is_kept() {
+    let mut w = Window::open("live-kept-unseen");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let reads = MEMO
+        .replace(
+            "uses [editor.storage_set]",
+            "uses [editor.storage_set, editor.terminal_snapshot_json]",
+        )
+        .replace(
+            "let _ = editor.storage_set",
+            "let _ = editor.terminal_snapshot_json()\n let _ = editor.storage_set",
+        );
+    w.module(&mut agent, put("memo", &reads, None, LivePlace::Right));
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    w.say_yes();
+    w.until("the panel", |w| w.docked("live_memo"));
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("memo");
+    w.click("memo", "secret");
+
+    let forgets = MEMO
+        .replace("uses [editor.storage_set]", "uses [editor.storage_remove]")
+        .replace(
+            "editor.storage_set(\"name\", a.name)",
+            "editor.storage_remove(\"name\")",
+        );
+    w.change_kept(&mut agent, "memo", &forgets);
+    assert_eq!(w.title("live_memo").as_deref(), Some("nothing"));
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("memo");
+    assert_eq!(w.saved("memo").as_deref(), Some("secret"));
+}
+
+#[test]
+fn a_store_that_cannot_be_read_is_not_an_empty_one() {
+    let (mut w, mut agent) = kept("live-kept-broken", "memo", MEMO);
+    w.click("memo", "first");
+    let store = w
+        .files()
+        .into_keys()
+        .find(|p| p.to_str().unwrap().contains("plugin-storage"));
+    let store = store.unwrap();
+    w.change_kept(&mut agent, "memo", &MEMO.replace("\"Go\"", "\"One\""));
+    w.click("live_memo", "second");
+    std::fs::write(&store, "{ half").unwrap();
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("memo");
+    assert_eq!(std::fs::read_to_string(&store).unwrap(), "{ half");
+    assert!(w.told().contains("could not be saved"), "{}", w.told());
+}
+
+#[test]
+fn what_a_kept_plugin_learned_with_more_permissions_stays_with_it() {
+    let mut w = Window::open("live-kept-learned");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.module(&mut agent, put("term", TERMINAL, None, LivePlace::Right));
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    w.say_yes();
+    w.until("the panel", |w| w.docked("live_term"));
+    w.click("live_term", "secret");
+    let plain = harmless("Plain");
+    w.module(&mut agent, change("term", &plain, 1));
+    assert!(w.state("live_term").contains("secret"));
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("term");
+    assert!(w.state("term").contains("secret"));
+
+    let mut other = w.granted("Other", LiveScope::Interface);
+    let e = w.refused(&mut other, look("term"));
+    assert_eq!(e.code, LiveErrorCode::Refused);
+    // Nor does a change of that session get it, and Keep does not launder it.
+    let module = w.change_kept(&mut other, "term", &harmless("Next"));
+    assert_eq!(module.state, "nothing");
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("term");
+    let lock = std::fs::read_to_string(w.dir.join("config/capabilities.json")).unwrap();
+    let lock = zeile_plugin_host::CapabilityLockfile::from_json(&lock).unwrap();
+    let entry = lock.get("term").unwrap();
+    assert!(
+        entry.externs.is_empty(),
+        "it is not allowed more: {entry:?}"
+    );
+    assert!(entry.knows().reaches("editor.terminal_snapshot_json"));
+}
+
+/// A module that edits text and then one that does not, by a client that comes back with
+/// `now` as its scope.
+fn narrowed(test: &str, second: &str) -> (Window, LiveClient) {
+    let mut w = Window::open(test);
+    let mut agent = w.granted("Agent", LiveScope::Edit);
+    let edits = acting(
+        "editor.propose_edit, editor.buffer_id",
+        "let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")",
+    );
+    w.module(&mut agent, put("mark", &edits, None, LivePlace::Right));
+    if !second.is_empty() {
+        w.module(&mut agent, change("mark", second, 1));
+    }
+    drop(agent);
+    w.until("the goodbye", |w| w.ui().clients.is_empty());
+    let agent = w.granted("Agent", LiveScope::Interface);
+    (w, agent)
+}
+
+#[test]
+fn undo_does_not_bring_back_what_the_session_may_no_longer_do() {
+    let (mut w, mut agent) = narrowed("live-narrow-undo", &tally("Plain", 1));
+    let undo = LiveRequest::Undo {
+        name: Some("mark".into()),
+    };
+    let e = w.refused(&mut agent, undo);
+    assert_eq!(e.code, LiveErrorCode::Denied);
+    w.undo();
+    assert_eq!(w.title("live_mark").as_deref(), Some("Plain"));
+}
+
+/// Module `mark` stopped, and only the person's yes to editing starts it again.
+fn asks_to_edit(w: &mut Window) {
+    let module = w.c.plugins.plugin("live_mark").unwrap();
+    assert!(!module.is_runnable(), "{:?}", module.capabilities);
+    assert!(!w.docked("live_mark"));
+    w.until("the question", |w| w.c.capability_prompt().is_some());
+    let request = w.c.plugins.pending_approval("live_mark").unwrap();
+    assert!(request.added.reaches("editor.propose_edit"), "{request:?}");
+}
+
+#[test]
+fn a_failing_version_does_not_bring_back_what_the_session_may_no_longer_do() {
+    let failing = tally("Plain", 1).replace(
+        "detail: read(state).count.to_string()",
+        "detail: (1 / (1 - read(state).count)).to_string()",
+    );
+    let (mut w, _agent) = narrowed("live-narrow-fails", &failing);
+    w.click("live_mark", "add");
+    w.until("the rollback", |w| !w.c.toasts().is_empty());
+    asks_to_edit(&mut w);
+}
+
+#[test]
+fn a_running_version_stops_when_its_session_may_do_less() {
+    let (mut w, mut agent) = narrowed("live-narrow-runs", "");
+    let text = w.text();
+    w.click("live_mark", "go");
+    assert_eq!(w.text(), text);
+    asks_to_edit(&mut w);
+    assert_eq!(w.ui().changes[0].state, LiveChangeState::Waiting);
+    // A pause and its end do not start it either.
+    w.press(LiveCmd::Pause);
+    w.press(LiveCmd::Resume);
+    w.press(LiveCmd::Review {
+        module: "live_mark".into(),
+    });
+    asks_to_edit(&mut w);
+    w.say_yes();
+    w.until("the panel", |w| w.docked("live_mark"));
+    w.frame();
+    assert_eq!(w.ui().changes[0].state, LiveChangeState::Applied);
+    w.click("live_mark", "go");
+    assert_ne!(w.text(), text);
+    assert_eq!(w.status(&mut agent).modules[0].health, LiveHealth::Running);
+}
+
+#[test]
+fn a_no_to_a_version_that_stopped_goes_back_to_one_that_may_run() {
+    for first in [false, true] {
+        let mut w = Window::open("live-narrow-no");
+        let mut agent = w.granted("Agent", LiveScope::Edit);
+        let edits = acting(
+            "editor.propose_edit, editor.buffer_id",
+            "let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")",
+        );
+        let plain = tally("Plain", 1);
+        let base = if first {
+            None
+        } else {
+            w.module(&mut agent, put("mark", &plain, None, LivePlace::Right));
+            Some(1)
+        };
+        w.module(&mut agent, put("mark", &edits, base, LivePlace::Right));
+        drop(agent);
+        w.until("the goodbye", |w| w.ui().clients.is_empty());
+        let mut agent = w.granted("Agent", LiveScope::Interface);
+        asks_to_edit(&mut w);
+        w.say_no();
+        w.frame();
+        if first {
+            assert!(w.c.plugins.plugin("live_mark").is_none() && w.ui().changes.is_empty());
+        } else {
+            assert!(w.docked("live_mark"));
+            assert_eq!(w.title("live_mark").as_deref(), Some("Plain"));
+            assert_eq!(w.ui().changes.len(), 1);
+            let base = w.status(&mut agent).modules[0].generation;
+            let e = w.refused(&mut agent, change("mark", &edits, base));
+            assert_eq!(e.code, LiveErrorCode::Denied);
+        }
+    }
+}
+
+#[test]
+fn a_waiting_change_asks_for_what_its_session_may_no_longer_do() {
+    let mut w = Window::open("live-narrow-waits");
+    let mut agent = w.granted("Agent", LiveScope::Edit);
+    let both = acting(
+        "editor.propose_edit, editor.buffer_id, editor.git_commit",
+        "let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")\n let _ = editor.git_commit(\"x\")",
+    );
+    w.module(&mut agent, put("mark", &both, None, LivePlace::Right));
+    w.until("the question", |w| w.c.capability_prompt().is_some());
+    let asked = w.c.plugins.pending_approval("live_mark").unwrap();
+    assert!(!asked.added.reaches("editor.propose_edit"));
+    drop(agent);
+    w.until("the goodbye", |w| w.ui().clients.is_empty());
+    let _agent = w.granted("Agent", LiveScope::Interface);
+    let asked = w.c.plugins.pending_approval("live_mark").unwrap();
+    assert!(asked.added.reaches("editor.propose_edit"), "{asked:?}");
+    // The old question goes, because a yes to it would not cover that.
+    w.until("the new question", |w| {
+        let asks = w.c.prompt.as_ref().map(|p| &p.request.added);
+        asks.is_some_and(|added| added.reaches("editor.propose_edit"))
+    });
+    w.say_yes();
+    w.until("the panel", |w| w.docked("live_mark"));
+}
+
+#[test]
+fn a_thread_that_may_only_change_the_window_stops_editing_text() {
+    let mut w = Window::open("live-narrow-thread");
+    let link = w.c.live_link("t1", LiveScope::Edit).unwrap();
+    let mut agent = w.client();
+    w.call(&mut agent, hello("Agent", Some(link.token.clone())))
+        .unwrap();
+    let edits = acting(
+        "editor.propose_edit, editor.buffer_id",
+        "let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")",
+    );
+    w.module(&mut agent, put("mark", &edits, None, LivePlace::Right));
+    w.c.live_link("t1", LiveScope::Interface).unwrap();
+    w.frame();
+    asks_to_edit(&mut w);
+    // The other way round nobody has to answer again.
+    w.c.live_link("t1", LiveScope::Edit).unwrap();
+    w.frame();
+    assert!(w.docked("live_mark"));
+}
+
+#[test]
+fn a_waiting_change_does_not_take_over_a_file_edited_since() {
+    let (mut w, mut agent) = kept("live-kept-waited", "tally", &tally("Kept", 1));
+    let reads = acting(
+        "editor.terminal_snapshot_json",
+        "let _ = editor.terminal_snapshot_json()",
+    );
+    w.change_kept(&mut agent, "tally", &reads);
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    let mine = tally("Mine", 1);
+    std::fs::write(w.file("tally"), &mine).unwrap();
+    w.c.reload_plugins();
+    w.until("the reload", |w| {
+        w.title("tally").as_deref() == Some("Mine")
+    });
+    w.say_yes();
+    w.until("the answer", |w| !w.c.toasts().is_empty());
+    assert!(w.docked("tally") && !w.docked("live_tally"));
+    // Nor does the next version that needs nobody's yes.
+    let status = w.status(&mut agent);
+    let base = status.modules[0].generation;
+    let e = w.refused(&mut agent, change("tally", &tally("Next", 1), base));
+    assert!(e.message.contains("Change the file itself"), "{e:?}");
+    assert!(w.docked("tally") && w.on_disk("tally") == mine);
+}
+
+/// Starts `count` timers on one press and says how many ticked.
+fn clocks(count: u32) -> String {
+    let start: String = (0..count)
+        .map(|n| format!("let _ = editor.request_work(editor.timer(\"clock{n}\", 60000, 60))\n"))
+        .collect();
+    acting("editor.request_work", &start)
+}
+
+#[test]
+fn a_full_set_of_timers_goes_on_under_a_change_and_after_it() {
+    let (mut w, mut agent) = kept("live-kept-timers", "four", &clocks(4));
+    w.module(&mut agent, put("others", &clocks(4), None, LivePlace::Left));
+    w.click("four", "go");
+    w.click("live_others", "go");
+    let timers = |w: &Window, name: &str| w.c.running_timers(name);
+    assert_eq!((timers(&w, "four"), timers(&w, "live_others")), (4, 4));
+    let next = clocks(4).replace("\"Go\"", "\"Start\"");
+    let change = |w: &mut Window, agent: &mut LiveClient| {
+        w.change_kept(agent, "four", &next);
+        assert_eq!((timers(w, "live_four"), timers(w, "four")), (4, 0));
+    };
+    let back = |w: &Window| {
+        assert_eq!((timers(w, "live_four"), timers(w, "four")), (0, 4));
+        assert_eq!(timers(w, "live_others"), 4);
+    };
+    change(&mut w, &mut agent);
+    w.undo();
+    back(&w);
+    change(&mut w, &mut agent);
+    let gone = LiveRequest::Remove {
+        name: "four".into(),
+    };
+    w.call(&mut agent, gone).unwrap();
+    back(&w);
+    change(&mut w, &mut agent);
+    w.press(LiveCmd::Pause);
+    assert_eq!((timers(&w, "live_four"), timers(&w, "four")), (0, 4));
+    w.click("four", "go");
+    w.press(LiveCmd::Resume);
+    assert_eq!((timers(&w, "live_four"), timers(&w, "four")), (4, 0));
+    assert_eq!(timers(&w, "live_others"), 4);
+    w.press(LiveCmd::End { session: None });
+    assert_eq!(timers(&w, "four"), 4);
+}
+
+#[test]
+fn the_clock_goes_on_when_the_file_of_a_plugin_changes() {
+    let (mut w, mut agent) = kept("live-kept-clock-file", "clock", CLOCK);
+    let ticks = |w: &Window| w.state("clock").parse::<u32>().unwrap();
+    let goes_on = |w: &mut Window| {
+        let now = ticks(w);
+        w.until("a tick", |w| ticks(w) > now);
+    };
+    let button = |label: &str| CLOCK.replace("\"Go\"", &format!("{label:?}"));
+    let edit = |w: &mut Window, text: &str| {
+        std::fs::write(w.file("clock"), text).unwrap();
+        let before = w.c.plugins.plugin("clock").unwrap().generation;
+        w.c.reload_plugins();
+        w.until("the reload", |w| {
+            let p = w.c.plugins.plugin("clock").unwrap();
+            p.generation > before || p.has_pending_reload()
+        });
+    };
+    w.click("clock", "go");
+    goes_on(&mut w);
+    // One that rests under a live change wakes with the edit.
+    w.change_kept(&mut agent, "clock", &button("Live"));
+    assert!(w.c.plugins.rests("clock"));
+    edit(&mut w, &button("Start"));
+    assert!(!w.c.plugins.rests("clock"));
+    goes_on(&mut w);
+    edit(&mut w, &button("Begin"));
+    goes_on(&mut w);
+
+    // An update that asks for more: the old version ticks until the yes, the new one after.
+    let more = button("Again")
+        .replace(
+            "uses [editor.request_work]",
+            "uses [editor.git_commit, editor.request_work]",
+        )
+        .replace(
+            "            state\n",
+            "            let _ = if false { editor.git_commit(\"x\") } else { false }\n            state\n",
+        );
+    edit(&mut w, &more);
+    assert!(w.c.plugins.plugin("clock").unwrap().has_pending_reload());
+    goes_on(&mut w);
+    w.rest();
+    w.c.decide_capabilities("clock", true);
+    w.until("the update", |w| {
+        !w.c.plugins.plugin("clock").unwrap().has_pending_reload()
+    });
+    goes_on(&mut w);
+
+    // One that never asks for a timer is not told about any.
+    let deaf = button("Quiet")
+        .replace(" uses [editor.request_work]", "")
+        .replace(
+            "            let _ = editor.request_work(editor.timer(\"clock\", 100, 3000))\n",
+            "",
+        );
+    edit(&mut w, &deaf);
+    assert!(!w.c.plugins.plugin("clock").unwrap().has_pending_reload());
+    assert_eq!(w.c.running_timers("clock"), 0);
 }

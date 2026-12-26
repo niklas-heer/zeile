@@ -143,8 +143,8 @@ pub struct UiState {
     parsed_org: RefCell<HashMap<BufferId, (Revision, Rc<ParsedOrg>)>>,
     /// Width of each pane's row surface in the last frame.
     pane_widths: RefCell<HashMap<PaneId, f32>>,
-    /// Horizontal scroll of monospace rows, per pane.
-    hscroll: RefCell<HashMap<PaneId, f32>>,
+    /// Horizontal scroll of monospace rows, and the pane width it was made for, per pane.
+    hscroll: RefCell<HashMap<PaneId, (f32, f32)>>,
     theme: Cell<Option<(ThemePalette, Theme)>>,
     /// Source lines of the rows built since the last poll, per pane.
     visible: RefCell<HashMap<PaneId, (usize, usize)>>,
@@ -617,7 +617,7 @@ impl UiState {
 
     /// Horizontal scroll of a pane's monospace rows.
     pub(crate) fn hscroll(&self, pane: PaneId) -> f32 {
-        self.hscroll.borrow().get(&pane).copied().unwrap_or(0.0)
+        self.hscroll.borrow().get(&pane).map_or(0.0, |at| at.0)
     }
 
     /// Scrolls a monospace pane horizontally just far enough to keep its caret visible.
@@ -648,14 +648,16 @@ impl UiState {
         let view_w = (width - self.code_text_x() - 8.0).max(char_w * 4.0);
         let margin = (HSCROLL_MARGIN_COLS * char_w).min(view_w / 3.0);
         let caret_x = col as f32 * char_w;
-        let mut sx = self.hscroll(pane);
+        // A pane that got wider shows as much of the line's start as the caret allows.
+        let made = self.hscroll.borrow().get(&pane).copied();
+        let mut sx = made.filter(|at| width <= at.1).map_or(0.0, |at| at.0);
         if caret_x < sx + margin {
             sx = (caret_x - margin).max(0.0);
         } else if caret_x + char_w > sx + view_w - margin {
             sx = caret_x + char_w - view_w + margin;
         }
         let sx = (sx / char_w).round() * char_w;
-        self.hscroll.borrow_mut().insert(pane, sx.max(0.0));
+        self.hscroll.borrow_mut().insert(pane, (sx.max(0.0), width));
     }
 
     fn refresh(&self, pane: PaneId) {

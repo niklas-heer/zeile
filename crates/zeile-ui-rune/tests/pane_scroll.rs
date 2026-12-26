@@ -489,3 +489,26 @@ fn the_caret_stays_on_its_letter_in_a_line_scrolled_sideways() {
         "{caret:?} {words:?}"
     );
 }
+
+#[test]
+fn a_line_scrolled_sideways_comes_back_when_its_pane_gets_room() {
+    let text = "word ".repeat(12);
+    let mut rt = runtime(document(&text, "long.rs", ProjectionKind::RawSource, 0));
+    let start = rect(&rt, "row-txt-1-0").expect("its text")[0];
+    let ws = rt
+        .state
+        .host_as_mut::<ScrollHost>()
+        .unwrap()
+        .inner
+        .workspace_mut();
+    keys(ws, "gl");
+    settle(&mut rt);
+    // As narrow as a docked panel leaves it just before the panel folds.
+    rt.set_viewport((420.0, SIZE.1), 1.0);
+    settle(&mut rt);
+    let narrow = rect(&rt, "row-txt-1-0").unwrap()[0];
+    assert!(narrow < start, "scrolled to the caret: {narrow} < {start}");
+    rt.set_viewport(SIZE, 1.0);
+    settle(&mut rt);
+    assert_eq!(rect(&rt, "row-txt-1-0").unwrap()[0], start);
+}

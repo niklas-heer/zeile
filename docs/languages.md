@@ -92,6 +92,8 @@ If a check fails, the status line shows `LSP failed:` with the reason, and Zeile
 
 The server runs in the workspace root, the same as a default server. Plain text has no server.
 
+The Morrow server does not know Zeile's `editor` module. When it reports that this import is missing, Zeile hides what the server says about that file, because most of it would be wrong. When you save an installed plugin, Zeile checks it itself and shows mistakes in the status line.
+
 ## Safety rules for the file
 
 Zeile ignores the whole file when it is writable by group or others, or larger than 64 KiB. It reports this in the status line.

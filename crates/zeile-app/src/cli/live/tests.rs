@@ -1118,6 +1118,33 @@ fn text_from_the_editor_cannot_control_the_terminal() {
     assert!(text.contains("would also\n  open src/a.rs"), "{text}");
 }
 
+#[test]
+fn a_test_press_says_first_that_nothing_happened() {
+    let warned = |message: &str| LiveDiagnostic {
+        severity: "warning".into(),
+        message: message.into(),
+        ..LiveDiagnostic::default()
+    };
+    let mut module = LiveModule {
+        name: "live_clock".into(),
+        view: "text \"paused\"".into(),
+        state: "paused".into(),
+        diagnostics: vec![warned("Test only. Nothing changed."), warned("Other.")],
+        effects: vec!["run timers".into()],
+        ..LiveModule::default()
+    };
+    let shown =
+        |m: &LiveModule| answer_text(&LiveAnswer::Module(Box::new(m.clone())), Paint(false));
+    let text = shown(&module);
+    assert!(text.starts_with("Test only. Nothing changed.\n"), "{text}");
+    assert_eq!(text.matches("Test only").count(), 1, "{text}");
+    assert!(text.contains("warning: Other."), "{text}");
+    assert!(text.contains("view after a real press\n"), "{text}");
+    assert!(text.contains("state after a real press\n"), "{text}");
+    module.effects.clear();
+    assert!(shown(&module).starts_with("live_clock"));
+}
+
 /// Runs an editor for as many seconds as `ZEILE_FAKE_EDITOR` says and prints what clients
 /// ask for. Not a check: it is here to try real agents without a window.
 #[test]

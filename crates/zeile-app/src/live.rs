@@ -19,6 +19,7 @@ pub(crate) mod guide;
 mod keep;
 mod picture;
 mod prompt;
+mod saved;
 mod scene;
 mod session;
 mod style;
@@ -153,7 +154,7 @@ pub(crate) struct LiveState {
     waits: Vec<LayoutWait>,
     last_id: u64,
     /// What live modules saved. Never on disk.
-    storage: BTreeMap<String, Arc<Entries>>,
+    pub(crate) saved: BTreeMap<String, saved::Saved>,
     /// Live modules in the order they took their place, the latest last.
     placed: Vec<String>,
     /// A live module shown in the sidebar for the panel it replaces, and that panel.
@@ -164,18 +165,41 @@ pub(crate) struct LiveState {
     keeping: BTreeMap<String, keep::Keeping>,
     /// Modules the person edits in a tab.
     tabs: BTreeMap<BufferId, edit::Tab>,
+    /// Questions that opened on their own already and still wait.
+    opened: Vec<Question>,
     /// When the person last said no to a change.
     denied_at: Option<Instant>,
     /// What came of the last permission, until its agent has looked again.
     answered: Option<prompt::Answered>,
+    /// When the agent of a thread last changed something, by [`Controller::live_mark`]. Its
+    /// session may be gone when the card needs this.
+    touched: BTreeMap<String, u64>,
     /// Wishes that reached no agent, for the field to give them back.
     refused_asks: u64,
     news: Option<News>,
 }
 
+/// One version of a module that waits for the person's permission.
+struct Question {
+    module: String,
+    source_hash: String,
+    /// The same source asks for more once its session may do less.
+    asks: BTreeSet<String>,
+}
+
+impl Question {
+    fn is(&self, request: &ApprovalRequest) -> bool {
+        self.module == request.name
+            && self.source_hash == request.source_hash
+            && self.asks == request.added_capabilities
+    }
+}
+
 /// What an agent said when it was done.
 struct News {
     view: LiveNews,
+    /// The changes it is about.
+    about: Vec<u64>,
     since: Instant,
     /// When the person typed again, and so may have seen it.
     met: Option<Instant>,
@@ -232,10 +256,28 @@ impl LiveState {
         self.dirty = true;
     }
 
+    /// `session` changed something, or took it away.
+    fn touch(&mut self, session: &str) {
+        let now = self.id();
+        if let Some(thread) = self.sessions.thread(session) {
+            self.touched.insert(thread.to_owned(), now);
+        }
+    }
+
     fn record(&mut self, change: Change) {
+        if !change.yours {
+            self.touch(&change.session);
+        }
         self.changes.push(change);
-        let extra = self.changes.len().saturating_sub(MAX_CHANGES);
-        self.changes.drain(..extra);
+        while self.changes.len() > MAX_CHANGES {
+            // What still waits for the person is needed for their answer.
+            let waits = |c: &Change| {
+                let newest = self.changes.iter().rfind(|other| other.module == c.module);
+                c.state == LiveChangeState::Waiting && newest.is_some_and(|n| n.id == c.id)
+            };
+            let oldest = self.changes.iter().position(|c| !waits(c));
+            self.changes.remove(oldest.unwrap_or_default());
+        }
         self.dirty = true;
     }
 
@@ -244,12 +286,10 @@ impl LiveState {
         self.tabs.clear();
     }
 
-    pub(crate) fn storage(&self, module: &str) -> Arc<Entries> {
-        self.storage.get(module).cloned().unwrap_or_default()
-    }
-
-    pub(crate) fn set_storage(&mut self, module: &str, entries: Entries) {
-        self.storage.insert(module.to_owned(), Arc::new(entries));
+    /// What live module `module` has saved in the project at `root`.
+    pub(crate) fn storage(&self, module: &str, root: &Path) -> Arc<Entries> {
+        let saved = self.saved.get(module);
+        saved.map(|s| s.entries(root)).unwrap_or_default()
     }
 }
 
@@ -466,23 +506,30 @@ impl Controller {
 
     /// Shows what the agent of `thread` said, with the modules it changed after `mark`.
     pub(crate) fn show_live_news(&mut self, thread: &str, mark: u64, mut view: LiveNews) {
+        let touched = self.live.touched.remove(thread).is_some_and(|at| at > mark);
         let session = self.live.sessions.of_thread(thread).map(|s| s.id.clone());
         let changes = self.live.changes.iter().rev();
         let made = |c: &&Change| c.id > mark && !c.yours && session.as_ref() == Some(&c.session);
+        let mut about = Vec::new();
+        let mut failed = true;
         for c in changes.filter(made) {
+            about.push(c.id);
+            failed &= matches!(c.state, LiveChangeState::RolledBack(_));
             if !c.module.is_empty() && !view.modules.contains(&c.module) {
                 view.modules.push(c.module.clone());
             }
         }
+        view.unchanged = !touched || failed && !about.is_empty();
         if let Some(answered) = self.live.answered.take()
             && session.as_ref() == Some(&answered.session)
         {
-            answered.replace(&mut view);
+            answered.tell(&mut view);
         }
         view.id = self.live.id();
         thread.clone_into(&mut view.thread);
         self.live.news = Some(News {
             view,
+            about,
             since: Instant::now(),
             met: None,
         });
@@ -500,6 +547,24 @@ impl Controller {
         }
     }
 
+    /// Change `id` was taken back, so what its agent said about it is no longer true.
+    fn drop_news_of(&mut self, id: u64) {
+        let news = self.live.news.as_ref();
+        if news.is_some_and(|n| n.about.contains(&id)) {
+            self.drop_news();
+        }
+    }
+
+    /// Module `name` is gone, and with it every change of it.
+    fn forget_changes(&mut self, name: &str) {
+        let changes = std::mem::take(&mut self.live.changes).into_iter();
+        let (gone, left): (Vec<_>, _) = changes.partition(|c| c.module == name);
+        self.live.changes = left;
+        for change in gone {
+            self.drop_news_of(change.id);
+        }
+    }
+
     /// When [`Self::poll_live`] has something to do without anybody calling.
     pub(crate) fn next_live_tick(&self) -> Option<Instant> {
         self.live.ui.as_ref()?;
@@ -511,9 +576,9 @@ impl Controller {
             .filter_map(|p| self.view_retry_at(&p.name));
         let quiet = self.studio.last_input.map(|at| at + PROMPT_QUIET);
         let denied = self.live.denied_at.map(|at| at + session::DENIED_FOR);
-        let prompt = (self.prompt.is_none() && self.live_prompt_waits())
-            .then(|| quiet.max(denied))
-            .flatten();
+        // One that cannot open yet has no time either: what it waits for wakes the window.
+        let opens = self.live_question_opens();
+        let prompt = opens.then(|| quiet.max(denied)).flatten();
         let ready = self
             .prompt
             .as_ref()
@@ -728,11 +793,17 @@ impl Controller {
                         module.effects = press.effects;
                         if let Some((view, state)) = press.taken_back {
                             (module.view, module.state) = (view, state);
-                            module.diagnostics.push(warning(
-                                "This answer shows what a real press leads to. A test does not \
-                                 do what `effects` lists, so the module is back to how it was \
-                                 before the press.",
-                            ));
+                            let timer = if self.has_timer(&module.name) {
+                                "; its timer still runs"
+                            } else {
+                                ""
+                            };
+                            let told = format!(
+                                "Test only. The {} in the window did not change{timer}. The \
+                                 answer shows what a press by the person would lead to.",
+                                prompt::thing(&module.name, &module.place)
+                            );
+                            module.diagnostics.insert(0, warning(told));
                         }
                         Ok(LiveAnswer::Module(module))
                     })
@@ -745,7 +816,8 @@ impl Controller {
                 let own = self.own_module(&session, &name);
                 own.and_then(|name| self.plugins.remove_live(Some(&session), &name))
                     .map(|name| {
-                        self.live.changes.retain(|c| c.module != name);
+                        self.forget_changes(&name);
+                        self.live.touch(&session);
                         self.live_module_gone(&name);
                         self.arrange_live_modules();
                         self.live
@@ -869,10 +941,14 @@ impl Controller {
 
     /// Lets kept plugins rest or go on, as live modules come and go in their place.
     fn settle_kept(&mut self) {
+        self.park_timers();
         for (name, rests) in self.plugins.settle_kept() {
             self.view_gates.remove(&name);
             if rests {
                 self.rest_timers(&name);
+                if let Some(live) = live_plugin_name(&name) {
+                    self.see_kept(&live);
+                }
                 self.expire_input_filter();
                 self.drop_stale_layer();
                 if let Some(id) = self.plugin_buffer(&name) {
@@ -890,6 +966,45 @@ impl Controller {
                     self.closed_panels.remove(&name);
                 }
                 self.refresh_plugin_now(&name);
+            }
+        }
+        self.unpark_timers();
+    }
+
+    /// Follows what session `id` may do from now on. A module that may no longer do what its
+    /// code reaches stops until the person answers.
+    pub(super) fn live_scope_changed(&mut self, id: &str) {
+        let scope = self.live.sessions.scope(id);
+        let changed = self.plugins.set_live_scope(id, scope);
+        if changed.is_empty() {
+            return;
+        }
+        self.expire_input_filter();
+        self.drop_stale_layer();
+        self.arrange_live_modules();
+        for name in changed {
+            self.view_gates.remove(&name);
+            if self.plugins.plugin(&name).is_some_and(|p| p.is_runnable()) {
+                self.refresh_plugin_now(&name);
+            } else if let Some(id) = self.plugin_buffer(&name) {
+                self.ws.update_generated(id, Vec::new());
+            }
+        }
+        self.bump();
+    }
+
+    /// Marks changes in the timeline that stopped and ask the person again, and those that
+    /// go on.
+    fn mark_held_changes(&mut self) {
+        for change in &mut self.live.changes {
+            let module = self.plugins.plugin(&change.module);
+            let Some(module) = module.filter(|p| p.generation == change.generation) else {
+                continue;
+            };
+            if module.is_held() {
+                change.state = LiveChangeState::Waiting;
+            } else if module.is_runnable() && change.state == LiveChangeState::Waiting {
+                change.state = LiveChangeState::Applied;
             }
         }
     }
@@ -1170,6 +1285,7 @@ impl Controller {
     /// panel, so a module that replaces an open panel is swapped in here and out again later.
     fn arrange_live_modules(&mut self) {
         self.settle_kept();
+        self.mark_held_changes();
         if let Some((live, original)) = self.live.stands_in.clone() {
             let still = self
                 .stand_in_for(&original)
@@ -1230,7 +1346,7 @@ impl Controller {
     fn live_module_gone(&mut self, name: &str) {
         self.forget_activity(name);
         self.closed_panels.remove(name);
-        self.live.storage.remove(name);
+        self.live.saved.remove(name);
         self.extensions.earlier_timers.remove(name);
         self.live.placed.retain(|n| n != name);
         if self.live.paused_panel.as_deref() == Some(name) {
@@ -1292,11 +1408,13 @@ impl Controller {
             } = rollback;
             let mut client = String::new();
             let mut session = String::new();
+            let mut taken_back = None;
             for change in self.live.changes.iter_mut().filter(|c| c.module == name) {
                 if change.generation == failed {
                     change.state = LiveChangeState::RolledBack(reason.clone());
                     client.clone_from(&change.client);
                     session.clone_from(&change.session);
+                    taken_back = Some(change.id);
                 } else if Some(change.generation) == restored {
                     change.generation = generation;
                 }
@@ -1308,7 +1426,11 @@ impl Controller {
             } else {
                 "Could not start"
             };
+            let asks = self.plugins.plugin(&name).is_some_and(|p| p.is_held());
             let detail = match (started, restored) {
+                (true, Some(_)) if asks => {
+                    "The change kept failing. The one before needs your permission to go on."
+                }
                 (_, None) if self.plugins.kept_behind(&name).is_some() => {
                     "The change failed, so the version you kept runs again."
                 }
@@ -1324,6 +1446,8 @@ impl Controller {
                     text: format!("Could not start {}. {detail}", bare(&name)),
                     failed: true,
                 });
+            } else if let Some(id) = taken_back {
+                self.drop_news_of(id);
             }
             self.forget_activity(&name);
             if let Some(from) = restored {
@@ -1361,6 +1485,7 @@ impl Controller {
         };
         let module = self.live.changes[i].module.clone();
         self.undo_change(i, Some(session))?;
+        self.live.touch(session);
         self.live.sessions.acted(session, "undid a change".into());
         if module.is_empty() {
             return Ok(self.live_status(session));
@@ -1381,8 +1506,9 @@ impl Controller {
     /// Takes back change `i`, the latest of its module.
     fn undo_change(&mut self, i: usize, session: Option<&str>) -> Result<(), LiveError> {
         let change = &self.live.changes[i];
-        let (name, client) = (change.module.clone(), change.client.clone());
+        let (id, name, client) = (change.id, change.module.clone(), change.client.clone());
         if name.is_empty() {
+            self.drop_news_of(id);
             let change = self.live.changes.remove(i);
             if let Some(session) = self.live.sessions.get_mut(&change.session)
                 && session.activity == CHANGED_LOOK
@@ -1400,6 +1526,7 @@ impl Controller {
         let before = self.place_of(&name);
         let undone = self.plugins.undo_live(session, Some(&name))?;
         self.live.changes.remove(i);
+        self.drop_news_of(id);
         self.forget_activity(&name);
         self.retire_prompt_of(&name);
         match undone {
@@ -1424,7 +1551,7 @@ impl Controller {
                 self.live.pulse(LivePulseTarget::Module(name), client);
             }
             LiveUndo::Removed { .. } => {
-                self.live.changes.retain(|c| c.module != name);
+                self.forget_changes(&name);
                 self.live_module_gone(&name);
             }
         }
@@ -1444,7 +1571,7 @@ impl Controller {
             .plugin(name)
             .is_some_and(|p| p.live().is_some() && p.module.is_none() && !p.has_pending_reload());
         if down && self.plugins.remove_live(None, name).is_ok() {
-            self.live.changes.retain(|c| c.module != name);
+            self.forget_changes(name);
             self.live_module_gone(name);
             self.arrange_live_modules();
             self.sweep_sessions();
@@ -1569,6 +1696,10 @@ impl Controller {
         match cmd {
             LiveCmd::Ask(text) => self.wish_of_field(None, &text),
             LiveCmd::Answer { thread, text } => self.wish_of_field(Some(&thread), &text),
+            LiveCmd::AskOf { provider } => {
+                self.choose_live_agent(&provider);
+                self.live.changed();
+            }
             LiveCmd::FindAgents => self.find_agents(),
             LiveCmd::Stop { session } => {
                 let thread = self.live.sessions.thread(&session).map(str::to_owned);
@@ -1588,7 +1719,8 @@ impl Controller {
             LiveCmd::Undo { to } => self.undo_live_changes(to),
             LiveCmd::Pause => self.pause_live(),
             LiveCmd::Resume => self.resume_live(),
-            LiveCmd::Review => self.review_permission(),
+            LiveCmd::Review { module } => self.review_permission(&module),
+            LiveCmd::EnterPrompt => self.enter_prompt(),
             LiveCmd::PutAside => self.put_prompt_aside(),
             LiveCmd::Keep { module } => self.keep_live(module.as_deref()),
             LiveCmd::End { session } => {
@@ -1667,30 +1799,50 @@ impl Controller {
         } else {
             self.live.sessions.client(&live.session)
         };
-        Some(LivePermission { client })
+        Some(LivePermission {
+            module: request.name,
+            client,
+        })
+    }
+
+    /// What waits for the person's permission in live modules.
+    fn live_requests(&self) -> impl Iterator<Item = ApprovalRequest> {
+        let waiting = self.plugins.pending_approvals().into_iter();
+        waiting.filter(|r| self.is_live(&r.name) && !self.live.work.approving(&r.name))
     }
 
     /// What the next prompt about a live change asks for.
     fn next_live_request(&self) -> Option<ApprovalRequest> {
-        let mut waiting = self.plugins.pending_approvals().into_iter();
-        waiting.find(|r| self.is_live(&r.name) && !self.live.work.approving(&r.name))
+        self.live_requests().next()
     }
 
-    /// The person wants to see the question now.
-    fn review_permission(&mut self) {
+    /// The person wants to see the question about `module` now.
+    fn review_permission(&mut self, module: &str) {
+        let request = self.live_requests().find(|r| r.name == module);
         if self.live.paused {
             let how = "Live changes are paused. Resume them to answer.";
             self.status(Severity::Info, how);
         } else if self.prompt.is_none()
-            && self.live_prompt_waits()
-            && let Some(request) = self.next_live_request()
+            && let Some(request) = request
         {
-            self.open_prompt(request);
+            self.open_prompt(request, true);
         }
     }
 
-    /// The person typed on, so the question goes back to waiting.
-    fn put_prompt_aside(&mut self) {
+    /// The person goes to the open question: Deny is chosen, and nothing counts for a moment.
+    fn enter_prompt(&mut self) {
+        if let Some(state) = &mut self.prompt
+            && let Some(ask) = &mut state.ui.ask
+        {
+            (ask.entered, ask.on_yes, ask.ready) = (true, false, false);
+            state.opened_at = Instant::now();
+            state.moved_at = None;
+            self.bump();
+        }
+    }
+
+    /// The question goes back to waiting, without an answer.
+    pub(crate) fn put_prompt_aside(&mut self) {
         let asks = self.prompt.as_ref().and_then(|p| p.ui.ask.as_ref());
         if asks.is_some_and(|ask| ask.can_wait) {
             self.prompt = None;
@@ -1700,22 +1852,40 @@ impl Controller {
     }
 
     fn live_prompt_waits(&self) -> bool {
-        !self.live.paused
-            && self.live.changes.iter().any(|c| {
-                c.state == LiveChangeState::Waiting
-                    && self.plugins.pending_approval(&c.module).is_some()
-            })
+        !self.live.paused && self.next_live_request().is_some()
     }
 
     /// Whether the prompt for `plugin` may open now. Files the person changed themselves
     /// ask at once; an agent's change waits until nobody is typing.
-    pub(crate) fn may_prompt_for(&self, plugin: &str) -> bool {
-        if self.live.work.approving(plugin) {
+    pub(crate) fn may_prompt_for(&self, request: &ApprovalRequest) -> bool {
+        if self.live.work.approving(&request.name) {
             // The person just said yes, and it is starting.
             return false;
         }
-        !self.is_live(plugin)
-            || (!self.live.paused && self.typing_paused() && !self.live_denied_lately())
+        !self.is_live(&request.name)
+            || (!self.live.paused
+                && !self.live.opened.iter().any(|q| q.is(request))
+                && self.typing_paused()
+                && !self.live_denied_lately())
+    }
+
+    /// A question about a live change opens on its own. It does so once: whoever has seen it
+    /// and went on has it in the bar.
+    pub(crate) fn note_live_question(&mut self, request: &ApprovalRequest) {
+        self.live.opened.push(Question {
+            module: request.name.clone(),
+            source_hash: request.source_hash.clone(),
+            asks: request.added_capabilities.clone(),
+        });
+    }
+
+    /// Whether a question waits for a pause in typing to open on its own.
+    fn live_question_opens(&self) -> bool {
+        let opened = |r: &ApprovalRequest| self.live.opened.iter().any(|q| q.is(r));
+        self.prompt.is_none()
+            && !self.live.paused
+            && !self.live.questions_held
+            && self.live_requests().any(|r| !opened(&r))
     }
 
     /// An agent told no could send the same thing in other words. It waits before the
@@ -1748,16 +1918,21 @@ impl Controller {
             && self
                 .plugins
                 .pending_approval(&state.ui.plugin)
-                .is_none_or(|r| r.source_hash != state.request.source_hash)
+                .is_none_or(|r| {
+                    let shown = &state.request;
+                    r.source_hash != shown.source_hash
+                        || !r.added_capabilities.is_subset(&shown.added_capabilities)
+                })
         {
             self.prompt = None;
             self.bump();
         }
-        if self.prompt.is_none()
-            && self.live_prompt_waits()
-            && self.typing_paused()
-            && !self.live_denied_lately()
-        {
+        if !self.live.opened.is_empty() {
+            let waiting = self.plugins.pending_approvals();
+            let opened = &mut self.live.opened;
+            opened.retain(|q| waiting.iter().any(|r| q.is(r)));
+        }
+        if self.live_question_opens() && self.typing_paused() && !self.live_denied_lately() {
             self.next_prompt();
         }
         self.settle_prompt();
@@ -1775,6 +1950,9 @@ impl Controller {
     /// The person said no to what waited for `name`.
     pub(crate) fn live_denied(&mut self, name: &str) {
         self.live.denied_at = Some(Instant::now());
+        if self.plugins.plugin(name).is_some_and(|p| p.is_held()) {
+            self.take_back_held(name);
+        }
         self.live
             .changes
             .retain(|c| c.module != name || c.state != LiveChangeState::Waiting);
@@ -1782,6 +1960,18 @@ impl Controller {
             self.live_module_gone(name);
         }
         self.forget_activity(name);
+    }
+
+    /// The person said no to a version that ran before. The one before it goes on if it may.
+    fn take_back_held(&mut self, name: &str) {
+        let last = self.live.changes.iter().rposition(|c| c.module == name);
+        let undone = last.is_some_and(|i| self.undo_change(i, None).is_ok());
+        if !undone && self.plugins.remove_live(None, name).is_ok() {
+            self.live.changes.retain(|c| c.module != name);
+            self.live_module_gone(name);
+            self.arrange_live_modules();
+            self.sweep_sessions();
+        }
     }
 
     // ----- layout ----------------------------------------------------------------------
@@ -1999,6 +2189,7 @@ impl Controller {
             layout_request: old.layout_request.clone(),
             ask_to,
             ask_refusal,
+            ask_agents: self.live_ask_agents(),
             news: live.news.as_ref().map(|n| n.view.clone()),
             refused_asks: live.refused_asks,
         };

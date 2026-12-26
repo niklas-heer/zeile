@@ -404,6 +404,9 @@ impl Controller {
                         // A reply for an older revision is dropped whole: its report and
                         // its preview describe text the user has already changed.
                         if current == Some(key) {
+                            if !report.messages.iter().any(|m| m.error) {
+                                self.drop_live_complaint(key.0);
+                            }
                             self.show_authoring_report(report);
                             self.adopt_preview(key, preview);
                         }

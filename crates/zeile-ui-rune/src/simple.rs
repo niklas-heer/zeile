@@ -139,15 +139,32 @@ impl SimpleHost {
             LiveCmd::Grant { .. } | LiveCmd::Deny { .. } => live.grant = None,
             LiveCmd::Stop { session } => live.clients.retain(|c| c.session != *session),
             LiveCmd::DismissNews { .. } => live.news = None,
+            LiveCmd::EnterPrompt => {
+                if let Some(ask) = self.capability.as_mut().and_then(|p| p.ask.as_mut()) {
+                    ask.entered = true;
+                }
+            }
             LiveCmd::PutAside => {
-                self.capability = None;
-                live.permission = Some(crate::live::LivePermission::default());
+                if let Some(prompt) = self.capability.take() {
+                    live.permission = Some(crate::live::LivePermission {
+                        module: prompt.plugin,
+                        ..Default::default()
+                    });
+                }
+            }
+            LiveCmd::AskOf { provider } => {
+                for agent in &mut live.ask_agents {
+                    agent.next = agent.id == *provider;
+                }
+                let next = live.ask_agents.iter().find(|a| a.next);
+                live.ask_to = next.map(|a| a.name.clone());
+                live.ask_refusal = None;
             }
             LiveCmd::Ask(_)
             | LiveCmd::Answer { .. }
             | LiveCmd::Eval(_)
             | LiveCmd::FindAgents
-            | LiveCmd::Review
+            | LiveCmd::Review { .. }
             | LiveCmd::Edit { .. } => {}
         }
     }
@@ -900,7 +917,8 @@ impl EditorHost for SimpleHost {
 
     fn ime_commit(&mut self, text: &str) {
         self.ws.set_ime_preedit(None);
-        if self.ws.mode() == Mode::Insert && !text.is_empty() {
+        let free = self.capability.is_none();
+        if free && self.ws.mode() == Mode::Insert && !text.is_empty() {
             self.ws
                 .execute_command(CommandId::InsertText(text.to_owned()));
         }

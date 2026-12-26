@@ -31,7 +31,7 @@ Letters, digits and editor keys such as `j`, `dd` or `i` stay with the focused c
 never move the caret or change the buffer. Ctrl and Super chords still run the editor's global
 commands, such as the command palette.
 
-A focused text field keeps all typing. Escape or F6 leaves it.
+A focused text field keeps all typing. Escape or F6 leaves it. In the Ask field, Tab lists the agents that can get your request. The arrow keys choose one, and Enter takes it.
 
 ## Resizing the sidebar
 
@@ -55,6 +55,12 @@ While a capability approval or quit confirmation is open, focus leaves the sideb
 key goes to the prompt. F6 cannot move focus behind the prompt, so no plugin control can be
 pressed until you have answered it. The same holds while the command palette or another
 overlay is open.
+
+Questions of an agent are different: whether a client may connect, or a live module may do more.
+They open on their own, so they take no key at first. Any key goes where it went before, and the
+question waits in the live bar. Press F6 while the window is open to answer with the keyboard, or
+press F6 until you reach **Review** in the bar. Deny is chosen first. Tab and the arrow keys
+choose, Enter answers after half a second, and Escape leaves the question for later.
 
 ## More places to use the keyboard
 

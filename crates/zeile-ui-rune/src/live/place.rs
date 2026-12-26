@@ -77,11 +77,48 @@ pub(super) struct Placement {
     version: u64,
     /// The focused text field, which is edited instead of the document.
     field: RefCell<Option<String>>,
+    /// Where the question on screen sits. It must not move under a click.
+    question: Cell<Option<Side>>,
+}
+
+/// The part of the window a question takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Top,
+    Middle,
+    Bottom,
 }
 
 impl Placement {
     pub(super) fn now(&self) -> Place {
         self.place.get()
+    }
+
+    pub(super) fn forget_question(&self) {
+        self.question.set(None);
+    }
+}
+
+/// Puts the card in `scrim` where the edited line is not, if the window has the room.
+pub(super) fn clear_of_line(s: &UiState, cx: &Cx<UiState>, scrim: El) -> El {
+    /// Clear of the tabs above and the bar below.
+    const EDGE: f32 = 88.0;
+    const MIN_H: f32 = 600.0;
+    let side = s.live.place.question.get().unwrap_or_else(|| {
+        let h = cx.window_size().1;
+        let middle =
+            |[_, y, _, line_h]: [f32; 4], part: Option<f32>, _| y + line_h * part.unwrap_or(0.5);
+        match edited(s, cx, middle).filter(|_| h >= MIN_H) {
+            Some(y) if y < h * 0.5 => Side::Bottom,
+            Some(_) => Side::Top,
+            None => Side::Middle,
+        }
+    });
+    s.live.place.question.set(Some(side));
+    match side {
+        Side::Top => scrim.justify_start().pt(EDGE),
+        Side::Middle => scrim.justify_center(),
+        Side::Bottom => scrim.justify_end().pb(EDGE),
     }
 }
 
@@ -189,10 +226,18 @@ fn meets(s: &UiState, cx: &Cx<UiState>, a: &Anchor) -> Option<Meets> {
             line: (from / line_h).round() as i32,
         })
     };
+    edited(s, cx, look).flatten()
+}
+
+/// What `look` makes of the line being edited: its rectangle, how far along it the caret is
+/// when it can wrap, and what is visible of the text around it.
+fn edited<T: PartialEq + 'static>(
+    s: &UiState,
+    cx: &Cx<UiState>,
+    look: impl Fn([f32; 4], Option<f32>, Option<[f32; 4]>) -> T + 'static,
+) -> Option<T> {
     if let Some(field) = s.live.place.field.borrow().as_deref() {
-        return cx
-            .window_layout_with(field, move |r| look(r, None, None))
-            .flatten();
+        return cx.window_layout_with(field, move |r| look(r, None, None));
     }
     let pane = s.host.workspace().active_pane_id();
     let row = s.pane_meta(pane).active_row?;
@@ -205,7 +250,6 @@ fn meets(s: &UiState, cx: &Cx<UiState>, a: &Anchor) -> Option<Meets> {
             Some(caret.byte_offset as f32 / spec.text.len().max(1) as f32)
         });
     cx.window_layout_with(&row_key(pane, row), move |r| look(r, part, Some(view)))
-        .flatten()
 }
 
 /// Where floating live controls sit: the horizontal centre and the gaps above and below.

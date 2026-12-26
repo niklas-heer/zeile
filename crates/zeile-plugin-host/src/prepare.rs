@@ -110,6 +110,8 @@ pub(crate) enum JobSource {
 pub(crate) struct Ready {
     pub(crate) compiled: Compiled,
     pub(crate) files: Vec<FileStamp>,
+    /// The file of the kept plugin a live module is about to stand in for.
+    pub(crate) kept: Option<FileStamp>,
     pub(crate) diagnostics: Vec<LiveDiagnostic>,
     pub(crate) compile_us: u64,
 }
@@ -161,7 +163,7 @@ pub(crate) struct LiveTarget {
     pub(crate) approved: bool,
     /// The person wrote it, so an earlier no of theirs does not refuse it unasked.
     pub(crate) by_person: bool,
-    /// The kept plugin the module will stand in for. Set while there is no such module.
+    /// The kept plugin the module will stand in for. Set while the module runs nothing.
     pub(crate) over: Option<KeptFile>,
 }
 
@@ -229,6 +231,15 @@ impl Prepared {
 
     pub const fn is_live(&self) -> bool {
         self.job.is_live()
+    }
+
+    /// Hold a live change to `scope`, which its session has by now.
+    #[must_use]
+    pub fn under(mut self, scope: LiveScope) -> Self {
+        if let JobKind::Live(target) = &mut self.job.kind {
+            target.scope = scope;
+        }
+        self
     }
 
     /// The module compiled but may not run until the person approves what it reaches.
@@ -517,8 +528,9 @@ pub fn prepare(job: PrepareJob) -> Result<Prepared, Box<PrepareError>> {
 }
 
 fn run_job(mut job: PrepareJob) -> Result<Prepared, Box<Failure>> {
+    let kept = kept_stamp(&job)?;
     let source = std::mem::replace(&mut job.source, JobSource::Text(String::new()));
-    let ready = match source {
+    let mut ready = match source {
         JobSource::Ready(ready) => *ready,
         source => match compile_job(&job, source)? {
             Some(ready) => ready,
@@ -531,6 +543,7 @@ fn run_job(mut job: PrepareJob) -> Result<Prepared, Box<Failure>> {
             }
         },
     };
+    ready.kept = kept;
     if !may_run(&job.approval, &ready.compiled)? {
         return Ok(Prepared {
             job,
@@ -546,6 +559,22 @@ fn run_job(mut job: PrepareJob) -> Result<Prepared, Box<Failure>> {
     })
 }
 
+/// Checks that the kept plugin a live module is about to stand in for still has its text.
+fn kept_stamp(job: &PrepareJob) -> Result<Option<FileStamp>, Box<Failure>> {
+    let JobKind::Live(LiveTarget {
+        over: Some(kept), ..
+    }) = &job.kind
+    else {
+        return Ok(None);
+    };
+    let stamp = FileStamp::of(kept.path.clone());
+    if read_text(&kept.path).is_ok_and(|text| source_sha256(&text) == kept.sha256) {
+        return Ok(Some(stamp));
+    }
+    let e = Failure::new(Stage::Read, LiveErrorCode::Refused, kept.changed());
+    Err(Box::new(e))
+}
+
 /// `None` when the source is one that needs no work.
 fn compile_job(job: &PrepareJob, source: JobSource) -> Result<Option<Ready>, Box<Failure>> {
     let begun = Instant::now();
@@ -553,17 +582,6 @@ fn compile_job(job: &PrepareJob, source: JobSource) -> Result<Option<Ready>, Box
         dir: job.shared.as_ref(),
         files: RefCell::default(),
     };
-    if let JobKind::Live(LiveTarget {
-        over: Some(kept), ..
-    }) = &job.kind
-    {
-        let stamp = FileStamp::of(kept.path.clone());
-        modules.files.borrow_mut().push(stamp);
-        if !read_text(&kept.path).is_ok_and(|text| source_sha256(&text) == kept.sha256) {
-            let e = Failure::new(Stage::Read, LiveErrorCode::Refused, kept.changed());
-            return Err(Box::new(e));
-        }
-    }
     let embedded = matches!(source, JobSource::Embedded(_));
     let text = match source {
         JobSource::Text(text) => text,
@@ -641,6 +659,7 @@ fn compile_job(job: &PrepareJob, source: JobSource) -> Result<Option<Ready>, Box
     Ok(Some(Ready {
         compiled,
         files: modules.files.into_inner(),
+        kept: None,
         diagnostics,
         compile_us: micros(begun),
     }))

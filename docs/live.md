@@ -21,9 +21,13 @@ A *live module* is one such addition: a small Morrow program with the same inter
 
 Press `Ctrl+Alt+Space`, or `Cmd+I` on a Mac. Type what you want and press Enter. You can also find it in the command palette: search for “change” or “ask”. A longer request wraps, and `Shift+Enter` starts a new line. The field shows which agent gets your request. The first one starts a new thread with your default provider. That thread may change the window but not your text.
 
+To ask another agent, press `Tab`, choose it with `Up` and `Down`, and press Enter. You can also click the name of the agent in the field. The list has the installed agents that can change the window. Your choice is for the next request, and later requests go to the agent you asked last. If you choose a new default provider in Agent Studio, it gets the next request too.
+
+What an agent made belongs to its thread, and no other agent can change it. When you ask another one, Zeile starts a new thread for it and hands everything over: the panels, the list of changes and what you allowed. **Live** then goes off in the first thread. Zeile does this only when you ask, and never while the first agent works. Let it finish or choose **Stop** first.
+
 An empty field has a few ideas that fit the open file. Choose one with `Down` and Enter, or click it. It goes into the field, so you can change it first. Press Enter again to send it. `Up` brings back what you asked before in this window, and `Down` returns to what you were writing.
 
-The agent works in the background. The bar at the bottom shows what it does, and **Stop** ends its work. What it changed until then stays. If another request of yours was waiting, a message offers it again. When it is done, a message says what is new. **Show** takes you to the new panel, and **Ask for more** opens the field again. If the agent asks you something, choose **Answer**. The question then stands above the field. If the change still needs your permission, the message says so instead, and shows the result after your answer.
+The agent works in the background. The bar at the bottom shows what it does, and **Stop** ends its work. What it changed until then stays. If another request of yours was waiting, a message offers it again. When it is done, a message says what is new, or that nothing changed. If you undo that change, the message goes too. **Show** takes you to the new panel, and **Ask for more** opens the field again. If the agent asks you something, choose **Answer**. The question then stands above the field. If the change still needs your permission, the message says so instead, and shows the result after your answer.
 
 You need Claude Code, Codex or Pi for this. If none is installed, the field says so and looks again each time you open it.
 
@@ -182,9 +186,9 @@ While a client is connected or a live module runs, a bar at the bottom of the wi
 | **Edit code** | Opens the code of a module in a tab, so that you can [change it yourself](#edit-the-code-yourself). | `:live edit todos` |
 | **Pause** | Hides and stops all live modules and look changes, and refuses new ones. Your files are not affected. | `:live pause` |
 | **Resume** | Brings them back. | `:live resume` |
-| **Keep** | Turns live modules into plugins after you approve them. If only the look changed, it writes that to `config.mr`. | `:live keep` |
+| **Keep** | Turns live modules into plugins after you approve them. Nothing is written to your plugins folder before that. If only the look changed, it writes that to `config.mr`. | `:live keep` |
 | **Keep the look** | Writes look changes to `config.mr`. Click a look change in the bar to find this button. | `:live keep look` |
-| **End** | Disconnects the clients and removes everything you did not keep. The button asks for a second click if there is something to lose. | `:live end` |
+| **End** | Stops the agents, disconnects the clients and removes everything you did not keep. The button asks for a second click if there is something to lose. | `:live end` |
 
 `Ctrl+Alt+Escape` (`Ctrl+Option+Escape` on a Mac) pauses at any time, also while Zeile asks you something. Use it when a module gets in your way. If a client is just asking to connect, this also denies it. Resuming takes a click, the command, or Enter in the Ask field once you typed a wish.
 
@@ -202,7 +206,11 @@ Ask an agent for the change as before, such as “make the timer 15 minutes”. 
 
 Choose **Keep** to have the new version next time too. Zeile asks before it replaces the file of the plugin.
 
-This works for plugins that you kept from a live session, in this version of Zeile or a later one, as long as nobody changed their file. If you edited the file yourself, a client cannot take the place of the plugin. The agent then has to change the file. Clients cannot change any other plugin.
+What the new version stored is only added to your plugin when you choose **Keep**, in the project where it was stored. If your plugin stored something else there meanwhile, for example during a pause, your plugin's value stays and Zeile tells you.
+
+This works for plugins that you kept from a live session, in this version of Zeile or a later one, as long as nobody changed their file. If you edited the file yourself, a client cannot take the place of the plugin. The agent then has to change the file. If you edit it while a change runs or waits for your answer, your plugin comes back with your edit, next to the change. **Keep** then installs the change under another name. Clients cannot change any other plugin.
+
+A plugin may know something that an earlier version read with more permissions, such as text from a terminal. A client that may not read that itself cannot see the state of the plugin or what it stored. Its new version then starts from `init`.
 
 To change it yourself, type `:live edit todos`, or search for “Edit kept module” in the command palette. That opens the file of the plugin.
 
@@ -229,6 +237,8 @@ You choose one of two answers when a client connects.
 - **Allow the interface only.** The client can add panels, items, marks and commands. It can change the look, move the cursor, and read the open file. It also sees the file names, Git status and problems of your project and your usage statistics. It can store data of its own. It cannot change your text.
 - **Allow the interface and text edits.** The same, and its buttons may edit open files when you press them.
 
+You can allow a client less when it connects again, or switch a thread in Agent Studio to **Window**. That also counts for what it made before. A module that edits text then stops, and Zeile asks you whether it may go on. If you say no, the version before it comes back, or the module goes if none may run.
+
 If you choose **Deny**, Zeile refuses that client for 20 seconds without asking you again. An agent that you started outside Zeile has to be restarted before it can ask once more.
 
 Some things need another answer from you for each module:
@@ -238,9 +248,17 @@ Some things need another answer from you for each module:
 - run something in a terminal, change Git or a pull request, or switch the project
 - send a signal to an installed plugin
 
-While you type, a question about a live module waits in the live bar. Choose **Review** there, or press `F6` to reach it. Without typing for three seconds, and with the Ask field closed, the permission window opens on its own. If you type on, the window goes away, your text goes where you were typing, and the question is back in the bar.
+Zeile asks you in a window. This window opens on its own once, after you have not typed for three seconds. It never takes the keyboard. Every key does what it did before, also Enter and Escape: the window goes away, and the question waits in the live bar. There it says who needs your permission.
 
-**Deny** is selected first. Choose with `Tab` or the left and right arrow keys, wait half a second and press Enter. If you press Enter too early, your choice stays and the half second starts again. Typing never allows anything.
+You can answer in three ways:
+
+- Click **Deny** or **Allow** in the window.
+- Press `F6` while the window is open. Now it has the keyboard.
+- Choose **Review** in the live bar. This opens the window with the keyboard in it.
+
+With the keyboard in the window, **Deny** is selected first. Choose with `Tab` or the arrow keys, wait half a second and press Enter. If you press Enter too early, your choice stays and the half second starts again. `Escape` closes the window without an answer, and the question waits in the bar. Letters do nothing there.
+
+The window that asks whether a client may connect works the same way.
 
 If you deny this, the agent cannot send the same code again on its own. Ask the agent for it again if you change your mind, and Zeile shows the question once more.
 
@@ -255,7 +273,7 @@ Clients connect through a socket in a private folder that only your user account
 ## When something goes wrong
 
 - **The code has an error or one of its tests fails.** Nothing changes. The client gets the message with the line and column, and an agent usually fixes it on its own.
-- **A module fails while it runs.** After three failures in five seconds, Zeile goes back to the last version that worked and shows a message.
+- **A module fails while it runs.** After three failures in five seconds, Zeile goes back to the last version that worked and shows a message. If that version may no longer run, Zeile asks you first.
 - **Two changes overlap.** Your unsaved edits stay, and Zeile asks which version you want. A client that started from an older version is refused, so it cannot overwrite a newer one.
 - **“no running Zeile accepts live sessions”.** Open a Zeile window first. `zeile live list` shows it when it is ready. The terminal must belong to the same user account.
 

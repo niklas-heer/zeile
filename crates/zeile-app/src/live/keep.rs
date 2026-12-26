@@ -7,19 +7,19 @@
 //! A module that stands in for a plugin the person kept before becomes that plugin's next
 //! version, as long as nobody changed the file since.
 
+use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write as _;
-use std::sync::Arc;
+use std::io::{ErrorKind, Write as _};
 
 use zeile_core::Severity;
-use zeile_plugin_host::{ApprovalRequest, PluginStatus, PluginVersion, QueuedWrite, source_sha256};
+use zeile_plugin_host::{ApprovalRequest, PluginStatus, PluginVersion, source_sha256};
 use zeile_protocol::UiToast;
 use zeile_protocol::live::LivePlace;
 
+use super::saved::Saved;
 use super::side_of;
 use super::work::bare;
 use crate::controller::Controller;
-use crate::plugin_storage::Entries;
 
 /// A copy on its way in: what the person kept, as it was at that moment.
 pub(super) struct Keeping {
@@ -28,7 +28,9 @@ pub(super) struct Keeping {
     source: String,
     version: PluginVersion,
     pub(super) place: LivePlace,
-    saved: Arc<Entries>,
+    saved: Saved,
+    /// Every extern what it saved and its state may come from.
+    knows: BTreeSet<String>,
     /// It takes the place of the plugin's file instead of making a new one.
     replaces: bool,
 }
@@ -84,14 +86,14 @@ impl Controller {
         }
     }
 
-    /// Writes the running version of `live` next to the person's other plugins and loads
-    /// it from there.
+    /// Offers the running version of `live` to the plugin it stands in for, or loads it as a
+    /// plugin of its own. Nothing is written before the person says yes.
     fn install_live(&mut self, live: &str) -> Result<(), String> {
         let running = self.plugins.plugin(live).filter(|p| p.live().is_some());
-        let (version, source) = running
+        let (version, source, knows) = running
             .and_then(|p| {
                 let main = p.module.as_ref()?.sources.get_by_name("main")?;
-                Some((p.version(), main.text.clone()))
+                Some((p.version(), main.text.clone(), p.live()?.knows.clone()))
             })
             .ok_or("It is not running.")?;
         let mut keeping = Keeping {
@@ -99,7 +101,8 @@ impl Controller {
             source,
             version,
             place: self.place_of(live),
-            saved: self.live.storage(live),
+            saved: self.live.saved.get(live).cloned().unwrap_or_default(),
+            knows,
             replaces: false,
         };
         let over = self.plugins.kept_behind(live).map(|p| p.name.clone());
@@ -115,31 +118,11 @@ impl Controller {
             self.next_prompt();
             return Ok(());
         }
-        let dir = self
-            .opts
-            .plugin_dir
-            .clone()
-            .ok_or("This window has no plugins directory.")?;
-        let name = self.free_plugin_name(bare(live))?;
-        let path = dir.join(format!("{name}.mr"));
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let mut file =
-            fs::File::create_new(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if let Err(e) = file
-            .write_all(keeping.source.as_bytes())
-            .and_then(|()| file.sync_all())
-        {
-            let _ = fs::remove_file(&path);
-            return Err(e.to_string());
+        if self.opts.plugin_dir.is_none() {
+            return Err("This window has no plugins directory.".into());
         }
-        drop(file);
-        let job = match self.plugins.load_job(&name, &path) {
-            Ok(job) => job,
-            Err(e) => {
-                let _ = fs::remove_file(&path);
-                return Err(e);
-            }
-        };
+        let name = self.free_plugin_name(bare(live))?;
+        let job = self.plugins.load_text_job(&name, keeping.source.clone())?;
         self.live.keeping.insert(name.clone(), keeping);
         self.queue_load(&name, job);
         if let Some(over) = over {
@@ -241,31 +224,130 @@ impl Controller {
         };
         if keeping.replaces {
             self.plugins.withdraw_offer(name);
-        } else {
-            self.remove_kept_file(name);
+        } else if self.is_staged(name) {
             self.plugins.unload(name);
         }
         self.toast("warning", format!("Could not keep {name}"), why);
     }
 
-    /// Removes the file [`Self::install_live`] wrote.
-    fn remove_kept_file(&self, name: &str) {
-        if let Some(dir) = &self.opts.plugin_dir {
-            let _ = fs::remove_file(dir.join(format!("{name}.mr")));
+    /// Writes the file of the kept copy `name`, which runs by now. A file that is there
+    /// already belongs to somebody else.
+    fn write_kept_file(&mut self, name: &str, source: &str) -> Result<(), String> {
+        let dir = self.opts.plugin_dir.clone();
+        let dir = dir.ok_or("This window has no plugins directory.")?;
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("{name}.mr"));
+        let mut file = match fs::File::create_new(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                return Err(
+                    "There is a file with that name by now. Keep it again to install it \
+                            under another name."
+                        .into(),
+                );
+            }
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let written = file.write_all(source.as_bytes());
+        if let Err(e) = written.and_then(|()| file.sync_all()) {
+            drop(file);
+            // Half of the text is no use, unless it is not ours any more.
+            if fs::read(&path).is_ok_and(|text| source.as_bytes().starts_with(&text)) {
+                let _ = fs::remove_file(&path);
+            }
+            return Err(e.to_string());
         }
+        self.plugins.set_source_path(name, &path);
+        self.remember_mtime(&path);
+        Ok(())
     }
 
-    /// The person answered the prompt for `name`. Finishes keeping it, or forgets the copy.
-    pub(crate) fn kept_decided(&mut self, name: &str) {
-        if !self.live.keeping.contains_key(name) {
+    /// Forgets that `name` was to be kept once something else took the place of what the
+    /// person was asked about, such as another version of its file.
+    pub(super) fn drop_lost_keep(&mut self, name: &str) {
+        let Some(keeping) = self.live.keeping.get(name) else {
+            return;
+        };
+        let lost = if keeping.replaces {
+            !self.plugins.has_offer(name)
+        } else {
+            !self.is_staged(name)
+        };
+        if !lost {
             return;
         }
-        if self.plugins.plugin(name).is_some_and(|p| p.is_runnable()) {
+        self.live.keeping.remove(name);
+        self.prompt.take_if(|p| p.ui.plugin == name);
+        let why = "Its file was changed meanwhile, so it stays. The live version was not kept. \
+                   Keep it again to install it under another name.";
+        self.toast("warning", format!("Could not keep {name}"), why);
+        self.next_prompt();
+    }
+
+    /// Whether plugin `name` is a copy that has no file yet.
+    fn is_staged(&self, name: &str) -> bool {
+        let plugin = self.plugins.plugin(name);
+        plugin.is_some_and(|p| p.live().is_none() && !p.builtin && p.source_path.is_none())
+    }
+
+    /// The person answered the usual prompt for `name`. Finishes keeping a new copy, or
+    /// forgets it. A plugin that has a file is never touched here.
+    pub(crate) fn kept_decided(&mut self, name: &str) {
+        let keeping = self.live.keeping.get(name);
+        if keeping.is_none_or(|keeping| keeping.replaces) {
+            return;
+        }
+        if !self.is_staged(name) {
+            self.live.keeping.remove(name);
+        } else if self.plugins.plugin(name).is_some_and(|p| p.is_runnable()) {
             self.finish_keep(name);
         } else {
             self.live.keeping.remove(name);
             self.plugins.unload(name);
-            self.remove_kept_file(name);
+        }
+    }
+
+    /// Writes what the live version changed itself, or all it has for a new plugin, to the
+    /// stores of installed `name`, each in the project it was changed in. A value that is not
+    /// what the live version knew stays.
+    /// `goes_on` is the live module, when that has a newer version by now.
+    fn keep_saved(&mut self, name: &str, saved: &Saved, goes_on: Option<&str>) {
+        let (mut stay, mut failed) = (0, false);
+        for (root, store) in saved.projects().filter(|(_, s)| !s.is_unchanged()) {
+            let disk = self.installed_store(root, name);
+            let applied = disk.ok_or_else(String::new).and_then(|disk| {
+                let kept = store.keep(&*disk.load()?);
+                if !kept.writes.is_empty() {
+                    disk.commit(&kept.writes)?;
+                }
+                Ok(kept)
+            });
+            let Ok(kept) = applied else {
+                failed = true;
+                continue;
+            };
+            stay += kept.stay;
+            if let Some(saved) = goes_on.and_then(|live| self.live.saved.get_mut(live)) {
+                saved.applied(root, &kept);
+            }
+        }
+        self.storage_saved(name);
+        if stay > 0 {
+            self.toast(
+                "warning",
+                format!("Some data of {name} stays as it was"),
+                &format!(
+                    "The installed {name} saved something else meanwhile. What the live version \
+                     saved there was dropped."
+                ),
+            );
+        }
+        if failed {
+            self.toast(
+                "warning",
+                format!("The data of {name} could not be saved"),
+                "Zeile cannot use its store, so what the live version saved was dropped.",
+            );
         }
     }
 
@@ -279,29 +361,34 @@ impl Controller {
             version,
             place,
             mut saved,
+            knows,
             replaces,
         }) = self.live.keeping.remove(name)
         else {
             return;
         };
+        if !replaces && let Err(e) = self.write_kept_file(name, &source) {
+            self.plugins.unload(name);
+            self.plugins.lockfile_mut().revoke(name);
+            self.save_lockfile();
+            self.toast("warning", format!("Could not keep {name}"), &e);
+            return;
+        }
         let closed = self.is_closed(&live);
-        self.plugins.lockfile_mut().mark_kept(name, &source);
+        let lockfile = self.plugins.lockfile_mut();
+        lockfile.mark_kept(name, &source);
+        lockfile.mark_learned(name, &knows);
         self.save_lockfile();
         let now = self.plugins.plugin(&live);
         let unchanged = now.is_some_and(|p| p.version() == version && !p.has_pending_reload());
         let newer = !unchanged && now.is_some_and(|p| p.version().is_of_same_plugin(version));
         if unchanged {
-            saved = self.live.storage(&live);
+            saved = self.live.saved.get(&live).cloned().unwrap_or_default();
         }
-        let set = saved.iter().map(|(key, value)| QueuedWrite::StorageSet {
-            key: key.clone(),
-            value: value.clone(),
-        });
-        let before = self.stored(name);
-        let gone = before.keys().filter(|key| !saved.contains_key(*key));
-        let removed = gone.map(|key| QueuedWrite::StorageRemove { key: key.clone() });
-        let writes = set.chain(removed).collect();
-        self.commit_plugin_storage(name, writes);
+        if !replaces {
+            saved = saved.for_new_plugin();
+        }
+        self.keep_saved(name, &saved, (replaces && newer).then_some(&*live));
         if replaces {
             // The ones it had when it came to rest belong to the state it had then.
             self.extensions.earlier_timers.remove(name);
@@ -362,8 +449,8 @@ impl Controller {
             self.live_module_gone(&live);
             self.sweep_sessions();
         }
-        self.refresh_plugin_now(name);
         self.arrange_live_modules();
+        self.refresh_plugin_now(name);
         if written {
             self.status(Severity::Info, format!("Kept {name}. It loads at startup."));
         }

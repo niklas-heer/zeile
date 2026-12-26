@@ -64,9 +64,9 @@ pub use host::{
 pub use icons::{icon_exists, icon_names};
 pub use keys::{key_inputs, mac_command_as_ctrl};
 pub use live::{
-    LIVE_ASK_KEYS, LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView,
-    LiveGrantPrompt, LiveLayoutRequest, LiveModuleLayout, LiveNews, LivePermission, LivePulse,
-    LivePulseTarget, LiveUi, Painter, Picture, PictureLook,
+    LIVE_ASK_KEYS, LiveAgent, LiveChangeState, LiveChangeView, LiveClientView, LiveCmd,
+    LiveEvalView, LiveGrantPrompt, LiveLayoutRequest, LiveModuleLayout, LiveNeed, LiveNews,
+    LivePermission, LivePulse, LivePulseTarget, LiveUi, Painter, Picture, PictureLook,
 };
 pub use metrics::code_font_features;
 pub use settings::{settings_key, settings_text, visible_settings};
@@ -422,9 +422,18 @@ fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if let Some(used) = live::on_key(s, ev, tx) {
         return used;
     }
-    // A key still held from the document answers nothing.
-    if s.host.capability_prompt().is_some() && tx.key_repeat() {
-        return true;
+    if s.host.capability_prompt().is_some() {
+        // A key still held from the document answers nothing.
+        if tx.key_repeat() {
+            return true;
+        }
+        // Nor does text that a key composed, whatever letters are in it.
+        if let rune::Key::Text(text) = &ev.key
+            && text.chars().nth(1).is_some()
+        {
+            s.host.ime_commit(text);
+            return true;
+        }
     }
     let preset = s.host.workspace().keymap().preset();
     let mac = cfg!(target_os = "macos");
@@ -791,6 +800,13 @@ fn plugin_focus(tx: &Tx) -> bool {
 fn on_ime(s: &mut UiState, ev: &Ime, tx: &mut Tx) -> bool {
     if let Some(used) = live::on_ime(s, ev, tx) {
         return used;
+    }
+    // A question that has the keyboard takes no text, and nothing behind it may.
+    if s.host.capability_prompt().is_some() && !live::uninvited(s) {
+        if let Ime::Commit(text) = ev {
+            s.host.ime_commit(text);
+        }
+        return matches!(ev, Ime::Commit(_) | Ime::Preedit(..));
     }
     // Compositions on a sidebar button or grip must not edit a document
     // left in Insert mode. A focused text field handles its own input.

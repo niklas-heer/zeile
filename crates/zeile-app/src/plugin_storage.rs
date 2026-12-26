@@ -41,6 +41,13 @@ const MAX_STORE_FILE_BYTES: u64 = 8 * MAX_STORAGE_BYTES as u64;
 /// Stores kept in the process-wide read cache.
 const MAX_CACHED_STORES: usize = 64;
 
+/// Every host call that needs a store.
+const STORAGE_EXTERNS: [&str; 3] = [
+    "editor.storage_get",
+    "editor.storage_set",
+    "editor.storage_remove",
+];
+
 /// Committed entries of one store.
 pub(crate) type Entries = BTreeMap<String, String>;
 
@@ -325,24 +332,30 @@ impl Controller {
     /// The store of an approved, runnable plugin whose capabilities reach `extern_name`,
     /// or `None` (no session, unknown or unapproved plugin, capability not granted).
     fn plugin_store(&self, plugin: &str, extern_name: &str) -> Option<PluginStore> {
+        self.plugin_store_in(&self.root, plugin, &[extern_name])
+    }
+
+    /// The store of installed `plugin` in the project at `root`, if it may use it in any way.
+    pub(crate) fn installed_store(&self, root: &Path, plugin: &str) -> Option<PluginStore> {
+        self.plugin_store_in(root, plugin, &STORAGE_EXTERNS)
+    }
+
+    fn plugin_store_in(&self, root: &Path, plugin: &str, any_of: &[&str]) -> Option<PluginStore> {
         let granted = self.plugins.plugin(plugin).is_some_and(|p| {
             (p.is_runnable() || self.plugins.rests(plugin))
-                && p.capabilities.externs.contains(extern_name)
+                && any_of.iter().any(|e| p.capabilities.externs.contains(*e))
         });
         if !granted || self.offline {
             return None;
         }
         let base = storage_root(self.opts.session_path.as_deref())?;
-        PluginStore::new(&base, &self.root, plugin)
+        PluginStore::new(&base, root, plugin)
     }
 
-    /// What installed `plugin` has saved.
-    pub(crate) fn stored(&self, plugin: &str) -> Arc<Entries> {
-        ["editor.storage_get", "editor.storage_set"]
-            .iter()
-            .find_map(|name| self.plugin_store(plugin, name))
-            .and_then(|store| store.load().ok())
-            .unwrap_or_default()
+    /// What installed `plugin` has saved in this project. `None` when nobody can tell, which
+    /// does not mean that it is nothing.
+    pub(crate) fn stored(&self, plugin: &str) -> Option<Arc<Entries>> {
+        self.installed_store(&self.root, plugin)?.load().ok()
     }
 
     /// Whether `plugin`'s snapshots carry its private storage reader, so callers must not
@@ -362,7 +375,7 @@ impl Controller {
 
     /// Give `snap` a reader over what live module `name` saved.
     pub(crate) fn fill_live_storage(&self, name: &str, snap: &mut HostSnapshot) {
-        let entries = self.live.storage(name);
+        let entries = self.live.storage(name, &self.root);
         snap.storage_reader = Some(Arc::new(move |key| entries.get(key).cloned()));
     }
 
@@ -396,13 +409,14 @@ impl Controller {
                 .iter()
                 .all(|w| self.live_storage_allowed(plugin, w.extern_name()));
             let saved = if allowed {
-                apply_writes(&self.live.storage(plugin), &writes)
+                apply_writes(&self.live.storage(plugin, &self.root), &writes)
             } else {
                 Err("not allowed".into())
             };
             match saved {
                 Ok(entries) => {
-                    self.live.set_storage(plugin, entries);
+                    let saved = self.live.saved.entry(plugin.to_owned()).or_default();
+                    saved.write(&self.root, entries, &writes);
                     self.storage_saved(plugin);
                 }
                 Err(e) => self.status(
@@ -434,7 +448,7 @@ impl Controller {
         }
     }
 
-    fn storage_saved(&mut self, plugin: &str) {
+    pub(crate) fn storage_saved(&mut self, plugin: &str) {
         *self.storage_revs.entry(plugin.to_owned()).or_default() += 1;
     }
 }

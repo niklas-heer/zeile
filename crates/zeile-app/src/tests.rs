@@ -810,6 +810,49 @@ fn accepting_a_completion_applies_its_text_edits() {
     assert_eq!(text_of(&c, id), "fn main() { foo }", "one undo step");
 }
 
+#[test]
+fn a_server_without_the_editor_module_reports_nothing_about_a_plugin() {
+    let dir = test_dir("lsp-editor-module");
+    let path = dir.join("plugins/clock.mr");
+    std::fs::create_dir_all(dir.join("plugins")).unwrap();
+    std::fs::write(&path, "import editor\nimport helper\n").unwrap();
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    c.open_path(&path).unwrap();
+    let id = c.ws.active_buffer_id();
+    let said = |messages: &[&str]| zeile_services::LspEvent::Diagnostics {
+        path: path.display().to_string(),
+        items: messages
+            .iter()
+            .map(|message| zeile_services::LspDiagnosticItem {
+                path: path.display().to_string(),
+                line: 0,
+                col: 0,
+                end_line: 0,
+                end_col: 6,
+                severity: "error".into(),
+                message: (*message).into(),
+                source: "morrow".into(),
+            })
+            .collect(),
+    };
+    let shown = |c: &Controller| {
+        let marks = c.decorations.get(&id).map(|d| d.diagnostics_by_line.len());
+        (c.diagnostics.len(), marks.unwrap_or(0))
+    };
+    let morrow = zeile_core::LanguageId::Morrow;
+    c.on_lsp(morrow, 1, said(&["imported module `helper` not found"]));
+    assert_eq!(shown(&c), (1, 1));
+    // What `morrow lsp` 1.5.1 answers for any plugin.
+    let blind = said(&[
+        "imported module `editor` not found",
+        "unknown module `editor`\nhelp: add `import editor` to use its public types",
+        "unknown extern `editor.notify` in `uses [...]`",
+        "cannot infer the element type of an empty list",
+    ]);
+    c.on_lsp(morrow, 1, blind);
+    assert_eq!(shown(&c), (0, 0));
+}
+
 // ----- Wave 2B: keymap homes, themes, inspector -----------------------------------------
 
 fn press(c: &mut Controller, key: LogicalKey) {

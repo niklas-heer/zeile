@@ -19,6 +19,7 @@ use zeile_ui_rune::{
 };
 
 use super::work::{MAX_CLIENT_JOBS, MAX_SESSION_JOBS};
+use super::{Change, MAX_CHANGES};
 use crate::controller::{Controller, ControllerOptions};
 
 mod edit;
@@ -321,10 +322,23 @@ impl Window {
 
     /// Moves the choice of the prompt to yes and takes it, as somebody who reads it does.
     fn say_yes(&mut self) {
-        self.rest();
+        self.enter();
         self.key(KeyInput::new(LogicalKey::Tab));
         self.rest();
         self.key(KeyInput::new(LogicalKey::Enter));
+    }
+
+    /// Takes the choice the prompt starts with.
+    fn say_no(&mut self) {
+        self.enter();
+        self.key(KeyInput::new(LogicalKey::Enter));
+    }
+
+    /// Goes to the question, which may have opened on its own, and waits until it takes keys.
+    fn enter(&mut self) {
+        self.rest();
+        self.press(LiveCmd::EnterPrompt);
+        self.rest();
     }
 
     fn click(&mut self, plugin: &str, action: &str) {
@@ -336,6 +350,12 @@ impl Window {
 
     fn key(&mut self, key: KeyInput) {
         self.c.handle_key(key);
+    }
+
+    fn caret(&self) -> usize {
+        let pane = self.c.ws.active_pane_id();
+        let pane = self.c.ws.pane(pane).unwrap();
+        pane.selections.primary().head.0
     }
 
     fn text(&self) -> String {
@@ -727,11 +747,23 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
         assert_eq!(tested.effects.len(), 1, "{:?}", tested.effects);
         assert_eq!(tested.state, led_to, "what it would have led to");
         assert!(tested.view.contains(led_to), "{}", tested.view);
-        let said = &tested.diagnostics.last().unwrap().message;
-        assert!(said.contains("back to how it was"), "{said}");
+        let said = &tested.diagnostics[0].message;
+        let told = "Test only. The clock panel in the window did not change. ";
+        assert!(said.starts_with(told), "{said}");
         assert_eq!(w.state("live_clock"), "stopped");
         assert_eq!(w.title("live_clock").as_deref(), Some("stopped"));
     }
+    // One that runs is named, so nobody says that the press stopped it.
+    w.click("live_clock", "start");
+    let tested = w.module(&mut agent, press("start"));
+    let said = &tested.diagnostics[0].message;
+    assert!(
+        said.contains("did not change; its timer still runs. "),
+        "{said}"
+    );
+    // In the words that the person gets to read when they are asked for it.
+    let would = "would run timers and tasks in the background (editor.request_work)";
+    assert_eq!(tested.effects, [would]);
     let tested = w.module(&mut agent, press("label"));
     assert!(tested.effects.is_empty() && tested.diagnostics.is_empty());
     assert_eq!(w.state("live_clock"), "labelled", "nothing was withheld");
@@ -1367,14 +1399,19 @@ fn a_permission_is_asked_once_and_never_answered_by_typing() {
     let ask = prompt.ask.unwrap();
     assert_eq!(ask.title, "Agent wants its mark panel to change your text");
     assert!(!ask.on_yes, "Deny is chosen at first");
-    // Whoever types on when it appears says nothing, however long they paused before.
+    // F6 gives it the keyboard, but no letter answers it or gets past it.
+    w.press(LiveCmd::EnterPrompt);
+    let before = w.text();
     for c in "andthenanyotherwords".chars() {
         w.rest();
         w.key(KeyInput::char(c));
     }
+    w.rest();
+    w.c.ime_commit("也");
+    assert_eq!(w.text(), before);
     let still = w.c.capability_prompt().and_then(|p| p.ask.clone());
     assert!(still.is_some_and(|ask| !ask.on_yes && !ask.ready));
-    // Nor do the keys that move the cursor, and typing on takes an aim back.
+    // Typing on takes an aim back.
     let aimed = |w: &Window| {
         w.c.capability_prompt()
             .unwrap()
@@ -1383,11 +1420,20 @@ fn a_permission_is_asked_once_and_never_answered_by_typing() {
             .unwrap()
             .on_yes
     };
-    w.rest();
-    w.key(KeyInput::new(LogicalKey::Down));
-    assert!(!aimed(&w));
+    // Tab and the arrows choose at once. Only Enter has to wait.
+    w.press(LiveCmd::EnterPrompt);
+    w.key(KeyInput::new(LogicalKey::Tab));
+    assert!(aimed(&w));
+    w.key(KeyInput::new(LogicalKey::Enter));
+    assert!(w.c.capability_prompt().is_some(), "too early");
+    assert!(aimed(&w));
     w.key(KeyInput::new(LogicalKey::Right));
-    assert!(!aimed(&w), "not while it takes no answer");
+    assert!(!aimed(&w));
+    w.key(KeyInput::new(LogicalKey::Down));
+    assert!(aimed(&w));
+    w.rest();
+    w.c.ime_commit("也");
+    assert!(!aimed(&w), "composed text takes the aim back too");
     w.rest();
     w.key(KeyInput::new(LogicalKey::Right));
     assert!(aimed(&w));
@@ -1445,8 +1491,7 @@ fn a_permission_is_asked_once_and_never_answered_by_typing() {
             ..
         }
     ));
-    w.rest();
-    w.key(KeyInput::new(LogicalKey::Escape));
+    w.say_no();
     assert!(w.c.capability_prompt().is_none());
     assert!(w.docked("live_mark"), "the version before keeps running");
     let e = w.refused(&mut agent, change("mark", &commits, next.generation));
@@ -1468,8 +1513,7 @@ fn a_permission_is_asked_once_and_never_answered_by_typing() {
     assert!(w.docked("live_copy"));
     w.module(&mut agent, change("copy", &again, 1));
     w.module(&mut agent, put("third", &again, None, LivePlace::Right));
-    w.rest();
-    w.key(KeyInput::new(LogicalKey::Escape));
+    w.say_no();
     assert!(w.docked("live_copy"));
     assert!(w.c.plugins.plugin("live_third").is_none());
     w.c.live.denied_at = None;
@@ -1499,6 +1543,9 @@ fn a_question_waits_in_the_bar_while_the_person_types() {
         w.frame();
     };
     let asks = |w: &Window| w.ui().permission.clone().map(|p| p.client);
+    let review = || LiveCmd::Review {
+        module: "live_mark".into(),
+    };
     typed(&mut w, 0);
     w.module(&mut agent, put("mark", &edits, None, LivePlace::Right));
     typed(&mut w, 2000);
@@ -1523,23 +1570,184 @@ fn a_question_waits_in_the_bar_while_the_person_types() {
     assert!(w.c.capability_prompt().is_some());
     assert_eq!(asks(&w), None);
 
-    // Whoever types on has it back in the bar, also after they asked to see it.
+    // Whoever works on has it back in the bar, where it stays: it opens on its own once.
     w.press(LiveCmd::PutAside);
     assert!(w.c.capability_prompt().is_none());
     assert_eq!(asks(&w).as_deref(), Some("Agent"));
-    typed(&mut w, 2000);
+    typed(&mut w, 9000);
     assert!(w.c.capability_prompt().is_none());
-    w.press(LiveCmd::Review);
+    assert_eq!(w.c.next_live_tick(), None);
+    w.press(review());
     let prompt = w.c.capability_prompt().unwrap().ask.clone().unwrap();
     assert!(!prompt.on_yes && !prompt.ready);
-    w.press(LiveCmd::PutAside);
-    typed(&mut w, 3100);
+    // Escape says neither yes nor no.
+    w.key(KeyInput::new(LogicalKey::Escape));
+    w.frame();
+    assert!(w.c.capability_prompt().is_none());
+    assert_eq!(asks(&w).as_deref(), Some("Agent"));
+    w.press(review());
     w.say_yes();
     w.until("the start", |w| w.docked("live_mark"));
     assert_eq!(asks(&w), None);
     // With nothing to ask there is nothing to see.
-    w.press(LiveCmd::Review);
+    w.press(review());
     assert!(w.c.capability_prompt().is_none());
+}
+
+/// A line break after a moment of thought is a line break, and Escape leaves Insert mode.
+#[test]
+fn enter_and_escape_after_a_pause_answer_nothing() {
+    for (name, key) in [
+        ("live-pause-enter", LogicalKey::Enter),
+        ("live-pause-escape", LogicalKey::Escape),
+    ] {
+        let mut w = Window::open(name);
+        let mut agent = w.granted("Agent", LiveScope::Interface);
+        assert_eq!(w.c.ws.keymap().preset(), zeile_core::KeymapPreset::Helix);
+        w.key(KeyInput::char('i'));
+        w.key(KeyInput::char('a'));
+        let edits = acting(
+            "editor.propose_edit, editor.buffer_id",
+            "let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")",
+        );
+        w.module(&mut agent, put("mark", &edits, None, LivePlace::Right));
+        w.rest();
+        assert!(w.c.capability_prompt().is_some());
+        w.key(KeyInput::new(key));
+        w.frame();
+        if key == LogicalKey::Enter {
+            assert!(w.text().starts_with("a\n"), "{:?}", w.text());
+        } else {
+            assert_eq!(w.c.ws.mode(), zeile_core::Mode::Normal);
+        }
+        assert!(w.ui().permission.is_some(), "it still waits");
+        assert_eq!(w.ui().changes[0].state, LiveChangeState::Waiting);
+        assert!(w.c.live.denied_at.is_none());
+    }
+}
+
+/// It appears over whatever the person is doing. Every key does what it did before.
+#[test]
+fn a_question_that_opens_on_its_own_takes_no_key() {
+    let mut w = Window::open("live-question-keys");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let edits = acting(
+        "editor.propose_edit, editor.buffer_id",
+        "let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")",
+    );
+    w.key(KeyInput::char('i'));
+    let keys = [
+        KeyInput::char('a'),
+        KeyInput::char('['),
+        KeyInput::new(LogicalKey::Right),
+        KeyInput::new(LogicalKey::Tab),
+        KeyInput::new(LogicalKey::Enter),
+        KeyInput::new(LogicalKey::Escape),
+    ];
+    let opens = |w: &mut Window, agent: &mut LiveClient, n: usize| {
+        let source = format!("{edits}// {n}\n");
+        let base = (n > 0).then_some(n as u64);
+        w.module(agent, put("mark", &source, base, LivePlace::Right));
+        w.rest();
+        assert!(w.c.capability_prompt().is_some(), "{n}");
+        assert!(
+            !w.c.prompt
+                .as_ref()
+                .unwrap()
+                .ui
+                .ask
+                .as_ref()
+                .unwrap()
+                .entered
+        );
+    };
+    for (n, key) in keys.into_iter().enumerate() {
+        opens(&mut w, &mut agent, n);
+        let before = (w.text(), w.caret());
+        let mode = w.c.ws.mode();
+        w.key(key);
+        // Two in a row are what chose Allow and took it.
+        w.rest();
+        w.key(KeyInput::new(LogicalKey::Enter));
+        let after = (w.text(), w.caret());
+        assert!(after != before || w.c.ws.mode() != mode, "{key:?} was lost");
+        assert!(w.c.capability_prompt().is_none(), "{key:?}");
+        assert!(w.ui().permission.is_some(), "{key:?} was an answer");
+        assert!(!w.docked("live_mark"));
+    }
+    w.key(KeyInput::char('i'));
+    opens(&mut w, &mut agent, keys.len());
+    let before = w.text();
+    w.c.ime_preedit("ni", None);
+    assert!(w.c.capability_prompt().is_none());
+    w.c.ime_commit("你");
+    assert_ne!(w.text(), before);
+    assert!(w.text().contains('你'));
+}
+
+#[test]
+fn a_question_outlives_the_changes_after_it() {
+    let mut w = Window::open("live-old-question");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let edits = acting(
+        "editor.propose_edit, editor.buffer_id",
+        "let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")",
+    );
+    w.module(&mut agent, put("mark", &edits, None, LivePlace::Right));
+    for _ in 0..=MAX_CHANGES {
+        let id = w.c.live.id();
+        w.c.live.record(Change {
+            id,
+            session: "someone".into(),
+            client: "Someone".into(),
+            module: String::new(),
+            note: String::new(),
+            generation: 0,
+            state: LiveChangeState::Applied,
+            yours: false,
+            before: Default::default(),
+        });
+    }
+    assert_eq!(w.c.live.changes.len(), MAX_CHANGES);
+    w.c.studio.last_input = Some(Instant::now());
+    w.frame();
+    let asks = w.ui().permission.clone().map(|p| p.client);
+    assert_eq!(asks.as_deref(), Some("Agent"));
+    w.say_yes();
+    w.until("the start", |w| w.docked("live_mark"));
+    let change = w.ui().changes.iter().find(|c| c.module == "live_mark");
+    assert_eq!(change.unwrap().state, LiveChangeState::Applied);
+}
+
+#[test]
+fn a_question_that_cannot_open_lets_the_window_sleep() {
+    let mut w = Window::open("live-question-idle");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let edits = acting(
+        "editor.propose_edit, editor.buffer_id",
+        "let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")",
+    );
+    let sleeps = |w: &mut Window, why: &str| {
+        w.c.studio.last_input = Instant::now().checked_sub(Duration::from_secs(9));
+        w.frame();
+        w.frame();
+        let wakes = w.c.next_live_tick();
+        assert!(wakes.is_none_or(|at| at > Instant::now()), "{why}");
+    };
+    w.c.hold_questions(true);
+    w.module(&mut agent, put("mark", &edits, None, LivePlace::Right));
+    sleeps(&mut w, "the Ask field is open");
+    w.press(LiveCmd::Pause);
+    sleeps(&mut w, "paused");
+    w.press(LiveCmd::Resume);
+    w.c.hold_questions(false);
+    w.c.live.denied_at = Some(Instant::now());
+    sleeps(&mut w, "after a no");
+    w.c.live.denied_at = None;
+    w.rest();
+    assert!(w.c.capability_prompt().is_some());
+    w.module(&mut agent, put("other", &edits, None, LivePlace::Right));
+    sleeps(&mut w, "another question is open");
 }
 
 #[test]
@@ -1560,6 +1768,8 @@ fn a_prompt_goes_when_its_change_does() {
     );
     w.press(LiveCmd::Resume);
     w.rest();
+    let module = w.ui().permission.clone().unwrap().module;
+    w.press(LiveCmd::Review { module });
     assert!(w.c.capability_prompt().is_some());
     // Another source under an open prompt cannot be approved through it.
     let asked = w.module(&mut agent, change("mark", &edits.replace('!', "#"), 1));

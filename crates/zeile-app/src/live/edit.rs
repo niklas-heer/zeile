@@ -39,6 +39,8 @@ pub(super) struct Tab {
     /// The latest save failed, and whether a test did. The text is checked as it changes
     /// until one works.
     broken: Option<bool>,
+    /// What the status line said about that.
+    complaint: Option<String>,
     /// The generation whose arrival under unsaved edits the person has heard about.
     told: u64,
     /// Who made that one, when it was somebody else.
@@ -134,6 +136,7 @@ impl Controller {
                 broken: None,
                 told: base,
                 told_by: None,
+                complaint: None,
                 undone: false,
             },
         );
@@ -223,6 +226,7 @@ impl Controller {
         };
         let Some(doc) = self.text_doc(id).filter(|doc| doc.host_saves()) else {
             // Closed, or saved under a path of the person's own.
+            self.drop_live_complaint(id);
             self.live.tabs.remove(&id);
             self.forget_conflict(id);
             return;
@@ -349,12 +353,14 @@ impl Controller {
         if let Some(tab) = self.live.tabs.get_mut(&id) {
             tab.broken = None;
         }
+        self.drop_live_complaint(id);
         self.sync();
     }
 
     /// The module of tab `id` is gone. The text stays, and what the person wrote counts as
     /// unsaved, because nothing else has it now.
     fn leave_live_tab(&mut self, id: BufferId) {
+        self.drop_live_complaint(id);
         let Some(tab) = self.live.tabs.remove(&id) else {
             return;
         };
@@ -639,7 +645,11 @@ impl Controller {
             },
         );
         let name = spoken(name);
-        self.status(Severity::Error, format!("{name} was not changed: {why}"));
+        let complaint = format!("{name} was not changed: {why}");
+        if let Some(tab) = self.live.tabs.get_mut(&edit.tab) {
+            tab.complaint = Some(complaint.clone());
+        }
+        self.status(Severity::Error, complaint);
         if shown && first.is_some() {
             self.show_authoring_report(report(e));
         }
@@ -649,6 +659,18 @@ impl Controller {
     /// tests again.
     pub(crate) fn live_recheck(&self, id: BufferId) -> Option<bool> {
         self.live.tabs.get(&id)?.broken
+    }
+
+    /// What was wrong with the text of tab `id` no longer is, or no longer matters.
+    pub(crate) fn drop_live_complaint(&mut self, id: BufferId) {
+        let tab = self.live.tabs.get_mut(&id);
+        let Some(complaint) = tab.and_then(|tab| tab.complaint.take()) else {
+            return;
+        };
+        if self.ws.status().is_some_and(|s| s.text == complaint) {
+            self.ws.clear_status();
+            self.bump();
+        }
     }
 
     /// Takes the marks of a failed save away.

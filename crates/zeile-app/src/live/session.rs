@@ -232,6 +232,10 @@ impl Controller {
 
     /// Clients that look for the window of a project find this one under its new root.
     pub(crate) fn live_root_changed(&mut self) {
+        let modules = self.live.saved.keys().cloned().collect::<Vec<_>>();
+        for name in modules {
+            self.see_kept(&name);
+        }
         if let Some(server) = &self.live.server {
             server.set_root(&self.root);
         }
@@ -248,7 +252,7 @@ impl Controller {
             Ok(name) => ui.ask_to.as_ref() == Some(&name),
             Err(why) => ui.ask_refusal.as_ref() == Some(&why),
         };
-        if !known {
+        if !known || ui.ask_agents != self.live_ask_agents() {
             self.live.changed();
         }
     }
@@ -364,7 +368,9 @@ impl Controller {
         let knock = sessions.knocks.remove(i);
         if let Some(scope) = scope {
             let i = sessions.admit(&knock.client, scope);
+            let id = sessions.list[i].id.clone();
             self.welcome(knock.caller, i);
+            self.live_scope_changed(&id);
         } else {
             sessions
                 .denied
@@ -399,11 +405,24 @@ impl Controller {
             thread: thread.to_owned(),
             token: token.clone(),
         });
+        let id = sessions.list[i].id.clone();
+        self.live_scope_changed(&id);
         Some(zeile_services::LiveLink {
             program,
             socket,
             token,
         })
+    }
+
+    /// The person allows the agent of `thread` no more than `scope`, starting now.
+    pub(crate) fn narrow_live_thread(&mut self, thread: &str, scope: LiveScope) {
+        let mut sessions = self.live.sessions.list.iter_mut();
+        let session = sessions.find(|s| s.thread.as_deref() == Some(thread));
+        if let Some(session) = session.filter(|s| scope < s.scope) {
+            session.scope = scope;
+            let id = session.id.clone();
+            self.live_scope_changed(&id);
+        }
     }
 
     /// Shows the agent of `thread` under `name` until it says its own.
@@ -441,6 +460,15 @@ impl Controller {
         self.sweep_sessions();
         // Without a connection nothing else says that nobody works any more.
         self.live.changed();
+    }
+
+    /// What the agent of thread `from` made belongs to the one of `to` from now on, who has
+    /// nothing of its own yet. The person asked it to go on.
+    pub(crate) fn hand_over_live(&mut self, from: &str, to: &str) {
+        let mut sessions = self.live.sessions.list.iter_mut();
+        if let Some(session) = sessions.find(|s| s.thread.as_deref() == Some(from)) {
+            session.thread = Some(to.to_owned());
+        }
     }
 
     /// The person asked the agent of `thread` for something, so what they said no to before
@@ -481,7 +509,7 @@ impl Controller {
             if let Some(thread) = thread {
                 self.live.sessions.links.retain(|l| l.thread != thread);
                 // Its next message would connect it again.
-                self.end_agent_live(&thread);
+                self.end_agent_work(&thread);
             }
             let conns: Vec<_> = self
                 .live
