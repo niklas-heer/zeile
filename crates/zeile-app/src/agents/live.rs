@@ -1016,10 +1016,10 @@ exit "$(cat end-$n)"
             .checked_sub(std::time::Duration::from_secs(5))
             .unwrap();
         t.c.studio.last_input = Some(ago);
-        t.until("the prompt", |t| {
-            t.c.prompt.as_mut().map(|p| p.opened_at = ago)
-        });
-        t.c.handle_key(KeyInput::new(LogicalKey::Escape));
+        t.until("the prompt", |t| t.c.prompt.as_ref().map(|_| ()));
+        t.c.live_command(LiveCmd::EnterPrompt);
+        t.c.prompt.as_mut().unwrap().opened_at = ago;
+        t.c.handle_key(KeyInput::new(LogicalKey::Enter));
         assert!(t.c.capability_prompt().is_none());
         let denied = |answer: Result<LiveAnswer, LiveError>| {
             answer.is_err_and(|e| e.code == LiveErrorCode::Denied)

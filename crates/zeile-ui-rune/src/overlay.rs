@@ -1739,6 +1739,7 @@ fn ask_modal(t: &Theme, p: &CapabilityPrompt, ask: &CapabilityAsk, window: (f32,
                         .key("capability-title")
                         .font(TextStyle::new(16.0, 700.0))
                         .color(t.text)
+                        .live_region(rune::LiveRegion::Polite)
                         .min_w(0.0)
                         .wrap(),
                 )
@@ -1768,7 +1769,7 @@ fn ask_modal(t: &Theme, p: &CapabilityPrompt, ask: &CapabilityAsk, window: (f32,
             approve,
         };
         // The choice moves with the keys, so it is drawn here and not by focus.
-        let chosen = ask.on_yes == approve;
+        let chosen = ask.on_yes == approve && !ask.is_uninvited();
         row()
             .key(key)
             .h(32.0)
@@ -1803,18 +1804,25 @@ fn ask_modal(t: &Theme, p: &CapabilityPrompt, ask: &CapabilityAsk, window: (f32,
         .child(keycap(t, "enter"))
         .child(quiet("to answer.").pl(3.0));
     // In a narrow window the hint has a line of its own above the buttons.
-    let (above, beside) = if window.0 < 484.0 {
+    let (above, beside) = if ask.can_wait {
+        (Some(crate::live::question_hint(t, ask.entered)), None)
+    } else if window.0 < 484.0 {
         (Some(hint), None)
     } else {
         (None, Some(hint.grow(1.0)))
     };
+    let deny = button("capability-deny", "Deny", false);
     let foot = row()
         .w_full()
         .gap(10.0)
         .justify_end()
         .center_y()
         .children(beside)
-        .child(button("capability-deny", "Deny", false).child(keycap(t, "esc")))
+        .child(if ask.can_wait {
+            deny
+        } else {
+            deny.child(keycap(t, "esc"))
+        })
         .child(button("capability-approve", &ask.yes, true))
         // Dim until it takes an answer, so an early key or click is no surprise.
         .opacity(if ask.ready { 1.0 } else { 0.55 });
@@ -1825,8 +1833,19 @@ fn ask_modal(t: &Theme, p: &CapabilityPrompt, ask: &CapabilityAsk, window: (f32,
         .children(lines)
         .children(above)
         .child(foot);
-    scrim(t, "overlay-capability", false)
-        .justify_center()
+    let scrim = scrim(t, "overlay-capability", false);
+    let scrim = if ask.can_wait {
+        scrim
+    } else {
+        scrim.justify_center()
+    };
+    let scrim = if ask.is_uninvited() {
+        scrim
+    } else {
+        // Nothing behind it takes a key or a composed word.
+        scrim.modal_trap()
+    };
+    scrim
         .role("alertdialog")
         .label(ask.title.clone())
         .child(card)
@@ -1910,6 +1929,7 @@ pub(crate) fn capability_modal(t: &Theme, p: &CapabilityPrompt, window: (f32, f3
         );
     scrim(t, "overlay-capability", false)
         .justify_center()
+        .modal_trap()
         .child(card)
 }
 

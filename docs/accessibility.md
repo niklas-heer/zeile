@@ -56,6 +56,12 @@ key goes to the prompt. F6 cannot move focus behind the prompt, so no plugin con
 pressed until you have answered it. The same holds while the command palette or another
 overlay is open.
 
+Questions of an agent are different: whether a client may connect, or a live module may do more.
+They open on their own, so they take no key at first. Any key goes where it went before, and the
+question waits in the live bar. Press F6 while the window is open to answer with the keyboard, or
+press F6 until you reach **Review** in the bar. Deny is chosen first. Tab and the arrow keys
+choose, Enter answers after half a second, and Escape leaves the question for later.
+
 ## More places to use the keyboard
 
 F6 reaches canvas panels, source panes with interactive blocks, panel buffers, toolbar and status actions, tab actions and extra docks. Use Tab within a group. Shift+F10 opens the plugin context menu in a source pane. Enter runs the focused action.

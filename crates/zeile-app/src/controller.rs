@@ -254,6 +254,11 @@ impl PromptState {
     pub(crate) fn armed(&self) -> bool {
         self.opened_at.elapsed() >= PROMPT_GUARD
     }
+
+    fn is_uninvited(&self) -> bool {
+        let ask = self.ui.ask.as_ref();
+        ask.is_some_and(zeile_ui_rune::CapabilityAsk::is_uninvited)
+    }
 }
 
 /// The last isolated environment launch prepared by this controller (used for diagnostics
@@ -1082,15 +1087,25 @@ impl Controller {
             return;
         }
         let mut waiting = self.plugins.pending_approvals().into_iter();
-        if let Some(request) = waiting.find(|r| self.may_prompt_for(&r.name)) {
-            self.open_prompt(request);
+        if let Some(request) = waiting.find(|r| self.may_prompt_for(r)) {
+            self.open_prompt(request, false);
         }
         self.bump();
     }
 
-    pub(crate) fn open_prompt(&mut self, request: ApprovalRequest) {
-        self.prompt = Some(self.prompt_state(request));
-        self.ws.keymap_mut().reset_pending();
+    /// `entered` says that the person went to it, so it has the keyboard. One about a live
+    /// change that opens on its own leaves even a half typed chord alone.
+    pub(crate) fn open_prompt(&mut self, request: ApprovalRequest, entered: bool) {
+        let mut state = self.prompt_state(request);
+        if let Some(ask) = &mut state.ui.ask {
+            ask.entered = entered;
+        }
+        if state.is_uninvited() {
+            self.note_live_question(&state.request);
+        } else {
+            self.ws.keymap_mut().reset_pending();
+        }
+        self.prompt = Some(state);
         self.bump();
     }
 
@@ -1181,7 +1196,7 @@ impl Controller {
             ApproveError::Stale { current, .. } => {
                 // A hot reload changed what is waiting: show that instead, re-armed.
                 if self.prompt.is_none() {
-                    self.prompt = Some(self.prompt_state(*current));
+                    self.open_prompt(*current, false);
                 }
                 self.status(
                     Severity::Warning,
@@ -2957,10 +2972,16 @@ impl Controller {
         let plain = !key.ctrl && !key.alt && !key.super_key;
         let armed = state.armed();
         let answer = if let Some(ask) = &mut state.ui.ask {
-            // An agent decides when this one appears, so no letter answers it, and keys
-            // that may be meant for the text do not even aim.
+            // No letter answers this one, and none runs as a command behind it.
             match (key.key, key.printable_char()) {
-                (LogicalKey::Tab | LogicalKey::Left | LogicalKey::Right, _) if plain && armed => {
+                (
+                    LogicalKey::Tab
+                    | LogicalKey::Left
+                    | LogicalKey::Right
+                    | LogicalKey::Up
+                    | LogicalKey::Down,
+                    _,
+                ) if plain => {
                     ask.on_yes = !ask.on_yes;
                     state.moved_at = Some(Instant::now());
                     self.bump();
@@ -2970,6 +2991,10 @@ impl Controller {
                 (LogicalKey::Enter, _) if plain => {
                     let rested = state.moved_at.is_none_or(|at| at.elapsed() >= CHOICE_REST);
                     (armed && rested).then_some(ask.on_yes)
+                }
+                (LogicalKey::Escape, _) if ask.can_wait => {
+                    self.put_prompt_aside();
+                    return true;
                 }
                 (LogicalKey::Escape, _) => Some(false),
                 _ => {
@@ -2992,6 +3017,25 @@ impl Controller {
             }
         }
         true
+    }
+
+    /// Text that is no answer: whoever writes it must stop first.
+    fn typed_into_prompt(&mut self) {
+        let Some(state) = &mut self.prompt else {
+            return;
+        };
+        state.opened_at = Instant::now();
+        if let Some(ask) = &mut state.ui.ask {
+            ask.on_yes = false;
+        }
+        self.settle_prompt();
+    }
+
+    /// A question that opened on its own makes way for whoever goes on with their work.
+    fn dismiss_uninvited(&mut self) {
+        if self.prompt.as_ref().is_some_and(PromptState::is_uninvited) {
+            self.put_prompt_aside();
+        }
     }
 
     /// Text buffers with unsaved changes.
@@ -3500,6 +3544,7 @@ impl EditorHost for Controller {
 
     fn handle_key(&mut self, key: KeyInput) -> bool {
         self.note_input();
+        self.dismiss_uninvited();
         let used = if self.prompt.is_some() {
             self.prompt_key(key)
         } else if let Some(used) = self.quit_confirm_key(key) {
@@ -3540,6 +3585,9 @@ impl EditorHost for Controller {
     }
 
     fn ime_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>) {
+        if !text.is_empty() {
+            self.dismiss_uninvited();
+        }
         let in_buffer = self.ws.mode() == Mode::Insert
             && !self.overlay_takes_text()
             && self.prompt.is_none()
@@ -3556,6 +3604,10 @@ impl EditorHost for Controller {
     /// the `:` line, or the buffer in Insert mode.
     fn ime_commit(&mut self, text: &str) {
         self.ws.set_ime_preedit(None);
+        if !text.is_empty() {
+            self.dismiss_uninvited();
+            self.typed_into_prompt();
+        }
         if text.is_empty()
             || self.prompt.is_some()
             || (self.canvas_owner().is_some() && !self.overlay_takes_text())

@@ -184,7 +184,7 @@ While a client is connected or a live module runs, a bar at the bottom of the wi
 | **Resume** | Brings them back. | `:live resume` |
 | **Keep** | Turns live modules into plugins after you approve them. If only the look changed, it writes that to `config.mr`. | `:live keep` |
 | **Keep the look** | Writes look changes to `config.mr`. Click a look change in the bar to find this button. | `:live keep look` |
-| **End** | Disconnects the clients and removes everything you did not keep. The button asks for a second click if there is something to lose. | `:live end` |
+| **End** | Stops the agents, disconnects the clients and removes everything you did not keep. The button asks for a second click if there is something to lose. | `:live end` |
 
 `Ctrl+Alt+Escape` (`Ctrl+Option+Escape` on a Mac) pauses at any time, also while Zeile asks you something. Use it when a module gets in your way. If a client is just asking to connect, this also denies it. Resuming takes a click, the command, or Enter in the Ask field once you typed a wish.
 
@@ -238,9 +238,17 @@ Some things need another answer from you for each module:
 - run something in a terminal, change Git or a pull request, or switch the project
 - send a signal to an installed plugin
 
-While you type, a question about a live module waits in the live bar. Choose **Review** there, or press `F6` to reach it. Without typing for three seconds, and with the Ask field closed, the permission window opens on its own. If you type on, the window goes away, your text goes where you were typing, and the question is back in the bar.
+Zeile asks you in a window. This window opens on its own once, after you have not typed for three seconds. It never takes the keyboard. Every key does what it did before, also Enter and Escape: the window goes away, and the question waits in the live bar. There it says who needs your permission.
 
-**Deny** is selected first. Choose with `Tab` or the left and right arrow keys, wait half a second and press Enter. If you press Enter too early, your choice stays and the half second starts again. Typing never allows anything.
+You can answer in three ways:
+
+- Click **Deny** or **Allow** in the window.
+- Press `F6` while the window is open. Now it has the keyboard.
+- Choose **Review** in the live bar. This opens the window with the keyboard in it.
+
+With the keyboard in the window, **Deny** is selected first. Choose with `Tab` or the arrow keys, wait half a second and press Enter. If you press Enter too early, your choice stays and the half second starts again. `Escape` closes the window without an answer, and the question waits in the bar. Letters do nothing there.
+
+The window that asks whether a client may connect works the same way.
 
 If you deny this, the agent cannot send the same code again on its own. Ask the agent for it again if you change your mind, and Zeile shows the question once more.
 

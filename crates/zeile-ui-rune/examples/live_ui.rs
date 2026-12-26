@@ -2,8 +2,8 @@
 //!
 //! `cargo run -p zeile-ui-rune --example live_ui -- SCENE [light] [RUNE FLAGS...]`, for
 //! example `... -- card light --snap card.png --size 1280x800 --scale 2 --settle`. Scenes:
-//! `bar`, `idle`, `card`, `paused`, `ask`, `eval`, `grant`, `waiting`, `approve`, `keep`,
-//! `replace`, `pulse`, `follow`, `edit`, `conflict`, `quit`, `first`, `nobody`, `working`,
+//! `bar`, `idle`, `card`, `paused`, `ask`, `eval`, `grant`, `waiting`, `approve`,
+//! `answering`, `keep`, `replace`, `pulse`, `follow`, `edit`, `conflict`, `quit`, `first`, `nobody`, `working`,
 //! `news`, `question`, `failed`, `start`, `permission`, `stopped`.
 
 use std::path::PathBuf;
@@ -351,7 +351,7 @@ fn stage(host: &mut SimpleHost, scene: &str) {
                 continues: vec![format!("{LIVE_PREFIX}timer")],
             });
         }
-        "approve" => host.set_capability_prompt(Some(CapabilityPrompt {
+        "approve" | "answering" => host.set_capability_prompt(Some(CapabilityPrompt {
             plugin: format!("{LIVE_PREFIX}timer"),
             lines: vec!["Change the text of the open file in one undoable step".to_owned()],
             ask: Some(CapabilityAsk {
@@ -360,6 +360,7 @@ fn stage(host: &mut SimpleHost, scene: &str) {
                 yes: "Allow".to_owned(),
                 ready: true,
                 can_wait: true,
+                entered: scene == "answering",
                 ..CapabilityAsk::default()
             }),
             ..CapabilityPrompt::default()

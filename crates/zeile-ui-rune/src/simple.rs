@@ -139,6 +139,11 @@ impl SimpleHost {
             LiveCmd::Grant { .. } | LiveCmd::Deny { .. } => live.grant = None,
             LiveCmd::Stop { session } => live.clients.retain(|c| c.session != *session),
             LiveCmd::DismissNews { .. } => live.news = None,
+            LiveCmd::EnterPrompt => {
+                if let Some(ask) = self.capability.as_mut().and_then(|p| p.ask.as_mut()) {
+                    ask.entered = true;
+                }
+            }
             LiveCmd::PutAside => {
                 if let Some(prompt) = self.capability.take() {
                     live.permission = Some(crate::live::LivePermission {
@@ -904,7 +909,8 @@ impl EditorHost for SimpleHost {
 
     fn ime_commit(&mut self, text: &str) {
         self.ws.set_ime_preedit(None);
-        if self.ws.mode() == Mode::Insert && !text.is_empty() {
+        let free = self.capability.is_none();
+        if free && self.ws.mode() == Mode::Insert && !text.is_empty() {
             self.ws
                 .execute_command(CommandId::InsertText(text.to_owned()));
         }

@@ -258,13 +258,21 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         root = root.child(toasts);
     }
     root = root.children(crate::live::top_layer(s, &t, cx));
+    let window = cx.window_size();
+    let mut question = None;
     if let Some(p) = s.host.capability_prompt() {
-        root = root.child(capability_modal(&t, p, cx.window_size()));
+        let modal = capability_modal(&t, p, window);
+        if p.ask.as_ref().is_some_and(|ask| ask.can_wait) {
+            question = Some(modal);
+        } else {
+            root = root.child(modal);
+        }
     } else if let Some(q) = s.host.quit_confirm() {
-        root = root.child(quit_modal(&t, q, cx.window_size()));
-    } else if let Some(prompt) = crate::live::prompt(s, &t, cx.window_size()) {
-        root = root.child(prompt);
+        root = root.child(quit_modal(&t, q, window));
+    } else {
+        question = crate::live::prompt(s, &t, window);
     }
+    root = root.children(crate::live::question(s, cx, question));
     s.panel_inputs.end_frame();
     root
 }

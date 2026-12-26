@@ -237,8 +237,10 @@ pub enum LiveCmd {
     Review {
         module: String,
     },
-    /// The person types on: take the open question down, and keep it in
-    /// [`LiveUi::permission`] until the next pause.
+    /// Give the open question the keyboard: the person pressed F6.
+    EnterPrompt,
+    /// Take the open question down without an answer: the person types on, or wants to
+    /// decide later. It waits in [`LiveUi::permission`].
     PutAside,
     /// Keep one module, or all of them, by installing it the usual way. An empty name
     /// keeps the live look instead, by writing it to `config.mr`.

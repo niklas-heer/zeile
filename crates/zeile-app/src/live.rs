@@ -164,6 +164,8 @@ pub(crate) struct LiveState {
     keeping: BTreeMap<String, keep::Keeping>,
     /// Modules the person edits in a tab.
     tabs: BTreeMap<BufferId, edit::Tab>,
+    /// Questions that opened on their own already and still wait.
+    opened: Vec<Question>,
     /// When the person last said no to a change.
     denied_at: Option<Instant>,
     /// What came of the last permission, until its agent has looked again.
@@ -171,6 +173,18 @@ pub(crate) struct LiveState {
     /// Wishes that reached no agent, for the field to give them back.
     refused_asks: u64,
     news: Option<News>,
+}
+
+/// One version of a module that waits for the person's permission.
+struct Question {
+    module: String,
+    source_hash: String,
+}
+
+impl Question {
+    fn is(&self, request: &ApprovalRequest) -> bool {
+        self.module == request.name && self.source_hash == request.source_hash
+    }
 }
 
 /// What an agent said when it was done.
@@ -519,7 +533,7 @@ impl Controller {
         let quiet = self.studio.last_input.map(|at| at + PROMPT_QUIET);
         let denied = self.live.denied_at.map(|at| at + session::DENIED_FOR);
         // One that cannot open yet has no time either: what it waits for wakes the window.
-        let opens = self.prompt.is_none() && !self.live.questions_held && self.live_prompt_waits();
+        let opens = self.live_question_opens();
         let prompt = opens.then(|| quiet.max(denied)).flatten();
         let ready = self
             .prompt
@@ -1596,6 +1610,7 @@ impl Controller {
             LiveCmd::Pause => self.pause_live(),
             LiveCmd::Resume => self.resume_live(),
             LiveCmd::Review { module } => self.review_permission(&module),
+            LiveCmd::EnterPrompt => self.enter_prompt(),
             LiveCmd::PutAside => self.put_prompt_aside(),
             LiveCmd::Keep { module } => self.keep_live(module.as_deref()),
             LiveCmd::End { session } => {
@@ -1700,12 +1715,24 @@ impl Controller {
         } else if self.prompt.is_none()
             && let Some(request) = request
         {
-            self.open_prompt(request);
+            self.open_prompt(request, true);
         }
     }
 
-    /// The person typed on, so the question goes back to waiting.
-    fn put_prompt_aside(&mut self) {
+    /// The person goes to the open question: Deny is chosen, and nothing counts for a moment.
+    fn enter_prompt(&mut self) {
+        if let Some(state) = &mut self.prompt
+            && let Some(ask) = &mut state.ui.ask
+        {
+            (ask.entered, ask.on_yes, ask.ready) = (true, false, false);
+            state.opened_at = Instant::now();
+            state.moved_at = None;
+            self.bump();
+        }
+    }
+
+    /// The question goes back to waiting, without an answer.
+    pub(crate) fn put_prompt_aside(&mut self) {
         let asks = self.prompt.as_ref().and_then(|p| p.ui.ask.as_ref());
         if asks.is_some_and(|ask| ask.can_wait) {
             self.prompt = None;
@@ -1720,13 +1747,34 @@ impl Controller {
 
     /// Whether the prompt for `plugin` may open now. Files the person changed themselves
     /// ask at once; an agent's change waits until nobody is typing.
-    pub(crate) fn may_prompt_for(&self, plugin: &str) -> bool {
-        if self.live.work.approving(plugin) {
+    pub(crate) fn may_prompt_for(&self, request: &ApprovalRequest) -> bool {
+        if self.live.work.approving(&request.name) {
             // The person just said yes, and it is starting.
             return false;
         }
-        !self.is_live(plugin)
-            || (!self.live.paused && self.typing_paused() && !self.live_denied_lately())
+        !self.is_live(&request.name)
+            || (!self.live.paused
+                && !self.live.opened.iter().any(|q| q.is(request))
+                && self.typing_paused()
+                && !self.live_denied_lately())
+    }
+
+    /// A question about a live change opens on its own. It does so once: whoever has seen it
+    /// and went on has it in the bar.
+    pub(crate) fn note_live_question(&mut self, request: &ApprovalRequest) {
+        self.live.opened.push(Question {
+            module: request.name.clone(),
+            source_hash: request.source_hash.clone(),
+        });
+    }
+
+    /// Whether a question waits for a pause in typing to open on its own.
+    fn live_question_opens(&self) -> bool {
+        let opened = |r: &ApprovalRequest| self.live.opened.iter().any(|q| q.is(r));
+        self.prompt.is_none()
+            && !self.live.paused
+            && !self.live.questions_held
+            && self.live_requests().any(|r| !opened(&r))
     }
 
     /// An agent told no could send the same thing in other words. It waits before the
@@ -1764,11 +1812,12 @@ impl Controller {
             self.prompt = None;
             self.bump();
         }
-        if self.prompt.is_none()
-            && self.live_prompt_waits()
-            && self.typing_paused()
-            && !self.live_denied_lately()
-        {
+        if !self.live.opened.is_empty() {
+            let waiting = self.plugins.pending_approvals();
+            let opened = &mut self.live.opened;
+            opened.retain(|q| waiting.iter().any(|r| q.is(r)));
+        }
+        if self.live_question_opens() && self.typing_paused() && !self.live_denied_lately() {
             self.next_prompt();
         }
         self.settle_prompt();

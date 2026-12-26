@@ -422,7 +422,7 @@ fn more_than_the_module_may_do_asks_and_a_no_keeps_the_text() {
             w.say_yes();
         } else {
             w.rest();
-            w.key(KeyInput::new(LogicalKey::Escape));
+            w.say_no();
         }
         w.until("the answer", |w| {
             w.c.plugins.pending_approvals().is_empty() && (w.shown() == "Acting") == allowed
