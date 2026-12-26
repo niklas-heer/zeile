@@ -266,8 +266,11 @@ fn a_version_that_does_not_work_changes_nothing_and_shows_where() {
     // The marks follow the text until it works, without another save.
     w.retype(tab, "import editor\n", "import editor\n\n");
     w.until("the mark one line down", |w| w.marks(tab) == [line + 1]);
+    assert!(w.status_text().starts_with("tally was not changed: "));
     w.retype(tab, "Ad,", "\"Plus\",");
-    w.until("a clean text", |w| w.marks(tab).is_empty());
+    // What it said was wrong is no longer wrong.
+    w.until("a clean text", |w| w.status_text().is_empty());
+    assert!(w.marks(tab).is_empty());
     assert!(w.unsaved(tab), "checking is not saving");
     w.save(tab);
     assert_eq!(w.state(TALLY), r#"{"count":1}"#);
