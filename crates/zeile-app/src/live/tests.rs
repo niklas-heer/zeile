@@ -1514,3 +1514,18 @@ fn a_rollback_is_shown_while_another_change_waits() {
         "{states:?}"
     );
 }
+
+#[test]
+fn undo_puts_the_session_back_under_the_other() {
+    let mut w = Window::open("live-style-order");
+    let mut one = w.granted("One", LiveScope::Interface);
+    let mut two = w.granted("Two", LiveScope::Interface);
+    w.style(&mut one, json!({"theme": "zeile-light"})).unwrap();
+    w.style(&mut two, json!({"theme": "catppuccin-mocha"}))
+        .unwrap();
+    // The session that changed something last has its whole style on top.
+    w.style(&mut one, json!({"font_size": 22})).unwrap();
+    assert_eq!(w.c.theme_id, "zeile-light");
+    w.call(&mut one, LiveRequest::Undo { name: None }).unwrap();
+    assert_eq!(w.c.theme_id, "catppuccin-mocha");
+}

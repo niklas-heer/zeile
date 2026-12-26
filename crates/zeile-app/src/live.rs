@@ -666,7 +666,7 @@ impl Controller {
                 } else {
                     LiveChangeState::Applied
                 },
-                before: Before::new(),
+                before: Before::default(),
             });
             self.drop_expired_changes(name);
         }

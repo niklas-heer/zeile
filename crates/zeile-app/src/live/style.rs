@@ -186,8 +186,14 @@ fn apply(cfg: &mut EditorConfig, id: &str, value: &Value) -> Result<(), String> 
     Ok(())
 }
 
-/// Overrides of one session before a change: `None` for a setting it did not override.
-pub(super) type Before = BTreeMap<String, Option<Value>>;
+/// What a session's style was before a change.
+#[derive(Default)]
+pub(super) struct Before {
+    /// The settings it changed: `None` for one it did not override.
+    settings: BTreeMap<String, Option<Value>>,
+    /// Where the session stood among the others.
+    styled: u64,
+}
 
 /// The theme on screen in place of the person's.
 struct ThemeOver {
@@ -286,7 +292,10 @@ impl Controller {
         let Some(own) = self.live.sessions.get_mut(session) else {
             return Ok(());
         };
-        let mut before = Before::new();
+        let mut before = Before {
+            settings: BTreeMap::new(),
+            styled: own.styled,
+        };
         for (id, value) in settings {
             let new = (!value.is_null()).then_some(value);
             let old = own.style.get(&id).cloned();
@@ -297,14 +306,14 @@ impl Controller {
                 Some(value) => own.style.insert(id.clone(), value),
                 None => own.style.remove(&id),
             };
-            before.insert(id, old);
+            before.settings.insert(id, old);
         }
-        if before.is_empty() {
+        if before.settings.is_empty() {
             return Ok(());
         }
         own.styled = order;
         let client = own.client.clone();
-        let ids: Vec<&str> = before.keys().map(String::as_str).collect();
+        let ids: Vec<&str> = before.settings.keys().map(String::as_str).collect();
         let note = match ids.as_slice() {
             [id] => match own.style.get(*id) {
                 Some(value) => format!("{id}: {}", value.to_string().trim_matches('"')),
@@ -331,10 +340,12 @@ impl Controller {
         Ok(())
     }
 
-    /// Puts a session's overrides back to what they were before a change.
+    /// Puts a session's overrides, and their place among those of other sessions, back to
+    /// what they were before a change.
     pub(super) fn restore_live_style(&mut self, session: &str, before: Before) {
         if let Some(own) = self.live.sessions.get_mut(session) {
-            for (id, value) in before {
+            own.styled = before.styled;
+            for (id, value) in before.settings {
                 match value {
                     Some(value) => own.style.insert(id, value),
                     None => own.style.remove(&id),
