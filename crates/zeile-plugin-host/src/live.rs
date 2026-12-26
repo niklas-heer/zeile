@@ -695,7 +695,9 @@ impl PluginSupervisor {
             return Err(error(
                 LiveErrorCode::Denied,
                 format!(
-                    "The person already said no to exactly this source. Work without: {}",
+                    "The person said no to exactly this source. Do not send it again on your \
+                     own: ask them first. Once they ask you for it in Zeile, you can send it \
+                     again. Until then work without: {}",
                     asks.describe().join("; ")
                 ),
             ));
@@ -949,6 +951,12 @@ impl PluginSupervisor {
         let name = self.owned_live(session, name)?.name.clone();
         self.unload(&name);
         Ok(name)
+    }
+
+    /// The person asked `session` for something new, so what they said no to before may be
+    /// sent again. It still needs their approval.
+    pub fn forgive_live_session(&mut self, session: &str) {
+        self.live_denied.remove(session);
     }
 
     /// Remove every module of a session that ended. Returns their plugin names.

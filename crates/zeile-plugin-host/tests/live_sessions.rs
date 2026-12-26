@@ -540,7 +540,19 @@ fn a_denied_change_is_gone_and_does_not_ask_again() {
     let prepared = prepare(job(&sup, A, "c", &asks, Some(1)).unwrap()).unwrap();
     let error = sup.commit_live(prepared, None, String::new()).unwrap_err();
     assert_eq!(error.code, LiveErrorCode::Denied);
+    assert!(error.message.contains("ask them"), "{error:?}");
     assert!(sup.pending_approvals().is_empty());
+
+    // Once the person asks for more, it may ask them again. Others gain nothing.
+    sup.forgive_live_session(B);
+    let prepared = prepare(job(&sup, A, "c", &asks, Some(1)).unwrap()).unwrap();
+    assert!(sup.commit_live(prepared, None, String::new()).is_err());
+    sup.forgive_live_session(A);
+    assert!(matches!(
+        put(&mut sup, "c", &asks, Some(1)).health,
+        LiveHealth::NeedsApproval { .. }
+    ));
+    sup.deny_pending("live_c").unwrap();
 
     // An update that is denied leaves the previous generation running.
     let other = counter("u", 1, "let _ = editor.apply_edits(\"\")", "");
@@ -562,7 +574,7 @@ fn a_denied_change_is_gone_and_does_not_ask_again() {
         sup.commit_live(prepare(edit).unwrap(), None, String::new())
             .unwrap(),
     );
-    assert_eq!((module.generation, module.health), (3, LiveHealth::Running));
+    assert_eq!((module.generation, module.health), (4, LiveHealth::Running));
     assert_eq!(sup.lockfile(), &lockfile);
 }
 
