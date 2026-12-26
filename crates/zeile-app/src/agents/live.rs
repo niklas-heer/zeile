@@ -17,11 +17,14 @@ in front of them. They want the running Zeile window changed, so use the tools o
 turn, send the generation you last saw as `base`. `zeile_status` also lists what another agent \
 made before you: it is yours now, so read it with `zeile_source` and change it. Leave the files of this project alone \
 unless they ask you to change them. When you are done, start your last message with one short \
-sentence that says what is new and where it is, in words for someone who does not read code: \
-Zeile shows them that sentence.";
+sentence that says what is new and where it is, in words for someone who does not read code. \
+If something does not work or nothing changed, say so in the second one. Zeile shows them only \
+the first two or three short sentences.";
 
 /// Most characters of an agent's answer that the window shows.
 const ANSWER_CHARS: usize = 240;
+/// Its first sentence can take all of that. More of them come with it up to this many.
+const SHORT_CHARS: usize = 160;
 
 #[derive(Default)]
 pub(super) struct Live {
@@ -621,9 +624,9 @@ impl Controller {
     }
 }
 
-/// What a person needs to read of `answer`, as plain text: its first sentence that says
-/// something, and what it asks them. `true` when it asks. With `last`, the first sentence of
-/// its last paragraph.
+/// What a person needs to read of `answer`, as plain text: its first three sentences that say
+/// something, if they are short, and what it asks them. `true` when it asks. With `last`, it
+/// starts at the last paragraph.
 fn first_words(answer: &str, last: bool) -> (String, bool) {
     let paragraphs = paragraphs(answer);
     let skip = if last {
@@ -641,12 +644,26 @@ fn first_words(answer: &str, last: bool) -> (String, bool) {
     let mut all = paragraphs[skip..].iter().flat_map(|p| sentences(p));
     // “Done.” says nothing yet.
     let says = |s: &String| s.split_whitespace().count() > 2 && !asks(s);
-    let first = all.clone().find(says);
+    let mut telling = all.clone().filter(says);
+    let first = telling.next();
+    let more = telling.take(if question.is_some() { 1 } else { 2 });
     let first = first.or_else(|| question.clone()).or_else(|| all.next());
     let mut text = first.unwrap_or_default();
     let asks = question.is_some();
-    if let Some(question) = question.filter(|q| *q != text) {
-        text = format!("{} {question}", cut(&text, ANSWER_CHARS / 2));
+    let question = question.filter(|q| *q != text);
+    let max = question.as_ref().map_or(SHORT_CHARS, |_| ANSWER_CHARS / 2);
+    for (i, more) in more.enumerate() {
+        let room = max.saturating_sub(text.chars().count() + 1);
+        let fits = more.chars().count() <= room;
+        if fits || i == 0 && room > 20 {
+            text = format!("{text} {}", cut(&more, room));
+        }
+        if !fits {
+            break;
+        }
+    }
+    if let Some(question) = question {
+        text = format!("{} {question}", cut(&text, max));
     }
     (cut(text.trim(), ANSWER_CHARS), asks)
 }
@@ -1381,7 +1398,7 @@ exit "$(cat end-$n)"
         c.on_agent_stream(&t.id, AgentStreamEvent::ToolCall(AgentToolCall::default()));
         done(&mut c, &t.id, "There is a timer now. It has two buttons.");
         let news = c.live_news().unwrap().clone();
-        assert_eq!(news.text, "There is a timer now.");
+        assert_eq!(news.text, "There is a timer now. It has two buttons.");
         assert_eq!(news.client, "Codex CLI");
         assert!(!news.asks && !news.failed);
         let turns = &c.agents.thread(&t.id).unwrap().turns;
@@ -1399,11 +1416,11 @@ exit "$(cat end-$n)"
     }
 
     #[test]
-    fn the_answer_to_a_wish_is_its_first_sentence_and_its_question() {
+    fn the_answer_to_a_wish_is_its_first_sentences_and_its_question() {
         for (answer, shown, asks) in [
             (
                 "The **timer** is on the [right](x.md). It takes `25` minutes.\n\nAll tests pass.",
-                "The timer is on the right.",
+                "The timer is on the right. It takes 25 minutes. All tests pass.",
                 false,
             ),
             (
@@ -1423,8 +1440,14 @@ exit "$(cat end-$n)"
             ),
             (
                 "It ticks now. It is blue. Should it make a sound? I can add one.",
-                "It ticks now. Should it make a sound?",
+                "It ticks now. It is blue. Should it make a sound?",
                 true,
+            ),
+            (
+                "The count is there. It is wrong for files with tabs. One. Two more words. \
+                 Three more words here.",
+                "The count is there. It is wrong for files with tabs. Two more words.",
+                false,
             ),
             ("Which side?\n\n- left\n- right", "Which side?", true),
             (
@@ -1440,6 +1463,14 @@ exit "$(cat end-$n)"
         // An agent that says it all before its last step.
         let told = "I read the guide first.\n\nThe timer is there. Enjoy it.";
         assert_eq!(first_words(told, true).0, "The timer is there.");
+        // The second one may matter most, so it is at least begun.
+        let long = format!(
+            "It counts. It is there now. But {}not yet.",
+            "for some files ".repeat(20)
+        );
+        let (text, _) = first_words(&long, false);
+        assert!(text.starts_with("It is there now. But for some"), "{text}");
+        assert!(text.ends_with('…') && text.chars().count() <= SHORT_CHARS);
         for endless in ["é".repeat(500), "Wort ".repeat(200)] {
             let (text, _) = first_words(&format!("{endless} Really?"), false);
             assert!(text.chars().count() <= ANSWER_CHARS, "{text}");
@@ -1769,10 +1800,46 @@ exit "$(cat end-$n)"
         t.c.poll(0.0);
         let news = t.c.live_ui().unwrap().news.clone().unwrap();
         assert_eq!(news.modules, ["live_second"]);
+        assert!(!news.unchanged);
         t.c.live_command(LiveCmd::DismissNews { id: news.id - 1 });
         assert!(t.c.live_news().is_some(), "another one was dismissed");
         t.c.live_command(LiveCmd::DismissNews { id: news.id });
         assert!(t.c.live_news().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_card_says_when_nothing_changed() {
+        let mut t = Turns::new("live-news-nothing");
+        t.c.agents.open = false;
+        t.token();
+        t.end(0);
+        t.settled(ThreadStatus::Done);
+        // Only looks, puts a module, takes it away again.
+        for (what, unchanged) in [("look", true), ("put", false), ("remove", false)] {
+            t.c.ask_live_agent(what).unwrap();
+            let token = t.token();
+            let mut agent = t.connect(&token).unwrap();
+            let request = match what {
+                "look" => LiveRequest::Status,
+                "put" => LiveRequest::Put {
+                    name: "first".into(),
+                    source: EMPTY.into(),
+                    base: None,
+                    place: Some(LivePlace::Right),
+                    reset: false,
+                    dry_run: false,
+                    note: String::new(),
+                },
+                _ => LiveRequest::Remove {
+                    name: "first".into(),
+                },
+            };
+            t.call(&mut agent, request).unwrap();
+            t.end(0);
+            t.settled(ThreadStatus::Done);
+            assert_eq!(t.c.live_news().unwrap().unchanged, unchanged, "{what}");
+        }
     }
 
     #[test]

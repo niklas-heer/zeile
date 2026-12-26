@@ -170,6 +170,9 @@ pub(crate) struct LiveState {
     denied_at: Option<Instant>,
     /// What came of the last permission, until its agent has looked again.
     answered: Option<prompt::Answered>,
+    /// When the agent of a thread last changed something, by [`Controller::live_mark`]. Its
+    /// session may be gone when the card needs this.
+    touched: BTreeMap<String, u64>,
     /// Wishes that reached no agent, for the field to give them back.
     refused_asks: u64,
     news: Option<News>,
@@ -248,7 +251,18 @@ impl LiveState {
         self.dirty = true;
     }
 
+    /// `session` changed something, or took it away.
+    fn touch(&mut self, session: &str) {
+        let now = self.id();
+        if let Some(thread) = self.sessions.thread(session) {
+            self.touched.insert(thread.to_owned(), now);
+        }
+    }
+
     fn record(&mut self, change: Change) {
+        if !change.yours {
+            self.touch(&change.session);
+        }
         self.changes.push(change);
         while self.changes.len() > MAX_CHANGES {
             // What still waits for the person is needed for their answer.
@@ -489,16 +503,20 @@ impl Controller {
 
     /// Shows what the agent of `thread` said, with the modules it changed after `mark`.
     pub(crate) fn show_live_news(&mut self, thread: &str, mark: u64, mut view: LiveNews) {
+        let touched = self.live.touched.remove(thread).is_some_and(|at| at > mark);
         let session = self.live.sessions.of_thread(thread).map(|s| s.id.clone());
         let changes = self.live.changes.iter().rev();
         let made = |c: &&Change| c.id > mark && !c.yours && session.as_ref() == Some(&c.session);
         let mut about = Vec::new();
+        let mut failed = true;
         for c in changes.filter(made) {
             about.push(c.id);
+            failed &= matches!(c.state, LiveChangeState::RolledBack(_));
             if !c.module.is_empty() && !view.modules.contains(&c.module) {
                 view.modules.push(c.module.clone());
             }
         }
+        view.unchanged = !touched || failed && !about.is_empty();
         if let Some(answered) = self.live.answered.take()
             && session.as_ref() == Some(&answered.session)
         {
@@ -796,6 +814,7 @@ impl Controller {
                 own.and_then(|name| self.plugins.remove_live(Some(&session), &name))
                     .map(|name| {
                         self.forget_changes(&name);
+                        self.live.touch(&session);
                         self.live_module_gone(&name);
                         self.arrange_live_modules();
                         self.live
@@ -1415,6 +1434,7 @@ impl Controller {
         };
         let module = self.live.changes[i].module.clone();
         self.undo_change(i, Some(session))?;
+        self.live.touch(session);
         self.live.sessions.acted(session, "undid a change".into());
         if module.is_empty() {
             return Ok(self.live_status(session));

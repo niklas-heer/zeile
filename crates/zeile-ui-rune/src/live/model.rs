@@ -103,6 +103,8 @@ pub struct LiveNews {
     pub failed: bool,
     /// The person stopped it before it got to `wish`.
     pub stopped: bool,
+    /// Whatever it says, the window is as it was before the wish.
+    pub unchanged: bool,
     /// The modules it changed for this wish, by plugin name, the latest first.
     pub modules: Vec<String>,
 }

@@ -1858,6 +1858,15 @@ fn an_answer_shows_the_way_to_the_panel_and_to_the_next_wish() {
     assert_eq!(text(&rt), "xone\ntwo\nthree\n", "it takes no focus");
     let said = el(&rt, "live-news-text");
     assert_eq!(said.text.as_deref(), Some("A timer is there."));
+    let head = |rt: &Runtime<UiState>| el(rt, "live-news").label.unwrap_or_default();
+    assert_eq!(head(&rt), "Claude is done");
+    let unchanged = |rt: &mut Runtime<UiState>, on| {
+        change_live(rt, |l| l.news.as_mut().unwrap().unchanged = on);
+        wait(rt, 0.1);
+    };
+    unchanged(&mut rt, true);
+    assert_eq!(head(&rt), "Claude changed nothing");
+    unchanged(&mut rt, false);
     // The panel that is gone is not offered.
     assert_eq!(
         el(&rt, "live-news-show").label.as_deref(),

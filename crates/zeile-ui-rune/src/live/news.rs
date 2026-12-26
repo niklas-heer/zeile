@@ -88,6 +88,9 @@ pub(super) fn card(s: &UiState, t: &Theme, cx: &Cx<UiState>, layout: &EditorLayo
         LiveNews { failed: true, .. } => format!("{client} could not finish"),
         LiveNews { stopped: true, .. } => format!("{client} stopped"),
         LiveNews { asks: true, .. } => format!("{client} asks"),
+        LiveNews {
+            unchanged: true, ..
+        } => format!("{client} changed nothing"),
         _ => format!("{client} is done"),
     };
     let said = match (&news.needs, &news.answered) {
