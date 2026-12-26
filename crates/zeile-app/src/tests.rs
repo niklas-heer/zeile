@@ -3384,12 +3384,56 @@ fn the_bundled_morrow_tools_run_in_isolated_scenes() {
 }
 
 #[test]
+fn the_live_scene_shows_real_modules_and_leaves_with_them() {
+    let dir = test_dir("live-scene");
+    let mut c = Controller::new(ControllerOptions::isolated(&dir));
+    for _ in 0..2 {
+        c.apply_scene("live");
+        assert_eq!(c.live_dock_names(), ["live_function_map"]);
+        let map = &c.plugins.view("live_function_map").unwrap().panel;
+        let rows: Vec<_> = map.nodes.iter().map(|n| n.text.as_str()).collect();
+        assert!(rows.contains(&"parse_line"), "{rows:?}");
+        let status: Vec<_> = c
+            .surface_items()
+            .iter()
+            .filter(|i| i.plugin == "live_commit_size")
+            .map(|i| i.node.text.as_str())
+            .collect();
+        assert_eq!(status, ["+5 −1 to commit"]);
+
+        // The bar has the agent and three changes. Nobody could have connected.
+        let ui = c.live_ui().unwrap();
+        assert_eq!(ui.clients[0].name, "Claude Code");
+        assert_eq!(ui.changes.len(), 3);
+        assert!(ui.grant.is_none() && ui.pulses.is_empty());
+        assert!(c.live_socket().is_none());
+    }
+    c.apply_scene("code");
+    assert!(c.live_ui().is_none());
+    assert!(c.plugins.live_modules().is_empty());
+    assert!(
+        c.surface_items()
+            .iter()
+            .all(|i| i.plugin != "live_commit_size")
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_function_map_example_passes_its_tests() {
+    let source = include_str!("../../../examples/function_map/src/function_map.mr");
+    let module = zeile_protocol::compile_module(source, true).unwrap();
+    let report = morrow::run_tests(&module.program, morrow::Limits::default());
+    assert!(report.passed >= 5 && report.failed == 0, "{report:?}");
+}
+
+#[test]
 fn the_shell_scenes_show_what_they_promise() {
     let dir = test_dir("shell-scenes");
     let mut c = Controller::new(ControllerOptions::isolated(&dir));
     assert_eq!(
         crate::scenes::SCENES.len(),
-        41,
+        42,
         "all headless scenes including the programmable editor examples"
     );
 

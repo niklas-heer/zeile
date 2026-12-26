@@ -16,6 +16,7 @@
 
 pub(crate) mod guide;
 mod keep;
+mod scene;
 mod session;
 mod style;
 #[cfg(all(test, unix))]
