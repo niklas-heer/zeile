@@ -1092,43 +1092,22 @@ impl Controller {
                 return;
             }
             let req = state.request.clone();
-            let result = self.plugins.approve_pending_checked(
-                &req.name,
-                &req.source_hash,
-                &req.added_capabilities,
-            );
-            match result {
-                Ok(()) if self.is_live(plugin) => {
-                    self.prompt = None;
-                    self.start_approved_live(plugin, req.capabilities.externs);
-                    self.status(Severity::Info, format!("approved {plugin}"));
-                }
-                Ok(()) => {
-                    self.prompt = None;
-                    if let Some(path) = &self.opts.lockfile_path {
-                        let _ = self.plugins.lockfile().save(path);
+            self.prompt = None;
+            if self.is_live(plugin) {
+                let result = self.plugins.approve_pending_checked(
+                    &req.name,
+                    &req.source_hash,
+                    &req.added_capabilities,
+                );
+                match result {
+                    Ok(()) => {
+                        self.start_approved_live(plugin, req.capabilities.externs);
+                        self.status(Severity::Info, format!("approved {plugin}"));
                     }
-                    self.refresh_plugin_now(plugin);
-                    if self.config.config().layout.sidebar_panel == plugin {
-                        self.mount_layout_panel();
-                    }
-                    self.status(Severity::Info, format!("approved plugin {plugin}"));
-                    self.kept_decided(plugin);
+                    Err(e) => self.approval_refused(plugin, e),
                 }
-                Err(ApproveError::Stale { current, .. }) => {
-                    // A hot reload changed what is waiting: show that instead, re-armed.
-                    self.prompt = Some(self.prompt_state(*current));
-                    self.status(
-                        Severity::Warning,
-                        "Plugin changed on disk; review updated capabilities",
-                    );
-                    return;
-                }
-                Err(ApproveError::NotPending(_)) => self.prompt = None,
-                Err(e) => {
-                    self.prompt = None;
-                    self.status(Severity::Error, format!("plugin {plugin}: {e}"));
-                }
+            } else {
+                self.start_approved(req);
             }
         } else {
             self.prompt = None;
@@ -1150,6 +1129,38 @@ impl Controller {
                 Err(e) => self.status(Severity::Error, format!("plugin {plugin}: {e}")),
             }
         }
+        self.refresh_inspector();
+        self.next_prompt();
+    }
+
+    /// The approval of `plugin` did not count, because something else waits by now.
+    pub(crate) fn approval_refused(&mut self, plugin: &str, error: ApproveError) {
+        match error {
+            ApproveError::Stale { current, .. } => {
+                // A hot reload changed what is waiting: show that instead, re-armed.
+                if self.prompt.is_none() {
+                    self.prompt = Some(self.prompt_state(*current));
+                }
+                self.status(
+                    Severity::Warning,
+                    "Plugin changed on disk; review updated capabilities",
+                );
+            }
+            ApproveError::NotPending(_) => {}
+            e => self.status(Severity::Error, format!("plugin {plugin}: {e}")),
+        }
+    }
+
+    /// The version of installed `plugin` the person approved runs now.
+    pub(crate) fn plugin_approved(&mut self, plugin: &str) {
+        if let Some(path) = &self.opts.lockfile_path {
+            let _ = self.plugins.lockfile().save(path);
+        }
+        if self.config.config().layout.sidebar_panel == plugin {
+            self.mount_layout_panel();
+        }
+        self.status(Severity::Info, format!("approved plugin {plugin}"));
+        self.kept_decided(plugin);
         self.refresh_inspector();
         self.next_prompt();
     }

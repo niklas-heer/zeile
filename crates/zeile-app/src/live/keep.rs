@@ -10,7 +10,7 @@ use std::io::Write as _;
 use std::sync::Arc;
 
 use zeile_core::Severity;
-use zeile_plugin_host::PluginStatus;
+use zeile_plugin_host::{PluginStatus, PluginVersion};
 use zeile_protocol::live::LivePlace;
 
 use super::side_of;
@@ -18,10 +18,11 @@ use super::work::bare;
 use crate::controller::Controller;
 use crate::plugin_storage::Entries;
 
-/// A copy on its way in, and what it takes over once it may run.
+/// A copy on its way in: what the person kept, as it was at that moment.
 pub(super) struct Keeping {
-    /// The module it came from, until that is removed.
-    pub(super) live: Option<String>,
+    /// The module it came from, which may have changed or gone since.
+    live: String,
+    version: PluginVersion,
     place: LivePlace,
     saved: Arc<Entries>,
 }
@@ -43,11 +44,12 @@ impl Controller {
             self.toast("success", "Kept the look", "It is in your config.mr now.");
         }
         for name in names {
+            let version = self.plugins.plugin(&name).map(|p| p.version());
             if self
                 .live
                 .keeping
                 .values()
-                .any(|k| k.live.as_ref() == Some(&name))
+                .any(|k| k.live == name && Some(k.version) == version)
             {
                 continue;
             }
@@ -60,13 +62,12 @@ impl Controller {
     /// Writes the running version of `live` next to the person's other plugins and loads
     /// it from there.
     fn install_live(&mut self, live: &str) -> Result<(), String> {
-        let source = self
-            .plugins
-            .plugin(live)
-            .filter(|p| p.live().is_some())
-            .and_then(|p| p.module.as_ref())
-            .and_then(|m| m.sources.get_by_name("main"))
-            .map(|file| file.text.clone())
+        let running = self.plugins.plugin(live).filter(|p| p.live().is_some());
+        let (version, source) = running
+            .and_then(|p| {
+                let main = p.module.as_ref()?.sources.get_by_name("main")?;
+                Some((p.version(), main.text.clone()))
+            })
             .ok_or("It is not running.")?;
         let dir = self
             .opts
@@ -94,7 +95,8 @@ impl Controller {
             }
         };
         let keeping = Keeping {
-            live: Some(live.to_owned()),
+            live: live.to_owned(),
+            version,
             place: self.place_of(live),
             saved: self.live.storage(live),
         };
@@ -161,19 +163,23 @@ impl Controller {
         }
     }
 
-    /// The installed copy may run. It takes the live module's place and what it had saved.
+    /// The installed copy may run. It takes the live module's place and what it had saved,
+    /// and the module goes, unless it is no longer what the person kept.
     fn finish_keep(&mut self, name: &str) {
         let Some(Keeping {
             live,
-            mut place,
+            version,
+            place,
             mut saved,
         }) = self.live.keeping.remove(name)
         else {
             return;
         };
-        if let Some(live) = &live {
-            place = self.place_of(live);
-            saved = self.live.storage(live);
+        let now = self.plugins.plugin(&live);
+        let unchanged = now.is_some_and(|p| p.version() == version && !p.has_pending_reload());
+        let newer = !unchanged && now.is_some_and(|p| p.version().is_of_same_plugin(version));
+        if unchanged {
+            saved = self.live.storage(&live);
         }
         let writes = saved
             .iter()
@@ -206,9 +212,7 @@ impl Controller {
         if !self.commit_config(&next) {
             return;
         }
-        if let Some(live) = live
-            && self.plugins.remove_live(None, &live).is_ok()
-        {
+        if unchanged && self.plugins.remove_live(None, &live).is_ok() {
             self.live.changes.retain(|c| c.module != live);
             self.live_module_gone(&live);
             self.sweep_sessions();
@@ -216,6 +220,13 @@ impl Controller {
         self.refresh_plugin_now(name);
         self.arrange_live_modules();
         self.status(Severity::Info, format!("Kept {name}. It loads at startup."));
+        if newer {
+            self.toast(
+                "info",
+                format!("Kept {name}"),
+                "The live module has a newer change, so it stays.",
+            );
+        }
         self.live.changed();
     }
 }

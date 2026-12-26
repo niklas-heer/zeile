@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use zeile_core::Severity;
 use zeile_plugin_host::{
-    EvalJob, LiveCommit, PrepareError, PrepareJob, Prepared, ReloadCommit, ReloadOutcome,
-    eval_live, prepare,
+    ApprovalRequest, EvalJob, HostSnapshot, LiveCommit, PrepareError, PrepareJob, Prepared,
+    ReloadCommit, ReloadOutcome, eval_live, prepare,
 };
 use zeile_protocol::live::{LiveAnswer, LiveError, LiveErrorCode, LivePlace, live_plugin_name};
 use zeile_ui_rune::UiWaker;
@@ -126,6 +126,8 @@ pub(super) enum Task {
     Reload(u64),
     /// Load a file the editor just installed.
     Load(Box<PrepareJob>),
+    /// Start the installed plugin the person just approved, exactly as they saw it.
+    Approve(Box<ApprovalRequest>),
 }
 
 pub(super) struct Put {
@@ -174,8 +176,8 @@ pub(crate) struct Work {
     running: BTreeMap<u64, Running>,
     evals: BTreeMap<u64, (Asked, Abandoned)>,
     batches: BTreeMap<u64, Batch>,
-    /// Finish reloads before returning, for runs without a window to come back to: tests
-    /// and headless commands.
+    /// Finish reloads and approvals before returning, for runs without a window to come
+    /// back to: tests and headless commands.
     pub(crate) reload_in_place: bool,
 }
 
@@ -222,6 +224,21 @@ impl Work {
             .chain(evals)
             .filter(|abandoned| !abandoned.load(Ordering::Relaxed))
             .count()
+    }
+
+    /// Whether the person's yes to installed plugin `name` is being carried out.
+    pub(super) fn approving(&self, name: &str) -> bool {
+        self.approvals().any(|of| of == name)
+    }
+
+    fn approvals(&self) -> impl Iterator<Item = &str> {
+        let running = self.running.values().map(|run| (&run.name, &run.task));
+        let waiting = self.waiting.iter();
+        let waiting = waiting.flat_map(|(name, tasks)| tasks.iter().map(move |task| (name, task)));
+        running
+            .chain(waiting)
+            .filter(|(_, task)| matches!(task, Task::Approve(_)))
+            .map(|(name, _)| name.as_str())
     }
 
     /// Forget what a client that is gone asked for. The worker passes over what it has not
@@ -281,6 +298,14 @@ impl Controller {
         self.queue(name.to_owned(), Task::Load(Box::new(job)));
     }
 
+    /// Starts the installed plugin the person approved in the prompt for `request`.
+    pub(crate) fn start_approved(&mut self, request: ApprovalRequest) {
+        self.queue(request.name.clone(), Task::Approve(Box::new(request)));
+        if self.live.work.reload_in_place {
+            self.finish_in_place();
+        }
+    }
+
     fn queue(&mut self, name: String, task: Task) {
         self.live
             .work
@@ -311,13 +336,13 @@ impl Controller {
             self.queue(name, Task::Reload(ticket));
         }
         if self.live.work.reload_in_place {
-            self.finish_reloads();
+            self.finish_in_place();
         }
     }
 
-    /// Waits until no reload is under way.
-    pub(crate) fn finish_reloads(&mut self) {
-        while !self.live.work.batches.is_empty() {
+    /// Waits until no reload and no approval is under way.
+    fn finish_in_place(&mut self) {
+        while !self.live.work.batches.is_empty() || self.live.work.approvals().next().is_some() {
             let Some(worker) = &self.live.work.worker else {
                 return;
             };
@@ -417,6 +442,19 @@ impl Controller {
                 }
             }
             Task::Load(job) => Ok((**job).clone()),
+            Task::Approve(shown) => {
+                // Checked when its turn comes: a reload may have changed what waits.
+                let job = self.plugins.approve_pending_job(
+                    &name,
+                    &shown.source_hash,
+                    &shown.added_capabilities,
+                    HostSnapshot::default(),
+                );
+                match job {
+                    Ok(job) => Ok(job),
+                    Err(e) => return self.approval_refused(&name, e),
+                }
+            }
         };
         let run = Running {
             name,
@@ -542,6 +580,12 @@ impl Controller {
                 self.reload_done(batch, Err(format!("{name}: {}", e.message)));
             }
             Task::Load(_) => self.keep_failed(&name, &e.message),
+            Task::Approve(_) => {
+                self.status(Severity::Error, format!("plugin {name}: {}", e.message));
+                self.keep_failed(&name, &e.message);
+                self.refresh_inspector();
+                self.next_prompt();
+            }
         }
         self.live.changed();
     }
@@ -550,7 +594,9 @@ impl Controller {
         let begun = Instant::now();
         let name = run.name.clone();
         let (place, note, caller) = match &run.task {
-            Task::Reload(_) | Task::Load(_) => return self.commit_file(run, prepared),
+            Task::Reload(_) | Task::Load(_) | Task::Approve(_) => {
+                return self.commit_file(run, prepared);
+            }
             Task::Put(put) => {
                 if !self.live.sessions.connected(put.caller.conn) {
                     // The client vanished, so nobody asked for this any more.
@@ -638,6 +684,7 @@ impl Controller {
                 }
                 match run.task {
                     Task::Reload(batch) => self.reload_done(batch, Ok(outcome)),
+                    Task::Approve(_) => self.plugin_approved(&name),
                     _ => self.kept_file_loaded(&name),
                 }
             }

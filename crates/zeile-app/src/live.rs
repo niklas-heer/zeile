@@ -1209,6 +1209,10 @@ impl Controller {
     /// Whether the prompt for `plugin` may open now. Files the person changed themselves
     /// ask at once; an agent's change waits until nobody is typing.
     pub(crate) fn may_prompt_for(&self, plugin: &str) -> bool {
+        if self.live.work.approving(plugin) {
+            // The person just said yes, and it is starting.
+            return false;
+        }
         !self.is_live(plugin)
             || (!self.live.paused && self.typing_paused() && !self.live_denied_lately())
     }

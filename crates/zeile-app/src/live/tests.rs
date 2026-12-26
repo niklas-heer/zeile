@@ -1453,6 +1453,37 @@ fn a_live_module_never_takes_a_file_type_from_an_installed_plugin() {
 }
 
 #[test]
+fn keep_leaves_a_newer_change_alone() {
+    let mut w = Window::open("live-keep-newer");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.module(
+        &mut agent,
+        put("tally", &tally("One", 1), None, LivePlace::Right),
+    );
+    w.press(LiveCmd::Keep { module: None });
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    w.module(&mut agent, change("tally", &tally("Two", 1), 1));
+    w.approve("tally");
+    assert_eq!(w.title("tally").as_deref(), Some("One"), "what they kept");
+    assert_eq!(w.title("live_tally").as_deref(), Some("Two"));
+    assert_eq!(w.ui().changes.len(), 2, "and it can still be undone");
+    assert!(
+        w.c.toasts().iter().any(|t| t.detail.contains("newer")),
+        "{:?}",
+        w.c.toasts()
+    );
+
+    // The same goes for a change that waits for the person.
+    w.press(LiveCmd::Keep { module: None });
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    let commits = acting("editor.git_commit", "let _ = editor.git_commit(\"x\")");
+    let asked = w.module(&mut agent, change("tally", &commits, 2));
+    assert!(matches!(asked.health, LiveHealth::NeedsApproval { .. }));
+    w.approve("tally_2");
+    assert!(w.c.plugins.pending_approval("live_tally").is_some());
+}
+
+#[test]
 fn undo_stops_where_the_history_does() {
     let mut w = Window::open("live-history");
     let mut agent = w.granted("Agent", LiveScope::Interface);
@@ -1475,60 +1506,6 @@ fn undo_stops_where_the_history_does() {
     assert_eq!(e.code, LiveErrorCode::NotFound);
     assert_eq!(w.ui().changes.len(), 1, "it can still be kept or ended");
     assert!(w.docked("live_tally"));
-}
-
-#[test]
-fn a_rollback_is_shown_while_another_change_waits() {
-    let mut w = Window::open("live-rollback-waiting");
-    let mut agent = w.granted("Agent", LiveScope::Interface);
-    w.module(
-        &mut agent,
-        put("lines", &item("status", "good"), None, LivePlace::Surfaces),
-    );
-    let fragile = item("status", "fragile").replace(
-        "    editor.PluginView(title: \"Item\"",
-        "    let _ = [1, 2, 3, 4, 5][editor.line_count()]\n    editor.PluginView(title: \"Item\"",
-    );
-    w.module(&mut agent, change("lines", &fragile, 1));
-    // The person types on, so the question waits.
-    w.c.studio.last_input = Instant::now().checked_add(Duration::from_secs(60));
-    let commits = acting("editor.git_commit", "let _ = editor.git_commit(\"x\")");
-    let asked = w.module(&mut agent, change("lines", &commits, 2));
-    assert!(matches!(asked.health, LiveHealth::NeedsApproval { .. }));
-    w.key(KeyInput::char('i'));
-    w.key(KeyInput::new(LogicalKey::Enter));
-    w.key(KeyInput::new(LogicalKey::Enter));
-    w.until("the rollback", |w| {
-        w.c.toasts().iter().any(|t| t.title.contains("lines"))
-    });
-    w.frame();
-    let states: Vec<_> = w.ui().changes.iter().map(|c| c.state.clone()).collect();
-    assert!(
-        matches!(
-            states.as_slice(),
-            [
-                LiveChangeState::Applied,
-                LiveChangeState::RolledBack(_),
-                LiveChangeState::Waiting
-            ]
-        ),
-        "{states:?}"
-    );
-}
-
-#[test]
-fn undo_puts_the_session_back_under_the_other() {
-    let mut w = Window::open("live-style-order");
-    let mut one = w.granted("One", LiveScope::Interface);
-    let mut two = w.granted("Two", LiveScope::Interface);
-    w.style(&mut one, json!({"theme": "zeile-light"})).unwrap();
-    w.style(&mut two, json!({"theme": "catppuccin-mocha"}))
-        .unwrap();
-    // The session that changed something last has its whole style on top.
-    w.style(&mut one, json!({"font_size": 22})).unwrap();
-    assert_eq!(w.c.theme_id, "zeile-light");
-    w.call(&mut one, LiveRequest::Undo { name: None }).unwrap();
-    assert_eq!(w.c.theme_id, "catppuccin-mocha");
 }
 
 #[test]
@@ -1594,4 +1571,83 @@ fn a_flood_of_requests_leaves_the_others_their_turn() {
         module: None,
     };
     assert_eq!(w.refused(&mut last, long).code, LiveErrorCode::Invalid);
+}
+
+#[test]
+fn a_rollback_is_shown_while_another_change_waits() {
+    let mut w = Window::open("live-rollback-waiting");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.module(
+        &mut agent,
+        put("lines", &item("status", "good"), None, LivePlace::Surfaces),
+    );
+    let fragile = item("status", "fragile").replace(
+        "    editor.PluginView(title: \"Item\"",
+        "    let _ = [1, 2, 3, 4, 5][editor.line_count()]\n    editor.PluginView(title: \"Item\"",
+    );
+    w.module(&mut agent, change("lines", &fragile, 1));
+    // The person types on, so the question waits.
+    w.c.studio.last_input = Instant::now().checked_add(Duration::from_secs(60));
+    let commits = acting("editor.git_commit", "let _ = editor.git_commit(\"x\")");
+    let asked = w.module(&mut agent, change("lines", &commits, 2));
+    assert!(matches!(asked.health, LiveHealth::NeedsApproval { .. }));
+    w.key(KeyInput::char('i'));
+    w.key(KeyInput::new(LogicalKey::Enter));
+    w.key(KeyInput::new(LogicalKey::Enter));
+    w.until("the rollback", |w| {
+        w.c.toasts().iter().any(|t| t.title.contains("lines"))
+    });
+    w.frame();
+    let states: Vec<_> = w.ui().changes.iter().map(|c| c.state.clone()).collect();
+    assert!(
+        matches!(
+            states.as_slice(),
+            [
+                LiveChangeState::Applied,
+                LiveChangeState::RolledBack(_),
+                LiveChangeState::Waiting
+            ]
+        ),
+        "{states:?}"
+    );
+}
+
+#[test]
+fn undo_puts_the_session_back_under_the_other() {
+    let mut w = Window::open("live-style-order");
+    let mut one = w.granted("One", LiveScope::Interface);
+    let mut two = w.granted("Two", LiveScope::Interface);
+    w.style(&mut one, json!({"theme": "zeile-light"})).unwrap();
+    w.style(&mut two, json!({"theme": "catppuccin-mocha"}))
+        .unwrap();
+    // The session that changed something last has its whole style on top.
+    w.style(&mut one, json!({"font_size": 22})).unwrap();
+    assert_eq!(w.c.theme_id, "zeile-light");
+    w.call(&mut one, LiveRequest::Undo { name: None }).unwrap();
+    assert_eq!(w.c.theme_id, "catppuccin-mocha");
+}
+
+#[test]
+fn a_yes_starts_the_kept_copy_off_the_ui_thread() {
+    let mut w = Window::open("live-keep-worker");
+    w.c.live.work.reload_in_place = false;
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.module(
+        &mut agent,
+        put("tally", &tally("Keeper", 1), None, LivePlace::Right),
+    );
+    w.press(LiveCmd::Keep { module: None });
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    w.rest();
+    let busy = w.c.hold_worker(true);
+    w.key(KeyInput::char('a'));
+    w.frame();
+    assert!(w.c.capability_prompt().is_none(), "asked once");
+    assert!(!w.c.plugins.plugin("tally").unwrap().is_runnable());
+    assert!(w.docked("live_tally"), "it runs until its copy does");
+    drop(busy);
+    w.until("the copy", |w| w.docked("tally"));
+    assert!(w.c.plugins.plugin("live_tally").is_none());
+    let config = std::fs::read_to_string(w.dir.join("config/config.mr")).unwrap();
+    assert!(config.contains("tally"), "{config}");
 }
