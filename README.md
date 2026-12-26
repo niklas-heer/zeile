@@ -114,7 +114,7 @@ Select text and run `:plugin-mode editing`. Press `p` to wrap each selection in 
 
 The [programming guide](docs/programming.md) covers native controls, plugin commands and tool replacements. You can replace 25 tools in Zeile 1.6.0. You can [edit the Start Page and pickers](docs/workshop.md#change-the-start-page-and-pickers) in Morrow. Or [design a panel in the browser](https://zeile.nheer.io/#studio), choose **Save .mr** and open the file in Zeile.
 
-In the current source you can also [change an open window without a restart](docs/live.md). Press `Ctrl+Alt+Space` and describe a panel to your coding agent, or send your own Morrow code with `zeile live`. Try `zeile --scene live` for an example.
+In the current source you can also [change an open window without a restart](docs/live.md). Press `Ctrl+Alt+Space` (`Cmd+I` on a Mac) and describe a panel to your coding agent, or send your own Morrow code with `zeile live`. Try `zeile --scene live` for an example.
 
 [Press F6 to reach the sidebar](docs/accessibility.md). Tab through the controls, press Enter to run one, then press F6 again to resize the panel with the arrow keys. Escape returns to your selection.
 
@@ -162,7 +162,7 @@ Open [Agent Studio](docs/agent-studio.md) with `Space A` and choose **Providers*
 
 Press `Alt+L` to see the model list. Choose **Details** to see suggested tasks, local speed and any pricing the provider reports. Use `Alt+R` to change reasoning where supported. Choose **+ Compare** on two models to try the same task with both. Each run can incur charges.
 
-Press `Shift+F1` for the searchable shortcut guide, or hold Alt (Option on Mac) for a quick look.
+Press `Shift+F1` for the searchable shortcut guide, or hold Alt (Option on Mac) for a quick look. On a Mac, use `Option+Cmd` with a key where Option alone types a character.
 
 Choose **Find models** to see what your providers offer. Set a default for new threads or switch models for the next turn. Type a follow-up while the agent works and press Enter to queue it. If the run fails, Zeile keeps your message for review.
 

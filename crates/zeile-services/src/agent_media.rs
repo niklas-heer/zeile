@@ -127,26 +127,56 @@ impl Drop for Staged {
 }
 impl Staged {
     pub(crate) fn private_directory() -> Result<Self, String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        Self::create(std::env::temp_dir().join(format!(
+            "zeile-agent-{}-{now}-{}",
+            std::process::id(),
+            Self::next()
+        )))
+        .map_err(|e| e.to_string())
+    }
+
+    /// [`Self::private_directory`] for a socket. On macOS it is next to the sockets of the
+    /// editors, with a short name: a socket's path has at most 104 bytes there, and `TMPDIR`
+    /// alone may be longer.
+    pub(crate) fn socket_directory() -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let base = crate::live::live_runtime_dir().map_err(|e| e.to_string())?;
+            loop {
+                let name = format!("agent-{}-{}", std::process::id(), Self::next());
+                match Self::create(base.join(name)) {
+                    // Left behind by a crashed editor that had the same process id.
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    created => return created.map_err(|e| e.to_string()),
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        Self::private_directory()
+    }
+
+    fn next() -> u64 {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "zeile-agent-{}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Creates `dir` so that only this user can enter it.
+    fn create(dir: PathBuf) -> std::io::Result<Self> {
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
-        builder.create(&dir).map_err(|e| e.to_string())?;
+        builder.create(&dir)?;
         Ok(Self(dir))
     }
+
     pub(crate) fn path(&self) -> &Path {
         &self.0
     }

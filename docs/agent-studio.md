@@ -2,6 +2,12 @@
 
 Open **Agent Studio** with `Space A` in the Helix keymap. Try `zeile --scene providers` for a tour with sample data. Open a normal session to use your own agents.
 
+## Shortcuts on a Mac
+
+`Alt` in this guide is the Option key. Option also types characters on a Mac: `Option+L` is `@` on a German keyboard, and `Option+E` starts an `é` on a U.S. one. While you write, such a character wins over the shortcut.
+
+Hold Command as well to get the shortcut: `Option+Cmd+L` always chooses a model. This works on every keyboard layout. `Option` alone is enough where it only types a symbol such as `µ` or `∑`, for example `Option+M` and `Option+P`. Use `Option+D` to deny a request, because macOS keeps `Option+Cmd+D` for the Dock. `Shift+F1` lists the keys.
+
 ## Compare models in Zeile 1.6
 
 Run `zeile --scene models` to explore a sample picker. Use a normal window for your own providers.
@@ -80,11 +86,11 @@ The approval button handles requests an ACP agent sends to Zeile. Each CLI also 
 
 ## Let an agent change the window
 
-An agent can change Zeile while you keep working: add a panel, a status item or a command, or restyle the window. Press `Ctrl+Alt+Space`, type what you want in one line, such as “Show the longest functions of this file”, and press Enter. The agent works in the background and tells you in a notification when it is done.
+An agent can change Zeile while you keep working: add a panel, a status item or a command, or restyle the window. Press `Ctrl+Alt+Space` (`Cmd+I` on a Mac), type what you want in one line, such as “Show the longest functions of this file”, and press Enter. The agent works in the background and tells you in a notification when it is done.
 
 The first request starts a new thread with your default provider and lets that thread change the window. Later requests go to the same thread. If its agent is busy, Pi gets the request during its turn. Other agents get it after their turn.
 
-To allow it for a thread in Agent Studio, click **Live off** below the message field, or press `Alt+E` to step through the choices.
+To allow it for a thread in Agent Studio, click **Live off** below the message field, or press `Alt+E` (`Option+Cmd+E` on a Mac) to step through the choices.
 
 | Choice | What the agent may do |
 | --- | --- |

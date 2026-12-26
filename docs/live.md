@@ -12,18 +12,18 @@ A *live module* is one such addition: a small Morrow program with the same inter
 
 | Start from | Use it when | How |
 | --- | --- | --- |
-| Ask field | You want an agent to build something without leaving your file | Press `Ctrl+Alt+Space` |
-| Agent Studio | You already talk to an agent there | Click **Live off** below the message field, or press `Alt+E` |
+| Ask field | You want an agent to build something without leaving your file | Press `Ctrl+Alt+Space`, or `Cmd+I` on a Mac |
+| Agent Studio | You already talk to an agent there | Click **Live off** below the message field, or press `Alt+E` (`Option+Cmd+E` on a Mac) |
 | Terminal | You want to write Morrow yourself | Run `zeile live` |
 | Claude Code, Codex or another agent outside Zeile | You work with that agent in its own window | Add `zeile mcp` to it |
 
 ### Ask field
 
-Press `Ctrl+Alt+Space`, type what you want and press Enter. The agent works in the background, and a notification tells you when it is done. The field shows which agent gets your request. The first one starts a new thread with your default provider. That thread may change the window but not your text.
+Press `Ctrl+Alt+Space`, or `Cmd+I` on a Mac. Type what you want and press Enter. The agent works in the background, and a notification tells you when it is done. The field shows which agent gets your request. The first one starts a new thread with your default provider. That thread may change the window but not your text.
 
 To talk about something you see, press `Ctrl+Shift+I` in the field and click it. Your request then names that control. On a Mac, `Cmd+Shift+I` works too.
 
-`Alt` is the Option key on a Mac. macOS itself may use `Ctrl+Option+Space` to choose the next input source. If the field does not open, type `:live` and press Enter, or turn that shortcut off in **System Settings › Keyboard › Keyboard Shortcuts › Input Sources**.
+`Ctrl+Option+Space` opens the field on a Mac too, unless macOS uses it to choose the next input source. `Cmd+I` always works.
 
 Start with `=` to evaluate Morrow instead. `= 65 / 7 - 2` shows `7 : Int`.
 
@@ -179,7 +179,7 @@ While a client is connected or a live module runs, a bar at the bottom of the wi
 | **Keep the look** | Writes look changes to `config.mr`. Click a look change in the bar to find this button. | `:live keep look` |
 | **End** | Disconnects the clients and removes everything you did not keep. The button asks for a second click if there is something to lose. | `:live end` |
 
-`Ctrl+Alt+Escape` pauses at any time, also while Zeile asks you something. Use it when a module gets in your way. If a client is just asking to connect, this also denies it. Resuming takes a click or the command.
+`Ctrl+Alt+Escape` (`Ctrl+Option+Escape` on a Mac) pauses at any time, also while Zeile asks you something. Use it when a module gets in your way. If a client is just asking to connect, this also denies it. Resuming takes a click or the command.
 
 `:live end` ends at once, without a second question.
 

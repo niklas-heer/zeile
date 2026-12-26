@@ -26,6 +26,7 @@ use crate::host::{
 use crate::icons;
 use crate::metrics::CodeMetrics;
 use crate::motion;
+use crate::option_key::meta;
 use crate::state::UiState;
 use crate::theme::Theme;
 
@@ -3470,11 +3471,16 @@ fn help_sheet(t: &Theme, g: &GitWorkbenchView) -> El {
                 .color(t.dim),
         );
         for (k, label) in *keys {
+            let k = k
+                .split(' ')
+                .map(|k| k.strip_prefix("M-").map_or_else(|| k.to_owned(), meta))
+                .collect::<Vec<_>>()
+                .join(" ");
             c = c.child(
                 row()
                     .gap(8.0)
                     .center_y()
-                    .child(keycaps(t, k, "git-help-keys"))
+                    .child(keycaps(t, &k, "git-help-keys"))
                     .child(
                         text(*label)
                             .font(TextStyle::new(11.5, 450.0))
@@ -3715,7 +3721,7 @@ fn composer_modal(t: &Theme, c: &GitCommitComposer) -> El {
         .press_scale(0.97)
         .label("Amend")
         .help("Amend the last commit")
-        .help_keys(["M-a"])
+        .help_keys([meta("a")])
         .on_press(|s: &mut UiState| s.host.command(git(GitWorkbenchCmd::ToggleAmend)))
         .child(toggle_switch(t, c.amend))
         .child(
@@ -4040,7 +4046,7 @@ fn create_review_modal(t: &Theme, g: &GitWorkbenchView, c: &GitCreateReviewCompo
         .press_scale(0.97)
         .label("Draft")
         .help("Open it as a draft")
-        .help_keys(["M-d"])
+        .help_keys([meta("d")])
         .on_press(|s: &mut UiState| {
             s.host
                 .command(git(GitWorkbenchCmd::CreateReviewToggleDraft))
@@ -4139,9 +4145,9 @@ fn submit_review_modal(t: &Theme, g: &GitWorkbenchView, c: &GitSubmitReviewCompo
         let on = c.verdict == v;
         let vt = verdict_tone(t, v);
         let (icon, keys) = match v {
-            GitSubmitReviewComposer::APPROVE => ("check", "M-a"),
-            GitSubmitReviewComposer::REQUEST_CHANGES => ("alert", "M-r"),
-            _ => ("message-square", "M-c"),
+            GitSubmitReviewComposer::APPROVE => ("check", "a"),
+            GitSubmitReviewComposer::REQUEST_CHANGES => ("alert", "r"),
+            _ => ("message-square", "c"),
         };
         verdicts = verdicts.child(motion::quick(
             row()
@@ -4169,7 +4175,7 @@ fn submit_review_modal(t: &Theme, g: &GitWorkbenchView, c: &GitSubmitReviewCompo
                 .press_scale(0.97)
                 .label(label)
                 .help(label)
-                .help_keys([keys])
+                .help_keys([meta(keys)])
                 .on_press(move |s: &mut UiState| {
                     s.host
                         .command(git(GitWorkbenchCmd::SubmitReviewVerdict(v.to_owned())));

@@ -70,7 +70,7 @@ pub(super) struct Connection {
 
 impl Connection {
     pub(super) fn open(link: &LiveLink) -> Result<Self, String> {
-        let files = Staged::private_directory()?;
+        let files = Staged::socket_directory()?;
         let key = files.path().join("key");
         Ok(Self {
             program: utf8(&link.program)?.into(),
@@ -306,6 +306,39 @@ mod tests {
         drop(connection);
         assert!(crate::live::live_key(&key).is_err());
         assert!(!key.parent().unwrap().exists());
+    }
+
+    /// Runs itself once more with a `TMPDIR` that no socket fits into.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_long_tmpdir_leaves_room_for_the_token_socket() {
+        use std::os::unix::fs::PermissionsExt;
+        const NAME: &str = "a_long_tmpdir_leaves_room_for_the_token_socket";
+        if std::env::var_os("ZEILE_TEST_LONG_TMPDIR").is_some() {
+            let connection = open();
+            let key = Path::new(&connection.env[1].1);
+            assert_eq!(crate::live::live_key(key).unwrap(), TOKEN);
+            let dir = key.parent().unwrap();
+            assert_eq!(
+                dir.parent().unwrap(),
+                crate::live::live_runtime_dir().unwrap()
+            );
+            assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+            println!("<the token arrived>");
+            return;
+        }
+        let base = crate::test_support::TempDir::new("live-key");
+        let long = base.path().join("x".repeat(100));
+        std::fs::create_dir(&long).unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("agent_runner::live::tests::{NAME}")])
+            .arg("--nocapture")
+            .env("ZEILE_TEST_LONG_TMPDIR", "1")
+            .env("TMPDIR", &long)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains("<the token arrived>"), "{said}");
     }
 
     #[test]

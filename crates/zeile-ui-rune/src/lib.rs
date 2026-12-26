@@ -20,6 +20,7 @@ mod keys;
 mod live;
 mod metrics;
 mod motion;
+mod option_key;
 mod overlay;
 mod pane;
 mod panel;
@@ -78,9 +79,10 @@ pub use terminal::{
 pub use theme::ThemePalette;
 
 use rune::{App, AppSpec, CloseResponse, Ime, KeyEvent, QuitResponse, Tx};
-use zeile_core::{Mode, PaneId, Workspace};
+use zeile_core::{KeyInput, Mode, PaneId, Workspace};
 
 use crate::metrics::SCROLLOFF_ROWS;
+use crate::option_key::OptionKey;
 use crate::pane::{row_key, row_of_key, rows_key, scroll_key};
 
 /// Scene slots: `AppSpec::scenes` takes plain function pointers, so each slot applies the
@@ -402,6 +404,10 @@ fn follow_canvas_selection(s: &UiState, tx: &mut Tx) {
 }
 
 fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // On a Mac, Option is also held to type, in the Ask field too.
+    if cfg!(target_os = "macos") {
+        shortcuts::end_peek(s);
+    }
     if let Some(used) = live::on_key(s, ev, tx) {
         return used;
     }
@@ -411,10 +417,14 @@ fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     let preset = s.host.workspace().keymap().preset();
     let mac = cfg!(target_os = "macos");
-    let keys: Vec<_> = key_inputs(ev)
-        .into_iter()
-        .map(|k| mac_command_as_ctrl(k, preset, mac))
-        .collect();
+    let option = OptionKey::read(ev, tx.key_base()).filter(|_| mac);
+    let keys: Vec<_> = match option.and_then(|key| option_key(s, key)) {
+        Some(key) => vec![key],
+        None => key_inputs(ev)
+            .into_iter()
+            .map(|k| mac_command_as_ctrl(k, preset, mac))
+            .collect(),
+    };
     if keys.is_empty() {
         return false;
     }
@@ -469,7 +479,9 @@ fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     | rune::Key::PageDown
             );
         let studio_shortcut = s.host.agent_studio().is_some_and(|v| {
-            v.field.is_some() || v.model_menu || v.compare.is_some() || keys.iter().any(|k| k.alt)
+            // On a Mac, Option also moves by words and types characters in a text field.
+            let alt = |k: &KeyInput| k.alt && !(mac && agent_key(v, *k).is_none());
+            v.field.is_some() || v.model_menu || v.compare.is_some() || keys.iter().any(alt)
         });
         if (tx.text_focused() || slider) && !studio_shortcut && s.host.quit_confirm().is_none() {
             return false;
@@ -584,6 +596,34 @@ fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.quit();
     }
     used
+}
+
+/// What a key with Option means on a Mac: a character or an `Alt` shortcut, depending on what
+/// has the keyboard. `None` when it is neither.
+fn option_key(s: &UiState, key: OptionKey) -> Option<KeyInput> {
+    let host = &s.host;
+    let covered = host.overlay().is_some() || s.trusted_prompt();
+    // Whether text goes in, and whether the shortcut does something there.
+    let (typing, claimed): (bool, &dyn Fn(KeyInput) -> bool) = if s.guide.open || covered {
+        (true, &|k| !s.guide.open && host.binds_key(k))
+    } else if let Some(v) = host.agent_studio() {
+        (v.compare.is_none(), &|k| agent_key(v, k).is_some())
+    } else if let Some(g) = host.git_workbench() {
+        (git_text(g, "x").is_some(), &|k| git_key(g, k).is_some())
+    } else if host.settings_view().is_some()
+        || host
+            .terminal_drawer()
+            .is_some_and(|d| d.visible && d.focused)
+    {
+        (true, &|_| false)
+    } else {
+        let ws = host.workspace();
+        let typing = matches!(ws.mode(), Mode::Insert | Mode::CommandLine)
+            || ws.resting_mode() == Mode::Insert
+            || ws.keymap().is_pending();
+        (typing, &|k| host.binds_key(k))
+    };
+    key.resolve(typing, key.shortcut.is_some_and(claimed))
 }
 
 /// The keyboard route between the editor and the sidebar (see `docs/accessibility.md`).

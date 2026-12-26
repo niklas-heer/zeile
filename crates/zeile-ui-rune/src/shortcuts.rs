@@ -1,5 +1,5 @@
-//! A searchable guide and a non-modal hint while Alt is held.
-use crate::state::UiState;
+//! A searchable guide and a non-modal hint while Alt is held (Option on a Mac).
+use crate::{option_key, state::UiState};
 use rune::{El, ScrollSpec, Tx, col, row, text, tok::TextStyle};
 use std::time::{Duration, Instant};
 use zeile_core::{KeyInput, LogicalKey, Mode};
@@ -34,6 +34,11 @@ pub fn modifiers(s: &mut UiState, m: rune::Mods, tx: &mut Tx) {
         tx.wake_after(delay);
     }
 }
+/// A key pressed while the modifier is held: it is no longer held for a look.
+pub fn end_peek(s: &mut UiState) {
+    s.guide.deadline = None;
+    s.guide.peek = false;
+}
 pub fn poll(s: &mut UiState, tx: &mut Tx) -> bool {
     let show = s.host.take_shortcuts_request();
     if blocked(s) {
@@ -67,9 +72,8 @@ pub fn key(s: &mut UiState, k: KeyInput, tx: &mut Tx) -> bool {
         toggle(s);
         return true;
     }
+    end_peek(s);
     let g = &mut s.guide;
-    g.deadline = None;
-    g.peek = false;
     if !g.open {
         return false;
     }
@@ -119,8 +123,28 @@ pub fn button(s: &UiState) -> El {
         .hover_fill(t.raised)
         .cursor(rune::Cursor::Pointer)
         .label("Keyboard shortcuts")
-        .help("Keyboard shortcuts   Shift+F1   ·   Hold Alt for a quick look")
+        .help(format!(
+            "Keyboard shortcuts   Shift+F1   ·   {} for a quick look",
+            local("Hold Alt")
+        ))
         .on_press(|s: &mut UiState| toggle(s))
+}
+
+/// Keys as this platform names them.
+fn local(keys: &str) -> String {
+    if !cfg!(target_os = "macos") {
+        return keys.to_owned();
+    }
+    match keys {
+        "Alt+A / D" => format!("{} / {}", option_key::alt("A"), option_key::alt("D")),
+        "Hold Alt" => "Hold ⌥".to_owned(),
+        // macOS may use the second one to switch the input source.
+        "Ctrl+Alt+Space" => "⌘I / ⌃⌥Space".to_owned(),
+        "Ctrl+Alt+Esc" => "⌃⌥Esc".to_owned(),
+        _ => keys
+            .strip_prefix("Alt+")
+            .map_or_else(|| keys.to_owned(), option_key::alt),
+    }
 }
 
 const AGENT: &[(&str, &str)] = &[
@@ -147,7 +171,7 @@ fn rows(s: &UiState) -> Vec<Row> {
     let mut list = Vec::new();
     let mut add = |group: &str, items: &[(&str, &str)]| {
         for (k, name) in items {
-            list.push((group.to_owned(), (*name).into(), (*k).into()));
+            list.push((group.to_owned(), (*name).into(), local(k)));
         }
     };
     if let Some(v) = s.host.agent_studio() {
@@ -217,6 +241,15 @@ fn rows(s: &UiState) -> Vec<Row> {
             ("Shift+F6", "Previous focus area"),
         ],
     );
+    if cfg!(target_os = "macos") {
+        add(
+            "Zeile",
+            &[(
+                "⌥⌘ + key",
+                "Same as ⌥ and the key, also where that types a character",
+            )],
+        );
+    }
     if s.host.live().is_some() {
         add(
             "Zeile",
@@ -244,7 +277,7 @@ fn rows(s: &UiState) -> Vec<Row> {
         list.extend(
             AGENT
                 .iter()
-                .map(|(key, name)| ("Agent Studio".to_owned(), name.to_string(), key.to_string())),
+                .map(|(key, name)| ("Agent Studio".to_owned(), name.to_string(), local(key))),
         );
     }
     list
@@ -348,11 +381,15 @@ pub fn draw(s: &UiState, root: El, (w, h): (f32, f32)) -> El {
                         .font(TextStyle::new(17., 680.)),
                 )
                 .child(
-                    text(if g.peek { "Release Alt" } else { "Close   Esc" })
-                        .key("guide-close")
-                        .color(t.accent)
-                        .cursor(rune::Cursor::Pointer)
-                        .on_press(|s: &mut UiState| s.guide = Guide::default()),
+                    text(match (g.peek, cfg!(target_os = "macos")) {
+                        (true, false) => "Release Alt",
+                        (true, true) => "Release ⌥",
+                        (false, _) => "Close   Esc",
+                    })
+                    .key("guide-close")
+                    .color(t.accent)
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(|s: &mut UiState| s.guide = Guide::default()),
                 ),
         );
     if g.open {

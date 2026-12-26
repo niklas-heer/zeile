@@ -16,6 +16,7 @@ use crate::host::UiCommand;
 use crate::icons;
 use crate::metrics::STRIP_H;
 use crate::motion;
+use crate::option_key;
 use crate::state::UiState;
 use crate::theme::Theme;
 
@@ -1421,7 +1422,7 @@ fn rail(t: &Theme, v: &AgentStudioView) -> El {
             .press_scale(0.98)
             .label("New Thread")
             .help("New thread in this project")
-            .help_keys(vec!["alt".to_owned(), "n".to_owned()])
+            .help_keys(option_key::alt_keys("n"))
             .on_press(|s: &mut UiState| {
                 s.host.command(UiCommand::Agent(AgentStudioCmd::NewThread));
             })
@@ -1432,7 +1433,7 @@ fn rail(t: &Theme, v: &AgentStudioView) -> El {
                     .color(t.text),
             )
             .child(el().grow(1.))
-            .child(small("Alt N", t.dim)),
+            .child(small(option_key::alt("N").replace('+', " "), t.dim)),
     );
     if v.projects.is_empty() {
         list = list.child(
@@ -1496,7 +1497,7 @@ fn rail(t: &Theme, v: &AgentStudioView) -> El {
                     "agent-search",
                     Some("search"),
                     String::new(),
-                    "Find a project or thread (Alt+/)",
+                    &format!("Find a project or thread ({})", option_key::alt("/")),
                     v.field == Some(AgentField::Search),
                     BeginField(AgentField::Search),
                 )),
@@ -1546,7 +1547,7 @@ fn rail(t: &Theme, v: &AgentStudioView) -> El {
             "agent-search-query",
             Some("search"),
             v.query.chars().take(17).collect(),
-            "Search all projects and threads (Alt+/)",
+            &format!("Search all projects and threads ({})", option_key::alt("/")),
             v.field == Some(AgentField::Search),
             BeginField(AgentField::Search),
         ));
@@ -1954,7 +1955,7 @@ fn thread_header(t: &Theme, th: &AgentThreadDetail, settled: bool) -> El {
                 false,
                 AgentStudioCmd::ToggleCompare,
             )
-            .help_keys(vec!["alt".to_owned(), "c".to_owned()]),
+            .help_keys(option_key::alt_keys("c")),
         )
         .child(if settled {
             pill(
@@ -1980,7 +1981,10 @@ fn thread_header(t: &Theme, th: &AgentThreadDetail, settled: bool) -> El {
                     "agent-settle",
                     Some("check"),
                     if settled { "Reopen" } else { "Settle" }.into(),
-                    "Move between active and settled without deleting history (Alt+X)",
+                    &format!(
+                        "Move between active and settled without deleting history ({})",
+                        option_key::alt("X")
+                    ),
                     settled,
                     AgentStudioCmd::Settle(th.id.clone()),
                 )
@@ -2567,11 +2571,15 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
                     if pi { "Steer" } else { "Stop + send" },
                     true,
                 )
-                .help(if pi {
-                    "Steer Pi before the next model call · Alt+Enter"
-                } else {
-                    "Interrupt the running turn and send a new one · Alt+Enter"
-                })
+                .help(format!(
+                    "{} · {}",
+                    if pi {
+                        "Steer Pi before the next model call"
+                    } else {
+                        "Interrupt the running turn and send a new one"
+                    },
+                    option_key::alt("Enter")
+                ))
                 .on_press(|s: &mut UiState| {
                     s.host.command(UiCommand::Agent(AgentStudioCmd::Steer))
                 }),
@@ -2589,7 +2597,7 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
                 .border(1.0, t.error)
                 .press_scale(0.97)
                 .label("Stop")
-                .help_keys(vec!["alt".to_owned(), "s".to_owned()])
+                .help_keys(option_key::alt_keys("s"))
                 .on_press(|s: &mut UiState| {
                     s.host.command(UiCommand::Agent(AgentStudioCmd::StopThread));
                 })
@@ -2678,7 +2686,10 @@ fn composer(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> El {
                 } else {
                     v.catalog.effort.clone()
                 },
-                "Reasoning for future turns with this model · Alt+R",
+                &format!(
+                    "Reasoning for future turns with this model · {}",
+                    option_key::alt("R")
+                ),
                 false,
                 AgentStudioCmd::CycleEffort(c.model.clone()),
             )

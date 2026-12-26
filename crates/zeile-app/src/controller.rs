@@ -3411,6 +3411,18 @@ impl EditorHost for Controller {
         }
     }
 
+    fn binds_key(&self, key: KeyInput) -> bool {
+        if self.overlay_takes_text() || self.ws.keymap().is_pending() {
+            return false;
+        }
+        self.ws
+            .keymap()
+            .lookup(self.ws.mode(), &[key.normalized()])
+            .is_some()
+            || (self.canvas_owner().is_none()
+                && (self.inspector_shortcut(key) || self.plugin_mode_binds(key)))
+    }
+
     fn handle_key(&mut self, key: KeyInput) -> bool {
         self.note_input();
         let used = if self.prompt.is_some() {

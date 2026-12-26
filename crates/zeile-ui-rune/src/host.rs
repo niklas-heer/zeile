@@ -247,6 +247,13 @@ pub trait EditorHost: std::any::Any {
     /// A key press. Returns true when the editor consumed it.
     fn handle_key(&mut self, key: KeyInput) -> bool;
 
+    /// Whether `key` starts something in the editor right now. Option also types characters on
+    /// a Mac, and only a key with a use may take one away.
+    fn binds_key(&self, key: KeyInput) -> bool {
+        let ws = self.workspace();
+        !ws.keymap().is_pending() && ws.keymap().lookup(ws.mode(), &[key]).is_some()
+    }
+
     /// The input method's current composition (empty `text` ends it).
     fn ime_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>);
 

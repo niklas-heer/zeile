@@ -523,7 +523,7 @@ pub(super) fn pointing_hint(s: &UiState, t: &Theme) -> Option<El> {
     let pill = if pointing {
         pill.child(say("Your click goes into the Ask field"))
     } else {
-        pill.child(keycaps(t, "Ctrl Alt Space", "inspect-ask-keys"))
+        pill.child(keycaps(t, &super::ASK_KEYS.join(" "), "inspect-ask-keys"))
             .child(say("asks for a change to it"))
     };
     Some(
