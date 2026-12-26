@@ -1224,7 +1224,9 @@ exit "$(cat end-$n)"
         t.settled(ThreadStatus::Done);
         let id = t.id.clone();
         t.c.end_agent_live(&id);
-        t.c.agents.providers.clear();
+        // One that cannot change the window does not help.
+        t.c.agents.providers.retain(|p| p.id == "gemini");
+        t.c.agents.providers[0].available = true;
         t.c.agents_changed();
         t.until("the reason", |t| t.c.live_ui()?.ask_refusal.clone());
         t.c.live_command(LiveCmd::FindAgents);
