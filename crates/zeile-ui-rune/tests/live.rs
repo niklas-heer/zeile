@@ -973,6 +973,31 @@ fn chord_inspect(rt: &mut Runtime<UiState>) {
     chord(rt, Key::Command('i'), mods);
 }
 
+/// macOS hands over a letter with Ctrl as text. Only Cmd makes it a command there.
+#[test]
+fn both_forms_of_the_inspect_chord_point_from_the_field() {
+    let held = |ctrl| Mods {
+        ctrl,
+        cmd: !ctrl,
+        logo: !ctrl,
+        shift: true,
+        ..NO_MODS
+    };
+    for (key, mods) in [
+        (Key::Text("I".into()), held(true)),
+        (Key::Command('i'), held(false)),
+    ] {
+        let mut rt = runtime_at(connected(1), SIZE, |h| h.set_sidebar(vec![panel()]));
+        open_ask(&mut rt);
+        wait(&mut rt, 0.2);
+        type_text(&mut rt, "I");
+        assert!(find(&rt, "inspect-shield").is_none(), "a plain letter");
+        chord(&mut rt, key, mods);
+        wait(&mut rt, 0.2);
+        assert!(find(&rt, "inspect-shield").is_some());
+    }
+}
+
 #[test]
 fn pointing_puts_a_reference_into_the_wish() {
     let mut rt = runtime_at(connected(1), SIZE, |h| h.set_sidebar(vec![panel()]));
