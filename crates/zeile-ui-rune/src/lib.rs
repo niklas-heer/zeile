@@ -403,6 +403,10 @@ fn follow_canvas_selection(s: &UiState, tx: &mut Tx) {
 }
 
 fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // On a Mac, Option is also held to type, in the Ask field too.
+    if cfg!(target_os = "macos") {
+        shortcuts::end_peek(s);
+    }
     if let Some(used) = live::on_key(s, ev, tx) {
         return used;
     }

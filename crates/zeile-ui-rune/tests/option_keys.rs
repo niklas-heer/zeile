@@ -329,3 +329,22 @@ fn command_i_opens_the_ask_field_in_every_home() {
     frames(&mut rt);
     assert_eq!(focused(&rt).as_deref(), Some("live-ask-field"));
 }
+
+#[test]
+fn typing_with_option_in_the_ask_field_opens_no_shortcut_look() {
+    let mut rt = runtime(|_| {}, KeymapPreset::Helix);
+    press(&mut rt, Key::Command('i'), COMMAND, Some('i'));
+    frames(&mut rt);
+    for typed in [false, true] {
+        rt.physical_input(PhysicalInput::Modifiers(OPTION));
+        rt.frame(1.0 / 60.0);
+        if typed {
+            option(&mut rt, '5', '[');
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        frames(&mut rt);
+        assert_eq!(rt.find("guide-close").is_some(), !typed);
+        rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+        frames(&mut rt);
+    }
+}

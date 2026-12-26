@@ -34,6 +34,11 @@ pub fn modifiers(s: &mut UiState, m: rune::Mods, tx: &mut Tx) {
         tx.wake_after(delay);
     }
 }
+/// A key pressed while the modifier is held: it is no longer held for a look.
+pub fn end_peek(s: &mut UiState) {
+    s.guide.deadline = None;
+    s.guide.peek = false;
+}
 pub fn poll(s: &mut UiState, tx: &mut Tx) -> bool {
     let show = s.host.take_shortcuts_request();
     if blocked(s) {
@@ -67,9 +72,8 @@ pub fn key(s: &mut UiState, k: KeyInput, tx: &mut Tx) -> bool {
         toggle(s);
         return true;
     }
+    end_peek(s);
     let g = &mut s.guide;
-    g.deadline = None;
-    g.peek = false;
     if !g.open {
         return false;
     }
