@@ -452,6 +452,19 @@ fn check_place(place: &LivePlace) -> Result<(), LiveError> {
     }
 }
 
+fn check_size(source: &str) -> Result<(), LiveError> {
+    if source.len() > MAX_LIVE_SOURCE_BYTES {
+        return Err(error(
+            LiveErrorCode::Invalid,
+            format!(
+                "The source is {} bytes; a live module may have {MAX_LIVE_SOURCE_BYTES}.",
+                source.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 impl PluginSupervisor {
     /// The live module `name` (with or without the `live_` prefix) if `session` may change
     /// it. `None` is the person in front of the window.
@@ -514,15 +527,7 @@ impl PluginSupervisor {
         snapshot: HostSnapshot,
     ) -> Result<PrepareJob, LiveError> {
         let name = plugin_name(name)?;
-        if source.len() > MAX_LIVE_SOURCE_BYTES {
-            return Err(error(
-                LiveErrorCode::Invalid,
-                format!(
-                    "The source is {} bytes; a live module may have {MAX_LIVE_SOURCE_BYTES}.",
-                    source.len()
-                ),
-            ));
-        }
+        check_size(&source)?;
         match self.plugins.get(&name) {
             None if base.is_some() => {
                 return Err(error(
@@ -546,8 +551,40 @@ impl PluginSupervisor {
             scope,
             base,
             approved: false,
+            by_person: false,
         };
         Ok(self.live_job_from(name, target, JobSource::Text(source), reset, snapshot))
+    }
+
+    /// The person's own version of live module `name`, written against generation `base`.
+    ///
+    /// The module stays with its session and may do what it could do before; anything more
+    /// waits for approval like an agent's change. Only the person's own hands may lead
+    /// here, never a request.
+    pub fn live_edit_job(
+        &self,
+        name: &str,
+        source: String,
+        base: u64,
+        snapshot: HostSnapshot,
+    ) -> Result<PrepareJob, LiveError> {
+        check_size(&source)?;
+        let plugin = self.owned_live(None, name)?;
+        if base != plugin.head() {
+            return Err(stale(&plugin.name, plugin.head()));
+        }
+        let gone = || error(LiveErrorCode::NotFound, format!("`{name}` is gone."));
+        let live = plugin.live().ok_or_else(gone)?;
+        let waiting = plugin.pending.as_ref().and_then(|p| p.live.as_ref());
+        let target = LiveTarget {
+            session: live.session.clone(),
+            scope: waiting.map_or(live.scope, |w| w.scope),
+            base: Some(base),
+            approved: false,
+            by_person: true,
+        };
+        let name = plugin.name.clone();
+        Ok(self.live_job_from(name, target, JobSource::Text(source), false, snapshot))
     }
 
     fn live_job_from(
@@ -617,6 +654,7 @@ impl PluginSupervisor {
             scope: waiting.scope,
             base: Some(waiting.generation),
             approved: true,
+            by_person: false,
         };
         let source = JobSource::Ready(Box::new(Ready {
             compiled: compiled.clone(),
@@ -701,6 +739,7 @@ impl PluginSupervisor {
             ))));
         }
         if !may_run
+            && !target.by_person
             && self
                 .live_denied
                 .get(&target.session)
@@ -865,6 +904,33 @@ impl PluginSupervisor {
             false,
             &format!("the approved change did not start: {}", failed.message),
         );
+    }
+
+    /// Give `copy`, an installed plugin that just started, the state live module `name` has
+    /// now. Only the very same source takes it, shared modules included, because a state
+    /// means nothing to another one. The copy draws it first: when it cannot, it goes on
+    /// from its own `init`. Returns whether it took the state.
+    pub fn hand_over_state(&mut self, name: &str, copy: &str, snap: &dyn HostDataProvider) -> bool {
+        let running = |plugin: &&LoadedPlugin| plugin.module.is_some() && plugin.pending.is_none();
+        let Some(live) = self.plugins.get(name).filter(running) else {
+            return false;
+        };
+        let (state, sha256) = (live.state.clone(), live.sha256.clone());
+        let Some(plugin) = self.plugins.get_mut(copy).filter(|p| {
+            p.live().is_none() && p.is_runnable() && p.pending.is_none() && p.sha256 == sha256
+        }) else {
+            return false;
+        };
+        let own = plugin.state.clone();
+        plugin.set_state(state);
+        plugin.view_dirty = true;
+        if self.draw_view(copy, snap, false).is_ok() {
+            return true;
+        }
+        if let Some(plugin) = self.plugins.get_mut(copy) {
+            plugin.set_state(own);
+        }
+        false
     }
 
     /// Take back the latest change of `name`, or of the whole session without a name.

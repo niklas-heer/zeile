@@ -1,6 +1,8 @@
 //! Line and word diffs against a baseline, built on `similar`.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
+use std::time::Duration;
 
 use similar::{DiffOp, TextDiff};
 
@@ -95,6 +97,31 @@ pub fn word_diff_changes(baseline: &str, current: &str) -> Vec<WordDiffChange> {
     out
 }
 
+/// What turns `old` into `new`: the byte range of `old` each changed run of lines takes,
+/// and the text that replaces it. Texts too different to compare quickly give coarser runs.
+#[must_use]
+pub fn line_edits<'a>(old: &str, new: &'a str) -> Vec<(Range<usize>, &'a str)> {
+    let diff = TextDiff::configure()
+        .timeout(Duration::from_millis(5))
+        .diff_lines(old, new);
+    let starts = |lines: &[&str]| {
+        let ends = lines.iter().scan(0, |at, line| {
+            *at += line.len();
+            Some(*at)
+        });
+        std::iter::once(0).chain(ends).collect::<Vec<usize>>()
+    };
+    let (from, to) = (starts(diff.old_slices()), starts(diff.new_slices()));
+    diff.ops()
+        .iter()
+        .filter(|op| !matches!(op, DiffOp::Equal { .. }))
+        .map(|op| {
+            let (a, b) = (op.old_range(), op.new_range());
+            (from[a.start]..from[a.end], &new[to[b.start]..to[b.end]])
+        })
+        .collect()
+}
+
 /// Gutter marks for `current` relative to `baseline`, keyed by line.
 #[must_use]
 pub fn gutter_marks(baseline: &str, current: &str) -> BTreeMap<usize, GutterMark> {
@@ -138,6 +165,19 @@ pub fn gutter_marks(baseline: &str, current: &str) -> BTreeMap<usize, GutterMark
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_edits_leave_what_is_the_same_alone() {
+        let (old, new) = ("a\nb\nc\nd", "a\nB\nc\nd\ne\n");
+        let edits = line_edits(old, new);
+        assert_eq!(edits, [(2..4, "B\n"), (6..7, "d\ne\n")]);
+        let mut text = old.to_owned();
+        for (range, insert) in edits.into_iter().rev() {
+            text.replace_range(range, insert);
+        }
+        assert_eq!(text, new);
+        assert!(line_edits(old, old).is_empty());
+    }
 
     #[test]
     fn word_diff_marks_changed_words() {

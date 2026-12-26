@@ -13,11 +13,13 @@ mod layout;
 mod mark;
 mod model;
 mod news;
+mod picture;
 mod place;
 mod pulse;
 
 use rune::{Cx, El, Ime, Key, KeyEvent, Mods, Tx, el};
 
+pub(crate) use bar::pressable;
 pub(crate) use grant::SHIELD;
 pub(crate) use mark::{attributed, byline, mark, origin, panel_name};
 pub use model::{
@@ -25,30 +27,39 @@ pub use model::{
     LiveLayoutRequest, LiveModuleLayout, LiveNews, LivePulse, LivePulseTarget, LiveUi,
 };
 
+pub use picture::{Painter, Picture, PictureLook};
+
 use crate::host::UiCommand;
 use crate::state::UiState;
 use crate::theme::Theme;
 
-const MAC: bool = cfg!(target_os = "macos");
-const ASK_KEYS: [&str; 3] = if MAC {
-    ["⌃", "⌥", "Space"]
+/// How the window names [`is_ask_chord`].
+const ASK_KEYS: &[&str] = if cfg!(target_os = "macos") {
+    &["⌘", "I"]
 } else {
-    ["Ctrl", "Alt", "Space"]
+    &["Ctrl", "Alt", "Space"]
 };
-const PAUSE_KEYS: [&str; 3] = if MAC {
-    ["⌃", "⌥", "Esc"]
+
+/// The same in one word.
+pub const LIVE_ASK_KEYS: &str = if cfg!(target_os = "macos") {
+    "⌘I"
 } else {
-    ["Ctrl", "Alt", "Esc"]
+    "Ctrl+Alt+Space"
 };
-pub(crate) const POINT_KEYS: [&str; 3] = if MAC {
+
+/// How the window names [`is_way_out`].
+const WAY_OUT_KEYS: &[&str] = if cfg!(target_os = "macos") {
+    &["⌃", "⌥", "Esc"]
+} else {
+    &["Ctrl", "Alt", "Esc"]
+};
+
+/// How the window names the chord that points at a control.
+pub(crate) const POINT_KEYS: [&str; 3] = if cfg!(target_os = "macos") {
     ["⇧", "⌘", "I"]
 } else {
     ["Ctrl", "Shift", "I"]
 };
-/// The chord that opens the Ask field, in one word.
-pub const LIVE_ASK_KEYS: &str = if MAC { "⌃⌥Space" } else { "Ctrl+Alt+Space" };
-/// The chord that stops and hides live changes, in one word.
-pub(crate) const PAUSE_CHORD: &str = if MAC { "⌃⌥Esc" } else { "Ctrl+Alt+Esc" };
 
 /// The window's own state for live sessions. What is happening comes from the host.
 #[derive(Default)]
@@ -64,6 +75,9 @@ pub(crate) struct LiveState {
     pulses: pulse::Pulses,
     layout: layout::Layout,
     place: place::Placement,
+    /// While drawing a picture: the slot whose bar the module fills.
+    picture: Option<&'static str>,
+    picture_width: f32,
 }
 
 impl LiveState {
@@ -130,7 +144,14 @@ pub(crate) fn way_out(s: &mut UiState, ev: &KeyEvent) -> bool {
 }
 
 /// `Ctrl+Alt+Space`. AltGr also arrives as `Ctrl+Alt`, and there it types a space.
+///
+/// macOS takes that key to switch the input source once there are two, so `⌘I` does the
+/// same there.
 fn is_ask_chord(ev: &KeyEvent, tx: &Tx) -> bool {
+    let m = ev.mods;
+    if cfg!(target_os = "macos") && ev.is_command('i') && !(m.shift || m.ctrl || m.alt) {
+        return true;
+    }
     let space = matches!(&ev.key, Key::Command(' '))
         || matches!(&ev.key, Key::Text(t) if t == " " || t == "\u{a0}");
     space && ev.mods.ctrl && ev.mods.alt && !tx.key_modifier_state().alt_graph()

@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use zeile_protocol::live::{
-    LiveAnswer, LiveError, LiveErrorCode, LiveOutcome, LiveReply, LiveRequest, LiveScope,
-    LiveStatus, MAX_LIVE_LINE_BYTES,
+    LiveAnswer, LiveError, LiveErrorCode, LiveModule, LiveOutcome, LivePicture, LiveReply,
+    LiveRequest, LiveScope, LiveStatus, MAX_LIVE_LINE_BYTES,
 };
 
 use super::server::Patience;
@@ -396,6 +396,29 @@ fn an_answer_over_the_limit_becomes_an_error() {
 }
 
 #[test]
+fn a_picture_over_the_limit_costs_only_the_picture() {
+    let editor = editor(Patience::default());
+    let (mut raw, _) = editor.guest();
+    raw.say(r#"{"id":2,"op":"picture","name":"timer"}"#);
+    let call = editor.call();
+    let module = LiveModule {
+        view: "the outline".into(),
+        picture: Some(Box::new(LivePicture {
+            title: "x".repeat(MAX_LIVE_LINE_BYTES),
+            ..LivePicture::default()
+        })),
+        ..LiveModule::default()
+    };
+    let outcome = LiveOutcome::Ok(LiveAnswer::Module(Box::new(module)));
+    editor.server.reply(call.conn, LiveReply { id: 2, outcome });
+    let module = &raw.hear()["ok"];
+    assert_eq!(module["view"], "the outline", "{module}");
+    assert!(module.get("picture").is_none());
+    let why = module["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(why.contains("too much"), "{why}");
+}
+
+#[test]
 fn a_client_may_think_but_not_stall() {
     let editor = editor(Patience {
         hello: Duration::from_millis(150),
@@ -468,7 +491,7 @@ fn the_app_can_end_a_session() {
 
 #[test]
 fn what_a_crashed_editor_left_is_cleared() {
-    let dir = TempDir::new("live-stale");
+    let dir = TempDir::new("live");
     let write = |pid: u32| {
         let sidecar = json!({"pid":pid,"root":"/gone","zeile":"1.0.0"}).to_string();
         dir.write(&format!("{pid}.json"), &sidecar);
@@ -500,6 +523,41 @@ fn a_directory_that_is_not_private_is_not_used() {
     let link = dir.path().join("link");
     std::os::unix::fs::symlink(&real, &link).unwrap();
     assert!(LiveServer::start(&link, Path::new("/"), "1", Arc::new(|| {})).is_err());
+}
+
+/// Runs itself once more as the program an agent starts, in an environment of its own.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_client_with_another_environment_looks_where_the_editor_does() {
+    const NAME: &str = "a_client_with_another_environment_looks_where_the_editor_does";
+    let dir = live_runtime_dir().unwrap();
+    if std::env::var_os("ZEILE_TEST_CLIENT").is_some() {
+        println!("<{}>", dir.display());
+        return;
+    }
+    let other = TempDir::new("live");
+    let client = |set: &[&str]| {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", &format!("live::tests::{NAME}"), "--nocapture"]);
+        cmd.env_clear().env("ZEILE_TEST_CLIENT", "1");
+        for name in set {
+            cmd.env(name, other.path());
+        }
+        String::from_utf8(cmd.output().unwrap().stdout).unwrap()
+    };
+    let same = format!("<{}>", dir.display());
+    for set in [&[][..], &["TMPDIR"], &["XDG_RUNTIME_DIR", "HOME"]] {
+        let said = client(set);
+        assert!(said.contains(&same), "{set:?}: {said}");
+    }
+}
+
+#[test]
+fn a_key_arrives_even_if_the_other_end_has_hung_up() {
+    let (ours, mut theirs) = UnixStream::pair().unwrap();
+    theirs.write_all(b"token").unwrap();
+    drop(theirs);
+    assert_eq!(super::key::read_key(ours).unwrap(), "token");
 }
 
 #[test]

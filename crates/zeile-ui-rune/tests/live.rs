@@ -6,10 +6,10 @@ use zeile_core::{DocumentText, Mode, PaneId, SplitAxis, TextDocument, Workspace}
 use zeile_protocol::live::LiveScope;
 use zeile_protocol::{Action, EditorLayout, NodeKind, SidebarSide, UiDocument, UiNode};
 use zeile_ui_rune::{
-    AgentStudioView, CapabilityAsk, CapabilityPrompt, EditorHost, LaunchSpec, LiveChangeView,
-    LiveClientView, LiveCmd, LiveEvalView, LiveGrantPrompt, LiveLayoutRequest, LiveNews, LivePulse,
-    LivePulseTarget, LiveUi, SidebarPanel, SimpleHost, SurfaceItem, ThemePalette, UiCommand,
-    UiState,
+    AgentStudioView, CapabilityAsk, CapabilityPrompt, ConflictBanner, EditorHost, LaunchSpec,
+    LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView, LiveGrantPrompt,
+    LiveLayoutRequest, LiveNews, LivePulse, LivePulseTarget, LiveUi, SidebarPanel, SimpleHost,
+    SurfaceItem, ThemePalette, UiCommand, UiState,
 };
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
@@ -207,17 +207,32 @@ fn the_bar_floats_over_panes_without_moving_them() {
 
 #[test]
 fn the_bar_fits_a_narrow_window() {
-    for width in [360.0, 520.0, 720.0, 960.0, 1280.0] {
-        let mut rt = runtime_at(connected(4), (width, 700.0), |_| {});
+    for width in [360.0, 420.0, 520.0, 720.0, 900.0, 960.0, 1280.0, 1440.0] {
+        let mut live = connected(4);
+        live.clients[0].can_stop = true;
+        live.changes[3].yours = true;
+        let mut rt = runtime_at(live, (width, 700.0), |_| {});
+        let bar = el(&rt, "live-bar").rect;
+        assert!(bar[0] >= 0.0 && bar[0] + bar[2] <= width, "at {width}");
+        assert!(width < 420.0 || find(&rt, "live-bar-ask").is_some());
+        let mut free = bar[0];
         for key in [
-            "live-bar",
-            "live-bar-pause",
-            "live-bar-end",
+            "live-bar-activity",
+            "live-bar-stop",
+            "live-bar-changes",
+            "live-bar-ask",
             "live-bar-undo",
+            "live-bar-pause",
             "live-bar-keep",
+            "live-bar-end",
         ] {
-            let [x, _, w, _] = el(&rt, key).rect;
-            assert!(x >= 0.0 && x + w <= width, "{key} at {width}: {x} {w}");
+            let Some(e) = find(&rt, key) else {
+                assert_eq!(key, "live-bar-ask", "missing at {width}");
+                continue;
+            };
+            let [x, _, w, _] = e.rect;
+            assert!(x >= free && w > 20.0, "{key} at {width}: {x} {w}, {free}");
+            free = x + w;
         }
         let bar = el(&rt, "live-bar").rect;
         let end = el(&rt, "live-bar-end").rect;
@@ -733,6 +748,12 @@ fn a_layout_request_reports_painted_nodes_once() {
     let [x, y, w, h] = el(&rt, "live_timer:go").rect;
     assert_eq!([go.x, go.y, go.w, go.h], [x, y, w, h]);
     assert!(!go.clipped);
+    let size = |name: &str| modules.iter().find(|m| m.module == name).unwrap().size;
+    let [.., w, h] = el(&rt, "sidebar-scroll").rect;
+    assert_eq!(
+        (size("live_timer"), size("live_gone")),
+        (Some([w, h]), None)
+    );
     change_live(&mut rt, |l| {
         l.layout_request = Some(LiveLayoutRequest {
             id: 2,
@@ -742,6 +763,27 @@ fn a_layout_request_reports_painted_nodes_once() {
     wait(&mut rt, 1.0);
     let (_, regions) = &host(&rt).live_layouts()[1];
     assert!(regions[0].rects.iter().any(|r| r.node == "status"));
+}
+
+#[test]
+fn a_layout_answer_has_the_size_of_a_docked_panel() {
+    let mut rt = runtime_at(connected(1), SIZE, |h| {
+        let mut layout = EditorLayout::default();
+        layout
+            .panels
+            .insert("live_timer".into(), SidebarSide::Right);
+        h.set_layout(layout);
+        h.set_docks(vec![panel()]);
+    });
+    change_live(&mut rt, |l| {
+        l.layout_request = Some(LiveLayoutRequest {
+            id: 1,
+            modules: vec!["live_timer".into()],
+        });
+    });
+    wait(&mut rt, 1.0);
+    let [.., w, h] = el(&rt, "dock-0-sidebar").rect;
+    assert_eq!(host(&rt).live_layouts()[0].1[0].size, Some([w, h]));
 }
 
 #[test]
@@ -793,6 +835,82 @@ fn the_keyboard_opens_and_leaves_a_change() {
     press(&mut rt, Key::Escape);
     wait(&mut rt, 0.1);
     assert!(focused(&rt).is_none(), "back in the text");
+}
+
+#[test]
+fn the_code_of_a_module_opens_and_takes_the_keyboard() {
+    let mut live = connected(3);
+    live.changes[1].module.clear();
+    live.changes[2].state = LiveChangeState::RolledBack("it failed".into());
+    let edit = LiveCmd::Edit {
+        module: "live_timer".into(),
+    };
+    let mut rt = runtime(live);
+    press(&mut rt, Key::Text("i".into()));
+    // A look has no code, and what was taken back is not what runs.
+    for id in [2, 3] {
+        click(&mut rt, &format!("live-chip-{id}"));
+        wait(&mut rt, 0.3);
+        assert!(find(&rt, &format!("live-change-{id}-edit")).is_none());
+    }
+    click(&mut rt, "live-change-1");
+    wait(&mut rt, 0.3);
+    click(&mut rt, "live-change-1-edit");
+    assert_eq!(live_commands(&rt), std::slice::from_ref(&edit));
+
+    press(&mut rt, Key::Function(6));
+    wait(&mut rt, 0.1);
+    while focused(&rt).as_deref() != Some("live-chip-1") {
+        press(&mut rt, Key::Tab);
+    }
+    press(&mut rt, Key::Enter);
+    wait(&mut rt, 0.4);
+    while focused(&rt).as_deref() != Some("live-change-1-edit") {
+        press(&mut rt, Key::Tab);
+    }
+    press(&mut rt, Key::Enter);
+    wait(&mut rt, 0.4);
+    assert_eq!(live_commands(&rt), [edit.clone(), edit]);
+    assert!(find(&rt, "live-card").is_none());
+    assert!(focused(&rt).is_none());
+    type_text(&mut rt, "ab");
+    assert!(text(&rt).starts_with("ab"), "typing goes to the tab");
+}
+
+#[test]
+fn the_person_picks_a_version_with_mouse_or_keyboard() {
+    for (key, reload) in [("conflict-reload", true), ("conflict-keep", false)] {
+        let banner = ConflictBanner {
+            path: "timer".into(),
+            live: Some("Claude\nCode".into()),
+        };
+        let show = |h: &mut SimpleHost| h.set_conflict(Some(banner.clone()));
+        let answered = |rt: &Runtime<UiState>| {
+            let answers = host(rt).commands().iter().filter_map(|c| match c {
+                UiCommand::ConflictDecision { reload_from_disk } => Some(*reload_from_disk),
+                _ => None,
+            });
+            answers.collect::<Vec<_>>()
+        };
+        let mut rt = runtime_at(connected(1), (420.0, 700.0), show);
+        assert_eq!(
+            el(&rt, "conflict-banner").label.as_deref(),
+            Some("Claude Code changed timer while you edited it")
+        );
+        click(&mut rt, key);
+        assert_eq!(answered(&rt), [reload]);
+
+        let mut rt = runtime_at(connected(1), SIZE, show);
+        press(&mut rt, Key::Function(6));
+        wait(&mut rt, 0.1);
+        while focused(&rt).as_deref() != Some(key) {
+            press(&mut rt, Key::Tab);
+        }
+        press(&mut rt, Key::Enter);
+        wait(&mut rt, 0.1);
+        assert_eq!(answered(&rt), [reload]);
+        assert!(focused(&rt).is_none(), "back in the text");
+    }
 }
 
 /// A document longer than the window, with the caret wherever the keys put it.
@@ -972,6 +1090,31 @@ fn chord_inspect(rt: &mut Runtime<UiState>) {
         ..NO_MODS
     };
     chord(rt, Key::Command('i'), mods);
+}
+
+/// macOS hands over a letter with Ctrl as text. Only Cmd makes it a command there.
+#[test]
+fn both_forms_of_the_inspect_chord_point_from_the_field() {
+    let held = |ctrl| Mods {
+        ctrl,
+        cmd: !ctrl,
+        logo: !ctrl,
+        shift: true,
+        ..NO_MODS
+    };
+    for (key, mods) in [
+        (Key::Text("I".into()), held(true)),
+        (Key::Command('i'), held(false)),
+    ] {
+        let mut rt = runtime_at(connected(1), SIZE, |h| h.set_sidebar(vec![panel()]));
+        open_ask(&mut rt);
+        wait(&mut rt, 0.2);
+        type_text(&mut rt, "I");
+        assert!(find(&rt, "inspect-shield").is_none(), "a plain letter");
+        chord(&mut rt, key, mods);
+        wait(&mut rt, 0.2);
+        assert!(find(&rt, "inspect-shield").is_some());
+    }
 }
 
 #[test]

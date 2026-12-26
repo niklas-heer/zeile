@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use zeile_core::{
     BufferId, BufferKind, ByteOffset, CommandId, KeyInput, PaneId, ProjectionKind, SplitAxis,
     Workspace,
@@ -245,6 +246,13 @@ pub trait EditorHost: std::any::Any {
 
     /// A key press. Returns true when the editor consumed it.
     fn handle_key(&mut self, key: KeyInput) -> bool;
+
+    /// Whether `key` starts something in the editor right now. Option also types characters on
+    /// a Mac, and only a key with a use may take one away.
+    fn binds_key(&self, key: KeyInput) -> bool {
+        let ws = self.workspace();
+        !ws.keymap().is_pending() && ws.keymap().lookup(ws.mode(), &[key]).is_some()
+    }
 
     /// The input method's current composition (empty `text` ends it).
     fn ime_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>);
@@ -623,7 +631,7 @@ pub const BUNDLED_UI_FAMILY: &str = "Inter";
 /// The typography fields hold resolved values: the host turns `font_family: "auto"` into an
 /// installed family (or [`FALLBACK_MONO_FAMILY`]) before handing them over, and reports in
 /// [`Self::nerd_font_active`] whether that family really is an installed Nerd Font.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ViewPrefs {
     /// Line numbers count from the caret line.
     pub relative_numbers: bool,
@@ -1158,7 +1166,10 @@ impl QuitConfirm {
 /// An external change that conflicts with unsaved edits.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConflictBanner {
+    /// The file, or the live module.
     pub path: String,
+    /// Set for a live module: who changed it, or nothing when that is not known.
+    pub live: Option<String>,
 }
 
 /// How the window starts.

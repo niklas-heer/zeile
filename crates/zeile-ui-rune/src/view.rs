@@ -10,8 +10,9 @@ use crate::agent_studio::agent_studio;
 use crate::chrome::command_strip;
 use crate::git_workbench::git_workbench;
 use crate::graph::{GRAPH_PLUGIN, mini_graph_card};
-use crate::host::{ChromeInfo, UiCommand};
+use crate::host::{ChromeInfo, ConflictBanner, UiCommand};
 use crate::icons;
+use crate::live;
 use crate::metrics::{
     DIVIDER_HIT, RULER_W, STATUS_H, ZEN_MAX_W, ZEN_MIN_W, pane_chrome_h, strip_h,
 };
@@ -146,7 +147,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             root = root.child(status_line(s, &t, &chrome));
         }
         if let Some(c) = s.host.conflict() {
-            root = root.child(conflict_banner(&t, &c.path));
+            root = root.child(conflict_banner(s, &t, c));
         }
         if let Some(c) = full_canvas.take() {
             root = root.child(
@@ -332,7 +333,7 @@ fn zen_body(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         .animate_layout();
     // A dirty buffer changed on disk: never hide that decision behind the quiet page.
     if let Some(c) = s.host.conflict() {
-        body = body.child(conflict_banner(t, &c.path));
+        body = body.child(conflict_banner(s, t, c));
     }
     body = body.child(
         row()
@@ -574,16 +575,20 @@ fn divider(t: &Theme, axis: SplitAxis, pane: zeile_core::PaneId, extent: Option<
     .child(line)
 }
 
-fn conflict_banner(t: &Theme, path: &str) -> El {
+fn conflict_banner(s: &UiState, t: &Theme, c: &ConflictBanner) -> El {
+    s.focus_zones.borrow_mut().push("conflict-banner".into());
     let button = |key: &str, label: &str, primary: bool, reload: bool| {
-        el().key(key.to_owned())
+        live::pressable(el().key(key.to_owned()), t)
             .px(10.0)
             .py(4.0)
             .radius(6.0)
             .fill(if primary { t.warning } else { t.surface_alt })
             .border(1.0, if primary { t.warning } else { t.border })
-            .press_scale(0.96)
-            .on_press(move |s: &mut UiState| {
+            .label(label.to_owned())
+            .on_press(move |s: &mut UiState, tx: &mut Tx| {
+                if tx.focus_within("conflict-banner") {
+                    tx.blur();
+                }
                 s.host.command(UiCommand::ConflictDecision {
                     reload_from_disk: reload,
                 });
@@ -591,8 +596,30 @@ fn conflict_banner(t: &Theme, path: &str) -> El {
             .child(
                 text(label)
                     .font(TextStyle::new(11.5, 650.0))
-                    .color(if primary { t.on_warning } else { t.text }),
+                    .color(if primary { t.on_warning } else { t.text })
+                    .nowrap(),
             )
+    };
+    let path = live::plain(&c.path, 200);
+    let (what, theirs, mine) = match &c.live {
+        None => (
+            format!("{path} changed on disk while you have unsaved edits"),
+            button("conflict-reload", "Reload from Disk", true, true),
+            button("conflict-keep", "Keep Mine", false, false),
+        ),
+        Some(by) => {
+            let by = live::plain(by, 32);
+            let what = if by.is_empty() {
+                format!("{path} changed while you edited it")
+            } else {
+                format!("{by} changed {path} while you edited it")
+            };
+            (
+                what,
+                button("conflict-reload", "Use Theirs", false, true),
+                button("conflict-keep", "Use Mine", true, false),
+            )
+        }
     };
     row()
         .key("conflict-banner")
@@ -603,18 +630,18 @@ fn conflict_banner(t: &Theme, path: &str) -> El {
         .center_y()
         .fill(t.warning.alpha(0.14))
         .transition(Transition::opacity())
+        .role("group")
+        .label(what.clone())
         .child(
-            text(format!(
-                "⚠  {path} changed on disk while you have unsaved edits"
-            ))
-            .font(TextStyle::new(12.5, 550.0))
-            .color(t.warning)
-            .grow(1.0)
-            .min_w(0.0)
-            .truncate(),
+            text(format!("⚠  {what}"))
+                .font(TextStyle::new(12.5, 550.0))
+                .color(t.warning)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
         )
-        .child(button("conflict-reload", "Reload from Disk", true, true))
-        .child(button("conflict-keep", "Keep Mine", false, false))
+        .child(theirs)
+        .child(mine)
 }
 
 /// One view of the sidebar rail's switcher: icon, label, the command that opens it, and

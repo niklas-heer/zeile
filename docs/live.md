@@ -12,14 +12,14 @@ A *live module* is one such addition: a small Morrow program with the same inter
 
 | Start from | Use it when | How |
 | --- | --- | --- |
-| Ask field | You want an agent to build something without leaving your file | Press `Ctrl+Alt+Space` (`⌃⌥Space` on a Mac), or click **Ask for a change** on the Start Page |
-| Agent Studio | You already talk to an agent there | Click **Live off** below the message field, or press `Alt+E` |
+| Ask field | You want an agent to build something without leaving your file | Press `Ctrl+Alt+Space`, or `Cmd+I` on a Mac, or click **Ask for a change** on the Start Page |
+| Agent Studio | You already talk to an agent there | Click **Live off** below the message field, or press `Alt+E` (`Option+Cmd+E` on a Mac) |
 | Terminal | You want to write Morrow yourself | Run `zeile live` |
 | Claude Code, Codex or another agent outside Zeile | You work with that agent in its own window | Add `zeile mcp` to it |
 
 ### Ask field
 
-Press `Ctrl+Alt+Space`, type what you want and press Enter. You can also find it in the command palette: search for “change” or “ask”. The field shows which agent gets your request. The first one starts a new thread with your default provider. That thread may change the window but not your text.
+Press `Ctrl+Alt+Space`, or `Cmd+I` on a Mac. Type what you want and press Enter. You can also find it in the command palette: search for “change” or “ask”. The field shows which agent gets your request. The first one starts a new thread with your default provider. That thread may change the window but not your text.
 
 An empty field has a few ideas that fit the open file. Choose one with `Down` and Enter, or click it. It goes into the field, so you can change it first. Press Enter again to send it. `Up` brings back what you asked before in this window, and `Down` returns to what you were writing.
 
@@ -27,7 +27,9 @@ The agent works in the background. The bar at the bottom shows what it does, and
 
 You need Claude Code, Codex or Pi for this. If none is installed, the field says so and looks again each time you open it.
 
-To talk about something you see, press `Ctrl+Shift+I` in the field and click it. Your request then names that control.
+To talk about something you see, press `Ctrl+Shift+I` in the field and click it. Your request then names that control. On a Mac, `Cmd+Shift+I` works too.
+
+`Ctrl+Option+Space` opens the field on a Mac too, unless macOS uses it to choose the next input source. `Cmd+I` always works.
 
 Start with `=` to evaluate Morrow instead. `= 65 / 7 - 2` shows `7 : Int`.
 
@@ -151,6 +153,8 @@ Type `:quit` to leave the prompt. To remove the plugin later, run `zeile plugin 
 
 Type `:help` at the prompt for all commands. `:api` followed by a word searches the plugin interface, such as `:api Meter`. `:look todos` prints what the panel shows, and `:send todos open 13` tries the button of line 14. This is only a test press: Zeile reports what a real one would do, such as moving the cursor, and does not do it.
 
+`:look todos --image todos.png` also saves a picture of the panel. A coding agent gets the same picture when it looks at its module, so it can fix the layout before it says it is done. The picture shows the module and what it draws, never the rest of your window. Your agent's program draws it, not Zeile, so your window stays as fast as before.
+
 ## Use it in scripts
 
 Each command also works on its own:
@@ -158,6 +162,7 @@ Each command also works on its own:
 ```sh
 zeile live eval 'editor.buffer_path()'
 zeile live put todos.mr --at right --note "List open work"
+zeile live look todos --image todos.png
 zeile live api timer
 ```
 
@@ -169,24 +174,41 @@ The exit status is 0 when it worked, 1 when Zeile refused the change or it faile
 
 ## Undo, pause, keep or end
 
-While a client is connected or a live module runs, a bar at the bottom of the window shows the last changes. Press `F6` until you reach it with the keyboard.
+While a client is connected or a live module runs, a bar at the bottom of the window shows the last changes. Press `F6` until you reach it with the keyboard. On most Mac keyboards that is `Fn+F6`.
 
 | Action | What it does | Command line |
 | --- | --- | --- |
 | **Undo** | Takes back the last change: code, saved state and place. To go back further, click an older change in the bar and choose the button that undoes the newer ones. | `:live undo` |
+| **Edit code** | Opens the code of a module in a tab, so that you can [change it yourself](#edit-the-code-yourself). | `:live edit todos` |
 | **Pause** | Hides and stops all live modules and look changes, and refuses new ones. Your files are not affected. | `:live pause` |
 | **Resume** | Brings them back. | `:live resume` |
 | **Keep** | Turns live modules into plugins after you approve them. If only the look changed, it writes that to `config.mr`. | `:live keep` |
 | **Keep the look** | Writes look changes to `config.mr`. Click a look change in the bar to find this button. | `:live keep look` |
 | **End** | Disconnects the clients and removes everything you did not keep. The button asks for a second click if there is something to lose. | `:live end` |
 
-`Ctrl+Alt+Escape` pauses at any time, also while Zeile asks you something. Use it when a module gets in your way. If a client is just asking to connect, this also denies it. Resuming takes a click or the command.
+`Ctrl+Alt+Escape` (`Ctrl+Option+Escape` on a Mac) pauses at any time, also while Zeile asks you something. Use it when a module gets in your way. If a client is just asking to connect, this also denies it. Resuming takes a click or the command.
 
 `:live end` ends at once, without a second question.
 
 If you wrote `config.mr` yourself, Zeile does not edit it. **Keep** then shows you the line to add.
 
 A live module stays when its client disconnects. You can still undo, keep or end it.
+
+## Edit the code yourself
+
+You do not need an agent for a small change to a module. Click its change in the bar and choose **Edit code**. You can also type `:live edit todos`, or search for “Edit live module” in the command palette. `:live edit` without a name opens the module that changed last.
+
+The code opens in a tab such as `todos.mr (live)`. Save it as you save a file, and Zeile checks it, runs its tests and replaces the running version. The state stays. The timeline lists the change as yours, and **Undo** takes it back.
+
+If the code has an error or a test fails, the running version stays. Zeile marks the line and checks again while you type. If your code needs another permission, Zeile asks you, as it does for an agent.
+
+An agent may change the same module while you edit it:
+
+- Without unsaved edits, the tab shows the new code at once.
+- With unsaved edits, your text stays. When you save, choose **Use Mine** to replace the agent's version, or **Use Theirs** to show it in the tab. You can undo both.
+- An agent that has not seen your version cannot replace it. It has to read your code first. It cannot undo your version or remove the module while your version runs.
+
+Your edits last as long as the module. To have them next time, choose **Keep**. The tab then becomes the file of the plugin. If the module goes away, your code stays in the tab as unsaved text.
 
 ## What a client may do
 
@@ -220,13 +242,13 @@ Clients connect through a socket in a private folder that only your user account
 
 - **The code has an error or one of its tests fails.** Nothing changes. The client gets the message with the line and column, and an agent usually fixes it on its own.
 - **A module fails while it runs.** After three failures in five seconds, Zeile goes back to the last version that worked and shows a message.
-- **Two changes overlap.** A client that started from an older version is refused, so it cannot overwrite a newer one.
+- **Two changes overlap.** Your unsaved edits stay, and Zeile asks which version you want. A client that started from an older version is refused, so it cannot overwrite a newer one.
 - **“no running Zeile accepts live sessions”.** Open a Zeile window first. `zeile live list` shows it when it is ready. The terminal must belong to the same user account.
 
 ## Limits
 
 - Live changes are lost when you quit Zeile, unless you keep them.
-- **Keep** installs the code and copies what the module stored with `editor.storage_set`. Its state starts again from `init`.
+- After **Keep**, the plugin goes on where the live module was. It takes over the state, running timers and what the module stored with `editor.storage_set`. The state itself is not saved, so after a restart the plugin starts from `init` with what it stored. It also starts from `init` if the module changed before you approved the plugin.
 - A client can run 16 modules at a time, each with up to 256 KiB of source. Up to four modules can sit at the edges of the window.
 - Undo goes back up to 20 versions of a module.
 - A new version of a module ends its [timers](events.md#timers). Start them again with its button.

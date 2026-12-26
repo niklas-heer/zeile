@@ -21,7 +21,7 @@ The public interface is the Morrow source in [editor.mr](../plugins/editor.mr). 
 
 ## Moving from 1.5
 
-Press `Shift+F1` or choose **?** on the toolbar. Search by action, key or mode. Hold Alt (Option on Mac) for a quick look. The editor rows follow the active keymap. Try `zeile --scene shortcuts` to see the guide.
+Press `Shift+F1` or choose **?** on the toolbar. Search by action, key or mode. Hold Alt (Option on Mac) for a quick look. The editor rows follow the active keymap. On a Mac, Option can also type a character such as `@`. Where it does, [hold Command as well](agent-studio.md#shortcuts-on-a-mac) to use the shortcut. Try `zeile --scene shortcuts` to see the guide.
 
 On macOS, choose **Zeile → Check for Updates…**, open **Updates…** in Settings or search for “check for updates” in the command palette. The direct app opens Sparkle. A Homebrew installation offers to copy `brew upgrade --cask zeile`. If Sparkle is unavailable, the menu offers the release link.
 

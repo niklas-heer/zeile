@@ -197,7 +197,8 @@ fn client_name(name: &str) -> String {
         .filter(|c| !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
         .take(MAX_LIVE_CLIENT_NAME)
         .collect();
-    if name.is_empty() {
+    // The timeline calls the person that.
+    if name.is_empty() || name.eq_ignore_ascii_case(super::YOU) {
         "A program".to_owned()
     } else {
         name
@@ -514,6 +515,7 @@ mod tests {
         assert_eq!(client_name("Claude\nCode\u{7}  3"), "Claude Code 3");
         assert_eq!(client_name("evil\u{202e}edoC"), "eviledoC");
         assert_eq!(client_name(" \n "), "A program");
+        assert_eq!(client_name("yo\u{200b}u"), "A program");
         assert_eq!(client_name(&"x".repeat(500)).len(), MAX_LIVE_CLIENT_NAME);
     }
 

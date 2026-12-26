@@ -271,6 +271,15 @@ pub(crate) fn toolbar_items(
     group("surface-toolbar", 360.0, chips)
 }
 
+/// Every item of `slot` in its group, for a picture of one module.
+pub(crate) fn slot_group(s: &UiState, t: &Theme, slot: &str, size: f32, h: f32) -> Option<El> {
+    let chips = slot_items(s.host.surface_items(), slot, MAX_STATUS)
+        .into_iter()
+        .map(|i| chip(t, slot, i, size, h))
+        .collect();
+    group(&format!("surface-{slot}"), 420.0, chips)
+}
+
 fn others(items: &[SurfaceItem], except: Option<&str>) -> Vec<SurfaceItem> {
     items
         .iter()

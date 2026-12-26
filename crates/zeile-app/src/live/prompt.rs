@@ -98,13 +98,19 @@ impl Controller {
         }
         let thing = thing(&request.name, &live.place);
         let mut kinds = request.added.kinds.iter();
-        let title = match (kinds.next(), kinds.next()) {
-            (Some(only), None) => format!("{client} wants its {thing} to {}", wish(*only)),
-            _ => format!("{client} wants its {thing} to do more"),
+        let more = match (kinds.next(), kinds.next()) {
+            (Some(only), None) => wish(*only),
+            _ => "do more",
+        };
+        let (title, why) = if self.head_is_yours(&request.name) {
+            let title = format!("Let the {thing} {more}?");
+            (title, "The code you saved needs this. ")
+        } else {
+            (format!("{client} wants its {thing} to {more}"), "")
         };
         let ask = CapabilityAsk {
             title,
-            detail: "Your yes holds until you remove it. It may then:".into(),
+            detail: format!("{why}Your yes holds until you remove it. It may then:"),
             yes: "Allow".into(),
             ..CapabilityAsk::default()
         };

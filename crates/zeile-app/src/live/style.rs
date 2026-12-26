@@ -388,6 +388,7 @@ impl Controller {
             note,
             generation: 0,
             state: LiveChangeState::Applied,
+            yours: false,
             before,
         });
         self.live

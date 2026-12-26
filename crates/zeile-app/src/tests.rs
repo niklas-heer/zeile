@@ -45,11 +45,29 @@ fn keys(c: &mut Controller, text: &str) {
 }
 
 fn workspace() -> (PathBuf, PathBuf) {
-    let dir = test_dir("flow");
+    // Canonical like the editor's root: macOS temp directories sit behind a symlink.
+    let dir = test_dir("flow").canonicalize().unwrap();
     std::fs::create_dir_all(dir.join("src")).unwrap();
     let file = dir.join("src/main.rs");
     std::fs::write(&file, SAMPLE_RUST).unwrap();
     (dir, file)
+}
+
+/// The fonts `"auto"` stands for before any installed ones are known: `(mono, ui)`. On macOS
+/// Zeile names fonts that every Mac has or that it brings along.
+const AUTO_FAMILIES: (&str, &str) = if cfg!(target_os = "macos") {
+    ("Menlo", "Inter")
+} else {
+    ("ui-monospace", "system-ui")
+};
+
+/// The canvas preferences of a default config with no installed fonts known.
+fn default_prefs() -> ViewPrefs {
+    ViewPrefs {
+        mono_family: AUTO_FAMILIES.0.to_owned(),
+        ui_family: AUTO_FAMILIES.1.to_owned(),
+        ..ViewPrefs::default()
+    }
 }
 
 fn git_available() -> bool {
@@ -2706,8 +2724,15 @@ fn chrome_names_the_branch_the_symbol_and_a_running_agent() {
 fn view_prefs_come_from_the_config() {
     let dir = test_dir("shell-prefs");
     let c = Controller::new(ControllerOptions::isolated(&dir));
-    assert_eq!(c.view_prefs(), ViewPrefs::from(c.config.config()));
-    assert_eq!(c.view_prefs(), ViewPrefs::default());
+    assert_eq!(
+        c.view_prefs(),
+        ViewPrefs {
+            mono_family: AUTO_FAMILIES.0.to_owned(),
+            ui_family: AUTO_FAMILIES.1.to_owned(),
+            ..ViewPrefs::from(c.config.config())
+        }
+    );
+    assert_eq!(c.view_prefs(), default_prefs());
 }
 
 #[test]
@@ -4176,7 +4201,7 @@ mod wave6c {
         assert_eq!(view.tab, SettingsCategoryTab::All);
         assert_eq!(
             (view.resolved_mono.as_str(), view.resolved_ui.as_str()),
-            ("ui-monospace", "system-ui")
+            AUTO_FAMILIES
         );
 
         // A toggle writes the file, applies at once, and says so.
@@ -4343,7 +4368,7 @@ mod wave6c {
             !reset.keybindings.is_empty(),
             "key bindings are not settings"
         );
-        assert_eq!(c.view_prefs(), ViewPrefs::default());
+        assert_eq!(c.view_prefs(), default_prefs());
         assert_eq!(c.theme_id, "zeile-dark");
         assert_eq!(c.ws.keymap().preset(), KeymapPreset::Helix);
         assert!(has_toast(&c, "success", "Settings reset to defaults"));
@@ -4655,7 +4680,7 @@ mod wave6c {
     #[test]
     fn discovered_fonts_resolve_the_auto_families_and_redraw() {
         let (mut c, _config, _file) = with_config_path("fonts");
-        assert_eq!(c.view_prefs(), ViewPrefs::default(), "no fonts known yet");
+        assert_eq!(c.view_prefs(), default_prefs(), "no fonts known yet");
 
         let before = c.version();
         c.set_system_fonts(SystemFonts::from_families([
@@ -4676,10 +4701,16 @@ mod wave6c {
         let (sans, mono) = prefs.font_families();
         assert!(sans.contains("Inter") && mono.contains("JetBrainsMono Nerd Font"));
 
-        // Without Nerd Fonts wanted, `auto` is the plain coding font and no icons draw.
+        // Without Nerd Fonts wanted, `auto` is the plain coding font and no icons draw. On a
+        // Mac that is always Menlo.
         host(&mut c, CommandId::ToggleNerdFont);
         let prefs = c.view_prefs();
-        assert_eq!(prefs.mono_family, "JetBrains Mono");
+        let plain = if cfg!(target_os = "macos") {
+            AUTO_FAMILIES.0
+        } else {
+            "JetBrains Mono"
+        };
+        assert_eq!(prefs.mono_family, plain);
         assert!(!prefs.nerd_font && !prefs.nerd_font_active);
         host(&mut c, CommandId::ToggleNerdFont);
 
@@ -5003,7 +5034,7 @@ mod wave6c {
         // The next scene has neither canvas nor the scene's fonts.
         c.apply_scene("code");
         assert!(c.settings_view().is_none() && c.git_workbench().is_none());
-        assert_eq!(c.view_prefs(), ViewPrefs::default());
+        assert_eq!(c.view_prefs(), default_prefs());
     }
 }
 
@@ -6645,7 +6676,7 @@ mod morrow_v1 {
 
     /// A controller with `src/main.rs` open, every run recorded, and one outline view.
     fn recorded_controller(label: &str) -> (PathBuf, Controller) {
-        let dir = test_dir(label);
+        let dir = test_dir(label).canonicalize().unwrap();
         std::fs::create_dir_all(dir.join("src")).unwrap();
         let file = dir.join("src/main.rs");
         std::fs::write(&file, SAMPLE_RUST).unwrap();

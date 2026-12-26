@@ -342,12 +342,12 @@ pub(super) fn after_pointing(s: &mut UiState, tx: &mut Tx) -> bool {
     true
 }
 
-/// `Ctrl+Shift+I`, as inspect mode has it.
+/// `Ctrl+Shift+I` or `Cmd+Shift+I`, as inspect mode has it. On macOS only `Cmd` makes a
+/// command: a letter with `Ctrl` arrives as text.
 fn is_point_chord(ev: &KeyEvent) -> bool {
-    matches!(&ev.key, Key::Command('i' | 'I'))
-        && ev.mods.shift
-        && !ev.mods.alt
-        && (ev.mods.ctrl || ev.mods.cmd || ev.mods.logo)
+    let letter = matches!(&ev.key, Key::Command('i' | 'I'))
+        || matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("i"));
+    letter && ev.mods.shift && !ev.mods.alt && (ev.mods.ctrl || ev.mods.cmd || ev.mods.logo)
 }
 
 /// The expression after a leading `=`.
@@ -818,7 +818,7 @@ pub(super) fn pointing_hint(s: &UiState, t: &Theme) -> Option<El> {
     let pill = if pointing {
         pill.child(say("Your click goes into the Ask field"))
     } else {
-        pill.children(ASK_KEYS.map(|k| keycap(t, k)))
+        pill.children(ASK_KEYS.iter().map(|k| keycap(t, k)))
             .child(say("asks for a change to it"))
     };
     Some(

@@ -92,7 +92,7 @@ impl Controller {
         };
         let committed = Committed {
             new: true,
-            caller: None,
+            author: super::Author::Approved,
             note: change.note.into(),
             place: before,
         };
@@ -166,7 +166,7 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.Plug
     #[cfg(unix)]
     #[test]
     fn a_window_that_offers_live_sessions_keeps_them() {
-        let dir = crate::test_dir("live-scene-server");
+        let dir = crate::test_dir("scene");
         let mut c = Controller::new(ControllerOptions::isolated(&dir));
         c.start_live(&dir.join("run")).unwrap();
         assert!(show(&mut c, EMPTY).is_err());

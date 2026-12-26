@@ -158,6 +158,8 @@ pub(crate) struct LiveTarget {
     pub(crate) base: Option<u64>,
     /// Starts the waiting generation the person just approved.
     pub(crate) approved: bool,
+    /// The person wrote it, so an earlier no of theirs does not refuse it unasked.
+    pub(crate) by_person: bool,
 }
 
 /// A plugin change to compile, check, start and render. Built by the supervisor, run by
@@ -291,6 +293,7 @@ impl Prepared {
                 view_us: started.map_or(0, |s| s.view_us),
                 fuel: started.map_or(0, |s| s.fuel),
             },
+            picture: None,
         }
     }
 

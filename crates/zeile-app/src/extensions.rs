@@ -341,6 +341,17 @@ impl Controller {
         true
     }
 
+    /// Whether the plugin mode in front has a binding for `key`, or for a chord that goes on
+    /// with it.
+    pub(crate) fn plugin_mode_binds(&self, key: KeyInput) -> bool {
+        self.ws.mode() == self.ws.resting_mode()
+            && self.current_layer().is_some_and(|layer| {
+                let mut chord = layer.pending.clone();
+                chord.push(key.normalized());
+                layer.keys.iter().any(|(k, _)| k.starts_with(&chord))
+            })
+    }
+
     pub(crate) fn plugin_mode_key(&mut self, key: KeyInput) -> bool {
         let Some(layer) = self.current_layer() else {
             return false;
@@ -433,6 +444,7 @@ impl Controller {
             return;
         };
         let path = plugin.source_path.clone();
+        let live = plugin.live().is_some();
         let Some(source) = plugin
             .module
             .as_ref()
@@ -446,6 +458,10 @@ impl Controller {
         if let Some(path) = path {
             if let Err(message) = self.open_path(&path) {
                 self.status(Severity::Error, message);
+                return;
+            }
+        } else if live {
+            if !self.edit_live(Some(name)) {
                 return;
             }
         } else {

@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, poll};
 use zeile_protocol::live::{
-    LiveAnswer, LiveCall, LiveError, LiveErrorCode, LiveOutcome, LiveReply, LiveRequest,
-    MAX_LIVE_LINE_BYTES, MAX_LIVE_SOURCE_BYTES,
+    LiveAnswer, LiveCall, LiveDiagnostic, LiveError, LiveErrorCode, LiveOutcome, LiveReply,
+    LiveRequest, MAX_LIVE_LINE_BYTES, MAX_LIVE_SOURCE_BYTES,
 };
 
 use super::directory::{
@@ -77,8 +77,9 @@ enum Stage {
 
 struct Conn {
     stage: Stage,
-    /// Only used to hang up.
-    stream: UnixStream,
+    /// Only used to hang up. `None` once the reader stopped: macOS keeps a client that is
+    /// writing waiting until the last handle is closed.
+    stream: Option<UnixStream>,
     outgoing: Option<SyncSender<Outgoing>>,
     /// Requests the app has not answered.
     open: HashSet<u64>,
@@ -98,7 +99,9 @@ impl Conn {
     }
 
     fn hang_up(&self) {
-        let _ = self.stream.shutdown(Shutdown::Both);
+        if let Some(stream) = &self.stream {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
     }
 }
 
@@ -181,6 +184,7 @@ impl Shared {
             };
             // The writer sends what is queued and ends.
             conn.outgoing = None;
+            conn.stream = None;
             if conn.stage == Stage::Fresh {
                 conns.remove(&id);
                 return;
@@ -493,7 +497,7 @@ fn admit(shared: &Arc<Shared>, id: LiveConn, stream: UnixStream) {
             id,
             Conn {
                 stage: Stage::Fresh,
-                stream,
+                stream: Some(stream),
                 outgoing: Some(outgoing),
                 open: HashSet::new(),
                 seen: false,
@@ -593,6 +597,23 @@ fn write_out(mut stream: &UnixStream, message: &Outgoing) -> bool {
     };
     let encode = |reply: &LiveReply| serde_json::to_vec(reply).unwrap_or_default();
     let mut line = encode(reply);
+    if line.len() > MAX_LIVE_LINE_BYTES
+        && let LiveOutcome::Ok(LiveAnswer::Module(module)) = &reply.outcome
+        && module.picture.is_some()
+    {
+        // The rest of the answer is worth having without it.
+        let mut module = module.clone();
+        module.picture = None;
+        module.diagnostics.push(LiveDiagnostic {
+            severity: "warning".into(),
+            message: "The module draws too much to send for a picture.".into(),
+            ..LiveDiagnostic::default()
+        });
+        line = encode(&LiveReply {
+            id: reply.id,
+            outcome: LiveOutcome::Ok(LiveAnswer::Module(module)),
+        });
+    }
     if line.is_empty() || line.len() > MAX_LIVE_LINE_BYTES {
         line = encode(&LiveReply {
             id: reply.id,

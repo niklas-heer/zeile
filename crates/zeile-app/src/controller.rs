@@ -312,7 +312,7 @@ pub struct Controller {
     pub(crate) gallery_job: Option<crate::gallery::GalleryJob>,
     pub(crate) last_env_launch: Option<EnvLaunchRecord>,
     pub(crate) prompt: Option<PromptState>,
-    conflict: Option<(BufferId, ConflictBanner)>,
+    pub(crate) conflict: Option<(BufferId, ConflictBanner)>,
     /// The unsaved-changes confirmation after a vetoed window close.
     pub(crate) quit_confirm: Option<QuitConfirm>,
     /// The user chose to discard unsaved changes and quit.
@@ -1679,6 +1679,7 @@ impl Controller {
                         id,
                         ConflictBanner {
                             path: self.rel_path(path),
+                            live: None,
                         },
                     ));
                 }
@@ -2242,6 +2243,8 @@ impl Controller {
             return;
         }
         match &req.command {
+            CommandId::Save => self.save_live_tab(req.buffer_id, false),
+            CommandId::SaveAll => self.save_live_tabs(),
             CommandId::OpenFilePicker => self.open_file_picker(),
             CommandId::OpenGlobalSearch => self.open_global_search(),
             CommandId::OpenCommandPalette => self.open_command_palette(),
@@ -2531,6 +2534,7 @@ impl Controller {
         self.workspace_epoch += 1;
         self.ws = Workspace::new();
         self.live_notes = Default::default();
+        self.live.forget_tabs();
         self.extensions = Default::default();
         self.compact_chrome = false;
         self.authoring = Default::default();
@@ -2881,6 +2885,9 @@ impl Controller {
         let Some((id, banner)) = self.conflict.take() else {
             return;
         };
+        if self.decide_live_conflict(id, reload) {
+            return;
+        }
         if reload {
             self.reload_buffer(id);
         } else {
@@ -3045,6 +3052,9 @@ impl Controller {
             return false;
         }
         let input = cl.input.clone();
+        if self.live_tab_line(&input) {
+            return true;
+        }
         let name = input.trim().split(' ').next().unwrap_or_default();
         if !matches!(
             name,
@@ -3410,6 +3420,18 @@ impl EditorHost for Controller {
         if let Some(p) = self.ws.pane_mut(pane) {
             p.scroll_top_line = top_line;
         }
+    }
+
+    fn binds_key(&self, key: KeyInput) -> bool {
+        if self.overlay_takes_text() || self.ws.keymap().is_pending() {
+            return false;
+        }
+        self.ws
+            .keymap()
+            .lookup(self.ws.mode(), &[key.normalized()])
+            .is_some()
+            || (self.canvas_owner().is_none()
+                && (self.inspector_shortcut(key) || self.plugin_mode_binds(key)))
     }
 
     fn handle_key(&mut self, key: KeyInput) -> bool {

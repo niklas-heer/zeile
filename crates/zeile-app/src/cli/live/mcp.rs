@@ -12,13 +12,19 @@ use std::sync::mpsc::{self, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::prelude::BASE64_STANDARD;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use zeile_protocol::Action;
-use zeile_protocol::live::{LiveErrorCode, LiveRequest, MAX_LIVE_LINE_BYTES, live_plugin_name};
+use zeile_protocol::live::{
+    LiveAnswer, LiveErrorCode, LiveHealth, LiveModule, LivePlace, LiveRequest, MAX_LIVE_LINE_BYTES,
+    live_plugin_name,
+};
 use zeile_services::live::{Line, LineReader, LiveClientError, MAX_LIVE_CLIENT_NAME};
 
+use super::picture::{self, Studio};
 use super::{
     FIRST_WAIT, Knock, LiveEnv, Paint, Session, answer_text, client_error_text, guide, parse_place,
 };
@@ -70,14 +76,19 @@ where
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .clone();
-                    let (text, failed) = match editor.call(&name, &call.name, call.arguments) {
-                        Ok(text) => (text, false),
-                        Err(text) => (text, true),
+                    let (reply, failed) = match editor.call(&name, &call.name, call.arguments) {
+                        Ok(reply) => (reply, false),
+                        Err(text) => (Reply::from(text), true),
                     };
+                    let mut content = vec![json!({ "type": "text", "text": reply.text })];
+                    content.extend(reply.png.map(|png| {
+                        let data = BASE64_STANDARD.encode(png);
+                        json!({ "type": "image", "data": data, "mimeType": "image/png" })
+                    }));
                     send(
                         &output,
                         &json!({ "jsonrpc": "2.0", "id": call.id, "result": {
-                            "content": [{ "type": "text", "text": text }],
+                            "content": content,
                             "isError": failed,
                         }}),
                     );
@@ -220,10 +231,24 @@ enum Link {
     Denied(String),
 }
 
+/// What the agent gets back.
+#[derive(Debug, Default)]
+pub(super) struct Reply {
+    pub(super) text: String,
+    png: Option<Vec<u8>>,
+}
+
+impl From<String> for Reply {
+    fn from(text: String) -> Self {
+        Self { text, png: None }
+    }
+}
+
 pub(super) struct Editor {
     env: LiveEnv,
     instance: Option<u32>,
     link: Link,
+    studio: Studio,
     pub(super) consent_wait: Duration,
 }
 
@@ -233,17 +258,18 @@ impl Editor {
             env,
             instance,
             link: Link::None,
+            studio: Studio::default(),
             consent_wait: CONSENT_WAIT,
         }
     }
 
-    /// Runs one tool. Both results are text for the agent.
+    /// Runs one tool. Both results are for the agent to read.
     pub(super) fn call(
         &mut self,
         client: &str,
         tool: &str,
         arguments: Value,
-    ) -> Result<String, String> {
+    ) -> Result<Reply, String> {
         let mut request = request(tool, arguments)?;
         let session = self.session(client)?;
         // An agent that goes on from its own last put need not repeat the generation. If
@@ -253,8 +279,32 @@ impl Editor {
         {
             *base = live_plugin_name(name).and_then(|n| session.generations.get(&n).copied());
         }
+        let first = match &request {
+            LiveRequest::Put { name, dry_run, .. } => {
+                let name = live_plugin_name(name).unwrap_or_default();
+                !dry_run && !session.generations.contains_key(&name)
+            }
+            _ => false,
+        };
+        let looks = matches!(request, LiveRequest::Picture { .. });
         match session.call(request) {
-            Ok(answer) => Ok(answer_text(&answer, Paint(false))),
+            Ok(answer) => {
+                let mut reply = Reply::from(answer_text(&answer, Paint(false)));
+                if let LiveAnswer::Module(module) = &answer {
+                    if looks {
+                        self.add_picture(module, &mut reply);
+                    } else if first
+                        && module.health == LiveHealth::Running
+                        && module.place != LivePlace::Surfaces
+                    {
+                        reply.text.push_str(
+                            "\nIt is on screen. You have not seen it yet: zeile_look with its \
+                             name shows you a picture.",
+                        );
+                    }
+                }
+                Ok(reply)
+            }
             Err(LiveClientError::Closed) => {
                 self.link = Link::None;
                 Err(
@@ -281,6 +331,21 @@ impl Editor {
             ),
             Err(e) => Err(e.to_string()),
         }
+    }
+
+    /// Adds the picture, or the reason why there is none.
+    fn add_picture(&mut self, module: &LiveModule, reply: &mut Reply) {
+        let text = match (self.studio.draw(module), &module.picture) {
+            (Ok(drawn), Some(picture)) => {
+                let caption = picture::caption(&drawn, picture);
+                reply.png = Some(drawn.png);
+                caption
+            }
+            (Err(why), _) => format!("There is no picture: {why}"),
+            (Ok(_), None) => return,
+        };
+        reply.text.push('\n');
+        reply.text.push_str(&text);
     }
 
     /// The open session, after connecting and waiting for the person if need be.
@@ -351,6 +416,13 @@ struct NameArguments {
 #[serde(deny_unknown_fields)]
 struct MaybeNameArguments {
     name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LookArguments {
+    name: Option<String>,
+    picture: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -433,8 +505,11 @@ fn request(tool: &str, arguments: Value) -> Result<LiveRequest, String> {
             LiveRequest::Eval { expression, module }
         }
         "zeile_look" => {
-            let MaybeNameArguments { name } = read(arguments)?;
-            LiveRequest::Look { name }
+            let LookArguments { name, picture } = read(arguments)?;
+            match name {
+                Some(name) if picture != Some(false) => LiveRequest::Picture { name },
+                name => LiveRequest::Look { name },
+            }
         }
         "zeile_send" => {
             let send: SendArguments = read(arguments)?;
@@ -571,9 +646,17 @@ fn tools() -> Vec<Value> {
             "zeile_look",
             "Zeile: see what is on screen",
             true,
-            "What a module shows right now: its view as an outline, the rectangles of its nodes \
-             on screen, and its state. Without a name, the layout of the whole window.",
-            (json!({ "name": module() }), &[]),
+            "See what a module shows right now: a picture of it as the person sees it, its view \
+             as an outline, the rectangles of its nodes on screen, and its state. Look once \
+             after the first version of a panel and fix what is cut off, crowded or hard to \
+             read. Without a name, the layout of the whole window in words.",
+            (
+                json!({
+                    "name": module(),
+                    "picture": { "type": "boolean", "description": "`false` leaves the picture out, which saves tokens when words are enough. Default true." },
+                }),
+                &[],
+            ),
         ),
         tool(
             "zeile_send",

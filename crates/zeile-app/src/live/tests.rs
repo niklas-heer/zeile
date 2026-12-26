@@ -15,11 +15,13 @@ use zeile_protocol::{Action, BarPosition, SettingValue, SidebarSide};
 use zeile_services::live::{LiveClient, LiveClientError};
 use zeile_ui_rune::{
     EditorHost as _, LiveChangeState, LiveCmd, LiveModuleLayout, LiveNews, LivePulseTarget, LiveUi,
-    UiCommand,
+    PictureLook, UiCommand,
 };
 
 use super::work::{MAX_CLIENT_JOBS, MAX_SESSION_JOBS};
 use crate::controller::{Controller, ControllerOptions};
+
+mod edit;
 
 /// A panel with a counter. `label` tells versions apart, `step` is what one press adds.
 fn tally(label: &str, step: u32) -> String {
@@ -129,6 +131,9 @@ fn hello(name: &str, token: Option<String>) -> LiveRequest {
 struct Window {
     c: Controller,
     dir: PathBuf,
+    /// Holds the socket. Its path has room for about 100 bytes on macOS, where the temp
+    /// directory alone takes half, so it stays apart from a test's long name.
+    run: PathBuf,
     /// Whether it answers where things are painted, as a hidden window does not.
     paints: bool,
 }
@@ -140,7 +145,7 @@ impl Window {
         let config = dir.join("config");
         std::fs::create_dir_all(config.join("plugins")).unwrap();
         std::fs::create_dir_all(dir.join("work")).unwrap();
-        std::fs::create_dir_all(dir.join("run")).unwrap();
+        let run = crate::test_dir("run");
         let mut c = Controller::new(ControllerOptions {
             session_path: Some(dir.join("state/session.json")),
             lockfile_path: Some(config.join("capabilities.json")),
@@ -148,13 +153,14 @@ impl Window {
             plugin_dir: Some(config.join("plugins")),
             ..ControllerOptions::isolated(dir.join("work"))
         });
-        c.start_live(&dir.join("run")).unwrap();
+        c.start_live(&run).unwrap();
         let note = dir.join("work/note.txt");
         std::fs::write(&note, "one\ntwo\nthree\n").unwrap();
         c.open_path(&note).unwrap();
         let mut window = Self {
             c,
             dir,
+            run,
             paints: true,
         };
         window.frame();
@@ -176,6 +182,7 @@ impl Window {
             vec![LiveModuleLayout {
                 module: String::new(),
                 rects: vec![rect("window")],
+                size: None,
             }]
         } else {
             let shown = |name: &str| self.c.dock_panel(name).is_some() || self.in_sidebar(name);
@@ -185,6 +192,7 @@ impl Window {
                 .map(|name| LiveModuleLayout {
                     module: name.clone(),
                     rects: shown(name).then(|| rect("total")).into_iter().collect(),
+                    size: shown(name).then_some([300.0, 500.0]),
                 })
                 .collect()
         };
@@ -369,6 +377,7 @@ impl Drop for Window {
     fn drop(&mut self) {
         self.c.shutdown_now();
         let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_dir_all(&self.run);
     }
 }
 
@@ -1098,6 +1107,7 @@ fn sessions_cannot_touch_each_other() {
         LiveRequest::Remove { name: name() },
         LiveRequest::Source { name: name() },
         LiveRequest::Look { name: Some(name()) },
+        LiveRequest::Picture { name: name() },
         LiveRequest::Eval {
             expression: "state.json".into(),
             module: Some(name()),
@@ -1570,6 +1580,60 @@ fn keep_installs_a_module_the_usual_way() {
     w.approve("tally_2");
 }
 
+/// Counts the ticks of a clock its button starts.
+const CLOCK: &str = r#"import editor
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope(json: "0") }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [editor.request_work] {
+    match ev {
+        editor.Event::Action(a) => {
+            let _ = editor.request_work(editor.timer("clock", 100, 3000))
+            state
+        },
+        editor.Event::WorkDone(id, tick) => editor.StateEnvelope(json: tick),
+        _ => state,
+    }
+}
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(title: state.json, panel: editor.panel("sidebar", [
+        editor.button("go", "Go", editor.Action(name: "go")),
+    ]))
+}
+"#;
+
+#[test]
+fn a_kept_module_goes_on_where_it_was() {
+    let mut w = Window::open("live-keep-state");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let keeper = tally("Keeper", 1);
+    w.module(&mut agent, put("tally", &keeper, None, LivePlace::Right));
+    w.module(&mut agent, put("clock", CLOCK, None, LivePlace::Left));
+    w.click("live_tally", "add");
+    w.click("live_clock", "go");
+    let ticks = |w: &Window, name: &str| w.state(name).parse::<u32>().unwrap();
+    w.until("a tick", |w| ticks(w, "live_clock") > 0);
+
+    w.press(LiveCmd::Keep {
+        module: Some("live_tally".into()),
+    });
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    // It runs on while the person reads.
+    w.click("live_tally", "add");
+    w.approve("tally");
+    assert_eq!(w.state("tally"), r#"{"count":2}"#);
+    let shown = &w.c.plugins.view("tally").unwrap().panel.nodes;
+    assert!(shown.iter().any(|n| n.detail == "2"), "{shown:?}");
+    w.click("tally", "add");
+    assert_eq!(w.state("tally"), r#"{"count":3}"#);
+
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("clock");
+    let kept = ticks(&w, "clock");
+    assert!(kept > 0 && w.c.plugins.plugin("live_clock").is_none());
+    w.until("the next tick", |w| ticks(w, "clock") > kept);
+    let on_disk = w.files();
+    assert!(!on_disk.values().any(|text| text.contains(r#""count":"#)));
+}
+
 #[test]
 fn keep_finishes_after_the_agent_took_the_module_away() {
     let mut w = Window::open("live-keep-gone");
@@ -1913,11 +1977,13 @@ fn keep_leaves_a_newer_change_alone() {
         &mut agent,
         put("tally", &tally("One", 1), None, LivePlace::Right),
     );
+    w.click("live_tally", "add");
     w.press(LiveCmd::Keep { module: None });
     w.until("the prompt", |w| w.c.capability_prompt().is_some());
     w.module(&mut agent, change("tally", &tally("Two", 1), 1));
     w.approve("tally");
     assert_eq!(w.title("tally").as_deref(), Some("One"), "what they kept");
+    assert_eq!(w.state("tally"), r#"{"count":0}"#, "not half of the other");
     assert_eq!(w.title("live_tally").as_deref(), Some("Two"));
     assert_eq!(w.ui().changes.len(), 2, "and it can still be undone");
     assert!(
@@ -2203,4 +2269,48 @@ fn a_second_round_reads_what_the_first_one_did() {
     drop(busy);
     w.wait(&mut agent, id).unwrap();
     assert_eq!(w.state("live_tally"), r#"{"count":1}"#);
+}
+
+#[test]
+fn a_picture_carries_the_module_and_nothing_of_the_person() {
+    let mut w = Window::open("live-picture");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let ask = |name: &str| LiveRequest::Picture { name: name.into() };
+    w.module(
+        &mut agent,
+        put("tally", &tally("Seen", 1), None, LivePlace::Right),
+    );
+    let module = w.module(&mut agent, ask("tally"));
+    let picture = module.picture.expect("the module draws a panel");
+    assert_eq!((picture.size, picture.on_screen), ([300.0, 500.0], true));
+    assert_eq!(
+        (picture.title.as_str(), picture.author.as_str()),
+        ("Seen", "Agent")
+    );
+    let panel = picture.panel.as_ref().expect("a panel");
+    assert!(panel.nodes.iter().any(|n| n.id == "total"), "{panel:?}");
+    let look: PictureLook = serde_json::from_value(picture.look.clone()).unwrap();
+    assert_eq!((look.palette, look.prefs), (w.c.theme(), w.c.view_prefs()));
+    let sent = serde_json::to_string(&picture).unwrap();
+    for private in ["note.txt", w.text().trim()] {
+        assert!(!sent.contains(private), "{private}");
+    }
+
+    // Out of sight, it has the size from the settings.
+    w.paints = false;
+    let picture = w.module(&mut agent, ask("tally")).picture.unwrap();
+    let width = w.c.config.config().layout.clamped_sidebar_width();
+    assert_eq!((picture.size[0], picture.on_screen), (width, false));
+    w.paints = true;
+
+    // A look in words stays small.
+    let look = LiveRequest::Look {
+        name: Some("tally".into()),
+    };
+    assert_eq!(w.module(&mut agent, look).picture, None);
+
+    let bar = LivePlace::Replace("status_line".into());
+    w.module(&mut agent, put("bar", &item("status", "Lines"), None, bar));
+    let picture = w.module(&mut agent, ask("bar")).picture.unwrap();
+    assert_eq!((picture.panel, picture.surfaces.len()), (None, 1));
 }

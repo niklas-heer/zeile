@@ -105,6 +105,8 @@ struct Fit {
     chips: usize,
     /// Buttons carry their words, not only icons.
     words: bool,
+    /// The Ask button. Its shortcut still works without it.
+    ask: bool,
     status_w: f32,
 }
 
@@ -121,6 +123,7 @@ impl Fit {
         Self {
             chips,
             words,
+            ask: width >= 380.0,
             status_w,
         }
     }
@@ -166,7 +169,7 @@ fn bar(s: &UiState, t: &Theme, live: &LiveUi, width: f32) -> El {
         .gap(2.0)
         .center_y()
         .shrink_by(0.0);
-    if fit.status_w > 160.0 {
+    if fit.ask {
         buttons = buttons.child(button(
             t,
             &fit,
@@ -204,7 +207,7 @@ fn bar(s: &UiState, t: &Theme, live: &LiveUi, width: f32) -> El {
             &fit,
             Button {
                 help: "Stop and hide live changes",
-                keys: &super::PAUSE_KEYS,
+                keys: super::WAY_OUT_KEYS,
                 ..Button::new("pause", "pause", "Pause")
             },
             |s, _| super::pause(s),
@@ -418,12 +421,12 @@ fn notice(t: &Theme, client: &str, fit: &Fit) -> El {
 /// The latest changes as chips, newest last, next to the buttons that act on it.
 fn changes(t: &Theme, live: &LiveUi, open: Option<u64>, fit: &Fit) -> El {
     let from = live.changes.len().saturating_sub(fit.chips);
-    let mut out = row()
-        .key("live-bar-changes")
-        .gap(4.0)
-        .center_y()
-        .min_w(0.0)
-        .shrink();
+    let mut out = row().key("live-bar-changes").gap(4.0).center_y();
+    if fit.chips > 0 {
+        out = out.min_w(0.0).shrink();
+    } else {
+        out = out.shrink_by(0.0);
+    }
     if from > 0 {
         let newest = live.changes.last().map_or(0, |c| c.id);
         // The narrowest bar says it like the wide one does next to its chips.
@@ -530,7 +533,7 @@ fn chip_shell(t: &Theme, key: String, tone: Color, on: bool) -> El {
 }
 
 /// A control that clicks without taking focus, and that the keyboard can reach.
-pub(super) fn pressable(e: El, t: &Theme) -> El {
+pub(crate) fn pressable(e: El, t: &Theme) -> El {
     e.role("button")
         .focusable(true)
         .keyboard_focus_only()
@@ -571,7 +574,7 @@ fn button(t: &Theme, fit: &Fit, b: Button, press: impl Fn(&mut UiState, &mut Tx)
         icons::glyph(b.icon, 12.0, color)
     };
     let (help, keys) = if b.id == "ask" {
-        ("Say what should change", super::ASK_KEYS.as_slice())
+        ("Say what should change", super::ASK_KEYS)
     } else {
         (help, b.keys)
     };
@@ -754,7 +757,11 @@ fn change_row(t: &Theme, live: &LiveUi, i: usize, open: bool) -> El {
     if !c.module.is_empty() {
         meta.push(format!("version {}", c.generation));
     }
-    let by = plain(&c.client, 32);
+    let by = if c.yours {
+        "you".to_owned()
+    } else {
+        plain(&c.client, 32)
+    };
     if !by.is_empty() {
         meta.push(format!("by {by}"));
     }
@@ -774,8 +781,8 @@ fn change_row(t: &Theme, live: &LiveUi, i: usize, open: bool) -> El {
             t,
             format!("live-change-{id}-undo"),
             "undo",
-            "Undo this change",
-            move |s| {
+            ("Undo", " this change"),
+            move |s, _| {
                 // Another change may have landed since this was drawn.
                 let newest = s.host.live().and_then(|l| l.changes.last());
                 if newest.is_some_and(|c| c.id == id) {
@@ -784,19 +791,15 @@ fn change_row(t: &Theme, live: &LiveUi, i: usize, open: bool) -> El {
             },
         ),
         n => {
-            let label = if n == 1 {
-                "Undo 1 newer change".to_owned()
-            } else {
-                format!("Undo {n} newer changes")
-            };
+            let changes = if n == 1 { " change" } else { " changes" };
             small(
                 t,
                 // Another key than the button above: a press that began on one must not end
                 // on the other.
                 format!("live-change-{id}-undo-newer"),
                 "undo",
-                &label,
-                move |s| {
+                (&format!("Undo {n} newer"), changes),
+                move |s, _| {
                     s.live.card = None;
                     send(s, LiveCmd::Undo { to: Some(id) });
                 },
@@ -804,19 +807,38 @@ fn change_row(t: &Theme, live: &LiveUi, i: usize, open: bool) -> El {
         }
     };
     let mut actions = row().w_full().gap(6.0).pt(3.0).child(undo);
+    if !c.module.is_empty() && !matches!(c.state, LiveChangeState::RolledBack(_)) {
+        let module = c.module.clone();
+        actions = actions.child(small(
+            t,
+            format!("live-change-{id}-edit"),
+            "code",
+            (
+                "Edit code",
+                &format!(" of {}", mark::module_name(&c.module)),
+            ),
+            move |s, tx| {
+                s.live.card = None;
+                // The keyboard goes to the tab.
+                tx.blur();
+                let module = module.clone();
+                send(s, LiveCmd::Edit { module });
+            },
+        ));
+    }
     if keepable(c) || is_look(c) {
         let module = c.module.clone();
-        let label = if is_look(c) {
-            "Keep the look".to_owned()
+        let (keep, what) = if is_look(c) {
+            ("Keep the look", String::new())
         } else {
-            format!("Keep {}", mark::module_name(&c.module))
+            ("Keep", format!(" {}", mark::module_name(&c.module)))
         };
         actions = actions.child(small(
             t,
             format!("live-change-{id}-keep"),
             "check",
-            &label,
-            move |s| {
+            (keep, &what),
+            move |s, _| {
                 send(
                     s,
                     LiveCmd::Keep {
@@ -853,12 +875,13 @@ fn module_label(c: &LiveChangeView) -> String {
     }
 }
 
+/// A small button that reads `shown`, and `rest` after it for who cannot see what it is about.
 fn small(
     t: &Theme,
     key: String,
     glyph: &'static str,
-    label: &str,
-    press: impl Fn(&mut UiState) + 'static,
+    (shown, rest): (&str, &str),
+    press: impl Fn(&mut UiState, &mut Tx) + 'static,
 ) -> El {
     motion::quick(
         pressable(row().key(key), t)
@@ -872,11 +895,11 @@ fn small(
             .fill(t.raised)
             .border(1.0, t.hairline_strong)
             .hover_fill(t.agent.alpha(0.14))
-            .label(label.to_owned())
+            .label(format!("{shown}{rest}"))
             .on_press(press)
             .child(icons::glyph(glyph, 12.0, t.muted))
             .child(
-                text(label.to_owned())
+                text(shown.to_owned())
                     .font(TextStyle::new(11.0, 600.0))
                     .color(t.text)
                     .min_w(0.0)
