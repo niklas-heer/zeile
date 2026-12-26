@@ -284,6 +284,7 @@ impl Controller {
         else {
             return;
         };
+        let closed = self.is_closed(&live);
         self.plugins.lockfile_mut().mark_kept(name, &source);
         self.save_lockfile();
         let now = self.plugins.plugin(&live);
@@ -352,6 +353,9 @@ impl Controller {
                 format!("Kept {name}"),
                 "This is the version that ran. The edits in its tab are not saved yet.",
             );
+        }
+        if closed {
+            self.closed_panels.insert(name.to_owned());
         }
         if unchanged && self.plugins.remove_live(None, &live).is_ok() {
             self.live.changes.retain(|c| c.module != live);

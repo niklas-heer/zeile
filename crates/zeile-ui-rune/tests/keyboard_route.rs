@@ -377,6 +377,8 @@ fn two_docks_resize_move_and_redock_independently() {
     press(&mut rt, Key::Tab);
     assert_eq!(focused(&rt).as_deref(), Some("dock-0-detach"));
     press(&mut rt, Key::Tab);
+    assert_eq!(focused(&rt).as_deref(), Some("dock-0-close"));
+    press(&mut rt, Key::Tab);
     assert_eq!(focused(&rt).as_deref(), Some("deploy:run"));
     press(&mut rt, Key::Enter);
     assert_eq!(actions(&rt), ["run"]);

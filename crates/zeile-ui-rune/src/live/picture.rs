@@ -45,7 +45,9 @@ const MARGIN: f32 = 12.0;
 const MAX_LINES: usize = 4;
 
 /// How the window looks, as [`LivePicture::look`] carries it.
+/// Fields may be missing, so that the window and `zeile live` can be of different versions.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PictureLook {
     pub palette: ThemePalette,
     pub prefs: ViewPrefs,
@@ -372,18 +374,11 @@ fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
 fn panel_part(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
     let layout = s.host.chrome().layout;
     if !layout.panels.is_empty() {
-        let center = el().grow(1.0).min_w(0.0).min_h(0.0);
-        let docks = dock::with_panels(s, t, cx, &layout, center);
-        return Some(
-            col().child(
-                col()
-                    .key("body")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .child(docks.w_full().grow(1.0)),
-            ),
-        );
+        let (w, h) = cx.window_size();
+        let [w, h] = cx.layout_size("body").unwrap_or([w, h]);
+        let docks = dock::plan(s, &layout, [w, h], false);
+        let body = dock::body(s, t, &docks, el(), &|| (None, el()));
+        return Some(col().child(body));
     }
     let p = s.host.sidebar().first()?;
     let frame = col();

@@ -80,6 +80,16 @@ pub trait EditorHost: std::any::Any {
         None
     }
 
+    /// The person closed the docked panel of this plugin and can open it again.
+    fn panel_closed(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// Consume a request to bring the panel of a plugin into view.
+    fn take_panel_request(&mut self) -> Option<String> {
+        None
+    }
+
     /// Only the host can offer a native file export for a canvas.
     fn canvas_export(&self, _plugin: &str) -> Option<UiCommand> {
         None
@@ -378,6 +388,10 @@ pub enum UiCommand {
         pane: PaneId,
         line: usize,
     },
+    /// Take the docked panel of a plugin off the window. The plugin keeps running.
+    ClosePanel(String),
+    /// Put a closed panel back where it docks.
+    OpenPanel(String),
     /// Open or focus a plugin's generated buffer (`outline`, `diagnostics`, `git_status`).
     OpenPluginBuffer(String),
     OpenFilePicker,
@@ -633,6 +647,7 @@ pub const BUNDLED_UI_FAMILY: &str = "Inter";
 /// installed family (or [`FALLBACK_MONO_FAMILY`]) before handing them over, and reports in
 /// [`Self::nerd_font_active`] whether that family really is an installed Nerd Font.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ViewPrefs {
     /// Line numbers count from the caret line.
     pub relative_numbers: bool,

@@ -38,8 +38,6 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let chrome = s.host.chrome();
     s.zen.set(chrome.zen_mode);
     let ws = s.host.workspace();
-    // The floating rail stays inside the body it was laid out in.
-    s.dock.set_body(cx.layout_size("body"));
     // Row surfaces size their content (horizontal scroll, Mermaid width) from the last layout.
     for pane in ws.panes() {
         if let Some([w, _]) = cx.layout_size(&scroll_key(pane.id)) {
@@ -55,11 +53,10 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         .sidebar()
         .iter()
         .find(|p| p.document.panel_layout() == PanelLayout::Canvas);
-    // Before the first layout (and in one-frame headless snapshots), estimate each pane's
-    // body from the window size and the split ratios.
-    if ws.panes().any(|p| s.pane_body(p.id).is_none()) {
-        let (win_w, win_h) = cx.window_size();
-        let sidebar = !chrome.zen_mode && has_rail(s);
+    // What docks shares the body with the panes. Before the first layout (and in one-frame
+    // headless snapshots), its size is an estimate.
+    let (win_w, win_h) = cx.window_size();
+    let estimated = {
         let bars = ChromeBars::of(&chrome, ws.command_line().is_some());
         let top = if chrome.zen_mode || bars.toolbar.is_none() {
             0.0
@@ -78,6 +75,14 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         } else {
             0.0
         };
+        [win_w, win_h - top - status - drawer]
+    };
+    let docks = (!chrome.zen_mode).then(|| {
+        let body = cx.layout_size("body").unwrap_or(estimated);
+        crate::dock::plan(s, &chrome.layout, body, has_rail(s))
+    });
+    // The same for each pane's body, from the split ratios.
+    if ws.panes().any(|p| s.pane_body(p.id).is_none()) {
         let pane_chrome = pane_chrome_h(
             chrome.zen_mode,
             chrome.minimal_mode,
@@ -86,13 +91,8 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             chrome.layout.breadcrumb,
         );
         let ruler = if chrome.zen_mode { 0.0 } else { RULER_W };
-        let [rail_w, rail_h] = if sidebar {
-            crate::dock::reserved(&s.dock, &chrome.layout)
-        } else {
-            [0.0, 0.0]
-        };
-        let w = win_w - rail_w;
-        let h = win_h - top - status - drawer - rail_h;
+        let [dock_w, dock_h] = docks.as_ref().map_or([0.0; 2], |d| d.reserved());
+        let [w, h] = [estimated[0] - dock_w, estimated[1] - dock_h];
         let mut sizes = Vec::new();
         estimate_panes(ws.layout().root(), w, h, &mut sizes);
         for (pane, [pw, ph]) in sizes {
@@ -141,7 +141,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         // edge the toolbar is the outer bar.
         let bars = ChromeBars::of(&chrome, ws.command_line().is_some());
         if bars.toolbar == Some(BarPosition::Top) {
-            root = root.child(command_strip(s, &t, &chrome));
+            root = root.child(command_strip(s, &t, &chrome, cx.window_size().0));
         }
         if bars.status == Some(BarPosition::Top) {
             root = root.child(status_line(s, &t, &chrome));
@@ -211,24 +211,10 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
                 .animate_layout()
                 .child(center)
                 .children(hud);
-            let rail = has_rail(s).then(|| {
-                // Rune cannot focus a group without any focusable children.
-                // Keep its grip reachable even for an empty or read-only panel.
-                if s.host.sidebar().iter().any(|panel| {
-                    panel
-                        .document
-                        .nodes
-                        .iter()
-                        .any(|node| node.action.is_some())
-                        || panel.document.has_graph()
-                }) {
-                    s.focus_zones.borrow_mut().push("sidebar-scroll".into());
-                }
-                s.focus_zones.borrow_mut().push("sidebar-resize".into());
-                sidebar(s, &t, &chrome)
-            });
-            let panes = crate::dock::with_panels(s, &t, cx, &chrome.layout, panes);
-            root = root.child(crate::dock::body(&chrome.layout, panes, rail));
+            if let Some(docks) = &docks {
+                let rail = || sidebar(s, &t, &chrome);
+                root = root.child(crate::dock::body(s, &t, docks, panes, &rail));
+            }
             if let Some(d) = s.host.terminal_drawer().filter(|d| d.visible) {
                 root = root.child(terminal_drawer(&t, d, s.blink_on(), s.drawer_h));
             }
@@ -237,7 +223,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             root = root.child(status_line(s, &t, &chrome));
         }
         if bars.toolbar == Some(BarPosition::Bottom) {
-            root = root.child(command_strip(s, &t, &chrome));
+            root = root.child(command_strip(s, &t, &chrome, cx.window_size().0));
         }
     }
     let hud = s
@@ -742,9 +728,9 @@ fn rail_views() -> [RailView; 10] {
     ]
 }
 
-/// The sidebar rail: an icon view switcher on top and the plugin panels under it, in the
+/// The sidebar rail: an icon view switcher on top and the plugin panels under it, for the
 /// shell `layout.sidebar` docks (a column, a strip, or a floating card; see `dock`).
-fn sidebar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
+fn sidebar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> crate::dock::Rail {
     let ws = s.host.workspace();
     let graph_open = ws.panes().any(|p| {
         matches!(ws.buffer(p.buffer_id), Some(BufferKind::Panel(panel)) if panel.plugin_id == GRAPH_PLUGIN)
@@ -754,14 +740,7 @@ fn sidebar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
             || chrome.open_plugins.iter().any(|p| p == plugin)
     };
     let compact = chrome.compact_chrome;
-    let rail_w = if chrome.layout.sidebar.is_horizontal() {
-        // A strip is as wide as the window; the graph card keeps its rail size.
-        chrome.layout.clamped_sidebar_width()
-    } else if chrome.layout.sidebar.is_floating() {
-        s.dock.float_size(&chrome.layout)[0]
-    } else {
-        s.dock.width(&chrome.layout)
-    };
+    let rail_w = crate::dock::rail_width(s, &chrome.layout);
     let mut switcher = row()
         .key("sidebar-tabs")
         .w_full()
@@ -817,12 +796,7 @@ fn sidebar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         .padding(if compact { 10.0 } else { 14.0 })
         .scroll(ScrollSpec::default())
         .child(panels);
-    crate::dock::rail(
-        s,
-        t,
-        chrome.layout.rail_switcher.then_some(switcher),
-        scroll,
-    )
+    (chrome.layout.rail_switcher.then_some(switcher), scroll)
 }
 
 /// The project label beside the `zeile` wordmark, unless it would only repeat it.

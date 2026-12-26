@@ -74,6 +74,7 @@ pub const SCENES: &[&str] = &[
     "models",
     "shortcuts",
     "live",
+    "panels",
 ];
 
 /// The manifest beside the sample parser: a second tab in the code scenes.
@@ -270,6 +271,7 @@ pub fn apply(c: &mut Controller, name: &str) {
         "compare" => compare(c),
         "live" => live(c),
         "layout" => layout(c),
+        "panels" => panels(c),
         "pulse" => {
             c.open_scratch(
                 "week.pulse",
@@ -525,6 +527,8 @@ fn reset(c: &mut Controller) {
     c.ws = Workspace::new();
     c.live_notes = Default::default();
     c.compact_chrome = false;
+    c.closed_panels.clear();
+    c.panel_request = None;
     c.authoring = Default::default();
     c.decorations.clear();
     c.symbols.clear();
@@ -851,6 +855,27 @@ fn layout(c: &mut Controller) {
         .reload_from_str(&zeile_protocol::render_config_mr(&cfg))
         .expect("the layout scene's config.mr loads");
     code(c);
+}
+
+/// Three plugin panels that share the right edge, in a column or as tabs or folded away,
+/// whatever the window has room for.
+fn panels(c: &mut Controller) {
+    let mut cfg = c.config.config().clone();
+    cfg.layout.panels = ["diagnostics", "git_status", "outline"]
+        .map(|name| (name.to_owned(), zeile_protocol::SidebarSide::Right))
+        .into();
+    c.config
+        .reload_from_str(&zeile_protocol::render_config_mr(&cfg))
+        .expect("the panels scene's config.mr loads");
+    code(c);
+    c.git_status = vec![
+        entry("src/config.rs", false, true, GitFileStatus::Modified),
+        entry("README.md", true, false, GitFileStatus::Modified),
+    ];
+    c.parts_changed(&[crate::plugins::Part::GitStatus]);
+    c.sidebar.clear();
+    c.sidebar_plugin = None;
+    c.refresh_open_plugins();
 }
 
 fn markdown(c: &mut Controller) {

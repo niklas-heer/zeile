@@ -363,6 +363,10 @@ impl Controller {
         if cfg.plugins != prev.plugins {
             self.reconcile_plugins(&prev.plugins);
         }
+        // A panel that is new in the layout shows, also when an earlier one was closed.
+        let (now, before) = (&cfg.layout.panels, &prev.layout.panels);
+        self.closed_panels
+            .retain(|n| now.contains_key(n) == before.contains_key(n));
         if cfg.layout.sidebar_panel != prev.layout.sidebar_panel {
             // The panel the old layout mounted makes way for the new one (or for none).
             let old = prev.layout.sidebar_panel.as_str();

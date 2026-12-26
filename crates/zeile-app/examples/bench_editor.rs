@@ -64,6 +64,7 @@ mod app {
     pub(crate) mod live_notes;
     pub(crate) mod notes;
     pub(crate) mod overlay;
+    pub(crate) mod panels;
     pub(crate) mod plugin_catalog;
     pub(crate) mod plugin_editing;
     pub(crate) mod plugin_storage;

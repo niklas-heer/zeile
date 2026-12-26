@@ -3472,7 +3472,7 @@ fn the_shell_scenes_show_what_they_promise() {
     let mut c = Controller::new(ControllerOptions::isolated(&dir));
     assert_eq!(
         crate::scenes::SCENES.len(),
-        42,
+        43,
         "all headless scenes including the programmable editor examples"
     );
 
@@ -3506,6 +3506,11 @@ fn the_shell_scenes_show_what_they_promise() {
     c.apply_scene("whichkey");
     assert!(c.ws.keymap().is_pending());
     assert!(c.overlay().is_none());
+
+    c.apply_scene("panels");
+    c.close_panel("outline");
+    c.apply_scene("panels");
+    assert_eq!(c.open_panels(), ["diagnostics", "git_status", "outline"]);
 
     c.apply_scene("light");
     assert_eq!(c.theme_id, "zeile-light");

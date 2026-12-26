@@ -81,6 +81,11 @@ pub(crate) struct LiveState {
 }
 
 impl LiveState {
+    /// This draws a picture of a module, not the window.
+    pub(crate) fn is_picture(&self) -> bool {
+        self.picture_width > 0.0
+    }
+
     /// The connection prompt is up.
     pub(crate) fn asks_to_connect(&self) -> bool {
         self.grant.shown.is_some()

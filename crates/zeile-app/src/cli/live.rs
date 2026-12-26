@@ -230,6 +230,8 @@ fn pairing_code() -> Result<String, LiveClientError> {
 struct Session {
     client: LiveClient,
     generations: BTreeMap<String, u64>,
+    /// Kept, so that the next picture does not start the graphics driver again.
+    studio: picture::Studio,
 }
 
 impl Session {
@@ -237,6 +239,7 @@ impl Session {
         Self {
             client,
             generations: BTreeMap::new(),
+            studio: picture::Studio::default(),
         }
     }
 
@@ -576,7 +579,8 @@ impl Ask {
             Self::Picture { name, file } => {
                 let mut answer = session.call(LiveRequest::Picture { name })?;
                 if let LiveAnswer::Module(module) = &mut answer {
-                    save_picture(module, &file).map_err(LiveClientError::Invalid)?;
+                    save_picture(&mut session.studio, module, &file)
+                        .map_err(LiveClientError::Invalid)?;
                 }
                 Ok(answer)
             }
@@ -585,8 +589,12 @@ impl Ask {
 }
 
 /// Draws `module` into `file` and notes that in place of what it was drawn from.
-fn save_picture(module: &mut LiveModule, file: &Path) -> Result<(), String> {
-    let drawn = picture::Studio::default()
+fn save_picture(
+    studio: &mut picture::Studio,
+    module: &mut LiveModule,
+    file: &Path,
+) -> Result<(), String> {
+    let drawn = studio
         .draw(module)
         .map_err(|why| format!("There is no picture: {why}"))?;
     std::fs::write(file, &drawn.png).map_err(|e| format!("{}: {e}", file.display()))?;

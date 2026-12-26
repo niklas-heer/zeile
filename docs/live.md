@@ -121,7 +121,7 @@ This panel lists the lines with `TODO` in the open file. Click one to go there.
    live_todos · generation 1 · running · 11.3 ms
    ```
 
-   The panel appears on the right. Click a line in it. The cursor goes there.
+   The panel appears on the right. In a narrow window it folds into a bar above the status line, and a click on its name opens it. Click a line in it. The cursor goes there.
 
 5. Type a new `TODO` comment in your file. The panel does not show it yet, because a module draws again only when you use it. Add this line below `import editor` in `todos.mr` and save:
 
@@ -192,11 +192,13 @@ While a client is connected or a live module runs, a bar at the bottom of the wi
 
 If you wrote `config.mr` yourself, Zeile does not edit it. **Keep** then shows you the line to add.
 
+To put a panel aside without removing it, [close it](layout.md#close-a-panel-and-open-it-again) with the `x` in its header or with “Close panel” in the command palette. The module keeps running, and its changes stay in the bar. Search for “Open panel” to get it back. New versions of the module do not open it. Zeile tells the agent that you closed it.
+
 A live module stays when its client disconnects. You can still undo, keep or end it.
 
 ## Change something you kept
 
-Ask an agent for the change as before, such as “make the timer 15 minutes”. The new version takes the place of the one you kept and goes on with its state. Your plugin rests meanwhile. **Undo**, **Pause** and **End** bring it back, and so does a version that keeps failing.
+Ask an agent for the change as before, such as “make the timer 15 minutes”. The new version takes the place and the size of the one you kept and goes on with its state. A panel you closed stays closed. Your plugin rests meanwhile. **Undo**, **Pause** and **End** bring it back, and so does a version that keeps failing.
 
 Choose **Keep** to have the new version next time too. Zeile asks before it replaces the file of the plugin.
 
@@ -259,6 +261,6 @@ Clients connect through a socket in a private folder that only your user account
 
 - Live changes are lost when you quit Zeile, unless you keep them.
 - After **Keep**, the plugin goes on where the live module was, under the same title. It takes over the state, running timers and what the module stored with `editor.storage_set`. The state itself is not saved, so after a restart the plugin starts from `init` with what it stored. It also starts from `init` if the module changed before you approved the plugin.
-- A client can run 16 modules at a time, each with up to 256 KiB of source. Up to four modules can sit at the edges of the window.
+- A client can run 16 modules at a time, each with up to 256 KiB of source. Up to four panels can sit at the edges of the window, your own included. Panels at the same edge [share a column](layout.md#keep-several-tools-open), and in a small window they fold into a bar.
 - Undo goes back up to 20 versions of a module.
 - It works on Linux and macOS. On Windows, Zeile says that live sessions are not supported.

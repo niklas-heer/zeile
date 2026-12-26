@@ -303,6 +303,70 @@ fn a_kept_plugin_in_the_sidebar_changes_there() {
 }
 
 #[test]
+fn a_closed_kept_panel_stays_closed_under_a_change_and_after_it() {
+    let (mut w, mut agent) = kept("live-kept-closed", "tally", &tally("Kept", 1));
+    let open = |w: &Window| {
+        let names = w.c.open_panels();
+        let ours = names.into_iter().filter(|n| n.ends_with("tally"));
+        ours.collect::<Vec<_>>()
+    };
+    let close = |w: &mut Window, name: &str| {
+        w.c.command(UiCommand::ClosePanel(name.into()));
+        w.frame();
+    };
+    close(&mut w, "tally");
+    let seen = w.change_kept(&mut agent, "tally", &tally("Next", 1));
+    assert!(open(&w).is_empty(), "{:?}", open(&w));
+    let told = format!("{:?}", seen.diagnostics);
+    assert!(told.contains("The person closed its panel"), "{told}");
+    // Its name opens the version that runs, at the edge and not in the sidebar.
+    w.c.panel_line("tally");
+    assert_eq!(open(&w), ["live_tally"]);
+    assert!(w.docked("live_tally") && w.c.sidebar_plugin.is_none());
+    w.undo();
+    assert_eq!(open(&w), ["tally"]);
+
+    // Closed while it changes, it is closed after an undo and after End.
+    w.change_kept(&mut agent, "tally", &tally("Next", 1));
+    close(&mut w, "live_tally");
+    w.undo();
+    assert!(open(&w).is_empty(), "{:?}", open(&w));
+    w.change_kept(&mut agent, "tally", &tally("Next", 1));
+    w.press(LiveCmd::Pause);
+    assert!(open(&w).is_empty(), "{:?}", open(&w));
+    w.press(LiveCmd::Resume);
+    // So is the kept change.
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("tally");
+    assert!(open(&w).is_empty(), "{:?}", open(&w));
+    w.c.command(UiCommand::OpenPanel("tally".into()));
+    assert_eq!(open(&w), ["tally"]);
+    assert_eq!(w.title("tally").as_deref(), Some("Next"));
+}
+
+#[test]
+fn a_change_of_a_kept_panel_needs_no_room_of_its_own() {
+    let mut w = Window::open("live-kept-room");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let names = ["a", "b", "c", "d"];
+    for name in names {
+        let source = tally(name, 1);
+        w.module(&mut agent, put(name, &source, None, LivePlace::Right));
+        w.press(LiveCmd::Keep { module: None });
+        w.approve(name);
+    }
+    w.change_kept(&mut agent, "c", &tally("Next", 1));
+    assert_eq!(w.c.open_panels(), ["a", "b", "d", "live_c"]);
+    // Asking for the kept one by name gives the one that runs.
+    w.c.show_sidebar("c");
+    assert_eq!(w.c.sidebar_plugin.as_deref(), Some("live_c"));
+    w.c.close_panel("live_c");
+    w.press(LiveCmd::End { session: None });
+    w.c.panel_line("c");
+    assert_eq!(w.c.open_panels(), names);
+}
+
+#[test]
 fn a_kept_plugin_belongs_to_the_person_and_not_to_one_session() {
     let (mut w, mut agent) = kept("live-kept-other", "tally", &tally("Kept", 1));
     let mut other = w.granted("Other", LiveScope::Interface);
