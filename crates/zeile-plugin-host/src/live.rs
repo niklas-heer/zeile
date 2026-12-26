@@ -382,8 +382,9 @@ impl LoadedPlugin {
                 &self.shared_modules,
             ),
         };
-        (!asks.externs.is_empty()).then(|| {
-            ApprovalRequest::new(
+        (!asks.externs.is_empty()).then(|| ApprovalRequest {
+            generation: self.head(),
+            ..ApprovalRequest::new(
                 &self.name,
                 sha256,
                 capabilities,
