@@ -29,7 +29,7 @@ An empty field has a few ideas that fit the open file. Choose one with `Down` an
 
 The agent works in the background. The bar at the bottom shows what it does, and **Stop** ends its work. What it changed until then stays. If another request of yours was waiting, a message offers it again. When it is done, a message says what is new, or that nothing changed. If you undo that change, the message goes too. **Show** takes you to the new panel, and **Ask for more** opens the field again. If the agent asks you something, choose **Answer**. The question then stands above the field. If the change still needs your permission, the message says so instead, and shows the result after your answer.
 
-You need Claude Code, Codex or Pi for this. If none is installed, the field says so and looks again each time you open it.
+You need Claude Code, Codex or Pi for this. OpenCode and other agents that you [added to Agent Studio](agent-studio.md#let-an-agent-change-the-window) are in the list too. If none is installed, the field says so and looks again each time you open it.
 
 To talk about something you see, press `Ctrl+Shift+I` in the field and click it. Your request then names that control. On a Mac, `Cmd+Shift+I` works too.
 
