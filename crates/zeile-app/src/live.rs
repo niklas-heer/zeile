@@ -142,6 +142,8 @@ pub(crate) struct LiveState {
     keeping: BTreeMap<String, keep::Keeping>,
     /// When the person last said no to a change.
     denied_at: Option<Instant>,
+    /// Wishes that reached no agent, for the field to give them back.
+    refused_asks: u64,
 }
 
 impl LiveState {
@@ -1288,6 +1290,8 @@ impl Controller {
         match cmd {
             LiveCmd::Ask(text) => {
                 if let Err(e) = self.ask_live_agent(text) {
+                    self.live.refused_asks += 1;
+                    self.live.changed();
                     self.toast("warning", "Could not ask", &e);
                 }
             }
@@ -1621,7 +1625,7 @@ impl Controller {
             pulses: live.pulses.clone(),
             layout_request: old.layout_request.clone(),
             ask_to: self.live_ask_target(),
-            refused_asks: 0,
+            refused_asks: live.refused_asks,
         };
         if live.ui.as_ref() != Some(&next) {
             self.live.ui = Some(next);

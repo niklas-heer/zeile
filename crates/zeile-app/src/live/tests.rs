@@ -551,6 +551,205 @@ fn a_version_that_keeps_failing_goes_back_and_its_agent_learns_why() {
 }
 
 #[test]
+fn an_approved_change_that_fails_is_not_called_one_that_kept_failing() {
+    let mut w = Window::open("live-never-started");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.module(
+        &mut agent,
+        put("mark", &tally("One", 1), None, LivePlace::Right),
+    );
+    let broken = acting("editor.git_commit", "let _ = editor.git_commit(\"x\")").replace(
+        "    editor.PluginView(title",
+        "    let _ = [1][5]\n    editor.PluginView(title",
+    );
+    let asked = w.module(&mut agent, change("mark", &broken, 1));
+    assert!(matches!(asked.health, LiveHealth::NeedsApproval { .. }));
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    w.say_yes();
+    w.until("the failure", |w| !w.c.toasts().is_empty());
+    let told = w.c.toasts().last().unwrap().clone();
+    assert_eq!(told.title, "Could not start mark");
+    assert!(told.detail.contains("you allowed"), "{told:?}");
+    assert_eq!(w.title("live_mark").as_deref(), Some("One"));
+}
+
+#[test]
+fn a_wish_that_reaches_nobody_goes_back_to_the_field() {
+    let mut w = Window::open("live-refused-ask");
+    for n in 1..3 {
+        w.press(LiveCmd::Ask(" ".into()));
+        assert_eq!(w.ui().refused_asks, n);
+    }
+}
+
+#[test]
+fn whoever_loses_their_place_is_named() {
+    let mut w = Window::open("live-fifth");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let mut add = |w: &mut Window, name: &str| {
+        w.module(
+            &mut agent,
+            put(name, &tally(name, 1), None, LivePlace::Right),
+        )
+    };
+    for name in ["one", "two", "three", "four"] {
+        let module = add(&mut w, name);
+        assert!(module.diagnostics.is_empty(), "{:?}", module.diagnostics);
+    }
+    let fifth = add(&mut w, "five");
+    let said = &fifth.diagnostics.last().unwrap().message;
+    assert!(said.contains("`live_one` is off screen"), "{said}");
+    let status = w.c.ws.status().unwrap().text.clone();
+    assert_eq!(status, "one made way for five");
+    assert!(!w.docked("live_one") && w.docked("live_five"));
+    // A new version of a panel that is there already moves nothing.
+    let again = change("five", &tally("again", 1), 1);
+    let again = w.module(&mut agent, again);
+    assert!(again.diagnostics.is_empty(), "{:?}", again.diagnostics);
+    // One that comes back in takes the place of the oldest there.
+    let back = LiveRequest::Put {
+        name: "one".into(),
+        source: tally("one", 1),
+        base: Some(1),
+        place: Some(LivePlace::Left),
+        reset: false,
+        dry_run: false,
+        note: String::new(),
+    };
+    let back = w.module(&mut agent, back);
+    let said = &back.diagnostics.last().unwrap().message;
+    assert!(said.contains("`live_two` is off screen"), "{said}");
+    // So does one that leaves the bars for an edge.
+    let badge = item("status", "x");
+    w.module(&mut agent, put("bar", &badge, None, LivePlace::Surfaces));
+    let edge = w.module(&mut agent, put("bar", &badge, Some(1), LivePlace::Right));
+    let said = &edge.diagnostics.last().unwrap().message;
+    assert!(said.contains("`live_three` is off screen"), "{said}");
+}
+
+#[test]
+fn a_tested_press_leaves_no_state_of_what_never_happened() {
+    let mut w = Window::open("live-send-back");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let press = |name: &str| LiveRequest::Send {
+        name: "clock".into(),
+        action: Action::new(name),
+    };
+    let source = r#"import editor
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope(json: "stopped") }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [editor.request_work, editor.storage_set] {
+    if let editor.Event::Action(a) = ev {
+        if a.name == "start" {
+            let _ = editor.request_work(editor.timer("clock", 1000, 60))
+            return editor.StateEnvelope(json: "running")
+        }
+        if a.name == "save" {
+            let _ = editor.storage_set("a", "b")
+            return editor.StateEnvelope(json: "saved")
+        }
+        if a.name == "label" { return editor.StateEnvelope(json: "labelled") }
+    }
+    state
+}
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(title: state.json, panel: editor.panel("sidebar", [
+        editor.button("start", state.json, editor.Action(name: "start")),
+        editor.button("save", "Save", editor.Action(name: "save")),
+        editor.button("label", "Label", editor.Action(name: "label")),
+    ]))
+}
+"#;
+    w.module(&mut agent, put("clock", source, None, LivePlace::Right));
+    for (name, led_to) in [("start", "running"), ("save", "saved")] {
+        let tested = w.module(&mut agent, press(name));
+        assert_eq!(tested.effects.len(), 1, "{:?}", tested.effects);
+        assert_eq!(tested.state, led_to, "what it would have led to");
+        assert!(tested.view.contains(led_to), "{}", tested.view);
+        let said = &tested.diagnostics.last().unwrap().message;
+        assert!(said.contains("back to how it was"), "{said}");
+        assert_eq!(w.state("live_clock"), "stopped");
+        assert_eq!(w.title("live_clock").as_deref(), Some("stopped"));
+    }
+    let tested = w.module(&mut agent, press("label"));
+    assert!(tested.effects.is_empty() && tested.diagnostics.is_empty());
+    assert_eq!(w.state("live_clock"), "labelled", "nothing was withheld");
+    assert_eq!(w.title("live_clock").as_deref(), Some("labelled"));
+}
+
+#[test]
+fn an_icon_that_does_not_exist_is_named_with_ones_that_do() {
+    let mut w = Window::open("live-icons");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let source = |icon: &str| {
+        format!(
+            r#"import editor
+pub pure fn init() -> editor.StateEnvelope {{ editor.StateEnvelope() }}
+pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {{ state }}
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {{
+    editor.PluginView(title: "Icons", panel: editor.panel("sidebar", [
+        editor.leaf(editor.UiNode(id: "a", kind: editor.NodeKind::ListItem, text: "A", icon: "{icon}")),
+    ]))
+}}
+"#
+        )
+    };
+    for (n, (icon, close)) in [
+        ("check-circle", Some("circle-check")),
+        ("fodler", Some("folder")),
+        ("folder", None),
+        ("drag-x", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let base = n.checked_sub(1).map(|_| n as u64);
+        let module = w.module(
+            &mut agent,
+            put("icons", &source(icon), base, LivePlace::Right),
+        );
+        match close {
+            Some(close) => {
+                let said = &module.diagnostics[0].message;
+                assert!(said.contains(&format!("no icon `{icon}`")), "{said}");
+                assert!(said.contains(close), "{said}");
+            }
+            None => assert!(module.diagnostics.is_empty(), "{:?}", module.diagnostics),
+        }
+    }
+}
+
+#[test]
+fn the_bar_says_nothing_that_is_no_longer_so() {
+    let mut w = Window::open("live-activity");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let says = |w: &Window| w.ui().clients[0].activity.clone();
+    w.module(
+        &mut agent,
+        put("tally", &tally("One", 1), None, LivePlace::Right),
+    );
+    let e = w.refused(&mut agent, change("tally", "import editor\nfn (", 1));
+    assert_eq!(e.code, LiveErrorCode::Compile);
+    assert_eq!(says(&w), "is fixing tally");
+    w.module(&mut agent, change("tally", &tally("Two", 1), 1));
+    assert_eq!(says(&w), "changed tally");
+    w.press(LiveCmd::Undo { to: None });
+    assert_eq!(says(&w), "");
+    w.style(&mut agent, json!({"font_size": 20})).unwrap();
+    assert_eq!(says(&w), "changed how the window looks");
+    w.press(LiveCmd::Undo { to: None });
+    assert_eq!(says(&w), "");
+    // What a session did to something else is still so.
+    w.module(
+        &mut agent,
+        put("other", &tally("Other", 1), None, LivePlace::Left),
+    );
+    let first = w.ui().changes[0].id;
+    w.press(LiveCmd::Undo { to: Some(first) });
+    assert_eq!(says(&w), "");
+    assert!(w.docked("live_tally"));
+}
+
+#[test]
 fn a_live_status_line_stands_in_and_gives_way() {
     let mut w = Window::open("live-replace");
     let mut agent = w.granted("Agent", LiveScope::Interface);
@@ -1823,194 +2022,4 @@ fn a_yes_starts_the_kept_copy_off_the_ui_thread() {
     assert!(w.c.plugins.plugin("live_tally").is_none());
     let config = std::fs::read_to_string(w.dir.join("config/config.mr")).unwrap();
     assert!(config.contains("tally"), "{config}");
-}
-
-#[test]
-fn a_tested_press_leaves_no_state_of_what_never_happened() {
-    let mut w = Window::open("live-send-back");
-    let mut agent = w.granted("Agent", LiveScope::Interface);
-    let press = |name: &str| LiveRequest::Send {
-        name: "clock".into(),
-        action: Action::new(name),
-    };
-    let source = r#"import editor
-pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope(json: "stopped") }
-pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [editor.request_work, editor.storage_set] {
-    if let editor.Event::Action(a) = ev {
-        if a.name == "start" {
-            let _ = editor.request_work(editor.timer("clock", 1000, 60))
-            return editor.StateEnvelope(json: "running")
-        }
-        if a.name == "save" {
-            let _ = editor.storage_set("a", "b")
-            return editor.StateEnvelope(json: "saved")
-        }
-        if a.name == "label" { return editor.StateEnvelope(json: "labelled") }
-    }
-    state
-}
-pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
-    editor.PluginView(title: state.json, panel: editor.panel("sidebar", [
-        editor.button("start", state.json, editor.Action(name: "start")),
-        editor.button("save", "Save", editor.Action(name: "save")),
-        editor.button("label", "Label", editor.Action(name: "label")),
-    ]))
-}
-"#;
-    w.module(&mut agent, put("clock", source, None, LivePlace::Right));
-    for (name, led_to) in [("start", "running"), ("save", "saved")] {
-        let tested = w.module(&mut agent, press(name));
-        assert_eq!(tested.effects.len(), 1, "{:?}", tested.effects);
-        assert_eq!(tested.state, led_to, "what it would have led to");
-        assert!(tested.view.contains(led_to), "{}", tested.view);
-        let said = &tested.diagnostics.last().unwrap().message;
-        assert!(said.contains("back to how it was"), "{said}");
-        assert_eq!(w.state("live_clock"), "stopped");
-        assert_eq!(w.title("live_clock").as_deref(), Some("stopped"));
-    }
-    let tested = w.module(&mut agent, press("label"));
-    assert!(tested.effects.is_empty() && tested.diagnostics.is_empty());
-    assert_eq!(w.state("live_clock"), "labelled", "nothing was withheld");
-    assert_eq!(w.title("live_clock").as_deref(), Some("labelled"));
-}
-
-#[test]
-fn whoever_loses_their_place_is_named() {
-    let mut w = Window::open("live-fifth");
-    let mut agent = w.granted("Agent", LiveScope::Interface);
-    let mut add = |w: &mut Window, name: &str| {
-        w.module(
-            &mut agent,
-            put(name, &tally(name, 1), None, LivePlace::Right),
-        )
-    };
-    for name in ["one", "two", "three", "four"] {
-        let module = add(&mut w, name);
-        assert!(module.diagnostics.is_empty(), "{:?}", module.diagnostics);
-    }
-    let fifth = add(&mut w, "five");
-    let said = &fifth.diagnostics.last().unwrap().message;
-    assert!(said.contains("`live_one` is off screen"), "{said}");
-    let status = w.c.ws.status().unwrap().text.clone();
-    assert_eq!(status, "one made way for five");
-    assert!(!w.docked("live_one") && w.docked("live_five"));
-    // A new version of a panel that is there already moves nothing.
-    let again = change("five", &tally("again", 1), 1);
-    let again = w.module(&mut agent, again);
-    assert!(again.diagnostics.is_empty(), "{:?}", again.diagnostics);
-    // One that comes back in takes the place of the oldest there.
-    let back = LiveRequest::Put {
-        name: "one".into(),
-        source: tally("one", 1),
-        base: Some(1),
-        place: Some(LivePlace::Left),
-        reset: false,
-        dry_run: false,
-        note: String::new(),
-    };
-    let back = w.module(&mut agent, back);
-    let said = &back.diagnostics.last().unwrap().message;
-    assert!(said.contains("`live_two` is off screen"), "{said}");
-    // So does one that leaves the bars for an edge.
-    let badge = item("status", "x");
-    w.module(&mut agent, put("bar", &badge, None, LivePlace::Surfaces));
-    let edge = w.module(&mut agent, put("bar", &badge, Some(1), LivePlace::Right));
-    let said = &edge.diagnostics.last().unwrap().message;
-    assert!(said.contains("`live_three` is off screen"), "{said}");
-}
-
-#[test]
-fn an_icon_that_does_not_exist_is_named_with_ones_that_do() {
-    let mut w = Window::open("live-icons");
-    let mut agent = w.granted("Agent", LiveScope::Interface);
-    let source = |icon: &str| {
-        format!(
-            r#"import editor
-pub pure fn init() -> editor.StateEnvelope {{ editor.StateEnvelope() }}
-pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {{ state }}
-pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {{
-    editor.PluginView(title: "Icons", panel: editor.panel("sidebar", [
-        editor.leaf(editor.UiNode(id: "a", kind: editor.NodeKind::ListItem, text: "A", icon: "{icon}")),
-    ]))
-}}
-"#
-        )
-    };
-    for (n, (icon, close)) in [
-        ("check-circle", Some("circle-check")),
-        ("fodler", Some("folder")),
-        ("folder", None),
-        ("drag-x", None),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let base = n.checked_sub(1).map(|_| n as u64);
-        let module = w.module(
-            &mut agent,
-            put("icons", &source(icon), base, LivePlace::Right),
-        );
-        match close {
-            Some(close) => {
-                let said = &module.diagnostics[0].message;
-                assert!(said.contains(&format!("no icon `{icon}`")), "{said}");
-                assert!(said.contains(close), "{said}");
-            }
-            None => assert!(module.diagnostics.is_empty(), "{:?}", module.diagnostics),
-        }
-    }
-}
-
-#[test]
-fn an_approved_change_that_fails_is_not_called_one_that_kept_failing() {
-    let mut w = Window::open("live-never-started");
-    let mut agent = w.granted("Agent", LiveScope::Interface);
-    w.module(
-        &mut agent,
-        put("mark", &tally("One", 1), None, LivePlace::Right),
-    );
-    let broken = acting("editor.git_commit", "let _ = editor.git_commit(\"x\")").replace(
-        "    editor.PluginView(title",
-        "    let _ = [1][5]\n    editor.PluginView(title",
-    );
-    let asked = w.module(&mut agent, change("mark", &broken, 1));
-    assert!(matches!(asked.health, LiveHealth::NeedsApproval { .. }));
-    w.until("the prompt", |w| w.c.capability_prompt().is_some());
-    w.say_yes();
-    w.until("the failure", |w| !w.c.toasts().is_empty());
-    let told = w.c.toasts().last().unwrap().clone();
-    assert_eq!(told.title, "Could not start mark");
-    assert!(told.detail.contains("you allowed"), "{told:?}");
-    assert_eq!(w.title("live_mark").as_deref(), Some("One"));
-}
-
-#[test]
-fn the_bar_says_nothing_that_is_no_longer_so() {
-    let mut w = Window::open("live-activity");
-    let mut agent = w.granted("Agent", LiveScope::Interface);
-    let says = |w: &Window| w.ui().clients[0].activity.clone();
-    w.module(
-        &mut agent,
-        put("tally", &tally("One", 1), None, LivePlace::Right),
-    );
-    let e = w.refused(&mut agent, change("tally", "import editor\nfn (", 1));
-    assert_eq!(e.code, LiveErrorCode::Compile);
-    assert_eq!(says(&w), "is fixing tally");
-    w.module(&mut agent, change("tally", &tally("Two", 1), 1));
-    assert_eq!(says(&w), "changed tally");
-    w.press(LiveCmd::Undo { to: None });
-    assert_eq!(says(&w), "");
-    w.style(&mut agent, json!({"font_size": 20})).unwrap();
-    assert_eq!(says(&w), "changed how the window looks");
-    w.press(LiveCmd::Undo { to: None });
-    assert_eq!(says(&w), "");
-    // What a session did to something else is still so.
-    w.module(
-        &mut agent,
-        put("other", &tally("Other", 1), None, LivePlace::Left),
-    );
-    let first = w.ui().changes[0].id;
-    w.press(LiveCmd::Undo { to: Some(first) });
-    assert_eq!(says(&w), "");
-    assert!(w.docked("live_tally"));
 }
