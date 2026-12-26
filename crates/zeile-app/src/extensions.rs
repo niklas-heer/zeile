@@ -533,6 +533,7 @@ impl Controller {
         let subscribers: Vec<_> = subscribers.collect();
         let count = subscribers.len();
         let unannounced = self.reads_state(
+            "",
             subscribers
                 .iter()
                 .map(|p| self.reads(&p.name))

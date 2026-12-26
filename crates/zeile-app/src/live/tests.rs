@@ -2024,6 +2024,62 @@ fn a_yes_starts_the_kept_copy_off_the_ui_thread() {
     assert!(config.contains("tally"), "{config}");
 }
 
+/// Saves on every press and shows what it saved.
+const MEMO: &str = r#"import editor
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [editor.storage_set] {
+    if let editor.Event::Action(a) = ev { let _ = editor.storage_set("name", a.name) }
+    state
+}
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.storage_get] {
+    editor.PluginView(title: editor.storage_get("name").unwrap_or("nothing"),
+        panel: editor.panel("sidebar", [editor.button("go", "Go", editor.Action(name: "go"))]))
+}
+"#;
+
+#[test]
+fn what_is_saved_while_an_update_waits_is_in_its_first_view() {
+    let mut w = Window::open("live-storage-late");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.module(&mut agent, put("memo", MEMO, None, LivePlace::Right));
+    let busy = w.c.hold_worker(true);
+    let next = MEMO.replace("\"Go\"", "\"Save\"");
+    let id = agent.send(change("memo", &next, 1)).unwrap();
+    w.until("the change", |w| w.c.live.work.awaited() > 0);
+    w.click("live_memo", "go");
+    drop(busy);
+    w.wait(&mut agent, id).unwrap();
+    assert_eq!(w.title("live_memo").as_deref(), Some("go"));
+}
+
+#[test]
+fn what_one_module_saves_runs_no_other() {
+    let mut w = Window::open("live-storage-quiet");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let live = MEMO.replace(
+        "pub pure fn init",
+        "pub pure fn extensions() -> editor.Extensions { editor.Extensions(live: true) }\npub pure fn init",
+    );
+    for name in ["memo", "other"] {
+        w.module(&mut agent, put(name, &live, None, LivePlace::Right));
+    }
+    let runs = |w: &Window| w.c.plugins.plugin("live_other").unwrap().run_count;
+    let clock = |w: &Window| w.c.started.elapsed().as_secs();
+    loop {
+        // Once a second everybody looks whether another window wrote their file.
+        let (begun, before) = (clock(&w), runs(&w));
+        w.click("live_memo", "go");
+        for _ in 0..3 {
+            w.frame();
+        }
+        if clock(&w) == begun {
+            assert_eq!(runs(&w), before);
+            break;
+        }
+    }
+    assert_eq!(w.title("live_memo").as_deref(), Some("go"));
+}
+
 #[test]
 fn a_paused_window_sleeps_whatever_timers_wait() {
     let mut w = Window::open("live-timer-pause");

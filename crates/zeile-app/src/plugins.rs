@@ -688,8 +688,8 @@ impl Controller {
         self.started.elapsed().as_secs()
     }
 
-    /// Identifies the current state of one part.
-    fn part_state(&self, part: Part, h: &mut impl Hasher) {
+    /// Identifies the current state of one part, as plugin `name` reads it.
+    fn part_state(&self, name: &str, part: Part, h: &mut impl Hasher) {
         let source = self.source.and_then(|id| Some((id, self.text_doc(id)?)));
         match part {
             Part::Source => {
@@ -741,28 +741,30 @@ impl Controller {
                 }
             }
             Part::Folders => (self.part_revs[part as usize], self.clock()).hash(h),
-            Part::Storage => self.clock().hash(h),
+            // Another window may write the file, which only the clock notices.
+            Part::Storage => (self.storage_revs.get(name), self.clock()).hash(h),
             payload => self.update_payload(payload, false).hash(h),
         }
     }
 
-    /// A fingerprint of every part in `reads`.
-    pub(crate) fn reads_state(&self, reads: Reads) -> u64 {
+    /// A fingerprint of every part in `reads`, as plugin `name` reads them.
+    pub(crate) fn reads_state(&self, name: &str, reads: Reads) -> u64 {
         let mut h = std::hash::DefaultHasher::new();
         for part in reads.parts() {
-            self.part_state(part, &mut h);
+            self.part_state(name, part, &mut h);
         }
         h.finish()
     }
 
-    fn state_of(&self, part: Part) -> u64 {
+    fn state_of(&self, name: &str, part: Part) -> u64 {
         let mut h = std::hash::DefaultHasher::new();
-        self.part_state(part, &mut h);
+        self.part_state(name, part, &mut h);
         h.finish()
     }
 
-    fn part_states(&self, reads: Reads) -> PartStates {
-        PartStates(reads.parts().map(|p| (p, self.state_of(p))).collect())
+    fn part_states(&self, name: &str, reads: Reads) -> PartStates {
+        let states = reads.parts().map(|p| (p, self.state_of(name, p)));
+        PartStates(states.collect())
     }
 
     fn diagnostics_payload(&self) -> String {
@@ -868,7 +870,7 @@ impl Controller {
     /// The state the next version of installed plugin `name` starts against on a worker,
     /// as far as the running version reads it.
     pub(crate) fn pinned_snapshot(&self, name: &str) -> (HostSnapshot, PartStates) {
-        let states = self.part_states(self.reads(name));
+        let states = self.part_states(name, self.reads(name));
         (self.view_snapshot(name), states)
     }
 
@@ -885,7 +887,7 @@ impl Controller {
             .map(Reads::of_extern)
             .chain(reaches.iter().map(|name| Reads::of_extern(name)))
             .fold(Reads::LIVE.or(self.reads(name)), Reads::or);
-        let states = self.part_states(reads);
+        let states = self.part_states(name, reads);
         let mut snap = self.host_snapshot(reads, false);
         self.fill_appearance_snapshot(&mut snap);
         self.fill_live_storage(name, &mut snap);
@@ -981,7 +983,7 @@ impl Controller {
     /// editor it can read, its running version, and how the sidebar presents it.
     fn view_inputs(&self, name: &str) -> u64 {
         let mut h = std::hash::DefaultHasher::new();
-        self.reads_state(self.reads(name)).hash(&mut h);
+        self.reads_state(name, self.reads(name)).hash(&mut h);
         self.plugins.plugin(name).map(|p| p.generation).hash(&mut h);
         if self.sidebar_plugin.as_deref() == Some(name) {
             self.plugin_pane_shown(name).hash(&mut h);
@@ -1110,7 +1112,7 @@ impl Controller {
         let current = self
             .reads(name)
             .parts()
-            .all(|part| seen.of(part) == Some(self.state_of(part)));
+            .all(|part| seen.of(part) == Some(self.state_of(name, part)));
         let view = self
             .plugins
             .plugin(name)

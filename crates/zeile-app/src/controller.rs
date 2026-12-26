@@ -338,6 +338,8 @@ pub struct Controller {
     pub(crate) inputs_rev: u64,
     /// The same for the parts that say so themselves; see [`Controller::part_changed`].
     pub(crate) part_revs: [u64; Part::ALL.len()],
+    /// Counts what each plugin saved, so nobody else runs again for it.
+    pub(crate) storage_revs: HashMap<String, u64>,
     /// Plugins to refresh once the service replies at hand are all applied.
     pub(crate) deferred_refresh: Option<BTreeSet<String>>,
     pub(crate) payloads: RefCell<HostPayloads>,
@@ -520,6 +522,7 @@ impl Controller {
             pending_lsp: PendingLsp::default(),
             inputs_rev: 0,
             part_revs: [0; Part::ALL.len()],
+            storage_revs: HashMap::new(),
             deferred_refresh: None,
             payloads: RefCell::default(),
             paths: RefCell::default(),

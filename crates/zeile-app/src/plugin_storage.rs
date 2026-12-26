@@ -392,7 +392,10 @@ impl Controller {
                 Err("not allowed".into())
             };
             match saved {
-                Ok(entries) => self.live.set_storage(plugin, entries),
+                Ok(entries) => {
+                    self.live.set_storage(plugin, entries);
+                    self.storage_saved(plugin);
+                }
                 Err(e) => self.status(
                     Severity::Warning,
                     format!("{plugin}: storage write refused: {e}"),
@@ -413,12 +416,17 @@ impl Controller {
             );
             return;
         };
-        if let Err(e) = store.commit(&writes) {
-            self.status(
+        match store.commit(&writes) {
+            Ok(_) => self.storage_saved(plugin),
+            Err(e) => self.status(
                 Severity::Warning,
                 format!("plugin {plugin}: storage write refused: {e}"),
-            );
+            ),
         }
+    }
+
+    fn storage_saved(&mut self, plugin: &str) {
+        *self.storage_revs.entry(plugin.to_owned()).or_default() += 1;
     }
 }
 
