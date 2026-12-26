@@ -928,3 +928,54 @@ fn code_that_is_too_long_is_not_sent() {
     assert_eq!(w.c.live.work.awaited(), 0);
     assert!(w.unsaved(tab));
 }
+
+#[test]
+fn whoever_goes_on_has_to_read_what_the_person_wrote() {
+    let mut w = Window::open("live-edit-new-reader");
+    let link = w.c.live_link("t1", LiveScope::Interface).unwrap();
+    let mut agent = w.client();
+    w.call(&mut agent, hello("One", Some(link.token))).unwrap();
+    w.module(
+        &mut agent,
+        put("tally", &tally("One", 1), None, LivePlace::Right),
+    );
+    w.line(":live edit tally");
+    let tab = w.c.ws.active_buffer_id();
+    w.retype(tab, "\"One\"", "\"Mine\"");
+    w.save(tab);
+    w.until("the version", |w| w.title(TALLY).as_deref() == Some("Mine"));
+    w.source(&mut agent, "tally");
+
+    // Another agent knows the generation and not the text.
+    w.c.revoke_live_link("t1");
+    w.c.hand_over_live("t1", "t2");
+    let link = w.c.live_link("t2", LiveScope::Interface).unwrap();
+    let mut other = w.client();
+    w.call(&mut other, hello("Two", Some(link.token))).unwrap();
+    let base = w.status(&mut other).modules[0].generation;
+    let next = tally("Two", 1);
+    let e = w.refused(&mut other, change("tally", &next, base));
+    assert_eq!(e.code, LiveErrorCode::Stale);
+    w.source(&mut other, "tally");
+    // The next turn of the same agent remembers it.
+    let link = w.c.live_link("t2", LiveScope::Interface).unwrap();
+    let mut other = w.client();
+    w.call(&mut other, hello("Two", Some(link.token))).unwrap();
+    w.module(&mut other, change("tally", &next, base));
+}
+
+#[test]
+fn a_client_that_comes_back_has_to_read_again() {
+    let (mut w, mut agent, tab) = Window::editing("live-edit-back", &tally("One", 1));
+    w.retype(tab, "\"One\"", "\"Mine\"");
+    w.save(tab);
+    w.until("the version", |w| w.title(TALLY).as_deref() == Some("Mine"));
+    w.source(&mut agent, "tally");
+    drop(agent);
+    w.until("the goodbye", |w| w.ui().clients.is_empty());
+    // Anyone can use that name.
+    let mut other = w.granted("Claude Code", LiveScope::Interface);
+    let base = w.status(&mut other).modules[0].generation;
+    let e = w.refused(&mut other, change("tally", &tally("Two", 1), base));
+    assert_eq!(e.code, LiveErrorCode::Stale);
+}

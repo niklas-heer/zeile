@@ -154,6 +154,8 @@ pub struct LiveGrantPrompt {
     pub code: String,
     /// Plugin names of modules it takes over from a client with the same name that left.
     pub continues: Vec<String>,
+    /// What the person allowed those modules before, one plain sentence each.
+    pub keeps: Vec<String>,
 }
 
 /// Something that has to wait for the person's permission.

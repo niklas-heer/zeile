@@ -1044,3 +1044,66 @@ fn the_clock_goes_on_when_the_file_of_a_plugin_changes() {
     assert!(!w.c.plugins.plugin("clock").unwrap().has_pending_reload());
     assert_eq!(w.c.running_timers("clock"), 0);
 }
+
+/// Lets `client` ask to be let in, and returns what the window says about it.
+fn knock(w: &mut Window, client: &str) -> zeile_ui_rune::LiveGrantPrompt {
+    let mut waiting = w.client();
+    waiting.send(hello(client, None)).unwrap();
+    w.until("the grant prompt", |w| w.ui().grant.is_some());
+    let prompt = w.ui().grant.clone().unwrap();
+    drop(waiting);
+    w.until("the empty door", |w| w.ui().grant.is_none());
+    prompt
+}
+
+#[test]
+fn whoever_comes_back_is_shown_with_what_its_modules_may_do() {
+    let mut w = Window::open("live-back-allowed");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let edits = acting(
+        "editor.propose_edit",
+        "let _ = editor.propose_edit(1, 0, 0, \"!\")",
+    );
+    w.module(&mut agent, put("mark", &edits, None, LivePlace::Right));
+    w.module(
+        &mut agent,
+        put("plain", &tally("Plain", 1), None, LivePlace::Left),
+    );
+    w.until("the question", |w| w.c.capability_prompt().is_some());
+    w.say_yes();
+    w.until("the panel", |w| w.docked("live_mark"));
+    assert!(knock(&mut w, "Agent").keeps.is_empty(), "nobody takes over");
+    drop(agent);
+    w.until("the goodbye", |w| w.ui().clients.is_empty());
+    let prompt = knock(&mut w, "Agent");
+    assert_eq!(prompt.continues.len(), 2);
+    assert_eq!(
+        prompt.keeps,
+        ["Its mark panel may already change your text."]
+    );
+    // The yes keeps it, as it said.
+    let _agent = w.granted("Agent", LiveScope::Interface);
+    assert!(w.c.plugins.plugin("live_mark").unwrap().is_runnable());
+}
+
+#[test]
+fn another_agent_gets_none_of_the_permissions_of_the_last_one() {
+    let mut w = Window::open("live-hand-over-allowed");
+    let link = w.c.live_link("t1", LiveScope::Interface).unwrap();
+    let mut agent = w.client();
+    let first = hello("One", Some(link.token.clone()));
+    w.call(&mut agent, first).unwrap();
+    let edits = acting(
+        "editor.propose_edit",
+        "let _ = editor.propose_edit(1, 0, 0, \"!\")",
+    );
+    w.module(&mut agent, put("mark", &edits, None, LivePlace::Right));
+    w.until("the question", |w| w.c.capability_prompt().is_some());
+    w.say_yes();
+    w.until("the panel", |w| w.docked("live_mark"));
+    w.c.revoke_live_link("t1");
+    w.c.hand_over_live("t1", "t2");
+    w.c.live_link("t2", LiveScope::Interface).unwrap();
+    w.frame();
+    asks_to_edit(&mut w);
+}

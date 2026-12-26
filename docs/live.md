@@ -23,7 +23,7 @@ Press `Ctrl+Alt+Space`, or `Cmd+I` on a Mac. Type what you want and press Enter.
 
 To ask another agent, press `Tab`, choose it with `Up` and `Down`, and press Enter. You can also click the name of the agent in the field. The list has the installed agents that can change the window. Your choice is for the next request, and later requests go to the agent you asked last. If you choose a new default provider in Agent Studio, it gets the next request too.
 
-What an agent made belongs to its thread, and no other agent can change it. When you ask another one, Zeile starts a new thread for it and hands everything over: the panels, the list of changes and what you allowed. **Live** then goes off in the first thread. Zeile does this only when you ask, and never while the first agent works. Let it finish or choose **Stop** first.
+What an agent made belongs to its thread, and no other agent can change it. When you ask another one, Zeile starts a new thread for it and hands over the panels and the list of changes. It does not hand over what you allowed: a panel that may edit your text or run commands stops, and Zeile asks you again. The new agent also has to read code you wrote yourself before it can replace it. **Live** then goes off in the first thread. Zeile does this only when you ask, and never while the first agent works. Let it finish or choose **Stop** first.
 
 An empty field has a few ideas that fit the open file. Choose one with `Down` and Enter, or click it. It goes into the field, so you can change it first. Press Enter again to send it. `Up` brings back what you asked before in this window, and `Down` returns to what you were writing.
 
@@ -268,7 +268,7 @@ It can change the theme, the fonts and their size, the line numbers and indent g
 
 The settings for `:style` are `theme`, `minimal_chrome`, `zen_width`, `caret_glide`, `font_family`, `ui_font_family`, `font_size`, `line_height_pct`, `ligatures`, `nerd_font`, `line_numbers`, `relative_numbers`, `indent_guides`, `markdown_live_conceal`, `layout.toolbar`, `layout.status`, `layout.tabs`, `layout.breadcrumb`, `layout.sidebar`, `layout.sidebar_width`, `layout.sidebar_height` and `layout.rail_switcher`. The value `null` restores your own.
 
-Clients connect through a socket in a private folder that only your user account can open. It is not reachable over the network. A program that already runs as you can still ask, so check the name and the code before you allow a client. If a new client uses the name of an earlier one, the window says which modules it would take over.
+Clients connect through a socket in a private folder that only your user account can open. It is not reachable over the network. A program that already runs as you can still ask, so check the name and the code before you allow a client. If a new client uses the name of an earlier one, the window says which modules it would take over and what you allowed them before, such as “Its mark panel may already change your text.” A yes leaves that allowed. Code you wrote yourself stays safe: the new client has to read it before it can replace it.
 
 ## When something goes wrong
 

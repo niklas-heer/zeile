@@ -503,7 +503,8 @@ impl Controller {
         let goes_on = after.map(|t| {
             let last = self.agents.agent_name(&t.provider_id);
             format!(
-                " It goes on with what {last} made here. {last} can no longer change this window."
+                " It goes on with what {last} made here. {last} can no longer change this window. \
+                 What you allowed the panels of {last} beyond the window needs your yes again."
             )
         });
         let goes_on = goes_on.unwrap_or_default();

@@ -211,6 +211,11 @@ impl LiveOrigin {
         self.over.as_ref().map(|over| over.plugin.name.as_str())
     }
 
+    /// What the person allowed this module beyond its scope.
+    pub fn granted(&self) -> CapabilitySummary {
+        CapabilitySummary::from_reaches(&self.granted)
+    }
+
     /// Earlier generations undo can go back to.
     pub fn undo_depth(&self) -> usize {
         self.history.len()
@@ -784,6 +789,36 @@ impl PluginSupervisor {
             live.granted.extend(asks.externs);
         }
         plugin.weigh();
+    }
+
+    /// Somebody else goes on as `session`. They have not read what the person wrote, whoever
+    /// had the session before them.
+    pub fn forget_live_reads(&mut self, session: &str) {
+        for plugin in self.plugins.values_mut() {
+            plugin.read_by.remove(session);
+            let waiting = plugin.pending.as_mut().and_then(|p| p.live.as_mut());
+            let mut writers: Vec<_> = waiting.map(|w| &mut w.writer).into_iter().collect();
+            if let PluginOrigin::Live(live) = &mut plugin.origin
+                && live.session == session
+            {
+                writers.push(&mut live.writer);
+                writers.extend(live.history.iter_mut().map(|g| &mut g.writer));
+                for writer in writers {
+                    if let Writer::Person { read } = writer {
+                        *read = false;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The person allowed the modules of `session` something for whoever had it before, and
+    /// not for who has it now. Call [`Self::set_live_scope`] afterwards.
+    pub fn forget_live_grants(&mut self, session: &str) {
+        let lives = self.plugins.values_mut().filter_map(LoadedPlugin::live_mut);
+        for live in lives.filter(|live| live.session == session) {
+            live.granted.clear();
+        }
     }
 
     /// `session` has `scope` from now on. What runs or waits and needs more asks the person

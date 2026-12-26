@@ -131,6 +131,22 @@ impl Controller {
         })
     }
 
+    /// What the person allowed live module `name` before, for whoever takes it over.
+    pub(super) fn keeps(&self, name: &str) -> Option<String> {
+        let live = self.plugins.plugin(name)?.live()?;
+        let mut wishes: Vec<_> = live.granted().kinds.into_iter().map(wish).collect();
+        let last = wishes.pop()?;
+        let all = if wishes.is_empty() {
+            last.to_owned()
+        } else {
+            format!("{} and {last}", wishes.join(", "))
+        };
+        Some(format!(
+            "Its {} may already {all}.",
+            thing(name, &live.place)
+        ))
+    }
+
     pub(crate) fn permission_answered(&mut self, answered: Answered) {
         if let Some(news) = &mut self.live.news
             && self.live.sessions.thread(&answered.session) == Some(&news.view.thread)
