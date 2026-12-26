@@ -948,6 +948,8 @@ pub(crate) struct StudioUi {
     show_peer_list: bool,
     show_rail: Option<bool>,
     replies: std::cell::RefCell<Replies>,
+    /// The height the live bar takes above the composer.
+    pub(crate) bar_room: std::cell::Cell<f32>,
 }
 
 /// The parsed messages of the thread on screen, by turn.
@@ -1797,7 +1799,7 @@ fn conversation(t: &Theme, v: &AgentStudioView, ui: &StudioUi, height: f32) -> E
         Some(th) => {
             main = main
                 .child(thread_header(t, th, v.settled))
-                .child(turn_stream(t, th));
+                .child(turn_stream(t, th, ui.bar_room.get()));
             if ui.away.contains(&th.id) {
                 let id = th.id.clone();
                 main = main.child(row().w_full().justify_center().child(
@@ -2057,14 +2059,16 @@ fn turn_height(turn: &AgentTurnView) -> f32 {
     40.0 + (turn.text.len() / 120) as f32 * 20.0 + turn.tool_calls.len() as f32 * 38.0
 }
 
-fn turn_stream(t: &Theme, th: &AgentThreadDetail) -> El {
+/// `bar_room` keeps the end of the thread out from under the live bar.
+fn turn_stream(t: &Theme, th: &AgentThreadDetail, bar_room: f32) -> El {
     let mut stream = col()
         .w_full()
         .min_w(0.0)
         .max_w(860.0)
         .gap(14.0)
         .px(24.0)
-        .py(18.0);
+        .pt(18.0)
+        .pb(18.0 + bar_room);
     // Only the turns near the viewport are built, so a long history costs a frame nothing.
     let t = *t;
     let shown = th.id.clone();
@@ -2243,6 +2247,18 @@ fn turn_card(
     body
 }
 
+/// The name of a tool for people: `mcp__zeile__zeile_put` is `zeile put`.
+fn tool_name(name: &str) -> String {
+    let parts = name.strip_prefix("mcp__").and_then(|n| n.split_once("__"));
+    parts.map_or_else(
+        || tool_label(name),
+        |(server, tool)| {
+            let tool = tool.strip_prefix(server).unwrap_or(tool);
+            tool_label(&format!("{server} {}", tool.trim_start_matches('_')))
+        },
+    )
+}
+
 fn tool_label(s: &str) -> String {
     let mut label = String::new();
     for word in s.split_whitespace() {
@@ -2297,7 +2313,7 @@ fn tool_card(
         .fill(t.chrome)
         .border(1.0, t.hairline)
         .child(icons::glyph(icon, 12.0, tone))
-        .child(mono(tool_label(&call.name), t.text).max_w(112.).truncate())
+        .child(mono(tool_name(&call.name), t.text).max_w(112.).truncate())
         .child(
             text(tool_label(&call.summary))
                 .key(format!("agent-tool-summary-{i}-{j}"))
@@ -3684,6 +3700,18 @@ mod tests {
             path: path.into(),
             added,
             removed,
+        }
+    }
+
+    #[test]
+    fn tools_of_a_server_are_named_for_people() {
+        for (name, shown) in [
+            ("mcp__zeile__zeile_put", "zeile put"),
+            ("mcp__github__create_issue", "github create_issue"),
+            ("mcp__odd", "mcp__odd"),
+            ("Read", "Read"),
+        ] {
+            assert_eq!(tool_name(name), shown);
         }
     }
 

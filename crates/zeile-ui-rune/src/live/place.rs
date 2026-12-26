@@ -20,7 +20,7 @@ const SETTLE_SECS: f64 = 0.08;
 const LOOK_AGAIN: Duration = Duration::from_millis(25);
 /// Air kept between the bar and the line.
 const CLEAR: f32 = 3.0;
-const GAP: f32 = 18.0;
+pub(super) const GAP: f32 = 18.0;
 /// The top has the breadcrumb right above it, so it needs less.
 const TOP_GAP: f32 = 10.0;
 

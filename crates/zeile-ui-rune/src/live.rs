@@ -221,6 +221,15 @@ pub(crate) fn pointed_at(s: &mut UiState, target: &str, node: &str) -> bool {
     ask::pointed_at(s, target, node)
 }
 
+/// How much of a scrolling page the bar covers at its end.
+pub(crate) fn bar_room(s: &UiState) -> f32 {
+    if bar::shown(s) {
+        bar::height(s) + place::GAP
+    } else {
+        0.0
+    }
+}
+
 /// Whether the bar is up, and so takes in the agent's pill.
 pub(crate) fn bar_shown(s: &UiState) -> bool {
     bar::shown(s)
