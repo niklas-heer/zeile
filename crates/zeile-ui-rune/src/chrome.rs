@@ -23,7 +23,7 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         .key("strip-left")
         .grow(1.0)
         .w(0.0)
-        .min_w(if compact { 90.0 } else { 110.0 })
+        .min_w(if compact { 50.0 } else { 60.0 })
         .gap(if compact { 5.0 } else { 8.0 })
         .center_y()
         .child(brand_mark(t, compact))
@@ -42,7 +42,7 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
     // Both sides are equally wide, which centres the search field. In a narrow window the
     // buttons keep their room and the field gives way.
     let button = if compact { 23.0 } else { 28.0 };
-    let extra = if plugin_items.is_some() { 90.0 } else { 0.0 };
+    let extra = if plugin_items.is_some() { 60.0 } else { 0.0 };
     let right = row()
         .key("strip-right")
         .grow(1.0)
@@ -335,7 +335,7 @@ fn palette_launcher(t: &Theme, ws: &Workspace, open: bool, compact: bool) -> El 
     let mut r = row()
         .key("palette-launcher")
         .w(if compact { 360.0 } else { 440.0 })
-        .min_w(if compact { 160.0 } else { 180.0 })
+        .min_w(if compact { 90.0 } else { 110.0 })
         .shrink()
         .h(if compact { 20.0 } else { 24.0 })
         .pl(if compact { 7.0 } else { 9.0 })
