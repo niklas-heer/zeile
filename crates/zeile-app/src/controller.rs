@@ -1071,15 +1071,16 @@ impl Controller {
         if self.prompt.is_some() {
             return;
         }
-        self.prompt = self
-            .plugins
-            .pending_approvals()
-            .into_iter()
-            .find(|request| self.may_prompt_for(&request.name))
-            .map(|request| self.prompt_state(request));
-        if self.prompt.is_some() {
-            self.ws.keymap_mut().reset_pending();
+        let mut waiting = self.plugins.pending_approvals().into_iter();
+        if let Some(request) = waiting.find(|r| self.may_prompt_for(&r.name)) {
+            self.open_prompt(request);
         }
+        self.bump();
+    }
+
+    pub(crate) fn open_prompt(&mut self, request: ApprovalRequest) {
+        self.prompt = Some(self.prompt_state(request));
+        self.ws.keymap_mut().reset_pending();
         self.bump();
     }
 
@@ -3343,6 +3344,10 @@ impl EditorHost for Controller {
 
     fn typed(&mut self) {
         self.studio.last_input = Some(Instant::now());
+    }
+
+    fn hold_questions(&mut self, hold: bool) {
+        self.hold_live_questions(hold);
     }
 
     fn take_live_ask_request(&mut self) -> bool {

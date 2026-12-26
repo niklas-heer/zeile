@@ -226,7 +226,9 @@ Some things need another answer from you for each module:
 - run something in a terminal, change Git or a pull request, or switch the project
 - send a signal to an installed plugin
 
-The permission window for a live module waits until you stop typing, and is made so that typing on does not allow anything. **Deny** is selected first. Choose with `Tab` or the left and right arrow keys, wait half a second and press Enter. Any other key goes back to **Deny**.
+While you type, a question about a live module waits in the live bar. Choose **Review** there, or press `F6` to reach it. Without typing for three seconds, and with the Ask field closed, the permission window opens on its own. If you type on, the window goes away, your text goes where you were typing, and the question is back in the bar.
+
+**Deny** is selected first. Choose with `Tab` or the left and right arrow keys, wait half a second and press Enter. If you press Enter too early, your choice stays and the half second starts again. Typing never allows anything.
 
 If you deny this, the agent cannot send the same code again on its own. Ask the agent for it again if you change your mind, and Zeile shows the question once more.
 

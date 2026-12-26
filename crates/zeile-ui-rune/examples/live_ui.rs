@@ -4,7 +4,7 @@
 //! example `... -- card light --snap card.png --size 1280x800 --scale 2 --settle`. Scenes:
 //! `bar`, `idle`, `card`, `paused`, `ask`, `eval`, `grant`, `waiting`, `approve`, `keep`,
 //! `pulse`, `follow`, `edit`, `conflict`, `first`, `nobody`, `working`, `news`,
-//! `question`, `failed`, `start`.
+//! `question`, `failed`, `start`, `permission`.
 
 use std::path::PathBuf;
 
@@ -15,8 +15,8 @@ use zeile_protocol::{Action, Face, NodeKind, UiDocument, UiNode, UiToast};
 use zeile_ui_rune::{
     AgentFollowBanner, CapabilityAsk, CapabilityPrompt, ConflictBanner, LaunchSpec,
     LiveChangeState, LiveChangeView, LiveClientView, LiveEvalView, LiveGrantPrompt, LiveNews,
-    LivePulse, LivePulseTarget, LiveUi, SidebarPanel, SimpleHost, StartPage, SurfaceItem,
-    ThemePalette,
+    LivePermission, LivePulse, LivePulseTarget, LiveUi, SidebarPanel, SimpleHost, StartPage,
+    SurfaceItem, ThemePalette,
 };
 
 const SOURCE: &str = r#"//! Session bookkeeping for the focus timer.
@@ -286,6 +286,12 @@ fn stage(host: &mut SimpleHost, scene: &str) {
             }
         }
         "paused" => live.paused = true,
+        "permission" => {
+            live.changes[3].state = LiveChangeState::Waiting;
+            live.permission = Some(LivePermission {
+                client: "Claude Code".to_owned(),
+            });
+        }
         "start" => {
             live.clients.clear();
             live.changes.clear();
@@ -323,6 +329,7 @@ fn stage(host: &mut SimpleHost, scene: &str) {
                 detail: "Your yes holds until you remove it. It may then:".to_owned(),
                 yes: "Allow".to_owned(),
                 ready: true,
+                can_wait: true,
                 ..CapabilityAsk::default()
             }),
             ..CapabilityPrompt::default()
@@ -337,6 +344,7 @@ fn stage(host: &mut SimpleHost, scene: &str) {
                 yes: "Keep".to_owned(),
                 on_yes: true,
                 ready: true,
+                ..CapabilityAsk::default()
             }),
             ..CapabilityPrompt::default()
         })),

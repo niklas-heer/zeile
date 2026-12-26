@@ -110,6 +110,7 @@ impl Controller {
         };
         let ask = CapabilityAsk {
             title,
+            can_wait: true,
             detail: format!("{why}Your yes holds until you remove it. It may then:"),
             yes: "Allow".into(),
             ..CapabilityAsk::default()

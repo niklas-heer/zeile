@@ -8,8 +8,8 @@ use zeile_protocol::{Action, EditorLayout, NodeKind, SidebarSide, UiDocument, Ui
 use zeile_ui_rune::{
     AgentStudioView, CapabilityAsk, CapabilityPrompt, ConflictBanner, EditorHost, LaunchSpec,
     LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView, LiveGrantPrompt,
-    LiveLayoutRequest, LiveNews, LivePulse, LivePulseTarget, LiveUi, SidebarPanel, SimpleHost,
-    SurfaceItem, ThemePalette, UiCommand, UiState,
+    LiveLayoutRequest, LiveNews, LivePermission, LivePulse, LivePulseTarget, LiveUi, SidebarPanel,
+    SimpleHost, SurfaceItem, ThemePalette, UiCommand, UiState,
 };
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
@@ -1948,6 +1948,67 @@ fn the_buttons_stay_put_while_the_pointer_is_on_the_bar() {
         rt.pointer_move(5.0, 5.0);
         wait(&mut rt, 0.3);
         assert!(find(&rt, "live-bar-undo").is_none());
+    }
+}
+
+#[test]
+fn typing_puts_a_question_aside_and_reaches_the_document() {
+    let ask = CapabilityAsk {
+        ready: true,
+        can_wait: true,
+        ..CapabilityAsk::default()
+    };
+    let open = |rt: &mut Runtime<UiState>, ask: &CapabilityAsk| {
+        rt.state
+            .host_as_mut::<SimpleHost>()
+            .unwrap()
+            .set_capability_prompt(Some(permission(ask.clone())));
+        wait(rt, 0.3);
+        assert!(find(rt, "capability-title").is_some());
+    };
+    let mut rt = runtime(connected(1));
+    press(&mut rt, Key::Text("i".into()));
+    open(&mut rt, &ask);
+    type_text(&mut rt, "one more");
+    assert!(text(&rt).starts_with("one more"), "{}", text(&rt));
+    wait(&mut rt, 0.3);
+    assert!(find(&rt, "capability-title").is_none());
+    // The bar asks instead, and F6 gets there.
+    assert_eq!(el(&rt, "live-bar-review").role, "button");
+    tab_to(&mut rt, "live-bar-review");
+    press(&mut rt, Key::Enter);
+    assert_eq!(live_commands(&rt), [LiveCmd::PutAside, LiveCmd::Review]);
+    // Keys that could be an answer do not put it aside.
+    open(&mut rt, &ask);
+    for key in [Key::Tab, Key::Enter, Key::Escape, Key::Down] {
+        press(&mut rt, key);
+    }
+    assert_eq!(live_commands(&rt).len(), 2);
+    // Nor does anything where the person asked for the question.
+    open(&mut rt, &CapabilityAsk::default());
+    press(&mut rt, Key::Text("x".into()));
+    assert_eq!(live_commands(&rt).len(), 2);
+}
+
+#[test]
+fn a_question_in_the_bar_fits_every_width() {
+    for (w, h) in [(1440.0, 900.0), (900.0, 700.0), (420.0, 800.0)] {
+        let live = LiveUi {
+            permission: Some(LivePermission {
+                client: "Claude Code".into(),
+            }),
+            ..connected(2)
+        };
+        let rt = runtime_at(live, (w, h), |_| {});
+        let bar = el(&rt, "live-bar").rect;
+        let chip = el(&rt, "live-bar-review");
+        assert!(chip.rect[0] > bar[0] && chip.rect[0] + chip.rect[2] < bar[0] + bar[2]);
+        assert!(bar[0] >= 0.0 && bar[0] + bar[2] <= w);
+        assert!(
+            chip.label
+                .unwrap()
+                .starts_with("Claude Code needs your permission")
+        );
     }
 }
 

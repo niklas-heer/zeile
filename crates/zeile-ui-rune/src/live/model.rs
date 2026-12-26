@@ -17,6 +17,8 @@ pub struct LiveUi {
     pub paused: bool,
     /// Someone wants to connect. The UI waits for a pause in typing before it shows this.
     pub grant: Option<LiveGrantPrompt>,
+    /// What an agent made waits for a yes that is not on screen: the person is typing.
+    pub permission: Option<LivePermission>,
     /// The latest expression sent with [`LiveCmd::Eval`].
     pub eval: Option<LiveEvalView>,
     /// What to outline. Each id is outlined once, so entries may stay in the list.
@@ -125,6 +127,13 @@ pub struct LiveGrantPrompt {
     pub continues: Vec<String>,
 }
 
+/// Something that has to wait for the person's permission.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LivePermission {
+    /// Who made it. Empty when the person did.
+    pub client: String,
+}
+
 /// An expression evaluated from the Ask field.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LiveEvalView {
@@ -206,6 +215,11 @@ pub enum LiveCmd {
     /// Stop and hide every live module and style. Also `Ctrl+Alt+Escape`.
     Pause,
     Resume,
+    /// Show the question behind [`LiveUi::permission`] now.
+    Review,
+    /// The person types on: take the open question down, and keep it in
+    /// [`LiveUi::permission`] until the next pause.
+    PutAside,
     /// Keep one module, or all of them, by installing it the usual way. An empty name
     /// keeps the live look instead, by writing it to `config.mr`.
     Keep {

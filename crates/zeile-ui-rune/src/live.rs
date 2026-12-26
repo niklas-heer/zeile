@@ -25,7 +25,8 @@ pub(crate) use grant::SHIELD;
 pub(crate) use mark::{attributed, byline, mark, origin, panel_name};
 pub use model::{
     LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView, LiveGrantPrompt,
-    LiveLayoutRequest, LiveModuleLayout, LiveNews, LivePulse, LivePulseTarget, LiveUi,
+    LiveLayoutRequest, LiveModuleLayout, LiveNews, LivePermission, LivePulse, LivePulseTarget,
+    LiveUi,
 };
 
 pub use picture::{Painter, Picture, PictureLook};
@@ -74,6 +75,8 @@ pub(crate) struct LiveState {
     /// Until when a second press on End discards the changes.
     end_until: Option<f64>,
     still: bar::Still,
+    /// What the host knows about the Ask field being open.
+    asking: bool,
     /// Focus is in the bar, its card, or an agent's answer.
     focused: bool,
     pulses: pulse::Pulses,
@@ -161,6 +164,23 @@ fn is_ask_chord(ev: &KeyEvent, tx: &Tx) -> bool {
     space && ev.mods.ctrl && ev.mods.alt && !tx.key_modifier_state().alt_graph()
 }
 
+/// A key someone presses who has not noticed a question, or has no time for it.
+fn goes_on_typing(ev: &KeyEvent) -> bool {
+    let m = ev.mods;
+    // AltGr is Ctrl and Alt.
+    let types = matches!(ev.key, Key::Text(_)) && m.ctrl == m.alt;
+    (types || matches!(ev.key, Key::Backspace | Key::Delete)) && !m.cmd && !m.logo
+}
+
+/// Takes the question about an agent's change down. It stays in the bar, and what was typed
+/// goes where it was meant to.
+fn put_aside(s: &mut UiState) {
+    let prompt = s.host.capability_prompt();
+    if prompt.is_some_and(|p| p.ask.as_ref().is_some_and(|ask| ask.can_wait)) {
+        send(s, LiveCmd::PutAside);
+    }
+}
+
 /// Live keys, before anything else sees them. `Some(used)` ends the key's route.
 pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
     s.host.live()?;
@@ -174,6 +194,9 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> Option<bool
     s.live.typed_at = Some(tx.clock());
     s.live.still.let_go();
     s.host.typed();
+    if goes_on_typing(ev) && !tx.key_repeat() {
+        put_aside(s);
+    }
     // A click may just have ended pointing. This key is for the field already.
     ask::after_pointing(s, tx);
     // Approval and quit prompts own the keyboard.
@@ -245,6 +268,9 @@ pub(crate) fn on_ime(s: &mut UiState, ev: &Ime, tx: &mut Tx) -> Option<bool> {
     s.live.typed_at = Some(tx.clock());
     s.live.still.let_go();
     s.host.typed();
+    if matches!(ev, Ime::Commit(typed) | Ime::Preedit(typed, ..) if !typed.is_empty()) {
+        put_aside(s);
+    }
     ask::on_ime(s, ev, tx)
 }
 
@@ -265,6 +291,10 @@ pub(crate) fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed |= ask::poll(s, now, tx);
+    if s.live.ask.open != s.live.asking {
+        s.live.asking = s.live.ask.open;
+        s.host.hold_questions(s.live.asking);
+    }
     changed |= place::poll(s, now, tx);
     changed |= pulse::poll(s, now, tx);
     changed |= layout::poll(s, now, tx);

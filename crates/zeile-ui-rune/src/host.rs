@@ -45,6 +45,8 @@ pub trait EditorHost: std::any::Any {
     /// The person pressed a key, wherever it goes. What an agent wants to ask them waits for
     /// a pause.
     fn typed(&mut self) {}
+    /// Whether the person writes a wish, which a question of an agent would cover.
+    fn hold_questions(&mut self, _hold: bool) {}
     /// Consume a request to open the Ask field, from the palette or a key binding.
     fn take_live_ask_request(&mut self) -> bool {
         false
@@ -1143,6 +1145,9 @@ pub struct CapabilityAsk {
     pub on_yes: bool,
     /// It has been on screen undisturbed for long enough to take an answer.
     pub ready: bool,
+    /// Typing puts it aside instead of being swallowed. See
+    /// [`LiveCmd::PutAside`](crate::LiveCmd::PutAside).
+    pub can_wait: bool,
 }
 
 /// Unsaved buffers block closing the window until the user decides.

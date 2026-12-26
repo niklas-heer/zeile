@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use zeile_core::{BufferId, Severity};
 use zeile_plugin_host::playground::MAX_PLAYGROUND_EXPRESSION_BYTES;
-use zeile_plugin_host::{LiveRollback, LiveUndo};
+use zeile_plugin_host::{ApprovalRequest, LiveRollback, LiveUndo};
 use zeile_protocol::live::{
     LiveAnswer, LiveDiagnostic, LiveError, LiveErrorCode, LiveHealth, LiveModule, LiveOutcome,
     LivePlace, LiveReply, LiveRequest, LiveStatus, live_plugin_name,
@@ -44,7 +44,7 @@ use zeile_protocol::{PanelLayout, PluginView, REPLACEABLE_SURFACES, SidebarSide}
 use zeile_services::live::{LiveConn, LiveEvent, LiveServer};
 use zeile_ui_rune::{
     LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView, LiveLayoutRequest,
-    LiveModuleLayout, LiveNews, LivePulse, LivePulseTarget, LiveUi,
+    LiveModuleLayout, LiveNews, LivePermission, LivePulse, LivePulseTarget, LiveUi,
 };
 
 use self::style::Before;
@@ -64,8 +64,9 @@ const YOU: &str = "You";
 const CALL_BUDGET: Duration = Duration::from_millis(2);
 /// How long an answer waits to learn where its module was painted.
 const LAYOUT_WAIT: Duration = Duration::from_millis(450);
-/// A prompt that a live change raises waits for this pause in typing.
-const PROMPT_QUIET: Duration = Duration::from_millis(800);
+/// A prompt that a live change raises waits for this pause in typing. Until then the bar says
+/// that there is a question.
+const PROMPT_QUIET: Duration = Duration::from_secs(3);
 /// Changes listed in the timeline.
 const MAX_CHANGES: usize = 200;
 /// Outlines kept for the window to draw.
@@ -139,6 +140,8 @@ pub(crate) struct LiveState {
     dirty: bool,
     paused: bool,
     pub(crate) ask_requested: bool,
+    /// The person writes in the Ask field, which a prompt would close.
+    questions_held: bool,
     sessions: session::Sessions,
     pub(crate) work: work::Work,
     /// Approved changes that wait for the end of a pause.
@@ -1481,6 +1484,8 @@ impl Controller {
             LiveCmd::Undo { to } => self.undo_live_changes(to),
             LiveCmd::Pause => self.pause_live(),
             LiveCmd::Resume => self.resume_live(),
+            LiveCmd::Review => self.review_permission(),
+            LiveCmd::PutAside => self.put_prompt_aside(),
             LiveCmd::Keep { module } => self.keep_live(module.as_deref()),
             LiveCmd::End { session } => {
                 self.drop_news();
@@ -1535,9 +1540,55 @@ impl Controller {
 
     /// Whether the person has stopped typing long enough to be asked something.
     fn typing_paused(&self) -> bool {
-        self.studio
-            .last_input
-            .is_none_or(|at| at.elapsed() >= PROMPT_QUIET)
+        let last = self.studio.last_input;
+        !self.live.questions_held && last.is_none_or(|at| at.elapsed() >= PROMPT_QUIET)
+    }
+
+    /// The Ask field opened or closed.
+    pub(crate) fn hold_live_questions(&mut self, hold: bool) {
+        self.live.questions_held = hold;
+        // Whoever just closed it gets the same pause as after a key.
+        self.studio.last_input = Some(Instant::now());
+    }
+
+    /// The question of an agent that waits for a pause in typing.
+    fn waiting_permission(&self) -> Option<LivePermission> {
+        if self.prompt.is_some() || !self.live_prompt_waits() || self.live_denied_lately() {
+            return None;
+        }
+        let request = self.next_live_request()?;
+        let live = self.plugins.plugin(&request.name)?.live()?;
+        let client = if self.head_is_yours(&request.name) {
+            String::new()
+        } else {
+            self.live.sessions.client(&live.session)
+        };
+        Some(LivePermission { client })
+    }
+
+    /// What the next prompt about a live change asks for.
+    fn next_live_request(&self) -> Option<ApprovalRequest> {
+        let mut waiting = self.plugins.pending_approvals().into_iter();
+        waiting.find(|r| self.is_live(&r.name) && !self.live.work.approving(&r.name))
+    }
+
+    /// The person wants to see the question now.
+    fn review_permission(&mut self) {
+        if self.waiting_permission().is_some()
+            && let Some(request) = self.next_live_request()
+        {
+            self.open_prompt(request);
+        }
+    }
+
+    /// The person typed on, so the question goes back to waiting.
+    fn put_prompt_aside(&mut self) {
+        let asks = self.prompt.as_ref().and_then(|p| p.ui.ask.as_ref());
+        if asks.is_some_and(|ask| ask.can_wait) {
+            self.prompt = None;
+            self.studio.last_input = Some(Instant::now());
+            self.bump();
+        }
     }
 
     fn live_prompt_waits(&self) -> bool {
@@ -1782,7 +1833,11 @@ impl Controller {
     // ----- what the window shows -------------------------------------------------------
 
     fn publish_live(&mut self) {
-        if !std::mem::take(&mut self.live.dirty) {
+        let Some(ui) = &self.live.ui else {
+            return;
+        };
+        let permission = self.waiting_permission();
+        if !std::mem::take(&mut self.live.dirty) && ui.permission == permission {
             return;
         }
         let live = &self.live;
@@ -1826,6 +1881,7 @@ impl Controller {
                 .collect(),
             paused: live.paused,
             grant: self.live_grant_prompt(),
+            permission,
             eval: old.eval.clone(),
             pulses: live.pulses.clone(),
             layout_request: old.layout_request.clone(),

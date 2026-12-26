@@ -229,7 +229,29 @@ fn bar(s: &UiState, t: &Theme, cx: &Cx<UiState>, live: &LiveUi, width: f32) -> E
     .child(status(t, live, &fit, held.map(|h| h.status_w)))
     .children(stop_button(t, live, &fit));
     if let Some(waiting) = grant::waiting(s) {
-        pill = pill.child(notice(t, &waiting.client, &fit));
+        let name = plain(&waiting.client, 24);
+        let says = format!("“{name}” wants to connect");
+        let shown = match fit.chips {
+            0 => "Connect?",
+            1 => "Someone wants to connect",
+            _ => &says,
+        };
+        pill = pill.child(notice(t, &says, shown, &fit, |s| {
+            s.live.grant.review = true;
+        }));
+    } else if let Some(waiting) = &live.permission {
+        let says = match plain(&waiting.client, 24) {
+            name if name.is_empty() => "Your change needs your permission".to_owned(),
+            name => format!("{name} needs your permission"),
+        };
+        let shown = match fit.chips {
+            0 => "",
+            1 => "Needs your permission",
+            _ => &says,
+        };
+        pill = pill.child(notice(t, &says, shown, &fit, |s| {
+            send(s, LiveCmd::Review);
+        }));
     } else if !live.changes.is_empty() && (fit.chips > 0 || s.live.end_until.is_none()) {
         // A narrow bar gives this room to the question End asks.
         pill = pill.child(changes(t, live, s.live.card, &fit));
@@ -477,27 +499,28 @@ fn status(t: &Theme, live: &LiveUi, fit: &Fit, held: Option<f32>) -> El {
         }))
 }
 
-/// Someone waits to be let in; the prompt itself waits until typing stops.
-fn notice(t: &Theme, client: &str, fit: &Fit) -> El {
-    let name = plain(client, 24);
-    let words = if fit.words {
-        format!("“{name}” wants to connect")
-    } else {
-        "Connect?".to_owned()
+/// Someone waits for an answer; the prompt itself waits until typing stops.
+fn notice(
+    t: &Theme,
+    says: &str,
+    shown: &str,
+    fit: &Fit,
+    review: impl Fn(&mut UiState) + 'static,
+) -> El {
+    let word = |s: &str, color| {
+        text(s.to_owned())
+            .font(TextStyle::new(11.0, 600.0))
+            .color(color)
+            .nowrap()
     };
     chip_shell(t, "live-bar-review".to_owned(), t.warning, false)
-        .label(format!("{name} wants to connect. Review"))
-        .help(format!("“{name}” wants to connect"))
-        .on_press(|s: &mut UiState| s.live.grant.review = true)
+        .shrink_by(0.0)
+        .label(format!("{says}. Review"))
+        .help(says.to_owned())
+        .on_press(review)
         .child(icons::glyph("bell", 11.0, t.warning))
-        .child(
-            text(words)
-                .font(TextStyle::new(11.0, 600.0))
-                .color(t.text)
-                .max_w(220.0)
-                .min_w(0.0)
-                .truncate(),
-        )
+        .children((!shown.is_empty()).then(|| word(shown, t.text).max_w(270.0).truncate()))
+        .children((fit.words || shown.is_empty()).then(|| word("Review", t.warning)))
 }
 
 /// The latest changes as chips, newest last, next to the buttons that act on it.

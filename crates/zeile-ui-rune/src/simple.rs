@@ -134,10 +134,15 @@ impl SimpleHost {
             LiveCmd::Grant { .. } | LiveCmd::Deny { .. } => live.grant = None,
             LiveCmd::Stop { session } => live.clients.retain(|c| c.session != *session),
             LiveCmd::DismissNews { .. } => live.news = None,
+            LiveCmd::PutAside => {
+                self.capability = None;
+                live.permission = Some(crate::live::LivePermission::default());
+            }
             LiveCmd::Ask(_)
             | LiveCmd::Answer { .. }
             | LiveCmd::Eval(_)
             | LiveCmd::FindAgents
+            | LiveCmd::Review
             | LiveCmd::Edit { .. } => {}
         }
     }
