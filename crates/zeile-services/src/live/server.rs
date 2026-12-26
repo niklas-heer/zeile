@@ -77,8 +77,9 @@ enum Stage {
 
 struct Conn {
     stage: Stage,
-    /// Only used to hang up.
-    stream: UnixStream,
+    /// Only used to hang up. `None` once the reader stopped: macOS keeps a client that is
+    /// writing waiting until the last handle is closed.
+    stream: Option<UnixStream>,
     outgoing: Option<SyncSender<Outgoing>>,
     /// Requests the app has not answered.
     open: HashSet<u64>,
@@ -98,7 +99,9 @@ impl Conn {
     }
 
     fn hang_up(&self) {
-        let _ = self.stream.shutdown(Shutdown::Both);
+        if let Some(stream) = &self.stream {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
     }
 }
 
@@ -181,6 +184,7 @@ impl Shared {
             };
             // The writer sends what is queued and ends.
             conn.outgoing = None;
+            conn.stream = None;
             if conn.stage == Stage::Fresh {
                 conns.remove(&id);
                 return;
@@ -493,7 +497,7 @@ fn admit(shared: &Arc<Shared>, id: LiveConn, stream: UnixStream) {
             id,
             Conn {
                 stage: Stage::Fresh,
-                stream,
+                stream: Some(stream),
                 outgoing: Some(outgoing),
                 open: HashSet::new(),
                 seen: false,
