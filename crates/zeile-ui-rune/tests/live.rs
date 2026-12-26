@@ -2057,7 +2057,7 @@ fn a_card_whose_change_waits_offers_the_question() {
         news: Some(LiveNews {
             needs: Some(wants.into()),
             asks: true,
-            ..news("Should I keep waiting for your allow?")
+            ..news("Should it ring?")
         }),
         ..connected(1)
     });
@@ -2068,9 +2068,20 @@ fn a_card_whose_change_waits_offers_the_question() {
     assert!(find(&rt, "live-news-ask").is_none());
     click(&mut rt, "live-news-review");
     assert_eq!(live_commands(&rt), [LiveCmd::Review]);
-    change_live(&mut rt, |l| l.news.as_mut().unwrap().needs = None);
+    // The answer to it comes before what the agent asks, which can still be answered.
+    change_live(&mut rt, |l| {
+        let news = l.news.as_mut().unwrap();
+        news.needs = None;
+        news.answered = Some("The timer panel may change your text now.".into());
+    });
     wait(&mut rt, 0.2);
-    assert!(find(&rt, "live-news-ask").is_some());
+    let shown = el(&rt, "live-news-text").text.unwrap();
+    assert_eq!(
+        shown,
+        "The timer panel may change your text now. Should it ring?"
+    );
+    assert_eq!(el(&rt, "live-news").label.unwrap(), "Claude asks");
+    assert_eq!(el(&rt, "live-news-ask").label.unwrap(), "Answer");
 }
 
 #[test]

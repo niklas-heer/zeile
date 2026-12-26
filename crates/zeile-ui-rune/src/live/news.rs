@@ -90,7 +90,11 @@ pub(super) fn card(s: &UiState, t: &Theme, cx: &Cx<UiState>, layout: &EditorLayo
         LiveNews { asks: true, .. } => format!("{client} asks"),
         _ => format!("{client} is done"),
     };
-    let said = plain(news.needs.as_ref().unwrap_or(&news.text), 320);
+    let said = match (&news.needs, &news.answered) {
+        (Some(needs), _) => plain(needs, 320),
+        (None, Some(answered)) => plain(&format!("{answered} {}", news.text), 400),
+        (None, None) => plain(&news.text, 320),
+    };
     // Only what has a place in the window can be shown.
     let slots = crate::dock::slots(s, layout);
     let there = news.modules.iter().find(|plugin| {

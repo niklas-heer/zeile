@@ -1078,8 +1078,8 @@ exit "$(cat end-$n)"
             t.c.close_agent_studio();
             t.c.studio.last_input = Some(std::time::Instant::now());
             t.call(&mut agent, put(&commits, Some(1))).unwrap();
-            let stale = "Should I keep waiting for your allow?";
-            t.c.show_live_news(&id, 0, news(stale, true));
+            let question = "Which side should it be on?";
+            t.c.show_live_news(&id, 0, news(question, true));
             t.c.poll(0.0);
             let card = |t: &Turns| t.c.live_ui().unwrap().news.clone().unwrap();
             let needs = card(&t).needs;
@@ -1102,9 +1102,11 @@ exit "$(cat end-$n)"
             answer(&mut t);
             let now = card(&t);
             assert_eq!(
-                (now.text.as_str(), now.asks, now.needs),
-                (result, false, None)
+                (now.answered.as_deref(), now.text.as_str()),
+                (Some(result), question),
+                "the question still wants its answer"
             );
+            assert!(now.asks && now.needs.is_none());
 
             // Without a call since the answer, an agent does not know it.
             t.c.live_command(LiveCmd::DismissNews { id: now.id });

@@ -83,6 +83,8 @@ pub struct LiveNews {
     pub wish: String,
     /// `text` asks the person something.
     pub asks: bool,
+    /// What came of a permission it needed, to be read before the question in `text`.
+    pub answered: Option<String>,
     /// Something it made waits for this permission, in one sentence. Until there is an
     /// answer, that matters more than `text`.
     pub needs: Option<String>,

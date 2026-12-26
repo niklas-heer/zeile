@@ -484,7 +484,7 @@ impl Controller {
         if let Some(answered) = self.live.answered.take()
             && session.as_ref() == Some(&answered.session)
         {
-            answered.replace(&mut view);
+            answered.tell(&mut view);
         }
         view.id = self.live.id();
         thread.clone_into(&mut view.thread);

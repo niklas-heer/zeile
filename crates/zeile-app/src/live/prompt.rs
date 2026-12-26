@@ -92,15 +92,19 @@ pub(crate) struct Answered {
 }
 
 impl Answered {
-    /// Takes the place of what the agent said before it could know.
-    pub(super) fn replace(self, news: &mut LiveNews) {
+    /// Takes the place of what the agent said before it could know. A question it asked
+    /// still wants its answer.
+    pub(super) fn tell(self, news: &mut LiveNews) {
         if news.failed || news.stopped {
+            return;
+        }
+        news.needs = None;
+        if news.asks {
+            news.answered = Some(self.text);
             return;
         }
         news.text = self.text;
         news.failed = self.failed;
-        news.asks = false;
-        news.needs = None;
     }
 }
 
@@ -131,7 +135,7 @@ impl Controller {
         if let Some(news) = &mut self.live.news
             && self.live.sessions.thread(&answered.session) == Some(&news.view.thread)
         {
-            answered.replace(&mut news.view);
+            answered.tell(&mut news.view);
             news.since = Instant::now();
             news.met = None;
             self.live.changed();
@@ -161,7 +165,7 @@ impl Controller {
         let Some(news) = self.live.news.as_mut().filter(|n| n.view.needs != needs) else {
             return;
         };
-        if needs.is_some() {
+        if needs.is_some() || news.view.asks {
             news.view.needs = needs;
         } else {
             // The change is gone, and what its agent said about it is old.
