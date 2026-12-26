@@ -851,6 +851,8 @@ fn an_agent_learns_why_there_is_no_session() {
     editor.quit();
     let (text, failed) = agent.tool("zeile_status", json!({}));
     assert!(failed && text.contains("closed the connection"), "{text}");
+    // A session that ended leaves its modules, and only the next one can tell.
+    assert!(text.contains("may still be there"), "{text}");
     let (text, failed) = agent.tool("zeile_status", json!({}));
     assert!(failed && text.contains("Start Zeile first"), "{text}");
 }

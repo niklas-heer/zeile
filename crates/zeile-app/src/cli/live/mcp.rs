@@ -256,9 +256,9 @@ impl Editor {
             Err(LiveClientError::Closed) => {
                 self.link = Link::None;
                 Err(
-                    "Zeile closed the connection: the person quit it or ended the session. \
-                     Its live modules are gone. Ask before you call another tool, which would \
-                     ask to connect again."
+                    "Zeile closed the connection: the person quit it or ended the session. Its live \
+                     modules may still be there. Ask before you call another tool, which \
+                     would have to connect again. zeile_status then shows what is left."
                         .into(),
                 )
             }
