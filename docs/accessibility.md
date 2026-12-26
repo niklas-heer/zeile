@@ -31,7 +31,7 @@ Letters, digits and editor keys such as `j`, `dd` or `i` stay with the focused c
 never move the caret or change the buffer. Ctrl and Super chords still run the editor's global
 commands, such as the command palette.
 
-A focused text field keeps all typing. Escape or F6 leaves it.
+A focused text field keeps all typing. Escape or F6 leaves it. In the Ask field, Tab lists the agents that can get your request. The arrow keys choose one, and Enter takes it.
 
 ## Resizing the sidebar
 

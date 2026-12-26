@@ -88,7 +88,7 @@ The approval button handles requests an ACP agent sends to Zeile. Each CLI also 
 
 An agent can change Zeile while you keep working: add a panel, a status item or a command, or restyle the window. Press `Ctrl+Alt+Space` (`Cmd+I` on a Mac), type what you want in one line, such as “Show the longest functions of this file”, and press Enter. The agent works in the background. **Stop** in the bar ends its work, and a message says what is new when it is done.
 
-The first request starts a new thread with your default provider and lets that thread change the window. Later requests go to the same thread. If its agent is busy, Pi gets the request during its turn. Other agents get it after their turn.
+The first request starts a new thread with your default provider and lets that thread change the window. Later requests go to the same thread until you [choose another agent](live.md#ask-field). If its agent is busy, Pi gets the request during its turn. Other agents get it after their turn.
 
 To allow it for a thread in Agent Studio, click **Live off** below the message field, or press `Alt+E` (`Option+Cmd+E` on a Mac) to step through the choices.
 
