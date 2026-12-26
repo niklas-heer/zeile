@@ -104,6 +104,8 @@ pub struct LiveOrigin {
     pub place: LivePlace,
     /// One line about the running generation, for the timeline.
     pub note: String,
+    /// The change to the running generation began at `init` and not at the state before.
+    pub from_init: bool,
     health: LiveHealth,
     /// Externs the person approved for this module, for as long as it exists.
     granted: BTreeSet<String>,
@@ -180,6 +182,7 @@ impl LiveOrigin {
             scope,
             place,
             note: String::new(),
+            from_init: true,
             health: LiveHealth::Running,
             granted: BTreeSet::new(),
             history: VecDeque::new(),
@@ -914,6 +917,7 @@ impl PluginSupervisor {
                 // does it clear the failures, or a client could put off the rollback forever.
                 if !same {
                     live.failures.clear();
+                    live.from_init = resets;
                     live.place = place;
                     let (number, change, waiting_note, writer) = match waiting {
                         Some(w) => (w.generation, w.change, w.note, w.writer),

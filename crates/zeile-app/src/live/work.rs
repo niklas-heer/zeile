@@ -693,6 +693,7 @@ impl Controller {
         };
         let before = self.plugins.live_source(&name).map(|(n, _)| n);
         let was = before.map(|_| self.place_of(&name));
+        let old = self.plugins.plugin(&name).map(|p| p.version());
         match self.plugins.commit_live(prepared, place, note.clone()) {
             Ok(LiveCommit::Done(mut module)) => {
                 let change = Committed {
@@ -705,6 +706,9 @@ impl Controller {
                 module.timing.swap_us =
                     u64::try_from((run.ui_time + begun.elapsed()).as_micros()).unwrap_or(u64::MAX);
                 let waits = matches!(module.health, LiveHealth::NeedsApproval { .. });
+                if let Some(old) = old {
+                    self.carry_timers(&name, old);
+                }
                 self.live_committed(&name, module, change, &run.seen);
                 if let Task::Edit(edit) = &run.task {
                     self.live_edit_done(&name, edit, waits);

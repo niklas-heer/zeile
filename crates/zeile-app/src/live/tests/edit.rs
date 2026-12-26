@@ -36,7 +36,7 @@ impl Window {
     }
 
     /// Edits the text as typing does.
-    fn retype(&mut self, id: BufferId, old: &str, new: &str) {
+    pub(super) fn retype(&mut self, id: BufferId, old: &str, new: &str) {
         self.retype_quietly(id, old, new);
         self.frame();
     }
@@ -49,7 +49,7 @@ impl Window {
         self.c.ws.apply_transaction(id, &change).unwrap();
     }
 
-    fn line(&mut self, line: &str) {
+    pub(super) fn line(&mut self, line: &str) {
         self.key(KeyInput::new(LogicalKey::Escape));
         for c in line.chars() {
             self.key(KeyInput::char(c));
@@ -58,7 +58,7 @@ impl Window {
         self.frame();
     }
 
-    fn save(&mut self, id: BufferId) {
+    pub(super) fn save(&mut self, id: BufferId) {
         self.line(":w");
         self.until("the save", |w| !w.unsaved(id));
     }
@@ -84,10 +84,8 @@ impl Window {
         status.unwrap_or_default()
     }
 
-    fn source(&mut self, client: &mut LiveClient) -> String {
-        let source = LiveRequest::Source {
-            name: "tally".into(),
-        };
+    pub(super) fn source(&mut self, client: &mut LiveClient, name: &str) -> String {
+        let source = LiveRequest::Source { name: name.into() };
         match self.call(client, source).unwrap() {
             LiveAnswer::Text { text } => text,
             other => panic!("{other:?}"),
@@ -165,7 +163,7 @@ fn the_person_saves_their_own_version_and_the_agent_builds_on_it() {
         assert_eq!(w.refused(&mut agent, request).code, LiveErrorCode::Denied);
     }
     assert_eq!(w.shown(), "Next");
-    let source = w.source(&mut agent);
+    let source = w.source(&mut agent, "tally");
     assert!(source.contains("\"Next\""), "it gets the person's text");
 
     // The tab goes along with what it makes of it, and nothing moves under the caret.
@@ -233,7 +231,7 @@ fn nothing_replaces_unsaved_text_but_the_person() {
     let (mine, theirs) = (tally("Mine", 1), tally("Theirs", 1));
     let both = |w: &mut Window, agent: &mut LiveClient| {
         let base = w.status(agent).modules[0].generation;
-        w.source(agent);
+        w.source(agent, "tally");
         w.module(agent, change("tally", &tally("Theirs", 1), base));
         w.frame();
     };
@@ -620,7 +618,7 @@ fn an_agent_cannot_take_the_persons_version_away_behind_a_question() {
         "editor.terminal_snapshot_json",
         "let _ = editor.terminal_snapshot_json()",
     );
-    w.source(&mut agent);
+    w.source(&mut agent, "tally");
     w.module(&mut agent, change("tally", &reads, base));
     let remove = LiveRequest::Remove {
         name: "tally".into(),
@@ -693,7 +691,7 @@ fn an_agent_has_to_read_what_the_person_wrote() {
         assert!(e.message.contains("the person wrote"), "{}", e.message);
     }
     assert_eq!(w.shown(), "Mine");
-    w.source(&mut agent);
+    w.source(&mut agent, "tally");
     w.module(&mut agent, change("tally", &old, 2));
     // A version it has read stays read when it comes back, and one it has not does not.
     w.press(LiveCmd::Undo { to: None });
@@ -732,7 +730,7 @@ fn a_question_about_a_live_tab_goes_when_it_becomes_a_file() {
             tab
         };
         w.retype(tab, "    ]))", "    ])) // Mine.");
-        let source = w.source(&mut agent);
+        let source = w.source(&mut agent, "tally");
         let base = w.status(&mut agent).modules[0].generation;
         let newer = source.replace("import editor\n", "import editor\n// Theirs.\n");
         w.module(&mut agent, change("tally", &newer, base));
@@ -777,7 +775,9 @@ fn quitting_asks_for_code_that_only_this_window_has() {
     assert!(!w.c.on_close_request() && asked(&mut w));
 
     // What the agent made of it since is not the person's any more.
-    let theirs = w.source(&mut agent).replace("\"Mine\"", "\"Theirs\"");
+    let theirs = w
+        .source(&mut agent, "tally")
+        .replace("\"Mine\"", "\"Theirs\"");
     w.module(&mut agent, change("tally", &theirs, 2));
     assert!(w.c.on_close_request());
     w.press(LiveCmd::Undo { to: None });

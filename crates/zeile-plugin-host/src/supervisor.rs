@@ -81,6 +81,10 @@ impl PluginVersion {
     pub const fn is_of_same_plugin(self, other: Self) -> bool {
         self.instance == other.instance
     }
+
+    pub const fn generation(self) -> u64 {
+        self.generation
+    }
 }
 
 /// One plugin and everything the host keeps for it.

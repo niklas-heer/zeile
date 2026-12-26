@@ -88,7 +88,7 @@ test "it counts, stops and goes on from there" {
 
 Put it with the place `right`. The word `sidebar` in the source is the shape, a narrow panel; `canvas` is a full page. `title` is the heading above the panel, so do not repeat it inside.
 
-`timer(id, delay_ms, count)` sends `WorkDone(id, tick)` up to `count` times. The tick starts at 1 again with every start, so count in your own state as above. Only a press can start a timer. It runs on while the person edits. It ends without a word when another version takes over, be it a new one or an undo, so keep the start button in reach.
+`timer(id, delay_ms, count)` sends `WorkDone(id, tick)` up to `count` times. The tick starts at 1 again with every start, so count in your own state as above. Only a press can start a timer. It runs on while the person edits and when you put the next version, so keep its `id` and what `update` does with the tick. It ends if you put with `reset`, or if the new version never calls `request_work`. An undo brings back the state and the timers of that version.
 
 Tests run on every put, and a failing test refuses the change. All `mock` lines come first in a test, before any `let` or `assert`. Mock every function of the editor that the test reaches.
 

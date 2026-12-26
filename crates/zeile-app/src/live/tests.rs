@@ -1641,6 +1641,62 @@ fn a_kept_module_goes_on_where_it_was() {
 }
 
 #[test]
+fn timers_go_on_in_the_next_version_and_come_back_with_an_undo() {
+    let mut w = Window::open("live-timers");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.module(&mut agent, put("clock", CLOCK, None, LivePlace::Right));
+    let ticks = |w: &Window| w.state("live_clock").parse::<u32>().unwrap();
+    let goes_on = |w: &mut Window, what: &str| {
+        let now = ticks(w);
+        w.until(what, |w| ticks(w) > now);
+    };
+    w.click("live_clock", "go");
+    goes_on(&mut w, "a tick");
+
+    // The next version of the agent, and one of the person.
+    let next = CLOCK.replace("\"Go\"", "\"Start\"");
+    w.module(&mut agent, change("clock", &next, 1));
+    let first = ticks(&w);
+    goes_on(&mut w, "a tick after a put");
+    w.line(":live edit clock");
+    let tab = w.c.ws.active_buffer_id();
+    w.retype(tab, "\"Start\"", "\"Begin\"");
+    w.save(tab);
+    goes_on(&mut w, "a tick after an edit");
+
+    // One that cannot have started it does not hear from it.
+    let source = w.source(&mut agent, "clock");
+    let deaf = source.replace(" uses [editor.request_work]", "").replace(
+        "            let _ = editor.request_work(editor.timer(\"clock\", 100, 3000))\n",
+        "",
+    );
+    w.module(&mut agent, change("clock", &deaf, 3));
+    let now = ticks(&w);
+    let quiet = Instant::now();
+    w.until("nothing", |_| quiet.elapsed() > Duration::from_millis(300));
+    assert_eq!(ticks(&w), now);
+
+    // Undo brings the state back, and what ran then goes on from there.
+    w.press(LiveCmd::Undo { to: None });
+    goes_on(&mut w, "a tick after an undo");
+    w.press(LiveCmd::Undo { to: None });
+    w.press(LiveCmd::Undo { to: None });
+    assert!(ticks(&w) <= first + 1, "from where it was then");
+    goes_on(&mut w, "a tick of the first version");
+
+    // From `init` nothing runs.
+    let base = w.status(&mut agent).modules[0].generation;
+    let mut again = change("clock", &next, base);
+    if let LiveRequest::Put { reset, .. } = &mut again {
+        *reset = true;
+    }
+    w.module(&mut agent, again);
+    let quiet = Instant::now();
+    w.until("nothing", |_| quiet.elapsed() > Duration::from_millis(300));
+    assert_eq!(ticks(&w), 0);
+}
+
+#[test]
 fn keep_finishes_after_the_agent_took_the_module_away() {
     let mut w = Window::open("live-keep-gone");
     let mut agent = w.granted("Agent", LiveScope::Interface);

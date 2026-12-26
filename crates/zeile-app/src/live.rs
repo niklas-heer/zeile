@@ -1133,6 +1133,7 @@ impl Controller {
     fn live_module_gone(&mut self, name: &str) {
         self.forget_activity(name);
         self.live.storage.remove(name);
+        self.extensions.earlier_timers.remove(name);
         self.live.placed.retain(|n| n != name);
         if self.live.paused_panel.as_deref() == Some(name) {
             self.live.paused_panel = None;
@@ -1215,7 +1216,10 @@ impl Controller {
             };
             self.toast("warning", format!("{what} {}", bare(&name)), detail);
             self.forget_activity(&name);
-            if restored.is_some() {
+            if let Some(from) = restored {
+                if from != generation {
+                    self.restore_timers(&name, from);
+                }
                 self.refresh_plugin_now(&name);
                 self.live.pulse(LivePulseTarget::Module(name), client);
             }
@@ -1288,6 +1292,9 @@ impl Controller {
                 generation, from, ..
             } => {
                 self.live_undone(&name);
+                if from != generation {
+                    self.restore_timers(&name, from);
+                }
                 // The version that came back runs under a new number.
                 for change in self.live.changes.iter_mut().filter(|c| c.module == name) {
                     if change.generation == from {
