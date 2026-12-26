@@ -64,7 +64,7 @@ use crate::playground::{
 };
 use crate::prepare::{
     Approval, Basis, Compiled, JobKind, JobSource, LiveTarget, PrepareError, PrepareJob, Prepared,
-    Ready, Start, compiled_shared_modules, live_asks, live_refusal, reported_state, root_source,
+    Ready, Start, compiled_shared_modules, live_asks, reported_state, root_source,
 };
 use crate::runner::{ExecutionSession, PluginLimits, run_export};
 use crate::supervisor::{
@@ -312,6 +312,13 @@ impl LoadedPlugin {
         let live = self.live().filter(|live| live.history_cut)?;
         let oldest = live.history.front();
         Some(oldest.map_or(self.generation, |g| g.number))
+    }
+
+    /// Whether version `generation` of a live module runs or ran, and undo can still reach it.
+    pub fn has_run(&self, generation: u64) -> bool {
+        let runs = self.module.is_some() && self.generation == generation;
+        let mut earlier = self.live().into_iter().flat_map(|live| &live.history);
+        runs || earlier.any(|g| g.number == generation)
     }
 
     /// How a live module is doing.
@@ -1024,6 +1031,8 @@ impl PluginSupervisor {
         let compiled = ready.compiled;
 
         match started.filter(|_| may_run) {
+            // The person allowed this before its session lost something. It asks again.
+            None if target.approved => {}
             None => {
                 let live = plugin.live_mut().ok_or_else(vanished)?;
                 let generation = live.next_generation();
@@ -1227,10 +1236,12 @@ impl PluginSupervisor {
         }
         let live = plugin.live().ok_or_else(gone)?;
         if let Some(previous) = live.history.back() {
-            // The scope may be narrower than when that generation ran.
+            // The scope may be narrower than when that generation ran. When the running one
+            // waits for the person anyway, the one before asks them in its place.
             let caps = &previous.compiled.capabilities;
             let asks = live_asks(live.scope, &live.granted, caps);
-            if live_refusal(live.scope, caps).is_some() || !asks.externs.is_empty() {
+            let may_ask = session.is_none() && plugin.is_held();
+            if !may_ask && !asks.externs.is_empty() {
                 return Err(error(
                     LiveErrorCode::Denied,
                     format!(

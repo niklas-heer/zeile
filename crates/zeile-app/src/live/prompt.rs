@@ -119,7 +119,11 @@ impl Controller {
         let thing = thing(&request.name, &live.place);
         let text = if yes {
             format!("The {thing} may {} now.", wishes(request))
-        } else if plugin.is_runnable() || self.plugins.kept_behind(&request.name).is_some() {
+        } else if plugin.is_held() && !plugin.has_pending_reload() && live.undo_depth() > 0 {
+            format!("You did not allow this, so the {thing} goes back to the version before.")
+        } else if plugin.module.is_some() && plugin.has_pending_reload()
+            || self.plugins.kept_behind(&request.name).is_some()
+        {
             format!("You did not allow this change. The {thing} stays as it was.")
         } else {
             format!("You did not allow the {thing}, so it is not there.")

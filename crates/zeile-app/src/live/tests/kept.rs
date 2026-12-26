@@ -50,7 +50,7 @@ impl Window {
         told.collect()
     }
 
-    fn undo(&mut self) {
+    pub(super) fn undo(&mut self) {
         self.press(LiveCmd::Undo { to: None });
     }
 }
@@ -785,7 +785,7 @@ fn undo_does_not_bring_back_what_the_session_may_no_longer_do() {
 }
 
 /// Module `mark` stopped, and only the person's yes to editing starts it again.
-fn asks_to_edit(w: &mut Window) {
+pub(super) fn asks_to_edit(w: &mut Window) {
     let module = w.c.plugins.plugin("live_mark").unwrap();
     assert!(!module.is_runnable(), "{:?}", module.capabilities);
     assert!(!w.docked("live_mark"));
@@ -851,6 +851,14 @@ fn a_no_to_a_version_that_stopped_goes_back_to_one_that_may_run() {
         w.until("the goodbye", |w| w.ui().clients.is_empty());
         let mut agent = w.granted("Agent", LiveScope::Interface);
         asks_to_edit(&mut w);
+        let request = w.c.plugins.pending_approval("live_mark").unwrap();
+        let said = w.c.answer_words(&request, false).unwrap().text;
+        let expected = if first {
+            "is not there"
+        } else {
+            "goes back to the version before"
+        };
+        assert!(said.contains(expected), "{said}");
         w.say_no();
         w.frame();
         if first {

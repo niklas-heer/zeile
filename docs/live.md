@@ -237,7 +237,9 @@ You choose one of two answers when a client connects.
 - **Allow the interface only.** The client can add panels, items, marks and commands. It can change the look, move the cursor, and read the open file. It also sees the file names, Git status and problems of your project and your usage statistics. It can store data of its own. It cannot change your text.
 - **Allow the interface and text edits.** The same, and its buttons may edit open files when you press them.
 
-You can allow a client less when it connects again, or switch a thread in Agent Studio to **Window**. That also counts for what it made before. A module that edits text then stops, and Zeile asks you whether it may go on. If you say no, the version before it comes back, or the module goes if none may run.
+You can allow a client less when it connects again, or switch a thread in Agent Studio to **Window**. That also counts for what it made before. A module that edits text then stops, and Zeile asks you whether it may go on. If you say no, the version before it comes back. If that one needs your permission too, Zeile asks you about it next. The module goes when there is no earlier version.
+
+Your answer is always about the version you were shown. If a new version of the module waits as well, a no to it leaves the one before in place, and Zeile asks about that one separately.
 
 If you choose **Deny**, Zeile refuses that client for 20 seconds without asking you again. An agent that you started outside Zeile has to be restarted before it can ask once more.
 

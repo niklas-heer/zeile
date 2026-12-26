@@ -302,6 +302,8 @@ impl Controller {
 
     /// Starts the live change of `name` the person approved. `reaches` is what they saw.
     pub(crate) fn start_approved_live(&mut self, name: &str, reaches: BTreeSet<String>) {
+        // It is answered. Should the same come up again, that is a new question.
+        self.live.opened.retain(|q| q.module != name);
         let running = self.plugins.plugin(name).filter(|p| p.is_runnable());
         if running.is_some_and(|p| !p.has_pending_reload()) {
             // It ran before, so it goes on where it was.

@@ -994,19 +994,26 @@ impl Controller {
     }
 
     /// Marks changes in the timeline that stopped and ask the person again, and those that
-    /// go on.
+    /// go on or that another version replaced.
     fn mark_held_changes(&mut self) {
         for change in &mut self.live.changes {
             let module = self.plugins.plugin(&change.module);
-            let Some(module) = module.filter(|p| p.generation == change.generation) else {
+            let Some(module) = module.filter(|p| p.has_run(change.generation)) else {
                 continue;
             };
-            if module.is_held() {
+            if module.generation == change.generation && module.is_held() {
                 change.state = LiveChangeState::Waiting;
-            } else if module.is_runnable() && change.state == LiveChangeState::Waiting {
+            } else if change.state == LiveChangeState::Waiting {
                 change.state = LiveChangeState::Applied;
             }
         }
+    }
+
+    /// Whether `change` waits for its first run. One that ran before and stopped is not that.
+    fn is_new_question(&self, change: &Change) -> bool {
+        let module = self.plugins.plugin(&change.module);
+        change.state == LiveChangeState::Waiting
+            && module.is_none_or(|p| !p.has_run(change.generation))
     }
 
     /// Puts a committed change in front of the person: its view, its place, the timeline,
@@ -1035,12 +1042,12 @@ impl Controller {
             .map(|live| live.session.clone())
             .unwrap_or_default();
         // Whatever waited before was replaced by this change or started with it.
-        let started = self
-            .live
-            .changes
-            .iter()
-            .position(|c| c.module == name && c.state == LiveChangeState::Waiting)
-            .map(|i| self.live.changes.remove(i));
+        let replaced = |c: &Change| {
+            let started = c.state == LiveChangeState::Waiting && c.generation == module.generation;
+            c.module == name && (started || self.is_new_question(c))
+        };
+        let started = self.live.changes.iter().position(replaced);
+        let started = started.map(|i| self.live.changes.remove(i));
         let yours = match author {
             Author::Client(_) => false,
             Author::Person => true,
@@ -1436,6 +1443,9 @@ impl Controller {
                 }
                 (true, Some(_)) => "The change kept failing, so Zeile went back to the one before.",
                 (true, None) => "It kept failing, so Zeile took it down.",
+                (false, Some(_)) if asks => {
+                    "The change you allowed failed. The one before needs your permission to go on."
+                }
                 (false, Some(_)) => "The change you allowed failed. The one before keeps running.",
                 (false, None) => "The change you allowed failed, so there is nothing to show.",
             };
@@ -1947,30 +1957,36 @@ impl Controller {
         }
     }
 
-    /// The person said no to what waited for `name`.
+    /// The person said no to a change of `name` that never ran, and it is gone.
     pub(crate) fn live_denied(&mut self, name: &str) {
         self.live.denied_at = Some(Instant::now());
-        if self.plugins.plugin(name).is_some_and(|p| p.is_held()) {
-            self.take_back_held(name);
-        }
-        self.live
-            .changes
-            .retain(|c| c.module != name || c.state != LiveChangeState::Waiting);
+        let mut changes = std::mem::take(&mut self.live.changes);
+        changes.retain(|c| c.module != name || !self.is_new_question(c));
+        self.live.changes = changes;
         if self.plugins.plugin(name).is_none() {
+            self.forget_changes(name);
             self.live_module_gone(name);
         }
         self.forget_activity(name);
     }
 
-    /// The person said no to a version that ran before. The one before it goes on if it may.
-    fn take_back_held(&mut self, name: &str) {
-        let last = self.live.changes.iter().rposition(|c| c.module == name);
-        let undone = last.is_some_and(|i| self.undo_change(i, None).is_ok());
-        if !undone && self.plugins.remove_live(None, name).is_ok() {
-            self.live.changes.retain(|c| c.module != name);
-            self.live_module_gone(name);
-            self.arrange_live_modules();
-            self.sweep_sessions();
+    /// The person said no to the version of `name` with the hash `denied`, which ran before.
+    /// The one before it goes on, or asks for itself. The module goes when there is none.
+    pub(crate) fn take_back_held(&mut self, name: &str, denied: &str) {
+        self.clear_rolled_back(name);
+        let refused = |c: &Self| {
+            let module = c.plugins.plugin(name);
+            module.is_some_and(|p| p.is_held() && p.sha256 == denied)
+        };
+        while refused(self) {
+            let last = self.live.changes.iter().rposition(|c| c.module == name);
+            let undone = last.is_some_and(|i| self.undo_change(i, None).is_ok());
+            if !undone && self.plugins.remove_live(None, name).is_ok() {
+                self.forget_changes(name);
+                self.live_module_gone(name);
+                self.arrange_live_modules();
+                self.sweep_sessions();
+            }
         }
     }
 
