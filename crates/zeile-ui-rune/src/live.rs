@@ -209,14 +209,24 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> Option<bool
         && ev.key == Key::Function(6)
         && ev.mods == Mods::default()
         && s.host.overlay().is_none()
-        && bar::shown(s)
     {
-        if in_bar || in_card {
-            tx.blur();
+        let bar = bar::shown(s).then_some(bar::BAR);
+        let news = news::shown(s).then_some(news::CARD);
+        let next = if tx.focus_within(news::CARD) {
+            None
+        } else if in_bar || in_card {
+            news
         } else {
-            tx.focus(bar::BAR, true);
+            bar.or(news)
+        };
+        if let Some(next) = next {
+            tx.focus(next, true);
+            return Some(true);
         }
-        return Some(true);
+        if bar.or(news).is_some() {
+            tx.blur();
+            return Some(true);
+        }
     }
     None
 }

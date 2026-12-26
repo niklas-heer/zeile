@@ -1760,6 +1760,38 @@ fn a_reply_goes_to_who_the_card_is_from() {
 }
 
 #[test]
+fn f6_reaches_an_answer_over_every_full_view() {
+    let full: [fn(&mut SimpleHost); 3] = [
+        |h| h.set_agent_studio(Some(AgentStudioView::default())),
+        |h| h.set_git_workbench(Some(Default::default())),
+        |h| h.set_settings_view(Some(Default::default())),
+    ];
+    for open in full {
+        for bar in [false, true] {
+            let live = LiveUi {
+                news: Some(news("A timer is there.")),
+                ..if bar { connected(1) } else { LiveUi::default() }
+            };
+            let mut rt = runtime_at(live, SIZE, open);
+            let mut seen = Vec::new();
+            for _ in 0..=usize::from(bar) {
+                press(&mut rt, Key::Function(6));
+                wait(&mut rt, 0.1);
+                seen.push(focused(&rt).unwrap_or_default());
+            }
+            assert_eq!(
+                seen.last().map(String::as_str),
+                Some("live-news-ask"),
+                "{seen:?}"
+            );
+            press(&mut rt, Key::Function(6));
+            wait(&mut rt, 0.1);
+            assert_eq!(focused(&rt), None);
+        }
+    }
+}
+
+#[test]
 fn an_answer_stays_clear_of_the_field_in_a_narrow_window() {
     let live = LiveUi {
         news: Some(news("A timer is there.")),

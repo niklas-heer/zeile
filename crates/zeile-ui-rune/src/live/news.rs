@@ -15,7 +15,7 @@ use crate::motion;
 use crate::state::UiState;
 use crate::theme::Theme;
 
-const CARD: &str = "live-news";
+pub(super) const CARD: &str = "live-news";
 
 /// Where the module `plugin` draws a panel, by its layout key.
 fn panel_key(s: &UiState, plugin: &str) -> Option<String> {
@@ -58,6 +58,10 @@ fn show(s: &mut UiState, plugin: &str, client: &str, tx: &mut Tx) {
         tx.focus(key, true);
     }
     pulse::point_out(s, plugin, client, tx);
+}
+
+pub(super) fn shown(s: &UiState) -> bool {
+    s.host.live().is_some_and(|live| live.news.is_some())
 }
 
 pub(super) fn card(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
