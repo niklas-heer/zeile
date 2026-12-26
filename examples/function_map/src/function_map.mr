@@ -46,6 +46,9 @@ pure fn length(s: Span) -> Int { s.last - s.first + 1 }
 
 pure fn holds(s: Span, line: Int) -> Bool { s.first <= line && line <= s.last }
 
+/// `live: true` redraws the panel while you type and move.
+pub pure fn extensions() -> editor.Extensions { editor.Extensions(live: true) }
+
 pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
 
 pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [
