@@ -922,6 +922,39 @@ fn a_thread_that_may_only_change_the_window_stops_editing_text() {
 }
 
 #[test]
+fn a_clock_that_stopped_to_ask_goes_on_in_its_next_version() {
+    let mut w = Window::open("live-narrow-clock");
+    let mut agent = w.granted("Agent", LiveScope::Edit);
+    let edits = CLOCK
+        .replace("[editor.request_work]", "[editor.request_work, editor.propose_edit]")
+        .replace(
+            "            state\n",
+            "            let _ = if false { editor.propose_edit(1, 0, 0, \"\") } else { false }\n            state\n",
+        );
+    w.module(&mut agent, put("clock", &edits, None, LivePlace::Right));
+    w.click("live_clock", "go");
+    let ticks = |w: &Window| w.state("live_clock").parse::<u32>().unwrap();
+    let goes_on = |w: &mut Window| {
+        let now = ticks(w);
+        w.until("a tick", |w| ticks(w) > now);
+    };
+    goes_on(&mut w);
+    drop(agent);
+    w.until("the goodbye", |w| w.ui().clients.is_empty());
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    assert!(!w.c.plugins.plugin("live_clock").unwrap().is_runnable());
+    w.module(&mut agent, change("clock", CLOCK, 1));
+    goes_on(&mut w);
+    // Going back brings its clock along too.
+    drop(agent);
+    w.until("the goodbye", |w| w.ui().clients.is_empty());
+    let _agent = w.granted("Agent", LiveScope::Edit);
+    w.undo();
+    goes_on(&mut w);
+    assert_eq!(w.c.running_timers("live_clock"), 1);
+}
+
+#[test]
 fn a_waiting_change_does_not_take_over_a_file_edited_since() {
     let (mut w, mut agent) = kept("live-kept-waited", "tally", &tally("Kept", 1));
     let reads = acting(
