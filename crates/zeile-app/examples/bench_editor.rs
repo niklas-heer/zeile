@@ -2690,6 +2690,119 @@ const LIVE_FRAME: Duration = Duration::from_micros(8_333);
 
 /// A panel that reads the open file, padded with `rows` working functions of seven lines
 /// that all end up in the view.
+const DOCK_BENCHMARKS: &[&str] = &[
+    "docks_stacked",
+    "docks_tabs",
+    "docks_folded",
+    "docks_settings",
+];
+
+/// Whole drawn frames with four long panels docked on the right.
+fn bench_dock_suite(cli: &CliConfig, scale: ScaleConfig) -> Vec<BenchResult> {
+    const ROWS: usize = 1_000;
+    const DRAWN: usize = 20;
+    let cases = [
+        ("docks_stacked", "all in view", (1440.0, 900.0), false),
+        (
+            "docks_tabs",
+            "one in front, three tabs",
+            (900.0, 600.0),
+            false,
+        ),
+        ("docks_folded", "all in the bar", (600.0, 600.0), false),
+        (
+            "docks_settings",
+            "Settings fill the window",
+            (900.0, 600.0),
+            true,
+        ),
+    ];
+    let mut out = Vec::new();
+    for (name, detail, size, settings) in cases {
+        if !matches_filter(cli, name) {
+            continue;
+        }
+        let mut e = FrameEditor::new(name);
+        let mut config = e.c.config.config().clone();
+        for i in 0..4 {
+            let plugin = format!("long_{i}");
+            let path = e.dir.path().join(format!("plugins/{plugin}.mr"));
+            let source = format!(
+                r#"import editor
+pub pure fn init() -> editor.StateEnvelope {{ editor.StateEnvelope() }}
+pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {{ state }}
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {{
+    let mut rows: List<editor.UiNode> = []
+    for i in 0..{ROWS} {{
+        rows.push(editor.UiNode(id: "row_" + i.to_string(), kind: editor.NodeKind::ListItem,
+            text: "Row " + i.to_string(), action: Some(editor.Action(name: "open"))))
+    }}
+    editor.PluginView(title: "{plugin}", panel: editor.list_panel("sidebar", rows))
+}}
+"#
+            );
+            fs::write(&path, source).expect("write bench panel");
+            e.c.plugins
+                .load_from_file(&plugin, &path)
+                .unwrap_or_else(|e| panic!("{plugin}: {e}"));
+            if !e.c.plugins.plugin(&plugin).is_some_and(|p| p.is_runnable()) {
+                e.c.plugins.approve_plugin(&plugin).expect("approve panel");
+            }
+            let right = zeile_protocol::SidebarSide::Right;
+            config.layout.panels.insert(plugin, right);
+        }
+        config.minimal_chrome = false;
+        assert!(e.c.use_config(&config));
+        e.c.sidebar.clear();
+        e.c.sidebar_plugin = None;
+        e.c.refresh_open_plugins();
+        assert_eq!(e.c.open_panels().len(), 4, "every panel is docked");
+        if settings {
+            e.c.command(UiCommand::RunCommand(CommandId::OpenSettings));
+            assert!(e.c.settings_view().is_some());
+        }
+        let FrameEditor { c, dir, .. } = e;
+        let mut rt = zeile_ui_rune::build_app(Box::new(c), LaunchSpec::default())
+            .headless_runtime(size, Default::default());
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let mut step = 0;
+        out.push(measure_samples(
+            BenchMeta {
+                name,
+                category: "docks",
+                description: "Move the caret, then draw a frame beside four docked panels",
+                warmups: scale.warmups,
+                samples: scale.samples,
+                workload: WorkloadSize {
+                    ops: Some(DRAWN),
+                    files: Some(FRAME_BUFFERS),
+                    detail: format!("{DRAWN} frames, 4 panels of {ROWS} rows, {detail}"),
+                    ..WorkloadSize::default()
+                },
+                assertions: vec!["the last frame shows the new caret line".into()],
+            },
+            || (),
+            |()| {
+                for _ in 0..DRAWN {
+                    step += 1;
+                    let host = rt.state.host_as_mut::<app::controller::Controller>();
+                    host.expect("the editor").goto(step % 300, 0);
+                    rt.frame(1.0 / 60.0);
+                }
+            },
+            |()| {},
+        ));
+        let shown = rt.elements().into_iter().filter_map(|e| e.text);
+        let shown: Vec<_> = shown.filter(|text| text.contains("Ln ")).collect();
+        let line = format!("Ln {}:", step % 300 + 1);
+        assert!(shown.iter().any(|t| t.contains(&line)), "{line} {shown:?}");
+        drop(dir);
+    }
+    out
+}
+
 fn live_module(title: &str, rows: usize) -> String {
     let mut source = String::from(
         r#"import editor
@@ -2985,6 +3098,10 @@ const ALL_BENCHMARKS: &[(&str, &str)] = &[
     ("plugin_snapshots", "frame"),
     ("extension_listing", "frame"),
     ("hot_reload_touched_file", "frame"),
+    ("docks_stacked", "docks"),
+    ("docks_tabs", "docks"),
+    ("docks_folded", "docks"),
+    ("docks_settings", "docks"),
     ("live_put_small", "live"),
     ("live_put_small_frame", "live"),
     ("live_put_500_lines", "live"),
@@ -3155,6 +3272,10 @@ fn main() {
 
     if FRAME_BENCHMARKS.iter().any(|n| matches_filter(&cli, n)) {
         results.extend(bench_frame_suite(&cli, scale));
+    }
+
+    if DOCK_BENCHMARKS.iter().any(|n| matches_filter(&cli, n)) {
+        results.extend(bench_dock_suite(&cli, scale));
     }
 
     if LIVE_BENCHMARKS.iter().any(|n| matches_filter(&cli, n)) {

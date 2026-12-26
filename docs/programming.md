@@ -139,7 +139,7 @@ To change the installed copy, right-click its status item or run `:plugin-source
 
 ## Put the Task Board in your own workspace
 
-Run `zeile plugin install ./examples/task_board` from the repository root or the extracted command-line archive. Add `"task_board"` to your plugins and approve it. Open a Markdown note with a line like `- [ ] Review the parser`. Run `:panel task_board` or choose **task_board · Open panel**.
+Run `zeile plugin install ./examples/task_board` from the repository root or the extracted command-line archive. Add `"task_board"` to your plugins and approve it. Open a Markdown note with a line like `- [ ] Review the parser`. Run `:panel task_board` or choose **Open panel: task_board**.
 
 The [Task Board source](../examples/task_board/src/task_board.mr) defines its own keys. From the note, run `:plugin-mode task_board` and press `s` to start the task, `x` to finish it or `n` to find the next open task. Press `Esc` to leave the mode. The [example guide](../examples/task_board/README.md) lists the filters and scan limits.
 

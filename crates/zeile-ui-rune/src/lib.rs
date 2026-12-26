@@ -680,9 +680,7 @@ fn focus_route(
         }
         return Some(true);
     }
-    let native = s.host.agent_studio().is_some()
-        || s.host.git_workbench().is_some()
-        || s.host.settings_view().is_some();
+    let native = s.full_canvas();
     let m = ev.mods;
     if !native
         && ev.key == rune::Key::Function(10)
@@ -752,7 +750,8 @@ fn focus_route(
 /// A panel that lies over the code folds when someone goes back to the code: with Escape, or
 /// by typing into it. Returns whether that used up the key.
 fn fold_drawer(s: &UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if !dock::drawer_open(s) || s.trusted_prompt() || s.host.overlay().is_some() {
+    let covered = s.full_canvas() || s.trusted_prompt() || s.host.overlay().is_some();
+    if !dock::drawer_open(s) || covered {
         return false;
     }
     let m = ev.mods;

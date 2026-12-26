@@ -144,7 +144,7 @@ Your code always keeps room for about 50 characters in 8 lines. The exact size f
 2. If there is no room for the sidebar and the panels beside each other, they share one column too. So do panels on the left and right.
 3. If the window is too narrow for a single column, the panels fold into a bar above the status line. With the default font, this happens below about 730 pixels.
 
-Click a name in the bar to open that panel over your code. With the keyboard, press `F6` until you reach the bar, choose a name with `Tab` and press Enter. To fold the panel again, press `Esc`, click the code beside it or go on typing in your code. In a wider window the panels return to their places.
+Click a name in the bar to open that panel over your code. With the keyboard, press `F6` until you reach the bar, choose a name with `Tab` and press Enter. To fold the panel again, press `Esc`, click the code beside it or go on typing in your code. In a window that is about 20 pixels wider, the panels return to their places. A tiny change of the window size does not rearrange them.
 
 In a window narrower than about 510 pixels, your code gets the full width.
 
@@ -160,5 +160,7 @@ You can close a docked or floating panel in four ways:
 - Type `:panel close outline`.
 
 To open the panel again, search for “Open panel” in the command palette or type `:panel outline`. It returns to its edge.
+
+“Show panel” in the command palette, or `:panel NAME`, also brings a docked panel to the front that is behind a tab or in the bar.
 
 Closing only hides the panel in this window. The plugin stays installed, and `config.mr` stays as it is, so the panel is back when you start Zeile again. To remove it for good, delete its line from `panels`.

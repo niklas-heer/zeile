@@ -475,6 +475,15 @@ fn a_sidebar_that_someone_opens_in_a_narrow_window_comes_over_the_code() {
 /// The next version of `plugin` runs in its place as `other`, or the plugin is back.
 fn stand_in(rt: &mut Runtime<UiState>, panels: &[(&str, SidebarSide)]) {
     let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+    for name in ["a", "b", "c", "d"] {
+        host.set_stand_in(&format!("live_{name}"), name);
+    }
+    show(rt, panels);
+}
+
+/// These plugins have panels now.
+fn show(rt: &mut Runtime<UiState>, panels: &[(&str, SidebarSide)]) {
+    let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
     host.set_layout(EditorLayout {
         panels: panels.iter().map(|&(n, s)| (n.to_owned(), s)).collect(),
         ..EditorLayout::default()
@@ -530,6 +539,7 @@ fn a_kept_sidebar_that_comes_back_does_not_cover_the_code() {
     assert!(!shows(&rt, "sidebar"));
     for name in ["live_files", "files"] {
         let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+        host.set_stand_in("live_files", "files");
         host.set_sidebar(vec![panel(name)]);
         settle(&mut rt);
         assert!(!shows(&rt, "sidebar"), "{name}");
@@ -552,4 +562,126 @@ fn typing_in_a_kept_panel_goes_on_when_a_change_takes_its_place() {
     let shown = rt.elements().into_iter().filter_map(|e| e.text);
     let marks: usize = shown.map(|t| t.matches('!').count()).sum();
     assert_eq!(marks, 3, "nothing typed is lost");
+}
+
+#[test]
+fn a_live_module_with_the_name_of_a_plugin_is_a_panel_of_its_own() {
+    let right = |name| [(name, SidebarSide::Right)];
+    let mut rt = window((900.0, 600.0), &right("a"), None);
+    rt.click("a:field");
+    settle(&mut rt);
+    press(&mut rt, Key::Text("!".into()));
+    // `a` closes and an agent has a module `a`, which has nothing to do with it.
+    show(&mut rt, &right("live_a"));
+    assert!(shows(&rt, "live_a:field"));
+    assert_ne!(focused(&rt).as_deref(), Some("live_a:field:input"));
+    let typed = |rt: &Runtime<UiState>| {
+        let mut all = rt.elements().into_iter();
+        all.any(|e| e.text.is_some_and(|t| t.contains('!')))
+    };
+    assert!(!typed(&rt), "what someone typed goes to nobody else");
+}
+
+/// The panels whose documents the next drawn frames read.
+fn documents(rt: &mut Runtime<UiState>) -> Vec<String> {
+    let host = |rt: &Runtime<UiState>| {
+        let host = rt.state.host_as::<SimpleHost>().unwrap();
+        host.take_documents_read()
+    };
+    host(rt);
+    press(rt, Key::Text("j".into()));
+    host(rt)
+}
+
+#[test]
+fn only_panels_in_view_have_their_documents_read() {
+    let mut rt = window((900.0, 600.0), &RIGHT[..3], None);
+    assert_eq!(documents(&mut rt), ["a", "b", "c"]);
+    let mut rt = window((900.0, 600.0), &RIGHT, None);
+    assert_eq!(documents(&mut rt), ["d"], "the front tab");
+    rt.click("dock-1-tab");
+    settle(&mut rt);
+    assert_eq!(documents(&mut rt), ["b"]);
+
+    // Nothing docked is in view while Agent Studio fills the window.
+    let studio = |rt: &mut Runtime<UiState>, open: bool| {
+        let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+        host.set_agent_studio(open.then(Default::default));
+        settle(rt);
+    };
+    studio(&mut rt, true);
+    assert_eq!(documents(&mut rt), [""; 0]);
+    studio(&mut rt, false);
+    assert_eq!(documents(&mut rt), ["b"], "the same tab is in front");
+
+    let mut rt = window((420.0, 400.0), &RIGHT, None);
+    assert_eq!(documents(&mut rt), [""; 0], "all in the bar");
+    rt.click("dock-2-folded");
+    settle(&mut rt);
+    assert!(shows(&rt, "c:field"));
+    let host = rt.state.host_as::<SimpleHost>().unwrap();
+    host.take_documents_read();
+    press(&mut rt, Key::Function(6));
+    let host = rt.state.host_as::<SimpleHost>().unwrap();
+    assert_eq!(host.take_documents_read(), ["c"], "only the open one");
+    // Escape belongs to the studio while that is what someone sees.
+    studio(&mut rt, true);
+    press(&mut rt, Key::Escape);
+    studio(&mut rt, false);
+    assert!(shows(&rt, "c:field"), "the panel is still open");
+}
+
+/// Resizes the window as a drag of its edge does.
+fn resize(rt: &mut Runtime<UiState>, size: (f32, f32)) {
+    rt.set_viewport(size, 1.0);
+    relax(rt);
+}
+
+/// Whether the panels are stacked, tabs, or in the bar.
+fn arranged(rt: &Runtime<UiState>) -> [usize; 3] {
+    ["sidebar", "tab", "folded"].map(|what| count(rt, what))
+}
+
+#[test]
+fn a_window_that_trembles_at_a_border_changes_nothing() {
+    const FOLDED: [usize; 3] = [0, 0, 2];
+    // Narrower, until the column folds. One panel is open over the code then.
+    let mut rt = window((760.0, 600.0), &RIGHT[..2], None);
+    let stacked = arranged(&rt);
+    let mut w = 760.0;
+    while arranged(&rt) != FOLDED {
+        w -= 1.0;
+        resize(&mut rt, (w, 600.0));
+        assert!(w > 700.0, "it folds");
+        assert!(rect_of(&rt, "panes")[2] >= 500.0, "{w}");
+    }
+    rt.click("dock-1-folded");
+    settle(&mut rt);
+    for d in [1.0, 0.0, 15.0, -1.0, 1.0] {
+        resize(&mut rt, (w + d, 600.0));
+        assert!(shows(&rt, "dock-drawer"), "still open at {}", w + d);
+        assert_eq!(arranged(&rt), [1, 0, 2]);
+    }
+    // With clearly more room the column is back, and stays when a little goes again.
+    resize(&mut rt, (w + 24.0, 600.0));
+    assert_eq!(arranged(&rt), stacked);
+    resize(&mut rt, (w + 1.0, 600.0));
+    assert_eq!(arranged(&rt), stacked);
+
+    // The same for tabs, when the window gets lower.
+    let mut rt = window((900.0, 600.0), &RIGHT[..3], None);
+    let mut h = 600.0;
+    while arranged(&rt) != [1, 3, 0] {
+        h -= 1.0;
+        resize(&mut rt, (900.0, h));
+        assert!(h > 540.0, "they become tabs");
+    }
+    for d in [1.0, 0.0, 15.0, -1.0, 1.0] {
+        resize(&mut rt, (900.0, h + d));
+        assert_eq!(arranged(&rt), [1, 3, 0], "{}", h + d);
+    }
+    resize(&mut rt, (900.0, h + 24.0));
+    assert_eq!(arranged(&rt), [3, 0, 0]);
+    resize(&mut rt, (900.0, h + 1.0));
+    assert_eq!(arranged(&rt), [3, 0, 0]);
 }

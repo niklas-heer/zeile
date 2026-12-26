@@ -480,3 +480,48 @@ fn detached_panel_shares_actions_and_yields_to_approval() {
             .any(|e| e.key.as_deref() == Some("deploy:run"))
     );
 }
+
+#[test]
+fn a_panel_that_moves_keeps_the_keyboard() {
+    let names = ["build", "deploy", "logs"];
+    let mut h = SimpleHost::new(Workspace::with_text(TEXT));
+    h.set_layout(EditorLayout {
+        panels: names.map(|n| (n.into(), SidebarSide::Right)).into(),
+        ..Default::default()
+    });
+    h.set_docks(
+        names
+            .map(|name| SidebarPanel {
+                plugin: name.into(),
+                title: name.into(),
+                document: action_document(),
+            })
+            .into(),
+    );
+    let mut rt = zeile_ui_rune::build_app(Box::new(h), LaunchSpec::default())
+        .headless_runtime((1440., 900.), Env::new(true, 1.));
+    rt.frame(0.);
+    settle(&mut rt);
+    press(&mut rt, Key::Function(6));
+    assert_eq!(focused(&rt).as_deref(), Some("dock-0-placement"));
+    let sides = |rt: &Runtime<UiState>| {
+        let all = rt.elements();
+        [0, 1, 2].map(|i| {
+            let key = format!("dock-{i}-placement");
+            let title = all.iter().find(|e| e.key.as_deref() == Some(&key));
+            let label = title.and_then(|e| e.label.clone()).expect("a title");
+            label.split(" to ").last().unwrap().to_owned()
+        })
+    };
+    let mut before = sides(&rt);
+    // Once around every edge and back.
+    for turn in 0..5 {
+        press(&mut rt, Key::Enter);
+        let now = sides(&rt);
+        assert_ne!(now[0], before[0], "{turn}: it moves");
+        assert_eq!(now[1..], before[1..], "{turn}: the others stay");
+        assert_eq!(focused(&rt).as_deref(), Some("dock-0-placement"), "{turn}");
+        assert!(ring_shown(&rt));
+        before = now;
+    }
+}

@@ -2311,7 +2311,7 @@ impl Controller {
             CommandId::PluginMode(name) => self.toggle_plugin_mode(name),
             CommandId::InspectPlugin(name) => self.inspect_plugin_source(name, ""),
             CommandId::OpenPluginBuffer(name) => self.open_plugin_buffer(&plugin_name(name)),
-            CommandId::OpenPluginPanel(name) => self.show_sidebar(&plugin_name(name)),
+            CommandId::OpenPluginPanel(name) => self.open_panel(&plugin_name(name)),
             CommandId::OpenThemePicker => self.open_theme_picker(),
             CommandId::OpenKeymapPicker => self.open_keymap_picker(),
             CommandId::OpenInspector => self.toggle_inspector(),
@@ -3363,34 +3363,25 @@ impl EditorHost for Controller {
         self.panel_request.take()
     }
 
+    fn dock_title(&self, name: &str) -> Option<String> {
+        self.docked_view(name).map(|(_, title)| title.to_owned())
+    }
+
+    fn stands_in_for(&self, live: &str) -> Option<&str> {
+        let kept =
+            zeile_protocol::live::is_live_plugin(live).then(|| self.plugins.kept_behind(live));
+        kept.flatten().map(|kept| kept.name.as_str())
+    }
+
     fn dock_panel(&self, name: &str) -> Option<SidebarPanel> {
-        if self.sidebar_plugin.as_deref() == Some(name)
-            || self.is_closed(name)
-            || !(self.config.config().layout.panels.contains_key(name) || self.live_docked(name))
-            || self
-                .plugin_buffer(name)
-                .is_some_and(|id| self.ws.panes().any(|p| p.buffer_id == id))
-        {
-            return None;
-        }
-        // A live module that fails keeps its last view until it recovers or goes back.
-        let p = self
-            .plugins
-            .plugin(name)
-            .filter(|p| p.is_runnable() && (p.last_error.is_none() || p.live().is_some()))?;
-        let view = p.view.as_ref()?;
-        // What came from a live session goes on under the title it had there.
-        let titled = p.live().is_some() || self.plugins.lockfile().is_kept(name);
+        let (view, title) = self.docked_view(name)?;
         Some(SidebarPanel {
             plugin: name.into(),
-            title: if titled {
-                view.title.clone()
-            } else {
-                name.into()
-            },
+            title: title.to_owned(),
             document: crate::plugins::sidebar_document(name, view, view.panel.nodes.is_empty()),
         })
     }
+
     fn sidebar(&self) -> &[SidebarPanel] {
         &self.sidebar
     }
@@ -3667,9 +3658,7 @@ impl EditorHost for Controller {
                 }
             }
             UiCommand::ClosePanel(name) => self.close_panel(&name),
-            UiCommand::OpenPanel(name) => {
-                self.open_closed_panel(&name);
-            }
+            UiCommand::OpenPanel(name) => self.open_panel(&name),
             UiCommand::OpenPluginBuffer(name) => self.toggle_plugin_buffer(&plugin_name(&name)),
             UiCommand::OpenFilePicker => self.open_file_picker(),
             UiCommand::OpenGlobalSearch => self.open_global_search(),

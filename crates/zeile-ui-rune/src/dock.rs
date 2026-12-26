@@ -20,7 +20,6 @@ use std::rc::Rc;
 use rune::tok::TextStyle;
 use rune::{Cursor, Drag, El, Key, KeyEvent, Phase, Transition, Tx, col, el, row, text};
 use zeile_core::CommandId;
-use zeile_protocol::live::LIVE_PREFIX;
 use zeile_protocol::{
     EditorLayout, MAX_SIDEBAR_HEIGHT, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_HEIGHT, MIN_SIDEBAR_WIDTH,
     PanelLayout, SidebarSide,
@@ -28,7 +27,7 @@ use zeile_protocol::{
 
 use arrange::{FOLDED_H, Group, Item, Plan, Room, arrange};
 
-use crate::host::{SidebarPanel, UiCommand};
+use crate::host::{EditorHost, SidebarPanel, UiCommand};
 use crate::icons;
 use crate::metrics::{CRUMB_H, CodeMetrics, RULER_W, TAB_H};
 use crate::motion;
@@ -198,10 +197,10 @@ pub(crate) struct Docking {
     started: bool,
 }
 
-/// One frame's [`Plan`] with the panels it places.
+/// One frame's [`Plan`] with the plugin and the title of the panels it places.
 pub(crate) struct Docks {
     plan: Plan,
-    panels: [Option<(String, SidebarPanel)>; 4],
+    panels: [Option<(String, String)>; 4],
     body: [f32; 2],
 }
 
@@ -210,7 +209,7 @@ impl Docks {
         self.plan.reserved()
     }
 
-    fn panel(&self, id: Dock) -> Option<&(String, SidebarPanel)> {
+    fn panel(&self, id: Dock) -> Option<&(String, String)> {
         self.panels[id.0?].as_ref()
     }
 }
@@ -226,7 +225,6 @@ fn editor_room(m: CodeMetrics) -> [f32; 2] {
 /// Arranges the `body` for this frame, with the `rail` when it is open.
 pub(crate) fn plan(s: &UiState, layout: &EditorLayout, body: [f32; 2], rail: bool) -> Docks {
     let slots = slots(s, layout);
-    let mut sides = [None; 4];
     let mut panels = [const { None }; 4];
     let mut items = Vec::new();
     let dragged = |dock: &DockState, side: SidebarSide| {
@@ -250,12 +248,11 @@ pub(crate) fn plan(s: &UiState, layout: &EditorLayout, body: [f32; 2], rail: boo
         let Some((name, side)) = slot.filter(|_| s.windows[i].name.is_none()) else {
             continue;
         };
-        let Some(panel) = s.host.dock_panel(&name) else {
+        let Some(title) = s.host.dock_title(&name) else {
             continue;
         };
         let side = dock.placement.unwrap_or(side);
-        sides[i] = Some(side);
-        panels[i] = Some((name, panel));
+        panels[i] = Some((name, title));
         items.push(Item {
             dock: Dock(Some(i)),
             side,
@@ -277,7 +274,7 @@ pub(crate) fn plan(s: &UiState, layout: &EditorLayout, body: [f32; 2], rail: boo
             layout.clamped_sidebar_height(),
         ],
     };
-    let plan = arrange(&room, &items);
+    let plan = arrange(&room, &items, &s.docking.plan.borrow());
     let stage = [body[0], body[1] - plan.bar_h()];
     let beside = [plan.at(SidebarSide::Right), plan.at(SidebarSide::Top)];
     for (i, dock) in s.extra_docks.iter().chain([&s.dock]).enumerate() {
@@ -388,7 +385,7 @@ fn detach<const I: usize>(s: &mut UiState, tx: &mut Tx) {
     let Some((name, _)) = slots(s, &s.host.chrome().layout)[I].clone() else {
         return;
     };
-    if s.host.dock_panel(&name).is_none() || !window_enabled(s) || s.windows[I].name.is_some() {
+    if s.host.dock_title(&name).is_none() || !window_enabled(s) || s.windows[I].name.is_some() {
         return;
     }
     let spec = rune::SharedWindowSpec::new(
@@ -440,15 +437,16 @@ pub(crate) fn sync_windows(s: &mut UiState, refresh: bool) -> bool {
             changed = true;
         } else if refresh && let Some(name) = window.name.as_ref() {
             let panels = &s.host.chrome().layout.panels;
-            let other = counterpart(name);
-            let next = if !panels.contains_key(name) && panels.contains_key(&other) {
-                other
-            } else {
-                name.clone()
+            let other = panels
+                .keys()
+                .find(|other| same_panel(&*s.host, name, other));
+            let next = match other {
+                Some(other) if !panels.contains_key(name) => other.clone(),
+                _ => name.clone(),
             };
             if window.epoch != s.host.workspace_epoch()
                 || !panels.contains_key(&next)
-                || s.host.dock_panel(&next).is_none()
+                || s.host.dock_title(&next).is_none()
             {
                 handle.close();
                 window.name = None;
@@ -463,12 +461,10 @@ pub(crate) fn sync_windows(s: &mut UiState, refresh: bool) -> bool {
     changed
 }
 
-/// The live module that runs in place of `plugin`, or the plugin that live module replaces.
-fn counterpart(plugin: &str) -> String {
-    match plugin.strip_prefix(LIVE_PREFIX) {
-        Some(kept) => kept.to_owned(),
-        None => format!("{LIVE_PREFIX}{plugin}"),
-    }
+/// Whether one of the two is a live module that runs in place of the other. A name alone
+/// does not tell: a live module `outline` has nothing to do with the plugin of that name.
+fn same_panel(host: &dyn EditorHost, a: &str, b: &str) -> bool {
+    host.stands_in_for(a) == Some(b) || host.stands_in_for(b) == Some(a)
 }
 
 /// The panel in each slot. A panel stays in its slot while others come and go, so a live
@@ -485,9 +481,10 @@ pub(crate) fn slots(s: &UiState, layout: &EditorLayout) -> [Option<(String, Side
         if let Some(&side) = layout.panels.get(name) {
             return Some((name.clone(), side));
         }
-        let other = counterpart(name);
-        let &side = layout.panels.get(&other).filter(|_| !docked(&other))?;
-        Some((other, side))
+        let mut panels = layout.panels.iter();
+        let (other, &side) =
+            panels.find(|(other, _)| same_panel(&*s.host, name, other) && !docked(other))?;
+        Some((other.clone(), side))
     });
     for (name, &side) in &layout.panels {
         if !out.iter().flatten().any(|(n, _)| n == name)
@@ -503,9 +500,10 @@ pub(crate) fn slots(s: &UiState, layout: &EditorLayout) -> [Option<(String, Side
 /// that another version took over, with its name.
 pub(crate) fn sync_docks(s: &mut UiState) -> Vec<(String, String)> {
     let mut taken_over = Vec::new();
+    let host = &*s.host;
     let mut took_over = |old: &DockState, next: &Option<(String, SidebarSide)>| {
         let pair = old.identity.as_ref().zip(next.as_ref());
-        let pair = pair.filter(|((old, _), (new, _))| counterpart(old) == *new);
+        let pair = pair.filter(|((old, _), (new, _))| same_panel(host, old, new));
         let Some(((old, was), (new, side))) = pair else {
             return false;
         };
@@ -730,7 +728,7 @@ impl Frame<'_> {
     /// What people call panel `id`.
     fn name(&self, id: Dock) -> String {
         match self.docks.panel(id) {
-            Some((name, p)) => crate::live::panel_name(name, &p.title),
+            Some((name, title)) => crate::live::panel_name(name, title),
             None => {
                 let title = rail_panel(self.s).map(|p| crate::live::plain(&p.title, 40));
                 title
@@ -762,9 +760,13 @@ impl Frame<'_> {
     /// The header and the scroll area of panel `id`, docked at `side`.
     fn parts(&self, id: Dock, side: SidebarSide) -> Rail {
         let (s, t) = (self.s, self.t);
-        let Some((name, p)) = self.docks.panel(id) else {
+        let Some((name, _)) = self.docks.panel(id) else {
             return (self.rail)();
         };
+        // Only a panel in view needs its document.
+        let panel = s.host.dock_panel(name).map(|p| {
+            crate::panel::render_document_with_inputs(t, name, &p.document, &s.panel_inputs)
+        });
         let scroll = col()
             .key(id.key("scroll"))
             .w_full()
@@ -776,7 +778,7 @@ impl Frame<'_> {
                 s,
                 t,
                 name,
-                crate::panel::render_document_with_inputs(t, name, &p.document, &s.panel_inputs),
+                panel.unwrap_or_else(el),
             ));
         (Some(header(t, id, name, &self.name(id), side)), scroll)
     }
@@ -1117,7 +1119,15 @@ fn header(t: &Theme, id: Dock, plugin: &str, shown: &str, side: SidebarSide) -> 
                 .color(t.muted)
                 .truncate(),
         )
-        .on_press(move |s: &mut UiState| id.get(s).placement = Some(next))
+        .on_press(move |s: &mut UiState, tx: &mut Tx| {
+            let key = id.key("placement");
+            if tx.focused() == Some(key.as_str()) {
+                // Another panel may have its title in the old place now.
+                tx.focus_when_shown(key, tx.focus_visible());
+            }
+            id.get(s).placement = Some(next);
+            to_front(s, id);
+        })
         .shrink()
         .min_w(0.);
     let button = |key: &str, icon: &str| {
@@ -1407,9 +1417,12 @@ fn floating(
 
 #[cfg(test)]
 mod tests {
-    use zeile_protocol::{EditorLayout, SidebarSide};
+    use rune::Env;
+    use zeile_core::Workspace;
+    use zeile_protocol::{BarPosition, EditorLayout, SidebarSide};
 
     use super::{DockState, FLOAT_HEADER_H, FLOAT_INSET, clamp_origin};
+    use crate::{ConflictBanner, EditorHost, LaunchSpec, SimpleHost, TerminalDrawer};
 
     fn layout(side: SidebarSide) -> EditorLayout {
         EditorLayout {
@@ -1457,5 +1470,54 @@ mod tests {
         let [w, h] = dock.float_size(&l);
         assert!(w <= 200.0 && h <= 100.0);
         assert_eq!(clamp_origin([0.0, 0.0], 10.0, [0.0, 0.0]), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn panels_share_the_window_as_it_is_in_this_frame() {
+        type Setup = fn(&mut SimpleHost);
+        let setups: [Setup; 6] = [
+            |_| {},
+            |h| h.set_chrome_modes(false, true),
+            |h| h.set_compact_chrome(true),
+            |h| {
+                h.set_layout(EditorLayout {
+                    status: BarPosition::Hidden,
+                    ..h.chrome().layout
+                });
+            },
+            |h| {
+                h.set_terminal(Some(TerminalDrawer {
+                    visible: true,
+                    ..TerminalDrawer::default()
+                }));
+            },
+            |h| {
+                h.set_terminal(Some(TerminalDrawer::default()));
+                h.set_conflict(Some(ConflictBanner::default()));
+            },
+        ];
+        for (i, setup) in setups.into_iter().enumerate() {
+            let mut host = SimpleHost::new(Workspace::with_text("code"));
+            setup(&mut host);
+            let mut rt = crate::build_app(Box::new(host), LaunchSpec::default())
+                .headless_runtime((900.0, 700.0), Env::new(true, 1.0));
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+            }
+            // One frame after someone pulled at the edge.
+            for size in [(1200.0, 640.0), (700.0, 900.0)] {
+                rt.set_viewport(size, 1.0);
+                rt.frame(1.0 / 60.0);
+                let known = rt.state.extra_docks[0].body.get().expect("a body");
+                rt.settle_all();
+                let all = rt.elements();
+                let body = all.iter().find(|e| e.key.as_deref() == Some("body"));
+                let [_, _, w, h] = body.expect("a body").rect;
+                assert!(
+                    (known[0] - w).abs() < 0.5 && (known[1] - h).abs() < 0.5,
+                    "{i} at {size:?}: {known:?} is laid out as {w} by {h}"
+                );
+            }
+        }
     }
 }

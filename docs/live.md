@@ -176,6 +176,8 @@ The exit status is 0 when it worked, 1 when Zeile refused the change or it faile
 
 `--at` takes `left`, `right`, `top`, `bottom`, `floating`, `surfaces` or `replace:` with the name of a [part of the window](chrome.md). Use `surfaces` for a module without a panel, such as a status item. This is also the default.
 
+`zeile live look` only works for modules that the same client made. From a terminal you cannot look at a panel that an agent made: Zeile answers that it “belongs to another session”.
+
 ## Undo, pause, keep or end
 
 While a client is connected or a live module runs, a bar at the bottom of the window shows the last changes. Press `F6` until you reach it with the keyboard. On most Mac keyboards that is `Fn+F6`.
