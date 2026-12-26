@@ -78,8 +78,8 @@ pub use sealed_state::{
 };
 pub use supervisor::{
     ApprovalRequest, ApproveError, DenyOutcome, DispatchResult, LoadedPlugin, PluginOrigin,
-    PluginStatus, PluginSummary, PluginSupervisor, PluginTelemetry, ReloadCommit, ReloadOutcome,
-    WorkDispatch,
+    PluginStatus, PluginSummary, PluginSupervisor, PluginTelemetry, PluginVersion, ReloadCommit,
+    ReloadOutcome, WorkDispatch,
 };
 pub use themes::{
     LoadedTheme, MAX_THEME_DIR_ENTRIES, MAX_THEME_FILE_BYTES, MAX_THEME_FILES,

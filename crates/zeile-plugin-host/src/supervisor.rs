@@ -68,6 +68,21 @@ pub enum PluginOrigin {
     Live(Box<LiveOrigin>),
 }
 
+/// Tells one running version of a plugin from every other, also from an earlier plugin of
+/// the same name. Whatever answers later goes only to the version that asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PluginVersion {
+    instance: u64,
+    generation: u64,
+}
+
+impl PluginVersion {
+    /// Whether both are versions of one plugin that was never unloaded in between.
+    pub const fn is_of_same_plugin(self, other: Self) -> bool {
+        self.instance == other.instance
+    }
+}
+
 /// One plugin and everything the host keeps for it.
 #[derive(Debug, Clone)]
 pub struct LoadedPlugin {
@@ -155,6 +170,14 @@ impl LoadedPlugin {
             },
             denied_sha256: None,
             suspended: false,
+        }
+    }
+
+    /// The running version, which a change waiting for approval does not touch.
+    pub const fn version(&self) -> PluginVersion {
+        PluginVersion {
+            instance: self.basis.instance,
+            generation: self.generation,
         }
     }
 
@@ -1482,9 +1505,7 @@ impl PluginSupervisor {
         name: &str,
         request: WorkRequest,
     ) -> Option<impl FnOnce() -> Result<WorkReply, String> + Send + 'static + use<>> {
-        let p = self
-            .plugin(name)
-            .filter(|p| p.is_runnable() && !p.has_pending_reload())?;
+        let p = self.plugin(name).filter(|p| p.is_runnable())?;
         let program = p.module.as_ref()?.program.clone();
         let limits = self.limits.total_limits;
         Some(move || {

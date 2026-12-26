@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, mpsc};
 
-use zeile_plugin_host::QueuedWrite;
+use zeile_plugin_host::{PluginVersion, QueuedWrite};
 use zeile_protocol::{
     DATA_KIND_FILE, DATA_KIND_HTTPS, DataReply, HttpsUrl, MAX_DATA_BODY_BYTES, WorkReply,
 };
@@ -30,8 +30,7 @@ struct Target {
     plugin: String,
     id: String,
     kind: &'static str,
-    generation: u64,
-    hash: String,
+    version: PluginVersion,
     source: Option<(BufferId, Revision)>,
     grant: u64,
     /// Counted against the in-flight limits (a refusal does no I/O).
@@ -103,11 +102,7 @@ impl Controller {
             QueuedWrite::FetchHttps { id, url } => (id, DATA_KIND_HTTPS, url),
             _ => return,
         };
-        let Some(p) = self
-            .plugins
-            .plugin(plugin)
-            .filter(|p| p.is_runnable() && !p.has_pending_reload())
-        else {
+        let Some(p) = self.plugins.plugin(plugin).filter(|p| p.is_runnable()) else {
             return;
         };
         let access = DataAccess::load_beside(self.config.path());
@@ -115,8 +110,7 @@ impl Controller {
             plugin: plugin.to_owned(),
             id: id.clone(),
             kind,
-            generation: p.generation,
-            hash: p.sha256.clone(),
+            version: p.version(),
             source: self.source_revision(),
             grant: access.fingerprint(plugin),
             io: false,
@@ -179,8 +173,8 @@ impl Controller {
         }
     }
 
-    /// Deliver finished data replies that still match their plugin build, source
-    /// revision, and grant.
+    /// Deliver finished data replies that still match the plugin version that asked, the
+    /// source revision, and the grant.
     pub(crate) fn poll_data(&mut self) {
         let mut access: Option<DataAccess> = None;
         while let Some(worker) = &mut self.extensions.data {
@@ -196,12 +190,10 @@ impl Controller {
             let access = access.get_or_insert_with(|| DataAccess::load_beside(self.config.path()));
             if target.source != self.source_revision()
                 || access.fingerprint(name) != target.grant
-                || !self.plugins.plugin(name).is_some_and(|p| {
-                    p.is_runnable()
-                        && !p.has_pending_reload()
-                        && p.generation == target.generation
-                        && p.sha256 == target.hash
-                })
+                || !self
+                    .plugins
+                    .plugin(name)
+                    .is_some_and(|p| p.is_runnable() && p.version() == target.version)
             {
                 continue;
             }
@@ -343,6 +335,54 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.Plug
         c.open_scratch("other", "b", LanguageId::Plain);
         settle(&mut c);
         assert_eq!(reply(&c).unwrap().id, "two");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reply_reaches_the_running_version_while_an_update_waits_and_never_the_update() {
+        let dir = test_dir("data-waiting");
+        let config = dir.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(dir.join("work/data")).unwrap();
+        std::fs::write(dir.join("work/data/x.json"), "1").unwrap();
+        let config_path = config.join("config.mr");
+        std::fs::write(
+            &config_path,
+            "import editor\npub pure fn config() -> editor.EditorConfig { editor.EditorConfig() }",
+        )
+        .unwrap();
+        grant(&config, "[plugins.proof]\nfiles = [\"data/\"]\n");
+        let mut c = Controller::new(ControllerOptions {
+            config_path: Some(config_path),
+            ..ControllerOptions::isolated(dir.join("work"))
+        });
+        c.offline = true;
+        c.open_scratch("first", "a", LanguageId::Plain);
+        let path = dir.join("proof.mr");
+        std::fs::write(&path, PLUGIN).unwrap();
+        c.plugins.load_from_file("proof", &path).unwrap();
+        c.plugins.approve_plugin("proof").unwrap();
+
+        c.dispatch_plugin_action("proof", Action::new("before"));
+        let update = PLUGIN
+            .replace("uses [", "uses [editor.git_commit, ")
+            .replace(
+                "    state\n}",
+                "    let _ = editor.git_commit(\"x\")\n    state\n}",
+            );
+        std::fs::write(&path, update).unwrap();
+        c.plugins.reload_plugin("proof").unwrap();
+        assert!(c.plugins.plugin("proof").unwrap().has_pending_reload());
+        settle(&mut c);
+        assert_eq!(reply(&c).unwrap().id, "before");
+        c.dispatch_plugin_action("proof", Action::new("meanwhile"));
+        settle(&mut c);
+        assert_eq!(reply(&c).unwrap().id, "meanwhile");
+
+        c.dispatch_plugin_action("proof", Action::new("late"));
+        c.plugins.approve_plugin("proof").unwrap();
+        settle(&mut c);
+        assert_eq!(reply(&c).unwrap().id, "meanwhile");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

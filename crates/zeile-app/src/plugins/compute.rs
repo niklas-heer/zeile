@@ -4,6 +4,7 @@ use super::{BufferId, Controller, Revision, Severity, WorkRequest};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use zeile_plugin_host::PluginVersion;
 use zeile_protocol::WorkReply;
 use zeile_ui_rune::UiWaker;
 
@@ -12,8 +13,7 @@ type Output = Result<WorkReply, String>;
 type Job = Box<dyn FnOnce() -> Output + Send>;
 struct Target {
     plugin: String,
-    generation: u64,
-    hash: String,
+    version: PluginVersion,
     source: Option<(BufferId, Revision)>,
 }
 
@@ -36,14 +36,12 @@ struct Schedule {
 }
 
 impl Target {
+    /// The version that asked still runs, whatever waits for approval next to it.
     fn current(&self, c: &Controller) -> bool {
         self.source == c.source_revision()
-            && c.plugins.plugin(&self.plugin).is_some_and(|p| {
-                p.is_runnable()
-                    && !p.has_pending_reload()
-                    && p.generation == self.generation
-                    && p.sha256 == self.hash
-            })
+            && c.plugins
+                .plugin(&self.plugin)
+                .is_some_and(|p| p.is_runnable() && p.version() == self.version)
     }
 }
 
@@ -108,8 +106,7 @@ impl Controller {
         };
         let target = Target {
             plugin: plugin.into(),
-            generation: p.generation,
-            hash: p.sha256.clone(),
+            version: p.version(),
             source,
         };
         if self.extensions.compute.is_none() {
@@ -143,11 +140,7 @@ impl Controller {
         if source != self.source_revision() {
             return;
         }
-        let Some(p) = self
-            .plugins
-            .plugin(plugin)
-            .filter(|p| p.is_runnable() && !p.has_pending_reload())
-        else {
+        let Some(p) = self.plugins.plugin(plugin).filter(|p| p.is_runnable()) else {
             return;
         };
         let Ok(Schedule { delay_ms, count }) = serde_json::from_str(&req.payload_json) else {
@@ -176,8 +169,7 @@ impl Controller {
         timers.push(Timer {
             target: Target {
                 plugin: plugin.into(),
-                generation: p.generation,
-                hash: p.sha256.clone(),
+                version: p.version(),
                 source,
             },
             id: req.id,
@@ -318,6 +310,62 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.Plug
         c.poll_timers_at(due + Duration::from_secs(32));
         assert!(c.extensions.timers.is_empty());
         assert_eq!(c.plugins.plugin("proof").unwrap().state.json, "2");
+    }
+
+    #[test]
+    fn a_waiting_update_keeps_what_the_running_version_started() {
+        let dir = test_dir("waiting-update");
+        let mut c = Controller::new(ControllerOptions::isolated(&dir));
+        c.open_scratch("first", "a", LanguageId::Plain);
+        let source = PLUGIN.replace(
+            r#"let _ = editor.request_work(editor.WorkRequest(id: a.name, kind: "zeile.compute"))"#,
+            r#"let _ = editor.request_work(if a.name == "timer" { editor.timer("count", 100, 5) } else { editor.WorkRequest(id: a.name, kind: "zeile.compute") })"#,
+        );
+        let path = dir.join("proof.mr");
+        std::fs::write(&path, &source).unwrap();
+        c.plugins.load_from_file("proof", &path).unwrap();
+        c.plugins.approve_plugin("proof").unwrap();
+        c.dispatch_plugin_action("proof", Action::new("timer"));
+        c.dispatch_plugin_action("proof", Action::new("before"));
+
+        let update = source
+            .replace(
+                "uses [editor.request_work",
+                "uses [editor.git_commit, editor.request_work",
+            )
+            .replace(
+                "    state\n}",
+                "    let _ = editor.git_commit(\"x\")\n    state\n}",
+            );
+        std::fs::write(&path, update).unwrap();
+        c.plugins.reload_plugin("proof").unwrap();
+        assert!(c.plugins.plugin("proof").unwrap().has_pending_reload());
+        let state = |c: &Controller| c.plugins.plugin("proof").unwrap().state.json.clone();
+        let reply = |c: &mut Controller| {
+            let start = Instant::now();
+            while c.extensions.compute.as_ref().unwrap().pending != 0 {
+                c.poll_compute();
+                assert!(start.elapsed().as_secs() < 5);
+                std::thread::yield_now();
+            }
+        };
+        reply(&mut c);
+        assert_eq!(state(&c), "42", "a reply it asked for before");
+        c.poll_timers_at(Instant::now() + Duration::from_secs(1));
+        assert_eq!(state(&c), "1", "its timer goes on");
+        c.dispatch_plugin_action("proof", Action::new("meanwhile"));
+        reply(&mut c);
+        assert_eq!(state(&c), "42", "and it can ask for more");
+
+        // Once the update runs, nothing the old version asked for reaches it.
+        c.poll_timers_at(Instant::now() + Duration::from_secs(2));
+        assert_eq!(state(&c), "2");
+        c.dispatch_plugin_action("proof", Action::new("late"));
+        c.plugins.approve_plugin("proof").unwrap();
+        reply(&mut c);
+        c.poll_timers_at(Instant::now() + Duration::from_secs(9));
+        assert_eq!(state(&c), "2");
+        assert!(c.extensions.timers.is_empty());
     }
 
     #[test]
