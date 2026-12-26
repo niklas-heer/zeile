@@ -986,6 +986,23 @@ impl PluginSupervisor {
             .collect()
     }
 
+    /// The other modules of the same live session that wait with the same source as `name`.
+    #[must_use]
+    pub fn live_copies(&self, name: &str) -> Vec<String> {
+        let waiting = |name: &str| {
+            let live = self.plugins.get(name)?.live()?;
+            Some((&live.session, self.pending_approval(name)?.source_hash))
+        };
+        let Some(source) = waiting(name) else {
+            return Vec::new();
+        };
+        let others = self.plugins.keys().filter(|other| *other != name);
+        others
+            .filter(|other| waiting(other).as_ref() == Some(&source))
+            .cloned()
+            .collect()
+    }
+
     /// Approve exactly what the user saw: the pending source `expected_hash` needing at
     /// most `expected_caps` (the prompt's [`ApprovalRequest::added_capabilities`]).
     ///

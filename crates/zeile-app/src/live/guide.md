@@ -85,7 +85,7 @@ test "it counts, stops and goes on from there" {
 
 Put it with the place `right`. The word `sidebar` in the source is the shape, a narrow panel; `canvas` is a full page. `title` is the heading above the panel, so do not repeat it inside.
 
-`timer(id, delay_ms, count)` sends `WorkDone(id, tick)` up to `count` times. The tick starts at 1 again with every start, so count in your own state as above. Only a press can start a timer. It runs on while the person edits. It ends without a word when you put a new version, so keep the start button in reach.
+`timer(id, delay_ms, count)` sends `WorkDone(id, tick)` up to `count` times. The tick starts at 1 again with every start, so count in your own state as above. Only a press can start a timer. It runs on while the person edits. It ends without a word when another version takes over, be it a new one or an undo, so keep the start button in reach.
 
 Tests run on every put, and a failing test refuses the change. All `mock` lines come first in a test, before any `let` or `assert`. Mock every function of the editor that the test reaches.
 
@@ -181,7 +181,7 @@ test "a press inserts at the caret" {
 - Lists have `map`, `filter`, `fold`, `any`, `all`, `sort_by_key`, `slice(start, end)`, `join(", ")`. Closures look like `|x| x + 1`.
 - Strings have `trim`, `split`, `lines`, `starts_with`, `contains` and `replace`. `parse_int()` and `slice(start, end)` give an `Option`.
 - Every node needs a unique, stable `id`. Colors come from `face`, never from hex values.
-- Icons: `check`, `x`, `plus`, `minus`, `play`, `pause`, `refresh-cw`, `search`, `info`, `triangle-alert`, `circle-check`, `clock`, `timer`, `calendar`, `file`, `folder`, `text`, `list-todo`, `bar-chart`, `git-branch`, `star`, `trash`, `settings`, `link`. Other names draw nothing.
+- Icons: `check`, `x`, `plus`, `minus`, `play`, `pause`, `refresh-cw`, `search`, `info`, `triangle-alert`, `circle-check`, `clock`, `timer`, `calendar`, `file`, `folder`, `text`, `list-todo`, `bar-chart`, `git-branch`, `star`, `trash`, `settings`, `link`. There are more. A name that does not exist draws nothing, and the reply to your put says so.
 
 ## What you cannot do
 

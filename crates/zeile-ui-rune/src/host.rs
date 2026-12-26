@@ -41,6 +41,9 @@ pub trait EditorHost: std::any::Any {
     fn live(&self) -> Option<&LiveUi> {
         None
     }
+    /// The person pressed a key, wherever it goes. What an agent wants to ask them waits for
+    /// a pause.
+    fn typed(&mut self) {}
     /// Consume a request to open the Ask field, from the palette or a key binding.
     fn take_live_ask_request(&mut self) -> bool {
         false

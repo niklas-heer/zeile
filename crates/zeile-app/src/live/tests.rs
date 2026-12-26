@@ -1270,19 +1270,31 @@ fn a_permission_is_asked_once_and_never_answered_by_typing() {
     }
     let still = w.c.capability_prompt().and_then(|p| p.ask.clone());
     assert!(still.is_some_and(|ask| !ask.on_yes && !ask.ready));
-    // A key typed in passing neither aims nor fires the one after it.
-    w.rest();
-    w.key(KeyInput::new(LogicalKey::Tab));
-    w.key(KeyInput::new(LogicalKey::Enter));
-    w.key(KeyInput::new(LogicalKey::Enter));
-    assert!(
+    // Nor do the keys that move the cursor, and typing on takes an aim back.
+    let aimed = |w: &Window| {
         w.c.capability_prompt()
             .unwrap()
             .ask
             .as_ref()
             .unwrap()
             .on_yes
-    );
+    };
+    w.rest();
+    w.key(KeyInput::new(LogicalKey::Down));
+    assert!(!aimed(&w));
+    w.key(KeyInput::new(LogicalKey::Right));
+    assert!(!aimed(&w), "not while it takes no answer");
+    w.rest();
+    w.key(KeyInput::new(LogicalKey::Right));
+    assert!(aimed(&w));
+    w.key(KeyInput::char('j'));
+    assert!(!aimed(&w));
+    // A key typed in passing neither aims nor fires the one after it.
+    w.rest();
+    w.key(KeyInput::new(LogicalKey::Tab));
+    w.key(KeyInput::new(LogicalKey::Enter));
+    w.key(KeyInput::new(LogicalKey::Enter));
+    assert!(aimed(&w));
     w.c.decide_capabilities("live_mark", true);
     assert!(
         w.c.capability_prompt().is_some(),
@@ -1337,6 +1349,20 @@ fn a_permission_is_asked_once_and_never_answered_by_typing() {
     w.c.live.denied_at = None;
     w.rest();
     assert!(w.c.capability_prompt().is_some());
+
+    // A copy under another name goes with it, and what ran before it stays.
+    let calm = tally("copy", 1);
+    w.module(&mut agent, put("copy", &calm, None, LivePlace::Right));
+    assert!(w.docked("live_copy"));
+    w.module(&mut agent, change("copy", &again, 1));
+    w.module(&mut agent, put("third", &again, None, LivePlace::Right));
+    w.rest();
+    w.key(KeyInput::new(LogicalKey::Escape));
+    assert!(w.docked("live_copy"));
+    assert!(w.c.plugins.plugin("live_third").is_none());
+    w.c.live.denied_at = None;
+    w.rest();
+    assert!(w.c.capability_prompt().is_none(), "nothing is left to ask");
 
     // Some things are never on offer.
     let manage = acting(

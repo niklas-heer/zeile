@@ -124,6 +124,7 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> Option<bool
         return Some(true);
     }
     s.live.typed_at = Some(tx.clock());
+    s.host.typed();
     // A click may just have ended pointing. This key is for the field already.
     ask::after_pointing(s, tx);
     // Approval and quit prompts own the keyboard.
@@ -183,6 +184,7 @@ pub(crate) fn on_ime(s: &mut UiState, ev: &Ime, tx: &mut Tx) -> Option<bool> {
         return Some(true);
     }
     s.live.typed_at = Some(tx.clock());
+    s.host.typed();
     ask::on_ime(s, ev, tx)
 }
 

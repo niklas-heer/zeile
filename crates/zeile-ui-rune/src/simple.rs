@@ -65,6 +65,7 @@ pub struct SimpleHost {
     pane_replacement: Option<String>,
     live: Option<LiveUi>,
     live_ask: bool,
+    typed: usize,
     live_layouts: Vec<(u64, Vec<LiveModuleLayout>)>,
 }
 
@@ -91,6 +92,11 @@ impl SimpleHost {
     pub fn set_live(&mut self, live: Option<LiveUi>) {
         self.live = live;
         self.version += 1;
+    }
+
+    /// How many keys the host was told about by [`EditorHost::typed`].
+    pub fn typed_keys(&self) -> usize {
+        self.typed
     }
 
     /// Asks the UI to open the Ask field, as the palette command does.
@@ -861,6 +867,10 @@ impl EditorHost for SimpleHost {
 
     fn live(&self) -> Option<&LiveUi> {
         self.live.as_ref()
+    }
+
+    fn typed(&mut self) {
+        self.typed += 1;
     }
 
     fn take_live_ask_request(&mut self) -> bool {

@@ -167,14 +167,14 @@ While a client is connected or a live module runs, a bar at the bottom of the wi
 
 | Action | What it does | Command line |
 | --- | --- | --- |
-| **Undo** | Takes back the last change: code, saved state and place. To go back further, click an older change in the bar and choose **Undo newer changes**. | `:live undo` |
+| **Undo** | Takes back the last change: code, saved state and place. To go back further, click an older change in the bar and choose the button that undoes the newer ones. | `:live undo` |
 | **Pause** | Hides and stops all live modules and look changes, and refuses new ones. Your files are not affected. | `:live pause` |
 | **Resume** | Brings them back. | `:live resume` |
-| **Keep** | Turns live modules into plugins after you approve them. | `:live keep` |
+| **Keep** | Turns live modules into plugins after you approve them. If only the look changed, it writes that to `config.mr`. | `:live keep` |
 | **Keep the look** | Writes look changes to `config.mr`. Click a look change in the bar to find this button. | `:live keep look` |
 | **End** | Disconnects the clients and removes everything you did not keep. The button asks for a second click if there is something to lose. | `:live end` |
 
-`Ctrl+Alt+Escape` pauses at any time, also while Zeile asks you something. Use it when a module gets in your way. Resuming takes a click or the command.
+`Ctrl+Alt+Escape` pauses at any time, also while Zeile asks you something. Use it when a module gets in your way. If a client is just asking to connect, this also denies it. Resuming takes a click or the command.
 
 `:live end` ends at once, without a second question.
 
@@ -186,7 +186,7 @@ A live module stays when its client disconnects. You can still undo, keep or end
 
 You choose one of two answers when a client connects.
 
-- **Allow the interface only.** The client can add panels, items, marks and commands. It can change the look, move the cursor, and read the open file. It also sees the file names, Git status and problems of your project. It cannot change your text.
+- **Allow the interface only.** The client can add panels, items, marks and commands. It can change the look, move the cursor, and read the open file. It also sees the file names, Git status and problems of your project and your usage statistics. It can store data of its own. It cannot change your text.
 - **Allow the interface and text edits.** The same, and its buttons may edit open files when you press them.
 
 If you choose **Deny**, Zeile refuses that client for 20 seconds without asking you again. An agent that you started outside Zeile has to be restarted before it can ask once more.
@@ -194,11 +194,11 @@ If you choose **Deny**, Zeile refuses that client for 20 seconds without asking 
 Some things need another answer from you for each module:
 
 - edit an open file, if you allowed the interface only
-- read other files, fetch a web page, or read a terminal or an agent's conversation
+- read other files, fetch a web page, or read a terminal, a pull request or an agent's conversation
 - run something in a terminal, change Git or a pull request, or switch the project
 - send a signal to an installed plugin
 
-The permission window for a live module cannot be answered by accident while you type. **Deny** is selected first. Move with `Tab` or the arrow keys and press Enter.
+The permission window for a live module waits until you stop typing, and is made so that typing on does not allow anything. **Deny** is selected first. Choose with `Tab` or the left and right arrow keys, wait half a second and press Enter. Any other key goes back to **Deny**.
 
 If you deny this, the agent cannot send the same code again on its own. Ask the agent for it again if you change your mind, and Zeile shows the question once more.
 

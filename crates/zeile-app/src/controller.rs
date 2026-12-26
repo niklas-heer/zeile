@@ -69,7 +69,7 @@ const MAX_PREFETCHED_DIFFS: usize = 24;
 pub(crate) const PROMPT_GUARD: Duration = Duration::from_millis(500);
 /// How long the choice of a prompt about an agent's work must rest before a key takes it.
 /// A Tab typed in passing must not aim the Enter after it.
-const CHOICE_REST: Duration = Duration::from_millis(250);
+const CHOICE_REST: Duration = PROMPT_GUARD;
 
 /// How the controller starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1126,6 +1126,12 @@ impl Controller {
         } else {
             self.prompt = None;
             let live = self.is_live(plugin);
+            // The same source under another name would only ask the same again.
+            for copy in self.plugins.live_copies(plugin) {
+                if self.plugins.deny_pending(&copy).is_ok() {
+                    self.live_denied(&copy);
+                }
+            }
             match self.plugins.deny_pending(plugin) {
                 Ok(_) if live => {
                     self.live_denied(plugin);
@@ -2896,17 +2902,12 @@ impl Controller {
         };
         let plugin = state.ui.plugin.clone();
         let plain = !key.ctrl && !key.alt && !key.super_key;
+        let armed = state.armed();
         let answer = if let Some(ask) = &mut state.ui.ask {
-            // An agent decides when this one appears, so no letter answers it.
+            // An agent decides when this one appears, so no letter answers it, and keys
+            // that may be meant for the text do not even aim.
             match (key.key, key.printable_char()) {
-                (
-                    LogicalKey::Tab
-                    | LogicalKey::Left
-                    | LogicalKey::Right
-                    | LogicalKey::Up
-                    | LogicalKey::Down,
-                    _,
-                ) => {
+                (LogicalKey::Tab | LogicalKey::Left | LogicalKey::Right, _) if plain && armed => {
                     ask.on_yes = !ask.on_yes;
                     state.moved_at = Some(Instant::now());
                     self.bump();
@@ -2917,7 +2918,10 @@ impl Controller {
                     .is_none_or(|at| at.elapsed() >= CHOICE_REST)
                     .then_some(ask.on_yes),
                 (LogicalKey::Escape, _) => Some(false),
-                _ => None,
+                _ => {
+                    ask.on_yes = false;
+                    None
+                }
             }
         } else {
             match (key.key, key.printable_char()) {
@@ -2927,7 +2931,7 @@ impl Controller {
             }
         };
         match answer {
-            Some(approve) if plain && state.armed() => self.decide_capabilities(&plugin, approve),
+            Some(approve) if plain && armed => self.decide_capabilities(&plugin, approve),
             _ => {
                 state.opened_at = Instant::now();
                 self.settle_prompt();
@@ -3323,6 +3327,10 @@ impl EditorHost for Controller {
 
     fn live(&self) -> Option<&LiveUi> {
         self.live_ui()
+    }
+
+    fn typed(&mut self) {
+        self.studio.last_input = Some(Instant::now());
     }
 
     fn take_live_ask_request(&mut self) -> bool {

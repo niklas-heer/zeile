@@ -1282,6 +1282,15 @@ impl Controller {
         self.status(Severity::Info, "Live changes are on again");
     }
 
+    /// Hands a wish to an agent and says why when none took it.
+    fn wish(&mut self, text: String) -> bool {
+        let asked = self.ask_live_agent(text);
+        if let Err(e) = &asked {
+            self.toast("warning", "Could not ask", e);
+        }
+        asked.is_ok()
+    }
+
     /// What the window's own controls ask for. Nothing a plugin draws can send these.
     pub(crate) fn live_command(&mut self, cmd: LiveCmd) {
         if self.live.ui.is_none() {
@@ -1289,10 +1298,9 @@ impl Controller {
         }
         match cmd {
             LiveCmd::Ask(text) => {
-                if let Err(e) = self.ask_live_agent(text) {
+                if !self.wish(text) {
                     self.live.refused_asks += 1;
                     self.live.changed();
-                    self.toast("warning", "Could not ask", &e);
                 }
             }
             LiveCmd::Eval(expression) => self.evaluate_line(expression),
@@ -1316,7 +1324,11 @@ impl Controller {
         let (verb, rest) = arg.split_once(' ').unwrap_or((arg, ""));
         match verb {
             "" | "ask" if rest.trim().is_empty() => self.live.ask_requested = true,
-            "ask" => self.live_command(LiveCmd::Ask(rest.trim().to_owned())),
+            "ask" => {
+                // Not a wish of the Ask field, so none goes back to it.
+                self.wish(rest.trim().to_owned());
+                self.publish_live();
+            }
             "undo" => self.live_command(LiveCmd::Undo { to: None }),
             "pause" => self.live_command(LiveCmd::Pause),
             "resume" => self.live_command(LiveCmd::Resume),

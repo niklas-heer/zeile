@@ -484,6 +484,23 @@ fn each_scope_has_its_own_button() {
         scope: LiveScope::Interface,
     };
     assert_eq!(live_commands(&rt), [granted]);
+    // Typing on takes an aim back.
+    let mut rt = runtime(asking());
+    wait(&mut rt, 0.7);
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Text("j".into()));
+    wait(&mut rt, 0.7);
+    press(&mut rt, Key::Enter);
+    assert_eq!(live_commands(&rt), [LiveCmd::Deny { id: 7 }]);
+}
+
+#[test]
+fn typing_a_wish_counts_as_typing() {
+    let mut rt = runtime(connected(1));
+    open_ask(&mut rt);
+    let before = host(&rt).typed_keys();
+    press(&mut rt, Key::Text("a".into()));
+    assert!(host(&rt).typed_keys() > before);
 }
 
 #[test]

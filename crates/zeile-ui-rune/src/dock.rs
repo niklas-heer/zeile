@@ -254,7 +254,12 @@ fn detach<const I: usize>(s: &mut UiState, tx: &mut Tx) {
     }
     let spec = rune::SharedWindowSpec::new(
         format!("zeile-panel-{I}"),
-        format!("Zeile · {}", crate::live::panel_name(&name, &panel.title)),
+        // The byline is inside. The system shows only this, and an agent may write the title.
+        format!(
+            "Zeile · {}",
+            crate::live::origin(&name)
+                .unwrap_or_else(|| crate::live::panel_name(&name, &panel.title))
+        ),
         (460., 570.),
         detached_view::<I>,
     )

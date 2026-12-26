@@ -21,7 +21,7 @@ pub(super) const ARM_SECS: f64 = 0.5;
 /// How long the person must have stopped typing before the prompt appears.
 const PAUSE_SECS: f64 = 0.8;
 /// How long focus must rest on a button before a key presses it.
-const REST_SECS: f64 = 0.25;
+const REST_SECS: f64 = ARM_SECS;
 const CARD_W: f32 = 460.0;
 
 const DENY: &str = "live-grant-deny";
@@ -112,7 +112,8 @@ pub(super) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) {
     let Some(shown) = &mut s.live.grant.shown else {
         return;
     };
-    let armed = now >= shown.armed_at.max(shown.moved_at + REST_SECS) && !tx.key_repeat();
+    let aims = now >= shown.armed_at && !tx.key_repeat();
+    let armed = aims && now >= shown.moved_at + REST_SECS;
     let plain_key = ev.mods == Mods::default();
     let step = match ev.key {
         Key::Tab if ev.mods.shift => Some(CHOICES.len() - 1),
@@ -120,7 +121,7 @@ pub(super) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) {
         Key::Left | Key::Up => Some(CHOICES.len() - 1),
         _ => None,
     };
-    if let Some(step) = step {
+    if let Some(step) = step.filter(|_| aims && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd) {
         shown.focus = (shown.focus + step) % CHOICES.len();
         shown.moved_at = now;
         tx.focus(CHOICES[shown.focus], true);
@@ -134,6 +135,10 @@ pub(super) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) {
         answer(s, 0);
     } else {
         // Someone is typing: this is not an answer, and neither is what follows at once.
+        if !press {
+            shown.focus = 0;
+            tx.focus(DENY, true);
+        }
         shown.armed_at = now + ARM_SECS;
         tx.wake_after(std::time::Duration::from_secs_f64(ARM_SECS));
     }
