@@ -18,6 +18,7 @@ mod place;
 mod pulse;
 
 use rune::{Cx, El, Ime, Key, KeyEvent, Mods, Tx, el};
+use zeile_protocol::EditorLayout;
 
 pub(crate) use bar::pressable;
 pub(crate) use grant::SHIELD;
@@ -335,8 +336,8 @@ pub(crate) fn toast_lift(s: &UiState, cx: &Cx<UiState>, toast_w: f32) -> f32 {
 }
 
 /// What an agent said when it was done, to go with the toasts.
-pub(crate) fn news(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
-    news::card(s, t, cx)
+pub(crate) fn news(s: &UiState, t: &Theme, cx: &Cx<UiState>, layout: &EditorLayout) -> Option<El> {
+    news::card(s, t, cx, layout)
 }
 
 /// The violet dot of someone at work, or its outline while they wait.

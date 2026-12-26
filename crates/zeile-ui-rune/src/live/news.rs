@@ -6,7 +6,7 @@
 use rune::tok::TextStyle;
 use rune::{Cx, El, Tx, col, el, row, text};
 use zeile_core::BufferKind;
-use zeile_protocol::PanelLayout;
+use zeile_protocol::{EditorLayout, PanelLayout, SidebarSide};
 
 use super::{LiveCmd, LiveNews, ask, bar, mark, plain, pulse, send};
 use crate::host::UiCommand;
@@ -17,8 +17,10 @@ use crate::theme::Theme;
 
 pub(super) const CARD: &str = "live-news";
 
+type Slots = [Option<(String, SidebarSide)>; 4];
+
 /// Where the module `plugin` draws a panel, by its layout key.
-fn panel_key(s: &UiState, plugin: &str) -> Option<String> {
+fn panel_key(s: &UiState, slots: &Slots, plugin: &str) -> Option<String> {
     if let Some(p) = s.host.sidebar().iter().find(|p| p.plugin == plugin) {
         return Some(if p.document.panel_layout() == PanelLayout::Canvas {
             "canvas".to_owned()
@@ -26,7 +28,6 @@ fn panel_key(s: &UiState, plugin: &str) -> Option<String> {
             format!("sidebar-{plugin}")
         });
     }
-    let slots = crate::dock::slots(s, &s.host.chrome().layout);
     if let Some(i) = slots
         .iter()
         .position(|slot| slot.as_ref().is_some_and(|(name, _)| name == plugin))
@@ -47,7 +48,8 @@ fn pane_of(s: &UiState, plugin: &str) -> Option<zeile_core::PaneId> {
 
 /// Goes to the panel of `plugin`, because the person asked to.
 fn show(s: &mut UiState, plugin: &str, client: &str, tx: &mut Tx) {
-    let Some(key) = panel_key(s, plugin) else {
+    let slots = crate::dock::slots(s, &s.host.chrome().layout);
+    let Some(key) = panel_key(s, &slots, plugin) else {
         return;
     };
     if let Some(pane) = pane_of(s, plugin) {
@@ -64,7 +66,7 @@ pub(super) fn shown(s: &UiState) -> bool {
     s.host.live().is_some_and(|live| live.news.is_some())
 }
 
-pub(super) fn card(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
+pub(super) fn card(s: &UiState, t: &Theme, cx: &Cx<UiState>, layout: &EditorLayout) -> Option<El> {
     let news = s.host.live()?.news.as_ref()?;
     s.focus_zones.borrow_mut().push(CARD.to_owned());
     let id = news.id;
@@ -81,8 +83,9 @@ pub(super) fn card(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
     };
     let said = plain(&news.text, 320);
     // Only what is on screen can be shown.
+    let slots = crate::dock::slots(s, layout);
     let there = news.modules.iter().find(|plugin| {
-        panel_key(s, plugin)
+        panel_key(s, &slots, plugin)
             .and_then(|key| cx.window_layout(&key))
             .is_some_and(|[_, _, w, h]| w > 1.0 && h > 1.0)
     });
