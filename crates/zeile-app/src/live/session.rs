@@ -218,6 +218,16 @@ impl Controller {
         self.live.changed();
     }
 
+    /// The Ask field names the agent that gets the next wish, also while Agent Studio is
+    /// closed, so it has to follow when that is another one.
+    pub(crate) fn check_ask_target(&mut self) {
+        if let Some(ui) = self.live_ui()
+            && ui.ask_to != self.live_ask_target()
+        {
+            self.live.changed();
+        }
+    }
+
     pub(super) fn hello(&mut self, caller: Caller, request: LiveRequest) {
         let LiveRequest::Hello {
             protocol,
@@ -375,6 +385,12 @@ impl Controller {
             .flat_map(|s| s.conns.iter().copied())
             .collect::<Vec<_>>();
         self.hang_up(&conns);
+        self.sweep_sessions();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_live_link(&self, thread: &str) -> bool {
+        self.live.sessions.links.iter().any(|l| l.thread == thread)
     }
 
     fn hang_up(&mut self, conns: &[LiveConn]) {

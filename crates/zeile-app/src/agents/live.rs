@@ -2,7 +2,7 @@
 //! field that hands an agent a wish without leaving the document.
 //!
 //! A grant lives in memory only and ends when the person switches it off, settles or
-//! deletes the thread, or quits. Every turn gets a fresh token.
+//! deletes the thread, or quits. Every turn gets a fresh token, which ends with the turn.
 
 use super::*;
 use zeile_protocol::live::LiveScope;
@@ -38,12 +38,6 @@ struct Grant {
 impl Live {
     pub(super) fn scope(&self, thread: &str) -> Option<LiveScope> {
         self.threads.get(thread).map(|grant| grant.scope)
-    }
-
-    pub(super) fn turn_ended(&mut self, thread: &str) {
-        if let Some(grant) = self.threads.get_mut(thread) {
-            grant.connected = None;
-        }
     }
 
     /// The next turn of `thread` answers the Ask field.
@@ -99,15 +93,62 @@ impl AgentStudio {
             .map_or_else(|| provider_short(provider), |p| p.name.clone())
     }
 
-    /// The thread a wish goes to: the open one if it is live, else the one that is live
-    /// and was used last.
-    fn live_thread(&self) -> Option<&AgentThread> {
-        self.threads
+    /// Who gets a wish from the Ask field: of the live threads of the project in `root`,
+    /// the open one or else the one used last. Without any, a new thread with the person's
+    /// default provider.
+    fn ask_target(&self, root: &Path) -> Result<AskTarget<'_>, String> {
+        let live = self
+            .threads
             .iter()
-            .filter(|t| !t.settled && self.live.threads.contains_key(&t.id))
-            .max_by_key(|t| (t.id == self.active, t.updated_ms))
+            .filter(|t| !t.settled && t.project_path == root)
+            .filter(|t| self.live.threads.contains_key(&t.id))
+            .max_by_key(|t| (t.id == self.active, t.updated_ms));
+        if let Some(t) = live {
+            let waits = self.queued.get(&t.id).is_some_and(|q| !q.ask || q.paused);
+            if busy(t) && waits && !self.can_steer(t) {
+                return Err(QUEUE_FULL.into());
+            }
+            return Ok(AskTarget::Thread(t));
+        }
+        let ready = |p: &&ProviderStatus| p.available;
+        let provider = self
+            .providers
+            .iter()
+            .filter(ready)
+            .find(|p| p.id == self.prefs.preferred_provider)
+            .or_else(|| {
+                self.providers
+                    .iter()
+                    .filter(ready)
+                    .find(|p| live_agent_support(&p.id).is_ok())
+            })
+            .ok_or("Install Claude Code, Codex or Pi first, so that Zeile has an agent to ask")?;
+        // Someone else's agent must not get the wish instead, so this is not a fallback.
+        live_agent_support(&provider.id)
+            .map_err(|why| format!("{why}. Choose Claude Code, Codex or Pi in Agent Studio"))?;
+        Ok(AskTarget::New(provider))
+    }
+
+    /// Whether the running turn of `t` takes a wish at once.
+    fn can_steer(&self, t: &AgentThread) -> bool {
+        t.provider_id == "pi"
+            && t.status == ThreadStatus::Working
+            && !self.steering.contains_key(&t.id)
+            && self
+                .live
+                .threads
+                .get(&t.id)
+                .is_some_and(|grant| grant.connected.is_some())
     }
 }
+
+enum AskTarget<'a> {
+    Thread(&'a AgentThread),
+    New(&'a ProviderStatus),
+}
+
+const QUEUE_FULL: &str =
+    "One message already waits for this agent. Try again after its current turn";
 
 fn busy(t: &AgentThread) -> bool {
     matches!(
@@ -139,12 +180,39 @@ impl Controller {
         }
         self.agents.live.allow(&id, scope);
         // Allowing less counts at once. Allowing more waits for the next turn's token.
-        if let Some(grant) = self.agents.live.threads.get_mut(&id)
-            && grant.connected == Some(LiveScope::Edit)
-            && scope == LiveScope::Interface
-        {
+        let connected = self.agents.live.threads.get(&id).and_then(|g| g.connected);
+        if scope == LiveScope::Interface && connected != Some(LiveScope::Interface) {
+            self.disconnect_agent(&id);
+        }
+    }
+
+    /// The running turn of thread `id` can no longer reach the window, or there is none
+    /// any more. The grant stays for the next turn, and so does what the agent made.
+    ///
+    /// A turn's last event cannot come after the next one started: the hub refuses a new
+    /// turn until that event was taken from it.
+    pub(super) fn disconnect_agent(&mut self, id: &str) {
+        if let Some(grant) = self.agents.live.threads.get_mut(id) {
             grant.connected = None;
-            self.revoke_live_link(&id);
+        }
+        self.revoke_live_link(id);
+    }
+
+    /// The services that ran the agents are gone, and the last events of their turns too.
+    pub(crate) fn end_agent_turns(&mut self) {
+        if !self.agents_live() {
+            return;
+        }
+        let running: Vec<_> = self
+            .agents
+            .threads
+            .iter()
+            .filter(|t| busy(t))
+            .map(|t| t.id.clone())
+            .collect();
+        for id in running {
+            let why = "Stopped because you opened another project";
+            self.apply_agent_event(&id, AgentStreamEvent::Failed(why.into()));
         }
     }
 
@@ -186,6 +254,16 @@ impl Controller {
         Ok(link)
     }
 
+    /// The name of the agent [`Self::ask_live_agent`] would hand the next wish to, `None`
+    /// if it would refuse.
+    pub(crate) fn live_ask_target(&self) -> Option<String> {
+        let provider = match self.agents.ask_target(&self.root).ok()? {
+            AskTarget::Thread(t) => &t.provider_id,
+            AskTarget::New(provider) => &provider.id,
+        };
+        Some(self.agents.agent_name(provider))
+    }
+
     /// Hands a wish from the Ask field to the live agent, or to a new thread with the
     /// person's default provider. Never opens the Studio, moves focus or touches a draft.
     pub(crate) fn ask_live_agent(&mut self, text: String) -> Result<(), String> {
@@ -193,8 +271,13 @@ impl Controller {
         if wish.is_empty() {
             return Err("Write what should change".into());
         }
-        let Some(t) = self.agents.live_thread() else {
-            return self.ask_new_agent(wish);
+        let t = match self.agents.ask_target(&self.root)? {
+            AskTarget::Thread(t) => t,
+            AskTarget::New(provider) => {
+                let provider = provider.clone();
+                self.ask_new_agent(wish, &provider);
+                return Ok(());
+            }
         };
         let (id, name) = (t.id.clone(), self.agents.agent_name(&t.provider_id));
         let told = if busy(t) {
@@ -213,29 +296,8 @@ impl Controller {
         self.start_turn(id.to_owned(), wish.to_owned(), Vec::new(), true);
     }
 
-    fn ask_new_agent(&mut self, wish: &str) -> Result<(), String> {
-        let a = &self.agents;
-        let ready = |p: &&ProviderStatus| p.available;
-        let provider = a
-            .providers
-            .iter()
-            .filter(ready)
-            .find(|p| p.id == a.prefs.preferred_provider)
-            .or_else(|| {
-                a.providers
-                    .iter()
-                    .filter(ready)
-                    .find(|p| live_agent_support(&p.id).is_ok())
-            })
-            .ok_or("Install Claude Code, Codex or Pi first, so that Zeile has an agent to ask")?;
-        // Someone else's agent must not get the wish instead, so this is not a fallback.
-        live_agent_support(&provider.id)
-            .map_err(|why| format!("{why}. Choose Claude Code, Codex or Pi in Agent Studio"))?;
-        let (provider, name, model) = (
-            provider.id.clone(),
-            provider.name.clone(),
-            a.preferred_model(provider),
-        );
+    fn ask_new_agent(&mut self, wish: &str, provider: &ProviderStatus) {
+        let (name, model) = (provider.name.clone(), self.agents.preferred_model(provider));
         let id = self.agents.next_id();
         let now = now_ms();
         // Not `insert`: that would select the thread and swap the composer under a draft.
@@ -256,7 +318,7 @@ impl Controller {
                     .chars()
                     .take(TITLE_CHARS)
                     .collect(),
-                provider_id: provider,
+                provider_id: provider.id.clone(),
                 model,
                 created_ms: now,
                 updated_ms: now,
@@ -280,38 +342,25 @@ impl Controller {
         self.start_asked_turn(&id, wish);
         self.status(Severity::Info, format!("Asked {name}"));
         self.agents_changed();
-        Ok(())
     }
 
     /// Steers a running Pi turn, else queues the wish behind the turn.
     fn ask_busy_agent(&mut self, id: &str, wish: &str, name: &str) -> Result<String, String> {
-        let connected = self
-            .agents
-            .live
-            .threads
-            .get(id)
-            .is_some_and(|grant| grant.connected.is_some());
         let Some(t) = self.agents.thread(id) else {
             return Err("The live thread is gone".into());
         };
-        if connected
-            && t.provider_id == "pi"
-            && t.status == ThreadStatus::Working
-            && !self.agents.steering.contains_key(id)
-            && self.hub.steer_agent_turn(id, with_ask_note(wish))
-        {
+        if self.agents.can_steer(t) && self.hub.steer_agent_turn(id, with_ask_note(wish)) {
             self.agents.steering.insert(id.to_owned(), wish.to_owned());
             return Ok(format!("Told {name}"));
         }
         let later = format!("{name} gets this after its current turn");
-        let full = "One message already waits for this agent. Try again after its current turn";
         match self.agents.queued.get_mut(id) {
             // Several quick wishes belong together. A message for the project does not.
             Some(q) if q.ask && !q.paused => {
                 q.text.push_str("\n\n");
                 q.text.push_str(wish);
             }
-            Some(_) => return Err(full.into()),
+            Some(_) => return Err(QUEUE_FULL.into()),
             None => {
                 let next = self
                     .agents
@@ -428,6 +477,231 @@ mod tests {
         ));
         assert_eq!(c.agents.live.scope(&id), None);
         assert_eq!(view(&c).scope, None, "the draft's too");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Real turns of a stand-in for Claude Code, which connects when a test does.
+    #[cfg(unix)]
+    struct Turns {
+        dir: PathBuf,
+        c: Controller,
+        id: String,
+        n: usize,
+    }
+
+    #[cfg(unix)]
+    impl Turns {
+        /// Each turn says where its key is and ends the way a file tells it to.
+        const AGENT: &'static str = r#"#!/bin/sh
+n=$(( $(cat turn 2>/dev/null || echo 0) + 1 ))
+echo $n > turn
+for arg do case "$arg" in */mcp.json) cat "$arg" > new; mv new config-$n ;; esac; done
+while [ ! -s end-$n ]; do sleep 0.01; done
+printf '%s\n' '{"type":"result","subtype":"success","duration_ms":3}'
+exit "$(cat end-$n)"
+"#;
+
+        fn new(name: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let (dir, mut c) = studio(name);
+            let agent = dir.join("agent");
+            std::fs::write(&agent, Self::AGENT).unwrap();
+            std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
+            c.start_live(&dir).unwrap();
+            c.open_agent_studio();
+            c.agents.prefs.paths.insert("claude".into(), agent);
+            c.agents.composer.provider_id = "claude".into();
+            c.agent_command(SetLive(Some(LiveScope::Edit)));
+            c.opts.system = true;
+            let mut turns = Self {
+                dir,
+                c,
+                id: String::new(),
+                n: 0,
+            };
+            turns.send("One");
+            turns.id = turns.c.agents.active.clone();
+            turns
+        }
+
+        fn send(&mut self, text: &str) {
+            self.c.agent_command(ComposerEdit(text.into()));
+            self.c.agent_command(SendPrompt);
+        }
+
+        fn until<T>(&mut self, what: &str, mut done: impl FnMut(&mut Self) -> Option<T>) -> T {
+            let begun = std::time::Instant::now();
+            loop {
+                self.c.poll(0.0);
+                if let Some(found) = done(self) {
+                    return found;
+                }
+                assert!(begun.elapsed().as_secs() < 20, "waiting for {what}");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+
+        /// The token of the next turn, once its agent runs.
+        fn token(&mut self) -> String {
+            self.n += 1;
+            let config = self.dir.join(format!("config-{}", self.n));
+            let config = self.until("the turn", |_| std::fs::read_to_string(&config).ok());
+            let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+            let key = &config["mcpServers"]["zeile"]["env"]["ZEILE_LIVE_KEY"];
+            zeile_services::live::live_key(Path::new(key.as_str().unwrap())).unwrap()
+        }
+
+        fn end(&mut self, code: u8) {
+            let end = self.dir.join(format!("end-{}", self.n));
+            std::fs::write(end, code.to_string()).unwrap();
+        }
+
+        fn settled(&mut self, status: ThreadStatus) {
+            self.until("the end", |t| {
+                (t.c.agents.thread(&t.id)?.status == status).then_some(())
+            });
+        }
+
+        /// Whether the window lets someone in who knows `token`.
+        fn opens(&mut self, token: &str) -> bool {
+            use zeile_protocol::live::{LIVE_PROTOCOL, LiveRequest};
+            use zeile_services::live::{LiveClient, LiveClientError};
+            let mut client = LiveClient::connect(self.c.live_socket().unwrap()).unwrap();
+            let hello = client
+                .send(LiveRequest::Hello {
+                    protocol: LIVE_PROTOCOL,
+                    client: "Claude Code".into(),
+                    token: Some(token.into()),
+                    code: None,
+                })
+                .unwrap();
+            let moment = std::time::Duration::from_millis(2);
+            self.until("an answer", |_| match client.wait(hello, moment) {
+                Ok(_) => Some(true),
+                Err(LiveClientError::Refused(_)) => Some(false),
+                Err(LiveClientError::TimedOut) => None,
+                Err(e) => panic!("{e}"),
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Turns {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_ends_with_its_turn_however_that_ends() {
+        let mut t = Turns::new("live-turns");
+        let first = t.token();
+        assert!(t.opens(&first));
+        // The next message waits and starts the moment this turn is done.
+        t.send("Two");
+        t.end(0);
+        let second = t.token();
+        assert!(!t.opens(&first) && t.opens(&second));
+        t.end(3);
+        t.settled(ThreadStatus::Failed);
+        assert!(!t.opens(&second), "failed");
+        assert_eq!(
+            t.c.agents.live.scope(&t.id),
+            Some(LiveScope::Edit),
+            "the grant stays"
+        );
+
+        t.send("Three");
+        let third = t.token();
+        assert!(t.opens(&third));
+        // The second press gives up on an agent that is still going away, so its last
+        // event comes when the thread is ready for the next turn.
+        t.c.stop_agent_thread(&t.id.clone());
+        t.c.stop_agent_thread(&t.id.clone());
+        assert!(!t.opens(&third), "stopped");
+        t.until("the agent to go", |t| {
+            t.send("Four");
+            (t.c.agents.thread(&t.id)?.status == ThreadStatus::Working).then_some(())
+        });
+        let fourth = t.token();
+        for _ in 0..50 {
+            t.c.poll(0.0);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(t.opens(&fourth), "nothing late takes it away");
+
+        // Less counts at once, and nothing has to be connected for that.
+        t.c.agent_command(SetLive(Some(LiveScope::Interface)));
+        assert!(!t.opens(&fourth));
+        t.end(0);
+        t.settled(ThreadStatus::Done);
+        t.c.agents
+            .prefs
+            .paths
+            .insert("claude".into(), t.dir.join("not-there"));
+        t.send("Five");
+        t.settled(ThreadStatus::Failed);
+        let id = t.id.clone();
+        assert!(!t.c.has_live_link(&id), "it never started");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_another_project_ends_turns_and_their_links() {
+        let mut t = Turns::new("live-turns-switch");
+        let token = t.token();
+        let other = t.dir.join("other");
+        std::fs::create_dir(&other).unwrap();
+        t.c.switch_project(other.to_str().unwrap()).unwrap();
+        t.settled(ThreadStatus::Failed);
+        assert!(!t.opens(&token));
+        let other = std::fs::canonicalize(other).unwrap();
+        let dir = t.dir.clone();
+        t.until("the new root", |_| {
+            let found = zeile_services::live::live_instances(&dir);
+            (found.first()?.root == other).then_some(())
+        });
+    }
+
+    #[test]
+    fn the_ask_field_names_who_gets_the_next_wish() {
+        let (dir, mut c) = studio("live-ask-target");
+        c.agents.prefs.preferred_provider = "codex".into();
+        // Asking is the only sure way to learn who gets it.
+        let asked = |c: &mut Controller| {
+            let named = c.live_ask_target();
+            let before = c.agents.threads.len();
+            let told = c.ask_live_agent("Show a timer".into());
+            assert_eq!(named.is_some(), told.is_ok(), "{told:?}");
+            (named, c.agents.threads.len() - before)
+        };
+        let (named, new) = asked(&mut c);
+        assert_eq!((named.as_deref(), new), (Some("Codex CLI"), 1));
+        // Another live thread, used last, in the same project.
+        c.open_agent_studio();
+        c.agents.composer.provider_id = "claude".into();
+        c.agent_command(SetLive(Some(LiveScope::Interface)));
+        c.agent_command(ComposerEdit("Restyle the tabs".into()));
+        c.agent_command(SendPrompt);
+        let id = c.agents.active.clone();
+        let (named, new) = asked(&mut c);
+        assert_eq!((named.as_deref(), new), (Some("Claude Code"), 0));
+        // With other work queued it takes no wish.
+        c.agents.queued.get_mut(&id).unwrap().ask = false;
+        assert_eq!(asked(&mut c), (None, 0));
+
+        // A window on another project has nothing to do with either.
+        c.root = dir.join("elsewhere");
+        let (named, new) = asked(&mut c);
+        assert_eq!((named.as_deref(), new), (Some("Codex CLI"), 1));
+        assert_eq!(c.agents.threads[0].project_path, c.root);
+        c.agents.threads.clear();
+        c.agents.prefs.preferred_provider = "gemini".into();
+        for p in &mut c.agents.providers {
+            p.available = true;
+        }
+        assert_eq!(asked(&mut c), (None, 0));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -971,6 +971,7 @@ impl Controller {
 
     /// Rebuilds the view the UI reads (only while the studio is open).
     pub(crate) fn refresh_agent_view(&mut self) {
+        self.check_ask_target();
         if !self.agents.open {
             self.agents.view = None;
             return;
@@ -2249,7 +2250,7 @@ impl Controller {
             }
         }
         if terminal {
-            self.agents.live.turn_ended(id);
+            self.disconnect_agent(id);
             self.report_asked_turn(id, interrupted);
             let a = &mut self.agents;
             if !a.open || a.active != id || a.show_providers || a.compare.is_some() {
