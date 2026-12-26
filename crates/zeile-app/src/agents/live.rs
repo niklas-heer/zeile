@@ -508,8 +508,10 @@ impl Controller {
                 first_words(if whole { &turn.text } else { answer }, whole)
             }
         };
+        let wish = t.turns.iter().rfind(|turn| turn.role == "user");
         let news = LiveNews {
             client: self.agents.agent_name(&t.provider_id),
+            wish: wish.map(|turn| turn.text.clone()).unwrap_or_default(),
             text,
             asks,
             failed,
@@ -1145,6 +1147,7 @@ exit "$(cat end-$n)"
         c.on_agent_stream(&t.id, AgentStreamEvent::Failed("Out of credit".into()));
         let failed = c.live_news().unwrap();
         assert_eq!(failed.text, "Out of credit");
+        assert_eq!(failed.wish, "Bigger\n\nAnd blue");
         assert!(failed.failed && failed.id > news.id);
         // Idle again: the same thread takes the next one at once.
         c.ask_live_agent("Red after all").unwrap();

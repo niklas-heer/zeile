@@ -1685,9 +1685,18 @@ fn after_a_failure_the_wish_can_be_sent_again_as_it_was() {
     wait(&mut rt, 0.3);
     type_text(&mut rt, "A timer");
     press(&mut rt, Key::Enter);
+    open_ask(&mut rt);
+    wait(&mut rt, 0.3);
+    type_text(&mut rt, "=1+1");
+    press(&mut rt, Key::Enter);
+    for _ in 0..4 {
+        press(&mut rt, Key::Backspace);
+    }
+    press(&mut rt, Key::Escape);
     change_live(&mut rt, |l| {
         l.news = Some(LiveNews {
             failed: true,
+            wish: "A timer\n\nThis is about the node `go`.".into(),
             ..news("Out of credit")
         });
     });
@@ -1698,7 +1707,7 @@ fn after_a_failure_the_wish_can_be_sent_again_as_it_was() {
     );
     click(&mut rt, "live-news-ask");
     wait(&mut rt, 0.4);
-    assert_eq!(field(&rt), "A timer");
+    assert_eq!(field(&rt), "A timer This is about the node `go`.");
 }
 
 #[test]
@@ -1789,6 +1798,18 @@ fn f6_reaches_an_answer_over_every_full_view() {
             assert_eq!(focused(&rt), None);
         }
     }
+}
+
+#[test]
+fn down_keeps_a_wish_that_was_changed_after_up() {
+    let mut rt = runtime(connected(1));
+    asked(&mut rt, "A timer", 0);
+    open_ask(&mut rt);
+    wait(&mut rt, 0.2);
+    press(&mut rt, Key::Up);
+    type_text(&mut rt, "!");
+    press(&mut rt, Key::Down);
+    assert_eq!(field(&rt), "A timer!");
 }
 
 #[test]

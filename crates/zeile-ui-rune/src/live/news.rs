@@ -98,16 +98,16 @@ pub(super) fn card(s: &UiState, t: &Theme, cx: &Cx<UiState>, layout: &EditorLayo
         }));
     }
     let (label, again) = match news {
-        LiveNews { failed: true, .. } => ("Ask again", true),
-        LiveNews { asks: true, .. } => ("Answer", false),
-        _ => ("Ask for more", false),
+        LiveNews { failed: true, .. } => ("Ask again", plain(&news.wish, ask::MAX_CHARS)),
+        LiveNews { asks: true, .. } => ("Answer", String::new()),
+        _ => ("Ask for more", String::new()),
     };
     let to = ask::Recipient {
         thread: news.thread.clone(),
         name: client.clone(),
     };
     next = next.child(button(t, "live-news-ask", label, move |s, tx| {
-        ask::open_again(s, again, to.clone(), tx);
+        ask::open_again(s, &again, to.clone(), tx);
     }));
     let (icon, tone) = if news.failed {
         (icons::glyph("alert", 12.0, t.on_warning), t.warning)

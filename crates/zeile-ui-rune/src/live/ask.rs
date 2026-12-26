@@ -47,7 +47,7 @@ const NARROW: f32 = 420.0;
 /// Wishes Up can bring back.
 const MAX_EARLIER: usize = 50;
 /// Longest wish or expression, in characters.
-const MAX_CHARS: usize = 2000;
+pub(super) const MAX_CHARS: usize = 2000;
 /// Longest wait for focus to reach the field.
 const SETTLE_SECS: f64 = 0.4;
 
@@ -169,6 +169,12 @@ impl Ask {
         }
     }
 
+    /// The recalled wish. One that was changed is something new to come back to.
+    fn unchanged(&mut self) -> Option<(usize, String)> {
+        let recalled = self.recalled.take();
+        recalled.filter(|(at, _)| self.earlier[*at] == self.edit.text)
+    }
+
     /// One step up: out of the ideas, then to the wish before. `false` leaves the key to
     /// the text field.
     fn up(&mut self) -> bool {
@@ -176,10 +182,7 @@ impl Ask {
             self.pick = i.checked_sub(1);
             return true;
         }
-        // A recalled wish that was changed is something new to come back to.
-        let kept = self
-            .recalled
-            .take_if(|(at, _)| self.earlier[*at] == self.edit.text);
+        let kept = self.unchanged();
         let (at, draft) = kept.unwrap_or_else(|| (self.earlier.len(), self.edit.text.clone()));
         let Some(older) = at.checked_sub(1) else {
             self.recalled = (at < self.earlier.len()).then_some((at, draft));
@@ -193,7 +196,7 @@ impl Ask {
 
     /// One step down: to the next newer wish, back to the draft, then into the ideas.
     fn down(&mut self) -> bool {
-        if let Some((at, draft)) = self.recalled.take() {
+        if let Some((at, draft)) = self.unchanged() {
             if let Some(wish) = self.earlier.get(at + 1).cloned() {
                 self.fill(&wish);
                 self.recalled = Some((at + 1, draft));
@@ -251,15 +254,12 @@ fn open_for(s: &mut UiState, to: Option<Recipient>, tx: &mut Tx) {
     look_for_agents(s);
 }
 
-/// Opens the field for `to`, with the last wish in it or empty to go on from there.
-pub(super) fn open_again(s: &mut UiState, last: bool, to: Recipient, tx: &mut Tx) {
+/// Opens the field for `to`, with `wish` in it unless something else is there already.
+pub(super) fn open_again(s: &mut UiState, wish: &str, to: Recipient, tx: &mut Tx) {
     open_for(s, Some(to), tx);
     let ask = &mut s.live.ask;
-    if last
-        && ask.edit.text.is_empty()
-        && let Some(wish) = ask.earlier.last().cloned()
-    {
-        ask.fill(&wish);
+    if ask.edit.text.is_empty() {
+        ask.fill(wish);
     }
 }
 

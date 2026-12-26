@@ -260,6 +260,7 @@ fn stage(host: &mut SimpleHost, scene: &str) {
                     "A focus timer is in the sidebar on the right, with Start and Pause."
                 }
                 .to_owned(),
+                wish: "Add a focus timer".to_owned(),
                 asks,
                 failed,
                 modules: if failed {

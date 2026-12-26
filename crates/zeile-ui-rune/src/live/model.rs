@@ -77,6 +77,8 @@ pub struct LiveNews {
     pub thread: String,
     pub client: String,
     pub text: String,
+    /// What it was asked for.
+    pub wish: String,
     /// `text` asks the person something.
     pub asks: bool,
     /// `text` is the reason why it could not finish.
