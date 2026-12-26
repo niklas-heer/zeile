@@ -275,7 +275,7 @@ pub(crate) fn plan(s: &UiState, layout: &EditorLayout, body: [f32; 2], rail: boo
             layout.clamped_sidebar_height(),
         ],
     };
-    let plan = arrange(&room, &items);
+    let plan = arrange(&room, &items, &s.docking.plan.borrow());
     let stage = [body[0], body[1] - plan.bar_h()];
     let beside = [plan.at(SidebarSide::Right), plan.at(SidebarSide::Top)];
     for (i, dock) in s.extra_docks.iter().chain([&s.dock]).enumerate() {
@@ -1409,9 +1409,12 @@ fn floating(
 
 #[cfg(test)]
 mod tests {
-    use zeile_protocol::{EditorLayout, SidebarSide};
+    use rune::Env;
+    use zeile_core::Workspace;
+    use zeile_protocol::{BarPosition, EditorLayout, SidebarSide};
 
     use super::{DockState, FLOAT_HEADER_H, FLOAT_INSET, clamp_origin};
+    use crate::{ConflictBanner, EditorHost, LaunchSpec, SimpleHost, TerminalDrawer};
 
     fn layout(side: SidebarSide) -> EditorLayout {
         EditorLayout {
@@ -1459,5 +1462,54 @@ mod tests {
         let [w, h] = dock.float_size(&l);
         assert!(w <= 200.0 && h <= 100.0);
         assert_eq!(clamp_origin([0.0, 0.0], 10.0, [0.0, 0.0]), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn panels_share_the_window_as_it_is_in_this_frame() {
+        type Setup = fn(&mut SimpleHost);
+        let setups: [Setup; 6] = [
+            |_| {},
+            |h| h.set_chrome_modes(false, true),
+            |h| h.set_compact_chrome(true),
+            |h| {
+                h.set_layout(EditorLayout {
+                    status: BarPosition::Hidden,
+                    ..h.chrome().layout
+                });
+            },
+            |h| {
+                h.set_terminal(Some(TerminalDrawer {
+                    visible: true,
+                    ..TerminalDrawer::default()
+                }));
+            },
+            |h| {
+                h.set_terminal(Some(TerminalDrawer::default()));
+                h.set_conflict(Some(ConflictBanner::default()));
+            },
+        ];
+        for (i, setup) in setups.into_iter().enumerate() {
+            let mut host = SimpleHost::new(Workspace::with_text("code"));
+            setup(&mut host);
+            let mut rt = crate::build_app(Box::new(host), LaunchSpec::default())
+                .headless_runtime((900.0, 700.0), Env::new(true, 1.0));
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+            }
+            // One frame after someone pulled at the edge.
+            for size in [(1200.0, 640.0), (700.0, 900.0)] {
+                rt.set_viewport(size, 1.0);
+                rt.frame(1.0 / 60.0);
+                let known = rt.state.extra_docks[0].body.get().expect("a body");
+                rt.settle_all();
+                let all = rt.elements();
+                let body = all.iter().find(|e| e.key.as_deref() == Some("body"));
+                let [_, _, w, h] = body.expect("a body").rect;
+                assert!(
+                    (known[0] - w).abs() < 0.5 && (known[1] - h).abs() < 0.5,
+                    "{i} at {size:?}: {known:?} is laid out as {w} by {h}"
+                );
+            }
+        }
     }
 }

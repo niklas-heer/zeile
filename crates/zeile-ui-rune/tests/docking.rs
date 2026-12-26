@@ -602,3 +602,58 @@ fn only_panels_in_view_have_their_documents_read() {
     studio(&mut rt, false);
     assert!(shows(&rt, "c:field"), "the panel is still open");
 }
+
+/// Resizes the window as a drag of its edge does.
+fn resize(rt: &mut Runtime<UiState>, size: (f32, f32)) {
+    rt.set_viewport(size, 1.0);
+    relax(rt);
+}
+
+/// Whether the panels are stacked, tabs, or in the bar.
+fn arranged(rt: &Runtime<UiState>) -> [usize; 3] {
+    ["sidebar", "tab", "folded"].map(|what| count(rt, what))
+}
+
+#[test]
+fn a_window_that_trembles_at_a_border_changes_nothing() {
+    const FOLDED: [usize; 3] = [0, 0, 2];
+    // Narrower, until the column folds. One panel is open over the code then.
+    let mut rt = window((760.0, 600.0), &RIGHT[..2], None);
+    let stacked = arranged(&rt);
+    let mut w = 760.0;
+    while arranged(&rt) != FOLDED {
+        w -= 1.0;
+        resize(&mut rt, (w, 600.0));
+        assert!(w > 700.0, "it folds");
+        assert!(rect_of(&rt, "panes")[2] >= 500.0, "{w}");
+    }
+    rt.click("dock-1-folded");
+    settle(&mut rt);
+    for d in [1.0, 0.0, 15.0, -1.0, 1.0] {
+        resize(&mut rt, (w + d, 600.0));
+        assert!(shows(&rt, "dock-drawer"), "still open at {}", w + d);
+        assert_eq!(arranged(&rt), [1, 0, 2]);
+    }
+    // With clearly more room the column is back, and stays when a little goes again.
+    resize(&mut rt, (w + 24.0, 600.0));
+    assert_eq!(arranged(&rt), stacked);
+    resize(&mut rt, (w + 1.0, 600.0));
+    assert_eq!(arranged(&rt), stacked);
+
+    // The same for tabs, when the window gets lower.
+    let mut rt = window((900.0, 600.0), &RIGHT[..3], None);
+    let mut h = 600.0;
+    while arranged(&rt) != [1, 3, 0] {
+        h -= 1.0;
+        resize(&mut rt, (900.0, h));
+        assert!(h > 540.0, "they become tabs");
+    }
+    for d in [1.0, 0.0, 15.0, -1.0, 1.0] {
+        resize(&mut rt, (900.0, h + d));
+        assert_eq!(arranged(&rt), [1, 3, 0], "{}", h + d);
+    }
+    resize(&mut rt, (900.0, h + 24.0));
+    assert_eq!(arranged(&rt), [3, 0, 0]);
+    resize(&mut rt, (900.0, h + 1.0));
+    assert_eq!(arranged(&rt), [3, 0, 0]);
+}

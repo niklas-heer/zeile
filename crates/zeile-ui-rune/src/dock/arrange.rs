@@ -12,6 +12,9 @@ const SECOND_H: f32 = 160.0;
 /// The least each panel gets beside others in one column or strip. With less, they are tabs.
 const SHARED_H: f32 = 170.0;
 const SHARED_W: f32 = 260.0;
+/// How much more room there has to be before panels go back to a roomier arrangement. A
+/// window that stops right at a border keeps the arrangement it has.
+const SLACK: f32 = 20.0;
 /// Height of the bar that holds folded panels.
 pub(super) const FOLDED_H: f32 = 28.0;
 
@@ -52,6 +55,8 @@ pub(crate) struct Plan {
     pub(super) groups: Vec<Group>,
     pub(super) floats: Vec<Dock>,
     pub(super) folded: Vec<Dock>,
+    /// How close together the columns and the strips are, see [`share`].
+    level: [usize; 2],
 }
 
 impl Plan {
@@ -96,25 +101,29 @@ pub(super) struct Room {
     pub(super) size: [f32; 2],
 }
 
-/// Shares `room` between the editor and `items`, the rail first among them.
-pub(super) fn arrange(room: &Room, items: &[Item]) -> Plan {
+/// Shares `room` between the editor and `items`, the rail first among them. `before` is the
+/// arrangement on screen. It stays until there is [`SLACK`] for a roomier one, and gives
+/// way at once when the editor needs the room.
+pub(super) fn arrange(room: &Room, items: &[Item], before: &Plan) -> Plan {
     let docked = |horizontal: bool| -> Vec<Item> {
         let on = |i: &&Item| !i.side.is_floating() && i.side.is_horizontal() == horizontal;
         items.iter().filter(on).copied().collect()
     };
     let [w, h] = room.body;
-    let (mut groups, mut folded) = share(
+    let (mut groups, mut folded, columns) = share(
         &docked(false),
         [SidebarSide::Left, SidebarSide::Right],
         w - room.editor[0],
+        before.level[0],
         [MIN_SIDEBAR_WIDTH as f32, SECOND_W],
         room.size[0],
     );
     let bar = if folded.is_empty() { 0.0 } else { FOLDED_H };
-    let (strips, more) = share(
+    let (strips, more, rows) = share(
         &docked(true),
         [SidebarSide::Top, SidebarSide::Bottom],
         h - bar - room.editor[1],
+        before.level[1],
         [MIN_SIDEBAR_HEIGHT as f32, SECOND_H],
         room.size[1],
     );
@@ -130,6 +139,7 @@ pub(super) fn arrange(room: &Room, items: &[Item]) -> Plan {
             .map(|i| i.dock)
             .collect(),
         folded,
+        level: [columns, rows],
     };
     let rail_h: f32 = plan
         .groups
@@ -145,7 +155,13 @@ pub(super) fn arrange(room: &Room, items: &[Item]) -> Plan {
         } else {
             column
         };
-        if g.members.len() > 1 && g.members.len() as f32 * each > long {
+        let tabs = |old: &Group| old.side == g.side && old.front.is_some();
+        let slack = if before.groups.iter().any(tabs) {
+            SLACK
+        } else {
+            0.0
+        };
+        if g.members.len() > 1 && g.members.len() as f32 * each > long - slack {
             g.front = items
                 .iter()
                 .filter(|i| g.members.contains(&i.dock))
@@ -158,13 +174,17 @@ pub(super) fn arrange(room: &Room, items: &[Item]) -> Plan {
 
 /// Docks `items` along one axis in at most `free` pixels, or folds them. How they are
 /// grouped depends on the window and never on a dragged size, so a drag regroups nothing.
+///
+/// Returns which of the arrangements it chose, from 0 for the roomiest to 3 for folded.
+/// One that is roomier than the one `before` needs some [`SLACK`].
 fn share(
     items: &[Item],
     [near, far]: [SidebarSide; 2],
     free: f32,
+    before: usize,
     [least, second]: [f32; 2],
     size: f32,
-) -> (Vec<Group>, Vec<Dock>) {
+) -> (Vec<Group>, Vec<Dock>, usize) {
     if items.is_empty() {
         return Default::default();
     }
@@ -195,7 +215,8 @@ fn share(
         // or one for all.
         vec![(home, items.to_vec())],
     ];
-    for mut columns in tries {
+    let folded = tries.len();
+    for (level, mut columns) in tries.into_iter().enumerate() {
         columns.retain(|(_, members)| !members.is_empty());
         let n = columns.len() as f32;
         let floor = if columns.len() > 1 {
@@ -203,7 +224,8 @@ fn share(
         } else {
             least
         };
-        if n * floor > free {
+        let slack = if level < before { SLACK } else { 0.0 };
+        if n * floor + slack > free {
             continue;
         }
         let want = |members: &[Item]| members.iter().find_map(|i| i.dragged).unwrap_or(size);
@@ -220,9 +242,9 @@ fn share(
             members: members.iter().map(|i| i.dock).collect(),
             front: None,
         });
-        return (groups.collect(), Vec::new());
+        return (groups.collect(), Vec::new(), level);
     }
-    (Vec::new(), items.iter().map(|i| i.dock).collect())
+    (Vec::new(), items.iter().map(|i| i.dock).collect(), folded)
 }
 
 #[cfg(test)]
@@ -230,6 +252,11 @@ mod tests {
     use SidebarSide::{Bottom, Floating, Left, Right, Top};
 
     use super::*;
+
+    /// In a window that was not there before.
+    fn arrange(room: &Room, items: &[Item]) -> Plan {
+        super::arrange(room, items, &Plan::default())
+    }
 
     const RAIL: Dock = Dock(None);
     /// Fifty characters and eight rows in the default font.
@@ -279,15 +306,27 @@ mod tests {
     fn the_editor_keeps_its_room_whatever_docks() {
         const SIDES: [SidebarSide; 5] = [Right, Left, Top, Bottom, Floating];
         let mut cases = 0;
-        for w in [420.0, 560.0, 735.0, 900.0, 1100.0, 1440.0, 2560.0] {
-            for h in [288.0, 342.0, 542.0, 842.0] {
-                for n in 0..=4_u32 {
-                    for code in 0..5_usize.pow(n) {
-                        let sides: Vec<_> =
-                            (0..n).map(|i| SIDES[code / 5_usize.pow(i) % 5]).collect();
-                        for rail in [None, Some(Right), Some(Left), Some(Bottom)] {
-                            let items = items(rail, &sides);
-                            check(&room(w, h), &items);
+        let widths = [420.0, 560.0, 735.0, 900.0, 1100.0, 1440.0, 2560.0];
+        let heights = [288.0, 342.0, 542.0, 842.0];
+        for n in 0..=4_u32 {
+            for code in 0..5_usize.pow(n) {
+                let sides: Vec<_> = (0..n).map(|i| SIDES[code / 5_usize.pow(i) % 5]).collect();
+                for rail in [None, Some(Right), Some(Left), Some(Bottom)] {
+                    let items = items(rail, &sides);
+                    // Every size, new and after the window had another one: just a little
+                    // smaller or larger, and the smallest and the largest there is.
+                    for w in widths {
+                        for h in heights {
+                            let now = room(w, h);
+                            check(&now, &items, &Plan::default());
+                            for (w, h) in [
+                                (w - 10.0, h - 10.0),
+                                (w + 10.0, h + 10.0),
+                                (420.0, 288.0),
+                                (2560.0, 842.0),
+                            ] {
+                                check(&now, &items, &arrange(&room(w, h), &items));
+                            }
                             cases += 1;
                         }
                     }
@@ -297,8 +336,10 @@ mod tests {
         assert_eq!(cases, 7 * 4 * 781 * 4);
     }
 
-    fn check(room: &Room, items: &[Item]) {
-        let plan = arrange(room, items);
+    fn check(room: &Room, items: &[Item], before: &Plan) {
+        let plan = super::arrange(room, items, before);
+        // A frame that changes nothing moves nothing.
+        assert_eq!(super::arrange(room, items, &plan), plan);
         let what = || format!("{room:?} {items:?} {plan:?}");
         let [w, h] = plan.reserved();
         // A body smaller than what the editor wants belongs to the editor alone, apart from
@@ -375,5 +416,69 @@ mod tests {
         assert!(plan.groups[0].size > plan.groups[1].size);
         // It never changes who shares a column.
         assert_eq!(members(&plan), [vec![RAIL], slots(0..1)]);
+    }
+
+    /// Who shares a column, who is in front and what is folded, without the sizes.
+    fn shape(plan: &Plan) -> impl PartialEq + std::fmt::Debug + use<> {
+        let group = |g: &Group| (g.side, g.members.clone(), g.front);
+        let groups: Vec<_> = plan.groups.iter().map(group).collect();
+        (groups, plan.folded.clone())
+    }
+
+    #[test]
+    fn a_step_back_never_undoes_a_change() {
+        let cases = [
+            items(None, &[Right]),
+            items(None, &[Right; 4]),
+            items(None, &[Left, Right]),
+            items(Some(Right), &[Right, Right]),
+            items(Some(Left), &[Right, Bottom, Top]),
+            items(Some(Bottom), &[Bottom; 4]),
+        ];
+        for items in &cases {
+            // Along each axis, narrower and wider again.
+            for tall in [false, true] {
+                let at = |d: usize| {
+                    if tall {
+                        room(1440.0, 200.0 + d as f32)
+                    } else {
+                        room(420.0 + d as f32, 600.0)
+                    }
+                };
+                let mut plan = arrange(&at(1000), items);
+                let mut changes = 0;
+                for d in (0..1000).rev().chain(1..1000) {
+                    let next = super::arrange(&at(d), items, &plan);
+                    if shape(&next) != shape(&plan) {
+                        changes += 1;
+                        // Any size close by keeps it, and so does coming back.
+                        for near in d.saturating_sub(9)..=d + 9 {
+                            let there = super::arrange(&at(near), items, &next);
+                            let back = super::arrange(&at(d), items, &there);
+                            assert_eq!(shape(&back), shape(&there), "{d} {near} {items:?}");
+                        }
+                    }
+                    plan = next;
+                }
+                assert!(changes % 2 == 0, "wide again, it is as before: {items:?}");
+                assert_eq!(shape(&plan), shape(&arrange(&at(1000), items)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_roomier_arrangement_waits_for_some_room() {
+        let two = items(None, &[Right; 2]);
+        let border = EDITOR[0] + MIN_SIDEBAR_WIDTH as f32;
+        let at = |w, before: &Plan| super::arrange(&room(w, 542.0), &two, before);
+        let docked = at(border, &Plan::default());
+        assert!(docked.folded.is_empty());
+        let folded = at(border - 1.0, &docked);
+        assert_eq!(folded.folded.len(), 2, "the code comes first, at once");
+        assert_eq!(at(border + SLACK - 1.0, &folded).folded.len(), 2);
+        assert!(at(border + SLACK, &folded).folded.is_empty());
+        // Who opens the first panel in such a window gets what fits.
+        let empty = super::arrange(&room(border, 542.0), &[], &folded);
+        assert!(at(border, &empty).folded.is_empty());
     }
 }

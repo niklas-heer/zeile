@@ -54,10 +54,10 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         .sidebar()
         .iter()
         .find(|p| p.document.panel_layout() == PanelLayout::Canvas);
-    // What docks shares the body with the panes. Before the first layout (and in one-frame
-    // headless snapshots), its size is an estimate.
+    // What docks shares the body with the panes: the window without its bars. The layout of
+    // the last frame has another size while someone resizes the window.
     let (win_w, win_h) = cx.window_size();
-    let estimated = {
+    let body = {
         let bars = ChromeBars::of(&chrome, ws.command_line().is_some());
         let top = if chrome.zen_mode || bars.toolbar.is_none() {
             0.0
@@ -71,18 +71,20 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         } else {
             0.0
         };
-        let drawer = if !chrome.zen_mode && s.host.terminal_drawer().is_some() {
-            s.drawer_h + 6.0
-        } else {
-            0.0
-        };
-        [win_w, win_h - top - status - drawer]
+        let terminal = s.host.terminal_drawer().filter(|d| d.visible);
+        let terminal = terminal.filter(|_| !chrome.zen_mode);
+        // One line of text, so its height does not follow the window.
+        let conflict = s.host.conflict().filter(|_| !chrome.zen_mode);
+        let conflict = conflict.and_then(|_| cx.layout_size("conflict-banner"));
+        let rest = top + status + terminal.map_or(0.0, |_| s.drawer_h);
+        [
+            win_w,
+            (win_h - rest - conflict.map_or(0.0, |[_, h]| h)).max(0.0),
+        ]
     };
     let canvas_open = s.full_canvas();
-    let docks = (!chrome.zen_mode && !canvas_open).then(|| {
-        let body = cx.layout_size("body").unwrap_or(estimated);
-        crate::dock::plan(s, &chrome.layout, body, has_rail(s))
-    });
+    let docks = (!chrome.zen_mode && !canvas_open)
+        .then(|| crate::dock::plan(s, &chrome.layout, body, has_rail(s)));
     // The same for each pane's body, from the split ratios.
     if !canvas_open && ws.panes().any(|p| s.pane_body(p.id).is_none()) {
         let pane_chrome = pane_chrome_h(
@@ -94,7 +96,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         );
         let ruler = if chrome.zen_mode { 0.0 } else { RULER_W };
         let [dock_w, dock_h] = docks.as_ref().map_or([0.0; 2], |d| d.reserved());
-        let [w, h] = [estimated[0] - dock_w, estimated[1] - dock_h];
+        let [w, h] = [body[0] - dock_w, body[1] - dock_h];
         let mut sizes = Vec::new();
         estimate_panes(ws.layout().root(), w, h, &mut sizes);
         for (pane, [pw, ph]) in sizes {
