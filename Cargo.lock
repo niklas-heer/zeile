@@ -5642,6 +5642,7 @@ dependencies = [
 name = "zeile-app"
 version = "1.6.0"
 dependencies = [
+ "base64",
  "cc",
  "dirs",
  "morrow-lang",

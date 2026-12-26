@@ -194,6 +194,9 @@ pub enum LiveRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
+    /// The same for one module, with what a client needs to draw a picture of it. The window
+    /// only sends data: drawing costs it nothing.
+    Picture { name: String },
     /// Press one of the session's own controls. Runs without write access: effects a real
     /// click would have are reported, never applied, and the state before the press comes
     /// back when there were any.
@@ -303,6 +306,9 @@ pub struct LiveModule {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<String>,
     pub timing: LiveTiming,
+    /// Only after [`LiveRequest::Picture`], and only if the module draws something.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<Box<LivePicture>>,
 }
 
 /// A module as data for a client that draws it the way the window does. Holds nothing but
@@ -450,6 +456,17 @@ mod tests {
                     reason: "out of fuel".into(),
                     restored: Some(2),
                 },
+                picture: Some(Box::new(LivePicture {
+                    panel: Some(UiDocument::default()),
+                    size: [316.0, 700.5],
+                    surfaces: vec![Surface {
+                        slot: "status".into(),
+                        node: crate::UiNode::stat_line("left", "24:59"),
+                        line: -1,
+                    }],
+                    look: serde_json::json!({ "dark": true }),
+                    ..LivePicture::default()
+                })),
                 ..LiveModule::default()
             }))),
             LiveOutcome::Ok(LiveAnswer::Status(LiveStatus::default())),

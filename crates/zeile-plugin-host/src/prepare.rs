@@ -291,6 +291,7 @@ impl Prepared {
                 view_us: started.map_or(0, |s| s.view_us),
                 fuel: started.map_or(0, |s| s.fuel),
             },
+            picture: None,
         }
     }
 

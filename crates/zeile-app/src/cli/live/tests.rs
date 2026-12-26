@@ -10,10 +10,13 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::prelude::BASE64_STANDARD;
 use zeile_plugin_host::{CapabilityLockfile, HostSnapshot, PluginBrokerPolicy, PluginSupervisor};
 use zeile_protocol::PluginEvent;
-use zeile_protocol::live::{LiveModuleSummary, LiveReply, LiveTiming};
+use zeile_protocol::live::{LiveModuleSummary, LivePicture, LiveReply, LiveTiming};
 use zeile_services::live::{LiveConn, LiveEvent, LiveInbound, LiveServer};
+use zeile_ui_rune::PictureLook;
 
 use super::*;
 
@@ -126,6 +129,19 @@ impl Model {
             }
             LiveRequest::Look { name: Some(name) } => {
                 self.show(&live_plugin_name(&name).unwrap_or(name), Vec::new())
+            }
+            LiveRequest::Picture { name } => {
+                let name = live_plugin_name(&name).unwrap_or(name);
+                let mut answer = self.show(&name, Vec::new())?;
+                if let (LiveAnswer::Module(m), Some(view)) = (&mut answer, self.host.view(&name)) {
+                    m.picture = Some(Box::new(LivePicture {
+                        panel: Some(view.panel.clone()),
+                        size: [316.0, 500.0],
+                        look: serde_json::to_value(PictureLook::default()).unwrap(),
+                        ..LivePicture::default()
+                    }));
+                }
+                Ok(answer)
             }
             LiveRequest::Look { name: None } => Ok(LiveAnswer::Text {
                 text: "window 1200 × 800".into(),
@@ -899,6 +915,88 @@ fn an_agent_builds_something_with_the_tools() {
     agent.hang_up();
     assert!(!agent.transcript.contains(TOKEN));
     assert!(!agent.transcript.contains(editor.socket.to_str().unwrap()));
+}
+
+#[test]
+fn an_agent_sees_a_panel_when_it_looks_and_only_then() {
+    let editor = FakeEditor::start(Person::Denies);
+    let mut agent = Agent::start(editor.env(Some(TOKEN)));
+    let mut call = |name: &str, arguments: Value| {
+        let answer = agent.ask("tools/call", json!({"name":name,"arguments":arguments}));
+        assert_eq!(answer["result"]["isError"], false, "{answer}");
+        let content = answer["result"]["content"].as_array().unwrap().clone();
+        let text = content[0]["text"].as_str().unwrap().to_owned();
+        (text, content.get(1).cloned())
+    };
+    let put = json!({"name":"counter","source":COUNTER,"place":"right","note":"n"});
+    let (text, picture) = call("zeile_put", put.clone());
+    assert!(text.contains("zeile_look") && picture.is_none(), "{text}");
+    let (text, picture) = call("zeile_put", put);
+    assert!(!text.contains("zeile_look") && picture.is_none(), "{text}");
+
+    let (text, picture) = call("zeile_look", json!({"name":"counter"}));
+    assert!(text.contains("Count 0"), "{text}");
+    if zeile_ui_rune::Painter::new().is_ok() {
+        let picture = picture.expect("a picture");
+        assert_eq!(picture["type"], "image");
+        assert_eq!(picture["mimeType"], "image/png");
+        let png = BASE64_STANDARD
+            .decode(picture["data"].as_str().unwrap())
+            .unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
+        assert!(text.contains("In the picture"), "{text}");
+    } else {
+        assert!(picture.is_none() && text.contains("There is no picture: this computer"));
+    }
+    let words = json!({"name":"counter","picture":false});
+    for arguments in [words, json!({}), json!({"picture":true})] {
+        assert!(call("zeile_look", arguments).1.is_none());
+    }
+}
+
+#[test]
+fn a_picture_is_saved_next_to_the_words() {
+    let editor = FakeEditor::start(Person::Allows);
+    let env = editor.env(None);
+    // Mistakes are found before anybody is asked.
+    let mistakes = [
+        &["look", "counter", "--image", "x.jpg"][..],
+        &["look", "--image", "x.png"],
+        &["status", "--image", "x.png"],
+        &["look", "counter", "--image"],
+    ];
+    for args in mistakes {
+        assert_eq!(cli(&env, args).0, USAGE, "{args:?}");
+    }
+    assert!(editor.requests().is_empty());
+    let counter = file(&editor, "counter.mr", COUNTER);
+    assert_eq!(cli(&env, &["put", &counter]).0, OK);
+    let path = editor.dir.join("counter.png");
+    let args = [
+        "look",
+        "counter",
+        "--json",
+        "--image",
+        path.to_str().unwrap(),
+    ];
+    let (code, out, err) = cli(&env, &args);
+    if zeile_ui_rune::Painter::new().is_err() {
+        assert!(
+            code == FAILED && out.contains("There is no picture"),
+            "{out}"
+        );
+        return;
+    }
+    assert_eq!(code, OK, "{err}");
+    assert!(std::fs::read(&path).unwrap().starts_with(b"\x89PNG"));
+    assert!(out.contains("Saved the picture to"), "{out}");
+    assert!(!out.contains("\"look\":"), "{out}");
+    let args = ["look", "counter", "--image", "/no/such/folder/x.png"];
+    let (code, _, err) = cli(&env, &args);
+    assert!(
+        code == FAILED && err.contains("/no/such/folder/x.png"),
+        "{err}"
+    );
 }
 
 #[test]

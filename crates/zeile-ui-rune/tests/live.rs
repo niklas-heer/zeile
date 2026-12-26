@@ -732,6 +732,12 @@ fn a_layout_request_reports_painted_nodes_once() {
     let [x, y, w, h] = el(&rt, "live_timer:go").rect;
     assert_eq!([go.x, go.y, go.w, go.h], [x, y, w, h]);
     assert!(!go.clipped);
+    let size = |name: &str| modules.iter().find(|m| m.module == name).unwrap().size;
+    let [.., w, h] = el(&rt, "sidebar-scroll").rect;
+    assert_eq!(
+        (size("live_timer"), size("live_gone")),
+        (Some([w, h]), None)
+    );
     change_live(&mut rt, |l| {
         l.layout_request = Some(LiveLayoutRequest {
             id: 2,
@@ -741,6 +747,27 @@ fn a_layout_request_reports_painted_nodes_once() {
     wait(&mut rt, 1.0);
     let (_, regions) = &host(&rt).live_layouts()[1];
     assert!(regions[0].rects.iter().any(|r| r.node == "status"));
+}
+
+#[test]
+fn a_layout_answer_has_the_size_of_a_docked_panel() {
+    let mut rt = runtime_at(connected(1), SIZE, |h| {
+        let mut layout = EditorLayout::default();
+        layout
+            .panels
+            .insert("live_timer".into(), SidebarSide::Right);
+        h.set_layout(layout);
+        h.set_docks(vec![panel()]);
+    });
+    change_live(&mut rt, |l| {
+        l.layout_request = Some(LiveLayoutRequest {
+            id: 1,
+            modules: vec!["live_timer".into()],
+        });
+    });
+    wait(&mut rt, 1.0);
+    let [.., w, h] = el(&rt, "dock-0-sidebar").rect;
+    assert_eq!(host(&rt).live_layouts()[0].1[0].size, Some([w, h]));
 }
 
 #[test]

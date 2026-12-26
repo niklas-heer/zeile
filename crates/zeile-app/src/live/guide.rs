@@ -20,8 +20,9 @@ your first module call zeile_api without a query: it returns a short guide with 
 modules to start from. Do not guess at names. Search with zeile_api and a few words.
 
 Then loop: zeile_put the whole source, read the outline, state and diagnostics in the \
-answer, fix, put again. A put that fails changes nothing on screen. Press your own buttons \
-with zeile_send to check that they work.
+answer, fix, put again. A put that fails changes nothing on screen. After the first version \
+of a panel, call zeile_look with its name once: it returns a picture. Fix what looks wrong. \
+Press your own buttons with zeile_send to check that they work.
 
 Start with something small that shows, then improve it step by step. The person watches the \
 window, so tell them briefly what to look at. If a tool says that the person has to allow \

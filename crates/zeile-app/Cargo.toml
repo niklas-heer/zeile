@@ -10,6 +10,7 @@ name = "zeile"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
 dirs.workspace = true
 # The prompt of `zeile live`: line editing, history and output while a line is typed.
 rustyline = { version = "19", default-features = false }

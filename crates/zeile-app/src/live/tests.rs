@@ -14,7 +14,8 @@ use zeile_protocol::live::{
 use zeile_protocol::{Action, BarPosition, SettingValue, SidebarSide};
 use zeile_services::live::{LiveClient, LiveClientError};
 use zeile_ui_rune::{
-    EditorHost as _, LiveChangeState, LiveCmd, LiveModuleLayout, LivePulseTarget, LiveUi, UiCommand,
+    EditorHost as _, LiveChangeState, LiveCmd, LiveModuleLayout, LivePulseTarget, LiveUi,
+    PictureLook, UiCommand,
 };
 
 use super::work::{MAX_CLIENT_JOBS, MAX_SESSION_JOBS};
@@ -175,6 +176,7 @@ impl Window {
             vec![LiveModuleLayout {
                 module: String::new(),
                 rects: vec![rect("window")],
+                size: None,
             }]
         } else {
             let shown = |name: &str| self.c.dock_panel(name).is_some() || self.in_sidebar(name);
@@ -184,6 +186,7 @@ impl Window {
                 .map(|name| LiveModuleLayout {
                     module: name.clone(),
                     rects: shown(name).then(|| rect("total")).into_iter().collect(),
+                    size: shown(name).then_some([300.0, 500.0]),
                 })
                 .collect()
         };
@@ -1051,6 +1054,7 @@ fn sessions_cannot_touch_each_other() {
         LiveRequest::Remove { name: name() },
         LiveRequest::Source { name: name() },
         LiveRequest::Look { name: Some(name()) },
+        LiveRequest::Picture { name: name() },
         LiveRequest::Eval {
             expression: "state.json".into(),
             module: Some(name()),
@@ -2156,4 +2160,48 @@ fn a_second_round_reads_what_the_first_one_did() {
     drop(busy);
     w.wait(&mut agent, id).unwrap();
     assert_eq!(w.state("live_tally"), r#"{"count":1}"#);
+}
+
+#[test]
+fn a_picture_carries_the_module_and_nothing_of_the_person() {
+    let mut w = Window::open("live-picture");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let ask = |name: &str| LiveRequest::Picture { name: name.into() };
+    w.module(
+        &mut agent,
+        put("tally", &tally("Seen", 1), None, LivePlace::Right),
+    );
+    let module = w.module(&mut agent, ask("tally"));
+    let picture = module.picture.expect("the module draws a panel");
+    assert_eq!((picture.size, picture.on_screen), ([300.0, 500.0], true));
+    assert_eq!(
+        (picture.title.as_str(), picture.author.as_str()),
+        ("Seen", "Agent")
+    );
+    let panel = picture.panel.as_ref().expect("a panel");
+    assert!(panel.nodes.iter().any(|n| n.id == "total"), "{panel:?}");
+    let look: PictureLook = serde_json::from_value(picture.look.clone()).unwrap();
+    assert_eq!((look.palette, look.prefs), (w.c.theme(), w.c.view_prefs()));
+    let sent = serde_json::to_string(&picture).unwrap();
+    for private in ["note.txt", w.text().trim()] {
+        assert!(!sent.contains(private), "{private}");
+    }
+
+    // Out of sight, it has the size from the settings.
+    w.paints = false;
+    let picture = w.module(&mut agent, ask("tally")).picture.unwrap();
+    let width = w.c.config.config().layout.clamped_sidebar_width();
+    assert_eq!((picture.size[0], picture.on_screen), (width, false));
+    w.paints = true;
+
+    // A look in words stays small.
+    let look = LiveRequest::Look {
+        name: Some("tally".into()),
+    };
+    assert_eq!(w.module(&mut agent, look).picture, None);
+
+    let bar = LivePlace::Replace("status_line".into());
+    w.module(&mut agent, put("bar", &item("status", "Lines"), None, bar));
+    let picture = w.module(&mut agent, ask("bar")).picture.unwrap();
+    assert_eq!((picture.panel, picture.surfaces.len()), (None, 1));
 }
