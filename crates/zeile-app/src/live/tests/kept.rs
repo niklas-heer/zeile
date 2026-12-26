@@ -1118,13 +1118,30 @@ fn whoever_comes_back_is_shown_with_what_its_modules_may_do() {
     w.until("the goodbye", |w| w.ui().clients.is_empty());
     let prompt = knock(&mut w, "Agent");
     assert_eq!(prompt.continues.len(), 2);
-    assert_eq!(
-        prompt.keeps,
-        ["Its mark panel may already change your text."]
-    );
+    let may = |may: &str, names: &[&str]| {
+        let names = names.iter().map(|n| format!("live_{n}"));
+        (may.to_owned(), names.collect::<Vec<_>>())
+    };
+    assert_eq!(prompt.keeps, [may("change your text", &["mark"])]);
     // The yes keeps it, as it said.
-    let _agent = w.granted("Agent", LiveScope::Interface);
+    let mut agent = w.granted("Agent", LiveScope::Interface);
     assert!(w.c.plugins.plugin("live_mark").unwrap().is_runnable());
+    // However many there are, every permission is named.
+    for (name, source) in [("notes", &*edits), ("pad", &edits), ("zterm", TERMINAL)] {
+        w.module(&mut agent, put(name, source, None, LivePlace::Right));
+        w.press(LiveCmd::Review {
+            module: format!("live_{name}"),
+        });
+        w.say_yes();
+        w.until("the panel", |w| w.docked(&format!("live_{name}")));
+    }
+    drop(agent);
+    w.until("the goodbye", |w| w.ui().clients.is_empty());
+    let all = [
+        may("read your terminal", &["zterm"]),
+        may("change your text", &["mark", "notes", "pad"]),
+    ];
+    assert_eq!(knock(&mut w, "Agent").keeps, all);
 }
 
 #[test]

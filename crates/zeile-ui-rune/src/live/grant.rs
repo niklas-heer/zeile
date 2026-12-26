@@ -7,7 +7,7 @@
 //! undisturbed, for [`ARM_SECS`]. No answer but Deny starts out focused.
 
 use rune::tok::TextStyle;
-use rune::{El, Icon, Key, KeyEvent, Mods, Tx, col, el, icon, row, text};
+use rune::{El, Icon, Key, KeyEvent, Mods, ScrollSpec, Tx, col, el, icon, row, text};
 use zeile_protocol::live::LiveScope;
 
 use super::{LiveCmd, LiveGrantPrompt, WAY_OUT_KEYS, plain, send};
@@ -322,37 +322,41 @@ pub(super) fn modal(s: &UiState, t: &Theme, window: (f32, f32)) -> Option<El> {
                     .wrap(),
             )
     };
-    let continues = (!shown.prompt.continues.is_empty()).then(|| {
-        const SHOWN: usize = 4;
-        let all = &shown.prompt.continues;
-        let mut names: Vec<_> = all
-            .iter()
-            .take(SHOWN)
-            .map(|m| plain(&super::mark::module_name(m), 24))
+    // `max` names of modules, each cut to `chars`, and how many more there are.
+    let names = |all: &[String], max: usize, chars: usize| {
+        let shown = all.iter().take(max);
+        let mut names: Vec<_> = shown
+            .map(|m| plain(&super::mark::module_name(m), chars))
             .collect();
-        if all.len() > SHOWN {
-            names.push(format!("{} more", all.len() - SHOWN));
+        if all.len() > max {
+            names.push(format!("{} more", all.len() - max));
         }
+        names.join(", ")
+    };
+    let continues = (!shown.prompt.continues.is_empty()).then(|| {
         fact(
             "history",
             t.warning,
             &format!(
                 "It takes over what a client with this name left here: {}.",
-                names.join(", ")
+                names(&shown.prompt.continues, 4, 24)
             ),
         )
         .key("live-grant-continues")
     });
     // The yes covers these too, so the person reads them before anything about later questions.
+    // Names may be cut, but no permission may be.
     let keeps = &shown.prompt.keeps;
     let kept = (!keeps.is_empty()).then(|| {
-        const SHOWN: usize = 3;
-        let mut lines: Vec<_> = keeps.iter().take(SHOWN).map(|k| plain(k, 480)).collect();
-        if keeps.len() > SHOWN {
-            let more = keeps.len() - SHOWN;
-            lines.push(format!("{more} more may do what you allowed them before."));
-        }
-        fact("shield-alert", t.warning, &lines.join(" ")).key("live-grant-keeps")
+        let each = keeps.iter();
+        let each = each.map(|(may, modules)| format!("{may} ({})", names(modules, 2, 14)));
+        let all = each.collect::<Vec<_>>().join(", ");
+        fact(
+            "shield-alert",
+            t.warning,
+            &format!("Already allowed: {all}."),
+        )
+        .key("live-grant-keeps")
     });
     let (ask_first, any_button) = if keeps.is_empty() {
         ("It must ask you first", "a button")
@@ -360,7 +364,11 @@ pub(super) fn modal(s: &UiState, t: &Theme, window: (f32, f32)) -> Option<El> {
         ("Apart from that, it must ask you first", "any other button")
     };
     let facts = col()
+        .key("live-grant-facts")
         .w_full()
+        .min_h(0.0)
+        .shrink_by(1.0)
+        .scroll(ScrollSpec::default())
         .gap(6.0)
         .px(2.0)
         .children(continues)
@@ -468,6 +476,7 @@ pub(super) fn modal(s: &UiState, t: &Theme, window: (f32, f32)) -> Option<El> {
                 ),
         ));
     let card = panel_card(t, "live-grant-card", CARD_W.min(window.0 - 24.0))
+        .max_h(window.1 - 24.0)
         .padding(18.0)
         .gap(14.0)
         .child(head)

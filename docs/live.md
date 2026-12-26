@@ -272,7 +272,7 @@ It can change the theme, the fonts and their size, the line numbers and indent g
 
 The settings for `:style` are `theme`, `minimal_chrome`, `zen_width`, `caret_glide`, `font_family`, `ui_font_family`, `font_size`, `line_height_pct`, `ligatures`, `nerd_font`, `line_numbers`, `relative_numbers`, `indent_guides`, `markdown_live_conceal`, `layout.toolbar`, `layout.status`, `layout.tabs`, `layout.breadcrumb`, `layout.sidebar`, `layout.sidebar_width`, `layout.sidebar_height` and `layout.rail_switcher`. The value `null` restores your own.
 
-Clients connect through a socket in a private folder that only your user account can open. It is not reachable over the network. A program that already runs as you can still ask, so check the name and the code before you allow a client. If a new client uses the name of an earlier one, the window says which modules it would take over and what you allowed them before, such as “Its mark panel may already change your text.” A yes leaves that allowed. Code you wrote yourself stays safe: the new client has to read it before it can replace it.
+Clients connect through a socket in a private folder that only your user account can open. It is not reachable over the network. A program that already runs as you can still ask, so check the name and the code before you allow a client. If a new client uses the name of an earlier one, the window says which modules it would take over. It also names everything you allowed them before, with the modules in brackets, such as “Already allowed: change your text (mark, notes), read your terminal (log).” A yes leaves that allowed. Code you wrote yourself stays safe: the new client has to read it before it can replace it.
 
 ## When something goes wrong
 

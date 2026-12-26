@@ -227,7 +227,7 @@ impl Controller {
             id: knock.id,
             client: knock.client.clone(),
             code: knock.code.clone(),
-            keeps: modules.iter().filter_map(|m| self.keeps(m)).collect(),
+            keeps: self.keeps(&modules),
             continues: modules,
         })
     }
