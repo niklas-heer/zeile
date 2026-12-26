@@ -192,4 +192,4 @@ test "a press inserts at the caret" {
 
 ## What you cannot do
 
-You cannot approve permissions, save files, run editor commands or touch modules of someone else. A module that reaches for more than your scope waits until the person agrees. If they undo or pause your work, accept it and ask what they want.
+You cannot approve permissions, save files, run editor commands or touch modules of someone else. A module that reaches for more than your scope waits until the person agrees. One you took over may know what its last agent was allowed to read and you are not. You can then read only its source, and the answer names the permission. Put a version that uses it to ask the person, or make a new module. If they undo or pause your work, accept it and ask what they want.

@@ -1155,11 +1155,9 @@ impl Controller {
             } else {
                 self.start_approved(req);
             }
-        } else if self
-            .plugins
-            .pending_approval(plugin)
-            .is_none_or(|now| now.source_hash != req.source_hash)
-        {
+        } else if self.plugins.pending_approval(plugin).is_none_or(|now| {
+            (now.generation, &now.source_hash) != (req.generation, &req.source_hash)
+        }) {
             // Something else asks by now, and the answer is not about that.
             self.prompt = None;
         } else if self.refuse_kept(plugin) {
@@ -1177,7 +1175,7 @@ impl Controller {
                 Ok(outcome) if live => {
                     self.live_denied(plugin);
                     if outcome == DenyOutcome::Held {
-                        self.take_back_held(plugin, &req.source_hash);
+                        self.take_back_held(plugin);
                     }
                     if let Some(answered) = answered {
                         self.permission_answered(answered);

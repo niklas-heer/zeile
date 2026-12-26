@@ -838,6 +838,13 @@ impl Controller {
         let own = self.live.sessions.get(session);
         let mut modules = self.plugins.live_modules();
         modules.retain(|m| m.session == session);
+        for module in &mut modules {
+            if let LiveHealth::RolledBack { reason, .. } = &mut module.health
+                && let Err(e) = self.plugins.may_see_live(session, &module.name)
+            {
+                *reason = e.message;
+            }
+        }
         LiveAnswer::Status(LiveStatus {
             scope: self.live.sessions.scope(session),
             modules,
@@ -895,6 +902,7 @@ impl Controller {
             return Ok(Box::new(module));
         }
         let name = self.own_module(session, name)?;
+        self.plugins.may_see_live(session, &name)?;
         let plugin = self.plugins.plugin(&name);
         let mut module = self
             .plugins
@@ -1502,6 +1510,9 @@ impl Controller {
         }
         match self.look(session, &module) {
             Ok(module) => Ok(LiveAnswer::Module(module)),
+            Err(e) if self.is_live(&module) => Ok(LiveAnswer::Text {
+                text: format!("`{module}` went back to the version before. {}", e.message),
+            }),
             Err(_) => Ok(LiveAnswer::Text {
                 text: match self.plugins.kept_behind(&module) {
                     Some(kept) => {
@@ -1930,7 +1941,7 @@ impl Controller {
                 .pending_approval(&state.ui.plugin)
                 .is_none_or(|r| {
                     let shown = &state.request;
-                    r.source_hash != shown.source_hash
+                    (r.generation, &r.source_hash) != (shown.generation, &shown.source_hash)
                         || !r.added_capabilities.is_subset(&shown.added_capabilities)
                 })
         {
@@ -1960,6 +1971,8 @@ impl Controller {
     /// The person said no to a change of `name` that never ran, and it is gone.
     pub(crate) fn live_denied(&mut self, name: &str) {
         self.live.denied_at = Some(Instant::now());
+        // The version before may ask with the same source. That is a question of its own.
+        self.live.opened.retain(|q| q.module != name);
         let mut changes = std::mem::take(&mut self.live.changes);
         changes.retain(|c| c.module != name || !self.is_new_question(c));
         self.live.changes = changes;
@@ -1970,23 +1983,18 @@ impl Controller {
         self.forget_activity(name);
     }
 
-    /// The person said no to the version of `name` with the hash `denied`, which ran before.
-    /// The one before it goes on, or asks for itself. The module goes when there is none.
-    pub(crate) fn take_back_held(&mut self, name: &str, denied: &str) {
+    /// The person said no to the version of `name` that ran before and stopped. The one
+    /// before it goes on, or asks for itself, even with the same source. The module goes when
+    /// there is none.
+    pub(crate) fn take_back_held(&mut self, name: &str) {
         self.clear_rolled_back(name);
-        let refused = |c: &Self| {
-            let module = c.plugins.plugin(name);
-            module.is_some_and(|p| p.is_held() && p.sha256 == denied)
-        };
-        while refused(self) {
-            let last = self.live.changes.iter().rposition(|c| c.module == name);
-            let undone = last.is_some_and(|i| self.undo_change(i, None).is_ok());
-            if !undone && self.plugins.remove_live(None, name).is_ok() {
-                self.forget_changes(name);
-                self.live_module_gone(name);
-                self.arrange_live_modules();
-                self.sweep_sessions();
-            }
+        let last = self.live.changes.iter().rposition(|c| c.module == name);
+        let undone = last.is_some_and(|i| self.undo_change(i, None).is_ok());
+        if !undone && self.plugins.remove_live(None, name).is_ok() {
+            self.forget_changes(name);
+            self.live_module_gone(name);
+            self.arrange_live_modules();
+            self.sweep_sessions();
         }
     }
 

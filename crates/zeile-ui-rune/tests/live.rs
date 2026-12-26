@@ -1557,6 +1557,31 @@ fn the_connection_prompt_says_what_a_yes_leaves_allowed() {
         let texts = rt.elements().into_iter().filter_map(|e| e.text);
         texts.collect::<Vec<_>>().join("\n").contains(words)
     };
+    let names = |names: &[&str]| {
+        names
+            .iter()
+            .map(|n| format!("live_{n}"))
+            .collect::<Vec<_>>()
+    };
+    // As much as there can be: every permission a module can ask for, and long names.
+    let long = [
+        "a_module_with_a_long_name",
+        "another_with_a_long_name",
+        "one_more",
+    ];
+    let most = [
+        "read your terminal",
+        "read what your agents do",
+        "read pull and merge requests",
+        "change your text",
+        "change your Git repository",
+        "change pull and merge requests",
+        "run commands in a terminal",
+        "switch to another project",
+        "send signals to other plugins",
+        "read other files in the project",
+        "go online",
+    ];
     for size in [(420.0, 700.0), (1440.0, 900.0)] {
         let mut rt = runtime_at(asking(), size, |_| {});
         wait(&mut rt, 1.0);
@@ -1568,16 +1593,35 @@ fn the_connection_prompt_says_what_a_yes_leaves_allowed() {
         change_live(&mut rt, |l| {
             let grant = l.grant.as_mut().unwrap();
             grant.continues = (1..=5).map(|n| format!("live_part{n}")).collect();
-            let line = |n| format!("Its part{n} panel may already change your text.");
-            grant.keeps = (1..=5).map(line).collect();
+            grant.keeps = vec![
+                ("change your text".into(), names(&["mark", "notes"])),
+                ("read your terminal".into(), names(&["log"])),
+            ];
         });
         wait(&mut rt, 1.0);
-        assert!(find(&rt, "live-grant-keeps").is_some());
-        assert!(says(&rt, "Its part1 panel may already change your text."));
-        assert!(says(&rt, "2 more may do what you allowed them before."));
+        assert!(says(
+            &rt,
+            "Already allowed: change your text (mark, notes), read your terminal (log)."
+        ));
         assert!(says(&rt, "before any other button may edit your text."));
+        change_live(&mut rt, |l| {
+            let all = most.map(|may| (may.to_owned(), names(&long)));
+            l.grant.as_mut().unwrap().keeps = all.into();
+        });
+        wait(&mut rt, 1.0);
+        for may in most {
+            assert!(says(&rt, &format!("{may} (")), "{may}");
+        }
+        // All of it is on screen before any scrolling, and so are the answers.
+        let inside = |key: &str, of: [f32; 4]| {
+            let [_, y, _, h] = el(&rt, key).rect;
+            assert!(y >= of[1] && y + h <= of[1] + of[3], "{key} {y} {h} {of:?}");
+        };
+        inside("live-grant-card", [0.0, 0.0, size.0, size.1]);
         let card = el(&rt, "live-grant-card").rect;
-        assert!(card[1] >= 0.0 && card[1] + card[3] <= size.1, "{card:?}");
+        inside("live-grant-deny", card);
+        inside("live-grant-edit", card);
+        inside("live-grant-keeps", el(&rt, "live-grant-facts").rect);
     }
 }
 

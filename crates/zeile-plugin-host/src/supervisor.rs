@@ -319,6 +319,9 @@ pub struct ApprovalRequest {
     /// Hex SHA-256 of the source waiting for approval (the pending reload's source when an
     /// approved version keeps running).
     pub source_hash: String,
+    /// The version that asks. A live module may ask about the same source twice, for two of
+    /// them.
+    pub generation: u64,
     /// Qualified externs that the lockfile has not approved yet (the prompt's subject).
     pub added_capabilities: BTreeSet<String>,
     /// The same as a summary; `added.describe()` gives the plain-English prompt lines.
@@ -345,6 +348,7 @@ impl ApprovalRequest {
             name: name.to_owned(),
             builtin: false,
             source_hash: sha256.to_owned(),
+            generation: 0,
             added_capabilities: added
                 .externs
                 .iter()
@@ -1012,6 +1016,7 @@ impl PluginSupervisor {
             .unwrap_or_default();
         Some(ApprovalRequest {
             builtin: plugin.builtin,
+            generation: plugin.generation,
             ..ApprovalRequest::new(name, sha, caps, added, expanded, shared)
         })
     }
@@ -1155,20 +1160,16 @@ impl PluginSupervisor {
             self.live_denied.entry(session).or_default().insert(denied);
         }
         let running = plugin.module.is_some();
-        // The same code may wait in front of itself, and it asks for the same then.
-        let held = waits.is_some_and(|denied| plugin.is_held() && *denied == plugin.sha256);
         if let Some(pending) = plugin.pending.take_if(|_| running) {
             plugin.denied_sha256 = Some(pending.compiled.sha256);
             plugin.status = PluginStatus::Active;
             plugin.last_error = None;
             plugin.basis.edits += 1;
-            if !held {
-                return Ok(DenyOutcome::KeptPrevious {
-                    generation: plugin.generation,
-                });
-            }
+            return Ok(DenyOutcome::KeptPrevious {
+                generation: plugin.generation,
+            });
         }
-        if held {
+        if plugin.is_held() {
             return Ok(DenyOutcome::Held);
         }
         if matches!(plugin.status, PluginStatus::PendingApproval(_)) {
