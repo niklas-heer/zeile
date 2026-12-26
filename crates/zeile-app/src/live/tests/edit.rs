@@ -550,6 +550,41 @@ fn a_save_that_finishes_late_marks_only_its_own_tab() {
 }
 
 #[test]
+fn keep_leaves_unsaved_edits_in_the_file_of_the_plugin() {
+    for newer in [false, true] {
+        let (mut w, mut agent, tab) = Window::editing("live-edit-unsaved", &tally("One", 1));
+        w.retype(tab, "\"One\"", "\"Mine\"");
+        if newer {
+            w.module(&mut agent, change("tally", &tally("Theirs", 1), 1));
+        }
+        let runs = w.shown();
+        w.press(LiveCmd::Keep { module: None });
+        w.approve("tally");
+        let file = w.dir.join("config/plugins/tally.mr");
+        let written = || std::fs::read_to_string(&file).unwrap();
+        assert_eq!(w.tab(tab).path(), Some(file.as_path()));
+        assert!(w.unsaved(tab) && w.code(tab).contains("\"Mine\""));
+        assert_eq!(written(), tally(&runs, 1));
+        assert_eq!(w.title("tally"), Some(runs.clone()));
+        assert!(w.toasted("Kept tally: This is the version that ran."));
+
+        // What the agent wrote since the person began is not replaced without a question.
+        w.line(":w");
+        assert_eq!(w.c.conflict().is_some(), newer);
+        if newer {
+            assert_eq!(written(), tally("Theirs", 1));
+            w.line(":w!");
+        }
+        assert_eq!(written(), w.code(tab));
+        assert!(!w.unsaved(tab));
+        w.c.reload_plugins();
+        w.until("the saved version", |w| {
+            w.title("tally").as_deref() == Some("Mine")
+        });
+    }
+}
+
+#[test]
 fn keep_never_takes_a_file_somebody_changed_for_the_kept_code() {
     for edited in [false, true] {
         let (mut w, _agent, tab) = Window::editing("live-edit-kept", &tally("One", 1));

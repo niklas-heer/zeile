@@ -402,12 +402,14 @@ impl Controller {
         }
     }
 
-    /// `module` lives on as the plugin in `path`, and its tab with it.
-    pub(super) fn live_tab_kept(&mut self, module: &str, path: &std::path::Path) {
+    /// `module` lives on as the plugin in `path`, and its tab with it. When the text was
+    /// written against an earlier version, the file counts as changed since. Returns
+    /// whether the tab has unsaved edits.
+    pub(super) fn live_tab_kept(&mut self, module: &str, path: &std::path::Path) -> bool {
         self.follow_live_modules();
-        let head = self.plugins.live_source(module).map(|(head, _)| head);
+        let mut unsaved = false;
         let of = self.live.tabs.iter();
-        let kept = of.filter(|(_, tab)| tab.module == module && Some(tab.base) == head);
+        let kept = of.filter(|(_, tab)| tab.module == module);
         for id in kept.map(|(id, _)| *id).collect::<Vec<_>>() {
             let Some((BufferKind::Text(doc), tab)) =
                 self.ws.buffer_mut(id).zip(self.live.tabs.get(&id))
@@ -417,11 +419,13 @@ impl Controller {
             if doc.continue_in_file(path, &tab.from).is_err() {
                 continue;
             }
+            unsaved |= doc.is_modified();
             let disk = doc.check_disk_conflict();
             self.live.tabs.remove(&id);
             self.forget_conflict(id);
             self.disk_changed(id, path, disk);
         }
+        unsaved
     }
 
     // ----- saving ----------------------------------------------------------------------

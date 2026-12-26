@@ -208,7 +208,7 @@ An agent may change the same module while you edit it:
 - With unsaved edits, your text stays. When you save, choose **Use Mine** to replace the agent's version, or **Use Theirs** to show it in the tab. You can undo both.
 - An agent that has not seen your version cannot replace it. It has to read your code first. It cannot undo your version or remove the module while your version runs.
 
-Your edits last as long as the module. To have them next time, choose **Keep**. The tab then becomes the file of the plugin. If the module goes away, your code stays in the tab as unsaved text. Zeile asks before it closes while a module runs your version and you have not kept it.
+Your edits last as long as the module. To have them next time, choose **Keep**. The tab then becomes the file of the plugin. Edits you have not saved are not part of the kept version: they stay in the tab until you save it. If the module goes away, your code stays in the tab as unsaved text. Zeile asks before it closes while a module runs your version and you have not kept it.
 
 ## What a client may do
 
