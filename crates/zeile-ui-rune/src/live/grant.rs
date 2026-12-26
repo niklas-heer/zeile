@@ -343,11 +343,28 @@ pub(super) fn modal(s: &UiState, t: &Theme, window: (f32, f32)) -> Option<El> {
         )
         .key("live-grant-continues")
     });
+    // The yes covers these too, so the person reads them before anything about later questions.
+    let keeps = &shown.prompt.keeps;
+    let kept = (!keeps.is_empty()).then(|| {
+        const SHOWN: usize = 3;
+        let mut lines: Vec<_> = keeps.iter().take(SHOWN).map(|k| plain(k, 480)).collect();
+        if keeps.len() > SHOWN {
+            let more = keeps.len() - SHOWN;
+            lines.push(format!("{more} more may do what you allowed them before."));
+        }
+        fact("shield-alert", t.warning, &lines.join(" ")).key("live-grant-keeps")
+    });
+    let (ask_first, any_button) = if keeps.is_empty() {
+        ("It must ask you first", "a button")
+    } else {
+        ("Apart from that, it must ask you first", "any other button")
+    };
     let facts = col()
         .w_full()
         .gap(6.0)
         .px(2.0)
         .children(continues)
+        .children(kept)
         .child(fact(
             "check",
             t.success,
@@ -356,7 +373,7 @@ pub(super) fn modal(s: &UiState, t: &Theme, window: (f32, f32)) -> Option<El> {
         .child(fact(
             "circle-help",
             t.warning,
-            "It must ask you first to run commands, read other files, use Git, or go online.",
+            &format!("{ask_first} to run commands, read other files, use Git, or go online."),
         ))
         .child(fact(
             "x",
@@ -405,7 +422,7 @@ pub(super) fn modal(s: &UiState, t: &Theme, window: (f32, f32)) -> Option<El> {
         .child(choice(
             1,
             "Allow the interface only",
-            "It must ask you before a button may edit your text.",
+            &format!("It must ask you before {any_button} may edit your text."),
         ))
         .child(choice(
             2,

@@ -337,11 +337,19 @@ impl Controller {
         }
         let carried = self.timers_go_on(name);
         let of_old = |t: &Timer| t.plugin == name && t.version == old;
-        let timers = &mut self.extensions.timers;
-        let had = timers.iter().filter(|t| of_old(t)).cloned().collect();
-        timers.retain(|t| carried || !of_old(t));
-        for timer in timers.iter_mut().filter(|t| of_old(t)) {
-            timer.version = new;
+        let ExtensionState {
+            timers,
+            // Those of a version that stopped to ask the person.
+            parked_timers,
+            ..
+        } = &mut self.extensions;
+        let mut had = Vec::new();
+        for timers in [timers, parked_timers] {
+            had.extend(timers.iter().filter(|t| of_old(t)).cloned());
+            timers.retain(|t| carried || !of_old(t));
+            for timer in timers.iter_mut().filter(|t| of_old(t)) {
+                timer.version = new;
+            }
         }
         let earlier = &mut self.extensions.earlier_timers;
         let earlier = earlier.entry(name.to_owned()).or_default();

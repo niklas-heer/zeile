@@ -1,7 +1,7 @@
 //! End to end: clients on a real socket, a real editor behind it, and a stand-in for the
 //! window that polls, says where things are painted, and presses what a person would.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,7 @@ use super::{Change, MAX_CHANGES};
 use crate::controller::{Controller, ControllerOptions};
 
 mod edit;
+mod held;
 mod kept;
 
 /// A panel with a counter. `label` tells versions apart, `step` is what one press adds.

@@ -189,17 +189,38 @@ impl PluginSupervisor {
         })
     }
 
+    /// The kept plugin whose state and saved data live module `name` may have now. Ask this
+    /// before each time a module gets either: meanwhile the plugin may run another text, or
+    /// know more than a session with `scope` may see.
+    fn opens_to(&self, name: &str, scope: LiveScope) -> Option<&LoadedPlugin> {
+        let kept = self.kept_behind(name)?;
+        let live = self.plugins.get(name).and_then(LoadedPlugin::live);
+        let unchanged = match live.and_then(|live| live.over.as_ref()) {
+            Some(over) => self.still_kept(over),
+            None => self.kept_file(kept).is_ok(),
+        };
+        let nothing = BTreeSet::new();
+        let granted = live.map_or(&nothing, |live| &live.granted);
+        (unchanged && self.covers_kept(&kept.name, scope, granted)).then_some(kept)
+    }
+
     /// The kept plugin whose state and storage the next version of live module `name` goes
     /// on from: there is one until the module runs a version of its own.
     pub fn takes_over(&self, name: &str, scope: LiveScope) -> Option<&LoadedPlugin> {
         let module = self.plugins.get(name);
-        if module.is_some_and(|p| p.module.is_some()) {
-            return None;
-        }
-        let nothing = BTreeSet::new();
-        let granted = module.and_then(LoadedPlugin::live).map(|l| &l.granted);
-        self.kept_behind(name)
-            .filter(|p| self.covers_kept(&p.name, scope, granted.unwrap_or(&nothing)))
+        let first = module.is_none_or(|p| p.module.is_none());
+        self.opens_to(name, scope).filter(|_| first)
+    }
+
+    /// The kept plugin whose saved data live module `name` may see again by now. The module
+    /// knows what that plugin knows from then on.
+    pub fn sees_again(&mut self, name: &str) -> Option<String> {
+        let scope = self.plugins.get(name)?.live()?.scope;
+        let kept = self.opens_to(name, scope)?.name.clone();
+        let knows = self.lockfile().get(&kept)?.knows();
+        let live = self.plugins.get_mut(name)?.live_mut()?;
+        live.knows.extend(knows.externs);
+        Some(kept)
     }
 
     /// What a change of live module `name` is based on: that module, or the plugin it will

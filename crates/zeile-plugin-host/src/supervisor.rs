@@ -398,6 +398,9 @@ impl std::error::Error for ApproveError {}
 pub enum DenyOutcome {
     /// The pending update was dropped; the previously approved version keeps running.
     KeptPrevious { generation: u64 },
+    /// The running version of a live module is what was denied. It stopped when its session
+    /// lost a permission, and stays that way until the caller takes it back.
+    Held,
     /// Nothing approved was running, so the plugin was unloaded (its lockfile entry, if
     /// any, is unchanged).
     Unloaded,
@@ -1021,7 +1024,8 @@ impl PluginSupervisor {
             .collect()
     }
 
-    /// The other modules of the same live session that wait with the same source as `name`.
+    /// The other modules of the same live session where a change waits with the same source
+    /// as what `name` asks about.
     #[must_use]
     pub fn live_copies(&self, name: &str) -> Vec<String> {
         let waiting = |name: &str| {
@@ -1031,9 +1035,11 @@ impl PluginSupervisor {
         let Some(source) = waiting(name) else {
             return Vec::new();
         };
-        let others = self.plugins.keys().filter(|other| *other != name);
-        others
-            .filter(|other| waiting(other).as_ref() == Some(&source))
+        // One that ran before and stopped is a question of its own.
+        let changes = self.plugins.values().filter(|p| p.pending.is_some());
+        changes
+            .map(|p| &p.name)
+            .filter(|other| *other != name && waiting(other).as_ref() == Some(&source))
             .cloned()
             .collect()
     }
@@ -1149,14 +1155,21 @@ impl PluginSupervisor {
             self.live_denied.entry(session).or_default().insert(denied);
         }
         let running = plugin.module.is_some();
+        // The same code may wait in front of itself, and it asks for the same then.
+        let held = waits.is_some_and(|denied| plugin.is_held() && *denied == plugin.sha256);
         if let Some(pending) = plugin.pending.take_if(|_| running) {
             plugin.denied_sha256 = Some(pending.compiled.sha256);
             plugin.status = PluginStatus::Active;
             plugin.last_error = None;
             plugin.basis.edits += 1;
-            return Ok(DenyOutcome::KeptPrevious {
-                generation: plugin.generation,
-            });
+            if !held {
+                return Ok(DenyOutcome::KeptPrevious {
+                    generation: plugin.generation,
+                });
+            }
+        }
+        if held {
+            return Ok(DenyOutcome::Held);
         }
         if matches!(plugin.status, PluginStatus::PendingApproval(_)) {
             self.unload(name);

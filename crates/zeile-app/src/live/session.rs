@@ -222,11 +222,13 @@ impl Controller {
             let mine = self.plugins.live_modules().into_iter();
             mine.filter(|m| m.session == *id).map(|m| m.name).collect()
         });
+        let modules: Vec<String> = modules.unwrap_or_default();
         Some(LiveGrantPrompt {
             id: knock.id,
             client: knock.client.clone(),
             code: knock.code.clone(),
-            continues: modules.unwrap_or_default(),
+            keeps: modules.iter().filter_map(|m| self.keeps(m)).collect(),
+            continues: modules,
         })
     }
 
@@ -369,6 +371,7 @@ impl Controller {
         if let Some(scope) = scope {
             let i = sessions.admit(&knock.client, scope);
             let id = sessions.list[i].id.clone();
+            self.plugins.forget_live_reads(&id);
             self.welcome(knock.caller, i);
             self.live_scope_changed(&id);
         } else {
@@ -463,11 +466,16 @@ impl Controller {
     }
 
     /// What the agent of thread `from` made belongs to the one of `to` from now on, who has
-    /// nothing of its own yet. The person asked it to go on.
+    /// nothing of its own yet. The person asked it to go on. They allowed the modules more
+    /// for the other agent, so what needs that stops and asks again.
     pub(crate) fn hand_over_live(&mut self, from: &str, to: &str) {
         let mut sessions = self.live.sessions.list.iter_mut();
         if let Some(session) = sessions.find(|s| s.thread.as_deref() == Some(from)) {
             session.thread = Some(to.to_owned());
+            let id = session.id.clone();
+            self.plugins.forget_live_reads(&id);
+            self.plugins.forget_live_grants(&id);
+            self.live_scope_changed(&id);
         }
     }
 

@@ -50,7 +50,7 @@ impl Window {
         told.collect()
     }
 
-    fn undo(&mut self) {
+    pub(super) fn undo(&mut self) {
         self.press(LiveCmd::Undo { to: None });
     }
 }
@@ -638,6 +638,36 @@ fn what_a_newer_change_saves_after_a_keep_is_kept_too() {
 }
 
 #[test]
+fn a_change_never_sees_what_the_plugin_saves_with_new_permissions() {
+    let (mut w, mut agent) = kept("live-kept-grew", "memo", MEMO);
+    w.click("memo", "first");
+    let next = MEMO.replace("\"Go\"", "\"Next\"");
+    w.change_kept(&mut agent, "memo", &next);
+    // The person gives the installed one the terminal, and it saves what it reads there.
+    let reads = MEMO.replace(
+        "[editor.storage_set]",
+        "[editor.storage_set, editor.terminal_snapshot_json]",
+    );
+    let reads = reads.replace("a.name)", "a.name + editor.terminal_snapshot_json())");
+    std::fs::write(w.file("memo"), &reads).unwrap();
+    w.c.reload_plugins();
+    w.until("the question", |w| w.c.capability_prompt().is_some());
+    w.rest();
+    w.c.decide_capabilities("memo", true);
+    w.until("the reload", |w| {
+        !w.c.plugins.rests("memo")
+            && w.on_disk("memo") == reads
+            && !w.c.plugins.plugin("memo").unwrap().has_pending_reload()
+    });
+    w.click("memo", "secret");
+    assert!(w.saved("memo").unwrap().starts_with("secret"));
+    w.work_in("other");
+    w.work_in("work");
+    let sees = w.c.live.storage("live_memo", &w.c.root);
+    assert_eq!(sees.get("name").map(String::as_str), Some("first"));
+}
+
+#[test]
 fn data_a_session_may_not_see_is_not_lost_when_its_change_is_kept() {
     let mut w = Window::open("live-kept-unseen");
     let mut agent = w.granted("Agent", LiveScope::Interface);
@@ -755,7 +785,7 @@ fn undo_does_not_bring_back_what_the_session_may_no_longer_do() {
 }
 
 /// Module `mark` stopped, and only the person's yes to editing starts it again.
-fn asks_to_edit(w: &mut Window) {
+pub(super) fn asks_to_edit(w: &mut Window) {
     let module = w.c.plugins.plugin("live_mark").unwrap();
     assert!(!module.is_runnable(), "{:?}", module.capabilities);
     assert!(!w.docked("live_mark"));
@@ -821,6 +851,14 @@ fn a_no_to_a_version_that_stopped_goes_back_to_one_that_may_run() {
         w.until("the goodbye", |w| w.ui().clients.is_empty());
         let mut agent = w.granted("Agent", LiveScope::Interface);
         asks_to_edit(&mut w);
+        let request = w.c.plugins.pending_approval("live_mark").unwrap();
+        let said = w.c.answer_words(&request, false).unwrap().text;
+        let expected = if first {
+            "is not there"
+        } else {
+            "goes back to the version before"
+        };
+        assert!(said.contains(expected), "{said}");
         w.say_no();
         w.frame();
         if first {
@@ -881,6 +919,39 @@ fn a_thread_that_may_only_change_the_window_stops_editing_text() {
     w.c.live_link("t1", LiveScope::Edit).unwrap();
     w.frame();
     assert!(w.docked("live_mark"));
+}
+
+#[test]
+fn a_clock_that_stopped_to_ask_goes_on_in_its_next_version() {
+    let mut w = Window::open("live-narrow-clock");
+    let mut agent = w.granted("Agent", LiveScope::Edit);
+    let edits = CLOCK
+        .replace("[editor.request_work]", "[editor.request_work, editor.propose_edit]")
+        .replace(
+            "            state\n",
+            "            let _ = if false { editor.propose_edit(1, 0, 0, \"\") } else { false }\n            state\n",
+        );
+    w.module(&mut agent, put("clock", &edits, None, LivePlace::Right));
+    w.click("live_clock", "go");
+    let ticks = |w: &Window| w.state("live_clock").parse::<u32>().unwrap();
+    let goes_on = |w: &mut Window| {
+        let now = ticks(w);
+        w.until("a tick", |w| ticks(w) > now);
+    };
+    goes_on(&mut w);
+    drop(agent);
+    w.until("the goodbye", |w| w.ui().clients.is_empty());
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    assert!(!w.c.plugins.plugin("live_clock").unwrap().is_runnable());
+    w.module(&mut agent, change("clock", CLOCK, 1));
+    goes_on(&mut w);
+    // Going back brings its clock along too.
+    drop(agent);
+    w.until("the goodbye", |w| w.ui().clients.is_empty());
+    let _agent = w.granted("Agent", LiveScope::Edit);
+    w.undo();
+    goes_on(&mut w);
+    assert_eq!(w.c.running_timers("live_clock"), 1);
 }
 
 #[test]
@@ -1013,4 +1084,67 @@ fn the_clock_goes_on_when_the_file_of_a_plugin_changes() {
     edit(&mut w, &deaf);
     assert!(!w.c.plugins.plugin("clock").unwrap().has_pending_reload());
     assert_eq!(w.c.running_timers("clock"), 0);
+}
+
+/// Lets `client` ask to be let in, and returns what the window says about it.
+fn knock(w: &mut Window, client: &str) -> zeile_ui_rune::LiveGrantPrompt {
+    let mut waiting = w.client();
+    waiting.send(hello(client, None)).unwrap();
+    w.until("the grant prompt", |w| w.ui().grant.is_some());
+    let prompt = w.ui().grant.clone().unwrap();
+    drop(waiting);
+    w.until("the empty door", |w| w.ui().grant.is_none());
+    prompt
+}
+
+#[test]
+fn whoever_comes_back_is_shown_with_what_its_modules_may_do() {
+    let mut w = Window::open("live-back-allowed");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let edits = acting(
+        "editor.propose_edit",
+        "let _ = editor.propose_edit(1, 0, 0, \"!\")",
+    );
+    w.module(&mut agent, put("mark", &edits, None, LivePlace::Right));
+    w.module(
+        &mut agent,
+        put("plain", &tally("Plain", 1), None, LivePlace::Left),
+    );
+    w.until("the question", |w| w.c.capability_prompt().is_some());
+    w.say_yes();
+    w.until("the panel", |w| w.docked("live_mark"));
+    assert!(knock(&mut w, "Agent").keeps.is_empty(), "nobody takes over");
+    drop(agent);
+    w.until("the goodbye", |w| w.ui().clients.is_empty());
+    let prompt = knock(&mut w, "Agent");
+    assert_eq!(prompt.continues.len(), 2);
+    assert_eq!(
+        prompt.keeps,
+        ["Its mark panel may already change your text."]
+    );
+    // The yes keeps it, as it said.
+    let _agent = w.granted("Agent", LiveScope::Interface);
+    assert!(w.c.plugins.plugin("live_mark").unwrap().is_runnable());
+}
+
+#[test]
+fn another_agent_gets_none_of_the_permissions_of_the_last_one() {
+    let mut w = Window::open("live-hand-over-allowed");
+    let link = w.c.live_link("t1", LiveScope::Interface).unwrap();
+    let mut agent = w.client();
+    let first = hello("One", Some(link.token.clone()));
+    w.call(&mut agent, first).unwrap();
+    let edits = acting(
+        "editor.propose_edit",
+        "let _ = editor.propose_edit(1, 0, 0, \"!\")",
+    );
+    w.module(&mut agent, put("mark", &edits, None, LivePlace::Right));
+    w.until("the question", |w| w.c.capability_prompt().is_some());
+    w.say_yes();
+    w.until("the panel", |w| w.docked("live_mark"));
+    w.c.revoke_live_link("t1");
+    w.c.hand_over_live("t1", "t2");
+    w.c.live_link("t2", LiveScope::Interface).unwrap();
+    w.frame();
+    asks_to_edit(&mut w);
 }

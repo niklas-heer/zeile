@@ -302,6 +302,8 @@ impl Controller {
 
     /// Starts the live change of `name` the person approved. `reaches` is what they saw.
     pub(crate) fn start_approved_live(&mut self, name: &str, reaches: BTreeSet<String>) {
+        // It is answered. Should the same come up again, that is a new question.
+        self.live.opened.retain(|q| q.module != name);
         let running = self.plugins.plugin(name).filter(|p| p.is_runnable());
         if running.is_some_and(|p| !p.has_pending_reload()) {
             // It ran before, so it goes on where it was.
@@ -836,13 +838,13 @@ impl Controller {
     }
 
     /// Shows live module `name` what the kept plugin it stands in for has saved by now in
-    /// this project, under what the module saved itself.
+    /// this project, under what the module saved itself, if it may still see that.
     pub(super) fn see_kept(&mut self, name: &str) {
         if !self.live.saved.get(name).is_some_and(Saved::sees_kept) {
             return;
         }
-        let kept = self.plugins.kept_behind(name);
-        let Some(entries) = kept.and_then(|kept| self.stored(&kept.name)) else {
+        let kept = self.plugins.sees_again(name);
+        let Some(entries) = kept.and_then(|kept| self.stored(&kept)) else {
             return;
         };
         if let Some(saved) = self.live.saved.get_mut(name) {
