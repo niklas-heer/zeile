@@ -246,12 +246,15 @@ fn detach<const I: usize>(s: &mut UiState, tx: &mut Tx) {
     let Some((name, _)) = slots(s, &s.host.chrome().layout)[I].clone() else {
         return;
     };
-    if !window_enabled(s) || s.host.dock_panel(&name).is_none() || s.windows[I].name.is_some() {
+    let Some(panel) = s.host.dock_panel(&name) else {
+        return;
+    };
+    if !window_enabled(s) || s.windows[I].name.is_some() {
         return;
     }
     let spec = rune::SharedWindowSpec::new(
         format!("zeile-panel-{I}"),
-        format!("Zeile · {}", crate::live::panel_name(&name)),
+        format!("Zeile · {}", crate::live::panel_name(&name, &panel.title)),
         (460., 570.),
         detached_view::<I>,
     )
@@ -373,7 +376,7 @@ pub(crate) fn with_panels(
             SidebarSide::Top => SidebarSide::Floating,
             SidebarSide::Floating => SidebarSide::Left,
         };
-        let shown = crate::live::panel_name(name);
+        let shown = crate::live::panel_name(name, &p.title);
         let title = rune::row()
             .key(id.key("placement"))
             .h(26.)

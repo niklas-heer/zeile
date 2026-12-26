@@ -11,7 +11,7 @@ use zeile_display::BufferDecorations;
 use zeile_protocol::{EditorLayout, SidebarSide, UiDocument};
 use zeile_ui_rune::{
     CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, LaunchSpec, SidebarPanel, SimpleHost,
-    UiCommand, UiOverlay, UiState, UiWaker,
+    UiCommand, UiOverlay, UiState, UiWaker, ViewPrefs,
 };
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
@@ -45,6 +45,9 @@ impl EditorHost for ScrollHost {
     }
     fn sidebar(&self) -> &[SidebarPanel] {
         self.inner.sidebar()
+    }
+    fn view_prefs(&self) -> ViewPrefs {
+        self.inner.view_prefs()
     }
     fn dock_panel(&self, plugin: &str) -> Option<SidebarPanel> {
         self.inner.dock_panel(plugin)
@@ -415,4 +418,68 @@ fn a_dock_that_comes_and_goes_leaves_the_text_and_the_other_docks_alone() {
     assert!(rect(&rt, "dock-1-sidebar").is_none());
     assert_eq!(rect(&rt, "dock-0-sidebar").unwrap(), logs);
     assert!((offset(&rt) - before).abs() < 0.5);
+}
+
+fn keys(ws: &mut Workspace, keys: &str) {
+    for key in keys.chars() {
+        ws.handle_key(KeyInput::char(key));
+    }
+}
+
+#[test]
+fn a_new_text_size_keeps_the_line_at_the_top_and_the_caret_in_view() {
+    let mut rt = runtime(workspace(400, "long.rs", ProjectionKind::RawSource, 0));
+    let resize = |rt: &mut Runtime<UiState>, size: f32| {
+        let inner = &mut rt.state.host_as_mut::<ScrollHost>().unwrap().inner;
+        let mut prefs = inner.view_prefs();
+        prefs.font_size = size;
+        inner.set_view_prefs(prefs);
+        settle(rt);
+    };
+    // Reading somewhere else: the same line stays at the top.
+    let top = wheel_down(&mut rt, 3000.0);
+    resize(&mut rt, 20.0);
+    assert_eq!(host(&rt).workspace().active_pane().scroll_top_line, top);
+    assert_crosses_top(&rt, &format!("p1r{top}"));
+
+    // Editing near the bottom: larger rows must not push the caret out.
+    let mut rt = runtime(workspace(400, "long.rs", ProjectionKind::RawSource, 0));
+    let line = 28;
+    let ws = rt
+        .state
+        .host_as_mut::<ScrollHost>()
+        .unwrap()
+        .inner
+        .workspace_mut();
+    keys(ws, &"j".repeat(line));
+    settle(&mut rt);
+    resize(&mut rt, 24.0);
+    let row = rect(&rt, &format!("p1r{line}")).expect("the caret's row is mounted");
+    let view = rect(&rt, SCROLL).unwrap();
+    assert!(
+        row[1] >= view[1] && row[1] + row[3] <= view[1] + view[3],
+        "{row:?} in {view:?}"
+    );
+}
+
+#[test]
+fn the_caret_stays_on_its_letter_in_a_line_scrolled_sideways() {
+    let text = format!("short\n{}\n", "word ".repeat(80));
+    let mut rt = runtime(document(&text, "long.rs", ProjectionKind::RawSource, 0));
+    let ws = rt
+        .state
+        .host_as_mut::<ScrollHost>()
+        .unwrap()
+        .inner
+        .workspace_mut();
+    keys(ws, "jgl");
+    settle(&mut rt);
+    let caret = rect(&rt, "caret-1").expect("a caret");
+    let words = rect(&rt, "row-txt-1-1").expect("its text");
+    let end = words[0] + words[2];
+    assert!(words[0] < 0.0, "the line is scrolled: {words:?}");
+    assert!(
+        (caret[0] + caret[2] - end).abs() < 2.0 * caret[2],
+        "{caret:?} {words:?}"
+    );
 }

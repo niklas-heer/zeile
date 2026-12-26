@@ -60,6 +60,7 @@ pub use host::{
     StartPage, SurfaceItem, ThemeFilter, ThemePickerOverlay, ThemeRow, UiCommand, UiOverlay,
     UiWaker, ViewPrefs, VmTelemetry,
 };
+pub use icons::{icon_exists, icon_names};
 pub use keys::{key_inputs, mac_command_as_ctrl};
 pub use live::{
     LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView, LiveGrantPrompt,
@@ -185,6 +186,7 @@ fn follow_caret(s: &UiState, tx: &mut Tx) {
 /// row list's scroll anchor: the first laid-out row that reaches into the viewport.
 fn sync_pane_scroll(s: &mut UiState, tx: &mut Tx) {
     let line_h = s.metrics().line_h;
+    keep_place_at_new_size(s, line_h, tx);
     let panes: Vec<_> = s
         .host
         .workspace()
@@ -249,6 +251,28 @@ fn sync_pane_scroll(s: &mut UiState, tx: &mut Tx) {
     }
     for (pane, line) in reports {
         s.host.pane_scrolled(pane, line);
+    }
+}
+
+/// Lands every pane on the same top line again after the text size changed, since scroll
+/// offsets are points. A caret that was in view is then followed.
+fn keep_place_at_new_size(s: &UiState, line_h: f32, tx: &mut Tx) {
+    let old = s.scrolled_line_h.replace(line_h);
+    if old <= 0.0 || (old - line_h).abs() < f32::EPSILON {
+        return;
+    }
+    let pane = s.host.workspace().active_pane();
+    let top = s.row_of_line(pane.id, pane.scroll_top_line);
+    let rows = s.pane_height(pane.id).unwrap_or_default() / old;
+    let in_view = s
+        .pane_meta(pane.id)
+        .active_row
+        .zip(top)
+        .is_some_and(|(caret, top)| caret >= top && ((caret - top) as f32) < rows);
+    s.restore_scroll_again();
+    if in_view {
+        s.followed.set(None);
+        tx.wake_after(std::time::Duration::from_millis(16));
     }
 }
 

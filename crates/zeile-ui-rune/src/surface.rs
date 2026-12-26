@@ -212,6 +212,9 @@ fn chip(t: &Theme, slot: &str, item: &SurfaceItem, size: f32, h: f32) -> El {
     motion::quick(interactive(r, item, t))
 }
 
+/// Width of the fade at the end of a full group.
+const GROUP_FADE: f32 = 10.0;
+
 /// A clipped group of chips that gives way first when its bar runs short of room.
 fn group(key: &str, max_w: f32, chips: Vec<El>) -> Option<El> {
     if chips.is_empty() {
@@ -225,8 +228,10 @@ fn group(key: &str, max_w: f32, chips: Vec<El>) -> Option<El> {
             .min_w(0.0)
             .max_w(max_w)
             .shrink()
+            // The fade starts after the last chip, so it only shows on chips that do not fit.
+            .pr(GROUP_FADE)
             .clip_x()
-            .clip_fade_x_edges(0.0, 12.0)
+            .clip_fade_x_edges(0.0, GROUP_FADE)
             .children(chips),
     )
 }
@@ -321,8 +326,10 @@ pub(crate) fn replacement_items(
             .grow(1.0)
             .w(0.0)
             .min_w(REPLACEMENT_MIN_W)
+            // The fade starts after the last chip, so it only shows on chips that do not fit.
+            .pr(GROUP_FADE)
             .clip_x()
-            .clip_fade_x_edges(0.0, 12.0)
+            .clip_fade_x_edges(0.0, GROUP_FADE)
             .children(chips),
     )
 }

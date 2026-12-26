@@ -36,12 +36,16 @@ pub(super) fn module_name(plugin: &str) -> String {
     )
 }
 
-/// How a panel is titled: a live one by its short name, others by their plugin name.
-pub(crate) fn panel_name(plugin: &str) -> String {
-    if is_live_plugin(plugin) {
+/// How a dock is titled: a live panel by its own title, others by their plugin name.
+pub(crate) fn panel_name(plugin: &str, title: &str) -> String {
+    if !is_live_plugin(plugin) {
+        return plugin.to_owned();
+    }
+    let title = plain(title, 40);
+    if title.is_empty() {
         module_name(plugin)
     } else {
-        plugin.to_owned()
+        title
     }
 }
 

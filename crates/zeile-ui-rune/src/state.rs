@@ -135,6 +135,8 @@ pub struct UiState {
     empty: BufferDecorations,
     /// The caret last scrolled into view.
     pub(crate) followed: Cell<Option<FollowKey>>,
+    /// The row height the panes' scroll offsets were made for.
+    pub(crate) scrolled_line_h: Cell<f32>,
     /// Parsed Markdown per buffer revision, so caret moves never re-parse the document.
     parsed: RefCell<HashMap<BufferId, (Revision, Rc<ParsedMarkdown>)>>,
     /// Parsed Org per buffer revision, alongside [`Self::parsed`].
@@ -212,6 +214,7 @@ impl UiState {
             cache: RefCell::new(HashMap::new()),
             empty: BufferDecorations::default(),
             followed: Cell::new(None),
+            scrolled_line_h: Cell::new(0.0),
             parsed: RefCell::new(HashMap::new()),
             parsed_org: RefCell::new(HashMap::new()),
             pane_widths: RefCell::new(HashMap::new()),
@@ -354,6 +357,11 @@ impl UiState {
     /// Marks `pane`'s saved scroll as applied; true only the first time.
     pub(crate) fn mark_scroll_restored(&self, pane: PaneId) -> bool {
         self.scroll_restored.borrow_mut().insert(pane)
+    }
+
+    /// Applies every pane's saved scroll once more.
+    pub(crate) fn restore_scroll_again(&self) {
+        self.scroll_restored.borrow_mut().clear();
     }
 
     /// The row showing source `line` in `pane`'s current projection.
