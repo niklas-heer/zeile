@@ -197,7 +197,8 @@ fn bar(s: &UiState, t: &Theme, live: &LiveUi, width: f32) -> El {
             Button {
                 help: "Show and run live changes again",
                 strong: true,
-                ..Button::new("resume", "", "Resume")
+                // The same key as Pause, so focus stays on it.
+                ..Button::new("pause", "", "Resume")
             },
             |s, _| send(s, LiveCmd::Resume),
         )

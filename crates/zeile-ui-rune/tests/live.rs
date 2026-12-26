@@ -315,7 +315,7 @@ fn the_way_out_pauses_and_never_resumes() {
     assert_eq!(live_commands(&rt), [LiveCmd::Pause]);
     assert_eq!(text(&rt), "one\ntwo\nthree\n");
     wait(&mut rt, 0.3);
-    click(&mut rt, "live-bar-resume");
+    click(&mut rt, "live-bar-pause");
     assert_eq!(live_commands(&rt).last(), Some(&LiveCmd::Resume));
 }
 
@@ -1871,6 +1871,43 @@ fn while_paused_an_agent_can_be_stopped_and_a_wish_waits_for_resume() {
     assert!(find(&rt, "live-ask-paused").is_none());
     press(&mut rt, Key::Enter);
     assert_eq!(asks(&rt), [LiveCmd::Ask("A timer".into())]);
+}
+
+/// F6, then Tab until `key` has focus.
+fn tab_to(rt: &mut Runtime<UiState>, key: &str) {
+    press(rt, Key::Function(6));
+    wait(rt, 0.1);
+    for _ in 0..8 {
+        if focused(rt).as_deref() == Some(key) {
+            return;
+        }
+        press(rt, Key::Tab);
+        wait(rt, 0.1);
+    }
+    panic!("{key} has focus: {:?}", focused(rt));
+}
+
+#[test]
+fn a_button_that_goes_never_hands_its_focus_to_another() {
+    let mut rt = runtime(connected(1));
+    tab_to(&mut rt, "live-bar-pause");
+    for paused in [true, false] {
+        press(&mut rt, Key::Enter);
+        change_live(&mut rt, |l| l.paused = paused);
+        wait(&mut rt, 0.3);
+        assert_eq!(focused(&rt).as_deref(), Some("live-bar-pause"));
+    }
+    assert_eq!(live_commands(&rt), [LiveCmd::Pause, LiveCmd::Resume]);
+    for key in ["live-bar-undo", "live-bar-keep"] {
+        let mut rt = runtime(connected(1));
+        tab_to(&mut rt, key);
+        press(&mut rt, Key::Enter);
+        change_live(&mut rt, |l| l.changes.clear());
+        wait(&mut rt, 0.3);
+        assert_eq!(focused(&rt), None, "{key}");
+        type_text(&mut rt, "ix");
+        assert_eq!(text(&rt), "xone\ntwo\nthree\n");
+    }
 }
 
 #[test]

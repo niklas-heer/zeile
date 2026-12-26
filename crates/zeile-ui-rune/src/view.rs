@@ -34,6 +34,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     s.panel_inputs.begin_frame();
     s.focus_zones.borrow_mut().clear();
     s.refresh_metrics();
+    crate::live::keep_focus(s, cx);
     let t = s.theme();
     let chrome = s.host.chrome();
     s.zen.set(chrome.zen_mode);

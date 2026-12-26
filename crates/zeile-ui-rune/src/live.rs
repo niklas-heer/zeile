@@ -73,6 +73,8 @@ pub(crate) struct LiveState {
     card: Option<u64>,
     /// Until when a second press on End discards the changes.
     end_until: Option<f64>,
+    /// Focus is in the bar, its card, or an agent's answer.
+    focused: bool,
     pulses: pulse::Pulses,
     layout: layout::Layout,
     place: place::Placement,
@@ -251,6 +253,9 @@ pub(crate) fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
         s.live = LiveState::default();
         return was_up;
     }
+    s.live.focused = [bar::BAR, bar::CARD, news::CARD]
+        .iter()
+        .any(|key| tx.focus_within(key));
     let mut changed = grant::poll(s, now, tx);
     if wants_ask && !s.trusted_prompt() {
         ask::open(s, tx);
@@ -274,6 +279,14 @@ pub(crate) fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
 /// Inspect mode is about to report an element. `true` when the Ask field wanted it instead.
 pub(crate) fn pointed_at(s: &mut UiState, target: &str, node: &str) -> bool {
     ask::pointed_at(s, target, node)
+}
+
+/// When the live button with focus goes, the keyboard goes back to the document. On the button
+/// beside it, the next Enter would do something nobody asked for.
+pub(crate) fn keep_focus(s: &UiState, cx: &mut Cx<UiState>) {
+    if s.live.focused {
+        cx.no_focus_rescue();
+    }
 }
 
 /// How much of a scrolling page the bar covers at its end.
