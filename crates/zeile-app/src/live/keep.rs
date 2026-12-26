@@ -9,17 +9,16 @@
 
 use std::fs;
 use std::io::Write as _;
-use std::sync::Arc;
 
 use zeile_core::Severity;
-use zeile_plugin_host::{ApprovalRequest, PluginStatus, PluginVersion, QueuedWrite, source_sha256};
+use zeile_plugin_host::{ApprovalRequest, PluginStatus, PluginVersion, source_sha256};
 use zeile_protocol::UiToast;
 use zeile_protocol::live::LivePlace;
 
+use super::saved::Saved;
 use super::side_of;
 use super::work::bare;
 use crate::controller::Controller;
-use crate::plugin_storage::Entries;
 
 /// A copy on its way in: what the person kept, as it was at that moment.
 pub(super) struct Keeping {
@@ -28,7 +27,7 @@ pub(super) struct Keeping {
     source: String,
     version: PluginVersion,
     pub(super) place: LivePlace,
-    saved: Arc<Entries>,
+    saved: Saved,
     /// It takes the place of the plugin's file instead of making a new one.
     replaces: bool,
 }
@@ -99,7 +98,7 @@ impl Controller {
             source,
             version,
             place: self.place_of(live),
-            saved: self.live.storage(live),
+            saved: self.live.saved.get(live).cloned().unwrap_or_default(),
             replaces: false,
         };
         let over = self.plugins.kept_behind(live).map(|p| p.name.clone());
@@ -269,6 +268,50 @@ impl Controller {
         }
     }
 
+    /// Writes what the live version changed itself, or all it has for a new plugin, to the
+    /// stores of installed `name`, each in the project it was changed in. A value that is not
+    /// what the live version knew stays.
+    /// `goes_on` is the live module, when that has a newer version by now.
+    fn keep_saved(&mut self, name: &str, saved: &Saved, goes_on: Option<&str>) {
+        let (mut stay, mut failed) = (0, false);
+        for (root, store) in saved.projects().filter(|(_, s)| !s.is_unchanged()) {
+            let disk = self.installed_store(root, name);
+            let applied = disk.ok_or_else(String::new).and_then(|disk| {
+                let kept = store.keep(&*disk.load()?);
+                if !kept.writes.is_empty() {
+                    disk.commit(&kept.writes)?;
+                }
+                Ok(kept)
+            });
+            let Ok(kept) = applied else {
+                failed = true;
+                continue;
+            };
+            stay += kept.stay;
+            if let Some(saved) = goes_on.and_then(|live| self.live.saved.get_mut(live)) {
+                saved.applied(root, &kept);
+            }
+        }
+        self.storage_saved(name);
+        if stay > 0 {
+            self.toast(
+                "warning",
+                format!("Some data of {name} stays as it was"),
+                &format!(
+                    "The installed {name} saved something else meanwhile. What the live version \
+                     saved there was dropped."
+                ),
+            );
+        }
+        if failed {
+            self.toast(
+                "warning",
+                format!("The data of {name} could not be saved"),
+                "Zeile cannot use its store, so what the live version saved was dropped.",
+            );
+        }
+    }
+
     /// The installed copy may run. It takes the live module's place, what it had saved, and
     /// its state and timers as they are now, and the module goes. When the module is no
     /// longer what the person kept, the copy starts from `init` with what was saved then.
@@ -291,17 +334,12 @@ impl Controller {
         let unchanged = now.is_some_and(|p| p.version() == version && !p.has_pending_reload());
         let newer = !unchanged && now.is_some_and(|p| p.version().is_of_same_plugin(version));
         if unchanged {
-            saved = self.live.storage(&live);
+            saved = self.live.saved.get(&live).cloned().unwrap_or_default();
         }
-        let set = saved.iter().map(|(key, value)| QueuedWrite::StorageSet {
-            key: key.clone(),
-            value: value.clone(),
-        });
-        let before = self.stored(name);
-        let gone = before.keys().filter(|key| !saved.contains_key(*key));
-        let removed = gone.map(|key| QueuedWrite::StorageRemove { key: key.clone() });
-        let writes = set.chain(removed).collect();
-        self.commit_plugin_storage(name, writes);
+        if !replaces {
+            saved = saved.for_new_plugin();
+        }
+        self.keep_saved(name, &saved, (replaces && newer).then_some(&*live));
         if replaces {
             // The ones it had when it came to rest belong to the state it had then.
             self.extensions.earlier_timers.remove(name);

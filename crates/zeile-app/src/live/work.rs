@@ -22,6 +22,7 @@ use zeile_protocol::live::{
 use zeile_ui_rune::UiWaker;
 
 use super::edit::Edit;
+use super::saved::Saved;
 use super::{Author, Caller, Committed, PERSON};
 use crate::controller::Controller;
 use crate::plugins::{PartStates, named_reads};
@@ -803,11 +804,28 @@ impl Controller {
         }
         let scope = self.live.sessions.scope(session);
         if let Some(kept) = self.plugins.takes_over(name, scope) {
-            let saved = self.stored(&kept.name);
-            self.live.storage.insert(name.to_owned(), saved);
+            let entries = self.stored(&kept.name).unwrap_or_default();
+            let saved = Saved::over(&self.root, entries);
+            self.live.saved.insert(name.to_owned(), saved);
         } else if module.is_none() {
-            self.live.storage.remove(name);
+            self.live.saved.remove(name);
         }
+    }
+
+    /// Shows live module `name` what the kept plugin it stands in for has saved by now in
+    /// this project, under what the module saved itself.
+    pub(super) fn see_kept(&mut self, name: &str) {
+        if !self.live.saved.get(name).is_some_and(Saved::sees_kept) {
+            return;
+        }
+        let kept = self.plugins.kept_behind(name);
+        let Some(entries) = kept.and_then(|kept| self.stored(&kept.name)) else {
+            return;
+        };
+        if let Some(saved) = self.live.saved.get_mut(name) {
+            saved.see(&self.root, &entries);
+        }
+        self.storage_saved(name);
     }
 
     /// Continues what a pause held back.

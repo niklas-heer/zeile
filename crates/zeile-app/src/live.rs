@@ -19,6 +19,7 @@ pub(crate) mod guide;
 mod keep;
 mod picture;
 mod prompt;
+mod saved;
 mod scene;
 mod session;
 mod style;
@@ -153,7 +154,7 @@ pub(crate) struct LiveState {
     waits: Vec<LayoutWait>,
     last_id: u64,
     /// What live modules saved. Never on disk.
-    storage: BTreeMap<String, Arc<Entries>>,
+    pub(crate) saved: BTreeMap<String, saved::Saved>,
     /// Live modules in the order they took their place, the latest last.
     placed: Vec<String>,
     /// A live module shown in the sidebar for the panel it replaces, and that panel.
@@ -244,12 +245,10 @@ impl LiveState {
         self.tabs.clear();
     }
 
-    pub(crate) fn storage(&self, module: &str) -> Arc<Entries> {
-        self.storage.get(module).cloned().unwrap_or_default()
-    }
-
-    pub(crate) fn set_storage(&mut self, module: &str, entries: Entries) {
-        self.storage.insert(module.to_owned(), Arc::new(entries));
+    /// What live module `module` has saved in the project at `root`.
+    pub(crate) fn storage(&self, module: &str, root: &Path) -> Arc<Entries> {
+        let saved = self.saved.get(module);
+        saved.map(|s| s.entries(root)).unwrap_or_default()
     }
 }
 
@@ -873,6 +872,9 @@ impl Controller {
             self.view_gates.remove(&name);
             if rests {
                 self.rest_timers(&name);
+                if let Some(live) = live_plugin_name(&name) {
+                    self.see_kept(&live);
+                }
                 self.expire_input_filter();
                 self.drop_stale_layer();
                 if let Some(id) = self.plugin_buffer(&name) {
@@ -1230,7 +1232,7 @@ impl Controller {
     fn live_module_gone(&mut self, name: &str) {
         self.forget_activity(name);
         self.closed_panels.remove(name);
-        self.live.storage.remove(name);
+        self.live.saved.remove(name);
         self.extensions.earlier_timers.remove(name);
         self.live.placed.retain(|n| n != name);
         if self.live.paused_panel.as_deref() == Some(name) {

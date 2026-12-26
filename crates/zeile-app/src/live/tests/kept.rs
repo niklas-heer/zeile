@@ -400,3 +400,108 @@ fn a_kept_plugin_belongs_to_the_person_and_not_to_one_session() {
     w.refused(&mut agent, put("tally", &next, None, LivePlace::Right));
     assert_eq!(w.title("live_tally").as_deref(), Some("Next"));
 }
+
+impl Window {
+    /// What installed `name` has on disk under the key `name`, in this project.
+    fn saved(&self, name: &str) -> Option<String> {
+        self.c.stored(name)?.get("name").cloned()
+    }
+
+    /// Goes to another project, without touching the sessions of whoever runs the test.
+    fn work_in(&mut self, folder: &str) {
+        let dir = self.dir.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = self.c.opts.session_path.take();
+        self.c.switch_project(dir.to_str().unwrap()).unwrap();
+        self.c.opts.session_path = session;
+        self.c.live_root_changed();
+        self.frame();
+    }
+}
+
+#[test]
+fn what_a_change_saves_stays_in_its_project() {
+    let (mut w, mut agent) = kept("live-kept-projects", "memo", MEMO);
+    w.click("memo", "in-a");
+    w.work_in("other");
+    w.click("memo", "in-b");
+    w.work_in("work");
+    assert_eq!(w.saved("memo").as_deref(), Some("in-a"));
+    w.change_kept(&mut agent, "memo", &MEMO.replace("\"Go\"", "\"Save\""));
+    w.click("live_memo", "changed-in-a");
+    w.work_in("other");
+    w.c.refresh_plugin_now("live_memo");
+    assert_eq!(w.title("live_memo").as_deref(), Some("in-b"));
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("memo");
+    assert_eq!(w.saved("memo").as_deref(), Some("in-b"));
+    w.work_in("work");
+    assert_eq!(w.saved("memo").as_deref(), Some("changed-in-a"));
+}
+
+#[test]
+fn what_the_installed_version_saved_meanwhile_stays() {
+    let (mut w, mut agent) = kept("live-kept-meanwhile", "memo", MEMO);
+    let next = |n: &str| MEMO.replace("\"Go\"", &format!("\"{n}\""));
+    w.click("memo", "first");
+    w.change_kept(&mut agent, "memo", &next("One"));
+    w.press(LiveCmd::Pause);
+    w.click("memo", "second");
+    w.press(LiveCmd::Resume);
+    assert_eq!(w.title("live_memo").as_deref(), Some("second"));
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("memo");
+    assert_eq!(w.saved("memo").as_deref(), Some("second"));
+    assert_eq!(w.told(), "");
+
+    // Both wrote: what is installed wins, and the person hears about it.
+    w.change_kept(&mut agent, "memo", &next("Two"));
+    w.click("live_memo", "third");
+    w.press(LiveCmd::Pause);
+    w.click("memo", "fourth");
+    w.press(LiveCmd::Resume);
+    assert_eq!(w.title("live_memo").as_deref(), Some("third"));
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("memo");
+    assert_eq!(w.saved("memo").as_deref(), Some("fourth"));
+    assert!(w.told().contains("saved something else"), "{}", w.told());
+}
+
+#[test]
+fn what_a_newer_change_saves_after_a_keep_is_kept_too() {
+    let (mut w, mut agent) = kept("live-kept-twice", "memo", MEMO);
+    w.click("memo", "first");
+    let base = w.change_kept(&mut agent, "memo", &MEMO.replace("\"Go\"", "\"One\""));
+    w.click("live_memo", "second");
+    w.press(LiveCmd::Keep { module: None });
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    let next = MEMO.replace("\"Go\"", "\"Two\"");
+    w.module(&mut agent, change("memo", &next, base.generation));
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    w.say_yes();
+    w.frame();
+    assert_eq!(w.saved("memo").as_deref(), Some("second"));
+    w.click("live_memo", "third");
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("memo");
+    assert_eq!(w.saved("memo").as_deref(), Some("third"));
+    assert!(!w.told().contains("saved something else"), "{}", w.told());
+}
+
+#[test]
+fn a_store_that_cannot_be_read_is_not_an_empty_one() {
+    let (mut w, mut agent) = kept("live-kept-broken", "memo", MEMO);
+    w.click("memo", "first");
+    let store = w
+        .files()
+        .into_keys()
+        .find(|p| p.to_str().unwrap().contains("plugin-storage"));
+    let store = store.unwrap();
+    w.change_kept(&mut agent, "memo", &MEMO.replace("\"Go\"", "\"One\""));
+    w.click("live_memo", "second");
+    std::fs::write(&store, "{ half").unwrap();
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("memo");
+    assert_eq!(std::fs::read_to_string(&store).unwrap(), "{ half");
+    assert!(w.told().contains("could not be saved"), "{}", w.told());
+}

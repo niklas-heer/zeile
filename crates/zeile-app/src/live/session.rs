@@ -232,6 +232,10 @@ impl Controller {
 
     /// Clients that look for the window of a project find this one under its new root.
     pub(crate) fn live_root_changed(&mut self) {
+        let modules = self.live.saved.keys().cloned().collect::<Vec<_>>();
+        for name in modules {
+            self.see_kept(&name);
+        }
         if let Some(server) = &self.live.server {
             server.set_root(&self.root);
         }
