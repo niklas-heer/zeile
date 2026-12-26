@@ -1,6 +1,7 @@
 //! Theme colors as plain sRGB hex values, and their conversion to Rune's linear colors.
 
 use rune::{Color, Span};
+use serde::{Deserialize, Serialize};
 use zeile_display::ThemePalette as DisplayPalette;
 use zeile_display::{BgKind, DiagSeverity, DisplayFace, GutterMark, UnderlineKind};
 use zeile_protocol::Face;
@@ -12,7 +13,7 @@ use zeile_protocol::Face;
 /// workbench's elevation and editing-aid tokens, derived from the first by
 /// [`ThemePalette::derive_aids`] so every built-in, Omarchy, and custom theme gets the same
 /// calm four-level surface ladder and legible caret, guides, and bracket marks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ThemePalette {
     pub dark: bool,
     pub bg: u32,

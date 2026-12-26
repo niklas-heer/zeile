@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{Action, CapabilityKind, CapabilitySummary};
+use crate::{Action, CapabilityKind, CapabilitySummary, Surface, UiDocument};
 
 /// Bumped when a client built for an older editor would misread a message.
 pub const LIVE_PROTOCOL: u32 = 1;
@@ -303,6 +303,27 @@ pub struct LiveModule {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<String>,
     pub timing: LiveTiming,
+}
+
+/// A module as data for a client that draws it the way the window does. Holds nothing but
+/// the module's own view and how the window looks.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LivePicture {
+    pub title: String,
+    /// Who made the module, as the line above its panel says.
+    pub author: String,
+    /// `None` when its place shows no panel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel: Option<UiDocument>,
+    /// Width and height of the panel in logical points.
+    pub size: [f32; 2],
+    /// `size` was measured. Otherwise the panel is out of sight and this is its usual size.
+    pub on_screen: bool,
+    /// Its items in bars and lines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surfaces: Vec<Surface>,
+    /// Colors and fonts, in the form the interface crate reads.
+    pub look: Value,
 }
 
 /// A painted node, in logical points from the window's top left corner.

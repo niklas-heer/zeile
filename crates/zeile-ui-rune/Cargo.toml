@@ -6,9 +6,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+png.workspace = true
 pulldown-cmark.workspace = true
 rune.workspace = true
 rune-mermaid.workspace = true
+serde.workspace = true
 zeile-core.workspace = true
 zeile-display.workspace = true
 zeile-protocol.workspace = true
