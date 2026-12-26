@@ -1412,3 +1412,41 @@ fn only_a_window_offers_live_sessions() {
     w.c.shutdown_now();
     assert!(LiveClient::connect(&socket).is_err());
 }
+
+/// A formatter for text files.
+fn formatter(title: &str) -> String {
+    tally(title, 1).replacen(
+        "pub pure fn init",
+        r#"pub pure fn extensions() -> editor.Extensions {
+    editor.Extensions(commands: ["add": "Add"], language: Some(editor.Language(name: "Text", extensions: ["txt"], formatter: "add")))
+}
+
+pub pure fn init"#,
+        1,
+    )
+}
+
+#[test]
+fn a_live_module_never_takes_a_file_type_from_an_installed_plugin() {
+    let mut w = Window::open("live-language");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let owner = |w: &Window| {
+        let buffer = w.c.source.unwrap();
+        w.c.language_provider(buffer)
+            .map(|(name, _)| name.to_owned())
+    };
+    w.module(
+        &mut agent,
+        put("zz", &formatter("Mine"), None, LivePlace::Right),
+    );
+    assert_eq!(owner(&w).as_deref(), Some("live_zz"), "nobody else does it");
+    w.press(LiveCmd::Keep {
+        module: Some("live_zz".into()),
+    });
+    w.approve("zz");
+    w.module(
+        &mut agent,
+        put("aa", &formatter("Other"), None, LivePlace::Right),
+    );
+    assert_eq!(owner(&w).as_deref(), Some("zz"));
+}

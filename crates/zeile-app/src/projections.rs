@@ -77,19 +77,26 @@ pub(crate) struct ToolProjection {
 
 impl Controller {
     /// Resolve conflicts in stable plugin-name order. A format gesture is never
-    /// broadcast to multiple tools.
+    /// broadcast to multiple tools. A live module only serves files no installed plugin
+    /// does: it must not take the person's formatter away.
     pub(crate) fn language_provider(&self, buffer: BufferId) -> Option<(&str, &Language)> {
         let doc = self.text_doc(buffer)?;
         let name = doc.title();
         let ext = std::path::Path::new(&name).extension()?.to_str()?;
-        self.plugins.active_plugins().find_map(|p| {
-            let language = p.module.as_ref()?.extensions.language.as_ref()?;
-            language
-                .extensions
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(ext))
-                .then_some((p.name.as_str(), language))
-        })
+        let from = |live: bool| {
+            self.plugins
+                .active_plugins()
+                .filter(move |p| p.live().is_some() == live)
+                .find_map(|p| {
+                    let language = p.module.as_ref()?.extensions.language.as_ref()?;
+                    language
+                        .extensions
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(ext))
+                        .then_some((p.name.as_str(), language))
+                })
+        };
+        from(false).or_else(|| from(true))
     }
 
     pub(crate) fn format_with_plugin(&mut self) -> bool {
