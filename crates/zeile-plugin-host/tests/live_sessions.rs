@@ -936,6 +936,23 @@ fn send_presses_only_the_modules_own_controls_and_applies_nothing() {
         .unwrap_err();
     assert_eq!(error.code, LiveErrorCode::NotFound);
     assert!(error.message.contains("add"), "{}", error.message);
+
+    // A press that would lead to a broken view says so and is not held against the module.
+    let breaks = source.replace(
+        "    editor.PluginView(",
+        "    let _ = [0][state.version - 1]\n    editor.PluginView(",
+    );
+    assert_ne!(breaks, source);
+    put(&mut sup, "e", &plain("e"), None);
+    put(&mut sup, "e", &breaks, Some(1));
+    for _ in 0..4 {
+        let error = sup
+            .send_live(A, "e", Action::new("add"), &snapshot())
+            .unwrap_err();
+        assert_eq!(error.code, LiveErrorCode::Runtime);
+    }
+    assert_eq!(sup.plugin("live_e").unwrap().generation, 2);
+    assert_eq!(version(&sup, "live_e"), 1);
 }
 
 #[test]

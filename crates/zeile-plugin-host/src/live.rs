@@ -1073,7 +1073,6 @@ impl PluginSupervisor {
             ));
         }
         let before = (plugin.state.clone(), plugin.view.clone(), plugin.view_dirty);
-        let generation = plugin.generation;
         let failed = |message: &str| {
             Err(error(
                 LiveErrorCode::Runtime,
@@ -1088,15 +1087,13 @@ impl PluginSupervisor {
         if effects.is_empty() {
             return Ok(LivePress::default());
         }
-        let view = self.refresh_view(&name, snap).map(outline_view);
+        // The window never draws this state, so failing at it is not the module's failure.
+        let view = self.draw_view(&name, snap, false).map(outline_view);
         let gone = || error(LiveErrorCode::NotFound, format!("`{name}` is gone."));
         let plugin = self.plugins.get_mut(&name).ok_or_else(gone)?;
         let state = reported_state(&plugin.state);
-        // Drawing may have failed for the third time and brought back another version.
-        if plugin.generation == generation && plugin.module.is_some() {
-            plugin.set_state(before.0);
-            (plugin.view, plugin.view_dirty) = (before.1, before.2);
-        }
+        plugin.set_state(before.0);
+        (plugin.view, plugin.view_dirty) = (before.1, before.2);
         match view {
             Ok(view) => Ok(LivePress {
                 effects,

@@ -1627,6 +1627,16 @@ impl PluginSupervisor {
         name: &str,
         snap: &dyn HostDataProvider,
     ) -> Result<&PluginView, String> {
+        self.draw_view(name, snap, true)
+    }
+
+    /// [`Self::refresh_view`], where a failure `counts` against the plugin or does not.
+    pub(crate) fn draw_view(
+        &mut self,
+        name: &str,
+        snap: &dyn HostDataProvider,
+        counts: bool,
+    ) -> Result<&PluginView, String> {
         let Self {
             plugins,
             replay,
@@ -1666,7 +1676,11 @@ impl PluginSupervisor {
                 Ok(plugin.view.insert(view))
             }
             Err(msg) => {
-                note_failure(replay, plugin, id, &msg);
+                if counts {
+                    note_failure(replay, plugin, id, &msg);
+                } else {
+                    replay.mark_failed(id, &msg);
+                }
                 Err(msg)
             }
         }
