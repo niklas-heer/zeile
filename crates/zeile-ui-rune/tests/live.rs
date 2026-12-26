@@ -1,14 +1,15 @@
 //! Headless tests for the live session controls: they never disturb typing, the connection
 //! prompt can only be answered on purpose, and the way out always works.
 
-use rune::{ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
+use rune::{ElementInfo, Env, Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode, Runtime};
 use zeile_core::{DocumentText, Mode, PaneId, SplitAxis, TextDocument, Workspace};
 use zeile_protocol::live::LiveScope;
 use zeile_protocol::{Action, EditorLayout, NodeKind, SidebarSide, UiDocument, UiNode};
 use zeile_ui_rune::{
-    AgentStudioView, CapabilityPrompt, EditorHost, LaunchSpec, LiveChangeView, LiveClientView,
-    LiveCmd, LiveEvalView, LiveGrantPrompt, LiveLayoutRequest, LivePulse, LivePulseTarget, LiveUi,
-    SidebarPanel, SimpleHost, SurfaceItem, ThemePalette, UiCommand, UiState,
+    AgentStudioView, CapabilityAsk, CapabilityPrompt, EditorHost, LaunchSpec, LiveChangeView,
+    LiveClientView, LiveCmd, LiveEvalView, LiveGrantPrompt, LiveLayoutRequest, LivePulse,
+    LivePulseTarget, LiveUi, SidebarPanel, SimpleHost, SurfaceItem, ThemePalette, UiCommand,
+    UiState,
 };
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
@@ -552,6 +553,75 @@ fn an_approval_comes_before_the_connection_prompt() {
     });
     wait(&mut rt, 1.2);
     assert!(find(&rt, "live-grant-card").is_none());
+}
+
+/// The question about something an agent made.
+fn permission(ask: CapabilityAsk) -> CapabilityPrompt {
+    CapabilityPrompt {
+        plugin: "live_timer".into(),
+        lines: vec!["Change the text of the open file".into()],
+        ask: Some(ask),
+        ..CapabilityPrompt::default()
+    }
+}
+
+#[test]
+fn a_permission_for_a_live_module_shows_its_question_and_no_letters() {
+    let ask = CapabilityAsk {
+        title: "Claude wants its timer panel to change your text".into(),
+        yes: "Allow".into(),
+        ready: true,
+        ..CapabilityAsk::default()
+    };
+    // It fits a narrow window too.
+    for size in [SIZE, (420.0, 700.0)] {
+        let mut rt = runtime_at(connected(1), size, |h| {
+            h.set_capability_prompt(Some(permission(ask.clone())));
+        });
+        let title = el(&rt, "capability-title");
+        assert_eq!(title.text.as_deref(), Some(ask.title.as_str()));
+        assert!(find(&rt, "capability-keys").is_none(), "no [a] legend");
+        let (deny, yes) = (
+            el(&rt, "capability-deny").rect,
+            el(&rt, "capability-approve").rect,
+        );
+        assert!(deny[0] >= 0.0 && deny[0] + deny[2] <= yes[0] + 0.5);
+        assert!(yes[0] + yes[2] <= size.0);
+        click(&mut rt, "capability-approve");
+        assert!(host(&rt).commands().iter().any(|c| matches!(
+            c,
+            UiCommand::CapabilityDecision { approve: true, plugin } if plugin == "live_timer"
+        )));
+    }
+}
+
+#[test]
+fn a_held_key_never_reaches_a_permission_prompt() {
+    let mut rt = runtime_at(connected(1), SIZE, |h| {
+        h.set_capability_prompt(Some(permission(CapabilityAsk::default())));
+    });
+    let press_x = |rt: &mut Runtime<UiState>, repeat: bool| {
+        let input = PhysicalInput::Key {
+            key: PhysicalKeyCode::KeyX,
+            mods: NO_MODS,
+            pressed: true,
+            repeat,
+            text: Some("x".into()),
+            consumed_mods: NO_MODS,
+        };
+        let key = KeyEvent {
+            key: Key::Text("x".into()),
+            mods: NO_MODS,
+        };
+        rt.physical_key_input(input, key, Some('x'));
+        rt.frame(DT);
+    };
+    press(&mut rt, Key::Text("i".into()));
+    let before = text(&rt);
+    press_x(&mut rt, true);
+    assert_eq!(text(&rt), before, "the host does not hear it");
+    press_x(&mut rt, false);
+    assert_ne!(text(&rt), before);
 }
 
 #[test]

@@ -1114,6 +1114,24 @@ pub struct CapabilityPrompt {
     pub lines: Vec<String>,
     /// True when an already approved plugin asks for more.
     pub expanded: bool,
+    /// Set for what an agent made. The prompt then asks this question, `lines` say what a
+    /// yes allows, and no letter answers it.
+    pub ask: Option<CapabilityAsk>,
+}
+
+/// A permission question in the person's words.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CapabilityAsk {
+    /// Who wants what, as one sentence.
+    pub title: String,
+    /// What a yes means, before the lines.
+    pub detail: String,
+    /// The button that says yes.
+    pub yes: String,
+    /// Enter and Space press yes. They press Deny until the person moves the choice.
+    pub on_yes: bool,
+    /// It has been on screen undisturbed for long enough to take an answer.
+    pub ready: bool,
 }
 
 /// Unsaved buffers block closing the window until the user decides.

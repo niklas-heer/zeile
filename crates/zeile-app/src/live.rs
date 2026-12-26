@@ -16,6 +16,7 @@
 
 pub(crate) mod guide;
 mod keep;
+mod prompt;
 mod scene;
 mod session;
 mod style;
@@ -44,7 +45,7 @@ use zeile_ui_rune::{
 
 use self::style::Before;
 use self::work::{Put, Task, bare};
-use crate::controller::Controller;
+use crate::controller::{Controller, PROMPT_GUARD};
 use crate::plugin_storage::Entries;
 use crate::plugins::PartStates;
 use crate::replacements::Surface;
@@ -342,7 +343,12 @@ impl Controller {
         let prompt = (self.prompt.is_none() && self.live_prompt_waits())
             .then(|| quiet.max(denied))
             .flatten();
-        layout.chain(retry).chain(prompt).min()
+        let ready = self
+            .prompt
+            .as_ref()
+            .filter(|p| p.ui.ask.as_ref().is_some_and(|ask| !ask.ready))
+            .map(|p| p.opened_at + PROMPT_GUARD);
+        layout.chain(retry).chain(prompt).chain(ready).min()
     }
 
     fn receive_live_events(&mut self) {
@@ -1225,13 +1231,18 @@ impl Controller {
             .is_some_and(|at| at.elapsed() < session::DENIED_FOR)
     }
 
-    /// Who wants what a live module asks for, as a line of its prompt.
-    pub(crate) fn live_prompt_line(&self, plugin: &str) -> Option<String> {
-        let live = self.plugins.plugin(plugin)?.live()?;
-        Some(format!(
-            "Asked by “{}” in a live session. Your answer holds until the module is removed.",
-            self.live.sessions.client(&live.session)
-        ))
+    /// Draws a prompt about an agent's work as ready once it takes an answer.
+    pub(crate) fn settle_prompt(&mut self) {
+        let Some(state) = &mut self.prompt else {
+            return;
+        };
+        let ready = state.armed();
+        if let Some(ask) = &mut state.ui.ask
+            && ask.ready != ready
+        {
+            ask.ready = ready;
+            self.bump();
+        }
     }
 
     /// Takes a prompt down when what it asks about is gone or was replaced, and opens the
@@ -1254,6 +1265,7 @@ impl Controller {
         {
             self.next_prompt();
         }
+        self.settle_prompt();
     }
 
     fn retire_prompt_of(&mut self, name: &str) {

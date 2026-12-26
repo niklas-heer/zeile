@@ -232,6 +232,7 @@ fn a_trusted_prompt_takes_focus_and_keys_from_sidebar_controls() {
             plugin: "deploy".into(),
             lines: vec!["Run shell commands".into()],
             expanded: false,
+            ask: None,
         }));
     settle(&mut rt);
     press(&mut rt, Key::Enter);

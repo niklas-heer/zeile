@@ -304,10 +304,17 @@ impl Window {
     fn approve(&mut self, name: &str) {
         self.until("the prompt", |w| w.c.capability_prompt().is_some());
         assert_eq!(self.c.capability_prompt().unwrap().plugin, name);
-        self.rest();
-        self.key(KeyInput::char('a'));
+        self.say_yes();
         self.frame();
         assert!(self.c.plugins.plugin(name).unwrap().is_runnable());
+    }
+
+    /// Moves the choice of the prompt to yes and takes it, as somebody who reads it does.
+    fn say_yes(&mut self) {
+        self.rest();
+        self.key(KeyInput::new(LogicalKey::Tab));
+        self.rest();
+        self.key(KeyInput::new(LogicalKey::Enter));
     }
 
     fn click(&mut self, plugin: &str, action: &str) {
@@ -333,6 +340,7 @@ impl Window {
         self.frame();
         if let Some(prompt) = &mut self.c.prompt {
             prompt.opened_at = ago;
+            prompt.moved_at = prompt.moved_at.map(|_| ago);
         }
     }
 
@@ -1020,19 +1028,38 @@ fn a_permission_is_asked_once_and_never_answered_by_typing() {
     w.rest();
     let prompt = w.c.capability_prompt().unwrap().clone();
     assert_eq!(prompt.plugin, "live_mark");
-    assert!(
-        prompt.lines.last().unwrap().contains("Agent"),
-        "{:?}",
-        prompt.lines
-    );
-    // Whoever types on when it appears does not say yes by accident.
-    w.c.prompt.as_mut().unwrap().opened_at = Instant::now();
-    for _ in 0..3 {
-        w.key(KeyInput::char('a'));
+    let ask = prompt.ask.unwrap();
+    assert_eq!(ask.title, "Agent wants its mark panel to change your text");
+    assert!(!ask.on_yes, "Deny is chosen at first");
+    // Whoever types on when it appears says nothing, however long they paused before.
+    for c in "andthenanyotherwords".chars() {
+        w.rest();
+        w.key(KeyInput::char(c));
     }
-    assert!(w.c.capability_prompt().is_some());
+    let still = w.c.capability_prompt().and_then(|p| p.ask.clone());
+    assert!(still.is_some_and(|ask| !ask.on_yes && !ask.ready));
+    // A key typed in passing neither aims nor fires the one after it.
     w.rest();
-    w.key(KeyInput::char('a'));
+    w.key(KeyInput::new(LogicalKey::Tab));
+    w.key(KeyInput::new(LogicalKey::Enter));
+    w.key(KeyInput::new(LogicalKey::Enter));
+    assert!(
+        w.c.capability_prompt()
+            .unwrap()
+            .ask
+            .as_ref()
+            .unwrap()
+            .on_yes
+    );
+    w.c.decide_capabilities("live_mark", true);
+    assert!(
+        w.c.capability_prompt().is_some(),
+        "nor does a click at once"
+    );
+    w.rest();
+    w.frame();
+    assert!(w.c.capability_prompt().unwrap().ask.as_ref().unwrap().ready);
+    w.key(KeyInput::new(LogicalKey::Enter));
     w.until("the start", |w| w.docked("live_mark"));
     assert_eq!(
         w.ui().changes.last().unwrap().state,
@@ -1263,16 +1290,20 @@ fn keep_asks_for_permissions_and_a_no_leaves_no_file() {
     );
     w.module(&mut agent, put("mark", &edits, None, LivePlace::Right));
     let before = w.files();
-    for (key, kept) in [
-        (KeyInput::new(LogicalKey::Escape), false),
-        (KeyInput::char('a'), true),
-    ] {
+    for kept in [false, true] {
         w.press(LiveCmd::Keep { module: None });
         w.until("the prompt", |w| w.c.capability_prompt().is_some());
         assert_eq!(w.c.capability_prompt().unwrap().plugin, "mark");
         assert!(w.docked("live_mark"), "it runs until the copy may");
-        w.rest();
-        w.key(key);
+        let ask = w.c.capability_prompt().unwrap().ask.clone().unwrap();
+        assert_eq!(ask.title, "Keep the mark panel?");
+        assert!(ask.detail.contains("next time"), "{}", ask.detail);
+        if kept {
+            w.say_yes();
+        } else {
+            w.rest();
+            w.key(KeyInput::new(LogicalKey::Escape));
+        }
         w.frame();
         assert_eq!(w.c.plugins.plugin("mark").is_some(), kept);
         assert_eq!(w.c.plugins.plugin("live_mark").is_some(), !kept);
@@ -1638,9 +1669,8 @@ fn a_yes_starts_the_kept_copy_off_the_ui_thread() {
     );
     w.press(LiveCmd::Keep { module: None });
     w.until("the prompt", |w| w.c.capability_prompt().is_some());
-    w.rest();
     let busy = w.c.hold_worker(true);
-    w.key(KeyInput::char('a'));
+    w.say_yes();
     w.frame();
     assert!(w.c.capability_prompt().is_none(), "asked once");
     assert!(!w.c.plugins.plugin("tally").unwrap().is_runnable());

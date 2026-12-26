@@ -30,8 +30,8 @@ const EDIT: &str = "live-grant-edit";
 /// Focus order. Deny comes first and has focus when the prompt opens.
 const CHOICES: [&str; 3] = [DENY, INTERFACE, EDIT];
 
-/// Not in the icon table plugins draw from.
-static SHIELD: Icon = Icon {
+/// Marks Zeile's own questions about agents. Not in the icon table plugins draw from.
+pub(crate) static SHIELD: Icon = Icon {
     name: "zeile-trusted-shield",
     view: 24.0,
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></g>"#,

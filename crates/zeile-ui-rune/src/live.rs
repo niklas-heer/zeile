@@ -16,6 +16,7 @@ mod pulse;
 
 use rune::{Cx, El, Ime, Key, KeyEvent, Mods, Tx, el};
 
+pub(crate) use grant::SHIELD;
 pub(crate) use mark::{attributed, byline, mark, origin, panel_name};
 pub use model::{
     LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView, LiveGrantPrompt,

@@ -21,9 +21,9 @@ use crate::plugin_storage::Entries;
 /// A copy on its way in: what the person kept, as it was at that moment.
 pub(super) struct Keeping {
     /// The module it came from, which may have changed or gone since.
-    live: String,
+    pub(super) live: String,
     version: PluginVersion,
-    place: LivePlace,
+    pub(super) place: LivePlace,
     saved: Arc<Entries>,
 }
 

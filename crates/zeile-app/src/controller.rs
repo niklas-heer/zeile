@@ -67,6 +67,9 @@ const MAX_PREFETCHED_DIFFS: usize = 24;
 /// Keys typed this soon after a capability prompt opens are ignored, so typing that was
 /// meant for the editor can never answer a prompt a background reload just raised.
 pub(crate) const PROMPT_GUARD: Duration = Duration::from_millis(500);
+/// How long the choice of a prompt about an agent's work must rest before a key takes it.
+/// A Tab typed in passing must not aim the Enter after it.
+const CHOICE_REST: Duration = Duration::from_millis(250);
 
 /// How the controller starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,8 +223,11 @@ enum LspSlot {
 pub(crate) struct PromptState {
     pub(crate) ui: CapabilityPrompt,
     pub(crate) request: ApprovalRequest,
-    /// When the prompt (or its latest content) appeared; see [`PROMPT_GUARD`].
+    /// When the prompt (or its latest content) appeared, or the last key that was no
+    /// answer; see [`PROMPT_GUARD`].
     pub(crate) opened_at: Instant,
+    /// When a key last moved the choice; see [`CHOICE_REST`].
+    pub(crate) moved_at: Option<Instant>,
 }
 
 impl PromptState {
@@ -237,13 +243,15 @@ impl PromptState {
                     lines
                 },
                 expanded: request.expanded,
+                ask: None,
             },
             request,
             opened_at: Instant::now(),
+            moved_at: None,
         }
     }
 
-    fn armed(&self) -> bool {
+    pub(crate) fn armed(&self) -> bool {
         self.opened_at.elapsed() >= PROMPT_GUARD
     }
 }
@@ -1073,9 +1081,12 @@ impl Controller {
     }
 
     fn prompt_state(&self, request: ApprovalRequest) -> PromptState {
-        let asked_by = self.live_prompt_line(&request.name);
+        let ask = self.live_ask(&request);
         let mut state = PromptState::new(request);
-        state.ui.lines.extend(asked_by);
+        if let Some((ask, lines)) = ask {
+            state.ui.ask = Some(ask);
+            state.ui.lines = lines;
+        }
         state
     }
 
@@ -1087,10 +1098,10 @@ impl Controller {
         if state.ui.plugin != plugin {
             return;
         }
+        if (approve || state.ui.ask.is_some()) && !state.armed() {
+            return;
+        }
         if approve {
-            if !state.armed() {
-                return;
-            }
             let req = state.request.clone();
             self.prompt = None;
             if self.is_live(plugin) {
@@ -2872,34 +2883,52 @@ impl Controller {
 
     // ----- keys ----------------------------------------------------------------------
 
-    /// Keys while a capability prompt is up. Only an explicit `a` approves; Enter and Esc
-    /// deny (keeping any approved version). Every key is swallowed, and keys within
-    /// [`PROMPT_GUARD`] of the prompt appearing are ignored.
+    /// Keys while a capability prompt is up. For a plugin the person installed only an
+    /// explicit `a` approves; Enter and Esc deny (keeping any approved version). Every key
+    /// is swallowed, and none answers within [`PROMPT_GUARD`] of the prompt appearing or of
+    /// a key that was no answer: whoever is typing must stop first.
     fn prompt_key(&mut self, key: KeyInput) -> bool {
         let Some(state) = self.prompt.as_mut() else {
             return false;
         };
-        if !state.armed() {
-            // An agent decides when its prompt appears, so whoever is typing then must
-            // stop before a key can answer it.
-            if self
-                .plugins
-                .plugin(&state.ui.plugin)
-                .is_some_and(|p| p.live().is_some())
-            {
-                state.opened_at = Instant::now();
-            }
-            return true;
-        }
         let plugin = state.ui.plugin.clone();
         let plain = !key.ctrl && !key.alt && !key.super_key;
-        match (key.key, key.printable_char()) {
-            (_, Some('a')) if plain => self.decide_capabilities(&plugin, true),
-            (LogicalKey::Enter | LogicalKey::Escape, _) => {
-                self.decide_capabilities(&plugin, false);
+        let answer = if let Some(ask) = &mut state.ui.ask {
+            // An agent decides when this one appears, so no letter answers it.
+            match (key.key, key.printable_char()) {
+                (
+                    LogicalKey::Tab
+                    | LogicalKey::Left
+                    | LogicalKey::Right
+                    | LogicalKey::Up
+                    | LogicalKey::Down,
+                    _,
+                ) => {
+                    ask.on_yes = !ask.on_yes;
+                    state.moved_at = Some(Instant::now());
+                    self.bump();
+                    return true;
+                }
+                (LogicalKey::Enter, _) | (_, Some(' ')) => state
+                    .moved_at
+                    .is_none_or(|at| at.elapsed() >= CHOICE_REST)
+                    .then_some(ask.on_yes),
+                (LogicalKey::Escape, _) => Some(false),
+                _ => None,
             }
-            (_, Some('n')) if plain => self.decide_capabilities(&plugin, false),
-            _ => {}
+        } else {
+            match (key.key, key.printable_char()) {
+                (_, Some('a')) => Some(true),
+                (LogicalKey::Enter | LogicalKey::Escape, _) | (_, Some('n')) => Some(false),
+                _ => None,
+            }
+        };
+        match answer {
+            Some(approve) if plain && state.armed() => self.decide_capabilities(&plugin, approve),
+            _ => {
+                state.opened_at = Instant::now();
+                self.settle_prompt();
+            }
         }
         true
     }

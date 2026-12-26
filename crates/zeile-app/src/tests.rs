@@ -522,6 +522,20 @@ fn a_rapid_approve_key_is_ignored() {
 }
 
 #[test]
+fn whoever_types_on_never_approves_an_installed_plugin() {
+    let (mut c, _) = pending_update();
+    // The pause before the `a` is shorter than the prompt asks for, though the prompt has
+    // been up for long.
+    arm_prompt(&mut c);
+    keys(&mut c, "x");
+    keys(&mut c, "a");
+    assert!(c.capability_prompt().is_some());
+    arm_prompt(&mut c);
+    keys(&mut c, "a");
+    assert!(c.capability_prompt().is_none());
+}
+
+#[test]
 fn approving_a_stale_capability_prompt_shows_the_new_request() {
     let (mut c, path) = pending_update();
     // The file changes again (asking for more) while the prompt is open.

@@ -8,9 +8,10 @@ use rune::{Align, Color, Cx, El, ScrollSpec, Side, Span, Transition, col, el, ro
 use crate::chrome::{keycap, keycaps};
 use crate::host::ThemeFilter;
 use crate::host::{
-    CapabilityPrompt, CompletionOverlay, EnvironmentChooserOverlay, EnvironmentImportOverlay,
-    EnvironmentPreview, HoverCard, KeymapPickerOverlay, PalettePreview, PickerKind, PickerOverlay,
-    PromptOverlay, QuitConfirm, SearchOverlay, ThemePickerOverlay, ThemeRow, UiCommand, UiOverlay,
+    CapabilityAsk, CapabilityPrompt, CompletionOverlay, EnvironmentChooserOverlay,
+    EnvironmentImportOverlay, EnvironmentPreview, HoverCard, KeymapPickerOverlay, PalettePreview,
+    PickerKind, PickerOverlay, PromptOverlay, QuitConfirm, SearchOverlay, ThemePickerOverlay,
+    ThemeRow, UiCommand, UiOverlay,
 };
 use crate::icons;
 use crate::metrics::{PREVIEW_MIN_WINDOW_W, STATUS_H, THEME_SHEET_W};
@@ -1707,8 +1708,129 @@ fn group_keys(ws: &zeile_core::Workspace, typed: &str) -> Vec<String> {
     out
 }
 
+/// The question about something an agent made, in the style of the connection prompt.
+fn ask_modal(t: &Theme, p: &CapabilityPrompt, ask: &CapabilityAsk, window: (f32, f32)) -> El {
+    let quiet = |line: &str| {
+        text(line.to_owned())
+            .font(TextStyle::new(12.5, 400.0))
+            .color(t.muted)
+            .min_w(0.0)
+            .wrap()
+    };
+    let head = row()
+        .w_full()
+        .gap(12.0)
+        .items_start()
+        .child(
+            el().size(36.0, 36.0)
+                .radius(10.0)
+                .center()
+                .shrink_by(0.0)
+                .fill(t.agent.alpha(0.16))
+                .child(rune::icon(&crate::live::SHIELD, 20.0).color(t.agent)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    text(ask.title.clone())
+                        .key("capability-title")
+                        .font(TextStyle::new(16.0, 700.0))
+                        .color(t.text)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(quiet(&ask.detail)),
+        );
+    let lines = (!p.lines.is_empty()).then(|| {
+        let line = |line: &String| {
+            text(format!("• {line}"))
+                .font(TextStyle::new(12.5, 450.0))
+                .color(t.text)
+                .min_w(0.0)
+                .wrap()
+        };
+        col()
+            .key("capability-lines")
+            .w_full()
+            .gap(5.0)
+            .padding(10.0)
+            .radius(8.0)
+            .fill(t.raised)
+            .border(1.0, t.hairline)
+            .children(p.lines.iter().map(line))
+    });
+    let button = |key: &'static str, label: &str, approve: bool| {
+        let cmd = UiCommand::CapabilityDecision {
+            plugin: p.plugin.clone(),
+            approve,
+        };
+        // The choice moves with the keys, so it is drawn here and not by focus.
+        let chosen = ask.on_yes == approve;
+        row()
+            .key(key)
+            .h(32.0)
+            .px(16.0)
+            .gap(8.0)
+            .radius(8.0)
+            .center_y()
+            .shrink_by(0.0)
+            .fill(if chosen { t.surface_alt } else { t.raised })
+            .border(
+                if chosen { 2.0 } else { 1.0 },
+                if chosen { t.accent } else { t.hairline_strong },
+            )
+            .hover_fill(t.surface_alt)
+            .role("button")
+            .label(label.to_owned())
+            .on_press(move |s: &mut UiState| s.host.command(cmd.clone()))
+            .child(
+                text(label.to_owned())
+                    .font(TextStyle::new(13.0, 650.0))
+                    .color(t.text)
+                    .nowrap(),
+            )
+    };
+    let foot = row()
+        .w_full()
+        .gap(10.0)
+        .justify_end()
+        .center_y()
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .center_y()
+                .child(keycap(t, "tab"))
+                .child(quiet("to choose,").pl(3.0).pr(3.0))
+                .child(keycap(t, "enter"))
+                .child(quiet("to answer.").pl(3.0)),
+        )
+        .child(button("capability-deny", "Deny", false).child(keycap(t, "esc")))
+        .child(button("capability-approve", &ask.yes, true))
+        // Dim until it takes an answer, so an early key or click is no surprise.
+        .opacity(if ask.ready { 1.0 } else { 0.55 });
+    let card = panel_card(t, "capability-card", 460.0_f32.min(window.0 - 24.0))
+        .padding(18.0)
+        .gap(14.0)
+        .child(head)
+        .children(lines)
+        .child(foot);
+    scrim(t, "overlay-capability", false)
+        .justify_center()
+        .role("alertdialog")
+        .label(ask.title.clone())
+        .child(card)
+}
+
 /// Modal asking the user to approve a plugin's capabilities.
-pub(crate) fn capability_modal(t: &Theme, p: &CapabilityPrompt) -> El {
+pub(crate) fn capability_modal(t: &Theme, p: &CapabilityPrompt, window: (f32, f32)) -> El {
+    if let Some(ask) = &p.ask {
+        return ask_modal(t, p, ask, window);
+    }
     let plugin = p.plugin.clone();
     let deny_plugin = p.plugin.clone();
     let mut card = panel_card(t, "capability-card", 520.0)

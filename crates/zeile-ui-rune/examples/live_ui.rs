@@ -2,7 +2,8 @@
 //!
 //! `cargo run -p zeile-ui-rune --example live_ui -- SCENE [light] [RUNE FLAGS...]`, for
 //! example `... -- card light --snap card.png --size 1280x800 --scale 2 --settle`. Scenes:
-//! `bar`, `idle`, `card`, `paused`, `ask`, `eval`, `grant`, `waiting`, `pulse`, `follow`.
+//! `bar`, `idle`, `card`, `paused`, `ask`, `eval`, `grant`, `waiting`, `approve`, `keep`,
+//! `pulse`, `follow`.
 
 use std::path::PathBuf;
 
@@ -11,9 +12,9 @@ use zeile_display::{BufferDecorations, DisplayFace};
 use zeile_protocol::live::LIVE_PREFIX;
 use zeile_protocol::{Action, Face, NodeKind, UiDocument, UiNode, UiToast};
 use zeile_ui_rune::{
-    AgentFollowBanner, LaunchSpec, LiveChangeState, LiveChangeView, LiveClientView, LiveEvalView,
-    LiveGrantPrompt, LivePulse, LivePulseTarget, LiveUi, SidebarPanel, SimpleHost, SurfaceItem,
-    ThemePalette,
+    AgentFollowBanner, CapabilityAsk, CapabilityPrompt, LaunchSpec, LiveChangeState,
+    LiveChangeView, LiveClientView, LiveEvalView, LiveGrantPrompt, LivePulse, LivePulseTarget,
+    LiveUi, SidebarPanel, SimpleHost, SurfaceItem, ThemePalette,
 };
 
 const SOURCE: &str = r#"//! Session bookkeeping for the focus timer.
@@ -242,6 +243,31 @@ fn stage(host: &mut SimpleHost, scene: &str) {
                 continues: vec![format!("{LIVE_PREFIX}timer")],
             });
         }
+        "approve" => host.set_capability_prompt(Some(CapabilityPrompt {
+            plugin: format!("{LIVE_PREFIX}timer"),
+            lines: vec!["Change the text of the open file in one undoable step".to_owned()],
+            ask: Some(CapabilityAsk {
+                title: "Claude Code wants its timer panel to change your text".to_owned(),
+                detail: "Your yes holds until you remove it. It may then:".to_owned(),
+                yes: "Allow".to_owned(),
+                ready: true,
+                ..CapabilityAsk::default()
+            }),
+            ..CapabilityPrompt::default()
+        })),
+        "keep" => host.set_capability_prompt(Some(CapabilityPrompt {
+            plugin: "timer".to_owned(),
+            ask: Some(CapabilityAsk {
+                title: "Keep the timer panel?".to_owned(),
+                detail: "Zeile installs it, so it is there next time. It reads and changes \
+                         nothing in the editor."
+                    .to_owned(),
+                yes: "Keep".to_owned(),
+                on_yes: true,
+                ready: true,
+            }),
+            ..CapabilityPrompt::default()
+        })),
         "pulse" => {
             for (id, target) in [
                 LivePulseTarget::Module(format!("{LIVE_PREFIX}timer")),

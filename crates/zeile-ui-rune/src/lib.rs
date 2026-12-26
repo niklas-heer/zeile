@@ -46,7 +46,7 @@ pub use agent_studio::{
 pub use chrome::hint_keys;
 pub use git_workbench::{git_key, git_text};
 pub use host::{
-    BUNDLED_UI_FAMILY, BufferTab, CapabilityPrompt, ChromeInfo, CodeEmbedPreview,
+    BUNDLED_UI_FAMILY, BufferTab, CapabilityAsk, CapabilityPrompt, ChromeInfo, CodeEmbedPreview,
     CompletionOverlay, CompletionRow, ConflictBanner, EditorHost, EnvironmentChooserOverlay,
     EnvironmentImportOverlay, EnvironmentPluginSummary, EnvironmentPreview, EnvironmentRow,
     FALLBACK_MONO_FAMILY, FALLBACK_UI_FAMILY, FontOption, GitBranchView, GitCheckOutcome,
@@ -403,6 +403,10 @@ fn follow_canvas_selection(s: &UiState, tx: &mut Tx) {
 fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if let Some(used) = live::on_key(s, ev, tx) {
         return used;
+    }
+    // A key still held from the document answers nothing.
+    if s.host.capability_prompt().is_some() && tx.key_repeat() {
+        return true;
     }
     let preset = s.host.workspace().keymap().preset();
     let mac = cfg!(target_os = "macos");
