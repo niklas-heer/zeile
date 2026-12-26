@@ -1337,7 +1337,10 @@ fn a_change_of_a_kept_panel_goes_on_in_the_window_of_the_panel() {
         panel.plugin = name.into();
         h.set_docks(vec![panel]);
     };
-    let mut rt = runtime_at(connected(1), SIZE, |h| show(h, "timer"));
+    let mut rt = runtime_at(connected(1), SIZE, |h| {
+        h.set_stand_in("live_timer", "timer");
+        show(h, "timer");
+    });
     rt.click("dock-0-detach");
     wait(&mut rt, 0.4);
     for name in ["live_timer", "timer"] {
@@ -1352,6 +1355,31 @@ fn a_change_of_a_kept_panel_goes_on_in_the_window_of_the_panel() {
         })
         .expect("the window stays");
     }
+}
+
+#[test]
+fn a_live_module_with_the_name_of_a_plugin_leaves_its_window_alone() {
+    let show = |h: &mut SimpleHost, name: &str| {
+        h.set_layout(EditorLayout {
+            panels: [(name.into(), SidebarSide::Right)].into(),
+            ..EditorLayout::default()
+        });
+        let mut panel = panel();
+        panel.plugin = name.into();
+        h.set_docks(vec![panel]);
+    };
+    let mut rt = runtime_at(connected(1), SIZE, |h| show(h, "timer"));
+    rt.click("dock-0-detach");
+    wait(&mut rt, 0.4);
+    // The person closes the timer that came with Zeile. An agent has one of its own.
+    show(rt.state.host_as_mut().unwrap(), "live_timer");
+    wait(&mut rt, 0.4);
+    let window = rt.with_window("zeile-panel-0", |w| {
+        wait(w, 0.4);
+        find(w, "live_timer:go").is_some()
+    });
+    assert_ne!(window, Some(true), "the agent is not in that window");
+    assert!(find(&rt, "live_timer:go").is_some(), "but at its own edge");
 }
 
 #[test]

@@ -52,6 +52,9 @@ impl EditorHost for ScrollHost {
     fn dock_panel(&self, plugin: &str) -> Option<SidebarPanel> {
         self.inner.dock_panel(plugin)
     }
+    fn stands_in_for(&self, live: &str) -> Option<&str> {
+        self.inner.stands_in_for(live)
+    }
     fn panel_document(&self, buffer: BufferId) -> Option<&UiDocument> {
         self.inner.panel_document(buffer)
     }
@@ -420,6 +423,8 @@ fn a_dock_that_comes_and_goes_leaves_the_text_and_the_other_docks_alone() {
     assert!((offset(&rt) - before).abs() < 0.5);
 
     // A live change of it takes its place and its size, and gives them back.
+    let inner = &mut rt.state.host_as_mut::<ScrollHost>().unwrap().inner;
+    inner.set_stand_in("live_logs", "logs");
     for name in ["live_logs", "logs"] {
         docks(&mut rt, &[(name, SidebarSide::Left)]);
         assert_eq!(rect(&rt, "dock-0-sidebar").unwrap(), logs, "{name}");

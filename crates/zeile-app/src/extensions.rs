@@ -186,10 +186,6 @@ impl Controller {
             };
             if !p.builtin {
                 entries.push((
-                    CommandId::OpenPluginPanel(name.clone()),
-                    format!("{name} · Open panel"),
-                ));
-                entries.push((
                     CommandId::OpenPluginBuffer(name.clone()),
                     format!("{name} · Open buffer"),
                 ));
