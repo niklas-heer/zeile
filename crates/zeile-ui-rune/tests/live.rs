@@ -623,6 +623,13 @@ fn a_permission_for_a_live_module_shows_its_question_and_no_letters() {
         );
         assert!(deny[0] >= 0.0 && deny[0] + deny[2] <= yes[0] + 0.5);
         assert!(yes[0] + yes[2] <= size.0);
+        let hint = el(&rt, "capability-hint").rect;
+        let apart = hint[0] + hint[2] <= deny[0] || hint[1] + hint[3] <= deny[1];
+        assert!(apart, "{hint:?} {deny:?}");
+        let words = rt.elements().into_iter();
+        let last = words.filter(|e| e.text.as_deref() == Some("to answer."));
+        let right = last.map(|e| e.rect[0] + e.rect[2]).next().unwrap();
+        assert!(right <= hint[0] + hint[2] + 0.5, "the hint is whole");
         click(&mut rt, "capability-approve");
         assert!(host(&rt).commands().iter().any(|c| matches!(
             c,
