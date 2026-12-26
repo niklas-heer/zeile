@@ -19,11 +19,11 @@ A *live module* is one such addition: a small Morrow program with the same inter
 
 ### Ask field
 
-Press `Ctrl+Alt+Space`, or `Cmd+I` on a Mac. Type what you want and press Enter. You can also find it in the command palette: search for “change” or “ask”. The field shows which agent gets your request. The first one starts a new thread with your default provider. That thread may change the window but not your text.
+Press `Ctrl+Alt+Space`, or `Cmd+I` on a Mac. Type what you want and press Enter. You can also find it in the command palette: search for “change” or “ask”. A longer request wraps, and `Shift+Enter` starts a new line. The field shows which agent gets your request. The first one starts a new thread with your default provider. That thread may change the window but not your text.
 
 An empty field has a few ideas that fit the open file. Choose one with `Down` and Enter, or click it. It goes into the field, so you can change it first. Press Enter again to send it. `Up` brings back what you asked before in this window, and `Down` returns to what you were writing.
 
-The agent works in the background. The bar at the bottom shows what it does, and **Stop** ends its work. What it changed until then stays. When it is done, a message says what is new. **Show** takes you to the new panel, and **Ask for more** opens the field again.
+The agent works in the background. The bar at the bottom shows what it does, and **Stop** ends its work. What it changed until then stays. If another request of yours was waiting, a message offers it again. When it is done, a message says what is new. **Show** takes you to the new panel, and **Ask for more** opens the field again. If the agent asks you something, choose **Answer**. The question then stands above the field. If the change still needs your permission, the message says so instead, and shows the result after your answer.
 
 You need Claude Code, Codex or Pi for this. If none is installed, the field says so and looks again each time you open it.
 
@@ -186,7 +186,7 @@ While a client is connected or a live module runs, a bar at the bottom of the wi
 | **Keep the look** | Writes look changes to `config.mr`. Click a look change in the bar to find this button. | `:live keep look` |
 | **End** | Disconnects the clients and removes everything you did not keep. The button asks for a second click if there is something to lose. | `:live end` |
 
-`Ctrl+Alt+Escape` (`Ctrl+Option+Escape` on a Mac) pauses at any time, also while Zeile asks you something. Use it when a module gets in your way. If a client is just asking to connect, this also denies it. Resuming takes a click or the command.
+`Ctrl+Alt+Escape` (`Ctrl+Option+Escape` on a Mac) pauses at any time, also while Zeile asks you something. Use it when a module gets in your way. If a client is just asking to connect, this also denies it. Resuming takes a click, the command, or Enter in the Ask field once you typed a wish.
 
 `:live end` ends at once, without a second question.
 
@@ -228,7 +228,9 @@ Some things need another answer from you for each module:
 - run something in a terminal, change Git or a pull request, or switch the project
 - send a signal to an installed plugin
 
-The permission window for a live module waits until you stop typing, and is made so that typing on does not allow anything. **Deny** is selected first. Choose with `Tab` or the left and right arrow keys, wait half a second and press Enter. Any other key goes back to **Deny**.
+While you type, a question about a live module waits in the live bar. Choose **Review** there, or press `F6` to reach it. Without typing for three seconds, and with the Ask field closed, the permission window opens on its own. If you type on, the window goes away, your text goes where you were typing, and the question is back in the bar.
+
+**Deny** is selected first. Choose with `Tab` or the left and right arrow keys, wait half a second and press Enter. If you press Enter too early, your choice stays and the half second starts again. Typing never allows anything.
 
 If you deny this, the agent cannot send the same code again on its own. Ask the agent for it again if you change your mind, and Zeile shows the question once more.
 

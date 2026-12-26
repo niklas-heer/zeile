@@ -218,7 +218,8 @@ const PAGE_PAD_X: f32 = 24.0;
 /// with Live Notes and file actions beside it, then keymaps, themes, and recent projects.
 /// Everything that acts sits in the first screenful of a 1050×640 window; the rest reflows
 /// gracefully down to mobile widths and scrolls.
-pub(crate) fn start_page(t: &Theme, page: &StartPage) -> El {
+/// `asks` says whether there is an Ask field to open.
+pub(crate) fn start_page(t: &Theme, page: &StartPage, asks: bool) -> El {
     let mut column = col()
         .key("start-page")
         .role("region")
@@ -243,7 +244,7 @@ pub(crate) fn start_page(t: &Theme, page: &StartPage) -> El {
                 .collect();
             let body = match root.id.as_str() {
                 "welcome" => {
-                    column = column.child(hero(t, Some((root, &children)), page.sandbox));
+                    column = column.child(hero(t, Some((root, &children)), page.sandbox, asks));
                     continue;
                 }
                 "keymaps" => keymaps(t, &page.keymap, Some(&children), page.sandbox),
@@ -255,7 +256,7 @@ pub(crate) fn start_page(t: &Theme, page: &StartPage) -> El {
         }
     } else {
         column = column
-            .child(hero(t, None, false))
+            .child(hero(t, None, false, asks))
             .child(section(
                 t,
                 "Keymap",
@@ -341,7 +342,7 @@ fn wordmark(t: &Theme) -> El {
 /// The first-minute invitation: a clear headline and concrete promise, a live Morrow preview
 /// of the one-line buffer-switcher filter and sandbox/install flow, the amber "Make Zeile
 /// yours" primary CTA, and Live Notes plus file actions right beside it.
-fn hero(t: &Theme, design: Option<(&UiNode, &[&UiNode])>, sandbox: bool) -> El {
+fn hero(t: &Theme, design: Option<(&UiNode, &[&UiNode])>, sandbox: bool, asks: bool) -> El {
     let (headline, subtitle) = design.map_or((HERO_HEADLINE, HERO_SUBTITLE), |(n, _)| {
         (n.text.as_str(), n.detail.as_str())
     });
@@ -354,6 +355,9 @@ fn hero(t: &Theme, design: Option<(&UiNode, &[&UiNode])>, sandbox: bool) -> El {
         .center_y();
     let mut workshop = false;
     let mut add = |name: &str, label: &str, icon: &str, help: &str, idx: usize| {
+        if name == "ask" && !asks {
+            return None;
+        }
         let (key, cmd) = shortcut(name)?;
         workshop |= name == "workshop";
         let cmd = sandbox_action(sandbox, label, cmd);
@@ -362,6 +366,17 @@ fn hero(t: &Theme, design: Option<(&UiNode, &[&UiNode])>, sandbox: bool) -> El {
             button = button.fill(t.caret).shadow(4., 16., t.caret.alpha(0.35));
         } else if name == "tour" {
             button = button.fill(t.accent_soft).border(1., t.accent);
+        }
+        if name == "ask" {
+            button = button
+                .help_keys(crate::live::ASK_KEYS.iter().copied())
+                .child(
+                    text(crate::live::LIVE_ASK_KEYS)
+                        .key("start-ask-keys")
+                        .font(TextStyle::new(10.5, 500.0).mono())
+                        .color(if idx == 0 { t.on_caret } else { t.dim })
+                        .nowrap(),
+                );
         }
         Some(button)
     };
@@ -968,6 +983,16 @@ mod tests {
 
     fn runtime_with_theme(size: (f32, f32), recent: usize, theme: &str) -> Runtime<UiState> {
         let mut host = SimpleHost::new(Workspace::with_text("fn main() {}\n"));
+        host.set_live(Some(Default::default()));
+        runtime_of(host, size, recent, theme)
+    }
+
+    fn runtime_of(
+        mut host: SimpleHost,
+        size: (f32, f32),
+        recent: usize,
+        theme: &str,
+    ) -> Runtime<UiState> {
         host.set_theme(ThemePalette::named(theme), theme);
         host.set_start_page(Some(StartPage {
             palettes: Default::default(),
@@ -1033,6 +1058,18 @@ mod tests {
             .expect("a simple host")
             .commands()
             .to_vec()
+    }
+
+    #[test]
+    fn the_way_to_the_ask_field_names_its_keys_and_is_there_only_with_one() {
+        let rt = runtime((1050.0, 640.0), 0);
+        let keys = crate::LIVE_ASK_KEYS;
+        assert!(texts(&rt).iter().any(|s| s == keys), "{keys}");
+        let host = SimpleHost::new(Workspace::with_text(""));
+        let rt = runtime_of(host, (1050.0, 640.0), 0, "zeile-dark");
+        let shown = texts(&rt);
+        assert!(!shown.iter().any(|s| s == "Ask for a change"), "{shown:?}");
+        assert!(shown.iter().any(|s| s == "Live Notes"));
     }
 
     #[test]

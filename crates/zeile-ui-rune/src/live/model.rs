@@ -17,6 +17,8 @@ pub struct LiveUi {
     pub paused: bool,
     /// Someone wants to connect. The UI waits for a pause in typing before it shows this.
     pub grant: Option<LiveGrantPrompt>,
+    /// What an agent made waits for a yes that is not on screen: the person is typing.
+    pub permission: Option<LivePermission>,
     /// The latest expression sent with [`LiveCmd::Eval`].
     pub eval: Option<LiveEvalView>,
     /// What to outline. Each id is outlined once, so entries may stay in the list.
@@ -30,7 +32,7 @@ pub struct LiveUi {
     pub ask_refusal: Option<String>,
     /// What an agent had to say when it was done with a wish.
     pub news: Option<LiveNews>,
-    /// Grows with every [`LiveCmd::Ask`] that reached nobody. The field then gives the
+    /// Grows with every [`LiveCmd::Ask`] and [`LiveCmd::Answer`] that reached nobody. The field then gives the
     /// wish back.
     pub refused_asks: u64,
 }
@@ -73,12 +75,21 @@ pub struct LiveClientView {
 pub struct LiveNews {
     /// Grows with every answer.
     pub id: u64,
+    /// Whose words these are, for [`LiveCmd::Answer`].
+    pub thread: String,
     pub client: String,
     pub text: String,
+    /// What it was asked for.
+    pub wish: String,
     /// `text` asks the person something.
     pub asks: bool,
+    /// Something it made waits for this permission, in one sentence. Until there is an
+    /// answer, that matters more than `text`.
+    pub needs: Option<String>,
     /// `text` is the reason why it could not finish.
     pub failed: bool,
+    /// The person stopped it before it got to `wish`.
+    pub stopped: bool,
     /// The modules it changed for this wish, by plugin name, the latest first.
     pub modules: Vec<String>,
 }
@@ -119,6 +130,13 @@ pub struct LiveGrantPrompt {
     pub code: String,
     /// Plugin names of modules it takes over from a client with the same name that left.
     pub continues: Vec<String>,
+}
+
+/// Something that has to wait for the person's permission.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LivePermission {
+    /// Who made it. Empty when the person did.
+    pub client: String,
 }
 
 /// An expression evaluated from the Ask field.
@@ -173,6 +191,11 @@ pub struct LiveModuleLayout {
 pub enum LiveCmd {
     /// Hand this wish to the agent.
     Ask(String),
+    /// Hand this one to the agent that [`LiveUi::news`] came from, and to nobody else.
+    Answer {
+        thread: String,
+        text: String,
+    },
     /// Look again for agents on this computer: there was none to ask.
     FindAgents,
     /// Stop the agent of a session. What it changed so far stays.
@@ -197,6 +220,11 @@ pub enum LiveCmd {
     /// Stop and hide every live module and style. Also `Ctrl+Alt+Escape`.
     Pause,
     Resume,
+    /// Show the question behind [`LiveUi::permission`] now.
+    Review,
+    /// The person types on: take the open question down, and keep it in
+    /// [`LiveUi::permission`] until the next pause.
+    PutAside,
     /// Keep one module, or all of them, by installing it the usual way. An empty name
     /// keeps the live look instead, by writing it to `config.mr`.
     Keep {

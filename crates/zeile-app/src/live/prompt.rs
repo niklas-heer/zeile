@@ -4,13 +4,15 @@
 //! asks, what for, and what a yes means. No letter answers it: an agent decides when it
 //! appears, and whoever is typing then must not approve anything.
 
+use std::time::Instant;
+
 use zeile_plugin_host::ApprovalRequest;
 use zeile_protocol::live::LivePlace;
 use zeile_protocol::{CapabilityKind, CapabilitySummary, capability_of};
-use zeile_ui_rune::CapabilityAsk;
+use zeile_ui_rune::{CapabilityAsk, LiveChangeState, LiveNews};
 
-use super::side_of;
 use super::work::bare;
+use super::{Change, side_of};
 use crate::controller::Controller;
 
 /// A capability after "wants to".
@@ -36,6 +38,15 @@ const fn wish(kind: CapabilityKind) -> &'static str {
         CapabilityKind::SignalPlugins => "send signals to other plugins",
         CapabilityKind::ReadWorkspaceFiles => "read other files in the project",
         CapabilityKind::FetchWeb => "go online",
+    }
+}
+
+/// What `request` asks for, after "wants to".
+fn wishes(request: &ApprovalRequest) -> &'static str {
+    let mut kinds = request.added.kinds.iter();
+    match (kinds.next(), kinds.next()) {
+        (Some(only), None) => wish(*only),
+        _ => "do more",
     }
 }
 
@@ -65,7 +76,91 @@ fn reaches(asks: &CapabilitySummary) -> Vec<String> {
         .collect()
 }
 
+/// What came of a permission, for the card of the agent that asked.
+pub(crate) struct Answered {
+    pub(super) session: String,
+    pub(super) text: String,
+    pub(super) failed: bool,
+}
+
+impl Answered {
+    /// Takes the place of what the agent said before it could know.
+    pub(super) fn replace(self, news: &mut LiveNews) {
+        if news.failed || news.stopped {
+            return;
+        }
+        news.text = self.text;
+        news.failed = self.failed;
+        news.asks = false;
+        news.needs = None;
+    }
+}
+
 impl Controller {
+    /// What to tell the person after their answer to `request`. Nothing about their own code.
+    pub(crate) fn answer_words(&self, request: &ApprovalRequest, yes: bool) -> Option<Answered> {
+        let plugin = self.plugins.plugin(&request.name)?;
+        let live = plugin.live()?;
+        if self.head_is_yours(&request.name) {
+            return None;
+        }
+        let thing = thing(&request.name, &live.place);
+        let text = if yes {
+            format!("The {thing} may {} now.", wishes(request))
+        } else if plugin.is_runnable() {
+            format!("You did not allow this change. The {thing} stays as it was.")
+        } else {
+            format!("You did not allow the {thing}, so it is not there.")
+        };
+        Some(Answered {
+            session: live.session.clone(),
+            text,
+            failed: false,
+        })
+    }
+
+    pub(crate) fn permission_answered(&mut self, answered: Answered) {
+        if let Some(news) = &mut self.live.news
+            && self.live.sessions.thread(&answered.session) == Some(&news.view.thread)
+        {
+            answered.replace(&mut news.view);
+            news.since = Instant::now();
+            news.met = None;
+            self.live.changed();
+        } else {
+            self.live.answered = Some(answered);
+        }
+    }
+
+    /// What the agent whose card is up needs a yes for.
+    fn news_needs(&self) -> Option<String> {
+        let news = &self.live.news.as_ref()?.view;
+        if news.failed || news.stopped {
+            // The bar has the question. What went wrong is said only here.
+            return None;
+        }
+        let session = &self.live.sessions.of_thread(&news.thread)?.id;
+        let waits =
+            |c: &&Change| c.session == *session && !c.yours && c.state == LiveChangeState::Waiting;
+        let mut waiting = self.live.changes.iter().rev().filter(waits);
+        let request = waiting.find_map(|c| self.plugins.pending_approval(&c.module))?;
+        Some(self.live_ask(&request)?.0.title)
+    }
+
+    pub(super) fn settle_news(&mut self) {
+        let needs = self.news_needs();
+        let Some(news) = self.live.news.as_mut().filter(|n| n.view.needs != needs) else {
+            return;
+        };
+        if needs.is_some() {
+            news.view.needs = needs;
+        } else {
+            // The change is gone, and what its agent said about it is old.
+            self.live.news = None;
+        }
+        self.live.changed();
+    }
+
     /// How to ask about `request` when an agent wrote it: a live module, or the copy of
     /// one the person keeps. The lines say exactly what a yes allows.
     pub(crate) fn live_ask(
@@ -97,11 +192,7 @@ impl Controller {
             client = "An agent".into();
         }
         let thing = thing(&request.name, &live.place);
-        let mut kinds = request.added.kinds.iter();
-        let more = match (kinds.next(), kinds.next()) {
-            (Some(only), None) => wish(*only),
-            _ => "do more",
-        };
+        let more = wishes(request);
         let (title, why) = if self.head_is_yours(&request.name) {
             let title = format!("Let the {thing} {more}?");
             (title, "The code you saved needs this. ")
@@ -110,6 +201,7 @@ impl Controller {
         };
         let ask = CapabilityAsk {
             title,
+            can_wait: true,
             detail: format!("{why}Your yes holds until you remove it. It may then:"),
             yes: "Allow".into(),
             ..CapabilityAsk::default()

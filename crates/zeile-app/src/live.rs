@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use zeile_core::{BufferId, Severity};
 use zeile_plugin_host::playground::MAX_PLAYGROUND_EXPRESSION_BYTES;
-use zeile_plugin_host::{LiveRollback, LiveUndo};
+use zeile_plugin_host::{ApprovalRequest, LiveRollback, LiveUndo};
 use zeile_protocol::live::{
     LiveAnswer, LiveDiagnostic, LiveError, LiveErrorCode, LiveHealth, LiveModule, LiveOutcome,
     LivePlace, LiveReply, LiveRequest, LiveStatus, live_plugin_name,
@@ -44,7 +44,7 @@ use zeile_protocol::{PanelLayout, PluginView, REPLACEABLE_SURFACES, SidebarSide}
 use zeile_services::live::{LiveConn, LiveEvent, LiveServer};
 use zeile_ui_rune::{
     LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView, LiveLayoutRequest,
-    LiveModuleLayout, LiveNews, LivePulse, LivePulseTarget, LiveUi,
+    LiveModuleLayout, LiveNews, LivePermission, LivePulse, LivePulseTarget, LiveUi,
 };
 
 use self::style::Before;
@@ -64,8 +64,9 @@ const YOU: &str = "You";
 const CALL_BUDGET: Duration = Duration::from_millis(2);
 /// How long an answer waits to learn where its module was painted.
 const LAYOUT_WAIT: Duration = Duration::from_millis(450);
-/// A prompt that a live change raises waits for this pause in typing.
-const PROMPT_QUIET: Duration = Duration::from_millis(800);
+/// A prompt that a live change raises waits for this pause in typing. Until then the bar says
+/// that there is a question.
+const PROMPT_QUIET: Duration = Duration::from_secs(3);
 /// Changes listed in the timeline.
 const MAX_CHANGES: usize = 200;
 /// Outlines kept for the window to draw.
@@ -139,6 +140,8 @@ pub(crate) struct LiveState {
     dirty: bool,
     paused: bool,
     pub(crate) ask_requested: bool,
+    /// The person writes in the Ask field, which a prompt would close.
+    questions_held: bool,
     sessions: session::Sessions,
     pub(crate) work: work::Work,
     /// Approved changes that wait for the end of a pause.
@@ -163,6 +166,8 @@ pub(crate) struct LiveState {
     tabs: BTreeMap<BufferId, edit::Tab>,
     /// When the person last said no to a change.
     denied_at: Option<Instant>,
+    /// What came of the last permission, until its agent has looked again.
+    answered: Option<prompt::Answered>,
     /// Wishes that reached no agent, for the field to give them back.
     refused_asks: u64,
     news: Option<News>,
@@ -177,10 +182,13 @@ struct News {
 }
 
 impl News {
-    /// A question and a failure wait for the person.
+    /// A question, a failure and a wish that was dropped wait for the person.
     fn until(&self) -> Option<Instant> {
         self.met
-            .filter(|_| !self.view.asks && !self.view.failed)
+            .filter(|_| {
+                let v = &self.view;
+                !v.asks && !v.failed && !v.stopped && v.needs.is_none()
+            })
             .map(|met| met + NEWS_FOR)
     }
 }
@@ -456,7 +464,13 @@ impl Controller {
                 view.modules.push(c.module.clone());
             }
         }
+        if let Some(answered) = self.live.answered.take()
+            && session.as_ref() == Some(&answered.session)
+        {
+            answered.replace(&mut view);
+        }
         view.id = self.live.id();
+        thread.clone_into(&mut view.thread);
         self.live.news = Some(News {
             view,
             since: Instant::now(),
@@ -584,6 +598,7 @@ impl Controller {
             self.answer(caller, Err(paused_error()));
             return;
         }
+        self.live.answered.take_if(|a| a.session == session);
         let work = matches!(request, LiveRequest::Put { .. } | LiveRequest::Eval { .. });
         if work && self.live.work.is_full(&session) {
             let e = LiveError::new(
@@ -1200,10 +1215,12 @@ impl Controller {
                 reason,
             } = rollback;
             let mut client = String::new();
+            let mut session = String::new();
             for change in self.live.changes.iter_mut().filter(|c| c.module == name) {
                 if change.generation == failed {
                     change.state = LiveChangeState::RolledBack(reason.clone());
                     client.clone_from(&change.client);
+                    session.clone_from(&change.session);
                 } else if Some(change.generation) == restored {
                     change.generation = generation;
                 }
@@ -1222,6 +1239,13 @@ impl Controller {
                 (false, None) => "The change you allowed failed, so there is nothing to show.",
             };
             self.toast("warning", format!("{what} {}", bare(&name)), detail);
+            if !started {
+                self.permission_answered(prompt::Answered {
+                    session,
+                    text: format!("Could not start {}. {detail}", bare(&name)),
+                    failed: true,
+                });
+            }
             self.forget_activity(&name);
             if restored.is_some() {
                 self.refresh_plugin_now(&name);
@@ -1439,13 +1463,30 @@ impl Controller {
         self.status(Severity::Info, "Live changes are on again");
     }
 
-    /// Hands a wish to an agent and says why when none took it.
-    fn wish(&mut self, text: String) -> bool {
-        let asked = self.ask_live_agent(text);
+    /// Hands a wish to an agent, or to the one of `thread`, and says why when none took it.
+    fn wish(&mut self, thread: Option<&str>, text: &str) -> bool {
+        let asked = match thread {
+            _ if self.live.paused => Err("Live changes are paused. Resume them first".into()),
+            Some(thread) => self.answer_live_agent(thread, text),
+            None => self.ask_live_agent(text),
+        };
         if let Err(e) = &asked {
             self.toast("warning", "Could not ask", e);
         }
         asked.is_ok()
+    }
+
+    /// A wish from the Ask field, which keeps the text of one that reached nobody.
+    fn wish_of_field(&mut self, thread: Option<&str>, text: &str) {
+        if self.wish(thread, text) {
+            self.drop_news();
+            return;
+        }
+        if thread.is_some_and(|thread| !self.can_answer(thread)) {
+            self.drop_news();
+        }
+        self.live.refused_asks += 1;
+        self.live.changed();
     }
 
     /// What the window's own controls ask for. Nothing a plugin draws can send these.
@@ -1454,20 +1495,12 @@ impl Controller {
             return;
         }
         match cmd {
-            LiveCmd::Ask(text) => {
-                if self.wish(text) {
-                    self.drop_news();
-                } else {
-                    self.live.refused_asks += 1;
-                    self.live.changed();
-                }
-            }
+            LiveCmd::Ask(text) => self.wish_of_field(None, &text),
+            LiveCmd::Answer { thread, text } => self.wish_of_field(Some(&thread), &text),
             LiveCmd::FindAgents => self.find_agents(),
             LiveCmd::Stop { session } => {
                 let thread = self.live.sessions.thread(&session).map(str::to_owned);
                 if let Some(thread) = thread {
-                    self.live.sessions.busy_with(&session, "is stopping");
-                    self.live.changed();
                     self.stop_live_agent(&thread);
                 }
             }
@@ -1483,6 +1516,8 @@ impl Controller {
             LiveCmd::Undo { to } => self.undo_live_changes(to),
             LiveCmd::Pause => self.pause_live(),
             LiveCmd::Resume => self.resume_live(),
+            LiveCmd::Review => self.review_permission(),
+            LiveCmd::PutAside => self.put_prompt_aside(),
             LiveCmd::Keep { module } => self.keep_live(module.as_deref()),
             LiveCmd::End { session } => {
                 self.drop_news();
@@ -1505,7 +1540,7 @@ impl Controller {
             "" | "ask" if rest.trim().is_empty() => self.live.ask_requested = true,
             "ask" => {
                 // Not a wish of the Ask field, so none goes back to it.
-                self.wish(rest.trim().to_owned());
+                self.wish(None, rest);
                 self.publish_live();
             }
             "edit" => {
@@ -1537,9 +1572,59 @@ impl Controller {
 
     /// Whether the person has stopped typing long enough to be asked something.
     fn typing_paused(&self) -> bool {
-        self.studio
-            .last_input
-            .is_none_or(|at| at.elapsed() >= PROMPT_QUIET)
+        let last = self.studio.last_input;
+        !self.live.questions_held && last.is_none_or(|at| at.elapsed() >= PROMPT_QUIET)
+    }
+
+    /// The Ask field opened or closed.
+    pub(crate) fn hold_live_questions(&mut self, hold: bool) {
+        self.live.questions_held = hold;
+        // Whoever just closed it gets the same pause as after a key.
+        self.studio.last_input = Some(Instant::now());
+    }
+
+    /// The question of an agent that waits for a pause in typing.
+    fn waiting_permission(&self) -> Option<LivePermission> {
+        if self.prompt.is_some() || !self.live_prompt_waits() || self.live_denied_lately() {
+            return None;
+        }
+        let request = self.next_live_request()?;
+        let live = self.plugins.plugin(&request.name)?.live()?;
+        let client = if self.head_is_yours(&request.name) {
+            String::new()
+        } else {
+            self.live.sessions.client(&live.session)
+        };
+        Some(LivePermission { client })
+    }
+
+    /// What the next prompt about a live change asks for.
+    fn next_live_request(&self) -> Option<ApprovalRequest> {
+        let mut waiting = self.plugins.pending_approvals().into_iter();
+        waiting.find(|r| self.is_live(&r.name) && !self.live.work.approving(&r.name))
+    }
+
+    /// The person wants to see the question now.
+    fn review_permission(&mut self) {
+        if self.live.paused {
+            let how = "Live changes are paused. Resume them to answer.";
+            self.status(Severity::Info, how);
+        } else if self.prompt.is_none()
+            && self.live_prompt_waits()
+            && let Some(request) = self.next_live_request()
+        {
+            self.open_prompt(request);
+        }
+    }
+
+    /// The person typed on, so the question goes back to waiting.
+    fn put_prompt_aside(&mut self) {
+        let asks = self.prompt.as_ref().and_then(|p| p.ui.ask.as_ref());
+        if asks.is_some_and(|ask| ask.can_wait) {
+            self.prompt = None;
+            self.studio.last_input = Some(Instant::now());
+            self.bump();
+        }
     }
 
     fn live_prompt_waits(&self) -> bool {
@@ -1789,7 +1874,12 @@ impl Controller {
     // ----- what the window shows -------------------------------------------------------
 
     fn publish_live(&mut self) {
-        if !std::mem::take(&mut self.live.dirty) {
+        self.settle_news();
+        let Some(ui) = &self.live.ui else {
+            return;
+        };
+        let permission = self.waiting_permission();
+        if !std::mem::take(&mut self.live.dirty) && ui.permission == permission {
             return;
         }
         let live = &self.live;
@@ -1833,6 +1923,7 @@ impl Controller {
                 .collect(),
             paused: live.paused,
             grant: self.live_grant_prompt(),
+            permission,
             eval: old.eval.clone(),
             pulses: live.pulses.clone(),
             layout_request: old.layout_request.clone(),

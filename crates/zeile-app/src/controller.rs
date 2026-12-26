@@ -1077,15 +1077,16 @@ impl Controller {
         if self.prompt.is_some() {
             return;
         }
-        self.prompt = self
-            .plugins
-            .pending_approvals()
-            .into_iter()
-            .find(|request| self.may_prompt_for(&request.name))
-            .map(|request| self.prompt_state(request));
-        if self.prompt.is_some() {
-            self.ws.keymap_mut().reset_pending();
+        let mut waiting = self.plugins.pending_approvals().into_iter();
+        if let Some(request) = waiting.find(|r| self.may_prompt_for(&r.name)) {
+            self.open_prompt(request);
         }
+        self.bump();
+    }
+
+    pub(crate) fn open_prompt(&mut self, request: ApprovalRequest) {
+        self.prompt = Some(self.prompt_state(request));
+        self.ws.keymap_mut().reset_pending();
         self.bump();
     }
 
@@ -1110,8 +1111,9 @@ impl Controller {
         if (approve || state.ui.ask.is_some()) && !state.armed() {
             return;
         }
+        let req = state.request.clone();
+        let answered = self.answer_words(&req, approve);
         if approve {
-            let req = state.request.clone();
             self.prompt = None;
             if self.is_live(plugin) {
                 let result = self.plugins.approve_pending_checked(
@@ -1121,6 +1123,9 @@ impl Controller {
                 );
                 match result {
                     Ok(()) => {
+                        if let Some(answered) = answered {
+                            self.permission_answered(answered);
+                        }
                         self.start_approved_live(plugin, req.capabilities.externs);
                         self.status(Severity::Info, format!("approved {plugin}"));
                     }
@@ -1141,6 +1146,9 @@ impl Controller {
             match self.plugins.deny_pending(plugin) {
                 Ok(_) if live => {
                     self.live_denied(plugin);
+                    if let Some(answered) = answered {
+                        self.permission_answered(answered);
+                    }
                     self.status(Severity::Info, format!("{plugin}: change not allowed"));
                 }
                 Ok(DenyOutcome::KeptPrevious { .. }) => self.status(
@@ -2927,10 +2935,10 @@ impl Controller {
                     self.bump();
                     return true;
                 }
-                (LogicalKey::Enter, _)
-                    if armed && state.moved_at.is_none_or(|at| at.elapsed() >= CHOICE_REST) =>
-                {
-                    Some(ask.on_yes)
+                // Too early it is no answer, but it is no typing either: the choice stays.
+                (LogicalKey::Enter, _) if plain => {
+                    let rested = state.moved_at.is_none_or(|at| at.elapsed() >= CHOICE_REST);
+                    (armed && rested).then_some(ask.on_yes)
                 }
                 (LogicalKey::Escape, _) => Some(false),
                 _ => {
@@ -3358,6 +3366,10 @@ impl EditorHost for Controller {
 
     fn typed(&mut self) {
         self.studio.last_input = Some(Instant::now());
+    }
+
+    fn hold_questions(&mut self, hold: bool) {
+        self.hold_live_questions(hold);
     }
 
     fn take_live_ask_request(&mut self) -> bool {
