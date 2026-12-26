@@ -128,6 +128,9 @@ fn hello(name: &str, token: Option<String>) -> LiveRequest {
 struct Window {
     c: Controller,
     dir: PathBuf,
+    /// Holds the socket. Its path has room for about 100 bytes on macOS, where the temp
+    /// directory alone takes half, so it stays apart from a test's long name.
+    run: PathBuf,
     /// Whether it answers where things are painted, as a hidden window does not.
     paints: bool,
 }
@@ -139,7 +142,7 @@ impl Window {
         let config = dir.join("config");
         std::fs::create_dir_all(config.join("plugins")).unwrap();
         std::fs::create_dir_all(dir.join("work")).unwrap();
-        std::fs::create_dir_all(dir.join("run")).unwrap();
+        let run = crate::test_dir("run");
         let mut c = Controller::new(ControllerOptions {
             session_path: Some(dir.join("state/session.json")),
             lockfile_path: Some(config.join("capabilities.json")),
@@ -147,13 +150,14 @@ impl Window {
             plugin_dir: Some(config.join("plugins")),
             ..ControllerOptions::isolated(dir.join("work"))
         });
-        c.start_live(&dir.join("run")).unwrap();
+        c.start_live(&run).unwrap();
         let note = dir.join("work/note.txt");
         std::fs::write(&note, "one\ntwo\nthree\n").unwrap();
         c.open_path(&note).unwrap();
         let mut window = Self {
             c,
             dir,
+            run,
             paints: true,
         };
         window.frame();
@@ -368,6 +372,7 @@ impl Drop for Window {
     fn drop(&mut self) {
         self.c.shutdown_now();
         let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_dir_all(&self.run);
     }
 }
 

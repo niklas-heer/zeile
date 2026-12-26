@@ -468,7 +468,7 @@ fn the_app_can_end_a_session() {
 
 #[test]
 fn what_a_crashed_editor_left_is_cleared() {
-    let dir = TempDir::new("live-stale");
+    let dir = TempDir::new("live");
     let write = |pid: u32| {
         let sidecar = json!({"pid":pid,"root":"/gone","zeile":"1.0.0"}).to_string();
         dir.write(&format!("{pid}.json"), &sidecar);
