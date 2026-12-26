@@ -14,6 +14,7 @@ use zeile_protocol::Face;
 /// [`ThemePalette::derive_aids`] so every built-in, Omarchy, and custom theme gets the same
 /// calm four-level surface ladder and legible caret, guides, and bracket marks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ThemePalette {
     pub dark: bool,
     pub bg: u32,

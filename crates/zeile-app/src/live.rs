@@ -680,6 +680,9 @@ impl Controller {
             },
             LiveRequest::Picture { name } => match self.look(&session, &name) {
                 Ok(mut module) => {
+                    self.live
+                        .sessions
+                        .busy_with(&session, &format!("is checking {}", bare(&module.name)));
                     module.picture = self.picture_of(&module);
                     self.wait_for_layout(caller, Some(module));
                     return;

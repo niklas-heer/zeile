@@ -632,6 +632,7 @@ pub const BUNDLED_UI_FAMILY: &str = "Inter";
 /// installed family (or [`FALLBACK_MONO_FAMILY`]) before handing them over, and reports in
 /// [`Self::nerd_font_active`] whether that family really is an installed Nerd Font.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ViewPrefs {
     /// Line numbers count from the caret line.
     pub relative_numbers: bool,

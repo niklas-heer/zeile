@@ -45,7 +45,9 @@ const MARGIN: f32 = 12.0;
 const MAX_LINES: usize = 4;
 
 /// How the window looks, as [`LivePicture::look`] carries it.
+/// Fields may be missing, so that the window and `zeile live` can be of different versions.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PictureLook {
     pub palette: ThemePalette,
     pub prefs: ViewPrefs,
