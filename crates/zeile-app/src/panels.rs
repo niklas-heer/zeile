@@ -4,6 +4,7 @@
 //! running, and `config.mr` stays as it is, so nothing is lost and nothing has to be asked.
 
 use zeile_core::Severity;
+use zeile_protocol::PluginView;
 use zeile_protocol::live::live_plugin_name;
 
 use crate::controller::Controller;
@@ -31,12 +32,32 @@ impl Controller {
 
     /// The plugins whose panels are open, in the sidebar or docked beside it.
     pub(crate) fn open_panels(&self) -> Vec<String> {
-        use zeile_ui_rune::EditorHost;
         let sidebar = self.sidebar.iter().map(|p| p.plugin.clone());
         let docked = self.shown_layout().panels.into_keys();
         sidebar
-            .chain(docked.filter(|name| self.dock_panel(name).is_some()))
+            .chain(docked.filter(|name| self.docked_view(name).is_some()))
             .collect()
+    }
+
+    /// What the panel of `name` shows and its title, while it is docked.
+    pub(crate) fn docked_view<'a>(&'a self, name: &'a str) -> Option<(&'a PluginView, &'a str)> {
+        let in_pane = |id| self.ws.panes().any(|p| p.buffer_id == id);
+        if self.sidebar_plugin.as_deref() == Some(name)
+            || self.is_closed(name)
+            || !(self.config.config().layout.panels.contains_key(name) || self.live_docked(name))
+            || self.plugin_buffer(name).is_some_and(in_pane)
+        {
+            return None;
+        }
+        // A live module that fails keeps its last view until it recovers or goes back.
+        let p = self
+            .plugins
+            .plugin(name)
+            .filter(|p| p.is_runnable() && (p.last_error.is_none() || p.live().is_some()))?;
+        let view = p.view.as_ref()?;
+        // What came from a live session goes on under the title it had there.
+        let titled = p.live().is_some() || self.plugins.lockfile().is_kept(name);
+        Some((view, if titled { &view.title } else { name }))
     }
 
     /// Takes the panel of `name` off the window.

@@ -198,10 +198,10 @@ pub(crate) struct Docking {
     started: bool,
 }
 
-/// One frame's [`Plan`] with the panels it places.
+/// One frame's [`Plan`] with the plugin and the title of the panels it places.
 pub(crate) struct Docks {
     plan: Plan,
-    panels: [Option<(String, SidebarPanel)>; 4],
+    panels: [Option<(String, String)>; 4],
     body: [f32; 2],
 }
 
@@ -210,7 +210,7 @@ impl Docks {
         self.plan.reserved()
     }
 
-    fn panel(&self, id: Dock) -> Option<&(String, SidebarPanel)> {
+    fn panel(&self, id: Dock) -> Option<&(String, String)> {
         self.panels[id.0?].as_ref()
     }
 }
@@ -226,7 +226,6 @@ fn editor_room(m: CodeMetrics) -> [f32; 2] {
 /// Arranges the `body` for this frame, with the `rail` when it is open.
 pub(crate) fn plan(s: &UiState, layout: &EditorLayout, body: [f32; 2], rail: bool) -> Docks {
     let slots = slots(s, layout);
-    let mut sides = [None; 4];
     let mut panels = [const { None }; 4];
     let mut items = Vec::new();
     let dragged = |dock: &DockState, side: SidebarSide| {
@@ -250,12 +249,11 @@ pub(crate) fn plan(s: &UiState, layout: &EditorLayout, body: [f32; 2], rail: boo
         let Some((name, side)) = slot.filter(|_| s.windows[i].name.is_none()) else {
             continue;
         };
-        let Some(panel) = s.host.dock_panel(&name) else {
+        let Some(title) = s.host.dock_title(&name) else {
             continue;
         };
         let side = dock.placement.unwrap_or(side);
-        sides[i] = Some(side);
-        panels[i] = Some((name, panel));
+        panels[i] = Some((name, title));
         items.push(Item {
             dock: Dock(Some(i)),
             side,
@@ -388,7 +386,7 @@ fn detach<const I: usize>(s: &mut UiState, tx: &mut Tx) {
     let Some((name, _)) = slots(s, &s.host.chrome().layout)[I].clone() else {
         return;
     };
-    if s.host.dock_panel(&name).is_none() || !window_enabled(s) || s.windows[I].name.is_some() {
+    if s.host.dock_title(&name).is_none() || !window_enabled(s) || s.windows[I].name.is_some() {
         return;
     }
     let spec = rune::SharedWindowSpec::new(
@@ -448,7 +446,7 @@ pub(crate) fn sync_windows(s: &mut UiState, refresh: bool) -> bool {
             };
             if window.epoch != s.host.workspace_epoch()
                 || !panels.contains_key(&next)
-                || s.host.dock_panel(&next).is_none()
+                || s.host.dock_title(&next).is_none()
             {
                 handle.close();
                 window.name = None;
@@ -730,7 +728,7 @@ impl Frame<'_> {
     /// What people call panel `id`.
     fn name(&self, id: Dock) -> String {
         match self.docks.panel(id) {
-            Some((name, p)) => crate::live::panel_name(name, &p.title),
+            Some((name, title)) => crate::live::panel_name(name, title),
             None => {
                 let title = rail_panel(self.s).map(|p| crate::live::plain(&p.title, 40));
                 title
@@ -762,9 +760,13 @@ impl Frame<'_> {
     /// The header and the scroll area of panel `id`, docked at `side`.
     fn parts(&self, id: Dock, side: SidebarSide) -> Rail {
         let (s, t) = (self.s, self.t);
-        let Some((name, p)) = self.docks.panel(id) else {
+        let Some((name, _)) = self.docks.panel(id) else {
             return (self.rail)();
         };
+        // Only a panel in view needs its document.
+        let panel = s.host.dock_panel(name).map(|p| {
+            crate::panel::render_document_with_inputs(t, name, &p.document, &s.panel_inputs)
+        });
         let scroll = col()
             .key(id.key("scroll"))
             .w_full()
@@ -776,7 +778,7 @@ impl Frame<'_> {
                 s,
                 t,
                 name,
-                crate::panel::render_document_with_inputs(t, name, &p.document, &s.panel_inputs),
+                panel.unwrap_or_else(el),
             ));
         (Some(header(t, id, name, &self.name(id), side)), scroll)
     }

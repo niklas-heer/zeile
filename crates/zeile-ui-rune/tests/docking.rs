@@ -553,3 +553,52 @@ fn typing_in_a_kept_panel_goes_on_when_a_change_takes_its_place() {
     let marks: usize = shown.map(|t| t.matches('!').count()).sum();
     assert_eq!(marks, 3, "nothing typed is lost");
 }
+
+/// The panels whose documents the next drawn frames read.
+fn documents(rt: &mut Runtime<UiState>) -> Vec<String> {
+    let host = |rt: &Runtime<UiState>| {
+        let host = rt.state.host_as::<SimpleHost>().unwrap();
+        host.take_documents_read()
+    };
+    host(rt);
+    press(rt, Key::Text("j".into()));
+    host(rt)
+}
+
+#[test]
+fn only_panels_in_view_have_their_documents_read() {
+    let mut rt = window((900.0, 600.0), &RIGHT[..3], None);
+    assert_eq!(documents(&mut rt), ["a", "b", "c"]);
+    let mut rt = window((900.0, 600.0), &RIGHT, None);
+    assert_eq!(documents(&mut rt), ["d"], "the front tab");
+    rt.click("dock-1-tab");
+    settle(&mut rt);
+    assert_eq!(documents(&mut rt), ["b"]);
+
+    // Nothing docked is in view while Agent Studio fills the window.
+    let studio = |rt: &mut Runtime<UiState>, open: bool| {
+        let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+        host.set_agent_studio(open.then(Default::default));
+        settle(rt);
+    };
+    studio(&mut rt, true);
+    assert_eq!(documents(&mut rt), [""; 0]);
+    studio(&mut rt, false);
+    assert_eq!(documents(&mut rt), ["b"], "the same tab is in front");
+
+    let mut rt = window((420.0, 400.0), &RIGHT, None);
+    assert_eq!(documents(&mut rt), [""; 0], "all in the bar");
+    rt.click("dock-2-folded");
+    settle(&mut rt);
+    assert!(shows(&rt, "c:field"));
+    let host = rt.state.host_as::<SimpleHost>().unwrap();
+    host.take_documents_read();
+    press(&mut rt, Key::Function(6));
+    let host = rt.state.host_as::<SimpleHost>().unwrap();
+    assert_eq!(host.take_documents_read(), ["c"], "only the open one");
+    // Escape belongs to the studio while that is what someone sees.
+    studio(&mut rt, true);
+    press(&mut rt, Key::Escape);
+    studio(&mut rt, false);
+    assert!(shows(&rt, "c:field"), "the panel is still open");
+}

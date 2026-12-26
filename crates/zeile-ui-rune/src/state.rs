@@ -615,6 +615,14 @@ impl UiState {
         self.pane_widths.borrow().get(&pane).copied()
     }
 
+    /// Whether the Agent Studio, the Git Workbench or Settings fill the window, so that the
+    /// panes and everything docked are out of sight.
+    pub(crate) fn full_canvas(&self) -> bool {
+        self.host.agent_studio().is_some()
+            || self.host.git_workbench().is_some()
+            || self.host.settings_view().is_some()
+    }
+
     /// Horizontal scroll of a pane's monospace rows.
     pub(crate) fn hscroll(&self, pane: PaneId) -> f32 {
         self.hscroll.borrow().get(&pane).map_or(0.0, |at| at.0)

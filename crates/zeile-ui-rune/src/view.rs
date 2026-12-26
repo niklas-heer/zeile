@@ -78,12 +78,13 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         };
         [win_w, win_h - top - status - drawer]
     };
-    let docks = (!chrome.zen_mode).then(|| {
+    let canvas_open = s.full_canvas();
+    let docks = (!chrome.zen_mode && !canvas_open).then(|| {
         let body = cx.layout_size("body").unwrap_or(estimated);
         crate::dock::plan(s, &chrome.layout, body, has_rail(s))
     });
     // The same for each pane's body, from the split ratios.
-    if ws.panes().any(|p| s.pane_body(p.id).is_none()) {
+    if !canvas_open && ws.panes().any(|p| s.pane_body(p.id).is_none()) {
         let pane_chrome = pane_chrome_h(
             chrome.zen_mode,
             chrome.minimal_mode,
@@ -118,7 +119,6 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             .settings_view()
             .map(|v| settings_studio(s, &t, v, cx.window_size().0))
     };
-    let canvas_open = full_canvas.is_some();
     let mut root = col()
         .key("root")
         .w_full()

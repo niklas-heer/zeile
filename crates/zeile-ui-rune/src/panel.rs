@@ -206,7 +206,7 @@ pub(crate) fn render_detached<const I: usize>(s: &UiState, plugin: &str, doc: &U
     bindings.dispatch = |s, name, action| {
         if crate::dock::window_enabled(s)
             && s.windows[I].name.as_deref() == Some(&name)
-            && s.host.dock_panel(&name).is_some()
+            && s.host.dock_title(&name).is_some()
         {
             dispatch_ui_state(s, name, action);
         }
