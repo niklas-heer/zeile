@@ -1,7 +1,7 @@
 // Run after a deployment. Older editors cannot follow a registry redirect.
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {filmBytes, filmPath} from './film.js';
+import {clipBytes, clipPath, filmBytes, filmPath} from './film.js';
 
 const current = 'https://zeile.nheer.io';
 const previous = 'https://zeile.nheer.com';
@@ -19,9 +19,11 @@ for (const path of ['/', '/docs/', '/docs/v1.2.0/api/', '/watch/?t=160', '/galle
     assert.equal(old.headers.get('location'), current + path);
     assert.equal((await get(current + path, {method:'HEAD'})).status, 200, path);
 }
-const film = await get(current + filmPath, {headers:{Range:'bytes=0-1'}});
-assert.equal(film.status, 206);
-assert.equal(film.headers.get('content-range'), 'bytes 0-1/' + filmBytes);
-assert.equal((await film.arrayBuffer()).byteLength, 2);
+for (const [path, bytes] of [[filmPath, filmBytes], [clipPath, clipBytes]]) {
+    const video = await get(current + path, {headers:{Range:'bytes=0-1'}});
+    assert.equal(video.status, 206, path);
+    assert.equal(video.headers.get('content-range'), 'bytes 0-1/' + bytes);
+    assert.equal((await video.arrayBuffer()).byteLength, 2);
+}
 assert.equal((await get(current + '/missing-check/', {method:'HEAD'})).status, 404);
 console.log('Verified both registries, old links, pages, video seeking and 404.');

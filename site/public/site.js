@@ -422,3 +422,25 @@ function usageReport() {
   display(sample, 'Sample data');
 }
 usageReport();
+
+/** Plays the muted clip while it is on screen, until the visitor pauses it. */
+function liveClip() {
+  const clip = byId('live-clip');
+  if (!clip || typeof IntersectionObserver === 'undefined') return;
+  let leaving = false;
+  let paused = false;
+  clip.addEventListener('pause', () => {
+    if (!leaving && !clip.seeking) paused = true;
+    leaving = false;
+  });
+  clip.addEventListener('play', () => { paused = false; });
+  new IntersectionObserver(([entry]) => {
+    if (entry.isIntersecting) {
+      if (!paused && !reducedMotion()) clip.play().catch(() => {});
+    } else if (!clip.paused || !paused) {
+      leaving = !clip.paused;
+      clip.pause();
+    }
+  }, {threshold: .5}).observe(clip);
+}
+liveClip();

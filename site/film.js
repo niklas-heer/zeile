@@ -3,6 +3,9 @@
 // The asset binding can omit Content-Length even when the edge adds it later.
 export const filmPath = '/assets/film-v1/why-i-built-zeile.mp4';
 export const filmBytes = 24162217;
+export const clipPath = '/assets/v17/live.mp4';
+export const clipBytes = 0;
+const videos = new Map([[filmPath, filmBytes], [clipPath, clipBytes]]);
 
 export function byteRange(header, length) {
     const parts = /^bytes=(\d*)-(\d*)$/i.exec(header);
@@ -15,10 +18,11 @@ export function byteRange(header, length) {
 export default {
     async fetch(request, env) {
         const response = await env.ASSETS.fetch(request);
-        if (response.status !== 200 || new URL(request.url).pathname !== filmPath) return response;
+        const bytes = videos.get(new URL(request.url).pathname);
+        if (response.status !== 200 || !bytes) return response;
         const headers = new Headers(response.headers);
         headers.set('Accept-Ranges', 'bytes');
-        const size = Number(headers.get('content-length') ?? filmBytes);
+        const size = Number(headers.get('content-length') ?? bytes);
         const validator = request.headers.get('if-range');
         const range = byteRange(request.headers.get('range'), size);
         if (request.method !== 'GET' || !range || (validator && validator !== headers.get('etag'))) {

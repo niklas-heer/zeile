@@ -204,12 +204,44 @@ test('film byte ranges include the end byte and support open and suffix ranges',
     assert.equal(byteRange(null, 100), null);
 });
 
-test('film route and fallback length match the deployed asset', async () => {
-    const {filmPath, filmBytes} = await import('../film.js');
+test('video routes and fallback lengths match the deployed assets', async () => {
+    const {clipPath, clipBytes, filmPath, filmBytes} = await import('../film.js');
     const {statSync} = await import('node:fs');
-    assert.equal(statSync(new URL('../public'+filmPath, import.meta.url)).size, filmBytes);
-    assert.ok(read('wrangler.jsonc').includes(JSON.stringify(filmPath)));
-    assert.ok(read('public/watch/index.html').includes('src="'+filmPath+'"'));
+    for (const [path, bytes, page] of [[filmPath, filmBytes, 'watch/'], [clipPath, clipBytes, '']]) {
+        assert.equal(statSync(new URL('../public'+path, import.meta.url)).size, bytes);
+        assert.ok(read('wrangler.jsonc').includes(JSON.stringify(path)));
+        assert.ok(read('public/'+page+'index.html').includes('src="'+path+'"'));
+    }
+});
+
+test('the live clip plays only in view and never against the visitor', () => {
+    const dom = new JSDOM(read('public/index.html'), {runScripts:'outside-only',url:'https://zeile.test/'});
+    const w = dom.window;
+    let seen, reduced = false;
+    w.matchMedia = () => ({matches:reduced, addEventListener() {}});
+    w.IntersectionObserver = class {
+        constructor(callback) { seen = visible => callback([{isIntersecting:visible}]); }
+        observe() {}
+    };
+    const calls = [];
+    const clip = w.document.getElementById('live-clip');
+    clip.play = async () => { calls.push('play'); };
+    clip.pause = () => { calls.push('pause'); };
+    w.eval(read('public/site.js'));
+    seen(true);
+    seen(false);
+    assert.deepEqual(calls, ['play', 'pause']);
+    reduced = true;
+    seen(true);
+    assert.deepEqual(calls, ['play', 'pause']);
+    reduced = false;
+    seen(true);
+    // The visitor pauses it. Scrolling back must not start it again.
+    clip.dispatchEvent(new w.Event('pause'));
+    seen(false);
+    seen(true);
+    assert.equal(calls.filter(c => c === 'play').length, 2);
+    dom.window.close();
 });
 
 test('film worker streams a requested slice across chunks without a size header', async t => {
