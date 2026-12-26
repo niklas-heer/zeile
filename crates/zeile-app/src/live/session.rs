@@ -384,6 +384,10 @@ impl Controller {
             self.live.changes.retain(|c| c.session != id);
             self.live.sessions.list.retain(|s| s.id != id);
         }
+        if session.is_none() {
+            // A thread the person allowed may not have connected yet.
+            self.end_all_agent_live();
+        }
         self.apply_live_style();
         self.arrange_live_modules();
         self.live.changed();

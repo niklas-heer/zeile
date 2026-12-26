@@ -156,6 +156,16 @@ impl Controller {
         }
     }
 
+    /// Ends every thread's grant, also of those whose agent never reached the window.
+    pub(crate) fn end_all_agent_live(&mut self) {
+        self.agents.live.draft = None;
+        let ids: Vec<_> = self.agents.live.threads.keys().cloned().collect();
+        for id in ids {
+            self.end_agent_live(&id);
+        }
+        self.agents_changed();
+    }
+
     /// What the next turn of `id` needs to reach the window, `None` without a grant.
     pub(super) fn connect_agent(&mut self, id: &str) -> Result<Option<LiveLink>, String> {
         let Some(scope) = self.agents.live.scope(id) else {
@@ -399,6 +409,25 @@ mod tests {
         assert_eq!(c.agents.live.scope(&id), None);
         c.agent_command(Settle(id.clone()));
         assert_eq!(view(&c).scope, None, "reopening does not grant it again");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ending_every_session_also_ends_grants_not_used_yet() {
+        let (dir, mut c) = studio("live-end-all");
+        c.start_live(&dir).unwrap();
+        c.open_agent_studio();
+        c.agent_command(SetLive(Some(LiveScope::Edit)));
+        c.agent_command(ComposerEdit("Restyle the tabs".into()));
+        c.agent_command(SendPrompt);
+        let id = c.agents.active.clone();
+        c.agent_command(NewThread);
+        c.agent_command(SetLive(Some(LiveScope::Interface)));
+        c.command(zeile_ui_rune::UiCommand::Live(
+            zeile_ui_rune::LiveCmd::End { session: None },
+        ));
+        assert_eq!(c.agents.live.scope(&id), None);
+        assert_eq!(view(&c).scope, None, "the draft's too");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
