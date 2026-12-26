@@ -216,6 +216,7 @@ fn new_commands_have_names_categories_and_routes() {
     use CommandId as C;
     let host = [
         C::OpenStartPage,
+        C::ChangeZeile,
         C::ToggleFileTree,
         C::ToggleWrappedCanvas,
         C::ExportWrappedPng,

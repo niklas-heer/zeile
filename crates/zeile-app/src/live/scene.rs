@@ -58,6 +58,7 @@ impl Controller {
                 name: client.into(),
                 activity: activity.into(),
                 working: true,
+                can_stop: true,
             }];
         }
         Ok(())

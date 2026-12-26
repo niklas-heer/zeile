@@ -132,7 +132,9 @@ impl SimpleHost {
                 live.paused = false;
             }
             LiveCmd::Grant { .. } | LiveCmd::Deny { .. } => live.grant = None,
-            LiveCmd::Ask(_) | LiveCmd::Eval(_) | LiveCmd::Edit { .. } => {}
+            LiveCmd::Stop { session } => live.clients.retain(|c| c.session != *session),
+            LiveCmd::DismissNews { .. } => live.news = None,
+            LiveCmd::Ask(_) | LiveCmd::Eval(_) | LiveCmd::FindAgents | LiveCmd::Edit { .. } => {}
         }
     }
 

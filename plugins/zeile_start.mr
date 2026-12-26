@@ -24,9 +24,10 @@ pure fn shortcut(id: String, label: String, icon: String, hint: String) -> edito
 
 pure fn welcome() -> editor.UiTree {
     let workshop = shortcut("workshop", "Make Zeile yours", "sparkles", "Edit a copy of the Morrow buffer switcher and try it on sample files.")
+    let ask = shortcut("ask", "Ask for a change", "bot", "Say what should change in Zeile. A coding agent builds it while you keep working.")
     let tour = shortcut("tour", "Live Notes", "book-open", "Edit a Rust function and watch it update in a Markdown note. Both files stay in memory.")
     let open = shortcut("open", "Open File", "file", "Open a file from this workspace")
-    let first = if OPEN_FILE_FIRST { [open, workshop, tour] } else { [workshop, tour, open] }
+    let first = if OPEN_FILE_FIRST { [open, workshop, ask, tour] } else { [workshop, ask, tour, open] }
     editor.UiTree(node: editor.UiNode(id: "welcome", kind: editor.NodeKind::Header,
         text: HEADLINE,
         detail: "Show only unsaved files in the buffer switcher. Try it on four sample files, then keep your version if you like."), children: first.concat([

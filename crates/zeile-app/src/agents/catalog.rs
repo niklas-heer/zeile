@@ -11,6 +11,13 @@ pub(super) struct Catalog {
     models: BTreeMap<String, Vec<String>>,
     pub(super) query: String,
     pub(super) index: usize,
+    scan: Option<Scan>,
+}
+
+/// A search for installed agents, with the paths it looks at.
+struct Scan {
+    paths: BTreeMap<String, PathBuf>,
+    found: Receiver<Vec<ProviderStatus>>,
 }
 
 impl AgentStudio {
@@ -29,6 +36,49 @@ impl AgentStudio {
 }
 
 impl Controller {
+    /// Looks for an agent once more after there was none, away from the window.
+    pub(crate) fn find_agents(&mut self) {
+        let real = self.agents_live();
+        let a = &mut self.agents;
+        if !real || a.catalog.scan.is_some() || a.providers.iter().any(|p| p.available) {
+            return;
+        }
+        let paths = a.prefs.paths.clone();
+        let (tx, rx) = mpsc::channel();
+        a.catalog.scan = Some(Scan {
+            paths: paths.clone(),
+            found: rx,
+        });
+        let waker = self.waker.clone();
+        let _ = std::thread::Builder::new()
+            .name("zeile-agents".into())
+            .spawn(move || {
+                let found = zeile_services::discover_with_paths(&paths);
+                if tx.send(found).is_ok()
+                    && let Some(wake) = waker.lock().ok().and_then(|w| w.clone())
+                {
+                    wake();
+                }
+            });
+    }
+
+    fn poll_agent_scan(&mut self) {
+        let a = &mut self.agents;
+        let Some(scan) = &a.catalog.scan else {
+            return;
+        };
+        let found = match scan.found.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            // Paths set meanwhile were looked at when they were set.
+            found => found.ok().filter(|_| scan.paths == a.prefs.paths),
+        };
+        a.catalog.scan = None;
+        if let Some(found) = found {
+            self.replace_discovery(found);
+            self.agents_changed();
+        }
+    }
+
     pub(super) fn scan_models(&mut self, all: bool, force: bool) {
         if !self.agents_live() {
             return;
@@ -68,6 +118,7 @@ impl Controller {
     }
 
     pub(crate) fn poll_agent_models(&mut self) {
+        self.poll_agent_scan();
         let a = &mut self.agents;
         if a.catalog.pending.is_empty() {
             return;

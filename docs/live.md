@@ -12,14 +12,20 @@ A *live module* is one such addition: a small Morrow program with the same inter
 
 | Start from | Use it when | How |
 | --- | --- | --- |
-| Ask field | You want an agent to build something without leaving your file | Press `Ctrl+Alt+Space`, or `Cmd+I` on a Mac |
+| Ask field | You want an agent to build something without leaving your file | Press `Ctrl+Alt+Space`, or `Cmd+I` on a Mac, or click **Ask for a change** on the Start Page |
 | Agent Studio | You already talk to an agent there | Click **Live off** below the message field, or press `Alt+E` (`Option+Cmd+E` on a Mac) |
 | Terminal | You want to write Morrow yourself | Run `zeile live` |
 | Claude Code, Codex or another agent outside Zeile | You work with that agent in its own window | Add `zeile mcp` to it |
 
 ### Ask field
 
-Press `Ctrl+Alt+Space`, or `Cmd+I` on a Mac. Type what you want and press Enter. The agent works in the background, and a notification tells you when it is done. The field shows which agent gets your request. The first one starts a new thread with your default provider. That thread may change the window but not your text.
+Press `Ctrl+Alt+Space`, or `Cmd+I` on a Mac. Type what you want and press Enter. You can also find it in the command palette: search for “change” or “ask”. The field shows which agent gets your request. The first one starts a new thread with your default provider. That thread may change the window but not your text.
+
+An empty field has a few ideas that fit the open file. Choose one with `Down` and Enter, or click it. It goes into the field, so you can change it first. Press Enter again to send it. `Up` brings back what you asked before in this window, and `Down` returns to what you were writing.
+
+The agent works in the background. The bar at the bottom shows what it does, and **Stop** ends its work. What it changed until then stays. When it is done, a message says what is new. **Show** takes you to the new panel, and **Ask for more** opens the field again.
+
+You need Claude Code, Codex or Pi for this. If none is installed, the field says so and looks again each time you open it.
 
 To talk about something you see, press `Ctrl+Shift+I` in the field and click it. Your request then names that control. On a Mac, `Cmd+Shift+I` works too.
 

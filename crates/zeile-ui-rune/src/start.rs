@@ -4,6 +4,7 @@
 
 use rune::tok::TextStyle;
 use rune::{Color, Cursor, El, ScrollSpec, Span, col, el, row, text};
+use zeile_core::CommandId;
 
 use crate::host::{StartPage, UiCommand};
 use crate::icons;
@@ -17,6 +18,7 @@ use zeile_protocol::{NodeKind, UiDocument, UiNode};
 fn shortcut(name: &str) -> Option<(&'static str, UiCommand)> {
     Some(match name {
         "workshop" => ("start-make-yours", UiCommand::MakeZeileYours),
+        "ask" => ("start-ask", UiCommand::RunCommand(CommandId::ChangeZeile)),
         "tour" => ("start-tour", UiCommand::StartTour),
         "open" => ("start-open", UiCommand::OpenFilePicker),
         "note" => ("start-note", UiCommand::NewNote),
@@ -192,6 +194,10 @@ const WORKSHOP_FILTER_LINE: &str = "const ONLY_UNSAVED = true";
 
 /// Tooltip for the primary CTA.
 const WORKSHOP_HELP: &str = "Edit a copy of the Morrow buffer switcher and try it on sample files.";
+
+/// Tooltip for the Ask field.
+const ASK_HELP: &str =
+    "Say what should change in Zeile. A coding agent builds it while you keep working.";
 
 /// Tooltip for the Live Notes action.
 const TOUR_HELP: &str =
@@ -370,6 +376,7 @@ fn hero(t: &Theme, design: Option<(&UiNode, &[&UiNode])>, sandbox: bool) -> El {
     } else {
         for (i, (name, label, icon, help)) in [
             ("workshop", "Make Zeile yours", "sparkles", WORKSHOP_HELP),
+            ("ask", "Ask for a change", "bot", ASK_HELP),
             ("tour", "Live Notes", "book-open", TOUR_HELP),
             (
                 "open",
@@ -611,7 +618,7 @@ fn shortcut_button(
         row()
             .key(key.to_owned())
             .h(36.0)
-            .px(13.0)
+            .px(11.0)
             .gap(7.0)
             .radius(10.0)
             .center_y()
@@ -935,8 +942,9 @@ mod tests {
     use crate::state::UiState;
     use crate::theme::{Theme, ThemePalette};
 
-    const ACTION_KEYS: [&str; 5] = [
+    const ACTION_KEYS: [&str; 6] = [
         "start-make-yours",
+        "start-ask",
         "start-tour",
         "start-open",
         "start-note",

@@ -160,7 +160,7 @@ fn meets(s: &UiState, cx: &Cx<UiState>, a: &Anchor) -> Option<Meets> {
     let mut height = bar::height(s);
     let mut width = cx.layout_size(bar::BAR).map_or(a.width, |[w, _]| w);
     if s.live.ask.open {
-        height += ask::HEIGHT;
+        height += ask::height(s);
         width = width.max(ask::WIDTH.min(a.width));
     }
     let h = cx.window_size().1;

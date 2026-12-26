@@ -2024,6 +2024,7 @@ impl Controller {
     pub(crate) fn palette_rows(&self, query: &str) -> Vec<(PickerRow, CommandId)> {
         let mut entries: Vec<(CommandId, String)> = CommandId::all_palette_commands()
             .iter()
+            .filter(|c| **c != CommandId::ChangeZeile || self.live_ui().is_some())
             .map(|c| {
                 let d = c.description();
                 (c.clone(), if d.is_empty() { c.name() } else { d })
@@ -2046,7 +2047,11 @@ impl Controller {
                 let row = PickerRow {
                     label,
                     detail: name,
-                    hint: self.shortcut_for(&cmd).unwrap_or_default(),
+                    hint: match cmd {
+                        // The window's own chord, which no keymap holds.
+                        CommandId::ChangeZeile => zeile_ui_rune::LIVE_ASK_KEYS.to_owned(),
+                        _ => self.shortcut_for(&cmd).unwrap_or_default(),
+                    },
                     category: cmd.category().to_owned(),
                     matched,
                 };

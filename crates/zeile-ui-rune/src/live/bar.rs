@@ -30,6 +30,12 @@ static PLAY: Icon = Icon {
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"/></g>"#,
 };
 
+static STOP: Icon = Icon {
+    name: "zeile-live-stop",
+    view: 24.0,
+    body: r#"<rect x="5" y="5" width="14" height="14" rx="3" fill="currentColor"/>"#,
+};
+
 pub(super) fn shown(s: &UiState) -> bool {
     // Inspect mode puts its own hint in this place.
     !s.inspect.active()
@@ -99,6 +105,8 @@ struct Fit {
     chips: usize,
     /// Buttons carry their words, not only icons.
     words: bool,
+    /// The Ask button. Its shortcut still works without it.
+    ask: bool,
     status_w: f32,
 }
 
@@ -115,13 +123,18 @@ impl Fit {
         Self {
             chips,
             words,
+            ask: width >= 380.0,
             status_w,
         }
     }
 }
 
 fn bar(s: &UiState, t: &Theme, live: &LiveUi, width: f32) -> El {
-    let fit = Fit::at(width);
+    let mut fit = Fit::at(width);
+    if live.changes.is_empty() && fit.words {
+        // No chips yet, so what someone works on can stand there in more words.
+        fit.status_w += 110.0;
+    }
     let tone = if live.paused { t.warning } else { t.agent };
     let mut pill = motion::pop_in(
         row()
@@ -142,7 +155,8 @@ fn bar(s: &UiState, t: &Theme, live: &LiveUi, width: f32) -> El {
             .label("Live changes")
             .on_background_press(|_: &mut UiState| {}),
     )
-    .child(status(t, live, &fit));
+    .child(status(t, live, &fit))
+    .children(stop_button(t, live, &fit));
     if let Some(waiting) = grant::waiting(s) {
         pill = pill.child(notice(t, &waiting.client, &fit));
     } else if !live.changes.is_empty() && (fit.chips > 0 || s.live.end_until.is_none()) {
@@ -155,7 +169,7 @@ fn bar(s: &UiState, t: &Theme, live: &LiveUi, width: f32) -> El {
         .gap(2.0)
         .center_y()
         .shrink_by(0.0);
-    if fit.status_w > 160.0 {
+    if fit.ask {
         buttons = buttons.child(button(
             t,
             &fit,
@@ -230,6 +244,41 @@ fn keepable(c: &LiveChangeView) -> bool {
 /// A change to the look, which is kept in the config.
 fn is_look(c: &LiveChangeView) -> bool {
     c.module.is_empty() && c.state == LiveChangeState::Applied
+}
+
+/// Stops the agent named in the status, right beside what it does.
+fn stop_button(t: &Theme, live: &LiveUi, fit: &Fit) -> Option<El> {
+    let c = live
+        .clients
+        .first()
+        .filter(|c| c.can_stop && !live.paused)?;
+    let session = c.session.clone();
+    let name = plain(&c.name, 24);
+    Some(motion::quick(
+        pressable(row().key("live-bar-stop"), t)
+            .h(24.0)
+            .px(if fit.words { 9.0 } else { 7.0 })
+            .gap(5.0)
+            .radius(12.0)
+            .center_y()
+            .shrink_by(0.0)
+            .fill(t.raised)
+            .border(1.0, t.hairline_strong)
+            .hover_fill(t.error.alpha(0.16))
+            .label(format!("Stop {name}"))
+            .help(format!("Stop {name}. What it changed so far stays."))
+            .on_press(move |s: &mut UiState| {
+                let session = session.clone();
+                send(s, LiveCmd::Stop { session });
+            })
+            .child(icon(&STOP, 10.0).color(t.error).shrink_by(0.0))
+            .children(fit.words.then(|| {
+                text("Stop")
+                    .font(TextStyle::new(11.0, 650.0))
+                    .color(t.text)
+                    .nowrap()
+            })),
+    ))
 }
 
 fn status(t: &Theme, live: &LiveUi, fit: &Fit) -> El {
@@ -372,12 +421,12 @@ fn notice(t: &Theme, client: &str, fit: &Fit) -> El {
 /// The latest changes as chips, newest last, next to the buttons that act on it.
 fn changes(t: &Theme, live: &LiveUi, open: Option<u64>, fit: &Fit) -> El {
     let from = live.changes.len().saturating_sub(fit.chips);
-    let mut out = row()
-        .key("live-bar-changes")
-        .gap(4.0)
-        .center_y()
-        .min_w(0.0)
-        .shrink();
+    let mut out = row().key("live-bar-changes").gap(4.0).center_y();
+    if fit.chips > 0 {
+        out = out.min_w(0.0).shrink();
+    } else {
+        out = out.shrink_by(0.0);
+    }
     if from > 0 {
         let newest = live.changes.last().map_or(0, |c| c.id);
         // The narrowest bar says it like the wide one does next to its chips.

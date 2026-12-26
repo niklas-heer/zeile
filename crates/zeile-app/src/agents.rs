@@ -1868,6 +1868,9 @@ impl Controller {
         self.forgive_live(&id);
         let live = self.agents_live();
         let link = self.connect_agent(&id);
+        if ask {
+            self.live_wish(&id, &prompt);
+        }
         let binary_override = self
             .agents
             .thread(&id)
@@ -2122,6 +2125,7 @@ impl Controller {
         let terminal = completed || matches!(event, AgentStreamEvent::Failed(_));
         let mut followed: Option<AgentFileChange> = None;
         let mut approval: Option<AgentApproval> = None;
+        let mut said = None;
         let now = now_ms();
         {
             let Some(t) = self.agents.thread_mut(id) else {
@@ -2180,7 +2184,9 @@ impl Controller {
                     assistant_turn(t).text.push_str(&text);
                 }
                 AgentStreamEvent::ToolCall(call) => {
-                    upsert_tool_call(assistant_turn(t), call);
+                    let turn = assistant_turn(t);
+                    said = Some(turn.text.len());
+                    upsert_tool_call(turn, call);
                 }
                 AgentStreamEvent::FileChanged(change) => {
                     match t.touched_files.iter_mut().find(|f| f.path == change.path) {
@@ -2226,6 +2232,9 @@ impl Controller {
                     }
                 }
             }
+        }
+        if let Some(said) = said {
+            self.agents.live.worked(id, said);
         }
         if delta && self.agents.store.is_some() && !self.agents.unsaved.contains(id) {
             self.agents.unsaved.insert(id.to_owned());
@@ -2282,7 +2291,8 @@ impl Controller {
                 });
                 if (completed || (interrupted && q.interrupt)) && unchanged && !q.paused {
                     if q.ask {
-                        self.agents.live.ask(id);
+                        let mark = self.live_mark();
+                        self.agents.live.ask(id, mark);
                     }
                     self.start_turn(id.into(), q.text, q.media, q.ask);
                 } else {

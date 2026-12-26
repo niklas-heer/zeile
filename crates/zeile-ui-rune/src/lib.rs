@@ -64,9 +64,9 @@ pub use host::{
 pub use icons::{icon_exists, icon_names};
 pub use keys::{key_inputs, mac_command_as_ctrl};
 pub use live::{
-    LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView, LiveGrantPrompt,
-    LiveLayoutRequest, LiveModuleLayout, LivePulse, LivePulseTarget, LiveUi, Painter, Picture,
-    PictureLook,
+    LIVE_ASK_KEYS, LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView,
+    LiveGrantPrompt, LiveLayoutRequest, LiveModuleLayout, LiveNews, LivePulse, LivePulseTarget,
+    LiveUi, Painter, Picture, PictureLook,
 };
 pub use metrics::code_font_features;
 pub use settings::{settings_key, settings_text, visible_settings};

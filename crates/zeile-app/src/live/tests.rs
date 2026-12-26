@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use zeile_core::{KeyInput, LanguageId, LogicalKey};
+use zeile_core::{CommandId, KeyInput, LanguageId, LogicalKey};
 use zeile_protocol::live::{
     LIVE_PROTOCOL, LiveAnswer, LiveError, LiveErrorCode, LiveHealth, LiveModule, LivePlace,
     LiveRect, LiveRequest, LiveScope, LiveStatus,
@@ -14,7 +14,7 @@ use zeile_protocol::live::{
 use zeile_protocol::{Action, BarPosition, SettingValue, SidebarSide};
 use zeile_services::live::{LiveClient, LiveClientError};
 use zeile_ui_rune::{
-    EditorHost as _, LiveChangeState, LiveCmd, LiveModuleLayout, LivePulseTarget, LiveUi,
+    EditorHost as _, LiveChangeState, LiveCmd, LiveModuleLayout, LiveNews, LivePulseTarget, LiveUi,
     PictureLook, UiCommand,
 };
 
@@ -590,6 +590,52 @@ fn a_wish_that_reaches_nobody_goes_back_to_the_field() {
         w.press(LiveCmd::Ask(" ".into()));
         assert_eq!(w.ui().refused_asks, n);
     }
+}
+
+#[test]
+fn the_palette_finds_the_ask_field_by_the_words_people_look_for() {
+    let mut w = Window::open("live-palette");
+    for word in ["change", "ask", "live", "customize"] {
+        let rows = w.c.palette_rows(word);
+        let row = rows.iter().find(|(_, cmd)| *cmd == CommandId::ChangeZeile);
+        let (row, _) = row.unwrap_or_else(|| panic!("nothing for {word}"));
+        assert_eq!(row.hint, zeile_ui_rune::LIVE_ASK_KEYS);
+    }
+    w.c.command(UiCommand::RunCommand(CommandId::ChangeZeile));
+    assert!(w.c.take_live_ask_request());
+    w.c.stop_live();
+    let rows = w.c.palette_rows("change");
+    assert!(rows.iter().all(|(_, cmd)| *cmd != CommandId::ChangeZeile));
+}
+
+#[test]
+fn an_answer_waits_for_the_person_and_a_question_for_an_answer() {
+    let mut w = Window::open("live-news-age");
+    let later = |secs| Instant::now() + Duration::from_secs(secs);
+    let news = |asks| LiveNews {
+        text: "It is there.".into(),
+        asks,
+        ..LiveNews::default()
+    };
+    w.c.studio.last_input = None;
+    w.c.show_live_news("t1", 0, news(false));
+    w.c.age_news(later(600));
+    assert!(w.c.live_news().is_some(), "nobody was there to read it");
+    w.c.studio.last_input = Some(later(1));
+    w.c.age_news(later(10));
+    assert!(w.c.next_live_tick().is_some(), "it goes on its own");
+    assert!(w.c.live_news().is_some());
+    w.c.age_news(later(30));
+    assert!(w.c.live_news().is_none());
+
+    w.c.show_live_news("t1", 0, news(true));
+    w.c.studio.last_input = Some(later(1));
+    w.c.age_news(later(600));
+    assert!(w.c.live_news().is_some());
+    // The next wish is the answer.
+    w.c.agents.set_providers(crate::scenes::demo_providers());
+    w.c.live_command(LiveCmd::Ask("Yes".into()));
+    assert!(w.c.live_news().is_none());
 }
 
 #[test]

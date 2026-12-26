@@ -254,8 +254,11 @@ fn rows(s: &UiState) -> Vec<Row> {
         add(
             "Zeile",
             &[
-                ("Ctrl+Alt+Space", "Change Zeile while it runs"),
-                ("Ctrl+Alt+Esc", "Stop and hide live changes"),
+                (
+                    "Ctrl+Alt+Space",
+                    "Change Zeile live: ask an agent to customize it",
+                ),
+                ("Ctrl+Alt+Esc", "Pause: stop and hide live changes"),
             ],
         );
     }

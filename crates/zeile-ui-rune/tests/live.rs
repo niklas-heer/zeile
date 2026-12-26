@@ -8,8 +8,8 @@ use zeile_protocol::{Action, EditorLayout, NodeKind, SidebarSide, UiDocument, Ui
 use zeile_ui_rune::{
     AgentStudioView, CapabilityAsk, CapabilityPrompt, ConflictBanner, EditorHost, LaunchSpec,
     LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView, LiveGrantPrompt,
-    LiveLayoutRequest, LivePulse, LivePulseTarget, LiveUi, SidebarPanel, SimpleHost, SurfaceItem,
-    ThemePalette, UiCommand, UiState,
+    LiveLayoutRequest, LiveNews, LivePulse, LivePulseTarget, LiveUi, SidebarPanel, SimpleHost,
+    SurfaceItem, ThemePalette, UiCommand, UiState,
 };
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
@@ -156,6 +156,7 @@ fn connected(changes: u64) -> LiveUi {
             name: "Claude".into(),
             activity: "is changing timer".into(),
             working: true,
+            can_stop: false,
         }],
         changes: (1..=changes).map(change).collect(),
         ..LiveUi::default()
@@ -206,17 +207,32 @@ fn the_bar_floats_over_panes_without_moving_them() {
 
 #[test]
 fn the_bar_fits_a_narrow_window() {
-    for width in [360.0, 520.0, 720.0, 960.0, 1280.0] {
-        let mut rt = runtime_at(connected(4), (width, 700.0), |_| {});
+    for width in [360.0, 420.0, 520.0, 720.0, 900.0, 960.0, 1280.0, 1440.0] {
+        let mut live = connected(4);
+        live.clients[0].can_stop = true;
+        live.changes[3].yours = true;
+        let mut rt = runtime_at(live, (width, 700.0), |_| {});
+        let bar = el(&rt, "live-bar").rect;
+        assert!(bar[0] >= 0.0 && bar[0] + bar[2] <= width, "at {width}");
+        assert!(width < 420.0 || find(&rt, "live-bar-ask").is_some());
+        let mut free = bar[0];
         for key in [
-            "live-bar",
-            "live-bar-pause",
-            "live-bar-end",
+            "live-bar-activity",
+            "live-bar-stop",
+            "live-bar-changes",
+            "live-bar-ask",
             "live-bar-undo",
+            "live-bar-pause",
             "live-bar-keep",
+            "live-bar-end",
         ] {
-            let [x, _, w, _] = el(&rt, key).rect;
-            assert!(x >= 0.0 && x + w <= width, "{key} at {width}: {x} {w}");
+            let Some(e) = find(&rt, key) else {
+                assert_eq!(key, "live-bar-ask", "missing at {width}");
+                continue;
+            };
+            let [x, _, w, _] = e.rect;
+            assert!(x >= free && w > 20.0, "{key} at {width}: {x} {w}, {free}");
+            free = x + w;
         }
         let bar = el(&rt, "live-bar").rect;
         let end = el(&rt, "live-bar-end").rect;
@@ -1035,7 +1051,7 @@ fn the_ask_field_opens_clear_of_the_caret_and_stays_put() {
         type_text(&mut rt, "=1 + 1");
         press(&mut rt, Key::Enter);
         wait(&mut rt, 0.4);
-        assert_eq!(el(&rt, "live-ask").rect[1], ask[1]);
+        assert!((el(&rt, "live-ask").rect[1] - ask[1]).abs() < 0.1);
     }
 }
 
@@ -1443,4 +1459,259 @@ fn the_connection_prompt_says_what_a_client_takes_over() {
     });
     wait(&mut rt, 1.0);
     assert!(find(&rt, "live-grant-continues").is_some());
+}
+
+fn field(rt: &Runtime<UiState>) -> String {
+    el(rt, "live-ask-field").text.unwrap_or_default()
+}
+
+fn with_file(name: &str, text: &str) -> Runtime<UiState> {
+    let mut ws = Workspace::new();
+    let mut text = DocumentText::from(text);
+    text.set_path(Some(name.into()));
+    ws.open_document(TextDocument::new(text));
+    let mut host = SimpleHost::new(ws);
+    host.set_live(Some(LiveUi {
+        ask_to: Some("Claude".into()),
+        ..LiveUi::default()
+    }));
+    let mut rt = zeile_ui_rune::build_app(Box::new(host), LaunchSpec::default())
+        .headless_runtime(SIZE, Env::new(true, 2.0));
+    rt.frame(0.0);
+    wait(&mut rt, 0.4);
+    rt
+}
+
+fn idea(rt: &Runtime<UiState>, i: usize) -> Option<String> {
+    find(rt, &format!("live-ask-idea-{i}")).and_then(|e| e.label)
+}
+
+fn asks(rt: &Runtime<UiState>) -> Vec<LiveCmd> {
+    let mut cmds = live_commands(rt);
+    cmds.retain(|c| matches!(c, LiveCmd::Ask(_)));
+    cmds
+}
+
+#[test]
+fn an_empty_field_has_ideas_and_typing_replaces_them_in_place() {
+    let mut rt = with_file("a.rs", "// TODO: x\nfn main() {}\n");
+    open_ask(&mut rt);
+    wait(&mut rt, 0.5);
+    let first = "List the TODOs of this file in a panel";
+    assert_eq!(idea(&rt, 0).as_deref(), Some(first));
+    assert!(idea(&rt, 2).is_some() && idea(&rt, 4).is_none());
+    let before = el(&rt, "live-ask-field").rect;
+    type_text(&mut rt, "R");
+    wait(&mut rt, 0.5);
+    assert_eq!(idea(&rt, 0), None);
+    let after = el(&rt, "live-ask-field").rect;
+    assert!((before[1] - after[1]).abs() < 0.5, "{before:?} {after:?}");
+    press(&mut rt, Key::Backspace);
+    assert_eq!(idea(&rt, 0).as_deref(), Some(first), "empty again");
+}
+
+#[test]
+fn an_idea_goes_into_the_field_first_and_out_only_with_the_next_enter() {
+    let mut rt = with_file("a.rs", "fn main() {}\n");
+    open_ask(&mut rt);
+    wait(&mut rt, 0.3);
+    let second = idea(&rt, 1).unwrap();
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Down);
+    assert_eq!(focused(&rt).as_deref(), Some("live-ask-field"));
+    press(&mut rt, Key::Enter);
+    assert_eq!(field(&rt), second);
+    assert!(asks(&rt).is_empty(), "nobody was asked yet");
+    type_text(&mut rt, " now");
+    press(&mut rt, Key::Enter);
+    assert_eq!(asks(&rt), [LiveCmd::Ask(format!("{second} now"))]);
+    assert_eq!(text(&rt), "fn main() {}\n");
+}
+
+#[test]
+fn a_click_on_an_idea_leaves_the_field_ready_for_typing() {
+    let mut rt = with_file("a.rs", "fn main() {}\n");
+    open_ask(&mut rt);
+    wait(&mut rt, 0.3);
+    let first = idea(&rt, 0).unwrap();
+    click(&mut rt, "live-ask-idea-0");
+    wait(&mut rt, 0.2);
+    type_text(&mut rt, "!");
+    assert_eq!(field(&rt), format!("{first}!"));
+    assert!(asks(&rt).is_empty());
+}
+
+#[test]
+fn up_recalls_earlier_wishes_and_down_comes_back_to_the_ideas() {
+    let mut rt = with_file("a.rs", "fn main() {}\n");
+    for wish in ["One", "Two", "Two"] {
+        open_ask(&mut rt);
+        wait(&mut rt, 0.3);
+        type_text(&mut rt, wish);
+        press(&mut rt, Key::Enter);
+        wait(&mut rt, 0.2);
+    }
+    open_ask(&mut rt);
+    wait(&mut rt, 0.3);
+    type_text(&mut rt, "Thr");
+    let mut walk = |key: Key| {
+        press(&mut rt, key);
+        field(&rt)
+    };
+    assert_eq!(walk(Key::Up), "Two", "once, though sent twice");
+    assert_eq!(walk(Key::Up), "One");
+    assert_eq!(walk(Key::Up), "One");
+    assert_eq!(walk(Key::Down), "Two");
+    assert_eq!(walk(Key::Down), "Thr", "what was being written");
+    // A recalled wish that was changed is not lost to the next Up.
+    assert_eq!(walk(Key::Up), "Two");
+    type_text(&mut rt, "!");
+    press(&mut rt, Key::Up);
+    press(&mut rt, Key::Down);
+    assert_eq!(field(&rt), "Two!");
+    // From an empty field Down goes on to the ideas, and Up leaves them again.
+    for _ in 0..4 {
+        press(&mut rt, Key::Backspace);
+    }
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Up);
+    assert_eq!(field(&rt), "");
+    press(&mut rt, Key::Up);
+    assert_eq!(field(&rt), "Two");
+}
+
+#[test]
+fn without_an_agent_the_field_says_so_and_keeps_the_wish() {
+    let why = "Install Claude Code, Codex or Pi, and Zeile can ask it for changes";
+    let mut rt = runtime(LiveUi {
+        ask_refusal: Some(why.into()),
+        ..LiveUi::default()
+    });
+    open_ask(&mut rt);
+    wait(&mut rt, 0.3);
+    assert_eq!(live_commands(&rt), [LiveCmd::FindAgents], "looks once more");
+    assert!(find(&rt, "live-ask-nobody").is_some());
+    assert_eq!(idea(&rt, 0), None);
+    type_text(&mut rt, "A timer");
+    press(&mut rt, Key::Enter);
+    assert!(asks(&rt).is_empty());
+    assert_eq!(field(&rt), "A timer");
+    // Morrow needs no agent.
+    for _ in 0..7 {
+        press(&mut rt, Key::Backspace);
+    }
+    type_text(&mut rt, "=1+1");
+    assert!(find(&rt, "live-ask-nobody").is_none());
+    press(&mut rt, Key::Enter);
+    assert_eq!(
+        live_commands(&rt).last(),
+        Some(&LiveCmd::Eval("1+1".into()))
+    );
+    // One was installed meanwhile.
+    change_live(&mut rt, |l| {
+        l.ask_refusal = None;
+        l.ask_to = Some("Claude".into());
+    });
+    for _ in 0..4 {
+        press(&mut rt, Key::Backspace);
+    }
+    assert!(idea(&rt, 0).is_some());
+}
+
+#[test]
+fn stop_names_its_session_and_shows_only_for_agents_of_this_window() {
+    let mut rt = runtime(connected(1));
+    assert!(find(&rt, "live-bar-stop").is_none(), "a client of its own");
+    change_live(&mut rt, |l| l.clients[0].can_stop = true);
+    wait(&mut rt, 0.3);
+    click(&mut rt, "live-bar-stop");
+    let stop = LiveCmd::Stop {
+        session: "s1".into(),
+    };
+    assert_eq!(live_commands(&rt), [stop]);
+    press(&mut rt, Key::Text("i".into()));
+    type_text(&mut rt, "x");
+    assert_eq!(text(&rt), "xone\ntwo\nthree\n", "typing goes on");
+}
+
+fn news(text: &str) -> LiveNews {
+    LiveNews {
+        id: 3,
+        client: "Claude".into(),
+        text: text.into(),
+        modules: vec!["live_gone".into(), "live_timer".into()],
+        ..LiveNews::default()
+    }
+}
+
+#[test]
+fn an_answer_shows_the_way_to_the_panel_and_to_the_next_wish() {
+    let mut rt = runtime_at(connected(1), SIZE, |h| h.set_sidebar(vec![panel()]));
+    press(&mut rt, Key::Text("i".into()));
+    change_live(&mut rt, |l| {
+        l.news = Some(news("A timer\nis\u{202e} there."))
+    });
+    wait(&mut rt, 0.4);
+    type_text(&mut rt, "x");
+    assert_eq!(text(&rt), "xone\ntwo\nthree\n", "it takes no focus");
+    let said = el(&rt, "live-news-text");
+    assert_eq!(said.text.as_deref(), Some("A timer is there."));
+    // The panel that is gone is not offered.
+    assert_eq!(
+        el(&rt, "live-news-show").label.as_deref(),
+        Some("Show timer")
+    );
+    click(&mut rt, "live-news-show");
+    wait(&mut rt, 0.2);
+    assert_eq!(focused(&rt).as_deref(), Some("live_timer:go"));
+    assert!(find(&rt, &format!("live-pulse-{}-0", u64::MAX)).is_some());
+    click(&mut rt, "live-news-ask");
+    wait(&mut rt, 0.4);
+    assert_eq!(focused(&rt).as_deref(), Some("live-ask-field"));
+    press(&mut rt, Key::Escape);
+    click(&mut rt, "live-news-close");
+    assert_eq!(
+        live_commands(&rt).last(),
+        Some(&LiveCmd::DismissNews { id: 3 })
+    );
+    assert!(find(&rt, "live-news").is_none_or(|e| e.exiting));
+}
+
+#[test]
+fn after_a_failure_the_wish_can_be_sent_again_as_it_was() {
+    let mut rt = runtime(LiveUi::default());
+    open_ask(&mut rt);
+    wait(&mut rt, 0.3);
+    type_text(&mut rt, "A timer");
+    press(&mut rt, Key::Enter);
+    change_live(&mut rt, |l| {
+        l.news = Some(LiveNews {
+            failed: true,
+            ..news("Out of credit")
+        });
+    });
+    wait(&mut rt, 0.4);
+    assert!(
+        find(&rt, "live-news-show").is_none(),
+        "no panel is on screen"
+    );
+    click(&mut rt, "live-news-ask");
+    wait(&mut rt, 0.4);
+    assert_eq!(field(&rt), "A timer");
+}
+
+#[test]
+fn an_answer_stays_clear_of_the_field_in_a_narrow_window() {
+    let live = LiveUi {
+        news: Some(news("A timer is there.")),
+        ..connected(1)
+    };
+    let mut rt = runtime_at(live, (420.0, 760.0), |_| {});
+    open_ask(&mut rt);
+    wait(&mut rt, 0.8);
+    let (card, field) = (el(&rt, "live-news").rect, el(&rt, "live-ask").rect);
+    assert!(
+        card[1] >= 0.0 && card[1] + card[3] <= field[1],
+        "{card:?} {field:?}"
+    );
 }

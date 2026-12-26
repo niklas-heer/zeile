@@ -90,6 +90,30 @@ impl Window {
 }
 
 #[test]
+fn news_from_an_agent_leaves_out_what_the_person_changed() {
+    let mut w = Window::open("live-edit-news");
+    let link = w.c.live_link("t1", LiveScope::Interface).unwrap();
+    let mut agent = w.client();
+    w.call(&mut agent, hello("Codex", Some(link.token)))
+        .unwrap();
+    let source = tally("One", 1);
+    w.module(&mut agent, put("tally", &source, None, LivePlace::Right));
+    w.c.show_live_news("t1", 0, LiveNews::default());
+    assert_eq!(w.c.live_news().unwrap().modules, [TALLY]);
+
+    let mark = w.c.live_mark();
+    w.press(LiveCmd::Edit {
+        module: TALLY.into(),
+    });
+    let tab = w.c.ws.active_buffer_id();
+    w.retype(tab, "\"One\"", "\"Mine\"");
+    w.save(tab);
+    assert_eq!(w.shown(), "Mine");
+    w.c.show_live_news("t1", mark, LiveNews::default());
+    assert!(w.c.live_news().unwrap().modules.is_empty());
+}
+
+#[test]
 fn the_person_saves_their_own_version_and_the_agent_builds_on_it() {
     let (mut w, mut agent, tab) = Window::editing("live-edit", &tally("One", 1));
     assert_eq!(w.code(tab), tally("One", 1));

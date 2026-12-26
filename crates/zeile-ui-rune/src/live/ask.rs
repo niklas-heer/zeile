@@ -5,26 +5,47 @@
 //!
 //! Pointing at something in inspect mode puts a reference to it into the field, as a chip
 //! that goes along with the wish.
+//!
+//! An empty field has [ideas](super::ideas) under it. For the keyboard, everything the field
+//! can hold is one list: older wishes above what is being written, ideas below it. Up and
+//! Down walk through it, and focus never leaves the field.
+
+use std::cell::Cell;
 
 use rune::tok::TextStyle;
-use rune::{Cx, El, Ime, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
+use rune::{Cx, El, Ime, Key, KeyEvent, Mods, TextEdit, Tx, col, el, row, text};
 
 use zeile_protocol::live::is_live_plugin;
 
+use super::ideas::{self, Idea};
 use super::place::{self, floating};
-use super::{LiveCmd, bar, mark, plain, send};
-use crate::chrome::{keycap, keycaps};
+use super::{ASK_KEYS, LiveCmd, POINT_KEYS, bar, mark, plain, send};
+use crate::chrome::keycap;
 use crate::icons;
 use crate::motion;
 use crate::state::UiState;
 use crate::theme::Theme;
 
 pub(super) const FIELD: &str = "live-ask-field";
+/// The field and the room under it.
+pub(super) const BOX: &str = "live-ask-box";
 pub(super) const WIDTH: f32 = 560.0;
 /// Gap between the bar and the field.
 const LIFT: f32 = 10.0;
-/// Room the field takes next to the bar, with an answer of one line.
-pub(super) const HEIGHT: f32 = LIFT + 74.0;
+/// Height of the field itself, and with an answer of one line under it.
+const FIELD_H: f32 = 46.0;
+const ANSWER_H: f32 = 28.0;
+const IDEA_H: f32 = 28.0;
+/// The line that names the keys, under the ideas.
+const KEYS_H: f32 = 26.0;
+/// Room for the reason why there is nobody to ask, and for what works anyway.
+const REFUSAL_H: f32 = 88.0;
+/// Ideas would cover too much of a window that is less tall than this.
+const IDEAS_MIN_WINDOW_H: f32 = 420.0;
+/// A field narrower than this has no room for more than the wish.
+const NARROW: f32 = 420.0;
+/// Wishes Up can bring back.
+const MAX_EARLIER: usize = 50;
 /// Longest wish or expression, in characters.
 const MAX_CHARS: usize = 2000;
 /// Longest wait for focus to reach the field.
@@ -46,6 +67,16 @@ pub(super) struct Ask {
     /// Inspect mode is on to choose [`Self::about`]. The field is away until then.
     pointing: bool,
     sent: Option<Sent>,
+    /// Chosen when the field opened, so that nothing is searched while someone types.
+    ideas: Vec<Idea>,
+    /// The window is too low to show them.
+    no_room: Cell<bool>,
+    /// The idea Down and Up are on.
+    pick: Option<usize>,
+    /// What was sent or evaluated here, oldest first. It ends with the window.
+    earlier: Vec<String>,
+    /// The entry of [`Self::earlier`] in the field, and what was being written before it.
+    recalled: Option<(usize, String)>,
 }
 
 /// A wish on its way, until the host has said whether it reached an agent.
@@ -100,6 +131,75 @@ impl Reference {
 }
 
 impl Ask {
+    /// The ideas on screen: only under a field with nothing in it.
+    fn offered(&self) -> &[Idea] {
+        if self.edit.text.is_empty() && self.recalled.is_none() && !self.no_room.get() {
+            &self.ideas
+        } else {
+            &[]
+        }
+    }
+
+    /// Puts `text` into the field, to be changed before it goes anywhere.
+    fn fill(&mut self, text: &str) {
+        // In place: a new `TextEdit` would drop focus.
+        self.edit.replace_text(text);
+        self.edit.set_caret(text.len());
+        self.pick = None;
+    }
+
+    fn remember(&mut self, wish: &str) {
+        self.recalled = None;
+        self.pick = None;
+        if self.earlier.last().is_none_or(|last| last != wish) {
+            self.earlier.push(wish.to_owned());
+        }
+        if self.earlier.len() > MAX_EARLIER {
+            self.earlier.remove(0);
+        }
+    }
+
+    /// One step up: out of the ideas, then to the wish before. `false` leaves the key to
+    /// the text field.
+    fn up(&mut self) -> bool {
+        if let Some(i) = self.pick {
+            self.pick = i.checked_sub(1);
+            return true;
+        }
+        // A recalled wish that was changed is something new to come back to.
+        let kept = self
+            .recalled
+            .take_if(|(at, _)| self.earlier[*at] == self.edit.text);
+        let (at, draft) = kept.unwrap_or_else(|| (self.earlier.len(), self.edit.text.clone()));
+        let Some(older) = at.checked_sub(1) else {
+            self.recalled = (at < self.earlier.len()).then_some((at, draft));
+            return self.recalled.is_some();
+        };
+        let wish = self.earlier[older].clone();
+        self.fill(&wish);
+        self.recalled = Some((older, draft));
+        true
+    }
+
+    /// One step down: to the next newer wish, back to the draft, then into the ideas.
+    fn down(&mut self) -> bool {
+        if let Some((at, draft)) = self.recalled.take() {
+            if let Some(wish) = self.earlier.get(at + 1).cloned() {
+                self.fill(&wish);
+                self.recalled = Some((at + 1, draft));
+            } else {
+                self.fill(&draft);
+            }
+            return true;
+        }
+        let n = self.offered().len();
+        if n == 0 {
+            return false;
+        }
+        self.pick = Some(self.pick.map_or(0, |i| (i + 1).min(n - 1)));
+        true
+    }
+
     /// The caret is before the first letter, with nothing selected.
     fn at_start(&self) -> bool {
         self.edit.anchor == 0 && self.edit.focus == 0
@@ -121,6 +221,7 @@ pub(super) fn open(s: &mut UiState, tx: &mut Tx) {
         ask.return_to = tx.focused().map(str::to_owned);
         ask.open = true;
         ask.evaluated = None;
+        ask.recalled = None;
         if ask.edit.text.is_empty() {
             ask.about = None;
         }
@@ -130,6 +231,39 @@ pub(super) fn open(s: &mut UiState, tx: &mut Tx) {
     }
     ask.settling = Some(tx.clock());
     tx.focus_when_shown(FIELD, false);
+    find_ideas(s);
+    look_for_agents(s);
+}
+
+/// Opens the field with the last wish in it, or empty to go on from there.
+pub(super) fn open_again(s: &mut UiState, last: bool, tx: &mut Tx) {
+    open(s, tx);
+    let ask = &mut s.live.ask;
+    if last
+        && ask.edit.text.is_empty()
+        && let Some(wish) = ask.earlier.last().cloned()
+    {
+        ask.fill(&wish);
+    }
+}
+
+fn find_ideas(s: &mut UiState) {
+    let ask = &s.live.ask;
+    let ideas = ideas::now(s, ask.about.is_some(), &ask.earlier);
+    s.live.ask.ideas = ideas;
+    s.live.ask.pick = None;
+}
+
+/// Nobody could be asked. An agent may have been installed since.
+fn look_for_agents(s: &mut UiState) {
+    if refusal(s).is_some() {
+        send(s, LiveCmd::FindAgents);
+    }
+}
+
+fn refusal(s: &UiState) -> Option<&str> {
+    let live = s.host.live()?;
+    live.ask_refusal.as_deref()
 }
 
 /// Closes the field and puts focus back where it was.
@@ -137,6 +271,7 @@ fn close(s: &mut UiState, tx: &mut Tx) {
     let ask = &mut s.live.ask;
     ask.open = false;
     ask.settling = None;
+    ask.pick = None;
     match ask.return_to.take() {
         Some(key) => tx.focus(key, true),
         None => tx.blur(),
@@ -224,6 +359,7 @@ fn submit(s: &mut UiState, tx: &mut Tx) {
     let draft = s.live.ask.edit.text.clone();
     if let Some(expr) = expression(&draft) {
         if !expr.is_empty() {
+            s.live.ask.remember(draft.trim());
             s.live.ask.evaluated = Some(expr.to_owned());
             send(s, LiveCmd::Eval(expr.to_owned()));
         }
@@ -234,7 +370,13 @@ fn submit(s: &mut UiState, tx: &mut Tx) {
         // Pointing at something says what, not yet what to do with it.
         return;
     }
+    if refusal(s).is_some() {
+        // The field says why, and the wish stays in it.
+        look_for_agents(s);
+        return;
+    }
     if !wish.is_empty() {
+        s.live.ask.remember(wish);
         let about = s.live.ask.about.take();
         let wish = match &about {
             Some(about) => format!("{wish}\n\n{}", about.sentence()),
@@ -264,10 +406,21 @@ pub(super) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> Option<bool
         // One field: there is nowhere to go.
         Key::Tab => {}
         _ if is_point_chord(ev) => point(s, tx),
+        Key::Up if ev.mods == Mods::default() && s.live.ask.up() => {}
+        Key::Down if ev.mods == Mods::default() && s.live.ask.down() => {}
+        Key::Enter if s.live.ask.pick.is_some() => {
+            let ask = &mut s.live.ask;
+            let wish = ask.pick.and_then(|i| ask.offered().get(i)).map(|i| i.wish);
+            ask.fill(wish.unwrap_or_default());
+        }
         Key::Backspace if s.live.ask.at_start() && s.live.ask.about.is_some() => {
             s.live.ask.about = None;
+            find_ideas(s);
         }
-        _ if focused => return Some(false),
+        _ if focused => {
+            s.live.ask.pick = None;
+            return Some(false);
+        }
         Key::Text(typed) if !ev.mods.cmd && !ev.mods.logo => s.live.ask.edit.insert(typed),
         _ => {}
     }
@@ -331,8 +484,17 @@ pub(super) fn field(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
     let live = s.host.live()?;
     let a = place::anchor(s, cx);
     let window_w = cx.window_size().0;
+    let window_h = cx.window_size().1;
+    ask.no_room.set(window_h < IDEAS_MIN_WINDOW_H);
     let width = WIDTH.min(window_w - 24.0);
+    let narrow = width < NARROW;
     let expr = expression(&ask.edit.text);
+    let refusal = live.ask_refusal.as_deref().filter(|_| expr.is_none());
+    let offered = if refusal.is_some() {
+        &[]
+    } else {
+        ask.offered()
+    };
     let mut style = TextStyle::new(13.5, 450.0);
     if expr.is_some() {
         style = style.mono();
@@ -345,14 +507,15 @@ pub(super) fn field(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
             if ask.about.is_some() {
                 "What should change here?"
             } else {
-                "Change Zeile…"
+                "What should change in Zeile?"
             },
             t.dim,
         )
         .caret(t.caret, t.selection)
         .color(t.text)
         .no_focus_ring()
-        .label("Change Zeile")
+        .label("What should change in Zeile")
+        .active_descendant(ask.pick.map_or_else(String::new, idea_key))
         .on_edit(rune::edit_access(|s: &mut UiState| &mut s.live.ask.edit))
         .on_submit(submit)
         .on_focus_change(|s: &mut UiState, focused, _: &mut Tx| {
@@ -368,9 +531,9 @@ pub(super) fn field(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
         .min_w(0.0);
     let to = live.ask_to.as_ref().map(|name| plain(name, 24));
     let about = ask.about.as_ref().filter(|_| expr.is_none());
-    let hint = if expr.is_some() || width < 420.0 || (about.is_some() && ask.edit.text.is_empty()) {
+    let hint = if expr.is_some() || narrow || (about.is_some() && ask.edit.text.is_empty()) {
         None
-    } else if ask.edit.text.is_empty() {
+    } else if ask.edit.text.is_empty() && offered.is_empty() && refusal.is_none() {
         Some("= evaluates Morrow".to_owned())
     } else {
         to.filter(|n| !n.is_empty()).map(|n| format!("to {n}"))
@@ -378,6 +541,7 @@ pub(super) fn field(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
     let line = row()
         .w_full()
         .h(26.0)
+        .px(6.0)
         .gap(9.0)
         .center_y()
         .child(
@@ -388,7 +552,7 @@ pub(super) fn field(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
                 .fill(t.agent)
                 .child(mark::bolt(11.0, t.on_agent)),
         )
-        .children(about.map(|about| chip(t, about, if width < 420.0 { 120.0 } else { 200.0 })))
+        .children(about.map(|about| chip(t, about, if narrow { 120.0 } else { 200.0 })))
         .child(input)
         .children(hint.map(|h| {
             text(h)
@@ -400,11 +564,11 @@ pub(super) fn field(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
         }))
         .children(
             // A narrow field needs the room for the wish. The keys still point.
-            (expr.is_none() && !(about.is_some() && width < 420.0)).then(|| point_button(t)),
+            (expr.is_none() && !(about.is_some() && narrow)).then(|| point_button(t)),
         )
         .child(keycap(
             t,
-            if ask.edit.text.trim().is_empty() {
+            if ask.pick.is_none() && (ask.edit.text.trim().is_empty() || refusal.is_some()) {
                 "esc"
             } else {
                 "enter"
@@ -413,7 +577,7 @@ pub(super) fn field(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
     let card = col()
         .key("live-ask")
         .w(width)
-        .px(12.0)
+        .px(6.0)
         .py(9.0)
         .gap(7.0)
         .radius(14.0)
@@ -424,7 +588,15 @@ pub(super) fn field(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
         .shadow(1.0, 3.0, t.shadow)
         .on_background_press(|_: &mut UiState| {})
         .child(line)
-        .children(expr.map(|e| answer(s, t, e)));
+        .children(expr.map(|e| answer(s, t, e)))
+        .children(refusal.map(|why| nobody(t, why)))
+        .children((!offered.is_empty()).then(|| ideas_list(t, ask, offered)));
+    // What stands under the field comes and goes, and the field must not move for it.
+    let card = col()
+        .key(BOX)
+        .w(width)
+        .h(height(s) - LIFT)
+        .child(motion::morph_in(card));
     let bar_h = bar::height(s);
     let lift = if bar_h > 0.0 { bar_h + LIFT } else { 0.0 };
     Some(floating(
@@ -433,8 +605,128 @@ pub(super) fn field(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
         s.live.place.now(),
         lift,
         window_w,
-        motion::morph_in(card),
+        card,
     ))
+}
+
+/// Room the field takes next to the bar, with everything that can stand under it.
+pub(super) fn height(s: &UiState) -> f32 {
+    let ask = &s.live.ask;
+    let under = if refusal(s).is_some() {
+        REFUSAL_H
+    } else if ask.ideas.is_empty() || ask.no_room.get() {
+        ANSWER_H
+    } else {
+        ask.ideas.len() as f32 * IDEA_H + KEYS_H + 12.0
+    };
+    LIFT + FIELD_H + under
+}
+
+fn idea_key(i: usize) -> String {
+    format!("live-ask-idea-{i}")
+}
+
+fn ideas_list(t: &Theme, ask: &Ask, offered: &[Idea]) -> El {
+    let mut list = col()
+        .key("live-ask-ideas")
+        .w_full()
+        .role("listbox")
+        .label("Ideas");
+    for (i, idea) in offered.iter().enumerate() {
+        let on = ask.pick == Some(i);
+        let wish = idea.wish;
+        list = list.child(
+            row()
+                .key(idea_key(i))
+                .w_full()
+                .h(IDEA_H)
+                .px(9.0)
+                .gap(12.0)
+                .radius(8.0)
+                .center_y()
+                .shrink_by(0.0)
+                .fill(if on {
+                    t.agent.alpha(0.18)
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .hover_fill(t.agent.alpha(if on { 0.18 } else { 0.1 }))
+                .role("option")
+                .checked(on)
+                .position_in_set(i + 1, offered.len())
+                .label(wish)
+                .preserve_focus_on_press(true)
+                .on_press(move |s: &mut UiState| s.live.ask.fill(wish))
+                .child(icons::glyph(
+                    idea.icon,
+                    14.0,
+                    if on { t.agent } else { t.muted },
+                ))
+                .child(
+                    text(wish)
+                        .font(TextStyle::new(12.5, 500.0))
+                        .color(t.text)
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        );
+    }
+    let mut keys = vec!["↓ picks an idea"];
+    if !ask.earlier.is_empty() {
+        keys.push("↑ brings back a wish");
+    }
+    keys.push("= evaluates Morrow");
+    list.child(
+        text(keys.join("   ·   "))
+            .key("live-ask-keys")
+            .font(TextStyle::new(11.0, 450.0))
+            .color(t.dim)
+            .h(KEYS_H - 6.0)
+            .mt(6.0)
+            .pl(35.0)
+            .truncate(),
+    )
+}
+
+/// Why there is nobody to ask, and what works without an agent.
+fn nobody(t: &Theme, why: &str) -> El {
+    let say = |s: String, color| {
+        text(s)
+            .font(TextStyle::new(12.0, 500.0))
+            .color(color)
+            .min_w(0.0)
+            .wrap()
+    };
+    let instead = |code: &str, does: &str| {
+        row()
+            .gap(8.0)
+            .items_start()
+            .child(
+                text(code.to_owned())
+                    .font(TextStyle::new(11.5, 600.0).mono())
+                    .color(t.text)
+                    .w(72.0)
+                    .shrink_by(0.0)
+                    .nowrap(),
+            )
+            .child(say(does.to_owned(), t.muted))
+    };
+    let why = plain(why, 240);
+    let why = why.strip_suffix('.').unwrap_or(&why);
+    col()
+        .key("live-ask-nobody")
+        .w_full()
+        .pl(35.0)
+        .pr(9.0)
+        .pb(4.0)
+        .gap(5.0)
+        .live_region(rune::LiveRegion::Polite)
+        .child(say(format!("{why}."), t.text).mb(2.0))
+        .child(instead("=", "evaluates a line of Morrow right here"))
+        .child(instead(
+            "zeile live",
+            "in a terminal sends code you write yourself",
+        ))
 }
 
 /// What the wish is about, with a way to take it out again.
@@ -474,7 +766,10 @@ fn chip(t: &Theme, about: &Reference, max_w: f32) -> El {
                 .label(format!("Remove {label}"))
                 .help("Remove")
                 .help_keys(["Backspace"])
-                .on_press(|s: &mut UiState| s.live.ask.about = None)
+                .on_press(|s: &mut UiState| {
+                    s.live.ask.about = None;
+                    find_ideas(s);
+                })
                 .child(icons::glyph("x", 10.0, t.muted)),
         )
 }
@@ -489,7 +784,7 @@ fn point_button(t: &Theme) -> El {
             .hover_fill(t.raised)
             .label("Point at something")
             .help("Point at what should change")
-            .help_keys(["Ctrl", "Shift", "I"])
+            .help_keys(POINT_KEYS)
             .on_press(point)
             .child(icons::glyph("zoom-in", 14.0, t.muted)),
     )
@@ -523,7 +818,7 @@ pub(super) fn pointing_hint(s: &UiState, t: &Theme) -> Option<El> {
     let pill = if pointing {
         pill.child(say("Your click goes into the Ask field"))
     } else {
-        pill.child(keycaps(t, &super::ASK_KEYS.join(" "), "inspect-ask-keys"))
+        pill.children(ASK_KEYS.iter().map(|k| keycap(t, k)))
             .child(say("asks for a change to it"))
     };
     Some(
@@ -555,7 +850,8 @@ fn answer(s: &UiState, t: &Theme, expr: &str) -> El {
     row()
         .key("live-ask-answer")
         .w_full()
-        .pl(29.0)
+        .pl(35.0)
+        .pr(6.0)
         .gap(7.0)
         .items_start()
         .child(
