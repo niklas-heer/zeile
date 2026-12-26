@@ -162,7 +162,7 @@ Open [Agent Studio](docs/agent-studio.md) with `Space A` and choose **Providers*
 
 Press `Alt+L` to see the model list. Choose **Details** to see suggested tasks, local speed and any pricing the provider reports. Use `Alt+R` to change reasoning where supported. Choose **+ Compare** on two models to try the same task with both. Each run can incur charges.
 
-Press `Shift+F1` for the searchable shortcut guide, or hold Alt (Option on Mac) for a quick look.
+Press `Shift+F1` for the searchable shortcut guide, or hold Alt (Option on Mac) for a quick look. On a Mac, use `Option+Cmd` with a key where Option alone types a character.
 
 Choose **Find models** to see what your providers offer. Set a default for new threads or switch models for the next turn. Type a follow-up while the agent works and press Enter to queue it. If the run fails, Zeile keeps your message for review.
 

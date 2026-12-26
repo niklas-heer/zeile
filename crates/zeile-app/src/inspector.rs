@@ -964,6 +964,8 @@ impl Controller {
 
     /// Inspector shortcuts while it is shown: `Alt-1`..`Alt-6` anywhere, and `1`..`6` in
     /// Normal mode when the keymap leaves the digit unbound.
+    ///
+    /// A Mac types characters with Option, so there `⌥⌘` always works.
     pub(crate) fn inspector_key(&mut self, key: KeyInput) -> bool {
         if !self.inspector_open() || key.ctrl || key.super_key {
             return false;
@@ -993,6 +995,14 @@ impl Controller {
         self.refresh_inspector();
         self.bump();
         true
+    }
+
+    /// `Alt-1`..`Alt-6` while the inspector is shown.
+    pub(crate) fn inspector_shortcut(&self, key: KeyInput) -> bool {
+        self.inspector_open()
+            && key.alt
+            && !(key.ctrl || key.super_key)
+            && matches!(key.key, LogicalKey::Char('1'..='6'))
     }
 
     fn inspector_document(&self) -> UiDocument {
