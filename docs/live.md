@@ -21,7 +21,9 @@ A *live module* is one such addition: a small Morrow program with the same inter
 
 Press `Ctrl+Alt+Space`, type what you want and press Enter. The agent works in the background, and a notification tells you when it is done. The field shows which agent gets your request. The first one starts a new thread with your default provider. That thread may change the window but not your text.
 
-To talk about something you see, press `Ctrl+Shift+I` in the field and click it. Your request then names that control.
+To talk about something you see, press `Ctrl+Shift+I` in the field and click it. Your request then names that control. On a Mac, `Cmd+Shift+I` works too.
+
+`Alt` is the Option key on a Mac. macOS itself may use `Ctrl+Option+Space` to choose the next input source. If the field does not open, type `:live` and press Enter, or turn that shortcut off in **System Settings › Keyboard › Keyboard Shortcuts › Input Sources**.
 
 Start with `=` to evaluate Morrow instead. `= 65 / 7 - 2` shows `7 : Int`.
 
@@ -163,7 +165,7 @@ The exit status is 0 when it worked, 1 when Zeile refused the change or it faile
 
 ## Undo, pause, keep or end
 
-While a client is connected or a live module runs, a bar at the bottom of the window shows the last changes. Press `F6` until you reach it with the keyboard.
+While a client is connected or a live module runs, a bar at the bottom of the window shows the last changes. Press `F6` until you reach it with the keyboard. On most Mac keyboards that is `Fn+F6`.
 
 | Action | What it does | Command line |
 | --- | --- | --- |
