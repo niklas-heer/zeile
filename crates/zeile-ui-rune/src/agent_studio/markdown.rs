@@ -415,6 +415,8 @@ pub(super) struct Stream {
     /// The unfinished rest of the message.
     tail: Option<Group>,
     references: bool,
+    /// The blocks of every group and the tail, kept only with [`Self::references`].
+    partition: Vec<Vec<Block>>,
 }
 
 fn hash(value: &impl Hash) -> u64 {
@@ -436,9 +438,10 @@ impl Stream {
         let tail = self.settle(limit);
         self.tail = Some(tail);
         if self.references {
-            let blocks = self.partition();
-            for (group, blocks) in self.groups.iter_mut().chain(&mut self.tail).zip(blocks) {
-                group.version = hash(&blocks);
+            self.partition = self.partition();
+            let groups = self.groups.iter_mut().chain(&mut self.tail);
+            for (group, blocks) in groups.zip(&self.partition) {
+                group.version = hash(blocks);
                 group.empty = blocks.is_empty();
             }
         }
@@ -558,12 +561,14 @@ impl Stream {
             id.clone(),
             (group.version, group.code, complete, colors),
             || {
-                let blocks = if self.references {
-                    self.partition().swap_remove(n)
+                let parsed;
+                let blocks = if let Some(blocks) = self.partition.get(n) {
+                    blocks
                 } else {
-                    parse(&self.source[group.range.clone()], group.code)
+                    parsed = parse(&self.source[group.range.clone()], group.code);
+                    &parsed
                 };
-                draw(column(id), t, &blocks, key, complete)
+                draw(column(id), t, blocks, key, complete)
             },
         )
     }
