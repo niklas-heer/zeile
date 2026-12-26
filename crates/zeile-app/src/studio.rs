@@ -1995,6 +1995,7 @@ impl Controller {
 
     fn stats_recorded(&mut self) {
         self.studio.stats_rev = self.studio.stats_rev.wrapping_add(1);
+        self.part_changed(Part::Stats);
     }
 
     /// A text buffer reached a new revision (`lines` now) or was saved.
@@ -2054,6 +2055,7 @@ impl Controller {
             store.record_heartbeat(&project, &lang, secs, &theme, &keymap);
         }
         self.stats_recorded();
+        self.refresh_open_plugins();
     }
 
     /// One plugin export run (or a workbench action) for the plugin-runs count.

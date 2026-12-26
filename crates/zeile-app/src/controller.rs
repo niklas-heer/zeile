@@ -4150,12 +4150,13 @@ mod plugin_refresh_tests {
         b.change("a theme", &["appearance"], s, |b| {
             assert!(b.c.set_theme("tokyo-night"));
         });
-        // The usage database has its own clock: other activity makes plugins look at it.
         b.change("usage statistics", &["stats_json"], s, |b| {
             let now = i64::try_from(crate::studio::now_ms()).unwrap();
             crate::scenes::seed_stats(b.c.studio.stats.as_ref().unwrap(), now);
             b.c.studio.invalidate_stats();
-            b.c.goto(2, 0);
+            // Some time of use, and nothing else.
+            b.c.studio.last_input = Some(Instant::now());
+            b.c.poll_studio(1000.0);
         });
         b.change("a split", &["workspace_json"], s, |b| {
             b.c.run_command(CommandId::SplitVertical);
