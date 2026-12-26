@@ -141,7 +141,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         // edge the toolbar is the outer bar.
         let bars = ChromeBars::of(&chrome, ws.command_line().is_some());
         if bars.toolbar == Some(BarPosition::Top) {
-            root = root.child(command_strip(s, &t, &chrome));
+            root = root.child(command_strip(s, &t, &chrome, cx.window_size().0));
         }
         if bars.status == Some(BarPosition::Top) {
             root = root.child(status_line(s, &t, &chrome));
@@ -237,7 +237,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             root = root.child(status_line(s, &t, &chrome));
         }
         if bars.toolbar == Some(BarPosition::Bottom) {
-            root = root.child(command_strip(s, &t, &chrome));
+            root = root.child(command_strip(s, &t, &chrome, cx.window_size().0));
         }
     }
     let hud = s
