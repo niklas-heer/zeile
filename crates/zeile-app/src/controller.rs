@@ -2315,7 +2315,13 @@ impl Controller {
                     self.plugin_key(&plugin, "Enter", line);
                 }
             }
-            CommandId::Quit => self.save_session(),
+            CommandId::Quit => {
+                if self.unkept_code().is_empty() || !self.ws.take_back_quit() {
+                    self.save_session();
+                } else {
+                    self.on_close_request();
+                }
+            }
             CommandId::ToggleZenMode => self.toggle_zen(),
             CommandId::ToggleMinimalMode => self.toggle_minimal(),
             CommandId::ToggleCompactChrome => self.toggle_compact(),
@@ -3321,13 +3327,13 @@ impl EditorHost for Controller {
         if self.force_quit {
             return true;
         }
-        let dirty = self.dirty_buffers();
-        if dirty == 0 {
+        let (dirty, live) = (self.dirty_buffers(), self.unkept_code());
+        if dirty == 0 && live.is_empty() {
             return true;
         }
         self.close_overlay();
         self.ws.keymap_mut().reset_pending();
-        self.quit_confirm = Some(QuitConfirm { dirty });
+        self.quit_confirm = Some(QuitConfirm { dirty, live });
         self.bump();
         false
     }

@@ -18,8 +18,9 @@ use crate::agent_studio::{AgentStudioCmd, AgentStudioView};
 use crate::host::{
     CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, GitCommitComposer,
     GitCreateReviewComposer, GitPromptKind, GitPromptState, GitSectionKind,
-    GitSubmitReviewComposer, GitWorkbenchCmd, GitWorkbenchTab, GitWorkbenchView, SettingsCmd,
-    SettingsView, SidebarPanel, StartPage, SurfaceItem, UiCommand, UiOverlay, UiWaker, ViewPrefs,
+    GitSubmitReviewComposer, GitWorkbenchCmd, GitWorkbenchTab, GitWorkbenchView, QuitConfirm,
+    SettingsCmd, SettingsView, SidebarPanel, StartPage, SurfaceItem, UiCommand, UiOverlay, UiWaker,
+    ViewPrefs,
 };
 use crate::live::{LiveCmd, LiveModuleLayout, LiveUi};
 use crate::terminal::{AgentFollowBanner, TerminalDrawer};
@@ -38,6 +39,7 @@ pub struct SimpleHost {
     overlay: Option<UiOverlay>,
     capability: Option<CapabilityPrompt>,
     conflict: Option<ConflictBanner>,
+    quit_confirm: Option<QuitConfirm>,
     commands: Vec<UiCommand>,
     waker: Option<UiWaker>,
     version: u64,
@@ -244,6 +246,10 @@ impl SimpleHost {
     pub fn set_active_symbol(&mut self, symbol: impl Into<String>) {
         self.active_symbol = symbol.into();
         self.version += 1;
+    }
+
+    pub fn set_quit_confirm(&mut self, asked: Option<QuitConfirm>) {
+        self.quit_confirm = asked;
     }
 
     pub fn set_conflict(&mut self, conflict: Option<ConflictBanner>) {
@@ -826,6 +832,10 @@ impl EditorHost for SimpleHost {
         self.settings.as_ref()
     }
 
+    fn quit_confirm(&self) -> Option<&QuitConfirm> {
+        self.quit_confirm.as_ref()
+    }
+
     fn conflict(&self) -> Option<&ConflictBanner> {
         self.conflict.as_ref()
     }
@@ -930,6 +940,7 @@ impl EditorHost for SimpleHost {
             | UiCommand::EnvironmentImportSave
             | UiCommand::EnvironmentImportOpenRaw => self.overlay = None,
             UiCommand::CapabilityDecision { .. } => self.capability = None,
+            UiCommand::QuitDecision { .. } => self.quit_confirm = None,
             UiCommand::ConflictDecision { .. } => self.conflict = None,
             UiCommand::ToggleTerminal => {
                 let t = self.terminal.get_or_insert_with(TerminalDrawer::default);

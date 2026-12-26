@@ -3,7 +3,7 @@
 //! `cargo run -p zeile-ui-rune --example live_ui -- SCENE [light] [RUNE FLAGS...]`, for
 //! example `... -- card light --snap card.png --size 1280x800 --scale 2 --settle`. Scenes:
 //! `bar`, `idle`, `card`, `paused`, `ask`, `eval`, `grant`, `waiting`, `approve`, `keep`,
-//! `pulse`, `follow`, `edit`, `conflict`, `first`, `nobody`, `working`, `news`,
+//! `pulse`, `follow`, `edit`, `conflict`, `quit`, `first`, `nobody`, `working`, `news`,
 //! `question`, `failed`.
 
 use std::path::PathBuf;
@@ -15,7 +15,8 @@ use zeile_protocol::{Action, Face, NodeKind, UiDocument, UiNode, UiToast};
 use zeile_ui_rune::{
     AgentFollowBanner, CapabilityAsk, CapabilityPrompt, ConflictBanner, LaunchSpec,
     LiveChangeState, LiveChangeView, LiveClientView, LiveEvalView, LiveGrantPrompt, LiveNews,
-    LivePulse, LivePulseTarget, LiveUi, SidebarPanel, SimpleHost, SurfaceItem, ThemePalette,
+    LivePulse, LivePulseTarget, LiveUi, QuitConfirm, SidebarPanel, SimpleHost, SurfaceItem,
+    ThemePalette,
 };
 
 const SOURCE: &str = r#"//! Session bookkeeping for the focus timer.
@@ -268,7 +269,7 @@ fn stage(host: &mut SimpleHost, scene: &str) {
                 },
             });
         }
-        "edit" | "conflict" => {
+        "edit" | "conflict" | "quit" => {
             let mine = change(5, "timer", "You edited the code");
             live.changes.push(LiveChangeView {
                 client: "You".to_owned(),
@@ -279,6 +280,12 @@ fn stage(host: &mut SimpleHost, scene: &str) {
                 host.set_conflict(Some(ConflictBanner {
                     path: "timer".to_owned(),
                     live: Some("Claude".to_owned()),
+                }));
+            }
+            if scene == "quit" {
+                host.set_quit_confirm(Some(QuitConfirm {
+                    dirty: 0,
+                    live: vec!["timer".to_owned()],
                 }));
             }
         }

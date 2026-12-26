@@ -138,6 +138,18 @@ impl Controller {
         plugin.is_some_and(LoadedPlugin::person_wrote_head)
     }
 
+    /// Modules whose code only the person has written and only this window has, as people
+    /// call them. A tab that is open says itself that its text still waits.
+    pub(crate) fn unkept_code(&self) -> Vec<String> {
+        let edited = |name: &str| self.live.tabs.values().any(|tab| tab.module == name);
+        let modules = self.plugins.live_modules().into_iter();
+        modules
+            .filter_map(|module| self.plugins.plugin(&module.name))
+            .filter(|p| p.person_wrote_running() || (p.person_wrote_head() && !edited(&p.name)))
+            .map(|p| spoken(&p.name))
+            .collect()
+    }
+
     /// The tab `edit` was sent from, unless it closed or became something else.
     fn sent_from(&self, edit: &Edit) -> Option<&Tab> {
         let attached = self.text_doc(edit.tab)?.host_saves();

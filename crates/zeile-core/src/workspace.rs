@@ -1172,6 +1172,8 @@ pub struct Workspace {
     pub(crate) viewport_lines: usize,
     pub(crate) indent_unit: String,
     pub(crate) quit_requested: bool,
+    /// The person said to quit whatever is lost.
+    pub(crate) quit_forced: bool,
     /// Buffers from most to least recently shown in the active pane.
     pub(crate) mru: Vec<BufferId>,
     /// The pane shown alone while the others are hidden, if any.
@@ -1214,6 +1216,7 @@ impl Workspace {
             viewport_lines: 40,
             indent_unit: "    ".to_owned(),
             quit_requested: false,
+            quit_forced: false,
             mru: vec![buffer_id],
             maximized_pane: None,
             next_buffer_id: 2,
@@ -1734,6 +1737,14 @@ impl Workspace {
         self.quit_requested
     }
 
+    /// Takes a quit back, because the host has something to ask first. One that was forced
+    /// stands. Returns whether it was taken back.
+    pub fn take_back_quit(&mut self) -> bool {
+        let back = self.quit_requested && !self.quit_forced;
+        self.quit_requested &= self.quit_forced;
+        back
+    }
+
     /// Splits `target` along `axis` without moving focus, giving `target` a
     /// `ratio` share (see [`SplitTree::split_with_ratio`]). The new pane shows
     /// the same buffer with a copy of `target`'s view. Returns the new pane,
@@ -2011,6 +2022,7 @@ mod tests {
             assert_eq!((request.command, request.buffer_id), (command, id));
         }
         assert!(ws.is_buffer_modified(id), "only the host says it is saved");
+        assert!(!ws.take_back_quit(), "there is none");
         let Some(BufferKind::Text(doc)) = ws.buffer_mut(id) else {
             panic!("a text buffer");
         };
@@ -2027,6 +2039,11 @@ mod tests {
         let doc = ws.active_document().unwrap();
         assert!(!doc.host_saves(), "it is an ordinary file now");
         assert_eq!(doc.path(), Some(path.as_path()));
+        ws.execute_command_line("q");
+        assert!(ws.quit_requested() && ws.take_back_quit());
+        assert!(!ws.quit_requested());
+        ws.execute_command_line("q!");
+        assert!(!ws.take_back_quit() && ws.quit_requested());
 
         // The host wrote `kept`, and somebody else may have written since.
         for (disk, edit, state) in [

@@ -4728,6 +4728,7 @@ impl Workspace {
             return self.fail("unsaved changes; use :q! to discard them");
         }
         self.quit_requested = true;
+        self.quit_forced = force;
         self.host(CommandId::Quit)
     }
 

@@ -1572,13 +1572,13 @@ fn modal_button(t: &Theme, key: &str, label: &str, tone: Option<Color>, cmd: UiC
 }
 
 /// Confirmation after a vetoed window close while buffers have unsaved changes.
-pub(crate) fn quit_modal(t: &Theme, q: &QuitConfirm) -> El {
-    let card = panel_card(t, "quit-card", 520.0)
+pub(crate) fn quit_modal(t: &Theme, q: &QuitConfirm, window: (f32, f32)) -> El {
+    let card = panel_card(t, "quit-card", 520.0_f32.min(window.0 - 24.0))
         .padding(18.0)
         .gap(10.0)
         .border(1.0, t.warning.alpha(0.7))
         .child(
-            text("Quit with unsaved changes?")
+            text(q.title())
                 .font(TextStyle::new(16.0, 700.0))
                 .color(t.text),
         )

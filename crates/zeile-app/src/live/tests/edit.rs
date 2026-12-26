@@ -755,6 +755,52 @@ fn a_question_about_a_live_tab_goes_when_it_becomes_a_file() {
 }
 
 #[test]
+fn quitting_asks_for_code_that_only_this_window_has() {
+    let (mut w, mut agent, tab) = Window::editing("live-edit-quit", &tally("One", 1));
+    assert!(w.c.on_close_request(), "the agent wrote it");
+    w.retype(tab, "\"One\"", "\"Mine\"");
+    w.save(tab);
+    let asked = |w: &mut Window| {
+        let asked = w.c.quit_confirm().cloned();
+        w.key(KeyInput::new(LogicalKey::Escape));
+        assert!(!w.c.quit_requested());
+        asked.is_some_and(|q| q.dirty == 0 && q.live == ["tally"] && q.message().contains("Keep"))
+    };
+    assert!(!w.c.on_close_request() && asked(&mut w));
+    for line in [":q", ":qa"] {
+        w.line(line);
+        assert!(asked(&mut w), "{line}");
+    }
+    // The code outlives its tab, and so does the question.
+    w.c.close_buffer(tab);
+    assert!(w.c.text_doc(tab).is_none());
+    assert!(!w.c.on_close_request() && asked(&mut w));
+
+    // What the agent made of it since is not the person's any more.
+    let theirs = w.source(&mut agent).replace("\"Mine\"", "\"Theirs\"");
+    w.module(&mut agent, change("tally", &theirs, 2));
+    assert!(w.c.on_close_request());
+    w.press(LiveCmd::Undo { to: None });
+    assert!(!w.c.on_close_request() && asked(&mut w));
+
+    // Kept, it is safe.
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("tally");
+    assert!(w.c.on_close_request());
+    w.line(":q");
+    assert!(w.c.quit_requested());
+}
+
+#[test]
+fn a_forced_quit_asks_nothing() {
+    let (mut w, _agent, tab) = Window::editing("live-edit-force", &tally("One", 1));
+    w.retype(tab, "\"One\"", "\"Mine\"");
+    w.save(tab);
+    w.line(":q!");
+    assert!(w.c.quit_requested() && w.c.quit_confirm().is_none());
+}
+
+#[test]
 fn code_that_is_too_long_is_not_sent() {
     let (mut w, _agent, tab) = Window::editing("live-edit-size", &tally("One", 1));
     let end = w.code(tab);

@@ -273,7 +273,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     if let Some(p) = s.host.capability_prompt() {
         root = root.child(capability_modal(&t, p, cx.window_size()));
     } else if let Some(q) = s.host.quit_confirm() {
-        root = root.child(quit_modal(&t, q));
+        root = root.child(quit_modal(&t, q, cx.window_size()));
     } else if let Some(prompt) = crate::live::prompt(s, &t, cx.window_size()) {
         root = root.child(prompt);
     }

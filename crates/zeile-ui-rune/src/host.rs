@@ -1145,21 +1145,43 @@ pub struct CapabilityAsk {
     pub ready: bool,
 }
 
-/// Unsaved buffers block closing the window until the user decides.
+/// Unsaved buffers and live code nobody kept block closing the window until the user decides.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QuitConfirm {
     /// Number of text buffers with unsaved changes.
     pub dirty: usize,
+    /// Live modules whose code the person wrote, which ends with the window.
+    pub live: Vec<String>,
 }
 
 impl QuitConfirm {
+    #[must_use]
+    pub const fn title(&self) -> &'static str {
+        if self.dirty == 0 {
+            "Quit without keeping your code?"
+        } else {
+            "Quit with unsaved changes?"
+        }
+    }
+
     /// The banner text.
     #[must_use]
     pub fn message(&self) -> String {
-        format!(
-            "Unsaved changes in {} buffer(s). Press [q] to discard & quit, [Esc] to cancel, or save with :w",
-            self.dirty
-        )
+        let unsaved = format!("Unsaved changes in {} buffer(s).", self.dirty);
+        if self.live.is_empty() {
+            return format!(
+                "{unsaved} Press [q] to discard & quit, [Esc] to cancel, or save with :w"
+            );
+        }
+        let live = format!(
+            "Your code for {} is gone when Zeile closes. To have it next time, cancel and choose Keep in the bar at the bottom, or type :live keep.",
+            self.live.join(", ")
+        );
+        if self.dirty == 0 {
+            live
+        } else {
+            format!("{unsaved} Save them with :w. {live}")
+        }
     }
 }
 

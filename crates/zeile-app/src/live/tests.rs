@@ -846,7 +846,10 @@ fn a_live_status_line_stands_in_and_gives_way() {
         Some("live_first")
     );
     // A trusted prompt always has the built-in status line.
-    w.c.quit_confirm = Some(zeile_ui_rune::QuitConfirm { dirty: 1 });
+    w.c.quit_confirm = Some(zeile_ui_rune::QuitConfirm {
+        dirty: 1,
+        live: Vec::new(),
+    });
     assert_eq!(w.c.chrome().status_replacement, None);
     w.c.quit_confirm = None;
     w.press(LiveCmd::End { session: None });
@@ -1484,7 +1487,10 @@ fn floating_panels_never_lie_over_a_question() {
     let id = w.ui().grant.clone().unwrap().id;
     w.press(LiveCmd::Deny { id });
     assert!(w.docked("live_tally"));
-    w.c.quit_confirm = Some(zeile_ui_rune::QuitConfirm { dirty: 1 });
+    w.c.quit_confirm = Some(zeile_ui_rune::QuitConfirm {
+        dirty: 1,
+        live: Vec::new(),
+    });
     assert!(!w.docked("live_tally"));
 }
 
