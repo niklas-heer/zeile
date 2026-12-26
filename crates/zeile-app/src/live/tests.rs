@@ -1351,18 +1351,19 @@ fn a_permission_is_asked_once_and_never_answered_by_typing() {
     assert!(aimed(&w));
     w.key(KeyInput::char('j'));
     assert!(!aimed(&w));
-    for typed in [KeyInput::char(' '), KeyInput::new(LogicalKey::Enter)] {
-        w.rest();
-        w.key(KeyInput::new(LogicalKey::Tab));
-        if typed == KeyInput::char(' ') {
-            w.rest();
-        }
-        w.key(typed);
-        assert!(!aimed(&w), "{typed:?}");
-    }
     w.rest();
     w.key(KeyInput::new(LogicalKey::Tab));
-    assert!(aimed(&w));
+    w.rest();
+    w.key(KeyInput::char(' '));
+    assert!(!aimed(&w));
+    // An early Enter answers nothing and keeps the choice, and the wait starts anew.
+    w.rest();
+    w.key(KeyInput::new(LogicalKey::Tab));
+    for _ in 0..3 {
+        w.key(KeyInput::new(LogicalKey::Enter));
+        assert!(aimed(&w));
+        assert!(!w.c.prompt.as_ref().unwrap().armed());
+    }
     w.c.prompt.as_mut().unwrap().opened_at = Instant::now();
     w.c.decide_capabilities("live_mark", true);
     assert!(

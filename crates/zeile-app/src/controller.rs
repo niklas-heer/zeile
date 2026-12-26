@@ -2921,10 +2921,10 @@ impl Controller {
                     self.bump();
                     return true;
                 }
-                (LogicalKey::Enter, _)
-                    if armed && state.moved_at.is_none_or(|at| at.elapsed() >= CHOICE_REST) =>
-                {
-                    Some(ask.on_yes)
+                // Too early it is no answer, but it is no typing either: the choice stays.
+                (LogicalKey::Enter, _) if plain => {
+                    let rested = state.moved_at.is_none_or(|at| at.elapsed() >= CHOICE_REST);
+                    (armed && rested).then_some(ask.on_yes)
                 }
                 (LogicalKey::Escape, _) => Some(false),
                 _ => {
