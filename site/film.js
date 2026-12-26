@@ -4,7 +4,7 @@
 export const filmPath = '/assets/film-v1/why-i-built-zeile.mp4';
 export const filmBytes = 24162217;
 export const clipPath = '/assets/v17/live.mp4';
-export const clipBytes = 0;
+export const clipBytes = 1458115;
 const videos = new Map([[filmPath, filmBytes], [clipPath, clipBytes]]);
 
 export function byteRange(header, length) {
