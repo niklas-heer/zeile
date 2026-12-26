@@ -212,6 +212,17 @@ mod tests {
     }
 
     #[test]
+    fn a_module_with_the_name_of_a_plugin_does_not_stand_in_for_it() {
+        let mut c = controller("panels-stand-in");
+        for name in ["live_outline", "outline"] {
+            assert_eq!(c.stands_in_for(name), None, "{name} came with Zeile");
+        }
+        // One that the person kept from a live session is another matter.
+        c.plugins.lockfile_mut().mark_kept("outline", "");
+        assert_eq!(c.stands_in_for("live_outline"), Some("outline"));
+        assert_eq!(c.stands_in_for("outline"), None);
+    }
+    #[test]
     fn the_command_line_closes_by_name_and_opens_where_it_docked() {
         let mut c = controller("panels-line");
         c.panel_line("close");

@@ -38,6 +38,8 @@ pub struct SimpleHost {
     /// Docked panels the person closed, and the one to bring into view.
     closed: std::collections::BTreeSet<String>,
     panel_request: Option<String>,
+    /// Live modules and the kept plugins they run in place of.
+    stand_ins: std::collections::BTreeMap<String, String>,
     documents_read: std::cell::RefCell<std::collections::BTreeSet<String>>,
     canvas_export: Option<UiCommand>,
     overlay: Option<UiOverlay>,
@@ -220,6 +222,11 @@ impl SimpleHost {
     fn open_dock(&self, name: &str) -> Option<&SidebarPanel> {
         let mut docks = self.docks.iter();
         docks.find(|p| p.plugin == name && !self.closed.contains(name))
+    }
+
+    /// Has live module `live` run in place of the kept plugin `plugin`.
+    pub fn set_stand_in(&mut self, live: &str, plugin: &str) {
+        self.stand_ins.insert(live.to_owned(), plugin.to_owned());
     }
 
     /// The docked panels whose documents the window read since the last call.
@@ -816,6 +823,9 @@ impl EditorHost for SimpleHost {
     }
     fn dock_title(&self, name: &str) -> Option<String> {
         self.open_dock(name).map(|panel| panel.title.clone())
+    }
+    fn stands_in_for(&self, live: &str) -> Option<&str> {
+        self.stand_ins.get(live).map(String::as_str)
     }
     fn panel_closed(&self, name: &str) -> bool {
         self.closed.contains(name)

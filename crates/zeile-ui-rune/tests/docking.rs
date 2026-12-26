@@ -475,6 +475,15 @@ fn a_sidebar_that_someone_opens_in_a_narrow_window_comes_over_the_code() {
 /// The next version of `plugin` runs in its place as `other`, or the plugin is back.
 fn stand_in(rt: &mut Runtime<UiState>, panels: &[(&str, SidebarSide)]) {
     let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+    for name in ["a", "b", "c", "d"] {
+        host.set_stand_in(&format!("live_{name}"), name);
+    }
+    show(rt, panels);
+}
+
+/// These plugins have panels now.
+fn show(rt: &mut Runtime<UiState>, panels: &[(&str, SidebarSide)]) {
+    let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
     host.set_layout(EditorLayout {
         panels: panels.iter().map(|&(n, s)| (n.to_owned(), s)).collect(),
         ..EditorLayout::default()
@@ -530,6 +539,7 @@ fn a_kept_sidebar_that_comes_back_does_not_cover_the_code() {
     assert!(!shows(&rt, "sidebar"));
     for name in ["live_files", "files"] {
         let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+        host.set_stand_in("live_files", "files");
         host.set_sidebar(vec![panel(name)]);
         settle(&mut rt);
         assert!(!shows(&rt, "sidebar"), "{name}");
@@ -552,6 +562,24 @@ fn typing_in_a_kept_panel_goes_on_when_a_change_takes_its_place() {
     let shown = rt.elements().into_iter().filter_map(|e| e.text);
     let marks: usize = shown.map(|t| t.matches('!').count()).sum();
     assert_eq!(marks, 3, "nothing typed is lost");
+}
+
+#[test]
+fn a_live_module_with_the_name_of_a_plugin_is_a_panel_of_its_own() {
+    let right = |name| [(name, SidebarSide::Right)];
+    let mut rt = window((900.0, 600.0), &right("a"), None);
+    rt.click("a:field");
+    settle(&mut rt);
+    press(&mut rt, Key::Text("!".into()));
+    // `a` closes and an agent has a module `a`, which has nothing to do with it.
+    show(&mut rt, &right("live_a"));
+    assert!(shows(&rt, "live_a:field"));
+    assert_ne!(focused(&rt).as_deref(), Some("live_a:field:input"));
+    let typed = |rt: &Runtime<UiState>| {
+        let mut all = rt.elements().into_iter();
+        all.any(|e| e.text.is_some_and(|t| t.contains('!')))
+    };
+    assert!(!typed(&rt), "what someone typed goes to nobody else");
 }
 
 /// The panels whose documents the next drawn frames read.

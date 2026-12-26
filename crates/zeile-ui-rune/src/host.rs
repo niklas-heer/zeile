@@ -88,6 +88,11 @@ pub trait EditorHost: std::any::Any {
         self.dock_panel(name).map(|panel| panel.title)
     }
 
+    /// The kept plugin that this live module runs in place of, or did until it ended.
+    fn stands_in_for(&self, _live: &str) -> Option<&str> {
+        None
+    }
+
     /// The person closed the docked panel of this plugin and can open it again.
     fn panel_closed(&self, _name: &str) -> bool {
         false

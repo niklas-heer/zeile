@@ -3320,6 +3320,12 @@ impl EditorHost for Controller {
         self.docked_view(name).map(|(_, title)| title.to_owned())
     }
 
+    fn stands_in_for(&self, live: &str) -> Option<&str> {
+        let kept =
+            zeile_protocol::live::is_live_plugin(live).then(|| self.plugins.kept_behind(live));
+        kept.flatten().map(|kept| kept.name.as_str())
+    }
+
     fn dock_panel(&self, name: &str) -> Option<SidebarPanel> {
         let (view, title) = self.docked_view(name)?;
         Some(SidebarPanel {

@@ -20,7 +20,6 @@ use std::rc::Rc;
 use rune::tok::TextStyle;
 use rune::{Cursor, Drag, El, Key, KeyEvent, Phase, Transition, Tx, col, el, row, text};
 use zeile_core::CommandId;
-use zeile_protocol::live::LIVE_PREFIX;
 use zeile_protocol::{
     EditorLayout, MAX_SIDEBAR_HEIGHT, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_HEIGHT, MIN_SIDEBAR_WIDTH,
     PanelLayout, SidebarSide,
@@ -28,7 +27,7 @@ use zeile_protocol::{
 
 use arrange::{FOLDED_H, Group, Item, Plan, Room, arrange};
 
-use crate::host::{SidebarPanel, UiCommand};
+use crate::host::{EditorHost, SidebarPanel, UiCommand};
 use crate::icons;
 use crate::metrics::{CRUMB_H, CodeMetrics, RULER_W, TAB_H};
 use crate::motion;
@@ -438,11 +437,12 @@ pub(crate) fn sync_windows(s: &mut UiState, refresh: bool) -> bool {
             changed = true;
         } else if refresh && let Some(name) = window.name.as_ref() {
             let panels = &s.host.chrome().layout.panels;
-            let other = counterpart(name);
-            let next = if !panels.contains_key(name) && panels.contains_key(&other) {
-                other
-            } else {
-                name.clone()
+            let other = panels
+                .keys()
+                .find(|other| same_panel(&*s.host, name, other));
+            let next = match other {
+                Some(other) if !panels.contains_key(name) => other.clone(),
+                _ => name.clone(),
             };
             if window.epoch != s.host.workspace_epoch()
                 || !panels.contains_key(&next)
@@ -461,12 +461,10 @@ pub(crate) fn sync_windows(s: &mut UiState, refresh: bool) -> bool {
     changed
 }
 
-/// The live module that runs in place of `plugin`, or the plugin that live module replaces.
-fn counterpart(plugin: &str) -> String {
-    match plugin.strip_prefix(LIVE_PREFIX) {
-        Some(kept) => kept.to_owned(),
-        None => format!("{LIVE_PREFIX}{plugin}"),
-    }
+/// Whether one of the two is a live module that runs in place of the other. A name alone
+/// does not tell: a live module `outline` has nothing to do with the plugin of that name.
+fn same_panel(host: &dyn EditorHost, a: &str, b: &str) -> bool {
+    host.stands_in_for(a) == Some(b) || host.stands_in_for(b) == Some(a)
 }
 
 /// The panel in each slot. A panel stays in its slot while others come and go, so a live
@@ -483,9 +481,10 @@ pub(crate) fn slots(s: &UiState, layout: &EditorLayout) -> [Option<(String, Side
         if let Some(&side) = layout.panels.get(name) {
             return Some((name.clone(), side));
         }
-        let other = counterpart(name);
-        let &side = layout.panels.get(&other).filter(|_| !docked(&other))?;
-        Some((other, side))
+        let mut panels = layout.panels.iter();
+        let (other, &side) =
+            panels.find(|(other, _)| same_panel(&*s.host, name, other) && !docked(other))?;
+        Some((other.clone(), side))
     });
     for (name, &side) in &layout.panels {
         if !out.iter().flatten().any(|(n, _)| n == name)
@@ -501,9 +500,10 @@ pub(crate) fn slots(s: &UiState, layout: &EditorLayout) -> [Option<(String, Side
 /// that another version took over, with its name.
 pub(crate) fn sync_docks(s: &mut UiState) -> Vec<(String, String)> {
     let mut taken_over = Vec::new();
+    let host = &*s.host;
     let mut took_over = |old: &DockState, next: &Option<(String, SidebarSide)>| {
         let pair = old.identity.as_ref().zip(next.as_ref());
-        let pair = pair.filter(|((old, _), (new, _))| counterpart(old) == *new);
+        let pair = pair.filter(|((old, _), (new, _))| same_panel(host, old, new));
         let Some(((old, was), (new, side))) = pair else {
             return false;
         };
