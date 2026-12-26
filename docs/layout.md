@@ -90,6 +90,8 @@ You can change the size and position with the mouse while Zeile runs.
 
 These changes last until Zeile quits and never rewrite `config.mr`. If you change `sidebar_width` or `sidebar_height` in your config, the new value replaces the size you dragged. Sizes stay inside the same limits as the config fields.
 
+In a narrow window the sidebar folds away to keep room for your code. See [When the window is small](#when-the-window-is-small).
+
 The floating panel always stays reachable. When you drag it past an edge, Zeile keeps its header and part of the card inside the window. In a small window it shrinks to fit.
 
 ## Open a plugin panel at startup
@@ -108,6 +110,7 @@ You can still use commands when the bars are hidden.
 - Errors still show as toasts when the status line is hidden.
 - Hiding the tabs or the sidebar icons removes no commands. `space b` lists open files, and `:panel NAME` opens any panel.
 - A floating sidebar never covers the whole window. Drag it aside, or close it with the `x` in its header.
+- Docked panels never take the last room for your code. They [share a column or fold away](#when-the-window-is-small).
 - A `config.mr` that fails to compile, such as `sidebar_width: 9000`, `sidebar_height: 50` or `editor.BarPosition::Left`, leaves the previous layout active. The error names the field and its range.
 
 To restore the classic arrangement, delete the `layout` field. You can also set it to `editor.EditorLayout()`.
@@ -127,6 +130,35 @@ editor.EditorLayout(panels: [
 ])
 ```
 
-Choose up to four enabled plugins. Each needs its usual approval. A plugin that already occupies the main sidebar appears there only once. Each panel starts at the configured sidebar dimensions and has its own resize grip.
+Choose up to four enabled plugins. Each needs its usual approval. A plugin that already occupies the main sidebar appears there only once. A panel starts at the configured sidebar size.
+
+Panels at the same edge share one column, or one strip at the top or bottom. They stack while each gets at least 170 pixels of height, or 260 pixels of width in a strip. With less room they become tabs, and the newest panel is in front. Click a tab to see another one. Drag the edge of the column to resize all its panels.
 
 Click the panel title to cycle through the four edges and floating placement. Drag the floating header to move it. Use the arrow beside the title to open a separate window on the same workspace. Close it to return the panel to its dock. Zeile pauses detached controls during prompts and closes detached windows when you switch projects. Moving a panel leaves `config.mr` untouched.
+
+### When the window is small
+
+Your code always keeps room for about 50 characters in 8 lines. The exact size follows your font. Docked panels share what is left:
+
+1. Panels at the same edge share a column, as described above.
+2. If there is no room for the sidebar and the panels beside each other, they share one column too. So do panels on the left and right.
+3. If the window is too narrow for a single column, the panels fold into a bar above the status line. With the default font, this happens below about 730 pixels.
+
+Click a name in the bar to open that panel over your code. With the keyboard, press `F6` until you reach the bar, choose a name with `Tab` and press Enter. To fold the panel again, press `Esc`, click the code beside it or go on typing in your code. In a wider window the panels return to their places.
+
+In a window narrower than about 510 pixels, your code gets the full width.
+
+Run `zeile --scene panels` for an example with three panels, and resize the window.
+
+### Close a panel and open it again
+
+You can close a docked or floating panel in four ways:
+
+- Click the `x` in its header.
+- Press `F6` until you reach the panel, go to the `x` with `Tab` and press Enter.
+- Search for “Close panel” in the command palette. It lists every open panel, also the ones behind a tab or in the bar.
+- Type `:panel close outline`.
+
+To open the panel again, search for “Open panel” in the command palette or type `:panel outline`. It returns to its edge.
+
+Closing only hides the panel in this window. The plugin stays installed, and `config.mr` stays as it is, so the panel is back when you start Zeile again. To remove it for good, delete its line from `panels`.

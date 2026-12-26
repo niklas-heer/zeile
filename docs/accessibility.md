@@ -60,6 +60,10 @@ overlay is open.
 
 F6 reaches canvas panels, source panes with interactive blocks, panel buffers, toolbar and status actions, tab actions and extra docks. Use Tab within a group. Shift+F10 opens the plugin context menu in a source pane. Enter runs the focused action.
 
-On a floating grip, Alt+arrow moves the panel. Focus an extra panel title and press Enter to change its edge. Tab to **Detach** and press Enter for a separate window. F6 focuses its controls. Close the window to dock it again.
+On a floating grip, Alt+arrow moves the panel. Focus an extra panel title and press Enter to change its edge. Tab to **Detach** and press Enter for a separate window. F6 focuses its controls. Close the window to dock it again. Tab to **Close** and press Enter to close the panel.
+
+Panels that share a column can become tabs. F6 stops at the tabs. Choose one with Tab and press Enter to show it.
+
+In a small window the panels fold into a bar above the status line. F6 stops at this bar too. Choose a name with Tab and press Enter. The panel opens over your code and takes the focus. Escape folds it and returns to the editor. If you are in a text field of the panel, the first Escape leaves the field.
 
 Agent Studio, Git Workbench and Config Studio keep their own shortcuts while they fill the window.
