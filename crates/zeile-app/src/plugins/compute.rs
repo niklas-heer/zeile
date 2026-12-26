@@ -323,9 +323,10 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.Plug
         let dir = test_dir("waiting-update");
         let mut c = Controller::new(ControllerOptions::isolated(&dir));
         c.open_scratch("first", "a", LanguageId::Plain);
+        // A timer that no real time in this test reaches.
         let source = PLUGIN.replace(
             r#"let _ = editor.request_work(editor.WorkRequest(id: a.name, kind: "zeile.compute"))"#,
-            r#"let _ = editor.request_work(if a.name == "timer" { editor.timer("count", 100, 5) } else { editor.WorkRequest(id: a.name, kind: "zeile.compute") })"#,
+            r#"let _ = editor.request_work(if a.name == "timer" { editor.timer("count", 60000, 5) } else { editor.WorkRequest(id: a.name, kind: "zeile.compute") })"#,
         );
         let path = dir.join("proof.mr");
         std::fs::write(&path, &source).unwrap();
@@ -357,19 +358,19 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.Plug
         };
         reply(&mut c);
         assert_eq!(state(&c), "42", "a reply it asked for before");
-        c.poll_timers_at(Instant::now() + Duration::from_secs(1));
+        c.poll_timers_at(Instant::now() + Duration::from_secs(61));
         assert_eq!(state(&c), "1", "its timer goes on");
         c.dispatch_plugin_action("proof", Action::new("meanwhile"));
         reply(&mut c);
         assert_eq!(state(&c), "42", "and it can ask for more");
 
         // Once the update runs, nothing the old version asked for reaches it.
-        c.poll_timers_at(Instant::now() + Duration::from_secs(2));
+        c.poll_timers_at(Instant::now() + Duration::from_secs(200));
         assert_eq!(state(&c), "2");
         c.dispatch_plugin_action("proof", Action::new("late"));
         c.plugins.approve_plugin("proof").unwrap();
         reply(&mut c);
-        c.poll_timers_at(Instant::now() + Duration::from_secs(9));
+        c.poll_timers_at(Instant::now() + Duration::from_secs(900));
         assert_eq!(state(&c), "2");
         assert!(c.extensions.timers.is_empty());
     }
