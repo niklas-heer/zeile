@@ -2009,8 +2009,11 @@ impl Controller {
             LspEvent::Error(e) => self
                 .ws
                 .set_status(Severity::Warning, format!("{name}: {e}")),
-            LspEvent::Diagnostics { path, items } => {
+            LspEvent::Diagnostics { path, mut items } => {
                 if !superseded {
+                    if language == LanguageId::Morrow && convert::lacks_editor_module(&items) {
+                        items.clear();
+                    }
                     self.set_diagnostics(PathBuf::from(path), items);
                 }
             }

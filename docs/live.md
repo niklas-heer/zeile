@@ -182,7 +182,7 @@ While a client is connected or a live module runs, a bar at the bottom of the wi
 | **Edit code** | Opens the code of a module in a tab, so that you can [change it yourself](#edit-the-code-yourself). | `:live edit todos` |
 | **Pause** | Hides and stops all live modules and look changes, and refuses new ones. Your files are not affected. | `:live pause` |
 | **Resume** | Brings them back. | `:live resume` |
-| **Keep** | Turns live modules into plugins after you approve them. If only the look changed, it writes that to `config.mr`. | `:live keep` |
+| **Keep** | Turns live modules into plugins after you approve them. Nothing is written to your plugins folder before that. If only the look changed, it writes that to `config.mr`. | `:live keep` |
 | **Keep the look** | Writes look changes to `config.mr`. Click a look change in the bar to find this button. | `:live keep look` |
 | **End** | Disconnects the clients and removes everything you did not keep. The button asks for a second click if there is something to lose. | `:live end` |
 
@@ -202,7 +202,11 @@ Ask an agent for the change as before, such as “make the timer 15 minutes”. 
 
 Choose **Keep** to have the new version next time too. Zeile asks before it replaces the file of the plugin.
 
-This works for plugins that you kept from a live session, in this version of Zeile or a later one, as long as nobody changed their file. If you edited the file yourself, a client cannot take the place of the plugin. The agent then has to change the file. Clients cannot change any other plugin.
+What the new version stored is only added to your plugin when you choose **Keep**, in the project where it was stored. If your plugin stored something else there meanwhile, for example during a pause, your plugin's value stays and Zeile tells you.
+
+This works for plugins that you kept from a live session, in this version of Zeile or a later one, as long as nobody changed their file. If you edited the file yourself, a client cannot take the place of the plugin. The agent then has to change the file. If you edit it while a change runs or waits for your answer, your plugin comes back with your edit, next to the change. **Keep** then installs the change under another name. Clients cannot change any other plugin.
+
+A plugin may know something that an earlier version read with more permissions, such as text from a terminal. A client that may not read that itself cannot see the state of the plugin or what it stored. Its new version then starts from `init`.
 
 To change it yourself, type `:live edit todos`, or search for “Edit kept module” in the command palette. That opens the file of the plugin.
 
@@ -228,6 +232,8 @@ You choose one of two answers when a client connects.
 
 - **Allow the interface only.** The client can add panels, items, marks and commands. It can change the look, move the cursor, and read the open file. It also sees the file names, Git status and problems of your project and your usage statistics. It can store data of its own. It cannot change your text.
 - **Allow the interface and text edits.** The same, and its buttons may edit open files when you press them.
+
+You can allow a client less when it connects again, or switch a thread in Agent Studio to **Window**. That also counts for what it made before. A module that edits text then stops, and Zeile asks you whether it may go on. If you say no, the version before it comes back, or the module goes if none may run.
 
 If you choose **Deny**, Zeile refuses that client for 20 seconds without asking you again. An agent that you started outside Zeile has to be restarted before it can ask once more.
 
@@ -255,7 +261,7 @@ Clients connect through a socket in a private folder that only your user account
 ## When something goes wrong
 
 - **The code has an error or one of its tests fails.** Nothing changes. The client gets the message with the line and column, and an agent usually fixes it on its own.
-- **A module fails while it runs.** After three failures in five seconds, Zeile goes back to the last version that worked and shows a message.
+- **A module fails while it runs.** After three failures in five seconds, Zeile goes back to the last version that worked and shows a message. If that version may no longer run, Zeile asks you first.
 - **Two changes overlap.** Your unsaved edits stay, and Zeile asks which version you want. A client that started from an older version is refused, so it cannot overwrite a newer one.
 - **“no running Zeile accepts live sessions”.** Open a Zeile window first. `zeile live list` shows it when it is ready. The terminal must belong to the same user account.
 

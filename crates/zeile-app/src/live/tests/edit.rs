@@ -614,17 +614,16 @@ fn keep_never_takes_a_file_somebody_changed_for_the_kept_code() {
         let file = w.dir.join("config/plugins/tally.mr");
         let outside = tally("Outside", 1);
         std::fs::write(&file, &outside).unwrap();
-        w.approve("tally");
-        assert_eq!(w.tab(tab).path(), Some(file.as_path()));
-        if edited {
-            assert!(w.c.conflict().is_some_and(|b| b.live.is_none()));
-            assert!(w.unsaved(tab) && w.code(tab).contains("\"Mine\""));
-            w.line(":w");
-        } else {
-            assert_eq!(w.code(tab), outside);
-            assert!(!w.unsaved(tab));
-        }
+        w.say_yes();
+        w.frame();
+        // The file is somebody else's, so the module and its tab stay what they were.
         assert_eq!(std::fs::read_to_string(&file).unwrap(), outside);
+        assert!(w.toasted("Could not keep tally") && w.docked(TALLY));
+        assert_eq!(w.tab(tab).title(), "tally.mr (live)");
+        assert_eq!(
+            (w.unsaved(tab), w.code(tab).contains("Mine")),
+            (edited, edited)
+        );
     }
 }
 

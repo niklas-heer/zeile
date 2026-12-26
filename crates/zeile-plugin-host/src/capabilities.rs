@@ -35,12 +35,21 @@ pub struct ApprovedPlugin {
     /// from one. Its file may have changed since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<String>,
+    /// Further externs its state and its saved data may come from: those of earlier live
+    /// versions it goes on from. The plugin itself may not use them.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub learned_with: BTreeSet<String>,
 }
 
 impl ApprovedPlugin {
     /// The approved externs as a summary.
     pub fn summary(&self) -> CapabilitySummary {
         CapabilitySummary::from_reaches(&self.externs)
+    }
+
+    /// Everything its state and its saved data may come from.
+    pub fn knows(&self) -> CapabilitySummary {
+        CapabilitySummary::from_reaches(self.externs.union(&self.learned_with))
     }
 }
 
@@ -181,6 +190,7 @@ impl CapabilityLockfile {
                 sha256: String::new(),
                 externs: BTreeSet::new(),
                 kept: None,
+                learned_with: BTreeSet::new(),
             });
         entry.sha256 = sha256.to_owned();
         entry
@@ -220,6 +230,14 @@ impl CapabilityLockfile {
     pub fn mark_kept(&mut self, name: &str, source: &str) {
         if let Some(entry) = self.plugins.get_mut(name) {
             entry.kept = Some(source_sha256(source));
+        }
+    }
+
+    /// Record that approved plugin `name` goes on from what versions with `externs` left it.
+    pub fn mark_learned(&mut self, name: &str, externs: &BTreeSet<String>) {
+        if let Some(entry) = self.plugins.get_mut(name) {
+            let more = externs.difference(&entry.externs).cloned();
+            entry.learned_with.extend(more.collect::<Vec<_>>());
         }
     }
 

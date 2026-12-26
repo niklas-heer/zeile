@@ -333,3 +333,21 @@ fn lockfiles_round_trip_through_disk() {
     assert_eq!(CapabilityLockfile::load(&path).unwrap(), lock);
     assert!(CapabilityLockfile::from_json("{\"version\":9,\"plugins\":{}}").is_err());
 }
+
+#[test]
+fn a_lockfile_says_what_a_plugin_knows_without_allowing_it() {
+    // As versions before that wrote it.
+    let old = r#"{"version": 1, "plugins": {"c": {
+        "name": "c", "sha256": "00", "externs": ["editor.line_count"], "kept": "00"}}}"#;
+    let mut lock = CapabilityLockfile::from_json(old).unwrap();
+    assert!(!lock.to_json().contains("learned_with"));
+    let read = |name: &str| std::collections::BTreeSet::from([name.to_owned()]);
+    lock.mark_learned("c", &read("editor.line_count"));
+    assert!(!lock.to_json().contains("learned_with"), "nothing new");
+    lock.mark_learned("c", &read("editor.terminal_snapshot_json"));
+    let lock = CapabilityLockfile::from_json(&lock.to_json()).unwrap();
+    let entry = lock.get("c").unwrap();
+    assert!(entry.knows().reaches("editor.terminal_snapshot_json"));
+    assert!(entry.knows().reaches("editor.line_count"));
+    assert!(!lock.check("c", "", &entry.knows()).is_approved());
+}
