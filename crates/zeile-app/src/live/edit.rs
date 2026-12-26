@@ -397,14 +397,18 @@ impl Controller {
         let of = self.live.tabs.iter();
         let kept = of.filter(|(_, tab)| tab.module == module && Some(tab.base) == head);
         for id in kept.map(|(id, _)| *id).collect::<Vec<_>>() {
-            let Some(BufferKind::Text(doc)) = self.ws.buffer_mut(id) else {
+            let Some((BufferKind::Text(doc), tab)) =
+                self.ws.buffer_mut(id).zip(self.live.tabs.get(&id))
+            else {
                 continue;
             };
-            if doc.continue_in_file(path).is_err() {
+            if doc.continue_in_file(path, &tab.from).is_err() {
                 continue;
             }
+            let disk = doc.check_disk_conflict();
             self.live.tabs.remove(&id);
             self.forget_conflict(id);
+            self.disk_changed(id, path, disk);
         }
     }
 

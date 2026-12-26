@@ -1673,28 +1673,35 @@ impl Controller {
                     self.reload_buffer(id);
                     self.follow_external_edit(path, old.as_deref());
                 }
-                Some(DiskState::ExternallyModified) => self.reload_buffer(id),
-                Some(DiskState::Conflict) => {
-                    self.conflict = Some((
-                        id,
-                        ConflictBanner {
-                            path: self.rel_path(path),
-                            live: None,
-                        },
-                    ));
-                }
                 Some(DiskState::Missing) if kind == WatchEventKind::Removed => {
                     self.ws.set_status(
                         Severity::Warning,
                         format!("{} was deleted on disk", self.rel_path(path)),
                     );
                 }
-                _ => {}
+                Some(state) => self.disk_changed(id, path, state),
+                None => {}
             }
         }
         if self.git_status_request.is_none() || self.plugin_buffers.contains_key("git_status") {
             self.hub.git_refresh();
             self.refresh_git_status();
+        }
+    }
+
+    /// Shows what somebody else wrote to the file of buffer `id`, or asks when there are
+    /// unsaved edits.
+    pub(crate) fn disk_changed(&mut self, id: BufferId, path: &Path, state: DiskState) {
+        match state {
+            DiskState::ExternallyModified => self.reload_buffer(id),
+            DiskState::Conflict => {
+                let banner = ConflictBanner {
+                    path: self.rel_path(path),
+                    live: None,
+                };
+                self.conflict = Some((id, banner));
+            }
+            DiskState::Clean | DiskState::Missing => {}
         }
     }
 

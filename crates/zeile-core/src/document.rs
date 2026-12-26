@@ -584,6 +584,17 @@ impl DocumentText {
         Ok(doc)
     }
 
+    /// Loads the file at `path`, which had `text` when it was written. Another text there now
+    /// counts as a change on disk nobody has seen yet.
+    pub fn load_written(path: impl AsRef<Path>, text: &str) -> Result<Self, LoadError> {
+        let mut doc = Self::load(path)?;
+        if doc.rope != *text {
+            doc.disk = None;
+            doc.saved_text_hash = Some(Self::from(text).content_hash());
+        }
+        Ok(doc)
+    }
+
     /// The underlying rope, for read-only consumers such as syntax services.
     #[must_use]
     pub fn rope(&self) -> &Rope {

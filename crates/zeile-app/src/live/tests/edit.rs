@@ -552,6 +552,32 @@ fn a_save_that_finishes_late_marks_only_its_own_tab() {
 }
 
 #[test]
+fn keep_never_takes_a_file_somebody_changed_for_the_kept_code() {
+    for edited in [false, true] {
+        let (mut w, _agent, tab) = Window::editing("live-edit-kept", &tally("One", 1));
+        w.press(LiveCmd::Keep { module: None });
+        w.until("the prompt", |w| w.c.capability_prompt().is_some());
+        if edited {
+            w.retype(tab, "\"One\"", "\"Mine\"");
+        }
+        let file = w.dir.join("config/plugins/tally.mr");
+        let outside = tally("Outside", 1);
+        std::fs::write(&file, &outside).unwrap();
+        w.approve("tally");
+        assert_eq!(w.tab(tab).path(), Some(file.as_path()));
+        if edited {
+            assert!(w.c.conflict().is_some_and(|b| b.live.is_none()));
+            assert!(w.unsaved(tab) && w.code(tab).contains("\"Mine\""));
+            w.line(":w");
+        } else {
+            assert_eq!(w.code(tab), outside);
+            assert!(!w.unsaved(tab));
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), outside);
+    }
+}
+
+#[test]
 fn text_that_waits_for_a_yes_is_not_saved_yet() {
     let (mut w, _agent, tab) = Window::editing("live-edit-waits", &tally("One", 1));
     let reads = acting(

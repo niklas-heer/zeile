@@ -161,10 +161,16 @@ impl TextDocument {
         self.saved_revision = Revision(u64::MAX);
     }
 
-    /// Turns a buffer the host saved into the file at `path`, which has the text that was
-    /// saved last. Edits since then stay unsaved.
-    pub fn continue_in_file(&mut self, path: impl AsRef<Path>) -> Result<(), LoadError> {
-        self.text.adopt_file_state(&DocumentText::load(path)?);
+    /// Turns a buffer the host saved into the file at `path`, where the host wrote `saved`,
+    /// the text it had last. Edits since then stay unsaved. When somebody else has changed
+    /// the file meanwhile, [`Self::check_disk_conflict`] says so.
+    pub fn continue_in_file(
+        &mut self,
+        path: impl AsRef<Path>,
+        saved: &str,
+    ) -> Result<(), LoadError> {
+        self.text
+            .adopt_file_state(&DocumentText::load_written(path, saved)?);
         self.host_saves = false;
         self.display_name = None;
         Ok(())
@@ -2021,6 +2027,22 @@ mod tests {
         let doc = ws.active_document().unwrap();
         assert!(!doc.host_saves(), "it is an ordinary file now");
         assert_eq!(doc.path(), Some(path.as_path()));
+
+        // The host wrote `kept`, and somebody else may have written since.
+        for (disk, edit, state) in [
+            ("kept", "", DiskState::Clean),
+            ("kept", "!", DiskState::Clean),
+            ("other", "", DiskState::ExternallyModified),
+            ("other", "!", DiskState::Conflict),
+        ] {
+            std::fs::write(&path, disk).unwrap();
+            let text = format!("kept{edit}");
+            let mut doc = TextDocument::scratch("a.mr (live)", text, LanguageId::Morrow);
+            doc.set_host_saves(true);
+            doc.continue_in_file(&path, "kept").unwrap();
+            assert!(!doc.host_saves());
+            assert_eq!(doc.check_disk_conflict(), state, "{disk}{edit}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
