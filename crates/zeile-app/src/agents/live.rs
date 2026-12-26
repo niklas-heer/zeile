@@ -4,6 +4,8 @@
 //! A grant lives in memory only and ends when the person switches it off, settles or
 //! deletes the thread, or quits. Every turn gets a fresh token, which ends with the turn.
 
+use std::collections::BTreeSet;
+
 use super::*;
 use zeile_protocol::live::LiveScope;
 use zeile_services::{LiveLink, live_agent_support};
@@ -29,6 +31,8 @@ const SHORT_CHARS: usize = 160;
 #[derive(Default)]
 pub(super) struct Live {
     threads: BTreeMap<String, Grant>,
+    /// Threads with a running turn that got the window, whatever it may do by now.
+    at_work: BTreeSet<String>,
     /// For the thread the current draft will start.
     draft: Option<LiveScope>,
     pub(super) menu: bool,
@@ -167,10 +171,7 @@ impl AgentStudio {
         // Someone else's agent must not get the wish instead, so this is not a fallback.
         live_agent_support(id)
             .map_err(|why| format!("{why}. Choose Claude Code, Codex or Pi in Agent Studio"))?;
-        let at_work = |t: &&AgentThread| {
-            let grant = self.live.threads.get(&t.id);
-            busy(t) && grant.is_some_and(|grant| grant.connected.is_some())
-        };
+        let at_work = |t: &&AgentThread| busy(t) && self.live.at_work.contains(&t.id);
         if let Some(t) = live.filter(at_work) {
             return Err(format!(
                 "{} still works on this window. Stop it or let it finish, and {} can go on",
@@ -270,17 +271,23 @@ impl Controller {
         // Allowing less counts at once. Allowing more waits for the next turn's token.
         let connected = self.agents.live.threads.get(&id).and_then(|g| g.connected);
         if scope == LiveScope::Interface && connected != Some(LiveScope::Interface) {
-            self.disconnect_agent(&id);
+            self.cut_off_agent(&id);
         }
         self.narrow_live_thread(&id, scope);
     }
 
-    /// The running turn of thread `id` can no longer reach the window, or there is none
-    /// any more. The grant stays for the next turn, and so does what the agent made.
+    /// The turn of thread `id` is over or the person stopped it, so it can no longer reach
+    /// the window. The grant stays for the next turn, and so does what the agent made.
     ///
     /// A turn's last event cannot come after the next one started: the hub refuses a new
     /// turn until that event was taken from it.
     pub(super) fn disconnect_agent(&mut self, id: &str) {
+        self.agents.live.at_work.remove(id);
+        self.cut_off_agent(id);
+    }
+
+    /// The running turn of thread `id` can no longer reach the window, and works on.
+    fn cut_off_agent(&mut self, id: &str) {
         if let Some(grant) = self.agents.live.threads.get_mut(id) {
             grant.connected = None;
         }
@@ -313,8 +320,7 @@ impl Controller {
             self.agents.queued.remove(id);
         }
         // A turn that never got the window works on something else.
-        let grant = self.agents.live.threads.get(id);
-        if grant.is_some_and(|grant| grant.connected.is_some()) {
+        if self.agents.live.at_work.contains(id) {
             self.stop_agent_thread(id);
         }
         self.end_agent_live(id);
@@ -330,7 +336,8 @@ impl Controller {
     /// Ends the work and the grant of every thread, also of those whose agent never reached the window.
     pub(crate) fn end_all_agent_live(&mut self) {
         self.agents.live.draft = None;
-        let ids: Vec<_> = self.agents.live.threads.keys().cloned().collect();
+        let live = &self.agents.live;
+        let ids: BTreeSet<_> = live.threads.keys().chain(&live.at_work).cloned().collect();
         for id in ids {
             self.end_agent_work(&id);
         }
@@ -357,6 +364,7 @@ impl Controller {
         if let Some(grant) = self.agents.live.threads.get_mut(id) {
             grant.connected = Some(scope);
         }
+        self.agents.live.at_work.insert(id.to_owned());
         Ok(link)
     }
 
@@ -1072,6 +1080,26 @@ exit "$(cat end-$n)"
         assert!(runs(&t));
         t.end(0);
         t.settled(ThreadStatus::Done);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn end_stops_an_agent_that_lost_the_window_while_it_worked() {
+        for less in [Some(LiveScope::Interface), None] {
+            let mut t = Turns::new("live-turns-end");
+            t.token();
+            t.c.agent_command(SetLive(less));
+            // Nobody else goes on here before it is done.
+            if less.is_some() {
+                t.c.live_command(LiveCmd::AskOf {
+                    provider: "codex".into(),
+                });
+                let why = t.c.live_ask_target().unwrap_err();
+                assert!(why.contains("still works"), "{why}");
+            }
+            t.c.live_command(LiveCmd::End { session: None });
+            t.settled(ThreadStatus::Failed);
+        }
     }
 
     #[cfg(unix)]
