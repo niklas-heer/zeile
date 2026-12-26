@@ -133,6 +133,27 @@ fn code(reply: &Value) -> &str {
 }
 
 #[test]
+fn the_list_follows_a_window_to_another_project() {
+    let editor = editor(Patience::default());
+    let sidecar = editor.server.socket().with_extension("json");
+    let started = Instant::now();
+    for at in 0..50 {
+        editor.server.set_root(Path::new(&format!("/work/{at}")));
+    }
+    // Whoever looks meanwhile always finds the editor.
+    while live_instances(editor.dir.path())[0].root != Path::new("/work/49") {
+        assert!(started.elapsed() < SOON);
+    }
+    assert_eq!(std::fs::metadata(&sidecar).unwrap().mode() & 0o777, 0o600);
+    assert!(LiveClient::connect(editor.server.socket()).is_ok());
+    // Closing right after a switch leaves nothing behind.
+    editor.server.set_root(Path::new("/work/last"));
+    drop(editor.server);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!sidecar.exists());
+}
+
+#[test]
 fn a_client_lists_connects_and_gets_answers() {
     let editor = editor(Patience::default());
     let mode = |p: &Path| std::fs::metadata(p).unwrap().mode() & 0o777;

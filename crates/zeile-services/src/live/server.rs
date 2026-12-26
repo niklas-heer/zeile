@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, Permissions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -107,11 +107,15 @@ struct Shared {
     events: Sender<LiveEvent>,
     waker: Waker,
     patience: Patience,
+    /// What the sidecar should say.
+    root: Mutex<PathBuf>,
+    /// Taken while the sidecar is written, and `true` once it must be gone.
+    removed: Mutex<bool>,
 }
 
 impl Shared {
     fn conns(&self) -> MutexGuard<'_, HashMap<LiveConn, Conn>> {
-        self.conns.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.conns)
     }
 
     fn emit(&self, event: LiveEvent) {
@@ -254,7 +258,8 @@ pub struct LiveServer {
     events: Receiver<LiveEvent>,
     socket: PathBuf,
     sidecar: PathBuf,
-    /// Closing it ends the accepting thread.
+    /// A byte tells the accepting thread to write the sidecar again. Closing it ends the
+    /// thread.
     stop: Option<UnixStream>,
 }
 
@@ -284,15 +289,13 @@ impl LiveServer {
         let listener = UnixListener::bind(&draft)?;
         fs::set_permissions(&draft, Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
-        write_sidecar(
-            dir,
-            &LiveInstance {
-                pid,
-                root: root.to_path_buf(),
-                zeile: version.to_owned(),
-                socket: socket.clone(),
-            },
-        )?;
+        let mut instance = LiveInstance {
+            pid,
+            root: root.to_path_buf(),
+            zeile: version.to_owned(),
+            socket: socket.clone(),
+        };
+        write_sidecar(dir, &instance)?;
         fs::rename(&draft, &socket)?;
 
         let (events_tx, events) = mpsc::channel();
@@ -301,6 +304,8 @@ impl LiveServer {
             events: events_tx,
             waker,
             patience,
+            root: Mutex::new(root.to_path_buf()),
+            removed: Mutex::new(false),
         });
         let (stop, stopped) = UnixStream::pair()?;
         let accepting = Arc::clone(&shared);
@@ -310,7 +315,14 @@ impl LiveServer {
             .spawn(move || {
                 // Clears out what crashed editors left.
                 scan(&dir, Some(pid));
-                accept_loop(&accepting, &listener, &stopped);
+                accept_loop(&accepting, &listener, &stopped, || {
+                    instance.root.clone_from(&lock(&accepting.root));
+                    let removed = lock(&accepting.removed);
+                    if !*removed {
+                        // Clients that choose by root find the old one, no worse than before.
+                        let _ = write_sidecar(&dir, &instance);
+                    }
+                });
             })?;
         Ok(Self {
             shared,
@@ -324,6 +336,14 @@ impl LiveServer {
     /// The path to hand to an agent as [`super::LIVE_SOCKET_ENV`].
     pub fn socket(&self) -> &Path {
         &self.socket
+    }
+
+    /// The window shows another project now. Writes nothing on the calling thread.
+    pub fn set_root(&self, root: &Path) {
+        root.clone_into(&mut lock(&self.shared.root));
+        if let Some(mut stop) = self.stop.as_ref() {
+            let _ = stop.write(&[1]);
+        }
     }
 
     /// The next event, without waiting. Requests of a client that has left are skipped.
@@ -395,11 +415,23 @@ impl Drop for LiveServer {
             conn.hang_up();
         }
         let _ = fs::remove_file(&self.socket);
+        let mut removed = lock(&self.shared.removed);
+        *removed = true;
         let _ = fs::remove_file(&self.sidecar);
     }
 }
 
-fn accept_loop(shared: &Arc<Shared>, listener: &UnixListener, stopped: &UnixStream) {
+fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `moved` runs when the window has another root.
+fn accept_loop(
+    shared: &Arc<Shared>,
+    listener: &UnixListener,
+    mut stopped: &UnixStream,
+    mut moved: impl FnMut(),
+) {
     let mut next = 0;
     loop {
         let mut fds = [
@@ -411,9 +443,12 @@ fn accept_loop(shared: &Arc<Shared>, listener: &UnixListener, stopped: &UnixStre
             Err(rustix::io::Errno::INTR) => continue,
             Err(_) => return,
         }
-        // Any event on the other pair end means the server was dropped.
         if !fds[1].revents().is_empty() {
-            return;
+            // Without a byte the server was dropped.
+            if !matches!(stopped.read(&mut [0; 16]), Ok(1..)) {
+                return;
+            }
+            moved();
         }
         match listener.accept() {
             Ok((stream, _)) => {

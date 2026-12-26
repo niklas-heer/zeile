@@ -52,6 +52,10 @@ impl LiveServer {
         match self.0 {}
     }
 
+    pub fn set_root(&self, _root: &Path) {
+        match self.0 {}
+    }
+
     pub fn try_recv(&self) -> Option<LiveEvent> {
         match self.0 {}
     }
