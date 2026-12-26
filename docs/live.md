@@ -186,7 +186,7 @@ While a client is connected or a live module runs, a bar at the bottom of the wi
 | **Keep the look** | Writes look changes to `config.mr`. Click a look change in the bar to find this button. | `:live keep look` |
 | **End** | Disconnects the clients and removes everything you did not keep. The button asks for a second click if there is something to lose. | `:live end` |
 
-`Ctrl+Alt+Escape` (`Ctrl+Option+Escape` on a Mac) pauses at any time, also while Zeile asks you something. Use it when a module gets in your way. If a client is just asking to connect, this also denies it. Resuming takes a click or the command.
+`Ctrl+Alt+Escape` (`Ctrl+Option+Escape` on a Mac) pauses at any time, also while Zeile asks you something. Use it when a module gets in your way. If a client is just asking to connect, this also denies it. Resuming takes a click, the command, or Enter in the Ask field once you typed a wish.
 
 `:live end` ends at once, without a second question.
 

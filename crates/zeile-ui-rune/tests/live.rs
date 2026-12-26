@@ -1839,6 +1839,41 @@ fn stop_is_there_for_an_agent_while_someone_else_did_something() {
 }
 
 #[test]
+fn while_paused_an_agent_can_be_stopped_and_a_wish_waits_for_resume() {
+    let mut live = connected(2);
+    live.clients[0].can_stop = true;
+    live.paused = true;
+    for width in [360.0, 420.0, 900.0, 1440.0] {
+        let rt = runtime_at(live.clone(), (width, 700.0), |_| {});
+        let bar = el(&rt, "live-bar").rect;
+        let mut free = bar[0];
+        for key in [
+            "live-bar-activity",
+            "live-bar-stop",
+            "live-bar-changes",
+            "live-bar-end",
+        ] {
+            let [x, _, w, _] = el(&rt, key).rect;
+            assert!(x >= free && w > 20.0, "{key} at {width}");
+            free = x + w;
+        }
+        assert!(free <= bar[0] + bar[2] + 0.5, "at {width}");
+    }
+    let mut rt = runtime(live);
+    open_ask(&mut rt);
+    wait(&mut rt, 0.3);
+    assert!(find(&rt, "live-ask-paused").is_some());
+    type_text(&mut rt, "A timer");
+    press(&mut rt, Key::Enter);
+    assert_eq!(live_commands(&rt), [LiveCmd::Resume]);
+    wait(&mut rt, 0.3);
+    assert_eq!(field(&rt), "A timer");
+    assert!(find(&rt, "live-ask-paused").is_none());
+    press(&mut rt, Key::Enter);
+    assert_eq!(asks(&rt), [LiveCmd::Ask("A timer".into())]);
+}
+
+#[test]
 fn an_answer_stays_clear_of_the_field_in_a_narrow_window() {
     let live = LiveUi {
         news: Some(news("A timer is there.")),

@@ -634,6 +634,11 @@ fn an_answer_waits_for_the_person_and_a_question_for_an_answer() {
     assert!(w.c.live_news().is_some());
     // The next wish is the answer.
     w.c.agents.set_providers(crate::scenes::demo_providers());
+    w.press(LiveCmd::Pause);
+    w.press(LiveCmd::Ask("Yes".into()));
+    assert_eq!(w.ui().refused_asks, 1, "nothing it does would arrive");
+    assert!(w.c.live_news().is_some());
+    w.press(LiveCmd::Resume);
     w.c.live_command(LiveCmd::Ask("Yes".into()));
     assert!(w.c.live_news().is_none());
 }

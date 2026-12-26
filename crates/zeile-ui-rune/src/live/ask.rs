@@ -284,6 +284,10 @@ fn refusal(s: &UiState) -> Option<&str> {
     live.ask_refusal.as_deref()
 }
 
+fn paused(s: &UiState) -> bool {
+    s.host.live().is_some_and(|live| live.paused)
+}
+
 /// Closes the field and puts focus back where it was.
 fn close(s: &mut UiState, tx: &mut Tx) {
     let ask = &mut s.live.ask;
@@ -391,6 +395,11 @@ fn submit(s: &mut UiState, tx: &mut Tx) {
     if refusal(s).is_some() {
         // The field says why, and the wish stays in it.
         look_for_agents(s);
+        return;
+    }
+    if !wish.is_empty() && paused(s) {
+        // Nothing an agent does would arrive. The next Enter sends the wish.
+        send(s, LiveCmd::Resume);
         return;
     }
     if !wish.is_empty() {
@@ -519,7 +528,8 @@ pub(super) fn field(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
     let narrow = width < NARROW;
     let expr = expression(&ask.edit.text);
     let refusal = refusal(s).filter(|_| expr.is_none());
-    let offered = if refusal.is_some() {
+    let paused = live.paused && refusal.is_none() && expr.is_none();
+    let offered = if refusal.is_some() || paused {
         &[]
     } else {
         ask.offered()
@@ -622,6 +632,7 @@ pub(super) fn field(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
         .child(line)
         .children(expr.map(|e| answer(s, t, e)))
         .children(refusal.map(|why| nobody(t, why)))
+        .children(paused.then(|| paused_note(t, !ask.edit.text.trim().is_empty())))
         .children((!offered.is_empty()).then(|| ideas_list(t, ask, offered)));
     // What stands under the field comes and goes, and the field must not move for it.
     let card = col()
@@ -644,7 +655,7 @@ pub(super) fn field(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
 /// Room the field takes next to the bar, with everything that can stand under it.
 pub(super) fn height(s: &UiState) -> f32 {
     let ask = &s.live.ask;
-    let under = if refusal(s).is_some() {
+    let under = if refusal(s).is_some() || paused(s) {
         REFUSAL_H
     } else if ask.ideas.is_empty() || ask.no_room.get() {
         ANSWER_H
@@ -759,6 +770,49 @@ fn nobody(t: &Theme, why: &str) -> El {
             "zeile live",
             "in a terminal sends code you write yourself",
         ))
+}
+
+/// Why a wish would come to nothing now, and the way out of that.
+fn paused_note(t: &Theme, wish: bool) -> El {
+    row()
+        .key("live-ask-paused")
+        .w_full()
+        .pl(35.0)
+        .pr(4.0)
+        .pb(2.0)
+        .gap(10.0)
+        .center_y()
+        .child(
+            text(if wish {
+                "Live changes are paused. Enter resumes them, and your text stays here."
+            } else {
+                "Live changes are paused. Resume them to ask for one."
+            })
+            .font(TextStyle::new(12.0, 500.0))
+            .color(t.text)
+            .grow(1.0)
+            .min_w(0.0)
+            .wrap()
+            .live_region(rune::LiveRegion::Polite),
+        )
+        .child(
+            bar::pressable(el().key("live-ask-resume"), t)
+                .h(24.0)
+                .px(9.0)
+                .radius(12.0)
+                .center()
+                .shrink_by(0.0)
+                .fill(t.warning)
+                .label("Resume")
+                .preserve_focus_on_press(true)
+                .on_press(|s: &mut UiState| send(s, LiveCmd::Resume))
+                .child(
+                    text("Resume")
+                        .font(TextStyle::new(11.0, 650.0))
+                        .color(t.on_warning)
+                        .nowrap(),
+                ),
+        )
 }
 
 /// What the wish is about, with a way to take it out again.

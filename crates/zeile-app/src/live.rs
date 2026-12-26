@@ -1431,6 +1431,7 @@ impl Controller {
     /// Hands a wish to an agent, or to the one of `thread`, and says why when none took it.
     fn wish(&mut self, thread: Option<&str>, text: &str) -> bool {
         let asked = match thread {
+            _ if self.live.paused => Err("Live changes are paused. Resume them first".into()),
             Some(thread) => self.answer_live_agent(thread, text),
             None => self.ask_live_agent(text),
         };
