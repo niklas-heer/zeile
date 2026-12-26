@@ -3,7 +3,7 @@
 #![cfg(target_os = "macos")]
 
 use rune::{Env, Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode, Runtime};
-use zeile_core::{Keymap, KeymapPreset, Mode, TextDocument, Workspace};
+use zeile_core::{KeyInput, Keymap, KeymapPreset, Mode, TextDocument, Workspace};
 use zeile_protocol::live::LiveScope;
 use zeile_ui_rune::{
     AgentApprovalView, AgentComposer, AgentStudioCmd, AgentStudioView, AgentThreadDetail,
@@ -22,6 +22,10 @@ const OPTION_COMMAND: Mods = Mods {
     cmd: true,
     logo: true,
     ..OPTION
+};
+const COMMAND: Mods = Mods {
+    alt: false,
+    ..OPTION_COMMAND
 };
 
 fn runtime(edit: impl FnOnce(&mut SimpleHost), preset: KeymapPreset) -> Runtime<UiState> {
@@ -299,4 +303,29 @@ fn the_commit_message_takes_characters_and_the_amend_key() {
         last(&rt),
         Some(UiCommand::Git(GitWorkbenchCmd::ToggleAmend))
     );
+}
+
+#[test]
+fn command_i_opens_the_ask_field_in_every_home() {
+    let cmd_i = KeyInput {
+        super_key: true,
+        ..KeyInput::char('i')
+    };
+    for preset in KeymapPreset::ALL {
+        let mut rt = runtime(|_| {}, preset);
+        for mode in [Mode::Normal, Mode::Insert, Mode::Select] {
+            let keymap = host(&rt).workspace().keymap();
+            assert!(keymap.lookup(mode, &[cmd_i]).is_none(), "{preset}");
+        }
+        press(&mut rt, Key::Command('i'), COMMAND, Some('i'));
+        frames(&mut rt);
+        assert_eq!(focused(&rt).as_deref(), Some("live-ask-field"), "{preset}");
+        press(&mut rt, Key::Command('i'), COMMAND, Some('i'));
+        frames(&mut rt);
+        assert_ne!(focused(&rt).as_deref(), Some("live-ask-field"));
+    }
+    let mut rt = composing("");
+    press(&mut rt, Key::Command('i'), COMMAND, Some('i'));
+    frames(&mut rt);
+    assert_eq!(focused(&rt).as_deref(), Some("live-ask-field"));
 }

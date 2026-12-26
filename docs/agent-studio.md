@@ -86,7 +86,7 @@ The approval button handles requests an ACP agent sends to Zeile. Each CLI also 
 
 ## Let an agent change the window
 
-An agent can change Zeile while you keep working: add a panel, a status item or a command, or restyle the window. Press `Ctrl+Alt+Space`, type what you want in one line, such as “Show the longest functions of this file”, and press Enter. The agent works in the background and tells you in a notification when it is done.
+An agent can change Zeile while you keep working: add a panel, a status item or a command, or restyle the window. Press `Ctrl+Alt+Space` (`Cmd+I` on a Mac), type what you want in one line, such as “Show the longest functions of this file”, and press Enter. The agent works in the background and tells you in a notification when it is done.
 
 The first request starts a new thread with your default provider and lets that thread change the window. Later requests go to the same thread. If its agent is busy, Pi gets the request during its turn. Other agents get it after their turn.
 

@@ -29,7 +29,7 @@ use crate::theme::Theme;
 
 /// How the window names [`is_ask_chord`].
 const ASK_KEYS: &[&str] = if cfg!(target_os = "macos") {
-    &["⌃", "⌥", "Space"]
+    &["⌘", "I"]
 } else {
     &["Ctrl", "Alt", "Space"]
 };
@@ -121,7 +121,14 @@ pub(crate) fn way_out(s: &mut UiState, ev: &KeyEvent) -> bool {
 }
 
 /// `Ctrl+Alt+Space`. AltGr also arrives as `Ctrl+Alt`, and there it types a space.
+///
+/// macOS takes that key to switch the input source once there are two, so `⌘I` does the
+/// same there.
 fn is_ask_chord(ev: &KeyEvent, tx: &Tx) -> bool {
+    let m = ev.mods;
+    if cfg!(target_os = "macos") && ev.is_command('i') && !(m.shift || m.ctrl || m.alt) {
+        return true;
+    }
     let space = matches!(&ev.key, Key::Command(' '))
         || matches!(&ev.key, Key::Text(t) if t == " " || t == "\u{a0}");
     space && ev.mods.ctrl && ev.mods.alt && !tx.key_modifier_state().alt_graph()

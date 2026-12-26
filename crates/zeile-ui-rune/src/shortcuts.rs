@@ -134,7 +134,8 @@ fn local(keys: &str) -> String {
     match keys {
         "Alt+A / D" => format!("{} / {}", option_key::alt("A"), option_key::alt("D")),
         "Hold Alt" => "Hold ⌥".to_owned(),
-        "Ctrl+Alt+Space" => "⌃⌥Space".to_owned(),
+        // macOS may use the second one to switch the input source.
+        "Ctrl+Alt+Space" => "⌘I / ⌃⌥Space".to_owned(),
         "Ctrl+Alt+Esc" => "⌃⌥Esc".to_owned(),
         _ => keys
             .strip_prefix("Alt+")
