@@ -9,10 +9,10 @@ use std::time::Instant;
 use zeile_plugin_host::ApprovalRequest;
 use zeile_protocol::live::LivePlace;
 use zeile_protocol::{CapabilityKind, CapabilitySummary, capability_of};
-use zeile_ui_rune::{CapabilityAsk, LiveChangeState, LiveNews};
+use zeile_ui_rune::{CapabilityAsk, LiveNews};
 
+use super::side_of;
 use super::work::bare;
-use super::{Change, side_of};
 use crate::controller::Controller;
 
 /// A capability after "wants to".
@@ -148,10 +148,11 @@ impl Controller {
             return None;
         }
         let session = &self.live.sessions.of_thread(&news.thread)?.id;
-        let waits =
-            |c: &&Change| c.session == *session && !c.yours && c.state == LiveChangeState::Waiting;
-        let mut waiting = self.live.changes.iter().rev().filter(waits);
-        let request = waiting.find_map(|c| self.plugins.pending_approval(&c.module))?;
+        let theirs = |r: &ApprovalRequest| {
+            let live = self.plugins.plugin(&r.name).and_then(|p| p.live());
+            live.is_some_and(|l| l.session == *session) && !self.head_is_yours(&r.name)
+        };
+        let request = self.live_requests().find(theirs)?;
         Some(self.live_ask(&request)?.0.title)
     }
 

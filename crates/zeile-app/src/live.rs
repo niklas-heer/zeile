@@ -234,8 +234,15 @@ impl LiveState {
 
     fn record(&mut self, change: Change) {
         self.changes.push(change);
-        let extra = self.changes.len().saturating_sub(MAX_CHANGES);
-        self.changes.drain(..extra);
+        while self.changes.len() > MAX_CHANGES {
+            // What still waits for the person is needed for their answer.
+            let waits = |c: &Change| {
+                let newest = self.changes.iter().rfind(|other| other.module == c.module);
+                c.state == LiveChangeState::Waiting && newest.is_some_and(|n| n.id == c.id)
+            };
+            let oldest = self.changes.iter().position(|c| !waits(c));
+            self.changes.remove(oldest.unwrap_or_default());
+        }
         self.dirty = true;
     }
 
@@ -1670,10 +1677,15 @@ impl Controller {
         Some(LivePermission { client })
     }
 
+    /// What waits for the person's permission in live modules.
+    fn live_requests(&self) -> impl Iterator<Item = ApprovalRequest> {
+        let waiting = self.plugins.pending_approvals().into_iter();
+        waiting.filter(|r| self.is_live(&r.name) && !self.live.work.approving(&r.name))
+    }
+
     /// What the next prompt about a live change asks for.
     fn next_live_request(&self) -> Option<ApprovalRequest> {
-        let mut waiting = self.plugins.pending_approvals().into_iter();
-        waiting.find(|r| self.is_live(&r.name) && !self.live.work.approving(&r.name))
+        self.live_requests().next()
     }
 
     /// The person wants to see the question now.
@@ -1700,11 +1712,7 @@ impl Controller {
     }
 
     fn live_prompt_waits(&self) -> bool {
-        !self.live.paused
-            && self.live.changes.iter().any(|c| {
-                c.state == LiveChangeState::Waiting
-                    && self.plugins.pending_approval(&c.module).is_some()
-            })
+        !self.live.paused && self.next_live_request().is_some()
     }
 
     /// Whether the prompt for `plugin` may open now. Files the person changed themselves

@@ -19,6 +19,7 @@ use zeile_ui_rune::{
 };
 
 use super::work::{MAX_CLIENT_JOBS, MAX_SESSION_JOBS};
+use super::{Change, MAX_CHANGES};
 use crate::controller::{Controller, ControllerOptions};
 
 mod edit;
@@ -1540,6 +1541,40 @@ fn a_question_waits_in_the_bar_while_the_person_types() {
     // With nothing to ask there is nothing to see.
     w.press(LiveCmd::Review);
     assert!(w.c.capability_prompt().is_none());
+}
+
+#[test]
+fn a_question_outlives_the_changes_after_it() {
+    let mut w = Window::open("live-old-question");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let edits = acting(
+        "editor.propose_edit, editor.buffer_id",
+        "let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")",
+    );
+    w.module(&mut agent, put("mark", &edits, None, LivePlace::Right));
+    for _ in 0..=MAX_CHANGES {
+        let id = w.c.live.id();
+        w.c.live.record(Change {
+            id,
+            session: "someone".into(),
+            client: "Someone".into(),
+            module: String::new(),
+            note: String::new(),
+            generation: 0,
+            state: LiveChangeState::Applied,
+            yours: false,
+            before: Default::default(),
+        });
+    }
+    assert_eq!(w.c.live.changes.len(), MAX_CHANGES);
+    w.c.studio.last_input = Some(Instant::now());
+    w.frame();
+    let asks = w.ui().permission.clone().map(|p| p.client);
+    assert_eq!(asks.as_deref(), Some("Agent"));
+    w.say_yes();
+    w.until("the start", |w| w.docked("live_mark"));
+    let change = w.ui().changes.iter().find(|c| c.module == "live_mark");
+    assert_eq!(change.unwrap().state, LiveChangeState::Applied);
 }
 
 #[test]
