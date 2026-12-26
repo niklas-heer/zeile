@@ -79,6 +79,7 @@ pub(super) fn card(s: &UiState, t: &Theme, cx: &Cx<UiState>, layout: &EditorLayo
     let head = match news {
         LiveNews { needs: Some(_), .. } => format!("{client} needs your permission"),
         LiveNews { failed: true, .. } => format!("{client} could not finish"),
+        LiveNews { stopped: true, .. } => format!("{client} stopped"),
         LiveNews { asks: true, .. } => format!("{client} asks"),
         _ => format!("{client} is done"),
     };
@@ -99,7 +100,9 @@ pub(super) fn card(s: &UiState, t: &Theme, cx: &Cx<UiState>, layout: &EditorLayo
         }));
     }
     let (label, again) = match news {
-        LiveNews { failed: true, .. } => ("Ask again", plain(&news.wish, ask::MAX_CHARS)),
+        LiveNews { failed: true, .. } | LiveNews { stopped: true, .. } => {
+            ("Ask again", news.wish.clone())
+        }
         LiveNews { asks: true, .. } => ("Answer", String::new()),
         _ => ("Ask for more", String::new()),
     };

@@ -88,6 +88,8 @@ pub struct LiveNews {
     pub needs: Option<String>,
     /// `text` is the reason why it could not finish.
     pub failed: bool,
+    /// The person stopped it before it got to `wish`.
+    pub stopped: bool,
     /// The modules it changed for this wish, by plugin name, the latest first.
     pub modules: Vec<String>,
 }

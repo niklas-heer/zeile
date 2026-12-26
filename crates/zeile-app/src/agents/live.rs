@@ -314,11 +314,10 @@ impl Controller {
     }
 
     /// The person pressed Stop in the bar. A wish that waited behind this turn goes too: out
-    /// of sight it would only be in the way. The field still remembers it.
+    /// of sight it would only be in the way. The card offers it again.
     pub(crate) fn stop_live_agent(&mut self, id: &str) {
-        if self.agents.queued.get(id).is_some_and(|q| q.ask) {
-            self.agents.queued.remove(id);
-        }
+        let waits = self.agents.queued.get(id).is_some_and(|q| q.ask);
+        let dropped = waits.then(|| self.agents.queued.remove(id)).flatten();
         let provider = self.agents.thread(id).map(|t| t.provider_id.clone());
         let name = self.agents.agent_name(&provider.unwrap_or_default());
         self.stop_agent_thread(id);
@@ -326,6 +325,18 @@ impl Controller {
             Severity::Info,
             format!("Stopped {name}. What it changed so far stays."),
         );
+        if let Some(dropped) = dropped {
+            let first = dropped.text.lines().next().unwrap_or_default();
+            let news = LiveNews {
+                client: name,
+                text: format!("It did not get to “{}”.", cut(first, ANSWER_CHARS / 2)),
+                wish: dropped.text,
+                stopped: true,
+                ..LiveNews::default()
+            };
+            let mark = self.live_mark();
+            self.show_live_news(id, mark, news);
+        }
         self.agents_changed();
     }
 
@@ -1365,7 +1376,7 @@ exit "$(cat end-$n)"
             note: String::new(),
         };
         t.call(&mut agent, put).unwrap();
-        // A wish that waits behind the turn goes with it.
+        // A wish that waits behind the turn goes with it, but not without a word.
         t.c.ask_live_agent("Bigger").unwrap();
         let session = shown(&t).session;
         t.c.live_command(LiveCmd::Stop { session });
@@ -1375,10 +1386,17 @@ exit "$(cat end-$n)"
         let ui = t.c.live_ui().unwrap();
         assert!(ui.clients.is_empty(), "{:?}", ui.clients);
         assert_eq!(ui.changes.len(), 1, "what it made stays");
-        assert_eq!(ui.news, None, "the person knows");
+        let news = ui.news.clone().unwrap();
+        assert!(news.stopped && !news.failed);
+        assert_eq!(news.wish, "Bigger");
+        assert_eq!(news.text, "It did not get to “Bigger”.");
         assert!(t.c.agents.queued.is_empty());
         // The next wish goes to the same thread.
-        t.c.ask_live_agent("Smaller").unwrap();
+        let thread = news.thread;
+        t.c.live_command(LiveCmd::Answer {
+            thread,
+            text: "Smaller".into(),
+        });
         assert_eq!(t.c.agents.threads.len(), 1);
     }
 

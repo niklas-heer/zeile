@@ -182,10 +182,13 @@ struct News {
 }
 
 impl News {
-    /// A question and a failure wait for the person.
+    /// A question, a failure and a wish that was dropped wait for the person.
     fn until(&self) -> Option<Instant> {
         self.met
-            .filter(|_| !self.view.asks && !self.view.failed && self.view.needs.is_none())
+            .filter(|_| {
+                let v = &self.view;
+                !v.asks && !v.failed && !v.stopped && v.needs.is_none()
+            })
             .map(|met| met + NEWS_FOR)
     }
 }

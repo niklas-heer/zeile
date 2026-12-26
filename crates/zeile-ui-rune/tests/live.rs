@@ -1707,7 +1707,7 @@ fn after_a_failure_the_wish_can_be_sent_again_as_it_was() {
     );
     click(&mut rt, "live-news-ask");
     wait(&mut rt, 0.4);
-    assert_eq!(field(&rt), "A timer This is about the node `go`.");
+    assert_eq!(field(&rt), "A timer\n\nThis is about the node `go`.");
 }
 
 #[test]
@@ -2143,6 +2143,25 @@ fn a_question_stands_over_the_field_that_answers_it() {
         wait(&mut rt, 0.2);
         assert!(find(&rt, "live-ask-question").is_none());
     }
+}
+
+#[test]
+fn a_wish_that_stop_dropped_can_be_asked_again() {
+    let mut rt = runtime(LiveUi {
+        news: Some(LiveNews {
+            stopped: true,
+            wish: "Bigger".into(),
+            ..news("It did not get to “Bigger”.")
+        }),
+        ..connected(1)
+    });
+    assert_eq!(
+        el(&rt, "live-news").label.as_deref(),
+        Some("Claude stopped")
+    );
+    click(&mut rt, "live-news-ask");
+    wait(&mut rt, 0.3);
+    assert_eq!(field(&rt), "Bigger");
 }
 
 #[test]

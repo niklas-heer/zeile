@@ -86,7 +86,7 @@ pub(crate) struct Answered {
 impl Answered {
     /// Takes the place of what the agent said before it could know.
     pub(super) fn replace(self, news: &mut LiveNews) {
-        if news.failed {
+        if news.failed || news.stopped {
             return;
         }
         news.text = self.text;
@@ -135,6 +135,10 @@ impl Controller {
     /// What the agent whose card is up needs a yes for.
     fn news_needs(&self) -> Option<String> {
         let news = &self.live.news.as_ref()?.view;
+        if news.failed || news.stopped {
+            // The bar has the question. What went wrong is said only here.
+            return None;
+        }
         let session = &self.live.sessions.of_thread(&news.thread)?.id;
         let waits =
             |c: &&Change| c.session == *session && !c.yours && c.state == LiveChangeState::Waiting;

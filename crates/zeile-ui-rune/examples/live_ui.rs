@@ -4,7 +4,7 @@
 //! example `... -- card light --snap card.png --size 1280x800 --scale 2 --settle`. Scenes:
 //! `bar`, `idle`, `card`, `paused`, `ask`, `eval`, `grant`, `waiting`, `approve`, `keep`,
 //! `pulse`, `follow`, `edit`, `conflict`, `first`, `nobody`, `working`, `news`,
-//! `question`, `failed`, `start`, `permission`.
+//! `question`, `failed`, `start`, `permission`, `stopped`.
 
 use std::path::PathBuf;
 
@@ -287,6 +287,17 @@ fn stage(host: &mut SimpleHost, scene: &str) {
             }
         }
         "paused" => live.paused = true,
+        "stopped" => {
+            live.news = Some(LiveNews {
+                id: 1,
+                thread: "t1".to_owned(),
+                client: "Claude".to_owned(),
+                text: "It did not get to “Make the digits bigger”.".to_owned(),
+                wish: "Make the digits bigger".to_owned(),
+                stopped: true,
+                ..LiveNews::default()
+            });
+        }
         "permission" => {
             live.changes[3].state = LiveChangeState::Waiting;
             live.permission = Some(LivePermission {
