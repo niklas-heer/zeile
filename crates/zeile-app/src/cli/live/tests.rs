@@ -511,6 +511,10 @@ fn exit_codes_tell_a_refusal_from_a_missing_editor() {
     let (code, out, _) = cli(&nobody, &["status", "--json"]);
     assert_eq!(code, NO_SESSION);
     assert!(out.contains("\"no_editor\""));
+    // The manual needs neither.
+    let (code, out, _) = cli(&nobody, &["api", "UiNode"]);
+    assert_eq!(code, OK);
+    assert!(out.contains("UiNode"), "{out}");
     let (code, _, err) = cli(&env, &["status", "--instance", "1"]);
     assert_eq!(code, NO_SESSION);
     assert!(err.contains("process id 1"), "{err}");

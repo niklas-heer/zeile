@@ -831,6 +831,16 @@ fn live(env: &LiveEnv, args: &[String], out: &mut dyn Write, err: &mut dyn Write
         }
         code
     };
+    // Reading the manual needs no window, and nobody's permission.
+    if let Some(Ask::Request(LiveRequest::Api { query })) = &ask {
+        let text = guide::api(query);
+        let _ = if options.json {
+            writeln!(out, "{}", json!({ "ok": LiveAnswer::Text { text } }))
+        } else {
+            writeln!(out, "{text}")
+        };
+        return OK;
+    }
     let (session, welcome) = match open(env, options.instance, err) {
         Ok(opened) => opened,
         Err(e) => return fail(&e, NO_SESSION, out, err),

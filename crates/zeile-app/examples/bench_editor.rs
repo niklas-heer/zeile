@@ -2675,6 +2675,218 @@ fn bench_frame_suite(cli: &CliConfig, scale: ScaleConfig) -> Vec<BenchResult> {
     out
 }
 
+// ----- Live sessions --------------------------------------------------------
+
+const LIVE_BENCHMARKS: &[&str] = &[
+    "live_put_small",
+    "live_put_small_frame",
+    "live_put_500_lines",
+    "live_put_500_lines_frame",
+    "live_typing_frame",
+];
+/// A display at 120 Hz.
+const LIVE_FRAME: Duration = Duration::from_micros(8_333);
+
+/// A panel that reads the open file, padded with `rows` working functions of seven lines
+/// that all end up in the view.
+fn live_module(title: &str, rows: usize) -> String {
+    let mut source = String::from(
+        r#"import editor
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope(json: "0") }
+pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope {
+    match ev {
+        editor.Event::Action(a) => editor.StateEnvelope(json: a.name),
+        _ => state,
+    }
+}
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.line_count] {
+    let mut rows: List<editor.UiNode> = []
+    rows.push(editor.UiNode(id: "lines", kind: editor.NodeKind::Metric, text: "Lines",
+        detail: editor.line_count().to_string()))
+"#,
+    );
+    for i in 0..rows {
+        source.push_str(&format!("    rows.push(row_{i}(state.json))\n"));
+    }
+    source.push_str(&format!(
+        "    editor.PluginView(title: \"{title}\", panel: editor.list_panel(\"sidebar\", rows))\n}}\n"
+    ));
+    for i in 0..rows {
+        source.push_str(&format!(
+            r#"pure fn row_{i}(chosen: String) -> editor.UiNode {{
+    let id = "row_{i}"
+    let count = if chosen == id {{ 100 }} else {{ {i} }}
+    editor.UiNode(id: id, kind: editor.NodeKind::ListItem, text: "Row " + count.to_string(),
+        face: if chosen == id {{ editor.Face::Accent }} else {{ editor.Face::Muted }}, action: Some(editor.Action(name: id)))
+}}
+"#
+        ));
+    }
+    source
+}
+
+/// Someone types into a file on a 120 Hz display while an agent changes a panel.
+struct LiveBench {
+    editor: FrameEditor,
+    client: zeile_services::live::LiveClient,
+}
+
+impl LiveBench {
+    fn new() -> Self {
+        use zeile_protocol::live::{LIVE_PROTOCOL, LiveRequest, LiveScope};
+        use zeile_ui_rune::{LiveCmd, UiCommand};
+
+        let mut editor = FrameEditor::new("live");
+        let dir = editor.dir.path().join("run");
+        fs::create_dir_all(&dir).expect("create live dir");
+        editor.c.start_live(&dir).expect("offer live sessions");
+        let socket = zeile_services::live::live_instances(&dir)[0].socket.clone();
+        let mut client = zeile_services::live::LiveClient::connect(&socket).expect("connect");
+        let hello = client
+            .send(LiveRequest::Hello {
+                protocol: LIVE_PROTOCOL,
+                client: "Bench".into(),
+                token: None,
+                code: Some("GR7K".into()),
+            })
+            .expect("say hello");
+        let id = loop {
+            editor.frame();
+            if let Some(grant) = editor.c.live().and_then(|ui| ui.grant.clone()) {
+                break grant.id;
+            }
+        };
+        let scope = LiveScope::Interface;
+        editor
+            .c
+            .command(UiCommand::Live(LiveCmd::Grant { id, scope }));
+        client.wait(hello, Duration::from_secs(5)).expect("welcome");
+        Self { editor, client }
+    }
+
+    /// Types one letter and polls, as one frame does. Returns what that took and waits for
+    /// the next refresh of the display.
+    fn frame(&mut self) -> Duration {
+        let begun = Instant::now();
+        self.editor.c.handle_key(KeyInput::char('x'));
+        self.editor.frame();
+        if let Some(id) = self
+            .editor
+            .c
+            .live()
+            .and_then(|ui| ui.layout_request.as_ref().map(|r| r.id))
+        {
+            self.editor.c.live_layout(id, Vec::new());
+        }
+        let took = begun.elapsed();
+        std::thread::sleep(LIVE_FRAME.saturating_sub(took));
+        took
+    }
+
+    /// Puts a new version and types until it is on screen. Returns how long that took and
+    /// the longest frame meanwhile.
+    fn put(&mut self, rows: usize, n: usize, base: Option<u64>) -> (Duration, Duration) {
+        use zeile_protocol::live::{LiveAnswer, LivePlace, LiveRequest};
+        let title = format!("Version {n}");
+        let begun = Instant::now();
+        let id = self
+            .client
+            .send(LiveRequest::Put {
+                name: format!("rows_{rows}"),
+                source: live_module(&title, rows),
+                base,
+                place: Some(LivePlace::Right),
+                reset: false,
+                dry_run: false,
+                note: title.clone(),
+            })
+            .expect("put");
+        let mut longest = Duration::ZERO;
+        let visible = loop {
+            longest = longest.max(self.frame());
+            let name = format!("live_rows_{rows}");
+            let shown = self.editor.c.dock_panel(&name);
+            if shown.is_some_and(|panel| panel.title == title) {
+                break begun.elapsed();
+            }
+            if begun.elapsed() > Duration::from_secs(20) {
+                panic!("{:?}", self.client.wait(id, LIVE_FRAME));
+            }
+        };
+        // The frames that follow the swap belong to the change too.
+        for _ in 0..5 {
+            longest = longest.max(self.frame());
+        }
+        let answer = self
+            .client
+            .wait(id, Duration::from_secs(5))
+            .expect("answer");
+        assert!(matches!(answer, LiveAnswer::Module(m) if m.generation == base.unwrap_or(0) + 1));
+        (visible, longest)
+    }
+}
+
+fn bench_live_suite(cli: &CliConfig, scale: ScaleConfig) -> Vec<BenchResult> {
+    let mut live = LiveBench::new();
+    let mut out = Vec::new();
+    live.editor.c.handle_key(KeyInput::char('i'));
+    let mut report = |name: &str, description: &str, durations: &[Duration], lines: usize| {
+        if !matches_filter(cli, name) {
+            return;
+        }
+        let workload = WorkloadSize {
+            lines: Some(lines),
+            files: Some(FRAME_BUFFERS),
+            detail: "one letter typed in every frame of a loaded editor at 120 Hz".into(),
+            ..WorkloadSize::default()
+        };
+        let (timing, throughput, samples_ms) = compute_stats(durations, &workload);
+        out.push(BenchResult {
+            name: name.to_owned(),
+            category: "live".into(),
+            description: description.to_owned(),
+            status: "ok",
+            skip_reason: None,
+            warmups: scale.warmups,
+            samples: durations.len(),
+            workload,
+            timing_ms: Some(timing),
+            throughput: Some(throughput),
+            samples_ms,
+            assertions: vec!["every version appears while the document changes".into()],
+        });
+    };
+    for (name, rows) in [("live_put_small", 1), ("live_put_500_lines", 70)] {
+        let lines = live_module("Version 0", rows).lines().count();
+        let mut runs = Vec::new();
+        for n in 0..scale.warmups + scale.samples {
+            let base = u64::try_from(n).ok().filter(|n| *n > 0);
+            let run = live.put(rows, n, base);
+            if n >= scale.warmups {
+                runs.push(run);
+            }
+        }
+        let (visible, longest): (Vec<_>, Vec<_>) = runs.into_iter().unzip();
+        report(name, "From sending a module to seeing it", &visible, lines);
+        report(
+            &format!("{name}_frame"),
+            "The longest frame while a module changes",
+            &longest,
+            lines,
+        );
+    }
+    let quiet: Vec<_> = (0..scale.samples)
+        .map(|_| (0..20).map(|_| live.frame()).max().unwrap_or_default())
+        .collect();
+    report(
+        "live_typing_frame",
+        "The longest of twenty frames of typing without a change",
+        &quiet,
+        0,
+    );
+    out
+}
+
 // ----- Display helper for human output --------------------------------------
 
 fn format_workload_short(w: &WorkloadSize) -> String {
@@ -2772,6 +2984,11 @@ const ALL_BENCHMARKS: &[(&str, &str)] = &[
     ("plugin_snapshots", "frame"),
     ("extension_listing", "frame"),
     ("hot_reload_touched_file", "frame"),
+    ("live_put_small", "live"),
+    ("live_put_small_frame", "live"),
+    ("live_put_500_lines", "live"),
+    ("live_put_500_lines_frame", "live"),
+    ("live_typing_frame", "live"),
     ("ui_layout_code_100k", "ui_layout"),
     ("ui_layout_markdown_rich", "ui_layout"),
 ];
@@ -2937,6 +3154,10 @@ fn main() {
 
     if FRAME_BENCHMARKS.iter().any(|n| matches_filter(&cli, n)) {
         results.extend(bench_frame_suite(&cli, scale));
+    }
+
+    if LIVE_BENCHMARKS.iter().any(|n| matches_filter(&cli, n)) {
+        results.extend(bench_live_suite(&cli, scale));
     }
 
     if matches_filter(&cli, "ui_layout_code_100k") {
