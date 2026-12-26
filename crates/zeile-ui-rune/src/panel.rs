@@ -96,6 +96,24 @@ impl PanelInputs {
         let kept = splits.keys().filter(|key| of(key)).cloned();
         self.mounted_splits.borrow_mut().extend(kept);
     }
+    /// Hands the edits in the panel of `old` to that of `new`, which runs in its place.
+    pub(crate) fn rename(&self, old: &str, new: &str) {
+        fn all<V>(map: &RefCell<HashMap<String, V>>, old: &str, new: &str) {
+            let mut map = map.borrow_mut();
+            let keys = map.keys().filter_map(|key| {
+                let renamed = crate::dock::renamed(key, old, new)?;
+                Some((key.clone(), renamed))
+            });
+            for (key, renamed) in keys.collect::<Vec<_>>() {
+                if let Some(value) = map.remove(&key) {
+                    map.insert(renamed, value);
+                }
+            }
+        }
+        all(&self.entries, old, new);
+        all(&self.splits, old, new);
+        all(&self.drawing_sizes, old, new);
+    }
     pub(crate) fn drawing_size(&self, key: &str) -> Option<[f32; 2]> {
         self.mounted_drawings.borrow_mut().insert(key.to_owned());
         self.drawing_sizes.borrow().get(key).copied()

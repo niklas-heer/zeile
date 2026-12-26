@@ -471,3 +471,85 @@ fn a_sidebar_that_someone_opens_in_a_narrow_window_comes_over_the_code() {
     sidebar(&mut rt, Vec::new());
     assert!(!shows(&rt, "dock-sidebar-folded") && shows(&rt, "dock-0-folded"));
 }
+
+/// The next version of `plugin` runs in its place as `other`, or the plugin is back.
+fn stand_in(rt: &mut Runtime<UiState>, panels: &[(&str, SidebarSide)]) {
+    let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+    host.set_layout(EditorLayout {
+        panels: panels.iter().map(|&(n, s)| (n.to_owned(), s)).collect(),
+        ..EditorLayout::default()
+    });
+    host.set_docks(panels.iter().map(|(n, _)| panel(n)).collect());
+    settle(rt);
+}
+
+fn count(rt: &Runtime<UiState>, what: &str) -> usize {
+    let keys = |i: &i32| shows(rt, &format!("dock-{i}-{what}"));
+    (0..4).filter(keys).count()
+}
+
+#[test]
+fn a_live_change_of_a_kept_panel_has_its_tab_and_its_place_in_the_bar() {
+    let right = |names: [&'static str; 4]| names.map(|n| (n, SidebarSide::Right));
+    let kept = right(["a", "b", "c", "d"]);
+    let mut rt = window((900.0, 600.0), &kept, None);
+    assert!(shows(&rt, "d:field"));
+    // Behind a tab it stays there, and in front it stays in front.
+    for (panels, front) in [
+        (right(["a", "live_b", "c", "d"]), "d:field"),
+        (kept, "d:field"),
+        (right(["a", "b", "c", "live_d"]), "live_d:field"),
+        (kept, "d:field"),
+    ] {
+        stand_in(&mut rt, &panels);
+        assert!(shows(&rt, front), "{panels:?}");
+        assert_eq!((count(&rt, "tab"), count(&rt, "sidebar")), (4, 1));
+    }
+
+    // One that is open over the code stays open, and one in the bar stays there.
+    let two = [("a", SidebarSide::Right), ("b", SidebarSide::Right)];
+    let live = [("live_a", SidebarSide::Right), ("b", SidebarSide::Right)];
+    let mut rt = window((420.0, 400.0), &two, None);
+    rt.click("dock-0-folded");
+    settle(&mut rt);
+    for (panels, front) in [(live, "live_a:field"), (two, "a:field")] {
+        stand_in(&mut rt, &panels);
+        assert!(shows(&rt, front), "{panels:?}");
+        assert_eq!((count(&rt, "folded"), count(&rt, "sidebar")), (2, 1));
+    }
+    press(&mut rt, Key::Escape);
+    for panels in [live, two] {
+        stand_in(&mut rt, &panels);
+        assert_eq!((count(&rt, "folded"), count(&rt, "sidebar")), (2, 0));
+    }
+}
+
+#[test]
+fn a_kept_sidebar_that_comes_back_does_not_cover_the_code() {
+    let mut rt = window((600.0, 500.0), &[], Some(SidebarSide::Right));
+    assert!(!shows(&rt, "sidebar"));
+    for name in ["live_files", "files"] {
+        let host = rt.state.host_as_mut::<SimpleHost>().unwrap();
+        host.set_sidebar(vec![panel(name)]);
+        settle(&mut rt);
+        assert!(!shows(&rt, "sidebar"), "{name}");
+    }
+}
+
+#[test]
+fn typing_in_a_kept_panel_goes_on_when_a_change_takes_its_place() {
+    let kept = [("a", SidebarSide::Right)];
+    let live = [("live_a", SidebarSide::Right)];
+    let mut rt = window((900.0, 600.0), &kept, None);
+    rt.click("a:field");
+    settle(&mut rt);
+    for (panels, key) in [(live, "live_a:field:input"), (kept, "a:field:input")] {
+        press(&mut rt, Key::Text("!".into()));
+        stand_in(&mut rt, &panels);
+        assert_eq!(focused(&rt).as_deref(), Some(key));
+    }
+    press(&mut rt, Key::Text("!".into()));
+    let shown = rt.elements().into_iter().filter_map(|e| e.text);
+    let marks: usize = shown.map(|t| t.matches('!').count()).sum();
+    assert_eq!(marks, 3, "nothing typed is lost");
+}

@@ -438,18 +438,37 @@ pub(crate) fn sync_windows(s: &mut UiState, refresh: bool) -> bool {
         if handle.is_closed() {
             *window = Detached::default();
             changed = true;
-        } else if refresh
-            && let Some(name) = window.name.as_ref()
-            && (window.epoch != s.host.workspace_epoch()
-                || !s.host.chrome().layout.panels.contains_key(name)
-                || s.host.dock_panel(name).is_none())
-        {
-            handle.close();
-            window.name = None;
-            changed = true;
+        } else if refresh && let Some(name) = window.name.as_ref() {
+            let panels = &s.host.chrome().layout.panels;
+            let other = counterpart(name);
+            let next = if !panels.contains_key(name) && panels.contains_key(&other) {
+                other
+            } else {
+                name.clone()
+            };
+            if window.epoch != s.host.workspace_epoch()
+                || !panels.contains_key(&next)
+                || s.host.dock_panel(&next).is_none()
+            {
+                handle.close();
+                window.name = None;
+                changed = true;
+            } else if next != *name {
+                window.inputs.rename(name, &next);
+                window.name = Some(next);
+                changed = true;
+            }
         }
     }
     changed
+}
+
+/// The live module that runs in place of `plugin`, or the plugin that live module replaces.
+fn counterpart(plugin: &str) -> String {
+    match plugin.strip_prefix(LIVE_PREFIX) {
+        Some(kept) => kept.to_owned(),
+        None => format!("{LIVE_PREFIX}{plugin}"),
+    }
 }
 
 /// The panel in each slot. A panel stays in its slot while others come and go, so a live
@@ -466,10 +485,7 @@ pub(crate) fn slots(s: &UiState, layout: &EditorLayout) -> [Option<(String, Side
         if let Some(&side) = layout.panels.get(name) {
             return Some((name.clone(), side));
         }
-        let other = match name.strip_prefix(LIVE_PREFIX) {
-            Some(plugin) => plugin.to_owned(),
-            None => format!("{LIVE_PREFIX}{name}"),
-        };
+        let other = counterpart(name);
         let &side = layout.panels.get(&other).filter(|_| !docked(&other))?;
         Some((other, side))
     });
@@ -483,8 +499,19 @@ pub(crate) fn slots(s: &UiState, layout: &EditorLayout) -> [Option<(String, Side
     out
 }
 
-/// Notes which panels came, went or moved, and which one is the newest.
-pub(crate) fn sync_docks(s: &mut UiState) {
+/// Notes which panels came, went or moved, and which one is the newest. Returns the panels
+/// that another version took over, with its name.
+pub(crate) fn sync_docks(s: &mut UiState) -> Vec<(String, String)> {
+    let mut taken_over = Vec::new();
+    let mut took_over = |old: &DockState, next: &Option<(String, SidebarSide)>| {
+        let pair = old.identity.as_ref().zip(next.as_ref());
+        let pair = pair.filter(|((old, _), (new, _))| counterpart(old) == *new);
+        let Some(((old, was), (new, side))) = pair else {
+            return false;
+        };
+        taken_over.push((old.clone(), new.clone()));
+        was == side
+    };
     let slots = slots(s, &s.host.chrome().layout);
     let mut clock = s.docking.clock;
     let mut turn = || {
@@ -495,12 +522,7 @@ pub(crate) fn sync_docks(s: &mut UiState) {
         if next == dock.identity {
             continue;
         }
-        let plugin = |of: &Option<(String, SidebarSide)>| {
-            let (name, side) = of.as_ref()?;
-            let name = name.strip_prefix(LIVE_PREFIX).unwrap_or(name);
-            Some((name.to_owned(), *side))
-        };
-        if next.is_some() && plugin(&next) == plugin(&dock.identity) {
+        if took_over(dock, &next) {
             dock.identity = next;
         } else {
             *dock = DockState {
@@ -513,7 +535,9 @@ pub(crate) fn sync_docks(s: &mut UiState) {
     // Zen mode only puts the sidebar aside.
     if !s.host.chrome().zen_mode {
         let next = rail_panel(s).map(|p| (p.plugin.clone(), SidebarSide::default()));
-        if next != s.dock.identity {
+        if took_over(&s.dock, &next) {
+            s.dock.identity = next;
+        } else if next != s.dock.identity {
             // Nobody but the person opens the sidebar, so it may come over the code.
             // A live module only stands in for what they opened.
             let asked = s.docking.started
@@ -531,6 +555,22 @@ pub(crate) fn sync_docks(s: &mut UiState) {
     }
     s.docking.started = true;
     s.docking.clock = clock;
+    for (old, new) in &taken_over {
+        s.panel_inputs.rename(old, new);
+        for dock in s.extra_docks.iter_mut().chain([&mut s.dock]) {
+            let control = dock.last_control.as_mut();
+            if let Some((key, renamed)) = control.and_then(|k| Some((renamed(k, old, new)?, k))) {
+                *renamed = key;
+            }
+        }
+    }
+    taken_over
+}
+
+/// The key of the same control in the panel of `new`, if `key` is one in that of `old`.
+pub(crate) fn renamed(key: &str, old: &str, new: &str) -> Option<String> {
+    let rest = key.strip_prefix(old).filter(|rest| rest.starts_with(':'))?;
+    Some(format!("{new}{rest}"))
 }
 
 /// The panel in the sidebar rail.

@@ -1304,6 +1304,34 @@ fn the_way_out_works_in_a_detached_window() {
 }
 
 #[test]
+fn a_change_of_a_kept_panel_goes_on_in_the_window_of_the_panel() {
+    let show = |h: &mut SimpleHost, name: &str| {
+        h.set_layout(EditorLayout {
+            panels: [(name.into(), SidebarSide::Right)].into(),
+            ..EditorLayout::default()
+        });
+        let mut panel = panel();
+        panel.plugin = name.into();
+        h.set_docks(vec![panel]);
+    };
+    let mut rt = runtime_at(connected(1), SIZE, |h| show(h, "timer"));
+    rt.click("dock-0-detach");
+    wait(&mut rt, 0.4);
+    for name in ["live_timer", "timer"] {
+        show(rt.state.host_as_mut().unwrap(), name);
+        wait(&mut rt, 0.4);
+        assert!(find(&rt, "dock-0-sidebar").is_none(), "{name} shows once");
+        rt.with_window("zeile-panel-0", |w| {
+            wait(w, 0.4);
+            assert!(find(w, &format!("{name}:go")).is_some());
+            let marked = find(w, "live-byline-live_timer").is_some();
+            assert_eq!(marked, name == "live_timer");
+        })
+        .expect("the window stays");
+    }
+}
+
+#[test]
 fn zen_mode_keeps_the_line_free_too() {
     let mut rt = long_runtime(connected(1), SIZE);
     rt.state

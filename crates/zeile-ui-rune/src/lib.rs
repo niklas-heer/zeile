@@ -336,7 +336,13 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.sync_workspace_epoch();
     changed |= dock::sync_windows(s, changed);
     if changed {
-        dock::sync_docks(s);
+        for (old, new) in dock::sync_docks(s) {
+            // Whoever types in a panel goes on in the version that took it over.
+            let focused = tx.focused().and_then(|key| dock::renamed(key, &old, &new));
+            if let Some(key) = focused {
+                tx.focus_when_shown(key, tx.focus_visible());
+            }
+        }
     }
     if let Some(plugin) = s.host.take_panel_request() {
         dock::sync_docks(s);
