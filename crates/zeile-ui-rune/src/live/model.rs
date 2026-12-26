@@ -45,7 +45,7 @@ impl LiveUi {
             .iter()
             .rev()
             .find(|c| c.module == module)
-            .map(|c| c.client.as_str())
+            .map(|c| if c.yours { "you" } else { &c.client })
     }
 }
 
@@ -74,6 +74,8 @@ pub struct LiveChangeView {
     pub note: String,
     pub generation: u64,
     pub state: LiveChangeState,
+    /// The person wrote it.
+    pub yours: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -153,6 +155,10 @@ pub enum LiveCmd {
     /// Evaluate a Morrow expression, without the leading `=`, and report it in
     /// [`LiveUi::eval`].
     Eval(String),
+    /// Open the code of a module in a tab.
+    Edit {
+        module: String,
+    },
     /// Undo the latest change, or every change after `to`.
     Undo {
         to: Option<u64>,

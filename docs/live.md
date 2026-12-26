@@ -173,6 +173,7 @@ While a client is connected or a live module runs, a bar at the bottom of the wi
 | Action | What it does | Command line |
 | --- | --- | --- |
 | **Undo** | Takes back the last change: code, saved state and place. To go back further, click an older change in the bar and choose the button that undoes the newer ones. | `:live undo` |
+| **Edit code** | Opens the code of a module in a tab, so that you can [change it yourself](#edit-the-code-yourself). | `:live edit todos` |
 | **Pause** | Hides and stops all live modules and look changes, and refuses new ones. Your files are not affected. | `:live pause` |
 | **Resume** | Brings them back. | `:live resume` |
 | **Keep** | Turns live modules into plugins after you approve them. If only the look changed, it writes that to `config.mr`. | `:live keep` |
@@ -186,6 +187,22 @@ While a client is connected or a live module runs, a bar at the bottom of the wi
 If you wrote `config.mr` yourself, Zeile does not edit it. **Keep** then shows you the line to add.
 
 A live module stays when its client disconnects. You can still undo, keep or end it.
+
+## Edit the code yourself
+
+You do not need an agent for a small change to a module. Click its change in the bar and choose **Edit code**. You can also type `:live edit todos`, or search for “Edit live module” in the command palette. `:live edit` without a name opens the module that changed last.
+
+The code opens in a tab such as `todos.mr (live)`. Save it as you save a file, and Zeile checks it, runs its tests and replaces the running version. The state stays. The timeline lists the change as yours, and **Undo** takes it back.
+
+If the code has an error or a test fails, the running version stays. Zeile marks the line and checks again while you type. If your code needs another permission, Zeile asks you, as it does for an agent.
+
+An agent may change the same module while you edit it:
+
+- Without unsaved edits, the tab shows the new code at once.
+- With unsaved edits, your text stays. When you save, choose **Use Mine** to replace the agent's version, or **Use Theirs** to show it in the tab. You can undo both.
+- An agent that has not seen your version cannot replace it. It has to read your code first. It cannot undo your version or remove the module while your version runs.
+
+Your edits last as long as the module. To have them next time, choose **Keep**. The tab then becomes the file of the plugin. If the module goes away, your code stays in the tab as unsaved text.
 
 ## What a client may do
 
@@ -219,13 +236,13 @@ Clients connect through a socket in a private folder that only your user account
 
 - **The code has an error or one of its tests fails.** Nothing changes. The client gets the message with the line and column, and an agent usually fixes it on its own.
 - **A module fails while it runs.** After three failures in five seconds, Zeile goes back to the last version that worked and shows a message.
-- **Two changes overlap.** A client that started from an older version is refused, so it cannot overwrite a newer one.
+- **Two changes overlap.** Your unsaved edits stay, and Zeile asks which version you want. A client that started from an older version is refused, so it cannot overwrite a newer one.
 - **“no running Zeile accepts live sessions”.** Open a Zeile window first. `zeile live list` shows it when it is ready. The terminal must belong to the same user account.
 
 ## Limits
 
 - Live changes are lost when you quit Zeile, unless you keep them.
-- **Keep** installs the code and copies what the module stored with `editor.storage_set`. Its state starts again from `init`.
+- After **Keep**, the plugin goes on where the live module was. It takes over the state, running timers and what the module stored with `editor.storage_set`. The state itself is not saved, so after a restart the plugin starts from `init` with what it stored. It also starts from `init` if the module changed before you approved the plugin.
 - A client can run 16 modules at a time, each with up to 256 KiB of source. Up to four modules can sit at the edges of the window.
 - Undo goes back up to 20 versions of a module.
 - A new version of a module ends its [timers](events.md#timers). Start them again with its button.

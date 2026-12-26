@@ -41,6 +41,8 @@ pub struct TextDocument {
     language: LanguageId,
     /// Name shown for a buffer without a file path, such as `welcome.md`.
     display_name: Option<String>,
+    /// The text belongs to the host, which saves it: `:w` hands it over.
+    host_saves: bool,
     revision: Revision,
     saved_revision: Revision,
     successful_saves: u64,
@@ -63,6 +65,7 @@ impl TextDocument {
             text,
             language,
             display_name: None,
+            host_saves: false,
             revision: Revision(0),
             saved_revision: Revision(0),
             successful_saves: 0,
@@ -136,6 +139,35 @@ impl TextDocument {
     #[must_use]
     pub fn is_modified(&self) -> bool {
         self.revision != self.saved_revision
+    }
+
+    /// Whether saving asks the host with [`crate::CommandId::Save`] instead of writing a file.
+    #[must_use]
+    pub fn host_saves(&self) -> bool {
+        self.host_saves
+    }
+
+    pub fn set_host_saves(&mut self, on: bool) {
+        self.host_saves = on;
+    }
+
+    /// The host has the text as it was at `revision`.
+    pub fn mark_saved(&mut self, revision: Revision) {
+        self.saved_revision = revision;
+    }
+
+    /// Nobody has this text but the buffer, so closing it asks first.
+    pub fn mark_unsaved(&mut self) {
+        self.saved_revision = Revision(u64::MAX);
+    }
+
+    /// Turns a buffer the host saved into the file at `path`, which has the text that was
+    /// saved last. Edits since then stay unsaved.
+    pub fn continue_in_file(&mut self, path: impl AsRef<Path>) -> Result<(), LoadError> {
+        self.text.adopt_file_state(&DocumentText::load(path)?);
+        self.host_saves = false;
+        self.display_name = None;
+        Ok(())
     }
 
     #[must_use]
@@ -228,6 +260,7 @@ impl TextDocument {
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<SaveReport, SaveError> {
         let report = self.text.save_as(path)?;
         self.saved_revision = self.revision;
+        self.host_saves = false;
         self.successful_saves = self.successful_saves.wrapping_add(1);
         if self.language == LanguageId::Plain {
             self.language = self
@@ -1758,6 +1791,49 @@ impl Workspace {
         Ok(applied)
     }
 
+    /// Applies a change made outside the editor as one step of undo, and counts the text as
+    /// saved. Every view of the buffer keeps its caret and its first line where they were
+    /// in the text.
+    pub fn follow_change(
+        &mut self,
+        buffer_id: BufferId,
+        changes: ChangeSet,
+    ) -> Result<(), TransactionError> {
+        let Some(BufferKind::Text(doc)) = self.buffers.get_mut(&buffer_id) else {
+            return Err(TransactionError::ReadOnly);
+        };
+        let tops: Vec<(PaneId, ByteOffset)> = self
+            .panes
+            .values()
+            .filter(|p| p.buffer_id == buffer_id)
+            .map(|p| {
+                let line = p
+                    .scroll_top_line
+                    .min(doc.text.line_count().saturating_sub(1));
+                (p.id, doc.text.line_start_byte(LineIdx(line)))
+            })
+            .collect();
+        // What the person types next must not be undone together with it.
+        let typing = doc.history.is_group_open();
+        doc.end_undo_group();
+        let applied = self.apply_transaction(buffer_id, &Transaction::new(changes));
+        let Some(BufferKind::Text(doc)) = self.buffers.get_mut(&buffer_id) else {
+            return Err(TransactionError::ReadOnly);
+        };
+        if typing {
+            doc.begin_undo_group();
+        }
+        let applied = applied?;
+        doc.saved_revision = doc.revision;
+        for (id, top) in tops {
+            let top = applied.changes.map_offset(top, Affinity::After);
+            if let Some(pane) = self.panes.get_mut(&id) {
+                pane.scroll_top_line = doc.text.byte_to_line(top).0;
+            }
+        }
+        Ok(())
+    }
+
     // ----- folds -----
 
     /// Captures every fold on panes showing `buffer_id` as byte anchors, so
@@ -1874,6 +1950,79 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modal::{CommandId, CommandOutcome};
+    use crate::transaction::Edit;
+
+    #[test]
+    fn a_change_from_outside_keeps_the_caret_and_the_first_line() {
+        let mut ws = Workspace::new();
+        let id = ws.open_scratch("a.mr", "one\ntwo\nthree\nfour\n", LanguageId::Morrow);
+        let pane = ws.active_pane_id();
+        let p = ws.pane_mut(pane).unwrap();
+        p.scroll_top_line = 2;
+        p.selections = SelectionSet::single(ByteOffset(10));
+        let changes = ChangeSet::new(vec![
+            Edit::insert(ByteOffset(0), "zero\n"),
+            Edit::new(ByteOffset(14), ByteOffset(18), "vier"),
+        ])
+        .unwrap();
+        ws.follow_change(id, changes).unwrap();
+        let doc = ws.active_document().unwrap();
+        assert_eq!(doc.text().to_string(), "zero\none\ntwo\nthree\nvier\n");
+        assert!(!doc.is_modified());
+        let p = ws.pane(pane).unwrap();
+        assert_eq!(p.scroll_top_line, 3, "still at three");
+        assert_eq!(
+            p.selections
+                .primary()
+                .cursor(ws.active_document().unwrap().text()),
+            ByteOffset(15)
+        );
+        ws.execute_command_line("undo");
+        let doc = ws.active_document().unwrap();
+        assert_eq!(doc.text().to_string(), "one\ntwo\nthree\nfour\n");
+        assert!(doc.is_modified());
+    }
+
+    #[test]
+    fn the_host_saves_what_belongs_to_it() {
+        let mut ws = Workspace::new();
+        let id = ws.open_scratch("a.mr", "one", LanguageId::Morrow);
+        let Some(BufferKind::Text(doc)) = ws.buffer_mut(id) else {
+            panic!("a text buffer");
+        };
+        doc.set_host_saves(true);
+        doc.mark_unsaved();
+        let revision = doc.revision();
+        for (line, command) in [
+            ("w", CommandId::Save),
+            ("wq", CommandId::Save),
+            ("wa", CommandId::SaveAll),
+        ] {
+            let CommandOutcome::Host(request) = ws.execute_command_line(line) else {
+                panic!("{line} is for the host");
+            };
+            assert_eq!((request.command, request.buffer_id), (command, id));
+        }
+        assert!(ws.is_buffer_modified(id), "only the host says it is saved");
+        let Some(BufferKind::Text(doc)) = ws.buffer_mut(id) else {
+            panic!("a text buffer");
+        };
+        doc.mark_saved(revision);
+        assert!(!ws.is_buffer_modified(id));
+
+        let dir = std::env::temp_dir().join(format!("zeile-host-saves-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.mr");
+        assert_eq!(
+            ws.execute_command_line(&format!("w {}", path.display())),
+            CommandOutcome::Handled
+        );
+        let doc = ws.active_document().unwrap();
+        assert!(!doc.host_saves(), "it is an ordinary file now");
+        assert_eq!(doc.path(), Some(path.as_path()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn split_pane_keeps_focus_and_clamps_the_ratio() {

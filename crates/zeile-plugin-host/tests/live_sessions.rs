@@ -579,6 +579,54 @@ fn a_denied_change_is_gone_and_does_not_ask_again() {
 }
 
 #[test]
+fn the_persons_own_version_keeps_the_owner_and_makes_older_changes_stale() {
+    let mut sup = supervisor();
+    put(&mut sup, "c", &plain("agent"), None);
+    click(&mut sup, "live_c");
+    let edit = |sup: &PluginSupervisor, source: &str, base| {
+        sup.live_edit_job("live_c", source.to_owned(), base, snapshot())
+    };
+    let commit = |sup: &mut PluginSupervisor, job| {
+        let prepared = on_worker(job).unwrap();
+        done(sup.commit_live(prepared, None, String::new()).unwrap())
+    };
+
+    let agents = job(&sup, A, "c", &plain("agent again"), Some(1)).unwrap();
+    let mine = edit(&sup, &plain("mine"), 1).unwrap();
+    assert_eq!(commit(&mut sup, mine).generation, 2);
+    assert_eq!(title(&sup, "live_c"), "mine");
+    assert_eq!(version(&sup, "live_c"), 2, "it goes on where it was");
+    assert_eq!(sup.live_modules()[0].session, A);
+    // What the agent wrote against the old source cannot replace it.
+    let late = sup.commit_live(on_worker(agents).unwrap(), None, String::new());
+    let late = late.unwrap_err();
+    assert_eq!((late.code, late.current), (LiveErrorCode::Stale, Some(2)));
+    assert_eq!(title(&sup, "live_c"), "mine");
+    assert_eq!(
+        edit(&sup, &plain("late"), 1).unwrap_err().code,
+        LiveErrorCode::Stale
+    );
+
+    // More than the module may do asks, again also after a no.
+    let more = counter("more", 1, READS_TERMINAL, "");
+    for _ in 0..2 {
+        let base = sup.live_source("c").unwrap().0;
+        let job = edit(&sup, &more, base).unwrap();
+        assert!(matches!(
+            commit(&mut sup, job).health,
+            LiveHealth::NeedsApproval { .. }
+        ));
+        sup.deny_pending("live_c").unwrap();
+    }
+    assert_eq!(title(&sup, "live_c"), "mine");
+    assert!(edit(&sup, &"x".repeat(2 * 1024 * 1024), 2).is_err());
+    assert!(
+        sup.live_edit_job("live_other", plain("x"), 1, snapshot())
+            .is_err()
+    );
+}
+
+#[test]
 fn an_approved_change_that_does_not_start_stops_waiting() {
     let mut sup = supervisor();
     let broken = plain("x").replace(
@@ -1009,6 +1057,32 @@ fn installed_plugins_and_live_modules_keep_out_of_each_others_way() {
     assert_eq!(sup.reload_plugin("live_c"), Ok(ReloadOutcome::Unchanged));
     assert!(sup.reload_job("live_c").is_none());
     assert!(sup.lockfile().get("live_c").is_none());
+}
+
+#[test]
+fn an_installed_copy_takes_the_state_of_its_own_source_only() {
+    let mut sup = supervisor();
+    let source = fails_later("kept");
+    put(&mut sup, "c", &source, None);
+    click(&mut sup, "live_c");
+    for (name, text) in [("same", &source), ("other", &plain("kept"))] {
+        sup.load_from_source(name, text).unwrap();
+        sup.approve_plugin(name).unwrap();
+        assert_eq!(version(&sup, name), 1);
+    }
+    assert!(!sup.hand_over_state("live_c", "other", &snapshot()));
+    assert_eq!(version(&sup, "other"), 1);
+    assert!(sup.hand_over_state("live_c", "same", &snapshot()));
+    assert_eq!(version(&sup, "same"), 2);
+    assert_eq!(version(&sup, "live_c"), 2, "it goes on until it is removed");
+
+    // One it cannot draw is not taken, and is no failure of the copy.
+    click(&mut sup, "live_c");
+    assert!(!sup.hand_over_state("live_c", "same", &snapshot()));
+    let copy = sup.plugin("same").unwrap();
+    assert_eq!((copy.state.version, &copy.last_error), (2, &None));
+    sup.refresh_view("same", &snapshot()).unwrap();
+    assert!(!sup.hand_over_state("gone", "same", &snapshot()));
 }
 
 #[test]

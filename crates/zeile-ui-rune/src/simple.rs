@@ -132,7 +132,7 @@ impl SimpleHost {
                 live.paused = false;
             }
             LiveCmd::Grant { .. } | LiveCmd::Deny { .. } => live.grant = None,
-            LiveCmd::Ask(_) | LiveCmd::Eval(_) => {}
+            LiveCmd::Ask(_) | LiveCmd::Eval(_) | LiveCmd::Edit { .. } => {}
         }
     }
 

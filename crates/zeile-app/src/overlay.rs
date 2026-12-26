@@ -105,6 +105,8 @@ enum PaletteEntry {
     /// Opens the native environments chooser (presets + saved profiles).
     Environments,
     NewAgentThread,
+    /// Opens the code of a live module.
+    EditLive(String),
     ShortcutGuide,
     #[cfg(target_os = "macos")]
     CheckUpdates,
@@ -1578,7 +1580,7 @@ impl Controller {
                     .into_iter()
                     .map(|(r, c)| (r, PaletteEntry::Command(c)))
                     .collect();
-                for (score, row, entry) in application_rows(query) {
+                for (score, row, entry) in self.application_rows(query) {
                     let pos = rows
                         .iter()
                         .position(|(r, _)| {
@@ -1664,7 +1666,7 @@ impl Controller {
             self.palette_rows(query).into_iter().unzip();
         let mut entries: Vec<PaletteEntry> =
             commands.into_iter().map(PaletteEntry::Command).collect();
-        for (score, row, entry) in application_rows(query) {
+        for (score, row, entry) in self.application_rows(query) {
             let pos = if query.trim().is_empty() {
                 rows.len()
             } else {
@@ -1683,6 +1685,22 @@ impl Controller {
         }
         let status = format!("{} items", rows.len());
         (rows, entries, status)
+    }
+
+    /// [`application_rows`], and one row for each live module whose code can be edited.
+    fn application_rows(&self, query: &str) -> Vec<(i64, PickerRow, PaletteEntry)> {
+        let live = self.plugins.live_modules().into_iter().filter_map(|m| {
+            let name = crate::live::bare(&m.name);
+            application_row(
+                query,
+                &format!("Edit live module: {name}"),
+                &format!("live edit {name}"),
+                "live module code source",
+                "Live",
+                PaletteEntry::EditLive(m.name.clone()),
+            )
+        });
+        application_rows(query).chain(live).collect()
     }
 
     /// `,`: every setting of the catalog with its live value, best match first.
@@ -2189,6 +2207,9 @@ impl Controller {
                     }
                 }
                 Some(PaletteEntry::NewAgentThread) => self.start_studio_draft(),
+                Some(PaletteEntry::EditLive(name)) => {
+                    self.edit_live(Some(name));
+                }
                 Some(PaletteEntry::Environments) => self.open_environments(),
                 #[cfg(target_os = "macos")]
                 Some(PaletteEntry::InstallCli) if self.opts.system => zeile_app::install_mac_cli(),
@@ -2926,20 +2947,32 @@ fn application_rows(query: &str) -> impl Iterator<Item = (i64, PickerRow, Palett
     ]
     .into_iter()
     .filter_map(move |(label, detail, alias, category, entry)| {
-        let (score, matched) = palette_match(query, label)
-            .map(|(s, r)| (s + 1, r))
-            .or_else(|| palette_match(query, alias).map(|(s, _)| (s, Vec::new())))
-            .or_else(|| palette_match(query, detail).map(|(s, _)| (s, Vec::new())))?;
-        Some((
-            score,
-            PickerRow {
-                label: label.to_owned(),
-                detail: detail.to_owned(),
-                category: category.to_owned(),
-                matched,
-                ..PickerRow::default()
-            },
-            entry,
-        ))
+        application_row(query, label, detail, alias, category, entry)
     })
+}
+
+/// A row that is no command, if `query` names it.
+fn application_row(
+    query: &str,
+    label: &str,
+    detail: &str,
+    alias: &str,
+    category: &str,
+    entry: PaletteEntry,
+) -> Option<(i64, PickerRow, PaletteEntry)> {
+    let (score, matched) = palette_match(query, label)
+        .map(|(s, r)| (s + 1, r))
+        .or_else(|| palette_match(query, alias).map(|(s, _)| (s, Vec::new())))
+        .or_else(|| palette_match(query, detail).map(|(s, _)| (s, Vec::new())))?;
+    Some((
+        score,
+        PickerRow {
+            label: label.to_owned(),
+            detail: detail.to_owned(),
+            category: category.to_owned(),
+            matched,
+            ..PickerRow::default()
+        },
+        entry,
+    ))
 }

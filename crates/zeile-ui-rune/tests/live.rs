@@ -6,10 +6,10 @@ use zeile_core::{DocumentText, Mode, PaneId, SplitAxis, TextDocument, Workspace}
 use zeile_protocol::live::LiveScope;
 use zeile_protocol::{Action, EditorLayout, NodeKind, SidebarSide, UiDocument, UiNode};
 use zeile_ui_rune::{
-    AgentStudioView, CapabilityAsk, CapabilityPrompt, EditorHost, LaunchSpec, LiveChangeView,
-    LiveClientView, LiveCmd, LiveEvalView, LiveGrantPrompt, LiveLayoutRequest, LivePulse,
-    LivePulseTarget, LiveUi, SidebarPanel, SimpleHost, SurfaceItem, ThemePalette, UiCommand,
-    UiState,
+    AgentStudioView, CapabilityAsk, CapabilityPrompt, ConflictBanner, EditorHost, LaunchSpec,
+    LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView, LiveGrantPrompt,
+    LiveLayoutRequest, LivePulse, LivePulseTarget, LiveUi, SidebarPanel, SimpleHost, SurfaceItem,
+    ThemePalette, UiCommand, UiState,
 };
 
 const SIZE: (f32, f32) = (1280.0, 800.0);
@@ -819,6 +819,82 @@ fn the_keyboard_opens_and_leaves_a_change() {
     press(&mut rt, Key::Escape);
     wait(&mut rt, 0.1);
     assert!(focused(&rt).is_none(), "back in the text");
+}
+
+#[test]
+fn the_code_of_a_module_opens_and_takes_the_keyboard() {
+    let mut live = connected(3);
+    live.changes[1].module.clear();
+    live.changes[2].state = LiveChangeState::RolledBack("it failed".into());
+    let edit = LiveCmd::Edit {
+        module: "live_timer".into(),
+    };
+    let mut rt = runtime(live);
+    press(&mut rt, Key::Text("i".into()));
+    // A look has no code, and what was taken back is not what runs.
+    for id in [2, 3] {
+        click(&mut rt, &format!("live-chip-{id}"));
+        wait(&mut rt, 0.3);
+        assert!(find(&rt, &format!("live-change-{id}-edit")).is_none());
+    }
+    click(&mut rt, "live-change-1");
+    wait(&mut rt, 0.3);
+    click(&mut rt, "live-change-1-edit");
+    assert_eq!(live_commands(&rt), std::slice::from_ref(&edit));
+
+    press(&mut rt, Key::Function(6));
+    wait(&mut rt, 0.1);
+    while focused(&rt).as_deref() != Some("live-chip-1") {
+        press(&mut rt, Key::Tab);
+    }
+    press(&mut rt, Key::Enter);
+    wait(&mut rt, 0.4);
+    while focused(&rt).as_deref() != Some("live-change-1-edit") {
+        press(&mut rt, Key::Tab);
+    }
+    press(&mut rt, Key::Enter);
+    wait(&mut rt, 0.4);
+    assert_eq!(live_commands(&rt), [edit.clone(), edit]);
+    assert!(find(&rt, "live-card").is_none());
+    assert!(focused(&rt).is_none());
+    type_text(&mut rt, "ab");
+    assert!(text(&rt).starts_with("ab"), "typing goes to the tab");
+}
+
+#[test]
+fn the_person_picks_a_version_with_mouse_or_keyboard() {
+    for (key, reload) in [("conflict-reload", true), ("conflict-keep", false)] {
+        let banner = ConflictBanner {
+            path: "timer".into(),
+            live: Some("Claude\nCode".into()),
+        };
+        let show = |h: &mut SimpleHost| h.set_conflict(Some(banner.clone()));
+        let answered = |rt: &Runtime<UiState>| {
+            let answers = host(rt).commands().iter().filter_map(|c| match c {
+                UiCommand::ConflictDecision { reload_from_disk } => Some(*reload_from_disk),
+                _ => None,
+            });
+            answers.collect::<Vec<_>>()
+        };
+        let mut rt = runtime_at(connected(1), (420.0, 700.0), show);
+        assert_eq!(
+            el(&rt, "conflict-banner").label.as_deref(),
+            Some("Claude Code changed timer while you edited it")
+        );
+        click(&mut rt, key);
+        assert_eq!(answered(&rt), [reload]);
+
+        let mut rt = runtime_at(connected(1), SIZE, show);
+        press(&mut rt, Key::Function(6));
+        wait(&mut rt, 0.1);
+        while focused(&rt).as_deref() != Some(key) {
+            press(&mut rt, Key::Tab);
+        }
+        press(&mut rt, Key::Enter);
+        wait(&mut rt, 0.1);
+        assert_eq!(answered(&rt), [reload]);
+        assert!(focused(&rt).is_none(), "back in the text");
+    }
 }
 
 /// A document longer than the window, with the caret wherever the keys put it.

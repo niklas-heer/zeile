@@ -16,10 +16,13 @@ use zeile_plugin_host::{
     ApprovalRequest, EvalJob, HostSnapshot, LiveCommit, PrepareError, PrepareJob, Prepared,
     ReloadCommit, ReloadOutcome, eval_live, prepare,
 };
-use zeile_protocol::live::{LiveAnswer, LiveError, LiveErrorCode, LivePlace, live_plugin_name};
+use zeile_protocol::live::{
+    LiveAnswer, LiveError, LiveErrorCode, LiveHealth, LivePlace, live_plugin_name,
+};
 use zeile_ui_rune::UiWaker;
 
-use super::{Caller, Committed, PERSON};
+use super::edit::Edit;
+use super::{Author, Caller, Committed, PERSON};
 use crate::controller::Controller;
 use crate::plugins::{PartStates, named_reads};
 
@@ -33,6 +36,9 @@ const WORKER_STACK: usize = 8 * 1024 * 1024;
 pub(super) const MAX_CLIENT_JOBS: usize = 32;
 /// The share of one session, so that the others get their turn.
 pub(super) const MAX_SESSION_JOBS: usize = 8;
+
+/// What the timeline says about a version of the person.
+const EDITED: &str = "You edited the code";
 
 enum Job {
     Prepare(Box<PrepareJob>),
@@ -120,6 +126,8 @@ impl Worker {
 /// One change waiting for its turn.
 pub(super) enum Task {
     Put(Box<Put>),
+    /// The person's own version, from the tab they edit it in.
+    Edit(Box<Edit>),
     /// Start the version the person just approved, which reaches these externs.
     Start(BTreeSet<String>),
     /// Read a plugin's file again.
@@ -308,6 +316,14 @@ impl Controller {
         }
     }
 
+    /// The person's version goes before what clients sent, and only their latest one goes.
+    pub(super) fn queue_edit(&mut self, name: String, edit: Edit) {
+        let tasks = self.live.work.waiting.entry(name.clone()).or_default();
+        tasks.retain(|task| !matches!(task, Task::Edit(_)));
+        tasks.push_front(Task::Edit(Box::new(edit)));
+        self.start_next(&name);
+    }
+
     fn queue(&mut self, name: String, task: Task) {
         self.live
             .work
@@ -421,6 +437,18 @@ impl Controller {
                     scope,
                     snapshot,
                 )
+            }
+            Task::Edit(edit) => {
+                self.follow_live_modules();
+                // The module or the tab may have gone while the text waited.
+                let Some(base) = self.live_tab_base(edit.tab) else {
+                    return;
+                };
+                reaches = named_reads(&edit.source).map(str::to_owned).collect();
+                let (snapshot, parts) = self.live_snapshot(&name, "", &reaches);
+                seen = parts;
+                let source = std::mem::take(&mut edit.source);
+                self.plugins.live_edit_job(&name, source, base, snapshot)
             }
             Task::Start(approved) => {
                 reaches.clone_from(approved);
@@ -574,6 +602,7 @@ impl Controller {
     fn failed(&mut self, run: Running, e: LiveError) {
         let name = run.name;
         match run.task {
+            Task::Edit(edit) => self.live_edit_failed(&name, &edit, &e),
             Task::Put(put) => {
                 // An agent sends the next version after such an answer.
                 let fixing = matches!(e.code, LiveErrorCode::Compile | LiveErrorCode::Runtime)
@@ -586,6 +615,10 @@ impl Controller {
                 self.live
                     .sessions
                     .acted(&put.session, format!("{did} {}", bare(&name)));
+                let mut e = e;
+                if e.code == LiveErrorCode::Stale && self.head_is_yours(&name) {
+                    e.message += " The person edited it themselves: keep what they wrote.";
+                }
                 self.answer(put.caller, Err(e));
             }
             // The module's health has the reason, and its rollback is shown from there.
@@ -607,7 +640,7 @@ impl Controller {
     fn commit(&mut self, mut run: Running, prepared: Prepared) {
         let begun = Instant::now();
         let name = run.name.clone();
-        let (place, note, caller) = match &run.task {
+        let (place, note, author) = match &run.task {
             Task::Reload(_) | Task::Load(_) | Task::Approve(_) => {
                 return self.commit_file(run, prepared);
             }
@@ -636,7 +669,18 @@ impl Controller {
                     self.answer(caller, Ok(LiveAnswer::Module(Box::new(report))));
                     return;
                 }
-                (put.place.clone(), put.note.clone(), Some(put.caller))
+                (
+                    put.place.clone(),
+                    put.note.clone(),
+                    Author::Client(put.caller),
+                )
+            }
+            Task::Edit(_) => {
+                if self.live.paused {
+                    let e = "Live changes are paused. Resume them and save again.";
+                    return self.failed(run, error(LiveErrorCode::Paused, e));
+                }
+                (None, EDITED.to_owned(), Author::Person)
             }
             Task::Start(_) => {
                 if self.live.paused {
@@ -644,7 +688,7 @@ impl Controller {
                     self.live.held.push((name, run.task));
                     return;
                 }
-                (None, String::new(), None)
+                (None, String::new(), Author::Approved)
             }
         };
         let before = self.plugins.live_source(&name).map(|(n, _)| n);
@@ -652,15 +696,19 @@ impl Controller {
         match self.plugins.commit_live(prepared, place, note.clone()) {
             Ok(LiveCommit::Done(mut module)) => {
                 let change = Committed {
-                    new: before != Some(module.generation) || caller.is_none(),
-                    caller,
+                    new: before != Some(module.generation) || author == Author::Approved,
+                    author,
                     note,
                     place: was,
                 };
                 // What the person could have felt: every step on this thread.
                 module.timing.swap_us =
                     u64::try_from((run.ui_time + begun.elapsed()).as_micros()).unwrap_or(u64::MAX);
+                let waits = matches!(module.health, LiveHealth::NeedsApproval { .. });
                 self.live_committed(&name, module, change, &run.seen);
+                if let Task::Edit(edit) = &run.task {
+                    self.live_edit_done(&name, edit, waits);
+                }
             }
             Ok(LiveCommit::Again(job)) if run.rounds < MAX_ROUNDS => {
                 run.rounds += 1;
@@ -755,7 +803,7 @@ impl Controller {
 }
 
 /// `live_timer` as people call it.
-pub(super) fn bare(name: &str) -> &str {
+pub(crate) fn bare(name: &str) -> &str {
     name.strip_prefix(zeile_protocol::live::LIVE_PREFIX)
         .unwrap_or(name)
 }

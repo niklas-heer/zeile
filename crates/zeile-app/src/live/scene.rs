@@ -91,7 +91,7 @@ impl Controller {
         };
         let committed = Committed {
             new: true,
-            caller: None,
+            author: super::Author::Approved,
             note: change.note.into(),
             place: before,
         };

@@ -14,6 +14,7 @@
 //! - A change never moves focus, the caret or the scroll position. Panels come and go; the
 //!   keyboard stays where the person left it.
 
+mod edit;
 pub(crate) mod guide;
 mod keep;
 mod picture;
@@ -32,7 +33,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use zeile_core::Severity;
+use zeile_core::{BufferId, Severity};
 use zeile_plugin_host::playground::MAX_PLAYGROUND_EXPRESSION_BYTES;
 use zeile_plugin_host::{LiveRollback, LiveUndo};
 use zeile_protocol::live::{
@@ -47,7 +48,8 @@ use zeile_ui_rune::{
 };
 
 use self::style::Before;
-use self::work::{Put, Task, bare};
+pub(crate) use self::work::bare;
+use self::work::{Put, Task};
 use crate::controller::{Controller, PROMPT_GUARD};
 use crate::plugin_storage::Entries;
 use crate::plugins::PartStates;
@@ -56,6 +58,8 @@ use crate::replacements::Surface;
 /// The session name of the person in front of the window. No client can get it: theirs
 /// are numbered.
 pub(crate) const PERSON: &str = "you";
+/// The person as the author of a change.
+const YOU: &str = "You";
 /// Time one frame spends on requests before it lets the window paint.
 const CALL_BUDGET: Duration = Duration::from_millis(2);
 /// How long an answer waits to learn where its module was painted.
@@ -88,16 +92,27 @@ struct Change {
     note: String,
     generation: u64,
     state: LiveChangeState,
+    /// The person wrote it. `session` is the owner of the module.
+    yours: bool,
     /// For a change of style: what the session's overrides were.
     before: Before,
+}
+
+/// Who a change comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Author {
+    Client(Caller),
+    /// The person wrote it in a tab.
+    Person,
+    /// The person's approval started what waited.
+    Approved,
 }
 
 /// What committing a change means besides the module itself.
 struct Committed {
     /// The module did not run this version before.
     new: bool,
-    /// Who sent it; `None` when the person's approval started it.
-    caller: Option<Caller>,
+    author: Author,
     note: String,
     /// Where the module was before, if it existed.
     place: Option<LivePlace>,
@@ -142,6 +157,8 @@ pub(crate) struct LiveState {
     paused_panel: Option<String>,
     /// Installed copies that wait for approval.
     keeping: BTreeMap<String, keep::Keeping>,
+    /// Modules the person edits in a tab.
+    tabs: BTreeMap<BufferId, edit::Tab>,
     /// When the person last said no to a change.
     denied_at: Option<Instant>,
     /// Wishes that reached no agent, for the field to give them back.
@@ -192,6 +209,11 @@ impl LiveState {
         let extra = self.changes.len().saturating_sub(MAX_CHANGES);
         self.changes.drain(..extra);
         self.dirty = true;
+    }
+
+    /// The buffers are gone, and their ids are given out again.
+    pub(crate) fn forget_tabs(&mut self) {
+        self.tabs.clear();
     }
 
     pub(crate) fn storage(&self, module: &str) -> Arc<Entries> {
@@ -379,6 +401,7 @@ impl Controller {
         self.settle_live_style();
         self.retry_failing_modules();
         self.show_rollbacks();
+        self.follow_live_modules();
         self.review_live_prompt();
         self.expire_layout_waits(Instant::now());
         self.request_layout();
@@ -609,17 +632,20 @@ impl Controller {
                 self.undo_for_session(&session, name.as_deref())
             }
             LiveRequest::Remove { name } => {
-                self.plugins.remove_live(Some(&session), &name).map(|name| {
-                    self.live.changes.retain(|c| c.module != name);
-                    self.live_module_gone(&name);
-                    self.arrange_live_modules();
-                    self.live
-                        .sessions
-                        .acted(&session, format!("removed {}", bare(&name)));
-                    LiveAnswer::Text {
-                        text: format!("Removed {name}."),
-                    }
-                })
+                let own = self.own_module(&session, &name);
+                let own = own.and_then(|name| self.check_not_yours(&name));
+                own.and_then(|()| self.plugins.remove_live(Some(&session), &name))
+                    .map(|name| {
+                        self.live.changes.retain(|c| c.module != name);
+                        self.live_module_gone(&name);
+                        self.arrange_live_modules();
+                        self.live
+                            .sessions
+                            .acted(&session, format!("removed {}", bare(&name)));
+                        LiveAnswer::Text {
+                            text: format!("Removed {name}."),
+                        }
+                    })
             }
         };
         self.answer(caller, result);
@@ -719,7 +745,7 @@ impl Controller {
     ) {
         let Committed {
             new,
-            caller,
+            author,
             note,
             place: before,
         } = change;
@@ -733,7 +759,6 @@ impl Controller {
             .and_then(|p| p.live())
             .map(|live| live.session.clone())
             .unwrap_or_default();
-        let client = self.live.sessions.client(&session);
         // Whatever waited before was replaced by this change or started with it.
         let started = self
             .live
@@ -741,12 +766,17 @@ impl Controller {
             .iter()
             .position(|c| c.module == name && c.state == LiveChangeState::Waiting)
             .map(|i| self.live.changes.remove(i));
+        let (note, yours) = match started {
+            Some(old) if author == Author::Approved => (old.note, old.yours),
+            _ => (note, author == Author::Person),
+        };
+        let client = if yours {
+            YOU.to_owned()
+        } else {
+            self.live.sessions.client(&session)
+        };
         if new {
             let id = self.live.id();
-            let note = match started {
-                Some(old) if caller.is_none() => old.note,
-                _ => note,
-            };
             self.live.record(Change {
                 id,
                 session: session.clone(),
@@ -759,21 +789,23 @@ impl Controller {
                 } else {
                     LiveChangeState::Applied
                 },
+                yours,
                 before: Before::default(),
             });
             self.drop_expired_changes(name);
         }
-        self.live.sessions.acted(
-            &session,
-            if waiting {
-                format!("needs your permission for {}", bare(name))
+        if !yours {
+            let did = if waiting {
+                "needs your permission for"
             } else {
-                format!("changed {}", bare(name))
-            },
-        );
+                "changed"
+            };
+            let sessions = &mut self.live.sessions;
+            sessions.acted(&session, format!("{did} {}", bare(name)));
+        }
         if waiting {
             self.live.changed();
-            if let Some(caller) = caller {
+            if let Author::Client(caller) = author {
                 self.answer(caller, Ok(LiveAnswer::Module(module)));
             }
             return;
@@ -793,7 +825,7 @@ impl Controller {
                  first. Tell the person, or remove one."
             ))
         }));
-        if let Some(caller) = caller {
+        if let Author::Client(caller) = author {
             self.wait_for_layout(caller, Some(module));
         }
     }
@@ -1083,6 +1115,7 @@ impl Controller {
                 }
             }
             self.view_gates.remove(&name);
+            self.live_edit_refused(&name, Some(failed));
             let what = if started {
                 "Took back"
             } else {
@@ -1116,11 +1149,10 @@ impl Controller {
             self.own_module(session, name)?;
         }
         self.show_rollbacks();
-        let found = self
-            .live
-            .changes
-            .iter()
-            .rposition(|c| c.session == session && name.is_none_or(|n| c.module == n));
+        // Without a name it is about what the session did itself.
+        let meant = |c: &Change| name.map_or(!c.yours, |n| c.module == n);
+        let mut changes = self.live.changes.iter();
+        let found = changes.rposition(|c| c.session == session && meant(c));
         let Some(i) = found else {
             return Err(LiveError::new(
                 LiveErrorCode::NotFound,
@@ -1128,6 +1160,9 @@ impl Controller {
             ));
         };
         let module = self.live.changes[i].module.clone();
+        if !module.is_empty() {
+            self.check_not_yours(&module)?;
+        }
         self.undo_change(i, Some(session))?;
         self.live.sessions.acted(session, "undid a change".into());
         if module.is_empty() {
@@ -1139,6 +1174,21 @@ impl Controller {
                 text: format!("Removed {module}: that was its first change."),
             }),
         }
+    }
+
+    /// Refuses to take a version of `module` away that the person wrote.
+    fn check_not_yours(&self, module: &str) -> Result<(), LiveError> {
+        if !self.head_is_yours(module) {
+            return Ok(());
+        }
+        Err(LiveError::new(
+            LiveErrorCode::Denied,
+            format!(
+                "The person edited `{module}` themselves, so only they can take that back: \
+                 with Undo in the bar at the bottom. To change it, read its source and build \
+                 on that."
+            ),
+        ))
     }
 
     /// Takes back change `i`, the latest of its module.
@@ -1169,6 +1219,7 @@ impl Controller {
             LiveUndo::Restored {
                 generation, from, ..
             } => {
+                self.live_undone(&name);
                 // The version that came back runs under a new number.
                 for change in self.live.changes.iter_mut().filter(|c| c.module == name) {
                     if change.generation == from {
@@ -1316,6 +1367,9 @@ impl Controller {
                 }
             }
             LiveCmd::Eval(expression) => self.evaluate_line(expression),
+            LiveCmd::Edit { module } => {
+                self.edit_live(Some(&module));
+            }
             LiveCmd::Undo { to } => self.undo_live_changes(to),
             LiveCmd::Pause => self.pause_live(),
             LiveCmd::Resume => self.resume_live(),
@@ -1341,6 +1395,10 @@ impl Controller {
                 self.wish(rest.trim().to_owned());
                 self.publish_live();
             }
+            "edit" => {
+                let name = rest.trim();
+                self.edit_live((!name.is_empty()).then_some(name));
+            }
             "undo" => self.live_command(LiveCmd::Undo { to: None }),
             "pause" => self.live_command(LiveCmd::Pause),
             "resume" => self.live_command(LiveCmd::Resume),
@@ -1357,7 +1415,7 @@ impl Controller {
             "end" => self.live_command(LiveCmd::End { session: None }),
             _ => self.status(
                 Severity::Info,
-                "Usage: :live [ask TEXT|undo|pause|resume|keep|keep look|end]",
+                "Usage: :live [ask TEXT|edit [NAME]|undo|pause|resume|keep|keep look|end]",
             ),
         }
     }
@@ -1447,6 +1505,11 @@ impl Controller {
     /// The person said no to what waited for `name`.
     pub(crate) fn live_denied(&mut self, name: &str) {
         self.live.denied_at = Some(Instant::now());
+        let waited = self.live.changes.iter().rev();
+        let mut waited = waited.filter(|c| c.module == name && c.state == LiveChangeState::Waiting);
+        if waited.next().is_some_and(|c| c.yours) {
+            self.live_edit_refused(name, None);
+        }
         self.live
             .changes
             .retain(|c| c.module != name || c.state != LiveChangeState::Waiting);
@@ -1642,6 +1705,7 @@ impl Controller {
                     note: c.note.clone(),
                     generation: c.generation,
                     state: c.state.clone(),
+                    yours: c.yours,
                 })
                 .collect(),
             paused: live.paused,

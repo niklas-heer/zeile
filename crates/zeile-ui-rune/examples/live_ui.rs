@@ -3,7 +3,7 @@
 //! `cargo run -p zeile-ui-rune --example live_ui -- SCENE [light] [RUNE FLAGS...]`, for
 //! example `... -- card light --snap card.png --size 1280x800 --scale 2 --settle`. Scenes:
 //! `bar`, `idle`, `card`, `paused`, `ask`, `eval`, `grant`, `waiting`, `approve`, `keep`,
-//! `pulse`, `follow`.
+//! `pulse`, `follow`, `edit`, `conflict`.
 
 use std::path::PathBuf;
 
@@ -12,9 +12,9 @@ use zeile_display::{BufferDecorations, DisplayFace};
 use zeile_protocol::live::LIVE_PREFIX;
 use zeile_protocol::{Action, Face, NodeKind, UiDocument, UiNode, UiToast};
 use zeile_ui_rune::{
-    AgentFollowBanner, CapabilityAsk, CapabilityPrompt, LaunchSpec, LiveChangeState,
-    LiveChangeView, LiveClientView, LiveEvalView, LiveGrantPrompt, LivePulse, LivePulseTarget,
-    LiveUi, SidebarPanel, SimpleHost, SurfaceItem, ThemePalette,
+    AgentFollowBanner, CapabilityAsk, CapabilityPrompt, ConflictBanner, LaunchSpec,
+    LiveChangeState, LiveChangeView, LiveClientView, LiveEvalView, LiveGrantPrompt, LivePulse,
+    LivePulseTarget, LiveUi, SidebarPanel, SimpleHost, SurfaceItem, ThemePalette,
 };
 
 const SOURCE: &str = r#"//! Session bookkeeping for the focus timer.
@@ -191,6 +191,7 @@ fn change(id: u64, module: &str, note: &str) -> LiveChangeView {
         note: note.to_owned(),
         generation: id,
         state: LiveChangeState::Applied,
+        yours: false,
     }
 }
 
@@ -225,6 +226,20 @@ fn stage(host: &mut SimpleHost, scene: &str) {
         "card" => {
             live.changes[1].state = LiveChangeState::RolledBack("it failed five times".into());
             live.changes[2].state = LiveChangeState::Waiting;
+        }
+        "edit" | "conflict" => {
+            let mine = change(5, "timer", "You edited the code");
+            live.changes.push(LiveChangeView {
+                client: "You".to_owned(),
+                yours: true,
+                ..mine
+            });
+            if scene == "conflict" {
+                host.set_conflict(Some(ConflictBanner {
+                    path: "timer".to_owned(),
+                    live: Some("Claude".to_owned()),
+                }));
+            }
         }
         "paused" => live.paused = true,
         "eval" => {
