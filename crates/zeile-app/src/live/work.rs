@@ -441,7 +441,7 @@ impl Controller {
             Task::Edit(edit) => {
                 self.follow_live_modules();
                 // The module or the tab may have gone while the text waited.
-                let Some(base) = self.live_tab_base(edit.tab) else {
+                let Some(base) = self.live_edit_base(edit) else {
                     return;
                 };
                 let live = self.plugins.plugin(&name).and_then(|p| p.live());

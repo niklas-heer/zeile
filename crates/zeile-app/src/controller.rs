@@ -2885,10 +2885,9 @@ impl Controller {
         let Some((id, banner)) = self.conflict.take() else {
             return;
         };
-        if self.decide_live_conflict(id, reload) {
-            return;
-        }
-        if reload {
+        if banner.live.is_some() {
+            self.decide_live_conflict(id, reload);
+        } else if reload {
             self.reload_buffer(id);
         } else {
             self.status(

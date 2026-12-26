@@ -421,7 +421,7 @@ impl Controller {
         self.settle_live_style();
         self.retry_failing_modules();
         self.show_rollbacks();
-        self.follow_live_modules();
+        self.follow_live_tabs();
         self.review_live_prompt();
         self.expire_layout_waits(Instant::now());
         self.request_layout();
@@ -1201,7 +1201,7 @@ impl Controller {
                 }
             }
             self.view_gates.remove(&name);
-            self.live_edit_refused(&name, Some(failed));
+            self.live_edit_refused(&name, failed);
             let what = if started {
                 "Took back"
             } else {
@@ -1592,11 +1592,6 @@ impl Controller {
     /// The person said no to what waited for `name`.
     pub(crate) fn live_denied(&mut self, name: &str) {
         self.live.denied_at = Some(Instant::now());
-        let waited = self.live.changes.iter().rev();
-        let mut waited = waited.filter(|c| c.module == name && c.state == LiveChangeState::Waiting);
-        if waited.next().is_some_and(|c| c.yours) {
-            self.live_edit_refused(name, None);
-        }
         self.live
             .changes
             .retain(|c| c.module != name || c.state != LiveChangeState::Waiting);

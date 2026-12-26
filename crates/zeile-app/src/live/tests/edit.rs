@@ -2,6 +2,7 @@
 
 use zeile_core::{BufferId, ByteOffset, ChangeSet, Edit, Transaction};
 use zeile_core::{LogicalKey, TextDocument};
+use zeile_protocol::live::MAX_LIVE_SOURCE_BYTES;
 use zeile_ui_rune::ConflictBanner;
 
 use super::*;
@@ -393,8 +394,9 @@ fn more_than_the_module_may_do_asks_and_a_no_keeps_the_text() {
         if old != reads {
             w.retype(tab, &old, &reads);
         }
-        w.save(tab);
-        assert!(w.status_text().contains("your permission"));
+        w.line(":w");
+        w.until("the question", |w| w.status_text().contains("permission"));
+        assert!(w.unsaved(tab), "nothing runs it yet");
         w.rest();
         let ask = w.c.capability_prompt().expect("it asks").ask.clone();
         let ask = ask.unwrap();
@@ -491,6 +493,98 @@ fn the_code_is_reached_from_the_palette_and_a_command() {
 }
 
 #[test]
+fn a_save_that_finishes_late_leaves_a_copy_that_is_saved() {
+    let (mut w, _agent, tab) = Window::editing("live-edit-copy", &tally("One", 1));
+    w.retype(tab, "\"One\"", "\"Mine\"");
+    let release = w.c.hold_worker(true);
+    w.line(":w");
+    w.retype(tab, "\"Mine\"", "\"More\"");
+    let path = w.dir.join("work/copy.mr");
+    w.line(&format!(":w {}", path.display()));
+    assert!(!w.unsaved(tab));
+    drop(release);
+    w.until("the version of the person", |w| w.shown() == "Mine");
+    w.frame();
+    assert!(!w.unsaved(tab), "the file has this text");
+}
+
+#[test]
+fn a_save_that_finishes_late_marks_only_its_own_tab() {
+    for switch in [false, true] {
+        let (mut w, _agent, tab) = Window::editing("live-edit-late", &tally("One", 1));
+        w.retype(tab, "\"One\"", "\"Mine\"");
+        let sent = w.tab(tab).revision();
+        let release = w.c.hold_worker(true);
+        w.line(":w");
+        let path = w.dir.join("work/mine.mr");
+        w.line(&format!(":w {}", path.display()));
+        let other = if switch {
+            let next = w.dir.join("next");
+            std::fs::create_dir_all(&next).unwrap();
+            // The session of the next project would go to the state directory of the user.
+            w.c.opts.session_path = None;
+            w.c.open_recent_project(&next.display().to_string());
+            let note = next.join("note.txt");
+            std::fs::write(&note, "text").unwrap();
+            // The buffers of the next project get the same ids again.
+            while w.c.text_doc(tab).is_none() {
+                w.c.open_scratch("filler", "", LanguageId::Plain);
+            }
+            tab
+        } else {
+            tab
+        };
+        while w.tab(other).revision() < sent || !w.unsaved(other) {
+            let end = w.code(other).len();
+            let edit = Edit::new(ByteOffset(end), ByteOffset(end), "!");
+            let change = Transaction::new(ChangeSet::new(vec![edit]).unwrap());
+            w.c.ws.apply_transaction(other, &change).unwrap();
+        }
+        assert_eq!(w.tab(other).revision() == sent, switch);
+        drop(release);
+        w.until("the version of the person", |w| w.shown() == "Mine");
+        w.frame();
+        assert!(w.unsaved(other), "switched: {switch}");
+        // The code is still there for a tab of its own.
+        w.line(":live edit tally");
+        assert!(w.text().contains("\"Mine\""));
+    }
+}
+
+#[test]
+fn text_that_waits_for_a_yes_is_not_saved_yet() {
+    let (mut w, _agent, tab) = Window::editing("live-edit-waits", &tally("One", 1));
+    let reads = acting(
+        "editor.terminal_snapshot_json",
+        "let _ = editor.terminal_snapshot_json()",
+    );
+    w.retype(tab, &tally("One", 1), &reads);
+    w.line(":w");
+    w.until("the question", |w| w.status_text().contains("permission"));
+    // Closing it now would leave the text to an answer that may be no.
+    w.c.close_buffer(tab);
+    assert!(w.c.text_doc(tab).is_some() && w.toasted("has unsaved changes"));
+    assert!(!w.c.on_close_request());
+    w.key(KeyInput::new(LogicalKey::Escape));
+    // Saving again reminds them and sends nothing.
+    w.line(":w");
+    assert_eq!(w.ui().changes.len(), 2);
+    // Taking it back keeps the text, written against what runs.
+    w.press(LiveCmd::Undo { to: None });
+    assert!(w.unsaved(tab) && w.code(tab) == reads);
+    w.line(":w");
+    w.until("the question", |w| w.status_text().contains("permission"));
+    assert!(w.c.conflict().is_none());
+    // What they type while it waits is not part of what they allow.
+    w.retype(tab, "\"Go\"", "\"Now\"");
+    w.say_yes();
+    w.until("the yes", |w| w.shown() == "Acting");
+    w.frame();
+    assert!(w.unsaved(tab));
+    w.save(tab);
+}
+
+#[test]
 fn an_agent_cannot_take_the_persons_version_away_behind_a_question() {
     let (mut w, mut agent, tab) = Window::editing("live-edit-behind", &tally("One", 1));
     w.retype(tab, "\"One\"", "\"Mine\"");
@@ -584,4 +678,50 @@ fn an_agent_has_to_read_what_the_person_wrote() {
     assert_eq!((e.code, e.current), (LiveErrorCode::Stale, Some(5)));
     w.press(LiveCmd::Undo { to: None });
     w.module(&mut agent, change("tally", &old, 6));
+}
+
+#[test]
+fn a_question_about_a_live_tab_goes_when_it_becomes_a_file() {
+    let (mut w, mut agent, tab) = Window::editing("live-edit-detach", &tally("One", 1));
+    for polled in [false, true] {
+        w.line(":live edit tally");
+        let tab = if polled {
+            w.c.ws.active_buffer_id()
+        } else {
+            tab
+        };
+        w.retype(tab, "    ]))", "    ])) // Mine.");
+        let source = w.source(&mut agent);
+        let base = w.status(&mut agent).modules[0].generation;
+        let newer = source.replace("import editor\n", "import editor\n// Theirs.\n");
+        w.module(&mut agent, change("tally", &newer, base));
+        w.line(":w");
+        assert!(w.c.conflict().is_some());
+        let path = w.dir.join(format!("work/mine_{polled}.mr"));
+        w.c.ws
+            .execute_command_line(&format!("w {}", path.display()));
+        w.retype_quietly(tab, "// Mine.", "// Mine, later.");
+        if polled {
+            w.frame();
+            assert!(w.c.conflict().is_none());
+        }
+        w.c.command(UiCommand::ConflictDecision {
+            reload_from_disk: true,
+        });
+        assert!(w.code(tab).contains("// Mine, later."));
+        w.frame();
+    }
+}
+
+#[test]
+fn code_that_is_too_long_is_not_sent() {
+    let (mut w, _agent, tab) = Window::editing("live-edit-size", &tally("One", 1));
+    let end = w.code(tab);
+    let long = format!("{end}// {}\n", "x".repeat(MAX_LIVE_SOURCE_BYTES));
+    w.retype(tab, &end, &long);
+    w.line(":w");
+    let limit = format!("{} KiB is the most", MAX_LIVE_SOURCE_BYTES / 1024);
+    assert!(w.status_text().contains(&limit), "{}", w.status_text());
+    assert_eq!(w.c.live.work.awaited(), 0);
+    assert!(w.unsaved(tab));
 }

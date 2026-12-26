@@ -200,7 +200,7 @@ You do not need an agent for a small change to a module. Click its change in the
 
 The code opens in a tab such as `todos.mr (live)`. Save it as you save a file, and Zeile checks it, runs its tests and replaces the running version. The state stays. The timeline lists the change as yours, and **Undo** takes it back.
 
-If the code has an error or a test fails, the running version stays. Zeile marks the line and checks again while you type. If your code needs another permission, Zeile asks you, as it does for an agent.
+If the code has an error or a test fails, the running version stays. Zeile marks the line and checks again while you type. If your code needs another permission, Zeile asks you, as it does for an agent. Your text counts as unsaved until you say yes.
 
 An agent may change the same module while you edit it:
 
