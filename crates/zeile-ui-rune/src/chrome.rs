@@ -14,7 +14,12 @@ use crate::state::UiState;
 use crate::theme::Theme;
 
 /// The strip.
-pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
+///
+/// In a window of phone width the project and branch go first, then the words in the search
+/// field. The buttons and the way to the palette stay.
+pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo, width: f32) -> El {
+    let tight = width < 600.0;
+    let tiny = width < 460.0;
     let ws = s.host.workspace();
     let compact = chrome.compact_chrome;
     let open = |name: &str| chrome.open_plugins.iter().any(|p| p == name);
@@ -23,6 +28,7 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
     // Both sides are equally wide, which centres the search field. In a narrow window the
     // names and buttons keep their room and the field gives way.
     let names = match (plugin_items.is_some(), compact) {
+        _ if tight => 18.0,
         (true, _) => 60.0,
         (false, true) => 130.0,
         (false, false) => 156.0,
@@ -36,16 +42,13 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         .gap(if compact { 5.0 } else { 8.0 })
         .center_y()
         .child(brand_mark(t, compact))
-        .child(project_selector(t, chrome, open("projects"), compact))
-        .children(branch_badge(
-            t,
-            ws,
-            chrome,
-            s.host.git_workbench().is_some(),
-            compact,
-        ));
+        .children((!tight).then(|| project_selector(t, chrome, open("projects"), compact)))
+        .children(
+            branch_badge(t, ws, chrome, s.host.git_workbench().is_some(), compact)
+                .filter(|_| !tight),
+        );
     let palette_open = matches!(s.host.overlay(), Some(UiOverlay::Picker(_)));
-    let center = palette_launcher(t, ws, palette_open, compact);
+    let center = palette_launcher(t, ws, palette_open, compact, tiny);
     let agent_live = chrome.agent_running || chrome.agent_following;
     let button = if compact { 23.0 } else { 28.0 };
     let extra = if plugin_items.is_some() { 60.0 } else { 0.0 };
@@ -223,8 +226,20 @@ pub(crate) fn command_strip(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         .w_full()
         .h(strip_h(compact))
         .shrink_by(0.0)
-        .px(if compact { 8.0 } else { 10.0 })
-        .gap(if compact { 8.0 } else { 12.0 })
+        .px(if tiny {
+            6.0
+        } else if compact {
+            8.0
+        } else {
+            10.0
+        })
+        .gap(if tiny {
+            4.0
+        } else if compact {
+            8.0
+        } else {
+            12.0
+        })
         .center_y()
         .fill(t.chrome)
         // The hairline faces the panes, whichever edge the layout docks the strip to.
@@ -337,12 +352,16 @@ fn branch_badge(
 }
 
 /// The capsule that opens the command palette.
-fn palette_launcher(t: &Theme, ws: &Workspace, open: bool, compact: bool) -> El {
+fn palette_launcher(t: &Theme, ws: &Workspace, open: bool, compact: bool, icon: bool) -> El {
     let keys = hint_keys(ws, CommandId::OpenCommandPalette);
     let mut r = row()
         .key("palette-launcher")
-        .w(if compact { 360.0 } else { 440.0 })
-        .min_w(80.0)
+        .w(match (icon, compact) {
+            (true, _) => 30.0,
+            (_, true) => 360.0,
+            (_, false) => 440.0,
+        })
+        .min_w(if icon { 30.0 } else { 80.0 })
         .shrink()
         .h(if compact { 20.0 } else { 24.0 })
         .pl(if compact { 7.0 } else { 9.0 })
@@ -359,15 +378,18 @@ fn palette_launcher(t: &Theme, ws: &Workspace, open: bool, compact: bool) -> El 
             "search",
             if compact { 12.0 } else { 13.0 },
             t.dim,
-        ))
-        .child(
-            text("Search files, commands, symbols…")
-                .font(TextStyle::new(if compact { 11.5 } else { 12.0 }, 450.0))
-                .color(t.dim)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        );
+        ));
+    if icon {
+        return motion::quick(r.help("Search"));
+    }
+    r = r.child(
+        text("Search files, commands, symbols…")
+            .font(TextStyle::new(if compact { 11.5 } else { 12.0 }, 450.0))
+            .color(t.dim)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+    );
     if let Some(k) = keys {
         r = r.child(if compact {
             compact_keycaps(t, &k, "palette-keys")
