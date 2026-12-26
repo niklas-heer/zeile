@@ -13,8 +13,12 @@
 
 mod access;
 mod actions;
+#[cfg(test)]
+mod bench;
 mod catalog;
 mod lab;
+mod live;
+mod saver;
 mod stats;
 pub(crate) use stats::usage_report;
 use std::collections::BTreeMap;
@@ -31,7 +35,7 @@ use zeile_services::{
     ThreadStatus, create_thread_worktree, remove_thread_worktree,
 };
 use zeile_ui_rune::{
-    AgentApprovalView, AgentCompareView, AgentComposer, AgentField, AgentFilePill,
+    AgentApprovalView, AgentCompareView, AgentComposer, AgentField, AgentFilePill, AgentLive,
     AgentProjectGroup, AgentProviderView, AgentRole, AgentRuntimeMode, AgentStudioCmd,
     AgentStudioView, AgentThreadDetail, AgentThreadRow, AgentThreadState, AgentToolCallView,
     AgentTurnView,
@@ -120,6 +124,9 @@ fn status_payload(status: ThreadStatus) -> &'static str {
         ThreadStatus::Failed => "failed",
     }
 }
+
+/// How long streamed text may wait for a tool call or the turn's end before it is saved.
+const CHECKPOINT_SECS: f64 = 5.;
 
 const PLUGIN_TURN_CHARS: usize = 400;
 
@@ -260,7 +267,10 @@ pub(crate) fn worktree_slug(title: &str, id: &str) -> String {
 pub(crate) struct AgentStudio {
     /// The private thread store; `None` keeps threads in memory (tests, scenes, or a store
     /// that could not open).
-    store: Option<AgentThreadStore>,
+    store: Option<saver::Saver>,
+    /// Threads with streamed text the store has not been given yet.
+    unsaved: std::collections::BTreeSet<String>,
+    last_checkpoint: f64,
     /// Every thread, most recent first.
     pub(crate) threads: Vec<AgentThread>,
     /// The terms-of-service-safe providers found on this machine.
@@ -276,6 +286,7 @@ pub(crate) struct AgentStudio {
     pub(crate) model_menu: bool,
     catalog: catalog::Catalog,
     media: Vec<zeile_services::AgentAttachment>,
+    live: live::Live,
     steering: BTreeMap<String, String>,
     trial: lab::Trial,
     access: Option<access::Scan>,
@@ -307,6 +318,9 @@ pub(crate) struct AgentStudio {
 /// Never resolve the recipient or permissions from whichever composer is now open.
 struct FollowUp {
     interrupt: bool,
+    /// Typed into the Ask field.
+    ask: bool,
+    live: Option<zeile_protocol::live::LiveScope>,
     effort: String,
     text: String,
     media: Vec<zeile_services::AgentAttachment>,
@@ -315,6 +329,13 @@ struct FollowUp {
     model: String,
     mode: RuntimeMode,
     paused: bool,
+}
+
+impl Drop for AgentStudio {
+    fn drop(&mut self) {
+        // The saver writes what it was given when it is dropped in turn.
+        self.persist_streamed();
+    }
 }
 
 impl std::fmt::Debug for AgentStudio {
@@ -358,6 +379,7 @@ impl AgentStudio {
             input: String::new(),
             query: String::new(),
             notice: String::new(),
+            live: Default::default(),
             steering: Default::default(),
             trial: Default::default(),
             access: None,
@@ -367,7 +389,9 @@ impl AgentStudio {
             follow_thread_only: false,
             last_clock: 0.,
             drafts: BTreeMap::new(),
-            store,
+            store: store.map(saver::Saver::new),
+            unsaved: Default::default(),
+            last_checkpoint: 0.,
             threads,
             providers,
             active: String::new(),
@@ -459,11 +483,37 @@ impl AgentStudio {
             .any(|t| t.status == ThreadStatus::Working)
     }
 
-    /// Writes `id` to the store (no-op in memory). Returns the store's error.
+    /// Writes `id` to the store (no-op in memory) before returning the store's error. For
+    /// changes the caller takes back when they cannot be saved; a turn in progress uses
+    /// [`Self::persist_later`].
     pub(crate) fn persist(&self, id: &str) -> Result<(), String> {
         match (&self.store, self.thread(id)) {
-            (Some(store), Some(t)) => store.upsert_thread(t),
+            (Some(store), Some(t)) => store.save(t),
             _ => Ok(()),
+        }
+    }
+
+    /// Hands a copy of `id` to the store's worker. A failure shows in the status line.
+    fn persist_later(&mut self, id: &str) {
+        self.unsaved.remove(id);
+        if let (Some(store), Some(t)) = (&self.store, self.thread(id)) {
+            store.save_later(t.clone());
+        }
+    }
+
+    /// Hands over text that streamed in since the last tool call or turn end.
+    fn persist_streamed(&mut self) {
+        for id in std::mem::take(&mut self.unsaved) {
+            self.persist_later(&id);
+        }
+    }
+
+    /// Writes every pending change before returning. Must run before the process exits, which
+    /// may happen without running destructors.
+    pub(crate) fn flush(&mut self) {
+        self.persist_streamed();
+        if let Some(store) = &self.store {
+            store.flush();
         }
     }
 
@@ -472,6 +522,30 @@ impl AgentStudio {
         self.active.clone_from(&thread.id);
         self.threads.retain(|t| t.id != thread.id);
         self.threads.insert(0, thread);
+    }
+
+    /// `text` for thread `id` once its running turn is over, `None` without that thread.
+    fn follow_up(
+        &self,
+        id: &str,
+        text: String,
+        media: Vec<zeile_services::AgentAttachment>,
+        ask: bool,
+    ) -> Option<FollowUp> {
+        let t = self.thread(id)?;
+        Some(FollowUp {
+            interrupt: false,
+            ask,
+            live: self.live.scope(id),
+            effort: self.effort(&t.provider_id, &t.model),
+            text,
+            provider: t.provider_id.clone(),
+            binary: self.prefs.paths.get(&t.provider_id).cloned(),
+            model: t.model.clone(),
+            mode: t.runtime_mode,
+            media,
+            paused: false,
+        })
     }
 
     fn next_id(&mut self) -> String {
@@ -786,6 +860,7 @@ impl AgentStudio {
             show_providers: self.show_providers,
             provider_menu: self.provider_menu,
             model_menu: self.model_menu,
+            live: self.live_view(),
             compare,
         };
         self.describe_model(&mut view);
@@ -870,6 +945,7 @@ impl Controller {
             self.agents.notice.clear();
             self.agents.provider_menu = false;
             self.agents.model_menu = false;
+            self.agents.live.menu = false;
             self.agents.compare = None;
             self.agents.view = None;
             self.bump();
@@ -879,6 +955,14 @@ impl Controller {
     // Expensive history and catalog projections change on events. Only the
     // relative timestamps need a periodic refresh when Studio is idle.
     pub(crate) fn refresh_agent_clock(&mut self, now: f64) {
+        if let Some(e) = self.agents.store.as_ref().and_then(|s| s.take_error()) {
+            self.status(Severity::Warning, format!("agent threads: {e}"));
+        }
+        // A long answer without tool calls would otherwise be lost whole in a crash.
+        if (now - self.agents.last_checkpoint).abs() >= CHECKPOINT_SECS {
+            self.agents.last_checkpoint = now;
+            self.agents.persist_streamed();
+        }
         if self.agents.open && (now - self.agents.last_clock).abs() >= 15. {
             self.agents.last_clock = now;
             self.refresh_agent_view();
@@ -887,6 +971,7 @@ impl Controller {
 
     /// Rebuilds the view the UI reads (only while the studio is open).
     pub(crate) fn refresh_agent_view(&mut self) {
+        self.check_ask_target();
         if !self.agents.open {
             self.agents.view = None;
             return;
@@ -1023,6 +1108,7 @@ impl Controller {
         a.field = None;
         a.model_menu = false;
         a.provider_menu = false;
+        a.live.drop_draft();
     }
 
     fn agent_draft(&mut self, project: Option<PathBuf>) {
@@ -1140,8 +1226,11 @@ impl Controller {
         } else if !settled {
             self.agents.query.clear();
             self.select_agent_thread(id);
-        } else if self.agents.active == id {
-            self.show_agent_list(false);
+        } else {
+            self.end_agent_live(id);
+            if self.agents.active == id {
+                self.show_agent_list(false);
+            }
         }
     }
 
@@ -1185,6 +1274,8 @@ impl Controller {
                     | AgentStudioCmd::SelectProvider(_)
                     | AgentStudioCmd::SelectModel(_)
                     | AgentStudioCmd::CycleRuntimeMode
+                    | AgentStudioCmd::SetLive(_)
+                    | AgentStudioCmd::ToggleLiveMenu
                     | AgentStudioCmd::ToggleWorktree
                     | AgentStudioCmd::BeginField(_)
                     | AgentStudioCmd::DeleteThread(_)
@@ -1199,6 +1290,8 @@ impl Controller {
                     | AgentStudioCmd::SendPrompt
                     | AgentStudioCmd::Steer
                     | AgentStudioCmd::CycleRuntimeMode
+                    | AgentStudioCmd::SetLive(_)
+                    | AgentStudioCmd::ToggleLiveMenu
                     | AgentStudioCmd::ToggleWorktree
                     | AgentStudioCmd::StopThread
                     | AgentStudioCmd::Approve
@@ -1452,6 +1545,7 @@ impl Controller {
                         if self.agents.active.is_empty() {
                             self.agents.composer.model = model;
                             self.agents.composer.runtime = AgentRuntimeMode::Approval;
+                            self.agents.live.drop_draft();
                         }
                         self.agents.composer.provider_id = id.clone();
                         self.agents.show_providers = false;
@@ -1478,8 +1572,14 @@ impl Controller {
                 if let Some(t) = self.agents.thread_mut(&id) {
                     // Applies from the thread's next turn.
                     t.runtime_mode = runtime_from_ui(next);
-                    let _ = self.agents.persist(&id);
+                    self.agents.persist_later(&id);
                 }
+            }
+            AgentStudioCmd::SetLive(scope) => self.set_agent_live(scope),
+            AgentStudioCmd::ToggleLiveMenu => {
+                self.agents.live.menu = !self.agents.live.menu;
+                self.agents.provider_menu = false;
+                self.agents.model_menu = false;
             }
             AgentStudioCmd::ToggleWorktree => {
                 if self.agents.active.is_empty() {
@@ -1517,6 +1617,7 @@ impl Controller {
             AgentStudioCmd::ToggleProviderMenu => {
                 self.agents.provider_menu = !self.agents.provider_menu;
                 self.agents.model_menu = false;
+                self.agents.live.menu = false;
             }
             AgentStudioCmd::ToggleModelMenu => {
                 self.agents.model_menu = !self.agents.model_menu;
@@ -1526,10 +1627,12 @@ impl Controller {
                     self.scan_models(false, false);
                 }
                 self.agents.provider_menu = false;
+                self.agents.live.menu = false;
             }
             AgentStudioCmd::CloseMenus => {
                 self.agents.provider_menu = false;
                 self.agents.model_menu = false;
+                self.agents.live.menu = false;
             }
         }
         self.agents_changed();
@@ -1671,6 +1774,7 @@ impl Controller {
             ..AgentThread::default()
         });
         self.agents.draft_project = None;
+        self.agents.live.adopt_draft(&id);
         Ok(id)
     }
 
@@ -1729,18 +1833,10 @@ impl Controller {
                 a.notice = "One message is already queued. This draft stays here.".into();
                 return;
             }
-            let next = FollowUp {
-                interrupt: false,
-                effort: a.effort(&t.provider_id, &t.model),
-                text: prompt,
-                provider: t.provider_id.clone(),
-                binary: a.prefs.paths.get(&t.provider_id).cloned(),
-                model: t.model.clone(),
-                mode: t.runtime_mode,
-                media: std::mem::take(&mut a.media),
-                paused: false,
-            };
-            a.queued.insert(id, next);
+            let media = std::mem::take(&mut a.media);
+            if let Some(next) = a.follow_up(&id, prompt, media, false) {
+                a.queued.insert(id, next);
+            }
             a.composer.text.clear();
             a.local_result.clear();
             return;
@@ -1755,10 +1851,23 @@ impl Controller {
     fn start_studio_turn(
         &mut self,
         id: String,
-        mut prompt: String,
+        prompt: String,
         media: Vec<zeile_services::AgentAttachment>,
     ) {
+        self.start_turn(id, prompt, media, false);
+    }
+
+    /// Starts a turn with words of the person. `ask` marks a wish from the Ask field.
+    fn start_turn(
+        &mut self,
+        id: String,
+        mut prompt: String,
+        media: Vec<zeile_services::AgentAttachment>,
+        ask: bool,
+    ) {
+        self.forgive_live(&id);
         let live = self.agents_live();
+        let link = self.connect_agent(&id);
         let binary_override = self
             .agents
             .thread(&id)
@@ -1795,6 +1904,13 @@ impl Controller {
         t.status = ThreadStatus::Working;
         t.updated_ms = now;
         let attachments = zeile_services::AgentAttachment::prepare(&media, &mut prompt);
+        if ask {
+            prompt = live::with_ask_note(&prompt);
+        }
+        let (link, unconnected) = match link {
+            Ok(link) => (link, None),
+            Err(why) => (None, Some(why)),
+        };
         // Resolve the previous session model before inserting the new assistant row.
         let req = AgentRunRequest {
             effort,
@@ -1821,16 +1937,20 @@ impl Controller {
                 .map(|turn| turn.model.clone()),
             prompt,
             binary_override,
+            live: link,
         };
         let turn = assistant_turn(t);
         turn.effort.clone_from(&req.effort);
         turn.model.clone_from(&req.model);
-        if live && let Err(e) = self.hub.start_agent_turn(req) {
+        let started = match unconnected {
+            Some(why) => Err(why),
+            None if live => self.hub.start_agent_turn(req),
+            None => Ok(()),
+        };
+        if let Err(e) = started {
             self.apply_agent_event(&id, AgentStreamEvent::Failed(e));
         }
-        if let Err(e) = self.agents.persist(&id) {
-            self.status(Severity::Warning, format!("agent threads: {e}"));
-        }
+        self.agents.persist_later(&id);
         self.record_plugin_activity("agent");
     }
 
@@ -1863,9 +1983,10 @@ impl Controller {
                 self.toast("warning", "Worktree kept", &e);
             }
         }
+        self.end_agent_live(id);
         self.agents.threads.retain(|x| x.id != id);
         if let Some(store) = &self.agents.store
-            && let Err(e) = store.delete_thread(id)
+            && let Err(e) = store.delete(id)
         {
             self.status(Severity::Warning, format!("agent threads: {e}"));
         }
@@ -1874,6 +1995,7 @@ impl Controller {
         }
         self.agents.queued.remove(id);
         self.agents.unread.remove(id);
+        self.agents.unsaved.remove(id);
         self.agents.drafts.remove(id);
         self.agents.media_drafts.remove(id);
     }
@@ -1910,7 +2032,7 @@ impl Controller {
         if live {
             self.hub.respond_agent_approval(id, &pending.id, allow);
         }
-        let _ = self.agents.persist(id);
+        self.agents.persist_later(id);
         self.status(
             Severity::Info,
             if allow {
@@ -1933,6 +2055,7 @@ impl Controller {
     ) {
         let mut rebuild = false;
         let mut notify_plugins = false;
+        let mut changed = std::collections::BTreeSet::new();
         for (id, event) in events {
             let Some(thread) = self.agents.thread(&id) else {
                 continue;
@@ -1967,7 +2090,13 @@ impl Controller {
                 rebuild = true;
                 notify_plugins = true;
             }
-            self.apply_agent_event(&id, event);
+            if self.apply_event(&id, event) {
+                changed.insert(id);
+            }
+        }
+        // One copy per batch, however many tool calls arrived together.
+        for id in changed {
+            self.agents.persist_later(&id);
         }
         if rebuild {
             self.refresh_agent_view();
@@ -1980,6 +2109,13 @@ impl Controller {
 
     /// Applies one stream event to thread `id`, persisting everything but text deltas.
     pub(crate) fn apply_agent_event(&mut self, id: &str, event: AgentStreamEvent) {
+        if self.apply_event(id, event) {
+            self.agents.persist_later(id);
+        }
+    }
+
+    /// Returns whether the thread has to be saved now rather than at the next checkpoint.
+    fn apply_event(&mut self, id: &str, event: AgentStreamEvent) -> bool {
         let delta = matches!(event, AgentStreamEvent::Delta(_));
         let interrupted = matches!(&event,AgentStreamEvent::Failed(e) if e=="Agent turn cancelled"||e=="Stopped by you");
         let completed = matches!(event, AgentStreamEvent::Completed { .. });
@@ -1989,7 +2125,7 @@ impl Controller {
         let now = now_ms();
         {
             let Some(t) = self.agents.thread_mut(id) else {
-                return;
+                return false;
             };
             t.updated_ms = now;
             let started = t
@@ -2091,8 +2227,8 @@ impl Controller {
                 }
             }
         }
-        if !delta && let Err(e) = self.agents.persist(id) {
-            self.status(Severity::Warning, format!("agent threads: {e}"));
+        if delta && self.agents.store.is_some() && !self.agents.unsaved.contains(id) {
+            self.agents.unsaved.insert(id.to_owned());
         }
         if let Some(a) = approval {
             let title = self
@@ -2115,6 +2251,9 @@ impl Controller {
             }
         }
         if terminal {
+            self.disconnect_agent(id);
+            self.forget_asked(id);
+            self.report_asked_turn(id, interrupted);
             let a = &mut self.agents;
             if !a.open || a.active != id || a.show_providers || a.compare.is_some() {
                 a.unread.insert(id.into());
@@ -2138,16 +2277,21 @@ impl Controller {
                         && t.model == q.model
                         && a.effort(&t.provider_id, &t.model) == q.effort
                         && t.runtime_mode == q.mode
+                        && a.live.scope(id) == q.live
                         && a.prefs.paths.get(&q.provider) == q.binary.as_ref()
                 });
                 if (completed || (interrupted && q.interrupt)) && unchanged && !q.paused {
-                    self.start_studio_turn(id.into(), q.text, q.media);
+                    if q.ask {
+                        self.agents.live.ask(id);
+                    }
+                    self.start_turn(id.into(), q.text, q.media, q.ask);
                 } else {
                     q.paused = true;
                     a.queued.insert(id.into(), q);
                 }
             }
         }
+        !delta
     }
 
     /// The working directory of thread `id`: its worktree, else its project.
@@ -2380,6 +2524,49 @@ mod tests {
             ["failed", "failed", "done"]
         );
         assert!(c.agents.drafts.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn streamed_turns_reach_the_disk_without_a_wait_and_before_quitting() {
+        let dir = crate::test_dir("agent-durable");
+        let db = dir.join("private/threads.db");
+        let mut opts = crate::controller::ControllerOptions::isolated(&dir);
+        opts.agent_threads_path = Some(db.clone());
+        let mut c = Controller::new(opts);
+        c.agents.insert(AgentThread {
+            id: "t".into(),
+            project_path: dir.clone(),
+            provider_id: "claude".into(),
+            ..Default::default()
+        });
+        c.start_studio_turn("t".into(), "Review".into(), vec![]);
+        let saved = || AgentThreadStore::read_threads(&db).unwrap_or_default();
+        let wait_for = |done: &dyn Fn(&AgentThread) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !saved().first().is_some_and(done) {
+                assert!(std::time::Instant::now() < deadline, "{:?}", saved());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let delta = |s: &str| AgentStreamEvent::Delta(s.into());
+        c.on_agent_stream("t", delta("One"));
+        c.on_agent_stream("t", AgentStreamEvent::Completed { duration_ms: 5 });
+        wait_for(&|t| t.status == ThreadStatus::Done && t.turns[1].text == "One");
+        // Text alone waits for the checkpoint, which a running window reaches by itself.
+        c.start_studio_turn("t".into(), "More".into(), vec![]);
+        c.on_agent_stream("t", delta("Two"));
+        c.refresh_agent_clock(CHECKPOINT_SECS * 2.);
+        wait_for(&|t| t.turns.last().unwrap().text == "Two");
+        c.on_agent_stream("t", delta(" and three"));
+        c.agents.flush();
+        assert_eq!(saved()[0].turns.last().unwrap().text, "Two and three");
+        c.on_agent_stream("t", delta(" and four"));
+        drop(c);
+        assert_eq!(
+            saved()[0].turns.last().unwrap().text,
+            "Two and three and four"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

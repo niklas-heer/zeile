@@ -17,6 +17,7 @@ mod host;
 mod icons;
 mod inspect;
 mod keys;
+mod live;
 mod metrics;
 mod motion;
 mod overlay;
@@ -37,14 +38,15 @@ mod view;
 
 pub use agent_studio::{
     AgentApprovalView, AgentCompareChange, AgentCompareFile, AgentCompareSide, AgentCompareView,
-    AgentComposer, AgentField, AgentFilePill, AgentProjectGroup, AgentProviderView, AgentRole,
-    AgentRuntimeMode, AgentStudioCmd, AgentStudioView, AgentThreadDetail, AgentThreadRow,
-    AgentThreadState, AgentToolCallView, AgentTurnView, ModelPicker, agent_key, agent_text,
+    AgentComposer, AgentField, AgentFilePill, AgentLive, AgentProjectGroup, AgentProviderView,
+    AgentRole, AgentRuntimeMode, AgentStudioCmd, AgentStudioView, AgentThreadDetail,
+    AgentThreadRow, AgentThreadState, AgentToolCallView, AgentTurnView, ModelPicker, agent_key,
+    agent_text,
 };
 pub use chrome::hint_keys;
 pub use git_workbench::{git_key, git_text};
 pub use host::{
-    BUNDLED_UI_FAMILY, BufferTab, CapabilityPrompt, ChromeInfo, CodeEmbedPreview,
+    BUNDLED_UI_FAMILY, BufferTab, CapabilityAsk, CapabilityPrompt, ChromeInfo, CodeEmbedPreview,
     CompletionOverlay, CompletionRow, ConflictBanner, EditorHost, EnvironmentChooserOverlay,
     EnvironmentImportOverlay, EnvironmentPluginSummary, EnvironmentPreview, EnvironmentRow,
     FALLBACK_MONO_FAMILY, FALLBACK_UI_FAMILY, FontOption, GitBranchView, GitCheckOutcome,
@@ -58,7 +60,12 @@ pub use host::{
     StartPage, SurfaceItem, ThemeFilter, ThemePickerOverlay, ThemeRow, UiCommand, UiOverlay,
     UiWaker, ViewPrefs, VmTelemetry,
 };
+pub use icons::{icon_exists, icon_names};
 pub use keys::{key_inputs, mac_command_as_ctrl};
+pub use live::{
+    LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView, LiveGrantPrompt,
+    LiveLayoutRequest, LiveModuleLayout, LivePulse, LivePulseTarget, LiveUi,
+};
 pub use metrics::code_font_features;
 pub use settings::{settings_key, settings_text, visible_settings};
 pub use simple::SimpleHost;
@@ -94,7 +101,7 @@ scene_slots!(
     25 => scene_25, 26 => scene_26, 27 => scene_27, 28 => scene_28,
     29 => scene_29, 30 => scene_30, 31 => scene_31, 32 => scene_32, 33 => scene_33,
     34 => scene_34, 35 => scene_35, 36 => scene_36, 37 => scene_37, 38 => scene_38,
-    39 => scene_39, 40 => scene_40,
+    39 => scene_39, 40 => scene_40, 41 => scene_41,
 );
 
 fn apply_scene_slot(s: &mut UiState, idx: usize) {
@@ -179,6 +186,7 @@ fn follow_caret(s: &UiState, tx: &mut Tx) {
 /// row list's scroll anchor: the first laid-out row that reaches into the viewport.
 fn sync_pane_scroll(s: &mut UiState, tx: &mut Tx) {
     let line_h = s.metrics().line_h;
+    keep_place_at_new_size(s, line_h, tx);
     let panes: Vec<_> = s
         .host
         .workspace()
@@ -246,6 +254,28 @@ fn sync_pane_scroll(s: &mut UiState, tx: &mut Tx) {
     }
 }
 
+/// Lands every pane on the same top line again after the text size changed, since scroll
+/// offsets are points. A caret that was in view is then followed.
+fn keep_place_at_new_size(s: &UiState, line_h: f32, tx: &mut Tx) {
+    let old = s.scrolled_line_h.replace(line_h);
+    if old <= 0.0 || (old - line_h).abs() < f32::EPSILON {
+        return;
+    }
+    let pane = s.host.workspace().active_pane();
+    let top = s.row_of_line(pane.id, pane.scroll_top_line);
+    let rows = s.pane_height(pane.id).unwrap_or_default() / old;
+    let in_view = s
+        .pane_meta(pane.id)
+        .active_row
+        .zip(top)
+        .is_some_and(|(caret, top)| caret >= top && ((caret - top) as f32) < rows);
+    s.restore_scroll_again();
+    if in_view {
+        s.followed.set(None);
+        tx.wake_after(std::time::Duration::from_millis(16));
+    }
+}
+
 /// Points of a rich row that may still show at the viewport's top edge without it counting
 /// as the top row: float error after landing the next row at the top leaves such slivers.
 const TOP_ROW_SLACK: f32 = 0.5;
@@ -285,6 +315,7 @@ fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     }
     let mut changed = s.host.poll(now) || switched;
     changed |= shortcuts::poll(s, tx);
+    changed |= live::poll(s, now, tx);
     if s.host.agent_studio().is_some_and(|v| {
         v.working()
             && v.thread
@@ -370,6 +401,13 @@ fn follow_canvas_selection(s: &UiState, tx: &mut Tx) {
 }
 
 fn on_key_capture(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if let Some(used) = live::on_key(s, ev, tx) {
+        return used;
+    }
+    // A key still held from the document answers nothing.
+    if s.host.capability_prompt().is_some() && tx.key_repeat() {
+        return true;
+    }
     let preset = s.host.workspace().keymap().preset();
     let mac = cfg!(target_os = "macos");
     let keys: Vec<_> = key_inputs(ev)
@@ -566,9 +604,7 @@ fn focus_route(
     let zones = s.focus_zones.borrow();
     let current = zones.iter().rposition(|zone| tx.focus_within(zone));
     let in_plugin = current.is_some() || plugin_focus(tx);
-    let blocked = s.host.capability_prompt().is_some()
-        || s.host.quit_confirm().is_some()
-        || s.host.overlay().is_some();
+    let blocked = s.trusted_prompt() || s.host.overlay().is_some();
     if blocked {
         drop(zones);
         if !in_plugin {
@@ -677,6 +713,9 @@ fn plugin_focus(tx: &Tx) -> bool {
 }
 
 fn on_ime(s: &mut UiState, ev: &Ime, tx: &mut Tx) -> bool {
+    if let Some(used) = live::on_ime(s, ev, tx) {
+        return used;
+    }
     // Compositions on a sidebar button or grip must not edit a document
     // left in Insert mode. A focused text field handles its own input.
     if (plugin_focus(tx) || s.focus_zones.borrow().iter().any(|z| tx.focus_within(z)))

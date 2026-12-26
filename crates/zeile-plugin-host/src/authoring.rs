@@ -115,6 +115,7 @@
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 
 use morrow::{
     Analysis, CompileOptions, Diagnostic, FuzzOptions, Program, Severity, SourceSet, Span, Trap,
@@ -135,6 +136,19 @@ pub const MAX_AUTHORING_SOURCE_BYTES: usize = 1024 * 1024;
 /// Most `test` blocks one [`check_source`] call runs.
 pub const MAX_AUTHORING_TESTS: usize = 256;
 
+/// What an [`AuthoringMessage`] is about.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MessageKind {
+    /// Capability lines and remarks about the check itself.
+    #[default]
+    Note,
+    Warning,
+    /// A compiler error or a contract violation.
+    Error,
+    TestPassed,
+    TestFailed,
+}
+
 /// One line of an [`AuthoringReport`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AuthoringMessage {
@@ -145,6 +159,7 @@ pub struct AuthoringMessage {
     pub text: String,
     /// The message makes the report not `ok`; otherwise it is a warning or a note.
     pub error: bool,
+    pub kind: MessageKind,
 }
 
 /// One opt-in switch in the checked draft. The byte range covers only the literal.
@@ -249,19 +264,35 @@ fn note(text: impl Into<String>, error: bool) -> AuthoringMessage {
         column: None,
         text: text.into(),
         error,
+        kind: if error {
+            MessageKind::Error
+        } else {
+            MessageKind::Note
+        },
     }
 }
 
 fn check(source: &str, run_tests: bool, modules: &dyn ModuleProvider) -> AuthoringReport {
+    check_and_compile(source, run_tests, modules).0
+}
+
+/// [`check_source_with_modules`], also handing back the compiled program, `test` blocks
+/// included, so a caller that goes on to run the source need not compile it again.
+pub(crate) fn check_and_compile(
+    source: &str,
+    run_tests: bool,
+    modules: &dyn ModuleProvider,
+) -> (AuthoringReport, Option<(Arc<Program>, SourceSet)>) {
     if source.len() > MAX_AUTHORING_SOURCE_BYTES {
-        return failure(&format!(
+        let report = failure(&format!(
             "source is {} bytes; plugin checks accept at most {MAX_AUTHORING_SOURCE_BYTES}",
             source.len()
         ));
+        return (report, None);
     }
     let sources = match zeile_protocol::source_set(source) {
         Ok(sources) => sources,
-        Err(error) => return failure(&error.to_string()),
+        Err(error) => return (failure(&error.to_string()), None),
     };
     let sources = match zeile_protocol::modules::resolve_shared_sources(sources, modules) {
         Ok(sources) => sources,
@@ -275,11 +306,12 @@ fn check(source: &str, run_tests: bool, modules: &dyn ModuleProvider) -> Authori
                 || "Could not resolve imports".to_owned(),
                 |m| m.text.clone(),
             );
-            return AuthoringReport {
+            let report = AuthoringReport {
                 messages,
                 summary,
                 ..AuthoringReport::default()
             };
+            return (report, None);
         }
     };
     let options = CompileOptions {
@@ -337,7 +369,7 @@ fn check(source: &str, run_tests: bool, modules: &dyn ModuleProvider) -> Authori
 
     report.ok = !has_errors(&report);
     report.summary = summarize(&report, capabilities.as_ref(), run_tests, tests_skipped);
-    report
+    (report, compiled.ok())
 }
 
 fn has_errors(report: &AuthoringReport) -> bool {
@@ -377,6 +409,11 @@ fn diagnostic_message(
     source: &str,
 ) -> AuthoringMessage {
     let error = diagnostic.severity == Severity::Error;
+    let kind = if error {
+        MessageKind::Error
+    } else {
+        MessageKind::Warning
+    };
     let mut text = if error {
         format!("{}: {}", diagnostic.code, diagnostic.message)
     } else {
@@ -401,8 +438,12 @@ fn diagnostic_message(
             column: Some(column),
             text,
             error,
+            kind,
         },
-        Err(module) => note(format!("{text} (in module `{module}`)"), error),
+        Err(module) => AuthoringMessage {
+            kind,
+            ..note(format!("{text} (in module `{module}`)"), error)
+        },
     }
 }
 
@@ -500,6 +541,11 @@ fn run_inline_tests(
             column: position.map(|(_, column)| column),
             text,
             error: !case.passed,
+            kind: if case.passed {
+                MessageKind::TestPassed
+            } else {
+                MessageKind::TestFailed
+            },
         });
     }
     if skipped > 0 {

@@ -3,7 +3,7 @@
 //!
 //! With no arguments Zeile restores the last session for the current directory, or opens a
 //! Start Page. `zeile init|plugin|theme|stats|projects|doctor|env` run headless
-//! subcommands (see [`cli`]). `--snap PATH --scene NAME` renders a scene headlessly
+//! subcommands, and `zeile live|mcp` change a running editor (see [`cli`]). `--snap PATH --scene NAME` renders a scene headlessly
 //! (Rune's own flags); see [`scenes::SCENES`] for the names.
 
 mod agents;
@@ -19,6 +19,7 @@ mod gallery;
 mod git_workbench;
 mod inspector;
 mod languages;
+mod live;
 mod live_notes;
 mod notes;
 mod overlay;
@@ -94,6 +95,7 @@ Options:
                            git_workbench  the full-canvas Git Workbench with hunk controls
                            settings   the Config Studio with the live typography card
                            reviews    the Git Workbench's Reviews tab on a pull request
+                           live       a panel and a status item an agent added to the window
   --theme NAME           paint the scene in theme NAME, such as tokyo-night
 ";
 
@@ -103,7 +105,7 @@ fn main() {
         println!("zeile {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    if raw.iter().any(|a| a == "-h" || a == "--help") {
+    if !cli::has_own_help(&raw) && raw.iter().any(|a| a == "-h" || a == "--help") {
         print!("{USAGE}\n{}", cli::SUBCOMMAND_USAGE);
         return;
     }
@@ -146,6 +148,12 @@ fn main() {
         // Nothing to come back to (or launched from Finder/launcher at `/`):
         // greet on the start page with recent projects ready to pick.
         c.open_start_page();
+    }
+    // Coding agents can only join a window with a person in front of it.
+    if !scripted
+        && let Err(e) = zeile_services::live::live_runtime_dir().and_then(|dir| c.start_live(&dir))
+    {
+        eprintln!("zeile: live sessions are off: {e}");
     }
     let launch = LaunchSpec {
         // Inside `zeile env launch NAME` the title names the environment.

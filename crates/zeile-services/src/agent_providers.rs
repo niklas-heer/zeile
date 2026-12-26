@@ -1118,6 +1118,28 @@ fn tool_use(v: &Value, id: &Value, input: &Value) -> AgentToolCall {
     }
 }
 
+/// Says what a call of the running editor's own tools is about. Their arguments hold whole
+/// modules, so the history keeps only the agent's note or what the call names.
+fn describe_live(call: &mut AgentToolCall, input: &Value) {
+    let tool = call.name.rsplit("__").next().unwrap_or_default();
+    if !tool.starts_with("zeile_") {
+        return;
+    }
+    if let Some(text) = ["note", "name", "query", "expression"]
+        .iter()
+        .filter_map(|key| input[key].as_str())
+        .find(|text| !text.is_empty())
+    {
+        call.summary = text
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(120)
+            .collect();
+    }
+}
+
 fn tool_result(v: &Value, id: &Value) -> AgentToolCall {
     AgentToolCall {
         output: tool_output(v),
@@ -1139,7 +1161,11 @@ fn parse_claude(v: &Value, chunk: &mut AgentStreamChunk) {
             for block in array(&v["message"]["content"]) {
                 match string(&block["type"]) {
                     "text" if v["type"] == "assistant" => chunk.delta(&block["text"]),
-                    "tool_use" => chunk.tool(tool_use(block, &block["id"], &block["input"])),
+                    "tool_use" => {
+                        let mut call = tool_use(block, &block["id"], &block["input"]);
+                        describe_live(&mut call, &block["input"]);
+                        chunk.tool(call);
+                    }
                     "tool_result" => chunk.tool(tool_result(block, &block["tool_use_id"])),
                     _ => {}
                 }
@@ -1197,7 +1223,7 @@ fn parse_codex(v: &Value, chunk: &mut AgentStreamChunk) {
                     let file = array(&item["changes"])
                         .first()
                         .and_then(|f| f["path"].as_str());
-                    chunk.tool(AgentToolCall {
+                    let mut call = AgentToolCall {
                         output: tool_output(item),
                         id: string(&item["id"]).into(),
                         name: item["tool"].as_str().unwrap_or(item_type).into(),
@@ -1209,7 +1235,9 @@ fn parse_codex(v: &Value, chunk: &mut AgentStreamChunk) {
                         file_path: file.map(str::to_owned),
                         status: status.into(),
                         duration_ms: item["duration_ms"].as_u64().unwrap_or_default(),
-                    });
+                    };
+                    describe_live(&mut call, &item["arguments"]);
+                    chunk.tool(call);
                     if completed && !failed && item_type == "file_change" {
                         for change in array(&item["changes"]) {
                             chunk.file(&change["path"], &change["kind"]);
@@ -1268,6 +1296,7 @@ fn parse_pi(v: &Value, chunk: &mut AgentStreamChunk) {
         "tool_execution_start" => {
             let mut call = tool_use(v, &v["toolCallId"], &v["args"]);
             call.name = string(&v["toolName"]).into();
+            describe_live(&mut call, &v["args"]);
             chunk.tool(call);
         }
         "tool_execution_end" => {
@@ -1652,6 +1681,34 @@ mod tests {
                 })
             ]
         );
+    }
+
+    #[test]
+    fn calls_of_the_editors_tools_show_their_note() {
+        let input = json!({"name":"timer","source":"import editor","note":"Bigger digits"});
+        for (provider, value) in [
+            (
+                "claude",
+                json!({"type":"assistant","message":{"content":[
+                    {"type":"tool_use","id":"1","name":"mcp__zeile__zeile_put","input":input}]}}),
+            ),
+            (
+                "codex",
+                json!({"type":"item.started","item":{"id":"1","type":"mcp_tool_call",
+                    "server":"zeile","tool":"zeile_put","arguments":input}}),
+            ),
+            (
+                "pi",
+                json!({"type":"tool_execution_start","toolCallId":"1",
+                    "toolName":"mcp__zeile__zeile_put","args":input}),
+            ),
+        ] {
+            let events = events(provider, value);
+            let AgentStreamEvent::ToolCall(call) = &events[0] else {
+                panic!("{provider}: {events:?}")
+            };
+            assert_eq!(call.summary, "Bigger digits", "{provider}");
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Measure editor performance
 
-Run `mise run bench` from the repository root to measure 20 editor workloads in a release build. Each workload checks its results after every warmup and sample. The command exits with an error if a check fails.
+Run `mise run bench` from the repository root to measure 34 editor workloads in a release build. Each workload checks its results after every warmup and sample. The command exits with an error if a check fails.
 
 ## Run the suite
 
@@ -9,6 +9,8 @@ Run `mise run bench-quick` for a smoke test. To keep a report for later comparis
 ```sh
 mise run bench -- --require-ui --out scratch/bench.json
 mise run bench -- --filter markdown --json
+mise run bench -- --filter frame_
+mise run bench -- --filter live_
 mise run bench -- --quick --filter rust_snippet
 cargo run --release -p zeile-app --example bench_editor -- --list
 ```
@@ -20,9 +22,36 @@ The [benchmark runner](../crates/zeile-app/examples/bench_editor.rs) builds its 
 | Default | 3 | 15 | 5 | 20 |
 | Quick | 1 | 3 | 2 | 6 |
 
-Quick mode keeps the 100,000-line Rust workloads and shrinks the other fixtures. Use `--warmups N` and `--samples N` to override the counts.
+`--filter` runs the benchmarks whose name contains the text. Quick mode keeps the 100,000-line Rust workloads and shrinks the other fixtures. Use `--warmups N` and `--samples N` to override the counts.
 
 By default, the runner skips UI benchmarks if it cannot initialize a graphics adapter. Use `--require-ui` to make that an error or `--no-ui` to mark both UI workloads as skipped.
+
+## Measure a whole frame
+
+The `frame` benchmarks run the real editor without a window. They load what you might have open on a working day: 20 files, 20 plugins, 50 diagnostics, 36 Git diffs and 12 agent threads. Each sample covers 50 frames, so divide by 50 to get one frame. At 60 frames per second, a frame has 16.7 ms.
+
+They measure what the editor does before drawing, such as handling replies and running plugins. Layout and painting are in the `ui_layout` benchmarks.
+
+## Measure live changes
+
+The `live` benchmarks send a new version of a module to the editor, as [`zeile live`](live.md) does. Meanwhile they type one letter per frame at 120 frames per second, where a frame has 8.3 ms. Each change gives two results:
+
+- the time until the new version is in the window (`live_put_small`, `live_put_500_lines`)
+- the longest frame during the change (the same names with `_frame`)
+
+Compare the longest frame with `live_typing_frame`, which types the same way without a change. A separate thread compiles the module. Its time adds to the first result but should not make a frame longer.
+
+The session benchmark below splits a live change into its steps.
+
+## Measure a long agent reply
+
+This replays an agent's reply of 50 KB in 500 pieces, with Agent Studio open and hidden, and with one and four agents.
+
+```sh
+cargo test --release -p zeile-app agents::bench -- --ignored --nocapture
+```
+
+It prints a table with the time of each stage in milliseconds. The conversation is saved next to the test binary, because `/tmp` is often in memory and would hide the cost of the disk.
 
 ## Measure plugin calls
 
@@ -34,7 +63,9 @@ cargo run --release --locked -p zeile-plugin-host --example bench_sessions
 
 It renders a 42-row theme picker, sends a buffer change to the same plugin and converts a curly quote with the editing plugin. The picker records traps only. The buffer change records a full transcript, which the benchmark verifies after timing.
 
-Each workload warms up for 20 calls and reports the median time per call across seven batches of 200 calls. Use the same machine and build profile for both revisions. These numbers include host dispatch and decoding where applicable. They exclude plugin compilation, disk access, layout and painting.
+It also changes a small module and a 500-line module 200 times each. It prints the time for the preparation on a separate thread and for the two steps on the thread that draws the window. The last line of each shows the slowest undo and how much memory the changes took. Memory is only measured on Linux.
+
+Every other workload warms up for 20 calls and reports the median time per call across seven batches of 200 calls. Use the same machine and build profile for both revisions. These numbers include host dispatch and decoding where applicable. The other workloads exclude plugin compilation. All of them exclude disk access, layout and painting.
 
 ## Workloads
 
@@ -58,6 +89,20 @@ Each workload warms up for 20 calls and reports the median time per call across 
 | `syntax_incremental_edit_rust` | `syntax` | Single-line edit, incremental Tree-sitter reparse (`SyntaxEngine::apply_edits`), and 60-line viewport highlight. | 10,000 lines, 60 viewport rows |
 | `syntax_highlight_viewport_rust` | `syntax` | Query highlight spans across top, middle, and bottom 60-line viewports from a cached syntax tree (`SyntaxEngine::highlight_range`). | 10,000 lines, 180 viewport rows |
 | `rust_snippet` | `snippets` | Extract and syntax-highlight live-note Rust snippets for both a free function and a qualified `Type::method` lookup (`zeile_services::syntax::rust_snippet`). | 4,000 lines, 2 lookups |
+| `frame_idle` | `frame` | Poll the editor while nothing happens. Checks that no plugin runs. | 50 frames |
+| `frame_idle_inspector` | `frame` | The same with the Inspector open. | 50 frames |
+| `frame_cursor_move` | `frame` | Move the caret one line and refresh the plugins that show it. | 50 frames |
+| `frame_diagnostics_reply` | `frame` | Receive new diagnostics for one file and refresh the plugins that show them. | 50 frames |
+| `frame_diagnostics_burst` | `frame` | Receive diagnostics for ten files at once with the diagnostics panel open. | 50 frames |
+| `frame_agent_delta` | `frame` | Receive one piece of an agent's reply. | 50 frames |
+| `plugin_snapshots` | `frame` | Build the data that one plugin run may read, for each installed plugin in turn. | 50 snapshots |
+| `extension_listing` | `frame` | List the installed plugins and themes for the plugin manager. | 50 lists |
+| `hot_reload_touched_file` | `frame` | Notice that a plugin's file changed on disk and reload it. | 50 reloads |
+| `live_put_small` | `live` | Time from sending a new version of a 21-line module until it is on screen, while typing. | 1 change |
+| `live_put_small_frame` | `live` | The longest frame during that change. | 1 change |
+| `live_put_500_lines` | `live` | The same for a module of 504 lines. | 1 change |
+| `live_put_500_lines_frame` | `live` | The longest frame during that change. | 1 change |
+| `live_typing_frame` | `live` | The longest of 20 frames of typing without a change. | 20 frames |
 | `ui_layout_code_100k` | `ui_layout` | Drive Rune's headless frame loop (`zeile_ui_rune::try_run`) on a 100,000-line Rust buffer at 1280x800. Steps the viewport each frame and checks row virtualization in the dumped layout tree. | 100,000 lines, 1280x800 frame |
 | `ui_layout_markdown_rich` | `ui_layout` | Drive Rune's headless frame loop on a large rich Markdown buffer at 1280x800. Steps the cursor each frame and checks laid-out rows in the tree. | 10,000 lines, 1280x800 frame |
 
@@ -78,6 +123,6 @@ Use the same release profile, power settings, workload sizes and viewport dimens
 
 ## Measure a plugin refresh
 
-Run `cargo run --release --locked -p zeile-plugin-host --example bench_sessions`. The last row measures one change and one panel refresh for each of 32 instances of the same small plugin. They share a snapshot of a 100,000-line file. The result is the median of seven batches of 200 iterations, in nanoseconds per complete iteration.
+The [session benchmark](#measure-plugin-calls) also measures a refresh. Its last row before the live changes measures one change and one panel refresh for each of 32 instances of the same small plugin. They share a snapshot of a 100,000-line file. The result is the median of seven batches of 200 iterations, in nanoseconds per complete iteration.
 
 This measures warm plugin calls. It excludes drawing, disk access, network latency and the cost of opening the file. Use the editor benchmarks above to check layout separately.

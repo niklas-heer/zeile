@@ -9,6 +9,7 @@
 //! - [`validate`]: limits and structural checks for plugin output.
 //! - [`capability`]: plain-English meaning of every `editor.*` extern.
 //! - [`external_data`]: request checks and the reply shape of the external data externs.
+//! - [`live`]: messages that change the running editor (`zeile live`, `zeile mcp`).
 //! - [`contract`]: the canonical `editor` plugin contract (`morrow::verify_contract`).
 //! - [`settings`]: the shared catalog of user-facing settings ([`SETTINGS_CATALOG`]).
 //! - [`modules`]: shared user modules (`import shared.<name>`) resolved from a user-owned
@@ -27,6 +28,7 @@ pub mod config_codegen;
 pub mod contract;
 pub mod environment;
 pub mod external_data;
+pub mod live;
 pub mod modules;
 pub mod settings;
 pub mod sources;

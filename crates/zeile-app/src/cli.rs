@@ -1,5 +1,6 @@
 //! Headless subcommands: `zeile init|plugin|theme|stats|projects|doctor|env`, including the
-//! Morrow v1.0 analyses `zeile plugin explore` and `zeile plugin impact`.
+//! Morrow v1.0 analyses `zeile plugin explore` and `zeile plugin impact`. `zeile live` and
+//! `zeile mcp` change a running editor instead; see [`live`].
 //!
 //! These run before any window or GPU setup, so they work over SSH and in CI. Every
 //! query command takes `--json` for machine-readable output. Write errors on stdout (a
@@ -18,9 +19,11 @@ use zeile_services::{StatsPeriod, StatsStore, WrappedReport};
 use crate::studio::{builtin_extensions, local_utc_offset_secs, tilde};
 use crate::themes::{AUTO_THEME, FALLBACK_DARK, OMARCHY_ID, build_catalog};
 
+pub(crate) mod live;
+
 /// The first words that select a subcommand instead of opening files.
-pub(crate) const SUBCOMMANDS: [&str; 8] = [
-    "init", "plugin", "theme", "stats", "projects", "doctor", "env", "agent",
+pub(crate) const SUBCOMMANDS: [&str; 10] = [
+    "init", "plugin", "theme", "stats", "projects", "doctor", "env", "agent", "live", "mcp",
 ];
 
 /// Help for the subcommands, appended to `zeile --help`.
@@ -67,6 +70,11 @@ Commands (headless, no display needed; add --json for machine-readable output):
   stats [PERIOD]               your Wrapped: week, month, quarter, year (default), all
   projects                     the current, recent, and repot projects
   doctor                       check config, tools on PATH, stats, and built-ins
+
+Commands for a Zeile that is running:
+  live                         a prompt to try Morrow and change the window; see `live help`
+  live eval|put|look|undo|...  one such change from a script
+  mcp                          the same for coding agents, as an MCP server on stdio
 ";
 
 /// Where the subcommands read and write. Tests point every path into a temp dir.
@@ -125,12 +133,21 @@ impl CliEnv {
     }
 }
 
+/// Whether `--help` among `args` belongs to a subcommand that explains itself.
+pub(crate) fn has_own_help(args: &[String]) -> bool {
+    matches!(args.first().map(String::as_str), Some("live" | "mcp"))
+}
+
 /// Runs `args` as a subcommand when the first word is one. `None` means "not a
 /// subcommand: start the editor".
 pub(crate) fn run(args: &[String]) -> Option<i32> {
     let first = args.first()?;
     if !SUBCOMMANDS.contains(&first.as_str()) {
         return None;
+    }
+    // These read input and write from several threads, so they cannot hold the locks below.
+    if has_own_help(args) {
+        return Some(live::run(args));
     }
     let env = CliEnv::from_system();
     let mut out = std::io::stdout().lock();

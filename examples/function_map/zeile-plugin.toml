@@ -1,0 +1,7 @@
+name = "function_map"
+kind = "plugin"
+version = "0.1.0"
+entry = "src/function_map.mr"
+description = "The shape of the open file and its longest functions, one click away"
+author = "Niklas Heer"
+repository = "https://github.com/niklas-heer/zeile"

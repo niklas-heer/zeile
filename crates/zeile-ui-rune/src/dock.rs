@@ -183,7 +183,7 @@ pub(crate) fn body(layout: &EditorLayout, panes: El, rail: Option<El>) -> El {
     }
 }
 
-/// A stable slot in the sorted config. The main rail has no index.
+/// A slot a docked panel keeps while it is there, see [`slots`]. The main rail has no index.
 #[derive(Clone, Copy)]
 struct Dock(Option<usize>);
 impl Dock {
@@ -213,9 +213,7 @@ pub(crate) struct Detached {
 }
 
 pub(crate) fn window_enabled(s: &UiState) -> bool {
-    s.host.capability_prompt().is_none()
-        && s.host.quit_confirm().is_none()
-        && s.host.overlay().is_none()
+    !s.trusted_prompt() && s.host.overlay().is_none()
 }
 
 fn detached_view<const I: usize>(s: &UiState, _cx: &mut rune::Cx<UiState>) -> El {
@@ -234,26 +232,42 @@ fn detached_view<const I: usize>(s: &UiState, _cx: &mut rune::Cx<UiState>) -> El
         return root;
     };
     if let Some(panel) = s.host.dock_panel(name) {
-        root = root.child(crate::panel::render_detached::<I>(s, name, &panel.document));
+        root = root.child(crate::live::attributed(
+            s,
+            &t,
+            name,
+            crate::panel::render_detached::<I>(s, name, &panel.document),
+        ));
     }
     root
 }
 
 fn detach<const I: usize>(s: &mut UiState, tx: &mut Tx) {
-    let Some(name) = s.host.chrome().layout.panels.keys().nth(I).cloned() else {
+    let Some((name, _)) = slots(s, &s.host.chrome().layout)[I].clone() else {
         return;
     };
-    if !window_enabled(s) || s.host.dock_panel(&name).is_none() || s.windows[I].name.is_some() {
+    let Some(panel) = s.host.dock_panel(&name) else {
+        return;
+    };
+    if !window_enabled(s) || s.windows[I].name.is_some() {
         return;
     }
     let spec = rune::SharedWindowSpec::new(
         format!("zeile-panel-{I}"),
-        format!("Zeile · {name}"),
+        // The byline is inside. The system shows only this, and an agent may write the title.
+        format!(
+            "Zeile · {}",
+            crate::live::origin(&name)
+                .unwrap_or_else(|| crate::live::panel_name(&name, &panel.title))
+        ),
         (460., 570.),
         detached_view::<I>,
     )
     .chrome(crate::WINDOW_CHROME)
     .on_key_capture(|s, ev, tx| {
+        if crate::live::way_out(s, ev) {
+            return true;
+        }
         if !window_enabled(s) {
             tx.focus_window("main");
             return true;
@@ -279,7 +293,7 @@ fn detach<const I: usize>(s: &mut UiState, tx: &mut Tx) {
 
 pub(crate) fn sync_windows(s: &mut UiState, refresh: bool) -> bool {
     let mut changed = false;
-    for (i, window) in s.windows.iter_mut().enumerate() {
+    for window in &mut s.windows {
         let Some(handle) = &window.handle else {
             continue;
         };
@@ -289,7 +303,7 @@ pub(crate) fn sync_windows(s: &mut UiState, refresh: bool) -> bool {
         } else if refresh
             && let Some(name) = window.name.as_ref()
             && (window.epoch != s.host.workspace_epoch()
-                || s.host.chrome().layout.panels.keys().nth(i) != Some(name)
+                || !s.host.chrome().layout.panels.contains_key(name)
                 || s.host.dock_panel(name).is_none())
         {
             handle.close();
@@ -300,14 +314,27 @@ pub(crate) fn sync_windows(s: &mut UiState, refresh: bool) -> bool {
     changed
 }
 
+/// The panel in each slot. A panel stays in its slot while others come and go, so a live
+/// panel never takes the size or the place of one that was there. New ones fill free slots
+/// by name.
+pub(crate) fn slots(s: &UiState, layout: &EditorLayout) -> [Option<(String, SidebarSide)>; 4] {
+    let mut out = s.extra_docks.each_ref().map(|dock| {
+        let (name, _) = dock.identity.as_ref()?;
+        layout.panels.get(name).map(|&side| (name.clone(), side))
+    });
+    for (name, &side) in &layout.panels {
+        if !out.iter().flatten().any(|(n, _)| n == name)
+            && let Some(free) = out.iter_mut().find(|slot| slot.is_none())
+        {
+            *free = Some((name.clone(), side));
+        }
+    }
+    out
+}
+
 pub(crate) fn sync_docks(s: &mut UiState) {
-    let layout = s.host.chrome().layout;
-    for (i, dock) in s.extra_docks.iter_mut().enumerate() {
-        let next = layout
-            .panels
-            .iter()
-            .nth(i)
-            .map(|(n, side)| (n.clone(), *side));
+    let slots = slots(s, &s.host.chrome().layout);
+    for (dock, next) in s.extra_docks.iter_mut().zip(slots) {
         if next != dock.identity {
             *dock = DockState {
                 identity: next,
@@ -327,14 +354,18 @@ pub(crate) fn with_panels(
     mut center: El,
 ) -> El {
     let mut floats = Vec::new();
-    for (i, (name, &configured)) in layout.panels.iter().take(s.extra_docks.len()).enumerate() {
-        if s.windows[i].name.is_some() {
-            continue;
-        }
-        let Some(p) = s.host.dock_panel(name) else {
+    // Every slot wraps the center, filled or not: a wrapper that came and went would give
+    // the panes another path, and their scroll position is kept by path.
+    for (i, slot) in slots(s, layout).iter().enumerate() {
+        let id = Dock(Some(i));
+        let slot = slot
+            .as_ref()
+            .filter(|_| s.windows[i].name.is_none())
+            .and_then(|(name, side)| Some((name, *side, s.host.dock_panel(name)?)));
+        let Some((name, configured, p)) = slot else {
+            center = wrap(id, layout, center, None);
             continue;
         };
-        let id = Dock(Some(i));
         let dock = id.state(s);
         let side = dock.placement.unwrap_or(configured);
         let local = EditorLayout {
@@ -350,6 +381,7 @@ pub(crate) fn with_panels(
             SidebarSide::Top => SidebarSide::Floating,
             SidebarSide::Floating => SidebarSide::Left,
         };
+        let shown = crate::live::panel_name(name, &p.title);
         let title = rune::row()
             .key(id.key("placement"))
             .h(26.)
@@ -363,11 +395,11 @@ pub(crate) fn with_panels(
             .keyboard_focus_only()
             .press_on_return()
             .focus_ring(1.5, 0., t.accent)
-            .help(format!("Move {name} to {}", next.name()))
-            .label(format!("{name} · Move to {}", next.name()))
+            .help(format!("Move {shown} to {}", next.name()))
+            .label(format!("{shown} · Move to {}", next.name()))
             .child(icons::glyph("layers", 12., t.muted))
             .child(
-                rune::text(format!("{} · {}", name, side.name()))
+                rune::text(format!("{shown} · {}", side.name()))
                     .color(t.muted)
                     .truncate(),
             )
@@ -389,7 +421,7 @@ pub(crate) fn with_panels(
                     .keyboard_focus_only()
                     .press_on_return()
                     .focus_ring(1.5, 0., t.accent)
-                    .label(format!("Detach {name}"))
+                    .label(format!("Detach {shown}"))
                     .help("Open in a separate window · close to dock again")
                     .on_press(open[i])
                     .child(icons::glyph("external-link", 13., t.muted)),
@@ -405,23 +437,30 @@ pub(crate) fn with_panels(
             .min_h(0.)
             .padding(10.)
             .scroll(rune::ScrollSpec::default())
-            .child(crate::panel::render_document_with_inputs(
+            .child(crate::live::attributed(
+                s,
                 t,
                 name,
-                &p.document,
-                &s.panel_inputs,
+                crate::panel::render_document_with_inputs(t, name, &p.document, &s.panel_inputs),
             ));
         let frame = rail_at(s, t, &local, id, Some(title), scroll);
-        if side.is_floating() {
+        let docked = if side.is_floating() {
             floats.push(frame);
+            None
         } else {
-            center = body(&local, center, Some(frame))
-                .key(id.key("body"))
-                .min_w(0.)
-                .min_h(0.);
-        }
+            Some(frame)
+        };
+        center = wrap(id, &local, center, docked);
     }
     center.children(floats)
+}
+
+/// The center and what docks to it in slot `id`.
+fn wrap(id: Dock, layout: &EditorLayout, center: El, docked: Option<El>) -> El {
+    body(layout, center, docked)
+        .key(id.key("body"))
+        .min_w(0.)
+        .min_h(0.)
 }
 /// Wraps the rail's switcher and scroll area in the shell for its placement.
 pub(crate) fn rail(s: &UiState, t: &Theme, switcher: Option<El>, scroll: El) -> El {

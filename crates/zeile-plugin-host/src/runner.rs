@@ -330,6 +330,76 @@ impl ExecutionSession {
     }
 }
 
+/// A finished run as the replay ring keeps it. Runs of a prepared change happen on a worker
+/// and are logged when the change is committed.
+#[derive(Debug, Clone)]
+pub(crate) struct LoggedRun {
+    summary: ReplayEntrySummary,
+    transcript: Option<String>,
+    program: Option<Arc<Program>>,
+    pub(crate) telemetry: RunTelemetry,
+}
+
+impl LoggedRun {
+    pub(crate) fn export(&self) -> &str {
+        &self.summary.export
+    }
+
+    pub(crate) const fn succeeded(&self) -> bool {
+        self.summary.succeeded
+    }
+
+    /// The run returned a value that did not decode.
+    pub(crate) fn fail(&mut self, error: &str) {
+        self.summary.succeeded = false;
+        self.summary.error = Some(error.to_owned());
+    }
+}
+
+impl ExecutionSession {
+    /// [`Self::run`], plus the run's record. The transcript is kept when the run failed, or
+    /// when it succeeded and `record_success` is set.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_logged(
+        &mut self,
+        plugin: &str,
+        module: &CompiledModule,
+        export: &str,
+        args: &[HostValue],
+        snap: &dyn HostDataProvider,
+        policy: &PluginBrokerPolicy,
+        limits: &PluginLimits,
+        access: WriteAccess,
+        record_success: bool,
+    ) -> (RunOutput, LoggedRun) {
+        let capture = if record_success {
+            morrow::TranscriptCapture::Always
+        } else {
+            morrow::TranscriptCapture::OnFailure
+        };
+        let out = self.run(module, export, args, snap, policy, limits, access, capture);
+        let keep = record_success || out.result.is_err();
+        let transcript = out.transcript_json.clone().filter(|_| keep);
+        let logged = LoggedRun {
+            summary: ReplayEntrySummary {
+                id: 0,
+                timestamp_ms: now_ms(),
+                plugin: plugin.to_owned(),
+                export: export.to_owned(),
+                succeeded: out.result.is_ok(),
+                fuel_used: out.telemetry.fuel_used,
+                duration_us: u64::try_from(out.telemetry.duration_us).unwrap_or(u64::MAX),
+                error: out.result.as_ref().err().map(|e| e.rendered.clone()),
+                has_transcript: false,
+            },
+            program: transcript.as_ref().map(|_| module.program.clone()),
+            transcript,
+            telemetry: out.telemetry,
+        };
+        (out, logged)
+    }
+}
+
 /// A recorded run kept for debugging.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplayEntry {
@@ -476,6 +546,10 @@ impl ReplayRing {
         }
         self.runs.push_back(summary);
         id
+    }
+
+    pub(crate) fn log(&mut self, run: LoggedRun) -> u64 {
+        self.record_run_with_program(run.summary, run.transcript, run.program)
     }
 
     /// Mark run `id` as failed after the fact (its value did not decode).

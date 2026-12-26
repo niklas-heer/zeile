@@ -30,9 +30,15 @@ tree-sitter-python.workspace = true
 tree-sitter-rust.workspace = true
 tree-sitter-toml-ng.workspace = true
 zeile-core.workspace = true
+zeile-protocol.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix.workspace = true
+rustix = { workspace = true, features = ["event", "net", "process"] }
+
+# Elsewhere rustix cannot ask who is at the other end of a socket. Same version as
+# portable-pty uses.
+[target.'cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))'.dependencies]
+nix = { version = "0.28", default-features = false, features = ["socket", "user"] }
 
 [lints]
 workspace = true

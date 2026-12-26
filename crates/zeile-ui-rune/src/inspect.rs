@@ -109,16 +109,11 @@ impl Inspect {
     }
 }
 
-/// A trusted prompt (capability approval, quit confirmation) is on screen.
-fn safety_prompt(s: &UiState) -> bool {
-    s.host.capability_prompt().is_some() || s.host.quit_confirm().is_some()
-}
-
 /// Turns inspect mode on or off. It never starts over a trusted prompt.
 pub(crate) fn toggle(s: &mut UiState) {
     if s.inspect.active() {
         s.inspect.stop();
-    } else if !safety_prompt(s) {
+    } else if !s.trusted_prompt() {
         // The plugin context menu would sit under the shield, unreachable.
         s.surface_menu = None;
         s.inspect.start();
@@ -158,10 +153,19 @@ fn pick(s: &mut UiState, hit: Option<Hit>) {
     .filter(|n| !n.is_empty())
     .map(str::to_owned)
     .unwrap_or(hit.node);
+    if crate::live::pointed_at(s, &hit.target, &node) {
+        return;
+    }
     s.host.command(UiCommand::InspectElement {
         target: hit.target,
         node,
     });
+}
+
+/// Picks the highlighted element, as `Enter` does.
+pub(crate) fn pick_highlighted(s: &mut UiState) {
+    let hit = s.inspect.hover();
+    pick(s, hit);
 }
 
 /// `Ctrl+Shift+I`, or `Cmd+Shift+I` on macOS.
@@ -183,7 +187,7 @@ pub(crate) fn on_keys(s: &mut UiState, keys: &[KeyInput]) -> bool {
     if !s.inspect.active() {
         return false;
     }
-    if safety_prompt(s) {
+    if s.trusted_prompt() {
         s.inspect.stop();
         return false;
     }
@@ -248,7 +252,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     if !s.inspect.active() {
         return crate::shortcuts::draw(s, root, cx.window_size());
     }
-    if safety_prompt(s) {
+    if s.trusted_prompt() {
         s.inspect.stop();
         return root;
     }
@@ -377,6 +381,21 @@ fn banner(t: &Theme) -> El {
 
 /// The regions the keyboard steps through, in reading order, as laid out last frame.
 fn landmarks(s: &UiState, cx: &Cx<UiState>) -> Vec<Hit> {
+    region_keys(s)
+        .into_iter()
+        .filter_map(|(key, target)| {
+            let rect = cx.window_layout(&key)?;
+            (rect[2] > 0.0 && rect[3] > 0.0).then_some(Hit {
+                target,
+                node: key,
+                rect,
+            })
+        })
+        .collect()
+}
+
+/// The layout key and target of every region the window may hold, in reading order.
+pub(crate) fn region_keys(s: &UiState) -> Vec<(String, String)> {
     let ws = s.host.workspace();
     let mut keys: Vec<String> = Vec::new();
     if let Some(o) = s.host.overlay() {
@@ -411,18 +430,7 @@ fn landmarks(s: &UiState, cx: &Cx<UiState>) -> Vec<Hit> {
     }
     keys.extend(["terminal-drawer", "agent-hud", "status-bar", "toasts"].map(str::to_owned));
     keys.into_iter()
-        .filter_map(|key| {
-            let rect = cx.window_layout(&key)?;
-            if rect[2] <= 0.0 || rect[3] <= 0.0 {
-                return None;
-            }
-            let target = region(s, &key)?;
-            Some(Hit {
-                target,
-                node: key,
-                rect,
-            })
-        })
+        .filter_map(|key| region(s, &key).map(|target| (key, target)))
         .collect()
 }
 

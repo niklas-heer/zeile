@@ -85,7 +85,7 @@ pub const MAX_RENDER_DEPTH: usize = 12;
 pub const MAX_RENDER_ITEMS: usize = 64;
 
 /// Name of the generated export that holds the expression.
-const EXPORT: &str = "__zeile_playground";
+pub(crate) const EXPORT: &str = "__zeile_playground";
 
 /// The limits [`evaluate`] runs under.
 pub const fn playground_limits() -> Limits {
@@ -236,7 +236,24 @@ struct Wrapped {
     expr_end: usize,
 }
 
-fn wrap(source: &str, expression: &str, ty: &str) -> Wrapped {
+impl Wrapped {
+    /// Whether `start..end` covers the expression. Morrow leaves outer brackets out of a
+    /// span, so `a / (b - 1)` ends before its last one.
+    fn is_whole_expression(&self, (start, end): (usize, usize)) -> bool {
+        let only_brackets = |range: std::ops::Range<usize>| {
+            self.text
+                .get(range)
+                .is_some_and(|text| text.chars().all(|c| "()".contains(c) || c.is_whitespace()))
+        };
+        start < end
+            && self.expr_start <= start
+            && end <= self.expr_end
+            && only_brackets(self.expr_start..start)
+            && only_brackets(end..self.expr_end)
+    }
+}
+
+fn wrap(source: &str, expression: &str, params: &str, ty: &str) -> Wrapped {
     let needs_import = !zeile_protocol::modules::imported_modules(source)
         .iter()
         .any(|module| module == INTERFACE_MODULE);
@@ -249,7 +266,7 @@ fn wrap(source: &str, expression: &str, ty: &str) -> Wrapped {
     if !text.ends_with('\n') {
         text.push('\n');
     }
-    let _ = write!(text, "\npub fn {EXPORT}() -> {ty} {{\n");
+    let _ = write!(text, "\npub fn {EXPORT}({params}) -> {ty} {{\n");
     let expr_start = text.len();
     text.push_str(expression);
     let expr_end = text.len();
@@ -268,6 +285,60 @@ fn evaluate_inner(
     expression: &str,
     provider: &dyn zeile_protocol::modules::ModuleProvider,
 ) -> Result<String, String> {
+    let compiled = compile_expression(source, expression, "", provider)?;
+    let program = &compiled.program;
+    let reaches = export_reaches(program, EXPORT).unwrap_or_default();
+    if !reaches.is_empty() {
+        return Err(impure_message(&reaches));
+    }
+    let outcome =
+        eval_pure_value(program, EXPORT, &[], playground_limits()).map_err(
+            |error| match error {
+                ConfigError::ImpureExport { reaches, .. } => impure_message(&reaches),
+                ConfigError::Trap(trap) => {
+                    let rendered = trap.render(Some(&compiled.sources), RenderOptions::plain());
+                    first_line(&rendered)
+                }
+                other => other.to_string(),
+            },
+        )?;
+    Ok(compiled.render(&outcome.value))
+}
+
+/// The first line of a rendered trap that says something.
+pub(crate) fn first_line(rendered: &str) -> String {
+    rendered
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("the evaluation trapped")
+        .trim()
+        .to_owned()
+}
+
+/// An expression compiled as the export [`EXPORT`] of its draft.
+pub(crate) struct CompiledExpression {
+    pub(crate) program: Arc<Program>,
+    pub(crate) sources: SourceSet,
+    /// The type Morrow inferred for the expression.
+    ty: String,
+}
+
+impl CompiledExpression {
+    /// `<value> : <Type>`, bounded like every playground result.
+    pub(crate) fn render(&self, value: &HostValue) -> String {
+        let mut out = Renderer::new(&self.program);
+        out.value(value, 0);
+        format!("{} : {}", out.finish(), self.ty)
+    }
+}
+
+/// Compile `expression` in the context of `source`, as an export taking `params`.
+pub(crate) fn compile_expression(
+    source: &str,
+    expression: &str,
+    params: &str,
+    provider: &dyn zeile_protocol::modules::ModuleProvider,
+) -> Result<CompiledExpression, String> {
     if source.len() > MAX_PLAYGROUND_SOURCE_BYTES {
         return Err(format!(
             "draft is {} bytes; the playground accepts at most {MAX_PLAYGROUND_SOURCE_BYTES}",
@@ -287,7 +358,7 @@ fn evaluate_inner(
 
     // Pass 1: learn the expression's type. A `Unit` return type may mismatch, but
     // analysis still records the type of every checked expression.
-    let probe = wrap(source, expression, "Unit");
+    let probe = wrap(source, expression, params, "Unit");
     let mut resolved =
         zeile_protocol::modules::resolve_shared(source, provider).map_err(|e| e.to_string())?;
     resolved.root = probe.text.clone();
@@ -299,7 +370,7 @@ fn evaluate_inner(
             module
                 .expr_types
                 .iter()
-                .find(|info| span_range(info.span) == (probe.expr_start, probe.expr_end))
+                .find(|info| probe.is_whole_expression(span_range(info.span)))
                 .map(|info| info.ty.clone())
         })
         .filter(|ty| !ty.contains('?') && !ty.contains("<error>"));
@@ -314,46 +385,24 @@ fn evaluate_inner(
     };
 
     // Pass 2: compile with the inferred return type and run.
-    let wrapped = wrap(source, expression, &ty);
+    let wrapped = wrap(source, expression, params, &ty);
     resolved.root = wrapped.text.clone();
     let sources = resolved.source_set().map_err(|e| e.to_string())?;
-    let program = match compile_with_sources(&sources, ROOT_MODULE, &CompileOptions::default()) {
-        Ok((program, _)) => Arc::new(program),
-        Err(error) => {
-            let message = error
-                .diagnostics()
-                .iter()
-                .find(|d| d.severity == Severity::Error)
-                .map_or_else(
-                    || error.to_string(),
-                    |d| describe_diagnostic(d, &sources, &wrapped),
-                );
-            return Err(message);
-        }
-    };
-    let reaches = export_reaches(&program, EXPORT).unwrap_or_default();
-    if !reaches.is_empty() {
-        return Err(impure_message(&reaches));
+    match compile_with_sources(&sources, ROOT_MODULE, &CompileOptions::default()) {
+        Ok((program, sources)) => Ok(CompiledExpression {
+            program,
+            sources,
+            ty,
+        }),
+        Err(error) => Err(error
+            .diagnostics()
+            .iter()
+            .find(|d| d.severity == Severity::Error)
+            .map_or_else(
+                || error.to_string(),
+                |d| describe_diagnostic(d, &sources, &wrapped),
+            )),
     }
-    let outcome =
-        eval_pure_value(&program, EXPORT, &[], playground_limits()).map_err(
-            |error| match error {
-                ConfigError::ImpureExport { reaches, .. } => impure_message(&reaches),
-                ConfigError::Trap(trap) => {
-                    let rendered = trap.render(Some(&sources), RenderOptions::plain());
-                    rendered
-                        .lines()
-                        .find(|line| !line.trim().is_empty())
-                        .unwrap_or("the evaluation trapped")
-                        .trim()
-                        .to_owned()
-                }
-                other => other.to_string(),
-            },
-        )?;
-    let mut out = Renderer::new(&program);
-    out.value(&outcome.value, 0);
-    Ok(format!("{} : {ty}", out.finish()))
 }
 
 fn span_range(span: Span) -> (usize, usize) {
@@ -1112,6 +1161,8 @@ mod tests {
         );
         assert_eq!(evaluate("", "[1, 2, 3]").unwrap(), "[1, 2, 3] : List<Int>");
         assert_eq!(evaluate("", "editor.ABI_VERSION").unwrap(), "1 : Int");
+        assert_eq!(evaluate("", "8 / (1 + 3)").unwrap(), "2 : Int");
+        assert_eq!(evaluate("", "((1 + 2) * (3))").unwrap(), "9 : Int");
     }
 
     #[test]

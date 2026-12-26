@@ -16,6 +16,7 @@
 //! - [`files`]: workspace-confined directory listings and latest-wins,
 //!   syntax-highlighted file previews.
 //! - [`watcher`]: debounced recursive file watching.
+//! - [`live`]: the local socket through which people and agents change the running editor.
 //! - [`lsp`]: a stdio Language Server Protocol client.
 //! - [`vault`]: an Obsidian-style knowledge graph over Markdown and Org notes.
 //! - [`org`]: an Org-mode agenda scanner.
@@ -47,6 +48,7 @@ pub mod forge;
 pub mod git;
 pub mod git_workbench;
 pub mod hub;
+pub mod live;
 pub mod lsp;
 pub mod omarchy;
 pub mod org;
@@ -68,7 +70,8 @@ mod test_support;
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 pub use agent::{
-    AgentActivitySnapshot, AgentEdit, AgentTask, MAX_LOG_LINES, MAX_RECENT_EDITS, diff_line_summary,
+    AgentActivitySnapshot, AgentEdit, AgentTask, LiveLink, MAX_LOG_LINES, MAX_RECENT_EDITS,
+    diff_line_summary,
 };
 pub use agent_providers::{
     AgentCliInvocation, AgentStreamChunk, ProviderLane, ProviderStatus, RuntimeMode,
@@ -79,7 +82,7 @@ pub use agent_runner::models::{
     AgentCatalog, ModelInfo, discover_agent_catalog, discover_agent_models, valid_model_id,
 };
 pub use agent_runner::reasoning_levels;
-pub use agent_runner::{AgentRunRequest, AgentStreamEvent};
+pub use agent_runner::{AgentRunRequest, AgentStreamEvent, live_agent_support};
 pub use agent_threads::{
     AgentApproval, AgentFileChange, AgentPreferences, AgentThread, AgentThreadStore,
     AgentThreadsSnapshot, AgentToolCall, AgentTurn, AgentUsage, ThreadStatus,

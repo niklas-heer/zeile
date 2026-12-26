@@ -19,6 +19,7 @@ use zeile_protocol::{Action, Extensions, PluginEvent, UiNode};
 use zeile_ui_rune::SurfaceItem;
 
 use crate::controller::Controller;
+use crate::plugins::Reads;
 
 /// Most plugins one signal is delivered to, in plugin-name order.
 const MAX_SIGNAL_RECEIVERS: usize = 8;
@@ -47,6 +48,8 @@ pub(crate) struct ExtensionState {
     pub(crate) tools: crate::projections::ToolProjection,
     last: Option<EditorInput>,
     inputs_rev: u64,
+    /// State of the parts subscribers read that nothing announces.
+    unannounced: u64,
     // Captures module swaps and manual actions even if they did not edit a file.
     rendered: BTreeMap<String, (u64, u64)>,
     layer: Option<KeyLayer>,
@@ -469,6 +472,15 @@ impl Controller {
         );
     }
 
+    /// Give the keyboard back when the mode's plugin may no longer have it.
+    pub(crate) fn drop_stale_layer(&mut self) {
+        if self.extensions.layer.is_some() && self.current_layer().is_none() {
+            self.extensions.layer = None;
+            self.ws.keymap_mut().reset_pending();
+            self.publish_surfaces();
+        }
+    }
+
     /// Coalesce keys, edits and focus changes between frames. Never call Morrow
     /// from paint or a text transaction. Unchanged frames execute no plugins.
     pub(crate) fn poll_extensions(&mut self) {
@@ -518,13 +530,21 @@ impl Controller {
         });
         // Worker replies can change the view (e.g. diagnostic counts) without
         // a text edit. Updating a view must not manufacture a change hook.
-        let changed =
-            current != self.extensions.last || self.extensions.inputs_rev != self.inputs_rev;
-        self.extensions.inputs_rev = self.inputs_rev;
+        let subscribers: Vec<_> = subscribers.collect();
+        let count = subscribers.len();
+        let unannounced = self.reads_state(
+            "",
+            subscribers
+                .iter()
+                .map(|p| self.reads(&p.name))
+                .fold(Reads::NONE, Reads::or)
+                .and(Reads::UNANNOUNCED),
+        );
+        let changed = current != self.extensions.last
+            || self.extensions.inputs_rev != self.inputs_rev
+            || self.extensions.unannounced != unannounced;
         let mut names = Vec::new();
-        let mut count = 0;
         for plugin in subscribers {
-            count += 1;
             let previous = self.extensions.rendered.get(&plugin.name);
             if changed || previous != Some(&(plugin.generation, plugin.run_count)) {
                 let fresh = previous.is_none_or(|(generation, _)| *generation != plugin.generation);
@@ -534,6 +554,8 @@ impl Controller {
         if !changed && names.is_empty() && count == self.extensions.rendered.len() {
             return;
         }
+        self.extensions.inputs_rev = self.inputs_rev;
+        self.extensions.unannounced = unannounced;
         self.extensions.rendered.retain(|name, _| {
             self.plugins
                 .plugin(name)
@@ -545,7 +567,6 @@ impl Controller {
             .unwrap_or_default();
         self.extensions.last = current;
         let buffer = self.extensions.last.as_ref().map(|i| i.buffer.0 as i64);
-        let mut snapshot = None;
         for (name, fresh) in names {
             let Some(spec) = self.extension(&name) else {
                 continue;
@@ -562,27 +583,21 @@ impl Controller {
                             .map(|action| Action::new(action).with_int(buffer).with_text(event))
                     })
                     .collect::<Vec<_>>();
-                let mut local = None;
-                // Per-plugin readers (directories, private storage) must never be shared.
-                let shared = if self.reads_directories(&name)
-                    || self.reads_storage(&name)
-                    || self.reads_appearance(&name)
-                {
-                    &mut local
-                } else {
-                    &mut snapshot
-                };
+                // One snapshot serves all events of this plugin. Other plugins read
+                // other parts, and serialized payloads are shared underneath.
+                let mut snapshot = None;
                 for action in actions {
-                    let snapshot = shared.get_or_insert_with(|| self.plugin_snapshot(&name));
+                    let snapshot = snapshot.get_or_insert_with(|| self.view_snapshot(&name));
                     let result = self.plugins.dispatch_hook(&name, action, snapshot);
                     if let Some(message) = result.error {
-                        self.status(Severity::Error, format!("{name} hook: {message}"));
+                        self.plugin_failed(&name, &format!("{name} hook: {message}"));
                         break;
                     }
                     dispatched = true;
                 }
             }
-            if (live && (fresh || changed))
+            // A change to something this plugin cannot read is not its business.
+            if (live && (fresh || changed) && !self.view_is_current(&name))
                 || dispatched
                 || self.plugins.plugin(&name).is_some_and(|p| p.view_dirty)
             {
@@ -622,10 +637,20 @@ impl Controller {
         while let Some(signal) = self.extensions.pending_signals.pop_front() {
             // `active_plugins` iterates the name-ordered map, so delivery order is
             // deterministic. The sender never receives its own signal.
+            let from_live = self
+                .plugins
+                .plugin(&signal.from)
+                .and_then(|p| p.live())
+                .map(|live| live.session.clone());
             let receivers: Vec<String> = self
                 .plugins
                 .active_plugins()
                 .filter(|p| p.name != signal.from)
+                // Another plugin's signal may carry what a session may not read.
+                .filter(|p| {
+                    p.live()
+                        .is_none_or(|to| from_live.as_ref() == Some(&to.session))
+                })
                 .filter(|p| {
                     p.module
                         .as_ref()
@@ -649,9 +674,9 @@ impl Controller {
                 let snap = self.plugin_snapshot(&name);
                 let result = self.plugins.dispatch_hook(&name, action, &snap);
                 if let Some(message) = result.error {
-                    self.status(
-                        Severity::Error,
-                        format!("{name} signal {}: {message}", signal.topic),
+                    self.plugin_failed(
+                        &name,
+                        &format!("{name} signal {}: {message}", signal.topic),
                     );
                     continue;
                 }
@@ -660,7 +685,7 @@ impl Controller {
         }
     }
 
-    fn publish_surfaces(&mut self) {
+    pub(crate) fn publish_surfaces(&mut self) {
         self.publish_source_views();
         let owner = self
             .source
@@ -690,9 +715,11 @@ impl Controller {
                 } else {
                     m.extensions.live
                 }
-            }) || p.last_error.is_some()
-                || p.view_dirty
-            {
+            }) {
+                continue;
+            }
+            // A live module that fails keeps its last view until it recovers or goes back.
+            if p.live().is_none() && (p.last_error.is_some() || p.view_dirty) {
                 continue;
             }
             let Some(view) = &p.view else { continue };
@@ -785,11 +812,34 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
     #[test]
     fn published_diagnostics_update_live_views_without_firing_edit_hooks() {
         let (mut c, path) = start("live-diagnostics");
+        let source = SOURCE.replace("pub pure fn view(", "pub fn view(").replace(
+            "text: state.json,",
+            "text: state.json + editor.diagnostics_json(),",
+        );
+        std::fs::write(&path, source).unwrap();
+        c.plugins.reload_plugin("proof").unwrap();
+        c.plugins.approve_plugin("proof").unwrap();
+        c.poll_extensions();
         let before = c.plugins.plugin("proof").unwrap().run_count;
-        c.set_diagnostics(path, Vec::new());
+        assert_eq!(label(&c), "enter[]");
+        let item = zeile_services::LspDiagnosticItem {
+            path: path.display().to_string(),
+            line: 0,
+            col: 0,
+            end_line: 0,
+            end_col: 1,
+            severity: "error".into(),
+            message: "broken".into(),
+            source: "test".into(),
+        };
+        c.set_diagnostics(path, vec![item]);
         c.poll_extensions();
         assert_eq!(c.plugins.plugin("proof").unwrap().run_count, before + 1);
-        assert_eq!(label(&c), "enter");
+        let shown = label(&c);
+        assert!(
+            shown.starts_with("enter[{") && shown.contains("broken"),
+            "{shown}"
+        );
         c.poll_extensions();
         assert_eq!(c.plugins.plugin("proof").unwrap().run_count, before + 1);
     }

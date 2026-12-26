@@ -346,6 +346,7 @@ fn trusted_prompts_are_never_covered() {
         plugin: "acme".into(),
         lines: vec!["Read the open buffer".into()],
         expanded: false,
+        ask: None,
     };
 
     // It cannot start over an approval prompt...

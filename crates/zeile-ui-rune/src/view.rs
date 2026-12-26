@@ -107,6 +107,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     // The Agent Studio, the Git Workbench, and the Config Studio replace the panes and the
     // sidebar while open.
     let mut full_canvas: Option<El> = if let Some(a) = s.host.agent_studio() {
+        s.studio_ui.bar_room.set(crate::live::bar_room(s));
         Some(agent_studio(&t, a, &s.studio_ui, cx.window_size()))
     } else if let Some(g) = s.host.git_workbench() {
         Some(git_workbench(s, &t, g, cx.window_size().0))
@@ -169,7 +170,23 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
                     close: Some(UiCommand::RunCommand(CommandId::ToggleSidebar)),
                 };
                 s.focus_zones.borrow_mut().push("canvas".into());
-                render_canvas_with_chrome(&t, &p.plugin, &p.document, &s.panel_inputs, &actions)
+                let canvas = render_canvas_with_chrome(
+                    &t,
+                    &p.plugin,
+                    &p.document,
+                    &s.panel_inputs,
+                    &actions,
+                );
+                match crate::live::byline(s, &t, &p.plugin) {
+                    Some(line) => col()
+                        .w_full()
+                        .h_full()
+                        .min_w(0.0)
+                        .min_h(0.0)
+                        .child(line.px(18.0).mt(8.0))
+                        .child(canvas),
+                    None => canvas,
+                }
             } else {
                 let root_node = match ws.maximized_pane() {
                     Some(p) if ws.layout().panes().contains(&p) => SplitNode::Leaf(p),
@@ -178,8 +195,9 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
                 split(s, &t, &root_node, cx)
             };
             // The agent HUD floats over the bottom of the canvas, frosted so the code under it
-            // stays legible.
-            let hud = s.host.agent_follow().filter(|b| b.active).map(|b| {
+            // stays legible. The live bar takes it in when both are up.
+            let follow = s.host.agent_follow().filter(|b| b.active);
+            let hud = follow.filter(|_| !crate::live::bar_shown(s)).map(|b| {
                 row()
                     .key("agent-hud-dock")
                     .pin(Some(0.0), None, Some(0.0), Some(18.0))
@@ -221,11 +239,17 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             root = root.child(command_strip(s, &t, &chrome));
         }
     }
+    let hud = s
+        .host
+        .agent_follow()
+        .filter(|b| b.active && !chrome.zen_mode && !canvas_open)
+        .map(|b| agent_follow_hud(&t, b, s.blink_on()));
+    root = root.children(crate::live::bar_layer(s, &t, cx, hud));
     let overlay = s.host.overlay();
     if let Some(o) = overlay {
         root = root.child(render_overlay(s, &t, o, cx));
     }
-    let modal = s.host.capability_prompt().is_some() || s.host.quit_confirm().is_some();
+    let modal = s.trusted_prompt();
     // The which-key sheet belongs to the editor; any overlay or modal hides it.
     let pending = ws.keymap().is_pending() && overlay.is_none() && !modal && !canvas_open;
     if s.whichkey_due(pending, s.host.view_prefs().whichkey_delay_ms) {
@@ -240,13 +264,17 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     {
         root = root.child(menu);
     }
-    if let Some(toasts) = toast_stack(&t, s.host.toasts()) {
+    let lift = crate::live::toast_lift(s, cx, crate::toast::TOAST_W + 16.0);
+    if let Some(toasts) = toast_stack(&t, s.host.toasts(), lift) {
         root = root.child(toasts);
     }
+    root = root.children(crate::live::top_layer(s, &t, cx));
     if let Some(p) = s.host.capability_prompt() {
-        root = root.child(capability_modal(&t, p));
+        root = root.child(capability_modal(&t, p, cx.window_size()));
     } else if let Some(q) = s.host.quit_confirm() {
         root = root.child(quit_modal(&t, q));
+    } else if let Some(prompt) = crate::live::prompt(s, &t, cx.window_size()) {
+        root = root.child(prompt);
     }
     s.panel_inputs.end_frame();
     root
@@ -751,12 +779,8 @@ fn sidebar(s: &UiState, t: &Theme, chrome: &ChromeInfo) -> El {
         if p.plugin == GRAPH_PLUGIN && p.document.has_graph() && !graph_open {
             panel = panel.child(mini_graph_card(s, t, &p.document, rail_w - 28.0));
         }
-        panels = panels.child(panel.child(render_document_with_inputs(
-            t,
-            &p.plugin,
-            &p.document,
-            &s.panel_inputs,
-        )));
+        let document = render_document_with_inputs(t, &p.plugin, &p.document, &s.panel_inputs);
+        panels = panels.child(panel.child(crate::live::attributed(s, t, &p.plugin, document)));
     }
     let scroll = col()
         .key("sidebar-scroll")

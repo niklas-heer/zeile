@@ -4,6 +4,7 @@ use super::{BufferId, Controller, Revision, Severity, WorkRequest};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use zeile_plugin_host::PluginVersion;
 use zeile_protocol::WorkReply;
 use zeile_ui_rune::UiWaker;
 
@@ -12,15 +13,16 @@ type Output = Result<WorkReply, String>;
 type Job = Box<dyn FnOnce() -> Output + Send>;
 struct Target {
     plugin: String,
-    generation: u64,
-    hash: String,
+    version: PluginVersion,
     source: Option<(BufferId, Revision)>,
 }
 
 /// Only an approved action starts a timer. The frame poll coalesces missed
-/// ticks after sleep. Callbacks run under the same restrictions as compute.
+/// ticks after sleep. Callbacks run under the same restrictions as compute, but a tick says
+/// nothing about a document, so unlike a computed reply it outlives edits.
 pub(crate) struct Timer {
-    target: Target,
+    plugin: String,
+    version: PluginVersion,
     id: String,
     next: Instant,
     period: Duration,
@@ -35,15 +37,16 @@ struct Schedule {
     count: u32,
 }
 
+/// The version that asked still runs, whatever waits for approval next to it.
+fn still_runs(c: &Controller, plugin: &str, version: PluginVersion) -> bool {
+    c.plugins
+        .plugin(plugin)
+        .is_some_and(|p| p.is_runnable() && p.version() == version)
+}
+
 impl Target {
     fn current(&self, c: &Controller) -> bool {
-        self.source == c.source_revision()
-            && c.plugins.plugin(&self.plugin).is_some_and(|p| {
-                p.is_runnable()
-                    && !p.has_pending_reload()
-                    && p.generation == self.generation
-                    && p.sha256 == self.hash
-            })
+        self.source == c.source_revision() && still_runs(c, &self.plugin, self.version)
     }
 }
 
@@ -108,8 +111,7 @@ impl Controller {
         };
         let target = Target {
             plugin: plugin.into(),
-            generation: p.generation,
-            hash: p.sha256.clone(),
+            version: p.version(),
             source,
         };
         if self.extensions.compute.is_none() {
@@ -134,20 +136,13 @@ impl Controller {
         }
     }
 
-    pub(super) fn schedule_timer(
-        &mut self,
-        plugin: &str,
-        req: WorkRequest,
-        source: Option<(BufferId, Revision)>,
-    ) {
-        if source != self.source_revision() {
+    /// Starts or ends a timer. The action that asks may edit or open a file too, but none
+    /// follows into another workspace than the one of `epoch`.
+    pub(super) fn schedule_timer(&mut self, plugin: &str, req: WorkRequest, epoch: u64) {
+        if epoch != self.workspace_epoch {
             return;
         }
-        let Some(p) = self
-            .plugins
-            .plugin(plugin)
-            .filter(|p| p.is_runnable() && !p.has_pending_reload())
-        else {
+        let Some(p) = self.plugins.plugin(plugin).filter(|p| p.is_runnable()) else {
             return;
         };
         let Ok(Schedule { delay_ms, count }) = serde_json::from_str(&req.payload_json) else {
@@ -161,25 +156,25 @@ impl Controller {
             self.status(Severity::Warning, "Timer exceeds limits");
             return;
         }
-        let timers = &mut self.extensions.timers;
-        timers.retain(|t| t.id != req.id || t.target.plugin != plugin);
+        let version = p.version();
+        let mut timers = std::mem::take(&mut self.extensions.timers);
+        // Those of a version that is gone take nobody's place.
+        timers.retain(|t| {
+            (t.id != req.id || t.plugin != plugin) && still_runs(self, &t.plugin, t.version)
+        });
+        self.extensions.timers = timers;
         if count == 0 {
             return;
         }
-        if timers.len() >= CAPACITY
-            || timers.iter().filter(|t| t.target.plugin == plugin).count() >= 4
-        {
+        let timers = &mut self.extensions.timers;
+        if timers.len() >= CAPACITY || timers.iter().filter(|t| t.plugin == plugin).count() >= 4 {
             self.status(Severity::Warning, "Plugin timer queue full");
             return;
         }
         let period = Duration::from_millis(delay_ms);
         timers.push(Timer {
-            target: Target {
-                plugin: plugin.into(),
-                generation: p.generation,
-                hash: p.sha256.clone(),
-                source,
-            },
+            plugin: plugin.into(),
+            version,
             id: req.id,
             period,
             remaining: count,
@@ -188,8 +183,16 @@ impl Controller {
         });
     }
 
+    /// A paused module waits for the person, so its timers wake nobody.
     pub(crate) fn next_timer_deadline(&self) -> Option<Instant> {
-        self.extensions.timers.iter().map(|timer| timer.next).min()
+        self.extensions
+            .timers
+            .iter()
+            .filter(|timer| {
+                !self.live_held(&timer.plugin) && still_runs(self, &timer.plugin, timer.version)
+            })
+            .map(|timer| timer.next)
+            .min()
     }
 
     fn poll_timers_at(&mut self, now: Instant) {
@@ -200,14 +203,18 @@ impl Controller {
         let mut budget = 2;
         timers.sort_by_key(|t| t.next);
         timers.retain_mut(|timer| {
-            if !timer.target.current(self) {
+            if self.live_held(&timer.plugin) {
+                timer.next = timer.next.max(now + timer.period);
+                return true;
+            }
+            if !still_runs(self, &timer.plugin, timer.version) {
                 return false;
             }
             if now < timer.next || budget == 0 {
                 return true;
             }
             budget -= 1;
-            let name = &timer.target.plugin;
+            let name = &timer.plugin;
             timer.remaining -= 1;
             timer.tick += 1;
             timer.next = now + timer.period;
@@ -218,7 +225,7 @@ impl Controller {
             };
             let snap = self.plugin_snapshot(name);
             let result = self.plugins.deliver_compute(name, reply, &snap);
-            self.apply_dispatch(name, result, timer.target.source);
+            self.apply_dispatch(name, result, self.source_revision());
             timer.remaining > 0
         });
         self.extensions.timers = timers;
@@ -280,7 +287,7 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.Plug
 "#;
 
     #[test]
-    fn timers_coalesce_cancel_and_expire_on_revision_change() {
+    fn timers_coalesce_cancel_and_outlive_edits_but_not_their_plugin() {
         let mut c = Controller::new(ControllerOptions::isolated(test_dir("timers")));
         c.open_scratch("first", "a", LanguageId::Plain);
         let plugin = PLUGIN.replace(
@@ -312,8 +319,98 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.Plug
         start(&mut c, 1);
         c.open_scratch("other", "b", LanguageId::Plain);
         c.poll_timers_at(due + Duration::from_secs(32));
+        assert!(c.extensions.timers.is_empty(), "it was the last tick");
+        assert_eq!(c.plugins.plugin("proof").unwrap().state.json, "1");
+        start(&mut c, 5);
+        c.plugins
+            .load_from_source("proof", &format!("{plugin}\n// newer"))
+            .unwrap();
+        assert_eq!(c.next_timer_deadline(), None, "nobody left to wake");
+        c.poll_timers_at(due + Duration::from_secs(64));
+        assert!(c.extensions.timers.is_empty(), "nobody left to tell");
+    }
+
+    #[test]
+    fn an_action_that_edits_starts_and_ends_its_timer() {
+        let mut c = Controller::new(ControllerOptions::isolated(test_dir("timer-edits")));
+        c.open_scratch("first", "a", LanguageId::Plain);
+        let plugin = PLUGIN
+            .replace(
+                r#"editor.WorkRequest(id: a.name, kind: "zeile.compute")"#,
+                r#"editor.timer("count", 60000, a.int_arg)"#,
+            )
+            .replace(
+                "uses [editor.request_work",
+                "uses [editor.propose_edit, editor.buffer_id, editor.request_work",
+            )
+            .replace(
+                "    state\n}",
+                "    let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")\n    state\n}",
+            );
+        c.plugins.load_from_source("proof", &plugin).unwrap();
+        c.plugins.approve_plugin("proof").unwrap();
+        for (count, text, timers) in [(5, "!a", 1), (0, "!!a", 0)] {
+            c.dispatch_plugin_action("proof", Action::new("go").with_int(count));
+            assert_eq!(c.ws.active_text().unwrap().to_string(), text);
+            assert_eq!(c.extensions.timers.len(), timers);
+        }
+    }
+
+    #[test]
+    fn a_waiting_update_keeps_what_the_running_version_started() {
+        let dir = test_dir("waiting-update");
+        let mut c = Controller::new(ControllerOptions::isolated(&dir));
+        c.open_scratch("first", "a", LanguageId::Plain);
+        // A timer that no real time in this test reaches.
+        let source = PLUGIN.replace(
+            r#"let _ = editor.request_work(editor.WorkRequest(id: a.name, kind: "zeile.compute"))"#,
+            r#"let _ = editor.request_work(if a.name == "timer" { editor.timer("count", 60000, 5) } else { editor.WorkRequest(id: a.name, kind: "zeile.compute") })"#,
+        );
+        let path = dir.join("proof.mr");
+        std::fs::write(&path, &source).unwrap();
+        c.plugins.load_from_file("proof", &path).unwrap();
+        c.plugins.approve_plugin("proof").unwrap();
+        c.dispatch_plugin_action("proof", Action::new("timer"));
+        c.dispatch_plugin_action("proof", Action::new("before"));
+
+        let update = source
+            .replace(
+                "uses [editor.request_work",
+                "uses [editor.git_commit, editor.request_work",
+            )
+            .replace(
+                "    state\n}",
+                "    let _ = editor.git_commit(\"x\")\n    state\n}",
+            );
+        std::fs::write(&path, update).unwrap();
+        c.plugins.reload_plugin("proof").unwrap();
+        assert!(c.plugins.plugin("proof").unwrap().has_pending_reload());
+        let state = |c: &Controller| c.plugins.plugin("proof").unwrap().state.json.clone();
+        let reply = |c: &mut Controller| {
+            let start = Instant::now();
+            while c.extensions.compute.as_ref().unwrap().pending != 0 {
+                c.poll_compute();
+                assert!(start.elapsed().as_secs() < 5);
+                std::thread::yield_now();
+            }
+        };
+        reply(&mut c);
+        assert_eq!(state(&c), "42", "a reply it asked for before");
+        c.poll_timers_at(Instant::now() + Duration::from_secs(61));
+        assert_eq!(state(&c), "1", "its timer goes on");
+        c.dispatch_plugin_action("proof", Action::new("meanwhile"));
+        reply(&mut c);
+        assert_eq!(state(&c), "42", "and it can ask for more");
+
+        // Once the update runs, nothing the old version asked for reaches it.
+        c.poll_timers_at(Instant::now() + Duration::from_secs(200));
+        assert_eq!(state(&c), "2");
+        c.dispatch_plugin_action("proof", Action::new("late"));
+        c.plugins.approve_plugin("proof").unwrap();
+        reply(&mut c);
+        c.poll_timers_at(Instant::now() + Duration::from_secs(900));
+        assert_eq!(state(&c), "2");
         assert!(c.extensions.timers.is_empty());
-        assert_eq!(c.plugins.plugin("proof").unwrap().state.json, "2");
     }
 
     #[test]

@@ -1,0 +1,178 @@
+//! What the host tells the UI about live sessions, and what the UI asks back.
+//!
+//! Nothing here can be reached by a plugin: a plugin's controls send
+//! [`UiCommand::PluginAction`](crate::UiCommand::PluginAction), never a [`LiveCmd`].
+
+use zeile_protocol::live::{LiveRect, LiveScope};
+
+/// Live sessions as the window shows them. A host that offers live sessions always returns
+/// one, also while nobody is connected: the Ask field and the way out work from the start.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LiveUi {
+    /// Connected sessions, the one that acted last first.
+    pub clients: Vec<LiveClientView>,
+    /// Changes that can still be undone, oldest first.
+    pub changes: Vec<LiveChangeView>,
+    /// Live modules and styles are stopped and hidden.
+    pub paused: bool,
+    /// Someone wants to connect. The UI waits for a pause in typing before it shows this.
+    pub grant: Option<LiveGrantPrompt>,
+    /// The latest expression sent with [`LiveCmd::Eval`].
+    pub eval: Option<LiveEvalView>,
+    /// What to outline. Each id is outlined once, so entries may stay in the list.
+    pub pulses: Vec<LivePulse>,
+    /// Asks for painted rectangles; see
+    /// [`EditorHost::live_layout`](crate::EditorHost::live_layout).
+    pub layout_request: Option<LiveLayoutRequest>,
+    /// The agent that gets the next [`LiveCmd::Ask`], if one would.
+    pub ask_to: Option<String>,
+    /// Grows with every [`LiveCmd::Ask`] that reached nobody. The field then gives the
+    /// wish back.
+    pub refused_asks: u64,
+}
+
+impl LiveUi {
+    /// Whether the bar has something to say.
+    #[must_use]
+    pub fn has_bar(&self) -> bool {
+        self.paused || !self.clients.is_empty() || !self.changes.is_empty()
+    }
+
+    /// Who last changed `module`, by plugin name.
+    #[must_use]
+    pub fn author(&self, module: &str) -> Option<&str> {
+        self.changes
+            .iter()
+            .rev()
+            .find(|c| c.module == module)
+            .map(|c| c.client.as_str())
+    }
+}
+
+/// One connected session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveClientView {
+    pub session: String,
+    /// The name the client gave itself. Shown on one line, never trusted.
+    pub name: String,
+    /// What it is doing, to read after the name: `is changing timer`. Empty reads as
+    /// `is connected`.
+    pub activity: String,
+    /// It is doing that right now.
+    pub working: bool,
+}
+
+/// One change in the timeline.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveChangeView {
+    /// Grows with every change.
+    pub id: u64,
+    /// The plugin name of the module (`live_timer`), or empty for a style change.
+    pub module: String,
+    pub client: String,
+    /// One line, such as `Bigger timer digits`.
+    pub note: String,
+    pub generation: u64,
+    pub state: LiveChangeState,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LiveChangeState {
+    #[default]
+    Applied,
+    /// Waits in the capability prompt.
+    Waiting,
+    /// Zeile took it back because it kept failing, with the reason.
+    RolledBack(String),
+}
+
+/// A client asking to be let in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveGrantPrompt {
+    /// Answers carry it back, so a late one can never let someone else in.
+    pub id: u64,
+    pub client: String,
+    /// The code the client shows on its side too.
+    pub code: String,
+    /// Plugin names of modules it takes over from a client with the same name that left.
+    pub continues: Vec<String>,
+}
+
+/// An expression evaluated from the Ask field.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveEvalView {
+    /// The expression as [`LiveCmd::Eval`] sent it.
+    pub expression: String,
+    /// `None` while it runs.
+    pub result: Option<Result<String, String>>,
+}
+
+/// Something that just changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LivePulse {
+    /// Grows with every pulse.
+    pub id: u64,
+    pub target: LivePulseTarget,
+    /// Who changed it.
+    pub client: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LivePulseTarget {
+    /// Every part of the window a module draws, by plugin name.
+    Module(String),
+    /// A replaceable surface: `status_line`, `toolbar`, `tabs`, `breadcrumb`.
+    Surface(String),
+    /// A change to appearance or layout.
+    Window,
+}
+
+/// Asks where things are painted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveLayoutRequest {
+    /// Answered once. Take a new id to ask again.
+    pub id: u64,
+    /// Plugin names. Empty asks for the window's own regions.
+    pub modules: Vec<String>,
+}
+
+/// Painted rectangles of one module, or of the window's regions when `module` is empty.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LiveModuleLayout {
+    pub module: String,
+    pub rects: Vec<LiveRect>,
+}
+
+/// What the person does with live sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveCmd {
+    /// Hand this wish to the agent.
+    Ask(String),
+    /// Evaluate a Morrow expression, without the leading `=`, and report it in
+    /// [`LiveUi::eval`].
+    Eval(String),
+    /// Undo the latest change, or every change after `to`.
+    Undo {
+        to: Option<u64>,
+    },
+    /// Stop and hide every live module and style. Also `Ctrl+Alt+Escape`.
+    Pause,
+    Resume,
+    /// Keep one module, or all of them, by installing it the usual way. An empty name
+    /// keeps the live look instead, by writing it to `config.mr`.
+    Keep {
+        module: Option<String>,
+    },
+    /// End one session, or all of them, and take down what was not kept.
+    End {
+        session: Option<String>,
+    },
+    /// Let the client of grant prompt `id` in.
+    Grant {
+        id: u64,
+        scope: LiveScope,
+    },
+    Deny {
+        id: u64,
+    },
+}

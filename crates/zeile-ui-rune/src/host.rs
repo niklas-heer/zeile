@@ -20,6 +20,7 @@ use zeile_protocol::{
 };
 
 use crate::agent_studio::{AgentStudioCmd, AgentStudioView};
+use crate::live::{LiveCmd, LiveModuleLayout, LiveUi};
 use crate::terminal::{AgentFollowBanner, TerminalDrawer};
 use crate::theme::ThemePalette;
 
@@ -34,6 +35,23 @@ pub trait EditorHost: std::any::Any {
     /// Consume a shortcut guide request from a native menu or the palette.
     fn take_shortcuts_request(&mut self) -> bool {
         false
+    }
+    /// Live sessions, or `None` where they are not on offer (then `Ctrl+Alt+Space` and
+    /// `Ctrl+Alt+Escape` stay ordinary keys).
+    fn live(&self) -> Option<&LiveUi> {
+        None
+    }
+    /// The person pressed a key, wherever it goes. What an agent wants to ask them waits for
+    /// a pause.
+    fn typed(&mut self) {}
+    /// Consume a request to open the Ask field, from the palette or a key binding.
+    fn take_live_ask_request(&mut self) -> bool {
+        false
+    }
+    /// Receives the answer to [`LiveUi::layout_request`] `id`: one entry per asked module,
+    /// without rectangles when it draws nothing.
+    fn live_layout(&mut self, id: u64, layout: Vec<LiveModuleLayout>) {
+        let _ = (id, layout);
     }
 
     /// Changes when a project or restored session reuses pane and buffer ids.
@@ -521,6 +539,8 @@ pub enum UiCommand {
     Settings(SettingsCmd),
     /// An action in the Agent Studio.
     Agent(AgentStudioCmd),
+    /// What the person does with live sessions.
+    Live(LiveCmd),
 }
 
 /// Information for the top and bottom bars.
@@ -1097,6 +1117,24 @@ pub struct CapabilityPrompt {
     pub lines: Vec<String>,
     /// True when an already approved plugin asks for more.
     pub expanded: bool,
+    /// Set for what an agent made. The prompt then asks this question, `lines` say what a
+    /// yes allows, and no letter answers it.
+    pub ask: Option<CapabilityAsk>,
+}
+
+/// A permission question in the person's words.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CapabilityAsk {
+    /// Who wants what, as one sentence.
+    pub title: String,
+    /// What a yes means, before the lines.
+    pub detail: String,
+    /// The button that says yes.
+    pub yes: String,
+    /// Enter and Space press yes. They press Deny until the person moves the choice.
+    pub on_yes: bool,
+    /// It has been on screen undisturbed for long enough to take an answer.
+    pub ready: bool,
 }
 
 /// Unsaved buffers block closing the window until the user decides.

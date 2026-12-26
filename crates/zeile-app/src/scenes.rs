@@ -11,6 +11,7 @@ use zeile_core::{
     BufferId, ByteOffset, CommandId, KeyInput, LanguageId, LineIdx, LogicalKey, ProjectionKind,
     SelectionRange, SelectionSet, Workspace,
 };
+use zeile_protocol::live::LivePlace;
 use zeile_protocol::{Action, GitDiff, GitFileStatus, GitStatusEntry};
 use zeile_services::{
     ActivityEvent, AgentActivitySnapshot, AgentApproval, AgentEdit, AgentFileChange, AgentTask,
@@ -72,6 +73,7 @@ pub const SCENES: &[&str] = &[
     "providers",
     "models",
     "shortcuts",
+    "live",
 ];
 
 /// The manifest beside the sample parser: a second tab in the code scenes.
@@ -266,6 +268,7 @@ pub fn apply(c: &mut Controller, name: &str) {
             code(c);
         }
         "compare" => compare(c),
+        "live" => live(c),
         "layout" => layout(c),
         "pulse" => {
             c.open_scratch(
@@ -500,6 +503,7 @@ fn reset(c: &mut Controller) {
             .config
             .reload_from_str(&zeile_protocol::render_config_mr(&cfg));
     }
+    c.clear_live_scene();
     if c.opts.lockfile_path.is_none() {
         c.plugins.unload("task_board");
         c.plugins.unload("csv_dashboard");
@@ -663,6 +667,24 @@ fn sample_base() -> String {
         .replace("        if line.is_empty() || line.starts_with('#') {\n            continue;\n        }\n", "")
 }
 
+/// What `git diff` says about it.
+const SAMPLE_DIFF: &str = "\
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -31,3 +31,3 @@
+-/// Parses `src`.
++/// Parses `src`, skipping blank lines and `#` comments.
+ pub fn parse(src: &str) -> Result<BTreeMap<String, Entry>, String> {
+@@ -35,2 +35,5 @@
+         let line = raw.trim();
++        if line.is_empty() || line.starts_with('#') {
++            continue;
++        }
+@@ -45,2 +48,3 @@
++    let unused = raw.len();
+     let value = match raw.trim() {
+";
+
 fn sample_diagnostic(c: &mut Controller, id: BufferId) {
     let Some(doc) = c.text_doc(id) else {
         return;
@@ -721,6 +743,96 @@ fn code(c: &mut Controller) {
     c.ws.set_last_search(Some("Entry".to_owned()));
     c.show_sidebar("outline");
     c.note_focus();
+}
+
+/// One change in the timeline of the live scene.
+pub(crate) struct LiveSceneChange<'a> {
+    pub(crate) module: &'a str,
+    pub(crate) source: &'a str,
+    pub(crate) place: LivePlace,
+    pub(crate) note: &'a str,
+}
+
+/// The status item of the live scene: how much the next commit holds so far.
+const COMMIT_SIZE: &str = r#"import editor
+
+/// Changed lines after which a commit gets hard to review.
+const MANY = 200
+
+pub pure fn extensions() -> editor.Extensions { editor.Extensions(live: true) }
+
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+
+pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { state }
+
+pure fn count(lines: List<String>, sign: String) -> Int {
+    lines.filter(|l| l.starts_with(sign) && !l.starts_with(sign + sign)).len()
+}
+
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView uses [editor.git_diff_json, editor.git_status_json] {
+    let mut added = 0
+    let mut removed = 0
+    for file in editor.git_status().unwrap_or([]) {
+        if let Ok(diff) = editor.git_diff(file.path) {
+            added = added + count(diff.lines, "+")
+            removed = removed + count(diff.lines, "-")
+        }
+    }
+    editor.PluginView(title: "Commit size", surfaces: [
+        editor.Surface(slot: "status", node: editor.UiNode(id: "size", kind: editor.NodeKind::Badge,
+            text: "+" + added.to_string() + " −" + removed.to_string() + " to commit",
+            face: if added + removed > MANY { editor.Face::Warning } else { editor.Face::Success })),
+    ])
+}
+"#;
+
+/// The code scene while an agent changes the window: it built a panel in two steps and
+/// added an item to the status line. Both are real modules.
+fn live(c: &mut Controller) {
+    code(c);
+    c.git_status = vec![entry("src/config.rs", false, true, GitFileStatus::Modified)];
+    let diff = SAMPLE_DIFF.lines().map(str::to_owned).collect();
+    c.git_diffs.insert(("src/config.rs".into(), false), diff);
+    c.parts_changed(&[
+        crate::plugins::Part::GitStatus,
+        crate::plugins::Part::GitDiffs,
+    ]);
+    c.sidebar.clear();
+    c.sidebar_plugin = None;
+
+    let map = include_str!("../../../examples/function_map/src/function_map.mr");
+    let first = map.replace("const SHAPE = true", "const SHAPE = false");
+    let change = |module, source, place, note| LiveSceneChange {
+        module,
+        source,
+        place,
+        note,
+    };
+    c.show_live_scene(
+        "Claude Code",
+        "changed function map",
+        &[
+            change(
+                "function_map",
+                &first,
+                LivePlace::Right,
+                "List long functions",
+            ),
+            change(
+                "commit_size",
+                COMMIT_SIZE,
+                LivePlace::Surfaces,
+                "Show commit size",
+            ),
+            change(
+                "function_map",
+                map,
+                LivePlace::Right,
+                "Draw the file’s shape",
+            ),
+        ],
+    )
+    .expect("show the live scene");
 }
 
 /// The code scene in a rearranged layout: rail on the left, status line on top, toolbar at

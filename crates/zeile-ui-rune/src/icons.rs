@@ -383,6 +383,88 @@ lucide!(
     r#"<path d="M4 7V4h16v3"/><path d="M9 20h6"/><path d="M12 4v16"/>"#
 );
 
+lucide!(
+    EXTERNAL_LINK,
+    "external-link",
+    r#"<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>"#
+);
+lucide!(
+    BAR_CHART,
+    "bar-chart",
+    r#"<path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/>"#
+);
+lucide!(
+    TABLE,
+    "table",
+    r#"<path d="M12 3v18"/><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M3 15h18"/>"#
+);
+lucide!(
+    FILE_TEXT,
+    "file-text",
+    r#"<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/>"#
+);
+lucide!(
+    INBOX,
+    "inbox",
+    r#"<path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>"#
+);
+lucide!(
+    TEXT,
+    "text",
+    r#"<path d="M17 6H3"/><path d="M21 12H3"/><path d="M15 18H3"/>"#
+);
+lucide!(
+    LIST,
+    "list",
+    r#"<path d="M3 6h.01"/><path d="M3 12h.01"/><path d="M3 18h.01"/><path d="M8 6h13"/><path d="M8 12h13"/><path d="M8 18h13"/>"#
+);
+lucide!(
+    LIST_CHECKS,
+    "list-checks",
+    r#"<path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/>"#
+);
+lucide!(
+    TIMER,
+    "timer",
+    r#"<path d="M10 2h4"/><path d="m12 14 3-3"/><circle cx="12" cy="14" r="8"/>"#
+);
+lucide!(PLAY, "play", r#"<path d="M6 3v18l14-9Z"/>"#);
+lucide!(
+    STAR,
+    "star",
+    r#"<path d="m12 2.5 2.94 5.95 6.56.96-4.75 4.63 1.12 6.54L12 17.5l-5.87 3.08 1.12-6.54L2.5 9.41l6.56-.96Z"/>"#
+);
+lucide!(
+    EYE,
+    "eye",
+    r#"<path d="M2.06 12.35a1 1 0 0 1 0-.7 10.75 10.75 0 0 1 19.88 0 1 1 0 0 1 0 .7 10.75 10.75 0 0 1-19.88 0"/><circle cx="12" cy="12" r="3"/>"#
+);
+lucide!(
+    HASH,
+    "hash",
+    r#"<path d="M4 9h16"/><path d="M4 15h16"/><path d="M10 3 8 21"/><path d="m16 3-2 18"/>"#
+);
+lucide!(
+    LINK,
+    "link",
+    r#"<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>"#
+);
+lucide!(
+    ACTIVITY,
+    "activity",
+    r#"<path d="M3 12h4l3-9 4 18 3-9h4"/>"#
+);
+lucide!(
+    FLAG,
+    "flag",
+    r#"<path d="M4 22V4a1 1 0 0 1 .4-.8A6 6 0 0 1 8 2c3 0 5 2 7.33 2q2 0 3.07-.8A1 1 0 0 1 20 4v10a1 1 0 0 1-.4.8A6 6 0 0 1 16 16c-3 0-5-2-8-2a6 6 0 0 0-4 1.53"/>"#
+);
+lucide!(
+    COPY,
+    "copy",
+    r#"<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2"/>"#
+);
+
 /// Every icon by its public name. Plugin icons (Wave 5A-2) first, then chrome icons.
 const ICONS: &[(&str, &Icon)] = &[
     ("folder", &FOLDER),
@@ -462,7 +544,50 @@ const ICONS: &[(&str, &Icon)] = &[
     ("git-pull-request", &GIT_PULL_REQUEST),
     ("git-merge", &GIT_MERGE),
     ("message-square", &MESSAGE_SQUARE),
+    ("external-link", &EXTERNAL_LINK),
+    ("bar-chart", &BAR_CHART),
+    ("table", &TABLE),
+    ("file-text", &FILE_TEXT),
+    ("inbox", &INBOX),
+    ("text", &TEXT),
+    ("list", &LIST),
+    ("list-checks", &LIST_CHECKS),
+    ("timer", &TIMER),
+    ("play", &PLAY),
+    ("star", &STAR),
+    ("eye", &EYE),
+    ("hash", &HASH),
+    ("link", &LINK),
+    ("activity", &ACTIVITY),
+    ("flag", &FLAG),
+    ("copy", &COPY),
 ];
+
+/// Other names people and agents use for the same icons.
+const ALIASES: &[(&str, &str)] = &[
+    ("triangle-alert", "alert"),
+    ("warning", "alert"),
+    ("shield-alert", "alert"),
+    ("circle-alert", "alert"),
+    ("settings", "sliders"),
+    ("scroll-text", "file-text"),
+    ("calendar-range", "calendar"),
+    ("list-todo", "list-checks"),
+    ("chart-column", "bar-chart"),
+    ("trash-2", "trash"),
+    ("help-circle", "circle-help"),
+];
+
+/// Whether `name` draws an icon. Unknown names leave an empty space.
+#[must_use]
+pub fn icon_exists(name: &str) -> bool {
+    lookup(name).is_some()
+}
+
+/// Every icon name, without the other names some of them have.
+pub fn icon_names() -> impl Iterator<Item = &'static str> {
+    ICONS.iter().map(|(name, _)| *name)
+}
 
 /// The icons plugins may name (`UiNode::icon`), as Wave 5A-2 defined them.
 #[cfg(test)]
@@ -506,6 +631,10 @@ pub(crate) const PLUGIN_ICONS: &[&str] = &[
 /// The icon called `name`, if Zeile knows it.
 #[must_use]
 pub(crate) fn lookup(name: &str) -> Option<&'static Icon> {
+    let name = ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == name)
+        .map_or(name, |(_, name)| name);
     ICONS
         .iter()
         .find(|(n, _)| *n == name)
@@ -573,6 +702,47 @@ pub(crate) fn file_tone(t: &Theme, icon_name: &str) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The quoted names after `mark` in the files with `ending` under `dir`.
+    fn named(dir: &std::path::Path, ending: &str, mark: &str, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                named(&path, ending, mark, out);
+            } else if path.extension().is_some_and(|e| e == ending) {
+                let text = std::fs::read_to_string(&path).unwrap();
+                out.extend(
+                    text.split(mark)
+                        .skip(1)
+                        .filter_map(|rest| Some(rest.split_once('"')?.0.to_owned())),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_icon_zeile_and_its_plugins_name_exists() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut names = Vec::new();
+        for dir in ["../../plugins", "../../examples"] {
+            named(&root.join(dir), "mr", "icon: \"", &mut names);
+        }
+        named(&root.join("src"), "rs", "glyph(\"", &mut names);
+        assert!(names.len() > 50);
+        // A drawing says with `drag…` in this field how it may be dragged.
+        names.retain(|n| {
+            !n.is_empty() && n != "not-an-icon" && !n.starts_with("drag") && !icon_exists(n)
+        });
+        assert_eq!(names, Vec::<String>::new());
+    }
+
+    #[test]
+    fn other_names_lead_to_an_icon_and_hide_none() {
+        for (alias, name) in ALIASES {
+            assert!(ICONS.iter().any(|(n, _)| n == name), "{name}");
+            assert!(!ICONS.iter().any(|(n, _)| n == alias), "{alias}");
+        }
+    }
 
     #[test]
     fn every_plugin_icon_resolves_and_unknown_names_draw_nothing() {

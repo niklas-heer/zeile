@@ -33,6 +33,7 @@ use zeile_ui_rune::{
 };
 
 use crate::controller::Controller;
+use crate::plugins::Part;
 
 /// Payload caps of the public ABI (see `zeile-protocol::abi`).
 pub(crate) const MAX_TASKS: usize = 50;
@@ -904,32 +905,44 @@ impl Studio {
 impl Controller {
     // ----- snapshot payloads ---------------------------------------------------------
 
-    /// Fills the five workbench fields of a plugin snapshot.
-    pub(crate) fn fill_studio_snapshot(&self, snap: &mut zeile_plugin_host::HostSnapshot) {
-        if let Some(t) = &self.studio.terminal_last {
-            snap.terminal_snapshot_json =
-                serde_json::to_string(&terminal_payload(t)).unwrap_or_default();
+    /// Fills one workbench part of a plugin snapshot.
+    pub(crate) fn fill_studio_part(&self, part: Part, snap: &mut zeile_plugin_host::HostSnapshot) {
+        match part {
+            Part::Terminal => {
+                if let Some(t) = &self.studio.terminal_last {
+                    snap.terminal_snapshot_json =
+                        serde_json::to_string(&terminal_payload(t)).unwrap_or_default();
+                }
+            }
+            Part::Projects => {
+                let projects: Vec<ProtoProject> = self
+                    .studio
+                    .projects
+                    .iter()
+                    .map(|p| ProtoProject {
+                        name: p.name.clone(),
+                        path: p.path.clone(),
+                        branch: p.branch.clone(),
+                        dirty: p.dirty,
+                        active: Path::new(&p.path) == self.root,
+                        source: p.source.clone(),
+                    })
+                    .collect();
+                snap.projects_json =
+                    serde_json::to_string(&projects).unwrap_or_else(|_| "[]".into());
+            }
+            Part::AgentTasks => {
+                snap.agent_activity_json =
+                    serde_json::to_string(&agent_payload(&self.studio.agent))
+                        .unwrap_or_else(|_| zeile_plugin_host::EMPTY_AGENT_ACTIVITY_JSON.into());
+            }
+            Part::Stats => snap.stats = self.studio.stats_map(),
+            Part::Registry => {
+                snap.plugins_registry_json =
+                    serde_json::to_string(&self.plugin_registry()).unwrap_or_else(|_| "[]".into());
+            }
+            _ => {}
         }
-        let projects: Vec<ProtoProject> = self
-            .studio
-            .projects
-            .iter()
-            .map(|p| ProtoProject {
-                name: p.name.clone(),
-                path: p.path.clone(),
-                branch: p.branch.clone(),
-                dirty: p.dirty,
-                active: Path::new(&p.path) == self.root,
-                source: p.source.clone(),
-            })
-            .collect();
-        snap.projects_json = serde_json::to_string(&projects).unwrap_or_else(|_| "[]".into());
-        snap.agent_activity_json = serde_json::to_string(&agent_payload(&self.studio.agent))
-            .unwrap_or_else(|_| zeile_plugin_host::EMPTY_AGENT_ACTIVITY_JSON.into());
-        snap.stats = self.studio.stats_map();
-        snap.plugins_registry_json =
-            serde_json::to_string(&self.plugin_registry()).unwrap_or_else(|_| "[]".into());
-        self.fill_agent_snapshot(snap);
     }
 
     /// Installed plugins, themes, and keymaps with their live enabled state.
@@ -957,7 +970,7 @@ impl Controller {
 
     /// Studio data changed: plugins that read it re-render.
     pub(crate) fn studio_changed(&mut self) {
-        self.inputs_rev = self.inputs_rev.wrapping_add(1);
+        self.parts_changed(&Part::STUDIO);
         self.bump();
     }
 
@@ -965,12 +978,19 @@ impl Controller {
 
     /// Terminal output, agent runs, project scans, heartbeats, and the Omarchy theme.
     pub(crate) fn poll_studio(&mut self, now: f64) {
-        let mut changed = self.poll_terminal(now);
-        changed |= self.poll_agent_runs();
+        // Terminal output streams, so it speaks only for itself.
+        let terminal = self.poll_terminal(now);
+        if terminal {
+            self.part_changed(Part::Terminal);
+            self.bump();
+        }
+        let mut changed = self.poll_agent_runs();
         changed |= self.poll_projects();
         changed |= self.poll_extension_jobs();
         if changed {
             self.studio_changed();
+        }
+        if terminal || changed {
             self.refresh_open_plugins();
         }
         if now - self.studio.last_heartbeat >= HEARTBEAT_INTERVAL {
@@ -1096,6 +1116,7 @@ impl Controller {
         self.studio.terminal_last = None;
         self.studio.drawer.snapshot = TerminalDrawerSnapshot::default();
         self.studio.last_terminal_poll = f64::NEG_INFINITY;
+        self.part_changed(Part::Terminal);
     }
 
     /// Types `data` into the live terminal.
@@ -1345,6 +1366,8 @@ impl Controller {
             self.opts.session_path = crate::session::default_session_path(&target);
         }
         self.rebuild_services();
+        self.end_agent_turns();
+        self.live_root_changed();
         self.plugins
             .set_policy(PluginBrokerPolicy::for_workspace(&target));
         self.reset_workspace_state();
@@ -1972,6 +1995,7 @@ impl Controller {
 
     fn stats_recorded(&mut self) {
         self.studio.stats_rev = self.studio.stats_rev.wrapping_add(1);
+        self.part_changed(Part::Stats);
     }
 
     /// A text buffer reached a new revision (`lines` now) or was saved.
@@ -2031,6 +2055,7 @@ impl Controller {
             store.record_heartbeat(&project, &lang, secs, &theme, &keymap);
         }
         self.stats_recorded();
+        self.refresh_open_plugins();
     }
 
     /// One plugin export run (or a workbench action) for the plugin-runs count.

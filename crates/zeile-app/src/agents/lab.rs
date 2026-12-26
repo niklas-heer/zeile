@@ -319,6 +319,7 @@ impl Controller {
                     "Live steering unavailable. Use Queue to send after this turn.".into();
                 return;
             }
+            self.forgive_live(&id);
             self.agents.steering.insert(id, text);
             self.agents.composer.text.clear();
             self.agents.notice = "Waiting for Pi to accept the instruction…".into();

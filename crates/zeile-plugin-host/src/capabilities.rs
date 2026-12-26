@@ -142,7 +142,15 @@ impl CapabilityLockfile {
     /// Compare a plugin's reachable externs with what the user approved.
     pub fn check(&self, name: &str, sha256: &str, summary: &CapabilitySummary) -> ApprovalStatus {
         let _ = sha256; // Capabilities, not bytes, decide; see `refresh_sha`.
-        let Some(entry) = self.plugins.get(name) else {
+        Self::check_entry(self.plugins.get(name), summary)
+    }
+
+    /// [`Self::check`] against one entry, for a worker that holds a copy of it.
+    pub(crate) fn check_entry(
+        entry: Option<&ApprovedPlugin>,
+        summary: &CapabilitySummary,
+    ) -> ApprovalStatus {
+        let Some(entry) = entry else {
             return ApprovalStatus::NewPlugin {
                 summary: summary.clone(),
             };
