@@ -1119,7 +1119,15 @@ fn header(t: &Theme, id: Dock, plugin: &str, shown: &str, side: SidebarSide) -> 
                 .color(t.muted)
                 .truncate(),
         )
-        .on_press(move |s: &mut UiState| id.get(s).placement = Some(next))
+        .on_press(move |s: &mut UiState, tx: &mut Tx| {
+            let key = id.key("placement");
+            if tx.focused() == Some(key.as_str()) {
+                // Another panel may have its title in the old place now.
+                tx.focus_when_shown(key, tx.focus_visible());
+            }
+            id.get(s).placement = Some(next);
+            to_front(s, id);
+        })
         .shrink()
         .min_w(0.);
     let button = |key: &str, icon: &str| {
