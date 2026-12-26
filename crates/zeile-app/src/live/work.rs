@@ -444,11 +444,15 @@ impl Controller {
                 let Some(base) = self.live_tab_base(edit.tab) else {
                     return;
                 };
+                let live = self.plugins.plugin(&name).and_then(|p| p.live());
+                let session = live.map(|live| live.session.as_str()).unwrap_or_default();
+                let scope = self.live.sessions.scope(session);
                 reaches = named_reads(&edit.source).map(str::to_owned).collect();
                 let (snapshot, parts) = self.live_snapshot(&name, "", &reaches);
                 seen = parts;
                 let source = std::mem::take(&mut edit.source);
-                self.plugins.live_edit_job(&name, source, base, snapshot)
+                self.plugins
+                    .live_edit_job(&name, source, base, scope, snapshot)
             }
             Task::Start(approved) => {
                 reaches.clone_from(approved);
@@ -615,10 +619,6 @@ impl Controller {
                 self.live
                     .sessions
                     .acted(&put.session, format!("{did} {}", bare(&name)));
-                let mut e = e;
-                if e.code == LiveErrorCode::Stale && self.head_is_yours(&name) {
-                    e.message += " The person edited it themselves: keep what they wrote.";
-                }
                 self.answer(put.caller, Err(e));
             }
             // The module's health has the reason, and its rollback is shown from there.

@@ -274,7 +274,8 @@ impl Session {
 
     /// Puts a file. A person who puts a file wants it on screen, so without an explicit
     /// base this builds on whatever runs. If somebody changed the module since this session
-    /// last did, it refuses once and the next try goes through.
+    /// last did, it refuses once and the next try goes through. What they wrote in the window
+    /// has to be read first, with `source`.
     fn put_file(&mut self, put: &PutFile) -> Result<LiveAnswer, LiveClientError> {
         let source = put.read().map_err(LiveClientError::Invalid)?;
         let known = self.generations.get(&put.name).copied();

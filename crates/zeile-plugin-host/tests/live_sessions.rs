@@ -584,7 +584,13 @@ fn the_persons_own_version_keeps_the_owner_and_makes_older_changes_stale() {
     put(&mut sup, "c", &plain("agent"), None);
     click(&mut sup, "live_c");
     let edit = |sup: &PluginSupervisor, source: &str, base| {
-        sup.live_edit_job("live_c", source.to_owned(), base, snapshot())
+        sup.live_edit_job(
+            "live_c",
+            source.to_owned(),
+            base,
+            LiveScope::Interface,
+            snapshot(),
+        )
     };
     let commit = |sup: &mut PluginSupervisor, job| {
         let prepared = on_worker(job).unwrap();
@@ -621,9 +627,61 @@ fn the_persons_own_version_keeps_the_owner_and_makes_older_changes_stale() {
     assert_eq!(title(&sup, "live_c"), "mine");
     assert!(edit(&sup, &"x".repeat(2 * 1024 * 1024), 2).is_err());
     assert!(
-        sup.live_edit_job("live_other", plain("x"), 1, snapshot())
+        sup.live_edit_job("live_other", plain("x"), 1, LiveScope::Edit, snapshot())
             .is_err()
     );
+}
+
+#[test]
+fn what_the_person_wrote_stays_theirs_wherever_the_generation_goes() {
+    let mut sup = supervisor();
+    put(&mut sup, "c", &plain("agent"), None);
+    let edit = |sup: &mut PluginSupervisor, source: &str| {
+        let base = sup.live_source("c").unwrap().0;
+        let scope = LiveScope::Interface;
+        let job = sup.live_edit_job("live_c", source.to_owned(), base, scope, snapshot());
+        let prepared = on_worker(job.unwrap()).unwrap();
+        done(sup.commit_live(prepared, None, String::new()).unwrap()).generation
+    };
+    let next = |sup: &PluginSupervisor, base| job(sup, A, "c", &plain("next"), Some(base));
+    let denied = |sup: &mut PluginSupervisor| {
+        let undo = sup.undo_live(Some(A), Some("c")).unwrap_err();
+        let remove = sup.remove_live(Some(A), "c").unwrap_err();
+        assert_eq!(undo.code, LiveErrorCode::Denied);
+        assert_eq!(remove.code, LiveErrorCode::Denied);
+    };
+
+    // It waits, it runs, and its session has read neither.
+    let base = edit(&mut sup, &counter("asks", 1, READS_TERMINAL, ""));
+    denied(&mut sup);
+    assert_eq!(next(&sup, base).unwrap_err().code, LiveErrorCode::Stale);
+    let shown = sup.pending_approval("live_c").unwrap();
+    sup.approve_pending_checked("live_c", &shown.source_hash, &shown.added_capabilities)
+        .unwrap();
+    let start = sup.live_start_job("live_c", snapshot()).unwrap();
+    sup.commit_live(on_worker(start).unwrap(), None, String::new())
+        .unwrap();
+    assert!(sup.plugin("live_c").unwrap().person_wrote_running());
+    denied(&mut sup);
+    let e = next(&sup, base).unwrap_err();
+    assert!(e.message.contains("the person wrote"), "{}", e.message);
+
+    // Looking at it for the person is not reading it for the session.
+    assert!(sup.live_source("c").is_some());
+    assert!(next(&sup, base).is_err());
+    assert!(sup.read_live_source("c").unwrap().contains("asks"));
+    assert!(next(&sup, base).is_ok());
+
+    // Into the history and back, each generation with its own answer.
+    let unread = edit(&mut sup, &plain("mine"));
+    assert!(next(&sup, unread).is_err());
+    sup.undo_live(None, Some("c")).unwrap();
+    let head = sup.plugin("live_c").unwrap().live_head().unwrap();
+    assert!(next(&sup, head).is_ok());
+    denied(&mut sup);
+    sup.undo_live(None, Some("c")).unwrap();
+    assert!(!sup.plugin("live_c").unwrap().person_wrote_head());
+    sup.remove_live(Some(A), "c").unwrap();
 }
 
 #[test]

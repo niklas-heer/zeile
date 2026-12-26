@@ -36,11 +36,16 @@ impl Window {
 
     /// Edits the text as typing does.
     fn retype(&mut self, id: BufferId, old: &str, new: &str) {
+        self.retype_quietly(id, old, new);
+        self.frame();
+    }
+
+    /// The same before the window polls again.
+    fn retype_quietly(&mut self, id: BufferId, old: &str, new: &str) {
         let at = self.code(id).find(old).unwrap();
         let edit = Edit::new(ByteOffset(at), ByteOffset(at + old.len()), new);
         let change = Transaction::new(ChangeSet::new(vec![edit]).unwrap());
         self.c.ws.apply_transaction(id, &change).unwrap();
-        self.frame();
     }
 
     fn line(&mut self, line: &str) {
@@ -147,7 +152,7 @@ fn the_person_saves_their_own_version_and_the_agent_builds_on_it() {
     // An agent that has not seen it cannot replace it.
     let e = w.refused(&mut agent, change("tally", &tally("Old", 1), 1));
     assert_eq!((e.code, e.current), (LiveErrorCode::Stale, Some(3)));
-    assert!(e.message.contains("person edited it"), "{}", e.message);
+    assert!(e.message.contains("the person wrote"), "{}", e.message);
     for request in [
         LiveRequest::Undo {
             name: Some("tally".into()),
@@ -227,6 +232,7 @@ fn nothing_replaces_unsaved_text_but_the_person() {
     let (mine, theirs) = (tally("Mine", 1), tally("Theirs", 1));
     let both = |w: &mut Window, agent: &mut LiveClient| {
         let base = w.status(agent).modules[0].generation;
+        w.source(agent);
         w.module(agent, change("tally", &tally("Theirs", 1), base));
         w.frame();
     };
@@ -338,7 +344,6 @@ fn a_tab_outlives_its_module_and_a_kept_one_becomes_its_file() {
     let tab = w.c.ws.active_buffer_id();
     w.retype(tab, "\"Other\"", "\"Kept safe\"");
     w.save(tab);
-    assert!(w.c.on_close_request());
     w.press(LiveCmd::End { session: None });
     assert_eq!(w.tab(tab).title(), "tally.mr");
     assert!(w.unsaved(tab) && w.code(tab).contains("\"Kept safe\""));
@@ -483,4 +488,100 @@ fn the_code_is_reached_from_the_palette_and_a_command() {
     w.retype(tab, "\"both\"", "\"lost\"");
     w.c.close_buffer(tab);
     assert!(w.c.text_doc(tab).is_some() && w.toasted("has unsaved changes"));
+}
+
+#[test]
+fn an_agent_cannot_take_the_persons_version_away_behind_a_question() {
+    let (mut w, mut agent, tab) = Window::editing("live-edit-behind", &tally("One", 1));
+    w.retype(tab, "\"One\"", "\"Mine\"");
+    w.save(tab);
+    let base = 2;
+    let reads = acting(
+        "editor.terminal_snapshot_json",
+        "let _ = editor.terminal_snapshot_json()",
+    );
+    w.source(&mut agent);
+    w.module(&mut agent, change("tally", &reads, base));
+    let remove = LiveRequest::Remove {
+        name: "tally".into(),
+    };
+    let e = w.refused(&mut agent, remove.clone());
+    assert_eq!(e.code, LiveErrorCode::Denied, "{}", e.message);
+    // Its own change it can take back, and only that.
+    let undo = LiveRequest::Undo {
+        name: Some("tally".into()),
+    };
+    w.call(&mut agent, undo.clone()).unwrap();
+    assert!(w.c.plugins.pending_approvals().is_empty());
+    for request in [undo, remove] {
+        assert_eq!(w.refused(&mut agent, request).code, LiveErrorCode::Denied);
+    }
+    assert_eq!(w.shown(), "Mine");
+}
+
+#[test]
+fn who_wrote_a_version_outlasts_the_timeline() {
+    let (mut w, mut agent, tab) = Window::editing("live-edit-long", &tally("One", 1));
+    w.retype(tab, "\"One\"", "\"Mine\"");
+    w.save(tab);
+    for n in 0..super::super::MAX_CHANGES {
+        let shown = json!({ "line_numbers": n % 2 == 0 });
+        w.style(&mut agent, shown).unwrap();
+    }
+    assert!(w.ui().changes.iter().all(|c| !c.yours));
+    let remove = LiveRequest::Remove {
+        name: "tally".into(),
+    };
+    assert_eq!(w.refused(&mut agent, remove).code, LiveErrorCode::Denied);
+    assert_eq!(w.shown(), "Mine");
+}
+
+#[test]
+fn the_persons_version_may_do_what_the_session_may_do_now() {
+    let mut w = Window::open("live-edit-scope");
+    let mut agent = w.granted("Agent", LiveScope::Edit);
+    let source = tally("One", 1);
+    w.module(&mut agent, put("tally", &source, None, LivePlace::Right));
+    drop(agent);
+    w.until("the goodbye", |w| {
+        w.ui().clients.iter().all(|c| c.name != "Agent")
+    });
+    let _agent = w.granted("Agent", LiveScope::Interface);
+    w.line(":live edit tally");
+    let tab = w.c.ws.active_buffer_id();
+    let edits = acting(
+        "editor.propose_edit, editor.buffer_id",
+        "let _ = editor.propose_edit(editor.buffer_id(), 0, 0, \"!\")",
+    );
+    w.retype(tab, &source, &edits);
+    w.line(":w");
+    w.until("the answer", |w| !w.status_text().contains("Checking"));
+    assert!(w.status_text().contains("your permission"));
+    assert_eq!(w.shown(), "One");
+}
+
+#[test]
+fn an_agent_has_to_read_what_the_person_wrote() {
+    let (mut w, mut agent, tab) = Window::editing("live-edit-read", &tally("One", 1));
+    w.retype(tab, "\"One\"", "\"Mine\"");
+    w.save(tab);
+    let old = tally("Old", 1);
+    // The number of the current version does not make up for not knowing it.
+    for base in [1, 2, 2] {
+        let e = w.refused(&mut agent, change("tally", &old, base));
+        assert_eq!((e.code, e.current), (LiveErrorCode::Stale, Some(2)));
+        assert!(e.message.contains("the person wrote"), "{}", e.message);
+    }
+    assert_eq!(w.shown(), "Mine");
+    w.source(&mut agent);
+    w.module(&mut agent, change("tally", &old, 2));
+    // A version it has read stays read when it comes back, and one it has not does not.
+    w.press(LiveCmd::Undo { to: None });
+    assert_eq!(w.shown(), "Mine");
+    w.retype(tab, "\"Mine\"", "\"Next\"");
+    w.save(tab);
+    let e = w.refused(&mut agent, change("tally", &old, 5));
+    assert_eq!((e.code, e.current), (LiveErrorCode::Stale, Some(5)));
+    w.press(LiveCmd::Undo { to: None });
+    w.module(&mut agent, change("tally", &old, 6));
 }

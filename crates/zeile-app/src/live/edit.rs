@@ -9,12 +9,11 @@ use zeile_core::{
     BufferId, BufferKind, ByteOffset, ChangeSet, Edit as TextEdit, KeyInput, LanguageId,
     LogicalKey, Revision, Severity,
 };
-use zeile_plugin_host::PluginVersion;
 use zeile_plugin_host::authoring::{AuthoringMessage, AuthoringReport, MessageKind};
+use zeile_plugin_host::{LoadedPlugin, PluginVersion};
 use zeile_protocol::live::{LiveDiagnostic, LiveError, LiveErrorCode, live_plugin_name};
-use zeile_ui_rune::{ConflictBanner, LiveChangeState};
+use zeile_ui_rune::ConflictBanner;
 
-use super::Change;
 use super::work::bare;
 use crate::controller::Controller;
 
@@ -121,15 +120,10 @@ impl Controller {
         true
     }
 
-    /// The change that led to the newest version of `module`.
-    fn newest_change(&self, module: &str) -> Option<&Change> {
-        let mut changes = self.live.changes.iter().rev();
-        changes.find(|c| c.module == module && !matches!(c.state, LiveChangeState::RolledBack(_)))
-    }
-
-    /// Whether the person wrote the newest version of `module`.
+    /// Whether the person wrote the newest version of `module`, running or waiting.
     pub(super) fn head_is_yours(&self, module: &str) -> bool {
-        self.newest_change(module).is_some_and(|c| c.yours)
+        let plugin = self.plugins.plugin(module);
+        plugin.is_some_and(LoadedPlugin::person_wrote_head)
     }
 
     /// The generation the text of tab `id` was written against.
@@ -213,8 +207,9 @@ impl Controller {
 
     /// Who made the newest version of `module`, unless it was the person.
     fn last_author(&self, module: &str) -> Option<String> {
-        let change = self.newest_change(module)?;
-        (!change.yours && !change.client.is_empty()).then(|| change.client.clone())
+        let plugin = self.plugins.plugin(module)?;
+        let live = plugin.live().filter(|_| !plugin.person_wrote_head())?;
+        Some(self.live.sessions.client(&live.session)).filter(|client| !client.is_empty())
     }
 
     /// Replaces the lines that differ, so the caret and the view stay where they are.

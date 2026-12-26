@@ -715,8 +715,7 @@ impl Controller {
             }
             LiveRequest::Remove { name } => {
                 let own = self.own_module(&session, &name);
-                let own = own.and_then(|name| self.check_not_yours(&name));
-                own.and_then(|()| self.plugins.remove_live(Some(&session), &name))
+                own.and_then(|name| self.plugins.remove_live(Some(&session), &name))
                     .map(|name| {
                         self.live.changes.retain(|c| c.module != name);
                         self.live_module_gone(&name);
@@ -771,12 +770,12 @@ impl Controller {
         Ok(name)
     }
 
-    fn live_source_text(&self, session: &str, name: &str) -> Result<LiveAnswer, LiveError> {
+    fn live_source_text(&mut self, session: &str, name: &str) -> Result<LiveAnswer, LiveError> {
         let text = match self.own_module(session, name) {
             Ok(name) => self
                 .plugins
-                .live_source(&name)
-                .map(|(_, text)| text.to_owned())
+                .read_live_source(&name)
+                .map(str::to_owned)
                 .ok_or_else(|| {
                     LiveError::new(LiveErrorCode::NotFound, format!("`{name}` has no source."))
                 })?,
@@ -848,9 +847,14 @@ impl Controller {
             .iter()
             .position(|c| c.module == name && c.state == LiveChangeState::Waiting)
             .map(|i| self.live.changes.remove(i));
-        let (note, yours) = match started {
-            Some(old) if author == Author::Approved => (old.note, old.yours),
-            _ => (note, author == Author::Person),
+        let yours = match author {
+            Author::Client(_) => false,
+            Author::Person => true,
+            Author::Approved => self.head_is_yours(name),
+        };
+        let note = match started {
+            Some(old) if author == Author::Approved => old.note,
+            _ => note,
         };
         let client = if yours {
             YOU.to_owned()
@@ -1242,9 +1246,6 @@ impl Controller {
             ));
         };
         let module = self.live.changes[i].module.clone();
-        if !module.is_empty() {
-            self.check_not_yours(&module)?;
-        }
         self.undo_change(i, Some(session))?;
         self.live.sessions.acted(session, "undid a change".into());
         if module.is_empty() {
@@ -1256,21 +1257,6 @@ impl Controller {
                 text: format!("Removed {module}: that was its first change."),
             }),
         }
-    }
-
-    /// Refuses to take a version of `module` away that the person wrote.
-    fn check_not_yours(&self, module: &str) -> Result<(), LiveError> {
-        if !self.head_is_yours(module) {
-            return Ok(());
-        }
-        Err(LiveError::new(
-            LiveErrorCode::Denied,
-            format!(
-                "The person edited `{module}` themselves, so only they can take that back: \
-                 with Undo in the bar at the bottom. To change it, read its source and build \
-                 on that."
-            ),
-        ))
     }
 
     /// Takes back change `i`, the latest of its module.
