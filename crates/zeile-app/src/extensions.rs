@@ -40,7 +40,10 @@ pub(crate) struct PluginSignal {
 #[derive(Default)]
 pub(crate) struct ExtensionState {
     pub(crate) timers: Vec<crate::plugins::compute::Timer>,
-    /// The timers each earlier version of a live module had when the next one took over.
+    /// Those of plugins that wait for the end of a pause or for the person.
+    pub(crate) parked_timers: Vec<crate::plugins::compute::Timer>,
+    /// The timers each earlier version of a live module had when the next one took over, and
+    /// those a kept plugin had when it came to rest.
     pub(crate) earlier_timers:
         std::collections::BTreeMap<String, Vec<(u64, Vec<crate::plugins::compute::Timer>)>>,
     pub(crate) compute: Option<crate::plugins::compute::Worker>,

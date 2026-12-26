@@ -733,13 +733,13 @@ impl Controller {
                 if let Some(old) = old {
                     self.carry_timers(&name, old);
                 }
+                self.settle_kept();
                 if first && !waits {
                     let kept = self.plugins.kept_behind(&name).map(|p| p.name.clone());
                     if let Some(kept) = kept {
-                        self.copy_timers(&kept, &name);
+                        self.take_timers(&kept, &name);
                     }
                 }
-                self.settle_kept();
                 self.live_committed(&name, module, change, &run.seen);
                 if let Task::Edit(edit) = &run.task {
                     self.live_edit_done(&name, edit, waits);
@@ -771,9 +771,13 @@ impl Controller {
     fn commit_file(&mut self, mut run: Running, prepared: Prepared) {
         let name = run.name.clone();
         let rested = self.plugins.rests(&name);
+        let old = self.plugins.plugin(&name).map(|p| p.version());
         match self.plugins.commit_reload(prepared) {
             Ok(ReloadCommit::Done(outcome)) => {
                 self.drop_lost_keep(&name);
+                if let Some(old) = old {
+                    self.reload_timers(&name, old);
+                }
                 if rested {
                     // Nothing stands in for the text the person wrote themselves.
                     self.arrange_live_modules();

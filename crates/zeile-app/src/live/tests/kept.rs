@@ -906,3 +906,109 @@ fn a_waiting_change_does_not_take_over_a_file_edited_since() {
     assert!(e.message.contains("Change the file itself"), "{e:?}");
     assert!(w.docked("tally") && w.on_disk("tally") == mine);
 }
+
+/// Starts `count` timers on one press and says how many ticked.
+fn clocks(count: u32) -> String {
+    let start: String = (0..count)
+        .map(|n| format!("let _ = editor.request_work(editor.timer(\"clock{n}\", 60000, 60))\n"))
+        .collect();
+    acting("editor.request_work", &start)
+}
+
+#[test]
+fn a_full_set_of_timers_goes_on_under_a_change_and_after_it() {
+    let (mut w, mut agent) = kept("live-kept-timers", "four", &clocks(4));
+    w.module(&mut agent, put("others", &clocks(4), None, LivePlace::Left));
+    w.click("four", "go");
+    w.click("live_others", "go");
+    let timers = |w: &Window, name: &str| w.c.running_timers(name);
+    assert_eq!((timers(&w, "four"), timers(&w, "live_others")), (4, 4));
+    let next = clocks(4).replace("\"Go\"", "\"Start\"");
+    let change = |w: &mut Window, agent: &mut LiveClient| {
+        w.change_kept(agent, "four", &next);
+        assert_eq!((timers(w, "live_four"), timers(w, "four")), (4, 0));
+    };
+    let back = |w: &Window| {
+        assert_eq!((timers(w, "live_four"), timers(w, "four")), (0, 4));
+        assert_eq!(timers(w, "live_others"), 4);
+    };
+    change(&mut w, &mut agent);
+    w.undo();
+    back(&w);
+    change(&mut w, &mut agent);
+    let gone = LiveRequest::Remove {
+        name: "four".into(),
+    };
+    w.call(&mut agent, gone).unwrap();
+    back(&w);
+    change(&mut w, &mut agent);
+    w.press(LiveCmd::Pause);
+    assert_eq!((timers(&w, "live_four"), timers(&w, "four")), (0, 4));
+    w.click("four", "go");
+    w.press(LiveCmd::Resume);
+    assert_eq!((timers(&w, "live_four"), timers(&w, "four")), (4, 0));
+    assert_eq!(timers(&w, "live_others"), 4);
+    w.press(LiveCmd::End { session: None });
+    assert_eq!(timers(&w, "four"), 4);
+}
+
+#[test]
+fn the_clock_goes_on_when_the_file_of_a_plugin_changes() {
+    let (mut w, mut agent) = kept("live-kept-clock-file", "clock", CLOCK);
+    let ticks = |w: &Window| w.state("clock").parse::<u32>().unwrap();
+    let goes_on = |w: &mut Window| {
+        let now = ticks(w);
+        w.until("a tick", |w| ticks(w) > now);
+    };
+    let button = |label: &str| CLOCK.replace("\"Go\"", &format!("{label:?}"));
+    let edit = |w: &mut Window, text: &str| {
+        std::fs::write(w.file("clock"), text).unwrap();
+        let before = w.c.plugins.plugin("clock").unwrap().generation;
+        w.c.reload_plugins();
+        w.until("the reload", |w| {
+            let p = w.c.plugins.plugin("clock").unwrap();
+            p.generation > before || p.has_pending_reload()
+        });
+    };
+    w.click("clock", "go");
+    goes_on(&mut w);
+    // One that rests under a live change wakes with the edit.
+    w.change_kept(&mut agent, "clock", &button("Live"));
+    assert!(w.c.plugins.rests("clock"));
+    edit(&mut w, &button("Start"));
+    assert!(!w.c.plugins.rests("clock"));
+    goes_on(&mut w);
+    edit(&mut w, &button("Begin"));
+    goes_on(&mut w);
+
+    // An update that asks for more: the old version ticks until the yes, the new one after.
+    let more = button("Again")
+        .replace(
+            "uses [editor.request_work]",
+            "uses [editor.git_commit, editor.request_work]",
+        )
+        .replace(
+            "            state\n",
+            "            let _ = if false { editor.git_commit(\"x\") } else { false }\n            state\n",
+        );
+    edit(&mut w, &more);
+    assert!(w.c.plugins.plugin("clock").unwrap().has_pending_reload());
+    goes_on(&mut w);
+    w.rest();
+    w.c.decide_capabilities("clock", true);
+    w.until("the update", |w| {
+        !w.c.plugins.plugin("clock").unwrap().has_pending_reload()
+    });
+    goes_on(&mut w);
+
+    // One that never asks for a timer is not told about any.
+    let deaf = button("Quiet")
+        .replace(" uses [editor.request_work]", "")
+        .replace(
+            "            let _ = editor.request_work(editor.timer(\"clock\", 100, 3000))\n",
+            "",
+        );
+    edit(&mut w, &deaf);
+    assert!(!w.c.plugins.plugin("clock").unwrap().has_pending_reload());
+    assert_eq!(w.c.running_timers("clock"), 0);
+}

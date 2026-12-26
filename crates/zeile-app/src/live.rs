@@ -868,6 +868,7 @@ impl Controller {
 
     /// Lets kept plugins rest or go on, as live modules come and go in their place.
     fn settle_kept(&mut self) {
+        self.park_timers();
         for (name, rests) in self.plugins.settle_kept() {
             self.view_gates.remove(&name);
             if rests {
@@ -894,6 +895,7 @@ impl Controller {
                 self.refresh_plugin_now(&name);
             }
         }
+        self.unpark_timers();
     }
 
     /// Follows what session `id` may do from now on. A module that may no longer do what its
