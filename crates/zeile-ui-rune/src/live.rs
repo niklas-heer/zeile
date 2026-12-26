@@ -35,7 +35,7 @@ use crate::state::UiState;
 use crate::theme::Theme;
 
 /// How the window names [`is_ask_chord`].
-const ASK_KEYS: &[&str] = if cfg!(target_os = "macos") {
+pub(crate) const ASK_KEYS: &[&str] = if cfg!(target_os = "macos") {
     &["⌘", "I"]
 } else {
     &["Ctrl", "Alt", "Space"]

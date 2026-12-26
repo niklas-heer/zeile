@@ -4,7 +4,7 @@
 //! example `... -- card light --snap card.png --size 1280x800 --scale 2 --settle`. Scenes:
 //! `bar`, `idle`, `card`, `paused`, `ask`, `eval`, `grant`, `waiting`, `approve`, `keep`,
 //! `pulse`, `follow`, `edit`, `conflict`, `first`, `nobody`, `working`, `news`,
-//! `question`, `failed`.
+//! `question`, `failed`, `start`.
 
 use std::path::PathBuf;
 
@@ -15,7 +15,8 @@ use zeile_protocol::{Action, Face, NodeKind, UiDocument, UiNode, UiToast};
 use zeile_ui_rune::{
     AgentFollowBanner, CapabilityAsk, CapabilityPrompt, ConflictBanner, LaunchSpec,
     LiveChangeState, LiveChangeView, LiveClientView, LiveEvalView, LiveGrantPrompt, LiveNews,
-    LivePulse, LivePulseTarget, LiveUi, SidebarPanel, SimpleHost, SurfaceItem, ThemePalette,
+    LivePulse, LivePulseTarget, LiveUi, SidebarPanel, SimpleHost, StartPage, SurfaceItem,
+    ThemePalette,
 };
 
 const SOURCE: &str = r#"//! Session bookkeeping for the focus timer.
@@ -285,6 +286,19 @@ fn stage(host: &mut SimpleHost, scene: &str) {
             }
         }
         "paused" => live.paused = true,
+        "start" => {
+            live.clients.clear();
+            live.changes.clear();
+            host.set_sidebar(Vec::new());
+            host.set_start_page(Some(StartPage {
+                palettes: Default::default(),
+                design: None,
+                sandbox: false,
+                recent: Vec::new(),
+                keymap: "helix".to_owned(),
+                theme: "zeile-dark".to_owned(),
+            }));
+        }
         "eval" => {
             live.eval = Some(LiveEvalView {
                 expression: "ctx.buffer.lines |> list.length".to_owned(),

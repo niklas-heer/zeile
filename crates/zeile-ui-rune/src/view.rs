@@ -164,7 +164,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             }
         } else {
             let center: El = if let Some(page) = s.host.start_page() {
-                start_page(&t, page)
+                start_page(&t, page, s.host.live().is_some())
             } else if let Some(p) = canvas_panel {
                 let actions = CanvasChrome {
                     export: s.host.canvas_export(&p.plugin),
