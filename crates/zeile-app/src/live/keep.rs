@@ -7,6 +7,7 @@
 //! A module that stands in for a plugin the person kept before becomes that plugin's next
 //! version, as long as nobody changed the file since.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 
@@ -28,6 +29,8 @@ pub(super) struct Keeping {
     version: PluginVersion,
     pub(super) place: LivePlace,
     saved: Saved,
+    /// Every extern what it saved and its state may come from.
+    knows: BTreeSet<String>,
     /// It takes the place of the plugin's file instead of making a new one.
     replaces: bool,
 }
@@ -87,10 +90,10 @@ impl Controller {
     /// plugin of its own. Nothing is written before the person says yes.
     fn install_live(&mut self, live: &str) -> Result<(), String> {
         let running = self.plugins.plugin(live).filter(|p| p.live().is_some());
-        let (version, source) = running
+        let (version, source, knows) = running
             .and_then(|p| {
                 let main = p.module.as_ref()?.sources.get_by_name("main")?;
-                Some((p.version(), main.text.clone()))
+                Some((p.version(), main.text.clone(), p.live()?.knows.clone()))
             })
             .ok_or("It is not running.")?;
         let mut keeping = Keeping {
@@ -99,6 +102,7 @@ impl Controller {
             version,
             place: self.place_of(live),
             saved: self.live.saved.get(live).cloned().unwrap_or_default(),
+            knows,
             replaces: false,
         };
         let over = self.plugins.kept_behind(live).map(|p| p.name.clone());
@@ -357,6 +361,7 @@ impl Controller {
             version,
             place,
             mut saved,
+            knows,
             replaces,
         }) = self.live.keeping.remove(name)
         else {
@@ -370,7 +375,9 @@ impl Controller {
             return;
         }
         let closed = self.is_closed(&live);
-        self.plugins.lockfile_mut().mark_kept(name, &source);
+        let lockfile = self.plugins.lockfile_mut();
+        lockfile.mark_kept(name, &source);
+        lockfile.mark_learned(name, &knows);
         self.save_lockfile();
         let now = self.plugins.plugin(&live);
         let unchanged = now.is_some_and(|p| p.version() == version && !p.has_pending_reload());

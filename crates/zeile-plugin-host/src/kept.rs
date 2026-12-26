@@ -62,6 +62,7 @@ pub(crate) struct Offer {
     version: PluginVersion,
     state: StateEnvelope,
     view: Option<PluginView>,
+    knows: BTreeSet<String>,
 }
 
 fn error(code: LiveErrorCode, message: impl Into<String>) -> LiveError {
@@ -179,12 +180,12 @@ impl PluginSupervisor {
     }
 
     /// Whether a session with `scope` may see what kept plugin `name` knows. What the plugin
-    /// read with more permissions than the session has is not for it.
+    /// or a version before it read with more permissions than the session has is not for it.
     pub fn covers_kept(&self, name: &str, scope: LiveScope, granted: &BTreeSet<String>) -> bool {
         self.lockfile().get(name).is_some_and(|entry| {
-            let may = entry.summary();
-            live_refusal(scope, &may).is_none()
-                && live_asks(scope, granted, &may).externs.is_empty()
+            let knows = entry.knows();
+            live_refusal(scope, &knows).is_none()
+                && live_asks(scope, granted, &knows).externs.is_empty()
         })
     }
 
@@ -259,8 +260,8 @@ impl PluginSupervisor {
             return Err(error(
                 LiveErrorCode::Refused,
                 format!(
-                    "`{name}` may do more than this session, so what it shows is not for you. You \
-                     can read its source."
+                    "`{name}` may know more than this session may read, so what it shows is not \
+                     for you. You can read its source."
                 ),
             ));
         }
@@ -287,6 +288,7 @@ impl PluginSupervisor {
             version: live.version(),
             state: live.state.clone(),
             view: live.view.clone(),
+            knows: live.live()?.knows.clone(),
         };
         let kept = kept.name.clone();
         let plugin = self.plugins.get_mut(&kept)?;
@@ -333,6 +335,7 @@ impl PluginSupervisor {
         let lockfile = self.lockfile_mut();
         lockfile.approve(name, &sha256, &compiled.capabilities);
         lockfile.mark_kept(name, &source);
+        lockfile.mark_learned(name, &offer.knows);
         let plugin = self.plugins.get_mut(name).ok_or_else(not_pending)?;
         plugin.adopt(compiled, ExecutionSession::default(), state, view);
         plugin.generation += 1;

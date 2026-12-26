@@ -115,6 +115,8 @@ pub struct LiveOrigin {
     /// What the running version reaches beyond `scope` and `granted`. It is held back, and
     /// asks like a new one, until this is empty. See [`LoadedPlugin::weigh`].
     lacks: CapabilitySummary,
+    /// Every extern the state and the saved data may come from. It only grows.
+    pub knows: BTreeSet<String>,
     /// Replaced generations, oldest first.
     history: VecDeque<Generation>,
     /// Older generations were dropped, so the history no longer reaches the creation.
@@ -193,6 +195,7 @@ impl LiveOrigin {
             over: None,
             granted: BTreeSet::new(),
             lacks: CapabilitySummary::default(),
+            knows: BTreeSet::new(),
             history: VecDeque::new(),
             history_cut: false,
             last_generation: 0,
@@ -342,6 +345,7 @@ impl LoadedPlugin {
         if let Some(live) = self.live_mut() {
             let running = running.unwrap_or_default();
             live.lacks = live_asks(live.scope, &live.granted, &running);
+            live.knows.extend(running.externs);
         }
     }
 
@@ -944,6 +948,11 @@ impl PluginSupervisor {
             ));
         }
 
+        // What the plugin it stands in for left it comes from what that one could read.
+        let taken = self.takes_over(&name, target.scope);
+        let taken = taken.and_then(|kept| self.lockfile().get(&kept.name));
+        let taken = taken.map(|entry| entry.knows().externs).unwrap_or_default();
+
         self.live_changes += 1;
         let change = self.live_changes;
         if !self.plugins.contains_key(&name) {
@@ -1029,6 +1038,7 @@ impl PluginSupervisor {
                 plugin.reload_count = reloads + usize::from(running && !same);
                 let live = plugin.live_mut().ok_or_else(vanished)?;
                 live.scope = target.scope;
+                live.knows.extend(taken);
                 live.health = LiveHealth::Running;
                 // Sending the running source again is not a change anybody could undo. Nor
                 // does it clear the failures, or a client could put off the rollback forever.

@@ -401,6 +401,29 @@ fn a_kept_plugin_belongs_to_the_person_and_not_to_one_session() {
     assert_eq!(w.title("live_tally").as_deref(), Some("Next"));
 }
 
+/// A panel that reads the terminal and keeps what it read in its state on a press.
+const TERMINAL: &str = r#"import editor
+pub pure fn init() -> editor.StateEnvelope { editor.StateEnvelope(json: "nothing") }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope uses [editor.terminal_snapshot_json] {
+    if let editor.Event::Action(a) = ev {
+        return editor.StateEnvelope(json: a.name + editor.terminal_snapshot_json())
+    }
+    state
+}
+pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {
+    editor.PluginView(title: "Terminal", panel: editor.panel("sidebar", []))
+}
+"#;
+
+/// The panel the code of [`TERMINAL`] becomes once it no longer reads anything.
+fn harmless(title: &str) -> String {
+    let (head, _) = TERMINAL.split_once("pub fn update").unwrap();
+    let (_, view) = TERMINAL.split_once("pub pure fn view").unwrap();
+    let update = "pub pure fn update(state: editor.StateEnvelope, ev: editor.Event) -> \
+                  editor.StateEnvelope { state }\npub pure fn view";
+    format!("{head}{update}{view}").replace("\"Terminal\"", &format!("\"{title}\""))
+}
+
 impl Window {
     /// What installed `name` has on disk under the key `name`, in this project.
     fn saved(&self, name: &str) -> Option<String> {
@@ -615,6 +638,40 @@ fn what_a_newer_change_saves_after_a_keep_is_kept_too() {
 }
 
 #[test]
+fn data_a_session_may_not_see_is_not_lost_when_its_change_is_kept() {
+    let mut w = Window::open("live-kept-unseen");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let reads = MEMO
+        .replace(
+            "uses [editor.storage_set]",
+            "uses [editor.storage_set, editor.terminal_snapshot_json]",
+        )
+        .replace(
+            "let _ = editor.storage_set",
+            "let _ = editor.terminal_snapshot_json()\n let _ = editor.storage_set",
+        );
+    w.module(&mut agent, put("memo", &reads, None, LivePlace::Right));
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    w.say_yes();
+    w.until("the panel", |w| w.docked("live_memo"));
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("memo");
+    w.click("memo", "secret");
+
+    let forgets = MEMO
+        .replace("uses [editor.storage_set]", "uses [editor.storage_remove]")
+        .replace(
+            "editor.storage_set(\"name\", a.name)",
+            "editor.storage_remove(\"name\")",
+        );
+    w.change_kept(&mut agent, "memo", &forgets);
+    assert_eq!(w.title("live_memo").as_deref(), Some("nothing"));
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("memo");
+    assert_eq!(w.saved("memo").as_deref(), Some("secret"));
+}
+
+#[test]
 fn a_store_that_cannot_be_read_is_not_an_empty_one() {
     let (mut w, mut agent) = kept("live-kept-broken", "memo", MEMO);
     w.click("memo", "first");
@@ -630,6 +687,40 @@ fn a_store_that_cannot_be_read_is_not_an_empty_one() {
     w.approve("memo");
     assert_eq!(std::fs::read_to_string(&store).unwrap(), "{ half");
     assert!(w.told().contains("could not be saved"), "{}", w.told());
+}
+
+#[test]
+fn what_a_kept_plugin_learned_with_more_permissions_stays_with_it() {
+    let mut w = Window::open("live-kept-learned");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.module(&mut agent, put("term", TERMINAL, None, LivePlace::Right));
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    w.say_yes();
+    w.until("the panel", |w| w.docked("live_term"));
+    w.click("live_term", "secret");
+    let plain = harmless("Plain");
+    w.module(&mut agent, change("term", &plain, 1));
+    assert!(w.state("live_term").contains("secret"));
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("term");
+    assert!(w.state("term").contains("secret"));
+
+    let mut other = w.granted("Other", LiveScope::Interface);
+    let e = w.refused(&mut other, look("term"));
+    assert_eq!(e.code, LiveErrorCode::Refused);
+    // Nor does a change of that session get it, and Keep does not launder it.
+    let module = w.change_kept(&mut other, "term", &harmless("Next"));
+    assert_eq!(module.state, "nothing");
+    w.press(LiveCmd::Keep { module: None });
+    w.approve("term");
+    let lock = std::fs::read_to_string(w.dir.join("config/capabilities.json")).unwrap();
+    let lock = zeile_plugin_host::CapabilityLockfile::from_json(&lock).unwrap();
+    let entry = lock.get("term").unwrap();
+    assert!(
+        entry.externs.is_empty(),
+        "it is not allowed more: {entry:?}"
+    );
+    assert!(entry.knows().reaches("editor.terminal_snapshot_json"));
 }
 
 /// A module that edits text and then one that does not, by a client that comes back with
