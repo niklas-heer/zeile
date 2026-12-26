@@ -1450,3 +1450,67 @@ fn a_live_module_never_takes_a_file_type_from_an_installed_plugin() {
     );
     assert_eq!(owner(&w).as_deref(), Some("zz"));
 }
+
+#[test]
+fn undo_stops_where_the_history_does() {
+    let mut w = Window::open("live-history");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.module(
+        &mut agent,
+        put("tally", &tally("v1", 1), None, LivePlace::Right),
+    );
+    for n in 1..23 {
+        let next = tally(&format!("v{}", n + 1), 1);
+        w.module(&mut agent, change("tally", &next, n));
+    }
+    // The running version and the 20 before it.
+    assert_eq!(w.ui().changes.len(), 21);
+    w.press(LiveCmd::Undo { to: Some(0) });
+    assert_eq!(w.title("live_tally").as_deref(), Some("v3"));
+    assert!(w.docked("live_tally"), "nobody asked to take it away");
+    let said = w.c.ws.status().unwrap().text.clone();
+    assert!(said.contains("no earlier version left"), "{said}");
+    let e = w.refused(&mut agent, LiveRequest::Undo { name: None });
+    assert_eq!(e.code, LiveErrorCode::NotFound);
+    assert_eq!(w.ui().changes.len(), 1, "it can still be kept or ended");
+    assert!(w.docked("live_tally"));
+}
+
+#[test]
+fn a_rollback_is_shown_while_another_change_waits() {
+    let mut w = Window::open("live-rollback-waiting");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.module(
+        &mut agent,
+        put("lines", &item("status", "good"), None, LivePlace::Surfaces),
+    );
+    let fragile = item("status", "fragile").replace(
+        "    editor.PluginView(title: \"Item\"",
+        "    let _ = [1, 2, 3, 4, 5][editor.line_count()]\n    editor.PluginView(title: \"Item\"",
+    );
+    w.module(&mut agent, change("lines", &fragile, 1));
+    // The person types on, so the question waits.
+    w.c.studio.last_input = Instant::now().checked_add(Duration::from_secs(60));
+    let commits = acting("editor.git_commit", "let _ = editor.git_commit(\"x\")");
+    let asked = w.module(&mut agent, change("lines", &commits, 2));
+    assert!(matches!(asked.health, LiveHealth::NeedsApproval { .. }));
+    w.key(KeyInput::char('i'));
+    w.key(KeyInput::new(LogicalKey::Enter));
+    w.key(KeyInput::new(LogicalKey::Enter));
+    w.until("the rollback", |w| {
+        w.c.toasts().iter().any(|t| t.title.contains("lines"))
+    });
+    w.frame();
+    let states: Vec<_> = w.ui().changes.iter().map(|c| c.state.clone()).collect();
+    assert!(
+        matches!(
+            states.as_slice(),
+            [
+                LiveChangeState::Applied,
+                LiveChangeState::RolledBack(_),
+                LiveChangeState::Waiting
+            ]
+        ),
+        "{states:?}"
+    );
+}

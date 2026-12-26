@@ -58,7 +58,8 @@ pub use config::{
 };
 pub use impact::{ImpactGroupSummary, PluginImpactSummary, analyze_source_impact};
 pub use live::{
-    EvalJob, LiveCommit, LiveOrigin, LiveUndo, ROLLBACK_FAILURES, ROLLBACK_WINDOW, eval_live,
+    EvalJob, LiveCommit, LiveOrigin, LiveRollback, LiveUndo, ROLLBACK_FAILURES, ROLLBACK_WINDOW,
+    eval_live,
 };
 pub use outline::{MAX_OUTLINE_BYTES, MAX_OUTLINE_NODES, outline_view};
 pub use prepare::{PrepareError, PrepareJob, Prepared, prepare};

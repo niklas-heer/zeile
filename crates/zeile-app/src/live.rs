@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use zeile_core::Severity;
-use zeile_plugin_host::LiveUndo;
+use zeile_plugin_host::{LiveRollback, LiveUndo};
 use zeile_protocol::live::{
     LiveAnswer, LiveDiagnostic, LiveError, LiveErrorCode, LiveHealth, LiveModule, LiveOutcome,
     LivePlace, LiveReply, LiveRequest, LiveStatus, live_plugin_name,
@@ -184,11 +184,6 @@ impl LiveState {
         let extra = self.changes.len().saturating_sub(MAX_CHANGES);
         self.changes.drain(..extra);
         self.dirty = true;
-    }
-
-    /// The change that made the running (or waiting) version of `module`.
-    fn latest(&mut self, module: &str) -> Option<&mut Change> {
-        self.changes.iter_mut().rev().find(|c| c.module == module)
     }
 
     pub(crate) fn storage(&self, module: &str) -> Arc<Entries> {
@@ -636,6 +631,8 @@ impl Controller {
             place: before,
         } = change;
         let begun = Instant::now();
+        // Whatever failed before this change was made belongs before it in the timeline.
+        self.show_rollbacks();
         let waiting = matches!(module.health, LiveHealth::NeedsApproval { .. });
         let session = self
             .plugins
@@ -671,6 +668,7 @@ impl Controller {
                 },
                 before: Before::new(),
             });
+            self.drop_expired_changes(name);
         }
         self.live.sessions.acted(
             &session,
@@ -698,6 +696,16 @@ impl Controller {
         module.diagnostics.extend(advice);
         if let Some(caller) = caller {
             self.wait_for_layout(caller, Some(module));
+        }
+    }
+
+    /// Takes changes out of the timeline whose versions are gone: Zeile keeps a limited
+    /// number of them, and nobody can go back to the others.
+    fn drop_expired_changes(&mut self, name: &str) {
+        if let Some(start) = self.plugins.plugin(name).and_then(|p| p.history_start()) {
+            self.live
+                .changes
+                .retain(|c| c.module != name || c.generation >= start);
         }
     }
 
@@ -924,16 +932,22 @@ impl Controller {
     /// Tells the person about modules Zeile took back on its own. Their session finds the
     /// reason in the module's health.
     fn show_rollbacks(&mut self) {
-        for name in self.plugins.take_live_rollbacks() {
-            let Some(LiveHealth::RolledBack { reason, restored }) =
-                self.plugins.plugin(&name).map(|p| p.live_health())
-            else {
-                continue;
-            };
+        for rollback in self.plugins.take_live_rollbacks() {
+            let LiveRollback {
+                name,
+                failed,
+                restored,
+                generation,
+                reason,
+            } = rollback;
             let mut client = String::new();
-            if let Some(change) = self.live.latest(&name) {
-                change.state = LiveChangeState::RolledBack(reason.clone());
-                client.clone_from(&change.client);
+            for change in self.live.changes.iter_mut().filter(|c| c.module == name) {
+                if change.generation == failed {
+                    change.state = LiveChangeState::RolledBack(reason.clone());
+                    client.clone_from(&change.client);
+                } else if Some(change.generation) == restored {
+                    change.generation = generation;
+                }
             }
             self.view_gates.remove(&name);
             let detail = match restored {
@@ -960,6 +974,7 @@ impl Controller {
         if let Some(name) = name {
             self.own_module(session, name)?;
         }
+        self.show_rollbacks();
         let found = self.live.changes.iter().rposition(|c| {
             c.session == session
                 && name.is_none_or(|n| c.module == n)
@@ -1000,7 +1015,15 @@ impl Controller {
         self.live.changes.remove(i);
         self.retire_prompt_of(&name);
         match undone {
-            LiveUndo::Restored { .. } => {
+            LiveUndo::Restored {
+                generation, from, ..
+            } => {
+                // The version that came back runs under a new number.
+                for change in self.live.changes.iter_mut().filter(|c| c.module == name) {
+                    if change.generation == from {
+                        change.generation = generation;
+                    }
+                }
                 self.view_gates.remove(&name);
                 self.note_place(&name, Some(&before));
                 if self.plugins.plugin(&name).is_some_and(|p| p.is_runnable()) {
@@ -1020,6 +1043,7 @@ impl Controller {
 
     /// The person takes back the latest change, or every change after `to`.
     fn undo_live_changes(&mut self, to: Option<u64>) {
+        self.show_rollbacks();
         let mut undone = 0;
         while let Some(i) = self.live.changes.len().checked_sub(1) {
             let change = &self.live.changes[i];

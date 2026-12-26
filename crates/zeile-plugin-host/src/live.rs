@@ -89,12 +89,29 @@ pub struct LiveOrigin {
     granted: BTreeSet<String>,
     /// Replaced generations, oldest first.
     history: VecDeque<Generation>,
+    /// Older generations were dropped, so the history no longer reaches the creation.
+    history_cut: bool,
     last_generation: u64,
     /// Order of the running generation among all live changes.
     change: u64,
     failures: VecDeque<Instant>,
-    /// The app has not been told about the last rollback yet.
-    rollback_unseen: bool,
+    /// Rollbacks the app has not been told about yet.
+    rollbacks: Vec<LiveRollback>,
+}
+
+/// A generation Zeile took back on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveRollback {
+    /// The plugin name of the module.
+    pub name: String,
+    /// The generation that failed.
+    pub failed: u64,
+    /// The generation that took over, by the number it had back then. `None` when there was
+    /// none and the module is down.
+    pub restored: Option<u64>,
+    /// The number the module runs under now.
+    pub generation: u64,
+    pub reason: String,
 }
 
 /// A replaced generation, as undo restores it.
@@ -130,10 +147,11 @@ impl LiveOrigin {
             health: LiveHealth::Running,
             granted: BTreeSet::new(),
             history: VecDeque::new(),
+            history_cut: false,
             last_generation: 0,
             change,
             failures: VecDeque::new(),
-            rollback_unseen: false,
+            rollbacks: Vec::new(),
         }
     }
 
@@ -164,6 +182,14 @@ impl LoadedPlugin {
             .as_ref()
             .and_then(|p| p.live.as_ref())
             .map_or(self.generation, |live| live.generation)
+    }
+
+    /// The oldest generation of a live module that is left, running or in its history, once
+    /// older ones were dropped. `None` while undo still reaches the creation.
+    pub fn history_start(&self) -> Option<u64> {
+        let live = self.live().filter(|live| live.history_cut)?;
+        let oldest = live.history.front();
+        Some(oldest.map_or(self.generation, |g| g.number))
     }
 
     /// How a live module is doing.
@@ -221,6 +247,7 @@ impl LoadedPlugin {
         };
         if live.history.len() >= MAX_LIVE_HISTORY {
             live.history.pop_front();
+            live.history_cut = true;
         }
         live.history.push_back(Generation {
             number,
@@ -285,17 +312,30 @@ impl LoadedPlugin {
         if restored.is_none() {
             self.take_down(error);
         }
-        if let Some(live) = self.live_mut() {
-            live.rollback_unseen = true;
-            live.health = LiveHealth::RolledBack {
-                reason: clip(
-                    &format!("generation {failed} failed {ROLLBACK_FAILURES} times: {error}"),
-                    MAX_REASON_BYTES,
-                ),
-                restored,
-            };
-        }
+        let reason = format!("generation {failed} failed {ROLLBACK_FAILURES} times: {error}");
+        self.report_rollback(failed, restored, &reason);
         true
+    }
+
+    /// Say why `failed` is gone: in the health for the session, and once to the app. The
+    /// health may be hidden behind another change that waits for approval.
+    fn report_rollback(&mut self, failed: u64, restored: Option<u64>, reason: &str) {
+        let reason = clip(reason, MAX_REASON_BYTES);
+        let (name, generation) = (self.name.clone(), self.generation);
+        let Some(live) = self.live_mut() else {
+            return;
+        };
+        live.health = LiveHealth::RolledBack {
+            reason: reason.clone(),
+            restored,
+        };
+        live.rollbacks.push(LiveRollback {
+            name,
+            failed,
+            restored,
+            generation,
+            reason,
+        });
     }
 
     /// Stop a module that has nothing to go back to. It stays listed, so its session can
@@ -733,11 +773,11 @@ impl PluginSupervisor {
                 plugin.reload_count = reloads + usize::from(running && !same);
                 let live = plugin.live_mut().ok_or_else(vanished)?;
                 live.scope = target.scope;
-                live.failures.clear();
-                live.rollback_unseen = false;
                 live.health = LiveHealth::Running;
-                // Sending the running source again is not a change anybody could undo.
+                // Sending the running source again is not a change anybody could undo. Nor
+                // does it clear the failures, or a client could put off the rollback forever.
                 if !same {
+                    live.failures.clear();
                     live.place = place;
                     let (number, change, waiting_note) = match waiting {
                         Some(w) => (w.generation, w.change, w.note),
@@ -794,24 +834,18 @@ impl PluginSupervisor {
             return;
         };
         let running = plugin.module.is_some();
-        plugin.pending = None;
+        let waiting = plugin.pending.take().and_then(|p| p.live);
         plugin.basis.edits += 1;
         if running {
             plugin.status = PluginStatus::Active;
         } else {
             plugin.take_down(&failed.message);
         }
-        let restored = running.then_some(plugin.generation);
-        if let Some(live) = plugin.live_mut() {
-            live.rollback_unseen = true;
-            live.health = LiveHealth::RolledBack {
-                reason: clip(
-                    &format!("the approved change did not start: {}", failed.message),
-                    MAX_REASON_BYTES,
-                ),
-                restored,
-            };
-        }
+        plugin.report_rollback(
+            waiting.map_or(plugin.generation, |w| w.generation),
+            running.then_some(plugin.generation),
+            &format!("the approved change did not start: {}", failed.message),
+        );
     }
 
     /// Take back the latest change of `name`, or of the whole session without a name.
@@ -819,7 +853,9 @@ impl PluginSupervisor {
     /// Restores source, state and place together under a new generation number, without
     /// compiling or running anything; refresh the view afterwards. A change still waiting
     /// for approval is dropped, and undoing the change that created a module removes it.
-    /// `session: None` is the person, who may undo anybody's change.
+    /// At the oldest generation still kept, undo is refused instead: the change before it
+    /// did not create the module. `session: None` is the person, who may undo anybody's
+    /// change.
     pub fn undo_live(
         &mut self,
         session: Option<&str>,
@@ -862,13 +898,20 @@ impl PluginSupervisor {
                     ),
                 ));
             }
+        } else if running && live.history_cut {
+            return Err(error(
+                LiveErrorCode::NotFound,
+                format!(
+                    "`{name}` has no earlier version left: Zeile keeps the last \
+                     {MAX_LIVE_HISTORY}. End or remove it to take it away."
+                ),
+            ));
         }
         match plugin.step_back() {
             Some(from) => {
                 let generation = plugin.generation;
                 if let Some(live) = plugin.live_mut() {
                     live.health = LiveHealth::Running;
-                    live.rollback_unseen = false;
                 }
                 Ok(LiveUndo::Restored {
                     name,
@@ -966,15 +1009,14 @@ impl PluginSupervisor {
         Some((plugin.head(), source))
     }
 
-    /// Modules that went back or down on their own since the last call. Their views and
-    /// places changed; [`LoadedPlugin::live_health`] has the reason for their session.
-    pub fn take_live_rollbacks(&mut self) -> Vec<String> {
+    /// Modules that went back or down on their own since the last call, whatever else waits
+    /// for approval. Their views and places changed; [`LoadedPlugin::live_health`] has the
+    /// reason for their session.
+    pub fn take_live_rollbacks(&mut self) -> Vec<LiveRollback> {
         self.plugins
             .values_mut()
-            .filter_map(|plugin| {
-                let live = plugin.live_mut()?;
-                std::mem::take(&mut live.rollback_unseen).then(|| plugin.name.clone())
-            })
+            .filter_map(LoadedPlugin::live_mut)
+            .flat_map(|live| std::mem::take(&mut live.rollbacks))
             .collect()
     }
 

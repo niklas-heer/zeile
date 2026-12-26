@@ -583,7 +583,11 @@ fn an_approved_change_that_does_not_start_stops_waiting() {
     };
     assert_eq!(restored, Some(1));
     assert!(reason.contains("did not start"), "{reason}");
-    assert_eq!(sup.take_live_rollbacks(), ["live_c"]);
+    let told = sup.take_live_rollbacks().remove(0);
+    assert_eq!(
+        (told.failed, told.restored, told.generation),
+        (2, Some(1), 1)
+    );
     assert_eq!(click(&mut sup, "live_c"), None, "generation 1 still runs");
 }
 
@@ -674,10 +678,28 @@ fn history_is_bounded() {
     let mut sup = supervisor();
     put(&mut sup, "c", &plain("0"), None);
     for n in 1..=(MAX_LIVE_HISTORY as u64 + 3) {
+        assert_eq!(
+            sup.plugin("live_c").unwrap().history_start(),
+            (n > 21).then(|| n - 20)
+        );
         put(&mut sup, "c", &plain(&n.to_string()), Some(n));
     }
-    let live = sup.plugin("live_c").unwrap().live().unwrap();
-    assert_eq!(live.undo_depth(), MAX_LIVE_HISTORY);
+    let plugin = sup.plugin("live_c").unwrap();
+    assert_eq!(plugin.live().unwrap().undo_depth(), MAX_LIVE_HISTORY);
+    assert_eq!(plugin.history_start(), Some(4));
+
+    // The oldest version left was not the module's creation, so undo stops there.
+    for _ in 0..MAX_LIVE_HISTORY {
+        sup.undo_live(Some(A), Some("c")).unwrap();
+    }
+    let before = fingerprint(&sup, "live_c");
+    assert_eq!(title(&sup, "live_c"), "3");
+    for session in [Some(A), None] {
+        let error = sup.undo_live(session, Some("c")).unwrap_err();
+        assert_eq!(error.code, LiveErrorCode::NotFound);
+        assert!(error.message.contains("no earlier version"), "{error:?}");
+    }
+    assert_eq!(fingerprint(&sup, "live_c"), before);
 }
 
 /// Fails whenever the version is odd and above one, so the first view is fine.
@@ -718,9 +740,69 @@ fn a_generation_that_keeps_failing_goes_back_by_itself() {
             || reason.contains("zero"),
         "{reason}"
     );
-    assert_eq!(sup.take_live_rollbacks(), ["live_c"]);
+    let told = sup.take_live_rollbacks().remove(0);
+    assert_eq!(told.name, "live_c");
+    assert_eq!(
+        (told.failed, told.restored, told.generation),
+        (2, Some(1), 3)
+    );
     assert!(sup.take_live_rollbacks().is_empty());
     sup.refresh_view("live_c", &snapshot()).unwrap();
+}
+
+#[test]
+fn a_rollback_is_told_while_another_change_waits() {
+    let mut sup = supervisor();
+    put(&mut sup, "c", &plain("good"), None);
+    click(&mut sup, "live_c");
+    put(&mut sup, "c", &fails_later("flaky"), Some(1));
+    let asks = counter("asks", 1, READS_TERMINAL, "");
+    put(&mut sup, "c", &asks, Some(2));
+    click(&mut sup, "live_c");
+    for _ in 0..3 {
+        assert!(sup.refresh_view("live_c", &snapshot()).is_err());
+    }
+    assert_eq!(title(&sup, "live_c"), "good");
+    let plugin = sup.plugin("live_c").unwrap();
+    assert!(matches!(
+        plugin.live_health(),
+        LiveHealth::NeedsApproval { .. }
+    ));
+    let current = plugin.generation;
+    let told = sup.take_live_rollbacks();
+    assert_eq!(told.len(), 1);
+    assert_eq!((told[0].failed, told[0].restored), (2, Some(1)));
+    assert_eq!(told[0].generation, current);
+    assert!(
+        told[0].reason.contains("generation 2"),
+        "{}",
+        told[0].reason
+    );
+    assert!(sup.pending_approval("live_c").is_some(), "it still waits");
+}
+
+#[test]
+fn sending_the_failing_source_again_does_not_put_off_the_rollback() {
+    let mut sup = supervisor();
+    put(&mut sup, "c", &plain("good"), None);
+    // Its first view is fine and every click fails, so sending it again always works.
+    let fragile = counter("bad", 1, "let _ = 1 / (state.version - state.version)", "");
+    put(&mut sup, "c", &fragile, Some(1));
+    for _ in 0..2 {
+        assert!(click(&mut sup, "live_c").is_some());
+        assert_eq!(put(&mut sup, "c", &fragile, Some(2)).generation, 2);
+    }
+    assert!(click(&mut sup, "live_c").is_some());
+    assert_eq!(title(&sup, "live_c"), "good");
+
+    // A new version starts with a clean record.
+    let next = sup.live_modules()[0].generation;
+    put(&mut sup, "c", &fragile, Some(next));
+    assert!(click(&mut sup, "live_c").is_some() && click(&mut sup, "live_c").is_some());
+    let other = fragile.replace("\"bad\"", "\"worse\"");
+    put(&mut sup, "c", &other, Some(next + 1));
+    assert!(click(&mut sup, "live_c").is_some());
+    assert_eq!(title(&sup, "live_c"), "worse");
 }
 
 #[test]
