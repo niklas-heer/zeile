@@ -287,7 +287,7 @@ impl Session {
                 _ => None,
             },
         };
-        let result = self.call(LiveRequest::Put {
+        let mut result = self.call(LiveRequest::Put {
             name: put.name.clone(),
             source,
             base,
@@ -303,6 +303,16 @@ impl Session {
                 Some(current) => self.generations.insert(put.name.clone(), current),
                 None => self.generations.remove(&put.name),
             };
+        }
+        // The editor's own words are about a `base`, which this person never gave.
+        if let Err(LiveClientError::Refused(error)) = &mut result
+            && error.code == LiveErrorCode::NotFound
+            && put.base.is_none()
+        {
+            error.message = format!(
+                "`{}` was undone, removed or not allowed in the window. Send it again to start it anew.",
+                put.name.strip_prefix("live_").unwrap_or(&put.name)
+            );
         }
         result
     }

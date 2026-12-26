@@ -633,7 +633,11 @@ fn a_module_that_is_gone_can_be_put_again() {
     assert!(say(&put).contains("generation 1"));
     // Taken away by someone else: that is said once.
     assert_eq!(cli(&env, &["remove", "counter"]).0, OK);
-    assert!(say(&put).contains("not running any more"));
+    let told = say(&put);
+    assert!(
+        told.contains("`counter` was undone") && !told.contains("base"),
+        "{told}"
+    );
     assert!(say(&put).contains("generation 1"));
 
     let mut agent = Agent::start(editor.env(Some(TOKEN)));
