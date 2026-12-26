@@ -119,7 +119,11 @@ impl Controller {
         let thing = thing(&request.name, &live.place);
         let text = if yes {
             format!("The {thing} may {} now.", wishes(request))
-        } else if plugin.is_runnable() || self.plugins.kept_behind(&request.name).is_some() {
+        } else if plugin.is_held() && !plugin.has_pending_reload() && live.undo_depth() > 0 {
+            format!("You did not allow this, so the {thing} goes back to the version before.")
+        } else if plugin.module.is_some() && plugin.has_pending_reload()
+            || self.plugins.kept_behind(&request.name).is_some()
+        {
             format!("You did not allow this change. The {thing} stays as it was.")
         } else {
             format!("You did not allow the {thing}, so it is not there.")
@@ -129,6 +133,22 @@ impl Controller {
             text,
             failed: false,
         })
+    }
+
+    /// What the person allowed live module `name` before, for whoever takes it over.
+    pub(super) fn keeps(&self, name: &str) -> Option<String> {
+        let live = self.plugins.plugin(name)?.live()?;
+        let mut wishes: Vec<_> = live.granted().kinds.into_iter().map(wish).collect();
+        let last = wishes.pop()?;
+        let all = if wishes.is_empty() {
+            last.to_owned()
+        } else {
+            format!("{} and {last}", wishes.join(", "))
+        };
+        Some(format!(
+            "Its {} may already {all}.",
+            thing(name, &live.place)
+        ))
     }
 
     pub(crate) fn permission_answered(&mut self, answered: Answered) {

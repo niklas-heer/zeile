@@ -357,6 +357,7 @@ fn stage(host: &mut SimpleHost, scene: &str) {
                 client: "Claude Code".to_owned(),
                 code: "K7-WREN".to_owned(),
                 continues: vec![format!("{LIVE_PREFIX}timer")],
+                keeps: vec!["Its timer panel may already change your text.".into()],
             });
         }
         "approve" | "answering" => host.set_capability_prompt(Some(CapabilityPrompt {

@@ -171,6 +171,7 @@ fn asking() -> LiveUi {
             client: "Claude\u{202e} Code".into(),
             code: "K7-WREN".into(),
             continues: Vec::new(),
+            keeps: Vec::new(),
         }),
         ..LiveUi::default()
     }
@@ -1548,6 +1549,36 @@ fn the_connection_prompt_says_what_a_client_takes_over() {
     });
     wait(&mut rt, 1.0);
     assert!(find(&rt, "live-grant-continues").is_some());
+}
+
+#[test]
+fn the_connection_prompt_says_what_a_yes_leaves_allowed() {
+    let says = |rt: &Runtime<UiState>, words: &str| {
+        let texts = rt.elements().into_iter().filter_map(|e| e.text);
+        texts.collect::<Vec<_>>().join("\n").contains(words)
+    };
+    for size in [(420.0, 700.0), (1440.0, 900.0)] {
+        let mut rt = runtime_at(asking(), size, |_| {});
+        wait(&mut rt, 1.0);
+        assert!(find(&rt, "live-grant-keeps").is_none());
+        assert!(says(
+            &rt,
+            "It must ask you before a button may edit your text."
+        ));
+        change_live(&mut rt, |l| {
+            let grant = l.grant.as_mut().unwrap();
+            grant.continues = (1..=5).map(|n| format!("live_part{n}")).collect();
+            let line = |n| format!("Its part{n} panel may already change your text.");
+            grant.keeps = (1..=5).map(line).collect();
+        });
+        wait(&mut rt, 1.0);
+        assert!(find(&rt, "live-grant-keeps").is_some());
+        assert!(says(&rt, "Its part1 panel may already change your text."));
+        assert!(says(&rt, "2 more may do what you allowed them before."));
+        assert!(says(&rt, "before any other button may edit your text."));
+        let card = el(&rt, "live-grant-card").rect;
+        assert!(card[1] >= 0.0 && card[1] + card[3] <= size.1, "{card:?}");
+    }
 }
 
 fn field(rt: &Runtime<UiState>) -> String {
