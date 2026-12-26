@@ -8,7 +8,7 @@ use zeile_core::{
     BufferId, DocumentText, KeyInput, PaneId, ProjectionKind, TextDocument, Workspace,
 };
 use zeile_display::BufferDecorations;
-use zeile_protocol::UiDocument;
+use zeile_protocol::{EditorLayout, SidebarSide, UiDocument};
 use zeile_ui_rune::{
     CapabilityPrompt, ChromeInfo, ConflictBanner, EditorHost, LaunchSpec, SidebarPanel, SimpleHost,
     UiCommand, UiOverlay, UiState, UiWaker,
@@ -45,6 +45,9 @@ impl EditorHost for ScrollHost {
     }
     fn sidebar(&self) -> &[SidebarPanel] {
         self.inner.sidebar()
+    }
+    fn dock_panel(&self, plugin: &str) -> Option<SidebarPanel> {
+        self.inner.dock_panel(plugin)
     }
     fn panel_document(&self, buffer: BufferId) -> Option<&UiDocument> {
         self.inner.panel_document(buffer)
@@ -361,4 +364,55 @@ fn switching_projects_reapplies_the_saved_scroll_with_reused_ids() {
         );
         assert_eq!(host(&rt).workspace().active_pane().scroll_top_line, top);
     }
+}
+
+#[test]
+fn a_dock_that_comes_and_goes_leaves_the_text_and_the_other_docks_alone() {
+    let mut rt = runtime(workspace(400, "long.rs", ProjectionKind::RawSource, 150));
+    let docks = |rt: &mut Runtime<UiState>, all: &[(&str, SidebarSide)]| {
+        let inner = &mut rt.state.host_as_mut::<ScrollHost>().unwrap().inner;
+        inner.set_layout(EditorLayout {
+            panels: all.iter().map(|&(n, side)| (n.into(), side)).collect(),
+            ..EditorLayout::default()
+        });
+        inner.set_docks(
+            all.iter()
+                .map(|&(n, _)| SidebarPanel {
+                    plugin: n.into(),
+                    title: n.into(),
+                    document: UiDocument::default(),
+                })
+                .collect(),
+        );
+        settle(rt);
+    };
+    let before = offset(&rt);
+    docks(&mut rt, &[("logs", SidebarSide::Left)]);
+    assert!((offset(&rt) - before).abs() < 0.5, "the text stays put");
+
+    let [x, y, w, h] = rect(&rt, "dock-0-sidebar-resize").expect("a grip");
+    let (x, y) = (x + w / 2.0, y + h / 2.0);
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(x + 60.0, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(x + 60.0, y);
+    settle(&mut rt);
+    let logs = rect(&rt, "dock-0-sidebar").unwrap();
+
+    // Its name sorts first, and it still takes the next free slot.
+    docks(
+        &mut rt,
+        &[("live_a", SidebarSide::Right), ("logs", SidebarSide::Left)],
+    );
+    let new = rect(&rt, "dock-1-sidebar").expect("the new panel");
+    assert!(new[0] > SIZE.0 / 2.0);
+    assert_eq!(rect(&rt, "dock-0-sidebar").unwrap()[2], logs[2]);
+    assert!((offset(&rt) - before).abs() < 0.5);
+
+    docks(&mut rt, &[("logs", SidebarSide::Left)]);
+    assert!(rect(&rt, "dock-1-sidebar").is_none());
+    assert_eq!(rect(&rt, "dock-0-sidebar").unwrap(), logs);
+    assert!((offset(&rt) - before).abs() < 0.5);
 }

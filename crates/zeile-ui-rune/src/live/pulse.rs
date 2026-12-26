@@ -81,7 +81,10 @@ fn keys(s: &UiState, target: &LivePulseTarget) -> Vec<String> {
         LivePulseTarget::Module(plugin) => {
             let mut out = vec![format!("canvas-{plugin}"), format!("sidebar-{plugin}")];
             let chrome = s.host.chrome();
-            if let Some(i) = chrome.layout.panels.keys().position(|name| name == plugin) {
+            if let Some(i) = crate::dock::slots(s, &chrome.layout)
+                .iter()
+                .position(|slot| slot.as_ref().is_some_and(|(name, _)| name == plugin))
+            {
                 out.push(format!("dock-{i}-sidebar"));
             }
             for (by, slot) in [
