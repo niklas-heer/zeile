@@ -235,6 +235,18 @@ pub(super) fn open(s: &mut UiState, tx: &mut Tx) {
     look_for_agents(s);
 }
 
+/// Opens the field with the last wish in it, or empty to go on from there.
+pub(super) fn open_again(s: &mut UiState, last: bool, tx: &mut Tx) {
+    open(s, tx);
+    let ask = &mut s.live.ask;
+    if last
+        && ask.edit.text.is_empty()
+        && let Some(wish) = ask.earlier.last().cloned()
+    {
+        ask.fill(&wish);
+    }
+}
+
 fn find_ideas(s: &mut UiState) {
     let ask = &s.live.ask;
     let ideas = ideas::now(s, ask.about.is_some(), &ask.earlier);

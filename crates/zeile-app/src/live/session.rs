@@ -115,6 +115,24 @@ impl Sessions {
         }
     }
 
+    /// Like [`Self::acted`], for what only shows that an agent is still at it. Any other
+    /// client would seem to do it for as long as it stays connected.
+    pub(super) fn busy_with(&mut self, session: &str, activity: &str) {
+        if self.get(session).is_some_and(|s| self.is_working(s)) {
+            self.acted(session, activity.to_owned());
+        }
+    }
+
+    pub(super) fn thread(&self, session: &str) -> Option<&str> {
+        self.get(session)?.thread.as_deref()
+    }
+
+    pub(super) fn of_thread(&self, thread: &str) -> Option<&Session> {
+        self.list
+            .iter()
+            .find(|s| s.thread.as_deref() == Some(thread))
+    }
+
     pub(super) fn style_order(&mut self) -> u64 {
         self.next()
     }
@@ -392,6 +410,16 @@ impl Controller {
         let mut sessions = self.live.sessions.list.iter_mut();
         if let Some(session) = sessions.find(|s| s.thread.as_deref() == Some(thread)) {
             session.client = name;
+        }
+        self.live.changed();
+    }
+
+    /// Says in the bar what the agent of `thread` works on, until it does something there.
+    pub(crate) fn live_wish(&mut self, thread: &str, wish: &str) {
+        let sessions = &mut self.live.sessions;
+        if let Some(id) = sessions.of_thread(thread).map(|s| s.id.clone()) {
+            let wish = super::one_line(wish.lines().next().unwrap_or_default());
+            sessions.acted(&id, format!("is working on “{wish}”"));
         }
         self.live.changed();
     }

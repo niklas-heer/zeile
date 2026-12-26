@@ -14,7 +14,8 @@ use zeile_protocol::live::{
 use zeile_protocol::{Action, BarPosition, SettingValue, SidebarSide};
 use zeile_services::live::{LiveClient, LiveClientError};
 use zeile_ui_rune::{
-    EditorHost as _, LiveChangeState, LiveCmd, LiveModuleLayout, LivePulseTarget, LiveUi, UiCommand,
+    EditorHost as _, LiveChangeState, LiveCmd, LiveModuleLayout, LiveNews, LivePulseTarget, LiveUi,
+    UiCommand,
 };
 
 use super::work::{MAX_CLIENT_JOBS, MAX_SESSION_JOBS};
@@ -580,6 +581,36 @@ fn a_wish_that_reaches_nobody_goes_back_to_the_field() {
         w.press(LiveCmd::Ask(" ".into()));
         assert_eq!(w.ui().refused_asks, n);
     }
+}
+
+#[test]
+fn an_answer_waits_for_the_person_and_a_question_for_an_answer() {
+    let mut w = Window::open("live-news-age");
+    let later = |secs| Instant::now() + Duration::from_secs(secs);
+    let news = |asks| LiveNews {
+        text: "It is there.".into(),
+        asks,
+        ..LiveNews::default()
+    };
+    w.c.studio.last_input = None;
+    w.c.show_live_news("t1", 0, news(false));
+    w.c.age_news(later(600));
+    assert!(w.c.live_news().is_some(), "nobody was there to read it");
+    w.c.studio.last_input = Some(later(1));
+    w.c.age_news(later(10));
+    assert!(w.c.next_live_tick().is_some(), "it goes on its own");
+    assert!(w.c.live_news().is_some());
+    w.c.age_news(later(30));
+    assert!(w.c.live_news().is_none());
+
+    w.c.show_live_news("t1", 0, news(true));
+    w.c.studio.last_input = Some(later(1));
+    w.c.age_news(later(600));
+    assert!(w.c.live_news().is_some());
+    // The next wish is the answer.
+    w.c.agents.set_providers(crate::scenes::demo_providers());
+    w.c.live_command(LiveCmd::Ask("Yes".into()));
+    assert!(w.c.live_news().is_none());
 }
 
 #[test]

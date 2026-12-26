@@ -7,7 +7,7 @@ use zeile_protocol::live::LiveScope;
 use zeile_protocol::{Action, EditorLayout, NodeKind, SidebarSide, UiDocument, UiNode};
 use zeile_ui_rune::{
     AgentStudioView, CapabilityAsk, CapabilityPrompt, EditorHost, LaunchSpec, LiveChangeView,
-    LiveClientView, LiveCmd, LiveEvalView, LiveGrantPrompt, LiveLayoutRequest, LivePulse,
+    LiveClientView, LiveCmd, LiveEvalView, LiveGrantPrompt, LiveLayoutRequest, LiveNews, LivePulse,
     LivePulseTarget, LiveUi, SidebarPanel, SimpleHost, SurfaceItem, ThemePalette, UiCommand,
     UiState,
 };
@@ -156,6 +156,7 @@ fn connected(changes: u64) -> LiveUi {
             name: "Claude".into(),
             activity: "is changing timer".into(),
             working: true,
+            can_stop: false,
         }],
         changes: (1..=changes).map(change).collect(),
         ..LiveUi::default()
@@ -1472,4 +1473,102 @@ fn without_an_agent_the_field_says_so_and_keeps_the_wish() {
         press(&mut rt, Key::Backspace);
     }
     assert!(idea(&rt, 0).is_some());
+}
+
+#[test]
+fn stop_names_its_session_and_shows_only_for_agents_of_this_window() {
+    let mut rt = runtime(connected(1));
+    assert!(find(&rt, "live-bar-stop").is_none(), "a client of its own");
+    change_live(&mut rt, |l| l.clients[0].can_stop = true);
+    wait(&mut rt, 0.3);
+    click(&mut rt, "live-bar-stop");
+    let stop = LiveCmd::Stop {
+        session: "s1".into(),
+    };
+    assert_eq!(live_commands(&rt), [stop]);
+    press(&mut rt, Key::Text("i".into()));
+    type_text(&mut rt, "x");
+    assert_eq!(text(&rt), "xone\ntwo\nthree\n", "typing goes on");
+}
+
+fn news(text: &str) -> LiveNews {
+    LiveNews {
+        id: 3,
+        client: "Claude".into(),
+        text: text.into(),
+        modules: vec!["live_gone".into(), "live_timer".into()],
+        ..LiveNews::default()
+    }
+}
+
+#[test]
+fn an_answer_shows_the_way_to_the_panel_and_to_the_next_wish() {
+    let mut rt = runtime_at(connected(1), SIZE, |h| h.set_sidebar(vec![panel()]));
+    press(&mut rt, Key::Text("i".into()));
+    change_live(&mut rt, |l| {
+        l.news = Some(news("A timer\nis\u{202e} there."))
+    });
+    wait(&mut rt, 0.4);
+    type_text(&mut rt, "x");
+    assert_eq!(text(&rt), "xone\ntwo\nthree\n", "it takes no focus");
+    let said = el(&rt, "live-news-text");
+    assert_eq!(said.text.as_deref(), Some("A timer is there."));
+    // The panel that is gone is not offered.
+    assert_eq!(
+        el(&rt, "live-news-show").label.as_deref(),
+        Some("Show timer")
+    );
+    click(&mut rt, "live-news-show");
+    wait(&mut rt, 0.2);
+    assert_eq!(focused(&rt).as_deref(), Some("live_timer:go"));
+    assert!(find(&rt, &format!("live-pulse-{}-0", u64::MAX)).is_some());
+    click(&mut rt, "live-news-ask");
+    wait(&mut rt, 0.4);
+    assert_eq!(focused(&rt).as_deref(), Some("live-ask-field"));
+    press(&mut rt, Key::Escape);
+    click(&mut rt, "live-news-close");
+    assert_eq!(
+        live_commands(&rt).last(),
+        Some(&LiveCmd::DismissNews { id: 3 })
+    );
+    assert!(find(&rt, "live-news").is_none_or(|e| e.exiting));
+}
+
+#[test]
+fn after_a_failure_the_wish_can_be_sent_again_as_it_was() {
+    let mut rt = runtime(LiveUi::default());
+    open_ask(&mut rt);
+    wait(&mut rt, 0.3);
+    type_text(&mut rt, "A timer");
+    press(&mut rt, Key::Enter);
+    change_live(&mut rt, |l| {
+        l.news = Some(LiveNews {
+            failed: true,
+            ..news("Out of credit")
+        });
+    });
+    wait(&mut rt, 0.4);
+    assert!(
+        find(&rt, "live-news-show").is_none(),
+        "no panel is on screen"
+    );
+    click(&mut rt, "live-news-ask");
+    wait(&mut rt, 0.4);
+    assert_eq!(field(&rt), "A timer");
+}
+
+#[test]
+fn an_answer_stays_clear_of_the_field_in_a_narrow_window() {
+    let live = LiveUi {
+        news: Some(news("A timer is there.")),
+        ..connected(1)
+    };
+    let mut rt = runtime_at(live, (420.0, 760.0), |_| {});
+    open_ask(&mut rt);
+    wait(&mut rt, 0.8);
+    let (card, field) = (el(&rt, "live-news").rect, el(&rt, "live-ask").rect);
+    assert!(
+        card[1] >= 0.0 && card[1] + card[3] <= field[1],
+        "{card:?} {field:?}"
+    );
 }

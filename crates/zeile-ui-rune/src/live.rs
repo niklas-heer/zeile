@@ -12,6 +12,7 @@ mod ideas;
 mod layout;
 mod mark;
 mod model;
+mod news;
 mod place;
 mod pulse;
 
@@ -21,7 +22,7 @@ pub(crate) use grant::SHIELD;
 pub(crate) use mark::{attributed, byline, mark, origin, panel_name};
 pub use model::{
     LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView, LiveGrantPrompt,
-    LiveLayoutRequest, LiveModuleLayout, LivePulse, LivePulseTarget, LiveUi,
+    LiveLayoutRequest, LiveModuleLayout, LiveNews, LivePulse, LivePulseTarget, LiveUi,
 };
 
 use crate::host::UiCommand;
@@ -296,6 +297,11 @@ pub(crate) fn toast_lift(s: &UiState, cx: &Cx<UiState>, toast_w: f32) -> f32 {
     .filter_map(|key| cx.window_layout(key))
     .filter(|[x, _, bw, _]| x + bw + 12.0 > w - toast_w)
     .fold(0.0, |lift, [_, y, ..]| lift.max(h - y))
+}
+
+/// What an agent said when it was done, to go with the toasts.
+pub(crate) fn news(s: &UiState, t: &Theme, cx: &Cx<UiState>) -> Option<El> {
+    news::card(s, t, cx)
 }
 
 /// The violet dot of someone at work, or its outline while they wait.

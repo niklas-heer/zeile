@@ -16,9 +16,15 @@ const MAX_SHOWN: usize = 4;
 pub(crate) const TOAST_W: f32 = 340.0;
 
 /// The stack, newest at the bottom, or `None` with nothing to say.
-/// `lift` raises it over whatever floats in the same corner.
-pub(crate) fn toast_stack(t: &Theme, toasts: &[UiToast], lift: f32) -> Option<El> {
-    if toasts.is_empty() {
+/// `lift` raises it over whatever floats in the same corner. `last` stands under the toasts,
+/// where it stays put while they come and go.
+pub(crate) fn toast_stack(
+    t: &Theme,
+    toasts: &[UiToast],
+    lift: f32,
+    last: Option<El>,
+) -> Option<El> {
+    if toasts.is_empty() && last.is_none() {
         return None;
     }
     let skip = toasts.len().saturating_sub(MAX_SHOWN);
@@ -26,6 +32,7 @@ pub(crate) fn toast_stack(t: &Theme, toasts: &[UiToast], lift: f32) -> Option<El
     for (i, toast) in toasts.iter().enumerate().skip(skip) {
         stack = stack.child(toast_card(t, i, toast));
     }
+    stack = stack.children(last);
     Some(
         col()
             .key("toast-dock")

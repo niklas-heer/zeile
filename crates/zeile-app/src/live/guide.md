@@ -12,6 +12,8 @@ Zeile is a text editor. You add to its window by sending *modules* written in Mo
 
 Start small, get something on screen, then grow it. Write one short `note` per change: the person sees it. `zeile_undo` goes back one step, source and state together.
 
+When you are done, start your last message with one short sentence: what is new and where it is. Zeile shows the person that sentence next to their text. If you need an answer, end with one question.
+
 ## A complete module
 
 `init` makes the first state, `update` turns an event into the next state, `view` draws a state. State is JSON text. Keep it in a record.

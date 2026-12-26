@@ -7,6 +7,7 @@
 use super::*;
 use zeile_protocol::live::LiveScope;
 use zeile_services::{LiveLink, live_agent_support};
+use zeile_ui_rune::LiveNews;
 
 /// What an agent gets to read before a wish from the Ask field, which rarely says that it
 /// is about the editor.
@@ -14,9 +15,11 @@ const ASK_NOTE: &str = "The person typed this into the Ask field of Zeile, the t
 in front of them. They want the running Zeile window changed, so use the tools of the \
 `zeile` MCP server and show a small first version soon. To change a module from an earlier \
 turn, send the generation you last saw as `base`. Leave the files of this project alone \
-unless they ask you to change them.";
+unless they ask you to change them. When you are done, start your last message with one short \
+sentence that says what is new and where it is, in words for someone who does not read code: \
+Zeile shows them that sentence.";
 
-/// Characters of an agent's answer shown while its thread is out of sight.
+/// Most characters of an agent's answer that the window shows.
 const ANSWER_CHARS: usize = 240;
 
 #[derive(Default)]
@@ -26,9 +29,17 @@ pub(super) struct Live {
     draft: Option<LiveScope>,
     pub(super) menu: bool,
     /// Threads whose running turn answers the Ask field.
-    asked: std::collections::BTreeSet<String>,
+    asked: BTreeMap<String, Asked>,
     /// What the status line said about the last wish, and the thread that got it.
     told: Option<(String, String)>,
+}
+
+/// A turn that answers the Ask field.
+struct Asked {
+    /// [`Controller::live_mark`] when it started.
+    mark: u64,
+    /// How much of its text came before its last step. The rest is the answer.
+    before: usize,
 }
 
 struct Grant {
@@ -42,9 +53,18 @@ impl Live {
         self.threads.get(thread).map(|grant| grant.scope)
     }
 
-    /// The next turn of `thread` answers the Ask field.
-    pub(super) fn ask(&mut self, thread: &str) {
-        self.asked.insert(thread.to_owned());
+    /// The next turn of `thread` answers the Ask field. `mark` is the current
+    /// [`Controller::live_mark`].
+    pub(super) fn ask(&mut self, thread: &str, mark: u64) {
+        let asked = Asked { mark, before: 0 };
+        self.asked.insert(thread.to_owned(), asked);
+    }
+
+    /// `thread` took another step after `said` bytes of text.
+    pub(super) fn worked(&mut self, thread: &str, said: usize) {
+        if let Some(asked) = self.asked.get_mut(thread) {
+            asked.before = said;
+        }
     }
 
     /// A draft for something else starts without a grant.
@@ -270,6 +290,22 @@ impl Controller {
         Ok(self.agents.agent_name(provider))
     }
 
+    /// The person pressed Stop in the bar. A wish that waited behind this turn goes too: out
+    /// of sight it would only be in the way. The field still remembers it.
+    pub(crate) fn stop_live_agent(&mut self, id: &str) {
+        if self.agents.queued.get(id).is_some_and(|q| q.ask) {
+            self.agents.queued.remove(id);
+        }
+        let provider = self.agents.thread(id).map(|t| t.provider_id.clone());
+        let name = self.agents.agent_name(&provider.unwrap_or_default());
+        self.stop_agent_thread(id);
+        self.status(
+            Severity::Info,
+            format!("Stopped {name}. What it changed so far stays."),
+        );
+        self.agents_changed();
+    }
+
     /// Hands a wish from the Ask field to the live agent, or to a new thread with the
     /// person's default provider. Never opens the Studio, moves focus or touches a draft.
     pub(crate) fn ask_live_agent(&mut self, text: String) -> Result<(), String> {
@@ -316,7 +352,8 @@ impl Controller {
     }
 
     fn start_asked_turn(&mut self, id: &str, wish: &str) {
-        self.agents.live.ask(id);
+        let mark = self.live_mark();
+        self.agents.live.ask(id, mark);
         self.start_turn(id.to_owned(), wish.to_owned(), Vec::new(), true);
     }
 
@@ -400,99 +437,130 @@ impl Controller {
     /// A turn that answered the Ask field is over. The person is looking at the document,
     /// so what the agent has to say comes to them.
     pub(super) fn report_asked_turn(&mut self, id: &str, stopped: bool) {
-        if !self.agents.live.asked.remove(id)
-            || stopped
-            || (self.agents.open && self.agents.active == id)
-        {
+        let Some(asked) = self.agents.live.asked.remove(id) else {
+            return;
+        };
+        if stopped || (self.agents.open && self.agents.active == id) {
             return;
         }
         let Some(t) = self.agents.thread(id) else {
             return;
         };
-        let name = self.agents.agent_name(&t.provider_id);
         let Some(turn) = t.turns.last().filter(|turn| turn.role == "assistant") else {
             return;
         };
-        if let Some(error) = turn.error.clone() {
-            self.toast("error", format!("{name} could not finish"), &error);
-            return;
-        }
-        let answer = last_words(&turn.text);
-        if !answer.is_empty() {
-            self.toast("info", name, &answer);
-        }
+        let failed = turn.error.is_some();
+        let (text, asks) = match &turn.error {
+            Some(error) => (error.clone(), false),
+            None => {
+                let answer = turn.text.get(asked.before..).unwrap_or_default();
+                // Some agents say everything before their last step.
+                let whole = answer.trim().is_empty();
+                first_words(if whole { &turn.text } else { answer }, whole)
+            }
+        };
+        let news = LiveNews {
+            client: self.agents.agent_name(&t.provider_id),
+            text,
+            asks,
+            failed,
+            ..LiveNews::default()
+        };
+        self.show_live_news(id, asked.mark, news);
     }
 }
 
-/// What a person needs to read of `answer`, as plain text: its last paragraph, or what it
-/// asks them, in whole sentences as far as they fit.
-fn last_words(answer: &str) -> String {
-    let mut paragraphs = vec![String::new()];
+/// What a person needs to read of `answer`, as plain text: its first sentence that says
+/// something, and what it asks them. `true` when it asks. With `last`, the first sentence of
+/// its last paragraph.
+fn first_words(answer: &str, last: bool) -> (String, bool) {
+    let paragraphs = paragraphs(answer);
+    let skip = if last {
+        paragraphs.len().saturating_sub(1)
+    } else {
+        0
+    };
+    let asks = |s: &String| s.ends_with('?');
+    // Choices or a closing line can follow a question.
+    let mut end = paragraphs.iter().rev().map(|p| sentences(p));
+    let question = end
+        .next()
+        .and_then(|last| last.into_iter().rfind(asks))
+        .or_else(|| end.next()?.pop().filter(asks));
+    let mut all = paragraphs[skip..].iter().flat_map(|p| sentences(p));
+    // “Done.” says nothing yet.
+    let says = |s: &String| s.split_whitespace().count() > 2 && !asks(s);
+    let first = all.clone().find(says);
+    let first = first.or_else(|| question.clone()).or_else(|| all.next());
+    let mut text = first.unwrap_or_default();
+    let asks = question.is_some();
+    if let Some(question) = question.filter(|q| *q != text) {
+        text = format!("{} {question}", cut(&text, ANSWER_CHARS / 2));
+    }
+    (cut(text.trim(), ANSWER_CHARS), asks)
+}
+
+fn cut(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut short: String = text.chars().take(max - 1).collect();
+    if let Some((words, _)) = short.rsplit_once(' ') {
+        short.truncate(words.len());
+    }
+    short.push('…');
+    short
+}
+
+/// The paragraphs of a Markdown text on one line each, without code blocks. One that ends
+/// with a colon goes on in the next.
+fn paragraphs(answer: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
     let mut code = false;
     for line in answer.lines().map(str::trim) {
         let fence = line.starts_with("```");
         code ^= fence;
-        if line.is_empty() {
-            paragraphs.push(String::new());
-        } else if !code && !fence {
-            let last = paragraphs.last_mut().expect("starts with one");
+        let last = out.last_mut().expect("starts with one");
+        if (line.is_empty() || line.starts_with('#')) && !last.ends_with(':') {
+            out.push(String::new());
+        }
+        if !code && !fence && !line.is_empty() {
+            let last = out.last_mut().expect("starts with one");
             if !last.is_empty() {
                 last.push(' ');
             }
             last.push_str(&without_marks(line));
-        }
-    }
-    paragraphs.retain(|p| !p.is_empty());
-    let mut end = paragraphs.iter().rev();
-    let Some(last) = end.next() else {
-        return String::new();
-    };
-    let sentences = |text: &str| {
-        let mut found: Vec<String> = vec![String::new()];
-        for word in text.split_whitespace() {
-            let sentence = found.last_mut().expect("starts with one");
-            if !sentence.is_empty() {
-                sentence.push(' ');
-            }
-            sentence.push_str(word);
-            if word
-                .trim_end_matches([')', '"', '”', '’'])
-                .ends_with(['.', '!', '?', ':'])
-            {
-                found.push(String::new());
+            if line.starts_with('#') {
+                out.push(String::new());
             }
         }
-        found.retain(|s| !s.is_empty());
-        found
-    };
-    let asks = |sentence: &String| sentence.ends_with('?');
-    let mut shown = sentences(last);
-    // The choices or a closing line can follow the question.
-    if !shown.iter().any(asks)
-        && let Some(before) = end.next().map(|p| sentences(p))
-        && before.last().is_some_and(asks)
-    {
-        shown = before;
     }
-    if let Some(question) = shown.iter().position(asks) {
-        shown.drain(..question);
-    }
-    let mut text = String::new();
-    for sentence in shown {
-        let more = text.chars().count() + sentence.chars().count() + 1;
-        if !text.is_empty() && more > ANSWER_CHARS {
-            break;
+    out.retain(|p| !p.is_empty());
+    out
+}
+
+fn sentences(paragraph: &str) -> Vec<String> {
+    let mut found = vec![String::new()];
+    let mut words = paragraph.split_whitespace().peekable();
+    while let Some(word) = words.next() {
+        let sentence = found.last_mut().expect("starts with one");
+        if !sentence.is_empty() {
+            sentence.push(' ');
         }
-        if !text.is_empty() {
-            text.push(' ');
+        sentence.push_str(word);
+        let ends = word
+            .trim_end_matches([')', '"', '”', '’'])
+            .ends_with(['.', '!', '?']);
+        // “e.g. this” goes on.
+        let goes_on = words
+            .peek()
+            .is_some_and(|next| next.starts_with(char::is_lowercase));
+        if ends && !goes_on {
+            found.push(String::new());
         }
-        text.push_str(&sentence);
     }
-    if text.chars().count() > ANSWER_CHARS {
-        text = text.chars().take(ANSWER_CHARS).collect();
-        text.push('…');
-    }
-    text
+    found.retain(|s| !s.is_empty());
+    found
 }
 
 /// A line of Markdown without the marks that mean nothing in plain text.
@@ -534,7 +602,8 @@ mod tests {
     };
     #[cfg(unix)]
     use zeile_services::live::{LiveClient, LiveClientError};
-    use zeile_ui_rune::EditorHost as _;
+    #[cfg(unix)]
+    use zeile_ui_rune::{EditorHost as _, LiveCmd};
 
     fn studio(name: &str) -> (PathBuf, Controller) {
         let dir = crate::test_dir(name);
@@ -809,10 +878,15 @@ exit "$(cat end-$n)"
         t.settled(ThreadStatus::Done);
         t.until("an empty bar", |t| bar(&t.c).is_empty().then_some(()));
         drop(agent);
-        // A wish shows the same at once.
+        // A wish shows at once.
         t.c.ask_live_agent("Show a timer".into()).unwrap();
         t.c.poll(0.0);
-        assert_eq!(bar(&t.c), working);
+        let wish = vec![(
+            "Claude Code".to_owned(),
+            "is working on “Show a timer”".to_owned(),
+            true,
+        )];
+        assert_eq!(bar(&t.c), wish);
         // Agents hang up before their turn is over, and the bar must not wait for more.
         let token = t.token();
         drop(t.connect(&token).unwrap());
@@ -820,7 +894,7 @@ exit "$(cat end-$n)"
             t.c.poll(0.0);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert_eq!(bar(&t.c), working);
+        assert_eq!(bar(&t.c), wish);
         t.end(0);
         t.settled(ThreadStatus::Done);
         t.until("an empty bar", |t| bar(&t.c).is_empty().then_some(()));
@@ -1008,13 +1082,19 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
         c.ask_live_agent("Bigger".into()).unwrap();
         c.ask_live_agent("And blue".into()).unwrap();
         assert_eq!(c.agents.threads.len(), 1);
-        done(&mut c, &t.id, "There is a timer now.");
-        let toast = c.toasts().last().unwrap();
-        assert_eq!(toast.detail, "There is a timer now.");
+        c.on_agent_stream(&t.id, AgentStreamEvent::Delta("Let me look first.".into()));
+        c.on_agent_stream(&t.id, AgentStreamEvent::ToolCall(AgentToolCall::default()));
+        done(&mut c, &t.id, "There is a timer now. It has two buttons.");
+        let news = c.live_news().unwrap().clone();
+        assert_eq!(news.text, "There is a timer now.");
+        assert_eq!(news.client, "Codex CLI");
+        assert!(!news.asks && !news.failed);
         let turns = &c.agents.thread(&t.id).unwrap().turns;
         assert_eq!(turns[3].text, "Bigger\n\nAnd blue");
         c.on_agent_stream(&t.id, AgentStreamEvent::Failed("Out of credit".into()));
-        assert_eq!(c.toasts().last().unwrap().detail, "Out of credit");
+        let failed = c.live_news().unwrap();
+        assert_eq!(failed.text, "Out of credit");
+        assert!(failed.failed && failed.id > news.id);
         // Idle again: the same thread takes the next one at once.
         c.ask_live_agent("Red after all".into()).unwrap();
         assert_eq!(c.agents.threads.len(), 1);
@@ -1023,36 +1103,52 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
     }
 
     #[test]
-    fn the_answer_to_a_wish_is_its_end_in_plain_text() {
-        for (answer, shown) in [
+    fn the_answer_to_a_wish_is_its_first_sentence_and_its_question() {
+        for (answer, shown, asks) in [
             (
-                "I am writing the module.\n\nThe **timer** takes `25` minutes. See [it](x.md).",
-                "The timer takes 25 minutes. See it.",
+                "The **timer** is on the [right](x.md). It takes `25` minutes.\n\nAll tests pass.",
+                "The timer is on the right.",
+                false,
             ),
-            ("Done.\n\n```morrow\nlet x = 1?\n\nlet y = 2\n```", "Done."),
             (
-                "It ticks now. Should it make a sound? I can add one.",
-                "Should it make a sound? I can add one.",
+                "Done!\n\n```morrow\nlet x = 1?\n```\n\nA timer is on the right.",
+                "A timer is on the right.",
+                false,
             ),
-            ("Which side?\n\n- left\n- right", "Which side?"),
-            ("Is it blue? Yes.\n\nIt is blue now.", "It is blue now."),
-            ("- one [a\n- two", "one [a two"),
-            ("  \n", ""),
+            (
+                "## All done\nIt ticks now, e.g. on the right.",
+                "It ticks now, e.g. on the right.",
+                false,
+            ),
+            (
+                "Here is what changed:\n\n- A timer\n- A bell",
+                "Here is what changed: A timer A bell",
+                false,
+            ),
+            (
+                "It ticks now. It is blue. Should it make a sound? I can add one.",
+                "It ticks now. Should it make a sound?",
+                true,
+            ),
+            ("Which side?\n\n- left\n- right", "Which side?", true),
+            (
+                "Is it blue? Yes.\n\nIt is blue now.",
+                "It is blue now.",
+                false,
+            ),
+            ("Done.", "Done.", false),
+            ("  \n", "", false),
         ] {
-            assert_eq!(last_words(answer), shown);
+            assert_eq!(first_words(answer, false), (shown.to_owned(), asks));
         }
-        let long = format!(
-            "{} It works. {}",
-            "Word ".repeat(30).trim(),
-            "x".repeat(300)
-        );
-        assert!(
-            last_words(&long).ends_with("It works."),
-            "{}",
-            last_words(&long)
-        );
-        let endless = last_words(&"é".repeat(500));
-        assert_eq!(endless.chars().count(), ANSWER_CHARS + 1);
+        // An agent that says it all before its last step.
+        let told = "I read the guide first.\n\nThe timer is there. Enjoy it.";
+        assert_eq!(first_words(told, true).0, "The timer is there.");
+        for endless in ["é".repeat(500), "Wort ".repeat(200)] {
+            let (text, _) = first_words(&format!("{endless} Really?"), false);
+            assert!(text.chars().count() <= ANSWER_CHARS, "{text}");
+            assert!(text.contains('…'));
+        }
     }
 
     #[test]
@@ -1080,10 +1176,106 @@ pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginVie
         t.c.agents.providers.clear();
         t.c.agents_changed();
         t.until("the reason", |t| t.c.live_ui()?.ask_refusal.clone());
-        t.c.live_command(zeile_ui_rune::LiveCmd::FindAgents);
+        t.c.live_command(LiveCmd::FindAgents);
         assert!(t.c.live_ask_target().is_err(), "nothing waited for it");
         t.until("Claude Code", |t| t.c.live_ui()?.ask_to.clone());
         assert_eq!(t.c.live_ui().unwrap().ask_refusal, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_in_the_bar_ends_the_turn_and_keeps_what_was_made() {
+        const MODULE: &str = "import editor
+pub fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { state }
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginView() }
+";
+        let mut t = Turns::new("live-bar-stop");
+        t.token();
+        t.end(0);
+        t.settled(ThreadStatus::Done);
+        t.c.ask_live_agent("Show a timer\non the right".into())
+            .unwrap();
+        t.c.poll(0.0);
+        let shown = |t: &Turns| t.c.live_ui().unwrap().clients[0].clone();
+        assert_eq!(shown(&t).activity, "is working on “Show a timer”");
+        assert!(shown(&t).can_stop);
+        let token = t.token();
+        let mut agent = t.connect(&token).unwrap();
+        t.call(
+            &mut agent,
+            LiveRequest::Api {
+                query: "timer".into(),
+            },
+        )
+        .unwrap();
+        t.c.poll(0.0);
+        assert_eq!(shown(&t).activity, "is looking something up");
+        let put = LiveRequest::Put {
+            name: "timer".into(),
+            source: MODULE.into(),
+            base: None,
+            place: Some(LivePlace::Right),
+            reset: false,
+            dry_run: false,
+            note: String::new(),
+        };
+        t.call(&mut agent, put).unwrap();
+        // A wish that waits behind the turn goes with it.
+        t.c.ask_live_agent("Bigger".into()).unwrap();
+        let session = shown(&t).session;
+        t.c.live_command(LiveCmd::Stop { session });
+        assert_eq!(shown(&t).activity, "is stopping");
+        t.settled(ThreadStatus::Failed);
+        t.c.poll(0.0);
+        assert!(!t.opens(&token));
+        let ui = t.c.live_ui().unwrap();
+        assert!(ui.clients.is_empty(), "{:?}", ui.clients);
+        assert_eq!(ui.changes.len(), 1, "what it made stays");
+        assert_eq!(ui.news, None, "the person knows");
+        assert!(t.c.agents.queued.is_empty());
+        // The next wish goes to the same thread.
+        t.c.ask_live_agent("Smaller".into()).unwrap();
+        assert_eq!(t.c.agents.threads.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_names_what_changed_for_this_wish() {
+        let mut t = Turns::new("live-news");
+        t.c.agents.open = false;
+        t.token();
+        t.end(0);
+        t.settled(ThreadStatus::Done);
+        let put = |name: &str| LiveRequest::Put {
+            name: name.into(),
+            source: "import editor
+pub fn init() -> editor.StateEnvelope { editor.StateEnvelope() }
+pub fn update(state: editor.StateEnvelope, ev: editor.Event) -> editor.StateEnvelope { state }
+pub fn view(state: editor.StateEnvelope) -> editor.PluginView { editor.PluginView() }
+"
+            .into(),
+            base: None,
+            place: Some(LivePlace::Right),
+            reset: false,
+            dry_run: false,
+            note: String::new(),
+        };
+        for name in ["first", "second"] {
+            t.c.ask_live_agent(format!("Show {name}")).unwrap();
+            let token = t.token();
+            let mut agent = t.connect(&token).unwrap();
+            t.call(&mut agent, put(name)).unwrap();
+            t.end(0);
+            t.settled(ThreadStatus::Done);
+        }
+        t.c.poll(0.0);
+        let news = t.c.live_ui().unwrap().news.clone().unwrap();
+        assert_eq!(news.modules, ["live_second"]);
+        t.c.live_command(LiveCmd::DismissNews { id: news.id - 1 });
+        assert!(t.c.live_news().is_some(), "another one was dismissed");
+        t.c.live_command(LiveCmd::DismissNews { id: news.id });
+        assert!(t.c.live_news().is_none());
     }
 
     #[test]

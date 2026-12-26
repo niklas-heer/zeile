@@ -28,6 +28,8 @@ pub struct LiveUi {
     pub ask_to: Option<String>,
     /// Why nobody would get it, and what to do about that. One sentence.
     pub ask_refusal: Option<String>,
+    /// What an agent had to say when it was done with a wish.
+    pub news: Option<LiveNews>,
     /// Grows with every [`LiveCmd::Ask`] that reached nobody. The field then gives the
     /// wish back.
     pub refused_asks: u64,
@@ -62,6 +64,23 @@ pub struct LiveClientView {
     pub activity: String,
     /// It is doing that right now.
     pub working: bool,
+    /// Zeile started it, so [`LiveCmd::Stop`] can end its turn.
+    pub can_stop: bool,
+}
+
+/// The end of a wish, in the agent's own words.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveNews {
+    /// Grows with every answer.
+    pub id: u64,
+    pub client: String,
+    pub text: String,
+    /// `text` asks the person something.
+    pub asks: bool,
+    /// `text` is the reason why it could not finish.
+    pub failed: bool,
+    /// The modules it changed for this wish, by plugin name, the latest first.
+    pub modules: Vec<String>,
 }
 
 /// One change in the timeline.
@@ -152,6 +171,14 @@ pub enum LiveCmd {
     Ask(String),
     /// Look again for agents on this computer: there was none to ask.
     FindAgents,
+    /// Stop the agent of a session. What it changed so far stays.
+    Stop {
+        session: String,
+    },
+    /// The person has read [`LiveUi::news`] with this id.
+    DismissNews {
+        id: u64,
+    },
     /// Evaluate a Morrow expression, without the leading `=`, and report it in
     /// [`LiveUi::eval`].
     Eval(String),

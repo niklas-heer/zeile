@@ -65,6 +65,24 @@ pub(super) fn poll(s: &mut UiState, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Outlines `plugin` once more, for a person who went there.
+pub(super) fn point_out(s: &mut UiState, plugin: &str, client: &str, tx: &mut Tx) {
+    let pulses = &mut s.live.pulses;
+    let target = LivePulseTarget::Module(plugin.to_owned());
+    pulses.active.retain(|a| a.pulse.target != target);
+    pulses.active.push(Active {
+        pulse: LivePulse {
+            // The host counts up from zero and never gets here.
+            id: u64::MAX,
+            target,
+            client: client.to_owned(),
+        },
+        since: tx.clock(),
+        seen: Cell::new(false),
+    });
+    tx.wake_after(std::time::Duration::from_millis(100));
+}
+
 /// The layout keys that make up `target`.
 fn keys(s: &UiState, target: &LivePulseTarget) -> Vec<String> {
     let ws = s.host.workspace();

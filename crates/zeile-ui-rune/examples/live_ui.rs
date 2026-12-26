@@ -3,7 +3,7 @@
 //! `cargo run -p zeile-ui-rune --example live_ui -- SCENE [light] [RUNE FLAGS...]`, for
 //! example `... -- card light --snap card.png --size 1280x800 --scale 2 --settle`. Scenes:
 //! `bar`, `idle`, `card`, `paused`, `ask`, `eval`, `grant`, `waiting`, `approve`, `keep`,
-//! `pulse`, `follow`, `first`, `nobody`.
+//! `pulse`, `follow`, `first`, `nobody`, `working`, `news`, `question`, `failed`.
 
 use std::path::PathBuf;
 
@@ -13,8 +13,8 @@ use zeile_protocol::live::LIVE_PREFIX;
 use zeile_protocol::{Action, Face, NodeKind, UiDocument, UiNode, UiToast};
 use zeile_ui_rune::{
     AgentFollowBanner, CapabilityAsk, CapabilityPrompt, LaunchSpec, LiveChangeState,
-    LiveChangeView, LiveClientView, LiveEvalView, LiveGrantPrompt, LivePulse, LivePulseTarget,
-    LiveUi, SidebarPanel, SimpleHost, SurfaceItem, ThemePalette,
+    LiveChangeView, LiveClientView, LiveEvalView, LiveGrantPrompt, LiveNews, LivePulse,
+    LivePulseTarget, LiveUi, SidebarPanel, SimpleHost, SurfaceItem, ThemePalette,
 };
 
 const SOURCE: &str = r#"//! Session bookkeeping for the focus timer.
@@ -200,6 +200,7 @@ fn stage(host: &mut SimpleHost, scene: &str) {
         name: "Claude".to_owned(),
         activity: "is changing timer".to_owned(),
         working: true,
+        can_stop: true,
     };
     let mut live = LiveUi {
         clients: vec![claude.clone()],
@@ -221,6 +222,7 @@ fn stage(host: &mut SimpleHost, scene: &str) {
             live.changes.clear();
             live.clients[0].activity.clear();
             live.clients[0].working = false;
+            live.clients[0].can_stop = false;
         }
         "card" => {
             live.changes[1].state = LiveChangeState::RolledBack("it failed five times".into());
@@ -235,6 +237,34 @@ fn stage(host: &mut SimpleHost, scene: &str) {
                     "Install Claude Code, Codex or Pi, and Zeile can ask it for changes".into(),
                 );
             }
+        }
+        "working" => {
+            live.changes.clear();
+            live.clients[0].activity = "is working on “Add a focus timer”".to_owned();
+        }
+        "news" | "question" | "failed" => {
+            live.clients.clear();
+            live.changes.truncate(1);
+            let (asks, failed) = (scene == "question", scene == "failed");
+            live.news = Some(LiveNews {
+                id: 1,
+                client: "Claude".to_owned(),
+                text: if asks {
+                    "The timer is in the sidebar. Should it ring when it ends?"
+                } else if failed {
+                    "You have reached your usage limit. It resets at 14:00."
+                } else {
+                    "A focus timer is in the sidebar on the right, with Start and Pause."
+                }
+                .to_owned(),
+                asks,
+                failed,
+                modules: if failed {
+                    Vec::new()
+                } else {
+                    vec![format!("{LIVE_PREFIX}timer")]
+                },
+            });
         }
         "paused" => live.paused = true,
         "eval" => {

@@ -42,7 +42,7 @@ use zeile_protocol::{PanelLayout, PluginView, REPLACEABLE_SURFACES, SidebarSide}
 use zeile_services::live::{LiveConn, LiveEvent, LiveServer};
 use zeile_ui_rune::{
     LiveChangeState, LiveChangeView, LiveClientView, LiveCmd, LiveEvalView, LiveLayoutRequest,
-    LiveModuleLayout, LivePulse, LivePulseTarget, LiveUi,
+    LiveModuleLayout, LiveNews, LivePulse, LivePulseTarget, LiveUi,
 };
 
 use self::style::Before;
@@ -67,6 +67,8 @@ const MAX_CHANGES: usize = 200;
 const MAX_PULSES: usize = 8;
 /// What a session did when it changed settings.
 const CHANGED_LOOK: &str = "changed how the window looks";
+/// How long an answer stays once the person is back at the keyboard.
+const NEWS_FOR: Duration = Duration::from_secs(20);
 /// Panels the window docks besides the sidebar.
 const MAX_DOCKS: usize = 4;
 
@@ -145,6 +147,24 @@ pub(crate) struct LiveState {
     denied_at: Option<Instant>,
     /// Wishes that reached no agent, for the field to give them back.
     refused_asks: u64,
+    news: Option<News>,
+}
+
+/// What an agent said when it was done.
+struct News {
+    view: LiveNews,
+    since: Instant,
+    /// When the person typed again, and so may have seen it.
+    met: Option<Instant>,
+}
+
+impl News {
+    /// A question and a failure wait for the person.
+    fn until(&self) -> Option<Instant> {
+        self.met
+            .filter(|_| !self.view.asks && !self.view.failed)
+            .map(|met| met + NEWS_FOR)
+    }
 }
 
 impl LiveState {
@@ -381,7 +401,54 @@ impl Controller {
         self.review_live_prompt();
         self.expire_layout_waits(Instant::now());
         self.request_layout();
+        self.age_news(Instant::now());
         self.publish_live();
+    }
+
+    fn age_news(&mut self, now: Instant) {
+        let input = self.studio.last_input;
+        let Some(news) = &mut self.live.news else {
+            return;
+        };
+        news.met = news.met.or(input.filter(|at| *at > news.since));
+        if news.until().is_some_and(|until| now >= until) {
+            self.live.news = None;
+            self.live.changed();
+        }
+    }
+
+    /// Marks this moment, to tell later what was changed after it.
+    pub(crate) const fn live_mark(&self) -> u64 {
+        self.live.last_id
+    }
+
+    /// Shows what the agent of `thread` said, with the modules it changed after `mark`.
+    pub(crate) fn show_live_news(&mut self, thread: &str, mark: u64, mut view: LiveNews) {
+        let session = self.live.sessions.of_thread(thread).map(|s| s.id.clone());
+        let changes = self.live.changes.iter().rev();
+        for c in changes.filter(|c| c.id > mark && session.as_ref() == Some(&c.session)) {
+            if !c.module.is_empty() && !view.modules.contains(&c.module) {
+                view.modules.push(c.module.clone());
+            }
+        }
+        view.id = self.live.id();
+        self.live.news = Some(News {
+            view,
+            since: Instant::now(),
+            met: None,
+        });
+        self.live.changed();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_news(&self) -> Option<&LiveNews> {
+        self.live.news.as_ref().map(|n| &n.view)
+    }
+
+    fn drop_news(&mut self) {
+        if self.live.news.take().is_some() {
+            self.live.changed();
+        }
     }
 
     /// When [`Self::poll_live`] has something to do without anybody calling.
@@ -403,7 +470,13 @@ impl Controller {
             .as_ref()
             .filter(|p| p.ui.ask.as_ref().is_some_and(|ask| !ask.ready))
             .map(|p| p.opened_at + PROMPT_GUARD);
-        layout.chain(retry).chain(prompt).chain(ready).min()
+        let news = self.live.news.as_ref().and_then(News::until);
+        layout
+            .chain(retry)
+            .chain(prompt)
+            .chain(ready)
+            .chain(news)
+            .min()
     }
 
     fn receive_live_events(&mut self) {
@@ -499,9 +572,14 @@ impl Controller {
         let result = match request {
             LiveRequest::Hello { .. } => return,
             LiveRequest::Status => Ok(self.live_status(&session)),
-            LiveRequest::Api { query } => Ok(LiveAnswer::Text {
-                text: guide::api(&query),
-            }),
+            LiveRequest::Api { query } => {
+                self.live
+                    .sessions
+                    .busy_with(&session, "is looking something up");
+                Ok(LiveAnswer::Text {
+                    text: guide::api(&query),
+                })
+            }
             LiveRequest::Source { name } => self.live_source_text(&session, &name),
             LiveRequest::Put {
                 name,
@@ -567,6 +645,9 @@ impl Controller {
             }
             LiveRequest::Look { name: Some(name) } => match self.look(&session, &name) {
                 Ok(module) => {
+                    self.live
+                        .sessions
+                        .busy_with(&session, &format!("is checking {}", bare(&module.name)));
                     self.wait_for_layout(caller, Some(module));
                     return;
                 }
@@ -1301,18 +1382,36 @@ impl Controller {
         }
         match cmd {
             LiveCmd::Ask(text) => {
-                if !self.wish(text) {
+                if self.wish(text) {
+                    self.drop_news();
+                } else {
                     self.live.refused_asks += 1;
                     self.live.changed();
                 }
             }
-            LiveCmd::Eval(expression) => self.evaluate_line(expression),
             LiveCmd::FindAgents => self.find_agents(),
+            LiveCmd::Stop { session } => {
+                let thread = self.live.sessions.thread(&session).map(str::to_owned);
+                if let Some(thread) = thread {
+                    self.live.sessions.busy_with(&session, "is stopping");
+                    self.live.changed();
+                    self.stop_live_agent(&thread);
+                }
+            }
+            LiveCmd::DismissNews { id } => {
+                if self.live.news.as_ref().is_some_and(|n| n.view.id == id) {
+                    self.drop_news();
+                }
+            }
+            LiveCmd::Eval(expression) => self.evaluate_line(expression),
             LiveCmd::Undo { to } => self.undo_live_changes(to),
             LiveCmd::Pause => self.pause_live(),
             LiveCmd::Resume => self.resume_live(),
             LiveCmd::Keep { module } => self.keep_live(module.as_deref()),
-            LiveCmd::End { session } => self.end_live(session.as_deref()),
+            LiveCmd::End { session } => {
+                self.drop_news();
+                self.end_live(session.as_deref());
+            }
             LiveCmd::Grant { id, scope } => self.answer_knock(id, Some(scope)),
             LiveCmd::Deny { id } => self.answer_knock(id, None),
         }
@@ -1625,6 +1724,7 @@ impl Controller {
                     name: s.client.clone(),
                     activity: s.activity.clone(),
                     working: live.work.busy(&s.id) || live.sessions.is_working(s),
+                    can_stop: live.sessions.is_working(s),
                 })
                 .collect(),
             changes: live
@@ -1646,6 +1746,7 @@ impl Controller {
             layout_request: old.layout_request.clone(),
             ask_to,
             ask_refusal,
+            news: live.news.as_ref().map(|n| n.view.clone()),
             refused_asks: live.refused_asks,
         };
         if live.ui.as_ref() != Some(&next) {
