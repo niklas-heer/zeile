@@ -18,7 +18,13 @@ pub(super) fn own_uid() -> u32 {
 ///
 /// Fails when someone else owns it or could write to it.
 pub fn live_runtime_dir() -> io::Result<PathBuf> {
-    let uid = own_uid();
+    let dir = runtime_base(own_uid());
+    private_dir(&dir)?;
+    Ok(dir)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn runtime_base(uid: u32) -> PathBuf {
     let ours = |dir: &PathBuf| fs::metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == uid);
     // Agents often start tools with a trimmed environment. Without the second guess such a
     // client would look in another place than the editor.
@@ -28,12 +34,29 @@ pub fn live_runtime_dir() -> io::Result<PathBuf> {
         .into_iter()
         .chain(cfg!(target_os = "linux").then(|| PathBuf::from(format!("/run/user/{uid}"))))
         .find(ours);
-    let dir = runtime.map_or_else(
+    runtime.map_or_else(
         || std::env::temp_dir().join(format!("zeile-live-{uid}")),
         |dir| dir.join("zeile").join("live"),
-    );
-    private_dir(&dir)?;
-    Ok(dir)
+    )
+}
+
+/// The folder macOS keeps for this user's temporary files. Asks the system instead of
+/// `TMPDIR` or `XDG_RUNTIME_DIR`: an editor started from the Finder has neither from the
+/// shell, and agents and `nix develop` set a `TMPDIR` of their own. The client would then
+/// look in another place than the editor.
+#[cfg(target_os = "macos")]
+fn runtime_base(uid: u32) -> PathBuf {
+    let asked = std::process::Command::new("/usr/bin/getconf")
+        .arg("DARWIN_USER_TEMP_DIR")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|text| PathBuf::from(text.trim_end()))
+        .filter(|dir| dir.is_absolute());
+    asked
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("zeile-live-{uid}"))
 }
 
 /// Creates `dir` for this user only, or checks that it already is.

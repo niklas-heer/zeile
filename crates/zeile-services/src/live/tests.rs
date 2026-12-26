@@ -502,6 +502,33 @@ fn a_directory_that_is_not_private_is_not_used() {
     assert!(LiveServer::start(&link, Path::new("/"), "1", Arc::new(|| {})).is_err());
 }
 
+/// Runs itself once more as the program an agent starts, in an environment of its own.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_client_with_another_environment_looks_where_the_editor_does() {
+    const NAME: &str = "a_client_with_another_environment_looks_where_the_editor_does";
+    let dir = live_runtime_dir().unwrap();
+    if std::env::var_os("ZEILE_TEST_CLIENT").is_some() {
+        println!("<{}>", dir.display());
+        return;
+    }
+    let other = TempDir::new("live");
+    let client = |set: &[&str]| {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", &format!("live::tests::{NAME}"), "--nocapture"]);
+        cmd.env_clear().env("ZEILE_TEST_CLIENT", "1");
+        for name in set {
+            cmd.env(name, other.path());
+        }
+        String::from_utf8(cmd.output().unwrap().stdout).unwrap()
+    };
+    let same = format!("<{}>", dir.display());
+    for set in [&[][..], &["TMPDIR"], &["XDG_RUNTIME_DIR", "HOME"]] {
+        let said = client(set);
+        assert!(said.contains(&same), "{set:?}: {said}");
+    }
+}
+
 #[test]
 fn secrets_are_long_and_differ() {
     let (a, b) = (live_secret().unwrap(), live_secret().unwrap());
