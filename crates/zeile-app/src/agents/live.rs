@@ -1285,6 +1285,29 @@ exit "$(cat end-$n)"
 
     #[cfg(unix)]
     #[test]
+    fn a_wish_right_after_stop_is_done_once_the_agent_has_stopped() {
+        let mut t = Turns::new("live-wish-after-stop");
+        t.token();
+        t.end(0);
+        t.settled(ThreadStatus::Done);
+        t.c.ask_live_agent("Show a timer".into()).unwrap();
+        t.token();
+        t.c.poll(0.0);
+        let session = t.c.live_ui().unwrap().clients[0].session.clone();
+        t.c.live_command(LiveCmd::Stop { session });
+        assert!(busy(t.c.agents.thread(&t.id).unwrap()), "still going away");
+        t.c.ask_live_agent("Show a clock".into()).unwrap();
+        t.c.ask_live_agent("A big one".into()).unwrap();
+        let token = t.token();
+        assert!(t.opens(&token));
+        assert!(t.c.agents.queued.is_empty());
+        let turns = &t.c.agents.thread(&t.id).unwrap().turns;
+        let asked = turns.iter().rfind(|turn| turn.role == "user").unwrap();
+        assert_eq!(asked.text, "Show a clock\n\nA big one");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn an_answer_names_what_changed_for_this_wish() {
         let mut t = Turns::new("live-news");
         t.c.agents.open = false;
