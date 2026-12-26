@@ -654,11 +654,16 @@ impl Controller {
                 .source_revision()
                 .map(|(id, rev)| (id.0, rev.0))
                 .hash(&mut h),
-            // Columns are converted with the text of the open file.
+            // Columns are converted with the text of the open file they are in.
+            Part::Diagnostics if self.diagnostics.is_empty() => {}
             Part::Diagnostics => {
+                let mut paths = self.paths.borrow_mut();
                 for (id, b) in self.ws.buffers() {
-                    if let Some(doc) = b.as_text_document() {
-                        (id.0, doc.revision().0, doc.path()).hash(&mut h);
+                    if let Some(doc) = b.as_text_document()
+                        && let Some(path) = doc.path()
+                        && self.diagnostics.contains_key(paths.canonical(path))
+                    {
+                        (id.0, doc.revision().0, path).hash(&mut h);
                     }
                 }
             }
@@ -737,7 +742,15 @@ impl Controller {
                 self.theme_id.hash(h);
                 self.ws.keymap().preset().id().hash(h);
                 for theme in self.themes.all() {
-                    (&theme.id, &theme.name).hash(h);
+                    let custom = self.themes.is_custom(&theme.id);
+                    (
+                        &theme.id,
+                        &theme.name,
+                        &theme.family,
+                        theme.is_light,
+                        custom,
+                    )
+                        .hash(h);
                 }
             }
             Part::Folders => (self.part_revs[part as usize], self.clock()).hash(h),
@@ -1709,4 +1722,67 @@ fn is_note_target(path: &str) -> bool {
         let e = e.to_string_lossy().to_ascii_lowercase();
         matches!(e.as_str(), "md" | "markdown" | "org")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::controller::ControllerOptions;
+    use zeile_ui_rune::EditorHost as _;
+
+    #[test]
+    fn diagnostics_are_serialized_again_only_when_their_own_file_changes() {
+        let dir = std::fs::canonicalize(crate::test_dir("plugin-diagnostics-key")).unwrap();
+        let mut c = Controller::new(ControllerOptions::isolated(&dir));
+        let (bad, fine) = (dir.join("bad.rs"), dir.join("fine.rs"));
+        for path in [&bad, &fine] {
+            std::fs::write(path, "fn main() {}\n").unwrap();
+        }
+        let type_in = |c: &mut Controller, path: &Path| {
+            c.open_path(path).unwrap();
+            for ch in ['i', 'x'] {
+                c.handle_key(zeile_core::KeyInput::char(ch));
+            }
+            c.handle_key(zeile_core::KeyInput::new(zeile_core::LogicalKey::Escape));
+        };
+        let key = |c: &Controller| c.payload_key(Part::Diagnostics);
+
+        let before = key(&c);
+        type_in(&mut c, &fine);
+        assert_eq!(key(&c), before, "there are none to serialize");
+        c.open_path(&bad).unwrap();
+        let item = LspDiagnosticItem {
+            path: bad.display().to_string(),
+            line: 0,
+            col: 3,
+            end_line: 0,
+            end_col: 7,
+            severity: "error".into(),
+            message: "no".into(),
+            source: "test".into(),
+        };
+        c.set_diagnostics(bad.clone(), vec![item]);
+        let before = key(&c);
+        type_in(&mut c, &fine);
+        assert_eq!(key(&c), before, "nothing in this file");
+        type_in(&mut c, &bad);
+        assert_ne!(key(&c), before, "the text its columns are converted with");
+    }
+
+    #[test]
+    fn a_theme_that_changes_under_its_name_reaches_the_plugins_that_list_it() {
+        let dir = crate::test_dir("plugin-appearance-key");
+        let mut c = Controller::new(ControllerOptions::isolated(&dir));
+        let mut theme = c.themes.all()[0].clone();
+        let mut states = vec![c.state_of("", Part::Appearance)];
+        c.themes.register_custom(theme.clone());
+        states.push(c.state_of("", Part::Appearance));
+        theme.is_light = !theme.is_light;
+        c.themes.register_custom(theme.clone());
+        states.push(c.state_of("", Part::Appearance));
+        theme.family = "Mine".into();
+        c.themes.register_custom(theme);
+        states.push(c.state_of("", Part::Appearance));
+        assert!(states.windows(2).all(|two| two[0] != two[1]), "{states:?}");
+    }
 }
