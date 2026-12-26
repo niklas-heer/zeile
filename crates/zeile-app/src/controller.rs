@@ -2251,7 +2251,14 @@ impl Controller {
         }
         match &req.command {
             CommandId::Save => self.save_live_tab(req.buffer_id, false),
-            CommandId::SaveAll => self.save_live_tabs(),
+            CommandId::SaveAll => {
+                // The files were written first, and saving the tabs has news of its own.
+                let failed = self.ws.status().filter(|s| s.severity == Severity::Error);
+                if let Some(why) = failed.map(|s| s.text.clone()) {
+                    self.toast("error", "Some files were not saved", &why);
+                }
+                self.save_live_tabs();
+            }
             CommandId::OpenFilePicker => self.open_file_picker(),
             CommandId::OpenGlobalSearch => self.open_global_search(),
             CommandId::OpenCommandPalette => self.open_command_palette(),

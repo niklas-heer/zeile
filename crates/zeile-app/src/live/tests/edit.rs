@@ -707,6 +707,21 @@ fn an_agent_has_to_read_what_the_person_wrote() {
 }
 
 #[test]
+fn saving_everything_tells_what_was_not_written() {
+    let (mut w, _agent, tab) = Window::editing("live-edit-all", &tally("One", 1));
+    let note = w.dir.join("work/note.txt");
+    let id = w.c.buffer_for_path(&note).unwrap();
+    w.retype(id, "one", "mine");
+    std::fs::write(&note, "somebody else").unwrap();
+    w.retype(tab, "\"One\"", "\"Mine\"");
+    w.line(":wa");
+    w.until("the save", |w| !w.unsaved(tab));
+    assert!(w.toasted("file changed on disk"), "{:?}", w.c.toasts());
+    assert!(w.unsaved(id));
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "somebody else");
+}
+
+#[test]
 fn a_question_about_a_live_tab_goes_when_it_becomes_a_file() {
     let (mut w, mut agent, tab) = Window::editing("live-edit-detach", &tally("One", 1));
     for polled in [false, true] {
