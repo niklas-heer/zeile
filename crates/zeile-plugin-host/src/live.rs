@@ -113,6 +113,8 @@ pub struct LiveRollback {
     pub restored: Option<u64>,
     /// The number the module runs under now.
     pub generation: u64,
+    /// Whether it ran at all. A change the person approved may fail to start.
+    pub started: bool,
     pub reason: String,
 }
 
@@ -326,13 +328,13 @@ impl LoadedPlugin {
             self.take_down(error);
         }
         let reason = format!("generation {failed} failed {ROLLBACK_FAILURES} times: {error}");
-        self.report_rollback(failed, restored, &reason);
+        self.report_rollback(failed, restored, true, &reason);
         true
     }
 
     /// Say why `failed` is gone: in the health for the session, and once to the app. The
     /// health may be hidden behind another change that waits for approval.
-    fn report_rollback(&mut self, failed: u64, restored: Option<u64>, reason: &str) {
+    fn report_rollback(&mut self, failed: u64, restored: Option<u64>, started: bool, reason: &str) {
         let reason = clip(reason, MAX_REASON_BYTES);
         let (name, generation) = (self.name.clone(), self.generation);
         let Some(live) = self.live_mut() else {
@@ -347,6 +349,7 @@ impl LoadedPlugin {
             failed,
             restored,
             generation,
+            started,
             reason,
         });
     }
@@ -859,6 +862,7 @@ impl PluginSupervisor {
         plugin.report_rollback(
             waiting.map_or(plugin.generation, |w| w.generation),
             running.then_some(plugin.generation),
+            false,
             &format!("the approved change did not start: {}", failed.message),
         );
     }

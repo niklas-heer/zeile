@@ -569,9 +569,17 @@ impl Controller {
         let name = run.name;
         match run.task {
             Task::Put(put) => {
+                // An agent sends the next version after such an answer.
+                let fixing = matches!(e.code, LiveErrorCode::Compile | LiveErrorCode::Runtime)
+                    && self.live.sessions.connected(put.caller.conn);
+                let did = if fixing {
+                    "is fixing"
+                } else {
+                    "could not change"
+                };
                 self.live
                     .sessions
-                    .acted(&put.session, format!("could not change {}", bare(&name)));
+                    .acted(&put.session, format!("{did} {}", bare(&name)));
                 self.answer(put.caller, Err(e));
             }
             // The module's health has the reason, and its rollback is shown from there.

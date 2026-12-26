@@ -392,7 +392,7 @@ impl Controller {
         });
         self.live
             .sessions
-            .acted(session, "changed how the window looks".into());
+            .acted(session, super::CHANGED_LOOK.into());
         self.live.pulse(LivePulseTarget::Window, client);
         self.apply_live_style();
         Ok(())

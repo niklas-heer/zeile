@@ -522,9 +522,32 @@ fn a_version_that_keeps_failing_goes_back_and_its_agent_learns_why() {
         "{reason} {restored:?}"
     );
     assert!(w.c.toasts().iter().any(|t| t.title.contains("lines")));
-    // The person's undo now takes the version that is left, not the one already gone.
+    assert_eq!(w.ui().clients[0].activity, "", "that change is gone");
+    // Undoing it costs nothing that works, whoever does it.
+    w.press(LiveCmd::Undo { to: None });
+    assert_eq!(w.ui().changes.len(), 1);
+    assert!(w.c.plugins.plugin("live_lines").unwrap().is_runnable());
+    let base = w.status(&mut agent).modules[0].generation;
+    let fragile = fragile.replace("4, 5]", "4, 5, 6, 7, 8]");
+    w.module(&mut agent, change("lines", &fragile, base));
+    for _ in 0..5 {
+        w.key(KeyInput::new(LogicalKey::Enter));
+    }
+    w.until("the rollback", |w| {
+        matches!(
+            w.ui().changes.last().unwrap().state,
+            LiveChangeState::RolledBack(_)
+        )
+    });
+    w.call(&mut agent, LiveRequest::Undo { name: None })
+        .unwrap();
+    w.frame();
+    assert_eq!(w.ui().changes.len(), 1);
+    assert!(w.c.plugins.plugin("live_lines").unwrap().is_runnable());
+    // The next one takes the version that is left.
     w.press(LiveCmd::Undo { to: None });
     assert!(w.c.plugins.plugin("live_lines").is_none());
+    assert!(w.ui().changes.is_empty());
 }
 
 #[test]
@@ -1930,4 +1953,58 @@ pub pure fn view(state: editor.StateEnvelope) -> editor.PluginView {{
             None => assert!(module.diagnostics.is_empty(), "{:?}", module.diagnostics),
         }
     }
+}
+
+#[test]
+fn an_approved_change_that_fails_is_not_called_one_that_kept_failing() {
+    let mut w = Window::open("live-never-started");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    w.module(
+        &mut agent,
+        put("mark", &tally("One", 1), None, LivePlace::Right),
+    );
+    let broken = acting("editor.git_commit", "let _ = editor.git_commit(\"x\")").replace(
+        "    editor.PluginView(title",
+        "    let _ = [1][5]\n    editor.PluginView(title",
+    );
+    let asked = w.module(&mut agent, change("mark", &broken, 1));
+    assert!(matches!(asked.health, LiveHealth::NeedsApproval { .. }));
+    w.until("the prompt", |w| w.c.capability_prompt().is_some());
+    w.say_yes();
+    w.until("the failure", |w| !w.c.toasts().is_empty());
+    let told = w.c.toasts().last().unwrap().clone();
+    assert_eq!(told.title, "Could not start mark");
+    assert!(told.detail.contains("you allowed"), "{told:?}");
+    assert_eq!(w.title("live_mark").as_deref(), Some("One"));
+}
+
+#[test]
+fn the_bar_says_nothing_that_is_no_longer_so() {
+    let mut w = Window::open("live-activity");
+    let mut agent = w.granted("Agent", LiveScope::Interface);
+    let says = |w: &Window| w.ui().clients[0].activity.clone();
+    w.module(
+        &mut agent,
+        put("tally", &tally("One", 1), None, LivePlace::Right),
+    );
+    let e = w.refused(&mut agent, change("tally", "import editor\nfn (", 1));
+    assert_eq!(e.code, LiveErrorCode::Compile);
+    assert_eq!(says(&w), "is fixing tally");
+    w.module(&mut agent, change("tally", &tally("Two", 1), 1));
+    assert_eq!(says(&w), "changed tally");
+    w.press(LiveCmd::Undo { to: None });
+    assert_eq!(says(&w), "");
+    w.style(&mut agent, json!({"font_size": 20})).unwrap();
+    assert_eq!(says(&w), "changed how the window looks");
+    w.press(LiveCmd::Undo { to: None });
+    assert_eq!(says(&w), "");
+    // What a session did to something else is still so.
+    w.module(
+        &mut agent,
+        put("other", &tally("Other", 1), None, LivePlace::Left),
+    );
+    let first = w.ui().changes[0].id;
+    w.press(LiveCmd::Undo { to: Some(first) });
+    assert_eq!(says(&w), "");
+    assert!(w.docked("live_tally"));
 }

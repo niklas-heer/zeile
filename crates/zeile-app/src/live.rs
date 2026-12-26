@@ -64,6 +64,8 @@ const PROMPT_QUIET: Duration = Duration::from_millis(800);
 const MAX_CHANGES: usize = 200;
 /// Outlines kept for the window to draw.
 const MAX_PULSES: usize = 8;
+/// What a session did when it changed settings.
+const CHANGED_LOOK: &str = "changed how the window looks";
 /// Panels the window docks besides the sidebar.
 const MAX_DOCKS: usize = 4;
 
@@ -981,8 +983,19 @@ impl Controller {
         self.bump();
     }
 
+    /// Forgets what sessions were last said to do with `name`, because it is no longer so.
+    fn forget_activity(&mut self, name: &str) {
+        for session in &mut self.live.sessions.list {
+            if session.activity.rsplit(' ').next() == Some(bare(name)) {
+                session.activity.clear();
+            }
+        }
+        self.live.changed();
+    }
+
     /// Cleans up after a module that no longer exists.
     fn live_module_gone(&mut self, name: &str) {
+        self.forget_activity(name);
         self.live.storage.remove(name);
         self.live.placed.retain(|n| n != name);
         if self.live.paused_panel.as_deref() == Some(name) {
@@ -1039,6 +1052,7 @@ impl Controller {
                 failed,
                 restored,
                 generation,
+                started,
                 reason,
             } = rollback;
             let mut client = String::new();
@@ -1051,11 +1065,19 @@ impl Controller {
                 }
             }
             self.view_gates.remove(&name);
-            let detail = match restored {
-                Some(_) => "The change kept failing, so Zeile went back to the one before.",
-                None => "It kept failing, so Zeile took it down.",
+            let what = if started {
+                "Took back"
+            } else {
+                "Could not start"
             };
-            self.toast("warning", format!("Took back {}", bare(&name)), detail);
+            let detail = match (started, restored) {
+                (true, Some(_)) => "The change kept failing, so Zeile went back to the one before.",
+                (true, None) => "It kept failing, so Zeile took it down.",
+                (false, Some(_)) => "The change you allowed failed. The one before keeps running.",
+                (false, None) => "The change you allowed failed, so there is nothing to show.",
+            };
+            self.toast("warning", format!("{what} {}", bare(&name)), detail);
+            self.forget_activity(&name);
             if restored.is_some() {
                 self.refresh_plugin_now(&name);
                 self.live.pulse(LivePulseTarget::Module(name), client);
@@ -1076,11 +1098,11 @@ impl Controller {
             self.own_module(session, name)?;
         }
         self.show_rollbacks();
-        let found = self.live.changes.iter().rposition(|c| {
-            c.session == session
-                && name.is_none_or(|n| c.module == n)
-                && !matches!(c.state, LiveChangeState::RolledBack(_))
-        });
+        let found = self
+            .live
+            .changes
+            .iter()
+            .rposition(|c| c.session == session && name.is_none_or(|n| c.module == n));
         let Some(i) = found else {
             return Err(LiveError::new(
                 LiveErrorCode::NotFound,
@@ -1107,13 +1129,23 @@ impl Controller {
         let (name, client) = (change.module.clone(), change.client.clone());
         if name.is_empty() {
             let change = self.live.changes.remove(i);
+            if let Some(session) = self.live.sessions.get_mut(&change.session)
+                && session.activity == CHANGED_LOOK
+            {
+                session.activity.clear();
+            }
             self.restore_live_style(&change.session, change.before);
             self.live.pulse(LivePulseTarget::Window, client);
+            return Ok(());
+        }
+        if matches!(change.state, LiveChangeState::RolledBack(_)) {
+            self.clear_rolled_back(&name);
             return Ok(());
         }
         let before = self.place_of(&name);
         let undone = self.plugins.undo_live(session, Some(&name))?;
         self.live.changes.remove(i);
+        self.forget_activity(&name);
         self.retire_prompt_of(&name);
         match undone {
             LiveUndo::Restored {
@@ -1142,6 +1174,25 @@ impl Controller {
         Ok(())
     }
 
+    /// Zeile took these changes back already, so only what is left of them goes: their
+    /// entries, and a module that had nothing to go back to.
+    fn clear_rolled_back(&mut self, name: &str) {
+        self.live
+            .changes
+            .retain(|c| c.module != name || !matches!(c.state, LiveChangeState::RolledBack(_)));
+        let down = self
+            .plugins
+            .plugin(name)
+            .is_some_and(|p| p.live().is_some() && p.module.is_none() && !p.has_pending_reload());
+        if down && self.plugins.remove_live(None, name).is_ok() {
+            self.live.changes.retain(|c| c.module != name);
+            self.live_module_gone(name);
+            self.arrange_live_modules();
+            self.sweep_sessions();
+        }
+        self.live.changed();
+    }
+
     /// The person takes back the latest change, or every change after `to`.
     fn undo_live_changes(&mut self, to: Option<u64>) {
         self.show_rollbacks();
@@ -1150,21 +1201,6 @@ impl Controller {
             let change = &self.live.changes[i];
             if to.is_some_and(|to| change.id <= to) || (to.is_none() && undone > 0) {
                 break;
-            }
-            if matches!(change.state, LiveChangeState::RolledBack(_)) {
-                // Zeile undid this one. A module it took down goes with it.
-                let name = self.live.changes.remove(i).module;
-                let down = self
-                    .plugins
-                    .plugin(&name)
-                    .is_some_and(|p| p.live().is_some() && p.module.is_none());
-                if down && self.plugins.remove_live(None, &name).is_ok() {
-                    self.live.changes.retain(|c| c.module != name);
-                    self.live_module_gone(&name);
-                    self.arrange_live_modules();
-                    undone += 1;
-                }
-                continue;
             }
             if let Err(e) = self.undo_change(i, None) {
                 self.status(Severity::Warning, format!("Could not undo: {}", e.message));
@@ -1385,7 +1421,7 @@ impl Controller {
         if self.plugins.plugin(name).is_none() {
             self.live_module_gone(name);
         }
-        self.live.changed();
+        self.forget_activity(name);
     }
 
     // ----- layout ----------------------------------------------------------------------
